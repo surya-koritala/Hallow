@@ -16,7 +16,10 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 use tokio::sync::mpsc;
+use tokio::task::JoinSet;
 use tokio::time::timeout;
+
+const MAX_IN_FLIGHT_EXPORTS: usize = 8;
 
 static EXPORT_FAIL_LOG: RateLimitedLog = RateLimitedLog::new();
 static WAL_SPILL_LOG: RateLimitedLog = RateLimitedLog::new();
@@ -343,6 +346,36 @@ async fn replay_pending_wal(
     }
 }
 
+fn handle_export_outcome(
+    job: &ExportJob,
+    ok: bool,
+    wal: &mut Option<DiskWal>,
+    base_url: &str,
+    task_metrics: &ExporterMetrics,
+) {
+    if ok {
+        record_sent(task_metrics, job);
+    } else if let Some(w) = wal.as_mut() {
+        if w.append(job).is_ok() {
+            WAL_SPILL_LOG.emit(LogLevel::Warn, "wal_spilled", &[("endpoint", base_url)]);
+        } else {
+            task_metrics.failed_batches.fetch_add(1, Ordering::Relaxed);
+        }
+    } else {
+        task_metrics.failed_batches.fetch_add(1, Ordering::Relaxed);
+        let sig = match job.kind {
+            ExportKind::Traces => "traces",
+            ExportKind::Metrics => "metrics",
+            ExportKind::Logs => "logs",
+        };
+        EXPORT_FAIL_LOG.emit(
+            LogLevel::Warn,
+            "hot_export_failed",
+            &[("signal", sig), ("endpoint", base_url)],
+        );
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn spawn_signal_worker(
     target: ResolvedSignalExport,
@@ -354,7 +387,7 @@ fn spawn_signal_worker(
     mut jitter_state: u64,
 ) -> tokio::task::JoinHandle<()> {
     tokio::spawn(async move {
-        let parsed_headers: Vec<(HeaderName, HeaderValue)> = target
+        let parsed_headers: Arc<[(HeaderName, HeaderValue)]> = target
             .headers
             .iter()
             .filter_map(|(k, v)| {
@@ -363,58 +396,58 @@ fn spawn_signal_worker(
                     HeaderValue::from_str(v).ok()?,
                 ))
             })
-            .collect();
+            .collect::<Vec<_>>()
+            .into();
 
-        let base_url = target.endpoint.trim_end_matches('/').to_owned();
+        let base_url: Arc<str> = Arc::from(target.endpoint.trim_end_matches('/'));
         let req_timeout = target.timeout.as_duration();
         let mut replay_tick = tokio::time::interval(replay_interval);
         replay_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+        let mut in_flight: JoinSet<(ExportJob, bool)> = JoinSet::new();
+        let mut rx_closed = false;
 
         loop {
+            if rx_closed && in_flight.is_empty() {
+                break;
+            }
             tokio::select! {
-                maybe_job = rx.recv() => {
-                    let Some(job) = maybe_job else { break };
+                maybe_job = rx.recv(), if !rx_closed && in_flight.len() < MAX_IN_FLIGHT_EXPORTS => {
+                    let Some(job) = maybe_job else {
+                        rx_closed = true;
+                        continue;
+                    };
                     let client = client_holder.load();
-                    let ok = send_with_retries(
-                        &client,
-                        &base_url,
-                        target.protocol,
-                        &parsed_headers,
-                        req_timeout,
-                        target.max_retries,
-                        &job,
-                        &task_metrics,
-                        &mut jitter_state,
-                    )
-                    .await;
-
-                    if ok {
-                        record_sent(&task_metrics, &job);
-                    } else if let Some(ref mut w) = wal {
-                        if w.append(&job).is_ok() {
-                            WAL_SPILL_LOG.emit(
-                                LogLevel::Warn,
-                                "wal_spilled",
-                                &[("endpoint", &base_url)],
-                            );
-                        } else {
-                            task_metrics.failed_batches.fetch_add(1, Ordering::Relaxed);
-                        }
-                    } else {
-                        task_metrics.failed_batches.fetch_add(1, Ordering::Relaxed);
-                        let sig = match job.kind {
-                            ExportKind::Traces => "traces",
-                            ExportKind::Metrics => "metrics",
-                            ExportKind::Logs => "logs",
-                        };
-                        EXPORT_FAIL_LOG.emit(
-                            LogLevel::Warn,
-                            "hot_export_failed",
-                            &[("signal", sig), ("endpoint", &base_url)],
-                        );
+                    let url = Arc::clone(&base_url);
+                    let hdrs = Arc::clone(&parsed_headers);
+                    let m = Arc::clone(&task_metrics);
+                    let protocol = target.protocol;
+                    let max_retries = target.max_retries;
+                    jitter_state ^= jitter_state >> 12;
+                    jitter_state ^= jitter_state << 25;
+                    jitter_state ^= jitter_state >> 27;
+                    let mut task_jitter = jitter_state.wrapping_mul(0x2545_F491_4F6C_DD1D);
+                    in_flight.spawn(async move {
+                        let ok = send_with_retries(
+                            &client,
+                            &url,
+                            protocol,
+                            &hdrs,
+                            req_timeout,
+                            max_retries,
+                            &job,
+                            &m,
+                            &mut task_jitter,
+                        )
+                        .await;
+                        (job, ok)
+                    });
+                }
+                Some(joined) = in_flight.join_next(), if !in_flight.is_empty() => {
+                    if let Ok((job, ok)) = joined {
+                        handle_export_outcome(&job, ok, &mut wal, &base_url, &task_metrics);
                     }
                 }
-                _ = replay_tick.tick(), if wal.as_ref().is_some_and(DiskWal::has_pending) => {
+                _ = replay_tick.tick(), if !rx_closed && in_flight.is_empty() && wal.as_ref().is_some_and(DiskWal::has_pending) => {
                     if let Some(ref mut w) = wal {
                         let client = client_holder.load();
                         replay_pending_wal(

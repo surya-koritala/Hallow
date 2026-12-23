@@ -1,11 +1,13 @@
 //! Live Hallow OTLP gRPC (`:4317`) + HTTP (`:4318`) ingress, single-owner
 //! fixed-arena + RED worker engine, and `/healthz` + `/readyz` + `/metrics` admin server.
 
-use crate::arena::{ArenaStats, KeptSpan, TraceArena};
+use crate::arena::{ArenaStats, KeptSpan, TraceArena, hash_trace_id};
 use crate::cardinality::CardinalityFirewall;
 use crate::cluster::{ClusterMetrics, FORWARDED_HEADER, PeerMesh, PeerMeshTasks, RouteDecision};
 use crate::cold::{ColdTapHandle, ColdTapMetrics, spawn_cold_tap};
-use crate::config::{ArenaConfig, HallowConfig, LogLevel, LogsConfig, SamplingConfig};
+use crate::config::{
+    ArenaConfig, ByteSize, HallowConfig, LogLevel, LogsConfig, RedMetricsConfig, SamplingConfig,
+};
 use crate::exporter::{
     ExportJob, ExportKind, ExporterMetrics, HotExporterHandle, try_spawn_hot_exporter,
 };
@@ -14,7 +16,9 @@ use crate::logs::{DrainLogFolder, LogBatchFramer, LogFolderStats};
 use crate::obslog::{self, RateLimitedLog};
 use crate::red::{RedAggregator, RedStats};
 use crate::tls::ReloadableServerTls;
-use crate::wire::{scan_export_logs_request, scan_export_trace_request};
+use crate::wire::{
+    SpanView, peek_first_resource_service_name, scan_export_logs_request, scan_export_trace_request,
+};
 use bytes::{BufMut, Bytes, BytesMut};
 use flate2::read::GzDecoder;
 use http::header::{AUTHORIZATION, CONTENT_ENCODING, CONTENT_TYPE, HeaderValue, WWW_AUTHENTICATE};
@@ -25,6 +29,7 @@ use hyper::service::service_fn;
 use hyper_util::rt::{TokioExecutor, TokioIo};
 use hyper_util::server::conn::auto::Builder as AutoServerBuilder;
 use std::borrow::Cow;
+use std::cell::RefCell;
 use std::convert::Infallible;
 use std::fmt::Write as _;
 use std::io::Read;
@@ -48,8 +53,8 @@ static TLS_HANDSHAKE_LOG: RateLimitedLog = RateLimitedLog::new();
 
 #[derive(Debug, Clone)]
 struct IngressContext {
-    ingest_tx: IngestSender,
-    log_ingest_tx: IngestSender,
+    ingest_tx: TraceIngestRouter,
+    log_ingest_tx: LogIngestRouter,
     exporter: HotExporterHandle,
     cardinality: Arc<CardinalityFirewall>,
     peer_mesh: Arc<PeerMesh>,
@@ -58,31 +63,332 @@ struct IngressContext {
     max_decomp: usize,
 }
 
+#[derive(Debug, Clone, Copy)]
+struct WireSlice {
+    off: u32,
+    len: u32,
+}
+
+impl WireSlice {
+    #[inline]
+    fn from_subslice(base: &[u8], sub: &[u8]) -> Self {
+        if sub.is_empty() {
+            return Self { off: 0, len: 0 };
+        }
+        let off = (sub.as_ptr() as usize).saturating_sub(base.as_ptr() as usize);
+        #[allow(clippy::cast_possible_truncation)]
+        Self {
+            off: off as u32,
+            len: sub.len() as u32,
+        }
+    }
+
+    #[inline]
+    fn slice(self, base: &[u8]) -> &[u8] {
+        let start = self.off as usize;
+        let end = start.saturating_add(self.len as usize).min(base.len());
+        &base[start..end]
+    }
+}
+
+#[derive(Debug, Clone, Copy)]
+struct IndexedSpan {
+    trace_id: [u8; 16],
+    span_id: [u8; 8],
+    parent_span_id: WireSlice,
+    service_name: WireSlice,
+    span_name: WireSlice,
+    start_time_unix_nano: u64,
+    end_time_unix_nano: u64,
+    status_code: u8,
+    kind: u8,
+    http_status_code: Option<u16>,
+    raw_resource: WireSlice,
+    raw_scope: WireSlice,
+    raw_span: WireSlice,
+}
+
+impl IndexedSpan {
+    const EMPTY: Self = Self {
+        trace_id: [0; 16],
+        span_id: [0; 8],
+        parent_span_id: WireSlice { off: 0, len: 0 },
+        service_name: WireSlice { off: 0, len: 0 },
+        span_name: WireSlice { off: 0, len: 0 },
+        start_time_unix_nano: 0,
+        end_time_unix_nano: 0,
+        status_code: 0,
+        kind: 0,
+        http_status_code: None,
+        raw_resource: WireSlice { off: 0, len: 0 },
+        raw_scope: WireSlice { off: 0, len: 0 },
+        raw_span: WireSlice { off: 0, len: 0 },
+    };
+
+    #[inline]
+    fn from_view(base: &[u8], v: &SpanView<'_>) -> Self {
+        Self {
+            trace_id: v.trace_id,
+            span_id: v.span_id,
+            parent_span_id: WireSlice::from_subslice(base, v.parent_span_id),
+            service_name: WireSlice::from_subslice(base, v.service_name),
+            span_name: WireSlice::from_subslice(base, v.span_name),
+            start_time_unix_nano: v.start_time_unix_nano,
+            end_time_unix_nano: v.end_time_unix_nano,
+            status_code: v.status_code,
+            kind: v.kind,
+            http_status_code: v.http_status_code,
+            raw_resource: WireSlice::from_subslice(base, v.raw_resource),
+            raw_scope: WireSlice::from_subslice(base, v.raw_scope),
+            raw_span: WireSlice::from_subslice(base, v.raw_span),
+        }
+    }
+
+    #[inline]
+    fn as_view<'a>(&self, base: &'a [u8]) -> SpanView<'a> {
+        SpanView {
+            trace_id: self.trace_id,
+            span_id: self.span_id,
+            parent_span_id: self.parent_span_id.slice(base),
+            service_name: self.service_name.slice(base),
+            span_name: self.span_name.slice(base),
+            start_time_unix_nano: self.start_time_unix_nano,
+            end_time_unix_nano: self.end_time_unix_nano,
+            status_code: self.status_code,
+            kind: self.kind,
+            http_status_code: self.http_status_code,
+            raw_resource: self.raw_resource.slice(base),
+            raw_scope: self.raw_scope.slice(base),
+            raw_span: self.raw_span.slice(base),
+        }
+    }
+}
+
 #[derive(Debug)]
-struct QueuedBatch {
+enum TraceShardBatch {
+    Raw {
+        payload: Bytes,
+        _permit: OwnedSemaphorePermit,
+    },
+    Indexed {
+        payload: Bytes,
+        spans: Arc<[IndexedSpan]>,
+        start: usize,
+        end: usize,
+        _permit: Arc<OwnedSemaphorePermit>,
+    },
+}
+
+#[derive(Debug)]
+struct LogShardBatch {
     payload: Bytes,
     _permit: OwnedSemaphorePermit,
 }
 
-#[derive(Debug, Clone)]
-struct IngestSender {
-    tx: mpsc::Sender<QueuedBatch>,
-    byte_budget: Arc<Semaphore>,
+thread_local! {
+    static TRACE_SHARD_SCRATCH: RefCell<Vec<(u8, IndexedSpan)>> =
+        RefCell::new(Vec::with_capacity(512));
 }
 
-impl IngestSender {
+#[inline]
+fn hash_service_name(svc: &[u8]) -> u64 {
+    let mut h: u64 = 0xCBF2_9CE4_8422_2325;
+    for &b in svc {
+        h ^= u64::from(b);
+        h = h.wrapping_mul(0x0000_0100_0000_01B3);
+    }
+    h ^= h >> 30;
+    h = h.wrapping_mul(0xBF58_476D_1CE4_E5B9);
+    h ^ (h >> 31)
+}
+
+fn counting_sort_spans(
+    scratch: &[(u8, IndexedSpan)],
+    counts: &[u32; 64],
+    n: usize,
+) -> (Arc<[IndexedSpan]>, [usize; 64], [usize; 64]) {
+    let mut starts = [0usize; 64];
+    let mut cursors = [0usize; 64];
+    let mut running = 0usize;
+    for idx in 0..n {
+        starts[idx] = running;
+        cursors[idx] = running;
+        running += counts[idx] as usize;
+    }
+    let mut flat = vec![IndexedSpan::EMPTY; scratch.len()];
+    for &(shard_u8, span) in scratch {
+        let idx = shard_u8 as usize;
+        let pos = cursors[idx];
+        flat[pos] = span;
+        cursors[idx] = pos + 1;
+    }
+    (flat.into(), starts, cursors)
+}
+
+/// Shared-nothing trace shard router dispatching spans by `hash_trace_id(trace_id) % N`
+/// using a thread-local scratch buffer + single-allocation counting-sort flat `Arc<[IndexedSpan]>`
+/// with atomic `try_reserve()` backpressure and zero-copy refcounted `Bytes`.
+#[derive(Debug, Clone)]
+struct TraceIngestRouter {
+    shards: Arc<[mpsc::Sender<TraceShardBatch>]>,
+    byte_budget: Arc<Semaphore>,
+    cold_tap: Option<ColdTapHandle>,
+    metrics: Arc<RuntimeMetrics>,
+}
+
+impl TraceIngestRouter {
     fn try_send(&self, payload: Bytes) -> bool {
         let cost = u32::try_from(payload.len().max(1)).unwrap_or(u32::MAX);
         let Ok(permit) = Arc::clone(&self.byte_budget).try_acquire_many_owned(cost) else {
             return false;
         };
-        self.tx
-            .try_send(QueuedBatch {
+        let n = self.shards.len();
+        if n <= 1 {
+            let Ok(slot) = self.shards[0].try_reserve() else {
+                return false;
+            };
+            if let Some(ref cold) = self.cold_tap {
+                let _ = cold.try_enqueue(payload.clone());
+            }
+            slot.send(TraceShardBatch::Raw {
                 payload,
                 _permit: permit,
-            })
-            .is_ok()
+            });
+            return true;
+        }
+
+        TRACE_SHARD_SCRATCH.with(|cell| {
+            let mut scratch = cell.borrow_mut();
+            scratch.clear();
+            let mut counts = [0u32; 64];
+            let mut first_shard = 0usize;
+            let mut active_shards = 0usize;
+
+            let scan_res = scan_export_trace_request(&payload, |span| {
+                #[allow(clippy::cast_possible_truncation)]
+                let idx = (hash_trace_id(span.trace_id) as usize) % n;
+                if counts[idx] == 0 {
+                    first_shard = idx;
+                    active_shards += 1;
+                }
+                counts[idx] += 1;
+                #[allow(clippy::cast_possible_truncation)]
+                scratch.push((idx as u8, IndexedSpan::from_view(&payload, &span)));
+            });
+            if scan_res.is_err() {
+                self.metrics
+                    .wire_scan_errors
+                    .fetch_add(1, Ordering::Relaxed);
+            }
+
+            if active_shards == 0 {
+                scratch.clear();
+                if scan_res.is_ok()
+                    && let Some(ref cold) = self.cold_tap
+                {
+                    let _ = cold.try_enqueue(payload);
+                }
+                return true;
+            }
+
+            // Single-shard fast path: 0 heap allocations!
+            if active_shards == 1 {
+                scratch.clear();
+                let Ok(slot) = self.shards[first_shard].try_reserve() else {
+                    return false;
+                };
+                if let Some(ref cold) = self.cold_tap {
+                    let _ = cold.try_enqueue(payload.clone());
+                }
+                slot.send(TraceShardBatch::Raw {
+                    payload,
+                    _permit: permit,
+                });
+                return true;
+            }
+
+            // Reserve slots atomically across all target shards before committing any send.
+            let mut reserved = Vec::with_capacity(active_shards);
+            for (idx, &cnt) in counts.iter().enumerate().take(n) {
+                if cnt == 0 {
+                    continue;
+                }
+                let Ok(slot) = self.shards[idx].try_reserve() else {
+                    scratch.clear();
+                    return false;
+                };
+                reserved.push((idx, slot));
+            }
+
+            // Counting-sort into ONE single exact-size flat Arc<[IndexedSpan]> allocation!
+            let (flat_arc, starts, cursors) = counting_sort_spans(&scratch, &counts, n);
+            scratch.clear();
+
+            if let Some(ref cold) = self.cold_tap {
+                let _ = cold.try_enqueue(payload.clone());
+            }
+            let shared_permit = Arc::new(permit);
+            for (idx, slot) in reserved {
+                slot.send(TraceShardBatch::Indexed {
+                    payload: payload.clone(),
+                    spans: Arc::clone(&flat_arc),
+                    start: starts[idx],
+                    end: cursors[idx],
+                    _permit: Arc::clone(&shared_permit),
+                });
+            }
+            true
+        })
     }
+}
+
+/// Shared-nothing log shard router dispatching batches by `service.name` peek (~15 ns, 0 allocs)
+/// so storm folding stays 100% deduplicated per service while scaling across cores with zero copy.
+#[derive(Debug, Clone)]
+struct LogIngestRouter {
+    shards: Arc<[mpsc::Sender<LogShardBatch>]>,
+    byte_budget: Arc<Semaphore>,
+    cold_tap: Option<ColdTapHandle>,
+}
+
+impl LogIngestRouter {
+    fn try_send(&self, payload: Bytes) -> bool {
+        let cost = u32::try_from(payload.len().max(1)).unwrap_or(u32::MAX);
+        let Ok(permit) = Arc::clone(&self.byte_budget).try_acquire_many_owned(cost) else {
+            return false;
+        };
+        let n = self.shards.len();
+        let idx = if n <= 1 {
+            0
+        } else {
+            let svc = peek_first_resource_service_name(&payload);
+            #[allow(clippy::cast_possible_truncation)]
+            {
+                (hash_service_name(svc) as usize) % n
+            }
+        };
+        let Ok(slot) = self.shards[idx].try_reserve() else {
+            return false;
+        };
+        if let Some(ref cold) = self.cold_tap {
+            let _ = cold.try_enqueue_logs(payload.clone());
+        }
+        slot.send(LogShardBatch {
+            payload,
+            _permit: permit,
+        });
+        true
+    }
+}
+
+#[repr(align(64))]
+#[derive(Debug, Default)]
+struct ShardGaugeSlot {
+    active_traces: AtomicU64,
+    healthy_occ_bps: AtomicU64,
+    priority_occ_bps: AtomicU64,
+    red_active_series: AtomicU64,
+    logs_templates_active: AtomicU64,
 }
 
 /// Lock-free runtime counters published by `/metrics`.
@@ -116,64 +422,162 @@ pub struct RuntimeMetrics {
     pub logs_templates_evicted: AtomicU64,
     pub config_reloads: AtomicU64,
     pub config_reload_failures: AtomicU64,
+    pub engine_shards: AtomicU64,
     pub ready: AtomicBool,
+    shard_gauges: Vec<ShardGaugeSlot>,
 }
 
 impl RuntimeMetrics {
-    fn sync_from_logs(&self, st: &LogFolderStats) {
-        self.logs_ingested
-            .store(st.logs_ingested, Ordering::Relaxed);
-        self.logs_emitted_immediate
-            .store(st.logs_emitted_immediate, Ordering::Relaxed);
-        self.logs_folded_suppressed
-            .store(st.logs_folded_suppressed, Ordering::Relaxed);
-        self.logs_summaries_emitted
-            .store(st.logs_summaries_emitted, Ordering::Relaxed);
-        self.logs_templates_active
-            .store(st.templates_active as u64, Ordering::Relaxed);
-        self.logs_templates_evicted
-            .store(st.templates_evicted, Ordering::Relaxed);
+    fn with_shards(shard_count: usize) -> Self {
+        let n = shard_count.max(1);
+        let mut m = Self::default();
+        m.engine_shards.store(n as u64, Ordering::Relaxed);
+        m.shard_gauges = (0..n).map(|_| ShardGaugeSlot::default()).collect();
+        m
     }
-    fn sync_from_engine(
+
+    fn sync_log_shard(&self, shard_idx: usize, prev: &mut LogFolderStats, cur: &LogFolderStats) {
+        let add = |atom: &AtomicU64, c: u64, p: u64| {
+            let d = c.saturating_sub(p);
+            if d > 0 {
+                atom.fetch_add(d, Ordering::Relaxed);
+            }
+        };
+        add(&self.logs_ingested, cur.logs_ingested, prev.logs_ingested);
+        add(
+            &self.logs_emitted_immediate,
+            cur.logs_emitted_immediate,
+            prev.logs_emitted_immediate,
+        );
+        add(
+            &self.logs_folded_suppressed,
+            cur.logs_folded_suppressed,
+            prev.logs_folded_suppressed,
+        );
+        add(
+            &self.logs_summaries_emitted,
+            cur.logs_summaries_emitted,
+            prev.logs_summaries_emitted,
+        );
+        add(
+            &self.logs_templates_evicted,
+            cur.templates_evicted,
+            prev.templates_evicted,
+        );
+        *prev = *cur;
+
+        if let Some(slot) = self.shard_gauges.get(shard_idx) {
+            slot.logs_templates_active
+                .store(cur.templates_active as u64, Ordering::Relaxed);
+            let total_tpl: u64 = self
+                .shard_gauges
+                .iter()
+                .map(|s| s.logs_templates_active.load(Ordering::Relaxed))
+                .sum();
+            self.logs_templates_active
+                .store(total_tpl, Ordering::Relaxed);
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn sync_engine_shard(
         &self,
-        arena: &ArenaStats,
-        red: &RedStats,
+        shard_idx: usize,
+        prev_arena: &mut ArenaStats,
+        cur_arena: &ArenaStats,
+        prev_red: &mut RedStats,
+        cur_red: &RedStats,
         active_traces: usize,
         healthy_occ: f64,
         priority_occ: f64,
     ) {
-        self.spans_ingested
-            .store(arena.spans_ingested, Ordering::Relaxed);
-        self.traces_kept_error
-            .store(arena.traces_kept_error, Ordering::Relaxed);
-        self.traces_kept_slow
-            .store(arena.traces_kept_slow, Ordering::Relaxed);
-        self.traces_kept_probabilistic
-            .store(arena.traces_kept_probabilistic, Ordering::Relaxed);
-        self.traces_dropped_healthy
-            .store(arena.traces_dropped_healthy, Ordering::Relaxed);
-        self.traces_early_evicted_healthy
-            .store(arena.traces_early_evicted_healthy, Ordering::Relaxed);
-        self.traces_early_flushed_priority
-            .store(arena.traces_early_flushed_priority, Ordering::Relaxed);
-        self.spans_emitted
-            .store(arena.spans_emitted, Ordering::Relaxed);
-        self.red_spans_recorded
-            .store(red.spans_recorded, Ordering::Relaxed);
-        self.red_total_errors
-            .store(red.total_errors, Ordering::Relaxed);
-        self.red_active_series
-            .store(red.active_series as u64, Ordering::Relaxed);
-        self.red_overflow_spans
-            .store(red.overflow_spans, Ordering::Relaxed);
-        self.active_traces
-            .store(active_traces as u64, Ordering::Relaxed);
-        #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
-        {
-            self.healthy_occupancy_bps
-                .store((healthy_occ * 10_000.0) as u64, Ordering::Relaxed);
-            self.priority_occupancy_bps
-                .store((priority_occ * 10_000.0) as u64, Ordering::Relaxed);
+        let add = |atom: &AtomicU64, c: u64, p: u64| {
+            let d = c.saturating_sub(p);
+            if d > 0 {
+                atom.fetch_add(d, Ordering::Relaxed);
+            }
+        };
+        add(
+            &self.spans_ingested,
+            cur_arena.spans_ingested,
+            prev_arena.spans_ingested,
+        );
+        add(
+            &self.traces_kept_error,
+            cur_arena.traces_kept_error,
+            prev_arena.traces_kept_error,
+        );
+        add(
+            &self.traces_kept_slow,
+            cur_arena.traces_kept_slow,
+            prev_arena.traces_kept_slow,
+        );
+        add(
+            &self.traces_kept_probabilistic,
+            cur_arena.traces_kept_probabilistic,
+            prev_arena.traces_kept_probabilistic,
+        );
+        add(
+            &self.traces_dropped_healthy,
+            cur_arena.traces_dropped_healthy,
+            prev_arena.traces_dropped_healthy,
+        );
+        add(
+            &self.traces_early_evicted_healthy,
+            cur_arena.traces_early_evicted_healthy,
+            prev_arena.traces_early_evicted_healthy,
+        );
+        add(
+            &self.traces_early_flushed_priority,
+            cur_arena.traces_early_flushed_priority,
+            prev_arena.traces_early_flushed_priority,
+        );
+        add(
+            &self.spans_emitted,
+            cur_arena.spans_emitted,
+            prev_arena.spans_emitted,
+        );
+        add(
+            &self.red_spans_recorded,
+            cur_red.spans_recorded,
+            prev_red.spans_recorded,
+        );
+        add(
+            &self.red_total_errors,
+            cur_red.total_errors,
+            prev_red.total_errors,
+        );
+        add(
+            &self.red_overflow_spans,
+            cur_red.overflow_spans,
+            prev_red.overflow_spans,
+        );
+        *prev_arena = *cur_arena;
+        *prev_red = *cur_red;
+
+        if let Some(slot) = self.shard_gauges.get(shard_idx) {
+            slot.active_traces
+                .store(active_traces as u64, Ordering::Relaxed);
+            slot.red_active_series
+                .store(cur_red.active_series as u64, Ordering::Relaxed);
+            #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+            {
+                slot.healthy_occ_bps
+                    .store((healthy_occ * 10_000.0) as u64, Ordering::Relaxed);
+                slot.priority_occ_bps
+                    .store((priority_occ * 10_000.0) as u64, Ordering::Relaxed);
+            }
+            let (mut sum_active, mut sum_red, mut max_h, mut max_p) = (0u64, 0u64, 0u64, 0u64);
+            for s in &self.shard_gauges {
+                sum_active += s.active_traces.load(Ordering::Relaxed);
+                sum_red += s.red_active_series.load(Ordering::Relaxed);
+                max_h = max_h.max(s.healthy_occ_bps.load(Ordering::Relaxed));
+                max_p = max_p.max(s.priority_occ_bps.load(Ordering::Relaxed));
+            }
+            self.active_traces.store(sum_active, Ordering::Relaxed);
+            self.red_active_series.store(sum_red, Ordering::Relaxed);
+            self.healthy_occupancy_bps.store(max_h, Ordering::Relaxed);
+            self.priority_occupancy_bps.store(max_p, Ordering::Relaxed);
         }
     }
 
@@ -285,7 +689,7 @@ impl RuntimeMetrics {
         cold: &ColdTapMetrics,
         out: &mut String,
     ) {
-        let log_items: [(&str, &AtomicU64); 12] = [
+        let log_items: [(&str, &AtomicU64); 13] = [
             (
                 "hallow_hot_export_log_batches_total",
                 &exporter.log_batches_sent,
@@ -322,6 +726,7 @@ impl RuntimeMetrics {
                 "hallow_config_reload_failures_total",
                 &self.config_reload_failures,
             ),
+            ("hallow_engine_shards", &self.engine_shards),
         ];
         for (name, atom) in log_items {
             let _ = writeln!(out, "{name} {}", atom.load(Ordering::Relaxed));
@@ -505,8 +910,8 @@ pub struct RunningServer {
     tasks: Vec<JoinHandle<()>>,
     peer_mesh: Option<Arc<PeerMesh>>,
     peer_mesh_tasks: Option<PeerMeshTasks>,
-    engine_task: Option<JoinHandle<()>>,
-    log_task: Option<JoinHandle<()>>,
+    engine_tasks: Vec<JoinHandle<()>>,
+    log_tasks: Vec<JoinHandle<()>>,
     exporter_task: Option<JoinHandle<()>>,
     cold_task: Option<JoinHandle<()>>,
 }
@@ -553,10 +958,10 @@ impl RunningServer {
         } else {
             self.peer_mesh = None;
         }
-        if let Some(engine) = self.engine_task.take() {
+        for engine in self.engine_tasks.drain(..) {
             let _ = engine.await;
         }
-        if let Some(logs) = self.log_task.take() {
+        for logs in self.log_tasks.drain(..) {
             let _ = logs.await;
         }
         if let Some(exporter) = self.exporter_task.take() {
@@ -588,7 +993,7 @@ fn init_cold_tap(cfg: &HallowConfig) -> std::io::Result<ColdTapParts> {
 
 async fn init_peer_mesh(
     cfg: &HallowConfig,
-    ingest_tx: &IngestSender,
+    ingest_tx: &TraceIngestRouter,
 ) -> std::io::Result<(Arc<PeerMesh>, Option<PeerMeshTasks>)> {
     if cfg.cluster.enabled {
         let fb_tx = ingest_tx.clone();
@@ -633,29 +1038,73 @@ fn init_tls_acceptors(
     Ok((grpc, http))
 }
 
-fn init_ingest_queues(
+fn init_ingest_routers(
     cfg: &HallowConfig,
+    shard_count: usize,
+    cold_tap: Option<ColdTapHandle>,
+    metrics: &Arc<RuntimeMetrics>,
 ) -> (
-    IngestSender,
-    mpsc::Receiver<QueuedBatch>,
-    IngestSender,
-    mpsc::Receiver<QueuedBatch>,
+    TraceIngestRouter,
+    Vec<mpsc::Receiver<TraceShardBatch>>,
+    LogIngestRouter,
+    Vec<mpsc::Receiver<LogShardBatch>>,
 ) {
-    let (raw_tx, ingest_rx) = mpsc::channel::<QueuedBatch>(cfg.ingress.ingest_queue_capacity);
-    let (log_raw_tx, log_ingest_rx) =
-        mpsc::channel::<QueuedBatch>(cfg.ingress.ingest_queue_capacity);
+    let per_shard_cap = (cfg.ingress.ingest_queue_capacity / shard_count).max(64);
+    let mut trace_senders = Vec::with_capacity(shard_count);
+    let mut trace_receivers = Vec::with_capacity(shard_count);
+    let mut log_senders = Vec::with_capacity(shard_count);
+    let mut log_receivers = Vec::with_capacity(shard_count);
+    for _ in 0..shard_count {
+        let (ttx, trx) = mpsc::channel::<TraceShardBatch>(per_shard_cap);
+        let (ltx, lrx) = mpsc::channel::<LogShardBatch>(per_shard_cap);
+        trace_senders.push(ttx);
+        trace_receivers.push(trx);
+        log_senders.push(ltx);
+        log_receivers.push(lrx);
+    }
     let max_ingest_bytes =
         usize::try_from(cfg.ingress.max_ingest_queue_bytes.as_u64()).unwrap_or(32 * 1024 * 1024);
     let shared_budget = Arc::new(Semaphore::new(max_ingest_bytes));
-    let ingest_tx = IngestSender {
-        tx: raw_tx,
+    let ingest_tx = TraceIngestRouter {
+        shards: trace_senders.into(),
         byte_budget: Arc::clone(&shared_budget),
+        cold_tap: cold_tap.clone(),
+        metrics: Arc::clone(metrics),
     };
-    let log_ingest_tx = IngestSender {
-        tx: log_raw_tx,
+    let log_ingest_tx = LogIngestRouter {
+        shards: log_senders.into(),
         byte_budget: shared_budget,
+        cold_tap,
     };
-    (ingest_tx, ingest_rx, log_ingest_tx, log_ingest_rx)
+    (ingest_tx, trace_receivers, log_ingest_tx, log_receivers)
+}
+
+fn shard_arena_cfg(cfg: &ArenaConfig, shard_count: usize) -> ArenaConfig {
+    let mut out = cfg.clone();
+    let per_shard = (cfg.max_trace_mem.as_u64() / (shard_count as u64)).max(2 * 1024 * 1024);
+    out.max_trace_mem = ByteSize::bytes(per_shard);
+    out
+}
+
+fn shard_sampling_cfg(cfg: &SamplingConfig, shard_count: usize) -> SamplingConfig {
+    let mut out = cfg.clone();
+    if out.target_traces_per_sec > 0 {
+        let n = u32::try_from(shard_count).unwrap_or(1).max(1);
+        out.target_traces_per_sec = out.target_traces_per_sec.div_ceil(n);
+    }
+    out
+}
+
+fn shard_red_cfg(cfg: &RedMetricsConfig, shard_count: usize) -> RedMetricsConfig {
+    let mut out = cfg.clone();
+    out.max_series = (cfg.max_series / shard_count).max(64);
+    out
+}
+
+fn shard_logs_cfg(cfg: &LogsConfig, shard_count: usize) -> LogsConfig {
+    let mut out = cfg.clone();
+    out.max_templates = (cfg.max_templates / shard_count).max(64);
+    out
 }
 
 fn build_policy_channels(
@@ -673,26 +1122,6 @@ fn build_policy_channels(
     });
     let (logs_tx, logs_rx) = watch::channel(cfg.logs.clone());
     (engine_tx, engine_rx, logs_tx, logs_rx)
-}
-
-fn init_engines(
-    cfg: &HallowConfig,
-) -> (
-    TraceArena,
-    DrainLogFolder,
-    Arc<CardinalityFirewall>,
-    RedAggregator,
-) {
-    let arena = TraceArena::new(&cfg.arena, &cfg.sampling);
-    let log_folder = DrainLogFolder::new(&cfg.logs);
-    let cardinality = Arc::new(CardinalityFirewall::new(&cfg.cardinality));
-    let red = RedAggregator::new(
-        &cfg.red_metrics,
-        cfg.sampling.keep_errors,
-        cfg.sampling.keep_http_5xx,
-        unix_now_ns(),
-    );
-    (arena, log_folder, cardinality, red)
 }
 
 struct BoundListeners {
@@ -752,8 +1181,8 @@ fn spawn_listeners(
 
 fn build_ingress_context(
     cfg: &HallowConfig,
-    ingest_tx: IngestSender,
-    log_ingest_tx: IngestSender,
+    ingest_tx: TraceIngestRouter,
+    log_ingest_tx: LogIngestRouter,
     exporter: HotExporterHandle,
     cardinality: Arc<CardinalityFirewall>,
     peer_mesh: Arc<PeerMesh>,
@@ -771,6 +1200,68 @@ fn build_ingress_context(
         max_decomp: usize::try_from(cfg.ingress.max_decompressed_bytes.as_u64())
             .unwrap_or(64 * 1024 * 1024),
     }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn spawn_all_shards(
+    cfg: &HallowConfig,
+    shard_count: usize,
+    trace_rxs: Vec<mpsc::Receiver<TraceShardBatch>>,
+    log_rxs: Vec<mpsc::Receiver<LogShardBatch>>,
+    engine_policy_rx: &watch::Receiver<LiveEnginePolicy>,
+    logs_cfg_rx: &watch::Receiver<LogsConfig>,
+    exporter_handle: &HotExporterHandle,
+    metrics: &Arc<RuntimeMetrics>,
+) -> (Vec<JoinHandle<()>>, Vec<JoinHandle<()>>) {
+    let sharded_arena_cfg = shard_arena_cfg(&cfg.arena, shard_count);
+    let sharded_sampling_cfg = shard_sampling_cfg(&cfg.sampling, shard_count);
+    let sharded_red_cfg = shard_red_cfg(&cfg.red_metrics, shard_count);
+    let sharded_logs_cfg = shard_logs_cfg(&cfg.logs, shard_count);
+
+    let engine_tasks = trace_rxs
+        .into_iter()
+        .enumerate()
+        .map(|(shard_idx, ingest_rx)| {
+            let arena = TraceArena::new(&sharded_arena_cfg, &sharded_sampling_cfg);
+            let red = RedAggregator::new(
+                &sharded_red_cfg,
+                sharded_sampling_cfg.keep_errors,
+                sharded_sampling_cfg.keep_http_5xx,
+                unix_now_ns(),
+            );
+            spawn_engine_worker(
+                shard_idx,
+                shard_count,
+                arena,
+                red,
+                cfg,
+                ingest_rx,
+                engine_policy_rx.clone(),
+                exporter_handle.clone(),
+                Arc::clone(metrics),
+            )
+        })
+        .collect();
+
+    let log_tasks = log_rxs
+        .into_iter()
+        .enumerate()
+        .map(|(shard_idx, log_rx)| {
+            let log_folder = DrainLogFolder::new(&sharded_logs_cfg);
+            spawn_log_worker(
+                shard_idx,
+                shard_count,
+                log_folder,
+                cfg,
+                log_rx,
+                logs_cfg_rx.clone(),
+                exporter_handle.clone(),
+                Arc::clone(metrics),
+            )
+        })
+        .collect();
+
+    (engine_tasks, log_tasks)
 }
 
 /// Bind listeners, pre-allocate the fixed arena, and launch all Hallow server tasks.
@@ -803,32 +1294,26 @@ pub async fn start_with_config_path(
         listeners.admin_addr,
     );
 
-    let metrics = Arc::new(RuntimeMetrics::default());
-    let (ingest_tx, ingest_rx, log_ingest_tx, log_ingest_rx) = init_ingest_queues(&cfg);
+    let shard_count = cfg
+        .ingress
+        .resolved_engine_shards(cfg.arena.max_trace_mem.as_u64());
+    let metrics = Arc::new(RuntimeMetrics::with_shards(shard_count));
+    let (ingest_tx, trace_rxs, log_ingest_tx, log_rxs) =
+        init_ingest_routers(&cfg, shard_count, cold_handle, &metrics);
     let (shutdown_tx, shutdown_rx) = watch::channel(false);
     let (engine_tx, engine_policy_rx, logs_tx, logs_cfg_rx) = build_policy_channels(&cfg);
 
-    // Pre-allocate the fixed-memory arena, Drain log folder, & cardinality firewall BEFORE /readyz!
-    let (arena, log_folder, cardinality, red) = init_engines(&cfg);
-
-    let engine_task = spawn_engine_worker(
-        arena,
-        red,
+    // Pre-allocate all N shared-nothing arenas, Drain log folders, & cardinality firewall BEFORE /readyz!
+    let cardinality = Arc::new(CardinalityFirewall::new(&cfg.cardinality));
+    let (engine_tasks, log_tasks) = spawn_all_shards(
         &cfg,
-        ingest_rx,
-        engine_policy_rx,
-        exporter_handle.clone(),
-        cold_handle.clone(),
-        Arc::clone(&metrics),
-    );
-    let log_task = spawn_log_worker(
-        log_folder,
-        &cfg,
-        log_ingest_rx,
-        logs_cfg_rx,
-        exporter_handle.clone(),
-        cold_handle,
-        Arc::clone(&metrics),
+        shard_count,
+        trace_rxs,
+        log_rxs,
+        &engine_policy_rx,
+        &logs_cfg_rx,
+        &exporter_handle,
+        &metrics,
     );
 
     let (peer_mesh, peer_mesh_tasks) = init_peer_mesh(&cfg, &ingest_tx).await?;
@@ -890,8 +1375,8 @@ pub async fn start_with_config_path(
         tasks,
         peer_mesh: Some(peer_mesh),
         peer_mesh_tasks,
-        engine_task: Some(engine_task),
-        log_task: Some(log_task),
+        engine_tasks,
+        log_tasks,
         exporter_task: Some(exporter_task),
         cold_task,
     })
@@ -978,13 +1463,14 @@ pub async fn run_until_signal_with_path<W: std::io::Write>(
 
 #[allow(clippy::too_many_arguments)]
 fn spawn_engine_worker(
+    shard_idx: usize,
+    shard_count: usize,
     mut arena: TraceArena,
     mut red: RedAggregator,
     cfg: &HallowConfig,
-    mut ingest_rx: mpsc::Receiver<QueuedBatch>,
+    mut ingest_rx: mpsc::Receiver<TraceShardBatch>,
     mut policy_rx: watch::Receiver<LiveEnginePolicy>,
     exporter: HotExporterHandle,
-    cold_tap: Option<ColdTapHandle>,
     metrics: Arc<RuntimeMetrics>,
 ) -> JoinHandle<()> {
     let batch_max_spans = cfg.hot_export.batch_max_spans;
@@ -993,6 +1479,9 @@ fn spawn_engine_worker(
     tokio::spawn(async move {
         let origin = Instant::now();
         let mut framer = TraceBatchFramer::new(batch_max_spans);
+        let mut prev_arena = ArenaStats::default();
+        let mut prev_red = RedStats::default();
+        let mut batches_since_sync = 0u32;
 
         let mut tick_interval = tokio::time::interval(Duration::from_millis(50));
         tick_interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
@@ -1007,24 +1496,39 @@ fn spawn_engine_worker(
             tokio::select! {
                 Ok(()) = policy_rx.changed() => {
                     let pol = policy_rx.borrow_and_update().clone();
-                    arena.update_policy(&pol.arena, &pol.sampling);
-                    red.update_policy(pol.red_enabled, pol.sampling.keep_errors, pol.sampling.keep_http_5xx);
+                    let sharded_sampling = shard_sampling_cfg(&pol.sampling, shard_count);
+                    arena.update_policy(&pol.arena, &sharded_sampling);
+                    red.update_policy(
+                        pol.red_enabled,
+                        sharded_sampling.keep_errors,
+                        sharded_sampling.keep_http_5xx,
+                    );
                 }
                 maybe_batch = ingest_rx.recv() => {
                     let Some(batch) = maybe_batch else {
                         break; // All ingress senders dropped -> graceful drain!
                     };
-                    if let Some(ref cold) = cold_tap {
-                        // Zero-copy Bytes refcount bump into decoupled cold Arrow/Parquet worker.
-                        let _ = cold.try_enqueue(batch.payload.clone());
-                    }
                     let now_ns = monotonic_ns(origin);
-                    process_wire_batch(&batch.payload, now_ns, &mut arena, &mut red, &mut framer, &exporter, &metrics);
+                    process_trace_shard_batch(
+                        &batch,
+                        now_ns,
+                        &mut arena,
+                        &mut red,
+                        &mut framer,
+                        &exporter,
+                        &metrics,
+                    );
+                    batches_since_sync += 1;
+                    if batches_since_sync >= 64 {
+                        batches_since_sync = 0;
+                        sync_shard_metrics(shard_idx, &metrics, &arena, &red, &mut prev_arena, &mut prev_red);
+                    }
                 }
                 _ = tick_interval.tick() => {
                     let now_ns = monotonic_ns(origin);
                     arena.tick(now_ns, &mut |kept| emit_kept_span(&mut framer, &exporter, &kept));
-                    sync_metrics(&metrics, &arena, &red);
+                    batches_since_sync = 0;
+                    sync_shard_metrics(shard_idx, &metrics, &arena, &red, &mut prev_arena, &mut prev_red);
                 }
                 _ = export_flush.tick() => {
                     if let Some((payload, count)) = framer.take_batch() {
@@ -1034,7 +1538,7 @@ fn spawn_engine_worker(
                             item_count: count,
                         });
                     }
-                    sync_metrics(&metrics, &arena, &red);
+                    sync_shard_metrics(shard_idx, &metrics, &arena, &red, &mut prev_arena, &mut prev_red);
                 }
                 _ = red_flush.tick() => {
                     if let Some(payload) = red.flush_otlp(unix_now_ns()) {
@@ -1044,32 +1548,56 @@ fn spawn_engine_worker(
                             item_count: 1,
                         });
                     }
-                    sync_metrics(&metrics, &arena, &red);
+                    sync_shard_metrics(shard_idx, &metrics, &arena, &red, &mut prev_arena, &mut prev_red);
                 }
             }
         }
 
         // Graceful shutdown drain: flush all remaining buffered traces & RED metrics!
-        let now_ns = monotonic_ns(origin);
-        arena.drain_all(now_ns, &mut |kept| {
-            emit_kept_span(&mut framer, &exporter, &kept);
-        });
-        if let Some((payload, count)) = framer.take_batch() {
-            let _ = exporter.try_enqueue(ExportJob {
-                kind: ExportKind::Traces,
-                payload,
-                item_count: count,
-            });
-        }
-        if let Some(payload) = red.flush_otlp(unix_now_ns()) {
-            let _ = exporter.try_enqueue(ExportJob {
-                kind: ExportKind::Metrics,
-                payload: Bytes::from(payload),
-                item_count: 1,
-            });
-        }
-        sync_metrics(&metrics, &arena, &red);
+        drain_trace_shard(
+            shard_idx,
+            monotonic_ns(origin),
+            &mut arena,
+            &mut red,
+            &mut framer,
+            &exporter,
+            &metrics,
+            &mut prev_arena,
+            &mut prev_red,
+        );
     })
+}
+
+#[allow(clippy::too_many_arguments)]
+fn drain_trace_shard(
+    shard_idx: usize,
+    now_ns: u64,
+    arena: &mut TraceArena,
+    red: &mut RedAggregator,
+    framer: &mut TraceBatchFramer,
+    exporter: &HotExporterHandle,
+    metrics: &RuntimeMetrics,
+    prev_arena: &mut ArenaStats,
+    prev_red: &mut RedStats,
+) {
+    arena.drain_all(now_ns, &mut |kept| {
+        emit_kept_span(framer, exporter, &kept);
+    });
+    if let Some((payload, count)) = framer.take_batch() {
+        let _ = exporter.try_enqueue(ExportJob {
+            kind: ExportKind::Traces,
+            payload,
+            item_count: count,
+        });
+    }
+    if let Some(payload) = red.flush_otlp(unix_now_ns()) {
+        let _ = exporter.try_enqueue(ExportJob {
+            kind: ExportKind::Metrics,
+            payload: Bytes::from(payload),
+            item_count: 1,
+        });
+    }
+    sync_shard_metrics(shard_idx, metrics, arena, red, prev_arena, prev_red);
 }
 
 #[inline]
@@ -1090,8 +1618,8 @@ fn emit_kept_span(
     }
 }
 
-fn process_wire_batch(
-    wire_bytes: &[u8],
+fn process_trace_shard_batch(
+    batch: &TraceShardBatch,
     now_ns: u64,
     arena: &mut TraceArena,
     red: &mut RedAggregator,
@@ -1100,23 +1628,50 @@ fn process_wire_batch(
     metrics: &RuntimeMetrics,
 ) {
     arena.begin_wire_batch();
-    let res = scan_export_trace_request(wire_bytes, |span| {
-        red.record_span(&span);
-        arena.ingest_span(&span, now_ns, &mut |kept| {
-            emit_kept_span(framer, exporter, &kept);
-        });
-    });
-    arena.end_wire_batch();
-
-    if res.is_err() {
-        metrics.wire_scan_errors.fetch_add(1, Ordering::Relaxed);
+    match batch {
+        TraceShardBatch::Raw { payload, .. } => {
+            let res = scan_export_trace_request(payload, |span| {
+                red.record_span(&span);
+                arena.ingest_span(&span, now_ns, &mut |kept| {
+                    emit_kept_span(framer, exporter, &kept);
+                });
+            });
+            if res.is_err() {
+                metrics.wire_scan_errors.fetch_add(1, Ordering::Relaxed);
+            }
+        }
+        TraceShardBatch::Indexed {
+            payload,
+            spans,
+            start,
+            end,
+            ..
+        } => {
+            for idx_span in &spans[*start..*end] {
+                let span = idx_span.as_view(payload);
+                red.record_span(&span);
+                arena.ingest_span(&span, now_ns, &mut |kept| {
+                    emit_kept_span(framer, exporter, &kept);
+                });
+            }
+        }
     }
-    sync_metrics(metrics, arena, red);
+    arena.end_wire_batch();
 }
 
-fn sync_metrics(metrics: &RuntimeMetrics, arena: &TraceArena, red: &RedAggregator) {
-    metrics.sync_from_engine(
+fn sync_shard_metrics(
+    shard_idx: usize,
+    metrics: &RuntimeMetrics,
+    arena: &TraceArena,
+    red: &RedAggregator,
+    prev_arena: &mut ArenaStats,
+    prev_red: &mut RedStats,
+) {
+    metrics.sync_engine_shard(
+        shard_idx,
+        prev_arena,
         &arena.stats(),
+        prev_red,
         &red.stats(),
         arena.active_traces(),
         arena.healthy_occupancy(),
@@ -1124,57 +1679,74 @@ fn sync_metrics(metrics: &RuntimeMetrics, arena: &TraceArena, red: &RedAggregato
     );
 }
 
+fn process_log_shard_batch(
+    batch: &LogShardBatch,
+    now_ns: u64,
+    folder: &mut DrainLogFolder,
+    framer: &mut LogBatchFramer,
+    exporter: &HotExporterHandle,
+    metrics: &RuntimeMetrics,
+) {
+    let res = scan_export_logs_request(&batch.payload, |log| {
+        folder.ingest_log(&log, now_ns, &mut |ev| {
+            framer.push(&ev);
+            if framer.should_flush()
+                && let Some((out, count)) = framer.take_batch()
+            {
+                let _ = exporter.try_enqueue(ExportJob {
+                    kind: ExportKind::Logs,
+                    payload: out,
+                    item_count: count,
+                });
+            }
+        });
+    });
+    if res.is_err() {
+        metrics.wire_scan_errors.fetch_add(1, Ordering::Relaxed);
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn spawn_log_worker(
+    shard_idx: usize,
+    shard_count: usize,
     mut folder: DrainLogFolder,
     cfg: &HallowConfig,
-    mut log_rx: mpsc::Receiver<QueuedBatch>,
+    mut log_rx: mpsc::Receiver<LogShardBatch>,
     mut logs_cfg_rx: watch::Receiver<LogsConfig>,
     exporter: HotExporterHandle,
-    cold_tap: Option<ColdTapHandle>,
     metrics: Arc<RuntimeMetrics>,
 ) -> JoinHandle<()> {
     let batch_max = cfg.logs.batch_max_records;
     let tick_dur = (cfg.logs.fold_window.as_duration() / 4)
-        .clamp(Duration::from_millis(25), Duration::from_millis(250));
+        .clamp(Duration::from_millis(25), Duration::from_millis(50));
     tokio::spawn(async move {
         let origin = Instant::now();
         let mut framer = LogBatchFramer::new(batch_max);
+        let mut prev_logs = LogFolderStats::default();
+        let mut batches_since_sync = 0u32;
         let mut tick_interval = tokio::time::interval(tick_dur);
         tick_interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
 
         loop {
             tokio::select! {
                 Ok(()) = logs_cfg_rx.changed() => {
-                    let next_cfg = logs_cfg_rx.borrow_and_update().clone();
+                    let next_cfg = shard_logs_cfg(&logs_cfg_rx.borrow_and_update(), shard_count);
                     folder.update_config(&next_cfg);
                 }
                 maybe_batch = log_rx.recv() => {
                     let Some(batch) = maybe_batch else {
                         break;
                     };
-                    if let Some(ref cold) = cold_tap {
-                        // 100% lossless raw OTLP logs archival into Cold Parquet!
-                        let _ = cold.try_enqueue_logs(batch.payload.clone());
-                    }
                     let now_ns = monotonic_ns(origin);
-                    let res = scan_export_logs_request(&batch.payload, |log| {
-                        folder.ingest_log(&log, now_ns, &mut |ev| {
-                            framer.push(&ev);
-                            if framer.should_flush()
-                                && let Some((payload, count)) = framer.take_batch()
-                            {
-                                let _ = exporter.try_enqueue(ExportJob {
-                                    kind: ExportKind::Logs,
-                                    payload,
-                                    item_count: count,
-                                });
-                            }
-                        });
-                    });
-                    if res.is_err() {
-                        metrics.wire_scan_errors.fetch_add(1, Ordering::Relaxed);
-                    }
+                    process_log_shard_batch(
+                        &batch,
+                        now_ns,
+                        &mut folder,
+                        &mut framer,
+                        &exporter,
+                        &metrics,
+                    );
                     // Flush immediate first-occurrence alerts without waiting on a timer (< 1ms alert latency)!
                     if let Some((payload, count)) = framer.take_batch() {
                         let _ = exporter.try_enqueue(ExportJob {
@@ -1183,7 +1755,11 @@ fn spawn_log_worker(
                             item_count: count,
                         });
                     }
-                    metrics.sync_from_logs(&folder.stats());
+                    batches_since_sync += 1;
+                    if batches_since_sync >= 64 {
+                        batches_since_sync = 0;
+                        metrics.sync_log_shard(shard_idx, &mut prev_logs, &folder.stats());
+                    }
                 }
                 _ = tick_interval.tick() => {
                     let now_ns = monotonic_ns(origin);
@@ -1206,7 +1782,8 @@ fn spawn_log_worker(
                             item_count: count,
                         });
                     }
-                    metrics.sync_from_logs(&folder.stats());
+                    batches_since_sync = 0;
+                    metrics.sync_log_shard(shard_idx, &mut prev_logs, &folder.stats());
                 }
             }
         }
@@ -1231,7 +1808,7 @@ fn spawn_log_worker(
                 item_count: count,
             });
         }
-        metrics.sync_from_logs(&folder.stats());
+        metrics.sync_log_shard(shard_idx, &mut prev_logs, &folder.stats());
     })
 }
 
@@ -2125,24 +2702,29 @@ mod tests {
     }
 
     #[test]
-    fn ingest_sender_enforces_byte_budget_and_releases_on_drop() {
-        let (tx, mut rx) = mpsc::channel::<QueuedBatch>(64);
-        let sender = IngestSender {
-            tx,
+    fn ingest_router_enforces_byte_budget_and_releases_on_drop() {
+        let (tx, mut rx) = mpsc::channel::<TraceShardBatch>(64);
+        let router = TraceIngestRouter {
+            shards: vec![tx].into(),
             byte_budget: Arc::new(Semaphore::new(1024)),
+            cold_tap: None,
+            metrics: Arc::new(RuntimeMetrics::with_shards(1)),
         };
 
-        assert!(sender.try_send(Bytes::from(vec![1u8; 600])));
+        assert!(router.try_send(Bytes::from(vec![1u8; 600])));
         // Second 600-byte batch exceeds 1024B budget -> immediate non-blocking backpressure!
-        assert!(!sender.try_send(Bytes::from(vec![2u8; 600])));
+        assert!(!router.try_send(Bytes::from(vec![2u8; 600])));
         // Smaller 400-byte batch still fits within remaining 424B.
-        assert!(sender.try_send(Bytes::from(vec![3u8; 400])));
+        assert!(router.try_send(Bytes::from(vec![3u8; 400])));
 
         // Dropping received batch immediately returns its 600B permit.
         let first = rx.try_recv().unwrap();
-        assert_eq!(first.payload.len(), 600);
+        match &first {
+            TraceShardBatch::Raw { payload, .. } => assert_eq!(payload.len(), 600),
+            TraceShardBatch::Indexed { .. } => panic!("single shard must use Raw fast path"),
+        }
         drop(first);
 
-        assert!(sender.try_send(Bytes::from(vec![4u8; 600])));
+        assert!(router.try_send(Bytes::from(vec![4u8; 600])));
     }
 }

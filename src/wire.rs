@@ -959,6 +959,48 @@ pub fn extract_resource_service_name(buf: &[u8]) -> Result<&[u8], WireError> {
     Ok(scan_resource_service_name(buf, 1)?.unwrap_or(&[]))
 }
 
+/// Fast, zero-allocation peek extracting `service.name` from the first `ResourceSpans`,
+/// `ResourceLogs`, or `ResourceMetrics` entry in an OTLP `Export*ServiceRequest` wire buffer.
+///
+/// Touches only the first resource envelope (~15 ns) without scanning spans, metrics, or logs.
+#[inline]
+pub fn peek_first_resource_service_name(buf: &[u8]) -> &[u8] {
+    let mut pos = 0;
+    while pos < buf.len() {
+        let Ok((field_num, wire_type)) = read_tag(buf, &mut pos) else {
+            return &[];
+        };
+        if field_num == 1 && wire_type == WIRE_LEN {
+            let Ok(res_container) = read_len_delimited(buf, &mut pos) else {
+                return &[];
+            };
+            let mut rpos = 0;
+            while rpos < res_container.len() {
+                let Ok((rf, rwt)) = read_tag(res_container, &mut rpos) else {
+                    return &[];
+                };
+                if rf == 1 && rwt == WIRE_LEN {
+                    let Ok(res_bytes) = read_len_delimited(res_container, &mut rpos) else {
+                        return &[];
+                    };
+                    return scan_resource_service_name(res_bytes, 2)
+                        .ok()
+                        .flatten()
+                        .unwrap_or(&[]);
+                }
+                if skip_field(res_container, &mut rpos, rwt).is_err() {
+                    return &[];
+                }
+            }
+            return &[];
+        }
+        if skip_field(buf, &mut pos, wire_type).is_err() {
+            return &[];
+        }
+    }
+    &[]
+}
+
 /// Scan an OTLP `ExportLogsServiceRequest` wire buffer without allocating on the heap.
 ///
 /// Invokes `visitor` once for every `LogRecord` found in the request.

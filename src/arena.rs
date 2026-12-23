@@ -1710,20 +1710,20 @@ fn floor_pow2(n: usize) -> usize {
 }
 
 fn compute_layout(total_budget: usize) -> ArenaLayout {
-    let budget = total_budget.max(16 * 1024 * 1024);
+    let budget = total_budget.max(2 * 1024 * 1024);
 
     // ~8% for 64-byte TraceSlot table (largest power of two <= 8%)
     let trace_slots_raw = (budget / 12) / 64;
-    let trace_table_slots = floor_pow2(trace_slots_raw.max(1024));
+    let trace_table_slots = floor_pow2(trace_slots_raw.max(256));
     let trace_table_bytes = trace_table_slots * 64;
 
     // ~2% for 32-byte DecisionCache (largest power of two <= 2%)
     let decision_slots_raw = (budget / 50) / 32;
-    let decision_cache_slots = floor_pow2(decision_slots_raw.max(1024));
+    let decision_cache_slots = floor_pow2(decision_slots_raw.max(256));
     let decision_bytes = decision_cache_slots * 32;
 
     // ~2% for EnvelopeInternTable byte arena
-    let envelope_bytes = ((budget / 50) & !7).max(64 * 1024);
+    let envelope_bytes = ((budget / 50) & !7).max(32 * 1024);
 
     // Reserve fixed overhead, then split remaining ~88% into 20% Priority + 68% Healthy
     let overhead = trace_table_bytes + decision_bytes + envelope_bytes;

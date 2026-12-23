@@ -288,6 +288,8 @@ pub struct IngressConfig {
     pub max_decompressed_bytes: ByteSize,
     pub ingest_queue_capacity: usize,
     pub max_ingest_queue_bytes: ByteSize,
+    /// Number of shared-nothing per-core engine shards (`0` = auto-detect available CPU cores).
+    pub engine_shards: usize,
     /// Graceful HTTP/2 `GOAWAY` & HTTP/1.1 keep-alive connection drain timeout on `SIGTERM`.
     pub shutdown_grace_period: HumanDuration,
     /// Optional Bearer token required on `POST /-/reload` (empty = unauthenticated).
@@ -307,6 +309,7 @@ impl Default for IngressConfig {
             max_decompressed_bytes: ByteSize::bytes(64 * MIB),
             ingest_queue_capacity: 4096,
             max_ingest_queue_bytes: ByteSize::bytes(32 * MIB),
+            engine_shards: 0,
             shutdown_grace_period: HumanDuration::from_duration(Duration::from_secs(5)),
             admin_auth_token: String::new(),
             admin_auth_token_env: String::new(),
@@ -331,6 +334,23 @@ impl IngressConfig {
             None
         } else {
             Some(lit.to_owned())
+        }
+    }
+
+    /// Resolve the active number of shared-nothing engine shards (`1..=64`), bounded so every
+    /// trace arena shard receives at least `4 MiB` of fixed slab memory.
+    ///
+    /// Auto (`0`) reserves half of available cores for engine shards (floored to a power of two
+    /// in `1..=16`) so ingress/TLS/decompression and sharded arenas never oversubscribe cores.
+    pub fn resolved_engine_shards(&self, max_trace_mem: u64) -> usize {
+        let max_by_mem = usize::try_from((max_trace_mem / (4 * MIB)).max(1)).unwrap_or(64);
+        if self.engine_shards > 0 {
+            self.engine_shards.min(max_by_mem).max(1)
+        } else {
+            let cpus = std::thread::available_parallelism().map_or(1, std::num::NonZeroUsize::get);
+            let target = (cpus / 2).clamp(1, 16);
+            let pow2 = 1usize << (usize::BITS - 1 - target.leading_zeros());
+            pow2.min(max_by_mem).max(1)
         }
     }
 }
@@ -769,6 +789,7 @@ impl HallowConfig {
             || self.ingress.max_decompressed_bytes != next.ingress.max_decompressed_bytes
             || self.ingress.ingest_queue_capacity != next.ingress.ingest_queue_capacity
             || self.ingress.max_ingest_queue_bytes != next.ingress.max_ingest_queue_bytes
+            || self.ingress.engine_shards != next.ingress.engine_shards
             || self.ingress.shutdown_grace_period != next.ingress.shutdown_grace_period
             || self.ingress.admin_auth_token != next.ingress.admin_auth_token
             || self.ingress.admin_auth_token_env != next.ingress.admin_auth_token_env
@@ -894,6 +915,12 @@ impl HallowConfig {
         if q_bytes < req || q_bytes > MAX_INGEST_QUEUE_BYTES {
             errors.push(format!(
                 "ingress.max_ingest_queue_bytes ({q_bytes}) must be >= max_request_bytes ({req}) and <= 512MiB"
+            ));
+        }
+        if ing.engine_shards > 64 {
+            errors.push(format!(
+                "ingress.engine_shards ({}) must be within 0..=64 (0 = auto)",
+                ing.engine_shards
             ));
         }
         let grace = ing.shutdown_grace_period.as_duration();
@@ -1773,6 +1800,17 @@ batch_max_records = 256
 
         let errs = base.check_reload_compatibility(&bad).unwrap_err();
         assert_eq!(errs.len(), 11);
+
+        let mut shard_bad = base.clone();
+        shard_bad.ingress.engine_shards = 4;
+        assert!(base.check_reload_compatibility(&shard_bad).is_err());
+        assert_eq!(shard_bad.ingress.resolved_engine_shards(512 * MIB), 4);
+        assert_eq!(shard_bad.ingress.resolved_engine_shards(8 * MIB), 2);
+        assert!(base.ingress.resolved_engine_shards(512 * MIB) >= 1);
+
+        let mut invalid_shards = base;
+        invalid_shards.ingress.engine_shards = 65;
+        assert!(invalid_shards.validate().is_err());
     }
 
     impl HumanDuration {

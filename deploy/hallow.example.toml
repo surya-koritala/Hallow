@@ -13,6 +13,8 @@ max_request_bytes = "8MiB"
 max_decompressed_bytes = "16MiB"
 ingest_queue_capacity = 2048
 max_ingest_queue_bytes = "16MiB"
+# Shared-nothing per-core engine shards (`0` = auto-detect available CPU cores)
+engine_shards = 0
 shutdown_grace_period = "5s"
 # Optional Bearer token protecting POST /-/reload (prefer env var in Kubernetes)
 # admin_auth_token_env = "HALLOW_ADMIN_TOKEN"

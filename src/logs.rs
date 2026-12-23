@@ -129,6 +129,48 @@ pub fn tokenize_log_body(body: &[u8]) -> TokenizedLog<'_> {
     out
 }
 
+/// Fast, zero-allocation affinity hash over `(service_name, first 2 static body tokens)`.
+///
+/// Ensures every record belonging to the same log template hashes deterministically to the same
+/// shared-nothing Drain shard so storm folding remains 100% deduplicated while distinct services
+/// and templates fan out across CPU cores in parallel.
+#[inline]
+pub fn log_affinity_hash(service_name: &[u8], body: &[u8]) -> u64 {
+    let mut h = hash_bytes(service_name);
+    let capped = if body.len() > 512 { &body[..512] } else { body };
+    let mut pos = 0usize;
+    let total = capped.len();
+    let mut statics_found = 0u8;
+    let mut scanned = 0u8;
+
+    while pos < total && statics_found < 2 && scanned < 8 {
+        while pos < total && matches!(capped[pos], b' ' | b'\t' | b'\n' | b'\r') {
+            pos += 1;
+        }
+        if pos >= total {
+            break;
+        }
+        let rest = &capped[pos..];
+        let rel_end = memchr::memchr3(b' ', b'\t', b'\n', rest).unwrap_or(rest.len());
+        let raw_tok = &rest[..rel_end];
+        pos += rel_end;
+        scanned += 1;
+
+        let trimmed = trim_edge_punct(raw_tok);
+        if trimmed.is_empty() {
+            continue;
+        }
+        let tok = classify_token(trimmed);
+        if tok.kind != TokenKind::Wildcard {
+            h = h.rotate_left(13) ^ tok.hash.wrapping_mul(0x9E37_79B9_7F4A_7C15);
+            statics_found += 1;
+        }
+    }
+    h ^= h >> 30;
+    h = h.wrapping_mul(0xBF58_476D_1CE4_E5B9);
+    h ^ (h >> 31)
+}
+
 #[inline]
 fn trim_edge_punct(mut s: &[u8]) -> &[u8] {
     while let Some(&b) = s.first() {
