@@ -1,0 +1,1 @@
+{"sut":"otelcol-contrib","scenario":"storm-http-256mib","protocol":"http","mem_limit_mib":256,"num_traces":100000,"baseline_rss_kib":165888,"peak_rss_kib":382096,"post_rss_kib":198480,"exit_code":0}

@@ -1,0 +1,9 @@
+{
+  "scenario": "storm-grpc",
+  "protocol": "grpc",
+  "traces": 125000,
+  "baseline_rss_kib": 12000,
+  "peak_rss_kib": 93920,
+  "post_rss_kib": 93984,
+  "sigterm_exit_code": 0
+}

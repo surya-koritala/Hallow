@@ -1,0 +1,120 @@
+# Example production Hallow configuration (drop-in OTLP :4317 gRPC / :4318 HTTP).
+
+[logging]
+# Structured JSON operational logs on stderr: "off", "error", "warn", "info", "debug" (live-reloadable)
+level = "info"
+rate_limit_interval = "1s"
+
+[ingress]
+grpc_addr = "0.0.0.0:4317"
+http_addr = "0.0.0.0:4318"
+admin_addr = "0.0.0.0:9090"
+max_request_bytes = "8MiB"
+max_decompressed_bytes = "16MiB"
+ingest_queue_capacity = 2048
+max_ingest_queue_bytes = "16MiB"
+shutdown_grace_period = "5s"
+# Optional Bearer token protecting POST /-/reload (prefer env var in Kubernetes)
+# admin_auth_token_env = "HALLOW_ADMIN_TOKEN"
+# Optional pure-Rust TLS / mutual TLS (mTLS) on :4317 gRPC & :4318 HTTP
+# [ingress.tls]
+# enabled = true
+# cert_path = "/etc/hallow/certs/server.pem"
+# key_path = "/etc/hallow/certs/server-key.pem"
+# client_ca_path = "/etc/hallow/certs/client-ca.pem" # omit for server-only TLS
+
+[arena]
+max_trace_mem = "256MiB"
+decision_wait = "10s"
+late_span_window = "5s"
+
+[sampling]
+keep_errors = true
+keep_http_5xx = true
+latency_threshold = "2s"
+probabilistic_rate = 0.05
+# Set > 0 to switch healthy traces to per-route EMA adaptive budgeting (e.g., 5000).
+target_traces_per_sec = 0
+
+[red_metrics]
+enabled = true
+flush_interval = "10s"
+max_series = 10000
+
+[hot_export]
+endpoint = "http://jaeger:4317"
+protocol = "grpc"
+batch_max_spans = 2048
+flush_interval = "1s"
+timeout = "5s"
+queue_capacity = 2048
+max_retries = 5
+# Optional outbound TLS / mTLS for https:// hot collectors
+# [hot_export.tls]
+# ca_path = "/etc/hallow/certs/upstream-ca.pem"
+# cert_path = "/etc/hallow/certs/client.pem"
+# key_path = "/etc/hallow/certs/client-key.pem"
+#
+# Optional per-signal destination overrides (Traces -> Tempo/Jaeger, Metrics -> Mimir, Logs -> Loki)
+# [hot_export.traces]
+# endpoint = "http://tempo:4317"
+# protocol = "grpc"
+# [hot_export.metrics]
+# endpoint = "https://mimir.example.com/otlp"
+# protocol = "http"
+# headers = { "X-Scope-OrgID" = "prod" }
+# [hot_export.logs]
+# endpoint = "https://loki.example.com/otlp"
+# protocol = "http"
+# headers = { "Authorization" = "Bearer <token>" }
+#
+# Optional bounded CRC-32 disk WAL so kept error traces survive vendor outages & pod restarts
+# [hot_export.wal]
+# enabled = true
+# dir = "/data/hallow-wal"
+# max_disk_bytes = "2GiB"
+# segment_bytes = "8MiB"
+# replay_interval = "1s"
+
+[cold_tap]
+enabled = true
+destination = "file:///data/hallow-cold"
+node_id = "hallow-local-0"
+zstd_level = 3
+max_rows = 65536
+max_bytes = "32MiB"
+flush_interval = "15s"
+
+[cardinality]
+enabled = true
+max_cardinality_mem = "16MiB"
+default_max_label_cardinality = 1000
+window_interval = "1h"
+# Modes: "rewrite_overflow" (replaces offending values with "__overflow__"), "drop_tag", or "audit_only"
+action = "rewrite_overflow"
+allowlist_keys = ["service.name", "env", "deployment.environment", "http.method", "http.status_code", "status", "route"]
+# [cardinality.metric_overrides]
+# "http.server.requests" = 500
+
+[logs]
+enabled = true
+max_templates = 4096
+fold_window = "5s"
+similarity_threshold = 0.5
+max_children_per_node = 64
+passthrough_severity_min = 0
+batch_max_records = 512
+
+[cluster]
+# Set enabled = true for single-tier multi-node horizontal tail-sampling (Maglev consistent hashing)
+enabled = false
+self_id = "hallow-0"
+# dns_discovery = "hallow-headless.observability.svc.cluster.local"
+# [[cluster.peers]]
+# id = "hallow-0"
+# otlp_endpoint = "https://10.0.1.10:4318"
+# admin_endpoint = "http://10.0.1.10:9090"
+# [cluster.tls]
+# ca_path = "/etc/hallow/certs/cluster-ca.pem"
+# cert_path = "/etc/hallow/certs/peer-client.pem"
+# key_path = "/etc/hallow/certs/peer-client-key.pem"

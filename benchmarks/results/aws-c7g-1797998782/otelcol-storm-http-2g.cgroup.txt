@@ -1,0 +1,14 @@
+unit=bench-otelcol-storm-http-2g
+memory_peak_bytes=920309760
+memory_peak_mib=877.7
+memory_current_bytes=919756800
+oom_events=0
+oom_kills=0
+service_result=success
+exec_status=0
+---LOG_TAIL---
+	go.opentelemetry.io/collector/exporter/exporterhelper@v0.167.0/internal/queuebatch/disabled_batcher.go:23
+go.opentelemetry.io/collector/exporter/exporterhelper/internal/queue.(*asyncQueue[...]).Start.func1
+	go.opentelemetry.io/collector/exporter/exporterhelper@v0.167.0/internal/queue/async_queue.go:45
+sync.(*WaitGroup).Go.func1
+	sync/waitgroup.go:258

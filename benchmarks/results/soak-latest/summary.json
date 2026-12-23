@@ -1,0 +1,19 @@
+{
+  "waves": 18,
+  "duration_secs": 143,
+  "total_events": 2970000,
+  "avg_wave_throughput_eps": 8796267.6,
+  "startup_rss_mib": 32.0,
+  "warm_rss_mib": 245.86,
+  "final_rss_mib": 252.64,
+  "peak_rss_mib": 257.95,
+  "warm_to_final_rss_drift_pct": 2.76,
+  "min_error_recall_pct": 100.0,
+  "min_slow_recall_pct": 100.0,
+  "total_failed_requests": 0,
+  "cold_parquet_spans_expected": 1080000,
+  "cold_parquet_spans_verified": 1080000,
+  "cold_parquet_logs_expected": 900000,
+  "cold_parquet_logs_verified": 900000,
+  "cold_parquet_disk_mib": 39.28
+}

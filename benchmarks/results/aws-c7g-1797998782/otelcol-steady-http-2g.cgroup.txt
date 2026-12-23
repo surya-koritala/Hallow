@@ -1,0 +1,14 @@
+unit=bench-otelcol-steady-http-2g
+memory_peak_bytes=272769024
+memory_peak_mib=260.1
+memory_current_bytes=272474112
+oom_events=0
+oom_kills=0
+service_result=success
+exec_status=0
+---LOG_TAIL---
+2026-12-23T04:09:25.937Z	warn	builders/builders.go:40	"otlphttp" alias is deprecated; use "otlp_http" instead	{"resource": {"service.instance.id": "5092f960-af7e-4a8f-8557-0f215ec840ed", "service.name": "otelcol-contrib", "service.version": "0.167.0"}, "otelcol.component.id": "otlphttp", "otelcol.component.kind": "exporter", "otelcol.signal": "traces"}
+2026-12-23T04:09:25.938Z	warn	builders/builders.go:40	"otlphttp" alias is deprecated; use "otlp_http" instead	{"resource": {"service.instance.id": "5092f960-af7e-4a8f-8557-0f215ec840ed", "service.name": "otelcol-contrib", "service.version": "0.167.0"}, "otelcol.component.id": "otlphttp", "otelcol.component.kind": "exporter", "otelcol.signal": "metrics"}
+2026-12-23T04:09:25.938Z	warn	builders/builders.go:40	"spanmetrics" alias is deprecated; use "span_metrics" instead	{"resource": {"service.instance.id": "5092f960-af7e-4a8f-8557-0f215ec840ed", "service.name": "otelcol-contrib", "service.version": "0.167.0"}, "otelcol.component.id": "spanmetrics", "otelcol.component.kind": "connector", "otelcol.signal": "traces", "otelcol.signal.output": "metrics"}
+2026-12-23T04:09:25.938Z	warn	batchprocessor@v0.167.0/batch_processor.go:172	The batch processor is deprecated. Use exporter-level batching or the queue_batch processor. See https://opentelemetry.io/blog/2026/collector-batching-migration/	{"resource": {"service.instance.id": "5092f960-af7e-4a8f-8557-0f215ec840ed", "service.name": "otelcol-contrib", "service.version": "0.167.0"}, "otelcol.component.id": "batch", "otelcol.component.kind": "processor", "otelcol.pipeline.id": "metrics/red", "otelcol.signal": "metrics"}
+2026-12-23T04:09:25.939Z	warn	batchprocessor@v0.167.0/batch_processor.go:172	The batch processor is deprecated. Use exporter-level batching or the queue_batch processor. See https://opentelemetry.io/blog/2026/collector-batching-migration/	{"resource": {"service.instance.id": "5092f960-af7e-4a8f-8557-0f215ec840ed", "service.name": "otelcol-contrib", "service.version": "0.167.0"}, "otelcol.component.id": "batch", "otelcol.component.kind": "processor", "otelcol.pipeline.id": "traces/tail", "otelcol.signal": "traces"}

@@ -1,0 +1,1 @@
+{"sut":"hallow","scenario":"steady-http-64mib","protocol":"http","baseline_rss_kib":16176,"peak_rss_kib":84512,"post_rss_kib":73232,"exit_code":0}

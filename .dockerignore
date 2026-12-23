@@ -1,0 +1,8 @@
+target/
+.cache/
+fuzz/
+benchmarks/
+.git/
+*.profraw
+*.profdata
+lcov.info

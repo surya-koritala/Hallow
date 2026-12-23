@@ -1,0 +1,8 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 384 120" width="384" height="120" role="img" aria-label="Hallow">
+  <g transform="translate(16, 16) scale(0.6875)">
+    <path fill="#F5F5F7" d="M 95.20 24.93 A 50.0 50.0 0 1 0 111.98 49.92 A 15.5 15.5 0 0 1 104.86 54.37 A 34.5 34.5 0 1 1 89.43 28.65 A 15.5 15.5 0 0 1 95.20 24.93 Z"/>
+  </g>
+  <text x="122" y="83"
+        font-family="-apple-system, BlinkMacSystemFont, 'SF Pro Display', 'Inter', 'Helvetica Neue', Arial, sans-serif"
+        font-size="72" font-weight="600" letter-spacing="-2.4" fill="#F5F5F7">Hallow</text>
+</svg>

@@ -1,0 +1,1 @@
+{"sut":"otelcol-contrib","scenario":"storm-grpc-256mib","protocol":"grpc","mem_limit_mib":256,"num_traces":100000,"baseline_rss_kib":166080,"peak_rss_kib":398144,"post_rss_kib":358464,"exit_code":0}

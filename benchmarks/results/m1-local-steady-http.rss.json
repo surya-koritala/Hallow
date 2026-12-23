@@ -1,0 +1,9 @@
+{
+  "scenario": "steady-http",
+  "protocol": "http",
+  "traces": 30000,
+  "baseline_rss_kib": 11984,
+  "peak_rss_kib": 78480,
+  "post_rss_kib": 78496,
+  "sigterm_exit_code": 0
+}

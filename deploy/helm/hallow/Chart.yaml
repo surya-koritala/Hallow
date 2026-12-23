@@ -1,0 +1,17 @@
+apiVersion: v2
+name: hallow
+description: Zero-GC Rust OTLP observability firewall & telemetry cost-reducer
+type: application
+version: 0.5.0
+appVersion: "0.5.0"
+home: https://github.com/surya-koritala/Hallow
+sources:
+  - https://github.com/surya-koritala/Hallow
+keywords:
+  - opentelemetry
+  - otlp
+  - tracing
+  - observability
+  - tail-sampling
+  - rust
+license: Apache-2.0

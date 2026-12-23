@@ -1,0 +1,68 @@
+node=hallow-1
+memory_peak_bytes=553078784
+memory_peak_mib=527.5
+oom_events=0
+oom_kills=0
+---METRICS---
+hallow_requests_accepted_total 3711
+hallow_requests_rejected_total{reason="backpressure"} 0
+hallow_requests_rejected_total{reason="invalid"} 0
+hallow_requests_rejected_total{reason="too_large"} 0
+hallow_wire_scan_errors_total 0
+hallow_spans_ingested_total 399940
+hallow_spans_emitted_total 30984
+hallow_traces_decided_total{reason="error"} 1970
+hallow_traces_decided_total{reason="slow"} 987
+hallow_traces_decided_total{reason="probabilistic"} 4789
+hallow_traces_decided_total{reason="dropped_healthy"} 92239
+hallow_traces_decided_total{reason="early_evicted_healthy"} 0
+hallow_traces_decided_total{reason="early_flushed_priority"} 0
+hallow_arena_active_traces 0
+hallow_arena_healthy_occupancy_bps 0
+hallow_arena_priority_occupancy_bps 0
+hallow_red_spans_recorded_total 399940
+hallow_red_errors_total 1970
+hallow_red_active_series 0
+hallow_red_overflow_spans_total 0
+hallow_hot_export_trace_batches_total 31
+hallow_hot_export_trace_spans_total 30984
+hallow_hot_export_metric_batches_total 701
+hallow_hot_export_retries_total 0
+hallow_hot_export_dropped_total 0
+hallow_hot_export_failed_total 0
+hallow_cold_tap_spans_written_total 399940
+hallow_cold_tap_files_written_total 7
+hallow_cold_tap_raw_bytes_total 253872048
+hallow_cold_tap_parquet_bytes_total 20538363
+hallow_cold_tap_dropped_batches_total 0
+hallow_cold_tap_failed_flushes_total 0
+hallow_cold_tap_retries_total 0
+hallow_hot_export_log_batches_total 2
+hallow_hot_export_log_records_total 10
+hallow_cold_tap_logs_written_total 333500
+hallow_cold_tap_log_files_written_total 6
+hallow_logs_ingested_total 333500
+hallow_logs_emitted_immediate_total 5
+hallow_logs_folded_suppressed_total 333495
+hallow_logs_summaries_emitted_total 5
+hallow_logs_templates_active 5
+hallow_logs_templates_evicted_total 0
+hallow_metrics_requests_accepted_total 700
+hallow_metrics_datapoints_scanned_total 350000
+hallow_metrics_attributes_scanned_total 1050000
+hallow_metrics_attributes_quarantined_total 328448
+hallow_metrics_batches_rewritten_total 662
+hallow_metrics_wire_scan_errors_total 0
+hallow_cardinality_active_breaches 5
+hallow_cardinality_quarantined_total{service="checkout-api",metric="bomb.requests.0",label_key="user_id"} 65468
+hallow_cardinality_quarantined_total{service="checkout-api",metric="bomb.requests.1",label_key="user_id"} 65977
+hallow_cardinality_quarantined_total{service="checkout-api",metric="bomb.requests.2",label_key="user_id"} 65501
+hallow_cardinality_quarantined_total{service="checkout-api",metric="bomb.requests.3",label_key="user_id"} 65501
+hallow_cardinality_quarantined_total{service="checkout-api",metric="bomb.requests.4",label_key="user_id"} 66001
+hallow_cluster_healthy_peers 3
+hallow_cluster_spans_local_total 133178
+hallow_cluster_spans_forwarded_total 266694
+hallow_cluster_batches_forwarded_total 1562
+hallow_cluster_spans_received_forwarded_total 266762
+hallow_cluster_forward_failures_total 0
+hallow_cluster_forward_fallbacks_total 0

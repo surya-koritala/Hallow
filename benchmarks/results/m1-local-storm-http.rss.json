@@ -1,0 +1,9 @@
+{
+  "scenario": "storm-http",
+  "protocol": "http",
+  "traces": 125000,
+  "baseline_rss_kib": 11968,
+  "peak_rss_kib": 103120,
+  "post_rss_kib": 103136,
+  "sigterm_exit_code": 0
+}

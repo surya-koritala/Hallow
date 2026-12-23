@@ -1,0 +1,77 @@
+# Fair, production-tuned Go OpenTelemetry Collector (otelcol-contrib v0.167.0)
+# baseline configuration matching Hallow's exact tail-sampling + 100% pre-sampling
+# RED spanmetrics workload.
+
+receivers:
+  otlp:
+    protocols:
+      grpc:
+        endpoint: 127.0.0.1:44317
+      http:
+        endpoint: 127.0.0.1:44318
+
+processors:
+  memory_limiter:
+    check_interval: 100ms
+    limit_mib: 2048
+    spike_limit_mib: 512
+
+  tail_sampling:
+    decision_wait: 1s
+    num_traces: 200000
+    expected_new_traces_per_sec: 100000
+    policies:
+      - name: keep-errors
+        type: status_code
+        status_code:
+          status_codes: [ERROR]
+      - name: keep-http-5xx
+        type: numeric_attribute
+        numeric_attribute:
+          key: http.response.status_code
+          min_value: 500
+          max_value: 599
+      - name: keep-slow-tail
+        type: latency
+        latency:
+          threshold_ms: 2000
+      - name: probabilistic-healthy
+        type: probabilistic
+        probabilistic:
+          sampling_percentage: 5
+
+  batch:
+    send_batch_size: 1024
+    timeout: 200ms
+
+connectors:
+  forward: {}
+  spanmetrics:
+    metrics_flush_interval: 1s
+
+exporters:
+  otlphttp:
+    endpoint: http://127.0.0.1:44319
+    compression: none
+    tls:
+      insecure: true
+
+service:
+  telemetry:
+    logs:
+      level: warn
+    metrics:
+      level: none
+  pipelines:
+    traces/ingress:
+      receivers: [otlp]
+      processors: [memory_limiter]
+      exporters: [spanmetrics, forward]
+    traces/tail:
+      receivers: [forward]
+      processors: [tail_sampling, batch]
+      exporters: [otlphttp]
+    metrics/red:
+      receivers: [spanmetrics]
+      processors: [batch]
+      exporters: [otlphttp]

@@ -1,0 +1,2148 @@
+//! Live Hallow OTLP gRPC (`:4317`) + HTTP (`:4318`) ingress, single-owner
+//! fixed-arena + RED worker engine, and `/healthz` + `/readyz` + `/metrics` admin server.
+
+use crate::arena::{ArenaStats, KeptSpan, TraceArena};
+use crate::cardinality::CardinalityFirewall;
+use crate::cluster::{ClusterMetrics, FORWARDED_HEADER, PeerMesh, PeerMeshTasks, RouteDecision};
+use crate::cold::{ColdTapHandle, ColdTapMetrics, spawn_cold_tap};
+use crate::config::{ArenaConfig, HallowConfig, LogLevel, LogsConfig, SamplingConfig};
+use crate::exporter::{
+    ExportJob, ExportKind, ExporterMetrics, HotExporterHandle, try_spawn_hot_exporter,
+};
+use crate::framer::TraceBatchFramer;
+use crate::logs::{DrainLogFolder, LogBatchFramer, LogFolderStats};
+use crate::obslog::{self, RateLimitedLog};
+use crate::red::{RedAggregator, RedStats};
+use crate::tls::ReloadableServerTls;
+use crate::wire::{scan_export_logs_request, scan_export_trace_request};
+use bytes::{BufMut, Bytes, BytesMut};
+use flate2::read::GzDecoder;
+use http::header::{AUTHORIZATION, CONTENT_ENCODING, CONTENT_TYPE, HeaderValue, WWW_AUTHENTICATE};
+use http::{HeaderMap, Method, Request, Response, StatusCode};
+use http_body_util::{BodyExt, Full};
+use hyper::body::{Body, Frame, Incoming};
+use hyper::service::service_fn;
+use hyper_util::rt::{TokioExecutor, TokioIo};
+use hyper_util::server::conn::auto::Builder as AutoServerBuilder;
+use std::borrow::Cow;
+use std::convert::Infallible;
+use std::fmt::Write as _;
+use std::io::Read;
+use std::net::SocketAddr;
+use std::path::PathBuf;
+use std::pin::Pin;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::task::{Context, Poll};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+use tokio::net::TcpListener;
+use tokio::sync::{OwnedSemaphorePermit, Semaphore, mpsc, watch};
+use tokio::task::JoinHandle;
+
+const OTLP_GRPC_TRACE_PATH: &str = "/opentelemetry.proto.collector.trace.v1.TraceService/Export";
+const OTLP_GRPC_METRICS_PATH: &str =
+    "/opentelemetry.proto.collector.metrics.v1.MetricsService/Export";
+const OTLP_GRPC_LOGS_PATH: &str = "/opentelemetry.proto.collector.logs.v1.LogsService/Export";
+
+static TLS_HANDSHAKE_LOG: RateLimitedLog = RateLimitedLog::new();
+
+#[derive(Debug, Clone)]
+struct IngressContext {
+    ingest_tx: IngestSender,
+    log_ingest_tx: IngestSender,
+    exporter: HotExporterHandle,
+    cardinality: Arc<CardinalityFirewall>,
+    peer_mesh: Arc<PeerMesh>,
+    metrics: Arc<RuntimeMetrics>,
+    max_req: usize,
+    max_decomp: usize,
+}
+
+#[derive(Debug)]
+struct QueuedBatch {
+    payload: Bytes,
+    _permit: OwnedSemaphorePermit,
+}
+
+#[derive(Debug, Clone)]
+struct IngestSender {
+    tx: mpsc::Sender<QueuedBatch>,
+    byte_budget: Arc<Semaphore>,
+}
+
+impl IngestSender {
+    fn try_send(&self, payload: Bytes) -> bool {
+        let cost = u32::try_from(payload.len().max(1)).unwrap_or(u32::MAX);
+        let Ok(permit) = Arc::clone(&self.byte_budget).try_acquire_many_owned(cost) else {
+            return false;
+        };
+        self.tx
+            .try_send(QueuedBatch {
+                payload,
+                _permit: permit,
+            })
+            .is_ok()
+    }
+}
+
+/// Lock-free runtime counters published by `/metrics`.
+#[derive(Debug, Default)]
+pub struct RuntimeMetrics {
+    pub requests_accepted: AtomicU64,
+    pub requests_rejected_backpressure: AtomicU64,
+    pub requests_rejected_invalid: AtomicU64,
+    pub requests_rejected_too_large: AtomicU64,
+    pub wire_scan_errors: AtomicU64,
+    pub spans_ingested: AtomicU64,
+    pub traces_kept_error: AtomicU64,
+    pub traces_kept_slow: AtomicU64,
+    pub traces_kept_probabilistic: AtomicU64,
+    pub traces_dropped_healthy: AtomicU64,
+    pub traces_early_evicted_healthy: AtomicU64,
+    pub traces_early_flushed_priority: AtomicU64,
+    pub spans_emitted: AtomicU64,
+    pub red_spans_recorded: AtomicU64,
+    pub red_total_errors: AtomicU64,
+    pub red_active_series: AtomicU64,
+    pub red_overflow_spans: AtomicU64,
+    pub active_traces: AtomicU64,
+    pub healthy_occupancy_bps: AtomicU64,
+    pub priority_occupancy_bps: AtomicU64,
+    pub logs_ingested: AtomicU64,
+    pub logs_emitted_immediate: AtomicU64,
+    pub logs_folded_suppressed: AtomicU64,
+    pub logs_summaries_emitted: AtomicU64,
+    pub logs_templates_active: AtomicU64,
+    pub logs_templates_evicted: AtomicU64,
+    pub config_reloads: AtomicU64,
+    pub config_reload_failures: AtomicU64,
+    pub ready: AtomicBool,
+}
+
+impl RuntimeMetrics {
+    fn sync_from_logs(&self, st: &LogFolderStats) {
+        self.logs_ingested
+            .store(st.logs_ingested, Ordering::Relaxed);
+        self.logs_emitted_immediate
+            .store(st.logs_emitted_immediate, Ordering::Relaxed);
+        self.logs_folded_suppressed
+            .store(st.logs_folded_suppressed, Ordering::Relaxed);
+        self.logs_summaries_emitted
+            .store(st.logs_summaries_emitted, Ordering::Relaxed);
+        self.logs_templates_active
+            .store(st.templates_active as u64, Ordering::Relaxed);
+        self.logs_templates_evicted
+            .store(st.templates_evicted, Ordering::Relaxed);
+    }
+    fn sync_from_engine(
+        &self,
+        arena: &ArenaStats,
+        red: &RedStats,
+        active_traces: usize,
+        healthy_occ: f64,
+        priority_occ: f64,
+    ) {
+        self.spans_ingested
+            .store(arena.spans_ingested, Ordering::Relaxed);
+        self.traces_kept_error
+            .store(arena.traces_kept_error, Ordering::Relaxed);
+        self.traces_kept_slow
+            .store(arena.traces_kept_slow, Ordering::Relaxed);
+        self.traces_kept_probabilistic
+            .store(arena.traces_kept_probabilistic, Ordering::Relaxed);
+        self.traces_dropped_healthy
+            .store(arena.traces_dropped_healthy, Ordering::Relaxed);
+        self.traces_early_evicted_healthy
+            .store(arena.traces_early_evicted_healthy, Ordering::Relaxed);
+        self.traces_early_flushed_priority
+            .store(arena.traces_early_flushed_priority, Ordering::Relaxed);
+        self.spans_emitted
+            .store(arena.spans_emitted, Ordering::Relaxed);
+        self.red_spans_recorded
+            .store(red.spans_recorded, Ordering::Relaxed);
+        self.red_total_errors
+            .store(red.total_errors, Ordering::Relaxed);
+        self.red_active_series
+            .store(red.active_series as u64, Ordering::Relaxed);
+        self.red_overflow_spans
+            .store(red.overflow_spans, Ordering::Relaxed);
+        self.active_traces
+            .store(active_traces as u64, Ordering::Relaxed);
+        #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+        {
+            self.healthy_occupancy_bps
+                .store((healthy_occ * 10_000.0) as u64, Ordering::Relaxed);
+            self.priority_occupancy_bps
+                .store((priority_occ * 10_000.0) as u64, Ordering::Relaxed);
+        }
+    }
+
+    /// Render current metrics in Prometheus text exposition format.
+    pub fn render_prometheus(
+        &self,
+        exporter: &ExporterMetrics,
+        cold: &ColdTapMetrics,
+        cardinality: &CardinalityFirewall,
+        cluster: &ClusterMetrics,
+    ) -> String {
+        let mut out = String::with_capacity(2048);
+        let items: [(&str, &AtomicU64); 33] = [
+            ("hallow_requests_accepted_total", &self.requests_accepted),
+            (
+                "hallow_requests_rejected_total{reason=\"backpressure\"}",
+                &self.requests_rejected_backpressure,
+            ),
+            (
+                "hallow_requests_rejected_total{reason=\"invalid\"}",
+                &self.requests_rejected_invalid,
+            ),
+            (
+                "hallow_requests_rejected_total{reason=\"too_large\"}",
+                &self.requests_rejected_too_large,
+            ),
+            ("hallow_wire_scan_errors_total", &self.wire_scan_errors),
+            ("hallow_spans_ingested_total", &self.spans_ingested),
+            ("hallow_spans_emitted_total", &self.spans_emitted),
+            (
+                "hallow_traces_decided_total{reason=\"error\"}",
+                &self.traces_kept_error,
+            ),
+            (
+                "hallow_traces_decided_total{reason=\"slow\"}",
+                &self.traces_kept_slow,
+            ),
+            (
+                "hallow_traces_decided_total{reason=\"probabilistic\"}",
+                &self.traces_kept_probabilistic,
+            ),
+            (
+                "hallow_traces_decided_total{reason=\"dropped_healthy\"}",
+                &self.traces_dropped_healthy,
+            ),
+            (
+                "hallow_traces_decided_total{reason=\"early_evicted_healthy\"}",
+                &self.traces_early_evicted_healthy,
+            ),
+            (
+                "hallow_traces_decided_total{reason=\"early_flushed_priority\"}",
+                &self.traces_early_flushed_priority,
+            ),
+            ("hallow_arena_active_traces", &self.active_traces),
+            (
+                "hallow_arena_healthy_occupancy_bps",
+                &self.healthy_occupancy_bps,
+            ),
+            (
+                "hallow_arena_priority_occupancy_bps",
+                &self.priority_occupancy_bps,
+            ),
+            ("hallow_red_spans_recorded_total", &self.red_spans_recorded),
+            ("hallow_red_errors_total", &self.red_total_errors),
+            ("hallow_red_active_series", &self.red_active_series),
+            ("hallow_red_overflow_spans_total", &self.red_overflow_spans),
+            (
+                "hallow_hot_export_trace_batches_total",
+                &exporter.trace_batches_sent,
+            ),
+            (
+                "hallow_hot_export_trace_spans_total",
+                &exporter.trace_spans_sent,
+            ),
+            (
+                "hallow_hot_export_metric_batches_total",
+                &exporter.metric_batches_sent,
+            ),
+            ("hallow_hot_export_retries_total", &exporter.retries),
+            (
+                "hallow_hot_export_dropped_total",
+                &exporter.dropped_queue_full,
+            ),
+            ("hallow_hot_export_failed_total", &exporter.failed_batches),
+            ("hallow_cold_tap_spans_written_total", &cold.spans_written),
+            ("hallow_cold_tap_files_written_total", &cold.files_written),
+            ("hallow_cold_tap_raw_bytes_total", &cold.raw_bytes),
+            ("hallow_cold_tap_parquet_bytes_total", &cold.parquet_bytes),
+            (
+                "hallow_cold_tap_dropped_batches_total",
+                &cold.dropped_batches,
+            ),
+            ("hallow_cold_tap_failed_flushes_total", &cold.failed_flushes),
+            ("hallow_cold_tap_retries_total", &cold.retries),
+        ];
+        for (name, atom) in items {
+            let _ = writeln!(out, "{name} {}", atom.load(Ordering::Relaxed));
+        }
+        self.render_log_prometheus(exporter, cold, &mut out);
+        exporter.wal.render_prometheus(&mut out);
+        cardinality.render_prometheus(&mut out);
+        cluster.render_prometheus(&mut out);
+        out
+    }
+
+    fn render_log_prometheus(
+        &self,
+        exporter: &ExporterMetrics,
+        cold: &ColdTapMetrics,
+        out: &mut String,
+    ) {
+        let log_items: [(&str, &AtomicU64); 12] = [
+            (
+                "hallow_hot_export_log_batches_total",
+                &exporter.log_batches_sent,
+            ),
+            (
+                "hallow_hot_export_log_records_total",
+                &exporter.log_records_sent,
+            ),
+            ("hallow_cold_tap_logs_written_total", &cold.logs_written),
+            (
+                "hallow_cold_tap_log_files_written_total",
+                &cold.log_files_written,
+            ),
+            ("hallow_logs_ingested_total", &self.logs_ingested),
+            (
+                "hallow_logs_emitted_immediate_total",
+                &self.logs_emitted_immediate,
+            ),
+            (
+                "hallow_logs_folded_suppressed_total",
+                &self.logs_folded_suppressed,
+            ),
+            (
+                "hallow_logs_summaries_emitted_total",
+                &self.logs_summaries_emitted,
+            ),
+            ("hallow_logs_templates_active", &self.logs_templates_active),
+            (
+                "hallow_logs_templates_evicted_total",
+                &self.logs_templates_evicted,
+            ),
+            ("hallow_config_reloads_total", &self.config_reloads),
+            (
+                "hallow_config_reload_failures_total",
+                &self.config_reload_failures,
+            ),
+        ];
+        for (name, atom) in log_items {
+            let _ = writeln!(out, "{name} {}", atom.load(Ordering::Relaxed));
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+struct LiveEnginePolicy {
+    arena: ArenaConfig,
+    sampling: SamplingConfig,
+    red_enabled: bool,
+}
+
+/// Zero-downtime live policy reloader shared across `POST /-/reload`, Unix `SIGHUP`,
+/// and programmatic callers.
+#[derive(Debug)]
+pub struct ConfigReloader {
+    startup_cfg: HallowConfig,
+    config_path: Option<PathBuf>,
+    engine_tx: watch::Sender<LiveEnginePolicy>,
+    logs_tx: watch::Sender<LogsConfig>,
+    cardinality: Arc<CardinalityFirewall>,
+    grpc_tls: ReloadableServerTls,
+    http_tls: ReloadableServerTls,
+    exporter: HotExporterHandle,
+    peer_mesh: Arc<PeerMesh>,
+    metrics: Arc<RuntimeMetrics>,
+}
+
+impl ConfigReloader {
+    /// Parse, validate, and atomically apply a TOML configuration string live.
+    ///
+    /// # Errors
+    /// Returns a human-readable diagnostic string on syntax, validation, or immutability errors
+    /// while leaving the running policy untouched.
+    pub fn reload_from_toml(&self, raw_toml: &str) -> Result<(), String> {
+        let next = match HallowConfig::from_toml_str(raw_toml) {
+            Ok(cfg) => cfg,
+            Err(err) => {
+                self.metrics
+                    .config_reload_failures
+                    .fetch_add(1, Ordering::Relaxed);
+                let msg = err.to_string();
+                obslog::log_event(
+                    LogLevel::Warn,
+                    "config_reload_failed",
+                    &[("source", "toml_body"), ("error", &msg)],
+                );
+                return Err(msg);
+            }
+        };
+        self.apply_validated(next)
+    }
+
+    /// Re-read and atomically apply the `--config <path>` file from disk.
+    ///
+    /// # Errors
+    /// Returns an error string if no config file path was provided, file read/validation fails,
+    /// or restart-required fields were modified.
+    pub fn reload_from_file(&self) -> Result<(), String> {
+        let Some(ref path) = self.config_path else {
+            self.metrics
+                .config_reload_failures
+                .fetch_add(1, Ordering::Relaxed);
+            return Err(
+                "no config file configured; start with --config <path> or POST TOML to /-/reload"
+                    .to_owned(),
+            );
+        };
+        let next = match HallowConfig::from_file(path) {
+            Ok(cfg) => cfg,
+            Err(err) => {
+                self.metrics
+                    .config_reload_failures
+                    .fetch_add(1, Ordering::Relaxed);
+                let msg = err.to_string();
+                obslog::log_event(
+                    LogLevel::Warn,
+                    "config_reload_failed",
+                    &[("source", "file"), ("error", &msg)],
+                );
+                return Err(msg);
+            }
+        };
+        self.apply_validated(next)
+    }
+
+    fn reload_tls(&self, next: &HallowConfig) -> Result<(), String> {
+        let next_grpc = self
+            .grpc_tls
+            .prepare(&next.ingress.tls)
+            .map_err(|e| format!("TLS reload failed (ingress gRPC): {e}"))?;
+        let next_http = self
+            .http_tls
+            .prepare(&next.ingress.tls)
+            .map_err(|e| format!("TLS reload failed (ingress HTTP): {e}"))?;
+        let next_exp = self
+            .exporter
+            .prepare_tls_reload(&next.hot_export)
+            .map_err(|e| format!("TLS reload failed (hot_export): {e}"))?;
+        let next_peer = self
+            .peer_mesh
+            .prepare_tls_reload(&next.cluster.tls)
+            .map_err(|e| format!("TLS reload failed (cluster): {e}"))?;
+
+        self.grpc_tls.commit(next_grpc);
+        self.http_tls.commit(next_http);
+        self.exporter.commit_tls_reload(next_exp);
+        self.peer_mesh.commit_tls_reload(next_peer);
+        Ok(())
+    }
+
+    fn apply_validated(&self, next: HallowConfig) -> Result<(), String> {
+        if let Err(diffs) = self.startup_cfg.check_reload_compatibility(&next) {
+            self.metrics
+                .config_reload_failures
+                .fetch_add(1, Ordering::Relaxed);
+            let msg = format!("reload rejected (restart required): {}", diffs.join("; "));
+            obslog::log_event(
+                LogLevel::Warn,
+                "config_reload_failed",
+                &[("reason", "immutable_fields"), ("error", &msg)],
+            );
+            return Err(msg);
+        }
+
+        if let Err(msg) = self.reload_tls(&next) {
+            self.metrics
+                .config_reload_failures
+                .fetch_add(1, Ordering::Relaxed);
+            obslog::log_event(
+                LogLevel::Warn,
+                "config_reload_failed",
+                &[("reason", "tls_reload"), ("error", &msg)],
+            );
+            return Err(msg);
+        }
+
+        apply_logging_config(&next.logging);
+        let _ = self.engine_tx.send(LiveEnginePolicy {
+            arena: next.arena,
+            sampling: next.sampling,
+            red_enabled: next.red_metrics.enabled,
+        });
+        let _ = self.logs_tx.send(next.logs);
+        self.cardinality.reload(&next.cardinality);
+        self.metrics.config_reloads.fetch_add(1, Ordering::Relaxed);
+        obslog::log_event(
+            LogLevel::Info,
+            "config_reloaded",
+            &[
+                ("log_level", next.logging.level.as_str()),
+                (
+                    "tls_enabled",
+                    if next.ingress.tls.enabled {
+                        "true"
+                    } else {
+                        "false"
+                    },
+                ),
+            ],
+        );
+        Ok(())
+    }
+}
+
+/// Handle to a live running Hallow instance (supports clean programmatic shutdown).
+#[derive(Debug)]
+pub struct RunningServer {
+    pub grpc_addr: SocketAddr,
+    pub http_addr: SocketAddr,
+    pub admin_addr: SocketAddr,
+    pub metrics: Arc<RuntimeMetrics>,
+    pub exporter_metrics: Arc<ExporterMetrics>,
+    pub cold_metrics: Arc<ColdTapMetrics>,
+    pub cardinality: Arc<CardinalityFirewall>,
+    pub cluster_metrics: Arc<ClusterMetrics>,
+    reloader: Option<Arc<ConfigReloader>>,
+    shutdown_tx: Option<watch::Sender<bool>>,
+    tasks: Vec<JoinHandle<()>>,
+    peer_mesh: Option<Arc<PeerMesh>>,
+    peer_mesh_tasks: Option<PeerMeshTasks>,
+    engine_task: Option<JoinHandle<()>>,
+    log_task: Option<JoinHandle<()>>,
+    exporter_task: Option<JoinHandle<()>>,
+    cold_task: Option<JoinHandle<()>>,
+}
+
+impl RunningServer {
+    /// Atomically hot-reload live policy fields from a TOML string.
+    ///
+    /// # Errors
+    /// Returns a diagnostic error string while keeping the previous live policy active.
+    pub fn reload_from_toml(&self, raw_toml: &str) -> Result<(), String> {
+        self.reloader
+            .as_ref()
+            .ok_or_else(|| "server is shutting down".to_owned())?
+            .reload_from_toml(raw_toml)
+    }
+
+    /// Atomically hot-reload live policy fields from the configured `--config` file.
+    ///
+    /// # Errors
+    /// Returns a diagnostic error string while keeping the previous live policy active.
+    pub fn reload_from_file(&self) -> Result<(), String> {
+        self.reloader
+            .as_ref()
+            .ok_or_else(|| "server is shutting down".to_owned())?
+            .reload_from_file()
+    }
+    /// Gracefully stop accepting requests, drain in-flight peer forwards, arena traces, RED metrics,
+    /// Drain log summaries, hot exporter batches, and cold Parquet files before returning.
+    pub async fn shutdown(mut self) {
+        obslog::log_event(LogLevel::Info, "server_stopping", &[]);
+        self.metrics.ready.store(false, Ordering::Release);
+        if let Some(tx) = self.shutdown_tx.take() {
+            let _ = tx.send(true);
+        }
+        for task in self.tasks.drain(..) {
+            let _ = task.await;
+        }
+        // Release exporter & peer_mesh handles held by ConfigReloader so worker tasks drain cleanly.
+        self.reloader = None;
+        if let (Some(mesh), Some(mesh_tasks)) = (self.peer_mesh.take(), self.peer_mesh_tasks.take())
+        {
+            mesh_tasks.shutdown(&mesh).await;
+            drop(mesh);
+        } else {
+            self.peer_mesh = None;
+        }
+        if let Some(engine) = self.engine_task.take() {
+            let _ = engine.await;
+        }
+        if let Some(logs) = self.log_task.take() {
+            let _ = logs.await;
+        }
+        if let Some(exporter) = self.exporter_task.take() {
+            let _ = exporter.await;
+        }
+        if let Some(cold) = self.cold_task.take() {
+            let _ = cold.await;
+        }
+        obslog::log_event(LogLevel::Info, "server_stopped", &[]);
+    }
+}
+
+type ColdTapParts = (
+    Option<ColdTapHandle>,
+    Arc<ColdTapMetrics>,
+    Option<JoinHandle<()>>,
+);
+
+fn init_cold_tap(cfg: &HallowConfig) -> std::io::Result<ColdTapParts> {
+    if cfg.cold_tap.enabled {
+        let (handle, task) = spawn_cold_tap(cfg.cold_tap.clone())
+            .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidInput, e.to_string()))?;
+        let cm = Arc::clone(handle.metrics());
+        Ok((Some(handle), cm, Some(task)))
+    } else {
+        Ok((None, Arc::new(ColdTapMetrics::default()), None))
+    }
+}
+
+async fn init_peer_mesh(
+    cfg: &HallowConfig,
+    ingest_tx: &IngestSender,
+) -> std::io::Result<(Arc<PeerMesh>, Option<PeerMeshTasks>)> {
+    if cfg.cluster.enabled {
+        let fb_tx = ingest_tx.clone();
+        let (mesh, tasks) = PeerMesh::start(&cfg.cluster, move |bytes| {
+            let _ = fb_tx.try_send(bytes);
+        })
+        .await
+        .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidInput, e.to_string()))?;
+        Ok((mesh, Some(tasks)))
+    } else {
+        Ok(PeerMesh::disabled())
+    }
+}
+
+fn apply_logging_config(logging: &crate::config::LoggingConfig) {
+    obslog::set_level(logging.level);
+    obslog::set_rate_limit_ms(
+        u64::try_from(logging.rate_limit_interval.as_duration().as_millis()).unwrap_or(1_000),
+    );
+}
+
+fn log_server_started(grpc_addr: SocketAddr, http_addr: SocketAddr, admin_addr: SocketAddr) {
+    obslog::log_event(
+        LogLevel::Info,
+        "server_started",
+        &[
+            ("version", crate::VERSION),
+            ("grpc_addr", &grpc_addr.to_string()),
+            ("http_addr", &http_addr.to_string()),
+            ("admin_addr", &admin_addr.to_string()),
+        ],
+    );
+}
+
+fn init_tls_acceptors(
+    cfg: &HallowConfig,
+) -> std::io::Result<(ReloadableServerTls, ReloadableServerTls)> {
+    let grpc = ReloadableServerTls::new(&cfg.ingress.tls, &[b"h2"])
+        .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidInput, e.to_string()))?;
+    let http = ReloadableServerTls::new(&cfg.ingress.tls, &[b"h2", b"http/1.1"])
+        .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidInput, e.to_string()))?;
+    Ok((grpc, http))
+}
+
+fn init_ingest_queues(
+    cfg: &HallowConfig,
+) -> (
+    IngestSender,
+    mpsc::Receiver<QueuedBatch>,
+    IngestSender,
+    mpsc::Receiver<QueuedBatch>,
+) {
+    let (raw_tx, ingest_rx) = mpsc::channel::<QueuedBatch>(cfg.ingress.ingest_queue_capacity);
+    let (log_raw_tx, log_ingest_rx) =
+        mpsc::channel::<QueuedBatch>(cfg.ingress.ingest_queue_capacity);
+    let max_ingest_bytes =
+        usize::try_from(cfg.ingress.max_ingest_queue_bytes.as_u64()).unwrap_or(32 * 1024 * 1024);
+    let shared_budget = Arc::new(Semaphore::new(max_ingest_bytes));
+    let ingest_tx = IngestSender {
+        tx: raw_tx,
+        byte_budget: Arc::clone(&shared_budget),
+    };
+    let log_ingest_tx = IngestSender {
+        tx: log_raw_tx,
+        byte_budget: shared_budget,
+    };
+    (ingest_tx, ingest_rx, log_ingest_tx, log_ingest_rx)
+}
+
+fn build_policy_channels(
+    cfg: &HallowConfig,
+) -> (
+    watch::Sender<LiveEnginePolicy>,
+    watch::Receiver<LiveEnginePolicy>,
+    watch::Sender<LogsConfig>,
+    watch::Receiver<LogsConfig>,
+) {
+    let (engine_tx, engine_rx) = watch::channel(LiveEnginePolicy {
+        arena: cfg.arena.clone(),
+        sampling: cfg.sampling.clone(),
+        red_enabled: cfg.red_metrics.enabled,
+    });
+    let (logs_tx, logs_rx) = watch::channel(cfg.logs.clone());
+    (engine_tx, engine_rx, logs_tx, logs_rx)
+}
+
+fn init_engines(
+    cfg: &HallowConfig,
+) -> (
+    TraceArena,
+    DrainLogFolder,
+    Arc<CardinalityFirewall>,
+    RedAggregator,
+) {
+    let arena = TraceArena::new(&cfg.arena, &cfg.sampling);
+    let log_folder = DrainLogFolder::new(&cfg.logs);
+    let cardinality = Arc::new(CardinalityFirewall::new(&cfg.cardinality));
+    let red = RedAggregator::new(
+        &cfg.red_metrics,
+        cfg.sampling.keep_errors,
+        cfg.sampling.keep_http_5xx,
+        unix_now_ns(),
+    );
+    (arena, log_folder, cardinality, red)
+}
+
+struct BoundListeners {
+    grpc: TcpListener,
+    http: TcpListener,
+    admin: TcpListener,
+    grpc_addr: SocketAddr,
+    http_addr: SocketAddr,
+    admin_addr: SocketAddr,
+}
+
+async fn bind_listeners(cfg: &HallowConfig) -> std::io::Result<BoundListeners> {
+    let grpc = TcpListener::bind(cfg.ingress.grpc_addr).await?;
+    let http = TcpListener::bind(cfg.ingress.http_addr).await?;
+    let admin = TcpListener::bind(cfg.ingress.admin_addr).await?;
+    Ok(BoundListeners {
+        grpc_addr: grpc.local_addr()?,
+        http_addr: http.local_addr()?,
+        admin_addr: admin.local_addr()?,
+        grpc,
+        http,
+        admin,
+    })
+}
+
+fn spawn_listeners(
+    listeners: BoundListeners,
+    tls: (ReloadableServerTls, ReloadableServerTls),
+    ingress_ctx: IngressContext,
+    admin_state: AdminState,
+    grace_period: Duration,
+    shutdown_rx: &watch::Receiver<bool>,
+) -> Vec<JoinHandle<()>> {
+    vec![
+        spawn_grpc_server(
+            listeners.grpc,
+            tls.0,
+            ingress_ctx.clone(),
+            grace_period,
+            shutdown_rx.clone(),
+        ),
+        spawn_http_server(
+            listeners.http,
+            tls.1,
+            ingress_ctx,
+            grace_period,
+            shutdown_rx.clone(),
+        ),
+        spawn_admin_server(
+            listeners.admin,
+            admin_state,
+            grace_period,
+            shutdown_rx.clone(),
+        ),
+    ]
+}
+
+fn build_ingress_context(
+    cfg: &HallowConfig,
+    ingest_tx: IngestSender,
+    log_ingest_tx: IngestSender,
+    exporter: HotExporterHandle,
+    cardinality: Arc<CardinalityFirewall>,
+    peer_mesh: Arc<PeerMesh>,
+    metrics: Arc<RuntimeMetrics>,
+) -> IngressContext {
+    IngressContext {
+        ingest_tx,
+        log_ingest_tx,
+        exporter,
+        cardinality,
+        peer_mesh,
+        metrics,
+        max_req: usize::try_from(cfg.ingress.max_request_bytes.as_u64())
+            .unwrap_or(16 * 1024 * 1024),
+        max_decomp: usize::try_from(cfg.ingress.max_decompressed_bytes.as_u64())
+            .unwrap_or(64 * 1024 * 1024),
+    }
+}
+
+/// Bind listeners, pre-allocate the fixed arena, and launch all Hallow server tasks.
+///
+/// # Errors
+/// Returns an `std::io::Error` if any TCP listener fails to bind or TLS certs fail to load.
+pub async fn start(cfg: HallowConfig) -> std::io::Result<RunningServer> {
+    start_with_config_path(cfg, None).await
+}
+
+/// Bind listeners, pre-allocate the fixed arena, and launch all Hallow server tasks,
+/// retaining `config_path` for zero-downtime `SIGHUP` and `POST /-/reload` reloads.
+///
+/// # Errors
+/// Returns an `std::io::Error` if any TCP listener fails to bind or TLS certs fail to load.
+pub async fn start_with_config_path(
+    cfg: HallowConfig,
+    config_path: Option<PathBuf>,
+) -> std::io::Result<RunningServer> {
+    apply_logging_config(&cfg.logging);
+    let (grpc_tls, http_tls) = init_tls_acceptors(&cfg)?;
+    let (exporter_handle, exporter_task) = try_spawn_hot_exporter(&cfg.hot_export)
+        .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidInput, e.to_string()))?;
+    let exporter_metrics = Arc::clone(exporter_handle.metrics());
+    let (cold_handle, cold_metrics, cold_task) = init_cold_tap(&cfg)?;
+    let listeners = bind_listeners(&cfg).await?;
+    let (grpc_addr, http_addr, admin_addr) = (
+        listeners.grpc_addr,
+        listeners.http_addr,
+        listeners.admin_addr,
+    );
+
+    let metrics = Arc::new(RuntimeMetrics::default());
+    let (ingest_tx, ingest_rx, log_ingest_tx, log_ingest_rx) = init_ingest_queues(&cfg);
+    let (shutdown_tx, shutdown_rx) = watch::channel(false);
+    let (engine_tx, engine_policy_rx, logs_tx, logs_cfg_rx) = build_policy_channels(&cfg);
+
+    // Pre-allocate the fixed-memory arena, Drain log folder, & cardinality firewall BEFORE /readyz!
+    let (arena, log_folder, cardinality, red) = init_engines(&cfg);
+
+    let engine_task = spawn_engine_worker(
+        arena,
+        red,
+        &cfg,
+        ingest_rx,
+        engine_policy_rx,
+        exporter_handle.clone(),
+        cold_handle.clone(),
+        Arc::clone(&metrics),
+    );
+    let log_task = spawn_log_worker(
+        log_folder,
+        &cfg,
+        log_ingest_rx,
+        logs_cfg_rx,
+        exporter_handle.clone(),
+        cold_handle,
+        Arc::clone(&metrics),
+    );
+
+    let (peer_mesh, peer_mesh_tasks) = init_peer_mesh(&cfg, &ingest_tx).await?;
+    let cluster_metrics = Arc::clone(peer_mesh.metrics());
+    let reloader = Arc::new(ConfigReloader {
+        startup_cfg: cfg.clone(),
+        config_path,
+        engine_tx,
+        logs_tx,
+        cardinality: Arc::clone(&cardinality),
+        grpc_tls: grpc_tls.clone(),
+        http_tls: http_tls.clone(),
+        exporter: exporter_handle.clone(),
+        peer_mesh: Arc::clone(&peer_mesh),
+        metrics: Arc::clone(&metrics),
+    });
+
+    let ingress_ctx = build_ingress_context(
+        &cfg,
+        ingest_tx,
+        log_ingest_tx,
+        exporter_handle,
+        Arc::clone(&cardinality),
+        Arc::clone(&peer_mesh),
+        Arc::clone(&metrics),
+    );
+
+    let tasks = spawn_listeners(
+        listeners,
+        (grpc_tls, http_tls),
+        ingress_ctx,
+        AdminState {
+            metrics: Arc::clone(&metrics),
+            exporter_metrics: Arc::clone(&exporter_metrics),
+            cold_metrics: Arc::clone(&cold_metrics),
+            cardinality: Arc::clone(&cardinality),
+            cluster_metrics: Arc::clone(&cluster_metrics),
+            reloader: Arc::clone(&reloader),
+            admin_token: cfg.ingress.resolve_admin_token().map(Arc::<str>::from),
+        },
+        cfg.ingress.shutdown_grace_period.as_duration(),
+        &shutdown_rx,
+    );
+
+    metrics.ready.store(true, Ordering::Release);
+    log_server_started(grpc_addr, http_addr, admin_addr);
+
+    Ok(RunningServer {
+        grpc_addr,
+        http_addr,
+        admin_addr,
+        metrics,
+        exporter_metrics,
+        cold_metrics,
+        cardinality,
+        cluster_metrics,
+        reloader: Some(reloader),
+        shutdown_tx: Some(shutdown_tx),
+        tasks,
+        peer_mesh: Some(peer_mesh),
+        peer_mesh_tasks,
+        engine_task: Some(engine_task),
+        log_task: Some(log_task),
+        exporter_task: Some(exporter_task),
+        cold_task,
+    })
+}
+
+/// Run Hallow until `SIGINT` / `SIGTERM`, then gracefully drain and exit.
+///
+/// # Errors
+/// Returns an `std::io::Error` if listener bind fails.
+pub async fn run_until_signal<W: std::io::Write>(
+    cfg: HallowConfig,
+    stdout: &mut W,
+) -> std::io::Result<()> {
+    run_until_signal_with_path(cfg, None, stdout).await
+}
+
+/// Run Hallow until `SIGINT` / `SIGTERM`, reloading `config_path` live on Unix `SIGHUP`,
+/// then gracefully drain and exit.
+///
+/// Registers Unix signal handlers *before* starting listeners so early signals are never missed.
+///
+/// # Errors
+/// Returns an `std::io::Error` if listener bind fails.
+pub async fn run_until_signal_with_path<W: std::io::Write>(
+    cfg: HallowConfig,
+    config_path: Option<PathBuf>,
+    stdout: &mut W,
+) -> std::io::Result<()> {
+    #[cfg(unix)]
+    let mut sigterm =
+        tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate()).ok();
+    #[cfg(unix)]
+    let mut sighup = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::hangup()).ok();
+
+    let server = start_with_config_path(cfg, config_path).await?;
+    let _ = writeln!(
+        stdout,
+        "hallow {} listening (grpc={}, http={}, admin={})",
+        crate::VERSION,
+        server.grpc_addr,
+        server.http_addr,
+        server.admin_addr
+    );
+    let _ = stdout.flush();
+
+    #[cfg(unix)]
+    loop {
+        tokio::select! {
+            _ = tokio::signal::ctrl_c() => break,
+            () = async {
+                if let Some(ref mut s) = sigterm {
+                    let _ = s.recv().await;
+                } else {
+                    std::future::pending::<()>().await;
+                }
+            } => break,
+            () = async {
+                if let Some(ref mut s) = sighup {
+                    let _ = s.recv().await;
+                } else {
+                    std::future::pending::<()>().await;
+                }
+            } => {
+                match server.reload_from_file() {
+                    Ok(()) => {
+                        let _ = writeln!(stdout, "hallow config reloaded via SIGHUP");
+                    }
+                    Err(err) => {
+                        let _ = writeln!(stdout, "hallow SIGHUP reload failed: {err}");
+                    }
+                }
+                let _ = stdout.flush();
+            }
+        }
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = tokio::signal::ctrl_c().await;
+    }
+
+    server.shutdown().await;
+    Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
+fn spawn_engine_worker(
+    mut arena: TraceArena,
+    mut red: RedAggregator,
+    cfg: &HallowConfig,
+    mut ingest_rx: mpsc::Receiver<QueuedBatch>,
+    mut policy_rx: watch::Receiver<LiveEnginePolicy>,
+    exporter: HotExporterHandle,
+    cold_tap: Option<ColdTapHandle>,
+    metrics: Arc<RuntimeMetrics>,
+) -> JoinHandle<()> {
+    let batch_max_spans = cfg.hot_export.batch_max_spans;
+    let export_flush_dur = cfg.hot_export.flush_interval.as_duration();
+    let red_flush_dur = cfg.red_metrics.flush_interval.as_duration();
+    tokio::spawn(async move {
+        let origin = Instant::now();
+        let mut framer = TraceBatchFramer::new(batch_max_spans);
+
+        let mut tick_interval = tokio::time::interval(Duration::from_millis(50));
+        tick_interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+
+        let mut export_flush = tokio::time::interval(export_flush_dur);
+        export_flush.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+
+        let mut red_flush = tokio::time::interval(red_flush_dur);
+        red_flush.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+
+        loop {
+            tokio::select! {
+                Ok(()) = policy_rx.changed() => {
+                    let pol = policy_rx.borrow_and_update().clone();
+                    arena.update_policy(&pol.arena, &pol.sampling);
+                    red.update_policy(pol.red_enabled, pol.sampling.keep_errors, pol.sampling.keep_http_5xx);
+                }
+                maybe_batch = ingest_rx.recv() => {
+                    let Some(batch) = maybe_batch else {
+                        break; // All ingress senders dropped -> graceful drain!
+                    };
+                    if let Some(ref cold) = cold_tap {
+                        // Zero-copy Bytes refcount bump into decoupled cold Arrow/Parquet worker.
+                        let _ = cold.try_enqueue(batch.payload.clone());
+                    }
+                    let now_ns = monotonic_ns(origin);
+                    process_wire_batch(&batch.payload, now_ns, &mut arena, &mut red, &mut framer, &exporter, &metrics);
+                }
+                _ = tick_interval.tick() => {
+                    let now_ns = monotonic_ns(origin);
+                    arena.tick(now_ns, &mut |kept| emit_kept_span(&mut framer, &exporter, &kept));
+                    sync_metrics(&metrics, &arena, &red);
+                }
+                _ = export_flush.tick() => {
+                    if let Some((payload, count)) = framer.take_batch() {
+                        let _ = exporter.try_enqueue(ExportJob {
+                            kind: ExportKind::Traces,
+                            payload,
+                            item_count: count,
+                        });
+                    }
+                    sync_metrics(&metrics, &arena, &red);
+                }
+                _ = red_flush.tick() => {
+                    if let Some(payload) = red.flush_otlp(unix_now_ns()) {
+                        let _ = exporter.try_enqueue(ExportJob {
+                            kind: ExportKind::Metrics,
+                            payload: Bytes::from(payload),
+                            item_count: 1,
+                        });
+                    }
+                    sync_metrics(&metrics, &arena, &red);
+                }
+            }
+        }
+
+        // Graceful shutdown drain: flush all remaining buffered traces & RED metrics!
+        let now_ns = monotonic_ns(origin);
+        arena.drain_all(now_ns, &mut |kept| {
+            emit_kept_span(&mut framer, &exporter, &kept);
+        });
+        if let Some((payload, count)) = framer.take_batch() {
+            let _ = exporter.try_enqueue(ExportJob {
+                kind: ExportKind::Traces,
+                payload,
+                item_count: count,
+            });
+        }
+        if let Some(payload) = red.flush_otlp(unix_now_ns()) {
+            let _ = exporter.try_enqueue(ExportJob {
+                kind: ExportKind::Metrics,
+                payload: Bytes::from(payload),
+                item_count: 1,
+            });
+        }
+        sync_metrics(&metrics, &arena, &red);
+    })
+}
+
+#[inline]
+fn emit_kept_span(
+    framer: &mut TraceBatchFramer,
+    exporter: &HotExporterHandle,
+    kept: &KeptSpan<'_>,
+) {
+    framer.push(kept);
+    if framer.should_flush()
+        && let Some((payload, count)) = framer.take_batch()
+    {
+        let _ = exporter.try_enqueue(ExportJob {
+            kind: ExportKind::Traces,
+            payload,
+            item_count: count,
+        });
+    }
+}
+
+fn process_wire_batch(
+    wire_bytes: &[u8],
+    now_ns: u64,
+    arena: &mut TraceArena,
+    red: &mut RedAggregator,
+    framer: &mut TraceBatchFramer,
+    exporter: &HotExporterHandle,
+    metrics: &RuntimeMetrics,
+) {
+    arena.begin_wire_batch();
+    let res = scan_export_trace_request(wire_bytes, |span| {
+        red.record_span(&span);
+        arena.ingest_span(&span, now_ns, &mut |kept| {
+            emit_kept_span(framer, exporter, &kept);
+        });
+    });
+    arena.end_wire_batch();
+
+    if res.is_err() {
+        metrics.wire_scan_errors.fetch_add(1, Ordering::Relaxed);
+    }
+    sync_metrics(metrics, arena, red);
+}
+
+fn sync_metrics(metrics: &RuntimeMetrics, arena: &TraceArena, red: &RedAggregator) {
+    metrics.sync_from_engine(
+        &arena.stats(),
+        &red.stats(),
+        arena.active_traces(),
+        arena.healthy_occupancy(),
+        arena.priority_occupancy(),
+    );
+}
+
+#[allow(clippy::too_many_arguments)]
+fn spawn_log_worker(
+    mut folder: DrainLogFolder,
+    cfg: &HallowConfig,
+    mut log_rx: mpsc::Receiver<QueuedBatch>,
+    mut logs_cfg_rx: watch::Receiver<LogsConfig>,
+    exporter: HotExporterHandle,
+    cold_tap: Option<ColdTapHandle>,
+    metrics: Arc<RuntimeMetrics>,
+) -> JoinHandle<()> {
+    let batch_max = cfg.logs.batch_max_records;
+    let tick_dur = (cfg.logs.fold_window.as_duration() / 4)
+        .clamp(Duration::from_millis(25), Duration::from_millis(250));
+    tokio::spawn(async move {
+        let origin = Instant::now();
+        let mut framer = LogBatchFramer::new(batch_max);
+        let mut tick_interval = tokio::time::interval(tick_dur);
+        tick_interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+
+        loop {
+            tokio::select! {
+                Ok(()) = logs_cfg_rx.changed() => {
+                    let next_cfg = logs_cfg_rx.borrow_and_update().clone();
+                    folder.update_config(&next_cfg);
+                }
+                maybe_batch = log_rx.recv() => {
+                    let Some(batch) = maybe_batch else {
+                        break;
+                    };
+                    if let Some(ref cold) = cold_tap {
+                        // 100% lossless raw OTLP logs archival into Cold Parquet!
+                        let _ = cold.try_enqueue_logs(batch.payload.clone());
+                    }
+                    let now_ns = monotonic_ns(origin);
+                    let res = scan_export_logs_request(&batch.payload, |log| {
+                        folder.ingest_log(&log, now_ns, &mut |ev| {
+                            framer.push(&ev);
+                            if framer.should_flush()
+                                && let Some((payload, count)) = framer.take_batch()
+                            {
+                                let _ = exporter.try_enqueue(ExportJob {
+                                    kind: ExportKind::Logs,
+                                    payload,
+                                    item_count: count,
+                                });
+                            }
+                        });
+                    });
+                    if res.is_err() {
+                        metrics.wire_scan_errors.fetch_add(1, Ordering::Relaxed);
+                    }
+                    // Flush immediate first-occurrence alerts without waiting on a timer (< 1ms alert latency)!
+                    if let Some((payload, count)) = framer.take_batch() {
+                        let _ = exporter.try_enqueue(ExportJob {
+                            kind: ExportKind::Logs,
+                            payload,
+                            item_count: count,
+                        });
+                    }
+                    metrics.sync_from_logs(&folder.stats());
+                }
+                _ = tick_interval.tick() => {
+                    let now_ns = monotonic_ns(origin);
+                    folder.tick(now_ns, &mut |ev| {
+                        framer.push(&ev);
+                        if framer.should_flush()
+                            && let Some((payload, count)) = framer.take_batch()
+                        {
+                            let _ = exporter.try_enqueue(ExportJob {
+                                kind: ExportKind::Logs,
+                                payload,
+                                item_count: count,
+                            });
+                        }
+                    });
+                    if let Some((payload, count)) = framer.take_batch() {
+                        let _ = exporter.try_enqueue(ExportJob {
+                            kind: ExportKind::Logs,
+                            payload,
+                            item_count: count,
+                        });
+                    }
+                    metrics.sync_from_logs(&folder.stats());
+                }
+            }
+        }
+
+        // Graceful shutdown drain: flush all pending folded summaries!
+        folder.drain_all(&mut |ev| {
+            framer.push(&ev);
+            if framer.should_flush()
+                && let Some((payload, count)) = framer.take_batch()
+            {
+                let _ = exporter.try_enqueue(ExportJob {
+                    kind: ExportKind::Logs,
+                    payload,
+                    item_count: count,
+                });
+            }
+        });
+        if let Some((payload, count)) = framer.take_batch() {
+            let _ = exporter.try_enqueue(ExportJob {
+                kind: ExportKind::Logs,
+                payload,
+                item_count: count,
+            });
+        }
+        metrics.sync_from_logs(&folder.stats());
+    })
+}
+
+async fn serve_auto_graceful<I, S, B>(
+    io: TokioIo<I>,
+    svc: S,
+    mut shutdown_rx: watch::Receiver<bool>,
+    grace_period: Duration,
+) where
+    I: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send + 'static,
+    S: hyper::service::Service<Request<Incoming>, Response = Response<B>, Error = Infallible>
+        + 'static,
+    S::Future: Send + 'static,
+    B: Body<Data = Bytes> + Send + 'static,
+    B::Error: Into<Box<dyn std::error::Error + Send + Sync>>,
+{
+    let builder = AutoServerBuilder::new(TokioExecutor::new());
+    let mut conn = std::pin::pin!(builder.serve_connection(io, svc));
+    if *shutdown_rx.borrow() {
+        conn.as_mut().graceful_shutdown();
+        let _ = tokio::time::timeout(grace_period, conn.as_mut()).await;
+        return;
+    }
+    tokio::select! {
+        res = conn.as_mut() => { let _ = res; }
+        _ = shutdown_rx.changed() => {
+            conn.as_mut().graceful_shutdown();
+            let _ = tokio::time::timeout(grace_period, conn.as_mut()).await;
+        }
+    }
+}
+
+async fn serve_h2_graceful<I, S, B>(
+    io: TokioIo<I>,
+    svc: S,
+    mut shutdown_rx: watch::Receiver<bool>,
+    grace_period: Duration,
+) where
+    I: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send + 'static,
+    S: hyper::service::Service<Request<Incoming>, Response = Response<B>, Error = Infallible>
+        + 'static,
+    S::Future: Send + 'static,
+    B: Body<Data = Bytes> + Send + 'static,
+    B::Error: Into<Box<dyn std::error::Error + Send + Sync>>,
+{
+    let builder = hyper::server::conn::http2::Builder::new(TokioExecutor::new());
+    let mut conn = std::pin::pin!(builder.serve_connection(io, svc));
+    if *shutdown_rx.borrow() {
+        conn.as_mut().graceful_shutdown();
+        let _ = tokio::time::timeout(grace_period, conn.as_mut()).await;
+        return;
+    }
+    tokio::select! {
+        res = conn.as_mut() => { let _ = res; }
+        _ = shutdown_rx.changed() => {
+            conn.as_mut().graceful_shutdown();
+            let _ = tokio::time::timeout(grace_period, conn.as_mut()).await;
+        }
+    }
+}
+
+async fn drain_conn_tasks(conn_tasks: Vec<JoinHandle<()>>, grace_period: Duration) {
+    let deadline = Instant::now() + grace_period;
+    for mut task in conn_tasks {
+        let rem = deadline.saturating_duration_since(Instant::now());
+        if rem.is_zero() {
+            task.abort();
+            continue;
+        }
+        if tokio::time::timeout(rem, &mut task).await.is_err() {
+            task.abort();
+        }
+    }
+}
+
+fn spawn_http_server(
+    listener: TcpListener,
+    tls: ReloadableServerTls,
+    ctx: IngressContext,
+    grace_period: Duration,
+    mut shutdown_rx: watch::Receiver<bool>,
+) -> JoinHandle<()> {
+    tokio::spawn(async move {
+        let mut conn_tasks: Vec<JoinHandle<()>> = Vec::new();
+        loop {
+            tokio::select! {
+                _ = shutdown_rx.changed() => break,
+                accepted = listener.accept() => {
+                    let Ok((stream, _)) = accepted else { continue };
+                    let _ = stream.set_nodelay(true);
+                    let conn_ctx = ctx.clone();
+                    let acceptor = tls.load();
+                    let conn_shutdown = shutdown_rx.clone();
+                    let handle = tokio::spawn(async move {
+                        let svc = service_fn(move |req| {
+                            handle_http_otlp(req, conn_ctx.clone())
+                        });
+                        if let Some(acc) = acceptor {
+                            match tokio::time::timeout(Duration::from_secs(5), acc.accept(stream))
+                                .await
+                            {
+                                Ok(Ok(tls_stream)) => {
+                                    serve_auto_graceful(
+                                        TokioIo::new(tls_stream),
+                                        svc,
+                                        conn_shutdown,
+                                        grace_period,
+                                    )
+                                    .await;
+                                }
+                                Ok(Err(err)) => {
+                                    TLS_HANDSHAKE_LOG.emit(
+                                        LogLevel::Warn,
+                                        "tls_handshake_failed",
+                                        &[("listener", "http"), ("error", &err.to_string())],
+                                    );
+                                }
+                                Err(_) => {
+                                    TLS_HANDSHAKE_LOG.emit(
+                                        LogLevel::Warn,
+                                        "tls_handshake_failed",
+                                        &[("listener", "http"), ("error", "timeout")],
+                                    );
+                                }
+                            }
+                        } else {
+                            serve_auto_graceful(
+                                TokioIo::new(stream),
+                                svc,
+                                conn_shutdown,
+                                grace_period,
+                            )
+                            .await;
+                        }
+                    });
+                    conn_tasks.retain(|h| !h.is_finished());
+                    conn_tasks.push(handle);
+                }
+            }
+        }
+        drain_conn_tasks(conn_tasks, grace_period).await;
+    })
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum DispatchOutcome {
+    Accepted,
+    InvalidMetrics,
+    Backpressure(&'static str),
+}
+
+async fn dispatch_otlp_payload(
+    kind: ExportKind,
+    payload: Bytes,
+    is_forwarded: bool,
+    ctx: &IngressContext,
+) -> DispatchOutcome {
+    match kind {
+        ExportKind::Traces => {
+            let local_bytes = if ctx.peer_mesh.is_enabled() {
+                match ctx.peer_mesh.route_trace_batch(payload, is_forwarded).await {
+                    RouteDecision::AllLocal(b) => Some(b),
+                    RouteDecision::Split { local_payload } => local_payload,
+                }
+            } else {
+                Some(payload)
+            };
+
+            let Some(bytes) = local_bytes else {
+                ctx.metrics
+                    .requests_accepted
+                    .fetch_add(1, Ordering::Relaxed);
+                return DispatchOutcome::Accepted;
+            };
+
+            if ctx.ingest_tx.try_send(bytes) {
+                ctx.metrics
+                    .requests_accepted
+                    .fetch_add(1, Ordering::Relaxed);
+                DispatchOutcome::Accepted
+            } else {
+                ctx.metrics
+                    .requests_rejected_backpressure
+                    .fetch_add(1, Ordering::Relaxed);
+                DispatchOutcome::Backpressure("ingest_queue_saturated")
+            }
+        }
+        ExportKind::Metrics => {
+            let now_secs = unix_now_ns() / 1_000_000_000;
+            let forwarded = match ctx.cardinality.process_otlp_metrics(&payload, now_secs) {
+                Ok(Cow::Borrowed(_)) => payload,
+                Ok(Cow::Owned(rewritten)) => Bytes::from(rewritten),
+                Err(_) => {
+                    ctx.metrics
+                        .requests_rejected_invalid
+                        .fetch_add(1, Ordering::Relaxed);
+                    return DispatchOutcome::InvalidMetrics;
+                }
+            };
+            if ctx.exporter.try_enqueue(ExportJob {
+                kind: ExportKind::Metrics,
+                payload: forwarded,
+                item_count: 1,
+            }) {
+                ctx.metrics
+                    .requests_accepted
+                    .fetch_add(1, Ordering::Relaxed);
+                DispatchOutcome::Accepted
+            } else {
+                ctx.metrics
+                    .requests_rejected_backpressure
+                    .fetch_add(1, Ordering::Relaxed);
+                DispatchOutcome::Backpressure("metrics_export_queue_saturated")
+            }
+        }
+        ExportKind::Logs => {
+            if ctx.log_ingest_tx.try_send(payload) {
+                ctx.metrics
+                    .requests_accepted
+                    .fetch_add(1, Ordering::Relaxed);
+                DispatchOutcome::Accepted
+            } else {
+                ctx.metrics
+                    .requests_rejected_backpressure
+                    .fetch_add(1, Ordering::Relaxed);
+                DispatchOutcome::Backpressure("log_ingest_queue_saturated")
+            }
+        }
+    }
+}
+
+async fn handle_http_otlp(
+    req: Request<Incoming>,
+    ctx: IngressContext,
+) -> Result<Response<Full<Bytes>>, Infallible> {
+    if req.method() != Method::POST {
+        return Ok(http_text_response(StatusCode::NOT_FOUND, "not found"));
+    }
+    let kind = match req.uri().path() {
+        "/v1/traces" => ExportKind::Traces,
+        "/v1/metrics" => ExportKind::Metrics,
+        "/v1/logs" => ExportKind::Logs,
+        _ => return Ok(http_text_response(StatusCode::NOT_FOUND, "not found")),
+    };
+
+    let content_type = req
+        .headers()
+        .get(CONTENT_TYPE)
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or("");
+    if !content_type.starts_with("application/x-protobuf") {
+        ctx.metrics
+            .requests_rejected_invalid
+            .fetch_add(1, Ordering::Relaxed);
+        return Ok(http_text_response(
+            StatusCode::UNSUPPORTED_MEDIA_TYPE,
+            "expected application/x-protobuf",
+        ));
+    }
+
+    let is_forwarded = req.headers().get(FORWARDED_HEADER).is_some();
+
+    let encoding = req
+        .headers()
+        .get(CONTENT_ENCODING)
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or("identity")
+        .to_ascii_lowercase();
+
+    let raw_body = match read_bounded_body(req.into_body(), ctx.max_req).await {
+        Ok(b) => b,
+        Err(BodyReadError::TooLarge) => {
+            ctx.metrics
+                .requests_rejected_too_large
+                .fetch_add(1, Ordering::Relaxed);
+            return Ok(http_text_response(
+                StatusCode::PAYLOAD_TOO_LARGE,
+                "request payload exceeds max_request_bytes",
+            ));
+        }
+        Err(BodyReadError::ReadFailed) => {
+            ctx.metrics
+                .requests_rejected_invalid
+                .fetch_add(1, Ordering::Relaxed);
+            return Ok(http_text_response(
+                StatusCode::BAD_REQUEST,
+                "failed to read request body",
+            ));
+        }
+    };
+
+    let decoded = match decode_content(raw_body, &encoding, ctx.max_decomp) {
+        Ok(bytes) => bytes,
+        Err(DecodeError::BombExceeded) => {
+            ctx.metrics
+                .requests_rejected_too_large
+                .fetch_add(1, Ordering::Relaxed);
+            return Ok(http_text_response(
+                StatusCode::PAYLOAD_TOO_LARGE,
+                "decompressed payload exceeds max_decompressed_bytes",
+            ));
+        }
+        Err(DecodeError::UnsupportedEncoding | DecodeError::CorruptCompressedData) => {
+            ctx.metrics
+                .requests_rejected_invalid
+                .fetch_add(1, Ordering::Relaxed);
+            return Ok(http_text_response(
+                StatusCode::BAD_REQUEST,
+                "invalid or unsupported content-encoding",
+            ));
+        }
+    };
+
+    match dispatch_otlp_payload(kind, decoded, is_forwarded, &ctx).await {
+        DispatchOutcome::Accepted => Ok(http_proto_ok()),
+        DispatchOutcome::InvalidMetrics => Ok(http_text_response(
+            StatusCode::BAD_REQUEST,
+            "invalid OTLP metrics protobuf",
+        )),
+        DispatchOutcome::Backpressure(msg) => {
+            Ok(http_text_response(StatusCode::TOO_MANY_REQUESTS, msg))
+        }
+    }
+}
+
+fn http_proto_ok() -> Response<Full<Bytes>> {
+    let mut resp = Response::new(Full::new(Bytes::new()));
+    *resp.status_mut() = StatusCode::OK;
+    resp.headers_mut().insert(
+        CONTENT_TYPE,
+        HeaderValue::from_static("application/x-protobuf"),
+    );
+    resp
+}
+
+/// Minimal HTTP/2 gRPC response body carrying 5-byte payload frame + `grpc-status` trailer.
+#[derive(Debug)]
+struct GrpcResponseBody {
+    data: Option<Bytes>,
+    trailers: Option<HeaderMap>,
+}
+
+impl GrpcResponseBody {
+    fn ok_empty() -> Self {
+        let mut trailers = HeaderMap::new();
+        trailers.insert("grpc-status", HeaderValue::from_static("0"));
+        Self {
+            data: Some(Bytes::from_static(&[0, 0, 0, 0, 0])),
+            trailers: Some(trailers),
+        }
+    }
+
+    fn error(code: &'static str, msg: &'static str) -> Self {
+        let mut trailers = HeaderMap::new();
+        trailers.insert("grpc-status", HeaderValue::from_static(code));
+        trailers.insert("grpc-message", HeaderValue::from_static(msg));
+        Self {
+            data: None,
+            trailers: Some(trailers),
+        }
+    }
+}
+
+impl Body for GrpcResponseBody {
+    type Data = Bytes;
+    type Error = Infallible;
+
+    fn poll_frame(
+        mut self: Pin<&mut Self>,
+        _cx: &mut Context<'_>,
+    ) -> Poll<Option<Result<Frame<Self::Data>, Self::Error>>> {
+        if let Some(data) = self.data.take() {
+            return Poll::Ready(Some(Ok(Frame::data(data))));
+        }
+        if let Some(trailers) = self.trailers.take() {
+            return Poll::Ready(Some(Ok(Frame::trailers(trailers))));
+        }
+        Poll::Ready(None)
+    }
+}
+
+fn grpc_response(body: GrpcResponseBody) -> Response<GrpcResponseBody> {
+    let mut resp = Response::new(body);
+    *resp.status_mut() = StatusCode::OK;
+    resp.headers_mut()
+        .insert(CONTENT_TYPE, HeaderValue::from_static("application/grpc"));
+    resp
+}
+
+fn spawn_grpc_server(
+    listener: TcpListener,
+    tls: ReloadableServerTls,
+    ctx: IngressContext,
+    grace_period: Duration,
+    mut shutdown_rx: watch::Receiver<bool>,
+) -> JoinHandle<()> {
+    tokio::spawn(async move {
+        let mut conn_tasks: Vec<JoinHandle<()>> = Vec::new();
+        loop {
+            tokio::select! {
+                _ = shutdown_rx.changed() => break,
+                accepted = listener.accept() => {
+                    let Ok((stream, _)) = accepted else { continue };
+                    let _ = stream.set_nodelay(true);
+                    let conn_ctx = ctx.clone();
+                    let acceptor = tls.load();
+                    let conn_shutdown = shutdown_rx.clone();
+                    let handle = tokio::spawn(async move {
+                        let svc = service_fn(move |req| {
+                            handle_grpc_otlp(req, conn_ctx.clone())
+                        });
+                        if let Some(acc) = acceptor {
+                            match tokio::time::timeout(Duration::from_secs(5), acc.accept(stream))
+                                .await
+                            {
+                                Ok(Ok(tls_stream)) => {
+                                    serve_h2_graceful(
+                                        TokioIo::new(tls_stream),
+                                        svc,
+                                        conn_shutdown,
+                                        grace_period,
+                                    )
+                                    .await;
+                                }
+                                Ok(Err(err)) => {
+                                    TLS_HANDSHAKE_LOG.emit(
+                                        LogLevel::Warn,
+                                        "tls_handshake_failed",
+                                        &[("listener", "grpc"), ("error", &err.to_string())],
+                                    );
+                                }
+                                Err(_) => {
+                                    TLS_HANDSHAKE_LOG.emit(
+                                        LogLevel::Warn,
+                                        "tls_handshake_failed",
+                                        &[("listener", "grpc"), ("error", "timeout")],
+                                    );
+                                }
+                            }
+                        } else {
+                            serve_h2_graceful(
+                                TokioIo::new(stream),
+                                svc,
+                                conn_shutdown,
+                                grace_period,
+                            )
+                            .await;
+                        }
+                    });
+                    conn_tasks.retain(|h| !h.is_finished());
+                    conn_tasks.push(handle);
+                }
+            }
+        }
+        drain_conn_tasks(conn_tasks, grace_period).await;
+    })
+}
+
+fn decode_grpc_frame(
+    raw: &Bytes,
+    grpc_encoding: &str,
+    ctx: &IngressContext,
+) -> Result<Bytes, (&'static str, &'static str)> {
+    if raw.len() < 5 {
+        ctx.metrics
+            .requests_rejected_invalid
+            .fetch_add(1, Ordering::Relaxed);
+        return Err(("3", "truncated_grpc_frame"));
+    }
+
+    let compressed_flag = raw[0];
+    let frame_len = u32::from_be_bytes([raw[1], raw[2], raw[3], raw[4]]) as usize;
+    if frame_len > ctx.max_req || 5 + frame_len != raw.len() {
+        ctx.metrics
+            .requests_rejected_invalid
+            .fetch_add(1, Ordering::Relaxed);
+        return Err(("3", "invalid_grpc_frame_length"));
+    }
+
+    match compressed_flag {
+        0 => Ok(raw.slice(5..5 + frame_len)),
+        1 => match decode_content(raw.slice(5..5 + frame_len), grpc_encoding, ctx.max_decomp) {
+            Ok(bytes) => Ok(bytes),
+            Err(DecodeError::BombExceeded) => {
+                ctx.metrics
+                    .requests_rejected_too_large
+                    .fetch_add(1, Ordering::Relaxed);
+                Err(("8", "decompression_limit_exceeded"))
+            }
+            Err(_) => {
+                ctx.metrics
+                    .requests_rejected_invalid
+                    .fetch_add(1, Ordering::Relaxed);
+                Err(("3", "invalid_grpc_encoding"))
+            }
+        },
+        _ => {
+            ctx.metrics
+                .requests_rejected_invalid
+                .fetch_add(1, Ordering::Relaxed);
+            Err(("3", "invalid_grpc_flag"))
+        }
+    }
+}
+
+async fn handle_grpc_otlp(
+    req: Request<Incoming>,
+    ctx: IngressContext,
+) -> Result<Response<GrpcResponseBody>, Infallible> {
+    if req.method() != Method::POST {
+        return Ok(grpc_response(GrpcResponseBody::error(
+            "12",
+            "unimplemented",
+        )));
+    }
+    let kind = match req.uri().path() {
+        OTLP_GRPC_TRACE_PATH => ExportKind::Traces,
+        OTLP_GRPC_METRICS_PATH => ExportKind::Metrics,
+        OTLP_GRPC_LOGS_PATH => ExportKind::Logs,
+        _ => {
+            return Ok(grpc_response(GrpcResponseBody::error(
+                "12",
+                "unimplemented",
+            )));
+        }
+    };
+
+    let is_forwarded = req.headers().get(FORWARDED_HEADER).is_some();
+
+    let grpc_encoding = req
+        .headers()
+        .get("grpc-encoding")
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or("identity")
+        .to_ascii_lowercase();
+
+    let raw = match read_bounded_body(req.into_body(), ctx.max_req.saturating_add(5)).await {
+        Ok(b) => b,
+        Err(BodyReadError::TooLarge) => {
+            ctx.metrics
+                .requests_rejected_too_large
+                .fetch_add(1, Ordering::Relaxed);
+            return Ok(grpc_response(GrpcResponseBody::error(
+                "8",
+                "payload_too_large",
+            )));
+        }
+        Err(BodyReadError::ReadFailed) => {
+            ctx.metrics
+                .requests_rejected_invalid
+                .fetch_add(1, Ordering::Relaxed);
+            return Ok(grpc_response(GrpcResponseBody::error("3", "read_error")));
+        }
+    };
+
+    let payload = match decode_grpc_frame(&raw, &grpc_encoding, &ctx) {
+        Ok(p) => p,
+        Err((code, msg)) => return Ok(grpc_response(GrpcResponseBody::error(code, msg))),
+    };
+
+    match dispatch_otlp_payload(kind, payload, is_forwarded, &ctx).await {
+        DispatchOutcome::Accepted => Ok(grpc_response(GrpcResponseBody::ok_empty())),
+        DispatchOutcome::InvalidMetrics => Ok(grpc_response(GrpcResponseBody::error(
+            "3",
+            "invalid_otlp_metrics_protobuf",
+        ))),
+        DispatchOutcome::Backpressure(msg) => Ok(grpc_response(GrpcResponseBody::error("8", msg))),
+    }
+}
+
+#[derive(Clone)]
+struct AdminState {
+    metrics: Arc<RuntimeMetrics>,
+    exporter_metrics: Arc<ExporterMetrics>,
+    cold_metrics: Arc<ColdTapMetrics>,
+    cardinality: Arc<CardinalityFirewall>,
+    cluster_metrics: Arc<ClusterMetrics>,
+    reloader: Arc<ConfigReloader>,
+    admin_token: Option<Arc<str>>,
+}
+
+fn spawn_admin_server(
+    listener: TcpListener,
+    state: AdminState,
+    grace_period: Duration,
+    mut shutdown_rx: watch::Receiver<bool>,
+) -> JoinHandle<()> {
+    tokio::spawn(async move {
+        let mut conn_tasks: Vec<JoinHandle<()>> = Vec::new();
+        loop {
+            tokio::select! {
+                _ = shutdown_rx.changed() => break,
+                accepted = listener.accept() => {
+                    let Ok((stream, _)) = accepted else { continue };
+                    let st = state.clone();
+                    let conn_shutdown = shutdown_rx.clone();
+                    let handle = tokio::spawn(async move {
+                        let svc = service_fn(move |req| {
+                            let st = st.clone();
+                            async move { Ok::<_, Infallible>(handle_admin(req, &st).await) }
+                        });
+                        serve_auto_graceful(
+                            TokioIo::new(stream),
+                            svc,
+                            conn_shutdown,
+                            grace_period,
+                        )
+                        .await;
+                    });
+                    conn_tasks.retain(|h| !h.is_finished());
+                    conn_tasks.push(handle);
+                }
+            }
+        }
+        drain_conn_tasks(conn_tasks, grace_period).await;
+    })
+}
+
+const MAX_RELOAD_BODY_BYTES: usize = 1024 * 1024;
+
+#[inline]
+fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
+    if a.len() != b.len() {
+        return false;
+    }
+    let mut diff = 0u8;
+    for (&x, &y) in a.iter().zip(b.iter()) {
+        diff |= x ^ y;
+    }
+    diff == 0
+}
+
+fn is_bearer_authorized(headers: &HeaderMap, expected_token: &str) -> bool {
+    let Some(raw) = headers.get(AUTHORIZATION).and_then(|v| v.to_str().ok()) else {
+        return false;
+    };
+    let Some(provided) = raw.strip_prefix("Bearer ") else {
+        return false;
+    };
+    constant_time_eq(provided.as_bytes(), expected_token.as_bytes())
+}
+
+async fn handle_admin(req: Request<Incoming>, state: &AdminState) -> Response<Full<Bytes>> {
+    if req.uri().path() == "/-/reload" {
+        if req.method() != Method::POST {
+            return http_text_response(StatusCode::METHOD_NOT_ALLOWED, "method not allowed");
+        }
+        if let Some(ref expected) = state.admin_token
+            && !is_bearer_authorized(req.headers(), expected)
+        {
+            let mut resp = http_text_response(StatusCode::UNAUTHORIZED, "unauthorized\n");
+            resp.headers_mut()
+                .insert(WWW_AUTHENTICATE, HeaderValue::from_static("Bearer"));
+            return resp;
+        }
+        let body = match read_bounded_body(req.into_body(), MAX_RELOAD_BODY_BYTES).await {
+            Ok(b) => b,
+            Err(BodyReadError::TooLarge) => {
+                return http_text_response(StatusCode::PAYLOAD_TOO_LARGE, "reload body too large");
+            }
+            Err(BodyReadError::ReadFailed) => {
+                return http_text_response(StatusCode::BAD_REQUEST, "failed to read reload body");
+            }
+        };
+        let res = if body.iter().all(u8::is_ascii_whitespace) {
+            state.reloader.reload_from_file()
+        } else if let Ok(raw) = std::str::from_utf8(&body) {
+            state.reloader.reload_from_toml(raw)
+        } else {
+            state
+                .metrics
+                .config_reload_failures
+                .fetch_add(1, Ordering::Relaxed);
+            Err("reload body must be valid UTF-8 TOML".to_owned())
+        };
+        return match res {
+            Ok(()) => http_text_response(StatusCode::OK, "reloaded\n"),
+            Err(msg) => http_owned_text_response(StatusCode::BAD_REQUEST, format!("{msg}\n")),
+        };
+    }
+
+    if req.method() != Method::GET {
+        return http_text_response(StatusCode::METHOD_NOT_ALLOWED, "method not allowed");
+    }
+    match req.uri().path() {
+        "/healthz" => http_text_response(StatusCode::OK, "ok\n"),
+        "/readyz" => {
+            if state.metrics.ready.load(Ordering::Acquire) {
+                http_text_response(StatusCode::OK, "ready\n")
+            } else {
+                http_text_response(StatusCode::SERVICE_UNAVAILABLE, "not ready\n")
+            }
+        }
+        "/metrics" => {
+            let body = state.metrics.render_prometheus(
+                &state.exporter_metrics,
+                &state.cold_metrics,
+                &state.cardinality,
+                &state.cluster_metrics,
+            );
+            let mut resp = Response::new(Full::new(Bytes::from(body)));
+            *resp.status_mut() = StatusCode::OK;
+            resp.headers_mut().insert(
+                CONTENT_TYPE,
+                HeaderValue::from_static("text/plain; version=0.0.4; charset=utf-8"),
+            );
+            resp
+        }
+        _ => http_text_response(StatusCode::NOT_FOUND, "not found\n"),
+    }
+}
+
+fn http_owned_text_response(status: StatusCode, body: String) -> Response<Full<Bytes>> {
+    let mut resp = Response::new(Full::new(Bytes::from(body)));
+    *resp.status_mut() = status;
+    resp.headers_mut()
+        .insert(CONTENT_TYPE, HeaderValue::from_static("text/plain"));
+    resp
+}
+
+fn http_text_response(status: StatusCode, body: &'static str) -> Response<Full<Bytes>> {
+    let mut resp = Response::new(Full::new(Bytes::from_static(body.as_bytes())));
+    *resp.status_mut() = status;
+    resp.headers_mut()
+        .insert(CONTENT_TYPE, HeaderValue::from_static("text/plain"));
+    resp
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum BodyReadError {
+    TooLarge,
+    ReadFailed,
+}
+
+async fn read_bounded_body(mut body: Incoming, max_bytes: usize) -> Result<Bytes, BodyReadError> {
+    let mut buf = BytesMut::new();
+    while let Some(frame_res) = body.frame().await {
+        let frame = frame_res.map_err(|_| BodyReadError::ReadFailed)?;
+        if let Some(chunk) = frame.data_ref() {
+            if buf.len().saturating_add(chunk.len()) > max_bytes {
+                return Err(BodyReadError::TooLarge);
+            }
+            buf.put_slice(chunk);
+        }
+    }
+    Ok(buf.freeze())
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum DecodeError {
+    BombExceeded,
+    UnsupportedEncoding,
+    CorruptCompressedData,
+}
+
+fn decode_content(
+    raw: Bytes,
+    encoding: &str,
+    max_decompressed: usize,
+) -> Result<Bytes, DecodeError> {
+    match encoding {
+        "" | "identity" => {
+            if raw.len() > max_decompressed {
+                return Err(DecodeError::BombExceeded);
+            }
+            Ok(raw)
+        }
+        "gzip" => {
+            let decoder = GzDecoder::new(raw.as_ref());
+            read_bounded_reader(decoder, max_decompressed)
+        }
+        "zstd" => {
+            let decoder = zstd::stream::read::Decoder::new(raw.as_ref())
+                .map_err(|_| DecodeError::CorruptCompressedData)?;
+            read_bounded_reader(decoder, max_decompressed)
+        }
+        _ => Err(DecodeError::UnsupportedEncoding),
+    }
+}
+
+fn read_bounded_reader<R: Read>(reader: R, max_bytes: usize) -> Result<Bytes, DecodeError> {
+    let limit = (max_bytes as u64).saturating_add(1);
+    let mut out = Vec::new();
+    let mut limited = reader.take(limit);
+    limited
+        .read_to_end(&mut out)
+        .map_err(|_| DecodeError::CorruptCompressedData)?;
+    if out.len() > max_bytes {
+        return Err(DecodeError::BombExceeded);
+    }
+    Ok(Bytes::from(out))
+}
+
+#[inline]
+fn monotonic_ns(origin: Instant) -> u64 {
+    u64::try_from(origin.elapsed().as_nanos()).unwrap_or(u64::MAX)
+}
+
+#[inline]
+fn unix_now_ns() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |d| u64::try_from(d.as_nanos()).unwrap_or(u64::MAX))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use flate2::Compression;
+    use flate2::write::GzEncoder;
+    use std::io::Write;
+
+    #[test]
+    fn decode_content_handles_identity_gzip_zstd_and_blocks_decompression_bombs() {
+        let payload = vec![b'A'; 4096];
+
+        // Identity
+        assert_eq!(
+            decode_content(Bytes::from(payload.clone()), "identity", 8192)
+                .unwrap()
+                .as_ref(),
+            payload.as_slice()
+        );
+        assert_eq!(
+            decode_content(Bytes::from(payload.clone()), "identity", 100),
+            Err(DecodeError::BombExceeded)
+        );
+
+        // Gzip valid & bomb limit
+        let mut gz = GzEncoder::new(Vec::new(), Compression::fast());
+        gz.write_all(&payload).unwrap();
+        let gz_bytes = Bytes::from(gz.finish().unwrap());
+        assert_eq!(
+            decode_content(gz_bytes.clone(), "gzip", 8192)
+                .unwrap()
+                .as_ref(),
+            payload.as_slice()
+        );
+        assert_eq!(
+            decode_content(gz_bytes, "gzip", 512),
+            Err(DecodeError::BombExceeded)
+        );
+        assert_eq!(
+            decode_content(Bytes::from_static(b"not-gzip"), "gzip", 8192),
+            Err(DecodeError::CorruptCompressedData)
+        );
+
+        // Zstd valid & bomb limit
+        let zstd_bytes = Bytes::from(zstd::stream::encode_all(payload.as_slice(), 1).unwrap());
+        assert_eq!(
+            decode_content(zstd_bytes.clone(), "zstd", 8192)
+                .unwrap()
+                .as_ref(),
+            payload.as_slice()
+        );
+        assert_eq!(
+            decode_content(zstd_bytes, "zstd", 512),
+            Err(DecodeError::BombExceeded)
+        );
+        assert_eq!(
+            decode_content(Bytes::from_static(b"not-zstd"), "zstd", 8192),
+            Err(DecodeError::CorruptCompressedData)
+        );
+
+        // Unsupported encoding
+        assert_eq!(
+            decode_content(Bytes::from_static(b"x"), "br", 8192),
+            Err(DecodeError::UnsupportedEncoding)
+        );
+    }
+
+    #[test]
+    fn prometheus_metrics_render_contains_all_core_families() {
+        let rm = RuntimeMetrics::default();
+        let em = ExporterMetrics::default();
+        let cm = ColdTapMetrics::default();
+        let cf = CardinalityFirewall::new(&crate::config::CardinalityConfig::default());
+        let cl = ClusterMetrics::default();
+        rm.requests_accepted.store(42, Ordering::Relaxed);
+        em.trace_batches_sent.store(7, Ordering::Relaxed);
+        cm.spans_written.store(99, Ordering::Relaxed);
+        let text = rm.render_prometheus(&em, &cm, &cf, &cl);
+        assert!(text.contains("hallow_requests_accepted_total 42"));
+        assert!(text.contains("hallow_hot_export_trace_batches_total 7"));
+        assert!(text.contains("hallow_cold_tap_spans_written_total 99"));
+        assert!(text.contains("hallow_arena_active_traces"));
+        assert!(text.contains("hallow_red_spans_recorded_total"));
+        assert!(text.contains("hallow_metrics_requests_accepted_total 0"));
+        assert!(text.contains("hallow_cardinality_active_breaches 0"));
+        assert!(text.contains("hallow_cluster_healthy_peers 0"));
+    }
+
+    #[test]
+    fn ingest_sender_enforces_byte_budget_and_releases_on_drop() {
+        let (tx, mut rx) = mpsc::channel::<QueuedBatch>(64);
+        let sender = IngestSender {
+            tx,
+            byte_budget: Arc::new(Semaphore::new(1024)),
+        };
+
+        assert!(sender.try_send(Bytes::from(vec![1u8; 600])));
+        // Second 600-byte batch exceeds 1024B budget -> immediate non-blocking backpressure!
+        assert!(!sender.try_send(Bytes::from(vec![2u8; 600])));
+        // Smaller 400-byte batch still fits within remaining 424B.
+        assert!(sender.try_send(Bytes::from(vec![3u8; 400])));
+
+        // Dropping received batch immediately returns its 600B permit.
+        let first = rx.try_recv().unwrap();
+        assert_eq!(first.payload.len(), 600);
+        drop(first);
+
+        assert!(sender.try_send(Bytes::from(vec![4u8; 600])));
+    }
+}

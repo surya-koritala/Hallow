@@ -1,0 +1,1 @@
+{"sut":"hallow","scenario":"storm-grpc-256mib","protocol":"grpc","baseline_rss_kib":40800,"peak_rss_kib":226496,"post_rss_kib":181888,"exit_code":0}

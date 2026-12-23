@@ -1,0 +1,62 @@
+replicaCount: 2
+
+image:
+  repository: ghcr.io/surya-koritala/hallow
+  tag: "0.5.0"
+  pullPolicy: IfNotPresent
+
+service:
+  type: ClusterIP
+  grpcPort: 4317
+  httpPort: 4318
+  adminPort: 9090
+
+# Match arena.max_trace_mem to ~50-65% of container memory limit so Hallow stays strictly OOM-proof.
+resources:
+  requests:
+    cpu: 500m
+    memory: 512Mi
+  limits:
+    cpu: "2"
+    memory: 512Mi
+
+podDisruptionBudget:
+  enabled: true
+  minAvailable: 1
+
+config:
+  ingress:
+    maxRequestBytes: "8MiB"
+    maxDecompressedBytes: "16MiB"
+    ingestQueueCapacity: 2048
+    maxIngestQueueBytes: "16MiB"
+  arena:
+    maxTraceMem: "256MiB"
+    decisionWait: "10s"
+    lateSpanWindow: "5s"
+  sampling:
+    keepErrors: true
+    keepHttp5xx: true
+    latencyThreshold: "2s"
+    probabilisticRate: 0.05
+    targetTracesPerSec: 0
+  redMetrics:
+    enabled: true
+    flushInterval: "10s"
+    maxSeries: 10000
+  hotExport:
+    endpoint: "http://otel-backend:4317"
+    protocol: "grpc"
+    batchMaxSpans: 2048
+    flushInterval: "1s"
+    timeout: "5s"
+    queueCapacity: 2048
+    maxRetries: 5
+  coldTap:
+    enabled: false
+    destination: "s3://replace-with-your-bucket/hallow"
+    region: "us-east-1"
+    zstdLevel: 3
+    maxRows: 65536
+    maxBytes: "32MiB"
+    flushInterval: "30s"

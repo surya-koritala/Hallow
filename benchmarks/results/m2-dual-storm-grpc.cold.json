@@ -1,0 +1,13 @@
+{
+  "scenario": "storm-grpc",
+  "protocol": "grpc",
+  "baseline_rss_kib": 16496,
+  "peak_rss_kib": 314320,
+  "sigterm_exit_code": 0,
+  "parquet_files": 8,
+  "cold_spans_written": 500000,
+  "cold_dropped_batches": 0,
+  "cold_raw_bytes": 166500000,
+  "cold_parquet_bytes": 20396383,
+  "compression_ratio_x": 8.16
+}

@@ -1,0 +1,37 @@
+# Build artifacts
+/target
+/fuzz/target
+/examples/otel-sdk-demo/target
+
+# Fuzzing & benchmark caches
+/.cache
+/fuzz/artifacts
+/fuzz/corpus
+
+# Coverage & profiling
+*.profraw
+*.profdata
+lcov.info
+coverage/
+
+# Local runtime data & temporary files
+/data
+tmp/
+*.log
+
+# Local secrets, environment & certificates
+.env
+.env.*
+*.pem
+*.key
+*.crt
+*.p12
+
+# OS & editor files
+.DS_Store
+Thumbs.db
+*.swp
+*.swo
+*~
+.vscode/
+.idea/

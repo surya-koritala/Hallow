@@ -1,0 +1,53 @@
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: {{ .Release.Name }}-hallow-config
+  labels:
+    app.kubernetes.io/name: hallow
+    app.kubernetes.io/instance: {{ .Release.Name }}
+data:
+  hallow.toml: |
+    [ingress]
+    grpc_addr = "0.0.0.0:{{ .Values.service.grpcPort }}"
+    http_addr = "0.0.0.0:{{ .Values.service.httpPort }}"
+    admin_addr = "0.0.0.0:{{ .Values.service.adminPort }}"
+    max_request_bytes = "{{ .Values.config.ingress.maxRequestBytes }}"
+    max_decompressed_bytes = "{{ .Values.config.ingress.maxDecompressedBytes }}"
+    ingest_queue_capacity = {{ .Values.config.ingress.ingestQueueCapacity }}
+    max_ingest_queue_bytes = "{{ .Values.config.ingress.maxIngestQueueBytes }}"
+
+    [arena]
+    max_trace_mem = "{{ .Values.config.arena.maxTraceMem }}"
+    decision_wait = "{{ .Values.config.arena.decisionWait }}"
+    late_span_window = "{{ .Values.config.arena.lateSpanWindow }}"
+
+    [sampling]
+    keep_errors = {{ .Values.config.sampling.keepErrors }}
+    keep_http_5xx = {{ .Values.config.sampling.keepHttp5xx }}
+    latency_threshold = "{{ .Values.config.sampling.latencyThreshold }}"
+    probabilistic_rate = {{ .Values.config.sampling.probabilisticRate }}
+    target_traces_per_sec = {{ .Values.config.sampling.targetTracesPerSec }}
+
+    [red_metrics]
+    enabled = {{ .Values.config.redMetrics.enabled }}
+    flush_interval = "{{ .Values.config.redMetrics.flushInterval }}"
+    max_series = {{ .Values.config.redMetrics.maxSeries }}
+
+    [hot_export]
+    endpoint = "{{ .Values.config.hotExport.endpoint }}"
+    protocol = "{{ .Values.config.hotExport.protocol }}"
+    batch_max_spans = {{ .Values.config.hotExport.batchMaxSpans }}
+    flush_interval = "{{ .Values.config.hotExport.flushInterval }}"
+    timeout = "{{ .Values.config.hotExport.timeout }}"
+    queue_capacity = {{ .Values.config.hotExport.queueCapacity }}
+    max_retries = {{ .Values.config.hotExport.maxRetries }}
+
+    [cold_tap]
+    enabled = {{ .Values.config.coldTap.enabled }}
+    destination = "{{ .Values.config.coldTap.destination }}"
+    node_id = "k8s-hallow"
+    region = "{{ .Values.config.coldTap.region }}"
+    zstd_level = {{ .Values.config.coldTap.zstdLevel }}
+    max_rows = {{ .Values.config.coldTap.maxRows }}
+    max_bytes = "{{ .Values.config.coldTap.maxBytes }}"
+    flush_interval = "{{ .Values.config.coldTap.flushInterval }}"

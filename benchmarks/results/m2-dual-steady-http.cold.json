@@ -1,0 +1,13 @@
+{
+  "scenario": "steady-http",
+  "protocol": "http",
+  "baseline_rss_kib": 16480,
+  "peak_rss_kib": 146160,
+  "sigterm_exit_code": 0,
+  "parquet_files": 2,
+  "cold_spans_written": 120000,
+  "cold_dropped_batches": 0,
+  "cold_raw_bytes": 39960000,
+  "cold_parquet_bytes": 3892738,
+  "compression_ratio_x": 10.27
+}

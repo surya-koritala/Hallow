@@ -1,0 +1,14 @@
+unit=bench-otelcol-oom256-grpc
+memory_peak_bytes=224112640
+memory_peak_mib=213.7
+memory_current_bytes=222797824
+oom_events=0
+oom_kills=0
+service_result=success
+exec_status=0
+---LOG_TAIL---
+2026-12-23T04:10:06.598Z	warn	grpc@v1.85.0/clientconn.go:1538	[core] [Channel #1 SubChannel #2] grpc: addrConn.createTransport failed to connect to {Addr: "172.31.83.33:4319", ServerName: "172.31.83.33:4319", }. Err: connection error: desc = "transport: Error while dialing: dial tcp 172.31.83.33:4319: connect: connection refused"	{"resource": {"service.instance.id": "b7676c57-c3b6-4437-a8dc-225b53f7b98d", "service.name": "otelcol-contrib", "service.version": "0.167.0"}, "grpc_log": true}
+2026-12-23T04:10:06.598Z	warn	grpc@v1.85.0/clientconn.go:1538	[core] [Channel #3 SubChannel #4] grpc: addrConn.createTransport failed to connect to {Addr: "172.31.83.33:4319", ServerName: "172.31.83.33:4319", }. Err: connection error: desc = "transport: Error while dialing: dial tcp 172.31.83.33:4319: connect: connection refused"	{"resource": {"service.instance.id": "b7676c57-c3b6-4437-a8dc-225b53f7b98d", "service.name": "otelcol-contrib", "service.version": "0.167.0"}, "grpc_log": true}
+2026-12-23T04:10:08.297Z	warn	memorylimiter@v0.167.0/memorylimiter.go:303	Memory usage is above soft limit. Refusing data.	{"resource": {"service.instance.id": "b7676c57-c3b6-4437-a8dc-225b53f7b98d", "service.name": "otelcol-contrib", "service.version": "0.167.0"}, "otelcol.component.kind": "processor", "cur_mem_mib": 168}
+2026-12-23T04:10:10.770Z	warn	grpc@v1.85.0/clientconn.go:1538	[core] [Channel #3 SubChannel #4] grpc: addrConn.createTransport failed to connect to {Addr: "172.31.83.33:4319", ServerName: "172.31.83.33:4319", }. Err: connection error: desc = "transport: Error while dialing: dial tcp 172.31.83.33:4319: connect: connection refused"	{"resource": {"service.instance.id": "b7676c57-c3b6-4437-a8dc-225b53f7b98d", "service.name": "otelcol-contrib", "service.version": "0.167.0"}, "grpc_log": true}
+2026-12-23T04:10:10.770Z	warn	grpc@v1.85.0/clientconn.go:1538	[core] [Channel #1 SubChannel #2] grpc: addrConn.createTransport failed to connect to {Addr: "172.31.83.33:4319", ServerName: "172.31.83.33:4319", }. Err: connection error: desc = "transport: Error while dialing: dial tcp 172.31.83.33:4319: connect: connection refused"	{"resource": {"service.instance.id": "b7676c57-c3b6-4437-a8dc-225b53f7b98d", "service.name": "otelcol-contrib", "service.version": "0.167.0"}, "grpc_log": true}

@@ -1,0 +1,700 @@
+//! Resilient Hot OTLP batch exporter (gRPC HTTP/2 and HTTP/protobuf) with
+//! bounded retry queue, exponential backoff + jitter, and non-blocking circuit breaking.
+
+use crate::config::{ExportProtocol, HotExportConfig, LogLevel, ResolvedSignalExport};
+use crate::framer::encode_grpc_frame;
+use crate::obslog::RateLimitedLog;
+use crate::tls::{HallowHttpClient, ReloadableHttpClient, TlsError};
+use crate::wal::{DiskWal, WalMetrics};
+use bytes::Bytes;
+use http::header::{CONTENT_TYPE, HeaderName, HeaderValue};
+use http::{Method, Request};
+use http_body_util::{BodyExt, Full};
+use std::fmt;
+use std::path::PathBuf;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::Duration;
+use tokio::sync::mpsc;
+use tokio::time::timeout;
+
+static EXPORT_FAIL_LOG: RateLimitedLog = RateLimitedLog::new();
+static WAL_SPILL_LOG: RateLimitedLog = RateLimitedLog::new();
+
+/// Errors returned when initializing hot OTLP exporters (TLS PEM load or disk WAL setup).
+#[derive(Debug)]
+pub enum ExporterInitError {
+    Tls(TlsError),
+    Wal(std::io::Error),
+}
+
+impl fmt::Display for ExporterInitError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Tls(e) => write!(f, "{e}"),
+            Self::Wal(e) => write!(f, "failed to initialize disk WAL: {e}"),
+        }
+    }
+}
+
+impl std::error::Error for ExporterInitError {}
+
+impl From<TlsError> for ExporterInitError {
+    fn from(err: TlsError) -> Self {
+        Self::Tls(err)
+    }
+}
+
+/// Signal type carried in an outbound hot-export batch.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ExportKind {
+    Traces,
+    Metrics,
+    Logs,
+}
+
+/// Outbound pre-framed OTLP protobuf payload.
+#[derive(Debug, Clone)]
+pub struct ExportJob {
+    pub kind: ExportKind,
+    pub payload: Bytes,
+    pub item_count: usize,
+}
+
+/// Lock-free exporter metrics exposed via `/metrics`.
+#[derive(Debug, Default)]
+pub struct ExporterMetrics {
+    pub trace_batches_sent: AtomicU64,
+    pub trace_spans_sent: AtomicU64,
+    pub metric_batches_sent: AtomicU64,
+    pub log_batches_sent: AtomicU64,
+    pub log_records_sent: AtomicU64,
+    pub retries: AtomicU64,
+    pub dropped_queue_full: AtomicU64,
+    pub failed_batches: AtomicU64,
+    pub wal: Arc<WalMetrics>,
+}
+
+/// Pre-validated replacement outbound clients for atomic live TLS rotation.
+pub struct PreparedExporterTls {
+    traces: HallowHttpClient,
+    metrics: HallowHttpClient,
+    logs: HallowHttpClient,
+}
+
+impl std::fmt::Debug for PreparedExporterTls {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("PreparedExporterTls")
+            .finish_non_exhaustive()
+    }
+}
+
+/// Non-blocking handle to enqueue batches into isolated per-signal hot OTLP exporter workers.
+#[derive(Debug, Clone)]
+pub struct HotExporterHandle {
+    traces_tx: mpsc::Sender<ExportJob>,
+    metrics_tx: mpsc::Sender<ExportJob>,
+    logs_tx: mpsc::Sender<ExportJob>,
+    traces_client: ReloadableHttpClient,
+    metrics_client: ReloadableHttpClient,
+    logs_client: ReloadableHttpClient,
+    metrics: Arc<ExporterMetrics>,
+}
+
+impl HotExporterHandle {
+    /// Non-blocking enqueue into the signal's isolated outbound channel; if downstream is stalled
+    /// and that signal's queue is full, increments `dropped_queue_full` and returns `false`
+    /// without stalling ingress or affecting the other two telemetry signals.
+    pub fn try_enqueue(&self, job: ExportJob) -> bool {
+        let tx = match job.kind {
+            ExportKind::Traces => &self.traces_tx,
+            ExportKind::Metrics => &self.metrics_tx,
+            ExportKind::Logs => &self.logs_tx,
+        };
+        if tx.try_send(job).is_ok() {
+            true
+        } else {
+            self.metrics
+                .dropped_queue_full
+                .fetch_add(1, Ordering::Relaxed);
+            false
+        }
+    }
+
+    /// Reference to shared atomic exporter metrics.
+    pub fn metrics(&self) -> &Arc<ExporterMetrics> {
+        &self.metrics
+    }
+
+    /// Pre-build and validate replacement outbound TLS clients for all 3 signals without swapping yet.
+    ///
+    /// # Errors
+    /// Returns [`TlsError`] if any rotated CA or client cert/key PEM file fails to load.
+    pub fn prepare_tls_reload(
+        &self,
+        cfg: &HotExportConfig,
+    ) -> Result<PreparedExporterTls, TlsError> {
+        let traces_cfg = cfg.resolve_signal(cfg.traces.as_ref());
+        let metrics_cfg = cfg.resolve_signal(cfg.metrics.as_ref());
+        let logs_cfg = cfg.resolve_signal(cfg.logs.as_ref());
+        let traces = self.traces_client.prepare(&traces_cfg.tls)?;
+        let metrics = self.metrics_client.prepare(&metrics_cfg.tls)?;
+        let logs = self.logs_client.prepare(&logs_cfg.tls)?;
+        Ok(PreparedExporterTls {
+            traces,
+            metrics,
+            logs,
+        })
+    }
+
+    /// Atomically commit pre-validated outbound TLS clients across all 3 signal workers.
+    pub fn commit_tls_reload(&self, next: PreparedExporterTls) {
+        self.traces_client.commit(next.traces);
+        self.metrics_client.commit(next.metrics);
+        self.logs_client.commit(next.logs);
+    }
+}
+
+type SignalWals = (Option<DiskWal>, Option<DiskWal>, Option<DiskWal>);
+
+fn open_signal_wals(
+    cfg: &crate::config::WalConfig,
+    metrics: &Arc<WalMetrics>,
+) -> Result<SignalWals, ExporterInitError> {
+    if !cfg.enabled {
+        return Ok((None, None, None));
+    }
+    let root = PathBuf::from(cfg.dir.trim());
+    let per_sig_cap = (cfg.max_disk_bytes.as_u64() / 3).max(256 * 1024);
+    let seg_bytes = cfg.segment_bytes.as_u64();
+    let tw = DiskWal::open(
+        root.join("traces"),
+        per_sig_cap,
+        seg_bytes,
+        Arc::clone(metrics),
+    )
+    .map_err(ExporterInitError::Wal)?;
+    let mw = DiskWal::open(
+        root.join("metrics"),
+        per_sig_cap,
+        seg_bytes,
+        Arc::clone(metrics),
+    )
+    .map_err(ExporterInitError::Wal)?;
+    let lw = DiskWal::open(
+        root.join("logs"),
+        per_sig_cap,
+        seg_bytes,
+        Arc::clone(metrics),
+    )
+    .map_err(ExporterInitError::Wal)?;
+    Ok((Some(tw), Some(mw), Some(lw)))
+}
+
+/// Spawn isolated background resilient hot OTLP exporter workers for Traces, Metrics, and Logs
+/// (supporting per-signal destination overrides, `http://` & `https://`, HTTP/2 gRPC, mTLS,
+/// and optional bounded CRC-32 disk WAL spill/replay).
+///
+/// # Errors
+/// Returns [`ExporterInitError`] if outbound TLS PEM files or disk WAL directories fail setup.
+pub fn try_spawn_hot_exporter(
+    cfg: &HotExportConfig,
+) -> Result<(HotExporterHandle, tokio::task::JoinHandle<()>), ExporterInitError> {
+    let traces_cfg = cfg.resolve_signal(cfg.traces.as_ref());
+    let metrics_cfg = cfg.resolve_signal(cfg.metrics.as_ref());
+    let logs_cfg = cfg.resolve_signal(cfg.logs.as_ref());
+
+    let traces_client =
+        ReloadableHttpClient::new(&traces_cfg.tls, traces_cfg.protocol == ExportProtocol::Grpc)?;
+    let metrics_client = ReloadableHttpClient::new(
+        &metrics_cfg.tls,
+        metrics_cfg.protocol == ExportProtocol::Grpc,
+    )?;
+    let logs_client =
+        ReloadableHttpClient::new(&logs_cfg.tls, logs_cfg.protocol == ExportProtocol::Grpc)?;
+
+    let cap = cfg.queue_capacity.max(1);
+    let (traces_tx, traces_rx) = mpsc::channel::<ExportJob>(cap);
+    let (metrics_tx, metrics_rx) = mpsc::channel::<ExportJob>(cap);
+    let (logs_tx, logs_rx) = mpsc::channel::<ExportJob>(cap);
+    let metrics = Arc::new(ExporterMetrics::default());
+
+    let (traces_wal, metrics_wal, logs_wal) = open_signal_wals(&cfg.wal, &metrics.wal)?;
+    let replay_interval = cfg.wal.replay_interval.as_duration();
+
+    let t_task = spawn_signal_worker(
+        traces_cfg,
+        traces_client.clone(),
+        traces_rx,
+        traces_wal,
+        replay_interval,
+        Arc::clone(&metrics),
+        0x517C_C1B7_2722_0A95,
+    );
+    let m_task = spawn_signal_worker(
+        metrics_cfg,
+        metrics_client.clone(),
+        metrics_rx,
+        metrics_wal,
+        replay_interval,
+        Arc::clone(&metrics),
+        0x9E37_79B9_7F4A_7C15,
+    );
+    let l_task = spawn_signal_worker(
+        logs_cfg,
+        logs_client.clone(),
+        logs_rx,
+        logs_wal,
+        replay_interval,
+        Arc::clone(&metrics),
+        0xD1B5_4A32_D192_ED03,
+    );
+
+    let join_all = tokio::spawn(async move {
+        let _ = tokio::join!(t_task, m_task, l_task);
+    });
+
+    Ok((
+        HotExporterHandle {
+            traces_tx,
+            metrics_tx,
+            logs_tx,
+            traces_client,
+            metrics_client,
+            logs_client,
+            metrics,
+        },
+        join_all,
+    ))
+}
+
+fn record_sent(metrics: &ExporterMetrics, job: &ExportJob) {
+    match job.kind {
+        ExportKind::Traces => {
+            metrics.trace_batches_sent.fetch_add(1, Ordering::Relaxed);
+            metrics
+                .trace_spans_sent
+                .fetch_add(job.item_count as u64, Ordering::Relaxed);
+        }
+        ExportKind::Metrics => {
+            metrics.metric_batches_sent.fetch_add(1, Ordering::Relaxed);
+        }
+        ExportKind::Logs => {
+            metrics.log_batches_sent.fetch_add(1, Ordering::Relaxed);
+            metrics
+                .log_records_sent
+                .fetch_add(job.item_count as u64, Ordering::Relaxed);
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn replay_pending_wal(
+    wal: &mut DiskWal,
+    client: &HallowHttpClient,
+    base_url: &str,
+    protocol: ExportProtocol,
+    headers: &[(HeaderName, HeaderValue)],
+    req_timeout: Duration,
+    max_retries: u32,
+    metrics: &ExporterMetrics,
+    jitter_state: &mut u64,
+) {
+    for _ in 0..8usize {
+        let Ok(Some((seg_id, jobs))) = wal.read_oldest_segment() else {
+            break;
+        };
+        if jobs.is_empty() {
+            wal.commit_segment(seg_id);
+            continue;
+        }
+        let mut failed_idx = None;
+        for (idx, job) in jobs.iter().enumerate() {
+            let ok = send_with_retries(
+                client,
+                base_url,
+                protocol,
+                headers,
+                req_timeout,
+                max_retries.min(1),
+                job,
+                metrics,
+                jitter_state,
+            )
+            .await;
+            if ok {
+                record_sent(metrics, job);
+                metrics.wal.replayed_batches.fetch_add(1, Ordering::Relaxed);
+            } else {
+                failed_idx = Some(idx);
+                break;
+            }
+        }
+        if let Some(idx) = failed_idx {
+            if idx > 0 {
+                for rem in &jobs[idx..] {
+                    let _ = wal.append(rem);
+                }
+                wal.commit_segment(seg_id);
+            }
+            break;
+        }
+        wal.commit_segment(seg_id);
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn spawn_signal_worker(
+    target: ResolvedSignalExport,
+    client_holder: ReloadableHttpClient,
+    mut rx: mpsc::Receiver<ExportJob>,
+    mut wal: Option<DiskWal>,
+    replay_interval: Duration,
+    task_metrics: Arc<ExporterMetrics>,
+    mut jitter_state: u64,
+) -> tokio::task::JoinHandle<()> {
+    tokio::spawn(async move {
+        let parsed_headers: Vec<(HeaderName, HeaderValue)> = target
+            .headers
+            .iter()
+            .filter_map(|(k, v)| {
+                Some((
+                    HeaderName::from_bytes(k.as_bytes()).ok()?,
+                    HeaderValue::from_str(v).ok()?,
+                ))
+            })
+            .collect();
+
+        let base_url = target.endpoint.trim_end_matches('/').to_owned();
+        let req_timeout = target.timeout.as_duration();
+        let mut replay_tick = tokio::time::interval(replay_interval);
+        replay_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+
+        loop {
+            tokio::select! {
+                maybe_job = rx.recv() => {
+                    let Some(job) = maybe_job else { break };
+                    let client = client_holder.load();
+                    let ok = send_with_retries(
+                        &client,
+                        &base_url,
+                        target.protocol,
+                        &parsed_headers,
+                        req_timeout,
+                        target.max_retries,
+                        &job,
+                        &task_metrics,
+                        &mut jitter_state,
+                    )
+                    .await;
+
+                    if ok {
+                        record_sent(&task_metrics, &job);
+                    } else if let Some(ref mut w) = wal {
+                        if w.append(&job).is_ok() {
+                            WAL_SPILL_LOG.emit(
+                                LogLevel::Warn,
+                                "wal_spilled",
+                                &[("endpoint", &base_url)],
+                            );
+                        } else {
+                            task_metrics.failed_batches.fetch_add(1, Ordering::Relaxed);
+                        }
+                    } else {
+                        task_metrics.failed_batches.fetch_add(1, Ordering::Relaxed);
+                        let sig = match job.kind {
+                            ExportKind::Traces => "traces",
+                            ExportKind::Metrics => "metrics",
+                            ExportKind::Logs => "logs",
+                        };
+                        EXPORT_FAIL_LOG.emit(
+                            LogLevel::Warn,
+                            "hot_export_failed",
+                            &[("signal", sig), ("endpoint", &base_url)],
+                        );
+                    }
+                }
+                _ = replay_tick.tick(), if wal.as_ref().is_some_and(DiskWal::has_pending) => {
+                    if let Some(ref mut w) = wal {
+                        let client = client_holder.load();
+                        replay_pending_wal(
+                            w,
+                            &client,
+                            &base_url,
+                            target.protocol,
+                            &parsed_headers,
+                            req_timeout,
+                            target.max_retries,
+                            &task_metrics,
+                            &mut jitter_state,
+                        )
+                        .await;
+                    }
+                }
+            }
+        }
+    })
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn send_with_retries(
+    client: &HallowHttpClient,
+    base_url: &str,
+    protocol: ExportProtocol,
+    headers: &[(HeaderName, HeaderValue)],
+    req_timeout: Duration,
+    max_retries: u32,
+    job: &ExportJob,
+    metrics: &ExporterMetrics,
+    jitter_state: &mut u64,
+) -> bool {
+    let uri = target_uri(base_url, protocol, job.kind);
+    let body_bytes = match protocol {
+        ExportProtocol::Grpc => encode_grpc_frame(&job.payload),
+        ExportProtocol::Http => job.payload.clone(),
+    };
+    let content_type = match protocol {
+        ExportProtocol::Grpc => "application/grpc",
+        ExportProtocol::Http => "application/x-protobuf",
+    };
+
+    for attempt in 0..=max_retries {
+        let outcome = send_once(
+            client,
+            &uri,
+            content_type,
+            protocol,
+            headers,
+            body_bytes.clone(),
+            req_timeout,
+        )
+        .await;
+
+        match outcome {
+            SendOutcome::Ok => return true,
+            SendOutcome::PermanentFail => return false,
+            SendOutcome::RetryableFail => {
+                if attempt == max_retries {
+                    return false;
+                }
+                metrics.retries.fetch_add(1, Ordering::Relaxed);
+                let delay = backoff_delay(attempt, jitter_state);
+                tokio::time::sleep(delay).await;
+            }
+        }
+    }
+
+    false
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum SendOutcome {
+    Ok,
+    RetryableFail,
+    PermanentFail,
+}
+
+async fn send_once(
+    client: &HallowHttpClient,
+    uri: &str,
+    content_type: &'static str,
+    protocol: ExportProtocol,
+    headers: &[(HeaderName, HeaderValue)],
+    body_bytes: Bytes,
+    req_timeout: Duration,
+) -> SendOutcome {
+    let mut req_builder = Request::builder()
+        .method(Method::POST)
+        .uri(uri)
+        .header(CONTENT_TYPE, content_type);
+
+    if protocol == ExportProtocol::Grpc {
+        req_builder = req_builder.header("te", "trailers");
+    }
+    for (k, v) in headers {
+        req_builder = req_builder.header(k, v);
+    }
+
+    let Ok(req) = req_builder.body(Full::new(body_bytes)) else {
+        return SendOutcome::PermanentFail;
+    };
+
+    let Ok(resp_res) = timeout(req_timeout, client.request(req)).await else {
+        return SendOutcome::RetryableFail;
+    };
+    let Ok(resp) = resp_res else {
+        return SendOutcome::RetryableFail;
+    };
+
+    let status = resp.status().as_u16();
+    if status == 429 || status >= 500 {
+        return SendOutcome::RetryableFail;
+    }
+    if status >= 400 {
+        return SendOutcome::PermanentFail;
+    }
+
+    if protocol == ExportProtocol::Grpc {
+        // Check optional header grpc-status or HTTP/2 trailer grpc-status.
+        if let Some(gs) = resp
+            .headers()
+            .get("grpc-status")
+            .and_then(|v| v.to_str().ok())
+            .and_then(|s| s.parse::<u32>().ok())
+        {
+            return classify_grpc_status(gs);
+        }
+        let Ok(Ok(collected)) = timeout(req_timeout, resp.into_body().collect()).await else {
+            return SendOutcome::RetryableFail;
+        };
+        if let Some(trailers) = collected.trailers()
+            && let Some(gs) = trailers
+                .get("grpc-status")
+                .and_then(|v| v.to_str().ok())
+                .and_then(|s| s.parse::<u32>().ok())
+        {
+            return classify_grpc_status(gs);
+        }
+    }
+
+    SendOutcome::Ok
+}
+
+fn classify_grpc_status(code: u32) -> SendOutcome {
+    match code {
+        0 => SendOutcome::Ok,
+        // UNAVAILABLE(14), RESOURCE_EXHAUSTED(8), DEADLINE_EXCEEDED(4), ABORTED(10), INTERNAL(13)
+        4 | 8 | 10 | 13 | 14 => SendOutcome::RetryableFail,
+        _ => SendOutcome::PermanentFail,
+    }
+}
+
+fn target_uri(base_url: &str, protocol: ExportProtocol, kind: ExportKind) -> String {
+    match (protocol, kind) {
+        (ExportProtocol::Grpc, ExportKind::Traces) => {
+            format!("{base_url}/opentelemetry.proto.collector.trace.v1.TraceService/Export")
+        }
+        (ExportProtocol::Grpc, ExportKind::Metrics) => {
+            format!("{base_url}/opentelemetry.proto.collector.metrics.v1.MetricsService/Export")
+        }
+        (ExportProtocol::Grpc, ExportKind::Logs) => {
+            format!("{base_url}/opentelemetry.proto.collector.logs.v1.LogsService/Export")
+        }
+        (ExportProtocol::Http, ExportKind::Traces) => {
+            if base_url.ends_with("/v1/traces") {
+                base_url.to_owned()
+            } else {
+                format!("{base_url}/v1/traces")
+            }
+        }
+        (ExportProtocol::Http, ExportKind::Metrics) => {
+            if base_url.ends_with("/v1/metrics") {
+                base_url.to_owned()
+            } else {
+                format!("{base_url}/v1/metrics")
+            }
+        }
+        (ExportProtocol::Http, ExportKind::Logs) => {
+            if base_url.ends_with("/v1/logs") {
+                base_url.to_owned()
+            } else {
+                format!("{base_url}/v1/logs")
+            }
+        }
+    }
+}
+
+fn backoff_delay(attempt: u32, rng: &mut u64) -> Duration {
+    // Simple xorshift64* full jitter between 5ms and min(1000ms, 20ms * 2^attempt)
+    *rng ^= *rng >> 12;
+    *rng ^= *rng << 25;
+    *rng ^= *rng >> 27;
+    let rand_val = rng.wrapping_mul(0x2545_F491_4F6C_DD1D);
+    let cap_ms = (20u64.saturating_mul(1u64 << attempt.min(6))).min(1_000);
+    let jitter_ms = 5 + (rand_val % cap_ms.max(1));
+    Duration::from_millis(jitter_ms)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn uri_and_grpc_status_classification_are_accurate() {
+        assert_eq!(
+            target_uri(
+                "http://127.0.0.1:4317",
+                ExportProtocol::Grpc,
+                ExportKind::Traces
+            ),
+            "http://127.0.0.1:4317/opentelemetry.proto.collector.trace.v1.TraceService/Export"
+        );
+        assert_eq!(
+            target_uri(
+                "http://127.0.0.1:4317",
+                ExportProtocol::Grpc,
+                ExportKind::Metrics
+            ),
+            "http://127.0.0.1:4317/opentelemetry.proto.collector.metrics.v1.MetricsService/Export"
+        );
+        assert_eq!(
+            target_uri(
+                "http://127.0.0.1:4317",
+                ExportProtocol::Grpc,
+                ExportKind::Logs
+            ),
+            "http://127.0.0.1:4317/opentelemetry.proto.collector.logs.v1.LogsService/Export"
+        );
+        assert_eq!(
+            target_uri(
+                "http://127.0.0.1:4318",
+                ExportProtocol::Http,
+                ExportKind::Logs
+            ),
+            "http://127.0.0.1:4318/v1/logs"
+        );
+        assert_eq!(
+            target_uri(
+                "http://127.0.0.1:4318",
+                ExportProtocol::Http,
+                ExportKind::Traces
+            ),
+            "http://127.0.0.1:4318/v1/traces"
+        );
+        assert_eq!(
+            target_uri(
+                "http://127.0.0.1:4318/v1/traces",
+                ExportProtocol::Http,
+                ExportKind::Traces
+            ),
+            "http://127.0.0.1:4318/v1/traces"
+        );
+        assert_eq!(
+            target_uri(
+                "http://127.0.0.1:4318",
+                ExportProtocol::Http,
+                ExportKind::Metrics
+            ),
+            "http://127.0.0.1:4318/v1/metrics"
+        );
+        assert_eq!(
+            target_uri(
+                "http://127.0.0.1:4318/v1/metrics",
+                ExportProtocol::Http,
+                ExportKind::Metrics
+            ),
+            "http://127.0.0.1:4318/v1/metrics"
+        );
+
+        assert_eq!(classify_grpc_status(0), SendOutcome::Ok);
+        assert_eq!(classify_grpc_status(14), SendOutcome::RetryableFail);
+        assert_eq!(classify_grpc_status(8), SendOutcome::RetryableFail);
+        assert_eq!(classify_grpc_status(3), SendOutcome::PermanentFail);
+
+        let mut rng = 12345u64;
+        for attempt in 0..8 {
+            let d = backoff_delay(attempt, &mut rng);
+            assert!(d >= Duration::from_millis(5) && d <= Duration::from_millis(1_005));
+        }
+    }
+}

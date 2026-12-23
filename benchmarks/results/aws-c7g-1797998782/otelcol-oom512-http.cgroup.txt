@@ -1,0 +1,14 @@
+unit=bench-otelcol-oom512-http
+memory_peak_bytes=451166208
+memory_peak_mib=430.3
+memory_current_bytes=450486272
+oom_events=0
+oom_kills=0
+service_result=success
+exec_status=0
+---LOG_TAIL---
+	go.opentelemetry.io/collector/exporter/exporterhelper@v0.167.0/internal/queuebatch/disabled_batcher.go:23
+go.opentelemetry.io/collector/exporter/exporterhelper/internal/queue.(*asyncQueue[...]).Start.func1
+	go.opentelemetry.io/collector/exporter/exporterhelper@v0.167.0/internal/queue/async_queue.go:45
+sync.(*WaitGroup).Go.func1
+	sync/waitgroup.go:258

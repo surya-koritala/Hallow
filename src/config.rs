@@ -1,0 +1,1783 @@
+//! Typed TOML configuration schema and strict trust-boundary validation.
+
+use serde::{Deserialize, Deserializer, de};
+use std::collections::BTreeMap;
+use std::fmt;
+use std::fs;
+use std::net::SocketAddr;
+use std::path::Path;
+use std::time::Duration;
+
+const KIB: u64 = 1024;
+const MIB: u64 = 1024 * KIB;
+const GIB: u64 = 1024 * MIB;
+
+const MIN_REQUEST_BYTES: u64 = 64 * KIB;
+const MAX_REQUEST_BYTES: u64 = 128 * MIB;
+const MAX_DECOMPRESSED_BYTES: u64 = 256 * MIB;
+const MAX_INGEST_QUEUE_BYTES: u64 = 512 * MIB;
+
+const MIN_TRACE_MEM: u64 = 16 * MIB;
+const MAX_TRACE_MEM: u64 = 64 * GIB;
+const MIN_SINGLE_SPAN_BYTES: u64 = 4 * KIB;
+const MAX_SINGLE_SPAN_BYTES: u64 = 4 * MIB;
+
+/// Structured configuration loading and validation errors.
+#[derive(Debug, PartialEq, Eq)]
+pub enum ConfigError {
+    /// Failed reading the TOML file from disk.
+    Io { path: String, message: String },
+    /// Failed parsing TOML syntax or schema (including unknown fields).
+    Parse(String),
+    /// One or more semantic/safety invariants failed validation.
+    Validation(Vec<String>),
+}
+
+impl fmt::Display for ConfigError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Io { path, message } => write!(f, "failed to read config '{path}': {message}"),
+            Self::Parse(msg) => write!(f, "invalid config TOML: {msg}"),
+            Self::Validation(errs) => {
+                writeln!(
+                    f,
+                    "configuration validation failed ({} error(s)):",
+                    errs.len()
+                )?;
+                for err in errs {
+                    writeln!(f, "  - {err}")?;
+                }
+                Ok(())
+            }
+        }
+    }
+}
+
+impl std::error::Error for ConfigError {}
+
+/// Human-friendly byte count (accepts integer bytes or strings like `"512MiB"`, `"64KiB"`, `"2GiB"`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub struct ByteSize(u64);
+
+impl ByteSize {
+    /// Construct from exact bytes.
+    pub const fn bytes(n: u64) -> Self {
+        Self(n)
+    }
+
+    /// Return exact byte count as `u64`.
+    pub const fn as_u64(self) -> u64 {
+        self.0
+    }
+
+    /// Parse human-readable byte strings (`B`, `KiB`, `MiB`, `GiB`, `KB`, `MB`, `GB`).
+    ///
+    /// # Errors
+    /// Returns an error string if the input is empty, has an unknown unit, or overflows `u64`.
+    pub fn parse(raw: &str) -> Result<Self, String> {
+        let s = raw.trim();
+        if s.is_empty() {
+            return Err("byte size cannot be empty".to_owned());
+        }
+        let split = s.find(|c: char| !c.is_ascii_digit()).unwrap_or(s.len());
+        let (num_part, unit_part) = s.split_at(split);
+        if num_part.is_empty() {
+            return Err(format!("invalid byte size '{raw}': missing numeric prefix"));
+        }
+        let value: u64 = num_part
+            .parse()
+            .map_err(|_| format!("invalid byte size '{raw}': numeric overflow"))?;
+        let mult = match unit_part.trim() {
+            "" | "B" | "b" => 1,
+            "KiB" | "KB" | "kib" | "kb" | "K" | "k" => KIB,
+            "MiB" | "MB" | "mib" | "mb" | "M" | "m" => MIB,
+            "GiB" | "GB" | "gib" | "gb" | "G" | "g" => GIB,
+            other => return Err(format!("invalid byte size unit '{other}' in '{raw}'")),
+        };
+        value
+            .checked_mul(mult)
+            .map(Self)
+            .ok_or_else(|| format!("byte size '{raw}' overflows u64"))
+    }
+}
+
+impl<'de> Deserialize<'de> for ByteSize {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        struct ByteVisitor;
+        impl de::Visitor<'_> for ByteVisitor {
+            type Value = ByteSize;
+
+            fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+                f.write_str("a non-negative byte integer or size string like \"512MiB\"")
+            }
+
+            fn visit_u64<E: de::Error>(self, v: u64) -> Result<Self::Value, E> {
+                Ok(ByteSize(v))
+            }
+
+            fn visit_i64<E: de::Error>(self, v: i64) -> Result<Self::Value, E> {
+                u64::try_from(v)
+                    .map(ByteSize)
+                    .map_err(|_| E::custom("byte size must be non-negative"))
+            }
+
+            fn visit_str<E: de::Error>(self, v: &str) -> Result<Self::Value, E> {
+                ByteSize::parse(v).map_err(E::custom)
+            }
+        }
+        deserializer.deserialize_any(ByteVisitor)
+    }
+}
+
+/// Human-friendly duration (accepts strings like `"500ms"`, `"10s"`, `"2m"`, `"1h"`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub struct HumanDuration(Duration);
+
+impl HumanDuration {
+    /// Construct from a `std::time::Duration`.
+    pub const fn from_duration(d: Duration) -> Self {
+        Self(d)
+    }
+
+    /// Return underlying `Duration`.
+    pub const fn as_duration(self) -> Duration {
+        self.0
+    }
+
+    /// Parse human-readable duration strings (`ms`, `s`, `m`, `h`).
+    ///
+    /// # Errors
+    /// Returns an error string if the input is empty, has an unknown unit, or overflows `u64`.
+    pub fn parse(raw: &str) -> Result<Self, String> {
+        let s = raw.trim();
+        if s.is_empty() {
+            return Err("duration cannot be empty".to_owned());
+        }
+        let split = s.find(|c: char| !c.is_ascii_digit()).unwrap_or(s.len());
+        let (num_part, unit_part) = s.split_at(split);
+        if num_part.is_empty() {
+            return Err(format!("invalid duration '{raw}': missing numeric prefix"));
+        }
+        let value: u64 = num_part
+            .parse()
+            .map_err(|_| format!("invalid duration '{raw}': numeric overflow"))?;
+        let duration = match unit_part.trim() {
+            "ms" => Duration::from_millis(value),
+            "s" => Duration::from_secs(value),
+            "m" => Duration::from_secs(
+                value
+                    .checked_mul(60)
+                    .ok_or_else(|| format!("duration '{raw}' overflows u64"))?,
+            ),
+            "h" => Duration::from_secs(
+                value
+                    .checked_mul(3600)
+                    .ok_or_else(|| format!("duration '{raw}' overflows u64"))?,
+            ),
+            other => {
+                return Err(format!(
+                    "invalid duration unit '{other}' in '{raw}' (expected ms, s, m, or h)"
+                ));
+            }
+        };
+        Ok(Self(duration))
+    }
+}
+
+impl<'de> Deserialize<'de> for HumanDuration {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        let raw = String::deserialize(deserializer)?;
+        Self::parse(&raw).map_err(de::Error::custom)
+    }
+}
+
+/// Structured operational log verbosity (`[logging]`, live-reloadable).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, PartialOrd, Ord, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum LogLevel {
+    Off = 0,
+    Error = 1,
+    Warn = 2,
+    #[default]
+    Info = 3,
+    Debug = 4,
+}
+
+impl LogLevel {
+    /// Lowercase JSON string label for this severity level.
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Off => "off",
+            Self::Error => "error",
+            Self::Warn => "warn",
+            Self::Info => "info",
+            Self::Debug => "debug",
+        }
+    }
+}
+
+/// Structured JSON operational logging configuration (`[logging]`).
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct LoggingConfig {
+    /// Minimum severity emitted to `stderr` (`off`, `error`, `warn`, `info`, `debug`).
+    pub level: LogLevel,
+    /// Minimum interval between repeated hot-path failure warnings (prevents stderr floods).
+    pub rate_limit_interval: HumanDuration,
+}
+
+impl Default for LoggingConfig {
+    fn default() -> Self {
+        Self {
+            level: LogLevel::Info,
+            rate_limit_interval: HumanDuration::from_duration(Duration::from_secs(1)),
+        }
+    }
+}
+
+/// Top-level Hallow configuration.
+#[derive(Debug, Clone, Default, PartialEq, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct HallowConfig {
+    pub logging: LoggingConfig,
+    pub ingress: IngressConfig,
+    pub arena: ArenaConfig,
+    pub sampling: SamplingConfig,
+    pub red_metrics: RedMetricsConfig,
+    pub hot_export: HotExportConfig,
+    pub cold_tap: ColdTapConfig,
+    pub cardinality: CardinalityConfig,
+    pub logs: LogsConfig,
+    pub cluster: ClusterConfig,
+}
+
+/// Inbound server TLS / mutual TLS (mTLS) configuration (`[ingress.tls]`).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct ServerTlsConfig {
+    /// Enable TLS on OTLP gRPC (`:4317`) and HTTP (`:4318`) listeners.
+    pub enabled: bool,
+    /// PEM-encoded X.509 server certificate chain file path.
+    pub cert_path: String,
+    /// PEM-encoded private key file path (PKCS#8, RSA, or EC).
+    pub key_path: String,
+    /// Optional PEM-encoded client CA bundle path; when set, enforces strict mutual TLS (mTLS).
+    pub client_ca_path: String,
+}
+
+/// Outbound client TLS / mTLS configuration (`[hot_export.tls]`, `[cluster.tls]`).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct ClientTlsConfig {
+    /// Optional custom PEM CA certificate file path (added alongside Mozilla `WebPKI` roots).
+    pub ca_path: String,
+    /// Optional PEM client certificate chain file path for outbound mTLS.
+    pub cert_path: String,
+    /// Optional PEM client private key file path for outbound mTLS.
+    pub key_path: String,
+}
+
+/// OTLP ingress and admin listener configuration.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct IngressConfig {
+    pub grpc_addr: SocketAddr,
+    pub http_addr: SocketAddr,
+    pub admin_addr: SocketAddr,
+    pub max_request_bytes: ByteSize,
+    pub max_decompressed_bytes: ByteSize,
+    pub ingest_queue_capacity: usize,
+    pub max_ingest_queue_bytes: ByteSize,
+    /// Graceful HTTP/2 `GOAWAY` & HTTP/1.1 keep-alive connection drain timeout on `SIGTERM`.
+    pub shutdown_grace_period: HumanDuration,
+    /// Optional Bearer token required on `POST /-/reload` (empty = unauthenticated).
+    pub admin_auth_token: String,
+    /// Optional environment variable name supplying the Bearer token for `POST /-/reload`.
+    pub admin_auth_token_env: String,
+    pub tls: ServerTlsConfig,
+}
+
+impl Default for IngressConfig {
+    fn default() -> Self {
+        Self {
+            grpc_addr: SocketAddr::from(([0, 0, 0, 0], 4317)),
+            http_addr: SocketAddr::from(([0, 0, 0, 0], 4318)),
+            admin_addr: SocketAddr::from(([127, 0, 0, 1], 9090)),
+            max_request_bytes: ByteSize::bytes(16 * MIB),
+            max_decompressed_bytes: ByteSize::bytes(64 * MIB),
+            ingest_queue_capacity: 4096,
+            max_ingest_queue_bytes: ByteSize::bytes(32 * MIB),
+            shutdown_grace_period: HumanDuration::from_duration(Duration::from_secs(5)),
+            admin_auth_token: String::new(),
+            admin_auth_token_env: String::new(),
+            tls: ServerTlsConfig::default(),
+        }
+    }
+}
+
+impl IngressConfig {
+    /// Resolve the effective Bearer token for `POST /-/reload` (`admin_auth_token_env` takes
+    /// precedence over literal `admin_auth_token` so secrets stay out of `GitOps` `ConfigMaps`).
+    pub fn resolve_admin_token(&self) -> Option<String> {
+        let env_name = self.admin_auth_token_env.trim();
+        if !env_name.is_empty()
+            && let Ok(val) = std::env::var(env_name)
+            && !val.trim().is_empty()
+        {
+            return Some(val);
+        }
+        let lit = self.admin_auth_token.trim();
+        if lit.is_empty() {
+            None
+        } else {
+            Some(lit.to_owned())
+        }
+    }
+}
+
+/// Fixed-memory slab arena configuration.
+#[derive(Debug, Clone, PartialEq, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct ArenaConfig {
+    pub max_trace_mem: ByteSize,
+    pub decision_wait: HumanDuration,
+    pub late_span_window: HumanDuration,
+    pub evict_watermark: f64,
+    pub target_watermark: f64,
+    pub max_single_span_bytes: ByteSize,
+    pub max_spans_per_trace: u32,
+}
+
+impl Default for ArenaConfig {
+    fn default() -> Self {
+        Self {
+            max_trace_mem: ByteSize::bytes(512 * MIB),
+            decision_wait: HumanDuration::from_duration(Duration::from_secs(10)),
+            late_span_window: HumanDuration::from_duration(Duration::from_secs(5)),
+            evict_watermark: 0.85,
+            target_watermark: 0.75,
+            max_single_span_bytes: ByteSize::bytes(256 * KIB),
+            max_spans_per_trace: 10_000,
+        }
+    }
+}
+
+/// Tail-sampling policy configuration.
+#[derive(Debug, Clone, PartialEq, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct SamplingConfig {
+    pub keep_errors: bool,
+    pub keep_http_5xx: bool,
+    pub latency_threshold: HumanDuration,
+    pub probabilistic_rate: f64,
+    /// Optional per-route EMA adaptive trace budget (`0` = disabled, uses static `probabilistic_rate`).
+    pub target_traces_per_sec: u32,
+}
+
+impl Default for SamplingConfig {
+    fn default() -> Self {
+        Self {
+            keep_errors: true,
+            keep_http_5xx: true,
+            latency_threshold: HumanDuration::from_duration(Duration::from_secs(2)),
+            probabilistic_rate: 0.05,
+            target_traces_per_sec: 0,
+        }
+    }
+}
+
+/// Pre-sampling 100% span-to-RED-metrics configuration.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct RedMetricsConfig {
+    pub enabled: bool,
+    pub flush_interval: HumanDuration,
+    pub max_series: usize,
+}
+
+impl Default for RedMetricsConfig {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            flush_interval: HumanDuration::from_duration(Duration::from_secs(10)),
+            max_series: 10_000,
+        }
+    }
+}
+
+/// Wire protocol for hot OTLP export.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum ExportProtocol {
+    #[default]
+    Grpc,
+    Http,
+}
+
+/// Optional per-signal downstream override (`[hot_export.traces]`, `[hot_export.metrics]`,
+/// `[hot_export.logs]`). Any omitted field inherits from top-level `[hot_export]`.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct SignalExportOverride {
+    pub endpoint: Option<String>,
+    pub protocol: Option<ExportProtocol>,
+    pub headers: Option<BTreeMap<String, String>>,
+    pub timeout: Option<HumanDuration>,
+    pub max_retries: Option<u32>,
+    pub tls: Option<ClientTlsConfig>,
+}
+
+/// Fully resolved outbound destination for a single OTLP signal (Traces, Metrics, or Logs).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ResolvedSignalExport {
+    pub endpoint: String,
+    pub protocol: ExportProtocol,
+    pub headers: BTreeMap<String, String>,
+    pub timeout: HumanDuration,
+    pub max_retries: u32,
+    pub tls: ClientTlsConfig,
+}
+
+/// Optional bounded CRC-32 disk Write-Ahead Log (`[hot_export.wal]`) for surviving
+/// multi-minute downstream vendor outages and pod restarts without losing kept error traces.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct WalConfig {
+    /// Enable bounded disk spill & automatic replay when downstream hot exports fail.
+    pub enabled: bool,
+    /// Root directory for per-signal segmented WAL files (`<dir>/traces`, `metrics`, `logs`).
+    pub dir: String,
+    /// Hard total disk cap across WAL segments (oldest segments evicted first; disk-full-proof).
+    pub max_disk_bytes: ByteSize,
+    /// Target size per rotated WAL segment file (`64KiB..=64MiB`).
+    pub segment_bytes: ByteSize,
+    /// Interval between background replay attempts while WAL segments are pending.
+    pub replay_interval: HumanDuration,
+}
+
+impl Default for WalConfig {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            dir: "/tmp/hallow-wal".to_owned(),
+            max_disk_bytes: ByteSize::bytes(512 * MIB),
+            segment_bytes: ByteSize::bytes(8 * MIB),
+            replay_interval: HumanDuration::from_duration(Duration::from_secs(1)),
+        }
+    }
+}
+
+/// Resilient hot OTLP exporter configuration.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct HotExportConfig {
+    pub endpoint: String,
+    pub protocol: ExportProtocol,
+    pub headers: BTreeMap<String, String>,
+    pub batch_max_spans: usize,
+    pub flush_interval: HumanDuration,
+    pub timeout: HumanDuration,
+    pub queue_capacity: usize,
+    pub max_retries: u32,
+    pub tls: ClientTlsConfig,
+    /// Optional bounded disk-backed spill queue for vendor outage survival.
+    pub wal: WalConfig,
+    /// Optional dedicated destination override for OTLP Traces (e.g., Jaeger / Tempo).
+    pub traces: Option<SignalExportOverride>,
+    /// Optional dedicated destination override for OTLP Metrics (e.g., Mimir / Datadog).
+    pub metrics: Option<SignalExportOverride>,
+    /// Optional dedicated destination override for OTLP Logs (e.g., Loki / Elasticsearch).
+    pub logs: Option<SignalExportOverride>,
+}
+
+impl Default for HotExportConfig {
+    fn default() -> Self {
+        Self {
+            endpoint: "http://127.0.0.1:4319".to_owned(),
+            protocol: ExportProtocol::Grpc,
+            headers: BTreeMap::new(),
+            batch_max_spans: 2048,
+            flush_interval: HumanDuration::from_duration(Duration::from_secs(1)),
+            timeout: HumanDuration::from_duration(Duration::from_secs(5)),
+            queue_capacity: 2048,
+            max_retries: 5,
+            tls: ClientTlsConfig::default(),
+            wal: WalConfig::default(),
+            traces: None,
+            metrics: None,
+            logs: None,
+        }
+    }
+}
+
+impl HotExportConfig {
+    /// Merge an optional per-signal override onto top-level `[hot_export]` defaults.
+    pub fn resolve_signal(&self, ov: Option<&SignalExportOverride>) -> ResolvedSignalExport {
+        match ov {
+            None => ResolvedSignalExport {
+                endpoint: self.endpoint.clone(),
+                protocol: self.protocol,
+                headers: self.headers.clone(),
+                timeout: self.timeout,
+                max_retries: self.max_retries,
+                tls: self.tls.clone(),
+            },
+            Some(o) => ResolvedSignalExport {
+                endpoint: o.endpoint.clone().unwrap_or_else(|| self.endpoint.clone()),
+                protocol: o.protocol.unwrap_or(self.protocol),
+                headers: o.headers.clone().unwrap_or_else(|| self.headers.clone()),
+                timeout: o.timeout.unwrap_or(self.timeout),
+                max_retries: o.max_retries.unwrap_or(self.max_retries),
+                tls: o.tls.clone().unwrap_or_else(|| self.tls.clone()),
+            },
+        }
+    }
+}
+
+/// Decoupled 100% lossless cold Zstd Parquet tap configuration (Local Disk or S3/R2/GCS).
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct ColdTapConfig {
+    pub enabled: bool,
+    /// Destination URI: `file:///abs/path` or `s3://bucket[/prefix]`.
+    pub destination: String,
+    /// Safe node identifier embedded in Parquet filenames to prevent multi-node collisions.
+    pub node_id: String,
+    /// Optional AWS region override for `s3://` destinations.
+    pub region: String,
+    /// Optional custom S3-compatible endpoint URL (e.g., Cloudflare R2, `MinIO`, `LocalStack`).
+    pub endpoint: String,
+    /// Allow plain HTTP for custom local S3-compatible endpoints (never enable for public AWS).
+    pub allow_http: bool,
+    /// Zstd compression level (`1..=22`, default `3`).
+    pub zstd_level: i32,
+    /// Maximum span rows buffered before flushing a Parquet file.
+    pub max_rows: usize,
+    /// Maximum approximate raw bytes buffered before flushing a Parquet file.
+    pub max_bytes: ByteSize,
+    /// Maximum elapsed interval before flushing buffered spans to Parquet.
+    pub flush_interval: HumanDuration,
+    /// Bounded batch queue capacity between ingress and the cold Arrow/Parquet worker.
+    pub queue_capacity: usize,
+    /// Hard byte budget on raw batches queued for cold Parquet archival.
+    pub max_queue_bytes: ByteSize,
+    /// Maximum upload retries on transient object-store errors.
+    pub max_retries: u32,
+}
+
+impl Default for ColdTapConfig {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            destination: "file:///tmp/hallow-cold".to_owned(),
+            node_id: "hallow-0".to_owned(),
+            region: String::new(),
+            endpoint: String::new(),
+            allow_http: false,
+            zstd_level: 3,
+            max_rows: 65_536,
+            max_bytes: ByteSize::bytes(32 * MIB),
+            flush_interval: HumanDuration::from_duration(Duration::from_secs(30)),
+            queue_capacity: 2048,
+            max_queue_bytes: ByteSize::bytes(64 * MIB),
+            max_retries: 5,
+        }
+    }
+}
+
+/// Enforcement action when an OTLP metric label breaches its cardinality cap.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CardinalityAction {
+    /// Rewrite long-tail overflowing attribute values to `"__overflow__"`.
+    #[default]
+    RewriteOverflow,
+    /// Remove the offending attribute key/value from the data point.
+    DropTag,
+    /// Emit breach alert metrics without modifying the wire payload (dry-run onboarding).
+    AuditOnly,
+}
+
+/// Lock-free fixed-memory OTLP Metrics Cardinality Firewall configuration.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct CardinalityConfig {
+    pub enabled: bool,
+    /// Fixed memory ceiling for the lock-free `AtomicHll` + heavy-hitter slot pool.
+    pub max_cardinality_mem: ByteSize,
+    /// Default maximum distinct values per `(metric_name, label_key)` per tumbling window.
+    pub default_max_label_cardinality: u32,
+    /// Tumbling window duration after which HLL registers & quarantine reset automatically.
+    pub window_interval: HumanDuration,
+    /// Quarantine action on breach: `rewrite_overflow`, `drop_tag`, or `audit_only`.
+    pub action: CardinalityAction,
+    /// Attribute keys exempt from cardinality quarantine (e.g., `service.name`, `env`).
+    pub allowlist_keys: Vec<String>,
+    /// Optional per-metric cardinality overrides (`metric_name -> max_label_cardinality`).
+    pub metric_overrides: BTreeMap<String, u32>,
+}
+
+impl Default for CardinalityConfig {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            max_cardinality_mem: ByteSize::bytes(16 * MIB),
+            default_max_label_cardinality: 1_000,
+            window_interval: HumanDuration::from_duration(Duration::from_mins(5)),
+            action: CardinalityAction::RewriteOverflow,
+            allowlist_keys: vec![
+                "service.name".to_owned(),
+                "deployment.environment".to_owned(),
+            ],
+            metric_overrides: BTreeMap::new(),
+        }
+    }
+}
+
+/// Fixed-memory SIMD Drain log-storm folder configuration (`[logs]`).
+#[derive(Debug, Clone, PartialEq, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct LogsConfig {
+    /// Enable Drain log-template folding on `/v1/logs` and `LogsService/Export`.
+    pub enabled: bool,
+    /// Hard template table cap (LRU evicts oldest template on saturation — OOM-proof).
+    pub max_templates: usize,
+    /// Sliding/tumbling fold window duration before emitting `hallow.dedup.count` summary.
+    pub fold_window: HumanDuration,
+    /// Drain token similarity threshold (`0.1..=1.0`, default `0.5`).
+    pub similarity_threshold: f64,
+    /// Hard cap on template leaves per depth-4 prefix bucket (`4..=256`).
+    pub max_children_per_node: usize,
+    /// Optional OTLP severity floor (`1..=24`, `0` = fold all while still forwarding 1st occurrence immediately).
+    pub passthrough_severity_min: u8,
+    /// Max hot log records packed into one outbound OTLP `ExportLogsServiceRequest` batch.
+    pub batch_max_records: usize,
+}
+
+impl Default for LogsConfig {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            max_templates: 4_096,
+            fold_window: HumanDuration::from_duration(Duration::from_secs(5)),
+            similarity_threshold: 0.5,
+            max_children_per_node: 64,
+            passthrough_severity_min: 0,
+            batch_max_records: 512,
+        }
+    }
+}
+
+/// Single static peer definition inside `[cluster]`.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct PeerConfig {
+    /// Stable unique peer ID (e.g. `"hallow-0"`).
+    pub id: String,
+    /// Peer OTLP HTTP base URL (e.g. `"http://10.0.1.10:4318"`).
+    pub otlp_endpoint: String,
+    /// Peer admin HTTP base URL for `/readyz` probing (e.g. `"http://10.0.1.10:9090"`).
+    pub admin_endpoint: String,
+}
+
+/// Built-in `trace_id` Maglev consistent-hash peer ring configuration (`[cluster]`).
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct ClusterConfig {
+    /// Enable built-in consistent-hash peer mesh (single-tier horizontal tail sampling).
+    pub enabled: bool,
+    /// This node's unique peer ID (must match its entry in `peers` or self DNS IP).
+    pub self_id: String,
+    /// Static cluster peers (including self).
+    pub peers: Vec<PeerConfig>,
+    /// Optional Kubernetes headless Service DNS name (e.g. `"hallow-headless.default.svc.cluster.local"`).
+    pub dns_discovery: String,
+    /// OTLP HTTP port used for DNS-discovered peers (default `4318`).
+    pub dns_otlp_port: u16,
+    /// Admin `/readyz` port used for DNS-discovered peers (default `9090`).
+    pub dns_admin_port: u16,
+    /// Interval between active `/readyz` peer health probes & DNS refreshes.
+    pub health_check_interval: HumanDuration,
+    /// Per-probe HTTP timeout for `/readyz`.
+    pub health_check_timeout: HumanDuration,
+    /// Consecutive failed `/readyz` checks before auto-excluding a peer from the Maglev ring.
+    pub unhealthy_threshold: u32,
+    /// Max spans batched per peer forwarding HTTP request.
+    pub forward_batch_max_spans: usize,
+    /// Bounded outbound queue capacity per peer.
+    pub forward_queue_capacity: usize,
+    /// Timeout per peer forwarding request.
+    pub forward_timeout: HumanDuration,
+    /// Optional outbound TLS / mTLS settings for peer forwarding & `/readyz` probes.
+    pub tls: ClientTlsConfig,
+}
+
+impl Default for ClusterConfig {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            self_id: "hallow-0".to_owned(),
+            peers: Vec::new(),
+            dns_discovery: String::new(),
+            dns_otlp_port: 4318,
+            dns_admin_port: 9090,
+            health_check_interval: HumanDuration::from_duration(Duration::from_secs(2)),
+            health_check_timeout: HumanDuration::from_duration(Duration::from_secs(1)),
+            unhealthy_threshold: 2,
+            forward_batch_max_spans: 256,
+            forward_queue_capacity: 1024,
+            forward_timeout: HumanDuration::from_duration(Duration::from_secs(2)),
+            tls: ClientTlsConfig::default(),
+        }
+    }
+}
+
+impl HallowConfig {
+    /// Load, parse, and validate a TOML configuration file from disk.
+    ///
+    /// # Errors
+    /// Returns [`ConfigError`] on I/O, TOML syntax/schema, or validation failures.
+    pub fn from_file(path: &Path) -> Result<Self, ConfigError> {
+        let raw = fs::read_to_string(path).map_err(|err| ConfigError::Io {
+            path: path.display().to_string(),
+            message: err.to_string(),
+        })?;
+        Self::from_toml_str(&raw)
+    }
+
+    /// Parse and validate configuration from a TOML string.
+    ///
+    /// # Errors
+    /// Returns [`ConfigError`] on TOML syntax/schema or validation failures.
+    pub fn from_toml_str(raw: &str) -> Result<Self, ConfigError> {
+        let cfg: Self = toml::from_str(raw).map_err(|err| ConfigError::Parse(err.to_string()))?;
+        cfg.validate()?;
+        Ok(cfg)
+    }
+
+    /// Verify that a reloaded configuration only modifies live-reloadable policy fields
+    /// and does not alter startup-bound sockets, TLS acceptors, or pre-allocated fixed slabs.
+    ///
+    /// # Errors
+    /// Returns a list of human-readable reasons for every immutable field that changed.
+    pub fn check_reload_compatibility(&self, next: &Self) -> Result<(), Vec<String>> {
+        let mut diffs = Vec::new();
+        let ingress_immutable_changed = self.ingress.grpc_addr != next.ingress.grpc_addr
+            || self.ingress.http_addr != next.ingress.http_addr
+            || self.ingress.admin_addr != next.ingress.admin_addr
+            || self.ingress.max_request_bytes != next.ingress.max_request_bytes
+            || self.ingress.max_decompressed_bytes != next.ingress.max_decompressed_bytes
+            || self.ingress.ingest_queue_capacity != next.ingress.ingest_queue_capacity
+            || self.ingress.max_ingest_queue_bytes != next.ingress.max_ingest_queue_bytes
+            || self.ingress.shutdown_grace_period != next.ingress.shutdown_grace_period
+            || self.ingress.admin_auth_token != next.ingress.admin_auth_token
+            || self.ingress.admin_auth_token_env != next.ingress.admin_auth_token_env
+            || self.ingress.tls.enabled != next.ingress.tls.enabled;
+        if ingress_immutable_changed {
+            diffs.push(
+                "ingress settings (bind addresses, limits, tls.enabled toggle) require a restart"
+                    .to_owned(),
+            );
+        }
+        if self.arena.max_trace_mem != next.arena.max_trace_mem {
+            diffs.push("arena.max_trace_mem cannot be resized without a restart".to_owned());
+        }
+        if self.arena.late_span_window != next.arena.late_span_window {
+            diffs.push("arena.late_span_window requires a restart".to_owned());
+        }
+        if self.arena.max_single_span_bytes != next.arena.max_single_span_bytes {
+            diffs.push("arena.max_single_span_bytes requires a restart".to_owned());
+        }
+        if self.arena.max_spans_per_trace != next.arena.max_spans_per_trace {
+            diffs.push("arena.max_spans_per_trace requires a restart".to_owned());
+        }
+        if self.red_metrics.max_series != next.red_metrics.max_series
+            || self.red_metrics.flush_interval != next.red_metrics.flush_interval
+        {
+            diffs.push("red_metrics.max_series and flush_interval require a restart".to_owned());
+        }
+        if !hot_export_non_tls_eq(&self.hot_export, &next.hot_export) {
+            diffs.push("hot_export non-TLS settings require a restart".to_owned());
+        }
+        if self.cold_tap != next.cold_tap {
+            diffs.push("cold_tap settings require a restart".to_owned());
+        }
+        if self.cardinality.max_cardinality_mem != next.cardinality.max_cardinality_mem {
+            diffs.push(
+                "cardinality.max_cardinality_mem cannot be resized without a restart".to_owned(),
+            );
+        }
+        if self.logs.max_templates != next.logs.max_templates
+            || self.logs.batch_max_records != next.logs.batch_max_records
+        {
+            diffs.push("logs.max_templates and batch_max_records require a restart".to_owned());
+        }
+        if !cluster_non_tls_eq(&self.cluster, &next.cluster) {
+            diffs.push("cluster mesh topology settings require a restart".to_owned());
+        }
+        if diffs.is_empty() { Ok(()) } else { Err(diffs) }
+    }
+
+    /// Enforce every trust-boundary and safety invariant before binding any socket.
+    ///
+    /// # Errors
+    /// Returns [`ConfigError::Validation`] listing every violated invariant.
+    pub fn validate(&self) -> Result<(), ConfigError> {
+        let mut errors = Vec::new();
+        self.validate_logging(&mut errors);
+        self.validate_ingress(&mut errors);
+        self.validate_arena(&mut errors);
+        self.validate_sampling(&mut errors);
+        self.validate_red_metrics(&mut errors);
+        self.validate_hot_export(&mut errors);
+        self.validate_cold_tap(&mut errors);
+        self.validate_cardinality(&mut errors);
+        self.validate_logs(&mut errors);
+        self.validate_cluster(&mut errors);
+
+        if errors.is_empty() {
+            Ok(())
+        } else {
+            Err(ConfigError::Validation(errors))
+        }
+    }
+
+    fn validate_logging(&self, errors: &mut Vec<String>) {
+        let rl = self.logging.rate_limit_interval.as_duration();
+        if rl > Duration::from_mins(5) {
+            errors.push(format!(
+                "logging.rate_limit_interval ({rl:?}) must be <= 300s"
+            ));
+        }
+    }
+
+    fn validate_ingress(&self, errors: &mut Vec<String>) {
+        let ing = &self.ingress;
+        if addrs_collide(ing.grpc_addr, ing.http_addr) {
+            errors.push(format!(
+                "ingress.grpc_addr ({}) collides with ingress.http_addr ({})",
+                ing.grpc_addr, ing.http_addr
+            ));
+        }
+        if addrs_collide(ing.grpc_addr, ing.admin_addr) {
+            errors.push(format!(
+                "ingress.grpc_addr ({}) collides with ingress.admin_addr ({})",
+                ing.grpc_addr, ing.admin_addr
+            ));
+        }
+        if addrs_collide(ing.http_addr, ing.admin_addr) {
+            errors.push(format!(
+                "ingress.http_addr ({}) collides with ingress.admin_addr ({})",
+                ing.http_addr, ing.admin_addr
+            ));
+        }
+
+        let req = ing.max_request_bytes.as_u64();
+        if !(MIN_REQUEST_BYTES..=MAX_REQUEST_BYTES).contains(&req) {
+            errors.push(format!(
+                "ingress.max_request_bytes ({req}) must be within 64KiB..=128MiB"
+            ));
+        }
+        let decomp = ing.max_decompressed_bytes.as_u64();
+        if decomp < req || decomp > MAX_DECOMPRESSED_BYTES {
+            errors.push(format!(
+                "ingress.max_decompressed_bytes ({decomp}) must be >= max_request_bytes ({req}) and <= 256MiB"
+            ));
+        }
+        if !(64..=1_048_576).contains(&ing.ingest_queue_capacity) {
+            errors.push(format!(
+                "ingress.ingest_queue_capacity ({}) must be within 64..=1048576",
+                ing.ingest_queue_capacity
+            ));
+        }
+        let q_bytes = ing.max_ingest_queue_bytes.as_u64();
+        if q_bytes < req || q_bytes > MAX_INGEST_QUEUE_BYTES {
+            errors.push(format!(
+                "ingress.max_ingest_queue_bytes ({q_bytes}) must be >= max_request_bytes ({req}) and <= 512MiB"
+            ));
+        }
+        let grace = ing.shutdown_grace_period.as_duration();
+        if grace < Duration::from_millis(50) || grace > Duration::from_mins(1) {
+            errors.push(format!(
+                "ingress.shutdown_grace_period ({grace:?}) must be within 50ms..=60s"
+            ));
+        }
+        if ing.tls.enabled {
+            if ing.tls.cert_path.trim().is_empty() {
+                errors.push(
+                    "ingress.tls.cert_path must not be empty when tls.enabled = true".to_owned(),
+                );
+            }
+            if ing.tls.key_path.trim().is_empty() {
+                errors.push(
+                    "ingress.tls.key_path must not be empty when tls.enabled = true".to_owned(),
+                );
+            }
+        }
+    }
+
+    fn validate_arena(&self, errors: &mut Vec<String>) {
+        let a = &self.arena;
+        let mem = a.max_trace_mem.as_u64();
+        if !(MIN_TRACE_MEM..=MAX_TRACE_MEM).contains(&mem) {
+            errors.push(format!(
+                "arena.max_trace_mem ({mem}) must be within 16MiB..=64GiB"
+            ));
+        }
+
+        let wait = a.decision_wait.as_duration();
+        if wait < Duration::from_millis(100) || wait > Duration::from_mins(5) {
+            errors.push(format!(
+                "arena.decision_wait ({wait:?}) must be within 100ms..=300s"
+            ));
+        }
+        let late = a.late_span_window.as_duration();
+        if late > Duration::from_mins(5) {
+            errors.push(format!("arena.late_span_window ({late:?}) must be <= 300s"));
+        }
+
+        if !a.evict_watermark.is_finite() || !(0.50..=0.95).contains(&a.evict_watermark) {
+            errors.push(format!(
+                "arena.evict_watermark ({}) must be finite and within 0.50..=0.95",
+                a.evict_watermark
+            ));
+        }
+        if !a.target_watermark.is_finite()
+            || a.target_watermark < 0.30
+            || a.target_watermark >= a.evict_watermark
+        {
+            errors.push(format!(
+                "arena.target_watermark ({}) must be finite, >= 0.30, and < evict_watermark ({})",
+                a.target_watermark, a.evict_watermark
+            ));
+        }
+
+        let span_cap = a.max_single_span_bytes.as_u64();
+        if !(MIN_SINGLE_SPAN_BYTES..=MAX_SINGLE_SPAN_BYTES).contains(&span_cap) {
+            errors.push(format!(
+                "arena.max_single_span_bytes ({span_cap}) must be within 4KiB..=4MiB"
+            ));
+        }
+        if span_cap > mem / 16 {
+            errors.push(format!(
+                "arena.max_single_span_bytes ({span_cap}) cannot exceed max_trace_mem / 16 ({})",
+                mem / 16
+            ));
+        }
+        if !(1..=1_000_000).contains(&a.max_spans_per_trace) {
+            errors.push(format!(
+                "arena.max_spans_per_trace ({}) must be within 1..=1000000",
+                a.max_spans_per_trace
+            ));
+        }
+    }
+
+    fn validate_sampling(&self, errors: &mut Vec<String>) {
+        let s = &self.sampling;
+        let lat = s.latency_threshold.as_duration();
+        if lat < Duration::from_millis(1) || lat > Duration::from_hours(1) {
+            errors.push(format!(
+                "sampling.latency_threshold ({lat:?}) must be within 1ms..=3600s"
+            ));
+        }
+        if !s.probabilistic_rate.is_finite() || !(0.0..=1.0).contains(&s.probabilistic_rate) {
+            errors.push(format!(
+                "sampling.probabilistic_rate ({}) must be finite and within 0.0..=1.0",
+                s.probabilistic_rate
+            ));
+        }
+        if s.target_traces_per_sec > 10_000_000 {
+            errors.push(format!(
+                "sampling.target_traces_per_sec ({}) must be <= 10000000",
+                s.target_traces_per_sec
+            ));
+        }
+    }
+
+    fn validate_red_metrics(&self, errors: &mut Vec<String>) {
+        let r = &self.red_metrics;
+        let flush = r.flush_interval.as_duration();
+        if flush < Duration::from_secs(1) || flush > Duration::from_mins(5) {
+            errors.push(format!(
+                "red_metrics.flush_interval ({flush:?}) must be within 1s..=300s"
+            ));
+        }
+        if !(64..=1_000_000).contains(&r.max_series) {
+            errors.push(format!(
+                "red_metrics.max_series ({}) must be within 64..=1000000",
+                r.max_series
+            ));
+        }
+    }
+
+    fn validate_hot_export(&self, errors: &mut Vec<String>) {
+        let h = &self.hot_export;
+        if !is_valid_http_endpoint(&h.endpoint) {
+            errors.push(format!(
+                "hot_export.endpoint ('{}') must be a valid http:// or https:// URL with a host",
+                h.endpoint
+            ));
+        }
+        for (k, v) in &h.headers {
+            if k.trim().is_empty() || k.contains(['\r', '\n', ':']) || v.contains(['\r', '\n']) {
+                errors.push(format!(
+                    "hot_export.headers contains invalid header key or value for '{k}'"
+                ));
+            }
+        }
+        if !(1..=65_536).contains(&h.batch_max_spans) {
+            errors.push(format!(
+                "hot_export.batch_max_spans ({}) must be within 1..=65536",
+                h.batch_max_spans
+            ));
+        }
+        let flush = h.flush_interval.as_duration();
+        if flush < Duration::from_millis(50) || flush > Duration::from_mins(1) {
+            errors.push(format!(
+                "hot_export.flush_interval ({flush:?}) must be within 50ms..=60s"
+            ));
+        }
+        let timeout = h.timeout.as_duration();
+        if timeout < Duration::from_millis(100) || timeout > Duration::from_mins(1) {
+            errors.push(format!(
+                "hot_export.timeout ({timeout:?}) must be within 100ms..=60s"
+            ));
+        }
+        if !(16..=1_048_576).contains(&h.queue_capacity) {
+            errors.push(format!(
+                "hot_export.queue_capacity ({}) must be within 16..=1048576",
+                h.queue_capacity
+            ));
+        }
+        if h.max_retries > 20 {
+            errors.push(format!(
+                "hot_export.max_retries ({}) must be <= 20",
+                h.max_retries
+            ));
+        }
+        validate_client_tls("hot_export.tls", &h.tls, errors);
+        if h.wal.enabled && h.wal.dir.trim().is_empty() {
+            errors.push("hot_export.wal.dir must not be empty when wal.enabled = true".to_owned());
+        }
+        let wal_max = h.wal.max_disk_bytes.as_u64();
+        if !(MIB..=1024 * GIB).contains(&wal_max) {
+            errors.push(format!(
+                "hot_export.wal.max_disk_bytes ({wal_max}) must be within 1MiB..=1024GiB"
+            ));
+        }
+        let wal_seg = h.wal.segment_bytes.as_u64();
+        if !(64 * KIB..=64 * MIB).contains(&wal_seg) || wal_seg > wal_max {
+            errors.push(format!(
+                "hot_export.wal.segment_bytes ({wal_seg}) must be within 64KiB..=64MiB and <= max_disk_bytes"
+            ));
+        }
+        let wal_replay = h.wal.replay_interval.as_duration();
+        if wal_replay < Duration::from_millis(50) || wal_replay > Duration::from_mins(1) {
+            errors.push(format!(
+                "hot_export.wal.replay_interval ({wal_replay:?}) must be within 50ms..=60s"
+            ));
+        }
+        for (name, ov) in [
+            ("hot_export.traces", h.traces.as_ref()),
+            ("hot_export.metrics", h.metrics.as_ref()),
+            ("hot_export.logs", h.logs.as_ref()),
+        ] {
+            if let Some(o) = ov {
+                validate_signal_override(name, o, errors);
+            }
+        }
+    }
+
+    fn validate_cold_tap(&self, errors: &mut Vec<String>) {
+        let c = &self.cold_tap;
+        if !is_valid_cold_destination(&c.destination) {
+            errors.push(format!(
+                "cold_tap.destination ('{}') must be a valid file:///path or s3://bucket[/prefix] URI",
+                c.destination
+            ));
+        }
+        if !is_safe_node_id(&c.node_id) {
+            errors.push(format!(
+                "cold_tap.node_id ('{}') must be 1..=64 safe ASCII chars [A-Za-z0-9._-] without '..'",
+                c.node_id
+            ));
+        }
+        if !c.endpoint.is_empty() && !is_valid_http_endpoint(&c.endpoint) {
+            errors.push(format!(
+                "cold_tap.endpoint ('{}') must be empty or a valid http:// or https:// URL",
+                c.endpoint
+            ));
+        }
+        if !(1..=22).contains(&c.zstd_level) {
+            errors.push(format!(
+                "cold_tap.zstd_level ({}) must be within 1..=22",
+                c.zstd_level
+            ));
+        }
+        if !(1..=1_000_000).contains(&c.max_rows) {
+            errors.push(format!(
+                "cold_tap.max_rows ({}) must be within 1..=1000000",
+                c.max_rows
+            ));
+        }
+        let max_b = c.max_bytes.as_u64();
+        if !(64 * KIB..=512 * MIB).contains(&max_b) {
+            errors.push(format!(
+                "cold_tap.max_bytes ({max_b}) must be within 64KiB..=512MiB"
+            ));
+        }
+        let flush = c.flush_interval.as_duration();
+        if flush < Duration::from_millis(100) || flush > Duration::from_mins(10) {
+            errors.push(format!(
+                "cold_tap.flush_interval ({flush:?}) must be within 100ms..=600s"
+            ));
+        }
+        if !(16..=65_536).contains(&c.queue_capacity) {
+            errors.push(format!(
+                "cold_tap.queue_capacity ({}) must be within 16..=65536",
+                c.queue_capacity
+            ));
+        }
+        let q_bytes = c.max_queue_bytes.as_u64();
+        if !(64 * KIB..=512 * MIB).contains(&q_bytes) {
+            errors.push(format!(
+                "cold_tap.max_queue_bytes ({q_bytes}) must be within 64KiB..=512MiB"
+            ));
+        }
+        if c.max_retries > 20 {
+            errors.push(format!(
+                "cold_tap.max_retries ({}) must be <= 20",
+                c.max_retries
+            ));
+        }
+    }
+
+    fn validate_cardinality(&self, errors: &mut Vec<String>) {
+        let c = &self.cardinality;
+        let mem = c.max_cardinality_mem.as_u64();
+        if !(MIB..=2 * GIB).contains(&mem) {
+            errors.push(format!(
+                "cardinality.max_cardinality_mem ({mem}) must be within 1MiB..=2GiB"
+            ));
+        }
+        if !(16..=10_000_000).contains(&c.default_max_label_cardinality) {
+            errors.push(format!(
+                "cardinality.default_max_label_cardinality ({}) must be within 16..=10000000",
+                c.default_max_label_cardinality
+            ));
+        }
+        let win = c.window_interval.as_duration();
+        if win < Duration::from_secs(1) || win > Duration::from_hours(24) {
+            errors.push(format!(
+                "cardinality.window_interval ({win:?}) must be within 1s..=24h"
+            ));
+        }
+        for (metric, &cap) in &c.metric_overrides {
+            if metric.trim().is_empty() || !(16..=10_000_000).contains(&cap) {
+                errors.push(format!(
+                    "cardinality.metric_overrides['{metric}'] ({cap}) must have non-empty name and cap within 16..=10000000"
+                ));
+            }
+        }
+    }
+
+    fn validate_logs(&self, errors: &mut Vec<String>) {
+        let l = &self.logs;
+        if !(64..=65_536).contains(&l.max_templates) {
+            errors.push(format!(
+                "logs.max_templates ({}) must be within 64..=65536",
+                l.max_templates
+            ));
+        }
+        let win = l.fold_window.as_duration();
+        if win < Duration::from_millis(100) || win > Duration::from_mins(5) {
+            errors.push(format!(
+                "logs.fold_window ({win:?}) must be within 100ms..=300s"
+            ));
+        }
+        if !l.similarity_threshold.is_finite() || !(0.1..=1.0).contains(&l.similarity_threshold) {
+            errors.push(format!(
+                "logs.similarity_threshold ({}) must be within 0.1..=1.0",
+                l.similarity_threshold
+            ));
+        }
+        if !(4..=256).contains(&l.max_children_per_node) {
+            errors.push(format!(
+                "logs.max_children_per_node ({}) must be within 4..=256",
+                l.max_children_per_node
+            ));
+        }
+        if l.passthrough_severity_min > 24 {
+            errors.push(format!(
+                "logs.passthrough_severity_min ({}) must be within 0..=24",
+                l.passthrough_severity_min
+            ));
+        }
+        if !(1..=16_384).contains(&l.batch_max_records) {
+            errors.push(format!(
+                "logs.batch_max_records ({}) must be within 1..=16384",
+                l.batch_max_records
+            ));
+        }
+    }
+
+    fn validate_cluster(&self, errors: &mut Vec<String>) {
+        let c = &self.cluster;
+        if c.self_id.trim().is_empty() {
+            errors.push("cluster.self_id must not be empty".to_owned());
+        }
+        let hci = c.health_check_interval.as_duration();
+        if hci < Duration::from_millis(50) || hci > Duration::from_mins(5) {
+            errors.push(format!(
+                "cluster.health_check_interval ({hci:?}) must be within 50ms..=300s"
+            ));
+        }
+        let hct = c.health_check_timeout.as_duration();
+        if hct < Duration::from_millis(50) || hct > Duration::from_secs(30) {
+            errors.push(format!(
+                "cluster.health_check_timeout ({hct:?}) must be within 50ms..=30s"
+            ));
+        }
+        if !(1..=20).contains(&c.unhealthy_threshold) {
+            errors.push(format!(
+                "cluster.unhealthy_threshold ({}) must be within 1..=20",
+                c.unhealthy_threshold
+            ));
+        }
+        if !(1..=8_192).contains(&c.forward_batch_max_spans) {
+            errors.push(format!(
+                "cluster.forward_batch_max_spans ({}) must be within 1..=8192",
+                c.forward_batch_max_spans
+            ));
+        }
+        if !(16..=65_536).contains(&c.forward_queue_capacity) {
+            errors.push(format!(
+                "cluster.forward_queue_capacity ({}) must be within 16..=65536",
+                c.forward_queue_capacity
+            ));
+        }
+        let ft = c.forward_timeout.as_duration();
+        if ft < Duration::from_millis(50) || ft > Duration::from_secs(30) {
+            errors.push(format!(
+                "cluster.forward_timeout ({ft:?}) must be within 50ms..=30s"
+            ));
+        }
+        for peer in &c.peers {
+            if peer.id.trim().is_empty() {
+                errors.push("cluster.peers[].id must not be empty".to_owned());
+            }
+            if !is_valid_http_endpoint(&peer.otlp_endpoint) {
+                errors.push(format!(
+                    "cluster.peers['{}'].otlp_endpoint ('{}') must be a valid http:// or https:// URL",
+                    peer.id, peer.otlp_endpoint
+                ));
+            }
+            if !is_valid_http_endpoint(&peer.admin_endpoint) {
+                errors.push(format!(
+                    "cluster.peers['{}'].admin_endpoint ('{}') must be a valid http:// or https:// URL",
+                    peer.id, peer.admin_endpoint
+                ));
+            }
+        }
+        if c.enabled && c.peers.is_empty() && c.dns_discovery.trim().is_empty() {
+            errors.push(
+                "cluster.enabled = true requires at least one static peer or cluster.dns_discovery"
+                    .to_owned(),
+            );
+        }
+        validate_client_tls("cluster.tls", &c.tls, errors);
+    }
+}
+
+fn signal_override_non_tls_eq(
+    a: Option<&SignalExportOverride>,
+    b: Option<&SignalExportOverride>,
+) -> bool {
+    match (a, b) {
+        (None, None) => true,
+        (Some(x), Some(y)) => {
+            x.endpoint == y.endpoint
+                && x.protocol == y.protocol
+                && x.headers == y.headers
+                && x.timeout == y.timeout
+                && x.max_retries == y.max_retries
+        }
+        _ => false,
+    }
+}
+
+fn hot_export_non_tls_eq(a: &HotExportConfig, b: &HotExportConfig) -> bool {
+    a.endpoint == b.endpoint
+        && a.protocol == b.protocol
+        && a.headers == b.headers
+        && a.batch_max_spans == b.batch_max_spans
+        && a.flush_interval == b.flush_interval
+        && a.timeout == b.timeout
+        && a.queue_capacity == b.queue_capacity
+        && a.max_retries == b.max_retries
+        && a.wal == b.wal
+        && signal_override_non_tls_eq(a.traces.as_ref(), b.traces.as_ref())
+        && signal_override_non_tls_eq(a.metrics.as_ref(), b.metrics.as_ref())
+        && signal_override_non_tls_eq(a.logs.as_ref(), b.logs.as_ref())
+}
+
+fn cluster_non_tls_eq(a: &ClusterConfig, b: &ClusterConfig) -> bool {
+    a.enabled == b.enabled
+        && a.self_id == b.self_id
+        && a.peers == b.peers
+        && a.dns_discovery == b.dns_discovery
+        && a.dns_otlp_port == b.dns_otlp_port
+        && a.dns_admin_port == b.dns_admin_port
+        && a.health_check_interval == b.health_check_interval
+        && a.health_check_timeout == b.health_check_timeout
+        && a.unhealthy_threshold == b.unhealthy_threshold
+        && a.forward_batch_max_spans == b.forward_batch_max_spans
+        && a.forward_queue_capacity == b.forward_queue_capacity
+        && a.forward_timeout == b.forward_timeout
+}
+
+fn validate_signal_override(prefix: &str, ov: &SignalExportOverride, errors: &mut Vec<String>) {
+    if let Some(ref ep) = ov.endpoint
+        && !is_valid_http_endpoint(ep)
+    {
+        errors.push(format!(
+            "{prefix}.endpoint ('{ep}') must be a valid http:// or https:// URL with a host"
+        ));
+    }
+    if let Some(ref headers) = ov.headers {
+        for (k, v) in headers {
+            if k.trim().is_empty() || k.contains(['\r', '\n', ':']) || v.contains(['\r', '\n']) {
+                errors.push(format!(
+                    "{prefix}.headers contains invalid header key or value for '{k}'"
+                ));
+            }
+        }
+    }
+    if let Some(timeout) = ov.timeout {
+        let d = timeout.as_duration();
+        if d < Duration::from_millis(100) || d > Duration::from_mins(1) {
+            errors.push(format!(
+                "{prefix}.timeout ({d:?}) must be within 100ms..=60s"
+            ));
+        }
+    }
+    if let Some(retries) = ov.max_retries
+        && retries > 20
+    {
+        errors.push(format!("{prefix}.max_retries ({retries}) must be <= 20"));
+    }
+    if let Some(ref tls) = ov.tls {
+        validate_client_tls(&format!("{prefix}.tls"), tls, errors);
+    }
+}
+
+fn validate_client_tls(prefix: &str, tls: &ClientTlsConfig, errors: &mut Vec<String>) {
+    let has_cert = !tls.cert_path.trim().is_empty();
+    let has_key = !tls.key_path.trim().is_empty();
+    if has_cert != has_key {
+        errors.push(format!(
+            "{prefix}.cert_path and {prefix}.key_path must either both be set or both be empty"
+        ));
+    }
+}
+
+fn is_valid_cold_destination(raw: &str) -> bool {
+    let trimmed = raw.trim();
+    if trimmed.contains(char::is_whitespace) {
+        return false;
+    }
+    if let Some(path) = trimmed.strip_prefix("file://") {
+        return path.starts_with('/') && path.len() > 1 && !path.contains("..");
+    }
+    if let Some(rest) = trimmed.strip_prefix("s3://") {
+        let bucket = rest.split('/').next().unwrap_or("");
+        return bucket.len() >= 3
+            && bucket.len() <= 63
+            && bucket
+                .bytes()
+                .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-' || b == b'.')
+            && !rest.contains("..");
+    }
+    false
+}
+
+fn is_safe_node_id(raw: &str) -> bool {
+    !raw.is_empty()
+        && raw.len() <= 64
+        && !raw.contains("..")
+        && raw
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-'))
+}
+
+fn addrs_collide(a: SocketAddr, b: SocketAddr) -> bool {
+    if a.port() == 0 || b.port() == 0 || a.port() != b.port() {
+        return false;
+    }
+    a.ip() == b.ip() || a.ip().is_unspecified() || b.ip().is_unspecified()
+}
+
+fn is_valid_http_endpoint(raw: &str) -> bool {
+    let trimmed = raw.trim();
+    if trimmed.contains(char::is_whitespace) {
+        return false;
+    }
+    let Some(rest) = trimmed
+        .strip_prefix("http://")
+        .or_else(|| trimmed.strip_prefix("https://"))
+    else {
+        return false;
+    };
+    let authority = rest.split('/').next().unwrap_or("");
+    let host = if authority.starts_with('[') {
+        authority
+            .split(']')
+            .next()
+            .unwrap_or("")
+            .trim_start_matches('[')
+    } else {
+        authority.split(':').next().unwrap_or("")
+    };
+    !host.is_empty()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::path::PathBuf;
+
+    #[test]
+    fn default_config_is_valid() {
+        let cfg = HallowConfig::default();
+        assert!(cfg.validate().is_ok());
+        assert_eq!(cfg.arena.max_trace_mem.as_u64(), 512 * MIB);
+        assert_eq!(cfg.hot_export.protocol, ExportProtocol::Grpc);
+    }
+
+    #[test]
+    fn byte_size_parses_all_units_and_rejects_bad_inputs() {
+        assert_eq!(ByteSize::parse("1024").unwrap().as_u64(), 1024);
+        assert_eq!(ByteSize::parse("64B").unwrap().as_u64(), 64);
+        assert_eq!(ByteSize::parse("16KiB").unwrap().as_u64(), 16 * KIB);
+        assert_eq!(ByteSize::parse("512MiB").unwrap().as_u64(), 512 * MIB);
+        assert_eq!(ByteSize::parse("2GiB").unwrap().as_u64(), 2 * GIB);
+        assert_eq!(ByteSize::parse("4mb").unwrap().as_u64(), 4 * MIB);
+
+        assert!(ByteSize::parse("").is_err());
+        assert!(ByteSize::parse("MiB").is_err());
+        assert!(ByteSize::parse("999999999999999999999999999").is_err());
+        assert!(ByteSize::parse("16TiB").is_err());
+        assert!(ByteSize::parse("18446744073709551615GiB").is_err());
+    }
+
+    #[test]
+    fn byte_size_deserializes_integer_and_rejects_negative() {
+        let ok = HallowConfig::from_toml_str("[arena]\nmax_trace_mem = 33554432\n").unwrap();
+        assert_eq!(ok.arena.max_trace_mem.as_u64(), 32 * MIB);
+
+        let neg = HallowConfig::from_toml_str("[arena]\nmax_trace_mem = -1\n");
+        assert!(matches!(neg, Err(ConfigError::Parse(_))));
+
+        let bad_type = HallowConfig::from_toml_str("[arena]\nmax_trace_mem = true\n");
+        assert!(matches!(bad_type, Err(ConfigError::Parse(_))));
+    }
+
+    #[test]
+    fn duration_parses_all_units_and_rejects_bad_inputs() {
+        assert_eq!(
+            HumanDuration::parse("250ms").unwrap().as_duration(),
+            Duration::from_millis(250)
+        );
+        assert_eq!(
+            HumanDuration::parse("10s").unwrap().as_duration(),
+            Duration::from_secs(10)
+        );
+        assert_eq!(
+            HumanDuration::parse("2m").unwrap().as_duration(),
+            Duration::from_mins(2)
+        );
+        assert_eq!(
+            HumanDuration::parse("1h").unwrap().as_duration(),
+            Duration::from_hours(1)
+        );
+
+        assert!(HumanDuration::parse("").is_err());
+        assert!(HumanDuration::parse("s").is_err());
+        assert!(HumanDuration::parse("10d").is_err());
+        assert!(HumanDuration::parse("999999999999999999999999s").is_err());
+        assert!(HumanDuration::parse("18446744073709551615m").is_err());
+        assert!(HumanDuration::parse("18446744073709551615h").is_err());
+    }
+
+    #[test]
+    fn unknown_fields_are_rejected() {
+        let res = HallowConfig::from_toml_str("[arena]\ntypo_field = 123\n");
+        assert!(matches!(res, Err(ConfigError::Parse(_))));
+        assert!(res.unwrap_err().to_string().contains("invalid config TOML"));
+    }
+
+    #[test]
+    fn valid_full_toml_parses_and_validates() {
+        let toml = r#"
+[ingress]
+grpc_addr = "127.0.0.1:4317"
+http_addr = "127.0.0.1:4318"
+admin_addr = "127.0.0.1:9090"
+max_request_bytes = "8MiB"
+max_decompressed_bytes = "32MiB"
+ingest_queue_capacity = 2048
+max_ingest_queue_bytes = "16MiB"
+
+[arena]
+max_trace_mem = "128MiB"
+decision_wait = "15s"
+late_span_window = "3s"
+evict_watermark = 0.85
+target_watermark = 0.70
+max_single_span_bytes = "128KiB"
+max_spans_per_trace = 5000
+
+[sampling]
+keep_errors = true
+keep_http_5xx = true
+latency_threshold = "1500ms"
+probabilistic_rate = 0.10
+target_traces_per_sec = 5000
+
+[red_metrics]
+enabled = true
+flush_interval = "5s"
+max_series = 5000
+
+[hot_export]
+endpoint = "https://[::1]:4317/v1/traces"
+protocol = "http"
+batch_max_spans = 1024
+flush_interval = "500ms"
+timeout = "3s"
+queue_capacity = 512
+max_retries = 3
+
+[hot_export.headers]
+dd-api-key = "test-placeholder"
+
+[cold_tap]
+enabled = true
+destination = "s3://hallow-prod-lake/traces"
+node_id = "hallow-us-east-1a"
+region = "us-east-1"
+zstd_level = 3
+max_rows = 32768
+max_bytes = "16MiB"
+flush_interval = "15s"
+queue_capacity = 128
+max_queue_bytes = "16MiB"
+max_retries = 4
+
+[cardinality]
+enabled = true
+max_cardinality_mem = "8MiB"
+default_max_label_cardinality = 500
+window_interval = "60s"
+action = "rewrite_overflow"
+allowlist_keys = ["service.name", "env"]
+
+[cardinality.metric_overrides]
+http_requests_total = 2000
+
+[logs]
+enabled = true
+max_templates = 2048
+fold_window = "5s"
+similarity_threshold = 0.6
+max_children_per_node = 32
+passthrough_severity_min = 21
+batch_max_records = 256
+"#;
+        let cfg = HallowConfig::from_toml_str(toml).unwrap();
+        assert_eq!(cfg.arena.max_trace_mem.as_u64(), 128 * MIB);
+        assert_eq!(cfg.hot_export.protocol, ExportProtocol::Http);
+        assert_eq!(
+            cfg.hot_export.headers.get("dd-api-key").unwrap(),
+            "test-placeholder"
+        );
+    }
+
+    #[test]
+    fn port_collisions_and_ephemeral_ports_handled_accurately() {
+        // Ephemeral port 0 never collides.
+        let mut cfg = HallowConfig::default();
+        cfg.ingress.grpc_addr = SocketAddr::from(([127, 0, 0, 1], 0));
+        cfg.ingress.http_addr = SocketAddr::from(([127, 0, 0, 1], 0));
+        cfg.ingress.admin_addr = SocketAddr::from(([127, 0, 0, 1], 0));
+        assert!(cfg.validate().is_ok());
+
+        // Same port on 0.0.0.0 and 127.0.0.1 collides.
+        let mut collide = HallowConfig::default();
+        collide.ingress.grpc_addr = SocketAddr::from(([0, 0, 0, 0], 4317));
+        collide.ingress.http_addr = SocketAddr::from(([127, 0, 0, 1], 4317));
+        collide.ingress.admin_addr = SocketAddr::from(([127, 0, 0, 1], 4317));
+        let err = collide.validate().unwrap_err();
+        let msg = err.to_string();
+        assert!(msg.contains("grpc_addr"));
+        assert!(msg.contains("http_addr"));
+        assert!(msg.contains("admin_addr"));
+    }
+
+    #[test]
+    fn validation_catches_every_out_of_bounds_field() {
+        let mut cfg = HallowConfig::default();
+        cfg.ingress.max_request_bytes = ByteSize::bytes(1024);
+        cfg.ingress.max_decompressed_bytes = ByteSize::bytes(512);
+        cfg.ingress.ingest_queue_capacity = 4;
+        cfg.ingress.max_ingest_queue_bytes = ByteSize::bytes(2 * GIB);
+        cfg.logging.rate_limit_interval = HumanDuration::from_duration(Duration::from_secs(999));
+        cfg.ingress.shutdown_grace_period = HumanDuration::from_millis_helper(5);
+        cfg.ingress.tls.enabled = true;
+        cfg.hot_export.tls.cert_path = "/tmp/only-cert.pem".to_owned();
+        cfg.cluster.tls.key_path = "/tmp/only-key.pem".to_owned();
+        cfg.arena.max_trace_mem = ByteSize::bytes(MIB);
+        cfg.arena.decision_wait = HumanDuration::from_duration(Duration::from_millis(10));
+        cfg.arena.late_span_window = HumanDuration::from_duration(Duration::from_secs(999));
+        cfg.arena.evict_watermark = 0.99;
+        cfg.arena.target_watermark = 0.99;
+        cfg.arena.max_single_span_bytes = ByteSize::bytes(10 * MIB);
+        cfg.arena.max_spans_per_trace = 0;
+        cfg.sampling.latency_threshold = HumanDuration::from_duration(Duration::from_secs(0));
+        cfg.sampling.probabilistic_rate = f64::NAN;
+        cfg.sampling.target_traces_per_sec = 20_000_000;
+        cfg.red_metrics.flush_interval = HumanDuration::from_duration(Duration::from_millis(500));
+        cfg.red_metrics.max_series = 1;
+        cfg.hot_export.endpoint = "ftp://invalid host".to_owned();
+        cfg.hot_export
+            .headers
+            .insert("bad\r\nkey".to_owned(), "val".to_owned());
+        cfg.hot_export.batch_max_spans = 0;
+        cfg.hot_export.flush_interval = HumanDuration::from_millis_helper(10);
+        cfg.hot_export.timeout = HumanDuration::from_millis_helper(10);
+        cfg.hot_export.queue_capacity = 2;
+        cfg.hot_export.max_retries = 50;
+        cfg.hot_export.wal.enabled = true;
+        cfg.hot_export.wal.dir = String::new();
+        cfg.hot_export.wal.max_disk_bytes = ByteSize::bytes(1024);
+        cfg.hot_export.wal.segment_bytes = ByteSize::bytes(1024);
+        cfg.hot_export.wal.replay_interval = HumanDuration::from_millis_helper(5);
+        cfg.hot_export.traces = Some(SignalExportOverride {
+            endpoint: Some("ftp://bad".to_owned()),
+            protocol: Some(ExportProtocol::Http),
+            headers: Some(BTreeMap::from([("bad\r\n".to_owned(), "v".to_owned())])),
+            timeout: Some(HumanDuration::from_millis_helper(5)),
+            max_retries: Some(99),
+            tls: Some(ClientTlsConfig {
+                ca_path: String::new(),
+                cert_path: "/only-cert.pem".to_owned(),
+                key_path: String::new(),
+            }),
+        });
+        cfg.cold_tap.destination = "ftp://invalid".to_owned();
+        cfg.cold_tap.node_id = "../escape".to_owned();
+        cfg.cold_tap.endpoint = "bad://url".to_owned();
+        cfg.cold_tap.zstd_level = 99;
+        cfg.cold_tap.max_rows = 0;
+        cfg.cold_tap.max_bytes = ByteSize::bytes(1024);
+        cfg.cold_tap.flush_interval = HumanDuration::from_millis_helper(10);
+        cfg.cold_tap.queue_capacity = 1;
+        cfg.cold_tap.max_queue_bytes = ByteSize::bytes(1024);
+        cfg.cold_tap.max_retries = 99;
+        cfg.cardinality.max_cardinality_mem = ByteSize::bytes(1024);
+        cfg.cardinality.default_max_label_cardinality = 2;
+        cfg.cardinality.window_interval = HumanDuration::from_millis_helper(100);
+        cfg.cardinality.metric_overrides.insert("m".to_owned(), 1);
+        cfg.logs.max_templates = 8;
+        cfg.logs.fold_window = HumanDuration::from_millis_helper(10);
+        cfg.logs.similarity_threshold = f64::NAN;
+        cfg.logs.max_children_per_node = 1;
+        cfg.logs.passthrough_severity_min = 99;
+        cfg.logs.batch_max_records = 0;
+        cfg.cluster.enabled = true;
+        cfg.cluster.self_id = String::new();
+        cfg.cluster.health_check_interval = HumanDuration::from_millis_helper(5);
+        cfg.cluster.health_check_timeout = HumanDuration::from_millis_helper(5);
+        cfg.cluster.unhealthy_threshold = 0;
+        cfg.cluster.forward_batch_max_spans = 0;
+        cfg.cluster.forward_queue_capacity = 2;
+        cfg.cluster.forward_timeout = HumanDuration::from_millis_helper(5);
+        cfg.cluster.peers.push(PeerConfig {
+            id: String::new(),
+            otlp_endpoint: "bad://1".to_owned(),
+            admin_endpoint: "bad://2".to_owned(),
+        });
+
+        let Err(ConfigError::Validation(errs)) = cfg.validate() else {
+            panic!("expected validation errors");
+        };
+        assert!(errs.len() >= 48, "got only {} errors: {errs:?}", errs.len());
+    }
+
+    #[test]
+    fn endpoint_validator_rejects_bad_urls() {
+        assert!(is_valid_http_endpoint("http://localhost:4317"));
+        assert!(is_valid_http_endpoint("https://otel.example.com/v1/traces"));
+        assert!(is_valid_http_endpoint("http://[::1]:4317"));
+        assert!(!is_valid_http_endpoint("grpc://localhost:4317"));
+        assert!(!is_valid_http_endpoint("http://"));
+        assert!(!is_valid_http_endpoint("http://:4317"));
+        assert!(!is_valid_http_endpoint("http://bad host:4317"));
+    }
+
+    #[test]
+    fn from_file_reads_valid_and_reports_missing_file() {
+        let missing = PathBuf::from("/tmp/hallow-definitely-does-not-exist-987654.toml");
+        let err = HallowConfig::from_file(&missing).unwrap_err();
+        assert!(matches!(err, ConfigError::Io { .. }));
+        assert!(err.to_string().contains("failed to read config"));
+
+        let tmp = std::env::temp_dir().join(format!("hallow-cfg-test-{}.toml", std::process::id()));
+        fs::write(&tmp, "[sampling]\nprobabilistic_rate = 0.25\n").unwrap();
+        let cfg = HallowConfig::from_file(&tmp).unwrap();
+        let _ = fs::remove_file(&tmp);
+        assert!((cfg.sampling.probabilistic_rate - 0.25).abs() < f64::EPSILON);
+    }
+
+    #[test]
+    fn reload_compatibility_allows_live_policies_and_rejects_immutable_fields() {
+        let base = HallowConfig::default();
+
+        // Changing hot-reloadable policy fields across sampling, arena timing, red_metrics,
+        // cardinality, and logs must be allowed cleanly.
+        let mut live = base.clone();
+        live.sampling.probabilistic_rate = 0.75;
+        live.sampling.target_traces_per_sec = 500;
+        live.sampling.keep_errors = false;
+        live.arena.decision_wait = HumanDuration::from_duration(Duration::from_secs(3));
+        live.red_metrics.enabled = false;
+        live.cardinality.default_max_label_cardinality = 50;
+        live.cardinality.action = CardinalityAction::DropTag;
+        live.logs.enabled = false;
+        live.logs.similarity_threshold = 0.8;
+        assert!(base.check_reload_compatibility(&live).is_ok());
+
+        // Changing every startup-bound/immutable section must be rejected with clear diagnostics.
+        let mut bad = base.clone();
+        bad.ingress.max_request_bytes = ByteSize::bytes(8 * MIB);
+        bad.arena.max_trace_mem = ByteSize::bytes(64 * MIB);
+        bad.arena.late_span_window = HumanDuration::from_duration(Duration::from_secs(10));
+        bad.arena.max_single_span_bytes = ByteSize::bytes(128 * KIB);
+        bad.arena.max_spans_per_trace = 500;
+        bad.red_metrics.max_series = 500;
+        bad.hot_export.endpoint = "http://127.0.0.1:9999".to_owned();
+        bad.cold_tap.enabled = true;
+        bad.cardinality.max_cardinality_mem = ByteSize::bytes(32 * MIB);
+        bad.logs.max_templates = 1024;
+        bad.cluster.enabled = true;
+
+        let errs = base.check_reload_compatibility(&bad).unwrap_err();
+        assert_eq!(errs.len(), 11);
+    }
+
+    impl HumanDuration {
+        fn from_millis_helper(ms: u64) -> Self {
+            Self(Duration::from_millis(ms))
+        }
+    }
+}
