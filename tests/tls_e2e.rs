@@ -363,12 +363,14 @@ async fn strict_mtls_ingress_grpc_and_https_hot_export_end_to_end() {
     assert!(sink_state.log_batches.load(Ordering::Relaxed) >= 1);
 }
 
-fn free_port() -> u16 {
-    StdTcpListener::bind("127.0.0.1:0")
-        .unwrap()
-        .local_addr()
-        .unwrap()
-        .port()
+fn reserve_distinct_ports(count: usize) -> Vec<u16> {
+    let guards: Vec<StdTcpListener> = (0..count)
+        .map(|_| StdTcpListener::bind("127.0.0.1:0").unwrap())
+        .collect();
+    guards
+        .iter()
+        .map(|l| l.local_addr().unwrap().port())
+        .collect()
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 6)]
@@ -377,8 +379,9 @@ async fn two_node_mtls_peer_ring_forwards_spans_over_https_with_100pct_error_rec
     let sink_state = Arc::new(TlsSinkState::default());
     let sink_addr = start_https_sink(&pki, Arc::clone(&sink_state)).await;
 
-    let p0 = (free_port(), free_port(), free_port());
-    let p1 = (free_port(), free_port(), free_port());
+    let ports = reserve_distinct_ports(6);
+    let p0 = (ports[0], ports[1], ports[2]);
+    let p1 = (ports[3], ports[4], ports[5]);
 
     let peers = vec![
         PeerConfig {

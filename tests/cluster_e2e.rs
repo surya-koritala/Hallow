@@ -28,15 +28,17 @@ use std::net::{SocketAddr, TcpListener as StdTcpListener};
 use std::sync::atomic::Ordering;
 use std::time::Duration;
 
-fn alloc_free_port() -> u16 {
-    let l = StdTcpListener::bind("127.0.0.1:0").unwrap();
-    l.local_addr().unwrap().port()
-}
+static START_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 
-fn build_3node_configs(sink_addr: SocketAddr) -> Vec<HallowConfig> {
-    let ports: Vec<(u16, u16, u16)> = (0..3)
-        .map(|_| (alloc_free_port(), alloc_free_port(), alloc_free_port()))
-        .collect();
+fn build_3node_configs(sink_addr: SocketAddr) -> (Vec<HallowConfig>, Vec<StdTcpListener>) {
+    let mut guards = Vec::with_capacity(9);
+    let mut alloc = || {
+        let l = StdTcpListener::bind("127.0.0.1:0").unwrap();
+        let port = l.local_addr().unwrap().port();
+        guards.push(l);
+        port
+    };
+    let ports: Vec<(u16, u16, u16)> = (0..3).map(|_| (alloc(), alloc(), alloc())).collect();
 
     let peers: Vec<PeerConfig> = ports
         .iter()
@@ -48,7 +50,7 @@ fn build_3node_configs(sink_addr: SocketAddr) -> Vec<HallowConfig> {
         })
         .collect();
 
-    ports
+    let cfgs = ports
         .into_iter()
         .enumerate()
         .map(|(i, (grpc, http, admin))| HallowConfig {
@@ -99,7 +101,19 @@ fn build_3node_configs(sink_addr: SocketAddr) -> Vec<HallowConfig> {
             },
             ..Default::default()
         })
-        .collect()
+        .collect();
+    (cfgs, guards)
+}
+
+async fn start_3node_cluster(sink_addr: SocketAddr) -> Vec<RunningServer> {
+    let _guard = START_LOCK.lock().await;
+    let (cfgs, listeners) = build_3node_configs(sink_addr);
+    drop(listeners);
+    let mut nodes: Vec<RunningServer> = Vec::with_capacity(3);
+    for cfg in cfgs {
+        nodes.push(server::start(cfg).await.unwrap());
+    }
+    nodes
 }
 
 async fn post_traces(
@@ -130,11 +144,7 @@ async fn three_node_cluster_reassembles_100pct_of_randomly_sprayed_traces_with_z
         .await
         .unwrap();
 
-    let cfgs = build_3node_configs(sink.addr);
-    let mut nodes: Vec<RunningServer> = Vec::with_capacity(3);
-    for cfg in cfgs {
-        nodes.push(server::start(cfg).await.unwrap());
-    }
+    let nodes = start_3node_cluster(sink.addr).await;
 
     let client: Client<HttpConnector, Full<Bytes>> =
         Client::builder(TokioExecutor::new()).build(HttpConnector::new());
@@ -269,11 +279,7 @@ async fn three_node_cluster_survives_midflight_node_kill_with_auto_ring_exclusio
         .await
         .unwrap();
 
-    let cfgs = build_3node_configs(sink.addr);
-    let mut nodes: Vec<RunningServer> = Vec::with_capacity(3);
-    for cfg in cfgs {
-        nodes.push(server::start(cfg).await.unwrap());
-    }
+    let mut nodes = start_3node_cluster(sink.addr).await;
     let client: Client<HttpConnector, Full<Bytes>> =
         Client::builder(TokioExecutor::new()).build(HttpConnector::new());
 
