@@ -32,32 +32,25 @@
 
 ## Architecture
 
-```mermaid
-flowchart LR
-  Apps["Apps / OTel SDKs"] -->|":4317 gRPC / :4318 HTTP"| Ingest["Ingest + Maglev Ring"]
-  Ingest --> Arena["Traces: Fixed Slab Arena + 100% RED"]
-  Ingest --> Card["Metrics: AtomicHLL Firewall"]
-  Ingest --> Drain["Logs: SIMD Drain Folder"]
-  Ingest -.->|"100% raw"| Cold["Zstd Parquet Tap"]
-  Arena --> HotT["Traces Backend + Disk WAL"]
-  Card --> HotM["Metrics Backend"]
-  Drain --> HotL["Logs Backend"]
-  Cold --> Lake["S3 / R2 / Disk (DuckDB · Athena)"]
-```
+<p align="center">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="docs/assets/architecture-dark.svg" />
+    <source media="(prefers-color-scheme: light)" srcset="docs/assets/architecture-light.svg" />
+    <img alt="Hallow Architecture" src="docs/assets/architecture-light.svg" width="100%" />
+  </picture>
+</p>
 
 ---
 
 ## Benchmarks
 
-Reproducible AWS EC2 `c7g.2xlarge` (Graviton3, Linux cgroup v2, 12.5 Gbps VPC) shootouts vs official SHA-256 verified Go **`otelcol-contrib v0.167.0`** (`GOMEMLIMIT` + `memory_limiter` + `tail_sampling` + `spanmetrics`). **0 failed requests across all runs.**
-
-| Benchmark | Go `otelcol-contrib v0.167.0` | **Hallow** | Gain |
-| :--- | :--- | :--- | :--- |
-| **Linux ARM64 Binary** | `360.88 MiB` | **`11.1–12.9 MiB`** | **~30× smaller** |
-| **Steady HTTP (`120k` spans, `2G`)** | 745k/s · 12.8 ms p99 · 260 MiB | **3.43M/s** · 3.0 ms p99 · **64.5 MiB** | **4.6× faster · 4.0× less RAM** |
-| **500k Storm (`MemoryMax=512M`)** | 435k/s · 20.4 ms p99 · **79.8% err recall** | **2.06M/s** · 0.72 ms p99 · **100% err recall** | **4.7× faster · 0 errors lost** |
-| **500k Storm (`MemoryMax=256M`)** | 481k/s · 18.3 ms p99 · **39.9% err recall** | **2.11M/s** · 0.74 ms p99 · **100% err recall** | **4.4× faster · 2.5× more errors saved** |
-| **3-Node AWS Cluster (Tri-Signal + S3)** | — | **9.50M ev/s** · **96.8% hot cut** · **100% DuckDB S3** | 3.25M events in 342 ms, 0 OOMs |
+<p align="center">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="docs/assets/benchmarks-dark.svg" />
+    <source media="(prefers-color-scheme: light)" srcset="docs/assets/benchmarks-light.svg" />
+    <img alt="Hallow vs Go OpenTelemetry Collector AWS EC2 Benchmarks" src="docs/assets/benchmarks-light.svg" width="100%" />
+  </picture>
+</p>
 
 Full reports & reproducible scripts: [AWS EC2 Shootout](benchmarks/results/v0.1-aws-shootout.md) · [3-Node Cluster Scale](benchmarks/results/v0.3-aws-multinode.md) · [Cardinality Bomb](benchmarks/results/v0.2-cardinality-firewall.md) · [Sustained Soak](benchmarks/results/v0.4-soak-and-prod-proof.md).
 

@@ -1,0 +1,126 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 980 440" width="760" height="341" role="img" aria-label="Hallow Architecture">
+  <defs>
+    <marker id="arrow" viewBox="0 0 10 10" refX="8.5" refY="5" markerWidth="6.5" markerHeight="6.5" orient="auto-start-reverse">
+      <path d="M 1 1.5 L 8.5 5 L 1 8.5 z" fill="#526074"/>
+    </marker>
+    <marker id="arrowCold" viewBox="0 0 10 10" refX="8.5" refY="5" markerWidth="6.5" markerHeight="6.5" orient="auto-start-reverse">
+      <path d="M 1 1.5 L 8.5 5 L 1 8.5 z" fill="#34D399"/>
+    </marker>
+  </defs>
+
+  <!-- Outer Hallow Proxy Boundary -->
+  <rect x="218" y="14" width="526" height="412" rx="14" fill="#131922" stroke="#2B3340" stroke-width="1.25"/>
+
+  <!-- Hallow Boundary Header -->
+  <g transform="translate(234, 23) scale(0.16)">
+    <path fill="#F5F5F7" d="M 95.20 24.93 A 50.0 50.0 0 1 0 111.98 49.92 A 15.5 15.5 0 0 1 104.86 54.37 A 34.5 34.5 0 1 1 89.43 28.65 A 15.5 15.5 0 0 1 95.20 24.93 Z"/>
+  </g>
+  <text x="260" y="38" font-family="-apple-system, BlinkMacSystemFont, 'SF Pro Text', 'Inter', 'Helvetica Neue', Arial, sans-serif" font-size="13.5" font-weight="600" letter-spacing="-0.2" fill="#F5F5F7">Hallow Proxy</text>
+  <text x="354" y="38" font-family="-apple-system, BlinkMacSystemFont, 'SF Pro Text', 'Inter', 'Helvetica Neue', Arial, sans-serif" font-size="11.5" font-weight="400" fill="#6E7681">~12 MiB static Rust binary · Fixed memory · Zero unsafe</text>
+
+  <!-- COLUMN 1: Sources -->
+  <text x="16" y="140" font-family="-apple-system, BlinkMacSystemFont, 'SF Pro Text', 'Inter', 'Helvetica Neue', Arial, sans-serif" font-size="10.5" font-weight="600" letter-spacing="0.8" fill="#6E7681">SOURCES</text>
+  <rect x="16" y="150" width="144" height="120" rx="10" fill="#141A23" stroke="#2D3644" stroke-width="1.25"/>
+  <text x="30" y="176" font-family="-apple-system, BlinkMacSystemFont, 'SF Pro Text', 'Inter', 'Helvetica Neue', Arial, sans-serif" font-size="13.5" font-weight="600" fill="#F5F5F7">Apps &amp; SDKs</text>
+  <text x="30" y="195" font-family="-apple-system, BlinkMacSystemFont, 'SF Pro Text', 'Inter', 'Helvetica Neue', Arial, sans-serif" font-size="11.5" fill="#8B949E">OpenTelemetry OTLP</text>
+  <rect x="30" y="208" width="116" height="22" rx="5" fill="#212A38" stroke="#344052" stroke-width="1"/>
+  <text x="88" y="223" text-anchor="middle" font-family="'SF Mono', ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="10.5" fill="#C9D1D9">:4317 gRPC · h2</text>
+  <rect x="30" y="236" width="116" height="22" rx="5" fill="#212A38" stroke="#344052" stroke-width="1"/>
+  <text x="88" y="251" text-anchor="middle" font-family="'SF Mono', ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="10.5" fill="#C9D1D9">:4318 HTTP/proto</text>
+
+  <!-- Connector: Sources -> Ingest (clean 58px gap) -->
+  <line x1="160" y1="210" x2="230" y2="210" stroke="#526074" stroke-width="1.5" marker-end="url(#arrow)"/>
+  <text x="189" y="199" text-anchor="middle" font-family="-apple-system, BlinkMacSystemFont, 'SF Pro Text', 'Inter', 'Helvetica Neue', Arial, sans-serif" font-size="9.5" fill="#6E7681">TLS / mTLS</text>
+
+  <!-- COLUMN 2: Ingest & Maglev Peer Ring -->
+  <rect x="236" y="56" width="154" height="308" rx="10" fill="#18202B" stroke="#303A48" stroke-width="1.25"/>
+  <text x="250" y="82" font-family="-apple-system, BlinkMacSystemFont, 'SF Pro Text', 'Inter', 'Helvetica Neue', Arial, sans-serif" font-size="13" font-weight="600" fill="#F5F5F7">Ingest &amp; Router</text>
+  <text x="250" y="100" font-family="-apple-system, BlinkMacSystemFont, 'SF Pro Text', 'Inter', 'Helvetica Neue', Arial, sans-serif" font-size="11" fill="#8B949E">Byte-bounded queue</text>
+  <text x="250" y="116" font-family="-apple-system, BlinkMacSystemFont, 'SF Pro Text', 'Inter', 'Helvetica Neue', Arial, sans-serif" font-size="11" fill="#8B949E">gzip / zstd bomb guard</text>
+
+  <line x1="250" y1="136" x2="376" y2="136" stroke="#273140" stroke-width="1"/>
+
+  <text x="250" y="160" font-family="-apple-system, BlinkMacSystemFont, 'SF Pro Text', 'Inter', 'Helvetica Neue', Arial, sans-serif" font-size="12.5" font-weight="600" fill="#F5F5F7">Zero-Copy Scan</text>
+  <text x="250" y="178" font-family="-apple-system, BlinkMacSystemFont, 'SF Pro Text', 'Inter', 'Helvetica Neue', Arial, sans-serif" font-size="11" fill="#8B949E">Raw protobuf slices</text>
+  <text x="250" y="194" font-family="-apple-system, BlinkMacSystemFont, 'SF Pro Text', 'Inter', 'Helvetica Neue', Arial, sans-serif" font-size="11" fill="#8B949E">0 heap allocs / span</text>
+
+  <line x1="250" y1="214" x2="376" y2="214" stroke="#273140" stroke-width="1"/>
+
+  <text x="250" y="238" font-family="-apple-system, BlinkMacSystemFont, 'SF Pro Text', 'Inter', 'Helvetica Neue', Arial, sans-serif" font-size="12.5" font-weight="600" fill="#F5F5F7">Maglev Peer Ring</text>
+  <text x="250" y="256" font-family="-apple-system, BlinkMacSystemFont, 'SF Pro Text', 'Inter', 'Helvetica Neue', Arial, sans-serif" font-size="11" fill="#8B949E">128-bit trace_id hash</text>
+  <text x="250" y="272" font-family="-apple-system, BlinkMacSystemFont, 'SF Pro Text', 'Inter', 'Helvetica Neue', Arial, sans-serif" font-size="11" fill="#8B949E">Single-tier cluster</text>
+  <text x="250" y="288" font-family="-apple-system, BlinkMacSystemFont, 'SF Pro Text', 'Inter', 'Helvetica Neue', Arial, sans-serif" font-size="11" fill="#8B949E">/readyz auto-exclusion</text>
+
+  <rect x="250" y="308" width="126" height="40" rx="6" fill="#212A38" stroke="#344052" stroke-width="1"/>
+  <text x="313" y="325" text-anchor="middle" font-family="-apple-system, BlinkMacSystemFont, 'SF Pro Text', 'Inter', 'Helvetica Neue', Arial, sans-serif" font-size="10.5" font-weight="600" fill="#F5F5F7">Zero-Copy Fork</text>
+  <text x="313" y="340" text-anchor="middle" font-family="-apple-system, BlinkMacSystemFont, 'SF Pro Text', 'Inter', 'Helvetica Neue', Arial, sans-serif" font-size="10" fill="#8B949E">100% raw bytes tap</text>
+
+  <!-- Connectors: Ingest -> 3 Firewalls + Cold Tap -->
+  <path d="M 390 148 C 414 148, 412 88, 434 88" fill="none" stroke="#526074" stroke-width="1.5" marker-end="url(#arrow)"/>
+  <path d="M 390 164 L 434 164" fill="none" stroke="#526074" stroke-width="1.5" marker-end="url(#arrow)"/>
+  <path d="M 390 180 C 414 180, 412 240, 434 240" fill="none" stroke="#526074" stroke-width="1.5" marker-end="url(#arrow)"/>
+  <path d="M 390 332 L 434 332" fill="none" stroke="#34D399" stroke-width="1.5" stroke-dasharray="4 3" marker-end="url(#arrowCold)"/>
+
+  <!-- COLUMN 3: Tri-Signal Firewalls + Cold Parquet Tap -->
+  <!-- Row 0: Traces -->
+  <rect x="440" y="56" width="286" height="64" rx="10" fill="#18202B" stroke="#303A48" stroke-width="1.25"/>
+  <rect x="440" y="66" width="3.5" height="44" rx="1.75" fill="#F59E0B"/>
+  <text x="456" y="81" font-family="-apple-system, BlinkMacSystemFont, 'SF Pro Text', 'Inter', 'Helvetica Neue', Arial, sans-serif" font-size="13" font-weight="600" fill="#F5F5F7">Traces · Fixed Slab Arena + RED</text>
+  <text x="456" y="101" font-family="-apple-system, BlinkMacSystemFont, 'SF Pro Text', 'Inter', 'Helvetica Neue', Arial, sans-serif" font-size="11.2" fill="#8B949E">100% errors &amp; slow kept · 100% RED · 90–95% cut</text>
+
+  <!-- Row 1: Metrics -->
+  <rect x="440" y="132" width="286" height="64" rx="10" fill="#18202B" stroke="#303A48" stroke-width="1.25"/>
+  <rect x="440" y="142" width="3.5" height="44" rx="1.75" fill="#38BDF8"/>
+  <text x="456" y="157" font-family="-apple-system, BlinkMacSystemFont, 'SF Pro Text', 'Inter', 'Helvetica Neue', Arial, sans-serif" font-size="13" font-weight="600" fill="#F5F5F7">Metrics · AtomicHLL Firewall</text>
+  <text x="456" y="177" font-family="-apple-system, BlinkMacSystemFont, 'SF Pro Text', 'Inter', 'Helvetica Neue', Arial, sans-serif" font-size="11.2" fill="#8B949E">Quarantines tag explosions · 99.9% cut · &lt;1s alert</text>
+
+  <!-- Row 2: Logs -->
+  <rect x="440" y="208" width="286" height="64" rx="10" fill="#18202B" stroke="#303A48" stroke-width="1.25"/>
+  <rect x="440" y="218" width="3.5" height="44" rx="1.75" fill="#A78BFA"/>
+  <text x="456" y="233" font-family="-apple-system, BlinkMacSystemFont, 'SF Pro Text', 'Inter', 'Helvetica Neue', Arial, sans-serif" font-size="13" font-weight="600" fill="#F5F5F7">Logs · SIMD Drain Storm Folder</text>
+  <text x="456" y="253" font-family="-apple-system, BlinkMacSystemFont, 'SF Pro Text', 'Inter', 'Helvetica Neue', Arial, sans-serif" font-size="11.2" fill="#8B949E">99.99% storm dedup · &lt;1ms 1st alert + summaries</text>
+
+  <!-- Subtle divider separating Hot path from Lossless Cold path -->
+  <line x1="440" y1="286" x2="726" y2="286" stroke="#273140" stroke-width="1" stroke-dasharray="3 3"/>
+
+  <!-- Row 3: Cold Parquet Tap -->
+  <rect x="440" y="300" width="286" height="64" rx="10" fill="#18202B" stroke="#303A48" stroke-width="1.25"/>
+  <rect x="440" y="310" width="3.5" height="44" rx="1.75" fill="#34D399"/>
+  <text x="456" y="325" font-family="-apple-system, BlinkMacSystemFont, 'SF Pro Text', 'Inter', 'Helvetica Neue', Arial, sans-serif" font-size="13" font-weight="600" fill="#F5F5F7">Cold Tap · Lossless Zstd Parquet</text>
+  <text x="456" y="345" font-family="-apple-system, BlinkMacSystemFont, 'SF Pro Text', 'Inter', 'Helvetica Neue', Arial, sans-serif" font-size="11.2" fill="#8B949E">100% raw spans &amp; logs · 8–16× Zstd compression</text>
+
+  <!-- Footer Control Plane Strip inside Hallow frame (clean sans font, generous padding) -->
+  <rect x="236" y="378" width="490" height="32" rx="7" fill="#111720" stroke="#273140" stroke-width="1"/>
+  <text x="481" y="398" text-anchor="middle" font-family="-apple-system, BlinkMacSystemFont, 'SF Pro Text', 'Inter', 'Helvetica Neue', Arial, sans-serif" font-size="10.4" font-weight="500" fill="#8B949E">Admin :9090  ·  /healthz · /readyz · /metrics  ·  Live Reload (SIGHUP / HTTP)  ·  HTTP/2 GOAWAY Drain</text>
+
+  <!-- Connectors: Firewalls -> Per-Signal Destinations -->
+  <line x1="726" y1="88"  x2="782" y2="88"  stroke="#526074" stroke-width="1.5" marker-end="url(#arrow)"/>
+  <line x1="726" y1="164" x2="782" y2="164" stroke="#526074" stroke-width="1.5" marker-end="url(#arrow)"/>
+  <line x1="726" y1="240" x2="782" y2="240" stroke="#526074" stroke-width="1.5" marker-end="url(#arrow)"/>
+  <line x1="726" y1="332" x2="782" y2="332" stroke="#34D399"   stroke-width="1.5" stroke-dasharray="4 3" marker-end="url(#arrowCold)"/>
+
+  <!-- COLUMN 4: Destinations -->
+  <text x="790" y="42" font-family="-apple-system, BlinkMacSystemFont, 'SF Pro Text', 'Inter', 'Helvetica Neue', Arial, sans-serif" font-size="10.5" font-weight="600" letter-spacing="0.8" fill="#6E7681">HOT BACKENDS (~5% VOL)</text>
+
+  <!-- Dest 0: Traces -->
+  <rect x="790" y="56" width="174" height="64" rx="10" fill="#141A23" stroke="#2D3644" stroke-width="1.25"/>
+  <text x="804" y="78" font-family="-apple-system, BlinkMacSystemFont, 'SF Pro Text', 'Inter', 'Helvetica Neue', Arial, sans-serif" font-size="12.5" font-weight="600" fill="#F5F5F7">Traces + Disk WAL</text>
+  <text x="804" y="95" font-family="-apple-system, BlinkMacSystemFont, 'SF Pro Text', 'Inter', 'Helvetica Neue', Arial, sans-serif" font-size="10.8" fill="#8B949E">Tempo · Jaeger · Datadog</text>
+  <text x="804" y="110" font-family="-apple-system, BlinkMacSystemFont, 'SF Pro Text', 'Inter', 'Helvetica Neue', Arial, sans-serif" font-size="9.8" fill="#6E7681">CRC-32 spill on outage</text>
+
+  <!-- Dest 1: Metrics -->
+  <rect x="790" y="132" width="174" height="64" rx="10" fill="#141A23" stroke="#2D3644" stroke-width="1.25"/>
+  <text x="804" y="157" font-family="-apple-system, BlinkMacSystemFont, 'SF Pro Text', 'Inter', 'Helvetica Neue', Arial, sans-serif" font-size="12.5" font-weight="600" fill="#F5F5F7">Metrics + 100% RED</text>
+  <text x="804" y="176" font-family="-apple-system, BlinkMacSystemFont, 'SF Pro Text', 'Inter', 'Helvetica Neue', Arial, sans-serif" font-size="10.8" fill="#8B949E">Mimir · Datadog · OTLP</text>
+
+  <!-- Dest 2: Logs -->
+  <rect x="790" y="208" width="174" height="64" rx="10" fill="#141A23" stroke="#2D3644" stroke-width="1.25"/>
+  <text x="804" y="233" font-family="-apple-system, BlinkMacSystemFont, 'SF Pro Text', 'Inter', 'Helvetica Neue', Arial, sans-serif" font-size="12.5" font-weight="600" fill="#F5F5F7">Logs (Isolated Queue)</text>
+  <text x="804" y="252" font-family="-apple-system, BlinkMacSystemFont, 'SF Pro Text', 'Inter', 'Helvetica Neue', Arial, sans-serif" font-size="10.8" fill="#8B949E">Loki · Datadog · OTLP</text>
+
+  <!-- Dest 3: Cold Lake -->
+  <text x="790" y="293" font-family="-apple-system, BlinkMacSystemFont, 'SF Pro Text', 'Inter', 'Helvetica Neue', Arial, sans-serif" font-size="10.5" font-weight="600" letter-spacing="0.8" fill="#6E7681">COLD LAKE (100% RAW)</text>
+  <rect x="790" y="300" width="174" height="64" rx="10" fill="#141A23" stroke="#2D3644" stroke-width="1.25"/>
+  <text x="804" y="325" font-family="-apple-system, BlinkMacSystemFont, 'SF Pro Text', 'Inter', 'Helvetica Neue', Arial, sans-serif" font-size="12.5" font-weight="600" fill="#F5F5F7">S3 · R2 · MinIO · Disk</text>
+  <text x="804" y="344" font-family="-apple-system, BlinkMacSystemFont, 'SF Pro Text', 'Inter', 'Helvetica Neue', Arial, sans-serif" font-size="10.8" fill="#8B949E">DuckDB · Athena · Trino</text>
+</svg>
