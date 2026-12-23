@@ -28,6 +28,7 @@ use hyper::body::{Body, Frame, Incoming};
 use hyper::service::service_fn;
 use hyper_util::rt::{TokioExecutor, TokioIo};
 use hyper_util::server::conn::auto::Builder as AutoServerBuilder;
+use socket2::{Domain, Protocol, SockAddr, Socket, Type};
 use std::borrow::Cow;
 use std::cell::RefCell;
 use std::convert::Infallible;
@@ -910,7 +911,7 @@ pub struct RunningServer {
     tasks: Vec<JoinHandle<()>>,
     peer_mesh: Option<Arc<PeerMesh>>,
     peer_mesh_tasks: Option<PeerMeshTasks>,
-    engine_tasks: Vec<JoinHandle<()>>,
+    engine_threads: Vec<std::thread::JoinHandle<()>>,
     log_tasks: Vec<JoinHandle<()>>,
     exporter_task: Option<JoinHandle<()>>,
     cold_task: Option<JoinHandle<()>>,
@@ -958,8 +959,11 @@ impl RunningServer {
         } else {
             self.peer_mesh = None;
         }
-        for engine in self.engine_tasks.drain(..) {
-            let _ = engine.await;
+        for handle in self.engine_threads.drain(..) {
+            let _ = tokio::task::spawn_blocking(move || {
+                let _ = handle.join();
+            })
+            .await;
         }
         for logs in self.log_tasks.drain(..) {
             let _ = logs.await;
@@ -1124,59 +1128,147 @@ fn build_policy_channels(
     (engine_tx, engine_rx, logs_tx, logs_rx)
 }
 
+const LISTEN_BACKLOG: i32 = 4096;
+
 struct BoundListeners {
-    grpc: TcpListener,
-    http: TcpListener,
+    grpc: Vec<TcpListener>,
+    http: Vec<TcpListener>,
     admin: TcpListener,
     grpc_addr: SocketAddr,
     http_addr: SocketAddr,
     admin_addr: SocketAddr,
 }
 
-async fn bind_listeners(cfg: &HallowConfig) -> std::io::Result<BoundListeners> {
-    let grpc = TcpListener::bind(cfg.ingress.grpc_addr).await?;
-    let http = TcpListener::bind(cfg.ingress.http_addr).await?;
-    let admin = TcpListener::bind(cfg.ingress.admin_addr).await?;
+fn bind_single_socket(
+    addr: SocketAddr,
+    reuse_port: bool,
+) -> std::io::Result<std::net::TcpListener> {
+    let sock = Socket::new(Domain::for_address(addr), Type::STREAM, Some(Protocol::TCP))?;
+    sock.set_reuse_address(true)?;
+    #[cfg(all(
+        unix,
+        not(any(
+            target_os = "solaris",
+            target_os = "illumos",
+            target_os = "cygwin",
+            target_os = "nuttx",
+            target_os = "wasi"
+        ))
+    ))]
+    if reuse_port {
+        sock.set_reuse_port(true)?;
+    }
+    #[cfg(not(all(
+        unix,
+        not(any(
+            target_os = "solaris",
+            target_os = "illumos",
+            target_os = "cygwin",
+            target_os = "nuttx",
+            target_os = "wasi"
+        ))
+    )))]
+    let _ = reuse_port;
+    sock.set_nonblocking(true)?;
+    sock.bind(&SockAddr::from(addr))?;
+    sock.listen(LISTEN_BACKLOG)?;
+    Ok(sock.into())
+}
+
+fn bind_multi_listeners(
+    addr: SocketAddr,
+    count: usize,
+    reuse_port: bool,
+) -> std::io::Result<(SocketAddr, Vec<TcpListener>)> {
+    let effective = if cfg!(all(
+        unix,
+        not(any(
+            target_os = "solaris",
+            target_os = "illumos",
+            target_os = "cygwin",
+            target_os = "nuttx",
+            target_os = "wasi"
+        ))
+    )) && reuse_port
+    {
+        count.max(1)
+    } else {
+        1
+    };
+    let first_std = bind_single_socket(addr, reuse_port)?;
+    let bound_addr = first_std.local_addr()?;
+    let mut listeners = Vec::with_capacity(effective);
+    listeners.push(TcpListener::from_std(first_std)?);
+    for _ in 1..effective {
+        let std_l = bind_single_socket(bound_addr, true)?;
+        listeners.push(TcpListener::from_std(std_l)?);
+    }
+    Ok((bound_addr, listeners))
+}
+
+fn bind_listeners(cfg: &HallowConfig, shard_count: usize) -> std::io::Result<BoundListeners> {
+    let listener_count = if cfg.ingress.reuse_port {
+        shard_count
+    } else {
+        1
+    };
+    let (grpc_addr, grpc) = bind_multi_listeners(
+        cfg.ingress.grpc_addr,
+        listener_count,
+        cfg.ingress.reuse_port,
+    )?;
+    let (http_addr, http) = bind_multi_listeners(
+        cfg.ingress.http_addr,
+        listener_count,
+        cfg.ingress.reuse_port,
+    )?;
+    let admin_std = bind_single_socket(cfg.ingress.admin_addr, false)?;
+    let admin_addr = admin_std.local_addr()?;
+    let admin = TcpListener::from_std(admin_std)?;
     Ok(BoundListeners {
-        grpc_addr: grpc.local_addr()?,
-        http_addr: http.local_addr()?,
-        admin_addr: admin.local_addr()?,
         grpc,
         http,
         admin,
+        grpc_addr,
+        http_addr,
+        admin_addr,
     })
 }
 
 fn spawn_listeners(
     listeners: BoundListeners,
-    tls: (ReloadableServerTls, ReloadableServerTls),
-    ingress_ctx: IngressContext,
+    tls: &(ReloadableServerTls, ReloadableServerTls),
+    ingress_ctx: &IngressContext,
     admin_state: AdminState,
     grace_period: Duration,
     shutdown_rx: &watch::Receiver<bool>,
 ) -> Vec<JoinHandle<()>> {
-    vec![
-        spawn_grpc_server(
-            listeners.grpc,
-            tls.0,
+    let mut handles = Vec::with_capacity(listeners.grpc.len() + listeners.http.len() + 1);
+    for grpc_listener in listeners.grpc {
+        handles.push(spawn_grpc_server(
+            grpc_listener,
+            tls.0.clone(),
             ingress_ctx.clone(),
             grace_period,
             shutdown_rx.clone(),
-        ),
-        spawn_http_server(
-            listeners.http,
-            tls.1,
-            ingress_ctx,
+        ));
+    }
+    for http_listener in listeners.http {
+        handles.push(spawn_http_server(
+            http_listener,
+            tls.1.clone(),
+            ingress_ctx.clone(),
             grace_period,
             shutdown_rx.clone(),
-        ),
-        spawn_admin_server(
-            listeners.admin,
-            admin_state,
-            grace_period,
-            shutdown_rx.clone(),
-        ),
-    ]
+        ));
+    }
+    handles.push(spawn_admin_server(
+        listeners.admin,
+        admin_state,
+        grace_period,
+        shutdown_rx.clone(),
+    ));
+    handles
 }
 
 fn build_ingress_context(
@@ -1202,6 +1294,8 @@ fn build_ingress_context(
     }
 }
 
+type ShardHandles = (Vec<std::thread::JoinHandle<()>>, Vec<JoinHandle<()>>);
+
 #[allow(clippy::too_many_arguments)]
 fn spawn_all_shards(
     cfg: &HallowConfig,
@@ -1212,36 +1306,48 @@ fn spawn_all_shards(
     logs_cfg_rx: &watch::Receiver<LogsConfig>,
     exporter_handle: &HotExporterHandle,
     metrics: &Arc<RuntimeMetrics>,
-) -> (Vec<JoinHandle<()>>, Vec<JoinHandle<()>>) {
+) -> std::io::Result<ShardHandles> {
     let sharded_arena_cfg = shard_arena_cfg(&cfg.arena, shard_count);
     let sharded_sampling_cfg = shard_sampling_cfg(&cfg.sampling, shard_count);
     let sharded_red_cfg = shard_red_cfg(&cfg.red_metrics, shard_count);
     let sharded_logs_cfg = shard_logs_cfg(&cfg.logs, shard_count);
+    let core_ids = if cfg.ingress.pin_shard_cores {
+        core_affinity::get_core_ids().unwrap_or_default()
+    } else {
+        Vec::new()
+    };
 
-    let engine_tasks = trace_rxs
-        .into_iter()
-        .enumerate()
-        .map(|(shard_idx, ingest_rx)| {
-            let arena = TraceArena::new(&sharded_arena_cfg, &sharded_sampling_cfg);
-            let red = RedAggregator::new(
-                &sharded_red_cfg,
-                sharded_sampling_cfg.keep_errors,
-                sharded_sampling_cfg.keep_http_5xx,
-                unix_now_ns(),
-            );
-            spawn_engine_worker(
-                shard_idx,
-                shard_count,
-                arena,
-                red,
-                cfg,
-                ingest_rx,
-                engine_policy_rx.clone(),
-                exporter_handle.clone(),
-                Arc::clone(metrics),
-            )
-        })
-        .collect();
+    let mut engine_threads = Vec::with_capacity(shard_count);
+    let mut ready_rxs = Vec::with_capacity(shard_count);
+    for (shard_idx, ingest_rx) in trace_rxs.into_iter().enumerate() {
+        let pin_core = if core_ids.is_empty() {
+            None
+        } else {
+            Some(core_ids[shard_idx % core_ids.len()])
+        };
+        let (handle, ready_rx) = spawn_engine_worker(
+            shard_idx,
+            shard_count,
+            pin_core,
+            sharded_arena_cfg.clone(),
+            sharded_sampling_cfg.clone(),
+            sharded_red_cfg.clone(),
+            cfg,
+            ingest_rx,
+            engine_policy_rx.clone(),
+            exporter_handle.clone(),
+            Arc::clone(metrics),
+        )?;
+        engine_threads.push(handle);
+        ready_rxs.push(ready_rx);
+    }
+
+    // Wait for every pinned OS shard thread to finish NUMA-local TraceArena allocation before /readyz!
+    for ready_rx in ready_rxs {
+        ready_rx.recv().map_err(|_| {
+            std::io::Error::other("shard worker exited before completing arena allocation")
+        })??;
+    }
 
     let log_tasks = log_rxs
         .into_iter()
@@ -1261,7 +1367,7 @@ fn spawn_all_shards(
         })
         .collect();
 
-    (engine_tasks, log_tasks)
+    Ok((engine_threads, log_tasks))
 }
 
 /// Bind listeners, pre-allocate the fixed arena, and launch all Hallow server tasks.
@@ -1287,16 +1393,16 @@ pub async fn start_with_config_path(
         .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidInput, e.to_string()))?;
     let exporter_metrics = Arc::clone(exporter_handle.metrics());
     let (cold_handle, cold_metrics, cold_task) = init_cold_tap(&cfg)?;
-    let listeners = bind_listeners(&cfg).await?;
+    let shard_count = cfg
+        .ingress
+        .resolved_engine_shards(cfg.arena.max_trace_mem.as_u64());
+    let listeners = bind_listeners(&cfg, shard_count)?;
     let (grpc_addr, http_addr, admin_addr) = (
         listeners.grpc_addr,
         listeners.http_addr,
         listeners.admin_addr,
     );
 
-    let shard_count = cfg
-        .ingress
-        .resolved_engine_shards(cfg.arena.max_trace_mem.as_u64());
     let metrics = Arc::new(RuntimeMetrics::with_shards(shard_count));
     let (ingest_tx, trace_rxs, log_ingest_tx, log_rxs) =
         init_ingest_routers(&cfg, shard_count, cold_handle, &metrics);
@@ -1305,7 +1411,7 @@ pub async fn start_with_config_path(
 
     // Pre-allocate all N shared-nothing arenas, Drain log folders, & cardinality firewall BEFORE /readyz!
     let cardinality = Arc::new(CardinalityFirewall::new(&cfg.cardinality));
-    let (engine_tasks, log_tasks) = spawn_all_shards(
+    let (engine_threads, log_tasks) = spawn_all_shards(
         &cfg,
         shard_count,
         trace_rxs,
@@ -1314,7 +1420,7 @@ pub async fn start_with_config_path(
         &logs_cfg_rx,
         &exporter_handle,
         &metrics,
-    );
+    )?;
 
     let (peer_mesh, peer_mesh_tasks) = init_peer_mesh(&cfg, &ingest_tx).await?;
     let cluster_metrics = Arc::clone(peer_mesh.metrics());
@@ -1343,8 +1449,8 @@ pub async fn start_with_config_path(
 
     let tasks = spawn_listeners(
         listeners,
-        (grpc_tls, http_tls),
-        ingress_ctx,
+        &(grpc_tls, http_tls),
+        &ingress_ctx,
         AdminState {
             metrics: Arc::clone(&metrics),
             exporter_metrics: Arc::clone(&exporter_metrics),
@@ -1375,7 +1481,7 @@ pub async fn start_with_config_path(
         tasks,
         peer_mesh: Some(peer_mesh),
         peer_mesh_tasks,
-        engine_tasks,
+        engine_threads,
         log_tasks,
         exporter_task: Some(exporter_task),
         cold_task,
@@ -1465,52 +1571,128 @@ pub async fn run_until_signal_with_path<W: std::io::Write>(
 fn spawn_engine_worker(
     shard_idx: usize,
     shard_count: usize,
+    pin_core: Option<core_affinity::CoreId>,
+    arena_cfg: ArenaConfig,
+    sampling_cfg: SamplingConfig,
+    red_cfg: RedMetricsConfig,
+    cfg: &HallowConfig,
+    ingest_rx: mpsc::Receiver<TraceShardBatch>,
+    policy_rx: watch::Receiver<LiveEnginePolicy>,
+    exporter: HotExporterHandle,
+    metrics: Arc<RuntimeMetrics>,
+) -> std::io::Result<(
+    std::thread::JoinHandle<()>,
+    std::sync::mpsc::Receiver<std::io::Result<()>>,
+)> {
+    let batch_max_spans = cfg.hot_export.batch_max_spans;
+    let export_flush_dur = cfg.hot_export.flush_interval.as_duration();
+    let red_flush_dur = cfg.red_metrics.flush_interval.as_duration();
+    let (ready_tx, ready_rx) = std::sync::mpsc::sync_channel(1);
+    let handle = std::thread::Builder::new()
+        .name(format!("hallow-shard-{shard_idx}"))
+        .spawn(move || {
+            if let Some(cid) = pin_core {
+                let _ = core_affinity::set_for_current(cid);
+            }
+            let rt = match tokio::runtime::Builder::new_current_thread()
+                .enable_time()
+                .build()
+            {
+                Ok(rt) => rt,
+                Err(err) => {
+                    let _ = ready_tx.send(Err(err));
+                    return;
+                }
+            };
+            // Allocate arena & RED table on the pinned OS core for NUMA first-touch locality.
+            let arena = TraceArena::new(&arena_cfg, &sampling_cfg);
+            let red = RedAggregator::new(
+                &red_cfg,
+                sampling_cfg.keep_errors,
+                sampling_cfg.keep_http_5xx,
+                unix_now_ns(),
+            );
+            let _ = ready_tx.send(Ok(()));
+            rt.block_on(run_engine_worker(
+                shard_idx,
+                shard_count,
+                arena,
+                red,
+                batch_max_spans,
+                export_flush_dur,
+                red_flush_dur,
+                ingest_rx,
+                policy_rx,
+                exporter,
+                metrics,
+            ));
+        })?;
+    Ok((handle, ready_rx))
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn run_engine_worker(
+    shard_idx: usize,
+    shard_count: usize,
     mut arena: TraceArena,
     mut red: RedAggregator,
-    cfg: &HallowConfig,
+    batch_max_spans: usize,
+    export_flush_dur: Duration,
+    red_flush_dur: Duration,
     mut ingest_rx: mpsc::Receiver<TraceShardBatch>,
     mut policy_rx: watch::Receiver<LiveEnginePolicy>,
     exporter: HotExporterHandle,
     metrics: Arc<RuntimeMetrics>,
-) -> JoinHandle<()> {
-    let batch_max_spans = cfg.hot_export.batch_max_spans;
-    let export_flush_dur = cfg.hot_export.flush_interval.as_duration();
-    let red_flush_dur = cfg.red_metrics.flush_interval.as_duration();
-    tokio::spawn(async move {
-        let origin = Instant::now();
-        let mut framer = TraceBatchFramer::new(batch_max_spans);
-        let mut prev_arena = ArenaStats::default();
-        let mut prev_red = RedStats::default();
-        let mut batches_since_sync = 0u32;
+) {
+    let origin = Instant::now();
+    let mut framer = TraceBatchFramer::new(batch_max_spans);
+    let mut prev_arena = ArenaStats::default();
+    let mut prev_red = RedStats::default();
+    let mut batches_since_sync = 0u32;
 
-        let mut tick_interval = tokio::time::interval(Duration::from_millis(50));
-        tick_interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+    let mut tick_interval = tokio::time::interval(Duration::from_millis(50));
+    tick_interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
 
-        let mut export_flush = tokio::time::interval(export_flush_dur);
-        export_flush.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+    let mut export_flush = tokio::time::interval(export_flush_dur);
+    export_flush.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
 
-        let mut red_flush = tokio::time::interval(red_flush_dur);
-        red_flush.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+    let mut red_flush = tokio::time::interval(red_flush_dur);
+    red_flush.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
 
-        loop {
-            tokio::select! {
-                Ok(()) = policy_rx.changed() => {
-                    let pol = policy_rx.borrow_and_update().clone();
-                    let sharded_sampling = shard_sampling_cfg(&pol.sampling, shard_count);
-                    arena.update_policy(&pol.arena, &sharded_sampling);
-                    red.update_policy(
-                        pol.red_enabled,
-                        sharded_sampling.keep_errors,
-                        sharded_sampling.keep_http_5xx,
-                    );
-                }
-                maybe_batch = ingest_rx.recv() => {
-                    let Some(batch) = maybe_batch else {
-                        break; // All ingress senders dropped -> graceful drain!
+    loop {
+        tokio::select! {
+            Ok(()) = policy_rx.changed() => {
+                let pol = policy_rx.borrow_and_update().clone();
+                let sharded_sampling = shard_sampling_cfg(&pol.sampling, shard_count);
+                arena.update_policy(&pol.arena, &sharded_sampling);
+                red.update_policy(
+                    pol.red_enabled,
+                    sharded_sampling.keep_errors,
+                    sharded_sampling.keep_http_5xx,
+                );
+            }
+            maybe_batch = ingest_rx.recv() => {
+                let Some(batch) = maybe_batch else {
+                    break; // All ingress senders dropped -> graceful drain!
+                };
+                let now_ns = monotonic_ns(origin);
+                process_trace_shard_batch(
+                    &batch,
+                    now_ns,
+                    &mut arena,
+                    &mut red,
+                    &mut framer,
+                    &exporter,
+                    &metrics,
+                );
+                batches_since_sync += 1;
+                // Amortize tokio::select! and clock reads across up to 32 queued batches per wakeup.
+                for _ in 0..31 {
+                    let Ok(next) = ingest_rx.try_recv() else {
+                        break;
                     };
-                    let now_ns = monotonic_ns(origin);
                     process_trace_shard_batch(
-                        &batch,
+                        &next,
                         now_ns,
                         &mut arena,
                         &mut red,
@@ -1519,53 +1701,53 @@ fn spawn_engine_worker(
                         &metrics,
                     );
                     batches_since_sync += 1;
-                    if batches_since_sync >= 64 {
-                        batches_since_sync = 0;
-                        sync_shard_metrics(shard_idx, &metrics, &arena, &red, &mut prev_arena, &mut prev_red);
-                    }
                 }
-                _ = tick_interval.tick() => {
-                    let now_ns = monotonic_ns(origin);
-                    arena.tick(now_ns, &mut |kept| emit_kept_span(&mut framer, &exporter, &kept));
+                if batches_since_sync >= 64 {
                     batches_since_sync = 0;
                     sync_shard_metrics(shard_idx, &metrics, &arena, &red, &mut prev_arena, &mut prev_red);
                 }
-                _ = export_flush.tick() => {
-                    if let Some((payload, count)) = framer.take_batch() {
-                        let _ = exporter.try_enqueue(ExportJob {
-                            kind: ExportKind::Traces,
-                            payload,
-                            item_count: count,
-                        });
-                    }
-                    sync_shard_metrics(shard_idx, &metrics, &arena, &red, &mut prev_arena, &mut prev_red);
+            }
+            _ = tick_interval.tick() => {
+                let now_ns = monotonic_ns(origin);
+                arena.tick(now_ns, &mut |kept| emit_kept_span(&mut framer, &exporter, &kept));
+                batches_since_sync = 0;
+                sync_shard_metrics(shard_idx, &metrics, &arena, &red, &mut prev_arena, &mut prev_red);
+            }
+            _ = export_flush.tick() => {
+                if let Some((payload, count)) = framer.take_batch() {
+                    let _ = exporter.try_enqueue(ExportJob {
+                        kind: ExportKind::Traces,
+                        payload,
+                        item_count: count,
+                    });
                 }
-                _ = red_flush.tick() => {
-                    if let Some(payload) = red.flush_otlp(unix_now_ns()) {
-                        let _ = exporter.try_enqueue(ExportJob {
-                            kind: ExportKind::Metrics,
-                            payload: Bytes::from(payload),
-                            item_count: 1,
-                        });
-                    }
-                    sync_shard_metrics(shard_idx, &metrics, &arena, &red, &mut prev_arena, &mut prev_red);
+                sync_shard_metrics(shard_idx, &metrics, &arena, &red, &mut prev_arena, &mut prev_red);
+            }
+            _ = red_flush.tick() => {
+                if let Some(payload) = red.flush_otlp(unix_now_ns()) {
+                    let _ = exporter.try_enqueue(ExportJob {
+                        kind: ExportKind::Metrics,
+                        payload: Bytes::from(payload),
+                        item_count: 1,
+                    });
                 }
+                sync_shard_metrics(shard_idx, &metrics, &arena, &red, &mut prev_arena, &mut prev_red);
             }
         }
+    }
 
-        // Graceful shutdown drain: flush all remaining buffered traces & RED metrics!
-        drain_trace_shard(
-            shard_idx,
-            monotonic_ns(origin),
-            &mut arena,
-            &mut red,
-            &mut framer,
-            &exporter,
-            &metrics,
-            &mut prev_arena,
-            &mut prev_red,
-        );
-    })
+    // Graceful shutdown drain: flush all remaining buffered traces & RED metrics!
+    drain_trace_shard(
+        shard_idx,
+        monotonic_ns(origin),
+        &mut arena,
+        &mut red,
+        &mut framer,
+        &exporter,
+        &metrics,
+        &mut prev_arena,
+        &mut prev_red,
+    );
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1747,6 +1929,21 @@ fn spawn_log_worker(
                         &exporter,
                         &metrics,
                     );
+                    batches_since_sync += 1;
+                    for _ in 0..31 {
+                        let Ok(next) = log_rx.try_recv() else {
+                            break;
+                        };
+                        process_log_shard_batch(
+                            &next,
+                            now_ns,
+                            &mut folder,
+                            &mut framer,
+                            &exporter,
+                            &metrics,
+                        );
+                        batches_since_sync += 1;
+                    }
                     // Flush immediate first-occurrence alerts without waiting on a timer (< 1ms alert latency)!
                     if let Some((payload, count)) = framer.take_batch() {
                         let _ = exporter.try_enqueue(ExportJob {
@@ -1755,7 +1952,6 @@ fn spawn_log_worker(
                             item_count: count,
                         });
                     }
-                    batches_since_sync += 1;
                     if batches_since_sync >= 64 {
                         batches_since_sync = 0;
                         metrics.sync_log_shard(shard_idx, &mut prev_logs, &folder.stats());
@@ -1789,27 +1985,45 @@ fn spawn_log_worker(
         }
 
         // Graceful shutdown drain: flush all pending folded summaries!
-        folder.drain_all(&mut |ev| {
-            framer.push(&ev);
-            if framer.should_flush()
-                && let Some((payload, count)) = framer.take_batch()
-            {
-                let _ = exporter.try_enqueue(ExportJob {
-                    kind: ExportKind::Logs,
-                    payload,
-                    item_count: count,
-                });
-            }
-        });
-        if let Some((payload, count)) = framer.take_batch() {
+        drain_log_shard(
+            shard_idx,
+            &mut folder,
+            &mut framer,
+            &exporter,
+            &metrics,
+            &mut prev_logs,
+        );
+    })
+}
+
+fn drain_log_shard(
+    shard_idx: usize,
+    folder: &mut DrainLogFolder,
+    framer: &mut LogBatchFramer,
+    exporter: &HotExporterHandle,
+    metrics: &RuntimeMetrics,
+    prev_logs: &mut LogFolderStats,
+) {
+    folder.drain_all(&mut |ev| {
+        framer.push(&ev);
+        if framer.should_flush()
+            && let Some((payload, count)) = framer.take_batch()
+        {
             let _ = exporter.try_enqueue(ExportJob {
                 kind: ExportKind::Logs,
                 payload,
                 item_count: count,
             });
         }
-        metrics.sync_log_shard(shard_idx, &mut prev_logs, &folder.stats());
-    })
+    });
+    if let Some((payload, count)) = framer.take_batch() {
+        let _ = exporter.try_enqueue(ExportJob {
+            kind: ExportKind::Logs,
+            payload,
+            item_count: count,
+        });
+    }
+    metrics.sync_log_shard(shard_idx, prev_logs, &folder.stats());
 }
 
 async fn serve_auto_graceful<I, S, B>(
@@ -2726,5 +2940,25 @@ mod tests {
         drop(first);
 
         assert!(router.try_send(Bytes::from(vec![4u8; 600])));
+    }
+
+    #[tokio::test]
+    async fn bind_multi_listeners_supports_reuse_port_fallback_and_conflict() {
+        let (addr, multi) =
+            bind_multi_listeners(SocketAddr::from(([127, 0, 0, 1], 0)), 4, true).unwrap();
+        #[cfg(unix)]
+        assert_eq!(multi.len(), 4);
+        for l in &multi {
+            assert_eq!(l.local_addr().unwrap(), addr);
+        }
+        drop(multi);
+
+        let (single_addr, single) =
+            bind_multi_listeners(SocketAddr::from(([127, 0, 0, 1], 0)), 4, false).unwrap();
+        assert_eq!(single.len(), 1);
+        assert_eq!(single[0].local_addr().unwrap(), single_addr);
+        // Non-reuseport socket must block reuseport bind on the same port (EADDRINUSE).
+        let conflict = bind_multi_listeners(single_addr, 2, true);
+        assert!(conflict.is_err());
     }
 }

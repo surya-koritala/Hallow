@@ -290,6 +290,10 @@ pub struct IngressConfig {
     pub max_ingest_queue_bytes: ByteSize,
     /// Number of shared-nothing per-core engine shards (`0` = auto-detect available CPU cores).
     pub engine_shards: usize,
+    /// Enable kernel `SO_REUSEPORT` multi-accept listeners across shards on gRPC & HTTP ports.
+    pub reuse_port: bool,
+    /// Pin each dedicated OS trace-shard thread to a physical CPU core for L1/L2 cache locality.
+    pub pin_shard_cores: bool,
     /// Graceful HTTP/2 `GOAWAY` & HTTP/1.1 keep-alive connection drain timeout on `SIGTERM`.
     pub shutdown_grace_period: HumanDuration,
     /// Optional Bearer token required on `POST /-/reload` (empty = unauthenticated).
@@ -310,6 +314,8 @@ impl Default for IngressConfig {
             ingest_queue_capacity: 4096,
             max_ingest_queue_bytes: ByteSize::bytes(32 * MIB),
             engine_shards: 0,
+            reuse_port: true,
+            pin_shard_cores: true,
             shutdown_grace_period: HumanDuration::from_duration(Duration::from_secs(5)),
             admin_auth_token: String::new(),
             admin_auth_token_env: String::new(),
@@ -790,6 +796,8 @@ impl HallowConfig {
             || self.ingress.ingest_queue_capacity != next.ingress.ingest_queue_capacity
             || self.ingress.max_ingest_queue_bytes != next.ingress.max_ingest_queue_bytes
             || self.ingress.engine_shards != next.ingress.engine_shards
+            || self.ingress.reuse_port != next.ingress.reuse_port
+            || self.ingress.pin_shard_cores != next.ingress.pin_shard_cores
             || self.ingress.shutdown_grace_period != next.ingress.shutdown_grace_period
             || self.ingress.admin_auth_token != next.ingress.admin_auth_token
             || self.ingress.admin_auth_token_env != next.ingress.admin_auth_token_env
@@ -1807,6 +1815,14 @@ batch_max_records = 256
         assert_eq!(shard_bad.ingress.resolved_engine_shards(512 * MIB), 4);
         assert_eq!(shard_bad.ingress.resolved_engine_shards(8 * MIB), 2);
         assert!(base.ingress.resolved_engine_shards(512 * MIB) >= 1);
+
+        let mut reuse_bad = base.clone();
+        reuse_bad.ingress.reuse_port = false;
+        assert!(base.check_reload_compatibility(&reuse_bad).is_err());
+
+        let mut pin_bad = base.clone();
+        pin_bad.ingress.pin_shard_cores = false;
+        assert!(base.check_reload_compatibility(&pin_bad).is_err());
 
         let mut invalid_shards = base;
         invalid_shards.ingress.engine_shards = 65;

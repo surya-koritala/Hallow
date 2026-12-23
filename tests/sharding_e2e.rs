@@ -341,3 +341,55 @@ async fn single_shard_fast_path_works_end_to_end() {
         assert!(snap.received_trace_ids.contains(err_id));
     }
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 6)]
+async fn reuse_port_and_non_pinned_fallback_handle_concurrent_connections_cleanly() {
+    let sink = GroundTruthSink::start(SocketAddr::from(([127, 0, 0, 1], 0)))
+        .await
+        .unwrap();
+    let mut cfg = base_sharded_cfg(sink.addr, 4);
+    cfg.ingress.reuse_port = false;
+    cfg.ingress.pin_shard_cores = false;
+    let srv = server::start(cfg).await.unwrap();
+
+    let params = BenchParams {
+        total_traces: 400,
+        spans_per_trace: 4,
+        spans_per_batch: 64,
+        error_rate: 0.05,
+        slow_rate: 0.02,
+        seed: 91,
+        span_padding_bytes: 16,
+        ..Default::default()
+    };
+    let prepared = build_deterministic_batches(&params);
+    let http_addr = srv.http_addr;
+    let mut join_set = tokio::task::JoinSet::new();
+    for (batch, _) in prepared.batches.clone() {
+        join_set.spawn(async move {
+            let client: Client<HttpConnector, Full<Bytes>> =
+                Client::builder(TokioExecutor::new()).build(HttpConnector::new());
+            let req = Request::builder()
+                .method(Method::POST)
+                .uri(format!("http://{http_addr}/v1/traces"))
+                .header(CONTENT_TYPE, "application/x-protobuf")
+                .body(Full::new(batch))
+                .unwrap();
+            assert_eq!(client.request(req).await.unwrap().status(), StatusCode::OK);
+        });
+    }
+    while let Some(res) = join_set.join_next().await {
+        res.unwrap();
+    }
+
+    let metrics = std::sync::Arc::clone(&srv.metrics);
+    srv.shutdown().await;
+    tokio::time::sleep(Duration::from_millis(80)).await;
+
+    assert_eq!(metrics.spans_ingested.load(Ordering::Relaxed), 1_600);
+    let snap = sink.snapshot();
+    sink.shutdown().await;
+    for err_id in &prepared.error_ids {
+        assert!(snap.received_trace_ids.contains(err_id));
+    }
+}

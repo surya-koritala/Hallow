@@ -15,6 +15,10 @@ ingest_queue_capacity = 2048
 max_ingest_queue_bytes = "16MiB"
 # Shared-nothing per-core engine shards (`0` = auto-detect available CPU cores)
 engine_shards = 0
+# Kernel SO_REUSEPORT multi-accept listeners across shards on :4317 gRPC & :4318 HTTP
+reuse_port = true
+# Pin each dedicated OS trace-shard thread to a physical CPU core for L1/L2 cache locality
+pin_shard_cores = true
 shutdown_grace_period = "5s"
 # Optional Bearer token protecting POST /-/reload (prefer env var in Kubernetes)
 # admin_auth_token_env = "HALLOW_ADMIN_TOKEN"
