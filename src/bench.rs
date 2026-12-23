@@ -9,9 +9,11 @@ use crate::wire::{
     STATUS_ERROR, STATUS_OK, append_len_field, encode_varint, scan_export_logs_request,
     scan_export_metrics_request, scan_export_trace_request,
 };
-use bytes::Bytes;
+use bytes::{BufMut, Bytes, BytesMut};
 use clap::Parser;
-use http::header::{CONTENT_TYPE, HeaderValue};
+use flate2::Compression;
+use flate2::write::GzEncoder;
+use http::header::{CONTENT_ENCODING, CONTENT_TYPE, HeaderValue};
 use http::{HeaderMap, Method, Request, Response, StatusCode};
 use http_body_util::{BodyExt, Full};
 use hyper::body::{Body, Frame, Incoming};
@@ -36,6 +38,59 @@ use tokio::task::JoinHandle;
 
 const WIRE_VARINT: u8 = 0;
 const WIRE_I64: u8 = 1;
+
+/// Wire payload compression mode for `hallow-benchgen`.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum BenchCompression {
+    #[default]
+    None,
+    Gzip,
+    Zstd,
+}
+
+impl BenchCompression {
+    fn header_value(self) -> Option<&'static str> {
+        match self {
+            Self::None => None,
+            Self::Gzip => Some("gzip"),
+            Self::Zstd => Some("zstd"),
+        }
+    }
+
+    fn encode_payload(self, raw: &Bytes) -> Bytes {
+        match self {
+            Self::None => raw.clone(),
+            Self::Gzip => {
+                let mut enc =
+                    GzEncoder::new(Vec::with_capacity(raw.len() / 2), Compression::fast());
+                let _ = enc.write_all(raw);
+                Bytes::from(enc.finish().unwrap_or_default())
+            }
+            Self::Zstd => {
+                Bytes::from(zstd::stream::encode_all(raw.as_ref(), 1).unwrap_or_default())
+            }
+        }
+    }
+
+    fn encode_wire(self, protocol: ExportProtocol, raw: &Bytes) -> (Bytes, &'static str) {
+        let encoded = self.encode_payload(raw);
+        match protocol {
+            ExportProtocol::Http => (encoded, "application/x-protobuf"),
+            ExportProtocol::Grpc => {
+                if self == Self::None {
+                    (encode_grpc_frame(&encoded), "application/grpc")
+                } else {
+                    let mut buf = BytesMut::with_capacity(5 + encoded.len());
+                    buf.put_u8(1);
+                    #[allow(clippy::cast_possible_truncation)]
+                    buf.put_u32(encoded.len() as u32);
+                    buf.put_slice(&encoded);
+                    (buf.freeze(), "application/grpc")
+                }
+            }
+        }
+    }
+}
 
 /// Configuration for a deterministic OTLP load + outage-burst benchmark run.
 #[derive(Debug, Clone)]
@@ -542,6 +597,14 @@ pub fn build_deterministic_batches(params: &BenchParams) -> PreparedBatches {
 
 /// Drive pre-built OTLP batches at `params.target_url` with `params.concurrency` workers.
 pub async fn run_load(params: &BenchParams) -> GroundTruthGenerated {
+    run_load_compressed(params, BenchCompression::None).await
+}
+
+/// Drive pre-built (optionally pre-compressed) OTLP trace batches at `params.target_url`.
+pub async fn run_load_compressed(
+    params: &BenchParams,
+    compression: BenchCompression,
+) -> GroundTruthGenerated {
     let PreparedBatches {
         batches,
         error_ids,
@@ -550,8 +613,16 @@ pub async fn run_load(params: &BenchParams) -> GroundTruthGenerated {
     let total_batches = batches.len() as u64;
     let total_spans: u64 = batches.iter().map(|(_, c)| *c).sum();
 
-    let queue = Arc::new(Mutex::new(batches.into_iter()));
     let protocol = params.protocol;
+    let pre_encoded: Vec<Bytes> = batches
+        .into_iter()
+        .map(|(wire, _)| compression.encode_wire(protocol, &wire).0)
+        .collect();
+    let content_type = match protocol {
+        ExportProtocol::Http => "application/x-protobuf",
+        ExportProtocol::Grpc => "application/grpc",
+    };
+    let queue = Arc::new(Mutex::new(pre_encoded.into_iter()));
     let base = params.target_url.trim_end_matches('/');
     let uri = match protocol {
         ExportProtocol::Http => {
@@ -591,16 +662,20 @@ pub async fn run_load(params: &BenchParams) -> GroundTruthGenerated {
                     let Ok(mut guard) = q.lock() else { break };
                     guard.next()
                 };
-                let Some((wire_bytes, _span_cnt)) = next_batch else {
+                let Some(body) = next_batch else {
                     break;
                 };
 
-                let (body, ct) = match protocol {
-                    ExportProtocol::Http => (wire_bytes, "application/x-protobuf"),
-                    ExportProtocol::Grpc => (encode_grpc_frame(&wire_bytes), "application/grpc"),
-                };
-                match send_bench_batch(&client, &uri, protocol, ct, &body, &mut local_bp_retries)
-                    .await
+                match send_bench_batch(
+                    &client,
+                    &uri,
+                    protocol,
+                    content_type,
+                    compression,
+                    &body,
+                    &mut local_bp_retries,
+                )
+                .await
                 {
                     Some(us) => local_lat_us.push(us),
                     None => local_failed += 1,
@@ -642,6 +717,7 @@ async fn send_bench_batch(
     uri: &str,
     protocol: ExportProtocol,
     content_type: &'static str,
+    compression: BenchCompression,
     body: &Bytes,
     bp_retries: &mut u64,
 ) -> Option<u64> {
@@ -651,6 +727,12 @@ async fn send_bench_batch(
             .method(Method::POST)
             .uri(uri)
             .header(CONTENT_TYPE, content_type);
+        if let Some(enc) = compression.header_value() {
+            match protocol {
+                ExportProtocol::Http => rb = rb.header(CONTENT_ENCODING, enc),
+                ExportProtocol::Grpc => rb = rb.header("grpc-encoding", enc),
+            }
+        }
         if protocol == ExportProtocol::Grpc {
             rb = rb.header("te", "trailers");
         }
@@ -969,10 +1051,26 @@ pub fn build_metrics_bomb_batches(params: &MetricsBombParams) -> (Vec<Bytes>, u6
 
 /// Drive a pre-built OTLP metrics cardinality-bomb workload at `params.target_url`.
 pub async fn run_metrics_bomb(params: &MetricsBombParams) -> MetricsBombGenerated {
+    run_metrics_bomb_compressed(params, BenchCompression::None).await
+}
+
+/// Drive a pre-built (optionally pre-compressed) OTLP metrics cardinality-bomb workload.
+pub async fn run_metrics_bomb_compressed(
+    params: &MetricsBombParams,
+    compression: BenchCompression,
+) -> MetricsBombGenerated {
     let (batches, bomb_sent, healthy_sent) = build_metrics_bomb_batches(params);
     let total_batches = batches.len() as u64;
-    let queue = Arc::new(Mutex::new(batches.into_iter()));
     let protocol = params.protocol;
+    let pre_encoded: Vec<Bytes> = batches
+        .iter()
+        .map(|wire| compression.encode_wire(protocol, wire).0)
+        .collect();
+    let content_type = match protocol {
+        ExportProtocol::Http => "application/x-protobuf",
+        ExportProtocol::Grpc => "application/grpc",
+    };
+    let queue = Arc::new(Mutex::new(pre_encoded.into_iter()));
     let base = params.target_url.trim_end_matches('/');
     let uri = match protocol {
         ExportProtocol::Http => {
@@ -1012,15 +1110,19 @@ pub async fn run_metrics_bomb(params: &MetricsBombParams) -> MetricsBombGenerate
                     let Ok(mut guard) = q.lock() else { break };
                     guard.next()
                 };
-                let Some(wire_bytes) = next_batch else {
+                let Some(body) = next_batch else {
                     break;
                 };
-                let (body, ct) = match protocol {
-                    ExportProtocol::Http => (wire_bytes, "application/x-protobuf"),
-                    ExportProtocol::Grpc => (encode_grpc_frame(&wire_bytes), "application/grpc"),
-                };
-                match send_bench_batch(&client, &uri, protocol, ct, &body, &mut local_bp_retries)
-                    .await
+                match send_bench_batch(
+                    &client,
+                    &uri,
+                    protocol,
+                    content_type,
+                    compression,
+                    &body,
+                    &mut local_bp_retries,
+                )
+                .await
                 {
                     Some(us) => local_lat_us.push(us),
                     None => local_failed += 1,
@@ -1256,6 +1358,7 @@ async fn spray_batches(
     targets: &[String],
     path_suffix: &'static str,
     protocol: ExportProtocol,
+    compression: BenchCompression,
     batches: Vec<Bytes>,
     concurrency: usize,
 ) -> (Vec<u64>, u64, u64) {
@@ -1263,7 +1366,15 @@ async fn spray_batches(
         .iter()
         .map(|t| format!("{}{}", t.trim_end_matches('/'), path_suffix))
         .collect();
-    let indexed: Vec<(usize, Bytes)> = batches.into_iter().enumerate().collect();
+    let content_type = match protocol {
+        ExportProtocol::Http => "application/x-protobuf",
+        ExportProtocol::Grpc => "application/grpc",
+    };
+    let indexed: Vec<(usize, Bytes)> = batches
+        .into_iter()
+        .enumerate()
+        .map(|(idx, wire)| (idx, compression.encode_wire(protocol, &wire).0))
+        .collect();
     let queue = Arc::new(Mutex::new(indexed.into_iter()));
     let workers = concurrency.max(1);
     let mut handles = Vec::with_capacity(workers);
@@ -1287,13 +1398,19 @@ async fn spray_batches(
                     let Ok(mut g) = q.lock() else { break };
                     g.next()
                 };
-                let Some((idx, wire)) = next else { break };
+                let Some((idx, body)) = next else { break };
                 let uri = &uris[idx % uris.len()];
-                let (body, ct) = match protocol {
-                    ExportProtocol::Http => (wire, "application/x-protobuf"),
-                    ExportProtocol::Grpc => (encode_grpc_frame(&wire), "application/grpc"),
-                };
-                match send_bench_batch(&client, uri, protocol, ct, &body, &mut bp).await {
+                match send_bench_batch(
+                    &client,
+                    uri,
+                    protocol,
+                    content_type,
+                    compression,
+                    &body,
+                    &mut bp,
+                )
+                .await
+                {
                     Some(us) => lats.push(us),
                     None => fails += 1,
                 }
@@ -1318,6 +1435,16 @@ async fn spray_batches(
 /// Drive Traces + Metrics Bomb + Log Storm simultaneously round-robin across `params.targets`.
 pub async fn run_tri_signal(
     params: &TriSignalParams,
+    sink: Option<&GroundTruthSink>,
+    drain_wait_ms: u64,
+) -> TriSignalReport {
+    run_tri_signal_compressed(params, BenchCompression::None, sink, drain_wait_ms).await
+}
+
+/// Drive Traces + Metrics Bomb + Log Storm simultaneously with optional wire compression.
+pub async fn run_tri_signal_compressed(
+    params: &TriSignalParams,
+    compression: BenchCompression,
     sink: Option<&GroundTruthSink>,
     drain_wait_ms: u64,
 ) -> TriSignalReport {
@@ -1351,6 +1478,7 @@ pub async fn run_tri_signal(
             &params.targets,
             trace_suffix,
             params.protocol,
+            compression,
             trace_batches,
             params.concurrency_per_signal
         ),
@@ -1358,6 +1486,7 @@ pub async fn run_tri_signal(
             &params.targets,
             metric_suffix,
             params.protocol,
+            compression,
             metric_batches,
             params.concurrency_per_signal
         ),
@@ -1365,6 +1494,7 @@ pub async fn run_tri_signal(
             &params.targets,
             log_suffix,
             params.protocol,
+            compression,
             log_batches,
             params.concurrency_per_signal
         ),
@@ -1524,6 +1654,9 @@ struct BenchCli {
     /// Wire protocol: http or grpc.
     #[arg(long, default_value = "http")]
     protocol: String,
+    /// Wire payload compression: none, gzip, or zstd.
+    #[arg(long, default_value = "none")]
+    compression: String,
     /// Optional bind address for built-in ground-truth sink (e.g. 127.0.0.1:4319).
     #[arg(long)]
     sink_bind: Option<SocketAddr>,
@@ -1605,6 +1738,10 @@ where
         }
     };
 
+    let Some(compression) = parse_compression(&cli.compression, stderr) else {
+        return ExitCode::from(2);
+    };
+
     let Ok(rt) = tokio::runtime::Builder::new_multi_thread()
         .enable_all()
         .build()
@@ -1629,7 +1766,7 @@ where
             };
             rt.block_on(async {
                 let sink = start_optional_sink(cli.sink_bind, stderr).await?;
-                let generated = run_load(&params).await;
+                let generated = run_load_compressed(&params, compression).await;
                 let snap = finish_optional_sink(sink, cli.drain_wait_ms).await;
                 Some(build_report(&params, generated, &snap).to_json())
             })
@@ -1646,7 +1783,7 @@ where
             };
             rt.block_on(async {
                 let sink = start_optional_sink(cli.sink_bind, stderr).await?;
-                let generated = run_metrics_bomb(&params).await;
+                let generated = run_metrics_bomb_compressed(&params, compression).await;
                 let snap = finish_optional_sink(sink, cli.drain_wait_ms).await;
                 Some(build_metrics_bomb_report(&params, generated, &snap).to_json())
             })
@@ -1655,7 +1792,13 @@ where
             let params = tri_signal_params_from_cli(&cli, protocol);
             rt.block_on(async {
                 let sink = start_optional_sink(cli.sink_bind, stderr).await?;
-                let report = run_tri_signal(&params, sink.as_ref(), cli.drain_wait_ms).await;
+                let report = run_tri_signal_compressed(
+                    &params,
+                    compression,
+                    sink.as_ref(),
+                    cli.drain_wait_ms,
+                )
+                .await;
                 if let Some(s) = sink {
                     s.shutdown().await;
                 }
@@ -1676,6 +1819,21 @@ where
     };
     let _ = writeln!(stdout, "{json}");
     ExitCode::SUCCESS
+}
+
+fn parse_compression<E: Write>(raw: &str, stderr: &mut E) -> Option<BenchCompression> {
+    match raw {
+        "none" | "identity" => Some(BenchCompression::None),
+        "gzip" => Some(BenchCompression::Gzip),
+        "zstd" => Some(BenchCompression::Zstd),
+        other => {
+            let _ = writeln!(
+                stderr,
+                "invalid compression '{other}' (expected none, gzip, or zstd)"
+            );
+            None
+        }
+    }
 }
 
 fn tri_signal_params_from_cli(cli: &BenchCli, protocol: ExportProtocol) -> TriSignalParams {
@@ -1987,6 +2145,37 @@ mod tests {
             ExitCode::from(2)
         );
         assert!(String::from_utf8(err).unwrap().contains("invalid protocol"));
+
+        let mut out = Vec::new();
+        let mut err = Vec::new();
+        assert_eq!(
+            run_cli(
+                [
+                    OsString::from("hallow-benchgen"),
+                    OsString::from("--compression"),
+                    OsString::from("lz4")
+                ],
+                &mut out,
+                &mut err
+            ),
+            ExitCode::from(2)
+        );
+        assert!(
+            String::from_utf8(err)
+                .unwrap()
+                .contains("invalid compression")
+        );
+
+        let raw = Bytes::from_static(b"hello-otlp-compression-payload");
+        assert_eq!(BenchCompression::None.header_value(), None);
+        assert_eq!(BenchCompression::Gzip.header_value(), Some("gzip"));
+        assert_eq!(BenchCompression::Zstd.header_value(), Some("zstd"));
+        let (gz_http, ct) = BenchCompression::Gzip.encode_wire(ExportProtocol::Http, &raw);
+        assert_eq!(ct, "application/x-protobuf");
+        assert!(gz_http.starts_with(&[0x1f, 0x8b]));
+        let (zs_grpc, gct) = BenchCompression::Zstd.encode_wire(ExportProtocol::Grpc, &raw);
+        assert_eq!(gct, "application/grpc");
+        assert_eq!(zs_grpc[0], 1);
 
         let mut out = Vec::new();
         let mut err = Vec::new();

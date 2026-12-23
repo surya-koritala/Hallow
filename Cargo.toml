@@ -21,7 +21,7 @@ arrow-schema = { version = "60", default-features = false }
 bytes = "1"
 clap = { version = "4", features = ["derive"] }
 core_affinity = "0.8"
-flate2 = "1"
+flate2 = { version = "1", default-features = false, features = ["zlib-rs", "runtime_detection"] }
 http = "1"
 http-body-util = "0.1"
 hyper = { version = "1", features = ["client", "http1", "http2", "server"] }

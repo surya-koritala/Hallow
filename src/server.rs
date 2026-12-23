@@ -44,6 +44,7 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use tokio::net::TcpListener;
 use tokio::sync::{OwnedSemaphorePermit, Semaphore, mpsc, watch};
 use tokio::task::JoinHandle;
+use zstd::stream::raw::{Decoder as RawZstdDecoder, InBuffer, Operation as _, OutBuffer};
 
 const OTLP_GRPC_TRACE_PATH: &str = "/opentelemetry.proto.collector.trace.v1.TraceService/Export";
 const OTLP_GRPC_METRICS_PATH: &str =
@@ -2778,6 +2779,10 @@ enum DecodeError {
     CorruptCompressedData,
 }
 
+thread_local! {
+    static ZSTD_DECODER: RefCell<Option<RawZstdDecoder<'static>>> = const { RefCell::new(None) };
+}
+
 fn decode_content(
     raw: Bytes,
     encoding: &str,
@@ -2790,30 +2795,99 @@ fn decode_content(
             }
             Ok(raw)
         }
-        "gzip" => {
-            let decoder = GzDecoder::new(raw.as_ref());
-            read_bounded_reader(decoder, max_decompressed)
-        }
-        "zstd" => {
-            let decoder = zstd::stream::read::Decoder::new(raw.as_ref())
-                .map_err(|_| DecodeError::CorruptCompressedData)?;
-            read_bounded_reader(decoder, max_decompressed)
-        }
+        "gzip" => decode_gzip_bounded(raw.as_ref(), max_decompressed),
+        "zstd" => decode_zstd_bounded(raw.as_ref(), max_decompressed),
         _ => Err(DecodeError::UnsupportedEncoding),
     }
 }
 
-fn read_bounded_reader<R: Read>(reader: R, max_bytes: usize) -> Result<Bytes, DecodeError> {
-    let limit = (max_bytes as u64).saturating_add(1);
-    let mut out = Vec::new();
-    let mut limited = reader.take(limit);
+fn decode_gzip_bounded(raw: &[u8], max_decompressed: usize) -> Result<Bytes, DecodeError> {
+    // Pre-size from the RFC 1952 ISIZE trailer, clamped against forged untrusted headers.
+    let cap_ceiling = max_decompressed.min(raw.len().saturating_mul(32).max(65_536));
+    let hint = if raw.len() >= 18 {
+        let n = raw.len();
+        let isize_val =
+            u32::from_le_bytes([raw[n - 4], raw[n - 3], raw[n - 2], raw[n - 1]]) as usize;
+        isize_val.clamp(raw.len().min(cap_ceiling), cap_ceiling)
+    } else {
+        raw.len().min(cap_ceiling)
+    };
+    let limit = (max_decompressed as u64).saturating_add(1);
+    let mut out = Vec::with_capacity(hint);
+    let mut limited = GzDecoder::new(raw).take(limit);
     limited
         .read_to_end(&mut out)
         .map_err(|_| DecodeError::CorruptCompressedData)?;
-    if out.len() > max_bytes {
+    if out.len() > max_decompressed {
         return Err(DecodeError::BombExceeded);
     }
     Ok(Bytes::from(out))
+}
+
+fn decode_zstd_bounded(raw: &[u8], max_decompressed: usize) -> Result<Bytes, DecodeError> {
+    if raw.is_empty() {
+        return Ok(Bytes::new());
+    }
+    let known_bound = zstd::bulk::Decompressor::upper_bound(raw);
+    if let Some(exact) = known_bound
+        && exact > max_decompressed
+    {
+        return Err(DecodeError::BombExceeded);
+    }
+    let cap_ceiling = max_decompressed.min(raw.len().saturating_mul(32).max(65_536));
+    let initial_cap = known_bound.map_or_else(
+        || {
+            raw.len()
+                .saturating_mul(4)
+                .min(cap_ceiling)
+                .max(4096.min(cap_ceiling))
+        },
+        |b| b.min(cap_ceiling),
+    );
+    let hard_limit = max_decompressed.saturating_add(1);
+
+    ZSTD_DECODER.with(|cell| {
+        let mut guard = cell.borrow_mut();
+        let dec = if let Some(existing) = guard.as_mut() {
+            existing
+                .reinit()
+                .map_err(|_| DecodeError::CorruptCompressedData)?;
+            existing
+        } else {
+            let fresh = RawZstdDecoder::new().map_err(|_| DecodeError::CorruptCompressedData)?;
+            guard.insert(fresh)
+        };
+
+        let mut out = Vec::with_capacity(initial_cap);
+        let mut in_buf = InBuffer::around(raw);
+        let mut remaining = 1usize;
+
+        while in_buf.pos() < raw.len() || remaining > 0 {
+            if out.len() == out.capacity() {
+                if out.len() >= hard_limit {
+                    return Err(DecodeError::BombExceeded);
+                }
+                let grow = out.capacity().max(4096).min(hard_limit - out.len());
+                out.reserve_exact(grow);
+            }
+            let prev_in = in_buf.pos();
+            let prev_out = out.len();
+            let mut out_buf = OutBuffer::around_pos(&mut out, prev_out);
+            remaining = dec
+                .run(&mut in_buf, &mut out_buf)
+                .map_err(|_| DecodeError::CorruptCompressedData)?;
+            if out.len() > max_decompressed {
+                return Err(DecodeError::BombExceeded);
+            }
+            if in_buf.pos() == prev_in && out.len() == prev_out {
+                if remaining == 0 && in_buf.pos() == raw.len() {
+                    break;
+                }
+                return Err(DecodeError::CorruptCompressedData);
+            }
+        }
+        Ok(Bytes::from(out))
+    })
 }
 
 #[inline]
@@ -2870,7 +2944,11 @@ mod tests {
             Err(DecodeError::CorruptCompressedData)
         );
 
-        // Zstd valid & bomb limit
+        // Zstd valid, empty, exact-boundary, multi-frame, unknown-size streaming, bomb & truncated
+        assert_eq!(
+            decode_content(Bytes::new(), "zstd", 8192).unwrap().as_ref(),
+            b""
+        );
         let zstd_bytes = Bytes::from(zstd::stream::encode_all(payload.as_slice(), 1).unwrap());
         assert_eq!(
             decode_content(zstd_bytes.clone(), "zstd", 8192)
@@ -2879,8 +2957,48 @@ mod tests {
             payload.as_slice()
         );
         assert_eq!(
-            decode_content(zstd_bytes, "zstd", 512),
+            decode_content(zstd_bytes.clone(), "zstd", payload.len())
+                .unwrap()
+                .as_ref(),
+            payload.as_slice()
+        );
+        assert_eq!(
+            decode_content(zstd_bytes.clone(), "zstd", 512),
             Err(DecodeError::BombExceeded)
+        );
+        // Streaming zstd frame without content-size header (unknown_bound -> tests streaming bomb cap)
+        let mut streamed_enc = zstd::stream::write::Encoder::new(Vec::new(), 1).unwrap();
+        streamed_enc.write_all(&payload).unwrap();
+        let streamed_zstd = Bytes::from(streamed_enc.finish().unwrap());
+        assert_eq!(
+            decode_content(streamed_zstd.clone(), "zstd", 8192)
+                .unwrap()
+                .as_ref(),
+            payload.as_slice()
+        );
+        assert_eq!(
+            decode_content(streamed_zstd.clone(), "zstd", 512),
+            Err(DecodeError::BombExceeded)
+        );
+        // Concatenated multi-frame zstd
+        let mut multi = Vec::from(streamed_zstd.as_ref());
+        multi.extend_from_slice(&streamed_zstd);
+        assert_eq!(
+            decode_content(Bytes::from(multi), "zstd", 16_384)
+                .unwrap()
+                .len(),
+            payload.len() * 2
+        );
+        // Truncated zstd frame must fail cleanly without poisoning thread-local DCtx
+        let truncated = zstd_bytes.slice(..zstd_bytes.len() / 2);
+        assert_eq!(
+            decode_content(truncated, "zstd", 8192),
+            Err(DecodeError::CorruptCompressedData)
+        );
+        // Subsequent valid decode after error must succeed via reinit()
+        assert_eq!(
+            decode_content(zstd_bytes, "zstd", 8192).unwrap().as_ref(),
+            payload.as_slice()
         );
         assert_eq!(
             decode_content(Bytes::from_static(b"not-zstd"), "zstd", 8192),

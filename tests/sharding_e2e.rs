@@ -11,7 +11,8 @@
 
 use bytes::Bytes;
 use hallow::bench::{
-    BenchParams, GroundTruthSink, build_deterministic_batches, build_log_storm_batches,
+    BenchCompression, BenchParams, GroundTruthSink, build_deterministic_batches,
+    build_log_storm_batches, run_load_compressed,
 };
 use hallow::config::{
     ArenaConfig, ByteSize, ExportProtocol, HallowConfig, HotExportConfig, HumanDuration,
@@ -392,4 +393,44 @@ async fn reuse_port_and_non_pinned_fallback_handle_concurrent_connections_cleanl
     for err_id in &prepared.error_ids {
         assert!(snap.received_trace_ids.contains(err_id));
     }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn compressed_gzip_and_zstd_otlp_ingest_end_to_end() {
+    let sink = GroundTruthSink::start(SocketAddr::from(([127, 0, 0, 1], 0)))
+        .await
+        .unwrap();
+    let srv = server::start(base_sharded_cfg(sink.addr, 2)).await.unwrap();
+
+    for compression in [BenchCompression::Gzip, BenchCompression::Zstd] {
+        let params = BenchParams {
+            target_url: format!("http://{}", srv.http_addr),
+            total_traces: 200,
+            spans_per_trace: 4,
+            spans_per_batch: 64,
+            concurrency: 4,
+            error_rate: 0.05,
+            slow_rate: 0.02,
+            seed: if compression == BenchCompression::Gzip {
+                101
+            } else {
+                202
+            },
+            span_padding_bytes: 64,
+            ..Default::default()
+        };
+        let generated = run_load_compressed(&params, compression).await;
+        assert_eq!(generated.failed_requests, 0);
+        assert_eq!(generated.total_spans_sent, 800);
+    }
+
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    let metrics = std::sync::Arc::clone(&srv.metrics);
+    srv.shutdown().await;
+    tokio::time::sleep(Duration::from_millis(80)).await;
+
+    assert_eq!(metrics.spans_ingested.load(Ordering::Relaxed), 1_600);
+    let snap = sink.snapshot();
+    sink.shutdown().await;
+    assert!(snap.received_spans > 0);
 }
