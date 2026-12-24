@@ -9,8 +9,28 @@ permissions:
   contents: write
 
 jobs:
+  check:
+    name: Quality & Coverage Gate
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Verify release tag matches Cargo.toml version
+        run: |
+          TAG_VER="${GITHUB_REF_NAME#v}"
+          CARGO_VER="$(awk -F'"' '/^version =/{print $2; exit}' Cargo.toml)"
+          echo "Tag version: ${TAG_VER} | Cargo.toml version: ${CARGO_VER}"
+          test "${TAG_VER}" = "${CARGO_VER}"
+      - uses: dtolnay/rust-toolchain@1.97.1
+        with:
+          components: rustfmt, clippy, llvm-tools-preview
+      - uses: taiki-e/install-action@cargo-llvm-cov
+      - name: Run full check & coverage gate
+        run: ./scripts/check.sh
+
   build:
+    needs: check
     strategy:
+      fail-fast: true
       matrix:
         include:
           - target: x86_64-unknown-linux-gnu
@@ -40,7 +60,7 @@ jobs:
           path: dist/${{ matrix.artifact }}.tar.gz*
 
   publish:
-    needs: build
+    needs: [check, build]
     runs-on: ubuntu-latest
     steps:
       - uses: actions/download-artifact@v4

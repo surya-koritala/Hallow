@@ -1955,7 +1955,14 @@ mod tests {
         )
         .unwrap();
 
-        tokio::time::sleep(Duration::from_millis(120)).await;
+        wait_until(
+            || {
+                metrics.kafka_records.load(Ordering::Relaxed) >= 3
+                    && commits.load(Ordering::Relaxed) >= 1
+            },
+            Duration::from_secs(3),
+        )
+        .await;
         let _ = tx.send(true);
         handle.join().await;
         broker_task.abort();
@@ -2085,7 +2092,14 @@ mod tests {
         )
         .unwrap();
 
-        tokio::time::sleep(Duration::from_millis(150)).await;
+        wait_until(
+            || {
+                metrics.s3_sqs_events.load(Ordering::Relaxed) >= 4
+                    && deletes.load(Ordering::Relaxed) >= 1
+            },
+            Duration::from_secs(3),
+        )
+        .await;
         let _ = tx.send(true);
         handle.join().await;
         sqs_srv.abort();
@@ -2171,7 +2185,11 @@ mod tests {
         )
         .unwrap();
 
-        tokio::time::sleep(Duration::from_millis(120)).await;
+        wait_until(
+            || metrics.file_lines.load(Ordering::Relaxed) >= 2,
+            Duration::from_secs(3),
+        )
+        .await;
         assert_eq!(metrics.file_lines.load(Ordering::Relaxed), 2);
 
         // Append + verify live follow
@@ -2182,7 +2200,11 @@ mod tests {
                 .unwrap();
             writeln!(f, "2026-12-23 INFO line3").unwrap();
         }
-        tokio::time::sleep(Duration::from_millis(100)).await;
+        wait_until(
+            || metrics.file_lines.load(Ordering::Relaxed) >= 3,
+            Duration::from_secs(3),
+        )
+        .await;
         assert_eq!(metrics.file_lines.load(Ordering::Relaxed), 3);
 
         // Shut down & restart with SAME checkpoint -> must NOT re-emit the 3 previous events!
@@ -2203,7 +2225,11 @@ mod tests {
 
         // Simulate copytruncate rotation (shrink file below checkpoint offset) -> resets to 0!
         std::fs::write(&log_file, "rotated-line\n").unwrap();
-        tokio::time::sleep(Duration::from_millis(120)).await;
+        wait_until(
+            || metrics.file_lines.load(Ordering::Relaxed) >= 4,
+            Duration::from_secs(3),
+        )
+        .await;
         let _ = tx2.send(true);
         handle2.join().await;
         let _ = std::fs::remove_dir_all(&dir);
@@ -2212,6 +2238,13 @@ mod tests {
         assert!(glob_matches("app-*.log", "app-01.log"));
         assert!(glob_matches("a?c", "abc"));
         assert!(!glob_matches("*.txt", "app.log"));
+    }
+
+    async fn wait_until<F: Fn() -> bool>(cond: F, timeout: Duration) {
+        let deadline = tokio::time::Instant::now() + timeout;
+        while !cond() && tokio::time::Instant::now() < deadline {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
     }
 
     struct RejectSink;
