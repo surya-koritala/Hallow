@@ -564,8 +564,13 @@ pub fn spawn_statsd_source(
                     }
                 }
             }
-            for c in conns {
-                let _ = tokio::time::timeout(Duration::from_millis(200), c).await;
+            for mut c in conns {
+                if tokio::time::timeout(Duration::from_millis(200), &mut c)
+                    .await
+                    .is_err()
+                {
+                    c.abort();
+                }
             }
         }));
     }

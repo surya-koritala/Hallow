@@ -161,3 +161,70 @@ self_id = "hallow-0"
 #   { type = "normalize_schema", schema = "ocsf" },
 #   { type = "serialize_json" }
 # ]
+
+# --- Enterprise Telemetry Sources (v0.8.0+) ---
+# Every non-OTLP source normalizes directly into Hallow's OTLP pipelines, PII FF1
+# firewall, CSV/GeoIP2/IOC lookups, Drain folding, Cardinality Firewall, and S3 Parquet archival.
+
+[sources.syslog]
+enabled = false
+udp_addr = "0.0.0.0:5140"
+tcp_addr = "0.0.0.0:6514"
+max_line_bytes = 65536
+default_service = "syslog"
+
+[sources.http]
+enabled = false
+addr = "0.0.0.0:8088"
+# Serves Splunk HEC (/services/collector/*), Datadog (/api/v2/logs, /api/v2/series),
+# Elasticsearch (_bulk), Grafana Loki (/loki/api/v1/push), Prometheus Remote Write (/api/v1/write),
+# and Webhooks (/webhook, /ingest/{service}).
+splunk_hec_token_env = "HALLOW_SPLUNK_HEC_TOKEN"
+datadog_api_key_env = "HALLOW_DATADOG_API_KEY"
+bearer_token_env = "HALLOW_HTTP_SOURCE_TOKEN"
+
+[sources.statsd]
+enabled = false
+udp_addr = "0.0.0.0:8125"
+tcp_addr = ""
+
+[sources.fluent]
+enabled = false
+addr = "0.0.0.0:24224"
+
+[sources.splunk_s2s]
+enabled = false
+addr = "0.0.0.0:9997"
+
+[sources.netflow]
+enabled = false
+udp_addr = "0.0.0.0:2055"
+
+[sources.kafka]
+enabled = false
+brokers = ["kafka-01:9092"]
+topics = ["security-logs"]
+consumer_group = "hallow-prod"
+start_offset = "latest"
+sasl_username = ""
+sasl_password_env = "HALLOW_KAFKA_PASSWORD"
+
+[sources.s3_sqs]
+enabled = false
+sqs_queue_url = ""
+region = "us-east-1"
+
+[sources.files]
+enabled = false
+paths = ["/var/log/app/*.log"]
+checkpoint_path = "/var/lib/hallow/file-tail-ckpt.json"
+multiline = true
+
+# [[sources.collectors]]
+# name = "okta-prod"
+# enabled = true
+# preset = "okta_system_log" # okta_system_log | crowdstrike_falcon | github_audit | m365_entra | palo_alto | salesforce | generic_rest
+# url = "https://example.okta.com/api/v1/logs"
+# interval_ms = 60000
+# token_env = "HALLOW_OKTA_TOKEN"
+# checkpoint_path = "/var/lib/hallow/collectors-ckpt.json"

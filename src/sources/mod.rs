@@ -58,6 +58,142 @@ pub struct SourcesConfig {
     pub collectors: Vec<RestCollectorConfig>,
 }
 
+/// Bound network addresses for every enabled push/network source listener.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct SourceAddresses {
+    pub syslog_udp: Option<SocketAddr>,
+    pub syslog_tcp: Option<SocketAddr>,
+    pub http_intake: Option<SocketAddr>,
+    pub statsd_udp: Option<SocketAddr>,
+    pub statsd_tcp: Option<SocketAddr>,
+    pub fluent_tcp: Option<SocketAddr>,
+    pub splunk_s2s_tcp: Option<SocketAddr>,
+    pub netflow_udp: Option<SocketAddr>,
+}
+
+/// Bundle of all live spawned source listener/puller handles owned by `RunningServer`.
+#[derive(Debug)]
+pub struct SpawnedSources {
+    pub addrs: SourceAddresses,
+    syslog: SyslogSourceHandle,
+    http: HttpIntakeHandle,
+    statsd: StatsdSourceHandle,
+    fluent: FluentSourceHandle,
+    splunk_s2s: SplunkS2sSourceHandle,
+    netflow: NetflowSourceHandle,
+    kafka: KafkaSourceHandle,
+    s3_sqs: S3SqsSourceHandle,
+    files: FileTailHandle,
+    collectors: CollectorsHandle,
+}
+
+impl SpawnedSources {
+    /// Spawn all enabled telemetry sources configured under `[sources]`.
+    ///
+    /// # Errors
+    /// Returns `std::io::Error` if any enabled source fails address validation, bind, or TLS setup.
+    pub fn spawn(
+        cfg: &SourcesConfig,
+        sink: &std::sync::Arc<dyn SourceSink>,
+        metrics: &std::sync::Arc<SourceMetrics>,
+        shutdown_rx: &tokio::sync::watch::Receiver<bool>,
+    ) -> std::io::Result<Self> {
+        let syslog = spawn_syslog_source(
+            &cfg.syslog,
+            std::sync::Arc::clone(sink),
+            std::sync::Arc::clone(metrics),
+            shutdown_rx.clone(),
+        )?;
+        let http = spawn_http_intake_source(
+            &cfg.http,
+            std::sync::Arc::clone(sink),
+            std::sync::Arc::clone(metrics),
+            shutdown_rx.clone(),
+        )?;
+        let statsd = spawn_statsd_source(
+            &cfg.statsd,
+            std::sync::Arc::clone(sink),
+            std::sync::Arc::clone(metrics),
+            shutdown_rx.clone(),
+        )?;
+        let fluent = spawn_fluent_source(
+            &cfg.fluent,
+            std::sync::Arc::clone(sink),
+            std::sync::Arc::clone(metrics),
+            shutdown_rx.clone(),
+        )?;
+        let splunk_s2s = spawn_splunk_s2s_source(
+            &cfg.splunk_s2s,
+            std::sync::Arc::clone(sink),
+            std::sync::Arc::clone(metrics),
+            shutdown_rx.clone(),
+        )?;
+        let netflow = spawn_netflow_source(
+            &cfg.netflow,
+            std::sync::Arc::clone(sink),
+            std::sync::Arc::clone(metrics),
+            shutdown_rx.clone(),
+        )?;
+        let kafka = spawn_kafka_source(
+            &cfg.kafka,
+            std::sync::Arc::clone(sink),
+            std::sync::Arc::clone(metrics),
+            shutdown_rx.clone(),
+        )?;
+        let s3_sqs = spawn_s3_sqs_source(
+            &cfg.s3_sqs,
+            std::sync::Arc::clone(sink),
+            std::sync::Arc::clone(metrics),
+            shutdown_rx.clone(),
+        )?;
+        let files = spawn_file_tail_source(
+            &cfg.files,
+            std::sync::Arc::clone(sink),
+            std::sync::Arc::clone(metrics),
+            shutdown_rx.clone(),
+        )?;
+        let collectors = spawn_rest_collectors(&cfg.collectors, sink, metrics, shutdown_rx)?;
+
+        let addrs = SourceAddresses {
+            syslog_udp: syslog.udp_addr,
+            syslog_tcp: syslog.tcp_addr,
+            http_intake: http.addr,
+            statsd_udp: statsd.udp_addr,
+            statsd_tcp: statsd.tcp_addr,
+            fluent_tcp: fluent.addr,
+            splunk_s2s_tcp: splunk_s2s.addr,
+            netflow_udp: netflow.udp_addr,
+        };
+        Ok(Self {
+            addrs,
+            syslog,
+            http,
+            statsd,
+            fluent,
+            splunk_s2s,
+            netflow,
+            kafka,
+            s3_sqs,
+            files,
+            collectors,
+        })
+    }
+
+    /// Gracefully wait for every spawned source task to drain and stop after shutdown is signaled.
+    pub async fn join(self) {
+        self.syslog.join().await;
+        self.http.join().await;
+        self.statsd.join().await;
+        self.fluent.join().await;
+        self.splunk_s2s.join().await;
+        self.netflow.join().await;
+        self.kafka.join().await;
+        self.s3_sqs.join().await;
+        self.files.join().await;
+        self.collectors.join().await;
+    }
+}
+
 /// Sink abstraction connecting any source listener/puller to Hallow's live ingestion routers.
 pub trait SourceSink: Send + Sync + 'static {
     /// Enqueue a pre-encoded OTLP `ExportLogsServiceRequest` wire batch (`false` on backpressure).

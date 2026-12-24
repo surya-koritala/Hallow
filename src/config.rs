@@ -252,6 +252,7 @@ pub struct HallowConfig {
     pub pii: crate::pii::PiiConfig,
     pub lookups: crate::lookup::LookupsConfig,
     pub pipelines: crate::pipeline::PipelinesConfig,
+    pub sources: crate::sources::SourcesConfig,
 }
 
 /// Inbound server TLS / mutual TLS (mTLS) configuration (`[ingress.tls]`).
@@ -867,6 +868,7 @@ impl HallowConfig {
         self.validate_logs(&mut errors);
         self.validate_cluster(&mut errors);
         self.validate_transforms(&mut errors);
+        self.validate_sources(&mut errors);
 
         if errors.is_empty() {
             Ok(())
@@ -1353,6 +1355,28 @@ impl HallowConfig {
         for i in &self.lookups.ioc {
             if i.name.trim().is_empty() || i.path.trim().is_empty() {
                 errors.push("lookups.ioc entries require non-empty name and path".to_owned());
+            }
+        }
+    }
+
+    fn validate_sources(&self, errors: &mut Vec<String>) {
+        let s = &self.sources;
+        if s.kafka.enabled && (s.kafka.brokers.is_empty() || s.kafka.topics.is_empty()) {
+            errors.push(
+                "sources.kafka requires non-empty brokers and topics when enabled".to_owned(),
+            );
+        }
+        if s.s3_sqs.enabled && s.s3_sqs.sqs_queue_url.trim().is_empty() {
+            errors.push("sources.s3_sqs.sqs_queue_url must be non-empty when enabled".to_owned());
+        }
+        if s.files.enabled && s.files.paths.is_empty() {
+            errors.push("sources.files.paths must be non-empty when enabled".to_owned());
+        }
+        for c in &s.collectors {
+            if c.enabled && (c.name.trim().is_empty() || c.url.trim().is_empty()) {
+                errors.push(
+                    "enabled sources.collectors entries require non-empty name and url".to_owned(),
+                );
             }
         }
     }

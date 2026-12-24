@@ -152,6 +152,7 @@ pub fn spawn_http_intake_source(
                     let _ = stream.set_nodelay(true);
                     let acceptor = tls.load();
                     let st = state.clone();
+                    let mut conn_shutdown = shutdown_rx.clone();
                     conns.retain(|h| !h.is_finished());
                     conns.push(tokio::spawn(async move {
                         let svc = service_fn(move |req| {
@@ -160,21 +161,40 @@ pub fn spawn_http_intake_source(
                         });
                         if let Some(acc) = acceptor {
                             if let Ok(tls_s) = acc.accept(stream).await {
-                                let _ = AutoServerBuilder::new(TokioExecutor::new())
-                                    .serve_connection(TokioIo::new(tls_s), svc)
-                                    .await;
+                                let builder = AutoServerBuilder::new(TokioExecutor::new());
+                                let conn = builder.serve_connection(TokioIo::new(tls_s), svc);
+                                tokio::pin!(conn);
+                                tokio::select! {
+                                    _ = conn.as_mut() => {}
+                                    _ = conn_shutdown.changed() => {
+                                        conn.as_mut().graceful_shutdown();
+                                        let _ = tokio::time::timeout(Duration::from_millis(250), conn).await;
+                                    }
+                                }
                             }
                         } else {
-                            let _ = AutoServerBuilder::new(TokioExecutor::new())
-                                .serve_connection(TokioIo::new(stream), svc)
-                                .await;
+                            let builder = AutoServerBuilder::new(TokioExecutor::new());
+                            let conn = builder.serve_connection(TokioIo::new(stream), svc);
+                            tokio::pin!(conn);
+                            tokio::select! {
+                                _ = conn.as_mut() => {}
+                                _ = conn_shutdown.changed() => {
+                                    conn.as_mut().graceful_shutdown();
+                                    let _ = tokio::time::timeout(Duration::from_millis(250), conn).await;
+                                }
+                            }
                         }
                     }));
                 }
             }
         }
-        for c in conns {
-            let _ = tokio::time::timeout(Duration::from_millis(250), c).await;
+        for mut c in conns {
+            if tokio::time::timeout(Duration::from_millis(300), &mut c)
+                .await
+                .is_err()
+            {
+                c.abort();
+            }
         }
     });
 

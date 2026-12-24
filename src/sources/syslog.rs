@@ -495,8 +495,13 @@ fn spawn_tcp_loop(
                 }
             }
         }
-        for c in conns {
-            let _ = tokio::time::timeout(Duration::from_millis(250), c).await;
+        for mut c in conns {
+            if tokio::time::timeout(Duration::from_millis(250), &mut c)
+                .await
+                .is_err()
+            {
+                c.abort();
+            }
         }
     })
 }

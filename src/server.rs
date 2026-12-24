@@ -18,6 +18,7 @@ use crate::obslog::{self, RateLimitedLog};
 use crate::pii::{PiiCache, PiiFirewall};
 use crate::pipeline::{PipelineEngine, PipelineVmState};
 use crate::red::{RedAggregator, RedStats};
+use crate::sources::{SourceAddresses, SourceMetrics, SourceSink, SpawnedSources};
 use crate::tape::{EventKind, EventTape, FieldValue};
 use crate::tls::ReloadableServerTls;
 use crate::wire::{
@@ -970,20 +971,79 @@ impl ConfigReloader {
     }
 }
 
+#[derive(Debug)]
+struct ServerSourceSink {
+    log_ingest_tx: LogIngestRouter,
+    exporter: HotExporterHandle,
+    cardinality: Arc<CardinalityFirewall>,
+    metrics: Arc<RuntimeMetrics>,
+}
+
+impl SourceSink for ServerSourceSink {
+    fn send_logs(&self, otlp_payload: Bytes) -> bool {
+        if self.log_ingest_tx.try_send(otlp_payload) {
+            self.metrics
+                .requests_accepted
+                .fetch_add(1, Ordering::Relaxed);
+            true
+        } else {
+            self.metrics
+                .requests_rejected_backpressure
+                .fetch_add(1, Ordering::Relaxed);
+            false
+        }
+    }
+
+    fn send_metrics(&self, otlp_payload: Bytes) -> bool {
+        let now_secs = unix_now_ns() / 1_000_000_000;
+        let forwarded = match self
+            .cardinality
+            .process_otlp_metrics(&otlp_payload, now_secs)
+        {
+            Ok(Cow::Borrowed(_)) => otlp_payload,
+            Ok(Cow::Owned(rewritten)) => Bytes::from(rewritten),
+            Err(_) => {
+                self.metrics
+                    .requests_rejected_invalid
+                    .fetch_add(1, Ordering::Relaxed);
+                return false;
+            }
+        };
+        if self.exporter.try_enqueue(ExportJob {
+            kind: ExportKind::Metrics,
+            payload: forwarded,
+            item_count: 1,
+        }) {
+            self.metrics
+                .requests_accepted
+                .fetch_add(1, Ordering::Relaxed);
+            true
+        } else {
+            self.metrics
+                .requests_rejected_backpressure
+                .fetch_add(1, Ordering::Relaxed);
+            false
+        }
+    }
+}
+
 /// Handle to a live running Hallow instance (supports clean programmatic shutdown).
 #[derive(Debug)]
 pub struct RunningServer {
     pub grpc_addr: SocketAddr,
     pub http_addr: SocketAddr,
     pub admin_addr: SocketAddr,
+    pub source_addrs: SourceAddresses,
     pub metrics: Arc<RuntimeMetrics>,
     pub exporter_metrics: Arc<ExporterMetrics>,
     pub cold_metrics: Arc<ColdTapMetrics>,
     pub cardinality: Arc<CardinalityFirewall>,
     pub cluster_metrics: Arc<ClusterMetrics>,
+    pub source_metrics: Arc<SourceMetrics>,
     reloader: Option<Arc<ConfigReloader>>,
     shutdown_tx: Option<watch::Sender<bool>>,
     tasks: Vec<JoinHandle<()>>,
+    sources: Option<SpawnedSources>,
     peer_mesh: Option<Arc<PeerMesh>>,
     peer_mesh_tasks: Option<PeerMeshTasks>,
     engine_threads: Vec<std::thread::JoinHandle<()>>,
@@ -1024,6 +1084,9 @@ impl RunningServer {
         }
         for task in self.tasks.drain(..) {
             let _ = task.await;
+        }
+        if let Some(sources) = self.sources.take() {
+            sources.join().await;
         }
         // Release exporter & peer_mesh handles held by ConfigReloader so worker tasks drain cleanly.
         self.reloader = None;
@@ -1464,6 +1527,7 @@ pub async fn start(cfg: HallowConfig) -> std::io::Result<RunningServer> {
 ///
 /// # Errors
 /// Returns an `std::io::Error` if any TCP listener fails to bind or TLS certs fail to load.
+#[allow(clippy::too_many_lines)]
 pub async fn start_with_config_path(
     cfg: HallowConfig,
     config_path: Option<PathBuf>,
@@ -1524,6 +1588,16 @@ pub async fn start_with_config_path(
         metrics: Arc::clone(&metrics),
     });
 
+    let source_metrics = Arc::new(SourceMetrics::default());
+    let source_sink: Arc<dyn SourceSink> = Arc::new(ServerSourceSink {
+        log_ingest_tx: log_ingest_tx.clone(),
+        exporter: exporter_handle.clone(),
+        cardinality: Arc::clone(&cardinality),
+        metrics: Arc::clone(&metrics),
+    });
+    let sources = SpawnedSources::spawn(&cfg.sources, &source_sink, &source_metrics, &shutdown_rx)?;
+    let source_addrs = sources.addrs.clone();
+
     let ingress_ctx = build_ingress_context(
         &cfg,
         ingest_tx,
@@ -1544,6 +1618,7 @@ pub async fn start_with_config_path(
             cold_metrics: Arc::clone(&cold_metrics),
             cardinality: Arc::clone(&cardinality),
             cluster_metrics: Arc::clone(&cluster_metrics),
+            source_metrics: Arc::clone(&source_metrics),
             transform_rx,
             reloader: Arc::clone(&reloader),
             admin_token: cfg.ingress.resolve_admin_token().map(Arc::<str>::from),
@@ -1559,14 +1634,17 @@ pub async fn start_with_config_path(
         grpc_addr,
         http_addr,
         admin_addr,
+        source_addrs,
         metrics,
         exporter_metrics,
         cold_metrics,
         cardinality,
         cluster_metrics,
+        source_metrics,
         reloader: Some(reloader),
         shutdown_tx: Some(shutdown_tx),
         tasks,
+        sources: Some(sources),
         peer_mesh: Some(peer_mesh),
         peer_mesh_tasks,
         engine_threads,
@@ -2937,6 +3015,7 @@ struct AdminState {
     cold_metrics: Arc<ColdTapMetrics>,
     cardinality: Arc<CardinalityFirewall>,
     cluster_metrics: Arc<ClusterMetrics>,
+    source_metrics: Arc<SourceMetrics>,
     transform_rx: watch::Receiver<Arc<LiveTransformSnapshot>>,
     reloader: Arc<ConfigReloader>,
     admin_token: Option<Arc<str>>,
@@ -3065,6 +3144,7 @@ async fn handle_admin(req: Request<Incoming>, state: &AdminState) -> Response<Fu
             snap.pii.metrics().render_prometheus(&mut body);
             snap.lookups.metrics().render_prometheus(&mut body);
             snap.pipelines.metrics().render_prometheus(&mut body);
+            state.source_metrics.render_prometheus(&mut body);
             let mut resp = Response::new(Full::new(Bytes::from(body)));
             *resp.status_mut() = StatusCode::OK;
             resp.headers_mut().insert(
