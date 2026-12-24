@@ -6,6 +6,7 @@
 //! firewall, CSV/`GeoIP2`/IOC lookups, Drain log folding, HLL cardinality firewall,
 //! multi-destination routing, and lossless S3 Parquet cold archival.
 
+pub mod collectors;
 pub mod http_intake;
 pub mod streaming;
 pub mod syslog;
@@ -23,6 +24,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
 use tokio::net::{TcpListener, UdpSocket};
 
+pub use collectors::{CollectorsHandle, RestCollectorConfig, spawn_rest_collectors};
 pub use http_intake::{HttpIntakeConfig, HttpIntakeHandle, spawn_http_intake_source};
 pub use streaming::{
     FileTailConfig, FileTailHandle, KafkaSourceConfig, KafkaSourceHandle, S3SqsSourceConfig,
@@ -53,6 +55,7 @@ pub struct SourcesConfig {
     pub kafka: KafkaSourceConfig,
     pub s3_sqs: S3SqsSourceConfig,
     pub files: FileTailConfig,
+    pub collectors: Vec<RestCollectorConfig>,
 }
 
 /// Sink abstraction connecting any source listener/puller to Hallow's live ingestion routers.
