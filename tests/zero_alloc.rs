@@ -243,4 +243,38 @@ fn hot_path_wire_scan_performs_zero_heap_allocations() {
         "EventTape steady-state JSON/Syslog/CEF parsing allocated {} time(s)!",
         after_tape - before_tape
     );
+
+    // Also prove single-pass PII firewall clean fast-path AND FF1 format-preserving encryption perform 0 allocs!
+    let pii_fw = hallow::pii::PiiFirewall::compile(&hallow::pii::PiiConfig {
+        enabled: true,
+        default_action: hallow::pii::PiiAction::Ff1Encrypt,
+        ff1_key_hex: "2B7E151628AED2A6ABF7158809CF4F3C".to_owned(),
+        ..Default::default()
+    })
+    .unwrap();
+    let mut pii_cache = pii_fw.new_cache();
+    let clean_msg = b"POST /v1/checkout status=200 duration_ms=14 region=us-east-1";
+    let pan_msg = b"card=4111-1111-1111-1111 status=authorized";
+    // One warmup pass populates the lazy DFA state cache (steady-state production behavior).
+    let _ = pii_fw.redact_slice_cached(clean_msg, &mut pii_cache);
+    let _ = pii_fw.redact_slice_cached(pan_msg, &mut pii_cache);
+
+    let before_pii = ALLOC_COUNT.load(Ordering::SeqCst);
+    for _ in 0..8 {
+        assert!(matches!(
+            pii_fw.redact_slice_cached(clean_msg, &mut pii_cache),
+            hallow::pii::RedactOutcome::Clean(_)
+        ));
+        assert!(matches!(
+            pii_fw.redact_slice_cached(pan_msg, &mut pii_cache),
+            hallow::pii::RedactOutcome::Redacted { matches: 1 }
+        ));
+    }
+    let after_pii = ALLOC_COUNT.load(Ordering::SeqCst);
+    assert_eq!(
+        after_pii - before_pii,
+        0,
+        "PiiFirewall clean pass-through + NIST FF1 redaction allocated {} time(s)!",
+        after_pii - before_pii
+    );
 }

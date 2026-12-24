@@ -12,6 +12,7 @@ pub mod exporter;
 pub mod framer;
 pub mod logs;
 pub mod obslog;
+pub mod pii;
 pub mod red;
 pub mod server;
 pub mod tape;
