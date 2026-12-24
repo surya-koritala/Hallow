@@ -8,7 +8,10 @@
 //! `Kafka/Redpanda`, `Syslog`, `Snowflake/BigQuery/Sentinel/LogScale/SecOps/Slack/PagerDuty`).
 
 pub mod http_sinks;
+pub mod router;
 pub mod wire_sinks;
+
+pub use router::{DestinationRouter, DlqReplaySummary};
 
 use crate::config::ClientTlsConfig;
 use crate::wire::{encode_varint, scan_export_logs_request};
@@ -150,6 +153,9 @@ pub struct DestinationConfig {
     pub failover_to: String,
     /// Optional Dead-Letter Queue URI (`file:///path/to/dlq` or `s3://bucket/prefix`).
     pub dlq_uri: String,
+    /// Optional cloud region / custom S3 endpoint for `s3://` or `gs://`/`az://` DLQ.
+    pub dlq_region: String,
+    pub dlq_endpoint: String,
     /// Per-destination WAL mode: `off`, `backpressure`, or `always`.
     pub wal_mode: String,
     pub wal_dir: String,
@@ -189,6 +195,8 @@ impl Default for DestinationConfig {
             weight: 1,
             failover_to: String::new(),
             dlq_uri: String::new(),
+            dlq_region: String::new(),
+            dlq_endpoint: String::new(),
             wal_mode: "off".to_owned(),
             wal_dir: String::new(),
             tls: ClientTlsConfig::default(),
