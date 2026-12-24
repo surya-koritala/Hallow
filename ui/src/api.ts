@@ -1,0 +1,271 @@
+export interface WhoAmI {
+  subject: string;
+  role: 'viewer' | 'operator' | 'editor' | 'admin';
+  auth_method: string;
+  groups: string[];
+  mode: 'leader' | 'standalone';
+}
+
+export interface OverviewStats {
+  mode: 'leader' | 'standalone';
+  version: string;
+  workers_total: number;
+  workers_healthy: number;
+  workers_stale: number;
+  groups_total: number;
+  active_alerts: number;
+  logs_ingested: number;
+  spans_ingested: number;
+  logs_folded: number;
+  traces_dropped: number;
+  pii_redactions: number;
+  dest_events_sent: number;
+  dest_failures: number;
+  dest_dlq_written: number;
+  hot_reduction_pct: number;
+}
+
+export interface CapturedEvent {
+  seq: number;
+  timestamp_ns: number;
+  signal: string;
+  service: string;
+  severity: number;
+  body: string;
+  raw_bytes: number;
+  attributes: Record<string, string>;
+}
+
+export interface CaptureSnapshot {
+  active: boolean;
+  subscribers: number;
+  total_captured: number;
+  events: CapturedEvent[];
+}
+
+export interface PreviewInputEvent {
+  service: string;
+  severity: number;
+  body: string;
+  fields?: Record<string, string>;
+}
+
+export interface PreviewEventDiff {
+  index: number;
+  dropped: boolean;
+  matched_any_route: boolean;
+  outputs: string[];
+  before_bytes: number;
+  after_bytes: number;
+  before_service: string;
+  after_service: string;
+  before_severity: number;
+  after_severity: number;
+  before_body: string;
+  after_body: string;
+  before_fields: Record<string, string>;
+  after_fields: Record<string, string>;
+  pii_redactions: number;
+  tape_load_ns: number;
+  pipeline_ns: number;
+  pii_ns: number;
+  total_ns: number;
+}
+
+export interface PreviewReport {
+  events_in: number;
+  events_out: number;
+  events_dropped: number;
+  drop_pct: number;
+  bytes_in: number;
+  bytes_out: number;
+  bytes_saved_pct: number;
+  pii_redactions_total: number;
+  avg_tape_load_ns: number;
+  avg_pipeline_ns: number;
+  avg_pii_ns: number;
+  avg_total_ns: number;
+  estimated_single_core_eps: number;
+  cost_per_gb_usd: number;
+  daily_gb: number;
+  estimated_annual_savings_usd: number;
+  diffs: PreviewEventDiff[];
+}
+
+export interface DestinationRow {
+  worker_id: string;
+  admin_url: string;
+  name: string;
+  kind: string;
+  events_sent: number;
+  batches_sent: number;
+  bytes_sent: number;
+  failures: number;
+  dlq_written: number;
+  dlq_replayed: number;
+  failovers: number;
+}
+
+export interface BundleMeta {
+  version: number;
+  sha256: string;
+  signed: boolean;
+  author: string;
+  description: string;
+  created_ns: number;
+  config_toml?: string;
+}
+
+export interface WorkerGroup {
+  name: string;
+  description: string;
+  active_version: number;
+  previous_version: number;
+  canary_version: number;
+  canary_pct: number;
+  worker_count: number;
+  bundles: BundleMeta[];
+}
+
+export interface WorkerRow {
+  worker_id: string;
+  group: string;
+  status: 'healthy' | 'stale';
+  hallow_version: string;
+  admin_url: string;
+  applied_version: number;
+  target_version: number;
+  canary_assigned: boolean;
+  last_seen_age_ms: number;
+  logs_ingested: number;
+  spans_ingested: number;
+  pii_redactions: number;
+  dest_events_sent: number;
+  dest_failures: number;
+  dest_dlq_written: number;
+  cpu_shards: number;
+  last_reload_error: string;
+}
+
+export interface AuditEntry {
+  seq: number;
+  timestamp_ns: number;
+  actor: string;
+  role: string;
+  action: string;
+  resource: string;
+  outcome: string;
+  details: string;
+  prev_hash: string;
+  entry_hash: string;
+}
+
+export interface AuditVerifyReport {
+  valid: boolean;
+  entries_checked: number;
+  head_hash: string;
+  broken_at_seq: number | null;
+  error: string | null;
+}
+
+export interface AuditQueryResponse {
+  valid: boolean;
+  entries_checked: number;
+  head_hash: string;
+  entries: AuditEntry[];
+}
+
+export interface AlertEvent {
+  key: string;
+  severity: string;
+  worker_id: string;
+  group: string;
+  message: string;
+  fired_ns: number;
+}
+
+const TOKEN_STORAGE_KEY = 'hallow_console_token';
+
+export function getAuthToken(): string {
+  try {
+    return sessionStorage.getItem(TOKEN_STORAGE_KEY) ?? '';
+  } catch {
+    return '';
+  }
+}
+
+export function setAuthToken(tok: string): void {
+  try {
+    if (tok.trim()) {
+      sessionStorage.setItem(TOKEN_STORAGE_KEY, tok.trim());
+    } else {
+      sessionStorage.removeItem(TOKEN_STORAGE_KEY);
+    }
+  } catch {
+    // Ignore restricted storage contexts
+  }
+}
+
+export async function apiFetch<T>(
+  path: string,
+  init: RequestInit = {},
+): Promise<T> {
+  const headers = new Headers(init.headers ?? {});
+  const tok = getAuthToken();
+  if (tok && !headers.has('Authorization')) {
+    headers.set('Authorization', `Bearer ${tok}`);
+  }
+  if (init.body && !headers.has('Content-Type')) {
+    headers.set('Content-Type', 'application/json');
+  }
+  const res = await fetch(path, { ...init, headers });
+  const text = await res.text();
+  let parsed: unknown = null;
+  try {
+    parsed = text ? JSON.parse(text) : null;
+  } catch {
+    parsed = { error: text || `HTTP ${res.status}` };
+  }
+  if (!res.ok) {
+    const errObj = parsed as { error?: string } | null;
+    throw new Error(errObj?.error ?? `HTTP ${res.status}`);
+  }
+  return parsed as T;
+}
+
+export function fmtNumber(n: number): string {
+  if (!Number.isFinite(n)) return '0';
+  if (n >= 1_000_000_000) return `${(n / 1_000_000_000).toFixed(2)}B`;
+  if (n >= 1_000_000) return `${(n / 1_000_000).toFixed(2)}M`;
+  if (n >= 1_000) return `${(n / 1_000).toFixed(1)}k`;
+  return n.toLocaleString();
+}
+
+export function fmtBytes(bytes: number): string {
+  if (!Number.isFinite(bytes) || bytes <= 0) return '0 B';
+  const units = ['B', 'KiB', 'MiB', 'GiB', 'TiB'];
+  let idx = 0;
+  let v = bytes;
+  while (v >= 1024 && idx < units.length - 1) {
+    v /= 1024;
+    idx += 1;
+  }
+  return `${v.toFixed(idx === 0 ? 0 : 1)} ${units[idx]}`;
+}
+
+export function fmtUsd(n: number): string {
+  if (!Number.isFinite(n)) return '$0';
+  return new Intl.NumberFormat('en-US', {
+    style: 'currency',
+    currency: 'USD',
+    maximumFractionDigits: 0,
+  }).format(n);
+}
+
+export function severityLabel(sev: number): { label: string; tone: string } {
+  if (sev >= 21) return { label: 'FATAL', tone: 'danger' };
+  if (sev >= 17) return { label: 'ERROR', tone: 'danger' };
+  if (sev >= 13) return { label: 'WARN', tone: 'warn' };
+  if (sev >= 9) return { label: 'INFO', tone: 'info' };
+  return { label: 'DEBUG', tone: 'muted' };
+}

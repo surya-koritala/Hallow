@@ -2,6 +2,7 @@
 /target
 /fuzz/target
 /examples/otel-sdk-demo/target
+ui/node_modules/
 
 # Fuzzing & benchmark caches
 /.cache
