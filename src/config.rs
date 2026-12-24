@@ -253,6 +253,7 @@ pub struct HallowConfig {
     pub lookups: crate::lookup::LookupsConfig,
     pub pipelines: crate::pipeline::PipelinesConfig,
     pub sources: crate::sources::SourcesConfig,
+    pub destinations: crate::destinations::DestinationsConfig,
 }
 
 /// Inbound server TLS / mutual TLS (mTLS) configuration (`[ingress.tls]`).
@@ -501,6 +502,8 @@ impl Default for WalConfig {
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct HotExportConfig {
+    /// Enable legacy single-endpoint hot OTLP export (set `false` when routing exclusively via `[destinations]`).
+    pub enabled: bool,
     pub endpoint: String,
     pub protocol: ExportProtocol,
     pub headers: BTreeMap<String, String>,
@@ -523,6 +526,7 @@ pub struct HotExportConfig {
 impl Default for HotExportConfig {
     fn default() -> Self {
         Self {
+            enabled: true,
             endpoint: "http://127.0.0.1:4319".to_owned(),
             protocol: ExportProtocol::Grpc,
             headers: BTreeMap::new(),
@@ -848,6 +852,9 @@ impl HallowConfig {
         if !cluster_non_tls_eq(&self.cluster, &next.cluster) {
             diffs.push("cluster mesh topology settings require a restart".to_owned());
         }
+        if self.destinations != next.destinations {
+            diffs.push("destinations settings require a restart".to_owned());
+        }
         if diffs.is_empty() { Ok(()) } else { Err(diffs) }
     }
 
@@ -869,6 +876,7 @@ impl HallowConfig {
         self.validate_cluster(&mut errors);
         self.validate_transforms(&mut errors);
         self.validate_sources(&mut errors);
+        self.validate_destinations(&mut errors);
 
         if errors.is_empty() {
             Ok(())
@@ -1053,7 +1061,7 @@ impl HallowConfig {
 
     fn validate_hot_export(&self, errors: &mut Vec<String>) {
         let h = &self.hot_export;
-        if !is_valid_http_endpoint(&h.endpoint) {
+        if h.enabled && !is_valid_http_endpoint(&h.endpoint) {
             errors.push(format!(
                 "hot_export.endpoint ('{}') must be a valid http:// or https:// URL with a host",
                 h.endpoint
@@ -1380,6 +1388,69 @@ impl HallowConfig {
             }
         }
     }
+
+    fn validate_destinations(&self, errors: &mut Vec<String>) {
+        let d = &self.destinations;
+        if !d.enabled {
+            return;
+        }
+        let mut names = std::collections::HashSet::new();
+        for dest in &d.destinations {
+            if !dest.enabled {
+                continue;
+            }
+            let name = dest.name.trim();
+            if name.is_empty() {
+                errors.push("enabled destinations entry requires non-empty name".to_owned());
+                continue;
+            }
+            if !names.insert(name.to_owned()) {
+                errors.push(format!("duplicate destination name '{name}'"));
+            }
+            if dest.endpoint.trim().is_empty() && dest.brokers.is_empty() {
+                errors.push(format!(
+                    "destination '{name}' requires non-empty endpoint or brokers"
+                ));
+            }
+            if !matches!(
+                dest.wal_mode.trim().to_ascii_lowercase().as_str(),
+                "" | "off" | "backpressure" | "always"
+            ) {
+                errors.push(format!(
+                    "destination '{name}' has invalid wal_mode '{}' (expected off, backpressure, or always)",
+                    dest.wal_mode
+                ));
+            }
+        }
+        for r in &d.routes {
+            if !matches!(
+                r.match_signal.trim().to_ascii_lowercase().as_str(),
+                "" | "*" | "logs" | "metrics" | "traces"
+            ) {
+                errors.push(format!(
+                    "destinations.routes['{}'] has invalid match_signal '{}'",
+                    r.name, r.match_signal
+                ));
+            }
+            if !matches!(
+                r.pool_mode.trim().to_ascii_lowercase().as_str(),
+                "" | "fanout" | "weighted" | "failover"
+            ) {
+                errors.push(format!(
+                    "destinations.routes['{}'] has invalid pool_mode '{}'",
+                    r.name, r.pool_mode
+                ));
+            }
+            for t in &r.targets {
+                if !names.contains(t.trim()) {
+                    errors.push(format!(
+                        "destinations.routes['{}'] references unknown destination '{t}'",
+                        r.name
+                    ));
+                }
+            }
+        }
+    }
 }
 
 fn signal_override_non_tls_eq(
@@ -1400,7 +1471,8 @@ fn signal_override_non_tls_eq(
 }
 
 fn hot_export_non_tls_eq(a: &HotExportConfig, b: &HotExportConfig) -> bool {
-    a.endpoint == b.endpoint
+    a.enabled == b.enabled
+        && a.endpoint == b.endpoint
         && a.protocol == b.protocol
         && a.headers == b.headers
         && a.batch_max_spans == b.batch_max_spans

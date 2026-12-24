@@ -228,3 +228,32 @@ multiline = true
 # interval_ms = 60000
 # token_env = "HALLOW_OKTA_TOKEN"
 # checkpoint_path = "/var/lib/hallow/collectors-ckpt.json"
+
+[destinations]
+enabled = false
+
+# [[destinations.destinations]]
+# name = "clickhouse_logs"
+# kind = "clickhouse" # otlp_http | splunk_hec | splunk_s2s | datadog_logs | datadog_series | elastic_bulk | loki | clickhouse | prom_remote_write | kafka | syslog | snowflake | bigquery | sentinel | logscale | google_secops | slack | pagerduty | webhook
+# endpoint = "http://clickhouse:8123"
+# database = "default"
+# table = "hallow_logs"
+# compression = "gzip"
+# dlq_uri = "file:///var/lib/hallow/dlq"
+# wal_mode = "backpressure"
+# wal_dir = "/var/lib/hallow/wal-clickhouse"
+
+# [[destinations.destinations]]
+# name = "loki_logs"
+# kind = "loki"
+# endpoint = "http://loki:3100"
+# compression = "gzip"
+# dlq_uri = "s3://my-telemetry-lake/dlq"
+
+# [[destinations.routes]]
+# name = "fanout_all_logs"
+# match_signal = "logs"
+# match_service = "*"
+# targets = ["clickhouse_logs", "loki_logs"]
+# pool_mode = "fanout" # fanout | weighted | failover
+# final_route = true

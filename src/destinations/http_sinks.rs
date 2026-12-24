@@ -343,23 +343,31 @@ pub fn encode_elastic_bulk_ndjson(logs: &[ExtractedLog], index: &str) -> String 
 pub fn encode_loki_push_json(logs: &[ExtractedLog]) -> String {
     let mut groups: BTreeMap<(&str, &str), Vec<&ExtractedLog>> = BTreeMap::new();
     for l in logs {
-        groups
-            .entry((l.service_name.as_str(), l.severity_text.as_str()))
-            .or_default()
-            .push(l);
+        let svc = if l.service_name.is_empty() {
+            "hallow"
+        } else {
+            l.service_name.as_str()
+        };
+        let lvl = if l.severity_text.is_empty() {
+            "INFO"
+        } else {
+            l.severity_text.as_str()
+        };
+        groups.entry((svc, lvl)).or_default().push(l);
     }
     let mut out = String::with_capacity(logs.len() * 140 + 32);
     out.push_str("{\"streams\":[");
-    for (gi, ((svc, lvl), items)) in groups.into_iter().enumerate() {
+    let now_ns = crate::sources::unix_now_ns();
+    for (gi, ((svc, lvl), mut items)) in groups.into_iter().enumerate() {
         if gi > 0 {
             out.push(',');
         }
+        items.sort_by_key(|it| it.timestamp_ns);
         out.push_str("{\"stream\":{\"service\":");
         push_json_str(&mut out, svc);
         out.push_str(",\"level\":");
         push_json_str(&mut out, lvl);
         out.push_str("},\"values\":[");
-        let now_ns = crate::sources::unix_now_ns();
         for (vi, item) in items.iter().enumerate() {
             if vi > 0 {
                 out.push(',');

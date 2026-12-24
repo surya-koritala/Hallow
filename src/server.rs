@@ -8,6 +8,7 @@ use crate::cold::{ColdTapHandle, ColdTapMetrics, spawn_cold_tap};
 use crate::config::{
     ArenaConfig, ByteSize, HallowConfig, LogLevel, LogsConfig, RedMetricsConfig, SamplingConfig,
 };
+use crate::destinations::{DestinationRouter, DestinationsMetrics};
 use crate::exporter::{
     ExportJob, ExportKind, ExporterMetrics, HotExporterHandle, try_spawn_hot_exporter,
 };
@@ -1040,6 +1041,8 @@ pub struct RunningServer {
     pub cardinality: Arc<CardinalityFirewall>,
     pub cluster_metrics: Arc<ClusterMetrics>,
     pub source_metrics: Arc<SourceMetrics>,
+    pub destination_metrics: Arc<DestinationsMetrics>,
+    destinations: Arc<DestinationRouter>,
     reloader: Option<Arc<ConfigReloader>>,
     shutdown_tx: Option<watch::Sender<bool>>,
     tasks: Vec<JoinHandle<()>>,
@@ -1109,6 +1112,7 @@ impl RunningServer {
         if let Some(exporter) = self.exporter_task.take() {
             let _ = exporter.await;
         }
+        self.destinations.shutdown().await;
         if let Some(cold) = self.cold_task.take() {
             let _ = cold.await;
         }
@@ -1536,6 +1540,12 @@ pub async fn start_with_config_path(
     let (grpc_tls, http_tls) = init_tls_acceptors(&cfg)?;
     let (exporter_handle, exporter_task) = try_spawn_hot_exporter(&cfg.hot_export)
         .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidInput, e.to_string()))?;
+    let destinations = Arc::new(
+        DestinationRouter::spawn(&cfg.destinations)
+            .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidInput, e))?,
+    );
+    let destination_metrics = Arc::clone(destinations.metrics());
+    let exporter_handle = exporter_handle.with_destinations(Arc::clone(&destinations));
     let exporter_metrics = Arc::clone(exporter_handle.metrics());
     let (cold_handle, cold_metrics, cold_task) = init_cold_tap(&cfg)?;
     let shard_count = cfg
@@ -1619,6 +1629,7 @@ pub async fn start_with_config_path(
             cardinality: Arc::clone(&cardinality),
             cluster_metrics: Arc::clone(&cluster_metrics),
             source_metrics: Arc::clone(&source_metrics),
+            destinations: Arc::clone(&destinations),
             transform_rx,
             reloader: Arc::clone(&reloader),
             admin_token: cfg.ingress.resolve_admin_token().map(Arc::<str>::from),
@@ -1641,6 +1652,8 @@ pub async fn start_with_config_path(
         cardinality,
         cluster_metrics,
         source_metrics,
+        destination_metrics,
+        destinations,
         reloader: Some(reloader),
         shutdown_tx: Some(shutdown_tx),
         tasks,
@@ -3016,6 +3029,7 @@ struct AdminState {
     cardinality: Arc<CardinalityFirewall>,
     cluster_metrics: Arc<ClusterMetrics>,
     source_metrics: Arc<SourceMetrics>,
+    destinations: Arc<DestinationRouter>,
     transform_rx: watch::Receiver<Arc<LiveTransformSnapshot>>,
     reloader: Arc<ConfigReloader>,
     admin_token: Option<Arc<str>>,
@@ -3121,6 +3135,13 @@ async fn handle_admin(req: Request<Incoming>, state: &AdminState) -> Response<Fu
         };
     }
 
+    if req.uri().path() == "/-/dlq/replay" {
+        return handle_admin_dlq_replay(req, state).await;
+    }
+    if req.uri().path() == "/-/replay" {
+        return handle_admin_cold_replay(req, state).await;
+    }
+
     if req.method() != Method::GET {
         return http_text_response(StatusCode::METHOD_NOT_ALLOWED, "method not allowed");
     }
@@ -3145,6 +3166,7 @@ async fn handle_admin(req: Request<Incoming>, state: &AdminState) -> Response<Fu
             snap.lookups.metrics().render_prometheus(&mut body);
             snap.pipelines.metrics().render_prometheus(&mut body);
             state.source_metrics.render_prometheus(&mut body);
+            state.destinations.metrics().render_prometheus(&mut body);
             let mut resp = Response::new(Full::new(Bytes::from(body)));
             *resp.status_mut() = StatusCode::OK;
             resp.headers_mut().insert(
@@ -3163,6 +3185,78 @@ fn http_owned_text_response(status: StatusCode, body: String) -> Response<Full<B
     resp.headers_mut()
         .insert(CONTENT_TYPE, HeaderValue::from_static("text/plain"));
     resp
+}
+
+fn http_json_response(status: StatusCode, body: String) -> Response<Full<Bytes>> {
+    let mut resp = Response::new(Full::new(Bytes::from(body)));
+    *resp.status_mut() = status;
+    resp.headers_mut()
+        .insert(CONTENT_TYPE, HeaderValue::from_static("application/json"));
+    resp
+}
+
+fn check_admin_auth(req: &Request<Incoming>, state: &AdminState) -> Option<Response<Full<Bytes>>> {
+    if let Some(ref expected) = state.admin_token
+        && !is_bearer_authorized(req.headers(), expected)
+    {
+        let mut resp = http_text_response(StatusCode::UNAUTHORIZED, "unauthorized\n");
+        resp.headers_mut()
+            .insert(WWW_AUTHENTICATE, HeaderValue::from_static("Bearer"));
+        return Some(resp);
+    }
+    None
+}
+
+async fn handle_admin_dlq_replay(
+    req: Request<Incoming>,
+    state: &AdminState,
+) -> Response<Full<Bytes>> {
+    if req.method() != Method::POST {
+        return http_text_response(StatusCode::METHOD_NOT_ALLOWED, "method not allowed");
+    }
+    if let Some(unauth) = check_admin_auth(&req, state) {
+        return unauth;
+    }
+    let dest_filter = req.uri().query().and_then(|q| {
+        q.split('&')
+            .find_map(|pair| pair.strip_prefix("dest="))
+            .filter(|v| !v.is_empty())
+            .map(str::to_owned)
+    });
+    let summary = state.destinations.replay_dlq(dest_filter.as_deref()).await;
+    http_json_response(StatusCode::OK, format!("{}\n", summary.to_json()))
+}
+
+async fn handle_admin_cold_replay(
+    req: Request<Incoming>,
+    state: &AdminState,
+) -> Response<Full<Bytes>> {
+    if req.method() != Method::POST {
+        return http_text_response(StatusCode::METHOD_NOT_ALLOWED, "method not allowed");
+    }
+    if let Some(unauth) = check_admin_auth(&req, state) {
+        return unauth;
+    }
+    let body = match read_bounded_body(req.into_body(), MAX_RELOAD_BODY_BYTES).await {
+        Ok(b) => b,
+        Err(BodyReadError::TooLarge) => {
+            return http_text_response(StatusCode::PAYLOAD_TOO_LARGE, "replay body too large");
+        }
+        Err(BodyReadError::ReadFailed) => {
+            return http_text_response(StatusCode::BAD_REQUEST, "failed to read replay body");
+        }
+    };
+    let Ok(raw) = std::str::from_utf8(&body) else {
+        return http_text_response(StatusCode::BAD_REQUEST, "replay body must be UTF-8");
+    };
+    let parsed = match crate::replay::parse_replay_request(raw) {
+        Ok(r) => r,
+        Err(msg) => return http_owned_text_response(StatusCode::BAD_REQUEST, format!("{msg}\n")),
+    };
+    match crate::replay::execute_replay(&parsed).await {
+        Ok(report) => http_json_response(StatusCode::OK, format!("{}\n", report.to_json())),
+        Err(msg) => http_owned_text_response(StatusCode::BAD_REQUEST, format!("{msg}\n")),
+    }
 }
 
 fn http_text_response(status: StatusCode, body: &'static str) -> Response<Full<Bytes>> {

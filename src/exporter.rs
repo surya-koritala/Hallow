@@ -2,10 +2,12 @@
 //! bounded retry queue, exponential backoff + jitter, and non-blocking circuit breaking.
 
 use crate::config::{ExportProtocol, HotExportConfig, LogLevel, ResolvedSignalExport};
+use crate::destinations::{DestSignal, DestinationRouter};
 use crate::framer::encode_grpc_frame;
 use crate::obslog::RateLimitedLog;
 use crate::tls::{HallowHttpClient, ReloadableHttpClient, TlsError};
 use crate::wal::{DiskWal, WalMetrics};
+use crate::wire::peek_first_resource_service_name;
 use bytes::Bytes;
 use http::header::{CONTENT_TYPE, HeaderName, HeaderValue};
 use http::{Method, Request};
@@ -102,6 +104,7 @@ impl std::fmt::Debug for PreparedExporterTls {
 /// Non-blocking handle to enqueue batches into isolated per-signal hot OTLP exporter workers.
 #[derive(Debug, Clone)]
 pub struct HotExporterHandle {
+    hot_enabled: bool,
     traces_tx: mpsc::Sender<QueuedExport>,
     metrics_tx: mpsc::Sender<QueuedExport>,
     logs_tx: mpsc::Sender<QueuedExport>,
@@ -110,13 +113,43 @@ pub struct HotExporterHandle {
     metrics_client: ReloadableHttpClient,
     logs_client: ReloadableHttpClient,
     metrics: Arc<ExporterMetrics>,
+    destinations: Option<Arc<DestinationRouter>>,
 }
 
 impl HotExporterHandle {
+    /// Attach the multi-destination isolated fan-out router so every kept trace, metric,
+    /// and transformed log batch dispatches zero-copy to configured enterprise destinations.
+    #[must_use]
+    pub fn with_destinations(mut self, router: Arc<DestinationRouter>) -> Self {
+        self.destinations = if router.is_enabled() {
+            Some(router)
+        } else {
+            None
+        };
+        self
+    }
+
+    fn dispatch_to_destinations(&self, job: &ExportJob) {
+        if let Some(ref router) = self.destinations {
+            let sig = match job.kind {
+                ExportKind::Traces => DestSignal::Traces,
+                ExportKind::Metrics => DestSignal::Metrics,
+                ExportKind::Logs => DestSignal::Logs,
+            };
+            let svc =
+                std::str::from_utf8(peek_first_resource_service_name(&job.payload)).unwrap_or("");
+            router.dispatch(sig, svc, &job.payload);
+        }
+    }
+
     /// Non-blocking enqueue into the signal's isolated outbound channel; if downstream is stalled
     /// and that signal's queue is full, increments `dropped_queue_full` and returns `false`
     /// without stalling ingress or affecting the other two telemetry signals.
     pub fn try_enqueue(&self, job: ExportJob) -> bool {
+        self.dispatch_to_destinations(&job);
+        if !self.hot_enabled {
+            return true;
+        }
         let (tx, permit) = match job.kind {
             ExportKind::Traces => (&self.traces_tx, None),
             ExportKind::Metrics => (&self.metrics_tx, None),
@@ -152,6 +185,10 @@ impl HotExporterHandle {
     /// to `OUTBOUND_LOG_BYTE_BUDGET` (`32 MiB`) so tight `MemoryMax` containers never OOM under
     /// sustained multi-million-log transform bursts.
     pub async fn enqueue_backpressured(&self, job: ExportJob) -> bool {
+        self.dispatch_to_destinations(&job);
+        if !self.hot_enabled {
+            return true;
+        }
         let (tx, permit) = match job.kind {
             ExportKind::Traces => (&self.traces_tx, None),
             ExportKind::Metrics => (&self.metrics_tx, None),
@@ -320,6 +357,7 @@ pub fn try_spawn_hot_exporter(
 
     Ok((
         HotExporterHandle {
+            hot_enabled: cfg.enabled,
             traces_tx,
             metrics_tx,
             logs_tx,
@@ -328,6 +366,7 @@ pub fn try_spawn_hot_exporter(
             metrics_client,
             logs_client,
             metrics,
+            destinations: None,
         },
         join_all,
     ))
