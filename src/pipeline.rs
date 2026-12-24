@@ -7,9 +7,16 @@
 //! suppression windows, and bounded-cardinality metrics-from-logs accumulators so steady-state
 //! execution performs **zero heap allocations**.
 
+use crate::avro::{AvroSchema, parse_confluent_wire_header};
+use crate::expr::{CompiledExpr, unwind_json_array};
 use crate::lookup::LookupRegistry;
 use crate::pii::{PiiCache, PiiFirewall};
 use crate::red::DURATION_BOUNDS_MS;
+use crate::sources::cloud_streams::decode_base64;
+use crate::stateful::{
+    CorrelateSpec, CorrelatedSession, DEFAULT_MAX_GROUPS, DEFAULT_MAX_SAMPLES_PER_GROUP,
+    SessionCorrelator, WindowAggregateSpec, WindowAggregator,
+};
 use crate::tape::{
     EventTape, FieldValue, MAX_KEY_BYTES, parse_cef_into, parse_csv_into, parse_json_into,
     parse_kv_into, parse_leef_into, parse_syslog_into, parse_timestamp_ns, parse_xml_into,
@@ -257,6 +264,77 @@ pub enum TransformStep {
     },
     /// Enterprise field normalization preset (`ocsf`, `ecs`, or `cim`).
     NormalizeSchema { schema: NormalizationSchema },
+    /// Evaluate a compiled `Hallow-QL` expression and store its typed result in `field`.
+    Eval { field: String, expr: String },
+    /// Unwind a JSON array field into up to `max_items` cloned events on the `EventTape`.
+    Unwind {
+        field: String,
+        #[serde(default)]
+        target: String,
+        #[serde(default = "default_unwind_max_items")]
+        max_items: usize,
+    },
+    /// Decode an Apache Avro binary record payload (raw, Confluent-framed, or Base64) using `schema_json`.
+    ParseAvro {
+        #[serde(default)]
+        source: String,
+        schema_json: String,
+    },
+    /// Bounded tumbling-window rollup emitting `count`/`sum`/`avg`/`p95`/`p99` OTLP metrics.
+    WindowAggregate {
+        name: String,
+        #[serde(default = "default_window_ms")]
+        window_ms: u64,
+        value_field: String,
+        #[serde(default)]
+        group_by: Vec<String>,
+        #[serde(default = "default_window_max_groups")]
+        max_groups: usize,
+        #[serde(default = "default_window_max_samples")]
+        max_samples_per_group: usize,
+    },
+    /// Bounded multi-event session correlation with `LRU` eviction and optional end marker.
+    Correlate {
+        key_field: String,
+        #[serde(default = "default_correlate_window_ms")]
+        window_ms: u64,
+        #[serde(default = "default_correlate_max_sessions")]
+        max_sessions: usize,
+        #[serde(default = "default_correlate_max_events")]
+        max_events_per_session: usize,
+        #[serde(default)]
+        end_field: String,
+        #[serde(default)]
+        end_value: String,
+    },
+}
+
+const fn default_unwind_max_items() -> usize {
+    64
+}
+
+const fn default_window_ms() -> u64 {
+    60_000
+}
+
+const fn default_window_max_groups() -> usize {
+    DEFAULT_MAX_GROUPS
+}
+
+const fn default_window_max_samples() -> usize {
+    DEFAULT_MAX_SAMPLES_PER_GROUP
+}
+
+const fn default_correlate_window_ms() -> u64 {
+    30_000
+}
+
+const fn default_correlate_max_sessions() -> usize {
+    4096
+}
+
+const fn default_correlate_max_events() -> usize {
+    64
 }
 
 const fn default_csv_delim() -> char {
@@ -1021,6 +1099,25 @@ enum CompiledOp {
         group_by: Vec<Vec<u8>>,
     },
     NormalizeSchema(NormalizationSchema),
+    Eval {
+        field: Vec<u8>,
+        expr_slot: usize,
+    },
+    Unwind {
+        field: Vec<u8>,
+        target: Vec<u8>,
+        max_items: usize,
+    },
+    ParseAvro {
+        source: Vec<u8>,
+        schema_slot: usize,
+    },
+    WindowAggregate {
+        slot: usize,
+    },
+    Correlate {
+        slot: usize,
+    },
 }
 
 #[derive(Debug, Clone)]
@@ -1050,6 +1147,10 @@ pub struct PipelineEngine {
     capture_regex_indices: Vec<usize>,
     suppress_caps: Vec<usize>,
     metric_specs: Vec<MetricSpec>,
+    compiled_exprs: Vec<CompiledExpr>,
+    avro_schemas: Vec<AvroSchema>,
+    window_specs: Vec<WindowAggregateSpec>,
+    correlate_specs: Vec<CorrelateSpec>,
     metrics: PipelineMetrics,
 }
 
@@ -1312,6 +1413,112 @@ impl PipelineEngine {
                 })
             }
             TransformStep::NormalizeSchema { schema } => Ok(CompiledOp::NormalizeSchema(*schema)),
+            TransformStep::Eval { field, expr } => {
+                if field.trim().is_empty() {
+                    return Err(PipelineError::InvalidStep(
+                        "eval step requires a non-empty field name".to_owned(),
+                    ));
+                }
+                let compiled =
+                    CompiledExpr::compile(expr).map_err(|e| PipelineError::InvalidExpr {
+                        expr: expr.clone(),
+                        message: e.0,
+                    })?;
+                let expr_slot = self.compiled_exprs.len();
+                self.compiled_exprs.push(compiled);
+                Ok(CompiledOp::Eval {
+                    field: field.as_bytes().to_vec(),
+                    expr_slot,
+                })
+            }
+            TransformStep::Unwind {
+                field,
+                target,
+                max_items,
+            } => {
+                if field.trim().is_empty() {
+                    return Err(PipelineError::InvalidStep(
+                        "unwind step requires a non-empty field name".to_owned(),
+                    ));
+                }
+                let tgt = if target.trim().is_empty() {
+                    field.as_bytes().to_vec()
+                } else {
+                    target.as_bytes().to_vec()
+                };
+                Ok(CompiledOp::Unwind {
+                    field: field.as_bytes().to_vec(),
+                    target: tgt,
+                    max_items: (*max_items).clamp(1, 1024),
+                })
+            }
+            TransformStep::ParseAvro {
+                source,
+                schema_json,
+            } => {
+                let schema = AvroSchema::parse_json(schema_json.as_bytes()).map_err(|e| {
+                    PipelineError::InvalidStep(format!("parse_avro invalid schema: {e}"))
+                })?;
+                if !matches!(schema, AvroSchema::Record(_)) {
+                    return Err(PipelineError::InvalidStep(
+                        "parse_avro schema must be an Avro record".to_owned(),
+                    ));
+                }
+                let schema_slot = self.avro_schemas.len();
+                self.avro_schemas.push(schema);
+                Ok(CompiledOp::ParseAvro {
+                    source: source.as_bytes().to_vec(),
+                    schema_slot,
+                })
+            }
+            TransformStep::WindowAggregate {
+                name,
+                window_ms,
+                value_field,
+                group_by,
+                max_groups,
+                max_samples_per_group,
+            } => {
+                if name.trim().is_empty() || value_field.trim().is_empty() {
+                    return Err(PipelineError::InvalidStep(
+                        "window_aggregate requires non-empty name and value_field".to_owned(),
+                    ));
+                }
+                let slot = self.window_specs.len();
+                self.window_specs.push(WindowAggregateSpec {
+                    name: name.clone(),
+                    window_ms: (*window_ms).max(1),
+                    value_field: value_field.clone(),
+                    group_by: group_by.clone(),
+                    max_groups: (*max_groups).max(1),
+                    max_samples_per_group: (*max_samples_per_group).max(1),
+                });
+                Ok(CompiledOp::WindowAggregate { slot })
+            }
+            TransformStep::Correlate {
+                key_field,
+                window_ms,
+                max_sessions,
+                max_events_per_session,
+                end_field,
+                end_value,
+            } => {
+                if key_field.trim().is_empty() {
+                    return Err(PipelineError::InvalidStep(
+                        "correlate step requires a non-empty key_field".to_owned(),
+                    ));
+                }
+                let slot = self.correlate_specs.len();
+                self.correlate_specs.push(CorrelateSpec {
+                    key_field: key_field.clone(),
+                    window_ms: (*window_ms).max(1),
+                    max_sessions: (*max_sessions).max(1),
+                    max_events_per_session: (*max_events_per_session).max(1),
+                    end_field: end_field.clone(),
+                    end_value: end_value.clone(),
+                });
+                Ok(CompiledOp::Correlate { slot })
+            }
         }
     }
 
@@ -1713,8 +1920,131 @@ impl PipelineEngine {
                 CompiledOp::NormalizeSchema(schema) => {
                     apply_schema_preset(tape, event_idx, *schema);
                 }
+                CompiledOp::Eval { field, expr_slot } => {
+                    let val = self.compiled_exprs[*expr_slot].eval(tape, event_idx);
+                    if is_body_alias(field) || field == b"service" || field == b"service.name" {
+                        set_event_or_field_str(tape, event_idx, field, val.as_str().as_bytes());
+                    } else {
+                        val.to_field_value(tape, event_idx, field);
+                    }
+                }
+                CompiledOp::Unwind {
+                    field,
+                    target,
+                    max_items,
+                } => {
+                    let has_direct_arr =
+                        copy_source_bytes(tape, event_idx, field, &mut state.scratch_a)
+                            && state.scratch_a.trim_ascii_start().starts_with(b"[");
+                    if has_direct_arr {
+                        apply_unwind_step(tape, event_idx, &state.scratch_a, target, *max_items);
+                    } else if let Some(arr_bytes) =
+                        extract_json_array_from_body(tape, event_idx, field)
+                    {
+                        apply_unwind_step(tape, event_idx, &arr_bytes, target, *max_items);
+                    }
+                }
+                CompiledOp::ParseAvro {
+                    source,
+                    schema_slot,
+                } => {
+                    if copy_source_bytes(tape, event_idx, source, &mut state.scratch_a) {
+                        apply_parse_avro_step(
+                            &self.avro_schemas[*schema_slot],
+                            &state.scratch_a,
+                            tape,
+                            event_idx,
+                        );
+                    }
+                }
+                CompiledOp::WindowAggregate { slot } => {
+                    state.window_aggs[*slot].record_event(tape, event_idx, now_ms);
+                    self.metrics
+                        .metric_points_recorded
+                        .fetch_add(1, Ordering::Relaxed);
+                }
+                CompiledOp::Correlate { slot } => {
+                    if let Some(session) =
+                        state.correlators[*slot].ingest_event(tape, event_idx, now_ms)
+                    {
+                        SessionCorrelator::write_session_to_tape(&session, tape, event_idx);
+                    }
+                }
             }
         }
+    }
+}
+
+fn extract_json_array_from_body(
+    tape: &EventTape,
+    event_idx: usize,
+    field: &[u8],
+) -> Option<Vec<u8>> {
+    let key = std::str::from_utf8(field).ok()?;
+    let ev = tape.event(event_idx)?;
+    let body = tape.slice(ev.body).trim_ascii();
+    if !body.starts_with(b"{") {
+        return None;
+    }
+    let mut found = None;
+    let _ = crate::sources::mini_json::for_each_object_field(body, |k, v| {
+        if k == key && v.trim_ascii_start().starts_with(b"[") {
+            found = Some(v.to_vec());
+        }
+    });
+    found
+}
+
+fn apply_unwind_step(
+    tape: &mut EventTape,
+    event_idx: usize,
+    raw_array: &[u8],
+    target: &[u8],
+    max_items: usize,
+) {
+    let items = unwind_json_array(raw_array, max_items);
+    if items.is_empty() {
+        return;
+    }
+    set_event_or_field_str(tape, event_idx, target, &items[0]);
+    if items.len() == 1 {
+        return;
+    }
+    let Some(meta) = tape.event(event_idx).copied() else {
+        return;
+    };
+    let svc_copy = tape.slice(meta.service).to_vec();
+    let body_copy = tape.slice(meta.body).to_vec();
+    let existing_fields: Vec<(Vec<u8>, FieldValue)> = tape
+        .iter_fields(event_idx)
+        .map(|(k, v)| (k.to_vec(), v))
+        .collect();
+    for item in &items[1..] {
+        let new_idx = tape.push_event(
+            meta.kind,
+            meta.timestamp_ns,
+            meta.severity,
+            &svc_copy,
+            &body_copy,
+        );
+        for (k, v) in &existing_fields {
+            let _ = tape.set_field(new_idx, k, *v);
+        }
+        set_event_or_field_str(tape, new_idx, target, item);
+    }
+}
+
+fn apply_parse_avro_step(schema: &AvroSchema, raw: &[u8], tape: &mut EventTape, event_idx: usize) {
+    let candidate = parse_confluent_wire_header(raw).map_or(raw, |(_, body)| body);
+    if schema.decode_into_tape(candidate, tape, event_idx).is_ok() {
+        return;
+    }
+    if let Ok(text) = std::str::from_utf8(raw)
+        && let Some(decoded) = decode_base64(text.trim())
+    {
+        let payload =
+            parse_confluent_wire_header(&decoded).map_or(decoded.as_slice(), |(_, body)| body);
+        let _ = schema.decode_into_tape(payload, tape, event_idx);
     }
 }
 
@@ -1727,6 +2057,8 @@ pub struct PipelineVmState {
     scratch_b: Vec<u8>,
     suppressors: Vec<SuppressTable>,
     metric_aggs: Vec<LogMetricAggregator>,
+    window_aggs: Vec<WindowAggregator>,
+    correlators: Vec<SessionCorrelator>,
 }
 
 impl fmt::Debug for PipelineVmState {
@@ -1736,6 +2068,8 @@ impl fmt::Debug for PipelineVmState {
             .field("regex_caches", &self.regex_caches.len())
             .field("suppressors", &self.suppressors.len())
             .field("metric_aggs", &self.metric_aggs.len())
+            .field("window_aggs", &self.window_aggs.len())
+            .field("correlators", &self.correlators.len())
             .finish_non_exhaustive()
     }
 }
@@ -1759,6 +2093,18 @@ impl PipelineVmState {
             .iter()
             .map(|spec| LogMetricAggregator::new(spec.clone(), 0))
             .collect();
+        let window_aggs = engine
+            .window_specs
+            .iter()
+            .cloned()
+            .map(WindowAggregator::new)
+            .collect();
+        let correlators = engine
+            .correlate_specs
+            .iter()
+            .cloned()
+            .map(SessionCorrelator::new)
+            .collect();
         Self {
             pii_cache: pii.map(PiiFirewall::new_cache),
             regex_caches,
@@ -1767,37 +2113,65 @@ impl PipelineVmState {
             scratch_b: Vec::with_capacity(1024),
             suppressors,
             metric_aggs,
+            window_aggs,
+            correlators,
         }
     }
 
-    /// Flush all accumulated log-derived metrics across this shard into an OTLP
-    /// `ExportMetricsServiceRequest` protobuf wire payload (returns `None` when empty).
+    /// Flush all accumulated log-derived metrics and completed tumbling windows across this shard
+    /// into an OTLP `ExportMetricsServiceRequest` protobuf wire payload (returns `None` when empty).
     pub fn flush_metrics_otlp(&mut self, now_unix_ns: u64) -> Option<Vec<u8>> {
+        let mut req = Vec::new();
         let mut metric_entries = Vec::new();
         for agg in &mut self.metric_aggs {
             agg.encode_metric_into(now_unix_ns, &mut metric_entries);
         }
-        if metric_entries.is_empty() {
-            return None;
+        if !metric_entries.is_empty() {
+            let mut scope = Vec::new();
+            append_len_field(1, b"hallow.pipeline", &mut scope);
+            append_len_field(2, crate::VERSION.as_bytes(), &mut scope);
+
+            let mut scope_metrics = Vec::with_capacity(metric_entries.len() + 48);
+            append_len_field(1, &scope, &mut scope_metrics);
+            scope_metrics.extend_from_slice(&metric_entries);
+
+            let mut resource = Vec::new();
+            append_otlp_kv_str(1, b"service.name", b"hallow", &mut resource);
+
+            let mut rm = Vec::with_capacity(scope_metrics.len() + 64);
+            append_len_field(1, &resource, &mut rm);
+            append_len_field(2, &scope_metrics, &mut rm);
+            append_len_field(1, &rm, &mut req);
         }
-        let mut scope = Vec::new();
-        append_len_field(1, b"hallow.pipeline", &mut scope);
-        append_len_field(2, crate::VERSION.as_bytes(), &mut scope);
 
-        let mut scope_metrics = Vec::with_capacity(metric_entries.len() + 48);
-        append_len_field(1, &scope, &mut scope_metrics);
-        scope_metrics.extend_from_slice(&metric_entries);
+        let now_ms = now_unix_ns / 1_000_000;
+        let mut ready_summaries = Vec::new();
+        for wagg in &mut self.window_aggs {
+            ready_summaries.extend(wagg.flush_ready(now_ms));
+        }
+        if let Some(win_req) = WindowAggregator::summaries_to_otlp_metrics(&ready_summaries) {
+            req.extend_from_slice(&win_req);
+        }
 
-        let mut resource = Vec::new();
-        append_otlp_kv_str(1, b"service.name", b"hallow", &mut resource);
+        if req.is_empty() { None } else { Some(req) }
+    }
 
-        let mut rm = Vec::with_capacity(scope_metrics.len() + 64);
-        append_len_field(1, &resource, &mut rm);
-        append_len_field(2, &scope_metrics, &mut rm);
+    /// Force-flush all open tumbling windows (e.g. during graceful drain or preview).
+    pub fn flush_all_windows_otlp(&mut self) -> Option<Vec<u8>> {
+        let mut all = Vec::new();
+        for wagg in &mut self.window_aggs {
+            all.extend(wagg.flush_all());
+        }
+        WindowAggregator::summaries_to_otlp_metrics(&all)
+    }
 
-        let mut req = Vec::with_capacity(rm.len() + 16);
-        append_len_field(1, &rm, &mut req);
-        Some(req)
+    /// Evict and return all correlated sessions whose inactivity window elapsed at `now_ms`.
+    pub fn flush_expired_correlations(&mut self, now_ms: u64) -> Vec<CorrelatedSession> {
+        let mut out = Vec::new();
+        for corr in &mut self.correlators {
+            out.extend(corr.flush_expired(now_ms));
+        }
+        out
     }
 }
 
@@ -2792,6 +3166,109 @@ mod tests {
             assert!(
                 ExprParser::parse(bad, &mut r).is_err(),
                 "expected err for {bad}"
+            );
+        }
+    }
+
+    #[test]
+    fn m14_eval_unwind_avro_window_and_correlate_steps() {
+        let avro_schema = r#"{"type":"record","name":"Evt","fields":[{"name":"user","type":"string"},{"name":"code","type":"int"}]}"#;
+        let toml = format!(
+            r#"
+            enabled = true
+            [[routes]]
+            name = "all"
+            filter = "true"
+            pipeline = "m14"
+            output = "default"
+            [[pipelines]]
+            name = "m14"
+            steps = [
+              {{ type = "parse_avro", source = "avro_b64", schema_json = '{avro_schema}' }},
+              {{ type = "eval", field = "tag", expr = 'upper(user) + ":" + str(code)' }},
+              {{ type = "eval", field = "service", expr = 'lower(trim(service))' }},
+              {{ type = "unwind", field = "items", target = "item", max_items = 4 }},
+              {{ type = "window_aggregate", name = "lat_win", window_ms = 1000, value_field = "lat", group_by = ["service"], max_groups = 8, max_samples_per_group = 16 }},
+              {{ type = "correlate", key_field = "sid", window_ms = 5000, max_sessions = 16, max_events_per_session = 8, end_field = "state", end_value = "done" }}
+            ]
+            "#
+        );
+        let cfg: PipelinesConfig = toml::from_str(&toml).unwrap();
+        let engine = PipelineEngine::compile(&cfg).unwrap();
+        let mut state = PipelineVmState::new(&engine, None);
+
+        // Confluent-framed Avro binary: 0x00 + schema_id(1) + string("ada") [0x06, 'a','d','a'] + zigzag int(42 -> 84 = 0x54)
+        let mut raw_avro = vec![0x00, 0x00, 0x00, 0x00, 0x01, 0x06];
+        raw_avro.extend_from_slice(b"ada");
+        raw_avro.push(0x54);
+        let b64 = crate::sources::collectors::encode_base64(&raw_avro);
+
+        let mut tape = EventTape::default();
+        let e1 = tape.push_event(EventKind::Log, 1_000_000_000, 9, b"  API  ", b"req1");
+        tape.set_str(e1, b"avro_b64", b64.as_bytes());
+        tape.set_str(e1, b"items", br#"["x","y","z"]"#);
+        tape.set_field(e1, b"lat", FieldValue::Float(12.5));
+        tape.set_str(e1, b"sid", b"s-1");
+        tape.set_str(e1, b"state", b"open");
+
+        let o1 = engine.execute_event(&mut tape, e1, &mut state, None, None, 1_000);
+        assert!(o1.matched_any_route && !o1.dropped);
+        assert_eq!(tape.get_str(e1, b"user"), Some(b"ada".as_slice()));
+        assert_eq!(tape.get_str(e1, b"tag"), Some(b"ADA:42".as_slice()));
+        assert_eq!(tape.slice(tape.event(e1).unwrap().service), b"api");
+        // Unwind expanded 3 items onto the tape: e1 + 2 clones!
+        assert_eq!(tape.len(), 3);
+        assert_eq!(tape.get_str(0, b"item"), Some(b"x".as_slice()));
+        assert_eq!(tape.get_str(1, b"item"), Some(b"y".as_slice()));
+        assert_eq!(tape.get_str(2, b"item"), Some(b"z".as_slice()));
+
+        // Second event completes correlation session `s-1`
+        let e2 = tape.push_event(EventKind::Log, 2_000_000_000, 17, b"api", b"req2");
+        tape.set_str(e2, b"avro_b64", &raw_avro);
+        tape.set_str(e2, b"items", br#"["solo"]"#);
+        tape.set_field(e2, b"lat", FieldValue::Float(47.5));
+        tape.set_str(e2, b"sid", b"s-1");
+        tape.set_str(e2, b"state", b"done");
+        let _ = engine.execute_event(&mut tape, e2, &mut state, None, None, 1_500);
+        assert_eq!(
+            tape.get_field(e2, b"correlation.event_count"),
+            Some(FieldValue::Int(2))
+        );
+        assert_eq!(
+            tape.get_field(e2, b"correlation.completed"),
+            Some(FieldValue::Bool(true))
+        );
+
+        // Flush tumbling window once window_end (2000ms) <= now_ms (3000ms)
+        let metrics_bytes = state.flush_metrics_otlp(3_000_000_000).unwrap();
+        assert!(!metrics_bytes.is_empty());
+        // Record another sample and verify force-flush & expired correlations
+        let e3 = tape.push_event(EventKind::Log, 3_000_000_000, 9, b"api", b"req3");
+        tape.set_field(e3, b"lat", FieldValue::Float(5.0));
+        tape.set_str(e3, b"sid", b"s-2");
+        let _ = engine.execute_event(&mut tape, e3, &mut state, None, None, 3_000);
+        assert!(state.flush_all_windows_otlp().is_some());
+        let expired = state.flush_expired_correlations(10_000);
+        assert_eq!(expired.len(), 1);
+        assert_eq!(expired[0].key, "s-2");
+
+        // Compile-time validation errors for new M14 steps
+        for bad_step in [
+            r#"{ type = "eval", field = "", expr = "1" }"#,
+            r#"{ type = "eval", field = "a", expr = "unknown_fn(1)" }"#,
+            r#"{ type = "unwind", field = "" }"#,
+            r#"{ type = "parse_avro", schema_json = "not-json" }"#,
+            r#"{ type = "parse_avro", schema_json = '"string"' }"#,
+            r#"{ type = "window_aggregate", name = "", value_field = "x" }"#,
+            r#"{ type = "correlate", key_field = "" }"#,
+        ] {
+            let raw = format!(
+                "enabled = true\n[[routes]]\nname = 'r'\npipeline = 'p'\n[[pipelines]]\nname = 'p'\nsteps = [{bad_step}]\n"
+            );
+            let bad_cfg: PipelinesConfig = toml::from_str(&raw).unwrap();
+            assert!(
+                PipelineEngine::compile(&bad_cfg).is_err(),
+                "expected error for {bad_step}"
             );
         }
     }

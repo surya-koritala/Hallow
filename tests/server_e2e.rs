@@ -389,6 +389,19 @@ async fn http_otlp_e2e_gzip_zstd_retries_admin_and_security_guards() {
         )
         .await
         .unwrap();
+    assert_eq!(r.status(), StatusCode::OK);
+
+    let r = client
+        .request(
+            Request::builder()
+                .method(Method::POST)
+                .uri(format!("http://{}/v1/traces", running.http_addr))
+                .header(CONTENT_TYPE, "text/plain")
+                .body(Full::new(Bytes::from_static(b"{}")))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
     assert_eq!(r.status(), StatusCode::UNSUPPORTED_MEDIA_TYPE);
 
     let oversized = vec![0u8; 70 * 1024];

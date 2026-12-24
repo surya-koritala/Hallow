@@ -165,8 +165,21 @@ pub fn encode_http_destination_batch(
             if logs.is_empty() {
                 return None;
             }
-            let raw = encode_clickhouse_json_each_row(&logs);
-            let (body, enc) = compress_outbound(&cfg.compression, Bytes::from(raw));
+            let is_row_binary = cfg.format.trim().eq_ignore_ascii_case("row_binary");
+            let (raw_bytes, fmt_name, content_type) = if is_row_binary {
+                (
+                    crate::stateful::encode_clickhouse_row_binary(&logs),
+                    "RowBinary",
+                    "application/octet-stream",
+                )
+            } else {
+                (
+                    encode_clickhouse_json_each_row(&logs).into_bytes(),
+                    "JSONEachRow",
+                    "application/x-ndjson",
+                )
+            };
+            let (body, enc) = compress_outbound(&cfg.compression, Bytes::from(raw_bytes));
             let base = cfg.endpoint.trim_end_matches('/');
             let uri = if base.contains("query=") {
                 base.to_owned()
@@ -176,16 +189,17 @@ pub fn encode_http_destination_batch(
                 } else {
                     cfg.database.trim()
                 };
-                let tbl = if cfg.table.trim().is_empty() {
+                let raw_tbl = if cfg.table.trim().is_empty() {
                     "hallow_logs"
                 } else {
                     cfg.table.trim()
                 };
-                format!("{base}/?database={db}&query=INSERT+INTO+{tbl}+FORMAT+JSONEachRow")
+                let tbl = resolve_log_template(raw_tbl, &logs[0], "hallow_logs");
+                format!("{base}/?database={db}&query=INSERT+INTO+{tbl}+FORMAT+{fmt_name}")
             };
             Some(EncodedHttpBatch {
                 uri,
-                content_type: "application/x-ndjson",
+                content_type,
                 content_encoding: enc,
                 extra_header: None,
                 body,
@@ -213,12 +227,14 @@ pub fn encode_http_destination_batch(
             if logs.is_empty() {
                 return None;
             }
-            let stream = if cfg.topic.trim().is_empty() {
+            let raw_stream = if cfg.topic.trim().is_empty() {
                 "hallow-stream"
             } else {
                 cfg.topic.trim()
             };
-            let raw = crate::sources::cloud_streams::encode_kinesis_put_records_json(stream, &logs);
+            let stream = resolve_log_template(raw_stream, &logs[0], "hallow-stream");
+            let raw =
+                crate::sources::cloud_streams::encode_kinesis_put_records_json(&stream, &logs);
             Some(EncodedHttpBatch {
                 uri: cfg.endpoint.clone(),
                 content_type: "application/x-amz-json-1.1",
@@ -283,8 +299,26 @@ pub fn encode_http_destination_batch(
                 event_count: logs.len(),
             })
         }
-        DestinationKind::Kafka | DestinationKind::Syslog | DestinationKind::SplunkS2s => None,
+        DestinationKind::Kafka
+        | DestinationKind::Nats
+        | DestinationKind::Syslog
+        | DestinationKind::SplunkS2s => None,
     }
+}
+
+fn resolve_log_template(tmpl: &str, log: &ExtractedLog, fallback: &str) -> String {
+    if !crate::expr::has_template_vars(tmpl) {
+        return tmpl.to_owned();
+    }
+    crate::expr::interpolate_template(
+        tmpl,
+        |k| match k {
+            "service" | "service.name" => Some(log.service_name.as_str()),
+            "severity" | "level" => Some(log.severity_text.as_str()),
+            _ => None,
+        },
+        fallback,
+    )
 }
 
 fn append_path_if_missing(endpoint: &str, default_path: &str) -> String {
@@ -303,6 +337,7 @@ fn append_path_if_missing(endpoint: &str, default_path: &str) -> String {
 
 /// Encode logs as Splunk HEC NDJSON (`{"time":...,"source":...,"sourcetype":...,"index":...,"event":...}`).
 pub fn encode_splunk_hec_ndjson(logs: &[ExtractedLog], index: &str) -> String {
+    let dynamic_idx = crate::expr::has_template_vars(index);
     let mut out = String::with_capacity(logs.len() * 160);
     for l in logs {
         #[allow(clippy::cast_precision_loss)]
@@ -310,7 +345,12 @@ pub fn encode_splunk_hec_ndjson(logs: &[ExtractedLog], index: &str) -> String {
         let _ = write!(out, "{{\"time\":{time_sec:.3},\"source\":");
         push_json_str(&mut out, &l.service_name);
         out.push_str(",\"sourcetype\":\"hallow\",\"index\":");
-        push_json_str(&mut out, index);
+        if dynamic_idx {
+            let resolved = resolve_log_template(index, l, "hallow-logs");
+            push_json_str(&mut out, &resolved);
+        } else {
+            push_json_str(&mut out, index);
+        }
         out.push_str(",\"event\":");
         push_json_str(&mut out, &l.body);
         out.push_str("}\n");
@@ -378,10 +418,16 @@ pub fn encode_elastic_bulk_ndjson(logs: &[ExtractedLog], index: &str) -> String 
     } else {
         index.trim()
     };
+    let dynamic_idx = crate::expr::has_template_vars(idx);
     let mut out = String::with_capacity(logs.len() * 200);
     for l in logs {
         out.push_str("{\"index\":{\"_index\":");
-        push_json_str(&mut out, idx);
+        if dynamic_idx {
+            let resolved = resolve_log_template(idx, l, "hallow-logs");
+            push_json_str(&mut out, &resolved);
+        } else {
+            push_json_str(&mut out, idx);
+        }
         out.push_str("}}\n{\"@timestamp\":");
         let _ = write!(out, "{},\"service\":", l.timestamp_ns / 1_000_000);
         push_json_str(&mut out, &l.service_name);
@@ -1282,5 +1328,79 @@ mod tests {
             HttpDeliverOutcome::Failed { .. }
         ));
         srv.abort();
+    }
+
+    #[test]
+    fn clickhouse_row_binary_and_dynamic_template_interpolation() {
+        let mut enc = crate::sources::OtlpLogBatchEncoder::new("t");
+        enc.push_record(
+            b"payments/v1",
+            1_700_000_000_000_000_000,
+            17,
+            b"ERROR",
+            b"declined",
+            &[],
+        );
+        let (log_wire, _) = enc.finish().unwrap();
+
+        // ClickHouse RowBinary + sanitized dynamic table name
+        let ch_bin = DestinationConfig {
+            name: "ch-bin".to_owned(),
+            kind: DestinationKind::Clickhouse,
+            endpoint: "http://127.0.0.1:8123".to_owned(),
+            database: "otel".to_owned(),
+            table: "logs_${service}".to_owned(),
+            format: "row_binary".to_owned(),
+            compression: "none".to_owned(),
+            ..Default::default()
+        };
+        let encoded = encode_http_destination_batch(&ch_bin, DestSignal::Logs, &log_wire).unwrap();
+        assert_eq!(encoded.content_type, "application/octet-stream");
+        assert!(
+            encoded
+                .uri
+                .contains("INSERT+INTO+logs_payments_v1+FORMAT+RowBinary")
+        );
+        let decoded = crate::stateful::decode_clickhouse_row_binary(&encoded.body).unwrap();
+        assert_eq!(decoded.len(), 1);
+        assert_eq!(decoded[0].service_name, "payments/v1");
+        assert_eq!(decoded[0].body, "declined");
+
+        // Dynamic Splunk HEC index, Elastic _bulk _index, and Kinesis stream interpolation
+        let splunk_cfg = DestinationConfig {
+            kind: DestinationKind::SplunkHec,
+            endpoint: "http://127.0.0.1:8088".to_owned(),
+            index: "idx-${service}-${severity}".to_owned(),
+            ..Default::default()
+        };
+        let sp = encode_http_destination_batch(&splunk_cfg, DestSignal::Logs, &log_wire).unwrap();
+        assert!(String::from_utf8_lossy(&sp.body).contains("\"index\":\"idx-payments_v1-ERROR\""));
+
+        let es_cfg = DestinationConfig {
+            kind: DestinationKind::ElasticBulk,
+            endpoint: "http://127.0.0.1:9200".to_owned(),
+            index: "logs-${severity}".to_owned(),
+            ..Default::default()
+        };
+        let es = encode_http_destination_batch(&es_cfg, DestSignal::Logs, &log_wire).unwrap();
+        assert!(String::from_utf8_lossy(&es.body).contains("\"_index\":\"logs-ERROR\""));
+
+        let kin_cfg = DestinationConfig {
+            kind: DestinationKind::Kinesis,
+            endpoint: "http://127.0.0.1:4566".to_owned(),
+            topic: "stream-${service}".to_owned(),
+            ..Default::default()
+        };
+        let kin = encode_http_destination_batch(&kin_cfg, DestSignal::Logs, &log_wire).unwrap();
+        assert!(
+            String::from_utf8_lossy(&kin.body).contains("\"StreamName\":\"stream-payments_v1\"")
+        );
+
+        // NATS is a wire sink (not HTTP)
+        let nats_cfg = DestinationConfig {
+            kind: DestinationKind::Nats,
+            ..Default::default()
+        };
+        assert!(encode_http_destination_batch(&nats_cfg, DestSignal::Logs, &log_wire).is_none());
     }
 }

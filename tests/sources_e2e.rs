@@ -9,7 +9,7 @@ use hallow::server;
 use hallow::wire::{
     append_len_field, encode_varint, scan_export_logs_request, scan_export_metrics_request,
 };
-use http::header::{AUTHORIZATION, CONTENT_ENCODING};
+use http::header::{AUTHORIZATION, CONTENT_ENCODING, CONTENT_TYPE};
 use http::{Method, Request, Response, StatusCode};
 use http_body_util::{BodyExt, Full};
 use hyper::body::Incoming;
@@ -324,4 +324,217 @@ poll_interval_ms = 25
     );
     // Verify PromRW + StatsD metrics both arrived through CardinalityFirewall!
     assert_eq!(*cap.metric_datapoints.lock().unwrap(), 2);
+}
+
+#[tokio::test]
+#[allow(clippy::too_many_lines)]
+async fn live_otlp_json_unwind_and_zero_downtime_source_hot_reload() {
+    let (sink_addr, cap) = spawn_hot_otlp_receiver().await;
+
+    let toml_cfg = format!(
+        r#"
+[ingress]
+grpc_addr = "127.0.0.1:0"
+http_addr = "127.0.0.1:0"
+admin_addr = "127.0.0.1:0"
+engine_shards = 1
+reuse_port = false
+
+[hot_export]
+endpoint = "http://{sink_addr}"
+protocol = "http"
+flush_interval = "50ms"
+
+[sampling]
+probabilistic_rate = 1.0
+
+[logs]
+enabled = false
+fold_window = "100ms"
+"#
+    );
+    let cfg = HallowConfig::from_toml_str(&toml_cfg).unwrap();
+    let srv = server::start(cfg).await.unwrap();
+    let client = Client::builder(TokioExecutor::new()).build_http::<Full<Bytes>>();
+
+    // 1. Live OTLP/HTTP JSON (/v1/logs, /v1/traces, /v1/metrics + 400 invalid JSON + 415 bad media type)
+    let json_logs = br#"{"resourceLogs":[{"resource":{"attributes":[{"key":"service.name","value":{"stringValue":"json-app"}}]},"scopeLogs":[{"logRecords":[{"timeUnixNano":"1700000000000000000","severityNumber":17,"severityText":"ERROR","body":{"stringValue":"{\"arr\":[\"u1\",\"u2\"]}"}}]}]}]}"#;
+    let resp = client
+        .request(
+            Request::builder()
+                .method(Method::POST)
+                .uri(format!("http://{}/v1/logs", srv.http_addr))
+                .header(CONTENT_TYPE, "application/json; charset=utf-8")
+                .body(Full::new(Bytes::from_static(json_logs)))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+    let resp_body = resp.into_body().collect().await.unwrap().to_bytes();
+    assert_eq!(resp_body.as_ref(), br#"{"partialSuccess":{}}"#);
+
+    let json_traces = br#"{"resourceSpans":[{"resource":{"attributes":[{"key":"service.name","value":{"stringValue":"json-trace"}}]},"scopeSpans":[{"spans":[{"traceId":"0102030405060708090a0b0c0d0e0f10","spanId":"1112131415161718","name":"GET /health","startTimeUnixNano":"1700000000000000000","endTimeUnixNano":"1700000000050000000","status":{"code":2}}]}]}]}"#;
+    let r_tr = client
+        .request(
+            Request::builder()
+                .method(Method::POST)
+                .uri(format!("http://{}/v1/traces", srv.http_addr))
+                .header(CONTENT_TYPE, "application/json")
+                .body(Full::new(Bytes::from_static(json_traces)))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(r_tr.status(), StatusCode::OK);
+
+    let json_metrics = br#"{"resourceMetrics":[{"resource":{"attributes":[{"key":"service.name","value":{"stringValue":"json-met"}}]},"scopeMetrics":[{"metrics":[{"name":"req_count","gauge":{"dataPoints":[{"timeUnixNano":"1700000000000000000","asDouble":9.5}]}}]}]}]}"#;
+    let r_mt = client
+        .request(
+            Request::builder()
+                .method(Method::POST)
+                .uri(format!("http://{}/v1/metrics", srv.http_addr))
+                .header(CONTENT_TYPE, "application/json")
+                .body(Full::new(Bytes::from_static(json_metrics)))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(r_mt.status(), StatusCode::OK);
+
+    let r_bad_json = client
+        .request(
+            Request::builder()
+                .method(Method::POST)
+                .uri(format!("http://{}/v1/logs", srv.http_addr))
+                .header(CONTENT_TYPE, "application/json")
+                .body(Full::new(Bytes::from_static(b"{not-valid-json")))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(r_bad_json.status(), StatusCode::BAD_REQUEST);
+
+    let r_415 = client
+        .request(
+            Request::builder()
+                .method(Method::POST)
+                .uri(format!("http://{}/v1/logs", srv.http_addr))
+                .header(CONTENT_TYPE, "text/plain")
+                .body(Full::new(Bytes::from_static(b"hi")))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(r_415.status(), StatusCode::UNSUPPORTED_MEDIA_TYPE);
+
+    // 2. Zero-downtime live Source Hot-Reload + Unwind pipeline via POST /api/v1/config/apply
+    assert!(srv.current_source_addrs().gelf_udp.is_none());
+    let apply_body = r#"
+[sources.gelf]
+enabled = true
+udp_addr = "127.0.0.1:0"
+default_service = "gelf-hot"
+
+[pipelines]
+enabled = true
+[[pipelines.routes]]
+name = "unwind-gelf"
+filter = 'service == "gelf-hot"'
+pipeline = "p-unwind"
+[[pipelines.pipelines]]
+name = "p-unwind"
+steps = [
+  { type = "parse_json" },
+  { type = "unwind", field = "items", target = "body", max_items = 4 }
+]
+"#;
+    let r_apply = client
+        .request(
+            Request::builder()
+                .method(Method::POST)
+                .uri(format!("http://{}/api/v1/config/apply", srv.admin_addr))
+                .header(CONTENT_TYPE, "text/plain")
+                .body(Full::new(Bytes::from(apply_body)))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(r_apply.status(), StatusCode::OK);
+    let gelf_udp = srv
+        .current_source_addrs()
+        .gelf_udp
+        .expect("GELF UDP source should be live after zero-downtime hot-reload");
+
+    // Partial apply of SNMP must preserve the already-running GELF listener!
+    let snmp_apply = "[sources.snmp]\nenabled = true\nudp_addr = \"127.0.0.1:0\"\n";
+    let r_snmp = client
+        .request(
+            Request::builder()
+                .method(Method::POST)
+                .uri(format!("http://{}/api/v1/config/apply", srv.admin_addr))
+                .header(CONTENT_TYPE, "text/plain")
+                .body(Full::new(Bytes::from(snmp_apply)))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(r_snmp.status(), StatusCode::OK);
+    assert_eq!(srv.current_source_addrs().gelf_udp, Some(gelf_udp));
+    assert!(srv.current_source_addrs().snmp_udp.is_some());
+
+    // Send a GELF datagram with 2-item JSON array -> Unwind fans out into 2 live OTLP logs!
+    let udp = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    let gelf_pkt = br#"{"version":"1.1","host":"edge-1","short_message":"{\"items\":[\"unwound-a\",\"unwound-b\"]}"}"#;
+    udp.send_to(gelf_pkt, gelf_udp).await.unwrap();
+
+    tokio::time::sleep(Duration::from_millis(250)).await;
+    assert_eq!(
+        srv.source_metrics
+            .gelf_events
+            .load(std::sync::atomic::Ordering::Relaxed),
+        1
+    );
+
+    // Invalid source bind address is rejected with 400 while preserving running listeners!
+    let bad_src_apply = "[sources.gelf]\nenabled = true\nudp_addr = \"not-a-socket-addr\"\n";
+    let r_bad_src = client
+        .request(
+            Request::builder()
+                .method(Method::POST)
+                .uri(format!("http://{}/api/v1/config/apply", srv.admin_addr))
+                .header(CONTENT_TYPE, "text/plain")
+                .body(Full::new(Bytes::from(bad_src_apply)))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(r_bad_src.status(), StatusCode::BAD_REQUEST);
+    assert_eq!(srv.current_source_addrs().gelf_udp, Some(gelf_udp));
+
+    // Hot-disable GELF and confirm clean stop
+    let disable_gelf = "[sources.gelf]\nenabled = false\n";
+    let r_dis = client
+        .request(
+            Request::builder()
+                .method(Method::POST)
+                .uri(format!("http://{}/api/v1/config/apply", srv.admin_addr))
+                .header(CONTENT_TYPE, "text/plain")
+                .body(Full::new(Bytes::from(disable_gelf)))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(r_dis.status(), StatusCode::OK);
+    assert!(srv.current_source_addrs().gelf_udp.is_none());
+
+    srv.shutdown().await;
+
+    let bodies = cap.log_bodies.lock().unwrap();
+    assert!(
+        bodies.iter().any(|b| b == "unwound-a") && bodies.iter().any(|b| b == "unwound-b"),
+        "expected unwound-a and unwound-b in downstream logs: {bodies:?}"
+    );
+    // 1 OTLP/HTTP JSON metric datapoint + 3 RED metrics generated from the OTLP/HTTP JSON trace!
+    assert!(*cap.metric_datapoints.lock().unwrap() >= 1);
 }

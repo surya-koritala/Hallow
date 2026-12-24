@@ -26,7 +26,7 @@ use crate::obslog::{self, RateLimitedLog};
 use crate::pii::{PiiCache, PiiFirewall};
 use crate::pipeline::{PipelineEngine, PipelineVmState};
 use crate::red::{RedAggregator, RedStats};
-use crate::sources::{SourceAddresses, SourceMetrics, SourceSink, SpawnedSources};
+use crate::sources::{SourceAddresses, SourceMetrics, SourceSink, SourceSupervisor};
 use crate::tape::{EventKind, EventTape, FieldValue};
 use crate::tls::ReloadableServerTls;
 use crate::wire::{
@@ -819,6 +819,7 @@ pub struct ConfigReloader {
     logs_folding_enabled: Arc<AtomicBool>,
     transform_tx: watch::Sender<Arc<LiveTransformSnapshot>>,
     destinations_tx: watch::Sender<Arc<DestinationRouter>>,
+    sources: Arc<SourceSupervisor>,
     cardinality: Arc<CardinalityFirewall>,
     grpc_tls: ReloadableServerTls,
     http_tls: ReloadableServerTls,
@@ -871,6 +872,8 @@ impl ConfigReloader {
         };
         let has_destinations =
             toml::from_str::<toml::Table>(raw_toml).is_ok_and(|t| t.contains_key("destinations"));
+        let has_sources =
+            toml::from_str::<toml::Table>(raw_toml).is_ok_and(|t| t.contains_key("sources"));
         let mut merged = self.startup_cfg.clone();
         merged.logging = parsed.logging;
         merged.sampling = parsed.sampling;
@@ -895,6 +898,9 @@ impl ConfigReloader {
         merged.pipelines = parsed.pipelines;
         if has_destinations {
             merged.destinations = parsed.destinations;
+        }
+        if has_sources {
+            merged.sources = parsed.sources;
         }
         self.apply_validated(merged)
     }
@@ -964,6 +970,9 @@ impl ConfigReloader {
         }
         if table.contains_key("pipelines") {
             merged.pipelines = parsed.pipelines;
+        }
+        if let Some(src_val) = table.get("sources").and_then(toml::Value::as_table) {
+            merge_sources_partial(&mut merged.sources, &parsed.sources, src_val);
         }
         if table.contains_key("destinations") {
             if merge_destinations {
@@ -1083,6 +1092,7 @@ impl ConfigReloader {
         Ok(())
     }
 
+    #[allow(clippy::too_many_lines)]
     fn apply_validated(&self, next: HallowConfig) -> Result<(), String> {
         if let Err(diffs) = self.startup_cfg.check_reload_compatibility(&next) {
             self.metrics
@@ -1120,6 +1130,24 @@ impl ConfigReloader {
                 LogLevel::Warn,
                 "config_reload_failed",
                 &[("reason", "tls_reload"), ("error", &msg)],
+            );
+            return Err(msg);
+        }
+
+        let prev_sources = self
+            .current_cfg
+            .lock()
+            .map_or_else(|e| e.into_inner().sources.clone(), |g| g.sources.clone());
+        if next.sources != prev_sources
+            && let Err(msg) = self.sources.reload(&next.sources)
+        {
+            self.metrics
+                .config_reload_failures
+                .fetch_add(1, Ordering::Relaxed);
+            obslog::log_event(
+                LogLevel::Warn,
+                "config_reload_failed",
+                &[("reason", "sources_reload"), ("error", &msg)],
             );
             return Err(msg);
         }
@@ -1180,6 +1208,67 @@ impl ConfigReloader {
             &[("log_level", log_level), ("tls_enabled", tls_enabled)],
         );
         Ok(())
+    }
+}
+
+fn merge_sources_partial(
+    dst: &mut crate::sources::SourcesConfig,
+    src: &crate::sources::SourcesConfig,
+    src_table: &toml::Table,
+) {
+    if src_table.contains_key("syslog") {
+        dst.syslog = src.syslog.clone();
+    }
+    if src_table.contains_key("http") {
+        dst.http = src.http.clone();
+    }
+    if src_table.contains_key("statsd") {
+        dst.statsd = src.statsd.clone();
+    }
+    if src_table.contains_key("fluent") {
+        dst.fluent = src.fluent.clone();
+    }
+    if src_table.contains_key("splunk_s2s") {
+        dst.splunk_s2s = src.splunk_s2s.clone();
+    }
+    if src_table.contains_key("netflow") {
+        dst.netflow = src.netflow.clone();
+    }
+    if src_table.contains_key("beats") {
+        dst.beats = src.beats.clone();
+    }
+    if src_table.contains_key("kafka") {
+        dst.kafka = src.kafka.clone();
+    }
+    if src_table.contains_key("kinesis") {
+        dst.kinesis = src.kinesis.clone();
+    }
+    if src_table.contains_key("pubsub") {
+        dst.pubsub = src.pubsub.clone();
+    }
+    if src_table.contains_key("event_hubs") {
+        dst.event_hubs = src.event_hubs.clone();
+    }
+    if src_table.contains_key("nats") {
+        dst.nats = src.nats.clone();
+    }
+    if src_table.contains_key("metrics_line") {
+        dst.metrics_line = src.metrics_line.clone();
+    }
+    if src_table.contains_key("gelf") {
+        dst.gelf = src.gelf.clone();
+    }
+    if src_table.contains_key("snmp") {
+        dst.snmp = src.snmp.clone();
+    }
+    if src_table.contains_key("s3_sqs") {
+        dst.s3_sqs = src.s3_sqs.clone();
+    }
+    if src_table.contains_key("files") {
+        dst.files = src.files.clone();
+    }
+    if src_table.contains_key("collectors") {
+        dst.collectors.clone_from(&src.collectors);
     }
 }
 
@@ -1264,7 +1353,7 @@ pub struct RunningServer {
     shutdown_tx: Option<watch::Sender<bool>>,
     tasks: Vec<JoinHandle<()>>,
     worker_agent_task: Option<JoinHandle<()>>,
-    sources: Option<SpawnedSources>,
+    sources: Option<Arc<SourceSupervisor>>,
     peer_mesh: Option<Arc<PeerMesh>>,
     peer_mesh_tasks: Option<PeerMeshTasks>,
     engine_threads: Vec<std::thread::JoinHandle<()>>,
@@ -1300,6 +1389,13 @@ impl RunningServer {
         Arc::clone(self.destinations_rx.borrow().metrics())
     }
 
+    /// Return the live bound addresses of all active telemetry sources (updates on hot-reload).
+    pub fn current_source_addrs(&self) -> SourceAddresses {
+        self.sources
+            .as_ref()
+            .map_or_else(|| self.source_addrs.clone(), |s| s.addrs())
+    }
+
     /// Gracefully stop accepting requests, drain in-flight peer forwards, arena traces, RED metrics,
     /// Drain log summaries, hot exporter batches, and cold Parquet files before returning.
     pub async fn shutdown(mut self) {
@@ -1315,7 +1411,7 @@ impl RunningServer {
             let _ = agent_task.await;
         }
         if let Some(sources) = self.sources.take() {
-            sources.join().await;
+            sources.shutdown().await;
         }
         // Release exporter & peer_mesh handles held by ConfigReloader so worker tasks drain cleanly.
         self.reloader = None;
@@ -1890,22 +1986,6 @@ async fn start_with_config_path_inner(
 
     let (peer_mesh, peer_mesh_tasks) = init_peer_mesh(&cfg, &ingest_tx).await?;
     let cluster_metrics = Arc::clone(peer_mesh.metrics());
-    let reloader = Arc::new(ConfigReloader {
-        startup_cfg: cfg.clone(),
-        current_cfg: std::sync::Mutex::new(cfg.clone()),
-        config_path,
-        engine_tx,
-        logs_tx,
-        logs_folding_enabled: Arc::clone(&log_ingest_tx.folding_enabled),
-        transform_tx,
-        destinations_tx,
-        cardinality: Arc::clone(&cardinality),
-        grpc_tls: grpc_tls.clone(),
-        http_tls: http_tls.clone(),
-        exporter: exporter_handle.clone(),
-        peer_mesh: Arc::clone(&peer_mesh),
-        metrics: Arc::clone(&metrics),
-    });
 
     let capture = Arc::new(LiveCaptureHub::new(cfg.control_plane.capture_capacity));
     let source_metrics = Arc::new(SourceMetrics::default());
@@ -1916,8 +1996,30 @@ async fn start_with_config_path_inner(
         metrics: Arc::clone(&metrics),
         capture: Arc::clone(&capture),
     });
-    let sources = SpawnedSources::spawn(&cfg.sources, &source_sink, &source_metrics, &shutdown_rx)?;
-    let source_addrs = sources.addrs.clone();
+    let sources = Arc::new(SourceSupervisor::spawn(
+        &cfg.sources,
+        source_sink,
+        Arc::clone(&source_metrics),
+    )?);
+    let source_addrs = sources.addrs();
+
+    let reloader = Arc::new(ConfigReloader {
+        startup_cfg: cfg.clone(),
+        current_cfg: std::sync::Mutex::new(cfg.clone()),
+        config_path,
+        engine_tx,
+        logs_tx,
+        logs_folding_enabled: Arc::clone(&log_ingest_tx.folding_enabled),
+        transform_tx,
+        destinations_tx,
+        sources: Arc::clone(&sources),
+        cardinality: Arc::clone(&cardinality),
+        grpc_tls: grpc_tls.clone(),
+        http_tls: http_tls.clone(),
+        exporter: exporter_handle.clone(),
+        peer_mesh: Arc::clone(&peer_mesh),
+        metrics: Arc::clone(&metrics),
+    });
 
     let ingress_ctx = build_ingress_context(
         &cfg,
@@ -2577,43 +2679,49 @@ fn process_log_shard_batch(
             );
         }
 
-        let svc_changed = encode_transformed_log_record(
-            &tx_ctx.tape,
-            ev_idx,
-            &log,
-            &mut tx_ctx.record_buf,
-            &mut tx_ctx.resource_buf,
-            &mut tx_ctx.tmp_any,
-            &mut tx_ctx.tmp_kv,
-        );
-        let Some(ev_meta) = tx_ctx.tape.event(ev_idx) else {
-            return;
-        };
-        let transformed = LogRecordView {
-            time_unix_nano: ev_meta.timestamp_ns,
-            observed_time_unix_nano: log.observed_time_unix_nano,
-            severity_number: ev_meta.severity,
-            severity_text: log.severity_text,
-            service_name: tx_ctx.tape.slice(ev_meta.service),
-            body: tx_ctx.tape.slice(ev_meta.body),
-            trace_id: log.trace_id,
-            span_id: log.span_id,
-            raw_resource: if svc_changed {
-                &tx_ctx.resource_buf
-            } else {
-                log.raw_resource
-            },
-            raw_scope: log.raw_scope,
-            raw_log_record: &tx_ctx.record_buf,
-        };
-        folder.ingest_log(&transformed, now_ns, &mut |ev| {
-            framer.push(&ev);
-            if framer.should_flush()
-                && let Some(item) = framer.take_batch()
-            {
-                pending_out.push(item);
+        let out_len = tx_ctx.tape.len();
+        for out_idx in 0..out_len {
+            let Some(ev_meta) = tx_ctx.tape.event(out_idx).copied() else {
+                continue;
+            };
+            if ev_meta.dropped {
+                continue;
             }
-        });
+            let svc_changed = encode_transformed_log_record(
+                &tx_ctx.tape,
+                out_idx,
+                &log,
+                &mut tx_ctx.record_buf,
+                &mut tx_ctx.resource_buf,
+                &mut tx_ctx.tmp_any,
+                &mut tx_ctx.tmp_kv,
+            );
+            let transformed = LogRecordView {
+                time_unix_nano: ev_meta.timestamp_ns,
+                observed_time_unix_nano: log.observed_time_unix_nano,
+                severity_number: ev_meta.severity,
+                severity_text: log.severity_text,
+                service_name: tx_ctx.tape.slice(ev_meta.service),
+                body: tx_ctx.tape.slice(ev_meta.body),
+                trace_id: log.trace_id,
+                span_id: log.span_id,
+                raw_resource: if svc_changed {
+                    &tx_ctx.resource_buf
+                } else {
+                    log.raw_resource
+                },
+                raw_scope: log.raw_scope,
+                raw_log_record: &tx_ctx.record_buf,
+            };
+            folder.ingest_log(&transformed, now_ns, &mut |ev| {
+                framer.push(&ev);
+                if framer.should_flush()
+                    && let Some(item) = framer.take_batch()
+                {
+                    pending_out.push(item);
+                }
+            });
+        }
     });
     if res.is_err() {
         metrics.wire_scan_errors.fetch_add(1, Ordering::Relaxed);
@@ -3027,6 +3135,7 @@ async fn dispatch_otlp_payload(
     }
 }
 
+#[allow(clippy::too_many_lines)]
 async fn handle_http_otlp(
     req: Request<Incoming>,
     ctx: IngressContext,
@@ -3046,13 +3155,20 @@ async fn handle_http_otlp(
         .get(CONTENT_TYPE)
         .and_then(|v| v.to_str().ok())
         .unwrap_or("");
-    if !content_type.starts_with("application/x-protobuf") {
+    let ct_media = content_type
+        .split(';')
+        .next()
+        .unwrap_or("")
+        .trim()
+        .to_ascii_lowercase();
+    let is_json = ct_media == "application/json";
+    if !is_json && ct_media != "application/x-protobuf" {
         ctx.metrics
             .requests_rejected_invalid
             .fetch_add(1, Ordering::Relaxed);
         return Ok(http_text_response(
             StatusCode::UNSUPPORTED_MEDIA_TYPE,
-            "expected application/x-protobuf",
+            "expected application/x-protobuf or application/json",
         ));
     }
 
@@ -3109,8 +3225,35 @@ async fn handle_http_otlp(
         }
     };
 
-    match dispatch_otlp_payload(kind, decoded, is_forwarded, &ctx).await {
-        DispatchOutcome::Accepted => Ok(http_proto_ok()),
+    let wire_payload = if is_json {
+        let transcoded = match kind {
+            ExportKind::Traces => crate::otlp_json::transcode_otlp_json_traces(&decoded),
+            ExportKind::Logs => crate::otlp_json::transcode_otlp_json_logs(&decoded),
+            ExportKind::Metrics => crate::otlp_json::transcode_otlp_json_metrics(&decoded),
+        };
+        match transcoded {
+            Ok(bytes) => bytes,
+            Err(msg) => {
+                ctx.metrics
+                    .requests_rejected_invalid
+                    .fetch_add(1, Ordering::Relaxed);
+                let mut resp = Response::new(Full::new(Bytes::from(msg)));
+                *resp.status_mut() = StatusCode::BAD_REQUEST;
+                resp.headers_mut()
+                    .insert(CONTENT_TYPE, HeaderValue::from_static("text/plain"));
+                return Ok(resp);
+            }
+        }
+    } else {
+        decoded
+    };
+
+    match dispatch_otlp_payload(kind, wire_payload, is_forwarded, &ctx).await {
+        DispatchOutcome::Accepted => Ok(if is_json {
+            http_otlp_json_ok()
+        } else {
+            http_proto_ok()
+        }),
         DispatchOutcome::InvalidMetrics => Ok(http_text_response(
             StatusCode::BAD_REQUEST,
             "invalid OTLP metrics protobuf",
@@ -3119,6 +3262,14 @@ async fn handle_http_otlp(
             Ok(http_text_response(StatusCode::TOO_MANY_REQUESTS, msg))
         }
     }
+}
+
+fn http_otlp_json_ok() -> Response<Full<Bytes>> {
+    let mut resp = Response::new(Full::new(Bytes::from_static(b"{\"partialSuccess\":{}}")));
+    *resp.status_mut() = StatusCode::OK;
+    resp.headers_mut()
+        .insert(CONTENT_TYPE, HeaderValue::from_static("application/json"));
+    resp
 }
 
 fn http_proto_ok() -> Response<Full<Bytes>> {
@@ -4179,5 +4330,59 @@ mod tests {
         // Non-reuseport socket must block reuseport bind on the same port (EADDRINUSE).
         let conflict = bind_multi_listeners(single_addr, 2, true);
         assert!(conflict.is_err());
+    }
+
+    #[test]
+    fn merge_sources_partial_overlays_all_eighteen_sections() {
+        let raw = r#"
+[sources.syslog]
+default_service = "s1"
+[sources.http]
+default_service = "s2"
+[sources.statsd]
+default_service = "s3"
+[sources.fluent]
+default_service = "s4"
+[sources.splunk_s2s]
+default_service = "s5"
+[sources.netflow]
+default_service = "s6"
+[sources.beats]
+default_service = "s7"
+[sources.kafka]
+default_service = "s8"
+[sources.kinesis]
+default_service = "s9"
+[sources.pubsub]
+default_service = "s10"
+[sources.event_hubs]
+default_service = "s11"
+[sources.nats]
+default_service = "s12"
+[sources.metrics_line]
+default_service = "s13"
+[sources.gelf]
+default_service = "s14"
+[sources.snmp]
+default_service = "s15"
+[sources.s3_sqs]
+default_service = "s16"
+[sources.files]
+default_service = "s17"
+[[sources.collectors]]
+name = "c1"
+"#;
+        let tbl: toml::Table = toml::from_str(raw).unwrap();
+        let parsed = HallowConfig::from_toml_str(raw).unwrap();
+        let mut dst = crate::sources::SourcesConfig::default();
+        merge_sources_partial(
+            &mut dst,
+            &parsed.sources,
+            tbl["sources"].as_table().unwrap(),
+        );
+        assert_eq!(dst.syslog.default_service, "s1");
+        assert_eq!(dst.nats.default_service, "s12");
+        assert_eq!(dst.files.default_service, "s17");
+        assert_eq!(dst.collectors.len(), 1);
     }
 }

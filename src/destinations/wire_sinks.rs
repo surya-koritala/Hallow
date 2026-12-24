@@ -200,6 +200,7 @@ async fn connect_wire_tcp(cfg: &DestinationConfig, addr: &str) -> std::io::Resul
 }
 
 /// Deliver an OTLP log batch directly to Kafka / Redpanda via `Produce v3` (`RecordBatch v2`).
+#[allow(clippy::too_many_lines)]
 pub async fn send_kafka_batch(cfg: &DestinationConfig, otlp_payload: &Bytes) -> WireDeliverOutcome {
     let logs = extract_otlp_logs(otlp_payload);
     if logs.is_empty() {
@@ -217,10 +218,26 @@ pub async fn send_kafka_batch(cfg: &DestinationConfig, otlp_payload: &Bytes) -> 
     if broker.is_empty() {
         return WireDeliverOutcome::Failed("missing kafka broker address".to_owned());
     }
-    let topic = if cfg.topic.trim().is_empty() {
+    let raw_topic = if cfg.topic.trim().is_empty() {
         "hallow-events"
     } else {
         cfg.topic.trim()
+    };
+    let topic_owned;
+    let topic = if crate::expr::has_template_vars(raw_topic) {
+        let first = &logs[0];
+        topic_owned = crate::expr::interpolate_template(
+            raw_topic,
+            |k| match k {
+                "service" | "service.name" => Some(first.service_name.as_str()),
+                "severity" | "level" => Some(first.severity_text.as_str()),
+                _ => None,
+            },
+            "hallow-events",
+        );
+        topic_owned.as_str()
+    } else {
+        raw_topic
     };
     let timeout = Duration::from_millis(cfg.timeout_ms.clamp(200, 60_000));
     let record_batch = encode_kafka_record_batch_v2(&logs, &cfg.compression);
@@ -291,6 +308,65 @@ pub async fn send_kafka_batch(cfg: &DestinationConfig, otlp_payload: &Bytes) -> 
         Ok(Ok((events, bytes))) => WireDeliverOutcome::Delivered { events, bytes },
         Ok(Err(e)) => WireDeliverOutcome::Failed(e),
         Err(_) => WireDeliverOutcome::Failed("kafka produce timeout".to_owned()),
+    }
+}
+
+/// Deliver an OTLP log batch directly to a `NATS` / `JetStream` broker (`PUB <subject>`),
+/// supporting dynamic `${service}` / `${severity}` subject interpolation.
+pub async fn send_nats_batch(cfg: &DestinationConfig, otlp_payload: &Bytes) -> WireDeliverOutcome {
+    let logs = extract_otlp_logs(otlp_payload);
+    if logs.is_empty() {
+        return WireDeliverOutcome::Delivered {
+            events: 0,
+            bytes: 0,
+        };
+    }
+    let addr = cfg
+        .brokers
+        .first()
+        .map(String::as_str)
+        .filter(|s| !s.is_empty())
+        .unwrap_or(cfg.endpoint.trim());
+    if addr.is_empty() {
+        return WireDeliverOutcome::Failed("missing NATS server address".to_owned());
+    }
+    let raw_subj = if cfg.topic.trim().is_empty() {
+        "hallow.events"
+    } else {
+        cfg.topic.trim()
+    };
+    let subj_owned;
+    let subject = if crate::expr::has_template_vars(raw_subj) {
+        let first = &logs[0];
+        subj_owned = crate::expr::interpolate_template(
+            raw_subj,
+            |k| match k {
+                "service" | "service.name" => Some(first.service_name.as_str()),
+                "severity" | "level" => Some(first.severity_text.as_str()),
+                _ => None,
+            },
+            "hallow.events",
+        );
+        subj_owned.as_str()
+    } else {
+        raw_subj
+    };
+    let token = resolve_secret(&cfg.token_env, &cfg.token);
+    let timeout = Duration::from_millis(cfg.timeout_ms.clamp(200, 60_000));
+    match crate::sources::extra_protocols::nats_publish_batch(
+        addr,
+        subject,
+        token.as_deref(),
+        &logs,
+        timeout,
+    )
+    .await
+    {
+        Ok(events) => WireDeliverOutcome::Delivered {
+            events,
+            bytes: otlp_payload.len(),
+        },
+        Err(reason) => WireDeliverOutcome::Failed(reason),
     }
 }
 
@@ -1039,5 +1115,71 @@ mod tests {
             .await
             .is_err()
         );
+    }
+
+    #[tokio::test]
+    async fn nats_destination_live_publish_and_dynamic_subject_routing() {
+        let mut enc = crate::sources::OtlpLogBatchEncoder::new("t");
+        enc.push_record(
+            b"checkout",
+            1_700_000_000_000_000_000,
+            17,
+            b"ERROR",
+            b"card fail",
+            &[],
+        );
+        let (wire, _) = enc.finish().unwrap();
+
+        assert!(matches!(
+            send_nats_batch(&DestinationConfig::default(), &Bytes::new()).await,
+            WireDeliverOutcome::Delivered { events: 0, .. }
+        ));
+        assert!(matches!(
+            send_nats_batch(&DestinationConfig::default(), &wire).await,
+            WireDeliverOutcome::Failed(_)
+        ));
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let received = Arc::new(std::sync::Mutex::new(String::new()));
+        let rec_clone = Arc::clone(&received);
+        let broker = tokio::spawn(async move {
+            if let Ok((mut s, _)) = listener.accept().await {
+                let _ = s
+                    .write_all(b"INFO {\"server_id\":\"test\",\"version\":\"2.10\"}\r\n")
+                    .await;
+                let mut buf = vec![0u8; 2048];
+                let mut total = String::new();
+                while let Ok(n) = s.read(&mut buf).await {
+                    if n == 0 {
+                        break;
+                    }
+                    total.push_str(&String::from_utf8_lossy(&buf[..n]));
+                    if total.contains("card fail") {
+                        break;
+                    }
+                }
+                *rec_clone.lock().unwrap() = total;
+            }
+        });
+
+        let cfg = DestinationConfig {
+            name: "nats-out".to_owned(),
+            kind: crate::destinations::DestinationKind::Nats,
+            endpoint: addr.to_string(),
+            topic: "telemetry.${service}.${severity}".to_owned(),
+            token: "nats-secret".to_owned(),
+            timeout_ms: 2_000,
+            ..Default::default()
+        };
+        let res = send_nats_batch(&cfg, &wire).await;
+        assert!(matches!(
+            res,
+            WireDeliverOutcome::Delivered { events: 1, .. }
+        ));
+        broker.await.unwrap();
+        let seen = received.lock().unwrap();
+        assert!(seen.contains("PUB telemetry.checkout.ERROR "));
+        assert!(seen.contains("card fail"));
     }
 }

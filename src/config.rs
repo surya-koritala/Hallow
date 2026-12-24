@@ -1376,6 +1376,40 @@ impl HallowConfig {
                 "sources.kafka requires non-empty brokers and topics when enabled".to_owned(),
             );
         }
+        if s.kafka.enabled
+            && s.kafka.value_format.trim().eq_ignore_ascii_case("avro")
+            && !is_valid_http_endpoint(&s.kafka.schema_registry_url)
+        {
+            errors.push(
+                "sources.kafka.schema_registry_url must be a valid http:// or https:// URL when value_format = \"avro\""
+                    .to_owned(),
+            );
+        }
+        if s.nats.enabled && (s.nats.addr.trim().is_empty() || s.nats.subjects.is_empty()) {
+            errors
+                .push("sources.nats requires non-empty addr and subjects when enabled".to_owned());
+        }
+        if s.metrics_line.enabled
+            && s.metrics_line.http_addr.trim().is_empty()
+            && s.metrics_line.graphite_tcp_addr.trim().is_empty()
+        {
+            errors.push(
+                "sources.metrics_line requires http_addr or graphite_tcp_addr when enabled"
+                    .to_owned(),
+            );
+        }
+        if s.gelf.enabled
+            && s.gelf.udp_addr.trim().is_empty()
+            && s.gelf.tcp_addr.trim().is_empty()
+            && s.gelf.http_addr.trim().is_empty()
+        {
+            errors.push(
+                "sources.gelf requires udp_addr, tcp_addr, or http_addr when enabled".to_owned(),
+            );
+        }
+        if s.snmp.enabled && s.snmp.udp_addr.trim().is_empty() {
+            errors.push("sources.snmp.udp_addr must be non-empty when enabled".to_owned());
+        }
         if s.s3_sqs.enabled && s.s3_sqs.sqs_queue_url.trim().is_empty() {
             errors.push("sources.s3_sqs.sqs_queue_url must be non-empty when enabled".to_owned());
         }
@@ -1447,6 +1481,17 @@ impl HallowConfig {
                 errors.push(format!(
                     "destination '{name}' has invalid wal_mode '{}' (expected off, backpressure, or always)",
                     dest.wal_mode
+                ));
+            }
+            if dest.kind == crate::destinations::DestinationKind::Clickhouse
+                && !matches!(
+                    dest.format.trim().to_ascii_lowercase().as_str(),
+                    "" | "json_each_row" | "row_binary"
+                )
+            {
+                errors.push(format!(
+                    "clickhouse destination '{name}' has invalid format '{}' (expected json_each_row or row_binary)",
+                    dest.format
                 ));
             }
         }
@@ -2062,6 +2107,27 @@ pipeline = "missing"
             r#"
 [sources.kafka]
 enabled = true
+value_format = "avro"
+schema_registry_url = "ftp://bad"
+
+[sources.nats]
+enabled = true
+addr = ""
+
+[sources.metrics_line]
+enabled = true
+http_addr = ""
+graphite_tcp_addr = ""
+
+[sources.gelf]
+enabled = true
+udp_addr = ""
+tcp_addr = ""
+http_addr = ""
+
+[sources.snmp]
+enabled = true
+udp_addr = ""
 
 [sources.s3_sqs]
 enabled = true
@@ -2087,7 +2153,7 @@ url = ""
         let Err(ConfigError::Validation(src_errs)) = bad_sources else {
             panic!("expected sources Validation error");
         };
-        assert_eq!(src_errs.len(), 7);
+        assert_eq!(src_errs.len(), 12);
 
         // Destinations validation error branches + reload immutability + hot_export.enabled = false
         let bad_dests = HallowConfig::from_toml_str(
@@ -2117,6 +2183,12 @@ wal_mode = "bogus"
 [[destinations.destinations]]
 name = "d1"
 endpoint = "http://127.0.0.1:8123"
+
+[[destinations.destinations]]
+name = "ch_bad"
+kind = "clickhouse"
+endpoint = "http://127.0.0.1:8123"
+format = "xml"
 
 [[destinations.routes]]
 name = "bad_r"

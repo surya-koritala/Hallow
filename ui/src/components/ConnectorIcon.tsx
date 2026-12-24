@@ -18,6 +18,8 @@ export interface ConnectorInfo {
   isKafka?: boolean;
   isSyslog?: boolean;
   isColdLake?: boolean;
+  hasWireFormat?: boolean;
+  liveApplySource?: boolean;
 }
 
 export const CONNECTOR_CATALOG: ConnectorInfo[] = [
@@ -27,8 +29,8 @@ export const CONNECTOR_CATALOG: ConnectorInfo[] = [
     name: 'ClickHouse',
     shortName: 'ClickHouse',
     category: 'destination',
-    protocol: 'HTTP · JSONEachRow',
-    summary: 'Columnar OLAP sink with native Zstd/Gzip compression and batched inserts.',
+    protocol: 'HTTP · JSONEachRow / RowBinary',
+    summary: 'Columnar OLAP sink with JSONEachRow or native LEB128 RowBinary and Zstd batches.',
     defaultEndpoint: 'http://127.0.0.1:8123',
     defaultCompression: 'zstd',
     defaultAuthMode: 'basic',
@@ -37,6 +39,7 @@ export const CONNECTOR_CATALOG: ConnectorInfo[] = [
     defaultDatabase: 'default',
     resourceLabel: 'Table',
     defaultResource: 'hallow_logs',
+    hasWireFormat: true,
   },
   {
     id: 'kafka',
@@ -323,6 +326,20 @@ export const CONNECTOR_CATALOG: ConnectorInfo[] = [
     defaultTokenEnv: 'AZURE_EVENT_HUBS_KEY',
   },
   {
+    id: 'nats',
+    name: 'NATS / JetStream',
+    shortName: 'NATS',
+    category: 'destination',
+    protocol: 'TCP / TLS · Native PUB',
+    summary: 'Pure-Rust NATS publisher with dynamic ${service} subject routing and token auth.',
+    defaultEndpoint: '127.0.0.1:4222',
+    defaultCompression: 'none',
+    defaultAuthMode: 'bearer',
+    defaultTokenEnv: 'NATS_AUTH_TOKEN',
+    resourceLabel: 'Subject',
+    defaultResource: 'telemetry.${service}',
+  },
+  {
     id: 'webhook',
     name: 'Custom Webhook',
     shortName: 'Webhook',
@@ -465,6 +482,70 @@ export const CONNECTOR_CATALOG: ConnectorInfo[] = [
     defaultTokenEnv: 'AZURE_EVENT_HUBS_CONN_STR',
     resourceLabel: 'Event Hub',
     defaultResource: 'telemetry',
+  },
+  {
+    id: 'src_nats',
+    name: 'NATS / JetStream Subscriber',
+    shortName: 'NATS In',
+    category: 'source',
+    protocol: 'TCP / TLS · SUB / HMSG',
+    summary: 'Native pure-Rust NATS subscriber with queue groups, headers, and reconnects.',
+    defaultEndpoint: '127.0.0.1:4222',
+    defaultCompression: 'none',
+    defaultAuthMode: 'bearer',
+    defaultTokenEnv: 'NATS_AUTH_TOKEN',
+    resourceLabel: 'Subject',
+    defaultResource: 'app.logs.>',
+  },
+  {
+    id: 'src_metrics_line',
+    name: 'InfluxDB / Graphite Metrics',
+    shortName: 'Influx / Graphite',
+    category: 'source',
+    protocol: 'HTTP /write · TCP :2003',
+    summary: 'Ingest InfluxDB Line Protocol (/api/v2/write) and Graphite plaintext metrics.',
+    defaultEndpoint: '0.0.0.0:8086',
+    defaultCompression: 'gzip',
+    defaultAuthMode: 'none',
+    defaultTokenEnv: '',
+    resourceLabel: 'Graphite TCP Addr',
+    defaultResource: '0.0.0.0:2003',
+  },
+  {
+    id: 'src_gelf',
+    name: 'GELF (Graylog)',
+    shortName: 'GELF In',
+    category: 'source',
+    protocol: 'UDP Chunked · TCP · HTTP',
+    summary: 'Graylog Extended Log Format receiver supporting gzip/zlib and chunk reassembly.',
+    defaultEndpoint: '0.0.0.0:12201',
+    defaultCompression: 'gzip',
+    defaultAuthMode: 'none',
+    defaultTokenEnv: '',
+  },
+  {
+    id: 'src_snmp',
+    name: 'SNMP Traps v1 / v2c',
+    shortName: 'SNMP Traps',
+    category: 'source',
+    protocol: 'UDP · ASN.1 BER :1162',
+    summary: 'Pure-Rust ASN.1 BER decoder for network router, switch, and firewall SNMP traps.',
+    defaultEndpoint: '0.0.0.0:1162',
+    defaultCompression: 'none',
+    defaultAuthMode: 'none',
+    defaultTokenEnv: '',
+  },
+  {
+    id: 'src_wef',
+    name: 'Windows Event Forwarding',
+    shortName: 'WEF / EVTX',
+    category: 'source',
+    protocol: 'HTTP · /wef & WinRM SOAP',
+    summary: 'Pure-Rust XML & WinRM SOAP Windows Event Log collector with entity-bomb defense.',
+    defaultEndpoint: '0.0.0.0:8088',
+    defaultCompression: 'gzip',
+    defaultAuthMode: 'bearer',
+    defaultTokenEnv: 'WEF_BEARER_TOKEN',
   },
 ];
 
@@ -805,6 +886,74 @@ export function ConnectorIcon(props: ConnectorIconProps) {
             <rect x="15.5" y="10.8" width="3.5" height="2.4" rx="1" fill="#50E6FF" />
             <rect x="5" y="15.1" width="6" height="2.4" rx="1" fill="#50E6FF" />
             <rect x="12.5" y="15.1" width="6.5" height="2.4" rx="1" fill="#0078D4" />
+          </svg>
+        </Match>
+
+        {/* NATS / JetStream: emerald & sky geometric N mark */}
+        <Match when={k() === 'nats'}>
+          <svg width={s()} height={s()} viewBox="0 0 24 24" fill="none">
+            <rect width="24" height="24" rx="5.5" fill="#132533" />
+            <path d="M5.5 6.5h6.5v11H5.5v-11Z" fill="#27AAE1" />
+            <path d="M12 6.5h6.5v11H12v-11Z" fill="#34A574" />
+            <path
+              d="M8.5 14.5v-5l7 5v-5"
+              stroke="#FFFFFF"
+              stroke-width="2"
+              stroke-linecap="round"
+              stroke-linejoin="round"
+            />
+          </svg>
+        </Match>
+
+        {/* InfluxDB / Graphite: violet time-series line */}
+        <Match when={k() === 'metrics_line'}>
+          <svg width={s()} height={s()} viewBox="0 0 24 24" fill="none">
+            <rect width="24" height="24" rx="5.5" fill="#1B1234" />
+            <path
+              d="M5 16.5 9.5 11l3.5 3 6-7"
+              stroke="#C084FC"
+              stroke-width="2"
+              stroke-linecap="round"
+              stroke-linejoin="round"
+            />
+            <circle cx="9.5" cy="11" r="1.6" fill="#22D3EE" />
+            <circle cx="13" cy="14" r="1.6" fill="#22D3EE" />
+            <circle cx="19" cy="7" r="1.8" fill="#F472B6" />
+          </svg>
+        </Match>
+
+        {/* GELF / Graylog: crisp crimson-slate log packet */}
+        <Match when={k() === 'gelf'}>
+          <svg width={s()} height={s()} viewBox="0 0 24 24" fill="none">
+            <rect width="24" height="24" rx="5.5" fill="#251319" />
+            <rect x="5.5" y="6.5" width="13" height="3" rx="1.2" fill="#FF3633" />
+            <rect x="5.5" y="10.8" width="9.5" height="2.6" rx="1.1" fill="#F9FAFB" />
+            <rect x="5.5" y="14.7" width="11.5" height="2.6" rx="1.1" fill="#9CA3AF" />
+          </svg>
+        </Match>
+
+        {/* SNMP Traps: network signal beacon */}
+        <Match when={k() === 'snmp'}>
+          <svg width={s()} height={s()} viewBox="0 0 24 24" fill="none">
+            <rect width="24" height="24" rx="5.5" fill="#0F2329" />
+            <circle cx="12" cy="14.5" r="2.2" fill="#38BDF8" />
+            <path
+              d="M8.5 11.2a5 5 0 0 1 7 0M6 8.6a8.5 8.5 0 0 1 12 0"
+              stroke="#7DD3FC"
+              stroke-width="1.8"
+              stroke-linecap="round"
+            />
+          </svg>
+        </Match>
+
+        {/* Windows Event Forwarding: clean azure 4-pane emblem */}
+        <Match when={k() === 'wef'}>
+          <svg width={s()} height={s()} viewBox="0 0 24 24" fill="none">
+            <rect width="24" height="24" rx="5.5" fill="#0C213A" />
+            <rect x="5.5" y="5.5" width="5.8" height="5.8" rx="0.8" fill="#38BDF8" />
+            <rect x="12.7" y="5.5" width="5.8" height="5.8" rx="0.8" fill="#0EA5E9" />
+            <rect x="5.5" y="12.7" width="5.8" height="5.8" rx="0.8" fill="#0EA5E9" />
+            <rect x="12.7" y="12.7" width="5.8" height="5.8" rx="0.8" fill="#38BDF8" />
           </svg>
         </Match>
       </Switch>

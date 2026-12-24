@@ -39,6 +39,7 @@ export default function ConnectionsView(props: ConnectionsViewProps) {
   const [authMode, setAuthMode] = createSignal('auto');
   const [tokenEnv, setTokenEnv] = createSignal('CLICKHOUSE_PASSWORD');
   const [compression, setCompression] = createSignal('zstd');
+  const [wireFormat, setWireFormat] = createSignal<'json_each_row' | 'row_binary'>('json_each_row');
   const [dlqUri, setDlqUri] = createSignal('file:///var/lib/hallow/dlq');
   const [syslogProto, setSyslogProto] = createSignal<'tcp' | 'udp'>('tcp');
   const [modalTesting, setModalTesting] = createSignal(false);
@@ -87,6 +88,7 @@ export default function ConnectionsView(props: ConnectionsViewProps) {
     setAuthMode(info.defaultAuthMode);
     setTokenEnv(info.defaultTokenEnv);
     setCompression(info.defaultCompression);
+    setWireFormat('json_each_row');
     setDlqUri('');
     setSyslogProto('tcp');
     setModalProbe(null);
@@ -266,6 +268,48 @@ event_hub = "${resource().trim() || 'telemetry'}"${tok ? `\nconnection_string_en
 default_service = "${name}"
 `;
       }
+      if (c.id === 'src_nats') {
+        return `# NATS / JetStream Subscriber (Zero-Downtime Hot-Reloadable)
+[sources.nats]
+enabled = true
+addr = "${ep}"
+subjects = ["${resource().trim() || 'app.logs.>'}"]${tok ? `\nauth_token_env = "${tok}"` : ''}
+default_service = "${name}"
+`;
+      }
+      if (c.id === 'src_metrics_line') {
+        const graphite = resource().trim();
+        return `# InfluxDB Line Protocol (/write, /api/v2/write) & Graphite Plaintext
+[sources.metrics_line]
+enabled = true
+http_addr = "${ep}"${graphite ? `\ngraphite_tcp_addr = "${graphite}"` : ''}
+default_service = "${name}"
+`;
+      }
+      if (c.id === 'src_gelf') {
+        return `# GELF (Graylog Extended Log Format) Receiver
+[sources.gelf]
+enabled = true
+udp_addr = "${ep}"
+default_service = "${name}"
+`;
+      }
+      if (c.id === 'src_snmp') {
+        return `# SNMP Traps v1 / v2c (ASN.1 BER UDP Receiver)
+[sources.snmp]
+enabled = true
+udp_addr = "${ep}"
+default_service = "${name}"
+`;
+      }
+      if (c.id === 'src_wef') {
+        return `# Windows Event Forwarding (HTTP /wef & WinRM SOAP)
+[sources.http]
+enabled = true
+addr = "${ep}"${tok ? `\nbearer_token_env = "${tok}"` : ''}
+default_service = "${name}"
+`;
+      }
       return `# Fluent Forward MessagePack Receiver
 [sources.fluent]
 enabled = true
@@ -305,10 +349,13 @@ default_service = "${name}"
       const key =
         c.id === 'splunk_hec' || c.id === 'elastic_bulk'
           ? 'index'
-          : c.id === 'kinesis'
+          : c.id === 'kinesis' || c.id === 'nats'
             ? 'topic'
             : 'table';
       lines.push(`${key} = "${resource().trim()}"`);
+    }
+    if (c.hasWireFormat && wireFormat() === 'row_binary') {
+      lines.push('format = "row_binary"');
     }
     if (c.isSyslog) {
       lines.push(`syslog_protocol = "${syslogProto()}"`);
@@ -331,9 +378,16 @@ default_service = "${name}"
     return `${lines.join('\n')}\n`;
   });
 
+  const canApplyLive = () => {
+    const c = activeConnector();
+    if (c.isColdLake) return false;
+    if (c.category === 'source') return c.id !== 'src_otlp';
+    return true;
+  };
+
   async function applyConnectionLive() {
     const c = activeConnector();
-    if (c.category !== 'destination' || c.isColdLake) {
+    if (!canApplyLive()) {
       downloadToml();
       return;
     }
@@ -749,6 +803,38 @@ default_service = "${name}"
               </div>
             </Show>
 
+            <Show when={activeConnector().hasWireFormat}>
+              <fieldset class="field" style="border: 0; padding: 0; margin: 0">
+                <legend style="font-size: 12px; color: var(--text-secondary); margin-block-end: 6px">
+                  Wire Payload Format
+                </legend>
+                <div class="row" style="gap: 14px">
+                  <label class="row" for="cs-fmt-json" style="gap: 6px; cursor: pointer">
+                    <input
+                      id="cs-fmt-json"
+                      type="radio"
+                      name="wire_format"
+                      value="json_each_row"
+                      checked={wireFormat() === 'json_each_row'}
+                      onChange={() => setWireFormat('json_each_row')}
+                    />
+                    <span>JSONEachRow</span>
+                  </label>
+                  <label class="row" for="cs-fmt-bin" style="gap: 6px; cursor: pointer">
+                    <input
+                      id="cs-fmt-bin"
+                      type="radio"
+                      name="wire_format"
+                      value="row_binary"
+                      checked={wireFormat() === 'row_binary'}
+                      onChange={() => setWireFormat('row_binary')}
+                    />
+                    <span>RowBinary (LEB128 native)</span>
+                  </label>
+                </div>
+              </fieldset>
+            </Show>
+
             <Show when={activeConnector().isSyslog}>
               <div class="field">
                 <label for="cs-syslog-proto">Transport Protocol</label>
@@ -908,7 +994,7 @@ default_service = "${name}"
               Stage Canary…
             </button>
           </Show>
-          <Show when={activeConnector().category === 'destination' && !activeConnector().isColdLake}>
+          <Show when={canApplyLive()}>
             <button
               type="button"
               class="btn btn-primary"
