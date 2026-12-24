@@ -277,4 +277,29 @@ fn hot_path_wire_scan_performs_zero_heap_allocations() {
         "PiiFirewall clean pass-through + NIST FF1 redaction allocated {} time(s)!",
         after_pii - before_pii
     );
+
+    // Also prove CSV lookup + Threat-Intel IOC CIDR & domain lookup perform ZERO heap allocs!
+    let csv_tbl = hallow::lookup::CsvLookupTable::from_csv_bytes(
+        "hosts",
+        b"host,env,tier\nweb-01,prod,1\nweb-02,staging,2\n",
+        "host",
+        b',',
+    )
+    .unwrap();
+    let ioc_tbl = hallow::lookup::IocTable::from_feed_bytes(
+        b"198.51.100.0/24,high,c2\nevil.example.com,critical,phishing\n",
+    );
+    let before_lookup = ALLOC_COUNT.load(Ordering::SeqCst);
+    for _ in 0..8 {
+        assert!(csv_tbl.find_row(b"web-01").is_some());
+        assert!(ioc_tbl.match_indicator(b"198.51.100.42").is_some());
+        assert!(ioc_tbl.match_indicator(b"sub.evil.example.com").is_some());
+    }
+    let after_lookup = ALLOC_COUNT.load(Ordering::SeqCst);
+    assert_eq!(
+        after_lookup - before_lookup,
+        0,
+        "CsvLookupTable + IocTable lookups allocated {} time(s)!",
+        after_lookup - before_lookup
+    );
 }

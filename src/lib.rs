@@ -11,6 +11,7 @@ pub mod config;
 pub mod exporter;
 pub mod framer;
 pub mod logs;
+pub mod lookup;
 pub mod obslog;
 pub mod pii;
 pub mod red;
