@@ -1,4 +1,4 @@
-//! Hallow: zero-GC Rust OTLP observability firewall and telemetry cost-reducer.
+//! Hallow: ultra-fast Rust telemetry router that cuts Datadog, Splunk, and `OTel` bills up to 95%.
 
 #![forbid(unsafe_code)]
 
@@ -14,6 +14,7 @@ pub mod logs;
 pub mod obslog;
 pub mod red;
 pub mod server;
+pub mod tape;
 pub mod tls;
 pub mod wal;
 pub mod wire;
@@ -37,7 +38,7 @@ pub fn version_banner() -> String {
 #[command(
     name = "hallow",
     version = VERSION,
-    about = "Zero-GC Rust OTLP observability firewall and telemetry cost-reducer"
+    about = "Ultra-fast Rust telemetry router that cuts Datadog, Splunk, and OTel bills up to 95%."
 )]
 struct Cli {
     #[command(subcommand)]

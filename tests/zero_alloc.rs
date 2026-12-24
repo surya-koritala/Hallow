@@ -212,4 +212,35 @@ fn hot_path_wire_scan_performs_zero_heap_allocations() {
         "logs wire scan + SIMD memchr tokenizer allocated {} time(s) on hot path!",
         after_logs - before_logs
     );
+
+    // Also prove EventTape steady-state reuse + JSON / Syslog / CEF / KV parsing perform ZERO heap allocs!
+    let mut tape = hallow::tape::EventTape::with_capacity(64 * 1024, 512, 32);
+    let mut out_buf = Vec::with_capacity(4096);
+    let json_sample = br#"{"service":"checkout","http":{"method":"POST","status":200},"ok":true}"#;
+    let syslog_sample =
+        br#"<165>1 2026-12-23T19:14:53.123Z web-01 nginx 4211 ID47 [meta env="prod"] request ok"#;
+    let cef_sample = b"CEF:0|Vendor|App|1.0|100|Login|5|src=10.0.0.1 dst=10.0.0.2 msg=ok";
+
+    let before_tape = ALLOC_COUNT.load(Ordering::SeqCst);
+    for _ in 0..8 {
+        tape.clear();
+        out_buf.clear();
+        let e0 = tape.push_event(hallow::tape::EventKind::Log, 0, 9, b"svc", b"");
+        let _ = hallow::tape::parse_json_into(&mut tape, e0, json_sample).unwrap();
+        tape.serialize_json_into(e0, &mut out_buf);
+
+        let e1 = tape.push_event(hallow::tape::EventKind::Log, 0, 9, b"", b"");
+        let _ = hallow::tape::parse_syslog_into(&mut tape, e1, syslog_sample, 2026).unwrap();
+
+        let e2 = tape.push_event(hallow::tape::EventKind::Log, 0, 9, b"", b"");
+        let _ = hallow::tape::parse_cef_into(&mut tape, e2, cef_sample).unwrap();
+    }
+    let after_tape = ALLOC_COUNT.load(Ordering::SeqCst);
+    assert!(!out_buf.is_empty());
+    assert_eq!(
+        after_tape - before_tape,
+        0,
+        "EventTape steady-state JSON/Syslog/CEF parsing allocated {} time(s)!",
+        after_tape - before_tape
+    );
 }

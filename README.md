@@ -7,7 +7,7 @@
 </p>
 
 <p align="center">
-  <strong>Zero-GC Rust OTLP firewall. Cut telemetry spend 95%.</strong>
+  <strong>Ultra-fast Rust telemetry router that cuts Datadog, Splunk, and OTel bills up to 95%.</strong>
 </p>
 
 <p align="center">
