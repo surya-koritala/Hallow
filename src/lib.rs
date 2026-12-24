@@ -17,6 +17,7 @@ pub mod obslog;
 pub mod pii;
 pub mod pipeline;
 pub mod red;
+pub mod replay;
 pub mod server;
 pub mod sources;
 pub mod tape;
@@ -24,7 +25,7 @@ pub mod tls;
 pub mod wal;
 pub mod wire;
 
-use clap::{Parser, Subcommand};
+use clap::{Args, Parser, Subcommand};
 use config::HallowConfig;
 use std::ffi::OsString;
 use std::io::Write;
@@ -50,6 +51,67 @@ struct Cli {
     command: Command,
 }
 
+#[derive(Debug, Args)]
+struct ReplayCliArgs {
+    /// Cold storage URI (`file:///...`, `s3://bucket/prefix`, `gs://...`, `az://...`).
+    #[arg(long)]
+    source: String,
+    /// Destination connector kind (`otlp_http`, `splunk_hec`, `datadog_logs`, `elastic_bulk`, `loki`, `clickhouse`, `kafka`, `syslog`, `splunk_s2s`, `webhook`, ...).
+    #[arg(long, default_value = "otlp_http")]
+    target_kind: String,
+    /// Live destination endpoint URL or `host:port`.
+    #[arg(long)]
+    target_endpoint: String,
+    /// Optional signal type (`logs` or `traces`).
+    #[arg(long, default_value = "logs")]
+    signal: String,
+    /// Optional cloud region for `s3://` source.
+    #[arg(long, default_value = "")]
+    source_region: String,
+    /// Optional custom endpoint URL (e.g. `MinIO`) for `s3://` source.
+    #[arg(long, default_value = "")]
+    source_endpoint: String,
+    /// Inclusive UTC start timestamp filter in nanoseconds.
+    #[arg(long)]
+    from_ns: Option<u64>,
+    /// Inclusive UTC end timestamp filter in nanoseconds.
+    #[arg(long)]
+    to_ns: Option<u64>,
+    /// Optional exact or prefix (`pay*`) `service.name` filter.
+    #[arg(long, default_value = "")]
+    service: String,
+    /// Optional hex `trace_id` prefix filter.
+    #[arg(long, default_value = "")]
+    trace_id: String,
+    /// Minimum OTLP log severity number (`17` = ERROR+).
+    #[arg(long, default_value_t = 0)]
+    min_severity: u8,
+    /// Linear-time regex matched against log body or span name.
+    #[arg(long, default_value = "")]
+    regex: String,
+    /// Optional rate limit in events/sec (`0` = unlimited).
+    #[arg(long, default_value_t = 0)]
+    rate_limit: u64,
+    /// Records packed per replayed batch.
+    #[arg(long, default_value_t = 512)]
+    batch_size: usize,
+    /// Optional destination auth token / API key.
+    #[arg(long, default_value = "")]
+    token: String,
+    /// Optional target index (`Splunk` / `Elastic`).
+    #[arg(long, default_value = "hallow-logs")]
+    index: String,
+    /// Optional target table (`ClickHouse` / `Snowflake` / `BigQuery`).
+    #[arg(long, default_value = "hallow_logs")]
+    table: String,
+    /// Optional target database (`ClickHouse` / `Snowflake`).
+    #[arg(long, default_value = "default")]
+    database: String,
+    /// Optional target Kafka topic.
+    #[arg(long, default_value = "hallow-events")]
+    topic: String,
+}
+
 #[derive(Debug, Subcommand)]
 enum Command {
     /// Start the Hallow OTLP firewall server.
@@ -64,8 +126,70 @@ enum Command {
         #[arg(short, long)]
         config: PathBuf,
     },
+    /// Stream and filter archived Parquet/NDJSON telemetry from cold storage into a live destination.
+    Replay(Box<ReplayCliArgs>),
     /// Print Hallow version information.
     Version,
+}
+
+fn run_replay_cli<W: Write, E: Write>(
+    args: ReplayCliArgs,
+    stdout: &mut W,
+    stderr: &mut E,
+) -> ExitCode {
+    let Some(kind) = replay::parse_destination_kind(&args.target_kind) else {
+        let _ = writeln!(stderr, "unsupported --target-kind '{}'", args.target_kind);
+        return ExitCode::from(2);
+    };
+    let req = replay::ReplayRequest {
+        source: args.source,
+        region: args.source_region,
+        endpoint: args.source_endpoint,
+        allow_http: true,
+        signal: args.signal,
+        from_ns: args.from_ns,
+        to_ns: args.to_ns,
+        service: args.service,
+        trace_id_hex: args.trace_id,
+        min_severity: args.min_severity,
+        body_regex: args.regex,
+        max_events_per_sec: args.rate_limit,
+        batch_size: args.batch_size,
+        target: destinations::DestinationConfig {
+            name: "cli_replay".to_owned(),
+            kind,
+            endpoint: args.target_endpoint,
+            token: args.token,
+            index: args.index,
+            table: args.table,
+            database: args.database,
+            topic: args.topic,
+            ..Default::default()
+        },
+    };
+    let Ok(rt) = tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .build()
+    else {
+        let _ = writeln!(stderr, "failed to initialize async runtime");
+        return ExitCode::FAILURE;
+    };
+    match rt.block_on(replay::execute_replay(&req)) {
+        Ok(report) => {
+            if writeln!(stdout, "{}", report.to_json()).is_err() {
+                return ExitCode::FAILURE;
+            }
+            if report.failures == 0 {
+                ExitCode::SUCCESS
+            } else {
+                ExitCode::FAILURE
+            }
+        }
+        Err(err) => {
+            let _ = writeln!(stderr, "replay error: {err}");
+            ExitCode::from(2)
+        }
+    }
 }
 
 /// Minimal CLI entrypoint invoked by `main` and testable end-to-end.
@@ -116,6 +240,7 @@ where
                 ExitCode::from(2)
             }
         },
+        Command::Replay(args) => run_replay_cli(*args, stdout, stderr),
         Command::Run { config } => {
             let loaded = if let Some(ref path) = config {
                 HallowConfig::from_file(path)
@@ -249,6 +374,61 @@ mod tests {
 
         let _ = fs::remove_file(&valid_path);
         let _ = fs::remove_file(&bad_path);
+    }
+
+    #[test]
+    fn replay_cli_rejects_bad_kind_and_runs_empty_source() {
+        let dir = std::env::temp_dir().join(format!("hallow-cli-replay-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let uri = format!("file://{}", dir.display());
+
+        let mut out = Vec::new();
+        let mut err = Vec::new();
+        assert_eq!(
+            run(
+                os_args(&[
+                    "hallow",
+                    "replay",
+                    "--source",
+                    &uri,
+                    "--target-kind",
+                    "bogus",
+                    "--target-endpoint",
+                    "http://127.0.0.1:1"
+                ]),
+                &mut out,
+                &mut err
+            ),
+            ExitCode::from(2)
+        );
+        assert!(String::from_utf8(err).unwrap().contains("unsupported"));
+
+        let mut out = Vec::new();
+        let mut err = Vec::new();
+        assert_eq!(
+            run(
+                os_args(&[
+                    "hallow",
+                    "replay",
+                    "--source",
+                    &uri,
+                    "--target-kind",
+                    "clickhouse",
+                    "--target-endpoint",
+                    "http://127.0.0.1:8123"
+                ]),
+                &mut out,
+                &mut err
+            ),
+            ExitCode::SUCCESS
+        );
+        assert!(
+            String::from_utf8(out)
+                .unwrap()
+                .contains("\"rows_replayed\":0")
+        );
+        let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]
