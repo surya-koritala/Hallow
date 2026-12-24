@@ -757,7 +757,7 @@ enabled = false
     assert_eq!(st, StatusCode::OK);
     assert!(dlq_proxy.contains("\"scanned\":0"));
 
-    // Verify embedded SolidJS assets serve HTTP 200 on BOTH Leader and Standalone Worker!
+    // Verify embedded SolidJS assets serve HTTP 200 on BOTH Leader and Standalone Worker (GET + HEAD)!
     for base in [&leader_url, &worker_admin] {
         for path in [
             "/",
@@ -770,8 +770,272 @@ enabled = false
             assert_eq!(code, StatusCode::OK, "asset {base}{path} failed");
             assert!(!body.is_empty());
         }
+        let (head_code, _) = http_req(
+            &client,
+            Method::HEAD,
+            &format!("{base}/assets/hallow-ui.js"),
+            None,
+            None,
+        )
+        .await;
+        assert_eq!(head_code, StatusCode::OK);
     }
 
+    // Exercise zero-downtime live destination hot-reload + upsert + Packs API on Standalone Worker!
+    let ch_hits = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let ch_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let ch_addr = ch_listener.local_addr().unwrap();
+    let ch_hits_clone = Arc::clone(&ch_hits);
+    let ch_srv = tokio::spawn(async move {
+        loop {
+            let Ok((stream, _)) = ch_listener.accept().await else {
+                break;
+            };
+            let hits = Arc::clone(&ch_hits_clone);
+            tokio::spawn(async move {
+                let svc = service_fn(move |req: Request<hyper::body::Incoming>| {
+                    let hits = Arc::clone(&hits);
+                    async move {
+                        let _ = req.into_body().collect().await;
+                        hits.fetch_add(1, Ordering::Relaxed);
+                        Ok::<_, Infallible>(
+                            Response::builder()
+                                .status(StatusCode::OK)
+                                .body(Full::new(Bytes::new()))
+                                .unwrap(),
+                        )
+                    }
+                });
+                let _ = AutoServerBuilder::new(TokioExecutor::new())
+                    .serve_connection(TokioIo::new(stream), svc)
+                    .await;
+            });
+        }
+    });
+
+    let add_ch_toml = format!(
+        r#"{{"config_toml":"[destinations]\nenabled = true\n\n[[destinations.destinations]]\nname = \"live-ch\"\nkind = \"clickhouse\"\nenabled = true\nendpoint = \"http://{ch_addr}\"\ndatabase = \"obs\"\ntable = \"events\"\n","merge_destinations":true}}"#
+    );
+    let (st, apply_resp) = http_req(
+        &client,
+        Method::POST,
+        &format!("{worker_admin}/api/v1/config/apply"),
+        None,
+        Some(&add_ch_toml),
+    )
+    .await;
+    assert_eq!(
+        st,
+        StatusCode::OK,
+        "live destination hot-reload failed: {apply_resp}"
+    );
+    assert!(
+        apply_resp.contains("\"destinations_count\":2"),
+        "expected otlp_mirror + live-ch, got: {apply_resp}"
+    );
+
+    let (st, dst_json) = http_req(
+        &client,
+        Method::GET,
+        &format!("{worker_admin}/api/v1/destinations"),
+        None,
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    assert!(dst_json.contains("\"otlp_mirror\""));
+    assert!(dst_json.contains("\"live-ch\""));
+    assert!(dst_json.contains("\"obs.events\""));
+
+    // Send live log after hot-reload -> MUST deliver directly to the newly added ClickHouse sink!
+    send_otlp_log(
+        &client,
+        worker_a.http_addr,
+        "payments-api",
+        "hot-reloaded clickhouse sink delivery proof",
+    )
+    .await;
+    assert!(
+        wait_until(Duration::from_secs(5), || {
+            ch_hits.load(Ordering::Relaxed) >= 1
+        })
+        .await,
+        "hot-reloaded ClickHouse destination must receive live traffic with zero restart"
+    );
+
+    // Upsert a second destination while preserving `live-ch` + exercise Packs catalog/preview/install!
+    let add_second = format!(
+        r#"{{"config_toml":"[destinations]\nenabled = true\n\n[[destinations.destinations]]\nname = \"live-webhook\"\nkind = \"webhook\"\nenabled = true\nendpoint = \"http://{ch_addr}\"\n","merge_destinations":true}}"#
+    );
+    let (st, apply_resp2) = http_req(
+        &client,
+        Method::POST,
+        &format!("{worker_admin}/api/v1/config/apply"),
+        None,
+        Some(&add_second),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    assert!(
+        apply_resp2.contains("\"destinations_count\":3"),
+        "expected 3 destinations after second upsert, got: {apply_resp2}"
+    );
+
+    let (st, packs_json) = http_req(
+        &client,
+        Method::GET,
+        &format!("{worker_admin}/api/v1/packs"),
+        None,
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    assert!(packs_json.contains("aws-cloudtrail"));
+    let (st, pack_prev) = http_req(
+        &client,
+        Method::POST,
+        &format!("{worker_admin}/api/v1/packs/preview"),
+        None,
+        Some(r#"{"id":"nginx-envoy-access","cost_per_gb_usd":2.5,"daily_gb":1000}"#),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    assert!(pack_prev.contains("\"events_dropped\":3"));
+    let (st, pack_inst) = http_req(
+        &client,
+        Method::POST,
+        &format!("{worker_admin}/api/v1/packs/install"),
+        None,
+        Some(r#"{"id":"otel-noise-cut"}"#),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    assert!(pack_inst.contains("\"installed\":true"));
+    let (st, cfg_json) = http_req(
+        &client,
+        Method::GET,
+        &format!("{worker_admin}/api/v1/config"),
+        None,
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    assert!(cfg_json.contains("\"pii_enabled\":true"));
+    assert!(cfg_json.contains("\"destinations_count\":3"));
+
+    // Exercise remaining apply_live_snippet sections, replace mode, route upsert, HEAD probes, & 4xx guards
+    let full_snippet = format!(
+        r#"{{"config_toml":"[logging]\nlevel = \"info\"\n\n[sampling]\nlatency_threshold = \"250ms\"\n\n[red_metrics]\nenabled = true\n\n[cardinality]\nenabled = true\ndefault_max_label_cardinality = 500\n\n[logs]\nenabled = true\nfold_window = \"3s\"\n\n[lookups]\n\n[destinations]\nenabled = true\n\n[[destinations.destinations]]\nname = \"live-ch\"\nkind = \"clickhouse\"\nenabled = true\nendpoint = \"http://{ch_addr}\"\ndatabase = \"obs\"\ntable = \"events_v2\"\n\n[[destinations.routes]]\nname = \"route-logs\"\nmatch_signal = \"logs\"\ntargets = [\"live-ch\"]\n","merge_destinations":true}}"#
+    );
+    let (st, _) = http_req(
+        &client,
+        Method::POST,
+        &format!("{worker_admin}/api/v1/config/apply"),
+        None,
+        Some(&full_snippet),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    // Upsert existing route name again + test merge_destinations=false replace mode + raw TOML body
+    let (st, _) = http_req(
+        &client,
+        Method::POST,
+        &format!("{worker_admin}/api/v1/config/apply"),
+        None,
+        Some(&full_snippet),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    let replace_snippet = format!(
+        r#"{{"config_toml":"[destinations]\nenabled = true\n\n[[destinations.destinations]]\nname = \"live-ch\"\nkind = \"clickhouse\"\nenabled = true\nendpoint = \"http://{ch_addr}\"\n","merge_destinations":false}}"#
+    );
+    let (st, rep_resp) = http_req(
+        &client,
+        Method::POST,
+        &format!("{worker_admin}/api/v1/config/apply"),
+        None,
+        Some(&replace_snippet),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    assert!(rep_resp.contains("\"destinations_count\":1"));
+    assert_eq!(
+        http_req(
+            &client,
+            Method::POST,
+            &format!("{worker_admin}/api/v1/config/apply"),
+            None,
+            Some("[pii]\nenabled = true\n"),
+        )
+        .await
+        .0,
+        StatusCode::OK
+    );
+    assert_eq!(
+        http_req(
+            &client,
+            Method::POST,
+            &format!("{worker_admin}/api/v1/config/apply"),
+            None,
+            Some(r#"{"config_toml":"[broken"}"#),
+        )
+        .await
+        .0,
+        StatusCode::BAD_REQUEST
+    );
+    assert_eq!(
+        http_req(
+            &client,
+            Method::POST,
+            &format!("{worker_admin}/api/v1/config/apply"),
+            None,
+            Some(r#"{"config_toml":"[unknown_section]\nx = 1\n"}"#),
+        )
+        .await
+        .0,
+        StatusCode::BAD_REQUEST
+    );
+    for (m, p, expected) in [
+        (
+            Method::GET,
+            "/api/v1/config/apply",
+            StatusCode::METHOD_NOT_ALLOWED,
+        ),
+        (
+            Method::GET,
+            "/api/v1/packs/preview",
+            StatusCode::METHOD_NOT_ALLOWED,
+        ),
+        (
+            Method::GET,
+            "/api/v1/packs/install",
+            StatusCode::METHOD_NOT_ALLOWED,
+        ),
+        (Method::HEAD, "/healthz", StatusCode::OK),
+        (Method::HEAD, "/readyz", StatusCode::OK),
+    ] {
+        assert_eq!(
+            http_req(&client, m, &format!("{worker_admin}{p}"), None, None)
+                .await
+                .0,
+            expected
+        );
+    }
+    assert_eq!(
+        http_req(
+            &client,
+            Method::POST,
+            &format!("{worker_admin}/api/v1/packs/install"),
+            None,
+            Some(r#"{"id":"no-such-pack"}"#),
+        )
+        .await
+        .0,
+        StatusCode::NOT_FOUND
+    );
+    assert!(!worker_a.current_destination_metrics().per_dest.is_empty());
+
+    ch_srv.abort();
     worker_a.shutdown().await;
     worker_b.shutdown().await;
     leader.shutdown().await;

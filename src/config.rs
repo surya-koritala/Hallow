@@ -853,9 +853,6 @@ impl HallowConfig {
         if !cluster_non_tls_eq(&self.cluster, &next.cluster) {
             diffs.push("cluster mesh topology settings require a restart".to_owned());
         }
-        if self.destinations != next.destinations {
-            diffs.push("destinations settings require a restart".to_owned());
-        }
         if self.control_plane != next.control_plane {
             diffs.push("control_plane settings require a restart".to_owned());
         }
@@ -2110,7 +2107,7 @@ targets = ["missing_dest"]
         let base_d = HallowConfig::default();
         let mut changed_d = base_d.clone();
         changed_d.destinations.enabled = true;
-        assert!(base_d.check_reload_compatibility(&changed_d).is_err());
+        assert!(base_d.check_reload_compatibility(&changed_d).is_ok());
     }
 
     impl HumanDuration {

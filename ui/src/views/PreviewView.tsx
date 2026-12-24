@@ -8,6 +8,7 @@ import {
   type PreviewReport,
 } from '../api';
 import { JsonCodeView, TomlCodeView } from '../components/CodeView';
+import VisualBuilder from '../components/VisualBuilder';
 
 const PRESETS: Record<string, { label: string; toml: string }> = {
   pii_drop: {
@@ -112,13 +113,17 @@ const DEFAULT_SAMPLE_EVENTS: PreviewInputEvent[] = [
 ];
 
 interface PreviewViewProps {
+  mode: () => 'leader' | 'standalone';
   seededEvents: () => PreviewInputEvent[];
+  seededToml?: () => { toml: string; label?: string } | null;
+  onClearSeededToml?: () => void;
   onNotify: (msg: string, isError?: boolean) => void;
+  onApplied?: () => void;
 }
 
 export default function PreviewView(props: PreviewViewProps) {
   const [presetKey, setPresetKey] = createSignal('pii_drop');
-  const [editorTab, setEditorTab] = createSignal<'toml' | 'events'>('toml');
+  const [editorTab, setEditorTab] = createSignal<'visual' | 'toml' | 'events'>('visual');
   const [viewMode, setViewMode] = createSignal<'edit' | 'formatted'>('edit');
   const [diffFilter, setDiffFilter] = createSignal<'all' | 'kept' | 'dropped' | 'redacted'>('all');
 
@@ -129,14 +134,21 @@ export default function PreviewView(props: PreviewViewProps) {
   const [costPerGb, setCostPerGb] = createSignal(2.5);
   const [dailyGb, setDailyGb] = createSignal(1000);
   const [loading, setLoading] = createSignal(false);
+  const [applying, setApplying] = createSignal(false);
   const [report, setReport] = createSignal<PreviewReport | null>(null);
   const [error, setError] = createSignal<string | null>(null);
 
   createEffect(() => {
-    const incoming = props.seededEvents();
-    if (incoming.length > 0) {
-      setEventsJson(JSON.stringify(incoming, null, 2));
-      void runPreview(incoming);
+    const incomingToml = props.seededToml?.();
+    const incomingEvents = props.seededEvents();
+    if (incomingToml) {
+      setConfigToml(incomingToml.toml);
+    }
+    if (incomingEvents.length > 0) {
+      setEventsJson(JSON.stringify(incomingEvents, null, 2));
+      void runPreview(incomingEvents, incomingToml?.toml);
+    } else if (incomingToml) {
+      void runPreview(undefined, incomingToml.toml);
     }
   });
 
@@ -146,7 +158,7 @@ export default function PreviewView(props: PreviewViewProps) {
     }
   });
 
-  async function runPreview(explicitEvents?: PreviewInputEvent[]) {
+  async function runPreview(explicitEvents?: PreviewInputEvent[], explicitToml?: string) {
     setLoading(true);
     setError(null);
     try {
@@ -157,7 +169,7 @@ export default function PreviewView(props: PreviewViewProps) {
       const res = await apiFetch<PreviewReport>('/api/v1/preview', {
         method: 'POST',
         body: JSON.stringify({
-          config_toml: configToml(),
+          config_toml: explicitToml ?? configToml(),
           events: parsed,
           use_captured: parsed.length === 0,
           cost_per_gb_usd: costPerGb(),
@@ -172,6 +184,38 @@ export default function PreviewView(props: PreviewViewProps) {
       props.onNotify(msg, true);
     } finally {
       setLoading(false);
+    }
+  }
+
+  async function applyLivePolicy() {
+    setApplying(true);
+    setError(null);
+    try {
+      const res = await apiFetch<{ applied: boolean; version?: number }>(
+        '/api/v1/config/apply',
+        {
+          method: 'POST',
+          body: JSON.stringify({
+            config_toml: configToml(),
+            merge_destinations: true,
+            group: 'default',
+            description: 'Applied from Workbench',
+            canary_pct: 100,
+          }),
+        },
+      );
+      props.onNotify(
+        res.version
+          ? `Deployed pipeline policy to fleet (bundle v${res.version})`
+          : 'Applied pipeline policy live with zero downtime',
+      );
+      props.onApplied?.();
+    } catch (e) {
+      const msg = e instanceof Error ? e.message : String(e);
+      setError(msg);
+      props.onNotify(msg, true);
+    } finally {
+      setApplying(false);
     }
   }
 
@@ -264,11 +308,23 @@ export default function PreviewView(props: PreviewViewProps) {
           />
           <button
             type="button"
-            class="btn btn-primary"
+            class="btn"
             disabled={loading()}
             onClick={() => void runPreview()}
           >
             {loading() ? 'Running…' : 'Run Preview'}
+          </button>
+          <button
+            type="button"
+            class="btn btn-primary"
+            disabled={applying()}
+            onClick={() => void applyLivePolicy()}
+          >
+            {applying()
+              ? 'Applying…'
+              : props.mode() === 'leader'
+                ? 'Deploy Live'
+                : 'Apply Live'}
           </button>
         </div>
       </div>
@@ -330,10 +386,19 @@ export default function PreviewView(props: PreviewViewProps) {
                 type="button"
                 role="tab"
                 class="seg-btn"
+                aria-selected={editorTab() === 'visual'}
+                onClick={() => setEditorTab('visual')}
+              >
+                Visual
+              </button>
+              <button
+                type="button"
+                role="tab"
+                class="seg-btn"
                 aria-selected={editorTab() === 'toml'}
                 onClick={() => setEditorTab('toml')}
               >
-                Policy TOML
+                TOML
               </button>
               <button
                 type="button"
@@ -345,51 +410,78 @@ export default function PreviewView(props: PreviewViewProps) {
                 Input JSON
               </button>
             </div>
-            <div class="row" style="gap: 8px">
-              <div class="segmented" role="group" aria-label="Editor view mode">
-                <button
-                  type="button"
-                  class="seg-btn"
-                  aria-pressed={viewMode() === 'edit'}
-                  onClick={() => setViewMode('edit')}
-                >
-                  Edit
-                </button>
-                <button
-                  type="button"
-                  class="seg-btn"
-                  aria-pressed={viewMode() === 'formatted'}
-                  onClick={() => setViewMode('formatted')}
-                >
-                  Formatted
-                </button>
+            <Show when={editorTab() !== 'visual'}>
+              <div class="row" style="gap: 8px">
+                <div class="segmented" role="group" aria-label="Editor view mode">
+                  <button
+                    type="button"
+                    class="seg-btn"
+                    aria-pressed={viewMode() === 'edit'}
+                    onClick={() => setViewMode('edit')}
+                  >
+                    Edit
+                  </button>
+                  <button
+                    type="button"
+                    class="seg-btn"
+                    aria-pressed={viewMode() === 'formatted'}
+                    onClick={() => setViewMode('formatted')}
+                  >
+                    Formatted
+                  </button>
+                </div>
+                <span class="muted">⌘+Enter</span>
               </div>
-              <span class="muted">⌘+Enter</span>
-            </div>
+            </Show>
           </div>
 
           <Show
-            when={viewMode() === 'edit'}
+            when={editorTab() !== 'visual'}
             fallback={
-              <div style="padding: 10px; flex: 1 1 auto; overflow: auto">
-                <Show
-                  when={editorTab() === 'toml'}
-                  fallback={<JsonCodeView code={eventsJson()} copyable />}
-                >
-                  <TomlCodeView code={configToml()} copyable />
-                </Show>
-              </div>
+              <VisualBuilder
+                toml={configToml}
+                onChangeToml={(next) => setConfigToml(next)}
+                onRunPreview={() => void runPreview()}
+              />
             }
           >
             <Show
-              when={editorTab() === 'toml'}
+              when={viewMode() === 'edit'}
               fallback={
+                <div style="padding: 10px; flex: 1 1 auto; overflow: auto">
+                  <Show
+                    when={editorTab() === 'toml'}
+                    fallback={<JsonCodeView code={eventsJson()} copyable />}
+                  >
+                    <TomlCodeView code={configToml()} copyable />
+                  </Show>
+                </div>
+              }
+            >
+              <Show
+                when={editorTab() === 'toml'}
+                fallback={
+                  <textarea
+                    aria-label="Sample events JSON"
+                    class="ide-editor"
+                    spellcheck={false}
+                    value={eventsJson()}
+                    onInput={(e) => setEventsJson(e.currentTarget.value)}
+                    onKeyDown={(e) => {
+                      if ((e.metaKey || e.ctrlKey) && e.key === 'Enter') {
+                        e.preventDefault();
+                        void runPreview();
+                      }
+                    }}
+                  />
+                }
+              >
                 <textarea
-                  aria-label="Sample events JSON"
+                  aria-label="Candidate policy TOML"
                   class="ide-editor"
                   spellcheck={false}
-                  value={eventsJson()}
-                  onInput={(e) => setEventsJson(e.currentTarget.value)}
+                  value={configToml()}
+                  onInput={(e) => setConfigToml(e.currentTarget.value)}
                   onKeyDown={(e) => {
                     if ((e.metaKey || e.ctrlKey) && e.key === 'Enter') {
                       e.preventDefault();
@@ -397,21 +489,7 @@ export default function PreviewView(props: PreviewViewProps) {
                     }
                   }}
                 />
-              }
-            >
-              <textarea
-                aria-label="Candidate policy TOML"
-                class="ide-editor"
-                spellcheck={false}
-                value={configToml()}
-                onInput={(e) => setConfigToml(e.currentTarget.value)}
-                onKeyDown={(e) => {
-                  if ((e.metaKey || e.ctrlKey) && e.key === 'Enter') {
-                    e.preventDefault();
-                    void runPreview();
-                  }
-                }}
-              />
+              </Show>
             </Show>
           </Show>
         </div>
@@ -503,8 +581,9 @@ export default function PreviewView(props: PreviewViewProps) {
                           <Show
                             when={d.dropped}
                             fallback={
-                              <span class="tag tag-ok">
-                                {fmtBytes(d.before_bytes)} → {fmtBytes(d.after_bytes)} (-{pctDelta}%)
+                              <span class={pctDelta >= 0 ? 'tag tag-ok' : 'tag'}>
+                                {fmtBytes(d.before_bytes)} → {fmtBytes(d.after_bytes)} (
+                                {pctDelta >= 0 ? `-${pctDelta}%` : `+${Math.abs(pctDelta)}%`})
                               </span>
                             }
                           >

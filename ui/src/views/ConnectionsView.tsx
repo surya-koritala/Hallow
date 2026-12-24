@@ -43,6 +43,7 @@ export default function ConnectionsView(props: ConnectionsViewProps) {
   const [syslogProto, setSyslogProto] = createSignal<'tcp' | 'udp'>('tcp');
   const [modalTesting, setModalTesting] = createSignal(false);
   const [modalProbe, setModalProbe] = createSignal<ConnectionTestResult | null>(null);
+  const [applyingLive, setApplyingLive] = createSignal(false);
 
   onMount(() => {
     if (settingsDialogRef && !('closedBy' in HTMLDialogElement.prototype)) {
@@ -290,6 +291,40 @@ default_service = "${name}"
     return `${lines.join('\n')}\n`;
   });
 
+  async function applyConnectionLive() {
+    const c = activeConnector();
+    if (c.category !== 'destination' || c.isColdLake) {
+      downloadToml();
+      return;
+    }
+    setApplyingLive(true);
+    try {
+      const res = await apiFetch<{ applied: boolean; version?: number }>(
+        '/api/v1/config/apply',
+        {
+          method: 'POST',
+          body: JSON.stringify({
+            config_toml: generatedToml(),
+            merge_destinations: true,
+            group: 'default',
+            description: `Configure ${c.name} (${connName().trim() || c.id})`,
+            canary_pct: 100,
+          }),
+        },
+      );
+      settingsDialogRef?.close();
+      props.onNotify(
+        res.version
+          ? `Applied ${connName()} live across fleet (bundle v${res.version})`
+          : `Applied ${connName()} live with zero downtime`,
+      );
+    } catch (err) {
+      props.onNotify(err instanceof Error ? err.message : String(err), true);
+    } finally {
+      setApplyingLive(false);
+    }
+  }
+
   function downloadToml() {
     const blob = new Blob([generatedToml()], { type: 'text/plain;charset=utf-8' });
     const url = URL.createObjectURL(blob);
@@ -405,7 +440,9 @@ default_service = "${name}"
                             </div>
                           </div>
                         </td>
-                        <td class="num muted">{d.worker_id}</td>
+                        <td class="num muted" style="max-inline-size: 120px; overflow: hidden; text-overflow: ellipsis" title={d.worker_id}>
+                          {d.worker_id}
+                        </td>
                         <td class="num">
                           <div>{fmtNumber(d.events_sent)} ev</div>
                           <div class="muted" style="font-size: 11px">
@@ -817,7 +854,7 @@ default_service = "${name}"
           <Show when={props.mode() === 'leader'}>
             <button
               type="button"
-              class="btn btn-primary"
+              class="btn"
               onClick={() => {
                 props.onApplyToFleet(
                   generatedToml(),
@@ -826,7 +863,17 @@ default_service = "${name}"
                 settingsDialogRef?.close();
               }}
             >
-              Stage in Fleet →
+              Stage Canary…
+            </button>
+          </Show>
+          <Show when={activeConnector().category === 'destination' && !activeConnector().isColdLake}>
+            <button
+              type="button"
+              class="btn btn-primary"
+              disabled={applyingLive()}
+              onClick={() => void applyConnectionLive()}
+            >
+              {applyingLive() ? 'Applying…' : 'Save & Apply Live'}
             </button>
           </Show>
         </div>

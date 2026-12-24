@@ -31,10 +31,18 @@ import {
 import { ConnectorIcon, getConnectorInfo } from './components/ConnectorIcon';
 import { CopyButton, JsonCodeView, StructuredTailSummary } from './components/CodeView';
 import ConnectionsView from './views/ConnectionsView';
+import PacksView, { type TelemetryPack } from './views/PacksView';
 import PreviewView from './views/PreviewView';
 import FleetView from './views/FleetView';
 
-type PageId = 'topology' | 'tail' | 'workbench' | 'destinations' | 'fleet' | 'governance';
+type PageId =
+  | 'topology'
+  | 'tail'
+  | 'workbench'
+  | 'packs'
+  | 'destinations'
+  | 'fleet'
+  | 'governance';
 type ThemeMode = 'system' | 'light' | 'dark';
 
 interface RatePoint {
@@ -47,6 +55,7 @@ const PAGE_META: Record<PageId, { title: string; section: string }> = {
   topology: { title: 'Topology', section: 'Observe' },
   tail: { title: 'Live Tail', section: 'Observe' },
   workbench: { title: 'Workbench', section: 'Transform' },
+  packs: { title: 'Solution Packs', section: 'Transform' },
   destinations: { title: 'Connections', section: 'Delivery' },
   fleet: { title: 'Fleet & Rollouts', section: 'Control' },
   governance: { title: 'Audit & Access', section: 'Control' },
@@ -102,6 +111,10 @@ export default function App() {
 
   // Workbench seed & Fleet staged bundle
   const [workbenchSeed, setWorkbenchSeed] = createSignal<PreviewInputEvent[]>([]);
+  const [workbenchTomlSeed, setWorkbenchTomlSeed] = createSignal<{
+    toml: string;
+    label?: string;
+  } | null>(null);
   const [stagedBundle, setStagedBundle] = createSignal<{ toml: string; desc: string } | null>(null);
 
   // Governance state
@@ -249,6 +262,13 @@ export default function App() {
     es.onerror = () => {
       if (es.readyState === EventSource.CLOSED) setTailLive(false);
     };
+  }
+
+  function loadPackIntoWorkbench(pack: TelemetryPack) {
+    setWorkbenchTomlSeed({ toml: pack.config_toml, label: pack.name });
+    setWorkbenchSeed(pack.sample_events);
+    setPage('workbench');
+    notify(`Loaded Pack "${pack.name}" into Workbench`);
   }
 
   function openInWorkbench(ev: CapturedEvent) {
@@ -428,7 +448,7 @@ export default function App() {
               </svg>
               <span>Hallow</span>
             </div>
-            <span class="brand-ver">v{overview()?.version ?? '0.10.0'}</span>
+            <span class="brand-ver">v{overview()?.version ?? '0.11.0'}</span>
           </div>
 
           <nav class="rail-nav" aria-label="Primary">
@@ -481,6 +501,21 @@ export default function App() {
                   </svg>
                   Workbench
                 </span>
+              </button>
+              <button
+                type="button"
+                class="rail-item"
+                aria-current={page() === 'packs' ? 'page' : undefined}
+                onClick={() => setPage('packs')}
+              >
+                <span class="rail-item-left">
+                  <svg class="rail-icon" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.4" aria-hidden="true">
+                    <path d="M8 2 2.5 5v6L8 14l5.5-3V5L8 2Z" stroke-linejoin="round" />
+                    <path d="M2.5 5 8 8l5.5-3M8 8v6" stroke-linejoin="round" />
+                  </svg>
+                  Packs
+                </span>
+                <span class="rail-count">8</span>
               </button>
             </div>
 
@@ -1145,9 +1180,26 @@ export default function App() {
               </section>
             </Match>
 
-            {/* 3. WORKBENCH: Full IDE Pipeline Preview & Cost Simulator */}
+            {/* 3. WORKBENCH: Visual Pipeline Builder + TOML IDE + Cost Simulator */}
             <Match when={page() === 'workbench'}>
-              <PreviewView seededEvents={workbenchSeed} onNotify={notify} />
+              <PreviewView
+                mode={mode}
+                seededEvents={workbenchSeed}
+                seededToml={workbenchTomlSeed}
+                onClearSeededToml={() => setWorkbenchTomlSeed(null)}
+                onNotify={notify}
+                onApplied={() => void refreshCore()}
+              />
+            </Match>
+
+            {/* 3b. SOLUTION PACKS: Pre-Built Cribl-Parity Telemetry Packs */}
+            <Match when={page() === 'packs'}>
+              <PacksView
+                mode={mode}
+                onNotify={notify}
+                onLoadIntoWorkbench={loadPackIntoWorkbench}
+                onInstalled={() => void refreshCore()}
+              />
             </Match>
 
             {/* 4. CONNECTIONS: Active Sinks, Brand Catalog, Live Connectivity Probe & Replay */}

@@ -1610,7 +1610,137 @@ async fn handle_leader_req(
 
     match (method.clone(), path.as_str()) {
         (Method::GET, "/healthz") => text_resp(StatusCode::OK, "ok\n"),
+        (Method::HEAD, "/healthz" | "/readyz") => text_resp(StatusCode::OK, ""),
         (Method::GET, "/readyz") => text_resp(StatusCode::OK, "ready\n"),
+        (Method::GET, "/api/v1/config" | "/api/v1/groups") => {
+            if let Err(e) = fleet.auth.authorize(req.headers(), Action::Read, None) {
+                return auth_err_resp(&e);
+            }
+            json_resp(StatusCode::OK, fleet.groups_json())
+        }
+        (Method::GET, "/api/v1/packs") => {
+            if let Err(e) = fleet.auth.authorize(req.headers(), Action::Read, None) {
+                return auth_err_resp(&e);
+            }
+            json_resp(StatusCode::OK, crate::control::packs::packs_catalog_json())
+        }
+        (Method::POST, "/api/v1/packs/preview") => {
+            if let Err(e) = fleet.auth.authorize(req.headers(), Action::Preview, None) {
+                return auth_err_resp(&e);
+            }
+            let Ok(body) = read_body_bounded(req.into_body(), MAX_API_BODY_BYTES).await else {
+                return json_resp(
+                    StatusCode::BAD_REQUEST,
+                    json_error("pack preview body too large"),
+                );
+            };
+            handle_pack_preview_body(&body)
+        }
+        (Method::POST, "/api/v1/packs/install") => {
+            let headers = req.headers().clone();
+            if let Err(e) = fleet.auth.authorize(&headers, Action::Edit, None) {
+                return auth_err_resp(&e);
+            }
+            let Ok(body) = read_body_bounded(req.into_body(), MAX_API_BODY_BYTES).await else {
+                return json_resp(
+                    StatusCode::BAD_REQUEST,
+                    json_error("pack install body too large"),
+                );
+            };
+            let (pack_id, group, canary_pct) = parse_pack_install_body(&body);
+            let p = match fleet.auth.authorize(&headers, Action::Edit, Some(&group)) {
+                Ok(p) => p,
+                Err(e) => return auth_err_resp(&e),
+            };
+            let Some(pack) = crate::control::packs::find_pack(&pack_id) else {
+                return json_resp(
+                    StatusCode::NOT_FOUND,
+                    json_error(&format!("unknown pack '{pack_id}'")),
+                );
+            };
+            let desc = format!("Install Pack: {}", pack.name);
+            let bundle = match fleet.upload_bundle(&p, &group, pack.config_toml, &desc) {
+                Ok(b) => b,
+                Err(msg) => return json_resp(StatusCode::BAD_REQUEST, json_error(&msg)),
+            };
+            match fleet.deploy_bundle(&p, &group, bundle.version, canary_pct) {
+                Ok((active, canary, pct)) => {
+                    let mut out =
+                        String::from("{\"installed\":true,\"mode\":\"leader\",\"pack_id\":");
+                    push_json_str(&mut out, pack.id);
+                    out.push_str(",\"group\":");
+                    push_json_str(&mut out, &group);
+                    let _ = write!(
+                        out,
+                        ",\"version\":{},\"active_version\":{active},\"canary_version\":{canary},\"canary_pct\":{pct}}}",
+                        bundle.version
+                    );
+                    json_resp(StatusCode::OK, out)
+                }
+                Err(msg) => json_resp(StatusCode::BAD_REQUEST, json_error(&msg)),
+            }
+        }
+        (Method::POST, "/api/v1/config/apply") => {
+            let headers = req.headers().clone();
+            if let Err(e) = fleet.auth.authorize(&headers, Action::Edit, None) {
+                return auth_err_resp(&e);
+            }
+            let Ok(body) = read_body_bounded(req.into_body(), MAX_API_BODY_BYTES).await else {
+                return json_resp(
+                    StatusCode::BAD_REQUEST,
+                    json_error("config apply body too large"),
+                );
+            };
+            let mut group = "default".to_owned();
+            let mut config_toml = String::new();
+            let mut desc = "Live Console Apply".to_owned();
+            let mut canary_pct = 100u8;
+            if body.first().copied() == Some(b'{') {
+                let _ = mini_json::for_each_object_field(&body, |k, v| match k {
+                    "group" => {
+                        let g = mini_json::value_as_string(v);
+                        if !g.trim().is_empty() {
+                            group = g;
+                        }
+                    }
+                    "config_toml" => config_toml = mini_json::value_as_string(v),
+                    "description" => {
+                        let d = mini_json::value_as_string(v);
+                        if !d.trim().is_empty() {
+                            desc = d;
+                        }
+                    }
+                    "canary_pct" => {
+                        canary_pct = u8::try_from(parse_u64_slice(v)).unwrap_or(100);
+                    }
+                    _ => {}
+                });
+            } else if let Ok(raw) = std::str::from_utf8(&body) {
+                raw.clone_into(&mut config_toml);
+            }
+            let p = match fleet.auth.authorize(&headers, Action::Edit, Some(&group)) {
+                Ok(p) => p,
+                Err(e) => return auth_err_resp(&e),
+            };
+            let bundle = match fleet.upload_bundle(&p, &group, &config_toml, &desc) {
+                Ok(b) => b,
+                Err(msg) => return json_resp(StatusCode::BAD_REQUEST, json_error(&msg)),
+            };
+            match fleet.deploy_bundle(&p, &group, bundle.version, canary_pct) {
+                Ok((active, canary, pct)) => {
+                    let mut out = String::from("{\"applied\":true,\"mode\":\"leader\",\"group\":");
+                    push_json_str(&mut out, &group);
+                    let _ = write!(out, ",\"version\":{},\"sha256\":", bundle.version);
+                    push_json_str(&mut out, &bundle.sha256);
+                    let _ = write!(
+                        out,
+                        ",\"active_version\":{active},\"canary_version\":{canary},\"canary_pct\":{pct}}}"
+                    );
+                    json_resp(StatusCode::OK, out)
+                }
+                Err(msg) => json_resp(StatusCode::BAD_REQUEST, json_error(&msg)),
+            }
+        }
         (Method::GET, "/api/v1/whoami") => {
             match fleet.auth.authorize(req.headers(), Action::Read, None) {
                 Ok(p) => {
@@ -1671,12 +1801,6 @@ async fn handle_leader_req(
                 Ok(hb) => json_resp(StatusCode::OK, fleet.record_heartbeat(hb).to_json()),
                 Err(msg) => json_resp(StatusCode::BAD_REQUEST, json_error(&msg)),
             }
-        }
-        (Method::GET, "/api/v1/groups") => {
-            if let Err(e) = fleet.auth.authorize(req.headers(), Action::Read, None) {
-                return auth_err_resp(&e);
-            }
-            json_resp(StatusCode::OK, fleet.groups_json())
         }
         (Method::POST, "/api/v1/groups") => {
             let p = match fleet.auth.authorize(req.headers(), Action::Admin, None) {
@@ -2050,13 +2174,17 @@ async fn handle_dynamic_leader_routes(
         }
     }
 
-    // Embedded SolidJS Web Console UI (GET /, /index.html, and /assets/*)
-    if method == Method::GET
+    // Embedded SolidJS Web Console UI (GET/HEAD /, /index.html, and /assets/*)
+    if (method == Method::GET || method == Method::HEAD)
         && fleet.ui_enabled
         && !path.starts_with("/api/")
         && let Some((ct, bytes)) = ui_assets::serve_ui_asset(path)
     {
-        return static_asset_resp(ct, bytes, path.starts_with("/assets/"));
+        return static_asset_resp(
+            ct,
+            if method == Method::HEAD { &[] } else { bytes },
+            path.starts_with("/assets/"),
+        );
     }
 
     json_resp(StatusCode::NOT_FOUND, json_error("not found"))
@@ -2304,6 +2432,60 @@ pub async fn probe_connection(kind: &str, endpoint: &str) -> ConnectionProbeResu
         status_code: 0,
         message: format!("Socket reachable on {addr} ({latency_ms} ms)"),
     }
+}
+
+/// Parse `POST /api/v1/packs/preview` JSON body and run the Pack through `PreviewEngine`.
+pub fn handle_pack_preview_body(body: &[u8]) -> Response<ControlBody> {
+    let mut id = String::new();
+    let mut cost_per_gb = 2.50f64;
+    let mut daily_gb = 1000.0f64;
+    let _ = mini_json::for_each_object_field(body, |k, v| match k {
+        "id" => id = mini_json::value_as_string(v),
+        "cost_per_gb_usd" => {
+            if let Ok(s) = std::str::from_utf8(v)
+                && let Ok(n) = s.trim().parse::<f64>()
+                && n.is_finite()
+                && n >= 0.0
+            {
+                cost_per_gb = n;
+            }
+        }
+        "daily_gb" => {
+            if let Ok(s) = std::str::from_utf8(v)
+                && let Ok(n) = s.trim().parse::<f64>()
+                && n.is_finite()
+                && n >= 0.0
+            {
+                daily_gb = n;
+            }
+        }
+        _ => {}
+    });
+    match crate::control::packs::preview_pack_json(id.trim(), cost_per_gb, daily_gb) {
+        Ok(json) => json_resp(StatusCode::OK, json),
+        Err(msg) => json_resp(StatusCode::BAD_REQUEST, json_error(&msg)),
+    }
+}
+
+/// Parse `POST /api/v1/packs/install` JSON body into `(pack_id, group, canary_pct)`.
+pub fn parse_pack_install_body(body: &[u8]) -> (String, String, u8) {
+    let mut id = String::new();
+    let mut group = "default".to_owned();
+    let mut canary_pct = 100u8;
+    let _ = mini_json::for_each_object_field(body, |k, v| match k {
+        "id" => id = mini_json::value_as_string(v),
+        "group" => {
+            let g = mini_json::value_as_string(v);
+            if !g.trim().is_empty() {
+                group = g;
+            }
+        }
+        "canary_pct" => {
+            canary_pct = u8::try_from(parse_u64_slice(v)).unwrap_or(100);
+        }
+        _ => {}
+    });
+    (id.trim().to_owned(), group, canary_pct)
 }
 
 /// Handle `POST /api/v1/connections/test` body for both Leader and Standalone Worker.
@@ -3560,6 +3742,11 @@ mod tests {
         for (m, p) in [
             (Method::GET, "/api/v1/whoami"),
             (Method::GET, "/api/v1/destinations"),
+            (Method::GET, "/api/v1/config"),
+            (Method::POST, "/api/v1/config/apply"),
+            (Method::GET, "/api/v1/packs"),
+            (Method::POST, "/api/v1/packs/preview"),
+            (Method::POST, "/api/v1/packs/install"),
             (Method::POST, "/api/v1/connections/test"),
             (Method::GET, "/api/v1/workers"),
             (Method::POST, "/api/v1/workers/heartbeat"),
@@ -3675,6 +3862,73 @@ mod tests {
                 .unwrap()
                 .1,
             "[::1]:4318"
+        );
+
+        // Exercise HEAD on static assets & healthz + live POST /api/v1/config/apply
+        assert_eq!(call(Method::HEAD, "/healthz", None).await.0, StatusCode::OK);
+        assert_eq!(call(Method::HEAD, "/readyz", None).await.0, StatusCode::OK);
+        assert_eq!(
+            call(Method::HEAD, "/assets/hallow-ui.js", None).await.0,
+            StatusCode::OK
+        );
+        assert_eq!(
+            call(Method::GET, "/api/v1/config", None).await.0,
+            StatusCode::OK
+        );
+        let apply_res = call(
+            Method::POST,
+            "/api/v1/config/apply",
+            Some(r#"{"group":"default","config_toml":"[pii]\nenabled = true\n","description":"live ui apply","canary_pct":100}"#),
+        )
+        .await;
+        assert_eq!(apply_res.0, StatusCode::OK);
+        assert!(apply_res.1.contains("\"applied\":true"));
+        assert_eq!(
+            call(Method::POST, "/api/v1/config/apply", Some("[broken"))
+                .await
+                .0,
+            StatusCode::BAD_REQUEST
+        );
+
+        // Exercise Packs catalog, preview, and install endpoints on Leader
+        let packs_res = call(Method::GET, "/api/v1/packs", None).await;
+        assert_eq!(packs_res.0, StatusCode::OK);
+        assert!(packs_res.1.contains("aws-cloudtrail"));
+        let pp_res = call(
+            Method::POST,
+            "/api/v1/packs/preview",
+            Some(r#"{"id":"aws-cloudtrail","cost_per_gb_usd":2.5,"daily_gb":1000}"#),
+        )
+        .await;
+        assert_eq!(pp_res.0, StatusCode::OK);
+        assert!(pp_res.1.contains("\"events_dropped\":3"));
+        assert_eq!(
+            call(
+                Method::POST,
+                "/api/v1/packs/preview",
+                Some(r#"{"id":"missing-pack"}"#),
+            )
+            .await
+            .0,
+            StatusCode::BAD_REQUEST
+        );
+        let install_res = call(
+            Method::POST,
+            "/api/v1/packs/install",
+            Some(r#"{"id":"nginx-envoy-access","group":"default","canary_pct":100}"#),
+        )
+        .await;
+        assert_eq!(install_res.0, StatusCode::OK);
+        assert!(install_res.1.contains("\"installed\":true"));
+        assert_eq!(
+            call(
+                Method::POST,
+                "/api/v1/packs/install",
+                Some(r#"{"id":"missing-pack"}"#),
+            )
+            .await
+            .0,
+            StatusCode::NOT_FOUND
         );
 
         // Test bind collision error on run_leader_until_signal

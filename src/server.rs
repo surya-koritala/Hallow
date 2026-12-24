@@ -812,11 +812,13 @@ impl LiveTransformSnapshot {
 #[derive(Debug)]
 pub struct ConfigReloader {
     startup_cfg: HallowConfig,
+    current_cfg: std::sync::Mutex<HallowConfig>,
     config_path: Option<PathBuf>,
     engine_tx: watch::Sender<LiveEnginePolicy>,
     logs_tx: watch::Sender<LogsConfig>,
     logs_folding_enabled: Arc<AtomicBool>,
     transform_tx: watch::Sender<Arc<LiveTransformSnapshot>>,
+    destinations_tx: watch::Sender<Arc<DestinationRouter>>,
     cardinality: Arc<CardinalityFirewall>,
     grpc_tls: ReloadableServerTls,
     http_tls: ReloadableServerTls,
@@ -851,7 +853,9 @@ impl ConfigReloader {
     }
 
     /// Parse, validate, and atomically apply a Fleet Policy Bundle TOML string live,
-    /// preserving this node's startup-bound sockets, arena sizes, destinations, and control-plane attachment.
+    /// preserving this node's startup-bound sockets, arena sizes, and control-plane attachment.
+    /// When the bundle explicitly defines `[destinations]`, destination pools are hot-swapped
+    /// with zero downtime; policy-only bundles preserve the node's startup destinations.
     ///
     /// # Errors
     /// Returns a diagnostic error string while leaving the active policy untouched.
@@ -865,6 +869,8 @@ impl ConfigReloader {
                 return Err(err.to_string());
             }
         };
+        let has_destinations =
+            toml::from_str::<toml::Table>(raw_toml).is_ok_and(|t| t.contains_key("destinations"));
         let mut merged = self.startup_cfg.clone();
         merged.logging = parsed.logging;
         merged.sampling = parsed.sampling;
@@ -887,7 +893,136 @@ impl ConfigReloader {
         merged.pii = parsed.pii;
         merged.lookups = parsed.lookups;
         merged.pipelines = parsed.pipelines;
+        if has_destinations {
+            merged.destinations = parsed.destinations;
+        }
         self.apply_validated(merged)
+    }
+
+    /// Overlay a partial policy or connector TOML snippet onto the currently active configuration
+    /// and apply it live with zero downtime (used by `POST /api/v1/config/apply` and Packs install).
+    ///
+    /// When `merge_destinations` is `true`, incoming destinations are upserted by `name` onto
+    /// existing active destinations instead of replacing them.
+    ///
+    /// # Errors
+    /// Returns a diagnostic error string while leaving the active configuration untouched.
+    pub fn apply_live_snippet(
+        &self,
+        raw_toml: &str,
+        merge_destinations: bool,
+    ) -> Result<(), String> {
+        let table = toml::from_str::<toml::Table>(raw_toml).map_err(|e| {
+            self.metrics
+                .config_reload_failures
+                .fetch_add(1, Ordering::Relaxed);
+            format!("invalid config TOML: {e}")
+        })?;
+        let parsed = match HallowConfig::from_toml_str(raw_toml) {
+            Ok(cfg) => cfg,
+            Err(err) => {
+                self.metrics
+                    .config_reload_failures
+                    .fetch_add(1, Ordering::Relaxed);
+                return Err(err.to_string());
+            }
+        };
+        let mut merged = self
+            .current_cfg
+            .lock()
+            .map_or_else(|e| e.into_inner().clone(), |g| g.clone());
+        if table.contains_key("logging") {
+            merged.logging = parsed.logging;
+        }
+        if table.contains_key("sampling") {
+            merged.sampling = parsed.sampling;
+        }
+        if table.contains_key("red_metrics") {
+            merged.red_metrics.enabled = parsed.red_metrics.enabled;
+        }
+        if table.contains_key("cardinality") {
+            merged.cardinality.enabled = parsed.cardinality.enabled;
+            merged.cardinality.default_max_label_cardinality =
+                parsed.cardinality.default_max_label_cardinality;
+            merged.cardinality.window_interval = parsed.cardinality.window_interval;
+            merged.cardinality.action = parsed.cardinality.action;
+            merged.cardinality.allowlist_keys = parsed.cardinality.allowlist_keys;
+            merged.cardinality.metric_overrides = parsed.cardinality.metric_overrides;
+        }
+        if table.contains_key("logs") {
+            merged.logs.enabled = parsed.logs.enabled;
+            merged.logs.fold_window = parsed.logs.fold_window;
+            merged.logs.similarity_threshold = parsed.logs.similarity_threshold;
+            merged.logs.max_children_per_node = parsed.logs.max_children_per_node;
+            merged.logs.passthrough_severity_min = parsed.logs.passthrough_severity_min;
+        }
+        if table.contains_key("pii") {
+            merged.pii = parsed.pii;
+        }
+        if table.contains_key("lookups") {
+            merged.lookups = parsed.lookups;
+        }
+        if table.contains_key("pipelines") {
+            merged.pipelines = parsed.pipelines;
+        }
+        if table.contains_key("destinations") {
+            if merge_destinations {
+                for incoming in parsed.destinations.destinations {
+                    if let Some(slot) = merged
+                        .destinations
+                        .destinations
+                        .iter_mut()
+                        .find(|d| d.name == incoming.name)
+                    {
+                        *slot = incoming;
+                    } else {
+                        merged.destinations.destinations.push(incoming);
+                    }
+                }
+                for route in parsed.destinations.routes {
+                    if let Some(slot) = merged
+                        .destinations
+                        .routes
+                        .iter_mut()
+                        .find(|r| r.name == route.name)
+                    {
+                        *slot = route;
+                    } else {
+                        merged.destinations.routes.push(route);
+                    }
+                }
+                merged.destinations.enabled = parsed.destinations.enabled
+                    || merged.destinations.destinations.iter().any(|d| d.enabled);
+            } else {
+                merged.destinations = parsed.destinations;
+            }
+        }
+        if let Err(err) = merged.validate() {
+            self.metrics
+                .config_reload_failures
+                .fetch_add(1, Ordering::Relaxed);
+            return Err(err.to_string());
+        }
+        self.apply_validated(merged)
+    }
+
+    /// Return a safe non-secret JSON summary of the currently active live configuration.
+    pub fn active_config_json(&self) -> String {
+        let cfg = self
+            .current_cfg
+            .lock()
+            .map_or_else(|e| e.into_inner().clone(), |g| g.clone());
+        format!(
+            "{{\"mode\":\"standalone\",\"pii_enabled\":{},\"logs_folding_enabled\":{},\"pipelines_enabled\":{},\"routes_count\":{},\"pipelines_count\":{},\"destinations_enabled\":{},\"destinations_count\":{},\"config_reloads\":{}}}",
+            cfg.pii.enabled,
+            cfg.logs.enabled,
+            cfg.pipelines.enabled,
+            cfg.pipelines.routes.len(),
+            cfg.pipelines.pipelines.len(),
+            cfg.destinations.enabled,
+            cfg.destinations.destinations.len(),
+            self.metrics.config_reloads.load(Ordering::Relaxed)
+        )
     }
 
     /// Re-read and atomically apply the `--config <path>` file from disk.
@@ -989,32 +1124,60 @@ impl ConfigReloader {
             return Err(msg);
         }
 
+        let prev_destinations = self.current_cfg.lock().map_or_else(
+            |e| e.into_inner().destinations.clone(),
+            |g| g.destinations.clone(),
+        );
+        let next_destinations_router = if next.destinations == prev_destinations {
+            None
+        } else {
+            match DestinationRouter::spawn(&next.destinations) {
+                Ok(r) => Some(Arc::new(r)),
+                Err(msg) => {
+                    self.metrics
+                        .config_reload_failures
+                        .fetch_add(1, Ordering::Relaxed);
+                    obslog::log_event(
+                        LogLevel::Warn,
+                        "config_reload_failed",
+                        &[("reason", "destinations_reload"), ("error", &msg)],
+                    );
+                    return Err(msg);
+                }
+            }
+        };
+
         apply_logging_config(&next.logging);
         let _ = self.engine_tx.send(LiveEnginePolicy {
-            arena: next.arena,
-            sampling: next.sampling,
+            arena: next.arena.clone(),
+            sampling: next.sampling.clone(),
             red_enabled: next.red_metrics.enabled,
         });
         self.logs_folding_enabled
             .store(next.logs.enabled, Ordering::Relaxed);
-        let _ = self.logs_tx.send(next.logs);
+        let _ = self.logs_tx.send(next.logs.clone());
         let _ = self.transform_tx.send(next_transform);
         self.cardinality.reload(&next.cardinality);
+        if let Some(new_router) = next_destinations_router {
+            let old_router = self.destinations_tx.send_replace(new_router);
+            tokio::spawn(async move {
+                old_router.shutdown().await;
+            });
+        }
+        let log_level = next.logging.level.as_str();
+        let tls_enabled = if next.ingress.tls.enabled {
+            "true"
+        } else {
+            "false"
+        };
+        if let Ok(mut guard) = self.current_cfg.lock() {
+            *guard = next;
+        }
         self.metrics.config_reloads.fetch_add(1, Ordering::Relaxed);
         obslog::log_event(
             LogLevel::Info,
             "config_reloaded",
-            &[
-                ("log_level", next.logging.level.as_str()),
-                (
-                    "tls_enabled",
-                    if next.ingress.tls.enabled {
-                        "true"
-                    } else {
-                        "false"
-                    },
-                ),
-            ],
+            &[("log_level", log_level), ("tls_enabled", tls_enabled)],
         );
         Ok(())
     }
@@ -1096,7 +1259,7 @@ pub struct RunningServer {
     pub destination_metrics: Arc<DestinationsMetrics>,
     pub capture: Arc<LiveCaptureHub>,
     pub worker_agent: Option<Arc<WorkerAgentState>>,
-    destinations: Arc<DestinationRouter>,
+    destinations_rx: watch::Receiver<Arc<DestinationRouter>>,
     reloader: Option<Arc<ConfigReloader>>,
     shutdown_tx: Option<watch::Sender<bool>>,
     tasks: Vec<JoinHandle<()>>,
@@ -1132,6 +1295,11 @@ impl RunningServer {
             .ok_or_else(|| "server is shutting down".to_owned())?
             .reload_from_file()
     }
+    /// Return the currently active per-destination metrics snapshot (updates on hot-reload).
+    pub fn current_destination_metrics(&self) -> Arc<DestinationsMetrics> {
+        Arc::clone(self.destinations_rx.borrow().metrics())
+    }
+
     /// Gracefully stop accepting requests, drain in-flight peer forwards, arena traces, RED metrics,
     /// Drain log summaries, hot exporter batches, and cold Parquet files before returning.
     pub async fn shutdown(mut self) {
@@ -1170,7 +1338,8 @@ impl RunningServer {
         if let Some(exporter) = self.exporter_task.take() {
             let _ = exporter.await;
         }
-        self.destinations.shutdown().await;
+        let final_dests = Arc::clone(&*self.destinations_rx.borrow());
+        final_dests.shutdown().await;
         if let Some(cold) = self.cold_task.take() {
             let _ = cold.await;
         }
@@ -1506,7 +1675,7 @@ struct ServerWorkerTelemetry {
     group: String,
     admin_url: String,
     metrics: Arc<RuntimeMetrics>,
-    destination_metrics: Arc<DestinationsMetrics>,
+    destinations_rx: watch::Receiver<Arc<DestinationRouter>>,
     transform_rx: watch::Receiver<Arc<LiveTransformSnapshot>>,
     reloader: Arc<ConfigReloader>,
 }
@@ -1515,10 +1684,12 @@ impl WorkerTelemetrySource for ServerWorkerTelemetry {
     fn snapshot(&self, applied_version: u64, applied_sha: &str, last_err: &str) -> WorkerHeartbeat {
         let snap = Arc::clone(&self.transform_rx.borrow());
         let pii_redactions = snap.pii.metrics().redactions_total.load(Ordering::Relaxed);
-        let mut dests = Vec::with_capacity(self.destination_metrics.per_dest.len());
+        let dest_router = Arc::clone(&*self.destinations_rx.borrow());
+        let dest_metrics = dest_router.metrics();
+        let mut dests = Vec::with_capacity(dest_metrics.per_dest.len());
         let (mut total_sent, mut total_fail, mut total_dlq) = (0u64, 0u64, 0u64);
-        for (idx, (name, kind, m)) in self.destination_metrics.per_dest.iter().enumerate() {
-            let meta = self.destination_metrics.meta_for(idx);
+        for (idx, (name, kind, m)) in dest_metrics.per_dest.iter().enumerate() {
+            let meta = dest_metrics.meta_for(idx);
             let ev_sent = m.events_sent.load(Ordering::Relaxed);
             let fail = m.failures.load(Ordering::Relaxed);
             let dlq = m.dlq_written.load(Ordering::Relaxed);
@@ -1672,7 +1843,8 @@ pub async fn start_with_config_path(
             .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidInput, e))?,
     );
     let destination_metrics = Arc::clone(destinations.metrics());
-    let exporter_handle = exporter_handle.with_destinations(Arc::clone(&destinations));
+    let (destinations_tx, destinations_rx) = watch::channel(Arc::clone(&destinations));
+    let exporter_handle = exporter_handle.with_reloadable_destinations(destinations_rx.clone());
     let exporter_metrics = Arc::clone(exporter_handle.metrics());
     let (cold_handle, cold_metrics, cold_task) = init_cold_tap(&cfg)?;
     let shard_count = cfg
@@ -1712,11 +1884,13 @@ pub async fn start_with_config_path(
     let cluster_metrics = Arc::clone(peer_mesh.metrics());
     let reloader = Arc::new(ConfigReloader {
         startup_cfg: cfg.clone(),
+        current_cfg: std::sync::Mutex::new(cfg.clone()),
         config_path,
         engine_tx,
         logs_tx,
         logs_folding_enabled: Arc::clone(&log_ingest_tx.folding_enabled),
         transform_tx,
+        destinations_tx,
         cardinality: Arc::clone(&cardinality),
         grpc_tls: grpc_tls.clone(),
         http_tls: http_tls.clone(),
@@ -1759,7 +1933,7 @@ pub async fn start_with_config_path(
             group: cfg.control_plane.worker_group.clone(),
             admin_url: admin_host,
             metrics: Arc::clone(&metrics),
-            destination_metrics: Arc::clone(&destination_metrics),
+            destinations_rx: destinations_rx.clone(),
             transform_rx: transform_rx.clone(),
             reloader: Arc::clone(&reloader),
         });
@@ -1781,7 +1955,7 @@ pub async fn start_with_config_path(
             cardinality: Arc::clone(&cardinality),
             cluster_metrics: Arc::clone(&cluster_metrics),
             source_metrics: Arc::clone(&source_metrics),
-            destinations: Arc::clone(&destinations),
+            destinations_rx: destinations_rx.clone(),
             transform_rx,
             reloader: Arc::clone(&reloader),
             capture: Arc::clone(&capture),
@@ -1809,7 +1983,7 @@ pub async fn start_with_config_path(
         destination_metrics,
         capture,
         worker_agent,
-        destinations,
+        destinations_rx,
         reloader: Some(reloader),
         shutdown_tx: Some(shutdown_tx),
         tasks,
@@ -3192,7 +3366,7 @@ struct AdminState {
     cardinality: Arc<CardinalityFirewall>,
     cluster_metrics: Arc<ClusterMetrics>,
     source_metrics: Arc<SourceMetrics>,
-    destinations: Arc<DestinationRouter>,
+    destinations_rx: watch::Receiver<Arc<DestinationRouter>>,
     transform_rx: watch::Receiver<Arc<LiveTransformSnapshot>>,
     reloader: Arc<ConfigReloader>,
     capture: Arc<LiveCaptureHub>,
@@ -3298,7 +3472,8 @@ fn render_standalone_overview_json(state: &AdminState) -> String {
     let traces_dropped = state.metrics.traces_dropped_healthy.load(Ordering::Relaxed);
     let pii_redactions = snap.pii.metrics().redactions_total.load(Ordering::Relaxed);
     let (mut dest_sent, mut dest_fail, mut dest_dlq) = (0u64, 0u64, 0u64);
-    for (_, _, m) in &state.destinations.metrics().per_dest {
+    let dest_router = Arc::clone(&*state.destinations_rx.borrow());
+    for (_, _, m) in &dest_router.metrics().per_dest {
         dest_sent = dest_sent.saturating_add(m.events_sent.load(Ordering::Relaxed));
         dest_fail = dest_fail.saturating_add(m.failures.load(Ordering::Relaxed));
         dest_dlq = dest_dlq.saturating_add(m.dlq_written.load(Ordering::Relaxed));
@@ -3327,7 +3502,8 @@ fn render_standalone_overview_json(state: &AdminState) -> String {
 
 fn render_standalone_destinations_json(state: &AdminState) -> String {
     let mut out = String::from("{\"destinations\":[");
-    let metrics = state.destinations.metrics();
+    let dest_router = Arc::clone(&*state.destinations_rx.borrow());
+    let metrics = dest_router.metrics();
     for (i, (name, kind, m)) in metrics.per_dest.iter().enumerate() {
         let meta = metrics.meta_for(i);
         if i > 0 {
@@ -3449,6 +3625,90 @@ async fn handle_admin(req: Request<Incoming>, state: &AdminState) -> Response<Co
             .await
             .0;
     }
+    if path == "/api/v1/packs/preview" {
+        if req.method() != Method::POST {
+            return admin_text(StatusCode::METHOD_NOT_ALLOWED, "method not allowed");
+        }
+        if let Some(unauth) = check_admin_auth(&req, state) {
+            return unauth;
+        }
+        let Ok(body) = read_bounded_body(req.into_body(), MAX_RELOAD_BODY_BYTES).await else {
+            return json_resp(
+                StatusCode::BAD_REQUEST,
+                json_error("pack preview body invalid or too large"),
+            );
+        };
+        return crate::control::fleet::handle_pack_preview_body(&body);
+    }
+    if path == "/api/v1/packs/install" {
+        if req.method() != Method::POST {
+            return admin_text(StatusCode::METHOD_NOT_ALLOWED, "method not allowed");
+        }
+        if let Some(unauth) = check_admin_auth(&req, state) {
+            return unauth;
+        }
+        let Ok(body) = read_bounded_body(req.into_body(), MAX_RELOAD_BODY_BYTES).await else {
+            return json_resp(
+                StatusCode::BAD_REQUEST,
+                json_error("pack install body invalid or too large"),
+            );
+        };
+        let (pack_id, _, _) = crate::control::fleet::parse_pack_install_body(&body);
+        let Some(pack) = crate::control::packs::find_pack(&pack_id) else {
+            return json_resp(
+                StatusCode::NOT_FOUND,
+                json_error(&format!("unknown pack '{pack_id}'")),
+            );
+        };
+        return match state.reloader.apply_live_snippet(pack.config_toml, true) {
+            Ok(()) => {
+                let mut out =
+                    String::from("{\"installed\":true,\"mode\":\"standalone\",\"pack_id\":");
+                push_json_str(&mut out, pack.id);
+                let _ = write!(out, ",\"config\":{}}}", state.reloader.active_config_json());
+                json_resp(StatusCode::OK, out)
+            }
+            Err(msg) => json_resp(StatusCode::BAD_REQUEST, json_error(&msg)),
+        };
+    }
+    if path == "/api/v1/config/apply" {
+        if req.method() != Method::POST {
+            return admin_text(StatusCode::METHOD_NOT_ALLOWED, "method not allowed");
+        }
+        if let Some(unauth) = check_admin_auth(&req, state) {
+            return unauth;
+        }
+        let Ok(body) = read_bounded_body(req.into_body(), MAX_RELOAD_BODY_BYTES).await else {
+            return json_resp(
+                StatusCode::BAD_REQUEST,
+                json_error("config apply body invalid or too large"),
+            );
+        };
+        let mut config_toml = String::new();
+        let mut merge_destinations = true;
+        if body.first().copied() == Some(b'{') {
+            let _ = crate::sources::mini_json::for_each_object_field(&body, |k, v| match k {
+                "config_toml" => config_toml = crate::sources::mini_json::value_as_string(v),
+                "merge_destinations" => merge_destinations = v != b"false",
+                _ => {}
+            });
+        } else if let Ok(raw) = std::str::from_utf8(&body) {
+            raw.clone_into(&mut config_toml);
+        }
+        return match state
+            .reloader
+            .apply_live_snippet(&config_toml, merge_destinations)
+        {
+            Ok(()) => json_resp(
+                StatusCode::OK,
+                format!(
+                    "{{\"applied\":true,\"config\":{}}}",
+                    state.reloader.active_config_json()
+                ),
+            ),
+            Err(msg) => json_resp(StatusCode::BAD_REQUEST, json_error(&msg)),
+        };
+    }
     if path == "/api/v1/capture" && req.method() == Method::POST {
         if let Some(unauth) = check_admin_auth(&req, state) {
             return unauth;
@@ -3456,16 +3716,20 @@ async fn handle_admin(req: Request<Incoming>, state: &AdminState) -> Response<Co
         return handle_capture_control(&state.capture, req.into_body()).await;
     }
 
-    if req.method() != Method::GET {
+    let is_head = req.method() == Method::HEAD;
+    if req.method() != Method::GET && !is_head {
         return admin_text(StatusCode::METHOD_NOT_ALLOWED, "method not allowed");
     }
     match path.as_str() {
-        "/healthz" => admin_text(StatusCode::OK, "ok\n"),
+        "/healthz" => admin_text(StatusCode::OK, if is_head { "" } else { "ok\n" }),
         "/readyz" => {
             if state.metrics.ready.load(Ordering::Acquire) {
-                admin_text(StatusCode::OK, "ready\n")
+                admin_text(StatusCode::OK, if is_head { "" } else { "ready\n" })
             } else {
-                admin_text(StatusCode::SERVICE_UNAVAILABLE, "not ready\n")
+                admin_text(
+                    StatusCode::SERVICE_UNAVAILABLE,
+                    if is_head { "" } else { "not ready\n" },
+                )
             }
         }
         "/metrics" => {
@@ -3480,7 +3744,8 @@ async fn handle_admin(req: Request<Incoming>, state: &AdminState) -> Response<Co
             snap.lookups.metrics().render_prometheus(&mut body);
             snap.pipelines.metrics().render_prometheus(&mut body);
             state.source_metrics.render_prometheus(&mut body);
-            state.destinations.metrics().render_prometheus(&mut body);
+            let dest_router = Arc::clone(&*state.destinations_rx.borrow());
+            dest_router.metrics().render_prometheus(&mut body);
             let mut resp = Response::new(ControlBody::full(Bytes::from(body)));
             *resp.status_mut() = StatusCode::OK;
             resp.headers_mut().insert(
@@ -3493,6 +3758,8 @@ async fn handle_admin(req: Request<Incoming>, state: &AdminState) -> Response<Co
             StatusCode::OK,
             "{\"subject\":\"local-admin\",\"role\":\"admin\",\"auth_method\":\"standalone\",\"groups\":[\"*\"],\"mode\":\"standalone\"}".to_owned(),
         ),
+        "/api/v1/config" => json_resp(StatusCode::OK, state.reloader.active_config_json()),
+        "/api/v1/packs" => json_resp(StatusCode::OK, crate::control::packs::packs_catalog_json()),
         "/api/v1/overview" => json_resp(StatusCode::OK, render_standalone_overview_json(state)),
         "/api/v1/destinations" => {
             json_resp(StatusCode::OK, render_standalone_destinations_json(state))
@@ -3506,7 +3773,11 @@ async fn handle_admin(req: Request<Incoming>, state: &AdminState) -> Response<Co
                 && !path.starts_with("/api/")
                 && let Some((ct, bytes)) = ui_assets::serve_ui_asset(&path)
             {
-                return static_asset_resp(ct, bytes, path.starts_with("/assets/"));
+                return static_asset_resp(
+                    ct,
+                    if is_head { &[] } else { bytes },
+                    path.starts_with("/assets/"),
+                );
             }
             admin_text(StatusCode::NOT_FOUND, "not found\n")
         }
@@ -3529,7 +3800,8 @@ async fn handle_admin_dlq_replay(
             .filter(|v| !v.is_empty())
             .map(str::to_owned)
     });
-    let summary = state.destinations.replay_dlq(dest_filter.as_deref()).await;
+    let dest_router = Arc::clone(&*state.destinations_rx.borrow());
+    let summary = dest_router.replay_dlq(dest_filter.as_deref()).await;
     json_resp(StatusCode::OK, format!("{}\n", summary.to_json()))
 }
 

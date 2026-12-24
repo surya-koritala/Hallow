@@ -17,7 +17,7 @@ use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
-use tokio::sync::{OwnedSemaphorePermit, Semaphore, mpsc};
+use tokio::sync::{OwnedSemaphorePermit, Semaphore, mpsc, watch};
 use tokio::task::JoinSet;
 use tokio::time::timeout;
 
@@ -113,32 +113,45 @@ pub struct HotExporterHandle {
     metrics_client: ReloadableHttpClient,
     logs_client: ReloadableHttpClient,
     metrics: Arc<ExporterMetrics>,
-    destinations: Option<Arc<DestinationRouter>>,
+    destinations: Option<watch::Receiver<Arc<DestinationRouter>>>,
 }
 
 impl HotExporterHandle {
-    /// Attach the multi-destination isolated fan-out router so every kept trace, metric,
-    /// and transformed log batch dispatches zero-copy to configured enterprise destinations.
+    /// Attach a static multi-destination isolated fan-out router.
     #[must_use]
     pub fn with_destinations(mut self, router: Arc<DestinationRouter>) -> Self {
-        self.destinations = if router.is_enabled() {
-            Some(router)
+        if router.is_enabled() {
+            let (_tx, rx) = watch::channel(router);
+            self.destinations = Some(rx);
         } else {
-            None
-        };
+            self.destinations = None;
+        }
+        self
+    }
+
+    /// Attach a zero-downtime hot-reloadable destination router watch channel.
+    #[must_use]
+    pub fn with_reloadable_destinations(
+        mut self,
+        rx: watch::Receiver<Arc<DestinationRouter>>,
+    ) -> Self {
+        self.destinations = Some(rx);
         self
     }
 
     fn dispatch_to_destinations(&self, job: &ExportJob) {
-        if let Some(ref router) = self.destinations {
-            let sig = match job.kind {
-                ExportKind::Traces => DestSignal::Traces,
-                ExportKind::Metrics => DestSignal::Metrics,
-                ExportKind::Logs => DestSignal::Logs,
-            };
-            let svc =
-                std::str::from_utf8(peek_first_resource_service_name(&job.payload)).unwrap_or("");
-            router.dispatch(sig, svc, &job.payload);
+        if let Some(ref rx) = self.destinations {
+            let router = rx.borrow();
+            if router.is_enabled() {
+                let sig = match job.kind {
+                    ExportKind::Traces => DestSignal::Traces,
+                    ExportKind::Metrics => DestSignal::Metrics,
+                    ExportKind::Logs => DestSignal::Logs,
+                };
+                let svc = std::str::from_utf8(peek_first_resource_service_name(&job.payload))
+                    .unwrap_or("");
+                router.dispatch(sig, svc, &job.payload);
+            }
         }
     }
 
@@ -182,7 +195,13 @@ impl HotExporterHandle {
     }
 
     async fn dispatch_to_destinations_backpressured(&self, job: &ExportJob) {
-        if let Some(ref router) = self.destinations {
+        let router = self
+            .destinations
+            .as_ref()
+            .map(|rx| Arc::clone(&*rx.borrow()));
+        if let Some(router) = router
+            && router.is_enabled()
+        {
             let sig = match job.kind {
                 ExportKind::Traces => DestSignal::Traces,
                 ExportKind::Metrics => DestSignal::Metrics,
