@@ -376,7 +376,9 @@ heartbeat_interval_ms = 120
     .await;
 
     let got_both = wait_until(Duration::from_secs(5), || {
-        received_bodies.lock().unwrap().len() >= 2
+        let bodies = received_bodies.lock().unwrap();
+        bodies.iter().any(|b| b.contains("canary user="))
+            && bodies.iter().any(|b| b.contains("stable user="))
     })
     .await;
     assert!(

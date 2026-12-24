@@ -7,6 +7,7 @@ on:
 
 permissions:
   contents: write
+  packages: write
 
 jobs:
   check:
@@ -14,12 +15,16 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
-      - name: Verify release tag matches Cargo.toml version
+      - name: Verify release tag matches Cargo.toml and Helm Chart versions
         run: |
           TAG_VER="${GITHUB_REF_NAME#v}"
           CARGO_VER="$(awk -F'"' '/^version =/{print $2; exit}' Cargo.toml)"
-          echo "Tag version: ${TAG_VER} | Cargo.toml version: ${CARGO_VER}"
+          HELM_VER="$(awk '/^appVersion:/{gsub(/"/,"",$2); print $2; exit}' deploy/helm/hallow/Chart.yaml)"
+          VALUES_VER="$(awk '/^  tag:/{gsub(/"/,"",$2); print $2; exit}' deploy/helm/hallow/values.yaml)"
+          echo "Tag: ${TAG_VER} | Cargo: ${CARGO_VER} | Helm: ${HELM_VER} | Values: ${VALUES_VER}"
           test "${TAG_VER}" = "${CARGO_VER}"
+          test "${TAG_VER}" = "${HELM_VER}"
+          test "${TAG_VER}" = "${VALUES_VER}"
       - uses: dtolnay/rust-toolchain@1.97.1
         with:
           components: rustfmt, clippy, llvm-tools-preview
@@ -59,8 +64,62 @@ jobs:
           name: ${{ matrix.artifact }}
           path: dist/${{ matrix.artifact }}.tar.gz*
 
+  docker-build:
+    name: Build Distroless Image (${{ matrix.arch }})
+    needs: check
+    strategy:
+      fail-fast: true
+      matrix:
+        include:
+          - os: ubuntu-latest
+            platform: linux/amd64
+            arch: amd64
+          - os: ubuntu-24.04-arm
+            platform: linux/arm64
+            arch: arm64
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: docker/setup-buildx-action@v3
+      - uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+      - name: Build and push native Distroless image
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          platforms: ${{ matrix.platform }}
+          push: true
+          tags: ghcr.io/surya-koritala/hallow:${{ github.ref_name }}-${{ matrix.arch }}
+          cache-from: type=gha,scope=docker-${{ matrix.arch }}
+          cache-to: type=gha,scope=docker-${{ matrix.arch }},mode=max
+
+  docker-manifest:
+    name: Publish Multi-Arch GHCR Manifest
+    needs: docker-build
+    runs-on: ubuntu-latest
+    steps:
+      - uses: docker/setup-buildx-action@v3
+      - uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+      - name: Create and push multi-arch manifest list
+        run: |
+          TAG="${GITHUB_REF_NAME}"
+          VER="${TAG#v}"
+          docker buildx imagetools create \
+            -t "ghcr.io/surya-koritala/hallow:${TAG}" \
+            -t "ghcr.io/surya-koritala/hallow:${VER}" \
+            -t "ghcr.io/surya-koritala/hallow:latest" \
+            "ghcr.io/surya-koritala/hallow:${TAG}-amd64" \
+            "ghcr.io/surya-koritala/hallow:${TAG}-arm64"
+
   publish:
-    needs: [check, build]
+    needs: [check, build, docker-manifest]
     runs-on: ubuntu-latest
     steps:
       - uses: actions/download-artifact@v4
@@ -69,4 +128,5 @@ jobs:
           merge-multiple: true
       - uses: softprops/action-gh-release@v2
         with:
+          generate_release_notes: true
           files: dist/*

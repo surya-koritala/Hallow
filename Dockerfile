@@ -1,4 +1,4 @@
-# Multi-stage static musl build -> distroless/static:nonroot (<25 MB, zero shell, zero glibc).
+# Multi-stage static musl build -> distroless/static:nonroot (~35 MB, zero shell, zero glibc).
 FROM rust:1.97-alpine AS builder
 
 RUN apk add --no-cache musl-dev gcc g++ make cmake perl linux-headers
@@ -14,6 +14,12 @@ RUN cargo build --release --bin hallow \
     && chown 65532:65532 /data/hallow-cold /data/hallow-wal
 
 FROM gcr.io/distroless/static-debian12:nonroot
+
+LABEL org.opencontainers.image.title="Hallow" \
+      org.opencontainers.image.description="Ultra-fast telemetry router that cuts observability & SIEM bills up to 95%." \
+      org.opencontainers.image.source="https://github.com/surya-koritala/Hallow" \
+      org.opencontainers.image.url="https://github.com/surya-koritala/Hallow" \
+      org.opencontainers.image.licenses="Apache-2.0"
 
 COPY --from=builder /src/target/release/hallow /usr/local/bin/hallow
 COPY --from=builder --chown=65532:65532 /data/hallow-cold /data/hallow-cold

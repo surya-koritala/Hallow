@@ -6,8 +6,16 @@ on:
   pull_request:
     branches: [main]
 
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
 jobs:
-  check:
+  rust-check:
+    name: Rust Check & Coverage (>=95%)
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
@@ -15,4 +23,44 @@ jobs:
         with:
           components: rustfmt, clippy, llvm-tools-preview
       - uses: taiki-e/install-action@cargo-llvm-cov
-      - run: ./scripts/check.sh
+      - name: Run full check & coverage gate
+        run: ./scripts/check.sh
+      - name: Validate example production config
+        run: cargo run --bin hallow -- validate -c deploy/hallow.example.toml
+
+  ui-check:
+    name: Embedded Web Console (TypeScript + Bundle Sync)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+          cache: npm
+          cache-dependency-path: ui/package-lock.json
+      - name: Typecheck & build embedded console
+        working-directory: ui
+        run: |
+          npm ci
+          npm run typecheck
+          npm run build
+      - name: Verify ui/dist is up to date
+        run: git diff --exit-code ui/dist
+
+  packaging-check:
+    name: Helm Lint & Shell Scripts
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: azure/setup-helm@v4
+      - name: Lint and template Helm chart
+        run: |
+          helm lint deploy/helm/hallow/
+          helm template hallow deploy/helm/hallow/ >/dev/null
+      - name: Verify shell script syntax
+        run: |
+          sh -n scripts/install.sh
+          bash -n scripts/check.sh
+          bash -n scripts/demo_real_jaeger.sh
+          bash -n scripts/live_backends_e2e.sh
+          bash -n scripts/soak_test.sh

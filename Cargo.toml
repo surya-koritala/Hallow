@@ -10,6 +10,7 @@ homepage = "https://github.com/surya-koritala/Hallow"
 readme = "README.md"
 keywords = ["opentelemetry", "otlp", "observability", "tail-sampling", "parquet"]
 categories = ["network-programming", "web-programming"]
+exclude = ["benchmarks/", "fuzz/", "examples/", "scripts/", "ui/node_modules/", ".github/"]
 
 [features]
 default = ["hw-accel"]

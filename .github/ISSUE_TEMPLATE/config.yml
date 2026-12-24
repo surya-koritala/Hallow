@@ -1,0 +1,8 @@
+blank_issues_enabled: false
+contact_links:
+  - name: Security Vulnerability Disclosure
+    url: https://github.com/surya-koritala/Hallow/security/advisories/new
+    about: Privately report security vulnerabilities (do not open public issues).
+  - name: GitHub Discussions
+    url: https://github.com/surya-koritala/Hallow/discussions
+    about: Ask questions, share pipeline packs, and discuss architecture.
