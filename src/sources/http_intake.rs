@@ -380,6 +380,7 @@ fn handle_datadog_series_route(body: &[u8], state: &IntakeState) -> Response<Ful
     json_resp(StatusCode::ACCEPTED, r#"{"errors":[]}"#)
 }
 
+#[allow(clippy::too_many_lines)]
 fn dispatch_intake_route(
     path: &str,
     query: &str,
@@ -448,6 +449,68 @@ fn dispatch_intake_route(
             StatusCode::NO_CONTENT,
             "",
             r#"{"error":"invalid loki push"}"#,
+            StatusCode::TOO_MANY_REQUESTS,
+            r#"{"error":"backpressure"}"#,
+            state,
+        );
+    }
+    if path == "/wef" || path == "/wsman" {
+        return send_decoded_logs(
+            crate::sources::extra_protocols::decode_wef_xml_events(body, &state.default_service),
+            &state.metrics.wef_events,
+            StatusCode::OK,
+            r#"{"accepted":true}"#,
+            r#"{"error":"invalid wef xml"}"#,
+            StatusCode::TOO_MANY_REQUESTS,
+            r#"{"error":"backpressure"}"#,
+            state,
+        );
+    }
+    if path == "/write" || path == "/api/v2/write" {
+        let (batch, bad) = crate::sources::extra_protocols::decode_influx_line_protocol(
+            body,
+            &state.default_service,
+        );
+        if bad > 0 {
+            state
+                .metrics
+                .rejected_bad_payload
+                .fetch_add(bad as u64, Ordering::Relaxed);
+        }
+        let Some((otlp, n)) = batch else {
+            return json_resp(
+                StatusCode::BAD_REQUEST,
+                r#"{"error":"invalid influx line protocol"}"#,
+            );
+        };
+        if !state.sink.send_metrics(otlp) {
+            state
+                .metrics
+                .backpressure_drops
+                .fetch_add(1, Ordering::Relaxed);
+            return json_resp(StatusCode::TOO_MANY_REQUESTS, r#"{"error":"backpressure"}"#);
+        }
+        state
+            .metrics
+            .influx_graphite_samples
+            .fetch_add(n as u64, Ordering::Relaxed);
+        let mut resp = Response::new(Full::new(Bytes::new()));
+        *resp.status_mut() = StatusCode::NO_CONTENT;
+        return resp;
+    }
+    if path == "/gelf" {
+        let decoded = crate::sources::extra_protocols::decode_gelf_payload(
+            body,
+            state.max_decomp,
+            &state.default_service,
+        )
+        .ok();
+        return send_decoded_logs(
+            decoded,
+            &state.metrics.gelf_events,
+            StatusCode::ACCEPTED,
+            r#"{"accepted":true}"#,
+            r#"{"error":"invalid gelf payload"}"#,
             StatusCode::TOO_MANY_REQUESTS,
             r#"{"error":"backpressure"}"#,
             state,
@@ -1471,5 +1534,91 @@ mod tests {
         assert!(decode_webhook_payload(b"   ", "d").is_none());
         assert!(decode_webhook_payload(br#"{"single":"obj"}"#, "d").is_some());
         assert!(decode_webhook_payload(b"line1\nline2\n", "d").is_some());
+    }
+
+    #[tokio::test]
+    async fn http_intake_routes_wef_influx_and_gelf_live() {
+        let sink = Arc::new(TestSink::default());
+        let metrics = Arc::new(SourceMetrics::default());
+        let (tx, rx) = watch::channel(false);
+        let cfg = HttpIntakeConfig {
+            enabled: true,
+            addr: "127.0.0.1:0".to_owned(),
+            default_service: "intake".to_owned(),
+            ..Default::default()
+        };
+        let handle = spawn_http_intake_source(
+            &cfg,
+            Arc::clone(&sink) as Arc<dyn SourceSink>,
+            Arc::clone(&metrics),
+            rx,
+        )
+        .unwrap();
+        let addr = handle.addr.unwrap();
+        let cli = crate::tls::build_http_client(&crate::config::ClientTlsConfig::default(), false)
+            .unwrap();
+
+        // 1. WEF XML on /wef
+        let wef_xml = br#"<Event><System><Provider Name="Sysmon"/><EventID>1</EventID><Level>2</Level><TimeCreated SystemTime="2026-01-01T00:00:00Z"/><Channel>Security</Channel><Computer>win01</Computer></System><EventData><Data Name="Image">cmd.exe</Data></EventData></Event>"#;
+        let r_wef = cli
+            .request(
+                Request::builder()
+                    .method(Method::POST)
+                    .uri(format!("http://{addr}/wef"))
+                    .body(Full::new(Bytes::from_static(wef_xml)))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(r_wef.status(), StatusCode::OK);
+
+        // 2. InfluxDB Line Protocol on /api/v2/write (1 good + 1 bad line)
+        let influx_body = b"cpu,host=n1 usage=42.5 1700000000000000000\nmalformed_line_no_val\n";
+        let r_inf = cli
+            .request(
+                Request::builder()
+                    .method(Method::POST)
+                    .uri(format!("http://{addr}/api/v2/write"))
+                    .body(Full::new(Bytes::from_static(influx_body)))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(r_inf.status(), StatusCode::NO_CONTENT);
+
+        // 3. Invalid Influx payload returns 400
+        let r_inf_bad = cli
+            .request(
+                Request::builder()
+                    .method(Method::POST)
+                    .uri(format!("http://{addr}/write"))
+                    .body(Full::new(Bytes::from_static(b"bad")))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(r_inf_bad.status(), StatusCode::BAD_REQUEST);
+
+        // 4. GELF JSON on /gelf
+        let gelf = br#"{"version":"1.1","host":"app1","short_message":"gelf ok","level":3}"#;
+        let r_gelf = cli
+            .request(
+                Request::builder()
+                    .method(Method::POST)
+                    .uri(format!("http://{addr}/gelf"))
+                    .body(Full::new(Bytes::from_static(gelf)))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(r_gelf.status(), StatusCode::ACCEPTED);
+
+        assert_eq!(metrics.wef_events.load(Ordering::Relaxed), 1);
+        assert_eq!(metrics.influx_graphite_samples.load(Ordering::Relaxed), 1);
+        assert_eq!(metrics.gelf_events.load(Ordering::Relaxed), 1);
+        assert!(metrics.rejected_bad_payload.load(Ordering::Relaxed) >= 2);
+
+        let _ = tx.send(true);
+        handle.join().await;
     }
 }

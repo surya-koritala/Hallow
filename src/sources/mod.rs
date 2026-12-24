@@ -9,6 +9,7 @@
 pub mod beats;
 pub mod cloud_streams;
 pub mod collectors;
+pub mod extra_protocols;
 pub mod http_intake;
 pub mod streaming;
 pub mod syslog;
@@ -32,6 +33,11 @@ pub use cloud_streams::{
     PubSubSourceHandle, spawn_kinesis_source, spawn_pubsub_source,
 };
 pub use collectors::{CollectorsHandle, RestCollectorConfig, spawn_rest_collectors};
+pub use extra_protocols::{
+    GelfSourceConfig, GelfSourceHandle, MetricsLineSourceConfig, MetricsLineSourceHandle,
+    NatsSourceConfig, NatsSourceHandle, SnmpTrapSourceConfig, SnmpTrapSourceHandle,
+    spawn_gelf_source, spawn_metrics_line_source, spawn_nats_source, spawn_snmp_trap_source,
+};
 pub use http_intake::{HttpIntakeConfig, HttpIntakeHandle, spawn_http_intake_source};
 pub use streaming::{
     FileTailConfig, FileTailHandle, KafkaSourceConfig, KafkaSourceHandle, S3SqsSourceConfig,
@@ -64,6 +70,10 @@ pub struct SourcesConfig {
     pub kinesis: KinesisSourceConfig,
     pub pubsub: PubSubSourceConfig,
     pub event_hubs: EventHubsSourceConfig,
+    pub nats: NatsSourceConfig,
+    pub metrics_line: MetricsLineSourceConfig,
+    pub gelf: GelfSourceConfig,
+    pub snmp: SnmpTrapSourceConfig,
     pub s3_sqs: S3SqsSourceConfig,
     pub files: FileTailConfig,
     pub collectors: Vec<RestCollectorConfig>,
@@ -81,29 +91,142 @@ pub struct SourceAddresses {
     pub splunk_s2s_tcp: Option<SocketAddr>,
     pub netflow_udp: Option<SocketAddr>,
     pub beats_tcp: Option<SocketAddr>,
+    pub metrics_line_http: Option<SocketAddr>,
+    pub graphite_tcp: Option<SocketAddr>,
+    pub gelf_udp: Option<SocketAddr>,
+    pub gelf_tcp: Option<SocketAddr>,
+    pub gelf_http: Option<SocketAddr>,
+    pub snmp_udp: Option<SocketAddr>,
 }
 
-/// Bundle of all live spawned source listener/puller handles owned by `RunningServer`.
-#[derive(Debug)]
-pub struct SpawnedSources {
-    pub addrs: SourceAddresses,
-    syslog: SyslogSourceHandle,
-    http: HttpIntakeHandle,
-    statsd: StatsdSourceHandle,
-    fluent: FluentSourceHandle,
-    splunk_s2s: SplunkS2sSourceHandle,
-    netflow: NetflowSourceHandle,
-    beats: BeatsSourceHandle,
-    kafka: KafkaSourceHandle,
-    kinesis: KinesisSourceHandle,
-    pubsub: PubSubSourceHandle,
-    event_hubs: KafkaSourceHandle,
-    s3_sqs: S3SqsSourceHandle,
-    files: FileTailHandle,
-    collectors: CollectorsHandle,
+struct SourceSlot<C, H> {
+    cfg: C,
+    shutdown_tx: tokio::sync::watch::Sender<bool>,
+    handle: Option<H>,
 }
 
-impl SpawnedSources {
+impl<C: Clone + PartialEq, H> SourceSlot<C, H> {
+    fn spawn<F>(cfg: &C, spawner: F) -> std::io::Result<Self>
+    where
+        F: FnOnce(&C, tokio::sync::watch::Receiver<bool>) -> std::io::Result<H>,
+    {
+        let (shutdown_tx, shutdown_rx) = tokio::sync::watch::channel(false);
+        let handle = spawner(cfg, shutdown_rx)?;
+        Ok(Self {
+            cfg: cfg.clone(),
+            shutdown_tx,
+            handle: Some(handle),
+        })
+    }
+
+    fn reload<F, J, Fut>(&mut self, next: &C, spawner: F, joiner: J) -> Result<(), String>
+    where
+        F: FnOnce(&C, tokio::sync::watch::Receiver<bool>) -> std::io::Result<H>,
+        J: FnOnce(H) -> Fut,
+        Fut: std::future::Future<Output = ()> + Send + 'static,
+    {
+        if &self.cfg == next {
+            return Ok(());
+        }
+        let (next_tx, next_rx) = tokio::sync::watch::channel(false);
+        let next_handle = spawner(next, next_rx).map_err(|e| e.to_string())?;
+        let _ = self.shutdown_tx.send(true);
+        if let Some(old) = self.handle.replace(next_handle) {
+            tokio::spawn(joiner(old));
+        }
+        self.cfg = next.clone();
+        self.shutdown_tx = next_tx;
+        Ok(())
+    }
+
+    fn take_stop(&mut self) -> Option<H> {
+        let _ = self.shutdown_tx.send(true);
+        self.handle.take()
+    }
+}
+
+fn spawn_event_hubs_slot(
+    cfg: &EventHubsSourceConfig,
+    sink: std::sync::Arc<dyn SourceSink>,
+    metrics: std::sync::Arc<SourceMetrics>,
+    rx: tokio::sync::watch::Receiver<bool>,
+) -> std::io::Result<KafkaSourceHandle> {
+    if cfg.enabled {
+        let eh_kafka = cfg
+            .to_kafka_source_config()
+            .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidInput, e))?;
+        spawn_kafka_source(&eh_kafka, sink, metrics, rx)
+    } else {
+        spawn_kafka_source(&KafkaSourceConfig::default(), sink, metrics, rx)
+    }
+}
+
+struct SupervisorInner {
+    addrs: SourceAddresses,
+    syslog: SourceSlot<SyslogSourceConfig, SyslogSourceHandle>,
+    http: SourceSlot<HttpIntakeConfig, HttpIntakeHandle>,
+    statsd: SourceSlot<StatsdSourceConfig, StatsdSourceHandle>,
+    fluent: SourceSlot<FluentSourceConfig, FluentSourceHandle>,
+    splunk_s2s: SourceSlot<SplunkS2sSourceConfig, SplunkS2sSourceHandle>,
+    netflow: SourceSlot<NetflowSourceConfig, NetflowSourceHandle>,
+    beats: SourceSlot<BeatsSourceConfig, BeatsSourceHandle>,
+    kafka: SourceSlot<KafkaSourceConfig, KafkaSourceHandle>,
+    kinesis: SourceSlot<KinesisSourceConfig, KinesisSourceHandle>,
+    pubsub: SourceSlot<PubSubSourceConfig, PubSubSourceHandle>,
+    event_hubs: SourceSlot<EventHubsSourceConfig, KafkaSourceHandle>,
+    nats: SourceSlot<NatsSourceConfig, NatsSourceHandle>,
+    metrics_line: SourceSlot<MetricsLineSourceConfig, MetricsLineSourceHandle>,
+    gelf: SourceSlot<GelfSourceConfig, GelfSourceHandle>,
+    snmp: SourceSlot<SnmpTrapSourceConfig, SnmpTrapSourceHandle>,
+    s3_sqs: SourceSlot<S3SqsSourceConfig, S3SqsSourceHandle>,
+    files: SourceSlot<FileTailConfig, FileTailHandle>,
+    collectors: SourceSlot<Vec<RestCollectorConfig>, CollectorsHandle>,
+}
+
+impl SupervisorInner {
+    fn recompute_addrs(&mut self) -> SourceAddresses {
+        self.addrs = SourceAddresses {
+            syslog_udp: self.syslog.handle.as_ref().and_then(|h| h.udp_addr),
+            syslog_tcp: self.syslog.handle.as_ref().and_then(|h| h.tcp_addr),
+            http_intake: self.http.handle.as_ref().and_then(|h| h.addr),
+            statsd_udp: self.statsd.handle.as_ref().and_then(|h| h.udp_addr),
+            statsd_tcp: self.statsd.handle.as_ref().and_then(|h| h.tcp_addr),
+            fluent_tcp: self.fluent.handle.as_ref().and_then(|h| h.addr),
+            splunk_s2s_tcp: self.splunk_s2s.handle.as_ref().and_then(|h| h.addr),
+            netflow_udp: self.netflow.handle.as_ref().and_then(|h| h.udp_addr),
+            beats_tcp: self.beats.handle.as_ref().and_then(|h| h.addr),
+            metrics_line_http: self.metrics_line.handle.as_ref().and_then(|h| h.http_addr),
+            graphite_tcp: self
+                .metrics_line
+                .handle
+                .as_ref()
+                .and_then(|h| h.graphite_tcp_addr),
+            gelf_udp: self.gelf.handle.as_ref().and_then(|h| h.udp_addr),
+            gelf_tcp: self.gelf.handle.as_ref().and_then(|h| h.tcp_addr),
+            gelf_http: self.gelf.handle.as_ref().and_then(|h| h.http_addr),
+            snmp_udp: self.snmp.handle.as_ref().and_then(|h| h.udp_addr),
+        };
+        self.addrs.clone()
+    }
+}
+
+/// Zero-downtime live source supervisor owning per-source shutdown tokens so unchanged
+/// listeners keep ingesting with zero drops while added/edited/removed sources hot-swap.
+pub struct SourceSupervisor {
+    sink: std::sync::Arc<dyn SourceSink>,
+    metrics: std::sync::Arc<SourceMetrics>,
+    inner: std::sync::Mutex<SupervisorInner>,
+}
+
+impl std::fmt::Debug for SourceSupervisor {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("SourceSupervisor")
+            .field("addrs", &self.addrs())
+            .finish_non_exhaustive()
+    }
+}
+
+impl SourceSupervisor {
     /// Spawn all enabled telemetry sources configured under `[sources]`.
     ///
     /// # Errors
@@ -111,149 +234,283 @@ impl SpawnedSources {
     #[allow(clippy::too_many_lines)]
     pub fn spawn(
         cfg: &SourcesConfig,
-        sink: &std::sync::Arc<dyn SourceSink>,
-        metrics: &std::sync::Arc<SourceMetrics>,
-        shutdown_rx: &tokio::sync::watch::Receiver<bool>,
+        sink: std::sync::Arc<dyn SourceSink>,
+        metrics: std::sync::Arc<SourceMetrics>,
     ) -> std::io::Result<Self> {
-        let syslog = spawn_syslog_source(
-            &cfg.syslog,
-            std::sync::Arc::clone(sink),
-            std::sync::Arc::clone(metrics),
-            shutdown_rx.clone(),
-        )?;
-        let http = spawn_http_intake_source(
-            &cfg.http,
-            std::sync::Arc::clone(sink),
-            std::sync::Arc::clone(metrics),
-            shutdown_rx.clone(),
-        )?;
-        let statsd = spawn_statsd_source(
-            &cfg.statsd,
-            std::sync::Arc::clone(sink),
-            std::sync::Arc::clone(metrics),
-            shutdown_rx.clone(),
-        )?;
-        let fluent = spawn_fluent_source(
-            &cfg.fluent,
-            std::sync::Arc::clone(sink),
-            std::sync::Arc::clone(metrics),
-            shutdown_rx.clone(),
-        )?;
-        let splunk_s2s = spawn_splunk_s2s_source(
-            &cfg.splunk_s2s,
-            std::sync::Arc::clone(sink),
-            std::sync::Arc::clone(metrics),
-            shutdown_rx.clone(),
-        )?;
-        let netflow = spawn_netflow_source(
-            &cfg.netflow,
-            std::sync::Arc::clone(sink),
-            std::sync::Arc::clone(metrics),
-            shutdown_rx.clone(),
-        )?;
-        let beats = spawn_beats_source(
-            &cfg.beats,
-            std::sync::Arc::clone(sink),
-            std::sync::Arc::clone(metrics),
-            shutdown_rx.clone(),
-        )?;
-        let kafka = spawn_kafka_source(
-            &cfg.kafka,
-            std::sync::Arc::clone(sink),
-            std::sync::Arc::clone(metrics),
-            shutdown_rx.clone(),
-        )?;
-        let kinesis = spawn_kinesis_source(
-            &cfg.kinesis,
-            std::sync::Arc::clone(sink),
-            std::sync::Arc::clone(metrics),
-            shutdown_rx.clone(),
-        )?;
-        let pubsub = spawn_pubsub_source(
-            &cfg.pubsub,
-            std::sync::Arc::clone(sink),
-            std::sync::Arc::clone(metrics),
-            shutdown_rx.clone(),
-        )?;
-        let event_hubs = if cfg.event_hubs.enabled {
-            let eh_kafka = cfg
-                .event_hubs
-                .to_kafka_source_config()
-                .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidInput, e))?;
-            spawn_kafka_source(
-                &eh_kafka,
-                std::sync::Arc::clone(sink),
-                std::sync::Arc::clone(metrics),
-                shutdown_rx.clone(),
-            )?
-        } else {
-            spawn_kafka_source(
-                &KafkaSourceConfig::default(),
-                std::sync::Arc::clone(sink),
-                std::sync::Arc::clone(metrics),
-                shutdown_rx.clone(),
-            )?
+        let s = &sink;
+        let m = &metrics;
+        let mut inner = SupervisorInner {
+            addrs: SourceAddresses::default(),
+            syslog: SourceSlot::spawn(&cfg.syslog, |c, rx| {
+                spawn_syslog_source(c, std::sync::Arc::clone(s), std::sync::Arc::clone(m), rx)
+            })?,
+            http: SourceSlot::spawn(&cfg.http, |c, rx| {
+                spawn_http_intake_source(c, std::sync::Arc::clone(s), std::sync::Arc::clone(m), rx)
+            })?,
+            statsd: SourceSlot::spawn(&cfg.statsd, |c, rx| {
+                spawn_statsd_source(c, std::sync::Arc::clone(s), std::sync::Arc::clone(m), rx)
+            })?,
+            fluent: SourceSlot::spawn(&cfg.fluent, |c, rx| {
+                spawn_fluent_source(c, std::sync::Arc::clone(s), std::sync::Arc::clone(m), rx)
+            })?,
+            splunk_s2s: SourceSlot::spawn(&cfg.splunk_s2s, |c, rx| {
+                spawn_splunk_s2s_source(c, std::sync::Arc::clone(s), std::sync::Arc::clone(m), rx)
+            })?,
+            netflow: SourceSlot::spawn(&cfg.netflow, |c, rx| {
+                spawn_netflow_source(c, std::sync::Arc::clone(s), std::sync::Arc::clone(m), rx)
+            })?,
+            beats: SourceSlot::spawn(&cfg.beats, |c, rx| {
+                spawn_beats_source(c, std::sync::Arc::clone(s), std::sync::Arc::clone(m), rx)
+            })?,
+            kafka: SourceSlot::spawn(&cfg.kafka, |c, rx| {
+                spawn_kafka_source(c, std::sync::Arc::clone(s), std::sync::Arc::clone(m), rx)
+            })?,
+            kinesis: SourceSlot::spawn(&cfg.kinesis, |c, rx| {
+                spawn_kinesis_source(c, std::sync::Arc::clone(s), std::sync::Arc::clone(m), rx)
+            })?,
+            pubsub: SourceSlot::spawn(&cfg.pubsub, |c, rx| {
+                spawn_pubsub_source(c, std::sync::Arc::clone(s), std::sync::Arc::clone(m), rx)
+            })?,
+            event_hubs: SourceSlot::spawn(&cfg.event_hubs, |c, rx| {
+                spawn_event_hubs_slot(c, std::sync::Arc::clone(s), std::sync::Arc::clone(m), rx)
+            })?,
+            nats: SourceSlot::spawn(&cfg.nats, |c, rx| {
+                spawn_nats_source(c, std::sync::Arc::clone(s), std::sync::Arc::clone(m), rx)
+            })?,
+            metrics_line: SourceSlot::spawn(&cfg.metrics_line, |c, rx| {
+                spawn_metrics_line_source(c, std::sync::Arc::clone(s), std::sync::Arc::clone(m), rx)
+            })?,
+            gelf: SourceSlot::spawn(&cfg.gelf, |c, rx| {
+                spawn_gelf_source(c, std::sync::Arc::clone(s), std::sync::Arc::clone(m), rx)
+            })?,
+            snmp: SourceSlot::spawn(&cfg.snmp, |c, rx| {
+                spawn_snmp_trap_source(c, std::sync::Arc::clone(s), std::sync::Arc::clone(m), rx)
+            })?,
+            s3_sqs: SourceSlot::spawn(&cfg.s3_sqs, |c, rx| {
+                spawn_s3_sqs_source(c, std::sync::Arc::clone(s), std::sync::Arc::clone(m), rx)
+            })?,
+            files: SourceSlot::spawn(&cfg.files, |c, rx| {
+                spawn_file_tail_source(c, std::sync::Arc::clone(s), std::sync::Arc::clone(m), rx)
+            })?,
+            collectors: SourceSlot::spawn(&cfg.collectors, |c, rx| {
+                spawn_rest_collectors(c, s, m, &rx)
+            })?,
         };
-        let s3_sqs = spawn_s3_sqs_source(
-            &cfg.s3_sqs,
-            std::sync::Arc::clone(sink),
-            std::sync::Arc::clone(metrics),
-            shutdown_rx.clone(),
-        )?;
-        let files = spawn_file_tail_source(
-            &cfg.files,
-            std::sync::Arc::clone(sink),
-            std::sync::Arc::clone(metrics),
-            shutdown_rx.clone(),
-        )?;
-        let collectors = spawn_rest_collectors(&cfg.collectors, sink, metrics, shutdown_rx)?;
-
-        let addrs = SourceAddresses {
-            syslog_udp: syslog.udp_addr,
-            syslog_tcp: syslog.tcp_addr,
-            http_intake: http.addr,
-            statsd_udp: statsd.udp_addr,
-            statsd_tcp: statsd.tcp_addr,
-            fluent_tcp: fluent.addr,
-            splunk_s2s_tcp: splunk_s2s.addr,
-            netflow_udp: netflow.udp_addr,
-            beats_tcp: beats.addr,
-        };
+        inner.recompute_addrs();
         Ok(Self {
-            addrs,
-            syslog,
-            http,
-            statsd,
-            fluent,
-            splunk_s2s,
-            netflow,
-            beats,
-            kafka,
-            kinesis,
-            pubsub,
-            event_hubs,
-            s3_sqs,
-            files,
-            collectors,
+            sink,
+            metrics,
+            inner: std::sync::Mutex::new(inner),
         })
     }
 
-    /// Gracefully wait for every spawned source task to drain and stop after shutdown is signaled.
-    pub async fn join(self) {
-        self.syslog.join().await;
-        self.http.join().await;
-        self.statsd.join().await;
-        self.fluent.join().await;
-        self.splunk_s2s.join().await;
-        self.netflow.join().await;
-        self.beats.join().await;
-        self.kafka.join().await;
-        self.kinesis.join().await;
-        self.pubsub.join().await;
-        self.event_hubs.join().await;
-        self.s3_sqs.join().await;
-        self.files.join().await;
-        self.collectors.join().await;
+    /// Snapshot of currently bound network addresses across all active push sources.
+    pub fn addrs(&self) -> SourceAddresses {
+        self.inner
+            .lock()
+            .map_or_else(|e| e.into_inner().addrs.clone(), |g| g.addrs.clone())
+    }
+
+    /// Zero-downtime differential reload of `[sources]`. Unchanged sources remain untouched;
+    /// changed sources hot-swap cleanly with background drain of replaced handles.
+    ///
+    /// # Errors
+    /// Returns a diagnostic error string if a newly added or changed source fails to bind.
+    #[allow(clippy::too_many_lines)]
+    pub fn reload(&self, next: &SourcesConfig) -> Result<SourceAddresses, String> {
+        let mut g = self
+            .inner
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let s = &self.sink;
+        let m = &self.metrics;
+        g.syslog.reload(
+            &next.syslog,
+            |c, rx| spawn_syslog_source(c, std::sync::Arc::clone(s), std::sync::Arc::clone(m), rx),
+            SyslogSourceHandle::join,
+        )?;
+        g.http.reload(
+            &next.http,
+            |c, rx| {
+                spawn_http_intake_source(c, std::sync::Arc::clone(s), std::sync::Arc::clone(m), rx)
+            },
+            HttpIntakeHandle::join,
+        )?;
+        g.statsd.reload(
+            &next.statsd,
+            |c, rx| spawn_statsd_source(c, std::sync::Arc::clone(s), std::sync::Arc::clone(m), rx),
+            StatsdSourceHandle::join,
+        )?;
+        g.fluent.reload(
+            &next.fluent,
+            |c, rx| spawn_fluent_source(c, std::sync::Arc::clone(s), std::sync::Arc::clone(m), rx),
+            FluentSourceHandle::join,
+        )?;
+        g.splunk_s2s.reload(
+            &next.splunk_s2s,
+            |c, rx| {
+                spawn_splunk_s2s_source(c, std::sync::Arc::clone(s), std::sync::Arc::clone(m), rx)
+            },
+            SplunkS2sSourceHandle::join,
+        )?;
+        g.netflow.reload(
+            &next.netflow,
+            |c, rx| spawn_netflow_source(c, std::sync::Arc::clone(s), std::sync::Arc::clone(m), rx),
+            NetflowSourceHandle::join,
+        )?;
+        g.beats.reload(
+            &next.beats,
+            |c, rx| spawn_beats_source(c, std::sync::Arc::clone(s), std::sync::Arc::clone(m), rx),
+            BeatsSourceHandle::join,
+        )?;
+        g.kafka.reload(
+            &next.kafka,
+            |c, rx| spawn_kafka_source(c, std::sync::Arc::clone(s), std::sync::Arc::clone(m), rx),
+            KafkaSourceHandle::join,
+        )?;
+        g.kinesis.reload(
+            &next.kinesis,
+            |c, rx| spawn_kinesis_source(c, std::sync::Arc::clone(s), std::sync::Arc::clone(m), rx),
+            KinesisSourceHandle::join,
+        )?;
+        g.pubsub.reload(
+            &next.pubsub,
+            |c, rx| spawn_pubsub_source(c, std::sync::Arc::clone(s), std::sync::Arc::clone(m), rx),
+            PubSubSourceHandle::join,
+        )?;
+        g.event_hubs.reload(
+            &next.event_hubs,
+            |c, rx| {
+                spawn_event_hubs_slot(c, std::sync::Arc::clone(s), std::sync::Arc::clone(m), rx)
+            },
+            KafkaSourceHandle::join,
+        )?;
+        g.nats.reload(
+            &next.nats,
+            |c, rx| spawn_nats_source(c, std::sync::Arc::clone(s), std::sync::Arc::clone(m), rx),
+            NatsSourceHandle::join,
+        )?;
+        g.metrics_line.reload(
+            &next.metrics_line,
+            |c, rx| {
+                spawn_metrics_line_source(c, std::sync::Arc::clone(s), std::sync::Arc::clone(m), rx)
+            },
+            MetricsLineSourceHandle::join,
+        )?;
+        g.gelf.reload(
+            &next.gelf,
+            |c, rx| spawn_gelf_source(c, std::sync::Arc::clone(s), std::sync::Arc::clone(m), rx),
+            GelfSourceHandle::join,
+        )?;
+        g.snmp.reload(
+            &next.snmp,
+            |c, rx| {
+                spawn_snmp_trap_source(c, std::sync::Arc::clone(s), std::sync::Arc::clone(m), rx)
+            },
+            SnmpTrapSourceHandle::join,
+        )?;
+        g.s3_sqs.reload(
+            &next.s3_sqs,
+            |c, rx| spawn_s3_sqs_source(c, std::sync::Arc::clone(s), std::sync::Arc::clone(m), rx),
+            S3SqsSourceHandle::join,
+        )?;
+        g.files.reload(
+            &next.files,
+            |c, rx| {
+                spawn_file_tail_source(c, std::sync::Arc::clone(s), std::sync::Arc::clone(m), rx)
+            },
+            FileTailHandle::join,
+        )?;
+        g.collectors.reload(
+            &next.collectors,
+            |c, rx| spawn_rest_collectors(c, s, m, &rx),
+            CollectorsHandle::join,
+        )?;
+        Ok(g.recompute_addrs())
+    }
+
+    /// Gracefully signal and await shutdown of every live source handle.
+    pub async fn shutdown(&self) {
+        let handles = {
+            let mut g = self
+                .inner
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            (
+                g.syslog.take_stop(),
+                g.http.take_stop(),
+                g.statsd.take_stop(),
+                g.fluent.take_stop(),
+                g.splunk_s2s.take_stop(),
+                g.netflow.take_stop(),
+                g.beats.take_stop(),
+                g.kafka.take_stop(),
+                g.kinesis.take_stop(),
+                g.pubsub.take_stop(),
+                g.event_hubs.take_stop(),
+                g.nats.take_stop(),
+                g.metrics_line.take_stop(),
+                g.gelf.take_stop(),
+                g.snmp.take_stop(),
+                g.s3_sqs.take_stop(),
+                g.files.take_stop(),
+                g.collectors.take_stop(),
+            )
+        };
+        if let Some(h) = handles.0 {
+            h.join().await;
+        }
+        if let Some(h) = handles.1 {
+            h.join().await;
+        }
+        if let Some(h) = handles.2 {
+            h.join().await;
+        }
+        if let Some(h) = handles.3 {
+            h.join().await;
+        }
+        if let Some(h) = handles.4 {
+            h.join().await;
+        }
+        if let Some(h) = handles.5 {
+            h.join().await;
+        }
+        if let Some(h) = handles.6 {
+            h.join().await;
+        }
+        if let Some(h) = handles.7 {
+            h.join().await;
+        }
+        if let Some(h) = handles.8 {
+            h.join().await;
+        }
+        if let Some(h) = handles.9 {
+            h.join().await;
+        }
+        if let Some(h) = handles.10 {
+            h.join().await;
+        }
+        if let Some(h) = handles.11 {
+            h.join().await;
+        }
+        if let Some(h) = handles.12 {
+            h.join().await;
+        }
+        if let Some(h) = handles.13 {
+            h.join().await;
+        }
+        if let Some(h) = handles.14 {
+            h.join().await;
+        }
+        if let Some(h) = handles.15 {
+            h.join().await;
+        }
+        if let Some(h) = handles.16 {
+            h.join().await;
+        }
+        if let Some(h) = handles.17 {
+            h.join().await;
+        }
     }
 }
 
@@ -284,6 +541,11 @@ pub struct SourceMetrics {
     pub beats_events: AtomicU64,
     pub kinesis_records: AtomicU64,
     pub pubsub_messages: AtomicU64,
+    pub nats_messages: AtomicU64,
+    pub influx_graphite_samples: AtomicU64,
+    pub gelf_events: AtomicU64,
+    pub snmp_traps: AtomicU64,
+    pub wef_events: AtomicU64,
     pub s3_sqs_events: AtomicU64,
     pub file_lines: AtomicU64,
     pub collector_events: AtomicU64,
@@ -294,8 +556,9 @@ pub struct SourceMetrics {
 
 impl SourceMetrics {
     /// Append Prometheus exposition lines for all source connectors.
+    #[allow(clippy::too_many_lines)]
     pub fn render_prometheus(&self, out: &mut String) {
-        let items: [(&str, &AtomicU64); 22] = [
+        let items: [(&str, &AtomicU64); 27] = [
             (
                 "hallow_source_events_total{source=\"syslog\"}",
                 &self.syslog_events,
@@ -359,6 +622,26 @@ impl SourceMetrics {
             (
                 "hallow_source_events_total{source=\"pubsub\"}",
                 &self.pubsub_messages,
+            ),
+            (
+                "hallow_source_events_total{source=\"nats\"}",
+                &self.nats_messages,
+            ),
+            (
+                "hallow_source_events_total{source=\"influx_graphite\"}",
+                &self.influx_graphite_samples,
+            ),
+            (
+                "hallow_source_events_total{source=\"gelf\"}",
+                &self.gelf_events,
+            ),
+            (
+                "hallow_source_events_total{source=\"snmp\"}",
+                &self.snmp_traps,
+            ),
+            (
+                "hallow_source_events_total{source=\"wef\"}",
+                &self.wef_events,
             ),
             (
                 "hallow_source_events_total{source=\"s3_sqs\"}",
@@ -1141,5 +1424,77 @@ mod tests {
         assert!(!mini_json::for_each_array_item(b"not-arr", |_| {}));
         assert!(mini_json::skip_value(b"\"unterminated", &mut 0, 0).is_none());
         assert!(mini_json::skip_value(b"{}", &mut 0, 33).is_none());
+    }
+
+    #[tokio::test]
+    async fn source_supervisor_reloads_all_slots_and_preserves_unchanged() {
+        struct NoopSink;
+        impl SourceSink for NoopSink {
+            fn send_logs(&self, _: Bytes) -> bool {
+                true
+            }
+            fn send_metrics(&self, _: Bytes) -> bool {
+                true
+            }
+        }
+        let sink: std::sync::Arc<dyn SourceSink> = std::sync::Arc::new(NoopSink);
+        let metrics = std::sync::Arc::new(SourceMetrics::default());
+        let sup = SourceSupervisor::spawn(&SourcesConfig::default(), sink, metrics).unwrap();
+        assert!(format!("{sup:?}").contains("SourceSupervisor"));
+
+        let mut next = SourcesConfig::default();
+        next.syslog.enabled = true;
+        next.syslog.udp_addr = "127.0.0.1:0".to_owned();
+        next.syslog.tcp_addr.clear();
+        next.http.enabled = true;
+        next.http.addr = "127.0.0.1:0".to_owned();
+        next.statsd.enabled = true;
+        next.statsd.udp_addr = "127.0.0.1:0".to_owned();
+        next.statsd.tcp_addr.clear();
+        next.fluent.enabled = true;
+        next.fluent.addr = "127.0.0.1:0".to_owned();
+        next.splunk_s2s.enabled = true;
+        next.splunk_s2s.addr = "127.0.0.1:0".to_owned();
+        next.netflow.enabled = true;
+        next.netflow.udp_addr = "127.0.0.1:0".to_owned();
+        next.beats.enabled = true;
+        next.beats.addr = "127.0.0.1:0".to_owned();
+        next.metrics_line.enabled = true;
+        next.metrics_line.http_addr = "127.0.0.1:0".to_owned();
+        next.metrics_line.graphite_tcp_addr = "127.0.0.1:0".to_owned();
+        next.gelf.enabled = true;
+        next.gelf.udp_addr = "127.0.0.1:0".to_owned();
+        next.snmp.enabled = true;
+        next.snmp.udp_addr = "127.0.0.1:0".to_owned();
+        // Also touch pull-slot config fields (while keeping disabled) so every reload closure executes
+        next.kafka.default_service = "k2".to_owned();
+        next.kinesis.default_service = "kin2".to_owned();
+        next.pubsub.default_service = "ps2".to_owned();
+        next.event_hubs.enabled = true;
+        next.event_hubs.namespace = "test-ns.servicebus.windows.net".to_owned();
+        next.event_hubs.event_hub = "telemetry".to_owned();
+        next.event_hubs.connection_string = "Endpoint=sb://test-ns.servicebus.windows.net/;SharedAccessKeyName=Root;SharedAccessKey=dGVzdA==".to_owned();
+        next.nats.default_service = "n2".to_owned();
+        next.s3_sqs.default_service = "s32".to_owned();
+        next.files.default_service = "f2".to_owned();
+        next.collectors.push(RestCollectorConfig::default());
+
+        let addrs = sup.reload(&next).unwrap();
+        assert!(addrs.syslog_udp.is_some());
+        assert!(addrs.http_intake.is_some());
+        assert!(addrs.statsd_udp.is_some());
+        assert!(addrs.fluent_tcp.is_some());
+        assert!(addrs.splunk_s2s_tcp.is_some());
+        assert!(addrs.netflow_udp.is_some());
+        assert!(addrs.beats_tcp.is_some());
+        assert!(addrs.metrics_line_http.is_some());
+        assert!(addrs.graphite_tcp.is_some());
+        assert!(addrs.gelf_udp.is_some());
+        assert!(addrs.snmp_udp.is_some());
+
+        // Reload back to defaults -> stops every enabled slot cleanly
+        let cleared = sup.reload(&SourcesConfig::default()).unwrap();
+        assert_eq!(cleared, SourceAddresses::default());
+        sup.shutdown().await;
     }
 }

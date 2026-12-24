@@ -45,6 +45,7 @@ pub enum DestinationKind {
     Clickhouse,
     PromRemoteWrite,
     Kafka,
+    Nats,
     Kinesis,
     Pubsub,
     EventHubs,
@@ -73,6 +74,7 @@ impl DestinationKind {
             Self::Clickhouse => "clickhouse",
             Self::PromRemoteWrite => "prom_remote_write",
             Self::Kafka => "kafka",
+            Self::Nats => "nats",
             Self::Kinesis => "kinesis",
             Self::Pubsub => "pubsub",
             Self::EventHubs => "event_hubs",
@@ -134,6 +136,8 @@ pub struct DestinationConfig {
     pub password_env: String,
     /// Outbound HTTP/Kafka compression: `none`, `gzip`, `zstd`, or `snappy` (`PromRW`).
     pub compression: String,
+    /// Optional wire payload format override (e.g. `"row_binary"` or `"json_each_row"` for `ClickHouse`).
+    pub format: String,
     /// Target index (`Splunk` / `Elasticsearch`) or routing key (`PagerDuty`).
     pub index: String,
     /// Target SQL table (`ClickHouse` / `Snowflake` / `BigQuery`).
@@ -188,6 +192,7 @@ impl Default for DestinationConfig {
             password: String::new(),
             password_env: String::new(),
             compression: "none".to_owned(),
+            format: String::new(),
             index: "hallow-logs".to_owned(),
             table: "hallow_logs".to_owned(),
             database: "default".to_owned(),
@@ -246,6 +251,7 @@ impl DestinationConfig {
             }
             DestinationKind::Bigquery => self.table.clone(),
             DestinationKind::Kafka
+            | DestinationKind::Nats
             | DestinationKind::Kinesis
             | DestinationKind::Pubsub
             | DestinationKind::EventHubs => self.topic.clone(),

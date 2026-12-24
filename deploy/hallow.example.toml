@@ -248,6 +248,27 @@ event_hub = ""
 consumer_group = "$Default"
 connection_string_env = "AZURE_EVENT_HUBS_CONN_STR"
 
+[sources.nats]
+enabled = false
+addr = "127.0.0.1:4222"
+subjects = ["app.logs.>"]
+auth_token_env = "NATS_AUTH_TOKEN"
+
+[sources.metrics_line]
+enabled = false
+http_addr = "0.0.0.0:8086"
+graphite_tcp_addr = "0.0.0.0:2003"
+
+[sources.gelf]
+enabled = false
+udp_addr = "0.0.0.0:12201"
+tcp_addr = ""
+http_addr = ""
+
+[sources.snmp]
+enabled = false
+udp_addr = "0.0.0.0:1162"
+
 [sources.files]
 enabled = false
 paths = ["/var/log/app/*.log"]
@@ -268,10 +289,11 @@ enabled = false
 
 # [[destinations.destinations]]
 # name = "clickhouse_logs"
-# kind = "clickhouse" # otlp_http | splunk_hec | splunk_s2s | datadog_logs | datadog_series | elastic_bulk | loki | clickhouse | prom_remote_write | kafka | syslog | snowflake | bigquery | sentinel | logscale | google_secops | kinesis | pubsub | event_hubs | slack | pagerduty | webhook
+# kind = "clickhouse" # otlp_http | splunk_hec | splunk_s2s | datadog_logs | datadog_series | elastic_bulk | loki | clickhouse | prom_remote_write | kafka | nats | syslog | snowflake | bigquery | sentinel | logscale | google_secops | kinesis | pubsub | event_hubs | slack | pagerduty | webhook
 # endpoint = "http://clickhouse:8123"
 # database = "default"
-# table = "hallow_logs"
+# table = "hallow_logs" # supports dynamic ${service} / ${severity} templates
+# format = "json_each_row" # json_each_row | row_binary (native LEB128)
 # compression = "gzip"
 # dlq_uri = "file:///var/lib/hallow/dlq"
 # wal_mode = "backpressure"

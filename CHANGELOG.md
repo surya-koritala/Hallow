@@ -2,6 +2,15 @@
 
 All notable changes to **Hallow** are documented in this file.
 
+## [0.13.0] - 2026-12-24
+### Added
+- **Compiled `Hallow-QL` Expression VM (`eval`) & Bounded JSON Array `unwind`:** Panic-free recursive-descent compiler with 25+ builtins (`lower`, `upper`, `trim`, `substr`, `replace`, linear-time `regex_replace`, `split`, `concat`, `len`, `starts_with`, `ends_with`, `contains`, `base64_encode`/`decode`, `url_decode`, `sha256`, `hmac_sha256`, `json_get`, `int`, `float`, `str`, `coalesce`, `clamp`, `now_ms`, `cidr_match`) plus bounded `unwind` array fan-out directly on `EventTape`.
+- **Dynamic Interpolated Routing & Stateful Streaming Operators:** Safe sanitized `${service}`/`${severity}` interpolation for Splunk/Elastic index, ClickHouse table, Kafka/Kinesis topic, and NATS subject; bounded tumbling-window `window_aggregate` (`count`/`sum`/`avg`/`p50`/`p95`/`p99` reservoir sampling with `__overflow__` cap -> OTLP metrics); and bounded LRU/TTL `correlate` multi-event session stitching.
+- **OTLP/HTTP JSON, Apache Avro & ClickHouse `RowBinary`:** Full `Content-Type: application/json` OTLP/HTTP transcoder for `/v1/traces`, `/v1/logs`, and `/v1/metrics` (`camelCase` + `snake_case`), pure-Rust Apache Avro binary decoder (`parse_avro` step + Confluent Schema Registry client in `[sources.kafka]` with `value_format = "avro"`), and ClickHouse LEB128 native `RowBinary` encoder (`format = "row_binary"`).
+- **5 Additional Enterprise Protocols (Zero New Crates):** Native **NATS / JetStream** source (`[sources.nats]`) and destination (`kind = "nats"`), **InfluxDB Line Protocol & Graphite Plaintext** (`[sources.metrics_line]` + `/write` & `/api/v2/write`), **GELF** (`[sources.gelf]` chunked UDP/TCP/HTTP + `/gelf`), **SNMP Traps v1/v2c** (`[sources.snmp]` ASN.1 BER), and **Windows Event Forwarding (`WEF` / `EVTX` XML & WinRM SOAP)** (`/wef`, `/wsman`).
+- **Zero-Downtime Source Hot-Reload (`SourceSupervisor`):** Differential per-source hot-reload across all 18 telemetry sources via `POST /api/v1/config/apply` & `POST /-/reload` with partial `[sources.<name>]` merging so unchanged listeners stay live with zero drops.
+- **Embedded Web Console (`v0.13.0`):** 6 new brand-recognized connectors (`NATS` source/sink, `InfluxDB/Graphite`, `GELF`, `SNMP Traps`, `WEF`), ClickHouse `JSONEachRow` vs `RowBinary` selector, **Save & Apply Live** on Source cards, and `eval`/`unwind`/`window_aggregate`/`correlate` stages in the Visual Pipeline Builder.
+
 ## [0.12.0] - 2026-12-24
 ### Added
 - **Pure-Rust Elastic Beats / Lumberjack v2 Receiver (`[sources.beats]`):** Native TCP/TLS server supporting Window (`2W`), JSON (`2J`), Key/Value Data (`2D`), bounded zlib-compressed (`2C`) frames with decompression-bomb protection, and mandatory ACK (`2A`) handshakes for Filebeat, Metricbeat, and Winlogbeat.

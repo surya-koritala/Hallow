@@ -62,6 +62,14 @@ export interface StepModel {
   namespace_field?: string;
   prefix?: string;
   include_labels?: string[];
+  target?: string;
+  max_items?: number;
+  name?: string;
+  window_ms?: number;
+  value_field?: string;
+  group_by?: string[];
+  end_field?: string;
+  end_value?: string;
   /** Preserved fields for advanced TransformStep variants not in the core dropdown. */
   extra?: Record<string, TomlValue>;
 }
@@ -141,6 +149,10 @@ const CORE_STEP_TYPES: ReadonlyArray<{
   { value: 'rename', label: 'rename — Rename Field', group: 'Shape' },
   { value: 'copy_field', label: 'copy_field — Copy Field', group: 'Shape' },
   { value: 'set', label: 'set — Set Field Value', group: 'Shape' },
+  { value: 'eval', label: 'eval — Hallow-QL Expression', group: 'Shape' },
+  { value: 'unwind', label: 'unwind — Unwind JSON Array', group: 'Shape' },
+  { value: 'window_aggregate', label: 'window_aggregate — Tumbling Rollup', group: 'Aggregate' },
+  { value: 'correlate', label: 'correlate — Session Correlator', group: 'Aggregate' },
   { value: 'redact_pii', label: 'redact_pii — Run PII Firewall', group: 'Comply' },
   { value: 'normalize_schema', label: 'normalize_schema — OCSF / ECS / CIM', group: 'Comply' },
   { value: 'enrich_k8s', label: 'enrich_k8s — Kubernetes Pod Metadata', group: 'Enrich' },
@@ -149,7 +161,7 @@ const CORE_STEP_TYPES: ReadonlyArray<{
   { value: 'serialize_kv', label: 'serialize_kv — Serialize logfmt', group: 'Encode' },
 ];
 
-const CORE_STEP_GROUPS = ['Parse', 'Route & Drop', 'Shape', 'Comply', 'Enrich', 'Encode'] as const;
+const CORE_STEP_GROUPS = ['Parse', 'Route & Drop', 'Shape', 'Aggregate', 'Comply', 'Enrich', 'Encode'] as const;
 const CORE_STEP_SET = new Set(CORE_STEP_TYPES.map((s) => s.value));
 
 const KNOWN_PII_KEYS = new Set([
@@ -212,6 +224,28 @@ function makeDefaultStep(type: string, id = allocId()): StepModel {
       return { id, type, from: 'old_field', to: 'new_field' };
     case 'set':
       return { id, type, field: 'env', value: 'prod' };
+    case 'eval':
+      return { id, type, field: 'normalized_svc', expr: 'lower(trim(service))' };
+    case 'unwind':
+      return { id, type, field: 'records', target: 'record', max_items: 64 };
+    case 'window_aggregate':
+      return {
+        id,
+        type,
+        name: 'latency_rollup',
+        window_ms: 60000,
+        value_field: 'latency_ms',
+        group_by: ['service'],
+      };
+    case 'correlate':
+      return {
+        id,
+        type,
+        key_field: 'trace_id',
+        window_ms: 30000,
+        end_field: 'status',
+        end_value: 'closed',
+      };
     case 'redact_pii':
     case 'drop_event':
       return { id, type };
@@ -672,6 +706,79 @@ function parseStepObject(obj: { [key: string]: TomlValue }): StepModel {
         ...(Object.keys(rest).length > 0 ? { extra: rest } : {}),
       };
     }
+    case 'eval': {
+      const field = asString(rest.field);
+      const expr = asString(rest.expr);
+      delete rest.field;
+      delete rest.expr;
+      return {
+        id,
+        type,
+        field,
+        expr,
+        ...(Object.keys(rest).length > 0 ? { extra: rest } : {}),
+      };
+    }
+    case 'unwind': {
+      const field = asString(rest.field);
+      const target = asString(rest.target);
+      const rawMax = rest.max_items;
+      const max_items =
+        typeof rawMax === 'number' && Number.isFinite(rawMax) ? Math.max(1, Math.round(rawMax)) : 64;
+      delete rest.field;
+      delete rest.target;
+      delete rest.max_items;
+      return {
+        id,
+        type,
+        field,
+        target,
+        max_items,
+        ...(Object.keys(rest).length > 0 ? { extra: rest } : {}),
+      };
+    }
+    case 'window_aggregate': {
+      const name = asString(rest.name);
+      const rawWin = rest.window_ms;
+      const window_ms =
+        typeof rawWin === 'number' && Number.isFinite(rawWin) ? Math.max(1, Math.round(rawWin)) : 60000;
+      const value_field = asString(rest.value_field);
+      const group_by = asStringArray(rest.group_by);
+      delete rest.name;
+      delete rest.window_ms;
+      delete rest.value_field;
+      delete rest.group_by;
+      return {
+        id,
+        type,
+        name,
+        window_ms,
+        value_field,
+        group_by,
+        ...(Object.keys(rest).length > 0 ? { extra: rest } : {}),
+      };
+    }
+    case 'correlate': {
+      const key_field = asString(rest.key_field);
+      const rawWin = rest.window_ms;
+      const window_ms =
+        typeof rawWin === 'number' && Number.isFinite(rawWin) ? Math.max(1, Math.round(rawWin)) : 30000;
+      const end_field = asString(rest.end_field);
+      const end_value = asString(rest.end_value);
+      delete rest.key_field;
+      delete rest.window_ms;
+      delete rest.end_field;
+      delete rest.end_value;
+      return {
+        id,
+        type,
+        key_field,
+        window_ms,
+        end_field,
+        end_value,
+        ...(Object.keys(rest).length > 0 ? { extra: rest } : {}),
+      };
+    }
     case 'redact_pii':
     case 'drop_event':
       return {
@@ -1041,6 +1148,31 @@ function formatStepToml(step: StepModel): string {
     case 'set':
       parts.push(`field = ${formatTomlString(step.field ?? '')}`);
       parts.push(`value = ${formatTomlString(step.value ?? '')}`);
+      break;
+    case 'eval':
+      parts.push(`field = ${formatTomlString(step.field ?? '')}`);
+      parts.push(`expr = ${formatTomlString(step.expr ?? '')}`);
+      break;
+    case 'unwind':
+      parts.push(`field = ${formatTomlString(step.field ?? '')}`);
+      pushStrIfNonEmpty('target', step.target);
+      if (step.max_items && step.max_items !== 64) {
+        parts.push(`max_items = ${Math.max(1, Math.round(step.max_items))}`);
+      }
+      break;
+    case 'window_aggregate':
+      parts.push(`name = ${formatTomlString(step.name ?? '')}`);
+      parts.push(`window_ms = ${Math.max(1, Math.round(step.window_ms ?? 60000))}`);
+      parts.push(`value_field = ${formatTomlString(step.value_field ?? '')}`);
+      if (step.group_by && step.group_by.length > 0) {
+        parts.push(`group_by = ${formatTomlValue(step.group_by)}`);
+      }
+      break;
+    case 'correlate':
+      parts.push(`key_field = ${formatTomlString(step.key_field ?? '')}`);
+      parts.push(`window_ms = ${Math.max(1, Math.round(step.window_ms ?? 30000))}`);
+      pushStrIfNonEmpty('end_field', step.end_field);
+      pushStrIfNonEmpty('end_value', step.end_value);
       break;
     case 'redact_pii':
     case 'drop_event':
@@ -2100,6 +2232,236 @@ export default function VisualBuilder(props: VisualBuilderProps) {
                                     placeholder="prod"
                                     onInput={(e) =>
                                       updateStep(pl().id, step.id, { value: e.currentTarget.value })
+                                    }
+                                    onKeyDown={handleShortcut}
+                                  />
+                                </div>
+                              </div>
+                            </Show>
+
+                            <Show when={step.type === 'eval'}>
+                              <div class="vb-grid-2">
+                                <div class="field">
+                                  <label for={`vb-eval-field-${step.id}`}>Target Field</label>
+                                  <input
+                                    id={`vb-eval-field-${step.id}`}
+                                    class="input mono"
+                                    type="text"
+                                    autocorrect="off"
+                                    autocapitalize="none"
+                                    spellcheck={false}
+                                    value={step.field ?? ''}
+                                    placeholder="normalized_svc"
+                                    onInput={(e) =>
+                                      updateStep(pl().id, step.id, { field: e.currentTarget.value })
+                                    }
+                                    onKeyDown={handleShortcut}
+                                  />
+                                </div>
+                                <div class="field">
+                                  <label for={`vb-eval-expr-${step.id}`}>Hallow-QL Expression</label>
+                                  <input
+                                    id={`vb-eval-expr-${step.id}`}
+                                    class="input mono"
+                                    type="text"
+                                    autocorrect="off"
+                                    autocapitalize="none"
+                                    spellcheck={false}
+                                    value={step.expr ?? ''}
+                                    placeholder='lower(trim(service)) + ":" + sha256(user_id)'
+                                    onInput={(e) =>
+                                      updateStep(pl().id, step.id, { expr: e.currentTarget.value })
+                                    }
+                                    onKeyDown={handleShortcut}
+                                  />
+                                </div>
+                              </div>
+                            </Show>
+
+                            <Show when={step.type === 'unwind'}>
+                              <div class="vb-grid-2">
+                                <div class="field">
+                                  <label for={`vb-unw-field-${step.id}`}>Array Field</label>
+                                  <input
+                                    id={`vb-unw-field-${step.id}`}
+                                    class="input mono"
+                                    type="text"
+                                    autocorrect="off"
+                                    autocapitalize="none"
+                                    spellcheck={false}
+                                    value={step.field ?? ''}
+                                    placeholder="records"
+                                    onInput={(e) =>
+                                      updateStep(pl().id, step.id, { field: e.currentTarget.value })
+                                    }
+                                    onKeyDown={handleShortcut}
+                                  />
+                                </div>
+                                <div class="field">
+                                  <label for={`vb-unw-tgt-${step.id}`}>Item Target Field</label>
+                                  <input
+                                    id={`vb-unw-tgt-${step.id}`}
+                                    class="input mono"
+                                    type="text"
+                                    autocorrect="off"
+                                    autocapitalize="none"
+                                    spellcheck={false}
+                                    value={step.target ?? ''}
+                                    placeholder="record"
+                                    onInput={(e) =>
+                                      updateStep(pl().id, step.id, { target: e.currentTarget.value })
+                                    }
+                                    onKeyDown={handleShortcut}
+                                  />
+                                </div>
+                              </div>
+                            </Show>
+
+                            <Show when={step.type === 'window_aggregate'}>
+                              <div class="vb-grid-2">
+                                <div class="field">
+                                  <label for={`vb-win-name-${step.id}`}>Metric Prefix</label>
+                                  <input
+                                    id={`vb-win-name-${step.id}`}
+                                    class="input mono"
+                                    type="text"
+                                    autocorrect="off"
+                                    autocapitalize="none"
+                                    spellcheck={false}
+                                    value={step.name ?? ''}
+                                    placeholder="latency_rollup"
+                                    onInput={(e) =>
+                                      updateStep(pl().id, step.id, { name: e.currentTarget.value })
+                                    }
+                                    onKeyDown={handleShortcut}
+                                  />
+                                </div>
+                                <div class="field">
+                                  <label for={`vb-win-val-${step.id}`}>Numeric Value Field</label>
+                                  <input
+                                    id={`vb-win-val-${step.id}`}
+                                    class="input mono"
+                                    type="text"
+                                    autocorrect="off"
+                                    autocapitalize="none"
+                                    spellcheck={false}
+                                    value={step.value_field ?? ''}
+                                    placeholder="latency_ms"
+                                    onInput={(e) =>
+                                      updateStep(pl().id, step.id, {
+                                        value_field: e.currentTarget.value,
+                                      })
+                                    }
+                                    onKeyDown={handleShortcut}
+                                  />
+                                </div>
+                                <div class="field">
+                                  <label for={`vb-win-ms-${step.id}`}>Window (ms)</label>
+                                  <input
+                                    id={`vb-win-ms-${step.id}`}
+                                    class="input mono"
+                                    type="number"
+                                    min="100"
+                                    step="1000"
+                                    value={step.window_ms ?? 60000}
+                                    onInput={(e) => {
+                                      const n = Number.parseInt(e.currentTarget.value, 10);
+                                      updateStep(pl().id, step.id, {
+                                        window_ms: Number.isFinite(n) && n >= 1 ? n : 60000,
+                                      });
+                                    }}
+                                    onKeyDown={handleShortcut}
+                                  />
+                                </div>
+                                <div class="field">
+                                  <label for={`vb-win-grp-${step.id}`}>Group By Fields</label>
+                                  <CommaListInput
+                                    id={`vb-win-grp-${step.id}`}
+                                    label="Window group by fields"
+                                    placeholder="service, region"
+                                    values={() => step.group_by ?? []}
+                                    onChange={(group_by) =>
+                                      updateStep(pl().id, step.id, { group_by })
+                                    }
+                                    onRunPreview={props.onRunPreview}
+                                  />
+                                </div>
+                              </div>
+                            </Show>
+
+                            <Show when={step.type === 'correlate'}>
+                              <div class="vb-grid-2">
+                                <div class="field">
+                                  <label for={`vb-cor-key-${step.id}`}>Session Key Field</label>
+                                  <input
+                                    id={`vb-cor-key-${step.id}`}
+                                    class="input mono"
+                                    type="text"
+                                    autocorrect="off"
+                                    autocapitalize="none"
+                                    spellcheck={false}
+                                    value={step.key_field ?? ''}
+                                    placeholder="trace_id"
+                                    onInput={(e) =>
+                                      updateStep(pl().id, step.id, {
+                                        key_field: e.currentTarget.value,
+                                      })
+                                    }
+                                    onKeyDown={handleShortcut}
+                                  />
+                                </div>
+                                <div class="field">
+                                  <label for={`vb-cor-ms-${step.id}`}>Inactivity Window (ms)</label>
+                                  <input
+                                    id={`vb-cor-ms-${step.id}`}
+                                    class="input mono"
+                                    type="number"
+                                    min="100"
+                                    step="1000"
+                                    value={step.window_ms ?? 30000}
+                                    onInput={(e) => {
+                                      const n = Number.parseInt(e.currentTarget.value, 10);
+                                      updateStep(pl().id, step.id, {
+                                        window_ms: Number.isFinite(n) && n >= 1 ? n : 30000,
+                                      });
+                                    }}
+                                    onKeyDown={handleShortcut}
+                                  />
+                                </div>
+                                <div class="field">
+                                  <label for={`vb-cor-ef-${step.id}`}>End Marker Field</label>
+                                  <input
+                                    id={`vb-cor-ef-${step.id}`}
+                                    class="input mono"
+                                    type="text"
+                                    autocorrect="off"
+                                    autocapitalize="none"
+                                    spellcheck={false}
+                                    value={step.end_field ?? ''}
+                                    placeholder="status"
+                                    onInput={(e) =>
+                                      updateStep(pl().id, step.id, {
+                                        end_field: e.currentTarget.value,
+                                      })
+                                    }
+                                    onKeyDown={handleShortcut}
+                                  />
+                                </div>
+                                <div class="field">
+                                  <label for={`vb-cor-ev-${step.id}`}>End Marker Value</label>
+                                  <input
+                                    id={`vb-cor-ev-${step.id}`}
+                                    class="input mono"
+                                    type="text"
+                                    autocorrect="off"
+                                    autocapitalize="none"
+                                    spellcheck={false}
+                                    value={step.end_value ?? ''}
+                                    placeholder="closed"
+                                    onInput={(e) =>
+                                      updateStep(pl().id, step.id, {
+                                        end_value: e.currentTarget.value,
+                                      })
                                     }
                                     onKeyDown={handleShortcut}
                                   />

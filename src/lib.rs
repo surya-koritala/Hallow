@@ -3,6 +3,7 @@
 #![forbid(unsafe_code)]
 
 pub mod arena;
+pub mod avro;
 pub mod bench;
 pub mod cardinality;
 pub mod cluster;
@@ -11,17 +12,20 @@ pub mod config;
 pub mod control;
 pub mod destinations;
 pub mod exporter;
+pub mod expr;
 pub mod framer;
 pub mod k8s_enrich;
 pub mod logs;
 pub mod lookup;
 pub mod obslog;
+pub mod otlp_json;
 pub mod pii;
 pub mod pipeline;
 pub mod red;
 pub mod replay;
 pub mod server;
 pub mod sources;
+pub mod stateful;
 pub mod tape;
 pub mod tls;
 pub mod wal;

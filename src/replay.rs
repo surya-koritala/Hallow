@@ -15,7 +15,7 @@ use crate::destinations::http_sinks::{
     HttpDeliverOutcome, encode_http_destination_batch, send_http_destination_batch,
 };
 use crate::destinations::wire_sinks::{
-    WireDeliverOutcome, send_kafka_batch, send_splunk_s2s_batch, send_syslog_batch,
+    WireDeliverOutcome, send_kafka_batch, send_nats_batch, send_splunk_s2s_batch, send_syslog_batch,
 };
 use crate::destinations::{DestSignal, DestinationConfig, DestinationKind};
 use crate::framer::TraceBatchFramer;
@@ -203,6 +203,7 @@ fn parse_target_json(raw: &[u8], target: &mut DestinationConfig) {
         "username" => target.username = mini_json::value_as_string(v),
         "password" => target.password = mini_json::value_as_string(v),
         "compression" => target.compression = mini_json::value_as_string(v),
+        "format" => target.format = mini_json::value_as_string(v),
         "index" => target.index = mini_json::value_as_string(v),
         "table" => target.table = mini_json::value_as_string(v),
         "database" => target.database = mini_json::value_as_string(v),
@@ -237,6 +238,7 @@ pub fn parse_destination_kind(raw: &str) -> Option<DestinationKind> {
         "clickhouse" => Some(DestinationKind::Clickhouse),
         "prom_remote_write" | "promrw" => Some(DestinationKind::PromRemoteWrite),
         "kafka" | "redpanda" => Some(DestinationKind::Kafka),
+        "nats" | "jetstream" => Some(DestinationKind::Nats),
         "kinesis" => Some(DestinationKind::Kinesis),
         "pubsub" => Some(DestinationKind::Pubsub),
         "event_hubs" | "eventhubs" => Some(DestinationKind::EventHubs),
@@ -437,6 +439,10 @@ async fn deliver_replay_batch(
 ) -> Result<(usize, usize), String> {
     match cfg.kind {
         DestinationKind::Kafka => match send_kafka_batch(cfg, payload).await {
+            WireDeliverOutcome::Delivered { events, bytes } => Ok((events, bytes)),
+            WireDeliverOutcome::Failed(r) => Err(r),
+        },
+        DestinationKind::Nats => match send_nats_batch(cfg, payload).await {
             WireDeliverOutcome::Delivered { events, bytes } => Ok((events, bytes)),
             WireDeliverOutcome::Failed(r) => Err(r),
         },

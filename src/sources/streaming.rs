@@ -66,6 +66,12 @@ pub struct KafkaSourceConfig {
     pub sasl_username: String,
     pub sasl_password: String,
     pub sasl_password_env: String,
+    /// Optional message value format: `""` / `"raw"` (default) or `"avro"` (Confluent wire framing).
+    pub value_format: String,
+    /// Confluent Schema Registry base URL when `value_format = "avro"`.
+    pub schema_registry_url: String,
+    /// Optional env var name holding the `Authorization` header value for Schema Registry.
+    pub schema_registry_auth_env: String,
     pub tls: ClientTlsConfig,
     pub tls_enabled: bool,
 }
@@ -85,6 +91,9 @@ impl Default for KafkaSourceConfig {
             sasl_username: String::new(),
             sasl_password: String::new(),
             sasl_password_env: String::new(),
+            value_format: String::new(),
+            schema_registry_url: String::new(),
+            schema_registry_auth_env: String::new(),
             tls: ClientTlsConfig::default(),
             tls_enabled: false,
         }
@@ -220,26 +229,18 @@ fn read_zigzag_varint(buf: &[u8], pos: &mut usize) -> Option<i64> {
     None
 }
 
-/// Decode one or more Kafka `RecordBatch v2` frames from `records_bytes`, supporting
-/// uncompressed (`0`), `gzip` (`1`), and `zstd` (`4`) record compression.
-/// Returns `(records_decoded, next_offset)`.
+struct RawKafkaRecord {
+    offset: i64,
+    ts_ns: u64,
+    key: Vec<u8>,
+    val: Vec<u8>,
+}
+
 #[allow(clippy::too_many_lines)]
-pub fn decode_kafka_record_batches(
-    records_bytes: &[u8],
-    topic: &str,
-    partition: i32,
-    default_service: &str,
-    enc: &mut OtlpLogBatchEncoder,
-) -> (usize, Option<i64>) {
+fn extract_kafka_batch_records(records_bytes: &[u8]) -> (Vec<RawKafkaRecord>, Option<i64>) {
     let mut pos = 0usize;
-    let mut total_records = 0usize;
+    let mut out = Vec::new();
     let mut max_offset: Option<i64> = None;
-    let svc = if topic.is_empty() {
-        default_service
-    } else {
-        topic
-    };
-    let part_str = partition.to_string();
 
     while pos + 61 <= records_bytes.len() {
         let mut p = pos;
@@ -284,9 +285,8 @@ pub fn decode_kafka_record_batches(
         let raw_recs = &records_bytes[p..batch_end];
         pos = batch_end;
 
-        let comp_codec = attributes & 0x07;
         let decomp_buf;
-        let recs_slice = match comp_codec {
+        let recs_slice = match attributes & 0x07 {
             0 => raw_recs,
             1 => match decompress_http_body("gzip", raw_recs, MAX_KAFKA_FRAME) {
                 Ok(b) => {
@@ -356,23 +356,15 @@ pub fn decode_kafka_record_batches(
                 b""
             };
             let offset = base_offset.saturating_add(off_delta);
-            let off_str = offset.to_string();
             let ts_ns = u64::try_from(base_ts_ms.saturating_add(ts_delta))
                 .unwrap_or(0)
                 .saturating_mul(1_000_000);
-            let mut attrs: [(&[u8], &[u8]); 4] = [
-                (b"kafka.topic", topic.as_bytes()),
-                (b"kafka.partition", part_str.as_bytes()),
-                (b"kafka.offset", off_str.as_bytes()),
-                (b"", b""),
-            ];
-            let mut alen = 3usize;
-            if !key_bytes.is_empty() {
-                attrs[3] = (b"kafka.key", key_bytes);
-                alen = 4;
-            }
-            enc.push_record(svc.as_bytes(), ts_ns, 9, b"INFO", val_bytes, &attrs[..alen]);
-            total_records += 1;
+            out.push(RawKafkaRecord {
+                offset,
+                ts_ns,
+                key: key_bytes.to_vec(),
+                val: val_bytes.to_vec(),
+            });
             max_offset = Some(max_offset.map_or(offset + 1, |m| m.max(offset + 1)));
         }
 
@@ -382,7 +374,104 @@ pub fn decode_kafka_record_batches(
         max_offset = Some(max_offset.map_or(batch_next, |m| m.max(batch_next)));
     }
 
-    (total_records, max_offset)
+    (out, max_offset)
+}
+
+fn push_kafka_otlp_record(
+    svc: &str,
+    topic: &str,
+    part_str: &str,
+    rec: &RawKafkaRecord,
+    body: &[u8],
+    enc: &mut OtlpLogBatchEncoder,
+) {
+    let off_str = rec.offset.to_string();
+    let mut attrs: [(&[u8], &[u8]); 4] = [
+        (b"kafka.topic", topic.as_bytes()),
+        (b"kafka.partition", part_str.as_bytes()),
+        (b"kafka.offset", off_str.as_bytes()),
+        (b"", b""),
+    ];
+    let mut alen = 3usize;
+    if !rec.key.is_empty() {
+        attrs[3] = (b"kafka.key", &rec.key);
+        alen = 4;
+    }
+    enc.push_record(svc.as_bytes(), rec.ts_ns, 9, b"INFO", body, &attrs[..alen]);
+}
+
+/// Decode one or more Kafka `RecordBatch v2` frames from `records_bytes`, supporting
+/// uncompressed (`0`), `gzip` (`1`), and `zstd` (`4`) record compression.
+/// Returns `(records_decoded, next_offset)`.
+pub fn decode_kafka_record_batches(
+    records_bytes: &[u8],
+    topic: &str,
+    partition: i32,
+    default_service: &str,
+    enc: &mut OtlpLogBatchEncoder,
+) -> (usize, Option<i64>) {
+    let svc = if topic.is_empty() {
+        default_service
+    } else {
+        topic
+    };
+    let part_str = partition.to_string();
+    let (records, max_offset) = extract_kafka_batch_records(records_bytes);
+    for rec in &records {
+        push_kafka_otlp_record(svc, topic, &part_str, rec, &rec.val, enc);
+    }
+    (records.len(), max_offset)
+}
+
+/// Decode one or more Kafka `RecordBatch v2` frames, additionally resolving Confluent
+/// Schema Registry Avro payloads (`0x00` + 4-byte schema ID) into JSON when `registry` is set.
+pub async fn decode_kafka_record_batches_with_registry(
+    records_bytes: &[u8],
+    topic: &str,
+    partition: i32,
+    default_service: &str,
+    registry: Option<&crate::avro::SchemaRegistryCache>,
+    metrics: Option<&SourceMetrics>,
+    enc: &mut OtlpLogBatchEncoder,
+) -> (usize, Option<i64>) {
+    let Some(reg) = registry else {
+        return decode_kafka_record_batches(records_bytes, topic, partition, default_service, enc);
+    };
+    let svc = if topic.is_empty() {
+        default_service
+    } else {
+        topic
+    };
+    let part_str = partition.to_string();
+    let (records, max_offset) = extract_kafka_batch_records(records_bytes);
+    for rec in &records {
+        let decoded_json: Option<String> = if let Some((schema_id, avro_body)) =
+            crate::avro::parse_confluent_wire_header(&rec.val)
+        {
+            if let Ok(schema) = reg.fetch_schema(schema_id).await {
+                if let Ok(json) = schema.decode_to_json(avro_body) {
+                    Some(json)
+                } else {
+                    if let Some(m) = metrics {
+                        m.rejected_bad_payload.fetch_add(1, Ordering::Relaxed);
+                    }
+                    None
+                }
+            } else {
+                if let Some(m) = metrics {
+                    m.rejected_bad_payload.fetch_add(1, Ordering::Relaxed);
+                }
+                None
+            }
+        } else {
+            None
+        };
+        let final_body = decoded_json
+            .as_deref()
+            .map_or(rec.val.as_slice(), str::as_bytes);
+        push_kafka_otlp_record(svc, topic, &part_str, rec, final_body, enc);
+    }
+    (records.len(), max_offset)
 }
 
 async fn kafka_authenticate_plain<S: KafkaIo + ?Sized>(
@@ -514,6 +603,8 @@ async fn kafka_fetch_partition<S: KafkaIo + ?Sized>(
     fetch_offset: i64,
     max_bytes: i32,
     default_service: &str,
+    registry: Option<&crate::avro::SchemaRegistryCache>,
+    metrics: &SourceMetrics,
     corr: &mut i32,
     enc: &mut OtlpLogBatchEncoder,
 ) -> std::io::Result<(usize, Option<i64>)> {
@@ -553,13 +644,16 @@ async fn kafka_fetch_partition<S: KafkaIo + ?Sized>(
     let Some(records_slice) = resp.get(p..p.saturating_add(rlen)) else {
         return Ok((0, None));
     };
-    Ok(decode_kafka_record_batches(
+    Ok(decode_kafka_record_batches_with_registry(
         records_slice,
         topic,
         partition,
         default_service,
+        registry,
+        Some(metrics),
         enc,
-    ))
+    )
+    .await)
 }
 
 async fn kafka_commit_offset<S: KafkaIo + ?Sized>(
@@ -640,6 +734,23 @@ pub fn spawn_kafka_source(
             -1i64
         };
         let sasl_pass = resolve_secret(&cfg.sasl_password_env, &cfg.sasl_password);
+        let schema_registry = if cfg.value_format.trim().eq_ignore_ascii_case("avro")
+            && !cfg.schema_registry_url.trim().is_empty()
+        {
+            crate::tls::build_http_client(&cfg.tls, false)
+                .ok()
+                .map(|client| {
+                    let auth = resolve_secret(&cfg.schema_registry_auth_env, "");
+                    crate::avro::SchemaRegistryCache::new(
+                        &cfg.schema_registry_url,
+                        client,
+                        256,
+                        auth,
+                    )
+                })
+        } else {
+            None
+        };
         let mut offsets: HashMap<(String, i32), i64> = HashMap::new();
         let mut corr = 0i32;
         let mut enc = OtlpLogBatchEncoder::new("hallow.source.kafka");
@@ -718,6 +829,8 @@ pub fn spawn_kafka_source(
                             cur,
                             cfg.max_fetch_bytes.max(4096),
                             &cfg.default_service,
+                            schema_registry.as_ref(),
+                            &metrics,
                             &mut corr,
                             &mut enc,
                         )
@@ -2433,5 +2546,123 @@ mod tests {
                 .is_err()
         );
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    #[allow(clippy::too_many_lines)]
+    async fn kafka_confluent_avro_registry_decode_and_errors() {
+        let srv_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let reg_addr = srv_listener.local_addr().unwrap();
+        let reg_srv = tokio::spawn(async move {
+            for _ in 0..4 {
+                let Ok((stream, _)) = srv_listener.accept().await else {
+                    break;
+                };
+                tokio::spawn(async move {
+                    let io = hyper_util::rt::TokioIo::new(stream);
+                    let svc = hyper::service::service_fn(
+                        |req: Request<hyper::body::Incoming>| async move {
+                            if req.uri().path() == "/schemas/ids/11" {
+                                let body = r#"{"schema":"{\"type\":\"record\",\"name\":\"R\",\"fields\":[{\"name\":\"msg\",\"type\":\"string\"}]}"}"#;
+                                Ok::<_, std::convert::Infallible>(
+                                    http::Response::builder()
+                                        .status(200)
+                                        .body(Full::new(Bytes::from(body)))
+                                        .unwrap(),
+                                )
+                            } else {
+                                Ok(http::Response::builder()
+                                    .status(404)
+                                    .body(Full::new(Bytes::new()))
+                                    .unwrap())
+                            }
+                        },
+                    );
+                    let _ = hyper::server::conn::http1::Builder::new()
+                        .serve_connection(io, svc)
+                        .await;
+                });
+            }
+        });
+
+        let client = crate::tls::build_http_client(&ClientTlsConfig::default(), false).unwrap();
+        let cache =
+            crate::avro::SchemaRegistryCache::new(&format!("http://{reg_addr}"), client, 16, None);
+
+        // Build 3 Confluent records in one RecordBatch v2: valid id=11, bad Avro body id=11, unknown id=99
+        let mut valid_val = vec![0x00, 0x00, 0x00, 0x00, 11, 0x04];
+        valid_val.extend_from_slice(b"hi");
+        let bad_avro_val = vec![0x00, 0x00, 0x00, 0x00, 11, 0x7E]; // length 63 truncated
+        let missing_id_val = vec![0x00, 0x00, 0x00, 0x00, 99, 0x00];
+
+        let logs = vec![crate::destinations::ExtractedLog {
+            timestamp_ns: 1_700_000_000_000_000_000,
+            severity_number: 9,
+            severity_text: "INFO".to_owned(),
+            service_name: "k1".to_owned(),
+            body: String::from_utf8_lossy(&valid_val).into_owned(),
+        }];
+        // Manually pack binary RecordBatch v2 with our exact raw Confluent payloads
+        let mut recs = Vec::new();
+        for (idx, payload) in [
+            valid_val.as_slice(),
+            bad_avro_val.as_slice(),
+            missing_id_val.as_slice(),
+        ]
+        .iter()
+        .enumerate()
+        {
+            let mut rec = vec![
+                0,                              // attributes
+                0,                              // ts delta = 0
+                u8::try_from(idx * 2).unwrap(), // zigzag offset delta
+                1,                              // key_len = -1 (zigzag 1)
+                u8::try_from(payload.len() * 2).unwrap(),
+            ];
+            rec.extend_from_slice(payload);
+            rec.push(0); // 0 headers
+            recs.push(u8::try_from(rec.len() * 2).unwrap());
+            recs.extend_from_slice(&rec);
+        }
+        let mut batch = Vec::new();
+        batch.extend_from_slice(&0i64.to_be_bytes());
+        let batch_len = i32::try_from(49 + recs.len()).unwrap();
+        batch.extend_from_slice(&batch_len.to_be_bytes());
+        batch.extend_from_slice(&0i32.to_be_bytes()); // leader epoch
+        batch.push(2); // magic
+        batch.extend_from_slice(&0i32.to_be_bytes()); // crc
+        batch.extend_from_slice(&0i16.to_be_bytes()); // attributes (uncompressed)
+        batch.extend_from_slice(&2i32.to_be_bytes()); // last_offset_delta
+        batch.extend_from_slice(&1_700_000_000_000i64.to_be_bytes());
+        batch.extend_from_slice(&1_700_000_000_000i64.to_be_bytes());
+        batch.extend_from_slice(&(-1i64).to_be_bytes());
+        batch.extend_from_slice(&(-1i16).to_be_bytes());
+        batch.extend_from_slice(&(-1i32).to_be_bytes());
+        batch.extend_from_slice(&3i32.to_be_bytes());
+        batch.extend_from_slice(&recs);
+        let _ = logs;
+
+        let metrics = SourceMetrics::default();
+        let mut enc = OtlpLogBatchEncoder::new("hallow.source.kafka");
+        let (cnt, next_off) = decode_kafka_record_batches_with_registry(
+            &batch,
+            "avro-topic",
+            0,
+            "kafka",
+            Some(&cache),
+            Some(&metrics),
+            &mut enc,
+        )
+        .await;
+        assert_eq!(cnt, 3);
+        assert_eq!(next_off, Some(3));
+        assert_eq!(metrics.rejected_bad_payload.load(Ordering::Relaxed), 2);
+        let (wire, _) = enc.finish().unwrap();
+        let mut bodies = Vec::new();
+        let _ = crate::wire::scan_export_logs_request(&wire, |r| {
+            bodies.push(String::from_utf8_lossy(r.body).into_owned());
+        });
+        assert_eq!(bodies[0], r#"{"msg":"hi"}"#);
+        reg_srv.abort();
     }
 }

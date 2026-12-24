@@ -8,7 +8,7 @@ use crate::destinations::http_sinks::{
     HttpDeliverOutcome, encode_http_destination_batch, send_http_destination_batch,
 };
 use crate::destinations::wire_sinks::{
-    WireDeliverOutcome, send_kafka_batch, send_splunk_s2s_batch, send_syslog_batch,
+    WireDeliverOutcome, send_kafka_batch, send_nats_batch, send_splunk_s2s_batch, send_syslog_batch,
 };
 use crate::destinations::{
     DestSignal, DestinationConfig, DestinationKind, DestinationRouteConfig, DestinationsConfig,
@@ -729,6 +729,10 @@ async fn deliver_single_batch(
 ) -> Result<(usize, usize), String> {
     match dest.cfg.kind {
         DestinationKind::Kafka => match send_kafka_batch(&dest.cfg, payload).await {
+            WireDeliverOutcome::Delivered { events, bytes } => Ok((events, bytes)),
+            WireDeliverOutcome::Failed(reason) => Err(reason),
+        },
+        DestinationKind::Nats => match send_nats_batch(&dest.cfg, payload).await {
             WireDeliverOutcome::Delivered { events, bytes } => Ok((events, bytes)),
             WireDeliverOutcome::Failed(reason) => Err(reason),
         },

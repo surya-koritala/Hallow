@@ -124,6 +124,7 @@ jobs:
     steps:
       - uses: actions/download-artifact@v8
         with:
+          pattern: hallow-*
           path: dist
           merge-multiple: true
       - uses: softprops/action-gh-release@v3
