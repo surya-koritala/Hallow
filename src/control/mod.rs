@@ -3,7 +3,9 @@
 //! and Embedded `SolidJS` Web Console (`#![forbid(unsafe_code)]`, 0 heavy crates).
 
 pub mod auth;
+pub mod fleet;
 pub mod preview;
+pub mod ui_assets;
 
 use crate::config::ClientTlsConfig;
 use crate::destinations::push_json_str;

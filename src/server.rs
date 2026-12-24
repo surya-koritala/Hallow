@@ -8,7 +8,14 @@ use crate::cold::{ColdTapHandle, ColdTapMetrics, spawn_cold_tap};
 use crate::config::{
     ArenaConfig, ByteSize, HallowConfig, LogLevel, LogsConfig, RedMetricsConfig, SamplingConfig,
 };
-use crate::destinations::{DestinationRouter, DestinationsMetrics};
+use crate::control::fleet::{
+    WorkerAgentState, WorkerDestSnapshot, WorkerHeartbeat, WorkerTelemetrySource,
+    handle_capture_control, handle_capture_snapshot, handle_capture_sse, json_resp,
+    spawn_worker_agent, static_asset_resp,
+};
+use crate::control::preview::{LiveCaptureHub, PreviewEngine, parse_preview_request_json};
+use crate::control::{ControlBody, json_error, ui_assets};
+use crate::destinations::{DestinationRouter, DestinationsMetrics, push_json_str};
 use crate::exporter::{
     ExportJob, ExportKind, ExporterMetrics, HotExporterHandle, try_spawn_hot_exporter,
 };
@@ -68,6 +75,7 @@ struct IngressContext {
     cardinality: Arc<CardinalityFirewall>,
     peer_mesh: Arc<PeerMesh>,
     metrics: Arc<RuntimeMetrics>,
+    capture: Arc<LiveCaptureHub>,
     max_req: usize,
     max_decomp: usize,
 }
@@ -842,6 +850,46 @@ impl ConfigReloader {
         self.apply_validated(next)
     }
 
+    /// Parse, validate, and atomically apply a Fleet Policy Bundle TOML string live,
+    /// preserving this node's startup-bound sockets, arena sizes, destinations, and control-plane attachment.
+    ///
+    /// # Errors
+    /// Returns a diagnostic error string while leaving the active policy untouched.
+    pub fn reload_policy_bundle(&self, raw_toml: &str) -> Result<(), String> {
+        let parsed = match HallowConfig::from_toml_str(raw_toml) {
+            Ok(cfg) => cfg,
+            Err(err) => {
+                self.metrics
+                    .config_reload_failures
+                    .fetch_add(1, Ordering::Relaxed);
+                return Err(err.to_string());
+            }
+        };
+        let mut merged = self.startup_cfg.clone();
+        merged.logging = parsed.logging;
+        merged.sampling = parsed.sampling;
+        merged.red_metrics.enabled = parsed.red_metrics.enabled;
+        merged.arena.decision_wait = parsed.arena.decision_wait;
+        merged.arena.evict_watermark = parsed.arena.evict_watermark;
+        merged.arena.target_watermark = parsed.arena.target_watermark;
+        merged.cardinality.enabled = parsed.cardinality.enabled;
+        merged.cardinality.default_max_label_cardinality =
+            parsed.cardinality.default_max_label_cardinality;
+        merged.cardinality.window_interval = parsed.cardinality.window_interval;
+        merged.cardinality.action = parsed.cardinality.action;
+        merged.cardinality.allowlist_keys = parsed.cardinality.allowlist_keys;
+        merged.cardinality.metric_overrides = parsed.cardinality.metric_overrides;
+        merged.logs.enabled = parsed.logs.enabled;
+        merged.logs.fold_window = parsed.logs.fold_window;
+        merged.logs.similarity_threshold = parsed.logs.similarity_threshold;
+        merged.logs.max_children_per_node = parsed.logs.max_children_per_node;
+        merged.logs.passthrough_severity_min = parsed.logs.passthrough_severity_min;
+        merged.pii = parsed.pii;
+        merged.lookups = parsed.lookups;
+        merged.pipelines = parsed.pipelines;
+        self.apply_validated(merged)
+    }
+
     /// Re-read and atomically apply the `--config <path>` file from disk.
     ///
     /// # Errors
@@ -978,10 +1026,14 @@ struct ServerSourceSink {
     exporter: HotExporterHandle,
     cardinality: Arc<CardinalityFirewall>,
     metrics: Arc<RuntimeMetrics>,
+    capture: Arc<LiveCaptureHub>,
 }
 
 impl SourceSink for ServerSourceSink {
     fn send_logs(&self, otlp_payload: Bytes) -> bool {
+        if self.capture.is_active() {
+            self.capture.tap_otlp_logs(&otlp_payload);
+        }
         if self.log_ingest_tx.try_send(otlp_payload) {
             self.metrics
                 .requests_accepted
@@ -1042,10 +1094,13 @@ pub struct RunningServer {
     pub cluster_metrics: Arc<ClusterMetrics>,
     pub source_metrics: Arc<SourceMetrics>,
     pub destination_metrics: Arc<DestinationsMetrics>,
+    pub capture: Arc<LiveCaptureHub>,
+    pub worker_agent: Option<Arc<WorkerAgentState>>,
     destinations: Arc<DestinationRouter>,
     reloader: Option<Arc<ConfigReloader>>,
     shutdown_tx: Option<watch::Sender<bool>>,
     tasks: Vec<JoinHandle<()>>,
+    worker_agent_task: Option<JoinHandle<()>>,
     sources: Option<SpawnedSources>,
     peer_mesh: Option<Arc<PeerMesh>>,
     peer_mesh_tasks: Option<PeerMeshTasks>,
@@ -1087,6 +1142,9 @@ impl RunningServer {
         }
         for task in self.tasks.drain(..) {
             let _ = task.await;
+        }
+        if let Some(agent_task) = self.worker_agent_task.take() {
+            let _ = agent_task.await;
         }
         if let Some(sources) = self.sources.take() {
             sources.join().await;
@@ -1417,6 +1475,7 @@ fn spawn_listeners(
     handles
 }
 
+#[allow(clippy::too_many_arguments)]
 fn build_ingress_context(
     cfg: &HallowConfig,
     ingest_tx: TraceIngestRouter,
@@ -1425,6 +1484,7 @@ fn build_ingress_context(
     cardinality: Arc<CardinalityFirewall>,
     peer_mesh: Arc<PeerMesh>,
     metrics: Arc<RuntimeMetrics>,
+    capture: Arc<LiveCaptureHub>,
 ) -> IngressContext {
     IngressContext {
         ingest_tx,
@@ -1433,10 +1493,72 @@ fn build_ingress_context(
         cardinality,
         peer_mesh,
         metrics,
+        capture,
         max_req: usize::try_from(cfg.ingress.max_request_bytes.as_u64())
             .unwrap_or(16 * 1024 * 1024),
         max_decomp: usize::try_from(cfg.ingress.max_decompressed_bytes.as_u64())
             .unwrap_or(64 * 1024 * 1024),
+    }
+}
+
+struct ServerWorkerTelemetry {
+    worker_id: String,
+    group: String,
+    admin_url: String,
+    metrics: Arc<RuntimeMetrics>,
+    destination_metrics: Arc<DestinationsMetrics>,
+    transform_rx: watch::Receiver<Arc<LiveTransformSnapshot>>,
+    reloader: Arc<ConfigReloader>,
+}
+
+impl WorkerTelemetrySource for ServerWorkerTelemetry {
+    fn snapshot(&self, applied_version: u64, applied_sha: &str, last_err: &str) -> WorkerHeartbeat {
+        let snap = Arc::clone(&self.transform_rx.borrow());
+        let pii_redactions = snap.pii.metrics().redactions_total.load(Ordering::Relaxed);
+        let mut dests = Vec::with_capacity(self.destination_metrics.per_dest.len());
+        let (mut total_sent, mut total_fail, mut total_dlq) = (0u64, 0u64, 0u64);
+        for (name, kind, m) in &self.destination_metrics.per_dest {
+            let ev_sent = m.events_sent.load(Ordering::Relaxed);
+            let fail = m.failures.load(Ordering::Relaxed);
+            let dlq = m.dlq_written.load(Ordering::Relaxed);
+            total_sent = total_sent.saturating_add(ev_sent);
+            total_fail = total_fail.saturating_add(fail);
+            total_dlq = total_dlq.saturating_add(dlq);
+            dests.push(WorkerDestSnapshot {
+                name: name.clone(),
+                kind: kind.as_str().to_owned(),
+                events_sent: ev_sent,
+                batches_sent: m.batches_sent.load(Ordering::Relaxed),
+                bytes_sent: m.bytes_sent.load(Ordering::Relaxed),
+                failures: fail,
+                dlq_written: dlq,
+                dlq_replayed: m.dlq_replayed.load(Ordering::Relaxed),
+                failovers: m.failovers.load(Ordering::Relaxed),
+            });
+        }
+        WorkerHeartbeat {
+            worker_id: self.worker_id.clone(),
+            group: self.group.clone(),
+            hallow_version: crate::VERSION.to_owned(),
+            admin_url: self.admin_url.clone(),
+            applied_version,
+            applied_sha256: applied_sha.to_owned(),
+            last_reload_error: last_err.to_owned(),
+            logs_ingested: self.metrics.logs_ingested.load(Ordering::Relaxed),
+            spans_ingested: self.metrics.spans_ingested.load(Ordering::Relaxed),
+            logs_folded: self.metrics.logs_folded_suppressed.load(Ordering::Relaxed),
+            traces_dropped: self.metrics.traces_dropped_healthy.load(Ordering::Relaxed),
+            pii_redactions,
+            dest_events_sent: total_sent,
+            dest_failures: total_fail,
+            dest_dlq_written: total_dlq,
+            cpu_shards: self.metrics.engine_shards.load(Ordering::Relaxed),
+            destinations: dests,
+        }
+    }
+
+    fn apply_policy_bundle(&self, raw_toml: &str) -> Result<(), String> {
+        self.reloader.reload_policy_bundle(raw_toml)
     }
 }
 
@@ -1598,12 +1720,14 @@ pub async fn start_with_config_path(
         metrics: Arc::clone(&metrics),
     });
 
+    let capture = Arc::new(LiveCaptureHub::new(cfg.control_plane.capture_capacity));
     let source_metrics = Arc::new(SourceMetrics::default());
     let source_sink: Arc<dyn SourceSink> = Arc::new(ServerSourceSink {
         log_ingest_tx: log_ingest_tx.clone(),
         exporter: exporter_handle.clone(),
         cardinality: Arc::clone(&cardinality),
         metrics: Arc::clone(&metrics),
+        capture: Arc::clone(&capture),
     });
     let sources = SpawnedSources::spawn(&cfg.sources, &source_sink, &source_metrics, &shutdown_rx)?;
     let source_addrs = sources.addrs.clone();
@@ -1616,7 +1740,30 @@ pub async fn start_with_config_path(
         Arc::clone(&cardinality),
         Arc::clone(&peer_mesh),
         Arc::clone(&metrics),
+        Arc::clone(&capture),
     );
+
+    let (worker_agent, worker_agent_task) = if cfg.control_plane.enabled {
+        let admin_host = if admin_addr.ip().is_unspecified() {
+            format!("http://127.0.0.1:{}", admin_addr.port())
+        } else {
+            format!("http://{admin_addr}")
+        };
+        let telemetry: Arc<dyn WorkerTelemetrySource> = Arc::new(ServerWorkerTelemetry {
+            worker_id: cfg.control_plane.worker_id.clone(),
+            group: cfg.control_plane.worker_group.clone(),
+            admin_url: admin_host,
+            metrics: Arc::clone(&metrics),
+            destination_metrics: Arc::clone(&destination_metrics),
+            transform_rx: transform_rx.clone(),
+            reloader: Arc::clone(&reloader),
+        });
+        let (st, task) = spawn_worker_agent(&cfg.control_plane, telemetry, shutdown_rx.clone())
+            .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidInput, e))?;
+        (Some(st), Some(task))
+    } else {
+        (None, None)
+    };
 
     let tasks = spawn_listeners(
         listeners,
@@ -1632,6 +1779,8 @@ pub async fn start_with_config_path(
             destinations: Arc::clone(&destinations),
             transform_rx,
             reloader: Arc::clone(&reloader),
+            capture: Arc::clone(&capture),
+            ui_enabled: cfg.control_plane.ui_enabled,
             admin_token: cfg.ingress.resolve_admin_token().map(Arc::<str>::from),
         },
         cfg.ingress.shutdown_grace_period.as_duration(),
@@ -1653,10 +1802,13 @@ pub async fn start_with_config_path(
         cluster_metrics,
         source_metrics,
         destination_metrics,
+        capture,
+        worker_agent,
         destinations,
         reloader: Some(reloader),
         shutdown_tx: Some(shutdown_tx),
         tasks,
+        worker_agent_task,
         sources: Some(sources),
         peer_mesh: Some(peer_mesh),
         peer_mesh_tasks,
@@ -2626,6 +2778,9 @@ async fn dispatch_otlp_payload(
                 return DispatchOutcome::Accepted;
             };
 
+            if ctx.capture.is_active() {
+                ctx.capture.tap_otlp_traces(&bytes);
+            }
             if ctx.ingest_tx.try_send(bytes) {
                 ctx.metrics
                     .requests_accepted
@@ -2667,6 +2822,9 @@ async fn dispatch_otlp_payload(
             }
         }
         ExportKind::Logs => {
+            if ctx.capture.is_active() {
+                ctx.capture.tap_otlp_logs(&payload);
+            }
             if ctx.log_ingest_tx.try_send(payload) {
                 ctx.metrics
                     .requests_accepted
@@ -3032,6 +3190,8 @@ struct AdminState {
     destinations: Arc<DestinationRouter>,
     transform_rx: watch::Receiver<Arc<LiveTransformSnapshot>>,
     reloader: Arc<ConfigReloader>,
+    capture: Arc<LiveCaptureHub>,
+    ui_enabled: bool,
     admin_token: Option<Arc<str>>,
 }
 
@@ -3096,26 +3256,114 @@ fn is_bearer_authorized(headers: &HeaderMap, expected_token: &str) -> bool {
     constant_time_eq(provided.as_bytes(), expected_token.as_bytes())
 }
 
-async fn handle_admin(req: Request<Incoming>, state: &AdminState) -> Response<Full<Bytes>> {
-    if req.uri().path() == "/-/reload" {
-        if req.method() != Method::POST {
-            return http_text_response(StatusCode::METHOD_NOT_ALLOWED, "method not allowed");
+fn admin_text(status: StatusCode, body: &'static str) -> Response<ControlBody> {
+    let mut resp = Response::new(ControlBody::static_bytes(body.as_bytes()));
+    *resp.status_mut() = status;
+    resp.headers_mut()
+        .insert(CONTENT_TYPE, HeaderValue::from_static("text/plain"));
+    resp
+}
+
+fn admin_owned_text(status: StatusCode, body: String) -> Response<ControlBody> {
+    let mut resp = Response::new(ControlBody::full(Bytes::from(body)));
+    *resp.status_mut() = status;
+    resp.headers_mut()
+        .insert(CONTENT_TYPE, HeaderValue::from_static("text/plain"));
+    resp
+}
+
+fn check_admin_auth(req: &Request<Incoming>, state: &AdminState) -> Option<Response<ControlBody>> {
+    if let Some(ref expected) = state.admin_token
+        && !is_bearer_authorized(req.headers(), expected)
+    {
+        let mut resp = admin_text(StatusCode::UNAUTHORIZED, "unauthorized\n");
+        resp.headers_mut()
+            .insert(WWW_AUTHENTICATE, HeaderValue::from_static("Bearer"));
+        return Some(resp);
+    }
+    None
+}
+
+#[allow(clippy::cast_precision_loss)]
+fn render_standalone_overview_json(state: &AdminState) -> String {
+    let snap = Arc::clone(&state.transform_rx.borrow());
+    let logs_in = state.metrics.logs_ingested.load(Ordering::Relaxed);
+    let spans_in = state.metrics.spans_ingested.load(Ordering::Relaxed);
+    let logs_folded = state.metrics.logs_folded_suppressed.load(Ordering::Relaxed);
+    let traces_dropped = state.metrics.traces_dropped_healthy.load(Ordering::Relaxed);
+    let pii_redactions = snap.pii.metrics().redactions_total.load(Ordering::Relaxed);
+    let (mut dest_sent, mut dest_fail, mut dest_dlq) = (0u64, 0u64, 0u64);
+    for (_, _, m) in &state.destinations.metrics().per_dest {
+        dest_sent = dest_sent.saturating_add(m.events_sent.load(Ordering::Relaxed));
+        dest_fail = dest_fail.saturating_add(m.failures.load(Ordering::Relaxed));
+        dest_dlq = dest_dlq.saturating_add(m.dlq_written.load(Ordering::Relaxed));
+    }
+    let total_in = logs_in.saturating_add(spans_in);
+    let total_cut = logs_folded.saturating_add(traces_dropped);
+    let hot_reduction_pct = if total_in == 0 {
+        0.0
+    } else {
+        (total_cut as f64 / total_in as f64) * 100.0
+    };
+    format!(
+        "{{\"mode\":\"standalone\",\"version\":\"{}\",\"workers_total\":1,\"workers_healthy\":1,\"workers_stale\":0,\"groups_total\":0,\"active_alerts\":0,\"logs_ingested\":{},\"spans_ingested\":{},\"logs_folded\":{},\"traces_dropped\":{},\"pii_redactions\":{},\"dest_events_sent\":{},\"dest_failures\":{},\"dest_dlq_written\":{},\"hot_reduction_pct\":{:.2}}}",
+        crate::VERSION,
+        logs_in,
+        spans_in,
+        logs_folded,
+        traces_dropped,
+        pii_redactions,
+        dest_sent,
+        dest_fail,
+        dest_dlq,
+        hot_reduction_pct
+    )
+}
+
+fn render_standalone_destinations_json(state: &AdminState) -> String {
+    let mut out = String::from("{\"destinations\":[");
+    for (i, (name, kind, m)) in state.destinations.metrics().per_dest.iter().enumerate() {
+        if i > 0 {
+            out.push(',');
         }
-        if let Some(ref expected) = state.admin_token
-            && !is_bearer_authorized(req.headers(), expected)
-        {
-            let mut resp = http_text_response(StatusCode::UNAUTHORIZED, "unauthorized\n");
-            resp.headers_mut()
-                .insert(WWW_AUTHENTICATE, HeaderValue::from_static("Bearer"));
-            return resp;
+        out.push_str("{\"worker_id\":\"local\",\"admin_url\":\"\",\"name\":");
+        push_json_str(&mut out, name);
+        out.push_str(",\"kind\":");
+        push_json_str(&mut out, kind.as_str());
+        let _ = write!(
+            out,
+            ",\"events_sent\":{},\"batches_sent\":{},\"bytes_sent\":{},\"failures\":{},\"dlq_written\":{},\"dlq_replayed\":{},\"failovers\":{}}}",
+            m.events_sent.load(Ordering::Relaxed),
+            m.batches_sent.load(Ordering::Relaxed),
+            m.bytes_sent.load(Ordering::Relaxed),
+            m.failures.load(Ordering::Relaxed),
+            m.dlq_written.load(Ordering::Relaxed),
+            m.dlq_replayed.load(Ordering::Relaxed),
+            m.failovers.load(Ordering::Relaxed)
+        );
+    }
+    out.push_str("]}");
+    out
+}
+
+#[allow(clippy::too_many_lines)]
+async fn handle_admin(req: Request<Incoming>, state: &AdminState) -> Response<ControlBody> {
+    let path = req.uri().path().to_owned();
+    let query = req.uri().query().map(str::to_owned);
+    if path == "/-/reload" {
+        if req.method() != Method::POST {
+            return admin_text(StatusCode::METHOD_NOT_ALLOWED, "method not allowed");
+        }
+        if let Some(unauth) = check_admin_auth(&req, state) {
+            return unauth;
         }
         let body = match read_bounded_body(req.into_body(), MAX_RELOAD_BODY_BYTES).await {
             Ok(b) => b,
             Err(BodyReadError::TooLarge) => {
-                return http_text_response(StatusCode::PAYLOAD_TOO_LARGE, "reload body too large");
+                return admin_text(StatusCode::PAYLOAD_TOO_LARGE, "reload body too large");
             }
             Err(BodyReadError::ReadFailed) => {
-                return http_text_response(StatusCode::BAD_REQUEST, "failed to read reload body");
+                return admin_text(StatusCode::BAD_REQUEST, "failed to read reload body");
             }
         };
         let res = if body.iter().all(u8::is_ascii_whitespace) {
@@ -3130,28 +3378,62 @@ async fn handle_admin(req: Request<Incoming>, state: &AdminState) -> Response<Fu
             Err("reload body must be valid UTF-8 TOML".to_owned())
         };
         return match res {
-            Ok(()) => http_text_response(StatusCode::OK, "reloaded\n"),
-            Err(msg) => http_owned_text_response(StatusCode::BAD_REQUEST, format!("{msg}\n")),
+            Ok(()) => admin_text(StatusCode::OK, "reloaded\n"),
+            Err(msg) => admin_owned_text(StatusCode::BAD_REQUEST, format!("{msg}\n")),
         };
     }
 
-    if req.uri().path() == "/-/dlq/replay" {
+    if path == "/-/dlq/replay" || path == "/api/v1/dlq/replay" {
         return handle_admin_dlq_replay(req, state).await;
     }
-    if req.uri().path() == "/-/replay" {
+    if path == "/-/replay" || path == "/api/v1/replay" {
         return handle_admin_cold_replay(req, state).await;
+    }
+    if path == "/api/v1/preview" {
+        if req.method() != Method::POST {
+            return admin_text(StatusCode::METHOD_NOT_ALLOWED, "method not allowed");
+        }
+        if let Some(unauth) = check_admin_auth(&req, state) {
+            return unauth;
+        }
+        let Ok(body) = read_bounded_body(req.into_body(), MAX_RELOAD_BODY_BYTES).await else {
+            return json_resp(
+                StatusCode::BAD_REQUEST,
+                json_error("preview body invalid or too large"),
+            );
+        };
+        let Ok(raw) = std::str::from_utf8(&body) else {
+            return json_resp(
+                StatusCode::BAD_REQUEST,
+                json_error("preview body must be UTF-8"),
+            );
+        };
+        let parsed = match parse_preview_request_json(raw) {
+            Ok(r) => r,
+            Err(msg) => return json_resp(StatusCode::BAD_REQUEST, json_error(&msg)),
+        };
+        return match PreviewEngine::run(&parsed, Some(&state.capture)) {
+            Ok(rep) => json_resp(StatusCode::OK, rep.to_json()),
+            Err(msg) => json_resp(StatusCode::BAD_REQUEST, json_error(&msg)),
+        };
+    }
+    if path == "/api/v1/capture" && req.method() == Method::POST {
+        if let Some(unauth) = check_admin_auth(&req, state) {
+            return unauth;
+        }
+        return handle_capture_control(&state.capture, req.into_body()).await;
     }
 
     if req.method() != Method::GET {
-        return http_text_response(StatusCode::METHOD_NOT_ALLOWED, "method not allowed");
+        return admin_text(StatusCode::METHOD_NOT_ALLOWED, "method not allowed");
     }
-    match req.uri().path() {
-        "/healthz" => http_text_response(StatusCode::OK, "ok\n"),
+    match path.as_str() {
+        "/healthz" => admin_text(StatusCode::OK, "ok\n"),
         "/readyz" => {
             if state.metrics.ready.load(Ordering::Acquire) {
-                http_text_response(StatusCode::OK, "ready\n")
+                admin_text(StatusCode::OK, "ready\n")
             } else {
-                http_text_response(StatusCode::SERVICE_UNAVAILABLE, "not ready\n")
+                admin_text(StatusCode::SERVICE_UNAVAILABLE, "not ready\n")
             }
         }
         "/metrics" => {
@@ -3167,7 +3449,7 @@ async fn handle_admin(req: Request<Incoming>, state: &AdminState) -> Response<Fu
             snap.pipelines.metrics().render_prometheus(&mut body);
             state.source_metrics.render_prometheus(&mut body);
             state.destinations.metrics().render_prometheus(&mut body);
-            let mut resp = Response::new(Full::new(Bytes::from(body)));
+            let mut resp = Response::new(ControlBody::full(Bytes::from(body)));
             *resp.status_mut() = StatusCode::OK;
             resp.headers_mut().insert(
                 CONTENT_TYPE,
@@ -3175,44 +3457,40 @@ async fn handle_admin(req: Request<Incoming>, state: &AdminState) -> Response<Fu
             );
             resp
         }
-        _ => http_text_response(StatusCode::NOT_FOUND, "not found\n"),
+        "/api/v1/whoami" => json_resp(
+            StatusCode::OK,
+            "{\"subject\":\"local-admin\",\"role\":\"admin\",\"auth_method\":\"standalone\",\"groups\":[\"*\"],\"mode\":\"standalone\"}".to_owned(),
+        ),
+        "/api/v1/overview" => json_resp(StatusCode::OK, render_standalone_overview_json(state)),
+        "/api/v1/destinations" => {
+            json_resp(StatusCode::OK, render_standalone_destinations_json(state))
+        }
+        "/api/v1/capture" => handle_capture_snapshot(&state.capture, query.as_deref()),
+        "/api/v1/capture/stream" => {
+            handle_capture_sse(Arc::clone(&state.capture), query.as_deref())
+        }
+        _ => {
+            if state.ui_enabled && !path.starts_with("/api/") {
+                if let Some((ct, bytes)) = ui_assets::serve_ui_asset(&path) {
+                    return static_asset_resp(ct, bytes, path.starts_with("/assets/"));
+                }
+                if !path.contains('.')
+                    && let Some((ct, bytes)) = ui_assets::serve_ui_asset("/")
+                {
+                    return static_asset_resp(ct, bytes, false);
+                }
+            }
+            admin_text(StatusCode::NOT_FOUND, "not found\n")
+        }
     }
-}
-
-fn http_owned_text_response(status: StatusCode, body: String) -> Response<Full<Bytes>> {
-    let mut resp = Response::new(Full::new(Bytes::from(body)));
-    *resp.status_mut() = status;
-    resp.headers_mut()
-        .insert(CONTENT_TYPE, HeaderValue::from_static("text/plain"));
-    resp
-}
-
-fn http_json_response(status: StatusCode, body: String) -> Response<Full<Bytes>> {
-    let mut resp = Response::new(Full::new(Bytes::from(body)));
-    *resp.status_mut() = status;
-    resp.headers_mut()
-        .insert(CONTENT_TYPE, HeaderValue::from_static("application/json"));
-    resp
-}
-
-fn check_admin_auth(req: &Request<Incoming>, state: &AdminState) -> Option<Response<Full<Bytes>>> {
-    if let Some(ref expected) = state.admin_token
-        && !is_bearer_authorized(req.headers(), expected)
-    {
-        let mut resp = http_text_response(StatusCode::UNAUTHORIZED, "unauthorized\n");
-        resp.headers_mut()
-            .insert(WWW_AUTHENTICATE, HeaderValue::from_static("Bearer"));
-        return Some(resp);
-    }
-    None
 }
 
 async fn handle_admin_dlq_replay(
     req: Request<Incoming>,
     state: &AdminState,
-) -> Response<Full<Bytes>> {
+) -> Response<ControlBody> {
     if req.method() != Method::POST {
-        return http_text_response(StatusCode::METHOD_NOT_ALLOWED, "method not allowed");
+        return admin_text(StatusCode::METHOD_NOT_ALLOWED, "method not allowed");
     }
     if let Some(unauth) = check_admin_auth(&req, state) {
         return unauth;
@@ -3224,15 +3502,15 @@ async fn handle_admin_dlq_replay(
             .map(str::to_owned)
     });
     let summary = state.destinations.replay_dlq(dest_filter.as_deref()).await;
-    http_json_response(StatusCode::OK, format!("{}\n", summary.to_json()))
+    json_resp(StatusCode::OK, format!("{}\n", summary.to_json()))
 }
 
 async fn handle_admin_cold_replay(
     req: Request<Incoming>,
     state: &AdminState,
-) -> Response<Full<Bytes>> {
+) -> Response<ControlBody> {
     if req.method() != Method::POST {
-        return http_text_response(StatusCode::METHOD_NOT_ALLOWED, "method not allowed");
+        return admin_text(StatusCode::METHOD_NOT_ALLOWED, "method not allowed");
     }
     if let Some(unauth) = check_admin_auth(&req, state) {
         return unauth;
@@ -3240,22 +3518,22 @@ async fn handle_admin_cold_replay(
     let body = match read_bounded_body(req.into_body(), MAX_RELOAD_BODY_BYTES).await {
         Ok(b) => b,
         Err(BodyReadError::TooLarge) => {
-            return http_text_response(StatusCode::PAYLOAD_TOO_LARGE, "replay body too large");
+            return admin_text(StatusCode::PAYLOAD_TOO_LARGE, "replay body too large");
         }
         Err(BodyReadError::ReadFailed) => {
-            return http_text_response(StatusCode::BAD_REQUEST, "failed to read replay body");
+            return admin_text(StatusCode::BAD_REQUEST, "failed to read replay body");
         }
     };
     let Ok(raw) = std::str::from_utf8(&body) else {
-        return http_text_response(StatusCode::BAD_REQUEST, "replay body must be UTF-8");
+        return admin_text(StatusCode::BAD_REQUEST, "replay body must be UTF-8");
     };
     let parsed = match crate::replay::parse_replay_request(raw) {
         Ok(r) => r,
-        Err(msg) => return http_owned_text_response(StatusCode::BAD_REQUEST, format!("{msg}\n")),
+        Err(msg) => return admin_owned_text(StatusCode::BAD_REQUEST, format!("{msg}\n")),
     };
     match crate::replay::execute_replay(&parsed).await {
-        Ok(report) => http_json_response(StatusCode::OK, format!("{}\n", report.to_json())),
-        Err(msg) => http_owned_text_response(StatusCode::BAD_REQUEST, format!("{msg}\n")),
+        Ok(report) => json_resp(StatusCode::OK, format!("{}\n", report.to_json())),
+        Err(msg) => admin_owned_text(StatusCode::BAD_REQUEST, format!("{msg}\n")),
     }
 }
 

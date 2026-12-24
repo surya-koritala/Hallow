@@ -113,6 +113,25 @@ struct ReplayCliArgs {
     topic: String,
 }
 
+#[derive(Debug, Args)]
+struct LeaderCliArgs {
+    /// Optional Leader TOML configuration file.
+    #[arg(short, long)]
+    config: Option<PathBuf>,
+    /// Override HTTP bind address (default `0.0.0.0:9095`).
+    #[arg(long)]
+    bind: Option<std::net::SocketAddr>,
+    /// Persistent state directory for worker group bundles and hash-chained audit log.
+    #[arg(long)]
+    data_dir: Option<PathBuf>,
+    /// Shared HMAC-SHA256 signing secret for cryptographic bundle verification.
+    #[arg(long)]
+    signing_secret: Option<String>,
+    /// Optional bootstrap Admin Bearer token (enables RBAC enforcement immediately).
+    #[arg(long)]
+    admin_token: Option<String>,
+}
+
 #[derive(Debug, Subcommand)]
 enum Command {
     /// Start the Hallow OTLP firewall server.
@@ -121,6 +140,8 @@ enum Command {
         #[arg(short, long)]
         config: Option<PathBuf>,
     },
+    /// Start the Hallow Fleet Control Plane Leader & Web Console server.
+    Leader(Box<LeaderCliArgs>),
     /// Parse and strictly validate a TOML configuration file, then exit.
     Validate {
         /// Path to TOML configuration file to validate.
@@ -193,6 +214,55 @@ fn run_replay_cli<W: Write, E: Write>(
     }
 }
 
+fn run_leader_cli<W: Write, E: Write>(
+    args: LeaderCliArgs,
+    stdout: &mut W,
+    stderr: &mut E,
+) -> ExitCode {
+    let mut cfg = match args.config {
+        Some(ref path) => match control::fleet::LeaderConfig::from_file(path) {
+            Ok(c) => c,
+            Err(err) => {
+                let _ = writeln!(stderr, "{err}");
+                return ExitCode::from(2);
+            }
+        },
+        None => control::fleet::LeaderConfig::default(),
+    };
+    if let Some(bind) = args.bind {
+        cfg.bind_addr = bind;
+    }
+    if let Some(dir) = args.data_dir {
+        cfg.data_dir = Some(dir);
+    }
+    if let Some(secret) = args.signing_secret {
+        cfg.signing_secret = secret;
+    }
+    if let Some(tok) = args.admin_token {
+        cfg.auth.tokens.push(control::auth::TokenRule {
+            subject: "bootstrap-admin".to_owned(),
+            token: tok,
+            role: control::auth::Role::Admin,
+            groups: vec!["*".to_owned()],
+            ..Default::default()
+        });
+    }
+    let Ok(rt) = tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .build()
+    else {
+        let _ = writeln!(stderr, "failed to initialize async runtime");
+        return ExitCode::FAILURE;
+    };
+    match rt.block_on(control::fleet::run_leader_until_signal(cfg, stdout)) {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(err) => {
+            let _ = writeln!(stderr, "leader error: {err}");
+            ExitCode::FAILURE
+        }
+    }
+}
+
 /// Minimal CLI entrypoint invoked by `main` and testable end-to-end.
 pub fn run<I, W, E>(args: I, stdout: &mut W, stderr: &mut E) -> ExitCode
 where
@@ -242,6 +312,7 @@ where
             }
         },
         Command::Replay(args) => run_replay_cli(*args, stdout, stderr),
+        Command::Leader(args) => run_leader_cli(*args, stdout, stderr),
         Command::Run { config } => {
             let loaded = if let Some(ref path) = config {
                 HallowConfig::from_file(path)
