@@ -1832,8 +1832,11 @@ mod tests {
             .output()
             .unwrap();
         assert!(out.status.success(), "openssl RSA keygen failed");
-        let pkcs8 = out.stdout;
-        let rsa_pair = RsaKeyPair::from_pkcs8(&pkcs8).unwrap();
+        let der = out.stdout;
+        // OpenSSL 3.x emits PKCS#1 DER (`from_der`), whereas OpenSSL 4.x / LibreSSL emit PKCS#8 DER (`from_pkcs8`).
+        let rsa_pair = RsaKeyPair::from_pkcs8(&der)
+            .or_else(|_| RsaKeyPair::from_der(&der))
+            .unwrap();
         // Extract (n, e) from PKCS#1 RSAPublicKey DER (`SEQUENCE { INTEGER n, INTEGER e }`)
         let pkcs1_der = rsa_pair.public_key().as_ref();
         let mut p = 0;
