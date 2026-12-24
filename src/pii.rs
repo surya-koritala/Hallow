@@ -13,7 +13,7 @@
 //!
 //! On clean telemetry (no PII matches), returns `Cow::Borrowed` with **zero heap allocations**.
 
-use crate::tape::{EventTape, FieldValue};
+use crate::tape::{EventTape, FieldValue, MAX_KEY_BYTES};
 use aes::cipher::{Array, BlockCipherEncrypt, KeyInit};
 use aes::{Aes128, Aes256};
 use regex_automata::Input;
@@ -448,12 +448,39 @@ impl PiiFirewall {
         }
     }
 
+    /// Scan and redact an event's body and all active string fields directly on an [`EventTape`]
+    /// using a shard-local [`PiiCache`] with **zero heap allocations** in steady state.
+    pub fn redact_event_cached(
+        &self,
+        tape: &mut EventTape,
+        event_idx: usize,
+        cache: &mut PiiCache,
+    ) -> usize {
+        if !self.enabled {
+            return 0;
+        }
+        let mut scratch = std::mem::take(&mut cache.scratch);
+        let n = self.redact_event_inner(tape, event_idx, cache.meta.as_mut(), &mut scratch);
+        cache.scratch = scratch;
+        n
+    }
+
     /// Scan and redact an event's body and all active string fields directly on an [`EventTape`].
     /// Returns the total number of redacted matches + dropped fields on this event.
     pub fn redact_event(
         &self,
         tape: &mut EventTape,
         event_idx: usize,
+        scratch: &mut Vec<u8>,
+    ) -> usize {
+        self.redact_event_inner(tape, event_idx, None, scratch)
+    }
+
+    fn redact_event_inner(
+        &self,
+        tape: &mut EventTape,
+        event_idx: usize,
+        mut meta_cache: Option<&mut MetaCache>,
         scratch: &mut Vec<u8>,
     ) -> usize {
         if !self.enabled {
@@ -469,7 +496,13 @@ impl PiiFirewall {
             self.metrics.fields_scanned.fetch_add(1, Ordering::Relaxed);
             let outcome = {
                 let body = tape.slice(ev.body);
-                match self.redact_slice(body, scratch) {
+                let res = match (&self.automaton, meta_cache.as_deref_mut()) {
+                    (Some(regex), Some(mc)) => {
+                        self.redact_with_finder(body, scratch, |inp| regex.search_with(mc, &inp))
+                    }
+                    _ => self.redact_slice(body, scratch),
+                };
+                match res {
                     RedactOutcome::Clean(_) => 0,
                     RedactOutcome::Redacted { matches } => matches,
                     RedactOutcome::DropField => usize::MAX,
@@ -484,11 +517,12 @@ impl PiiFirewall {
             }
         }
 
-        // 2. Redact every active string field on the event.
+        // 2. Redact every active string field on the event (stack key copy -> 0 allocs).
         let Some(ev) = tape.event(event_idx).copied() else {
             return total;
         };
         let field_count = ev.field_len as usize;
+        let mut key_buf = [0u8; MAX_KEY_BYTES];
         for offset in 0..field_count {
             let field = match tape.raw_fields(event_idx).get(offset).copied() {
                 Some(f) if f.active => f,
@@ -509,20 +543,29 @@ impl PiiFirewall {
             self.metrics.fields_scanned.fetch_add(1, Ordering::Relaxed);
             let action = {
                 let val_bytes = tape.slice(val_range);
-                match self.redact_slice(val_bytes, scratch) {
+                let res = match (&self.automaton, meta_cache.as_deref_mut()) {
+                    (Some(regex), Some(mc)) => self
+                        .redact_with_finder(val_bytes, scratch, |inp| regex.search_with(mc, &inp)),
+                    _ => self.redact_slice(val_bytes, scratch),
+                };
+                match res {
                     RedactOutcome::Clean(_) => 0,
                     RedactOutcome::Redacted { matches } => matches,
                     RedactOutcome::DropField => usize::MAX,
                 }
             };
+            if action == 0 {
+                continue;
+            }
+            let key_slice = tape.slice(field.key);
+            let klen = key_slice.len().min(MAX_KEY_BYTES);
+            key_buf[..klen].copy_from_slice(&key_slice[..klen]);
             if action == usize::MAX {
-                let key_copy = tape.slice(field.key).to_vec();
-                tape.drop_field(event_idx, &key_copy);
+                tape.drop_field(event_idx, &key_buf[..klen]);
                 total += 1;
-            } else if action > 0 {
+            } else {
                 let new_r = tape.push_bytes(scratch);
-                let key_copy = tape.slice(field.key).to_vec();
-                tape.set_field(event_idx, &key_copy, FieldValue::Str(new_r));
+                tape.set_field(event_idx, &key_buf[..klen], FieldValue::Str(new_r));
                 total += action;
             }
         }

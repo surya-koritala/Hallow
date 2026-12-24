@@ -14,6 +14,7 @@ pub mod logs;
 pub mod lookup;
 pub mod obslog;
 pub mod pii;
+pub mod pipeline;
 pub mod red;
 pub mod server;
 pub mod tape;

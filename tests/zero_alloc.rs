@@ -302,4 +302,67 @@ fn hot_path_wire_scan_performs_zero_heap_allocations() {
         "CsvLookupTable + IocTable lookups allocated {} time(s)!",
         after_lookup - before_lookup
     );
+
+    // Also prove full compiled PipelineEngine VM (JSON parse + PII FF1 + CSV + IOC + OCSF + serialize)
+    // performs ZERO heap allocations in steady state!
+    let mut lookups_reg = hallow::lookup::LookupRegistry::default();
+    lookups_reg.csv_tables.insert("hosts".to_owned(), csv_tbl);
+    lookups_reg.ioc_tables.insert("threat".to_owned(), ioc_tbl);
+    let pipe_cfg: hallow::pipeline::PipelinesConfig = toml::from_str(
+        r#"
+        enabled = true
+        [[routes]]
+        name = "sec"
+        filter = 'service == "edge" && severity >= 9'
+        pipeline = "sec-pipe"
+        [[pipelines]]
+        name = "sec-pipe"
+        steps = [
+          { type = "parse_json" },
+          { type = "redact_pii" },
+          { type = "enrich_csv", table = "hosts", match_field = "host", prefix = "asset." },
+          { type = "enrich_ioc", table = "threat", field = "src_ip" },
+          { type = "normalize_schema", schema = "ocsf" },
+          { type = "serialize_json" }
+        ]
+        "#,
+    )
+    .unwrap();
+    let pipe_engine = hallow::pipeline::PipelineEngine::compile(&pipe_cfg).unwrap();
+    let mut vm_state = hallow::pipeline::PipelineVmState::new(&pipe_engine, Some(&pii_fw));
+    let pipe_body =
+        br#"{"host":"web-01","src_ip":"198.51.100.7","card":"4111-1111-1111-1111","status":200}"#;
+    // 1-event warmup for lazy regex DFA cache
+    tape.clear();
+    let warm_ev = tape.push_event(hallow::tape::EventKind::Log, 0, 9, b"edge", pipe_body);
+    let _ = pipe_engine.execute_event(
+        &mut tape,
+        warm_ev,
+        &mut vm_state,
+        Some(&pii_fw),
+        Some(&lookups_reg),
+        1_000,
+    );
+
+    let before_pipe = ALLOC_COUNT.load(Ordering::SeqCst);
+    for _ in 0..8 {
+        tape.clear();
+        let ev = tape.push_event(hallow::tape::EventKind::Log, 0, 9, b"edge", pipe_body);
+        let outcome = pipe_engine.execute_event(
+            &mut tape,
+            ev,
+            &mut vm_state,
+            Some(&pii_fw),
+            Some(&lookups_reg),
+            1_000,
+        );
+        assert!(!outcome.dropped && outcome.matched_any_route);
+    }
+    let after_pipe = ALLOC_COUNT.load(Ordering::SeqCst);
+    assert_eq!(
+        after_pipe - before_pipe,
+        0,
+        "Full PipelineEngine VM (JSON+PII+CSV+IOC+OCSF+Serialize) allocated {} time(s)!",
+        after_pipe - before_pipe
+    );
 }

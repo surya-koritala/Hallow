@@ -1,0 +1,2694 @@
+//! Compiled zero-allocation pipeline bytecode VM, metrics-from-logs aggregator,
+//! and OCSF / ECS / Splunk CIM enterprise schema normalization presets (`#![forbid(unsafe_code)]`).
+//!
+//! Declarative TOML routes and transform stages are compiled once at startup or live reload
+//! into flat, immutable bytecode (`PipelineEngine`). Each shard keeps a reusable
+//! [`PipelineVmState`] holding pre-allocated scratch buffers, `regex-automata` caches,
+//! suppression windows, and bounded-cardinality metrics-from-logs accumulators so steady-state
+//! execution performs **zero heap allocations**.
+
+use crate::lookup::LookupRegistry;
+use crate::pii::{PiiCache, PiiFirewall};
+use crate::red::DURATION_BOUNDS_MS;
+use crate::tape::{
+    EventTape, FieldValue, MAX_KEY_BYTES, parse_cef_into, parse_csv_into, parse_json_into,
+    parse_kv_into, parse_leef_into, parse_syslog_into, parse_timestamp_ns, parse_xml_into,
+};
+use crate::wire::{append_len_field, encode_varint};
+use regex_automata::Input;
+use regex_automata::meta::{Cache as MetaCache, Regex as MetaRegex};
+use regex_automata::util::captures::Captures;
+use regex_automata::util::syntax;
+use serde::Deserialize;
+use std::collections::HashMap;
+use std::fmt::{self, Write as _};
+use std::sync::atomic::{AtomicU64, Ordering};
+
+const WIRE_VARINT: u8 = 0;
+const WIRE_I64: u8 = 1;
+const AGGREGATION_TEMPORALITY_DELTA: u64 = 1;
+const DEFAULT_SYSLOG_YEAR: i32 = 2026;
+
+// ============================================================================
+// 1. Declarative TOML Configuration
+// ============================================================================
+
+/// Top-level `[pipelines]` configuration block (100% live-reloadable).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct PipelinesConfig {
+    /// Master switch. When `false` or when no routes are configured, pipelines are bypassed at 0 cost.
+    pub enabled: bool,
+    /// Ordered routing table evaluated per event until a `final_route` matches.
+    pub routes: Vec<RouteConfig>,
+    /// Named transform pipelines referenced by routes.
+    pub pipelines: Vec<PipelineDef>,
+}
+
+/// One conditional route binding a predicate expression to a named pipeline and output tag.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct RouteConfig {
+    pub name: String,
+    /// Boolean filter expression (empty or `"true"` matches every event).
+    #[serde(default = "default_true_expr")]
+    pub filter: String,
+    /// Name of the pipeline in `[[pipelines.pipelines]]` to run.
+    pub pipeline: String,
+    /// Logical destination tag emitted on match (default `"default"`).
+    #[serde(default = "default_output_name")]
+    pub output: String,
+    /// Stop evaluating subsequent routes after this route matches (default `true`).
+    #[serde(default = "default_true_bool")]
+    pub final_route: bool,
+}
+
+fn default_true_expr() -> String {
+    "true".to_owned()
+}
+
+fn default_output_name() -> String {
+    "default".to_owned()
+}
+
+const fn default_true_bool() -> bool {
+    true
+}
+
+/// Named ordered list of transform stages.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct PipelineDef {
+    pub name: String,
+    #[serde(default)]
+    pub steps: Vec<TransformStep>,
+}
+
+/// Aggregation kind for `aggregate_metric` (Metrics-from-Logs).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum LogMetricKind {
+    #[default]
+    Counter,
+    Sum,
+    Histogram,
+}
+
+/// Built-in enterprise schema normalization preset.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum NormalizationSchema {
+    Ocsf,
+    Ecs,
+    Cim,
+}
+
+/// Declarative transform stage compiled into flat bytecode.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case", deny_unknown_fields)]
+pub enum TransformStep {
+    /// Conditional gate: if `expr` is false, either drops the event or stops remaining steps.
+    Filter {
+        expr: String,
+        #[serde(default)]
+        drop_on_false: bool,
+    },
+    ParseJson {
+        #[serde(default)]
+        source: String,
+    },
+    ParseKv {
+        #[serde(default)]
+        source: String,
+    },
+    ParseCsv {
+        #[serde(default)]
+        source: String,
+        #[serde(default)]
+        headers: Vec<String>,
+        #[serde(default = "default_csv_delim")]
+        delimiter: char,
+    },
+    ParseSyslog {
+        #[serde(default)]
+        source: String,
+    },
+    ParseCef {
+        #[serde(default)]
+        source: String,
+    },
+    ParseLeef {
+        #[serde(default)]
+        source: String,
+    },
+    ParseXml {
+        #[serde(default)]
+        source: String,
+    },
+    /// Regex / Grok-style capture extraction mapping capture groups `1..=fields.len()` to fields.
+    RegexExtract {
+        #[serde(default)]
+        source: String,
+        pattern: String,
+        fields: Vec<String>,
+    },
+    /// Parse RFC 3339 / Unix epoch / CLF / Syslog timestamp from `field` (or body) into `timestamp_ns`.
+    AutoTimestamp {
+        #[serde(default)]
+        field: String,
+    },
+    /// Set `field` to a literal string or `${other_field}` reference.
+    Set { field: String, value: String },
+    /// Copy typed value from `from` field into `to` field.
+    CopyField { from: String, to: String },
+    /// Rename field key in-place.
+    Rename { from: String, to: String },
+    /// Tombstone-drop one or more fields.
+    DropFields { fields: Vec<String> },
+    /// Tombstone-drop every field NOT listed in `fields`.
+    KeepFields { fields: Vec<String> },
+    /// Flatten keys starting with `prefix` by replacing `.` with `delimiter` (e.g. `_`).
+    Flatten {
+        #[serde(default)]
+        prefix: String,
+        #[serde(default = "default_underscore")]
+        delimiter: String,
+    },
+    /// Unflatten keys starting with `prefix` by replacing `delimiter` with `.`.
+    Unflatten {
+        #[serde(default)]
+        prefix: String,
+        #[serde(default = "default_underscore")]
+        delimiter: String,
+    },
+    /// UTF-8-safe truncate a string field (or `body`/`_raw`) to `max_bytes`.
+    Truncate { field: String, max_bytes: usize },
+    /// Serialize all active event fields as compact JSON into `target_field` (or `body` if empty).
+    SerializeJson {
+        #[serde(default)]
+        target_field: String,
+    },
+    /// Serialize all active event fields as `logfmt` `k=v` into `target_field` (or `body` if empty).
+    SerializeKv {
+        #[serde(default)]
+        target_field: String,
+    },
+    /// Mark event dropped and halt pipeline execution.
+    DropEvent,
+    /// Deterministic 1-in-`rate` hash sampling keyed by `key_field` (or body/service).
+    Sample {
+        rate: u32,
+        #[serde(default)]
+        key_field: String,
+    },
+    /// Suppress duplicate events sharing `key_field` within `window_ms` (bounded `max_keys`).
+    Suppress {
+        key_field: String,
+        window_ms: u64,
+        #[serde(default = "default_max_suppress_keys")]
+        max_keys: usize,
+    },
+    /// Execute Hallow's single-pass multi-pattern PII firewall on body and all active fields.
+    RedactPii,
+    /// Zero-copy CSV lookup enrichment from a named table in `[lookups]`.
+    EnrichCsv {
+        table: String,
+        match_field: String,
+        #[serde(default)]
+        prefix: String,
+    },
+    /// Zero-copy `MaxMind` MMDB `GeoIP2` City/Country/ASN enrichment from `ip_field`.
+    EnrichGeoIp {
+        ip_field: String,
+        #[serde(default = "default_geo_prefix")]
+        prefix: String,
+    },
+    /// Zero-copy Threat-Intel IOC CIDR/domain lookup enrichment from `table`.
+    EnrichIoc { table: String, field: String },
+    /// Metrics-from-Logs: aggregate matched events into bounded-cardinality OTLP metrics.
+    AggregateMetric {
+        metric_name: String,
+        #[serde(default)]
+        kind: LogMetricKind,
+        #[serde(default)]
+        value_field: String,
+        #[serde(default)]
+        group_by: Vec<String>,
+        #[serde(default = "default_max_metric_series")]
+        max_series: usize,
+    },
+    /// Enterprise field normalization preset (`ocsf`, `ecs`, or `cim`).
+    NormalizeSchema { schema: NormalizationSchema },
+}
+
+const fn default_csv_delim() -> char {
+    ','
+}
+
+fn default_underscore() -> String {
+    "_".to_owned()
+}
+
+const fn default_max_suppress_keys() -> usize {
+    4096
+}
+
+fn default_geo_prefix() -> String {
+    "geo.".to_owned()
+}
+
+const fn default_max_metric_series() -> usize {
+    4096
+}
+
+// ============================================================================
+// 2. Error & Telemetry Types
+// ============================================================================
+
+/// Validation / compilation error for declarative pipelines and predicates.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum PipelineError {
+    DuplicatePipeline(String),
+    UnknownPipeline { route: String, pipeline: String },
+    InvalidExpr { expr: String, message: String },
+    InvalidRegex { pattern: String, message: String },
+    InvalidStep(String),
+}
+
+impl fmt::Display for PipelineError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::DuplicatePipeline(name) => write!(f, "duplicate pipeline name '{name}'"),
+            Self::UnknownPipeline { route, pipeline } => {
+                write!(
+                    f,
+                    "route '{route}' references unknown pipeline '{pipeline}'"
+                )
+            }
+            Self::InvalidExpr { expr, message } => {
+                write!(f, "invalid filter expression '{expr}': {message}")
+            }
+            Self::InvalidRegex { pattern, message } => {
+                write!(f, "invalid pipeline regex '{pattern}': {message}")
+            }
+            Self::InvalidStep(msg) => write!(f, "invalid pipeline step: {msg}"),
+        }
+    }
+}
+
+impl std::error::Error for PipelineError {}
+
+/// Lock-free Prometheus metrics emitted by [`PipelineEngine`].
+#[derive(Debug, Default)]
+pub struct PipelineMetrics {
+    pub events_in: AtomicU64,
+    pub events_transformed: AtomicU64,
+    pub events_dropped: AtomicU64,
+    pub events_suppressed: AtomicU64,
+    pub routes_matched: AtomicU64,
+    pub metric_points_recorded: AtomicU64,
+}
+
+impl PipelineMetrics {
+    /// Append Prometheus exposition lines for pipeline execution counters.
+    pub fn render_prometheus(&self, out: &mut String) {
+        let _ = writeln!(
+            out,
+            "# HELP hallow_pipeline_events_in_total Events evaluated by compiled pipelines"
+        );
+        let _ = writeln!(out, "# TYPE hallow_pipeline_events_in_total counter");
+        let _ = writeln!(
+            out,
+            "hallow_pipeline_events_in_total {}",
+            self.events_in.load(Ordering::Relaxed)
+        );
+        let _ = writeln!(
+            out,
+            "# HELP hallow_pipeline_events_transformed_total Events modified or routed by pipelines"
+        );
+        let _ = writeln!(
+            out,
+            "# TYPE hallow_pipeline_events_transformed_total counter"
+        );
+        let _ = writeln!(
+            out,
+            "hallow_pipeline_events_transformed_total {}",
+            self.events_transformed.load(Ordering::Relaxed)
+        );
+        let _ = writeln!(
+            out,
+            "# HELP hallow_pipeline_events_dropped_total Events dropped by filter/sample/suppress/drop steps"
+        );
+        let _ = writeln!(out, "# TYPE hallow_pipeline_events_dropped_total counter");
+        let _ = writeln!(
+            out,
+            "hallow_pipeline_events_dropped_total {}",
+            self.events_dropped.load(Ordering::Relaxed)
+        );
+        let _ = writeln!(
+            out,
+            "# HELP hallow_pipeline_events_suppressed_total Duplicate events suppressed by window dedup"
+        );
+        let _ = writeln!(
+            out,
+            "# TYPE hallow_pipeline_events_suppressed_total counter"
+        );
+        let _ = writeln!(
+            out,
+            "hallow_pipeline_events_suppressed_total {}",
+            self.events_suppressed.load(Ordering::Relaxed)
+        );
+        let _ = writeln!(
+            out,
+            "# HELP hallow_pipeline_metric_points_total Log-derived metric observations recorded"
+        );
+        let _ = writeln!(out, "# TYPE hallow_pipeline_metric_points_total counter");
+        let _ = writeln!(
+            out,
+            "hallow_pipeline_metric_points_total {}",
+            self.metric_points_recorded.load(Ordering::Relaxed)
+        );
+    }
+}
+
+/// Outcome of executing routes/pipelines on a single [`EventTape`] event.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ExecutionOutcome {
+    pub dropped: bool,
+    pub matched_any_route: bool,
+    pub output_idx: Option<usize>,
+}
+
+// ============================================================================
+// 3. Compiled Predicate Expression AST & Parser (0-Alloc Eval)
+// ============================================================================
+
+#[derive(Debug, Clone, PartialEq)]
+enum LiteralVal {
+    Str(Vec<u8>),
+    Int(i64),
+    Float(f64),
+    Bool(bool),
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum CmpOp {
+    Eq,
+    Neq,
+    Gt,
+    Gte,
+    Lt,
+    Lte,
+    Contains,
+    StartsWith,
+}
+
+#[derive(Debug, Clone)]
+enum Expr {
+    Const(bool),
+    Exists(Vec<u8>),
+    Cmp {
+        field: Vec<u8>,
+        op: CmpOp,
+        rhs: LiteralVal,
+    },
+    Regex {
+        field: Vec<u8>,
+        regex_slot: usize,
+    },
+    Not(Box<Self>),
+    And(Box<Self>, Box<Self>),
+    Or(Box<Self>, Box<Self>),
+}
+
+#[derive(Debug, Clone, PartialEq)]
+enum Token {
+    LParen,
+    RParen,
+    Bang,
+    And,
+    Or,
+    Eq,
+    Neq,
+    Gte,
+    Lte,
+    Gt,
+    Lt,
+    RegexEq,
+    Ident(String),
+    Str(String),
+    Number(String),
+}
+
+fn tokenize_quoted_str(input: &str, bytes: &[u8], i: &mut usize) -> Result<Token, PipelineError> {
+    let quote = bytes[*i];
+    *i += 1;
+    let mut s = String::new();
+    while *i < bytes.len() {
+        if bytes[*i] == b'\\' && *i + 1 < bytes.len() {
+            s.push(bytes[*i + 1] as char);
+            *i += 2;
+            continue;
+        }
+        if bytes[*i] == quote {
+            *i += 1;
+            return Ok(Token::Str(s));
+        }
+        s.push(bytes[*i] as char);
+        *i += 1;
+    }
+    Err(PipelineError::InvalidExpr {
+        expr: input.to_owned(),
+        message: "unterminated string literal".to_owned(),
+    })
+}
+
+fn tokenize_expr(input: &str) -> Result<Vec<Token>, PipelineError> {
+    let bytes = input.as_bytes();
+    let mut i = 0usize;
+    let mut out = Vec::new();
+    while i < bytes.len() {
+        let b = bytes[i];
+        if b.is_ascii_whitespace() {
+            i += 1;
+            continue;
+        }
+        match b {
+            b'(' => {
+                out.push(Token::LParen);
+                i += 1;
+            }
+            b')' => {
+                out.push(Token::RParen);
+                i += 1;
+            }
+            b'&' if bytes.get(i + 1) == Some(&b'&') => {
+                out.push(Token::And);
+                i += 2;
+            }
+            b'|' if bytes.get(i + 1) == Some(&b'|') => {
+                out.push(Token::Or);
+                i += 2;
+            }
+            b'=' if bytes.get(i + 1) == Some(&b'=') => {
+                out.push(Token::Eq);
+                i += 2;
+            }
+            b'!' if bytes.get(i + 1) == Some(&b'=') => {
+                out.push(Token::Neq);
+                i += 2;
+            }
+            b'!' => {
+                out.push(Token::Bang);
+                i += 1;
+            }
+            b'>' if bytes.get(i + 1) == Some(&b'=') => {
+                out.push(Token::Gte);
+                i += 2;
+            }
+            b'>' => {
+                out.push(Token::Gt);
+                i += 1;
+            }
+            b'<' if bytes.get(i + 1) == Some(&b'=') => {
+                out.push(Token::Lte);
+                i += 2;
+            }
+            b'<' => {
+                out.push(Token::Lt);
+                i += 1;
+            }
+            b'~' if bytes.get(i + 1) == Some(&b'=') => {
+                out.push(Token::RegexEq);
+                i += 2;
+            }
+            b'"' | b'\'' => out.push(tokenize_quoted_str(input, bytes, &mut i)?),
+            b'0'..=b'9' | b'-' => {
+                let start = i;
+                i += 1;
+                while i < bytes.len() && (bytes[i].is_ascii_digit() || bytes[i] == b'.') {
+                    i += 1;
+                }
+                out.push(Token::Number(input[start..i].to_owned()));
+            }
+            _ if is_ident_start(b) => {
+                let start = i;
+                i += 1;
+                while i < bytes.len() && is_ident_cont(bytes[i]) {
+                    i += 1;
+                }
+                out.push(Token::Ident(input[start..i].to_owned()));
+            }
+            _ => {
+                return Err(PipelineError::InvalidExpr {
+                    expr: input.to_owned(),
+                    message: format!("unexpected character '{}'", b as char),
+                });
+            }
+        }
+    }
+    Ok(out)
+}
+
+const fn is_ident_start(b: u8) -> bool {
+    b.is_ascii_alphabetic() || b == b'_' || b == b'@'
+}
+
+const fn is_ident_cont(b: u8) -> bool {
+    b.is_ascii_alphanumeric() || matches!(b, b'_' | b'.' | b'-' | b'@')
+}
+
+struct ExprParser<'a> {
+    raw: &'a str,
+    tokens: Vec<Token>,
+    pos: usize,
+    regexes: &'a mut Vec<MetaRegex>,
+}
+
+impl<'a> ExprParser<'a> {
+    fn parse(raw: &'a str, regexes: &'a mut Vec<MetaRegex>) -> Result<Expr, PipelineError> {
+        let trimmed = raw.trim();
+        if trimmed.is_empty() {
+            return Ok(Expr::Const(true));
+        }
+        let tokens = tokenize_expr(trimmed)?;
+        let mut parser = Self {
+            raw: trimmed,
+            tokens,
+            pos: 0,
+            regexes,
+        };
+        let expr = parser.parse_or()?;
+        if parser.pos < parser.tokens.len() {
+            return Err(PipelineError::InvalidExpr {
+                expr: trimmed.to_owned(),
+                message: "unexpected trailing tokens".to_owned(),
+            });
+        }
+        Ok(expr)
+    }
+
+    fn peek(&self) -> Option<&Token> {
+        self.tokens.get(self.pos)
+    }
+
+    fn next(&mut self) -> Option<Token> {
+        let tok = self.tokens.get(self.pos)?.clone();
+        self.pos += 1;
+        Some(tok)
+    }
+
+    fn parse_or(&mut self) -> Result<Expr, PipelineError> {
+        let mut lhs = self.parse_and()?;
+        while matches!(self.peek(), Some(Token::Or)) {
+            self.pos += 1;
+            let rhs = self.parse_and()?;
+            lhs = Expr::Or(Box::new(lhs), Box::new(rhs));
+        }
+        Ok(lhs)
+    }
+
+    fn parse_and(&mut self) -> Result<Expr, PipelineError> {
+        let mut lhs = self.parse_unary()?;
+        while matches!(self.peek(), Some(Token::And)) {
+            self.pos += 1;
+            let rhs = self.parse_unary()?;
+            lhs = Expr::And(Box::new(lhs), Box::new(rhs));
+        }
+        Ok(lhs)
+    }
+
+    fn parse_unary(&mut self) -> Result<Expr, PipelineError> {
+        if matches!(self.peek(), Some(Token::Bang)) {
+            self.pos += 1;
+            let inner = self.parse_unary()?;
+            return Ok(Expr::Not(Box::new(inner)));
+        }
+        if matches!(self.peek(), Some(Token::LParen)) {
+            self.pos += 1;
+            let inner = self.parse_or()?;
+            if !matches!(self.next(), Some(Token::RParen)) {
+                return Err(PipelineError::InvalidExpr {
+                    expr: self.raw.to_owned(),
+                    message: "expected closing ')'".to_owned(),
+                });
+            }
+            return Ok(inner);
+        }
+        self.parse_atom()
+    }
+
+    fn parse_atom(&mut self) -> Result<Expr, PipelineError> {
+        let Some(Token::Ident(ident)) = self.next() else {
+            return Err(PipelineError::InvalidExpr {
+                expr: self.raw.to_owned(),
+                message: "expected field name or boolean constant".to_owned(),
+            });
+        };
+        if ident == "true" {
+            return Ok(Expr::Const(true));
+        }
+        if ident == "false" {
+            return Ok(Expr::Const(false));
+        }
+        if ident == "exists" && matches!(self.peek(), Some(Token::LParen)) {
+            self.pos += 1;
+            let Some(Token::Ident(field)) = self.next() else {
+                return Err(PipelineError::InvalidExpr {
+                    expr: self.raw.to_owned(),
+                    message: "exists() requires a field name".to_owned(),
+                });
+            };
+            if !matches!(self.next(), Some(Token::RParen)) {
+                return Err(PipelineError::InvalidExpr {
+                    expr: self.raw.to_owned(),
+                    message: "expected ')' after exists(field)".to_owned(),
+                });
+            }
+            return Ok(Expr::Exists(field.into_bytes()));
+        }
+
+        let op_tok = self.next().ok_or_else(|| PipelineError::InvalidExpr {
+            expr: self.raw.to_owned(),
+            message: format!("expected operator after '{ident}'"),
+        })?;
+        if op_tok == Token::RegexEq {
+            let Some(Token::Str(pat)) = self.next() else {
+                return Err(PipelineError::InvalidExpr {
+                    expr: self.raw.to_owned(),
+                    message: "~= requires a quoted regex pattern".to_owned(),
+                });
+            };
+            let re = compile_ascii_regex(&pat)?;
+            let slot = self.regexes.len();
+            self.regexes.push(re);
+            return Ok(Expr::Regex {
+                field: ident.into_bytes(),
+                regex_slot: slot,
+            });
+        }
+
+        let op = match op_tok {
+            Token::Eq => CmpOp::Eq,
+            Token::Neq => CmpOp::Neq,
+            Token::Gt => CmpOp::Gt,
+            Token::Gte => CmpOp::Gte,
+            Token::Lt => CmpOp::Lt,
+            Token::Lte => CmpOp::Lte,
+            Token::Ident(ref kw) if kw == "contains" => CmpOp::Contains,
+            Token::Ident(ref kw) if kw == "starts_with" => CmpOp::StartsWith,
+            _ => {
+                return Err(PipelineError::InvalidExpr {
+                    expr: self.raw.to_owned(),
+                    message: format!("unsupported operator after '{ident}'"),
+                });
+            }
+        };
+
+        let rhs = match self.next() {
+            Some(Token::Str(s)) => LiteralVal::Str(s.into_bytes()),
+            Some(Token::Number(n)) => {
+                if let Ok(iv) = n.parse::<i64>() {
+                    LiteralVal::Int(iv)
+                } else if let Ok(fv) = n.parse::<f64>() {
+                    LiteralVal::Float(fv)
+                } else {
+                    return Err(PipelineError::InvalidExpr {
+                        expr: self.raw.to_owned(),
+                        message: format!("invalid number literal '{n}'"),
+                    });
+                }
+            }
+            Some(Token::Ident(b)) if b == "true" => LiteralVal::Bool(true),
+            Some(Token::Ident(b)) if b == "false" => LiteralVal::Bool(false),
+            _ => {
+                return Err(PipelineError::InvalidExpr {
+                    expr: self.raw.to_owned(),
+                    message: "expected string, number, or boolean literal".to_owned(),
+                });
+            }
+        };
+
+        Ok(Expr::Cmp {
+            field: ident.into_bytes(),
+            op,
+            rhs,
+        })
+    }
+}
+
+fn compile_ascii_regex(pattern: &str) -> Result<MetaRegex, PipelineError> {
+    MetaRegex::builder()
+        .syntax(syntax::Config::new().unicode(false))
+        .build(pattern)
+        .map_err(|err| PipelineError::InvalidRegex {
+            pattern: pattern.to_owned(),
+            message: err.to_string(),
+        })
+}
+
+fn eval_expr(
+    expr: &Expr,
+    tape: &EventTape,
+    event_idx: usize,
+    regexes: &[MetaRegex],
+    regex_caches: &mut [MetaCache],
+) -> bool {
+    match expr {
+        Expr::Const(b) => *b,
+        Expr::Exists(field) => resolve_event_value(tape, event_idx, field).is_some(),
+        Expr::Not(inner) => !eval_expr(inner, tape, event_idx, regexes, regex_caches),
+        Expr::And(a, b) => {
+            eval_expr(a, tape, event_idx, regexes, regex_caches)
+                && eval_expr(b, tape, event_idx, regexes, regex_caches)
+        }
+        Expr::Or(a, b) => {
+            eval_expr(a, tape, event_idx, regexes, regex_caches)
+                || eval_expr(b, tape, event_idx, regexes, regex_caches)
+        }
+        Expr::Regex { field, regex_slot } => {
+            let Some(ResolvedVal::Str(bytes)) = resolve_event_value(tape, event_idx, field) else {
+                return false;
+            };
+            let input = Input::new(bytes);
+            regexes[*regex_slot]
+                .search_with(&mut regex_caches[*regex_slot], &input)
+                .is_some()
+        }
+        Expr::Cmp { field, op, rhs } => {
+            let Some(lhs) = resolve_event_value(tape, event_idx, field) else {
+                return matches!(op, CmpOp::Neq);
+            };
+            compare_values(lhs, *op, rhs)
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy)]
+enum ResolvedVal<'a> {
+    Str(&'a [u8]),
+    Int(i64),
+    Float(f64),
+    Bool(bool),
+    Null,
+}
+
+fn resolve_event_value<'a>(
+    tape: &'a EventTape,
+    event_idx: usize,
+    field: &[u8],
+) -> Option<ResolvedVal<'a>> {
+    let ev = tape.event(event_idx)?;
+    match field {
+        b"service" | b"_service" => Some(ResolvedVal::Str(tape.slice(ev.service))),
+        b"body" | b"_raw" => Some(ResolvedVal::Str(tape.slice(ev.body))),
+        b"severity" => Some(ResolvedVal::Int(i64::from(ev.severity))),
+        b"timestamp_ns" => Some(ResolvedVal::Int(
+            i64::try_from(ev.timestamp_ns).unwrap_or(i64::MAX),
+        )),
+        _ => match tape.get_field(event_idx, field)? {
+            FieldValue::Str(r) => Some(ResolvedVal::Str(tape.slice(r))),
+            FieldValue::Int(v) => Some(ResolvedVal::Int(v)),
+            FieldValue::Float(v) => Some(ResolvedVal::Float(v)),
+            FieldValue::Bool(v) => Some(ResolvedVal::Bool(v)),
+            FieldValue::Null => Some(ResolvedVal::Null),
+        },
+    }
+}
+
+fn compare_values(lhs: ResolvedVal<'_>, op: CmpOp, rhs: &LiteralVal) -> bool {
+    match op {
+        CmpOp::Contains => {
+            if let (ResolvedVal::Str(h), LiteralVal::Str(n)) = (lhs, rhs) {
+                return contains_subslice(h, n);
+            }
+            false
+        }
+        CmpOp::StartsWith => {
+            if let (ResolvedVal::Str(h), LiteralVal::Str(p)) = (lhs, rhs) {
+                return h.starts_with(p);
+            }
+            false
+        }
+        CmpOp::Eq | CmpOp::Neq => {
+            let eq = match (lhs, rhs) {
+                (ResolvedVal::Str(a), LiteralVal::Str(b)) => a == b.as_slice(),
+                (ResolvedVal::Int(a), LiteralVal::Int(b)) => a == *b,
+                (ResolvedVal::Float(a), LiteralVal::Float(b)) => (a - *b).abs() < 1e-9,
+                (ResolvedVal::Bool(a), LiteralVal::Bool(b)) => a == *b,
+                (ResolvedVal::Str(a), LiteralVal::Int(b)) => std::str::from_utf8(a)
+                    .ok()
+                    .and_then(|s| s.parse::<i64>().ok())
+                    .is_some_and(|v| v == *b),
+                _ => false,
+            };
+            if op == CmpOp::Eq { eq } else { !eq }
+        }
+        CmpOp::Gt | CmpOp::Gte | CmpOp::Lt | CmpOp::Lte => {
+            let Some(lv) = resolved_as_f64(lhs) else {
+                return false;
+            };
+            #[allow(clippy::cast_precision_loss)]
+            let rv = match rhs {
+                LiteralVal::Int(i) => *i as f64,
+                LiteralVal::Float(f) => *f,
+                _ => return false,
+            };
+            match op {
+                CmpOp::Gt => lv > rv,
+                CmpOp::Gte => lv >= rv,
+                CmpOp::Lt => lv < rv,
+                CmpOp::Lte => lv <= rv,
+                _ => false,
+            }
+        }
+    }
+}
+
+#[allow(clippy::cast_precision_loss)]
+fn resolved_as_f64(v: ResolvedVal<'_>) -> Option<f64> {
+    match v {
+        ResolvedVal::Int(i) => Some(i as f64),
+        ResolvedVal::Float(f) => Some(f),
+        ResolvedVal::Str(b) => std::str::from_utf8(b).ok()?.trim().parse::<f64>().ok(),
+        _ => None,
+    }
+}
+
+// ============================================================================
+// 4. Compiled Bytecode Ops & Stateful Shard VM
+// ============================================================================
+
+#[derive(Debug, Clone)]
+enum SetValueTemplate {
+    Literal(Vec<u8>),
+    FieldRef(Vec<u8>),
+}
+
+#[derive(Debug, Clone)]
+enum CompiledOp {
+    Filter {
+        expr: Expr,
+        drop_on_false: bool,
+    },
+    ParseJson {
+        source: Vec<u8>,
+    },
+    ParseKv {
+        source: Vec<u8>,
+    },
+    ParseCsv {
+        source: Vec<u8>,
+        headers: Vec<String>,
+        delimiter: u8,
+    },
+    ParseSyslog {
+        source: Vec<u8>,
+    },
+    ParseCef {
+        source: Vec<u8>,
+    },
+    ParseLeef {
+        source: Vec<u8>,
+    },
+    ParseXml {
+        source: Vec<u8>,
+    },
+    RegexExtract {
+        source: Vec<u8>,
+        regex_slot: usize,
+        capture_slot: usize,
+        fields: Vec<Vec<u8>>,
+    },
+    AutoTimestamp {
+        field: Vec<u8>,
+    },
+    Set {
+        field: Vec<u8>,
+        value: SetValueTemplate,
+    },
+    CopyField {
+        from: Vec<u8>,
+        to: Vec<u8>,
+    },
+    Rename {
+        from: Vec<u8>,
+        to: Vec<u8>,
+    },
+    DropFields(Vec<Vec<u8>>),
+    KeepFields(Vec<Vec<u8>>),
+    Flatten {
+        prefix: Vec<u8>,
+        delimiter: Vec<u8>,
+    },
+    Unflatten {
+        prefix: Vec<u8>,
+        delimiter: Vec<u8>,
+    },
+    Truncate {
+        field: Vec<u8>,
+        max_bytes: usize,
+    },
+    SerializeJson {
+        target_field: Vec<u8>,
+    },
+    SerializeKv {
+        target_field: Vec<u8>,
+    },
+    DropEvent,
+    Sample {
+        rate: u32,
+        key_field: Vec<u8>,
+    },
+    Suppress {
+        slot: usize,
+        key_field: Vec<u8>,
+        window_ms: u64,
+    },
+    RedactPii,
+    EnrichCsv {
+        table: String,
+        match_field: Vec<u8>,
+        prefix: Vec<u8>,
+    },
+    EnrichGeoIp {
+        ip_field: Vec<u8>,
+        prefix: Vec<u8>,
+    },
+    EnrichIoc {
+        table: String,
+        field: Vec<u8>,
+    },
+    AggregateMetric {
+        slot: usize,
+        value_field: Vec<u8>,
+        group_by: Vec<Vec<u8>>,
+    },
+    NormalizeSchema(NormalizationSchema),
+}
+
+#[derive(Debug, Clone)]
+struct CompiledRoute {
+    filter: Expr,
+    pipeline_idx: usize,
+    output_idx: usize,
+    final_route: bool,
+}
+
+#[derive(Debug, Clone)]
+struct MetricSpec {
+    name: String,
+    kind: LogMetricKind,
+    group_by: Vec<String>,
+    max_series: usize,
+}
+
+/// Immutable compiled pipeline engine shared across all shards (`Arc<PipelineEngine>`).
+#[derive(Debug, Default)]
+pub struct PipelineEngine {
+    enabled: bool,
+    routes: Vec<CompiledRoute>,
+    pipelines: Vec<Vec<CompiledOp>>,
+    outputs: Vec<String>,
+    regexes: Vec<MetaRegex>,
+    capture_regex_indices: Vec<usize>,
+    suppress_caps: Vec<usize>,
+    metric_specs: Vec<MetricSpec>,
+    metrics: PipelineMetrics,
+}
+
+impl PipelineEngine {
+    /// Compile declarative TOML routes and pipelines into flat bytecode.
+    ///
+    /// # Errors
+    /// Returns [`PipelineError`] on duplicate pipeline names, unknown references, invalid
+    /// predicates, invalid regex patterns, or invalid step arguments.
+    pub fn compile(cfg: &PipelinesConfig) -> Result<Self, PipelineError> {
+        let mut engine = Self {
+            enabled: cfg.enabled && !cfg.routes.is_empty(),
+            ..Self::default()
+        };
+
+        let mut name_to_idx: HashMap<&str, usize> = HashMap::new();
+        for p in &cfg.pipelines {
+            if p.name.trim().is_empty() {
+                return Err(PipelineError::InvalidStep(
+                    "pipeline name must not be empty".to_owned(),
+                ));
+            }
+            if name_to_idx.contains_key(p.name.as_str()) {
+                return Err(PipelineError::DuplicatePipeline(p.name.clone()));
+            }
+            let mut ops = Vec::with_capacity(p.steps.len());
+            for step in &p.steps {
+                ops.push(engine.compile_step(step)?);
+            }
+            let idx = engine.pipelines.len();
+            engine.pipelines.push(ops);
+            name_to_idx.insert(p.name.as_str(), idx);
+        }
+
+        let mut out_to_idx: HashMap<String, usize> = HashMap::new();
+        for r in &cfg.routes {
+            let Some(&pipeline_idx) = name_to_idx.get(r.pipeline.as_str()) else {
+                return Err(PipelineError::UnknownPipeline {
+                    route: r.name.clone(),
+                    pipeline: r.pipeline.clone(),
+                });
+            };
+            let filter = ExprParser::parse(&r.filter, &mut engine.regexes)?;
+            let out_name = if r.output.trim().is_empty() {
+                "default".to_owned()
+            } else {
+                r.output.clone()
+            };
+            let output_idx = if let Some(&existing) = out_to_idx.get(&out_name) {
+                existing
+            } else {
+                let idx = engine.outputs.len();
+                engine.outputs.push(out_name.clone());
+                out_to_idx.insert(out_name, idx);
+                idx
+            };
+            engine.routes.push(CompiledRoute {
+                filter,
+                pipeline_idx,
+                output_idx,
+                final_route: r.final_route,
+            });
+        }
+
+        Ok(engine)
+    }
+
+    #[allow(clippy::too_many_lines)]
+    fn compile_step(&mut self, step: &TransformStep) -> Result<CompiledOp, PipelineError> {
+        match step {
+            TransformStep::Filter {
+                expr,
+                drop_on_false,
+            } => Ok(CompiledOp::Filter {
+                expr: ExprParser::parse(expr, &mut self.regexes)?,
+                drop_on_false: *drop_on_false,
+            }),
+            TransformStep::ParseJson { source } => Ok(CompiledOp::ParseJson {
+                source: source.as_bytes().to_vec(),
+            }),
+            TransformStep::ParseKv { source } => Ok(CompiledOp::ParseKv {
+                source: source.as_bytes().to_vec(),
+            }),
+            TransformStep::ParseCsv {
+                source,
+                headers,
+                delimiter,
+            } => Ok(CompiledOp::ParseCsv {
+                source: source.as_bytes().to_vec(),
+                headers: headers.clone(),
+                delimiter: u8::try_from(*delimiter).unwrap_or(b','),
+            }),
+            TransformStep::ParseSyslog { source } => Ok(CompiledOp::ParseSyslog {
+                source: source.as_bytes().to_vec(),
+            }),
+            TransformStep::ParseCef { source } => Ok(CompiledOp::ParseCef {
+                source: source.as_bytes().to_vec(),
+            }),
+            TransformStep::ParseLeef { source } => Ok(CompiledOp::ParseLeef {
+                source: source.as_bytes().to_vec(),
+            }),
+            TransformStep::ParseXml { source } => Ok(CompiledOp::ParseXml {
+                source: source.as_bytes().to_vec(),
+            }),
+            TransformStep::RegexExtract {
+                source,
+                pattern,
+                fields,
+            } => {
+                if fields.is_empty() {
+                    return Err(PipelineError::InvalidStep(
+                        "regex_extract requires at least one capture field".to_owned(),
+                    ));
+                }
+                let re = compile_ascii_regex(pattern)?;
+                let regex_slot = self.regexes.len();
+                self.regexes.push(re);
+                let capture_slot = self.capture_regex_indices.len();
+                self.capture_regex_indices.push(regex_slot);
+                Ok(CompiledOp::RegexExtract {
+                    source: source.as_bytes().to_vec(),
+                    regex_slot,
+                    capture_slot,
+                    fields: fields.iter().map(|f| f.as_bytes().to_vec()).collect(),
+                })
+            }
+            TransformStep::AutoTimestamp { field } => Ok(CompiledOp::AutoTimestamp {
+                field: field.as_bytes().to_vec(),
+            }),
+            TransformStep::Set { field, value } => {
+                if field.trim().is_empty() {
+                    return Err(PipelineError::InvalidStep(
+                        "set step requires a non-empty field name".to_owned(),
+                    ));
+                }
+                let tmpl = if let Some(inner) =
+                    value.strip_prefix("${").and_then(|s| s.strip_suffix('}'))
+                {
+                    SetValueTemplate::FieldRef(inner.as_bytes().to_vec())
+                } else {
+                    SetValueTemplate::Literal(value.as_bytes().to_vec())
+                };
+                Ok(CompiledOp::Set {
+                    field: field.as_bytes().to_vec(),
+                    value: tmpl,
+                })
+            }
+            TransformStep::CopyField { from, to } => Ok(CompiledOp::CopyField {
+                from: from.as_bytes().to_vec(),
+                to: to.as_bytes().to_vec(),
+            }),
+            TransformStep::Rename { from, to } => Ok(CompiledOp::Rename {
+                from: from.as_bytes().to_vec(),
+                to: to.as_bytes().to_vec(),
+            }),
+            TransformStep::DropFields { fields } => Ok(CompiledOp::DropFields(
+                fields.iter().map(|f| f.as_bytes().to_vec()).collect(),
+            )),
+            TransformStep::KeepFields { fields } => Ok(CompiledOp::KeepFields(
+                fields.iter().map(|f| f.as_bytes().to_vec()).collect(),
+            )),
+            TransformStep::Flatten { prefix, delimiter } => Ok(CompiledOp::Flatten {
+                prefix: prefix.as_bytes().to_vec(),
+                delimiter: delimiter.as_bytes().to_vec(),
+            }),
+            TransformStep::Unflatten { prefix, delimiter } => Ok(CompiledOp::Unflatten {
+                prefix: prefix.as_bytes().to_vec(),
+                delimiter: delimiter.as_bytes().to_vec(),
+            }),
+            TransformStep::Truncate { field, max_bytes } => Ok(CompiledOp::Truncate {
+                field: field.as_bytes().to_vec(),
+                max_bytes: *max_bytes,
+            }),
+            TransformStep::SerializeJson { target_field } => Ok(CompiledOp::SerializeJson {
+                target_field: target_field.as_bytes().to_vec(),
+            }),
+            TransformStep::SerializeKv { target_field } => Ok(CompiledOp::SerializeKv {
+                target_field: target_field.as_bytes().to_vec(),
+            }),
+            TransformStep::DropEvent => Ok(CompiledOp::DropEvent),
+            TransformStep::Sample { rate, key_field } => Ok(CompiledOp::Sample {
+                rate: (*rate).max(1),
+                key_field: key_field.as_bytes().to_vec(),
+            }),
+            TransformStep::Suppress {
+                key_field,
+                window_ms,
+                max_keys,
+            } => {
+                if key_field.trim().is_empty() {
+                    return Err(PipelineError::InvalidStep(
+                        "suppress step requires a non-empty key_field".to_owned(),
+                    ));
+                }
+                let slot = self.suppress_caps.len();
+                self.suppress_caps.push((*max_keys).max(1));
+                Ok(CompiledOp::Suppress {
+                    slot,
+                    key_field: key_field.as_bytes().to_vec(),
+                    window_ms: *window_ms,
+                })
+            }
+            TransformStep::RedactPii => Ok(CompiledOp::RedactPii),
+            TransformStep::EnrichCsv {
+                table,
+                match_field,
+                prefix,
+            } => Ok(CompiledOp::EnrichCsv {
+                table: table.clone(),
+                match_field: match_field.as_bytes().to_vec(),
+                prefix: prefix.as_bytes().to_vec(),
+            }),
+            TransformStep::EnrichGeoIp { ip_field, prefix } => Ok(CompiledOp::EnrichGeoIp {
+                ip_field: ip_field.as_bytes().to_vec(),
+                prefix: prefix.as_bytes().to_vec(),
+            }),
+            TransformStep::EnrichIoc { table, field } => Ok(CompiledOp::EnrichIoc {
+                table: table.clone(),
+                field: field.as_bytes().to_vec(),
+            }),
+            TransformStep::AggregateMetric {
+                metric_name,
+                kind,
+                value_field,
+                group_by,
+                max_series,
+            } => {
+                if metric_name.trim().is_empty() {
+                    return Err(PipelineError::InvalidStep(
+                        "aggregate_metric requires a non-empty metric_name".to_owned(),
+                    ));
+                }
+                let slot = self.metric_specs.len();
+                self.metric_specs.push(MetricSpec {
+                    name: metric_name.clone(),
+                    kind: *kind,
+                    group_by: group_by.clone(),
+                    max_series: (*max_series).max(1),
+                });
+                Ok(CompiledOp::AggregateMetric {
+                    slot,
+                    value_field: value_field.as_bytes().to_vec(),
+                    group_by: group_by.iter().map(|g| g.as_bytes().to_vec()).collect(),
+                })
+            }
+            TransformStep::NormalizeSchema { schema } => Ok(CompiledOp::NormalizeSchema(*schema)),
+        }
+    }
+
+    /// True if pipelines are active with at least one route.
+    #[inline]
+    pub const fn is_enabled(&self) -> bool {
+        self.enabled
+    }
+
+    /// Resolve a logical output name by index returned in [`ExecutionOutcome::output_idx`].
+    #[inline]
+    pub fn output_name(&self, idx: usize) -> Option<&str> {
+        self.outputs.get(idx).map(String::as_str)
+    }
+
+    /// Access lock-free pipeline metrics.
+    #[inline]
+    pub const fn metrics(&self) -> &PipelineMetrics {
+        &self.metrics
+    }
+
+    /// Execute matching routes and compiled transform pipelines on `event_idx` with **0 allocs**
+    /// after shard VM warmup.
+    pub fn execute_event(
+        &self,
+        tape: &mut EventTape,
+        event_idx: usize,
+        state: &mut PipelineVmState,
+        pii: Option<&PiiFirewall>,
+        lookups: Option<&LookupRegistry>,
+        now_ms: u64,
+    ) -> ExecutionOutcome {
+        if !self.enabled {
+            return ExecutionOutcome {
+                dropped: false,
+                matched_any_route: false,
+                output_idx: None,
+            };
+        }
+        self.metrics.events_in.fetch_add(1, Ordering::Relaxed);
+        let mut matched_any = false;
+        let mut selected_output = None;
+
+        for route in &self.routes {
+            if !eval_expr(
+                &route.filter,
+                tape,
+                event_idx,
+                &self.regexes,
+                &mut state.regex_caches,
+            ) {
+                continue;
+            }
+            matched_any = true;
+            selected_output = Some(route.output_idx);
+            self.metrics.routes_matched.fetch_add(1, Ordering::Relaxed);
+
+            let ops = &self.pipelines[route.pipeline_idx];
+            self.run_ops(ops, tape, event_idx, state, pii, lookups, now_ms);
+
+            if tape.event(event_idx).is_some_and(|e| e.dropped) {
+                self.metrics.events_dropped.fetch_add(1, Ordering::Relaxed);
+                return ExecutionOutcome {
+                    dropped: true,
+                    matched_any_route: true,
+                    output_idx: selected_output,
+                };
+            }
+            if route.final_route {
+                break;
+            }
+        }
+
+        if matched_any {
+            self.metrics
+                .events_transformed
+                .fetch_add(1, Ordering::Relaxed);
+        }
+        ExecutionOutcome {
+            dropped: false,
+            matched_any_route: matched_any,
+            output_idx: selected_output,
+        }
+    }
+
+    #[allow(clippy::too_many_arguments, clippy::too_many_lines)]
+    fn run_ops(
+        &self,
+        ops: &[CompiledOp],
+        tape: &mut EventTape,
+        event_idx: usize,
+        state: &mut PipelineVmState,
+        pii: Option<&PiiFirewall>,
+        lookups: Option<&LookupRegistry>,
+        now_ms: u64,
+    ) {
+        for op in ops {
+            match op {
+                CompiledOp::Filter {
+                    expr,
+                    drop_on_false,
+                } => {
+                    if !eval_expr(
+                        expr,
+                        tape,
+                        event_idx,
+                        &self.regexes,
+                        &mut state.regex_caches,
+                    ) {
+                        if *drop_on_false && let Some(ev) = tape.event_mut(event_idx) {
+                            ev.dropped = true;
+                        }
+                        return;
+                    }
+                }
+                CompiledOp::ParseJson { source } => {
+                    if copy_source_bytes(tape, event_idx, source, &mut state.scratch_a) {
+                        let _ = parse_json_into(tape, event_idx, &state.scratch_a);
+                    }
+                }
+                CompiledOp::ParseKv { source } => {
+                    if copy_source_bytes(tape, event_idx, source, &mut state.scratch_a) {
+                        let _ = parse_kv_into(tape, event_idx, &state.scratch_a);
+                    }
+                }
+                CompiledOp::ParseCsv {
+                    source,
+                    headers,
+                    delimiter,
+                } => {
+                    if copy_source_bytes(tape, event_idx, source, &mut state.scratch_a) {
+                        let mut hdr_refs: [&str; 64] = [""; 64];
+                        let hlen = headers.len().min(hdr_refs.len());
+                        for (dst, src) in hdr_refs[..hlen].iter_mut().zip(headers.iter()) {
+                            *dst = src.as_str();
+                        }
+                        let _ = parse_csv_into(
+                            tape,
+                            event_idx,
+                            &state.scratch_a,
+                            &hdr_refs[..hlen],
+                            *delimiter,
+                        );
+                    }
+                }
+                CompiledOp::ParseSyslog { source } => {
+                    if copy_source_bytes(tape, event_idx, source, &mut state.scratch_a) {
+                        let _ = parse_syslog_into(
+                            tape,
+                            event_idx,
+                            &state.scratch_a,
+                            DEFAULT_SYSLOG_YEAR,
+                        );
+                    }
+                }
+                CompiledOp::ParseCef { source } => {
+                    if copy_source_bytes(tape, event_idx, source, &mut state.scratch_a) {
+                        let _ = parse_cef_into(tape, event_idx, &state.scratch_a);
+                    }
+                }
+                CompiledOp::ParseLeef { source } => {
+                    if copy_source_bytes(tape, event_idx, source, &mut state.scratch_a) {
+                        let _ = parse_leef_into(tape, event_idx, &state.scratch_a);
+                    }
+                }
+                CompiledOp::ParseXml { source } => {
+                    if copy_source_bytes(tape, event_idx, source, &mut state.scratch_a) {
+                        let _ = parse_xml_into(tape, event_idx, &state.scratch_a);
+                    }
+                }
+                CompiledOp::RegexExtract {
+                    source,
+                    regex_slot,
+                    capture_slot,
+                    fields,
+                } => {
+                    if copy_source_bytes(tape, event_idx, source, &mut state.scratch_a) {
+                        let input = Input::new(&state.scratch_a);
+                        let caps = &mut state.regex_captures[*capture_slot];
+                        self.regexes[*regex_slot].search_captures_with(
+                            &mut state.regex_caches[*regex_slot],
+                            &input,
+                            caps,
+                        );
+                        if caps.is_match() {
+                            for (idx, field_name) in fields.iter().enumerate() {
+                                if let Some(span) = caps.get_group(idx + 1) {
+                                    let val = &state.scratch_a[span.start..span.end];
+                                    let _ = tape.set_str(event_idx, field_name, val);
+                                }
+                            }
+                        }
+                    }
+                }
+                CompiledOp::AutoTimestamp { field } => {
+                    if copy_source_bytes(tape, event_idx, field, &mut state.scratch_a)
+                        && let Some(ts) = parse_timestamp_ns(&state.scratch_a, DEFAULT_SYSLOG_YEAR)
+                        && let Some(ev) = tape.event_mut(event_idx)
+                    {
+                        ev.timestamp_ns = ts;
+                    }
+                }
+                CompiledOp::Set { field, value } => match value {
+                    SetValueTemplate::Literal(lit) => {
+                        set_event_or_field_str(tape, event_idx, field, lit);
+                    }
+                    SetValueTemplate::FieldRef(src) => {
+                        if copy_source_bytes(tape, event_idx, src, &mut state.scratch_a) {
+                            set_event_or_field_str(tape, event_idx, field, &state.scratch_a);
+                        }
+                    }
+                },
+                CompiledOp::CopyField { from, to } => {
+                    if let Some(val) = tape.get_field(event_idx, from) {
+                        let _ = tape.set_field(event_idx, to, val);
+                    } else if copy_source_bytes(tape, event_idx, from, &mut state.scratch_a) {
+                        set_event_or_field_str(tape, event_idx, to, &state.scratch_a);
+                    }
+                }
+                CompiledOp::Rename { from, to } => {
+                    let _ = tape.rename_field(event_idx, from, to);
+                }
+                CompiledOp::DropFields(fields) => {
+                    for f in fields {
+                        let _ = tape.drop_field(event_idx, f);
+                    }
+                }
+                CompiledOp::KeepFields(fields) => {
+                    let mut refs: [&[u8]; 64] = [&[]; 64];
+                    let len = fields.len().min(refs.len());
+                    for (dst, src) in refs[..len].iter_mut().zip(fields.iter()) {
+                        *dst = src.as_slice();
+                    }
+                    tape.keep_only_fields(event_idx, &refs[..len]);
+                }
+                CompiledOp::Flatten { prefix, delimiter } => {
+                    rekey_fields(
+                        tape,
+                        event_idx,
+                        prefix,
+                        b".",
+                        delimiter,
+                        &mut state.scratch_a,
+                    );
+                }
+                CompiledOp::Unflatten { prefix, delimiter } => {
+                    rekey_fields(
+                        tape,
+                        event_idx,
+                        prefix,
+                        delimiter,
+                        b".",
+                        &mut state.scratch_a,
+                    );
+                }
+                CompiledOp::Truncate { field, max_bytes } => {
+                    if is_body_alias(field) {
+                        if copy_source_bytes(tape, event_idx, field, &mut state.scratch_a)
+                            && state.scratch_a.len() > *max_bytes
+                        {
+                            let cut = utf8_floor_boundary(&state.scratch_a, *max_bytes);
+                            tape.set_body(event_idx, &state.scratch_a[..cut]);
+                        }
+                    } else {
+                        let _ = tape.truncate_field(event_idx, field, *max_bytes);
+                    }
+                }
+                CompiledOp::SerializeJson { target_field } => {
+                    state.scratch_a.clear();
+                    tape.serialize_json_into(event_idx, &mut state.scratch_a);
+                    set_event_or_field_str(tape, event_idx, target_field, &state.scratch_a);
+                }
+                CompiledOp::SerializeKv { target_field } => {
+                    state.scratch_a.clear();
+                    tape.serialize_kv_into(event_idx, &mut state.scratch_a);
+                    set_event_or_field_str(tape, event_idx, target_field, &state.scratch_a);
+                }
+                CompiledOp::DropEvent => {
+                    if let Some(ev) = tape.event_mut(event_idx) {
+                        ev.dropped = true;
+                    }
+                    return;
+                }
+                CompiledOp::Sample { rate, key_field } => {
+                    if *rate > 1 {
+                        let key_slice = if key_field.is_empty() {
+                            tape.event(event_idx)
+                                .map_or(&[][..], |e| tape.slice(e.body))
+                        } else {
+                            match resolve_event_value(tape, event_idx, key_field) {
+                                Some(ResolvedVal::Str(s)) => s,
+                                _ => &[],
+                            }
+                        };
+                        if !fnv1a_64(key_slice).is_multiple_of(u64::from(*rate)) {
+                            if let Some(ev) = tape.event_mut(event_idx) {
+                                ev.dropped = true;
+                            }
+                            return;
+                        }
+                    }
+                }
+                CompiledOp::Suppress {
+                    slot,
+                    key_field,
+                    window_ms,
+                } => {
+                    if copy_source_bytes(tape, event_idx, key_field, &mut state.scratch_a)
+                        && state.suppressors[*slot].should_suppress(
+                            &state.scratch_a,
+                            now_ms,
+                            *window_ms,
+                        )
+                    {
+                        self.metrics
+                            .events_suppressed
+                            .fetch_add(1, Ordering::Relaxed);
+                        if let Some(ev) = tape.event_mut(event_idx) {
+                            ev.dropped = true;
+                        }
+                        return;
+                    }
+                }
+                CompiledOp::RedactPii => {
+                    if let Some(fw) = pii {
+                        if let Some(ref mut pii_cache) = state.pii_cache {
+                            let _ = fw.redact_event_cached(tape, event_idx, pii_cache);
+                        } else {
+                            let _ = fw.redact_event(tape, event_idx, &mut state.scratch_a);
+                        }
+                    }
+                }
+                CompiledOp::EnrichCsv {
+                    table,
+                    match_field,
+                    prefix,
+                } => {
+                    if let Some(reg) = lookups {
+                        let _ = reg.enrich_csv(table, tape, event_idx, match_field, prefix);
+                    }
+                }
+                CompiledOp::EnrichGeoIp { ip_field, prefix } => {
+                    if let Some(reg) = lookups {
+                        let _ = reg.enrich_geoip(tape, event_idx, ip_field, prefix);
+                    }
+                }
+                CompiledOp::EnrichIoc { table, field } => {
+                    if let Some(reg) = lookups {
+                        let _ = reg.enrich_ioc(table, tape, event_idx, field);
+                    }
+                }
+                CompiledOp::AggregateMetric {
+                    slot,
+                    value_field,
+                    group_by,
+                } => {
+                    let val = if value_field.is_empty() {
+                        1.0
+                    } else {
+                        resolve_event_value(tape, event_idx, value_field)
+                            .and_then(resolved_as_f64)
+                            .unwrap_or(1.0)
+                    };
+                    state.metric_aggs[*slot].record(
+                        tape,
+                        event_idx,
+                        group_by,
+                        val,
+                        &mut state.scratch_b,
+                    );
+                    self.metrics
+                        .metric_points_recorded
+                        .fetch_add(1, Ordering::Relaxed);
+                }
+                CompiledOp::NormalizeSchema(schema) => {
+                    apply_schema_preset(tape, event_idx, *schema);
+                }
+            }
+        }
+    }
+}
+
+/// Reusable per-shard VM state eliminating all steady-state heap allocations.
+pub struct PipelineVmState {
+    pii_cache: Option<PiiCache>,
+    regex_caches: Vec<MetaCache>,
+    regex_captures: Vec<Captures>,
+    scratch_a: Vec<u8>,
+    scratch_b: Vec<u8>,
+    suppressors: Vec<SuppressTable>,
+    metric_aggs: Vec<LogMetricAggregator>,
+}
+
+impl fmt::Debug for PipelineVmState {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("PipelineVmState")
+            .field("has_pii_cache", &self.pii_cache.is_some())
+            .field("regex_caches", &self.regex_caches.len())
+            .field("suppressors", &self.suppressors.len())
+            .field("metric_aggs", &self.metric_aggs.len())
+            .finish_non_exhaustive()
+    }
+}
+
+impl PipelineVmState {
+    /// Allocate shard-local reusable caches & bounded aggregators for `engine`.
+    pub fn new(engine: &PipelineEngine, pii: Option<&PiiFirewall>) -> Self {
+        let regex_caches = engine.regexes.iter().map(MetaRegex::create_cache).collect();
+        let regex_captures = engine
+            .capture_regex_indices
+            .iter()
+            .map(|&idx| engine.regexes[idx].create_captures())
+            .collect();
+        let suppressors = engine
+            .suppress_caps
+            .iter()
+            .map(|&cap| SuppressTable::new(cap))
+            .collect();
+        let metric_aggs = engine
+            .metric_specs
+            .iter()
+            .map(|spec| LogMetricAggregator::new(spec.clone(), 0))
+            .collect();
+        Self {
+            pii_cache: pii.map(PiiFirewall::new_cache),
+            regex_caches,
+            regex_captures,
+            scratch_a: Vec::with_capacity(4096),
+            scratch_b: Vec::with_capacity(1024),
+            suppressors,
+            metric_aggs,
+        }
+    }
+
+    /// Flush all accumulated log-derived metrics across this shard into an OTLP
+    /// `ExportMetricsServiceRequest` protobuf wire payload (returns `None` when empty).
+    pub fn flush_metrics_otlp(&mut self, now_unix_ns: u64) -> Option<Vec<u8>> {
+        let mut metric_entries = Vec::new();
+        for agg in &mut self.metric_aggs {
+            agg.encode_metric_into(now_unix_ns, &mut metric_entries);
+        }
+        if metric_entries.is_empty() {
+            return None;
+        }
+        let mut scope = Vec::new();
+        append_len_field(1, b"hallow.pipeline", &mut scope);
+        append_len_field(2, crate::VERSION.as_bytes(), &mut scope);
+
+        let mut scope_metrics = Vec::with_capacity(metric_entries.len() + 48);
+        append_len_field(1, &scope, &mut scope_metrics);
+        scope_metrics.extend_from_slice(&metric_entries);
+
+        let mut resource = Vec::new();
+        append_otlp_kv_str(1, b"service.name", b"hallow", &mut resource);
+
+        let mut rm = Vec::with_capacity(scope_metrics.len() + 64);
+        append_len_field(1, &resource, &mut rm);
+        append_len_field(2, &scope_metrics, &mut rm);
+
+        let mut req = Vec::with_capacity(rm.len() + 16);
+        append_len_field(1, &rm, &mut req);
+        Some(req)
+    }
+}
+
+// ============================================================================
+// 5. Bounded Suppression Window & Metrics-from-Logs Aggregator
+// ============================================================================
+
+struct SuppressTable {
+    cap: usize,
+    entries: HashMap<u64, u64>,
+}
+
+impl SuppressTable {
+    fn new(cap: usize) -> Self {
+        Self {
+            cap: cap.max(1),
+            entries: HashMap::with_capacity(cap.min(4096)),
+        }
+    }
+
+    fn should_suppress(&mut self, key: &[u8], now_ms: u64, window_ms: u64) -> bool {
+        let hash = fnv1a_64(key);
+        if let Some(&last_ms) = self.entries.get(&hash)
+            && now_ms.saturating_sub(last_ms) < window_ms
+        {
+            return true;
+        }
+        if self.entries.len() >= self.cap && !self.entries.contains_key(&hash) {
+            self.entries
+                .retain(|_, ts| now_ms.saturating_sub(*ts) < window_ms);
+            if self.entries.len() >= self.cap {
+                self.entries.clear();
+            }
+        }
+        self.entries.insert(hash, now_ms);
+        false
+    }
+}
+
+#[derive(Debug, Clone)]
+struct LogMetricPoint {
+    labels: Vec<(String, String)>,
+    count: u64,
+    sum: f64,
+    min: f64,
+    max: f64,
+    buckets: [u64; 14],
+}
+
+impl LogMetricPoint {
+    fn new(labels: Vec<(String, String)>) -> Self {
+        Self {
+            labels,
+            count: 0,
+            sum: 0.0,
+            min: f64::INFINITY,
+            max: f64::NEG_INFINITY,
+            buckets: [0; 14],
+        }
+    }
+
+    fn observe(&mut self, val: f64) {
+        self.count += 1;
+        self.sum += val;
+        if val < self.min {
+            self.min = val;
+        }
+        if val > self.max {
+            self.max = val;
+        }
+        let mut idx = DURATION_BOUNDS_MS.len();
+        for (i, &bound) in DURATION_BOUNDS_MS.iter().enumerate() {
+            if val <= bound {
+                idx = i;
+                break;
+            }
+        }
+        self.buckets[idx] += 1;
+    }
+}
+
+struct LogMetricAggregator {
+    spec: MetricSpec,
+    window_start_ns: u64,
+    series: HashMap<u64, LogMetricPoint>,
+    overflow: Option<LogMetricPoint>,
+}
+
+impl LogMetricAggregator {
+    fn new(spec: MetricSpec, window_start_ns: u64) -> Self {
+        Self {
+            spec,
+            window_start_ns,
+            series: HashMap::new(),
+            overflow: None,
+        }
+    }
+
+    fn record(
+        &mut self,
+        tape: &EventTape,
+        event_idx: usize,
+        group_by: &[Vec<u8>],
+        value: f64,
+        key_scratch: &mut Vec<u8>,
+    ) {
+        key_scratch.clear();
+        for field in group_by {
+            if let Some(ResolvedVal::Str(v)) = resolve_event_value(tape, event_idx, field) {
+                key_scratch.extend_from_slice(v);
+            }
+            key_scratch.push(0x1F);
+        }
+        let fp = fnv1a_64(key_scratch);
+        if let Some(pt) = self.series.get_mut(&fp) {
+            pt.observe(value);
+            return;
+        }
+        if self.series.len() < self.spec.max_series {
+            let mut labels = Vec::with_capacity(self.spec.group_by.len());
+            for (name, field) in self.spec.group_by.iter().zip(group_by.iter()) {
+                let val_str = match resolve_event_value(tape, event_idx, field) {
+                    Some(ResolvedVal::Str(s)) => String::from_utf8_lossy(s).into_owned(),
+                    Some(ResolvedVal::Int(i)) => i.to_string(),
+                    Some(ResolvedVal::Float(f)) => f.to_string(),
+                    Some(ResolvedVal::Bool(b)) => b.to_string(),
+                    _ => String::new(),
+                };
+                labels.push((name.clone(), val_str));
+            }
+            let mut pt = LogMetricPoint::new(labels);
+            pt.observe(value);
+            self.series.insert(fp, pt);
+        } else {
+            let ov = self.overflow.get_or_insert_with(|| {
+                LogMetricPoint::new(vec![("__overflow__".to_owned(), "true".to_owned())])
+            });
+            ov.observe(value);
+        }
+    }
+
+    fn encode_metric_into(&mut self, now_unix_ns: u64, scope_metrics_out: &mut Vec<u8>) {
+        if self.series.is_empty() && self.overflow.is_none() {
+            self.window_start_ns = now_unix_ns;
+            return;
+        }
+        let start_ns = self.window_start_ns;
+        self.window_start_ns = now_unix_ns;
+
+        let mut dps = Vec::new();
+        for (_, pt) in self.series.drain() {
+            encode_log_metric_dp(self.spec.kind, &pt, start_ns, now_unix_ns, &mut dps);
+        }
+        if let Some(ov) = self.overflow.take() {
+            encode_log_metric_dp(self.spec.kind, &ov, start_ns, now_unix_ns, &mut dps);
+        }
+
+        let mut metric = Vec::with_capacity(dps.len() + 64);
+        append_len_field(1, self.spec.name.as_bytes(), &mut metric);
+        match self.spec.kind {
+            LogMetricKind::Counter | LogMetricKind::Sum => {
+                let mut sum_msg = Vec::with_capacity(dps.len() + 8);
+                sum_msg.extend_from_slice(&dps);
+                encode_varint((2u64 << 3) | u64::from(WIRE_VARINT), &mut sum_msg);
+                encode_varint(AGGREGATION_TEMPORALITY_DELTA, &mut sum_msg);
+                encode_varint((3u64 << 3) | u64::from(WIRE_VARINT), &mut sum_msg);
+                encode_varint(1, &mut sum_msg);
+                append_len_field(7, &sum_msg, &mut metric);
+            }
+            LogMetricKind::Histogram => {
+                let mut hist_msg = Vec::with_capacity(dps.len() + 4);
+                hist_msg.extend_from_slice(&dps);
+                encode_varint((2u64 << 3) | u64::from(WIRE_VARINT), &mut hist_msg);
+                encode_varint(AGGREGATION_TEMPORALITY_DELTA, &mut hist_msg);
+                append_len_field(9, &hist_msg, &mut metric);
+            }
+        }
+        append_len_field(2, &metric, scope_metrics_out);
+    }
+}
+
+fn encode_log_metric_dp(
+    kind: LogMetricKind,
+    pt: &LogMetricPoint,
+    start_ns: u64,
+    end_ns: u64,
+    out: &mut Vec<u8>,
+) {
+    let mut dp = Vec::with_capacity(128);
+    let attr_field = if kind == LogMetricKind::Histogram {
+        9
+    } else {
+        7
+    };
+    for (k, v) in &pt.labels {
+        append_otlp_kv_str(attr_field, k.as_bytes(), v.as_bytes(), &mut dp);
+    }
+    encode_varint((2u64 << 3) | u64::from(WIRE_I64), &mut dp);
+    dp.extend_from_slice(&start_ns.to_le_bytes());
+    encode_varint((3u64 << 3) | u64::from(WIRE_I64), &mut dp);
+    dp.extend_from_slice(&end_ns.to_le_bytes());
+
+    match kind {
+        LogMetricKind::Counter => {
+            // as_int (field 6, sfixed64)
+            encode_varint((6u64 << 3) | u64::from(WIRE_I64), &mut dp);
+            dp.extend_from_slice(&pt.count.to_le_bytes());
+        }
+        LogMetricKind::Sum => {
+            // as_double (field 4, double)
+            encode_varint((4u64 << 3) | u64::from(WIRE_I64), &mut dp);
+            dp.extend_from_slice(&pt.sum.to_le_bytes());
+        }
+        LogMetricKind::Histogram => {
+            encode_varint((4u64 << 3) | u64::from(WIRE_I64), &mut dp);
+            dp.extend_from_slice(&pt.count.to_le_bytes());
+            encode_varint((5u64 << 3) | u64::from(WIRE_I64), &mut dp);
+            dp.extend_from_slice(&pt.sum.to_le_bytes());
+            let mut bcounts = Vec::with_capacity(14 * 8);
+            for &c in &pt.buckets {
+                bcounts.extend_from_slice(&c.to_le_bytes());
+            }
+            append_len_field(6, &bcounts, &mut dp);
+            let mut bounds = Vec::with_capacity(DURATION_BOUNDS_MS.len() * 8);
+            for &b in &DURATION_BOUNDS_MS {
+                bounds.extend_from_slice(&b.to_le_bytes());
+            }
+            append_len_field(7, &bounds, &mut dp);
+            encode_varint((11u64 << 3) | u64::from(WIRE_I64), &mut dp);
+            dp.extend_from_slice(&pt.min.to_le_bytes());
+            encode_varint((12u64 << 3) | u64::from(WIRE_I64), &mut dp);
+            dp.extend_from_slice(&pt.max.to_le_bytes());
+        }
+    }
+    append_len_field(1, &dp, out);
+}
+
+fn append_otlp_kv_str(field_num: u32, key: &[u8], val: &[u8], out: &mut Vec<u8>) {
+    let mut any_val = Vec::with_capacity(val.len() + 4);
+    append_len_field(1, val, &mut any_val);
+    let mut kv = Vec::with_capacity(key.len() + any_val.len() + 8);
+    append_len_field(1, key, &mut kv);
+    append_len_field(2, &any_val, &mut kv);
+    append_len_field(field_num, &kv, out);
+}
+
+// ============================================================================
+// 6. Enterprise Schema Normalization Presets (OCSF / ECS / Splunk CIM)
+// ============================================================================
+
+const OCSF_RENAMES: &[(&[u8], &[u8])] = &[
+    (b"src_ip", b"src_endpoint.ip"),
+    (b"client_ip", b"src_endpoint.ip"),
+    (b"src", b"src_endpoint.ip"),
+    (b"dst_ip", b"dst_endpoint.ip"),
+    (b"dest_ip", b"dst_endpoint.ip"),
+    (b"dst", b"dst_endpoint.ip"),
+    (b"src_port", b"src_endpoint.port"),
+    (b"spt", b"src_endpoint.port"),
+    (b"dst_port", b"dst_endpoint.port"),
+    (b"dpt", b"dst_endpoint.port"),
+    (b"user", b"actor.user.name"),
+    (b"suser", b"actor.user.name"),
+    (b"username", b"actor.user.name"),
+    (b"http.method", b"http_request.http_method"),
+    (b"method", b"http_request.http_method"),
+    (b"http.status", b"http_response.code"),
+    (b"status", b"http_response.code"),
+    (b"geo.country_iso", b"src_endpoint.location.country"),
+    (b"geo.city", b"src_endpoint.location.city"),
+    (b"threat.severity", b"finding_info.severity"),
+];
+
+const ECS_RENAMES: &[(&[u8], &[u8])] = &[
+    (b"src_ip", b"source.ip"),
+    (b"client_ip", b"source.ip"),
+    (b"src", b"source.ip"),
+    (b"dst_ip", b"destination.ip"),
+    (b"dest_ip", b"destination.ip"),
+    (b"dst", b"destination.ip"),
+    (b"src_port", b"source.port"),
+    (b"spt", b"source.port"),
+    (b"dst_port", b"destination.port"),
+    (b"dpt", b"destination.port"),
+    (b"user", b"user.name"),
+    (b"suser", b"user.name"),
+    (b"username", b"user.name"),
+    (b"http.method", b"http.request.method"),
+    (b"method", b"http.request.method"),
+    (b"http.status", b"http.response.status_code"),
+    (b"status", b"http.response.status_code"),
+    (b"geo.country_iso", b"source.geo.country_iso_code"),
+    (b"geo.city", b"source.geo.city_name"),
+    (b"threat.category", b"threat.indicator.type"),
+];
+
+const CIM_RENAMES: &[(&[u8], &[u8])] = &[
+    (b"src_ip", b"src"),
+    (b"client_ip", b"src"),
+    (b"source.ip", b"src"),
+    (b"dst", b"dest"),
+    (b"dst_ip", b"dest"),
+    (b"dest_ip", b"dest"),
+    (b"destination.ip", b"dest"),
+    (b"spt", b"src_port"),
+    (b"dpt", b"dest_port"),
+    (b"username", b"user"),
+    (b"suser", b"user"),
+    (b"user.name", b"user"),
+    (b"http.method", b"http_method"),
+    (b"method", b"http_method"),
+    (b"http.status", b"status"),
+    (b"geo.country_iso", b"src_country"),
+    (b"threat.severity", b"severity"),
+];
+
+fn apply_schema_preset(tape: &mut EventTape, event_idx: usize, schema: NormalizationSchema) {
+    let mappings = match schema {
+        NormalizationSchema::Ocsf => OCSF_RENAMES,
+        NormalizationSchema::Ecs => ECS_RENAMES,
+        NormalizationSchema::Cim => CIM_RENAMES,
+    };
+    for &(from, to) in mappings {
+        let _ = tape.rename_field(event_idx, from, to);
+    }
+    match schema {
+        NormalizationSchema::Ocsf => {
+            let _ = tape.set_str(event_idx, b"metadata.version", b"1.1.0");
+            let _ = tape.set_str(event_idx, b"metadata.product.name", b"hallow");
+        }
+        NormalizationSchema::Ecs => {
+            let _ = tape.set_str(event_idx, b"ecs.version", b"8.11.0");
+        }
+        NormalizationSchema::Cim => {
+            let _ = tape.set_str(event_idx, b"cim.version", b"5.3");
+        }
+    }
+}
+
+// ============================================================================
+// 7. Internal Zero-Alloc Helpers
+// ============================================================================
+
+#[inline]
+fn is_body_alias(field: &[u8]) -> bool {
+    field.is_empty() || field == b"body" || field == b"_raw"
+}
+
+fn copy_source_bytes(tape: &EventTape, event_idx: usize, source: &[u8], dst: &mut Vec<u8>) -> bool {
+    dst.clear();
+    let slice = if is_body_alias(source) {
+        tape.event(event_idx).map(|e| tape.slice(e.body))
+    } else if source == b"service" || source == b"_service" {
+        tape.event(event_idx).map(|e| tape.slice(e.service))
+    } else {
+        tape.get_str(event_idx, source)
+    };
+    match slice {
+        Some(b) if !b.is_empty() => {
+            dst.extend_from_slice(b);
+            true
+        }
+        _ => false,
+    }
+}
+
+fn set_event_or_field_str(tape: &mut EventTape, event_idx: usize, field: &[u8], val: &[u8]) {
+    if is_body_alias(field) {
+        tape.set_body(event_idx, val);
+    } else if field == b"service" || field == b"_service" {
+        tape.set_service(event_idx, val);
+    } else {
+        let _ = tape.set_str(event_idx, field, val);
+    }
+}
+
+fn rekey_fields(
+    tape: &mut EventTape,
+    event_idx: usize,
+    prefix: &[u8],
+    from_sep: &[u8],
+    to_sep: &[u8],
+    scratch: &mut Vec<u8>,
+) {
+    if from_sep.is_empty() || to_sep.is_empty() || from_sep == to_sep {
+        return;
+    }
+    let Some(ev) = tape.event(event_idx).copied() else {
+        return;
+    };
+    let count = ev.field_len as usize;
+    let mut old_key = [0u8; MAX_KEY_BYTES];
+    for offset in 0..count {
+        let Some(field) = tape.raw_fields(event_idx).get(offset).copied() else {
+            continue;
+        };
+        if !field.active {
+            continue;
+        }
+        let kslice = tape.slice(field.key);
+        if !prefix.is_empty() && !kslice.starts_with(prefix) {
+            continue;
+        }
+        if !contains_subslice(kslice, from_sep) {
+            continue;
+        }
+        let klen = kslice.len().min(MAX_KEY_BYTES);
+        old_key[..klen].copy_from_slice(&kslice[..klen]);
+
+        scratch.clear();
+        let mut i = 0;
+        while i < klen {
+            if old_key[i..klen].starts_with(from_sep) {
+                scratch.extend_from_slice(to_sep);
+                i += from_sep.len();
+            } else {
+                scratch.push(old_key[i]);
+                i += 1;
+            }
+        }
+        if scratch.len() <= MAX_KEY_BYTES {
+            let _ = tape.rename_field(event_idx, &old_key[..klen], scratch);
+        }
+    }
+}
+
+fn utf8_floor_boundary(s: &[u8], max_bytes: usize) -> usize {
+    let mut cut = max_bytes.min(s.len());
+    while cut > 0 && (s[cut] & 0xC0) == 0x80 {
+        cut -= 1;
+    }
+    cut
+}
+
+fn contains_subslice(haystack: &[u8], needle: &[u8]) -> bool {
+    if needle.is_empty() {
+        return true;
+    }
+    if needle.len() > haystack.len() {
+        return false;
+    }
+    haystack.windows(needle.len()).any(|w| w == needle)
+}
+
+#[inline]
+fn fnv1a_64(bytes: &[u8]) -> u64 {
+    let mut h: u64 = 0xCBF2_9CE4_8422_2325;
+    for &b in bytes {
+        h ^= u64::from(b);
+        h = h.wrapping_mul(0x0000_0100_0000_01B3);
+    }
+    h
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::lookup::{CsvLookupConfig, IocLookupConfig, LookupsConfig};
+    use crate::pii::{PiiAction, PiiConfig};
+    use crate::tape::EventKind;
+    use std::fs;
+
+    #[test]
+    #[allow(clippy::too_many_lines)]
+    fn full_cribl_parity_pipeline_json_pii_csv_ioc_ocsf_metrics_and_serialize() {
+        let dir = std::env::temp_dir().join(format!("hallow-pipe-test-{}", std::process::id()));
+        let _ = fs::create_dir_all(&dir);
+        let csv_p = dir.join("hosts.csv");
+        let ioc_p = dir.join("ioc.csv");
+        fs::write(&csv_p, b"host,team\nweb-01,payments\n").unwrap();
+        fs::write(&ioc_p, b"198.51.100.0/24,critical,c2\n").unwrap();
+
+        let lookups = LookupRegistry::load(&LookupsConfig {
+            geoip_city_mmdb: String::new(),
+            geoip_asn_mmdb: String::new(),
+            csv: vec![CsvLookupConfig {
+                name: "hosts".to_owned(),
+                path: csv_p.display().to_string(),
+                key_column: "host".to_owned(),
+                delimiter: ',',
+            }],
+            ioc: vec![IocLookupConfig {
+                name: "threat".to_owned(),
+                path: ioc_p.display().to_string(),
+            }],
+        })
+        .unwrap();
+
+        let pii_cfg = PiiConfig {
+            enabled: true,
+            default_action: PiiAction::Mask,
+            mask_keep_last: 4,
+            ..PiiConfig::default()
+        };
+        let pii = PiiFirewall::compile(&pii_cfg).unwrap();
+
+        let cfg: PipelinesConfig = toml::from_str(
+            r#"
+            enabled = true
+
+            [[routes]]
+            name = "security-json"
+            filter = 'service == "edge-gw" && (severity >= 9 || body contains "login") && !(body ~= "^DEBUG")'
+            pipeline = "sec-norm"
+            output = "siem-ocsf"
+            final_route = true
+
+            [[pipelines]]
+            name = "sec-norm"
+            steps = [
+              { type = "parse_json" },
+              { type = "auto_timestamp", field = "ts" },
+              { type = "redact_pii" },
+              { type = "enrich_csv", table = "hosts", match_field = "host", prefix = "asset." },
+              { type = "enrich_ioc", table = "threat", field = "src_ip" },
+              { type = "set", field = "env", value = "prod" },
+              { type = "set", field = "copied_host", value = "${host}" },
+              { type = "copy_field", from = "status", to = "raw_status" },
+              { type = "rename", from = "asset.team", to = "owner_team" },
+              { type = "drop_fields", fields = ["debug_blob"] },
+              { type = "truncate", field = "note", max_bytes = 5 },
+              { type = "aggregate_metric", metric_name = "hallow_edge_latency_ms", kind = "histogram", value_field = "latency_ms", group_by = ["host"] },
+              { type = "aggregate_metric", metric_name = "hallow_edge_events_total", kind = "counter", group_by = ["owner_team"] },
+              { type = "aggregate_metric", metric_name = "hallow_edge_bytes_total", kind = "sum", value_field = "bytes", group_by = ["host"] },
+              { type = "normalize_schema", schema = "ocsf" },
+              { type = "serialize_json", target_field = "serialized" }
+            ]
+            "#,
+        )
+        .unwrap();
+
+        let engine = PipelineEngine::compile(&cfg).unwrap();
+        assert!(engine.is_enabled());
+        let mut state = PipelineVmState::new(&engine, Some(&pii));
+
+        let mut tape = EventTape::default();
+        let body = br#"{"ts":"2026-05-01T12:00:00Z","host":"web-01","src_ip":"198.51.100.7","user":"alice@corp.com","status":200,"latency_ms":42.5,"bytes":512,"debug_blob":"dropme","note":"hello world"}"#;
+        let ev = tape.push_event(EventKind::Log, 0, 9, b"edge-gw", body);
+
+        let out =
+            engine.execute_event(&mut tape, ev, &mut state, Some(&pii), Some(&lookups), 1_000);
+        assert!(!out.dropped);
+        assert!(out.matched_any_route);
+        assert_eq!(
+            engine.output_name(out.output_idx.unwrap()),
+            Some("siem-ocsf")
+        );
+
+        assert!(tape.event(ev).unwrap().timestamp_ns > 0);
+        assert_eq!(
+            tape.get_str(ev, b"owner_team"),
+            Some(b"payments".as_slice())
+        );
+        assert_eq!(tape.get_str(ev, b"env"), Some(b"prod".as_slice()));
+        assert_eq!(tape.get_str(ev, b"copied_host"), Some(b"web-01".as_slice()));
+        assert_eq!(
+            tape.get_field(ev, b"raw_status"),
+            Some(FieldValue::Int(200))
+        );
+        assert_eq!(tape.get_field(ev, b"debug_blob"), None);
+        assert_eq!(tape.get_str(ev, b"note"), Some(b"hello".as_slice()));
+        // OCSF normalized + PII redacted email
+        assert_eq!(
+            tape.get_str(ev, b"src_endpoint.ip"),
+            Some(b"198.51.100.7".as_slice())
+        );
+        assert_eq!(
+            tape.get_field(ev, b"http_response.code"),
+            Some(FieldValue::Int(200))
+        );
+        assert_eq!(
+            tape.get_str(ev, b"finding_info.severity"),
+            Some(b"critical".as_slice())
+        );
+        assert_eq!(
+            tape.get_str(ev, b"metadata.product.name"),
+            Some(b"hallow".as_slice())
+        );
+        let redacted_user =
+            std::str::from_utf8(tape.get_str(ev, b"actor.user.name").unwrap()).unwrap();
+        assert!(!redacted_user.contains("alice"));
+        assert!(tape.get_str(ev, b"serialized").unwrap().starts_with(b"{"));
+
+        // Flush log-derived metrics OTLP wire payload (histogram + counter + sum)
+        let otlp_metrics = state.flush_metrics_otlp(1_700_000_000_000_000_000).unwrap();
+        assert!(!otlp_metrics.is_empty());
+        assert!(
+            otlp_metrics
+                .windows(b"hallow_edge_latency_ms".len())
+                .any(|w| w == b"hallow_edge_latency_ms")
+        );
+        assert!(
+            otlp_metrics
+                .windows(b"hallow_edge_events_total".len())
+                .any(|w| w == b"hallow_edge_events_total")
+        );
+        assert!(
+            otlp_metrics
+                .windows(b"hallow_edge_bytes_total".len())
+                .any(|w| w == b"hallow_edge_bytes_total")
+        );
+        assert!(
+            state
+                .flush_metrics_otlp(1_700_000_001_000_000_000)
+                .is_none()
+        );
+
+        let mut prom = String::new();
+        engine.metrics().render_prometheus(&mut prom);
+        assert!(prom.contains("hallow_pipeline_events_in_total 1"));
+        assert!(prom.contains("hallow_pipeline_metric_points_total 3"));
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    #[allow(clippy::too_many_lines)]
+    fn parsers_regex_extract_flatten_unflatten_ecs_cim_and_kv_serialize() {
+        let cfg: PipelinesConfig = toml::from_str(
+            r#"
+            enabled = true
+
+            [[routes]]
+            name = "syslog-ecs"
+            filter = 'service == "syslog" && exists(body)'
+            pipeline = "p-syslog"
+            final_route = true
+
+            [[routes]]
+            name = "cef-cim"
+            filter = 'body starts_with "CEF:"'
+            pipeline = "p-cef"
+            final_route = true
+
+            [[routes]]
+            name = "leef"
+            filter = 'body starts_with "LEEF:"'
+            pipeline = "p-leef"
+
+            [[routes]]
+            name = "xml"
+            filter = 'body starts_with "<"'
+            pipeline = "p-xml"
+
+            [[routes]]
+            name = "csv-kv"
+            filter = 'service == "csv-svc"'
+            pipeline = "p-csv"
+
+            [[pipelines]]
+            name = "p-syslog"
+            steps = [
+              { type = "parse_syslog" },
+              { type = "regex_extract", source = "body", pattern = "user=([a-z]+) ip=([0-9.]+)", fields = ["user", "src_ip"] },
+              { type = "normalize_schema", schema = "ecs" },
+              { type = "flatten", prefix = "source.", delimiter = "_" },
+              { type = "unflatten", prefix = "source_", delimiter = "_" },
+              { type = "keep_fields", fields = ["source.ip", "user.name", "ecs.version"] },
+              { type = "serialize_kv" }
+            ]
+
+            [[pipelines]]
+            name = "p-cef"
+            steps = [
+              { type = "parse_cef" },
+              { type = "normalize_schema", schema = "cim" }
+            ]
+
+            [[pipelines]]
+            name = "p-leef"
+            steps = [ { type = "parse_leef" } ]
+
+            [[pipelines]]
+            name = "p-xml"
+            steps = [ { type = "parse_xml" } ]
+
+            [[pipelines]]
+            name = "p-csv"
+            steps = [
+              { type = "parse_csv", headers = ["host", "extra"], delimiter = "," },
+              { type = "parse_kv", source = "extra" }
+            ]
+            "#,
+        )
+        .unwrap();
+
+        let engine = PipelineEngine::compile(&cfg).unwrap();
+        let mut state = PipelineVmState::new(&engine, None);
+        let mut tape = EventTape::default();
+
+        // 1. Syslog + regex extract + ECS + flatten/unflatten + keep_fields + serialize_kv
+        let e1 = tape.push_event(
+            EventKind::Log,
+            0,
+            9,
+            b"syslog",
+            b"<134>1 2026-05-01T00:00:00Z fw1 sshd 99 - - user=root ip=10.1.2.3",
+        );
+        engine.execute_event(&mut tape, e1, &mut state, None, None, 100);
+        assert_eq!(tape.get_str(e1, b"source.ip"), Some(b"10.1.2.3".as_slice()));
+        assert_eq!(tape.get_str(e1, b"user.name"), Some(b"root".as_slice()));
+        assert_eq!(tape.get_str(e1, b"ecs.version"), Some(b"8.11.0".as_slice()));
+        assert!(contains_subslice(
+            tape.slice(tape.event(e1).unwrap().body),
+            b"source.ip=10.1.2.3"
+        ));
+
+        // 2. CEF + CIM
+        let e2 = tape.push_event(
+            EventKind::Log,
+            0,
+            9,
+            b"fw",
+            b"CEF:0|PAN|Firewall|10.1|100|Block|8|src=10.0.0.1 dst=10.0.0.2 spt=1234 dpt=443 suser=bob",
+        );
+        engine.execute_event(&mut tape, e2, &mut state, None, None, 100);
+        assert_eq!(tape.get_str(e2, b"src"), Some(b"10.0.0.1".as_slice()));
+        assert_eq!(tape.get_str(e2, b"dest"), Some(b"10.0.0.2".as_slice()));
+        assert_eq!(tape.get_str(e2, b"user"), Some(b"bob".as_slice()));
+        assert_eq!(tape.get_str(e2, b"cim.version"), Some(b"5.3".as_slice()));
+
+        // 3. LEEF
+        let e3 = tape.push_event(
+            EventKind::Log,
+            0,
+            9,
+            b"qradar",
+            b"LEEF:1.0|IBM|Guardium|11.0|SQL|usrName=admin\tsrc=1.2.3.4",
+        );
+        engine.execute_event(&mut tape, e3, &mut state, None, None, 100);
+        assert_eq!(tape.get_str(e3, b"usrName"), Some(b"admin".as_slice()));
+
+        // 4. XML
+        let e4 = tape.push_event(
+            EventKind::Log,
+            0,
+            9,
+            b"win",
+            b"<Event><ID>4625</ID></Event>",
+        );
+        engine.execute_event(&mut tape, e4, &mut state, None, None, 100);
+        assert_eq!(tape.get_str(e4, b"Event.ID"), Some(b"4625".as_slice()));
+
+        // 5. CSV + nested KV parse
+        let e5 = tape.push_event(
+            EventKind::Log,
+            0,
+            9,
+            b"csv-svc",
+            b"web01,region=us-east tier=1",
+        );
+        engine.execute_event(&mut tape, e5, &mut state, None, None, 100);
+        assert_eq!(tape.get_str(e5, b"host"), Some(b"web01".as_slice()));
+        assert_eq!(tape.get_str(e5, b"region"), Some(b"us-east".as_slice()));
+    }
+
+    #[test]
+    fn filtering_drop_sampling_suppression_overflow_and_compiler_validation() {
+        let cfg: PipelinesConfig = toml::from_str(
+            r#"
+            enabled = true
+
+            [[routes]]
+            name = "drop-noise"
+            filter = 'service == "noise" || severity < 5'
+            pipeline = "dropper"
+
+            [[routes]]
+            name = "gate-and-suppress"
+            filter = 'service != "noise" && severity <= 20 && severity > 0'
+            pipeline = "guard"
+            final_route = false
+
+            [[routes]]
+            name = "sampler"
+            filter = 'true'
+            pipeline = "sample-pipe"
+
+            [[pipelines]]
+            name = "dropper"
+            steps = [ { type = "drop_event" } ]
+
+            [[pipelines]]
+            name = "guard"
+            steps = [
+              { type = "filter", expr = 'body != "skip_me"', drop_on_false = true },
+              { type = "suppress", key_field = "body", window_ms = 5000, max_keys = 2 },
+              { type = "truncate", field = "body", max_bytes = 6 },
+              { type = "aggregate_metric", metric_name = "capped", kind = "counter", group_by = ["service"], max_series = 1 }
+            ]
+
+            [[pipelines]]
+            name = "sample-pipe"
+            steps = [ { type = "sample", rate = 1000, key_field = "service" } ]
+            "#,
+        )
+        .unwrap();
+
+        let engine = PipelineEngine::compile(&cfg).unwrap();
+        let mut state = PipelineVmState::new(&engine, None);
+        let mut tape = EventTape::default();
+
+        // Explicit DropEvent
+        let d1 = tape.push_event(EventKind::Log, 0, 9, b"noise", b"bye");
+        assert!(
+            engine
+                .execute_event(&mut tape, d1, &mut state, None, None, 100)
+                .dropped
+        );
+
+        // Filter drop_on_false
+        let d2 = tape.push_event(EventKind::Log, 0, 9, b"api", b"skip_me");
+        assert!(
+            engine
+                .execute_event(&mut tape, d2, &mut state, None, None, 100)
+                .dropped
+        );
+
+        // Suppression: first passes guard, second within 5s is suppressed, after 5s passes again!
+        let s1 = tape.push_event(EventKind::Log, 0, 9, b"api", b"dup-alert-body");
+        let _ = engine.execute_event(&mut tape, s1, &mut state, None, None, 1_000);
+        assert_eq!(tape.slice(tape.event(s1).unwrap().body), b"dup-al");
+
+        let s2 = tape.push_event(EventKind::Log, 0, 9, b"api", b"dup-alert-body");
+        assert!(
+            engine
+                .execute_event(&mut tape, s2, &mut state, None, None, 2_000)
+                .dropped
+        );
+        assert_eq!(
+            engine.metrics().events_suppressed.load(Ordering::Relaxed),
+            1
+        );
+
+        // Eviction / overflow on suppress (max_keys=2) & metric max_series=1
+        for (i, svc) in [(b"s1".as_slice()), b"s2", b"s3"].into_iter().enumerate() {
+            let e = tape.push_event(EventKind::Log, 0, 9, svc, format!("uniq-{i}").as_bytes());
+            let _ = engine.execute_event(&mut tape, e, &mut state, None, None, 10_000 + i as u64);
+        }
+        let otlp = state.flush_metrics_otlp(999).unwrap();
+        assert!(contains_subslice(&otlp, b"__overflow__"));
+
+        // Disabled engine is 0-cost no-op
+        let off = PipelineEngine::compile(&PipelinesConfig::default()).unwrap();
+        assert!(!off.is_enabled());
+        let mut off_st = PipelineVmState::new(&off, None);
+        assert!(
+            !off.execute_event(&mut tape, s1, &mut off_st, None, None, 0)
+                .matched_any_route
+        );
+
+        // Compiler validation error paths + Display coverage
+        let bad_cases = [
+            "enabled = true\n[[pipelines]]\nname = ''\n",
+            "enabled = true\n[[pipelines]]\nname = 'a'\n[[pipelines]]\nname = 'a'\n",
+            "enabled = true\n[[routes]]\nname = 'r'\npipeline = 'missing'\n",
+            "enabled = true\n[[routes]]\nname = 'r'\nfilter = 'x == \"unterminated'\npipeline = 'p'\n[[pipelines]]\nname = 'p'\n",
+            "enabled = true\n[[routes]]\nname = 'r'\nfilter = 'x ~= \"[bad\"'\npipeline = 'p'\n[[pipelines]]\nname = 'p'\n",
+            "enabled = true\n[[pipelines]]\nname = 'p'\nsteps = [{ type = 'regex_extract', pattern = '(a)', fields = [] }]\n",
+            "enabled = true\n[[pipelines]]\nname = 'p'\nsteps = [{ type = 'set', field = '', value = '1' }]\n",
+            "enabled = true\n[[pipelines]]\nname = 'p'\nsteps = [{ type = 'suppress', key_field = '', window_ms = 100 }]\n",
+            "enabled = true\n[[pipelines]]\nname = 'p'\nsteps = [{ type = 'aggregate_metric', metric_name = '' }]\n",
+        ];
+        for raw in bad_cases {
+            let c: PipelinesConfig = toml::from_str(raw).unwrap();
+            let err = PipelineEngine::compile(&c).unwrap_err();
+            assert!(!err.to_string().is_empty());
+        }
+    }
+
+    #[test]
+    #[allow(clippy::too_many_lines)]
+    fn predicate_edge_cases_geoip_step_and_vm_helpers() {
+        // Test full expression grammar: floats, bools, escaped quotes, empty filter, false const,
+        // timestamp_ns, null fields, string-int comparison, non-string contains/starts_with.
+        let cfg: PipelinesConfig = toml::from_str(
+            r#"
+            enabled = true
+
+            [[routes]]
+            name = "rich-pred"
+            filter = 'ok == true && flag == false && score >= 1.5 && code == 200 && msg == "a\"b" && timestamp_ns >= 0 && !false'
+            pipeline = "p1"
+            output = ""
+
+            [[routes]]
+            name = "fallback-empty"
+            filter = ""
+            pipeline = "p2"
+
+            [[pipelines]]
+            name = "p1"
+            steps = [
+              { type = "enrich_geo_ip", ip_field = "ip" },
+              { type = "set", field = "service", value = "renamed-svc" },
+              { type = "copy_field", from = "service", to = "svc_copy" },
+              { type = "truncate", field = "body", max_bytes = 2 },
+              { type = "aggregate_metric", metric_name = "typed_groups", kind = "counter", group_by = ["ok", "score", "code", "nil"] },
+              { type = "redact_pii" },
+              { type = "sample", rate = 2 }
+            ]
+
+            [[pipelines]]
+            name = "p2"
+            steps = [
+              { type = "filter", expr = 'ok contains "x" || ok starts_with "x" || ok > "z" || missing != "x" || nil == "x"' },
+              { type = "flatten", prefix = "x", delimiter = "." }
+            ]
+            "#,
+        )
+        .unwrap();
+
+        let engine = PipelineEngine::compile(&cfg).unwrap();
+        let mut state = PipelineVmState::new(&engine, None);
+        assert!(format!("{state:?}").contains("PipelineVmState"));
+
+        let mut tape = EventTape::default();
+        // Multi-byte UTF-8 body ("é" is 2 bytes, "aé" = 3 bytes -> max_bytes=2 cuts cleanly to "a")
+        let ev = tape.push_event(EventKind::Log, 123, 9, b"svc", "aé".as_bytes());
+        tape.set_field(ev, b"ok", FieldValue::Bool(true));
+        tape.set_field(ev, b"flag", FieldValue::Bool(false));
+        tape.set_field(ev, b"score", FieldValue::Float(2.5));
+        tape.set_str(ev, b"code", b"200");
+        tape.set_str(ev, b"msg", b"a\"b");
+        tape.set_field(ev, b"nil", FieldValue::Null);
+        tape.set_str(ev, b"ip", b"198.51.100.7");
+
+        let pii = PiiFirewall::compile(&PiiConfig::default()).unwrap();
+        let reg = LookupRegistry::default();
+        let out = engine.execute_event(&mut tape, ev, &mut state, Some(&pii), Some(&reg), 100);
+        assert!(out.matched_any_route);
+        assert_eq!(engine.output_name(out.output_idx.unwrap()), Some("default"));
+        assert_eq!(tape.slice(tape.event(ev).unwrap().service), b"renamed-svc");
+        assert_eq!(
+            tape.get_str(ev, b"svc_copy"),
+            Some(b"renamed-svc".as_slice())
+        );
+        assert_eq!(tape.slice(tape.event(ev).unwrap().body), b"a");
+        assert!(state.flush_metrics_otlp(500).is_some());
+
+        // Exercise fallback route with non-string contains/starts_with/gt & missing field !=
+        let e2 = tape.push_event(EventKind::Log, 0, 9, b"other", b"raw");
+        tape.set_field(e2, b"ok", FieldValue::Bool(false));
+        tape.set_field(e2, b"nil", FieldValue::Null);
+        let out2 = engine.execute_event(&mut tape, e2, &mut state, None, None, 100);
+        assert!(out2.matched_any_route && !out2.dropped);
+
+        // Expression syntax error branches
+        let bad_exprs = [
+            "a == 1 extra",
+            "(a == 1",
+            "123 == 1",
+            "exists(123)",
+            "exists(a",
+            "a",
+            "a ~= 123",
+            "a bogus 1",
+            "a == 1.2.3",
+            "a == )",
+            "a == $",
+        ];
+        for bad in bad_exprs {
+            let mut r = Vec::new();
+            assert!(
+                ExprParser::parse(bad, &mut r).is_err(),
+                "expected err for {bad}"
+            );
+        }
+    }
+}
