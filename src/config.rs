@@ -249,6 +249,9 @@ pub struct HallowConfig {
     pub cardinality: CardinalityConfig,
     pub logs: LogsConfig,
     pub cluster: ClusterConfig,
+    pub pii: crate::pii::PiiConfig,
+    pub lookups: crate::lookup::LookupsConfig,
+    pub pipelines: crate::pipeline::PipelinesConfig,
 }
 
 /// Inbound server TLS / mutual TLS (mTLS) configuration (`[ingress.tls]`).
@@ -863,6 +866,7 @@ impl HallowConfig {
         self.validate_cardinality(&mut errors);
         self.validate_logs(&mut errors);
         self.validate_cluster(&mut errors);
+        self.validate_transforms(&mut errors);
 
         if errors.is_empty() {
             Ok(())
@@ -1321,6 +1325,36 @@ impl HallowConfig {
             );
         }
         validate_client_tls("cluster.tls", &c.tls, errors);
+    }
+
+    fn validate_transforms(&self, errors: &mut Vec<String>) {
+        if self.pii.enabled
+            && let Err(err) = crate::pii::PiiFirewall::compile(&self.pii)
+        {
+            errors.push(format!("pii: {err}"));
+        }
+        if (self.pipelines.enabled
+            || !self.pipelines.routes.is_empty()
+            || !self.pipelines.pipelines.is_empty())
+            && let Err(err) = crate::pipeline::PipelineEngine::compile(&self.pipelines)
+        {
+            errors.push(format!("pipelines: {err}"));
+        }
+        for c in &self.lookups.csv {
+            if c.name.trim().is_empty()
+                || c.path.trim().is_empty()
+                || c.key_column.trim().is_empty()
+            {
+                errors.push(
+                    "lookups.csv entries require non-empty name, path, and key_column".to_owned(),
+                );
+            }
+        }
+        for i in &self.lookups.ioc {
+            if i.name.trim().is_empty() || i.path.trim().is_empty() {
+                errors.push("lookups.ioc entries require non-empty name and path".to_owned());
+            }
+        }
     }
 }
 
@@ -1827,6 +1861,35 @@ batch_max_records = 256
         let mut invalid_shards = base;
         invalid_shards.ingress.engine_shards = 65;
         assert!(invalid_shards.validate().is_err());
+
+        // Transform validation error branches (PII, pipelines, CSV/IOC lookup entries)
+        let bad_transforms = HallowConfig::from_toml_str(
+            r#"
+[pii]
+enabled = true
+default_action = "ff1_encrypt"
+ff1_key_hex = "bad"
+
+[lookups]
+[[lookups.csv]]
+name = ""
+path = ""
+key_column = ""
+[[lookups.ioc]]
+name = ""
+path = ""
+
+[pipelines]
+enabled = true
+[[pipelines.routes]]
+name = "r"
+pipeline = "missing"
+"#,
+        );
+        let Err(ConfigError::Validation(errs)) = bad_transforms else {
+            panic!("expected Validation error");
+        };
+        assert!(errs.len() >= 4);
     }
 
     impl HumanDuration {

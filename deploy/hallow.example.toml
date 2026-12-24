@@ -124,3 +124,40 @@ self_id = "hallow-0"
 # ca_path = "/etc/hallow/certs/cluster-ca.pem"
 # cert_path = "/etc/hallow/certs/peer-client.pem"
 # key_path = "/etc/hallow/certs/peer-client-key.pem"
+
+# Optional single-pass PII & compliance firewall (100% live-reloadable)
+# [pii]
+# enabled = true
+# default_action = "mask" # "mask" | "sha256_hash" | "ff1_encrypt" | "drop_field"
+# mask_keep_last = 4
+# ff1_key_env = "HALLOW_FF1_KEY_HEX"
+
+# Optional zero-copy CSV tables, MaxMind GeoIP2 MMDBs & Threat-Intel IOC feeds (live-reloadable)
+# [lookups]
+# geoip_city_mmdb = "/etc/hallow/GeoLite2-City.mmdb"
+# [[lookups.csv]]
+# name = "assets"
+# path = "/etc/hallow/assets.csv"
+# key_column = "host"
+# [[lookups.ioc]]
+# name = "threat"
+# path = "/etc/hallow/ioc.csv"
+
+# Optional compiled zero-alloc transform pipelines & OCSF/ECS/CIM normalization (live-reloadable)
+# [pipelines]
+# enabled = true
+# [[pipelines.routes]]
+# name = "security-logs"
+# filter = 'service == "edge-gw" && severity >= 9'
+# pipeline = "sec-norm"
+# [[pipelines.pipelines]]
+# name = "sec-norm"
+# steps = [
+#   { type = "parse_json" },
+#   { type = "redact_pii" },
+#   { type = "enrich_csv", table = "assets", match_field = "host", prefix = "asset." },
+#   { type = "enrich_geo_ip", ip_field = "src_ip", prefix = "geo." },
+#   { type = "enrich_ioc", table = "threat", field = "src_ip" },
+#   { type = "normalize_schema", schema = "ocsf" },
+#   { type = "serialize_json" }
+# ]
