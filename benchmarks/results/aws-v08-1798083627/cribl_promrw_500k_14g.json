@@ -1,0 +1,10 @@
+{
+  "mode": "prom-rw",
+  "total_samples_sent": 500000,
+  "elapsed_ms": 4744,
+  "samples_per_sec": 105396.3,
+  "p99_us": 1298674,
+  "failed_requests": 0,
+  "backpressure_retries": 0,
+  "sink_received_datapoints": 500000
+}

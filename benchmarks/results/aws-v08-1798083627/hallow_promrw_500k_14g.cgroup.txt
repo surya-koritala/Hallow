@@ -1,0 +1,6 @@
+UNIT=hallow-v08-prw
+RESULT=success
+CPU_NS=1488753000
+MEM_PEAK_BYTES=200228864
+oom 0
+oom_kill 0

@@ -371,105 +371,118 @@ EOF
 echo "CONFIG_ALL_OK"
 CONFIG_ALL
 
-# Helper: start a SUT unit on SUT, run benchgen on LOADGEN, record cgroup peak RAM + CPU + OOM
+# Helper: start a SUT unit on SUT via clean heredoc, run benchgen on LOADGEN, record cgroup peak RAM + CPU + OOM
 run_case() {
-  local label="$1"
-  local mem_max="$2"
-  local unit="$3"
-  local start_cmd="$4"
+  local sut="$1"        # hallow | vector | cribl
+  local label="$2"
+  local mem_max="$3"
+  local unit="$4"
   local bench_args="$5"
   local ready_port="$6"
 
   echo ""
-  echo ">>> CASE: ${label} (MemoryMax=${mem_max})"
+  echo ">>> CASE: ${label} (sut=${sut}, MemoryMax=${mem_max})"
 
-  ssh -n $SSH_OPTS "ec2-user@${SUT_PUB}" "
-    sudo systemctl stop ${unit} >/dev/null 2>&1 || true
-    sudo systemctl reset-failed ${unit} >/dev/null 2>&1 || true
-    pkill -9 -f '/home/ec2-user/cribl/bin/' >/dev/null 2>&1 || true
-    pkill -9 -f 'hallow --config' >/dev/null 2>&1 || true
-    pkill -9 -f 'vector-bin' >/dev/null 2>&1 || true
-    sleep 1
-    sudo systemd-run --unit=${unit} --quiet \
-      -p MemoryMax=${mem_max} -p MemorySwapMax=0 -p TasksMax=4096 \
-      -p WorkingDirectory=/home/ec2-user \
-      /bin/bash -c '${start_cmd}'
-    for i in \$(seq 1 90); do
-      if ss -ltn | grep -q ':${ready_port} '; then
-        echo READY_AFTER=\${i}
-        exit 0
-      fi
-      sleep 0.5
-    done
-    echo NOT_READY_ON_PORT_${ready_port}
-    journalctl -u ${unit} --no-pager -n 30 || true
-    exit 1
-  " | tee "${OUT_DIR}/${label}.ready.log"
+  ssh $SSH_OPTS "ec2-user@${SUT_PUB}" "bash -s '$sut' '$unit' '$mem_max' '$ready_port'" <<'REMOTE_START' | tee "${OUT_DIR}/${label}.ready.log" || { echo "WARN: ${label} failed to start on port ${ready_port}"; return 0; }
+set -euo pipefail
+SUT="$1"; UNIT="$2"; MEM_MAX="$3"; PORT="$4"
+sudo systemctl stop "${UNIT}.service" >/dev/null 2>&1 || true
+sudo systemctl reset-failed "${UNIT}.service" >/dev/null 2>&1 || true
+sudo pkill -9 -x hallow >/dev/null 2>&1 || true
+sudo pkill -9 -x vector-bin >/dev/null 2>&1 || true
+sudo pkill -9 -f "/home/ec2-user/cribl/bin/" >/dev/null 2>&1 || true
+sleep 1
+
+if [ "$SUT" = "hallow" ]; then
+  sudo systemd-run --unit="${UNIT}" --quiet \
+    -p "MemoryMax=${MEM_MAX}" -p MemorySwapMax=0 -p TasksMax=4096 -p LimitNOFILE=65536 \
+    -p WorkingDirectory=/home/ec2-user \
+    /home/ec2-user/hallow-v08/target/release/hallow run -c /home/ec2-user/hallow-sources.toml
+elif [ "$SUT" = "vector" ]; then
+  sudo systemd-run --unit="${UNIT}" --quiet \
+    -p "MemoryMax=${MEM_MAX}" -p MemorySwapMax=0 -p TasksMax=4096 -p LimitNOFILE=65536 \
+    -p WorkingDirectory=/home/ec2-user \
+    /home/ec2-user/vector-pkg/vector-bin --config /home/ec2-user/vector-sources.toml
+elif [ "$SUT" = "cribl" ]; then
+  sudo systemd-run --unit="${UNIT}" --quiet \
+    -p Type=forking -p User=ec2-user -p LimitNOFILE=65536 \
+    -p "MemoryMax=${MEM_MAX}" -p MemorySwapMax=0 \
+    -p "Environment=CRIBL_HOME=/home/ec2-user/cribl" \
+    /home/ec2-user/cribl/bin/cribl start
+fi
+
+for i in $(seq 1 160); do
+  if ss -ltn | grep -q ":${PORT} "; then
+    [ "$SUT" = "cribl" ] && sleep 2
+    echo "READY_AFTER=${i}"
+    exit 0
+  fi
+  sleep 0.25
+done
+echo "NOT_READY_ON_PORT_${PORT}"
+ss -ltn || true
+journalctl -u "${UNIT}" --no-pager -n 40 || true
+exit 1
+REMOTE_START
 
   ssh -n $SSH_OPTS "ec2-user@${LG_PUB}" \
     "/home/ec2-user/hallow-benchgen ${bench_args}" \
-    | tee "${OUT_DIR}/${label}.json"
+    | tee "${OUT_DIR}/${label}.json" || echo "WARN: ${label} benchgen failed"
 
-  ssh -n $SSH_OPTS "ec2-user@${SUT_PUB}" "
-    CG=\$(systemctl show -p ControlGroup --value ${unit} 2>/dev/null || true)
-    echo UNIT=${unit}
-    echo RESULT=\$(systemctl show -p Result --value ${unit} 2>/dev/null || true)
-    echo CPU_NS=\$(systemctl show -p CPUUsageNSec --value ${unit} 2>/dev/null || true)
-    if [ -n \"\$CG\" ] && [ -d \"/sys/fs/cgroup\$CG\" ]; then
-      echo MEM_PEAK_BYTES=\$(cat \"/sys/fs/cgroup\$CG/memory.peak\" 2>/dev/null || echo 0)
-      grep -E '^(oom|oom_kill) ' \"/sys/fs/cgroup\$CG/memory.events\" 2>/dev/null || true
-    fi
-    sudo systemctl stop ${unit} >/dev/null 2>&1 || true
-    pkill -9 -f '/home/ec2-user/cribl/bin/' >/dev/null 2>&1 || true
-  " | tee "${OUT_DIR}/${label}.cgroup.txt"
+  ssh $SSH_OPTS "ec2-user@${SUT_PUB}" "bash -s '$unit'" <<'REMOTE_STOP' | tee "${OUT_DIR}/${label}.cgroup.txt"
+UNIT="$1"
+CG=$(systemctl show -p ControlGroup --value "${UNIT}" 2>/dev/null || true)
+echo "UNIT=${UNIT}"
+echo "RESULT=$(systemctl show -p Result --value "${UNIT}" 2>/dev/null || true)"
+echo "CPU_NS=$(systemctl show -p CPUUsageNSec --value "${UNIT}" 2>/dev/null || true)"
+if [ -n "$CG" ] && [ -d "/sys/fs/cgroup$CG" ]; then
+  echo "MEM_PEAK_BYTES=$(cat "/sys/fs/cgroup$CG/memory.peak" 2>/dev/null || echo 0)"
+  grep -E '^(oom|oom_kill) ' "/sys/fs/cgroup$CG/memory.events" 2>/dev/null || true
+fi
+sudo systemctl stop "${UNIT}" >/dev/null 2>&1 || true
+sudo pkill -9 -f "/home/ec2-user/cribl/bin/" >/dev/null 2>&1 || true
+REMOTE_STOP
 }
 
 echo "==> [7/7] Executing 3-Way Multi-Protocol Shootout (Syslog TCP, Splunk HEC, PromRW Snappy)"
 
 # --- A. Hallow v0.8.0 (unconstrained 14G + 512M cgroup!) ---
-HALLOW_CMD="/home/ec2-user/hallow-v08/target/release/hallow --config /home/ec2-user/hallow-sources.toml"
-
-run_case "hallow_syslog_500k_14g" "14G" "hallow-v08-sys" "$HALLOW_CMD" \
+run_case "hallow" "hallow_syslog_500k_14g" "14G" "hallow-v08-sys" \
   "--mode syslog-tcp --target ${SUT_PRIV}:6514 --log-records 500000 --concurrency 16 --sink-bind 0.0.0.0:4319 --drain-wait-ms 1000" 6514
 
-run_case "hallow_hec_500k_14g" "14G" "hallow-v08-hec" "$HALLOW_CMD" \
+run_case "hallow" "hallow_hec_500k_14g" "14G" "hallow-v08-hec" \
   "--mode splunk-hec --target http://${SUT_PRIV}:8088/services/collector/event --auth-header 'Splunk bench-hec' --log-records 500000 --logs-per-batch 250 --concurrency 16 --sink-bind 0.0.0.0:4319 --drain-wait-ms 1000" 8088
 
-run_case "hallow_promrw_500k_14g" "14G" "hallow-v08-prw" "$HALLOW_CMD" \
+run_case "hallow" "hallow_promrw_500k_14g" "14G" "hallow-v08-prw" \
   "--mode prom-rw --target http://${SUT_PRIV}:8088/api/v1/write --unique-tags 500000 --datapoints-per-batch 500 --concurrency 16 --sink-bind 0.0.0.0:4319 --drain-wait-ms 1000" 8088
 
-# Hallow 512 MiB hard cgroup tests!
-run_case "hallow_syslog_500k_512m" "512M" "hallow-v08-sys512" "$HALLOW_CMD" \
+run_case "hallow" "hallow_syslog_500k_512m" "512M" "hallow-v08-sys512" \
   "--mode syslog-tcp --target ${SUT_PRIV}:6514 --log-records 500000 --concurrency 16 --sink-bind 0.0.0.0:4319 --drain-wait-ms 1000" 6514
 
-run_case "hallow_hec_500k_512m" "512M" "hallow-v08-hec512" "$HALLOW_CMD" \
+run_case "hallow" "hallow_hec_500k_512m" "512M" "hallow-v08-hec512" \
   "--mode splunk-hec --target http://${SUT_PRIV}:8088/services/collector/event --auth-header 'Splunk bench-hec' --log-records 500000 --logs-per-batch 250 --concurrency 16 --sink-bind 0.0.0.0:4319 --drain-wait-ms 1000" 8088
 
-run_case "hallow_promrw_500k_512m" "512M" "hallow-v08-prw512" "$HALLOW_CMD" \
+run_case "hallow" "hallow_promrw_500k_512m" "512M" "hallow-v08-prw512" \
   "--mode prom-rw --target http://${SUT_PRIV}:8088/api/v1/write --unique-tags 500000 --datapoints-per-batch 500 --concurrency 16 --sink-bind 0.0.0.0:4319 --drain-wait-ms 1000" 8088
 
 # --- B. Vector v0.64.0 (14G) ---
-VEC_CMD="/home/ec2-user/vector-pkg/vector-bin --config /home/ec2-user/vector-sources.toml"
-
-run_case "vector_syslog_500k_14g" "14G" "vector-sys" "$VEC_CMD" \
+run_case "vector" "vector_syslog_500k_14g" "14G" "vector-sys" \
   "--mode syslog-tcp --target ${SUT_PRIV}:6514 --log-records 500000 --concurrency 16 --sink-bind 0.0.0.0:4319 --drain-wait-ms 2000" 6514
 
-run_case "vector_hec_500k_14g" "14G" "vector-hec" "$VEC_CMD" \
+run_case "vector" "vector_hec_500k_14g" "14G" "vector-hec" \
   "--mode splunk-hec --target http://${SUT_PRIV}:8088/services/collector/event --auth-header 'Splunk bench-hec' --log-records 500000 --logs-per-batch 250 --concurrency 16 --sink-bind 0.0.0.0:4319 --drain-wait-ms 2000" 8088
 
-run_case "vector_promrw_500k_14g" "14G" "vector-prw" "$VEC_CMD" \
-  "--mode prom-rw --target http://${SUT_PRIV}:8089/api/v1/write --unique-tags 500000 --datapoints-per-batch 500 --concurrency 16 --sink-bind 0.0.0.0:4319 --drain-wait-ms 2000" 8089
+run_case "vector" "vector_promrw_500k_14g" "14G" "vector-prw" \
+  "--mode prom-rw --target http://${SUT_PRIV}:8089/ --unique-tags 500000 --datapoints-per-batch 500 --concurrency 16 --sink-bind 0.0.0.0:4319 --drain-wait-ms 2000" 8089
 
-# --- C. Cribl Stream (14G, native 6 workers) ---
-CRIBL_CMD="export CRIBL_HOME=/home/ec2-user/cribl && exec /home/ec2-user/cribl/bin/cribl server"
-
-run_case "cribl_syslog_500k_14g" "14G" "cribl-sys" "$CRIBL_CMD" \
+# --- C. Cribl Stream v4.21.2 (14G, native 6 workers) ---
+run_case "cribl" "cribl_syslog_500k_14g" "14G" "cribl-sys" \
   "--mode syslog-tcp --target ${SUT_PRIV}:6514 --log-records 500000 --concurrency 16 --sink-bind 0.0.0.0:4319 --drain-wait-ms 4000" 6514
 
-run_case "cribl_hec_500k_14g" "14G" "cribl-hec" "$CRIBL_CMD" \
+run_case "cribl" "cribl_hec_500k_14g" "14G" "cribl-hec" \
   "--mode splunk-hec --target http://${SUT_PRIV}:8088/services/collector/event --auth-header 'Splunk bench-hec' --log-records 500000 --logs-per-batch 250 --concurrency 16 --sink-bind 0.0.0.0:4319 --drain-wait-ms 4000" 8088
 
-run_case "cribl_promrw_500k_14g" "14G" "cribl-prw" "$CRIBL_CMD" \
+run_case "cribl" "cribl_promrw_500k_14g" "14G" "cribl-prw" \
   "--mode prom-rw --target http://${SUT_PRIV}:8089/write --unique-tags 500000 --datapoints-per-batch 500 --concurrency 16 --sink-bind 0.0.0.0:4319 --drain-wait-ms 4000" 8089
 
 echo ""

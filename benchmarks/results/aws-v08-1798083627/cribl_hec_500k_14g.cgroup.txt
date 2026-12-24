@@ -1,0 +1,6 @@
+UNIT=cribl-hec
+RESULT=success
+CPU_NS=49572642000
+MEM_PEAK_BYTES=3773001728
+oom 0
+oom_kill 0

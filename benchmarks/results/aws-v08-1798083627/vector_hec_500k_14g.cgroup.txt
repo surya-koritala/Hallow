@@ -1,0 +1,6 @@
+UNIT=vector-hec
+RESULT=success
+CPU_NS=4290345000
+MEM_PEAK_BYTES=204824576
+oom 0
+oom_kill 0

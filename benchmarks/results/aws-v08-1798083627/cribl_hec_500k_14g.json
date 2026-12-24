@@ -1,0 +1,12 @@
+{
+  "mode": "splunk-hec",
+  "total_records_sent": 500000,
+  "elapsed_ms": 1541,
+  "records_per_sec": 324464.6,
+  "p99_us": 66627,
+  "failed_requests": 0,
+  "backpressure_retries": 0,
+  "sink_received_records": 0,
+  "sink_received_bytes": 0,
+  "raw_pii_leaks": 0
+}
