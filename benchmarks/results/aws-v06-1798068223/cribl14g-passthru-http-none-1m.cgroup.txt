@@ -1,0 +1,7 @@
+unit=bench-cribl14g-passthru-http-none-1m
+memory_peak_bytes=5632745472
+memory_peak_mib=5371.8
+memory_current_mib=5260.9
+oom_kills=0
+service_result=success
+cgroup_procs=7

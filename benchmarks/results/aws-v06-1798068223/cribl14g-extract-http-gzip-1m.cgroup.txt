@@ -1,0 +1,7 @@
+unit=bench-cribl14g-extract-http-gzip-1m
+memory_peak_bytes=6601773056
+memory_peak_mib=6295.9
+memory_current_mib=6234.9
+oom_kills=0
+service_result=success
+cgroup_procs=7

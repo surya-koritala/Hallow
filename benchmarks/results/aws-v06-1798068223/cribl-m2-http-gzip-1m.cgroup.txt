@@ -1,0 +1,15 @@
+unit=bench-cribl-m2-http-gzip-1m
+memory_peak_bytes=0
+memory_peak_mib=0.0
+oom_events=0
+oom_kills=0
+service_result=oom-kill
+exec_status=0
+cgroup_procs=169
+---LOG_TAIL---
+Mode: single
+Status: Up
+Software Version: 4.21.2-6bb7f54b
+Config Version: N/A
+PID: 36722
+GUID: 72e056fe-1d04-42dd-8cbf-11015b68a561

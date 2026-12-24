@@ -1,0 +1,7 @@
+unit=bench-cribl14g-extract-http-none-1m
+memory_peak_bytes=6359977984
+memory_peak_mib=6065.3
+memory_current_mib=6001.7
+oom_kills=0
+service_result=success
+cgroup_procs=7

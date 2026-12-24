@@ -1,156 +1,150 @@
-<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 980 540" width="760" height="419" role="img" aria-label="Hallow vs Go OpenTelemetry Collector AWS EC2 Benchmarks">
-
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 980 580" width="760" height="450" role="img" aria-label="Hallow v0.6.0 vs Go OpenTelemetry Collector vs Cribl Stream AWS EC2 Benchmarks">
   <!-- Header & Legend -->
-  <text x="20" y="30" font-family="-apple-system, BlinkMacSystemFont, 'SF Pro Text', 'Inter', 'Helvetica Neue', Arial, sans-serif" font-size="15" font-weight="700" letter-spacing="-0.2" fill="#1D1D1F">AWS EC2 c7g.2xlarge Shootout (Graviton3 · Linux cgroup v2 · 12.5 Gbps VPC)</text>
-  <text x="20" y="48" font-family="-apple-system, BlinkMacSystemFont, 'SF Pro Text', 'Inter', 'Helvetica Neue', Arial, sans-serif" font-size="11.5" fill="#52525B">Fair production Go config (GOMEMLIMIT + memory_limiter + tail_sampling + spanmetrics) · 0 failed requests across all runs</text>
+  <text x="20" y="28" font-family="-apple-system, BlinkMacSystemFont, 'SF Pro Text', 'Inter', 'Helvetica Neue', Arial, sans-serif" font-size="15" font-weight="700" letter-spacing="-0.2" fill="#1D1D1F">AWS EC2 c7g.2xlarge Shootout (Graviton3 · 8 vCPU · cgroup v2 · 12.5 Gbps)</text>
+  <text x="20" y="47" font-family="-apple-system, BlinkMacSystemFont, 'SF Pro Text', 'Inter', 'Helvetica Neue', Arial, sans-serif" font-size="11" fill="#52525B">Hallow v0.6.0 vs Go otelcol-contrib v0.167.0 (tail_sampling + spanmetrics) vs Cribl Stream v4.21.2 (6 V8 workers, passthru)*</text>
 
-  <!-- Legend top-right -->
-  <rect x="748" y="20" width="12" height="12" rx="3" fill="#1D1D1F"/>
-  <text x="766" y="30" font-family="-apple-system, BlinkMacSystemFont, 'SF Pro Text', 'Inter', 'Helvetica Neue', Arial, sans-serif" font-size="11.5" font-weight="600" fill="#1D1D1F">Hallow</text>
-  <rect x="826" y="20" width="12" height="12" rx="3" fill="#CBD5E1"/>
-  <text x="844" y="30" font-family="-apple-system, BlinkMacSystemFont, 'SF Pro Text', 'Inter', 'Helvetica Neue', Arial, sans-serif" font-size="11.5" fill="#52525B">Go otelcol v0.167</text>
+  <rect x="706" y="18" width="10" height="10" rx="2.5" fill="#1D1D1F"/>
+  <text x="721" y="27" font-family="-apple-system, BlinkMacSystemFont, 'SF Pro Text', 'Inter', 'Helvetica Neue', Arial, sans-serif" font-size="11" font-weight="600" fill="#1D1D1F">Hallow v0.6</text>
+  <rect x="798" y="18" width="10" height="10" rx="2.5" fill="#94A3B8"/>
+  <text x="813" y="27" font-family="-apple-system, BlinkMacSystemFont, 'SF Pro Text', 'Inter', 'Helvetica Neue', Arial, sans-serif" font-size="11" fill="#52525B">Go OTel</text>
+  <rect x="872" y="18" width="10" height="10" rx="2.5" fill="#CBD5E1"/>
+  <text x="887" y="27" font-family="-apple-system, BlinkMacSystemFont, 'SF Pro Text', 'Inter', 'Helvetica Neue', Arial, sans-serif" font-size="11" fill="#52525B">Cribl v4.21*</text>
 
-  <!-- PANEL 1 (Top-Left): Throughput (higher is better) -->
-  <rect x="20" y="64" width="460" height="196" rx="12" fill="#F8FAFC" stroke="#E2E8F0" stroke-width="1.25"/>
-  <text x="40" y="88" font-family="-apple-system, BlinkMacSystemFont, 'SF Pro Text', 'Inter', 'Helvetica Neue', Arial, sans-serif" font-size="12.5" font-weight="700" fill="#1D1D1F">Throughput</text>
-  <text x="118" y="88" font-family="-apple-system, BlinkMacSystemFont, 'SF Pro Text', 'Inter', 'Helvetica Neue', Arial, sans-serif" font-size="11" fill="#71717A">higher is better · spans/sec</text>
-  
-    <text x="40" y="112" font-family="-apple-system, BlinkMacSystemFont, 'SF Pro Text', 'Inter', 'Helvetica Neue', Arial, sans-serif" font-size="11.5" font-weight="600" fill="#1D1D1F">Steady HTTP (120k, 2G)</text>
-    <text x="454" y="112" text-anchor="end" font-family="-apple-system, BlinkMacSystemFont, 'SF Pro Text', 'Inter', 'Helvetica Neue', Arial, sans-serif" font-size="11" font-weight="600" fill="#047857">4.6× faster</text>
-    <!-- Hallow bar -->
-    <rect x="40" y="120" width="270" height="12" rx="3" fill="#EEF2F6"/>
-    <rect x="40" y="120" width="257.2" height="12" rx="3" fill="#1D1D1F"/>
-    <text x="320" y="130" font-family="'SF Mono', ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="11" font-weight="600" fill="#1D1D1F">3.43M/s</text>
-    <!-- Go OTel bar -->
-    <rect x="40" y="136" width="270" height="10" rx="3" fill="#EEF2F6"/>
-    <rect x="40" y="136" width="55.9" height="10" rx="3" fill="#CBD5E1"/>
-    <text x="320" y="145" font-family="'SF Mono', ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="10.5" fill="#64748B">0.75M/s</text>
-  
-    <text x="40" y="162" font-family="-apple-system, BlinkMacSystemFont, 'SF Pro Text', 'Inter', 'Helvetica Neue', Arial, sans-serif" font-size="11.5" font-weight="600" fill="#1D1D1F">500k Storm (512M cgroup)</text>
-    <text x="454" y="162" text-anchor="end" font-family="-apple-system, BlinkMacSystemFont, 'SF Pro Text', 'Inter', 'Helvetica Neue', Arial, sans-serif" font-size="11" font-weight="600" fill="#047857">4.7× faster</text>
-    <!-- Hallow bar -->
-    <rect x="40" y="170" width="270" height="12" rx="3" fill="#EEF2F6"/>
-    <rect x="40" y="170" width="154.5" height="12" rx="3" fill="#1D1D1F"/>
-    <text x="320" y="180" font-family="'SF Mono', ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="11" font-weight="600" fill="#1D1D1F">2.06M/s</text>
-    <!-- Go OTel bar -->
-    <rect x="40" y="186" width="270" height="10" rx="3" fill="#EEF2F6"/>
-    <rect x="40" y="186" width="32.6" height="10" rx="3" fill="#CBD5E1"/>
-    <text x="320" y="195" font-family="'SF Mono', ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="10.5" fill="#64748B">0.44M/s</text>
-  
-    <text x="40" y="212" font-family="-apple-system, BlinkMacSystemFont, 'SF Pro Text', 'Inter', 'Helvetica Neue', Arial, sans-serif" font-size="11.5" font-weight="600" fill="#1D1D1F">500k Storm (256M cgroup)</text>
-    <text x="454" y="212" text-anchor="end" font-family="-apple-system, BlinkMacSystemFont, 'SF Pro Text', 'Inter', 'Helvetica Neue', Arial, sans-serif" font-size="11" font-weight="600" fill="#047857">4.4× faster</text>
-    <!-- Hallow bar -->
-    <rect x="40" y="220" width="270" height="12" rx="3" fill="#EEF2F6"/>
-    <rect x="40" y="220" width="158.2" height="12" rx="3" fill="#1D1D1F"/>
-    <text x="320" y="230" font-family="'SF Mono', ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="11" font-weight="600" fill="#1D1D1F">2.11M/s</text>
-    <!-- Go OTel bar -->
-    <rect x="40" y="236" width="270" height="10" rx="3" fill="#EEF2F6"/>
-    <rect x="40" y="236" width="36.1" height="10" rx="3" fill="#CBD5E1"/>
-    <text x="320" y="245" font-family="'SF Mono', ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="10.5" fill="#64748B">0.48M/s</text>
+  <!-- PANEL 1: Throughput -->
+  <rect x="20" y="62" width="460" height="238" rx="12" fill="#F8FAFC" stroke="#E2E8F0" stroke-width="1.25"/>
+  <text x="40" y="86" font-family="-apple-system, BlinkMacSystemFont, 'SF Pro Text', 'Inter', 'Helvetica Neue', Arial, sans-serif" font-size="12.5" font-weight="700" fill="#1D1D1F">Throughput</text>
+  <text x="118" y="86" font-family="-apple-system, BlinkMacSystemFont, 'SF Pro Text', 'Inter', 'Helvetica Neue', Arial, sans-serif" font-size="11" fill="#71717A">higher is better · 1M spans (250k traces × 4)</text>
+  <text x="40" y="114" font-family="-apple-system, BlinkMacSystemFont, 'SF Pro Text', 'Inter', 'Helvetica Neue', Arial, sans-serif" font-size="11.5" font-weight="600" fill="#1D1D1F">HTTP Zstd (1M spans)</text>
+  <text x="460" y="114" text-anchor="end" font-family="-apple-system, BlinkMacSystemFont, 'SF Pro Text', 'Inter', 'Helvetica Neue', Arial, sans-serif" font-size="10.5" font-weight="600" fill="#047857">4.9× vs v0.5</text>
+  <rect x="40" y="122" width="240" height="11" rx="3" fill="#EEF2F6"/>
+  <rect x="40" y="122" width="231.4" height="11" rx="3" fill="#1D1D1F"/>
+  <text x="290" y="131.5" font-family="'SF Mono', ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="10.5" font-weight="600" fill="#1D1D1F">12.05M/s (83ms)</text>
+  <rect x="40" y="137" width="240" height="9" rx="3" fill="#EEF2F6"/>
+  <rect x="40" y="137" width="46.8" height="9" rx="3" fill="#94A3B8"/>
+  <text x="290" y="144.5" font-family="'SF Mono', ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="10" font-weight="400" fill="#52525B">2.44M/s  v0.5</text>
+  <text x="40" y="166" font-family="-apple-system, BlinkMacSystemFont, 'SF Pro Text', 'Inter', 'Helvetica Neue', Arial, sans-serif" font-size="11.5" font-weight="600" fill="#1D1D1F">HTTP Gzip (1M spans)</text>
+  <text x="460" y="166" text-anchor="end" font-family="-apple-system, BlinkMacSystemFont, 'SF Pro Text', 'Inter', 'Helvetica Neue', Arial, sans-serif" font-size="10.5" font-weight="600" fill="#047857">15× OTel · 154× Cribl</text>
+  <rect x="40" y="174" width="240" height="11" rx="3" fill="#EEF2F6"/>
+  <rect x="40" y="174" width="192.0" height="11" rx="3" fill="#1D1D1F"/>
+  <text x="290" y="183.5" font-family="'SF Mono', ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="10.5" font-weight="600" fill="#1D1D1F">10.00M/s (100ms)</text>
+  <rect x="40" y="189" width="240" height="9" rx="3" fill="#EEF2F6"/>
+  <rect x="40" y="189" width="12.7" height="9" rx="3" fill="#94A3B8"/>
+  <text x="290" y="196.5" font-family="'SF Mono', ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="10" font-weight="400" fill="#52525B">0.66M/s  OTel</text>
+  <rect x="40" y="202" width="240" height="9" rx="3" fill="#EEF2F6"/>
+  <rect x="40" y="202" width="3.5" height="9" rx="3" fill="#CBD5E1"/>
+  <text x="290" y="209.5" font-family="'SF Mono', ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="10" font-weight="400" fill="#52525B">0.065M/s Cribl*</text>
+  <text x="40" y="232" font-family="-apple-system, BlinkMacSystemFont, 'SF Pro Text', 'Inter', 'Helvetica Neue', Arial, sans-serif" font-size="11.5" font-weight="600" fill="#1D1D1F">HTTP/2 gRPC (1M spans)</text>
+  <text x="460" y="232" text-anchor="end" font-family="-apple-system, BlinkMacSystemFont, 'SF Pro Text', 'Inter', 'Helvetica Neue', Arial, sans-serif" font-size="10.5" font-weight="600" fill="#047857">11.6× OTel · 103× Cribl</text>
+  <rect x="40" y="240" width="240" height="11" rx="3" fill="#EEF2F6"/>
+  <rect x="40" y="240" width="125.6" height="11" rx="3" fill="#1D1D1F"/>
+  <text x="290" y="249.5" font-family="'SF Mono', ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="10.5" font-weight="600" fill="#1D1D1F">6.54M/s  (153ms)</text>
+  <rect x="40" y="255" width="240" height="9" rx="3" fill="#EEF2F6"/>
+  <rect x="40" y="255" width="10.9" height="9" rx="3" fill="#94A3B8"/>
+  <text x="290" y="262.5" font-family="'SF Mono', ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="10" font-weight="400" fill="#52525B">0.57M/s  OTel</text>
+  <rect x="40" y="268" width="240" height="9" rx="3" fill="#EEF2F6"/>
+  <rect x="40" y="268" width="3.5" height="9" rx="3" fill="#CBD5E1"/>
+  <text x="290" y="275.5" font-family="'SF Mono', ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="10" font-weight="400" fill="#52525B">0.064M/s Cribl*</text>
 
-  <!-- PANEL 2 (Top-Right): p99 Latency (lower is better) -->
-  <rect x="500" y="64" width="460" height="196" rx="12" fill="#F8FAFC" stroke="#E2E8F0" stroke-width="1.25"/>
-  <text x="520" y="88" font-family="-apple-system, BlinkMacSystemFont, 'SF Pro Text', 'Inter', 'Helvetica Neue', Arial, sans-serif" font-size="12.5" font-weight="700" fill="#1D1D1F">p99 Ingress Latency</text>
-  <text x="648" y="88" font-family="-apple-system, BlinkMacSystemFont, 'SF Pro Text', 'Inter', 'Helvetica Neue', Arial, sans-serif" font-size="11" fill="#71717A">lower is better · ms</text>
-  
-    <text x="520" y="112" font-family="-apple-system, BlinkMacSystemFont, 'SF Pro Text', 'Inter', 'Helvetica Neue', Arial, sans-serif" font-size="11.5" font-weight="600" fill="#1D1D1F">Steady HTTP (120k, 2G)</text>
-    <text x="934" y="112" text-anchor="end" font-family="-apple-system, BlinkMacSystemFont, 'SF Pro Text', 'Inter', 'Helvetica Neue', Arial, sans-serif" font-size="11" font-weight="600" fill="#047857">4.2× lower</text>
-    <!-- Hallow bar -->
-    <rect x="520" y="120" width="270" height="12" rx="3" fill="#EEF2F6"/>
-    <rect x="520" y="120" width="37.3" height="12" rx="3" fill="#1D1D1F"/>
-    <text x="800" y="130" font-family="'SF Mono', ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="11" font-weight="600" fill="#1D1D1F">3.04 ms</text>
-    <!-- Go OTel bar -->
-    <rect x="520" y="136" width="270" height="10" rx="3" fill="#EEF2F6"/>
-    <rect x="520" y="136" width="156.5" height="10" rx="3" fill="#CBD5E1"/>
-    <text x="800" y="145" font-family="'SF Mono', ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="10.5" fill="#64748B">12.8 ms</text>
-  
-    <text x="520" y="162" font-family="-apple-system, BlinkMacSystemFont, 'SF Pro Text', 'Inter', 'Helvetica Neue', Arial, sans-serif" font-size="11.5" font-weight="600" fill="#1D1D1F">500k Storm (512M cgroup)</text>
-    <text x="934" y="162" text-anchor="end" font-family="-apple-system, BlinkMacSystemFont, 'SF Pro Text', 'Inter', 'Helvetica Neue', Arial, sans-serif" font-size="11" font-weight="600" fill="#047857">28.5× lower</text>
-    <!-- Hallow bar -->
-    <rect x="520" y="170" width="270" height="12" rx="3" fill="#EEF2F6"/>
-    <rect x="520" y="170" width="8.8" height="12" rx="3" fill="#1D1D1F"/>
-    <text x="800" y="180" font-family="'SF Mono', ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="11" font-weight="600" fill="#1D1D1F">0.72 ms</text>
-    <!-- Go OTel bar -->
-    <rect x="520" y="186" width="270" height="10" rx="3" fill="#EEF2F6"/>
-    <rect x="520" y="186" width="250.9" height="10" rx="3" fill="#CBD5E1"/>
-    <text x="800" y="195" font-family="'SF Mono', ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="10.5" fill="#64748B">20.4 ms</text>
-  
-    <text x="520" y="212" font-family="-apple-system, BlinkMacSystemFont, 'SF Pro Text', 'Inter', 'Helvetica Neue', Arial, sans-serif" font-size="11.5" font-weight="600" fill="#1D1D1F">500k Storm (256M cgroup)</text>
-    <text x="934" y="212" text-anchor="end" font-family="-apple-system, BlinkMacSystemFont, 'SF Pro Text', 'Inter', 'Helvetica Neue', Arial, sans-serif" font-size="11" font-weight="600" fill="#047857">24.8× lower</text>
-    <!-- Hallow bar -->
-    <rect x="520" y="220" width="270" height="12" rx="3" fill="#EEF2F6"/>
-    <rect x="520" y="220" width="9.1" height="12" rx="3" fill="#1D1D1F"/>
-    <text x="800" y="230" font-family="'SF Mono', ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="11" font-weight="600" fill="#1D1D1F">0.74 ms</text>
-    <!-- Go OTel bar -->
-    <rect x="520" y="236" width="270" height="10" rx="3" fill="#EEF2F6"/>
-    <rect x="520" y="236" width="225.0" height="10" rx="3" fill="#CBD5E1"/>
-    <text x="800" y="245" font-family="'SF Mono', ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="10.5" fill="#64748B">18.3 ms</text>
+  <!-- PANEL 2: p99 Latency -->
+  <rect x="500" y="62" width="460" height="238" rx="12" fill="#F8FAFC" stroke="#E2E8F0" stroke-width="1.25"/>
+  <text x="520" y="86" font-family="-apple-system, BlinkMacSystemFont, 'SF Pro Text', 'Inter', 'Helvetica Neue', Arial, sans-serif" font-size="12.5" font-weight="700" fill="#1D1D1F">p99 Ingress Latency</text>
+  <text x="648" y="86" font-family="-apple-system, BlinkMacSystemFont, 'SF Pro Text', 'Inter', 'Helvetica Neue', Arial, sans-serif" font-size="11" fill="#71717A">lower is better · ms</text>
+  <text x="520" y="114" font-family="-apple-system, BlinkMacSystemFont, 'SF Pro Text', 'Inter', 'Helvetica Neue', Arial, sans-serif" font-size="11.5" font-weight="600" fill="#1D1D1F">HTTP Gzip (1M spans)</text>
+  <text x="940" y="114" text-anchor="end" font-family="-apple-system, BlinkMacSystemFont, 'SF Pro Text', 'Inter', 'Helvetica Neue', Arial, sans-serif" font-size="10.5" font-weight="600" fill="#047857">11.5× OTel · 183× Cribl</text>
+  <rect x="520" y="122" width="240" height="11" rx="3" fill="#EEF2F6"/>
+  <rect x="520" y="122" width="3.5" height="11" rx="3" fill="#1D1D1F"/>
+  <text x="770" y="131.5" font-family="'SF Mono', ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="10.5" font-weight="600" fill="#1D1D1F">2.21 ms  Hallow</text>
+  <rect x="520" y="137" width="240" height="9" rx="3" fill="#EEF2F6"/>
+  <rect x="520" y="137" width="14.5" height="9" rx="3" fill="#94A3B8"/>
+  <text x="770" y="144.5" font-family="'SF Mono', ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="10" font-weight="400" fill="#52525B">25.4 ms  OTel</text>
+  <rect x="520" y="150" width="240" height="9" rx="3" fill="#EEF2F6"/>
+  <rect x="520" y="150" width="231.0" height="9" rx="3" fill="#CBD5E1"/>
+  <text x="770" y="157.5" font-family="'SF Mono', ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="10" font-weight="400" fill="#52525B">404 ms   Cribl*</text>
+  <text x="520" y="180" font-family="-apple-system, BlinkMacSystemFont, 'SF Pro Text', 'Inter', 'Helvetica Neue', Arial, sans-serif" font-size="11.5" font-weight="600" fill="#1D1D1F">HTTP/2 gRPC (1M spans)</text>
+  <text x="940" y="180" text-anchor="end" font-family="-apple-system, BlinkMacSystemFont, 'SF Pro Text', 'Inter', 'Helvetica Neue', Arial, sans-serif" font-size="10.5" font-weight="600" fill="#047857">18.2× OTel · 154× Cribl</text>
+  <rect x="520" y="188" width="240" height="11" rx="3" fill="#EEF2F6"/>
+  <rect x="520" y="188" width="3.5" height="11" rx="3" fill="#1D1D1F"/>
+  <text x="770" y="197.5" font-family="'SF Mono', ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="10.5" font-weight="600" fill="#1D1D1F">2.43 ms  Hallow</text>
+  <rect x="520" y="203" width="240" height="9" rx="3" fill="#EEF2F6"/>
+  <rect x="520" y="203" width="25.3" height="9" rx="3" fill="#94A3B8"/>
+  <text x="770" y="210.5" font-family="'SF Mono', ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="10" font-weight="400" fill="#52525B">44.3 ms  OTel</text>
+  <rect x="520" y="216" width="240" height="9" rx="3" fill="#EEF2F6"/>
+  <rect x="520" y="216" width="213.7" height="9" rx="3" fill="#CBD5E1"/>
+  <text x="770" y="223.5" font-family="'SF Mono', ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="10" font-weight="400" fill="#52525B">374 ms   Cribl*</text>
+  <text x="520" y="246" font-family="-apple-system, BlinkMacSystemFont, 'SF Pro Text', 'Inter', 'Helvetica Neue', Arial, sans-serif" font-size="11.5" font-weight="600" fill="#1D1D1F">500k Storm (512M cgroup)</text>
+  <text x="940" y="246" text-anchor="end" font-family="-apple-system, BlinkMacSystemFont, 'SF Pro Text', 'Inter', 'Helvetica Neue', Arial, sans-serif" font-size="10.5" font-weight="600" fill="#047857">134× OTel · 0 OOMs</text>
+  <rect x="520" y="254" width="240" height="11" rx="3" fill="#EEF2F6"/>
+  <rect x="520" y="254" width="3.5" height="11" rx="3" fill="#059669"/>
+  <text x="770" y="263.5" font-family="'SF Mono', ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="10.5" font-weight="600" fill="#1D1D1F">2.10 ms  Hallow</text>
+  <rect x="520" y="269" width="240" height="9" rx="3" fill="#EEF2F6"/>
+  <rect x="520" y="269" width="160.6" height="9" rx="3" fill="#94A3B8"/>
+  <text x="770" y="276.5" font-family="'SF Mono', ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="10" font-weight="400" fill="#52525B">281 ms   OTel</text>
+  <rect x="520" y="282" width="240" height="9" rx="3" fill="#EEF2F6"/>
+  <rect x="520" y="282" width="240.0" height="9" rx="3" fill="#DC2626"/>
+  <text x="770" y="289.5" font-family="'SF Mono', ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="10" font-weight="400" fill="#DC2626">OOM-Kill Cribl</text>
 
-  <!-- PANEL 3 (Bottom-Left): Error Recall under strict cgroup RAM -->
-  <rect x="20" y="276" width="460" height="168" rx="12" fill="#F8FAFC" stroke="#E2E8F0" stroke-width="1.25"/>
-  <text x="40" y="300" font-family="-apple-system, BlinkMacSystemFont, 'SF Pro Text', 'Inter', 'Helvetica Neue', Arial, sans-serif" font-size="12.5" font-weight="700" fill="#1D1D1F">Error Trace Recall Under Memory Cap</text>
-  <text x="276" y="300" font-family="-apple-system, BlinkMacSystemFont, 'SF Pro Text', 'Inter', 'Helvetica Neue', Arial, sans-serif" font-size="11" fill="#71717A">100% target · 2,600 errors</text>
-  
-    <text x="40" y="328" font-family="-apple-system, BlinkMacSystemFont, 'SF Pro Text', 'Inter', 'Helvetica Neue', Arial, sans-serif" font-size="11.5" font-weight="600" fill="#1D1D1F">500k HTTP Storm (MemoryMax=512M)</text>
-    <text x="454" y="328" text-anchor="end" font-family="-apple-system, BlinkMacSystemFont, 'SF Pro Text', 'Inter', 'Helvetica Neue', Arial, sans-serif" font-size="11" font-weight="600" fill="#047857">0 errors lost</text>
-    <!-- Hallow bar -->
-    <rect x="40" y="336" width="240" height="12" rx="3" fill="#EEF2F6"/>
-    <rect x="40" y="336" width="240.0" height="12" rx="3" fill="#059669"/>
-    <text x="290" y="346" font-family="'SF Mono', ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="11" font-weight="600" fill="#1D1D1F">100.0% (0 lost)</text>
-    <!-- Go OTel bar -->
-    <rect x="40" y="352" width="240" height="10" rx="3" fill="#EEF2F6"/>
-    <rect x="40" y="352" width="191.5" height="10" rx="3" fill="#DC2626"/>
-    <text x="290" y="361" font-family="'SF Mono', ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="10.5" fill="#64748B">79.8% (525 lost)</text>
-  
-    <text x="40" y="386" font-family="-apple-system, BlinkMacSystemFont, 'SF Pro Text', 'Inter', 'Helvetica Neue', Arial, sans-serif" font-size="11.5" font-weight="600" fill="#1D1D1F">500k gRPC Storm (MemoryMax=256M)</text>
-    <text x="454" y="386" text-anchor="end" font-family="-apple-system, BlinkMacSystemFont, 'SF Pro Text', 'Inter', 'Helvetica Neue', Arial, sans-serif" font-size="11" font-weight="600" fill="#047857">2.5× more saved</text>
-    <!-- Hallow bar -->
-    <rect x="40" y="394" width="240" height="12" rx="3" fill="#EEF2F6"/>
-    <rect x="40" y="394" width="240.0" height="12" rx="3" fill="#059669"/>
-    <text x="290" y="404" font-family="'SF Mono', ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="11" font-weight="600" fill="#1D1D1F">100.0% (0 lost)</text>
-    <!-- Go OTel bar -->
-    <rect x="40" y="410" width="240" height="10" rx="3" fill="#EEF2F6"/>
-    <rect x="40" y="410" width="95.7" height="10" rx="3" fill="#DC2626"/>
-    <text x="290" y="419" font-family="'SF Mono', ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="10.5" fill="#64748B">39.9% (1,563 lost)</text>
+  <!-- PANEL 3: Peak RAM -->
+  <rect x="20" y="312" width="460" height="176" rx="12" fill="#F8FAFC" stroke="#E2E8F0" stroke-width="1.25"/>
+  <text x="40" y="336" font-family="-apple-system, BlinkMacSystemFont, 'SF Pro Text', 'Inter', 'Helvetica Neue', Arial, sans-serif" font-size="12.5" font-weight="700" fill="#1D1D1F">Peak Memory (cgroup v2)</text>
+  <text x="198" y="336" font-family="-apple-system, BlinkMacSystemFont, 'SF Pro Text', 'Inter', 'Helvetica Neue', Arial, sans-serif" font-size="11" fill="#71717A">lower is better · Cribl OOM-killed at 4G</text>
+  <text x="40" y="358" font-family="-apple-system, BlinkMacSystemFont, 'SF Pro Text', 'Inter', 'Helvetica Neue', Arial, sans-serif" font-size="11.5" font-weight="600" fill="#1D1D1F">HTTP Raw 1M Peak RAM</text>
+  <text x="460" y="358" text-anchor="end" font-family="-apple-system, BlinkMacSystemFont, 'SF Pro Text', 'Inter', 'Helvetica Neue', Arial, sans-serif" font-size="10.5" font-weight="600" fill="#047857">3.5× OTel · 12.7× Cribl</text>
+  <rect x="40" y="366" width="240" height="11" rx="3" fill="#EEF2F6"/>
+  <rect x="40" y="366" width="17.4" height="11" rx="3" fill="#1D1D1F"/>
+  <text x="290" y="375.5" font-family="'SF Mono', ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="10.5" font-weight="600" fill="#1D1D1F">479 MiB  Hallow</text>
+  <rect x="40" y="381" width="240" height="9" rx="3" fill="#EEF2F6"/>
+  <rect x="40" y="381" width="60.6" height="9" rx="3" fill="#94A3B8"/>
+  <text x="290" y="388.5" font-family="'SF Mono', ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="10" font-weight="400" fill="#52525B">1.67 GiB OTel</text>
+  <rect x="40" y="394" width="240" height="9" rx="3" fill="#EEF2F6"/>
+  <rect x="40" y="394" width="220.6" height="9" rx="3" fill="#CBD5E1"/>
+  <text x="290" y="401.5" font-family="'SF Mono', ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="10" font-weight="400" fill="#52525B">6.07 GiB Cribl*</text>
+  <text x="40" y="424" font-family="-apple-system, BlinkMacSystemFont, 'SF Pro Text', 'Inter', 'Helvetica Neue', Arial, sans-serif" font-size="11.5" font-weight="600" fill="#1D1D1F">gRPC 1M Peak RAM</text>
+  <text x="460" y="424" text-anchor="end" font-family="-apple-system, BlinkMacSystemFont, 'SF Pro Text', 'Inter', 'Helvetica Neue', Arial, sans-serif" font-size="10.5" font-weight="600" fill="#047857">3.3× OTel · 13.3× Cribl</text>
+  <rect x="40" y="432" width="240" height="11" rx="3" fill="#EEF2F6"/>
+  <rect x="40" y="432" width="17.7" height="11" rx="3" fill="#1D1D1F"/>
+  <text x="290" y="441.5" font-family="'SF Mono', ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="10.5" font-weight="600" fill="#1D1D1F">487 MiB  Hallow</text>
+  <rect x="40" y="447" width="240" height="9" rx="3" fill="#EEF2F6"/>
+  <rect x="40" y="447" width="58.5" height="9" rx="3" fill="#94A3B8"/>
+  <text x="290" y="454.5" font-family="'SF Mono', ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="10" font-weight="400" fill="#52525B">1.61 GiB OTel</text>
+  <rect x="40" y="460" width="240" height="9" rx="3" fill="#EEF2F6"/>
+  <rect x="40" y="460" width="234.9" height="9" rx="3" fill="#CBD5E1"/>
+  <text x="290" y="467.5" font-family="'SF Mono', ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="10" font-weight="400" fill="#52525B">6.46 GiB Cribl*</text>
 
-  <!-- PANEL 4 (Bottom-Right): Memory & Binary Footprint (lower is better) -->
-  <rect x="500" y="276" width="460" height="168" rx="12" fill="#F8FAFC" stroke="#E2E8F0" stroke-width="1.25"/>
-  <text x="520" y="300" font-family="-apple-system, BlinkMacSystemFont, 'SF Pro Text', 'Inter', 'Helvetica Neue', Arial, sans-serif" font-size="12.5" font-weight="700" fill="#1D1D1F">Peak RAM &amp; Binary Size</text>
-  <text x="676" y="300" font-family="-apple-system, BlinkMacSystemFont, 'SF Pro Text', 'Inter', 'Helvetica Neue', Arial, sans-serif" font-size="11" fill="#71717A">lower is better · MiB</text>
-  
-    <text x="520" y="328" font-family="-apple-system, BlinkMacSystemFont, 'SF Pro Text', 'Inter', 'Helvetica Neue', Arial, sans-serif" font-size="11.5" font-weight="600" fill="#1D1D1F">500k Storm Peak RAM (2G cgroup)</text>
-    <text x="934" y="328" text-anchor="end" font-family="-apple-system, BlinkMacSystemFont, 'SF Pro Text', 'Inter', 'Helvetica Neue', Arial, sans-serif" font-size="11" font-weight="600" fill="#047857">4.2× less RAM</text>
-    <!-- Hallow bar -->
-    <rect x="520" y="336" width="260" height="12" rx="3" fill="#EEF2F6"/>
-    <rect x="520" y="336" width="60.5" height="12" rx="3" fill="#1D1D1F"/>
-    <text x="790" y="346" font-family="'SF Mono', ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="11" font-weight="600" fill="#1D1D1F">209 MiB</text>
-    <!-- Go OTel bar -->
-    <rect x="520" y="352" width="260" height="10" rx="3" fill="#EEF2F6"/>
-    <rect x="520" y="352" width="253.6" height="10" rx="3" fill="#CBD5E1"/>
-    <text x="790" y="361" font-family="'SF Mono', ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="10.5" fill="#64748B">878 MiB</text>
-  
-    <text x="520" y="386" font-family="-apple-system, BlinkMacSystemFont, 'SF Pro Text', 'Inter', 'Helvetica Neue', Arial, sans-serif" font-size="11.5" font-weight="600" fill="#1D1D1F">Linux ARM64 Static Binary</text>
-    <text x="934" y="386" text-anchor="end" font-family="-apple-system, BlinkMacSystemFont, 'SF Pro Text', 'Inter', 'Helvetica Neue', Arial, sans-serif" font-size="11" font-weight="600" fill="#047857">32.6× smaller</text>
-    <!-- Hallow bar -->
-    <rect x="520" y="394" width="260" height="12" rx="3" fill="#EEF2F6"/>
-    <rect x="520" y="394" width="7.6" height="12" rx="3" fill="#1D1D1F"/>
-    <text x="790" y="404" font-family="'SF Mono', ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="11" font-weight="600" fill="#1D1D1F">11.1 MiB</text>
-    <!-- Go OTel bar -->
-    <rect x="520" y="410" width="260" height="10" rx="3" fill="#EEF2F6"/>
-    <rect x="520" y="410" width="246.9" height="10" rx="3" fill="#CBD5E1"/>
-    <text x="790" y="419" font-family="'SF Mono', ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="10.5" fill="#64748B">361 MiB</text>
+  <!-- PANEL 4: Recall & Binary Size -->
+  <rect x="500" y="312" width="460" height="176" rx="12" fill="#F8FAFC" stroke="#E2E8F0" stroke-width="1.25"/>
+  <text x="520" y="336" font-family="-apple-system, BlinkMacSystemFont, 'SF Pro Text', 'Inter', 'Helvetica Neue', Arial, sans-serif" font-size="12.5" font-weight="700" fill="#1D1D1F">Error Recall &amp; Footprint</text>
+  <text x="676" y="336" font-family="-apple-system, BlinkMacSystemFont, 'SF Pro Text', 'Inter', 'Helvetica Neue', Arial, sans-serif" font-size="11" fill="#71717A">zero lost errors · native ARM64</text>
+  <text x="520" y="358" font-family="-apple-system, BlinkMacSystemFont, 'SF Pro Text', 'Inter', 'Helvetica Neue', Arial, sans-serif" font-size="11.5" font-weight="600" fill="#1D1D1F">Error Trace Recall (1M gRPC)</text>
+  <text x="940" y="358" text-anchor="end" font-family="-apple-system, BlinkMacSystemFont, 'SF Pro Text', 'Inter', 'Helvetica Neue', Arial, sans-serif" font-size="10.5" font-weight="600" fill="#047857">0 of 5,036 errors lost</text>
+  <rect x="520" y="366" width="210" height="11" rx="3" fill="#EEF2F6"/>
+  <rect x="520" y="366" width="210.0" height="11" rx="3" fill="#059669"/>
+  <text x="740" y="375.5" font-family="'SF Mono', ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="10.5" font-weight="600" fill="#1D1D1F">100.0%   Hallow</text>
+  <rect x="520" y="381" width="210" height="9" rx="3" fill="#EEF2F6"/>
+  <rect x="520" y="381" width="138.8" height="9" rx="3" fill="#DC2626"/>
+  <text x="740" y="388.5" font-family="'SF Mono', ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="10" font-weight="400" fill="#DC2626">66.1%    OTel (1,707 lost)</text>
+  <text x="520" y="412" font-family="-apple-system, BlinkMacSystemFont, 'SF Pro Text', 'Inter', 'Helvetica Neue', Arial, sans-serif" font-size="11.5" font-weight="600" fill="#1D1D1F">Linux ARM64 Install Size</text>
+  <text x="940" y="412" text-anchor="end" font-family="-apple-system, BlinkMacSystemFont, 'SF Pro Text', 'Inter', 'Helvetica Neue', Arial, sans-serif" font-size="10.5" font-weight="600" fill="#047857">15.6× Cribl · 27.5× OTel</text>
+  <rect x="520" y="420" width="210" height="11" rx="3" fill="#EEF2F6"/>
+  <rect x="520" y="420" width="7.5" height="11" rx="3" fill="#1D1D1F"/>
+  <text x="740" y="429.5" font-family="'SF Mono', ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="10.5" font-weight="600" fill="#1D1D1F">13.1 MiB Hallow</text>
+  <rect x="520" y="435" width="210" height="9" rx="3" fill="#EEF2F6"/>
+  <rect x="520" y="435" width="116.6" height="9" rx="3" fill="#CBD5E1"/>
+  <text x="740" y="442.5" font-family="'SF Mono', ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="10" font-weight="400" fill="#52525B">206 MiB  Cribl</text>
+  <rect x="520" y="448" width="210" height="9" rx="3" fill="#EEF2F6"/>
+  <rect x="520" y="448" width="204.8" height="9" rx="3" fill="#94A3B8"/>
+  <text x="740" y="455.5" font-family="'SF Mono', ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace" font-size="10" font-weight="400" fill="#52525B">361 MiB  OTel</text>
 
-  <!-- BOTTOM KPI BAR: 3-Node AWS Cluster Scale Proof -->
-  <rect x="20" y="460" width="940" height="64" rx="12" fill="#F8FAFC" stroke="#E2E8F0" stroke-width="1.25"/>
-  <text x="40" y="484" font-family="-apple-system, BlinkMacSystemFont, 'SF Pro Text', 'Inter', 'Helvetica Neue', Arial, sans-serif" font-size="11" font-weight="700" letter-spacing="0.6" fill="#71717A">3-NODE AWS CLUSTER SCALE PROOF (4× c7g.2xlarge + S3)</text>
-  <text x="40" y="508" font-family="-apple-system, BlinkMacSystemFont, 'SF Pro Text', 'Inter', 'Helvetica Neue', Arial, sans-serif" font-size="13.5" font-weight="700" fill="#1D1D1F">9.50M events/sec</text>
-  <text x="178" y="508" font-family="-apple-system, BlinkMacSystemFont, 'SF Pro Text', 'Inter', 'Helvetica Neue', Arial, sans-serif" font-size="12" fill="#52525B">(3.25M in 342 ms)</text>
+  <!-- BOTTOM KPI BAR -->
+  <rect x="20" y="500" width="940" height="66" rx="12" fill="#F8FAFC" stroke="#E2E8F0" stroke-width="1.25"/>
+  <text x="40" y="523" font-family="-apple-system, BlinkMacSystemFont, 'SF Pro Text', 'Inter', 'Helvetica Neue', Arial, sans-serif" font-size="10.5" font-weight="700" letter-spacing="0.4" fill="#71717A">SINGLE-NODE SILICON PROOF (v0.6.0 · c7g.2xlarge) · *Cribl OOM-killed at 4G &amp; 512M; shown at 14G RAM passthru (0% hot cut)</text>
+  <text x="40" y="549" font-family="-apple-system, BlinkMacSystemFont, 'SF Pro Text', 'Inter', 'Helvetica Neue', Arial, sans-serif" font-size="13.5" font-weight="700" fill="#1D1D1F">12.05M spans/sec</text>
+  <text x="172" y="549" font-family="-apple-system, BlinkMacSystemFont, 'SF Pro Text', 'Inter', 'Helvetica Neue', Arial, sans-serif" font-size="11.5" fill="#52525B">(1M Zstd in 83 ms)</text>
 
-  <line x1="304" y1="493" x2="304" y2="513" stroke="#E2E8F0" stroke-width="1"/>
-  <text x="322" y="508" font-family="-apple-system, BlinkMacSystemFont, 'SF Pro Text', 'Inter', 'Helvetica Neue', Arial, sans-serif" font-size="13.5" font-weight="700" fill="#047857">96.8% hot volume cut</text>
-  <text x="478" y="508" font-family="-apple-system, BlinkMacSystemFont, 'SF Pro Text', 'Inter', 'Helvetica Neue', Arial, sans-serif" font-size="11.5" fill="#52525B">(traces · metrics · logs)</text>
+  <line x1="296" y1="534" x2="296" y2="554" stroke="#E2E8F0" stroke-width="1"/>
+  <text x="314" y="549" font-family="-apple-system, BlinkMacSystemFont, 'SF Pro Text', 'Inter', 'Helvetica Neue', Arial, sans-serif" font-size="13.5" font-weight="700" fill="#047857">154× faster than Cribl</text>
+  <text x="470" y="549" font-family="-apple-system, BlinkMacSystemFont, 'SF Pro Text', 'Inter', 'Helvetica Neue', Arial, sans-serif" font-size="11.5" fill="#52525B">(11–13× less RAM)</text>
 
-  <line x1="628" y1="493" x2="628" y2="513" stroke="#E2E8F0" stroke-width="1"/>
-  <text x="646" y="508" font-family="-apple-system, BlinkMacSystemFont, 'SF Pro Text', 'Inter', 'Helvetica Neue', Arial, sans-serif" font-size="13.5" font-weight="700" fill="#1D1D1F">100% lossless S3 Parquet</text>
-  <text x="826" y="508" font-family="-apple-system, BlinkMacSystemFont, 'SF Pro Text', 'Inter', 'Helvetica Neue', Arial, sans-serif" font-size="11.5" fill="#52525B">DuckDB SQL verified</text>
+  <line x1="596" y1="534" x2="596" y2="554" stroke="#E2E8F0" stroke-width="1"/>
+  <text x="614" y="549" font-family="-apple-system, BlinkMacSystemFont, 'SF Pro Text', 'Inter', 'Helvetica Neue', Arial, sans-serif" font-size="13.5" font-weight="700" fill="#047857">15.2× faster than Go OTel</text>
+  <text x="794" y="549" font-family="-apple-system, BlinkMacSystemFont, 'SF Pro Text', 'Inter', 'Helvetica Neue', Arial, sans-serif" font-size="11.5" fill="#52525B">(100% error recall)</text>
 </svg>

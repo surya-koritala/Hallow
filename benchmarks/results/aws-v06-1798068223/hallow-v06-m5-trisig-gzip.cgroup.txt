@@ -1,0 +1,24 @@
+unit=bench-hallow-v06-m5-trisig-gzip
+memory_peak_bytes=605962240
+memory_peak_mib=577.9
+oom_events=0
+oom_kills=0
+service_result=success
+exec_status=0
+cgroup_procs=1
+---METRICS---
+hallow_requests_rejected_total{reason="backpressure"} 3807
+hallow_requests_rejected_total{reason="invalid"} 0
+hallow_requests_rejected_total{reason="too_large"} 0
+hallow_spans_ingested_total 1000000
+hallow_spans_emitted_total 78584
+hallow_logs_ingested_total 2000000
+hallow_logs_folded_suppressed_total 1999985
+hallow_engine_shards 4
+---LOG_TAIL---
+{"ts_ms":1798068771920,"level":"warn","event":"cardinality_breach_detected","service":"checkout-api","metric":"bomb.requests.1","label_key":"user_id"}
+{"ts_ms":1798068771926,"level":"warn","event":"cardinality_breach_detected","service":"checkout-api","metric":"bomb.requests.2","label_key":"user_id"}
+{"ts_ms":1798068771931,"level":"warn","event":"cardinality_breach_detected","service":"checkout-api","metric":"bomb.requests.3","label_key":"user_id"}
+{"ts_ms":1798068771937,"level":"warn","event":"cardinality_breach_detected","service":"checkout-api","metric":"bomb.requests.4","label_key":"user_id"}
+{"ts_ms":1798068775562,"level":"info","event":"server_stopping"}
+{"ts_ms":1798068775562,"level":"info","event":"server_stopped"}

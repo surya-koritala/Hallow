@@ -1,0 +1,7 @@
+unit=bench-cribl14g-extract-grpc-none-1m
+memory_peak_bytes=6772305920
+memory_peak_mib=6458.6
+memory_current_mib=6294.9
+oom_kills=0
+service_result=success
+cgroup_procs=7
