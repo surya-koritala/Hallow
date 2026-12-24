@@ -246,7 +246,6 @@ mode = "tcp"
 type = "splunk_hec"
 address = "0.0.0.0:8088"
 valid_tokens = ["bench-hec"]
-encoding.codec = "json"
 
 [sources.prom_in]
 type = "prometheus_remote_write"
@@ -256,10 +255,12 @@ address = "0.0.0.0:8089"
 type = "remap"
 inputs = ["syslog_in", "hec_in"]
 source = '''
-msg = string(.message) ?? ""
-msg = replace(msg, r'[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}', "[REDACTED:EMAIL]")
-msg = replace(msg, r'\b\d{4}[- ]?\d{4}[- ]?\d{4}[- ]?\d{4}\b', "[REDACTED:CC]")
-.message = msg
+if exists(.message) {
+  msg = string!(.message)
+  msg = replace(msg, r'[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}', "[REDACTED:EMAIL]")
+  msg = replace(msg, r'\b\d{4}[- ]?\d{4}[- ]?\d{4}[- ]?\d{4}\b', "[REDACTED:CC]")
+  .message = msg
+}
 '''
 
 [sinks.otlp_logs_http]
@@ -300,6 +301,7 @@ inputs:
     disabled: false
     host: 0.0.0.0
     port: 8088
+    splunkHecAPI: /services/collector
     authTokens:
       - token: bench-hec
     sendToRoutes: true
@@ -310,6 +312,7 @@ inputs:
     disabled: false
     host: 0.0.0.0
     port: 8089
+    prometheusAPI: /write
     sendToRoutes: true
     tls:
       disabled: true
@@ -455,7 +458,7 @@ run_case "vector_hec_500k_14g" "14G" "vector-hec" "$VEC_CMD" \
   "--mode splunk-hec --target http://${SUT_PRIV}:8088/services/collector/event --auth-header 'Splunk bench-hec' --log-records 500000 --logs-per-batch 250 --concurrency 16 --sink-bind 0.0.0.0:4319 --drain-wait-ms 2000" 8088
 
 run_case "vector_promrw_500k_14g" "14G" "vector-prw" "$VEC_CMD" \
-  "--mode prom-rw --target http://${SUT_PRIV}:8089/ --unique-tags 500000 --datapoints-per-batch 500 --concurrency 16 --sink-bind 0.0.0.0:4319 --drain-wait-ms 2000" 8089
+  "--mode prom-rw --target http://${SUT_PRIV}:8089/api/v1/write --unique-tags 500000 --datapoints-per-batch 500 --concurrency 16 --sink-bind 0.0.0.0:4319 --drain-wait-ms 2000" 8089
 
 # --- C. Cribl Stream (14G, native 6 workers) ---
 CRIBL_CMD="export CRIBL_HOME=/home/ec2-user/cribl && exec /home/ec2-user/cribl/bin/cribl server"
@@ -467,7 +470,7 @@ run_case "cribl_hec_500k_14g" "14G" "cribl-hec" "$CRIBL_CMD" \
   "--mode splunk-hec --target http://${SUT_PRIV}:8088/services/collector/event --auth-header 'Splunk bench-hec' --log-records 500000 --logs-per-batch 250 --concurrency 16 --sink-bind 0.0.0.0:4319 --drain-wait-ms 4000" 8088
 
 run_case "cribl_promrw_500k_14g" "14G" "cribl-prw" "$CRIBL_CMD" \
-  "--mode prom-rw --target http://${SUT_PRIV}:8089/ --unique-tags 500000 --datapoints-per-batch 500 --concurrency 16 --sink-bind 0.0.0.0:4319 --drain-wait-ms 4000" 8089
+  "--mode prom-rw --target http://${SUT_PRIV}:8089/write --unique-tags 500000 --datapoints-per-batch 500 --concurrency 16 --sink-bind 0.0.0.0:4319 --drain-wait-ms 4000" 8089
 
 echo ""
 echo "==> ALL CASES COMPLETE! Artifacts saved in ${OUT_DIR}"

@@ -1914,6 +1914,29 @@ pipeline = "missing"
             panic!("expected Validation error");
         };
         assert!(errs.len() >= 4);
+
+        // Sources validation error branches (kafka, s3_sqs, files, collectors)
+        let bad_sources = HallowConfig::from_toml_str(
+            r#"
+[sources.kafka]
+enabled = true
+
+[sources.s3_sqs]
+enabled = true
+
+[sources.files]
+enabled = true
+
+[[sources.collectors]]
+enabled = true
+name = ""
+url = ""
+"#,
+        );
+        let Err(ConfigError::Validation(src_errs)) = bad_sources else {
+            panic!("expected sources Validation error");
+        };
+        assert_eq!(src_errs.len(), 4);
     }
 
     impl HumanDuration {

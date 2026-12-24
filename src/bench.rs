@@ -444,45 +444,50 @@ async fn handle_sink_request(
             }
         } else if path.contains("MetricsService") || path.ends_with("/v1/metrics") {
             state.metric_batches.fetch_add(1, Ordering::Relaxed);
-            let mut local_vals: BTreeMap<(String, String), Vec<u64>> = BTreeMap::new();
-            let mut local_overflow = 0u64;
-            let mut local_healthy = 0u64;
-            if let Ok(mstats) = scan_export_metrics_request(payload, |lbl| {
-                if lbl.label_value_raw == b"\x0a\x0c__overflow__" {
-                    local_overflow += 1;
-                }
-                if lbl.metric_name.starts_with(b"healthy.") && lbl.label_key == b"env" {
-                    local_healthy += 1;
-                }
-                if lbl.label_key == b"user_id" || lbl.label_key == b"env" {
-                    let key = (
-                        String::from_utf8_lossy(lbl.metric_name).into_owned(),
-                        String::from_utf8_lossy(lbl.label_key).into_owned(),
-                    );
-                    local_vals
-                        .entry(key)
-                        .or_default()
-                        .push(lbl.label_value_hash);
-                }
-            }) {
-                state
-                    .metric_datapoints
-                    .fetch_add(mstats.datapoints_scanned, Ordering::Relaxed);
-                if local_overflow > 0 {
+            if payload.starts_with(b"[") || payload.starts_with(b"{") {
+                let n = count_json_log_records(payload);
+                state.metric_datapoints.fetch_add(n, Ordering::Relaxed);
+            } else {
+                let mut local_vals: BTreeMap<(String, String), Vec<u64>> = BTreeMap::new();
+                let mut local_overflow = 0u64;
+                let mut local_healthy = 0u64;
+                if let Ok(mstats) = scan_export_metrics_request(payload, |lbl| {
+                    if lbl.label_value_raw == b"\x0a\x0c__overflow__" {
+                        local_overflow += 1;
+                    }
+                    if lbl.metric_name.starts_with(b"healthy.") && lbl.label_key == b"env" {
+                        local_healthy += 1;
+                    }
+                    if lbl.label_key == b"user_id" || lbl.label_key == b"env" {
+                        let key = (
+                            String::from_utf8_lossy(lbl.metric_name).into_owned(),
+                            String::from_utf8_lossy(lbl.label_key).into_owned(),
+                        );
+                        local_vals
+                            .entry(key)
+                            .or_default()
+                            .push(lbl.label_value_hash);
+                    }
+                }) {
                     state
-                        .metric_overflow_attrs
-                        .fetch_add(local_overflow, Ordering::Relaxed);
-                }
-                if local_healthy > 0 {
-                    state
-                        .healthy_metric_datapoints
-                        .fetch_add(local_healthy, Ordering::Relaxed);
-                }
-                if !local_vals.is_empty()
-                    && let Ok(mut guard) = state.metric_label_values.lock()
-                {
-                    for (k, vals) in local_vals {
-                        guard.entry(k).or_default().extend(vals);
+                        .metric_datapoints
+                        .fetch_add(mstats.datapoints_scanned, Ordering::Relaxed);
+                    if local_overflow > 0 {
+                        state
+                            .metric_overflow_attrs
+                            .fetch_add(local_overflow, Ordering::Relaxed);
+                    }
+                    if local_healthy > 0 {
+                        state
+                            .healthy_metric_datapoints
+                            .fetch_add(local_healthy, Ordering::Relaxed);
+                    }
+                    if !local_vals.is_empty()
+                        && let Ok(mut guard) = state.metric_label_values.lock()
+                    {
+                        for (k, vals) in local_vals {
+                            guard.entry(k).or_default().extend(vals);
+                        }
                     }
                 }
             }
@@ -497,6 +502,7 @@ async fn handle_sink_request(
                 .fetch_add(payload.len() as u64, Ordering::Relaxed);
             if payload.windows(19).any(|w| w == b"4111-1111-1111-1111")
                 || payload.windows(14).any(|w| w == b"alice@corp.com")
+                || payload.windows(17).any(|w| w == b"alice@example.com")
             {
                 state.raw_pii_leaks.fetch_add(1, Ordering::Relaxed);
             }
@@ -2876,6 +2882,7 @@ mod tests {
     }
 
     #[tokio::test]
+    #[allow(clippy::too_many_lines)]
     async fn multi_protocol_bench_modes_run_cleanly_against_live_hallow_sources() {
         let sink = GroundTruthSink::start("127.0.0.1:0".parse().unwrap())
             .await
@@ -2956,6 +2963,77 @@ splunk_hec_token = "bench-tok"
         assert!(prw_json.contains("\"mode\": \"prom-rw\""));
         assert!(prw_json.contains("\"failed_requests\": 0"));
         assert!(prw_json.contains("\"sink_received_datapoints\": 20"));
+
+        // Also test run_cli entrypoints for syslog-tcp, splunk-hec, and prom-rw + failure branches
+        let sys_target = srv.source_addrs.syslog_tcp.unwrap().to_string();
+        let hec_target = format!("http://{http_addr}/services/collector/event");
+        let prw_target = format!("http://{http_addr}/api/v1/write");
+        tokio::task::spawn_blocking(move || {
+            for cli_args in [
+                vec![
+                    "hallow-benchgen",
+                    "--mode",
+                    "syslog-tcp",
+                    "--target",
+                    &sys_target,
+                    "--log-records",
+                    "4",
+                    "--concurrency",
+                    "1",
+                    "--drain-wait-ms",
+                    "10",
+                ],
+                vec![
+                    "hallow-benchgen",
+                    "--mode",
+                    "splunk-hec",
+                    "--target",
+                    &hec_target,
+                    "--auth-header",
+                    "Splunk bench-tok",
+                    "--log-records",
+                    "4",
+                    "--logs-per-batch",
+                    "2",
+                    "--concurrency",
+                    "1",
+                    "--drain-wait-ms",
+                    "10",
+                ],
+                vec![
+                    "hallow-benchgen",
+                    "--mode",
+                    "prom-rw",
+                    "--target",
+                    &prw_target,
+                    "--unique-tags",
+                    "4",
+                    "--datapoints-per-batch",
+                    "2",
+                    "--concurrency",
+                    "1",
+                    "--drain-wait-ms",
+                    "10",
+                ],
+            ] {
+                let args: Vec<OsString> = cli_args.into_iter().map(OsString::from).collect();
+                let mut out = Vec::new();
+                let mut err = Vec::new();
+                assert_eq!(run_cli(args, &mut out, &mut err), ExitCode::SUCCESS);
+                assert!(!out.is_empty());
+            }
+        })
+        .await
+        .unwrap();
+
+        // Failure & small-literal paths
+        let dead_sys = run_syslog_tcp_bench("127.0.0.1:1", 2, 1, None, 0).await;
+        assert!(dead_sys.contains("\"failed_connections\": 1"));
+        let dead_hec = run_splunk_hec_bench("http://127.0.0.1:1/x", None, 2, 2, 1, None, 0).await;
+        assert!(dead_hec.contains("\"failed_requests\": 1"));
+        let dead_prw = run_prom_rw_bench("http://127.0.0.1:1/x", 2, 2, 1, None, 0).await;
+        assert!(dead_prw.contains("\"failed_requests\": 1"));
+        assert!(!snappy_encode_literals_only(b"short").is_empty());
 
         srv.shutdown().await;
         sink.shutdown().await;

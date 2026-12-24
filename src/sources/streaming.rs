@@ -2354,6 +2354,51 @@ mod tests {
             &metrics,
         );
         assert_eq!(metrics.backpressure_drops.load(Ordering::Relaxed), 1);
+
+        // 4. Kafka RPC / SASL error & TLS error paths
+        let k_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let k_addr = k_listener.local_addr().unwrap();
+        let reject_srv = tokio::spawn(async move {
+            if let Ok((mut s, _)) = k_listener.accept().await {
+                let mut lb = [0u8; 4];
+                if s.read_exact(&mut lb).await.is_ok() {
+                    let n = usize::try_from(i32::from_be_bytes(lb)).unwrap_or(0);
+                    let mut req = vec![0u8; n];
+                    let _ = s.read_exact(&mut req).await;
+                    let corr = i32::from_be_bytes([req[4], req[5], req[6], req[7]]);
+                    // Reply with SaslHandshake error code 33 (unsupported mechanism)
+                    let mut resp = Vec::new();
+                    resp.extend_from_slice(&6i32.to_be_bytes());
+                    resp.extend_from_slice(&corr.to_be_bytes());
+                    resp.extend_from_slice(&33i16.to_be_bytes());
+                    let _ = s.write_all(&resp).await;
+                }
+            }
+        });
+        let mut ks = TcpStream::connect(k_addr).await.unwrap();
+        let mut corr = 0;
+        assert!(
+            kafka_authenticate_plain(&mut ks, "c", "u", "p", &mut corr)
+                .await
+                .is_err()
+        );
+        reject_srv.abort();
+
+        let bad_tls_cfg = KafkaSourceConfig {
+            tls_enabled: true,
+            tls: ClientTlsConfig {
+                ca_path: "/nonexistent/ca.pem".to_owned(),
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        let l2 = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let a2 = l2.local_addr().unwrap();
+        assert!(
+            connect_kafka_stream(&bad_tls_cfg, &a2.to_string())
+                .await
+                .is_err()
+        );
         let _ = std::fs::remove_dir_all(&dir);
     }
 }
