@@ -1292,6 +1292,7 @@ mod tests {
     }
 
     #[test]
+    #[allow(clippy::too_many_lines)]
     fn parser_partition_pruning_and_validation_edge_cases() {
         // JSON & TOML parsers
         let json_req = parse_replay_request(
@@ -1332,6 +1333,41 @@ mod tests {
             Some(d1_ns),
             None
         ));
+        assert!(partition_prefix_overlaps_range(
+            "logs/year=2025/month=01/day=15",
+            Some(d1_ns),
+            Some(d2_ns)
+        ));
+        assert!(!partition_prefix_overlaps_range(
+            "logs/year=2025/month=02/day=01",
+            None,
+            Some(d2_ns)
+        ));
+        assert!(partition_prefix_overlaps_range(
+            "no-hive-prefix",
+            Some(1),
+            Some(2)
+        ));
+        assert_eq!(utc_ymdh_to_unix_secs(1960, 1, 1, 0), 0);
+
+        // Plain non-dictionary Arrow column helpers (`dict_str_at` + `dict_bytes_at`)
+        let schema = std::sync::Arc::new(arrow_schema::Schema::new(vec![
+            arrow_schema::Field::new("s", arrow_schema::DataType::Utf8, true),
+            arrow_schema::Field::new("b", arrow_schema::DataType::Binary, true),
+        ]));
+        let rb = RecordBatch::try_new(
+            schema,
+            vec![
+                std::sync::Arc::new(StringArray::from(vec![Some("plain"), None])),
+                std::sync::Arc::new(BinaryArray::from(vec![Some(&b"raw"[..]), None])),
+            ],
+        )
+        .unwrap();
+        assert_eq!(dict_str_at(&rb, "s", 0).as_deref(), Some("plain"));
+        assert_eq!(dict_str_at(&rb, "s", 1), None);
+        assert_eq!(dict_bytes_at(&rb, "b", 0), b"raw");
+        assert_eq!(dict_bytes_at(&rb, "b", 1), b"");
+        assert_eq!(dict_bytes_at(&rb, "missing", 0), b"");
 
         // Destination kind parsing
         for (name, expected) in [

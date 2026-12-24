@@ -1125,6 +1125,33 @@ mod tests {
                 .uri
                 .contains("INSERT+INTO+custom")
         );
+
+        // Transport error retry exhaustion + invalid URI failure path
+        let dead_cfg = DestinationConfig {
+            name: "dead".to_owned(),
+            kind: DestinationKind::Webhook,
+            endpoint: "http://127.0.0.1:1/dead".to_owned(),
+            max_retries: 1,
+            timeout_ms: 200,
+            ..Default::default()
+        };
+        let dead_b = encode_http_destination_batch(&dead_cfg, DestSignal::Logs, &log_wire).unwrap();
+        assert!(matches!(
+            send_http_destination_batch(&client, &dead_cfg, &dead_b).await,
+            HttpDeliverOutcome::Failed { retries: 1, .. }
+        ));
+        let invalid_uri_batch = EncodedHttpBatch {
+            uri: "http://[invalid-uri".to_owned(),
+            content_type: "application/json",
+            content_encoding: None,
+            extra_header: None,
+            body: Bytes::from_static(b"{}"),
+            event_count: 1,
+        };
+        assert!(matches!(
+            send_http_destination_batch(&client, &dead_cfg, &invalid_uri_batch).await,
+            HttpDeliverOutcome::Failed { .. }
+        ));
         srv.abort();
     }
 }

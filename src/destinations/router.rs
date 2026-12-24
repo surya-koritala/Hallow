@@ -1015,16 +1015,93 @@ mod tests {
             router.dispatch(DestSignal::Logs, "payments", &wire);
         }
         // 2. Active-passive failover: `primary_fail` hits dead `addr_b` -> fails over automatically to `backup_c`!
-        router.dispatch(DestSignal::Logs, "sec", &wire);
+        router
+            .dispatch_backpressured(DestSignal::Logs, "sec", &wire)
+            .await;
         // 3. Weighted round-robin: 4 batches across weight 3 (`healthy_a`) + weight 1 (`backup_c`) -> exact 3 + 1!
         for _ in 0..4 {
-            router.dispatch(DestSignal::Logs, "api", &wire);
+            router
+                .dispatch_backpressured(DestSignal::Logs, "api", &wire)
+                .await;
         }
+        // Also exercise dispatch_backpressured on Fanout route + signal mismatch + service mismatch + drop mode
+        router
+            .dispatch_backpressured(DestSignal::Metrics, "payments", &wire)
+            .await;
+        router
+            .dispatch_backpressured(DestSignal::Logs, "nomatch_svc", &wire)
+            .await;
+        let drop_router = DestinationRouter::spawn(&DestinationsConfig {
+            enabled: true,
+            destinations: vec![DestinationConfig {
+                name: "drop_only".to_owned(),
+                kind: DestinationKind::OtlpHttp,
+                endpoint: format!("http://{addr_a}"),
+                on_backpressure: "drop".to_owned(),
+                max_queue_bytes: 64 * 1024,
+                ..Default::default()
+            }],
+            routes: vec![DestinationRouteConfig {
+                name: "fo_drop".to_owned(),
+                match_signal: "traces".to_owned(),
+                match_service: "*".to_owned(),
+                targets: vec!["drop_only".to_owned()],
+                pool_mode: "failover".to_owned(),
+                final_route: true,
+            }],
+        })
+        .unwrap();
+        drop_router
+            .dispatch_backpressured(
+                DestSignal::Traces,
+                "svc",
+                &Bytes::from(vec![0u8; 70 * 1024]),
+            )
+            .await;
+        drop_router.dispatch(DestSignal::Logs, "svc", &wire);
+        drop_router.dispatch(
+            DestSignal::Traces,
+            "svc",
+            &Bytes::from(vec![0u8; 70 * 1024]),
+        );
+        assert_eq!(
+            drop_router
+                .dest_metrics("drop_only")
+                .unwrap()
+                .failovers
+                .load(Ordering::Relaxed),
+            2
+        );
+        drop_router.shutdown().await;
 
         tokio::time::sleep(Duration::from_millis(200)).await;
         assert_eq!(hits_a.load(Ordering::Relaxed), 6); // 3 fanout + 3 weighted
         assert_eq!(hits_b.load(Ordering::Relaxed), 0); // dead!
         assert_eq!(hits_c.load(Ordering::Relaxed), 2); // 1 failover + 1 weighted
+
+        // Also exercise sync `dispatch()` on Weighted & service-mismatch routes
+        let sync_w = DestinationRouter::spawn(&DestinationsConfig {
+            enabled: true,
+            destinations: vec![DestinationConfig {
+                name: "w1".to_owned(),
+                kind: DestinationKind::OtlpHttp,
+                endpoint: format!("http://{addr_a}"),
+                ..Default::default()
+            }],
+            routes: vec![DestinationRouteConfig {
+                name: "rw".to_owned(),
+                match_signal: "logs".to_owned(),
+                match_service: "svc*".to_owned(),
+                targets: vec!["w1".to_owned()],
+                pool_mode: "weighted".to_owned(),
+                final_route: true,
+            }],
+        })
+        .unwrap();
+        sync_w.dispatch(DestSignal::Metrics, "svc1", &wire);
+        sync_w.dispatch(DestSignal::Logs, "other", &wire);
+        sync_w.dispatch(DestSignal::Logs, "svc1", &wire);
+        sync_w.shutdown().await;
         assert_eq!(
             router
                 .dest_metrics("flaky_b")
@@ -1042,16 +1119,27 @@ mod tests {
             1
         );
 
-        // 4. Bring `flaky_b` back to life & replay its DLQ -> 100% (3/3) delivered & drained!
+        // 4. First test DLQ replay while `flaky_b` is STILL DOWN -> failed == 3, objects preserved!
+        let still_down = router.replay_dlq(Some("flaky_b")).await;
+        assert_eq!(still_down.scanned, 3);
+        assert_eq!(still_down.replayed, 0);
+        assert_eq!(still_down.failed, 3);
+        // Non-matching destination filter skips cleanly
+        assert_eq!(router.replay_dlq(Some("nonexistent")).await.scanned, 0);
+        // Corrupt DLQ envelope file increments `failed` safely without crashing
+        std::fs::write(dlq_dir.join("flaky_b/dlq-corrupt.json"), b"not-json").unwrap();
+
+        // Bring `flaky_b` back to life & replay its DLQ -> 3/3 valid batches delivered & drained!
         down_b.store(false, Ordering::Relaxed);
         let replay = router.replay_dlq(Some("flaky_b")).await;
-        assert_eq!(replay.scanned, 3);
+        assert_eq!(replay.scanned, 4);
         assert_eq!(replay.replayed, 3);
-        assert_eq!(replay.failed, 0);
+        assert_eq!(replay.failed, 1);
         assert!(replay.to_json().contains("\"replayed\":3"));
         assert_eq!(hits_b.load(Ordering::Relaxed), 3);
 
-        // Second replay finds empty DLQ (objects deleted after confirmed delivery!)
+        // Remove corrupt file and verify second replay finds empty DLQ (valid objects deleted!)
+        let _ = std::fs::remove_file(dlq_dir.join("flaky_b/dlq-corrupt.json"));
         let replay2 = router.replay_dlq(None).await;
         assert_eq!(replay2.scanned, 0);
 
@@ -1092,6 +1180,9 @@ mod tests {
         let disabled = DestinationRouter::spawn(&DestinationsConfig::default()).unwrap();
         assert!(!disabled.is_enabled());
         disabled.dispatch(DestSignal::Logs, "svc", &Bytes::from_static(b"x"));
+        disabled
+            .dispatch_backpressured(DestSignal::Logs, "svc", &Bytes::from_static(b"x"))
+            .await;
         disabled.shutdown().await;
 
         let all_off = DestinationRouter::spawn(&DestinationsConfig {

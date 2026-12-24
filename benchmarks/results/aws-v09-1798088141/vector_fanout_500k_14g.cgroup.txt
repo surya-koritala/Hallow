@@ -1,0 +1,6 @@
+UNIT=vector-v09-fo
+RESULT=success
+CPU_NS=5275245000
+MEM_PEAK_BYTES=297852928
+oom 0
+oom_kill 0

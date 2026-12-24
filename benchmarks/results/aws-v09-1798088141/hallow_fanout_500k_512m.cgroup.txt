@@ -1,0 +1,34 @@
+hallow_pii_events_scanned_total 500000
+hallow_pii_fields_scanned_total 500000
+hallow_pii_redactions_total 1000000
+hallow_pii_fields_dropped_total 0
+hallow_dest_events_sent_total{dest="dest_splunk",kind="splunk_hec"} 500000
+hallow_dest_batches_sent_total{dest="dest_splunk",kind="splunk_hec"} 1002
+hallow_dest_bytes_sent_total{dest="dest_splunk",kind="splunk_hec"} 90388890
+hallow_dest_failures_total{dest="dest_splunk",kind="splunk_hec"} 0
+hallow_dest_dlq_written_total{dest="dest_splunk",kind="splunk_hec"} 0
+hallow_dest_dlq_replayed_total{dest="dest_splunk",kind="splunk_hec"} 0
+hallow_dest_failovers_total{dest="dest_splunk",kind="splunk_hec"} 0
+hallow_dest_backpressure_drops_total{dest="dest_splunk",kind="splunk_hec"} 0
+hallow_dest_events_sent_total{dest="dest_datadog",kind="datadog_logs"} 500000
+hallow_dest_batches_sent_total{dest="dest_datadog",kind="datadog_logs"} 1002
+hallow_dest_bytes_sent_total{dest="dest_datadog",kind="datadog_logs"} 89889892
+hallow_dest_failures_total{dest="dest_datadog",kind="datadog_logs"} 0
+hallow_dest_dlq_written_total{dest="dest_datadog",kind="datadog_logs"} 0
+hallow_dest_dlq_replayed_total{dest="dest_datadog",kind="datadog_logs"} 0
+hallow_dest_failovers_total{dest="dest_datadog",kind="datadog_logs"} 0
+hallow_dest_backpressure_drops_total{dest="dest_datadog",kind="datadog_logs"} 0
+hallow_dest_events_sent_total{dest="dest_clickhouse",kind="clickhouse"} 500000
+hallow_dest_batches_sent_total{dest="dest_clickhouse",kind="clickhouse"} 1002
+hallow_dest_bytes_sent_total{dest="dest_clickhouse",kind="clickhouse"} 92388890
+hallow_dest_failures_total{dest="dest_clickhouse",kind="clickhouse"} 0
+hallow_dest_dlq_written_total{dest="dest_clickhouse",kind="clickhouse"} 0
+hallow_dest_dlq_replayed_total{dest="dest_clickhouse",kind="clickhouse"} 0
+hallow_dest_failovers_total{dest="dest_clickhouse",kind="clickhouse"} 0
+hallow_dest_backpressure_drops_total{dest="dest_clickhouse",kind="clickhouse"} 0
+UNIT=hallow-v09-fo512
+RESULT=success
+CPU_NS=1835150000
+MEM_PEAK_BYTES=362582016
+oom 0
+oom_kill 0

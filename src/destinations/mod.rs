@@ -1045,5 +1045,32 @@ mod tests {
         assert!(default_otlp.accepts_signal(DestSignal::Traces));
         assert!(default_otlp.accepts_signal(DestSignal::Metrics));
         assert!(default_otlp.accepts_signal(DestSignal::Logs));
+
+        // Unknown protobuf fields & truncated wire inputs across metric extractors
+        let mut unknown_extra = Vec::new();
+        encode_varint(99u64 << 3, &mut unknown_extra);
+        encode_varint(1, &mut unknown_extra);
+
+        let mut dp_extra = unknown_extra.clone();
+        encode_varint((4u64 << 3) | 1, &mut dp_extra);
+        dp_extra.extend_from_slice(&123u64.to_le_bytes());
+        encode_varint((6u64 << 3) | 1, &mut dp_extra);
+        dp_extra.extend_from_slice(&5i64.to_le_bytes());
+
+        let mut g_extra = unknown_extra.clone();
+        crate::wire::append_len_field(1, &dp_extra, &mut g_extra);
+        let mut m_extra = unknown_extra.clone();
+        crate::wire::append_len_field(1, b"m_x", &mut m_extra);
+        crate::wire::append_len_field(5, &g_extra, &mut m_extra);
+        let mut sm_extra = unknown_extra.clone();
+        crate::wire::append_len_field(2, &m_extra, &mut sm_extra);
+        let mut rm_extra = unknown_extra.clone();
+        crate::wire::append_len_field(2, &sm_extra, &mut rm_extra);
+        let mut req_extra = unknown_extra;
+        crate::wire::append_len_field(1, &rm_extra, &mut req_extra);
+        assert_eq!(extract_otlp_metrics(&req_extra).len(), 1);
+        assert!(extract_otlp_metrics(&[0x0A, 0x7F]).is_empty());
+        assert!(read_proto_varint(&[0x80; 12]).is_none());
+        assert_eq!(parse_any_value_str(&[15u8 << 3, 1]), "");
     }
 }

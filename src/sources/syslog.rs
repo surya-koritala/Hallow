@@ -834,5 +834,36 @@ mod tests {
         tls_handle.join().await;
         let _ = std::fs::remove_dir_all(&dir);
         assert_eq!(metrics.syslog_events.load(Ordering::Relaxed), 12);
+
+        // Exercise TCP backpressure retry & shutdown bailout cleanly
+        let (bp_tx, bp_rx) = watch::channel(false);
+        sink.reject.store(true, Ordering::Relaxed);
+        let sink_c = Arc::clone(&sink);
+        tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(6)).await;
+            sink_c.reject.store(false, Ordering::Relaxed);
+        });
+        send_syslog_batch_tcp(
+            Bytes::from_static(b"ok"),
+            1,
+            &(Arc::clone(&sink) as Arc<dyn SourceSink>),
+            &metrics,
+            &bp_rx,
+        )
+        .await;
+        assert_eq!(metrics.syslog_events.load(Ordering::Relaxed), 13);
+
+        // Shutdown cancels backpressure retry and increments backpressure_drops
+        sink.reject.store(true, Ordering::Relaxed);
+        let _ = bp_tx.send(true);
+        send_syslog_batch_tcp(
+            Bytes::from_static(b"drop"),
+            1,
+            &(Arc::clone(&sink) as Arc<dyn SourceSink>),
+            &metrics,
+            &bp_rx,
+        )
+        .await;
+        assert!(metrics.backpressure_drops.load(Ordering::Relaxed) >= 1);
     }
 }

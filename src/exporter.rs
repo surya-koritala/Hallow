@@ -843,5 +843,58 @@ mod tests {
             let d = backoff_delay(attempt, &mut rng);
             assert!(d >= Duration::from_millis(5) && d <= Duration::from_millis(1_005));
         }
+
+        let wal_err = ExporterInitError::Wal(std::io::Error::other("disk"));
+        assert!(wal_err.to_string().contains("disk"));
+        let tls_err = ExporterInitError::from(TlsError::BuildConfig("bad".to_owned()));
+        assert!(!tls_err.to_string().is_empty());
+    }
+
+    #[tokio::test]
+    async fn disabled_hot_export_routes_all_three_signals_to_destinations() {
+        let cfg = HotExportConfig {
+            enabled: false,
+            ..Default::default()
+        };
+        let (handle, task) = try_spawn_hot_exporter(&cfg).unwrap();
+        let prep = handle.prepare_tls_reload(&cfg).unwrap();
+        assert!(format!("{prep:?}").contains("PreparedExporterTls"));
+        handle.commit_tls_reload(prep);
+
+        let router = Arc::new(
+            DestinationRouter::spawn(&crate::destinations::DestinationsConfig {
+                enabled: true,
+                destinations: vec![crate::destinations::DestinationConfig {
+                    name: "sink1".to_owned(),
+                    kind: crate::destinations::DestinationKind::OtlpHttp,
+                    endpoint: "http://127.0.0.1:1".to_owned(),
+                    max_retries: 0,
+                    timeout_ms: 100,
+                    ..Default::default()
+                }],
+                routes: Vec::new(),
+            })
+            .unwrap(),
+        );
+        let handle = handle.with_destinations(Arc::clone(&router));
+        for kind in [ExportKind::Traces, ExportKind::Metrics, ExportKind::Logs] {
+            assert!(handle.try_enqueue(ExportJob {
+                kind,
+                payload: Bytes::from_static(b"x"),
+                item_count: 1,
+            }));
+            assert!(
+                handle
+                    .enqueue_backpressured(ExportJob {
+                        kind,
+                        payload: Bytes::from_static(b"x"),
+                        item_count: 1,
+                    })
+                    .await
+            );
+        }
+        drop(handle);
+        let _ = task.await;
+        router.shutdown().await;
     }
 }

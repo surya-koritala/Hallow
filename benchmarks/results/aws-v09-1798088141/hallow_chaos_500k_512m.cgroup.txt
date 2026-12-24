@@ -1,0 +1,35 @@
+hallow_pii_events_scanned_total 500000
+hallow_pii_fields_scanned_total 500000
+hallow_pii_redactions_total 1000000
+hallow_pii_fields_dropped_total 0
+hallow_dest_events_sent_total{dest="dest_splunk",kind="splunk_hec"} 500000
+hallow_dest_batches_sent_total{dest="dest_splunk",kind="splunk_hec"} 1003
+hallow_dest_bytes_sent_total{dest="dest_splunk",kind="splunk_hec"} 90388890
+hallow_dest_failures_total{dest="dest_splunk",kind="splunk_hec"} 0
+hallow_dest_dlq_written_total{dest="dest_splunk",kind="splunk_hec"} 0
+hallow_dest_dlq_replayed_total{dest="dest_splunk",kind="splunk_hec"} 0
+hallow_dest_failovers_total{dest="dest_splunk",kind="splunk_hec"} 0
+hallow_dest_backpressure_drops_total{dest="dest_splunk",kind="splunk_hec"} 0
+hallow_dest_events_sent_total{dest="dest_datadog",kind="datadog_logs"} 500000
+hallow_dest_batches_sent_total{dest="dest_datadog",kind="datadog_logs"} 1003
+hallow_dest_bytes_sent_total{dest="dest_datadog",kind="datadog_logs"} 89889893
+hallow_dest_failures_total{dest="dest_datadog",kind="datadog_logs"} 0
+hallow_dest_dlq_written_total{dest="dest_datadog",kind="datadog_logs"} 0
+hallow_dest_dlq_replayed_total{dest="dest_datadog",kind="datadog_logs"} 0
+hallow_dest_failovers_total{dest="dest_datadog",kind="datadog_logs"} 0
+hallow_dest_backpressure_drops_total{dest="dest_datadog",kind="datadog_logs"} 0
+hallow_dest_events_sent_total{dest="dest_dead_ch",kind="clickhouse"} 0
+hallow_dest_batches_sent_total{dest="dest_dead_ch",kind="clickhouse"} 0
+hallow_dest_bytes_sent_total{dest="dest_dead_ch",kind="clickhouse"} 0
+hallow_dest_failures_total{dest="dest_dead_ch",kind="clickhouse"} 1003
+hallow_dest_dlq_written_total{dest="dest_dead_ch",kind="clickhouse"} 1003
+hallow_dest_dlq_replayed_total{dest="dest_dead_ch",kind="clickhouse"} 0
+hallow_dest_failovers_total{dest="dest_dead_ch",kind="clickhouse"} 0
+hallow_dest_backpressure_drops_total{dest="dest_dead_ch",kind="clickhouse"} 0
+DLQ_FILES=1003
+UNIT=hallow-v09-ch512
+RESULT=success
+CPU_NS=2207280000
+MEM_PEAK_BYTES=452608000
+oom 0
+oom_kill 0

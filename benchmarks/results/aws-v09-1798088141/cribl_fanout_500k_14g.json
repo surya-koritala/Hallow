@@ -1,0 +1,10 @@
+{
+  "mode": "syslog-tcp",
+  "total_records_sent": 500000,
+  "elapsed_ms": 3551,
+  "records_per_sec": 140805.4,
+  "failed_connections": 0,
+  "sink_received_records": 1500000,
+  "sink_received_bytes": 620321269,
+  "raw_pii_leaks": 12071
+}

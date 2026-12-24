@@ -428,6 +428,50 @@ mod tests {
                 .unwrap()
                 .contains("\"rows_replayed\":0")
         );
+
+        // Unsupported source scheme -> exit code 2
+        let mut out = Vec::new();
+        let mut err = Vec::new();
+        assert_eq!(
+            run(
+                os_args(&[
+                    "hallow",
+                    "replay",
+                    "--source",
+                    "ftp://unsupported",
+                    "--target-kind",
+                    "clickhouse",
+                    "--target-endpoint",
+                    "http://127.0.0.1:8123"
+                ]),
+                &mut out,
+                &mut err
+            ),
+            ExitCode::from(2)
+        );
+        assert!(String::from_utf8(err).unwrap().contains("replay error"));
+
+        // Corrupt parquet file -> non-zero failures -> ExitCode::FAILURE
+        fs::write(dir.join("broken.parquet"), b"not-parquet").unwrap();
+        let mut out = Vec::new();
+        let mut err = Vec::new();
+        assert_eq!(
+            run(
+                os_args(&[
+                    "hallow",
+                    "replay",
+                    "--source",
+                    &uri,
+                    "--target-kind",
+                    "clickhouse",
+                    "--target-endpoint",
+                    "http://127.0.0.1:8123"
+                ]),
+                &mut out,
+                &mut err
+            ),
+            ExitCode::FAILURE
+        );
         let _ = fs::remove_dir_all(&dir);
     }
 

@@ -15,12 +15,14 @@
   <a href="LICENSE"><img src="https://img.shields.io/badge/license-Apache--2.0-blue.svg" alt="Apache-2.0" /></a>
   <img src="https://img.shields.io/badge/rust-1.97%2B-orange.svg" alt="Rust 1.97+" />
   <img src="https://img.shields.io/badge/unsafe-forbidden-brightgreen.svg" alt="#![forbid(unsafe_code)]" />
-  <a href="https://github.com/surya-koritala/Hallow/releases"><img src="https://img.shields.io/badge/release-v0.8.0-111111.svg" alt="v0.8.0" /></a>
+  <a href="https://github.com/surya-koritala/Hallow/releases"><img src="https://img.shields.io/badge/release-v0.9.0-111111.svg" alt="v0.9.0" /></a>
 </p>
 
 ---
 
-**Hallow** is a universal telemetry router & drop-in OTLP/Syslog/HEC/PromRW proxy in a single **~15.3 MiB** Rust binary (`~27 MiB` Distroless image) that sits in front of Datadog, Splunk, Grafana Tempo/Mimir/Loki, Jaeger, or Honeycomb:
+**Hallow** is a universal telemetry router & drop-in OTLP/Syslog/HEC/PromRW proxy in a single **~18.6 MiB** Rust binary (`~34 MB` Distroless image) that sits in front of Datadog, Splunk, ClickHouse, Kafka/Redpanda, Grafana Tempo/Mimir/Loki, Jaeger, or Honeycomb:
+
+- **Full enterprise destination parity, isolated fan-out, DLQ & cold-to-hot replay (`v0.9.0`, 0 C deps):** Native pure-Rust connectors for **19 enterprise destinations** (**Splunk HEC & S2S v3**, **Datadog Logs & Series**, **Elasticsearch/OpenSearch `_bulk`**, **Grafana Loki**, **ClickHouse `JSONEachRow`**, **Prometheus Remote Write**, **pure-Rust Kafka/Redpanda Producer (`Produce v3` Zstd/Gzip `RecordBatch v2` + SASL PLAIN)**, **Syslog RFC 5424/6587**, **Snowflake**, **BigQuery**, **Microsoft Sentinel**, **CrowdStrike LogScale**, **Google SecOps**, **Slack**, **PagerDuty**, **Webhooks**, **OTLP HTTP**), multi-cloud lakes (**S3 / GCS / Azure Blob**, Parquet / NDJSON / CSV / CEF / LEEF, decoupled **Iceberg REST Catalog**), isolated fan-out/weighted/failover routing pools, disk/S3 **Dead-Letter Queues (`POST /-/dlq/replay`)**, and **`hallow replay` / `POST /-/replay`** cold-to-hot Parquet/NDJSON replay — hitting **4.10M–6.02M logs/s** on 3-way simultaneous fan-out (`1.5M / 1.5M` zero-drop delivery, **4.8×–7.1× faster** & **2.9× less CPU** than Vector `v0.64.0`, **29×–43× faster** & **35.6× less CPU** than Cribl Stream `v4.21.2`), **5.49M logs/s** with 100% DLQ isolation inside `512 MiB`, and **904k events/sec** live cold Parquet replay.
 
 - **Hardware-limit silicon engine:** Shared-nothing core-pinned OS trace shards, kernel `SO_REUSEPORT` multi-accept listeners, `mimalloc v3`, pure-Rust SIMD `zlib-rs` (NEON/AVX2), and reusable Zstd decoders — hitting **12.05M spans/s** on a single 8-vCPU VM (**103×–154× faster** than Cribl Stream `v4.21.2` and **11×–21× faster** than Go `otelcol-contrib v0.167.0`) and **8.27M events/s** tri-signal on one node.
 - **Full enterprise source parity (`v0.8.0`, 0 C deps):** Native pure-Rust connectors for **Syslog UDP/TCP/TLS (RFC 5424/3164/6587)**, **Splunk HEC**, **Datadog Logs & Series**, **Elasticsearch/OpenSearch `_bulk`**, **Grafana Loki**, **Webhooks**, **Prometheus Remote Write (Snappy)**, **StatsD/DogStatsD**, **Fluentd/Fluent Bit Forward (MessagePack + ACK)**, **Splunk S2S v3/v4**, **NetFlow v5/v9 & IPFIX**, **pure-Rust Kafka/Redpanda consumer**, **AWS S3+SQS (CloudTrail, VPC Flow Logs, ALB)**, **checkpointed multiline File Tailer**, and **scheduled SaaS REST collectors** (`Okta`, `CrowdStrike`, `GitHub Audit`, `M365/Entra`, `Palo Alto`, `Salesforce`) — hitting **6.25M–6.33M logs/s** on Syslog TCP (**5.6× faster** than Vector), **3.09M–3.16M logs/s** on Splunk HEC (**3.2× faster** than Vector), and **2.73M samples/s** on PromRW Snappy (**25.9× faster**, **41.6× less CPU** than Cribl Stream) with **0 PII leaks** and **0 OOMs** inside `512 MiB`.
@@ -55,7 +57,7 @@
   </picture>
 </p>
 
-Full reports & reproducible scripts: [**v0.8.0 3-Way Multi-Protocol Sources Shootout vs Vector & Cribl**](benchmarks/results/v0.8-sources-shootout.md) · [**v0.7.0 3-Way Transform & PII Shootout vs Vector & Cribl**](benchmarks/results/v0.7-transform-shootout.md) · [**v0.6.0 4-Way Silicon Shootout vs Cribl & OTel**](benchmarks/results/v0.6-silicon-shootout.md) · [v0.1 OOM Shootout](benchmarks/results/v0.1-aws-shootout.md) · [3-Node Cluster Scale](benchmarks/results/v0.3-aws-multinode.md) · [Cardinality Bomb](benchmarks/results/v0.2-cardinality-firewall.md) · [Sustained Soak](benchmarks/results/v0.4-soak-and-prod-proof.md).
+Full reports & reproducible scripts: [**v0.9.0 3-Way Destination Fan-Out, Chaos & Replay Shootout vs Vector & Cribl**](benchmarks/results/v0.9-destinations-shootout.md) · [**v0.8.0 3-Way Multi-Protocol Sources Shootout vs Vector & Cribl**](benchmarks/results/v0.8-sources-shootout.md) · [**v0.7.0 3-Way Transform & PII Shootout vs Vector & Cribl**](benchmarks/results/v0.7-transform-shootout.md) · [**v0.6.0 4-Way Silicon Shootout vs Cribl & OTel**](benchmarks/results/v0.6-silicon-shootout.md) · [v0.1 OOM Shootout](benchmarks/results/v0.1-aws-shootout.md) · [3-Node Cluster Scale](benchmarks/results/v0.3-aws-multinode.md) · [Cardinality Bomb](benchmarks/results/v0.2-cardinality-firewall.md) · [Sustained Soak](benchmarks/results/v0.4-soak-and-prod-proof.md).
 
 ---
 
@@ -96,7 +98,8 @@ GROUP BY 1, 2 ORDER BY spans DESC;
 ## Operations & Docs
 
 - **Config reference:** [`deploy/hallow.example.toml`](deploy/hallow.example.toml)
-- **Admin endpoints (`:9090`):** `GET /healthz`, `GET /readyz`, `GET /metrics`, `POST /-/reload` (plus `SIGHUP`, optional Bearer auth)
+- **Admin endpoints (`:9090`):** `GET /healthz`, `GET /readyz`, `GET /metrics`, `POST /-/reload`, `POST /-/dlq/replay`, `POST /-/replay` (plus `SIGHUP`, optional Bearer auth)
+- **Live real-backend E2E suite:** `./scripts/live_backends_e2e.sh` (real ClickHouse + Grafana Loki + Redpanda + RustFS S3 + live outage DLQ + S3 Parquet replay)
 - **Design docs:** [RFC-0001: Slab Arena & Wire Scanner](docs/rfcs/0001-arena-and-wire-scanner.md) · [ADR-0002: Iceberg Registration](docs/adr/0002-iceberg-rest-catalog.md)
 - **Verify locally:** `./scripts/check.sh` — `#![forbid(unsafe_code)]`, 30M+ ASan fuzz runs, 150+ tests, **95.0%+ line coverage**.
 

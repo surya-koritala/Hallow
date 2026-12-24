@@ -1,0 +1,11 @@
+hallow_cold_tap_spans_written_total 0
+hallow_cold_tap_files_written_total 0
+hallow_cold_tap_raw_bytes_total 206277780
+hallow_cold_tap_parquet_bytes_total 1888750
+hallow_cold_tap_dropped_batches_total 0
+hallow_cold_tap_failed_flushes_total 0
+hallow_cold_tap_retries_total 0
+hallow_cold_tap_logs_written_total 500000
+hallow_cold_tap_log_files_written_total 10
+PARQUET_FILES=10
+PARQUET_BYTES=1889290

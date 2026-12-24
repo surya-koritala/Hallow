@@ -3055,6 +3055,42 @@ splunk_hec_token = "bench-tok"
         assert!(dead_prw.contains("\"failed_requests\": 1"));
         assert!(!snappy_encode_literals_only(b"short").is_empty());
 
+        // Exercise GroundTruthSink /fail (503), zstd Content-Encoding, and multi-destination paths
+        let cli: Client<HttpConnector, Full<Bytes>> =
+            Client::builder(TokioExecutor::new()).build_http();
+        let fail_resp = cli
+            .request(
+                Request::builder()
+                    .method(Method::POST)
+                    .uri(format!("http://{}/fail", sink.addr))
+                    .body(Full::new(Bytes::from_static(b"x")))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(fail_resp.status(), StatusCode::SERVICE_UNAVAILABLE);
+        let zst_body = zstd::stream::encode_all(&b"{\"event\":\"ok\"}\n"[..], 1).unwrap();
+        for p in [
+            "/services/collector/event",
+            "/api/v2/logs",
+            "/loki/api/v1/push",
+            "/_bulk",
+        ] {
+            let r = cli
+                .request(
+                    Request::builder()
+                        .method(Method::POST)
+                        .uri(format!("http://{}{p}", sink.addr))
+                        .header(CONTENT_ENCODING, "zstd")
+                        .body(Full::new(Bytes::from(zst_body.clone())))
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(r.status(), StatusCode::OK);
+        }
+        assert!(sink.snapshot().received_log_records >= 4);
+
         srv.shutdown().await;
         sink.shutdown().await;
     }
