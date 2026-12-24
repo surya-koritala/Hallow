@@ -8,6 +8,7 @@ pub mod cardinality;
 pub mod cluster;
 pub mod cold;
 pub mod config;
+pub mod control;
 pub mod destinations;
 pub mod exporter;
 pub mod framer;

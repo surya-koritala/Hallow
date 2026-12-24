@@ -144,7 +144,7 @@ async fn three_node_cluster_reassembles_100pct_of_randomly_sprayed_traces_with_z
         .await
         .unwrap();
 
-    let nodes = start_3node_cluster(sink.addr).await;
+    let nodes = Box::pin(start_3node_cluster(sink.addr)).await;
 
     let client: Client<HttpConnector, Full<Bytes>> =
         Client::builder(TokioExecutor::new()).build(HttpConnector::new());
@@ -279,7 +279,7 @@ async fn three_node_cluster_survives_midflight_node_kill_with_auto_ring_exclusio
         .await
         .unwrap();
 
-    let mut nodes = start_3node_cluster(sink.addr).await;
+    let mut nodes = Box::pin(start_3node_cluster(sink.addr)).await;
     let client: Client<HttpConnector, Full<Bytes>> =
         Client::builder(TokioExecutor::new()).build(HttpConnector::new());
 

@@ -254,6 +254,7 @@ pub struct HallowConfig {
     pub pipelines: crate::pipeline::PipelinesConfig,
     pub sources: crate::sources::SourcesConfig,
     pub destinations: crate::destinations::DestinationsConfig,
+    pub control_plane: crate::control::ControlPlaneConfig,
 }
 
 /// Inbound server TLS / mutual TLS (mTLS) configuration (`[ingress.tls]`).
@@ -855,6 +856,9 @@ impl HallowConfig {
         if self.destinations != next.destinations {
             diffs.push("destinations settings require a restart".to_owned());
         }
+        if self.control_plane != next.control_plane {
+            diffs.push("control_plane settings require a restart".to_owned());
+        }
         if diffs.is_empty() { Ok(()) } else { Err(diffs) }
     }
 
@@ -877,6 +881,7 @@ impl HallowConfig {
         self.validate_transforms(&mut errors);
         self.validate_sources(&mut errors);
         self.validate_destinations(&mut errors);
+        self.validate_control_plane(&mut errors);
 
         if errors.is_empty() {
             Ok(())
@@ -1459,6 +1464,43 @@ impl HallowConfig {
                 }
             }
         }
+    }
+
+    fn validate_control_plane(&self, errors: &mut Vec<String>) {
+        let cp = &self.control_plane;
+        if !(16..=16_384).contains(&cp.capture_capacity) {
+            errors.push(format!(
+                "control_plane.capture_capacity ({}) must be within 16..=16384",
+                cp.capture_capacity
+            ));
+        }
+        if !(100..=300_000).contains(&cp.heartbeat_interval_ms) {
+            errors.push(format!(
+                "control_plane.heartbeat_interval_ms ({}) must be within 100..=300000",
+                cp.heartbeat_interval_ms
+            ));
+        }
+        if cp.enabled {
+            if !is_valid_http_endpoint(&cp.leader_url) {
+                errors.push(format!(
+                    "control_plane.leader_url ('{}') must be a valid http:// or https:// URL when enabled",
+                    cp.leader_url
+                ));
+            }
+            if !is_safe_node_id(&cp.worker_group) {
+                errors.push(format!(
+                    "control_plane.worker_group ('{}') must be 1..=64 safe ASCII chars [A-Za-z0-9._-]",
+                    cp.worker_group
+                ));
+            }
+            if !is_safe_node_id(&cp.worker_id) {
+                errors.push(format!(
+                    "control_plane.worker_id ('{}') must be 1..=64 safe ASCII chars [A-Za-z0-9._-]",
+                    cp.worker_id
+                ));
+            }
+        }
+        validate_client_tls("control_plane.tls", &cp.tls, errors);
     }
 }
 
