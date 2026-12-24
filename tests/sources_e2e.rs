@@ -20,7 +20,7 @@ use hyper_util::server::conn::auto::Builder as AutoServerBuilder;
 use std::convert::Infallible;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
-use tokio::io::AsyncWriteExt;
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream, UdpSocket};
 
 #[derive(Default)]
@@ -136,6 +136,10 @@ flush_interval_ms = 20
 enabled = true
 addr = "127.0.0.1:0"
 
+[sources.beats]
+enabled = true
+addr = "127.0.0.1:0"
+
 [sources.splunk_s2s]
 enabled = true
 addr = "127.0.0.1:0"
@@ -231,6 +235,28 @@ poll_interval_ms = 25
     fluent_tcp.write_all(&fmsg).await.unwrap();
     fluent_tcp.shutdown().await.unwrap();
 
+    // 5b. Elastic Beats Lumberjack v2 TCP -> /v1/logs + 2A ACK
+    let mut beats_tcp = TcpStream::connect(srv.source_addrs.beats_tcp.unwrap())
+        .await
+        .unwrap();
+    let beats_json =
+        br#"{"service.name":"filebeat-e2e","message":"beats email=alice@example.com"}"#;
+    let mut bwire = Vec::new();
+    bwire.extend_from_slice(b"2W");
+    bwire.extend_from_slice(&1u32.to_be_bytes());
+    bwire.extend_from_slice(b"2J");
+    bwire.extend_from_slice(&7u32.to_be_bytes());
+    bwire.extend_from_slice(&u32::try_from(beats_json.len()).unwrap().to_be_bytes());
+    bwire.extend_from_slice(beats_json);
+    beats_tcp.write_all(&bwire).await.unwrap();
+    let mut back = [0u8; 6];
+    tokio::time::timeout(Duration::from_secs(2), beats_tcp.read_exact(&mut back))
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(back, [b'2', b'A', 0, 0, 0, 7]);
+    beats_tcp.shutdown().await.unwrap();
+
     // 6. NetFlow v5 UDP -> /v1/logs
     let mut v5 = vec![0u8; 72];
     v5[0..2].copy_from_slice(&5u16.to_be_bytes());
@@ -269,6 +295,7 @@ poll_interval_ms = 25
     assert!(prom_body.contains("hallow_source_events_total{source=\"prom_rw\"} 1"));
     assert!(prom_body.contains("hallow_source_events_total{source=\"statsd\"} 1"));
     assert!(prom_body.contains("hallow_source_events_total{source=\"fluent\"} 1"));
+    assert!(prom_body.contains("hallow_source_events_total{source=\"beats\"} 1"));
     assert!(prom_body.contains("hallow_source_events_total{source=\"netflow\"} 1"));
     assert!(prom_body.contains("hallow_source_events_total{source=\"files\"} 1"));
 

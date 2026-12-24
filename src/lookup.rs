@@ -10,6 +10,10 @@
 //! 4. **Bounded TTL Enrichment Cache (`BoundedTtlCache`)**: Fixed-cap in-memory TTL cache
 //!    for external enrichment metadata without unbounded RSS growth.
 
+use crate::k8s_enrich::{
+    CloudMetaConfig, CloudMetadata, K8sEnrichConfig, K8sPodIndex, fetch_cloud_metadata_once,
+    spawn_k8s_pod_poller,
+};
 use crate::tape::{ByteRange, EventTape, FieldValue};
 use memchr::memchr;
 use serde::Deserialize;
@@ -18,7 +22,9 @@ use std::fmt::{self, Write as _};
 use std::fs;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 use std::path::Path;
+use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
+use tokio::sync::watch;
 
 /// Declarative CSV lookup table configuration (`[[lookups.csv]]`).
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
@@ -55,6 +61,10 @@ pub struct LookupsConfig {
     pub csv: Vec<CsvLookupConfig>,
     /// Named Threat-Intel IOC feeds (IPv4/IPv6 CIDRs + domains).
     pub ioc: Vec<IocLookupConfig>,
+    /// Kubernetes Pod & Namespace metadata enrichment (`[lookups.k8s]`).
+    pub k8s: K8sEnrichConfig,
+    /// Cloud instance metadata enrichment (`[lookups.cloud_meta]`).
+    pub cloud_meta: CloudMetaConfig,
 }
 
 /// Errors encountered while loading or validating lookup tables and MMDB files.
@@ -87,6 +97,9 @@ pub struct LookupMetrics {
     pub geoip_hits: AtomicU64,
     pub geoip_misses: AtomicU64,
     pub ioc_hits: AtomicU64,
+    pub k8s_hits: AtomicU64,
+    pub k8s_misses: AtomicU64,
+    pub cloud_meta_hits: AtomicU64,
 }
 
 impl LookupMetrics {
@@ -116,6 +129,21 @@ impl LookupMetrics {
             out,
             "hallow_lookup_ioc_hits_total {}",
             self.ioc_hits.load(Ordering::Relaxed)
+        );
+        let _ = writeln!(
+            out,
+            "hallow_lookup_k8s_hits_total {}",
+            self.k8s_hits.load(Ordering::Relaxed)
+        );
+        let _ = writeln!(
+            out,
+            "hallow_lookup_k8s_misses_total {}",
+            self.k8s_misses.load(Ordering::Relaxed)
+        );
+        let _ = writeln!(
+            out,
+            "hallow_lookup_cloud_meta_hits_total {}",
+            self.cloud_meta_hits.load(Ordering::Relaxed)
         );
     }
 }
@@ -1323,18 +1351,25 @@ impl BoundedTtlCache {
 // 5. Unified Lookup Registry (Hot-Reloadable Snapshot)
 // ============================================================================
 
-/// Immutable compiled registry of CSV tables, `GeoIP2` MMDB readers, and IOC feeds.
+/// Immutable compiled registry of CSV tables, `GeoIP2` MMDB readers, IOC feeds,
+/// Kubernetes pod index snapshots, and cloud instance metadata.
 #[derive(Debug, Default)]
 pub struct LookupRegistry {
     pub geoip_city: Option<MmdbReader>,
     pub geoip_asn: Option<MmdbReader>,
     pub csv_tables: BTreeMap<String, CsvLookupTable>,
     pub ioc_tables: BTreeMap<String, IocTable>,
+    pub k8s_pods: Option<Arc<K8sPodIndex>>,
+    k8s_pods_rx: Option<watch::Receiver<Arc<K8sPodIndex>>>,
+    _k8s_shutdown_tx: Option<watch::Sender<bool>>,
+    pub cloud_meta: Option<CloudMetadata>,
+    cloud_meta_rx: Option<watch::Receiver<Option<CloudMetadata>>>,
     metrics: LookupMetrics,
 }
 
 impl LookupRegistry {
-    /// Load all configured CSV tables, `MaxMind` MMDB databases, and IOC feeds.
+    /// Load all configured CSV tables, `MaxMind` MMDB databases, IOC feeds,
+    /// Kubernetes pod metadata, and cloud instance metadata.
     ///
     /// # Errors
     /// Returns [`LookupError`] if any configured file is unreadable or malformed.
@@ -1362,11 +1397,66 @@ impl LookupRegistry {
             let tbl = IocTable::from_file(Path::new(&i.path))?;
             ioc_tables.insert(i.name.clone(), tbl);
         }
+
+        let mut k8s_pods = None;
+        let mut k8s_pods_rx = None;
+        let mut k8s_shutdown_tx = None;
+        if cfg.k8s.enabled {
+            let initial = if cfg.k8s.static_pods_path.trim().is_empty() {
+                Arc::new(K8sPodIndex::empty())
+            } else {
+                let p = Path::new(cfg.k8s.static_pods_path.trim());
+                Arc::new(
+                    K8sPodIndex::from_file(p).map_err(|message| LookupError::Io {
+                        path: p.display().to_string(),
+                        message,
+                    })?,
+                )
+            };
+            k8s_pods = Some(Arc::clone(&initial));
+            if cfg.k8s.static_pods_path.trim().is_empty()
+                && tokio::runtime::Handle::try_current().is_ok()
+            {
+                let (stx, srx) = watch::channel(false);
+                let (rx, _handle) = spawn_k8s_pod_poller(cfg.k8s.clone(), initial, srx);
+                k8s_pods_rx = Some(rx);
+                k8s_shutdown_tx = Some(stx);
+            }
+        }
+
+        let mut cloud_meta = None;
+        let mut cloud_meta_rx = None;
+        if cfg.cloud_meta.enabled {
+            let static_meta = CloudMetadata::from_config_static(&cfg.cloud_meta);
+            let is_static_only = cfg
+                .cloud_meta
+                .provider
+                .trim()
+                .eq_ignore_ascii_case("static");
+            if static_meta.is_populated() || is_static_only {
+                cloud_meta = Some(static_meta);
+            } else if tokio::runtime::Handle::try_current().is_ok() {
+                let (tx, rx) = watch::channel(None);
+                let meta_cfg = cfg.cloud_meta.clone();
+                tokio::spawn(async move {
+                    if let Ok(discovered) = fetch_cloud_metadata_once(&meta_cfg).await {
+                        let _ = tx.send(Some(discovered));
+                    }
+                });
+                cloud_meta_rx = Some(rx);
+            }
+        }
+
         Ok(Self {
             geoip_city,
             geoip_asn,
             csv_tables,
             ioc_tables,
+            k8s_pods,
+            k8s_pods_rx,
+            _k8s_shutdown_tx: k8s_shutdown_tx,
+            cloud_meta,
+            cloud_meta_rx,
             metrics: LookupMetrics::default(),
         })
     }
@@ -1462,6 +1552,68 @@ impl LookupRegistry {
         let _ = tape.set_str(event_idx, b"threat.category", hit.category);
         self.metrics.ioc_hits.fetch_add(1, Ordering::Relaxed);
         true
+    }
+
+    /// Enrich `event_idx` with Kubernetes Pod & Namespace metadata from the active snapshot.
+    #[allow(clippy::too_many_arguments)]
+    pub fn enrich_k8s(
+        &self,
+        tape: &mut EventTape,
+        event_idx: usize,
+        ip_field: &str,
+        pod_field: &str,
+        ns_field: &str,
+        prefix: &str,
+        include_labels: &[String],
+    ) -> bool {
+        let matched = if let Some(ref rx) = self.k8s_pods_rx {
+            let snap = rx.borrow().clone();
+            snap.enrich_event(
+                tape,
+                event_idx,
+                ip_field,
+                pod_field,
+                ns_field,
+                prefix,
+                include_labels,
+            )
+        } else if let Some(ref pods) = self.k8s_pods {
+            pods.enrich_event(
+                tape,
+                event_idx,
+                ip_field,
+                pod_field,
+                ns_field,
+                prefix,
+                include_labels,
+            )
+        } else {
+            return false;
+        };
+        if matched {
+            self.metrics.k8s_hits.fetch_add(1, Ordering::Relaxed);
+        } else {
+            self.metrics.k8s_misses.fetch_add(1, Ordering::Relaxed);
+        }
+        matched
+    }
+
+    /// Enrich `event_idx` with cached cloud instance metadata (`AWS` / `GCP` / `Azure` / static).
+    pub fn enrich_cloud_meta(&self, tape: &mut EventTape, event_idx: usize, prefix: &str) -> bool {
+        let matched = if let Some(ref meta) = self.cloud_meta {
+            meta.enrich_event(tape, event_idx, prefix)
+        } else if let Some(ref rx) = self.cloud_meta_rx {
+            let guard = rx.borrow();
+            guard
+                .as_ref()
+                .is_some_and(|meta| meta.enrich_event(tape, event_idx, prefix))
+        } else {
+            false
+        };
+        if matched {
+            self.metrics.cloud_meta_hits.fetch_add(1, Ordering::Relaxed);
+        }
+        matched
     }
 }
 
@@ -1923,9 +2075,15 @@ mod tests {
         let csv_p = dir.join("assets.csv");
         let mmdb_p = dir.join("geo.mmdb");
         let ioc_p = dir.join("ioc.csv");
+        let pods_p = dir.join("pods.json");
         fs::write(&csv_p, b"host,team\nweb-01,payments\n").unwrap();
         fs::write(&mmdb_p, build_synthetic_mmdb(28, 6)).unwrap();
         fs::write(&ioc_p, b"198.51.100.0/24,high,c2\n").unwrap();
+        fs::write(
+            &pods_p,
+            br#"{"items":[{"metadata":{"name":"checkout-7b9","namespace":"prod","uid":"u-1","labels":{"app":"checkout"}},"spec":{"nodeName":"ip-10-0-1-9"},"status":{"podIP":"10.244.1.12"}}]}"#,
+        )
+        .unwrap();
 
         let reg = LookupRegistry::load(&LookupsConfig {
             geoip_city_mmdb: mmdb_p.display().to_string(),
@@ -1940,6 +2098,19 @@ mod tests {
                 name: "threat".to_owned(),
                 path: ioc_p.display().to_string(),
             }],
+            k8s: K8sEnrichConfig {
+                enabled: true,
+                static_pods_path: pods_p.display().to_string(),
+                ..K8sEnrichConfig::default()
+            },
+            cloud_meta: CloudMetaConfig {
+                enabled: true,
+                provider: "aws".to_owned(),
+                static_region: "us-east-1".to_owned(),
+                static_zone: "us-east-1a".to_owned(),
+                static_instance_id: "i-0abc123".to_owned(),
+                ..CloudMetaConfig::default()
+            },
         })
         .unwrap();
 
@@ -1947,10 +2118,14 @@ mod tests {
         let ev = tape.push_event(EventKind::Log, 0, 9, b"edge", b"req");
         tape.set_str(ev, b"host", b"web-01");
         tape.set_str(ev, b"client_ip", b"198.51.100.7");
+        tape.set_str(ev, b"pod_ip", b"10.244.1.12");
 
         assert!(reg.enrich_csv("assets", &mut tape, ev, b"host", b"asset."));
         assert!(reg.enrich_geoip(&mut tape, ev, b"client_ip", b"geo."));
         assert!(reg.enrich_ioc("threat", &mut tape, ev, b"client_ip"));
+        assert!(reg.enrich_k8s(&mut tape, ev, "pod_ip", "", "", "k8s.", &["app".to_owned()],));
+        assert!(!reg.enrich_k8s(&mut tape, ev, "missing_ip", "", "", "k8s.", &[]));
+        assert!(reg.enrich_cloud_meta(&mut tape, ev, "cloud."));
         assert_eq!(
             tape.get_str(ev, b"asset.team"),
             Some(b"payments".as_slice())
@@ -1962,12 +2137,24 @@ mod tests {
             Some(FieldValue::Bool(true))
         );
         assert_eq!(tape.get_str(ev, b"threat.category"), Some(b"c2".as_slice()));
+        assert_eq!(tape.get_str(ev, b"k8s.namespace"), Some(b"prod".as_slice()));
+        assert_eq!(
+            tape.get_str(ev, b"k8s.label.app"),
+            Some(b"checkout".as_slice())
+        );
+        assert_eq!(
+            tape.get_str(ev, b"cloud.region"),
+            Some(b"us-east-1".as_slice())
+        );
 
         let mut prom = String::new();
         reg.metrics().render_prometheus(&mut prom);
         assert!(prom.contains("hallow_lookup_csv_hits_total 1"));
         assert!(prom.contains("hallow_lookup_geoip_hits_total 1"));
         assert!(prom.contains("hallow_lookup_ioc_hits_total 1"));
+        assert!(prom.contains("hallow_lookup_k8s_hits_total 1"));
+        assert!(prom.contains("hallow_lookup_k8s_misses_total 1"));
+        assert!(prom.contains("hallow_lookup_cloud_meta_hits_total 1"));
 
         let _ = fs::remove_dir_all(&dir);
     }
@@ -2079,16 +2266,16 @@ mod tests {
         assert!(!empty_reg.enrich_csv("nope", &mut tape, ev, b"k", b""));
         assert!(!empty_reg.enrich_geoip(&mut tape, ev, b"ip", b""));
         assert!(!empty_reg.enrich_ioc("nope", &mut tape, ev, b"ip"));
+        assert!(!empty_reg.enrich_k8s(&mut tape, ev, "pod_ip", "", "", "k8s.", &[]));
+        assert!(!empty_reg.enrich_cloud_meta(&mut tape, ev, "cloud."));
 
         let dir = std::env::temp_dir().join(format!("hallow-lookup-edge-{}", std::process::id()));
         let _ = fs::create_dir_all(&dir);
         let asn_p = dir.join("asn.mmdb");
         fs::write(&asn_p, build_synthetic_mmdb(24, 4)).unwrap();
         let asn_reg = LookupRegistry::load(&LookupsConfig {
-            geoip_city_mmdb: String::new(),
             geoip_asn_mmdb: asn_p.display().to_string(),
-            csv: Vec::new(),
-            ioc: Vec::new(),
+            ..LookupsConfig::default()
         })
         .unwrap();
         assert!(!asn_reg.enrich_geoip(&mut tape, ev, b"no_ip", b"geo."));
@@ -2176,5 +2363,91 @@ mod tests {
         assert!(decode_mmdb_utf8(&[0xC4, 0, 0, 0, 1], 0, &mut 0).is_err());
         assert!(decode_mmdb_uint(&[0x41, b'a'], 0, &mut 0).is_err());
         assert!(decode_mmdb_f64(&[0x41, b'a'], 0, &mut 0).is_err());
+    }
+
+    #[tokio::test]
+    async fn lookup_registry_live_background_k8s_and_cloud_meta_watch_enrichment() {
+        use bytes::Bytes;
+        use http::{Request, Response, StatusCode};
+        use http_body_util::Full;
+        use hyper::body::Incoming;
+        use hyper::service::service_fn;
+        use hyper_util::rt::{TokioExecutor, TokioIo};
+        use hyper_util::server::conn::auto::Builder as AutoServerBuilder;
+        use std::convert::Infallible;
+        use tokio::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let srv = tokio::spawn(async move {
+            loop {
+                let Ok((stream, _)) = listener.accept().await else {
+                    break;
+                };
+                tokio::spawn(async move {
+                    let svc = service_fn(|req: Request<Incoming>| async move {
+                        let path = req.uri().path().to_owned();
+                        let body: &'static [u8] = if path == "/api/v1/pods" {
+                            br#"{"items":[{"metadata":{"name":"api-1","namespace":"prod","uid":"u1"},"spec":{"nodeName":"n1"},"status":{"podIP":"10.9.0.5"}}]}"#
+                        } else if path == "/latest/api/token" {
+                            b"imds-tok"
+                        } else {
+                            br#"{"region":"us-east-2","availabilityZone":"us-east-2a","instanceId":"i-live1","accountId":"123","instanceType":"c7g.2xlarge"}"#
+                        };
+                        let mut r = Response::new(Full::new(Bytes::from_static(body)));
+                        *r.status_mut() = StatusCode::OK;
+                        Ok::<_, Infallible>(r)
+                    });
+                    let _ = AutoServerBuilder::new(TokioExecutor::new())
+                        .serve_connection(TokioIo::new(stream), svc)
+                        .await;
+                });
+            }
+        });
+
+        let reg = LookupRegistry::load(&LookupsConfig {
+            k8s: K8sEnrichConfig {
+                enabled: true,
+                api_server: format!("http://{addr}"),
+                token_path: String::new(),
+                poll_interval_ms: 20,
+                ..K8sEnrichConfig::default()
+            },
+            cloud_meta: CloudMetaConfig {
+                enabled: true,
+                provider: "aws".to_owned(),
+                endpoint: format!("http://{addr}"),
+                ..CloudMetaConfig::default()
+            },
+            ..LookupsConfig::default()
+        })
+        .unwrap();
+
+        tokio::time::sleep(std::time::Duration::from_millis(80)).await;
+        let mut tape = EventTape::default();
+        let ev = tape.push_event(EventKind::Log, 0, 9, b"svc", b"msg");
+        tape.set_str(ev, b"pod_ip", b"10.9.0.5");
+        assert!(reg.enrich_k8s(&mut tape, ev, "pod_ip", "", "", "k8s.", &[]));
+        assert!(reg.enrich_cloud_meta(&mut tape, ev, "cloud."));
+        assert_eq!(tape.get_str(ev, b"k8s.pod.name"), Some(b"api-1".as_slice()));
+        assert_eq!(
+            tape.get_str(ev, b"cloud.region"),
+            Some(b"us-east-2".as_slice())
+        );
+
+        // Missing static pod snapshot returns LookupError::Io
+        assert!(
+            LookupRegistry::load(&LookupsConfig {
+                k8s: K8sEnrichConfig {
+                    enabled: true,
+                    static_pods_path: "/nonexistent/pods.json".to_owned(),
+                    ..K8sEnrichConfig::default()
+                },
+                ..LookupsConfig::default()
+            })
+            .is_err()
+        );
+
+        srv.abort();
     }
 }

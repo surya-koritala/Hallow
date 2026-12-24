@@ -2,7 +2,9 @@ import { For, Show, createEffect, createSignal, onMount } from 'solid-js';
 import {
   apiFetch,
   fmtAgeMs,
+  fmtDateTimeNs,
   fmtNumber,
+  type GitOpsStatus,
   type WorkerGroup,
   type WorkerRow,
 } from '../api';
@@ -31,6 +33,8 @@ const CANARY_STEPS = [10, 25, 50, 100];
 export default function FleetView(props: FleetViewProps) {
   const [groups, setGroups] = createSignal<WorkerGroup[]>([]);
   const [workers, setWorkers] = createSignal<WorkerRow[]>([]);
+  const [gitops, setGitops] = createSignal<GitOpsStatus | null>(null);
+  const [gitopsBusy, setGitopsBusy] = createSignal(false);
   const [selectedGroup, setSelectedGroup] = createSignal('default');
   const [deployVer, setDeployVer] = createSignal(0);
   const [diffText, setDiffText] = createSignal('');
@@ -47,12 +51,14 @@ export default function FleetView(props: FleetViewProps) {
   async function refresh() {
     if (props.mode() !== 'leader') return;
     try {
-      const [gRes, wRes] = await Promise.all([
+      const [gRes, wRes, goRes] = await Promise.all([
         apiFetch<{ groups: WorkerGroup[] }>('/api/v1/groups'),
         apiFetch<{ workers: WorkerRow[] }>('/api/v1/workers'),
+        apiFetch<GitOpsStatus>('/api/v1/gitops/status').catch(() => null),
       ]);
       setGroups(gRes.groups);
       setWorkers(wRes.workers);
+      if (goRes) setGitops(goRes);
       const cur = gRes.groups.find((g) => g.name === selectedGroup()) ?? gRes.groups[0];
       if (cur) {
         setSelectedGroup(cur.name);
@@ -180,6 +186,62 @@ export default function FleetView(props: FleetViewProps) {
     } catch (err) {
       props.onNotify(err instanceof Error ? err.message : String(err), true);
     }
+  }
+
+  async function runGitOpsSync(forceDeploy: boolean) {
+    setGitopsBusy(true);
+    try {
+      const res = await apiFetch<GitOpsStatus>('/api/v1/gitops/sync', {
+        method: 'POST',
+        body: JSON.stringify({
+          group: selectedGroup(),
+          force_deploy: forceDeploy,
+        }),
+      });
+      setGitops(res);
+      props.onNotify(
+        res.state === 'in_sync'
+          ? `GitOps in sync (${res.group}@v${res.active_version})`
+          : `GitOps state: ${res.state} (${res.remote_content_sha256.slice(0, 10)})`,
+      );
+      await refresh();
+    } catch (err) {
+      props.onNotify(err instanceof Error ? err.message : String(err), true);
+    } finally {
+      setGitopsBusy(false);
+    }
+  }
+
+  async function runGitOpsPush() {
+    setGitopsBusy(true);
+    try {
+      const ver = deployVer();
+      const res = await apiFetch<GitOpsStatus>('/api/v1/gitops/push', {
+        method: 'POST',
+        body: JSON.stringify({
+          group: selectedGroup(),
+          version: ver > 0 ? ver : undefined,
+          message: `chore(gitops): push ${selectedGroup()} bundle from Console`,
+        }),
+      });
+      setGitops(res);
+      props.onNotify(
+        `Pushed ${res.group}@v${res.active_version} to ${res.provider}${res.repo ? ` (${res.repo})` : ''}`,
+      );
+      await refresh();
+    } catch (err) {
+      props.onNotify(err instanceof Error ? err.message : String(err), true);
+    } finally {
+      setGitopsBusy(false);
+    }
+  }
+
+  function gitOpsBadge(st: GitOpsStatus): { cls: string; text: string } {
+    if (!st.enabled || st.state === 'disabled') return { cls: 'tag', text: '○ Disabled' };
+    if (st.state === 'in_sync') return { cls: 'tag tag-ok', text: '● In Sync' };
+    if (st.state === 'drifted') return { cls: 'tag tag-warn', text: '▲ Drifted' };
+    if (st.state === 'error') return { cls: 'tag tag-danger', text: '✕ Error' };
+    return { cls: 'tag tag-info', text: `○ ${st.state || 'Idle'}` };
   }
 
   return (
@@ -335,6 +397,88 @@ export default function FleetView(props: FleetViewProps) {
             )}
           </Show>
         </section>
+
+        {/* GitOps Bundle Sync Bar */}
+        <Show when={gitops()}>
+          {(st) => {
+            const badge = () => gitOpsBadge(st());
+            return (
+              <section class="panel">
+                <div class="panel-head">
+                  <div class="row">
+                    <h2 class="panel-title">GitOps Bundle Sync</h2>
+                    <span class={badge().cls} role="status" aria-live="polite">
+                      {badge().text}
+                    </span>
+                    <Show
+                      when={st().enabled}
+                      fallback={
+                        <span class="muted">
+                          Configure <code>[gitops]</code> in <code>leader.toml</code> to sync policy bundles via GitHub, GitLab, or HTTPS.
+                        </span>
+                      }
+                    >
+                      <span class="tag">{st().provider}</span>
+                      <Show when={st().repo}>
+                        <span class="num muted">
+                          {st().repo}@{st().branch}
+                        </span>
+                      </Show>
+                      <Show when={st().remote_blob_sha}>
+                        <span class="tag mono" title={st().remote_blob_sha}>
+                          sha {st().remote_blob_sha.slice(0, 8)}
+                        </span>
+                      </Show>
+                      <Show when={st().last_sync_ns > 0}>
+                        <span class="muted" style="font-size: 11.5px">
+                          Last sync {fmtDateTimeNs(st().last_sync_ns)}
+                        </span>
+                      </Show>
+                    </Show>
+                  </div>
+
+                  <div class="row">
+                    <button
+                      type="button"
+                      class="btn btn-xs"
+                      disabled={!st().enabled || gitopsBusy()}
+                      onClick={() => void runGitOpsSync(false)}
+                    >
+                      {gitopsBusy() ? 'Syncing…' : 'Check Drift'}
+                    </button>
+                    <button
+                      type="button"
+                      class="btn btn-xs btn-primary"
+                      disabled={!st().enabled || gitopsBusy()}
+                      onClick={() => void runGitOpsSync(true)}
+                    >
+                      Sync &amp; Deploy
+                    </button>
+                    <button
+                      type="button"
+                      class="btn btn-xs"
+                      disabled={
+                        !st().enabled ||
+                        gitopsBusy() ||
+                        (activeGroup()?.bundles.length ?? 0) === 0
+                      }
+                      onClick={() => void runGitOpsPush()}
+                    >
+                      Push Bundle
+                    </button>
+                  </div>
+                </div>
+                <Show when={st().last_error}>
+                  <div class="panel-body">
+                    <span class="tag tag-danger" role="alert">
+                      {st().last_error}
+                    </span>
+                  </div>
+                </Show>
+              </section>
+            );
+          }}
+        </Show>
 
         {/* Full-Width Worker Fleet Matrix */}
         <section class="panel">

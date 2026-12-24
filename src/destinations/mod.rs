@@ -45,6 +45,9 @@ pub enum DestinationKind {
     Clickhouse,
     PromRemoteWrite,
     Kafka,
+    Kinesis,
+    Pubsub,
+    EventHubs,
     Syslog,
     Snowflake,
     Bigquery,
@@ -70,6 +73,9 @@ impl DestinationKind {
             Self::Clickhouse => "clickhouse",
             Self::PromRemoteWrite => "prom_remote_write",
             Self::Kafka => "kafka",
+            Self::Kinesis => "kinesis",
+            Self::Pubsub => "pubsub",
+            Self::EventHubs => "event_hubs",
             Self::Syslog => "syslog",
             Self::Snowflake => "snowflake",
             Self::Bigquery => "bigquery",
@@ -239,7 +245,10 @@ impl DestinationConfig {
                 format!("{}.{}", self.database, self.table)
             }
             DestinationKind::Bigquery => self.table.clone(),
-            DestinationKind::Kafka => self.topic.clone(),
+            DestinationKind::Kafka
+            | DestinationKind::Kinesis
+            | DestinationKind::Pubsub
+            | DestinationKind::EventHubs => self.topic.clone(),
             DestinationKind::SplunkHec | DestinationKind::ElasticBulk => self.index.clone(),
             _ => String::new(),
         };
@@ -1043,6 +1052,9 @@ mod tests {
             DestinationKind::Clickhouse,
             DestinationKind::PromRemoteWrite,
             DestinationKind::Kafka,
+            DestinationKind::Kinesis,
+            DestinationKind::Pubsub,
+            DestinationKind::EventHubs,
             DestinationKind::Syslog,
             DestinationKind::Snowflake,
             DestinationKind::Bigquery,

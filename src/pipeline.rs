@@ -225,6 +225,24 @@ pub enum TransformStep {
     },
     /// Zero-copy Threat-Intel IOC CIDR/domain lookup enrichment from `table`.
     EnrichIoc { table: String, field: String },
+    /// Lock-free Kubernetes Pod & Namespace metadata enrichment from `[lookups.k8s]`.
+    EnrichK8s {
+        #[serde(default)]
+        ip_field: String,
+        #[serde(default)]
+        pod_field: String,
+        #[serde(default)]
+        namespace_field: String,
+        #[serde(default = "default_k8s_prefix")]
+        prefix: String,
+        #[serde(default)]
+        include_labels: Vec<String>,
+    },
+    /// Cached cloud instance metadata enrichment (`AWS`/`GCP`/`Azure`/static) from `[lookups.cloud_meta]`.
+    EnrichCloudMeta {
+        #[serde(default = "default_cloud_prefix")]
+        prefix: String,
+    },
     /// Metrics-from-Logs: aggregate matched events into bounded-cardinality OTLP metrics.
     AggregateMetric {
         metric_name: String,
@@ -255,6 +273,14 @@ const fn default_max_suppress_keys() -> usize {
 
 fn default_geo_prefix() -> String {
     "geo.".to_owned()
+}
+
+fn default_k8s_prefix() -> String {
+    "k8s.".to_owned()
+}
+
+fn default_cloud_prefix() -> String {
+    "cloud.".to_owned()
 }
 
 const fn default_max_metric_series() -> usize {
@@ -979,6 +1005,16 @@ enum CompiledOp {
         table: String,
         field: Vec<u8>,
     },
+    EnrichK8s {
+        ip_field: String,
+        pod_field: String,
+        namespace_field: String,
+        prefix: String,
+        include_labels: Vec<String>,
+    },
+    EnrichCloudMeta {
+        prefix: String,
+    },
     AggregateMetric {
         slot: usize,
         value_field: Vec<u8>,
@@ -1233,6 +1269,22 @@ impl PipelineEngine {
             TransformStep::EnrichIoc { table, field } => Ok(CompiledOp::EnrichIoc {
                 table: table.clone(),
                 field: field.as_bytes().to_vec(),
+            }),
+            TransformStep::EnrichK8s {
+                ip_field,
+                pod_field,
+                namespace_field,
+                prefix,
+                include_labels,
+            } => Ok(CompiledOp::EnrichK8s {
+                ip_field: ip_field.clone(),
+                pod_field: pod_field.clone(),
+                namespace_field: namespace_field.clone(),
+                prefix: prefix.clone(),
+                include_labels: include_labels.clone(),
+            }),
+            TransformStep::EnrichCloudMeta { prefix } => Ok(CompiledOp::EnrichCloudMeta {
+                prefix: prefix.clone(),
             }),
             TransformStep::AggregateMetric {
                 metric_name,
@@ -1609,6 +1661,30 @@ impl PipelineEngine {
                 CompiledOp::EnrichIoc { table, field } => {
                     if let Some(reg) = lookups {
                         let _ = reg.enrich_ioc(table, tape, event_idx, field);
+                    }
+                }
+                CompiledOp::EnrichK8s {
+                    ip_field,
+                    pod_field,
+                    namespace_field,
+                    prefix,
+                    include_labels,
+                } => {
+                    if let Some(reg) = lookups {
+                        let _ = reg.enrich_k8s(
+                            tape,
+                            event_idx,
+                            ip_field,
+                            pod_field,
+                            namespace_field,
+                            prefix,
+                            include_labels,
+                        );
+                    }
+                }
+                CompiledOp::EnrichCloudMeta { prefix } => {
+                    if let Some(reg) = lookups {
+                        let _ = reg.enrich_cloud_meta(tape, event_idx, prefix);
                     }
                 }
                 CompiledOp::AggregateMetric {
@@ -2191,12 +2267,16 @@ mod tests {
         let _ = fs::create_dir_all(&dir);
         let csv_p = dir.join("hosts.csv");
         let ioc_p = dir.join("ioc.csv");
+        let pods_p = dir.join("pods.json");
         fs::write(&csv_p, b"host,team\nweb-01,payments\n").unwrap();
         fs::write(&ioc_p, b"198.51.100.0/24,critical,c2\n").unwrap();
+        fs::write(
+            &pods_p,
+            br#"{"items":[{"metadata":{"name":"web-01","namespace":"prod","uid":"uid-w1","labels":{"tier":"frontend"}},"spec":{"nodeName":"node-a"},"status":{"podIP":"10.0.0.42"}}]}"#,
+        )
+        .unwrap();
 
         let lookups = LookupRegistry::load(&LookupsConfig {
-            geoip_city_mmdb: String::new(),
-            geoip_asn_mmdb: String::new(),
             csv: vec![CsvLookupConfig {
                 name: "hosts".to_owned(),
                 path: csv_p.display().to_string(),
@@ -2207,6 +2287,19 @@ mod tests {
                 name: "threat".to_owned(),
                 path: ioc_p.display().to_string(),
             }],
+            k8s: crate::k8s_enrich::K8sEnrichConfig {
+                enabled: true,
+                static_pods_path: pods_p.display().to_string(),
+                ..crate::k8s_enrich::K8sEnrichConfig::default()
+            },
+            cloud_meta: crate::k8s_enrich::CloudMetaConfig {
+                enabled: true,
+                provider: "aws".to_owned(),
+                static_region: "us-west-2".to_owned(),
+                static_instance_id: "i-pipe01".to_owned(),
+                ..crate::k8s_enrich::CloudMetaConfig::default()
+            },
+            ..LookupsConfig::default()
         })
         .unwrap();
 
@@ -2237,6 +2330,8 @@ mod tests {
               { type = "redact_pii" },
               { type = "enrich_csv", table = "hosts", match_field = "host", prefix = "asset." },
               { type = "enrich_ioc", table = "threat", field = "src_ip" },
+              { type = "enrich_k8s", pod_field = "host", include_labels = ["tier"] },
+              { type = "enrich_cloud_meta" },
               { type = "set", field = "env", value = "prod" },
               { type = "set", field = "copied_host", value = "${host}" },
               { type = "copy_field", from = "status", to = "raw_status" },
@@ -2274,6 +2369,15 @@ mod tests {
         assert_eq!(
             tape.get_str(ev, b"owner_team"),
             Some(b"payments".as_slice())
+        );
+        assert_eq!(tape.get_str(ev, b"k8s.namespace"), Some(b"prod".as_slice()));
+        assert_eq!(
+            tape.get_str(ev, b"k8s.label.tier"),
+            Some(b"frontend".as_slice())
+        );
+        assert_eq!(
+            tape.get_str(ev, b"cloud.region"),
+            Some(b"us-west-2".as_slice())
         );
         assert_eq!(tape.get_str(ev, b"env"), Some(b"prod".as_slice()));
         assert_eq!(tape.get_str(ev, b"copied_host"), Some(b"web-01".as_slice()));

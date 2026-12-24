@@ -132,7 +132,8 @@ self_id = "hallow-0"
 # mask_keep_last = 4
 # ff1_key_env = "HALLOW_FF1_KEY_HEX"
 
-# Optional zero-copy CSV tables, MaxMind GeoIP2 MMDBs & Threat-Intel IOC feeds (live-reloadable)
+# Optional zero-copy CSV tables, MaxMind GeoIP2 MMDBs, Threat-Intel IOC feeds,
+# Kubernetes Pod metadata, and Cloud instance metadata (live-reloadable)
 # [lookups]
 # geoip_city_mmdb = "/etc/hallow/GeoLite2-City.mmdb"
 # [[lookups.csv]]
@@ -142,6 +143,13 @@ self_id = "hallow-0"
 # [[lookups.ioc]]
 # name = "threat"
 # path = "/etc/hallow/ioc.csv"
+# [lookups.k8s]
+# enabled = true
+# api_server = "https://kubernetes.default.svc"
+# poll_interval_ms = 15000
+# [lookups.cloud_meta]
+# enabled = true
+# provider = "auto" # auto | aws | gcp | azure | static
 
 # Optional compiled zero-alloc transform pipelines & OCSF/ECS/CIM normalization (live-reloadable)
 # [pipelines]
@@ -214,6 +222,32 @@ enabled = false
 sqs_queue_url = ""
 region = "us-east-1"
 
+[sources.beats]
+enabled = false
+addr = "0.0.0.0:5044"
+default_service = "beats"
+
+[sources.kinesis]
+enabled = false
+stream_name = ""
+region = "us-east-1"
+access_key_id_env = "AWS_ACCESS_KEY_ID"
+secret_access_key_env = "AWS_SECRET_ACCESS_KEY"
+checkpoint_path = "/var/lib/hallow/kinesis-ckpt.json"
+
+[sources.pubsub]
+enabled = false
+subscription = ""
+service_account_json_path = ""
+bearer_token_env = "GCP_ACCESS_TOKEN"
+
+[sources.event_hubs]
+enabled = false
+namespace = ""
+event_hub = ""
+consumer_group = "$Default"
+connection_string_env = "AZURE_EVENT_HUBS_CONN_STR"
+
 [sources.files]
 enabled = false
 paths = ["/var/log/app/*.log"]
@@ -234,7 +268,7 @@ enabled = false
 
 # [[destinations.destinations]]
 # name = "clickhouse_logs"
-# kind = "clickhouse" # otlp_http | splunk_hec | splunk_s2s | datadog_logs | datadog_series | elastic_bulk | loki | clickhouse | prom_remote_write | kafka | syslog | snowflake | bigquery | sentinel | logscale | google_secops | slack | pagerduty | webhook
+# kind = "clickhouse" # otlp_http | splunk_hec | splunk_s2s | datadog_logs | datadog_series | elastic_bulk | loki | clickhouse | prom_remote_write | kafka | syslog | snowflake | bigquery | sentinel | logscale | google_secops | kinesis | pubsub | event_hubs | slack | pagerduty | webhook
 # endpoint = "http://clickhouse:8123"
 # database = "default"
 # table = "hallow_logs"

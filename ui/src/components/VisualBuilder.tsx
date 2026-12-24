@@ -57,6 +57,11 @@ export interface StepModel {
   rate?: number;
   key_field?: string;
   target_field?: string;
+  ip_field?: string;
+  pod_field?: string;
+  namespace_field?: string;
+  prefix?: string;
+  include_labels?: string[];
   /** Preserved fields for advanced TransformStep variants not in the core dropdown. */
   extra?: Record<string, TomlValue>;
 }
@@ -138,11 +143,13 @@ const CORE_STEP_TYPES: ReadonlyArray<{
   { value: 'set', label: 'set — Set Field Value', group: 'Shape' },
   { value: 'redact_pii', label: 'redact_pii — Run PII Firewall', group: 'Comply' },
   { value: 'normalize_schema', label: 'normalize_schema — OCSF / ECS / CIM', group: 'Comply' },
+  { value: 'enrich_k8s', label: 'enrich_k8s — Kubernetes Pod Metadata', group: 'Enrich' },
+  { value: 'enrich_cloud_meta', label: 'enrich_cloud_meta — Cloud Instance Meta', group: 'Enrich' },
   { value: 'serialize_json', label: 'serialize_json — Serialize JSON', group: 'Encode' },
   { value: 'serialize_kv', label: 'serialize_kv — Serialize logfmt', group: 'Encode' },
 ];
 
-const CORE_STEP_GROUPS = ['Parse', 'Route & Drop', 'Shape', 'Comply', 'Encode'] as const;
+const CORE_STEP_GROUPS = ['Parse', 'Route & Drop', 'Shape', 'Comply', 'Enrich', 'Encode'] as const;
 const CORE_STEP_SET = new Set(CORE_STEP_TYPES.map((s) => s.value));
 
 const KNOWN_PII_KEYS = new Set([
@@ -215,6 +222,18 @@ function makeDefaultStep(type: string, id = allocId()): StepModel {
     case 'serialize_json':
     case 'serialize_kv':
       return { id, type, target_field: '' };
+    case 'enrich_k8s':
+      return {
+        id,
+        type,
+        ip_field: 'pod_ip',
+        pod_field: '',
+        namespace_field: '',
+        prefix: 'k8s.',
+        include_labels: ['app'],
+      };
+    case 'enrich_cloud_meta':
+      return { id, type, prefix: 'cloud.' };
     default:
       return { id, type };
   }
@@ -696,6 +715,38 @@ function parseStepObject(obj: { [key: string]: TomlValue }): StepModel {
         ...(Object.keys(rest).length > 0 ? { extra: rest } : {}),
       };
     }
+    case 'enrich_k8s': {
+      const ip_field = asString(rest.ip_field);
+      const pod_field = asString(rest.pod_field);
+      const namespace_field = asString(rest.namespace_field);
+      const prefix = asString(rest.prefix, 'k8s.');
+      const include_labels = asStringArray(rest.include_labels);
+      delete rest.ip_field;
+      delete rest.pod_field;
+      delete rest.namespace_field;
+      delete rest.prefix;
+      delete rest.include_labels;
+      return {
+        id,
+        type,
+        ip_field,
+        pod_field,
+        namespace_field,
+        prefix,
+        include_labels,
+        ...(Object.keys(rest).length > 0 ? { extra: rest } : {}),
+      };
+    }
+    case 'enrich_cloud_meta': {
+      const prefix = asString(rest.prefix, 'cloud.');
+      delete rest.prefix;
+      return {
+        id,
+        type,
+        prefix,
+        ...(Object.keys(rest).length > 0 ? { extra: rest } : {}),
+      };
+    }
     default:
       return {
         id,
@@ -1006,6 +1057,22 @@ function formatStepToml(step: StepModel): string {
     case 'serialize_json':
     case 'serialize_kv':
       pushStrIfNonEmpty('target_field', step.target_field);
+      break;
+    case 'enrich_k8s':
+      pushStrIfNonEmpty('ip_field', step.ip_field);
+      pushStrIfNonEmpty('pod_field', step.pod_field);
+      pushStrIfNonEmpty('namespace_field', step.namespace_field);
+      if (step.prefix && step.prefix !== 'k8s.') {
+        parts.push(`prefix = ${formatTomlString(step.prefix)}`);
+      }
+      if (step.include_labels && step.include_labels.length > 0) {
+        parts.push(`include_labels = ${formatTomlValue(step.include_labels)}`);
+      }
+      break;
+    case 'enrich_cloud_meta':
+      if (step.prefix && step.prefix !== 'cloud.') {
+        parts.push(`prefix = ${formatTomlString(step.prefix)}`);
+      }
       break;
     default:
       break;
@@ -2121,6 +2188,124 @@ export default function VisualBuilder(props: VisualBuilderProps) {
                                   onInput={(e) =>
                                     updateStep(pl().id, step.id, {
                                       target_field: e.currentTarget.value,
+                                    })
+                                  }
+                                  onKeyDown={handleShortcut}
+                                />
+                              </div>
+                            </Show>
+
+                            <Show when={step.type === 'enrich_k8s'}>
+                              <div class="vb-grid-2">
+                                <div class="field">
+                                  <label for={`vb-k8s-ip-${step.id}`}>Pod IP Field</label>
+                                  <input
+                                    id={`vb-k8s-ip-${step.id}`}
+                                    class="input mono"
+                                    type="text"
+                                    autocorrect="off"
+                                    autocapitalize="none"
+                                    spellcheck={false}
+                                    value={step.ip_field ?? ''}
+                                    placeholder="pod_ip"
+                                    onInput={(e) =>
+                                      updateStep(pl().id, step.id, {
+                                        ip_field: e.currentTarget.value,
+                                      })
+                                    }
+                                    onKeyDown={handleShortcut}
+                                  />
+                                </div>
+                                <div class="field">
+                                  <label for={`vb-k8s-pod-${step.id}`}>Pod Name Field</label>
+                                  <input
+                                    id={`vb-k8s-pod-${step.id}`}
+                                    class="input mono"
+                                    type="text"
+                                    autocorrect="off"
+                                    autocapitalize="none"
+                                    spellcheck={false}
+                                    value={step.pod_field ?? ''}
+                                    placeholder="pod_name"
+                                    onInput={(e) =>
+                                      updateStep(pl().id, step.id, {
+                                        pod_field: e.currentTarget.value,
+                                      })
+                                    }
+                                    onKeyDown={handleShortcut}
+                                  />
+                                </div>
+                                <div class="field">
+                                  <label for={`vb-k8s-ns-${step.id}`}>Namespace Field</label>
+                                  <input
+                                    id={`vb-k8s-ns-${step.id}`}
+                                    class="input mono"
+                                    type="text"
+                                    autocorrect="off"
+                                    autocapitalize="none"
+                                    spellcheck={false}
+                                    value={step.namespace_field ?? ''}
+                                    placeholder="namespace"
+                                    onInput={(e) =>
+                                      updateStep(pl().id, step.id, {
+                                        namespace_field: e.currentTarget.value,
+                                      })
+                                    }
+                                    onKeyDown={handleShortcut}
+                                  />
+                                </div>
+                                <div class="field">
+                                  <label for={`vb-k8s-pfx-${step.id}`}>Field Prefix</label>
+                                  <input
+                                    id={`vb-k8s-pfx-${step.id}`}
+                                    class="input mono"
+                                    type="text"
+                                    autocorrect="off"
+                                    autocapitalize="none"
+                                    spellcheck={false}
+                                    value={step.prefix ?? 'k8s.'}
+                                    placeholder="k8s."
+                                    onInput={(e) =>
+                                      updateStep(pl().id, step.id, {
+                                        prefix: e.currentTarget.value,
+                                      })
+                                    }
+                                    onKeyDown={handleShortcut}
+                                  />
+                                </div>
+                              </div>
+                              <div class="field">
+                                <label for={`vb-k8s-lbl-${step.id}`}>
+                                  Include Pod Labels (comma-separated, or <code>*</code>)
+                                </label>
+                                <CommaListInput
+                                  id={`vb-k8s-lbl-${step.id}`}
+                                  label="Kubernetes labels"
+                                  placeholder="app, team, *"
+                                  values={() => step.include_labels ?? []}
+                                  onChange={(include_labels) =>
+                                    updateStep(pl().id, step.id, { include_labels })
+                                  }
+                                  onRunPreview={props.onRunPreview}
+                                />
+                              </div>
+                            </Show>
+
+                            <Show when={step.type === 'enrich_cloud_meta'}>
+                              <div class="field">
+                                <label for={`vb-cloud-pfx-${step.id}`}>Field Prefix</label>
+                                <input
+                                  id={`vb-cloud-pfx-${step.id}`}
+                                  class="input mono"
+                                  type="text"
+                                  autocorrect="off"
+                                  autocapitalize="none"
+                                  spellcheck={false}
+                                  value={step.prefix ?? 'cloud.'}
+                                  placeholder="cloud."
+                                  onInput={(e) =>
+                                    updateStep(pl().id, step.id, {
+                                      prefix: e.currentTarget.value,
                                     })
                                   }
                                   onKeyDown={handleShortcut}

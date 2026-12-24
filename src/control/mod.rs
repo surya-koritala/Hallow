@@ -4,6 +4,7 @@
 
 pub mod auth;
 pub mod fleet;
+pub mod gitops;
 pub mod packs;
 pub mod preview;
 pub mod ui_assets;

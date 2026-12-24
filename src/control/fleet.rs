@@ -4,6 +4,7 @@
 
 use crate::config::{ClientTlsConfig, HallowConfig};
 use crate::control::auth::{Action, AuditLog, AuthConfig, AuthManager, Principal};
+use crate::control::gitops::{GitOpsConfig, GitOpsManager};
 use crate::control::preview::{
     CaptureFilter, LiveCaptureHub, PreviewEngine, parse_preview_request_json,
 };
@@ -92,6 +93,7 @@ pub struct LeaderConfig {
     pub capture_capacity: usize,
     pub auth: AuthConfig,
     pub alerts: AlertingConfig,
+    pub gitops: GitOpsConfig,
     pub tls: ClientTlsConfig,
 }
 
@@ -106,6 +108,7 @@ impl Default for LeaderConfig {
             capture_capacity: 512,
             auth: AuthConfig::default(),
             alerts: AlertingConfig::default(),
+            gitops: GitOpsConfig::default(),
             tls: ClientTlsConfig::default(),
         }
     }
@@ -566,6 +569,7 @@ pub struct FleetManager {
     pub auth: Arc<AuthManager>,
     pub audit: Arc<AuditLog>,
     pub capture: Arc<LiveCaptureHub>,
+    pub gitops: Arc<GitOpsManager>,
     ui_enabled: bool,
 }
 
@@ -579,6 +583,7 @@ impl FleetManager {
         let audit_path = cfg.data_dir.as_ref().map(|d| d.join("audit.jsonl"));
         let audit = Arc::new(AuditLog::open(audit_path)?);
         let capture = Arc::new(LiveCaptureHub::new(cfg.capture_capacity));
+        let gitops = Arc::new(GitOpsManager::new(cfg.gitops.clone())?);
         let http_client = build_http_client(&cfg.tls, false)
             .map_err(|e| format!("failed creating leader HTTP client: {e}"))?;
 
@@ -608,6 +613,7 @@ impl FleetManager {
             auth,
             audit,
             capture,
+            gitops,
             ui_enabled: cfg.ui_enabled,
         })
     }
@@ -1617,6 +1623,98 @@ async fn handle_leader_req(
                 return auth_err_resp(&e);
             }
             json_resp(StatusCode::OK, fleet.groups_json())
+        }
+        (Method::GET, "/api/v1/gitops/status") => {
+            if let Err(e) = fleet.auth.authorize(req.headers(), Action::Read, None) {
+                return auth_err_resp(&e);
+            }
+            json_resp(StatusCode::OK, fleet.gitops.status_json())
+        }
+        (Method::POST, "/api/v1/gitops/sync") => {
+            let headers = req.headers().clone();
+            if let Err(e) = fleet.auth.authorize(&headers, Action::Edit, None) {
+                return auth_err_resp(&e);
+            }
+            let Ok(body) = read_body_bounded(req.into_body(), MAX_API_BODY_BYTES).await else {
+                return json_resp(
+                    StatusCode::BAD_REQUEST,
+                    json_error("gitops sync body too large"),
+                );
+            };
+            let mut group: Option<String> = None;
+            let mut force_deploy = false;
+            if !body.is_empty() {
+                let _ = mini_json::for_each_object_field(&body, |k, v| match k {
+                    "group" => {
+                        let g = mini_json::value_as_string(v);
+                        if !g.trim().is_empty() {
+                            group = Some(g);
+                        }
+                    }
+                    "force_deploy" => force_deploy = v == b"true",
+                    _ => {}
+                });
+            }
+            let p = match fleet
+                .auth
+                .authorize(&headers, Action::Edit, group.as_deref())
+            {
+                Ok(p) => p,
+                Err(e) => return auth_err_resp(&e),
+            };
+            match fleet
+                .gitops
+                .pull_sync(&fleet, &p, group.as_deref(), force_deploy)
+                .await
+            {
+                Ok(st) => json_resp(StatusCode::OK, st.to_json()),
+                Err(msg) => json_resp(StatusCode::BAD_REQUEST, json_error(&msg)),
+            }
+        }
+        (Method::POST, "/api/v1/gitops/push") => {
+            let headers = req.headers().clone();
+            if let Err(e) = fleet.auth.authorize(&headers, Action::Edit, None) {
+                return auth_err_resp(&e);
+            }
+            let Ok(body) = read_body_bounded(req.into_body(), MAX_API_BODY_BYTES).await else {
+                return json_resp(
+                    StatusCode::BAD_REQUEST,
+                    json_error("gitops push body too large"),
+                );
+            };
+            let mut group = "default".to_owned();
+            let mut version: Option<u64> = None;
+            let mut message = String::new();
+            if !body.is_empty() {
+                let _ = mini_json::for_each_object_field(&body, |k, v| match k {
+                    "group" => {
+                        let g = mini_json::value_as_string(v);
+                        if !g.trim().is_empty() {
+                            group = g;
+                        }
+                    }
+                    "version" => {
+                        let parsed = parse_u64_slice(v);
+                        if parsed > 0 {
+                            version = Some(parsed);
+                        }
+                    }
+                    "message" => message = mini_json::value_as_string(v),
+                    _ => {}
+                });
+            }
+            let p = match fleet.auth.authorize(&headers, Action::Edit, Some(&group)) {
+                Ok(p) => p,
+                Err(e) => return auth_err_resp(&e),
+            };
+            match fleet
+                .gitops
+                .push_bundle(&fleet, &p, &group, version, &message)
+                .await
+            {
+                Ok(st) => json_resp(StatusCode::OK, st.to_json()),
+                Err(msg) => json_resp(StatusCode::BAD_REQUEST, json_error(&msg)),
+            }
         }
         (Method::GET, "/api/v1/packs") => {
             if let Err(e) = fleet.auth.authorize(req.headers(), Action::Read, None) {
@@ -3930,6 +4028,126 @@ mod tests {
             .0,
             StatusCode::NOT_FOUND
         );
+
+        // Exercise GitOps status/sync/push endpoints (disabled -> 400; live GenericHttp -> 200)
+        let go_status = call(Method::GET, "/api/v1/gitops/status", None).await;
+        assert_eq!(go_status.0, StatusCode::OK);
+        assert!(go_status.1.contains("\"state\":\"disabled\""));
+        assert_eq!(
+            call(
+                Method::POST,
+                "/api/v1/gitops/sync",
+                Some(r#"{"group":"default","force_deploy":true}"#),
+            )
+            .await
+            .0,
+            StatusCode::BAD_REQUEST
+        );
+        assert_eq!(
+            call(
+                Method::POST,
+                "/api/v1/gitops/push",
+                Some(r#"{"group":"default","version":1,"message":"sync"}"#),
+            )
+            .await
+            .0,
+            StatusCode::BAD_REQUEST
+        );
+
+        let go_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let go_addr = go_listener.local_addr().unwrap();
+        let go_store = Arc::new(Mutex::new("[pii]\nenabled = true\n".to_owned()));
+        let go_store_c = Arc::clone(&go_store);
+        let go_srv = tokio::spawn(async move {
+            loop {
+                let Ok((stream, _)) = go_listener.accept().await else {
+                    break;
+                };
+                let sc = Arc::clone(&go_store_c);
+                tokio::spawn(async move {
+                    let svc = service_fn(move |req: Request<Incoming>| {
+                        let s = Arc::clone(&sc);
+                        async move {
+                            if req.method() == Method::PUT {
+                                let body = req
+                                    .into_body()
+                                    .collect()
+                                    .await
+                                    .map(http_body_util::Collected::to_bytes)
+                                    .unwrap_or_default();
+                                *s.lock().unwrap() = String::from_utf8_lossy(&body).into_owned();
+                                let mut r = Response::new(Full::new(Bytes::new()));
+                                *r.status_mut() = StatusCode::OK;
+                                r.headers_mut().insert(
+                                    http::header::ETAG,
+                                    HeaderValue::from_static("etag-pushed"),
+                                );
+                                return Ok::<_, Infallible>(r);
+                            }
+                            let cur = s.lock().unwrap().clone();
+                            let mut r = Response::new(Full::new(Bytes::from(cur)));
+                            r.headers_mut().insert(
+                                http::header::ETAG,
+                                HeaderValue::from_static("\"etag-v1\""),
+                            );
+                            Ok(r)
+                        }
+                    });
+                    let _ = AutoServerBuilder::new(TokioExecutor::new())
+                        .serve_connection(TokioIo::new(stream), svc)
+                        .await;
+                });
+            }
+        });
+        let go_leader = start_leader(LeaderConfig {
+            bind_addr: SocketAddr::from(([127, 0, 0, 1], 0)),
+            gitops: GitOpsConfig {
+                enabled: true,
+                provider: "generic_http".to_owned(),
+                api_base_url: format!("http://{go_addr}"),
+                path_prefix: "groups".to_owned(),
+                group: "default".to_owned(),
+                auto_deploy: true,
+                ..GitOpsConfig::default()
+            },
+            ..LeaderConfig::default()
+        })
+        .await
+        .unwrap();
+        let go_base = format!("http://{}", go_leader.addr);
+        let go_sync_req = Request::builder()
+            .method(Method::POST)
+            .uri(format!("{go_base}/api/v1/gitops/sync"))
+            .body(Full::new(Bytes::from_static(
+                br#"{"group":"default","force_deploy":true}"#,
+            )))
+            .unwrap();
+        let go_sync_resp = client.request(go_sync_req).await.unwrap();
+        assert_eq!(go_sync_resp.status(), StatusCode::OK);
+        let go_sync_body =
+            String::from_utf8_lossy(&go_sync_resp.into_body().collect().await.unwrap().to_bytes())
+                .into_owned();
+        assert!(
+            go_sync_body.contains("\"state\":\"in_sync\""),
+            "{go_sync_body}"
+        );
+        assert!(go_sync_body.contains("\"active_version\":1"));
+
+        let go_push_req = Request::builder()
+            .method(Method::POST)
+            .uri(format!("{go_base}/api/v1/gitops/push"))
+            .body(Full::new(Bytes::from_static(
+                br#"{"group":"default","version":1,"message":"push v1"}"#,
+            )))
+            .unwrap();
+        let go_push_resp = client.request(go_push_req).await.unwrap();
+        assert_eq!(go_push_resp.status(), StatusCode::OK);
+        let go_push_body =
+            String::from_utf8_lossy(&go_push_resp.into_body().collect().await.unwrap().to_bytes())
+                .into_owned();
+        assert!(go_push_body.contains("\"remote_blob_sha\":\"etag-pushed\""));
+        go_leader.shutdown().await;
+        go_srv.abort();
 
         // Test bind collision error on run_leader_until_signal
         let mut sink_out = Vec::new();
