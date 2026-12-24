@@ -245,6 +245,8 @@ struct SinkState {
     metric_label_values: Mutex<BTreeMap<(String, String), HashSet<u64>>>,
     log_batches: AtomicU64,
     log_records: AtomicU64,
+    log_bytes: AtomicU64,
+    raw_pii_leaks: AtomicU64,
 }
 
 /// Snapshot of ground-truth sink observations.
@@ -260,6 +262,8 @@ pub struct SinkSnapshot {
     pub received_metric_label_cardinalities: BTreeMap<(String, String), usize>,
     pub received_log_batches: u64,
     pub received_log_records: u64,
+    pub received_log_bytes: u64,
+    pub raw_pii_leaks: u64,
 }
 
 impl GroundTruthSink {
@@ -343,6 +347,8 @@ impl GroundTruthSink {
             received_metric_label_cardinalities: label_cards,
             received_log_batches: self.state.log_batches.load(Ordering::Relaxed),
             received_log_records: self.state.log_records.load(Ordering::Relaxed),
+            received_log_bytes: self.state.log_bytes.load(Ordering::Relaxed),
+            raw_pii_leaks: self.state.raw_pii_leaks.load(Ordering::Relaxed),
         }
     }
 
@@ -391,6 +397,7 @@ impl Body for SinkGrpcOk {
     }
 }
 
+#[allow(clippy::too_many_lines)]
 async fn handle_sink_request(
     req: Request<Incoming>,
     state: Arc<SinkState>,
@@ -402,10 +409,21 @@ async fn handle_sink_request(
         .and_then(|v| v.to_str().ok())
         .is_some_and(|ct| ct.starts_with("application/grpc"));
 
+    let is_gzip = req
+        .headers()
+        .get(CONTENT_ENCODING)
+        .and_then(|v| v.to_str().ok())
+        .is_some_and(|v| v.eq_ignore_ascii_case("gzip"));
+
     if let Ok(collected) = req.into_body().collect().await {
         let bytes = collected.to_bytes();
-        let payload = if is_grpc && bytes.len() >= 5 {
+        let mut decoded_gz = Vec::new();
+        let payload: &[u8] = if is_grpc && bytes.len() >= 5 {
             &bytes[5..]
+        } else if is_gzip {
+            let mut dec = flate2::read::GzDecoder::new(bytes.as_ref());
+            let _ = std::io::Read::read_to_end(&mut dec, &mut decoded_gz);
+            &decoded_gz
         } else {
             &bytes[..]
         };
@@ -468,9 +486,24 @@ async fn handle_sink_request(
                     }
                 }
             }
-        } else if path.contains("LogsService") || path.ends_with("/v1/logs") {
+        } else if path.contains("LogsService")
+            || path.ends_with("/v1/logs")
+            || path == "/logs"
+            || path == "/"
+        {
             state.log_batches.fetch_add(1, Ordering::Relaxed);
-            if let Ok(lstats) = scan_export_logs_request(payload, |_| {}) {
+            state
+                .log_bytes
+                .fetch_add(payload.len() as u64, Ordering::Relaxed);
+            if payload.windows(19).any(|w| w == b"4111-1111-1111-1111")
+                || payload.windows(14).any(|w| w == b"alice@corp.com")
+            {
+                state.raw_pii_leaks.fetch_add(1, Ordering::Relaxed);
+            }
+            if payload.starts_with(b"[") || payload.starts_with(b"{") {
+                let n = count_json_log_records(payload);
+                state.log_records.fetch_add(n, Ordering::Relaxed);
+            } else if let Ok(lstats) = scan_export_logs_request(payload, |_| {}) {
                 state
                     .log_records
                     .fetch_add(lstats.logs_scanned, Ordering::Relaxed);
@@ -1711,6 +1744,7 @@ struct BenchCli {
 }
 
 /// Testable CLI entrypoint for `hallow-benchgen`.
+#[allow(clippy::too_many_lines)]
 pub fn run_cli<I, W, E>(args: I, stdout: &mut W, stderr: &mut E) -> ExitCode
 where
     I: IntoIterator<Item = OsString>,
@@ -1805,10 +1839,33 @@ where
                 Some(report.to_json())
             })
         }
+        "transform-logs" => {
+            let params = TransformLogsParams {
+                target_url: cli.target,
+                protocol,
+                total_records: cli.log_records,
+                records_per_batch: cli.logs_per_batch,
+                concurrency: cli.concurrency,
+            };
+            rt.block_on(async {
+                let sink = start_optional_sink(cli.sink_bind, stderr).await?;
+                let report = run_transform_logs_compressed(
+                    &params,
+                    compression,
+                    sink.as_ref(),
+                    cli.drain_wait_ms,
+                )
+                .await;
+                if let Some(s) = sink {
+                    s.shutdown().await;
+                }
+                Some(report.to_json())
+            })
+        }
         other => {
             let _ = writeln!(
                 stderr,
-                "invalid mode '{other}' (expected traces, metrics-bomb, or tri-signal)"
+                "invalid mode '{other}' (expected traces, metrics-bomb, tri-signal, or transform-logs)"
             );
             return ExitCode::from(2);
         }
@@ -1909,6 +1966,220 @@ fn empty_sink_snapshot() -> SinkSnapshot {
         received_metric_label_cardinalities: BTreeMap::new(),
         received_log_batches: 0,
         received_log_records: 0,
+        received_log_bytes: 0,
+        raw_pii_leaks: 0,
+    }
+}
+
+/// Parameters for `--mode transform-logs` (realistic security JSON + PII + CSV enrichment benchmark).
+#[derive(Debug, Clone)]
+pub struct TransformLogsParams {
+    pub target_url: String,
+    pub protocol: ExportProtocol,
+    pub total_records: u64,
+    pub records_per_batch: usize,
+    pub concurrency: usize,
+}
+
+/// Result report for `--mode transform-logs`.
+#[derive(Debug, Clone)]
+pub struct TransformLogsReport {
+    pub protocol: &'static str,
+    pub total_records_sent: u64,
+    pub total_batches_sent: u64,
+    pub elapsed_ms: u64,
+    pub throughput_records_per_sec: f64,
+    pub latency_p50_us: u64,
+    pub latency_p95_us: u64,
+    pub latency_p99_us: u64,
+    pub backpressure_retries: u64,
+    pub failed_requests: u64,
+    pub sink_received_batches: u64,
+    pub sink_received_records: u64,
+    pub sink_received_bytes: u64,
+    pub raw_pii_leaks: u64,
+}
+
+impl TransformLogsReport {
+    /// Serialize transform-logs report as JSON.
+    pub fn to_json(&self) -> String {
+        format!(
+            concat!(
+                "{{\n",
+                "  \"mode\": \"transform-logs\",\n",
+                "  \"protocol\": \"{}\",\n",
+                "  \"total_records_sent\": {},\n",
+                "  \"total_batches_sent\": {},\n",
+                "  \"elapsed_ms\": {},\n",
+                "  \"throughput_records_per_sec\": {:.1},\n",
+                "  \"latency_p50_us\": {},\n",
+                "  \"latency_p95_us\": {},\n",
+                "  \"latency_p99_us\": {},\n",
+                "  \"backpressure_retries\": {},\n",
+                "  \"failed_requests\": {},\n",
+                "  \"sink_received_batches\": {},\n",
+                "  \"sink_received_records\": {},\n",
+                "  \"sink_received_bytes\": {},\n",
+                "  \"raw_pii_leaks\": {}\n",
+                "}}"
+            ),
+            self.protocol,
+            self.total_records_sent,
+            self.total_batches_sent,
+            self.elapsed_ms,
+            self.throughput_records_per_sec,
+            self.latency_p50_us,
+            self.latency_p95_us,
+            self.latency_p99_us,
+            self.backpressure_retries,
+            self.failed_requests,
+            self.sink_received_batches,
+            self.sink_received_records,
+            self.sink_received_bytes,
+            self.raw_pii_leaks,
+        )
+    }
+}
+
+/// Build realistic JSON security log OTLP batches: 10% `healthz` (dropped by filter),
+/// 90% `edge-gw` JSON events with host (`web-01..web-10`), `src_ip`, PII email + PAN, status, and debug blob.
+pub fn build_transform_log_batches(total_records: u64, batch_size: usize) -> Vec<Bytes> {
+    let cap = batch_size.max(1);
+    let mut batches = Vec::new();
+    let mut emitted = 0u64;
+    let mut batch_idx = 0u64;
+    let mut lines: Vec<String> = Vec::with_capacity(cap);
+
+    while emitted < total_records {
+        let chunk = usize::try_from((total_records - emitted).min(cap as u64)).unwrap_or(1);
+        lines.clear();
+        // 1 of every 10 batches is `healthz` (10% dropped), 9 of every 10 are `edge-gw` security JSON.
+        let is_health = batch_idx.is_multiple_of(10);
+        if is_health {
+            for i in 0..chunk {
+                lines.push(format!(r#"{{"path":"/healthz","ok":true,"seq":{i}}}"#));
+            }
+            let refs: Vec<&[u8]> = lines.iter().map(String::as_bytes).collect();
+            batches.push(Bytes::from(encode_synthetic_logs_batch(
+                b"healthz", 9, b"INFO", &refs,
+            )));
+        } else {
+            for i in 0..chunk {
+                let seq = emitted + i as u64;
+                let host_id = (seq % 10) + 1;
+                let ip_last = (seq % 200) + 1;
+                let latency = 12 + (seq % 180);
+                lines.push(format!(
+                    r#"{{"host":"web-{host_id:02}","src_ip":"198.51.100.{ip_last}","user":"alice@corp.com","card":"4111-1111-1111-1111","status":200,"latency_ms":{latency},"debug_blob":"verbose-internal-trace-context-0000{seq}"}}"#
+                ));
+            }
+            let refs: Vec<&[u8]> = lines.iter().map(String::as_bytes).collect();
+            batches.push(Bytes::from(encode_synthetic_logs_batch(
+                b"edge-gw", 13, b"WARN", &refs,
+            )));
+        }
+        emitted += chunk as u64;
+        batch_idx += 1;
+    }
+    batches
+}
+
+/// Run the `--mode transform-logs` shootout workload against any OTLP endpoint.
+#[allow(clippy::cast_precision_loss)]
+pub async fn run_transform_logs_compressed(
+    params: &TransformLogsParams,
+    compression: BenchCompression,
+    sink: Option<&GroundTruthSink>,
+    drain_wait_ms: u64,
+) -> TransformLogsReport {
+    let batches = build_transform_log_batches(params.total_records, params.records_per_batch);
+    let total_batches = batches.len() as u64;
+    let path_suffix = match params.protocol {
+        ExportProtocol::Http => "/v1/logs",
+        ExportProtocol::Grpc => "/opentelemetry.proto.collector.logs.v1.LogsService/Export",
+    };
+    let start = Instant::now();
+    let (mut lats, bp, fails) = spray_batches(
+        std::slice::from_ref(&params.target_url),
+        path_suffix,
+        params.protocol,
+        compression,
+        batches,
+        params.concurrency,
+    )
+    .await;
+    let elapsed_ms = u64::try_from(start.elapsed().as_millis())
+        .unwrap_or(u64::MAX)
+        .max(1);
+    lats.sort_unstable();
+
+    let snap = if let Some(s) = sink {
+        if drain_wait_ms > 0 {
+            tokio::time::sleep(Duration::from_millis(drain_wait_ms)).await;
+        }
+        s.snapshot()
+    } else {
+        empty_sink_snapshot()
+    };
+
+    TransformLogsReport {
+        protocol: match params.protocol {
+            ExportProtocol::Http => "http",
+            ExportProtocol::Grpc => "grpc",
+        },
+        total_records_sent: params.total_records,
+        total_batches_sent: total_batches,
+        elapsed_ms,
+        throughput_records_per_sec: (params.total_records as f64) / (elapsed_ms as f64 / 1000.0),
+        latency_p50_us: percentile(&lats, 0.50),
+        latency_p95_us: percentile(&lats, 0.95),
+        latency_p99_us: percentile(&lats, 0.99),
+        backpressure_retries: bp,
+        failed_requests: fails,
+        sink_received_batches: snap.received_log_batches,
+        sink_received_records: snap.received_log_records,
+        sink_received_bytes: snap.received_log_bytes,
+        raw_pii_leaks: snap.raw_pii_leaks,
+    }
+}
+
+fn count_json_log_records(payload: &[u8]) -> u64 {
+    if payload.starts_with(b"[") {
+        // Count top-level JSON array elements (objects at brace depth 1).
+        let mut depth = 0i32;
+        let mut in_str = false;
+        let mut esc = false;
+        let mut count = 0u64;
+        for &b in payload {
+            if in_str {
+                if esc {
+                    esc = false;
+                } else if b == b'\\' {
+                    esc = true;
+                } else if b == b'"' {
+                    in_str = false;
+                }
+                continue;
+            }
+            match b {
+                b'"' => in_str = true,
+                b'{' => {
+                    if depth == 0 {
+                        count += 1;
+                    }
+                    depth += 1;
+                }
+                b'}' => depth -= 1,
+                _ => {}
+            }
+        }
+        count
+    } else {
+        // NDJSON: count non-empty lines.
+        payload
+            .split(|&b| b == b'\n')
+            .filter(|l| l.iter().any(|b| !b.is_ascii_whitespace()))
+            .count() as u64
     }
 }
 
@@ -2187,5 +2458,32 @@ mod tests {
             ),
             ExitCode::from(2)
         );
+    }
+
+    #[tokio::test]
+    async fn transform_logs_generator_and_json_sink_counter_work_end_to_end() {
+        assert_eq!(
+            count_json_log_records(br#"[{"a":1,"b":{"c":"}x"}},{"a":2}]"#),
+            2
+        );
+        assert_eq!(count_json_log_records(b"{\"a\":1}\n{\"a\":2}\n"), 2);
+
+        let sink = GroundTruthSink::start("127.0.0.1:0".parse().unwrap())
+            .await
+            .unwrap();
+        let params = TransformLogsParams {
+            target_url: format!("http://{}", sink.addr),
+            protocol: ExportProtocol::Http,
+            total_records: 20,
+            records_per_batch: 10,
+            concurrency: 2,
+        };
+        let report =
+            run_transform_logs_compressed(&params, BenchCompression::None, Some(&sink), 50).await;
+        assert_eq!(report.total_records_sent, 20);
+        assert_eq!(report.sink_received_records, 20);
+        assert_eq!(report.raw_pii_leaks, 1); // direct to sink without redaction catches PAN/email!
+        assert!(report.to_json().contains("\"mode\": \"transform-logs\""));
+        sink.shutdown().await;
     }
 }
