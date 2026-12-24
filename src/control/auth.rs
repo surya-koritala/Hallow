@@ -1,7 +1,8 @@
 //! Enterprise RBAC, Pure-Rust JWT/OIDC Verification (`HS256` & `RS256` via `ring`),
+//! mTLS X.509 Client-Certificate RBAC (`CN` / `OU` / `SPIFFE` SAN URI),
 //! Tamper-Evident SHA-256 Hash-Chained Audit Log, and External Secrets Resolver
-//! (`env://`, `file://`, `HashiCorp` `vault://`, AWS Secrets Manager `aws-sm://`)
-//! (`#![forbid(unsafe_code)]`, 0 new crates).
+//! (`env://`, `file://`, `HashiCorp` `vault://`, AWS Secrets Manager `aws-sm://`,
+//! Kubernetes `k8s-secret://`, AWS KMS `aws-kms://`) (`#![forbid(unsafe_code)]`, 0 new crates).
 
 use crate::config::ClientTlsConfig;
 use crate::control::{hex_encode, json_error};
@@ -244,12 +245,303 @@ impl Default for JwtConfig {
     }
 }
 
+/// mTLS X.509 client-certificate identity rule mapping `CN`, `OU`, or `SAN URI` (`SPIFFE`)
+/// to a Control Plane RBAC role and worker-group scopes.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct MtlsRoleRule {
+    /// Exact or wildcard (`prefix*` / `*suffix`) match against Subject Common Name (`CN`).
+    pub match_cn: String,
+    /// Exact or wildcard match against any Subject Organizational Unit (`OU`).
+    pub match_ou: String,
+    /// Exact or wildcard match against any Subject Alternative Name `URI` (e.g. `spiffe://...`).
+    pub match_san_uri: String,
+    pub role: Role,
+    pub groups: Vec<String>,
+}
+
+impl Default for MtlsRoleRule {
+    fn default() -> Self {
+        Self {
+            match_cn: String::new(),
+            match_ou: String::new(),
+            match_san_uri: String::new(),
+            role: Role::Viewer,
+            groups: vec!["*".to_owned()],
+        }
+    }
+}
+
+/// Extracted Subject and SAN attributes from a DER-encoded X.509 v3 client certificate.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct X509ClientIdentity {
+    pub common_name: Option<String>,
+    pub org_units: Vec<String>,
+    pub san_uris: Vec<String>,
+    pub san_dns: Vec<String>,
+}
+
+impl X509ClientIdentity {
+    /// Choose the most specific subject identifier for RBAC & audit logging.
+    pub fn primary_subject(&self) -> String {
+        if let Some(uri) = self.san_uris.first() {
+            return uri.clone();
+        }
+        if let Some(ref cn) = self.common_name {
+            return cn.clone();
+        }
+        if let Some(dns) = self.san_dns.first() {
+            return dns.clone();
+        }
+        "mtls-client".to_owned()
+    }
+}
+
+/// Pure-Rust ASN.1 DER X.509 v3 parser extracting Subject `CN`, `OU`, and `subjectAltName`
+/// `URI`/`DNS` entries without external crates (`#![forbid(unsafe_code)]`).
+///
+/// # Errors
+/// Returns a diagnostic string if the DER structure is truncated or malformed.
+pub fn extract_x509_client_identity(cert_der: &[u8]) -> Result<X509ClientIdentity, String> {
+    let mut pos = 0;
+    let (tag, cert_seq) = read_der_tlv_checked(cert_der, &mut pos)?;
+    if tag != 0x30 {
+        return Err("X.509 certificate root is not an ASN.1 SEQUENCE".to_owned());
+    }
+    let mut cpos = 0;
+    let (tbs_tag, tbs) = read_der_tlv_checked(cert_seq, &mut cpos)?;
+    if tbs_tag != 0x30 {
+        return Err("X.509 TBSCertificate is not an ASN.1 SEQUENCE".to_owned());
+    }
+
+    let mut tpos = 0;
+    // Optional [0] EXPLICIT version
+    if tbs.get(tpos).copied() == Some(0xA0) {
+        let _ = read_der_tlv_checked(tbs, &mut tpos)?;
+    }
+    // serialNumber, signature, issuer, validity
+    for _ in 0..4 {
+        let _ = read_der_tlv_checked(tbs, &mut tpos)?;
+    }
+    // subject (Name ::= SEQUENCE OF RelativeDistinguishedName)
+    let (subj_tag, subj_bytes) = read_der_tlv_checked(tbs, &mut tpos)?;
+    if subj_tag != 0x30 {
+        return Err("X.509 subject is not an ASN.1 SEQUENCE".to_owned());
+    }
+
+    let mut id = X509ClientIdentity::default();
+    parse_x509_name(subj_bytes, &mut id);
+
+    // subjectPublicKeyInfo
+    let _ = read_der_tlv_checked(tbs, &mut tpos)?;
+    // Walk optional fields ([1] issuerUniqueID, [2] subjectUniqueID, [3] extensions)
+    while tpos < tbs.len() {
+        let (ftag, fval) = read_der_tlv_checked(tbs, &mut tpos)?;
+        if ftag == 0xA3 {
+            parse_x509_extensions(fval, &mut id);
+        }
+    }
+    Ok(id)
+}
+
+fn read_der_tlv_checked<'a>(buf: &'a [u8], pos: &mut usize) -> Result<(u8, &'a [u8]), String> {
+    let tag = *buf
+        .get(*pos)
+        .ok_or_else(|| "unexpected EOF reading DER tag".to_owned())?;
+    *pos += 1;
+    let first = *buf
+        .get(*pos)
+        .ok_or_else(|| "unexpected EOF reading DER length".to_owned())?;
+    *pos += 1;
+    let len = if first & 0x80 == 0 {
+        usize::from(first)
+    } else {
+        let nbytes = usize::from(first & 0x7F);
+        if nbytes == 0 || nbytes > 4 {
+            return Err("unsupported ASN.1 DER length encoding".to_owned());
+        }
+        let mut l = 0usize;
+        for _ in 0..nbytes {
+            let b = *buf
+                .get(*pos)
+                .ok_or_else(|| "unexpected EOF reading DER multi-byte length".to_owned())?;
+            *pos += 1;
+            l = (l << 8) | usize::from(b);
+        }
+        l
+    };
+    let end = pos
+        .checked_add(len)
+        .ok_or_else(|| "ASN.1 DER length overflow".to_owned())?;
+    let val = buf
+        .get(*pos..end)
+        .ok_or_else(|| "ASN.1 DER value truncated".to_owned())?;
+    *pos = end;
+    Ok((tag, val))
+}
+
+fn parse_x509_name(name_bytes: &[u8], out: &mut X509ClientIdentity) {
+    // OID 2.5.4.3 (CN): 55 04 03; OID 2.5.4.11 (OU): 55 04 0B
+    const OID_CN: &[u8] = &[0x55, 0x04, 0x03];
+    const OID_OU: &[u8] = &[0x55, 0x04, 0x0B];
+    let mut pos = 0;
+    while pos < name_bytes.len() {
+        let Ok((set_tag, rdn_set)) = read_der_tlv_checked(name_bytes, &mut pos) else {
+            break;
+        };
+        if set_tag != 0x31 {
+            continue;
+        }
+        let mut rpos = 0;
+        while rpos < rdn_set.len() {
+            let Ok((atv_tag, atv)) = read_der_tlv_checked(rdn_set, &mut rpos) else {
+                break;
+            };
+            if atv_tag != 0x30 {
+                continue;
+            }
+            let mut apos = 0;
+            let Ok((oid_tag, oid)) = read_der_tlv_checked(atv, &mut apos) else {
+                continue;
+            };
+            let Ok((_, val)) = read_der_tlv_checked(atv, &mut apos) else {
+                continue;
+            };
+            if oid_tag == 0x06
+                && let Ok(s) = std::str::from_utf8(val)
+            {
+                let trimmed = s.trim();
+                if oid == OID_CN && !trimmed.is_empty() && out.common_name.is_none() {
+                    out.common_name = Some(trimmed.to_owned());
+                } else if oid == OID_OU && !trimmed.is_empty() {
+                    out.org_units.push(trimmed.to_owned());
+                }
+            }
+        }
+    }
+}
+
+fn parse_x509_extensions(ext_wrapper: &[u8], out: &mut X509ClientIdentity) {
+    // OID 2.5.29.17 (subjectAltName): 55 1D 11
+    const OID_SAN: &[u8] = &[0x55, 0x1D, 0x11];
+    let mut wpos = 0;
+    let Ok((seq_tag, exts)) = read_der_tlv_checked(ext_wrapper, &mut wpos) else {
+        return;
+    };
+    if seq_tag != 0x30 {
+        return;
+    }
+    let mut pos = 0;
+    while pos < exts.len() {
+        let Ok((etag, ext_seq)) = read_der_tlv_checked(exts, &mut pos) else {
+            break;
+        };
+        if etag != 0x30 {
+            continue;
+        }
+        let mut epos = 0;
+        let Ok((oid_tag, oid)) = read_der_tlv_checked(ext_seq, &mut epos) else {
+            continue;
+        };
+        if oid_tag != 0x06 || oid != OID_SAN {
+            continue;
+        }
+        // Optional BOOLEAN critical flag before OCTET STRING extnValue
+        let Ok((mut vtag, mut vbytes)) = read_der_tlv_checked(ext_seq, &mut epos) else {
+            continue;
+        };
+        if vtag == 0x01 {
+            let Ok(next) = read_der_tlv_checked(ext_seq, &mut epos) else {
+                continue;
+            };
+            vtag = next.0;
+            vbytes = next.1;
+        }
+        if vtag != 0x04 {
+            continue;
+        }
+        let mut spos = 0;
+        let Ok((gseq_tag, gnames)) = read_der_tlv_checked(vbytes, &mut spos) else {
+            continue;
+        };
+        if gseq_tag != 0x30 {
+            continue;
+        }
+        let mut gpos = 0;
+        while gpos < gnames.len() {
+            let Ok((gtag, gval)) = read_der_tlv_checked(gnames, &mut gpos) else {
+                break;
+            };
+            if let Ok(s) = std::str::from_utf8(gval) {
+                let t = s.trim();
+                if gtag == 0x86 && !t.is_empty() {
+                    // uniformResourceIdentifier [6] IA5String
+                    out.san_uris.push(t.to_owned());
+                } else if gtag == 0x82 && !t.is_empty() {
+                    // dNSName [2] IA5String
+                    out.san_dns.push(t.to_owned());
+                }
+            }
+        }
+    }
+}
+
+fn mtls_pattern_matches(pattern: &str, value: &str) -> bool {
+    let p = pattern.trim();
+    if p.is_empty() || p == "*" {
+        return true;
+    }
+    if let Some(prefix) = p.strip_suffix('*') {
+        value.starts_with(prefix)
+    } else if let Some(suffix) = p.strip_prefix('*') {
+        value.ends_with(suffix)
+    } else {
+        value.eq_ignore_ascii_case(p)
+    }
+}
+
+fn mtls_rule_matches(rule: &MtlsRoleRule, id: &X509ClientIdentity) -> bool {
+    if rule.match_cn.trim().is_empty()
+        && rule.match_ou.trim().is_empty()
+        && rule.match_san_uri.trim().is_empty()
+    {
+        return false;
+    }
+    if !rule.match_cn.trim().is_empty()
+        && !id
+            .common_name
+            .as_deref()
+            .is_some_and(|cn| mtls_pattern_matches(&rule.match_cn, cn))
+    {
+        return false;
+    }
+    if !rule.match_ou.trim().is_empty()
+        && !id
+            .org_units
+            .iter()
+            .any(|ou| mtls_pattern_matches(&rule.match_ou, ou))
+    {
+        return false;
+    }
+    if !rule.match_san_uri.trim().is_empty()
+        && !id
+            .san_uris
+            .iter()
+            .any(|u| mtls_pattern_matches(&rule.match_san_uri, u))
+    {
+        return false;
+    }
+    true
+}
+
 /// Combined Leader / Control Plane authentication & RBAC configuration.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct AuthConfig {
     pub tokens: Vec<TokenRule>,
     pub jwt: JwtConfig,
+    pub mtls_rules: Vec<MtlsRoleRule>,
+    pub saml: crate::control::saml::SamlConfig,
 }
 
 /// URL-safe Base64 encoding without padding (RFC 4648 §5).
@@ -414,10 +706,13 @@ struct ResolvedToken {
     groups: Vec<String>,
 }
 
-/// Compiled thread-safe RBAC & OIDC/JWT authentication manager.
+/// Compiled thread-safe RBAC & OIDC/JWT/SAML/mTLS authentication manager.
 #[derive(Debug)]
 pub struct AuthManager {
     tokens: Vec<ResolvedToken>,
+    mtls_rules: Vec<MtlsRoleRule>,
+    saml: crate::control::saml::SamlConfig,
+    saml_hs256_secret: Option<Vec<u8>>,
     jwt_enabled: bool,
     hs256_secret: Option<Vec<u8>>,
     rsa_keys: RwLock<Vec<(String, Vec<u8>)>>,
@@ -477,8 +772,30 @@ impl AuthManager {
             None
         };
 
+        let mtls_rules = cfg
+            .mtls_rules
+            .iter()
+            .map(|r| {
+                let mut cloned = r.clone();
+                if cloned.groups.is_empty() {
+                    cloned.groups = vec!["*".to_owned()];
+                }
+                cloned
+            })
+            .collect();
+
+        let saml_hs256_secret = if cfg.saml.enabled {
+            resolve_secret(&cfg.saml.session_secret_env, &cfg.saml.session_secret)
+                .map(String::into_bytes)
+        } else {
+            None
+        };
+
         Ok(Self {
             tokens,
+            mtls_rules,
+            saml: cfg.saml.clone(),
+            saml_hs256_secret,
             jwt_enabled: cfg.jwt.enabled,
             hs256_secret,
             rsa_keys: RwLock::new(rsa_keys),
@@ -499,9 +816,27 @@ impl AuthManager {
         })
     }
 
-    /// Returns `true` when at least one static token or JWT provider is configured.
+    /// Returns `true` when at least one static token, JWT, SAML, or mTLS rule is configured.
     pub fn is_enforced(&self) -> bool {
-        !self.tokens.is_empty() || self.jwt_enabled
+        !self.tokens.is_empty()
+            || self.jwt_enabled
+            || self.saml.enabled
+            || !self.mtls_rules.is_empty()
+    }
+
+    /// Access active SAML 2.0 SP configuration.
+    pub const fn saml_config(&self) -> &crate::control::saml::SamlConfig {
+        &self.saml
+    }
+
+    /// Returns `true` when mTLS client-certificate RBAC rules are configured.
+    pub fn mtls_enabled(&self) -> bool {
+        !self.mtls_rules.is_empty()
+    }
+
+    /// Returns `true` when OIDC/JWT verification is enabled.
+    pub const fn jwt_enabled(&self) -> bool {
+        self.jwt_enabled
     }
 
     /// Fetch and refresh RSA public keys from the configured OIDC `jwks_url`.
@@ -554,6 +889,19 @@ impl AuthManager {
     /// # Errors
     /// Returns [`AuthError::Unauthorized`] when credentials are missing or invalid.
     pub fn authenticate(&self, headers: &HeaderMap) -> Result<Principal, AuthError> {
+        self.authenticate_with_peer_cert(headers, None)
+    }
+
+    /// Authenticate an HTTP request using Bearer/Token headers OR a verified mTLS peer X.509
+    /// certificate (`CN` / `OU` / `SPIFFE` SAN URI matched against `mtls_rules`).
+    ///
+    /// # Errors
+    /// Returns [`AuthError::Unauthorized`] when neither headers nor peer cert satisfy any rule.
+    pub fn authenticate_with_peer_cert(
+        &self,
+        headers: &HeaderMap,
+        peer_cert_der: Option<&[u8]>,
+    ) -> Result<Principal, AuthError> {
         if !self.is_enforced() {
             return Ok(Principal {
                 subject: "local-admin".to_owned(),
@@ -562,25 +910,49 @@ impl AuthManager {
                 auth_method: "open".to_owned(),
             });
         }
-        let Some(token) = extract_token(headers) else {
-            return Err(AuthError::Unauthorized(
-                "missing Bearer token or X-Hallow-Token header".to_owned(),
-            ));
-        };
-        for rule in &self.tokens {
-            if constant_time_eq(token.as_bytes(), rule.token.as_bytes()) {
-                return Ok(Principal {
-                    subject: rule.subject.clone(),
-                    role: rule.role,
-                    groups: rule.groups.clone(),
-                    auth_method: "token".to_owned(),
-                });
+        if let Some(token) = extract_token(headers) {
+            for rule in &self.tokens {
+                if constant_time_eq(token.as_bytes(), rule.token.as_bytes()) {
+                    return Ok(Principal {
+                        subject: rule.subject.clone(),
+                        role: rule.role,
+                        groups: rule.groups.clone(),
+                        auth_method: "token".to_owned(),
+                    });
+                }
             }
+            if (self.jwt_enabled || self.saml.enabled)
+                && token.bytes().filter(|&b| b == b'.').count() == 2
+            {
+                return self.verify_jwt(token);
+            }
+            return Err(AuthError::Unauthorized("invalid credentials".to_owned()));
         }
-        if self.jwt_enabled && token.bytes().filter(|&b| b == b'.').count() == 2 {
-            return self.verify_jwt(token);
+        if !self.mtls_rules.is_empty()
+            && let Some(cert_der) = peer_cert_der
+        {
+            let id = extract_x509_client_identity(cert_der).map_err(|e| {
+                AuthError::Unauthorized(format!("invalid mTLS client certificate: {e}"))
+            })?;
+            for rule in &self.mtls_rules {
+                if mtls_rule_matches(rule, &id) {
+                    return Ok(Principal {
+                        subject: id.primary_subject(),
+                        role: rule.role,
+                        groups: rule.groups.clone(),
+                        auth_method: "mtls".to_owned(),
+                    });
+                }
+            }
+            return Err(AuthError::Unauthorized(format!(
+                "mTLS client certificate '{}' matched no RBAC rule",
+                id.primary_subject()
+            )));
         }
-        Err(AuthError::Unauthorized("invalid credentials".to_owned()))
+        Err(AuthError::Unauthorized(
+            "missing Bearer token, X-Hallow-Token header, or authorized mTLS client certificate"
+                .to_owned(),
+        ))
     }
 
     /// Authenticate AND enforce RBAC role & worker-group scope in one call.
@@ -593,7 +965,21 @@ impl AuthManager {
         action: Action,
         group: Option<&str>,
     ) -> Result<Principal, AuthError> {
-        let principal = self.authenticate(headers)?;
+        self.authorize_with_peer_cert(headers, None, action, group)
+    }
+
+    /// Authenticate (with optional verified mTLS peer certificate) AND enforce RBAC role & group scope.
+    ///
+    /// # Errors
+    /// Returns `401 Unauthorized` on bad credentials or `403 Forbidden` on insufficient permissions.
+    pub fn authorize_with_peer_cert(
+        &self,
+        headers: &HeaderMap,
+        peer_cert_der: Option<&[u8]>,
+        action: Action,
+        group: Option<&str>,
+    ) -> Result<Principal, AuthError> {
+        let principal = self.authenticate_with_peer_cert(headers, peer_cert_der)?;
         if !principal.allows(action, group) {
             return Err(AuthError::Forbidden(format!(
                 "principal '{}' (role={}) is not permitted to perform {:?} on group '{}'",
@@ -633,17 +1019,38 @@ impl AuthManager {
         }
 
         let signing_input = format!("{h_b64}.{p_b64}");
+        let mut verified_as_saml = false;
         match alg.as_str() {
             "HS256" => {
-                let Some(ref secret) = self.hs256_secret else {
+                let mut ok = false;
+                if self.jwt_enabled
+                    && let Some(ref secret) = self.hs256_secret
+                {
+                    let key = hmac::Key::new(hmac::HMAC_SHA256, secret);
+                    if hmac::verify(&key, signing_input.as_bytes(), &sig_bytes).is_ok() {
+                        ok = true;
+                    }
+                }
+                if !ok
+                    && self.saml.enabled
+                    && let Some(ref ssec) = self.saml_hs256_secret
+                {
+                    let key = hmac::Key::new(hmac::HMAC_SHA256, ssec);
+                    if hmac::verify(&key, signing_input.as_bytes(), &sig_bytes).is_ok() {
+                        ok = true;
+                        verified_as_saml = true;
+                    }
+                }
+                if !ok {
+                    if self.hs256_secret.is_none() && self.saml_hs256_secret.is_none() {
+                        return Err(AuthError::Unauthorized(
+                            "HS256 JWT verification is not configured".to_owned(),
+                        ));
+                    }
                     return Err(AuthError::Unauthorized(
-                        "HS256 JWT verification is not configured".to_owned(),
+                        "invalid HS256 JWT signature".to_owned(),
                     ));
-                };
-                let key = hmac::Key::new(hmac::HMAC_SHA256, secret);
-                hmac::verify(&key, signing_input.as_bytes(), &sig_bytes).map_err(|_| {
-                    AuthError::Unauthorized("invalid HS256 JWT signature".to_owned())
-                })?;
+                }
             }
             "RS256" => {
                 let keys = self
@@ -677,13 +1084,15 @@ impl AuthManager {
             }
         }
 
-        self.parse_and_validate_claims(&payload_bytes, &alg)
+        self.parse_and_validate_claims(&payload_bytes, &alg, verified_as_saml)
     }
 
+    #[allow(clippy::too_many_lines)]
     fn parse_and_validate_claims(
         &self,
         payload_bytes: &[u8],
         alg: &str,
+        verified_as_saml: bool,
     ) -> Result<Principal, AuthError> {
         let mut sub = String::new();
         let mut iss = String::new();
@@ -754,11 +1163,22 @@ impl AuthManager {
         {
             return Err(AuthError::Unauthorized("JWT is not yet valid".to_owned()));
         }
-        if !self.issuer.is_empty() && iss != self.issuer {
-            return Err(AuthError::Unauthorized("JWT issuer mismatch".to_owned()));
-        }
-        if !self.audience.is_empty() && !aud_list.iter().any(|a| a == &self.audience) {
-            return Err(AuthError::Unauthorized("JWT audience mismatch".to_owned()));
+        if verified_as_saml {
+            if !self.saml.entity_id.trim().is_empty()
+                && !iss.is_empty()
+                && iss != self.saml.entity_id.trim()
+            {
+                return Err(AuthError::Unauthorized(
+                    "SAML session JWT issuer mismatch".to_owned(),
+                ));
+            }
+        } else {
+            if !self.issuer.is_empty() && iss != self.issuer {
+                return Err(AuthError::Unauthorized("JWT issuer mismatch".to_owned()));
+            }
+            if !self.audience.is_empty() && !aud_list.iter().any(|a| a == &self.audience) {
+                return Err(AuthError::Unauthorized("JWT audience mismatch".to_owned()));
+            }
         }
 
         let role = Role::parse(&role_str).unwrap_or(Role::Viewer);
@@ -773,7 +1193,11 @@ impl AuthManager {
             },
             role,
             groups,
-            auth_method: format!("jwt:{alg}"),
+            auth_method: if verified_as_saml {
+                "saml".to_owned()
+            } else {
+                format!("jwt:{alg}")
+            },
         })
     }
 }
@@ -1224,7 +1648,8 @@ where
 // 4. Enterprise Secrets Resolver (`env://`, `file://`, `vault://`, `aws-sm://`)
 // ============================================================================
 
-/// Configuration for external secret backends.
+/// Configuration for external secret backends (`Vault`, AWS `Secrets Manager`,
+/// AWS `KMS`, and Kubernetes Secrets).
 #[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct SecretsConfig {
@@ -1233,16 +1658,27 @@ pub struct SecretsConfig {
     /// `HashiCorp` Vault token (prefer `vault_token_env`).
     pub vault_token: String,
     pub vault_token_env: String,
-    /// AWS region for `aws-sm://` `SigV4` signing (e.g. `us-east-1`).
+    /// AWS region for `aws-sm://` and `aws-kms://` `SigV4` signing (e.g. `us-east-1`).
     pub aws_region: String,
     /// Optional custom AWS Secrets Manager endpoint override (for local testing / VPC endpoints).
     pub aws_endpoint: String,
+    /// Optional custom AWS KMS endpoint override (for local testing / VPC endpoints).
+    pub aws_kms_endpoint: String,
     pub aws_access_key_id: String,
     pub aws_access_key_id_env: String,
     pub aws_secret_access_key: String,
     pub aws_secret_access_key_env: String,
     pub aws_session_token: String,
     pub aws_session_token_env: String,
+    /// Kubernetes API server URL for `k8s-secret://` (default `https://kubernetes.default.svc`).
+    pub k8s_api_url: String,
+    /// Kubernetes `ServiceAccount` bearer token (prefer `k8s_token_env` or `k8s_token_path`).
+    pub k8s_token: String,
+    pub k8s_token_env: String,
+    /// Path to projected `ServiceAccount` token (defaults to `/var/run/secrets/kubernetes.io/serviceaccount/token`).
+    pub k8s_token_path: String,
+    /// Optional local directory containing mounted Kubernetes Secrets (`<dir>/<ns>/<name>/<key>`).
+    pub k8s_secret_mount_dir: String,
     pub tls: ClientTlsConfig,
 }
 
@@ -1339,6 +1775,10 @@ impl SecretsResolver {
             self.resolve_vault(vault_spec).await?
         } else if let Some(aws_spec) = s.strip_prefix("aws-sm://") {
             self.resolve_aws_sm(aws_spec).await?
+        } else if let Some(k8s_spec) = s.strip_prefix("k8s-secret://") {
+            self.resolve_k8s_secret(k8s_spec).await?
+        } else if let Some(kms_spec) = s.strip_prefix("aws-kms://") {
+            self.resolve_aws_kms(kms_spec).await?
         } else {
             return Ok(s.to_owned());
         };
@@ -1498,6 +1938,223 @@ impl SecretsResolver {
         } else {
             Ok(raw_secret)
         }
+    }
+
+    async fn resolve_k8s_secret(&self, spec: &str) -> Result<String, String> {
+        let mut parts = spec.trim().splitn(3, '/');
+        let (Some(ns), Some(name), Some(key)) = (parts.next(), parts.next(), parts.next()) else {
+            return Err(
+                "k8s-secret:// URI must have format k8s-secret://namespace/name/key".to_owned(),
+            );
+        };
+        if ns.is_empty()
+            || name.is_empty()
+            || key.is_empty()
+            || ns.contains("..")
+            || name.contains("..")
+            || key.contains("..")
+        {
+            return Err("invalid k8s-secret:// namespace, name, or key".to_owned());
+        }
+
+        // Fast path: projected Secret volume mount (`<mount_dir>/<ns>/<name>/<key>` or `<mount_dir>/<name>/<key>`).
+        let mount_dir = self.cfg.k8s_secret_mount_dir.trim();
+        if !mount_dir.is_empty() {
+            let candidates = [
+                Path::new(mount_dir).join(ns).join(name).join(key),
+                Path::new(mount_dir).join(name).join(key),
+            ];
+            for path in candidates {
+                if path.is_file() {
+                    let bytes = fs::read(&path).map_err(|e| {
+                        format!(
+                            "failed reading mounted K8s secret '{}': {e}",
+                            path.display()
+                        )
+                    })?;
+                    if bytes.len() > MAX_SECRET_FILE_BYTES {
+                        return Err("mounted K8s secret exceeds 64KiB limit".to_owned());
+                    }
+                    return String::from_utf8(bytes)
+                        .map(|s| s.trim().to_owned())
+                        .map_err(|_| "mounted K8s secret is not valid UTF-8".to_owned());
+                }
+            }
+        }
+
+        // Live Kubernetes Secret API fallback (`GET /api/v1/namespaces/{ns}/secrets/{name}`).
+        let base = if self.cfg.k8s_api_url.trim().is_empty() {
+            "https://kubernetes.default.svc"
+        } else {
+            self.cfg.k8s_api_url.trim().trim_end_matches('/')
+        };
+        let sa_token = resolve_secret(&self.cfg.k8s_token_env, &self.cfg.k8s_token).or_else(|| {
+            let path = if self.cfg.k8s_token_path.trim().is_empty() {
+                "/var/run/secrets/kubernetes.io/serviceaccount/token"
+            } else {
+                self.cfg.k8s_token_path.trim()
+            };
+            fs::read_to_string(path).ok().map(|s| s.trim().to_owned())
+        });
+        let url = format!("{base}/api/v1/namespaces/{ns}/secrets/{name}");
+        let mut req_b = Request::builder().method(Method::GET).uri(&url);
+        if let Some(tok) = sa_token
+            && !tok.is_empty()
+        {
+            req_b = req_b.header(AUTHORIZATION, format!("Bearer {tok}"));
+        }
+        let req = req_b
+            .body(Full::new(Bytes::new()))
+            .map_err(|e| format!("invalid K8s Secret request: {e}"))?;
+        let resp = tokio::time::timeout(Duration::from_secs(10), self.client.request(req))
+            .await
+            .map_err(|_| "Kubernetes Secret API request timed out".to_owned())?
+            .map_err(|e| format!("Kubernetes Secret API request failed: {e}"))?;
+        if !resp.status().is_success() {
+            return Err(format!(
+                "Kubernetes Secret API returned HTTP {}",
+                resp.status()
+            ));
+        }
+        let body = resp
+            .into_body()
+            .collect()
+            .await
+            .map_err(|e| format!("Kubernetes Secret API body read failed: {e}"))?
+            .to_bytes();
+        let mut encoded_val: Option<String> = None;
+        let _ = mini_json::for_each_object_field(&body, |k, v| {
+            if k == "data" && v.starts_with(b"{") {
+                let _ = mini_json::for_each_object_field(v, |dk, dv| {
+                    if dk == key {
+                        encoded_val = Some(mini_json::value_as_string(dv));
+                    }
+                });
+            }
+        });
+        let b64 = encoded_val
+            .ok_or_else(|| format!("key '{key}' not found in Kubernetes Secret '{ns}/{name}'"))?;
+        let decoded = base64url_decode(&b64)
+            .ok_or_else(|| format!("Kubernetes Secret key '{key}' is not valid Base64"))?;
+        String::from_utf8(decoded)
+            .map(|s| s.trim().to_owned())
+            .map_err(|_| format!("Kubernetes Secret key '{key}' is not valid UTF-8"))
+    }
+
+    #[allow(clippy::too_many_lines)]
+    async fn resolve_aws_kms(&self, spec: &str) -> Result<String, String> {
+        let region = if self.cfg.aws_region.trim().is_empty() {
+            "us-east-1"
+        } else {
+            self.cfg.aws_region.trim()
+        };
+        let access_key =
+            resolve_secret(&self.cfg.aws_access_key_id_env, &self.cfg.aws_access_key_id)
+                .or_else(|| std::env::var("AWS_ACCESS_KEY_ID").ok())
+                .ok_or_else(|| "AWS access key ID is not configured".to_owned())?;
+        let secret_key = resolve_secret(
+            &self.cfg.aws_secret_access_key_env,
+            &self.cfg.aws_secret_access_key,
+        )
+        .or_else(|| std::env::var("AWS_SECRET_ACCESS_KEY").ok())
+        .ok_or_else(|| "AWS secret access key is not configured".to_owned())?;
+        let session_token =
+            resolve_secret(&self.cfg.aws_session_token_env, &self.cfg.aws_session_token)
+                .or_else(|| std::env::var("AWS_SESSION_TOKEN").ok());
+
+        let (key_id, ciphertext_b64) = match spec.trim().split_once('#') {
+            Some((k, c)) => (Some(k.trim()), c.trim()),
+            None => (None, spec.trim()),
+        };
+        if ciphertext_b64.is_empty() {
+            return Err("aws-kms:// requires a non-empty Base64 ciphertext blob".to_owned());
+        }
+
+        let endpoint = if self.cfg.aws_kms_endpoint.trim().is_empty() {
+            format!("https://kms.{region}.amazonaws.com/")
+        } else {
+            let ep = self.cfg.aws_kms_endpoint.trim();
+            if ep.ends_with('/') {
+                ep.to_owned()
+            } else {
+                format!("{ep}/")
+            }
+        };
+        let uri: http::Uri = endpoint
+            .parse()
+            .map_err(|e| format!("invalid AWS KMS endpoint: {e}"))?;
+        let host = uri
+            .authority()
+            .map(|a| a.as_str().to_owned())
+            .ok_or_else(|| "AWS KMS endpoint missing host".to_owned())?;
+
+        let mut payload = String::with_capacity(ciphertext_b64.len() + 64);
+        payload.push_str("{\"CiphertextBlob\":");
+        push_json_str(&mut payload, ciphertext_b64);
+        if let Some(kid) = key_id
+            && !kid.is_empty()
+        {
+            payload.push_str(",\"KeyId\":");
+            push_json_str(&mut payload, kid);
+        }
+        payload.push('}');
+
+        let (amz_date, date_stamp) = utc_sigv4_timestamps();
+        let target = "TrentService.Decrypt";
+        let auth_header = sign_aws_sigv4(
+            "POST",
+            "/",
+            &host,
+            region,
+            "kms",
+            &amz_date,
+            &date_stamp,
+            target,
+            payload.as_bytes(),
+            &access_key,
+            &secret_key,
+        );
+
+        let mut builder = Request::builder()
+            .method(Method::POST)
+            .uri(&endpoint)
+            .header(CONTENT_TYPE, "application/x-amz-json-1.1")
+            .header("X-Amz-Target", target)
+            .header("X-Amz-Date", &amz_date)
+            .header(AUTHORIZATION, auth_header);
+        if let Some(st) = session_token {
+            builder = builder.header("X-Amz-Security-Token", st);
+        }
+        let req = builder
+            .body(Full::new(Bytes::from(payload)))
+            .map_err(|e| format!("failed to build AWS KMS request: {e}"))?;
+        let resp = tokio::time::timeout(Duration::from_secs(10), self.client.request(req))
+            .await
+            .map_err(|_| "AWS KMS Decrypt request timed out".to_owned())?
+            .map_err(|e| format!("AWS KMS Decrypt request failed: {e}"))?;
+        if !resp.status().is_success() {
+            return Err(format!("AWS KMS returned HTTP {}", resp.status()));
+        }
+        let body = resp
+            .into_body()
+            .collect()
+            .await
+            .map_err(|e| format!("AWS KMS body read failed: {e}"))?
+            .to_bytes();
+
+        let mut plaintext_b64 = None;
+        let _ = mini_json::for_each_object_field(&body, |k, v| {
+            if k == "Plaintext" {
+                plaintext_b64 = Some(mini_json::value_as_string(v));
+            }
+        });
+        let b64 = plaintext_b64
+            .ok_or_else(|| "AWS KMS Decrypt response missing Plaintext field".to_owned())?;
+        let decoded = base64url_decode(&b64)
+            .ok_or_else(|| "AWS KMS Plaintext is not valid Base64".to_owned())?;
+        String::from_utf8(decoded)
+            .map(|s| s.trim().to_owned())
+            .map_err(|_| "AWS KMS decrypted plaintext is not valid UTF-8".to_owned())
     }
 }
 
@@ -1660,6 +2317,7 @@ mod tests {
                 },
             ],
             jwt: JwtConfig::default(),
+            ..Default::default()
         };
         let auth = AuthManager::from_config(&cfg).unwrap();
         assert!(auth.is_enforced());
@@ -1740,6 +2398,7 @@ mod tests {
                 audience: "hallow-control".to_owned(),
                 ..Default::default()
             },
+            ..Default::default()
         };
         let auth = AuthManager::from_config(&cfg).unwrap();
 
@@ -1891,6 +2550,7 @@ mod tests {
                 jwks_url: format!("http://{addr}/.well-known/jwks.json"),
                 ..Default::default()
             },
+            ..Default::default()
         };
         let auth = AuthManager::from_config(&cfg).unwrap();
         let loaded = auth.refresh_jwks().await.unwrap();
@@ -2119,6 +2779,7 @@ mod tests {
                 }],
                 ..Default::default()
             },
+            ..Default::default()
         };
         assert!(AuthManager::from_config(&bad_jwk_cfg).is_err());
 
@@ -2129,6 +2790,7 @@ mod tests {
                 audience: "expected-aud".to_owned(),
                 ..Default::default()
             },
+            ..Default::default()
         })
         .unwrap();
         assert!(no_jwks.refresh_jwks().await.is_err());
@@ -2155,6 +2817,7 @@ mod tests {
                 audience: "expected-aud".to_owned(),
                 ..Default::default()
             },
+            ..Default::default()
         })
         .unwrap();
         let none_alg = format!(
@@ -2313,6 +2976,7 @@ mod tests {
                 }],
                 ..Default::default()
             },
+            ..Default::default()
         })
         .unwrap();
         assert!(jwks_500.refresh_jwks().await.is_err());
@@ -2403,6 +3067,7 @@ mod tests {
                 groups_claim: String::new(),
                 ..Default::default()
             },
+            ..Default::default()
         })
         .unwrap();
         let mut dh = HeaderMap::new();
@@ -2432,6 +3097,372 @@ mod tests {
         red.register("abc");
         assert_eq!(red.scrub("abc"), "abc");
 
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    #[allow(clippy::too_many_lines)]
+    fn mtls_x509_client_cert_rbac_extracts_cn_ou_spiffe_and_enforces_groups() {
+        let mut params =
+            rcgen::CertificateParams::new(vec!["worker-01.internal".to_owned()]).unwrap();
+        let mut dn = rcgen::DistinguishedName::new();
+        dn.push(rcgen::DnType::CommonName, "alice-sre");
+        dn.push(rcgen::DnType::OrganizationalUnitName, "platform-sec");
+        params.distinguished_name = dn;
+        params.subject_alt_names.push(rcgen::SanType::URI(
+            "spiffe://cluster.local/ns/obs/sa/hallow-editor"
+                .try_into()
+                .unwrap(),
+        ));
+        let key = rcgen::KeyPair::generate().unwrap();
+        let cert = params.self_signed(&key).unwrap();
+        let cert_der = cert.der().as_ref();
+
+        let id = extract_x509_client_identity(cert_der).unwrap();
+        assert_eq!(id.common_name.as_deref(), Some("alice-sre"));
+        assert_eq!(id.org_units, vec!["platform-sec".to_owned()]);
+        assert_eq!(
+            id.san_uris,
+            vec!["spiffe://cluster.local/ns/obs/sa/hallow-editor".to_owned()]
+        );
+        assert_eq!(id.san_dns, vec!["worker-01.internal".to_owned()]);
+        assert_eq!(
+            id.primary_subject(),
+            "spiffe://cluster.local/ns/obs/sa/hallow-editor"
+        );
+
+        let auth = AuthManager::from_config(&AuthConfig {
+            tokens: vec![],
+            jwt: JwtConfig::default(),
+            mtls_rules: vec![MtlsRoleRule {
+                match_cn: "alice-*".to_owned(),
+                match_ou: "platform-sec".to_owned(),
+                match_san_uri: "spiffe://cluster.local/ns/obs/*".to_owned(),
+                role: Role::Editor,
+                groups: vec!["prod-us".to_owned()],
+            }],
+            ..Default::default()
+        })
+        .unwrap();
+        assert!(auth.is_enforced());
+
+        let p = auth
+            .authorize_with_peer_cert(
+                &HeaderMap::new(),
+                Some(cert_der),
+                Action::Edit,
+                Some("prod-us"),
+            )
+            .unwrap();
+        assert_eq!(p.auth_method, "mtls");
+        assert_eq!(p.role, Role::Editor);
+
+        // Editor cannot access another worker group or Admin action
+        assert_eq!(
+            auth.authorize_with_peer_cert(
+                &HeaderMap::new(),
+                Some(cert_der),
+                Action::Read,
+                Some("eu-west")
+            )
+            .unwrap_err()
+            .status_code(),
+            StatusCode::FORBIDDEN
+        );
+        assert_eq!(
+            auth.authorize_with_peer_cert(
+                &HeaderMap::new(),
+                Some(cert_der),
+                Action::Admin,
+                Some("prod-us")
+            )
+            .unwrap_err()
+            .status_code(),
+            StatusCode::FORBIDDEN
+        );
+
+        // Missing cert, corrupt cert, or non-matching cert -> 401
+        assert_eq!(
+            auth.authorize_with_peer_cert(&HeaderMap::new(), None, Action::Read, None)
+                .unwrap_err()
+                .status_code(),
+            StatusCode::UNAUTHORIZED
+        );
+        assert!(
+            auth.authenticate_with_peer_cert(&HeaderMap::new(), Some(b"not-der"))
+                .is_err()
+        );
+        let other = rcgen::generate_simple_self_signed(vec!["other.local".to_owned()]).unwrap();
+        assert!(
+            auth.authenticate_with_peer_cert(&HeaderMap::new(), Some(other.cert.der().as_ref()))
+                .is_err()
+        );
+        assert!(extract_x509_client_identity(b"not-a-cert").is_err());
+        assert!(extract_x509_client_identity(&[0x30, 0x02, 0x05, 0x00]).is_err());
+        assert!(extract_x509_client_identity(&[0x30, 0x85, 0x00]).is_err());
+        assert!(mtls_pattern_matches("*.internal", "node.internal"));
+        assert!(mtls_pattern_matches("*", "anything"));
+        assert!(!mtls_rule_matches(&MtlsRoleRule::default(), &id));
+        assert!(!mtls_rule_matches(
+            &MtlsRoleRule {
+                match_cn: "wrong".to_owned(),
+                ..Default::default()
+            },
+            &id
+        ));
+        assert!(!mtls_rule_matches(
+            &MtlsRoleRule {
+                match_ou: "wrong-ou".to_owned(),
+                ..Default::default()
+            },
+            &id
+        ));
+        assert!(!mtls_rule_matches(
+            &MtlsRoleRule {
+                match_san_uri: "spiffe://other/*".to_owned(),
+                ..Default::default()
+            },
+            &id
+        ));
+        assert_eq!(
+            X509ClientIdentity {
+                common_name: Some("cn-only".to_owned()),
+                ..Default::default()
+            }
+            .primary_subject(),
+            "cn-only"
+        );
+        assert_eq!(
+            X509ClientIdentity {
+                san_dns: vec!["dns-only.local".to_owned()],
+                ..Default::default()
+            }
+            .primary_subject(),
+            "dns-only.local"
+        );
+        assert_eq!(
+            X509ClientIdentity::default().primary_subject(),
+            "mtls-client"
+        );
+
+        let saml_auth = AuthManager::from_config(&AuthConfig {
+            mtls_rules: vec![MtlsRoleRule {
+                match_cn: "alice-*".to_owned(),
+                role: Role::Viewer,
+                groups: vec![],
+                ..Default::default()
+            }],
+            saml: crate::control::saml::SamlConfig {
+                enabled: true,
+                entity_id: "urn:hallow:sp:test".to_owned(),
+                session_secret: "saml-sec".to_owned(),
+                ..Default::default()
+            },
+            ..Default::default()
+        })
+        .unwrap();
+        let bad_iss_saml = sign_hs256_jwt(r#"{"sub":"u","iss":"urn:wrong"}"#, b"saml-sec");
+        let mut sh = HeaderMap::new();
+        sh.insert(
+            AUTHORIZATION,
+            HeaderValue::from_str(&format!("Bearer {bad_iss_saml}")).unwrap(),
+        );
+        assert!(saml_auth.authenticate(&sh).is_err());
+    }
+
+    #[tokio::test]
+    #[allow(clippy::too_many_lines)]
+    async fn secrets_resolver_handles_k8s_secret_volume_api_and_aws_kms_decrypt() {
+        let dir = std::env::temp_dir().join(format!("hallow-k8s-kms-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        let mounted = dir.join("observability").join("hallow-creds");
+        fs::create_dir_all(&mounted).unwrap();
+        fs::write(mounted.join("hec_token"), "mounted-k8s-secret-555\n").unwrap();
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let srv = tokio::spawn(async move {
+            loop {
+                let Ok((stream, _)) = listener.accept().await else {
+                    break;
+                };
+                tokio::spawn(async move {
+                    let svc = service_fn(|req: Request<hyper::body::Incoming>| async move {
+                        let path = req.uri().path().to_owned();
+                        if path == "/api/v1/namespaces/prod/secrets/splunk" {
+                            let auth = req
+                                .headers()
+                                .get(AUTHORIZATION)
+                                .and_then(|v| v.to_str().ok())
+                                .unwrap_or("");
+                            if auth != "Bearer k8s-sa-tok" {
+                                return Ok::<_, Infallible>(
+                                    Response::builder()
+                                        .status(StatusCode::UNAUTHORIZED)
+                                        .body(Full::new(Bytes::new()))
+                                        .unwrap(),
+                                );
+                            }
+                            let b64 = crate::sources::collectors::encode_base64(
+                                b"live-k8s-api-secret-666",
+                            );
+                            let body = format!(r#"{{"data":{{"api_key":"{b64}"}}}}"#);
+                            return Ok(Response::builder()
+                                .status(StatusCode::OK)
+                                .body(Full::new(Bytes::from(body)))
+                                .unwrap());
+                        }
+                        if path == "/" {
+                            let target = req
+                                .headers()
+                                .get("x-amz-target")
+                                .and_then(|v| v.to_str().ok())
+                                .unwrap_or("");
+                            let auth = req
+                                .headers()
+                                .get(AUTHORIZATION)
+                                .and_then(|v| v.to_str().ok())
+                                .unwrap_or("");
+                            assert_eq!(target, "TrentService.Decrypt");
+                            assert!(auth.contains("/kms/aws4_request"));
+                            let pt_b64 = crate::sources::collectors::encode_base64(
+                                b"kms-decrypted-secret-777",
+                            );
+                            let body = format!(r#"{{"Plaintext":"{pt_b64}"}}"#);
+                            return Ok(Response::builder()
+                                .status(StatusCode::OK)
+                                .body(Full::new(Bytes::from(body)))
+                                .unwrap());
+                        }
+                        Ok(Response::builder()
+                            .status(StatusCode::NOT_FOUND)
+                            .body(Full::new(Bytes::new()))
+                            .unwrap())
+                    });
+                    let _ = AutoServerBuilder::new(TokioExecutor::new())
+                        .serve_connection(TokioIo::new(stream), svc)
+                        .await;
+                });
+            }
+        });
+
+        let resolver = SecretsResolver::new(SecretsConfig {
+            k8s_secret_mount_dir: dir.display().to_string(),
+            k8s_api_url: format!("http://{addr}"),
+            k8s_token: "k8s-sa-tok".to_owned(),
+            aws_region: "us-west-2".to_owned(),
+            aws_kms_endpoint: format!("http://{addr}"),
+            aws_access_key_id: "test-ak".to_owned(),
+            aws_secret_access_key: "test-sk".to_owned(),
+            ..Default::default()
+        })
+        .unwrap();
+
+        // 1. Mounted K8s Secret volume fast path
+        assert_eq!(
+            resolver
+                .resolve("k8s-secret://observability/hallow-creds/hec_token")
+                .await
+                .unwrap(),
+            "mounted-k8s-secret-555"
+        );
+        // 2. Live K8s Secret API + Base64 decode
+        assert_eq!(
+            resolver
+                .resolve("k8s-secret://prod/splunk/api_key")
+                .await
+                .unwrap(),
+            "live-k8s-api-secret-666"
+        );
+        // 3. AWS KMS Decrypt with KeyId + SigV4 + Base64 decode
+        assert_eq!(
+            resolver
+                .resolve("aws-kms://alias/hallow-prod#AQICAHhDemoCiphertext==")
+                .await
+                .unwrap(),
+            "kms-decrypted-secret-777"
+        );
+
+        // Redactor scrubs all 3 secrets
+        let scrubbed = resolver
+            .redactor()
+            .scrub("mounted-k8s-secret-555 live-k8s-api-secret-666 kms-decrypted-secret-777");
+        assert!(!scrubbed.contains("mounted-k8s-secret-555"));
+        assert!(!scrubbed.contains("live-k8s-api-secret-666"));
+        assert!(!scrubbed.contains("kms-decrypted-secret-777"));
+
+        // Error branches: malformed URIs, traversal, oversized/non-UTF8 mounted secret, missing key, KMS errors
+        let oversized = mounted.join("too_big");
+        fs::write(&oversized, vec![b'x'; MAX_SECRET_FILE_BYTES + 8]).unwrap();
+        let bad_utf8 = mounted.join("bad_utf8");
+        fs::write(&bad_utf8, [0xFFu8, 0xFE, 0xFD]).unwrap();
+        assert!(
+            resolver
+                .resolve("k8s-secret://observability/hallow-creds/too_big")
+                .await
+                .is_err()
+        );
+        assert!(
+            resolver
+                .resolve("k8s-secret://observability/hallow-creds/bad_utf8")
+                .await
+                .is_err()
+        );
+        assert!(
+            resolver
+                .resolve("k8s-secret://only-two/parts")
+                .await
+                .is_err()
+        );
+        assert!(
+            resolver
+                .resolve("k8s-secret://../etc/passwd")
+                .await
+                .is_err()
+        );
+        assert!(
+            resolver
+                .resolve("k8s-secret://prod/splunk/missing")
+                .await
+                .is_err()
+        );
+        assert!(
+            resolver
+                .resolve("k8s-secret://prod/missing/k")
+                .await
+                .is_err()
+        );
+        assert!(resolver.resolve("aws-kms://").await.is_err());
+        assert_eq!(
+            resolver
+                .resolve("aws-kms://AQICAHhDemoCiphertext==")
+                .await
+                .unwrap(),
+            "kms-decrypted-secret-777"
+        );
+
+        let sa_tok_file = dir.join("sa.token");
+        fs::write(&sa_tok_file, "k8s-sa-tok\n").unwrap();
+        let fallback_res = SecretsResolver::new(SecretsConfig {
+            k8s_api_url: format!("http://{addr}"),
+            k8s_token_path: sa_tok_file.display().to_string(),
+            aws_kms_endpoint: format!("http://{addr}/not-found"),
+            aws_access_key_id: "test-ak".to_owned(),
+            aws_secret_access_key: "test-sk".to_owned(),
+            aws_session_token: "test-st".to_owned(),
+            ..Default::default()
+        })
+        .unwrap();
+        assert_eq!(
+            fallback_res
+                .resolve("k8s-secret://prod/splunk/api_key")
+                .await
+                .unwrap(),
+            "live-k8s-api-secret-666"
+        );
+        assert!(fallback_res.resolve("aws-kms://blob").await.is_err());
+
+        srv.abort();
         let _ = fs::remove_dir_all(&dir);
     }
 }

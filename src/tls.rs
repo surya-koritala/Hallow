@@ -1,5 +1,6 @@
-//! Pure-Rust TLS & mutual TLS (mTLS) helpers powered by `rustls` (`ring` provider)
-//! and `hyper-rustls` (`#![forbid(unsafe_code)]`, zero OpenSSL C dependency).
+//! Pure-Rust TLS & mutual TLS (mTLS) helpers powered by `rustls` (`ring` default provider,
+//! or optional FIPS 140-3 `aws-lc-rs` provider via `--features fips`) and `hyper-rustls`
+//! (`#![forbid(unsafe_code)]`, zero OpenSSL C dependency).
 
 use crate::config::{ClientTlsConfig, ServerTlsConfig};
 use bytes::Bytes;
@@ -52,10 +53,36 @@ impl fmt::Display for TlsError {
 
 impl std::error::Error for TlsError {}
 
+/// Active `rustls` cryptographic provider name (`"aws-lc-rs-fips"` with `--features fips`,
+/// `"ring"` by default).
+pub const fn crypto_provider_name() -> &'static str {
+    #[cfg(feature = "fips")]
+    {
+        "aws-lc-rs-fips"
+    }
+    #[cfg(not(feature = "fips"))]
+    {
+        "ring"
+    }
+}
+
+/// Returns `true` when Hallow was built with `--features fips` and the active
+/// `rustls` `CryptoProvider` confirms FIPS 140-3 mode.
+pub fn is_fips_enabled() -> bool {
+    cfg!(feature = "fips") && crypto_provider().fips()
+}
+
 #[allow(deprecated)]
-fn ring_provider() -> Arc<rustls::crypto::CryptoProvider> {
-    // Pure-Rust `ring` is already pulled in by `object_store`; avoids C/CMake `aws-lc-rs` bloat.
-    Arc::new(rustls::crypto::ring::default_provider())
+fn crypto_provider() -> Arc<rustls::crypto::CryptoProvider> {
+    #[cfg(feature = "fips")]
+    {
+        Arc::new(rustls::crypto::aws_lc_rs::default_provider())
+    }
+    #[cfg(not(feature = "fips"))]
+    {
+        // Pure-Rust `ring` is already pulled in by `object_store`; avoids C/CMake `aws-lc-rs` bloat.
+        Arc::new(rustls::crypto::ring::default_provider())
+    }
 }
 
 fn load_pem_certs(path: &str) -> Result<Vec<CertificateDer<'static>>, TlsError> {
@@ -101,7 +128,7 @@ pub fn build_server_acceptor(
         return Ok(None);
     }
 
-    let provider = ring_provider();
+    let provider = crypto_provider();
     let certs = load_pem_certs(cfg.cert_path.trim())?;
     let key = load_pem_key(cfg.key_path.trim())?;
 
@@ -140,7 +167,7 @@ pub fn build_server_acceptor(
 /// # Errors
 /// Returns [`TlsError`] if custom CA or client cert/key files cannot be loaded.
 pub fn build_client_config(cfg: &ClientTlsConfig) -> Result<ClientConfig, TlsError> {
-    let provider = ring_provider();
+    let provider = crypto_provider();
     let mut root_store = RootCertStore::empty();
     let _ = root_store
         .add_parsable_certificates(webpki_root_certs::TLS_SERVER_ROOT_CERTS.iter().cloned());
@@ -375,6 +402,8 @@ mod tests {
         // Default client TLS builds cleanly for both HTTP/1+2 and HTTP/2-only modes.
         let _ = build_http_client(&ClientTlsConfig::default(), false).unwrap();
         let _ = build_http_client(&ClientTlsConfig::default(), true).unwrap();
+        assert!(!crypto_provider_name().is_empty());
+        assert_eq!(is_fips_enabled(), cfg!(feature = "fips"));
 
         // Corrupt PEM block exercises PEM parse error branch inside iterator.
         let corrupt_path =
@@ -431,6 +460,21 @@ mod tests {
             key_path: k2.display().to_string(),
         };
         assert!(build_client_config(&bad_cli).is_err());
+
+        // ReloadableServerTls & ReloadableHttpClient prepare/commit/Debug lifecycle
+        let rel_srv = ReloadableServerTls::new(&srv_only, &[b"h2"]).unwrap();
+        assert!(format!("{rel_srv:?}").contains("ReloadableServerTls"));
+        assert!(rel_srv.load().is_some());
+        let next_acc = rel_srv.prepare(&ServerTlsConfig::default()).unwrap();
+        assert!(next_acc.is_none());
+        rel_srv.commit(next_acc);
+        assert!(rel_srv.load().is_none());
+
+        let rel_cli = ReloadableHttpClient::new(&ClientTlsConfig::default(), false).unwrap();
+        assert!(format!("{rel_cli:?}").contains("ReloadableHttpClient"));
+        let _ = rel_cli.load();
+        let next_cli = rel_cli.prepare(&ClientTlsConfig::default()).unwrap();
+        rel_cli.commit(next_cli);
 
         let _ = fs::remove_dir_all(&dir);
     }

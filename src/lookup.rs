@@ -10,6 +10,7 @@
 //! 4. **Bounded TTL Enrichment Cache (`BoundedTtlCache`)**: Fixed-cap in-memory TTL cache
 //!    for external enrichment metadata without unbounded RSS growth.
 
+use crate::async_enrich::{AsyncEnrichRegistry, HttpEnrichConfig, RedisEnrichConfig};
 use crate::k8s_enrich::{
     CloudMetaConfig, CloudMetadata, K8sEnrichConfig, K8sPodIndex, fetch_cloud_metadata_once,
     spawn_k8s_pod_poller,
@@ -65,6 +66,10 @@ pub struct LookupsConfig {
     pub k8s: K8sEnrichConfig,
     /// Cloud instance metadata enrichment (`[lookups.cloud_meta]`).
     pub cloud_meta: CloudMetaConfig,
+    /// Named async Redis (`RESP2`/`RESP3`) external enrichment connectors (`[[lookups.redis]]`).
+    pub redis: Vec<RedisEnrichConfig>,
+    /// Named async HTTP JSON external enrichment connectors (`[[lookups.http]]`).
+    pub http: Vec<HttpEnrichConfig>,
 }
 
 /// Errors encountered while loading or validating lookup tables and MMDB files.
@@ -73,6 +78,7 @@ pub enum LookupError {
     Io { path: String, message: String },
     InvalidCsv { name: String, message: String },
     InvalidMmdb(String),
+    InvalidAsyncEnrich(String),
 }
 
 impl fmt::Display for LookupError {
@@ -83,6 +89,9 @@ impl fmt::Display for LookupError {
                 write!(f, "invalid CSV lookup '{name}': {message}")
             }
             Self::InvalidMmdb(msg) => write!(f, "invalid MMDB database: {msg}"),
+            Self::InvalidAsyncEnrich(msg) => {
+                write!(f, "invalid async enrichment config: {msg}")
+            }
         }
     }
 }
@@ -1364,6 +1373,7 @@ pub struct LookupRegistry {
     _k8s_shutdown_tx: Option<watch::Sender<bool>>,
     pub cloud_meta: Option<CloudMetadata>,
     cloud_meta_rx: Option<watch::Receiver<Option<CloudMetadata>>>,
+    pub async_enrich: Option<AsyncEnrichRegistry>,
     metrics: LookupMetrics,
 }
 
@@ -1447,6 +1457,15 @@ impl LookupRegistry {
             }
         }
 
+        let async_enrich = if cfg.redis.is_empty() && cfg.http.is_empty() {
+            None
+        } else {
+            Some(
+                AsyncEnrichRegistry::new(&cfg.redis, &cfg.http)
+                    .map_err(LookupError::InvalidAsyncEnrich)?,
+            )
+        };
+
         Ok(Self {
             geoip_city,
             geoip_asn,
@@ -1457,6 +1476,7 @@ impl LookupRegistry {
             _k8s_shutdown_tx: k8s_shutdown_tx,
             cloud_meta,
             cloud_meta_rx,
+            async_enrich,
             metrics: LookupMetrics::default(),
         })
     }
@@ -1465,6 +1485,14 @@ impl LookupRegistry {
     #[inline]
     pub const fn metrics(&self) -> &LookupMetrics {
         &self.metrics
+    }
+
+    /// Render both static lookup and async Redis/HTTP enrichment metrics in Prometheus format.
+    pub fn render_prometheus(&self, out: &mut String) {
+        self.metrics.render_prometheus(out);
+        if let Some(ref ae) = self.async_enrich {
+            ae.metrics().render_prometheus(out);
+        }
     }
 
     /// Enrich `event_idx` from a named CSV table (0 allocs).
@@ -1614,6 +1642,52 @@ impl LookupRegistry {
             self.metrics.cloud_meta_hits.fetch_add(1, Ordering::Relaxed);
         }
         matched
+    }
+
+    /// Non-blocking hot-path Redis enrichment lookup backed by bounded TTL cache & circuit breaker.
+    pub fn enrich_redis(
+        &self,
+        conn: &str,
+        tape: &mut EventTape,
+        event_idx: usize,
+        key_field: &[u8],
+        prefix: &str,
+        now_ms: u64,
+    ) -> bool {
+        let Some(ref ae) = self.async_enrich else {
+            return false;
+        };
+        let Some(key) = tape
+            .get_str(event_idx, key_field)
+            .and_then(|b| std::str::from_utf8(b).ok())
+            .map(str::to_owned)
+        else {
+            return false;
+        };
+        ae.enrich_redis_cached(conn, tape, event_idx, &key, prefix, now_ms) > 0
+    }
+
+    /// Non-blocking hot-path HTTP JSON enrichment lookup backed by bounded TTL cache & circuit breaker.
+    pub fn enrich_http(
+        &self,
+        conn: &str,
+        tape: &mut EventTape,
+        event_idx: usize,
+        key_field: &[u8],
+        prefix: &str,
+        now_ms: u64,
+    ) -> bool {
+        let Some(ref ae) = self.async_enrich else {
+            return false;
+        };
+        let Some(key) = tape
+            .get_str(event_idx, key_field)
+            .and_then(|b| std::str::from_utf8(b).ok())
+            .map(str::to_owned)
+        else {
+            return false;
+        };
+        ae.enrich_http_cached(conn, tape, event_idx, &key, prefix, now_ms) > 0
     }
 }
 
@@ -2111,6 +2185,7 @@ mod tests {
                 static_instance_id: "i-0abc123".to_owned(),
                 ..CloudMetaConfig::default()
             },
+            ..LookupsConfig::default()
         })
         .unwrap();
 

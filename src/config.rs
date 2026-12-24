@@ -1367,6 +1367,26 @@ impl HallowConfig {
                 errors.push("lookups.ioc entries require non-empty name and path".to_owned());
             }
         }
+        for r in &self.lookups.redis {
+            if r.name.trim().is_empty() || r.addr.trim().is_empty() {
+                errors.push("lookups.redis entries require non-empty name and addr".to_owned());
+            }
+            let mode = r.mode.trim().to_ascii_lowercase();
+            if mode != "get" && mode != "hgetall" {
+                errors.push(format!(
+                    "lookups.redis '{}' mode must be 'get' or 'hgetall'",
+                    r.name
+                ));
+            }
+        }
+        for h in &self.lookups.http {
+            if h.name.trim().is_empty() || !is_valid_http_endpoint(&h.url_template) {
+                errors.push(
+                    "lookups.http entries require non-empty name and valid http:// or https:// url_template"
+                        .to_owned(),
+                );
+            }
+        }
     }
 
     fn validate_sources(&self, errors: &mut Vec<String>) {
@@ -2089,6 +2109,13 @@ key_column = ""
 [[lookups.ioc]]
 name = ""
 path = ""
+[[lookups.redis]]
+name = ""
+addr = ""
+mode = "bogus"
+[[lookups.http]]
+name = ""
+url_template = "ftp://bad"
 
 [pipelines]
 enabled = true
@@ -2100,7 +2127,7 @@ pipeline = "missing"
         let Err(ConfigError::Validation(errs)) = bad_transforms else {
             panic!("expected Validation error");
         };
-        assert!(errs.len() >= 4);
+        assert!(errs.len() >= 7);
 
         // Sources validation error branches (kafka, s3_sqs, kinesis, pubsub, event_hubs, files, collectors)
         let bad_sources = HallowConfig::from_toml_str(

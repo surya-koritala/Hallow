@@ -3516,6 +3516,21 @@ mod tests {
         let _ = tx_m.send(true);
         mh.join().await;
 
+        // NATS TLS handshake failure against plain TCP acceptor + reconnect backoff loop
+        let plain_nats = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let plain_addr = plain_nats.local_addr().unwrap();
+        let drop_nats = tokio::spawn(async move {
+            if let Ok((s, _)) = plain_nats.accept().await {
+                drop(s);
+            }
+        });
+        assert!(
+            connect_nats(&plain_addr.to_string(), &ClientTlsConfig::default(), true)
+                .await
+                .is_err()
+        );
+        let _ = drop_nats.await;
+
         // NATS reconnect backoff loop against dead port
         let (tx_n, rx_n) = watch::channel(false);
         let nh = spawn_nats_source(

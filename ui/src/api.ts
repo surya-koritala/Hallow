@@ -4,6 +4,10 @@ export interface WhoAmI {
   auth_method: string;
   groups: string[];
   mode: 'leader' | 'standalone';
+  saml_enabled?: boolean;
+  mtls_enabled?: boolean;
+  jwt_enabled?: boolean;
+  crypto_provider?: string;
 }
 
 export interface OverviewStats {
@@ -116,6 +120,19 @@ export interface ConnectionTestResult {
   status_code: number;
   protocol: string;
   message: string;
+}
+
+export interface CollectorDryRunReport {
+  ok: boolean;
+  preset: string;
+  effective_auth_mode: string;
+  effective_pagination_mode: string;
+  status_code: number;
+  latency_ms: number;
+  records_found: number;
+  samples: string[];
+  next_cursor: string | null;
+  error: string | null;
 }
 
 export interface BundleMeta {

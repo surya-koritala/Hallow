@@ -250,6 +250,20 @@ pub enum TransformStep {
         #[serde(default = "default_cloud_prefix")]
         prefix: String,
     },
+    /// Non-blocking bounded-cache Redis (`RESP2`/`RESP3`) external enrichment from `[[lookups.redis]]`.
+    EnrichRedis {
+        conn: String,
+        key_field: String,
+        #[serde(default)]
+        prefix: String,
+    },
+    /// Non-blocking bounded-cache HTTP JSON external enrichment from `[[lookups.http]]`.
+    EnrichHttp {
+        conn: String,
+        key_field: String,
+        #[serde(default)]
+        prefix: String,
+    },
     /// Metrics-from-Logs: aggregate matched events into bounded-cardinality OTLP metrics.
     AggregateMetric {
         metric_name: String,
@@ -1093,6 +1107,16 @@ enum CompiledOp {
     EnrichCloudMeta {
         prefix: String,
     },
+    EnrichRedis {
+        conn: String,
+        key_field: Vec<u8>,
+        prefix: String,
+    },
+    EnrichHttp {
+        conn: String,
+        key_field: Vec<u8>,
+        prefix: String,
+    },
     AggregateMetric {
         slot: usize,
         value_field: Vec<u8>,
@@ -1387,6 +1411,38 @@ impl PipelineEngine {
             TransformStep::EnrichCloudMeta { prefix } => Ok(CompiledOp::EnrichCloudMeta {
                 prefix: prefix.clone(),
             }),
+            TransformStep::EnrichRedis {
+                conn,
+                key_field,
+                prefix,
+            } => {
+                if conn.trim().is_empty() || key_field.trim().is_empty() {
+                    return Err(PipelineError::InvalidStep(
+                        "enrich_redis requires non-empty conn and key_field".to_owned(),
+                    ));
+                }
+                Ok(CompiledOp::EnrichRedis {
+                    conn: conn.clone(),
+                    key_field: key_field.as_bytes().to_vec(),
+                    prefix: prefix.clone(),
+                })
+            }
+            TransformStep::EnrichHttp {
+                conn,
+                key_field,
+                prefix,
+            } => {
+                if conn.trim().is_empty() || key_field.trim().is_empty() {
+                    return Err(PipelineError::InvalidStep(
+                        "enrich_http requires non-empty conn and key_field".to_owned(),
+                    ));
+                }
+                Ok(CompiledOp::EnrichHttp {
+                    conn: conn.clone(),
+                    key_field: key_field.as_bytes().to_vec(),
+                    prefix: prefix.clone(),
+                })
+            }
             TransformStep::AggregateMetric {
                 metric_name,
                 kind,
@@ -1892,6 +1948,24 @@ impl PipelineEngine {
                 CompiledOp::EnrichCloudMeta { prefix } => {
                     if let Some(reg) = lookups {
                         let _ = reg.enrich_cloud_meta(tape, event_idx, prefix);
+                    }
+                }
+                CompiledOp::EnrichRedis {
+                    conn,
+                    key_field,
+                    prefix,
+                } => {
+                    if let Some(reg) = lookups {
+                        let _ = reg.enrich_redis(conn, tape, event_idx, key_field, prefix, now_ms);
+                    }
+                }
+                CompiledOp::EnrichHttp {
+                    conn,
+                    key_field,
+                    prefix,
+                } => {
+                    if let Some(reg) = lookups {
+                        let _ = reg.enrich_http(conn, tape, event_idx, key_field, prefix, now_ms);
                     }
                 }
                 CompiledOp::AggregateMetric {

@@ -64,3 +64,16 @@ jobs:
           bash -n scripts/demo_real_jaeger.sh
           bash -n scripts/live_backends_e2e.sh
           bash -n scripts/soak_test.sh
+
+  fips-check:
+    name: Optional FIPS 140-3 Crypto Profile
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@1.97.1
+      - name: Ensure AWS-LC FIPS build toolchain (cmake, go, clang, libclang)
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq cmake golang-go clang libclang-dev
+      - name: Build and test --features fips (rustls aws-lc-rs FIPS)
+        run: cargo test --lib --features fips tls::tests

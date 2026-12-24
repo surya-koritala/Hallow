@@ -7,6 +7,7 @@ pub mod fleet;
 pub mod gitops;
 pub mod packs;
 pub mod preview;
+pub mod saml;
 pub mod ui_assets;
 
 use crate::config::ClientTlsConfig;

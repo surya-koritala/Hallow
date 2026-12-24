@@ -448,7 +448,7 @@ export default function App() {
               </svg>
               <span>Hallow</span>
             </div>
-            <span class="brand-ver">v{overview()?.version ?? '0.13.0'}</span>
+            <span class="brand-ver">v{overview()?.version ?? '0.14.0'}</span>
           </div>
 
           <nav class="rail-nav" aria-label="Primary">
@@ -1282,13 +1282,35 @@ export default function App() {
                 <section class="panel">
                   <div class="panel-head">
                     <h2 class="panel-title">Access &amp; RBAC Identity</h2>
-                    <button
-                      type="button"
-                      class="btn btn-xs"
-                      onClick={() => authDialogRef?.showModal()}
-                    >
-                      Configure Token
-                    </button>
+                    <div class="row" style="gap: 6px">
+                      <Show when={mode() === 'leader'}>
+                        <a
+                          href="/api/v1/auth/saml/metadata"
+                          target="_blank"
+                          rel="noopener noreferrer"
+                          class="btn btn-xs"
+                          style="text-decoration: none"
+                        >
+                          SAML Metadata
+                        </a>
+                      </Show>
+                      <Show when={whoami()?.saml_enabled}>
+                        <a
+                          href="/api/v1/auth/saml/login"
+                          class="btn btn-xs btn-primary"
+                          style="text-decoration: none"
+                        >
+                          SAML SSO Login
+                        </a>
+                      </Show>
+                      <button
+                        type="button"
+                        class="btn btn-xs"
+                        onClick={() => authDialogRef?.showModal()}
+                      >
+                        Configure Token
+                      </button>
+                    </div>
                   </div>
                   <div class="panel-body">
                     <div class="kv-grid">
@@ -1300,6 +1322,24 @@ export default function App() {
                       <span class="kv-v">{whoami()?.auth_method ?? '—'}</span>
                       <span class="kv-k">groups</span>
                       <span class="kv-v">{whoami()?.groups.join(', ') ?? '—'}</span>
+                      <span class="kv-k">providers</span>
+                      <span class="kv-v row" style="gap: 5px; flex-wrap: wrap">
+                        <span class={`tag ${whoami()?.saml_enabled ? 'tag-ok' : ''}`}>
+                          SAML 2.0 {whoami()?.saml_enabled ? 'On' : 'Off'}
+                        </span>
+                        <span class={`tag ${whoami()?.mtls_enabled ? 'tag-ok' : ''}`}>
+                          mTLS RBAC {whoami()?.mtls_enabled ? 'On' : 'Off'}
+                        </span>
+                        <span class={`tag ${whoami()?.jwt_enabled ? 'tag-ok' : ''}`}>
+                          OIDC/JWT {whoami()?.jwt_enabled ? 'On' : 'Off'}
+                        </span>
+                      </span>
+                      <span class="kv-k">crypto</span>
+                      <span class="kv-v">
+                        <span class="tag tag-info">
+                          {whoami()?.crypto_provider ?? 'ring'}
+                        </span>
+                      </span>
                     </div>
                   </div>
                 </section>
@@ -1380,7 +1420,7 @@ export default function App() {
                                   <span class="tag tag-info">{e.action}</span>
                                 </td>
                                 <td class="num">{e.resource}</td>
-                                <td class="mono-trunc">{e.details}</td>
+                                <td class="mono-trunc" style="max-inline-size: 180px">{e.details}</td>
                                 <td class="num muted">{e.entry_hash.slice(0, 12)}…</td>
                               </tr>
                             )}
@@ -1429,7 +1469,7 @@ export default function App() {
           </h1>
           <div class="dlg-body">
             <p class="muted">
-              Enter a static Bearer token or signed JWT (<code>HS256</code> / <code>RS256</code>). Stored in sessionStorage only.
+              Enter a static Bearer token, OIDC JWT (<code>HS256</code> / <code>RS256</code>), or SAML 2.0 session JWT. Stored in sessionStorage only.
             </p>
             <div class="field">
               <label for="auth-tok">Bearer Token</label>

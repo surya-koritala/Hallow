@@ -2,21 +2,28 @@
 //! Deterministic Canary Rollouts, 1-Click Rollback, Alerting Dispatcher,
 //! and Zero-Downtime Worker Agent (`#![forbid(unsafe_code)]`, 0 new crates).
 
-use crate::config::{ClientTlsConfig, HallowConfig};
+use crate::config::{ClientTlsConfig, HallowConfig, ServerTlsConfig};
 use crate::control::auth::{Action, AuditLog, AuthConfig, AuthManager, Principal};
 use crate::control::gitops::{GitOpsConfig, GitOpsManager};
 use crate::control::preview::{
     CaptureFilter, LiveCaptureHub, PreviewEngine, parse_preview_request_json,
+};
+use crate::control::saml::{
+    build_authn_request_redirect, parse_form_urlencoded_field, render_sp_metadata,
+    verify_saml_response,
 };
 use crate::control::{
     ControlBody, ControlPlaneConfig, hex_decode, hex_encode, json_error, parse_query_params,
     ui_assets,
 };
 use crate::destinations::push_json_str;
+use crate::sources::collectors::{dry_run_collector, parse_collector_dry_run_request};
 use crate::sources::{mini_json, resolve_secret, unix_now_ns};
-use crate::tls::{HallowHttpClient, build_http_client};
+use crate::tls::{HallowHttpClient, build_http_client, build_server_acceptor};
 use bytes::{BufMut, Bytes, BytesMut};
-use http::header::{AUTHORIZATION, CACHE_CONTROL, CONTENT_TYPE, HeaderValue, WWW_AUTHENTICATE};
+use http::header::{
+    AUTHORIZATION, CACHE_CONTROL, CONTENT_TYPE, HeaderValue, LOCATION, WWW_AUTHENTICATE,
+};
 use http::{Method, Request, Response, StatusCode};
 use http_body_util::{BodyExt, Full};
 use hyper::body::Incoming;
@@ -95,6 +102,7 @@ pub struct LeaderConfig {
     pub alerts: AlertingConfig,
     pub gitops: GitOpsConfig,
     pub tls: ClientTlsConfig,
+    pub server_tls: ServerTlsConfig,
 }
 
 impl Default for LeaderConfig {
@@ -110,6 +118,7 @@ impl Default for LeaderConfig {
             alerts: AlertingConfig::default(),
             gitops: GitOpsConfig::default(),
             tls: ClientTlsConfig::default(),
+            server_tls: ServerTlsConfig::default(),
         }
     }
 }
@@ -1493,12 +1502,15 @@ impl RunningLeader {
     }
 }
 
-/// Bind and launch the Hallow Fleet Leader HTTP + SSE + `SolidJS` UI server.
+/// Bind and launch the Hallow Fleet Leader HTTP(S)/mTLS + SSE + `SolidJS` UI server.
 ///
 /// # Errors
-/// Returns an error string if the config, disk state, or TCP bind fails.
+/// Returns an error string if the config, TLS/mTLS setup, disk state, or TCP bind fails.
+#[allow(clippy::too_many_lines)]
 pub async fn start_leader(cfg: LeaderConfig) -> Result<RunningLeader, String> {
     let fleet = Arc::new(FleetManager::open(&cfg)?);
+    let tls_acceptor = build_server_acceptor(&cfg.server_tls, &[b"h2", b"http/1.1"])
+        .map_err(|e| format!("failed building leader server TLS: {e}"))?;
     let listener = TcpListener::bind(cfg.bind_addr)
         .await
         .map_err(|e| format!("failed binding leader on {}: {e}", cfg.bind_addr))?;
@@ -1532,19 +1544,61 @@ pub async fn start_leader(cfg: LeaderConfig) -> Result<RunningLeader, String> {
                     let Ok((stream, _)) = accepted else { continue };
                     let _ = stream.set_nodelay(true);
                     let f = Arc::clone(&srv_fleet);
+                    let acc = tls_acceptor.clone();
                     let mut c_shut = shutdown_rx.clone();
                     let h = tokio::spawn(async move {
-                        let svc = service_fn(move |req| {
-                            let fleet = Arc::clone(&f);
-                            async move { Ok::<_, Infallible>(handle_leader_req(req, fleet).await) }
-                        });
-                        let builder = AutoServerBuilder::new(TokioExecutor::new());
-                        let mut conn = std::pin::pin!(builder.serve_connection(TokioIo::new(stream), svc));
-                        tokio::select! {
-                            _ = conn.as_mut() => {}
-                            _ = c_shut.changed() => {
-                                conn.as_mut().graceful_shutdown();
-                                let _ = tokio::time::timeout(Duration::from_secs(2), conn.as_mut()).await;
+                        if let Some(acceptor) = acc {
+                            let Ok(Ok(tls_stream)) = tokio::time::timeout(
+                                Duration::from_secs(5),
+                                acceptor.accept(stream),
+                            )
+                            .await
+                            else {
+                                return;
+                            };
+                            let peer_cert: Option<Arc<[u8]>> = tls_stream
+                                .get_ref()
+                                .1
+                                .peer_certificates()
+                                .and_then(|certs| certs.first())
+                                .map(|c| Arc::<[u8]>::from(c.as_ref()));
+                            let svc = service_fn(move |req| {
+                                let fleet = Arc::clone(&f);
+                                let pc = peer_cert.clone();
+                                async move {
+                                    Ok::<_, Infallible>(
+                                        handle_leader_req(req, fleet, pc.as_deref()).await,
+                                    )
+                                }
+                            });
+                            let builder = AutoServerBuilder::new(TokioExecutor::new());
+                            let mut conn = std::pin::pin!(
+                                builder.serve_connection(TokioIo::new(tls_stream), svc)
+                            );
+                            tokio::select! {
+                                _ = conn.as_mut() => {}
+                                _ = c_shut.changed() => {
+                                    conn.as_mut().graceful_shutdown();
+                                    let _ = tokio::time::timeout(Duration::from_secs(2), conn.as_mut()).await;
+                                }
+                            }
+                        } else {
+                            let svc = service_fn(move |req| {
+                                let fleet = Arc::clone(&f);
+                                async move {
+                                    Ok::<_, Infallible>(handle_leader_req(req, fleet, None).await)
+                                }
+                            });
+                            let builder = AutoServerBuilder::new(TokioExecutor::new());
+                            let mut conn = std::pin::pin!(
+                                builder.serve_connection(TokioIo::new(stream), svc)
+                            );
+                            tokio::select! {
+                                _ = conn.as_mut() => {}
+                                _ = c_shut.changed() => {
+                                    conn.as_mut().graceful_shutdown();
+                                    let _ = tokio::time::timeout(Duration::from_secs(2), conn.as_mut()).await;
+                                }
                             }
                         }
                     });
@@ -1609,30 +1663,117 @@ pub async fn run_leader_until_signal<W: std::io::Write>(
 async fn handle_leader_req(
     req: Request<Incoming>,
     fleet: Arc<FleetManager>,
+    peer_cert_der: Option<&[u8]>,
 ) -> Response<ControlBody> {
     let method = req.method().clone();
     let path = req.uri().path().to_owned();
     let query_str = req.uri().query().map(str::to_owned);
+    let authz = |headers: &http::HeaderMap, action: Action, group: Option<&str>| {
+        fleet
+            .auth
+            .authorize_with_peer_cert(headers, peer_cert_der, action, group)
+    };
 
     match (method.clone(), path.as_str()) {
         (Method::GET, "/healthz") => text_resp(StatusCode::OK, "ok\n"),
         (Method::HEAD, "/healthz" | "/readyz") => text_resp(StatusCode::OK, ""),
         (Method::GET, "/readyz") => text_resp(StatusCode::OK, "ready\n"),
+        (Method::GET, "/api/v1/auth/saml/metadata") => {
+            let xml = render_sp_metadata(fleet.auth.saml_config());
+            let mut resp = Response::new(ControlBody::full(Bytes::from(xml)));
+            *resp.status_mut() = StatusCode::OK;
+            resp.headers_mut().insert(
+                CONTENT_TYPE,
+                HeaderValue::from_static("application/samlmetadata+xml; charset=utf-8"),
+            );
+            resp
+        }
+        (Method::GET, "/api/v1/auth/saml/login") => {
+            let saml_cfg = fleet.auth.saml_config();
+            if !saml_cfg.enabled {
+                return json_resp(
+                    StatusCode::BAD_REQUEST,
+                    json_error("SAML 2.0 SSO is not enabled on this leader"),
+                );
+            }
+            let q = parse_query_params(query_str.as_deref());
+            let relay = q
+                .get("RelayState")
+                .or_else(|| q.get("relay_state"))
+                .map(String::as_str);
+            let now_secs = i64::try_from(unix_now_ns() / 1_000_000_000).unwrap_or(0);
+            match build_authn_request_redirect(saml_cfg, relay, now_secs) {
+                Ok(url) => {
+                    let mut resp = Response::new(ControlBody::static_bytes(b""));
+                    *resp.status_mut() = StatusCode::FOUND;
+                    if let Ok(loc) = HeaderValue::from_str(&url) {
+                        resp.headers_mut().insert(LOCATION, loc);
+                    }
+                    resp
+                }
+                Err(msg) => json_resp(StatusCode::BAD_REQUEST, json_error(&msg)),
+            }
+        }
+        (Method::POST, "/api/v1/auth/saml/acs") => {
+            let saml_cfg = fleet.auth.saml_config();
+            if !saml_cfg.enabled {
+                return json_resp(
+                    StatusCode::BAD_REQUEST,
+                    json_error("SAML 2.0 SSO is not enabled on this leader"),
+                );
+            }
+            let Ok(body) = read_body_bounded(req.into_body(), MAX_API_BODY_BYTES).await else {
+                return json_resp(
+                    StatusCode::BAD_REQUEST,
+                    json_error("SAML ACS body too large"),
+                );
+            };
+            let saml_b64 = parse_form_urlencoded_field(&body, "SAMLResponse").or_else(|| {
+                let mut found = None;
+                let _ = mini_json::for_each_object_field(&body, |k, v| {
+                    if k == "SAMLResponse" {
+                        found = Some(mini_json::value_as_string(v));
+                    }
+                });
+                found
+            });
+            let Some(b64) = saml_b64 else {
+                return json_resp(
+                    StatusCode::BAD_REQUEST,
+                    json_error("missing SAMLResponse form parameter"),
+                );
+            };
+            let now_secs = i64::try_from(unix_now_ns() / 1_000_000_000).unwrap_or(0);
+            match verify_saml_response(saml_cfg, &b64, now_secs) {
+                Ok(assertion) => {
+                    let principal = assertion.to_principal();
+                    fleet.audit.record(
+                        &principal,
+                        "saml.login",
+                        &assertion.issuer,
+                        "ok",
+                        &format!("role={}", assertion.role.as_str()),
+                    );
+                    json_resp(StatusCode::OK, assertion.to_json())
+                }
+                Err(msg) => json_resp(StatusCode::UNAUTHORIZED, json_error(&msg)),
+            }
+        }
         (Method::GET, "/api/v1/config" | "/api/v1/groups") => {
-            if let Err(e) = fleet.auth.authorize(req.headers(), Action::Read, None) {
+            if let Err(e) = authz(req.headers(), Action::Read, None) {
                 return auth_err_resp(&e);
             }
             json_resp(StatusCode::OK, fleet.groups_json())
         }
         (Method::GET, "/api/v1/gitops/status") => {
-            if let Err(e) = fleet.auth.authorize(req.headers(), Action::Read, None) {
+            if let Err(e) = authz(req.headers(), Action::Read, None) {
                 return auth_err_resp(&e);
             }
             json_resp(StatusCode::OK, fleet.gitops.status_json())
         }
         (Method::POST, "/api/v1/gitops/sync") => {
             let headers = req.headers().clone();
-            if let Err(e) = fleet.auth.authorize(&headers, Action::Edit, None) {
+            if let Err(e) = authz(&headers, Action::Edit, None) {
                 return auth_err_resp(&e);
             }
             let Ok(body) = read_body_bounded(req.into_body(), MAX_API_BODY_BYTES).await else {
@@ -1655,10 +1796,7 @@ async fn handle_leader_req(
                     _ => {}
                 });
             }
-            let p = match fleet
-                .auth
-                .authorize(&headers, Action::Edit, group.as_deref())
-            {
+            let p = match authz(&headers, Action::Edit, group.as_deref()) {
                 Ok(p) => p,
                 Err(e) => return auth_err_resp(&e),
             };
@@ -1673,7 +1811,7 @@ async fn handle_leader_req(
         }
         (Method::POST, "/api/v1/gitops/push") => {
             let headers = req.headers().clone();
-            if let Err(e) = fleet.auth.authorize(&headers, Action::Edit, None) {
+            if let Err(e) = authz(&headers, Action::Edit, None) {
                 return auth_err_resp(&e);
             }
             let Ok(body) = read_body_bounded(req.into_body(), MAX_API_BODY_BYTES).await else {
@@ -1703,7 +1841,7 @@ async fn handle_leader_req(
                     _ => {}
                 });
             }
-            let p = match fleet.auth.authorize(&headers, Action::Edit, Some(&group)) {
+            let p = match authz(&headers, Action::Edit, Some(&group)) {
                 Ok(p) => p,
                 Err(e) => return auth_err_resp(&e),
             };
@@ -1717,13 +1855,13 @@ async fn handle_leader_req(
             }
         }
         (Method::GET, "/api/v1/packs") => {
-            if let Err(e) = fleet.auth.authorize(req.headers(), Action::Read, None) {
+            if let Err(e) = authz(req.headers(), Action::Read, None) {
                 return auth_err_resp(&e);
             }
             json_resp(StatusCode::OK, crate::control::packs::packs_catalog_json())
         }
         (Method::POST, "/api/v1/packs/preview") => {
-            if let Err(e) = fleet.auth.authorize(req.headers(), Action::Preview, None) {
+            if let Err(e) = authz(req.headers(), Action::Preview, None) {
                 return auth_err_resp(&e);
             }
             let Ok(body) = read_body_bounded(req.into_body(), MAX_API_BODY_BYTES).await else {
@@ -1736,7 +1874,7 @@ async fn handle_leader_req(
         }
         (Method::POST, "/api/v1/packs/install") => {
             let headers = req.headers().clone();
-            if let Err(e) = fleet.auth.authorize(&headers, Action::Edit, None) {
+            if let Err(e) = authz(&headers, Action::Edit, None) {
                 return auth_err_resp(&e);
             }
             let Ok(body) = read_body_bounded(req.into_body(), MAX_API_BODY_BYTES).await else {
@@ -1746,7 +1884,7 @@ async fn handle_leader_req(
                 );
             };
             let (pack_id, group, canary_pct) = parse_pack_install_body(&body);
-            let p = match fleet.auth.authorize(&headers, Action::Edit, Some(&group)) {
+            let p = match authz(&headers, Action::Edit, Some(&group)) {
                 Ok(p) => p,
                 Err(e) => return auth_err_resp(&e),
             };
@@ -1780,7 +1918,7 @@ async fn handle_leader_req(
         }
         (Method::POST, "/api/v1/config/apply") => {
             let headers = req.headers().clone();
-            if let Err(e) = fleet.auth.authorize(&headers, Action::Edit, None) {
+            if let Err(e) = authz(&headers, Action::Edit, None) {
                 return auth_err_resp(&e);
             }
             let Ok(body) = read_body_bounded(req.into_body(), MAX_API_BODY_BYTES).await else {
@@ -1816,7 +1954,7 @@ async fn handle_leader_req(
             } else if let Ok(raw) = std::str::from_utf8(&body) {
                 raw.clone_into(&mut config_toml);
             }
-            let p = match fleet.auth.authorize(&headers, Action::Edit, Some(&group)) {
+            let p = match authz(&headers, Action::Edit, Some(&group)) {
                 Ok(p) => p,
                 Err(e) => return auth_err_resp(&e),
             };
@@ -1839,31 +1977,36 @@ async fn handle_leader_req(
                 Err(msg) => json_resp(StatusCode::BAD_REQUEST, json_error(&msg)),
             }
         }
-        (Method::GET, "/api/v1/whoami") => {
-            match fleet.auth.authorize(req.headers(), Action::Read, None) {
-                Ok(p) => {
-                    let mut body = p.to_json();
-                    body.pop(); // strip trailing '}'
-                    body.push_str(",\"mode\":\"leader\"}");
-                    json_resp(StatusCode::OK, body)
-                }
-                Err(e) => auth_err_resp(&e),
+        (Method::GET, "/api/v1/whoami") => match authz(req.headers(), Action::Read, None) {
+            Ok(p) => {
+                let mut body = p.to_json();
+                body.pop(); // strip trailing '}'
+                let _ = write!(
+                    body,
+                    ",\"mode\":\"leader\",\"saml_enabled\":{},\"mtls_enabled\":{},\"jwt_enabled\":{},\"crypto_provider\":\"{}\"}}",
+                    fleet.auth.saml_config().enabled,
+                    fleet.auth.mtls_enabled(),
+                    fleet.auth.jwt_enabled(),
+                    crate::tls::crypto_provider_name()
+                );
+                json_resp(StatusCode::OK, body)
             }
-        }
+            Err(e) => auth_err_resp(&e),
+        },
         (Method::GET, "/api/v1/overview") => {
-            if let Err(e) = fleet.auth.authorize(req.headers(), Action::Read, None) {
+            if let Err(e) = authz(req.headers(), Action::Read, None) {
                 return auth_err_resp(&e);
             }
             json_resp(StatusCode::OK, fleet.overview_json())
         }
         (Method::GET, "/api/v1/destinations") => {
-            if let Err(e) = fleet.auth.authorize(req.headers(), Action::Read, None) {
+            if let Err(e) = authz(req.headers(), Action::Read, None) {
                 return auth_err_resp(&e);
             }
             json_resp(StatusCode::OK, fleet.destinations_json())
         }
         (Method::POST, "/api/v1/connections/test") => {
-            let p = match fleet.auth.authorize(req.headers(), Action::Operate, None) {
+            let p = match authz(req.headers(), Action::Operate, None) {
                 Ok(p) => p,
                 Err(e) => return auth_err_resp(&e),
             };
@@ -1879,14 +2022,31 @@ async fn handle_leader_req(
                 .record(&p, "connection.test", "connector", "ok", &summary);
             resp
         }
+        (Method::POST, "/api/v1/collectors/test") => {
+            let p = match authz(req.headers(), Action::Operate, None) {
+                Ok(p) => p,
+                Err(e) => return auth_err_resp(&e),
+            };
+            let Ok(body) = read_body_bounded(req.into_body(), MAX_API_BODY_BYTES).await else {
+                return json_resp(
+                    StatusCode::BAD_REQUEST,
+                    json_error("collector test body too large"),
+                );
+            };
+            let (resp, summary) = handle_collector_test_body(&body).await;
+            fleet
+                .audit
+                .record(&p, "collector.test", "collector", "ok", &summary);
+            resp
+        }
         (Method::GET, "/api/v1/workers") => {
-            if let Err(e) = fleet.auth.authorize(req.headers(), Action::Read, None) {
+            if let Err(e) = authz(req.headers(), Action::Read, None) {
                 return auth_err_resp(&e);
             }
             json_resp(StatusCode::OK, fleet.workers_json())
         }
         (Method::POST, "/api/v1/workers/heartbeat") => {
-            if let Err(e) = fleet.auth.authorize(req.headers(), Action::Operate, None) {
+            if let Err(e) = authz(req.headers(), Action::Operate, None) {
                 return auth_err_resp(&e);
             }
             let Ok(body) = read_body_bounded(req.into_body(), MAX_API_BODY_BYTES).await else {
@@ -1901,7 +2061,7 @@ async fn handle_leader_req(
             }
         }
         (Method::POST, "/api/v1/groups") => {
-            let p = match fleet.auth.authorize(req.headers(), Action::Admin, None) {
+            let p = match authz(req.headers(), Action::Admin, None) {
                 Ok(p) => p,
                 Err(e) => return auth_err_resp(&e),
             };
@@ -1924,7 +2084,7 @@ async fn handle_leader_req(
             }
         }
         (Method::POST, "/api/v1/preview") => {
-            let p = match fleet.auth.authorize(req.headers(), Action::Preview, None) {
+            let p = match authz(req.headers(), Action::Preview, None) {
                 Ok(p) => p,
                 Err(e) => return auth_err_resp(&e),
             };
@@ -1959,19 +2119,19 @@ async fn handle_leader_req(
             }
         }
         (Method::GET, "/api/v1/capture") => {
-            if let Err(e) = fleet.auth.authorize(req.headers(), Action::Preview, None) {
+            if let Err(e) = authz(req.headers(), Action::Preview, None) {
                 return auth_err_resp(&e);
             }
             handle_capture_snapshot(&fleet.capture, query_str.as_deref())
         }
         (Method::POST, "/api/v1/capture") => {
-            if let Err(e) = fleet.auth.authorize(req.headers(), Action::Preview, None) {
+            if let Err(e) = authz(req.headers(), Action::Preview, None) {
                 return auth_err_resp(&e);
             }
             handle_capture_control(&fleet.capture, req.into_body()).await
         }
         (Method::GET, "/api/v1/capture/stream") => {
-            if let Err(e) = fleet.auth.authorize(req.headers(), Action::Preview, None) {
+            if let Err(e) = authz(req.headers(), Action::Preview, None) {
                 return auth_err_resp(&e);
             }
             let params = parse_query_params(query_str.as_deref());
@@ -1989,7 +2149,7 @@ async fn handle_leader_req(
             handle_capture_sse(Arc::clone(&fleet.capture), query_str.as_deref())
         }
         (Method::GET, "/api/v1/audit") => {
-            if let Err(e) = fleet.auth.authorize(req.headers(), Action::Read, None) {
+            if let Err(e) = authz(req.headers(), Action::Read, None) {
                 return auth_err_resp(&e);
             }
             let q = parse_query_params(query_str.as_deref());
@@ -2006,19 +2166,19 @@ async fn handle_leader_req(
             )
         }
         (Method::GET, "/api/v1/audit/verify") => {
-            if let Err(e) = fleet.auth.authorize(req.headers(), Action::Read, None) {
+            if let Err(e) = authz(req.headers(), Action::Read, None) {
                 return auth_err_resp(&e);
             }
             json_resp(StatusCode::OK, fleet.audit.verify_chain().to_json())
         }
         (Method::GET, "/api/v1/alerts") => {
-            if let Err(e) = fleet.auth.authorize(req.headers(), Action::Read, None) {
+            if let Err(e) = authz(req.headers(), Action::Read, None) {
                 return auth_err_resp(&e);
             }
             json_resp(StatusCode::OK, fleet.alerts_json())
         }
         (Method::POST, "/api/v1/alerts/evaluate") => {
-            let p = match fleet.auth.authorize(req.headers(), Action::Operate, None) {
+            let p = match authz(req.headers(), Action::Operate, None) {
                 Ok(p) => p,
                 Err(e) => return auth_err_resp(&e),
             };
@@ -2033,7 +2193,7 @@ async fn handle_leader_req(
             json_resp(StatusCode::OK, fleet.alerts_json())
         }
         (Method::POST, "/api/v1/dlq/replay") => {
-            let p = match fleet.auth.authorize(req.headers(), Action::Operate, None) {
+            let p = match authz(req.headers(), Action::Operate, None) {
                 Ok(p) => p,
                 Err(e) => return auth_err_resp(&e),
             };
@@ -2061,7 +2221,7 @@ async fn handle_leader_req(
             proxy_post_json(&fleet.http_client, &target_url, Bytes::new()).await
         }
         (Method::POST, "/api/v1/replay") => {
-            let p = match fleet.auth.authorize(req.headers(), Action::Operate, None) {
+            let p = match authz(req.headers(), Action::Operate, None) {
                 Ok(p) => p,
                 Err(e) => return auth_err_resp(&e),
             };
@@ -2092,7 +2252,17 @@ async fn handle_leader_req(
                 Err(msg) => json_resp(StatusCode::BAD_REQUEST, json_error(&msg)),
             }
         }
-        _ => handle_dynamic_leader_routes(method, &path, query_str.as_deref(), req, fleet).await,
+        _ => {
+            handle_dynamic_leader_routes(
+                method,
+                &path,
+                query_str.as_deref(),
+                req,
+                fleet,
+                peer_cert_der,
+            )
+            .await
+        }
     }
 }
 
@@ -2103,7 +2273,13 @@ async fn handle_dynamic_leader_routes(
     query: Option<&str>,
     req: Request<Incoming>,
     fleet: Arc<FleetManager>,
+    peer_cert_der: Option<&[u8]>,
 ) -> Response<ControlBody> {
+    let authz = |headers: &http::HeaderMap, action: Action, group: Option<&str>| {
+        fleet
+            .auth
+            .authorize_with_peer_cert(headers, peer_cert_der, action, group)
+    };
     // Dynamic group routes: /api/v1/groups/{group}/(bundles|diff|deploy|rollback)
     if let Some(rest) = path.strip_prefix("/api/v1/groups/") {
         let parts: Vec<&str> = rest.split('/').collect();
@@ -2111,10 +2287,7 @@ async fn handle_dynamic_leader_routes(
             let (group, sub) = (parts[0], parts[1]);
             match (method.clone(), sub) {
                 (Method::GET, "bundles") => {
-                    if let Err(e) = fleet
-                        .auth
-                        .authorize(req.headers(), Action::Read, Some(group))
-                    {
+                    if let Err(e) = authz(req.headers(), Action::Read, Some(group)) {
                         return auth_err_resp(&e);
                     }
                     return match fleet.group_bundles_json(group) {
@@ -2123,10 +2296,7 @@ async fn handle_dynamic_leader_routes(
                     };
                 }
                 (Method::POST, "bundles") => {
-                    let p = match fleet
-                        .auth
-                        .authorize(req.headers(), Action::Edit, Some(group))
-                    {
+                    let p = match authz(req.headers(), Action::Edit, Some(group)) {
                         Ok(p) => p,
                         Err(e) => return auth_err_resp(&e),
                     };
@@ -2155,10 +2325,7 @@ async fn handle_dynamic_leader_routes(
                     };
                 }
                 (Method::GET, "diff") => {
-                    if let Err(e) = fleet
-                        .auth
-                        .authorize(req.headers(), Action::Read, Some(group))
-                    {
+                    if let Err(e) = authz(req.headers(), Action::Read, Some(group)) {
                         return auth_err_resp(&e);
                     }
                     let q = parse_query_params(query);
@@ -2175,10 +2342,7 @@ async fn handle_dynamic_leader_routes(
                     };
                 }
                 (Method::POST, "deploy") => {
-                    let p = match fleet
-                        .auth
-                        .authorize(req.headers(), Action::Edit, Some(group))
-                    {
+                    let p = match authz(req.headers(), Action::Edit, Some(group)) {
                         Ok(p) => p,
                         Err(e) => return auth_err_resp(&e),
                     };
@@ -2209,10 +2373,7 @@ async fn handle_dynamic_leader_routes(
                     };
                 }
                 (Method::POST, "rollback") => {
-                    let p = match fleet
-                        .auth
-                        .authorize(req.headers(), Action::Edit, Some(group))
-                    {
+                    let p = match authz(req.headers(), Action::Edit, Some(group)) {
                         Ok(p) => p,
                         Err(e) => return auth_err_resp(&e),
                     };
@@ -2240,10 +2401,7 @@ async fn handle_dynamic_leader_routes(
         let parts: Vec<&str> = rest.split('/').collect();
         if parts.len() == 2 {
             let group = parts[0];
-            if let Err(e) = fleet
-                .auth
-                .authorize(req.headers(), Action::Read, Some(group))
-            {
+            if let Err(e) = authz(req.headers(), Action::Read, Some(group)) {
                 return auth_err_resp(&e);
             }
             if let Ok(ver) = parts[1].parse::<u64>()
@@ -2584,6 +2742,25 @@ pub fn parse_pack_install_body(body: &[u8]) -> (String, String, u8) {
         _ => {}
     });
     (id.trim().to_owned(), group, canary_pct)
+}
+
+/// Handle `POST /api/v1/collectors/test` body for both Leader and Standalone Worker.
+pub async fn handle_collector_test_body(body: &[u8]) -> (Response<ControlBody>, String) {
+    let (cfg, max_records) = match parse_collector_dry_run_request(body) {
+        Ok(parsed) => parsed,
+        Err(msg) => {
+            return (
+                json_resp(StatusCode::BAD_REQUEST, json_error(&msg)),
+                format!("invalid collector dry-run request: {msg}"),
+            );
+        }
+    };
+    let report = dry_run_collector(&cfg, max_records).await;
+    let summary = format!(
+        "preset={} ok={} status={} records={}",
+        report.preset, report.ok, report.status_code, report.records_found
+    );
+    (json_resp(StatusCode::OK, report.to_json()), summary)
 }
 
 /// Handle `POST /api/v1/connections/test` body for both Leader and Standalone Worker.

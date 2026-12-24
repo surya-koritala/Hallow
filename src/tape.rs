@@ -2761,5 +2761,10 @@ mod tests {
         assert!(kvs.contains("zero=0"));
         assert!(kvs.contains("f=3.5"));
         assert!(kvs.contains("b=false"));
+
+        // Escaped JSON key name exercises decode_escape inside key parser
+        let ev_k = tape.push_event(EventKind::Log, 0, 9, b"", b"");
+        parse_json_into(&mut tape, ev_k, br#"{"k\"1":123,"a\tb":"ok"}"#).unwrap();
+        assert_eq!(tape.get_str(ev_k, b"a\tb"), Some(b"ok".as_slice()));
     }
 }

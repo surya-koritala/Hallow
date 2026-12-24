@@ -3784,6 +3784,23 @@ async fn handle_admin(req: Request<Incoming>, state: &AdminState) -> Response<Co
             .await
             .0;
     }
+    if path == "/api/v1/collectors/test" {
+        if req.method() != Method::POST {
+            return admin_text(StatusCode::METHOD_NOT_ALLOWED, "method not allowed");
+        }
+        if let Some(unauth) = check_admin_auth(&req, state) {
+            return unauth;
+        }
+        let Ok(body) = read_bounded_body(req.into_body(), MAX_RELOAD_BODY_BYTES).await else {
+            return json_resp(
+                StatusCode::BAD_REQUEST,
+                json_error("collector test body invalid or too large"),
+            );
+        };
+        return crate::control::fleet::handle_collector_test_body(&body)
+            .await
+            .0;
+    }
     if path == "/api/v1/packs/preview" {
         if req.method() != Method::POST {
             return admin_text(StatusCode::METHOD_NOT_ALLOWED, "method not allowed");
@@ -3900,7 +3917,7 @@ async fn handle_admin(req: Request<Incoming>, state: &AdminState) -> Response<Co
             );
             let snap = Arc::clone(&state.transform_rx.borrow());
             snap.pii.metrics().render_prometheus(&mut body);
-            snap.lookups.metrics().render_prometheus(&mut body);
+            snap.lookups.render_prometheus(&mut body);
             snap.pipelines.metrics().render_prometheus(&mut body);
             state.source_metrics.render_prometheus(&mut body);
             let dest_router = Arc::clone(&*state.destinations_rx.borrow());
@@ -3915,7 +3932,10 @@ async fn handle_admin(req: Request<Incoming>, state: &AdminState) -> Response<Co
         }
         "/api/v1/whoami" => json_resp(
             StatusCode::OK,
-            "{\"subject\":\"local-admin\",\"role\":\"admin\",\"auth_method\":\"standalone\",\"groups\":[\"*\"],\"mode\":\"standalone\"}".to_owned(),
+            format!(
+                "{{\"subject\":\"local-admin\",\"role\":\"admin\",\"auth_method\":\"standalone\",\"groups\":[\"*\"],\"mode\":\"standalone\",\"saml_enabled\":false,\"mtls_enabled\":false,\"jwt_enabled\":false,\"crypto_provider\":\"{}\"}}",
+                crate::tls::crypto_provider_name()
+            ),
         ),
         "/api/v1/config" => json_resp(StatusCode::OK, state.reloader.active_config_json()),
         "/api/v1/packs" => json_resp(StatusCode::OK, crate::control::packs::packs_catalog_json()),
@@ -4384,5 +4404,27 @@ name = "c1"
         assert_eq!(dst.nats.default_service, "s12");
         assert_eq!(dst.files.default_service, "s17");
         assert_eq!(dst.collectors.len(), 1);
+
+        // LogIngestRouter: sticky routing, spillover when preferred shard >=50% full, passthrough RR, & backpressure
+        let (tx0, mut rx0) = mpsc::channel(2);
+        let (tx1, mut rx1) = mpsc::channel(2);
+        let router = LogIngestRouter {
+            shards: Arc::from([tx0, tx1]),
+            per_shard_cap: 2,
+            folding_enabled: Arc::new(AtomicBool::new(true)),
+            spill_cursor: Arc::new(AtomicU64::new(0)),
+            byte_budget: Arc::new(Semaphore::new(1024)),
+            cold_tap: None,
+        };
+        assert!(router.try_send(Bytes::from_static(b"msg1")));
+        assert!(router.try_send(Bytes::from_static(b"msg2"))); // triggers spillover!
+        assert!(router.try_send(Bytes::from_static(b"msg3")));
+        assert!(router.try_send(Bytes::from_static(b"msg4")));
+        assert!(!router.try_send(Bytes::from_static(b"msg5"))); // full -> backpressure!
+        let _ = rx0.try_recv();
+        let _ = rx1.try_recv();
+        router.folding_enabled.store(false, Ordering::Relaxed);
+        assert!(router.try_send(Bytes::from_static(b"rr1")));
+        assert!(router.try_send(Bytes::from_static(b"rr2")));
     }
 }

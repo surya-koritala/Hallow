@@ -150,6 +150,18 @@ self_id = "hallow-0"
 # [lookups.cloud_meta]
 # enabled = true
 # provider = "auto" # auto | aws | gcp | azure | static
+# [[lookups.redis]]
+# name = "session_cache"
+# addr = "127.0.0.1:6379"
+# mode = "hgetall" # get | hgetall
+# max_entries = 16384
+# ttl_ms = 60000
+# [[lookups.http]]
+# name = "asset_api"
+# url_template = "https://cmdb.internal/v1/hosts/${key}"
+# token_env = "CMDB_API_TOKEN"
+# max_entries = 16384
+# ttl_ms = 60000
 
 # Optional compiled zero-alloc transform pipelines & OCSF/ECS/CIM normalization (live-reloadable)
 # [pipelines]
@@ -278,7 +290,7 @@ multiline = true
 # [[sources.collectors]]
 # name = "okta-prod"
 # enabled = true
-# preset = "okta_system_log" # okta_system_log | crowdstrike_falcon | github_audit | m365_entra | palo_alto | salesforce | generic_rest
+# preset = "okta_system_log" # okta_system_log | crowdstrike_falcon | github_audit | m365_entra | wiz | palo_alto | salesforce | workday | cloudflare | generic_rest
 # url = "https://example.okta.com/api/v1/logs"
 # interval_ms = 60000
 # token_env = "HALLOW_OKTA_TOKEN"
