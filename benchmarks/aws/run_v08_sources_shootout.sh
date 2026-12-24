@@ -1,0 +1,473 @@
+#!/usr/bin/env bash
+# Reproducible AWS EC2 (2x c7g.2xlarge Graviton3, Amazon Linux 2023 ARM64, 12.5 Gbps VPC)
+# 3-Way Multi-Protocol Source Parity Shootout (Hallow v0.8.0 vs Vector v0.64.0 vs Cribl Stream):
+#   1. Syslog TCP RFC 5424 (500,000 events, 16 TCP connections) + PII Masking -> Hot OTLP Sink
+#   2. Splunk HEC JSON HTTP (500,000 events, 250/batch, token auth) + PII Masking -> Hot OTLP Sink
+#   3. Prometheus Remote Write Snappy (500,000 samples, 500/batch) -> Hot OTLP Metrics Sink
+#   4. Hallow v0.8.0 512 MiB cgroup constraint verification across all 3 protocols!
+#
+# Usage:
+#   AWS_REGION=us-east-2 ./benchmarks/aws/run_v08_sources_shootout.sh
+#
+# Strictly tears down ALL temporary AWS resources (EC2, SG, KeyPair) on EXIT.
+
+set -euo pipefail
+
+ROOT_DIR="$(cd "$(dirname "$0")/../.." && pwd)"
+cd "$ROOT_DIR"
+
+AWS_PROFILE="${AWS_PROFILE:-}"
+AWS_REGION="${AWS_REGION:-us-east-2}"
+INSTANCE_TYPE="${INSTANCE_TYPE:-c7g.2xlarge}"
+VECTOR_VER="0.64.0"
+RUN_ID="$(date +%s)"
+OUT_DIR="$ROOT_DIR/benchmarks/results/aws-v08-${RUN_ID}"
+mkdir -p "$OUT_DIR"
+
+aws_cmd() {
+  if [ -n "$AWS_PROFILE" ]; then
+    aws --profile "$AWS_PROFILE" --region "$AWS_REGION" "$@"
+  else
+    aws --region "$AWS_REGION" "$@"
+  fi
+}
+
+KEY_NAME="hallow-v08-${RUN_ID}"
+KEY_FILE="/tmp/${KEY_NAME}.pem"
+SG_NAME="hallow-v08-sg-${RUN_ID}"
+SRC_TAR="/tmp/hallow-v08-${RUN_ID}.tar.gz"
+
+SUT_ID=""
+LG_ID=""
+SG_ID=""
+CREATED_KEY=0
+
+cleanup() {
+  echo ""
+  echo "==> [CLEANUP] Tearing down ALL temporary AWS resources for RunId=${RUN_ID}..."
+  local ids=()
+  [ -n "$SUT_ID" ] && ids+=("$SUT_ID")
+  [ -n "$LG_ID" ] && ids+=("$LG_ID")
+  if [ "${#ids[@]}" -gt 0 ]; then
+    aws_cmd ec2 terminate-instances --instance-ids "${ids[@]}" >/dev/null 2>&1 || true
+    echo "    Waiting for EC2 instances (${ids[*]}) to terminate..."
+    aws_cmd ec2 wait instance-terminated --instance-ids "${ids[@]}" >/dev/null 2>&1 || true
+  fi
+  if [ -n "$SG_ID" ]; then
+    aws_cmd ec2 delete-security-group --group-id "$SG_ID" >/dev/null 2>&1 || true
+  fi
+  if [ "$CREATED_KEY" -eq 1 ]; then
+    aws_cmd ec2 delete-key-pair --key-name "$KEY_NAME" >/dev/null 2>&1 || true
+  fi
+  rm -f "$KEY_FILE" "${KEY_FILE}.pub" "$SRC_TAR"
+  echo "==> [CLEANUP] Complete. Verifying 0 lingering RunId=${RUN_ID} instances..."
+  aws_cmd ec2 describe-instances \
+    --filters "Name=tag:RunId,Values=${RUN_ID}" "Name=instance-state-name,Values=pending,running,stopping,stopped" \
+    --query 'Reservations[*].Instances[*].InstanceId' --output text || true
+}
+trap cleanup EXIT
+
+echo "==> [1/7] Resolving VPC, subnet, AL2023 ARM64 AMI, and caller IP"
+MY_IP="$(curl -fsS https://checkip.amazonaws.com)/32"
+VPC_ID="$(aws_cmd ec2 describe-vpcs --filters Name=isDefault,Values=true --query 'Vpcs[0].VpcId' --output text)"
+SUBNET_ID="$(aws_cmd ec2 describe-subnets --filters "Name=vpc-id,Values=${VPC_ID}" --query 'Subnets[0].SubnetId' --output text)"
+AMI_ID="$(aws_cmd ssm get-parameter --name /aws/service/ami-amazon-linux-latest/al2023-ami-kernel-default-arm64 --query 'Parameter.Value' --output text)"
+echo "    Region=${AWS_REGION} VPC=${VPC_ID} Subnet=${SUBNET_ID} AMI=${AMI_ID} Type=${INSTANCE_TYPE}"
+
+echo "==> [2/7] Creating ephemeral SSH key & locked-down Security Group"
+ssh-keygen -t ed25519 -N "" -f "$KEY_FILE" -q
+chmod 600 "$KEY_FILE"
+aws_cmd ec2 import-key-pair --key-name "$KEY_NAME" --public-key-material "fileb://${KEY_FILE}.pub" >/dev/null
+CREATED_KEY=1
+
+SG_ID="$(aws_cmd ec2 create-security-group --group-name "$SG_NAME" --description "Temp Hallow v0.8 multi-source shootout SG ${RUN_ID}" --vpc-id "$VPC_ID" --query 'GroupId' --output text)"
+aws_cmd ec2 authorize-security-group-ingress --group-id "$SG_ID" --protocol tcp --port 22 --cidr "$MY_IP" >/dev/null
+aws_cmd ec2 authorize-security-group-ingress --group-id "$SG_ID" --protocol tcp --port 0-65535 --source-group "$SG_ID" >/dev/null
+aws_cmd ec2 authorize-security-group-ingress --group-id "$SG_ID" --protocol udp --port 0-65535 --source-group "$SG_ID" >/dev/null
+
+echo "==> [3/7] Launching 2x ${INSTANCE_TYPE} (hallow-sut + hallow-loadgen)"
+SUT_ID="$(aws_cmd ec2 run-instances \
+  --image-id "$AMI_ID" --instance-type "$INSTANCE_TYPE" \
+  --key-name "$KEY_NAME" --security-group-ids "$SG_ID" --subnet-id "$SUBNET_ID" \
+  --associate-public-ip-address \
+  --block-device-mappings '[{"DeviceName":"/dev/xvda","Ebs":{"VolumeSize":32,"VolumeType":"gp3","DeleteOnTermination":true}}]' \
+  --tag-specifications "ResourceType=instance,Tags=[{Key=Name,Value=hallow-v08-sut-${RUN_ID}},{Key=Project,Value=Hallow},{Key=RunId,Value=${RUN_ID}}]" \
+  --query 'Instances[0].InstanceId' --output text)"
+
+LG_ID="$(aws_cmd ec2 run-instances \
+  --image-id "$AMI_ID" --instance-type "$INSTANCE_TYPE" \
+  --key-name "$KEY_NAME" --security-group-ids "$SG_ID" --subnet-id "$SUBNET_ID" \
+  --associate-public-ip-address \
+  --block-device-mappings '[{"DeviceName":"/dev/xvda","Ebs":{"VolumeSize":16,"VolumeType":"gp3","DeleteOnTermination":true}}]' \
+  --tag-specifications "ResourceType=instance,Tags=[{Key=Name,Value=hallow-v08-lg-${RUN_ID}},{Key=Project,Value=Hallow},{Key=RunId,Value=${RUN_ID}}]" \
+  --query 'Instances[0].InstanceId' --output text)"
+
+echo "    SUT=${SUT_ID} | LOADGEN=${LG_ID} — waiting for running..."
+aws_cmd ec2 wait instance-running --instance-ids "$SUT_ID" "$LG_ID"
+
+SUT_PUB="$(aws_cmd ec2 describe-instances --instance-ids "$SUT_ID" --query 'Reservations[0].Instances[0].PublicIpAddress' --output text)"
+SUT_PRIV="$(aws_cmd ec2 describe-instances --instance-ids "$SUT_ID" --query 'Reservations[0].Instances[0].PrivateIpAddress' --output text)"
+LG_PUB="$(aws_cmd ec2 describe-instances --instance-ids "$LG_ID" --query 'Reservations[0].Instances[0].PublicIpAddress' --output text)"
+LG_PRIV="$(aws_cmd ec2 describe-instances --instance-ids "$LG_ID" --query 'Reservations[0].Instances[0].PrivateIpAddress' --output text)"
+
+SSH_OPTS="-o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null -o ConnectTimeout=5 -i $KEY_FILE"
+
+wait_ssh() {
+  local host="$1"
+  for _ in $(seq 1 60); do
+    if ssh -n $SSH_OPTS "ec2-user@${host}" "true" 2>/dev/null; then return 0; fi
+    sleep 2
+  done
+  echo "ERROR: SSH timeout waiting for ${host}" >&2
+  exit 1
+}
+
+echo "==> [4/7] Waiting for SSH & uploading Hallow v0.8.0 archive"
+wait_ssh "$SUT_PUB"
+wait_ssh "$LG_PUB"
+git archive --format=tar.gz -o "$SRC_TAR" HEAD
+scp $SSH_OPTS -q "$SRC_TAR" "ec2-user@${SUT_PUB}:/tmp/hallow-v08.tar.gz"
+
+echo "==> [5/7] Building Hallow v0.8.0 + downloading ARM64 Vector v${VECTOR_VER} & Cribl Stream"
+ssh $SSH_OPTS "ec2-user@${SUT_PUB}" bash -s "$VECTOR_VER" <<'REMOTE_BUILD' | tee "${OUT_DIR}/env-meta.txt"
+set -euo pipefail
+VECTOR_VER="$1"
+sudo dnf install -y -q gcc gcc-c++ cmake make perl-FindBin perl-IPC-Cmd tar gzip nmap-ncat python3 >/dev/null
+if ! command -v cargo >/dev/null 2>&1; then
+  curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y --default-toolchain 1.97.1 -q
+fi
+source "$HOME/.cargo/env"
+
+mkdir -p "$HOME/hallow-v08" "$HOME/vector-pkg" "$HOME/cribl-pkg"
+tar -xzf /tmp/hallow-v08.tar.gz -C "$HOME/hallow-v08"
+
+(
+  cd "$HOME/vector-pkg"
+  V_URL="https://github.com/vectordotdev/vector/releases/download/v${VECTOR_VER}/vector-${VECTOR_VER}-aarch64-unknown-linux-gnu.tar.gz"
+  curl -fsSL -o vector.tar.gz "$V_URL"
+  tar -xzf vector.tar.gz
+  BIN_PATH="$(find . -type f -name vector | head -n 1)"
+  cp "$BIN_PATH" "$HOME/vector-pkg/vector-bin"
+  chmod +x "$HOME/vector-pkg/vector-bin"
+) &
+VEC_PID=$!
+
+(
+  cd "$HOME/cribl-pkg"
+  CRIBL_URL="$(curl -fsSL https://cdn.cribl.io/dl/latest-arm64 | tr -d '[:space:]')"
+  echo "CRIBL_URL=${CRIBL_URL}" > cribl.meta
+  curl -fsSL -o cribl.tgz "$CRIBL_URL"
+  tar -xzf cribl.tgz -C "$HOME"
+) &
+CRIBL_PID=$!
+
+cd "$HOME/hallow-v08"
+cargo build --release --quiet
+
+wait "$VEC_PID"
+wait "$CRIBL_PID"
+
+echo "BUILD_DONE"
+echo "UNAME=$(uname -a)"
+echo "CPU=$(lscpu | awk -F: '/Model name|CPU\(s\):/{gsub(/^ +/,"",$2); printf "%s ", $2}')"
+echo "HALLOW_V08_BYTES=$(stat -c%s "$HOME/hallow-v08/target/release/hallow")"
+echo "VECTOR_BYTES=$(stat -c%s "$HOME/vector-pkg/vector-bin")"
+echo "VECTOR_VER=$("$HOME/vector-pkg/vector-bin" --version)"
+cat "$HOME/cribl-pkg/cribl.meta"
+echo "CRIBL_VER=$("$HOME/cribl/bin/cribl" version 2>&1 | head -n 3 | tr '\n' ' ')"
+REMOTE_BUILD
+
+echo "==> [6/7] Copying hallow-benchgen to LOADGEN & configuring Hallow, Vector & Cribl"
+scp $SSH_OPTS -q "ec2-user@${SUT_PUB}:/home/ec2-user/hallow-v08/target/release/hallow-benchgen" "/tmp/hallow-benchgen-v08-${RUN_ID}"
+scp $SSH_OPTS -q "/tmp/hallow-benchgen-v08-${RUN_ID}" "ec2-user@${LG_PUB}:/home/ec2-user/hallow-benchgen"
+rm -f "/tmp/hallow-benchgen-v08-${RUN_ID}"
+ssh -n $SSH_OPTS "ec2-user@${LG_PUB}" "chmod +x /home/ec2-user/hallow-benchgen"
+
+ssh $SSH_OPTS "ec2-user@${SUT_PUB}" bash -s "$LG_PRIV" <<'CONFIG_ALL' | tee "${OUT_DIR}/setup.log"
+set -euo pipefail
+LG_PRIV="$1"
+export CRIBL_HOME="$HOME/cribl"
+
+# ---- 1. Hallow v0.8.0 Multi-Source Config ----
+cat > "$HOME/hallow-sources.toml" <<EOF
+[ingress]
+grpc_addr = "0.0.0.0:4317"
+http_addr = "0.0.0.0:4318"
+admin_addr = "0.0.0.0:9090"
+engine_shards = 8
+reuse_port = true
+max_ingest_queue_bytes = "64MiB"
+
+[hot_export]
+endpoint = "http://${LG_PRIV}:4319"
+protocol = "http"
+flush_interval = "100ms"
+queue_capacity = 2048
+
+[logs]
+enabled = false
+
+[pii]
+enabled = true
+default_action = "mask"
+detect_email = true
+detect_credit_card = true
+detect_ssn = false
+detect_aws_key = false
+detect_gcp_key = false
+detect_github_token = false
+detect_jwt = false
+
+[cardinality]
+enabled = true
+default_max_label_cardinality = 100000
+
+[sources.syslog]
+enabled = true
+udp_addr = ""
+tcp_addr = "0.0.0.0:6514"
+batch_max_records = 512
+flush_interval_ms = 25
+
+[sources.http]
+enabled = true
+addr = "0.0.0.0:8088"
+splunk_hec_token = "bench-hec"
+EOF
+
+# ---- 2. Vector v0.64.0 Config (identical Syslog TCP + Splunk HEC + PromRW + PII Mask) ----
+cat > "$HOME/vector-sources.toml" <<EOF
+[sources.syslog_in]
+type = "syslog"
+address = "0.0.0.0:6514"
+mode = "tcp"
+
+[sources.hec_in]
+type = "splunk_hec"
+address = "0.0.0.0:8088"
+valid_tokens = ["bench-hec"]
+encoding.codec = "json"
+
+[sources.prom_in]
+type = "prometheus_remote_write"
+address = "0.0.0.0:8089"
+
+[transforms.mask_logs]
+type = "remap"
+inputs = ["syslog_in", "hec_in"]
+source = '''
+msg = string(.message) ?? ""
+msg = replace(msg, r'[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}', "[REDACTED:EMAIL]")
+msg = replace(msg, r'\b\d{4}[- ]?\d{4}[- ]?\d{4}[- ]?\d{4}\b', "[REDACTED:CC]")
+.message = msg
+'''
+
+[sinks.otlp_logs_http]
+type = "http"
+inputs = ["mask_logs"]
+uri = "http://${LG_PRIV}:4319/v1/logs"
+encoding.codec = "json"
+batch.max_bytes = 2097152
+batch.timeout_secs = 0.2
+request.concurrency = 16
+
+[sinks.otlp_metrics_http]
+type = "http"
+inputs = ["prom_in"]
+uri = "http://${LG_PRIV}:4319/v1/metrics"
+encoding.codec = "json"
+batch.max_bytes = 2097152
+batch.timeout_secs = 0.2
+request.concurrency = 16
+EOF
+
+"$HOME/vector-pkg/vector-bin" validate --no-environment "$HOME/vector-sources.toml"
+
+# ---- 3. Cribl Stream Config (Syslog TCP + Splunk HEC + PromRW + PII Mask -> OTLP Sink) ----
+mkdir -p "$CRIBL_HOME/local/cribl/pipelines/pii_mask"
+cat > "$CRIBL_HOME/local/cribl/inputs.yml" <<EOF
+inputs:
+  syslog_tcp:
+    type: syslog
+    disabled: false
+    host: 0.0.0.0
+    tcpPort: 6514
+    sendToRoutes: true
+    tls:
+      disabled: true
+  splunk_hec_in:
+    type: splunk_hec
+    disabled: false
+    host: 0.0.0.0
+    port: 8088
+    authTokens:
+      - token: bench-hec
+    sendToRoutes: true
+    tls:
+      disabled: true
+  prom_rw_in:
+    type: prometheus_rw
+    disabled: false
+    host: 0.0.0.0
+    port: 8089
+    sendToRoutes: true
+    tls:
+      disabled: true
+EOF
+
+cat > "$CRIBL_HOME/local/cribl/outputs.yml" <<EOF
+outputs:
+  otlp_sink_grpc:
+    type: open_telemetry
+    disabled: false
+    endpoint: "${LG_PRIV}:4319"
+    protocol: grpc
+    otlpVersion: "1.3.1"
+    compress: none
+    concurrency: 16
+    maxPayloadSizeKB: 4096
+    timeoutSec: 15
+    onBackpressure: block
+    tls:
+      disabled: true
+EOF
+
+cat > "$CRIBL_HOME/local/cribl/pipelines/pii_mask/conf.yml" <<'EOF'
+output: default
+streamtags: []
+groups: {}
+asyncFuncTimeout: 1000
+functions:
+  - id: mask
+    filter: "true"
+    disabled: false
+    conf:
+      rules:
+        - matchRegex: "/[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\\.[A-Za-z]{2,}/g"
+          replaceExpr: "'[REDACTED:EMAIL]'"
+        - matchRegex: "/\\b\\d{4}[- ]?\\d{4}[- ]?\\d{4}[- ]?\\d{4}\\b/g"
+          replaceExpr: "'[REDACTED:CC]'"
+      fields:
+        - _raw
+EOF
+
+cat > "$CRIBL_HOME/local/cribl/pipelines/route.yml" <<'EOF'
+id: default
+groups: {}
+routes:
+  - id: mask_all_sources
+    name: Multi-Source Shootout Route
+    disabled: false
+    final: true
+    filter: "true"
+    pipeline: pii_mask
+    output: otlp_sink_grpc
+    enableOutputExpression: false
+EOF
+
+echo "CONFIG_ALL_OK"
+CONFIG_ALL
+
+# Helper: start a SUT unit on SUT, run benchgen on LOADGEN, record cgroup peak RAM + CPU + OOM
+run_case() {
+  local label="$1"
+  local mem_max="$2"
+  local unit="$3"
+  local start_cmd="$4"
+  local bench_args="$5"
+  local ready_port="$6"
+
+  echo ""
+  echo ">>> CASE: ${label} (MemoryMax=${mem_max})"
+
+  ssh -n $SSH_OPTS "ec2-user@${SUT_PUB}" "
+    sudo systemctl stop ${unit} >/dev/null 2>&1 || true
+    sudo systemctl reset-failed ${unit} >/dev/null 2>&1 || true
+    pkill -9 -f '/home/ec2-user/cribl/bin/' >/dev/null 2>&1 || true
+    pkill -9 -f 'hallow --config' >/dev/null 2>&1 || true
+    pkill -9 -f 'vector-bin' >/dev/null 2>&1 || true
+    sleep 1
+    sudo systemd-run --unit=${unit} --quiet \
+      -p MemoryMax=${mem_max} -p MemorySwapMax=0 -p TasksMax=4096 \
+      -p WorkingDirectory=/home/ec2-user \
+      /bin/bash -c '${start_cmd}'
+    for i in \$(seq 1 90); do
+      if ss -ltn | grep -q ':${ready_port} '; then
+        echo READY_AFTER=\${i}
+        exit 0
+      fi
+      sleep 0.5
+    done
+    echo NOT_READY_ON_PORT_${ready_port}
+    journalctl -u ${unit} --no-pager -n 30 || true
+    exit 1
+  " | tee "${OUT_DIR}/${label}.ready.log"
+
+  ssh -n $SSH_OPTS "ec2-user@${LG_PUB}" \
+    "/home/ec2-user/hallow-benchgen ${bench_args}" \
+    | tee "${OUT_DIR}/${label}.json"
+
+  ssh -n $SSH_OPTS "ec2-user@${SUT_PUB}" "
+    CG=\$(systemctl show -p ControlGroup --value ${unit} 2>/dev/null || true)
+    echo UNIT=${unit}
+    echo RESULT=\$(systemctl show -p Result --value ${unit} 2>/dev/null || true)
+    echo CPU_NS=\$(systemctl show -p CPUUsageNSec --value ${unit} 2>/dev/null || true)
+    if [ -n \"\$CG\" ] && [ -d \"/sys/fs/cgroup\$CG\" ]; then
+      echo MEM_PEAK_BYTES=\$(cat \"/sys/fs/cgroup\$CG/memory.peak\" 2>/dev/null || echo 0)
+      grep -E '^(oom|oom_kill) ' \"/sys/fs/cgroup\$CG/memory.events\" 2>/dev/null || true
+    fi
+    sudo systemctl stop ${unit} >/dev/null 2>&1 || true
+    pkill -9 -f '/home/ec2-user/cribl/bin/' >/dev/null 2>&1 || true
+  " | tee "${OUT_DIR}/${label}.cgroup.txt"
+}
+
+echo "==> [7/7] Executing 3-Way Multi-Protocol Shootout (Syslog TCP, Splunk HEC, PromRW Snappy)"
+
+# --- A. Hallow v0.8.0 (unconstrained 14G + 512M cgroup!) ---
+HALLOW_CMD="/home/ec2-user/hallow-v08/target/release/hallow --config /home/ec2-user/hallow-sources.toml"
+
+run_case "hallow_syslog_500k_14g" "14G" "hallow-v08-sys" "$HALLOW_CMD" \
+  "--mode syslog-tcp --target ${SUT_PRIV}:6514 --log-records 500000 --concurrency 16 --sink-bind 0.0.0.0:4319 --drain-wait-ms 1000" 6514
+
+run_case "hallow_hec_500k_14g" "14G" "hallow-v08-hec" "$HALLOW_CMD" \
+  "--mode splunk-hec --target http://${SUT_PRIV}:8088/services/collector/event --auth-header 'Splunk bench-hec' --log-records 500000 --logs-per-batch 250 --concurrency 16 --sink-bind 0.0.0.0:4319 --drain-wait-ms 1000" 8088
+
+run_case "hallow_promrw_500k_14g" "14G" "hallow-v08-prw" "$HALLOW_CMD" \
+  "--mode prom-rw --target http://${SUT_PRIV}:8088/api/v1/write --unique-tags 500000 --datapoints-per-batch 500 --concurrency 16 --sink-bind 0.0.0.0:4319 --drain-wait-ms 1000" 8088
+
+# Hallow 512 MiB hard cgroup tests!
+run_case "hallow_syslog_500k_512m" "512M" "hallow-v08-sys512" "$HALLOW_CMD" \
+  "--mode syslog-tcp --target ${SUT_PRIV}:6514 --log-records 500000 --concurrency 16 --sink-bind 0.0.0.0:4319 --drain-wait-ms 1000" 6514
+
+run_case "hallow_hec_500k_512m" "512M" "hallow-v08-hec512" "$HALLOW_CMD" \
+  "--mode splunk-hec --target http://${SUT_PRIV}:8088/services/collector/event --auth-header 'Splunk bench-hec' --log-records 500000 --logs-per-batch 250 --concurrency 16 --sink-bind 0.0.0.0:4319 --drain-wait-ms 1000" 8088
+
+run_case "hallow_promrw_500k_512m" "512M" "hallow-v08-prw512" "$HALLOW_CMD" \
+  "--mode prom-rw --target http://${SUT_PRIV}:8088/api/v1/write --unique-tags 500000 --datapoints-per-batch 500 --concurrency 16 --sink-bind 0.0.0.0:4319 --drain-wait-ms 1000" 8088
+
+# --- B. Vector v0.64.0 (14G) ---
+VEC_CMD="/home/ec2-user/vector-pkg/vector-bin --config /home/ec2-user/vector-sources.toml"
+
+run_case "vector_syslog_500k_14g" "14G" "vector-sys" "$VEC_CMD" \
+  "--mode syslog-tcp --target ${SUT_PRIV}:6514 --log-records 500000 --concurrency 16 --sink-bind 0.0.0.0:4319 --drain-wait-ms 2000" 6514
+
+run_case "vector_hec_500k_14g" "14G" "vector-hec" "$VEC_CMD" \
+  "--mode splunk-hec --target http://${SUT_PRIV}:8088/services/collector/event --auth-header 'Splunk bench-hec' --log-records 500000 --logs-per-batch 250 --concurrency 16 --sink-bind 0.0.0.0:4319 --drain-wait-ms 2000" 8088
+
+run_case "vector_promrw_500k_14g" "14G" "vector-prw" "$VEC_CMD" \
+  "--mode prom-rw --target http://${SUT_PRIV}:8089/ --unique-tags 500000 --datapoints-per-batch 500 --concurrency 16 --sink-bind 0.0.0.0:4319 --drain-wait-ms 2000" 8089
+
+# --- C. Cribl Stream (14G, native 6 workers) ---
+CRIBL_CMD="export CRIBL_HOME=/home/ec2-user/cribl && exec /home/ec2-user/cribl/bin/cribl server"
+
+run_case "cribl_syslog_500k_14g" "14G" "cribl-sys" "$CRIBL_CMD" \
+  "--mode syslog-tcp --target ${SUT_PRIV}:6514 --log-records 500000 --concurrency 16 --sink-bind 0.0.0.0:4319 --drain-wait-ms 4000" 6514
+
+run_case "cribl_hec_500k_14g" "14G" "cribl-hec" "$CRIBL_CMD" \
+  "--mode splunk-hec --target http://${SUT_PRIV}:8088/services/collector/event --auth-header 'Splunk bench-hec' --log-records 500000 --logs-per-batch 250 --concurrency 16 --sink-bind 0.0.0.0:4319 --drain-wait-ms 4000" 8088
+
+run_case "cribl_promrw_500k_14g" "14G" "cribl-prw" "$CRIBL_CMD" \
+  "--mode prom-rw --target http://${SUT_PRIV}:8089/ --unique-tags 500000 --datapoints-per-batch 500 --concurrency 16 --sink-bind 0.0.0.0:4319 --drain-wait-ms 4000" 8089
+
+echo ""
+echo "==> ALL CASES COMPLETE! Artifacts saved in ${OUT_DIR}"

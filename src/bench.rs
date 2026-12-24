@@ -1741,6 +1741,9 @@ struct BenchCli {
     /// Milliseconds to wait after load completes before snapshotting sink recall.
     #[arg(long, default_value_t = 500)]
     drain_wait_ms: u64,
+    /// Optional `Authorization` header value (e.g. `"Splunk bench-hec"` for `--mode splunk-hec`).
+    #[arg(long)]
+    auth_header: Option<String>,
 }
 
 /// Testable CLI entrypoint for `hallow-benchgen`.
@@ -1862,10 +1865,58 @@ where
                 Some(report.to_json())
             })
         }
+        "syslog-tcp" => rt.block_on(async {
+            let sink = start_optional_sink(cli.sink_bind, stderr).await?;
+            let report = run_syslog_tcp_bench(
+                &cli.target,
+                cli.log_records,
+                cli.concurrency,
+                sink.as_ref(),
+                cli.drain_wait_ms,
+            )
+            .await;
+            if let Some(s) = sink {
+                s.shutdown().await;
+            }
+            Some(report)
+        }),
+        "splunk-hec" => rt.block_on(async {
+            let sink = start_optional_sink(cli.sink_bind, stderr).await?;
+            let report = run_splunk_hec_bench(
+                &cli.target,
+                cli.auth_header.as_deref(),
+                cli.log_records,
+                cli.logs_per_batch,
+                cli.concurrency,
+                sink.as_ref(),
+                cli.drain_wait_ms,
+            )
+            .await;
+            if let Some(s) = sink {
+                s.shutdown().await;
+            }
+            Some(report)
+        }),
+        "prom-rw" => rt.block_on(async {
+            let sink = start_optional_sink(cli.sink_bind, stderr).await?;
+            let report = run_prom_rw_bench(
+                &cli.target,
+                cli.unique_tags,
+                cli.datapoints_per_batch,
+                cli.concurrency,
+                sink.as_ref(),
+                cli.drain_wait_ms,
+            )
+            .await;
+            if let Some(s) = sink {
+                s.shutdown().await;
+            }
+            Some(report)
+        }),
         other => {
             let _ = writeln!(
                 stderr,
-                "invalid mode '{other}' (expected traces, metrics-bomb, tri-signal, or transform-logs)"
+                "invalid mode '{other}' (expected traces, metrics-bomb, tri-signal, transform-logs, syslog-tcp, splunk-hec, or prom-rw)"
             );
             return ExitCode::from(2);
         }
@@ -1876,6 +1927,343 @@ where
     };
     let _ = writeln!(stdout, "{json}");
     ExitCode::SUCCESS
+}
+
+/// Benchmark Syslog TCP (RFC 5424 newline-delimited) with embedded PII + sink verification.
+#[allow(clippy::cast_precision_loss)]
+pub async fn run_syslog_tcp_bench(
+    target_addr: &str,
+    total_records: u64,
+    concurrency: usize,
+    sink: Option<&GroundTruthSink>,
+    drain_wait_ms: u64,
+) -> String {
+    use tokio::io::AsyncWriteExt;
+    use tokio::net::TcpStream;
+
+    let workers = concurrency.max(1);
+    let per_worker = total_records.div_ceil(workers as u64).max(1);
+    let mut chunks: Vec<Bytes> = Vec::with_capacity(workers);
+    for w in 0..workers {
+        let start_idx = (w as u64) * per_worker;
+        let end_idx = ((w as u64 + 1) * per_worker).min(total_records);
+        let mut buf = Vec::with_capacity(
+            usize::try_from(end_idx.saturating_sub(start_idx)).unwrap_or(0) * 140,
+        );
+        for seq in start_idx..end_idx {
+            let host_idx = (seq % 10) + 1;
+            let _ = std::io::Write::write_fmt(
+                &mut buf,
+                format_args!(
+                    "<134>1 2026-12-23T12:00:00Z web-{host_idx:02} checkout 42 - - user=alice@example.com card=4111-1111-1111-1111 src_ip=198.51.100.7 status=200 seq={seq}\n"
+                ),
+            );
+        }
+        chunks.push(Bytes::from(buf));
+    }
+
+    let t0 = Instant::now();
+    let mut handles = Vec::with_capacity(workers);
+    for chunk in chunks {
+        let addr = target_addr.to_owned();
+        handles.push(tokio::spawn(async move {
+            let Ok(mut stream) = TcpStream::connect(&addr).await else {
+                return 1u64;
+            };
+            let _ = stream.set_nodelay(true);
+            let write_ok = stream.write_all(&chunk).await.is_ok();
+            let _ = stream.shutdown().await;
+            u64::from(!write_ok)
+        }));
+    }
+    let mut failed = 0u64;
+    for h in handles {
+        if let Ok(f) = h.await {
+            failed += f;
+        }
+    }
+    let elapsed_ms = u64::try_from(t0.elapsed().as_millis()).unwrap_or(1).max(1);
+    if sink.is_some() && drain_wait_ms > 0 {
+        tokio::time::sleep(Duration::from_millis(drain_wait_ms)).await;
+    }
+    let snap = sink.map_or_else(empty_sink_snapshot, GroundTruthSink::snapshot);
+    let rate = (total_records as f64) / (elapsed_ms as f64 / 1000.0);
+    format!(
+        "{{\n  \"mode\": \"syslog-tcp\",\n  \"total_records_sent\": {total_records},\n  \"elapsed_ms\": {elapsed_ms},\n  \"records_per_sec\": {rate:.1},\n  \"failed_connections\": {failed},\n  \"sink_received_records\": {},\n  \"sink_received_bytes\": {},\n  \"raw_pii_leaks\": {}\n}}",
+        snap.received_log_records, snap.received_log_bytes, snap.raw_pii_leaks
+    )
+}
+
+/// Benchmark Splunk HEC HTTP JSON intake with embedded PII + optional `Authorization` header.
+#[allow(clippy::cast_precision_loss, clippy::too_many_lines)]
+pub async fn run_splunk_hec_bench(
+    target_url: &str,
+    auth_header: Option<&str>,
+    total_records: u64,
+    records_per_batch: usize,
+    concurrency: usize,
+    sink: Option<&GroundTruthSink>,
+    drain_wait_ms: u64,
+) -> String {
+    let batch_sz = records_per_batch.max(1);
+    let mut batches: Vec<Bytes> = Vec::new();
+    let mut seq = 0u64;
+    while seq < total_records {
+        let take = usize::try_from((total_records - seq).min(batch_sz as u64)).unwrap_or(1);
+        let mut body = Vec::with_capacity(take * 180);
+        for _ in 0..take {
+            let host_idx = (seq % 10) + 1;
+            let _ = std::io::Write::write_fmt(
+                &mut body,
+                format_args!(
+                    "{{\"time\":1700000000,\"host\":\"web-{host_idx:02}\",\"source\":\"checkout\",\"sourcetype\":\"security\",\"index\":\"prod\",\"event\":\"user=alice@example.com card=4111-1111-1111-1111 src_ip=198.51.100.7 seq={seq}\"}}\n"
+                ),
+            );
+            seq += 1;
+        }
+        batches.push(Bytes::from(body));
+    }
+
+    let queue = Arc::new(Mutex::new(batches.into_iter()));
+    let workers = concurrency.max(1);
+    let auth_opt = auth_header.map(ToOwned::to_owned);
+    let t0 = Instant::now();
+    let mut handles = Vec::with_capacity(workers);
+
+    for _ in 0..workers {
+        let q = Arc::clone(&queue);
+        let url = target_url.to_owned();
+        let auth = auth_opt.clone();
+        handles.push(tokio::spawn(async move {
+            let mut connector = HttpConnector::new();
+            connector.set_nodelay(true);
+            let client: Client<HttpConnector, Full<Bytes>> =
+                Client::builder(TokioExecutor::new()).build(connector);
+            let mut lats = Vec::new();
+            let mut failed = 0u64;
+            let mut retries = 0u64;
+            loop {
+                let next = {
+                    let Ok(mut g) = q.lock() else { break };
+                    g.next()
+                };
+                let Some(payload) = next else { break };
+                let mut attempts = 0u32;
+                loop {
+                    let req_t = Instant::now();
+                    let mut rb = Request::builder()
+                        .method(Method::POST)
+                        .uri(&url)
+                        .header(CONTENT_TYPE, "application/json");
+                    if let Some(ref a) = auth {
+                        rb = rb.header(http::header::AUTHORIZATION, a.as_str());
+                    }
+                    let Ok(req) = rb.body(Full::new(payload.clone())) else {
+                        failed += 1;
+                        break;
+                    };
+                    match client.request(req).await {
+                        Ok(resp) if resp.status().is_success() => {
+                            let _ = resp.into_body().collect().await;
+                            lats.push(
+                                u64::try_from(req_t.elapsed().as_micros()).unwrap_or(u64::MAX),
+                            );
+                            break;
+                        }
+                        Ok(resp)
+                            if (resp.status() == StatusCode::TOO_MANY_REQUESTS
+                                || resp.status() == StatusCode::SERVICE_UNAVAILABLE)
+                                && attempts < 20 =>
+                        {
+                            let _ = resp.into_body().collect().await;
+                            attempts += 1;
+                            retries += 1;
+                            tokio::time::sleep(Duration::from_millis(5)).await;
+                        }
+                        _ => {
+                            failed += 1;
+                            break;
+                        }
+                    }
+                }
+            }
+            (lats, failed, retries)
+        }));
+    }
+
+    let mut all_lats = Vec::new();
+    let mut failed = 0u64;
+    let mut retries = 0u64;
+    for h in handles {
+        if let Ok((l, f, r)) = h.await {
+            all_lats.extend(l);
+            failed += f;
+            retries += r;
+        }
+    }
+    let elapsed_ms = u64::try_from(t0.elapsed().as_millis()).unwrap_or(1).max(1);
+    if sink.is_some() && drain_wait_ms > 0 {
+        tokio::time::sleep(Duration::from_millis(drain_wait_ms)).await;
+    }
+    let snap = sink.map_or_else(empty_sink_snapshot, GroundTruthSink::snapshot);
+    all_lats.sort_unstable();
+    let p99 = percentile(&all_lats, 0.99);
+    let rate = (total_records as f64) / (elapsed_ms as f64 / 1000.0);
+    format!(
+        "{{\n  \"mode\": \"splunk-hec\",\n  \"total_records_sent\": {total_records},\n  \"elapsed_ms\": {elapsed_ms},\n  \"records_per_sec\": {rate:.1},\n  \"p99_us\": {p99},\n  \"failed_requests\": {failed},\n  \"backpressure_retries\": {retries},\n  \"sink_received_records\": {},\n  \"sink_received_bytes\": {},\n  \"raw_pii_leaks\": {}\n}}",
+        snap.received_log_records, snap.received_log_bytes, snap.raw_pii_leaks
+    )
+}
+
+fn snappy_encode_literals_only(raw: &[u8]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(raw.len() + 16);
+    encode_varint(raw.len() as u64, &mut out);
+    let mut off = 0usize;
+    while off < raw.len() {
+        let take = (raw.len() - off).min(60_000);
+        if take <= 60 {
+            out.push(u8::try_from(take - 1).unwrap_or(0) << 2);
+        } else {
+            let l16 = u16::try_from(take - 1).unwrap_or(u16::MAX);
+            out.push(61 << 2);
+            out.extend_from_slice(&l16.to_le_bytes());
+        }
+        out.extend_from_slice(&raw[off..off + take]);
+        off += take;
+    }
+    out
+}
+
+/// Benchmark Prometheus Remote Write (`POST /api/v1/write`, Snappy-compressed `prompb.WriteRequest`).
+#[allow(clippy::cast_precision_loss, clippy::too_many_lines)]
+pub async fn run_prom_rw_bench(
+    target_url: &str,
+    total_samples: u64,
+    samples_per_batch: usize,
+    concurrency: usize,
+    sink: Option<&GroundTruthSink>,
+    drain_wait_ms: u64,
+) -> String {
+    let batch_sz = samples_per_batch.max(1);
+    let mut batches: Vec<Bytes> = Vec::new();
+    let mut seq = 0u64;
+    while seq < total_samples {
+        let take = usize::try_from((total_samples - seq).min(batch_sz as u64)).unwrap_or(1);
+        let mut wr = Vec::with_capacity(take * 64);
+        for _ in 0..take {
+            let host_idx = seq % 32;
+            let mut l1 = Vec::new();
+            append_len_field(1, b"__name__", &mut l1);
+            append_len_field(2, b"http_requests_total", &mut l1);
+            let mut l2 = Vec::new();
+            append_len_field(1, b"instance", &mut l2);
+            append_len_field(2, format!("web-{host_idx:02}").as_bytes(), &mut l2);
+            let mut l3 = Vec::new();
+            append_len_field(1, b"env", &mut l3);
+            append_len_field(2, b"prod", &mut l3);
+            let mut smp = Vec::new();
+            encode_varint((1 << 3) | 1, &mut smp);
+            smp.extend_from_slice(&(seq as f64).to_le_bytes());
+            encode_varint(2 << 3, &mut smp);
+            encode_varint(1_700_000_000_000 + seq, &mut smp);
+            let mut ts = Vec::new();
+            append_len_field(1, &l1, &mut ts);
+            append_len_field(1, &l2, &mut ts);
+            append_len_field(1, &l3, &mut ts);
+            append_len_field(2, &smp, &mut ts);
+            append_len_field(1, &ts, &mut wr);
+            seq += 1;
+        }
+        batches.push(Bytes::from(snappy_encode_literals_only(&wr)));
+    }
+
+    let queue = Arc::new(Mutex::new(batches.into_iter()));
+    let workers = concurrency.max(1);
+    let t0 = Instant::now();
+    let mut handles = Vec::with_capacity(workers);
+
+    for _ in 0..workers {
+        let q = Arc::clone(&queue);
+        let url = target_url.to_owned();
+        handles.push(tokio::spawn(async move {
+            let mut connector = HttpConnector::new();
+            connector.set_nodelay(true);
+            let client: Client<HttpConnector, Full<Bytes>> =
+                Client::builder(TokioExecutor::new()).build(connector);
+            let mut lats = Vec::new();
+            let mut failed = 0u64;
+            let mut retries = 0u64;
+            loop {
+                let next = {
+                    let Ok(mut g) = q.lock() else { break };
+                    g.next()
+                };
+                let Some(payload) = next else { break };
+                let mut attempts = 0u32;
+                loop {
+                    let req_t = Instant::now();
+                    let Ok(req) = Request::builder()
+                        .method(Method::POST)
+                        .uri(&url)
+                        .header(CONTENT_TYPE, "application/x-protobuf")
+                        .header(CONTENT_ENCODING, "snappy")
+                        .header("x-prometheus-remote-write-version", "0.1.0")
+                        .body(Full::new(payload.clone()))
+                    else {
+                        failed += 1;
+                        break;
+                    };
+                    match client.request(req).await {
+                        Ok(resp) if resp.status().is_success() => {
+                            let _ = resp.into_body().collect().await;
+                            lats.push(
+                                u64::try_from(req_t.elapsed().as_micros()).unwrap_or(u64::MAX),
+                            );
+                            break;
+                        }
+                        Ok(resp)
+                            if (resp.status() == StatusCode::TOO_MANY_REQUESTS
+                                || resp.status() == StatusCode::SERVICE_UNAVAILABLE)
+                                && attempts < 20 =>
+                        {
+                            let _ = resp.into_body().collect().await;
+                            attempts += 1;
+                            retries += 1;
+                            tokio::time::sleep(Duration::from_millis(5)).await;
+                        }
+                        _ => {
+                            failed += 1;
+                            break;
+                        }
+                    }
+                }
+            }
+            (lats, failed, retries)
+        }));
+    }
+
+    let mut all_lats = Vec::new();
+    let mut failed = 0u64;
+    let mut retries = 0u64;
+    for h in handles {
+        if let Ok((l, f, r)) = h.await {
+            all_lats.extend(l);
+            failed += f;
+            retries += r;
+        }
+    }
+    let elapsed_ms = u64::try_from(t0.elapsed().as_millis()).unwrap_or(1).max(1);
+    if sink.is_some() && drain_wait_ms > 0 {
+        tokio::time::sleep(Duration::from_millis(drain_wait_ms)).await;
+    }
+    let snap = sink.map_or_else(empty_sink_snapshot, GroundTruthSink::snapshot);
+    all_lats.sort_unstable();
+    let p99 = percentile(&all_lats, 0.99);
+    let rate = (total_samples as f64) / (elapsed_ms as f64 / 1000.0);
+    format!(
+        "{{\n  \"mode\": \"prom-rw\",\n  \"total_samples_sent\": {total_samples},\n  \"elapsed_ms\": {elapsed_ms},\n  \"samples_per_sec\": {rate:.1},\n  \"p99_us\": {p99},\n  \"failed_requests\": {failed},\n  \"backpressure_retries\": {retries},\n  \"sink_received_datapoints\": {}\n}}",
+        snap.received_metric_datapoints
+    )
 }
 
 fn parse_compression<E: Write>(raw: &str, stderr: &mut E) -> Option<BenchCompression> {
@@ -2484,6 +2872,92 @@ mod tests {
         assert_eq!(report.sink_received_records, 20);
         assert_eq!(report.raw_pii_leaks, 1); // direct to sink without redaction catches PAN/email!
         assert!(report.to_json().contains("\"mode\": \"transform-logs\""));
+        sink.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn multi_protocol_bench_modes_run_cleanly_against_live_hallow_sources() {
+        let sink = GroundTruthSink::start("127.0.0.1:0".parse().unwrap())
+            .await
+            .unwrap();
+        let cfg = crate::config::HallowConfig::from_toml_str(&format!(
+            r#"
+[ingress]
+grpc_addr = "127.0.0.1:0"
+http_addr = "127.0.0.1:0"
+admin_addr = "127.0.0.1:0"
+engine_shards = 1
+reuse_port = false
+
+[hot_export]
+endpoint = "http://{}"
+protocol = "http"
+flush_interval = "50ms"
+
+[logs]
+enabled = false
+
+[pii]
+enabled = true
+default_action = "mask"
+
+[sources.syslog]
+enabled = true
+udp_addr = ""
+tcp_addr = "127.0.0.1:0"
+flush_interval_ms = 20
+
+[sources.http]
+enabled = true
+addr = "127.0.0.1:0"
+splunk_hec_token = "bench-tok"
+"#,
+            sink.addr
+        ))
+        .unwrap();
+        let srv = crate::server::start(cfg).await.unwrap();
+
+        let sys_json = run_syslog_tcp_bench(
+            &srv.source_addrs.syslog_tcp.unwrap().to_string(),
+            20,
+            2,
+            Some(&sink),
+            120,
+        )
+        .await;
+        assert!(sys_json.contains("\"mode\": \"syslog-tcp\""));
+        assert!(sys_json.contains("\"failed_connections\": 0"));
+        assert!(sys_json.contains("\"raw_pii_leaks\": 0"));
+
+        let http_addr = srv.source_addrs.http_intake.unwrap();
+        let hec_json = run_splunk_hec_bench(
+            &format!("http://{http_addr}/services/collector/event"),
+            Some("Splunk bench-tok"),
+            20,
+            10,
+            2,
+            Some(&sink),
+            120,
+        )
+        .await;
+        assert!(hec_json.contains("\"mode\": \"splunk-hec\""));
+        assert!(hec_json.contains("\"failed_requests\": 0"));
+        assert!(hec_json.contains("\"raw_pii_leaks\": 0"));
+
+        let prw_json = run_prom_rw_bench(
+            &format!("http://{http_addr}/api/v1/write"),
+            20,
+            10,
+            2,
+            Some(&sink),
+            120,
+        )
+        .await;
+        assert!(prw_json.contains("\"mode\": \"prom-rw\""));
+        assert!(prw_json.contains("\"failed_requests\": 0"));
+        assert!(prw_json.contains("\"sink_received_datapoints\": 20"));
+
+        srv.shutdown().await;
         sink.shutdown().await;
     }
 }
