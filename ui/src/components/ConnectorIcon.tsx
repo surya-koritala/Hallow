@@ -285,6 +285,44 @@ export const CONNECTOR_CATALOG: ConnectorInfo[] = [
     defaultTokenEnv: 'PAGERDUTY_ROUTING_KEY',
   },
   {
+    id: 'kinesis',
+    name: 'AWS Kinesis Data Streams',
+    shortName: 'AWS Kinesis',
+    category: 'destination',
+    protocol: 'HTTPS · SigV4 PutRecords',
+    summary: 'Pure-Rust SigV4 Kinesis PutRecords sink with Base64 records and partition keys.',
+    defaultEndpoint: 'https://kinesis.us-east-1.amazonaws.com',
+    defaultCompression: 'none',
+    defaultAuthMode: 'aws_sigv4',
+    defaultTokenEnv: 'AWS_SECRET_ACCESS_KEY',
+    resourceLabel: 'Stream Name',
+    defaultResource: 'hallow-events',
+  },
+  {
+    id: 'pubsub',
+    name: 'Google Cloud Pub/Sub',
+    shortName: 'GCP Pub/Sub',
+    category: 'destination',
+    protocol: 'HTTPS · Publish API v1',
+    summary: 'Batch publish Base64-encoded telemetry messages straight to GCP Pub/Sub topics.',
+    defaultEndpoint: 'https://pubsub.googleapis.com/v1/projects/my-proj/topics/hallow-logs:publish',
+    defaultCompression: 'gzip',
+    defaultAuthMode: 'bearer',
+    defaultTokenEnv: 'GCP_ACCESS_TOKEN',
+  },
+  {
+    id: 'event_hubs',
+    name: 'Azure Event Hubs',
+    shortName: 'Event Hubs',
+    category: 'destination',
+    protocol: 'HTTPS · SAS Batch JSON',
+    summary: 'Pure-Rust HMAC-SHA256 SAS authenticated batch sink for Azure Event Hubs.',
+    defaultEndpoint: 'https://my-ns.servicebus.windows.net/hallow-events/messages',
+    defaultCompression: 'gzip',
+    defaultAuthMode: 'event_hubs_sas',
+    defaultTokenEnv: 'AZURE_EVENT_HUBS_KEY',
+  },
+  {
     id: 'webhook',
     name: 'Custom Webhook',
     shortName: 'Webhook',
@@ -373,6 +411,60 @@ export const CONNECTOR_CATALOG: ConnectorInfo[] = [
     defaultCompression: 'none',
     defaultAuthMode: 'none',
     defaultTokenEnv: '',
+  },
+  {
+    id: 'src_beats',
+    name: 'Elastic Beats',
+    shortName: 'Elastic Beats',
+    category: 'source',
+    protocol: 'TCP / TLS · Lumberjack v2',
+    summary: 'Pure-Rust Filebeat, Metricbeat & Winlogbeat receiver with zlib & mandatory ACK.',
+    defaultEndpoint: '0.0.0.0:5044',
+    defaultCompression: 'none',
+    defaultAuthMode: 'none',
+    defaultTokenEnv: '',
+  },
+  {
+    id: 'src_kinesis',
+    name: 'AWS Kinesis Consumer',
+    shortName: 'Kinesis In',
+    category: 'source',
+    protocol: 'HTTPS · SigV4 GetRecords',
+    summary: 'Shard-aware AWS Kinesis Data Streams consumer with atomic sequence checkpoints.',
+    defaultEndpoint: 'https://kinesis.us-east-1.amazonaws.com',
+    defaultCompression: 'none',
+    defaultAuthMode: 'aws_sigv4',
+    defaultTokenEnv: 'AWS_SECRET_ACCESS_KEY',
+    resourceLabel: 'Stream Name',
+    defaultResource: 'app-telemetry',
+  },
+  {
+    id: 'src_pubsub',
+    name: 'Google Cloud Pub/Sub Pull',
+    shortName: 'Pub/Sub In',
+    category: 'source',
+    protocol: 'HTTPS · OAuth2 RS256 Pull',
+    summary: 'Pull-and-acknowledge GCP Pub/Sub consumer with native RS256 Service Account auth.',
+    defaultEndpoint: 'https://pubsub.googleapis.com',
+    defaultCompression: 'none',
+    defaultAuthMode: 'bearer',
+    defaultTokenEnv: 'GCP_ACCESS_TOKEN',
+    resourceLabel: 'Subscription',
+    defaultResource: 'projects/my-proj/subscriptions/hallow-sub',
+  },
+  {
+    id: 'src_event_hubs',
+    name: 'Azure Event Hubs Consumer',
+    shortName: 'Event Hubs In',
+    category: 'source',
+    protocol: 'Kafka TLS · SASL/PLAIN',
+    summary: 'Consume Azure Event Hubs partitions over native TLS SASL/PLAIN Kafka wire.',
+    defaultEndpoint: 'my-ns.servicebus.windows.net',
+    defaultCompression: 'zstd',
+    defaultAuthMode: 'event_hubs_sas',
+    defaultTokenEnv: 'AZURE_EVENT_HUBS_CONN_STR',
+    resourceLabel: 'Event Hub',
+    defaultResource: 'telemetry',
   },
 ];
 
@@ -652,6 +744,67 @@ export function ConnectorIcon(props: ConnectorIconProps) {
               d="M6.5 16.5C8 10.5 12 7 18 6.5c-1.5 4.8-5 7.5-9.2 8.2l-2.3 1.8Z"
               fill="#4FA3E3"
             />
+          </svg>
+        </Match>
+
+        {/* Elastic Beats: Lumberjack telemetry pulse */}
+        <Match when={k() === 'beats'}>
+          <svg width={s()} height={s()} viewBox="0 0 24 24" fill="none">
+            <rect width="24" height="24" rx="5.5" fill="#0D2228" />
+            <path
+              d="M5.5 12.2h3.1l1.8-4.7 3.1 9 1.9-4.3h3.1"
+              stroke="#00BFB3"
+              stroke-width="2"
+              stroke-linecap="round"
+              stroke-linejoin="round"
+            />
+            <circle cx="18.2" cy="7.2" r="2" fill="#FEC514" />
+          </svg>
+        </Match>
+
+        {/* AWS Kinesis: purple-violet converging data streams */}
+        <Match when={k() === 'kinesis'}>
+          <svg width={s()} height={s()} viewBox="0 0 24 24" fill="none">
+            <rect width="24" height="24" rx="5.5" fill="#231438" />
+            <path
+              d="M5.5 7.2c3.8 0 5.4 3.8 13 3.8M5.5 12h13M5.5 16.8c3.8 0 5.4-3.8 13-3.8"
+              stroke="#A78BFA"
+              stroke-width="1.8"
+              stroke-linecap="round"
+            />
+            <circle cx="18" cy="12" r="1.9" fill="#FF9900" />
+          </svg>
+        </Match>
+
+        {/* Google Cloud Pub/Sub: blue fan-out mesh */}
+        <Match when={k() === 'pubsub'}>
+          <svg width={s()} height={s()} viewBox="0 0 24 24" fill="none">
+            <rect width="24" height="24" rx="5.5" fill="#132542" />
+            <path
+              d="M12 12 7.2 7.6M12 12l4.8-4.4M12 12v6M12 12l-5 3.6M12 12l5 3.6"
+              stroke="#669DF6"
+              stroke-width="1.5"
+              stroke-linecap="round"
+            />
+            <circle cx="12" cy="12" r="2.6" fill="#4285F4" />
+            <circle cx="7.2" cy="7.6" r="1.5" fill="#AECBFA" />
+            <circle cx="16.8" cy="7.6" r="1.5" fill="#AECBFA" />
+            <circle cx="7" cy="15.6" r="1.5" fill="#AECBFA" />
+            <circle cx="17" cy="15.6" r="1.5" fill="#AECBFA" />
+            <circle cx="12" cy="18" r="1.5" fill="#AECBFA" />
+          </svg>
+        </Match>
+
+        {/* Azure Event Hubs: cyan/blue partitioned streams */}
+        <Match when={k() === 'event_hubs'}>
+          <svg width={s()} height={s()} viewBox="0 0 24 24" fill="none">
+            <rect width="24" height="24" rx="5.5" fill="#0B223C" />
+            <rect x="5" y="6.5" width="4.5" height="2.4" rx="1" fill="#50E6FF" />
+            <rect x="11" y="6.5" width="8" height="2.4" rx="1" fill="#0078D4" />
+            <rect x="5" y="10.8" width="9" height="2.4" rx="1" fill="#0078D4" />
+            <rect x="15.5" y="10.8" width="3.5" height="2.4" rx="1" fill="#50E6FF" />
+            <rect x="5" y="15.1" width="6" height="2.4" rx="1" fill="#50E6FF" />
+            <rect x="12.5" y="15.1" width="6.5" height="2.4" rx="1" fill="#0078D4" />
           </svg>
         </Match>
       </Switch>

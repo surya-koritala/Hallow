@@ -6,6 +6,8 @@
 //! firewall, CSV/`GeoIP2`/IOC lookups, Drain log folding, HLL cardinality firewall,
 //! multi-destination routing, and lossless S3 Parquet cold archival.
 
+pub mod beats;
+pub mod cloud_streams;
 pub mod collectors;
 pub mod http_intake;
 pub mod streaming;
@@ -24,6 +26,11 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
 use tokio::net::{TcpListener, UdpSocket};
 
+pub use beats::{BeatsSourceConfig, BeatsSourceHandle, spawn_beats_source};
+pub use cloud_streams::{
+    EventHubsSourceConfig, KinesisSourceConfig, KinesisSourceHandle, PubSubSourceConfig,
+    PubSubSourceHandle, spawn_kinesis_source, spawn_pubsub_source,
+};
 pub use collectors::{CollectorsHandle, RestCollectorConfig, spawn_rest_collectors};
 pub use http_intake::{HttpIntakeConfig, HttpIntakeHandle, spawn_http_intake_source};
 pub use streaming::{
@@ -52,7 +59,11 @@ pub struct SourcesConfig {
     pub fluent: FluentSourceConfig,
     pub splunk_s2s: SplunkS2sSourceConfig,
     pub netflow: NetflowSourceConfig,
+    pub beats: BeatsSourceConfig,
     pub kafka: KafkaSourceConfig,
+    pub kinesis: KinesisSourceConfig,
+    pub pubsub: PubSubSourceConfig,
+    pub event_hubs: EventHubsSourceConfig,
     pub s3_sqs: S3SqsSourceConfig,
     pub files: FileTailConfig,
     pub collectors: Vec<RestCollectorConfig>,
@@ -69,6 +80,7 @@ pub struct SourceAddresses {
     pub fluent_tcp: Option<SocketAddr>,
     pub splunk_s2s_tcp: Option<SocketAddr>,
     pub netflow_udp: Option<SocketAddr>,
+    pub beats_tcp: Option<SocketAddr>,
 }
 
 /// Bundle of all live spawned source listener/puller handles owned by `RunningServer`.
@@ -81,7 +93,11 @@ pub struct SpawnedSources {
     fluent: FluentSourceHandle,
     splunk_s2s: SplunkS2sSourceHandle,
     netflow: NetflowSourceHandle,
+    beats: BeatsSourceHandle,
     kafka: KafkaSourceHandle,
+    kinesis: KinesisSourceHandle,
+    pubsub: PubSubSourceHandle,
+    event_hubs: KafkaSourceHandle,
     s3_sqs: S3SqsSourceHandle,
     files: FileTailHandle,
     collectors: CollectorsHandle,
@@ -92,6 +108,7 @@ impl SpawnedSources {
     ///
     /// # Errors
     /// Returns `std::io::Error` if any enabled source fails address validation, bind, or TLS setup.
+    #[allow(clippy::too_many_lines)]
     pub fn spawn(
         cfg: &SourcesConfig,
         sink: &std::sync::Arc<dyn SourceSink>,
@@ -134,12 +151,49 @@ impl SpawnedSources {
             std::sync::Arc::clone(metrics),
             shutdown_rx.clone(),
         )?;
+        let beats = spawn_beats_source(
+            &cfg.beats,
+            std::sync::Arc::clone(sink),
+            std::sync::Arc::clone(metrics),
+            shutdown_rx.clone(),
+        )?;
         let kafka = spawn_kafka_source(
             &cfg.kafka,
             std::sync::Arc::clone(sink),
             std::sync::Arc::clone(metrics),
             shutdown_rx.clone(),
         )?;
+        let kinesis = spawn_kinesis_source(
+            &cfg.kinesis,
+            std::sync::Arc::clone(sink),
+            std::sync::Arc::clone(metrics),
+            shutdown_rx.clone(),
+        )?;
+        let pubsub = spawn_pubsub_source(
+            &cfg.pubsub,
+            std::sync::Arc::clone(sink),
+            std::sync::Arc::clone(metrics),
+            shutdown_rx.clone(),
+        )?;
+        let event_hubs = if cfg.event_hubs.enabled {
+            let eh_kafka = cfg
+                .event_hubs
+                .to_kafka_source_config()
+                .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidInput, e))?;
+            spawn_kafka_source(
+                &eh_kafka,
+                std::sync::Arc::clone(sink),
+                std::sync::Arc::clone(metrics),
+                shutdown_rx.clone(),
+            )?
+        } else {
+            spawn_kafka_source(
+                &KafkaSourceConfig::default(),
+                std::sync::Arc::clone(sink),
+                std::sync::Arc::clone(metrics),
+                shutdown_rx.clone(),
+            )?
+        };
         let s3_sqs = spawn_s3_sqs_source(
             &cfg.s3_sqs,
             std::sync::Arc::clone(sink),
@@ -163,6 +217,7 @@ impl SpawnedSources {
             fluent_tcp: fluent.addr,
             splunk_s2s_tcp: splunk_s2s.addr,
             netflow_udp: netflow.udp_addr,
+            beats_tcp: beats.addr,
         };
         Ok(Self {
             addrs,
@@ -172,7 +227,11 @@ impl SpawnedSources {
             fluent,
             splunk_s2s,
             netflow,
+            beats,
             kafka,
+            kinesis,
+            pubsub,
+            event_hubs,
             s3_sqs,
             files,
             collectors,
@@ -187,7 +246,11 @@ impl SpawnedSources {
         self.fluent.join().await;
         self.splunk_s2s.join().await;
         self.netflow.join().await;
+        self.beats.join().await;
         self.kafka.join().await;
+        self.kinesis.join().await;
+        self.pubsub.join().await;
+        self.event_hubs.join().await;
         self.s3_sqs.join().await;
         self.files.join().await;
         self.collectors.join().await;
@@ -218,6 +281,9 @@ pub struct SourceMetrics {
     pub splunk_s2s_events: AtomicU64,
     pub netflow_records: AtomicU64,
     pub kafka_records: AtomicU64,
+    pub beats_events: AtomicU64,
+    pub kinesis_records: AtomicU64,
+    pub pubsub_messages: AtomicU64,
     pub s3_sqs_events: AtomicU64,
     pub file_lines: AtomicU64,
     pub collector_events: AtomicU64,
@@ -229,7 +295,7 @@ pub struct SourceMetrics {
 impl SourceMetrics {
     /// Append Prometheus exposition lines for all source connectors.
     pub fn render_prometheus(&self, out: &mut String) {
-        let items: [(&str, &AtomicU64); 19] = [
+        let items: [(&str, &AtomicU64); 22] = [
             (
                 "hallow_source_events_total{source=\"syslog\"}",
                 &self.syslog_events,
@@ -281,6 +347,18 @@ impl SourceMetrics {
             (
                 "hallow_source_events_total{source=\"kafka\"}",
                 &self.kafka_records,
+            ),
+            (
+                "hallow_source_events_total{source=\"beats\"}",
+                &self.beats_events,
+            ),
+            (
+                "hallow_source_events_total{source=\"kinesis\"}",
+                &self.kinesis_records,
+            ),
+            (
+                "hallow_source_events_total{source=\"pubsub\"}",
+                &self.pubsub_messages,
             ),
             (
                 "hallow_source_events_total{source=\"s3_sqs\"}",

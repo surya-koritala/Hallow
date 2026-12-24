@@ -1379,6 +1379,23 @@ impl HallowConfig {
         if s.s3_sqs.enabled && s.s3_sqs.sqs_queue_url.trim().is_empty() {
             errors.push("sources.s3_sqs.sqs_queue_url must be non-empty when enabled".to_owned());
         }
+        if s.kinesis.enabled && s.kinesis.stream_name.trim().is_empty() {
+            errors.push("sources.kinesis.stream_name must be non-empty when enabled".to_owned());
+        }
+        if s.pubsub.enabled && s.pubsub.subscription.trim().is_empty() {
+            errors.push("sources.pubsub.subscription must be non-empty when enabled".to_owned());
+        }
+        if s.event_hubs.enabled
+            && s.event_hubs.connection_string.trim().is_empty()
+            && s.event_hubs.connection_string_env.trim().is_empty()
+            && (s.event_hubs.namespace.trim().is_empty()
+                || s.event_hubs.event_hub.trim().is_empty())
+        {
+            errors.push(
+                "sources.event_hubs requires connection_string/connection_string_env or non-empty namespace and event_hub when enabled"
+                    .to_owned(),
+            );
+        }
         if s.files.enabled && s.files.paths.is_empty() {
             errors.push("sources.files.paths must be non-empty when enabled".to_owned());
         }
@@ -2040,13 +2057,22 @@ pipeline = "missing"
         };
         assert!(errs.len() >= 4);
 
-        // Sources validation error branches (kafka, s3_sqs, files, collectors)
+        // Sources validation error branches (kafka, s3_sqs, kinesis, pubsub, event_hubs, files, collectors)
         let bad_sources = HallowConfig::from_toml_str(
             r#"
 [sources.kafka]
 enabled = true
 
 [sources.s3_sqs]
+enabled = true
+
+[sources.kinesis]
+enabled = true
+
+[sources.pubsub]
+enabled = true
+
+[sources.event_hubs]
 enabled = true
 
 [sources.files]
@@ -2061,7 +2087,7 @@ url = ""
         let Err(ConfigError::Validation(src_errs)) = bad_sources else {
             panic!("expected sources Validation error");
         };
-        assert_eq!(src_errs.len(), 4);
+        assert_eq!(src_errs.len(), 7);
 
         // Destinations validation error branches + reload immutability + hot_export.enabled = false
         let bad_dests = HallowConfig::from_toml_str(

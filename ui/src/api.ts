@@ -196,6 +196,21 @@ export interface AlertEvent {
   fired_ns: number;
 }
 
+export interface GitOpsStatus {
+  enabled: boolean;
+  provider: string;
+  repo: string;
+  branch: string;
+  group: string;
+  state: string;
+  remote_blob_sha: string;
+  remote_content_sha256: string;
+  local_sha256: string;
+  active_version: number;
+  last_sync_ns: number;
+  last_error: string;
+}
+
 const TOKEN_STORAGE_KEY = 'hallow_console_token';
 
 export function getAuthToken(): string {

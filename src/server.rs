@@ -1821,7 +1821,7 @@ fn spawn_all_shards(
 /// # Errors
 /// Returns an `std::io::Error` if any TCP listener fails to bind or TLS certs fail to load.
 pub async fn start(cfg: HallowConfig) -> std::io::Result<RunningServer> {
-    start_with_config_path(cfg, None).await
+    Box::pin(start_with_config_path_inner(Box::new(cfg), None)).await
 }
 
 /// Bind listeners, pre-allocate the fixed arena, and launch all Hallow server tasks,
@@ -1829,11 +1829,19 @@ pub async fn start(cfg: HallowConfig) -> std::io::Result<RunningServer> {
 ///
 /// # Errors
 /// Returns an `std::io::Error` if any TCP listener fails to bind or TLS certs fail to load.
-#[allow(clippy::too_many_lines)]
 pub async fn start_with_config_path(
     cfg: HallowConfig,
     config_path: Option<PathBuf>,
 ) -> std::io::Result<RunningServer> {
+    Box::pin(start_with_config_path_inner(Box::new(cfg), config_path)).await
+}
+
+#[allow(clippy::too_many_lines)]
+async fn start_with_config_path_inner(
+    cfg: Box<HallowConfig>,
+    config_path: Option<PathBuf>,
+) -> std::io::Result<RunningServer> {
+    let cfg = *cfg;
     apply_logging_config(&cfg.logging);
     let (grpc_tls, http_tls) = init_tls_acceptors(&cfg)?;
     let (exporter_handle, exporter_task) = try_spawn_hot_exporter(&cfg.hot_export)
@@ -2006,7 +2014,7 @@ pub async fn run_until_signal<W: std::io::Write>(
     cfg: HallowConfig,
     stdout: &mut W,
 ) -> std::io::Result<()> {
-    run_until_signal_with_path(cfg, None, stdout).await
+    Box::pin(run_until_signal_with_path(cfg, None, stdout)).await
 }
 
 /// Run Hallow until `SIGINT` / `SIGTERM`, reloading `config_path` live on Unix `SIGHUP`,

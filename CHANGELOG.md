@@ -2,6 +2,16 @@
 
 All notable changes to **Hallow** are documented in this file.
 
+## [0.12.0] - 2026-12-24
+### Added
+- **Pure-Rust Elastic Beats / Lumberjack v2 Receiver (`[sources.beats]`):** Native TCP/TLS server supporting Window (`2W`), JSON (`2J`), Key/Value Data (`2D`), bounded zlib-compressed (`2C`) frames with decompression-bomb protection, and mandatory ACK (`2A`) handshakes for Filebeat, Metricbeat, and Winlogbeat.
+- **Cloud Streaming Sources & Sinks (Zero C Dependencies):**
+  - **AWS Kinesis Data Streams:** Pure-Rust AWS SigV4 JSON-RPC source (`ListShards`, `GetShardIterator`, `GetRecords` with atomic shard sequence checkpoints) and SigV4 `PutRecords` destination (`kind = "kinesis"`).
+  - **Google Cloud Pub/Sub:** Pure-Rust OAuth2 Service Account RS256 JWT authentication + token caching, `:pull`/`:acknowledge` source (`[sources.pubsub]`), and `:publish` destination (`kind = "pubsub"`).
+  - **Azure Event Hubs:** Native TLS `SASL/PLAIN` Kafka-wire consumer (`[sources.event_hubs]`) and pure-Rust HMAC-SHA256 `SharedAccessSignature` batch JSON sink (`kind = "event_hubs"`).
+- **Lock-Free Kubernetes Pod & Cloud Metadata Enrichment:** Background `/api/v1/pods` poller & offline snapshot (`[lookups.k8s]`) + AWS IMDSv2 / GCP / Azure / static metadata cache (`[lookups.cloud_meta]`), exposed as `enrich_k8s` and `enrich_cloud_meta` pipeline steps and in the Visual Pipeline Builder.
+- **Pure-Rust HTTPS GitOps Bundle Sync (`[gitops]` in `hallow leader`):** Pull, drift-detect, auto-deploy, and push TOML policy bundles directly over HTTPS against GitHub Contents API, GitLab Repository Files API, or Generic HTTP (`GET /api/v1/gitops/status`, `POST /api/v1/gitops/sync`, `POST /api/v1/gitops/push`) with a live GitOps sync bar in the embedded Fleet Console and 7 new brand-recognized connectors in the Connections Hub.
+
 ## [0.11.0] - 2026-12-24
 ### Added
 - **Zero-Downtime Hot-Reload for Destination Pools:** Live atomic swap of `[[destinations.destinations]]` and `[[destinations.routes]]` with graceful background drain of superseded pools (`0` dropped events, `0` restarts).

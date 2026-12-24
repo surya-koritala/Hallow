@@ -230,6 +230,42 @@ enabled = true
 addr = "${ep}"${tok ? `\ndatadog_api_key_env = "${tok}"` : ''}
 `;
       }
+      if (c.id === 'src_beats') {
+        return `# Elastic Beats / Lumberjack v2 Receiver
+[sources.beats]
+enabled = true
+addr = "${ep}"
+default_service = "${name}"
+`;
+      }
+      if (c.id === 'src_kinesis') {
+        return `# AWS Kinesis Data Streams Consumer (Pure-Rust SigV4)
+[sources.kinesis]
+enabled = true
+stream_name = "${resource().trim() || 'app-telemetry'}"
+region = "us-east-1"
+endpoint = "${ep}"${tok ? `\nsecret_access_key_env = "${tok}"` : ''}
+default_service = "${name}"
+`;
+      }
+      if (c.id === 'src_pubsub') {
+        return `# Google Cloud Pub/Sub Pull Consumer
+[sources.pubsub]
+enabled = true
+subscription = "${resource().trim() || 'projects/my-proj/subscriptions/hallow-sub'}"
+endpoint = "${ep}"${tok ? `\nbearer_token_env = "${tok}"` : ''}
+default_service = "${name}"
+`;
+      }
+      if (c.id === 'src_event_hubs') {
+        return `# Azure Event Hubs Consumer (Kafka TLS SASL/PLAIN)
+[sources.event_hubs]
+enabled = true
+namespace = "${ep}"
+event_hub = "${resource().trim() || 'telemetry'}"${tok ? `\nconnection_string_env = "${tok}"` : ''}
+default_service = "${name}"
+`;
+      }
       return `# Fluent Forward MessagePack Receiver
 [sources.fluent]
 enabled = true
@@ -267,7 +303,11 @@ default_service = "${name}"
     }
     if (c.resourceLabel && resource().trim() && !c.isKafka) {
       const key =
-        c.id === 'splunk_hec' || c.id === 'elastic_bulk' ? 'index' : 'table';
+        c.id === 'splunk_hec' || c.id === 'elastic_bulk'
+          ? 'index'
+          : c.id === 'kinesis'
+            ? 'topic'
+            : 'table';
       lines.push(`${key} = "${resource().trim()}"`);
     }
     if (c.isSyslog) {
@@ -743,6 +783,8 @@ default_service = "${name}"
                     <option value="api_key">API Key Header</option>
                     <option value="splunk">Splunk HEC Token</option>
                     <option value="basic">HTTP Basic Auth</option>
+                    <option value="aws_sigv4">AWS SigV4 (Kinesis)</option>
+                    <option value="event_hubs_sas">Azure Event Hubs SAS</option>
                   </select>
                 </div>
 

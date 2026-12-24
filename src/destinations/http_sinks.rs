@@ -208,6 +208,58 @@ pub fn encode_http_destination_batch(
                 event_count: mets.len(),
             })
         }
+        DestinationKind::Kinesis => {
+            let logs = extract_otlp_logs(otlp_payload);
+            if logs.is_empty() {
+                return None;
+            }
+            let stream = if cfg.topic.trim().is_empty() {
+                "hallow-stream"
+            } else {
+                cfg.topic.trim()
+            };
+            let raw = crate::sources::cloud_streams::encode_kinesis_put_records_json(stream, &logs);
+            Some(EncodedHttpBatch {
+                uri: cfg.endpoint.clone(),
+                content_type: "application/x-amz-json-1.1",
+                content_encoding: None,
+                extra_header: Some(("x-amz-target", "AmazonKinesis_20131202.PutRecords")),
+                body: Bytes::from(raw),
+                event_count: logs.len(),
+            })
+        }
+        DestinationKind::Pubsub => {
+            let logs = extract_otlp_logs(otlp_payload);
+            if logs.is_empty() {
+                return None;
+            }
+            let raw = crate::sources::cloud_streams::encode_pubsub_publish_json(&logs);
+            let (body, enc) = compress_outbound(&cfg.compression, Bytes::from(raw));
+            Some(EncodedHttpBatch {
+                uri: cfg.endpoint.clone(),
+                content_type: "application/json",
+                content_encoding: enc,
+                extra_header: None,
+                body,
+                event_count: logs.len(),
+            })
+        }
+        DestinationKind::EventHubs => {
+            let logs = extract_otlp_logs(otlp_payload);
+            if logs.is_empty() {
+                return None;
+            }
+            let raw = crate::sources::cloud_streams::encode_event_hubs_batch_json(&logs);
+            let (body, enc) = compress_outbound(&cfg.compression, Bytes::from(raw));
+            Some(EncodedHttpBatch {
+                uri: cfg.endpoint.clone(),
+                content_type: "application/vnd.microsoft.servicebus.json",
+                content_encoding: enc,
+                extra_header: None,
+                body,
+                event_count: logs.len(),
+            })
+        }
         DestinationKind::Snowflake
         | DestinationKind::Bigquery
         | DestinationKind::Sentinel
@@ -593,7 +645,7 @@ pub async fn send_http_destination_batch(
             .method(Method::POST)
             .uri(&batch.uri)
             .header(CONTENT_TYPE, batch.content_type)
-            .header(USER_AGENT, "hallow/0.9");
+            .header(USER_AGENT, concat!("hallow/", env!("CARGO_PKG_VERSION")));
         if let Some(enc) = batch.content_encoding {
             rb = rb.header(CONTENT_ENCODING, enc);
         }
@@ -606,8 +658,8 @@ pub async fn send_http_destination_batch(
             }
         }
 
-        // Apply configured or connector-default authentication header
-        rb = apply_dest_auth(rb, cfg, token.as_deref(), password.as_deref());
+        // Apply configured or connector-default authentication header (including AWS SigV4 for Kinesis)
+        rb = apply_dest_auth_or_sigv4(rb, cfg, batch, token.as_deref(), password.as_deref());
 
         let Ok(req) = rb.body(Full::new(batch.body.clone())) else {
             return HttpDeliverOutcome::Failed {
@@ -660,6 +712,45 @@ pub async fn send_http_destination_batch(
     }
 }
 
+fn apply_dest_auth_or_sigv4(
+    mut rb: http::request::Builder,
+    cfg: &DestinationConfig,
+    batch: &EncodedHttpBatch,
+    token: Option<&str>,
+    password: Option<&str>,
+) -> http::request::Builder {
+    if cfg.kind == DestinationKind::Kinesis
+        && (cfg.auth_mode.is_empty()
+            || cfg.auth_mode.eq_ignore_ascii_case("auto")
+            || cfg.auth_mode.eq_ignore_ascii_case("aws_sigv4"))
+        && !cfg.username.is_empty()
+        && let Some(secret_key) = password.or(token)
+    {
+        let region = if cfg.dlq_region.trim().is_empty() {
+            "us-east-1"
+        } else {
+            cfg.dlq_region.trim()
+        };
+        for (hk, hv) in crate::sources::cloud_streams::sign_kinesis_put_headers(
+            &batch.uri,
+            region,
+            &batch.body,
+            cfg.username.trim(),
+            secret_key,
+            None,
+        ) {
+            if hk != "content-type"
+                && hk != "x-amz-target"
+                && let Ok(name) = HeaderName::from_bytes(hk.as_bytes())
+            {
+                rb = rb.header(name, hv);
+            }
+        }
+        return rb;
+    }
+    apply_dest_auth(rb, cfg, token, password)
+}
+
 fn apply_dest_auth(
     mut rb: http::request::Builder,
     cfg: &DestinationConfig,
@@ -679,6 +770,7 @@ fn apply_dest_auth(
             | DestinationKind::Logscale
             | DestinationKind::GoogleSecops
             | DestinationKind::PromRemoteWrite
+            | DestinationKind::Pubsub
             | DestinationKind::OtlpHttp
             | DestinationKind::Webhook => {
                 if cfg.username.is_empty() {
@@ -687,6 +779,7 @@ fn apply_dest_auth(
                     "basic"
                 }
             }
+            DestinationKind::EventHubs => "event_hubs_sas",
             _ => "none",
         }
     } else {
@@ -731,6 +824,24 @@ fn apply_dest_auth(
                 AUTHORIZATION,
                 format!("Basic {}", encode_base64(raw.as_bytes())),
             );
+        }
+        "event_hubs_sas" => {
+            if !cfg.username.is_empty()
+                && let Some(key) = password.or(token)
+            {
+                let expiry = std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .map_or(3600, |d| d.as_secs().saturating_add(3600));
+                let sas = crate::sources::cloud_streams::build_event_hubs_sas_token(
+                    &cfg.endpoint,
+                    &cfg.username,
+                    key,
+                    expiry,
+                );
+                rb = rb.header(AUTHORIZATION, sas);
+            } else if let Some(t) = token {
+                rb = rb.header(AUTHORIZATION, t);
+            }
         }
         _ => {}
     }
@@ -977,6 +1088,9 @@ mod tests {
             (DestinationKind::Pagerduty, "/pd"),
             (DestinationKind::Snowflake, "/sf"),
             (DestinationKind::Sentinel, "/sentinel"),
+            (DestinationKind::Kinesis, "/kinesis"),
+            (DestinationKind::Pubsub, "/pubsub"),
+            (DestinationKind::EventHubs, "/eventhubs"),
             (DestinationKind::Webhook, "/flaky"),
             (DestinationKind::OtlpHttp, ""),
         ] {
@@ -986,6 +1100,7 @@ mod tests {
                 endpoint: format!("http://{mock_addr}{path}"),
                 username: "default".to_owned(),
                 password: "pw".to_owned(),
+                topic: "hallow-events".to_owned(),
                 index: "routing-key".to_owned(),
                 ..Default::default()
             };
@@ -1039,6 +1154,17 @@ mod tests {
                 seen.iter()
                     .any(|(u, b)| u == "/pd" && b.contains("\"routing_key\":\"routing-key\""))
             );
+            assert!(seen.iter().any(|(u, b)| u == "/kinesis"
+                && b.contains("\"StreamName\":\"hallow-events\"")
+                && b.contains("\"Records\":[")));
+            assert!(
+                seen.iter()
+                    .any(|(u, b)| u == "/pubsub" && b.contains("\"messages\":["))
+            );
+            assert!(
+                seen.iter()
+                    .any(|(u, b)| u == "/eventhubs" && b.contains("\"Body\":"))
+            );
         }
         assert_eq!(flaky_hits.load(Ordering::Relaxed), 2);
 
@@ -1059,6 +1185,9 @@ mod tests {
             DestinationKind::Loki,
             DestinationKind::Clickhouse,
             DestinationKind::PromRemoteWrite,
+            DestinationKind::Kinesis,
+            DestinationKind::Pubsub,
+            DestinationKind::EventHubs,
             DestinationKind::Webhook,
             DestinationKind::Kafka,
         ] {

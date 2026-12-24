@@ -12,6 +12,7 @@ pub mod control;
 pub mod destinations;
 pub mod exporter;
 pub mod framer;
+pub mod k8s_enrich;
 pub mod logs;
 pub mod lookup;
 pub mod obslog;
