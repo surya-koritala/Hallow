@@ -403,27 +403,43 @@ async fn handle_sink_request(
     state: Arc<SinkState>,
 ) -> Result<Response<SinkGrpcOk>, Infallible> {
     let path = req.uri().path().to_owned();
+    if path.starts_with("/fail") {
+        let _ = req.into_body().collect().await;
+        let mut resp = Response::new(SinkGrpcOk {
+            data: Some(Bytes::new()),
+            trailers: None,
+        });
+        *resp.status_mut() = StatusCode::SERVICE_UNAVAILABLE;
+        return Ok(resp);
+    }
     let is_grpc = req
         .headers()
         .get(CONTENT_TYPE)
         .and_then(|v| v.to_str().ok())
         .is_some_and(|ct| ct.starts_with("application/grpc"));
 
-    let is_gzip = req
+    let encoding = req
         .headers()
         .get(CONTENT_ENCODING)
         .and_then(|v| v.to_str().ok())
-        .is_some_and(|v| v.eq_ignore_ascii_case("gzip"));
+        .map(str::to_ascii_lowercase);
 
     if let Ok(collected) = req.into_body().collect().await {
         let bytes = collected.to_bytes();
-        let mut decoded_gz = Vec::new();
+        let mut decoded_buf = Vec::new();
         let payload: &[u8] = if is_grpc && bytes.len() >= 5 {
             &bytes[5..]
-        } else if is_gzip {
+        } else if encoding.as_deref() == Some("gzip") {
             let mut dec = flate2::read::GzDecoder::new(bytes.as_ref());
-            let _ = std::io::Read::read_to_end(&mut dec, &mut decoded_gz);
-            &decoded_gz
+            let _ = std::io::Read::read_to_end(&mut dec, &mut decoded_buf);
+            &decoded_buf
+        } else if encoding.as_deref() == Some("zstd") {
+            if let Ok(mut dec) = zstd::stream::read::Decoder::new(bytes.as_ref()) {
+                let _ = std::io::Read::read_to_end(&mut dec, &mut decoded_buf);
+                &decoded_buf
+            } else {
+                &bytes[..]
+            }
         } else {
             &bytes[..]
         };
@@ -495,6 +511,10 @@ async fn handle_sink_request(
             || path.ends_with("/v1/logs")
             || path == "/logs"
             || path == "/"
+            || path.starts_with("/services/collector")
+            || path.ends_with("/api/v2/logs")
+            || path.ends_with("/loki/api/v1/push")
+            || path.ends_with("/_bulk")
         {
             state.log_batches.fetch_add(1, Ordering::Relaxed);
             state
