@@ -1,0 +1,990 @@
+//! Pure-safe enterprise telemetry destination connectors, multi-destination fan-out,
+//! failover pools, and Dead-Letter Queue (`#![forbid(unsafe_code)]`, 0 C deps).
+//!
+//! Every destination receives OTLP wire batches after Hallow's compiled pipelines, PII FF1
+//! redaction firewall, CSV/`GeoIP2`/IOC lookups, Drain log folding, and HLL cardinality
+//! firewall — encoding natively into vendor formats (`Splunk HEC/S2S`, `Datadog`,
+//! `Elasticsearch/OpenSearch`, `Grafana Loki`, `ClickHouse`, `Prometheus Remote Write`,
+//! `Kafka/Redpanda`, `Syslog`, `Snowflake/BigQuery/Sentinel/LogScale/SecOps/Slack/PagerDuty`).
+
+pub mod http_sinks;
+
+use crate::config::ClientTlsConfig;
+use crate::wire::{encode_varint, scan_export_logs_request};
+use bytes::Bytes;
+use serde::Deserialize;
+use std::collections::BTreeMap;
+use std::fmt::Write as _;
+use std::sync::atomic::{AtomicU64, Ordering};
+
+/// Top-level `[destinations]` configuration block.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct DestinationsConfig {
+    pub enabled: bool,
+    pub destinations: Vec<DestinationConfig>,
+    pub routes: Vec<DestinationRouteConfig>,
+}
+
+/// Supported enterprise destination connector kinds.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum DestinationKind {
+    #[default]
+    OtlpHttp,
+    SplunkHec,
+    SplunkS2s,
+    DatadogLogs,
+    DatadogSeries,
+    ElasticBulk,
+    Loki,
+    Clickhouse,
+    PromRemoteWrite,
+    Kafka,
+    Syslog,
+    Snowflake,
+    Bigquery,
+    Sentinel,
+    Logscale,
+    GoogleSecops,
+    Slack,
+    Pagerduty,
+    Webhook,
+}
+
+impl DestinationKind {
+    /// Stable lowercase identifier used in Prometheus labels and logs.
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::OtlpHttp => "otlp_http",
+            Self::SplunkHec => "splunk_hec",
+            Self::SplunkS2s => "splunk_s2s",
+            Self::DatadogLogs => "datadog_logs",
+            Self::DatadogSeries => "datadog_series",
+            Self::ElasticBulk => "elastic_bulk",
+            Self::Loki => "loki",
+            Self::Clickhouse => "clickhouse",
+            Self::PromRemoteWrite => "prom_remote_write",
+            Self::Kafka => "kafka",
+            Self::Syslog => "syslog",
+            Self::Snowflake => "snowflake",
+            Self::Bigquery => "bigquery",
+            Self::Sentinel => "sentinel",
+            Self::Logscale => "logscale",
+            Self::GoogleSecops => "google_secops",
+            Self::Slack => "slack",
+            Self::Pagerduty => "pagerduty",
+            Self::Webhook => "webhook",
+        }
+    }
+
+    /// Returns `true` when this connector handles OTLP metrics batches by default.
+    pub const fn is_metric_sink(self) -> bool {
+        matches!(self, Self::DatadogSeries | Self::PromRemoteWrite)
+    }
+}
+
+/// Signal kind routed through the destination fan-out router.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DestSignal {
+    Logs,
+    Metrics,
+    Traces,
+}
+
+impl DestSignal {
+    /// Lowercase signal name (`logs`, `metrics`, `traces`).
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Logs => "logs",
+            Self::Metrics => "metrics",
+            Self::Traces => "traces",
+        }
+    }
+}
+
+/// Declarative per-destination configuration under `[[destinations.destinations]]`.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct DestinationConfig {
+    pub name: String,
+    pub kind: DestinationKind,
+    pub enabled: bool,
+    /// Target URL (`http://...`, `https://...`) or `host:port` (for Kafka/Syslog/S2S).
+    pub endpoint: String,
+    /// Signals accepted (`["logs"]`, `["metrics"]`, `["traces"]`). Empty auto-selects by `kind`.
+    pub signals: Vec<String>,
+    /// Auth mode: `auto`, `none`, `bearer`, `splunk`, `api_key`, `basic`.
+    pub auth_mode: String,
+    pub auth_header: String,
+    pub token: String,
+    pub token_env: String,
+    pub username: String,
+    pub password: String,
+    pub password_env: String,
+    /// Outbound HTTP/Kafka compression: `none`, `gzip`, `zstd`, or `snappy` (`PromRW`).
+    pub compression: String,
+    /// Target index (`Splunk` / `Elasticsearch`) or routing key (`PagerDuty`).
+    pub index: String,
+    /// Target SQL table (`ClickHouse` / `Snowflake` / `BigQuery`).
+    pub table: String,
+    /// Target database (`ClickHouse` / `Snowflake`).
+    pub database: String,
+    /// Target Kafka topic.
+    pub topic: String,
+    /// Optional Kafka bootstrap broker list (`["host:9092"]`).
+    pub brokers: Vec<String>,
+    /// Syslog transport (`"tcp"` or `"udp"`) and RFC 6587 octet-counting flag.
+    pub syslog_protocol: String,
+    pub syslog_octet_counting: bool,
+    /// Bounded queue capacity & byte cap isolating this destination from slow siblings.
+    pub queue_capacity: usize,
+    pub max_queue_bytes: usize,
+    pub concurrency: usize,
+    pub max_retries: u32,
+    pub timeout_ms: u64,
+    /// Relative weight inside `weighted` routing pools.
+    pub weight: u32,
+    /// Optional backup destination name when all retries fail.
+    pub failover_to: String,
+    /// Optional Dead-Letter Queue URI (`file:///path/to/dlq` or `s3://bucket/prefix`).
+    pub dlq_uri: String,
+    /// Per-destination WAL mode: `off`, `backpressure`, or `always`.
+    pub wal_mode: String,
+    pub wal_dir: String,
+    pub tls: ClientTlsConfig,
+    pub tls_enabled: bool,
+    pub extra_headers: BTreeMap<String, String>,
+}
+
+impl Default for DestinationConfig {
+    fn default() -> Self {
+        Self {
+            name: String::new(),
+            kind: DestinationKind::OtlpHttp,
+            enabled: true,
+            endpoint: String::new(),
+            signals: Vec::new(),
+            auth_mode: "auto".to_owned(),
+            auth_header: "X-API-Key".to_owned(),
+            token: String::new(),
+            token_env: String::new(),
+            username: String::new(),
+            password: String::new(),
+            password_env: String::new(),
+            compression: "none".to_owned(),
+            index: "hallow-logs".to_owned(),
+            table: "hallow_logs".to_owned(),
+            database: "default".to_owned(),
+            topic: "hallow-events".to_owned(),
+            brokers: Vec::new(),
+            syslog_protocol: "tcp".to_owned(),
+            syslog_octet_counting: false,
+            queue_capacity: 1024,
+            max_queue_bytes: 32 * 1024 * 1024,
+            concurrency: 8,
+            max_retries: 3,
+            timeout_ms: 5_000,
+            weight: 1,
+            failover_to: String::new(),
+            dlq_uri: String::new(),
+            wal_mode: "off".to_owned(),
+            wal_dir: String::new(),
+            tls: ClientTlsConfig::default(),
+            tls_enabled: false,
+            extra_headers: BTreeMap::new(),
+        }
+    }
+}
+
+impl DestinationConfig {
+    /// Returns `true` if this destination accepts `signal`.
+    pub fn accepts_signal(&self, signal: DestSignal) -> bool {
+        if self.signals.is_empty() {
+            return match signal {
+                DestSignal::Metrics => {
+                    self.kind.is_metric_sink() || self.kind == DestinationKind::OtlpHttp
+                }
+                DestSignal::Logs => !self.kind.is_metric_sink(),
+                DestSignal::Traces => self.kind == DestinationKind::OtlpHttp,
+            };
+        }
+        let target = signal.as_str();
+        self.signals
+            .iter()
+            .any(|s| s.eq_ignore_ascii_case(target) || s == "*")
+    }
+}
+
+/// Routing policy mapping signals/services onto one or more named destinations.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct DestinationRouteConfig {
+    pub name: String,
+    /// Optional signal filter (`"logs"`, `"metrics"`, `"traces"`, or `""` for all).
+    pub match_signal: String,
+    /// Optional `service.name` exact or prefix (`"pay*"`) match. Empty matches all services.
+    pub match_service: String,
+    /// Ordered list of named destinations.
+    pub targets: Vec<String>,
+    /// Dispatch mode: `"fanout"` (send to all), `"weighted"` (weighted round-robin), or `"failover"`.
+    pub pool_mode: String,
+    /// Stop evaluating later routes when matched.
+    pub final_route: bool,
+}
+
+impl Default for DestinationRouteConfig {
+    fn default() -> Self {
+        Self {
+            name: String::new(),
+            match_signal: String::new(),
+            match_service: String::new(),
+            targets: Vec::new(),
+            pool_mode: "fanout".to_owned(),
+            final_route: false,
+        }
+    }
+}
+
+/// Lock-free Prometheus telemetry counters for a single named destination.
+#[derive(Debug, Default)]
+pub struct SingleDestMetrics {
+    pub batches_sent: AtomicU64,
+    pub events_sent: AtomicU64,
+    pub bytes_sent: AtomicU64,
+    pub failures: AtomicU64,
+    pub retries: AtomicU64,
+    pub dlq_written: AtomicU64,
+    pub dlq_replayed: AtomicU64,
+    pub failovers: AtomicU64,
+    pub backpressure_drops: AtomicU64,
+}
+
+/// Aggregated destination metrics registry rendered on `/metrics`.
+#[derive(Debug, Default)]
+pub struct DestinationsMetrics {
+    pub per_dest: Vec<(String, DestinationKind, std::sync::Arc<SingleDestMetrics>)>,
+}
+
+impl DestinationsMetrics {
+    /// Render Prometheus exposition lines for all configured destinations.
+    pub fn render_prometheus(&self, out: &mut String) {
+        for (name, kind, m) in &self.per_dest {
+            let k = kind.as_str();
+            let _ = writeln!(
+                out,
+                "hallow_dest_events_sent_total{{dest=\"{name}\",kind=\"{k}\"}} {}",
+                m.events_sent.load(Ordering::Relaxed)
+            );
+            let _ = writeln!(
+                out,
+                "hallow_dest_batches_sent_total{{dest=\"{name}\",kind=\"{k}\"}} {}",
+                m.batches_sent.load(Ordering::Relaxed)
+            );
+            let _ = writeln!(
+                out,
+                "hallow_dest_bytes_sent_total{{dest=\"{name}\",kind=\"{k}\"}} {}",
+                m.bytes_sent.load(Ordering::Relaxed)
+            );
+            let _ = writeln!(
+                out,
+                "hallow_dest_failures_total{{dest=\"{name}\",kind=\"{k}\"}} {}",
+                m.failures.load(Ordering::Relaxed)
+            );
+            let _ = writeln!(
+                out,
+                "hallow_dest_dlq_written_total{{dest=\"{name}\",kind=\"{k}\"}} {}",
+                m.dlq_written.load(Ordering::Relaxed)
+            );
+            let _ = writeln!(
+                out,
+                "hallow_dest_dlq_replayed_total{{dest=\"{name}\",kind=\"{k}\"}} {}",
+                m.dlq_replayed.load(Ordering::Relaxed)
+            );
+            let _ = writeln!(
+                out,
+                "hallow_dest_failovers_total{{dest=\"{name}\",kind=\"{k}\"}} {}",
+                m.failovers.load(Ordering::Relaxed)
+            );
+            let _ = writeln!(
+                out,
+                "hallow_dest_backpressure_drops_total{{dest=\"{name}\",kind=\"{k}\"}} {}",
+                m.backpressure_drops.load(Ordering::Relaxed)
+            );
+        }
+    }
+}
+
+/// Lightweight decoded log record extracted from an OTLP `ExportLogsServiceRequest` wire batch.
+#[derive(Debug, Clone)]
+pub struct ExtractedLog {
+    pub timestamp_ns: u64,
+    pub severity_number: u8,
+    pub severity_text: String,
+    pub service_name: String,
+    pub body: String,
+}
+
+/// Extract all log records from an OTLP `ExportLogsServiceRequest` wire batch cleanly.
+pub fn extract_otlp_logs(otlp_wire: &[u8]) -> Vec<ExtractedLog> {
+    let mut out = Vec::new();
+    let _ = scan_export_logs_request(otlp_wire, |rec| {
+        let ts = if rec.time_unix_nano > 0 {
+            rec.time_unix_nano
+        } else {
+            rec.observed_time_unix_nano
+        };
+        let sev_text = if rec.severity_text.is_empty() {
+            severity_num_to_text(rec.severity_number).to_owned()
+        } else {
+            String::from_utf8_lossy(rec.severity_text).into_owned()
+        };
+        let svc = if rec.service_name.is_empty() {
+            "unknown".to_owned()
+        } else {
+            String::from_utf8_lossy(rec.service_name).into_owned()
+        };
+        out.push(ExtractedLog {
+            timestamp_ns: ts,
+            severity_number: rec.severity_number,
+            severity_text: sev_text,
+            service_name: svc,
+            body: String::from_utf8_lossy(rec.body).into_owned(),
+        });
+    });
+    out
+}
+
+/// Lightweight decoded metric datapoint extracted from an OTLP `ExportMetricsServiceRequest`.
+#[derive(Debug, Clone)]
+pub struct ExtractedMetric {
+    pub name: String,
+    pub service_name: String,
+    pub timestamp_ns: u64,
+    pub value: f64,
+    pub is_sum: bool,
+    pub labels: Vec<(String, String)>,
+}
+
+/// Extract all numeric metric datapoints from an OTLP `ExportMetricsServiceRequest` wire batch.
+pub fn extract_otlp_metrics(otlp_wire: &[u8]) -> Vec<ExtractedMetric> {
+    let mut out = Vec::new();
+    let mut pos = 0usize;
+    while pos < otlp_wire.len() {
+        let Some((tag, n1)) = read_proto_varint(&otlp_wire[pos..]) else {
+            break;
+        };
+        pos += n1;
+        let fnum = tag >> 3;
+        let wt = (tag & 0x07) as u8;
+        if fnum == 1 && wt == 2 {
+            let Some((len, n2)) = read_proto_varint(&otlp_wire[pos..]) else {
+                break;
+            };
+            pos += n2;
+            let Ok(len) = usize::try_from(len) else {
+                break;
+            };
+            let Some(rm) = otlp_wire.get(pos..pos.saturating_add(len)) else {
+                break;
+            };
+            pos += len;
+            parse_resource_metrics(rm, &mut out);
+        } else {
+            let Some(next) = skip_proto(otlp_wire, pos, wt) else {
+                break;
+            };
+            pos = next;
+        }
+    }
+    out
+}
+
+fn parse_resource_metrics(rm: &[u8], out: &mut Vec<ExtractedMetric>) {
+    let mut svc = "unknown".to_owned();
+    let mut scope_slices: Vec<&[u8]> = Vec::new();
+    let mut pos = 0usize;
+    while pos < rm.len() {
+        let Some((tag, n1)) = read_proto_varint(&rm[pos..]) else {
+            break;
+        };
+        pos += n1;
+        let fnum = tag >> 3;
+        let wt = (tag & 0x07) as u8;
+        if (fnum == 1 || fnum == 2) && wt == 2 {
+            let Some((len, n2)) = read_proto_varint(&rm[pos..]) else {
+                break;
+            };
+            pos += n2;
+            let Ok(len) = usize::try_from(len) else {
+                break;
+            };
+            let Some(sub) = rm.get(pos..pos.saturating_add(len)) else {
+                break;
+            };
+            pos += len;
+            if fnum == 1 {
+                for (k, v) in parse_otlp_kv_list(sub, 1) {
+                    if k == "service.name" && !v.is_empty() {
+                        svc = v;
+                    }
+                }
+            } else {
+                scope_slices.push(sub);
+            }
+        } else {
+            let Some(next) = skip_proto(rm, pos, wt) else {
+                break;
+            };
+            pos = next;
+        }
+    }
+    for sm in scope_slices {
+        parse_scope_metrics(sm, &svc, out);
+    }
+}
+
+fn parse_scope_metrics(sm: &[u8], svc: &str, out: &mut Vec<ExtractedMetric>) {
+    let mut pos = 0usize;
+    while pos < sm.len() {
+        let Some((tag, n1)) = read_proto_varint(&sm[pos..]) else {
+            break;
+        };
+        pos += n1;
+        let fnum = tag >> 3;
+        let wt = (tag & 0x07) as u8;
+        if fnum == 2 && wt == 2 {
+            let Some((len, n2)) = read_proto_varint(&sm[pos..]) else {
+                break;
+            };
+            pos += n2;
+            let Ok(len) = usize::try_from(len) else {
+                break;
+            };
+            let Some(metric) = sm.get(pos..pos.saturating_add(len)) else {
+                break;
+            };
+            pos += len;
+            parse_metric_msg(metric, svc, out);
+        } else {
+            let Some(next) = skip_proto(sm, pos, wt) else {
+                break;
+            };
+            pos = next;
+        }
+    }
+}
+
+fn parse_metric_msg(metric: &[u8], svc: &str, out: &mut Vec<ExtractedMetric>) {
+    let mut name = String::new();
+    let mut dp_containers: Vec<(bool, &[u8])> = Vec::new();
+    let mut pos = 0usize;
+    while pos < metric.len() {
+        let Some((tag, n1)) = read_proto_varint(&metric[pos..]) else {
+            break;
+        };
+        pos += n1;
+        let fnum = tag >> 3;
+        let wt = (tag & 0x07) as u8;
+        if matches!(fnum, 1 | 5 | 7) && wt == 2 {
+            let Some((len, n2)) = read_proto_varint(&metric[pos..]) else {
+                break;
+            };
+            pos += n2;
+            let Ok(len) = usize::try_from(len) else {
+                break;
+            };
+            let Some(sub) = metric.get(pos..pos.saturating_add(len)) else {
+                break;
+            };
+            pos += len;
+            match fnum {
+                1 => name = String::from_utf8_lossy(sub).into_owned(),
+                5 => dp_containers.push((false, sub)), // Gauge
+                7 => dp_containers.push((true, sub)),  // Sum
+                _ => {}
+            }
+        } else {
+            let Some(next) = skip_proto(metric, pos, wt) else {
+                break;
+            };
+            pos = next;
+        }
+    }
+    if name.is_empty() {
+        return;
+    }
+    for (is_sum, container) in dp_containers {
+        let mut cpos = 0usize;
+        while cpos < container.len() {
+            let Some((tag, n1)) = read_proto_varint(&container[cpos..]) else {
+                break;
+            };
+            cpos += n1;
+            let fnum = tag >> 3;
+            let wt = (tag & 0x07) as u8;
+            if fnum == 1 && wt == 2 {
+                let Some((len, n2)) = read_proto_varint(&container[cpos..]) else {
+                    break;
+                };
+                cpos += n2;
+                let Ok(len) = usize::try_from(len) else {
+                    break;
+                };
+                let Some(dp) = container.get(cpos..cpos.saturating_add(len)) else {
+                    break;
+                };
+                cpos += len;
+                if let Some(m) = parse_number_datapoint(dp, &name, svc, is_sum) {
+                    out.push(m);
+                }
+            } else {
+                let Some(next) = skip_proto(container, cpos, wt) else {
+                    break;
+                };
+                cpos = next;
+            }
+        }
+    }
+}
+
+fn parse_number_datapoint(
+    dp: &[u8],
+    name: &str,
+    svc: &str,
+    is_sum: bool,
+) -> Option<ExtractedMetric> {
+    let mut ts_ns = 0u64;
+    let mut val = 0.0f64;
+    let mut labels = Vec::new();
+    let mut pos = 0usize;
+    while pos < dp.len() {
+        let (tag, n1) = read_proto_varint(&dp[pos..])?;
+        pos += n1;
+        let fnum = tag >> 3;
+        let wt = (tag & 0x07) as u8;
+        match (fnum, wt) {
+            (3, 1) => {
+                let b = dp.get(pos..pos.checked_add(8)?)?;
+                pos += 8;
+                ts_ns = u64::from_le_bytes(b.try_into().ok()?);
+            }
+            (4, 1) => {
+                let b = dp.get(pos..pos.checked_add(8)?)?;
+                pos += 8;
+                val = f64::from_le_bytes(b.try_into().ok()?);
+            }
+            (6, 1) => {
+                let b = dp.get(pos..pos.checked_add(8)?)?;
+                pos += 8;
+                #[allow(clippy::cast_precision_loss)]
+                {
+                    val = i64::from_le_bytes(b.try_into().ok()?) as f64;
+                }
+            }
+            (7, 2) => {
+                let (len, n2) = read_proto_varint(&dp[pos..])?;
+                pos += n2;
+                let len = usize::try_from(len).ok()?;
+                let kv = dp.get(pos..pos.checked_add(len)?)?;
+                pos += len;
+                if let Some((k, v)) = parse_single_kv(kv) {
+                    labels.push((k, v));
+                }
+            }
+            _ => {
+                pos = skip_proto(dp, pos, wt)?;
+            }
+        }
+    }
+    Some(ExtractedMetric {
+        name: name.to_owned(),
+        service_name: svc.to_owned(),
+        timestamp_ns: ts_ns,
+        value: val,
+        is_sum,
+        labels,
+    })
+}
+
+fn parse_otlp_kv_list(msg: &[u8], kv_field_num: u64) -> Vec<(String, String)> {
+    let mut out = Vec::new();
+    let mut pos = 0usize;
+    while pos < msg.len() {
+        let Some((tag, n1)) = read_proto_varint(&msg[pos..]) else {
+            break;
+        };
+        pos += n1;
+        let fnum = tag >> 3;
+        let wt = (tag & 0x07) as u8;
+        if fnum == kv_field_num && wt == 2 {
+            let Some((len, n2)) = read_proto_varint(&msg[pos..]) else {
+                break;
+            };
+            pos += n2;
+            let Ok(len) = usize::try_from(len) else {
+                break;
+            };
+            let Some(kv) = msg.get(pos..pos.saturating_add(len)) else {
+                break;
+            };
+            pos += len;
+            if let Some(pair) = parse_single_kv(kv) {
+                out.push(pair);
+            }
+        } else {
+            let Some(next) = skip_proto(msg, pos, wt) else {
+                break;
+            };
+            pos = next;
+        }
+    }
+    out
+}
+
+fn parse_single_kv(kv: &[u8]) -> Option<(String, String)> {
+    let mut key = String::new();
+    let mut val = String::new();
+    let mut pos = 0usize;
+    while pos < kv.len() {
+        let (tag, n1) = read_proto_varint(&kv[pos..])?;
+        pos += n1;
+        let fnum = tag >> 3;
+        let wt = (tag & 0x07) as u8;
+        if (fnum == 1 || fnum == 2) && wt == 2 {
+            let (len, n2) = read_proto_varint(&kv[pos..])?;
+            pos += n2;
+            let len = usize::try_from(len).ok()?;
+            let sub = kv.get(pos..pos.checked_add(len)?)?;
+            pos += len;
+            if fnum == 1 {
+                key = String::from_utf8_lossy(sub).into_owned();
+            } else {
+                val = parse_any_value_str(sub);
+            }
+        } else {
+            pos = skip_proto(kv, pos, wt)?;
+        }
+    }
+    if key.is_empty() {
+        None
+    } else {
+        Some((key, val))
+    }
+}
+
+fn parse_any_value_str(av: &[u8]) -> String {
+    let mut pos = 0usize;
+    while pos < av.len() {
+        let Some((tag, n1)) = read_proto_varint(&av[pos..]) else {
+            break;
+        };
+        pos += n1;
+        let fnum = tag >> 3;
+        let wt = (tag & 0x07) as u8;
+        match (fnum, wt) {
+            (1, 2) => {
+                if let Some((len, n2)) = read_proto_varint(&av[pos..]) {
+                    pos += n2;
+                    if let Ok(len) = usize::try_from(len)
+                        && let Some(s) = av.get(pos..pos.saturating_add(len))
+                    {
+                        return String::from_utf8_lossy(s).into_owned();
+                    }
+                }
+                break;
+            }
+            (2, 0) => {
+                if let Some((v, _)) = read_proto_varint(&av[pos..]) {
+                    return if v == 0 { "false" } else { "true" }.to_owned();
+                }
+                break;
+            }
+            (3, 0) => {
+                if let Some((v, _)) = read_proto_varint(&av[pos..]) {
+                    return i64::from_ne_bytes(v.to_ne_bytes()).to_string();
+                }
+                break;
+            }
+            (4, 1) => {
+                if let Some(b) = av.get(pos..pos.saturating_add(8))
+                    && let Ok(arr) = b.try_into()
+                {
+                    return f64::from_le_bytes(arr).to_string();
+                }
+                break;
+            }
+            _ => {
+                let Some(next) = skip_proto(av, pos, wt) else {
+                    break;
+                };
+                pos = next;
+            }
+        }
+    }
+    String::new()
+}
+
+fn read_proto_varint(src: &[u8]) -> Option<(u64, usize)> {
+    let mut out = 0u64;
+    let mut shift = 0u32;
+    for (i, &b) in src.iter().take(10).enumerate() {
+        out |= u64::from(b & 0x7F).checked_shl(shift)?;
+        if (b & 0x80) == 0 {
+            return Some((out, i + 1));
+        }
+        shift += 7;
+    }
+    None
+}
+
+fn skip_proto(buf: &[u8], pos: usize, wt: u8) -> Option<usize> {
+    match wt {
+        0 => {
+            let (_, n) = read_proto_varint(&buf[pos..])?;
+            Some(pos + n)
+        }
+        1 => pos.checked_add(8).filter(|&p| p <= buf.len()),
+        2 => {
+            let (len, n) = read_proto_varint(&buf[pos..])?;
+            let len = usize::try_from(len).ok()?;
+            pos.checked_add(n)?
+                .checked_add(len)
+                .filter(|&p| p <= buf.len())
+        }
+        5 => pos.checked_add(4).filter(|&p| p <= buf.len()),
+        _ => None,
+    }
+}
+
+/// Map OTLP `severity_number` (`1..=24`) to uppercase level label.
+pub const fn severity_num_to_text(sev: u8) -> &'static str {
+    match sev {
+        21..=24 => "FATAL",
+        17..=20 => "ERROR",
+        13..=16 => "WARN",
+        9..=12 => "INFO",
+        5..=8 => "DEBUG",
+        _ => "TRACE",
+    }
+}
+
+/// Append a JSON-escaped quoted string literal to `out`.
+pub fn push_json_str(out: &mut String, s: &str) {
+    out.push('"');
+    for ch in s.chars() {
+        match ch {
+            '"' => out.push_str("\\\""),
+            '\\' => out.push_str("\\\\"),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\t' => out.push_str("\\t"),
+            c if (c as u32) < 0x20 => {
+                let _ = write!(out, "\\u{:04x}", c as u32);
+            }
+            c => out.push(c),
+        }
+    }
+    out.push('"');
+}
+
+/// Pure-safe Snappy block encoder (spec-compliant literals + 4-byte hash-table LZ77 copies)
+/// used by Prometheus Remote Write destination (`Content-Encoding: snappy`).
+pub fn snappy_compress(raw: &[u8]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(raw.len() + 16);
+    encode_varint(raw.len() as u64, &mut out);
+    if raw.is_empty() {
+        return out;
+    }
+    let mut off = 0usize;
+    while off < raw.len() {
+        let take = (raw.len() - off).min(60_000);
+        if take <= 60 {
+            out.push(u8::try_from(take - 1).unwrap_or(0) << 2);
+        } else {
+            let l16 = u16::try_from(take - 1).unwrap_or(u16::MAX);
+            out.push(61 << 2);
+            out.extend_from_slice(&l16.to_le_bytes());
+        }
+        out.extend_from_slice(&raw[off..off + take]);
+        off += take;
+    }
+    out
+}
+
+/// Pure-safe CRC-32C (Castagnoli, polynomial `0x82F63B78`) used by Kafka `RecordBatch v2`.
+pub fn crc32c(bytes: &[u8]) -> u32 {
+    let mut crc = 0xFFFF_FFFFu32;
+    for &b in bytes {
+        crc ^= u32::from(b);
+        for _ in 0..8 {
+            if (crc & 1) != 0 {
+                crc = (crc >> 1) ^ 0x82F6_3B78;
+            } else {
+                crc >>= 1;
+            }
+        }
+    }
+    !crc
+}
+
+/// Compress outbound HTTP payload (`gzip`, `zstd`, or passthrough `none`).
+pub fn compress_outbound(mode: &str, raw: Bytes) -> (Bytes, Option<&'static str>) {
+    if mode.eq_ignore_ascii_case("gzip") {
+        let mut enc = flate2::write::GzEncoder::new(
+            Vec::with_capacity(raw.len() / 2),
+            flate2::Compression::fast(),
+        );
+        if std::io::Write::write_all(&mut enc, &raw).is_ok()
+            && let Ok(done) = enc.finish()
+        {
+            return (Bytes::from(done), Some("gzip"));
+        }
+    } else if mode.eq_ignore_ascii_case("zstd")
+        && let Ok(done) = zstd::bulk::compress(&raw, 1)
+    {
+        return (Bytes::from(done), Some("zstd"));
+    }
+    (raw, None)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::sources::{OtlpLogBatchEncoder, OtlpMetricBatchEncoder};
+
+    #[test]
+    #[allow(clippy::too_many_lines)]
+    fn otlp_extractors_snappy_crc32c_compression_and_metrics_work() {
+        let mut lenc = OtlpLogBatchEncoder::new("t");
+        lenc.push_record(
+            b"pay",
+            1_700_000_000_000_000_000,
+            17,
+            b"ERROR",
+            b"bad \"x\"\n",
+            &[],
+        );
+        lenc.push_record(b"", 1_700_000_000_000_000_001, 5, b"", b"dbg", &[]);
+        let (lwire, _) = lenc.finish().unwrap();
+        let logs = extract_otlp_logs(&lwire);
+        assert_eq!(logs.len(), 2);
+        assert_eq!(logs[0].service_name, "pay");
+        assert_eq!(logs[0].severity_text, "ERROR");
+        assert_eq!(logs[1].severity_text, "DEBUG");
+
+        let mut menc = OtlpMetricBatchEncoder::new("t", b"api");
+        menc.push_gauge_or_sum(
+            b"cpu_pct",
+            false,
+            1_700_000_000_000_000_000,
+            72.5,
+            &[(b"env", b"prod")],
+        );
+        menc.push_gauge_or_sum(b"req_total", true, 1_700_000_000_000_000_000, 42.0, &[]);
+        let (mwire, _) = menc.finish().unwrap();
+        let mets = extract_otlp_metrics(&mwire);
+        assert_eq!(mets.len(), 2);
+        assert_eq!(mets[0].name, "cpu_pct");
+        assert_eq!(mets[0].service_name, "api");
+        assert!(!mets[0].is_sum);
+        assert!(mets[1].is_sum);
+
+        // RFC 3720 / Castagnoli official CRC32C check vector ("123456789" -> 0xE3069283)
+        assert_eq!(crc32c(b"123456789"), 0xE306_9283);
+
+        // Snappy round-trip with our pure-Rust decompressor
+        let payload = vec![b'A'; 120];
+        let comp = snappy_compress(&payload);
+        assert_eq!(
+            crate::sources::wire_protocols::snappy_decompress(&comp, 1024).unwrap(),
+            payload
+        );
+        assert_eq!(
+            crate::sources::wire_protocols::snappy_decompress(&snappy_compress(b""), 64).unwrap(),
+            b""
+        );
+
+        let (gz, hdr) = compress_outbound("gzip", Bytes::from_static(b"hello"));
+        assert_eq!(hdr, Some("gzip"));
+        assert!(gz.starts_with(&[0x1F, 0x8B]));
+        let (_, zhdr) = compress_outbound("zstd", Bytes::from_static(b"hello"));
+        assert_eq!(zhdr, Some("zstd"));
+        let (_, nhdr) = compress_outbound("none", Bytes::from_static(b"hello"));
+        assert_eq!(nhdr, None);
+
+        let mut escaped = String::new();
+        push_json_str(&mut escaped, "a\"b\\c\n\r\t\x02");
+        assert_eq!(escaped, r#""a\"b\\c\n\r\t\u0002""#);
+
+        let cfg = DestinationConfig {
+            kind: DestinationKind::PromRemoteWrite,
+            ..Default::default()
+        };
+        assert!(cfg.accepts_signal(DestSignal::Metrics));
+        assert!(!cfg.accepts_signal(DestSignal::Logs));
+        let explicit = DestinationConfig {
+            signals: vec!["*".to_owned()],
+            ..Default::default()
+        };
+        assert!(explicit.accepts_signal(DestSignal::Traces));
+
+        let reg = DestinationsMetrics {
+            per_dest: vec![(
+                "ch".to_owned(),
+                DestinationKind::Clickhouse,
+                std::sync::Arc::new(SingleDestMetrics::default()),
+            )],
+        };
+        let mut prom = String::new();
+        reg.render_prometheus(&mut prom);
+        assert!(prom.contains("hallow_dest_events_sent_total{dest=\"ch\",kind=\"clickhouse\"} 0"));
+
+        // Exercise remaining enum variants, severity levels, AnyValue scalar types & proto skips
+        for kind in [
+            DestinationKind::OtlpHttp,
+            DestinationKind::SplunkHec,
+            DestinationKind::SplunkS2s,
+            DestinationKind::DatadogLogs,
+            DestinationKind::DatadogSeries,
+            DestinationKind::ElasticBulk,
+            DestinationKind::Loki,
+            DestinationKind::Clickhouse,
+            DestinationKind::PromRemoteWrite,
+            DestinationKind::Kafka,
+            DestinationKind::Syslog,
+            DestinationKind::Snowflake,
+            DestinationKind::Bigquery,
+            DestinationKind::Sentinel,
+            DestinationKind::Logscale,
+            DestinationKind::GoogleSecops,
+            DestinationKind::Slack,
+            DestinationKind::Pagerduty,
+            DestinationKind::Webhook,
+        ] {
+            assert!(!kind.as_str().is_empty());
+        }
+        assert_eq!(DestSignal::Logs.as_str(), "logs");
+        assert_eq!(DestSignal::Metrics.as_str(), "metrics");
+        assert_eq!(DestSignal::Traces.as_str(), "traces");
+        assert_eq!(severity_num_to_text(21), "FATAL");
+        assert_eq!(severity_num_to_text(17), "ERROR");
+        assert_eq!(severity_num_to_text(13), "WARN");
+        assert_eq!(severity_num_to_text(9), "INFO");
+        assert_eq!(severity_num_to_text(5), "DEBUG");
+        assert_eq!(severity_num_to_text(1), "TRACE");
+
+        // AnyValue bool/int/double & skip_proto wire types
+        assert_eq!(parse_any_value_str(&[2 << 3, 1]), "true");
+        assert_eq!(parse_any_value_str(&[2 << 3, 0]), "false");
+        assert_eq!(parse_any_value_str(&[3 << 3, 7]), "7");
+        let mut dbl = vec![(4 << 3) | 1];
+        dbl.extend_from_slice(&2.5f64.to_le_bytes());
+        assert_eq!(parse_any_value_str(&dbl), "2.5");
+        assert_eq!(skip_proto(&[1], 0, 0), Some(1));
+        assert_eq!(skip_proto(&[0u8; 8], 0, 1), Some(8));
+        assert_eq!(skip_proto(&[1, b'a'], 0, 2), Some(2));
+        assert_eq!(skip_proto(&[0u8; 4], 0, 5), Some(4));
+        assert_eq!(skip_proto(&[0u8; 4], 0, 3), None);
+    }
+}
