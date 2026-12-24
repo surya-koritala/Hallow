@@ -65,20 +65,28 @@ Full reports & reproducible scripts: [**v0.9.0 3-Way Destination Fan-Out, Chaos 
 
 ## Quickstart
 
-### 1. Live Demo (Official OTel SDK + Jaeger + DuckDB)
+### 1. Install Prebuilt Binary (Linux amd64/arm64 & macOS arm64, SHA-256 Verified)
 ```bash
-./scripts/demo_real_jaeger.sh
+curl -fsSL https://raw.githubusercontent.com/surya-koritala/Hallow/main/scripts/install.sh | sh
+
+# Start a standalone node (Web Console at http://127.0.0.1:9090)
+hallow run -c deploy/hallow.example.toml
+
+# Or start a Fleet Leader (Web Console at http://127.0.0.1:9095)
+hallow leader --bind 0.0.0.0:9095 --data-dir ./hallow-leader-data
 ```
 
-### 2. Docker Compose / Source
+### 2. Docker / Docker Compose / Build from Source
 ```bash
+# Live Demo (Official OTel SDK + Jaeger + DuckDB Cold Query)
+./scripts/demo_real_jaeger.sh
+
 # Docker Compose (Hallow + Jaeger + Cold Parquet)
 docker compose -f deploy/docker-compose.yml up --build
 
-# Or build from source (standalone node with embedded UI on :9090, or fleet leader on :9095)
+# Or build from source
 cargo build --release
 ./target/release/hallow run -c deploy/hallow.example.toml
-./target/release/hallow leader --bind 0.0.0.0:9095 --data-dir ./hallow-leader-data
 ```
 
 ### 3. Kubernetes (Helm) & DuckDB Cold Query
@@ -105,6 +113,7 @@ GROUP BY 1, 2 ORDER BY spans DESC;
 - **Live real-backend E2E suite:** `./scripts/live_backends_e2e.sh` (real ClickHouse + Grafana Loki + Redpanda + RustFS S3 + live outage DLQ + S3 Parquet replay)
 - **Design docs:** [RFC-0001: Slab Arena & Wire Scanner](docs/rfcs/0001-arena-and-wire-scanner.md) · [ADR-0002: Iceberg Registration](docs/adr/0002-iceberg-rest-catalog.md)
 - **Verify locally:** `./scripts/check.sh` — `#![forbid(unsafe_code)]`, 30M+ ASan fuzz runs, 150+ tests, **95.0%+ line coverage**.
+- **Community & Security:** [Contributing](CONTRIBUTING.md) · [Changelog](CHANGELOG.md) · [Security Policy](SECURITY.md) · [Code of Conduct](CODE_OF_CONDUCT.md)
 
 ---
 

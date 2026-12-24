@@ -2,6 +2,10 @@ target/
 .cache/
 fuzz/
 benchmarks/
+examples/
+ui/node_modules/
+docs/rfcs/
+docs/adr/
 .git/
 *.profraw
 *.profdata

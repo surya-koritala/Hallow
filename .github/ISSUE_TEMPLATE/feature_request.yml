@@ -1,0 +1,32 @@
+name: Feature Request
+description: Suggest a new connector, format, pipeline step, or control plane capability
+title: "[Feature]: "
+labels: ["enhancement"]
+body:
+  - type: textarea
+    id: problem
+    attributes:
+      label: Problem / Use Case
+      description: Describe the telemetry routing, format, or operational problem you want to solve.
+    validations:
+      required: true
+  - type: textarea
+    id: proposal
+    attributes:
+      label: Proposed Solution
+      description: Describe the connector, TOML config shape, or UI/CLI behavior you'd like to see.
+    validations:
+      required: true
+  - type: dropdown
+    id: area
+    attributes:
+      label: Area
+      options:
+        - Source Connector
+        - Destination / Cold Lake
+        - Pipeline / Transform / PII
+        - Control Plane / Web Console
+        - Packaging / Helm / Docker
+        - Performance / Benchmarks
+    validations:
+      required: true
