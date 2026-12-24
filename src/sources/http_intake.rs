@@ -245,6 +245,12 @@ async fn handle_intake_request(
         );
     };
 
+    // Prometheus Remote Write uses Snappy framing (`Content-Encoding: snappy`) directly.
+    if path == "/api/v1/write" {
+        let is_snappy = encoding.is_empty() || encoding.eq_ignore_ascii_case("snappy");
+        return handle_prom_rw_route(&raw_body, is_snappy, state);
+    }
+
     let body = match decompress_http_body(&encoding, &raw_body, state.max_decomp) {
         Ok(b) => b,
         Err(msg) => {
@@ -294,6 +300,39 @@ fn send_decoded_logs(
     } else {
         json_resp(ok_status, ok_body)
     }
+}
+
+fn handle_prom_rw_route(
+    raw: &[u8],
+    snappy_encoded: bool,
+    state: &IntakeState,
+) -> Response<Full<Bytes>> {
+    let Some((otlp, n)) =
+        crate::sources::decode_prom_remote_write(raw, snappy_encoded, state.max_decomp)
+    else {
+        state
+            .metrics
+            .rejected_bad_payload
+            .fetch_add(1, Ordering::Relaxed);
+        return json_resp(
+            StatusCode::BAD_REQUEST,
+            r#"{"error":"invalid prometheus remote write"}"#,
+        );
+    };
+    if !state.sink.send_metrics(otlp) {
+        state
+            .metrics
+            .backpressure_drops
+            .fetch_add(1, Ordering::Relaxed);
+        return json_resp(StatusCode::TOO_MANY_REQUESTS, r#"{"error":"backpressure"}"#);
+    }
+    state
+        .metrics
+        .prom_rw_samples
+        .fetch_add(n as u64, Ordering::Relaxed);
+    let mut resp = Response::new(Full::new(Bytes::new()));
+    *resp.status_mut() = StatusCode::NO_CONTENT;
+    resp
 }
 
 fn handle_datadog_series_route(body: &[u8], state: &IntakeState) -> Response<Full<Bytes>> {
@@ -1141,6 +1180,54 @@ mod tests {
             .unwrap();
         assert_eq!(wrong_method.status(), StatusCode::METHOD_NOT_ALLOWED);
 
+        // 6. Prometheus Remote Write (`/api/v1/write`)
+        let mut prw_lbl = Vec::new();
+        crate::wire::append_len_field(1, b"__name__", &mut prw_lbl);
+        crate::wire::append_len_field(2, b"node_cpu_seconds_total", &mut prw_lbl);
+        let mut prw_smp = Vec::new();
+        crate::wire::encode_varint((1 << 3) | 1, &mut prw_smp);
+        prw_smp.extend_from_slice(&9.5f64.to_le_bytes());
+        crate::wire::encode_varint(2 << 3, &mut prw_smp);
+        crate::wire::encode_varint(1_700_000_000_000, &mut prw_smp);
+        let mut prw_ts = Vec::new();
+        crate::wire::append_len_field(1, &prw_lbl, &mut prw_ts);
+        crate::wire::append_len_field(2, &prw_smp, &mut prw_ts);
+        let mut prw_wr = Vec::new();
+        crate::wire::append_len_field(1, &prw_ts, &mut prw_wr);
+        let mut prw_snappy = Vec::new();
+        crate::wire::encode_varint(prw_wr.len() as u64, &mut prw_snappy);
+        prw_snappy.push(u8::try_from((prw_wr.len() - 1) << 2).unwrap());
+        prw_snappy.extend_from_slice(&prw_wr);
+
+        let ok_prw = client
+            .request(
+                Request::builder()
+                    .method(Method::POST)
+                    .uri(format!("http://{addr}/api/v1/write"))
+                    .header(AUTHORIZATION, "Bearer bearer-secret")
+                    .header(CONTENT_ENCODING, "snappy")
+                    .body(Full::new(Bytes::from(prw_snappy.clone())))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(ok_prw.status(), StatusCode::NO_CONTENT);
+        assert_eq!(metrics.prom_rw_samples.load(Ordering::Relaxed), 1);
+
+        let bad_prw = client
+            .request(
+                Request::builder()
+                    .method(Method::POST)
+                    .uri(format!("http://{addr}/api/v1/write"))
+                    .header(AUTHORIZATION, "Bearer bearer-secret")
+                    .header(CONTENT_ENCODING, "snappy")
+                    .body(Full::new(Bytes::from_static(b"\xff\xff")))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(bad_prw.status(), StatusCode::BAD_REQUEST);
+
         // Backpressure check across log & metric endpoints + invalid payloads + size/compression errors
         let too_big = client
             .request(
@@ -1222,6 +1309,20 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(bp_series.status(), StatusCode::TOO_MANY_REQUESTS);
+
+        let bp_prw = client
+            .request(
+                Request::builder()
+                    .method(Method::POST)
+                    .uri(format!("http://{addr}/api/v1/write"))
+                    .header(AUTHORIZATION, "Bearer bearer-secret")
+                    .header(CONTENT_ENCODING, "snappy")
+                    .body(Full::new(Bytes::from(prw_snappy)))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(bp_prw.status(), StatusCode::TOO_MANY_REQUESTS);
 
         let _ = tx.send(true);
         handle.join().await;
@@ -1322,7 +1423,7 @@ mod tests {
                     .datapoints_scanned
             })
             .sum();
-        assert_eq!(total_metrics, 1);
+        assert_eq!(total_metrics, 2);
 
         // Edge-case & malformed decoder paths
         assert!(decode_splunk_hec_events(b"not-json", "d").is_none());

@@ -8,6 +8,7 @@
 
 pub mod http_intake;
 pub mod syslog;
+pub mod wire_protocols;
 
 use crate::wire::{append_len_field, encode_varint};
 use bytes::Bytes;
@@ -23,6 +24,12 @@ use tokio::net::{TcpListener, UdpSocket};
 
 pub use http_intake::{HttpIntakeConfig, HttpIntakeHandle, spawn_http_intake_source};
 pub use syslog::{SyslogSourceConfig, SyslogSourceHandle, spawn_syslog_source};
+pub use wire_protocols::{
+    FluentSourceConfig, FluentSourceHandle, NetflowSourceConfig, NetflowSourceHandle,
+    SplunkS2sSourceConfig, SplunkS2sSourceHandle, StatsdSourceConfig, StatsdSourceHandle,
+    decode_prom_remote_write, spawn_fluent_source, spawn_netflow_source, spawn_splunk_s2s_source,
+    spawn_statsd_source,
+};
 
 const WIRE_VARINT: u8 = 0;
 const WIRE_I64: u8 = 1;
@@ -34,6 +41,10 @@ const LISTEN_BACKLOG: i32 = 4096;
 pub struct SourcesConfig {
     pub syslog: SyslogSourceConfig,
     pub http: HttpIntakeConfig,
+    pub statsd: StatsdSourceConfig,
+    pub fluent: FluentSourceConfig,
+    pub splunk_s2s: SplunkS2sSourceConfig,
+    pub netflow: NetflowSourceConfig,
 }
 
 /// Sink abstraction connecting any source listener/puller to Hallow's live ingestion routers.
