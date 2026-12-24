@@ -1,5 +1,5 @@
 # Multi-stage static musl build -> distroless/static:nonroot (~35 MB, zero shell, zero glibc).
-FROM rust:1.97-alpine AS builder
+FROM rust:1.100-alpine AS builder
 
 RUN apk add --no-cache musl-dev gcc g++ make cmake perl linux-headers
 
