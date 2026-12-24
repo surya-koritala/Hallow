@@ -216,7 +216,7 @@ async fn live_server_fanout_pii_redaction_outage_dlq_and_cold_replay() {
     assert!(metrics_txt.contains("hallow_dest_events_sent_total"));
     assert!(metrics_txt.contains("hallow_dest_dlq_written_total{dest=\"splunk_flaky\""));
 
-    // 4. Verify admin auth rejects unauthenticated /-/dlq/replay and /-/replay
+    // 4. Verify admin auth & method validation on /-/dlq/replay and /-/replay
     let unauth = http_client
         .request(
             Request::builder()
@@ -228,6 +228,55 @@ async fn live_server_fanout_pii_redaction_outage_dlq_and_cold_replay() {
         .await
         .unwrap();
     assert_eq!(unauth.status(), StatusCode::UNAUTHORIZED);
+
+    let wrong_method_dlq = http_client
+        .request(
+            Request::builder()
+                .method(Method::GET)
+                .uri(format!("http://{}/-/dlq/replay", srv.admin_addr))
+                .body(Full::new(Bytes::new()))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(wrong_method_dlq.status(), StatusCode::METHOD_NOT_ALLOWED);
+
+    let wrong_method_rep = http_client
+        .request(
+            Request::builder()
+                .method(Method::GET)
+                .uri(format!("http://{}/-/replay", srv.admin_addr))
+                .body(Full::new(Bytes::new()))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(wrong_method_rep.status(), StatusCode::METHOD_NOT_ALLOWED);
+
+    let unauth_rep = http_client
+        .request(
+            Request::builder()
+                .method(Method::POST)
+                .uri(format!("http://{}/-/replay", srv.admin_addr))
+                .body(Full::new(Bytes::from_static(b"{}")))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(unauth_rep.status(), StatusCode::UNAUTHORIZED);
+
+    let bad_rep = http_client
+        .request(
+            Request::builder()
+                .method(Method::POST)
+                .uri(format!("http://{}/-/replay", srv.admin_addr))
+                .header("Authorization", "Bearer e2e-admin-secret")
+                .body(Full::new(Bytes::from_static(b"not valid toml = =")))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(bad_rep.status(), StatusCode::BAD_REQUEST);
 
     // 5. Bring Splunk back online and trigger live POST /-/dlq/replay?dest=splunk_flaky
     splunk_down.store(false, Ordering::Relaxed);

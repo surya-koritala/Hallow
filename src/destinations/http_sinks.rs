@@ -61,6 +61,9 @@ pub fn encode_http_destination_batch(
 ) -> Option<EncodedHttpBatch> {
     match cfg.kind {
         DestinationKind::OtlpHttp => {
+            if otlp_payload.is_empty() {
+                return None;
+            }
             let suffix = match signal {
                 DestSignal::Traces => "/v1/traces",
                 DestSignal::Metrics => "/v1/metrics",
@@ -1010,32 +1013,118 @@ mod tests {
             HttpDeliverOutcome::Failed { retries: 0, .. }
         ));
 
-        let seen = reqs.lock().unwrap();
-        assert!(seen.iter().any(
-            |(u, b)| u.contains("INSERT+INTO+hallow_logs+FORMAT+JSONEachRow")
-                && b.contains("payment failed")
-        ));
-        assert!(
-            seen.iter()
-                .any(|(u, b)| u == "/bq" && b.contains("\"rows\""))
-        );
-        assert!(
-            seen.iter()
-                .any(|(u, b)| u == "/ls" && b.contains("\"rawstring\""))
-        );
-        assert!(
-            seen.iter()
-                .any(|(u, b)| u == "/secops" && b.contains("\"logText\""))
-        );
-        assert!(
-            seen.iter()
-                .any(|(u, b)| u == "/slack" && b.contains("(+1 more)"))
-        );
-        assert!(
-            seen.iter()
-                .any(|(u, b)| u == "/pd" && b.contains("\"routing_key\":\"routing-key\""))
-        );
+        {
+            let seen = reqs.lock().unwrap();
+            assert!(seen.iter().any(|(u, b)| {
+                u.contains("INSERT+INTO+hallow_logs+FORMAT+JSONEachRow")
+                    && b.contains("payment failed")
+            }));
+            assert!(
+                seen.iter()
+                    .any(|(u, b)| u == "/bq" && b.contains("\"rows\""))
+            );
+            assert!(
+                seen.iter()
+                    .any(|(u, b)| u == "/ls" && b.contains("\"rawstring\""))
+            );
+            assert!(
+                seen.iter()
+                    .any(|(u, b)| u == "/secops" && b.contains("\"logText\""))
+            );
+            assert!(
+                seen.iter()
+                    .any(|(u, b)| u == "/slack" && b.contains("(+1 more)"))
+            );
+            assert!(
+                seen.iter()
+                    .any(|(u, b)| u == "/pd" && b.contains("\"routing_key\":\"routing-key\""))
+            );
+        }
         assert_eq!(flaky_hits.load(Ordering::Relaxed), 2);
+
+        // Empty / undecodable payloads return None across every sink kind
+        let empty_otlp = DestinationConfig {
+            kind: DestinationKind::OtlpHttp,
+            endpoint: format!("http://{mock_addr}"),
+            ..Default::default()
+        };
+        assert!(
+            encode_http_destination_batch(&empty_otlp, DestSignal::Logs, &Bytes::new()).is_none()
+        );
+        for kind in [
+            DestinationKind::SplunkHec,
+            DestinationKind::DatadogLogs,
+            DestinationKind::DatadogSeries,
+            DestinationKind::ElasticBulk,
+            DestinationKind::Loki,
+            DestinationKind::Clickhouse,
+            DestinationKind::PromRemoteWrite,
+            DestinationKind::Webhook,
+            DestinationKind::Kafka,
+        ] {
+            let empty_cfg = DestinationConfig {
+                kind,
+                endpoint: format!("http://{mock_addr}"),
+                ..Default::default()
+            };
+            assert!(
+                encode_http_destination_batch(&empty_cfg, DestSignal::Logs, &Bytes::new())
+                    .is_none()
+            );
+        }
+        for mode in ["none", "bearer", "splunk", "api_key", "basic"] {
+            let mut mcfg = DestinationConfig {
+                name: format!("auth_{mode}"),
+                kind: DestinationKind::Webhook,
+                endpoint: format!("http://{mock_addr}/auth"),
+                auth_mode: mode.to_owned(),
+                token: "tok".to_owned(),
+                username: "u".to_owned(),
+                password: "p".to_owned(),
+                compression: "gzip".to_owned(),
+                ..Default::default()
+            };
+            mcfg.extra_headers
+                .insert("X-Custom".to_owned(), "val".to_owned());
+            let b = encode_http_destination_batch(&mcfg, DestSignal::Logs, &log_wire).unwrap();
+            assert!(matches!(
+                send_http_destination_batch(&client, &mcfg, &b).await,
+                HttpDeliverOutcome::Delivered { .. }
+            ));
+        }
+        // OtlpHttp trace & metric routing + ClickHouse custom query URL
+        let otlp_cfg = DestinationConfig {
+            kind: DestinationKind::OtlpHttp,
+            endpoint: format!("http://{mock_addr}"),
+            ..Default::default()
+        };
+        assert!(
+            encode_http_destination_batch(&otlp_cfg, DestSignal::Traces, &Bytes::from_static(b"x"))
+                .unwrap()
+                .uri
+                .ends_with("/v1/traces")
+        );
+        assert!(
+            encode_http_destination_batch(
+                &otlp_cfg,
+                DestSignal::Metrics,
+                &Bytes::from_static(b"x")
+            )
+            .unwrap()
+            .uri
+            .ends_with("/v1/metrics")
+        );
+        let ch_custom = DestinationConfig {
+            kind: DestinationKind::Clickhouse,
+            endpoint: format!("http://{mock_addr}/?query=INSERT+INTO+custom+FORMAT+JSONEachRow"),
+            ..Default::default()
+        };
+        assert!(
+            encode_http_destination_batch(&ch_custom, DestSignal::Logs, &log_wire)
+                .unwrap()
+                .uri
+                .contains("INSERT+INTO+custom")
+        );
         srv.abort();
     }
 }

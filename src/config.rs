@@ -1413,6 +1413,15 @@ impl HallowConfig {
                 ));
             }
             if !matches!(
+                dest.on_backpressure.trim().to_ascii_lowercase().as_str(),
+                "" | "block" | "drop"
+            ) {
+                errors.push(format!(
+                    "destination '{name}' has invalid on_backpressure '{}' (expected block or drop)",
+                    dest.on_backpressure
+                ));
+            }
+            if !matches!(
                 dest.wal_mode.trim().to_ascii_lowercase().as_str(),
                 "" | "off" | "backpressure" | "always"
             ) {
@@ -1909,6 +1918,7 @@ batch_max_records = 256
     }
 
     #[test]
+    #[allow(clippy::too_many_lines)]
     fn reload_compatibility_allows_live_policies_and_rejects_immutable_fields() {
         let base = HallowConfig::default();
 
@@ -2013,6 +2023,52 @@ url = ""
             panic!("expected sources Validation error");
         };
         assert_eq!(src_errs.len(), 4);
+
+        // Destinations validation error branches + reload immutability + hot_export.enabled = false
+        let bad_dests = HallowConfig::from_toml_str(
+            r#"
+[hot_export]
+enabled = false
+endpoint = "not-checked-when-disabled"
+
+[destinations]
+enabled = true
+
+[[destinations.destinations]]
+name = ""
+enabled = true
+endpoint = "http://127.0.0.1:8123"
+
+[[destinations.destinations]]
+name = "off_dest"
+enabled = false
+
+[[destinations.destinations]]
+name = "d1"
+endpoint = ""
+on_backpressure = "bogus"
+wal_mode = "bogus"
+
+[[destinations.destinations]]
+name = "d1"
+endpoint = "http://127.0.0.1:8123"
+
+[[destinations.routes]]
+name = "bad_r"
+match_signal = "bogus_sig"
+pool_mode = "bogus_pool"
+targets = ["missing_dest"]
+"#,
+        );
+        let Err(ConfigError::Validation(dest_errs)) = bad_dests else {
+            panic!("expected destinations Validation error");
+        };
+        assert!(dest_errs.len() >= 7, "errs={dest_errs:?}");
+
+        let base_d = HallowConfig::default();
+        let mut changed_d = base_d.clone();
+        changed_d.destinations.enabled = true;
+        assert!(base_d.check_reload_compatibility(&changed_d).is_err());
     }
 
     impl HumanDuration {

@@ -181,11 +181,24 @@ impl HotExporterHandle {
         }
     }
 
+    async fn dispatch_to_destinations_backpressured(&self, job: &ExportJob) {
+        if let Some(ref router) = self.destinations {
+            let sig = match job.kind {
+                ExportKind::Traces => DestSignal::Traces,
+                ExportKind::Metrics => DestSignal::Metrics,
+                ExportKind::Logs => DestSignal::Logs,
+            };
+            let svc =
+                std::str::from_utf8(peek_first_resource_service_name(&job.payload)).unwrap_or("");
+            router.dispatch_backpressured(sig, svc, &job.payload).await;
+        }
+    }
+
     /// Backpressured async enqueue bounding total queued + in-flight outbound log payload bytes
     /// to `OUTBOUND_LOG_BYTE_BUDGET` (`32 MiB`) so tight `MemoryMax` containers never OOM under
     /// sustained multi-million-log transform bursts.
     pub async fn enqueue_backpressured(&self, job: ExportJob) -> bool {
-        self.dispatch_to_destinations(&job);
+        self.dispatch_to_destinations_backpressured(&job).await;
         if !self.hot_enabled {
             return true;
         }

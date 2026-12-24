@@ -144,6 +144,8 @@ pub struct DestinationConfig {
     /// Bounded queue capacity & byte cap isolating this destination from slow siblings.
     pub queue_capacity: usize,
     pub max_queue_bytes: usize,
+    /// Queue saturation behavior: `"block"` (lossless async backpressure, default) or `"drop"` (non-blocking).
+    pub on_backpressure: String,
     pub concurrency: usize,
     pub max_retries: u32,
     pub timeout_ms: u64,
@@ -189,6 +191,7 @@ impl Default for DestinationConfig {
             syslog_octet_counting: false,
             queue_capacity: 1024,
             max_queue_bytes: 32 * 1024 * 1024,
+            on_backpressure: "block".to_owned(),
             concurrency: 8,
             max_retries: 3,
             timeout_ms: 5_000,
@@ -995,5 +998,52 @@ mod tests {
         assert_eq!(skip_proto(&[1, b'a'], 0, 2), Some(2));
         assert_eq!(skip_proto(&[0u8; 4], 0, 5), Some(4));
         assert_eq!(skip_proto(&[0u8; 4], 0, 3), None);
+
+        // Exercise >60-byte snappy chunks, multi-label metric extraction, gauge int64 & corrupted bytes
+        let big = vec![b'B'; 70_000];
+        let big_comp = snappy_compress(&big);
+        assert_eq!(
+            crate::sources::wire_protocols::snappy_decompress(&big_comp, 100_000).unwrap(),
+            big
+        );
+        assert!(extract_otlp_logs(b"\xff\xff\xff").is_empty());
+        assert!(extract_otlp_metrics(b"\xff\xff\xff").is_empty());
+
+        let mut dp_int = Vec::new();
+        encode_varint((4u64 << 3) | 1, &mut dp_int);
+        dp_int.extend_from_slice(&123u64.to_le_bytes());
+        encode_varint((6u64 << 3) | 1, &mut dp_int);
+        dp_int.extend_from_slice(&99i64.to_le_bytes());
+        let mut gauge = Vec::new();
+        crate::wire::append_len_field(1, &dp_int, &mut gauge);
+        let mut met_msg = Vec::new();
+        crate::wire::append_len_field(1, b"int_gauge", &mut met_msg);
+        crate::wire::append_len_field(5, &gauge, &mut met_msg);
+        let mut sm = Vec::new();
+        crate::wire::append_len_field(2, &met_msg, &mut sm);
+        let mut rm = Vec::new();
+        crate::wire::append_len_field(2, &sm, &mut rm);
+        let mut mreq = Vec::new();
+        crate::wire::append_len_field(1, &rm, &mut mreq);
+        let extracted = extract_otlp_metrics(&mreq);
+        assert_eq!(extracted.len(), 1);
+        assert_eq!(extracted[0].name, "int_gauge");
+        assert!((extracted[0].value - 99.0).abs() < f64::EPSILON);
+
+        // Explicit signal filtering (non-wildcard) + default trace acceptance
+        let trace_only = DestinationConfig {
+            kind: DestinationKind::OtlpHttp,
+            signals: vec!["traces".to_owned()],
+            ..Default::default()
+        };
+        assert!(trace_only.accepts_signal(DestSignal::Traces));
+        assert!(!trace_only.accepts_signal(DestSignal::Logs));
+        let default_otlp = DestinationConfig {
+            kind: DestinationKind::OtlpHttp,
+            ..Default::default()
+        };
+        assert!(default_otlp.accepts_signal(DestSignal::Traces));
+        assert!(default_otlp.accepts_signal(DestSignal::Metrics));
+        assert!(default_otlp.accepts_signal(DestSignal::Logs));
     }
 }

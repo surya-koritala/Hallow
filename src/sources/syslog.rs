@@ -389,6 +389,34 @@ fn flush_syslog_encoder(
     }
 }
 
+async fn send_syslog_batch_tcp(
+    payload: bytes::Bytes,
+    count: usize,
+    sink: &Arc<dyn SourceSink>,
+    metrics: &Arc<SourceMetrics>,
+    shutdown_rx: &watch::Receiver<bool>,
+) {
+    if sink.send_logs(payload.clone()) {
+        metrics
+            .syslog_events
+            .fetch_add(count as u64, Ordering::Relaxed);
+        return;
+    }
+    for _ in 0..250 {
+        if *shutdown_rx.borrow() {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(2)).await;
+        if sink.send_logs(payload.clone()) {
+            metrics
+                .syslog_events
+                .fetch_add(count as u64, Ordering::Relaxed);
+            return;
+        }
+    }
+    metrics.backpressure_drops.fetch_add(1, Ordering::Relaxed);
+}
+
 fn spawn_udp_loop(
     sock: tokio::net::UdpSocket,
     default_service: Arc<[u8]>,
@@ -523,6 +551,7 @@ async fn read_syslog_stream<S>(
     let mut framer = SyslogStreamFramer::new(max_line_bytes);
     let mut tape = EventTape::with_capacity(8 * 1024, 64, 4);
     let mut enc = OtlpLogBatchEncoder::new("hallow.source.syslog");
+    let mut pending_batches: Vec<(bytes::Bytes, usize)> = Vec::with_capacity(8);
     let mut tick = tokio::time::interval(flush_dur);
     tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
 
@@ -535,22 +564,31 @@ async fn read_syslog_stream<S>(
                     Ok(n) => {
                         framer.push_bytes(&read_buf[..n], |frame| {
                             encode_syslog_frame(frame, default_service, &mut tape, &mut enc);
-                            if enc.len() >= batch_max {
-                                flush_syslog_encoder(&mut enc, sink, metrics);
+                            if enc.len() >= batch_max
+                                && let Some(batch) = enc.finish()
+                            {
+                                pending_batches.push(batch);
                             }
                         });
+                        for (payload, count) in pending_batches.drain(..) {
+                            send_syslog_batch_tcp(payload, count, sink, metrics, shutdown_rx).await;
+                        }
                     }
                 }
             }
             _ = tick.tick() => {
-                flush_syslog_encoder(&mut enc, sink, metrics);
+                if let Some((payload, count)) = enc.finish() {
+                    send_syslog_batch_tcp(payload, count, sink, metrics, shutdown_rx).await;
+                }
             }
         }
     }
     framer.finish(|frame| {
         encode_syslog_frame(frame, default_service, &mut tape, &mut enc);
     });
-    flush_syslog_encoder(&mut enc, sink, metrics);
+    if let Some((payload, count)) = enc.finish() {
+        send_syslog_batch_tcp(payload, count, sink, metrics, shutdown_rx).await;
+    }
 }
 
 #[cfg(test)]

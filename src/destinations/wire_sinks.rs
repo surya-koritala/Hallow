@@ -969,5 +969,75 @@ mod tests {
                 .is_ok()
         );
         ice_srv.abort();
+
+        // Edge cases: empty batches, missing endpoints, compressed lake formats, non-octet syslog & severities
+        assert!(matches!(
+            send_kafka_batch(&DestinationConfig::default(), &Bytes::new()).await,
+            WireDeliverOutcome::Delivered { events: 0, .. }
+        ));
+        assert!(matches!(
+            send_kafka_batch(&DestinationConfig::default(), &otlp_wire).await,
+            WireDeliverOutcome::Failed(_)
+        ));
+        assert!(matches!(
+            send_syslog_batch(&DestinationConfig::default(), &Bytes::new()).await,
+            WireDeliverOutcome::Delivered { events: 0, .. }
+        ));
+        assert!(matches!(
+            send_syslog_batch(&DestinationConfig::default(), &otlp_wire).await,
+            WireDeliverOutcome::Failed(_)
+        ));
+        assert!(matches!(
+            send_splunk_s2s_batch(&DestinationConfig::default(), &Bytes::new()).await,
+            WireDeliverOutcome::Delivered { events: 0, .. }
+        ));
+        assert!(matches!(
+            send_splunk_s2s_batch(&DestinationConfig::default(), &otlp_wire).await,
+            WireDeliverOutcome::Failed(_)
+        ));
+        let sev_logs = vec![
+            crate::destinations::ExtractedLog {
+                timestamp_ns: 0,
+                severity_number: 22,
+                severity_text: "FATAL".to_owned(),
+                service_name: String::new(),
+                body: "a|b=c\\d\ne".to_owned(),
+            },
+            crate::destinations::ExtractedLog {
+                timestamp_ns: 0,
+                severity_number: 13,
+                severity_text: "WARN".to_owned(),
+                service_name: "svc".to_owned(),
+                body: "warn".to_owned(),
+            },
+            crate::destinations::ExtractedLog {
+                timestamp_ns: 0,
+                severity_number: 5,
+                severity_text: "DEBUG".to_owned(),
+                service_name: "svc".to_owned(),
+                body: "dbg".to_owned(),
+            },
+        ];
+        let plain_sys = encode_syslog_rfc5424_frames(&sev_logs, false);
+        assert!(String::from_utf8_lossy(&plain_sys).contains("<130>1"));
+        assert!(!encode_lake_format(&sev_logs, LakeExportFormat::Ndjson, "gzip").is_empty());
+        assert!(!encode_lake_format(&sev_logs, LakeExportFormat::Cef, "zstd").is_empty());
+        assert!(!encode_lake_format(&sev_logs, LakeExportFormat::Leef, "none").is_empty());
+        assert!(
+            register_iceberg_files(
+                &http_cli,
+                "http://127.0.0.1:1",
+                "ns",
+                "t",
+                None,
+                &[IcebergDataFile {
+                    file_path: "s3://b/p.parquet".to_owned(),
+                    record_count: 1,
+                    file_size_bytes: 10,
+                }]
+            )
+            .await
+            .is_err()
+        );
     }
 }

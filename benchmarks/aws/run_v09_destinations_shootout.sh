@@ -361,6 +361,8 @@ enabled = true
 destination = "file:///tmp/hallow-aws-lake"
 zstd_level = 3
 max_rows = 50000
+max_queue_bytes = "256MiB"
+queue_capacity = 8192
 flush_interval = "500ms"
 
 [sources.syslog]
