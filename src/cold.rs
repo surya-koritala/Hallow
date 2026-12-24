@@ -19,6 +19,8 @@ use arrow_array::types::Int32Type;
 use arrow_schema::{DataType, Field, Schema, SchemaRef, TimeUnit};
 use bytes::Bytes;
 use object_store::aws::AmazonS3Builder;
+use object_store::azure::MicrosoftAzureBuilder;
+use object_store::gcp::GoogleCloudStorageBuilder;
 use object_store::local::LocalFileSystem;
 use object_store::path::Path as ObjPath;
 use object_store::{ObjectStore, ObjectStoreExt, PutPayload};
@@ -720,8 +722,49 @@ pub fn build_object_store(
         return Ok((Arc::new(s3), prefix));
     }
 
+    if let Some(rest) = dest.strip_prefix("gs://") {
+        let mut parts = rest.splitn(2, '/');
+        let bucket = parts.next().unwrap_or("");
+        let prefix = parts.next().unwrap_or("").trim_matches('/').to_owned();
+        if bucket.len() < 3 {
+            return Err(ColdTapError::InvalidDestination(format!(
+                "missing valid GCS bucket name in '{dest}'"
+            )));
+        }
+        let mut builder = GoogleCloudStorageBuilder::from_env().with_bucket_name(bucket);
+        if !cfg.endpoint.trim().is_empty() {
+            builder = builder.with_url(cfg.endpoint.trim());
+        }
+        let gcs = builder
+            .build()
+            .map_err(|e| ColdTapError::Store(e.to_string()))?;
+        return Ok((Arc::new(gcs), prefix));
+    }
+
+    if let Some(rest) = dest.strip_prefix("az://") {
+        let mut parts = rest.splitn(2, '/');
+        let container = parts.next().unwrap_or("");
+        let prefix = parts.next().unwrap_or("").trim_matches('/').to_owned();
+        if container.len() < 3 {
+            return Err(ColdTapError::InvalidDestination(format!(
+                "missing valid Azure container name in '{dest}'"
+            )));
+        }
+        let mut builder = MicrosoftAzureBuilder::from_env().with_container_name(container);
+        if !cfg.endpoint.trim().is_empty() {
+            builder = builder.with_endpoint(cfg.endpoint.trim().to_owned());
+        }
+        if cfg.allow_http {
+            builder = builder.with_allow_http(true);
+        }
+        let az = builder
+            .build()
+            .map_err(|e| ColdTapError::Store(e.to_string()))?;
+        return Ok((Arc::new(az), prefix));
+    }
+
     Err(ColdTapError::InvalidDestination(format!(
-        "unsupported scheme in '{dest}' (expected file:// or s3://)"
+        "unsupported scheme in '{dest}' (expected file://, s3://, gs://, or az://)"
     )))
 }
 
@@ -1218,13 +1261,23 @@ mod tests {
         let err = build_object_store(&cfg).unwrap_err();
         assert!(err.to_string().contains("bucket"));
 
-        // S3 builder with explicit region + custom endpoint succeeds without network I/O.
+        // S3, GCS, and Azure multi-cloud builder validation without network I/O.
         cfg.destination = "s3://hallow-test-bucket/custom/prefix".to_owned();
         cfg.region = "us-east-1".to_owned();
         cfg.endpoint = "http://127.0.0.1:9000".to_owned();
         cfg.allow_http = true;
         let (_store, prefix) = build_object_store(&cfg).unwrap();
         assert_eq!(prefix, "custom/prefix");
+
+        cfg.destination = "gs://ab/p".to_owned();
+        assert!(build_object_store(&cfg).is_err());
+        cfg.destination = "gs://hallow-gcs-bucket/logs".to_owned();
+        let _ = build_object_store(&cfg);
+
+        cfg.destination = "az://ab/p".to_owned();
+        assert!(build_object_store(&cfg).is_err());
+        cfg.destination = "az://hallow-az-container/logs".to_owned();
+        let _ = build_object_store(&cfg);
 
         // Error display formatting checks.
         assert!(

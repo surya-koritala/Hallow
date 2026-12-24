@@ -30,7 +30,7 @@ hyper-rustls = { version = "0.27", default-features = false, features = ["http1"
 hyper-util = { version = "0.1", features = ["client-legacy", "http1", "http2", "server-auto", "tokio"] }
 memchr = "2"
 mimalloc = { version = "3", default-features = false, optional = true }
-object_store = { version = "0.14", default-features = false, features = ["fs", "aws"] }
+object_store = { version = "0.14", default-features = false, features = ["fs", "aws", "gcp", "azure"] }
 parquet = { version = "60", default-features = false, features = ["arrow", "zstd", "simdutf8"] }
 regex-automata = { version = "0.4", default-features = false, features = ["std", "syntax", "perf", "meta", "nfa", "dfa", "hybrid", "unicode-perl"] }
 ring = "0.17"

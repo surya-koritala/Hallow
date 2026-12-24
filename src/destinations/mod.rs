@@ -8,6 +8,7 @@
 //! `Kafka/Redpanda`, `Syslog`, `Snowflake/BigQuery/Sentinel/LogScale/SecOps/Slack/PagerDuty`).
 
 pub mod http_sinks;
+pub mod wire_sinks;
 
 use crate::config::ClientTlsConfig;
 use crate::wire::{encode_varint, scan_export_logs_request};

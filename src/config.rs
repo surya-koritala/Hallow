@@ -1482,7 +1482,11 @@ fn is_valid_cold_destination(raw: &str) -> bool {
     if let Some(path) = trimmed.strip_prefix("file://") {
         return path.starts_with('/') && path.len() > 1 && !path.contains("..");
     }
-    if let Some(rest) = trimmed.strip_prefix("s3://") {
+    if let Some(rest) = trimmed
+        .strip_prefix("s3://")
+        .or_else(|| trimmed.strip_prefix("gs://"))
+        .or_else(|| trimmed.strip_prefix("az://"))
+    {
         let bucket = rest.split('/').next().unwrap_or("");
         return bucket.len() >= 3
             && bucket.len() <= 63

@@ -1490,6 +1490,7 @@ dependencies = [
  "futures-util",
  "http",
  "http-body-util",
+ "httparse",
  "hyper",
  "itertools",
  "md-5",

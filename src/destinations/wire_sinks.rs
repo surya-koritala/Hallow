@@ -1,0 +1,973 @@
+//! Pure-safe streaming & binary wire destinations + multi-format lake encoders &
+//! decoupled Iceberg REST catalog registration (`#![forbid(unsafe_code)]`, 0 C deps):
+//!
+//! 1. **Native Pure-Rust Kafka / Redpanda Producer:** Direct TCP/TLS + optional SASL PLAIN +
+//!    `Produce v3` carrying spec-compliant `RecordBatch v2` with RFC 3720 CRC-32C and
+//!    `none` / `gzip` / `zstd` batch compression.
+//! 2. **Syslog Forwarder:** RFC 5424 (`<PRI>1 ...`) over UDP, TCP, or TLS/mTLS with optional
+//!    RFC 6587 octet-counting (`<LEN> <MSG>`).
+//! 3. **Splunk S2S v3 Forwarder:** 128-byte `--splunk-cooked-mode-v3--` header + binary KV
+//!    event frames over TCP/TLS.
+//! 4. **Multi-Format Cold Lake Encoders:** `ndjson`, `csv`, `cef`, and `leef` with optional
+//!    Gzip/Zstd compression.
+//! 5. **Decoupled Apache Iceberg REST Catalog Registration (per ADR-0002):** Lightweight HTTP
+//!    commit payload registering written lake files without embedding `iceberg-rust`.
+
+use crate::destinations::{
+    DestinationConfig, ExtractedLog, compress_outbound, crc32c, extract_otlp_logs, push_json_str,
+};
+use crate::sources::resolve_secret;
+use crate::tls::HallowHttpClient;
+use bytes::Bytes;
+use flate2::Compression;
+use flate2::write::GzEncoder;
+use http::header::{AUTHORIZATION, CONTENT_TYPE, USER_AGENT};
+use http::{Method, Request};
+use http_body_util::{BodyExt, Full};
+use std::fmt::Write as _;
+use std::io::Write as _;
+use std::sync::Arc;
+use std::time::Duration;
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
+use tokio::net::{TcpStream, UdpSocket};
+
+const S2S_SIG_LEN: usize = 128;
+
+/// Delivery result shared by wire-protocol destinations (Kafka, Syslog, Splunk S2S).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum WireDeliverOutcome {
+    Delivered { events: usize, bytes: usize },
+    Failed(String),
+}
+
+// ============================================================================
+// 1. Native Pure-Rust Kafka / Redpanda Producer (RecordBatch v2 + CRC-32C)
+// ============================================================================
+
+trait WireIo: AsyncRead + AsyncWrite + Unpin + Send {}
+impl<T: AsyncRead + AsyncWrite + Unpin + Send> WireIo for T {}
+
+fn write_zigzag_varint(val: i64, out: &mut Vec<u8>) {
+    let mut zz = ((val << 1) ^ (val >> 63)).cast_unsigned();
+    while zz >= 0x80 {
+        out.push(u8::try_from(zz & 0x7F).unwrap_or(0) | 0x80);
+        zz >>= 7;
+    }
+    out.push(u8::try_from(zz).unwrap_or(0));
+}
+
+fn push_kafka_str(buf: &mut Vec<u8>, s: &str) {
+    let len = i16::try_from(s.len()).unwrap_or(i16::MAX);
+    buf.extend_from_slice(&len.to_be_bytes());
+    buf.extend_from_slice(s.as_bytes());
+}
+
+fn push_kafka_bytes(buf: &mut Vec<u8>, b: &[u8]) {
+    let len = i32::try_from(b.len()).unwrap_or(i32::MAX);
+    buf.extend_from_slice(&len.to_be_bytes());
+    buf.extend_from_slice(b);
+}
+
+/// Encode `logs` into a spec-compliant Kafka `RecordBatch v2` frame with exact CRC-32C
+/// checksum and selectable compression (`none`, `gzip`, or `zstd`).
+pub fn encode_kafka_record_batch_v2(logs: &[ExtractedLog], compression: &str) -> Vec<u8> {
+    let base_ts_ms = logs.first().map_or(0i64, |l| {
+        i64::try_from(l.timestamp_ns / 1_000_000).unwrap_or(0)
+    });
+    let mut max_ts_ms = base_ts_ms;
+    let mut recs_raw = Vec::with_capacity(logs.len() * 128);
+
+    for (idx, l) in logs.iter().enumerate() {
+        let ts_ms = i64::try_from(l.timestamp_ns / 1_000_000).unwrap_or(base_ts_ms);
+        if ts_ms > max_ts_ms {
+            max_ts_ms = ts_ms;
+        }
+        let mut rec = Vec::with_capacity(l.service_name.len() + l.body.len() + 24);
+        rec.push(0); // record attributes
+        write_zigzag_varint(ts_ms.saturating_sub(base_ts_ms), &mut rec);
+        write_zigzag_varint(i64::try_from(idx).unwrap_or(0), &mut rec);
+        write_zigzag_varint(i64::try_from(l.service_name.len()).unwrap_or(0), &mut rec);
+        rec.extend_from_slice(l.service_name.as_bytes());
+        write_zigzag_varint(i64::try_from(l.body.len()).unwrap_or(0), &mut rec);
+        rec.extend_from_slice(l.body.as_bytes());
+        write_zigzag_varint(0, &mut rec); // 0 headers
+        write_zigzag_varint(i64::try_from(rec.len()).unwrap_or(0), &mut recs_raw);
+        recs_raw.extend_from_slice(&rec);
+    }
+
+    let (codec_bits, encoded_recs) = if compression.eq_ignore_ascii_case("gzip") {
+        let mut gz = GzEncoder::new(Vec::with_capacity(recs_raw.len() / 2), Compression::fast());
+        if gz.write_all(&recs_raw).is_ok()
+            && let Ok(done) = gz.finish()
+        {
+            (1i16, done)
+        } else {
+            (0i16, recs_raw)
+        }
+    } else if compression.eq_ignore_ascii_case("zstd")
+        && let Ok(done) = zstd::bulk::compress(&recs_raw, 1)
+    {
+        (4i16, done)
+    } else {
+        (0i16, recs_raw)
+    };
+
+    // Everything from `attributes` onward is covered by CRC-32C (Kafka RecordBatch v2 spec).
+    let mut crc_body = Vec::with_capacity(40 + encoded_recs.len());
+    crc_body.extend_from_slice(&codec_bits.to_be_bytes());
+    let last_delta = i32::try_from(logs.len().saturating_sub(1)).unwrap_or(0);
+    crc_body.extend_from_slice(&last_delta.to_be_bytes());
+    crc_body.extend_from_slice(&base_ts_ms.to_be_bytes());
+    crc_body.extend_from_slice(&max_ts_ms.to_be_bytes());
+    crc_body.extend_from_slice(&(-1i64).to_be_bytes()); // producerId
+    crc_body.extend_from_slice(&(-1i16).to_be_bytes()); // producerEpoch
+    crc_body.extend_from_slice(&(-1i32).to_be_bytes()); // baseSequence
+    crc_body.extend_from_slice(&i32::try_from(logs.len()).unwrap_or(0).to_be_bytes());
+    crc_body.extend_from_slice(&encoded_recs);
+
+    let checksum = crc32c(&crc_body);
+    let batch_len = i32::try_from(4 + 1 + 4 + crc_body.len()).unwrap_or(0);
+    let mut out = Vec::with_capacity(12 + 9 + crc_body.len());
+    out.extend_from_slice(&0i64.to_be_bytes()); // baseOffset (assigned by broker)
+    out.extend_from_slice(&batch_len.to_be_bytes());
+    out.extend_from_slice(&0i32.to_be_bytes()); // partitionLeaderEpoch
+    out.push(2); // magic = 2
+    out.extend_from_slice(&checksum.to_be_bytes());
+    out.extend_from_slice(&crc_body);
+    out
+}
+
+fn build_kafka_request_frame(
+    api_key: i16,
+    api_version: i16,
+    corr_id: i32,
+    client_id: &str,
+    body: &[u8],
+) -> Vec<u8> {
+    let mut frame = Vec::with_capacity(14 + client_id.len() + body.len());
+    frame.extend_from_slice(&0i32.to_be_bytes());
+    frame.extend_from_slice(&api_key.to_be_bytes());
+    frame.extend_from_slice(&api_version.to_be_bytes());
+    frame.extend_from_slice(&corr_id.to_be_bytes());
+    push_kafka_str(&mut frame, client_id);
+    frame.extend_from_slice(body);
+    let len = i32::try_from(frame.len() - 4).unwrap_or(0);
+    frame[0..4].copy_from_slice(&len.to_be_bytes());
+    frame
+}
+
+async fn kafka_wire_rpc<S: WireIo + ?Sized>(
+    stream: &mut S,
+    api_key: i16,
+    api_version: i16,
+    corr_id: i32,
+    body: &[u8],
+) -> std::io::Result<Vec<u8>> {
+    let frame = build_kafka_request_frame(api_key, api_version, corr_id, "hallow-prod", body);
+    stream.write_all(&frame).await?;
+    let mut lb = [0u8; 4];
+    stream.read_exact(&mut lb).await?;
+    let len = usize::try_from(i32::from_be_bytes(lb)).map_err(|_| {
+        std::io::Error::new(std::io::ErrorKind::InvalidData, "negative kafka response")
+    })?;
+    if !(4..=16 * 1024 * 1024).contains(&len) {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            "invalid kafka response length",
+        ));
+    }
+    let mut resp = vec![0u8; len];
+    stream.read_exact(&mut resp).await?;
+    Ok(resp[4..].to_vec())
+}
+
+async fn connect_wire_tcp(cfg: &DestinationConfig, addr: &str) -> std::io::Result<Box<dyn WireIo>> {
+    let tcp = TcpStream::connect(addr).await?;
+    let _ = tcp.set_nodelay(true);
+    if cfg.tls_enabled {
+        let tls_cfg = crate::tls::build_client_config(&cfg.tls)
+            .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidInput, e.to_string()))?;
+        let host = addr.split(':').next().unwrap_or("localhost").to_owned();
+        let sni = rustls_pki_types::ServerName::try_from(host)
+            .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidInput, e.to_string()))?;
+        let conn = tokio_rustls::TlsConnector::from(Arc::new(tls_cfg))
+            .connect(sni, tcp)
+            .await?;
+        Ok(Box::new(conn))
+    } else {
+        Ok(Box::new(tcp))
+    }
+}
+
+/// Deliver an OTLP log batch directly to Kafka / Redpanda via `Produce v3` (`RecordBatch v2`).
+pub async fn send_kafka_batch(cfg: &DestinationConfig, otlp_payload: &Bytes) -> WireDeliverOutcome {
+    let logs = extract_otlp_logs(otlp_payload);
+    if logs.is_empty() {
+        return WireDeliverOutcome::Delivered {
+            events: 0,
+            bytes: 0,
+        };
+    }
+    let broker = cfg
+        .brokers
+        .first()
+        .map(String::as_str)
+        .filter(|s| !s.is_empty())
+        .unwrap_or(cfg.endpoint.trim());
+    if broker.is_empty() {
+        return WireDeliverOutcome::Failed("missing kafka broker address".to_owned());
+    }
+    let topic = if cfg.topic.trim().is_empty() {
+        "hallow-events"
+    } else {
+        cfg.topic.trim()
+    };
+    let timeout = Duration::from_millis(cfg.timeout_ms.clamp(200, 60_000));
+    let record_batch = encode_kafka_record_batch_v2(&logs, &cfg.compression);
+
+    let fut = async {
+        let mut stream = connect_wire_tcp(cfg, broker)
+            .await
+            .map_err(|e| format!("kafka connect: {e}"))?;
+
+        // Optional SASL PLAIN handshake + authentication
+        let pass = resolve_secret(&cfg.password_env, &cfg.password)
+            .or_else(|| resolve_secret(&cfg.token_env, &cfg.token));
+        if !cfg.username.trim().is_empty()
+            && let Some(pw) = pass
+        {
+            let mut hs = Vec::new();
+            push_kafka_str(&mut hs, "PLAIN");
+            let hs_r = kafka_wire_rpc(stream.as_mut(), 17, 1, 1, &hs)
+                .await
+                .map_err(|e| format!("kafka sasl handshake: {e}"))?;
+            if hs_r.len() < 2 || i16::from_be_bytes([hs_r[0], hs_r[1]]) != 0 {
+                return Err("kafka SaslHandshake rejected".to_owned());
+            }
+            let mut tok = Vec::with_capacity(cfg.username.len() + pw.len() + 2);
+            tok.push(0);
+            tok.extend_from_slice(cfg.username.trim().as_bytes());
+            tok.push(0);
+            tok.extend_from_slice(pw.as_bytes());
+            let mut auth_b = Vec::new();
+            push_kafka_bytes(&mut auth_b, &tok);
+            let auth_r = kafka_wire_rpc(stream.as_mut(), 36, 0, 2, &auth_b)
+                .await
+                .map_err(|e| format!("kafka sasl auth: {e}"))?;
+            if auth_r.len() < 2 || i16::from_be_bytes([auth_r[0], auth_r[1]]) != 0 {
+                return Err("kafka SaslAuthenticate PLAIN rejected".to_owned());
+            }
+        }
+
+        // Produce v3 request (API key=0, version=3): transactional_id=null, acks=1, timeout_ms=5000
+        let mut body = Vec::with_capacity(64 + topic.len() + record_batch.len());
+        body.extend_from_slice(&(-1i16).to_be_bytes()); // transactional_id = null
+        body.extend_from_slice(&1i16.to_be_bytes()); // acks = 1 (leader)
+        body.extend_from_slice(&5_000i32.to_be_bytes()); // timeout_ms
+        body.extend_from_slice(&1i32.to_be_bytes()); // 1 topic
+        push_kafka_str(&mut body, topic);
+        body.extend_from_slice(&1i32.to_be_bytes()); // 1 partition
+        body.extend_from_slice(&0i32.to_be_bytes()); // partition 0
+        push_kafka_bytes(&mut body, &record_batch);
+
+        let resp = kafka_wire_rpc(stream.as_mut(), 0, 3, 3, &body)
+            .await
+            .map_err(|e| format!("kafka produce rpc: {e}"))?;
+        // Parse Produce v3 response error code: topics_count(4) + topic_str(2+n) + parts(4) + pid(4) + err(2)
+        if resp.len() >= 16 {
+            let tlen = usize::try_from(i16::from_be_bytes([resp[4], resp[5]])).unwrap_or(0);
+            let err_off = 6 + tlen + 4 + 4;
+            if let Some(eb) = resp.get(err_off..err_off + 2) {
+                let code = i16::from_be_bytes([eb[0], eb[1]]);
+                if code != 0 {
+                    return Err(format!("kafka broker error code {code}"));
+                }
+            }
+        }
+        Ok((logs.len(), record_batch.len()))
+    };
+
+    match tokio::time::timeout(timeout, fut).await {
+        Ok(Ok((events, bytes))) => WireDeliverOutcome::Delivered { events, bytes },
+        Ok(Err(e)) => WireDeliverOutcome::Failed(e),
+        Err(_) => WireDeliverOutcome::Failed("kafka produce timeout".to_owned()),
+    }
+}
+
+// ============================================================================
+// 2. Syslog Forwarder (RFC 5424 + optional RFC 6587 octet-counting, UDP/TCP/TLS)
+// ============================================================================
+
+/// Encode logs into RFC 5424 Syslog frames (either newline-delimited or RFC 6587 octet-counted).
+pub fn encode_syslog_rfc5424_frames(logs: &[ExtractedLog], octet_counting: bool) -> Vec<u8> {
+    let mut out = Vec::with_capacity(logs.len() * 160);
+    for l in logs {
+        let sys_sev = match l.severity_number {
+            21..=24 => 2u8, // crit
+            17..=20 => 3u8, // err
+            13..=16 => 4u8, // warn
+            9..=12 => 6u8,  // info
+            _ => 7u8,       // debug
+        };
+        let pri = (16u8 * 8) + sys_sev; // local0 facility
+        let app = if l.service_name.is_empty() {
+            "hallow"
+        } else {
+            l.service_name.as_str()
+        };
+        let clean_body = l.body.replace(['\r', '\n'], " ");
+        let frame = format!("<{pri}>1 - hallow {app} - - - {clean_body}");
+        if octet_counting {
+            let _ = write!(out, "{} {frame}", frame.len());
+        } else {
+            out.extend_from_slice(frame.as_bytes());
+            out.push(b'\n');
+        }
+    }
+    out
+}
+
+/// Deliver an OTLP log batch to a remote Syslog server over UDP, TCP, or TLS.
+pub async fn send_syslog_batch(
+    cfg: &DestinationConfig,
+    otlp_payload: &Bytes,
+) -> WireDeliverOutcome {
+    let logs = extract_otlp_logs(otlp_payload);
+    if logs.is_empty() {
+        return WireDeliverOutcome::Delivered {
+            events: 0,
+            bytes: 0,
+        };
+    }
+    let addr = cfg.endpoint.trim();
+    if addr.is_empty() {
+        return WireDeliverOutcome::Failed("missing syslog endpoint".to_owned());
+    }
+    let timeout = Duration::from_millis(cfg.timeout_ms.clamp(200, 60_000));
+
+    if cfg.syslog_protocol.eq_ignore_ascii_case("udp") {
+        let fut = async {
+            let sock = UdpSocket::bind("0.0.0.0:0")
+                .await
+                .map_err(|e| format!("syslog udp bind: {e}"))?;
+            let mut total_bytes = 0usize;
+            for l in &logs {
+                let datagram = encode_syslog_rfc5424_frames(std::slice::from_ref(l), false);
+                let send_slice = &datagram[..datagram.len().min(65_000)];
+                sock.send_to(send_slice, addr)
+                    .await
+                    .map_err(|e| format!("syslog udp send: {e}"))?;
+                total_bytes += send_slice.len();
+            }
+            Ok::<_, String>((logs.len(), total_bytes))
+        };
+        return match tokio::time::timeout(timeout, fut).await {
+            Ok(Ok((events, bytes))) => WireDeliverOutcome::Delivered { events, bytes },
+            Ok(Err(e)) => WireDeliverOutcome::Failed(e),
+            Err(_) => WireDeliverOutcome::Failed("syslog udp timeout".to_owned()),
+        };
+    }
+
+    let wire = encode_syslog_rfc5424_frames(&logs, cfg.syslog_octet_counting);
+    let fut = async {
+        let mut stream = connect_wire_tcp(cfg, addr)
+            .await
+            .map_err(|e| format!("syslog tcp connect: {e}"))?;
+        stream
+            .write_all(&wire)
+            .await
+            .map_err(|e| format!("syslog tcp write: {e}"))?;
+        let _ = stream.shutdown().await;
+        Ok::<_, String>((logs.len(), wire.len()))
+    };
+    match tokio::time::timeout(timeout, fut).await {
+        Ok(Ok((events, bytes))) => WireDeliverOutcome::Delivered { events, bytes },
+        Ok(Err(e)) => WireDeliverOutcome::Failed(e),
+        Err(_) => WireDeliverOutcome::Failed("syslog tcp timeout".to_owned()),
+    }
+}
+
+// ============================================================================
+// 3. Splunk S2S v3 Forwarder (TCP/TLS Cooked Binary Protocol)
+// ============================================================================
+
+/// Encode logs into a Splunk S2S v3 cooked stream (128-byte signature + binary KV frames).
+pub fn encode_splunk_s2s_stream(logs: &[ExtractedLog], index: &str) -> Vec<u8> {
+    let mut out = Vec::with_capacity(S2S_SIG_LEN + logs.len() * 192);
+    let mut sig = [0u8; S2S_SIG_LEN];
+    let hdr = b"--splunk-cooked-mode-v3--";
+    sig[..hdr.len()].copy_from_slice(hdr);
+    out.extend_from_slice(&sig);
+
+    let idx = if index.trim().is_empty() {
+        "main"
+    } else {
+        index.trim()
+    };
+    for l in logs {
+        let mut frame = Vec::with_capacity(160 + l.body.len());
+        frame.extend_from_slice(&5u32.to_be_bytes()); // 5 KV pairs
+        #[allow(clippy::cast_precision_loss)]
+        let time_s = format!("{:.3}", (l.timestamp_ns as f64) / 1_000_000_000.0);
+        let src = format!("source::{}", l.service_name);
+        for (k, v) in [
+            ("MetaData:Host", "host::hallow"),
+            ("MetaData:Source", src.as_str()),
+            ("_MetaData:Index", idx),
+            ("_time", time_s.as_str()),
+            ("_raw", l.body.as_str()),
+        ] {
+            push_s2s_cstr(&mut frame, k);
+            push_s2s_cstr(&mut frame, v);
+        }
+        out.extend_from_slice(&u32::try_from(frame.len()).unwrap_or(0).to_be_bytes());
+        out.extend_from_slice(&frame);
+    }
+    out
+}
+
+fn push_s2s_cstr(out: &mut Vec<u8>, s: &str) {
+    let len = u32::try_from(s.len().saturating_add(1)).unwrap_or(1);
+    out.extend_from_slice(&len.to_be_bytes());
+    out.extend_from_slice(s.as_bytes());
+    out.push(0);
+}
+
+/// Deliver an OTLP log batch to a Splunk indexer via S2S v3 binary TCP/TLS.
+pub async fn send_splunk_s2s_batch(
+    cfg: &DestinationConfig,
+    otlp_payload: &Bytes,
+) -> WireDeliverOutcome {
+    let logs = extract_otlp_logs(otlp_payload);
+    if logs.is_empty() {
+        return WireDeliverOutcome::Delivered {
+            events: 0,
+            bytes: 0,
+        };
+    }
+    let addr = cfg.endpoint.trim();
+    if addr.is_empty() {
+        return WireDeliverOutcome::Failed("missing splunk_s2s endpoint".to_owned());
+    }
+    let stream_bytes = encode_splunk_s2s_stream(&logs, &cfg.index);
+    let timeout = Duration::from_millis(cfg.timeout_ms.clamp(200, 60_000));
+    let fut = async {
+        let mut stream = connect_wire_tcp(cfg, addr)
+            .await
+            .map_err(|e| format!("s2s connect: {e}"))?;
+        stream
+            .write_all(&stream_bytes)
+            .await
+            .map_err(|e| format!("s2s write: {e}"))?;
+        let _ = stream.shutdown().await;
+        Ok::<_, String>((logs.len(), stream_bytes.len()))
+    };
+    match tokio::time::timeout(timeout, fut).await {
+        Ok(Ok((events, bytes))) => WireDeliverOutcome::Delivered { events, bytes },
+        Ok(Err(e)) => WireDeliverOutcome::Failed(e),
+        Err(_) => WireDeliverOutcome::Failed("splunk_s2s timeout".to_owned()),
+    }
+}
+
+// ============================================================================
+// 4. Multi-Format Cold Lake Encoders (NDJSON, CSV, CEF, LEEF)
+// ============================================================================
+
+/// Supported non-Parquet cold-lake text/security archival formats.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LakeExportFormat {
+    Ndjson,
+    Csv,
+    Cef,
+    Leef,
+}
+
+impl LakeExportFormat {
+    /// File extension suffix (without compression suffix).
+    pub const fn extension(self) -> &'static str {
+        match self {
+            Self::Ndjson => "ndjson",
+            Self::Csv => "csv",
+            Self::Cef => "cef",
+            Self::Leef => "leef",
+        }
+    }
+}
+
+/// Encode extracted logs into `ndjson`, `csv`, `cef`, or `leef` bytes with optional compression.
+pub fn encode_lake_format(
+    logs: &[ExtractedLog],
+    format: LakeExportFormat,
+    compression: &str,
+) -> Bytes {
+    let mut out = String::with_capacity(logs.len() * 140 + 64);
+    match format {
+        LakeExportFormat::Ndjson => {
+            for l in logs {
+                let _ = write!(
+                    out,
+                    "{{\"timestamp_ns\":{},\"severity_num\":{},\"severity\":",
+                    l.timestamp_ns, l.severity_number
+                );
+                push_json_str(&mut out, &l.severity_text);
+                out.push_str(",\"service\":");
+                push_json_str(&mut out, &l.service_name);
+                out.push_str(",\"body\":");
+                push_json_str(&mut out, &l.body);
+                out.push_str("}\n");
+            }
+        }
+        LakeExportFormat::Csv => {
+            out.push_str("timestamp_ns,severity,service,body\n");
+            for l in logs {
+                let _ = write!(out, "{},", l.timestamp_ns);
+                push_csv_field(&mut out, &l.severity_text);
+                out.push(',');
+                push_csv_field(&mut out, &l.service_name);
+                out.push(',');
+                push_csv_field(&mut out, &l.body);
+                out.push('\n');
+            }
+        }
+        LakeExportFormat::Cef => {
+            for l in logs {
+                let sev = (l.severity_number / 3).clamp(1, 10);
+                let msg = l.body.replace(['\r', '\n'], " ");
+                let _ = writeln!(
+                    out,
+                    "CEF:0|Hallow|TelemetryRouter|0.9|log|{}|{sev}|rt={} msg={}",
+                    l.service_name.replace('|', "\\|"),
+                    l.timestamp_ns / 1_000_000,
+                    msg
+                );
+            }
+        }
+        LakeExportFormat::Leef => {
+            for l in logs {
+                let msg = l.body.replace(['\r', '\n', '\t'], " ");
+                let _ = writeln!(
+                    out,
+                    "LEEF:2.0|Hallow|TelemetryRouter|0.9|{}|\tsev={}\tdevTime={}\tmsg={msg}",
+                    l.service_name.replace('|', "_"),
+                    l.severity_text,
+                    l.timestamp_ns / 1_000_000
+                );
+            }
+        }
+    }
+    compress_outbound(compression, Bytes::from(out)).0
+}
+
+fn push_csv_field(out: &mut String, val: &str) {
+    if val.contains([',', '"', '\n', '\r']) {
+        out.push('"');
+        for ch in val.chars() {
+            if ch == '"' {
+                out.push_str("\"\"");
+            } else {
+                out.push(ch);
+            }
+        }
+        out.push('"');
+    } else {
+        out.push_str(val);
+    }
+}
+
+// ============================================================================
+// 5. Decoupled Apache Iceberg REST Catalog Registration (0 extra crates, ADR-0002)
+// ============================================================================
+
+/// Metadata descriptor for one written Parquet file registered with an Iceberg REST catalog.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct IcebergDataFile {
+    pub file_path: String,
+    pub record_count: u64,
+    pub file_size_bytes: u64,
+}
+
+/// Register one or more written Parquet files with an Apache Iceberg REST catalog
+/// (`POST {catalog_url}/v1/namespaces/{namespace}/tables/{table}`) without embedding
+/// the 322-crate `iceberg-rust` dependency tree.
+///
+/// # Errors
+/// Returns an error string if the catalog returns a non-2xx status or transport fails.
+pub async fn register_iceberg_files(
+    client: &HallowHttpClient,
+    catalog_url: &str,
+    namespace: &str,
+    table: &str,
+    bearer_token: Option<&str>,
+    files: &[IcebergDataFile],
+) -> Result<(), String> {
+    if files.is_empty() {
+        return Ok(());
+    }
+    let base = catalog_url.trim().trim_end_matches('/');
+    let url = format!("{base}/v1/namespaces/{namespace}/tables/{table}");
+    let mut payload = String::with_capacity(files.len() * 140 + 128);
+    payload.push_str("{\"requirements\":[],\"updates\":[{\"action\":\"add-snapshot\",\"snapshot\":{\"operation\":\"append\",\"summary\":{\"added-data-files\":\"");
+    let _ = write!(payload, "{}\"}},\"data-files\":[", files.len());
+    for (i, f) in files.iter().enumerate() {
+        if i > 0 {
+            payload.push(',');
+        }
+        payload.push_str("{\"file-format\":\"PARQUET\",\"file-path\":");
+        push_json_str(&mut payload, &f.file_path);
+        let _ = write!(
+            payload,
+            ",\"record-count\":{},\"file-size-in-bytes\":{}}}",
+            f.record_count, f.file_size_bytes
+        );
+    }
+    payload.push_str("]}}]}");
+
+    let mut rb = Request::builder()
+        .method(Method::POST)
+        .uri(&url)
+        .header(CONTENT_TYPE, "application/json")
+        .header(USER_AGENT, "hallow-iceberg-rest/0.9");
+    if let Some(tok) = bearer_token
+        && !tok.is_empty()
+    {
+        rb = rb.header(AUTHORIZATION, format!("Bearer {tok}"));
+    }
+    let req = rb
+        .body(Full::new(Bytes::from(payload)))
+        .map_err(|e| e.to_string())?;
+    let resp = client.request(req).await.map_err(|e| e.to_string())?;
+    let status = resp.status();
+    let _ = resp.into_body().collect().await;
+    if status.is_success() {
+        Ok(())
+    } else {
+        Err(format!("iceberg REST catalog returned HTTP {status}"))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::sources::streaming::decode_kafka_record_batches;
+    use crate::sources::{
+        OtlpLogBatchEncoder, SourceMetrics, SourceSink, SplunkS2sSourceConfig, SyslogSourceConfig,
+        spawn_splunk_s2s_source, spawn_syslog_source,
+    };
+    use http::{Response, StatusCode};
+    use hyper::body::Incoming;
+    use hyper::service::service_fn;
+    use hyper_util::rt::{TokioExecutor, TokioIo};
+    use hyper_util::server::conn::auto::Builder as AutoServerBuilder;
+    use std::convert::Infallible;
+    use std::sync::Mutex;
+    use std::sync::atomic::Ordering;
+    use tokio::net::TcpListener;
+    use tokio::sync::watch;
+
+    #[derive(Default)]
+    struct CaptureSink {
+        logs: Mutex<Vec<Bytes>>,
+    }
+
+    impl SourceSink for CaptureSink {
+        fn send_logs(&self, b: Bytes) -> bool {
+            self.logs.lock().unwrap().push(b);
+            true
+        }
+        fn send_metrics(&self, _b: Bytes) -> bool {
+            true
+        }
+    }
+
+    #[tokio::test]
+    #[allow(clippy::too_many_lines)]
+    async fn live_roundtrip_kafka_producer_syslog_s2s_lake_formats_and_iceberg_rest() {
+        let mut lenc = OtlpLogBatchEncoder::new("t");
+        lenc.push_record(
+            b"payments",
+            1_700_000_000_000_000_000,
+            17,
+            b"ERROR",
+            b"charge \"declined\", retry",
+            &[],
+        );
+        lenc.push_record(
+            b"auth",
+            1_700_000_001_000_000_000,
+            9,
+            b"INFO",
+            b"login ok",
+            &[],
+        );
+        let (otlp_wire, _) = lenc.finish().unwrap();
+
+        // 1. Live Kafka Produce v3 + SASL PLAIN + RecordBatch v2 CRC-32C + gzip/zstd verified via our own decoder!
+        let k_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let k_addr = k_listener.local_addr().unwrap();
+        let received_batches = Arc::new(Mutex::new(Vec::<Vec<u8>>::new()));
+        let rec_c = Arc::clone(&received_batches);
+        let broker = tokio::spawn(async move {
+            for _ in 0..3 {
+                let Ok((mut s, _)) = k_listener.accept().await else {
+                    break;
+                };
+                let rc = Arc::clone(&rec_c);
+                tokio::spawn(async move {
+                    loop {
+                        let mut lb = [0u8; 4];
+                        if s.read_exact(&mut lb).await.is_err() {
+                            break;
+                        }
+                        let n = usize::try_from(i32::from_be_bytes(lb)).unwrap_or(0);
+                        let mut req = vec![0u8; n];
+                        if s.read_exact(&mut req).await.is_err() {
+                            break;
+                        }
+                        let api_key = i16::from_be_bytes([req[0], req[1]]);
+                        let corr = i32::from_be_bytes([req[4], req[5], req[6], req[7]]);
+                        let mut resp = Vec::new();
+                        resp.extend_from_slice(&corr.to_be_bytes());
+                        match api_key {
+                            17 => {
+                                resp.extend_from_slice(&0i16.to_be_bytes());
+                                resp.extend_from_slice(&1i32.to_be_bytes());
+                                push_kafka_str(&mut resp, "PLAIN");
+                            }
+                            36 => {
+                                resp.extend_from_slice(&0i16.to_be_bytes());
+                                resp.extend_from_slice(&(-1i16).to_be_bytes());
+                                resp.extend_from_slice(&0i32.to_be_bytes());
+                            }
+                            0 => {
+                                // Extract topic & record_batch bytes from Produce v3 body!
+                                let cid_len =
+                                    usize::try_from(i16::from_be_bytes([req[8], req[9]])).unwrap();
+                                let mut p = 10 + cid_len;
+                                p += 2 + 2 + 4 + 4; // tx_id + acks + timeout + topics_count
+                                let tlen =
+                                    usize::try_from(i16::from_be_bytes([req[p], req[p + 1]]))
+                                        .unwrap();
+                                let topic_s = std::str::from_utf8(&req[p + 2..p + 2 + tlen])
+                                    .unwrap()
+                                    .to_owned();
+                                p += 2 + tlen + 4 + 4; // parts_n + pid
+                                let blen = usize::try_from(i32::from_be_bytes([
+                                    req[p],
+                                    req[p + 1],
+                                    req[p + 2],
+                                    req[p + 3],
+                                ]))
+                                .unwrap();
+                                let batch_bytes = req[p + 4..p + 4 + blen].to_vec();
+                                rc.lock().unwrap().push(batch_bytes);
+
+                                // Reply Produce v3 OK (error=0)
+                                resp.extend_from_slice(&1i32.to_be_bytes());
+                                push_kafka_str(&mut resp, &topic_s);
+                                resp.extend_from_slice(&1i32.to_be_bytes());
+                                resp.extend_from_slice(&0i32.to_be_bytes());
+                                resp.extend_from_slice(&0i16.to_be_bytes());
+                                resp.extend_from_slice(&0i64.to_be_bytes());
+                                resp.extend_from_slice(&(-1i64).to_be_bytes());
+                                resp.extend_from_slice(&0i32.to_be_bytes());
+                            }
+                            _ => break,
+                        }
+                        let mut framed = Vec::with_capacity(4 + resp.len());
+                        framed.extend_from_slice(&i32::try_from(resp.len()).unwrap().to_be_bytes());
+                        framed.extend_from_slice(&resp);
+                        if s.write_all(&framed).await.is_err() {
+                            break;
+                        }
+                    }
+                });
+            }
+        });
+
+        for comp in ["none", "gzip", "zstd"] {
+            let kcfg = DestinationConfig {
+                name: "kafka".to_owned(),
+                brokers: vec![k_addr.to_string()],
+                topic: "sec-out".to_owned(),
+                username: "u".to_owned(),
+                password: "p".to_owned(),
+                compression: comp.to_owned(),
+                ..Default::default()
+            };
+            let out = send_kafka_batch(&kcfg, &otlp_wire).await;
+            assert!(matches!(
+                out,
+                WireDeliverOutcome::Delivered { events: 2, .. }
+            ));
+        }
+        broker.abort();
+
+        // Decode every received Kafka RecordBatch v2 using our OWN consumer decoder + verify CRC-32C!
+        {
+            let batches = received_batches.lock().unwrap();
+            assert_eq!(batches.len(), 3);
+            for b in batches.iter() {
+                let stored_crc = u32::from_be_bytes([b[17], b[18], b[19], b[20]]);
+                assert_eq!(stored_crc, crc32c(&b[21..]), "CRC-32C mismatch");
+                let mut dec_enc = OtlpLogBatchEncoder::new("v");
+                let (cnt, _) = decode_kafka_record_batches(b, "sec-out", 0, "d", &mut dec_enc);
+                assert_eq!(cnt, 2);
+            }
+        }
+
+        // 2. Live round-trip Syslog UDP + TCP (newline & RFC 6587 octet-counting) into live Syslog source!
+        let cap = Arc::new(CaptureSink::default());
+        let src_metrics = Arc::new(SourceMetrics::default());
+        let (tx, rx) = watch::channel(false);
+        let sys_srv = spawn_syslog_source(
+            &SyslogSourceConfig {
+                enabled: true,
+                udp_addr: "127.0.0.1:0".to_owned(),
+                tcp_addr: "127.0.0.1:0".to_owned(),
+                flush_interval_ms: 20,
+                ..Default::default()
+            },
+            Arc::clone(&cap) as Arc<dyn SourceSink>,
+            Arc::clone(&src_metrics),
+            rx.clone(),
+        )
+        .unwrap();
+        let splunk_srv = spawn_splunk_s2s_source(
+            &SplunkS2sSourceConfig {
+                enabled: true,
+                addr: "127.0.0.1:0".to_owned(),
+                ..Default::default()
+            },
+            Arc::clone(&cap) as Arc<dyn SourceSink>,
+            Arc::clone(&src_metrics),
+            rx,
+        )
+        .unwrap();
+
+        let sys_udp_cfg = DestinationConfig {
+            endpoint: sys_srv.udp_addr.unwrap().to_string(),
+            syslog_protocol: "udp".to_owned(),
+            ..Default::default()
+        };
+        assert!(matches!(
+            send_syslog_batch(&sys_udp_cfg, &otlp_wire).await,
+            WireDeliverOutcome::Delivered { events: 2, .. }
+        ));
+        let sys_tcp_cfg = DestinationConfig {
+            endpoint: sys_srv.tcp_addr.unwrap().to_string(),
+            syslog_protocol: "tcp".to_owned(),
+            syslog_octet_counting: true,
+            ..Default::default()
+        };
+        assert!(matches!(
+            send_syslog_batch(&sys_tcp_cfg, &otlp_wire).await,
+            WireDeliverOutcome::Delivered { events: 2, .. }
+        ));
+
+        // 3. Live round-trip Splunk S2S v3 into live Splunk S2S source!
+        let s2s_cfg = DestinationConfig {
+            endpoint: splunk_srv.addr.unwrap().to_string(),
+            index: "sec-prod".to_owned(),
+            ..Default::default()
+        };
+        assert!(matches!(
+            send_splunk_s2s_batch(&s2s_cfg, &otlp_wire).await,
+            WireDeliverOutcome::Delivered { events: 2, .. }
+        ));
+
+        tokio::time::sleep(Duration::from_millis(80)).await;
+        let _ = tx.send(true);
+        sys_srv.join().await;
+        splunk_srv.join().await;
+
+        assert_eq!(src_metrics.syslog_events.load(Ordering::Relaxed), 4);
+        assert_eq!(src_metrics.splunk_s2s_events.load(Ordering::Relaxed), 2);
+
+        // 4. Multi-format Cold Lake encoders (NDJSON, CSV, CEF, LEEF)
+        let logs = extract_otlp_logs(&otlp_wire);
+        for (fmt, ext, needle) in [
+            (
+                LakeExportFormat::Ndjson,
+                "ndjson",
+                "\"service\":\"payments\"",
+            ),
+            (
+                LakeExportFormat::Csv,
+                "csv",
+                "\"charge \"\"declined\"\", retry\"",
+            ),
+            (
+                LakeExportFormat::Cef,
+                "cef",
+                "CEF:0|Hallow|TelemetryRouter|0.9|log|payments|",
+            ),
+            (
+                LakeExportFormat::Leef,
+                "leef",
+                "LEEF:2.0|Hallow|TelemetryRouter|0.9|payments|",
+            ),
+        ] {
+            assert_eq!(fmt.extension(), ext);
+            let encoded = encode_lake_format(&logs, fmt, "none");
+            let text = String::from_utf8(encoded.to_vec()).unwrap();
+            assert!(text.contains(needle), "{fmt:?}: {text}");
+        }
+
+        // 5. Live Apache Iceberg REST Catalog registration test
+        let ice_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let ice_addr = ice_listener.local_addr().unwrap();
+        let ice_body = Arc::new(Mutex::new(String::new()));
+        let ib_c = Arc::clone(&ice_body);
+        let ice_srv = tokio::spawn(async move {
+            if let Ok((stream, _)) = ice_listener.accept().await {
+                let svc = service_fn(move |req: Request<Incoming>| {
+                    let ib = Arc::clone(&ib_c);
+                    async move {
+                        let b = req
+                            .into_body()
+                            .collect()
+                            .await
+                            .map(http_body_util::Collected::to_bytes)
+                            .unwrap_or_default();
+                        *ib.lock().unwrap() = String::from_utf8_lossy(&b).into_owned();
+                        let mut r = Response::new(Full::new(Bytes::from_static(b"{}")));
+                        *r.status_mut() = StatusCode::OK;
+                        Ok::<_, Infallible>(r)
+                    }
+                });
+                let _ = AutoServerBuilder::new(TokioExecutor::new())
+                    .serve_connection(TokioIo::new(stream), svc)
+                    .await;
+            }
+        });
+        let http_cli =
+            crate::tls::build_http_client(&crate::config::ClientTlsConfig::default(), false)
+                .unwrap();
+        register_iceberg_files(
+            &http_cli,
+            &format!("http://{ice_addr}"),
+            "telemetry",
+            "logs",
+            Some("ice-tok"),
+            &[IcebergDataFile {
+                file_path: "s3://lake/logs/2026/part-0.parquet".to_owned(),
+                record_count: 5000,
+                file_size_bytes: 123_456,
+            }],
+        )
+        .await
+        .unwrap();
+        assert!(
+            ice_body
+                .lock()
+                .unwrap()
+                .contains("s3://lake/logs/2026/part-0.parquet")
+        );
+        assert!(
+            register_iceberg_files(&http_cli, "http://127.0.0.1:1", "ns", "t", None, &[])
+                .await
+                .is_ok()
+        );
+        ice_srv.abort();
+    }
+}
