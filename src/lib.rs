@@ -3,6 +3,7 @@
 #![forbid(unsafe_code)]
 
 pub mod arena;
+pub mod async_enrich;
 pub mod avro;
 pub mod bench;
 pub mod cardinality;
@@ -41,9 +42,9 @@ use std::process::ExitCode;
 /// Crate semantic version from `Cargo.toml`.
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");
 
-/// Returns the formatted single-line version banner.
+/// Returns the formatted single-line version banner including active TLS crypto provider.
 pub fn version_banner() -> String {
-    format!("hallow {VERSION}")
+    format!("hallow {VERSION} (crypto={})", tls::crypto_provider_name())
 }
 
 #[derive(Debug, Parser)]

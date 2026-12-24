@@ -62,6 +62,7 @@ export interface StepModel {
   namespace_field?: string;
   prefix?: string;
   include_labels?: string[];
+  conn?: string;
   target?: string;
   max_items?: number;
   name?: string;
@@ -157,6 +158,8 @@ const CORE_STEP_TYPES: ReadonlyArray<{
   { value: 'normalize_schema', label: 'normalize_schema — OCSF / ECS / CIM', group: 'Comply' },
   { value: 'enrich_k8s', label: 'enrich_k8s — Kubernetes Pod Metadata', group: 'Enrich' },
   { value: 'enrich_cloud_meta', label: 'enrich_cloud_meta — Cloud Instance Meta', group: 'Enrich' },
+  { value: 'enrich_redis', label: 'enrich_redis — Redis External Cache', group: 'Enrich' },
+  { value: 'enrich_http', label: 'enrich_http — HTTP JSON External Cache', group: 'Enrich' },
   { value: 'serialize_json', label: 'serialize_json — Serialize JSON', group: 'Encode' },
   { value: 'serialize_kv', label: 'serialize_kv — Serialize logfmt', group: 'Encode' },
 ];
@@ -268,6 +271,10 @@ function makeDefaultStep(type: string, id = allocId()): StepModel {
       };
     case 'enrich_cloud_meta':
       return { id, type, prefix: 'cloud.' };
+    case 'enrich_redis':
+      return { id, type, conn: 'session_cache', key_field: 'user_id', prefix: 'user.' };
+    case 'enrich_http':
+      return { id, type, conn: 'asset_api', key_field: 'host', prefix: 'asset.' };
     default:
       return { id, type };
   }
@@ -854,6 +861,23 @@ function parseStepObject(obj: { [key: string]: TomlValue }): StepModel {
         ...(Object.keys(rest).length > 0 ? { extra: rest } : {}),
       };
     }
+    case 'enrich_redis':
+    case 'enrich_http': {
+      const conn = asString(rest.conn);
+      const key_field = asString(rest.key_field);
+      const prefix = asString(rest.prefix);
+      delete rest.conn;
+      delete rest.key_field;
+      delete rest.prefix;
+      return {
+        id,
+        type,
+        conn,
+        key_field,
+        prefix,
+        ...(Object.keys(rest).length > 0 ? { extra: rest } : {}),
+      };
+    }
     default:
       return {
         id,
@@ -1205,6 +1229,12 @@ function formatStepToml(step: StepModel): string {
       if (step.prefix && step.prefix !== 'cloud.') {
         parts.push(`prefix = ${formatTomlString(step.prefix)}`);
       }
+      break;
+    case 'enrich_redis':
+    case 'enrich_http':
+      parts.push(`conn = ${formatTomlString(step.conn ?? '')}`);
+      parts.push(`key_field = ${formatTomlString(step.key_field ?? '')}`);
+      pushStrIfNonEmpty('prefix', step.prefix);
       break;
     default:
       break;
@@ -2665,6 +2695,80 @@ export default function VisualBuilder(props: VisualBuilderProps) {
                                   spellcheck={false}
                                   value={step.prefix ?? 'cloud.'}
                                   placeholder="cloud."
+                                  onInput={(e) =>
+                                    updateStep(pl().id, step.id, {
+                                      prefix: e.currentTarget.value,
+                                    })
+                                  }
+                                  onKeyDown={handleShortcut}
+                                />
+                              </div>
+                            </Show>
+
+                            <Show
+                              when={step.type === 'enrich_redis' || step.type === 'enrich_http'}
+                            >
+                              <div class="vb-grid-2">
+                                <div class="field">
+                                  <label for={`vb-ae-conn-${step.id}`}>
+                                    {step.type === 'enrich_redis'
+                                      ? 'Redis Connector Name'
+                                      : 'HTTP Connector Name'}
+                                  </label>
+                                  <input
+                                    id={`vb-ae-conn-${step.id}`}
+                                    class="input mono"
+                                    type="text"
+                                    autocorrect="off"
+                                    autocapitalize="none"
+                                    spellcheck={false}
+                                    value={step.conn ?? ''}
+                                    placeholder={
+                                      step.type === 'enrich_redis' ? 'session_cache' : 'asset_api'
+                                    }
+                                    onInput={(e) =>
+                                      updateStep(pl().id, step.id, {
+                                        conn: e.currentTarget.value,
+                                      })
+                                    }
+                                    onKeyDown={handleShortcut}
+                                  />
+                                </div>
+                                <div class="field">
+                                  <label for={`vb-ae-key-${step.id}`}>Lookup Key Field</label>
+                                  <input
+                                    id={`vb-ae-key-${step.id}`}
+                                    class="input mono"
+                                    type="text"
+                                    autocorrect="off"
+                                    autocapitalize="none"
+                                    spellcheck={false}
+                                    value={step.key_field ?? ''}
+                                    placeholder={
+                                      step.type === 'enrich_redis' ? 'user_id' : 'host'
+                                    }
+                                    onInput={(e) =>
+                                      updateStep(pl().id, step.id, {
+                                        key_field: e.currentTarget.value,
+                                      })
+                                    }
+                                    onKeyDown={handleShortcut}
+                                  />
+                                </div>
+                              </div>
+                              <div class="field">
+                                <label for={`vb-ae-pfx-${step.id}`}>
+                                  Target Field Prefix (optional)
+                                </label>
+                                <input
+                                  id={`vb-ae-pfx-${step.id}`}
+                                  class="input mono"
+                                  type="text"
+                                  autocorrect="off"
+                                  autocapitalize="none"
+                                  spellcheck={false}
+                                  value={step.prefix ?? ''}
+                                  placeholder={step.type === 'enrich_redis' ? 'user.' : 'asset.'}
                                   onInput={(e) =>
                                     updateStep(pl().id, step.id, {
                                       prefix: e.currentTarget.value,

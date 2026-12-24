@@ -20,6 +20,8 @@ export interface ConnectorInfo {
   isColdLake?: boolean;
   hasWireFormat?: boolean;
   liveApplySource?: boolean;
+  collectorPreset?: string;
+  defaultOAuthTokenUrl?: string;
 }
 
 export const CONNECTOR_CATALOG: ConnectorInfo[] = [
@@ -547,6 +549,128 @@ export const CONNECTOR_CATALOG: ConnectorInfo[] = [
     defaultAuthMode: 'bearer',
     defaultTokenEnv: 'WEF_BEARER_TOKEN',
   },
+  {
+    id: 'src_col_okta',
+    name: 'Okta System Log',
+    shortName: 'Okta Collector',
+    category: 'source',
+    protocol: 'SaaS · SSWS + Link Cursor',
+    summary: 'Turnkey scheduled collector for Okta System Log API with 429 Retry-After & checkpointing.',
+    defaultEndpoint: 'https://your-org.okta.com/api/v1/logs',
+    defaultCompression: 'none',
+    defaultAuthMode: 'ssws',
+    defaultTokenEnv: 'OKTA_API_TOKEN',
+    collectorPreset: 'okta_system_log',
+  },
+  {
+    id: 'src_col_crowdstrike',
+    name: 'CrowdStrike Falcon',
+    shortName: 'Falcon Collector',
+    category: 'source',
+    protocol: 'SaaS · OAuth2 + Cursor',
+    summary: 'Scheduled CrowdStrike Falcon detection & audit collector with automatic OAuth2 token refresh.',
+    defaultEndpoint: 'https://api.crowdstrike.com/detects/queries/detects/v1',
+    defaultCompression: 'none',
+    defaultAuthMode: 'oauth2_client_credentials',
+    defaultTokenEnv: 'FALCON_CLIENT_SECRET',
+    collectorPreset: 'crowdstrike_falcon',
+    defaultOAuthTokenUrl: 'https://api.crowdstrike.com/oauth2/token',
+  },
+  {
+    id: 'src_col_m365',
+    name: 'Microsoft 365 / Entra ID',
+    shortName: 'M365 Entra',
+    category: 'source',
+    protocol: 'SaaS · Graph OAuth2 + nextLink',
+    summary: 'Scheduled Microsoft Graph Entra sign-in & audit log collector with @odata.nextLink paging.',
+    defaultEndpoint: 'https://graph.microsoft.com/v1.0/auditLogs/signIns',
+    defaultCompression: 'none',
+    defaultAuthMode: 'oauth2_client_credentials',
+    defaultTokenEnv: 'ENTRA_CLIENT_SECRET',
+    collectorPreset: 'm365_entra',
+    defaultOAuthTokenUrl: 'https://login.microsoftonline.com/tenant-id/oauth2/v2.0/token',
+  },
+  {
+    id: 'src_col_github',
+    name: 'GitHub Audit Log',
+    shortName: 'GitHub Audit',
+    category: 'source',
+    protocol: 'SaaS · Bearer + Link Cursor',
+    summary: 'Scheduled GitHub Enterprise & Organization audit log collector with API version headers.',
+    defaultEndpoint: 'https://api.github.com/orgs/my-org/audit-log',
+    defaultCompression: 'none',
+    defaultAuthMode: 'bearer',
+    defaultTokenEnv: 'GITHUB_AUDIT_TOKEN',
+    collectorPreset: 'github_audit',
+  },
+  {
+    id: 'src_col_wiz',
+    name: 'Wiz Security',
+    shortName: 'Wiz Collector',
+    category: 'source',
+    protocol: 'SaaS · OAuth2 + endCursor',
+    summary: 'Turnkey Wiz cloud security findings & audit collector with pageInfo.endCursor pagination.',
+    defaultEndpoint: 'https://api.us1.app.wiz.io/v1/audit-logs',
+    defaultCompression: 'none',
+    defaultAuthMode: 'oauth2_client_credentials',
+    defaultTokenEnv: 'WIZ_CLIENT_SECRET',
+    collectorPreset: 'wiz',
+    defaultOAuthTokenUrl: 'https://auth.app.wiz.io/oauth/token',
+  },
+  {
+    id: 'src_col_palo_alto',
+    name: 'Palo Alto Cortex',
+    shortName: 'Cortex XDR',
+    category: 'source',
+    protocol: 'SaaS · API Key + Cursor',
+    summary: 'Scheduled Palo Alto Cortex XDR & firewall alert collector with crash-safe cursors.',
+    defaultEndpoint: 'https://api.xdr.paloaltonetworks.com/public_api/v1/alerts/get_alerts',
+    defaultCompression: 'none',
+    defaultAuthMode: 'api_key',
+    defaultTokenEnv: 'CORTEX_API_KEY',
+    collectorPreset: 'palo_alto',
+  },
+  {
+    id: 'src_col_salesforce',
+    name: 'Salesforce Event Log',
+    shortName: 'Salesforce',
+    category: 'source',
+    protocol: 'SaaS · OAuth2 + nextRecordsUrl',
+    summary: 'Scheduled Salesforce EventLogFile & Shield audit collector with relative cursor paging.',
+    defaultEndpoint: 'https://org.my.salesforce.com/services/data/v60.0/query?q=SELECT+Id+FROM+EventLogFile',
+    defaultCompression: 'none',
+    defaultAuthMode: 'oauth2_client_credentials',
+    defaultTokenEnv: 'SALESFORCE_CLIENT_SECRET',
+    collectorPreset: 'salesforce',
+    defaultOAuthTokenUrl: 'https://login.salesforce.com/services/oauth2/token',
+  },
+  {
+    id: 'src_col_workday',
+    name: 'Workday Audit',
+    shortName: 'Workday',
+    category: 'source',
+    protocol: 'SaaS · OAuth2 + Cursor',
+    summary: 'Scheduled Workday user activity & HR security audit collector with OAuth2 token refresh.',
+    defaultEndpoint: 'https://wd2-impl-services1.workday.com/ccx/api/v1/tenant/auditLogs',
+    defaultCompression: 'none',
+    defaultAuthMode: 'oauth2_client_credentials',
+    defaultTokenEnv: 'WORKDAY_CLIENT_SECRET',
+    collectorPreset: 'workday',
+    defaultOAuthTokenUrl: 'https://wd2-impl-services1.workday.com/ccx/oauth2/tenant/token',
+  },
+  {
+    id: 'src_col_cloudflare',
+    name: 'Cloudflare Enterprise',
+    shortName: 'Cloudflare',
+    category: 'source',
+    protocol: 'SaaS · Bearer + Cursor',
+    summary: 'Scheduled Cloudflare Account Audit & Zero Trust log collector with result_info.cursor.',
+    defaultEndpoint: 'https://api.cloudflare.com/client/v4/accounts/acct-id/audit_logs',
+    defaultCompression: 'none',
+    defaultAuthMode: 'bearer',
+    defaultTokenEnv: 'CLOUDFLARE_API_TOKEN',
+    collectorPreset: 'cloudflare',
+  },
 ];
 
 export function getConnectorInfo(kind: string): ConnectorInfo {
@@ -954,6 +1078,109 @@ export function ConnectorIcon(props: ConnectorIconProps) {
             <rect x="12.7" y="5.5" width="5.8" height="5.8" rx="0.8" fill="#0EA5E9" />
             <rect x="5.5" y="12.7" width="5.8" height="5.8" rx="0.8" fill="#0EA5E9" />
             <rect x="12.7" y="12.7" width="5.8" height="5.8" rx="0.8" fill="#38BDF8" />
+          </svg>
+        </Match>
+
+        {/* Okta: iconic navy circle ring */}
+        <Match when={k() === 'col_okta'}>
+          <svg width={s()} height={s()} viewBox="0 0 24 24" fill="none">
+            <rect width="24" height="24" rx="5.5" fill="#00297A" />
+            <circle cx="12" cy="12" r="5.5" stroke="#FFFFFF" stroke-width="3.2" />
+          </svg>
+        </Match>
+
+        {/* CrowdStrike Falcon Collector */}
+        <Match when={k() === 'col_crowdstrike'}>
+          <svg width={s()} height={s()} viewBox="0 0 24 24" fill="none">
+            <rect width="24" height="24" rx="5.5" fill="#E01F3D" />
+            <path d="M5.5 9.5 18.5 6.5l-4.2 5.2 3.2 1.2-9.8 4.6 2.8-5.1-5-2.9Z" fill="#FFFFFF" />
+          </svg>
+        </Match>
+
+        {/* Microsoft 365 / Entra ID: azure identity diamond */}
+        <Match when={k() === 'col_m365'}>
+          <svg width={s()} height={s()} viewBox="0 0 24 24" fill="none">
+            <rect width="24" height="24" rx="5.5" fill="#0A1E38" />
+            <path d="M12 5 5.5 13.5 12 19l6.5-5.5L12 5Z" fill="#0078D4" />
+            <path d="M12 9.5 8.5 13.8 12 16.6l3.5-2.8L12 9.5Z" fill="#50E6FF" />
+          </svg>
+        </Match>
+
+        {/* GitHub Audit Log: monochrome git branch mark */}
+        <Match when={k() === 'col_github'}>
+          <svg width={s()} height={s()} viewBox="0 0 24 24" fill="none">
+            <rect width="24" height="24" rx="5.5" fill="#18181B" />
+            <circle cx="8.5" cy="7.5" r="2" stroke="#FFFFFF" stroke-width="1.6" />
+            <circle cx="8.5" cy="16.5" r="2" stroke="#FFFFFF" stroke-width="1.6" />
+            <circle cx="15.8" cy="10" r="2" stroke="#FFFFFF" stroke-width="1.6" />
+            <path d="M8.5 9.5v5M15.8 12c0 2.5-2 3.2-5.3 3.8" stroke="#FFFFFF" stroke-width="1.6" stroke-linecap="round" />
+          </svg>
+        </Match>
+
+        {/* Wiz Security: royal blue cloud sparkle */}
+        <Match when={k() === 'col_wiz'}>
+          <svg width={s()} height={s()} viewBox="0 0 24 24" fill="none">
+            <rect width="24" height="24" rx="5.5" fill="#0054FF" />
+            <path
+              d="M5.5 8.5 8 15.8l2.5-5.2 2.5 5.2 2.5-7.3M17.5 14.5l1.5 1.5"
+              stroke="#FFFFFF"
+              stroke-width="2"
+              stroke-linecap="round"
+              stroke-linejoin="round"
+            />
+            <circle cx="18" cy="9.2" r="1.4" fill="#93C5FD" />
+          </svg>
+        </Match>
+
+        {/* Palo Alto Cortex: bright orange twin chevrons */}
+        <Match when={k() === 'col_palo_alto'}>
+          <svg width={s()} height={s()} viewBox="0 0 24 24" fill="none">
+            <rect width="24" height="24" rx="5.5" fill="#23120B" />
+            <path d="M5.5 15.5 10 8.5l2.5 3.8-4.5 7-2.5-3.8Z" fill="#FA582D" />
+            <path d="M11.5 11.7 16 4.8l2.5 3.7-4.5 7-2.5-3.8Z" fill="#FF8C66" />
+          </svg>
+        </Match>
+
+        {/* Salesforce: iconic sky cloud */}
+        <Match when={k() === 'col_salesforce'}>
+          <svg width={s()} height={s()} viewBox="0 0 24 24" fill="none">
+            <rect width="24" height="24" rx="5.5" fill="#00A1E0" />
+            <path
+              d="M8.4 16.5h7.6a3.2 3.2 0 0 0 .5-6.4 4.2 4.2 0 0 0-8-1.1 3.4 3.4 0 0 0-.1 7.5Z"
+              fill="#FFFFFF"
+            />
+          </svg>
+        </Match>
+
+        {/* Workday: royal blue arch + golden sun */}
+        <Match when={k() === 'col_workday'}>
+          <svg width={s()} height={s()} viewBox="0 0 24 24" fill="none">
+            <rect width="24" height="24" rx="5.5" fill="#0B3B8C" />
+            <path
+              d="M6 12.2a6 6 0 0 1 12 0"
+              stroke="#F59E0B"
+              stroke-width="2.2"
+              stroke-linecap="round"
+            />
+            <path
+              d="M7 13.5 9.2 18l2.8-3.8 2.8 3.8 2.2-4.5"
+              stroke="#FFFFFF"
+              stroke-width="1.8"
+              stroke-linecap="round"
+              stroke-linejoin="round"
+            />
+          </svg>
+        </Match>
+
+        {/* Cloudflare: warm orange edge cloud */}
+        <Match when={k() === 'col_cloudflare'}>
+          <svg width={s()} height={s()} viewBox="0 0 24 24" fill="none">
+            <rect width="24" height="24" rx="5.5" fill="#1F140A" />
+            <path
+              d="M6.8 15.8h10.4a2.6 2.6 0 0 0 .4-5.2 3.8 3.8 0 0 0-7.3-.9 2.9 2.9 0 0 0-3.5 6.1Z"
+              fill="#F38020"
+            />
+            <path d="M15.2 15.8h2.6a2 2 0 0 0 .2-4h-1.8l-1 4Z" fill="#FAAE40" />
           </svg>
         </Match>
       </Switch>

@@ -2,6 +2,15 @@
 
 All notable changes to **Hallow** are documented in this file.
 
+## [0.14.0] - 2026-12-24
+### Added
+- **Pure-Rust SAML 2.0 SSO & mTLS X.509 Client-Certificate RBAC:** Native Service Provider metadata (`GET /api/v1/auth/saml/metadata`), Deflate-compressed `HTTP-Redirect` login (`GET /api/v1/auth/saml/login`), and RSA-SHA256 XML-DSig ACS verification (`POST /api/v1/auth/saml/acs`) minting group-mapped RBAC session JWTs; plus native inbound HTTPS/mTLS on `hallow leader` (`server_tls`) with pure-Rust ASN.1 DER extraction of client certificate `CN`, `OU`, and `SPIFFE` SAN URIs (`[[auth.mtls_rules]]`).
+- **Kubernetes Secrets & AWS KMS Resolvers:** Extended `SecretsResolver` with `k8s-secret://namespace/name/key` (projected volume mount fast-path + live Kubernetes API Base64 decode) and `aws-kms://[key_id#]ciphertext_b64` (pure-Rust AWS SigV4 `TrentService.Decrypt`), automatically scrubbed by `SecretRedactor`.
+- **10 Turnkey SaaS Collector Presets & Live Dry-Run API (`POST /api/v1/collectors/test`):** Added `wiz`, `workday`, and `cloudflare` presets alongside `okta_system_log`, `crowdstrike_falcon`, `m365_entra`, `github_audit`, `palo_alto`, `salesforce`, and `generic_rest`, plus bounded 1-page live dry-run preview (`dry_run_collector`) in both standalone and leader modes.
+- **Non-Blocking Async Redis (`RESP2`/`RESP3`) & HTTP JSON Enrichment:** Added `[[lookups.redis]]`, `[[lookups.http]]`, and pipeline steps `enrich_redis` / `enrich_http` backed by a bounded LRU TTL cache, negative caching, circuit breaker, background prefetch pool, and Prometheus `hallow_async_enrich_*` counters.
+- **Optional FIPS 140-3 TLS Crypto Profile (`--features fips`):** Switches `rustls` from default pure-Rust `ring` to FIPS 140-3 validated `aws-lc-rs` (`hallow version` & `/api/v1/whoami` report active `crypto_provider`).
+- **Embedded Web Console (`v0.14.0`):** 9 turnkey SaaS Collector Wizard cards with brand SVG marks and interactive **Test Collector** live dry-run preview, `enrich_redis`/`enrich_http` stages in the Visual Pipeline Builder, and SAML 2.0 / mTLS / OIDC / crypto provider visibility in Audit & Access.
+
 ## [0.13.0] - 2026-12-24
 ### Added
 - **Compiled `Hallow-QL` Expression VM (`eval`) & Bounded JSON Array `unwind`:** Panic-free recursive-descent compiler with 25+ builtins (`lower`, `upper`, `trim`, `substr`, `replace`, linear-time `regex_replace`, `split`, `concat`, `len`, `starts_with`, `ends_with`, `contains`, `base64_encode`/`decode`, `url_decode`, `sha256`, `hmac_sha256`, `json_get`, `int`, `float`, `str`, `coalesce`, `clamp`, `now_ms`, `cidr_match`) plus bounded `unwind` array fan-out directly on `EventTape`.

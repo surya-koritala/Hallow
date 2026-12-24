@@ -3,6 +3,7 @@ import {
   apiFetch,
   fmtBytes,
   fmtNumber,
+  type CollectorDryRunReport,
   type ConnectionTestResult,
   type DestinationRow,
 } from '../api';
@@ -42,6 +43,12 @@ export default function ConnectionsView(props: ConnectionsViewProps) {
   const [wireFormat, setWireFormat] = createSignal<'json_each_row' | 'row_binary'>('json_each_row');
   const [dlqUri, setDlqUri] = createSignal('file:///var/lib/hallow/dlq');
   const [syslogProto, setSyslogProto] = createSignal<'tcp' | 'udp'>('tcp');
+  const [pollIntervalMs, setPollIntervalMs] = createSignal(60000);
+  const [oauthTokenUrl, setOauthTokenUrl] = createSignal('');
+  const [oauthClientId, setOauthClientId] = createSignal('');
+  const [dryRunToken, setDryRunToken] = createSignal('');
+  const [collectorTesting, setCollectorTesting] = createSignal(false);
+  const [collectorReport, setCollectorReport] = createSignal<CollectorDryRunReport | null>(null);
   const [modalTesting, setModalTesting] = createSignal(false);
   const [modalProbe, setModalProbe] = createSignal<ConnectionTestResult | null>(null);
   const [applyingLive, setApplyingLive] = createSignal(false);
@@ -91,6 +98,11 @@ export default function ConnectionsView(props: ConnectionsViewProps) {
     setWireFormat('json_each_row');
     setDlqUri('');
     setSyslogProto('tcp');
+    setPollIntervalMs(60000);
+    setOauthTokenUrl(info.defaultOAuthTokenUrl ?? '');
+    setOauthClientId('');
+    setDryRunToken('');
+    setCollectorReport(null);
     setModalProbe(null);
     settingsDialogRef?.showModal();
   }
@@ -137,6 +149,58 @@ export default function ConnectionsView(props: ConnectionsViewProps) {
       props.onNotify(err instanceof Error ? err.message : String(err), true);
     } finally {
       setTestingKey(null);
+    }
+  }
+
+  async function runCollectorDryRun() {
+    const info = activeConnector();
+    const ep = endpoint().trim();
+    if (!ep) {
+      props.onNotify('Enter a SaaS collector endpoint URL first', true);
+      return;
+    }
+    setCollectorTesting(true);
+    setCollectorReport(null);
+    try {
+      const payload: Record<string, unknown> = {
+        name: connName().trim() || info.collectorPreset || 'collector',
+        preset: info.collectorPreset ?? 'generic_rest',
+        url: ep,
+        auth_mode: authMode(),
+        max_records: 5,
+      };
+      const tok = dryRunToken().trim();
+      const env = tokenEnv().trim();
+      if (authMode() === 'oauth2_client_credentials') {
+        payload.oauth_token_url = oauthTokenUrl().trim();
+        payload.oauth_client_id = oauthClientId().trim();
+        if (tok) payload.oauth_client_secret = tok;
+        else if (env) payload.oauth_client_secret_env = env;
+      } else if (tok) {
+        payload.token = tok;
+      } else if (env) {
+        payload.token_env = env;
+      }
+      const res = await apiFetch<CollectorDryRunReport>('/api/v1/collectors/test', {
+        method: 'POST',
+        body: JSON.stringify(payload),
+      });
+      setCollectorReport(res);
+    } catch (err) {
+      setCollectorReport({
+        ok: false,
+        preset: info.collectorPreset ?? 'generic_rest',
+        effective_auth_mode: authMode(),
+        effective_pagination_mode: 'auto',
+        status_code: 0,
+        latency_ms: 0,
+        records_found: 0,
+        samples: [],
+        next_cursor: null,
+        error: err instanceof Error ? err.message : String(err),
+      });
+    } finally {
+      setCollectorTesting(false);
     }
   }
 
@@ -189,6 +253,26 @@ max_rows = 65536
     }
 
     if (c.category === 'source') {
+      if (c.collectorPreset) {
+        const lines: string[] = [
+          `# ${c.name} Turnkey SaaS Collector (${c.protocol})`,
+          '[[sources.collectors]]',
+          `name = "${name}"`,
+          'enabled = true',
+          `preset = "${c.collectorPreset}"`,
+          `url = "${ep}"`,
+          `interval_ms = ${Math.max(1000, Math.round(pollIntervalMs() || 60000))}`,
+        ];
+        if (authMode() === 'oauth2_client_credentials') {
+          if (oauthTokenUrl().trim()) lines.push(`oauth_token_url = "${oauthTokenUrl().trim()}"`);
+          if (oauthClientId().trim()) lines.push(`oauth_client_id = "${oauthClientId().trim()}"`);
+          if (tok) lines.push(`oauth_client_secret_env = "${tok}"`);
+        } else if (tok) {
+          lines.push(`token_env = "${tok}"`);
+        }
+        lines.push(`default_service = "${name}"`);
+        return `${lines.join('\n')}\n`;
+      }
       if (c.id === 'src_otlp') {
         return `# OpenTelemetry OTLP gRPC & HTTP Receiver
 [ingress]
@@ -849,6 +933,142 @@ default_service = "${name}"
                   <option value="tcp">TCP (RFC 6587 / TLS)</option>
                   <option value="udp">UDP (Datagram)</option>
                 </select>
+              </div>
+            </Show>
+
+            <Show when={Boolean(activeConnector().collectorPreset)}>
+              <div class="two-col">
+                <div class="field">
+                  <label for="cs-col-interval">Poll Interval (ms)</label>
+                  <input
+                    id="cs-col-interval"
+                    name="interval_ms"
+                    class="input mono"
+                    type="number"
+                    min="1000"
+                    step="1000"
+                    value={pollIntervalMs()}
+                    onInput={(e) =>
+                      setPollIntervalMs(Number.parseInt(e.currentTarget.value, 10) || 60000)
+                    }
+                  />
+                </div>
+                <div class="field">
+                  <label for="cs-col-env">
+                    {authMode() === 'oauth2_client_credentials'
+                      ? 'Client Secret Env Var'
+                      : 'API Token Env Var'}
+                  </label>
+                  <input
+                    id="cs-col-env"
+                    name="token_env"
+                    class="input mono"
+                    autocorrect="off"
+                    autocapitalize="none"
+                    spellcheck={false}
+                    value={tokenEnv()}
+                    onInput={(e) => setTokenEnv(e.currentTarget.value)}
+                  />
+                </div>
+              </div>
+
+              <Show when={authMode() === 'oauth2_client_credentials'}>
+                <div class="two-col">
+                  <div class="field">
+                    <label for="cs-oauth-url">OAuth2 Token URL</label>
+                    <input
+                      id="cs-oauth-url"
+                      name="oauth_token_url"
+                      class="input mono"
+                      autocorrect="off"
+                      autocapitalize="none"
+                      spellcheck={false}
+                      value={oauthTokenUrl()}
+                      onInput={(e) => setOauthTokenUrl(e.currentTarget.value)}
+                    />
+                  </div>
+                  <div class="field">
+                    <label for="cs-oauth-cid">OAuth2 Client ID</label>
+                    <input
+                      id="cs-oauth-cid"
+                      name="oauth_client_id"
+                      class="input mono"
+                      autocorrect="off"
+                      autocapitalize="none"
+                      spellcheck={false}
+                      placeholder="client-id"
+                      value={oauthClientId()}
+                      onInput={(e) => setOauthClientId(e.currentTarget.value)}
+                    />
+                  </div>
+                </div>
+              </Show>
+
+              <div class="field">
+                <label for="cs-col-dry-tok">
+                  Dry-Run Test Token / Secret (optional, never written to TOML)
+                </label>
+                <input
+                  id="cs-col-dry-tok"
+                  name="dry_run_token"
+                  class="input mono"
+                  type="password"
+                  autocomplete="off"
+                  placeholder="Optional ephemeral token for live dry-run preview"
+                  value={dryRunToken()}
+                  onInput={(e) => setDryRunToken(e.currentTarget.value)}
+                />
+              </div>
+
+              <div class="probe-box">
+                <div class="between">
+                  <span class="panel-title">Live Collector Dry-Run (1 Page)</span>
+                  <button
+                    type="button"
+                    class="btn btn-xs"
+                    disabled={collectorTesting()}
+                    onClick={() => void runCollectorDryRun()}
+                  >
+                    {collectorTesting() ? 'Fetching…' : 'Test Collector'}
+                  </button>
+                </div>
+                <div role="status" aria-live="polite" class="probe-status">
+                  <Show
+                    when={collectorReport()}
+                    fallback={
+                      <span class="muted">
+                        Fetches 1 live sample page via <code>POST /api/v1/collectors/test</code> without mutating checkpoints.
+                      </span>
+                    }
+                  >
+                    {(rep) => (
+                      <div style="display: grid; gap: 6px; inline-size: 100%">
+                        <div class="row" style="gap: 7px; flex-wrap: wrap">
+                          <span class={`dot ${rep().ok ? 'dot-ok' : 'dot-danger'}`} />
+                          <span
+                            class="num"
+                            style={{ color: rep().ok ? 'var(--ok)' : 'var(--danger)' }}
+                          >
+                            {rep().ok
+                              ? `HTTP ${rep().status_code} · ${rep().records_found} records (${rep().latency_ms} ms)`
+                              : rep().error || `HTTP ${rep().status_code}`}
+                          </span>
+                          <Show when={rep().next_cursor}>
+                            <span class="tag tag-info">cursor detected</span>
+                          </Show>
+                        </div>
+                        <Show when={rep().samples.length > 0}>
+                          <pre
+                            class="mono"
+                            style="margin: 0; padding: 8px; border-radius: 6px; background: var(--bg-surface); font-size: 11px; max-block-size: 120px; overflow: auto; white-space: pre-wrap; word-break: break-word"
+                          >
+                            {rep().samples[0]}
+                          </pre>
+                        </Show>
+                      </div>
+                    )}
+                  </Show>
+                </div>
               </div>
             </Show>
 

@@ -8,10 +8,12 @@
 //!   and `page_number`.
 //! - Rate-limit backoff: honors HTTP `429 Too Many Requests` + `Retry-After` header.
 //! - Built-in `SaaS` collector presets: `okta_system_log`, `crowdstrike_falcon`, `github_audit`,
-//!   `m365_entra`, `palo_alto`, `salesforce`, and `generic_rest`.
+//!   `m365_entra`, `wiz`, `palo_alto`, `salesforce`, `workday`, `cloudflare`, and `generic_rest`.
+//! - Live single-page dry-run preview ([`dry_run_collector`]) for the Web Console & `POST /api/v1/collectors/test`.
 //! - Atomic crash-safe cursor checkpoint file (`tmp + rename`) keyed by collector `name`.
 
 use crate::config::ClientTlsConfig;
+use crate::destinations::push_json_str;
 use crate::sources::{OtlpLogBatchEncoder, SourceMetrics, SourceSink, mini_json, resolve_secret};
 use bytes::Bytes;
 use http::header::{AUTHORIZATION, CONTENT_TYPE, LINK, RETRY_AFTER, USER_AGENT};
@@ -37,7 +39,7 @@ pub struct RestCollectorConfig {
     pub name: String,
     pub enabled: bool,
     /// Built-in `SaaS` preset: `generic_rest`, `okta_system_log`, `crowdstrike_falcon`,
-    /// `github_audit`, `m365_entra`, `palo_alto`, or `salesforce`.
+    /// `github_audit`, `m365_entra`, `wiz`, `palo_alto`, `salesforce`, `workday`, or `cloudflare`.
     pub preset: String,
     /// Endpoint URL to poll.
     pub url: String,
@@ -134,6 +136,7 @@ struct EffectivePreset {
     extra_header: Option<(&'static str, &'static str)>,
 }
 
+#[allow(clippy::too_many_lines)]
 fn resolve_preset(cfg: &RestCollectorConfig) -> EffectivePreset {
     let (def_auth, def_pag, def_items, def_next, def_cparam, extra) =
         match cfg.preset.trim().to_ascii_lowercase().as_str() {
@@ -162,6 +165,14 @@ fn resolve_preset(cfg: &RestCollectorConfig) -> EffectivePreset {
                 "skiptoken",
                 None,
             ),
+            "wiz" => (
+                "oauth2_client_credentials",
+                "json_cursor",
+                "items",
+                "pageInfo.endCursor",
+                "after",
+                None,
+            ),
             "palo_alto" => (
                 "api_key",
                 "json_cursor",
@@ -175,6 +186,22 @@ fn resolve_preset(cfg: &RestCollectorConfig) -> EffectivePreset {
                 "json_cursor",
                 "records",
                 "nextRecordsUrl",
+                "cursor",
+                None,
+            ),
+            "workday" => (
+                "oauth2_client_credentials",
+                "json_cursor",
+                "data",
+                "next",
+                "cursor",
+                None,
+            ),
+            "cloudflare" => (
+                "bearer",
+                "json_cursor",
+                "result",
+                "result_info.cursor",
                 "cursor",
                 None,
             ),
@@ -300,34 +327,20 @@ pub fn extract_json_string_path(json: &[u8], dotted_path: &str) -> Option<String
     if s.is_empty() { None } else { Some(s) }
 }
 
-/// Extract event JSON records from a REST collector response (root array, named array field,
-/// or single JSON object fallback) into an OTLP log batch.
-pub fn decode_collector_response(
-    body: &[u8],
-    items_field: &str,
-    service: &str,
-    collector_name: &str,
-    preset: &str,
-) -> Option<(Bytes, usize)> {
+/// Extract individual JSON record slices from a collector response body
+/// (root array, named array field, or single JSON object fallback).
+fn extract_collector_items<'a>(body: &'a [u8], items_field: &str) -> Vec<&'a [u8]> {
     let mut pos = 0usize;
     mini_json::skip_ws(body, &mut pos);
     let trimmed = &body[pos..];
     if trimmed.is_empty() {
-        return None;
+        return Vec::new();
     }
-    let mut enc = OtlpLogBatchEncoder::new("hallow.source.collector");
-    let attrs: [(&[u8], &[u8]); 2] = [
-        (b"collector.name", collector_name.as_bytes()),
-        (b"collector.preset", preset.as_bytes()),
-    ];
-
+    let mut items = Vec::new();
     if trimmed.starts_with(b"[") {
-        let _ = mini_json::for_each_array_item(trimmed, |item| {
-            enc.push_record(service.as_bytes(), 0, 9, b"INFO", item, &attrs);
-        });
-        return enc.finish();
+        let _ = mini_json::for_each_array_item(trimmed, |item| items.push(item));
+        return items;
     }
-
     if trimmed.starts_with(b"{") {
         let mut arr_slice: Option<&[u8]> = None;
         let _ = mini_json::for_each_object_field(trimmed, |k, v| {
@@ -344,16 +357,36 @@ pub fn decode_collector_response(
             }
         });
         if let Some(arr) = arr_slice {
-            let _ = mini_json::for_each_array_item(arr, |item| {
-                enc.push_record(service.as_bytes(), 0, 9, b"INFO", item, &attrs);
-            });
-            return enc.finish();
+            let _ = mini_json::for_each_array_item(arr, |item| items.push(item));
+            return items;
         }
-        // Single JSON object response
-        enc.push_record(service.as_bytes(), 0, 9, b"INFO", trimmed, &attrs);
-        return enc.finish();
+        items.push(trimmed);
     }
-    None
+    items
+}
+
+/// Extract event JSON records from a REST collector response (root array, named array field,
+/// or single JSON object fallback) into an OTLP log batch.
+pub fn decode_collector_response(
+    body: &[u8],
+    items_field: &str,
+    service: &str,
+    collector_name: &str,
+    preset: &str,
+) -> Option<(Bytes, usize)> {
+    let items = extract_collector_items(body, items_field);
+    if items.is_empty() {
+        return None;
+    }
+    let mut enc = OtlpLogBatchEncoder::new("hallow.source.collector");
+    let attrs: [(&[u8], &[u8]); 2] = [
+        (b"collector.name", collector_name.as_bytes()),
+        (b"collector.preset", preset.as_bytes()),
+    ];
+    for item in items {
+        enc.push_record(service.as_bytes(), 0, 9, b"INFO", item, &attrs);
+    }
+    enc.finish()
 }
 
 fn append_query_param(base_url: &str, key: &str, val: &str) -> String {
@@ -494,6 +527,316 @@ async fn acquire_oauth2_token(
     Some(access_token)
 }
 
+async fn build_collector_request(
+    client: &crate::tls::HallowHttpClient,
+    cfg: &RestCollectorConfig,
+    preset: &EffectivePreset,
+    url: &str,
+    oauth_cache: &mut Option<OAuthTokenCache>,
+) -> Result<Request<Full<Bytes>>, String> {
+    let method = if cfg.method.eq_ignore_ascii_case("POST") {
+        Method::POST
+    } else {
+        Method::GET
+    };
+    let mut req_b = Request::builder().method(method.clone()).uri(url).header(
+        USER_AGENT,
+        concat!("hallow-collector/", env!("CARGO_PKG_VERSION")),
+    );
+    if let Some((hk, hv)) = preset.extra_header {
+        req_b = req_b.header(hk, hv);
+    }
+
+    match preset.auth_mode.as_str() {
+        "bearer" => {
+            if let Some(tok) = resolve_secret(&cfg.token_env, &cfg.token) {
+                req_b = req_b.header(AUTHORIZATION, format!("Bearer {tok}"));
+            }
+        }
+        "ssws" => {
+            if let Some(tok) = resolve_secret(&cfg.token_env, &cfg.token) {
+                req_b = req_b.header(AUTHORIZATION, format!("SSWS {tok}"));
+            }
+        }
+        "api_key" => {
+            if let Some(tok) = resolve_secret(&cfg.token_env, &cfg.token)
+                && let Ok(hname) = HeaderName::from_bytes(cfg.auth_header.trim().as_bytes())
+            {
+                req_b = req_b.header(hname, tok);
+            }
+        }
+        "basic" => {
+            let pass = resolve_secret(&cfg.token_env, &cfg.token).unwrap_or_default();
+            let raw = format!("{}:{pass}", cfg.basic_username);
+            req_b = req_b.header(
+                AUTHORIZATION,
+                format!("Basic {}", encode_base64(raw.as_bytes())),
+            );
+        }
+        "oauth2_client_credentials" => {
+            let Some(tok) = acquire_oauth2_token(client, cfg, oauth_cache).await else {
+                return Err("oauth2_client_credentials token exchange failed".to_owned());
+            };
+            req_b = req_b.header(AUTHORIZATION, format!("Bearer {tok}"));
+        }
+        _ => {}
+    }
+
+    let body_bytes = if method == Method::POST {
+        req_b = req_b.header(CONTENT_TYPE, "application/json");
+        Bytes::from(cfg.request_body.clone())
+    } else {
+        Bytes::new()
+    };
+    req_b
+        .body(Full::new(body_bytes))
+        .map_err(|e| format!("failed to build collector HTTP request: {e}"))
+}
+
+/// Live single-page dry-run result returned by [`dry_run_collector`] and `POST /api/v1/collectors/test`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CollectorDryRunReport {
+    pub ok: bool,
+    pub preset: String,
+    pub effective_auth_mode: String,
+    pub effective_pagination_mode: String,
+    pub status_code: u16,
+    pub latency_ms: u64,
+    pub records_found: usize,
+    pub samples: Vec<String>,
+    pub next_cursor: Option<String>,
+    pub error: Option<String>,
+}
+
+impl CollectorDryRunReport {
+    /// Serialize the dry-run report as compact JSON for the Control Plane & Web Console.
+    pub fn to_json(&self) -> String {
+        let mut out = String::with_capacity(256);
+        let _ = write!(
+            out,
+            "{{\"ok\":{},\"status_code\":{},\"latency_ms\":{},\"records_found\":{},\"preset\":",
+            self.ok, self.status_code, self.latency_ms, self.records_found
+        );
+        push_json_str(&mut out, &self.preset);
+        out.push_str(",\"effective_auth_mode\":");
+        push_json_str(&mut out, &self.effective_auth_mode);
+        out.push_str(",\"effective_pagination_mode\":");
+        push_json_str(&mut out, &self.effective_pagination_mode);
+        out.push_str(",\"next_cursor\":");
+        match self.next_cursor {
+            Some(ref c) => push_json_str(&mut out, c),
+            None => out.push_str("null"),
+        }
+        out.push_str(",\"error\":");
+        match self.error {
+            Some(ref e) => push_json_str(&mut out, e),
+            None => out.push_str("null"),
+        }
+        out.push_str(",\"samples\":[");
+        for (i, s) in self.samples.iter().enumerate() {
+            if i > 0 {
+                out.push(',');
+            }
+            push_json_str(&mut out, s);
+        }
+        out.push_str("]}");
+        out
+    }
+}
+
+/// Parse a `POST /api/v1/collectors/test` payload (JSON object or TOML) into a
+/// [`RestCollectorConfig`] and bounded `max_records` sample cap (`1..=10`).
+///
+/// # Errors
+/// Returns a diagnostic string when `url` is missing or the payload cannot be parsed.
+pub fn parse_collector_dry_run_request(
+    body: &[u8],
+) -> Result<(RestCollectorConfig, usize), String> {
+    let mut cfg = RestCollectorConfig::default();
+    let mut max_records = 5usize;
+    let mut embedded_toml = String::new();
+    let trimmed = body
+        .iter()
+        .position(|b| !b.is_ascii_whitespace())
+        .map_or(&body[..0], |i| &body[i..]);
+    if trimmed.is_empty() {
+        return Err("collector test body must not be empty".to_owned());
+    }
+    if trimmed.starts_with(b"{") {
+        let ok = mini_json::for_each_object_field(trimmed, |k, v| match k {
+            "config_toml" => embedded_toml = mini_json::value_as_string(v),
+            "max_records" => {
+                if let Ok(s) = std::str::from_utf8(v)
+                    && let Ok(n) = s.trim().parse::<usize>()
+                {
+                    max_records = n.clamp(1, 10);
+                }
+            }
+            "name" => cfg.name = mini_json::value_as_string(v),
+            "preset" => cfg.preset = mini_json::value_as_string(v),
+            "url" => cfg.url = mini_json::value_as_string(v),
+            "method" => cfg.method = mini_json::value_as_string(v),
+            "request_body" => cfg.request_body = mini_json::value_as_string(v),
+            "auth_mode" => cfg.auth_mode = mini_json::value_as_string(v),
+            "auth_header" => cfg.auth_header = mini_json::value_as_string(v),
+            "token" => cfg.token = mini_json::value_as_string(v),
+            "token_env" => cfg.token_env = mini_json::value_as_string(v),
+            "basic_username" => cfg.basic_username = mini_json::value_as_string(v),
+            "oauth_token_url" => cfg.oauth_token_url = mini_json::value_as_string(v),
+            "oauth_client_id" => cfg.oauth_client_id = mini_json::value_as_string(v),
+            "oauth_client_secret" => cfg.oauth_client_secret = mini_json::value_as_string(v),
+            "oauth_client_secret_env" => {
+                cfg.oauth_client_secret_env = mini_json::value_as_string(v);
+            }
+            "oauth_scope" => cfg.oauth_scope = mini_json::value_as_string(v),
+            "pagination_mode" => cfg.pagination_mode = mini_json::value_as_string(v),
+            "items_field" => cfg.items_field = mini_json::value_as_string(v),
+            "next_cursor_field" => cfg.next_cursor_field = mini_json::value_as_string(v),
+            "cursor_query_param" => cfg.cursor_query_param = mini_json::value_as_string(v),
+            "page_query_param" => cfg.page_query_param = mini_json::value_as_string(v),
+            _ => {}
+        });
+        if !ok {
+            return Err("invalid collector test JSON payload".to_owned());
+        }
+        if !embedded_toml.trim().is_empty() {
+            cfg = toml::from_str(&embedded_toml)
+                .map_err(|e| format!("invalid collector config_toml: {e}"))?;
+        }
+    } else {
+        let raw = std::str::from_utf8(trimmed)
+            .map_err(|_| "collector test payload must be UTF-8".to_owned())?;
+        cfg = toml::from_str(raw).map_err(|e| format!("invalid collector TOML: {e}"))?;
+    }
+
+    if cfg.preset.trim().is_empty() {
+        "generic_rest".clone_into(&mut cfg.preset);
+    }
+    if cfg.name.trim().is_empty() {
+        cfg.name.clone_from(&cfg.preset);
+    }
+    let url = cfg.url.trim();
+    if !(url.starts_with("http://") || url.starts_with("https://")) {
+        return Err("collector url must start with http:// or https://".to_owned());
+    }
+    Ok((cfg, max_records))
+}
+
+/// Fetch one live sample page from a `SaaS` / REST collector (bounded to 8s and `max_records <= 10`)
+/// without mutating checkpoints or ingest queues.
+#[allow(clippy::too_many_lines)]
+pub async fn dry_run_collector(
+    cfg: &RestCollectorConfig,
+    max_records: usize,
+) -> CollectorDryRunReport {
+    let started = Instant::now();
+    let preset = resolve_preset(cfg);
+    let cap = max_records.clamp(1, 10);
+    let mk_err = |status_code: u16, msg: String| CollectorDryRunReport {
+        ok: false,
+        preset: cfg.preset.clone(),
+        effective_auth_mode: preset.auth_mode.clone(),
+        effective_pagination_mode: preset.pagination_mode.clone(),
+        status_code,
+        latency_ms: u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX),
+        records_found: 0,
+        samples: Vec::new(),
+        next_cursor: None,
+        error: Some(msg),
+    };
+
+    let client = match crate::tls::build_http_client(&cfg.tls, false) {
+        Ok(c) => c,
+        Err(e) => return mk_err(0, format!("invalid collector TLS config: {e}")),
+    };
+    let mut oauth_cache = None;
+    let url = if preset.pagination_mode == "page_number" {
+        append_query_param(cfg.url.trim(), &cfg.page_query_param, "1")
+    } else {
+        cfg.url.trim().to_owned()
+    };
+    let req = match build_collector_request(&client, cfg, &preset, &url, &mut oauth_cache).await {
+        Ok(r) => r,
+        Err(msg) => return mk_err(0, msg),
+    };
+    let resp = match tokio::time::timeout(Duration::from_secs(8), client.request(req)).await {
+        Ok(Ok(r)) => r,
+        Ok(Err(e)) => return mk_err(0, format!("HTTP request failed: {e}")),
+        Err(_) => return mk_err(0, "collector dry-run timed out after 8000 ms".to_owned()),
+    };
+    let status = resp.status();
+    let status_code = status.as_u16();
+    let link_next = resp
+        .headers()
+        .get(LINK)
+        .and_then(|v| v.to_str().ok())
+        .and_then(parse_link_header_next);
+    let Ok(collected) = resp.into_body().collect().await else {
+        return mk_err(
+            status_code,
+            "failed reading collector response body".to_owned(),
+        );
+    };
+    let body = collected.to_bytes();
+    if body.len() > MAX_COLLECTOR_RESPONSE_BYTES {
+        return mk_err(
+            status_code,
+            "collector response exceeded 32 MiB safety limit".to_owned(),
+        );
+    }
+    let latency_ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
+    if !status.is_success() {
+        let snippet = String::from_utf8_lossy(&body[..body.len().min(200)]).into_owned();
+        return CollectorDryRunReport {
+            ok: false,
+            preset: cfg.preset.clone(),
+            effective_auth_mode: preset.auth_mode,
+            effective_pagination_mode: preset.pagination_mode,
+            status_code,
+            latency_ms,
+            records_found: 0,
+            samples: Vec::new(),
+            next_cursor: None,
+            error: Some(if snippet.trim().is_empty() {
+                format!("HTTP {status_code}")
+            } else {
+                format!("HTTP {status_code}: {}", snippet.trim())
+            }),
+        };
+    }
+
+    let items = extract_collector_items(&body, &preset.items_field);
+    let records_found = items.len();
+    let samples: Vec<String> = items
+        .into_iter()
+        .take(cap)
+        .map(|slice| {
+            let cut = slice.len().min(4096);
+            String::from_utf8_lossy(&slice[..cut]).into_owned()
+        })
+        .collect();
+    let next_cursor = match preset.pagination_mode.as_str() {
+        "none" => None,
+        "link_header" => link_next,
+        "json_cursor" => extract_json_string_path(&body, &preset.next_cursor_field),
+        "page_number" => (records_found > 0).then(|| "2".to_owned()),
+        _ => link_next.or_else(|| extract_json_string_path(&body, &preset.next_cursor_field)),
+    };
+
+    CollectorDryRunReport {
+        ok: true,
+        preset: cfg.preset.clone(),
+        effective_auth_mode: preset.auth_mode,
+        effective_pagination_mode: preset.pagination_mode,
+        status_code,
+        latency_ms,
+        records_found,
+        samples,
+        next_cursor,
+        error: None,
+    }
+}
+
 #[allow(clippy::too_many_lines, clippy::too_many_arguments)]
 async fn run_single_poll_cycle(
     client: &crate::tls::HallowHttpClient,
@@ -509,11 +852,6 @@ async fn run_single_poll_cycle(
         cfg.name.as_str()
     } else {
         cfg.default_service.as_str()
-    };
-    let method = if cfg.method.eq_ignore_ascii_case("POST") {
-        Method::POST
-    } else {
-        Method::GET
     };
     let max_pages = cfg.max_pages_per_run.clamp(1, 200);
     let mut page_num = 1usize;
@@ -535,58 +873,11 @@ async fn run_single_poll_cycle(
         if *shutdown_rx.borrow() {
             break;
         }
-        let mut req_b = Request::builder()
-            .method(method.clone())
-            .uri(&next_url)
-            .header(USER_AGENT, "hallow-collector/0.8");
-        if let Some((hk, hv)) = preset.extra_header {
-            req_b = req_b.header(hk, hv);
-        }
-
-        // Attach configured authentication header
-        match preset.auth_mode.as_str() {
-            "bearer" => {
-                if let Some(tok) = resolve_secret(&cfg.token_env, &cfg.token) {
-                    req_b = req_b.header(AUTHORIZATION, format!("Bearer {tok}"));
-                }
+        let Ok(req) = build_collector_request(client, cfg, preset, &next_url, oauth_cache).await
+        else {
+            if preset.auth_mode == "oauth2_client_credentials" {
+                metrics.rejected_auth.fetch_add(1, Ordering::Relaxed);
             }
-            "ssws" => {
-                if let Some(tok) = resolve_secret(&cfg.token_env, &cfg.token) {
-                    req_b = req_b.header(AUTHORIZATION, format!("SSWS {tok}"));
-                }
-            }
-            "api_key" => {
-                if let Some(tok) = resolve_secret(&cfg.token_env, &cfg.token)
-                    && let Ok(hname) = HeaderName::from_bytes(cfg.auth_header.trim().as_bytes())
-                {
-                    req_b = req_b.header(hname, tok);
-                }
-            }
-            "basic" => {
-                let pass = resolve_secret(&cfg.token_env, &cfg.token).unwrap_or_default();
-                let raw = format!("{}:{pass}", cfg.basic_username);
-                req_b = req_b.header(
-                    AUTHORIZATION,
-                    format!("Basic {}", encode_base64(raw.as_bytes())),
-                );
-            }
-            "oauth2_client_credentials" => {
-                let Some(tok) = acquire_oauth2_token(client, cfg, oauth_cache).await else {
-                    metrics.rejected_auth.fetch_add(1, Ordering::Relaxed);
-                    break;
-                };
-                req_b = req_b.header(AUTHORIZATION, format!("Bearer {tok}"));
-            }
-            _ => {}
-        }
-
-        let body_bytes = if method == Method::POST {
-            req_b = req_b.header(CONTENT_TYPE, "application/json");
-            Bytes::from(cfg.request_body.clone())
-        } else {
-            Bytes::new()
-        };
-        let Ok(req) = req_b.body(Full::new(body_bytes)) else {
             break;
         };
         let Ok(resp) = client.request(req).await else {
@@ -1100,7 +1391,15 @@ mod tests {
             resolve_next_url("https://api.example.com/v1?a=1", "c+1", "after"),
             "https://api.example.com/v1?a=1&after=c%2B1"
         );
-        for p in ["github_audit", "palo_alto", "salesforce", "generic_rest"] {
+        for p in [
+            "github_audit",
+            "palo_alto",
+            "salesforce",
+            "wiz",
+            "workday",
+            "cloudflare",
+            "generic_rest",
+        ] {
             let eff = resolve_preset(&RestCollectorConfig {
                 preset: p.to_owned(),
                 ..Default::default()
@@ -1117,5 +1416,206 @@ mod tests {
         assert!(decode_collector_response(b"123", "", "s", "c", "p").is_none());
         assert!(parse_link_header_next("<https://a>; rel=\"prev\"").is_none());
         assert!(extract_json_string_path(br#"{"a":null}"#, "a").is_none());
+    }
+
+    #[tokio::test]
+    #[allow(clippy::too_many_lines)]
+    async fn dry_run_collector_covers_wiz_workday_cloudflare_and_errors() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let srv = tokio::spawn(async move {
+            loop {
+                let Ok((stream, _)) = listener.accept().await else {
+                    break;
+                };
+                tokio::spawn(async move {
+                    let svc = service_fn(|req: Request<Incoming>| async move {
+                        let path = req.uri().path().to_owned();
+                        let auth = req
+                            .headers()
+                            .get(AUTHORIZATION)
+                            .and_then(|v| v.to_str().ok())
+                            .unwrap_or("")
+                            .to_owned();
+                        if path == "/oauth" {
+                            return Ok::<_, Infallible>(Response::new(Full::new(
+                                Bytes::from_static(
+                                    br#"{"access_token":"wiz-tok","expires_in":600}"#,
+                                ),
+                            )));
+                        }
+                        if path == "/wiz" {
+                            if auth != "Bearer wiz-tok" {
+                                let mut r = Response::new(Full::new(Bytes::from_static(b"denied")));
+                                *r.status_mut() = StatusCode::UNAUTHORIZED;
+                                return Ok(r);
+                            }
+                            return Ok(Response::new(Full::new(Bytes::from_static(
+                                br#"{"items":[{"id":"w1"},{"id":"w2"},{"id":"w3"}],"pageInfo":{"endCursor":"cur-wiz-2"}}"#,
+                            ))));
+                        }
+                        if path == "/workday" {
+                            return Ok(Response::new(Full::new(Bytes::from_static(
+                                br#"{"data":[{"worker":"emp-1"}],"next":"wd-next-2"}"#,
+                            ))));
+                        }
+                        if path == "/cloudflare" {
+                            if auth != "Bearer cf-tok" {
+                                let mut r =
+                                    Response::new(Full::new(Bytes::from_static(b"bad token")));
+                                *r.status_mut() = StatusCode::FORBIDDEN;
+                                return Ok(r);
+                            }
+                            let mut r = Response::new(Full::new(Bytes::from_static(
+                                br#"{"result":[{"ray":"r1"}],"result_info":{"cursor":"cf-cur-2"}}"#,
+                            )));
+                            r.headers_mut().insert(
+                                LINK,
+                                http::HeaderValue::from_static(
+                                    "<https://cf.local/next>; rel=\"next\"",
+                                ),
+                            );
+                            return Ok(r);
+                        }
+                        if path == "/empty-err" {
+                            let mut r = Response::new(Full::new(Bytes::new()));
+                            *r.status_mut() = StatusCode::BAD_GATEWAY;
+                            return Ok(r);
+                        }
+                        let mut r = Response::new(Full::new(Bytes::new()));
+                        *r.status_mut() = StatusCode::INTERNAL_SERVER_ERROR;
+                        Ok(r)
+                    });
+                    let _ = AutoServerBuilder::new(TokioExecutor::new())
+                        .serve_connection(TokioIo::new(stream), svc)
+                        .await;
+                });
+            }
+        });
+
+        // 1. Wiz preset via JSON dry-run request (OAuth2 + nested pageInfo.endCursor + sample cap)
+        let wiz_req = format!(
+            r#"{{"preset":"wiz","url":"http://{addr}/wiz","oauth_token_url":"http://{addr}/oauth","oauth_client_id":"id","oauth_client_secret":"sec","max_records":2}}"#
+        );
+        let (cfg, cap) = parse_collector_dry_run_request(wiz_req.as_bytes()).unwrap();
+        assert_eq!(cap, 2);
+        let rep = dry_run_collector(&cfg, cap).await;
+        assert!(rep.ok);
+        assert_eq!(rep.status_code, 200);
+        assert_eq!(rep.records_found, 3);
+        assert_eq!(rep.samples.len(), 2);
+        assert_eq!(rep.next_cursor.as_deref(), Some("cur-wiz-2"));
+        assert!(rep.to_json().contains("\"records_found\":3"));
+
+        // 2. Workday preset via embedded config_toml inside JSON
+        let wd_toml = format!(
+            "preset = \"workday\"\nurl = \"http://{addr}/workday\"\noauth_token_url = \"http://{addr}/oauth\"\noauth_client_id = \"id\"\noauth_client_secret = \"sec\"\n"
+        );
+        let wd_json = format!("{{\"config_toml\":{},\"max_records\":5}}", {
+            let mut s = String::new();
+            push_json_str(&mut s, &wd_toml);
+            s
+        });
+        let (wd_cfg, wd_cap) = parse_collector_dry_run_request(wd_json.as_bytes()).unwrap();
+        let wd_rep = dry_run_collector(&wd_cfg, wd_cap).await;
+        assert!(wd_rep.ok);
+        assert_eq!(wd_rep.records_found, 1);
+        assert_eq!(wd_rep.next_cursor.as_deref(), Some("wd-next-2"));
+
+        // 3. Cloudflare preset via raw TOML + all pagination modes + failure on wrong token
+        let cf_toml = format!(
+            "preset = \"cloudflare\"\nurl = \"http://{addr}/cloudflare\"\ntoken = \"cf-tok\"\n"
+        );
+        let (cf_cfg, cf_cap) = parse_collector_dry_run_request(cf_toml.as_bytes()).unwrap();
+        let cf_rep = dry_run_collector(&cf_cfg, cf_cap).await;
+        assert!(cf_rep.ok);
+        assert_eq!(cf_rep.next_cursor.as_deref(), Some("cf-cur-2"));
+
+        for (preset_name, pag, expected_cur) in [
+            ("cloudflare", "none", None),
+            ("cloudflare", "link_header", Some("https://cf.local/next")),
+            ("generic_rest", "auto", Some("https://cf.local/next")),
+            ("cloudflare", "page_number", Some("2")),
+        ] {
+            let mut c = cf_cfg.clone();
+            c.preset = preset_name.to_owned();
+            c.auth_mode = "bearer".to_owned();
+            c.pagination_mode = pag.to_owned();
+            let r = dry_run_collector(&c, 5).await;
+            assert!(r.ok);
+            assert_eq!(r.next_cursor.as_deref(), expected_cur);
+        }
+
+        let mut cf_bad = cf_cfg.clone();
+        cf_bad.token = "wrong".to_owned();
+        let bad_rep = dry_run_collector(&cf_bad, 5).await;
+        assert!(!bad_rep.ok);
+        assert_eq!(bad_rep.status_code, 403);
+        assert!(bad_rep.to_json().contains("bad token"));
+
+        // 4. Full JSON field coverage + parser & transport error branches
+        let full_json = format!(
+            r#"{{"name":"n1","preset":"","url":"http://{addr}/cloudflare","method":"POST","request_body":"{{}}","auth_mode":"bearer","auth_header":"X-Key","token":"cf-tok","token_env":"NO_SUCH_ENV","basic_username":"u","oauth_token_url":"http://{addr}/oauth","oauth_client_id":"cid","oauth_client_secret":"csec","oauth_client_secret_env":"NO_SUCH_SEC","oauth_scope":"read","pagination_mode":"auto","items_field":"result","next_cursor_field":"result_info.cursor","cursor_query_param":"cur","page_query_param":"pg","max_records":99}}"#
+        );
+        let (full_cfg, full_cap) = parse_collector_dry_run_request(full_json.as_bytes()).unwrap();
+        assert_eq!(full_cap, 10);
+        assert_eq!(full_cfg.preset, "generic_rest");
+        assert!(parse_collector_dry_run_request(b"   ").is_err());
+        assert!(parse_collector_dry_run_request(b"{bad-json").is_err());
+        assert!(parse_collector_dry_run_request(&[0xFF, 0xFE]).is_err());
+        assert!(parse_collector_dry_run_request(b"not valid toml = [[[").is_err());
+        assert!(parse_collector_dry_run_request(br#"{"config_toml":"bad = [[["}"#).is_err());
+        assert!(parse_collector_dry_run_request(br#"{"url":"ftp://bad"}"#).is_err());
+
+        let err502 = dry_run_collector(
+            &RestCollectorConfig {
+                preset: "generic_rest".to_owned(),
+                url: format!("http://{addr}/empty-err"),
+                ..Default::default()
+            },
+            5,
+        )
+        .await;
+        assert!(!err502.ok);
+        assert_eq!(err502.status_code, 502);
+
+        let bad_tls = dry_run_collector(
+            &RestCollectorConfig {
+                preset: "generic_rest".to_owned(),
+                url: format!("http://{addr}/cloudflare"),
+                tls: ClientTlsConfig {
+                    ca_path: "/nonexistent/hallow/ca.pem".to_owned(),
+                    ..Default::default()
+                },
+                ..Default::default()
+            },
+            5,
+        )
+        .await;
+        assert!(!bad_tls.ok);
+
+        let conn_refused = dry_run_collector(
+            &RestCollectorConfig {
+                preset: "generic_rest".to_owned(),
+                url: "http://127.0.0.1:1/unreachable".to_owned(),
+                ..Default::default()
+            },
+            5,
+        )
+        .await;
+        assert!(!conn_refused.ok);
+
+        let oauth_fail = dry_run_collector(
+            &RestCollectorConfig {
+                preset: "wiz".to_owned(),
+                url: format!("http://{addr}/wiz"),
+                ..Default::default()
+            },
+            5,
+        )
+        .await;
+        assert!(!oauth_fail.ok);
+
+        srv.abort();
     }
 }

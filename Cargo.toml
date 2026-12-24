@@ -1,6 +1,6 @@
 [package]
 name = "hallow"
-version = "0.13.0"
+version = "0.14.0"
 edition = "2024"
 rust-version = "1.97"
 license = "Apache-2.0"
@@ -15,6 +15,7 @@ exclude = ["benchmarks/", "fuzz/", "examples/", "scripts/", "ui/node_modules/", 
 [features]
 default = ["hw-accel"]
 hw-accel = ["dep:mimalloc"]
+fips = ["rustls/fips", "tokio-rustls/fips", "hyper-rustls/fips"]
 
 [dependencies]
 aes = "0.9"

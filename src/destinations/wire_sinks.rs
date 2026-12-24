@@ -1178,8 +1178,33 @@ mod tests {
             WireDeliverOutcome::Delivered { events: 1, .. }
         ));
         broker.await.unwrap();
-        let seen = received.lock().unwrap();
-        assert!(seen.contains("PUB telemetry.checkout.ERROR "));
-        assert!(seen.contains("card fail"));
+        {
+            let seen = received.lock().unwrap();
+            assert!(seen.contains("PUB telemetry.checkout.ERROR "));
+            assert!(seen.contains("card fail"));
+        }
+
+        // Exercise interpolated Kafka topic + TLS connect error branch cleanly
+        let bad_tls_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let bad_tls_addr = bad_tls_listener.local_addr().unwrap();
+        let dropper = tokio::spawn(async move {
+            if let Ok((s, _)) = bad_tls_listener.accept().await {
+                drop(s);
+            }
+        });
+        let kafka_tls_cfg = DestinationConfig {
+            name: "kafka-tls".to_owned(),
+            kind: crate::destinations::DestinationKind::Kafka,
+            endpoint: bad_tls_addr.to_string(),
+            topic: "logs-${service}-${severity}-${missing}".to_owned(),
+            tls_enabled: true,
+            timeout_ms: 500,
+            ..Default::default()
+        };
+        assert!(matches!(
+            send_kafka_batch(&kafka_tls_cfg, &wire).await,
+            WireDeliverOutcome::Failed(_)
+        ));
+        let _ = dropper.await;
     }
 }
