@@ -2094,7 +2094,7 @@ fn process_log_shard_batch(
     folder: &mut DrainLogFolder,
     framer: &mut LogBatchFramer,
     tx_ctx: &mut LogShardTransformCtx,
-    exporter: &HotExporterHandle,
+    pending_out: &mut Vec<(Bytes, usize)>,
     metrics: &RuntimeMetrics,
 ) {
     let active = tx_ctx.is_active();
@@ -2104,13 +2104,9 @@ fn process_log_shard_batch(
             folder.ingest_log(&log, now_ns, &mut |ev| {
                 framer.push(&ev);
                 if framer.should_flush()
-                    && let Some((out, count)) = framer.take_batch()
+                    && let Some(item) = framer.take_batch()
                 {
-                    let _ = exporter.try_enqueue(ExportJob {
-                        kind: ExportKind::Logs,
-                        payload: out,
-                        item_count: count,
-                    });
+                    pending_out.push(item);
                 }
             });
             return;
@@ -2183,13 +2179,9 @@ fn process_log_shard_batch(
         folder.ingest_log(&transformed, now_ns, &mut |ev| {
             framer.push(&ev);
             if framer.should_flush()
-                && let Some((out, count)) = framer.take_batch()
+                && let Some(item) = framer.take_batch()
             {
-                let _ = exporter.try_enqueue(ExportJob {
-                    kind: ExportKind::Logs,
-                    payload: out,
-                    item_count: count,
-                });
+                pending_out.push(item);
             }
         });
     });
@@ -2217,6 +2209,7 @@ fn spawn_log_worker(
         let origin = Instant::now();
         let mut framer = LogBatchFramer::new(batch_max);
         let mut tx_ctx = LogShardTransformCtx::new(Arc::clone(&transform_rx.borrow_and_update()));
+        let mut pending_out: Vec<(Bytes, usize)> = Vec::with_capacity(16);
         let mut prev_logs = LogFolderStats::default();
         let mut batches_since_sync = 0u32;
         let mut tick_interval = tokio::time::interval(tick_dur);
@@ -2243,11 +2236,14 @@ fn spawn_log_worker(
                         &mut folder,
                         &mut framer,
                         &mut tx_ctx,
-                        &exporter,
+                        &mut pending_out,
                         &metrics,
                     );
                     batches_since_sync += 1;
-                    for _ in 0..31 {
+                    for _ in 0..7 {
+                        if pending_out.len() >= 4 {
+                            break;
+                        }
                         let Ok(next) = log_rx.try_recv() else {
                             break;
                         };
@@ -2257,18 +2253,23 @@ fn spawn_log_worker(
                             &mut folder,
                             &mut framer,
                             &mut tx_ctx,
-                            &exporter,
+                            &mut pending_out,
                             &metrics,
                         );
                         batches_since_sync += 1;
                     }
                     // Flush immediate first-occurrence alerts without waiting on a timer (< 1ms alert latency)!
-                    if let Some((payload, count)) = framer.take_batch() {
-                        let _ = exporter.try_enqueue(ExportJob {
-                            kind: ExportKind::Logs,
-                            payload,
-                            item_count: count,
-                        });
+                    if let Some(item) = framer.take_batch() {
+                        pending_out.push(item);
+                    }
+                    for (payload, count) in pending_out.drain(..) {
+                        let _ = exporter
+                            .enqueue_backpressured(ExportJob {
+                                kind: ExportKind::Logs,
+                                payload,
+                                item_count: count,
+                            })
+                            .await;
                     }
                     if batches_since_sync >= 64 {
                         batches_since_sync = 0;
@@ -2280,21 +2281,22 @@ fn spawn_log_worker(
                     folder.tick(now_ns, &mut |ev| {
                         framer.push(&ev);
                         if framer.should_flush()
-                            && let Some((payload, count)) = framer.take_batch()
+                            && let Some(item) = framer.take_batch()
                         {
-                            let _ = exporter.try_enqueue(ExportJob {
+                            pending_out.push(item);
+                        }
+                    });
+                    if let Some(item) = framer.take_batch() {
+                        pending_out.push(item);
+                    }
+                    for (payload, count) in pending_out.drain(..) {
+                        let _ = exporter
+                            .enqueue_backpressured(ExportJob {
                                 kind: ExportKind::Logs,
                                 payload,
                                 item_count: count,
-                            });
-                        }
-                    });
-                    if let Some((payload, count)) = framer.take_batch() {
-                        let _ = exporter.try_enqueue(ExportJob {
-                            kind: ExportKind::Logs,
-                            payload,
-                            item_count: count,
-                        });
+                            })
+                            .await;
                     }
                     if let Some(metrics_payload) = tx_ctx.vm.flush_metrics_otlp(unix_now_ns()) {
                         let _ = exporter.try_enqueue(ExportJob {
@@ -2324,11 +2326,12 @@ fn spawn_log_worker(
             &exporter,
             &metrics,
             &mut prev_logs,
-        );
+        )
+        .await;
     })
 }
 
-fn drain_log_shard(
+async fn drain_log_shard(
     shard_idx: usize,
     folder: &mut DrainLogFolder,
     framer: &mut LogBatchFramer,
@@ -2336,24 +2339,26 @@ fn drain_log_shard(
     metrics: &RuntimeMetrics,
     prev_logs: &mut LogFolderStats,
 ) {
+    let mut pending = Vec::new();
     folder.drain_all(&mut |ev| {
         framer.push(&ev);
         if framer.should_flush()
-            && let Some((payload, count)) = framer.take_batch()
+            && let Some(item) = framer.take_batch()
         {
-            let _ = exporter.try_enqueue(ExportJob {
+            pending.push(item);
+        }
+    });
+    if let Some(item) = framer.take_batch() {
+        pending.push(item);
+    }
+    for (payload, count) in pending {
+        let _ = exporter
+            .enqueue_backpressured(ExportJob {
                 kind: ExportKind::Logs,
                 payload,
                 item_count: count,
-            });
-        }
-    });
-    if let Some((payload, count)) = framer.take_batch() {
-        let _ = exporter.try_enqueue(ExportJob {
-            kind: ExportKind::Logs,
-            payload,
-            item_count: count,
-        });
+            })
+            .await;
     }
     metrics.sync_log_shard(shard_idx, prev_logs, &folder.stats());
 }

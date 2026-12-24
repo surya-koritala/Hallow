@@ -100,19 +100,35 @@ pub fn tokenize_log_body(body: &[u8]) -> TokenizedLog<'_> {
 
     let mut pos = 0usize;
     let total = capped.len();
+    let is_json = capped.first() == Some(&b'{');
 
     while pos < total && out.len < MAX_LOG_TOKENS {
-        // Fast skip leading whitespace.
-        while pos < total && matches!(capped[pos], b' ' | b'\t' | b'\n' | b'\r') {
-            pos += 1;
+        // Fast skip leading delimiters.
+        if is_json {
+            while pos < total
+                && matches!(
+                    capped[pos],
+                    b' ' | b'\t' | b'\n' | b'\r' | b',' | b'{' | b'}'
+                )
+            {
+                pos += 1;
+            }
+        } else {
+            while pos < total && matches!(capped[pos], b' ' | b'\t' | b'\n' | b'\r') {
+                pos += 1;
+            }
         }
         if pos >= total {
             break;
         }
 
-        // SIMD scan for the next whitespace boundary (`' '`, `'\t'`, `'\n'`).
+        // SIMD scan for the next boundary.
         let rest = &capped[pos..];
-        let rel_end = memchr::memchr3(b' ', b'\t', b'\n', rest).unwrap_or(rest.len());
+        let rel_end = if is_json {
+            memchr::memchr3(b',', b'}', b'\n', rest).unwrap_or(rest.len())
+        } else {
+            memchr::memchr3(b' ', b'\t', b'\n', rest).unwrap_or(rest.len())
+        };
         let raw_tok = &rest[..rel_end];
         pos += rel_end;
 
@@ -198,14 +214,15 @@ fn trim_edge_punct(mut s: &[u8]) -> &[u8] {
 
 #[inline]
 fn classify_token(tok: &[u8]) -> Token<'_> {
-    // Check structured `key=value` tokens via SIMD memchr(b'=').
-    if let Some(eq_idx) = memchr::memchr(b'=', tok)
-        && eq_idx > 0
-        && eq_idx + 1 < tok.len()
+    // Check structured `key=value` or JSON `"key":value` tokens via SIMD memchr.
+    if let Some(sep_idx) = memchr::memchr2(b'=', b':', tok)
+        && sep_idx > 0
+        && sep_idx + 1 < tok.len()
+        && !(tok[sep_idx] == b':' && is_dynamic_value(tok))
     {
-        let rhs = trim_edge_punct(&tok[eq_idx + 1..]);
+        let rhs = trim_edge_punct(&tok[sep_idx + 1..]);
         if !rhs.is_empty() && is_dynamic_value(rhs) {
-            let prefix = &tok[..=eq_idx];
+            let prefix = &tok[..=sep_idx];
             return Token {
                 bytes: prefix,
                 kind: TokenKind::KeyWildcard,
@@ -884,13 +901,21 @@ fn compute_template_id(prefix: PrefixKey, tokens: &[Token<'_>], seq: u64) -> u64
     mix64(h ^ seq)
 }
 
-/// Re-frames emitted OTLP `LogRecord`s into valid `ExportLogsServiceRequest` protobuf batches,
-/// appending `hallow.dedup.count` and `hallow.template_id` attributes on folded summaries.
+/// Re-frames emitted OTLP `LogRecord`s into compact, valid `ExportLogsServiceRequest`
+/// protobuf batches, coalescing consecutive records sharing identical `(resource, scope)`
+/// with zero per-record heap allocations and exact-sized output `Bytes`.
 #[derive(Debug)]
 pub struct LogBatchFramer {
     max_records: usize,
     count: usize,
     buf: Vec<u8>,
+    cur_resource: Vec<u8>,
+    cur_scope: Vec<u8>,
+    cur_records: Vec<u8>,
+    has_group: bool,
+    rec_scratch: Vec<u8>,
+    sl_scratch: Vec<u8>,
+    rl_scratch: Vec<u8>,
 }
 
 impl LogBatchFramer {
@@ -899,47 +924,70 @@ impl LogBatchFramer {
         Self {
             max_records: max_records.max(1),
             count: 0,
-            buf: Vec::with_capacity(16 * 1024),
+            buf: Vec::with_capacity(64 * 1024),
+            cur_resource: Vec::with_capacity(128),
+            cur_scope: Vec::with_capacity(64),
+            cur_records: Vec::with_capacity(64 * 1024),
+            has_group: false,
+            rec_scratch: Vec::with_capacity(1024),
+            sl_scratch: Vec::with_capacity(64 * 1024),
+            rl_scratch: Vec::with_capacity(64 * 1024),
         }
+    }
+
+    fn flush_current_group(&mut self) {
+        if !self.has_group || self.cur_records.is_empty() {
+            self.has_group = false;
+            self.cur_records.clear();
+            return;
+        }
+        self.sl_scratch.clear();
+        if !self.cur_scope.is_empty() {
+            append_len_field(1, &self.cur_scope, &mut self.sl_scratch);
+        }
+        self.sl_scratch.extend_from_slice(&self.cur_records);
+
+        self.rl_scratch.clear();
+        if !self.cur_resource.is_empty() {
+            append_len_field(1, &self.cur_resource, &mut self.rl_scratch);
+        }
+        append_len_field(2, &self.sl_scratch, &mut self.rl_scratch);
+        append_len_field(1, &self.rl_scratch, &mut self.buf);
+
+        self.cur_records.clear();
+        self.has_group = false;
     }
 
     /// Push one emitted log record into the current outbound OTLP `ExportLogsServiceRequest`.
     pub fn push(&mut self, log: &EmittedLog<'_>) {
-        // Build LogRecord payload (either untouched wire slice or wire slice + summary attributes).
-        let mut record_buf;
-        let record_bytes: &[u8] = if let Some((template_id, dedup_count)) = log.folded_summary {
-            record_buf = Vec::with_capacity(log.raw_log_record.len() + 96);
-            record_buf.extend_from_slice(log.raw_log_record);
+        if !self.has_group
+            || self.cur_resource.as_slice() != log.raw_resource
+            || self.cur_scope.as_slice() != log.raw_scope
+        {
+            self.flush_current_group();
+            self.cur_resource.clear();
+            self.cur_resource.extend_from_slice(log.raw_resource);
+            self.cur_scope.clear();
+            self.cur_scope.extend_from_slice(log.raw_scope);
+            self.has_group = true;
+        }
+
+        if let Some((template_id, dedup_count)) = log.folded_summary {
+            self.rec_scratch.clear();
+            self.rec_scratch.extend_from_slice(log.raw_log_record);
             append_kv_int(
                 6,
                 b"hallow.dedup.count",
                 dedup_count.cast_signed(),
-                &mut record_buf,
+                &mut self.rec_scratch,
             );
             let mut hex_buf = [0u8; 16];
             format_hex_u64(template_id, &mut hex_buf);
-            append_kv_str(6, b"hallow.template_id", &hex_buf, &mut record_buf);
-            &record_buf
+            append_kv_str(6, b"hallow.template_id", &hex_buf, &mut self.rec_scratch);
+            append_len_field(2, &self.rec_scratch, &mut self.cur_records);
         } else {
-            log.raw_log_record
-        };
-
-        // ScopeLogs: field 1 = scope (optional), field 2 = log_records
-        let mut sl = Vec::with_capacity(log.raw_scope.len() + record_bytes.len() + 16);
-        if !log.raw_scope.is_empty() {
-            append_len_field(1, log.raw_scope, &mut sl);
+            append_len_field(2, log.raw_log_record, &mut self.cur_records);
         }
-        append_len_field(2, record_bytes, &mut sl);
-
-        // ResourceLogs: field 1 = resource (optional), field 2 = scope_logs
-        let mut rl = Vec::with_capacity(log.raw_resource.len() + sl.len() + 16);
-        if !log.raw_resource.is_empty() {
-            append_len_field(1, log.raw_resource, &mut rl);
-        }
-        append_len_field(2, &sl, &mut rl);
-
-        // ExportLogsServiceRequest: field 1 = resource_logs
-        append_len_field(1, &rl, &mut self.buf);
         self.count += 1;
     }
 
@@ -949,17 +997,17 @@ impl LogBatchFramer {
         self.count >= self.max_records
     }
 
-    /// Take the encoded `ExportLogsServiceRequest` wire bytes and reset the buffer.
+    /// Take the exact-sized encoded `ExportLogsServiceRequest` wire bytes while retaining
+    /// pre-allocated scratch buffers for zero-growth steady-state reuse.
     pub fn take_batch(&mut self) -> Option<(Bytes, usize)> {
         if self.count == 0 {
             return None;
         }
+        self.flush_current_group();
         let count = self.count;
         self.count = 0;
-        let out = Bytes::from(std::mem::replace(
-            &mut self.buf,
-            Vec::with_capacity(16 * 1024),
-        ));
+        let out = Bytes::copy_from_slice(&self.buf);
+        self.buf.clear();
         Some((out, count))
     }
 }

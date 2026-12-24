@@ -15,11 +15,18 @@ use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
-use tokio::sync::mpsc;
+use tokio::sync::{OwnedSemaphorePermit, Semaphore, mpsc};
 use tokio::task::JoinSet;
 use tokio::time::timeout;
 
-const MAX_IN_FLIGHT_EXPORTS: usize = 8;
+const MAX_IN_FLIGHT_EXPORTS: usize = 16;
+const OUTBOUND_LOG_BYTE_BUDGET: usize = 32 * 1024 * 1024;
+
+#[derive(Debug)]
+struct QueuedExport {
+    job: ExportJob,
+    _permit: Option<OwnedSemaphorePermit>,
+}
 
 static EXPORT_FAIL_LOG: RateLimitedLog = RateLimitedLog::new();
 static WAL_SPILL_LOG: RateLimitedLog = RateLimitedLog::new();
@@ -95,9 +102,10 @@ impl std::fmt::Debug for PreparedExporterTls {
 /// Non-blocking handle to enqueue batches into isolated per-signal hot OTLP exporter workers.
 #[derive(Debug, Clone)]
 pub struct HotExporterHandle {
-    traces_tx: mpsc::Sender<ExportJob>,
-    metrics_tx: mpsc::Sender<ExportJob>,
-    logs_tx: mpsc::Sender<ExportJob>,
+    traces_tx: mpsc::Sender<QueuedExport>,
+    metrics_tx: mpsc::Sender<QueuedExport>,
+    logs_tx: mpsc::Sender<QueuedExport>,
+    log_byte_budget: Arc<Semaphore>,
     traces_client: ReloadableHttpClient,
     metrics_client: ReloadableHttpClient,
     logs_client: ReloadableHttpClient,
@@ -109,12 +117,64 @@ impl HotExporterHandle {
     /// and that signal's queue is full, increments `dropped_queue_full` and returns `false`
     /// without stalling ingress or affecting the other two telemetry signals.
     pub fn try_enqueue(&self, job: ExportJob) -> bool {
-        let tx = match job.kind {
-            ExportKind::Traces => &self.traces_tx,
-            ExportKind::Metrics => &self.metrics_tx,
-            ExportKind::Logs => &self.logs_tx,
+        let (tx, permit) = match job.kind {
+            ExportKind::Traces => (&self.traces_tx, None),
+            ExportKind::Metrics => (&self.metrics_tx, None),
+            ExportKind::Logs => {
+                let cost = u32::try_from(job.payload.len().clamp(1, OUTBOUND_LOG_BYTE_BUDGET))
+                    .unwrap_or(u32::MAX);
+                let Ok(p) = Arc::clone(&self.log_byte_budget).try_acquire_many_owned(cost) else {
+                    self.metrics
+                        .dropped_queue_full
+                        .fetch_add(1, Ordering::Relaxed);
+                    return false;
+                };
+                (&self.logs_tx, Some(p))
+            }
         };
-        if tx.try_send(job).is_ok() {
+        if tx
+            .try_send(QueuedExport {
+                job,
+                _permit: permit,
+            })
+            .is_ok()
+        {
+            true
+        } else {
+            self.metrics
+                .dropped_queue_full
+                .fetch_add(1, Ordering::Relaxed);
+            false
+        }
+    }
+
+    /// Backpressured async enqueue bounding total queued + in-flight outbound log payload bytes
+    /// to `OUTBOUND_LOG_BYTE_BUDGET` (`32 MiB`) so tight `MemoryMax` containers never OOM under
+    /// sustained multi-million-log transform bursts.
+    pub async fn enqueue_backpressured(&self, job: ExportJob) -> bool {
+        let (tx, permit) = match job.kind {
+            ExportKind::Traces => (&self.traces_tx, None),
+            ExportKind::Metrics => (&self.metrics_tx, None),
+            ExportKind::Logs => {
+                let cost = u32::try_from(job.payload.len().clamp(1, OUTBOUND_LOG_BYTE_BUDGET))
+                    .unwrap_or(u32::MAX);
+                let Ok(p) = Arc::clone(&self.log_byte_budget)
+                    .acquire_many_owned(cost)
+                    .await
+                else {
+                    return false;
+                };
+                (&self.logs_tx, Some(p))
+            }
+        };
+        if tx
+            .send(QueuedExport {
+                job,
+                _permit: permit,
+            })
+            .await
+            .is_ok()
+        {
             true
         } else {
             self.metrics
@@ -217,9 +277,10 @@ pub fn try_spawn_hot_exporter(
         ReloadableHttpClient::new(&logs_cfg.tls, logs_cfg.protocol == ExportProtocol::Grpc)?;
 
     let cap = cfg.queue_capacity.max(1);
-    let (traces_tx, traces_rx) = mpsc::channel::<ExportJob>(cap);
-    let (metrics_tx, metrics_rx) = mpsc::channel::<ExportJob>(cap);
-    let (logs_tx, logs_rx) = mpsc::channel::<ExportJob>(cap);
+    let (traces_tx, traces_rx) = mpsc::channel::<QueuedExport>(cap);
+    let (metrics_tx, metrics_rx) = mpsc::channel::<QueuedExport>(cap);
+    let (logs_tx, logs_rx) = mpsc::channel::<QueuedExport>(cap);
+    let log_byte_budget = Arc::new(Semaphore::new(OUTBOUND_LOG_BYTE_BUDGET));
     let metrics = Arc::new(ExporterMetrics::default());
 
     let (traces_wal, metrics_wal, logs_wal) = open_signal_wals(&cfg.wal, &metrics.wal)?;
@@ -262,6 +323,7 @@ pub fn try_spawn_hot_exporter(
             traces_tx,
             metrics_tx,
             logs_tx,
+            log_byte_budget,
             traces_client,
             metrics_client,
             logs_client,
@@ -380,7 +442,7 @@ fn handle_export_outcome(
 fn spawn_signal_worker(
     target: ResolvedSignalExport,
     client_holder: ReloadableHttpClient,
-    mut rx: mpsc::Receiver<ExportJob>,
+    mut rx: mpsc::Receiver<QueuedExport>,
     mut wal: Option<DiskWal>,
     replay_interval: Duration,
     task_metrics: Arc<ExporterMetrics>,
@@ -403,7 +465,7 @@ fn spawn_signal_worker(
         let req_timeout = target.timeout.as_duration();
         let mut replay_tick = tokio::time::interval(replay_interval);
         replay_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
-        let mut in_flight: JoinSet<(ExportJob, bool)> = JoinSet::new();
+        let mut in_flight: JoinSet<(QueuedExport, bool)> = JoinSet::new();
         let mut rx_closed = false;
 
         loop {
@@ -412,7 +474,7 @@ fn spawn_signal_worker(
             }
             tokio::select! {
                 maybe_job = rx.recv(), if !rx_closed && in_flight.len() < MAX_IN_FLIGHT_EXPORTS => {
-                    let Some(job) = maybe_job else {
+                    let Some(queued) = maybe_job else {
                         rx_closed = true;
                         continue;
                     };
@@ -434,17 +496,17 @@ fn spawn_signal_worker(
                             &hdrs,
                             req_timeout,
                             max_retries,
-                            &job,
+                            &queued.job,
                             &m,
                             &mut task_jitter,
                         )
                         .await;
-                        (job, ok)
+                        (queued, ok)
                     });
                 }
                 Some(joined) = in_flight.join_next(), if !in_flight.is_empty() => {
-                    if let Ok((job, ok)) = joined {
-                        handle_export_outcome(&job, ok, &mut wal, &base_url, &task_metrics);
+                    if let Ok((queued, ok)) = joined {
+                        handle_export_outcome(&queued.job, ok, &mut wal, &base_url, &task_metrics);
                     }
                 }
                 _ = replay_tick.tick(), if !rx_closed && in_flight.is_empty() && wal.as_ref().is_some_and(DiskWal::has_pending) => {
