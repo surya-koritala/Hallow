@@ -2,6 +2,7 @@
 //! RBAC/OIDC Auth, Hash-Chained Audit Log, Secrets Resolver, Fleet Manager,
 //! and Embedded `SolidJS` Web Console (`#![forbid(unsafe_code)]`, 0 heavy crates).
 
+pub mod auth;
 pub mod preview;
 
 use crate::config::ClientTlsConfig;
