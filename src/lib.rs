@@ -17,6 +17,7 @@ pub mod pii;
 pub mod pipeline;
 pub mod red;
 pub mod server;
+pub mod sources;
 pub mod tape;
 pub mod tls;
 pub mod wal;
