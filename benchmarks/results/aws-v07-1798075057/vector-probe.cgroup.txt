@@ -1,0 +1,19 @@
+UNIT=bench-vector-probe
+ACTIVE=active
+RESULT=success
+MEMORY_PEAK_BYTES=68083712
+MEM_EVENT_low 0
+MEM_EVENT_high 0
+MEM_EVENT_max 0
+MEM_EVENT_oom 0
+MEM_EVENT_oom_kill 0
+MEM_EVENT_oom_group_kill 0
+CPU_usage_usec 247373
+CPU_user_usec 217688
+CPU_system_usec 29684
+CPU_nice_usec 0
+CPU_nr_periods 0
+CPU_nr_throttled 0
+CPU_throttled_usec 0
+CPU_nr_bursts 0
+CPU_burst_usec 0

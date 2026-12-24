@@ -1,0 +1,17 @@
+{
+  "mode": "transform-logs",
+  "protocol": "http",
+  "total_records_sent": 500000,
+  "total_batches_sent": 1000,
+  "elapsed_ms": 151,
+  "throughput_records_per_sec": 3311258.3,
+  "latency_p50_us": 620,
+  "latency_p95_us": 1538,
+  "latency_p99_us": 1700,
+  "backpressure_retries": 498,
+  "failed_requests": 0,
+  "sink_received_batches": 900,
+  "sink_received_records": 450000,
+  "sink_received_bytes": 217978900,
+  "raw_pii_leaks": 0
+}

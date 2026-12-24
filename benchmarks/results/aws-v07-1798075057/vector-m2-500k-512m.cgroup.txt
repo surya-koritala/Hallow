@@ -1,0 +1,19 @@
+UNIT=bench-vector-m2-500k-512m
+ACTIVE=active
+RESULT=success
+MEMORY_PEAK_BYTES=266788864
+MEM_EVENT_low 0
+MEM_EVENT_high 0
+MEM_EVENT_max 0
+MEM_EVENT_oom 0
+MEM_EVENT_oom_kill 0
+MEM_EVENT_oom_group_kill 0
+CPU_usage_usec 10440614
+CPU_user_usec 10106109
+CPU_system_usec 334505
+CPU_nice_usec 0
+CPU_nr_periods 0
+CPU_nr_throttled 0
+CPU_throttled_usec 0
+CPU_nr_bursts 0
+CPU_burst_usec 0

@@ -2,8 +2,8 @@ apiVersion: v2
 name: hallow
 description: Ultra-fast Rust telemetry router that cuts Datadog, Splunk, and OTel bills up to 95%.
 type: application
-version: 0.6.0
-appVersion: "0.6.0"
+version: 0.7.0
+appVersion: "0.7.0"
 home: https://github.com/surya-koritala/Hallow
 sources:
   - https://github.com/surya-koritala/Hallow

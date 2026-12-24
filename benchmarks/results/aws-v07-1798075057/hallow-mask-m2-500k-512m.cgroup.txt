@@ -1,0 +1,39 @@
+UNIT=bench-hallow-mask-m2-500k-512m
+ACTIVE=active
+RESULT=success
+MEMORY_PEAK_BYTES=315936768
+MEM_EVENT_low 0
+MEM_EVENT_high 0
+MEM_EVENT_max 0
+MEM_EVENT_oom 0
+MEM_EVENT_oom_kill 0
+MEM_EVENT_oom_group_kill 0
+CPU_usage_usec 1889336
+CPU_user_usec 1745582
+CPU_system_usec 143753
+CPU_nice_usec 0
+CPU_nr_periods 0
+CPU_nr_throttled 0
+CPU_throttled_usec 0
+CPU_nr_bursts 0
+CPU_burst_usec 0
+hallow_logs_ingested_total 450000
+hallow_logs_emitted_immediate_total 450000
+hallow_logs_folded_suppressed_total 0
+hallow_logs_summaries_emitted_total 0
+hallow_logs_templates_active 0
+hallow_logs_templates_evicted_total 0
+hallow_pii_events_scanned_total 450000
+hallow_pii_fields_scanned_total 2700000
+hallow_pii_redactions_total 1800000
+hallow_pii_fields_dropped_total 0
+hallow_lookup_csv_hits_total 450000
+hallow_lookup_csv_misses_total 0
+hallow_lookup_geoip_hits_total 0
+hallow_lookup_geoip_misses_total 0
+hallow_lookup_ioc_hits_total 0
+hallow_pipeline_events_in_total 500000
+hallow_pipeline_events_transformed_total 450000
+hallow_pipeline_events_dropped_total 50000
+hallow_pipeline_events_suppressed_total 0
+hallow_pipeline_metric_points_total 0

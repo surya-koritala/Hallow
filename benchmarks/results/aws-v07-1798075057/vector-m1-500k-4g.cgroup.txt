@@ -1,0 +1,19 @@
+UNIT=bench-vector-m1-500k-4g
+ACTIVE=active
+RESULT=success
+MEMORY_PEAK_BYTES=261971968
+MEM_EVENT_low 0
+MEM_EVENT_high 0
+MEM_EVENT_max 0
+MEM_EVENT_oom 0
+MEM_EVENT_oom_kill 0
+MEM_EVENT_oom_group_kill 0
+CPU_usage_usec 9985336
+CPU_user_usec 9513667
+CPU_system_usec 471669
+CPU_nice_usec 0
+CPU_nr_periods 0
+CPU_nr_throttled 0
+CPU_throttled_usec 0
+CPU_nr_bursts 0
+CPU_burst_usec 0

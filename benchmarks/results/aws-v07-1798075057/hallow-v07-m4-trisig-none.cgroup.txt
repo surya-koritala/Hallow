@@ -1,0 +1,10 @@
+MEMORY_PEAK_BYTES=610193408
+usage_usec 2390341
+user_usec 1957607
+system_usec 432734
+nice_usec 0
+nr_periods 0
+nr_throttled 0
+throttled_usec 0
+nr_bursts 0
+burst_usec 0
