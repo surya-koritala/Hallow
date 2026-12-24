@@ -1,4 +1,4 @@
-//! Hallow: ultra-fast Rust telemetry router that cuts Datadog, Splunk, and `OTel` bills up to 95%.
+//! Hallow: ultra-fast telemetry router that cuts observability & SIEM bills up to 95%.
 
 #![forbid(unsafe_code)]
 
@@ -44,7 +44,7 @@ pub fn version_banner() -> String {
 #[command(
     name = "hallow",
     version = VERSION,
-    about = "Ultra-fast Rust telemetry router that cuts Datadog, Splunk, and OTel bills up to 95%."
+    about = "Ultra-fast telemetry router that cuts observability & SIEM bills up to 95%."
 )]
 struct Cli {
     #[command(subcommand)]

@@ -7,7 +7,7 @@
 </p>
 
 <p align="center">
-  <strong>Ultra-fast Rust telemetry router that cuts Datadog, Splunk, and OTel bills up to 95%.</strong>
+  <strong>Ultra-fast telemetry router that cuts observability &amp; SIEM bills up to 95%.</strong>
 </p>
 
 <p align="center">
