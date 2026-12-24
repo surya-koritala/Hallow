@@ -257,3 +257,15 @@ enabled = false
 # targets = ["clickhouse_logs", "loki_logs"]
 # pool_mode = "fanout" # fanout | weighted | failover
 # final_route = true
+
+# [control_plane]
+# # Attach this worker node to a Hallow Fleet Leader (`hallow leader --bind 0.0.0.0:9095`)
+# enabled = false
+# leader_url = "http://127.0.0.1:9095"
+# worker_group = "prod-us-east"
+# worker_id = "worker-01"
+# auth_token_env = "HALLOW_LEADER_TOKEN"
+# signing_secret_env = "HALLOW_BUNDLE_SIGNING_SECRET"
+# heartbeat_interval_ms = 2000
+# ui_enabled = true
+# capture_capacity = 512

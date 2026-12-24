@@ -20,11 +20,11 @@ export default defineConfig({
     assetsInlineLimit: 0,
     rollupOptions: {
       output: {
-        entryFileNames: 'assets/app.js',
+        entryFileNames: 'assets/hallow-ui.js',
         chunkFileNames: 'assets/[name].js',
         assetFileNames: (info) =>
           info.name && info.name.endsWith('.css')
-            ? 'assets/app.css'
+            ? 'assets/hallow-ui.css'
             : 'assets/[name][extname]',
       },
     },

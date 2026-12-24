@@ -317,6 +317,10 @@ pub struct WorkerGroupState {
 pub struct WorkerDestSnapshot {
     pub name: String,
     pub kind: String,
+    pub endpoint: String,
+    pub resource: String,
+    pub compression: String,
+    pub dlq_uri: String,
     pub events_sent: u64,
     pub batches_sent: u64,
     pub bytes_sent: u64,
@@ -389,6 +393,14 @@ impl WorkerHeartbeat {
             push_json_str(&mut out, &d.name);
             out.push_str(",\"kind\":");
             push_json_str(&mut out, &d.kind);
+            out.push_str(",\"endpoint\":");
+            push_json_str(&mut out, &d.endpoint);
+            out.push_str(",\"resource\":");
+            push_json_str(&mut out, &d.resource);
+            out.push_str(",\"compression\":");
+            push_json_str(&mut out, &d.compression);
+            out.push_str(",\"dlq_uri\":");
+            push_json_str(&mut out, &d.dlq_uri);
             let _ = write!(
                 out,
                 ",\"events_sent\":{},\"batches_sent\":{},\"bytes_sent\":{},\"failures\":{},\"dlq_written\":{},\"dlq_replayed\":{},\"failovers\":{}}}",
@@ -430,6 +442,10 @@ impl WorkerHeartbeat {
                     let _ = mini_json::for_each_object_field(item, |dk, dv| match dk {
                         "name" => d.name = mini_json::value_as_string(dv),
                         "kind" => d.kind = mini_json::value_as_string(dv),
+                        "endpoint" => d.endpoint = mini_json::value_as_string(dv),
+                        "resource" => d.resource = mini_json::value_as_string(dv),
+                        "compression" => d.compression = mini_json::value_as_string(dv),
+                        "dlq_uri" => d.dlq_uri = mini_json::value_as_string(dv),
                         "events_sent" => d.events_sent = parse_u64_slice(dv),
                         "batches_sent" => d.batches_sent = parse_u64_slice(dv),
                         "bytes_sent" => d.bytes_sent = parse_u64_slice(dv),
@@ -1210,6 +1226,14 @@ impl FleetManager {
                 push_json_str(&mut out, &d.name);
                 out.push_str(",\"kind\":");
                 push_json_str(&mut out, &d.kind);
+                out.push_str(",\"endpoint\":");
+                push_json_str(&mut out, &d.endpoint);
+                out.push_str(",\"resource\":");
+                push_json_str(&mut out, &d.resource);
+                out.push_str(",\"compression\":");
+                push_json_str(&mut out, &d.compression);
+                out.push_str(",\"dlq_uri\":");
+                push_json_str(&mut out, &d.dlq_uri);
                 let _ = write!(
                     out,
                     ",\"events_sent\":{},\"batches_sent\":{},\"bytes_sent\":{},\"failures\":{},\"dlq_written\":{},\"dlq_replayed\":{},\"failovers\":{}}}",
@@ -1610,6 +1634,23 @@ async fn handle_leader_req(
             }
             json_resp(StatusCode::OK, fleet.destinations_json())
         }
+        (Method::POST, "/api/v1/connections/test") => {
+            let p = match fleet.auth.authorize(req.headers(), Action::Operate, None) {
+                Ok(p) => p,
+                Err(e) => return auth_err_resp(&e),
+            };
+            let Ok(body) = read_body_bounded(req.into_body(), MAX_API_BODY_BYTES).await else {
+                return json_resp(
+                    StatusCode::BAD_REQUEST,
+                    json_error("connection test body too large"),
+                );
+            };
+            let (resp, summary) = handle_connection_test_body(&body).await;
+            fleet
+                .audit
+                .record(&p, "connection.test", "connector", "ok", &summary);
+            resp
+        }
         (Method::GET, "/api/v1/workers") => {
             if let Err(e) = fleet.auth.authorize(req.headers(), Action::Read, None) {
                 return auth_err_resp(&e);
@@ -2009,16 +2050,13 @@ async fn handle_dynamic_leader_routes(
         }
     }
 
-    // Embedded SolidJS Web Console UI (GET / and /assets/* + SPA route fallback)
-    if method == Method::GET && fleet.ui_enabled && !path.starts_with("/api/") {
-        if let Some((ct, bytes)) = ui_assets::serve_ui_asset(path) {
-            return static_asset_resp(ct, bytes, path.starts_with("/assets/"));
-        }
-        if !path.contains('.')
-            && let Some((ct, bytes)) = ui_assets::serve_ui_asset("/")
-        {
-            return static_asset_resp(ct, bytes, false);
-        }
+    // Embedded SolidJS Web Console UI (GET /, /index.html, and /assets/*)
+    if method == Method::GET
+        && fleet.ui_enabled
+        && !path.starts_with("/api/")
+        && let Some((ct, bytes)) = ui_assets::serve_ui_asset(path)
+    {
+        return static_asset_resp(ct, bytes, path.starts_with("/assets/"));
     }
 
     json_resp(StatusCode::NOT_FOUND, json_error("not found"))
@@ -2090,6 +2128,209 @@ pub async fn handle_capture_control(hub: &LiveCaptureHub, body: Incoming) -> Res
     )
 }
 
+/// Live connectivity probe outcome returned by `POST /api/v1/connections/test`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ConnectionProbeResult {
+    pub reachable: bool,
+    pub latency_ms: u64,
+    pub protocol: String,
+    pub status_code: u16,
+    pub message: String,
+}
+
+impl ConnectionProbeResult {
+    /// Serialize probe result to compact JSON.
+    pub fn to_json(&self) -> String {
+        let mut out = format!(
+            "{{\"reachable\":{},\"latency_ms\":{},\"status_code\":{},\"protocol\":",
+            self.reachable, self.latency_ms, self.status_code
+        );
+        push_json_str(&mut out, &self.protocol);
+        out.push_str(",\"message\":");
+        push_json_str(&mut out, &self.message);
+        out.push('}');
+        out
+    }
+}
+
+fn parse_probe_target(
+    kind: &str,
+    raw_endpoint: &str,
+) -> Result<(&'static str, String, String), String> {
+    let first = raw_endpoint
+        .split(',')
+        .next()
+        .map(str::trim)
+        .unwrap_or_default();
+    if first.is_empty() {
+        return Err("endpoint must not be empty".to_owned());
+    }
+    let (scheme, rest) = if let Some(r) = first.strip_prefix("https://") {
+        ("https", r)
+    } else if let Some(r) = first.strip_prefix("http://") {
+        ("http", r)
+    } else if let Some(r) = first.strip_prefix("tcp://") {
+        ("tcp", r)
+    } else if let Some(r) = first.strip_prefix("udp://") {
+        ("tcp", r)
+    } else {
+        ("tcp", first)
+    };
+
+    let (authority, path) = match rest.find('/') {
+        Some(idx) => (&rest[..idx], &rest[idx..]),
+        None => (rest, "/"),
+    };
+    let host_port = authority
+        .rsplit_once('@')
+        .map_or(authority, |(_, hp)| hp)
+        .trim();
+    if host_port.is_empty() {
+        return Err("endpoint host must not be empty".to_owned());
+    }
+
+    let has_port = if host_port.starts_with('[') {
+        host_port.contains("]:")
+    } else {
+        host_port.contains(':')
+    };
+    let addr = if has_port {
+        host_port.to_owned()
+    } else {
+        let default_port = match (scheme, kind) {
+            ("https", _) => 443,
+            ("http", _) => 80,
+            (_, "kafka") => 9092,
+            (_, "syslog") => 514,
+            (_, "splunk_s2s") => 9997,
+            (_, "clickhouse") => 8123,
+            _ => 80,
+        };
+        format!("{host_port}:{default_port}")
+    };
+    Ok((scheme, addr, path.to_owned()))
+}
+
+/// Probe live TCP (and HTTP status line for `http://`) reachability within a strict 2.5s timeout.
+pub async fn probe_connection(kind: &str, endpoint: &str) -> ConnectionProbeResult {
+    let started = std::time::Instant::now();
+    let (scheme, addr, path) = match parse_probe_target(kind, endpoint) {
+        Ok(t) => t,
+        Err(msg) => {
+            return ConnectionProbeResult {
+                reachable: false,
+                latency_ms: 0,
+                protocol: "invalid".to_owned(),
+                status_code: 0,
+                message: msg,
+            };
+        }
+    };
+
+    let conn = tokio::time::timeout(
+        Duration::from_millis(2500),
+        tokio::net::TcpStream::connect(&addr),
+    )
+    .await;
+    let latency_ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
+
+    let mut stream = match conn {
+        Ok(Ok(s)) => s,
+        Ok(Err(err)) => {
+            return ConnectionProbeResult {
+                reachable: false,
+                latency_ms,
+                protocol: scheme.to_owned(),
+                status_code: 0,
+                message: format!("TCP connect to {addr} failed: {err}"),
+            };
+        }
+        Err(_) => {
+            return ConnectionProbeResult {
+                reachable: false,
+                latency_ms,
+                protocol: scheme.to_owned(),
+                status_code: 0,
+                message: format!("Connection to {addr} timed out after 2500 ms"),
+            };
+        }
+    };
+
+    if scheme == "http" {
+        use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+        let host_hdr = addr.clone();
+        let req_bytes = format!(
+            "HEAD {path} HTTP/1.1\r\nHost: {host_hdr}\r\nUser-Agent: Hallow-Probe/{}\r\nConnection: close\r\n\r\n",
+            crate::VERSION
+        );
+        let mut status_code = 0u16;
+        if stream.write_all(req_bytes.as_bytes()).await.is_ok() {
+            let mut buf = [0u8; 256];
+            if let Ok(Ok(n)) =
+                tokio::time::timeout(Duration::from_millis(1200), stream.read(&mut buf)).await
+                && n > 0
+                && let Ok(line) = std::str::from_utf8(&buf[..n])
+            {
+                status_code = line
+                    .split_whitespace()
+                    .nth(1)
+                    .and_then(|s| s.parse::<u16>().ok())
+                    .unwrap_or(0);
+            }
+        }
+        let total_ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
+        let message = if status_code > 0 {
+            format!("HTTP {status_code} from {addr} ({total_ms} ms)")
+        } else {
+            format!("HTTP socket reachable on {addr} ({total_ms} ms)")
+        };
+        return ConnectionProbeResult {
+            reachable: true,
+            latency_ms: total_ms,
+            protocol: "http".to_owned(),
+            status_code,
+            message,
+        };
+    }
+
+    ConnectionProbeResult {
+        reachable: true,
+        latency_ms,
+        protocol: if scheme == "https" {
+            "https+tcp".to_owned()
+        } else {
+            "tcp".to_owned()
+        },
+        status_code: 0,
+        message: format!("Socket reachable on {addr} ({latency_ms} ms)"),
+    }
+}
+
+/// Handle `POST /api/v1/connections/test` body for both Leader and Standalone Worker.
+pub async fn handle_connection_test_body(body: &[u8]) -> (Response<ControlBody>, String) {
+    let mut kind = String::new();
+    let mut endpoint = String::new();
+    let _ = mini_json::for_each_object_field(body, |k, v| match k {
+        "kind" => kind = mini_json::value_as_string(v),
+        "endpoint" => endpoint = mini_json::value_as_string(v),
+        _ => {}
+    });
+    if endpoint.trim().is_empty() {
+        return (
+            json_resp(StatusCode::BAD_REQUEST, json_error("endpoint is required")),
+            "invalid empty endpoint".to_owned(),
+        );
+    }
+    let res = probe_connection(kind.trim(), endpoint.trim()).await;
+    let summary = format!(
+        "kind={} reachable={} latency_ms={}",
+        kind.trim(),
+        res.reachable,
+        res.latency_ms
+    );
+    (json_resp(StatusCode::OK, res.to_json()), summary)
+}
+
 /// Serve real `text/event-stream` SSE (`GET /api/v1/capture/stream`) tapping live traffic.
 pub fn handle_capture_sse(hub: Arc<LiveCaptureHub>, query: Option<&str>) -> Response<ControlBody> {
     let q = parse_query_params(query);
@@ -2129,7 +2370,10 @@ pub fn handle_capture_sse(hub: Arc<LiveCaptureHub>, query: Option<&str>) -> Resp
                 return;
             }
         }
-        let mut keepalive = tokio::time::interval(Duration::from_secs(15));
+        let mut keepalive = tokio::time::interval_at(
+            tokio::time::Instant::now() + Duration::from_secs(15),
+            Duration::from_secs(15),
+        );
         keepalive.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
         loop {
             tokio::select! {
@@ -2489,20 +2733,19 @@ fn sse_resp(rx: mpsc::Receiver<Bytes>) -> Response<ControlBody> {
 pub fn static_asset_resp(
     content_type: &'static str,
     bytes: &'static [u8],
-    immutable: bool,
+    _immutable: bool,
 ) -> Response<ControlBody> {
     let mut resp = Response::new(ControlBody::static_bytes(bytes));
     *resp.status_mut() = StatusCode::OK;
     resp.headers_mut()
         .insert(CONTENT_TYPE, HeaderValue::from_static(content_type));
-    resp.headers_mut().insert(
-        CACHE_CONTROL,
-        HeaderValue::from_static(if immutable {
-            "public, max-age=31536000, immutable"
-        } else {
-            "no-cache"
-        }),
-    );
+    resp.headers_mut()
+        .insert(CACHE_CONTROL, HeaderValue::from_static("no-cache"));
+    if let Ok(etag) =
+        HeaderValue::from_str(&format!("\"hallow-{}-{}\"", crate::VERSION, bytes.len()))
+    {
+        resp.headers_mut().insert(http::header::ETAG, etag);
+    }
     resp
 }
 
@@ -2562,6 +2805,23 @@ mod tests {
             role: Role::Admin,
             groups: vec!["*".to_owned()],
             auth_method: "token".to_owned(),
+        }
+    }
+
+    struct FailingSource;
+    impl WorkerTelemetrySource for FailingSource {
+        fn snapshot(&self, v: u64, s: &str, e: &str) -> WorkerHeartbeat {
+            WorkerHeartbeat {
+                worker_id: "w-bad-sig".to_owned(),
+                group: "default".to_owned(),
+                applied_version: v,
+                applied_sha256: s.to_owned(),
+                last_reload_error: e.to_owned(),
+                ..Default::default()
+            }
+        }
+        fn apply_policy_bundle(&self, _raw: &str) -> Result<(), String> {
+            Err("simulated reload failure".to_owned())
         }
     }
 
@@ -2792,5 +3052,647 @@ mod tests {
 
         leader.shutdown().await;
         alert_srv.abort();
+    }
+
+    #[tokio::test]
+    #[allow(clippy::too_many_lines)]
+    async fn leader_api_routes_capture_sse_diff_replay_and_config_errors() {
+        let dir = std::env::temp_dir().join(format!("hallow-fleet-api-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+
+        // LeaderConfig::from_file valid + invalid + missing
+        let cfg_path = dir.join("leader.toml");
+        fs::write(
+            &cfg_path,
+            "bind_addr = \"127.0.0.1:0\"\nui_enabled = true\n",
+        )
+        .unwrap();
+        let mut cfg = LeaderConfig::from_file(&cfg_path).unwrap();
+        cfg.data_dir = Some(dir.join("state"));
+        cfg.signing_secret = "sig-test".to_owned();
+        cfg.alerts.stale_worker_after_ms = 0; // force stale worker detection cleanly
+        assert!(LeaderConfig::from_file(&dir.join("missing.toml")).is_err());
+
+        // Unified line diff edge cases (deletions + huge fallback)
+        let del_diff = unified_line_diff("a", "line1\nline2\nline3\n", "b", "line1\nline3\n");
+        assert!(del_diff.contains("-line2"));
+        let huge = "x\n".repeat(2100);
+        let huge_diff = unified_line_diff("a", &huge, "b", "y\n".repeat(2100).as_str());
+        assert!(huge_diff.contains("-x") && huge_diff.contains("+y"));
+
+        let leader = start_leader(cfg).await.unwrap();
+        let base = format!("http://{}", leader.addr);
+        let client = build_http_client(&ClientTlsConfig::default(), false).unwrap();
+
+        let call = |method: Method, path: &str, body: Option<&str>| {
+            let c = client.clone();
+            let url = format!("{base}{path}");
+            let b = body.map(str::to_owned);
+            async move {
+                let req = Request::builder()
+                    .method(method)
+                    .uri(url)
+                    .body(Full::new(Bytes::from(b.unwrap_or_default())))
+                    .unwrap();
+                let resp = c.request(req).await.unwrap();
+                let st = resp.status();
+                let bytes = resp.into_body().collect().await.unwrap().to_bytes();
+                (st, String::from_utf8_lossy(&bytes).into_owned())
+            }
+        };
+
+        assert_eq!(call(Method::GET, "/healthz", None).await.0, StatusCode::OK);
+        assert_eq!(call(Method::GET, "/readyz", None).await.0, StatusCode::OK);
+        assert!(
+            call(Method::GET, "/api/v1/whoami", None)
+                .await
+                .1
+                .contains("\"mode\":\"leader\"")
+        );
+        assert!(
+            call(Method::GET, "/api/v1/overview", None)
+                .await
+                .1
+                .contains("\"mode\":\"leader\"")
+        );
+        assert!(
+            call(Method::GET, "/api/v1/destinations", None)
+                .await
+                .1
+                .contains("destinations")
+        );
+        assert!(
+            call(Method::GET, "/api/v1/workers", None)
+                .await
+                .1
+                .contains("workers")
+        );
+        assert!(
+            call(Method::GET, "/api/v1/groups", None)
+                .await
+                .1
+                .contains("default")
+        );
+        assert!(
+            call(Method::GET, "/api/v1/groups/default/bundles", None)
+                .await
+                .1
+                .contains("default")
+        );
+        assert_eq!(
+            call(Method::GET, "/api/v1/groups/nope/bundles", None)
+                .await
+                .0,
+            StatusCode::NOT_FOUND
+        );
+
+        // Raw TOML upload + invalid bundle + deploy + rollback + missing bundle 404
+        assert_eq!(
+            call(
+                Method::POST,
+                "/api/v1/groups/default/bundles",
+                Some("[pii]\nenabled = true\n")
+            )
+            .await
+            .0,
+            StatusCode::CREATED
+        );
+        assert_eq!(
+            call(
+                Method::POST,
+                "/api/v1/groups/default/bundles",
+                Some("[broken")
+            )
+            .await
+            .0,
+            StatusCode::BAD_REQUEST
+        );
+        assert_eq!(
+            call(Method::GET, "/api/v1/bundles/default/999", None)
+                .await
+                .0,
+            StatusCode::NOT_FOUND
+        );
+        assert_eq!(
+            call(Method::POST, "/api/v1/groups/default/rollback", None)
+                .await
+                .0,
+            StatusCode::BAD_REQUEST
+        );
+        assert_eq!(
+            call(Method::GET, "/api/v1/groups/default/diff?from=0&to=1", None)
+                .await
+                .0,
+            StatusCode::OK
+        );
+
+        // Heartbeat with destinations + alerts evaluate + stale worker
+        let hb = WorkerHeartbeat {
+            worker_id: "w-stale".to_owned(),
+            group: "default".to_owned(),
+            hallow_version: crate::VERSION.to_owned(),
+            destinations: vec![WorkerDestSnapshot {
+                name: "ch".to_owned(),
+                kind: "clickhouse".to_owned(),
+                endpoint: "http://127.0.0.1:8123".to_owned(),
+                resource: "default.hallow_logs".to_owned(),
+                compression: "zstd".to_owned(),
+                dlq_uri: String::new(),
+                events_sent: 10,
+                batches_sent: 1,
+                bytes_sent: 512,
+                failures: 0,
+                dlq_written: 0,
+                dlq_replayed: 0,
+                failovers: 0,
+            }],
+            ..Default::default()
+        };
+        assert_eq!(
+            call(
+                Method::POST,
+                "/api/v1/workers/heartbeat",
+                Some(&hb.to_json())
+            )
+            .await
+            .0,
+            StatusCode::OK
+        );
+        assert!(
+            call(Method::GET, "/api/v1/destinations", None)
+                .await
+                .1
+                .contains("\"ch\"")
+        );
+        assert_eq!(
+            call(Method::POST, "/api/v1/workers/heartbeat", Some("bad"))
+                .await
+                .0,
+            StatusCode::BAD_REQUEST
+        );
+        tokio::time::sleep(Duration::from_millis(10)).await;
+        assert!(
+            call(Method::POST, "/api/v1/alerts/evaluate", None)
+                .await
+                .1
+                .contains("w-stale")
+        );
+        assert!(
+            call(Method::GET, "/api/v1/alerts", None)
+                .await
+                .1
+                .contains("w-stale")
+        );
+        assert!(
+            call(Method::GET, "/api/v1/audit?limit=20", None)
+                .await
+                .1
+                .contains("entries")
+        );
+
+        // Capture control (emit + snapshot + local SSE stream)
+        let emit_body = r#"{"always_tap":true,"emit":{"signal":"logs","service":"pay","severity":17,"body":"captured-via-post"}}"#;
+        assert!(
+            call(Method::POST, "/api/v1/capture", Some(emit_body))
+                .await
+                .1
+                .contains("captured-via-post")
+        );
+        assert!(
+            call(Method::GET, "/api/v1/capture?service=pay", None)
+                .await
+                .1
+                .contains("captured-via-post")
+        );
+        assert_eq!(
+            call(Method::GET, "/api/v1/capture?regex=[bad", None)
+                .await
+                .0,
+            StatusCode::BAD_REQUEST
+        );
+        let sse_req = Request::builder()
+            .method(Method::GET)
+            .uri(format!("{base}/api/v1/capture/stream?service=pay"))
+            .body(Full::new(Bytes::new()))
+            .unwrap();
+        let mut sse_resp = client.request(sse_req).await.unwrap();
+        assert_eq!(sse_resp.status(), StatusCode::OK);
+        let f1 = sse_resp.body_mut().frame().await.unwrap().unwrap();
+        assert!(String::from_utf8_lossy(f1.data_ref().unwrap()).contains("connected"));
+        let f2 = sse_resp.body_mut().frame().await.unwrap().unwrap();
+        assert!(String::from_utf8_lossy(f2.data_ref().unwrap()).contains("captured-via-post"));
+        // Emit a real-time event AFTER subscription so live broadcast arm of handle_capture_sse executes!
+        leader
+            .fleet
+            .capture
+            .record_event("logs", 2, "pay", 17, "live-broadcast-frame", 20, vec![]);
+        let f3 = tokio::time::timeout(Duration::from_secs(3), sse_resp.body_mut().frame())
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
+        assert!(String::from_utf8_lossy(f3.data_ref().unwrap()).contains("live-broadcast-frame"));
+        drop(sse_resp);
+        assert_eq!(
+            call(Method::GET, "/api/v1/capture/stream?regex=[bad", None)
+                .await
+                .0,
+            StatusCode::BAD_REQUEST
+        );
+
+        // DLQ replay error (no admin_url) + Cold replay empty dir + invalid scheme + 404 unknown route
+        assert_eq!(
+            call(Method::POST, "/api/v1/dlq/replay", None).await.0,
+            StatusCode::BAD_REQUEST
+        );
+        let empty_lake = dir.join("lake");
+        fs::create_dir_all(&empty_lake).unwrap();
+        let replay_req = format!(
+            r#"{{"source":"file://{}","target":{{"name":"t","kind":"clickhouse","endpoint":"http://127.0.0.1:8123"}}}}"#,
+            empty_lake.display()
+        );
+        assert!(
+            call(Method::POST, "/api/v1/replay", Some(&replay_req))
+                .await
+                .1
+                .contains("rows_replayed")
+        );
+        assert_eq!(
+            call(
+                Method::POST,
+                "/api/v1/replay",
+                Some(r#"{"source":"ftp://bad","target":{"name":"t","kind":"clickhouse","endpoint":"http://127.0.0.1:8123"}}"#)
+            )
+            .await
+            .0,
+            StatusCode::BAD_REQUEST
+        );
+        // Proxy DLQ replay to unreachable worker returns 502 Bad Gateway cleanly
+        leader.fleet.record_heartbeat(WorkerHeartbeat {
+            worker_id: "w-dead-dlq".to_owned(),
+            group: "default".to_owned(),
+            admin_url: "http://127.0.0.1:1".to_owned(),
+            ..Default::default()
+        });
+        assert_eq!(
+            call(Method::POST, "/api/v1/dlq/replay?worker=w-dead-dlq", None)
+                .await
+                .0,
+            StatusCode::BAD_GATEWAY
+        );
+        // Worker sync cycle against auth-enforced leader without token handles 401 cleanly
+        let st_unauth = Arc::new(WorkerAgentState::default());
+        let src_u: Arc<dyn WorkerTelemetrySource> = Arc::new(FailingSource);
+        run_worker_sync_cycle(
+            &client,
+            &format!("http://{}", leader.addr),
+            "default",
+            None,
+            None,
+            &src_u,
+            &st_unauth,
+        )
+        .await;
+        assert_eq!(
+            call(Method::GET, "/nope", None).await.0,
+            StatusCode::NOT_FOUND
+        );
+        assert_eq!(
+            call(Method::POST, "/api/v1/replay", Some("not-valid-toml [["))
+                .await
+                .0,
+            StatusCode::BAD_REQUEST
+        );
+        assert_eq!(
+            call(Method::POST, "/api/v1/preview", Some("not-json"))
+                .await
+                .0,
+            StatusCode::BAD_REQUEST
+        );
+        assert_eq!(
+            call(
+                Method::POST,
+                "/api/v1/preview",
+                Some(r#"{"config_toml":"[broken"}"#)
+            )
+            .await
+            .0,
+            StatusCode::BAD_REQUEST
+        );
+
+        // Exercise proxy_worker_sse fallback when worker admin_url is unreachable
+        leader.fleet.record_heartbeat(WorkerHeartbeat {
+            worker_id: "w-dead-admin".to_owned(),
+            group: "auto-created-group".to_owned(),
+            admin_url: "http://127.0.0.1:1".to_owned(),
+            logs_ingested: 200,
+            logs_folded: 150,
+            ..Default::default()
+        });
+        assert!(leader.fleet.overview_json().contains("\"workers_stale\":"));
+        assert!(leader.fleet.workers_json().contains("\"stale\""));
+        assert!(!verify_bundle_hmac(
+            b"sig",
+            "default",
+            1,
+            "sha",
+            "toml",
+            "not-hex!!"
+        ));
+        assert!(
+            leader
+                .fleet
+                .deploy_bundle(&admin_principal(), "default", 1, 0)
+                .is_err()
+        );
+        assert!(
+            leader
+                .fleet
+                .deploy_bundle(&admin_principal(), "missing-grp", 1, 50)
+                .is_err()
+        );
+        assert!(
+            leader
+                .fleet
+                .deploy_bundle(&admin_principal(), "default", 99, 50)
+                .is_err()
+        );
+        assert!(
+            leader
+                .fleet
+                .rollback(&admin_principal(), "missing-grp")
+                .is_err()
+        );
+        assert!(leader.fleet.diff_versions("missing-grp", 0, 1).is_err());
+        assert!(leader.fleet.diff_versions("default", 99, 1).is_err());
+        assert!(leader.fleet.diff_versions("default", 0, 99).is_err());
+        assert!(
+            leader
+                .fleet
+                .upload_bundle(&admin_principal(), "missing-grp", "", "")
+                .is_err()
+        );
+        assert_eq!(
+            call(Method::POST, "/api/v1/groups", Some(r#"{"name":"../bad"}"#))
+                .await
+                .0,
+            StatusCode::BAD_REQUEST
+        );
+        assert_eq!(
+            call(
+                Method::POST,
+                "/api/v1/groups/default/deploy",
+                Some(r#"{"version":999,"canary_pct":50}"#)
+            )
+            .await
+            .0,
+            StatusCode::BAD_REQUEST
+        );
+        assert_eq!(
+            call(
+                Method::GET,
+                "/api/v1/groups/default/diff?from=0&to=999",
+                None
+            )
+            .await
+            .0,
+            StatusCode::BAD_REQUEST
+        );
+
+        let fb_req = Request::builder()
+            .method(Method::GET)
+            .uri(format!("{base}/api/v1/capture/stream?worker=w-dead-admin"))
+            .body(Full::new(Bytes::new()))
+            .unwrap();
+        let mut fb_resp = client.request(fb_req).await.unwrap();
+        assert_eq!(fb_resp.status(), StatusCode::OK);
+        let fb_frame = tokio::time::timeout(Duration::from_secs(3), fb_resp.body_mut().frame())
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
+        assert!(String::from_utf8_lossy(fb_frame.data_ref().unwrap()).contains("fallback"));
+        leader
+            .fleet
+            .capture
+            .record_event("logs", 1, "fb-svc", 9, "fallback-event", 14, vec![]);
+        let fb_ev = tokio::time::timeout(Duration::from_secs(3), fb_resp.body_mut().frame())
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
+        assert!(String::from_utf8_lossy(fb_ev.data_ref().unwrap()).contains("fallback-event"));
+        drop(fb_resp);
+
+        // Exercise worker agent against unreachable leader (graceful no-op)
+        let unreachable_src: Arc<dyn WorkerTelemetrySource> = Arc::new(FailingSource);
+        let st_unreach = Arc::new(WorkerAgentState::default());
+        run_worker_sync_cycle(
+            &client,
+            "http://127.0.0.1:1",
+            "default",
+            Some("tok"),
+            None,
+            &unreachable_src,
+            &st_unreach,
+        )
+        .await;
+        assert_eq!(st_unreach.applied_version.load(Ordering::Relaxed), 0);
+
+        // Exercise worker agent HMAC mismatch rejection & reload error handling
+        leader
+            .fleet
+            .deploy_bundle(&admin_principal(), "default", 1, 100)
+            .unwrap();
+        let src_arc: Arc<dyn WorkerTelemetrySource> = Arc::new(FailingSource);
+        let st_bad_sig = Arc::new(WorkerAgentState::default());
+        run_worker_sync_cycle(
+            &client,
+            &base,
+            "default",
+            None,
+            Some(b"wrong-signing-secret"),
+            &src_arc,
+            &st_bad_sig,
+        )
+        .await;
+        assert_eq!(st_bad_sig.reloads_failed.load(Ordering::Relaxed), 1);
+        assert!(st_bad_sig.last_error.lock().unwrap().contains("HMAC"));
+
+        run_worker_sync_cycle(
+            &client,
+            &base,
+            "default",
+            None,
+            Some(b"sig-test"),
+            &src_arc,
+            &st_bad_sig,
+        )
+        .await;
+        assert_eq!(st_bad_sig.reloads_failed.load(Ordering::Relaxed), 2);
+        assert!(
+            st_bad_sig
+                .last_error
+                .lock()
+                .unwrap()
+                .contains("simulated reload failure")
+        );
+
+        // Verify leader auth rejection across protected routes when auth is enforced
+        let authed_leader = start_leader(LeaderConfig {
+            bind_addr: SocketAddr::from(([127, 0, 0, 1], 0)),
+            auth: AuthConfig {
+                tokens: vec![TokenRule {
+                    subject: "a".to_owned(),
+                    token: "only-tok".to_owned(),
+                    role: Role::Admin,
+                    groups: vec!["*".to_owned()],
+                    ..Default::default()
+                }],
+                ..Default::default()
+            },
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+        let ab = format!("http://{}", authed_leader.addr);
+        for (m, p) in [
+            (Method::GET, "/api/v1/whoami"),
+            (Method::GET, "/api/v1/destinations"),
+            (Method::POST, "/api/v1/connections/test"),
+            (Method::GET, "/api/v1/workers"),
+            (Method::POST, "/api/v1/workers/heartbeat"),
+            (Method::POST, "/api/v1/preview"),
+            (Method::GET, "/api/v1/capture"),
+            (Method::POST, "/api/v1/capture"),
+            (Method::GET, "/api/v1/capture/stream"),
+            (Method::GET, "/api/v1/audit"),
+            (Method::GET, "/api/v1/alerts"),
+            (Method::POST, "/api/v1/alerts/evaluate"),
+            (Method::POST, "/api/v1/dlq/replay"),
+            (Method::POST, "/api/v1/replay"),
+            (Method::GET, "/api/v1/groups/default/bundles"),
+            (Method::GET, "/api/v1/groups/default/diff?from=0&to=1"),
+            (Method::POST, "/api/v1/groups/default/deploy"),
+            (Method::POST, "/api/v1/groups/default/rollback"),
+            (Method::GET, "/api/v1/bundles/default/1"),
+        ] {
+            let req = Request::builder()
+                .method(m)
+                .uri(format!("{ab}{p}"))
+                .body(Full::new(Bytes::new()))
+                .unwrap();
+            let resp = client.request(req).await.unwrap();
+            assert_eq!(
+                resp.status(),
+                StatusCode::UNAUTHORIZED,
+                "route {p} must enforce auth"
+            );
+        }
+
+        // Test live connection probe (HTTP reachable, TCP reachable, refused, invalid)
+        let probe_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let probe_addr = probe_listener.local_addr().unwrap();
+        let probe_srv = tokio::spawn(async move {
+            use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+            while let Ok((mut s, _)) = probe_listener.accept().await {
+                tokio::spawn(async move {
+                    let mut buf = [0u8; 256];
+                    let _ = s.read(&mut buf).await;
+                    let _ = s
+                        .write_all(
+                            b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                        )
+                        .await;
+                });
+            }
+        });
+        let http_res = call(
+            Method::POST,
+            "/api/v1/connections/test",
+            Some(&format!(
+                "{{\"kind\":\"clickhouse\",\"endpoint\":\"http://{probe_addr}/?query=SELECT+1\"}}"
+            )),
+        )
+        .await;
+        assert_eq!(http_res.0, StatusCode::OK);
+        assert!(http_res.1.contains("\"reachable\":true"));
+        assert!(http_res.1.contains("\"status_code\":200"));
+
+        let tcp_res = probe_connection("kafka", &format!("{probe_addr},127.0.0.1:1")).await;
+        assert!(tcp_res.reachable);
+        assert_eq!(tcp_res.protocol, "tcp");
+
+        probe_srv.abort();
+
+        let bad_res = call(
+            Method::POST,
+            "/api/v1/connections/test",
+            Some("{\"kind\":\"kafka\",\"endpoint\":\"\"}"),
+        )
+        .await;
+        assert_eq!(bad_res.0, StatusCode::BAD_REQUEST);
+        assert!(!probe_connection("kafka", "").await.reachable);
+        assert!(!probe_connection("clickhouse", "http://").await.reachable);
+        assert!(
+            !probe_connection("clickhouse", "http://127.0.0.1:1")
+                .await
+                .reachable
+        );
+        assert!(
+            parse_probe_target("clickhouse", "https://example.com")
+                .unwrap()
+                .1
+                .ends_with(":443")
+        );
+        assert!(
+            parse_probe_target("kafka", "broker.local")
+                .unwrap()
+                .1
+                .ends_with(":9092")
+        );
+        assert!(
+            parse_probe_target("syslog", "tcp://syslog.local")
+                .unwrap()
+                .1
+                .ends_with(":514")
+        );
+        assert!(
+            parse_probe_target("splunk_s2s", "splunk.local")
+                .unwrap()
+                .1
+                .ends_with(":9997")
+        );
+        assert!(
+            parse_probe_target("clickhouse", "ch.local")
+                .unwrap()
+                .1
+                .ends_with(":8123")
+        );
+        assert_eq!(
+            parse_probe_target("otlp_http", "http://[::1]:4318")
+                .unwrap()
+                .1,
+            "[::1]:4318"
+        );
+
+        // Test bind collision error on run_leader_until_signal
+        let mut sink_out = Vec::new();
+        assert!(
+            run_leader_until_signal(
+                LeaderConfig {
+                    bind_addr: authed_leader.addr,
+                    ..Default::default()
+                },
+                &mut sink_out
+            )
+            .await
+            .is_err()
+        );
+
+        authed_leader.shutdown().await;
+        leader.shutdown().await;
+        let _ = fs::remove_dir_all(&dir);
     }
 }

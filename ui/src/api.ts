@@ -97,6 +97,10 @@ export interface DestinationRow {
   admin_url: string;
   name: string;
   kind: string;
+  endpoint?: string;
+  resource?: string;
+  compression?: string;
+  dlq_uri?: string;
   events_sent: number;
   batches_sent: number;
   bytes_sent: number;
@@ -104,6 +108,14 @@ export interface DestinationRow {
   dlq_written: number;
   dlq_replayed: number;
   failovers: number;
+}
+
+export interface ConnectionTestResult {
+  reachable: boolean;
+  latency_ms: number;
+  status_code: number;
+  protocol: string;
+  message: string;
 }
 
 export interface BundleMeta {
@@ -268,4 +280,28 @@ export function severityLabel(sev: number): { label: string; tone: string } {
   if (sev >= 13) return { label: 'WARN', tone: 'warn' };
   if (sev >= 9) return { label: 'INFO', tone: 'info' };
   return { label: 'DEBUG', tone: 'muted' };
+}
+
+export function fmtTimestampNs(ns: number): string {
+  if (!Number.isFinite(ns) || ns <= 0) return '—';
+  const d = new Date(Math.floor(ns / 1_000_000));
+  if (Number.isNaN(d.getTime())) return '—';
+  const pad2 = (v: number) => String(v).padStart(2, '0');
+  const pad3 = (v: number) => String(v).padStart(3, '0');
+  return `${pad2(d.getUTCHours())}:${pad2(d.getUTCMinutes())}:${pad2(d.getUTCSeconds())}.${pad3(d.getUTCMilliseconds())}`;
+}
+
+export function fmtDateTimeNs(ns: number): string {
+  if (!Number.isFinite(ns) || ns <= 0) return '—';
+  const d = new Date(Math.floor(ns / 1_000_000));
+  if (Number.isNaN(d.getTime())) return '—';
+  return d.toISOString().replace('T', ' ').slice(0, 19) + 'Z';
+}
+
+export function fmtAgeMs(ms: number): string {
+  if (!Number.isFinite(ms) || ms < 0) return '—';
+  if (ms < 1_000) return `${Math.round(ms)} ms`;
+  if (ms < 60_000) return `${(ms / 1_000).toFixed(1)} s`;
+  if (ms < 3_600_000) return `${Math.floor(ms / 60_000)}m ${Math.floor((ms % 60_000) / 1000)}s`;
+  return `${Math.floor(ms / 3_600_000)}h`;
 }

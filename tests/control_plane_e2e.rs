@@ -1,0 +1,780 @@
+//! Live End-to-End Control Plane, Fleet Canary Rollout, Live Capture SSE,
+//! Pipeline Preview, RBAC, Hash-Chained Audit Log, and Embedded UI verification.
+//!
+//! Spins up a real `hallow leader` + 2 real live `RunningServer` workers + a real
+//! downstream OTLP receiver (zero mocks) and proves zero-downtime HMAC-verified
+//! policy convergence, live 50% canary isolation, 1-click rollback, real SSE
+//! capture streaming, RBAC enforcement, and cryptographic audit integrity.
+
+#![allow(clippy::unwrap_used, clippy::expect_used)]
+
+use bytes::Bytes;
+use hallow::config::{ClientTlsConfig, HallowConfig};
+use hallow::control::auth::{AuthConfig, Role, TokenRule};
+use hallow::control::fleet::{LeaderConfig, start_leader};
+use hallow::server;
+use hallow::sources::OtlpLogBatchEncoder;
+use hallow::tls::{HallowHttpClient, build_http_client};
+use hallow::wire::scan_export_logs_request;
+use http::header::{AUTHORIZATION, CONTENT_TYPE};
+use http::{Method, Request, Response, StatusCode};
+use http_body_util::{BodyExt, Full};
+use hyper::service::service_fn;
+use hyper_util::rt::{TokioExecutor, TokioIo};
+use hyper_util::server::conn::auto::Builder as AutoServerBuilder;
+use std::convert::Infallible;
+use std::net::SocketAddr;
+use std::sync::atomic::Ordering;
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+use tokio::net::TcpListener;
+
+async fn wait_until<F>(timeout: Duration, mut cond: F) -> bool
+where
+    F: FnMut() -> bool,
+{
+    let deadline = Instant::now() + timeout;
+    while Instant::now() < deadline {
+        if cond() {
+            return true;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    cond()
+}
+
+async fn http_req(
+    client: &HallowHttpClient,
+    method: Method,
+    url: &str,
+    token: Option<&str>,
+    body: Option<&str>,
+) -> (StatusCode, String) {
+    let mut b = Request::builder().method(method).uri(url);
+    if let Some(tok) = token {
+        b = b.header(AUTHORIZATION, format!("Bearer {tok}"));
+    }
+    if body.is_some() {
+        b = b.header(CONTENT_TYPE, "application/json");
+    }
+    let req = b
+        .body(Full::new(Bytes::from(body.unwrap_or("").to_owned())))
+        .unwrap();
+    let resp = client.request(req).await.unwrap();
+    let status = resp.status();
+    let bytes = resp.into_body().collect().await.unwrap().to_bytes();
+    (status, String::from_utf8_lossy(&bytes).into_owned())
+}
+
+async fn send_otlp_log(
+    client: &HallowHttpClient,
+    http_addr: SocketAddr,
+    service: &str,
+    body: &str,
+) {
+    let mut enc = OtlpLogBatchEncoder::new("e2e");
+    enc.push_record(
+        service.as_bytes(),
+        1_700_000_000_000_000_000,
+        17,
+        b"ERROR",
+        body.as_bytes(),
+        &[],
+    );
+    let (wire, _) = enc.finish().unwrap();
+    let req = Request::builder()
+        .method(Method::POST)
+        .uri(format!("http://{http_addr}/v1/logs"))
+        .header(CONTENT_TYPE, "application/x-protobuf")
+        .body(Full::new(wire))
+        .unwrap();
+    let resp = client.request(req).await.unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[allow(clippy::too_many_lines)]
+async fn live_fleet_canary_rollout_sse_capture_preview_rbac_and_rollback() {
+    let dir = std::env::temp_dir().join(format!("hallow-cp-e2e-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+
+    // 1. Start a real downstream OTLP HTTP sink capturing delivered log bodies.
+    let received_bodies: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
+    let sink_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let sink_addr = sink_listener.local_addr().unwrap();
+    let sink_store = Arc::clone(&received_bodies);
+    let sink_task = tokio::spawn(async move {
+        loop {
+            let Ok((stream, _)) = sink_listener.accept().await else {
+                break;
+            };
+            let st = Arc::clone(&sink_store);
+            tokio::spawn(async move {
+                let svc = service_fn(move |req: Request<hyper::body::Incoming>| {
+                    let st = Arc::clone(&st);
+                    async move {
+                        let raw = req.into_body().collect().await.unwrap().to_bytes();
+                        let _ = scan_export_logs_request(&raw, |log| {
+                            let body = String::from_utf8_lossy(log.body).into_owned();
+                            if let Ok(mut g) = st.lock() {
+                                g.push(body);
+                            }
+                        });
+                        Ok::<_, Infallible>(
+                            Response::builder()
+                                .status(StatusCode::OK)
+                                .body(Full::new(Bytes::new()))
+                                .unwrap(),
+                        )
+                    }
+                });
+                let _ = AutoServerBuilder::new(TokioExecutor::new())
+                    .serve_connection(TokioIo::new(stream), svc)
+                    .await;
+            });
+        }
+    });
+
+    // 2. Start real Hallow Fleet Leader with RBAC, HMAC signing, & persistent audit chain.
+    let signing_secret = "e2e-hmac-signing-key-256";
+    let leader = start_leader(LeaderConfig {
+        bind_addr: SocketAddr::from(([127, 0, 0, 1], 0)),
+        data_dir: Some(dir.clone()),
+        signing_secret: signing_secret.to_owned(),
+        auth: AuthConfig {
+            tokens: vec![
+                TokenRule {
+                    subject: "root-admin".to_owned(),
+                    token: "tok-admin".to_owned(),
+                    role: Role::Admin,
+                    groups: vec!["*".to_owned()],
+                    ..Default::default()
+                },
+                TokenRule {
+                    subject: "fleet-editor".to_owned(),
+                    token: "tok-editor".to_owned(),
+                    role: Role::Editor,
+                    groups: vec!["prod-fleet".to_owned()],
+                    ..Default::default()
+                },
+                TokenRule {
+                    subject: "ops-worker".to_owned(),
+                    token: "tok-worker".to_owned(),
+                    role: Role::Operator,
+                    groups: vec!["*".to_owned()],
+                    ..Default::default()
+                },
+                TokenRule {
+                    subject: "readonly-viewer".to_owned(),
+                    token: "tok-viewer".to_owned(),
+                    role: Role::Viewer,
+                    groups: vec!["prod-fleet".to_owned()],
+                    ..Default::default()
+                },
+            ],
+            ..Default::default()
+        },
+        ..Default::default()
+    })
+    .await
+    .unwrap();
+    let leader_url = format!("http://{}", leader.addr);
+    let client = build_http_client(&ClientTlsConfig::default(), false).unwrap();
+
+    // 3. Verify RBAC 401/403/201 enforcement over live HTTP.
+    let (st, _) = http_req(
+        &client,
+        Method::GET,
+        &format!("{leader_url}/api/v1/groups"),
+        None,
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::UNAUTHORIZED);
+
+    let (st, _) = http_req(
+        &client,
+        Method::POST,
+        &format!("{leader_url}/api/v1/groups"),
+        Some("tok-viewer"),
+        Some(r#"{"name":"prod-fleet","description":"denied"}"#),
+    )
+    .await;
+    assert_eq!(st, StatusCode::FORBIDDEN);
+
+    let (st, _) = http_req(
+        &client,
+        Method::POST,
+        &format!("{leader_url}/api/v1/groups"),
+        Some("tok-admin"),
+        Some(r#"{"name":"prod-fleet","description":"Live E2E group"}"#),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CREATED);
+
+    // Editor scoped to `prod-fleet` cannot touch `default` group -> 403
+    let (st, _) = http_req(
+        &client,
+        Method::POST,
+        &format!("{leader_url}/api/v1/groups/default/bundles"),
+        Some("tok-editor"),
+        Some(r#"{"config_toml":"[pii]\nenabled = true\n","description":"blocked"}"#),
+    )
+    .await;
+    assert_eq!(st, StatusCode::FORBIDDEN);
+
+    // 4. Start 2 real live Hallow data-plane workers attached to the Leader!
+    let make_worker_cfg = |wid: &str| {
+        let toml_cfg = format!(
+            r#"
+[ingress]
+grpc_addr = "127.0.0.1:0"
+http_addr = "127.0.0.1:0"
+admin_addr = "127.0.0.1:0"
+engine_shards = 1
+
+[logs]
+enabled = false
+
+[hot_export]
+enabled = true
+protocol = "http"
+endpoint = "http://{sink_addr}"
+flush_interval = "50ms"
+
+[destinations]
+enabled = true
+
+[[destinations.destinations]]
+name = "otlp_mirror"
+kind = "otlp_http"
+endpoint = "http://{sink_addr}"
+signals = ["logs"]
+compression = "none"
+
+[control_plane]
+enabled = true
+leader_url = "{leader_url}"
+worker_group = "prod-fleet"
+worker_id = "{wid}"
+auth_token = "tok-worker"
+signing_secret = "{signing_secret}"
+heartbeat_interval_ms = 120
+"#
+        );
+        HallowConfig::from_toml_str(&toml_cfg).unwrap()
+    };
+
+    let worker_a = server::start(make_worker_cfg("worker-alpha"))
+        .await
+        .unwrap();
+    let worker_b = server::start(make_worker_cfg("worker-beta")).await.unwrap();
+
+    // Wait for both workers to register with the Leader.
+    let registered = wait_until(Duration::from_secs(5), || {
+        let j = leader.fleet.workers_json();
+        j.contains("worker-alpha") && j.contains("worker-beta")
+    })
+    .await;
+    assert!(registered, "both workers should register via heartbeats");
+
+    // 5. Upload signed bundle v1 (PII off) -> deploy 100% -> verify BOTH workers converge to v1!
+    let (st, _) = http_req(
+        &client,
+        Method::POST,
+        &format!("{leader_url}/api/v1/groups/prod-fleet/bundles"),
+        Some("tok-editor"),
+        Some(r#"{"config_toml":"[pii]\nenabled = false\n\n[logs]\nenabled = false\n","description":"baseline v1"}"#),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CREATED);
+
+    let (st, _) = http_req(
+        &client,
+        Method::POST,
+        &format!("{leader_url}/api/v1/groups/prod-fleet/deploy"),
+        Some("tok-editor"),
+        Some(r#"{"version":1,"canary_pct":100}"#),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+
+    let ag_a = worker_a.worker_agent.as_ref().unwrap();
+    let ag_b = worker_b.worker_agent.as_ref().unwrap();
+    assert!(
+        wait_until(Duration::from_secs(5), || {
+            ag_a.applied_version.load(Ordering::Acquire) == 1
+                && ag_b.applied_version.load(Ordering::Acquire) == 1
+        })
+        .await,
+        "both workers must converge to v1"
+    );
+
+    // 6. Upload signed bundle v2 (PII email redaction ON) + check diff + deploy 50% CANARY!
+    let (st, _) = http_req(
+        &client,
+        Method::POST,
+        &format!("{leader_url}/api/v1/groups/prod-fleet/bundles"),
+        Some("tok-editor"),
+        Some(r#"{"config_toml":"[pii]\nenabled = true\ndefault_action = \"mask\"\ndetect_email = true\n\n[logs]\nenabled = false\n","description":"enable pii v2"}"#),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CREATED);
+
+    let (st, diff_body) = http_req(
+        &client,
+        Method::GET,
+        &format!("{leader_url}/api/v1/groups/prod-fleet/diff?from=1&to=2"),
+        Some("tok-viewer"),
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    assert!(diff_body.contains("+enabled = true"));
+
+    let (st, _) = http_req(
+        &client,
+        Method::POST,
+        &format!("{leader_url}/api/v1/groups/prod-fleet/deploy"),
+        Some("tok-editor"),
+        Some(r#"{"version":2,"canary_pct":50}"#),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+
+    // Wait until EXACTLY ONE worker is on v2 (canary) and ONE stays on v1 (stable)!
+    let canary_split = wait_until(Duration::from_secs(5), || {
+        let va = ag_a.applied_version.load(Ordering::Acquire);
+        let vb = ag_b.applied_version.load(Ordering::Acquire);
+        (va == 2 && vb == 1) || (va == 1 && vb == 2)
+    })
+    .await;
+    assert!(
+        canary_split,
+        "50% canary must split 2 workers into 1 on v2 and 1 on v1"
+    );
+
+    // 7. Prove live traffic isolation between canary worker (redacts PII) and stable worker (passthrough)!
+    let (canary_addr, stable_addr) = if ag_a.applied_version.load(Ordering::Acquire) == 2 {
+        (worker_a.http_addr, worker_b.http_addr)
+    } else {
+        (worker_b.http_addr, worker_a.http_addr)
+    };
+    send_otlp_log(
+        &client,
+        canary_addr,
+        "checkout-api",
+        "canary user=alice@example.com",
+    )
+    .await;
+    send_otlp_log(
+        &client,
+        stable_addr,
+        "checkout-api",
+        "stable user=bob@example.com",
+    )
+    .await;
+
+    let got_both = wait_until(Duration::from_secs(5), || {
+        received_bodies.lock().unwrap().len() >= 2
+    })
+    .await;
+    assert!(
+        got_both,
+        "downstream OTLP sink should receive both canary and stable logs"
+    );
+    {
+        let bodies = received_bodies.lock().unwrap();
+        assert!(
+            bodies
+                .iter()
+                .any(|b| b.contains("canary user=") && !b.contains("alice@example.com")),
+            "canary worker v2 MUST redact email live! got: {bodies:?}"
+        );
+        assert!(
+            bodies
+                .iter()
+                .any(|b| b.contains("stable user=bob@example.com")),
+            "stable worker v1 MUST leave email untouched until promoted! got: {bodies:?}"
+        );
+    }
+
+    // 8. Promote v2 to 100%, verify convergence, then trigger 1-CLICK ROLLBACK -> both revert to v1!
+    let (st, _) = http_req(
+        &client,
+        Method::POST,
+        &format!("{leader_url}/api/v1/groups/prod-fleet/deploy"),
+        Some("tok-editor"),
+        Some(r#"{"version":2,"canary_pct":100}"#),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    assert!(
+        wait_until(Duration::from_secs(5), || {
+            ag_a.applied_version.load(Ordering::Acquire) == 2
+                && ag_b.applied_version.load(Ordering::Acquire) == 2
+        })
+        .await,
+        "100% promote must converge both workers to v2"
+    );
+
+    let (st, rb_body) = http_req(
+        &client,
+        Method::POST,
+        &format!("{leader_url}/api/v1/groups/prod-fleet/rollback"),
+        Some("tok-editor"),
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    assert!(rb_body.contains("\"active_version\":1"));
+    assert!(
+        wait_until(Duration::from_secs(5), || {
+            ag_a.applied_version.load(Ordering::Acquire) == 1
+                && ag_b.applied_version.load(Ordering::Acquire) == 1
+        })
+        .await,
+        "1-click rollback must revert both workers live to v1"
+    );
+
+    // 9. Live Data Capture SSE stream (real TCP SSE frames while OTLP logs flow!)
+    let sse_req = Request::builder()
+        .method(Method::GET)
+        .uri(format!(
+            "http://{}/api/v1/capture/stream?service=checkout*",
+            worker_a.admin_addr
+        ))
+        .body(Full::new(Bytes::new()))
+        .unwrap();
+    let mut sse_resp = client.request(sse_req).await.unwrap();
+    assert_eq!(sse_resp.status(), StatusCode::OK);
+    assert_eq!(
+        sse_resp.headers().get(CONTENT_TYPE).unwrap(),
+        "text/event-stream"
+    );
+    // Read initial connected comment frame
+    let first_frame = tokio::time::timeout(Duration::from_secs(3), sse_resp.body_mut().frame())
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+    assert!(String::from_utf8_lossy(first_frame.data_ref().unwrap()).contains("connected"));
+    // Send live log now that SSE tap is active -> receive real telemetry SSE frame!
+    send_otlp_log(
+        &client,
+        worker_a.http_addr,
+        "checkout-api",
+        "live-sse-capture-payload",
+    )
+    .await;
+    let ev_frame = tokio::time::timeout(Duration::from_secs(3), sse_resp.body_mut().frame())
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+    let ev_text = String::from_utf8_lossy(ev_frame.data_ref().unwrap()).into_owned();
+    assert!(
+        ev_text.contains("event: telemetry") && ev_text.contains("live-sse-capture-payload"),
+        "expected real SSE telemetry frame, got: {ev_text}"
+    );
+    drop(sse_resp);
+
+    // 10. Pipeline Preview API + Embedded SolidJS UI Assets + Audit Chain Verification!
+    let preview_payload = r#"{
+      "config_toml": "[pii]\nenabled = true\ndetect_email = true\n",
+      "events": [{"service":"checkout-api","severity":17,"body":"failed for user@example.com"}],
+      "use_captured": false,
+      "cost_per_gb_usd": 2.5,
+      "daily_gb": 1000,
+      "iterations": 5
+    }"#;
+    let (st, prev_body) = http_req(
+        &client,
+        Method::POST,
+        &format!("{leader_url}/api/v1/preview"),
+        Some("tok-viewer"),
+        Some(preview_payload),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    assert!(prev_body.contains("\"pii_redactions_total\":1"));
+    assert!(!prev_body.contains("\"after_body\":\"failed for user@example.com\""));
+
+    let (st, audit_verify) = http_req(
+        &client,
+        Method::GET,
+        &format!("{leader_url}/api/v1/audit/verify"),
+        Some("tok-viewer"),
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    assert!(audit_verify.contains("\"valid\":true"));
+
+    // Verify standalone worker Control Plane APIs (overview, whoami, destinations, capture, preview)
+    let worker_admin = format!("http://{}", worker_a.admin_addr);
+    let (st, w_ov) = http_req(
+        &client,
+        Method::GET,
+        &format!("{worker_admin}/api/v1/overview"),
+        None,
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    assert!(w_ov.contains("\"mode\":\"standalone\""));
+    let (st, w_me) = http_req(
+        &client,
+        Method::GET,
+        &format!("{worker_admin}/api/v1/whoami"),
+        None,
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    assert!(w_me.contains("\"mode\":\"standalone\""));
+    let (st, w_dst) = http_req(
+        &client,
+        Method::GET,
+        &format!("{worker_admin}/api/v1/destinations"),
+        None,
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    assert!(w_dst.contains("otlp_mirror"));
+    // Check standalone preview error paths (405 + 400)
+    assert_eq!(
+        http_req(
+            &client,
+            Method::GET,
+            &format!("{worker_admin}/api/v1/preview"),
+            None,
+            None,
+        )
+        .await
+        .0,
+        StatusCode::METHOD_NOT_ALLOWED
+    );
+    assert_eq!(
+        http_req(
+            &client,
+            Method::POST,
+            &format!("{worker_admin}/api/v1/preview"),
+            None,
+            Some("bad"),
+        )
+        .await
+        .0,
+        StatusCode::BAD_REQUEST
+    );
+    assert_eq!(
+        http_req(
+            &client,
+            Method::POST,
+            &format!("{worker_admin}/api/v1/preview"),
+            None,
+            Some(r#"{"config_toml":"[broken"}"#),
+        )
+        .await
+        .0,
+        StatusCode::BAD_REQUEST
+    );
+    // Tap an OTLP trace batch through worker ingress while capture is active!
+    let trace_req = opentelemetry_proto::tonic::collector::trace::v1::ExportTraceServiceRequest {
+        resource_spans: vec![opentelemetry_proto::tonic::trace::v1::ResourceSpans {
+            scope_spans: vec![opentelemetry_proto::tonic::trace::v1::ScopeSpans {
+                spans: vec![opentelemetry_proto::tonic::trace::v1::Span {
+                    trace_id: vec![9; 16],
+                    span_id: vec![8; 8],
+                    name: "GET /health".to_owned(),
+                    start_time_unix_nano: 1_000,
+                    end_time_unix_nano: 2_000,
+                    ..Default::default()
+                }],
+                ..Default::default()
+            }],
+            ..Default::default()
+        }],
+    };
+    let trace_wire = prost::Message::encode_to_vec(&trace_req);
+    let tr = client
+        .request(
+            Request::builder()
+                .method(Method::POST)
+                .uri(format!("http://{}/v1/traces", worker_a.http_addr))
+                .header(CONTENT_TYPE, "application/x-protobuf")
+                .body(Full::new(Bytes::from(trace_wire)))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(tr.status(), StatusCode::OK);
+    // Verify standalone reload_from_toml error branch & admin auth check on /api/v1/preview & /api/v1/capture
+    assert!(worker_a.reload_from_toml("[broken").is_err());
+    let auth_worker = server::start(
+        HallowConfig::from_toml_str(
+            r#"
+[ingress]
+grpc_addr = "127.0.0.1:0"
+http_addr = "127.0.0.1:0"
+admin_addr = "127.0.0.1:0"
+engine_shards = 1
+admin_auth_token = "adm-secret"
+[hot_export]
+enabled = false
+"#,
+        )
+        .unwrap(),
+    )
+    .await
+    .unwrap();
+    let aw = format!("http://{}", auth_worker.admin_addr);
+    assert_eq!(
+        http_req(
+            &client,
+            Method::POST,
+            &format!("{aw}/api/v1/preview"),
+            None,
+            Some("{}")
+        )
+        .await
+        .0,
+        StatusCode::UNAUTHORIZED
+    );
+    assert_eq!(
+        http_req(
+            &client,
+            Method::POST,
+            &format!("{aw}/api/v1/capture"),
+            None,
+            Some("{}")
+        )
+        .await
+        .0,
+        StatusCode::UNAUTHORIZED
+    );
+    auth_worker.shutdown().await;
+    // Exercise Leader -> Worker live SSE proxy!
+    let proxy_sse_req = Request::builder()
+        .method(Method::GET)
+        .uri(format!(
+            "{leader_url}/api/v1/capture/stream?service=checkout*"
+        ))
+        .header(AUTHORIZATION, "Bearer tok-viewer")
+        .body(Full::new(Bytes::new()))
+        .unwrap();
+    let mut proxy_sse = client.request(proxy_sse_req).await.unwrap();
+    assert_eq!(proxy_sse.status(), StatusCode::OK);
+    let pf = tokio::time::timeout(Duration::from_secs(3), proxy_sse.body_mut().frame())
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+    assert!(String::from_utf8_lossy(pf.data_ref().unwrap()).contains("connected"));
+    drop(proxy_sse);
+    let (st, w_cap) = http_req(
+        &client,
+        Method::POST,
+        &format!("{worker_admin}/api/v1/capture"),
+        None,
+        Some(r#"{"always_tap":true,"emit":{"signal":"logs","service":"edge","severity":9,"body":"standalone-tap"}}"#),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    assert!(w_cap.contains("standalone-tap"));
+    let (st, w_snap) = http_req(
+        &client,
+        Method::GET,
+        &format!("{worker_admin}/api/v1/capture?service=edge"),
+        None,
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    assert!(w_snap.contains("standalone-tap"));
+    let (st, w_prev) = http_req(
+        &client,
+        Method::POST,
+        &format!("{worker_admin}/api/v1/preview"),
+        None,
+        Some(preview_payload),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    assert!(w_prev.contains("\"pii_redactions_total\":1"));
+
+    // Exercise live connection probe on both Standalone Worker and Leader!
+    let (st, _) = http_req(
+        &client,
+        Method::GET,
+        &format!("{worker_admin}/api/v1/connections/test"),
+        None,
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::METHOD_NOT_ALLOWED);
+    let probe_body = format!(r#"{{"kind":"clickhouse","endpoint":"{leader_url}/healthz"}}"#);
+    let (st, w_probe) = http_req(
+        &client,
+        Method::POST,
+        &format!("{worker_admin}/api/v1/connections/test"),
+        None,
+        Some(&probe_body),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    assert!(w_probe.contains("\"reachable\":true"));
+    let (st, l_probe) = http_req(
+        &client,
+        Method::POST,
+        &format!("{leader_url}/api/v1/connections/test"),
+        Some("tok-worker"),
+        Some(&probe_body),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    assert!(l_probe.contains("\"reachable\":true"));
+    let (st, _) = http_req(
+        &client,
+        Method::POST,
+        &format!("{worker_admin}/api/v1/connections/test"),
+        None,
+        Some(r#"{"kind":"kafka","endpoint":""}"#),
+    )
+    .await;
+    assert_eq!(st, StatusCode::BAD_REQUEST);
+
+    // Also exercise Leader -> Worker SSE proxy & DLQ replay proxy live!
+    let (st, dlq_proxy) = http_req(
+        &client,
+        Method::POST,
+        &format!("{leader_url}/api/v1/dlq/replay?dest=none"),
+        Some("tok-worker"),
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    assert!(dlq_proxy.contains("\"scanned\":0"));
+
+    // Verify embedded SolidJS assets serve HTTP 200 on BOTH Leader and Standalone Worker!
+    for base in [&leader_url, &worker_admin] {
+        for path in [
+            "/",
+            "/assets/hallow-ui.js",
+            "/assets/hallow-ui.css",
+            "/assets/logo.svg",
+        ] {
+            let (code, body) =
+                http_req(&client, Method::GET, &format!("{base}{path}"), None, None).await;
+            assert_eq!(code, StatusCode::OK, "asset {base}{path} failed");
+            assert!(!body.is_empty());
+        }
+    }
+
+    worker_a.shutdown().await;
+    worker_b.shutdown().await;
+    leader.shutdown().await;
+    sink_task.abort();
+    let _ = std::fs::remove_dir_all(&dir);
+}

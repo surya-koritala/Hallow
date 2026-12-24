@@ -226,6 +226,31 @@ impl DestinationConfig {
             .iter()
             .any(|s| s.eq_ignore_ascii_case(target) || s == "*")
     }
+
+    /// Safe non-secret connection metadata surfaced in the Control Plane UI.
+    pub fn public_meta(&self) -> DestinationMeta {
+        let endpoint = if self.brokers.is_empty() {
+            self.endpoint.clone()
+        } else {
+            self.brokers.join(",")
+        };
+        let resource = match self.kind {
+            DestinationKind::Clickhouse | DestinationKind::Snowflake => {
+                format!("{}.{}", self.database, self.table)
+            }
+            DestinationKind::Bigquery => self.table.clone(),
+            DestinationKind::Kafka => self.topic.clone(),
+            DestinationKind::SplunkHec | DestinationKind::ElasticBulk => self.index.clone(),
+            _ => String::new(),
+        };
+        DestinationMeta {
+            endpoint,
+            resource,
+            compression: self.compression.clone(),
+            dlq_uri: self.dlq_uri.clone(),
+            auth_mode: self.auth_mode.clone(),
+        }
+    }
 }
 
 /// Routing policy mapping signals/services onto one or more named destinations.
@@ -272,13 +297,28 @@ pub struct SingleDestMetrics {
     pub backpressure_drops: AtomicU64,
 }
 
+/// Non-secret connection metadata exposed in `/api/v1/destinations`.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct DestinationMeta {
+    pub endpoint: String,
+    pub resource: String,
+    pub compression: String,
+    pub dlq_uri: String,
+    pub auth_mode: String,
+}
+
 /// Aggregated destination metrics registry rendered on `/metrics`.
 #[derive(Debug, Default)]
 pub struct DestinationsMetrics {
     pub per_dest: Vec<(String, DestinationKind, std::sync::Arc<SingleDestMetrics>)>,
+    pub per_dest_meta: Vec<DestinationMeta>,
 }
 
 impl DestinationsMetrics {
+    /// Return non-secret connection metadata for destination slot `idx`.
+    pub fn meta_for(&self, idx: usize) -> DestinationMeta {
+        self.per_dest_meta.get(idx).cloned().unwrap_or_default()
+    }
     /// Render Prometheus exposition lines for all configured destinations.
     pub fn render_prometheus(&self, out: &mut String) {
         for (name, kind, m) in &self.per_dest {
@@ -941,13 +981,52 @@ mod tests {
         };
         assert!(explicit.accepts_signal(DestSignal::Traces));
 
+        let ch_cfg = DestinationConfig {
+            kind: DestinationKind::Clickhouse,
+            endpoint: "http://127.0.0.1:8123".to_owned(),
+            database: "otel".to_owned(),
+            table: "logs".to_owned(),
+            compression: "zstd".to_owned(),
+            ..Default::default()
+        };
+        assert_eq!(ch_cfg.public_meta().resource, "otel.logs");
+        let kafka_cfg = DestinationConfig {
+            kind: DestinationKind::Kafka,
+            brokers: vec!["b1:9092".to_owned(), "b2:9092".to_owned()],
+            topic: "sec-events".to_owned(),
+            ..Default::default()
+        };
+        assert_eq!(kafka_cfg.public_meta().endpoint, "b1:9092,b2:9092");
+        assert_eq!(kafka_cfg.public_meta().resource, "sec-events");
+        let bq_cfg = DestinationConfig {
+            kind: DestinationKind::Bigquery,
+            table: "proj.ds.tbl".to_owned(),
+            ..Default::default()
+        };
+        assert_eq!(bq_cfg.public_meta().resource, "proj.ds.tbl");
+        let splunk_cfg = DestinationConfig {
+            kind: DestinationKind::SplunkHec,
+            index: "main".to_owned(),
+            ..Default::default()
+        };
+        assert_eq!(splunk_cfg.public_meta().resource, "main");
+        assert!(
+            DestinationConfig::default()
+                .public_meta()
+                .resource
+                .is_empty()
+        );
+
         let reg = DestinationsMetrics {
             per_dest: vec![(
                 "ch".to_owned(),
                 DestinationKind::Clickhouse,
                 std::sync::Arc::new(SingleDestMetrics::default()),
             )],
+            per_dest_meta: vec![ch_cfg.public_meta()],
         };
+        assert_eq!(reg.meta_for(0).resource, "otel.logs");
+        assert!(reg.meta_for(99).endpoint.is_empty());
         let mut prom = String::new();
         reg.render_prometheus(&mut prom);
         assert!(prom.contains("hallow_dest_events_sent_total{dest=\"ch\",kind=\"clickhouse\"} 0"));

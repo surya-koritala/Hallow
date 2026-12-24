@@ -11,7 +11,9 @@ import {
 import {
   apiFetch,
   fmtBytes,
+  fmtDateTimeNs,
   fmtNumber,
+  fmtTimestampNs,
   getAuthToken,
   setAuthToken,
   severityLabel,
@@ -24,21 +26,31 @@ import {
   type OverviewStats,
   type PreviewInputEvent,
   type WhoAmI,
+  type WorkerRow,
 } from './api';
+import { ConnectorIcon, getConnectorInfo } from './components/ConnectorIcon';
+import { CopyButton, JsonCodeView, StructuredTailSummary } from './components/CodeView';
+import ConnectionsView from './views/ConnectionsView';
 import PreviewView from './views/PreviewView';
 import FleetView from './views/FleetView';
 
-type PageId = 'overview' | 'capture' | 'preview' | 'routes' | 'fleet' | 'governance';
+type PageId = 'topology' | 'tail' | 'workbench' | 'destinations' | 'fleet' | 'governance';
 type ThemeMode = 'system' | 'light' | 'dark';
 
-const NAV_ITEMS: { id: PageId; label: string }[] = [
-  { id: 'overview', label: 'Overview' },
-  { id: 'capture', label: 'Live Capture' },
-  { id: 'preview', label: 'Preview & Profiler' },
-  { id: 'routes', label: 'Routes & Replay' },
-  { id: 'fleet', label: 'Fleet & Canary' },
-  { id: 'governance', label: 'Governance' },
-];
+interface RatePoint {
+  ts: number;
+  inRate: number;
+  outRate: number;
+}
+
+const PAGE_META: Record<PageId, { title: string; section: string }> = {
+  topology: { title: 'Topology', section: 'Observe' },
+  tail: { title: 'Live Tail', section: 'Observe' },
+  workbench: { title: 'Workbench', section: 'Transform' },
+  destinations: { title: 'Connections', section: 'Delivery' },
+  fleet: { title: 'Fleet & Rollouts', section: 'Control' },
+  governance: { title: 'Audit & Access', section: 'Control' },
+};
 
 function applyColorScheme(mode: ThemeMode) {
   const meta = document.querySelector<HTMLMetaElement>('meta[name="color-scheme"]');
@@ -46,13 +58,10 @@ function applyColorScheme(mode: ThemeMode) {
     meta.content = mode === 'system' ? 'light dark' : mode;
   }
   try {
-    if (mode === 'system') {
-      localStorage.removeItem('color-scheme');
-    } else {
-      localStorage.setItem('color-scheme', mode);
-    }
+    if (mode === 'system') localStorage.removeItem('color-scheme');
+    else localStorage.setItem('color-scheme', mode);
   } catch {
-    // Ignore restricted storage
+    // ignore
   }
 }
 
@@ -61,40 +70,45 @@ function readStoredTheme(): ThemeMode {
     const v = localStorage.getItem('color-scheme');
     if (v === 'light' || v === 'dark') return v;
   } catch {
-    // Ignore
+    // ignore
   }
   return 'system';
 }
 
 export default function App() {
-  const [page, setPage] = createSignal<PageId>('overview');
+  const [page, setPage] = createSignal<PageId>('topology');
   const [theme, setTheme] = createSignal<ThemeMode>(readStoredTheme());
-  const [notice, setNotice] = createSignal<{ text: string; isError: boolean } | null>(null);
+  const [toast, setToast] = createSignal<{ text: string; isError: boolean } | null>(null);
+  let toastTimer: number | undefined;
 
-  // Live API states
+  // Live telemetry state
   const [whoami, setWhoami] = createSignal<WhoAmI | null>(null);
   const [overview, setOverview] = createSignal<OverviewStats | null>(null);
-  const [throughputHistory, setThroughputHistory] = createSignal<number[]>([0]);
+  const [workers, setWorkers] = createSignal<WorkerRow[]>([]);
   const [alerts, setAlerts] = createSignal<AlertEvent[]>([]);
   const [destinations, setDestinations] = createSignal<DestinationRow[]>([]);
+  const [rateSeries, setRateSeries] = createSignal<RatePoint[]>([]);
+  let prevSample: { ts: number; totalIn: number; totalOut: number } | null = null;
 
-  // Live Capture SSE state
-  const [capturing, setCapturing] = createSignal(false);
-  const [captureSignal, setCaptureSignal] = createSignal('');
-  const [captureService, setCaptureService] = createSignal('');
-  const [captureMinSev, setCaptureMinSev] = createSignal(0);
-  const [captureRegex, setCaptureRegex] = createSignal('');
-  const [capturedEvents, setCapturedEvents] = createSignal<CapturedEvent[]>([]);
+  // Live Tail SSE state
+  const [tailLive, setTailLive] = createSignal(false);
+  const [tailSignal, setTailSignal] = createSignal('');
+  const [tailService, setTailService] = createSignal('');
+  const [tailMinSev, setTailMinSev] = createSignal(0);
+  const [tailRegex, setTailRegex] = createSignal('');
+  const [tailEvents, setTailEvents] = createSignal<CapturedEvent[]>([]);
+  const [selectedEvent, setSelectedEvent] = createSignal<CapturedEvent | null>(null);
   let sseSource: EventSource | null = null;
 
-  // Preview handoff state
-  const [previewSeed, setPreviewSeed] = createSignal<PreviewInputEvent[]>([]);
+  // Workbench seed & Fleet staged bundle
+  const [workbenchSeed, setWorkbenchSeed] = createSignal<PreviewInputEvent[]>([]);
+  const [stagedBundle, setStagedBundle] = createSignal<{ toml: string; desc: string } | null>(null);
 
   // Governance state
   const [auditData, setAuditData] = createSignal<AuditQueryResponse | null>(null);
   const [auditVerify, setAuditVerify] = createSignal<AuditVerifyReport | null>(null);
-  const [auditActorFilter, setAuditActorFilter] = createSignal('');
-  const [auditActionFilter, setAuditActionFilter] = createSignal('');
+  const [auditActor, setAuditActor] = createSignal('');
+  const [auditAction, setAuditAction] = createSignal('');
 
   // Dialog refs & forms
   let authDialogRef: HTMLDialogElement | undefined;
@@ -108,12 +122,14 @@ export default function App() {
   const [replayEndpoint, setReplayEndpoint] = createSignal('http://127.0.0.1:8123');
   const [replayService, setReplayService] = createSignal('');
   const [replayMinSev, setReplayMinSev] = createSignal(0);
-  const [replayBusy, setReplayBusy] = createSignal(false);
+  const [busy, setBusy] = createSignal(false);
 
   const mode = () => whoami()?.mode ?? overview()?.mode ?? 'standalone';
 
   function notify(text: string, isError = false) {
-    setNotice({ text, isError });
+    setToast({ text, isError });
+    window.clearTimeout(toastTimer);
+    toastTimer = window.setTimeout(() => setToast(null), 4500);
   }
 
   function updateTheme(next: ThemeMode) {
@@ -121,10 +137,8 @@ export default function App() {
     applyColorScheme(next);
   }
 
-  // Update SPA document title on view transitions (WCAG 2.4.2)
   createEffect(() => {
-    const label = NAV_ITEMS.find((n) => n.id === page())?.label ?? 'Console';
-    document.title = `${label} | Hallow Console`;
+    document.title = `${PAGE_META[page()].title} · Hallow`;
   });
 
   async function refreshCore() {
@@ -137,17 +151,31 @@ export default function App() {
       setWhoami(me);
       setOverview(ov);
       setDestinations(dst.destinations);
-      const totalEvents = ov.logs_ingested + ov.spans_ingested;
-      setThroughputHistory((prev) => [...prev.slice(-29), totalEvents]);
+
+      const now = Date.now();
+      const totalIn = ov.logs_ingested + ov.spans_ingested;
+      const totalCut = ov.logs_folded + ov.traces_dropped;
+      const totalOut = Math.max(0, totalIn - totalCut);
+      if (prevSample && now > prevSample.ts) {
+        const dt = (now - prevSample.ts) / 1000;
+        const inRate = Math.max(0, (totalIn - prevSample.totalIn) / dt);
+        const outRate = Math.max(0, (totalOut - prevSample.totalOut) / dt);
+        setRateSeries((prev) => [...prev.slice(-29), { ts: now, inRate, outRate }]);
+      }
+      prevSample = { ts: now, totalIn, totalOut };
 
       if (me.mode === 'leader') {
-        const al = await apiFetch<{ alerts: AlertEvent[] }>('/api/v1/alerts');
+        const [al, wk] = await Promise.all([
+          apiFetch<{ alerts: AlertEvent[] }>('/api/v1/alerts'),
+          apiFetch<{ workers: WorkerRow[] }>('/api/v1/workers'),
+        ]);
         setAlerts(al.alerts);
+        setWorkers(wk.workers);
       }
     } catch (err) {
       const msg = err instanceof Error ? err.message : String(err);
       if (msg.toLowerCase().includes('unauthorized') || msg.toLowerCase().includes('missing')) {
-        notify('Authentication required — click Sign In to configure a Bearer token or JWT.', true);
+        notify('Authentication required — configure a Bearer token or JWT.', true);
       }
     }
   }
@@ -155,10 +183,9 @@ export default function App() {
   async function refreshGovernance() {
     if (mode() !== 'leader') return;
     try {
-      const qs = new URLSearchParams();
-      if (auditActorFilter().trim()) qs.set('actor', auditActorFilter().trim());
-      if (auditActionFilter().trim()) qs.set('action', auditActionFilter().trim());
-      qs.set('limit', '100');
+      const qs = new URLSearchParams({ limit: '100' });
+      if (auditActor().trim()) qs.set('actor', auditActor().trim());
+      if (auditAction().trim()) qs.set('action', auditAction().trim());
       const [logRes, verRes] = await Promise.all([
         apiFetch<AuditQueryResponse>(`/api/v1/audit?${qs.toString()}`),
         apiFetch<AuditVerifyReport>('/api/v1/audit/verify'),
@@ -170,64 +197,62 @@ export default function App() {
     }
   }
 
-  async function loadCaptureSnapshot() {
+  function buildTailQuery(): string {
+    const qs = new URLSearchParams({ max_events: '120' });
+    if (tailSignal().trim()) qs.set('signal', tailSignal().trim());
+    if (tailService().trim()) qs.set('service', tailService().trim());
+    if (tailMinSev() > 0) qs.set('min_severity', String(tailMinSev()));
+    if (tailRegex().trim()) qs.set('regex', tailRegex().trim());
+    return qs.toString();
+  }
+
+  async function loadTailSnapshot() {
     try {
-      const qs = buildCaptureQuery();
-      const snap = await apiFetch<CaptureSnapshot>(`/api/v1/capture?${qs}`);
-      setCapturedEvents(snap.events);
+      const snap = await apiFetch<CaptureSnapshot>(`/api/v1/capture?${buildTailQuery()}`);
+      setTailEvents(snap.events);
+      if (!selectedEvent() && snap.events.length > 0) {
+        setSelectedEvent(snap.events[0]);
+      }
     } catch (err) {
       notify(err instanceof Error ? err.message : String(err), true);
     }
   }
 
-  function buildCaptureQuery(): string {
-    const qs = new URLSearchParams();
-    if (captureSignal().trim()) qs.set('signal', captureSignal().trim());
-    if (captureService().trim()) qs.set('service', captureService().trim());
-    if (captureMinSev() > 0) qs.set('min_severity', String(captureMinSev()));
-    if (captureRegex().trim()) qs.set('regex', captureRegex().trim());
-    qs.set('max_events', '100');
-    return qs.toString();
-  }
-
-  function stopCapture() {
+  function stopTail() {
     if (sseSource) {
       sseSource.close();
       sseSource = null;
     }
-    setCapturing(false);
+    setTailLive(false);
   }
 
-  function startCapture() {
-    stopCapture();
-    const qs = buildCaptureQuery();
-    const url = `/api/v1/capture/stream?${qs}`;
-    const es = new EventSource(url);
+  function startTail() {
+    stopTail();
+    const es = new EventSource(`/api/v1/capture/stream?${buildTailQuery()}`);
     sseSource = es;
-    setCapturing(true);
-    notify('Live Capture SSE stream connected — zero-overhead tap active');
+    setTailLive(true);
     es.addEventListener('telemetry', (evt) => {
       try {
         const ev = JSON.parse((evt as MessageEvent).data) as CapturedEvent;
-        setCapturedEvents((prev) => {
+        setTailEvents((prev) => {
           if (prev.some((p) => p.seq === ev.seq && p.timestamp_ns === ev.timestamp_ns)) {
             return prev;
           }
-          return [ev, ...prev].slice(0, 150);
+          const next = [ev, ...prev].slice(0, 200);
+          if (!selectedEvent()) setSelectedEvent(ev);
+          return next;
         });
       } catch {
-        // Ignore malformed frame
+        // ignore
       }
     });
     es.onerror = () => {
-      if (es.readyState === EventSource.CLOSED) {
-        setCapturing(false);
-      }
+      if (es.readyState === EventSource.CLOSED) setTailLive(false);
     };
   }
 
-  function sendToPreview(ev: CapturedEvent) {
-    setPreviewSeed([
+  function openInWorkbench(ev: CapturedEvent) {
+    setWorkbenchSeed([
       {
         service: ev.service,
         severity: ev.severity,
@@ -235,13 +260,13 @@ export default function App() {
         fields: ev.attributes,
       },
     ]);
-    setPage('preview');
-    notify(`Loaded event #${ev.seq} (${ev.service}) into Pipeline Preview`);
+    setPage('workbench');
+    notify(`Loaded event #${ev.seq} (${ev.service}) into Workbench`);
   }
 
   async function submitDlqReplay(e: SubmitEvent) {
     e.preventDefault();
-    setReplayBusy(true);
+    setBusy(true);
     try {
       const qs = new URLSearchParams();
       if (dlqDest().trim()) qs.set('dest', dlqDest().trim());
@@ -251,18 +276,18 @@ export default function App() {
         { method: 'POST' },
       );
       dlqDialogRef?.close();
-      notify(`DLQ replay finished: ${res.replayed}/${res.scanned} restored (${res.failed} failed)`);
+      notify(`DLQ replay: ${res.replayed}/${res.scanned} restored (${res.failed} failed)`);
       await refreshCore();
     } catch (err) {
       notify(err instanceof Error ? err.message : String(err), true);
     } finally {
-      setReplayBusy(false);
+      setBusy(false);
     }
   }
 
   async function submitColdReplay(e: SubmitEvent) {
     e.preventDefault();
-    setReplayBusy(true);
+    setBusy(true);
     try {
       const res = await apiFetch<{
         rows_replayed: number;
@@ -286,12 +311,12 @@ export default function App() {
       });
       replayDialogRef?.close();
       notify(
-        `Cold replay complete: ${res.rows_replayed} / ${res.rows_scanned} rows in ${res.elapsed_ms} ms (${res.failures} failures)`,
+        `Replayed ${res.rows_replayed}/${res.rows_scanned} rows in ${res.elapsed_ms} ms`,
       );
     } catch (err) {
       notify(err instanceof Error ? err.message : String(err), true);
     } finally {
-      setReplayBusy(false);
+      setBusy(false);
     }
   }
 
@@ -299,15 +324,14 @@ export default function App() {
     e.preventDefault();
     setAuthToken(tokenInput());
     authDialogRef?.close();
-    notify(tokenInput().trim() ? 'Updated session authentication token' : 'Cleared session token');
+    notify(tokenInput().trim() ? 'Session token updated' : 'Session token cleared');
     void refreshCore();
     void refreshGovernance();
   }
 
-  // Safari fallback for <dialog closedby="any"> light dismiss (modern-web-guidance)
   onMount(() => {
     void refreshCore();
-    const timer = window.setInterval(() => void refreshCore(), 2500);
+    const timer = window.setInterval(() => void refreshCore(), 2000);
     const onStorage = (ev: StorageEvent) => {
       if (ev.key === 'color-scheme') {
         const next = readStoredTheme();
@@ -318,730 +342,1061 @@ export default function App() {
     window.addEventListener('storage', onStorage);
 
     if (!('closedBy' in HTMLDialogElement.prototype)) {
-      const attachBackdropClose = (dlg?: HTMLDialogElement) => {
-        if (!dlg) return;
+      for (const dlg of [authDialogRef, dlqDialogRef, replayDialogRef]) {
+        if (!dlg) continue;
         let downOutside = false;
-        const isOutside = (e: PointerEvent) => {
+        const outside = (e: PointerEvent) => {
           const r = dlg.getBoundingClientRect();
-          return (
-            e.clientX < r.left ||
-            e.clientX > r.right ||
-            e.clientY < r.top ||
-            e.clientY > r.bottom
-          );
+          return e.clientX < r.left || e.clientX > r.right || e.clientY < r.top || e.clientY > r.bottom;
         };
         dlg.addEventListener('pointerdown', (e) => {
-          downOutside = isOutside(e);
+          downOutside = outside(e);
         });
         dlg.addEventListener('pointerup', (e) => {
-          if (downOutside && isOutside(e)) dlg.close();
+          if (downOutside && outside(e)) dlg.close();
         });
-      };
-      attachBackdropClose(authDialogRef);
-      attachBackdropClose(dlqDialogRef);
-      attachBackdropClose(replayDialogRef);
+      }
     }
 
     onCleanup(() => {
       window.clearInterval(timer);
+      window.clearTimeout(toastTimer);
       window.removeEventListener('storage', onStorage);
-      stopCapture();
+      stopTail();
     });
   });
 
   createEffect(() => {
-    if (page() === 'governance') {
-      void refreshGovernance();
-    }
-    if (page() === 'capture' && !capturing()) {
-      void loadCaptureSnapshot();
-    }
+    if (page() === 'governance') void refreshGovernance();
+    if (page() === 'tail' && !tailLive()) void loadTailSnapshot();
   });
 
-  const sparklinePoints = () => {
-    const pts = throughputHistory();
-    if (pts.length < 2) return '0,80 600,80';
-    const deltas = pts.slice(1).map((v, idx) => Math.max(0, v - pts[idx]));
-    const maxV = Math.max(1, ...deltas);
-    const stepX = 600 / Math.max(1, deltas.length - 1);
-    return deltas
-      .map((d, i) => `${(i * stepX).toFixed(1)},${(84 - (d / maxV) * 72).toFixed(1)}`)
-      .join(' ');
+  // Derived real metrics for Topology
+  const totalIn = () => (overview()?.logs_ingested ?? 0) + (overview()?.spans_ingested ?? 0);
+  const totalCut = () => (overview()?.logs_folded ?? 0) + (overview()?.traces_dropped ?? 0);
+  const totalForwarded = () => Math.max(0, totalIn() - totalCut());
+  const latestRate = () => rateSeries()[rateSeries().length - 1] ?? { ts: 0, inRate: 0, outRate: 0 };
+  const piiPct = () => (totalIn() > 0 ? ((overview()?.pii_redactions ?? 0) / totalIn()) * 100 : 0);
+
+  // Dual-series SVG chart geometry (920 x 144 edge-to-edge with Y-axis ticks & time labels)
+  const chartModel = () => {
+    const pts = rateSeries();
+    const maxVal = Math.max(4, ...pts.map((p) => Math.max(p.inRate, p.outRate)));
+    const niceMax = Math.ceil(maxVal / 2) * 2;
+    const x0 = 36;
+    const x1 = 910;
+    const y0 = 10;
+    const y1 = 122;
+    const w = x1 - x0;
+    const h = y1 - y0;
+
+    const toCoords = (vals: number[]) => {
+      if (vals.length === 0) return '';
+      if (vals.length === 1) {
+        const y = y1 - (vals[0] / niceMax) * h;
+        return `${x0},${y.toFixed(1)} ${x1},${y.toFixed(1)}`;
+      }
+      const step = w / (vals.length - 1);
+      return vals
+        .map((v, i) => `${(x0 + i * step).toFixed(1)},${(y1 - (v / niceMax) * h).toFixed(1)}`)
+        .join(' ');
+    };
+
+    const inLine = toCoords(pts.map((p) => p.inRate));
+    const outLine = toCoords(pts.map((p) => p.outRate));
+    const outArea = outLine ? `${x0},${y1} ${outLine} ${x1},${y1}` : '';
+
+    return { niceMax, midVal: niceMax / 2, x0, x1, y0, y1, yMid: (y0 + y1) / 2, inLine, outLine, outArea };
   };
 
   return (
-    <div class="app-shell">
-      <a href="#main-heading" class="skip-link visually-hidden">
-        Skip to content
+    <div class="workspace">
+      <a href="#main-view" class="sr-only">
+        Skip to main content
       </a>
 
-      <header class="topbar">
-        <div class="brand">
-          <svg
-            class="brand-mark"
-            viewBox="0 0 128 128"
-            aria-hidden="true"
-          >
-            <path
-              fill="currentColor"
-              d="M 95.20 24.93 A 50.0 50.0 0 1 0 111.98 49.92 A 15.5 15.5 0 0 1 104.86 54.37 A 34.5 34.5 0 1 1 89.43 28.65 A 15.5 15.5 0 0 1 95.20 24.93 Z"
-            />
-          </svg>
-          <span>Hallow</span>
-          <span class="brand-pill">
-            {mode() === 'leader' ? 'Fleet Leader' : 'Node'} · v{overview()?.version ?? '0.10.0'}
-          </span>
-        </div>
+      {/* Left Instrument Sidebar */}
+      <aside class="rail">
+        <div class="rail-top">
+          <div class="rail-brand">
+            <div class="brand-lockup">
+              <svg class="brand-mark" viewBox="0 0 128 128" aria-hidden="true">
+                <path
+                  fill="currentColor"
+                  d="M 95.20 24.93 A 50.0 50.0 0 1 0 111.98 49.92 A 15.5 15.5 0 0 1 104.86 54.37 A 34.5 34.5 0 1 1 89.43 28.65 A 15.5 15.5 0 0 1 95.20 24.93 Z"
+                />
+              </svg>
+              <span>Hallow</span>
+            </div>
+            <span class="brand-ver">v{overview()?.version ?? '0.10.0'}</span>
+          </div>
 
-        <nav class="primary-nav" aria-label="Primary">
-          <For each={NAV_ITEMS}>
-            {(item) => (
+          <nav class="rail-nav" aria-label="Primary">
+            <div class="nav-group">
+              <span class="nav-group-label">Observe</span>
               <button
                 type="button"
-                class="nav-btn"
-                aria-current={page() === item.id ? 'page' : undefined}
-                onClick={() => setPage(item.id)}
+                class="rail-item"
+                aria-current={page() === 'topology' ? 'page' : undefined}
+                onClick={() => setPage('topology')}
               >
-                {item.label}
+                <span class="rail-item-left">
+                  <svg class="rail-icon" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.4" aria-hidden="true">
+                    <rect x="1.5" y="5.5" width="3.5" height="5" rx="1" />
+                    <rect x="6.25" y="2.5" width="3.5" height="11" rx="1" />
+                    <rect x="11" y="5.5" width="3.5" height="5" rx="1" />
+                  </svg>
+                  Topology
+                </span>
               </button>
-            )}
-          </For>
-        </nav>
+              <button
+                type="button"
+                class="rail-item"
+                aria-current={page() === 'tail' ? 'page' : undefined}
+                onClick={() => setPage('tail')}
+              >
+                <span class="rail-item-left">
+                  <svg class="rail-icon" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.4" aria-hidden="true">
+                    <path d="M2 4h12M2 8h8M2 12h10" stroke-linecap="round" />
+                  </svg>
+                  Live Tail
+                </span>
+                <Show when={tailLive()}>
+                  <span class="dot dot-ok" aria-label="Streaming live" />
+                </Show>
+              </button>
+            </div>
 
-        <div class="topbar-actions">
-          <div class="theme-group" role="group" aria-label="Color theme">
+            <div class="nav-group">
+              <span class="nav-group-label">Transform</span>
+              <button
+                type="button"
+                class="rail-item"
+                aria-current={page() === 'workbench' ? 'page' : undefined}
+                onClick={() => setPage('workbench')}
+              >
+                <span class="rail-item-left">
+                  <svg class="rail-icon" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.4" aria-hidden="true">
+                    <path d="M5.5 4.5 2 8l3.5 3.5M10.5 4.5 14 8l-3.5 3.5" stroke-linecap="round" stroke-linejoin="round" />
+                  </svg>
+                  Workbench
+                </span>
+              </button>
+            </div>
+
+            <div class="nav-group">
+              <span class="nav-group-label">Delivery</span>
+              <button
+                type="button"
+                class="rail-item"
+                aria-current={page() === 'destinations' ? 'page' : undefined}
+                onClick={() => setPage('destinations')}
+              >
+                <span class="rail-item-left">
+                  <svg class="rail-icon" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.4" aria-hidden="true">
+                    <path d="M2 8h9m0 0-3-3m3 3-3 3M13.5 3v10" stroke-linecap="round" stroke-linejoin="round" />
+                  </svg>
+                  Connections
+                </span>
+                <span class="rail-count">{destinations().length}</span>
+              </button>
+            </div>
+
+            <div class="nav-group">
+              <span class="nav-group-label">Control</span>
+              <button
+                type="button"
+                class="rail-item"
+                aria-current={page() === 'fleet' ? 'page' : undefined}
+                onClick={() => setPage('fleet')}
+              >
+                <span class="rail-item-left">
+                  <svg class="rail-icon" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.4" aria-hidden="true">
+                    <rect x="2" y="2.5" width="12" height="4" rx="1" />
+                    <rect x="2" y="9.5" width="12" height="4" rx="1" />
+                  </svg>
+                  Fleet
+                </span>
+                <span class="rail-count">
+                  {overview()?.workers_healthy ?? 0}/{overview()?.workers_total ?? 0}
+                </span>
+              </button>
+              <button
+                type="button"
+                class="rail-item"
+                aria-current={page() === 'governance' ? 'page' : undefined}
+                onClick={() => setPage('governance')}
+              >
+                <span class="rail-item-left">
+                  <svg class="rail-icon" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.4" aria-hidden="true">
+                    <path d="M8 2 3 4.2v3.6c0 3 2.1 5.1 5 6.2 2.9-1.1 5-3.2 5-6.2V4.2L8 2Z" stroke-linejoin="round" />
+                  </svg>
+                  Audit &amp; Access
+                </span>
+              </button>
+            </div>
+          </nav>
+        </div>
+
+        <div class="rail-footer">
+          <button
+            type="button"
+            class="identity-btn"
+            onClick={() => authDialogRef?.showModal()}
+          >
+            <span class={`dot ${whoami() ? 'dot-ok' : 'dot-warn'}`} />
+            <span class="identity-name">
+              {whoami() ? whoami()!.subject : 'Sign in'}
+            </span>
+          </button>
+
+          <div class="theme-switch" role="group" aria-label="Color theme">
             <button
               type="button"
-              class="theme-btn"
+              class="theme-icon-btn"
+              aria-label="System theme"
               aria-pressed={theme() === 'system'}
               onClick={() => updateTheme('system')}
             >
-              Auto
+              <svg width="12" height="12" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" aria-hidden="true">
+                <circle cx="8" cy="8" r="5.5" />
+                <path d="M8 2.5v11" />
+              </svg>
             </button>
             <button
               type="button"
-              class="theme-btn"
+              class="theme-icon-btn"
+              aria-label="Light theme"
               aria-pressed={theme() === 'light'}
               onClick={() => updateTheme('light')}
             >
-              Light
+              <svg width="12" height="12" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" aria-hidden="true">
+                <circle cx="8" cy="8" r="3" />
+                <path d="M8 1.5v2M8 12.5v2M1.5 8h2M12.5 8h2M3.4 3.4l1.4 1.4M11.2 11.2l1.4 1.4M12.6 3.4l-1.4 1.4M4.8 11.2l-1.4 1.4" stroke-linecap="round" />
+              </svg>
             </button>
             <button
               type="button"
-              class="theme-btn"
+              class="theme-icon-btn"
+              aria-label="Dark theme"
               aria-pressed={theme() === 'dark'}
               onClick={() => updateTheme('dark')}
             >
-              Dark
+              <svg width="12" height="12" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" aria-hidden="true">
+                <path d="M12.5 9.8A5.2 5.2 0 1 1 6.2 3.5a4.2 4.2 0 0 0 6.3 6.3Z" stroke-linejoin="round" />
+              </svg>
             </button>
           </div>
-          <button
-            type="button"
-            class="btn btn-sm"
-            onClick={() => authDialogRef?.showModal()}
-          >
-            {whoami() ? `${whoami()!.subject} (${whoami()!.role})` : 'Sign In'}
-          </button>
         </div>
-      </header>
+      </aside>
 
-      <main class="main-content">
-        <Show when={notice()}>
-          {(n) => (
-            <div
-              class={`status-banner ${n().isError ? 'status-error' : 'status-ok'}`}
-              role={n().isError ? 'alert' : 'status'}
-              aria-live={n().isError ? 'assertive' : 'polite'}
-            >
-              <div class="card-header">
-                <span>{n().text}</span>
-                <button
-                  type="button"
-                  class="btn btn-sm"
-                  onClick={() => setNotice(null)}
-                >
-                  Dismiss
-                </button>
-              </div>
-            </div>
-          )}
-        </Show>
+      {/* Main Content Workspace */}
+      <div class="main-pane">
+        <header class="context-bar">
+          <div class="breadcrumb">
+            <span class="crumb-root">{PAGE_META[page()].section}</span>
+            <span class="crumb-sep">/</span>
+            <h1 id="main-view" class="crumb-current" tabindex="-1">
+              {PAGE_META[page()].title}
+            </h1>
+          </div>
 
-        <Switch>
-          <Match when={page() === 'overview'}>
-            <div class="page-header">
-              <div>
-                <h1 id="main-heading" class="page-title" tabindex="-1">
-                  Telemetry Overview
-                </h1>
-                <p class="page-subtitle">
-                  Real-time ingestion volume, hot spend reduction, PII compliance, and destination health.
-                </p>
-              </div>
-              <div class="row-inline">
-                <button
-                  type="button"
-                  class="btn"
-                  onClick={() => setPage('capture')}
-                >
-                  Open Live Capture
-                </button>
-                <button
-                  type="button"
-                  class="btn btn-primary"
-                  onClick={() => setPage('preview')}
-                >
-                  Test Pipeline Savings
-                </button>
-              </div>
-            </div>
-
-            <div class="kpi-grid">
-              <div class="card">
-                <span class="kpi-label">Events Ingested</span>
-                <span class="kpi-value">
-                  {fmtNumber((overview()?.logs_ingested ?? 0) + (overview()?.spans_ingested ?? 0))}
-                </span>
-                <span class="kpi-meta">
-                  {fmtNumber(overview()?.logs_ingested ?? 0)} logs ·{' '}
-                  {fmtNumber(overview()?.spans_ingested ?? 0)} spans
-                </span>
-              </div>
-              <div class="card">
-                <span class="kpi-label">Hot Volume Cut</span>
-                <span class="kpi-value" style="color: var(--ok)">
-                  {(overview()?.hot_reduction_pct ?? 0).toFixed(1)}%
-                </span>
-                <span class="kpi-meta">
-                  {fmtNumber(overview()?.logs_folded ?? 0)} folded ·{' '}
-                  {fmtNumber(overview()?.traces_dropped ?? 0)} healthy dropped
-                </span>
-              </div>
-              <div class="card">
-                <span class="kpi-label">PII Redactions</span>
-                <span class="kpi-value">
-                  {fmtNumber(overview()?.pii_redactions ?? 0)}
-                </span>
-                <span class="kpi-meta">Zero-leak single-pass compliance firewall</span>
-              </div>
-              <div class="card">
-                <span class="kpi-label">Fleet &amp; Delivery</span>
-                <span class="kpi-value">
-                  {overview()?.workers_healthy ?? 0} / {overview()?.workers_total ?? 0}
-                </span>
-                <span class="kpi-meta">
-                  {fmtNumber(overview()?.dest_events_sent ?? 0)} delivered ·{' '}
-                  {overview()?.dest_dlq_written ?? 0} DLQ ·{' '}
-                  {overview()?.dest_failures ?? 0} failed
-                </span>
-              </div>
-            </div>
-
-            <section class="card">
-              <div class="card-header">
-                <h2 class="card-title">Live Ingestion Activity</h2>
-                <span class="badge badge-info">Polling every 2.5s</span>
-              </div>
-              <div class="sparkline-box">
-                <svg
-                  viewBox="0 0 600 90"
-                  preserveAspectRatio="none"
-                  style="inline-size: 100%; block-size: 100%"
-                  role="img"
-                  aria-label="Live telemetry event delta sparkline"
-                >
-                  <polyline
-                    fill="none"
-                    stroke="var(--accent)"
-                    stroke-width="2.5"
-                    stroke-linejoin="round"
-                    stroke-linecap="round"
-                    points={sparklinePoints()}
-                  />
-                </svg>
-              </div>
-            </section>
-
+          <div class="context-meta">
+            <span class="row" style="gap: 5px">
+              <span class="dot dot-ok" />
+              <span>
+                {mode() === 'leader' ? 'Leader' : 'Standalone'} ·{' '}
+                {overview()?.workers_healthy ?? 0}/{overview()?.workers_total ?? 0} healthy
+              </span>
+            </span>
             <Show when={alerts().length > 0}>
-              <section class="card">
-                <div class="card-header">
-                  <h2 class="card-title">Active Fleet Alerts</h2>
-                  <span class="badge badge-danger">{alerts().length} active</span>
-                </div>
-                <For each={alerts()}>
-                  {(a) => (
-                    <div class="status-banner status-error">
-                      <strong>[{a.severity.toUpperCase()}] {a.worker_id}</strong> ({a.group}):{' '}
-                      {a.message}
-                    </div>
-                  )}
-                </For>
-              </section>
+              <span class="tag tag-danger">{alerts().length} alerts</span>
             </Show>
-          </Match>
+            <Show when={page() === 'topology'}>
+              <button
+                type="button"
+                class="btn btn-primary btn-xs"
+                onClick={() => setPage('workbench')}
+              >
+                Open Workbench
+              </button>
+            </Show>
+          </div>
+        </header>
 
-          <Match when={page() === 'capture'}>
-            <div class="page-header">
-              <div>
-                <h1 id="main-heading" class="page-title" tabindex="-1">
-                  Live Data Capture
-                </h1>
-                <p class="page-subtitle">
-                  Zero-overhead wire tap streaming live logs and spans via Server-Sent Events (SSE).
-                </p>
+        <main class="view-body">
+          <Switch>
+            {/* 1. TOPOLOGY: Live Data Pipeline Flow + Dual-Series Throughput + Fleet Summary */}
+            <Match when={page() === 'topology'}>
+              <div class="metric-ribbon">
+                <div class="metric-cell">
+                  <span class="metric-k">Ingress Rate</span>
+                  <span class="metric-v">{latestRate().inRate.toFixed(1)} ev/s</span>
+                  <span class="metric-sub">
+                    {fmtNumber(totalIn())} total ({fmtNumber(overview()?.logs_ingested ?? 0)} logs ·{' '}
+                    {fmtNumber(overview()?.spans_ingested ?? 0)} spans)
+                  </span>
+                </div>
+
+                <div class="metric-cell">
+                  <span class="metric-k">Hot Volume Cut</span>
+                  <span class="metric-v" style="color: var(--ok)">
+                    {(overview()?.hot_reduction_pct ?? 0).toFixed(1)}%
+                  </span>
+                  <div class="ratio-track">
+                    <div
+                      class="ratio-fill"
+                      style={{
+                        'inline-size': `${Math.min(100, overview()?.hot_reduction_pct ?? 0)}%`,
+                      }}
+                    />
+                  </div>
+                  <span class="metric-sub">
+                    {fmtNumber(totalCut())} suppressed · {fmtNumber(totalForwarded())} forwarded
+                  </span>
+                </div>
+
+                <div class="metric-cell">
+                  <span class="metric-k">PII Redacted</span>
+                  <span class="metric-v">{fmtNumber(overview()?.pii_redactions ?? 0)}</span>
+                  <span class="metric-sub">
+                    {piiPct().toFixed(1)}% of ingested records
+                  </span>
+                </div>
+
+                <div class="metric-cell">
+                  <span class="metric-k">Delivery &amp; DLQ</span>
+                  <span class="metric-v">
+                    {fmtNumber(overview()?.dest_events_sent ?? 0)}
+                  </span>
+                  <span class="metric-sub">
+                    {overview()?.dest_dlq_written ?? 0} DLQ · {overview()?.dest_failures ?? 0} failed
+                  </span>
+                </div>
               </div>
-              <div class="row-inline">
-                <Show
-                  when={capturing()}
-                  fallback={
-                    <button
-                      type="button"
-                      class="btn btn-primary"
-                      onClick={startCapture}
-                    >
-                      Start Live Stream
-                    </button>
-                  }
-                >
+
+              {/* Interactive Live Pipeline Strip */}
+              <section class="panel">
+                <div class="panel-head">
+                  <h2 class="panel-title">Live Telemetry Pipeline</h2>
+                  <span class="muted">Click any stage to inspect</span>
+                </div>
+                <div class="flow-strip">
                   <button
                     type="button"
-                    class="btn btn-danger"
-                    onClick={stopCapture}
+                    class="flow-node"
+                    onClick={() => setPage('tail')}
                   >
-                    Stop Stream
+                    <div class="flow-node-head">
+                      <span>1 · Ingress</span>
+                      <span class="dot dot-ok" />
+                    </div>
+                    <div class="flow-node-stat">{fmtNumber(totalIn())} events</div>
+                    <div class="flow-node-meta">
+                      <span>Logs {fmtNumber(overview()?.logs_ingested ?? 0)}</span>
+                      <span>Spans {fmtNumber(overview()?.spans_ingested ?? 0)}</span>
+                    </div>
                   </button>
-                </Show>
-                <button
-                  type="button"
-                  class="btn"
-                  onClick={() => void loadCaptureSnapshot()}
-                >
-                  Refresh Snapshot
-                </button>
-                <button
-                  type="button"
-                  class="btn"
-                  onClick={() => setCapturedEvents([])}
-                >
-                  Clear
-                </button>
-              </div>
-            </div>
 
-            <section class="card">
-              <div class="toolbar">
-                <div class="field">
-                  <label for="cap-signal">Signal</label>
-                  <select
-                    id="cap-signal"
-                    class="select"
-                    value={captureSignal()}
-                    onChange={(e) => setCaptureSignal(e.currentTarget.value)}
-                  >
-                    <option value="">All signals</option>
-                    <option value="logs">Logs</option>
-                    <option value="traces">Traces</option>
-                  </select>
-                </div>
-                <div class="field field-grow">
-                  <label for="cap-service">Service (exact or prefix*)</label>
-                  <input
-                    id="cap-service"
-                    class="input"
-                    placeholder="checkout*"
-                    value={captureService()}
-                    onInput={(e) => setCaptureService(e.currentTarget.value)}
-                  />
-                </div>
-                <div class="field">
-                  <label for="cap-sev">Min Severity</label>
-                  <select
-                    id="cap-sev"
-                    class="select"
-                    value={captureMinSev()}
-                    onChange={(e) => setCaptureMinSev(Number(e.currentTarget.value))}
-                  >
-                    <option value={0}>Any (0+)</option>
-                    <option value={9}>INFO (9+)</option>
-                    <option value={13}>WARN (13+)</option>
-                    <option value={17}>ERROR (17+)</option>
-                  </select>
-                </div>
-                <div class="field field-grow">
-                  <label for="cap-regex">Linear-Time Regex Filter</label>
-                  <input
-                    id="cap-regex"
-                    class="input"
-                    placeholder="timeout|declined"
-                    value={captureRegex()}
-                    onInput={(e) => setCaptureRegex(e.currentTarget.value)}
-                  />
-                </div>
-              </div>
+                  <div class="flow-arrow" aria-hidden="true">→</div>
 
-              <div
-                tabindex="0"
-                role="region"
-                aria-labelledby="capture-table-caption"
-                class="table-wrapper"
-              >
-                <table>
-                  <caption id="capture-table-caption">
-                    {capturing()
-                      ? `Live SSE stream active · ${capturedEvents().length} captured events`
-                      : `Capture idle · ${capturedEvents().length} buffered events`}
-                  </caption>
-                  <thead>
-                    <tr>
-                      <th scope="col">Seq</th>
-                      <th scope="col">Signal</th>
-                      <th scope="col">Service</th>
-                      <th scope="col">Severity</th>
-                      <th scope="col">Payload</th>
-                      <th scope="col">Action</th>
-                    </tr>
-                  </thead>
-                  <tbody>
-                    <Show
-                      when={capturedEvents().length > 0}
-                      fallback={
-                        <tr>
-                          <td colspan="6" class="empty-state">
-                            No captured events yet. Click <strong>Start Live Stream</strong> to activate the wire tap while telemetry flows through Hallow.
-                          </td>
-                        </tr>
-                      }
+                  <button
+                    type="button"
+                    class="flow-node"
+                    onClick={() => setPage('workbench')}
+                  >
+                    <div class="flow-node-head">
+                      <span>2 · Hallow Firewall</span>
+                      <span class="tag tag-ok">
+                        -{(overview()?.hot_reduction_pct ?? 0).toFixed(1)}%
+                      </span>
+                    </div>
+                    <div class="flow-node-stat">{fmtNumber(totalCut())} cut</div>
+                    <div class="flow-node-meta">
+                      <span>Drain folded {fmtNumber(overview()?.logs_folded ?? 0)}</span>
+                      <span>Traces dropped {fmtNumber(overview()?.traces_dropped ?? 0)}</span>
+                      <span>PII {fmtNumber(overview()?.pii_redactions ?? 0)}</span>
+                    </div>
+                  </button>
+
+                  <div class="flow-arrow" aria-hidden="true">→</div>
+
+                  <button
+                    type="button"
+                    class="flow-node"
+                    onClick={() => setPage('destinations')}
+                  >
+                    <div class="flow-node-head">
+                      <span>3 · Egress &amp; Lake</span>
+                      <span
+                        class={`dot ${(overview()?.dest_failures ?? 0) > 0 ? 'dot-danger' : 'dot-ok'}`}
+                      />
+                    </div>
+                    <div class="flow-node-stat">{fmtNumber(totalForwarded())} hot</div>
+                    <div class="flow-node-meta">
+                      <span>Sinks {destinations().length}</span>
+                      <span>DLQ {overview()?.dest_dlq_written ?? 0}</span>
+                      <span>Errors {overview()?.dest_failures ?? 0}</span>
+                    </div>
+                  </button>
+                </div>
+              </section>
+
+              {/* Real Dual-Series Throughput Chart with Axes */}
+              <section class="panel">
+                <div class="panel-head">
+                  <h2 class="panel-title">Throughput: Ingested vs Forwarded to Hot (ev/s)</h2>
+                  <div class="chart-legend">
+                    <span>
+                      <span class="legend-dot" style="background: var(--text-primary)" />
+                      Ingested {latestRate().inRate.toFixed(1)}/s
+                    </span>
+                    <span>
+                      <span class="legend-dot" style="background: var(--ok)" />
+                      Forwarded {latestRate().outRate.toFixed(1)}/s
+                    </span>
+                  </div>
+                </div>
+                <div class="chart-frame">
+                  {(() => {
+                    const m = chartModel();
+                    return (
+                      <svg
+                        class="chart-svg"
+                        viewBox="0 0 920 144"
+                        role="img"
+                        aria-label="Ingested versus forwarded telemetry rate per second"
+                      >
+                        <line x1={m.x0} y1={m.y0} x2={m.x1} y2={m.y0} stroke="var(--line)" stroke-dasharray="2 3" />
+                        <line x1={m.x0} y1={m.yMid} x2={m.x1} y2={m.yMid} stroke="var(--line)" stroke-dasharray="2 3" />
+                        <line x1={m.x0} y1={m.y1} x2={m.x1} y2={m.y1} stroke="var(--line-strong)" />
+
+                        <text x="30" y={m.y0 + 4} text-anchor="end" fill="var(--text-muted)" font-size="10" font-family="var(--font-mono)">
+                          {m.niceMax}
+                        </text>
+                        <text x="30" y={m.yMid + 4} text-anchor="end" fill="var(--text-muted)" font-size="10" font-family="var(--font-mono)">
+                          {m.midVal}
+                        </text>
+                        <text x="30" y={m.y1 + 3} text-anchor="end" fill="var(--text-muted)" font-size="10" font-family="var(--font-mono)">
+                          0
+                        </text>
+
+                        <text x={m.x0} y="140" fill="var(--text-muted)" font-size="10" font-family="var(--font-mono)">
+                          -60s
+                        </text>
+                        <text x={(m.x0 + m.x1) / 2} y="140" text-anchor="middle" fill="var(--text-muted)" font-size="10" font-family="var(--font-mono)">
+                          -30s
+                        </text>
+                        <text x={m.x1} y="140" text-anchor="end" fill="var(--text-muted)" font-size="10" font-family="var(--font-mono)">
+                          now
+                        </text>
+
+                        <Show when={m.outArea}>
+                          <polygon points={m.outArea} fill="var(--ok-bg)" />
+                        </Show>
+                        <Show when={m.inLine}>
+                          <polyline
+                            fill="none"
+                            stroke="var(--text-primary)"
+                            stroke-width="1.75"
+                            stroke-linejoin="round"
+                            points={m.inLine}
+                          />
+                        </Show>
+                        <Show when={m.outLine}>
+                          <polyline
+                            fill="none"
+                            stroke="var(--ok)"
+                            stroke-width="1.75"
+                            stroke-linejoin="round"
+                            points={m.outLine}
+                          />
+                        </Show>
+                      </svg>
+                    );
+                  })()}
+                </div>
+              </section>
+
+              {/* Bottom Operational Split: Workers + Destinations/Alerts */}
+              <div class="two-col">
+                <section class="panel">
+                  <div class="panel-head">
+                    <h2 class="panel-title">Workers ({workers().length})</h2>
+                    <button
+                      type="button"
+                      class="btn btn-ghost btn-xs"
+                      onClick={() => setPage('fleet')}
                     >
-                      <For each={capturedEvents()}>
-                        {(ev) => {
-                          const sev = severityLabel(ev.severity);
-                          return (
+                      Manage →
+                    </button>
+                  </div>
+                  <div class="table-wrap">
+                    <table>
+                      <thead>
+                        <tr>
+                          <th scope="col">Worker</th>
+                          <th scope="col">Group</th>
+                          <th scope="col">Bundle</th>
+                          <th scope="col">Events</th>
+                        </tr>
+                      </thead>
+                      <tbody>
+                        <Show
+                          when={workers().length > 0}
+                          fallback={
                             <tr>
-                              <th scope="row" class="num-cell">#{ev.seq}</th>
-                              <td>
-                                <span class="badge badge-muted">{ev.signal}</span>
-                              </td>
-                              <td>{ev.service}</td>
-                              <td>
-                                <span class={`badge badge-${sev.tone}`}>{sev.label}</span>
-                              </td>
-                              <td class="mono-cell" title={ev.body}>
-                                {ev.body}
-                              </td>
-                              <td>
-                                <button
-                                  type="button"
-                                  class="btn btn-sm"
-                                  onClick={() => sendToPreview(ev)}
-                                >
-                                  Test in Preview
-                                </button>
+                              <td colspan="4" class="empty">
+                                {mode() === 'standalone'
+                                  ? 'Running in standalone node mode'
+                                  : 'Waiting for worker heartbeats…'}
                               </td>
                             </tr>
+                          }
+                        >
+                          <For each={workers()}>
+                            {(w) => (
+                              <tr>
+                                <th scope="row" class="num">
+                                  <span class="row" style="gap: 6px">
+                                    <span
+                                      class={`dot ${w.status === 'healthy' ? 'dot-ok' : 'dot-danger'}`}
+                                    />
+                                    {w.worker_id}
+                                  </span>
+                                </th>
+                                <td>
+                                  <span class="tag">{w.group}</span>
+                                </td>
+                                <td class="num">
+                                  v{w.applied_version}
+                                  <Show when={w.canary_assigned}>
+                                    {' '}
+                                    <span class="tag tag-warn">canary</span>
+                                  </Show>
+                                </td>
+                                <td class="num">
+                                  {fmtNumber(w.logs_ingested + w.spans_ingested)}
+                                </td>
+                              </tr>
+                            )}
+                          </For>
+                        </Show>
+                      </tbody>
+                    </table>
+                  </div>
+                </section>
+
+                <section class="panel">
+                  <div class="panel-head">
+                    <h2 class="panel-title">Destinations &amp; Alerts</h2>
+                    <button
+                      type="button"
+                      class="btn btn-ghost btn-xs"
+                      onClick={() => setPage('destinations')}
+                    >
+                      Configure →
+                    </button>
+                  </div>
+                  <Show when={alerts().length > 0}>
+                    <div class="panel-body" style="border-block-end: 1px solid var(--line)">
+                      <For each={alerts()}>
+                        {(a) => (
+                          <div class="row" style="color: var(--danger); font-size: 12px">
+                            <span class="dot dot-danger" />
+                            <strong>{a.worker_id}</strong>
+                            <span>{a.message}</span>
+                          </div>
+                        )}
+                      </For>
+                    </div>
+                  </Show>
+                  <div class="table-wrap">
+                    <table>
+                      <thead>
+                        <tr>
+                          <th scope="col">Sink</th>
+                          <th scope="col">Connector</th>
+                          <th scope="col">Sent</th>
+                          <th scope="col">DLQ</th>
+                        </tr>
+                      </thead>
+                      <tbody>
+                        <Show
+                          when={destinations().length > 0}
+                          fallback={
+                            <tr>
+                              <td colspan="4" class="empty">
+                                No active destination connectors configured on workers.
+                              </td>
+                            </tr>
+                          }
+                        >
+                          <For each={destinations()}>
+                            {(d) => {
+                              const info = getConnectorInfo(d.kind);
+                              return (
+                                <tr>
+                                  <th scope="row">
+                                    <div class="conn-cell">
+                                      <ConnectorIcon kind={d.kind} size={20} />
+                                      <span>{d.name}</span>
+                                    </div>
+                                  </th>
+                                  <td>
+                                    <span class="tag">{info.shortName}</span>
+                                  </td>
+                                  <td class="num">{fmtNumber(d.events_sent)}</td>
+                                  <td class="num">{d.dlq_written}</td>
+                                </tr>
+                              );
+                            }}
+                          </For>
+                        </Show>
+                      </tbody>
+                    </table>
+                  </div>
+                </section>
+              </div>
+            </Match>
+
+            {/* 2. LIVE TAIL: Master-Detail Wire Tap + Structured Inspector */}
+            <Match when={page() === 'tail'}>
+              <section class="panel">
+                <div class="filter-bar">
+                  <label for="tail-sig" class="sr-only">
+                    Signal
+                  </label>
+                  <select
+                    id="tail-sig"
+                    class="select"
+                    value={tailSignal()}
+                    onChange={(e) => setTailSignal(e.currentTarget.value)}
+                  >
+                    <option value="">All signals</option>
+                    <option value="logs">logs</option>
+                    <option value="traces">traces</option>
+                  </select>
+
+                  <label for="tail-svc" class="sr-only">
+                    Service filter
+                  </label>
+                  <input
+                    id="tail-svc"
+                    class="input mono"
+                    style="inline-size: 168px"
+                    placeholder="service (e.g. checkout*)"
+                    value={tailService()}
+                    onInput={(e) => setTailService(e.currentTarget.value)}
+                  />
+
+                  <label for="tail-sev" class="sr-only">
+                    Minimum severity
+                  </label>
+                  <select
+                    id="tail-sev"
+                    class="select"
+                    value={tailMinSev()}
+                    onChange={(e) => setTailMinSev(Number(e.currentTarget.value))}
+                  >
+                    <option value={0}>sev ≥ 0 (All)</option>
+                    <option value={9}>sev ≥ 9 (INFO)</option>
+                    <option value={13}>sev ≥ 13 (WARN)</option>
+                    <option value={17}>sev ≥ 17 (ERROR)</option>
+                  </select>
+
+                  <label for="tail-re" class="sr-only">
+                    Regex filter
+                  </label>
+                  <input
+                    id="tail-re"
+                    class="input mono"
+                    style="flex: 1 1 130px; min-inline-size: 120px"
+                    placeholder="/regex/ (linear-time)"
+                    value={tailRegex()}
+                    onInput={(e) => setTailRegex(e.currentTarget.value)}
+                  />
+
+                  <Show
+                    when={tailLive()}
+                    fallback={
+                      <button
+                        type="button"
+                        class="btn btn-primary"
+                        onClick={startTail}
+                      >
+                        Start Live Tail
+                      </button>
+                    }
+                  >
+                    <button
+                      type="button"
+                      class="btn btn-danger"
+                      onClick={stopTail}
+                    >
+                      Stop Tail
+                    </button>
+                  </Show>
+                  <button
+                    type="button"
+                    class="btn"
+                    onClick={() => {
+                      setTailEvents([]);
+                      setSelectedEvent(null);
+                    }}
+                  >
+                    Clear
+                  </button>
+                </div>
+
+                <div class="tail-split">
+                  <div class="tail-list" role="listbox" aria-label="Captured live events">
+                    <Show
+                      when={tailEvents().length > 0}
+                      fallback={
+                        <div class="empty">
+                          Wire tap is idle (zero hot-path overhead). Click <strong>Start Live Tail</strong> to stream incoming OTLP / Syslog / HEC events over SSE.
+                        </div>
+                      }
+                    >
+                      <For each={tailEvents()}>
+                        {(ev) => {
+                          const sev = severityLabel(ev.severity);
+                          const isSel = () =>
+                            selectedEvent()?.seq === ev.seq &&
+                            selectedEvent()?.timestamp_ns === ev.timestamp_ns;
+                          return (
+                            <button
+                              type="button"
+                              role="option"
+                              aria-selected={isSel()}
+                              class={`tail-row tail-row-${sev.tone}`}
+                              onClick={() => setSelectedEvent(ev)}
+                            >
+                              <span class="muted">{fmtTimestampNs(ev.timestamp_ns)}</span>
+                              <span class={`tag tag-${sev.tone}`}>{sev.label}</span>
+                              <span style="overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-weight: 500">
+                                {ev.service}
+                              </span>
+                              <StructuredTailSummary body={ev.body} />
+                            </button>
                           );
                         }}
                       </For>
                     </Show>
-                  </tbody>
-                </table>
-              </div>
-            </section>
-          </Match>
+                  </div>
 
-          <Match when={page() === 'preview'}>
-            <PreviewView seededEvents={previewSeed} onNotify={notify} />
-          </Match>
-
-          <Match when={page() === 'routes'}>
-            <div class="page-header">
-              <div>
-                <h1 id="main-heading" class="page-title" tabindex="-1">
-                  Destinations, DLQ &amp; Cold Replay
-                </h1>
-                <p class="page-subtitle">
-                  Isolated per-destination delivery pools, dead-letter recovery, and Parquet data-lake replay.
-                </p>
-              </div>
-              <div class="row-inline">
-                <button
-                  type="button"
-                  class="btn"
-                  onClick={() => dlqDialogRef?.showModal()}
-                >
-                  Replay DLQ
-                </button>
-                <button
-                  type="button"
-                  class="btn btn-primary"
-                  onClick={() => replayDialogRef?.showModal()}
-                >
-                  Cold Parquet Replay
-                </button>
-              </div>
-            </div>
-
-            <section class="card">
-              <div
-                tabindex="0"
-                role="region"
-                aria-labelledby="dest-table-caption"
-                class="table-wrapper"
-              >
-                <table>
-                  <caption id="dest-table-caption">
-                    Live destination connector delivery, failure, and DLQ recovery metrics
-                  </caption>
-                  <thead>
-                    <tr>
-                      <th scope="col">Destination</th>
-                      <th scope="col">Kind</th>
-                      <th scope="col">Worker</th>
-                      <th scope="col">Events Sent</th>
-                      <th scope="col">Bytes</th>
-                      <th scope="col">Failures</th>
-                      <th scope="col">DLQ</th>
-                    </tr>
-                  </thead>
-                  <tbody>
+                  <aside class="inspector-pane" aria-label="Selected event inspector">
                     <Show
-                      when={destinations().length > 0}
+                      when={selectedEvent()}
                       fallback={
-                        <tr>
-                          <td colspan="7" class="empty-state">
-                            No active destination sinks reported yet. Configure <code>[destinations]</code> on worker nodes.
-                          </td>
-                        </tr>
+                        <div class="empty">Select any event row to inspect structured fields and raw payload.</div>
                       }
                     >
-                      <For each={destinations()}>
-                        {(d) => (
-                          <tr>
-                            <th scope="row">{d.name}</th>
-                            <td>
-                              <span class="badge badge-info">{d.kind}</span>
-                            </td>
-                            <td>{d.worker_id}</td>
-                            <td class="num-cell">{fmtNumber(d.events_sent)}</td>
-                            <td class="num-cell">{fmtBytes(d.bytes_sent)}</td>
-                            <td class="num-cell">
-                              <span
-                                class={
-                                  d.failures > 0 ? 'badge badge-danger' : 'badge badge-ok'
-                                }
-                              >
-                                {d.failures}
+                      {(ev) => (
+                        <>
+                          <div class="between">
+                            <span class="panel-title">Event #{ev().seq}</span>
+                            <button
+                              type="button"
+                              class="btn btn-primary btn-xs"
+                              onClick={() => openInWorkbench(ev())}
+                            >
+                              Open in Workbench →
+                            </button>
+                          </div>
+
+                          <div class="kv-grid">
+                            <span class="kv-k">timestamp</span>
+                            <span class="kv-v">{fmtDateTimeNs(ev().timestamp_ns)}</span>
+                            <span class="kv-k">signal</span>
+                            <span class="kv-v">{ev().signal}</span>
+                            <span class="kv-k">service</span>
+                            <span class="kv-v">{ev().service}</span>
+                            <span class="kv-k">severity</span>
+                            <span class="kv-v">
+                              <span class={`tag tag-${severityLabel(ev().severity).tone}`}>
+                                {severityLabel(ev().severity).label} ({ev().severity})
                               </span>
-                            </td>
-                            <td class="num-cell">
-                              {d.dlq_written} written · {d.dlq_replayed} replayed
-                            </td>
-                          </tr>
-                        )}
-                      </For>
+                            </span>
+                            <span class="kv-k">raw_bytes</span>
+                            <span class="kv-v">{fmtBytes(ev().raw_bytes)}</span>
+                            <For each={Object.entries(ev().attributes)}>
+                              {([k, v]) => (
+                                <>
+                                  <span class="kv-k">{k}</span>
+                                  <span class="kv-v">{v}</span>
+                                </>
+                              )}
+                            </For>
+                          </div>
+
+                          <div>
+                            <div class="muted" style="margin-block-end: 6px">
+                              Structured Payload
+                            </div>
+                            <JsonCodeView code={ev().body} copyable />
+                          </div>
+                        </>
+                      )}
                     </Show>
-                  </tbody>
-                </table>
-              </div>
-            </section>
-          </Match>
-
-          <Match when={page() === 'fleet'}>
-            <FleetView mode={mode} onNotify={notify} />
-          </Match>
-
-          <Match when={page() === 'governance'}>
-            <div class="page-header">
-              <div>
-                <h1 id="main-heading" class="page-title" tabindex="-1">
-                  Governance, RBAC &amp; Audit Chain
-                </h1>
-                <p class="page-subtitle">
-                  Cryptographically SHA-256 hash-chained audit trail with live tamper verification and OIDC/RBAC identity.
-                </p>
-              </div>
-              <div class="row-inline">
-                <button
-                  type="button"
-                  class="btn"
-                  onClick={() => authDialogRef?.showModal()}
-                >
-                  Configure Token / JWT
-                </button>
-                <Show when={mode() === 'leader'}>
-                  <button
-                    type="button"
-                    class="btn btn-primary"
-                    onClick={() => void refreshGovernance()}
-                  >
-                    Re-Verify Hash Chain
-                  </button>
-                </Show>
-              </div>
-            </div>
-
-            <div class="kpi-grid">
-              <div class="card">
-                <span class="kpi-label">Current Identity</span>
-                <span class="kpi-value" style="font-size: 1.35rem">
-                  {whoami()?.subject ?? 'unauthenticated'}
-                </span>
-                <span class="kpi-meta">
-                  Role: <strong>{whoami()?.role ?? 'none'}</strong> · Auth:{' '}
-                  {whoami()?.auth_method ?? '—'}
-                </span>
-              </div>
-              <div class="card">
-                <span class="kpi-label">Audit Chain Integrity</span>
-                <Show
-                  when={auditVerify()}
-                  fallback={<span class="kpi-meta">Leader mode required for fleet audit log</span>}
-                >
-                  {(v) => (
-                    <>
-                      <span
-                        class="kpi-value"
-                        style={{
-                          'font-size': '1.35rem',
-                          color: v().valid ? 'var(--ok)' : 'var(--danger)',
-                        }}
-                      >
-                        {v().valid ? 'Verified OK' : `BROKEN at #${v().broken_at_seq ?? '?'}`}
-                      </span>
-                      <span class="kpi-meta mono-cell">
-                        {v().entries_checked} entries · head {v().head_hash.slice(0, 16)}…
-                      </span>
-                    </>
-                  )}
-                </Show>
-              </div>
-            </div>
-
-            <Show when={mode() === 'leader'}>
-              <section class="card">
-                <div class="toolbar">
-                  <div class="field field-grow">
-                    <label for="audit-actor">Filter by Actor</label>
-                    <input
-                      id="audit-actor"
-                      class="input"
-                      placeholder="ops-admin"
-                      value={auditActorFilter()}
-                      onInput={(e) => setAuditActorFilter(e.currentTarget.value)}
-                    />
-                  </div>
-                  <div class="field field-grow">
-                    <label for="audit-action">Filter by Action</label>
-                    <input
-                      id="audit-action"
-                      class="input"
-                      placeholder="bundle.deploy"
-                      value={auditActionFilter()}
-                      onInput={(e) => setAuditActionFilter(e.currentTarget.value)}
-                    />
-                  </div>
-                  <button
-                    type="button"
-                    class="btn"
-                    onClick={() => void refreshGovernance()}
-                  >
-                    Filter
-                  </button>
-                </div>
-
-                <div
-                  tabindex="0"
-                  role="region"
-                  aria-labelledby="audit-table-caption"
-                  class="table-wrapper"
-                >
-                  <table>
-                    <caption id="audit-table-caption">
-                      Append-only SHA-256 hash-chained control plane audit events
-                    </caption>
-                    <thead>
-                      <tr>
-                        <th scope="col">Seq</th>
-                        <th scope="col">Actor</th>
-                        <th scope="col">Role</th>
-                        <th scope="col">Action</th>
-                        <th scope="col">Resource</th>
-                        <th scope="col">Details</th>
-                        <th scope="col">Entry SHA-256</th>
-                      </tr>
-                    </thead>
-                    <tbody>
-                      <Show
-                        when={(auditData()?.entries.length ?? 0) > 0}
-                        fallback={
-                          <tr>
-                            <td colspan="7" class="empty-state">
-                              No audit events recorded yet.
-                            </td>
-                          </tr>
-                        }
-                      >
-                        <For each={auditData()?.entries ?? []}>
-                          {(e) => (
-                            <tr>
-                              <th scope="row" class="num-cell">#{e.seq}</th>
-                              <td>{e.actor}</td>
-                              <td>
-                                <span class="badge badge-muted">{e.role}</span>
-                              </td>
-                              <td>
-                                <span class="badge badge-info">{e.action}</span>
-                              </td>
-                              <td>{e.resource}</td>
-                              <td class="mono-cell">{e.details}</td>
-                              <td class="mono-cell">{e.entry_hash.slice(0, 14)}…</td>
-                            </tr>
-                          )}
-                        </For>
-                      </Show>
-                    </tbody>
-                  </table>
+                  </aside>
                 </div>
               </section>
-            </Show>
-          </Match>
-        </Switch>
-      </main>
+            </Match>
 
-      {/* Native <dialog> Modals */}
-      <dialog
-        ref={authDialogRef}
-        aria-labelledby="auth-dialog-title"
-        {...({ closedby: 'any' } as Record<string, string>)}
-      >
-        <form class="dialog-inner" onSubmit={submitAuthToken}>
-          <h1 id="auth-dialog-title" class="dialog-title">
-            Console Authentication
-          </h1>
-          <p class="muted">
-            Provide a Hallow API Token or OIDC JWT (`HS256` / `RS256`). Stored in sessionStorage only.
-          </p>
-          <div class="field">
-            <label for="auth-token-input">Bearer Token / JWT</label>
-            <input
-              id="auth-token-input"
-              class="input code-input"
-              type="password"
-              autocomplete="off"
-              value={tokenInput()}
-              onInput={(e) => setTokenInput(e.currentTarget.value)}
-            />
-          </div>
-          <div class="dialog-actions">
+            {/* 3. WORKBENCH: Full IDE Pipeline Preview & Cost Simulator */}
+            <Match when={page() === 'workbench'}>
+              <PreviewView seededEvents={workbenchSeed} onNotify={notify} />
+            </Match>
+
+            {/* 4. CONNECTIONS: Active Sinks, Brand Catalog, Live Connectivity Probe & Replay */}
+            <Match when={page() === 'destinations'}>
+              <ConnectionsView
+                mode={mode}
+                destinations={destinations}
+                onNotify={notify}
+                onOpenDlq={(dest, worker) => {
+                  setDlqDest(dest);
+                  setDlqWorker(worker);
+                  dlqDialogRef?.showModal();
+                }}
+                onOpenColdReplay={() => replayDialogRef?.showModal()}
+                onApplyToFleet={(toml, desc) => {
+                  setStagedBundle({ toml, desc });
+                  setPage('fleet');
+                }}
+              />
+            </Match>
+
+            {/* 5. FLEET & PROGRESSIVE ROLLOUTS */}
+            <Match when={page() === 'fleet'}>
+              <FleetView
+                mode={mode}
+                stagedBundle={stagedBundle}
+                onClearStaged={() => setStagedBundle(null)}
+                onNotify={notify}
+              />
+            </Match>
+
+            {/* 6. GOVERNANCE & CRYPTOGRAPHIC AUDIT LEDGER */}
+            <Match when={page() === 'governance'}>
+              <div class="two-col">
+                <section class="panel">
+                  <div class="panel-head">
+                    <h2 class="panel-title">Cryptographic Audit Chain</h2>
+                    <Show when={mode() === 'leader'}>
+                      <button
+                        type="button"
+                        class="btn btn-xs"
+                        onClick={() => void refreshGovernance()}
+                      >
+                        Verify Chain
+                      </button>
+                    </Show>
+                  </div>
+                  <div class="panel-body">
+                    <Show
+                      when={auditVerify()}
+                      fallback={
+                        <span class="muted">
+                          Fleet audit ledger is available when connected to <code>hallow leader</code>.
+                        </span>
+                      }
+                    >
+                      {(v) => (
+                        <>
+                          <div class="row">
+                            <span class={`dot ${v().valid ? 'dot-ok' : 'dot-danger'}`} />
+                            <strong style={{ color: v().valid ? 'var(--ok)' : 'var(--danger)' }}>
+                              {v().valid
+                                ? `SHA-256 Chain Intact (${v().entries_checked} entries)`
+                                : `Tampering detected at seq #${v().broken_at_seq ?? '?'}`}
+                            </strong>
+                          </div>
+                          <div class="kv-grid">
+                            <span class="kv-k">head_hash</span>
+                            <span class="kv-v row" style="gap: 8px">
+                              <span style="word-break: break-all">{v().head_hash}</span>
+                              <CopyButton text={() => v().head_hash} label="Copy head SHA-256 hash" />
+                            </span>
+                          </div>
+                        </>
+                      )}
+                    </Show>
+                  </div>
+                </section>
+
+                <section class="panel">
+                  <div class="panel-head">
+                    <h2 class="panel-title">Access &amp; RBAC Identity</h2>
+                    <button
+                      type="button"
+                      class="btn btn-xs"
+                      onClick={() => authDialogRef?.showModal()}
+                    >
+                      Configure Token
+                    </button>
+                  </div>
+                  <div class="panel-body">
+                    <div class="kv-grid">
+                      <span class="kv-k">subject</span>
+                      <span class="kv-v">{whoami()?.subject ?? 'unauthenticated'}</span>
+                      <span class="kv-k">role</span>
+                      <span class="kv-v">{whoami()?.role ?? 'none'}</span>
+                      <span class="kv-k">auth</span>
+                      <span class="kv-v">{whoami()?.auth_method ?? '—'}</span>
+                      <span class="kv-k">groups</span>
+                      <span class="kv-v">{whoami()?.groups.join(', ') ?? '—'}</span>
+                    </div>
+                  </div>
+                </section>
+              </div>
+
+              <Show when={mode() === 'leader'}>
+                <section class="panel">
+                  <div class="filter-bar">
+                    <label for="aud-actor" class="sr-only">
+                      Actor
+                    </label>
+                    <input
+                      id="aud-actor"
+                      class="input mono"
+                      style="min-inline-size: 200px"
+                      placeholder="actor (e.g. local-admin)"
+                      value={auditActor()}
+                      onInput={(e) => setAuditActor(e.currentTarget.value)}
+                    />
+                    <label for="aud-act" class="sr-only">
+                      Action
+                    </label>
+                    <input
+                      id="aud-act"
+                      class="input mono"
+                      style="min-inline-size: 220px"
+                      placeholder="action (e.g. bundle.deploy)"
+                      value={auditAction()}
+                      onInput={(e) => setAuditAction(e.currentTarget.value)}
+                    />
+                    <button
+                      type="button"
+                      class="btn"
+                      onClick={() => void refreshGovernance()}
+                    >
+                      Filter
+                    </button>
+                  </div>
+                  <div class="table-wrap">
+                    <table>
+                      <thead>
+                        <tr>
+                          <th scope="col">Seq</th>
+                          <th scope="col">Time (UTC)</th>
+                          <th scope="col">Actor</th>
+                          <th scope="col">Role</th>
+                          <th scope="col">Action</th>
+                          <th scope="col">Resource</th>
+                          <th scope="col">Details</th>
+                          <th scope="col">SHA-256</th>
+                        </tr>
+                      </thead>
+                      <tbody>
+                        <Show
+                          when={(auditData()?.entries.length ?? 0) > 0}
+                          fallback={
+                            <tr>
+                              <td colspan="8" class="empty">
+                                No audit entries recorded yet.
+                              </td>
+                            </tr>
+                          }
+                        >
+                          <For each={auditData()?.entries ?? []}>
+                            {(e) => (
+                              <tr>
+                                <th scope="row" class="num">
+                                  #{e.seq}
+                                </th>
+                                <td class="num muted" title={fmtDateTimeNs(e.timestamp_ns)}>
+                                  {fmtTimestampNs(e.timestamp_ns)}
+                                </td>
+                                <td class="num">{e.actor}</td>
+                                <td>
+                                  <span class="tag">{e.role}</span>
+                                </td>
+                                <td>
+                                  <span class="tag tag-info">{e.action}</span>
+                                </td>
+                                <td class="num">{e.resource}</td>
+                                <td class="mono-trunc">{e.details}</td>
+                                <td class="num muted">{e.entry_hash.slice(0, 12)}…</td>
+                              </tr>
+                            )}
+                          </For>
+                        </Show>
+                      </tbody>
+                    </table>
+                  </div>
+                </section>
+              </Show>
+            </Match>
+          </Switch>
+        </main>
+      </div>
+
+      {/* Floating Non-Intrusive Toast */}
+      <Show when={toast()}>
+        {(t) => (
+          <div
+            class={`toast ${t().isError ? 'toast-err' : ''}`}
+            role={t().isError ? 'alert' : 'status'}
+            aria-live={t().isError ? 'assertive' : 'polite'}
+          >
+            <span class={`dot ${t().isError ? 'dot-danger' : 'dot-ok'}`} />
+            <span>{t().text}</span>
             <button
               type="button"
-              class="btn"
-              autofocus
-              onClick={() => authDialogRef?.close()}
+              class="btn btn-ghost btn-xs"
+              onClick={() => setToast(null)}
             >
+              ×
+            </button>
+          </div>
+        )}
+      </Show>
+
+      {/* Native Modal Dialogs */}
+      <dialog
+        ref={authDialogRef}
+        aria-labelledby="dlg-auth-title"
+        {...({ closedby: 'any' } as Record<string, string>)}
+      >
+        <form onSubmit={submitAuthToken}>
+          <h1 id="dlg-auth-title" class="dlg-head">
+            API Token / OIDC JWT
+          </h1>
+          <div class="dlg-body">
+            <p class="muted">
+              Enter a static Bearer token or signed JWT (<code>HS256</code> / <code>RS256</code>). Stored in sessionStorage only.
+            </p>
+            <div class="field">
+              <label for="auth-tok">Bearer Token</label>
+              <input
+                id="auth-tok"
+                class="input mono"
+                type="password"
+                autocomplete="off"
+                value={tokenInput()}
+                onInput={(e) => setTokenInput(e.currentTarget.value)}
+              />
+            </div>
+          </div>
+          <div class="dlg-foot">
+            <button type="button" class="btn" autofocus onClick={() => authDialogRef?.close()}>
               Cancel
             </button>
             <button type="submit" class="btn btn-primary">
-              Save Token
+              Apply Token
             </button>
           </div>
         </form>
@@ -1049,46 +1404,43 @@ export default function App() {
 
       <dialog
         ref={dlqDialogRef}
-        aria-labelledby="dlq-dialog-title"
+        aria-labelledby="dlg-dlq-title"
         {...({ closedby: 'any' } as Record<string, string>)}
       >
-        <form class="dialog-inner" onSubmit={(e) => void submitDlqReplay(e)}>
-          <h1 id="dlq-dialog-title" class="dialog-title">
-            Replay Dead-Letter Queue (DLQ)
+        <form onSubmit={(e) => void submitDlqReplay(e)}>
+          <h1 id="dlg-dlq-title" class="dlg-head">
+            Replay Dead-Letter Queue
           </h1>
-          <div class="field">
-            <label for="dlq-dest">Destination Name (blank = all)</label>
-            <input
-              id="dlq-dest"
-              class="input"
-              placeholder="clickhouse"
-              value={dlqDest()}
-              onInput={(e) => setDlqDest(e.currentTarget.value)}
-            />
-          </div>
-          <Show when={mode() === 'leader'}>
+          <div class="dlg-body">
             <div class="field">
-              <label for="dlq-worker">Target Worker ID (blank = first healthy)</label>
+              <label for="dlq-d">Destination Name (optional)</label>
               <input
-                id="dlq-worker"
-                class="input"
-                placeholder="worker-01"
-                value={dlqWorker()}
-                onInput={(e) => setDlqWorker(e.currentTarget.value)}
+                id="dlq-d"
+                class="input mono"
+                placeholder="clickhouse"
+                value={dlqDest()}
+                onInput={(e) => setDlqDest(e.currentTarget.value)}
               />
             </div>
-          </Show>
-          <div class="dialog-actions">
-            <button
-              type="button"
-              class="btn"
-              autofocus
-              onClick={() => dlqDialogRef?.close()}
-            >
+            <Show when={mode() === 'leader'}>
+              <div class="field">
+                <label for="dlq-w">Worker ID (optional)</label>
+                <input
+                  id="dlq-w"
+                  class="input mono"
+                  placeholder="worker-01"
+                  value={dlqWorker()}
+                  onInput={(e) => setDlqWorker(e.currentTarget.value)}
+                />
+              </div>
+            </Show>
+          </div>
+          <div class="dlg-foot">
+            <button type="button" class="btn" autofocus onClick={() => dlqDialogRef?.close()}>
               Cancel
             </button>
-            <button type="submit" class="btn btn-primary" disabled={replayBusy()}>
-              {replayBusy() ? 'Replaying…' : 'Trigger DLQ Replay'}
+            <button type="submit" class="btn btn-primary" disabled={busy()}>
+              {busy() ? 'Replaying…' : 'Run DLQ Replay'}
             </button>
           </div>
         </form>
@@ -1096,86 +1448,83 @@ export default function App() {
 
       <dialog
         ref={replayDialogRef}
-        aria-labelledby="cold-replay-dialog-title"
+        aria-labelledby="dlg-cold-title"
         {...({ closedby: 'any' } as Record<string, string>)}
       >
-        <form class="dialog-inner" onSubmit={(e) => void submitColdReplay(e)}>
-          <h1 id="cold-replay-dialog-title" class="dialog-title">
+        <form onSubmit={(e) => void submitColdReplay(e)}>
+          <h1 id="dlg-cold-title" class="dlg-head">
             Cold Parquet / NDJSON Replay
           </h1>
-          <div class="field">
-            <label for="cold-source">Cold Archive URI (`file://`, `s3://`, `gs://`, `az://`)</label>
-            <input
-              id="cold-source"
-              class="input"
-              required
-              value={replaySource()}
-              onInput={(e) => setReplaySource(e.currentTarget.value)}
-            />
-          </div>
-          <div class="toolbar">
+          <div class="dlg-body">
             <div class="field">
-              <label for="cold-kind">Target Connector</label>
-              <select
-                id="cold-kind"
-                class="select"
-                value={replayKind()}
-                onChange={(e) => setReplayKind(e.currentTarget.value)}
-              >
-                <option value="clickhouse">ClickHouse</option>
-                <option value="splunk_hec">Splunk HEC</option>
-                <option value="datadog_logs">Datadog Logs</option>
-                <option value="loki">Grafana Loki</option>
-                <option value="elastic_bulk">Elasticsearch / OpenSearch</option>
-                <option value="otlp_http">OTLP HTTP</option>
-              </select>
-            </div>
-            <div class="field field-grow">
-              <label for="cold-endpoint">Target Endpoint</label>
+              <label for="cr-src">Archive URI (file://, s3://, gs://, az://)</label>
               <input
-                id="cold-endpoint"
-                class="input"
+                id="cr-src"
+                class="input mono"
                 required
-                value={replayEndpoint()}
-                onInput={(e) => setReplayEndpoint(e.currentTarget.value)}
+                value={replaySource()}
+                onInput={(e) => setReplaySource(e.currentTarget.value)}
               />
+            </div>
+            <div class="two-col">
+              <div class="field">
+                <label for="cr-kind">Target Connector</label>
+                <select
+                  id="cr-kind"
+                  class="select"
+                  value={replayKind()}
+                  onChange={(e) => setReplayKind(e.currentTarget.value)}
+                >
+                  <option value="clickhouse">clickhouse</option>
+                  <option value="splunk_hec">splunk_hec</option>
+                  <option value="datadog_logs">datadog_logs</option>
+                  <option value="loki">loki</option>
+                  <option value="elastic_bulk">elastic_bulk</option>
+                  <option value="otlp_http">otlp_http</option>
+                </select>
+              </div>
+              <div class="field">
+                <label for="cr-ep">Endpoint URL</label>
+                <input
+                  id="cr-ep"
+                  class="input mono"
+                  required
+                  value={replayEndpoint()}
+                  onInput={(e) => setReplayEndpoint(e.currentTarget.value)}
+                />
+              </div>
+            </div>
+            <div class="two-col">
+              <div class="field">
+                <label for="cr-svc">Service Filter</label>
+                <input
+                  id="cr-svc"
+                  class="input mono"
+                  placeholder="checkout*"
+                  value={replayService()}
+                  onInput={(e) => setReplayService(e.currentTarget.value)}
+                />
+              </div>
+              <div class="field">
+                <label for="cr-sev">Min Severity (0–24)</label>
+                <input
+                  id="cr-sev"
+                  class="input mono"
+                  type="number"
+                  min="0"
+                  max="24"
+                  value={replayMinSev()}
+                  onInput={(e) => setReplayMinSev(Number(e.currentTarget.value) || 0)}
+                />
+              </div>
             </div>
           </div>
-          <div class="toolbar">
-            <div class="field field-grow">
-              <label for="cold-svc">Service Filter (optional)</label>
-              <input
-                id="cold-svc"
-                class="input"
-                placeholder="checkout*"
-                value={replayService()}
-                onInput={(e) => setReplayService(e.currentTarget.value)}
-              />
-            </div>
-            <div class="field">
-              <label for="cold-sev">Min Severity</label>
-              <input
-                id="cold-sev"
-                class="input"
-                type="number"
-                min="0"
-                max="24"
-                value={replayMinSev()}
-                onInput={(e) => setReplayMinSev(Number(e.currentTarget.value) || 0)}
-              />
-            </div>
-          </div>
-          <div class="dialog-actions">
-            <button
-              type="button"
-              class="btn"
-              autofocus
-              onClick={() => replayDialogRef?.close()}
-            >
+          <div class="dlg-foot">
+            <button type="button" class="btn" autofocus onClick={() => replayDialogRef?.close()}>
               Cancel
             </button>
-            <button type="submit" class="btn btn-primary" disabled={replayBusy()}>
-              {replayBusy() ? 'Replaying…' : 'Start Cold Replay'}
+            <button type="submit" class="btn btn-primary" disabled={busy()}>
+              {busy() ? 'Replaying…' : 'Start Replay'}
             </button>
           </div>
         </form>

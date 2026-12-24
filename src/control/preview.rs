@@ -1202,5 +1202,50 @@ steps = [
             ..Default::default()
         };
         assert!(PreviewEngine::run(&bad_toml, None).is_err());
+
+        // Exercise empty-event report + typed JSON fields (Int/Float/Bool/Null) + timestamp_ns + filter mismatches
+        let typed_req = parse_preview_request_json(
+            r#"{"config_toml":"[pipelines]\nenabled = true\n[[pipelines.routes]]\nname = \"p\"\nfilter = \"true\"\npipeline = \"p\"\n[[pipelines.pipelines]]\nname = \"p\"\nsteps = [{type=\"parse_json\"}]\n","use_captured":false,"events":[{"service":"svc","severity":9,"timestamp_ns":12345,"body":"{\"i\":7,\"f\":2.5,\"b\":true,\"n\":null}","attributes":{"a":"1","b":"2"}}]}"#,
+        )
+        .unwrap();
+        let typed_report = PreviewEngine::run(&typed_req, None).unwrap();
+        assert_eq!(typed_report.events_in, 1);
+        assert!(typed_report.to_json().contains("\"i\":\"7\""));
+        assert!(typed_report.to_json().contains("\"b\":\"true\""));
+        assert!(typed_report.to_json().contains("\"n\":\"null\""));
+
+        let empty_rep = PreviewEngine::run(
+            &PreviewRequest {
+                use_captured: false,
+                ..Default::default()
+            },
+            None,
+        )
+        .unwrap();
+        assert_eq!(empty_rep.events_in, 0);
+        assert!(empty_rep.bytes_saved_pct.abs() < f64::EPSILON);
+
+        let sig_f =
+            CaptureFilter::parse(Some("traces"), Some("exact-svc"), 17, Some("needle"), 5).unwrap();
+        let sample_ev = CapturedEvent {
+            seq: 1,
+            timestamp_ns: 1,
+            signal: "logs".to_owned(),
+            service: "other".to_owned(),
+            severity: 9,
+            body: "haystack".to_owned(),
+            raw_bytes: 8,
+            attributes: vec![],
+        };
+        assert!(!sig_f.matches(&sample_ev));
+        let mut ev2 = sample_ev.clone();
+        ev2.signal = "traces".to_owned();
+        assert!(!sig_f.matches(&ev2)); // severity mismatch
+        ev2.severity = 17;
+        assert!(!sig_f.matches(&ev2)); // service mismatch
+        ev2.service = "exact-svc".to_owned();
+        assert!(!sig_f.matches(&ev2)); // regex mismatch
+        ev2.body = "has needle inside".to_owned();
+        assert!(sig_f.matches(&ev2));
     }
 }

@@ -1,4 +1,4 @@
-import { For, Show, createSignal, createEffect } from 'solid-js';
+import { For, Show, createEffect, createSignal, onMount } from 'solid-js';
 import {
   apiFetch,
   fmtBytes,
@@ -7,8 +7,12 @@ import {
   type PreviewInputEvent,
   type PreviewReport,
 } from '../api';
+import { JsonCodeView, TomlCodeView } from '../components/CodeView';
 
-const PRESET_PII_AND_DROP = `[pii]
+const PRESETS: Record<string, { label: string; toml: string }> = {
+  pii_drop: {
+    label: 'Mask PII + Drop Healthchecks',
+    toml: `[pii]
 enabled = true
 default_action = "mask"
 detect_email = true
@@ -44,9 +48,11 @@ steps = [
   { type = "redact_pii" },
   { type = "serialize_json" }
 ]
-`;
-
-const PRESET_OCSF = `[pipelines]
+`,
+  },
+  ocsf: {
+    label: 'Normalize to OCSF Schema',
+    toml: `[pipelines]
 enabled = true
 
 [[pipelines.routes]]
@@ -62,7 +68,20 @@ steps = [
   { type = "normalize_schema", schema = "ocsf" },
   { type = "serialize_json" }
 ]
-`;
+`,
+  },
+  pii_only: {
+    label: 'PII Compliance Firewall Only',
+    toml: `[pii]
+enabled = true
+default_action = "mask"
+detect_email = true
+detect_ssn = true
+detect_credit_card = true
+detect_jwt = true
+`,
+  },
+};
 
 const DEFAULT_SAMPLE_EVENTS: PreviewInputEvent[] = [
   {
@@ -77,7 +96,7 @@ const DEFAULT_SAMPLE_EVENTS: PreviewInputEvent[] = [
       event: 'payment_failed',
       user: 'alice@example.com',
       order_id: 'ord_91827',
-      debug_blob: 'verbose-stack-context-padding-'.repeat(6),
+      debug_blob: 'verbose-stack-context-padding-'.repeat(5),
     }),
   },
   {
@@ -87,7 +106,7 @@ const DEFAULT_SAMPLE_EVENTS: PreviewInputEvent[] = [
       event: 'mfa_retry',
       user: 'bob@example.com',
       src_ip: '198.51.100.14',
-      raw_headers: 'x-internal-trace-dump-'.repeat(5),
+      raw_headers: 'x-internal-trace-dump-'.repeat(4),
     }),
   },
 ];
@@ -98,13 +117,17 @@ interface PreviewViewProps {
 }
 
 export default function PreviewView(props: PreviewViewProps) {
-  const [configToml, setConfigToml] = createSignal(PRESET_PII_AND_DROP);
+  const [presetKey, setPresetKey] = createSignal('pii_drop');
+  const [editorTab, setEditorTab] = createSignal<'toml' | 'events'>('toml');
+  const [viewMode, setViewMode] = createSignal<'edit' | 'formatted'>('edit');
+  const [diffFilter, setDiffFilter] = createSignal<'all' | 'kept' | 'dropped' | 'redacted'>('all');
+
+  const [configToml, setConfigToml] = createSignal(PRESETS.pii_drop.toml);
   const [eventsJson, setEventsJson] = createSignal(
     JSON.stringify(DEFAULT_SAMPLE_EVENTS, null, 2),
   );
   const [costPerGb, setCostPerGb] = createSignal(2.5);
   const [dailyGb, setDailyGb] = createSignal(1000);
-  const [iterations, setIterations] = createSignal(25);
   const [loading, setLoading] = createSignal(false);
   const [report, setReport] = createSignal<PreviewReport | null>(null);
   const [error, setError] = createSignal<string | null>(null);
@@ -113,14 +136,21 @@ export default function PreviewView(props: PreviewViewProps) {
     const incoming = props.seededEvents();
     if (incoming.length > 0) {
       setEventsJson(JSON.stringify(incoming, null, 2));
+      void runPreview(incoming);
     }
   });
 
-  async function runPreview() {
+  onMount(() => {
+    if (!report()) {
+      void runPreview();
+    }
+  });
+
+  async function runPreview(explicitEvents?: PreviewInputEvent[]) {
     setLoading(true);
     setError(null);
     try {
-      const parsed = JSON.parse(eventsJson());
+      const parsed = explicitEvents ?? (JSON.parse(eventsJson()) as PreviewInputEvent[]);
       if (!Array.isArray(parsed)) {
         throw new Error('Sample events must be a JSON array');
       }
@@ -132,13 +162,10 @@ export default function PreviewView(props: PreviewViewProps) {
           use_captured: parsed.length === 0,
           cost_per_gb_usd: costPerGb(),
           daily_gb: dailyGb(),
-          iterations: iterations(),
+          iterations: 20,
         }),
       });
       setReport(res);
-      props.onNotify(
-        `Previewed ${res.events_in} events: ${res.bytes_saved_pct.toFixed(1)}% byte reduction (${fmtUsd(res.estimated_annual_savings_usd)}/yr est.)`,
-      );
     } catch (e) {
       const msg = e instanceof Error ? e.message : String(e);
       setError(msg);
@@ -148,269 +175,383 @@ export default function PreviewView(props: PreviewViewProps) {
     }
   }
 
-  const maxStageNs = () => {
+  function applyPreset(key: string) {
+    setPresetKey(key);
+    const p = PRESETS[key];
+    if (p) {
+      setConfigToml(p.toml);
+      void runPreview();
+    }
+  }
+
+  const filteredDiffs = () => {
     const r = report();
-    if (!r) return 1;
-    return Math.max(1, r.avg_tape_load_ns, r.avg_pipeline_ns, r.avg_pii_ns);
+    if (!r) return [];
+    const f = diffFilter();
+    if (f === 'kept') return r.diffs.filter((d) => !d.dropped);
+    if (f === 'dropped') return r.diffs.filter((d) => d.dropped);
+    if (f === 'redacted') return r.diffs.filter((d) => d.pii_redactions > 0);
+    return r.diffs;
   };
+
+  const stagePcts = () => {
+    const r = report();
+    if (!r) return { tape: 0, vm: 0, pii: 0 };
+    const tot = Math.max(1, r.avg_tape_load_ns + r.avg_pipeline_ns + r.avg_pii_ns);
+    return {
+      tape: (r.avg_tape_load_ns / tot) * 100,
+      vm: (r.avg_pipeline_ns / tot) * 100,
+      pii: (r.avg_pii_ns / tot) * 100,
+    };
+  };
+
+  const fmtNs = (ns: number) =>
+    ns >= 1_000 ? `${(ns / 1_000).toFixed(1)} µs` : `${ns} ns`;
 
   return (
     <>
-      <div class="page-header">
-        <div>
-          <h1 id="main-heading" class="page-title" tabindex="-1">
-            Pipeline Preview &amp; Profiler
-          </h1>
-          <p class="page-subtitle">
-            Test candidate TOML rules on real telemetry with side-by-side diffs, nanosecond stage timing, and annual bill savings.
-          </p>
+      <div class="between">
+        <div class="row">
+          <label for="preset-select" class="sr-only">
+            Pipeline Preset
+          </label>
+          <select
+            id="preset-select"
+            class="select"
+            value={presetKey()}
+            onChange={(e) => applyPreset(e.currentTarget.value)}
+          >
+            <For each={Object.entries(PRESETS)}>
+              {([k, v]) => <option value={k}>{v.label}</option>}
+            </For>
+          </select>
+          <button
+            type="button"
+            class="btn"
+            onClick={() => {
+              setEventsJson(JSON.stringify(DEFAULT_SAMPLE_EVENTS, null, 2));
+              void runPreview(DEFAULT_SAMPLE_EVENTS);
+            }}
+          >
+            Reset Samples
+          </button>
         </div>
-        <div class="row-inline">
-          <button
-            type="button"
-            class="btn btn-sm"
-            onClick={() => setConfigToml(PRESET_PII_AND_DROP)}
-          >
-            Preset: PII + Drop Noise
-          </button>
-          <button
-            type="button"
-            class="btn btn-sm"
-            onClick={() => setConfigToml(PRESET_OCSF)}
-          >
-            Preset: OCSF Normalize
-          </button>
+
+        <div class="row">
+          <label for="wb-cost" class="muted">
+            $/GB
+          </label>
+          <input
+            id="wb-cost"
+            class="input input-inline"
+            type="number"
+            step="0.25"
+            min="0"
+            value={costPerGb()}
+            onInput={(e) => setCostPerGb(Number(e.currentTarget.value) || 0)}
+          />
+          <label for="wb-vol" class="muted">
+            GB/day
+          </label>
+          <input
+            id="wb-vol"
+            class="input input-inline"
+            type="number"
+            step="100"
+            min="0"
+            value={dailyGb()}
+            onInput={(e) => setDailyGb(Number(e.currentTarget.value) || 0)}
+          />
           <button
             type="button"
             class="btn btn-primary"
             disabled={loading()}
             onClick={() => void runPreview()}
           >
-            {loading() ? 'Profiling…' : 'Run Live Preview'}
+            {loading() ? 'Running…' : 'Run Preview'}
           </button>
         </div>
       </div>
 
       <Show when={error()}>
         {(err) => (
-          <div class="status-banner status-error" role="alert">
+          <div class="panel" style="border-color: var(--danger); padding: 10px 14px; color: var(--danger)">
             {err()}
           </div>
         )}
       </Show>
 
-      <div class="split-grid">
-        <section class="card">
-          <div class="card-header">
-            <h2 class="card-title">Candidate Policy TOML</h2>
-            <span class="badge badge-info">Zero-alloc bytecode VM</span>
-          </div>
-          <div class="field">
-            <label for="preview-toml">Pipeline &amp; PII Rules (`[pipelines]`, `[pii]`)</label>
-            <textarea
-              id="preview-toml"
-              class="textarea code-input"
-              rows={15}
-              value={configToml()}
-              onInput={(e) => setConfigToml(e.currentTarget.value)}
-            />
-          </div>
-        </section>
-
-        <section class="card">
-          <div class="card-header">
-            <h2 class="card-title">Sample Telemetry &amp; Economics</h2>
-            <button
-              type="button"
-              class="btn btn-sm"
-              onClick={() => setEventsJson(JSON.stringify(DEFAULT_SAMPLE_EVENTS, null, 2))}
-            >
-              Reset Samples
-            </button>
-          </div>
-          <div class="toolbar">
-            <div class="field">
-              <label for="cost-per-gb">Ingest Cost ($/GB)</label>
-              <input
-                id="cost-per-gb"
-                class="input"
-                type="number"
-                step="0.25"
-                min="0"
-                value={costPerGb()}
-                onInput={(e) => setCostPerGb(Number(e.currentTarget.value) || 0)}
-              />
-            </div>
-            <div class="field">
-              <label for="daily-gb">Fleet Volume (GB/day)</label>
-              <input
-                id="daily-gb"
-                class="input"
-                type="number"
-                step="100"
-                min="0"
-                value={dailyGb()}
-                onInput={(e) => setDailyGb(Number(e.currentTarget.value) || 0)}
-              />
-            </div>
-            <div class="field">
-              <label for="profile-iters">Profiler Iterations</label>
-              <input
-                id="profile-iters"
-                class="input"
-                type="number"
-                min="1"
-                max="500"
-                value={iterations()}
-                onInput={(e) => setIterations(Number(e.currentTarget.value) || 1)}
-              />
-            </div>
-          </div>
-          <div class="field">
-            <label for="preview-events">Events JSON Array</label>
-            <textarea
-              id="preview-events"
-              class="textarea code-input"
-              rows={11}
-              value={eventsJson()}
-              onInput={(e) => setEventsJson(e.currentTarget.value)}
-            />
-          </div>
-        </section>
-      </div>
-
       <Show when={report()}>
         {(r) => (
-          <>
-            <div class="kpi-grid">
-              <div class="card">
-                <span class="kpi-label">Est. Annual Savings</span>
-                <span class="kpi-value" style="color: var(--ok)">
-                  {fmtUsd(r().estimated_annual_savings_usd)}/yr
-                </span>
-                <span class="kpi-meta">
-                  At ${r().cost_per_gb_usd.toFixed(2)}/GB · {r().daily_gb.toLocaleString()} GB/day
-                </span>
-              </div>
-              <div class="card">
-                <span class="kpi-label">Payload Reduction</span>
-                <span class="kpi-value">{r().bytes_saved_pct.toFixed(1)}%</span>
-                <span class="kpi-meta">
-                  {fmtBytes(r().bytes_in)} → {fmtBytes(r().bytes_out)}
-                </span>
-              </div>
-              <div class="card">
-                <span class="kpi-label">Events Dropped</span>
-                <span class="kpi-value">
-                  {r().events_dropped} / {r().events_in}
-                </span>
-                <span class="kpi-meta">
-                  {r().drop_pct.toFixed(1)}% dropped · {r().pii_redactions_total} PII redacted
-                </span>
-              </div>
-              <div class="card">
-                <span class="kpi-label">Single-Core Speed</span>
-                <span class="kpi-value">
-                  {fmtNumber(r().estimated_single_core_eps)}/s
-                </span>
-                <span class="kpi-meta">Avg {r().avg_total_ns.toLocaleString()} ns / event</span>
-              </div>
+          <div class="metric-ribbon">
+            <div class="metric-cell">
+              <span class="metric-k">Est. Annual Savings</span>
+              <span class="metric-v" style="color: var(--ok)">
+                {fmtUsd(r().estimated_annual_savings_usd)}
+              </span>
+              <span class="metric-sub">
+                ${r().cost_per_gb_usd.toFixed(2)}/GB · {r().daily_gb.toLocaleString()} GB/day
+              </span>
             </div>
-
-            <section class="card">
-              <div class="card-header">
-                <h2 class="card-title">Nanosecond Stage Profiler</h2>
-                <span class="muted">Averaged across {iterations()} executions per event</span>
-              </div>
-              <div class="bar-row">
-                <span>Tape Load</span>
-                <div class="bar-track">
-                  <div
-                    class="bar-fill"
-                    style={{
-                      'inline-size': `${Math.max(4, (r().avg_tape_load_ns / maxStageNs()) * 100)}%`,
-                    }}
-                  />
-                </div>
-                <span class="num-cell">{r().avg_tape_load_ns.toLocaleString()} ns</span>
-              </div>
-              <div class="bar-row">
-                <span>Pipeline VM</span>
-                <div class="bar-track">
-                  <div
-                    class="bar-fill"
-                    style={{
-                      'inline-size': `${Math.max(4, (r().avg_pipeline_ns / maxStageNs()) * 100)}%`,
-                    }}
-                  />
-                </div>
-                <span class="num-cell">{r().avg_pipeline_ns.toLocaleString()} ns</span>
-              </div>
-              <div class="bar-row">
-                <span>PII Firewall</span>
-                <div class="bar-track">
-                  <div
-                    class="bar-fill"
-                    style={{
-                      'inline-size': `${Math.max(4, (r().avg_pii_ns / maxStageNs()) * 100)}%`,
-                    }}
-                  />
-                </div>
-                <span class="num-cell">{r().avg_pii_ns.toLocaleString()} ns</span>
-              </div>
-            </section>
-
-            <section class="card">
-              <div class="card-header">
-                <h2 class="card-title">Before / After Event Diffs</h2>
-                <span class="muted">{r().diffs.length} events evaluated</span>
-              </div>
-              <For each={r().diffs}>
-                {(d) => (
-                  <article class="diff-card">
-                    <div class="card-header">
-                      <div class="row-inline">
-                        <strong>Event #{d.index + 1}</strong>
-                        <span class="badge badge-muted">{d.before_service}</span>
-                        <Show
-                          when={d.dropped}
-                          fallback={
-                            <span class="badge badge-ok">
-                              KEPT ({fmtBytes(d.before_bytes)} → {fmtBytes(d.after_bytes)})
-                            </span>
-                          }
-                        >
-                          <span class="badge badge-warn">DROPPED (100% cut)</span>
-                        </Show>
-                        <Show when={d.pii_redactions > 0}>
-                          <span class="badge badge-info">
-                            {d.pii_redactions} PII redacted
-                          </span>
-                        </Show>
-                      </div>
-                      <span class="muted num-cell">{d.total_ns.toLocaleString()} ns</span>
-                    </div>
-                    <div class="diff-cols">
-                      <div>
-                        <p class="muted">Before</p>
-                        <pre class="code-block">{d.before_body}</pre>
-                      </div>
-                      <div>
-                        <p class="muted">
-                          After {d.outputs.length > 0 ? `→ [${d.outputs.join(', ')}]` : ''}
-                        </p>
-                        <pre class="code-block">
-                          {d.dropped ? '(dropped before hot destination)' : d.after_body}
-                        </pre>
-                      </div>
-                    </div>
-                  </article>
-                )}
-              </For>
-            </section>
-          </>
+            <div class="metric-cell">
+              <span class="metric-k">Byte Reduction</span>
+              <span class="metric-v">-{r().bytes_saved_pct.toFixed(1)}%</span>
+              <span class="metric-sub">
+                {fmtBytes(r().bytes_in)} → {fmtBytes(r().bytes_out)}
+              </span>
+            </div>
+            <div class="metric-cell">
+              <span class="metric-k">Filter &amp; Compliance</span>
+              <span class="metric-v">
+                {r().events_dropped}/{r().events_in} dropped
+              </span>
+              <span class="metric-sub">
+                {r().pii_redactions_total} PII fields masked
+              </span>
+            </div>
+            <div class="metric-cell">
+              <span class="metric-k">Engine Throughput</span>
+              <span class="metric-v">
+                {fmtNumber(r().estimated_single_core_eps)}/s
+              </span>
+              <span class="metric-sub">
+                {fmtNs(r().avg_total_ns)}/ev (1 core)
+              </span>
+            </div>
+          </div>
         )}
       </Show>
+
+      <div class="ide-split">
+        <div class="ide-left">
+          <div class="panel-head">
+            <div class="segmented" role="tablist" aria-label="Editor source">
+              <button
+                type="button"
+                role="tab"
+                class="seg-btn"
+                aria-selected={editorTab() === 'toml'}
+                onClick={() => setEditorTab('toml')}
+              >
+                Policy TOML
+              </button>
+              <button
+                type="button"
+                role="tab"
+                class="seg-btn"
+                aria-selected={editorTab() === 'events'}
+                onClick={() => setEditorTab('events')}
+              >
+                Input JSON
+              </button>
+            </div>
+            <div class="row" style="gap: 8px">
+              <div class="segmented" role="group" aria-label="Editor view mode">
+                <button
+                  type="button"
+                  class="seg-btn"
+                  aria-pressed={viewMode() === 'edit'}
+                  onClick={() => setViewMode('edit')}
+                >
+                  Edit
+                </button>
+                <button
+                  type="button"
+                  class="seg-btn"
+                  aria-pressed={viewMode() === 'formatted'}
+                  onClick={() => setViewMode('formatted')}
+                >
+                  Formatted
+                </button>
+              </div>
+              <span class="muted">⌘+Enter</span>
+            </div>
+          </div>
+
+          <Show
+            when={viewMode() === 'edit'}
+            fallback={
+              <div style="padding: 10px; flex: 1 1 auto; overflow: auto">
+                <Show
+                  when={editorTab() === 'toml'}
+                  fallback={<JsonCodeView code={eventsJson()} copyable />}
+                >
+                  <TomlCodeView code={configToml()} copyable />
+                </Show>
+              </div>
+            }
+          >
+            <Show
+              when={editorTab() === 'toml'}
+              fallback={
+                <textarea
+                  aria-label="Sample events JSON"
+                  class="ide-editor"
+                  spellcheck={false}
+                  value={eventsJson()}
+                  onInput={(e) => setEventsJson(e.currentTarget.value)}
+                  onKeyDown={(e) => {
+                    if ((e.metaKey || e.ctrlKey) && e.key === 'Enter') {
+                      e.preventDefault();
+                      void runPreview();
+                    }
+                  }}
+                />
+              }
+            >
+              <textarea
+                aria-label="Candidate policy TOML"
+                class="ide-editor"
+                spellcheck={false}
+                value={configToml()}
+                onInput={(e) => setConfigToml(e.currentTarget.value)}
+                onKeyDown={(e) => {
+                  if ((e.metaKey || e.ctrlKey) && e.key === 'Enter') {
+                    e.preventDefault();
+                    void runPreview();
+                  }
+                }}
+              />
+            </Show>
+          </Show>
+        </div>
+
+        <div class="ide-right">
+          <div class="panel-head">
+            <div class="segmented" role="group" aria-label="Filter diff results">
+              <button
+                type="button"
+                class="seg-btn"
+                aria-pressed={diffFilter() === 'all'}
+                onClick={() => setDiffFilter('all')}
+              >
+                All ({report()?.diffs.length ?? 0})
+              </button>
+              <button
+                type="button"
+                class="seg-btn"
+                aria-pressed={diffFilter() === 'kept'}
+                onClick={() => setDiffFilter('kept')}
+              >
+                Kept ({report()?.events_out ?? 0})
+              </button>
+              <button
+                type="button"
+                class="seg-btn"
+                aria-pressed={diffFilter() === 'dropped'}
+                onClick={() => setDiffFilter('dropped')}
+              >
+                Dropped ({report()?.events_dropped ?? 0})
+              </button>
+              <button
+                type="button"
+                class="seg-btn"
+                aria-pressed={diffFilter() === 'redacted'}
+                onClick={() => setDiffFilter('redacted')}
+              >
+                Redacted
+              </button>
+            </div>
+
+            <Show when={report()}>
+              {(r) => (
+                <div class="row" style="gap: 10px; font-size: 11px">
+                  <span class="num muted">Tape {fmtNs(r().avg_tape_load_ns)}</span>
+                  <span class="num muted">VM {fmtNs(r().avg_pipeline_ns)}</span>
+                  <span class="num muted">PII {fmtNs(r().avg_pii_ns)}</span>
+                </div>
+              )}
+            </Show>
+          </div>
+
+          <Show when={report()}>
+            <div style="padding: 8px 14px; border-block-end: 1px solid var(--line)">
+              <div class="stage-bar" aria-label="Stage execution breakdown">
+                <div
+                  class="stage-tape"
+                  style={{ 'inline-size': `${Math.max(2, stagePcts().tape)}%` }}
+                />
+                <div
+                  class="stage-vm"
+                  style={{ 'inline-size': `${Math.max(2, stagePcts().vm)}%` }}
+                />
+                <div
+                  class="stage-pii"
+                  style={{ 'inline-size': `${Math.max(2, stagePcts().pii)}%` }}
+                />
+              </div>
+            </div>
+          </Show>
+
+          <div class="diff-list">
+            <Show
+              when={filteredDiffs().length > 0}
+              fallback={<div class="empty">No events match the selected filter.</div>}
+            >
+              <For each={filteredDiffs()}>
+                {(d) => {
+                  const pctDelta =
+                    d.before_bytes > 0
+                      ? Math.round(((d.before_bytes - d.after_bytes) / d.before_bytes) * 100)
+                      : 0;
+                  return (
+                    <div class="diff-item">
+                      <div class="between" style="flex-wrap: nowrap; gap: 10px">
+                        <div class="row" style="min-inline-size: 0">
+                          <span class="num muted">#{d.index + 1}</span>
+                          <span class="tag">{d.before_service}</span>
+                          <Show
+                            when={d.dropped}
+                            fallback={
+                              <span class="tag tag-ok">
+                                {fmtBytes(d.before_bytes)} → {fmtBytes(d.after_bytes)} (-{pctDelta}%)
+                              </span>
+                            }
+                          >
+                            <span class="tag tag-danger">DROPPED (-100%)</span>
+                          </Show>
+                          <Show when={d.pii_redactions > 0}>
+                            <span class="tag tag-warn">{d.pii_redactions} PII masked</span>
+                          </Show>
+                          <Show when={d.outputs.length > 0}>
+                            <span class="tag tag-info">→ {d.outputs.join(', ')}</span>
+                          </Show>
+                        </div>
+                        <span class="num muted" style="flex-shrink: 0">{fmtNs(d.total_ns)}</span>
+                      </div>
+
+                      <div class="diff-pair">
+                        <div>
+                          <div class="muted" style="margin-block-end: 4px">
+                            Input
+                          </div>
+                          <JsonCodeView code={d.before_body} />
+                        </div>
+                        <div>
+                          <div class="muted" style="margin-block-end: 4px">
+                            Output
+                          </div>
+                          <Show
+                            when={!d.dropped}
+                            fallback={
+                              <div class="code-box dropped-box">
+                                <span class="dot dot-danger" />
+                                <span>Dropped before hot destination (-100% egress)</span>
+                              </div>
+                            }
+                          >
+                            <JsonCodeView code={d.after_body} />
+                          </Show>
+                        </div>
+                      </div>
+                    </div>
+                  );
+                }}
+              </For>
+            </Show>
+          </div>
+        </div>
+      </div>
     </>
   );
 }

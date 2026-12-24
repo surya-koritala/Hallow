@@ -1517,7 +1517,8 @@ impl WorkerTelemetrySource for ServerWorkerTelemetry {
         let pii_redactions = snap.pii.metrics().redactions_total.load(Ordering::Relaxed);
         let mut dests = Vec::with_capacity(self.destination_metrics.per_dest.len());
         let (mut total_sent, mut total_fail, mut total_dlq) = (0u64, 0u64, 0u64);
-        for (name, kind, m) in &self.destination_metrics.per_dest {
+        for (idx, (name, kind, m)) in self.destination_metrics.per_dest.iter().enumerate() {
+            let meta = self.destination_metrics.meta_for(idx);
             let ev_sent = m.events_sent.load(Ordering::Relaxed);
             let fail = m.failures.load(Ordering::Relaxed);
             let dlq = m.dlq_written.load(Ordering::Relaxed);
@@ -1527,6 +1528,10 @@ impl WorkerTelemetrySource for ServerWorkerTelemetry {
             dests.push(WorkerDestSnapshot {
                 name: name.clone(),
                 kind: kind.as_str().to_owned(),
+                endpoint: meta.endpoint,
+                resource: meta.resource,
+                compression: meta.compression,
+                dlq_uri: meta.dlq_uri,
                 events_sent: ev_sent,
                 batches_sent: m.batches_sent.load(Ordering::Relaxed),
                 bytes_sent: m.bytes_sent.load(Ordering::Relaxed),
@@ -3322,7 +3327,9 @@ fn render_standalone_overview_json(state: &AdminState) -> String {
 
 fn render_standalone_destinations_json(state: &AdminState) -> String {
     let mut out = String::from("{\"destinations\":[");
-    for (i, (name, kind, m)) in state.destinations.metrics().per_dest.iter().enumerate() {
+    let metrics = state.destinations.metrics();
+    for (i, (name, kind, m)) in metrics.per_dest.iter().enumerate() {
+        let meta = metrics.meta_for(i);
         if i > 0 {
             out.push(',');
         }
@@ -3330,6 +3337,14 @@ fn render_standalone_destinations_json(state: &AdminState) -> String {
         push_json_str(&mut out, name);
         out.push_str(",\"kind\":");
         push_json_str(&mut out, kind.as_str());
+        out.push_str(",\"endpoint\":");
+        push_json_str(&mut out, &meta.endpoint);
+        out.push_str(",\"resource\":");
+        push_json_str(&mut out, &meta.resource);
+        out.push_str(",\"compression\":");
+        push_json_str(&mut out, &meta.compression);
+        out.push_str(",\"dlq_uri\":");
+        push_json_str(&mut out, &meta.dlq_uri);
         let _ = write!(
             out,
             ",\"events_sent\":{},\"batches_sent\":{},\"bytes_sent\":{},\"failures\":{},\"dlq_written\":{},\"dlq_replayed\":{},\"failovers\":{}}}",
@@ -3417,6 +3432,23 @@ async fn handle_admin(req: Request<Incoming>, state: &AdminState) -> Response<Co
             Err(msg) => json_resp(StatusCode::BAD_REQUEST, json_error(&msg)),
         };
     }
+    if path == "/api/v1/connections/test" {
+        if req.method() != Method::POST {
+            return admin_text(StatusCode::METHOD_NOT_ALLOWED, "method not allowed");
+        }
+        if let Some(unauth) = check_admin_auth(&req, state) {
+            return unauth;
+        }
+        let Ok(body) = read_bounded_body(req.into_body(), MAX_RELOAD_BODY_BYTES).await else {
+            return json_resp(
+                StatusCode::BAD_REQUEST,
+                json_error("connection test body invalid or too large"),
+            );
+        };
+        return crate::control::fleet::handle_connection_test_body(&body)
+            .await
+            .0;
+    }
     if path == "/api/v1/capture" && req.method() == Method::POST {
         if let Some(unauth) = check_admin_auth(&req, state) {
             return unauth;
@@ -3470,15 +3502,11 @@ async fn handle_admin(req: Request<Incoming>, state: &AdminState) -> Response<Co
             handle_capture_sse(Arc::clone(&state.capture), query.as_deref())
         }
         _ => {
-            if state.ui_enabled && !path.starts_with("/api/") {
-                if let Some((ct, bytes)) = ui_assets::serve_ui_asset(&path) {
-                    return static_asset_resp(ct, bytes, path.starts_with("/assets/"));
-                }
-                if !path.contains('.')
-                    && let Some((ct, bytes)) = ui_assets::serve_ui_asset("/")
-                {
-                    return static_asset_resp(ct, bytes, false);
-                }
+            if state.ui_enabled
+                && !path.starts_with("/api/")
+                && let Some((ct, bytes)) = ui_assets::serve_ui_asset(&path)
+            {
+                return static_asset_resp(ct, bytes, path.starts_with("/assets/"));
             }
             admin_text(StatusCode::NOT_FOUND, "not found\n")
         }

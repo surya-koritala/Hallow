@@ -214,6 +214,7 @@ impl DestinationRouter {
     ///
     /// # Errors
     /// Returns a diagnostic error string on invalid destination config, TLS setup, or DLQ/WAL URI.
+    #[allow(clippy::too_many_lines)]
     pub fn spawn(cfg: &DestinationsConfig) -> Result<Self, String> {
         if !cfg.enabled || cfg.destinations.is_empty() {
             return Ok(Self::disabled());
@@ -223,6 +224,7 @@ impl DestinationRouter {
         let mut receivers = Vec::new();
         let mut name_to_idx = HashMap::new();
         let mut per_dest_metrics = Vec::new();
+        let mut per_dest_meta = Vec::new();
 
         for d in &cfg.destinations {
             if !d.enabled {
@@ -272,6 +274,7 @@ impl DestinationRouter {
             let idx = workers.len();
             name_to_idx.insert(d.name.trim().to_owned(), idx);
             per_dest_metrics.push((d.name.trim().to_owned(), d.kind, Arc::clone(&sm)));
+            per_dest_meta.push(d.public_meta());
             let rt = DestRuntime {
                 cfg: d.clone(),
                 metrics: sm,
@@ -316,6 +319,7 @@ impl DestinationRouter {
             routes,
             metrics: Arc::new(DestinationsMetrics {
                 per_dest: per_dest_metrics,
+                per_dest_meta,
             }),
             shutdown_tx,
             tasks: Mutex::new(tasks),

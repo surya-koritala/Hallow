@@ -1,0 +1,660 @@
+import { Match, Switch } from 'solid-js';
+
+export interface ConnectorInfo {
+  id: string;
+  name: string;
+  shortName: string;
+  category: 'destination' | 'source';
+  protocol: string;
+  summary: string;
+  defaultEndpoint: string;
+  defaultCompression: string;
+  defaultAuthMode: string;
+  defaultTokenEnv: string;
+  resourceLabel?: string;
+  defaultResource?: string;
+  databaseLabel?: string;
+  defaultDatabase?: string;
+  isKafka?: boolean;
+  isSyslog?: boolean;
+  isColdLake?: boolean;
+}
+
+export const CONNECTOR_CATALOG: ConnectorInfo[] = [
+  // Destinations
+  {
+    id: 'clickhouse',
+    name: 'ClickHouse',
+    shortName: 'ClickHouse',
+    category: 'destination',
+    protocol: 'HTTP · JSONEachRow',
+    summary: 'Columnar OLAP sink with native Zstd/Gzip compression and batched inserts.',
+    defaultEndpoint: 'http://127.0.0.1:8123',
+    defaultCompression: 'zstd',
+    defaultAuthMode: 'basic',
+    defaultTokenEnv: 'CLICKHOUSE_PASSWORD',
+    databaseLabel: 'Database',
+    defaultDatabase: 'default',
+    resourceLabel: 'Table',
+    defaultResource: 'hallow_logs',
+  },
+  {
+    id: 'kafka',
+    name: 'Apache Kafka',
+    shortName: 'Kafka',
+    category: 'destination',
+    protocol: 'Produce v3 · Wire',
+    summary: 'Pure-Rust Kafka wire producer with RecordBatch v2, SASL, and Zstd framing.',
+    defaultEndpoint: '127.0.0.1:9092',
+    defaultCompression: 'zstd',
+    defaultAuthMode: 'none',
+    defaultTokenEnv: 'KAFKA_SASL_PASSWORD',
+    resourceLabel: 'Topic',
+    defaultResource: 'hallow-events',
+    isKafka: true,
+  },
+  {
+    id: 'redpanda',
+    name: 'Redpanda',
+    shortName: 'Redpanda',
+    category: 'destination',
+    protocol: 'Kafka v3 · Zero-JVM',
+    summary: 'High-throughput Kafka-compatible streaming target with native Zstd batches.',
+    defaultEndpoint: '127.0.0.1:19092',
+    defaultCompression: 'zstd',
+    defaultAuthMode: 'none',
+    defaultTokenEnv: 'REDPANDA_SASL_PASSWORD',
+    resourceLabel: 'Topic',
+    defaultResource: 'telemetry-raw',
+    isKafka: true,
+  },
+  {
+    id: 'datadog_logs',
+    name: 'Datadog Logs',
+    shortName: 'Datadog',
+    category: 'destination',
+    protocol: 'HTTPS · Intake v2',
+    summary: 'Structured log intake with DD-API-KEY auth and gzip payload compression.',
+    defaultEndpoint: 'https://http-intake.logs.datadoghq.com/api/v2/logs',
+    defaultCompression: 'gzip',
+    defaultAuthMode: 'api_key',
+    defaultTokenEnv: 'DD_API_KEY',
+  },
+  {
+    id: 'datadog_series',
+    name: 'Datadog Metrics',
+    shortName: 'Datadog Metrics',
+    category: 'destination',
+    protocol: 'HTTPS · Series v2',
+    summary: 'Low-cardinality metric series exporter after HLL firewall suppression.',
+    defaultEndpoint: 'https://api.datadoghq.com/api/v2/series',
+    defaultCompression: 'gzip',
+    defaultAuthMode: 'api_key',
+    defaultTokenEnv: 'DD_API_KEY',
+  },
+  {
+    id: 'splunk_hec',
+    name: 'Splunk HEC',
+    shortName: 'Splunk HEC',
+    category: 'destination',
+    protocol: 'HTTPS · Event Collector',
+    summary: 'Splunk HTTP Event Collector with per-event index and sourcetype routing.',
+    defaultEndpoint: 'https://splunk.internal:8088/services/collector/event',
+    defaultCompression: 'gzip',
+    defaultAuthMode: 'splunk',
+    defaultTokenEnv: 'SPLUNK_HEC_TOKEN',
+    resourceLabel: 'Index',
+    defaultResource: 'main',
+  },
+  {
+    id: 'splunk_s2s',
+    name: 'Splunk S2S',
+    shortName: 'Splunk S2S',
+    category: 'destination',
+    protocol: 'TCP · S2S v3 Binary',
+    summary: 'Native Splunk-to-Splunk TCP indexer protocol with TLS support.',
+    defaultEndpoint: 'splunk-idx.internal:9997',
+    defaultCompression: 'none',
+    defaultAuthMode: 'none',
+    defaultTokenEnv: '',
+  },
+  {
+    id: 'loki',
+    name: 'Grafana Loki',
+    shortName: 'Grafana Loki',
+    category: 'destination',
+    protocol: 'HTTP · Push API v1',
+    summary: 'Label-indexed stream push with multi-tenant headers and gzip compression.',
+    defaultEndpoint: 'http://loki.internal:3100/loki/api/v1/push',
+    defaultCompression: 'gzip',
+    defaultAuthMode: 'bearer',
+    defaultTokenEnv: 'LOKI_TOKEN',
+  },
+  {
+    id: 'elastic_bulk',
+    name: 'Elasticsearch / OpenSearch',
+    shortName: 'Elasticsearch',
+    category: 'destination',
+    protocol: 'HTTP · _bulk NDJSON',
+    summary: 'High-speed NDJSON bulk indexer compatible with Elasticsearch & OpenSearch.',
+    defaultEndpoint: 'https://es.internal:9200/_bulk',
+    defaultCompression: 'gzip',
+    defaultAuthMode: 'api_key',
+    defaultTokenEnv: 'ELASTIC_API_KEY',
+    resourceLabel: 'Index',
+    defaultResource: 'hallow-logs',
+  },
+  {
+    id: 'prom_remote_write',
+    name: 'Prometheus Remote Write',
+    shortName: 'Prometheus',
+    category: 'destination',
+    protocol: 'HTTP · Snappy Protobuf',
+    summary: 'Snappy-framed Prometheus Remote Write for Mimir, Thanos, and VictoriaMetrics.',
+    defaultEndpoint: 'http://prometheus.internal:9090/api/v1/write',
+    defaultCompression: 'snappy',
+    defaultAuthMode: 'bearer',
+    defaultTokenEnv: 'PROM_WRITE_TOKEN',
+  },
+  {
+    id: 'otlp_http',
+    name: 'OpenTelemetry OTLP',
+    shortName: 'OTLP',
+    category: 'destination',
+    protocol: 'HTTP/2 · Protobuf',
+    summary: 'Zero-reallocation OTLP wire forwarder for traces, logs, and metrics.',
+    defaultEndpoint: 'http://127.0.0.1:4318',
+    defaultCompression: 'gzip',
+    defaultAuthMode: 'bearer',
+    defaultTokenEnv: 'OTLP_AUTH_TOKEN',
+  },
+  {
+    id: 'snowflake',
+    name: 'Snowflake',
+    shortName: 'Snowflake',
+    category: 'destination',
+    protocol: 'HTTPS · Snowpipe SQL',
+    summary: 'Direct analytical telemetry ingestion into Snowflake tables.',
+    defaultEndpoint: 'https://org-account.snowflakecomputing.com/api/v2/statements',
+    defaultCompression: 'gzip',
+    defaultAuthMode: 'bearer',
+    defaultTokenEnv: 'SNOWFLAKE_JWT',
+    databaseLabel: 'Database',
+    defaultDatabase: 'OBSERVABILITY',
+    resourceLabel: 'Table',
+    defaultResource: 'TELEMETRY_LOGS',
+  },
+  {
+    id: 'bigquery',
+    name: 'Google BigQuery',
+    shortName: 'BigQuery',
+    category: 'destination',
+    protocol: 'HTTPS · Streaming Insert',
+    summary: 'Stream OCSF or structured telemetry straight into BigQuery datasets.',
+    defaultEndpoint: 'https://bigquery.googleapis.com/bigquery/v2/projects/my-proj/datasets/otel/tables/logs/insertAll',
+    defaultCompression: 'gzip',
+    defaultAuthMode: 'bearer',
+    defaultTokenEnv: 'GCP_ACCESS_TOKEN',
+    resourceLabel: 'Table',
+    defaultResource: 'otel.logs',
+  },
+  {
+    id: 's3_lake',
+    name: 'AWS S3 Cold Lake',
+    shortName: 'AWS S3',
+    category: 'destination',
+    protocol: 'Apache Parquet · Zstd',
+    summary: '100% lossless columnar Parquet archive to S3, GCS, or Azure Blob for DuckDB replay.',
+    defaultEndpoint: 's3://telemetry-archive-bucket/hallow',
+    defaultCompression: 'zstd',
+    defaultAuthMode: 'auto',
+    defaultTokenEnv: 'AWS_SECRET_ACCESS_KEY',
+    isColdLake: true,
+  },
+  {
+    id: 'sentinel',
+    name: 'Microsoft Sentinel',
+    shortName: 'Sentinel',
+    category: 'destination',
+    protocol: 'HTTPS · Logs Ingestion API',
+    summary: 'Azure Monitor DCR-compatible SIEM delivery with OCSF normalization.',
+    defaultEndpoint: 'https://dce-prod.eastus-1.ingest.monitor.azure.com/dataCollectionRules/dcr-id/streams/Custom-Hallow',
+    defaultCompression: 'gzip',
+    defaultAuthMode: 'bearer',
+    defaultTokenEnv: 'AZURE_BEARER_TOKEN',
+  },
+  {
+    id: 'logscale',
+    name: 'CrowdStrike LogScale',
+    shortName: 'LogScale',
+    category: 'destination',
+    protocol: 'HTTPS · Structured Ingest',
+    summary: 'High-volume security telemetry delivery into CrowdStrike Falcon LogScale.',
+    defaultEndpoint: 'https://cloud.community.humio.com/api/v1/ingest/hec',
+    defaultCompression: 'gzip',
+    defaultAuthMode: 'bearer',
+    defaultTokenEnv: 'LOGSCALE_INGEST_TOKEN',
+  },
+  {
+    id: 'google_secops',
+    name: 'Google SecOps',
+    shortName: 'Google SecOps',
+    category: 'destination',
+    protocol: 'HTTPS · UDM / Chronicle',
+    summary: 'Structured security event forwarding for Google Security Operations SIEM.',
+    defaultEndpoint: 'https://malachiteingestion-pa.googleapis.com/v2/unstructuredlogentries:batchCreate',
+    defaultCompression: 'gzip',
+    defaultAuthMode: 'bearer',
+    defaultTokenEnv: 'SECOPS_TOKEN',
+  },
+  {
+    id: 'syslog',
+    name: 'Syslog RFC 5424',
+    shortName: 'Syslog',
+    category: 'destination',
+    protocol: 'TCP / UDP · RFC 6587',
+    summary: 'RFC 5424 structured syslog forwarder with optional octet-counting & TLS.',
+    defaultEndpoint: 'syslog.internal:6514',
+    defaultCompression: 'none',
+    defaultAuthMode: 'none',
+    defaultTokenEnv: '',
+    isSyslog: true,
+  },
+  {
+    id: 'slack',
+    name: 'Slack',
+    shortName: 'Slack',
+    category: 'destination',
+    protocol: 'HTTPS · Incoming Webhook',
+    summary: 'Real-time alert and critical error routing to Slack channels.',
+    defaultEndpoint: 'https://hooks.slack.com/services/T000/B000/XXX',
+    defaultCompression: 'none',
+    defaultAuthMode: 'none',
+    defaultTokenEnv: '',
+  },
+  {
+    id: 'pagerduty',
+    name: 'PagerDuty',
+    shortName: 'PagerDuty',
+    category: 'destination',
+    protocol: 'HTTPS · Events API v2',
+    summary: 'Deduplicated incident triggers for P1 telemetry anomalies and worker alerts.',
+    defaultEndpoint: 'https://events.pagerduty.com/v2/enqueue',
+    defaultCompression: 'none',
+    defaultAuthMode: 'api_key',
+    defaultTokenEnv: 'PAGERDUTY_ROUTING_KEY',
+  },
+  {
+    id: 'webhook',
+    name: 'Custom Webhook',
+    shortName: 'Webhook',
+    category: 'destination',
+    protocol: 'HTTPS · JSON POST',
+    summary: 'Flexible authenticated JSON webhook with retries, failover, and DLQ.',
+    defaultEndpoint: 'https://api.internal.example/v1/ingest',
+    defaultCompression: 'gzip',
+    defaultAuthMode: 'bearer',
+    defaultTokenEnv: 'WEBHOOK_TOKEN',
+  },
+
+  // Sources
+  {
+    id: 'src_otlp',
+    name: 'OpenTelemetry OTLP',
+    shortName: 'OTLP Intake',
+    category: 'source',
+    protocol: 'gRPC :4317 · HTTP :4318',
+    summary: 'Zero-copy OTLP protobuf receiver for traces, logs, and metrics.',
+    defaultEndpoint: '0.0.0.0:4317',
+    defaultCompression: 'gzip',
+    defaultAuthMode: 'none',
+    defaultTokenEnv: '',
+  },
+  {
+    id: 'src_kafka',
+    name: 'Apache Kafka Consumer',
+    shortName: 'Kafka Source',
+    category: 'source',
+    protocol: 'Fetch v11 · Consumer Group',
+    summary: 'Native pure-Rust Kafka/Redpanda consumer pulling directly into pipelines.',
+    defaultEndpoint: '127.0.0.1:9092',
+    defaultCompression: 'zstd',
+    defaultAuthMode: 'none',
+    defaultTokenEnv: 'KAFKA_SASL_PASSWORD',
+    resourceLabel: 'Topic',
+    defaultResource: 'raw-logs',
+    isKafka: true,
+  },
+  {
+    id: 'src_syslog',
+    name: 'Syslog Receiver',
+    shortName: 'Syslog In',
+    category: 'source',
+    protocol: 'TCP / UDP · RFC 3164/5424',
+    summary: 'Wire-speed network & firewall syslog intake with instant field extraction.',
+    defaultEndpoint: '0.0.0.0:5514',
+    defaultCompression: 'none',
+    defaultAuthMode: 'none',
+    defaultTokenEnv: '',
+    isSyslog: true,
+  },
+  {
+    id: 'src_splunk_hec',
+    name: 'Splunk HEC Intake',
+    shortName: 'Splunk HEC In',
+    category: 'source',
+    protocol: 'HTTP · /services/collector',
+    summary: 'Drop-in Splunk Universal Forwarder / HEC compatible HTTP receiver.',
+    defaultEndpoint: '0.0.0.0:8088',
+    defaultCompression: 'gzip',
+    defaultAuthMode: 'splunk',
+    defaultTokenEnv: 'HEC_INTAKE_TOKEN',
+  },
+  {
+    id: 'src_datadog',
+    name: 'Datadog Agent Intake',
+    shortName: 'Datadog In',
+    category: 'source',
+    protocol: 'HTTP · /api/v2/logs',
+    summary: 'Receive logs directly from existing Datadog Agents before billing.',
+    defaultEndpoint: '0.0.0.0:8090',
+    defaultCompression: 'gzip',
+    defaultAuthMode: 'api_key',
+    defaultTokenEnv: 'DD_INTAKE_KEY',
+  },
+  {
+    id: 'src_fluent',
+    name: 'Fluent Forward',
+    shortName: 'Fluent Bit',
+    category: 'source',
+    protocol: 'TCP · MsgPack Forward v1',
+    summary: 'Native MessagePack receiver for Fluentd and Fluent Bit agents.',
+    defaultEndpoint: '0.0.0.0:24224',
+    defaultCompression: 'none',
+    defaultAuthMode: 'none',
+    defaultTokenEnv: '',
+  },
+];
+
+export function getConnectorInfo(kind: string): ConnectorInfo {
+  const normalized = kind.toLowerCase();
+  const exact = CONNECTOR_CATALOG.find((c) => c.id === normalized);
+  if (exact) return exact;
+  return {
+    id: kind,
+    name: kind.replace(/_/g, ' ').replace(/\b\w/g, (c) => c.toUpperCase()),
+    shortName: kind,
+    category: 'destination',
+    protocol: 'HTTP / Wire',
+    summary: 'External telemetry connector.',
+    defaultEndpoint: 'http://127.0.0.1:8080',
+    defaultCompression: 'none',
+    defaultAuthMode: 'auto',
+    defaultTokenEnv: '',
+  };
+}
+
+interface ConnectorIconProps {
+  kind: string;
+  size?: number;
+}
+
+export function ConnectorIcon(props: ConnectorIconProps) {
+  const s = () => props.size ?? 20;
+  const k = () => props.kind.toLowerCase().replace(/^src_/, '');
+
+  return (
+    <span
+      class="conn-icon"
+      style={{ 'inline-size': `${s()}px`, 'block-size': `${s()}px` }}
+      aria-hidden="true"
+    >
+      <Switch
+        fallback={
+          /* Generic Webhook / Link mark */
+          <svg width={s()} height={s()} viewBox="0 0 24 24" fill="none">
+            <rect width="24" height="24" rx="5.5" fill="var(--bg-hover)" />
+            <path
+              d="M9.5 14.5 14.5 9.5M8.2 11.4l-1.5 1.5a3 3 0 1 0 4.2 4.2l1.5-1.5M15.8 12.6l1.5-1.5a3 3 0 1 0-4.2-4.2l-1.5 1.5"
+              stroke="var(--text-primary)"
+              stroke-width="1.7"
+              stroke-linecap="round"
+            />
+          </svg>
+        }
+      >
+        {/* ClickHouse: iconic vertical bar mark (red-tipped left bar + gold columns) */}
+        <Match when={k() === 'clickhouse'}>
+          <svg width={s()} height={s()} viewBox="0 0 24 24" fill="none">
+            <rect width="24" height="24" rx="5.5" fill="#1A1914" />
+            <rect x="4" y="5" width="2.4" height="11" rx="0.6" fill="#FFCC01" />
+            <rect x="4" y="16" width="2.4" height="3" rx="0.5" fill="#FF2B2B" />
+            <rect x="7.8" y="5" width="2.4" height="14" rx="0.6" fill="#FFCC01" />
+            <rect x="11.6" y="5" width="2.4" height="14" rx="0.6" fill="#FFCC01" />
+            <rect x="15.4" y="5" width="2.4" height="14" rx="0.6" fill="#FFCC01" />
+            <rect x="19.2" y="10.2" width="2.2" height="3.6" rx="0.5" fill="#FFCC01" />
+          </svg>
+        </Match>
+
+        {/* Apache Kafka: connected node constellation */}
+        <Match when={k() === 'kafka'}>
+          <svg width={s()} height={s()} viewBox="0 0 24 24" fill="none">
+            <rect width="24" height="24" rx="5.5" fill="#18181B" />
+            <path
+              d="M9.5 6.8v10.4M11.6 10.7l4.3-2.5M11.6 13.3l4.3 2.5"
+              stroke="#FFFFFF"
+              stroke-width="1.5"
+              stroke-linecap="round"
+            />
+            <circle cx="9.5" cy="5.5" r="2" fill="#18181B" stroke="#FFFFFF" stroke-width="1.6" />
+            <circle cx="9.5" cy="12" r="2.3" fill="#18181B" stroke="#FFFFFF" stroke-width="1.6" />
+            <circle cx="9.5" cy="18.5" r="2" fill="#18181B" stroke="#FFFFFF" stroke-width="1.6" />
+            <circle cx="17.2" cy="7.5" r="1.9" fill="#18181B" stroke="#FFFFFF" stroke-width="1.6" />
+            <circle cx="17.2" cy="16.5" r="1.9" fill="#18181B" stroke="#FFFFFF" stroke-width="1.6" />
+          </svg>
+        </Match>
+
+        {/* Redpanda: crimson geometric emblem */}
+        <Match when={k() === 'redpanda'}>
+          <svg width={s()} height={s()} viewBox="0 0 24 24" fill="none">
+            <rect width="24" height="24" rx="5.5" fill="#E2401B" />
+            <path
+              d="M7 9.5 9.2 6l2.8 1.8L14.8 6 17 9.5c1 2.2.4 5.4-1.8 7.1L12 19l-3.2-2.4C6.6 14.9 6 11.7 7 9.5Z"
+              fill="#FFFFFF"
+            />
+            <circle cx="10" cy="11.8" r="1.1" fill="#18181B" />
+            <circle cx="14" cy="11.8" r="1.1" fill="#18181B" />
+            <path d="M10.8 14.4h2.4l-1.2 1.3-1.2-1.3Z" fill="#E2401B" />
+          </svg>
+        </Match>
+
+        {/* Datadog: official #632CA6 emblem */}
+        <Match when={k().startsWith('datadog')}>
+          <svg width={s()} height={s()} viewBox="0 0 24 24" fill="none">
+            <rect width="24" height="24" rx="5.5" fill="#632CA6" />
+            <path
+              d="M7.4 7.5 10 9.4h4l2.6-1.9.9 4.7-1.6 3.9-3.9 2.2-3.9-2.2-1.6-3.9.9-4.7Z"
+              fill="#FFFFFF"
+            />
+            <circle cx="10.2" cy="12" r="1" fill="#632CA6" />
+            <circle cx="13.8" cy="12" r="1" fill="#632CA6" />
+            <path d="M11 14.3h2l-1 1.2-1-1.2Z" fill="#632CA6" />
+          </svg>
+        </Match>
+
+        {/* Splunk: crisp signature > chevron */}
+        <Match when={k().startsWith('splunk')}>
+          <svg width={s()} height={s()} viewBox="0 0 24 24" fill="none">
+            <rect width="24" height="24" rx="5.5" fill="#131618" />
+            <path
+              d="M7.5 6.8 17.5 12l-10 5.2v-2.7l5-2.5-5-2.5V6.8Z"
+              fill="#65A637"
+            />
+          </svg>
+        </Match>
+
+        {/* Grafana Loki: amber log stack */}
+        <Match when={k() === 'loki'}>
+          <svg width={s()} height={s()} viewBox="0 0 24 24" fill="none">
+            <rect width="24" height="24" rx="5.5" fill="#1F160E" />
+            <rect x="5" y="15.5" width="14" height="2.6" rx="0.8" fill="#F46800" />
+            <rect x="6" y="6" width="2.4" height="8" rx="0.7" fill="#F9BA15" />
+            <rect x="10.2" y="8" width="2.4" height="6" rx="0.7" fill="#F4801A" />
+            <rect x="14.4" y="5.5" width="2.4" height="8.5" rx="0.7" fill="#F9BA15" />
+          </svg>
+        </Match>
+
+        {/* Elasticsearch / OpenSearch: tri-color stacked arcs */}
+        <Match when={k() === 'elastic_bulk'}>
+          <svg width={s()} height={s()} viewBox="0 0 24 24" fill="none">
+            <rect width="24" height="24" rx="5.5" fill="#101820" />
+            <path d="M6.5 8.5a6.5 6.5 0 0 1 10.6-1.4l-2.3 2.4H6.5V8.5Z" fill="#FEC514" />
+            <rect x="5.5" y="10.6" width="12.5" height="2.8" rx="1.4" fill="#00BFB3" />
+            <path d="M6.5 15.5h8.3l2.3 2.4A6.5 6.5 0 0 1 6.5 15.5Z" fill="#F04E98" />
+          </svg>
+        </Match>
+
+        {/* Prometheus: coral flame ring */}
+        <Match when={k() === 'prom_remote_write'}>
+          <svg width={s()} height={s()} viewBox="0 0 24 24" fill="none">
+            <rect width="24" height="24" rx="5.5" fill="#E6522C" />
+            <path
+              d="M12 5.2c1.2 1.8.4 3.2 1.7 4.4 1.2 1.1 1.7 2.8.8 4.4H9.5c-.9-1.6-.4-3.3.8-4.4C11.6 8.4 10.8 7 12 5.2Z"
+              fill="#FFFFFF"
+            />
+            <rect x="7.5" y="15.5" width="9" height="1.6" rx="0.8" fill="#FFFFFF" />
+            <rect x="9.5" y="18" width="5" height="1.5" rx="0.75" fill="#FFFFFF" />
+          </svg>
+        </Match>
+
+        {/* OpenTelemetry OTLP: iconic dual-tone orbit emblem */}
+        <Match when={k() === 'otlp_http' || k() === 'otlp'}>
+          <svg width={s()} height={s()} viewBox="0 0 24 24" fill="none">
+            <rect width="24" height="24" rx="5.5" fill="#13192D" />
+            <path d="M12.5 5.5 18.5 11.5l-2.2 2.2-6-6 2.2-2.2Z" fill="#F5A800" />
+            <path d="M8.5 9.5 14.5 15.5l-1.8 1.8-6-6 1.8-1.8Z" fill="#5A7CFA" />
+            <circle cx="8" cy="16.2" r="2.2" fill="#F5A800" />
+          </svg>
+        </Match>
+
+        {/* Snowflake: cyan 6-point crystal */}
+        <Match when={k() === 'snowflake'}>
+          <svg width={s()} height={s()} viewBox="0 0 24 24" fill="none">
+            <rect width="24" height="24" rx="5.5" fill="#0B2230" />
+            <path
+              d="M12 4.5v15M5.5 8.25l13 7.5M18.5 8.25l-13 7.5M10 6.2 12 8l2-1.8M10 17.8 12 16l2 1.8"
+              stroke="#29B5E8"
+              stroke-width="1.6"
+              stroke-linecap="round"
+              stroke-linejoin="round"
+            />
+          </svg>
+        </Match>
+
+        {/* Google BigQuery: blue magnifying lens + bars */}
+        <Match when={k() === 'bigquery'}>
+          <svg width={s()} height={s()} viewBox="0 0 24 24" fill="none">
+            <rect width="24" height="24" rx="5.5" fill="#172A4A" />
+            <circle cx="11" cy="11" r="5.5" stroke="#4285F4" stroke-width="2" />
+            <path d="M15.2 15.2 19 19" stroke="#669DF6" stroke-width="2.2" stroke-linecap="round" />
+            <rect x="8.6" y="10.5" width="1.4" height="3.2" rx="0.4" fill="#AECBFA" />
+            <rect x="10.6" y="8.6" width="1.4" height="5.1" rx="0.4" fill="#FFFFFF" />
+            <rect x="12.6" y="11.2" width="1.4" height="2.5" rx="0.4" fill="#AECBFA" />
+          </svg>
+        </Match>
+
+        {/* AWS S3 Cold Lake: orange bucket/cube */}
+        <Match when={k() === 's3_lake' || k() === 's3'}>
+          <svg width={s()} height={s()} viewBox="0 0 24 24" fill="none">
+            <rect width="24" height="24" rx="5.5" fill="#23190E" />
+            <path d="M6.5 7.5 12 5l5.5 2.5-5.5 2.5L6.5 7.5Z" fill="#FFB84D" />
+            <path d="M6.5 7.5v8.2L12 18.5V10L6.5 7.5Z" fill="#E07B00" />
+            <path d="M17.5 7.5v8.2L12 18.5V10l5.5-2.5Z" fill="#FF9900" />
+          </svg>
+        </Match>
+
+        {/* Microsoft Sentinel: Azure shield */}
+        <Match when={k() === 'sentinel'}>
+          <svg width={s()} height={s()} viewBox="0 0 24 24" fill="none">
+            <rect width="24" height="24" rx="5.5" fill="#0B223C" />
+            <path
+              d="M12 4.8 6 7.4v4.4c0 3.7 2.5 6.4 6 7.6 3.5-1.2 6-3.9 6-7.6V7.4L12 4.8Z"
+              fill="#0078D4"
+            />
+            <circle cx="12" cy="11.6" r="2.6" fill="#50E6FF" />
+          </svg>
+        </Match>
+
+        {/* CrowdStrike LogScale: crimson wing */}
+        <Match when={k() === 'logscale'}>
+          <svg width={s()} height={s()} viewBox="0 0 24 24" fill="none">
+            <rect width="24" height="24" rx="5.5" fill="#E01F3D" />
+            <path d="M5.5 9.5 18.5 6.5l-4.2 5.2 3.2 1.2-9.8 4.6 2.8-5.1-5-2.9Z" fill="#FFFFFF" />
+          </svg>
+        </Match>
+
+        {/* Google SecOps: security shield */}
+        <Match when={k() === 'google_secops'}>
+          <svg width={s()} height={s()} viewBox="0 0 24 24" fill="none">
+            <rect width="24" height="24" rx="5.5" fill="#132238" />
+            <path
+              d="M12 4.8 6.2 7.3v4.5c0 3.6 2.4 6.3 5.8 7.4V4.8Z"
+              fill="#4285F4"
+            />
+            <path
+              d="M12 4.8 17.8 7.3v4.5c0 3.6-2.4 6.3-5.8 7.4V4.8Z"
+              fill="#34A853"
+            />
+          </svg>
+        </Match>
+
+        {/* Syslog: terminal wire stream */}
+        <Match when={k() === 'syslog'}>
+          <svg width={s()} height={s()} viewBox="0 0 24 24" fill="none">
+            <rect width="24" height="24" rx="5.5" fill="#10241C" />
+            <path
+              d="M6.5 8.5 10.5 12l-4 3.5M12 15.5h5.5"
+              stroke="#34D399"
+              stroke-width="2"
+              stroke-linecap="round"
+              stroke-linejoin="round"
+            />
+          </svg>
+        </Match>
+
+        {/* Slack: 4-color official hash */}
+        <Match when={k() === 'slack'}>
+          <svg width={s()} height={s()} viewBox="0 0 24 24" fill="none">
+            <rect width="24" height="24" rx="5.5" fill="#1A1520" />
+            <rect x="6" y="10.2" width="5" height="2.2" rx="1.1" fill="#36C5F0" />
+            <rect x="10.2" y="6" width="2.2" height="5" rx="1.1" fill="#2EB67D" />
+            <rect x="13" y="11.6" width="5" height="2.2" rx="1.1" fill="#ECB22E" />
+            <rect x="11.6" y="13" width="2.2" height="5" rx="1.1" fill="#E01E5A" />
+          </svg>
+        </Match>
+
+        {/* PagerDuty: emerald P emblem */}
+        <Match when={k() === 'pagerduty'}>
+          <svg width={s()} height={s()} viewBox="0 0 24 24" fill="none">
+            <rect width="24" height="24" rx="5.5" fill="#06AC38" />
+            <path
+              d="M8.5 6.5h4.2a3.3 3.3 0 0 1 0 6.6H10.7V17.5H8.5V6.5Zm2.2 2v2.6h1.9a1.3 1.3 0 0 0 0-2.6h-1.9Z"
+              fill="#FFFFFF"
+            />
+          </svg>
+        </Match>
+
+        {/* Fluent Forward: blue feather/wave */}
+        <Match when={k() === 'fluent'}>
+          <svg width={s()} height={s()} viewBox="0 0 24 24" fill="none">
+            <rect width="24" height="24" rx="5.5" fill="#0E2439" />
+            <path
+              d="M6.5 16.5C8 10.5 12 7 18 6.5c-1.5 4.8-5 7.5-9.2 8.2l-2.3 1.8Z"
+              fill="#4FA3E3"
+            />
+          </svg>
+        </Match>
+      </Switch>
+    </span>
+  );
+}

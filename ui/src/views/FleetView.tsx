@@ -1,13 +1,17 @@
-import { For, Show, createSignal, onMount } from 'solid-js';
+import { For, Show, createEffect, createSignal, onMount } from 'solid-js';
 import {
   apiFetch,
+  fmtAgeMs,
   fmtNumber,
   type WorkerGroup,
   type WorkerRow,
 } from '../api';
+import { DiffCodeView } from '../components/CodeView';
 
 interface FleetViewProps {
   mode: () => 'leader' | 'standalone';
+  stagedBundle?: () => { toml: string; desc: string } | null;
+  onClearStaged?: () => void;
   onNotify: (msg: string, isError?: boolean) => void;
 }
 
@@ -22,19 +26,19 @@ enabled = true
 fold_window = "5s"
 `;
 
+const CANARY_STEPS = [10, 25, 50, 100];
+
 export default function FleetView(props: FleetViewProps) {
   const [groups, setGroups] = createSignal<WorkerGroup[]>([]);
   const [workers, setWorkers] = createSignal<WorkerRow[]>([]);
   const [selectedGroup, setSelectedGroup] = createSignal('default');
-  const [canaryPct, setCanaryPct] = createSignal(50);
-  const [deployVer, setDeployVer] = createSignal(1);
+  const [deployVer, setDeployVer] = createSignal(0);
   const [diffText, setDiffText] = createSignal('');
   const [busy, setBusy] = createSignal(false);
 
-  // Dialog form state
   const [newGroupName, setNewGroupName] = createSignal('');
   const [newGroupDesc, setNewGroupDesc] = createSignal('');
-  const [bundleDesc, setBundleDesc] = createSignal('Policy update');
+  const [bundleDesc, setBundleDesc] = createSignal('Enable PII mask + log fold');
   const [bundleToml, setBundleToml] = createSignal(DEFAULT_BUNDLE_TOML);
 
   let groupDialogRef: HTMLDialogElement | undefined;
@@ -64,21 +68,32 @@ export default function FleetView(props: FleetViewProps) {
     void refresh();
   });
 
+  createEffect(() => {
+    const staged = props.stagedBundle?.();
+    if (staged) {
+      setBundleToml(staged.toml);
+      setBundleDesc(staged.desc);
+      props.onClearStaged?.();
+      window.setTimeout(() => bundleDialogRef?.showModal(), 40);
+    }
+  });
+
   const activeGroup = () => groups().find((g) => g.name === selectedGroup());
 
   async function createGroup(e: SubmitEvent) {
     e.preventDefault();
     setBusy(true);
     try {
+      const name = newGroupName().trim();
       await apiFetch('/api/v1/groups', {
         method: 'POST',
-        body: JSON.stringify({ name: newGroupName(), description: newGroupDesc() }),
+        body: JSON.stringify({ name, description: newGroupDesc() }),
       });
       groupDialogRef?.close();
-      setSelectedGroup(newGroupName().trim());
+      setSelectedGroup(name);
       setNewGroupName('');
       setNewGroupDesc('');
-      props.onNotify('Created worker group');
+      props.onNotify(`Created worker group "${name}"`);
       await refresh();
     } catch (err) {
       props.onNotify(err instanceof Error ? err.message : String(err), true);
@@ -104,7 +119,7 @@ export default function FleetView(props: FleetViewProps) {
       );
       bundleDialogRef?.close();
       setDeployVer(res.version);
-      props.onNotify(`Uploaded signed bundle ${g}@v${res.version} (${res.sha256.slice(0, 10)})`);
+      props.onNotify(`Signed ${g}@v${res.version} (${res.sha256.slice(0, 10)})`);
       await refresh();
     } catch (err) {
       props.onNotify(err instanceof Error ? err.message : String(err), true);
@@ -113,10 +128,9 @@ export default function FleetView(props: FleetViewProps) {
     }
   }
 
-  async function deployBundle(pctOverride?: number) {
+  async function deployPct(pct: number) {
     const g = selectedGroup();
     const ver = deployVer();
-    const pct = pctOverride ?? canaryPct();
     setBusy(true);
     try {
       await apiFetch(`/api/v1/groups/${encodeURIComponent(g)}/deploy`, {
@@ -125,8 +139,8 @@ export default function FleetView(props: FleetViewProps) {
       });
       props.onNotify(
         pct === 100
-          ? `Promoted ${g}@v${ver} to 100% of workers`
-          : `Started ${pct}% canary rollout of ${g}@v${ver}`,
+          ? `Promoted ${g}@v${ver} to 100%`
+          : `Canary ${pct}% active for ${g}@v${ver}`,
       );
       await refresh();
     } catch (err) {
@@ -144,7 +158,7 @@ export default function FleetView(props: FleetViewProps) {
         `/api/v1/groups/${encodeURIComponent(g)}/rollback`,
         { method: 'POST' },
       );
-      props.onNotify(`Rollback: ${res.detail}`);
+      props.onNotify(res.detail);
       await refresh();
     } catch (err) {
       props.onNotify(err instanceof Error ? err.message : String(err), true);
@@ -170,148 +184,136 @@ export default function FleetView(props: FleetViewProps) {
 
   return (
     <>
-      <div class="page-header">
-        <div>
-          <h1 id="main-heading" class="page-title" tabindex="-1">
-            Fleet &amp; Canary Rollouts
-          </h1>
-          <p class="page-subtitle">
-            Manage worker groups, cryptographically signed policy bundles, progressive canary rollouts, and instant rollbacks.
-          </p>
-        </div>
-        <Show when={props.mode() === 'leader'}>
-          <div class="row-inline">
-            <button type="button" class="btn" onClick={() => void refresh()}>
-              Refresh
-            </button>
-            <button
-              type="button"
-              class="btn"
-              onClick={() => groupDialogRef?.showModal()}
-            >
-              New Worker Group
-            </button>
-            <button
-              type="button"
-              class="btn btn-primary"
-              onClick={() => bundleDialogRef?.showModal()}
-            >
-              Upload Signed Bundle
-            </button>
-          </div>
-        </Show>
-      </div>
-
       <Show
         when={props.mode() === 'leader'}
         fallback={
-          <div class="card empty-state">
-            This console is connected to a standalone Hallow worker node. Start <code>hallow leader --bind 0.0.0.0:9095</code> to coordinate multi-node Worker Groups, Canary rollouts, and fleet RBAC.
+          <div class="panel">
+            <div class="empty">
+              Standalone worker mode. Run <code>hallow leader --bind 0.0.0.0:9095</code> to coordinate multi-node worker groups, HMAC-signed bundles, and progressive canary rollouts.
+            </div>
           </div>
         }
       >
-        <div class="split-grid">
-          <section class="card">
-            <div class="card-header">
-              <h2 class="card-title">Worker Groups</h2>
-              <span class="badge badge-muted">{groups().length} groups</span>
-            </div>
-            <div class="toolbar">
-              <div class="field field-grow">
-                <label for="group-select">Active Group</label>
-                <select
-                  id="group-select"
-                  class="select"
-                  value={selectedGroup()}
-                  onChange={(e) => {
-                    setSelectedGroup(e.currentTarget.value);
-                    setDiffText('');
-                  }}
-                >
-                  <For each={groups()}>
-                    {(g) => (
-                      <option value={g.name}>
-                        {g.name} ({g.worker_count} workers · active v{g.active_version})
-                      </option>
-                    )}
-                  </For>
-                </select>
-              </div>
-            </div>
+        {/* Release Control Bar */}
+        <section class="panel">
+          <div class="panel-head">
+            <div class="row">
+              <label for="fleet-group-select" class="sr-only">
+                Worker Group
+              </label>
+              <select
+                id="fleet-group-select"
+                class="select"
+                value={selectedGroup()}
+                onChange={(e) => {
+                  setSelectedGroup(e.currentTarget.value);
+                  setDiffText('');
+                }}
+              >
+                <For each={groups()}>
+                  {(g) => (
+                    <option value={g.name}>
+                      {g.name} ({g.worker_count} workers)
+                    </option>
+                  )}
+                </For>
+              </select>
 
-            <Show when={activeGroup()}>
-              {(grp) => (
-                <>
-                  <div class="row-inline">
-                    <span class="badge badge-ok">Active: v{grp().active_version}</span>
+              <Show when={activeGroup()}>
+                {(grp) => (
+                  <>
+                    <span class="tag tag-ok">Active v{grp().active_version}</span>
                     <Show when={grp().canary_version > 0}>
-                      <span class="badge badge-warn">
-                        Canary: v{grp().canary_version} ({grp().canary_pct}%)
+                      <span class="tag tag-warn">
+                        Canary v{grp().canary_version} · {grp().canary_pct}%
                       </span>
                     </Show>
                     <Show when={grp().previous_version > 0}>
-                      <span class="badge badge-muted">
-                        Previous: v{grp().previous_version}
-                      </span>
+                      <span class="tag">Prev v{grp().previous_version}</span>
                     </Show>
-                  </div>
+                  </>
+                )}
+              </Show>
+            </div>
 
-                  <div class="toolbar">
-                    <div class="field">
-                      <label for="deploy-version">Target Bundle</label>
-                      <select
-                        id="deploy-version"
-                        class="select"
-                        value={deployVer()}
-                        onChange={(e) => setDeployVer(Number(e.currentTarget.value))}
+            <div class="row">
+              <button type="button" class="btn" onClick={() => void refresh()}>
+                Refresh
+              </button>
+              <button
+                type="button"
+                class="btn"
+                onClick={() => groupDialogRef?.showModal()}
+              >
+                New Group
+              </button>
+              <button
+                type="button"
+                class="btn btn-primary"
+                onClick={() => bundleDialogRef?.showModal()}
+              >
+                Upload Bundle
+              </button>
+            </div>
+          </div>
+
+          <Show when={activeGroup()}>
+            {(grp) => (
+              <div class="panel-body">
+                <div class="between">
+                  <div class="row">
+                    <label for="target-bundle-select" class="muted">
+                      Target
+                    </label>
+                    <select
+                      id="target-bundle-select"
+                      class="select"
+                      value={deployVer()}
+                      onChange={(e) => setDeployVer(Number(e.currentTarget.value))}
+                    >
+                      <Show
+                        when={grp().bundles.length > 0}
+                        fallback={<option value={0}>No bundles uploaded</option>}
                       >
                         <For each={grp().bundles}>
                           {(b) => (
                             <option value={b.version}>
                               v{b.version} — {b.description || b.sha256.slice(0, 8)}
+                              {b.signed ? ' [HMAC]' : ''}
                             </option>
                           )}
                         </For>
-                      </select>
-                    </div>
-                    <div class="field field-grow">
-                      <label for="canary-slider">Canary Percentage: {canaryPct()}%</label>
-                      <input
-                        id="canary-slider"
-                        type="range"
-                        min="10"
-                        max="100"
-                        step="10"
-                        value={canaryPct()}
-                        onInput={(e) => setCanaryPct(Number(e.currentTarget.value))}
-                      />
+                      </Show>
+                    </select>
+
+                    <span class="muted">Rollout:</span>
+                    <div class="segmented" role="group" aria-label="Canary rollout percentage">
+                      <For each={CANARY_STEPS}>
+                        {(pct) => (
+                          <button
+                            type="button"
+                            class="seg-btn"
+                            disabled={busy() || grp().bundles.length === 0}
+                            aria-pressed={
+                              grp().canary_version === deployVer() && grp().canary_pct === pct
+                            }
+                            onClick={() => void deployPct(pct)}
+                          >
+                            {pct === 100 ? 'Promote 100%' : `${pct}%`}
+                          </button>
+                        )}
+                      </For>
                     </div>
                   </div>
 
-                  <div class="row-inline">
-                    <button
-                      type="button"
-                      class="btn btn-primary"
-                      disabled={busy() || grp().bundles.length === 0}
-                      onClick={() => void deployBundle()}
-                    >
-                      Deploy {canaryPct()}%
-                    </button>
-                    <button
-                      type="button"
-                      class="btn"
-                      disabled={busy() || grp().bundles.length === 0}
-                      onClick={() => void deployBundle(100)}
-                    >
-                      Promote 100%
-                    </button>
+                  <div class="row">
                     <button
                       type="button"
                       class="btn"
                       disabled={grp().bundles.length === 0}
                       onClick={() => void loadDiff()}
                     >
-                      View Diff
+                      Diff vs Active
                     </button>
                     <button
                       type="button"
@@ -321,137 +323,127 @@ export default function FleetView(props: FleetViewProps) {
                       }
                       onClick={() => void rollbackGroup()}
                     >
-                      1-Click Rollback
+                      Rollback
                     </button>
                   </div>
+                </div>
 
-                  <Show when={diffText()}>
-                    <pre class="code-block">
-                      <For each={diffText().split('\n')}>
-                        {(line) => (
-                          <span
-                            class={
-                              line.startsWith('+') && !line.startsWith('+++')
-                                ? 'diff-line-add'
-                                : line.startsWith('-') && !line.startsWith('---')
-                                  ? 'diff-line-del'
-                                  : ''
-                            }
-                          >
-                            {line}
-                            {'\n'}
-                          </span>
-                        )}
-                      </For>
-                    </pre>
-                  </Show>
-                </>
-              )}
-            </Show>
-          </section>
+                <Show when={diffText()}>
+                  <DiffCodeView diff={diffText()} />
+                </Show>
+              </div>
+            )}
+          </Show>
+        </section>
 
-          <section class="card">
-            <div class="card-header">
-              <h2 class="card-title">Connected Workers</h2>
-              <span class="badge badge-info">{workers().length} registered</span>
-            </div>
-            <div
-              tabindex="0"
-              role="region"
-              aria-labelledby="workers-table-caption"
-              class="table-wrapper"
-            >
-              <table>
-                <caption id="workers-table-caption">
-                  Live worker heartbeats, convergence, and canary assignment
-                </caption>
-                <thead>
-                  <tr>
-                    <th scope="col">Worker</th>
-                    <th scope="col">Group</th>
-                    <th scope="col">Status</th>
-                    <th scope="col">Bundle</th>
-                    <th scope="col">Ingested</th>
-                    <th scope="col">Shards</th>
-                  </tr>
-                </thead>
-                <tbody>
-                  <Show
-                    when={workers().length > 0}
-                    fallback={
-                      <tr>
-                        <td colspan="6" class="empty-state">
-                          No worker nodes registered yet. Set <code>[control_plane] enabled = true</code> on workers to attach.
-                        </td>
-                      </tr>
-                    }
-                  >
-                    <For each={workers()}>
-                      {(w) => (
+        {/* Full-Width Worker Fleet Matrix */}
+        <section class="panel">
+          <div class="panel-head">
+            <h2 class="panel-title">Worker Fleet ({workers().length})</h2>
+            <span class="muted">Live heartbeats &amp; bundle convergence</span>
+          </div>
+          <div class="table-wrap">
+            <table>
+              <thead>
+                <tr>
+                  <th scope="col">Worker ID</th>
+                  <th scope="col">Group</th>
+                  <th scope="col">State</th>
+                  <th scope="col">Bundle Convergence</th>
+                  <th scope="col">Ingested</th>
+                  <th scope="col">PII Masked</th>
+                  <th scope="col">Shards</th>
+                  <th scope="col">Heartbeat</th>
+                </tr>
+              </thead>
+              <tbody>
+                <Show
+                  when={workers().length > 0}
+                  fallback={
+                    <tr>
+                      <td colspan="8" class="empty">
+                        No workers attached. Configure <code>[control_plane] enabled = true</code> on worker nodes.
+                      </td>
+                    </tr>
+                  }
+                >
+                  <For each={workers()}>
+                    {(w) => {
+                      const synced = w.applied_version === w.target_version;
+                      return (
                         <tr>
-                          <th scope="row">{w.worker_id}</th>
-                          <td>{w.group}</td>
+                          <th scope="row" class="num">
+                            {w.worker_id}
+                          </th>
                           <td>
-                            <span
-                              class={
-                                w.status === 'healthy' ? 'badge badge-ok' : 'badge badge-danger'
-                              }
-                            >
-                              {w.status}
+                            <span class="tag">{w.group}</span>
+                          </td>
+                          <td>
+                            <span class="row-nowrap">
+                              <span
+                                class={`dot ${w.status === 'healthy' ? 'dot-ok' : 'dot-danger'}`}
+                              />
+                              <span>{w.status}</span>
                             </span>
                           </td>
-                          <td class="num-cell">
-                            v{w.applied_version} / v{w.target_version}{' '}
+                          <td class="num">
+                            <span class={synced ? 'tag tag-ok' : 'tag tag-warn'}>
+                              v{w.applied_version} → v{w.target_version}
+                            </span>{' '}
                             <Show when={w.canary_assigned}>
-                              <span class="badge badge-warn">canary</span>
+                              <span class="tag tag-warn">canary</span>
                             </Show>
                           </td>
-                          <td class="num-cell">
+                          <td class="num">
                             {fmtNumber(w.logs_ingested + w.spans_ingested)}
                           </td>
-                          <td class="num-cell">{w.cpu_shards}</td>
+                          <td class="num">{fmtNumber(w.pii_redactions)}</td>
+                          <td class="num">{w.cpu_shards}</td>
+                          <td class="num muted">{fmtAgeMs(w.last_seen_age_ms)} ago</td>
                         </tr>
-                      )}
-                    </For>
-                  </Show>
-                </tbody>
-              </table>
-            </div>
-          </section>
-        </div>
+                      );
+                    }}
+                  </For>
+                </Show>
+              </tbody>
+            </table>
+          </div>
+        </section>
       </Show>
 
       <dialog
         ref={groupDialogRef}
-        aria-labelledby="new-group-title"
+        aria-labelledby="dlg-group-title"
         {...({ closedby: 'any' } as Record<string, string>)}
       >
-        <form class="dialog-inner" onSubmit={(e) => void createGroup(e)}>
-          <h1 id="new-group-title" class="dialog-title">
-            Create Worker Group
+        <form onSubmit={(e) => void createGroup(e)}>
+          <h1 id="dlg-group-title" class="dlg-head">
+            New Worker Group
           </h1>
-          <div class="field">
-            <label for="new-group-name">Group Name</label>
-            <input
-              id="new-group-name"
-              class="input"
-              required
-              placeholder="prod-us-east"
-              value={newGroupName()}
-              onInput={(e) => setNewGroupName(e.currentTarget.value)}
-            />
+          <div class="dlg-body">
+            <div class="field">
+              <label for="ng-name">Group Name</label>
+              <input
+                id="ng-name"
+                class="input mono"
+                required
+                placeholder="prod-us-east"
+                value={newGroupName()}
+                onInput={(e) => setNewGroupName(e.currentTarget.value)}
+              />
+            </div>
+            <div class="field">
+              <label for="ng-desc">Description</label>
+              <input
+                id="ng-desc"
+                class="input"
+                placeholder="Production US-East telemetry tier"
+                value={newGroupDesc()}
+                onInput={(e) => setNewGroupDesc(e.currentTarget.value)}
+              />
+            </div>
           </div>
-          <div class="field">
-            <label for="new-group-desc">Description</label>
-            <input
-              id="new-group-desc"
-              class="input"
-              placeholder="Primary production telemetry cluster"
-              value={newGroupDesc()}
-              onInput={(e) => setNewGroupDesc(e.currentTarget.value)}
-            />
-          </div>
-          <div class="dialog-actions">
+          <div class="dlg-foot">
             <button
               type="button"
               class="btn"
@@ -469,35 +461,37 @@ export default function FleetView(props: FleetViewProps) {
 
       <dialog
         ref={bundleDialogRef}
-        aria-labelledby="upload-bundle-title"
+        aria-labelledby="dlg-bundle-title"
         {...({ closedby: 'any' } as Record<string, string>)}
       >
-        <form class="dialog-inner" onSubmit={(e) => void uploadBundle(e)}>
-          <h1 id="upload-bundle-title" class="dialog-title">
-            Upload Signed Bundle ({selectedGroup()})
+        <form onSubmit={(e) => void uploadBundle(e)}>
+          <h1 id="dlg-bundle-title" class="dlg-head">
+            Upload Signed Policy Bundle ({selectedGroup()})
           </h1>
-          <div class="field">
-            <label for="bundle-desc">Change Summary</label>
-            <input
-              id="bundle-desc"
-              class="input"
-              required
-              value={bundleDesc()}
-              onInput={(e) => setBundleDesc(e.currentTarget.value)}
-            />
+          <div class="dlg-body">
+            <div class="field">
+              <label for="ub-desc">Release Note</label>
+              <input
+                id="ub-desc"
+                class="input"
+                required
+                value={bundleDesc()}
+                onInput={(e) => setBundleDesc(e.currentTarget.value)}
+              />
+            </div>
+            <div class="field">
+              <label for="ub-toml">Hallow Policy TOML</label>
+              <textarea
+                id="ub-toml"
+                class="textarea mono"
+                rows={10}
+                required
+                value={bundleToml()}
+                onInput={(e) => setBundleToml(e.currentTarget.value)}
+              />
+            </div>
           </div>
-          <div class="field">
-            <label for="bundle-toml">Validated Hallow Policy TOML</label>
-            <textarea
-              id="bundle-toml"
-              class="textarea code-input"
-              rows={10}
-              required
-              value={bundleToml()}
-              onInput={(e) => setBundleToml(e.currentTarget.value)}
-            />
-          </div>
-          <div class="dialog-actions">
+          <div class="dlg-foot">
             <button
               type="button"
               class="btn"

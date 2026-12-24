@@ -548,6 +548,76 @@ mod tests {
     }
 
     #[test]
+    fn leader_cli_rejects_missing_or_invalid_config() {
+        let dir = std::env::temp_dir().join(format!("hallow-cli-leader-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let bad_path = dir.join("bad-leader.toml");
+        fs::write(&bad_path, "bind_addr = \"not-an-addr\"\n").unwrap();
+
+        let mut out = Vec::new();
+        let mut err = Vec::new();
+        assert_eq!(
+            run(
+                os_args(&["hallow", "leader", "--config", bad_path.to_str().unwrap()]),
+                &mut out,
+                &mut err
+            ),
+            ExitCode::from(2)
+        );
+        assert!(
+            String::from_utf8(err)
+                .unwrap()
+                .contains("invalid leader config")
+        );
+
+        let mut out = Vec::new();
+        let mut err = Vec::new();
+        assert_eq!(
+            run(
+                os_args(&["hallow", "leader", "--config", "/nonexistent/leader.toml"]),
+                &mut out,
+                &mut err
+            ),
+            ExitCode::from(2)
+        );
+        assert!(
+            String::from_utf8(err)
+                .unwrap()
+                .contains("failed reading leader config")
+        );
+
+        // Occupied port exercises full `run_leader_cli` flag parsing (--bind, --data-dir, --signing-secret, --admin-token)
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let busy_addr = listener.local_addr().unwrap().to_string();
+        let mut out = Vec::new();
+        let mut err = Vec::new();
+        assert_eq!(
+            run(
+                os_args(&[
+                    "hallow",
+                    "leader",
+                    "--bind",
+                    &busy_addr,
+                    "--data-dir",
+                    dir.to_str().unwrap(),
+                    "--signing-secret",
+                    "test-secret",
+                    "--admin-token",
+                    "test-tok"
+                ]),
+                &mut out,
+                &mut err
+            ),
+            ExitCode::FAILURE
+        );
+        assert!(String::from_utf8(err).unwrap().contains("leader error"));
+        drop(listener);
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
     fn broken_stdout_returns_failure() {
         let dir = std::env::temp_dir();
         let valid_path = dir.join(format!("hallow-pipe-{}.toml", std::process::id()));

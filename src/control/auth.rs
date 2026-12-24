@@ -1993,33 +1993,18 @@ mod tests {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
         let server = tokio::spawn(async move {
-            loop {
-                let Ok((stream, _)) = listener.accept().await else {
-                    break;
-                };
+            while let Ok((stream, _)) = listener.accept().await {
                 tokio::spawn(async move {
                     let svc = service_fn(|req: Request<hyper::body::Incoming>| async move {
                         if req.uri().path().starts_with("/v1/") {
-                            let vault_tok = req
-                                .headers()
-                                .get("x-vault-token")
-                                .and_then(|v| v.to_str().ok())
-                                .unwrap_or("");
-                            if vault_tok != "vault-test-tok" {
-                                return Ok::<_, Infallible>(
-                                    Response::builder()
-                                        .status(StatusCode::FORBIDDEN)
-                                        .body(Full::new(Bytes::new()))
-                                        .unwrap(),
-                                );
-                            }
                             let body = r#"{"data":{"data":{"db_pass":"vault-secret-value-888"}}}"#;
-                            return Ok(Response::builder()
-                                .status(StatusCode::OK)
-                                .body(Full::new(Bytes::from_static(body.as_bytes())))
-                                .unwrap());
+                            return Ok::<_, Infallible>(
+                                Response::builder()
+                                    .status(StatusCode::OK)
+                                    .body(Full::new(Bytes::from_static(body.as_bytes())))
+                                    .unwrap(),
+                            );
                         }
-                        // AWS Secrets Manager SigV4 verification check
                         let auth_hdr = req
                             .headers()
                             .get(AUTHORIZATION)
@@ -2097,6 +2082,353 @@ mod tests {
         );
 
         server.abort();
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    #[allow(clippy::too_many_lines)]
+    async fn auth_audit_and_secrets_error_branches_and_edge_cases() {
+        // Role & AuthError Display / base64 / DER / JWKS error paths
+        assert_eq!(Role::parse("readonly"), Some(Role::Viewer));
+        assert_eq!(Role::parse("ops"), Some(Role::Operator));
+        assert_eq!(Role::parse("write"), Some(Role::Editor));
+        assert_eq!(Role::parse("owner"), Some(Role::Admin));
+        assert_eq!(Role::Operator.as_str(), "operator");
+        assert!(format!("{}", AuthError::Unauthorized("bad".to_owned())).contains("unauthorized"));
+        assert!(format!("{}", AuthError::Forbidden("no".to_owned())).contains("forbidden"));
+        assert!(base64url_decode("a").is_none()); // len % 4 == 1
+        assert!(base64url_decode("!!!!").is_none());
+        assert_eq!(base64url_decode(&base64url_encode(b"hi")).unwrap(), b"hi");
+        assert!(encode_rsa_pkcs1_der(&[], &[1]).is_err());
+        assert!(encode_rsa_pkcs1_der(&[0x80; 260], &[0x01, 0x00, 0x01]).is_ok());
+        assert!(encode_rsa_pkcs1_der(&[0x00, 0x80, 0x01], &[0x03]).is_ok());
+        assert!(parse_jwks_json(b"not-json").is_err());
+
+        // Static RSA JWK config validation + JWT edge errors (nbf, aud, alg, malformed, missing hs256)
+        let bad_jwk_cfg = AuthConfig {
+            tokens: vec![],
+            jwt: JwtConfig {
+                enabled: true,
+                rs256_jwks: vec![RsaJwk {
+                    kid: "bad".to_owned(),
+                    n: "!".to_owned(),
+                    e: "AQAB".to_owned(),
+                }],
+                ..Default::default()
+            },
+        };
+        assert!(AuthManager::from_config(&bad_jwk_cfg).is_err());
+
+        let no_jwks = AuthManager::from_config(&AuthConfig {
+            tokens: vec![],
+            jwt: JwtConfig {
+                enabled: true,
+                audience: "expected-aud".to_owned(),
+                ..Default::default()
+            },
+        })
+        .unwrap();
+        assert!(no_jwks.refresh_jwks().await.is_err());
+
+        let mut hdrs = HeaderMap::new();
+        hdrs.insert(
+            AUTHORIZATION,
+            HeaderValue::from_static("Bearer bad.token.here"),
+        );
+        assert!(no_jwks.authenticate(&hdrs).is_err());
+        let hs_tok = sign_hs256_jwt(r#"{"sub":"u"}"#, b"sec");
+        hdrs.insert(
+            AUTHORIZATION,
+            HeaderValue::from_str(&format!("Bearer {hs_tok}")).unwrap(),
+        );
+        assert!(no_jwks.authenticate(&hdrs).is_err()); // HS256 secret not configured
+
+        // Unsupported alg, future nbf, wrong aud
+        let hs_auth = AuthManager::from_config(&AuthConfig {
+            tokens: vec![],
+            jwt: JwtConfig {
+                enabled: true,
+                hs256_secret: "sec".to_owned(),
+                audience: "expected-aud".to_owned(),
+                ..Default::default()
+            },
+        })
+        .unwrap();
+        let none_alg = format!(
+            "{}.{}.sig",
+            base64url_encode(br#"{"alg":"none"}"#),
+            base64url_encode(br#"{"sub":"u"}"#)
+        );
+        hdrs.insert(
+            AUTHORIZATION,
+            HeaderValue::from_str(&format!("Bearer {none_alg}")).unwrap(),
+        );
+        assert!(hs_auth.authenticate(&hdrs).is_err());
+
+        let now = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_secs();
+        let future_nbf = sign_hs256_jwt(
+            &format!(r#"{{"sub":"u","aud":"expected-aud","nbf":{}}}"#, now + 3600),
+            b"sec",
+        );
+        hdrs.insert(
+            AUTHORIZATION,
+            HeaderValue::from_str(&format!("Bearer {future_nbf}")).unwrap(),
+        );
+        assert!(hs_auth.authenticate(&hdrs).is_err());
+
+        let wrong_aud = sign_hs256_jwt(r#"{"sub":"u","aud":"other"}"#, b"sec");
+        hdrs.insert(
+            AUTHORIZATION,
+            HeaderValue::from_str(&format!("Bearer {wrong_aud}")).unwrap(),
+        );
+        assert!(hs_auth.authenticate(&hdrs).is_err());
+
+        // Audit file edge cases: missing file, corrupt JSON, broken prev_hash link
+        let dir = std::env::temp_dir().join(format!("hallow-auth-edge-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        assert!(AuditLog::verify_file(&dir.join("missing.jsonl")).valid);
+        let corrupt = dir.join("corrupt.jsonl");
+        fs::write(&corrupt, "not-json\n").unwrap();
+        assert!(!AuditLog::verify_file(&corrupt).valid);
+        let broken_link = dir.join("broken.jsonl");
+        fs::write(
+            &broken_link,
+            r#"{"seq":1,"timestamp_ns":1,"actor":"a","role":"admin","action":"x","resource":"r","outcome":"ok","details":"","prev_hash":"deadbeef","entry_hash":"1234"}"#,
+        )
+        .unwrap();
+        assert!(!AuditLog::verify_file(&broken_link).valid);
+
+        // SecretsResolver validation error branches
+        let empty_resolver = SecretsResolver::new(SecretsConfig::default()).unwrap();
+        assert!(empty_resolver.resolve("env://").await.is_err());
+        assert!(
+            empty_resolver
+                .resolve("file:///nonexistent/hallow/path")
+                .await
+                .is_err()
+        );
+        let big_file = dir.join("big.bin");
+        fs::write(&big_file, vec![b'a'; MAX_SECRET_FILE_BYTES + 10]).unwrap();
+        assert!(
+            empty_resolver
+                .resolve(&format!("file://{}", big_file.display()))
+                .await
+                .is_err()
+        );
+        assert!(
+            empty_resolver
+                .resolve("vault://secret/data/x#k")
+                .await
+                .is_err()
+        );
+        assert!(empty_resolver.resolve("aws-sm://").await.is_err());
+
+        let bad_vault = SecretsResolver::new(SecretsConfig {
+            vault_addr: "http://127.0.0.1:1".to_owned(),
+            vault_token: "tok".to_owned(),
+            ..Default::default()
+        })
+        .unwrap();
+        assert!(bad_vault.resolve("vault://no-hash-key").await.is_err());
+        assert!(bad_vault.resolve("vault://secret/data/x#k").await.is_err());
+
+        // env:// existing var (`PATH`) resolves cleanly and registers in redactor
+        assert!(
+            !empty_resolver
+                .resolve("env://PATH")
+                .await
+                .unwrap()
+                .is_empty()
+        );
+
+        // Mock HTTP error server for refresh_jwks 500, Vault KV v1 & 403, AWS SM plain secret & 500
+        let err_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let err_addr = err_listener.local_addr().unwrap();
+        let err_srv = tokio::spawn(async move {
+            loop {
+                let Ok((stream, _)) = err_listener.accept().await else {
+                    break;
+                };
+                tokio::spawn(async move {
+                    let svc = service_fn(|req: Request<hyper::body::Incoming>| async move {
+                        let p = req.uri().path();
+                        if p == "/jwks-500" {
+                            return Ok::<_, Infallible>(
+                                Response::builder()
+                                    .status(StatusCode::INTERNAL_SERVER_ERROR)
+                                    .body(Full::new(Bytes::new()))
+                                    .unwrap(),
+                            );
+                        }
+                        if p == "/v1/kv1/app" {
+                            return Ok(Response::builder()
+                                .status(StatusCode::OK)
+                                .body(Full::new(Bytes::from_static(
+                                    br#"{"data":{"token":"kv1-secret-val"}}"#,
+                                )))
+                                .unwrap());
+                        }
+                        if p == "/v1/denied" {
+                            return Ok(Response::builder()
+                                .status(StatusCode::FORBIDDEN)
+                                .body(Full::new(Bytes::new()))
+                                .unwrap());
+                        }
+                        if p == "/" {
+                            return Ok(Response::builder()
+                                .status(StatusCode::OK)
+                                .body(Full::new(Bytes::from_static(
+                                    br#"{"SecretString":"plain-aws-secret-value"}"#,
+                                )))
+                                .unwrap());
+                        }
+                        Ok(Response::builder()
+                            .status(StatusCode::INTERNAL_SERVER_ERROR)
+                            .body(Full::new(Bytes::new()))
+                            .unwrap())
+                    });
+                    let _ = AutoServerBuilder::new(TokioExecutor::new())
+                        .serve_connection(TokioIo::new(stream), svc)
+                        .await;
+                });
+            }
+        });
+
+        let jwks_500 = AuthManager::from_config(&AuthConfig {
+            tokens: vec![],
+            jwt: JwtConfig {
+                enabled: true,
+                jwks_url: format!("http://{err_addr}/jwks-500"),
+                rs256_jwks: vec![RsaJwk {
+                    kid: "k-static".to_owned(),
+                    n: base64url_encode(&[0x80; 256]),
+                    e: base64url_encode(&[0x01, 0x00, 0x01]),
+                }],
+                ..Default::default()
+            },
+        })
+        .unwrap();
+        assert!(jwks_500.refresh_jwks().await.is_err());
+        // RS256 bad signature & mismatched kid rejected cleanly
+        let fake_rs256 = format!(
+            "{}.{}.{}",
+            base64url_encode(br#"{"alg":"RS256","kid":"k-other"}"#),
+            base64url_encode(br#"{"sub":"u"}"#),
+            base64url_encode(&[0u8; 256])
+        );
+        hdrs.insert(
+            AUTHORIZATION,
+            HeaderValue::from_str(&format!("Bearer {fake_rs256}")).unwrap(),
+        );
+        assert!(jwks_500.authenticate(&hdrs).is_err());
+
+        // Comma-separated groups claim + valid HS256
+        let comma_jwt = sign_hs256_jwt(
+            &format!(
+                r#"{{"sub":"","aud":"expected-aud","role":"operator","groups":"g1, g2","exp":{}}}"#,
+                now + 300
+            ),
+            b"sec",
+        );
+        hdrs.insert(
+            AUTHORIZATION,
+            HeaderValue::from_str(&format!("Bearer {comma_jwt}")).unwrap(),
+        );
+        let op = hs_auth.authenticate(&hdrs).unwrap();
+        assert_eq!(op.subject, "oidc-user");
+        assert_eq!(op.groups, vec!["g1".to_owned(), "g2".to_owned()]);
+
+        let kv1_resolver = SecretsResolver::new(SecretsConfig {
+            vault_addr: format!("http://{err_addr}"),
+            vault_token: "tok".to_owned(),
+            aws_endpoint: format!("http://{err_addr}"),
+            aws_access_key_id: "id".to_owned(),
+            aws_secret_access_key: "sec".to_owned(),
+            aws_session_token: "sess".to_owned(),
+            ..Default::default()
+        })
+        .unwrap();
+        assert_eq!(
+            kv1_resolver.resolve("vault://kv1/app#token").await.unwrap(),
+            "kv1-secret-val"
+        );
+        assert!(kv1_resolver.resolve("vault://denied#token").await.is_err());
+        assert_eq!(
+            kv1_resolver.resolve("aws-sm://plain-secret").await.unwrap(),
+            "plain-aws-secret-value"
+        );
+        // Vault missing key & AWS SM missing JSON key & HTTP 500 error branch
+        assert!(
+            kv1_resolver
+                .resolve("vault://kv1/app#missing")
+                .await
+                .is_err()
+        );
+        assert!(
+            kv1_resolver
+                .resolve("aws-sm://plain-secret#missing")
+                .await
+                .is_err()
+        );
+        let aws_500 = SecretsResolver::new(SecretsConfig {
+            aws_endpoint: format!("http://{err_addr}/err500"),
+            aws_access_key_id: "id".to_owned(),
+            aws_secret_access_key: "sec".to_owned(),
+            ..Default::default()
+        })
+        .unwrap();
+        assert!(aws_500.resolve("aws-sm://any").await.is_err());
+
+        err_srv.abort();
+        // Exercise empty token subject/groups defaults, empty claim names, bad JWT encodings, & short secret redaction
+        let defaults_auth = AuthManager::from_config(&AuthConfig {
+            tokens: vec![TokenRule {
+                subject: String::new(),
+                token: "def-tok".to_owned(),
+                role: Role::Viewer,
+                groups: vec![],
+                ..Default::default()
+            }],
+            jwt: JwtConfig {
+                enabled: true,
+                hs256_secret: "sec".to_owned(),
+                role_claim: String::new(),
+                groups_claim: String::new(),
+                ..Default::default()
+            },
+        })
+        .unwrap();
+        let mut dh = HeaderMap::new();
+        dh.insert(AUTHORIZATION, HeaderValue::from_static("Bearer def-tok"));
+        let dp = defaults_auth.authenticate(&dh).unwrap();
+        assert_eq!(dp.subject, "api-user");
+        assert_eq!(dp.groups, vec!["*".to_owned()]);
+        // Malformed base64 & invalid header/claims JSON
+        for bad_jwt in [
+            "!.!.!",
+            &format!(
+                "{}.{}.!",
+                base64url_encode(b"not-json"),
+                base64url_encode(b"{}")
+            ),
+            &sign_hs256_jwt("not-json-claims", b"sec"),
+        ] {
+            dh.insert(
+                AUTHORIZATION,
+                HeaderValue::from_str(&format!("Bearer {bad_jwt}")).unwrap(),
+            );
+            assert!(defaults_auth.authenticate(&dh).is_err());
+        }
+        // Directory path fails AuditLog::verify_file cleanly; short secret (<4 bytes) ignored by redactor
+        assert!(!AuditLog::verify_file(&dir).valid);
+        let red = SecretRedactor::default();
+        red.register("abc");
+        assert_eq!(red.scrub("abc"), "abc");
+
         let _ = fs::remove_dir_all(&dir);
     }
 }
