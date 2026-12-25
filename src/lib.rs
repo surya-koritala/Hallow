@@ -113,6 +113,9 @@ struct ReplayCliArgs {
     /// Optional destination auth token / API key.
     #[arg(long, default_value = "")]
     token: String,
+    /// Optional destination username (e.g. `ClickHouse` / `Elastic` / `Loki` basic auth).
+    #[arg(long, default_value = "")]
+    username: String,
     /// Optional target index (`Splunk` / `Elastic`).
     #[arg(long, default_value = "hallow-logs")]
     index: String,
@@ -228,6 +231,7 @@ fn run_replay_cli<W: Write, E: Write>(
             kind,
             endpoint: args.target_endpoint,
             token: args.token,
+            username: args.username,
             index: args.index,
             table: args.table,
             database: args.database,
@@ -819,7 +823,9 @@ mod tests {
                     "--target-kind",
                     "clickhouse",
                     "--target-endpoint",
-                    "http://127.0.0.1:8123"
+                    "http://127.0.0.1:8123",
+                    "--username",
+                    "default"
                 ]),
                 &mut out,
                 &mut err
@@ -845,7 +851,9 @@ mod tests {
                     "--target-kind",
                     "clickhouse",
                     "--target-endpoint",
-                    "http://127.0.0.1:8123"
+                    "http://127.0.0.1:8123",
+                    "--username",
+                    "default"
                 ]),
                 &mut out,
                 &mut err
@@ -868,7 +876,9 @@ mod tests {
                     "--target-kind",
                     "clickhouse",
                     "--target-endpoint",
-                    "http://127.0.0.1:8123"
+                    "http://127.0.0.1:8123",
+                    "--username",
+                    "default"
                 ]),
                 &mut out,
                 &mut err

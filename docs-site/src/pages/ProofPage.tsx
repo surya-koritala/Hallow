@@ -1,9 +1,11 @@
 import { createSignal, Show } from 'solid-js';
 import { DataTable } from '../components/DataTable';
 import {
+  CHAOS_SOAK_ROWS,
   FUZZ_TARGET_ROWS,
   LIVE_BUGS_FIXED,
   LIVE_E2E_ROWS,
+  SCALE_CEILING_ROWS,
   SOAK_CHECKPOINTS,
 } from '../data/benchmarks';
 import { REPO_URL } from '../data/snippets';
@@ -147,14 +149,13 @@ export function ProofPage() {
       </section>
 
       <section class="doc-section" id="bugs-caught">
-        <h2>Six Genuine Production Bugs Caught &amp; Fixed by Live Testing</h2>
+        <h2>Eight Genuine Production Bugs Caught &amp; Fixed by Live Testing</h2>
         <p>
-          Running against real vendor wire stacks and AWS APIs uncovered six genuine production bugs that unit tests
-          missed. All six were fixed and locked permanently into our CI live container gate (
-          <code>scripts/ci_live_container_e2e.sh</code>).
+          Running against real vendor wire stacks, real AWS services, and our 6-node chaos cluster uncovered eight
+          genuine production bugs that unit tests missed. All eight are fixed and locked with automated regressions.
         </p>
 
-        <DataTable id="bugs-caught-caption" caption="Six real bugs uncovered by live vendor and AWS testing" dense>
+        <DataTable id="bugs-caught-caption" caption="Eight real bugs uncovered by live vendor and AWS testing" dense>
           <thead>
             <tr>
               <th scope="col">#</th>
@@ -175,22 +176,22 @@ export function ProofPage() {
       </section>
 
       <section class="doc-section" id="aws-benchmarks">
-        <h2>AWS Graviton3 Benchmarks &amp; 1-Hour Sustained Soak</h2>
+        <h2>AWS Graviton3E 50 Gbps Ceiling, Multi-Node Chaos &amp; 1-Hour Soak</h2>
         <div class="ledger-grid three-col">
           <div class="ledger-item">
-            <span class="ledger-label">Mixed Enterprise Shootout (v0.15)</span>
-            <strong class="ledger-value">2.53M in-ev/s</strong>
+            <span class="ledger-label">50 Gbps NIC Ceiling (v0.19)</span>
+            <strong class="ledger-value">14.97M spans/s · 46.83 Gbps</strong>
             <p>
-              5.06M out-ev/s across ClickHouse <code>RowBinary</code> + Splunk HEC · <code>3.10 s</code> CPU ·{' '}
-              <code>$0.18/TB</code> · <code>0</code> PII leaks.
+              <code>2× c7gn.4xlarge</code> (16 vCPU, 93.7% of 50G ENA NIC) · <code>$0.047/TB</code> ·{' '}
+              <code>14.73M</code> gRPC (<code>46.13 Gbps</code>) · <code>5.01M ev/s</code> 4-signal · <code>100%</code> recall.
             </p>
           </div>
           <div class="ledger-item">
-            <span class="ledger-label">Silicon OTLP Burst (v0.6)</span>
-            <strong class="ledger-value">12.05M spans/s</strong>
+            <span class="ledger-label">6-Node HA &amp; SIGKILL Chaos (v0.19)</span>
+            <strong class="ledger-value">2,695,100 / 2,695,100</strong>
             <p>
-              HTTP Zstd reusable <code>DCtx</code> (<code>83 ms</code>), <code>10.00M</code> spans/s Gzip,{' '}
-              <code>6.54M</code> spans/s gRPC · <code>100.0%</code> error recall · <code>92.1%</code> hot cut.
+              <code>3.40 s</code> S3 HA <code>SIGKILL</code> failover · <code>1.08 s</code> Canary rollback ·{' '}
+              <code>3.35 MB</code> exact <code>fsync</code> WAL post-<code>SIGKILL</code> · <code>0</code> PII leaks · <code>0</code> OOMs.
             </p>
           </div>
           <div class="ledger-item">
@@ -202,6 +203,66 @@ export function ProofPage() {
             </p>
           </div>
         </div>
+
+        <h3>v0.19 High-NIC Hardware Ceiling (<code>2× c7gn.4xlarge</code>, 50 Gbps ENA, Cluster Placement Group)</h3>
+        <DataTable id="scale-ceiling-caption" caption="v0.19.0 AWS EC2 c7gn.4xlarge 50 Gbps ENA hardware ceiling results" dense>
+          <thead>
+            <tr>
+              <th scope="col">Workload</th>
+              <th scope="col">Volume</th>
+              <th scope="col" class="num">Throughput</th>
+              <th scope="col" class="num">Measured NIC Wire</th>
+              <th scope="col" class="num">p99</th>
+              <th scope="col" class="num">Cloud Cost</th>
+              <th scope="col">Integrity &amp; Recall</th>
+            </tr>
+          </thead>
+          <tbody>
+            {SCALE_CEILING_ROWS.map((row) => (
+              <tr>
+                <th scope="row">{row.workload}</th>
+                <td>{row.volume}</td>
+                <td class="num"><strong>{row.throughput}</strong></td>
+                <td class="num">{row.wireGbps}</td>
+                <td class="num">{row.p99}</td>
+                <td class="num">{row.costPerTb}</td>
+                <td>{row.integrity}</td>
+              </tr>
+            ))}
+          </tbody>
+        </DataTable>
+
+        <h3>v0.19 6-Node AWS EC2 + S3 HA Failover &amp; <code>SIGKILL</code> Chaos Soak (24 vCPUs, 900 s)</h3>
+        <DataTable id="chaos-soak-caption" caption="v0.19.0 6-node AWS HA failover, Canary rollback, ClickHouse outage, and SIGKILL chaos soak gates" dense>
+          <thead>
+            <tr>
+              <th scope="col">Chaos Scenario / Gate</th>
+              <th scope="col">Observed Measured Result</th>
+              <th scope="col">SLA</th>
+            </tr>
+          </thead>
+          <tbody>
+            {CHAOS_SOAK_ROWS.map((row) => (
+              <tr>
+                <th scope="row">{row.scenario}</th>
+                <td>{row.observed}</td>
+                <td><span class="pill-ok">{row.sla}</span></td>
+              </tr>
+            ))}
+          </tbody>
+        </DataTable>
+
+        <h3>v0.19 Linux <code>io_uring</code> vs <code>tokio</code> Honest Assessment (<code>2× c7g.2xlarge</code>)</h3>
+        <p>
+          On AL2023 kernel <code>6.18.65</code> with <code>LimitMEMLOCK=infinity</code>, opt-in{' '}
+          <code>--features io-uring</code> achieved <strong>100% kernel-registered fixed-buffer reuse</strong> and cut
+          kernel <code>sys</code> CPU across all four protocols (up to <strong>-63.6%</strong> on StatsD TCP and{' '}
+          <strong>-27.8 MiB</strong> RSS on Syslog TCP). However, single-ring <code>tokio-uring</code> remains
+          throughput-bound compared to Hallow&apos;s multi-core <code>SO_REUSEPORT</code> Tokio listeners (
+          <strong>7.72M ev/s</strong> Syslog TCP, <strong>15.38M ev/s</strong> StatsD TCP), so default{' '}
+          <code>tokio</code> remains recommended in <code>v0.19.0</code> until multi-ring per-core <code>io_uring</code>{' '}
+          + <code>IORING_OP_RECV_MULTISHOT</code> lands in <code>v0.20+</code>.
+        </p>
 
         <h3>1-Hour Sustained Mixed-Pipeline <code>VmRSS</code> Checkpoints (<code>MemoryMax=512M</code>, <code>MemorySwapMax=0</code>)</h3>
         <DataTable id="soak-table-caption" caption="1-hour sustained soak VmRSS and cumulative event checkpoints" dense>
@@ -233,6 +294,14 @@ export function ProofPage() {
 
         <p class="section-foot">
           Published AWS reports:{' '}
+          <a
+            href={`${REPO_URL}/blob/main/benchmarks/results/v0.19-scale-and-chaos-proof.md`}
+            target="_blank"
+            rel="noreferrer"
+          >
+            v0.19 46.8 Gbps Ceiling, io_uring &amp; 6-Node Chaos
+          </a>{' '}
+          ·{' '}
           <a
             href={`${REPO_URL}/blob/main/benchmarks/results/v0.15-aws-mixed-shootout.md`}
             target="_blank"

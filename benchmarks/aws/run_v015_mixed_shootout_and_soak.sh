@@ -12,7 +12,7 @@
 #   Stage 4: Real 1-Hour (3,600s) Sustained Mixed-Pipeline Flat-RSS Soak inside MemoryMax=512M cgroup.
 #
 # Usage:
-#   AWS_PROFILE=glyd AWS_REGION=us-east-2 ./benchmarks/aws/run_v015_mixed_shootout_and_soak.sh
+#   AWS_PROFILE=default AWS_REGION=us-east-2 ./benchmarks/aws/run_v015_mixed_shootout_and_soak.sh
 #
 # Strictly tears down ALL temporary AWS resources (EC2, SG, KeyPair) on EXIT.
 

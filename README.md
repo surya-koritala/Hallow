@@ -15,7 +15,7 @@
   <a href="LICENSE"><img src="https://img.shields.io/badge/license-Apache--2.0-blue.svg" alt="Apache-2.0" /></a>
   <img src="https://img.shields.io/badge/rust-1.97%2B-orange.svg" alt="Rust 1.97+" />
   <img src="https://img.shields.io/badge/unsafe-forbidden-brightgreen.svg" alt="#![forbid(unsafe_code)]" />
-  <a href="https://github.com/surya-koritala/Hallow/releases"><img src="https://img.shields.io/badge/release-v0.18.0-111111.svg" alt="v0.18.0" /></a>
+  <a href="https://github.com/surya-koritala/Hallow/releases"><img src="https://img.shields.io/badge/release-v0.19.0-111111.svg" alt="v0.19.0" /></a>
 </p>
 
 ---
@@ -26,8 +26,8 @@
 
 | Metric | Verified Result |
 | :--- | :--- |
-| **Throughput & Cloud Cost** | **2.53M in-ev/s** (`5.06M` fanned-out ev/s) mixed Syslog + HEC + PII pipeline at **$0.18/TB** — **3.2× faster** than Vector `v0.64.0` and **13.3× faster** (`23.6×` less CPU) than Cribl Stream `v4.21.2`. Raw OTLP hits **12.05M spans/s** on 8 vCPUs. |
-| **Bounded Memory & Durability** | **0 B** steady-state hot-path allocations; **491M-event 1-hour soak** inside `512 MiB` RAM (`0` OOMs, `+0.68 MiB/hr` drift). Per-destination persistent FIFO disk buffers survive vendor outages & `SIGKILL` restarts; Active-Standby HA Leader fails over in `< 5s`. |
+| **Throughput & Cloud Cost** | **14.97M spans/s** (`46.83 Gbps`, **$0.047/TB**) on `c7gn.4xlarge` (93.7% of 50G NIC) & **5.01M ev/s** 4-signal saturation; **2.53M in-ev/s** mixed Syslog+HEC+PII at **$0.18/TB** (**3.2×** faster than Vector `v0.64.0`, **13.3×** faster / `23.6×` less CPU than Cribl Stream `v4.21.2`). |
+| **Bounded Memory & Durability** | **0 B** steady-state hot-path allocations; **491M-event 1-hr soak** inside `512 MiB` RAM (`+0.68 MiB/hr` drift, `0` OOMs). Verified on 6-node AWS chaos soak: **`3.4 s`** S3 HA `SIGKILL` failover, **`1.08 s`** Canary rollback, **`2.70M / 2.70M`** (`100%`) ClickHouse delivery across outage + worker `SIGKILL` `fsync` WAL. |
 | **Telemetry Volume Firewall** | **90–95%** trace cut with **100% error & slow recall** + exact RED metrics; **99.89%** metric cardinality quarantine; **99.99%** Drain log storm folding; single-pass PII redaction (Mask, SHA-256, NIST FF1 FPE). |
 | **Hardening & Safety** | `#![forbid(unsafe_code)]`, **160M ASan fuzz executions** across 16 untrusted parsers (`0` crashes), **95%+ line coverage**, optional Linux `--features io-uring` and `--features fips` (FIPS 140-3). |
 
@@ -67,7 +67,7 @@
 </p>
 
 Reproducible AWS EC2 reports & scripts:
-[**Mixed Pipeline & 1-Hr Soak (v0.15)**](benchmarks/results/v0.15-aws-mixed-shootout.md) · [**3-Way Fan-Out & Replay**](benchmarks/results/v0.9-destinations-shootout.md) · [**Multi-Protocol Sources**](benchmarks/results/v0.8-sources-shootout.md) · [**PII & Transforms**](benchmarks/results/v0.7-transform-shootout.md) · [**12M Spans/s Silicon**](benchmarks/results/v0.6-silicon-shootout.md) · [OOM Storm](benchmarks/results/v0.1-aws-shootout.md) · [Cardinality Bomb](benchmarks/results/v0.2-cardinality-firewall.md) · [3-Node Cluster](benchmarks/results/v0.3-aws-multinode.md)
+[**46.8 Gbps Ceiling, `io_uring` & 6-Node Chaos (v0.19)**](benchmarks/results/v0.19-scale-and-chaos-proof.md) · [**Mixed Pipeline & 1-Hr Soak (v0.15)**](benchmarks/results/v0.15-aws-mixed-shootout.md) · [**3-Way Fan-Out & Replay**](benchmarks/results/v0.9-destinations-shootout.md) · [**Multi-Protocol Sources**](benchmarks/results/v0.8-sources-shootout.md) · [**PII & Transforms**](benchmarks/results/v0.7-transform-shootout.md) · [**12M Spans/s Silicon**](benchmarks/results/v0.6-silicon-shootout.md) · [OOM Storm](benchmarks/results/v0.1-aws-shootout.md) · [Cardinality Bomb](benchmarks/results/v0.2-cardinality-firewall.md) · [3-Node Cluster](benchmarks/results/v0.3-aws-multinode.md)
 
 ---
 

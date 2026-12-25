@@ -865,6 +865,8 @@ fn apply_dest_auth(
         "clickhouse" => {
             if !cfg.username.is_empty() {
                 rb = rb.header("x-clickhouse-user", cfg.username.as_str());
+            } else if password.or(token).is_some() {
+                rb = rb.header("x-clickhouse-user", "default");
             }
             if let Some(p) = password.or(token) {
                 rb = rb.header("x-clickhouse-key", p);
@@ -1421,5 +1423,50 @@ mod tests {
             ..Default::default()
         };
         assert!(encode_http_destination_batch(&nats_cfg, DestSignal::Logs, &log_wire).is_none());
+    }
+
+    #[test]
+    fn clickhouse_auth_defaults_username_when_key_present() {
+        let cfg_token_only = DestinationConfig {
+            kind: DestinationKind::Clickhouse,
+            ..Default::default()
+        };
+        let req = apply_dest_auth(
+            Request::builder().uri("http://127.0.0.1:8123/"),
+            &cfg_token_only,
+            Some("ch-secret"),
+            None,
+        )
+        .body(())
+        .unwrap();
+        assert_eq!(req.headers().get("x-clickhouse-user").unwrap(), "default");
+        assert_eq!(req.headers().get("x-clickhouse-key").unwrap(), "ch-secret");
+
+        let cfg_explicit = DestinationConfig {
+            kind: DestinationKind::Clickhouse,
+            username: "analyst".to_owned(),
+            ..Default::default()
+        };
+        let req2 = apply_dest_auth(
+            Request::builder().uri("http://127.0.0.1:8123/"),
+            &cfg_explicit,
+            None,
+            Some("pw2"),
+        )
+        .body(())
+        .unwrap();
+        assert_eq!(req2.headers().get("x-clickhouse-user").unwrap(), "analyst");
+        assert_eq!(req2.headers().get("x-clickhouse-key").unwrap(), "pw2");
+
+        let req_anon = apply_dest_auth(
+            Request::builder().uri("http://127.0.0.1:8123/"),
+            &cfg_token_only,
+            None,
+            None,
+        )
+        .body(())
+        .unwrap();
+        assert!(req_anon.headers().get("x-clickhouse-user").is_none());
+        assert!(req_anon.headers().get("x-clickhouse-key").is_none());
     }
 }

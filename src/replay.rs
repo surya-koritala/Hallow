@@ -281,11 +281,11 @@ impl CompiledFilter {
         {
             return Err(format!("invalid time range: from_ns ({lo}) > to_ns ({hi})"));
         }
-        let regex = if req.body_regex.trim().is_empty() {
+        let regex = if req.body_regex.is_empty() {
             None
         } else {
             Some(
-                Regex::new(req.body_regex.trim())
+                Regex::new(&req.body_regex)
                     .map_err(|e| format!("invalid replay body_regex: {e}"))?,
             )
         };
@@ -1425,6 +1425,18 @@ mod tests {
         bad.to_ns = None;
         bad.body_regex = "[unclosed".to_owned();
         assert!(CompiledFilter::from_req(&bad).is_err());
+
+        // Intentional leading/trailing spaces in body_regex MUST be preserved (Bug #8 regression)
+        let spaced = ReplayRequest {
+            signal: "logs".to_owned(),
+            body_regex: " seq=([1-9]|1[0-5]) ".to_owned(),
+            ..Default::default()
+        };
+        let compiled_spaced = CompiledFilter::from_req(&spaced).unwrap();
+        assert!(compiled_spaced.matches_text("worker=w1 seq=1 user=a"));
+        assert!(compiled_spaced.matches_text("worker=w2 seq=15 user=b"));
+        assert!(!compiled_spaced.matches_text("worker=w1 seq=16 user=c"));
+        assert!(!compiled_spaced.matches_text("worker=w1 seq=150 user=d"));
     }
 
     #[tokio::test]
