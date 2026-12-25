@@ -11,7 +11,7 @@ replicaCount: 2
 
 image:
   repository: ghcr.io/surya-koritala/hallow
-  tag: "0.24.0"
+  tag: "0.25.0"
   pullPolicy: IfNotPresent
 
 imagePullSecrets: []
@@ -211,6 +211,7 @@ config:
     ingestQueueCapacity: 2048
     maxIngestQueueBytes: "16MiB"
   arena:
+    enabled: true
     maxTraceMem: "256MiB"
     decisionWait: "10s"
     lateSpanWindow: "5s"
@@ -225,6 +226,7 @@ config:
     flushInterval: "10s"
     maxSeries: 10000
   hotExport:
+    enabled: true
     endpoint: "http://otel-backend:4317"
     protocol: "grpc"
     batchMaxSpans: 2048

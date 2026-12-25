@@ -10,6 +10,7 @@ use crate::destinations::{DestSignal, DestinationConfig, DestinationsConfig, pus
 use crate::lookup::LookupRegistry;
 use crate::pii::PiiFirewall;
 use crate::pipeline::{PipelineEngine, PipelineVmState};
+use crate::sources::mini_json;
 use crate::tape::{EventKind, EventTape, FieldValue};
 use regex_automata::meta::Regex as MetaRegex;
 use serde::Deserialize;
@@ -505,6 +506,83 @@ fn prepare_cases(suite: &PipelineTestSuite) -> Result<Vec<PreparedCase<'_>>, Str
 
 /// Compile `cfg`'s real [`PiiFirewall`], [`LookupRegistry`], [`PipelineEngine`], and
 /// `[destinations]` routing rules, then execute every test case defined in `suite_toml`.
+///
+/// # Errors
+/// JSON request body accepted by `POST /api/v1/test` and `POST /-/test`.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct PipelineTestApiRequest {
+    /// Optional inline Hallow TOML configuration (when omitted, falls back to active config).
+    pub config_toml: Option<String>,
+    /// Declarative `[[tests]]` TOML test suite evaluated against the configuration.
+    pub suite_toml: String,
+    /// Optional worker group name used on a Fleet Leader when `config_toml` is omitted.
+    pub group: Option<String>,
+}
+
+/// Parse a JSON request body for `POST /api/v1/test` / `POST /-/test`.
+///
+/// Accepts `suite_toml` (aliases: `tests_toml`, `suite`), optional `config_toml`
+/// (alias: `config`), and optional `group`.
+///
+/// # Errors
+/// Returns a human-readable error if the payload is not a valid JSON object or
+/// omits a non-empty `suite_toml`.
+pub fn parse_pipeline_test_request_json(raw: &str) -> Result<PipelineTestApiRequest, String> {
+    let trimmed = raw.trim();
+    if !trimmed.starts_with('{') || !trimmed.ends_with('}') {
+        return Err("pipeline test request body must be a JSON object".to_owned());
+    }
+    let mut req = PipelineTestApiRequest::default();
+    let ok = mini_json::for_each_object_field(trimmed.as_bytes(), |k, v| match k {
+        "config_toml" | "config" => {
+            let s = mini_json::value_as_string(v);
+            if !s.trim().is_empty() {
+                req.config_toml = Some(s);
+            }
+        }
+        "suite_toml" | "tests_toml" | "suite" => {
+            req.suite_toml = mini_json::value_as_string(v);
+        }
+        "group" => {
+            let s = mini_json::value_as_string(v);
+            if !s.trim().is_empty() {
+                req.group = Some(s);
+            }
+        }
+        _ => {}
+    });
+    if !ok {
+        return Err("invalid JSON in pipeline test request".to_owned());
+    }
+    if req.suite_toml.trim().is_empty() {
+        return Err("missing required 'suite_toml' field".to_owned());
+    }
+    Ok(req)
+}
+
+/// Execute a parsed HTTP API pipeline test request against either its inline `config_toml`,
+/// the caller's live `fallback_cfg`, or `HallowConfig::default()`.
+///
+/// # Errors
+/// Returns a diagnostic error string on invalid `config_toml`, invalid `suite_toml`, or
+/// compilation failures.
+pub fn run_pipeline_tests_api(
+    req: &PipelineTestApiRequest,
+    fallback_cfg: Option<&HallowConfig>,
+) -> Result<TestSuiteReport, String> {
+    if let Some(raw_cfg) = req.config_toml.as_deref() {
+        let cfg = HallowConfig::from_toml_str(raw_cfg)
+            .map_err(|err| format!("invalid config_toml: {err}"))?;
+        return run_pipeline_tests(&cfg, &req.suite_toml);
+    }
+    if let Some(cfg) = fallback_cfg {
+        return run_pipeline_tests(cfg, &req.suite_toml);
+    }
+    let default_cfg = HallowConfig::default();
+    run_pipeline_tests(&default_cfg, &req.suite_toml)
+}
+
+/// Execute a declarative TOML pipeline test suite against a validated [`HallowConfig`].
 ///
 /// # Errors
 /// Returns a diagnostic error string if `suite_toml` fails TOML parsing, contains no tests,
@@ -1529,6 +1607,36 @@ destinations = ["d_shared"]
         assert_eq!(TestSeverity::Text("DEBUG".to_owned()).to_otlp_number()?, 5);
         assert_eq!(TestSeverity::Text("TRACE".to_owned()).to_otlp_number()?, 1);
         assert_eq!(TestSeverity::Text("FATAL".to_owned()).to_otlp_number()?, 21);
+
+        // HTTP API parser & runner coverage (inline config, aliases, fallback, default, errors):
+        assert!(parse_pipeline_test_request_json("[]").is_err());
+        assert!(parse_pipeline_test_request_json("{invalid").is_err());
+        assert!(parse_pipeline_test_request_json("{}").is_err());
+
+        let api_json = r#"{"config":"[pii]\nenabled = true\ndefault_action = \"mask\"\nmask_keep_last = 4\n","tests_toml":"[[tests]]\nname = \"mask_email\"\n[tests.input]\nservice = \"auth\"\nbody = \"login alice@example.com\"\n[tests.expect]\nbody_not_contains = [\"alice@example.com\"]\npii_redactions_min = 1\n","group":"prod","ignored":true}"#;
+        let parsed_req = parse_pipeline_test_request_json(api_json)?;
+        assert_eq!(parsed_req.group.as_deref(), Some("prod"));
+        let api_rep = run_pipeline_tests_api(&parsed_req, None)?;
+        assert!(api_rep.all_passed());
+        assert_eq!(api_rep.total, 1);
+
+        // Fallback config path when config_toml is omitted:
+        let fb_req = parse_pipeline_test_request_json(
+            r#"{"suite_toml":"[[tests]]\nname = \"dedup_fb\"\n[tests.input]\nservice = \"app-1\"\nbody = \"ok\"\n[tests.expect]\ndestinations = [\"d_shared\"]\n"}"#,
+        )?;
+        assert!(run_pipeline_tests_api(&fb_req, Some(&dedup_cfg))?.all_passed());
+
+        // Default config path when both config_toml and fallback_cfg are None:
+        let def_req = parse_pipeline_test_request_json(
+            r#"{"suite":"[[tests]]\nname = \"default_ok\"\n[tests.input]\nservice = \"svc\"\nbody = \"hi\"\n[tests.expect]\nbody_equals = \"hi\"\n"}"#,
+        )?;
+        assert!(run_pipeline_tests_api(&def_req, None)?.all_passed());
+
+        // Invalid inline config_toml surfaces a clear diagnostic error:
+        let bad_cfg_req = parse_pipeline_test_request_json(
+            r#"{"config_toml":"[pii\nbroken","suite_toml":"[[tests]]\nname = \"x\"\n"}"#,
+        )?;
+        assert!(run_pipeline_tests_api(&bad_cfg_req, None).is_err());
         Ok(())
     }
 }

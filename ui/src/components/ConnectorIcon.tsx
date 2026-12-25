@@ -16,10 +16,13 @@ export interface ConnectorInfo {
   defaultResource?: string;
   databaseLabel?: string;
   defaultDatabase?: string;
+  defaultRegion?: string;
+  hasRegion?: boolean;
   isKafka?: boolean;
   isSyslog?: boolean;
   isColdLake?: boolean;
   hasWireFormat?: boolean;
+  hasTlsProxy?: boolean;
   liveApplySource?: boolean;
   collectorPreset?: string;
   defaultOAuthTokenUrl?: string;
@@ -32,8 +35,8 @@ export const CONNECTOR_CATALOG: ConnectorInfo[] = [
     name: 'ClickHouse',
     shortName: 'ClickHouse',
     category: 'destination',
-    protocol: 'HTTP · JSONEachRow / RowBinary',
-    summary: 'Columnar OLAP sink with JSONEachRow or native LEB128 RowBinary and Zstd batches.',
+    protocol: 'HTTP · JSONEachRow / RowBinary / ArrowStream',
+    summary: 'Columnar OLAP sink with JSONEachRow, LEB128 RowBinary, or Apache ArrowStream IPC and Zstd batches.',
     defaultEndpoint: 'http://127.0.0.1:8123',
     defaultCompression: 'zstd',
     defaultAuthMode: 'basic',
@@ -43,14 +46,15 @@ export const CONNECTOR_CATALOG: ConnectorInfo[] = [
     resourceLabel: 'Table',
     defaultResource: 'hallow_logs',
     hasWireFormat: true,
+    hasTlsProxy: true,
   },
   {
     id: 'kafka',
     name: 'Apache Kafka',
     shortName: 'Kafka',
     category: 'destination',
-    protocol: 'Produce v3 · Wire',
-    summary: 'Pure-Rust Kafka wire producer with RecordBatch v2, SASL, and Zstd framing.',
+    protocol: 'Produce v3 · SASL/SCRAM · Wire',
+    summary: 'Pure-Rust Kafka wire producer with RecordBatch v2, SASL PLAIN/SCRAM-SHA-256/512, and Zstd framing.',
     defaultEndpoint: '127.0.0.1:9092',
     defaultCompression: 'zstd',
     defaultAuthMode: 'none',
@@ -58,14 +62,15 @@ export const CONNECTOR_CATALOG: ConnectorInfo[] = [
     resourceLabel: 'Topic',
     defaultResource: 'hallow-events',
     isKafka: true,
+    hasTlsProxy: true,
   },
   {
     id: 'redpanda',
     name: 'Redpanda',
     shortName: 'Redpanda',
     category: 'destination',
-    protocol: 'Kafka v3 · Zero-JVM',
-    summary: 'High-throughput Kafka-compatible streaming target with native Zstd batches.',
+    protocol: 'Kafka v3 · SASL/SCRAM · Zero-JVM',
+    summary: 'High-throughput Kafka-compatible streaming target with SCRAM auth and native Zstd batches.',
     defaultEndpoint: '127.0.0.1:19092',
     defaultCompression: 'zstd',
     defaultAuthMode: 'none',
@@ -73,6 +78,99 @@ export const CONNECTOR_CATALOG: ConnectorInfo[] = [
     resourceLabel: 'Topic',
     defaultResource: 'telemetry-raw',
     isKafka: true,
+    hasTlsProxy: true,
+  },
+  {
+    id: 'otlp_grpc',
+    name: 'OpenTelemetry OTLP gRPC',
+    shortName: 'OTLP gRPC',
+    category: 'destination',
+    protocol: 'HTTP/2 · gRPC Protobuf',
+    summary: 'Zero-reallocation HTTP/2 gRPC OTLP forwarder for traces, logs, and metrics with gzip/zstd.',
+    defaultEndpoint: 'http://127.0.0.1:4317',
+    defaultCompression: 'gzip',
+    defaultAuthMode: 'bearer',
+    defaultTokenEnv: 'OTLP_AUTH_TOKEN',
+    hasTlsProxy: true,
+  },
+  {
+    id: 'otlp_http',
+    name: 'OpenTelemetry OTLP HTTP',
+    shortName: 'OTLP HTTP',
+    category: 'destination',
+    protocol: 'HTTP/2 · Protobuf',
+    summary: 'Zero-reallocation OTLP HTTP wire forwarder for traces, logs, and metrics.',
+    defaultEndpoint: 'http://127.0.0.1:4318',
+    defaultCompression: 'gzip',
+    defaultAuthMode: 'bearer',
+    defaultTokenEnv: 'OTLP_AUTH_TOKEN',
+    hasTlsProxy: true,
+  },
+  {
+    id: 'opensearch',
+    name: 'OpenSearch (SigV4)',
+    shortName: 'OpenSearch',
+    category: 'destination',
+    protocol: 'HTTPS · _bulk · AWS SigV4',
+    summary: 'Native OpenSearch NDJSON bulk sink with pure-Rust AWS SigV4 request signing for AOS & Serverless.',
+    defaultEndpoint: 'https://search-my-domain.us-east-1.es.amazonaws.com',
+    defaultCompression: 'gzip',
+    defaultAuthMode: 'aws_sigv4',
+    defaultTokenEnv: 'AWS_SECRET_ACCESS_KEY',
+    resourceLabel: 'Index',
+    defaultResource: 'hallow-logs',
+    defaultRegion: 'us-east-1',
+    hasRegion: true,
+    hasTlsProxy: true,
+  },
+  {
+    id: 'cloudwatch_logs',
+    name: 'AWS CloudWatch Logs',
+    shortName: 'CloudWatch Logs',
+    category: 'destination',
+    protocol: 'HTTPS · SigV4 PutLogEvents',
+    summary: 'Pure-Rust SigV4 CloudWatch PutLogEvents sink with dynamic ${service} stream routing and IAM IMDS/IRSA auth.',
+    defaultEndpoint: 'https://logs.us-east-1.amazonaws.com/',
+    defaultCompression: 'none',
+    defaultAuthMode: 'aws_sigv4',
+    defaultTokenEnv: 'AWS_SECRET_ACCESS_KEY',
+    databaseLabel: 'Log Group Name',
+    defaultDatabase: '/hallow/prod',
+    resourceLabel: 'Log Stream Name',
+    defaultResource: 'hallow-${service}',
+    defaultRegion: 'us-east-1',
+    hasRegion: true,
+    hasTlsProxy: true,
+  },
+  {
+    id: 'gcp_logging',
+    name: 'Google Cloud Logging',
+    shortName: 'GCP Logging',
+    category: 'destination',
+    protocol: 'HTTPS · entries:write · OAuth2',
+    summary: 'Native Google Cloud Logging sink with GCE metadata / RS256 Service Account auto-auth and structured severity.',
+    defaultEndpoint: 'https://logging.googleapis.com/v2/entries:write',
+    defaultCompression: 'gzip',
+    defaultAuthMode: 'bearer',
+    defaultTokenEnv: 'GCP_ACCESS_TOKEN',
+    databaseLabel: 'GCP Project ID',
+    defaultDatabase: 'my-gcp-project',
+    resourceLabel: 'Log ID',
+    defaultResource: 'hallow-logs',
+    hasTlsProxy: true,
+  },
+  {
+    id: 'azure_monitor',
+    name: 'Azure Monitor DCR',
+    shortName: 'Azure Monitor',
+    category: 'destination',
+    protocol: 'HTTPS · Logs Ingestion API · Managed Identity',
+    summary: 'Native Azure Monitor Data Collection Rule (DCR) JSON sink with IMDS / Workload Identity auto-auth.',
+    defaultEndpoint: 'https://dce-prod.eastus-1.ingest.monitor.azure.com/dataCollectionRules/dcr-id/streams/Custom-Hallow_CL?api-version=2023-01-01',
+    defaultCompression: 'gzip',
+    defaultAuthMode: 'bearer',
+    defaultTokenEnv: 'AZURE_BEARER_TOKEN',
+    hasTlsProxy: true,
   },
   {
     id: 'datadog_logs',
@@ -85,6 +183,7 @@ export const CONNECTOR_CATALOG: ConnectorInfo[] = [
     defaultCompression: 'gzip',
     defaultAuthMode: 'api_key',
     defaultTokenEnv: 'DD_API_KEY',
+    hasTlsProxy: true,
   },
   {
     id: 'datadog_series',
@@ -97,6 +196,7 @@ export const CONNECTOR_CATALOG: ConnectorInfo[] = [
     defaultCompression: 'gzip',
     defaultAuthMode: 'api_key',
     defaultTokenEnv: 'DD_API_KEY',
+    hasTlsProxy: true,
   },
   {
     id: 'splunk_hec',
@@ -111,6 +211,7 @@ export const CONNECTOR_CATALOG: ConnectorInfo[] = [
     defaultTokenEnv: 'SPLUNK_HEC_TOKEN',
     resourceLabel: 'Index',
     defaultResource: 'main',
+    hasTlsProxy: true,
   },
   {
     id: 'splunk_s2s',
@@ -123,6 +224,7 @@ export const CONNECTOR_CATALOG: ConnectorInfo[] = [
     defaultCompression: 'none',
     defaultAuthMode: 'none',
     defaultTokenEnv: '',
+    hasTlsProxy: true,
   },
   {
     id: 'loki',
@@ -135,20 +237,22 @@ export const CONNECTOR_CATALOG: ConnectorInfo[] = [
     defaultCompression: 'gzip',
     defaultAuthMode: 'bearer',
     defaultTokenEnv: 'LOKI_TOKEN',
+    hasTlsProxy: true,
   },
   {
     id: 'elastic_bulk',
-    name: 'Elasticsearch / OpenSearch',
+    name: 'Elasticsearch',
     shortName: 'Elasticsearch',
     category: 'destination',
     protocol: 'HTTP · _bulk NDJSON',
-    summary: 'High-speed NDJSON bulk indexer compatible with Elasticsearch & OpenSearch.',
+    summary: 'High-speed NDJSON bulk indexer for Elasticsearch clusters with API Key or Basic auth.',
     defaultEndpoint: 'https://es.internal:9200/_bulk',
     defaultCompression: 'gzip',
     defaultAuthMode: 'api_key',
     defaultTokenEnv: 'ELASTIC_API_KEY',
     resourceLabel: 'Index',
     defaultResource: 'hallow-logs',
+    hasTlsProxy: true,
   },
   {
     id: 'prom_remote_write',
@@ -161,18 +265,7 @@ export const CONNECTOR_CATALOG: ConnectorInfo[] = [
     defaultCompression: 'snappy',
     defaultAuthMode: 'bearer',
     defaultTokenEnv: 'PROM_WRITE_TOKEN',
-  },
-  {
-    id: 'otlp_http',
-    name: 'OpenTelemetry OTLP',
-    shortName: 'OTLP',
-    category: 'destination',
-    protocol: 'HTTP/2 · Protobuf',
-    summary: 'Zero-reallocation OTLP wire forwarder for traces, logs, and metrics.',
-    defaultEndpoint: 'http://127.0.0.1:4318',
-    defaultCompression: 'gzip',
-    defaultAuthMode: 'bearer',
-    defaultTokenEnv: 'OTLP_AUTH_TOKEN',
+    hasTlsProxy: true,
   },
   {
     id: 'snowflake',
@@ -189,6 +282,7 @@ export const CONNECTOR_CATALOG: ConnectorInfo[] = [
     defaultDatabase: 'OBSERVABILITY',
     resourceLabel: 'Table',
     defaultResource: 'TELEMETRY_LOGS',
+    hasTlsProxy: true,
   },
   {
     id: 'bigquery',
@@ -203,6 +297,7 @@ export const CONNECTOR_CATALOG: ConnectorInfo[] = [
     defaultTokenEnv: 'GCP_ACCESS_TOKEN',
     resourceLabel: 'Table',
     defaultResource: 'otel.logs',
+    hasTlsProxy: true,
   },
   {
     id: 's3_lake',
@@ -228,6 +323,7 @@ export const CONNECTOR_CATALOG: ConnectorInfo[] = [
     defaultCompression: 'gzip',
     defaultAuthMode: 'bearer',
     defaultTokenEnv: 'AZURE_BEARER_TOKEN',
+    hasTlsProxy: true,
   },
   {
     id: 'logscale',
@@ -240,6 +336,7 @@ export const CONNECTOR_CATALOG: ConnectorInfo[] = [
     defaultCompression: 'gzip',
     defaultAuthMode: 'bearer',
     defaultTokenEnv: 'LOGSCALE_INGEST_TOKEN',
+    hasTlsProxy: true,
   },
   {
     id: 'google_secops',
@@ -252,6 +349,7 @@ export const CONNECTOR_CATALOG: ConnectorInfo[] = [
     defaultCompression: 'gzip',
     defaultAuthMode: 'bearer',
     defaultTokenEnv: 'SECOPS_TOKEN',
+    hasTlsProxy: true,
   },
   {
     id: 'syslog',
@@ -265,6 +363,7 @@ export const CONNECTOR_CATALOG: ConnectorInfo[] = [
     defaultAuthMode: 'none',
     defaultTokenEnv: '',
     isSyslog: true,
+    hasTlsProxy: true,
   },
   {
     id: 'slack',
@@ -277,6 +376,7 @@ export const CONNECTOR_CATALOG: ConnectorInfo[] = [
     defaultCompression: 'none',
     defaultAuthMode: 'none',
     defaultTokenEnv: '',
+    hasTlsProxy: true,
   },
   {
     id: 'pagerduty',
@@ -289,6 +389,7 @@ export const CONNECTOR_CATALOG: ConnectorInfo[] = [
     defaultCompression: 'none',
     defaultAuthMode: 'api_key',
     defaultTokenEnv: 'PAGERDUTY_ROUTING_KEY',
+    hasTlsProxy: true,
   },
   {
     id: 'kinesis',
@@ -303,6 +404,9 @@ export const CONNECTOR_CATALOG: ConnectorInfo[] = [
     defaultTokenEnv: 'AWS_SECRET_ACCESS_KEY',
     resourceLabel: 'Stream Name',
     defaultResource: 'hallow-events',
+    defaultRegion: 'us-east-1',
+    hasRegion: true,
+    hasTlsProxy: true,
   },
   {
     id: 'pubsub',
@@ -315,6 +419,7 @@ export const CONNECTOR_CATALOG: ConnectorInfo[] = [
     defaultCompression: 'gzip',
     defaultAuthMode: 'bearer',
     defaultTokenEnv: 'GCP_ACCESS_TOKEN',
+    hasTlsProxy: true,
   },
   {
     id: 'event_hubs',
@@ -325,8 +430,9 @@ export const CONNECTOR_CATALOG: ConnectorInfo[] = [
     summary: 'Pure-Rust HMAC-SHA256 SAS authenticated batch sink for Azure Event Hubs.',
     defaultEndpoint: 'https://my-ns.servicebus.windows.net/hallow-events/messages',
     defaultCompression: 'gzip',
-    defaultAuthMode: 'event_hubs_sas',
+    defaultAuthMode: 'auto',
     defaultTokenEnv: 'AZURE_EVENT_HUBS_KEY',
+    hasTlsProxy: true,
   },
   {
     id: 'nats',
@@ -341,6 +447,7 @@ export const CONNECTOR_CATALOG: ConnectorInfo[] = [
     defaultTokenEnv: 'NATS_AUTH_TOKEN',
     resourceLabel: 'Subject',
     defaultResource: 'telemetry.${service}',
+    hasTlsProxy: true,
   },
   {
     id: 'webhook',
@@ -353,6 +460,7 @@ export const CONNECTOR_CATALOG: ConnectorInfo[] = [
     defaultCompression: 'gzip',
     defaultAuthMode: 'bearer',
     defaultTokenEnv: 'WEBHOOK_TOKEN',
+    hasTlsProxy: true,
   },
 
   // Sources
@@ -369,12 +477,111 @@ export const CONNECTOR_CATALOG: ConnectorInfo[] = [
     defaultTokenEnv: '',
   },
   {
+    id: 'src_prometheus_scrape',
+    name: 'Prometheus Pull Scraper',
+    shortName: 'Prom Scrape',
+    category: 'source',
+    protocol: 'HTTP/S · OpenMetrics 1.0 · K8s SD',
+    summary: 'Pure-Rust Prometheus 0.0.4 & OpenMetrics scraper with Kubernetes pod annotation service discovery.',
+    defaultEndpoint: 'http://127.0.0.1:9090/metrics',
+    defaultCompression: 'gzip',
+    defaultAuthMode: 'bearer',
+    defaultTokenEnv: 'PROM_SCRAPE_TOKEN',
+    resourceLabel: 'Job Label',
+    defaultResource: 'app-metrics',
+    hasTlsProxy: true,
+  },
+  {
+    id: 'src_files',
+    name: 'Log Files & Container Logs',
+    shortName: 'File Tail',
+    category: 'source',
+    protocol: 'Disk Glob · CRI / Docker Auto-Unwrap',
+    summary: 'Parallel multi-worker file tailer with crash-safe inode checkpoints and CRI/Docker envelope unwrapping.',
+    defaultEndpoint: '/var/log/pods/*/*/*.log',
+    defaultCompression: 'none',
+    defaultAuthMode: 'none',
+    defaultTokenEnv: '',
+    resourceLabel: 'Checkpoint Path',
+    defaultResource: '/var/lib/hallow/files.ckpt',
+  },
+  {
+    id: 'src_host_metrics',
+    name: 'OS /proc Host Metrics',
+    shortName: 'Host Metrics',
+    category: 'source',
+    protocol: 'Linux /proc · CPU / Mem / Disk / Net',
+    summary: 'Zero-dependency OS host metrics scraper with delta CPU utilization and Kubernetes /hostfs support.',
+    defaultEndpoint: '/hostfs',
+    defaultCompression: 'none',
+    defaultAuthMode: 'none',
+    defaultTokenEnv: '',
+  },
+  {
+    id: 'src_journald',
+    name: 'systemd-journald',
+    shortName: 'journald',
+    category: 'source',
+    protocol: 'Linux · journalctl JSON Stream',
+    summary: 'Streams systemd-journald entries with unit filters, priority floor, and crash-safe cursor checkpoints.',
+    defaultEndpoint: '/var/log/journal',
+    defaultCompression: 'none',
+    defaultAuthMode: 'none',
+    defaultTokenEnv: '',
+    resourceLabel: 'Units (comma-separated)',
+    defaultResource: 'kubelet.service, containerd.service',
+  },
+  {
+    id: 'src_k8s_events',
+    name: 'Kubernetes Events',
+    shortName: 'K8s Events',
+    category: 'source',
+    protocol: 'HTTPS · EventList · FIFO Dedup',
+    summary: 'Polls Kubernetes EventList API across cluster or namespace with bounded FIFO deduplication.',
+    defaultEndpoint: 'https://kubernetes.default.svc',
+    defaultCompression: 'none',
+    defaultAuthMode: 'bearer',
+    defaultTokenEnv: 'K8S_BEARER_TOKEN',
+    resourceLabel: 'Namespace (empty = all)',
+    defaultResource: '',
+    hasTlsProxy: true,
+  },
+  {
+    id: 'src_cloudwatch_logs',
+    name: 'AWS CloudWatch Logs Pull',
+    shortName: 'CloudWatch In',
+    category: 'source',
+    protocol: 'HTTPS · SigV4 FilterLogEvents',
+    summary: 'Pulls AWS CloudWatch Log Groups via SigV4 FilterLogEvents with eventId dedup and atomic checkpoints.',
+    defaultEndpoint: 'https://logs.us-east-1.amazonaws.com/',
+    defaultCompression: 'none',
+    defaultAuthMode: 'aws_sigv4',
+    defaultTokenEnv: 'AWS_SECRET_ACCESS_KEY',
+    resourceLabel: 'Log Group Name',
+    defaultResource: '/aws/lambda/checkout',
+    defaultRegion: 'us-east-1',
+    hasRegion: true,
+    hasTlsProxy: true,
+  },
+  {
+    id: 'src_unix_socket',
+    name: 'Unix Domain Socket',
+    shortName: 'Unix Socket',
+    category: 'source',
+    protocol: 'UNIX · SOCK_STREAM / SOCK_DGRAM',
+    summary: 'Local IPC Unix socket listener supporting newline-delimited streams and datagrams with JSON unwrap.',
+    defaultEndpoint: '/var/run/hallow.sock',
+    defaultCompression: 'none',
+    defaultAuthMode: 'none',
+    defaultTokenEnv: '',
+  },
+  {
     id: 'src_kafka',
     name: 'Apache Kafka Consumer',
     shortName: 'Kafka Source',
     category: 'source',
-    protocol: 'Fetch v11 · Consumer Group',
-    summary: 'Native pure-Rust Kafka/Redpanda consumer pulling directly into pipelines.',
+    protocol: 'Fetch v11 · SASL/SCRAM · Avro',
+    summary: 'Native pure-Rust Kafka/Redpanda consumer with SASL PLAIN/SCRAM-SHA-256/512 and Confluent Avro.',
     defaultEndpoint: '127.0.0.1:9092',
     defaultCompression: 'zstd',
     defaultAuthMode: 'none',
@@ -382,6 +589,7 @@ export const CONNECTOR_CATALOG: ConnectorInfo[] = [
     resourceLabel: 'Topic',
     defaultResource: 'raw-logs',
     isKafka: true,
+    hasTlsProxy: true,
   },
   {
     id: 'src_syslog',
@@ -457,6 +665,9 @@ export const CONNECTOR_CATALOG: ConnectorInfo[] = [
     defaultTokenEnv: 'AWS_SECRET_ACCESS_KEY',
     resourceLabel: 'Stream Name',
     defaultResource: 'app-telemetry',
+    defaultRegion: 'us-east-1',
+    hasRegion: true,
+    hasTlsProxy: true,
   },
   {
     id: 'src_pubsub',
@@ -471,6 +682,7 @@ export const CONNECTOR_CATALOG: ConnectorInfo[] = [
     defaultTokenEnv: 'GCP_ACCESS_TOKEN',
     resourceLabel: 'Subscription',
     defaultResource: 'projects/my-proj/subscriptions/hallow-sub',
+    hasTlsProxy: true,
   },
   {
     id: 'src_event_hubs',
@@ -481,10 +693,11 @@ export const CONNECTOR_CATALOG: ConnectorInfo[] = [
     summary: 'Consume Azure Event Hubs partitions over native TLS SASL/PLAIN Kafka wire.',
     defaultEndpoint: 'my-ns.servicebus.windows.net',
     defaultCompression: 'zstd',
-    defaultAuthMode: 'event_hubs_sas',
+    defaultAuthMode: 'auto',
     defaultTokenEnv: 'AZURE_EVENT_HUBS_CONN_STR',
     resourceLabel: 'Event Hub',
     defaultResource: 'telemetry',
+    hasTlsProxy: true,
   },
   {
     id: 'src_nats',
@@ -499,6 +712,7 @@ export const CONNECTOR_CATALOG: ConnectorInfo[] = [
     defaultTokenEnv: 'NATS_AUTH_TOKEN',
     resourceLabel: 'Subject',
     defaultResource: 'app.logs.>',
+    hasTlsProxy: true,
   },
   {
     id: 'src_metrics_line',
@@ -689,6 +903,7 @@ export function getConnectorInfo(kind: string): ConnectorInfo {
     defaultCompression: 'none',
     defaultAuthMode: 'auto',
     defaultTokenEnv: '',
+    hasTlsProxy: true,
   };
 }
 
@@ -701,7 +916,10 @@ function resolveOfficialBrandMark(kind: string): OfficialBrandMark | undefined {
   const k = kind.toLowerCase().replace(/^src_/, '');
   if (k.startsWith('datadog')) return OFFICIAL_BRAND_ICONS.datadog;
   if (k.startsWith('splunk')) return OFFICIAL_BRAND_ICONS.splunk;
-  if (k === 'otlp_http' || k === 'otlp') return OFFICIAL_BRAND_ICONS.otlp;
+  if (k === 'otlp_http' || k === 'otlp_grpc' || k === 'otlp') return OFFICIAL_BRAND_ICONS.otlp;
+  if (k === 'prometheus_scrape' || k === 'prom_remote_write') {
+    return OFFICIAL_BRAND_ICONS.prom_remote_write;
+  }
   if (k === 's3_lake' || k === 's3') return OFFICIAL_BRAND_ICONS.s3;
   if (k === 'logscale' || k === 'col_crowdstrike') return OFFICIAL_BRAND_ICONS.crowdstrike;
   return OFFICIAL_BRAND_ICONS[k];
@@ -739,8 +957,8 @@ export function ConnectorIcon(props: ConnectorIconProps) {
               <svg width={s()} height={s()} viewBox="0 0 24 24" fill="none">
                 <path
                   d="M6.5 8.5 10.5 12l-4 3.5M12 15.5h5.5"
-                  stroke="#34D399"
-                  stroke-width="2"
+                  stroke="currentColor"
+                  stroke-width="1.9"
                   stroke-linecap="round"
                   stroke-linejoin="round"
                 />
@@ -750,12 +968,89 @@ export function ConnectorIcon(props: ConnectorIconProps) {
             {/* RFC SNMP Traps open-standard protocol icon */}
             <Match when={k() === 'snmp'}>
               <svg width={s()} height={s()} viewBox="0 0 24 24" fill="none">
-                <circle cx="12" cy="14.8" r="2.2" fill="#38BDF8" />
+                <circle cx="12" cy="14.8" r="2.2" fill="currentColor" />
                 <path
                   d="M8.5 11.4a5 5 0 0 1 7 0M6 8.8a8.5 8.5 0 0 1 12 0"
-                  stroke="#7DD3FC"
+                  stroke="currentColor"
                   stroke-width="1.8"
                   stroke-linecap="round"
+                />
+              </svg>
+            </Match>
+
+            {/* Generic OS /proc Host Metrics technical glyph */}
+            <Match when={k() === 'host_metrics'}>
+              <svg width={s()} height={s()} viewBox="0 0 24 24" fill="none">
+                <rect
+                  x="6.5"
+                  y="6.5"
+                  width="11"
+                  height="11"
+                  rx="2"
+                  stroke="currentColor"
+                  stroke-width="1.7"
+                />
+                <path
+                  d="M9.5 12h1.5l1.2-2.5 1.6 5 1.2-2.5H15M9.5 3.5v3M14.5 3.5v3M9.5 17.5v3M14.5 17.5v3M3.5 9.5h3M3.5 14.5h3M17.5 9.5h3M17.5 14.5h3"
+                  stroke="currentColor"
+                  stroke-width="1.5"
+                  stroke-linecap="round"
+                  stroke-linejoin="round"
+                />
+              </svg>
+            </Match>
+
+            {/* Generic Linux systemd-journald technical glyph */}
+            <Match when={k() === 'journald'}>
+              <svg width={s()} height={s()} viewBox="0 0 24 24" fill="none">
+                <rect
+                  x="4.5"
+                  y="4.5"
+                  width="15"
+                  height="15"
+                  rx="2.2"
+                  stroke="currentColor"
+                  stroke-width="1.7"
+                />
+                <path
+                  d="M8 9h8M8 12.5h6M8 16h4"
+                  stroke="currentColor"
+                  stroke-width="1.7"
+                  stroke-linecap="round"
+                />
+              </svg>
+            </Match>
+
+            {/* Generic Unix Domain Socket technical glyph */}
+            <Match when={k() === 'unix_socket'}>
+              <svg width={s()} height={s()} viewBox="0 0 24 24" fill="none">
+                <circle cx="12" cy="12" r="7.5" stroke="currentColor" stroke-width="1.7" />
+                <circle cx="9.2" cy="10.5" r="1.2" fill="currentColor" />
+                <circle cx="14.8" cy="10.5" r="1.2" fill="currentColor" />
+                <path
+                  d="M9.5 15h5"
+                  stroke="currentColor"
+                  stroke-width="1.8"
+                  stroke-linecap="round"
+                />
+              </svg>
+            </Match>
+
+            {/* Generic Local Log Files / CRI Container Log Tailer glyph */}
+            <Match when={k() === 'files'}>
+              <svg width={s()} height={s()} viewBox="0 0 24 24" fill="none">
+                <path
+                  d="M7 4.5h6.8L17.5 8.2V19a1.5 1.5 0 0 1-1.5 1.5H7A1.5 1.5 0 0 1 5.5 19V6A1.5 1.5 0 0 1 7 4.5Z"
+                  stroke="currentColor"
+                  stroke-width="1.7"
+                  stroke-linejoin="round"
+                />
+                <path
+                  d="M13.5 4.5v4h4M8.5 12h7M8.5 15.5h5"
+                  stroke="currentColor"
+                  stroke-width="1.6"
+                  stroke-linecap="round"
+                  stroke-linejoin="round"
                 />
               </svg>
             </Match>

@@ -253,6 +253,19 @@ export interface SearchBucket {
   max_ts_ns: number;
 }
 
+export interface SearchStatsRow {
+  group_keys: Record<string, string>;
+  values: Record<string, number>;
+  count: number;
+}
+
+export interface SearchTimechartBucket {
+  bucket_start_ns: number;
+  series: string;
+  count: number;
+  value: number;
+}
+
 export interface SearchReport {
   files_scanned: number;
   files_pruned: number;
@@ -261,8 +274,57 @@ export interface SearchReport {
   total_hits_returned: number;
   truncated: boolean;
   elapsed_ms: number;
+  distributed: boolean;
+  workers_queried: number;
   hits: SearchHit[];
   buckets: SearchBucket[];
+  stats_rows: SearchStatsRow[];
+  timeline: SearchTimechartBucket[];
+}
+
+export interface OpAmpAgentRow {
+  instance_uid: string;
+  status: 'healthy' | 'stale';
+  last_seen_ns: number;
+  last_seen_age_ms: number;
+  sequence_num: number;
+  service_name: string;
+  service_version: string;
+  host_name: string;
+  os_type: string;
+  host_arch: string;
+  capabilities: number;
+  healthy: boolean;
+  health_status: string;
+  last_error: string;
+  remote_config_status: 'unset' | 'applied' | 'applying' | 'failed' | 'unknown';
+  remote_config_error: string;
+  last_remote_config_hash: string;
+  effective_config_bytes: number;
+  attributes: Record<string, string>;
+}
+
+export interface PipelineTestCaseResult {
+  name: string;
+  passed: boolean;
+  dropped: boolean;
+  final_service: string;
+  final_severity: number;
+  final_body: string;
+  route_output: string | null;
+  matched_destinations: string[];
+  pii_redactions: number;
+  failures: string[];
+  final_fields?: Record<string, string>;
+}
+
+export interface PipelineTestSuiteReport {
+  total: number;
+  passed: number;
+  failed: number;
+  all_passed: boolean;
+  elapsed_ms: number;
+  cases: PipelineTestCaseResult[];
 }
 
 const TOKEN_STORAGE_KEY = 'hallow_console_token';

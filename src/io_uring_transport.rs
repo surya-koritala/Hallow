@@ -24,14 +24,24 @@ use tokio::task::JoinHandle;
 const MIN_RING_ENTRIES: u32 = 16;
 const MAX_RING_ENTRIES: u32 = 32_768;
 const MIN_FIXED_BUFFERS: usize = 1;
-const MAX_FIXED_BUFFERS: usize = 1_024;
+const MAX_FIXED_BUFFERS: usize = 2_048;
 const MIN_FIXED_BUFFER_BYTES: usize = 512;
 const MAX_FIXED_BUFFER_BYTES: usize = 1_048_576;
 const MIN_MAX_LINE_BYTES: usize = 64;
 const MAX_MAX_LINE_BYTES: usize = 16 * 1024 * 1024;
 const MAX_RING_WORKERS: usize = 64;
+const MAX_TOKIO_UDP_WORKERS: usize = 16;
 const MIN_UDP_INFLIGHT: usize = 1;
-const MAX_UDP_INFLIGHT: usize = 256;
+const MAX_UDP_INFLIGHT: usize = 512;
+const UDP_BURST_MAX: usize = 64;
+const UDP_RECV_BUF_LADDER: [usize; 4] = [
+    32 * 1024 * 1024,
+    16 * 1024 * 1024,
+    8 * 1024 * 1024,
+    4 * 1024 * 1024,
+];
+#[cfg(all(target_os = "linux", feature = "io-uring"))]
+const URING_METRIC_FLUSH_INTERVAL: std::time::Duration = std::time::Duration::from_millis(25);
 const TCP_LISTEN_BACKLOG: i32 = 1_024;
 
 /// Declarative configuration for optional Linux `io_uring` registered-buffer transport.
@@ -42,7 +52,7 @@ pub struct IoUringConfig {
     pub enabled: bool,
     /// Submission queue entries (power of two in `16..=32768`, default `256`).
     pub ring_entries: u32,
-    /// Number of kernel-registered fixed I/O buffers per ring (`1..=1024`, default `64`).
+    /// Number of kernel-registered fixed I/O buffers per ring (`1..=2048`, default `64`).
     pub fixed_buffer_count: usize,
     /// Capacity in bytes of each fixed I/O buffer (`512..=1_048_576`, default `65_536`).
     pub fixed_buffer_bytes: usize,
@@ -53,7 +63,7 @@ pub struct IoUringConfig {
     /// Number of per-core `SO_REUSEPORT` `io_uring` worker threads (`0` = auto-detect available
     /// CPU parallelism capped to `1..=64`; explicit `1..=64` honored; default `0`).
     pub ring_workers: usize,
-    /// Concurrent in-flight UDP receive tasks submitted per ring thread (`1..=256`, default `32`).
+    /// Concurrent in-flight UDP receive tasks submitted per ring thread (`1..=512`, default `32`).
     pub udp_inflight: usize,
     /// Pin each `io_uring` worker thread to a distinct CPU core via `core_affinity` (default `true`).
     pub pin_ring_cores: bool,
@@ -407,6 +417,7 @@ where
 ///
 /// # Errors
 /// Returns an `io::Error` if configuration validation, socket binding, or runtime initialization fails.
+#[allow(clippy::needless_pass_by_value)]
 pub fn spawn_udp_per_worker_ingress<F, C>(
     addr: SocketAddr,
     reuse_port: bool,
@@ -436,9 +447,9 @@ where
         addr,
         reuse_port,
         cfg,
-        metrics,
+        &metrics,
         flush_interval,
-        shutdown_rx,
+        &shutdown_rx,
         on_worker,
     )
 }
@@ -548,6 +559,104 @@ where
     serve_udp_tokio_with_reuse(addr, true, cfg, stats, shutdown_rx, on_datagram)
 }
 
+/// Stack-local UDP counter batcher that coalesces up to [`Self::FLUSH_THRESHOLD`] datagrams
+/// before flushing into shared [`IoUringMetrics`] atomics, cutting cross-core cache-line
+/// bouncing under high packet rates.
+#[derive(Debug, Default)]
+struct UdpMetricBatch {
+    reuses: u64,
+    dgrams: u64,
+    bytes: u64,
+}
+
+impl UdpMetricBatch {
+    const FLUSH_THRESHOLD: u64 = 64;
+
+    #[cfg(any(all(target_os = "linux", feature = "io-uring"), test))]
+    #[inline]
+    fn record_fixed(&mut self, n: usize) {
+        self.reuses = self.reuses.saturating_add(1);
+        self.record(n);
+    }
+
+    #[inline]
+    fn record(&mut self, n: usize) {
+        self.dgrams = self.dgrams.saturating_add(1);
+        self.bytes = self
+            .bytes
+            .saturating_add(u64::try_from(n).unwrap_or(u64::MAX));
+    }
+
+    #[inline]
+    fn maybe_flush(&mut self, stats: &IoUringMetrics) {
+        if self.dgrams >= Self::FLUSH_THRESHOLD {
+            self.flush(stats);
+        }
+    }
+
+    #[inline]
+    fn flush(&mut self, stats: &IoUringMetrics) {
+        if self.reuses > 0 {
+            stats
+                .fixed_buf_reuses
+                .fetch_add(self.reuses, Ordering::Relaxed);
+            self.reuses = 0;
+        }
+        if self.dgrams > 0 {
+            stats
+                .udp_datagrams
+                .fetch_add(self.dgrams, Ordering::Relaxed);
+            self.dgrams = 0;
+        }
+        if self.bytes > 0 {
+            stats.udp_bytes.fetch_add(self.bytes, Ordering::Relaxed);
+            self.bytes = 0;
+        }
+    }
+}
+
+fn tokio_udp_worker_count(cfg: &IoUringConfig, reuse_port: bool) -> usize {
+    #[cfg(unix)]
+    if reuse_port {
+        return cfg.resolved_ring_workers().clamp(1, MAX_TOKIO_UDP_WORKERS);
+    }
+    #[cfg(not(unix))]
+    let _ = (cfg, reuse_port);
+    1
+}
+
+/// Drain up to [`UDP_BURST_MAX`] ready datagrams from a non-blocking Tokio UDP socket in a tight
+/// zero-allocation loop, batching metrics and flushing once per burst.
+///
+/// Returns `false` if a fatal I/O error terminates the receive loop.
+fn drain_udp_burst(
+    socket: &tokio::net::UdpSocket,
+    buf: &mut [u8],
+    stats: &IoUringMetrics,
+    metric_batch: &mut UdpMetricBatch,
+    on_datagram: &mut impl FnMut(&[u8]),
+) -> bool {
+    let mut keep_running = true;
+    for _ in 0..UDP_BURST_MAX {
+        match socket.try_recv(buf) {
+            Ok(n) if n > 0 => {
+                metric_batch.record(n);
+                metric_batch.maybe_flush(stats);
+                on_datagram(&buf[..n]);
+            }
+            Ok(_) => {}
+            Err(err) if err.kind() == io::ErrorKind::WouldBlock => break,
+            Err(err) if err.kind() == io::ErrorKind::Interrupted => {}
+            Err(_) => {
+                keep_running = false;
+                break;
+            }
+        }
+    }
+    metric_batch.flush(stats);
+    keep_running
+}
+
 fn serve_udp_tokio_with_reuse<F>(
     addr: SocketAddr,
     reuse_port: bool,
@@ -567,26 +676,32 @@ where
 
     let task = tokio::spawn(async move {
         let mut buf = vec![0u8; buf_len];
+        let mut metric_batch = UdpMetricBatch::default();
         loop {
             if *shutdown_rx.borrow() {
                 break;
             }
             tokio::select! {
-                res = socket.recv_from(&mut buf) => {
-                    let Ok((n, _peer)) = res else {
-                        break;
-                    };
-                    if n > 0 {
-                        stats.udp_datagrams.fetch_add(1, Ordering::Relaxed);
-                        stats.udp_bytes.fetch_add(u64::try_from(n).unwrap_or(u64::MAX), Ordering::Relaxed);
-                        on_datagram(&buf[..n]);
-                    }
-                }
+                biased;
                 () = wait_for_shutdown(&mut shutdown_rx) => {
                     break;
                 }
+                res = socket.readable() => {
+                    if res.is_err()
+                        || !drain_udp_burst(
+                            &socket,
+                            &mut buf,
+                            &stats,
+                            &mut metric_batch,
+                            &mut on_datagram,
+                        )
+                    {
+                        break;
+                    }
+                }
             }
         }
+        metric_batch.flush(&stats);
         Ok(())
     });
 
@@ -597,13 +712,67 @@ where
     })
 }
 
+async fn drive_tokio_udp_per_worker_task<C>(
+    socket: tokio::net::UdpSocket,
+    buf_len: usize,
+    stats: Arc<IoUringMetrics>,
+    flush_interval: std::time::Duration,
+    mut shutdown_rx: watch::Receiver<bool>,
+    mut handler: C,
+) where
+    C: FnMut(UdpWorkerEvent<'_>) + Send + 'static,
+{
+    let mut buf = vec![0u8; buf_len];
+    let mut metric_batch = UdpMetricBatch::default();
+    let flush_enabled = !flush_interval.is_zero();
+    let mut tick = tokio::time::interval(if flush_enabled {
+        flush_interval
+    } else {
+        std::time::Duration::from_hours(1)
+    });
+    tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+
+    loop {
+        if *shutdown_rx.borrow() {
+            break;
+        }
+        tokio::select! {
+            biased;
+            () = wait_for_shutdown(&mut shutdown_rx) => {
+                break;
+            }
+            _ = tick.tick(), if flush_enabled => {
+                metric_batch.flush(&stats);
+                handler(UdpWorkerEvent::Flush);
+            }
+            res = socket.readable() => {
+                if res.is_err() {
+                    break;
+                }
+                let mut dispatch = |pkt: &[u8]| handler(UdpWorkerEvent::Datagram(pkt));
+                if !drain_udp_burst(
+                    &socket,
+                    &mut buf,
+                    &stats,
+                    &mut metric_batch,
+                    &mut dispatch,
+                ) {
+                    break;
+                }
+            }
+        }
+    }
+    metric_batch.flush(&stats);
+    handler(UdpWorkerEvent::Flush);
+}
+
 fn serve_udp_per_worker_tokio<F, C>(
     addr: SocketAddr,
     reuse_port: bool,
     cfg: &IoUringConfig,
-    stats: Arc<IoUringMetrics>,
+    stats: &Arc<IoUringMetrics>,
     flush_interval: std::time::Duration,
-    mut shutdown_rx: watch::Receiver<bool>,
+    shutdown_rx: &watch::Receiver<bool>,
     on_worker: F,
 ) -> io::Result<TransportHandle>
 where
@@ -611,45 +780,41 @@ where
     C: FnMut(UdpWorkerEvent<'_>) + Send + 'static,
 {
     validate_config_io(cfg)?;
-    let std_sock = bind_udp_socket(addr, reuse_port, true)?;
-    let local_addr = std_sock.local_addr()?;
-    let socket = tokio::net::UdpSocket::from_std(std_sock)?;
+    let first_sock = bind_udp_socket(addr, reuse_port, true)?;
+    let local_addr = first_sock.local_addr()?;
+    let worker_count = tokio_udp_worker_count(cfg, reuse_port);
+    let mut sockets = Vec::with_capacity(worker_count);
+    sockets.push(tokio::net::UdpSocket::from_std(first_sock)?);
+    for _ in 1..worker_count {
+        let extra = bind_udp_socket(local_addr, true, true)?;
+        sockets.push(tokio::net::UdpSocket::from_std(extra)?);
+    }
     let buf_len = cfg.fixed_buffer_bytes;
+    let factory = Arc::new(on_worker);
+
+    let mut workers = Vec::with_capacity(sockets.len());
+    for socket in sockets {
+        let w_stats = Arc::clone(stats);
+        let w_shutdown = shutdown_rx.clone();
+        let w_factory = Arc::clone(&factory);
+        workers.push(tokio::spawn(async move {
+            let handler = w_factory();
+            drive_tokio_udp_per_worker_task(
+                socket,
+                buf_len,
+                w_stats,
+                flush_interval,
+                w_shutdown,
+                handler,
+            )
+            .await;
+        }));
+    }
 
     let task = tokio::spawn(async move {
-        let mut handler = on_worker();
-        let mut buf = vec![0u8; buf_len];
-        let flush_enabled = !flush_interval.is_zero();
-        let mut tick = tokio::time::interval(if flush_enabled {
-            flush_interval
-        } else {
-            std::time::Duration::from_hours(1)
-        });
-        tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
-        loop {
-            if *shutdown_rx.borrow() {
-                break;
-            }
-            tokio::select! {
-                res = socket.recv_from(&mut buf) => {
-                    let Ok((n, _peer)) = res else {
-                        break;
-                    };
-                    if n > 0 {
-                        stats.udp_datagrams.fetch_add(1, Ordering::Relaxed);
-                        stats.udp_bytes.fetch_add(u64::try_from(n).unwrap_or(u64::MAX), Ordering::Relaxed);
-                        handler(UdpWorkerEvent::Datagram(&buf[..n]));
-                    }
-                }
-                _ = tick.tick(), if flush_enabled => {
-                    handler(UdpWorkerEvent::Flush);
-                }
-                () = wait_for_shutdown(&mut shutdown_rx) => {
-                    break;
-                }
-            }
+        for worker in workers {
+            let _ = worker.await;
         }
-        handler(UdpWorkerEvent::Flush);
         Ok(())
     });
 
@@ -939,6 +1104,40 @@ where
 }
 
 #[cfg(all(target_os = "linux", feature = "io-uring"))]
+struct UringFlushHook {
+    tick_rx: Option<watch::Receiver<u64>>,
+    periodic_flush: Option<std::rc::Rc<dyn Fn()>>,
+    final_flush: Option<std::rc::Rc<dyn Fn()>>,
+}
+
+#[cfg(all(target_os = "linux", feature = "io-uring"))]
+fn spawn_uring_tick_watch(
+    interval: std::time::Duration,
+    mut shutdown_rx: watch::Receiver<bool>,
+) -> Option<watch::Receiver<u64>> {
+    let (tick_tx, tick_rx) = watch::channel(0u64);
+    let handle = tokio::runtime::Handle::try_current().ok()?;
+    handle.spawn(async move {
+        let mut tick = tokio::time::interval(interval);
+        tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+        let mut seq = 0u64;
+        loop {
+            tokio::select! {
+                () = wait_for_shutdown(&mut shutdown_rx) => break,
+                () = tick_tx.closed() => break,
+                _ = tick.tick() => {
+                    seq = seq.wrapping_add(1);
+                    if tick_tx.send(seq).is_err() {
+                        break;
+                    }
+                }
+            }
+        }
+    });
+    Some(tick_rx)
+}
+
+#[cfg(all(target_os = "linux", feature = "io-uring"))]
 fn serve_udp_io_uring_single_fnmut<F>(
     addr: SocketAddr,
     reuse_port: bool,
@@ -955,6 +1154,7 @@ where
     stats.ring_workers.fetch_max(1, Ordering::Relaxed);
     let cfg_owned = cfg.clone();
     let cores = available_ring_cores(cfg.pin_ring_cores);
+    let metric_tick_rx = spawn_uring_tick_watch(URING_METRIC_FLUSH_INTERVAL, shutdown_rx.clone());
     let (gate_tx, gate_rx) = watch::channel(None::<bool>);
     let (ready_tx, ready_rx) = std::sync::mpsc::sync_channel::<io::Result<()>>(1);
     let start = WorkerStartSync { ready_tx, gate_rx };
@@ -973,8 +1173,21 @@ where
             rt.block_on(async move {
                 let cell = std::cell::RefCell::new(on_datagram);
                 let cb = std::rc::Rc::new(move |pkt: &[u8]| (cell.borrow_mut())(pkt));
-                drive_io_uring_udp_worker(std_sock, &cfg_owned, stats, shutdown_rx, cb, None, start)
-                    .await
+                let flush_hook = UringFlushHook {
+                    tick_rx: metric_tick_rx,
+                    periodic_flush: None,
+                    final_flush: None,
+                };
+                drive_io_uring_udp_worker(
+                    std_sock,
+                    &cfg_owned,
+                    stats,
+                    shutdown_rx,
+                    cb,
+                    flush_hook,
+                    start,
+                )
+                .await
             })
         })?;
 
@@ -1005,31 +1218,16 @@ where
     );
     let cores = available_ring_cores(cfg.pin_ring_cores);
     let factory = Arc::new(on_worker);
-    let flush_rx_proto = if !flush_interval.is_zero() {
-        let (flush_tx, flush_rx) = watch::channel(0u64);
-        if let Ok(handle) = tokio::runtime::Handle::try_current() {
-            let mut srx = shutdown_rx.clone();
-            handle.spawn(async move {
-                let mut tick = tokio::time::interval(flush_interval);
-                tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
-                let mut seq = 0u64;
-                loop {
-                    tokio::select! {
-                        () = wait_for_shutdown(&mut srx) => break,
-                        () = flush_tx.closed() => break,
-                        _ = tick.tick() => {
-                            seq = seq.wrapping_add(1);
-                            if flush_tx.send(seq).is_err() {
-                                break;
-                            }
-                        }
-                    }
-                }
-            });
-        }
-        Some(flush_rx)
+    let (tick_rx_proto, has_periodic_flush) = if flush_interval.is_zero() {
+        (
+            spawn_uring_tick_watch(URING_METRIC_FLUSH_INTERVAL, shutdown_rx.clone()),
+            false,
+        )
     } else {
-        None
+        (
+            spawn_uring_tick_watch(flush_interval, shutdown_rx.clone()),
+            true,
+        )
     };
 
     let (gate_tx, gate_rx) = watch::channel(None::<bool>);
@@ -1045,7 +1243,7 @@ where
         let w_shutdown = shutdown_rx.clone();
         let w_factory = Arc::clone(&factory);
         let w_cores = Arc::clone(&cores);
-        let w_flush_rx = flush_rx_proto.clone();
+        let w_tick_rx = tick_rx_proto.clone();
         let (ready_tx, ready_rx) = std::sync::mpsc::sync_channel::<io::Result<()>>(1);
         let start = WorkerStartSync {
             ready_tx,
@@ -1084,7 +1282,11 @@ where
                     let on_flush: std::rc::Rc<dyn Fn()> = std::rc::Rc::new(move || {
                         (flush_cell.borrow_mut())(UdpWorkerEvent::Flush);
                     });
-                    let flush_hook = Some((w_flush_rx, on_flush));
+                    let flush_hook = UringFlushHook {
+                        tick_rx: w_tick_rx,
+                        periodic_flush: has_periodic_flush.then(|| std::rc::Rc::clone(&on_flush)),
+                        final_flush: Some(on_flush),
+                    };
                     drive_io_uring_udp_worker(
                         std_sock, &cfg_owned, w_stats, w_shutdown, cb, flush_hook, start,
                     )
@@ -1128,6 +1330,7 @@ where
         Ordering::Relaxed,
     );
     let cores = available_ring_cores(cfg.pin_ring_cores);
+    let metric_tick_rx = spawn_uring_tick_watch(URING_METRIC_FLUSH_INTERVAL, shutdown_rx.clone());
     let (gate_tx, gate_rx) = watch::channel(None::<bool>);
     let mut sock0 = Some(first_sock);
     let mut threads = Vec::with_capacity(worker_count);
@@ -1141,6 +1344,7 @@ where
         let w_shutdown = shutdown_rx.clone();
         let w_handler = Arc::clone(on_datagram);
         let w_cores = Arc::clone(&cores);
+        let w_tick_rx = metric_tick_rx.clone();
         let (ready_tx, ready_rx) = std::sync::mpsc::sync_channel::<io::Result<()>>(1);
         let start = WorkerStartSync {
             ready_tx,
@@ -1171,8 +1375,13 @@ where
                 };
                 rt.block_on(async move {
                     let cb = std::rc::Rc::new(move |pkt: &[u8]| w_handler(pkt));
+                    let flush_hook = UringFlushHook {
+                        tick_rx: w_tick_rx,
+                        periodic_flush: None,
+                        final_flush: None,
+                    };
                     drive_io_uring_udp_worker(
-                        std_sock, &cfg_owned, w_stats, w_shutdown, cb, None, start,
+                        std_sock, &cfg_owned, w_stats, w_shutdown, cb, flush_hook, start,
                     )
                     .await
                 })
@@ -1443,7 +1652,7 @@ async fn drive_io_uring_udp_worker<F>(
     stats: Arc<IoUringMetrics>,
     shutdown_rx: watch::Receiver<bool>,
     on_datagram: std::rc::Rc<F>,
-    flush_hook: Option<(Option<watch::Receiver<u64>>, std::rc::Rc<dyn Fn()>)>,
+    flush_hook: UringFlushHook,
     start: WorkerStartSync,
 ) -> io::Result<()>
 where
@@ -1484,6 +1693,7 @@ where
     }
 
     let buf_bytes = cfg.fixed_buffer_bytes;
+    let metric_batch = std::rc::Rc::new(std::cell::RefCell::new(UdpMetricBatch::default()));
     let mut tasks: Vec<JoinHandle<()>> = Vec::with_capacity(inflight + 1);
     for fixed_buf in task_bufs {
         tasks.push(tokio_uring::spawn(drive_io_uring_udp_slot(
@@ -1493,38 +1703,40 @@ where
             Arc::clone(&stats),
             shutdown_rx.clone(),
             std::rc::Rc::clone(&on_datagram),
+            std::rc::Rc::clone(&metric_batch),
         )));
     }
-    let final_flush = if let Some((flush_rx_opt, on_flush)) = flush_hook {
-        if let Some(mut flush_rx) = flush_rx_opt {
-            let mut f_shutdown = shutdown_rx.clone();
-            let tick_flush = std::rc::Rc::clone(&on_flush);
-            tasks.push(tokio_uring::spawn(async move {
-                loop {
-                    if *f_shutdown.borrow() {
-                        break;
-                    }
-                    tokio::select! {
-                        biased;
-                        () = wait_for_shutdown(&mut f_shutdown) => break,
-                        res = flush_rx.changed() => {
-                            if res.is_err() {
-                                break;
-                            }
-                            tick_flush();
+    if let Some(mut tick_rx) = flush_hook.tick_rx {
+        let mut f_shutdown = shutdown_rx.clone();
+        let tick_stats = Arc::clone(&stats);
+        let tick_batch = std::rc::Rc::clone(&metric_batch);
+        let tick_flush = flush_hook.periodic_flush;
+        tasks.push(tokio_uring::spawn(async move {
+            loop {
+                if *f_shutdown.borrow() {
+                    break;
+                }
+                tokio::select! {
+                    biased;
+                    () = wait_for_shutdown(&mut f_shutdown) => break,
+                    res = tick_rx.changed() => {
+                        if res.is_err() {
+                            break;
+                        }
+                        tick_batch.borrow_mut().flush(&tick_stats);
+                        if let Some(on_flush) = &tick_flush {
+                            on_flush();
                         }
                     }
                 }
-            }));
-        }
-        Some(on_flush)
-    } else {
-        None
-    };
+            }
+        }));
+    }
     for task in tasks {
         let _ = task.await;
     }
-    if let Some(on_flush) = final_flush {
+    metric_batch.borrow_mut().flush(&stats);
+    if let Some(on_flush) = flush_hook.final_flush {
         on_flush();
     }
     Ok(())
@@ -1538,6 +1750,7 @@ async fn drive_io_uring_udp_slot<F>(
     stats: Arc<IoUringMetrics>,
     mut shutdown_rx: watch::Receiver<bool>,
     on_datagram: std::rc::Rc<F>,
+    metric_batch: std::rc::Rc<std::cell::RefCell<UdpMetricBatch>>,
 ) where
     F: Fn(&[u8]) + 'static,
 {
@@ -1557,12 +1770,11 @@ async fn drive_io_uring_udp_slot<F>(
                     match res {
                         Ok(n) => {
                             if n > 0 {
-                                stats.fixed_buf_reuses.fetch_add(1, Ordering::Relaxed);
-                                stats.udp_datagrams.fetch_add(1, Ordering::Relaxed);
-                                stats.udp_bytes.fetch_add(
-                                    u64::try_from(n).unwrap_or(u64::MAX),
-                                    Ordering::Relaxed,
-                                );
+                                {
+                                    let mut batch = metric_batch.borrow_mut();
+                                    batch.record_fixed(n);
+                                    batch.maybe_flush(&stats);
+                                }
                                 on_datagram(&fbuf[..n]);
                             }
                         }
@@ -1579,6 +1791,7 @@ async fn drive_io_uring_udp_slot<F>(
                 }
             }
         }
+        metric_batch.borrow_mut().flush(&stats);
         if !fallback_to_owned {
             return;
         }
@@ -1599,11 +1812,11 @@ async fn drive_io_uring_udp_slot<F>(
                 match res {
                     Ok((n, _peer)) => {
                         if n > 0 {
-                            stats.udp_datagrams.fetch_add(1, Ordering::Relaxed);
-                            stats.udp_bytes.fetch_add(
-                                u64::try_from(n).unwrap_or(u64::MAX),
-                                Ordering::Relaxed,
-                            );
+                            {
+                                let mut batch = metric_batch.borrow_mut();
+                                batch.record(n);
+                                batch.maybe_flush(&stats);
+                            }
                             on_datagram(&owned_buf[..n]);
                         }
                     }
@@ -1613,6 +1826,7 @@ async fn drive_io_uring_udp_slot<F>(
             }
         }
     }
+    metric_batch.borrow_mut().flush(&stats);
 }
 
 #[cfg(all(target_os = "linux", feature = "io-uring"))]
@@ -1940,8 +2154,10 @@ fn bind_udp_socket(
     }
     #[cfg(not(unix))]
     let _ = reuse_port;
-    if sock.set_recv_buffer_size(16 * 1024 * 1024).is_err() {
-        let _ = sock.set_recv_buffer_size(4 * 1024 * 1024);
+    for buf_bytes in UDP_RECV_BUF_LADDER {
+        if sock.set_recv_buffer_size(buf_bytes).is_ok() {
+            break;
+        }
     }
     sock.set_nonblocking(nonblocking)?;
     sock.bind(&addr.into())?;
@@ -2130,7 +2346,7 @@ mod tests {
                 ..Default::default()
             },
             IoUringConfig {
-                fixed_buffer_count: 2_048,
+                fixed_buffer_count: 2_049,
                 ..Default::default()
             },
             IoUringConfig {
@@ -2242,7 +2458,8 @@ mod tests {
             },
             IoUringConfig {
                 ring_workers: 64,
-                udp_inflight: 256,
+                fixed_buffer_count: 2_048,
+                udp_inflight: 512,
                 pin_ring_cores: false,
                 ..Default::default()
             },
@@ -2264,7 +2481,7 @@ mod tests {
                 ..Default::default()
             },
             IoUringConfig {
-                udp_inflight: 257,
+                udp_inflight: 513,
                 ..Default::default()
             },
         ] {
@@ -3061,5 +3278,269 @@ mod tests {
         assert_eq!(received.load(Ordering::Relaxed), 8);
         assert!(flushes.load(Ordering::Relaxed) >= 1);
         assert_eq!(metrics.udp_datagrams.load(Ordering::Relaxed), 8);
+    }
+
+    #[test]
+    fn udp_metric_batch_coalesces_threshold_and_flushes_fixed_and_owned() {
+        let stats = IoUringMetrics::default();
+        let mut batch = UdpMetricBatch::default();
+        assert!(format!("{batch:?}").contains("UdpMetricBatch"));
+
+        // Empty flush performs zero updates.
+        batch.flush(&stats);
+        assert_eq!(stats.udp_datagrams.load(Ordering::Relaxed), 0);
+        assert_eq!(stats.udp_bytes.load(Ordering::Relaxed), 0);
+        assert_eq!(stats.fixed_buf_reuses.load(Ordering::Relaxed), 0);
+
+        // Below threshold (63 packets): stays local without bouncing shared atomics.
+        for _ in 0..(UdpMetricBatch::FLUSH_THRESHOLD - 1) {
+            batch.record(10);
+            batch.maybe_flush(&stats);
+        }
+        assert_eq!(stats.udp_datagrams.load(Ordering::Relaxed), 0);
+        assert_eq!(stats.udp_bytes.load(Ordering::Relaxed), 0);
+
+        // Reaching FLUSH_THRESHOLD (64) flushes all 64 packets in one atomic batch.
+        batch.record(10);
+        batch.maybe_flush(&stats);
+        assert_eq!(stats.udp_datagrams.load(Ordering::Relaxed), 64);
+        assert_eq!(stats.udp_bytes.load(Ordering::Relaxed), 640);
+        assert_eq!(stats.fixed_buf_reuses.load(Ordering::Relaxed), 0);
+
+        // Fixed-buffer records coalesce reuses + dgrams + bytes until explicit flush.
+        for _ in 0..5 {
+            batch.record_fixed(20);
+            batch.maybe_flush(&stats);
+        }
+        assert_eq!(stats.udp_datagrams.load(Ordering::Relaxed), 64);
+        assert_eq!(stats.fixed_buf_reuses.load(Ordering::Relaxed), 0);
+
+        batch.flush(&stats);
+        assert_eq!(stats.udp_datagrams.load(Ordering::Relaxed), 69);
+        assert_eq!(stats.udp_bytes.load(Ordering::Relaxed), 740);
+        assert_eq!(stats.fixed_buf_reuses.load(Ordering::Relaxed), 5);
+
+        // Repeated flush on empty batch is a no-op.
+        batch.flush(&stats);
+        assert_eq!(stats.udp_datagrams.load(Ordering::Relaxed), 69);
+        assert_eq!(stats.udp_bytes.load(Ordering::Relaxed), 740);
+        assert_eq!(stats.fixed_buf_reuses.load(Ordering::Relaxed), 5);
+    }
+
+    #[tokio::test]
+    async fn tokio_udp_burst_drain_and_multi_worker_reuseport_scale_and_flush() {
+        let multi_cfg = IoUringConfig {
+            enabled: false,
+            ring_workers: 4,
+            fixed_buffer_bytes: 2_048,
+            ..Default::default()
+        };
+        let multi_metrics = Arc::new(IoUringMetrics::default());
+        let (shutdown_tx, shutdown_rx) = watch::channel(false);
+        let received = Arc::new(AtomicU64::new(0));
+        let flushes = Arc::new(AtomicU64::new(0));
+        let workers_created = Arc::new(AtomicU64::new(0));
+        let recv_factory = Arc::clone(&received);
+        let flush_factory = Arc::clone(&flushes);
+        let worker_factory = Arc::clone(&workers_created);
+
+        let handle = spawn_udp_per_worker_ingress(
+            "127.0.0.1:0".parse().unwrap(),
+            true,
+            &multi_cfg,
+            Arc::clone(&multi_metrics),
+            Duration::from_millis(15),
+            shutdown_rx,
+            move || {
+                worker_factory.fetch_add(1, Ordering::Relaxed);
+                let mut local = 0u64;
+                let recv_count = Arc::clone(&recv_factory);
+                let flush_count = Arc::clone(&flush_factory);
+                move |ev: UdpWorkerEvent<'_>| match ev {
+                    UdpWorkerEvent::Datagram(pkt) => {
+                        if !pkt.is_empty() {
+                            local += 1;
+                        }
+                    }
+                    UdpWorkerEvent::Flush => {
+                        if local > 0 {
+                            recv_count.fetch_add(local, Ordering::Relaxed);
+                            local = 0;
+                        }
+                        flush_count.fetch_add(1, Ordering::Relaxed);
+                    }
+                }
+            },
+        )
+        .unwrap();
+
+        let burst_count: u64 = 150;
+        let payload = b"burst-pkt-012345";
+        let client = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        for _ in 0..burst_count {
+            client.send_to(payload, handle.local_addr()).await.unwrap();
+        }
+        let extra_clients: u64 = 8;
+        for _ in 0..extra_clients {
+            let peer = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+            peer.send_to(payload, handle.local_addr()).await.unwrap();
+        }
+        let total = burst_count + extra_clients;
+        for _ in 0..200 {
+            if multi_metrics.udp_datagrams.load(Ordering::Relaxed) >= total
+                && received.load(Ordering::Relaxed) >= total
+            {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        let _ = shutdown_tx.send(true);
+        handle.join().await.unwrap();
+
+        assert_eq!(multi_metrics.udp_datagrams.load(Ordering::Relaxed), total);
+        assert_eq!(
+            multi_metrics.udp_bytes.load(Ordering::Relaxed),
+            total * payload.len() as u64
+        );
+        assert_eq!(received.load(Ordering::Relaxed), total);
+        if cfg!(unix) {
+            assert_eq!(workers_created.load(Ordering::Relaxed), 4);
+            assert!(flushes.load(Ordering::Relaxed) >= 4);
+        }
+    }
+
+    #[tokio::test]
+    async fn tokio_udp_single_worker_zero_flush_and_pre_shutdown() {
+        let single_cfg = IoUringConfig {
+            enabled: false,
+            ring_workers: 0,
+            fixed_buffer_bytes: 1_024,
+            ..Default::default()
+        };
+        let client = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+
+        // 1. Single-worker (!reuse_port) + Duration::ZERO flush_interval + immediate live metrics.
+        let single_metrics = Arc::new(IoUringMetrics::default());
+        let (single_tx, single_rx) = watch::channel(false);
+        let single_seen = Arc::new(AtomicU64::new(0));
+        let single_flushes = Arc::new(AtomicU64::new(0));
+        let seen_factory = Arc::clone(&single_seen);
+        let flush_factory = Arc::clone(&single_flushes);
+        let single_handle = spawn_udp_per_worker_ingress(
+            "127.0.0.1:0".parse().unwrap(),
+            false,
+            &single_cfg,
+            Arc::clone(&single_metrics),
+            Duration::ZERO,
+            single_rx,
+            move || {
+                let seen = Arc::clone(&seen_factory);
+                let flushed = Arc::clone(&flush_factory);
+                move |ev: UdpWorkerEvent<'_>| match ev {
+                    UdpWorkerEvent::Datagram(_) => {
+                        seen.fetch_add(1, Ordering::Relaxed);
+                    }
+                    UdpWorkerEvent::Flush => {
+                        flushed.fetch_add(1, Ordering::Relaxed);
+                    }
+                }
+            },
+        )
+        .unwrap();
+
+        let _ = client.send_to(b"", single_handle.local_addr()).await;
+        client
+            .send_to(b"low-1", single_handle.local_addr())
+            .await
+            .unwrap();
+        client
+            .send_to(b"low-2", single_handle.local_addr())
+            .await
+            .unwrap();
+        for _ in 0..100 {
+            if single_metrics.udp_datagrams.load(Ordering::Relaxed) >= 2 {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        assert_eq!(single_metrics.udp_datagrams.load(Ordering::Relaxed), 2);
+        assert_eq!(single_metrics.udp_bytes.load(Ordering::Relaxed), 10);
+        assert_eq!(single_seen.load(Ordering::Relaxed), 2);
+        let _ = single_tx.send(true);
+        single_handle.join().await.unwrap();
+        assert_eq!(single_flushes.load(Ordering::Relaxed), 1);
+
+        // 2. Pre-signaled shutdown exits immediately and invokes final Flush on each worker.
+        let (_pre_tx, pre_rx) = watch::channel(true);
+        let pre_flushes = Arc::new(AtomicU64::new(0));
+        let pre_factory = Arc::clone(&pre_flushes);
+        let pre_handle = spawn_udp_per_worker_ingress(
+            "127.0.0.1:0".parse().unwrap(),
+            true,
+            &IoUringConfig {
+                enabled: false,
+                ring_workers: 2,
+                ..Default::default()
+            },
+            Arc::new(IoUringMetrics::default()),
+            Duration::from_millis(20),
+            pre_rx,
+            move || {
+                let flushed = Arc::clone(&pre_factory);
+                move |ev: UdpWorkerEvent<'_>| {
+                    if matches!(ev, UdpWorkerEvent::Flush) {
+                        flushed.fetch_add(1, Ordering::Relaxed);
+                    }
+                }
+            },
+        )
+        .unwrap();
+        pre_handle.join().await.unwrap();
+        assert_eq!(
+            pre_flushes.load(Ordering::Relaxed),
+            if cfg!(unix) { 2 } else { 1 }
+        );
+    }
+
+    #[tokio::test]
+    async fn tokio_udp_serve_burst_flushes_threshold_and_remainder() {
+        let cfg = IoUringConfig {
+            enabled: false,
+            ring_workers: 0,
+            fixed_buffer_bytes: 1_024,
+            ..Default::default()
+        };
+        let client = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let tokio_metrics = Arc::new(IoUringMetrics::default());
+        let (tokio_tx, tokio_rx) = watch::channel(false);
+        let tokio_seen = Arc::new(AtomicU64::new(0));
+        let seen_cb = Arc::clone(&tokio_seen);
+        let tokio_handle = serve_udp_tokio(
+            "127.0.0.1:0".parse().unwrap(),
+            &cfg,
+            Arc::clone(&tokio_metrics),
+            tokio_rx,
+            move |_| {
+                seen_cb.fetch_add(1, Ordering::Relaxed);
+            },
+        )
+        .unwrap();
+        for _ in 0..130u64 {
+            client
+                .send_to(b"01234567", tokio_handle.local_addr())
+                .await
+                .unwrap();
+        }
+        for _ in 0..200 {
+            if tokio_metrics.udp_datagrams.load(Ordering::Relaxed) >= 130 {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        let _ = tokio_tx.send(true);
+        tokio_handle.join().await.unwrap();
+        assert_eq!(tokio_seen.load(Ordering::Relaxed), 130);
+        assert_eq!(tokio_metrics.udp_datagrams.load(Ordering::Relaxed), 130);
+        assert_eq!(tokio_metrics.udp_bytes.load(Ordering::Relaxed), 130 * 8);
     }
 }

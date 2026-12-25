@@ -1,20 +1,92 @@
-import { For, Show, createSignal } from 'solid-js';
+import { For, Show, createMemo, createSignal } from 'solid-js';
 import {
   apiFetch,
   fmtDateTimeNs,
   fmtNumber,
+  fmtTimestampNs,
   severityLabel,
   type SearchHit,
   type SearchReport,
+  type SearchTimechartBucket,
 } from '../api';
 import { CopyButton, JsonCodeView, StructuredTailSummary } from '../components/CodeView';
 
 export interface SearchViewProps {
+  mode?: () => 'leader' | 'standalone';
   onNotify: (msg: string, isError?: boolean) => void;
+}
+
+interface QueryPreset {
+  id: string;
+  label: string;
+  signal: 'logs' | 'traces' | 'metrics' | 'all';
+  query: string;
+}
+
+const PIPE_PRESETS: readonly QueryPreset[] = [
+  {
+    id: 'stats_p95',
+    label: 'Stats + p95 by Service',
+    signal: 'traces',
+    query:
+      'signal=traces | stats count(), avg(duration_ms), p95(duration_ms) by service | sort -count | limit 20',
+  },
+  {
+    id: 'timechart_1m',
+    label: 'Timechart 1m',
+    signal: 'logs',
+    query: '| timechart span=1m count() by service',
+  },
+  {
+    id: 'error_spike',
+    label: 'Error Spike',
+    signal: 'logs',
+    query:
+      'severity>=ERROR | timechart span=1m count() by service | stats count() by service | sort -count | limit 20',
+  },
+  {
+    id: 'metrics_avg',
+    label: 'Metrics Avg',
+    signal: 'metrics',
+    query:
+      'signal=metrics | stats count(), avg(metric_value), max(metric_value) by metric | sort -avg_metric_value | limit 20',
+  },
+];
+
+const SERIES_COLORS = [
+  'var(--series-0)',
+  'var(--series-1)',
+  'var(--series-2)',
+  'var(--series-3)',
+  'var(--series-4)',
+  'var(--series-5)',
+  'var(--series-6)',
+  'var(--series-7)',
+] as const;
+
+function fmtStatValue(v: number): string {
+  if (!Number.isFinite(v)) return '—';
+  if (Math.abs(v - Math.round(v)) < 1e-6) {
+    return Math.round(v).toLocaleString();
+  }
+  if (Math.abs(v) >= 1000) {
+    return v.toLocaleString(undefined, { maximumFractionDigits: 1 });
+  }
+  return v.toLocaleString(undefined, { minimumFractionDigits: 0, maximumFractionDigits: 2 });
+}
+
+function fmtAxisTimeNs(ns: number): string {
+  if (!Number.isFinite(ns) || ns <= 0) return '';
+  const d = new Date(Math.floor(ns / 1_000_000));
+  if (Number.isNaN(d.getTime())) return '';
+  const pad2 = (v: number) => String(v).padStart(2, '0');
+  return `${pad2(d.getUTCHours())}:${pad2(d.getUTCMinutes())}:${pad2(d.getUTCSeconds())}`;
 }
 
 export default function SearchView(props: SearchViewProps) {
   const [source, setSource] = createSignal('file:///tmp/hallow-cold');
+  const [pipeQuery, setPipeQuery] = createSignal('');
+  const [distributed, setDistributed] = createSignal(false);
   const [endpoint, setEndpoint] = createSignal('');
   const [region, setRegion] = createSignal('');
   const [allowHttp, setAllowHttp] = createSignal(false);
@@ -27,19 +99,26 @@ export default function SearchView(props: SearchViewProps) {
   const [limit, setLimit] = createSignal(100);
   const [offset, setOffset] = createSignal(0);
 
+  const [chartMode, setChartMode] = createSignal<'stacked' | 'grouped'>('stacked');
+  const [hoveredBucket, setHoveredBucket] = createSignal<SearchTimechartBucket | null>(null);
+
   const [busy, setBusy] = createSignal(false);
+  const [sourceInvalid, setSourceInvalid] = createSignal(false);
   const [error, setError] = createSignal<string | null>(null);
   const [report, setReport] = createSignal<SearchReport | null>(null);
   const [selectedHit, setSelectedHit] = createSignal<SearchHit | null>(null);
 
   async function runSearch(nextOffset: number) {
     if (!source().trim()) {
+      setSourceInvalid(true);
       setError('Archive URI is required (file://, s3://, gs://, or az://).');
       return;
     }
+    setSourceInvalid(false);
     setBusy(true);
     setError(null);
     setOffset(nextOffset);
+    setHoveredBucket(null);
     try {
       const res = await apiFetch<SearchReport>('/api/v1/search', {
         method: 'POST',
@@ -54,15 +133,28 @@ export default function SearchView(props: SearchViewProps) {
           min_severity: minSev(),
           body_regex: bodyRegex(),
           group_by: groupBy(),
+          query: pipeQuery().trim(),
+          distributed: distributed(),
           limit: limit(),
           offset: nextOffset,
           top_k: 20,
         }),
       });
-      setReport(res);
-      setSelectedHit(res.hits[0] ?? null);
+      setReport({
+        ...res,
+        hits: res.hits ?? [],
+        buckets: res.buckets ?? [],
+        stats_rows: res.stats_rows ?? [],
+        timeline: res.timeline ?? [],
+        distributed: Boolean(res.distributed),
+        workers_queried: res.workers_queried ?? 0,
+      });
+      setSelectedHit(res.hits?.[0] ?? null);
+      const distNote = res.distributed
+        ? ` across ${res.workers_queried} worker${res.workers_queried === 1 ? '' : 's'}`
+        : '';
       props.onNotify(
-        `Matched ${fmtNumber(res.rows_matched)} rows across ${fmtNumber(res.files_scanned)} files in ${res.elapsed_ms} ms`,
+        `Matched ${fmtNumber(res.rows_matched)} rows (${fmtNumber(res.files_scanned)} files${distNote}) in ${res.elapsed_ms} ms`,
       );
     } catch (err) {
       const msg = err instanceof Error ? err.message : String(err);
@@ -78,9 +170,196 @@ export default function SearchView(props: SearchViewProps) {
     void runSearch(0);
   }
 
-  const maxBucketCount = () => {
+  function applyPreset(preset: QueryPreset) {
+    setSignal(preset.signal);
+    setPipeQuery(preset.query);
+    setError(null);
+    void runSearch(0);
+  }
+
+  const maxBucketCount = createMemo(() => {
     const b = report()?.buckets ?? [];
     return b.reduce((m, item) => Math.max(m, item.count), 1);
+  });
+
+  // Dynamic columns for Stats Aggregation Table
+  const statsColumns = createMemo(() => {
+    const rows = report()?.stats_rows ?? [];
+    const groupCols: string[] = [];
+    const valueCols: string[] = [];
+    const seenGroup = new Set<string>();
+    const seenVal = new Set<string>();
+    for (const row of rows) {
+      for (const k of Object.keys(row.group_keys ?? {})) {
+        if (!seenGroup.has(k)) {
+          seenGroup.add(k);
+          groupCols.push(k);
+        }
+      }
+      for (const k of Object.keys(row.values ?? {})) {
+        if (!seenVal.has(k)) {
+          seenVal.add(k);
+          valueCols.push(k);
+        }
+      }
+    }
+    const showStandaloneCount = !seenVal.has('count');
+    return { groupCols, valueCols, showStandaloneCount };
+  });
+
+  // Interactive SVG Timechart geometry
+  const timechartModel = createMemo(() => {
+    const raw = report()?.timeline ?? [];
+    if (raw.length === 0) return null;
+
+    const tsSet = new Set<number>();
+    const seriesSet = new Set<string>();
+    const cellMap = new Map<string, SearchTimechartBucket>();
+
+    for (const item of raw) {
+      tsSet.add(item.bucket_start_ns);
+      seriesSet.add(item.series || 'all');
+      const key = `${item.bucket_start_ns}\0${item.series || 'all'}`;
+      cellMap.set(key, item);
+    }
+
+    const timestamps = Array.from(tsSet).sort((a, b) => a - b);
+    const series = Array.from(seriesSet).sort();
+    const seriesColor = (name: string) => {
+      const idx = series.indexOf(name);
+      return SERIES_COLORS[(idx >= 0 ? idx : 0) % SERIES_COLORS.length];
+    };
+
+    const mode = chartMode();
+    let maxVal = 0;
+    for (const ts of timestamps) {
+      if (mode === 'stacked') {
+        let stackTotal = 0;
+        for (const s of series) {
+          const b = cellMap.get(`${ts}\0${s}`);
+          if (b) stackTotal += Math.max(0, b.value);
+        }
+        if (stackTotal > maxVal) maxVal = stackTotal;
+      } else {
+        for (const s of series) {
+          const b = cellMap.get(`${ts}\0${s}`);
+          if (b && Math.max(0, b.value) > maxVal) maxVal = Math.max(0, b.value);
+        }
+      }
+    }
+
+    const niceMax = maxVal <= 0 ? 1 : maxVal <= 5 ? Math.ceil(maxVal) : Math.ceil(maxVal * 1.1);
+    const x0 = 48;
+    const x1 = 908;
+    const y0 = 12;
+    const y1 = 166;
+    const plotW = x1 - x0;
+    const plotH = y1 - y0;
+    const slotW = plotW / Math.max(1, timestamps.length);
+    const groupPad = Math.min(10, slotW * 0.16);
+    const availW = Math.max(4, slotW - groupPad * 2);
+
+    interface BarRect {
+      x: number;
+      y: number;
+      w: number;
+      h: number;
+      fill: string;
+      bucket: SearchTimechartBucket;
+    }
+
+    const bars: BarRect[] = [];
+    timestamps.forEach((ts, ti) => {
+      const slotX = x0 + ti * slotW + groupPad;
+      if (mode === 'stacked') {
+        const barW = Math.min(48, availW);
+        const bx = slotX + (availW - barW) / 2;
+        let cumH = 0;
+        for (const s of series) {
+          const b = cellMap.get(`${ts}\0${s}`);
+          if (!b) continue;
+          const v = Math.max(0, b.value);
+          const bh = v > 0 ? Math.max(2, (v / niceMax) * plotH) : 0;
+          if (bh <= 0) continue;
+          const by = Math.max(y0, y1 - cumH - bh);
+          bars.push({
+            x: bx,
+            y: by,
+            w: barW,
+            h: Math.min(bh, y1 - by),
+            fill: seriesColor(s),
+            bucket: b,
+          });
+          cumH += bh;
+        }
+      } else {
+        const subGap = series.length > 1 ? 2 : 0;
+        const subW = Math.min(
+          36,
+          Math.max(3, (availW - subGap * (series.length - 1)) / Math.max(1, series.length)),
+        );
+        const totalGroupW = subW * series.length + subGap * (series.length - 1);
+        const startX = slotX + (availW - totalGroupW) / 2;
+        series.forEach((s, si) => {
+          const b = cellMap.get(`${ts}\0${s}`);
+          if (!b) return;
+          const v = Math.max(0, b.value);
+          const bh = v > 0 ? Math.max(2, (v / niceMax) * plotH) : 0;
+          if (bh <= 0) return;
+          bars.push({
+            x: startX + si * (subW + subGap),
+            y: y1 - bh,
+            w: subW,
+            h: bh,
+            fill: seriesColor(s),
+            bucket: b,
+          });
+        });
+      }
+    });
+
+    // Select up to 5 evenly-spaced X-axis labels
+    const tickIndices: number[] = [];
+    if (timestamps.length <= 5) {
+      for (let i = 0; i < timestamps.length; i += 1) tickIndices.push(i);
+    } else {
+      const steps = 4;
+      for (let k = 0; k <= steps; k += 1) {
+        tickIndices.push(Math.round((k / steps) * (timestamps.length - 1)));
+      }
+    }
+    const xTicks = tickIndices.map((idx) => ({
+      x: x0 + idx * slotW + slotW / 2,
+      label: fmtAxisTimeNs(timestamps[idx]),
+    }));
+
+    return {
+      x0,
+      x1,
+      y0,
+      y1,
+      yMid: (y0 + y1) / 2,
+      niceMax,
+      midVal: niceMax / 2,
+      timestamps,
+      series,
+      seriesColor,
+      bars,
+      xTicks,
+    };
+  });
+
+  const queryErrorHint = () => {
+    const err = error();
+    if (!err) return false;
+    return (
+      err.toLowerCase().includes('pipe') ||
+      err.toLowerCase().includes('stats') ||
+      err.toLowerCase().includes('timechart') ||
+      err.toLowerCase().includes('sort') ||
+      err.toLowerCase().includes('predicate') ||
+      err.toLowerCase().includes('limit')
+    );
   };
 
   return (
@@ -92,286 +371,659 @@ export default function SearchView(props: SearchViewProps) {
               Cold Lake Search-in-Place
             </h2>
             <p class="muted" style="margin-block-start: 2px">
-              Query Zstd Parquet &amp; NDJSON archives directly on S3, GCS, Azure, or local disk with Hive partition pruning and streaming aggregations.
+              Query Zstd Parquet &amp; NDJSON archives with Pipe Query Language, streaming aggregations, interactive timecharts, and distributed fleet fan-out.
             </p>
           </div>
           <Show when={report()}>
             {(r) => (
               <div class="cluster" role="status" aria-live="polite">
+                <Show
+                  when={r().distributed}
+                  fallback={<span class="tag">Local</span>}
+                >
+                  <span class="tag tag-info">
+                    Distributed · {r().workers_queried}{' '}
+                    {r().workers_queried === 1 ? 'worker' : 'workers'}
+                  </span>
+                </Show>
                 <span class="tag tag-info">{fmtNumber(r().rows_matched)} matched</span>
-                <span class="tag tag-muted">{fmtNumber(r().files_scanned)} files</span>
+                <span class="tag">{fmtNumber(r().files_scanned)} files</span>
                 <Show when={r().files_pruned > 0}>
                   <span class="tag tag-ok">{fmtNumber(r().files_pruned)} pruned</span>
                 </Show>
-                <span class="tag tag-muted">{r().elapsed_ms} ms</span>
+                <span class="tag">{r().elapsed_ms} ms</span>
               </div>
             )}
           </Show>
         </div>
 
-        <search>
-          <form
-            action="/api/v1/search"
-            method="post"
-            aria-labelledby="lake-search-heading"
-            class="stack"
-            style="gap: 12px"
-            onSubmit={handleSubmit}
-          >
-            <div class="two-col">
+        <div class="panel-body">
+          <search>
+            <form
+              action="/api/v1/search"
+              method="post"
+              aria-labelledby="lake-search-heading"
+              class="stack"
+              style="gap: 12px"
+              onSubmit={handleSubmit}
+              novalidate
+            >
+              {/* Prominent Monospace Pipe Query Bar + Preset Chips */}
               <div class="field">
-                <label for="ls-source">
-                  Cold Lake URI <span aria-hidden="true">*</span>
-                </label>
-                <input
-                  id="ls-source"
-                  name="source"
-                  type="search"
-                  class="input mono"
-                  required
-                  autocorrect="off"
-                  autocapitalize="none"
-                  spellcheck={false}
-                  enterkeyhint="search"
-                  placeholder="s3://bucket/hallow or file:///tmp/hallow-cold"
-                  value={source()}
-                  onInput={(e) => setSource(e.currentTarget.value)}
-                />
-              </div>
-              <div class="field">
-                <label for="ls-regex">Body / Span Regex (linear-time)</label>
-                <input
-                  id="ls-regex"
-                  name="body_regex"
-                  type="search"
-                  class="input mono"
-                  autocorrect="off"
-                  autocapitalize="none"
-                  spellcheck={false}
-                  enterkeyhint="search"
-                  placeholder="timeout|status=50[0-9]"
-                  value={bodyRegex()}
-                  onInput={(e) => setBodyRegex(e.currentTarget.value)}
-                />
-              </div>
-            </div>
-
-            <div class="grid-4" style="display: grid; grid-template-columns: repeat(auto-fit, minmax(160px, 1fr)); gap: 10px">
-              <div class="field">
-                <label for="ls-signal">Signal</label>
-                <select
-                  id="ls-signal"
-                  name="signal"
-                  class="select"
-                  value={signal()}
-                  onChange={(e) =>
-                    setSignal(e.currentTarget.value as 'logs' | 'traces' | 'metrics' | 'all')
-                  }
-                >
-                  <option value="logs">Logs</option>
-                  <option value="traces">Traces</option>
-                  <option value="metrics">Metrics</option>
-                  <option value="all">All Signals</option>
-                </select>
-              </div>
-              <div class="field">
-                <label for="ls-service">Service Filter</label>
-                <input
-                  id="ls-service"
-                  name="service"
-                  type="text"
-                  class="input mono"
-                  autocorrect="off"
-                  autocapitalize="none"
-                  spellcheck={false}
-                  placeholder="checkout*"
-                  value={service()}
-                  onInput={(e) => setService(e.currentTarget.value)}
-                />
-              </div>
-              <div class="field">
-                <label for="ls-trace">Trace ID Prefix</label>
-                <input
-                  id="ls-trace"
-                  name="trace_id_hex"
-                  type="text"
-                  class="input mono"
-                  autocorrect="off"
-                  autocapitalize="none"
-                  spellcheck={false}
-                  placeholder="4bf92f35..."
-                  value={traceId()}
-                  onInput={(e) => setTraceId(e.currentTarget.value)}
-                />
-              </div>
-              <div class="field">
-                <label for="ls-sev">Min Severity (0–24)</label>
-                <select
-                  id="ls-sev"
-                  name="min_severity"
-                  class="select"
-                  value={String(minSev())}
-                  onChange={(e) => setMinSev(Number(e.currentTarget.value) || 0)}
-                >
-                  <option value="0">All (0+)</option>
-                  <option value="9">INFO (9+)</option>
-                  <option value="13">WARN (13+)</option>
-                  <option value="17">ERROR (17+)</option>
-                  <option value="21">FATAL (21+)</option>
-                </select>
-              </div>
-              <div class="field">
-                <label for="ls-group">Group By Aggregation</label>
-                <select
-                  id="ls-group"
-                  name="group_by"
-                  class="select"
-                  value={groupBy()}
-                  onChange={(e) => setGroupBy(e.currentTarget.value)}
-                >
-                  <option value="">None (Hits Only)</option>
-                  <option value="service">Service</option>
-                  <option value="severity">Severity</option>
-                  <option value="hour">UTC Hour</option>
-                  <option value="metric">Metric Name</option>
-                  <option value="span_name">Span Name</option>
-                  <option value="status">Trace Status</option>
-                </select>
-              </div>
-              <div class="field">
-                <label for="ls-limit">Page Limit</label>
-                <select
-                  id="ls-limit"
-                  name="limit"
-                  class="select"
-                  value={String(limit())}
-                  onChange={(e) => setLimit(Number(e.currentTarget.value) || 100)}
-                >
-                  <option value="50">50 rows</option>
-                  <option value="100">100 rows</option>
-                  <option value="250">250 rows</option>
-                  <option value="500">500 rows</option>
-                </select>
-              </div>
-            </div>
-
-            <details>
-              <summary class="muted" style="cursor: pointer; font-size: 12px">
-                Custom S3 / MinIO / RustFS Endpoint Options
-              </summary>
-              <div class="two-col" style="margin-block-start: 10px">
-                <div class="field">
-                  <label for="ls-endpoint">Endpoint URL</label>
+                <div class="between">
+                  <label for="ls-pipe-query">Pipe Query Language</label>
+                  <span class="muted">
+                    Supports <code>service=…</code>, <code>severity&gt;=…</code>, <code>| stats</code>, <code>| timechart</code>, <code>| sort</code>, <code>| limit</code>
+                  </span>
+                </div>
+                <div class="pipe-bar" data-invalid={queryErrorHint() ? 'true' : undefined}>
+                  <span class="pipe-prompt" aria-hidden="true">
+                    |&gt;
+                  </span>
                   <input
-                    id="ls-endpoint"
-                    name="endpoint"
-                    type="url"
+                    id="ls-pipe-query"
+                    name="query"
+                    type="search"
+                    class="pipe-input"
+                    autocorrect="off"
+                    autocapitalize="none"
+                    spellcheck={false}
+                    enterkeyhint="search"
+                    aria-invalid={queryErrorHint() ? 'true' : undefined}
+                    aria-describedby={error() ? 'ls-error-msg' : undefined}
+                    placeholder="service=checkout* | stats count(), avg(duration_ms), p95(duration_ms) by service | timechart span=1m count() by service | sort -count | limit 20"
+                    value={pipeQuery()}
+                    onInput={(e) => setPipeQuery(e.currentTarget.value)}
+                  />
+                </div>
+                <div class="preset-chips" aria-label="Starter pipe query presets">
+                  <span class="muted" style="font-size: 11px">
+                    Presets:
+                  </span>
+                  <For each={PIPE_PRESETS}>
+                    {(preset) => (
+                      <button
+                        type="button"
+                        class="preset-chip"
+                        disabled={busy()}
+                        onClick={() => applyPreset(preset)}
+                      >
+                        {preset.label}
+                      </button>
+                    )}
+                  </For>
+                  <Show when={pipeQuery().trim()}>
+                    <button
+                      type="button"
+                      class="btn btn-ghost btn-xs"
+                      onClick={() => setPipeQuery('')}
+                    >
+                      Clear Query
+                    </button>
+                  </Show>
+                </div>
+              </div>
+
+              <div class="two-col">
+                <div class="field">
+                  <label for="ls-source">
+                    Cold Lake URI <span aria-hidden="true">*</span>
+                  </label>
+                  <input
+                    id="ls-source"
+                    name="source"
+                    type="search"
+                    class="input mono"
+                    required
+                    aria-invalid={sourceInvalid() ? 'true' : undefined}
+                    aria-describedby={error() ? 'ls-error-msg' : undefined}
+                    autocorrect="off"
+                    autocapitalize="none"
+                    spellcheck={false}
+                    enterkeyhint="search"
+                    placeholder="s3://bucket/hallow or file:///tmp/hallow-cold"
+                    value={source()}
+                    onInput={(e) => {
+                      setSource(e.currentTarget.value);
+                      if (sourceInvalid()) setSourceInvalid(false);
+                    }}
+                  />
+                </div>
+                <div class="field">
+                  <label for="ls-regex">Body / Span Regex (linear-time)</label>
+                  <input
+                    id="ls-regex"
+                    name="body_regex"
+                    type="search"
                     class="input mono"
                     autocorrect="off"
                     autocapitalize="none"
                     spellcheck={false}
-                    placeholder="http://127.0.0.1:9000"
-                    value={endpoint()}
-                    onInput={(e) => setEndpoint(e.currentTarget.value)}
+                    enterkeyhint="search"
+                    placeholder="timeout|status=50[0-9]"
+                    value={bodyRegex()}
+                    onInput={(e) => setBodyRegex(e.currentTarget.value)}
                   />
                 </div>
+              </div>
+
+              <div
+                style="display: grid; grid-template-columns: repeat(auto-fit, minmax(152px, 1fr)); gap: 10px"
+              >
                 <div class="field">
-                  <label for="ls-region">Cloud Region</label>
+                  <label for="ls-signal">Signal</label>
+                  <select
+                    id="ls-signal"
+                    name="signal"
+                    class="select"
+                    value={signal()}
+                    onChange={(e) =>
+                      setSignal(e.currentTarget.value as 'logs' | 'traces' | 'metrics' | 'all')
+                    }
+                  >
+                    <option value="logs">Logs</option>
+                    <option value="traces">Traces</option>
+                    <option value="metrics">Metrics</option>
+                    <option value="all">All Signals</option>
+                  </select>
+                </div>
+                <div class="field">
+                  <label for="ls-service">Service Filter</label>
                   <input
-                    id="ls-region"
-                    name="region"
+                    id="ls-service"
+                    name="service"
                     type="text"
                     class="input mono"
                     autocorrect="off"
                     autocapitalize="none"
                     spellcheck={false}
-                    placeholder="us-east-1"
-                    value={region()}
-                    onInput={(e) => setRegion(e.currentTarget.value)}
+                    placeholder="checkout*"
+                    value={service()}
+                    onInput={(e) => setService(e.currentTarget.value)}
                   />
                 </div>
+                <div class="field">
+                  <label for="ls-trace">Trace ID Prefix</label>
+                  <input
+                    id="ls-trace"
+                    name="trace_id_hex"
+                    type="text"
+                    class="input mono"
+                    autocorrect="off"
+                    autocapitalize="none"
+                    spellcheck={false}
+                    placeholder="4bf92f35..."
+                    value={traceId()}
+                    onInput={(e) => setTraceId(e.currentTarget.value)}
+                  />
+                </div>
+                <div class="field">
+                  <label for="ls-sev">Min Severity (0–24)</label>
+                  <select
+                    id="ls-sev"
+                    name="min_severity"
+                    class="select"
+                    value={String(minSev())}
+                    onChange={(e) => setMinSev(Number(e.currentTarget.value) || 0)}
+                  >
+                    <option value="0">All (0+)</option>
+                    <option value="9">INFO (9+)</option>
+                    <option value="13">WARN (13+)</option>
+                    <option value="17">ERROR (17+)</option>
+                    <option value="21">FATAL (21+)</option>
+                  </select>
+                </div>
+                <div class="field">
+                  <label for="ls-group">Group By Bucket</label>
+                  <select
+                    id="ls-group"
+                    name="group_by"
+                    class="select"
+                    value={groupBy()}
+                    onChange={(e) => setGroupBy(e.currentTarget.value)}
+                  >
+                    <option value="">None (Hits Only)</option>
+                    <option value="service">Service</option>
+                    <option value="severity">Severity</option>
+                    <option value="hour">UTC Hour</option>
+                    <option value="metric">Metric Name</option>
+                    <option value="span_name">Span Name</option>
+                    <option value="status">Trace Status</option>
+                  </select>
+                </div>
+                <div class="field">
+                  <label for="ls-limit">Page Limit</label>
+                  <select
+                    id="ls-limit"
+                    name="limit"
+                    class="select"
+                    value={String(limit())}
+                    onChange={(e) => setLimit(Number(e.currentTarget.value) || 100)}
+                  >
+                    <option value="50">50 rows</option>
+                    <option value="100">100 rows</option>
+                    <option value="250">250 rows</option>
+                    <option value="500">500 rows</option>
+                  </select>
+                </div>
               </div>
-              <div class="cluster" style="margin-block-start: 8px">
-                <input
-                  id="ls-allow-http"
-                  name="allow_http"
-                  type="checkbox"
-                  checked={allowHttp()}
-                  onChange={(e) => setAllowHttp(e.currentTarget.checked)}
-                />
-                <label for="ls-allow-http" style="font-size: 12px">
-                  Allow plaintext HTTP endpoint (MinIO / RustFS / local emulator)
-                </label>
-              </div>
-            </details>
 
-            <div class="between">
-              <div class="cluster">
-                <button type="submit" class="btn btn-primary" disabled={busy()}>
-                  {busy() ? 'Scanning Cold Lake…' : 'Search Cold Lake'}
+              <details>
+                <summary class="muted" style="cursor: pointer; font-size: 12px">
+                  Custom S3 / MinIO / RustFS Endpoint Options
+                </summary>
+                <div class="two-col" style="margin-block-start: 10px">
+                  <div class="field">
+                    <label for="ls-endpoint">Endpoint URL</label>
+                    <input
+                      id="ls-endpoint"
+                      name="endpoint"
+                      type="url"
+                      class="input mono"
+                      autocorrect="off"
+                      autocapitalize="none"
+                      spellcheck={false}
+                      placeholder="http://127.0.0.1:9000"
+                      value={endpoint()}
+                      onInput={(e) => setEndpoint(e.currentTarget.value)}
+                    />
+                  </div>
+                  <div class="field">
+                    <label for="ls-region">Cloud Region</label>
+                    <input
+                      id="ls-region"
+                      name="region"
+                      type="text"
+                      class="input mono"
+                      autocorrect="off"
+                      autocapitalize="none"
+                      spellcheck={false}
+                      placeholder="us-east-1"
+                      value={region()}
+                      onInput={(e) => setRegion(e.currentTarget.value)}
+                    />
+                  </div>
+                </div>
+                <div class="cluster" style="margin-block-start: 8px">
+                  <input
+                    id="ls-allow-http"
+                    name="allow_http"
+                    type="checkbox"
+                    checked={allowHttp()}
+                    onChange={(e) => setAllowHttp(e.currentTarget.checked)}
+                  />
+                  <label for="ls-allow-http" style="font-size: 12px">
+                    Allow plaintext HTTP endpoint (MinIO / RustFS / local emulator)
+                  </label>
+                </div>
+              </details>
+
+              <div class="between">
+                <div class="cluster">
+                  <button type="submit" class="btn btn-primary" disabled={busy()}>
+                    {busy() ? 'Scanning Cold Lake…' : 'Search Cold Lake'}
+                  </button>
+
+                  <label
+                    class="toggle-pill"
+                    for="ls-distributed"
+                    title="When running on Fleet Leader, partitions Parquet/NDJSON shards across all healthy workers and merges stats/timecharts"
+                  >
+                    <input
+                      id="ls-distributed"
+                      name="distributed"
+                      type="checkbox"
+                      checked={distributed()}
+                      onChange={(e) => setDistributed(e.currentTarget.checked)}
+                    />
+                    <span>Distributed Fan-Out</span>
+                    <Show when={props.mode?.() === 'standalone' && distributed()}>
+                      <span class="tag">Leader only</span>
+                    </Show>
+                  </label>
+
+                  <button
+                    type="button"
+                    class="btn"
+                    disabled={busy()}
+                    onClick={() => {
+                      setPipeQuery('');
+                      setDistributed(false);
+                      setService('');
+                      setTraceId('');
+                      setMinSev(0);
+                      setBodyRegex('');
+                      setGroupBy('');
+                      setOffset(0);
+                      setSourceInvalid(false);
+                      setError(null);
+                    }}
+                  >
+                    Reset
+                  </button>
+                </div>
+
+                <Show when={report()}>
+                  {(r) => (
+                    <div class="cluster">
+                      <button
+                        type="button"
+                        class="btn btn-xs"
+                        disabled={busy() || offset() === 0}
+                        onClick={() => void runSearch(Math.max(0, offset() - limit()))}
+                      >
+                        ← Previous
+                      </button>
+                      <span class="muted num" style="font-size: 12px">
+                        {r().hits.length > 0 ? offset() + 1 : 0}–{offset() + r().hits.length} /{' '}
+                        {fmtNumber(r().rows_matched)}
+                      </span>
+                      <button
+                        type="button"
+                        class="btn btn-xs"
+                        disabled={busy() || !r().truncated}
+                        onClick={() => void runSearch(offset() + limit())}
+                      >
+                        Next →
+                      </button>
+                    </div>
+                  )}
+                </Show>
+              </div>
+            </form>
+          </search>
+
+          <div aria-live="polite" aria-atomic="true">
+            <Show when={error()}>
+              {(msg) => (
+                <div id="ls-error-msg" class="alert-inline">
+                  {msg()}
+                </div>
+              )}
+            </Show>
+          </div>
+        </div>
+      </div>
+
+      {/* Interactive Accessible SVG Timechart */}
+      <Show when={timechartModel()}>
+        {(tc) => (
+          <section class="panel" aria-labelledby="timechart-heading">
+            <div class="panel-head">
+              <div class="row">
+                <h3 id="timechart-heading" class="panel-title">
+                  Timechart ({tc().timestamps.length}{' '}
+                  {tc().timestamps.length === 1 ? 'bucket' : 'buckets'} · {tc().series.length}{' '}
+                  {tc().series.length === 1 ? 'series' : 'series'})
+                </h3>
+                <div class="chart-legend">
+                  <For each={tc().series.slice(0, 8)}>
+                    {(s) => (
+                      <span>
+                        <span
+                          class="legend-dot"
+                          style={{ background: tc().seriesColor(s) }}
+                        />
+                        {s}
+                      </span>
+                    )}
+                  </For>
+                  <Show when={tc().series.length > 8}>
+                    <span class="muted">+{tc().series.length - 8} more</span>
+                  </Show>
+                </div>
+              </div>
+
+              <div class="segmented" role="group" aria-label="Timechart layout">
+                <button
+                  type="button"
+                  class="seg-btn"
+                  aria-pressed={chartMode() === 'stacked'}
+                  onClick={() => setChartMode('stacked')}
+                >
+                  Stacked
                 </button>
                 <button
                   type="button"
-                  class="btn"
-                  disabled={busy()}
-                  onClick={() => {
-                    setService('');
-                    setTraceId('');
-                    setMinSev(0);
-                    setBodyRegex('');
-                    setGroupBy('');
-                    setOffset(0);
-                    setError(null);
-                  }}
+                  class="seg-btn"
+                  aria-pressed={chartMode() === 'grouped'}
+                  onClick={() => setChartMode('grouped')}
                 >
-                  Reset Filters
+                  Grouped
                 </button>
               </div>
-              <Show when={report()}>
-                {(r) => (
-                  <div class="cluster">
-                    <button
-                      type="button"
-                      class="btn btn-xs"
-                      disabled={busy() || offset() === 0}
-                      onClick={() => void runSearch(Math.max(0, offset() - limit()))}
-                    >
-                      ← Previous
-                    </button>
-                    <span class="muted mono" style="font-size: 12px">
-                      {offset() + 1}–{offset() + r().hits.length} / {fmtNumber(r().rows_matched)}
-                    </span>
-                    <button
-                      type="button"
-                      class="btn btn-xs"
-                      disabled={busy() || !r().truncated}
-                      onClick={() => void runSearch(offset() + limit())}
-                    >
-                      Next →
-                    </button>
+            </div>
+
+            <div class="timechart-wrap" onMouseLeave={() => setHoveredBucket(null)}>
+              <Show when={hoveredBucket()}>
+                {(hb) => (
+                  <div class="timechart-tooltip" role="status" aria-live="polite">
+                    <span class="num muted">{fmtDateTimeNs(hb().bucket_start_ns)}</span>
+                    <div class="row" style="gap: 6px">
+                      <span
+                        class="legend-dot"
+                        style={{
+                          background: tc().seriesColor(hb().series || 'all'),
+                          'margin-inline-end': '0',
+                        }}
+                      />
+                      <strong>{hb().series || 'all'}</strong>
+                    </div>
+                    <div class="row num" style="gap: 10px">
+                      <span>value {fmtStatValue(hb().value)}</span>
+                      <span class="muted">count {fmtNumber(hb().count)}</span>
+                    </div>
                   </div>
                 )}
               </Show>
-            </div>
-          </form>
-        </search>
 
-        <Show when={error()}>
-          {(msg) => (
-            <div role="alert" class="tag tag-danger" style="margin-block-start: 10px; padding: 8px 12px; display: block">
-              {msg()}
-            </div>
-          )}
-        </Show>
-      </div>
+              <svg
+                class="timechart-svg"
+                viewBox="0 0 920 196"
+                role="img"
+                aria-labelledby="timechart-svg-title timechart-svg-desc"
+              >
+                <title id="timechart-svg-title">
+                  Cold Lake Timechart across {tc().timestamps.length} time buckets
+                </title>
+                <desc id="timechart-svg-desc">
+                  Interactive vertical bar chart displaying {tc().series.join(', ')} from{' '}
+                  {fmtDateTimeNs(tc().timestamps[0])} to{' '}
+                  {fmtDateTimeNs(tc().timestamps[tc().timestamps.length - 1])}.
+                </desc>
 
-      <Show when={(report()?.buckets.length ?? 0) > 0}>
-        <div class="panel">
+                {/* Horizontal Y-axis gridlines */}
+                <line
+                  x1={tc().x0}
+                  y1={tc().y0}
+                  x2={tc().x1}
+                  y2={tc().y0}
+                  stroke="var(--line)"
+                  stroke-dasharray="2 3"
+                />
+                <line
+                  x1={tc().x0}
+                  y1={tc().yMid}
+                  x2={tc().x1}
+                  y2={tc().yMid}
+                  stroke="var(--line)"
+                  stroke-dasharray="2 3"
+                />
+                <line
+                  x1={tc().x0}
+                  y1={tc().y1}
+                  x2={tc().x1}
+                  y2={tc().y1}
+                  stroke="var(--line-strong)"
+                />
+
+                {/* Y-axis ticks */}
+                <text
+                  x={tc().x0 - 8}
+                  y={tc().y0 + 4}
+                  text-anchor="end"
+                  fill="var(--text-muted)"
+                  font-size="10"
+                  font-family="var(--font-mono)"
+                >
+                  {fmtStatValue(tc().niceMax)}
+                </text>
+                <text
+                  x={tc().x0 - 8}
+                  y={tc().yMid + 4}
+                  text-anchor="end"
+                  fill="var(--text-muted)"
+                  font-size="10"
+                  font-family="var(--font-mono)"
+                >
+                  {fmtStatValue(tc().midVal)}
+                </text>
+                <text
+                  x={tc().x0 - 8}
+                  y={tc().y1 + 3}
+                  text-anchor="end"
+                  fill="var(--text-muted)"
+                  font-size="10"
+                  font-family="var(--font-mono)"
+                >
+                  0
+                </text>
+
+                {/* X-axis UTC timestamp ticks */}
+                <For each={tc().xTicks}>
+                  {(tick) => (
+                    <text
+                      x={tick.x}
+                      y={tc().y1 + 18}
+                      text-anchor="middle"
+                      fill="var(--text-muted)"
+                      font-size="10"
+                      font-family="var(--font-mono)"
+                    >
+                      {tick.label}
+                    </text>
+                  )}
+                </For>
+
+                {/* Interactive bars */}
+                <For each={tc().bars}>
+                  {(bar) => (
+                    <rect
+                      class="timechart-bar"
+                      x={bar.x}
+                      y={bar.y}
+                      width={bar.w}
+                      height={bar.h}
+                      rx="2"
+                      fill={bar.fill}
+                      tabindex="0"
+                      aria-label={`${fmtDateTimeNs(bar.bucket.bucket_start_ns)} ${bar.bucket.series || 'all'}: value ${fmtStatValue(bar.bucket.value)}, count ${bar.bucket.count}`}
+                      onMouseEnter={() => setHoveredBucket(bar.bucket)}
+                      onFocus={() => setHoveredBucket(bar.bucket)}
+                      onBlur={() => setHoveredBucket(null)}
+                    >
+                      <title>
+                        {`${fmtDateTimeNs(bar.bucket.bucket_start_ns)} · ${bar.bucket.series || 'all'} · value=${fmtStatValue(bar.bucket.value)} (count=${bar.bucket.count})`}
+                      </title>
+                    </rect>
+                  )}
+                </For>
+              </svg>
+            </div>
+          </section>
+        )}
+      </Show>
+
+      {/* Pipe Stats Aggregation Table */}
+      <Show when={(report()?.stats_rows?.length ?? 0) > 0}>
+        <section class="panel" aria-labelledby="stats-table-heading">
           <div class="panel-head">
-            <h3 class="panel-title">Aggregation Breakdown (group_by = {groupBy()})</h3>
+            <h3 id="stats-table-heading" class="panel-title">
+              Stats Aggregation ({report()?.stats_rows.length}{' '}
+              {(report()?.stats_rows.length ?? 0) === 1 ? 'row' : 'rows'})
+            </h3>
+            <span class="muted">Computed via Pipe Query Language streaming reducers</span>
+          </div>
+          <div
+            tabindex="0"
+            role="region"
+            aria-labelledby="stats-table-heading"
+            class="table-region"
+          >
+            <table>
+              <thead>
+                <tr>
+                  <Show
+                    when={statsColumns().groupCols.length > 0}
+                    fallback={<th scope="col">Scope</th>}
+                  >
+                    <For each={statsColumns().groupCols}>
+                      {(col) => <th scope="col">{col}</th>}
+                    </For>
+                  </Show>
+                  <Show when={statsColumns().showStandaloneCount}>
+                    <th scope="col">count</th>
+                  </Show>
+                  <For each={statsColumns().valueCols}>
+                    {(col) => <th scope="col">{col}</th>}
+                  </For>
+                </tr>
+              </thead>
+              <tbody>
+                <For each={report()?.stats_rows ?? []}>
+                  {(row) => (
+                    <tr>
+                      <Show
+                        when={statsColumns().groupCols.length > 0}
+                        fallback={
+                          <th scope="row" class="num">
+                            all
+                          </th>
+                        }
+                      >
+                        <For each={statsColumns().groupCols}>
+                          {(col, idx) =>
+                            idx() === 0 ? (
+                              <th scope="row" class="num">
+                                {row.group_keys?.[col] ?? '—'}
+                              </th>
+                            ) : (
+                              <td class="num">{row.group_keys?.[col] ?? '—'}</td>
+                            )
+                          }
+                        </For>
+                      </Show>
+                      <Show when={statsColumns().showStandaloneCount}>
+                        <td class="num">{fmtNumber(row.count)}</td>
+                      </Show>
+                      <For each={statsColumns().valueCols}>
+                        {(col) => (
+                          <td class="num">
+                            {col in (row.values ?? {})
+                              ? fmtStatValue(row.values[col])
+                              : '—'}
+                          </td>
+                        )}
+                      </For>
+                    </tr>
+                  )}
+                </For>
+              </tbody>
+            </table>
+          </div>
+        </section>
+      </Show>
+
+      {/* Legacy group_by Bucket Breakdown */}
+      <Show when={(report()?.buckets?.length ?? 0) > 0}>
+        <section class="panel" aria-labelledby="buckets-heading">
+          <div class="panel-head">
+            <h3 id="buckets-heading" class="panel-title">
+              Aggregation Breakdown (group_by = {groupBy() || 'bucket'})
+            </h3>
             <span class="muted">{report()?.buckets.length} buckets</span>
           </div>
-          <div class="stack" style="gap: 6px">
+          <div class="panel-body" style="gap: 6px">
             <For each={report()?.buckets ?? []}>
               {(bucket) => {
                 const pct = () => Math.max(2, Math.round((bucket.count / maxBucketCount()) * 100));
@@ -380,10 +1032,12 @@ export default function SearchView(props: SearchViewProps) {
                     <span class="mono" style="overflow: hidden; text-overflow: ellipsis; white-space: nowrap">
                       {bucket.key}
                     </span>
-                    <div style="height: 8px; border-radius: 999px; background: var(--surface-2); overflow: hidden">
-                      <div style={`height: 100%; width: ${pct()}%; background: var(--accent); border-radius: 999px`} />
+                    <div style="height: 8px; border-radius: 999px; background: var(--bg-subtle); overflow: hidden">
+                      <div
+                        style={`height: 100%; width: ${pct()}%; background: var(--info); border-radius: 999px`}
+                      />
                     </div>
-                    <span class="mono muted" style="text-align: end">
+                    <span class="num muted" style="text-align: end">
                       {fmtNumber(bucket.count)}
                     </span>
                   </div>
@@ -391,39 +1045,49 @@ export default function SearchView(props: SearchViewProps) {
               }}
             </For>
           </div>
-        </div>
+        </section>
       </Show>
 
+      {/* Paginated Hits Table + Record Inspector */}
       <div class="tail-split">
         <div
           tabindex="0"
           role="region"
           aria-labelledby="lake-results-caption"
-          class="panel"
-          style="overflow: auto; max-block-size: min(560px, 68vh); padding: 0"
+          class="table-region"
+          style="max-block-size: min(560px, 68vh); border-inline-end: 1px solid var(--line)"
         >
           <Show
-            when={(report()?.hits.length ?? 0) > 0}
+            when={(report()?.hits?.length ?? 0) > 0}
             fallback={
               <div class="empty">
                 <Show
                   when={report()}
                   fallback={
-                    <>Enter a Cold Lake archive URI (e.g. <code>file:///tmp/hallow-cold</code> or <code>s3://bucket/hallow</code>) and click <strong>Search Cold Lake</strong>.</>
+                    <>
+                      Enter a Cold Lake archive URI (e.g. <code>file:///tmp/hallow-cold</code> or{' '}
+                      <code>s3://bucket/hallow</code>) and click <strong>Search Cold Lake</strong>.
+                    </>
                   }
                 >
                   {(r) => (
-                    <>Scanned {fmtNumber(r().rows_scanned)} rows across {fmtNumber(r().files_scanned)} files with 0 matches.</>
+                    <>
+                      Scanned {fmtNumber(r().rows_scanned)} rows across{' '}
+                      {fmtNumber(r().files_scanned)} files with{' '}
+                      {r().stats_rows.length > 0 || r().timeline.length > 0
+                        ? 'aggregated pipe results shown above.'
+                        : '0 matching rows.'}
+                    </>
                   )}
                 </Show>
               </div>
             }
           >
-            <table class="tbl" style="width: 100%; border-collapse: separate; border-spacing: 0">
+            <table>
               <caption id="lake-results-caption" class="sr-only">
                 Cold Lake Search Results
               </caption>
-              <thead style="position: sticky; inset-block-start: 0; z-index: 1; background: var(--surface-1)">
+              <thead>
                 <tr>
                   <th scope="col">Timestamp (UTC)</th>
                   <th scope="col">Signal</th>
@@ -439,35 +1103,46 @@ export default function SearchView(props: SearchViewProps) {
                     const isSel = () => selectedHit() === hit;
                     return (
                       <tr
-                        style={isSel() ? 'background: var(--surface-2); cursor: pointer' : 'cursor: pointer'}
+                        style={
+                          isSel()
+                            ? 'background: var(--bg-hover); cursor: pointer'
+                            : 'cursor: pointer'
+                        }
                         onClick={() => setSelectedHit(hit)}
                       >
-                        <th scope="row" class="mono muted" style="white-space: nowrap; font-weight: 400">
-                          {fmtDateTimeNs(hit.timestamp_ns)}
+                        <th
+                          scope="row"
+                          class="num muted"
+                          style="font-weight: 400"
+                          title={fmtDateTimeNs(hit.timestamp_ns)}
+                        >
+                          {fmtTimestampNs(hit.timestamp_ns)}
                         </th>
                         <td>
-                          <span class="tag tag-muted">{hit.signal}</span>
+                          <span class="tag">{hit.signal}</span>
                         </td>
                         <td>
                           <Show
                             when={hit.signal === 'logs'}
                             fallback={
-                              <span class={`tag ${hit.status_code === 2 ? 'tag-danger' : 'tag-ok'}`}>
+                              <span
+                                class={`tag ${hit.status_code === 2 ? 'tag-danger' : 'tag-ok'}`}
+                              >
                                 {hit.status_code === 2 ? 'ERR' : 'OK'}
                               </span>
                             }
                           >
-                            <span class={`tag tag-${sev.tone}`}>{hit.severity_text || sev.label}</span>
+                            <span class={`tag tag-${sev.tone}`}>
+                              {hit.severity_text || sev.label}
+                            </span>
                           </Show>
                         </td>
-                        <td class="mono" style="white-space: nowrap">
-                          {hit.service_name}
-                        </td>
+                        <td class="num">{hit.service_name}</td>
                         <td style="max-inline-size: 420px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap">
                           <Show
                             when={hit.signal === 'logs'}
                             fallback={
-                              <span class="mono">
+                              <span class="num">
                                 {hit.signal === 'metrics'
                                   ? `${hit.metric_name ?? ''}=${hit.metric_value ?? ''}`
                                   : hit.span_name}
@@ -489,7 +1164,11 @@ export default function SearchView(props: SearchViewProps) {
         <aside class="inspector-pane" aria-label="Selected cold lake record">
           <Show
             when={selectedHit()}
-            fallback={<div class="empty">Select any search hit to inspect attributes, trace ID, and source Parquet file.</div>}
+            fallback={
+              <div class="empty">
+                Select any search hit to inspect attributes, trace ID, and source Parquet file.
+              </div>
+            }
           >
             {(hit) => (
               <>
@@ -504,28 +1183,40 @@ export default function SearchView(props: SearchViewProps) {
                   <span class="kv-v">{hit().signal}</span>
                   <Show when={hit().trace_id}>
                     <span class="kv-k">trace_id</span>
-                    <span class="kv-v mono">{hit().trace_id}</span>
+                    <span class="kv-v">{hit().trace_id}</span>
                   </Show>
                   <Show when={hit().span_id}>
                     <span class="kv-k">span_id</span>
-                    <span class="kv-v mono">{hit().span_id}</span>
+                    <span class="kv-v">{hit().span_id}</span>
                   </Show>
                   <Show when={hit().signal === 'traces'}>
                     <span class="kv-k">duration</span>
-                    <span class="kv-v mono">{(hit().duration_ns / 1_000_000).toFixed(2)} ms</span>
+                    <span class="kv-v">{(hit().duration_ns / 1_000_000).toFixed(2)} ms</span>
+                  </Show>
+                  <Show when={hit().signal === 'metrics' && hit().metric_name}>
+                    <span class="kv-k">metric</span>
+                    <span class="kv-v">
+                      {hit().metric_name} = {hit().metric_value ?? '—'}
+                    </span>
                   </Show>
                   <span class="kv-k">source_file</span>
-                  <span class="kv-v mono" style="word-break: break-all">{hit().source_file}</span>
+                  <span class="kv-v" style="word-break: break-all">
+                    {hit().source_file}
+                  </span>
                 </div>
                 <Show when={hit().body}>
                   <div>
-                    <div class="muted" style="margin-block-end: 6px">Record Body</div>
+                    <div class="muted" style="margin-block-end: 6px">
+                      Record Body
+                    </div>
                     <JsonCodeView code={hit().body} copyable />
                   </div>
                 </Show>
                 <Show when={hit().attributes_json && hit().attributes_json !== '{}'}>
                   <div>
-                    <div class="muted" style="margin-block-end: 6px">Attributes</div>
+                    <div class="muted" style="margin-block-end: 6px">
+                      Attributes
+                    </div>
                     <JsonCodeView code={hit().attributes_json} copyable />
                   </div>
                 </Show>

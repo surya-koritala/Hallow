@@ -131,7 +131,19 @@ const PII_DETECTORS: ReadonlyArray<{ key: PiiDetectorKey; label: string }> = [
 
 const FOLD_WINDOWS = ['2s', '5s', '10s', '30s'] as const;
 
-const OUTPUT_SUGGESTIONS = ['null', 'siem', 'secops', 'clickhouse', 's3_cold', 'default'] as const;
+const OUTPUT_SUGGESTIONS = [
+  'null',
+  'siem',
+  'secops',
+  'clickhouse',
+  'opensearch',
+  'cloudwatch_logs',
+  'gcp_logging',
+  'azure_monitor',
+  'otlp_grpc',
+  's3_cold',
+  'default',
+] as const;
 
 const CORE_STEP_TYPES: ReadonlyArray<{
   value: string;

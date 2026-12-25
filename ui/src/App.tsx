@@ -451,7 +451,7 @@ export default function App() {
               </svg>
               <span>Hallow</span>
             </div>
-            <span class="brand-ver">v{overview()?.version ?? '0.22.0'}</span>
+            <span class="brand-ver">v{overview()?.version ?? '0.25.0'}</span>
           </div>
 
           <nav class="rail-nav" aria-label="Primary">
@@ -1199,7 +1199,7 @@ export default function App() {
 
             {/* 2b. LAKE SEARCH: Cold Lake Search-in-Place */}
             <Match when={page() === 'search'}>
-              <SearchView onNotify={notify} />
+              <SearchView mode={mode} onNotify={notify} />
             </Match>
 
             {/* 3. WORKBENCH: Visual Pipeline Builder + TOML IDE + Cost Simulator */}
@@ -1594,7 +1594,12 @@ export default function App() {
                   <option value="datadog_logs">datadog_logs</option>
                   <option value="loki">loki</option>
                   <option value="elastic_bulk">elastic_bulk</option>
+                  <option value="opensearch">opensearch</option>
+                  <option value="cloudwatch_logs">cloudwatch_logs</option>
+                  <option value="gcp_logging">gcp_logging</option>
+                  <option value="azure_monitor">azure_monitor</option>
                   <option value="otlp_http">otlp_http</option>
+                  <option value="otlp_grpc">otlp_grpc</option>
                 </select>
               </div>
               <div class="field">
