@@ -33,11 +33,13 @@ import { CopyButton, JsonCodeView, StructuredTailSummary } from './components/Co
 import ConnectionsView from './views/ConnectionsView';
 import PacksView, { type TelemetryPack } from './views/PacksView';
 import PreviewView from './views/PreviewView';
+import SearchView from './views/SearchView';
 import FleetView from './views/FleetView';
 
 type PageId =
   | 'topology'
   | 'tail'
+  | 'search'
   | 'workbench'
   | 'packs'
   | 'destinations'
@@ -54,6 +56,7 @@ interface RatePoint {
 const PAGE_META: Record<PageId, { title: string; section: string }> = {
   topology: { title: 'Topology', section: 'Observe' },
   tail: { title: 'Live Tail', section: 'Observe' },
+  search: { title: 'Lake Search', section: 'Observe' },
   workbench: { title: 'Workbench', section: 'Transform' },
   packs: { title: 'Solution Packs', section: 'Transform' },
   destinations: { title: 'Connections', section: 'Delivery' },
@@ -448,7 +451,7 @@ export default function App() {
               </svg>
               <span>Hallow</span>
             </div>
-            <span class="brand-ver">v{overview()?.version ?? '0.15.0'}</span>
+            <span class="brand-ver">v{overview()?.version ?? '0.21.0'}</span>
           </div>
 
           <nav class="rail-nav" aria-label="Primary">
@@ -484,6 +487,20 @@ export default function App() {
                 <Show when={tailLive()}>
                   <span class="dot dot-ok" aria-label="Streaming live" />
                 </Show>
+              </button>
+              <button
+                type="button"
+                class="rail-item"
+                aria-current={page() === 'search' ? 'page' : undefined}
+                onClick={() => setPage('search')}
+              >
+                <span class="rail-item-left">
+                  <svg class="rail-icon" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.4" aria-hidden="true">
+                    <circle cx="7" cy="7" r="4.5" />
+                    <path d="M10.5 10.5 14 14" stroke-linecap="round" />
+                  </svg>
+                  Lake Search
+                </span>
               </button>
             </div>
 
@@ -1178,6 +1195,11 @@ export default function App() {
                   </aside>
                 </div>
               </section>
+            </Match>
+
+            {/* 2b. LAKE SEARCH: Cold Lake Search-in-Place */}
+            <Match when={page() === 'search'}>
+              <SearchView onNotify={notify} />
             </Match>
 
             {/* 3. WORKBENCH: Visual Pipeline Builder + TOML IDE + Cost Simulator */}

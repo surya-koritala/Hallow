@@ -91,6 +91,7 @@ jobs:
           bash -n scripts/live_backends_e2e.sh
           bash -n scripts/live_sources_e2e.sh
           bash -n scripts/live_edge_sources_e2e.sh
+          bash -n scripts/live_m22_search_test_metrics_e2e.sh
           bash -n scripts/live_resilience_and_auth_e2e.sh
           bash -n scripts/ci_live_container_e2e.sh
           bash -n benchmarks/aws/run_live_aws_services_e2e.sh

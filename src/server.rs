@@ -73,6 +73,7 @@ struct IngressContext {
     log_ingest_tx: LogIngestRouter,
     exporter: HotExporterHandle,
     cardinality: Arc<CardinalityFirewall>,
+    transform_rx: watch::Receiver<Arc<LiveTransformSnapshot>>,
     peer_mesh: Arc<PeerMesh>,
     metrics: Arc<RuntimeMetrics>,
     capture: Arc<LiveCaptureHub>,
@@ -790,6 +791,7 @@ struct LiveTransformSnapshot {
     pii: Arc<PiiFirewall>,
     lookups: Arc<LookupRegistry>,
     pipelines: Arc<PipelineEngine>,
+    metric_transforms: Arc<crate::metric_transforms::MetricTransformEngine>,
 }
 
 impl LiveTransformSnapshot {
@@ -799,10 +801,14 @@ impl LiveTransformSnapshot {
             LookupRegistry::load(&cfg.lookups).map_err(|e| format!("lookups load failed: {e}"))?;
         let pipelines = PipelineEngine::compile(&cfg.pipelines)
             .map_err(|e| format!("pipelines compile failed: {e}"))?;
+        let metric_transforms =
+            crate::metric_transforms::MetricTransformEngine::compile(&cfg.metric_transforms)
+                .map_err(|e| format!("metric_transforms compile failed: {e}"))?;
         Ok(Arc::new(Self {
             pii: Arc::new(pii),
             lookups: Arc::new(lookups),
             pipelines: Arc::new(pipelines),
+            metric_transforms: Arc::new(metric_transforms),
         }))
     }
 }
@@ -896,6 +902,7 @@ impl ConfigReloader {
         merged.pii = parsed.pii;
         merged.lookups = parsed.lookups;
         merged.pipelines = parsed.pipelines;
+        merged.metric_transforms = parsed.metric_transforms;
         if has_destinations {
             merged.destinations = parsed.destinations;
         }
@@ -970,6 +977,9 @@ impl ConfigReloader {
         }
         if table.contains_key("pipelines") {
             merged.pipelines = parsed.pipelines;
+        }
+        if table.contains_key("metric_transforms") {
+            merged.metric_transforms = parsed.metric_transforms;
         }
         if let Some(src_val) = table.get("sources").and_then(toml::Value::as_table) {
             merge_sources_partial(&mut merged.sources, &parsed.sources, src_val);
@@ -1292,6 +1302,7 @@ struct ServerSourceSink {
     log_ingest_tx: LogIngestRouter,
     exporter: HotExporterHandle,
     cardinality: Arc<CardinalityFirewall>,
+    transform_rx: watch::Receiver<Arc<LiveTransformSnapshot>>,
     metrics: Arc<RuntimeMetrics>,
     capture: Arc<LiveCaptureHub>,
 }
@@ -1315,12 +1326,36 @@ impl SourceSink for ServerSourceSink {
     }
 
     fn send_metrics(&self, otlp_payload: Bytes) -> bool {
-        let now_secs = unix_now_ns() / 1_000_000_000;
+        let epoch_ns = unix_now_ns();
+        let now_ms = epoch_ns / 1_000_000;
+        let now_secs = epoch_ns / 1_000_000_000;
+        let transformed = {
+            let snap = self.transform_rx.borrow();
+            match snap
+                .metric_transforms
+                .process_otlp_metrics(&otlp_payload, now_ms)
+            {
+                Ok(Some(Cow::Borrowed(_))) => otlp_payload,
+                Ok(Some(Cow::Owned(rewritten))) => Bytes::from(rewritten),
+                Ok(None) => {
+                    self.metrics
+                        .requests_accepted
+                        .fetch_add(1, Ordering::Relaxed);
+                    return true;
+                }
+                Err(_) => {
+                    self.metrics
+                        .requests_rejected_invalid
+                        .fetch_add(1, Ordering::Relaxed);
+                    return false;
+                }
+            }
+        };
         let forwarded = match self
             .cardinality
-            .process_otlp_metrics(&otlp_payload, now_secs)
+            .process_otlp_metrics(&transformed, now_secs)
         {
-            Ok(Cow::Borrowed(_)) => otlp_payload,
+            Ok(Cow::Borrowed(_)) => transformed,
             Ok(Cow::Owned(rewritten)) => Bytes::from(rewritten),
             Err(_) => {
                 self.metrics
@@ -1762,6 +1797,7 @@ fn build_ingress_context(
     log_ingest_tx: LogIngestRouter,
     exporter: HotExporterHandle,
     cardinality: Arc<CardinalityFirewall>,
+    transform_rx: watch::Receiver<Arc<LiveTransformSnapshot>>,
     peer_mesh: Arc<PeerMesh>,
     metrics: Arc<RuntimeMetrics>,
     capture: Arc<LiveCaptureHub>,
@@ -1771,6 +1807,7 @@ fn build_ingress_context(
         log_ingest_tx,
         exporter,
         cardinality,
+        transform_rx,
         peer_mesh,
         metrics,
         capture,
@@ -1779,6 +1816,47 @@ fn build_ingress_context(
         max_decomp: usize::try_from(cfg.ingress.max_decompressed_bytes.as_u64())
             .unwrap_or(64 * 1024 * 1024),
     }
+}
+
+fn spawn_metric_downsample_flusher(
+    transform_rx: watch::Receiver<Arc<LiveTransformSnapshot>>,
+    cardinality: Arc<CardinalityFirewall>,
+    exporter: HotExporterHandle,
+    mut shutdown_rx: watch::Receiver<bool>,
+) -> JoinHandle<()> {
+    tokio::spawn(async move {
+        let mut tick = tokio::time::interval(Duration::from_millis(250));
+        tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+        let flush_once = |force: bool| {
+            let epoch_ns = unix_now_ns();
+            let now_ms = epoch_ns / 1_000_000;
+            let now_secs = epoch_ns / 1_000_000_000;
+            let engine = Arc::clone(&transform_rx.borrow().metric_transforms);
+            for batch in engine.flush_downsample(now_ms, force) {
+                let forwarded = match cardinality.process_otlp_metrics(&batch, now_secs) {
+                    Ok(Cow::Borrowed(_)) => batch,
+                    Ok(Cow::Owned(rewritten)) => Bytes::from(rewritten),
+                    Err(_) => continue,
+                };
+                let _ = exporter.try_enqueue(ExportJob {
+                    kind: ExportKind::Metrics,
+                    payload: forwarded,
+                    item_count: 1,
+                });
+            }
+        };
+        loop {
+            tokio::select! {
+                _ = shutdown_rx.changed() => {
+                    if *shutdown_rx.borrow() {
+                        break;
+                    }
+                }
+                _ = tick.tick() => flush_once(false),
+            }
+        }
+        flush_once(true);
+    })
 }
 
 struct ServerWorkerTelemetry {
@@ -2008,6 +2086,7 @@ async fn start_with_config_path_inner(
         log_ingest_tx: log_ingest_tx.clone(),
         exporter: exporter_handle.clone(),
         cardinality: Arc::clone(&cardinality),
+        transform_rx: transform_rx.clone(),
         metrics: Arc::clone(&metrics),
         capture: Arc::clone(&capture),
     });
@@ -2048,8 +2127,9 @@ async fn start_with_config_path_inner(
         &cfg,
         ingest_tx,
         log_ingest_tx,
-        exporter_handle,
+        exporter_handle.clone(),
         Arc::clone(&cardinality),
+        transform_rx.clone(),
         Arc::clone(&peer_mesh),
         Arc::clone(&metrics),
         Arc::clone(&capture),
@@ -2077,7 +2157,8 @@ async fn start_with_config_path_inner(
         (None, None)
     };
 
-    let tasks = spawn_listeners(
+    let search_metrics = Arc::new(crate::search::SearchMetrics::default());
+    let mut tasks = spawn_listeners(
         listeners,
         &(grpc_tls, http_tls),
         &ingress_ctx,
@@ -2088,10 +2169,11 @@ async fn start_with_config_path_inner(
             cardinality: Arc::clone(&cardinality),
             cluster_metrics: Arc::clone(&cluster_metrics),
             source_metrics: Arc::clone(&source_metrics),
+            search_metrics,
             io_uring_metrics: Arc::clone(&io_uring_metrics),
             io_uring_backend,
             destinations_rx: destinations_rx.clone(),
-            transform_rx,
+            transform_rx: transform_rx.clone(),
             reloader: Arc::clone(&reloader),
             capture: Arc::clone(&capture),
             ui_enabled: cfg.control_plane.ui_enabled,
@@ -2100,6 +2182,12 @@ async fn start_with_config_path_inner(
         cfg.ingress.shutdown_grace_period.as_duration(),
         &shutdown_rx,
     );
+    tasks.push(spawn_metric_downsample_flusher(
+        transform_rx,
+        Arc::clone(&cardinality),
+        exporter_handle,
+        shutdown_rx.clone(),
+    ));
 
     metrics.ready.store(true, Ordering::Release);
     log_server_started(grpc_addr, http_addr, admin_addr);
@@ -3074,6 +3162,7 @@ enum DispatchOutcome {
     Backpressure(&'static str),
 }
 
+#[allow(clippy::too_many_lines)]
 async fn dispatch_otlp_payload(
     kind: ExportKind,
     payload: Bytes,
@@ -3114,9 +3203,33 @@ async fn dispatch_otlp_payload(
             }
         }
         ExportKind::Metrics => {
-            let now_secs = unix_now_ns() / 1_000_000_000;
-            let forwarded = match ctx.cardinality.process_otlp_metrics(&payload, now_secs) {
-                Ok(Cow::Borrowed(_)) => payload,
+            let epoch_ns = unix_now_ns();
+            let now_ms = epoch_ns / 1_000_000;
+            let now_secs = epoch_ns / 1_000_000_000;
+            let transformed = {
+                let snap = ctx.transform_rx.borrow();
+                match snap
+                    .metric_transforms
+                    .process_otlp_metrics(&payload, now_ms)
+                {
+                    Ok(Some(Cow::Borrowed(_))) => payload,
+                    Ok(Some(Cow::Owned(rewritten))) => Bytes::from(rewritten),
+                    Ok(None) => {
+                        ctx.metrics
+                            .requests_accepted
+                            .fetch_add(1, Ordering::Relaxed);
+                        return DispatchOutcome::Accepted;
+                    }
+                    Err(_) => {
+                        ctx.metrics
+                            .requests_rejected_invalid
+                            .fetch_add(1, Ordering::Relaxed);
+                        return DispatchOutcome::InvalidMetrics;
+                    }
+                }
+            };
+            let forwarded = match ctx.cardinality.process_otlp_metrics(&transformed, now_secs) {
+                Ok(Cow::Borrowed(_)) => transformed,
                 Ok(Cow::Owned(rewritten)) => Bytes::from(rewritten),
                 Err(_) => {
                     ctx.metrics
@@ -3550,6 +3663,7 @@ struct AdminState {
     cardinality: Arc<CardinalityFirewall>,
     cluster_metrics: Arc<ClusterMetrics>,
     source_metrics: Arc<SourceMetrics>,
+    search_metrics: Arc<crate::search::SearchMetrics>,
     io_uring_metrics: Arc<crate::io_uring_transport::IoUringMetrics>,
     io_uring_backend: crate::io_uring_transport::TransportBackend,
     destinations_rx: watch::Receiver<Arc<DestinationRouter>>,
@@ -3766,6 +3880,42 @@ async fn handle_admin(req: Request<Incoming>, state: &AdminState) -> Response<Co
     if path == "/-/replay" || path == "/api/v1/replay" {
         return handle_admin_cold_replay(req, state).await;
     }
+    if path == "/-/search" || path == "/api/v1/search" {
+        if req.method() != Method::POST {
+            return admin_text(StatusCode::METHOD_NOT_ALLOWED, "method not allowed");
+        }
+        if let Some(unauth) = check_admin_auth(&req, state) {
+            return unauth;
+        }
+        let Ok(body) = read_bounded_body(req.into_body(), MAX_RELOAD_BODY_BYTES).await else {
+            return json_resp(
+                StatusCode::BAD_REQUEST,
+                json_error("search body invalid or too large"),
+            );
+        };
+        let Ok(raw) = std::str::from_utf8(&body) else {
+            return json_resp(
+                StatusCode::BAD_REQUEST,
+                json_error("search body must be UTF-8"),
+            );
+        };
+        let parsed = match crate::search::parse_search_request(raw) {
+            Ok(r) => r,
+            Err(msg) => {
+                state.search_metrics.record_error();
+                return json_resp(StatusCode::BAD_REQUEST, json_error(&msg));
+            }
+        };
+        return match crate::search::execute_search_with_metrics(
+            &parsed,
+            Some(&state.search_metrics),
+        )
+        .await
+        {
+            Ok(rep) => json_resp(StatusCode::OK, rep.to_json()),
+            Err(msg) => json_resp(StatusCode::BAD_REQUEST, json_error(&msg)),
+        };
+    }
     if path == "/api/v1/preview" {
         if req.method() != Method::POST {
             return admin_text(StatusCode::METHOD_NOT_ALLOWED, "method not allowed");
@@ -3946,7 +4096,11 @@ async fn handle_admin(req: Request<Incoming>, state: &AdminState) -> Response<Co
             snap.pii.metrics().render_prometheus(&mut body);
             snap.lookups.render_prometheus(&mut body);
             snap.pipelines.metrics().render_prometheus(&mut body);
+            snap.metric_transforms
+                .metrics()
+                .render_prometheus(&mut body);
             state.source_metrics.render_prometheus(&mut body);
+            state.search_metrics.render_prometheus(&mut body);
             state
                 .io_uring_metrics
                 .render_prometheus(state.io_uring_backend, &mut body);

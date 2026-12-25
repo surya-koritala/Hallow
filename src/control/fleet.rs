@@ -2673,6 +2673,38 @@ async fn handle_leader_req(
                 Err(msg) => json_resp(StatusCode::BAD_REQUEST, json_error(&msg)),
             }
         }
+        (Method::POST, "/api/v1/search") => {
+            let p = match authz(req.headers(), Action::Read, None) {
+                Ok(p) => p,
+                Err(e) => return auth_err_resp(&e),
+            };
+            let Ok(body) = read_body_bounded(req.into_body(), MAX_API_BODY_BYTES).await else {
+                return json_resp(StatusCode::BAD_REQUEST, json_error("search body too large"));
+            };
+            let Ok(raw) = std::str::from_utf8(&body) else {
+                return json_resp(
+                    StatusCode::BAD_REQUEST,
+                    json_error("search body must be UTF-8"),
+                );
+            };
+            let parsed = match crate::search::parse_search_request(raw) {
+                Ok(r) => r,
+                Err(msg) => return json_resp(StatusCode::BAD_REQUEST, json_error(&msg)),
+            };
+            match crate::search::execute_search(&parsed).await {
+                Ok(rep) => {
+                    fleet.audit.record(
+                        &p,
+                        "cold.search",
+                        &parsed.source,
+                        "ok",
+                        &format!("matched={}", rep.rows_matched),
+                    );
+                    json_resp(StatusCode::OK, rep.to_json())
+                }
+                Err(msg) => json_resp(StatusCode::BAD_REQUEST, json_error(&msg)),
+            }
+        }
         _ => {
             handle_dynamic_leader_routes(
                 method,

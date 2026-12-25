@@ -544,6 +544,7 @@ fn schema_metadata_and_all_top_level_hallow_config_keys_match_bidirectionally() 
         "pii",
         "lookups",
         "pipelines",
+        "metric_transforms",
         "sources",
         "destinations",
         "control_plane",
