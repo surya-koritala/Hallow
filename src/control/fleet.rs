@@ -610,6 +610,317 @@ struct FleetInner {
     alert_last_sent_ms: HashMap<String, u64>,
 }
 
+const MAX_SAVED_QUERIES: usize = 200;
+
+/// Persisted cold-lake Pipe Query preset managed via `/api/v1/search/saved`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SavedLakeQuery {
+    pub id: String,
+    pub name: String,
+    pub query: String,
+    pub source: String,
+    pub signal: String,
+    pub distributed: bool,
+    pub created_at_ms: u64,
+}
+
+impl SavedLakeQuery {
+    fn write_json(&self, out: &mut String) {
+        out.push_str("{\"id\":");
+        push_json_str(out, &self.id);
+        out.push_str(",\"name\":");
+        push_json_str(out, &self.name);
+        out.push_str(",\"query\":");
+        push_json_str(out, &self.query);
+        out.push_str(",\"source\":");
+        push_json_str(out, &self.source);
+        out.push_str(",\"signal\":");
+        push_json_str(out, &self.signal);
+        let _ = write!(
+            out,
+            ",\"distributed\":{},\"created_at_ms\":{}}}",
+            self.distributed, self.created_at_ms
+        );
+    }
+}
+
+/// Thread-safe, bounded store for saved cold-lake search queries with optional atomic JSON persistence.
+#[derive(Debug)]
+pub struct SavedQueryStore {
+    persist_path: Option<PathBuf>,
+    items: RwLock<Vec<SavedLakeQuery>>,
+}
+
+impl Default for SavedQueryStore {
+    fn default() -> Self {
+        Self {
+            persist_path: None,
+            items: RwLock::new(Vec::new()),
+        }
+    }
+}
+
+impl SavedQueryStore {
+    /// Open a saved query store, reloading any persisted queries from `persist_path` when present.
+    ///
+    /// # Errors
+    /// Returns an error if an existing saved queries file cannot be read.
+    pub fn open(persist_path: Option<PathBuf>) -> Result<Self, String> {
+        let mut loaded = Vec::new();
+        if let Some(ref path) = persist_path
+            && path.exists()
+        {
+            let raw = fs::read_to_string(path)
+                .map_err(|e| format!("failed reading saved queries '{}': {e}", path.display()))?;
+            let _ = mini_json::for_each_object_field(raw.as_bytes(), |k, v| {
+                if k == "queries" {
+                    let _ = mini_json::for_each_array_item(v, |item| {
+                        if loaded.len() >= MAX_SAVED_QUERIES {
+                            return;
+                        }
+                        let mut q = SavedLakeQuery {
+                            id: String::new(),
+                            name: String::new(),
+                            query: String::new(),
+                            source: String::new(),
+                            signal: "logs".to_owned(),
+                            distributed: false,
+                            created_at_ms: 0,
+                        };
+                        let _ = mini_json::for_each_object_field(item, |fk, fv| match fk {
+                            "id" => q.id = mini_json::value_as_string(fv),
+                            "name" => q.name = mini_json::value_as_string(fv),
+                            "query" => q.query = mini_json::value_as_string(fv),
+                            "source" => q.source = mini_json::value_as_string(fv),
+                            "signal" => q.signal = mini_json::value_as_string(fv),
+                            "distributed" => q.distributed = fv == b"true",
+                            "created_at_ms" => q.created_at_ms = parse_u64_slice(fv),
+                            _ => {}
+                        });
+                        if !q.id.is_empty() && !q.name.is_empty() {
+                            loaded.push(q);
+                        }
+                    });
+                }
+            });
+        }
+        Ok(Self {
+            persist_path,
+            items: RwLock::new(loaded),
+        })
+    }
+
+    fn format_list_json(items: &[SavedLakeQuery]) -> String {
+        let mut out = String::with_capacity(64 + items.len() * 192);
+        out.push_str("{\"queries\":[");
+        for (i, q) in items.iter().enumerate() {
+            if i > 0 {
+                out.push(',');
+            }
+            q.write_json(&mut out);
+        }
+        out.push_str("]}");
+        out
+    }
+
+    fn persist_locked(&self, items: &[SavedLakeQuery]) -> Result<(), String> {
+        let Some(ref path) = self.persist_path else {
+            return Ok(());
+        };
+        if let Some(parent) = path.parent() {
+            fs::create_dir_all(parent).map_err(|e| {
+                format!(
+                    "failed creating saved queries dir '{}': {e}",
+                    parent.display()
+                )
+            })?;
+        }
+        let tmp = path.with_extension("json.tmp");
+        let json = Self::format_list_json(items);
+        fs::write(&tmp, json.as_bytes())
+            .map_err(|e| format!("failed writing saved queries '{}': {e}", tmp.display()))?;
+        fs::rename(&tmp, path)
+            .map_err(|e| format!("failed persisting saved queries '{}': {e}", path.display()))
+    }
+
+    /// Render all saved queries as `{"queries":[...]}`.
+    pub fn list_json(&self) -> String {
+        let guard = self
+            .items
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        Self::format_list_json(&guard)
+    }
+
+    /// Create or update a saved lake query from a JSON request body.
+    ///
+    /// # Errors
+    /// Returns a validation or persistence error string.
+    pub fn upsert_from_json(&self, raw_json: &str) -> Result<(SavedLakeQuery, String), String> {
+        let trimmed = raw_json.trim();
+        if !trimmed.starts_with('{') || !trimmed.ends_with('}') {
+            return Err("saved query payload must be a JSON object".to_owned());
+        }
+        let mut id = String::new();
+        let mut name = String::new();
+        let mut query = String::new();
+        let mut source = String::new();
+        let mut signal = String::from("logs");
+        let mut distributed = false;
+        let ok = mini_json::for_each_object_field(trimmed.as_bytes(), |k, v| match k {
+            "id" => mini_json::value_as_string(v).trim().clone_into(&mut id),
+            "name" => mini_json::value_as_string(v).trim().clone_into(&mut name),
+            "query" => query = mini_json::value_as_string(v),
+            "source" => mini_json::value_as_string(v).trim().clone_into(&mut source),
+            "signal" => {
+                let s = mini_json::value_as_string(v).trim().to_ascii_lowercase();
+                if !s.is_empty() {
+                    signal = s;
+                }
+            }
+            "distributed" => distributed = v == b"true",
+            _ => {}
+        });
+        if !ok {
+            return Err("invalid JSON in saved query payload".to_owned());
+        }
+        if name.is_empty() || name.len() > 120 {
+            return Err("saved query 'name' must be 1..=120 characters".to_owned());
+        }
+        if !matches!(signal.as_str(), "logs" | "traces" | "metrics") {
+            return Err(format!(
+                "invalid signal '{signal}' (expected logs, traces, or metrics)"
+            ));
+        }
+        if query.len() > 4096 || source.len() > 2048 {
+            return Err("saved query or source exceeds maximum length".to_owned());
+        }
+
+        let now_ms = unix_now_ns() / 1_000_000;
+        let clean_id = if id.is_empty() {
+            let slug: String = name
+                .chars()
+                .map(|c| {
+                    if c.is_ascii_alphanumeric() {
+                        c.to_ascii_lowercase()
+                    } else {
+                        '-'
+                    }
+                })
+                .take(40)
+                .collect();
+            format!("{slug}-{now_ms}")
+        } else {
+            id
+        };
+
+        let saved = SavedLakeQuery {
+            id: clean_id,
+            name,
+            query,
+            source,
+            signal,
+            distributed,
+            created_at_ms: now_ms,
+        };
+
+        let mut guard = self
+            .items
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Some(slot) = guard.iter_mut().find(|existing| {
+            existing.id == saved.id || existing.name.eq_ignore_ascii_case(&saved.name)
+        }) {
+            *slot = saved.clone();
+        } else {
+            if guard.len() >= MAX_SAVED_QUERIES {
+                return Err(format!("saved queries limit reached ({MAX_SAVED_QUERIES})"));
+            }
+            guard.insert(0, saved.clone());
+        }
+        self.persist_locked(&guard)?;
+
+        let mut out = String::with_capacity(256 + guard.len() * 192);
+        out.push_str("{\"saved\":");
+        saved.write_json(&mut out);
+        out.push_str(",\"queries\":[");
+        for (i, q) in guard.iter().enumerate() {
+            if i > 0 {
+                out.push(',');
+            }
+            q.write_json(&mut out);
+        }
+        out.push_str("]}");
+        Ok((saved, out))
+    }
+
+    /// Delete a saved query by `id`, returning updated `{"queries":[...]}` JSON.
+    ///
+    /// # Errors
+    /// Returns an error if `id` is empty, not found, or persistence fails.
+    pub fn delete_by_id(&self, id: &str) -> Result<String, String> {
+        let needle = id.trim();
+        if needle.is_empty() {
+            return Err("missing 'id' query parameter".to_owned());
+        }
+        let mut guard = self
+            .items
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let before = guard.len();
+        guard.retain(|q| q.id != needle);
+        if guard.len() == before {
+            return Err(format!("saved query '{needle}' not found"));
+        }
+        self.persist_locked(&guard)?;
+        Ok(Self::format_list_json(&guard))
+    }
+}
+
+/// Extract and percent-decode a query parameter value from a URL query string.
+pub fn extract_query_param(query: Option<&str>, key: &str) -> Option<String> {
+    let q = query?;
+    for pair in q.split('&') {
+        if let Some((k, v)) = pair.split_once('=')
+            && k == key
+        {
+            return Some(percent_decode_simple(v));
+        }
+    }
+    None
+}
+
+fn percent_decode_simple(raw: &str) -> String {
+    let bytes = raw.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        match bytes[i] {
+            b'+' => {
+                out.push(b' ');
+                i += 1;
+            }
+            b'%' if i + 2 < bytes.len() => {
+                let hi = (bytes[i + 1] as char).to_digit(16);
+                let lo = (bytes[i + 2] as char).to_digit(16);
+                if let (Some(h), Some(l)) = (hi, lo) {
+                    #[allow(clippy::cast_possible_truncation)]
+                    out.push(((h << 4) | l) as u8);
+                    i += 3;
+                } else {
+                    out.push(bytes[i]);
+                    i += 1;
+                }
+            }
+            b => {
+                out.push(b);
+                i += 1;
+            }
+        }
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
+
 /// Thread-safe Fleet Control Plane engine managing worker groups, signed immutable bundles,
 /// canary rollouts, rollbacks, worker telemetry, alerting, RBAC, and audit logging.
 #[derive(Debug)]
@@ -625,6 +936,7 @@ pub struct FleetManager {
     pub gitops: Arc<GitOpsManager>,
     pub ha: Option<Arc<HaCoordinator>>,
     pub opamp: Arc<crate::control::opamp::OpAmpRegistry>,
+    pub saved_queries: Arc<SavedQueryStore>,
     ha_node_id: String,
     ui_enabled: bool,
 }
@@ -638,6 +950,8 @@ impl FleetManager {
         let auth = Arc::new(AuthManager::from_config(&cfg.auth)?);
         let audit_path = cfg.data_dir.as_ref().map(|d| d.join("audit.jsonl"));
         let audit = Arc::new(AuditLog::open(audit_path)?);
+        let saved_queries_path = cfg.data_dir.as_ref().map(|d| d.join("saved_queries.json"));
+        let saved_queries = Arc::new(SavedQueryStore::open(saved_queries_path)?);
         let capture = Arc::new(LiveCaptureHub::new(cfg.capture_capacity));
         let gitops = Arc::new(GitOpsManager::new(cfg.gitops.clone())?);
         let ha = if cfg.ha.enabled {
@@ -678,6 +992,7 @@ impl FleetManager {
             gitops,
             ha,
             opamp: Arc::new(crate::control::opamp::OpAmpRegistry::default()),
+            saved_queries,
             ha_node_id,
             ui_enabled: cfg.ui_enabled,
         })
@@ -2092,7 +2407,8 @@ pub async fn start_leader(mut cfg: LeaderConfig) -> Result<RunningLeader, String
                                 let pc = peer_cert.clone();
                                 async move {
                                     Ok::<_, Infallible>(
-                                        handle_leader_req(req, fleet, pc.as_deref()).await,
+                                        Box::pin(handle_leader_req(req, fleet, pc.as_deref()))
+                                            .await,
                                     )
                                 }
                             });
@@ -2111,7 +2427,9 @@ pub async fn start_leader(mut cfg: LeaderConfig) -> Result<RunningLeader, String
                             let svc = service_fn(move |req| {
                                 let fleet = Arc::clone(&f);
                                 async move {
-                                    Ok::<_, Infallible>(handle_leader_req(req, fleet, None).await)
+                                    Ok::<_, Infallible>(
+                                        Box::pin(handle_leader_req(req, fleet, None)).await,
+                                    )
                                 }
                             });
                             let builder = AutoServerBuilder::new(TokioExecutor::new());
@@ -2970,6 +3288,62 @@ async fn handle_leader_req(
                         ),
                     );
                     json_resp(StatusCode::OK, rep.to_json())
+                }
+                Err(msg) => json_resp(StatusCode::BAD_REQUEST, json_error(&msg)),
+            }
+        }
+        (Method::GET, "/api/v1/search/saved") => {
+            if let Err(e) = authz(req.headers(), Action::Read, None) {
+                return auth_err_resp(&e);
+            }
+            json_resp(StatusCode::OK, fleet.saved_queries.list_json())
+        }
+        (Method::POST, "/api/v1/search/saved") => {
+            let p = match authz(req.headers(), Action::Edit, None) {
+                Ok(p) => p,
+                Err(e) => return auth_err_resp(&e),
+            };
+            let Ok(body) = read_body_bounded(req.into_body(), MAX_API_BODY_BYTES).await else {
+                return json_resp(
+                    StatusCode::BAD_REQUEST,
+                    json_error("saved query body too large"),
+                );
+            };
+            let Ok(raw) = std::str::from_utf8(&body) else {
+                return json_resp(
+                    StatusCode::BAD_REQUEST,
+                    json_error("saved query body must be UTF-8"),
+                );
+            };
+            match fleet.saved_queries.upsert_from_json(raw) {
+                Ok((saved, json)) => {
+                    fleet.audit.record(
+                        &p,
+                        "cold.search.save",
+                        &saved.id,
+                        "ok",
+                        &format!("name={} signal={}", saved.name, saved.signal),
+                    );
+                    json_resp(StatusCode::CREATED, json)
+                }
+                Err(msg) => json_resp(StatusCode::BAD_REQUEST, json_error(&msg)),
+            }
+        }
+        (Method::DELETE, "/api/v1/search/saved") => {
+            let p = match authz(req.headers(), Action::Edit, None) {
+                Ok(p) => p,
+                Err(e) => return auth_err_resp(&e),
+            };
+            let id = extract_query_param(query_str.as_deref(), "id").unwrap_or_default();
+            match fleet.saved_queries.delete_by_id(&id) {
+                Ok(json) => {
+                    fleet
+                        .audit
+                        .record(&p, "cold.search.delete", &id, "ok", "deleted");
+                    json_resp(StatusCode::OK, json)
+                }
+                Err(msg) if msg.contains("not found") => {
+                    json_resp(StatusCode::NOT_FOUND, json_error(&msg))
                 }
                 Err(msg) => json_resp(StatusCode::BAD_REQUEST, json_error(&msg)),
             }
@@ -6281,5 +6655,144 @@ renew_interval_ms = 1000
         assert_eq!(bad_resp.status(), StatusCode::BAD_REQUEST);
 
         leader.shutdown().await;
+    }
+
+    #[tokio::test]
+    #[allow(clippy::too_many_lines)]
+    async fn leader_saved_lake_queries_crud_and_disk_persistence() {
+        let dir = std::env::temp_dir().join(format!(
+            "hallow-saved-queries-test-{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let leader = start_leader(LeaderConfig {
+            bind_addr: SocketAddr::from(([127, 0, 0, 1], 0)),
+            data_dir: Some(dir.clone()),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+        let base_url = format!("http://{}", leader.addr);
+        let client = build_http_client(&ClientTlsConfig::default(), false).unwrap();
+
+        // 1. Initial GET returns empty list
+        let init = client
+            .request(
+                Request::builder()
+                    .method(Method::GET)
+                    .uri(format!("{base_url}/api/v1/search/saved"))
+                    .body(Full::new(Bytes::new()))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(init.status(), StatusCode::OK);
+        let init_body = String::from_utf8(
+            init.into_body()
+                .collect()
+                .await
+                .unwrap()
+                .to_bytes()
+                .to_vec(),
+        )
+        .unwrap();
+        assert_eq!(init_body, "{\"queries\":[]}");
+
+        // 2. POST creates a saved query and persists to saved_queries.json
+        let create_payload = r#"{"id":"err-spike","name":"Checkout Error Spike","query":"| stats count() by service | timechart span=1m count()","source":"s3://lake/hallow","signal":"logs","distributed":true}"#;
+        let created = client
+            .request(
+                Request::builder()
+                    .method(Method::POST)
+                    .uri(format!("{base_url}/api/v1/search/saved"))
+                    .body(Full::new(Bytes::from(create_payload)))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(created.status(), StatusCode::CREATED);
+        let created_body = String::from_utf8(
+            created
+                .into_body()
+                .collect()
+                .await
+                .unwrap()
+                .to_bytes()
+                .to_vec(),
+        )
+        .unwrap();
+        assert!(
+            created_body.contains("\"id\":\"err-spike\""),
+            "{created_body}"
+        );
+        assert!(
+            created_body.contains("\"distributed\":true"),
+            "{created_body}"
+        );
+        assert!(dir.join("saved_queries.json").exists());
+
+        // 3. Reloading a new SavedQueryStore from disk restores the persisted query
+        let reloaded = SavedQueryStore::open(Some(dir.join("saved_queries.json"))).unwrap();
+        assert!(reloaded.list_json().contains("Checkout Error Spike"));
+
+        // 4. Invalid signal & empty name rejected with 400
+        let bad = client
+            .request(
+                Request::builder()
+                    .method(Method::POST)
+                    .uri(format!("{base_url}/api/v1/search/saved"))
+                    .body(Full::new(Bytes::from(r#"{"name":"Bad","signal":"bogus"}"#)))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(bad.status(), StatusCode::BAD_REQUEST);
+
+        // 5. DELETE missing returns 404; DELETE existing returns 200 and empties store
+        let del_miss = client
+            .request(
+                Request::builder()
+                    .method(Method::DELETE)
+                    .uri(format!("{base_url}/api/v1/search/saved?id=does-not-exist"))
+                    .body(Full::new(Bytes::new()))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(del_miss.status(), StatusCode::NOT_FOUND);
+
+        let del_ok = client
+            .request(
+                Request::builder()
+                    .method(Method::DELETE)
+                    .uri(format!("{base_url}/api/v1/search/saved?id=err-spike"))
+                    .body(Full::new(Bytes::new()))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(del_ok.status(), StatusCode::OK);
+        let del_body = String::from_utf8(
+            del_ok
+                .into_body()
+                .collect()
+                .await
+                .unwrap()
+                .to_bytes()
+                .to_vec(),
+        )
+        .unwrap();
+        assert_eq!(del_body, "{\"queries\":[]}");
+
+        // Direct query param decoding check
+        assert_eq!(
+            extract_query_param(Some("a=1&id=my%20query+1"), "id").as_deref(),
+            Some("my query 1")
+        );
+
+        leader.shutdown().await;
+        let _ = fs::remove_dir_all(&dir);
     }
 }

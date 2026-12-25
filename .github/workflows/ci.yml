@@ -93,6 +93,10 @@ jobs:
           bash -n scripts/live_edge_sources_e2e.sh
           bash -n scripts/live_m22_search_test_metrics_e2e.sh
           bash -n scripts/live_m23_trisignal_opamp_e2e.sh
+          bash -n scripts/live_m24_auth_scram_proxy_e2e.sh
+          bash -n scripts/live_m25_ql_dist_search_cloud_e2e.sh
+          bash -n scripts/live_k8s_helm_e2e.sh
+          bash -n scripts/live_rolling_upgrade_e2e.sh
           bash -n scripts/live_resilience_and_auth_e2e.sh
           bash -n scripts/ci_live_container_e2e.sh
           bash -n benchmarks/aws/run_live_aws_services_e2e.sh
@@ -101,6 +105,7 @@ jobs:
           bash -n benchmarks/aws/run_v019_ha_chaos_soak.sh
           bash -n benchmarks/aws/run_v020_multiring_iouring_and_edge.sh
           bash -n benchmarks/aws/run_v022_edge_shootout.sh
+          bash -n benchmarks/aws/run_v023_edge_ram_shootout.sh
           bash -n scripts/soak_test.sh
 
   io-uring-check:
@@ -135,6 +140,7 @@ jobs:
         run: |
           cargo check --all-targets
           cargo test --lib sources::evtx
+          cargo test --test windows_live_e2e -- --nocapture
 
   live-container-e2e:
     name: Live Container E2E (ClickHouse, Loki, Redis, S3 HA & SIGKILL WAL)

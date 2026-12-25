@@ -26,7 +26,7 @@ use object_store::path::Path as ObjPath;
 use object_store::{ObjectStore, ObjectStoreExt};
 use ring::{digest, hmac};
 use serde::Deserialize;
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::fmt::Write as _;
 use std::io::{Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
@@ -66,8 +66,25 @@ pub struct KafkaSourceConfig {
     pub sasl_username: String,
     pub sasl_password: String,
     pub sasl_password_env: String,
-    /// Optional Kafka SASL mechanism: `""` / `"PLAIN"` (default when credentials set), `"SCRAM-SHA-256"`, or `"SCRAM-SHA-512"`.
+    /// Optional Kafka SASL mechanism: `""` / `"PLAIN"` (default when credentials set), `"SCRAM-SHA-256"`, `"SCRAM-SHA-512"`, `"OAUTHBEARER"`, or `"AWS_MSK_IAM"`.
     pub sasl_mechanism: String,
+    /// Optional `OAuth2` token endpoint URL for `OAUTHBEARER` `client_credentials` grant.
+    pub oauth_token_url: String,
+    /// Optional `OAuth2` `client_id` for `OAUTHBEARER` `client_credentials` grant.
+    pub oauth_client_id: String,
+    /// Optional environment variable name supplying the `OAuth2` `client_secret`.
+    pub oauth_client_secret_env: String,
+    /// Optional `OAuth2` scope for `OAUTHBEARER` `client_credentials` grant.
+    pub oauth_scope: String,
+    /// Optional environment variable name supplying a static `OAUTHBEARER` bearer token.
+    pub oauth_token_env: String,
+    /// Optional RFC 7628 `OAUTHBEARER` key-value extension pairs (e.g. `logicalCluster`).
+    pub oauth_extensions: BTreeMap<String, String>,
+    /// Optional AWS region for `AWS_MSK_IAM` (falls back to `AWS_REGION` / `AWS_DEFAULT_REGION`).
+    #[serde(alias = "region")]
+    pub aws_region: String,
+    /// Optional AWS IAM role ARN to assume via STS `AssumeRole` for `AWS_MSK_IAM`.
+    pub aws_role_arn: String,
     /// Optional message value format: `""` / `"raw"` (default) or `"avro"` (Confluent wire framing).
     pub value_format: String,
     /// Confluent Schema Registry base URL when `value_format = "avro"`.
@@ -94,6 +111,14 @@ impl Default for KafkaSourceConfig {
             sasl_password: String::new(),
             sasl_password_env: String::new(),
             sasl_mechanism: String::new(),
+            oauth_token_url: String::new(),
+            oauth_client_id: String::new(),
+            oauth_client_secret_env: String::new(),
+            oauth_scope: String::new(),
+            oauth_token_env: String::new(),
+            oauth_extensions: BTreeMap::new(),
+            aws_region: String::new(),
+            aws_role_arn: String::new(),
             value_format: String::new(),
             schema_registry_url: String::new(),
             schema_registry_auth_env: String::new(),
@@ -769,6 +794,69 @@ async fn connect_kafka_stream(
     }
 }
 
+fn non_empty_trimmed(raw: &str) -> Option<String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        None
+    } else {
+        Some(trimmed.to_owned())
+    }
+}
+
+fn build_source_sasl_config(
+    cfg: &KafkaSourceConfig,
+    broker: &str,
+) -> Result<Option<crate::kafka_auth::KafkaSaslConfig>, String> {
+    let mech = crate::kafka_auth::SaslMechanism::parse(&cfg.sasl_mechanism)?;
+    match mech {
+        crate::kafka_auth::SaslMechanism::OAuthBearer => {
+            let oauth_token = resolve_secret(&cfg.oauth_token_env, "")
+                .or_else(|| resolve_secret(&cfg.sasl_password_env, &cfg.sasl_password));
+            Ok(Some(crate::kafka_auth::KafkaSaslConfig {
+                mechanism: mech,
+                oauth_token,
+                oauth_token_url: non_empty_trimmed(&cfg.oauth_token_url),
+                oauth_client_id: non_empty_trimmed(&cfg.oauth_client_id),
+                oauth_client_secret: resolve_secret(&cfg.oauth_client_secret_env, ""),
+                oauth_scope: non_empty_trimmed(&cfg.oauth_scope),
+                oauth_extensions: cfg.oauth_extensions.clone(),
+                broker_host: broker.to_owned(),
+                tls: cfg.tls.clone(),
+                ..Default::default()
+            }))
+        }
+        crate::kafka_auth::SaslMechanism::AwsMskIam => {
+            Ok(Some(crate::kafka_auth::KafkaSaslConfig {
+                mechanism: mech,
+                broker_host: broker.to_owned(),
+                aws_region: non_empty_trimmed(&cfg.aws_region),
+                aws_role_arn: non_empty_trimmed(&cfg.aws_role_arn),
+                tls: cfg.tls.clone(),
+                ..Default::default()
+            }))
+        }
+        crate::kafka_auth::SaslMechanism::Plain
+        | crate::kafka_auth::SaslMechanism::ScramSha256
+        | crate::kafka_auth::SaslMechanism::ScramSha512 => {
+            let pass = resolve_secret(&cfg.sasl_password_env, &cfg.sasl_password);
+            if !cfg.sasl_username.trim().is_empty()
+                && let Some(pw) = pass
+            {
+                Ok(Some(crate::kafka_auth::KafkaSaslConfig {
+                    mechanism: mech,
+                    username: cfg.sasl_username.trim().to_owned(),
+                    password: pw,
+                    broker_host: broker.to_owned(),
+                    tls: cfg.tls.clone(),
+                    ..Default::default()
+                }))
+            } else {
+                Ok(None)
+            }
+        }
+    }
+}
+
 /// Spawn the pure-Rust native Kafka / Redpanda pull consumer.
 ///
 /// # Errors
@@ -797,7 +885,6 @@ pub fn spawn_kafka_source(
         } else {
             -1i64
         };
-        let sasl_pass = resolve_secret(&cfg.sasl_password_env, &cfg.sasl_password);
         let schema_registry = if cfg.value_format.trim().eq_ignore_ascii_case("avro")
             && !cfg.schema_registry_url.trim().is_empty()
         {
@@ -830,23 +917,26 @@ pub fn spawn_kafka_source(
                     () = tokio::time::sleep(poll_dur) => continue,
                 }
             };
-            if !cfg.sasl_username.trim().is_empty()
-                && let Some(ref pass) = sasl_pass
-            {
-                let auth_ok = match crate::kafka_auth::SaslMechanism::parse(&cfg.sasl_mechanism) {
-                    Ok(mech) => crate::kafka_auth::authenticate_kafka_sasl(
+            match build_source_sasl_config(&cfg, broker) {
+                Ok(Some(sasl_cfg)) => {
+                    if crate::kafka_auth::authenticate_kafka_sasl_with_config(
                         stream.as_mut(),
                         &cfg.client_id,
-                        mech,
-                        cfg.sasl_username.trim(),
-                        pass,
+                        &sasl_cfg,
                         &mut corr,
                     )
                     .await
-                    .is_ok(),
-                    Err(_) => false,
-                };
-                if !auth_ok {
+                    .is_err()
+                    {
+                        metrics.rejected_auth.fetch_add(1, Ordering::Relaxed);
+                        tokio::select! {
+                            _ = shutdown_rx.changed() => break 'outer,
+                            () = tokio::time::sleep(poll_dur) => continue,
+                        }
+                    }
+                }
+                Ok(None) => {}
+                Err(_) => {
                     metrics.rejected_auth.fetch_add(1, Ordering::Relaxed);
                     tokio::select! {
                         _ = shutdown_rx.changed() => break 'outer,
@@ -3719,5 +3809,61 @@ mod tests {
         solo_handle.join().await;
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn kafka_source_sasl_config_builds_oauthbearer_and_aws_msk_iam() {
+        let oauth_cfg = KafkaSourceConfig {
+            sasl_mechanism: "OAUTHBEARER".to_owned(),
+            sasl_password: "static-src-token".to_owned(),
+            oauth_token_url: "https://idp.example.com/oauth2/token".to_owned(),
+            oauth_client_id: "src-cid".to_owned(),
+            oauth_scope: "kafka:read".to_owned(),
+            ..Default::default()
+        };
+        let built_oauth = build_source_sasl_config(&oauth_cfg, "b-1:9093")
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            built_oauth.mechanism,
+            crate::kafka_auth::SaslMechanism::OAuthBearer
+        );
+        assert_eq!(built_oauth.oauth_token.as_deref(), Some("static-src-token"));
+        assert_eq!(
+            built_oauth.oauth_token_url.as_deref(),
+            Some("https://idp.example.com/oauth2/token")
+        );
+        assert_eq!(built_oauth.oauth_client_id.as_deref(), Some("src-cid"));
+        assert_eq!(built_oauth.oauth_scope.as_deref(), Some("kafka:read"));
+
+        let msk_cfg = KafkaSourceConfig {
+            sasl_mechanism: "AWS_MSK_IAM".to_owned(),
+            aws_region: "us-west-2".to_owned(),
+            aws_role_arn: "arn:aws:iam::123456789012:role/msk-reader".to_owned(),
+            ..Default::default()
+        };
+        let built_msk = build_source_sasl_config(&msk_cfg, "b-1.msk.us-west-2.amazonaws.com:9098")
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            built_msk.mechanism,
+            crate::kafka_auth::SaslMechanism::AwsMskIam
+        );
+        assert_eq!(
+            built_msk.broker_host,
+            "b-1.msk.us-west-2.amazonaws.com:9098"
+        );
+        assert_eq!(built_msk.aws_region.as_deref(), Some("us-west-2"));
+        assert_eq!(
+            built_msk.aws_role_arn.as_deref(),
+            Some("arn:aws:iam::123456789012:role/msk-reader")
+        );
+
+        let plain_none = KafkaSourceConfig::default();
+        assert!(
+            build_source_sasl_config(&plain_none, "b-1:9092")
+                .unwrap()
+                .is_none()
+        );
     }
 }

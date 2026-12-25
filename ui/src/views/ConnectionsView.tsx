@@ -25,7 +25,13 @@ interface ConnectionsViewProps {
 }
 
 type ClickHouseFormat = 'json_each_row' | 'row_binary' | 'arrow_stream';
-type SaslMechanism = '' | 'PLAIN' | 'SCRAM-SHA-256' | 'SCRAM-SHA-512';
+type SaslMechanism =
+  | ''
+  | 'PLAIN'
+  | 'SCRAM-SHA-256'
+  | 'SCRAM-SHA-512'
+  | 'OAUTHBEARER'
+  | 'AWS_MSK_IAM';
 type ContainerLogFormat = 'auto' | 'none' | 'cri' | 'docker';
 
 export default function ConnectionsView(props: ConnectionsViewProps) {
@@ -57,6 +63,10 @@ export default function ConnectionsView(props: ConnectionsViewProps) {
   const [pollIntervalMs, setPollIntervalMs] = createSignal(60000);
   const [oauthTokenUrl, setOauthTokenUrl] = createSignal('');
   const [oauthClientId, setOauthClientId] = createSignal('');
+  const [oauthClientSecretEnv, setOauthClientSecretEnv] = createSignal('');
+  const [oauthScope, setOauthScope] = createSignal('');
+  const [oauthTokenEnv, setOauthTokenEnv] = createSignal('');
+  const [awsRoleArn, setAwsRoleArn] = createSignal('');
   const [dryRunToken, setDryRunToken] = createSignal('');
 
   // v0.20–v0.24 Edge & File source fields
@@ -149,6 +159,12 @@ export default function ConnectionsView(props: ConnectionsViewProps) {
     setTokenEnv(info.defaultTokenEnv);
     setSaslMechanism('');
     setSaslUsername('');
+    setOauthTokenUrl(info.defaultOAuthTokenUrl ?? '');
+    setOauthClientId('');
+    setOauthClientSecretEnv('');
+    setOauthScope('');
+    setOauthTokenEnv('');
+    setAwsRoleArn('');
     setTlsProxyUrl('');
     setCompression(info.defaultCompression);
     setWireFormat('json_each_row');
@@ -157,6 +173,10 @@ export default function ConnectionsView(props: ConnectionsViewProps) {
     setPollIntervalMs(defaultIntervalFor(info.id));
     setOauthTokenUrl(info.defaultOAuthTokenUrl ?? '');
     setOauthClientId('');
+    setOauthClientSecretEnv('');
+    setOauthScope('');
+    setOauthTokenEnv('');
+    setAwsRoleArn('');
     setDryRunToken('');
     setPromK8sSd(false);
     setContainerLogFormat('auto');
@@ -205,6 +225,12 @@ export default function ConnectionsView(props: ConnectionsViewProps) {
     setTokenEnv(info.defaultTokenEnv);
     setSaslMechanism('');
     setSaslUsername('');
+    setOauthTokenUrl(info.defaultOAuthTokenUrl ?? '');
+    setOauthClientId('');
+    setOauthClientSecretEnv('');
+    setOauthScope('');
+    setOauthTokenEnv('');
+    setAwsRoleArn('');
     setTlsProxyUrl('');
     setCompression(d.compression && d.compression.trim() ? d.compression : info.defaultCompression);
     setWireFormat('json_each_row');
@@ -522,14 +548,28 @@ unlink_existing = true
           `topics = ["${resource().trim() || 'raw-logs'}"]`,
           `consumer_group = "${name}"`,
         ];
-        if (saslMechanism()) {
-          lines.push(`sasl_mechanism = "${saslMechanism()}"`);
+        const mech = saslMechanism();
+        if (mech) {
+          lines.push(`sasl_mechanism = "${mech}"`);
         }
-        if (saslUsername().trim()) {
-          lines.push(`sasl_username = "${saslUsername().trim()}"`);
-        }
-        if (tok) {
-          lines.push(`sasl_password_env = "${tok}"`);
+        if (mech === 'OAUTHBEARER') {
+          if (oauthTokenUrl().trim()) lines.push(`oauth_token_url = "${oauthTokenUrl().trim()}"`);
+          if (oauthClientId().trim()) lines.push(`oauth_client_id = "${oauthClientId().trim()}"`);
+          if (oauthClientSecretEnv().trim()) {
+            lines.push(`oauth_client_secret_env = "${oauthClientSecretEnv().trim()}"`);
+          }
+          if (oauthScope().trim()) lines.push(`oauth_scope = "${oauthScope().trim()}"`);
+          if (oauthTokenEnv().trim()) lines.push(`oauth_token_env = "${oauthTokenEnv().trim()}"`);
+        } else if (mech === 'AWS_MSK_IAM') {
+          lines.push(`aws_region = "${reg || 'us-east-1'}"`);
+          if (awsRoleArn().trim()) lines.push(`aws_role_arn = "${awsRoleArn().trim()}"`);
+        } else {
+          if (saslUsername().trim()) {
+            lines.push(`sasl_username = "${saslUsername().trim()}"`);
+          }
+          if (tok) {
+            lines.push(`sasl_password_env = "${tok}"`);
+          }
         }
         if (proxy) {
           lines.push('', '[sources.kafka.tls]', `proxy_url = "${proxy}"`);
@@ -673,6 +713,9 @@ default_service = "${name}"
       'enabled = true',
     ];
 
+    const isKafkaTokenAuth =
+      c.isKafka && (saslMechanism() === 'OAUTHBEARER' || saslMechanism() === 'AWS_MSK_IAM');
+
     if (c.isKafka) {
       const brokers = ep
         .split(',')
@@ -681,17 +724,29 @@ default_service = "${name}"
         .join(', ');
       lines.push(`brokers = [${brokers}]`);
       lines.push(`topic = "${resource().trim() || 'hallow-events'}"`);
-      if (saslMechanism()) {
-        lines.push(`sasl_mechanism = "${saslMechanism()}"`);
+      const mech = saslMechanism();
+      if (mech) {
+        lines.push(`sasl_mechanism = "${mech}"`);
       }
-      if (saslUsername().trim()) {
+      if (mech === 'OAUTHBEARER') {
+        if (oauthTokenUrl().trim()) lines.push(`oauth_token_url = "${oauthTokenUrl().trim()}"`);
+        if (oauthClientId().trim()) lines.push(`oauth_client_id = "${oauthClientId().trim()}"`);
+        if (oauthClientSecretEnv().trim()) {
+          lines.push(`oauth_client_secret_env = "${oauthClientSecretEnv().trim()}"`);
+        }
+        if (oauthScope().trim()) lines.push(`oauth_scope = "${oauthScope().trim()}"`);
+        if (oauthTokenEnv().trim()) lines.push(`oauth_token_env = "${oauthTokenEnv().trim()}"`);
+      } else if (mech === 'AWS_MSK_IAM') {
+        lines.push(`region = "${reg || 'us-east-1'}"`);
+        if (awsRoleArn().trim()) lines.push(`aws_role_arn = "${awsRoleArn().trim()}"`);
+      } else if (saslUsername().trim()) {
         lines.push(`username = "${saslUsername().trim()}"`);
       }
     } else {
       lines.push(`endpoint = "${ep}"`);
     }
 
-    if (c.hasRegion && reg) {
+    if (c.hasRegion && reg && !(c.isKafka && saslMechanism() === 'AWS_MSK_IAM')) {
       lines.push(`region = "${reg}"`);
     }
 
@@ -722,10 +777,10 @@ default_service = "${name}"
     if (c.isSyslog) {
       lines.push(`syslog_protocol = "${syslogProto()}"`);
     }
-    if (authMode() && authMode() !== 'none') {
+    if (!isKafkaTokenAuth && authMode() && authMode() !== 'none') {
       lines.push(`auth_mode = "${authMode()}"`);
     }
-    if (tok) {
+    if (!isKafkaTokenAuth && tok) {
       const key =
         authMode() === 'basic' || (c.isKafka && saslMechanism()) ? 'password_env' : 'token_env';
       lines.push(`${key} = "${tok}"`);
@@ -826,6 +881,12 @@ default_service = "${name}"
   const showSourceTokenEnv = () => {
     const c = activeConnector();
     if (c.category !== 'source' || c.collectorPreset) return false;
+    if (
+      c.id === 'src_kafka' &&
+      (saslMechanism() === 'OAUTHBEARER' || saslMechanism() === 'AWS_MSK_IAM')
+    ) {
+      return false;
+    }
     return (
       c.id === 'src_prometheus_scrape' ||
       c.id === 'src_k8s_events' ||
@@ -1328,7 +1389,7 @@ default_service = "${name}"
               </fieldset>
             </Show>
 
-            {/* Kafka / Redpanda SASL Mechanism (PLAIN / SCRAM-SHA-256 / SCRAM-SHA-512) */}
+            {/* Kafka / Redpanda SASL Mechanism (PLAIN / SCRAM / OAUTHBEARER / AWS_MSK_IAM) */}
             <Show when={activeConnector().isKafka}>
               <div class="two-col">
                 <div class="field">
@@ -1344,23 +1405,143 @@ default_service = "${name}"
                     <option value="PLAIN">PLAIN</option>
                     <option value="SCRAM-SHA-256">SCRAM-SHA-256</option>
                     <option value="SCRAM-SHA-512">SCRAM-SHA-512</option>
+                    <option value="OAUTHBEARER">OAUTHBEARER (OAuth2 / OIDC)</option>
+                    <option value="AWS_MSK_IAM">AWS_MSK_IAM (SigV4 IAM)</option>
                   </select>
                 </div>
+
+                <Show
+                  when={
+                    saslMechanism() !== 'OAUTHBEARER' && saslMechanism() !== 'AWS_MSK_IAM'
+                  }
+                >
+                  <div class="field">
+                    <label for="cs-sasl-user">SASL Username</label>
+                    <input
+                      id="cs-sasl-user"
+                      name="sasl_username"
+                      class="input mono"
+                      autocorrect="off"
+                      autocapitalize="none"
+                      spellcheck={false}
+                      placeholder="hallow-client"
+                      value={saslUsername()}
+                      onInput={(e) => setSaslUsername(e.currentTarget.value)}
+                    />
+                  </div>
+                </Show>
+
+                <Show when={saslMechanism() === 'AWS_MSK_IAM'}>
+                  <div class="field">
+                    <label for="cs-msk-region">AWS Region</label>
+                    <input
+                      id="cs-msk-region"
+                      name="region"
+                      class="input mono"
+                      autocorrect="off"
+                      autocapitalize="none"
+                      spellcheck={false}
+                      placeholder="us-east-1"
+                      value={cloudRegion()}
+                      onInput={(e) => setCloudRegion(e.currentTarget.value)}
+                    />
+                  </div>
+                </Show>
+              </div>
+
+              <Show when={saslMechanism() === 'OAUTHBEARER'}>
                 <div class="field">
-                  <label for="cs-sasl-user">SASL Username</label>
+                  <label for="cs-kafka-oauth-url">OAuth2 Token URL</label>
                   <input
-                    id="cs-sasl-user"
-                    name="sasl_username"
+                    id="cs-kafka-oauth-url"
+                    name="oauth_token_url"
                     class="input mono"
                     autocorrect="off"
                     autocapitalize="none"
                     spellcheck={false}
-                    placeholder="hallow-client"
-                    value={saslUsername()}
-                    onInput={(e) => setSaslUsername(e.currentTarget.value)}
+                    placeholder="https://idp.example.com/oauth2/token"
+                    value={oauthTokenUrl()}
+                    onInput={(e) => setOauthTokenUrl(e.currentTarget.value)}
                   />
                 </div>
-              </div>
+                <div class="two-col">
+                  <div class="field">
+                    <label for="cs-kafka-oauth-cid">OAuth2 Client ID</label>
+                    <input
+                      id="cs-kafka-oauth-cid"
+                      name="oauth_client_id"
+                      class="input mono"
+                      autocorrect="off"
+                      autocapitalize="none"
+                      spellcheck={false}
+                      placeholder="hallow-kafka-client"
+                      value={oauthClientId()}
+                      onInput={(e) => setOauthClientId(e.currentTarget.value)}
+                    />
+                  </div>
+                  <div class="field">
+                    <label for="cs-kafka-oauth-sec">OAuth2 Client Secret Env Var</label>
+                    <input
+                      id="cs-kafka-oauth-sec"
+                      name="oauth_client_secret_env"
+                      class="input mono"
+                      autocorrect="off"
+                      autocapitalize="none"
+                      spellcheck={false}
+                      placeholder="KAFKA_OAUTH_CLIENT_SECRET"
+                      value={oauthClientSecretEnv()}
+                      onInput={(e) => setOauthClientSecretEnv(e.currentTarget.value)}
+                    />
+                  </div>
+                </div>
+                <div class="two-col">
+                  <div class="field">
+                    <label for="cs-kafka-oauth-scope">OAuth2 Scope (optional)</label>
+                    <input
+                      id="cs-kafka-oauth-scope"
+                      name="oauth_scope"
+                      class="input mono"
+                      autocorrect="off"
+                      autocapitalize="none"
+                      spellcheck={false}
+                      placeholder="kafka:produce"
+                      value={oauthScope()}
+                      onInput={(e) => setOauthScope(e.currentTarget.value)}
+                    />
+                  </div>
+                  <div class="field">
+                    <label for="cs-kafka-oauth-tok">Static Bearer Token Env Var (optional)</label>
+                    <input
+                      id="cs-kafka-oauth-tok"
+                      name="oauth_token_env"
+                      class="input mono"
+                      autocorrect="off"
+                      autocapitalize="none"
+                      spellcheck={false}
+                      placeholder="KAFKA_OAUTH_TOKEN"
+                      value={oauthTokenEnv()}
+                      onInput={(e) => setOauthTokenEnv(e.currentTarget.value)}
+                    />
+                  </div>
+                </div>
+              </Show>
+
+              <Show when={saslMechanism() === 'AWS_MSK_IAM'}>
+                <div class="field">
+                  <label for="cs-msk-role-arn">AWS IAM Role ARN (optional STS AssumeRole)</label>
+                  <input
+                    id="cs-msk-role-arn"
+                    name="aws_role_arn"
+                    class="input mono"
+                    autocorrect="off"
+                    autocapitalize="none"
+                    spellcheck={false}
+                    placeholder="arn:aws:iam::123456789012:role/hallow-msk"
+                    value={awsRoleArn()}
+                    onInput={(e) => setAwsRoleArn(e.currentTarget.value)}
+                  />
+                </div>
+              </Show>
             </Show>
 
             {/* File Tail (`[sources.files]`) container_log_format & tail_workers */}
@@ -1683,45 +1864,54 @@ default_service = "${name}"
 
             {/* Destination Auth, Secret Env & DLQ */}
             <Show when={!activeConnector().isColdLake && activeConnector().category === 'destination'}>
-              <div class="two-col">
-                <div class="field">
-                  <label for="cs-auth">Authentication Mode</label>
-                  <select
-                    id="cs-auth"
-                    name="auth_mode"
-                    class="select"
-                    value={authMode()}
-                    onChange={(e) => setAuthMode(e.currentTarget.value)}
-                  >
-                    <option value="none">None (VPC / Local)</option>
-                    <option value="auto">Auto (IAM / Managed Identity / Env)</option>
-                    <option value="bearer">Bearer Token / OAuth2</option>
-                    <option value="api_key">API Key Header</option>
-                    <option value="splunk">Splunk HEC Token</option>
-                    <option value="basic">HTTP Basic Auth</option>
-                    <option value="aws_sigv4">AWS SigV4 (OpenSearch / CloudWatch / Kinesis)</option>
-                  </select>
-                </div>
+              <Show
+                when={
+                  !(
+                    activeConnector().isKafka &&
+                    (saslMechanism() === 'OAUTHBEARER' || saslMechanism() === 'AWS_MSK_IAM')
+                  )
+                }
+              >
+                <div class="two-col">
+                  <div class="field">
+                    <label for="cs-auth">Authentication Mode</label>
+                    <select
+                      id="cs-auth"
+                      name="auth_mode"
+                      class="select"
+                      value={authMode()}
+                      onChange={(e) => setAuthMode(e.currentTarget.value)}
+                    >
+                      <option value="none">None (VPC / Local)</option>
+                      <option value="auto">Auto (IAM / Managed Identity / Env)</option>
+                      <option value="bearer">Bearer Token / OAuth2</option>
+                      <option value="api_key">API Key Header</option>
+                      <option value="splunk">Splunk HEC Token</option>
+                      <option value="basic">HTTP Basic Auth</option>
+                      <option value="aws_sigv4">AWS SigV4 (OpenSearch / CloudWatch / Kinesis)</option>
+                    </select>
+                  </div>
 
-                <div class="field">
-                  <label for="cs-tok">
-                    {activeConnector().isKafka && saslMechanism()
-                      ? 'SASL Password Env Var'
-                      : 'Secret Env Variable'}
-                  </label>
-                  <input
-                    id="cs-tok"
-                    name="token_env"
-                    class="input mono"
-                    placeholder="DD_API_KEY"
-                    autocorrect="off"
-                    autocapitalize="none"
-                    spellcheck={false}
-                    value={tokenEnv()}
-                    onInput={(e) => setTokenEnv(e.currentTarget.value)}
-                  />
+                  <div class="field">
+                    <label for="cs-tok">
+                      {activeConnector().isKafka && saslMechanism()
+                        ? 'SASL Password Env Var'
+                        : 'Secret Env Variable'}
+                    </label>
+                    <input
+                      id="cs-tok"
+                      name="token_env"
+                      class="input mono"
+                      placeholder="DD_API_KEY"
+                      autocorrect="off"
+                      autocapitalize="none"
+                      spellcheck={false}
+                      value={tokenEnv()}
+                      onInput={(e) => setTokenEnv(e.currentTarget.value)}
+                    />
+                  </div>
                 </div>
-              </div>
+              </Show>
 
               <div class="field">
                 <label for="cs-dlq">Dead-Letter Queue URI (optional)</label>

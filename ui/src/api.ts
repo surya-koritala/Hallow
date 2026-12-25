@@ -282,6 +282,16 @@ export interface SearchReport {
   timeline: SearchTimechartBucket[];
 }
 
+export interface SavedLakeQuery {
+  id: string;
+  name: string;
+  query: string;
+  source: string;
+  signal: 'logs' | 'traces' | 'metrics';
+  distributed: boolean;
+  created_at_ms: number;
+}
+
 export interface OpAmpAgentRow {
   instance_uid: string;
   status: 'healthy' | 'stale';

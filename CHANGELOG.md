@@ -2,6 +2,16 @@
 
 All notable changes to **Hallow** are documented in this file.
 
+## [0.26.0] - 2026-12-25
+### Added
+- **Pure-Rust Kafka SASL `OAUTHBEARER` (RFC 7628) & `AWS_MSK_IAM` (`src/kafka_auth.rs`, `98.22%` cov):** Added RFC 7628 `OAUTHBEARER` (static bearer token or cached OAuth2 `client_credentials` token fetcher with 30-second early refresh skew + §3.2.2 error challenge `\x01` handling) and official AWS MSK IAM (`AWS_MSK_IAM`, protocol `2020_10_22`, pure-Rust `ring` SigV4 presigned `kafka-cluster:Connect` JSON payload wired to Hallow's `AwsCredentialProvider` Env → IRSA → ECS → IMDSv2 → STS `AssumeRole` chain) across BOTH `[sources.kafka]` and `kind = "kafka"` / `"redpanda"`, with full JSON Schema parity (`tests/schema_parity.rs`).
+- **Live Zero-Downtime Rolling Upgrade Proof (`scripts/live_rolling_upgrade_e2e.sh`, `benchmarks/results/v0.26-auth-upgrade-and-windows-proof.md`):** Automated live upgrade from official SHA-256-verified `v0.25.0` → `v0.26.0` across 2 RustFS S3 HA Leaders + 2 Edge Workers under continuous sequenced load: **`4,000 / 4,000` (`100.0%`)** unique sequenced events delivered (**`0` drops**, **`0` PII leaks**), **`153 ms`** HA leader handoff (`epoch 1 → 2`, signed bundle `v1` preserved), and **`39 ms` / `26 ms`** graceful `SIGTERM` worker drains.
+- **Cross-Platform Real Windows Live Binary E2E & Service Installer (`tests/windows_live_e2e.rs`, `deploy/windows/install-service.ps1`, `.github/workflows/ci.yml`):** Added live binary E2E test (spawning compiled `hallow` on GitHub Actions `windows-latest` CI, verifying `validate`, `doctor`, live binary `.evtx` tailing, HTTP NDJSON PII masking, and live `POST /api/v1/test`) plus native PowerShell `sc.exe` Windows Service installation/recovery script.
+- **Embedded Web Console Hardening (`ui/`, `src/control/fleet.rs`, `src/server.rs`):**
+  - Accessible collapsible mobile/narrow-viewport `<dialog>` navigation drawer (`< 900px`, scroll-snap + `IntersectionObserver` + `aria-current="page"`, verified `0` overflowing elements at `390×844` and `620×850`).
+  - Persistent **Saved Lake Queries** (`GET/POST/DELETE /api/v1/search/saved` with atomic `saved_queries.json` persistence on Leader and graceful `localStorage` fallback) + **RFC 4180 CSV & JSON export** directly in Lake Search.
+  - Added `OAUTHBEARER` & `AWS_MSK_IAM` conditional configuration fields to Kafka Source & Destination modals in Connections.
+
 ## [0.25.0] - 2026-12-25
 ### Added
 - **Full Embedded Web Console Parity & Live `POST /api/v1/test` API (`ui/`, `src/pipeline_test.rs`, `src/server.rs`, `src/control/fleet.rs`):**

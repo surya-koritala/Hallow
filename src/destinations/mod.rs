@@ -46,6 +46,7 @@ pub enum DestinationKind {
     Loki,
     Clickhouse,
     PromRemoteWrite,
+    #[serde(alias = "redpanda")]
     Kafka,
     Nats,
     Kinesis,
@@ -144,10 +145,24 @@ pub struct DestinationConfig {
     pub username: String,
     pub password: String,
     pub password_env: String,
-    /// Optional Kafka SASL mechanism: `""` / `"PLAIN"` (default when credentials set), `"SCRAM-SHA-256"`, or `"SCRAM-SHA-512"`.
+    /// Optional Kafka SASL mechanism: `""` / `"PLAIN"` (default when credentials set), `"SCRAM-SHA-256"`, `"SCRAM-SHA-512"`, `"OAUTHBEARER"`, or `"AWS_MSK_IAM"`.
     pub sasl_mechanism: String,
-    /// Optional cloud region (e.g. `us-east-1` for AWS `OpenSearch` / Kinesis `SigV4`).
+    /// Optional `OAuth2` token endpoint URL for Kafka `OAUTHBEARER` `client_credentials` grant.
+    pub oauth_token_url: String,
+    /// Optional `OAuth2` `client_id` for Kafka `OAUTHBEARER` `client_credentials` grant.
+    pub oauth_client_id: String,
+    /// Optional environment variable name supplying the `OAuth2` `client_secret` for Kafka `OAUTHBEARER`.
+    pub oauth_client_secret_env: String,
+    /// Optional `OAuth2` scope for Kafka `OAUTHBEARER` `client_credentials` grant.
+    pub oauth_scope: String,
+    /// Optional environment variable name supplying a static bearer token for Kafka `OAUTHBEARER`.
+    pub oauth_token_env: String,
+    /// Optional RFC 7628 `OAUTHBEARER` extension `k=v` pairs (e.g. `logicalCluster`).
+    pub oauth_extensions: BTreeMap<String, String>,
+    /// Optional cloud region (e.g. `us-east-1` for AWS `OpenSearch` / Kinesis `SigV4` / `AWS_MSK_IAM`).
     pub region: String,
+    /// Optional AWS IAM role ARN to assume via STS `AssumeRole` (e.g. for `AWS_MSK_IAM`).
+    pub aws_role_arn: String,
     /// Outbound HTTP/Kafka compression: `none`, `gzip`, `zstd`, or `snappy` (`PromRW`).
     pub compression: String,
     /// Optional wire payload format override (e.g. `"row_binary"`, `"arrow_stream"`, or `"json_each_row"` for `ClickHouse`).
@@ -218,7 +233,14 @@ impl Default for DestinationConfig {
             password: String::new(),
             password_env: String::new(),
             sasl_mechanism: String::new(),
+            oauth_token_url: String::new(),
+            oauth_client_id: String::new(),
+            oauth_client_secret_env: String::new(),
+            oauth_scope: String::new(),
+            oauth_token_env: String::new(),
+            oauth_extensions: BTreeMap::new(),
             region: String::new(),
+            aws_role_arn: String::new(),
             compression: "none".to_owned(),
             format: String::new(),
             index: "hallow-logs".to_owned(),
@@ -323,6 +345,66 @@ impl DestinationConfig {
                 "clickhouse destination '{name}' has invalid format '{}' (expected json_each_row, row_binary, or arrow_stream)",
                 self.format
             ));
+        }
+        self.validate_kafka_sasl(name)
+    }
+
+    fn validate_kafka_sasl(&self, name: &str) -> Result<(), String> {
+        let mech = crate::kafka_auth::SaslMechanism::parse(&self.sasl_mechanism)
+            .map_err(|e| format!("destination '{name}': {e}"))?;
+        let oauth_url = self.oauth_token_url.trim();
+        if !oauth_url.is_empty()
+            && !oauth_url.starts_with("http://")
+            && !oauth_url.starts_with("https://")
+        {
+            return Err(format!(
+                "destination '{name}' oauth_token_url ('{oauth_url}') must be a valid http:// or https:// URL"
+            ));
+        }
+        if mech == crate::kafka_auth::SaslMechanism::OAuthBearer {
+            let has_static = !self.oauth_token_env.trim().is_empty()
+                || !self.password_env.trim().is_empty()
+                || !self.password.trim().is_empty()
+                || !self.token_env.trim().is_empty()
+                || !self.token.trim().is_empty();
+            let has_oauth_url = !oauth_url.is_empty();
+            if has_oauth_url
+                && (self.oauth_client_id.trim().is_empty()
+                    || self.oauth_client_secret_env.trim().is_empty())
+            {
+                return Err(format!(
+                    "destination '{name}' OAUTHBEARER with oauth_token_url requires non-empty oauth_client_id and oauth_client_secret_env"
+                ));
+            }
+            if !has_static && !has_oauth_url {
+                return Err(format!(
+                    "destination '{name}' OAUTHBEARER requires a static token (oauth_token_env / password_env / password / token_env / token) or oauth_token_url"
+                ));
+            }
+        }
+        if mech == crate::kafka_auth::SaslMechanism::AwsMskIam {
+            if self
+                .region
+                .trim()
+                .bytes()
+                .any(|b| b.is_ascii_whitespace() || b.is_ascii_control())
+            {
+                return Err(format!(
+                    "destination '{name}' AWS_MSK_IAM region '{}' must not contain whitespace",
+                    self.region
+                ));
+            }
+            if self
+                .aws_role_arn
+                .trim()
+                .bytes()
+                .any(|b| b.is_ascii_whitespace() || b.is_ascii_control())
+            {
+                return Err(format!(
+                    "destination '{name}' AWS_MSK_IAM aws_role_arn '{}' must not contain whitespace",
+                    self.aws_role_arn
+                ));
+            }
         }
         Ok(())
     }
@@ -1492,6 +1574,80 @@ circuit_breaker_cooldown_ms = 2500
             }
             .validate()
             .is_err()
+        );
+        // OAUTHBEARER and AWS_MSK_IAM validation on DestinationConfig
+        assert!(
+            DestinationConfig {
+                name: "msk_ok".to_owned(),
+                kind: DestinationKind::Kafka,
+                brokers: vec!["b-1.msk.us-east-1.amazonaws.com:9098".to_owned()],
+                sasl_mechanism: "AWS_MSK_IAM".to_owned(),
+                region: "us-east-1".to_owned(),
+                aws_role_arn: "arn:aws:iam::123456789012:role/msk".to_owned(),
+                ..Default::default()
+            }
+            .validate()
+            .is_ok()
+        );
+        assert!(
+            DestinationConfig {
+                name: "msk_env_region".to_owned(),
+                kind: DestinationKind::Kafka,
+                brokers: vec!["b-1.msk.us-east-1.amazonaws.com:9098".to_owned()],
+                sasl_mechanism: "AWS_MSK_IAM".to_owned(),
+                ..Default::default()
+            }
+            .validate()
+            .is_ok()
+        );
+        assert!(
+            DestinationConfig {
+                name: "msk_bad_region".to_owned(),
+                kind: DestinationKind::Kafka,
+                brokers: vec!["b:9098".to_owned()],
+                sasl_mechanism: "AWS_MSK_IAM".to_owned(),
+                region: "bad region".to_owned(),
+                ..Default::default()
+            }
+            .validate()
+            .is_err()
+        );
+        assert!(
+            DestinationConfig {
+                name: "oauth_missing".to_owned(),
+                kind: DestinationKind::Kafka,
+                brokers: vec!["b:9092".to_owned()],
+                sasl_mechanism: "OAUTHBEARER".to_owned(),
+                ..Default::default()
+            }
+            .validate()
+            .is_err()
+        );
+        assert!(
+            DestinationConfig {
+                name: "oauth_bad_url".to_owned(),
+                kind: DestinationKind::Kafka,
+                brokers: vec!["b:9092".to_owned()],
+                sasl_mechanism: "OAUTHBEARER".to_owned(),
+                oauth_token_url: "ftp://bad".to_owned(),
+                ..Default::default()
+            }
+            .validate()
+            .is_err()
+        );
+        assert!(
+            DestinationConfig {
+                name: "oauth_cc_ok".to_owned(),
+                kind: DestinationKind::Kafka,
+                brokers: vec!["b:9092".to_owned()],
+                sasl_mechanism: "OAUTHBEARER".to_owned(),
+                oauth_token_url: "https://idp.example.com/token".to_owned(),
+                oauth_client_id: "cid".to_owned(),
+                oauth_client_secret_env: "SECRET_ENV".to_owned(),
+                ..Default::default()
+            }
+            .validate()
+            .is_ok()
         );
         assert_eq!(DestSignal::Logs.as_str(), "logs");
         assert_eq!(DestSignal::Metrics.as_str(), "metrics");
