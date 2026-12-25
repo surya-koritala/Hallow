@@ -2,6 +2,19 @@
 
 All notable changes to **Hallow** are documented in this file.
 
+## [0.15.0] - 2026-12-25
+### Added
+- **16-Target Untrusted Parser ASan `libFuzzer` Suite (`160,000,000` Runs, `0` Crashes):** Added 13 new fuzz targets in `fuzz/fuzz_targets/` (`fuzz_syslog_parser`, `fuzz_http_intake_decoders`, `fuzz_splunk_s2s_decoder`, `fuzz_fluent_msgpack`, `fuzz_netflow_ipfix`, `fuzz_prom_rw_snappy`, `fuzz_beats_lumberjack`, `fuzz_event_tape_parsers`, `fuzz_kafka_record_batch`, `fuzz_otlp_json_and_avro`, `fuzz_snmp_and_wef`, `fuzz_pii_and_expr`, `fuzz_auth_jwt_saml`) for 16 total targets verified across 10M runs each on Linux ARM64.
+- **Zero-Allocation Hot-Path Counting Allocator Suite (`tests/zero_alloc_hot_path.rs`):** Proves `0` steady-state heap allocations (`0 B`) across `EventTape` parsers/serializers, `PiiFirewall` (clean, Mask, NIST FF1), `DrainLogFolder`, `CardinalityFirewall`, `K8sPodIndex` (`ip`, `pod`, `ns/pod`, `enrich_k8s`), and full compiled `PipelineEngine` + `Hallow-QL`.
+- **Opt-In Linux `--features io-uring` Registered-Buffer Transport (`src/io_uring_transport.rs`):** Safe `#![forbid(unsafe_code)]` Linux `tokio-uring` UDP/TCP transport using `IORING_REGISTER_BUFFERS` (`FixedBufRegistry`) with automatic `RLIMIT_MEMLOCK` fallback and byte-for-byte differential verification against Tokio (`hallow version` now reports `crypto` and `transport`).
+- **Production Helm Umbrella Stack & Grafana Overview Dashboard:** Upgraded `deploy/helm/hallow/` with `leader-statefulset.yaml` + PVC, `leader-service.yaml`, `leader-configmap.yaml`, `worker-daemonset.yaml`, `rbac.yaml` (`enrich_k8s` ClusterRole), `hpa.yaml` (`autoscaling/v2`), `servicemonitor.yaml`, and import-ready 46-metric `deploy/grafana/hallow-overview-dashboard.json`.
+- **AWS EC2 Mixed-Pipeline Shootout & 1-Hour Flat-RSS Soak (`benchmarks/results/v0.15-aws-mixed-shootout.md`):** Reproducible `2x c7g.2xlarge` shootout vs Vector `v0.64.0` (`3.2×` faster, `3.0×` less CPU, `$0.18/TB` vs `$0.59/TB`) and Cribl Stream `v4.21.2` (`13.3×` faster, `23.6×` less CPU, `10.9×` less RAM), plus a 3,609s sustained mixed-signal soak processing `491.0M` events inside `512 MiB` RAM with `0` OOMs and `+0.68 MiB/hr` RSS drift.
+### Fixed
+- **WEF XML UTF-8 boundary panic** in `parse_rfc3339_utc_ns` (`src/sources/extra_protocols.rs`) when multi-byte UTF-8 appears at byte 18.
+- **Kafka RecordBatch v2 `i64::MAX` overflow & EOF DoS loops** in `src/sources/streaming.rs` on hostile/truncated wire responses.
+- **Fluentd MessagePack exponential nested-map-key JSON OOM** in `src/sources/wire_protocols.rs` (fixed with non-recursive compound map key rendering, `256 KiB` JSON output cap, and `16,384` node decode budget).
+- **Zero-alloc `K8sPodIndex::lookup_by_ns_pod` & `enrich_event`** in `src/k8s_enrich.rs` (eliminated temporary tuple `String` and `K8sPodRecord` clones on the hot path).
+
 ## [0.14.0] - 2026-12-24
 ### Added
 - **Pure-Rust SAML 2.0 SSO & mTLS X.509 Client-Certificate RBAC:** Native Service Provider metadata (`GET /api/v1/auth/saml/metadata`), Deflate-compressed `HTTP-Redirect` login (`GET /api/v1/auth/saml/login`), and RSA-SHA256 XML-DSig ACS verification (`POST /api/v1/auth/saml/acs`) minting group-mapped RBAC session JWTs; plus native inbound HTTPS/mTLS on `hallow leader` (`server_tls`) with pure-Rust ASN.1 DER extraction of client certificate `CN`, `OU`, and `SPIFFE` SAN URIs (`[[auth.mtls_rules]]`).

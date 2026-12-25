@@ -1545,6 +1545,7 @@ pub fn decode_gelf_payload(
     enc.finish().ok_or("empty gelf batch")
 }
 
+#[derive(Debug)]
 struct PendingGelf {
     created: Instant,
     seq_count: usize,
@@ -1553,20 +1554,28 @@ struct PendingGelf {
     chunks: Vec<Option<Vec<u8>>>,
 }
 
-struct GelfChunkAssembler {
+/// Bounded UDP chunk reassembler for multi-packet GELF datagrams (`0x1e 0x0f`).
+#[derive(Debug)]
+pub struct GelfChunkAssembler {
     inflight: HashMap<[u8; 8], PendingGelf>,
     max_payload_bytes: usize,
 }
 
 impl GelfChunkAssembler {
-    fn new(max_payload_bytes: usize) -> Self {
+    /// Create a new bounded GELF chunk assembler capping reassembled payload size.
+    pub fn new(max_payload_bytes: usize) -> Self {
         Self {
             inflight: HashMap::new(),
             max_payload_bytes,
         }
     }
 
-    fn ingest(&mut self, packet: &[u8]) -> Result<Option<Vec<u8>>, &'static str> {
+    /// Ingest one GELF UDP chunk packet (`0x1e 0x0f` header + 8-byte ID + seq + count + data).
+    ///
+    /// # Errors
+    /// Returns a static error string on truncated headers, invalid sequence numbers,
+    /// inflight table overflow, mismatched chunk counts, or oversized reassembled payloads.
+    pub fn ingest(&mut self, packet: &[u8]) -> Result<Option<Vec<u8>>, &'static str> {
         let now = Instant::now();
         self.inflight
             .retain(|_, v| now.duration_since(v.created) <= GELF_CHUNK_TTL);
@@ -2431,10 +2440,10 @@ fn days_from_civil(year: i64, month: u64, day: u64) -> Option<i64> {
 
 fn parse_rfc3339_utc_ns(raw: &str) -> u64 {
     let s = raw.trim();
-    if s.len() < 19 {
+    let b = s.as_bytes();
+    if b.len() < 19 || !b[..19].is_ascii() {
         return 0;
     }
-    let b = s.as_bytes();
     if b[4] != b'-'
         || b[7] != b'-'
         || (b[10] != b'T' && b[10] != b' ')
@@ -3585,5 +3594,14 @@ mod tests {
         let _ = tx_s.send(true);
         sh.join().await;
         assert!(metrics.backpressure_drops.load(Ordering::Relaxed) >= 5);
+    }
+
+    #[test]
+    fn wef_xml_non_ascii_timestamp_does_not_panic() {
+        // Byte 18..20 is a 2-byte UTF-8 sequence ('é'), putting byte index 19 inside a char.
+        let xml = b"<Event><System><Provider Name=\"Sec\"/><EventID>4625</EventID><TimeCreated SystemTime=\"2026-01-01T00:00:0\xc3\xa9\"/></System></Event>";
+        let decoded = decode_wef_xml_events(xml, "wef");
+        assert!(decoded.is_some());
+        assert_eq!(parse_rfc3339_utc_ns("2026-01-01T00:00:0\u{00e9}"), 0);
     }
 }

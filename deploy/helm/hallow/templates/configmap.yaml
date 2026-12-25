@@ -1,10 +1,9 @@
 apiVersion: v1
 kind: ConfigMap
 metadata:
-  name: {{ .Release.Name }}-hallow-config
+  name: {{ include "hallow.fullname" . }}-config
   labels:
-    app.kubernetes.io/name: hallow
-    app.kubernetes.io/instance: {{ .Release.Name }}
+    {{- include "hallow.labels" . | nindent 4 }}
 data:
   hallow.toml: |
     [ingress]
@@ -51,3 +50,22 @@ data:
     max_rows = {{ .Values.config.coldTap.maxRows }}
     max_bytes = "{{ .Values.config.coldTap.maxBytes }}"
     flush_interval = "{{ .Values.config.coldTap.flushInterval }}"
+    {{- if or .Values.leader.enabled .Values.worker.controlPlane.enabled }}
+
+    [control_plane]
+    enabled = true
+    leader_url = "{{ include "hallow.leaderUrl" . }}"
+    worker_group = "{{ .Values.worker.controlPlane.workerGroup }}"
+    worker_id = "{{ .Values.worker.controlPlane.workerId }}"
+    {{- if or .Values.worker.authTokenSecret .Values.leader.existingSecret }}
+    auth_token_env = "HALLOW_LEADER_TOKEN"
+    signing_secret_env = "HALLOW_BUNDLE_SIGNING_SECRET"
+    {{- end }}
+    heartbeat_interval_ms = {{ .Values.worker.controlPlane.heartbeatIntervalMs }}
+    ui_enabled = {{ .Values.worker.controlPlane.uiEnabled }}
+    capture_capacity = {{ .Values.worker.controlPlane.captureCapacity }}
+    {{- end }}
+    {{- if .Values.config.extraToml }}
+
+{{ .Values.config.extraToml | trim | indent 4 }}
+    {{- end }}

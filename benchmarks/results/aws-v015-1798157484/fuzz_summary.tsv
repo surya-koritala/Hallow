@@ -1,0 +1,2 @@
+target	rc	executed_units	exec_per_sec	cov	ft	peak_rss_mb	elapsed_s
+fuzz_fluent_msgpack	0	10000000	4310	791	4772	1032	2320

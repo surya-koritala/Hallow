@@ -1,0 +1,171 @@
+{{- if .Values.leader.enabled }}
+apiVersion: apps/v1
+kind: StatefulSet
+metadata:
+  name: {{ include "hallow.leaderFullname" . }}
+  labels:
+    {{- include "hallow.leaderLabels" . | nindent 4 }}
+spec:
+  serviceName: {{ include "hallow.leaderFullname" . }}
+  replicas: {{ .Values.leader.replicaCount }}
+  selector:
+    matchLabels:
+      {{- include "hallow.leaderSelectorLabels" . | nindent 6 }}
+  template:
+    metadata:
+      labels:
+        {{- include "hallow.leaderLabels" . | nindent 8 }}
+        {{- with .Values.leader.podLabels }}
+        {{- toYaml . | nindent 8 }}
+        {{- end }}
+      {{- if or .Values.leader.configToml .Values.leader.podAnnotations }}
+      annotations:
+        {{- if .Values.leader.configToml }}
+        checksum/leader-config: {{ include (print $.Template.BasePath "/leader-configmap.yaml") . | sha256sum }}
+        {{- end }}
+        {{- with .Values.leader.podAnnotations }}
+        {{- toYaml . | nindent 8 }}
+        {{- end }}
+      {{- end }}
+    spec:
+      {{- with .Values.imagePullSecrets }}
+      imagePullSecrets:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      {{- with .Values.leader.priorityClassName }}
+      priorityClassName: {{ . | quote }}
+      {{- end }}
+      terminationGracePeriodSeconds: {{ .Values.terminationGracePeriodSeconds }}
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 65532
+        runAsGroup: 65532
+        fsGroup: 65532
+      containers:
+        - name: hallow-leader
+          image: "{{ .Values.image.repository }}:{{ .Values.image.tag }}"
+          imagePullPolicy: {{ .Values.image.pullPolicy }}
+          args:
+            - leader
+            - --bind
+            - "0.0.0.0:{{ .Values.leader.service.port }}"
+            - --data-dir
+            - /var/lib/hallow-leader
+            {{- if .Values.leader.configToml }}
+            - --config
+            - /etc/hallow-leader/leader.toml
+            {{- end }}
+            {{- if and .Values.leader.existingSecret .Values.leader.signingSecretKey }}
+            - --signing-secret
+            - "$(HALLOW_BUNDLE_SIGNING_SECRET)"
+            {{- end }}
+            {{- if and .Values.leader.existingSecret .Values.leader.adminTokenKey }}
+            - --admin-token
+            - "$(HALLOW_LEADER_ADMIN_TOKEN)"
+            {{- end }}
+          ports:
+            - name: http
+              containerPort: {{ .Values.leader.service.port }}
+              protocol: TCP
+          {{- if or (and .Values.leader.existingSecret (or .Values.leader.signingSecretKey .Values.leader.adminTokenKey)) .Values.leader.extraEnv }}
+          env:
+            {{- if and .Values.leader.existingSecret .Values.leader.signingSecretKey }}
+            - name: HALLOW_BUNDLE_SIGNING_SECRET
+              valueFrom:
+                secretKeyRef:
+                  name: {{ .Values.leader.existingSecret | quote }}
+                  key: {{ .Values.leader.signingSecretKey | quote }}
+            {{- end }}
+            {{- if and .Values.leader.existingSecret .Values.leader.adminTokenKey }}
+            - name: HALLOW_LEADER_ADMIN_TOKEN
+              valueFrom:
+                secretKeyRef:
+                  name: {{ .Values.leader.existingSecret | quote }}
+                  key: {{ .Values.leader.adminTokenKey | quote }}
+            {{- end }}
+            {{- with .Values.leader.extraEnv }}
+            {{- toYaml . | nindent 12 }}
+            {{- end }}
+          {{- end }}
+          livenessProbe:
+            httpGet:
+              path: /healthz
+              port: http
+              scheme: {{ ternary "HTTPS" "HTTP" .Values.leader.tls.enabled }}
+            initialDelaySeconds: 2
+            periodSeconds: 10
+          readinessProbe:
+            httpGet:
+              path: /healthz
+              port: http
+              scheme: {{ ternary "HTTPS" "HTTP" .Values.leader.tls.enabled }}
+            initialDelaySeconds: 1
+            periodSeconds: 5
+          resources:
+            {{- toYaml .Values.leader.resources | nindent 12 }}
+          securityContext:
+            runAsNonRoot: true
+            readOnlyRootFilesystem: true
+            allowPrivilegeEscalation: false
+            capabilities:
+              drop: ["ALL"]
+          volumeMounts:
+            - name: data
+              mountPath: /var/lib/hallow-leader
+            {{- if .Values.leader.configToml }}
+            - name: leader-config
+              mountPath: /etc/hallow-leader/leader.toml
+              subPath: leader.toml
+              readOnly: true
+            {{- end }}
+            {{- if .Values.leader.tls.secretName }}
+            - name: leader-tls
+              mountPath: /etc/hallow-leader/tls
+              readOnly: true
+            {{- end }}
+      {{- if or (not .Values.leader.persistence.enabled) .Values.leader.configToml .Values.leader.tls.secretName }}
+      volumes:
+        {{- if not .Values.leader.persistence.enabled }}
+        - name: data
+          emptyDir: {}
+        {{- end }}
+        {{- if .Values.leader.configToml }}
+        - name: leader-config
+          configMap:
+            name: {{ include "hallow.leaderFullname" . }}-config
+        {{- end }}
+        {{- if .Values.leader.tls.secretName }}
+        - name: leader-tls
+          secret:
+            secretName: {{ .Values.leader.tls.secretName | quote }}
+        {{- end }}
+      {{- end }}
+      {{- with .Values.leader.nodeSelector }}
+      nodeSelector:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      {{- with .Values.leader.tolerations }}
+      tolerations:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      {{- with .Values.leader.affinity }}
+      affinity:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+  {{- if .Values.leader.persistence.enabled }}
+  volumeClaimTemplates:
+    - metadata:
+        name: data
+        labels:
+          {{- include "hallow.leaderLabels" . | nindent 10 }}
+      spec:
+        accessModes:
+          {{- toYaml .Values.leader.persistence.accessModes | nindent 10 }}
+        {{- if .Values.leader.persistence.storageClass }}
+        storageClassName: {{ .Values.leader.persistence.storageClass | quote }}
+        {{- end }}
+        resources:
+          requests:
+            storage: {{ .Values.leader.persistence.size }}
+  {{- end }}
+{{- end }}

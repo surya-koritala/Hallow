@@ -1,15 +1,18 @@
-{{- if .Values.podDisruptionBudget.enabled }}
+{{- if and .Values.podDisruptionBudget.enabled (eq .Values.worker.mode "deployment") }}
 apiVersion: policy/v1
 kind: PodDisruptionBudget
 metadata:
-  name: {{ .Release.Name }}-hallow
+  name: {{ include "hallow.fullname" . }}
   labels:
-    app.kubernetes.io/name: hallow
-    app.kubernetes.io/instance: {{ .Release.Name }}
+    {{- include "hallow.labels" . | nindent 4 }}
 spec:
+  {{- if not (kindIs "invalid" .Values.podDisruptionBudget.minAvailable) }}
   minAvailable: {{ .Values.podDisruptionBudget.minAvailable }}
+  {{- end }}
+  {{- if not (kindIs "invalid" .Values.podDisruptionBudget.maxUnavailable) }}
+  maxUnavailable: {{ .Values.podDisruptionBudget.maxUnavailable }}
+  {{- end }}
   selector:
     matchLabels:
-      app.kubernetes.io/name: hallow
-      app.kubernetes.io/instance: {{ .Release.Name }}
+      {{- include "hallow.selectorLabels" . | nindent 6 }}
 {{- end }}

@@ -1,0 +1,134 @@
+hallow_requests_accepted_total 1468908
+hallow_requests_rejected_total{reason="backpressure"} 340641
+hallow_requests_rejected_total{reason="invalid"} 0
+hallow_requests_rejected_total{reason="too_large"} 0
+hallow_wire_scan_errors_total 0
+hallow_spans_ingested_total 67720000
+hallow_spans_emitted_total 3341944
+hallow_traces_decided_total{reason="error"} 338061
+hallow_traces_decided_total{reason="slow"} 169374
+hallow_traces_decided_total{reason="probabilistic"} 328051
+hallow_traces_decided_total{reason="dropped_healthy"} 16094514
+hallow_traces_decided_total{reason="early_evicted_healthy"} 0
+hallow_traces_decided_total{reason="early_flushed_priority"} 0
+hallow_arena_active_traces 0
+hallow_arena_healthy_occupancy_bps 0
+hallow_arena_priority_occupancy_bps 0
+hallow_red_spans_recorded_total 67720000
+hallow_red_errors_total 338061
+hallow_red_active_series 0
+hallow_red_overflow_spans_total 0
+hallow_hot_export_trace_batches_total 13755
+hallow_hot_export_trace_spans_total 3341944
+hallow_hot_export_metric_batches_total 172180
+hallow_hot_export_retries_total 0
+hallow_hot_export_dropped_total 0
+hallow_hot_export_failed_total 0
+hallow_cold_tap_spans_written_total 67720000
+hallow_cold_tap_files_written_total 5078
+hallow_cold_tap_raw_bytes_total 148920700484
+hallow_cold_tap_parquet_bytes_total 4310488403
+hallow_cold_tap_dropped_batches_total 256
+hallow_cold_tap_failed_flushes_total 0
+hallow_cold_tap_retries_total 0
+hallow_hot_export_log_batches_total 6772
+hallow_hot_export_log_records_total 6772
+hallow_cold_tap_logs_written_total 338535164
+hallow_cold_tap_log_files_written_total 21875
+hallow_logs_ingested_total 338600000
+hallow_logs_emitted_immediate_total 3386
+hallow_logs_folded_suppressed_total 338596614
+hallow_logs_summaries_emitted_total 3386
+hallow_logs_templates_active 2
+hallow_logs_templates_evicted_total 0
+hallow_config_reloads_total 0
+hallow_config_reload_failures_total 0
+hallow_engine_shards 8
+hallow_wal_spilled_batches_total 0
+hallow_wal_replayed_batches_total 0
+hallow_wal_evicted_segments_total 0
+hallow_wal_corrupt_records_total 0
+hallow_wal_disk_bytes 0
+hallow_metrics_requests_accepted_total 169300
+hallow_metrics_datapoints_scanned_total 84650000
+hallow_metrics_attributes_scanned_total 169300000
+hallow_metrics_attributes_quarantined_total 0
+hallow_metrics_batches_rewritten_total 0
+hallow_metrics_wire_scan_errors_total 0
+hallow_cardinality_active_breaches 0
+hallow_cluster_healthy_peers 0
+hallow_cluster_spans_local_total 0
+hallow_cluster_spans_forwarded_total 0
+hallow_cluster_batches_forwarded_total 0
+hallow_cluster_spans_received_forwarded_total 0
+hallow_cluster_forward_failures_total 0
+hallow_cluster_forward_fallbacks_total 0
+hallow_pii_events_scanned_total 338600000
+hallow_pii_fields_scanned_total 338600000
+hallow_pii_redactions_total 677200000
+hallow_pii_fields_dropped_total 0
+hallow_lookup_csv_hits_total 0
+hallow_lookup_csv_misses_total 0
+hallow_lookup_geoip_hits_total 0
+hallow_lookup_geoip_misses_total 0
+hallow_lookup_ioc_hits_total 0
+hallow_lookup_k8s_hits_total 0
+hallow_lookup_k8s_misses_total 0
+hallow_lookup_cloud_meta_hits_total 0
+# HELP hallow_pipeline_events_in_total Events evaluated by compiled pipelines
+# TYPE hallow_pipeline_events_in_total counter
+hallow_pipeline_events_in_total 338600000
+# HELP hallow_pipeline_events_transformed_total Events modified or routed by pipelines
+# TYPE hallow_pipeline_events_transformed_total counter
+hallow_pipeline_events_transformed_total 338600000
+# HELP hallow_pipeline_events_dropped_total Events dropped by filter/sample/suppress/drop steps
+# TYPE hallow_pipeline_events_dropped_total counter
+hallow_pipeline_events_dropped_total 0
+# HELP hallow_pipeline_events_suppressed_total Duplicate events suppressed by window dedup
+# TYPE hallow_pipeline_events_suppressed_total counter
+hallow_pipeline_events_suppressed_total 0
+# HELP hallow_pipeline_metric_points_total Log-derived metric observations recorded
+# TYPE hallow_pipeline_metric_points_total counter
+hallow_pipeline_metric_points_total 0
+hallow_source_events_total{source="syslog"} 169300000
+hallow_source_events_total{source="splunk_hec"} 169300000
+hallow_source_events_total{source="datadog_logs"} 0
+hallow_source_events_total{source="datadog_series"} 0
+hallow_source_events_total{source="elastic_bulk"} 0
+hallow_source_events_total{source="loki"} 0
+hallow_source_events_total{source="webhook"} 0
+hallow_source_events_total{source="prom_rw"} 84650000
+hallow_source_events_total{source="statsd"} 0
+hallow_source_events_total{source="fluent"} 0
+hallow_source_events_total{source="splunk_s2s"} 0
+hallow_source_events_total{source="netflow"} 0
+hallow_source_events_total{source="kafka"} 0
+hallow_source_events_total{source="beats"} 0
+hallow_source_events_total{source="kinesis"} 0
+hallow_source_events_total{source="pubsub"} 0
+hallow_source_events_total{source="nats"} 0
+hallow_source_events_total{source="influx_graphite"} 0
+hallow_source_events_total{source="gelf"} 0
+hallow_source_events_total{source="snmp"} 0
+hallow_source_events_total{source="wef"} 0
+hallow_source_events_total{source="s3_sqs"} 0
+hallow_source_events_total{source="files"} 0
+hallow_source_events_total{source="collectors"} 0
+hallow_source_rejected_total{reason="auth"} 0
+hallow_source_rejected_total{reason="bad_payload"} 0
+hallow_source_backpressure_drops_total 112909
+hallow_dest_events_sent_total{dest="dest_clickhouse_rb",kind="clickhouse"} 6772
+hallow_dest_batches_sent_total{dest="dest_clickhouse_rb",kind="clickhouse"} 6772
+hallow_dest_bytes_sent_total{dest="dest_clickhouse_rb",kind="clickhouse"} 665664
+hallow_dest_failures_total{dest="dest_clickhouse_rb",kind="clickhouse"} 0
+hallow_dest_dlq_written_total{dest="dest_clickhouse_rb",kind="clickhouse"} 0
+hallow_dest_dlq_replayed_total{dest="dest_clickhouse_rb",kind="clickhouse"} 0
+hallow_dest_failovers_total{dest="dest_clickhouse_rb",kind="clickhouse"} 0
+hallow_dest_backpressure_drops_total{dest="dest_clickhouse_rb",kind="clickhouse"} 0
+--- CGROUP FINAL ---
+RESULT=success
+CPU_NS=1371579564000
+MEM_CURRENT=504242176
+MEM_PEAK=537849856
+oom 0
+oom_kill 0

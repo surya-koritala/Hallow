@@ -1,15 +1,111 @@
+# Default values for Hallow Helm Umbrella Stack.
+# Single-tier Deployment mode with minimal footprint is enabled by default for
+# seamless backwards-compatible upgrades. Enable `leader.enabled=true`,
+# `worker.mode=daemonset`, `autoscaling.enabled=true`, and
+# `serviceMonitor.enabled=true` for full multi-tier production deployments.
+
+nameOverride: ""
+fullnameOverride: ""
+
 replicaCount: 2
 
 image:
   repository: ghcr.io/surya-koritala/hallow
-  tag: "0.14.0"
+  tag: "0.15.0"
   pullPolicy: IfNotPresent
+
+imagePullSecrets: []
+
+terminationGracePeriodSeconds: 30
+
+podAnnotations: {}
+podLabels: {}
+
+priorityClassName: ""
+nodeSelector: {}
+tolerations: []
+affinity: {}
+
+serviceAccount:
+  # Specifies whether a ServiceAccount should be created for Hallow workers.
+  create: true
+  # The name of the ServiceAccount to use. If not set and create is true, a name is generated.
+  name: ""
+  annotations: {}
+  # Mount the ServiceAccount token so Hallow's `enrich_k8s` transform can query the Kubernetes API.
+  automount: true
+
+rbac:
+  # Create read-only ClusterRole and ClusterRoleBinding (get/list/watch on pods and namespaces)
+  # so Hallow's `enrich_k8s` transform works out-of-the-box in Kubernetes.
+  create: true
+
+worker:
+  # Workload topology for Hallow workers: "deployment" (gateway) or "daemonset" (node agent).
+  mode: "deployment"
+  # Optional existing Secret name supplying worker fleet credentials (`admin-token`, `signing-secret`).
+  # Falls back to `leader.existingSecret` when `leader.enabled` is true and this is empty.
+  authTokenSecret: ""
+  authTokenKey: "admin-token"
+  signingSecretKey: "signing-secret"
+  controlPlane:
+    # Automatically enabled when `leader.enabled` is true. Set true explicitly to attach
+    # workers to an external Hallow Fleet Leader via `leaderUrl`.
+    enabled: false
+    # Override Leader URL (defaults to http(s)://<release>-hallow-leader:<leader.service.port>).
+    leaderUrl: ""
+    workerGroup: "default"
+    workerId: "worker-0"
+    heartbeatIntervalMs: 2000
+    uiEnabled: true
+    captureCapacity: 512
+  daemonset:
+    # Mount host /var/log/pods and /var/log/containers read-only when worker.mode == "daemonset".
+    mountHostLogs: true
+    # Set true if your cluster's host /var/log/pods requires UID 0 read access.
+    # Defaults to false (hardened runAsNonRoot: true).
+    hostLogsReadAsRoot: false
+    priorityClassName: ""
+    nodeSelector: {}
+    tolerations: []
+    updateStrategy:
+      type: RollingUpdate
+      rollingUpdate:
+        maxUnavailable: 1
+  extraEnv: []
+  extraVolumes: []
+  extraVolumeMounts: []
 
 service:
   type: ClusterIP
+  annotations: {}
   grpcPort: 4317
   httpPort: 4318
   adminPort: 9090
+  # Optional extra source ports exposed on worker pods and Service.
+  extraPorts:
+    syslog:
+      enabled: false
+      udpPort: 5140
+      tcpPort: 6514
+    httpIntake:
+      enabled: false
+      port: 8088
+    beats:
+      enabled: false
+      port: 5044
+    statsd:
+      enabled: false
+      port: 8125
+    fluent:
+      enabled: false
+      port: 24224
+    splunkS2s:
+      enabled: false
+      port: 9997
+    netflow:
+      enabled: false
+      port: 2055
 
 # Match arena.max_trace_mem to ~50-65% of container memory limit so Hallow stays strictly OOM-proof.
 resources:
@@ -23,6 +119,71 @@ resources:
 podDisruptionBudget:
   enabled: true
   minAvailable: 1
+
+autoscaling:
+  # HorizontalPodAutoscaler (autoscaling/v2) applies only when worker.mode == "deployment".
+  enabled: false
+  minReplicas: 2
+  maxReplicas: 10
+  targetCPUUtilizationPercentage: 70
+  targetMemoryUtilizationPercentage: 80
+  behavior:
+    scaleDown:
+      stabilizationWindowSeconds: 300
+
+leader:
+  # Deploy the Hallow Fleet Control Plane Leader StatefulSet & Service (`hallow leader`).
+  enabled: false
+  replicaCount: 1
+  service:
+    type: ClusterIP
+    port: 9095
+    annotations: {}
+  persistence:
+    enabled: true
+    storageClass: ""
+    accessModes:
+      - ReadWriteOnce
+    size: 5Gi
+  # Optional existing Secret containing `signing-secret` and/or `admin-token`.
+  existingSecret: ""
+  signingSecretKey: "signing-secret"
+  adminTokenKey: "admin-token"
+  tls:
+    # Set enabled: true when leader.configToml enables [server_tls] so probes and worker leader_url use HTTPS.
+    enabled: false
+    # Optional existing Secret mounted read-only at /etc/hallow-leader/tls.
+    secretName: ""
+  # Optional Leader TOML config mounted at /etc/hallow-leader/leader.toml.
+  configToml: ""
+  resources:
+    requests:
+      cpu: 250m
+      memory: 256Mi
+    limits:
+      cpu: "1"
+      memory: 512Mi
+  podAnnotations: {}
+  podLabels: {}
+  priorityClassName: ""
+  nodeSelector: {}
+  tolerations: []
+  affinity: {}
+  extraEnv: []
+
+serviceMonitor:
+  # Create Prometheus Operator ServiceMonitor (monitoring.coreos.com/v1) for worker /metrics.
+  enabled: false
+  interval: 15s
+  scrapeTimeout: 10s
+  path: /metrics
+  labels: {}
+  annotations: {}
+  relabelings: []
+  metricRelabelings: []
+  # Optionally create an additional ServiceMonitor for the Leader service when leader.enabled is true.
+  scrapeLeader: false
+  leaderPath: /metrics
 
 config:
   ingress:
@@ -60,3 +221,5 @@ config:
     maxRows: 65536
     maxBytes: "32MiB"
     flushInterval: "30s"
+  # Arbitrary additional TOML appended to hallow.toml (pipelines, sources, destinations, lookups, pii, etc.).
+  extraToml: ""

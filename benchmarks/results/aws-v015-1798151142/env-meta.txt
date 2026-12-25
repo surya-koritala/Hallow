@@ -1,0 +1,88 @@
+
+  1.97.1-aarch64-unknown-linux-gnu installed - rustc 1.97.1 (8bab26f4f 2026-07-14)
+
+
+Rust is installed now. Great!
+
+To get started you may need to restart your current shell.
+This would reload your PATH environment variable to include
+Cargo's bin directory ($HOME/.cargo/bin).
+
+To configure your current shell, you need to source the
+corresponding env file under $HOME/.cargo.
+
+Consider running the right command for your shell (note the leading DOT):
+. "$HOME/.cargo/env"           # For sh/ash/dash/pdksh/bash
+source "$HOME/.cargo/env.tcsh" # For tcsh
+cargo:rerun-if-env-changed=CC_aarch64-unknown-linux-gnu
+CC_aarch64-unknown-linux-gnu = None
+cargo:rerun-if-env-changed=CC_aarch64_unknown_linux_gnu
+CC_aarch64_unknown_linux_gnu = None
+cargo:rerun-if-env-changed=HOST_CC
+HOST_CC = None
+cargo:rerun-if-env-changed=CC
+CC = None
+cargo:rerun-if-env-changed=CC_ENABLE_DEBUG_OUTPUT
+cargo:rerun-if-env-changed=CPATH
+cargo:rerun-if-env-changed=C_INCLUDE_PATH
+cargo:rerun-if-env-changed=CPLUS_INCLUDE_PATH
+cargo:rerun-if-env-changed=OBJC_INCLUDE_PATH
+cargo:rerun-if-env-changed=OBJCPLUS_INCLUDE_PATH
+cargo:rerun-if-env-changed=COMPILER_PATH
+cargo:rerun-if-env-changed=SOURCE_DATE_EPOCH
+cargo:rerun-if-env-changed=GCC_EXEC_PREFIX
+cargo:rerun-if-env-changed=CRATE_CC_NO_DEFAULTS
+CRATE_CC_NO_DEFAULTS = None
+cargo:rerun-if-env-changed=CPPFLAGS
+CPPFLAGS = None
+cargo:rerun-if-env-changed=HOST_CPPFLAGS
+HOST_CPPFLAGS = None
+cargo:rerun-if-env-changed=CPPFLAGS_aarch64_unknown_linux_gnu
+CPPFLAGS_aarch64_unknown_linux_gnu = None
+cargo:rerun-if-env-changed=CPPFLAGS_aarch64-unknown-linux-gnu
+CPPFLAGS_aarch64-unknown-linux-gnu = None
+cargo:rerun-if-env-changed=CFLAGS
+CFLAGS = None
+cargo:rerun-if-env-changed=HOST_CFLAGS
+HOST_CFLAGS = None
+cargo:rerun-if-env-changed=CFLAGS_aarch64_unknown_linux_gnu
+CFLAGS_aarch64_unknown_linux_gnu = None
+cargo:rerun-if-env-changed=CFLAGS_aarch64-unknown-linux-gnu
+CFLAGS_aarch64-unknown-linux-gnu = None
+--- VERIFY: Linux zero-alloc hot-path counting allocator ---
+
+running 1 test
+test zero_alloc_hot_path_suite ... ok
+
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.44s
+
+--- VERIFY: Linux --features io-uring differential proof vs Tokio ---
+
+running 6 tests
+test io_uring_transport::tests::line_accumulator_handles_multiline_partial_crlf_oversize_and_eof ... ok
+test io_uring_transport::tests::config_defaults_validation_backend_names_and_prometheus_rendering ... ok
+test io_uring_transport::tests::serve_udp_tokio_and_unified_dispatch_receive_datagrams_and_shutdown ... ok
+test io_uring_transport::tests::differential_udp_io_uring_matches_tokio_byte_for_byte ... ok
+test io_uring_transport::tests::serve_tcp_lines_tokio_handles_multiline_partial_oversize_and_shutdown ... ok
+test io_uring_transport::tests::differential_tcp_lines_io_uring_matches_tokio_byte_for_byte ... ok
+
+test result: ok. 6 passed; 0 failed; 0 ignored; 0 measured; 210 filtered out; finished in 0.07s
+
+--- BUILD: Hallow release binary ---
+--- VERIFY: Helm umbrella lint & template matrices ---
+==> Linting deploy/helm/hallow/
+[INFO] Chart.yaml: icon is recommended
+
+1 chart(s) linted, 0 chart(s) failed
+HELM_AND_GRAFANA_OK
+--- BUILD: All 16 ASan libFuzzer targets ---
+BUILD_DONE
+UNAME=Linux ip-172-31-27-45.us-east-2.compute.internal 6.18.65-135.196.amzn2023.aarch64 #2 SMP Sat Dec 19 02:47:47 UTC 2026 aarch64 aarch64 aarch64 GNU/Linux
+CPU=8 0-7 
+HALLOW_BYTES=22167456
+HALLOW_VERSION=hallow 0.14.0 (crypto=ring, transport=tokio)
+VECTOR_BYTES=158633176
+VECTOR_VER=vector 0.64.0 (aarch64-unknown-linux-gnu 04f8806 2026-12-14 17:49:47.708672185)
+CRIBL_URL=https://cdn.cribl.io/dl/4.21.2/cribl-4.21.2-6bb7f54b-linux-arm64.tgz
+CRIBL_VER=Software Version: 4.21.2-6bb7f54b 
+FUZZ_BINARIES=32
