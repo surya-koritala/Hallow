@@ -22,13 +22,210 @@ use crate::wal::{DiskWal, WalMetrics};
 use bytes::Bytes;
 use object_store::path::Path as ObjPath;
 use object_store::{ObjectStore, ObjectStoreExt, PutPayload};
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::fmt::Write as _;
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicU8, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
 use tokio::sync::{OwnedSemaphorePermit, Semaphore, mpsc, watch};
 use tokio::task::JoinHandle;
+
+const MIN_WAL_MAX_BYTES: u64 = 64 * 1024;
+const MAX_WAL_MAX_BYTES: u64 = 64 * 1024 * 1024 * 1024;
+const WAL_DRAIN_INTERVAL_MS: u64 = 150;
+const MAX_WAL_SEGMENTS_PER_TICK: usize = 32;
+
+const CB_CLOSED: u8 = 0;
+const CB_OPEN: u8 = 1;
+const CB_HALF_OPEN: u8 = 2;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum CircuitState {
+    Closed,
+    Open,
+    HalfOpen,
+}
+
+/// Lock-free per-destination circuit breaker preventing dead upstreams from being
+/// hammered with retries while allowing half-open probes after cooldown.
+#[derive(Debug)]
+struct DestCircuitBreaker {
+    failure_threshold: u32,
+    cooldown_ms: u64,
+    epoch: Instant,
+    state: AtomicU8,
+    consecutive_failures: AtomicU32,
+    opened_at_ms: AtomicU64,
+}
+
+impl DestCircuitBreaker {
+    fn new(failure_threshold: u32, cooldown_ms: u64) -> Self {
+        Self {
+            failure_threshold,
+            cooldown_ms: cooldown_ms.clamp(100, 300_000),
+            epoch: Instant::now(),
+            state: AtomicU8::new(CB_CLOSED),
+            consecutive_failures: AtomicU32::new(0),
+            opened_at_ms: AtomicU64::new(0),
+        }
+    }
+
+    #[inline]
+    const fn is_enabled(&self) -> bool {
+        self.failure_threshold > 0
+    }
+
+    #[inline]
+    fn now_ms(&self) -> u64 {
+        u64::try_from(self.epoch.elapsed().as_millis()).unwrap_or(u64::MAX)
+    }
+
+    #[inline]
+    fn state(&self) -> CircuitState {
+        match self.state.load(Ordering::Acquire) {
+            CB_OPEN => CircuitState::Open,
+            CB_HALF_OPEN => CircuitState::HalfOpen,
+            _ => CircuitState::Closed,
+        }
+    }
+
+    #[inline]
+    fn is_closed(&self) -> bool {
+        !self.is_enabled() || self.state() == CircuitState::Closed
+    }
+
+    /// Read-only check whether a request or probe is currently eligible without claiming `HalfOpen`.
+    fn can_attempt(&self) -> bool {
+        if !self.is_enabled() {
+            return true;
+        }
+        match self.state() {
+            CircuitState::Closed => true,
+            CircuitState::Open => {
+                let opened = self.opened_at_ms.load(Ordering::Acquire);
+                self.now_ms().saturating_sub(opened) >= self.cooldown_ms
+            }
+            CircuitState::HalfOpen => false,
+        }
+    }
+
+    /// Attempt to acquire permission for an upstream delivery or `HalfOpen` probe.
+    fn allow_request(&self) -> bool {
+        if !self.is_enabled() {
+            return true;
+        }
+        match self.state() {
+            CircuitState::Closed => true,
+            CircuitState::Open => {
+                let opened = self.opened_at_ms.load(Ordering::Acquire);
+                if self.now_ms().saturating_sub(opened) < self.cooldown_ms {
+                    return false;
+                }
+                matches!(
+                    self.state.compare_exchange(
+                        CB_OPEN,
+                        CB_HALF_OPEN,
+                        Ordering::AcqRel,
+                        Ordering::Acquire,
+                    ),
+                    Ok(_) | Err(CB_CLOSED)
+                )
+            }
+            CircuitState::HalfOpen => false,
+        }
+    }
+
+    fn record_success(&self, metrics: &SingleDestMetrics) {
+        self.consecutive_failures.store(0, Ordering::Relaxed);
+        self.state.store(CB_CLOSED, Ordering::Release);
+        metrics.circuit_open.store(0, Ordering::Relaxed);
+    }
+
+    fn record_failure(&self, metrics: &SingleDestMetrics) {
+        if !self.is_enabled() {
+            return;
+        }
+        if self.state() == CircuitState::HalfOpen {
+            self.opened_at_ms.store(self.now_ms(), Ordering::Release);
+            self.state.store(CB_OPEN, Ordering::Release);
+            metrics.circuit_open.store(1, Ordering::Relaxed);
+            return;
+        }
+        let fails = self
+            .consecutive_failures
+            .fetch_add(1, Ordering::AcqRel)
+            .saturating_add(1);
+        if fails >= self.failure_threshold {
+            self.opened_at_ms.store(self.now_ms(), Ordering::Release);
+            self.state.store(CB_OPEN, Ordering::Release);
+            metrics.circuit_open.store(1, Ordering::Relaxed);
+        }
+    }
+}
+
+/// Elapsed-time token-bucket pacer for WAL backlog replay (`wal_drain_max_bps`).
+#[derive(Debug)]
+struct DrainPacer {
+    max_bps: u64,
+    next_allowed: Instant,
+}
+
+impl DrainPacer {
+    fn new(max_bps: u64) -> Self {
+        Self {
+            max_bps,
+            next_allowed: Instant::now(),
+        }
+    }
+
+    async fn wait_before_send(&self, shutdown_rx: &mut watch::Receiver<bool>) -> bool {
+        if self.max_bps == 0 {
+            return !is_shutdown(shutdown_rx);
+        }
+        let now = Instant::now();
+        let sleep_for = self.next_allowed.saturating_duration_since(now);
+        if sleep_for.is_zero() {
+            return !is_shutdown(shutdown_rx);
+        }
+        tokio::select! {
+            () = tokio::time::sleep(sleep_for) => !is_shutdown(shutdown_rx),
+            _ = shutdown_rx.changed() => false,
+        }
+    }
+
+    fn record_sent(&mut self, send_started: Instant, bytes: usize) {
+        if self.max_bps == 0 || bytes == 0 {
+            return;
+        }
+        let base = self.next_allowed.max(send_started);
+        let bytes_u128 = u128::try_from(bytes).unwrap_or(u128::MAX);
+        let wait_ns = bytes_u128.saturating_mul(1_000_000_000) / u128::from(self.max_bps);
+        let wait = Duration::from_nanos(u64::try_from(wait_ns).unwrap_or(u64::MAX));
+        self.next_allowed = base.checked_add(wait).unwrap_or(base);
+    }
+}
+
+#[inline]
+fn is_shutdown(shutdown_rx: &watch::Receiver<bool>) -> bool {
+    *shutdown_rx.borrow() || shutdown_rx.has_changed().is_err()
+}
+
+const fn signal_to_export_kind(signal: DestSignal) -> ExportKind {
+    match signal {
+        DestSignal::Logs => ExportKind::Logs,
+        DestSignal::Metrics => ExportKind::Metrics,
+        DestSignal::Traces => ExportKind::Traces,
+    }
+}
+
+const fn export_kind_to_signal(kind: ExportKind) -> DestSignal {
+    match kind {
+        ExportKind::Logs => DestSignal::Logs,
+        ExportKind::Metrics => DestSignal::Metrics,
+        ExportKind::Traces => DestSignal::Traces,
+    }
+}
 
 /// Summary returned by [`DestinationRouter::replay_dlq`].
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -61,6 +258,55 @@ struct DestRuntime {
     metrics: Arc<SingleDestMetrics>,
     client: HallowHttpClient,
     dlq_store: Option<(Arc<dyn ObjectStore>, String)>,
+    wal: Option<Arc<Mutex<DiskWal>>>,
+    circuit_breaker: Arc<DestCircuitBreaker>,
+}
+
+impl DestRuntime {
+    fn spill_to_wal(&self, signal: DestSignal, payload: &Bytes) -> bool {
+        let Some(ref wal_mu) = self.wal else {
+            return false;
+        };
+        let Ok(mut wal) = wal_mu.lock() else {
+            return false;
+        };
+        let job = ExportJob {
+            kind: signal_to_export_kind(signal),
+            payload: payload.clone(),
+            item_count: 1,
+        };
+        if wal.append(&job).is_ok() {
+            self.metrics
+                .disk_buffer_spilled
+                .fetch_add(1, Ordering::Relaxed);
+            self.metrics
+                .disk_buffer_bytes
+                .store(wal.total_bytes(), Ordering::Relaxed);
+            true
+        } else {
+            self.metrics
+                .disk_buffer_bytes
+                .store(wal.total_bytes(), Ordering::Relaxed);
+            false
+        }
+    }
+
+    fn wal_has_pending(&self) -> bool {
+        self.wal
+            .as_ref()
+            .is_some_and(|mu| mu.lock().is_ok_and(|w| w.has_pending()))
+    }
+
+    fn seal_wal_if_nonempty(&self) {
+        if let Some(ref wal_mu) = self.wal
+            && let Ok(mut wal) = wal_mu.lock()
+        {
+            wal.seal_if_nonempty();
+            self.metrics
+                .disk_buffer_bytes
+                .store(wal.total_bytes(), Ordering::Relaxed);
+        }
+    }
 }
 
 #[derive(Clone)]
@@ -68,7 +314,6 @@ struct DestWorkerHandle {
     rt: DestRuntime,
     tx: mpsc::Sender<DestJob>,
     byte_budget: Arc<Semaphore>,
-    wal: Option<Arc<Mutex<DiskWal>>>,
 }
 
 impl std::fmt::Debug for DestWorkerHandle {
@@ -85,18 +330,22 @@ impl DestWorkerHandle {
         if !self.rt.cfg.accepts_signal(signal) {
             return true;
         }
+        if self.rt.cfg.wal_mode.trim().eq_ignore_ascii_case("always")
+            && self.rt.spill_to_wal(signal, payload)
+        {
+            return true;
+        }
         let cost = u32::try_from(payload.len().max(1)).unwrap_or(u32::MAX);
         let Ok(permit) = Arc::clone(&self.byte_budget).try_acquire_many_owned(cost) else {
-            self.spill_wal_if_enabled(signal, payload);
+            if self.rt.spill_to_wal(signal, payload) {
+                return true;
+            }
             self.rt
                 .metrics
                 .backpressure_drops
                 .fetch_add(1, Ordering::Relaxed);
             return false;
         };
-        if self.rt.cfg.wal_mode.eq_ignore_ascii_case("always") {
-            self.spill_wal_if_enabled(signal, payload);
-        }
         let job = DestJob {
             signal,
             payload: payload.clone(),
@@ -105,7 +354,9 @@ impl DestWorkerHandle {
         if let Ok(()) = self.tx.try_send(job) {
             true
         } else {
-            self.spill_wal_if_enabled(signal, payload);
+            if self.rt.spill_to_wal(signal, payload) {
+                return true;
+            }
             self.rt
                 .metrics
                 .backpressure_drops
@@ -116,6 +367,11 @@ impl DestWorkerHandle {
 
     async fn enqueue_backpressured(&self, signal: DestSignal, payload: &Bytes) -> bool {
         if !self.rt.cfg.accepts_signal(signal) {
+            return true;
+        }
+        if self.rt.cfg.wal_mode.trim().eq_ignore_ascii_case("always")
+            && self.rt.spill_to_wal(signal, payload)
+        {
             return true;
         }
         if self.rt.cfg.on_backpressure.eq_ignore_ascii_case("drop") {
@@ -136,32 +392,12 @@ impl DestWorkerHandle {
         else {
             return false;
         };
-        if self.rt.cfg.wal_mode.eq_ignore_ascii_case("always") {
-            self.spill_wal_if_enabled(signal, payload);
-        }
         let job = DestJob {
             signal,
             payload: payload.clone(),
             _permit: permit,
         };
         self.tx.send(job).await.is_ok()
-    }
-
-    fn spill_wal_if_enabled(&self, signal: DestSignal, payload: &Bytes) {
-        if let Some(ref wal_mu) = self.wal
-            && let Ok(mut wal) = wal_mu.lock()
-        {
-            let kind = match signal {
-                DestSignal::Logs => ExportKind::Logs,
-                DestSignal::Metrics => ExportKind::Metrics,
-                DestSignal::Traces => ExportKind::Traces,
-            };
-            let _ = wal.append(&ExportJob {
-                kind,
-                payload: payload.clone(),
-                item_count: 1,
-            });
-        }
     }
 }
 
@@ -254,11 +490,29 @@ impl DestinationRouter {
                         .map_err(|e| format!("destination '{}' DLQ store error: {e}", d.name))?,
                 )
             };
-            let wal = if !d.wal_mode.eq_ignore_ascii_case("off") && !d.wal_dir.trim().is_empty() {
-                let opened = DiskWal::open(
+            let fsync_on_write = match d.wal_sync_mode.trim().to_ascii_lowercase().as_str() {
+                "" | "relaxed" => false,
+                "fsync" => true,
+                other => {
+                    return Err(format!(
+                        "destination '{}' has invalid wal_sync_mode '{other}' (expected relaxed or fsync)",
+                        d.name
+                    ));
+                }
+            };
+            let wal_mode_norm = d.wal_mode.trim().to_ascii_lowercase();
+            let wal_enabled = !wal_mode_norm.is_empty() && wal_mode_norm != "off";
+            let wal = if wal_enabled && !d.wal_dir.trim().is_empty() {
+                let wal_max = d
+                    .wal_max_bytes
+                    .as_u64()
+                    .clamp(MIN_WAL_MAX_BYTES, MAX_WAL_MAX_BYTES);
+                let wal_seg = d.wal_segment_bytes.as_u64().clamp(4 * 1024, wal_max);
+                let opened = DiskWal::open_with_options(
                     PathBuf::from(d.wal_dir.trim()),
-                    256 * 1024 * 1024,
-                    16 * 1024 * 1024,
+                    wal_max,
+                    wal_seg,
+                    fsync_on_write,
                     Arc::new(WalMetrics::default()),
                 )
                 .map_err(|e| format!("destination '{}' WAL error: {e}", d.name))?;
@@ -271,6 +525,16 @@ impl DestinationRouter {
             let max_bytes = d.max_queue_bytes.clamp(64 * 1024, 512 * 1024 * 1024);
             let (tx, rx) = mpsc::channel::<DestJob>(cap);
             let sm = Arc::new(SingleDestMetrics::default());
+            if let Some(ref wal_mu) = wal
+                && let Ok(w) = wal_mu.lock()
+            {
+                sm.disk_buffer_bytes
+                    .store(w.total_bytes(), Ordering::Relaxed);
+            }
+            let circuit_breaker = Arc::new(DestCircuitBreaker::new(
+                d.circuit_breaker_failures,
+                d.circuit_breaker_cooldown_ms,
+            ));
             let idx = workers.len();
             name_to_idx.insert(d.name.trim().to_owned(), idx);
             per_dest_metrics.push((d.name.trim().to_owned(), d.kind, Arc::clone(&sm)));
@@ -280,12 +544,13 @@ impl DestinationRouter {
                 metrics: sm,
                 client,
                 dlq_store,
+                wal,
+                circuit_breaker,
             };
             workers.push(DestWorkerHandle {
                 rt,
                 tx,
                 byte_budget: Arc::new(Semaphore::new(max_bytes)),
-                wal,
             });
             receivers.push(rx);
         }
@@ -614,14 +879,56 @@ fn service_matches(pattern: &str, service: &str) -> bool {
     }
 }
 
+enum DeliveryOutcome {
+    Delivered,
+    FailedOver,
+    Failed { job: DestJob, reason: String },
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum WalDrainStep {
+    Drained,
+    Empty,
+    BlockedOrFailed,
+}
+
+async fn try_failover_delivery(
+    idx: usize,
+    signal: DestSignal,
+    payload: &Bytes,
+    runtimes: &[DestRuntime],
+    name_to_idx: &HashMap<String, usize>,
+) -> bool {
+    let dest = &runtimes[idx];
+    if !dest.cfg.failover_to.trim().is_empty()
+        && let Some(&b_idx) = name_to_idx.get(dest.cfg.failover_to.trim())
+        && b_idx != idx
+    {
+        dest.metrics.failovers.fetch_add(1, Ordering::Relaxed);
+        let backup = &runtimes[b_idx];
+        if let Ok((ev, b)) = deliver_single_batch(backup, signal, payload).await {
+            backup
+                .metrics
+                .events_sent
+                .fetch_add(ev as u64, Ordering::Relaxed);
+            backup.metrics.batches_sent.fetch_add(1, Ordering::Relaxed);
+            backup
+                .metrics
+                .bytes_sent
+                .fetch_add(b as u64, Ordering::Relaxed);
+            return true;
+        }
+    }
+    false
+}
+
 fn spawn_delivery_task(
     idx: usize,
     job: DestJob,
     permit: OwnedSemaphorePermit,
     runtimes: Arc<[DestRuntime]>,
     name_to_idx: Arc<HashMap<String, usize>>,
-    dlq_seq: Arc<AtomicU64>,
-) -> JoinHandle<()> {
+) -> JoinHandle<DeliveryOutcome> {
     tokio::spawn(async move {
         let _c_permit = permit;
         let dest = &runtimes[idx];
@@ -634,38 +941,203 @@ fn spawn_delivery_task(
                 dest.metrics
                     .bytes_sent
                     .fetch_add(bytes as u64, Ordering::Relaxed);
+                DeliveryOutcome::Delivered
             }
             Err(reason) => {
                 dest.metrics.failures.fetch_add(1, Ordering::Relaxed);
-                // 1. Try configured active-passive failover backup destination
-                if !dest.cfg.failover_to.trim().is_empty()
-                    && let Some(&b_idx) = name_to_idx.get(dest.cfg.failover_to.trim())
-                    && b_idx != idx
+                if try_failover_delivery(idx, job.signal, &job.payload, &runtimes, &name_to_idx)
+                    .await
                 {
-                    dest.metrics.failovers.fetch_add(1, Ordering::Relaxed);
-                    let backup = &runtimes[b_idx];
-                    if let Ok((ev, b)) =
-                        deliver_single_batch(backup, job.signal, &job.payload).await
-                    {
-                        backup
-                            .metrics
-                            .events_sent
-                            .fetch_add(ev as u64, Ordering::Relaxed);
-                        backup.metrics.batches_sent.fetch_add(1, Ordering::Relaxed);
-                        backup
-                            .metrics
-                            .bytes_sent
-                            .fetch_add(b as u64, Ordering::Relaxed);
-                        return;
-                    }
+                    return DeliveryOutcome::FailedOver;
                 }
-                // 2. Write to Dead-Letter Queue (DLQ) if configured
-                write_dlq_envelope(dest, job.signal, &reason, &job.payload, &dlq_seq).await;
+                DeliveryOutcome::Failed { job, reason }
             }
         }
     })
 }
 
+async fn handle_delivery_outcome(
+    dest: &DestRuntime,
+    outcome: DeliveryOutcome,
+    dlq_seq: &AtomicU64,
+) {
+    match outcome {
+        DeliveryOutcome::Delivered => {
+            dest.circuit_breaker.record_success(&dest.metrics);
+        }
+        DeliveryOutcome::FailedOver => {
+            dest.circuit_breaker.record_failure(&dest.metrics);
+        }
+        DeliveryOutcome::Failed { job, reason } => {
+            dest.circuit_breaker.record_failure(&dest.metrics);
+            // Spill failed batch into persistent DiskWal when configured; fall back to
+            // object-store DLQ if WAL is disabled or WAL append returns an error.
+            if dest.spill_to_wal(job.signal, &job.payload) {
+                return;
+            }
+            write_dlq_envelope(dest, job.signal, &reason, &job.payload, dlq_seq).await;
+        }
+    }
+}
+
+async fn next_in_flight<T>(
+    queue: &mut VecDeque<JoinHandle<T>>,
+) -> Option<Result<T, tokio::task::JoinError>> {
+    match queue.front_mut() {
+        Some(handle) => {
+            let res = handle.await;
+            queue.pop_front();
+            Some(res)
+        }
+        None => std::future::pending().await,
+    }
+}
+
+async fn drain_one_wal_segment(
+    dest: &DestRuntime,
+    pacer: &mut DrainPacer,
+    shutdown_rx: &mut watch::Receiver<bool>,
+) -> WalDrainStep {
+    let Some(ref wal_mu) = dest.wal else {
+        return WalDrainStep::Empty;
+    };
+    if !dest.circuit_breaker.can_attempt() {
+        return WalDrainStep::BlockedOrFailed;
+    }
+
+    let peeked = {
+        let Ok(mut wal) = wal_mu.lock() else {
+            return WalDrainStep::BlockedOrFailed;
+        };
+        if !wal.has_pending() {
+            dest.metrics
+                .disk_buffer_bytes
+                .store(wal.total_bytes(), Ordering::Relaxed);
+            return WalDrainStep::Empty;
+        }
+        wal.seal_if_nonempty();
+        let res = wal.peek_oldest_segment();
+        dest.metrics
+            .disk_buffer_bytes
+            .store(wal.total_bytes(), Ordering::Relaxed);
+        res
+    };
+
+    let (seg_id, jobs) = match peeked {
+        Ok(Some(pair)) => pair,
+        Ok(None) => return WalDrainStep::Empty,
+        Err(_) => return WalDrainStep::BlockedOrFailed,
+    };
+
+    if !dest.circuit_breaker.allow_request() {
+        return WalDrainStep::BlockedOrFailed;
+    }
+
+    let mut all_ok = true;
+    for job in &jobs {
+        if is_shutdown(shutdown_rx) || !pacer.wait_before_send(shutdown_rx).await {
+            all_ok = false;
+            break;
+        }
+        let send_started = Instant::now();
+        let signal = export_kind_to_signal(job.kind);
+        if let Ok((events, bytes)) = deliver_single_batch(dest, signal, &job.payload).await {
+            dest.circuit_breaker.record_success(&dest.metrics);
+            dest.metrics
+                .events_sent
+                .fetch_add(events as u64, Ordering::Relaxed);
+            dest.metrics.batches_sent.fetch_add(1, Ordering::Relaxed);
+            dest.metrics
+                .bytes_sent
+                .fetch_add(bytes as u64, Ordering::Relaxed);
+            let paced_bytes = if bytes > 0 { bytes } else { job.payload.len() };
+            pacer.record_sent(send_started, paced_bytes);
+        } else {
+            dest.metrics.failures.fetch_add(1, Ordering::Relaxed);
+            dest.circuit_breaker.record_failure(&dest.metrics);
+            all_ok = false;
+            break;
+        }
+    }
+
+    if all_ok {
+        if let Ok(mut wal) = wal_mu.lock() {
+            if wal.ack_segment(seg_id).is_ok() {
+                dest.metrics.disk_buffer_replayed.fetch_add(
+                    u64::try_from(jobs.len()).unwrap_or(u64::MAX),
+                    Ordering::Relaxed,
+                );
+            }
+            dest.metrics
+                .disk_buffer_bytes
+                .store(wal.total_bytes(), Ordering::Relaxed);
+        }
+        WalDrainStep::Drained
+    } else {
+        WalDrainStep::BlockedOrFailed
+    }
+}
+
+async fn drain_pending_wal_segments(
+    dest: &DestRuntime,
+    pacer: &mut DrainPacer,
+    shutdown_rx: &mut watch::Receiver<bool>,
+) {
+    for _ in 0..MAX_WAL_SEGMENTS_PER_TICK {
+        if is_shutdown(shutdown_rx) {
+            break;
+        }
+        match drain_one_wal_segment(dest, pacer, shutdown_rx).await {
+            WalDrainStep::Drained => {}
+            WalDrainStep::Empty | WalDrainStep::BlockedOrFailed => break,
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn flush_remaining_rx_on_shutdown(
+    idx: usize,
+    rx: &mut mpsc::Receiver<DestJob>,
+    sem: &Arc<Semaphore>,
+    in_flight: &mut VecDeque<JoinHandle<DeliveryOutcome>>,
+    runtimes: &Arc<[DestRuntime]>,
+    name_to_idx: &Arc<HashMap<String, usize>>,
+    dlq_seq: &AtomicU64,
+) {
+    let dest = &runtimes[idx];
+    rx.close();
+    while let Ok(job) = rx.try_recv() {
+        if dest.wal.is_some() && (dest.wal_has_pending() || !dest.circuit_breaker.is_closed()) {
+            while let Some(h) = in_flight.pop_front() {
+                if let Ok(outcome) = h.await {
+                    handle_delivery_outcome(dest, outcome, dlq_seq).await;
+                }
+            }
+            if !dest.spill_to_wal(job.signal, &job.payload) {
+                write_dlq_envelope(
+                    dest,
+                    job.signal,
+                    "wal_spill_failed_on_shutdown",
+                    &job.payload,
+                    dlq_seq,
+                )
+                .await;
+            }
+            continue;
+        }
+        if let Ok(permit) = Arc::clone(sem).acquire_owned().await {
+            in_flight.push_back(spawn_delivery_task(
+                idx,
+                job,
+                permit,
+                Arc::clone(runtimes),
+                Arc::clone(name_to_idx),
+            ));
+        }
+    }
+}
+
+#[allow(clippy::too_many_lines)]
 async fn run_destination_worker(
     idx: usize,
     mut rx: mpsc::Receiver<DestJob>,
@@ -674,52 +1146,113 @@ async fn run_destination_worker(
     dlq_seq: Arc<AtomicU64>,
     mut shutdown_rx: watch::Receiver<bool>,
 ) {
-    let conc = runtimes[idx].cfg.concurrency.clamp(1, 64);
+    let dest = &runtimes[idx];
+    let conc = dest.cfg.concurrency.clamp(1, 64);
     let sem = Arc::new(Semaphore::new(conc));
-    let mut in_flight: Vec<JoinHandle<()>> = Vec::new();
+    let mut in_flight: VecDeque<JoinHandle<DeliveryOutcome>> = VecDeque::new();
+    let mut drain_tick = tokio::time::interval(Duration::from_millis(WAL_DRAIN_INTERVAL_MS));
+    drain_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+    let mut pacer = DrainPacer::new(dest.cfg.wal_drain_max_bps);
+    let mut rx_closed = false;
+    let mut shutting_down = is_shutdown(&shutdown_rx);
 
     loop {
-        let maybe_job = tokio::select! {
+        if (rx_closed || shutting_down) && in_flight.is_empty() {
+            break;
+        }
+
+        let hold_rx_for_order =
+            !in_flight.is_empty() && (dest.wal_has_pending() || !dest.circuit_breaker.is_closed());
+        let accept_rx =
+            !rx_closed && !shutting_down && in_flight.len() < conc && !hold_rx_for_order;
+        let can_drain_wal = !shutting_down && in_flight.is_empty() && dest.wal_has_pending();
+
+        tokio::select! {
             biased;
-            job = rx.recv() => job,
-            _ = shutdown_rx.changed() => {
-                rx.close();
-                while let Ok(job) = rx.try_recv() {
-                    if let Ok(permit) = Arc::clone(&sem).acquire_owned().await {
-                        in_flight.retain(|h| !h.is_finished());
-                        in_flight.push(spawn_delivery_task(
-                            idx,
-                            job,
-                            permit,
-                            Arc::clone(&runtimes),
-                            Arc::clone(&name_to_idx),
-                            Arc::clone(&dlq_seq),
-                        ));
+            Some(joined) = next_in_flight(&mut in_flight), if !in_flight.is_empty() => {
+                if let Ok(outcome) = joined {
+                    handle_delivery_outcome(dest, outcome, &dlq_seq).await;
+                }
+            }
+            _ = shutdown_rx.changed(), if !shutting_down => {
+                shutting_down = true;
+                flush_remaining_rx_on_shutdown(
+                    idx,
+                    &mut rx,
+                    &sem,
+                    &mut in_flight,
+                    &runtimes,
+                    &name_to_idx,
+                    &dlq_seq,
+                )
+                .await;
+                rx_closed = true;
+            }
+            maybe_job = rx.recv(), if accept_rx => {
+                let Some(job) = maybe_job else {
+                    rx_closed = true;
+                    continue;
+                };
+                if dest.wal.is_some() && dest.wal_has_pending() {
+                    // Preserve strict FIFO ordering behind existing WAL segments.
+                    if dest.spill_to_wal(job.signal, &job.payload) {
+                        let _ = drain_one_wal_segment(dest, &mut pacer, &mut shutdown_rx).await;
+                        continue;
                     }
                 }
-                break;
+                if !dest.circuit_breaker.allow_request() {
+                    // Circuit is open (cooldown active) or half-open probe already in flight:
+                    // fast-path spill directly into DiskWal without hammering dead upstream!
+                    if dest.spill_to_wal(job.signal, &job.payload) {
+                        continue;
+                    }
+                    dest.metrics.failures.fetch_add(1, Ordering::Relaxed);
+                    if try_failover_delivery(
+                        idx,
+                        job.signal,
+                        &job.payload,
+                        &runtimes,
+                        &name_to_idx,
+                    )
+                    .await
+                    {
+                        continue;
+                    }
+                    write_dlq_envelope(
+                        dest,
+                        job.signal,
+                        "circuit_breaker_open",
+                        &job.payload,
+                        &dlq_seq,
+                    )
+                    .await;
+                    continue;
+                }
+                let Ok(permit) = Arc::clone(&sem).acquire_owned().await else {
+                    break;
+                };
+                in_flight.push_back(spawn_delivery_task(
+                    idx,
+                    job,
+                    permit,
+                    Arc::clone(&runtimes),
+                    Arc::clone(&name_to_idx),
+                ));
             }
-        };
-        let Some(job) = maybe_job else {
-            break;
-        };
-        let Ok(permit) = Arc::clone(&sem).acquire_owned().await else {
-            break;
-        };
-        in_flight.retain(|h| !h.is_finished());
-        in_flight.push(spawn_delivery_task(
-            idx,
-            job,
-            permit,
-            Arc::clone(&runtimes),
-            Arc::clone(&name_to_idx),
-            Arc::clone(&dlq_seq),
-        ));
+            _ = drain_tick.tick(), if can_drain_wal => {
+                drain_pending_wal_segments(dest, &mut pacer, &mut shutdown_rx).await;
+            }
+        }
     }
 
-    for h in in_flight {
-        let _ = h.await;
+    while let Some(h) = in_flight.pop_front() {
+        if let Ok(outcome) = h.await {
+            handle_delivery_outcome(dest, outcome, &dlq_seq).await;
+        }
     }
+
+    // Graceful shutdown: seal active WAL writer without deleting un-acknowledged segments.
+    dest.seal_wal_if_nonempty();
 }
 
 async fn deliver_single_batch(
@@ -934,7 +1467,6 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("hallow-dlq-test-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         let dlq_dir = dir.join("dlq");
-        let wal_dir = dir.join("wal");
 
         let cfg = DestinationsConfig {
             enabled: true,
@@ -954,8 +1486,6 @@ mod tests {
                     weight: 1,
                     max_retries: 0,
                     dlq_uri: format!("file://{}", dlq_dir.display()),
-                    wal_mode: "always".to_owned(),
-                    wal_dir: wal_dir.to_string_lossy().into_owned(),
                     ..Default::default()
                 },
                 DestinationConfig {
@@ -1385,5 +1915,551 @@ mod tests {
 
         router.shutdown().await;
         http_srv.abort();
+    }
+
+    async fn spawn_recording_http_server(
+        addr: std::net::SocketAddr,
+    ) -> (Arc<Mutex<Vec<String>>>, JoinHandle<()>) {
+        use http_body_util::BodyExt as _;
+
+        let listener = TcpListener::bind(addr).await.unwrap();
+        let received = Arc::new(Mutex::new(Vec::new()));
+        let rec_outer = Arc::clone(&received);
+        let task = tokio::spawn(async move {
+            loop {
+                let Ok((stream, _)) = listener.accept().await else {
+                    break;
+                };
+                let rec_conn = Arc::clone(&rec_outer);
+                tokio::spawn(async move {
+                    let svc = service_fn(move |req: Request<Incoming>| {
+                        let rec_req = Arc::clone(&rec_conn);
+                        async move {
+                            let body = req
+                                .into_body()
+                                .collect()
+                                .await
+                                .map(http_body_util::Collected::to_bytes)
+                                .unwrap_or_default();
+                            let logs = crate::destinations::extract_otlp_logs(&body);
+                            if let Ok(mut guard) = rec_req.lock() {
+                                for log in logs {
+                                    guard.push(log.body);
+                                }
+                            }
+                            let mut r = Response::new(Full::new(Bytes::new()));
+                            *r.status_mut() = StatusCode::OK;
+                            Ok::<_, Infallible>(r)
+                        }
+                    });
+                    let _ = AutoServerBuilder::new(TokioExecutor::new())
+                        .serve_connection(TokioIo::new(stream), svc)
+                        .await;
+                });
+            }
+        });
+        (received, task)
+    }
+
+    #[tokio::test]
+    #[allow(clippy::too_many_lines)]
+    async fn outage_circuit_breaker_sigkill_crash_recovery_and_fifo_auto_drain() {
+        use crate::config::ByteSize;
+
+        // Reserve a free ephemeral local port and immediately close the listener so the
+        // target address refuses TCP connections (outage).
+        let probe_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let target_addr = probe_listener.local_addr().unwrap();
+        drop(probe_listener);
+
+        let wal_dir =
+            std::env::temp_dir().join(format!("hallow-dest-wal-sigkill-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&wal_dir);
+
+        let dest_cfg = DestinationConfig {
+            name: "durable_otlp".to_owned(),
+            kind: DestinationKind::OtlpHttp,
+            endpoint: format!("http://{target_addr}"),
+            max_retries: 0,
+            timeout_ms: 500,
+            wal_mode: "on_backpressure".to_owned(),
+            wal_dir: wal_dir.to_string_lossy().into_owned(),
+            wal_max_bytes: ByteSize::bytes(4 * 1024 * 1024),
+            wal_segment_bytes: ByteSize::bytes(4 * 1024),
+            wal_sync_mode: "fsync".to_owned(),
+            circuit_breaker_failures: 5,
+            circuit_breaker_cooldown_ms: 5_000,
+            ..Default::default()
+        };
+        let cfg = DestinationsConfig {
+            enabled: true,
+            destinations: vec![dest_cfg],
+            routes: Vec::new(),
+        };
+
+        let router1 = DestinationRouter::spawn(&cfg).unwrap();
+        let mut expected = Vec::with_capacity(50);
+        for i in 0..50usize {
+            let label = format!("batch-{i:02}");
+            expected.push(label.clone());
+            let mut enc = OtlpLogBatchEncoder::new("sigkill-test");
+            enc.push_record(
+                b"checkout",
+                1_700_000_000_000_000_000 + i as u64,
+                17,
+                b"ERROR",
+                label.as_bytes(),
+                &[],
+            );
+            let (wire, _) = enc.finish().unwrap();
+            router1
+                .dispatch_backpressured(DestSignal::Logs, "checkout", &wire)
+                .await;
+        }
+
+        // Wait until circuit breaker opens and all 50 batches have spilled cleanly to wal_dir.
+        let m1 = router1.dest_metrics("durable_otlp").unwrap();
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while Instant::now() < deadline {
+            if m1.disk_buffer_spilled.load(Ordering::Relaxed) >= 50
+                && m1.circuit_open.load(Ordering::Relaxed) == 1
+                && m1.disk_buffer_bytes.load(Ordering::Relaxed) > 0
+            {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        assert_eq!(m1.disk_buffer_spilled.load(Ordering::Relaxed), 50);
+        assert_eq!(m1.circuit_open.load(Ordering::Relaxed), 1);
+        assert!(m1.disk_buffer_bytes.load(Ordering::Relaxed) > 0);
+        // Circuit breaker fast-path prevented hammering the dead endpoint on all 50 batches!
+        assert!(m1.failures.load(Ordering::Relaxed) < 50);
+
+        // Verify Prometheus rendering exposes all 4 new disk buffer & circuit breaker metrics.
+        let mut prom = String::new();
+        router1.metrics().render_prometheus(&mut prom);
+        assert!(
+            prom.contains(
+                "hallow_dest_disk_buffer_bytes{dest=\"durable_otlp\",kind=\"otlp_http\"}"
+            )
+        );
+        assert!(prom.contains(
+            "hallow_dest_disk_buffer_spilled_total{dest=\"durable_otlp\",kind=\"otlp_http\"} 50"
+        ));
+        assert!(prom.contains(
+            "hallow_dest_disk_buffer_replayed_total{dest=\"durable_otlp\",kind=\"otlp_http\"} 0"
+        ));
+        assert!(
+            prom.contains("hallow_dest_circuit_open{dest=\"durable_otlp\",kind=\"otlp_http\"} 1")
+        );
+
+        // Simulate abrupt SIGKILL crash: abort worker tasks immediately and drop router1
+        // without calling shutdown()!
+        let aborted: Vec<JoinHandle<()>> = router1.tasks.lock().unwrap().drain(..).collect();
+        for h in aborted {
+            h.abort();
+            let _ = h.await;
+        }
+        drop(router1);
+
+        // Upstream recovers on the exact same TCP address!
+        let (received, srv_task) = spawn_recording_http_server(target_addr).await;
+
+        // Fresh pod starts with a brand-new DestinationRouter pointed at the same wal_dir.
+        let router2 = DestinationRouter::spawn(&cfg).unwrap();
+        let m2 = router2.dest_metrics("durable_otlp").unwrap();
+        // Restarted pod immediately reports recovered disk_buffer_bytes > 0 on spawn!
+        assert!(m2.disk_buffer_bytes.load(Ordering::Relaxed) > 0);
+
+        // Wait for automatic FIFO WAL drain to deliver all 50/50 batches and zero disk_buffer_bytes.
+        let drain_deadline = Instant::now() + Duration::from_secs(5);
+        while Instant::now() < drain_deadline {
+            let count = received.lock().unwrap().len();
+            if count == 50 && m2.disk_buffer_bytes.load(Ordering::Relaxed) == 0 {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+
+        let got = received.lock().unwrap().clone();
+        assert_eq!(got.len(), 50);
+        assert_eq!(got, expected);
+        assert_eq!(m2.disk_buffer_bytes.load(Ordering::Relaxed), 0);
+        assert_eq!(m2.disk_buffer_replayed.load(Ordering::Relaxed), 50);
+        assert_eq!(m2.circuit_open.load(Ordering::Relaxed), 0);
+
+        let mut prom2 = String::new();
+        router2.metrics().render_prometheus(&mut prom2);
+        assert!(
+            prom2.contains(
+                "hallow_dest_disk_buffer_bytes{dest=\"durable_otlp\",kind=\"otlp_http\"} 0"
+            )
+        );
+        assert!(prom2.contains(
+            "hallow_dest_disk_buffer_replayed_total{dest=\"durable_otlp\",kind=\"otlp_http\"} 50"
+        ));
+        assert!(
+            prom2.contains("hallow_dest_circuit_open{dest=\"durable_otlp\",kind=\"otlp_http\"} 0")
+        );
+
+        router2.shutdown().await;
+        srv_task.abort();
+        let _ = std::fs::remove_dir_all(&wal_dir);
+    }
+
+    #[tokio::test]
+    #[allow(clippy::too_many_lines)]
+    async fn wal_drain_max_bps_pacing_circuit_half_open_and_dlq_fallback() {
+        use crate::config::ByteSize;
+
+        // 1. Direct DestCircuitBreaker unit transition checks (Closed -> Open -> HalfOpen -> Open -> Closed).
+        let sm = SingleDestMetrics::default();
+        let disabled_cb = DestCircuitBreaker::new(0, 100);
+        assert!(disabled_cb.allow_request());
+        disabled_cb.record_failure(&sm);
+        assert!(disabled_cb.is_closed());
+        assert_eq!(sm.circuit_open.load(Ordering::Relaxed), 0);
+
+        let cb = DestCircuitBreaker::new(2, 100);
+        assert!(cb.allow_request());
+        cb.record_failure(&sm);
+        assert_eq!(cb.state(), CircuitState::Closed);
+        cb.record_failure(&sm);
+        assert_eq!(cb.state(), CircuitState::Open);
+        assert_eq!(sm.circuit_open.load(Ordering::Relaxed), 1);
+        assert!(!cb.allow_request());
+        tokio::time::sleep(Duration::from_millis(120)).await;
+        // Cooldown elapsed -> first caller transitions Open -> HalfOpen, concurrent caller blocked.
+        assert!(cb.allow_request());
+        assert_eq!(cb.state(), CircuitState::HalfOpen);
+        assert!(!cb.allow_request());
+        // Failed probe re-opens immediately.
+        cb.record_failure(&sm);
+        assert_eq!(cb.state(), CircuitState::Open);
+        assert_eq!(sm.circuit_open.load(Ordering::Relaxed), 1);
+        tokio::time::sleep(Duration::from_millis(120)).await;
+        assert!(cb.allow_request());
+        cb.record_success(&sm);
+        assert_eq!(cb.state(), CircuitState::Closed);
+        assert_eq!(sm.circuit_open.load(Ordering::Relaxed), 0);
+
+        // 2. Invalid wal_sync_mode rejected cleanly.
+        assert!(
+            DestinationRouter::spawn(&DestinationsConfig {
+                enabled: true,
+                destinations: vec![DestinationConfig {
+                    name: "bad_sync".to_owned(),
+                    wal_sync_mode: "bogus".to_owned(),
+                    ..Default::default()
+                }],
+                routes: Vec::new(),
+            })
+            .is_err()
+        );
+
+        // 3. Live wal_drain_max_bps token-bucket pacing & automatic half-open recovery.
+        let (addr, down, hits, srv) = spawn_toggle_receiver().await;
+        let dir = std::env::temp_dir().join(format!("hallow-dest-wal-pace-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let wal_dir = dir.join("wal");
+        let dlq_dir = dir.join("dlq");
+
+        down.store(true, Ordering::Relaxed);
+        let router = DestinationRouter::spawn(&DestinationsConfig {
+            enabled: true,
+            destinations: vec![DestinationConfig {
+                name: "paced".to_owned(),
+                kind: DestinationKind::OtlpHttp,
+                endpoint: format!("http://{addr}"),
+                max_retries: 0,
+                concurrency: 1,
+                wal_mode: "backpressure".to_owned(),
+                wal_dir: wal_dir.to_string_lossy().into_owned(),
+                wal_max_bytes: ByteSize::bytes(64 * 1024),
+                wal_segment_bytes: ByteSize::bytes(16 * 1024),
+                wal_sync_mode: "relaxed".to_owned(),
+                wal_drain_max_bps: 10_000,
+                circuit_breaker_failures: 2,
+                circuit_breaker_cooldown_ms: 120,
+                dlq_uri: format!("file://{}", dlq_dir.display()),
+                ..Default::default()
+            }],
+            routes: Vec::new(),
+        })
+        .unwrap();
+
+        // Build ~1,000-byte OTLP batch so 6 batches (~6,000 bytes) at 10,000 B/s take >= 450 ms.
+        let body_pad = vec![b'P'; 960];
+        let mut enc = OtlpLogBatchEncoder::new("pace");
+        enc.push_record(
+            b"svc",
+            1_700_000_000_000_000_000,
+            9,
+            b"INFO",
+            &body_pad,
+            &[],
+        );
+        let (batch, _) = enc.finish().unwrap();
+        assert!(batch.len() >= 960);
+
+        for _ in 0..6 {
+            router
+                .dispatch_backpressured(DestSignal::Logs, "svc", &batch)
+                .await;
+        }
+
+        let m = router.dest_metrics("paced").unwrap();
+        let spill_deadline = Instant::now() + Duration::from_secs(3);
+        while Instant::now() < spill_deadline {
+            if m.disk_buffer_spilled.load(Ordering::Relaxed) >= 6
+                && m.circuit_open.load(Ordering::Relaxed) == 1
+            {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        assert_eq!(m.disk_buffer_spilled.load(Ordering::Relaxed), 6);
+        assert_eq!(m.circuit_open.load(Ordering::Relaxed), 1);
+
+        // Also verify oversized batch exceeding wal_max_bytes (64 KiB) falls back cleanly to DLQ!
+        let oversized = Bytes::from(vec![b'Z'; 70 * 1024]);
+        router
+            .dispatch_backpressured(DestSignal::Traces, "svc", &oversized)
+            .await;
+        let dlq_deadline = Instant::now() + Duration::from_secs(2);
+        while Instant::now() < dlq_deadline {
+            if m.dlq_written.load(Ordering::Relaxed) >= 1 {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        assert_eq!(m.dlq_written.load(Ordering::Relaxed), 1);
+
+        // Bring upstream back up and measure paced drain elapsed duration!
+        let drain_start = Instant::now();
+        down.store(false, Ordering::Relaxed);
+        let pace_deadline = Instant::now() + Duration::from_secs(5);
+        while Instant::now() < pace_deadline {
+            if hits.load(Ordering::Relaxed) >= 6 && m.disk_buffer_bytes.load(Ordering::Relaxed) == 0
+            {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        let elapsed = drain_start.elapsed();
+        assert_eq!(hits.load(Ordering::Relaxed), 6);
+        assert_eq!(m.disk_buffer_bytes.load(Ordering::Relaxed), 0);
+        assert_eq!(m.disk_buffer_replayed.load(Ordering::Relaxed), 6);
+        assert_eq!(m.circuit_open.load(Ordering::Relaxed), 0);
+        // 5 inter-batch intervals of ~100ms at 10,000 B/s => paced >= 400ms.
+        assert!(
+            elapsed >= Duration::from_millis(400),
+            "expected paced drain >= 400ms, got {elapsed:?}"
+        );
+
+        router.shutdown().await;
+        srv.abort();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn wal_mode_always_delivers_once_and_graceful_shutdown_preserves_unacked_wal() {
+        let (addr, down, hits, srv) = spawn_toggle_receiver().await;
+        let dir =
+            std::env::temp_dir().join(format!("hallow-dest-wal-always-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let wal_dir = dir.join("wal");
+
+        let cfg = DestinationsConfig {
+            enabled: true,
+            destinations: vec![DestinationConfig {
+                name: "always_wal".to_owned(),
+                kind: DestinationKind::OtlpHttp,
+                endpoint: format!("http://{addr}"),
+                max_retries: 0,
+                wal_mode: "always".to_owned(),
+                wal_dir: wal_dir.to_string_lossy().into_owned(),
+                circuit_breaker_failures: 2,
+                circuit_breaker_cooldown_ms: 100,
+                ..Default::default()
+            }],
+            routes: Vec::new(),
+        };
+
+        let mut enc = OtlpLogBatchEncoder::new("always");
+        enc.push_record(b"svc", 1_700_000_000_000_000_000, 9, b"INFO", b"msg", &[]);
+        let (batch, _) = enc.finish().unwrap();
+
+        // 1. Healthy upstream with wal_mode = "always": delivered exactly once (no duplication).
+        let router = DestinationRouter::spawn(&cfg).unwrap();
+        for _ in 0..5 {
+            router.dispatch(DestSignal::Logs, "svc", &batch);
+        }
+        let m = router.dest_metrics("always_wal").unwrap();
+        let deadline = Instant::now() + Duration::from_secs(3);
+        while Instant::now() < deadline {
+            if hits.load(Ordering::Relaxed) >= 5 && m.disk_buffer_bytes.load(Ordering::Relaxed) == 0
+            {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        // Wait an extra drain tick to confirm zero duplicate deliveries.
+        tokio::time::sleep(Duration::from_millis(220)).await;
+        assert_eq!(hits.load(Ordering::Relaxed), 5);
+        assert_eq!(m.disk_buffer_bytes.load(Ordering::Relaxed), 0);
+        assert_eq!(m.disk_buffer_spilled.load(Ordering::Relaxed), 5);
+        assert_eq!(m.disk_buffer_replayed.load(Ordering::Relaxed), 5);
+
+        // 2. Upstream fails -> enqueue 4 more batches -> graceful shutdown MUST seal & preserve WAL!
+        down.store(true, Ordering::Relaxed);
+        for _ in 0..4 {
+            router
+                .dispatch_backpressured(DestSignal::Logs, "svc", &batch)
+                .await;
+        }
+        assert!(m.disk_buffer_bytes.load(Ordering::Relaxed) > 0);
+        router.shutdown().await;
+
+        // 3. Bring upstream up & restart fresh router on same wal_dir -> all 4 preserved batches drain!
+        down.store(false, Ordering::Relaxed);
+        let router2 = DestinationRouter::spawn(&cfg).unwrap();
+        let m2 = router2.dest_metrics("always_wal").unwrap();
+        assert!(m2.disk_buffer_bytes.load(Ordering::Relaxed) > 0);
+        let deadline2 = Instant::now() + Duration::from_secs(3);
+        while Instant::now() < deadline2 {
+            if hits.load(Ordering::Relaxed) >= 9
+                && m2.disk_buffer_bytes.load(Ordering::Relaxed) == 0
+            {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        assert_eq!(hits.load(Ordering::Relaxed), 9);
+        assert_eq!(m2.disk_buffer_bytes.load(Ordering::Relaxed), 0);
+        assert_eq!(m2.disk_buffer_replayed.load(Ordering::Relaxed), 4);
+
+        router2.shutdown().await;
+        srv.abort();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn circuit_open_without_wal_triggers_failover_and_dlq_and_shutdown_drains_queued() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let dir = std::env::temp_dir().join(format!(
+            "hallow-cb-dlq-failover-{}",
+            crate::sources::unix_now_ns()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        let dlq_dir = dir.join("dlq");
+        std::fs::create_dir_all(&dlq_dir).unwrap();
+
+        // Bind dead address (immediately drop) so primary fails fast and trips circuit breaker.
+        let dead = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let dead_addr = dead.local_addr().unwrap();
+        drop(dead);
+
+        // Live backup server that receives failover batches once primary circuit opens.
+        let backup_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let backup_addr = backup_listener.local_addr().unwrap();
+        let backup_hits = Arc::new(AtomicU64::new(0));
+        let bh = Arc::clone(&backup_hits);
+        let backup_down = Arc::new(AtomicBool::new(false));
+        let bd = Arc::clone(&backup_down);
+        let backup_srv = tokio::spawn(async move {
+            loop {
+                let Ok((mut stream, _)) = backup_listener.accept().await else {
+                    break;
+                };
+                let mut buf = vec![0u8; 64 * 1024];
+                let _ = stream.read(&mut buf).await;
+                let resp: &[u8] = if bd.load(Ordering::Relaxed) {
+                    b"HTTP/1.1 503 Service Unavailable\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                } else {
+                    bh.fetch_add(1, Ordering::Relaxed);
+                    b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                };
+                let _ = stream.write_all(resp).await;
+            }
+        });
+
+        let cfg = DestinationsConfig {
+            enabled: true,
+            destinations: vec![
+                DestinationConfig {
+                    name: "primary".to_owned(),
+                    kind: DestinationKind::Webhook,
+                    enabled: true,
+                    endpoint: format!("http://{dead_addr}/ingest"),
+                    signals: vec!["logs".to_owned()],
+                    concurrency: 1,
+                    max_retries: 0,
+                    timeout_ms: 300,
+                    circuit_breaker_failures: 1,
+                    circuit_breaker_cooldown_ms: 60_000,
+                    failover_to: "backup".to_owned(),
+                    dlq_uri: format!("file://{}", dlq_dir.display()),
+                    ..Default::default()
+                },
+                DestinationConfig {
+                    name: "backup".to_owned(),
+                    kind: DestinationKind::Webhook,
+                    enabled: true,
+                    endpoint: format!("http://{backup_addr}/backup"),
+                    signals: vec!["logs".to_owned()],
+                    concurrency: 1,
+                    max_retries: 0,
+                    timeout_ms: 300,
+                    ..Default::default()
+                },
+            ],
+            routes: vec![DestinationRouteConfig {
+                name: "to_primary".to_owned(),
+                match_signal: "logs".to_owned(),
+                targets: vec!["primary".to_owned()],
+                ..Default::default()
+            }],
+        };
+
+        let mut enc = OtlpLogBatchEncoder::new("cb");
+        enc.push_record(b"svc", 1_700_000_000_000_000_000, 9, b"INFO", b"msg", &[]);
+        let (batch, _) = enc.finish().unwrap();
+
+        let router = DestinationRouter::spawn(&cfg).unwrap();
+        let pm = router.dest_metrics("primary").unwrap();
+
+        // Batch 1 fails on dead primary, opens circuit breaker (threshold=1), fails over to backup.
+        router.dispatch(DestSignal::Logs, "svc", &batch);
+        let deadline = Instant::now() + Duration::from_secs(3);
+        while Instant::now() < deadline && pm.circuit_open.load(Ordering::Relaxed) == 0 {
+            tokio::time::sleep(Duration::from_millis(15)).await;
+        }
+        assert_eq!(pm.circuit_open.load(Ordering::Relaxed), 1);
+
+        // Batch 2 hits circuit-open fast path without WAL -> fails over directly to backup.
+        router.dispatch(DestSignal::Logs, "svc", &batch);
+        let deadline2 = Instant::now() + Duration::from_secs(3);
+        while Instant::now() < deadline2 && backup_hits.load(Ordering::Relaxed) < 2 {
+            tokio::time::sleep(Duration::from_millis(15)).await;
+        }
+        assert!(backup_hits.load(Ordering::Relaxed) >= 2);
+
+        // Now mark backup down -> batch 3 hits circuit-open fast path, failover fails, writes to DLQ!
+        backup_down.store(true, Ordering::Relaxed);
+        router.dispatch(DestSignal::Logs, "svc", &batch);
+        let deadline3 = Instant::now() + Duration::from_secs(3);
+        while Instant::now() < deadline3 && pm.dlq_written.load(Ordering::Relaxed) == 0 {
+            tokio::time::sleep(Duration::from_millis(15)).await;
+        }
+        assert!(pm.dlq_written.load(Ordering::Relaxed) >= 1);
+
+        // Queue extra batches right before shutdown to exercise shutdown flush loop.
+        for _ in 0..3 {
+            router.dispatch(DestSignal::Logs, "svc", &batch);
+        }
+        router.shutdown().await;
+        backup_srv.abort();
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

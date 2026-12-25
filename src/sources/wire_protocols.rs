@@ -12,6 +12,10 @@
 //!    v9/IPFIX data decoding -> structured JSON flow logs ready for IOC/OCSF pipelines.
 
 use crate::config::ServerTlsConfig;
+use crate::io_uring_transport::{
+    IoUringConfig, IoUringMetrics, TcpChunkEvent, TransportBackend, spawn_tcp_stream_ingress,
+    spawn_udp_datagram_ingress,
+};
 use crate::sources::{
     OtlpLogBatchEncoder, OtlpMetricBatchEncoder, SourceMetrics, SourceSink, bind_source_tcp,
     bind_source_udp, decompress_http_body,
@@ -23,8 +27,8 @@ use serde::Deserialize;
 use std::collections::HashMap;
 use std::fmt::Write as _;
 use std::net::{Ipv4Addr, Ipv6Addr, SocketAddr};
-use std::sync::Arc;
 use std::sync::atomic::Ordering;
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::sync::watch;
@@ -442,12 +446,28 @@ pub fn encode_statsd_line(line: &[u8], enc: &mut OtlpMetricBatchEncoder) -> bool
 ///
 /// # Errors
 /// Returns `std::io::Error` if any bind address is invalid or socket bind fails.
-#[allow(clippy::too_many_lines)]
 pub fn spawn_statsd_source(
     cfg: &StatsdSourceConfig,
     sink: Arc<dyn SourceSink>,
     metrics: Arc<SourceMetrics>,
     shutdown_rx: watch::Receiver<bool>,
+) -> std::io::Result<StatsdSourceHandle> {
+    spawn_statsd_source_with_transport(cfg, sink, metrics, shutdown_rx, None, None)
+}
+
+/// Bind and spawn configured `StatsD` / `DogStatsD` UDP and/or TCP listeners, dispatching
+/// through `io_uring_transport` when `io_uring` resolves to [`TransportBackend::IoUring`].
+///
+/// # Errors
+/// Returns `std::io::Error` if any bind address, transport config, or socket bind fails.
+#[allow(clippy::too_many_lines)]
+pub fn spawn_statsd_source_with_transport(
+    cfg: &StatsdSourceConfig,
+    sink: Arc<dyn SourceSink>,
+    metrics: Arc<SourceMetrics>,
+    shutdown_rx: watch::Receiver<bool>,
+    io_uring: Option<&IoUringConfig>,
+    io_uring_metrics: Option<Arc<IoUringMetrics>>,
 ) -> std::io::Result<StatsdSourceHandle> {
     if !cfg.enabled {
         return Ok(StatsdSourceHandle {
@@ -462,6 +482,8 @@ pub fn spawn_statsd_source(
     let svc: Arc<[u8]> = Arc::from(cfg.default_service.as_bytes());
     let batch_max = cfg.batch_max_metrics.max(1);
     let flush_dur = Duration::from_millis(cfg.flush_interval_ms.clamp(10, 5_000));
+    let active_uring = io_uring.filter(|u| u.effective_backend() == TransportBackend::IoUring);
+    let uring_metrics = io_uring_metrics.unwrap_or_else(|| Arc::new(IoUringMetrics::default()));
 
     if !cfg.udp_addr.trim().is_empty() {
         let addr: SocketAddr = cfg.udp_addr.trim().parse().map_err(|e| {
@@ -470,36 +492,53 @@ pub fn spawn_statsd_source(
                 format!("invalid sources.statsd.udp_addr: {e}"),
             )
         })?;
-        let sock = bind_source_udp(addr, cfg.reuse_port)?;
-        udp_bound = Some(sock.local_addr()?);
-        let svc_c = Arc::clone(&svc);
-        let sink_c = Arc::clone(&sink);
-        let metrics_c = Arc::clone(&metrics);
-        let mut srx = shutdown_rx.clone();
-        tasks.push(tokio::spawn(async move {
-            let mut buf = vec![0u8; MAX_UDP_PACKET];
-            let mut enc = OtlpMetricBatchEncoder::new("hallow.source.statsd", &svc_c);
-            let mut tick = tokio::time::interval(flush_dur);
-            tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
-            loop {
-                tokio::select! {
-                    _ = srx.changed() => break,
-                    res = sock.recv(&mut buf) => {
-                        let Ok(n) = res else { continue };
-                        for line in buf[..n].split(|&b| b == b'\n') {
-                            let _ = encode_statsd_line(line, &mut enc);
+        if let Some(ucfg) = active_uring {
+            let (bound, task) = spawn_statsd_udp_transport(
+                addr,
+                cfg.reuse_port,
+                ucfg,
+                Arc::clone(&uring_metrics),
+                &svc,
+                batch_max,
+                flush_dur,
+                Arc::clone(&sink),
+                Arc::clone(&metrics),
+                shutdown_rx.clone(),
+            )?;
+            udp_bound = Some(bound);
+            tasks.push(task);
+        } else {
+            let sock = bind_source_udp(addr, cfg.reuse_port)?;
+            udp_bound = Some(sock.local_addr()?);
+            let svc_c = Arc::clone(&svc);
+            let sink_c = Arc::clone(&sink);
+            let metrics_c = Arc::clone(&metrics);
+            let mut srx = shutdown_rx.clone();
+            tasks.push(tokio::spawn(async move {
+                let mut buf = vec![0u8; MAX_UDP_PACKET];
+                let mut enc = OtlpMetricBatchEncoder::new("hallow.source.statsd", &svc_c);
+                let mut tick = tokio::time::interval(flush_dur);
+                tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+                loop {
+                    tokio::select! {
+                        _ = srx.changed() => break,
+                        res = sock.recv(&mut buf) => {
+                            let Ok(n) = res else { continue };
+                            for line in buf[..n].split(|&b| b == b'\n') {
+                                let _ = encode_statsd_line(line, &mut enc);
+                            }
+                            if enc.len() >= batch_max {
+                                flush_metric_enc(&mut enc, &sink_c, &metrics_c, &metrics_c.statsd_metrics);
+                            }
                         }
-                        if enc.len() >= batch_max {
+                        _ = tick.tick() => {
                             flush_metric_enc(&mut enc, &sink_c, &metrics_c, &metrics_c.statsd_metrics);
                         }
                     }
-                    _ = tick.tick() => {
-                        flush_metric_enc(&mut enc, &sink_c, &metrics_c, &metrics_c.statsd_metrics);
-                    }
                 }
-            }
-            flush_metric_enc(&mut enc, &sink_c, &metrics_c, &metrics_c.statsd_metrics);
-        }));
+                flush_metric_enc(&mut enc, &sink_c, &metrics_c, &metrics_c.statsd_metrics);
+            }));
+        }
     }
 
     if !cfg.tcp_addr.trim().is_empty() {
@@ -509,70 +548,87 @@ pub fn spawn_statsd_source(
                 format!("invalid sources.statsd.tcp_addr: {e}"),
             )
         })?;
-        let listener = bind_source_tcp(addr, cfg.reuse_port)?;
-        tcp_bound = Some(listener.local_addr()?);
-        let mut srx = shutdown_rx;
-        tasks.push(tokio::spawn(async move {
-            let mut conns: Vec<JoinHandle<()>> = Vec::new();
-            loop {
-                tokio::select! {
-                    _ = srx.changed() => break,
-                    acc = listener.accept() => {
-                        let Ok((mut stream, _)) = acc else { continue };
-                        let svc_c = Arc::clone(&svc);
-                        let sink_c = Arc::clone(&sink);
-                        let metrics_c = Arc::clone(&metrics);
-                        let mut crx = srx.clone();
-                        conns.retain(|h| !h.is_finished());
-                        conns.push(tokio::spawn(async move {
-                            let mut enc = OtlpMetricBatchEncoder::new("hallow.source.statsd", &svc_c);
-                            let mut read_buf = [0u8; 8192];
-                            let mut acc_buf = Vec::with_capacity(8192);
-                            let mut tick = tokio::time::interval(flush_dur);
-                            tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
-                            loop {
-                                tokio::select! {
-                                    _ = crx.changed() => break,
-                                    r = stream.read(&mut read_buf) => {
-                                        match r {
-                                            Ok(0) | Err(_) => break,
-                                            Ok(n) => {
-                                                acc_buf.extend_from_slice(&read_buf[..n]);
-                                                while let Some(nl) = memchr(b'\n', &acc_buf) {
-                                                    let _ = encode_statsd_line(&acc_buf[..nl], &mut enc);
-                                                    acc_buf.drain(..=nl);
-                                                    if enc.len() >= batch_max {
-                                                        flush_metric_enc(&mut enc, &sink_c, &metrics_c, &metrics_c.statsd_metrics);
+        if let Some(ucfg) = active_uring {
+            let (bound, task) = spawn_statsd_tcp_transport(
+                addr,
+                cfg.reuse_port,
+                ucfg,
+                uring_metrics,
+                &svc,
+                batch_max,
+                flush_dur,
+                sink,
+                metrics,
+                shutdown_rx,
+            )?;
+            tcp_bound = Some(bound);
+            tasks.push(task);
+        } else {
+            let listener = bind_source_tcp(addr, cfg.reuse_port)?;
+            tcp_bound = Some(listener.local_addr()?);
+            let mut srx = shutdown_rx;
+            tasks.push(tokio::spawn(async move {
+                let mut conns: Vec<JoinHandle<()>> = Vec::new();
+                loop {
+                    tokio::select! {
+                        _ = srx.changed() => break,
+                        acc = listener.accept() => {
+                            let Ok((mut stream, _)) = acc else { continue };
+                            let svc_c = Arc::clone(&svc);
+                            let sink_c = Arc::clone(&sink);
+                            let metrics_c = Arc::clone(&metrics);
+                            let mut crx = srx.clone();
+                            conns.retain(|h| !h.is_finished());
+                            conns.push(tokio::spawn(async move {
+                                let mut enc = OtlpMetricBatchEncoder::new("hallow.source.statsd", &svc_c);
+                                let mut read_buf = [0u8; 8192];
+                                let mut acc_buf = Vec::with_capacity(8192);
+                                let mut tick = tokio::time::interval(flush_dur);
+                                tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+                                loop {
+                                    tokio::select! {
+                                        _ = crx.changed() => break,
+                                        r = stream.read(&mut read_buf) => {
+                                            match r {
+                                                Ok(0) | Err(_) => break,
+                                                Ok(n) => {
+                                                    acc_buf.extend_from_slice(&read_buf[..n]);
+                                                    while let Some(nl) = memchr(b'\n', &acc_buf) {
+                                                        let _ = encode_statsd_line(&acc_buf[..nl], &mut enc);
+                                                        acc_buf.drain(..=nl);
+                                                        if enc.len() >= batch_max {
+                                                            flush_metric_enc(&mut enc, &sink_c, &metrics_c, &metrics_c.statsd_metrics);
+                                                        }
                                                     }
-                                                }
-                                                if acc_buf.len() > 64 * 1024 {
-                                                    acc_buf.clear();
+                                                    if acc_buf.len() > 64 * 1024 {
+                                                        acc_buf.clear();
+                                                    }
                                                 }
                                             }
                                         }
-                                    }
-                                    _ = tick.tick() => {
-                                        flush_metric_enc(&mut enc, &sink_c, &metrics_c, &metrics_c.statsd_metrics);
+                                        _ = tick.tick() => {
+                                            flush_metric_enc(&mut enc, &sink_c, &metrics_c, &metrics_c.statsd_metrics);
+                                        }
                                     }
                                 }
-                            }
-                            if !acc_buf.is_empty() {
-                                let _ = encode_statsd_line(&acc_buf, &mut enc);
-                            }
-                            flush_metric_enc(&mut enc, &sink_c, &metrics_c, &metrics_c.statsd_metrics);
-                        }));
+                                if !acc_buf.is_empty() {
+                                    let _ = encode_statsd_line(&acc_buf, &mut enc);
+                                }
+                                flush_metric_enc(&mut enc, &sink_c, &metrics_c, &metrics_c.statsd_metrics);
+                            }));
+                        }
                     }
                 }
-            }
-            for mut c in conns {
-                if tokio::time::timeout(Duration::from_millis(200), &mut c)
-                    .await
-                    .is_err()
-                {
-                    c.abort();
+                for mut c in conns {
+                    if tokio::time::timeout(Duration::from_millis(200), &mut c)
+                        .await
+                        .is_err()
+                    {
+                        c.abort();
+                    }
                 }
-            }
-        }));
+            }));
+        }
     }
 
     Ok(StatsdSourceHandle {
@@ -582,6 +638,20 @@ pub fn spawn_statsd_source(
     })
 }
 
+fn deliver_metric_batch(
+    payload: Bytes,
+    n: usize,
+    sink: &Arc<dyn SourceSink>,
+    metrics: &Arc<SourceMetrics>,
+    counter: &std::sync::atomic::AtomicU64,
+) {
+    if sink.send_metrics(payload) {
+        counter.fetch_add(n as u64, Ordering::Relaxed);
+    } else {
+        metrics.backpressure_drops.fetch_add(1, Ordering::Relaxed);
+    }
+}
+
 fn flush_metric_enc(
     enc: &mut OtlpMetricBatchEncoder,
     sink: &Arc<dyn SourceSink>,
@@ -589,12 +659,203 @@ fn flush_metric_enc(
     counter: &std::sync::atomic::AtomicU64,
 ) {
     if let Some((payload, n)) = enc.finish() {
-        if sink.send_metrics(payload) {
-            counter.fetch_add(n as u64, Ordering::Relaxed);
-        } else {
-            metrics.backpressure_drops.fetch_add(1, Ordering::Relaxed);
-        }
+        deliver_metric_batch(payload, n, sink, metrics, counter);
     }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn spawn_statsd_udp_transport(
+    addr: SocketAddr,
+    reuse_port: bool,
+    uring_cfg: &IoUringConfig,
+    uring_metrics: Arc<IoUringMetrics>,
+    svc: &[u8],
+    batch_max: usize,
+    flush_dur: Duration,
+    sink: Arc<dyn SourceSink>,
+    metrics: Arc<SourceMetrics>,
+    shutdown_rx: watch::Receiver<bool>,
+) -> std::io::Result<(SocketAddr, JoinHandle<()>)> {
+    let enc_state = Arc::new(Mutex::new(OtlpMetricBatchEncoder::new(
+        "hallow.source.statsd",
+        svc,
+    )));
+    let enc_cb = Arc::clone(&enc_state);
+    let sink_cb = Arc::clone(&sink);
+    let metrics_cb = Arc::clone(&metrics);
+
+    let transport = spawn_udp_datagram_ingress(
+        addr,
+        reuse_port,
+        uring_cfg,
+        uring_metrics,
+        shutdown_rx,
+        move |pkt| {
+            let ready = {
+                let mut enc = enc_cb
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                for line in pkt.split(|&b| b == b'\n') {
+                    let _ = encode_statsd_line(line, &mut enc);
+                }
+                if enc.len() >= batch_max {
+                    enc.finish()
+                } else {
+                    None
+                }
+            };
+            if let Some((payload, n)) = ready {
+                deliver_metric_batch(
+                    payload,
+                    n,
+                    &sink_cb,
+                    &metrics_cb,
+                    &metrics_cb.statsd_metrics,
+                );
+            }
+        },
+    )?;
+
+    let local_addr = transport.local_addr();
+    let task = tokio::spawn(async move {
+        let mut tick = tokio::time::interval(flush_dur);
+        tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+        let mut transport_fut = std::pin::pin!(transport.join());
+        loop {
+            tokio::select! {
+                _ = &mut transport_fut => break,
+                _ = tick.tick() => {
+                    let batch = enc_state
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner)
+                        .finish();
+                    if let Some((payload, n)) = batch {
+                        deliver_metric_batch(payload, n, &sink, &metrics, &metrics.statsd_metrics);
+                    }
+                }
+            }
+        }
+        let final_batch = enc_state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .finish();
+        if let Some((payload, n)) = final_batch {
+            deliver_metric_batch(payload, n, &sink, &metrics, &metrics.statsd_metrics);
+        }
+    });
+
+    Ok((local_addr, task))
+}
+
+#[allow(clippy::too_many_arguments)]
+fn spawn_statsd_tcp_transport(
+    addr: SocketAddr,
+    reuse_port: bool,
+    uring_cfg: &IoUringConfig,
+    uring_metrics: Arc<IoUringMetrics>,
+    svc: &[u8],
+    batch_max: usize,
+    flush_dur: Duration,
+    sink: Arc<dyn SourceSink>,
+    metrics: Arc<SourceMetrics>,
+    shutdown_rx: watch::Receiver<bool>,
+) -> std::io::Result<(SocketAddr, JoinHandle<()>)> {
+    let enc_state = Arc::new(Mutex::new(OtlpMetricBatchEncoder::new(
+        "hallow.source.statsd",
+        svc,
+    )));
+    let enc_f = Arc::clone(&enc_state);
+    let sink_f = Arc::clone(&sink);
+    let metrics_f = Arc::clone(&metrics);
+
+    let transport = spawn_tcp_stream_ingress(
+        addr,
+        reuse_port,
+        uring_cfg,
+        uring_metrics,
+        shutdown_rx,
+        move |_peer| {
+            let mut acc_buf = Vec::with_capacity(8192);
+            let mut pending: Vec<(Bytes, usize)> = Vec::with_capacity(4);
+            let enc_c = Arc::clone(&enc_f);
+            let sink_c = Arc::clone(&sink_f);
+            let metrics_c = Arc::clone(&metrics_f);
+            move |ev: TcpChunkEvent<'_>| {
+                match ev {
+                    TcpChunkEvent::Data(chunk) => {
+                        acc_buf.extend_from_slice(chunk);
+                        while let Some(nl) = memchr(b'\n', &acc_buf) {
+                            let mut enc = enc_c
+                                .lock()
+                                .unwrap_or_else(std::sync::PoisonError::into_inner);
+                            let _ = encode_statsd_line(&acc_buf[..nl], &mut enc);
+                            if enc.len() >= batch_max
+                                && let Some(batch) = enc.finish()
+                            {
+                                pending.push(batch);
+                            }
+                            drop(enc);
+                            acc_buf.drain(..=nl);
+                        }
+                        if acc_buf.len() > 64 * 1024 {
+                            acc_buf.clear();
+                        }
+                    }
+                    TcpChunkEvent::Eof => {
+                        let mut enc = enc_c
+                            .lock()
+                            .unwrap_or_else(std::sync::PoisonError::into_inner);
+                        if !acc_buf.is_empty() {
+                            let _ = encode_statsd_line(&acc_buf, &mut enc);
+                            acc_buf.clear();
+                        }
+                        if let Some(batch) = enc.finish() {
+                            pending.push(batch);
+                        }
+                    }
+                }
+                for (payload, n) in pending.drain(..) {
+                    deliver_metric_batch(
+                        payload,
+                        n,
+                        &sink_c,
+                        &metrics_c,
+                        &metrics_c.statsd_metrics,
+                    );
+                }
+            }
+        },
+    )?;
+
+    let local_addr = transport.local_addr();
+    let task = tokio::spawn(async move {
+        let mut tick = tokio::time::interval(flush_dur);
+        tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+        let mut transport_fut = std::pin::pin!(transport.join());
+        loop {
+            tokio::select! {
+                _ = &mut transport_fut => break,
+                _ = tick.tick() => {
+                    let batch = enc_state
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner)
+                        .finish();
+                    if let Some((payload, n)) = batch {
+                        deliver_metric_batch(payload, n, &sink, &metrics, &metrics.statsd_metrics);
+                    }
+                }
+            }
+        }
+        let final_batch = enc_state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .finish();
+        if let Some((payload, n)) = final_batch {
+            deliver_metric_batch(payload, n, &sink, &metrics, &metrics.statsd_metrics);
+        }
+    });
+
+    Ok((local_addr, task))
 }
 
 // ============================================================================
@@ -1885,7 +2146,23 @@ pub fn spawn_netflow_source(
     cfg: &NetflowSourceConfig,
     sink: Arc<dyn SourceSink>,
     metrics: Arc<SourceMetrics>,
+    shutdown_rx: watch::Receiver<bool>,
+) -> std::io::Result<NetflowSourceHandle> {
+    spawn_netflow_source_with_transport(cfg, sink, metrics, shutdown_rx, None, None)
+}
+
+/// Bind and spawn the `NetFlow` v5/v9 & `IPFIX` UDP listener, dispatching through
+/// `io_uring_transport` when `io_uring` resolves to [`TransportBackend::IoUring`].
+///
+/// # Errors
+/// Returns `std::io::Error` on invalid bind address, transport config, or socket bind failure.
+pub fn spawn_netflow_source_with_transport(
+    cfg: &NetflowSourceConfig,
+    sink: Arc<dyn SourceSink>,
+    metrics: Arc<SourceMetrics>,
     mut shutdown_rx: watch::Receiver<bool>,
+    io_uring: Option<&IoUringConfig>,
+    io_uring_metrics: Option<Arc<IoUringMetrics>>,
 ) -> std::io::Result<NetflowSourceHandle> {
     if !cfg.enabled {
         return Ok(NetflowSourceHandle {
@@ -1899,9 +2176,27 @@ pub fn spawn_netflow_source(
             format!("invalid sources.netflow.udp_addr: {e}"),
         )
     })?;
+    let svc: Arc<str> = Arc::from(cfg.default_service.as_str());
+    if let Some(ucfg) = io_uring.filter(|u| u.effective_backend() == TransportBackend::IoUring) {
+        let uring_metrics = io_uring_metrics.unwrap_or_else(|| Arc::new(IoUringMetrics::default()));
+        let (bound, task) = spawn_netflow_udp_transport(
+            addr,
+            cfg.reuse_port,
+            ucfg,
+            uring_metrics,
+            svc,
+            sink,
+            metrics,
+            shutdown_rx,
+        )?;
+        return Ok(NetflowSourceHandle {
+            udp_addr: Some(bound),
+            task: Some(task),
+        });
+    }
+
     let sock = bind_source_udp(addr, cfg.reuse_port)?;
     let bound = sock.local_addr()?;
-    let svc: Arc<str> = Arc::from(cfg.default_service.as_str());
 
     let task = tokio::spawn(async move {
         let mut buf = vec![0u8; MAX_UDP_PACKET];
@@ -1927,6 +2222,39 @@ pub fn spawn_netflow_source(
     })
 }
 
+#[allow(clippy::too_many_arguments)]
+fn spawn_netflow_udp_transport(
+    addr: SocketAddr,
+    reuse_port: bool,
+    uring_cfg: &IoUringConfig,
+    uring_metrics: Arc<IoUringMetrics>,
+    svc: Arc<str>,
+    sink: Arc<dyn SourceSink>,
+    metrics: Arc<SourceMetrics>,
+    shutdown_rx: watch::Receiver<bool>,
+) -> std::io::Result<(SocketAddr, JoinHandle<()>)> {
+    let mut cache = NetflowTemplateCache::default();
+    let mut enc = OtlpLogBatchEncoder::new("hallow.source.netflow");
+    let transport = spawn_udp_datagram_ingress(
+        addr,
+        reuse_port,
+        uring_cfg,
+        uring_metrics,
+        shutdown_rx,
+        move |pkt| {
+            let count = decode_netflow_packet(pkt, &svc, &mut cache, &mut enc);
+            if count > 0 {
+                flush_log_enc(&mut enc, &sink, &metrics, &metrics.netflow_records);
+            }
+        },
+    )?;
+    let local_addr = transport.local_addr();
+    let task = tokio::spawn(async move {
+        let _ = transport.join().await;
+    });
+    Ok((local_addr, task))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1936,7 +2264,6 @@ mod tests {
     use flate2::Compression;
     use flate2::write::GzEncoder;
     use std::io::Write;
-    use std::sync::Mutex;
     use std::sync::atomic::AtomicBool;
     use tokio::net::{TcpStream, UdpSocket};
 
@@ -2585,5 +2912,133 @@ mod tests {
             &metrics.netflow_records,
         );
         assert_eq!(metrics.backpressure_drops.load(Ordering::Relaxed), 2);
+    }
+
+    #[tokio::test]
+    #[allow(clippy::too_many_lines)]
+    async fn statsd_and_netflow_transport_ingress_match_tokio_semantics() {
+        let sink = Arc::new(TestSink::default());
+        let metrics = Arc::new(SourceMetrics::default());
+        let uring_metrics = Arc::new(IoUringMetrics::default());
+        let uring_cfg = IoUringConfig {
+            enabled: true,
+            fixed_buffer_bytes: 4_096,
+            ..Default::default()
+        };
+
+        // 1. Public *_with_transport wrappers
+        let (api_tx, api_rx) = watch::channel(false);
+        let sd_api = spawn_statsd_source_with_transport(
+            &StatsdSourceConfig {
+                enabled: true,
+                udp_addr: "127.0.0.1:0".to_owned(),
+                tcp_addr: "127.0.0.1:0".to_owned(),
+                batch_max_metrics: 2,
+                flush_interval_ms: 20,
+                ..Default::default()
+            },
+            Arc::clone(&sink) as Arc<dyn SourceSink>,
+            Arc::clone(&metrics),
+            api_rx.clone(),
+            Some(&uring_cfg),
+            Some(Arc::clone(&uring_metrics)),
+        )
+        .unwrap();
+        let nf_api = spawn_netflow_source_with_transport(
+            &NetflowSourceConfig {
+                enabled: true,
+                udp_addr: "127.0.0.1:0".to_owned(),
+                ..Default::default()
+            },
+            Arc::clone(&sink) as Arc<dyn SourceSink>,
+            Arc::clone(&metrics),
+            api_rx,
+            Some(&uring_cfg),
+            Some(Arc::clone(&uring_metrics)),
+        )
+        .unwrap();
+        let udp = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        udp.send_to(b"api.req:1|c", sd_api.udp_addr.unwrap())
+            .await
+            .unwrap();
+        let mut v5 = vec![0u8; 72];
+        v5[0..2].copy_from_slice(&5u16.to_be_bytes());
+        v5[2..4].copy_from_slice(&1u16.to_be_bytes());
+        v5[8..12].copy_from_slice(&1_700_000_000u32.to_be_bytes());
+        v5[24..28].copy_from_slice(&[10, 0, 0, 1]);
+        v5[28..32].copy_from_slice(&[198, 51, 100, 9]);
+        udp.send_to(&v5, nf_api.udp_addr.unwrap()).await.unwrap();
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        let _ = api_tx.send(true);
+        sd_api.join().await;
+        nf_api.join().await;
+
+        assert_eq!(metrics.statsd_metrics.load(Ordering::Relaxed), 1);
+        assert_eq!(metrics.netflow_records.load(Ordering::Relaxed), 1);
+
+        // 2. Direct transport helpers for StatsD UDP/TCP + NetFlow UDP
+        let (tx, rx) = watch::channel(false);
+        let (sd_udp_addr, sd_udp_task) = spawn_statsd_udp_transport(
+            "127.0.0.1:0".parse().unwrap(),
+            true,
+            &uring_cfg,
+            Arc::clone(&uring_metrics),
+            b"statsd",
+            2,
+            Duration::from_millis(20),
+            Arc::clone(&sink) as Arc<dyn SourceSink>,
+            Arc::clone(&metrics),
+            rx.clone(),
+        )
+        .unwrap();
+        let (sd_tcp_addr, sd_tcp_task) = spawn_statsd_tcp_transport(
+            "127.0.0.1:0".parse().unwrap(),
+            true,
+            &uring_cfg,
+            Arc::clone(&uring_metrics),
+            b"statsd",
+            2,
+            Duration::from_millis(20),
+            Arc::clone(&sink) as Arc<dyn SourceSink>,
+            Arc::clone(&metrics),
+            rx.clone(),
+        )
+        .unwrap();
+        let (nf_udp_addr, nf_udp_task) = spawn_netflow_udp_transport(
+            "127.0.0.1:0".parse().unwrap(),
+            true,
+            &uring_cfg,
+            Arc::clone(&uring_metrics),
+            Arc::from("netflow"),
+            Arc::clone(&sink) as Arc<dyn SourceSink>,
+            Arc::clone(&metrics),
+            rx,
+        )
+        .unwrap();
+
+        udp.send_to(b"u.one:2|c|@0.5|#env:prod\nu.two:9|g\n", sd_udp_addr)
+            .await
+            .unwrap();
+        udp.send_to(b"u.three:4|ms", sd_udp_addr).await.unwrap();
+
+        let mut tcp = TcpStream::connect(sd_tcp_addr).await.unwrap();
+        tcp.write_all(b"t.one:3|c\nt.tw").await.unwrap();
+        tcp.flush().await.unwrap();
+        tokio::time::sleep(Duration::from_millis(15)).await;
+        tcp.write_all(b"o:8|g\nt.eof:1|h").await.unwrap();
+        tcp.shutdown().await.unwrap();
+
+        udp.send_to(&v5, nf_udp_addr).await.unwrap();
+
+        tokio::time::sleep(Duration::from_millis(80)).await;
+        let _ = tx.send(true);
+        let _ = sd_udp_task.await;
+        let _ = sd_tcp_task.await;
+        let _ = nf_udp_task.await;
+
+        assert_eq!(metrics.statsd_metrics.load(Ordering::Relaxed), 7);
+        assert_eq!(metrics.netflow_records.load(Ordering::Relaxed), 2);
+        assert!(uring_metrics.udp_datagrams.load(Ordering::Relaxed) >= 3);
+        assert!(uring_metrics.tcp_connections.load(Ordering::Relaxed) >= 1);
     }
 }

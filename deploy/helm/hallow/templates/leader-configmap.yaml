@@ -1,4 +1,4 @@
-{{- if and .Values.leader.enabled .Values.leader.configToml }}
+{{- if and .Values.leader.enabled (or .Values.leader.configToml .Values.leader.ha.enabled) }}
 apiVersion: v1
 kind: ConfigMap
 metadata:
@@ -7,5 +7,21 @@ metadata:
     {{- include "hallow.leaderLabels" . | nindent 4 }}
 data:
   leader.toml: |
+{{- if .Values.leader.configToml }}
 {{ .Values.leader.configToml | trim | indent 4 }}
+{{- end }}
+{{- if .Values.leader.ha.enabled }}
+    [ha]
+    enabled = true
+    store_uri = {{ .Values.leader.ha.storeUri | quote }}
+{{- if .Values.leader.ha.region }}
+    region = {{ .Values.leader.ha.region | quote }}
+{{- end }}
+{{- if .Values.leader.ha.endpoint }}
+    endpoint = {{ .Values.leader.ha.endpoint | quote }}
+{{- end }}
+    allow_http = {{ .Values.leader.ha.allowHttp }}
+    lease_ttl_ms = {{ .Values.leader.ha.leaseTtlMs }}
+    renew_interval_ms = {{ .Values.leader.ha.renewIntervalMs }}
+{{- end }}
 {{- end }}

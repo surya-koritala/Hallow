@@ -5,6 +5,7 @@
 use crate::config::{ClientTlsConfig, HallowConfig, ServerTlsConfig};
 use crate::control::auth::{Action, AuditLog, AuthConfig, AuthManager, Principal};
 use crate::control::gitops::{GitOpsConfig, GitOpsManager};
+use crate::control::ha::{HaCoordinator, HaStatusSnapshot, LeaderHaConfig};
 use crate::control::preview::{
     CaptureFilter, LiveCaptureHub, PreviewEngine, parse_preview_request_json,
 };
@@ -101,6 +102,7 @@ pub struct LeaderConfig {
     pub auth: AuthConfig,
     pub alerts: AlertingConfig,
     pub gitops: GitOpsConfig,
+    pub ha: LeaderHaConfig,
     pub tls: ClientTlsConfig,
     pub server_tls: ServerTlsConfig,
 }
@@ -117,6 +119,7 @@ impl Default for LeaderConfig {
             auth: AuthConfig::default(),
             alerts: AlertingConfig::default(),
             gitops: GitOpsConfig::default(),
+            ha: LeaderHaConfig::default(),
             tls: ClientTlsConfig::default(),
             server_tls: ServerTlsConfig::default(),
         }
@@ -309,6 +312,45 @@ impl BundleVersion {
             push_json_str(out, &self.config_toml);
         }
         out.push('}');
+    }
+
+    fn to_storage_json(&self) -> String {
+        let mut out = String::with_capacity(self.config_toml.len() + 256);
+        let _ = write!(out, "{{\"version\":{},\"sha256\":", self.version);
+        push_json_str(&mut out, &self.sha256);
+        out.push_str(",\"signature_hmac\":");
+        push_json_str(&mut out, &self.signature_hmac);
+        out.push_str(",\"author\":");
+        push_json_str(&mut out, &self.author);
+        out.push_str(",\"description\":");
+        push_json_str(&mut out, &self.description);
+        let _ = write!(out, ",\"created_ns\":{},\"config_toml\":", self.created_ns);
+        push_json_str(&mut out, &self.config_toml);
+        out.push('}');
+        out
+    }
+
+    fn from_storage_json(raw: &[u8]) -> Option<Self> {
+        let mut b = Self {
+            version: 0,
+            sha256: String::new(),
+            signature_hmac: String::new(),
+            author: String::new(),
+            description: String::new(),
+            created_ns: 0,
+            config_toml: String::new(),
+        };
+        let ok = mini_json::for_each_object_field(raw, |k, v| match k {
+            "version" => b.version = parse_u64_slice(v),
+            "sha256" => b.sha256 = mini_json::value_as_string(v),
+            "signature_hmac" => b.signature_hmac = mini_json::value_as_string(v),
+            "author" => b.author = mini_json::value_as_string(v),
+            "description" => b.description = mini_json::value_as_string(v),
+            "created_ns" => b.created_ns = parse_u64_slice(v),
+            "config_toml" => b.config_toml = mini_json::value_as_string(v),
+            _ => {}
+        });
+        (ok && b.version > 0).then_some(b)
     }
 }
 
@@ -579,6 +621,8 @@ pub struct FleetManager {
     pub audit: Arc<AuditLog>,
     pub capture: Arc<LiveCaptureHub>,
     pub gitops: Arc<GitOpsManager>,
+    pub ha: Option<Arc<HaCoordinator>>,
+    ha_node_id: String,
     ui_enabled: bool,
 }
 
@@ -586,13 +630,19 @@ impl FleetManager {
     /// Initialize a [`FleetManager`], reloading any persisted worker groups & audit trail.
     ///
     /// # Errors
-    /// Returns a diagnostic string on invalid auth/TLS config or disk state error.
+    /// Returns a diagnostic string on invalid auth/TLS/HA config or disk state error.
     pub fn open(cfg: &LeaderConfig) -> Result<Self, String> {
         let auth = Arc::new(AuthManager::from_config(&cfg.auth)?);
         let audit_path = cfg.data_dir.as_ref().map(|d| d.join("audit.jsonl"));
         let audit = Arc::new(AuditLog::open(audit_path)?);
         let capture = Arc::new(LiveCaptureHub::new(cfg.capture_capacity));
         let gitops = Arc::new(GitOpsManager::new(cfg.gitops.clone())?);
+        let ha = if cfg.ha.enabled {
+            Some(Arc::new(HaCoordinator::new(&cfg.ha)?))
+        } else {
+            None
+        };
+        let ha_node_id = cfg.ha.resolve_node_id();
         let http_client = build_http_client(&cfg.tls, false)
             .map_err(|e| format!("failed creating leader HTTP client: {e}"))?;
 
@@ -623,8 +673,182 @@ impl FleetManager {
             audit,
             capture,
             gitops,
+            ha,
+            ha_node_id,
             ui_enabled: cfg.ui_enabled,
         })
+    }
+
+    /// Return HA status JSON for `GET /api/v1/ha/status`.
+    pub fn ha_status_json(&self) -> String {
+        self.ha.as_ref().map_or_else(
+            || HaStatusSnapshot::disabled(self.ha_node_id.clone()).to_json(),
+            |ha| ha.status_json(),
+        )
+    }
+
+    /// Render Leader operational & HA metrics in Prometheus text exposition format.
+    pub fn metrics_prometheus(&self) -> String {
+        let (workers, groups, alerts) = self.inner.read().map_or((0, 0, 0), |g| {
+            (g.workers.len(), g.groups.len(), g.active_alerts.len())
+        });
+        let (ha_enabled, ha_active, ha_epoch) = self.ha.as_ref().map_or((0u8, 1u8, 0u64), |ha| {
+            let snap = ha.snapshot();
+            (1, u8::from(ha.is_active()), snap.epoch)
+        });
+        format!(
+            "# HELP hallow_leader_ha_enabled Whether Active-Standby HA mode is enabled (1=yes, 0=no).\n\
+             # TYPE hallow_leader_ha_enabled gauge\n\
+             hallow_leader_ha_enabled {ha_enabled}\n\
+             # HELP hallow_leader_ha_active Whether this leader replica currently holds the Active lease.\n\
+             # TYPE hallow_leader_ha_active gauge\n\
+             hallow_leader_ha_active {ha_active}\n\
+             # HELP hallow_leader_ha_epoch Current monotonically increasing HA leader election epoch.\n\
+             # TYPE hallow_leader_ha_epoch gauge\n\
+             hallow_leader_ha_epoch {ha_epoch}\n\
+             # HELP hallow_leader_workers_total Total registered workers known to this leader.\n\
+             # TYPE hallow_leader_workers_total gauge\n\
+             hallow_leader_workers_total {workers}\n\
+             # HELP hallow_leader_groups_total Total worker groups managed by this leader.\n\
+             # TYPE hallow_leader_groups_total gauge\n\
+             hallow_leader_groups_total {groups}\n\
+             # HELP hallow_leader_active_alerts Active fleet alerts.\n\
+             # TYPE hallow_leader_active_alerts gauge\n\
+             hallow_leader_active_alerts {alerts}\n"
+        )
+    }
+
+    /// Replicate a group's metadata (and optionally one or all immutable bundles) to the shared HA object store.
+    ///
+    /// Pass `bundle_version = Some(v)` with `v > 0` to replicate bundle `v` before `meta.json`,
+    /// `Some(0)` to replicate all bundles in `group` before `meta.json`, or `None` for `meta.json` only.
+    ///
+    /// # Errors
+    /// Returns a diagnostic string if the HA store write fails.
+    pub async fn replicate_group_to_ha(
+        &self,
+        group: &str,
+        bundle_version: Option<u64>,
+    ) -> Result<(), String> {
+        let Some(ref ha) = self.ha else {
+            return Ok(());
+        };
+        let snapshot = {
+            let guard = self
+                .inner
+                .read()
+                .map_err(|_| "fleet lock poisoned".to_owned())?;
+            let Some(grp) = guard.groups.get(group) else {
+                return Ok(());
+            };
+            let meta_json = serialize_group_meta_json(grp);
+            let bundles: Vec<(u64, String)> = match bundle_version {
+                Some(0) => grp
+                    .bundles
+                    .iter()
+                    .map(|(&ver, b)| (ver, b.to_storage_json()))
+                    .collect(),
+                Some(ver) => grp
+                    .bundles
+                    .get(&ver)
+                    .map(|b| vec![(ver, b.to_storage_json())])
+                    .unwrap_or_default(),
+                None => Vec::new(),
+            };
+            (meta_json, bundles)
+        };
+        let (meta_json, bundles) = snapshot;
+        for (ver, bundle_json) in bundles {
+            ha.persist_bundle_remote(group, ver, &bundle_json).await?;
+        }
+        ha.persist_group_meta_remote(group, &meta_json).await?;
+        Ok(())
+    }
+
+    /// Reload all worker groups and immutable bundles from the shared HA object store into memory
+    /// (and warm local `data_dir` if configured). Called on startup and upon Standby -> Active promotion.
+    ///
+    /// # Errors
+    /// Returns a diagnostic string if listing or reading from the HA object store fails.
+    pub async fn reload_from_ha(&self) -> Result<usize, String> {
+        let Some(ref ha) = self.ha else {
+            return Ok(0);
+        };
+        let remote = ha.load_remote_groups().await?;
+        if remote.is_empty() {
+            return Ok(0);
+        }
+
+        let mut loaded: BTreeMap<String, WorkerGroupState> = BTreeMap::new();
+        for (group_name, meta_json, bundle_jsons) in remote {
+            let Some(mut state) = parse_group_meta_json(meta_json.as_bytes()) else {
+                continue;
+            };
+            if state.name.is_empty() {
+                state.name = group_name;
+            }
+            for bjson in bundle_jsons {
+                if let Some(bundle) = BundleVersion::from_storage_json(bjson.as_bytes()) {
+                    state.bundles.insert(bundle.version, bundle);
+                }
+            }
+            if let Some(ref dir) = self.data_dir {
+                for bundle in state.bundles.values() {
+                    let _ = persist_bundle_file(dir, &state.name, bundle);
+                }
+                let _ = persist_group_meta(dir, &state);
+            }
+            loaded.insert(state.name.clone(), state);
+        }
+
+        let count = loaded.len();
+        if count > 0 {
+            loaded
+                .entry("default".to_owned())
+                .or_insert_with(|| WorkerGroupState {
+                    name: "default".to_owned(),
+                    description: "Default Hallow worker group".to_owned(),
+                    active_version: 0,
+                    previous_version: 0,
+                    canary_version: 0,
+                    canary_pct: 0,
+                    bundles: BTreeMap::new(),
+                });
+            let mut guard = self
+                .inner
+                .write()
+                .map_err(|_| "fleet lock poisoned".to_owned())?;
+            guard.groups = loaded;
+        }
+        Ok(count)
+    }
+
+    fn spawn_ha_replication_if_enabled(&self, group: &str, bundle_version: Option<u64>) {
+        let Some(ref ha) = self.ha else {
+            return;
+        };
+        let Ok(handle) = tokio::runtime::Handle::try_current() else {
+            return;
+        };
+        let Ok(guard) = self.inner.read() else {
+            return;
+        };
+        let Some(grp) = guard.groups.get(group) else {
+            return;
+        };
+        let meta_json = serialize_group_meta_json(grp);
+        let bundle_payload =
+            bundle_version.and_then(|v| grp.bundles.get(&v).map(|b| (v, b.to_storage_json())));
+        drop(guard);
+
+        let ha = Arc::clone(ha);
+        let group_owned = group.to_owned();
+        handle.spawn(async move {
+            if let Some((ver, b_json)) = bundle_payload {
+                let _ = ha.persist_bundle_remote(&group_owned, ver, &b_json).await;
+            }
+            let _ = ha.persist_group_meta_remote(&group_owned, &meta_json).await;
+        });
     }
 
     /// Create a new named Worker Group.
@@ -637,6 +861,17 @@ impl FleetManager {
         name: &str,
         description: &str,
     ) -> Result<(), String> {
+        let clean = self.create_group_local(principal, name, description)?;
+        self.spawn_ha_replication_if_enabled(&clean, None);
+        Ok(())
+    }
+
+    fn create_group_local(
+        &self,
+        principal: &Principal,
+        name: &str,
+        description: &str,
+    ) -> Result<String, String> {
         let clean = name.trim();
         if !is_safe_group_name(clean) {
             return Err("group name must be 1..=64 ASCII [A-Za-z0-9._-] without '..'".to_owned());
@@ -664,7 +899,7 @@ impl FleetManager {
         drop(guard);
         self.audit
             .record(principal, "group.create", clean, "ok", description.trim());
-        Ok(())
+        Ok(clean.to_owned())
     }
 
     /// Strictly validate, sign (HMAC-SHA256), and persist a new immutable policy bundle version.
@@ -672,6 +907,18 @@ impl FleetManager {
     /// # Errors
     /// Returns a validation or persistence error string if TOML is invalid or group is missing.
     pub fn upload_bundle(
+        &self,
+        principal: &Principal,
+        group: &str,
+        config_toml: &str,
+        description: &str,
+    ) -> Result<BundleVersion, String> {
+        let bundle = self.upload_bundle_local(principal, group, config_toml, description)?;
+        self.spawn_ha_replication_if_enabled(group, Some(bundle.version));
+        Ok(bundle)
+    }
+
+    fn upload_bundle_local(
         &self,
         principal: &Principal,
         group: &str,
@@ -736,6 +983,18 @@ impl FleetManager {
         version: u64,
         canary_pct: u8,
     ) -> Result<(u64, u64, u8), String> {
+        let res = self.deploy_bundle_local(principal, group, version, canary_pct)?;
+        self.spawn_ha_replication_if_enabled(group, None);
+        Ok(res)
+    }
+
+    fn deploy_bundle_local(
+        &self,
+        principal: &Principal,
+        group: &str,
+        version: u64,
+        canary_pct: u8,
+    ) -> Result<(u64, u64, u8), String> {
         if !(1..=100).contains(&canary_pct) {
             return Err("canary_pct must be within 1..=100".to_owned());
         }
@@ -782,6 +1041,12 @@ impl FleetManager {
     /// # Errors
     /// Returns an error string if there is neither an active canary nor a previous active version.
     pub fn rollback(&self, principal: &Principal, group: &str) -> Result<(u64, String), String> {
+        let res = self.rollback_local(principal, group)?;
+        self.spawn_ha_replication_if_enabled(group, None);
+        Ok(res)
+    }
+
+    fn rollback_local(&self, principal: &Principal, group: &str) -> Result<(u64, String), String> {
         let mut guard = self
             .inner
             .write()
@@ -1365,9 +1630,7 @@ fn persist_bundle_file(dir: &Path, group: &str, bundle: &BundleVersion) -> Resul
     Ok(())
 }
 
-fn persist_group_meta(dir: &Path, grp: &WorkerGroupState) -> Result<(), String> {
-    let gdir = dir.join("groups").join(&grp.name);
-    fs::create_dir_all(&gdir).map_err(|e| format!("failed creating group dir: {e}"))?;
+fn serialize_group_meta_json(grp: &WorkerGroupState) -> String {
     let mut json = String::with_capacity(512);
     json.push_str("{\"name\":");
     push_json_str(&mut json, &grp.name);
@@ -1393,6 +1656,37 @@ fn persist_group_meta(dir: &Path, grp: &WorkerGroupState) -> Result<(), String> 
         let _ = write!(json, ",\"created_ns\":{}}}", b.created_ns);
     }
     json.push_str("]}");
+    json
+}
+
+fn parse_group_meta_json(raw: &[u8]) -> Option<WorkerGroupState> {
+    let mut state = WorkerGroupState {
+        name: String::new(),
+        description: String::new(),
+        active_version: 0,
+        previous_version: 0,
+        canary_version: 0,
+        canary_pct: 0,
+        bundles: BTreeMap::new(),
+    };
+    let ok = mini_json::for_each_object_field(raw, |k, v| match k {
+        "name" => state.name = mini_json::value_as_string(v),
+        "description" => state.description = mini_json::value_as_string(v),
+        "active_version" => state.active_version = parse_u64_slice(v),
+        "previous_version" => state.previous_version = parse_u64_slice(v),
+        "canary_version" => state.canary_version = parse_u64_slice(v),
+        "canary_pct" => {
+            state.canary_pct = u8::try_from(parse_u64_slice(v)).unwrap_or(0);
+        }
+        _ => {}
+    });
+    ok.then_some(state)
+}
+
+fn persist_group_meta(dir: &Path, grp: &WorkerGroupState) -> Result<(), String> {
+    let gdir = dir.join("groups").join(&grp.name);
+    fs::create_dir_all(&gdir).map_err(|e| format!("failed creating group dir: {e}"))?;
+    let json = serialize_group_meta_json(grp);
     let path = gdir.join("meta.json");
     let tmp = gdir.join("meta.json.tmp");
     fs::write(&tmp, json).map_err(|e| format!("failed writing group meta: {e}"))?;
@@ -1485,13 +1779,38 @@ pub struct RunningLeader {
     shutdown_tx: Option<watch::Sender<bool>>,
     server_task: Option<JoinHandle<()>>,
     alert_task: Option<JoinHandle<()>>,
+    ha_task: Option<JoinHandle<()>>,
 }
 
 impl RunningLeader {
-    /// Gracefully shut down the Leader HTTP server and alert loop.
+    /// Gracefully shut down the Leader HTTP server, release HA lease (if Active), and stop background tasks.
     pub async fn shutdown(mut self) {
         if let Some(tx) = self.shutdown_tx.take() {
             let _ = tx.send(true);
+        }
+        if let Some(t) = self.ha_task.take() {
+            let _ = t.await;
+        }
+        if let Some(ref ha) = self.fleet.ha {
+            ha.release_lease().await;
+        }
+        if let Some(t) = self.server_task.take() {
+            let _ = t.await;
+        }
+        if let Some(t) = self.alert_task.take() {
+            let _ = t.await;
+        }
+    }
+
+    /// Simulate an ungraceful leader process crash (stops server & renewal without releasing lease).
+    #[cfg(test)]
+    pub async fn crash_without_release(mut self) {
+        if let Some(tx) = self.shutdown_tx.take() {
+            let _ = tx.send(true);
+        }
+        if let Some(t) = self.ha_task.take() {
+            t.abort();
+            let _ = t.await;
         }
         if let Some(t) = self.server_task.take() {
             let _ = t.await;
@@ -1505,10 +1824,9 @@ impl RunningLeader {
 /// Bind and launch the Hallow Fleet Leader HTTP(S)/mTLS + SSE + `SolidJS` UI server.
 ///
 /// # Errors
-/// Returns an error string if the config, TLS/mTLS setup, disk state, or TCP bind fails.
+/// Returns an error string if the config, TLS/mTLS setup, HA object store, disk state, or TCP bind fails.
 #[allow(clippy::too_many_lines)]
-pub async fn start_leader(cfg: LeaderConfig) -> Result<RunningLeader, String> {
-    let fleet = Arc::new(FleetManager::open(&cfg)?);
+pub async fn start_leader(mut cfg: LeaderConfig) -> Result<RunningLeader, String> {
     let tls_acceptor = build_server_acceptor(&cfg.server_tls, &[b"h2", b"http/1.1"])
         .map_err(|e| format!("failed building leader server TLS: {e}"))?;
     let listener = TcpListener::bind(cfg.bind_addr)
@@ -1518,7 +1836,45 @@ pub async fn start_leader(cfg: LeaderConfig) -> Result<RunningLeader, String> {
         .local_addr()
         .map_err(|e| format!("failed reading leader local_addr: {e}"))?;
 
+    if cfg.ha.enabled && cfg.ha.resolve_advertise_url().is_empty() {
+        let scheme = if cfg.server_tls.enabled {
+            "https"
+        } else {
+            "http"
+        };
+        let host = if addr.ip().is_unspecified() {
+            "127.0.0.1".to_owned()
+        } else {
+            addr.ip().to_string()
+        };
+        cfg.ha.advertise_url = format!("{scheme}://{host}:{}", addr.port());
+    }
+
+    let fleet = Arc::new(FleetManager::open(&cfg)?);
+
     let (shutdown_tx, mut shutdown_rx) = watch::channel(false);
+
+    let ha_task = if let Some(ref ha) = fleet.ha {
+        let _ = tokio::time::timeout(Duration::from_secs(3), fleet.reload_from_ha()).await;
+        let init_fleet = Arc::clone(&fleet);
+        let _ = tokio::time::timeout(
+            Duration::from_secs(3),
+            ha.step_election_with_hook(move || async move {
+                let _ = init_fleet.reload_from_ha().await;
+            }),
+        )
+        .await;
+        let promote_fleet = Arc::clone(&fleet);
+        Some(Arc::clone(ha).spawn_loop(shutdown_rx.clone(), move || {
+            let f = Arc::clone(&promote_fleet);
+            async move {
+                let _ = f.reload_from_ha().await;
+            }
+        }))
+    } else {
+        None
+    };
+
     let alert_fleet = Arc::clone(&fleet);
     let mut alert_shutdown = shutdown_rx.clone();
     let alert_task = tokio::spawn(async move {
@@ -1618,6 +1974,7 @@ pub async fn start_leader(cfg: LeaderConfig) -> Result<RunningLeader, String> {
         shutdown_tx: Some(shutdown_tx),
         server_task: Some(server_task),
         alert_task: Some(alert_task),
+        ha_task,
     })
 }
 
@@ -1668,6 +2025,33 @@ async fn handle_leader_req(
     let method = req.method().clone();
     let path = req.uri().path().to_owned();
     let query_str = req.uri().query().map(str::to_owned);
+
+    // Local-only probes, metrics, and HA status are always served by both Active and Standby leaders.
+    match (method.clone(), path.as_str()) {
+        (Method::GET, "/healthz") => return text_resp(StatusCode::OK, "ok\n"),
+        (Method::HEAD, "/healthz" | "/readyz") => return text_resp(StatusCode::OK, ""),
+        (Method::GET, "/readyz") => return text_resp(StatusCode::OK, "ready\n"),
+        (Method::GET, "/api/v1/ha/status") => {
+            return json_resp(StatusCode::OK, fleet.ha_status_json());
+        }
+        (Method::GET, "/metrics") => {
+            return text_resp_owned(StatusCode::OK, fleet.metrics_prometheus());
+        }
+        _ => {}
+    }
+
+    // Active-Standby HA write-fencing: redirect mutating requests to the Active leader (307)
+    // or return 503 if no active leader is currently elected.
+    if let Some(ref ha) = fleet.ha
+        && !ha.is_active()
+        && matches!(
+            method,
+            Method::POST | Method::PUT | Method::DELETE | Method::PATCH
+        )
+    {
+        return standby_redirect_or_unavailable(ha, req.uri());
+    }
+
     let authz = |headers: &http::HeaderMap, action: Action, group: Option<&str>| {
         fleet
             .auth
@@ -1675,9 +2059,6 @@ async fn handle_leader_req(
     };
 
     match (method.clone(), path.as_str()) {
-        (Method::GET, "/healthz") => text_resp(StatusCode::OK, "ok\n"),
-        (Method::HEAD, "/healthz" | "/readyz") => text_resp(StatusCode::OK, ""),
-        (Method::GET, "/readyz") => text_resp(StatusCode::OK, "ready\n"),
         (Method::GET, "/api/v1/auth/saml/metadata") => {
             let xml = render_sp_metadata(fleet.auth.saml_config());
             let mut resp = Response::new(ControlBody::full(Bytes::from(xml)));
@@ -1805,7 +2186,12 @@ async fn handle_leader_req(
                 .pull_sync(&fleet, &p, group.as_deref(), force_deploy)
                 .await
             {
-                Ok(st) => json_resp(StatusCode::OK, st.to_json()),
+                Ok(st) => {
+                    if let Err(msg) = fleet.replicate_group_to_ha(&st.group, Some(0)).await {
+                        return json_resp(StatusCode::SERVICE_UNAVAILABLE, json_error(&msg));
+                    }
+                    json_resp(StatusCode::OK, st.to_json())
+                }
                 Err(msg) => json_resp(StatusCode::BAD_REQUEST, json_error(&msg)),
             }
         }
@@ -1895,12 +2281,18 @@ async fn handle_leader_req(
                 );
             };
             let desc = format!("Install Pack: {}", pack.name);
-            let bundle = match fleet.upload_bundle(&p, &group, pack.config_toml, &desc) {
+            let bundle = match fleet.upload_bundle_local(&p, &group, pack.config_toml, &desc) {
                 Ok(b) => b,
                 Err(msg) => return json_resp(StatusCode::BAD_REQUEST, json_error(&msg)),
             };
-            match fleet.deploy_bundle(&p, &group, bundle.version, canary_pct) {
+            match fleet.deploy_bundle_local(&p, &group, bundle.version, canary_pct) {
                 Ok((active, canary, pct)) => {
+                    if let Err(msg) = fleet
+                        .replicate_group_to_ha(&group, Some(bundle.version))
+                        .await
+                    {
+                        return json_resp(StatusCode::SERVICE_UNAVAILABLE, json_error(&msg));
+                    }
                     let mut out =
                         String::from("{\"installed\":true,\"mode\":\"leader\",\"pack_id\":");
                     push_json_str(&mut out, pack.id);
@@ -1958,12 +2350,18 @@ async fn handle_leader_req(
                 Ok(p) => p,
                 Err(e) => return auth_err_resp(&e),
             };
-            let bundle = match fleet.upload_bundle(&p, &group, &config_toml, &desc) {
+            let bundle = match fleet.upload_bundle_local(&p, &group, &config_toml, &desc) {
                 Ok(b) => b,
                 Err(msg) => return json_resp(StatusCode::BAD_REQUEST, json_error(&msg)),
             };
-            match fleet.deploy_bundle(&p, &group, bundle.version, canary_pct) {
+            match fleet.deploy_bundle_local(&p, &group, bundle.version, canary_pct) {
                 Ok((active, canary, pct)) => {
+                    if let Err(msg) = fleet
+                        .replicate_group_to_ha(&group, Some(bundle.version))
+                        .await
+                    {
+                        return json_resp(StatusCode::SERVICE_UNAVAILABLE, json_error(&msg));
+                    }
                     let mut out = String::from("{\"applied\":true,\"mode\":\"leader\",\"group\":");
                     push_json_str(&mut out, &group);
                     let _ = write!(out, ",\"version\":{},\"sha256\":", bundle.version);
@@ -2078,8 +2476,13 @@ async fn handle_leader_req(
                 "description" => desc = mini_json::value_as_string(v),
                 _ => {}
             });
-            match fleet.create_group(&p, &name, &desc) {
-                Ok(()) => json_resp(StatusCode::CREATED, fleet.groups_json()),
+            match fleet.create_group_local(&p, &name, &desc) {
+                Ok(clean) => {
+                    if let Err(msg) = fleet.replicate_group_to_ha(&clean, None).await {
+                        return json_resp(StatusCode::SERVICE_UNAVAILABLE, json_error(&msg));
+                    }
+                    json_resp(StatusCode::CREATED, fleet.groups_json())
+                }
                 Err(msg) => json_resp(StatusCode::BAD_REQUEST, json_error(&msg)),
             }
         }
@@ -2315,8 +2718,16 @@ async fn handle_dynamic_leader_routes(
                     } else if let Ok(raw) = std::str::from_utf8(&body) {
                         raw.clone_into(&mut config_toml);
                     }
-                    return match fleet.upload_bundle(&p, group, &config_toml, &desc) {
+                    return match fleet.upload_bundle_local(&p, group, &config_toml, &desc) {
                         Ok(b) => {
+                            if let Err(msg) =
+                                fleet.replicate_group_to_ha(group, Some(b.version)).await
+                            {
+                                return json_resp(
+                                    StatusCode::SERVICE_UNAVAILABLE,
+                                    json_error(&msg),
+                                );
+                            }
                             let mut out = String::new();
                             b.write_json(&mut out, false);
                             json_resp(StatusCode::CREATED, out)
@@ -2362,13 +2773,21 @@ async fn handle_dynamic_leader_routes(
                         }
                         _ => {}
                     });
-                    return match fleet.deploy_bundle(&p, group, version, canary_pct) {
-                        Ok((active, canary, pct)) => json_resp(
-                            StatusCode::OK,
-                            format!(
-                                "{{\"group\":\"{group}\",\"active_version\":{active},\"canary_version\":{canary},\"canary_pct\":{pct}}}"
-                            ),
-                        ),
+                    return match fleet.deploy_bundle_local(&p, group, version, canary_pct) {
+                        Ok((active, canary, pct)) => {
+                            if let Err(msg) = fleet.replicate_group_to_ha(group, None).await {
+                                return json_resp(
+                                    StatusCode::SERVICE_UNAVAILABLE,
+                                    json_error(&msg),
+                                );
+                            }
+                            json_resp(
+                                StatusCode::OK,
+                                format!(
+                                    "{{\"group\":\"{group}\",\"active_version\":{active},\"canary_version\":{canary},\"canary_pct\":{pct}}}"
+                                ),
+                            )
+                        }
                         Err(m) => json_resp(StatusCode::BAD_REQUEST, json_error(&m)),
                     };
                 }
@@ -2377,8 +2796,14 @@ async fn handle_dynamic_leader_routes(
                         Ok(p) => p,
                         Err(e) => return auth_err_resp(&e),
                     };
-                    return match fleet.rollback(&p, group) {
+                    return match fleet.rollback_local(&p, group) {
                         Ok((active, detail)) => {
+                            if let Err(msg) = fleet.replicate_group_to_ha(group, None).await {
+                                return json_resp(
+                                    StatusCode::SERVICE_UNAVAILABLE,
+                                    json_error(&msg),
+                                );
+                            }
                             let mut out = format!(
                                 "{{\"group\":\"{group}\",\"active_version\":{active},\"detail\":"
                             );
@@ -2425,6 +2850,11 @@ async fn handle_dynamic_leader_routes(
                     resp.headers_mut().insert("x-hallow-version", v);
                 }
                 return resp;
+            }
+            if let Some(ref ha) = fleet.ha
+                && !ha.is_active()
+            {
+                return standby_redirect_or_unavailable(ha, req.uri());
             }
             return json_resp(StatusCode::NOT_FOUND, json_error("bundle not found"));
         }
@@ -2936,6 +3366,9 @@ pub trait WorkerTelemetrySource: Send + Sync + 'static {
     fn apply_policy_bundle(&self, raw_toml: &str) -> Result<(), String>;
 }
 
+/// Type alias for Worker Agent configuration (`[control_plane]` with multi-leader HA failover).
+pub type WorkerAgentConfig = ControlPlaneConfig;
+
 /// Shared observable state of a running Worker Agent (useful for telemetry & testing).
 #[derive(Debug, Default)]
 pub struct WorkerAgentState {
@@ -2945,9 +3378,13 @@ pub struct WorkerAgentState {
     pub reloads_failed: AtomicU64,
     pub last_sha256: Mutex<String>,
     pub last_error: Mutex<String>,
+    pub active_leader_url: Mutex<String>,
 }
 
 /// Spawn the background Worker Agent inside a Hallow data-plane node.
+///
+/// Supports multi-leader HA failover (`leader_urls`) and automatic HTTP `307 Temporary Redirect`
+/// following (up to 2 hops) when a heartbeat hits a Standby leader.
 ///
 /// # Errors
 /// Returns a diagnostic error string if the outbound HTTP/TLS client cannot be built.
@@ -2963,7 +3400,7 @@ pub fn spawn_worker_agent(
     let auth_token = cfg.resolve_auth_token();
     let signing_secret = cfg.resolve_signing_secret().map(String::into_bytes);
     let interval_ms = cfg.heartbeat_interval_ms.clamp(100, 300_000);
-    let leader_base = cfg.leader_url.trim().trim_end_matches('/').to_owned();
+    let leader_candidates = cfg.candidate_leader_urls();
     let group = cfg.worker_group.clone();
 
     let task = tokio::spawn(async move {
@@ -2973,9 +3410,9 @@ pub fn spawn_worker_agent(
             tokio::select! {
                 _ = shutdown_rx.changed() => break,
                 _ = tick.tick() => {
-                    run_worker_sync_cycle(
+                    run_worker_sync_cycle_candidates(
                         &client,
-                        &leader_base,
+                        &leader_candidates,
                         &group,
                         auth_token.as_deref(),
                         signing_secret.as_deref(),
@@ -2991,7 +3428,7 @@ pub fn spawn_worker_agent(
     Ok((state, task))
 }
 
-#[allow(clippy::too_many_lines)]
+#[cfg(test)]
 async fn run_worker_sync_cycle(
     client: &HallowHttpClient,
     leader_base: &str,
@@ -3001,6 +3438,174 @@ async fn run_worker_sync_cycle(
     source: &Arc<dyn WorkerTelemetrySource>,
     state: &Arc<WorkerAgentState>,
 ) {
+    let candidates = vec![leader_base.trim().trim_end_matches('/').to_owned()];
+    run_worker_sync_cycle_candidates(
+        client,
+        &candidates,
+        group,
+        auth_token,
+        signing_secret,
+        source,
+        state,
+    )
+    .await;
+}
+
+const MAX_WORKER_REDIRECT_HOPS: usize = 2;
+
+fn extract_url_origin(url: &str) -> Option<String> {
+    let scheme_end = url.find("://")?;
+    let rest = &url[scheme_end + 3..];
+    let authority_end = rest.find('/').unwrap_or(rest.len());
+    let authority = &rest[..authority_end];
+    if authority.is_empty() {
+        return None;
+    }
+    Some(format!("{}://{authority}", &url[..scheme_end]))
+}
+
+struct WorkerHttpReq<'a> {
+    method: Method,
+    candidates: &'a [String],
+    preferred_base: Option<&'a str>,
+    path: &'a str,
+    body: Bytes,
+    auth_token: Option<&'a str>,
+    timeout: Duration,
+}
+
+async fn worker_request_with_failover(
+    client: &HallowHttpClient,
+    spec: &WorkerHttpReq<'_>,
+) -> Option<(Response<Incoming>, String)> {
+    let mut bases: Vec<&str> = Vec::with_capacity(spec.candidates.len() + 1);
+    if let Some(pref) = spec.preferred_base {
+        let p = pref.trim().trim_end_matches('/');
+        if !p.is_empty() {
+            bases.push(p);
+        }
+    }
+    for cand in spec.candidates {
+        let c = cand.trim().trim_end_matches('/');
+        if !c.is_empty() && !bases.contains(&c) {
+            bases.push(c);
+        }
+    }
+
+    for base in bases {
+        let mut current_base = base.to_owned();
+        let mut current_url = format!("{current_base}{}", spec.path);
+        for hop in 0..=MAX_WORKER_REDIRECT_HOPS {
+            let mut req_b = Request::builder()
+                .method(spec.method.clone())
+                .uri(&current_url);
+            if spec.method == Method::POST {
+                req_b = req_b.header(CONTENT_TYPE, "application/json");
+            }
+            if let Some(tok) = spec.auth_token {
+                req_b = req_b.header(AUTHORIZATION, format!("Bearer {tok}"));
+            }
+            let Ok(req) = req_b.body(Full::new(spec.body.clone())) else {
+                break;
+            };
+            match tokio::time::timeout(spec.timeout, client.request(req)).await {
+                Ok(Ok(resp)) => {
+                    let status = resp.status();
+                    if status == StatusCode::TEMPORARY_REDIRECT {
+                        if hop >= MAX_WORKER_REDIRECT_HOPS {
+                            break;
+                        }
+                        let Some(loc) = resp
+                            .headers()
+                            .get(LOCATION)
+                            .and_then(|v| v.to_str().ok())
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty())
+                        else {
+                            break;
+                        };
+                        if let Some(origin) = extract_url_origin(loc) {
+                            current_base = origin;
+                            loc.clone_into(&mut current_url);
+                        } else if loc.starts_with('/') {
+                            current_url = format!("{current_base}{loc}");
+                        } else {
+                            break;
+                        }
+                        continue;
+                    }
+                    if status == StatusCode::SERVICE_UNAVAILABLE
+                        || status == StatusCode::BAD_GATEWAY
+                    {
+                        break;
+                    }
+                    return Some((resp, current_base));
+                }
+                Ok(Err(_)) | Err(_) => break,
+            }
+        }
+    }
+    None
+}
+
+async fn worker_post_json(
+    client: &HallowHttpClient,
+    candidates: &[String],
+    preferred_base: Option<&str>,
+    path: &str,
+    json_body: String,
+    auth_token: Option<&str>,
+) -> Option<(Response<Incoming>, String)> {
+    worker_request_with_failover(
+        client,
+        &WorkerHttpReq {
+            method: Method::POST,
+            candidates,
+            preferred_base,
+            path,
+            body: Bytes::from(json_body),
+            auth_token,
+            timeout: Duration::from_secs(5),
+        },
+    )
+    .await
+}
+
+async fn worker_get(
+    client: &HallowHttpClient,
+    candidates: &[String],
+    preferred_base: Option<&str>,
+    path: &str,
+    auth_token: Option<&str>,
+) -> Option<(Response<Incoming>, String)> {
+    worker_request_with_failover(
+        client,
+        &WorkerHttpReq {
+            method: Method::GET,
+            candidates,
+            preferred_base,
+            path,
+            body: Bytes::new(),
+            auth_token,
+            timeout: Duration::from_secs(10),
+        },
+    )
+    .await
+}
+
+#[allow(clippy::too_many_lines)]
+async fn run_worker_sync_cycle_candidates(
+    client: &HallowHttpClient,
+    leader_candidates: &[String],
+    group: &str,
+    auth_token: Option<&str>,
+    signing_secret: Option<&[u8]>,
+    source: &Arc<dyn WorkerTelemetrySource>,
+    state: &Arc<WorkerAgentState>,
+) {
+    if leader_candidates.is_empty() {
+        return;
+    }
     let cur_ver = state.applied_version.load(Ordering::Acquire);
     let cur_sha = state
         .last_sha256
@@ -3012,25 +3617,30 @@ async fn run_worker_sync_cycle(
         .lock()
         .map(|g| g.clone())
         .unwrap_or_default();
+    let preferred = state
+        .active_leader_url
+        .lock()
+        .map(|g| g.clone())
+        .unwrap_or_default();
     let hb = source.snapshot(cur_ver, &cur_sha, &cur_err);
 
-    let hb_url = format!("{leader_base}/api/v1/workers/heartbeat");
-    let mut req_b = Request::builder()
-        .method(Method::POST)
-        .uri(&hb_url)
-        .header(CONTENT_TYPE, "application/json");
-    if let Some(tok) = auth_token {
-        req_b = req_b.header(AUTHORIZATION, format!("Bearer {tok}"));
-    }
-    let Ok(req) = req_b.body(Full::new(Bytes::from(hb.to_json()))) else {
-        return;
-    };
-    let Ok(Ok(resp)) = tokio::time::timeout(Duration::from_secs(5), client.request(req)).await
+    let Some((resp, resolved_base)) = worker_post_json(
+        client,
+        leader_candidates,
+        (!preferred.is_empty()).then_some(preferred.as_str()),
+        "/api/v1/workers/heartbeat",
+        hb.to_json(),
+        auth_token,
+    )
+    .await
     else {
         return;
     };
     if !resp.status().is_success() {
         return;
+    }
+    if let Ok(mut g) = state.active_leader_url.lock() {
+        g.clone_from(&resolved_base);
     }
     let Ok(body) = resp.into_body().collect().await else {
         return;
@@ -3047,18 +3657,15 @@ async fn run_worker_sync_cycle(
     }
 
     // Fetch, verify SHA-256 + HMAC-SHA256, and live-reload target bundle!
-    let bundle_url = format!(
-        "{leader_base}/api/v1/bundles/{group}/{}",
-        reply.target_version
-    );
-    let mut b_req = Request::builder().method(Method::GET).uri(&bundle_url);
-    if let Some(tok) = auth_token {
-        b_req = b_req.header(AUTHORIZATION, format!("Bearer {tok}"));
-    }
-    let Ok(req) = b_req.body(Full::new(Bytes::new())) else {
-        return;
-    };
-    let Ok(Ok(resp)) = tokio::time::timeout(Duration::from_secs(10), client.request(req)).await
+    let bundle_path = format!("/api/v1/bundles/{group}/{}", reply.target_version);
+    let Some((resp, _)) = worker_get(
+        client,
+        leader_candidates,
+        Some(resolved_base.as_str()),
+        &bundle_path,
+        auth_token,
+    )
+    .await
     else {
         return;
     };
@@ -3156,6 +3763,40 @@ fn text_resp(status: StatusCode, body: &'static str) -> Response<ControlBody> {
         HeaderValue::from_static("text/plain; charset=utf-8"),
     );
     resp
+}
+
+fn text_resp_owned(status: StatusCode, body: String) -> Response<ControlBody> {
+    let mut resp = Response::new(ControlBody::full(Bytes::from(body)));
+    *resp.status_mut() = status;
+    resp.headers_mut().insert(
+        CONTENT_TYPE,
+        HeaderValue::from_static("text/plain; version=0.0.4; charset=utf-8"),
+    );
+    resp
+}
+
+fn standby_redirect_or_unavailable(ha: &HaCoordinator, uri: &http::Uri) -> Response<ControlBody> {
+    if let Some(leader_url) = ha.active_leader_url()
+        && leader_url != ha.advertise_url()
+    {
+        let pq = uri
+            .path_and_query()
+            .map_or("/", http::uri::PathAndQuery::as_str);
+        let location = format!("{leader_url}{pq}");
+        let mut body = String::with_capacity(leader_url.len() + 48);
+        body.push_str("{\"error\":\"standby_leader\",\"leader_url\":");
+        push_json_str(&mut body, &leader_url);
+        body.push('}');
+        let mut resp = json_resp(StatusCode::TEMPORARY_REDIRECT, body);
+        if let Ok(hdr) = HeaderValue::from_str(&location) {
+            resp.headers_mut().insert(LOCATION, hdr);
+        }
+        return resp;
+    }
+    json_resp(
+        StatusCode::SERVICE_UNAVAILABLE,
+        "{\"error\":\"no_active_leader\"}".to_owned(),
+    )
 }
 
 /// Build a JSON `Response<ControlBody>`.
@@ -4343,5 +4984,529 @@ mod tests {
         authed_leader.shutdown().await;
         leader.shutdown().await;
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    struct RecordingWorkerSource {
+        worker_id: String,
+        group: String,
+        applied_tomls: Mutex<Vec<String>>,
+    }
+
+    impl WorkerTelemetrySource for RecordingWorkerSource {
+        fn snapshot(&self, v: u64, sha: &str, err: &str) -> WorkerHeartbeat {
+            WorkerHeartbeat {
+                worker_id: self.worker_id.clone(),
+                group: self.group.clone(),
+                hallow_version: crate::VERSION.to_owned(),
+                applied_version: v,
+                applied_sha256: sha.to_owned(),
+                last_reload_error: err.to_owned(),
+                ..Default::default()
+            }
+        }
+
+        fn apply_policy_bundle(&self, raw_toml: &str) -> Result<(), String> {
+            HallowConfig::from_toml_str(raw_toml).map_err(|e| e.to_string())?;
+            self.applied_tomls.lock().unwrap().push(raw_toml.to_owned());
+            Ok(())
+        }
+    }
+
+    #[tokio::test]
+    #[allow(clippy::too_many_lines)]
+    async fn ha_two_leaders_redirect_307_failover_and_worker_agent_end_to_end() {
+        let dir =
+            std::env::temp_dir().join(format!("hallow-ha-e2e-{}-graceful", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let store_uri = format!("file://{}", dir.join("shared-ha").display());
+
+        let base_ha = LeaderHaConfig {
+            enabled: true,
+            store_uri: store_uri.clone(),
+            lease_ttl_ms: 1_000,
+            renew_interval_ms: 250,
+            ..Default::default()
+        };
+
+        let cfg1 = LeaderConfig {
+            bind_addr: SocketAddr::from(([127, 0, 0, 1], 0)),
+            data_dir: Some(dir.join("leader-1")),
+            signing_secret: "ha-shared-hmac".to_owned(),
+            ha: LeaderHaConfig {
+                node_id: "leader-1".to_owned(),
+                ..base_ha.clone()
+            },
+            ..Default::default()
+        };
+        let cfg2 = LeaderConfig {
+            bind_addr: SocketAddr::from(([127, 0, 0, 1], 0)),
+            data_dir: Some(dir.join("leader-2")),
+            signing_secret: "ha-shared-hmac".to_owned(),
+            ha: LeaderHaConfig {
+                node_id: "leader-2".to_owned(),
+                ..base_ha.clone()
+            },
+            ..Default::default()
+        };
+
+        let l1 = start_leader(cfg1).await.unwrap();
+        let l2 = start_leader(cfg2).await.unwrap();
+
+        let (active, standby) = if l1.fleet.ha.as_ref().unwrap().is_active() {
+            (l1, l2)
+        } else {
+            (l2, l1)
+        };
+        assert!(active.fleet.ha.as_ref().unwrap().is_active());
+        assert!(!standby.fleet.ha.as_ref().unwrap().is_active());
+        assert_eq!(active.fleet.ha.as_ref().unwrap().snapshot().epoch, 1);
+
+        let active_url = format!("http://{}", active.addr);
+        let standby_url = format!("http://{}", standby.addr);
+        let client = build_http_client(&ClientTlsConfig::default(), false).unwrap();
+
+        // Healthz, HA status, and /metrics all served locally on both Active and Standby
+        for (url, expected_role) in [(&active_url, "active"), (&standby_url, "standby")] {
+            let hz = client
+                .request(
+                    Request::builder()
+                        .uri(format!("{url}/healthz"))
+                        .body(Full::new(Bytes::new()))
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(hz.status(), StatusCode::OK);
+
+            let ha_resp = client
+                .request(
+                    Request::builder()
+                        .uri(format!("{url}/api/v1/ha/status"))
+                        .body(Full::new(Bytes::new()))
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(ha_resp.status(), StatusCode::OK);
+            let ha_body =
+                String::from_utf8_lossy(&ha_resp.into_body().collect().await.unwrap().to_bytes())
+                    .into_owned();
+            assert!(ha_body.contains("\"enabled\":true"), "{ha_body}");
+            assert!(
+                ha_body.contains(&format!("\"role\":\"{expected_role}\"")),
+                "{ha_body}"
+            );
+            assert!(ha_body.contains("\"epoch\":1"), "{ha_body}");
+
+            let metrics_resp = client
+                .request(
+                    Request::builder()
+                        .uri(format!("{url}/metrics"))
+                        .body(Full::new(Bytes::new()))
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(metrics_resp.status(), StatusCode::OK);
+            let mbody = String::from_utf8_lossy(
+                &metrics_resp.into_body().collect().await.unwrap().to_bytes(),
+            )
+            .into_owned();
+            assert!(mbody.contains("hallow_leader_ha_enabled 1"));
+        }
+
+        // Mutating request hitting Standby returns 307 with exact Location header to Active!
+        let standby_post = client
+            .request(
+                Request::builder()
+                    .method(Method::POST)
+                    .uri(format!(
+                        "{standby_url}/api/v1/groups/default/bundles?src=test"
+                    ))
+                    .body(Full::new(Bytes::from_static(b"[pii]\nenabled = true\n")))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(standby_post.status(), StatusCode::TEMPORARY_REDIRECT);
+        assert_eq!(
+            standby_post
+                .headers()
+                .get(LOCATION)
+                .and_then(|v| v.to_str().ok()),
+            Some(format!("{active_url}/api/v1/groups/default/bundles?src=test").as_str())
+        );
+        let redir_body =
+            String::from_utf8_lossy(&standby_post.into_body().collect().await.unwrap().to_bytes())
+                .into_owned();
+        assert!(
+            redir_body.contains("\"error\":\"standby_leader\""),
+            "{redir_body}"
+        );
+        assert!(redir_body.contains(&active_url), "{redir_body}");
+
+        // Upload & deploy bundle v1 on Active leader
+        let v1_toml = "[pii]\nenabled = true\ndetect_email = true\n";
+        let up_v1 = client
+            .request(
+                Request::builder()
+                    .method(Method::POST)
+                    .uri(format!("{active_url}/api/v1/groups/default/bundles"))
+                    .body(Full::new(Bytes::from(v1_toml)))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(up_v1.status(), StatusCode::CREATED);
+
+        let dep_v1 = client
+            .request(
+                Request::builder()
+                    .method(Method::POST)
+                    .uri(format!("{active_url}/api/v1/groups/default/deploy"))
+                    .body(Full::new(Bytes::from_static(
+                        br#"{"version":1,"canary_pct":100}"#,
+                    )))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(dep_v1.status(), StatusCode::OK);
+
+        // Start WorkerAgent configured with [standby_url, active_url]:
+        // first heartbeat hits Standby -> follows 307 to Active -> pulls & applies v1!
+        let worker_src = Arc::new(RecordingWorkerSource {
+            worker_id: "ha-worker-1".to_owned(),
+            group: "default".to_owned(),
+            applied_tomls: Mutex::new(Vec::new()),
+        });
+        let worker_cfg = WorkerAgentConfig {
+            enabled: true,
+            leader_url: standby_url.clone(),
+            leader_urls: vec![standby_url.clone(), active_url.clone()],
+            worker_group: "default".to_owned(),
+            worker_id: "ha-worker-1".to_owned(),
+            signing_secret: "ha-shared-hmac".to_owned(),
+            heartbeat_interval_ms: 150,
+            ..Default::default()
+        };
+        let (worker_shut_tx, worker_shut_rx) = watch::channel(false);
+        let (worker_state, worker_task) = spawn_worker_agent(
+            &worker_cfg,
+            Arc::clone(&worker_src) as Arc<dyn WorkerTelemetrySource>,
+            worker_shut_rx,
+        )
+        .unwrap();
+
+        // Wait for worker to converge onto v1 via 307 redirect
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(3);
+        while worker_state.applied_version.load(Ordering::Acquire) != 1 {
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "worker failed to receive v1 via 307 redirect"
+            );
+            tokio::time::sleep(Duration::from_millis(40)).await;
+        }
+        assert_eq!(worker_state.reloads_succeeded.load(Ordering::Relaxed), 1);
+        assert_eq!(
+            worker_state.active_leader_url.lock().unwrap().as_str(),
+            active_url.as_str()
+        );
+
+        // Stop Active -> measure Standby promotion latency (< 3s) to epoch=2!
+        let failover_started = std::time::Instant::now();
+        active.shutdown().await;
+
+        let promo_deadline = tokio::time::Instant::now() + Duration::from_secs(3);
+        while !standby.fleet.ha.as_ref().unwrap().is_active() {
+            assert!(
+                tokio::time::Instant::now() < promo_deadline,
+                "standby failed to promote within 3s"
+            );
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+        let failover_ms = failover_started.elapsed().as_millis();
+        println!("measured graceful failover latency: {failover_ms}ms");
+        assert!(
+            failover_ms < 3_000,
+            "failover took {failover_ms}ms (expected < 3000ms)"
+        );
+        assert_eq!(standby.fleet.ha.as_ref().unwrap().snapshot().epoch, 2);
+
+        // Promoted leader immediately serves v1 bundle reloaded from shared object store!
+        let fetched_v1 = client
+            .request(
+                Request::builder()
+                    .uri(format!("{standby_url}/api/v1/bundles/default/1"))
+                    .body(Full::new(Bytes::new()))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(fetched_v1.status(), StatusCode::OK);
+        let v1_body =
+            String::from_utf8_lossy(&fetched_v1.into_body().collect().await.unwrap().to_bytes())
+                .into_owned();
+        assert_eq!(v1_body, v1_toml);
+
+        // Promoted leader accepts new mutations (upload + deploy v2)
+        let v2_toml = "[pii]\nenabled = true\ndetect_email = true\ndetect_ssn = true\n";
+        let up_v2 = client
+            .request(
+                Request::builder()
+                    .method(Method::POST)
+                    .uri(format!("{standby_url}/api/v1/groups/default/bundles"))
+                    .body(Full::new(Bytes::from(v2_toml)))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(up_v2.status(), StatusCode::CREATED);
+
+        let dep_v2 = client
+            .request(
+                Request::builder()
+                    .method(Method::POST)
+                    .uri(format!("{standby_url}/api/v1/groups/default/deploy"))
+                    .body(Full::new(Bytes::from_static(
+                        br#"{"version":2,"canary_pct":100}"#,
+                    )))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(dep_v2.status(), StatusCode::OK);
+
+        // WorkerAgent seamlessly fails over from dead Active -> promoted Standby and applies v2!
+        let v2_deadline = tokio::time::Instant::now() + Duration::from_secs(3);
+        while worker_state.applied_version.load(Ordering::Acquire) != 2 {
+            assert!(
+                tokio::time::Instant::now() < v2_deadline,
+                "worker failed to failover and apply v2 from promoted leader"
+            );
+            tokio::time::sleep(Duration::from_millis(40)).await;
+        }
+        assert_eq!(worker_state.reloads_succeeded.load(Ordering::Relaxed), 2);
+        assert_eq!(
+            worker_state.active_leader_url.lock().unwrap().as_str(),
+            standby_url.as_str()
+        );
+
+        let _ = worker_shut_tx.send(true);
+        let _ = worker_task.await;
+        standby.shutdown().await;
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    #[allow(clippy::too_many_lines)]
+    async fn ha_ungraceful_crash_ttl_expiry_failover_under_3s_and_503_when_no_leader() {
+        let dir = std::env::temp_dir().join(format!("hallow-ha-e2e-{}-crash", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let store_uri = format!("file://{}", dir.join("shared-ha").display());
+
+        let base_ha = LeaderHaConfig {
+            enabled: true,
+            store_uri,
+            lease_ttl_ms: 1_000,
+            renew_interval_ms: 250,
+            ..Default::default()
+        };
+
+        let l1 = start_leader(LeaderConfig {
+            bind_addr: SocketAddr::from(([127, 0, 0, 1], 0)),
+            ha: LeaderHaConfig {
+                node_id: "crash-leader-1".to_owned(),
+                ..base_ha.clone()
+            },
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+        let l2 = start_leader(LeaderConfig {
+            bind_addr: SocketAddr::from(([127, 0, 0, 1], 0)),
+            ha: LeaderHaConfig {
+                node_id: "crash-leader-2".to_owned(),
+                ..base_ha
+            },
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+
+        let (active, standby) = if l1.fleet.ha.as_ref().unwrap().is_active() {
+            (l1, l2)
+        } else {
+            (l2, l1)
+        };
+        let active_url = format!("http://{}", active.addr);
+        let standby_url = format!("http://{}", standby.addr);
+        let client = build_http_client(&ClientTlsConfig::default(), false).unwrap();
+
+        // Create a group + upload bundle on Active before hard crash
+        assert_eq!(
+            client
+                .request(
+                    Request::builder()
+                        .method(Method::POST)
+                        .uri(format!("{active_url}/api/v1/groups"))
+                        .body(Full::new(Bytes::from_static(
+                            br#"{"name":"crash-grp","description":"survives crash"}"#,
+                        )))
+                        .unwrap(),
+                )
+                .await
+                .unwrap()
+                .status(),
+            StatusCode::CREATED
+        );
+
+        // Hard crash Active WITHOUT calling release_lease() -> Standby must promote after TTL!
+        let crash_started = std::time::Instant::now();
+        active.crash_without_release().await;
+
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(3);
+        while !standby.fleet.ha.as_ref().unwrap().is_active() {
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "standby did not promote within 3s after ungraceful crash"
+            );
+            tokio::time::sleep(Duration::from_millis(30)).await;
+        }
+        let elapsed_ms = crash_started.elapsed().as_millis();
+        println!("measured ungraceful crash TTL-expiry failover latency: {elapsed_ms}ms");
+        assert!(
+            elapsed_ms < 3_000,
+            "crash failover took {elapsed_ms}ms (expected < 3000ms)"
+        );
+        assert_eq!(standby.fleet.ha.as_ref().unwrap().snapshot().epoch, 2);
+
+        // Verify crash-grp survived into promoted Standby!
+        let groups_resp = client
+            .request(
+                Request::builder()
+                    .uri(format!("{standby_url}/api/v1/groups"))
+                    .body(Full::new(Bytes::new()))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(groups_resp.status(), StatusCode::OK);
+        let gbody =
+            String::from_utf8_lossy(&groups_resp.into_body().collect().await.unwrap().to_bytes())
+                .into_owned();
+        assert!(gbody.contains("\"crash-grp\""), "{gbody}");
+
+        // Verify standby_redirect_or_unavailable returns 503 when no active leader URL is known
+        let no_leader_ha = HaCoordinator::new(&LeaderHaConfig {
+            enabled: true,
+            store_uri: format!("file://{}", dir.join("empty-ha").display()),
+            node_id: "solo-standby".to_owned(),
+            ..Default::default()
+        })
+        .unwrap();
+        let uri: http::Uri = "/api/v1/groups".parse().unwrap();
+        let resp_503 = standby_redirect_or_unavailable(&no_leader_ha, &uri);
+        assert_eq!(resp_503.status(), StatusCode::SERVICE_UNAVAILABLE);
+
+        standby.shutdown().await;
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn ha_helm_toml_parsing_and_worker_503_failover() {
+        // Verify exact TOML emitted by Helm leader-configmap.yaml parses cleanly into LeaderConfig
+        let helm_toml = r#"
+[ha]
+enabled = true
+store_uri = "s3://example/ha"
+region = "us-east-1"
+endpoint = "http://rustfs.local:9000"
+allow_http = false
+lease_ttl_ms = 4000
+renew_interval_ms = 1000
+"#;
+        let parsed: LeaderConfig = toml::from_str(helm_toml).unwrap();
+        assert!(parsed.ha.enabled);
+        assert_eq!(parsed.ha.store_uri, "s3://example/ha");
+        assert_eq!(parsed.ha.region, "us-east-1");
+        assert_eq!(parsed.ha.endpoint, "http://rustfs.local:9000");
+        assert!(!parsed.ha.allow_http);
+        assert_eq!(parsed.ha.lease_ttl_ms, 4_000);
+        assert_eq!(parsed.ha.renew_interval_ms, 1_000);
+
+        // Verify disabled HA leader still serves /api/v1/ha/status and /metrics cleanly
+        let solo = start_leader(LeaderConfig {
+            bind_addr: SocketAddr::from(([127, 0, 0, 1], 0)),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+        let solo_url = format!("http://{}", solo.addr);
+        let client = build_http_client(&ClientTlsConfig::default(), false).unwrap();
+        let st_resp = client
+            .request(
+                Request::builder()
+                    .uri(format!("{solo_url}/api/v1/ha/status"))
+                    .body(Full::new(Bytes::new()))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(st_resp.status(), StatusCode::OK);
+        let st_body =
+            String::from_utf8_lossy(&st_resp.into_body().collect().await.unwrap().to_bytes())
+                .into_owned();
+        assert!(st_body.contains("\"enabled\":false"), "{st_body}");
+        assert!(st_body.contains("\"role\":\"active\""), "{st_body}");
+
+        // Mock 503 leader first in candidate list -> worker automatically fails over to healthy leader!
+        let srv_503_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let srv_503_addr = srv_503_listener.local_addr().unwrap();
+        let srv_503 = tokio::spawn(async move {
+            while let Ok((stream, _)) = srv_503_listener.accept().await {
+                tokio::spawn(async move {
+                    let svc = service_fn(|_req: Request<Incoming>| async {
+                        Ok::<_, Infallible>(
+                            Response::builder()
+                                .status(StatusCode::SERVICE_UNAVAILABLE)
+                                .body(Full::new(Bytes::from_static(
+                                    br#"{"error":"no_active_leader"}"#,
+                                )))
+                                .unwrap(),
+                        )
+                    });
+                    let _ = AutoServerBuilder::new(TokioExecutor::new())
+                        .serve_connection(TokioIo::new(stream), svc)
+                        .await;
+                });
+            }
+        });
+
+        let admin = admin_principal();
+        solo.fleet
+            .upload_bundle(&admin, "default", "[pii]\nenabled = true\n", "v1")
+            .unwrap();
+        solo.fleet.deploy_bundle(&admin, "default", 1, 100).unwrap();
+
+        let src: Arc<dyn WorkerTelemetrySource> = Arc::new(RecordingWorkerSource {
+            worker_id: "w-503-failover".to_owned(),
+            group: "default".to_owned(),
+            applied_tomls: Mutex::new(Vec::new()),
+        });
+        let st = Arc::new(WorkerAgentState::default());
+        let candidates = vec![format!("http://{srv_503_addr}"), solo_url.clone()];
+        run_worker_sync_cycle_candidates(&client, &candidates, "default", None, None, &src, &st)
+            .await;
+        assert_eq!(st.applied_version.load(Ordering::Acquire), 1);
+        assert_eq!(
+            st.active_leader_url.lock().unwrap().as_str(),
+            solo_url.as_str()
+        );
+
+        srv_503.abort();
+        solo.shutdown().await;
     }
 }

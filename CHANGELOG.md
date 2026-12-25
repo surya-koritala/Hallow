@@ -2,6 +2,15 @@
 
 All notable changes to **Hallow** are documented in this file.
 
+## [0.16.0] - 2026-12-25
+### Added
+- **Per-Destination Persistent FIFO Disk Buffers & Circuit Breakers (`src/wal.rs`, `src/destinations/`):** Upgraded `DiskWal` with `peek_oldest_segment`, delivery-confirmed `ack_segment`, `seal_if_nonempty`, and optional `wal_sync_mode = "fsync"`, wired directly into `DestinationRouter` (`wal_max_bytes` up to `64 GiB`, `wal_segment_bytes`, token-bucket `wal_drain_max_bps`, lock-free `Closed`/`Open`/`HalfOpen` circuit breaker, automatic startup recovery + FIFO background drain across vendor outages and `SIGKILL` crashes, plus `hallow_dest_disk_buffer_*` & `hallow_dest_circuit_open` metrics and Grafana panels).
+- **Active-Standby HA Control Plane Leader (`src/control/ha.rs`, `src/control/fleet.rs`, Helm):** Zero-new-dependency object-store atomic CAS leader election (`s3://`, `gs://`, `az://`, `file://`), remote group/bundle state replication, `GET /api/v1/ha/status`, standby `307 Temporary Redirect` / `503` write fencing, multi-leader worker failover (`leader_urls`), CLI `--ha-store-uri`/`--ha-node-id`/`--ha-advertise-url`, and multi-replica HA Helm Leader StatefulSet (`< 5s` failover verified live).
+- **Live Linux `--features io-uring` Source Wiring & `hallow doctor` CLI (`src/io_uring_transport.rs`, `src/sources/syslog.rs`, `src/sources/wire_protocols.rs`, `src/doctor.rs`):** Wired `[io_uring]` directly into live Syslog UDP/TCP, StatsD UDP/TCP, and NetFlow UDP listeners with Prometheus transport metrics (`hallow_transport_backend`, `hallow_transport_*_total`), and added `hallow doctor [-c ...] [--json]` preflight checks for cgroup memory sizing, storage writability/`tmpfs` hazards, `RLIMIT_MEMLOCK`/`RLIMIT_NOFILE`, TLS cert readability, and secret references.
+- **Native Pure-Rust Binary Windows `.evtx` Tailer & Windows x86_64 Release Target (`src/sources/evtx.rs`, `.github/workflows/`):** `#![forbid(unsafe_code)]` binary `ElfFile`/`ElfChnk` + BinXML template/substitution decoder and checkpointed `.evtx` directory/file tailer, native `windows-latest` CI verification job, and `hallow-windows-amd64.zip` release artifacts.
+### Fixed
+- **Dependabot Rust Toolchain Pin (`.github/dependabot.yml`):** Added explicit `ignore` for `dtolnay/rust-toolchain` so Dependabot updates GitHub Actions cleanly without proposing nonexistent Rust toolchain tags, and updated CI/Release workflow actions to current versions.
+
 ## [0.15.0] - 2026-12-25
 ### Added
 - **16-Target Untrusted Parser ASan `libFuzzer` Suite (`160,000,000` Runs, `0` Crashes):** Added 13 new fuzz targets in `fuzz/fuzz_targets/` (`fuzz_syslog_parser`, `fuzz_http_intake_decoders`, `fuzz_splunk_s2s_decoder`, `fuzz_fluent_msgpack`, `fuzz_netflow_ipfix`, `fuzz_prom_rw_snappy`, `fuzz_beats_lumberjack`, `fuzz_event_tape_parsers`, `fuzz_kafka_record_batch`, `fuzz_otlp_json_and_avro`, `fuzz_snmp_and_wef`, `fuzz_pii_and_expr`, `fuzz_auth_jwt_saml`) for 16 total targets verified across 10M runs each on Linux ARM64.

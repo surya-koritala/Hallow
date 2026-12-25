@@ -11,7 +11,7 @@ replicaCount: 2
 
 image:
   repository: ghcr.io/surya-koritala/hallow
-  tag: "0.15.0"
+  tag: "0.16.0"
   pullPolicy: IfNotPresent
 
 imagePullSecrets: []
@@ -156,6 +156,21 @@ leader:
     secretName: ""
   # Optional Leader TOML config mounted at /etc/hallow-leader/leader.toml.
   configToml: ""
+  ha:
+    # Enable Active-Standby High-Availability leader election & shared state replication via object storage.
+    enabled: false
+    # Shared object-store URI (e.g. "s3://my-bucket/hallow-ha", "gs://...", "az://...", or "file:///...").
+    storeUri: ""
+    # Optional cloud region override for s3:// object stores.
+    region: ""
+    # Optional custom S3-compatible endpoint URL (e.g. MinIO / RustFS / Cloudflare R2).
+    endpoint: ""
+    # Allow plain HTTP for custom local S3-compatible endpoints.
+    allowHttp: false
+    # Leader lease TTL in milliseconds (clamped 1000..=60000).
+    leaseTtlMs: 4000
+    # Leader lease renewal interval in milliseconds (clamped 200..=leaseTtlMs/2).
+    renewIntervalMs: 1000
   resources:
     requests:
       cpu: 250m

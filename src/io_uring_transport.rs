@@ -157,7 +157,7 @@ pub const fn transport_backend_name() -> &'static str {
 
 /// Lock-free runtime counters shared across UDP and TCP transport ingress loops.
 #[derive(Debug, Default)]
-pub struct IoUringStats {
+pub struct IoUringMetrics {
     pub udp_datagrams: AtomicU64,
     pub udp_bytes: AtomicU64,
     pub tcp_connections: AtomicU64,
@@ -167,9 +167,23 @@ pub struct IoUringStats {
     pub dropped_oversize: AtomicU64,
 }
 
-impl IoUringStats {
-    /// Append Prometheus text exposition metrics for transport counters.
-    pub fn render_prometheus(&self, out: &mut String) {
+/// Backwards-compatible alias for [`IoUringMetrics`].
+pub type IoUringStats = IoUringMetrics;
+
+impl IoUringMetrics {
+    /// Append Prometheus text exposition metrics for the active transport backend and counters.
+    pub fn render_prometheus(&self, backend: TransportBackend, out: &mut String) {
+        let _ = writeln!(
+            out,
+            "# HELP hallow_transport_backend Active network transport backend (1 = active)"
+        );
+        let _ = writeln!(out, "# TYPE hallow_transport_backend gauge");
+        let _ = writeln!(
+            out,
+            "hallow_transport_backend{{backend=\"{}\"}} 1",
+            backend.as_str()
+        );
+
         let metrics: [(&str, &str, &AtomicU64); 7] = [
             (
                 "hallow_transport_udp_datagrams_total",
@@ -193,7 +207,7 @@ impl IoUringStats {
             ),
             (
                 "hallow_transport_tcp_bytes_total",
-                "Newline-framed TCP payload bytes emitted by transport ingress",
+                "TCP payload bytes emitted by transport ingress",
                 &self.tcp_bytes,
             ),
             (
@@ -214,6 +228,15 @@ impl IoUringStats {
             let _ = writeln!(out, "{name} {}", counter.load(Ordering::Relaxed));
         }
     }
+}
+
+/// Raw chunk event emitted per accepted TCP connection by [`spawn_tcp_stream_ingress`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TcpChunkEvent<'a> {
+    /// Non-empty raw bytes read from the peer TCP socket.
+    Data(&'a [u8]),
+    /// Connection closed (EOF, peer error, or graceful listener shutdown).
+    Eof,
 }
 
 #[derive(Debug)]
@@ -263,6 +286,72 @@ impl TransportHandle {
     }
 }
 
+/// Start a reusable UDP datagram ingress loop using Linux `io_uring` with kernel-registered
+/// fixed buffers when `cfg.effective_backend() == TransportBackend::IoUring`, and Tokio otherwise.
+///
+/// # Errors
+/// Returns an `io::Error` if configuration validation, socket binding, or runtime initialization fails.
+pub fn spawn_udp_datagram_ingress<F>(
+    addr: SocketAddr,
+    reuse_port: bool,
+    cfg: &IoUringConfig,
+    metrics: Arc<IoUringMetrics>,
+    shutdown_rx: watch::Receiver<bool>,
+    on_datagram: F,
+) -> io::Result<TransportHandle>
+where
+    F: FnMut(&[u8]) + Send + 'static,
+{
+    #[cfg(all(target_os = "linux", feature = "io-uring"))]
+    if cfg.effective_backend() == TransportBackend::IoUring {
+        return serve_udp_io_uring_with_reuse(
+            addr,
+            reuse_port,
+            cfg,
+            metrics,
+            shutdown_rx,
+            on_datagram,
+        );
+    }
+    serve_udp_tokio_with_reuse(addr, reuse_port, cfg, metrics, shutdown_rx, on_datagram)
+}
+
+/// Start a reusable raw-chunk TCP stream ingress loop using Linux `io_uring` with kernel-registered
+/// fixed buffers when `cfg.effective_backend() == TransportBackend::IoUring`, and Tokio otherwise.
+///
+/// Each accepted connection invokes `on_connection(peer)` to instantiate a stateful per-connection
+/// framer (such as `SyslogStreamFramer` supporting RFC 6587 octet-counting and newline framing, or
+/// a `StatsD` line accumulator). The returned callback receives every [`TcpChunkEvent::Data`] slice
+/// followed by a guaranteed [`TcpChunkEvent::Eof`] flush on peer close or shutdown.
+///
+/// # Errors
+/// Returns an `io::Error` if configuration validation, socket binding, or runtime initialization fails.
+pub fn spawn_tcp_stream_ingress<F, C>(
+    addr: SocketAddr,
+    reuse_port: bool,
+    cfg: &IoUringConfig,
+    metrics: Arc<IoUringMetrics>,
+    shutdown_rx: watch::Receiver<bool>,
+    on_connection: F,
+) -> io::Result<TransportHandle>
+where
+    F: Fn(SocketAddr) -> C + Send + Sync + 'static,
+    C: FnMut(TcpChunkEvent<'_>) + Send + 'static,
+{
+    #[cfg(all(target_os = "linux", feature = "io-uring"))]
+    if cfg.effective_backend() == TransportBackend::IoUring {
+        return serve_tcp_stream_io_uring(
+            addr,
+            reuse_port,
+            cfg,
+            metrics,
+            shutdown_rx,
+            on_connection,
+        );
+    }
+    serve_tcp_stream_tokio(addr, reuse_port, cfg, metrics, shutdown_rx, on_connection)
+}
+
 /// Start a UDP datagram ingress loop using Linux `io_uring` when compiled with
 /// `--features io-uring` and `cfg.enabled` is `true`, otherwise using the standard Tokio backend.
 ///
@@ -271,18 +360,14 @@ impl TransportHandle {
 pub fn serve_udp<F>(
     addr: SocketAddr,
     cfg: &IoUringConfig,
-    stats: Arc<IoUringStats>,
+    stats: Arc<IoUringMetrics>,
     shutdown_rx: watch::Receiver<bool>,
     on_datagram: F,
 ) -> io::Result<TransportHandle>
 where
     F: Fn(&[u8]) + Send + Sync + 'static,
 {
-    #[cfg(all(target_os = "linux", feature = "io-uring"))]
-    if cfg.enabled {
-        return serve_udp_io_uring(addr, cfg, stats, shutdown_rx, on_datagram);
-    }
-    serve_udp_tokio(addr, cfg, stats, shutdown_rx, on_datagram)
+    spawn_udp_datagram_ingress(addr, true, cfg, stats, shutdown_rx, on_datagram)
 }
 
 /// Start a TCP newline-framed ingress loop using Linux `io_uring` when compiled with
@@ -293,7 +378,7 @@ where
 pub fn serve_tcp_lines<F>(
     addr: SocketAddr,
     cfg: &IoUringConfig,
-    stats: Arc<IoUringStats>,
+    stats: Arc<IoUringMetrics>,
     shutdown_rx: watch::Receiver<bool>,
     on_line: F,
 ) -> io::Result<TransportHandle>
@@ -315,15 +400,29 @@ where
 pub fn serve_udp_tokio<F>(
     addr: SocketAddr,
     cfg: &IoUringConfig,
-    stats: Arc<IoUringStats>,
-    mut shutdown_rx: watch::Receiver<bool>,
+    stats: Arc<IoUringMetrics>,
+    shutdown_rx: watch::Receiver<bool>,
     on_datagram: F,
 ) -> io::Result<TransportHandle>
 where
     F: Fn(&[u8]) + Send + Sync + 'static,
 {
+    serve_udp_tokio_with_reuse(addr, true, cfg, stats, shutdown_rx, on_datagram)
+}
+
+fn serve_udp_tokio_with_reuse<F>(
+    addr: SocketAddr,
+    reuse_port: bool,
+    cfg: &IoUringConfig,
+    stats: Arc<IoUringMetrics>,
+    mut shutdown_rx: watch::Receiver<bool>,
+    mut on_datagram: F,
+) -> io::Result<TransportHandle>
+where
+    F: FnMut(&[u8]) + Send + 'static,
+{
     validate_config_io(cfg)?;
-    let std_sock = bind_udp_socket(addr, true, true)?;
+    let std_sock = bind_udp_socket(addr, reuse_port, true)?;
     let local_addr = std_sock.local_addr()?;
     let socket = tokio::net::UdpSocket::from_std(std_sock)?;
     let buf_len = cfg.fixed_buffer_bytes;
@@ -360,6 +459,87 @@ where
     })
 }
 
+fn serve_tcp_stream_tokio<F, C>(
+    addr: SocketAddr,
+    reuse_port: bool,
+    cfg: &IoUringConfig,
+    stats: Arc<IoUringMetrics>,
+    mut shutdown_rx: watch::Receiver<bool>,
+    on_connection: F,
+) -> io::Result<TransportHandle>
+where
+    F: Fn(SocketAddr) -> C + Send + Sync + 'static,
+    C: FnMut(TcpChunkEvent<'_>) + Send + 'static,
+{
+    validate_config_io(cfg)?;
+    let std_listener = bind_tcp_listener(addr, reuse_port, true)?;
+    let local_addr = std_listener.local_addr()?;
+    let listener = tokio::net::TcpListener::from_std(std_listener)?;
+    let buf_len = cfg.fixed_buffer_bytes;
+    let factory = Arc::new(on_connection);
+
+    let task = tokio::spawn(async move {
+        let mut conn_tasks: Vec<JoinHandle<()>> = Vec::new();
+        loop {
+            if *shutdown_rx.borrow() {
+                break;
+            }
+            tokio::select! {
+                accepted = listener.accept() => {
+                    let Ok((mut stream, peer)) = accepted else {
+                        break;
+                    };
+                    let _ = stream.set_nodelay(true);
+                    stats.tcp_connections.fetch_add(1, Ordering::Relaxed);
+                    let c_stats = Arc::clone(&stats);
+                    let mut c_handler = factory(peer);
+                    let mut c_shutdown = shutdown_rx.clone();
+                    conn_tasks.retain(|t| !t.is_finished());
+                    conn_tasks.push(tokio::spawn(async move {
+                        let mut buf = vec![0u8; buf_len];
+                        loop {
+                            if *c_shutdown.borrow() {
+                                break;
+                            }
+                            tokio::select! {
+                                read_res = stream.read(&mut buf) => {
+                                    match read_res {
+                                        Ok(0) | Err(_) => break,
+                                        Ok(n) => {
+                                            c_stats.tcp_bytes.fetch_add(
+                                                u64::try_from(n).unwrap_or(u64::MAX),
+                                                Ordering::Relaxed,
+                                            );
+                                            c_handler(TcpChunkEvent::Data(&buf[..n]));
+                                        }
+                                    }
+                                }
+                                () = wait_for_shutdown(&mut c_shutdown) => {
+                                    break;
+                                }
+                            }
+                        }
+                        c_handler(TcpChunkEvent::Eof);
+                    }));
+                }
+                () = wait_for_shutdown(&mut shutdown_rx) => {
+                    break;
+                }
+            }
+        }
+        for t in conn_tasks {
+            let _ = t.await;
+        }
+        Ok(())
+    });
+
+    Ok(TransportHandle {
+        local_addr,
+        backend: TransportBackend::Tokio,
+        driver: DriverHandle::Tokio(task),
+    })
+}
+
 /// Start a standard Tokio async TCP newline-framed ingress loop invoking `on_line` for each
 /// complete non-empty line within `cfg.max_line_bytes` and updating `stats` until shutdown.
 ///
@@ -368,7 +548,7 @@ where
 pub fn serve_tcp_lines_tokio<F>(
     addr: SocketAddr,
     cfg: &IoUringConfig,
-    stats: Arc<IoUringStats>,
+    stats: Arc<IoUringMetrics>,
     mut shutdown_rx: watch::Receiver<bool>,
     on_line: F,
 ) -> io::Result<TransportHandle>
@@ -384,7 +564,7 @@ where
     let handler = Arc::new(on_line);
 
     let task = tokio::spawn(async move {
-        let mut conn_tasks = Vec::new();
+        let mut conn_tasks: Vec<JoinHandle<()>> = Vec::new();
         loop {
             if *shutdown_rx.borrow() {
                 break;
@@ -399,6 +579,7 @@ where
                     let c_stats = Arc::clone(&stats);
                     let c_handler = Arc::clone(&handler);
                     let mut c_shutdown = shutdown_rx.clone();
+                    conn_tasks.retain(|t| !t.is_finished());
                     conn_tasks.push(tokio::spawn(async move {
                         let mut buf = vec![0u8; buf_len];
                         let mut acc = LineAccumulator::new(max_line_bytes);
@@ -450,15 +631,30 @@ where
 pub fn serve_udp_io_uring<F>(
     addr: SocketAddr,
     cfg: &IoUringConfig,
-    stats: Arc<IoUringStats>,
+    stats: Arc<IoUringMetrics>,
     shutdown_rx: watch::Receiver<bool>,
     on_datagram: F,
 ) -> io::Result<TransportHandle>
 where
     F: Fn(&[u8]) + Send + Sync + 'static,
 {
+    serve_udp_io_uring_with_reuse(addr, true, cfg, stats, shutdown_rx, on_datagram)
+}
+
+#[cfg(all(target_os = "linux", feature = "io-uring"))]
+fn serve_udp_io_uring_with_reuse<F>(
+    addr: SocketAddr,
+    reuse_port: bool,
+    cfg: &IoUringConfig,
+    stats: Arc<IoUringMetrics>,
+    shutdown_rx: watch::Receiver<bool>,
+    on_datagram: F,
+) -> io::Result<TransportHandle>
+where
+    F: FnMut(&[u8]) + Send + 'static,
+{
     validate_config_io(cfg)?;
-    let std_sock = bind_udp_socket(addr, true, false)?;
+    let std_sock = bind_udp_socket(addr, reuse_port, false)?;
     let local_addr = std_sock.local_addr()?;
     let cfg_owned = cfg.clone();
     let (ready_tx, ready_rx) = std::sync::mpsc::sync_channel::<io::Result<()>>(1);
@@ -489,6 +685,52 @@ where
     await_uring_ready(local_addr, thread, &ready_rx)
 }
 
+#[cfg(all(target_os = "linux", feature = "io-uring"))]
+fn serve_tcp_stream_io_uring<F, C>(
+    addr: SocketAddr,
+    reuse_port: bool,
+    cfg: &IoUringConfig,
+    stats: Arc<IoUringMetrics>,
+    shutdown_rx: watch::Receiver<bool>,
+    on_connection: F,
+) -> io::Result<TransportHandle>
+where
+    F: Fn(SocketAddr) -> C + Send + Sync + 'static,
+    C: FnMut(TcpChunkEvent<'_>) + Send + 'static,
+{
+    validate_config_io(cfg)?;
+    let std_listener = bind_tcp_listener(addr, reuse_port, false)?;
+    let local_addr = std_listener.local_addr()?;
+    let cfg_owned = cfg.clone();
+    let factory = Arc::new(on_connection);
+    let (ready_tx, ready_rx) = std::sync::mpsc::sync_channel::<io::Result<()>>(1);
+
+    let thread = std::thread::Builder::new()
+        .name("hallow-io-uring-tcp-stream".to_owned())
+        .spawn(move || {
+            let rt = match build_uring_runtime(&cfg_owned) {
+                Ok(rt) => rt,
+                Err(err) => {
+                    let _ = ready_tx.send(Err(io::Error::new(err.kind(), err.to_string())));
+                    return Err(err);
+                }
+            };
+            rt.block_on(async move {
+                drive_io_uring_tcp_stream(
+                    std_listener,
+                    &cfg_owned,
+                    stats,
+                    shutdown_rx,
+                    factory,
+                    &ready_tx,
+                )
+                .await
+            })
+        })?;
+
+    await_uring_ready(local_addr, thread, &ready_rx)
+}
+
 /// Start a Linux `io_uring` TCP newline-framed ingress loop on a dedicated OS thread with
 /// `SO_REUSEPORT` listening and per-connection kernel-registered fixed buffer reads.
 ///
@@ -498,7 +740,7 @@ where
 pub fn serve_tcp_lines_io_uring<F>(
     addr: SocketAddr,
     cfg: &IoUringConfig,
-    stats: Arc<IoUringStats>,
+    stats: Arc<IoUringMetrics>,
     shutdown_rx: watch::Receiver<bool>,
     on_line: F,
 ) -> io::Result<TransportHandle>
@@ -579,13 +821,13 @@ fn await_uring_ready(
 async fn drive_io_uring_udp<F>(
     std_sock: std::net::UdpSocket,
     cfg: &IoUringConfig,
-    stats: Arc<IoUringStats>,
+    stats: Arc<IoUringMetrics>,
     mut shutdown_rx: watch::Receiver<bool>,
-    on_datagram: F,
+    mut on_datagram: F,
     ready_tx: &std::sync::mpsc::SyncSender<io::Result<()>>,
 ) -> io::Result<()>
 where
-    F: Fn(&[u8]) + Send + Sync + 'static,
+    F: FnMut(&[u8]) + Send + 'static,
 {
     let socket = tokio_uring::net::UdpSocket::from_std(std_sock);
     let registry = tokio_uring::buf::fixed::FixedBufRegistry::new(
@@ -666,10 +908,136 @@ struct TcpConnLimits {
 }
 
 #[cfg(all(target_os = "linux", feature = "io-uring"))]
+async fn drive_io_uring_tcp_stream<F, C>(
+    std_listener: std::net::TcpListener,
+    cfg: &IoUringConfig,
+    stats: Arc<IoUringMetrics>,
+    mut shutdown_rx: watch::Receiver<bool>,
+    factory: Arc<F>,
+    ready_tx: &std::sync::mpsc::SyncSender<io::Result<()>>,
+) -> io::Result<()>
+where
+    F: Fn(SocketAddr) -> C + Send + Sync + 'static,
+    C: FnMut(TcpChunkEvent<'_>) + Send + 'static,
+{
+    let listener = tokio_uring::net::TcpListener::from_std(std_listener);
+    let registry = tokio_uring::buf::fixed::FixedBufRegistry::new(
+        std::iter::repeat_with(|| Vec::with_capacity(cfg.fixed_buffer_bytes))
+            .take(cfg.fixed_buffer_count),
+    );
+    let registered = registry.register().is_ok();
+    let _ = ready_tx.send(Ok(()));
+
+    let buf_bytes = cfg.fixed_buffer_bytes;
+    let mut conn_tasks: Vec<JoinHandle<()>> = Vec::new();
+    loop {
+        if *shutdown_rx.borrow() {
+            break;
+        }
+        tokio::select! {
+            accepted = listener.accept() => {
+                let Ok((stream, peer)) = accepted else {
+                    break;
+                };
+                let _ = stream.set_nodelay(true);
+                stats.tcp_connections.fetch_add(1, Ordering::Relaxed);
+                let fixed_buf = if registered {
+                    (0..cfg.fixed_buffer_count).find_map(|idx| registry.check_out(idx))
+                } else {
+                    None
+                };
+                let conn_handler = factory(peer);
+                conn_tasks.retain(|t| !t.is_finished());
+                conn_tasks.push(tokio_uring::spawn(drive_io_uring_tcp_stream_conn(
+                    stream,
+                    fixed_buf,
+                    buf_bytes,
+                    Arc::clone(&stats),
+                    conn_handler,
+                    shutdown_rx.clone(),
+                )));
+            }
+            () = wait_for_shutdown(&mut shutdown_rx) => {
+                break;
+            }
+        }
+    }
+    for task in conn_tasks {
+        let _ = task.await;
+    }
+    Ok(())
+}
+
+#[cfg(all(target_os = "linux", feature = "io-uring"))]
+async fn drive_io_uring_tcp_stream_conn<C>(
+    stream: tokio_uring::net::TcpStream,
+    fixed_buf: Option<tokio_uring::buf::fixed::FixedBuf>,
+    buf_bytes: usize,
+    stats: Arc<IoUringMetrics>,
+    mut conn_handler: C,
+    mut shutdown_rx: watch::Receiver<bool>,
+) where
+    C: FnMut(TcpChunkEvent<'_>) + Send + 'static,
+{
+    if let Some(mut fbuf) = fixed_buf {
+        loop {
+            if *shutdown_rx.borrow() {
+                break;
+            }
+            tokio::select! {
+                (res, returned) = stream.read_fixed(fbuf) => {
+                    fbuf = returned;
+                    match res {
+                        Ok(0) | Err(_) => break,
+                        Ok(n) => {
+                            stats.fixed_buf_reuses.fetch_add(1, Ordering::Relaxed);
+                            stats.tcp_bytes.fetch_add(
+                                u64::try_from(n).unwrap_or(u64::MAX),
+                                Ordering::Relaxed,
+                            );
+                            conn_handler(TcpChunkEvent::Data(&fbuf[..n]));
+                        }
+                    }
+                }
+                () = wait_for_shutdown(&mut shutdown_rx) => {
+                    break;
+                }
+            }
+        }
+    } else {
+        let mut buf = Vec::with_capacity(buf_bytes);
+        loop {
+            if *shutdown_rx.borrow() {
+                break;
+            }
+            tokio::select! {
+                (res, returned) = stream.read(buf) => {
+                    buf = returned;
+                    match res {
+                        Ok(0) | Err(_) => break,
+                        Ok(n) => {
+                            stats.tcp_bytes.fetch_add(
+                                u64::try_from(n).unwrap_or(u64::MAX),
+                                Ordering::Relaxed,
+                            );
+                            conn_handler(TcpChunkEvent::Data(&buf[..n]));
+                        }
+                    }
+                }
+                () = wait_for_shutdown(&mut shutdown_rx) => {
+                    break;
+                }
+            }
+        }
+    }
+    conn_handler(TcpChunkEvent::Eof);
+}
+
+#[cfg(all(target_os = "linux", feature = "io-uring"))]
 async fn drive_io_uring_tcp<F>(
     std_listener: std::net::TcpListener,
     cfg: &IoUringConfig,
-    stats: Arc<IoUringStats>,
+    stats: Arc<IoUringMetrics>,
     mut shutdown_rx: watch::Receiver<bool>,
     handler: Arc<F>,
     ready_tx: &std::sync::mpsc::SyncSender<io::Result<()>>,
@@ -689,7 +1057,7 @@ where
         buf_bytes: cfg.fixed_buffer_bytes,
         max_line_bytes: cfg.max_line_bytes,
     };
-    let mut conn_tasks = Vec::new();
+    let mut conn_tasks: Vec<JoinHandle<()>> = Vec::new();
     loop {
         if *shutdown_rx.borrow() {
             break;
@@ -706,6 +1074,7 @@ where
                 } else {
                     None
                 };
+                conn_tasks.retain(|t| !t.is_finished());
                 conn_tasks.push(tokio_uring::spawn(drive_io_uring_tcp_conn(
                     stream,
                     fixed_buf,
@@ -731,7 +1100,7 @@ async fn drive_io_uring_tcp_conn<F>(
     stream: tokio_uring::net::TcpStream,
     fixed_buf: Option<tokio_uring::buf::fixed::FixedBuf>,
     limits: TcpConnLimits,
-    stats: Arc<IoUringStats>,
+    stats: Arc<IoUringMetrics>,
     handler: Arc<F>,
     mut shutdown_rx: watch::Receiver<bool>,
 ) where
@@ -800,6 +1169,9 @@ fn bind_udp_socket(
     if reuse_port {
         sock.set_reuse_port(true)?;
     }
+    #[cfg(not(unix))]
+    let _ = reuse_port;
+    let _ = sock.set_recv_buffer_size(4 * 1024 * 1024);
     sock.set_nonblocking(nonblocking)?;
     sock.bind(&addr.into())?;
     Ok(sock.into())
@@ -816,6 +1188,8 @@ fn bind_tcp_listener(
     if reuse_port {
         sock.set_reuse_port(true)?;
     }
+    #[cfg(not(unix))]
+    let _ = reuse_port;
     sock.set_nonblocking(nonblocking)?;
     sock.bind(&addr.into())?;
     sock.listen(TCP_LISTEN_BACKLOG)?;
@@ -1023,8 +1397,8 @@ mod tests {
             assert_eq!(cfg.effective_backend(), TransportBackend::Tokio);
         }
 
-        // Prometheus rendering across all 7 counters
-        let stats = IoUringStats::default();
+        // Prometheus rendering across backend label + all 7 counters
+        let stats = IoUringMetrics::default();
         stats.udp_datagrams.store(11, Ordering::Relaxed);
         stats.udp_bytes.store(220, Ordering::Relaxed);
         stats.tcp_connections.store(3, Ordering::Relaxed);
@@ -1034,7 +1408,8 @@ mod tests {
         stats.dropped_oversize.store(2, Ordering::Relaxed);
 
         let mut prom = String::new();
-        stats.render_prometheus(&mut prom);
+        stats.render_prometheus(TransportBackend::Tokio, &mut prom);
+        assert!(prom.contains("hallow_transport_backend{backend=\"tokio\"} 1"));
         assert!(prom.contains("hallow_transport_udp_datagrams_total 11"));
         assert!(prom.contains("hallow_transport_udp_bytes_total 220"));
         assert!(prom.contains("hallow_transport_tcp_connections_total 3"));
@@ -1042,6 +1417,10 @@ mod tests {
         assert!(prom.contains("hallow_transport_tcp_bytes_total 890"));
         assert!(prom.contains("hallow_transport_fixed_buf_reuses_total 28"));
         assert!(prom.contains("hallow_transport_dropped_oversize_total 2"));
+
+        let mut prom_uring = String::new();
+        stats.render_prometheus(TransportBackend::IoUring, &mut prom_uring);
+        assert!(prom_uring.contains("hallow_transport_backend{backend=\"io_uring\"} 1"));
     }
 
     #[test]
@@ -1284,12 +1663,237 @@ mod tests {
         let h_pre = serve_tcp_lines_tokio(
             "127.0.0.1:0".parse().unwrap(),
             &cfg,
-            Arc::new(IoUringStats::default()),
+            Arc::new(IoUringMetrics::default()),
             rx_pre,
             |_| {},
         )
         .unwrap();
         h_pre.join().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn spawn_udp_datagram_ingress_supports_fnmut_and_shutdown() {
+        let cfg = IoUringConfig {
+            enabled: false,
+            fixed_buffer_bytes: 1_024,
+            ..Default::default()
+        };
+        let metrics = Arc::new(IoUringMetrics::default());
+
+        let (udp_tx, udp_rx) = watch::channel(false);
+        let udp_out = Arc::new(Mutex::new(Vec::<Vec<u8>>::new()));
+        let udp_out_cb = Arc::clone(&udp_out);
+        let mut seq = 0u8;
+        let udp_h = spawn_udp_datagram_ingress(
+            "127.0.0.1:0".parse().unwrap(),
+            false,
+            &cfg,
+            Arc::clone(&metrics),
+            udp_rx,
+            move |pkt| {
+                seq = seq.wrapping_add(1);
+                let mut tagged = vec![seq];
+                tagged.extend_from_slice(pkt);
+                udp_out_cb.lock().unwrap().push(tagged);
+            },
+        )
+        .unwrap();
+        let cli = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        cli.send_to(b"raw-a", udp_h.local_addr()).await.unwrap();
+        cli.send_to(b"raw-b", udp_h.local_addr()).await.unwrap();
+        for _ in 0..100 {
+            if metrics.udp_datagrams.load(Ordering::Relaxed) >= 2 {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        let _ = udp_tx.send(true);
+        udp_h.join().await.unwrap();
+        assert_eq!(
+            *udp_out.lock().unwrap(),
+            vec![b"\x01raw-a".to_vec(), b"\x02raw-b".to_vec()]
+        );
+    }
+
+    #[tokio::test]
+    async fn spawn_tcp_stream_ingress_preserves_raw_chunks_and_eof() {
+        let cfg = IoUringConfig {
+            enabled: false,
+            fixed_buffer_bytes: 1_024,
+            ..Default::default()
+        };
+        let metrics = Arc::new(IoUringMetrics::default());
+
+        // Raw-chunk TCP stream ingress (preserves binary/octet-counted boundaries + EOF)
+        let (tcp_tx, tcp_rx) = watch::channel(false);
+        let streams = Arc::new(Mutex::new(Vec::<(SocketAddr, Vec<u8>, bool)>::new()));
+        let streams_cb = Arc::clone(&streams);
+        let tcp_h = spawn_tcp_stream_ingress(
+            "127.0.0.1:0".parse().unwrap(),
+            false,
+            &cfg,
+            Arc::clone(&metrics),
+            tcp_rx,
+            move |peer| {
+                let mut acc = Vec::new();
+                let out = Arc::clone(&streams_cb);
+                move |ev: TcpChunkEvent<'_>| match ev {
+                    TcpChunkEvent::Data(bytes) => acc.extend_from_slice(bytes),
+                    TcpChunkEvent::Eof => {
+                        out.lock()
+                            .unwrap()
+                            .push((peer, std::mem::take(&mut acc), true));
+                    }
+                }
+            },
+        )
+        .unwrap();
+
+        {
+            let mut s1 = tokio::net::TcpStream::connect(tcp_h.local_addr())
+                .await
+                .unwrap();
+            s1.write_all(b"11 hello").await.unwrap();
+            s1.flush().await.unwrap();
+            tokio::time::sleep(Duration::from_millis(15)).await;
+            s1.write_all(b" world").await.unwrap();
+            s1.shutdown().await.unwrap();
+        }
+        // Keep second connection open across shutdown to test active-conn shutdown + Eof
+        let mut s2 = tokio::net::TcpStream::connect(tcp_h.local_addr())
+            .await
+            .unwrap();
+        s2.write_all(b"stay-open").await.unwrap();
+        s2.flush().await.unwrap();
+
+        for _ in 0..100 {
+            if metrics.tcp_bytes.load(Ordering::Relaxed) >= 23 {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        let _ = tcp_tx.send(true);
+        tcp_h.join().await.unwrap();
+        drop(s2);
+
+        let recorded = streams.lock().unwrap().clone();
+        assert_eq!(recorded.len(), 2);
+        assert!(recorded.iter().all(|(_, _, eof)| *eof));
+        let mut payloads: Vec<Vec<u8>> = recorded.into_iter().map(|(_, b, _)| b).collect();
+        payloads.sort();
+        assert_eq!(
+            payloads,
+            vec![b"11 hello world".to_vec(), b"stay-open".to_vec()]
+        );
+        assert_eq!(metrics.tcp_connections.load(Ordering::Relaxed), 2);
+        assert_eq!(metrics.tcp_bytes.load(Ordering::Relaxed), 23);
+
+        // Pre-signaled shutdown exits cleanly; invalid config returns error
+        let (_pre_tx, pre_rx) = watch::channel(true);
+        let pre_h = spawn_tcp_stream_ingress(
+            "127.0.0.1:0".parse().unwrap(),
+            true,
+            &cfg,
+            Arc::new(IoUringMetrics::default()),
+            pre_rx,
+            |_| |_| {},
+        )
+        .unwrap();
+        pre_h.join().await.unwrap();
+
+        let bad_cfg = IoUringConfig {
+            fixed_buffer_count: 0,
+            ..Default::default()
+        };
+        let (_bad_tx, bad_rx) = watch::channel(false);
+        assert!(
+            spawn_tcp_stream_ingress(
+                "127.0.0.1:0".parse().unwrap(),
+                true,
+                &bad_cfg,
+                Arc::new(IoUringMetrics::default()),
+                bad_rx,
+                |_| |_| {},
+            )
+            .is_err()
+        );
+    }
+
+    #[cfg(all(target_os = "linux", feature = "io-uring"))]
+    #[tokio::test]
+    async fn differential_tcp_stream_io_uring_matches_tokio_byte_for_byte() {
+        let base_cfg = IoUringConfig {
+            enabled: true,
+            ring_entries: 64,
+            fixed_buffer_count: 8,
+            fixed_buffer_bytes: 4_096,
+            sqpoll: false,
+            max_line_bytes: 64,
+        };
+
+        let run_stream = |use_uring: bool| {
+            let cfg_c = IoUringConfig {
+                enabled: use_uring,
+                ..base_cfg.clone()
+            };
+            async move {
+                let metrics = Arc::new(IoUringMetrics::default());
+                let (tx, rx) = watch::channel(false);
+                let out = Arc::new(Mutex::new(Vec::<Vec<u8>>::new()));
+                let out_cb = Arc::clone(&out);
+
+                let handle = spawn_tcp_stream_ingress(
+                    "127.0.0.1:0".parse().unwrap(),
+                    true,
+                    &cfg_c,
+                    Arc::clone(&metrics),
+                    rx,
+                    move |_peer| {
+                        let mut acc = Vec::new();
+                        let dst = Arc::clone(&out_cb);
+                        move |ev: TcpChunkEvent<'_>| match ev {
+                            TcpChunkEvent::Data(b) => acc.extend_from_slice(b),
+                            TcpChunkEvent::Eof => {
+                                dst.lock().unwrap().push(std::mem::take(&mut acc))
+                            }
+                        }
+                    },
+                )?;
+                assert_eq!(
+                    handle.backend(),
+                    if use_uring {
+                        TransportBackend::IoUring
+                    } else {
+                        TransportBackend::Tokio
+                    }
+                );
+
+                let mut stream = tokio::net::TcpStream::connect(handle.local_addr()).await?;
+                stream.write_all(b"15 <165>1 octet-a").await?;
+                stream.flush().await?;
+                tokio::time::sleep(Duration::from_millis(20)).await;
+                stream.write_all(b"\nplain-line\r\n").await?;
+                stream.shutdown().await?;
+
+                for _ in 0..100 {
+                    if !out.lock().unwrap().is_empty() {
+                        break;
+                    }
+                    tokio::time::sleep(Duration::from_millis(10)).await;
+                }
+                let _ = tx.send(true);
+                handle.join().await?;
+                Ok::<_, io::Error>((
+                    out.lock().unwrap().clone(),
+                    metrics.tcp_connections.load(Ordering::Relaxed),
+                    metrics.tcp_bytes.load(Ordering::Relaxed),
+                ))
+            }
+        };
+
+        let tokio_res = run_stream(false).await.unwrap();
+        let uring_res = run_stream(true).await.unwrap();
+        assert_eq!(uring_res, tokio_res);
     }
 
     #[cfg(all(target_os = "linux", feature = "io-uring"))]

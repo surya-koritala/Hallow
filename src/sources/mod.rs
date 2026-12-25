@@ -9,6 +9,7 @@
 pub mod beats;
 pub mod cloud_streams;
 pub mod collectors;
+pub mod evtx;
 pub mod extra_protocols;
 pub mod http_intake;
 pub mod streaming;
@@ -33,6 +34,7 @@ pub use cloud_streams::{
     PubSubSourceHandle, spawn_kinesis_source, spawn_pubsub_source,
 };
 pub use collectors::{CollectorsHandle, RestCollectorConfig, spawn_rest_collectors};
+pub use evtx::{EvtxSourceConfig, EvtxSourceHandle, spawn_evtx_source};
 pub use extra_protocols::{
     GelfSourceConfig, GelfSourceHandle, MetricsLineSourceConfig, MetricsLineSourceHandle,
     NatsSourceConfig, NatsSourceHandle, SnmpTrapSourceConfig, SnmpTrapSourceHandle,
@@ -43,12 +45,15 @@ pub use streaming::{
     FileTailConfig, FileTailHandle, KafkaSourceConfig, KafkaSourceHandle, S3SqsSourceConfig,
     S3SqsSourceHandle, spawn_file_tail_source, spawn_kafka_source, spawn_s3_sqs_source,
 };
-pub use syslog::{SyslogSourceConfig, SyslogSourceHandle, spawn_syslog_source};
+pub use syslog::{
+    SyslogSourceConfig, SyslogSourceHandle, spawn_syslog_source, spawn_syslog_source_with_transport,
+};
 pub use wire_protocols::{
     FluentSourceConfig, FluentSourceHandle, NetflowSourceConfig, NetflowSourceHandle,
     SplunkS2sSourceConfig, SplunkS2sSourceHandle, StatsdSourceConfig, StatsdSourceHandle,
-    decode_prom_remote_write, spawn_fluent_source, spawn_netflow_source, spawn_splunk_s2s_source,
-    spawn_statsd_source,
+    decode_prom_remote_write, spawn_fluent_source, spawn_netflow_source,
+    spawn_netflow_source_with_transport, spawn_splunk_s2s_source, spawn_statsd_source,
+    spawn_statsd_source_with_transport,
 };
 
 const WIRE_VARINT: u8 = 0;
@@ -76,6 +81,7 @@ pub struct SourcesConfig {
     pub snmp: SnmpTrapSourceConfig,
     pub s3_sqs: S3SqsSourceConfig,
     pub files: FileTailConfig,
+    pub evtx: EvtxSourceConfig,
     pub collectors: Vec<RestCollectorConfig>,
 }
 
@@ -180,6 +186,7 @@ struct SupervisorInner {
     snmp: SourceSlot<SnmpTrapSourceConfig, SnmpTrapSourceHandle>,
     s3_sqs: SourceSlot<S3SqsSourceConfig, S3SqsSourceHandle>,
     files: SourceSlot<FileTailConfig, FileTailHandle>,
+    evtx: SourceSlot<EvtxSourceConfig, EvtxSourceHandle>,
     collectors: SourceSlot<Vec<RestCollectorConfig>, CollectorsHandle>,
 }
 
@@ -215,6 +222,8 @@ impl SupervisorInner {
 pub struct SourceSupervisor {
     sink: std::sync::Arc<dyn SourceSink>,
     metrics: std::sync::Arc<SourceMetrics>,
+    io_uring: Option<crate::io_uring_transport::IoUringConfig>,
+    io_uring_metrics: Option<std::sync::Arc<crate::io_uring_transport::IoUringMetrics>>,
     inner: std::sync::Mutex<SupervisorInner>,
 }
 
@@ -237,18 +246,49 @@ impl SourceSupervisor {
         sink: std::sync::Arc<dyn SourceSink>,
         metrics: std::sync::Arc<SourceMetrics>,
     ) -> std::io::Result<Self> {
+        Self::spawn_with_io_uring(cfg, sink, metrics, None, None)
+    }
+
+    /// Spawn all enabled telemetry sources configured under `[sources]`, dispatching UDP/TCP
+    /// Syslog, `StatsD`, and `NetFlow` listeners through optional Linux `io_uring` transport when enabled.
+    ///
+    /// # Errors
+    /// Returns `std::io::Error` if any enabled source fails address validation, bind, or TLS setup.
+    #[allow(clippy::too_many_lines)]
+    pub fn spawn_with_io_uring(
+        cfg: &SourcesConfig,
+        sink: std::sync::Arc<dyn SourceSink>,
+        metrics: std::sync::Arc<SourceMetrics>,
+        io_uring: Option<&crate::io_uring_transport::IoUringConfig>,
+        io_uring_metrics: Option<std::sync::Arc<crate::io_uring_transport::IoUringMetrics>>,
+    ) -> std::io::Result<Self> {
         let s = &sink;
         let m = &metrics;
+        let u_metrics = &io_uring_metrics;
         let mut inner = SupervisorInner {
             addrs: SourceAddresses::default(),
             syslog: SourceSlot::spawn(&cfg.syslog, |c, rx| {
-                spawn_syslog_source(c, std::sync::Arc::clone(s), std::sync::Arc::clone(m), rx)
+                spawn_syslog_source_with_transport(
+                    c,
+                    std::sync::Arc::clone(s),
+                    std::sync::Arc::clone(m),
+                    rx,
+                    io_uring,
+                    u_metrics.clone(),
+                )
             })?,
             http: SourceSlot::spawn(&cfg.http, |c, rx| {
                 spawn_http_intake_source(c, std::sync::Arc::clone(s), std::sync::Arc::clone(m), rx)
             })?,
             statsd: SourceSlot::spawn(&cfg.statsd, |c, rx| {
-                spawn_statsd_source(c, std::sync::Arc::clone(s), std::sync::Arc::clone(m), rx)
+                spawn_statsd_source_with_transport(
+                    c,
+                    std::sync::Arc::clone(s),
+                    std::sync::Arc::clone(m),
+                    rx,
+                    io_uring,
+                    u_metrics.clone(),
+                )
             })?,
             fluent: SourceSlot::spawn(&cfg.fluent, |c, rx| {
                 spawn_fluent_source(c, std::sync::Arc::clone(s), std::sync::Arc::clone(m), rx)
@@ -257,7 +297,14 @@ impl SourceSupervisor {
                 spawn_splunk_s2s_source(c, std::sync::Arc::clone(s), std::sync::Arc::clone(m), rx)
             })?,
             netflow: SourceSlot::spawn(&cfg.netflow, |c, rx| {
-                spawn_netflow_source(c, std::sync::Arc::clone(s), std::sync::Arc::clone(m), rx)
+                spawn_netflow_source_with_transport(
+                    c,
+                    std::sync::Arc::clone(s),
+                    std::sync::Arc::clone(m),
+                    rx,
+                    io_uring,
+                    u_metrics.clone(),
+                )
             })?,
             beats: SourceSlot::spawn(&cfg.beats, |c, rx| {
                 spawn_beats_source(c, std::sync::Arc::clone(s), std::sync::Arc::clone(m), rx)
@@ -292,6 +339,9 @@ impl SourceSupervisor {
             files: SourceSlot::spawn(&cfg.files, |c, rx| {
                 spawn_file_tail_source(c, std::sync::Arc::clone(s), std::sync::Arc::clone(m), rx)
             })?,
+            evtx: SourceSlot::spawn(&cfg.evtx, |c, rx| {
+                spawn_evtx_source(c, std::sync::Arc::clone(s), std::sync::Arc::clone(m), rx)
+            })?,
             collectors: SourceSlot::spawn(&cfg.collectors, |c, rx| {
                 spawn_rest_collectors(c, s, m, &rx)
             })?,
@@ -300,6 +350,8 @@ impl SourceSupervisor {
         Ok(Self {
             sink,
             metrics,
+            io_uring: io_uring.cloned(),
+            io_uring_metrics,
             inner: std::sync::Mutex::new(inner),
         })
     }
@@ -324,9 +376,20 @@ impl SourceSupervisor {
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         let s = &self.sink;
         let m = &self.metrics;
+        let u_cfg = self.io_uring.as_ref();
+        let u_metrics = &self.io_uring_metrics;
         g.syslog.reload(
             &next.syslog,
-            |c, rx| spawn_syslog_source(c, std::sync::Arc::clone(s), std::sync::Arc::clone(m), rx),
+            |c, rx| {
+                spawn_syslog_source_with_transport(
+                    c,
+                    std::sync::Arc::clone(s),
+                    std::sync::Arc::clone(m),
+                    rx,
+                    u_cfg,
+                    u_metrics.clone(),
+                )
+            },
             SyslogSourceHandle::join,
         )?;
         g.http.reload(
@@ -338,7 +401,16 @@ impl SourceSupervisor {
         )?;
         g.statsd.reload(
             &next.statsd,
-            |c, rx| spawn_statsd_source(c, std::sync::Arc::clone(s), std::sync::Arc::clone(m), rx),
+            |c, rx| {
+                spawn_statsd_source_with_transport(
+                    c,
+                    std::sync::Arc::clone(s),
+                    std::sync::Arc::clone(m),
+                    rx,
+                    u_cfg,
+                    u_metrics.clone(),
+                )
+            },
             StatsdSourceHandle::join,
         )?;
         g.fluent.reload(
@@ -355,7 +427,16 @@ impl SourceSupervisor {
         )?;
         g.netflow.reload(
             &next.netflow,
-            |c, rx| spawn_netflow_source(c, std::sync::Arc::clone(s), std::sync::Arc::clone(m), rx),
+            |c, rx| {
+                spawn_netflow_source_with_transport(
+                    c,
+                    std::sync::Arc::clone(s),
+                    std::sync::Arc::clone(m),
+                    rx,
+                    u_cfg,
+                    u_metrics.clone(),
+                )
+            },
             NetflowSourceHandle::join,
         )?;
         g.beats.reload(
@@ -421,6 +502,11 @@ impl SourceSupervisor {
             },
             FileTailHandle::join,
         )?;
+        g.evtx.reload(
+            &next.evtx,
+            |c, rx| spawn_evtx_source(c, std::sync::Arc::clone(s), std::sync::Arc::clone(m), rx),
+            EvtxSourceHandle::join,
+        )?;
         g.collectors.reload(
             &next.collectors,
             |c, rx| spawn_rest_collectors(c, s, m, &rx),
@@ -454,6 +540,7 @@ impl SourceSupervisor {
                 g.snmp.take_stop(),
                 g.s3_sqs.take_stop(),
                 g.files.take_stop(),
+                g.evtx.take_stop(),
                 g.collectors.take_stop(),
             )
         };
@@ -509,6 +596,9 @@ impl SourceSupervisor {
             h.join().await;
         }
         if let Some(h) = handles.17 {
+            h.join().await;
+        }
+        if let Some(h) = handles.18 {
             h.join().await;
         }
     }
