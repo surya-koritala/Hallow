@@ -3239,9 +3239,14 @@ Inter-|   Receive                                                |  Transmit
         assert_eq!(live_snap.hostname, "custom-host");
         assert!(live_snap.logical_cpus >= 1);
         let (live_wire, live_cnt) = encode_host_metrics_to_otlp(&live_snap, "live-host").unwrap();
-        assert_eq!(live_cnt, 4);
+        let expected_base = if live_snap.host_uptime_secs.is_some() {
+            5
+        } else {
+            4
+        };
+        assert_eq!(live_cnt, expected_base);
         let live_scan = scan_export_metrics_request(&live_wire, |_| {}).unwrap();
-        assert_eq!(live_scan.datapoints_scanned, 4);
+        assert_eq!(live_scan.datapoints_scanned, expected_base as u64);
 
         // Live default host scrape (exercises OS-native paths including macOS loadavg fallback)
         let native_snap = collect_host_metrics(&HostMetricsConfig::default(), None);
