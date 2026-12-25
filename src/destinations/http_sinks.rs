@@ -239,7 +239,7 @@ pub fn encode_http_destination_batch(
                 uri: cfg.endpoint.clone(),
                 content_type: "application/x-amz-json-1.1",
                 content_encoding: None,
-                extra_header: Some(("x-amz-target", "AmazonKinesis_20131202.PutRecords")),
+                extra_header: Some(("x-amz-target", "Kinesis_20131202.PutRecords")),
                 body: Bytes::from(raw),
                 event_count: logs.len(),
             })
@@ -769,30 +769,49 @@ fn apply_dest_auth_or_sigv4(
         && (cfg.auth_mode.is_empty()
             || cfg.auth_mode.eq_ignore_ascii_case("auto")
             || cfg.auth_mode.eq_ignore_ascii_case("aws_sigv4"))
-        && !cfg.username.is_empty()
-        && let Some(secret_key) = password.or(token)
     {
-        let region = if cfg.dlq_region.trim().is_empty() {
-            "us-east-1"
+        let access_key = if cfg.username.trim().is_empty() {
+            std::env::var("AWS_ACCESS_KEY_ID")
+                .ok()
+                .filter(|v| !v.trim().is_empty())
         } else {
-            cfg.dlq_region.trim()
+            Some(cfg.username.trim().to_owned())
         };
-        for (hk, hv) in crate::sources::cloud_streams::sign_kinesis_put_headers(
-            &batch.uri,
-            region,
-            &batch.body,
-            cfg.username.trim(),
-            secret_key,
-            None,
-        ) {
-            if hk != "content-type"
-                && hk != "x-amz-target"
-                && let Ok(name) = HeaderName::from_bytes(hk.as_bytes())
-            {
-                rb = rb.header(name, hv);
+        let secret_key = password.or(token).map(str::to_owned).or_else(|| {
+            std::env::var("AWS_SECRET_ACCESS_KEY")
+                .ok()
+                .filter(|v| !v.trim().is_empty())
+        });
+        let session_token = std::env::var("AWS_SESSION_TOKEN")
+            .ok()
+            .filter(|v| !v.trim().is_empty());
+        if let (Some(ak), Some(sk)) = (access_key, secret_key) {
+            let region = if cfg.dlq_region.trim().is_empty() {
+                std::env::var("AWS_REGION")
+                    .or_else(|_| std::env::var("AWS_DEFAULT_REGION"))
+                    .ok()
+                    .filter(|v| !v.trim().is_empty())
+                    .unwrap_or_else(|| "us-east-1".to_owned())
+            } else {
+                cfg.dlq_region.trim().to_owned()
+            };
+            for (hk, hv) in crate::sources::cloud_streams::sign_kinesis_put_headers(
+                &batch.uri,
+                &region,
+                &batch.body,
+                &ak,
+                &sk,
+                session_token.as_deref(),
+            ) {
+                if hk != "content-type"
+                    && hk != "x-amz-target"
+                    && let Ok(name) = HeaderName::from_bytes(hk.as_bytes())
+                {
+                    rb = rb.header(name, hv);
+                }
             }
+            return rb;
         }
-        return rb;
     }
     apply_dest_auth(rb, cfg, token, password)
 }

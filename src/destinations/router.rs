@@ -255,6 +255,7 @@ struct DestJob {
 #[derive(Clone)]
 struct DestRuntime {
     cfg: DestinationConfig,
+    resolved_cfg: Arc<tokio::sync::OnceCell<DestinationConfig>>,
     metrics: Arc<SingleDestMetrics>,
     client: HallowHttpClient,
     dlq_store: Option<(Arc<dyn ObjectStore>, String)>,
@@ -262,7 +263,38 @@ struct DestRuntime {
     circuit_breaker: Arc<DestCircuitBreaker>,
 }
 
+fn is_secret_uri(val: &str) -> bool {
+    let s = val.trim();
+    s.starts_with("env://")
+        || s.starts_with("file://")
+        || s.starts_with("vault://")
+        || s.starts_with("aws-sm://")
+        || s.starts_with("aws-kms://")
+        || s.starts_with("k8s-secret://")
+}
+
 impl DestRuntime {
+    async fn effective_cfg(&self) -> Result<&DestinationConfig, String> {
+        if !is_secret_uri(&self.cfg.token) && !is_secret_uri(&self.cfg.password) {
+            return Ok(&self.cfg);
+        }
+        self.resolved_cfg
+            .get_or_try_init(|| async {
+                let resolver = crate::control::auth::SecretsResolver::new(
+                    crate::control::auth::SecretsConfig::default(),
+                )?;
+                let mut out_cfg = self.cfg.clone();
+                if is_secret_uri(&out_cfg.token) {
+                    out_cfg.token = resolver.resolve(&out_cfg.token).await?;
+                }
+                if is_secret_uri(&out_cfg.password) {
+                    out_cfg.password = resolver.resolve(&out_cfg.password).await?;
+                }
+                Ok(out_cfg)
+            })
+            .await
+    }
+
     fn spill_to_wal(&self, signal: DestSignal, payload: &Bytes) -> bool {
         let Some(ref wal_mu) = self.wal else {
             return false;
@@ -541,6 +573,7 @@ impl DestinationRouter {
             per_dest_meta.push(d.public_meta());
             let rt = DestRuntime {
                 cfg: d.clone(),
+                resolved_cfg: Arc::new(tokio::sync::OnceCell::new()),
                 metrics: sm,
                 client,
                 dlq_store,
@@ -1260,28 +1293,29 @@ async fn deliver_single_batch(
     signal: DestSignal,
     payload: &Bytes,
 ) -> Result<(usize, usize), String> {
-    match dest.cfg.kind {
-        DestinationKind::Kafka => match send_kafka_batch(&dest.cfg, payload).await {
+    let eff_cfg = dest.effective_cfg().await?;
+    match eff_cfg.kind {
+        DestinationKind::Kafka => match send_kafka_batch(eff_cfg, payload).await {
             WireDeliverOutcome::Delivered { events, bytes } => Ok((events, bytes)),
             WireDeliverOutcome::Failed(reason) => Err(reason),
         },
-        DestinationKind::Nats => match send_nats_batch(&dest.cfg, payload).await {
+        DestinationKind::Nats => match send_nats_batch(eff_cfg, payload).await {
             WireDeliverOutcome::Delivered { events, bytes } => Ok((events, bytes)),
             WireDeliverOutcome::Failed(reason) => Err(reason),
         },
-        DestinationKind::Syslog => match send_syslog_batch(&dest.cfg, payload).await {
+        DestinationKind::Syslog => match send_syslog_batch(eff_cfg, payload).await {
             WireDeliverOutcome::Delivered { events, bytes } => Ok((events, bytes)),
             WireDeliverOutcome::Failed(reason) => Err(reason),
         },
-        DestinationKind::SplunkS2s => match send_splunk_s2s_batch(&dest.cfg, payload).await {
+        DestinationKind::SplunkS2s => match send_splunk_s2s_batch(eff_cfg, payload).await {
             WireDeliverOutcome::Delivered { events, bytes } => Ok((events, bytes)),
             WireDeliverOutcome::Failed(reason) => Err(reason),
         },
         _ => {
-            let Some(batch) = encode_http_destination_batch(&dest.cfg, signal, payload) else {
+            let Some(batch) = encode_http_destination_batch(eff_cfg, signal, payload) else {
                 return Ok((0, 0));
             };
-            match send_http_destination_batch(&dest.client, &dest.cfg, &batch).await {
+            match send_http_destination_batch(&dest.client, eff_cfg, &batch).await {
                 HttpDeliverOutcome::Delivered {
                     events,
                     bytes,
@@ -2460,6 +2494,79 @@ mod tests {
         }
         router.shutdown().await;
         backup_srv.abort();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn destination_resolves_file_secret_uri_live_and_caches_plaintext() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let dir = std::env::temp_dir().join(format!(
+            "hallow-dest-secret-uri-{}",
+            crate::sources::unix_now_ns()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let secret_file = dir.join("bearer.tok");
+        std::fs::write(&secret_file, "resolved-secret-value-42\n").unwrap();
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let seen_auth = Arc::new(Mutex::new(String::new()));
+        let seen_clone = Arc::clone(&seen_auth);
+        let srv = tokio::spawn(async move {
+            if let Ok((mut stream, _)) = listener.accept().await {
+                let mut buf = vec![0u8; 16 * 1024];
+                if let Ok(n) = stream.read(&mut buf).await {
+                    let req = String::from_utf8_lossy(&buf[..n]).into_owned();
+                    if let Ok(mut g) = seen_clone.lock() {
+                        *g = req;
+                    }
+                }
+                let _ = stream
+                    .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+                    .await;
+            }
+        });
+
+        let cfg = DestinationsConfig {
+            enabled: true,
+            destinations: vec![DestinationConfig {
+                name: "sec_webhook".to_owned(),
+                kind: DestinationKind::Webhook,
+                enabled: true,
+                endpoint: format!("http://{addr}/hook"),
+                signals: vec!["logs".to_owned()],
+                auth_mode: "bearer".to_owned(),
+                token: format!("file://{}", secret_file.display()),
+                ..Default::default()
+            }],
+            routes: Vec::new(),
+        };
+        let router = DestinationRouter::spawn(&cfg).unwrap();
+        let mut enc = OtlpLogBatchEncoder::new("sec");
+        enc.push_record(b"svc", 1_700_000_000_000_000_000, 9, b"INFO", b"hi", &[]);
+        let (batch, _) = enc.finish().unwrap();
+        router
+            .dispatch_backpressured(DestSignal::Logs, "svc", &batch)
+            .await;
+
+        let deadline = Instant::now() + Duration::from_secs(3);
+        while Instant::now() < deadline {
+            if !seen_auth.lock().unwrap().is_empty() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(15)).await;
+        }
+        let captured = seen_auth.lock().unwrap().clone();
+        assert!(
+            captured
+                .to_ascii_lowercase()
+                .contains("authorization: bearer resolved-secret-value-42"),
+            "unexpected captured headers: {captured}"
+        );
+
+        router.shutdown().await;
+        srv.abort();
         let _ = std::fs::remove_dir_all(&dir);
     }
 }
