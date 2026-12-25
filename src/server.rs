@@ -2437,10 +2437,11 @@ async fn run_engine_worker(
     let mut tick_interval = tokio::time::interval(Duration::from_millis(50));
     tick_interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
 
-    let mut export_flush = tokio::time::interval(export_flush_dur);
+    let now_tokio = tokio::time::Instant::now();
+    let mut export_flush = tokio::time::interval_at(now_tokio + export_flush_dur, export_flush_dur);
     export_flush.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
 
-    let mut red_flush = tokio::time::interval(red_flush_dur);
+    let mut red_flush = tokio::time::interval_at(now_tokio + red_flush_dur, red_flush_dur);
     red_flush.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
 
     loop {
