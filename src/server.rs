@@ -72,6 +72,7 @@ struct IngressContext {
     ingest_tx: TraceIngestRouter,
     log_ingest_tx: LogIngestRouter,
     exporter: HotExporterHandle,
+    cold_tap: Option<ColdTapHandle>,
     cardinality: Arc<CardinalityFirewall>,
     transform_rx: watch::Receiver<Arc<LiveTransformSnapshot>>,
     peer_mesh: Arc<PeerMesh>,
@@ -734,7 +735,7 @@ impl RuntimeMetrics {
         cold: &ColdTapMetrics,
         out: &mut String,
     ) {
-        let log_items: [(&str, &AtomicU64); 13] = [
+        let log_items: [(&str, &AtomicU64); 15] = [
             (
                 "hallow_hot_export_log_batches_total",
                 &exporter.log_batches_sent,
@@ -747,6 +748,14 @@ impl RuntimeMetrics {
             (
                 "hallow_cold_tap_log_files_written_total",
                 &cold.log_files_written,
+            ),
+            (
+                "hallow_cold_tap_metrics_written_total",
+                &cold.metrics_written,
+            ),
+            (
+                "hallow_cold_tap_metric_files_written_total",
+                &cold.metric_files_written,
             ),
             ("hallow_logs_ingested_total", &self.logs_ingested),
             (
@@ -1301,6 +1310,7 @@ fn merge_sources_partial(
 struct ServerSourceSink {
     log_ingest_tx: LogIngestRouter,
     exporter: HotExporterHandle,
+    cold_tap: Option<ColdTapHandle>,
     cardinality: Arc<CardinalityFirewall>,
     transform_rx: watch::Receiver<Arc<LiveTransformSnapshot>>,
     metrics: Arc<RuntimeMetrics>,
@@ -1326,6 +1336,9 @@ impl SourceSink for ServerSourceSink {
     }
 
     fn send_metrics(&self, otlp_payload: Bytes) -> bool {
+        if let Some(ref cold) = self.cold_tap {
+            let _ = cold.try_enqueue_metrics(otlp_payload.clone());
+        }
         let epoch_ns = unix_now_ns();
         let now_ms = epoch_ns / 1_000_000;
         let now_secs = epoch_ns / 1_000_000_000;
@@ -1796,6 +1809,7 @@ fn build_ingress_context(
     ingest_tx: TraceIngestRouter,
     log_ingest_tx: LogIngestRouter,
     exporter: HotExporterHandle,
+    cold_tap: Option<ColdTapHandle>,
     cardinality: Arc<CardinalityFirewall>,
     transform_rx: watch::Receiver<Arc<LiveTransformSnapshot>>,
     peer_mesh: Arc<PeerMesh>,
@@ -1806,6 +1820,7 @@ fn build_ingress_context(
         ingest_tx,
         log_ingest_tx,
         exporter,
+        cold_tap,
         cardinality,
         transform_rx,
         peer_mesh,
@@ -2056,7 +2071,7 @@ async fn start_with_config_path_inner(
 
     let metrics = Arc::new(RuntimeMetrics::with_shards(shard_count));
     let (ingest_tx, trace_rxs, log_ingest_tx, log_rxs) =
-        init_ingest_routers(&cfg, shard_count, cold_handle, &metrics);
+        init_ingest_routers(&cfg, shard_count, cold_handle.clone(), &metrics);
     let (shutdown_tx, shutdown_rx) = watch::channel(false);
     let (engine_tx, engine_policy_rx, logs_tx, logs_cfg_rx) = build_policy_channels(&cfg);
     let initial_transform = LiveTransformSnapshot::build(&cfg)
@@ -2085,6 +2100,7 @@ async fn start_with_config_path_inner(
     let source_sink: Arc<dyn SourceSink> = Arc::new(ServerSourceSink {
         log_ingest_tx: log_ingest_tx.clone(),
         exporter: exporter_handle.clone(),
+        cold_tap: cold_handle.clone(),
         cardinality: Arc::clone(&cardinality),
         transform_rx: transform_rx.clone(),
         metrics: Arc::clone(&metrics),
@@ -2128,6 +2144,7 @@ async fn start_with_config_path_inner(
         ingest_tx,
         log_ingest_tx,
         exporter_handle.clone(),
+        cold_handle,
         Arc::clone(&cardinality),
         transform_rx.clone(),
         Arc::clone(&peer_mesh),
@@ -3203,6 +3220,9 @@ async fn dispatch_otlp_payload(
             }
         }
         ExportKind::Metrics => {
+            if let Some(ref cold) = ctx.cold_tap {
+                let _ = cold.try_enqueue_metrics(payload.clone());
+            }
             let epoch_ns = unix_now_ns();
             let now_ms = epoch_ns / 1_000_000;
             let now_secs = epoch_ns / 1_000_000_000;

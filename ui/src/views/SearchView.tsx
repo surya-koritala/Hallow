@@ -18,7 +18,7 @@ export default function SearchView(props: SearchViewProps) {
   const [endpoint, setEndpoint] = createSignal('');
   const [region, setRegion] = createSignal('');
   const [allowHttp, setAllowHttp] = createSignal(false);
-  const [signal, setSignal] = createSignal<'logs' | 'traces' | 'all'>('logs');
+  const [signal, setSignal] = createSignal<'logs' | 'traces' | 'metrics' | 'all'>('logs');
   const [service, setService] = createSignal('');
   const [traceId, setTraceId] = createSignal('');
   const [minSev, setMinSev] = createSignal(0);
@@ -164,10 +164,13 @@ export default function SearchView(props: SearchViewProps) {
                   name="signal"
                   class="select"
                   value={signal()}
-                  onChange={(e) => setSignal(e.currentTarget.value as 'logs' | 'traces' | 'all')}
+                  onChange={(e) =>
+                    setSignal(e.currentTarget.value as 'logs' | 'traces' | 'metrics' | 'all')
+                  }
                 >
                   <option value="logs">Logs</option>
                   <option value="traces">Traces</option>
+                  <option value="metrics">Metrics</option>
                   <option value="all">All Signals</option>
                 </select>
               </div>
@@ -230,6 +233,7 @@ export default function SearchView(props: SearchViewProps) {
                   <option value="service">Service</option>
                   <option value="severity">Severity</option>
                   <option value="hour">UTC Hour</option>
+                  <option value="metric">Metric Name</option>
                   <option value="span_name">Span Name</option>
                   <option value="status">Trace Status</option>
                 </select>
@@ -460,7 +464,16 @@ export default function SearchView(props: SearchViewProps) {
                           {hit.service_name}
                         </td>
                         <td style="max-inline-size: 420px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap">
-                          <Show when={hit.signal === 'logs'} fallback={<span class="mono">{hit.span_name}</span>}>
+                          <Show
+                            when={hit.signal === 'logs'}
+                            fallback={
+                              <span class="mono">
+                                {hit.signal === 'metrics'
+                                  ? `${hit.metric_name ?? ''}=${hit.metric_value ?? ''}`
+                                  : hit.span_name}
+                              </span>
+                            }
+                          >
                             <StructuredTailSummary body={hit.body} />
                           </Show>
                         </td>

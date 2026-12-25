@@ -7,12 +7,16 @@
 //! or S3 flushes NEVER stall hot OTLP ingestion or cause OOM.
 
 use crate::config::{ColdTapConfig, LogLevel};
+use crate::destinations::push_json_str;
 use crate::obslog::RateLimitedLog;
-use crate::wire::{LogRecordView, SpanView, scan_export_logs_request, scan_export_trace_request};
+use crate::wire::{
+    LogRecordView, SpanView, extract_resource_service_name, read_fixed64, read_len_delimited,
+    read_tag, read_varint, scan_export_logs_request, scan_export_trace_request, skip_field,
+};
 use arrow_array::RecordBatch;
 use arrow_array::builder::{
-    BinaryBuilder, BinaryDictionaryBuilder, FixedSizeBinaryBuilder, Int8Builder, Int64Builder,
-    StringBuilder, StringDictionaryBuilder, TimestampNanosecondBuilder, UInt8Builder,
+    BinaryBuilder, BinaryDictionaryBuilder, FixedSizeBinaryBuilder, Float64Builder, Int8Builder,
+    Int64Builder, StringBuilder, StringDictionaryBuilder, TimestampNanosecondBuilder, UInt8Builder,
     UInt16Builder,
 };
 use arrow_array::types::Int32Type;
@@ -36,6 +40,10 @@ use tokio::sync::{OwnedSemaphorePermit, Semaphore, mpsc};
 use tokio::task::JoinHandle;
 
 static COLD_FLUSH_FAIL_LOG: RateLimitedLog = RateLimitedLog::new();
+
+const WIRE_VARINT: u8 = 0;
+const WIRE_I64: u8 = 1;
+const WIRE_LEN: u8 = 2;
 
 /// Errors returned when building Arrow batches, encoding Parquet, or initializing/writing cold storage.
 #[derive(Debug)]
@@ -66,6 +74,8 @@ pub struct ColdTapMetrics {
     pub files_written: AtomicU64,
     pub logs_written: AtomicU64,
     pub log_files_written: AtomicU64,
+    pub metrics_written: AtomicU64,
+    pub metric_files_written: AtomicU64,
     pub raw_bytes: AtomicU64,
     pub parquet_bytes: AtomicU64,
     pub dropped_batches: AtomicU64,
@@ -289,6 +299,597 @@ impl LogArrowBatcher {
             raw_wire_bytes: raw_bytes,
             partition_unix_ns: partition_ns,
         }))
+    }
+}
+
+/// Canonical `DuckDB` / AWS Athena-friendly Arrow schema for 100% lossless raw OTLP metrics.
+pub fn metric_arrow_schema() -> SchemaRef {
+    Arc::new(Schema::new(vec![
+        Field::new(
+            "time_unix_nano",
+            DataType::Timestamp(TimeUnit::Nanosecond, Some("UTC".into())),
+            false,
+        ),
+        Field::new(
+            "service_name",
+            DataType::Dictionary(Box::new(DataType::Int32), Box::new(DataType::Utf8)),
+            false,
+        ),
+        Field::new(
+            "metric_name",
+            DataType::Dictionary(Box::new(DataType::Int32), Box::new(DataType::Utf8)),
+            false,
+        ),
+        Field::new(
+            "metric_type",
+            DataType::Dictionary(Box::new(DataType::Int32), Box::new(DataType::Utf8)),
+            false,
+        ),
+        Field::new("value", DataType::Float64, false),
+        Field::new("labels_json", DataType::Utf8, false),
+        Field::new("raw_otlp_metric", DataType::Binary, false),
+    ]))
+}
+
+#[derive(Clone, Copy)]
+enum MetricDataKind {
+    Gauge,
+    Sum,
+    Histogram,
+    ExpHistogram,
+    Summary,
+}
+
+impl MetricDataKind {
+    const fn as_str(self) -> &'static str {
+        match self {
+            Self::Gauge => "gauge",
+            Self::Sum => "sum",
+            Self::Histogram => "histogram",
+            Self::ExpHistogram => "exp_histogram",
+            Self::Summary => "summary",
+        }
+    }
+
+    const fn attr_field_num(self) -> u32 {
+        match self {
+            Self::Gauge | Self::Sum | Self::Summary => 7,
+            Self::Histogram => 9,
+            Self::ExpHistogram => 1,
+        }
+    }
+}
+
+struct DecodedMetricPoint {
+    time_unix_nano: u64,
+    value: f64,
+    labels_json: String,
+}
+
+fn decode_metric_datapoint(dp: &[u8], kind: MetricDataKind) -> Option<DecodedMetricPoint> {
+    let attr_field = kind.attr_field_num();
+    let mut start_ts = 0u64;
+    let mut ts = 0u64;
+    let mut num_val = 0.0f64;
+    let mut count = 0u64;
+    let mut sum: Option<f64> = None;
+    let mut labels = String::from("{");
+    let mut label_count = 0usize;
+
+    let mut pos = 0usize;
+    while pos < dp.len() {
+        let (fnum, wt) = read_tag(dp, &mut pos).ok()?;
+        match (kind, fnum, wt) {
+            (_, 2, WIRE_I64) => start_ts = read_fixed64(dp, &mut pos).ok()?,
+            (_, 3, WIRE_I64) => ts = read_fixed64(dp, &mut pos).ok()?,
+            (MetricDataKind::Gauge | MetricDataKind::Sum, 4, WIRE_I64) => {
+                num_val = f64::from_bits(read_fixed64(dp, &mut pos).ok()?);
+            }
+            (MetricDataKind::Gauge | MetricDataKind::Sum, 6, WIRE_I64) => {
+                let bits = read_fixed64(dp, &mut pos).ok()?;
+                #[allow(clippy::cast_precision_loss)]
+                {
+                    num_val = i64::from_ne_bytes(bits.to_ne_bytes()) as f64;
+                }
+            }
+            (
+                MetricDataKind::Histogram | MetricDataKind::ExpHistogram | MetricDataKind::Summary,
+                4,
+                WIRE_I64,
+            ) => {
+                count = read_fixed64(dp, &mut pos).ok()?;
+            }
+            (
+                MetricDataKind::Histogram | MetricDataKind::ExpHistogram | MetricDataKind::Summary,
+                5,
+                WIRE_I64,
+            ) => {
+                sum = Some(f64::from_bits(read_fixed64(dp, &mut pos).ok()?));
+            }
+            (_, f, WIRE_LEN) if f == attr_field => {
+                let kv = read_len_delimited(dp, &mut pos).ok()?;
+                append_otlp_kv_json(kv, &mut labels, &mut label_count);
+            }
+            _ => skip_field(dp, &mut pos, wt).ok()?,
+        }
+    }
+    labels.push('}');
+
+    let time_unix_nano = if ts > 0 { ts } else { start_ts };
+    #[allow(clippy::cast_precision_loss)]
+    let value = match kind {
+        MetricDataKind::Gauge | MetricDataKind::Sum => num_val,
+        MetricDataKind::Histogram | MetricDataKind::ExpHistogram | MetricDataKind::Summary => {
+            sum.unwrap_or(count as f64)
+        }
+    };
+
+    Some(DecodedMetricPoint {
+        time_unix_nano,
+        value,
+        labels_json: labels,
+    })
+}
+
+fn append_otlp_kv_json(kv: &[u8], out: &mut String, count: &mut usize) {
+    let mut key: &[u8] = &[];
+    let mut val_raw: Option<&[u8]> = None;
+    let mut pos = 0usize;
+    while pos < kv.len() {
+        let Ok((fnum, wt)) = read_tag(kv, &mut pos) else {
+            return;
+        };
+        match (fnum, wt) {
+            (1, WIRE_LEN) => {
+                let Ok(k) = read_len_delimited(kv, &mut pos) else {
+                    return;
+                };
+                key = k;
+            }
+            (2, WIRE_LEN) => {
+                let Ok(v) = read_len_delimited(kv, &mut pos) else {
+                    return;
+                };
+                val_raw = Some(v);
+            }
+            _ => {
+                if skip_field(kv, &mut pos, wt).is_err() {
+                    return;
+                }
+            }
+        }
+    }
+    if key.is_empty() {
+        return;
+    }
+    if *count > 0 {
+        out.push(',');
+    }
+    let key_str = String::from_utf8_lossy(key);
+    push_json_str(out, key_str.as_ref());
+    out.push(':');
+    match val_raw {
+        Some(av) => push_otlp_any_value_json(av, out),
+        None => out.push_str("null"),
+    }
+    *count += 1;
+}
+
+fn push_otlp_any_value_json(av: &[u8], out: &mut String) {
+    use std::fmt::Write as _;
+
+    let mut pos = 0usize;
+    while pos < av.len() {
+        let Ok((fnum, wt)) = read_tag(av, &mut pos) else {
+            break;
+        };
+        match (fnum, wt) {
+            (1, WIRE_LEN) => {
+                if let Ok(s) = read_len_delimited(av, &mut pos) {
+                    push_json_str(out, &String::from_utf8_lossy(s));
+                    return;
+                }
+                break;
+            }
+            (2, WIRE_VARINT) => {
+                if let Ok(v) = read_varint(av, &mut pos) {
+                    out.push_str(if v == 0 { "false" } else { "true" });
+                    return;
+                }
+                break;
+            }
+            (3, WIRE_VARINT) => {
+                if let Ok(v) = read_varint(av, &mut pos) {
+                    let _ = write!(out, "{}", i64::from_ne_bytes(v.to_ne_bytes()));
+                    return;
+                }
+                break;
+            }
+            (4, WIRE_I64) => {
+                if let Ok(bits) = read_fixed64(av, &mut pos) {
+                    let f = f64::from_bits(bits);
+                    if f.is_finite() {
+                        let _ = write!(out, "{f}");
+                    } else {
+                        out.push_str("null");
+                    }
+                    return;
+                }
+                break;
+            }
+            (7, WIRE_LEN) => {
+                if let Ok(b) = read_len_delimited(av, &mut pos) {
+                    const HEX: &[u8; 16] = b"0123456789abcdef";
+                    out.push('"');
+                    for &byte in b {
+                        out.push(HEX[(byte >> 4) as usize] as char);
+                        out.push(HEX[(byte & 0x0F) as usize] as char);
+                    }
+                    out.push('"');
+                    return;
+                }
+                break;
+            }
+            _ => {
+                if skip_field(av, &mut pos, wt).is_err() {
+                    break;
+                }
+            }
+        }
+    }
+    out.push_str("null");
+}
+
+/// Streaming, bounded-memory Arrow `RecordBatch` builder for 100% of raw ingested OTLP metrics.
+pub struct MetricArrowBatcher {
+    schema: SchemaRef,
+    max_rows: usize,
+    max_bytes: usize,
+    flush_interval: Duration,
+    row_count: usize,
+    approx_bytes: usize,
+    first_metric_at: Option<Instant>,
+    min_ts_unix_ns: u64,
+    time_unix_nano: TimestampNanosecondBuilder,
+    service_name: StringDictionaryBuilder<Int32Type>,
+    metric_name: StringDictionaryBuilder<Int32Type>,
+    metric_type: StringDictionaryBuilder<Int32Type>,
+    value: Float64Builder,
+    labels_json: StringBuilder,
+    raw_otlp_metric: BinaryBuilder,
+}
+
+impl fmt::Debug for MetricArrowBatcher {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("MetricArrowBatcher")
+            .field("max_rows", &self.max_rows)
+            .field("max_bytes", &self.max_bytes)
+            .field("row_count", &self.row_count)
+            .finish_non_exhaustive()
+    }
+}
+
+impl MetricArrowBatcher {
+    /// Construct a new bounded Arrow metrics batcher sized cleanly to `max_rows` / `max_bytes`.
+    pub fn new(max_rows: usize, max_bytes: usize, flush_interval: Duration) -> Self {
+        let max_rows = max_rows.max(1);
+        let max_bytes = max_bytes.max(1024);
+        let cap = max_rows.clamp(1, 32_768);
+        let data_cap = (max_bytes / 2).clamp(4096, 16 * 1024 * 1024);
+        Self {
+            schema: metric_arrow_schema(),
+            max_rows,
+            max_bytes,
+            flush_interval,
+            row_count: 0,
+            approx_bytes: 0,
+            first_metric_at: None,
+            min_ts_unix_ns: 0,
+            time_unix_nano: TimestampNanosecondBuilder::with_capacity(cap).with_timezone("UTC"),
+            service_name: StringDictionaryBuilder::with_capacity(cap, 64, 1024),
+            metric_name: StringDictionaryBuilder::with_capacity(cap, 256, 4096),
+            metric_type: StringDictionaryBuilder::with_capacity(cap, 8, 64),
+            value: Float64Builder::with_capacity(cap),
+            labels_json: StringBuilder::with_capacity(cap, data_cap),
+            raw_otlp_metric: BinaryBuilder::with_capacity(cap, data_cap),
+        }
+    }
+
+    fn reset_builders(&mut self) {
+        let cap = self.max_rows.clamp(1, 32_768);
+        let data_cap = (self.max_bytes / 2).clamp(4096, 16 * 1024 * 1024);
+        self.time_unix_nano = TimestampNanosecondBuilder::with_capacity(cap).with_timezone("UTC");
+        self.service_name = StringDictionaryBuilder::with_capacity(cap, 64, 1024);
+        self.metric_name = StringDictionaryBuilder::with_capacity(cap, 256, 4096);
+        self.metric_type = StringDictionaryBuilder::with_capacity(cap, 8, 64);
+        self.value = Float64Builder::with_capacity(cap);
+        self.labels_json = StringBuilder::with_capacity(cap, data_cap);
+        self.raw_otlp_metric = BinaryBuilder::with_capacity(cap, data_cap);
+    }
+
+    /// Number of metric datapoints currently accumulated in this batch.
+    #[inline]
+    pub const fn row_count(&self) -> usize {
+        self.row_count
+    }
+
+    /// Returns `true` when no metric datapoints are currently accumulated.
+    #[inline]
+    pub const fn is_empty(&self) -> bool {
+        self.row_count == 0
+    }
+
+    /// Returns `true` when any flush trigger (`max_rows`, `max_bytes`, or `flush_interval`) fires.
+    #[inline]
+    pub fn should_flush(&self, now: Instant) -> bool {
+        if self.row_count == 0 {
+            return false;
+        }
+        if self.row_count >= self.max_rows || self.approx_bytes >= self.max_bytes {
+            return true;
+        }
+        self.first_metric_at
+            .is_some_and(|first| now.saturating_duration_since(first) >= self.flush_interval)
+    }
+
+    /// Parse raw OTLP `ExportMetricsServiceRequest` wire bytes and append every datapoint into
+    /// the columnar Arrow builders. Returns the number of datapoints appended.
+    pub fn push_otlp_metrics_wire(&mut self, payload: &[u8]) -> usize {
+        self.push_otlp_metrics_wire_at(payload, Instant::now())
+    }
+
+    fn push_otlp_metrics_wire_at(&mut self, payload: &[u8], now: Instant) -> usize {
+        let mut pushed = 0usize;
+        let mut pos = 0usize;
+        while pos < payload.len() {
+            let Ok((fnum, wt)) = read_tag(payload, &mut pos) else {
+                break;
+            };
+            if fnum == 1 && wt == WIRE_LEN {
+                let Ok(rm_bytes) = read_len_delimited(payload, &mut pos) else {
+                    break;
+                };
+                pushed += self.push_resource_metrics(rm_bytes, now);
+            } else if skip_field(payload, &mut pos, wt).is_err() {
+                break;
+            }
+        }
+        pushed
+    }
+
+    fn push_resource_metrics(&mut self, rm_bytes: &[u8], now: Instant) -> usize {
+        let mut service_name: &[u8] = &[];
+        let mut pos = 0usize;
+        while pos < rm_bytes.len() {
+            let Ok((fnum, wt)) = read_tag(rm_bytes, &mut pos) else {
+                return 0;
+            };
+            if fnum == 1 && wt == WIRE_LEN {
+                let Ok(res_bytes) = read_len_delimited(rm_bytes, &mut pos) else {
+                    return 0;
+                };
+                if let Ok(svc) = extract_resource_service_name(res_bytes)
+                    && !svc.is_empty()
+                {
+                    service_name = svc;
+                }
+            } else if skip_field(rm_bytes, &mut pos, wt).is_err() {
+                return 0;
+            }
+        }
+
+        let svc_str = std::str::from_utf8(service_name)
+            .ok()
+            .filter(|s| !s.is_empty())
+            .unwrap_or("unknown");
+
+        let mut pushed = 0usize;
+        pos = 0;
+        while pos < rm_bytes.len() {
+            let Ok((fnum, wt)) = read_tag(rm_bytes, &mut pos) else {
+                break;
+            };
+            if fnum == 2 && wt == WIRE_LEN {
+                let Ok(sm_bytes) = read_len_delimited(rm_bytes, &mut pos) else {
+                    break;
+                };
+                pushed += self.push_scope_metrics(sm_bytes, svc_str, now);
+            } else if skip_field(rm_bytes, &mut pos, wt).is_err() {
+                break;
+            }
+        }
+        pushed
+    }
+
+    fn push_scope_metrics(&mut self, sm_bytes: &[u8], service_name: &str, now: Instant) -> usize {
+        let mut pushed = 0usize;
+        let mut pos = 0usize;
+        while pos < sm_bytes.len() {
+            let Ok((fnum, wt)) = read_tag(sm_bytes, &mut pos) else {
+                break;
+            };
+            if fnum == 2 && wt == WIRE_LEN {
+                let Ok(raw_metric) = read_len_delimited(sm_bytes, &mut pos) else {
+                    break;
+                };
+                pushed += self.push_metric_wire(raw_metric, service_name, now);
+            } else if skip_field(sm_bytes, &mut pos, wt).is_err() {
+                break;
+            }
+        }
+        pushed
+    }
+
+    fn push_metric_wire(&mut self, raw_metric: &[u8], service_name: &str, now: Instant) -> usize {
+        let mut raw_name: &[u8] = &[];
+        let mut pos = 0usize;
+        while pos < raw_metric.len() {
+            let Ok((fnum, wt)) = read_tag(raw_metric, &mut pos) else {
+                return 0;
+            };
+            if fnum == 1 && wt == WIRE_LEN {
+                let Ok(name_bytes) = read_len_delimited(raw_metric, &mut pos) else {
+                    return 0;
+                };
+                raw_name = name_bytes;
+            } else if skip_field(raw_metric, &mut pos, wt).is_err() {
+                return 0;
+            }
+        }
+        let metric_name = std::str::from_utf8(raw_name)
+            .ok()
+            .filter(|s| !s.is_empty())
+            .unwrap_or("unknown");
+
+        let mut pushed = 0usize;
+        pos = 0;
+        while pos < raw_metric.len() {
+            let Ok((fnum, wt)) = read_tag(raw_metric, &mut pos) else {
+                break;
+            };
+            let kind = match (fnum, wt) {
+                (5, WIRE_LEN) => Some(MetricDataKind::Gauge),
+                (7, WIRE_LEN) => Some(MetricDataKind::Sum),
+                (9, WIRE_LEN) => Some(MetricDataKind::Histogram),
+                (10, WIRE_LEN) => Some(MetricDataKind::ExpHistogram),
+                (11, WIRE_LEN) => Some(MetricDataKind::Summary),
+                _ => None,
+            };
+            if let Some(data_kind) = kind {
+                let Ok(container) = read_len_delimited(raw_metric, &mut pos) else {
+                    break;
+                };
+                pushed += self.push_metric_container(
+                    container,
+                    data_kind,
+                    service_name,
+                    metric_name,
+                    raw_metric,
+                    now,
+                );
+            } else if skip_field(raw_metric, &mut pos, wt).is_err() {
+                break;
+            }
+        }
+        pushed
+    }
+
+    fn push_metric_container(
+        &mut self,
+        container: &[u8],
+        kind: MetricDataKind,
+        service_name: &str,
+        metric_name: &str,
+        raw_metric: &[u8],
+        now: Instant,
+    ) -> usize {
+        let mut pushed = 0usize;
+        let mut pos = 0usize;
+        while pos < container.len() {
+            let Ok((fnum, wt)) = read_tag(container, &mut pos) else {
+                break;
+            };
+            if fnum == 1 && wt == WIRE_LEN {
+                let Ok(dp_bytes) = read_len_delimited(container, &mut pos) else {
+                    break;
+                };
+                if let Some(pt) = decode_metric_datapoint(dp_bytes, kind) {
+                    self.append_metric_point(service_name, metric_name, kind, &pt, raw_metric, now);
+                    pushed += 1;
+                }
+            } else if skip_field(container, &mut pos, wt).is_err() {
+                break;
+            }
+        }
+        pushed
+    }
+
+    fn append_metric_point(
+        &mut self,
+        service_name: &str,
+        metric_name: &str,
+        kind: MetricDataKind,
+        pt: &DecodedMetricPoint,
+        raw_metric: &[u8],
+        now: Instant,
+    ) {
+        if self.first_metric_at.is_none() {
+            self.first_metric_at = Some(now);
+            self.min_ts_unix_ns = pt.time_unix_nano;
+        } else if pt.time_unix_nano > 0
+            && (self.min_ts_unix_ns == 0 || pt.time_unix_nano < self.min_ts_unix_ns)
+        {
+            self.min_ts_unix_ns = pt.time_unix_nano;
+        }
+
+        let ts_i64 = i64::try_from(pt.time_unix_nano).unwrap_or(i64::MAX);
+        self.time_unix_nano.append_value(ts_i64);
+        self.service_name.append_value(service_name);
+        self.metric_name.append_value(metric_name);
+        self.metric_type.append_value(kind.as_str());
+        self.value.append_value(pt.value);
+        self.labels_json.append_value(&pt.labels_json);
+        self.raw_otlp_metric.append_value(raw_metric);
+
+        self.row_count += 1;
+        self.approx_bytes = self.approx_bytes.saturating_add(
+            48 + service_name.len() + metric_name.len() + pt.labels_json.len() + raw_metric.len(),
+        );
+    }
+
+    /// Finish the current columnar metrics batch into an Apache Arrow `RecordBatch` and reset.
+    ///
+    /// # Errors
+    /// Returns [`ColdTapError::Arrow`] if Arrow construction fails.
+    pub fn finish_batch(
+        &mut self,
+        fallback_unix_ns: u64,
+    ) -> Result<Option<FlushedSpanBatch>, ColdTapError> {
+        if self.row_count == 0 {
+            return Ok(None);
+        }
+        let rows = self.row_count;
+        let raw_bytes = self.approx_bytes as u64;
+        let partition_ns = if self.min_ts_unix_ns > 0 {
+            self.min_ts_unix_ns
+        } else {
+            fallback_unix_ns
+        };
+
+        let columns: Vec<arrow_array::ArrayRef> = vec![
+            Arc::new(self.time_unix_nano.finish()),
+            Arc::new(self.service_name.finish()),
+            Arc::new(self.metric_name.finish()),
+            Arc::new(self.metric_type.finish()),
+            Arc::new(self.value.finish()),
+            Arc::new(self.labels_json.finish()),
+            Arc::new(self.raw_otlp_metric.finish()),
+        ];
+
+        self.row_count = 0;
+        self.approx_bytes = 0;
+        self.first_metric_at = None;
+        self.min_ts_unix_ns = 0;
+        self.reset_builders();
+
+        let batch = RecordBatch::try_new(Arc::clone(&self.schema), columns)
+            .map_err(|e| ColdTapError::Arrow(e.to_string()))?;
+        Ok(Some(FlushedSpanBatch {
+            batch,
+            row_count: rows,
+            raw_wire_bytes: raw_bytes,
+            partition_unix_ns: partition_ns,
+        }))
+    }
+
+    /// Finish the current columnar metrics batch into `(RecordBatch, partition_unix_ns)` and reset.
+    ///
+    /// # Errors
+    /// Returns [`ColdTapError::Arrow`] if Arrow construction fails.
+    pub fn finish(&mut self) -> Result<Option<(RecordBatch, u64)>, ColdTapError> {
+        Ok(self
+            .finish_batch(unix_now_ns())?
+            .map(|flushed| (flushed.batch, flushed.partition_unix_ns)))
     }
 }
 
@@ -629,7 +1230,8 @@ pub fn format_partition_key(
     )
 }
 
-/// Format Hive/Athena UTC time-partitioned Parquet object key for any signal directory (`traces` | `logs`):
+/// Format Hive/Athena UTC time-partitioned Parquet object key for any signal directory
+/// (`traces` | `logs` | `metrics`):
 /// `[<prefix>/]<signal_dir>/year=YYYY/month=MM/day=DD/hour=HH/<node_id>-<unix_ms>-<seq:06>.parquet`.
 pub fn format_signal_partition_key(
     prefix: &str,
@@ -772,6 +1374,7 @@ pub fn build_object_store(
 enum ColdSignalKind {
     Traces,
     Logs,
+    Metrics,
 }
 
 #[derive(Debug)]
@@ -799,6 +1402,11 @@ impl ColdTapHandle {
     /// Non-blocking zero-copy enqueue for 100% lossless raw OTLP logs archival.
     pub fn try_enqueue_logs(&self, wire_bytes: Bytes) -> bool {
         self.try_enqueue_kind(ColdSignalKind::Logs, wire_bytes)
+    }
+
+    /// Non-blocking zero-copy enqueue for 100% lossless raw OTLP metrics archival.
+    pub fn try_enqueue_metrics(&self, payload: Bytes) -> bool {
+        self.try_enqueue_kind(ColdSignalKind::Metrics, payload)
     }
 
     fn try_enqueue_kind(&self, kind: ColdSignalKind, wire_bytes: Bytes) -> bool {
@@ -865,6 +1473,81 @@ fn spawn_parquet_encoder_thread(
     (handle.as_ref().map(|_| enc_tx), handle)
 }
 
+struct ColdBatchers {
+    spans: SpanArrowBatcher,
+    logs: LogArrowBatcher,
+    metrics: MetricArrowBatcher,
+}
+
+impl ColdBatchers {
+    fn new(max_rows: usize, max_bytes: usize, flush_dur: Duration) -> Self {
+        Self {
+            spans: SpanArrowBatcher::new(max_rows, max_bytes, flush_dur),
+            logs: LogArrowBatcher::new(max_rows, max_bytes, flush_dur),
+            metrics: MetricArrowBatcher::new(max_rows, max_bytes, flush_dur),
+        }
+    }
+
+    async fn ingest_job(&mut self, job: ColdBatchJob, ctx: &mut ColdFlushCtx, prefix: &str) {
+        let now = Instant::now();
+        match job.kind {
+            ColdSignalKind::Traces => {
+                let _ = scan_export_trace_request(&job.wire_bytes, |span| {
+                    let _ = self.spans.push_span(&span, now);
+                });
+                drop(job);
+                if self.spans.should_flush(now)
+                    && let Ok(Some(flushed)) = self.spans.finish_batch(unix_now_ns())
+                {
+                    ctx.spawn_flush(flushed, ColdSignalKind::Traces, prefix)
+                        .await;
+                }
+            }
+            ColdSignalKind::Logs => {
+                let _ = scan_export_logs_request(&job.wire_bytes, |log| {
+                    self.logs.push_log(&log, now);
+                });
+                drop(job);
+                if self.logs.should_flush(now)
+                    && let Ok(Some(flushed)) = self.logs.finish_batch(unix_now_ns())
+                {
+                    ctx.spawn_flush(flushed, ColdSignalKind::Logs, prefix).await;
+                }
+            }
+            ColdSignalKind::Metrics => {
+                let _ = self.metrics.push_otlp_metrics_wire_at(&job.wire_bytes, now);
+                drop(job);
+                if self.metrics.should_flush(now)
+                    && let Ok(Some(flushed)) = self.metrics.finish_batch(unix_now_ns())
+                {
+                    ctx.spawn_flush(flushed, ColdSignalKind::Metrics, prefix)
+                        .await;
+                }
+            }
+        }
+    }
+
+    async fn flush_due(&mut self, now: Instant, force: bool, ctx: &mut ColdFlushCtx, prefix: &str) {
+        if (force && self.spans.row_count() > 0 || self.spans.should_flush(now))
+            && let Ok(Some(flushed)) = self.spans.finish_batch(unix_now_ns())
+        {
+            ctx.spawn_flush(flushed, ColdSignalKind::Traces, prefix)
+                .await;
+        }
+        if (force && self.logs.row_count() > 0 || self.logs.should_flush(now))
+            && let Ok(Some(flushed)) = self.logs.finish_batch(unix_now_ns())
+        {
+            ctx.spawn_flush(flushed, ColdSignalKind::Logs, prefix).await;
+        }
+        if (force && !self.metrics.is_empty() || self.metrics.should_flush(now))
+            && let Ok(Some(flushed)) = self.metrics.finish_batch(unix_now_ns())
+        {
+            ctx.spawn_flush(flushed, ColdSignalKind::Metrics, prefix)
+                .await;
+        }
+    }
+}
+
 /// Spawn the cold archival worker with an injected `ObjectStore` (ideal for chaos/failure testing).
 pub fn spawn_cold_tap_with_store(
     cfg: ColdTapConfig,
@@ -880,8 +1563,7 @@ pub fn spawn_cold_tap_with_store(
     let handle = tokio::spawn(async move {
         let max_bytes = usize::try_from(cfg.max_bytes.as_u64()).unwrap_or(32 * 1024 * 1024);
         let flush_dur = cfg.flush_interval.as_duration();
-        let mut span_batcher = SpanArrowBatcher::new(cfg.max_rows, max_bytes, flush_dur);
-        let mut log_batcher = LogArrowBatcher::new(cfg.max_rows, max_bytes, flush_dur);
+        let mut batchers = ColdBatchers::new(cfg.max_rows, max_bytes, flush_dur);
         let mut tick = tokio::time::interval(
             (flush_dur / 4).clamp(Duration::from_millis(50), Duration::from_secs(1)),
         );
@@ -905,60 +1587,17 @@ pub fn spawn_cold_tap_with_store(
             tokio::select! {
                 maybe_job = rx.recv() => {
                     let Some(job) = maybe_job else { break };
-                    let now = Instant::now();
-                    match job.kind {
-                        ColdSignalKind::Traces => {
-                            let _ = scan_export_trace_request(&job.wire_bytes, |span| {
-                                let _ = span_batcher.push_span(&span, now);
-                            });
-                            drop(job);
-                            if span_batcher.should_flush(now)
-                                && let Ok(Some(flushed)) = span_batcher.finish_batch(unix_now_ns())
-                            {
-                                ctx.spawn_flush(flushed, ColdSignalKind::Traces, &prefix).await;
-                            }
-                        }
-                        ColdSignalKind::Logs => {
-                            let _ = scan_export_logs_request(&job.wire_bytes, |log| {
-                                log_batcher.push_log(&log, now);
-                            });
-                            drop(job);
-                            if log_batcher.should_flush(now)
-                                && let Ok(Some(flushed)) = log_batcher.finish_batch(unix_now_ns())
-                            {
-                                ctx.spawn_flush(flushed, ColdSignalKind::Logs, &prefix).await;
-                            }
-                        }
-                    }
+                    batchers.ingest_job(job, &mut ctx, &prefix).await;
                 }
                 _ = tick.tick() => {
-                    let now = Instant::now();
-                    if span_batcher.should_flush(now)
-                        && let Ok(Some(flushed)) = span_batcher.finish_batch(unix_now_ns())
-                    {
-                        ctx.spawn_flush(flushed, ColdSignalKind::Traces, &prefix).await;
-                    }
-                    if log_batcher.should_flush(now)
-                        && let Ok(Some(flushed)) = log_batcher.finish_batch(unix_now_ns())
-                    {
-                        ctx.spawn_flush(flushed, ColdSignalKind::Logs, &prefix).await;
-                    }
+                    batchers.flush_due(Instant::now(), false, &mut ctx, &prefix).await;
                 }
             }
         }
 
-        if span_batcher.row_count() > 0
-            && let Ok(Some(flushed)) = span_batcher.finish_batch(unix_now_ns())
-        {
-            ctx.spawn_flush(flushed, ColdSignalKind::Traces, &prefix)
-                .await;
-        }
-        if log_batcher.row_count() > 0
-            && let Ok(Some(flushed)) = log_batcher.finish_batch(unix_now_ns())
-        {
-            ctx.spawn_flush(flushed, ColdSignalKind::Logs, &prefix)
-                .await;
-        }
+        batchers
+            .flush_due(Instant::now(), true, &mut ctx, &prefix)
+            .await;
         for t in ctx.in_flight_tasks {
             let _ = t.await;
         }
@@ -1008,6 +1647,7 @@ impl ColdFlushCtx {
         let signal_dir = match kind {
             ColdSignalKind::Traces => "traces",
             ColdSignalKind::Logs => "logs",
+            ColdSignalKind::Metrics => "metrics",
         };
         let key = format_signal_partition_key(
             prefix,
@@ -1068,24 +1708,13 @@ impl ColdFlushCtx {
             )
             .await
             {
-                match kind {
-                    ColdSignalKind::Traces => {
-                        metrics
-                            .spans_written
-                            .fetch_add(flushed.row_count as u64, Ordering::Relaxed);
-                        metrics.files_written.fetch_add(1, Ordering::Relaxed);
-                    }
-                    ColdSignalKind::Logs => {
-                        metrics
-                            .logs_written
-                            .fetch_add(flushed.row_count as u64, Ordering::Relaxed);
-                        metrics.log_files_written.fetch_add(1, Ordering::Relaxed);
-                    }
-                }
-                metrics
-                    .raw_bytes
-                    .fetch_add(flushed.raw_wire_bytes, Ordering::Relaxed);
-                metrics.parquet_bytes.fetch_add(pq_len, Ordering::Relaxed);
+                record_flush_success(
+                    &metrics,
+                    kind,
+                    flushed.row_count,
+                    flushed.raw_wire_bytes,
+                    pq_len,
+                );
             } else {
                 metrics.failed_flushes.fetch_add(1, Ordering::Relaxed);
                 COLD_FLUSH_FAIL_LOG.emit(
@@ -1100,6 +1729,41 @@ impl ColdFlushCtx {
             }
         }));
     }
+}
+
+fn record_flush_success(
+    metrics: &ColdTapMetrics,
+    kind: ColdSignalKind,
+    row_count: usize,
+    raw_wire_bytes: u64,
+    parquet_bytes: u64,
+) {
+    match kind {
+        ColdSignalKind::Traces => {
+            metrics
+                .spans_written
+                .fetch_add(row_count as u64, Ordering::Relaxed);
+            metrics.files_written.fetch_add(1, Ordering::Relaxed);
+        }
+        ColdSignalKind::Logs => {
+            metrics
+                .logs_written
+                .fetch_add(row_count as u64, Ordering::Relaxed);
+            metrics.log_files_written.fetch_add(1, Ordering::Relaxed);
+        }
+        ColdSignalKind::Metrics => {
+            metrics
+                .metrics_written
+                .fetch_add(row_count as u64, Ordering::Relaxed);
+            metrics.metric_files_written.fetch_add(1, Ordering::Relaxed);
+        }
+    }
+    metrics
+        .raw_bytes
+        .fetch_add(raw_wire_bytes, Ordering::Relaxed);
+    metrics
+        .parquet_bytes
+        .fetch_add(parquet_bytes, Ordering::Relaxed);
 }
 
 async fn put_with_retries(
@@ -1145,10 +1809,24 @@ fn unix_now_ns() -> u64 {
 }
 
 #[cfg(test)]
+#[allow(clippy::unwrap_used, clippy::expect_used)]
 mod tests {
     use super::*;
-    use crate::wire::STATUS_ERROR;
+    use crate::config::{ByteSize, HumanDuration};
+    use crate::wire::{STATUS_ERROR, append_len_field, encode_varint};
+    use arrow_array::cast::AsArray;
+    use arrow_array::{Array, BinaryArray, Float64Array, StringArray};
+    use opentelemetry_proto::tonic::collector::metrics::v1::ExportMetricsServiceRequest;
+    use opentelemetry_proto::tonic::common::v1::{AnyValue, KeyValue, any_value};
+    use opentelemetry_proto::tonic::metrics::v1::{
+        ExponentialHistogram, ExponentialHistogramDataPoint, Gauge, Histogram, HistogramDataPoint,
+        Metric, NumberDataPoint, ResourceMetrics, ScopeMetrics, Sum, Summary, SummaryDataPoint,
+        metric, number_data_point,
+    };
+    use opentelemetry_proto::tonic::resource::v1::Resource;
     use parquet::arrow::arrow_reader::ParquetRecordBatchReaderBuilder;
+    use prost::Message as _;
+    use std::sync::atomic::AtomicUsize;
 
     fn sample_span(idx: u64, is_err: bool) -> SpanView<'static> {
         SpanView {
@@ -1295,5 +1973,600 @@ mod tests {
                 .to_string()
                 .contains("object_store")
         );
+    }
+
+    static COLD_TMP_COUNTER: AtomicUsize = AtomicUsize::new(0);
+
+    fn fresh_cold_temp_dir(tag: &str) -> PathBuf {
+        let id = COLD_TMP_COUNTER.fetch_add(1, Ordering::Relaxed);
+        let dir =
+            std::env::temp_dir().join(format!("hallow-cold-{tag}-{}-{id}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    fn kv_str(k: &str, v: &str) -> KeyValue {
+        KeyValue {
+            key: k.to_owned(),
+            value: Some(AnyValue {
+                value: Some(any_value::Value::StringValue(v.to_owned())),
+            }),
+            ..Default::default()
+        }
+    }
+
+    fn kv_bool(k: &str, v: bool) -> KeyValue {
+        KeyValue {
+            key: k.to_owned(),
+            value: Some(AnyValue {
+                value: Some(any_value::Value::BoolValue(v)),
+            }),
+            ..Default::default()
+        }
+    }
+
+    fn kv_int(k: &str, v: i64) -> KeyValue {
+        KeyValue {
+            key: k.to_owned(),
+            value: Some(AnyValue {
+                value: Some(any_value::Value::IntValue(v)),
+            }),
+            ..Default::default()
+        }
+    }
+
+    fn kv_double(k: &str, v: f64) -> KeyValue {
+        KeyValue {
+            key: k.to_owned(),
+            value: Some(AnyValue {
+                value: Some(any_value::Value::DoubleValue(v)),
+            }),
+            ..Default::default()
+        }
+    }
+
+    fn kv_bytes(k: &str, v: Vec<u8>) -> KeyValue {
+        KeyValue {
+            key: k.to_owned(),
+            value: Some(AnyValue {
+                value: Some(any_value::Value::BytesValue(v)),
+            }),
+            ..Default::default()
+        }
+    }
+
+    #[allow(clippy::too_many_lines)]
+    fn build_full_metrics_request(service: &str, base_ts_ns: u64) -> Vec<u8> {
+        let req = ExportMetricsServiceRequest {
+            resource_metrics: vec![ResourceMetrics {
+                resource: Some(Resource {
+                    attributes: vec![kv_str("service.name", service)],
+                    dropped_attributes_count: 0,
+                    entity_refs: vec![],
+                }),
+                scope_metrics: vec![ScopeMetrics {
+                    scope: None,
+                    metrics: vec![
+                        // 1. Gauge with as_double + rich attribute types & JSON escaping
+                        Metric {
+                            name: "cpu_utilization".to_owned(),
+                            description: "CPU usage".to_owned(),
+                            unit: "%".to_owned(),
+                            metadata: vec![],
+                            data: Some(metric::Data::Gauge(Gauge {
+                                data_points: vec![
+                                    NumberDataPoint {
+                                        attributes: vec![
+                                            kv_str("env", "prod\"1\\a\n\t"),
+                                            kv_bool("active", true),
+                                            kv_bool("canary", false),
+                                            kv_int("delta", -42),
+                                            kv_double("ratio", 3.5),
+                                            kv_double("nan_val", f64::NAN),
+                                            kv_bytes("bin", vec![0xDE, 0xAD]),
+                                            KeyValue {
+                                                key: "missing_val".to_owned(),
+                                                value: None,
+                                                ..Default::default()
+                                            },
+                                            KeyValue {
+                                                key: String::new(),
+                                                value: Some(AnyValue { value: None }),
+                                                ..Default::default()
+                                            },
+                                        ],
+                                        start_time_unix_nano: base_ts_ns - 1_000,
+                                        time_unix_nano: base_ts_ns + 100,
+                                        exemplars: vec![],
+                                        flags: 0,
+                                        value: Some(number_data_point::Value::AsDouble(72.5)),
+                                    },
+                                    // Gauge with as_int and empty attributes
+                                    NumberDataPoint {
+                                        attributes: vec![],
+                                        start_time_unix_nano: base_ts_ns + 150,
+                                        time_unix_nano: 0, // falls back to start_time_unix_nano
+                                        exemplars: vec![],
+                                        flags: 0,
+                                        value: Some(number_data_point::Value::AsInt(-128)),
+                                    },
+                                ],
+                            })),
+                        },
+                        // 2. Sum with as_int and as_double
+                        Metric {
+                            name: "http_requests_total".to_owned(),
+                            description: String::new(),
+                            unit: "1".to_owned(),
+                            metadata: vec![],
+                            data: Some(metric::Data::Sum(Sum {
+                                data_points: vec![
+                                    NumberDataPoint {
+                                        attributes: vec![
+                                            kv_str("env", "prod"),
+                                            kv_str("method", "POST"),
+                                        ],
+                                        start_time_unix_nano: base_ts_ns,
+                                        time_unix_nano: base_ts_ns + 200,
+                                        exemplars: vec![],
+                                        flags: 0,
+                                        value: Some(number_data_point::Value::AsInt(42)),
+                                    },
+                                    NumberDataPoint {
+                                        attributes: vec![kv_str("method", "GET")],
+                                        start_time_unix_nano: base_ts_ns,
+                                        time_unix_nano: base_ts_ns + 250,
+                                        exemplars: vec![],
+                                        flags: 0,
+                                        value: Some(number_data_point::Value::AsDouble(19.25)),
+                                    },
+                                ],
+                                aggregation_temporality: 2,
+                                is_monotonic: true,
+                            })),
+                        },
+                        // 3. Histogram (with sum AND without sum -> falls back to count)
+                        Metric {
+                            name: "http_duration_ms".to_owned(),
+                            description: String::new(),
+                            unit: "ms".to_owned(),
+                            metadata: vec![],
+                            data: Some(metric::Data::Histogram(Histogram {
+                                data_points: vec![
+                                    HistogramDataPoint {
+                                        attributes: vec![kv_str("route", "/checkout")],
+                                        start_time_unix_nano: base_ts_ns,
+                                        time_unix_nano: base_ts_ns + 300,
+                                        count: 10,
+                                        sum: Some(125.5),
+                                        bucket_counts: vec![2, 5, 3],
+                                        explicit_bounds: vec![10.0, 50.0],
+                                        exemplars: vec![],
+                                        flags: 0,
+                                        min: Some(1.0),
+                                        max: Some(80.0),
+                                    },
+                                    HistogramDataPoint {
+                                        attributes: vec![kv_str("route", "/health")],
+                                        start_time_unix_nano: base_ts_ns,
+                                        time_unix_nano: base_ts_ns + 350,
+                                        count: 7,
+                                        sum: None,
+                                        bucket_counts: vec![7],
+                                        explicit_bounds: vec![],
+                                        exemplars: vec![],
+                                        flags: 0,
+                                        min: None,
+                                        max: None,
+                                    },
+                                ],
+                                aggregation_temporality: 2,
+                            })),
+                        },
+                        // 4. ExponentialHistogram (with sum AND without sum)
+                        Metric {
+                            name: "db_latency_exp".to_owned(),
+                            description: String::new(),
+                            unit: "ms".to_owned(),
+                            metadata: vec![],
+                            data: Some(metric::Data::ExponentialHistogram(ExponentialHistogram {
+                                data_points: vec![
+                                    ExponentialHistogramDataPoint {
+                                        attributes: vec![kv_str("db", "postgres")],
+                                        start_time_unix_nano: base_ts_ns,
+                                        time_unix_nano: base_ts_ns + 400,
+                                        count: 4,
+                                        sum: Some(88.25),
+                                        scale: 2,
+                                        zero_count: 1,
+                                        positive: None,
+                                        negative: None,
+                                        flags: 0,
+                                        exemplars: vec![],
+                                        min: None,
+                                        max: None,
+                                        zero_threshold: 0.0,
+                                    },
+                                    ExponentialHistogramDataPoint {
+                                        attributes: vec![kv_str("db", "redis")],
+                                        start_time_unix_nano: base_ts_ns,
+                                        time_unix_nano: base_ts_ns + 450,
+                                        count: 12,
+                                        sum: None,
+                                        scale: 1,
+                                        zero_count: 0,
+                                        positive: None,
+                                        negative: None,
+                                        flags: 0,
+                                        exemplars: vec![],
+                                        min: None,
+                                        max: None,
+                                        zero_threshold: 0.0,
+                                    },
+                                ],
+                                aggregation_temporality: 2,
+                            })),
+                        },
+                        // 5. Summary (with sum AND with sum=0.0 omitted in proto3 -> falls back to count)
+                        Metric {
+                            name: "rpc_summary".to_owned(),
+                            description: String::new(),
+                            unit: "s".to_owned(),
+                            metadata: vec![],
+                            data: Some(metric::Data::Summary(Summary {
+                                data_points: vec![
+                                    SummaryDataPoint {
+                                        attributes: vec![kv_str("rpc", "Charge")],
+                                        start_time_unix_nano: base_ts_ns,
+                                        time_unix_nano: base_ts_ns + 500,
+                                        count: 5,
+                                        sum: 33.75,
+                                        quantile_values: vec![],
+                                        flags: 0,
+                                    },
+                                    SummaryDataPoint {
+                                        attributes: vec![kv_str("rpc", "Ping")],
+                                        start_time_unix_nano: base_ts_ns,
+                                        time_unix_nano: base_ts_ns + 550,
+                                        count: 9,
+                                        sum: 0.0,
+                                        quantile_values: vec![],
+                                        flags: 0,
+                                    },
+                                ],
+                            })),
+                        },
+                    ],
+                    schema_url: String::new(),
+                }],
+                schema_url: String::new(),
+            }],
+        };
+        req.encode_to_vec()
+    }
+
+    fn dict_str_at(batch: &RecordBatch, col_name: &str, row: usize) -> String {
+        let dict = batch
+            .column_by_name(col_name)
+            .unwrap()
+            .as_dictionary::<Int32Type>();
+        let key = usize::try_from(dict.keys().value(row)).unwrap();
+        let vals = dict
+            .values()
+            .as_any()
+            .downcast_ref::<StringArray>()
+            .unwrap();
+        vals.value(key).to_owned()
+    }
+
+    #[test]
+    #[allow(clippy::too_many_lines)]
+    fn metric_arrow_batcher_all_types_labels_and_zstd_parquet_roundtrip() {
+        let base_ts: u64 = 1_736_935_200_000_000_000;
+        let payload = build_full_metrics_request("payments-api", base_ts);
+
+        let mut batcher = MetricArrowBatcher::new(10, 65_536, Duration::from_secs(5));
+        assert!(batcher.is_empty());
+        assert_eq!(batcher.row_count(), 0);
+        assert!(!batcher.should_flush(Instant::now()));
+        assert!(batcher.finish().unwrap().is_none());
+        assert!(format!("{batcher:?}").contains("MetricArrowBatcher"));
+
+        let pushed = batcher.push_otlp_metrics_wire(&payload);
+        assert_eq!(pushed, 10);
+        assert!(!batcher.is_empty());
+        assert_eq!(batcher.row_count(), 10);
+        assert!(batcher.should_flush(Instant::now()));
+
+        let (batch, partition_ns) = batcher.finish().unwrap().unwrap();
+        assert!(batcher.is_empty());
+        assert_eq!(batcher.row_count(), 0);
+        assert_eq!(partition_ns, base_ts + 100);
+        assert_eq!(batch.num_rows(), 10);
+        assert_eq!(batch.num_columns(), 7);
+        assert_eq!(batch.schema(), metric_arrow_schema());
+
+        // Encode as Zstd Parquet and read back via official Arrow Parquet reader!
+        let pq_bytes = encode_parquet_zstd(&batch, 3).unwrap();
+        let reader = ParquetRecordBatchReaderBuilder::try_new(pq_bytes)
+            .unwrap()
+            .build()
+            .unwrap();
+        let decoded: Vec<RecordBatch> = reader.map(|r| r.unwrap()).collect();
+        assert_eq!(decoded.len(), 1);
+        let rb = &decoded[0];
+        assert_eq!(rb.num_rows(), 10);
+
+        let ts_col = rb
+            .column_by_name("time_unix_nano")
+            .unwrap()
+            .as_primitive::<arrow_array::types::TimestampNanosecondType>();
+        let val_col = rb
+            .column_by_name("value")
+            .unwrap()
+            .as_any()
+            .downcast_ref::<Float64Array>()
+            .unwrap();
+        let labels_col = rb
+            .column_by_name("labels_json")
+            .unwrap()
+            .as_any()
+            .downcast_ref::<StringArray>()
+            .unwrap();
+        let raw_col = rb
+            .column_by_name("raw_otlp_metric")
+            .unwrap()
+            .as_any()
+            .downcast_ref::<BinaryArray>()
+            .unwrap();
+
+        let expected: [(&str, &str, f64, u64); 10] = [
+            ("cpu_utilization", "gauge", 72.5, base_ts + 100),
+            ("cpu_utilization", "gauge", -128.0, base_ts + 150),
+            ("http_requests_total", "sum", 42.0, base_ts + 200),
+            ("http_requests_total", "sum", 19.25, base_ts + 250),
+            ("http_duration_ms", "histogram", 125.5, base_ts + 300),
+            ("http_duration_ms", "histogram", 7.0, base_ts + 350),
+            ("db_latency_exp", "exp_histogram", 88.25, base_ts + 400),
+            ("db_latency_exp", "exp_histogram", 12.0, base_ts + 450),
+            ("rpc_summary", "summary", 33.75, base_ts + 500),
+            ("rpc_summary", "summary", 9.0, base_ts + 550),
+        ];
+
+        for (i, (mname, mtype, exp_val, exp_ts)) in expected.iter().enumerate() {
+            assert_eq!(dict_str_at(rb, "service_name", i), "payments-api");
+            assert_eq!(dict_str_at(rb, "metric_name", i), *mname);
+            assert_eq!(dict_str_at(rb, "metric_type", i), *mtype);
+            assert!((val_col.value(i) - exp_val).abs() < 1e-9, "row {i}");
+            assert_eq!(u64::try_from(ts_col.value(i)).unwrap(), *exp_ts);
+            // Lossless OTLP Metric protobuf bytes must decode cleanly back to original Metric!
+            let decoded_metric = Metric::decode(raw_col.value(i)).unwrap();
+            assert_eq!(decoded_metric.name, *mname);
+        }
+
+        // Verify JSON escaping & scalar AnyValue encoding in labels_json
+        let l0 = labels_col.value(0);
+        assert!(l0.contains(r#""env":"prod\"1\\a\n\t""#));
+        assert!(l0.contains(r#""active":true"#));
+        assert!(l0.contains(r#""canary":false"#));
+        assert!(l0.contains(r#""delta":-42"#));
+        assert!(l0.contains(r#""ratio":3.5"#));
+        assert!(l0.contains(r#""nan_val":null"#));
+        assert!(l0.contains(r#""bin":"dead""#));
+        assert!(l0.contains(r#""missing_val":null"#));
+        assert!(crate::sources::mini_json::for_each_object_field(
+            l0.as_bytes(),
+            |_, _| {}
+        ));
+        assert_eq!(labels_col.value(1), "{}");
+        assert_eq!(labels_col.value(2), r#"{"env":"prod","method":"POST"}"#);
+        assert_eq!(labels_col.value(4), r#"{"route":"/checkout"}"#);
+        assert_eq!(labels_col.value(6), r#"{"db":"postgres"}"#);
+        assert_eq!(labels_col.value(8), r#"{"rpc":"Charge"}"#);
+    }
+
+    #[test]
+    fn metric_arrow_batcher_handles_out_of_order_fields_triggers_and_malformed_wire() {
+        let mut batcher = MetricArrowBatcher::new(100, 1024, Duration::from_secs(5));
+        let t0 = Instant::now();
+
+        // Build out-of-order protobuf: Gauge BEFORE name, ScopeMetrics BEFORE Resource,
+        // unknown fields at every level, unknown AnyValue field -> null, and zero timestamp.
+        let mut unknown_varint = Vec::new();
+        encode_varint(99u64 << 3, &mut unknown_varint);
+        encode_varint(1, &mut unknown_varint);
+
+        let mut kv_unknown_any = Vec::new();
+        append_len_field(1, b"u", &mut kv_unknown_any);
+        append_len_field(2, &unknown_varint, &mut kv_unknown_any);
+        kv_unknown_any.extend_from_slice(&unknown_varint);
+
+        let mut dp = unknown_varint.clone();
+        encode_varint((4u64 << 3) | 1, &mut dp);
+        dp.extend_from_slice(&1.5f64.to_le_bytes());
+        append_len_field(7, &kv_unknown_any, &mut dp);
+
+        let mut gauge = unknown_varint.clone();
+        append_len_field(1, &dp, &mut gauge);
+
+        let mut metric = unknown_varint.clone();
+        append_len_field(5, &gauge, &mut metric); // Gauge BEFORE name (field 1 omitted -> "unknown")
+
+        let mut sm = unknown_varint.clone();
+        append_len_field(2, &metric, &mut sm);
+
+        let mut rm = unknown_varint.clone();
+        append_len_field(2, &sm, &mut rm); // ScopeMetrics BEFORE Resource (and no Resource -> "unknown")
+
+        let mut req = unknown_varint;
+        append_len_field(1, &rm, &mut req);
+
+        assert_eq!(batcher.push_otlp_metrics_wire_at(&req, t0), 1);
+        assert!(!batcher.should_flush(t0));
+        assert!(batcher.should_flush(t0 + Duration::from_secs(6)));
+
+        // Malformed / truncated inputs never panic and push 0 rows
+        assert_eq!(batcher.push_otlp_metrics_wire(b"\xFF\xFF"), 0);
+        assert_eq!(batcher.push_otlp_metrics_wire(&[0x0A, 0x7F]), 0);
+        assert_eq!(batcher.push_otlp_metrics_wire(&[0x0A, 0x02, 0xFF, 0xFF]), 0);
+        assert_eq!(batcher.row_count(), 1);
+
+        let flushed = batcher.finish_batch(999_000).unwrap().unwrap();
+        assert_eq!(flushed.partition_unix_ns, 999_000); // fallback_unix_ns used when ts == 0
+        assert_eq!(dict_str_at(&flushed.batch, "service_name", 0), "unknown");
+        assert_eq!(dict_str_at(&flushed.batch, "metric_name", 0), "unknown");
+        let labels_col = flushed
+            .batch
+            .column_by_name("labels_json")
+            .unwrap()
+            .as_any()
+            .downcast_ref::<StringArray>()
+            .unwrap();
+        assert_eq!(labels_col.value(0), r#"{"u":null}"#);
+
+        // Verify byte-threshold trigger fires when payload exceeds max_bytes (1024),
+        // and earlier timestamp updates min_ts_unix_ns cleanly.
+        let big = build_full_metrics_request("big-svc", 1_736_935_200_000_000_000);
+        assert_eq!(batcher.push_otlp_metrics_wire_at(&big, t0), 10);
+        let earlier = build_full_metrics_request("big-svc", 1_736_930_000_000_000_000);
+        assert_eq!(batcher.push_otlp_metrics_wire_at(&earlier, t0), 10);
+        assert!(batcher.should_flush(t0));
+        let (_, min_ns) = batcher.finish().unwrap().unwrap();
+        assert_eq!(min_ns, 1_736_930_000_000_000_100);
+    }
+
+    fn collect_parquet_files(root: &std::path::Path, out: &mut Vec<PathBuf>) {
+        if let Ok(rd) = std::fs::read_dir(root) {
+            for entry in rd.flatten() {
+                let p = entry.path();
+                if p.is_dir() {
+                    collect_parquet_files(&p, out);
+                } else if p.extension().and_then(|e| e.to_str()) == Some("parquet") {
+                    out.push(p);
+                }
+            }
+        }
+    }
+
+    #[tokio::test]
+    #[allow(clippy::too_many_lines)]
+    async fn live_cold_tap_enqueues_and_flushes_zstd_metric_parquet_and_enforces_backpressure() {
+        let dir = fresh_cold_temp_dir("metrics-live");
+        let ts_day1: u64 = 1_736_935_200_000_000_000; // 2025-01-15T10:00:00Z
+        let ts_day2: u64 = 1_737_036_000_000_000_000; // 2025-01-16T14:00:00Z
+
+        let cfg = ColdTapConfig {
+            enabled: true,
+            destination: format!("file://{}", dir.display()),
+            max_rows: 10,
+            flush_interval: HumanDuration::from_duration(Duration::from_millis(60)),
+            node_id: "metrics-node".to_owned(),
+            ..Default::default()
+        };
+        let (handle, worker) = spawn_cold_tap(cfg).unwrap();
+        let metrics = Arc::clone(handle.metrics());
+
+        // Batch 1 (10 datapoints -> immediate max_rows flush)
+        let p1 = Bytes::from(build_full_metrics_request("svc-a", ts_day1));
+        assert!(handle.try_enqueue_metrics(p1));
+
+        // Batch 2 (1 datapoint -> flushed via timer tick or shutdown drain)
+        let single_req = ExportMetricsServiceRequest {
+            resource_metrics: vec![ResourceMetrics {
+                resource: Some(Resource {
+                    attributes: vec![kv_str("service.name", "svc-b")],
+                    dropped_attributes_count: 0,
+                    entity_refs: vec![],
+                }),
+                scope_metrics: vec![ScopeMetrics {
+                    scope: None,
+                    metrics: vec![Metric {
+                        name: "queue_depth".to_owned(),
+                        description: String::new(),
+                        unit: "1".to_owned(),
+                        metadata: vec![],
+                        data: Some(metric::Data::Gauge(Gauge {
+                            data_points: vec![NumberDataPoint {
+                                attributes: vec![kv_str("tier", "hot")],
+                                start_time_unix_nano: ts_day2,
+                                time_unix_nano: ts_day2 + 50,
+                                exemplars: vec![],
+                                flags: 0,
+                                value: Some(number_data_point::Value::AsDouble(17.0)),
+                            }],
+                        })),
+                    }],
+                    schema_url: String::new(),
+                }],
+                schema_url: String::new(),
+            }],
+        };
+        assert!(handle.try_enqueue_metrics(Bytes::from(single_req.encode_to_vec())));
+
+        // Let timer tick fire once to cover tick-based metric flushing, then enqueue one more
+        // for shutdown-drain coverage.
+        tokio::time::sleep(Duration::from_millis(120)).await;
+        assert!(handle.try_enqueue_metrics(Bytes::from(single_req.encode_to_vec())));
+
+        drop(handle);
+        worker.await.unwrap();
+
+        assert_eq!(metrics.metrics_written.load(Ordering::Relaxed), 12);
+        assert!(metrics.metric_files_written.load(Ordering::Relaxed) >= 2);
+        assert!(metrics.raw_bytes.load(Ordering::Relaxed) > 0);
+        assert!(metrics.parquet_bytes.load(Ordering::Relaxed) > 0);
+        assert_eq!(metrics.failed_flushes.load(Ordering::Relaxed), 0);
+
+        let mut files = Vec::new();
+        collect_parquet_files(&dir.join("metrics"), &mut files);
+        assert_eq!(
+            files.len() as u64,
+            metrics.metric_files_written.load(Ordering::Relaxed)
+        );
+        assert!(files.iter().any(|p| {
+            p.to_string_lossy()
+                .contains("metrics/year=2025/month=01/day=15/hour=10/metrics-node-")
+        }));
+        assert!(files.iter().any(|p| {
+            p.to_string_lossy()
+                .contains("metrics/year=2025/month=01/day=16/hour=14/metrics-node-")
+        }));
+
+        let mut total_rows = 0usize;
+        for f in &files {
+            let raw = Bytes::from(std::fs::read(f).unwrap());
+            let reader = ParquetRecordBatchReaderBuilder::try_new(raw)
+                .unwrap()
+                .build()
+                .unwrap();
+            for rb in reader {
+                let batch = rb.unwrap();
+                assert_eq!(batch.schema(), metric_arrow_schema());
+                total_rows += batch.num_rows();
+            }
+        }
+        assert_eq!(total_rows, 12);
+
+        // Verify byte-budget semaphore drops without stalling when budget is too small
+        let tiny_cfg = ColdTapConfig {
+            enabled: true,
+            destination: format!("file://{}", dir.display()),
+            max_queue_bytes: ByteSize::bytes(8),
+            ..Default::default()
+        };
+        let (tiny_handle, tiny_worker) = spawn_cold_tap(tiny_cfg).unwrap();
+        assert!(!tiny_handle.try_enqueue_metrics(Bytes::from_static(&[1u8; 64])));
+        assert_eq!(
+            tiny_handle
+                .metrics()
+                .dropped_batches
+                .load(Ordering::Relaxed),
+            1
+        );
+        drop(tiny_handle);
+        tiny_worker.await.unwrap();
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

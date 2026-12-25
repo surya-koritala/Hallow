@@ -3884,7 +3884,9 @@
         "google_secops",
         "slack",
         "pagerduty",
-        "webhook"
+        "webhook",
+        "otlp_grpc",
+        "opensearch"
       ],
       "default": "otlp_http",
       "description": "Native enterprise destination wire connector kind."
@@ -3934,7 +3936,8 @@
             "bearer",
             "splunk",
             "api_key",
-            "basic"
+            "basic",
+            "aws_sigv4"
           ],
           "default": "auto",
           "description": "Authentication strategy for outbound requests."
@@ -3985,7 +3988,8 @@
           "enum": [
             "",
             "json_each_row",
-            "row_binary"
+            "row_binary",
+            "arrow_stream"
           ],
           "default": "",
           "description": "Optional wire format override (e.g. json_each_row or native LEB128 row_binary for ClickHouse)."
@@ -4166,6 +4170,11 @@
             "type": "string"
           },
           "description": "Additional custom HTTP headers sent to this destination."
+        },
+        "region": {
+          "type": "string",
+          "default": "",
+          "description": "Optional cloud region override (e.g. AWS OpenSearch Service SigV4 / Kinesis)."
         }
       }
     },

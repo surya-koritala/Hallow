@@ -2,30 +2,36 @@
 //! (`#![forbid(unsafe_code)]`, 0 new crates).
 //!
 //! Encodes OTLP wire batches natively for:
+//! - **OTLP/gRPC (`HTTP/2`)** (`POST /opentelemetry.proto.collector.<signal>.v1.<Svc>/Export`)
 //! - **Splunk HEC** (`POST /services/collector/event`)
 //! - **Datadog** (`POST /api/v2/logs`, `POST /api/v2/series`)
-//! - **Elasticsearch / `OpenSearch`** (`POST /_bulk`)
+//! - **Elasticsearch / `OpenSearch`** (`POST /_bulk`, with native AWS `SigV4` `es`/`aoss` signing)
 //! - **Grafana Loki** (`POST /loki/api/v1/push`)
-//! - **`ClickHouse`** (`POST /?query=INSERT+INTO+<table>+FORMAT+JSONEachRow`)
+//! - **`ClickHouse`** (`POST /?query=INSERT+INTO+<table>+FORMAT+(JSONEachRow|RowBinary|ArrowStream)`)
 //! - **Prometheus Remote Write** (`POST /api/v1/write`, Snappy `prompb.WriteRequest`)
 //! - **Snowflake / `BigQuery` / Microsoft Sentinel / `CrowdStrike` `LogScale` / Google `SecOps` /
 //!   Slack / `PagerDuty` / Generic Webhook / OTLP HTTP**.
 
 use crate::destinations::{
     DestSignal, DestinationConfig, DestinationKind, ExtractedLog, ExtractedMetric,
-    compress_outbound, extract_otlp_logs, extract_otlp_metrics, push_json_str, snappy_compress,
+    compress_outbound, extract_otlp_log_attributes, extract_otlp_logs, extract_otlp_metrics,
+    push_json_str, severity_num_to_text, snappy_compress,
 };
 use crate::sources::collectors::encode_base64;
 use crate::sources::resolve_secret;
 use crate::tls::HallowHttpClient;
-use crate::wire::{append_len_field, encode_varint};
+use crate::wire::{append_len_field, encode_varint, scan_export_logs_request};
+use arrow_array::{RecordBatch, StringArray, UInt8Array, UInt64Array};
+use arrow_schema::{DataType, Field, Schema};
 use bytes::Bytes;
-use http::header::{AUTHORIZATION, CONTENT_ENCODING, CONTENT_TYPE, USER_AGENT};
-use http::{HeaderName, Method, Request, StatusCode};
+use http::header::{AUTHORIZATION, CONTENT_ENCODING, CONTENT_TYPE, HOST, USER_AGENT};
+use http::{HeaderName, Method, Request, StatusCode, Uri};
 use http_body_util::{BodyExt, Full};
+use ring::{digest, hmac};
 use std::collections::BTreeMap;
 use std::fmt::Write as _;
-use std::time::Duration;
+use std::sync::Arc;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 /// Encoded outbound HTTP request ready to transmit to a destination endpoint.
 #[derive(Debug, Clone)]
@@ -76,6 +82,29 @@ pub fn encode_http_destination_batch(
                 content_type: "application/x-protobuf",
                 content_encoding: enc,
                 extra_header: None,
+                body,
+                event_count: 1,
+            })
+        }
+        DestinationKind::OtlpGrpc => {
+            if otlp_payload.is_empty() {
+                return None;
+            }
+            let suffix = match signal {
+                DestSignal::Traces => "/opentelemetry.proto.collector.trace.v1.TraceService/Export",
+                DestSignal::Metrics => {
+                    "/opentelemetry.proto.collector.metrics.v1.MetricsService/Export"
+                }
+                DestSignal::Logs => "/opentelemetry.proto.collector.logs.v1.LogsService/Export",
+            };
+            let uri = append_path_if_missing(&cfg.endpoint, suffix);
+            let (body, grpc_enc) =
+                encode_grpc_frame_with_compression(otlp_payload, &cfg.compression);
+            Some(EncodedHttpBatch {
+                uri,
+                content_type: "application/grpc",
+                content_encoding: None,
+                extra_header: grpc_enc.map(|enc| ("grpc-encoding", enc)),
                 body,
                 event_count: 1,
             })
@@ -144,6 +173,21 @@ pub fn encode_http_destination_batch(
                 event_count: logs.len(),
             })
         }
+        DestinationKind::Opensearch => {
+            let (raw, count) = encode_opensearch_bulk_ndjson(otlp_payload, &cfg.index);
+            if count == 0 {
+                return None;
+            }
+            let (body, enc) = compress_outbound(&cfg.compression, Bytes::from(raw));
+            Some(EncodedHttpBatch {
+                uri: append_path_if_missing(&cfg.endpoint, "/_bulk"),
+                content_type: "application/x-ndjson",
+                content_encoding: enc,
+                extra_header: None,
+                body,
+                event_count: count,
+            })
+        }
         DestinationKind::Loki => {
             let logs = extract_otlp_logs(otlp_payload);
             if logs.is_empty() {
@@ -165,20 +209,24 @@ pub fn encode_http_destination_batch(
             if logs.is_empty() {
                 return None;
             }
-            let is_row_binary = cfg.format.trim().eq_ignore_ascii_case("row_binary");
-            let (raw_bytes, fmt_name, content_type) = if is_row_binary {
-                (
-                    crate::stateful::encode_clickhouse_row_binary(&logs),
-                    "RowBinary",
-                    "application/octet-stream",
-                )
-            } else {
-                (
-                    encode_clickhouse_json_each_row(&logs).into_bytes(),
-                    "JSONEachRow",
-                    "application/x-ndjson",
-                )
-            };
+            let fmt_trim = cfg.format.trim();
+            let (raw_bytes, fmt_name, content_type) =
+                if fmt_trim.eq_ignore_ascii_case("arrow_stream") {
+                    let raw = encode_clickhouse_arrow_stream(&logs).ok()?;
+                    (raw, "ArrowStream", "application/octet-stream")
+                } else if fmt_trim.eq_ignore_ascii_case("row_binary") {
+                    (
+                        crate::stateful::encode_clickhouse_row_binary(&logs),
+                        "RowBinary",
+                        "application/octet-stream",
+                    )
+                } else {
+                    (
+                        encode_clickhouse_json_each_row(&logs).into_bytes(),
+                        "JSONEachRow",
+                        "application/x-ndjson",
+                    )
+                };
             let (body, enc) = compress_outbound(&cfg.compression, Bytes::from(raw_bytes));
             let base = cfg.endpoint.trim_end_matches('/');
             let uri = if base.contains("query=") {
@@ -333,6 +381,366 @@ fn append_path_if_missing(endpoint: &str, default_path: &str) -> String {
         return trimmed.to_owned();
     }
     format!("{trimmed}{default_path}")
+}
+
+/// Wrap an OTLP protobuf payload into a 5-byte gRPC length-prefixed wire frame
+/// (`[compressed_flag: u8, payload_len_be: [u8; 4], payload_bytes...]`), optionally applying
+/// `gzip` message compression (`grpc-encoding: gzip`, compressed flag `0x01`).
+pub fn encode_grpc_frame_with_compression(
+    payload: &[u8],
+    compression: &str,
+) -> (Bytes, Option<&'static str>) {
+    if compression.trim().eq_ignore_ascii_case("gzip") {
+        let mut enc = flate2::write::GzEncoder::new(
+            Vec::with_capacity(payload.len() / 2),
+            flate2::Compression::fast(),
+        );
+        if std::io::Write::write_all(&mut enc, payload).is_ok()
+            && let Ok(compressed) = enc.finish()
+        {
+            let mut out = Vec::with_capacity(5 + compressed.len());
+            out.push(1u8);
+            let len = u32::try_from(compressed.len()).unwrap_or(u32::MAX);
+            out.extend_from_slice(&len.to_be_bytes());
+            out.extend_from_slice(&compressed);
+            return (Bytes::from(out), Some("gzip"));
+        }
+    }
+    let mut out = Vec::with_capacity(5 + payload.len());
+    out.push(0u8);
+    let len = u32::try_from(payload.len()).unwrap_or(u32::MAX);
+    out.extend_from_slice(&len.to_be_bytes());
+    out.extend_from_slice(payload);
+    (Bytes::from(out), None)
+}
+
+/// Encode OTLP log wire bytes into `OpenSearch` `_bulk` NDJSON action + document pairs
+/// containing `@timestamp`, `service`, `severity`, `severity_number`, `trace_id`, `span_id`,
+/// `body`, and `attributes`, supporting dynamic `${service}` / `${severity}` index templates.
+pub fn encode_opensearch_bulk_ndjson(otlp_payload: &[u8], index: &str) -> (String, usize) {
+    let idx = if index.trim().is_empty() {
+        "hallow-logs"
+    } else {
+        index.trim()
+    };
+    let dynamic_idx = crate::expr::has_template_vars(idx);
+    let mut out = String::with_capacity(otlp_payload.len().saturating_mul(2).max(256));
+    let mut count = 0usize;
+
+    let _ = scan_export_logs_request(otlp_payload, |rec| {
+        count += 1;
+        let ts_ns = if rec.time_unix_nano > 0 {
+            rec.time_unix_nano
+        } else {
+            rec.observed_time_unix_nano
+        };
+        let svc = if rec.service_name.is_empty() {
+            "unknown".to_owned()
+        } else {
+            String::from_utf8_lossy(rec.service_name).into_owned()
+        };
+        let sev_text = if rec.severity_text.is_empty() {
+            severity_num_to_text(rec.severity_number).to_owned()
+        } else {
+            String::from_utf8_lossy(rec.severity_text).into_owned()
+        };
+        let body = String::from_utf8_lossy(rec.body);
+        let trace_id = hex_lower(rec.trace_id);
+        let span_id = hex_lower(rec.span_id);
+        let attrs = extract_otlp_log_attributes(rec.raw_log_record);
+
+        out.push_str("{\"index\":{\"_index\":");
+        if dynamic_idx {
+            let resolved = crate::expr::interpolate_template(
+                idx,
+                |k| match k {
+                    "service" | "service.name" => Some(svc.as_str()),
+                    "severity" | "level" => Some(sev_text.as_str()),
+                    _ => None,
+                },
+                "hallow-logs",
+            );
+            push_json_str(&mut out, &resolved);
+        } else {
+            push_json_str(&mut out, idx);
+        }
+        out.push_str("}}\n{\"@timestamp\":");
+        push_json_str(&mut out, &format_iso8601_utc_ms(ts_ns));
+        out.push_str(",\"service\":");
+        push_json_str(&mut out, &svc);
+        out.push_str(",\"severity\":");
+        push_json_str(&mut out, &sev_text);
+        let _ = write!(
+            out,
+            ",\"severity_number\":{},\"trace_id\":",
+            rec.severity_number
+        );
+        push_json_str(&mut out, &trace_id);
+        out.push_str(",\"span_id\":");
+        push_json_str(&mut out, &span_id);
+        out.push_str(",\"body\":");
+        push_json_str(&mut out, &body);
+        out.push_str(",\"attributes\":{");
+        for (i, (k, v)) in attrs.iter().enumerate() {
+            if i > 0 {
+                out.push(',');
+            }
+            push_json_str(&mut out, k);
+            out.push(':');
+            push_json_str(&mut out, v);
+        }
+        out.push_str("}}\n");
+    });
+
+    (out, count)
+}
+
+/// Encode logs into an Apache Arrow IPC Stream (`ClickHouse` `FORMAT ArrowStream`) matching
+/// Hallow's canonical `ClickHouse` schema:
+/// `(timestamp_ns UInt64, severity_num UInt8, severity Utf8, service Utf8, body Utf8)`.
+///
+/// # Errors
+/// Returns a descriptive error string if Arrow `RecordBatch` construction or IPC stream
+/// serialization fails.
+pub fn encode_clickhouse_arrow_stream(logs: &[ExtractedLog]) -> Result<Vec<u8>, String> {
+    let schema = Arc::new(Schema::new(vec![
+        Field::new("timestamp_ns", DataType::UInt64, false),
+        Field::new("severity_num", DataType::UInt8, false),
+        Field::new("severity", DataType::Utf8, false),
+        Field::new("service", DataType::Utf8, false),
+        Field::new("body", DataType::Utf8, false),
+    ]));
+
+    let ts = UInt64Array::from_iter_values(logs.iter().map(|l| l.timestamp_ns));
+    let sev_num = UInt8Array::from_iter_values(logs.iter().map(|l| l.severity_number));
+    let sev = StringArray::from_iter_values(logs.iter().map(|l| l.severity_text.as_str()));
+    let svc = StringArray::from_iter_values(logs.iter().map(|l| l.service_name.as_str()));
+    let body = StringArray::from_iter_values(logs.iter().map(|l| l.body.as_str()));
+
+    let batch = RecordBatch::try_new(
+        Arc::clone(&schema),
+        vec![
+            Arc::new(ts),
+            Arc::new(sev_num),
+            Arc::new(sev),
+            Arc::new(svc),
+            Arc::new(body),
+        ],
+    )
+    .map_err(|e| format!("arrow RecordBatch build failed: {e}"))?;
+
+    let mut buf = Vec::with_capacity(logs.len().saturating_mul(128).saturating_add(512));
+    let mut writer = arrow_ipc::writer::StreamWriter::try_new(&mut buf, &schema)
+        .map_err(|e| format!("arrow StreamWriter init failed: {e}"))?;
+    writer
+        .write(&batch)
+        .map_err(|e| format!("arrow StreamWriter write failed: {e}"))?;
+    writer
+        .finish()
+        .map_err(|e| format!("arrow StreamWriter finish failed: {e}"))?;
+    Ok(buf)
+}
+
+/// Input parameters for pure-Rust AWS `SigV4` signing of `OpenSearch` (`es` / `aoss`) HTTP requests.
+#[derive(Debug, Clone, Copy)]
+pub struct OpensearchSigV4Input<'a> {
+    pub endpoint_uri: &'a str,
+    pub region: &'a str,
+    pub content_type: &'a str,
+    pub payload: &'a [u8],
+    pub access_key: &'a str,
+    pub secret_key: &'a str,
+    pub session_token: Option<&'a str>,
+}
+
+/// Resolve AWS `SigV4` signing service name for an `OpenSearch` host: `"aoss"` for
+/// `OpenSearch` Serverless (`*.aoss.amazonaws.com`) or `"es"` for managed `OpenSearch` Service.
+pub fn opensearch_sigv4_service(host: &str) -> &'static str {
+    let host_only = host
+        .split(':')
+        .next()
+        .unwrap_or(host)
+        .trim()
+        .to_ascii_lowercase();
+    if host_only.contains(".aoss.amazonaws.com") {
+        "aoss"
+    } else {
+        "es"
+    }
+}
+
+/// Compute pure-Rust AWS `SigV4` signed HTTP headers (`host`, `x-amz-content-sha256`,
+/// `x-amz-date`, optional `x-amz-security-token`, `authorization`) for `OpenSearch` (`es` / `aoss`).
+pub fn sign_opensearch_sigv4_headers(input: &OpensearchSigV4Input<'_>) -> Vec<(String, String)> {
+    let amz_date = format_amz_date_now();
+    sign_opensearch_sigv4_headers_at(input, &amz_date)
+}
+
+/// Deterministic variant of [`sign_opensearch_sigv4_headers`] accepting an explicit UTC
+/// `amz_date` (`YYYYMMDDTHHMMSSZ`).
+pub fn sign_opensearch_sigv4_headers_at(
+    input: &OpensearchSigV4Input<'_>,
+    amz_date: &str,
+) -> Vec<(String, String)> {
+    let (host, canonical_uri, canonical_query) = parse_sigv4_uri(input.endpoint_uri);
+    let service = opensearch_sigv4_service(&host);
+    let dt = amz_date.trim();
+    let date_stamp = &dt[..dt.len().min(8)];
+    let region = input.region.trim();
+    let payload_hash = hex_lower(digest::digest(&digest::SHA256, input.payload).as_ref());
+    let ct = input.content_type.trim();
+    let tok = input.session_token.map(str::trim).filter(|t| !t.is_empty());
+
+    let mut hdr_map: BTreeMap<&str, &str> = BTreeMap::new();
+    hdr_map.insert("content-type", ct);
+    hdr_map.insert("host", &host);
+    hdr_map.insert("x-amz-content-sha256", &payload_hash);
+    hdr_map.insert("x-amz-date", dt);
+    if let Some(st) = tok {
+        hdr_map.insert("x-amz-security-token", st);
+    }
+
+    let mut canonical_headers = String::new();
+    let mut signed_headers = String::new();
+    for (i, (k, v)) in hdr_map.iter().enumerate() {
+        let _ = writeln!(canonical_headers, "{k}:{v}");
+        if i > 0 {
+            signed_headers.push(';');
+        }
+        signed_headers.push_str(k);
+    }
+
+    let canonical_req = format!(
+        "POST\n{canonical_uri}\n{canonical_query}\n{canonical_headers}\n{signed_headers}\n{payload_hash}"
+    );
+    let req_hash = hex_lower(digest::digest(&digest::SHA256, canonical_req.as_bytes()).as_ref());
+    let scope = format!("{date_stamp}/{region}/{service}/aws4_request");
+    let string_to_sign = format!("AWS4-HMAC-SHA256\n{dt}\n{scope}\n{req_hash}");
+
+    let k_date = hmac_sha256(
+        format!("AWS4{}", input.secret_key.trim()).as_bytes(),
+        date_stamp.as_bytes(),
+    );
+    let k_region = hmac_sha256(&k_date, region.as_bytes());
+    let k_service = hmac_sha256(&k_region, service.as_bytes());
+    let k_signing = hmac_sha256(&k_service, b"aws4_request");
+    let sig = hex_lower(&hmac_sha256(&k_signing, string_to_sign.as_bytes()));
+
+    let auth = format!(
+        "AWS4-HMAC-SHA256 Credential={}/{scope}, SignedHeaders={signed_headers}, Signature={sig}",
+        input.access_key.trim()
+    );
+
+    let mut out = vec![
+        ("host".to_owned(), host),
+        ("x-amz-content-sha256".to_owned(), payload_hash),
+        ("x-amz-date".to_owned(), dt.to_owned()),
+    ];
+    if let Some(st) = tok {
+        out.push(("x-amz-security-token".to_owned(), st.to_owned()));
+    }
+    out.push(("authorization".to_owned(), auth));
+    out
+}
+
+fn parse_sigv4_uri(endpoint_uri: &str) -> (String, String, String) {
+    if let Ok(uri) = endpoint_uri.trim().parse::<Uri>() {
+        let host = uri.authority().map_or_else(String::new, |a| {
+            let h = a.host().to_ascii_lowercase();
+            match (uri.scheme_str(), a.port_u16()) {
+                (Some("https"), Some(443)) | (Some("http"), Some(80)) | (_, None) => h,
+                (_, Some(p)) => format!("{h}:{p}"),
+            }
+        });
+        let path = if uri.path().is_empty() {
+            "/".to_owned()
+        } else {
+            uri.path().to_owned()
+        };
+        let query = uri.query().map_or_else(String::new, canonicalize_query);
+        return (host, path, query);
+    }
+    (
+        endpoint_uri.trim().to_ascii_lowercase(),
+        "/".to_owned(),
+        String::new(),
+    )
+}
+
+fn canonicalize_query(raw: &str) -> String {
+    if raw.is_empty() {
+        return String::new();
+    }
+    let mut pairs: Vec<(&str, &str)> = raw
+        .split('&')
+        .filter(|s| !s.is_empty())
+        .map(|part| part.split_once('=').unwrap_or((part, "")))
+        .collect();
+    pairs.sort_unstable();
+    let mut out = String::with_capacity(raw.len());
+    for (i, (k, v)) in pairs.iter().enumerate() {
+        if i > 0 {
+            out.push('&');
+        }
+        out.push_str(k);
+        out.push('=');
+        out.push_str(v);
+    }
+    out
+}
+
+fn hmac_sha256(key: &[u8], data: &[u8]) -> [u8; 32] {
+    let k = hmac::Key::new(hmac::HMAC_SHA256, key);
+    let tag = hmac::sign(&k, data);
+    let mut out = [0u8; 32];
+    out.copy_from_slice(tag.as_ref());
+    out
+}
+
+fn hex_lower(bytes: &[u8]) -> String {
+    let mut out = String::with_capacity(bytes.len() * 2);
+    for &b in bytes {
+        let _ = write!(out, "{b:02x}");
+    }
+    out
+}
+
+fn civil_from_days(z: i64) -> (i64, u32, u32) {
+    let z = z + 719_468;
+    let era = if z >= 0 { z } else { z - 146_096 } / 146_097;
+    let doe = u64::try_from(z - era * 146_097).unwrap_or(0);
+    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
+    let y = i64::try_from(yoe).unwrap_or(0) + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = u32::try_from(doy - (153 * mp + 2) / 5 + 1).unwrap_or(1);
+    let m = u32::try_from(if mp < 10 { mp + 3 } else { mp - 9 }).unwrap_or(1);
+    (y + i64::from(m <= 2), m, d)
+}
+
+fn format_amz_date_now() -> String {
+    let secs = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |d| d.as_secs());
+    let days = secs / 86_400;
+    let rem = secs % 86_400;
+    let (y, m, d) = civil_from_days(i64::try_from(days).unwrap_or(0));
+    let hh = rem / 3600;
+    let mm = (rem % 3600) / 60;
+    let ss = rem % 60;
+    format!("{y:04}{m:02}{d:02}T{hh:02}{mm:02}{ss:02}Z")
+}
+
+fn format_iso8601_utc_ms(ts_ns: u64) -> String {
+    let secs = ts_ns / 1_000_000_000;
+    let millis = (ts_ns % 1_000_000_000) / 1_000_000;
+    let days = secs / 86_400;
+    let rem = secs % 86_400;
+    let (y, m, d) = civil_from_days(i64::try_from(days).unwrap_or(0));
+    let hh = rem / 3600;
+    let mm = (rem % 3600) / 60;
+    let ss = rem % 60;
+    format!("{y:04}-{m:02}-{d:02}T{hh:02}:{mm:02}:{ss:02}.{millis:03}Z")
 }
 
 /// Encode logs as Splunk HEC NDJSON (`{"time":...,"source":...,"sourcetype":...,"index":...,"event":...}`).
@@ -674,16 +1082,78 @@ pub fn encode_cloud_or_alert_json(
     out
 }
 
-/// Transmit an encoded batch to an HTTP destination with bounded timeout and exponential backoff.
+#[derive(Debug, Clone, Default)]
+struct AwsEnvCreds {
+    access_key: Option<String>,
+    secret_key: Option<String>,
+    session_token: Option<String>,
+    region: Option<String>,
+}
+
+impl AwsEnvCreds {
+    fn from_env() -> Self {
+        let non_empty = |k: &str| std::env::var(k).ok().filter(|v| !v.trim().is_empty());
+        Self {
+            access_key: non_empty("AWS_ACCESS_KEY_ID"),
+            secret_key: non_empty("AWS_SECRET_ACCESS_KEY"),
+            session_token: non_empty("AWS_SESSION_TOKEN"),
+            region: non_empty("AWS_REGION").or_else(|| non_empty("AWS_DEFAULT_REGION")),
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum GrpcCheckOutcome {
+    Ok,
+    Retryable(String),
+    Permanent(String),
+}
+
+fn classify_grpc_status_header(raw: Option<&str>, msg: Option<&str>) -> GrpcCheckOutcome {
+    let Some(val) = raw.map(str::trim).filter(|s| !s.is_empty()) else {
+        return GrpcCheckOutcome::Ok;
+    };
+    let Ok(code) = val.parse::<u32>() else {
+        return GrpcCheckOutcome::Permanent(format!("invalid gRPC status '{val}'"));
+    };
+    if code == 0 {
+        return GrpcCheckOutcome::Ok;
+    }
+    let detail = match msg.map(str::trim).filter(|s| !s.is_empty()) {
+        Some(m) => format!("gRPC status {code} ({m})"),
+        None => format!("gRPC status {code}"),
+    };
+    // UNAVAILABLE(14), RESOURCE_EXHAUSTED(8), DEADLINE_EXCEEDED(4), ABORTED(10), INTERNAL(13)
+    if matches!(code, 4 | 8 | 10 | 13 | 14) {
+        GrpcCheckOutcome::Retryable(detail)
+    } else {
+        GrpcCheckOutcome::Permanent(detail)
+    }
+}
+
+/// Transmit an encoded batch to an HTTP or `HTTP/2` gRPC destination with bounded timeout and
+/// exponential backoff.
 pub async fn send_http_destination_batch(
     client: &HallowHttpClient,
     cfg: &DestinationConfig,
     batch: &EncodedHttpBatch,
 ) -> HttpDeliverOutcome {
+    let aws_env = AwsEnvCreds::from_env();
+    send_http_destination_batch_with_env(client, cfg, batch, &aws_env).await
+}
+
+#[allow(clippy::too_many_lines)]
+async fn send_http_destination_batch_with_env(
+    client: &HallowHttpClient,
+    cfg: &DestinationConfig,
+    batch: &EncodedHttpBatch,
+    aws_env: &AwsEnvCreds,
+) -> HttpDeliverOutcome {
     let timeout = Duration::from_millis(cfg.timeout_ms.clamp(200, 120_000));
     let max_retries = cfg.max_retries.min(10);
     let token = resolve_secret(&cfg.token_env, &cfg.token);
     let password = resolve_secret(&cfg.password_env, &cfg.password);
+    let is_grpc = cfg.kind == DestinationKind::OtlpGrpc;
 
     let mut attempt = 0u32;
     loop {
@@ -692,6 +1162,9 @@ pub async fn send_http_destination_batch(
             .uri(&batch.uri)
             .header(CONTENT_TYPE, batch.content_type)
             .header(USER_AGENT, concat!("hallow/", env!("CARGO_PKG_VERSION")));
+        if is_grpc {
+            rb = rb.header("te", "trailers");
+        }
         if let Some(enc) = batch.content_encoding {
             rb = rb.header(CONTENT_ENCODING, enc);
         }
@@ -704,8 +1177,15 @@ pub async fn send_http_destination_batch(
             }
         }
 
-        // Apply configured or connector-default authentication header (including AWS SigV4 for Kinesis)
-        rb = apply_dest_auth_or_sigv4(rb, cfg, batch, token.as_deref(), password.as_deref());
+        // Apply configured or connector-default authentication header (including AWS SigV4 for Kinesis & OpenSearch)
+        rb = apply_dest_auth_or_sigv4(
+            rb,
+            cfg,
+            batch,
+            token.as_deref(),
+            password.as_deref(),
+            aws_env,
+        );
 
         let Ok(req) = rb.body(Full::new(batch.body.clone())) else {
             return HttpDeliverOutcome::Failed {
@@ -716,7 +1196,81 @@ pub async fn send_http_destination_batch(
 
         let res = tokio::time::timeout(timeout, client.request(req)).await;
         match res {
-            Ok(Ok(resp)) if resp.status().is_success() => {
+            Ok(Ok(resp)) if is_grpc && resp.status() == StatusCode::OK => {
+                let hdr_status = resp
+                    .headers()
+                    .get("grpc-status")
+                    .and_then(|v| v.to_str().ok())
+                    .map(str::to_owned);
+                let hdr_msg = resp
+                    .headers()
+                    .get("grpc-message")
+                    .and_then(|v| v.to_str().ok())
+                    .map(str::to_owned);
+                match tokio::time::timeout(timeout, resp.into_body().collect()).await {
+                    Ok(Ok(collected)) => {
+                        let trl_status = collected
+                            .trailers()
+                            .and_then(|t| t.get("grpc-status"))
+                            .and_then(|v| v.to_str().ok());
+                        let trl_msg = collected
+                            .trailers()
+                            .and_then(|t| t.get("grpc-message"))
+                            .and_then(|v| v.to_str().ok());
+                        match classify_grpc_status_header(
+                            hdr_status.as_deref().or(trl_status),
+                            hdr_msg.as_deref().or(trl_msg),
+                        ) {
+                            GrpcCheckOutcome::Ok => {
+                                return HttpDeliverOutcome::Delivered {
+                                    events: batch.event_count,
+                                    bytes: batch.body.len(),
+                                    retries: attempt,
+                                };
+                            }
+                            GrpcCheckOutcome::Permanent(reason) => {
+                                return HttpDeliverOutcome::Failed {
+                                    reason,
+                                    retries: attempt,
+                                };
+                            }
+                            GrpcCheckOutcome::Retryable(reason) => {
+                                if attempt >= max_retries {
+                                    return HttpDeliverOutcome::Failed {
+                                        reason,
+                                        retries: attempt,
+                                    };
+                                }
+                            }
+                        }
+                    }
+                    Ok(Err(e)) => {
+                        if let GrpcCheckOutcome::Permanent(reason) =
+                            classify_grpc_status_header(hdr_status.as_deref(), hdr_msg.as_deref())
+                        {
+                            return HttpDeliverOutcome::Failed {
+                                reason,
+                                retries: attempt,
+                            };
+                        }
+                        if attempt >= max_retries {
+                            return HttpDeliverOutcome::Failed {
+                                reason: format!("gRPC body error: {e}"),
+                                retries: attempt,
+                            };
+                        }
+                    }
+                    Err(_) => {
+                        if attempt >= max_retries {
+                            return HttpDeliverOutcome::Failed {
+                                reason: "gRPC response timeout".to_owned(),
+                                retries: attempt,
+                            };
+                        }
+                    }
+                }
+            }
+            Ok(Ok(resp)) if !is_grpc && resp.status().is_success() => {
                 let _ = resp.into_body().collect().await;
                 return HttpDeliverOutcome::Delivered {
                     events: batch.event_count,
@@ -758,50 +1312,91 @@ pub async fn send_http_destination_batch(
     }
 }
 
+fn resolve_aws_region(cfg: &DestinationConfig, aws_env: &AwsEnvCreds) -> String {
+    if !cfg.region.trim().is_empty() {
+        cfg.region.trim().to_owned()
+    } else if !cfg.dlq_region.trim().is_empty() {
+        cfg.dlq_region.trim().to_owned()
+    } else {
+        aws_env
+            .region
+            .clone()
+            .unwrap_or_else(|| "us-east-1".to_owned())
+    }
+}
+
 fn apply_dest_auth_or_sigv4(
     mut rb: http::request::Builder,
     cfg: &DestinationConfig,
     batch: &EncodedHttpBatch,
     token: Option<&str>,
     password: Option<&str>,
+    aws_env: &AwsEnvCreds,
 ) -> http::request::Builder {
-    if cfg.kind == DestinationKind::Kinesis
-        && (cfg.auth_mode.is_empty()
-            || cfg.auth_mode.eq_ignore_ascii_case("auto")
-            || cfg.auth_mode.eq_ignore_ascii_case("aws_sigv4"))
-    {
+    let mode_trim = cfg.auth_mode.trim();
+    let is_auto = mode_trim.is_empty() || mode_trim.eq_ignore_ascii_case("auto");
+    let is_explicit_sigv4 = mode_trim.eq_ignore_ascii_case("aws_sigv4");
+
+    if cfg.kind == DestinationKind::Opensearch {
+        let should_sigv4 = is_explicit_sigv4
+            || (is_auto
+                && !cfg.region.trim().is_empty()
+                && token.is_none()
+                && cfg.username.trim().is_empty()
+                && aws_env.access_key.is_some()
+                && aws_env.secret_key.is_some());
+        if should_sigv4 {
+            let access_key = if cfg.username.trim().is_empty() {
+                aws_env.access_key.clone()
+            } else {
+                Some(cfg.username.trim().to_owned())
+            };
+            let secret_key = password
+                .or(token)
+                .map(str::to_owned)
+                .or_else(|| aws_env.secret_key.clone());
+            if let (Some(ak), Some(sk)) = (access_key, secret_key) {
+                let region = resolve_aws_region(cfg, aws_env);
+                let signed = sign_opensearch_sigv4_headers(&OpensearchSigV4Input {
+                    endpoint_uri: &batch.uri,
+                    region: &region,
+                    content_type: batch.content_type,
+                    payload: &batch.body,
+                    access_key: &ak,
+                    secret_key: &sk,
+                    session_token: aws_env.session_token.as_deref(),
+                });
+                for (hk, hv) in signed {
+                    if hk == "host" {
+                        rb = rb.header(HOST, hv);
+                    } else if let Ok(name) = HeaderName::from_bytes(hk.as_bytes()) {
+                        rb = rb.header(name, hv);
+                    }
+                }
+                return rb;
+            }
+        }
+    }
+
+    if cfg.kind == DestinationKind::Kinesis && (is_auto || is_explicit_sigv4) {
         let access_key = if cfg.username.trim().is_empty() {
-            std::env::var("AWS_ACCESS_KEY_ID")
-                .ok()
-                .filter(|v| !v.trim().is_empty())
+            aws_env.access_key.clone()
         } else {
             Some(cfg.username.trim().to_owned())
         };
-        let secret_key = password.or(token).map(str::to_owned).or_else(|| {
-            std::env::var("AWS_SECRET_ACCESS_KEY")
-                .ok()
-                .filter(|v| !v.trim().is_empty())
-        });
-        let session_token = std::env::var("AWS_SESSION_TOKEN")
-            .ok()
-            .filter(|v| !v.trim().is_empty());
+        let secret_key = password
+            .or(token)
+            .map(str::to_owned)
+            .or_else(|| aws_env.secret_key.clone());
         if let (Some(ak), Some(sk)) = (access_key, secret_key) {
-            let region = if cfg.dlq_region.trim().is_empty() {
-                std::env::var("AWS_REGION")
-                    .or_else(|_| std::env::var("AWS_DEFAULT_REGION"))
-                    .ok()
-                    .filter(|v| !v.trim().is_empty())
-                    .unwrap_or_else(|| "us-east-1".to_owned())
-            } else {
-                cfg.dlq_region.trim().to_owned()
-            };
+            let region = resolve_aws_region(cfg, aws_env);
             for (hk, hv) in crate::sources::cloud_streams::sign_kinesis_put_headers(
                 &batch.uri,
                 &region,
                 &batch.body,
                 &ak,
                 &sk,
-                session_token.as_deref(),
+                aws_env.session_token.as_deref(),
             ) {
                 if hk != "content-type"
                     && hk != "x-amz-target"
@@ -828,6 +1423,7 @@ fn apply_dest_auth(
             DestinationKind::DatadogLogs | DestinationKind::DatadogSeries => "datadog",
             DestinationKind::Clickhouse => "clickhouse",
             DestinationKind::ElasticBulk
+            | DestinationKind::Opensearch
             | DestinationKind::Loki
             | DestinationKind::Snowflake
             | DestinationKind::Bigquery
@@ -837,6 +1433,7 @@ fn apply_dest_auth(
             | DestinationKind::PromRemoteWrite
             | DestinationKind::Pubsub
             | DestinationKind::OtlpHttp
+            | DestinationKind::OtlpGrpc
             | DestinationKind::Webhook => {
                 if cfg.username.is_empty() {
                     "bearer"
@@ -1468,5 +2065,988 @@ mod tests {
         .unwrap();
         assert!(req_anon.headers().get("x-clickhouse-user").is_none());
         assert!(req_anon.headers().get("x-clickhouse-key").is_none());
+    }
+
+    struct GrpcTestBody {
+        data: Option<Bytes>,
+        trailers: Option<http::HeaderMap>,
+    }
+
+    impl hyper::body::Body for GrpcTestBody {
+        type Data = Bytes;
+        type Error = Infallible;
+
+        fn poll_frame(
+            mut self: std::pin::Pin<&mut Self>,
+            _cx: &mut std::task::Context<'_>,
+        ) -> std::task::Poll<Option<Result<hyper::body::Frame<Self::Data>, Self::Error>>> {
+            if let Some(d) = self.data.take() {
+                return std::task::Poll::Ready(Some(Ok(hyper::body::Frame::data(d))));
+            }
+            if let Some(t) = self.trailers.take() {
+                return std::task::Poll::Ready(Some(Ok(hyper::body::Frame::trailers(t))));
+            }
+            std::task::Poll::Ready(None)
+        }
+    }
+
+    #[derive(Debug, Clone)]
+    struct CapturedGrpcReq {
+        version: http::Version,
+        path: String,
+        content_type: String,
+        te: String,
+        grpc_encoding: Option<String>,
+        authorization: Option<String>,
+        custom_auth: Option<String>,
+        body: Bytes,
+    }
+
+    #[tokio::test]
+    #[allow(clippy::too_many_lines)]
+    async fn live_otlp_grpc_http2_traces_logs_metrics_gzip_and_grpc_status_handling() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let captured = Arc::new(Mutex::new(Vec::<CapturedGrpcReq>::new()));
+        let flaky_unavail_hits = Arc::new(AtomicUsize::new(0));
+        let cap_c = Arc::clone(&captured);
+        let flaky_c = Arc::clone(&flaky_unavail_hits);
+
+        // Strict HTTP/2-only gRPC loopback server proving cleartext h2c prior-knowledge works!
+        let srv = tokio::spawn(async move {
+            loop {
+                let Ok((stream, _)) = listener.accept().await else {
+                    break;
+                };
+                let cap_i = Arc::clone(&cap_c);
+                let flaky_i = Arc::clone(&flaky_c);
+                tokio::spawn(async move {
+                    let svc = service_fn(move |req: Request<Incoming>| {
+                        let cap_r = Arc::clone(&cap_i);
+                        let flaky_r = Arc::clone(&flaky_i);
+                        async move {
+                            let version = req.version();
+                            let path = req.uri().path().to_owned();
+                            let hdr = |k: &str| {
+                                req.headers()
+                                    .get(k)
+                                    .and_then(|v| v.to_str().ok())
+                                    .map(str::to_owned)
+                            };
+                            let content_type = hdr("content-type").unwrap_or_default();
+                            let te = hdr("te").unwrap_or_default();
+                            let grpc_encoding = hdr("grpc-encoding");
+                            let authorization = hdr("authorization");
+                            let custom_auth = hdr("x-otlp-key");
+                            let mode = hdr("x-test-mode").unwrap_or_default();
+                            let body = req
+                                .into_body()
+                                .collect()
+                                .await
+                                .map(http_body_util::Collected::to_bytes)
+                                .unwrap_or_default();
+                            cap_r.lock().unwrap().push(CapturedGrpcReq {
+                                version,
+                                path,
+                                content_type,
+                                te,
+                                grpc_encoding,
+                                authorization,
+                                custom_auth,
+                                body,
+                            });
+
+                            let make_trailers = |status: &str, msg: Option<&str>| {
+                                let mut map = http::HeaderMap::new();
+                                map.insert(
+                                    HeaderName::from_static("grpc-status"),
+                                    http::HeaderValue::from_str(status).unwrap(),
+                                );
+                                if let Some(m) = msg {
+                                    map.insert(
+                                        HeaderName::from_static("grpc-message"),
+                                        http::HeaderValue::from_str(m).unwrap(),
+                                    );
+                                }
+                                map
+                            };
+
+                            let resp = match mode.as_str() {
+                                "missing_status" => Response::builder()
+                                    .status(StatusCode::OK)
+                                    .header(CONTENT_TYPE, "application/grpc")
+                                    .body(GrpcTestBody {
+                                        data: Some(Bytes::from_static(&[0, 0, 0, 0, 0])),
+                                        trailers: None,
+                                    })
+                                    .unwrap(),
+                                "flaky_unavail" => {
+                                    let hit = flaky_r.fetch_add(1, Ordering::Relaxed);
+                                    let trl = if hit == 0 {
+                                        make_trailers("14", Some("backend busy"))
+                                    } else {
+                                        make_trailers("0", None)
+                                    };
+                                    Response::builder()
+                                        .status(StatusCode::OK)
+                                        .header(CONTENT_TYPE, "application/grpc")
+                                        .body(GrpcTestBody {
+                                            data: Some(Bytes::from_static(&[0, 0, 0, 0, 0])),
+                                            trailers: Some(trl),
+                                        })
+                                        .unwrap()
+                                }
+                                "always_unavail" => Response::builder()
+                                    .status(StatusCode::OK)
+                                    .header(CONTENT_TYPE, "application/grpc")
+                                    .body(GrpcTestBody {
+                                        data: None,
+                                        trailers: Some(make_trailers("14", None)),
+                                    })
+                                    .unwrap(),
+                                "invalid_arg" => Response::builder()
+                                    .status(StatusCode::OK)
+                                    .header(CONTENT_TYPE, "application/grpc")
+                                    .body(GrpcTestBody {
+                                        data: None,
+                                        trailers: Some(make_trailers("3", Some("bad span"))),
+                                    })
+                                    .unwrap(),
+                                "header_perm_denied" => Response::builder()
+                                    .status(StatusCode::OK)
+                                    .header(CONTENT_TYPE, "application/grpc")
+                                    .header("grpc-status", "7")
+                                    .header("grpc-message", "denied")
+                                    .body(GrpcTestBody {
+                                        data: None,
+                                        trailers: None,
+                                    })
+                                    .unwrap(),
+                                "invalid_status_str" => Response::builder()
+                                    .status(StatusCode::OK)
+                                    .header(CONTENT_TYPE, "application/grpc")
+                                    .header("grpc-status", "not-a-number")
+                                    .body(GrpcTestBody {
+                                        data: None,
+                                        trailers: None,
+                                    })
+                                    .unwrap(),
+                                "http_503" => Response::builder()
+                                    .status(StatusCode::SERVICE_UNAVAILABLE)
+                                    .body(GrpcTestBody {
+                                        data: None,
+                                        trailers: None,
+                                    })
+                                    .unwrap(),
+                                "http_400" => Response::builder()
+                                    .status(StatusCode::BAD_REQUEST)
+                                    .body(GrpcTestBody {
+                                        data: None,
+                                        trailers: None,
+                                    })
+                                    .unwrap(),
+                                _ => Response::builder()
+                                    .status(StatusCode::OK)
+                                    .header(CONTENT_TYPE, "application/grpc")
+                                    .body(GrpcTestBody {
+                                        data: Some(Bytes::from_static(&[0, 0, 0, 0, 0])),
+                                        trailers: Some(make_trailers("0", None)),
+                                    })
+                                    .unwrap(),
+                            };
+                            Ok::<_, Infallible>(resp)
+                        }
+                    });
+                    let _ = hyper::server::conn::http2::Builder::new(TokioExecutor::new())
+                        .serve_connection(TokioIo::new(stream), svc)
+                        .await;
+                });
+            }
+        });
+
+        let h2_client =
+            crate::tls::build_http_client(&crate::config::ClientTlsConfig::default(), true)
+                .unwrap();
+
+        // Empty payload returns None
+        let base_cfg = DestinationConfig {
+            name: "jaeger_grpc".to_owned(),
+            kind: DestinationKind::OtlpGrpc,
+            endpoint: format!("http://{addr}"),
+            token: "grpc-bearer-tok".to_owned(),
+            max_retries: 2,
+            ..Default::default()
+        };
+        assert!(
+            encode_http_destination_batch(&base_cfg, DestSignal::Traces, &Bytes::new()).is_none()
+        );
+
+        let trace_payload = Bytes::from_static(b"\x0a\x04span");
+        let log_payload = Bytes::from_static(b"\x0a\x03log");
+        let metric_payload = Bytes::from_static(b"\x0a\x06metric");
+
+        // 1. Plain Traces, Logs, and Metrics over HTTP/2 gRPC with Bearer auth
+        for (sig, payload) in [
+            (DestSignal::Traces, &trace_payload),
+            (DestSignal::Logs, &log_payload),
+            (DestSignal::Metrics, &metric_payload),
+        ] {
+            let batch = encode_http_destination_batch(&base_cfg, sig, payload).unwrap();
+            assert_eq!(batch.content_type, "application/grpc");
+            assert!(batch.content_encoding.is_none());
+            assert!(batch.extra_header.is_none());
+            assert_eq!(batch.body[0], 0u8);
+            let frame_len = u32::from_be_bytes(batch.body[1..5].try_into().unwrap()) as usize;
+            assert_eq!(frame_len, payload.len());
+            assert_eq!(&batch.body[5..], payload.as_ref());
+
+            let out = send_http_destination_batch(&h2_client, &base_cfg, &batch).await;
+            assert_eq!(
+                out,
+                HttpDeliverOutcome::Delivered {
+                    events: 1,
+                    bytes: batch.body.len(),
+                    retries: 0,
+                }
+            );
+        }
+
+        // 2. Gzip-compressed gRPC frame (flag 0x01 + grpc-encoding: gzip) + custom api_key auth_header
+        let mut gz_cfg = DestinationConfig {
+            name: "grpc_gz".to_owned(),
+            kind: DestinationKind::OtlpGrpc,
+            endpoint: format!("http://{addr}"),
+            compression: "gzip".to_owned(),
+            auth_mode: "api_key".to_owned(),
+            auth_header: "X-OTLP-Key".to_owned(),
+            token: "secret-key-99".to_owned(),
+            ..Default::default()
+        };
+        let gz_payload = Bytes::from(vec![b'T'; 512]);
+        let gz_batch =
+            encode_http_destination_batch(&gz_cfg, DestSignal::Traces, &gz_payload).unwrap();
+        assert_eq!(gz_batch.extra_header, Some(("grpc-encoding", "gzip")));
+        assert_eq!(gz_batch.body[0], 1u8);
+        let gz_len = u32::from_be_bytes(gz_batch.body[1..5].try_into().unwrap()) as usize;
+        assert_eq!(gz_len, gz_batch.body.len() - 5);
+        let mut decoder = flate2::read::GzDecoder::new(&gz_batch.body[5..]);
+        let mut decompressed = Vec::new();
+        std::io::Read::read_to_end(&mut decoder, &mut decompressed).unwrap();
+        assert_eq!(decompressed, gz_payload.as_ref());
+
+        let gz_out = send_http_destination_batch(&h2_client, &gz_cfg, &gz_batch).await;
+        assert!(matches!(
+            gz_out,
+            HttpDeliverOutcome::Delivered { retries: 0, .. }
+        ));
+
+        // 3. Missing grpc-status treated as success
+        gz_cfg
+            .extra_headers
+            .insert("x-test-mode".to_owned(), "missing_status".to_owned());
+        assert!(matches!(
+            send_http_destination_batch(&h2_client, &gz_cfg, &gz_batch).await,
+            HttpDeliverOutcome::Delivered { retries: 0, .. }
+        ));
+
+        // 4. Transient grpc-status: 14 (Unavailable) retries and succeeds on retry #1
+        let mut mode_cfg = base_cfg.clone();
+        mode_cfg
+            .extra_headers
+            .insert("x-test-mode".to_owned(), "flaky_unavail".to_owned());
+        let trace_batch =
+            encode_http_destination_batch(&mode_cfg, DestSignal::Traces, &trace_payload).unwrap();
+        assert!(matches!(
+            send_http_destination_batch(&h2_client, &mode_cfg, &trace_batch).await,
+            HttpDeliverOutcome::Delivered { retries: 1, .. }
+        ));
+        assert_eq!(flaky_unavail_hits.load(Ordering::Relaxed), 2);
+
+        // 5. Persistent grpc-status: 14 exhausts max_retries
+        mode_cfg.max_retries = 1;
+        mode_cfg
+            .extra_headers
+            .insert("x-test-mode".to_owned(), "always_unavail".to_owned());
+        assert!(matches!(
+            send_http_destination_batch(&h2_client, &mode_cfg, &trace_batch).await,
+            HttpDeliverOutcome::Failed { retries: 1, ref reason } if reason == "gRPC status 14"
+        ));
+
+        // 6. Permanent grpc-status: 3 (InvalidArgument) fails without retry
+        mode_cfg.max_retries = 3;
+        mode_cfg
+            .extra_headers
+            .insert("x-test-mode".to_owned(), "invalid_arg".to_owned());
+        assert!(matches!(
+            send_http_destination_batch(&h2_client, &mode_cfg, &trace_batch).await,
+            HttpDeliverOutcome::Failed { retries: 0, ref reason }
+                if reason == "gRPC status 3 (bad span)"
+        ));
+
+        // 7. Trailers-Only header grpc-status: 7 (PermissionDenied) fails without retry
+        mode_cfg
+            .extra_headers
+            .insert("x-test-mode".to_owned(), "header_perm_denied".to_owned());
+        assert!(matches!(
+            send_http_destination_batch(&h2_client, &mode_cfg, &trace_batch).await,
+            HttpDeliverOutcome::Failed { retries: 0, ref reason }
+                if reason == "gRPC status 7 (denied)"
+        ));
+
+        // 8. Invalid non-numeric grpc-status fails without retry
+        mode_cfg
+            .extra_headers
+            .insert("x-test-mode".to_owned(), "invalid_status_str".to_owned());
+        assert!(matches!(
+            send_http_destination_batch(&h2_client, &mode_cfg, &trace_batch).await,
+            HttpDeliverOutcome::Failed { retries: 0, ref reason }
+                if reason.contains("invalid gRPC status")
+        ));
+
+        // 9. Non-200 HTTP 503 retries; HTTP 400 fails permanently
+        mode_cfg.max_retries = 1;
+        mode_cfg
+            .extra_headers
+            .insert("x-test-mode".to_owned(), "http_503".to_owned());
+        assert!(matches!(
+            send_http_destination_batch(&h2_client, &mode_cfg, &trace_batch).await,
+            HttpDeliverOutcome::Failed { retries: 1, ref reason } if reason.contains("503")
+        ));
+        mode_cfg
+            .extra_headers
+            .insert("x-test-mode".to_owned(), "http_400".to_owned());
+        assert!(matches!(
+            send_http_destination_batch(&h2_client, &mode_cfg, &trace_batch).await,
+            HttpDeliverOutcome::Failed { retries: 0, ref reason } if reason.contains("400")
+        ));
+
+        // Verify captured wire requests on the strict HTTP/2 server
+        {
+            let seen = captured.lock().unwrap();
+            assert!(seen.iter().all(|r| r.version == http::Version::HTTP_2));
+            assert!(seen.iter().all(|r| r.content_type == "application/grpc"));
+            assert!(seen.iter().all(|r| r.te == "trailers"));
+            assert!(seen.iter().any(|r| {
+                r.path == "/opentelemetry.proto.collector.trace.v1.TraceService/Export"
+                    && r.authorization.as_deref() == Some("Bearer grpc-bearer-tok")
+                    && r.grpc_encoding.is_none()
+            }));
+            assert!(seen.iter().any(|r| {
+                r.path == "/opentelemetry.proto.collector.logs.v1.LogsService/Export"
+                    && r.body.as_ref() == [0, 0, 0, 0, 5, b'\x0a', b'\x03', b'l', b'o', b'g']
+            }));
+            assert!(seen.iter().any(|r| {
+                r.path == "/opentelemetry.proto.collector.metrics.v1.MetricsService/Export"
+                    && r.body.len() == 5 + metric_payload.len()
+            }));
+            assert!(seen.iter().any(|r| {
+                r.grpc_encoding.as_deref() == Some("gzip")
+                    && r.custom_auth.as_deref() == Some("secret-key-99")
+                    && r.body[0] == 1
+            }));
+        }
+
+        srv.abort();
+    }
+
+    fn build_rich_otlp_log_wire() -> Bytes {
+        // Construct a spec-compliant ExportLogsServiceRequest with trace_id, span_id, and attributes.
+        let mut attr1 = Vec::new();
+        append_len_field(1, b"http.method", &mut attr1);
+        let mut av1 = Vec::new();
+        append_len_field(1, b"POST", &mut av1);
+        append_len_field(2, &av1, &mut attr1);
+
+        let mut attr2 = Vec::new();
+        append_len_field(1, b"env", &mut attr2);
+        let mut av2 = Vec::new();
+        append_len_field(1, b"prod", &mut av2);
+        append_len_field(2, &av2, &mut attr2);
+
+        let mut lr1 = Vec::new();
+        // time_unix_nano (field 1, fixed64): 2023-11-14T22:13:20.123Z
+        let ts1: u64 = 1_700_000_000_123_000_000;
+        encode_varint((1 << 3) | 1, &mut lr1);
+        lr1.extend_from_slice(&ts1.to_le_bytes());
+        // severity_number (field 2, varint): 17 (ERROR)
+        encode_varint(2 << 3, &mut lr1);
+        encode_varint(17, &mut lr1);
+        // severity_text (field 3)
+        append_len_field(3, b"ERROR", &mut lr1);
+        // body AnyValue { string_value = "payment failed" } (field 5)
+        let mut body1 = Vec::new();
+        append_len_field(1, b"payment failed", &mut body1);
+        append_len_field(5, &body1, &mut lr1);
+        // attributes (field 6)
+        append_len_field(6, &attr1, &mut lr1);
+        append_len_field(6, &attr2, &mut lr1);
+        // trace_id (field 9, 16 bytes) & span_id (field 10, 8 bytes)
+        append_len_field(9, &[0xAB; 16], &mut lr1);
+        append_len_field(10, &[0xCD; 8], &mut lr1);
+
+        // Second log record with observed_time_unix_nano fallback and no severity_text/ids/attrs
+        let mut lr2 = Vec::new();
+        let ts2: u64 = 1_700_000_001_500_000_000;
+        encode_varint((11 << 3) | 1, &mut lr2);
+        lr2.extend_from_slice(&ts2.to_le_bytes());
+        encode_varint(2 << 3, &mut lr2);
+        encode_varint(9, &mut lr2);
+        let mut body2 = Vec::new();
+        append_len_field(1, b"retry ok", &mut body2);
+        append_len_field(5, &body2, &mut lr2);
+
+        let mut scope_logs1 = Vec::new();
+        append_len_field(2, &lr1, &mut scope_logs1);
+        let mut res1 = Vec::new();
+        let mut svc_kv = Vec::new();
+        append_len_field(1, b"service.name", &mut svc_kv);
+        let mut svc_any = Vec::new();
+        append_len_field(1, b"checkout/api", &mut svc_any);
+        append_len_field(2, &svc_any, &mut svc_kv);
+        append_len_field(1, &svc_kv, &mut res1);
+        let mut rl1 = Vec::new();
+        append_len_field(1, &res1, &mut rl1);
+        append_len_field(2, &scope_logs1, &mut rl1);
+
+        let mut scope_logs2 = Vec::new();
+        append_len_field(2, &lr2, &mut scope_logs2);
+        let mut rl2 = Vec::new();
+        append_len_field(2, &scope_logs2, &mut rl2);
+
+        let mut req = Vec::new();
+        append_len_field(1, &rl1, &mut req);
+        append_len_field(1, &rl2, &mut req);
+        Bytes::from(req)
+    }
+
+    #[derive(Debug, Clone)]
+    struct CapturedHttpReq {
+        uri: String,
+        headers: BTreeMap<String, String>,
+        body: Bytes,
+    }
+
+    #[tokio::test]
+    #[allow(clippy::too_many_lines)]
+    async fn live_opensearch_bulk_ndjson_auth_modes_and_aws_sigv4_es_and_aoss() {
+        let log_wire = build_rich_otlp_log_wire();
+
+        // 1. Verify deterministic OpenSearch AWS SigV4 signing for both `es` and `aoss`
+        assert_eq!(
+            opensearch_sigv4_service("search-prod.us-east-1.es.amazonaws.com"),
+            "es"
+        );
+        assert_eq!(
+            opensearch_sigv4_service("ABC123.US-WEST-2.AOSS.AMAZONAWS.COM:443"),
+            "aoss"
+        );
+        assert_eq!(opensearch_sigv4_service("127.0.0.1:9200"), "es");
+
+        let payload = b"{\"index\":{\"_index\":\"logs\"}}\n{\"body\":\"hi\"}\n";
+        let expected_sha = hex_lower(digest::digest(&digest::SHA256, payload).as_ref());
+
+        let es_hdrs: BTreeMap<String, String> = sign_opensearch_sigv4_headers_at(
+            &OpensearchSigV4Input {
+                endpoint_uri: "https://search-logs.us-east-1.es.amazonaws.com:443/_bulk",
+                region: "us-east-1",
+                content_type: "application/x-ndjson",
+                payload,
+                access_key: "AKIATESTKEY",
+                secret_key: "SECRETKEYVALUE",
+                session_token: None,
+            },
+            "20261225T120000Z",
+        )
+        .into_iter()
+        .collect();
+        assert_eq!(es_hdrs["host"], "search-logs.us-east-1.es.amazonaws.com");
+        assert_eq!(es_hdrs["x-amz-date"], "20261225T120000Z");
+        assert_eq!(es_hdrs["x-amz-content-sha256"], expected_sha);
+        assert!(!es_hdrs.contains_key("x-amz-security-token"));
+        assert!(es_hdrs["authorization"].starts_with(
+            "AWS4-HMAC-SHA256 Credential=AKIATESTKEY/20261225/us-east-1/es/aws4_request, SignedHeaders=content-type;host;x-amz-content-sha256;x-amz-date, Signature="
+        ));
+
+        let aoss_hdrs: BTreeMap<String, String> = sign_opensearch_sigv4_headers_at(
+            &OpensearchSigV4Input {
+                endpoint_uri: "https://col99.us-west-2.aoss.amazonaws.com/_bulk?refresh=true&a=1",
+                region: "us-west-2",
+                content_type: "application/x-ndjson",
+                payload,
+                access_key: "AKIAAOSS",
+                secret_key: "SECRETAOSS",
+                session_token: Some("STS-TOKEN-XYZ"),
+            },
+            "20261225T120000Z",
+        )
+        .into_iter()
+        .collect();
+        assert_eq!(aoss_hdrs["host"], "col99.us-west-2.aoss.amazonaws.com");
+        assert_eq!(aoss_hdrs["x-amz-content-sha256"], expected_sha);
+        assert_eq!(aoss_hdrs["x-amz-security-token"], "STS-TOKEN-XYZ");
+        assert!(aoss_hdrs["authorization"].starts_with(
+            "AWS4-HMAC-SHA256 Credential=AKIAAOSS/20261225/us-west-2/aoss/aws4_request, SignedHeaders=content-type;host;x-amz-content-sha256;x-amz-date;x-amz-security-token, Signature="
+        ));
+        assert_eq!(
+            parse_sigv4_uri("http://os.local:80"),
+            ("os.local".to_owned(), "/".to_owned(), String::new())
+        );
+        assert_eq!(
+            parse_sigv4_uri("http://[bad-uri"),
+            ("http://[bad-uri".to_owned(), "/".to_owned(), String::new())
+        );
+        assert_eq!(canonicalize_query(""), "");
+        assert_eq!(
+            resolve_aws_region(
+                &DestinationConfig {
+                    dlq_region: "ap-south-1".to_owned(),
+                    ..Default::default()
+                },
+                &AwsEnvCreds::default()
+            ),
+            "ap-south-1"
+        );
+        assert_eq!(
+            resolve_aws_region(&DestinationConfig::default(), &AwsEnvCreds::default()),
+            "us-east-1"
+        );
+
+        // 2. Live HTTP loopback server verifying local unauth, Basic, Bearer, gzip, explicit aws_sigv4,
+        //    and auto-detected aws_sigv4 (with STS session token)!
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let seen = Arc::new(Mutex::new(Vec::<CapturedHttpReq>::new()));
+        let seen_c = Arc::clone(&seen);
+        let srv = tokio::spawn(async move {
+            loop {
+                let Ok((stream, _)) = listener.accept().await else {
+                    break;
+                };
+                let s_i = Arc::clone(&seen_c);
+                tokio::spawn(async move {
+                    let svc = service_fn(move |req: Request<Incoming>| {
+                        let s_r = Arc::clone(&s_i);
+                        async move {
+                            let uri = req.uri().to_string();
+                            let mut headers = BTreeMap::new();
+                            for (k, v) in req.headers() {
+                                if let Ok(vs) = v.to_str() {
+                                    headers.insert(k.as_str().to_owned(), vs.to_owned());
+                                }
+                            }
+                            let body = req
+                                .into_body()
+                                .collect()
+                                .await
+                                .map(http_body_util::Collected::to_bytes)
+                                .unwrap_or_default();
+                            s_r.lock()
+                                .unwrap()
+                                .push(CapturedHttpReq { uri, headers, body });
+                            Ok::<_, Infallible>(Response::new(Full::new(Bytes::from_static(
+                                br#"{"took":1,"errors":false,"items":[]}"#,
+                            ))))
+                        }
+                    });
+                    let _ = AutoServerBuilder::new(TokioExecutor::new())
+                        .serve_connection(TokioIo::new(stream), svc)
+                        .await;
+                });
+            }
+        });
+
+        let client =
+            crate::tls::build_http_client(&crate::config::ClientTlsConfig::default(), false)
+                .unwrap();
+
+        // Empty OTLP payload returns None
+        let empty_os = DestinationConfig {
+            kind: DestinationKind::Opensearch,
+            endpoint: format!("http://{addr}"),
+            ..Default::default()
+        };
+        assert!(
+            encode_http_destination_batch(&empty_os, DestSignal::Logs, &Bytes::new()).is_none()
+        );
+
+        // 2a. Local unauthenticated OpenSearch + dynamic index template + all 8 rich document fields
+        let local_cfg = DestinationConfig {
+            name: "os_local".to_owned(),
+            kind: DestinationKind::Opensearch,
+            endpoint: format!("http://{addr}"),
+            index: "otel-${service}-${severity}".to_owned(),
+            ..Default::default()
+        };
+        let local_batch =
+            encode_http_destination_batch(&local_cfg, DestSignal::Logs, &log_wire).unwrap();
+        assert_eq!(local_batch.event_count, 2);
+        assert_eq!(local_batch.content_type, "application/x-ndjson");
+        assert!(local_batch.uri.ends_with("/_bulk"));
+        assert!(matches!(
+            send_http_destination_batch_with_env(
+                &client,
+                &local_cfg,
+                &local_batch,
+                &AwsEnvCreds::default()
+            )
+            .await,
+            HttpDeliverOutcome::Delivered { events: 2, .. }
+        ));
+
+        // 2b. Gzip-compressed OpenSearch + Basic Auth
+        let basic_cfg = DestinationConfig {
+            name: "os_basic".to_owned(),
+            kind: DestinationKind::Opensearch,
+            endpoint: format!("http://{addr}"),
+            index: String::new(),
+            username: "admin".to_owned(),
+            password: "os-password".to_owned(),
+            compression: "gzip".to_owned(),
+            ..Default::default()
+        };
+        let basic_batch =
+            encode_http_destination_batch(&basic_cfg, DestSignal::Logs, &log_wire).unwrap();
+        assert_eq!(basic_batch.content_encoding, Some("gzip"));
+        assert!(matches!(
+            send_http_destination_batch_with_env(
+                &client,
+                &basic_cfg,
+                &basic_batch,
+                &AwsEnvCreds::default()
+            )
+            .await,
+            HttpDeliverOutcome::Delivered { events: 2, .. }
+        ));
+
+        // 2c. Bearer token OpenSearch
+        let bearer_cfg = DestinationConfig {
+            name: "os_bearer".to_owned(),
+            kind: DestinationKind::Opensearch,
+            endpoint: format!("http://{addr}"),
+            token: "os-bearer-secret".to_owned(),
+            ..Default::default()
+        };
+        let bearer_batch =
+            encode_http_destination_batch(&bearer_cfg, DestSignal::Logs, &log_wire).unwrap();
+        assert!(matches!(
+            send_http_destination_batch_with_env(
+                &client,
+                &bearer_cfg,
+                &bearer_batch,
+                &AwsEnvCreds::default()
+            )
+            .await,
+            HttpDeliverOutcome::Delivered { events: 2, .. }
+        ));
+
+        // 2d. Explicit auth_mode = "aws_sigv4" with STS session token
+        let sigv4_cfg = DestinationConfig {
+            name: "os_sigv4".to_owned(),
+            kind: DestinationKind::Opensearch,
+            endpoint: format!("http://{addr}"),
+            auth_mode: "aws_sigv4".to_owned(),
+            region: "us-west-2".to_owned(),
+            ..Default::default()
+        };
+        let env_creds = AwsEnvCreds {
+            access_key: Some("AKIACRED123".to_owned()),
+            secret_key: Some("SECRETCRED456".to_owned()),
+            session_token: Some("STS-LIVE-TOKEN".to_owned()),
+            region: Some("us-east-1".to_owned()),
+        };
+        let sigv4_batch =
+            encode_http_destination_batch(&sigv4_cfg, DestSignal::Logs, &log_wire).unwrap();
+        assert!(matches!(
+            send_http_destination_batch_with_env(&client, &sigv4_cfg, &sigv4_batch, &env_creds)
+                .await,
+            HttpDeliverOutcome::Delivered { events: 2, .. }
+        ));
+
+        // 2e. Auto-detected SigV4 (auth_mode = "auto", region non-empty, empty token & username, AWS creds exist)
+        let auto_sigv4_cfg = DestinationConfig {
+            name: "os_auto_sigv4".to_owned(),
+            kind: DestinationKind::Opensearch,
+            endpoint: format!("http://{addr}"),
+            auth_mode: "auto".to_owned(),
+            region: "eu-central-1".to_owned(),
+            ..Default::default()
+        };
+        let auto_batch =
+            encode_http_destination_batch(&auto_sigv4_cfg, DestSignal::Logs, &log_wire).unwrap();
+        assert!(matches!(
+            send_http_destination_batch_with_env(&client, &auto_sigv4_cfg, &auto_batch, &env_creds)
+                .await,
+            HttpDeliverOutcome::Delivered { events: 2, .. }
+        ));
+
+        // Verify all 5 captured requests at the loopback OpenSearch server
+        {
+            let reqs = seen.lock().unwrap();
+            assert_eq!(reqs.len(), 5);
+
+            // Request 0: unauth local + rich NDJSON fields
+            assert_eq!(reqs[0].uri, "/_bulk");
+            assert_eq!(reqs[0].headers["content-type"], "application/x-ndjson");
+            assert!(!reqs[0].headers.contains_key("authorization"));
+            let ndjson = String::from_utf8(reqs[0].body.to_vec()).unwrap();
+            let lines: Vec<&str> = ndjson.lines().collect();
+            assert_eq!(lines.len(), 4);
+            assert_eq!(
+                lines[0],
+                r#"{"index":{"_index":"otel-checkout_api-ERROR"}}"#
+            );
+            assert!(lines[1].contains(r#""@timestamp":"2023-11-14T22:13:20.123Z""#));
+            assert!(lines[1].contains(r#""service":"checkout/api""#));
+            assert!(lines[1].contains(r#""severity":"ERROR""#));
+            assert!(lines[1].contains(r#""severity_number":17"#));
+            assert!(lines[1].contains(r#""trace_id":"abababababababababababababababab""#));
+            assert!(lines[1].contains(r#""span_id":"cdcdcdcdcdcdcdcd""#));
+            assert!(lines[1].contains(r#""body":"payment failed""#));
+            assert!(lines[1].contains(r#""attributes":{"http.method":"POST","env":"prod"}"#));
+            assert_eq!(lines[2], r#"{"index":{"_index":"otel-unknown-INFO"}}"#);
+            assert!(lines[3].contains(r#""@timestamp":"2023-11-14T22:13:21.500Z""#));
+            assert!(lines[3].contains(r#""attributes":{}"#));
+
+            // Request 1: Basic Auth + gzip
+            assert_eq!(reqs[1].headers["content-encoding"], "gzip");
+            assert!(reqs[1].headers["authorization"].starts_with("Basic "));
+            let mut dec = flate2::read::GzDecoder::new(reqs[1].body.as_ref());
+            let mut plain = String::new();
+            std::io::Read::read_to_string(&mut dec, &mut plain).unwrap();
+            assert!(plain.contains(r#""_index":"hallow-logs""#));
+
+            // Request 2: Bearer token
+            assert_eq!(reqs[2].headers["authorization"], "Bearer os-bearer-secret");
+
+            // Request 3: Explicit aws_sigv4 (us-west-2/es) — cryptographically re-verified!
+            let amz_date_3 = reqs[3].headers["x-amz-date"].as_str();
+            let body_sha_3 = hex_lower(digest::digest(&digest::SHA256, &reqs[3].body).as_ref());
+            assert_eq!(reqs[3].headers["x-amz-content-sha256"], body_sha_3);
+            assert_eq!(reqs[3].headers["x-amz-security-token"], "STS-LIVE-TOKEN");
+            let expected_3: BTreeMap<String, String> = sign_opensearch_sigv4_headers_at(
+                &OpensearchSigV4Input {
+                    endpoint_uri: &format!("http://{addr}/_bulk"),
+                    region: "us-west-2",
+                    content_type: "application/x-ndjson",
+                    payload: &reqs[3].body,
+                    access_key: "AKIACRED123",
+                    secret_key: "SECRETCRED456",
+                    session_token: Some("STS-LIVE-TOKEN"),
+                },
+                amz_date_3,
+            )
+            .into_iter()
+            .collect();
+            assert_eq!(
+                reqs[3].headers["authorization"],
+                expected_3["authorization"]
+            );
+
+            // Request 4: Auto-detected aws_sigv4 (eu-central-1/es) — cryptographically re-verified!
+            let amz_date_4 = reqs[4].headers["x-amz-date"].as_str();
+            let expected_4: BTreeMap<String, String> = sign_opensearch_sigv4_headers_at(
+                &OpensearchSigV4Input {
+                    endpoint_uri: &format!("http://{addr}/_bulk"),
+                    region: "eu-central-1",
+                    content_type: "application/x-ndjson",
+                    payload: &reqs[4].body,
+                    access_key: "AKIACRED123",
+                    secret_key: "SECRETCRED456",
+                    session_token: Some("STS-LIVE-TOKEN"),
+                },
+                amz_date_4,
+            )
+            .into_iter()
+            .collect();
+            assert_eq!(
+                reqs[4].headers["authorization"],
+                expected_4["authorization"]
+            );
+            assert!(reqs[4].headers["authorization"].contains("/eu-central-1/es/aws4_request"));
+        }
+
+        srv.abort();
+    }
+
+    #[tokio::test]
+    #[allow(clippy::too_many_lines)]
+    async fn clickhouse_arrow_stream_ipc_roundtrip_compression_and_live_delivery() {
+        use arrow_array::cast::AsArray;
+
+        let mut enc = crate::sources::OtlpLogBatchEncoder::new("ch-arrow-test");
+        enc.push_record(
+            b"checkout",
+            1_700_000_000_000_000_000,
+            17,
+            b"ERROR",
+            b"card \"declined\" \xe2\x9c\x93",
+            &[],
+        );
+        enc.push_record(
+            b"billing",
+            1_700_000_001_234_567_890,
+            9,
+            b"INFO",
+            b"invoice settled",
+            &[],
+        );
+        let (log_wire, _) = enc.finish().unwrap();
+
+        let ch_arrow_cfg = DestinationConfig {
+            name: "ch_arrow".to_owned(),
+            kind: DestinationKind::Clickhouse,
+            endpoint: "http://127.0.0.1:8123".to_owned(),
+            database: "otel".to_owned(),
+            table: "logs_${service}".to_owned(),
+            format: "arrow_stream".to_owned(),
+            compression: "none".to_owned(),
+            ..Default::default()
+        };
+        let encoded =
+            encode_http_destination_batch(&ch_arrow_cfg, DestSignal::Logs, &log_wire).unwrap();
+        assert_eq!(encoded.content_type, "application/octet-stream");
+        assert!(encoded.content_encoding.is_none());
+        assert_eq!(encoded.event_count, 2);
+        assert_eq!(
+            encoded.uri,
+            "http://127.0.0.1:8123/?database=otel&query=INSERT+INTO+logs_checkout+FORMAT+ArrowStream"
+        );
+
+        // Decode with arrow_ipc::reader::StreamReader and compare row-for-row with RowBinary & JSONEachRow
+        let reader =
+            arrow_ipc::reader::StreamReader::try_new(std::io::Cursor::new(&encoded.body), None)
+                .unwrap();
+        let schema = reader.schema();
+        assert_eq!(schema.fields().len(), 5);
+        assert_eq!(schema.field(0).name(), "timestamp_ns");
+        assert_eq!(schema.field(0).data_type(), &DataType::UInt64);
+        assert!(!schema.field(0).is_nullable());
+        assert_eq!(schema.field(1).name(), "severity_num");
+        assert_eq!(schema.field(1).data_type(), &DataType::UInt8);
+        assert_eq!(schema.field(2).name(), "severity");
+        assert_eq!(schema.field(2).data_type(), &DataType::Utf8);
+        assert_eq!(schema.field(3).name(), "service");
+        assert_eq!(schema.field(3).data_type(), &DataType::Utf8);
+        assert_eq!(schema.field(4).name(), "body");
+        assert_eq!(schema.field(4).data_type(), &DataType::Utf8);
+
+        let batches: Vec<RecordBatch> = reader.map(Result::unwrap).collect();
+        assert_eq!(batches.len(), 1);
+        let rb = &batches[0];
+        assert_eq!(rb.num_rows(), 2);
+
+        let row_bin_logs = crate::stateful::decode_clickhouse_row_binary(
+            &crate::stateful::encode_clickhouse_row_binary(&extract_otlp_logs(&log_wire)),
+        )
+        .unwrap();
+        let ts_col = rb
+            .column(0)
+            .as_primitive::<arrow_array::types::UInt64Type>();
+        let sn_col = rb.column(1).as_primitive::<arrow_array::types::UInt8Type>();
+        let sev_text_col = rb.column(2).as_string::<i32>();
+        let svc_col = rb.column(3).as_string::<i32>();
+        let body_col = rb.column(4).as_string::<i32>();
+        for (idx, expected) in row_bin_logs.iter().enumerate() {
+            assert_eq!(ts_col.value(idx), expected.timestamp_ns);
+            assert_eq!(sn_col.value(idx), expected.severity_number);
+            assert_eq!(sev_text_col.value(idx), expected.severity_text);
+            assert_eq!(svc_col.value(idx), expected.service_name);
+            assert_eq!(body_col.value(idx), expected.body);
+        }
+
+        // Gzip & Zstd compressed ArrowStream round-trip cleanly
+        for comp in ["gzip", "zstd"] {
+            let mut ccfg = ch_arrow_cfg.clone();
+            ccfg.compression = comp.to_owned();
+            let enc_b = encode_http_destination_batch(&ccfg, DestSignal::Logs, &log_wire).unwrap();
+            assert_eq!(enc_b.content_encoding, Some(comp));
+            let raw_ipc = if comp == "gzip" {
+                let mut dec = flate2::read::GzDecoder::new(enc_b.body.as_ref());
+                let mut v = Vec::new();
+                std::io::Read::read_to_end(&mut dec, &mut v).unwrap();
+                v
+            } else {
+                zstd::bulk::decompress(&enc_b.body, 1024 * 1024).unwrap()
+            };
+            let rdr =
+                arrow_ipc::reader::StreamReader::try_new(std::io::Cursor::new(&raw_ipc), None)
+                    .unwrap();
+            let bs: Vec<RecordBatch> = rdr.map(Result::unwrap).collect();
+            assert_eq!(bs[0].num_rows(), 2);
+        }
+
+        // Live loopback HTTP delivery verifying x-clickhouse-user, x-clickhouse-key & FORMAT+ArrowStream
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let seen = Arc::new(Mutex::new(Vec::<CapturedHttpReq>::new()));
+        let seen_c = Arc::clone(&seen);
+        let srv = tokio::spawn(async move {
+            if let Ok((stream, _)) = listener.accept().await {
+                let svc = service_fn(move |req: Request<Incoming>| {
+                    let s_r = Arc::clone(&seen_c);
+                    async move {
+                        let uri = req.uri().to_string();
+                        let mut headers = BTreeMap::new();
+                        for (k, v) in req.headers() {
+                            if let Ok(vs) = v.to_str() {
+                                headers.insert(k.as_str().to_owned(), vs.to_owned());
+                            }
+                        }
+                        let body = req
+                            .into_body()
+                            .collect()
+                            .await
+                            .map(http_body_util::Collected::to_bytes)
+                            .unwrap_or_default();
+                        s_r.lock()
+                            .unwrap()
+                            .push(CapturedHttpReq { uri, headers, body });
+                        Ok::<_, Infallible>(Response::new(Full::new(Bytes::new())))
+                    }
+                });
+                let _ = AutoServerBuilder::new(TokioExecutor::new())
+                    .serve_connection(TokioIo::new(stream), svc)
+                    .await;
+            }
+        });
+
+        let live_cfg = DestinationConfig {
+            name: "ch_arrow_live".to_owned(),
+            kind: DestinationKind::Clickhouse,
+            endpoint: format!("http://{addr}"),
+            database: "default".to_owned(),
+            table: "hallow_logs".to_owned(),
+            format: "arrow_stream".to_owned(),
+            username: "writer".to_owned(),
+            password: "ch-secret-pw".to_owned(),
+            ..Default::default()
+        };
+        let client =
+            crate::tls::build_http_client(&crate::config::ClientTlsConfig::default(), false)
+                .unwrap();
+        let live_batch =
+            encode_http_destination_batch(&live_cfg, DestSignal::Logs, &log_wire).unwrap();
+        assert!(matches!(
+            send_http_destination_batch(&client, &live_cfg, &live_batch).await,
+            HttpDeliverOutcome::Delivered { events: 2, .. }
+        ));
+        {
+            let reqs = seen.lock().unwrap();
+            assert_eq!(reqs.len(), 1);
+            assert_eq!(
+                reqs[0].uri,
+                "/?database=default&query=INSERT+INTO+hallow_logs+FORMAT+ArrowStream"
+            );
+            assert_eq!(reqs[0].headers["x-clickhouse-user"], "writer");
+            assert_eq!(reqs[0].headers["x-clickhouse-key"], "ch-secret-pw");
+            assert_eq!(reqs[0].headers["content-type"], "application/octet-stream");
+            let rdr =
+                arrow_ipc::reader::StreamReader::try_new(std::io::Cursor::new(&reqs[0].body), None)
+                    .unwrap();
+            let bs: Vec<RecordBatch> = rdr.map(Result::unwrap).collect();
+            assert_eq!(bs[0].num_rows(), 2);
+        }
+
+        srv.abort();
     }
 }

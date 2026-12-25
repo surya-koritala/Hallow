@@ -446,11 +446,13 @@ fn validate_toml_against_schema(
 fn all_destination_kinds() -> Vec<DestinationKind> {
     let kinds = vec![
         DestinationKind::OtlpHttp,
+        DestinationKind::OtlpGrpc,
         DestinationKind::SplunkHec,
         DestinationKind::SplunkS2s,
         DestinationKind::DatadogLogs,
         DestinationKind::DatadogSeries,
         DestinationKind::ElasticBulk,
+        DestinationKind::Opensearch,
         DestinationKind::Loki,
         DestinationKind::Clickhouse,
         DestinationKind::PromRemoteWrite,
@@ -473,11 +475,13 @@ fn all_destination_kinds() -> Vec<DestinationKind> {
     for &k in &kinds {
         match k {
             DestinationKind::OtlpHttp
+            | DestinationKind::OtlpGrpc
             | DestinationKind::SplunkHec
             | DestinationKind::SplunkS2s
             | DestinationKind::DatadogLogs
             | DestinationKind::DatadogSeries
             | DestinationKind::ElasticBulk
+            | DestinationKind::Opensearch
             | DestinationKind::Loki
             | DestinationKind::Clickhouse
             | DestinationKind::PromRemoteWrite
@@ -795,7 +799,7 @@ fn core_config_enums_match_json_schema() {
     );
     assert_eq!(
         read_schema_enum(&schema, "DestinationConfig", Some("format")).unwrap(),
-        BTreeSet::from(["", "json_each_row", "row_binary"])
+        BTreeSet::from(["", "json_each_row", "row_binary", "arrow_stream"])
     );
 }
 

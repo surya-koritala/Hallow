@@ -242,6 +242,8 @@ export interface SearchHit {
   body: string;
   attributes_json: string;
   source_file: string;
+  metric_name?: string;
+  metric_value?: number | null;
 }
 
 export interface SearchBucket {

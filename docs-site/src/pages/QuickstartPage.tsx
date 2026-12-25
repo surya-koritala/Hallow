@@ -11,7 +11,7 @@ export function QuickstartPage(props: QuickstartPageProps) {
   return (
     <article class="doc-article">
       <header class="page-hero" id="overview">
-        <div class="eyebrow">Pure-Rust Telemetry Router · v0.21.0</div>
+        <div class="eyebrow">Pure-Rust Telemetry Router · v0.22.0</div>
         <h1 class="page-title">Cut observability &amp; SIEM bills up to 95% without losing a single error.</h1>
         <p class="page-lead">
           <strong>Hallow</strong> is a single <code>~21 MiB</code> pure-Rust binary (

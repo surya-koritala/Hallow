@@ -622,6 +622,7 @@ pub struct FleetManager {
     pub capture: Arc<LiveCaptureHub>,
     pub gitops: Arc<GitOpsManager>,
     pub ha: Option<Arc<HaCoordinator>>,
+    pub opamp: Arc<crate::control::opamp::OpAmpRegistry>,
     ha_node_id: String,
     ui_enabled: bool,
 }
@@ -674,6 +675,7 @@ impl FleetManager {
             capture,
             gitops,
             ha,
+            opamp: Arc::new(crate::control::opamp::OpAmpRegistry::default()),
             ha_node_id,
             ui_enabled: cfg.ui_enabled,
         })
@@ -696,7 +698,7 @@ impl FleetManager {
             let snap = ha.snapshot();
             (1, u8::from(ha.is_active()), snap.epoch)
         });
-        format!(
+        let mut out = format!(
             "# HELP hallow_leader_ha_enabled Whether Active-Standby HA mode is enabled (1=yes, 0=no).\n\
              # TYPE hallow_leader_ha_enabled gauge\n\
              hallow_leader_ha_enabled {ha_enabled}\n\
@@ -715,7 +717,22 @@ impl FleetManager {
              # HELP hallow_leader_active_alerts Active fleet alerts.\n\
              # TYPE hallow_leader_active_alerts gauge\n\
              hallow_leader_active_alerts {alerts}\n"
-        )
+        );
+        self.opamp.metrics().render_prometheus(&mut out);
+        out
+    }
+
+    /// Return the active bundle TOML for `group` (or `"default"`) if published, used to push
+    /// `OpAMP` remote configuration to connected `OpenTelemetry` Collectors.
+    pub fn active_bundle_toml(&self, group: &str) -> Option<String> {
+        let g = self.inner.read().ok()?;
+        let grp = g.groups.get(group).or_else(|| g.groups.get("default"))?;
+        if grp.active_version == 0 {
+            return None;
+        }
+        grp.bundles
+            .get(&grp.active_version)
+            .map(|b| b.config_toml.clone())
     }
 
     /// Replicate a group's metadata (and optionally one or all immutable bundles) to the shared HA object store.
@@ -2673,6 +2690,72 @@ async fn handle_leader_req(
                 Err(msg) => json_resp(StatusCode::BAD_REQUEST, json_error(&msg)),
             }
         }
+        (Method::POST, "/v1/opamp") => {
+            if let Err(e) = authz(req.headers(), Action::Operate, None) {
+                return auth_err_resp(&e);
+            }
+            let Ok(body) = read_body_bounded(req.into_body(), MAX_API_BODY_BYTES).await else {
+                let err_wire = crate::control::opamp::encode_error_response(
+                    &[],
+                    crate::control::opamp::SERVER_ERROR_BAD_REQUEST,
+                    "opamp body too large",
+                );
+                let mut resp = Response::new(ControlBody::full(Bytes::from(err_wire)));
+                *resp.status_mut() = StatusCode::BAD_REQUEST;
+                resp.headers_mut().insert(
+                    CONTENT_TYPE,
+                    HeaderValue::from_static("application/x-protobuf"),
+                );
+                return resp;
+            };
+            let group_name = query_str
+                .as_deref()
+                .and_then(|q| {
+                    q.split('&')
+                        .find_map(|p| p.strip_prefix("group="))
+                        .filter(|s| !s.is_empty())
+                        .map(str::to_owned)
+                })
+                .unwrap_or_else(|| "default".to_owned());
+            let active_toml = fleet.active_bundle_toml(&group_name);
+            let desired = active_toml
+                .as_deref()
+                .map(|toml| ("hallow.toml", toml.as_bytes(), "application/toml"));
+            match fleet.opamp.handle_exchange(&body, desired, unix_now_ns()) {
+                Ok(wire) => {
+                    let mut resp = Response::new(ControlBody::full(Bytes::from(wire)));
+                    *resp.status_mut() = StatusCode::OK;
+                    resp.headers_mut().insert(
+                        CONTENT_TYPE,
+                        HeaderValue::from_static("application/x-protobuf"),
+                    );
+                    resp
+                }
+                Err(msg) => {
+                    let err_wire = crate::control::opamp::encode_error_response(
+                        &[],
+                        crate::control::opamp::SERVER_ERROR_BAD_REQUEST,
+                        &msg,
+                    );
+                    let mut resp = Response::new(ControlBody::full(Bytes::from(err_wire)));
+                    *resp.status_mut() = StatusCode::BAD_REQUEST;
+                    resp.headers_mut().insert(
+                        CONTENT_TYPE,
+                        HeaderValue::from_static("application/x-protobuf"),
+                    );
+                    resp
+                }
+            }
+        }
+        (Method::GET, "/api/v1/opamp/agents") => {
+            if let Err(e) = authz(req.headers(), Action::Read, None) {
+                return auth_err_resp(&e);
+            }
+            json_resp(
+                StatusCode::OK,
+                fleet.opamp.list_agents_json(unix_now_ns(), 30_000),
+            )
+        }
         (Method::POST, "/api/v1/search") => {
             let p = match authz(req.headers(), Action::Read, None) {
                 Ok(p) => p,
@@ -4465,6 +4548,76 @@ mod tests {
                 .await
                 .1
                 .contains("rows_replayed")
+        );
+        // Cold search API on Leader (empty lake + bad payload)
+        let search_req = format!(r#"{{"source":"file://{}"}}"#, empty_lake.display());
+        assert!(
+            call(Method::POST, "/api/v1/search", Some(&search_req))
+                .await
+                .1
+                .contains("rows_matched")
+        );
+        assert_eq!(
+            call(Method::POST, "/api/v1/search", Some("not-valid [["))
+                .await
+                .0,
+            StatusCode::BAD_REQUEST
+        );
+        // OpenTelemetry OpAMP binary protobuf exchange + agents list + malformed error
+        assert_eq!(
+            call(
+                Method::POST,
+                "/api/v1/groups/default/deploy",
+                Some(r#"{"version":1,"canary_pct":100}"#)
+            )
+            .await
+            .0,
+            StatusCode::OK
+        );
+        let opamp_wire =
+            crate::control::opamp::encode_agent_to_server(&crate::control::opamp::AgentToServer {
+                instance_uid: b"otelcol-test-001".to_vec(),
+                sequence_num: 1,
+                capabilities: crate::control::opamp::AGENT_CAP_REPORTS_STATUS
+                    | crate::control::opamp::AGENT_CAP_ACCEPTS_REMOTE_CONFIG,
+                agent_description: Some(crate::control::opamp::AgentDescription {
+                    identifying_attributes: std::collections::BTreeMap::from([
+                        ("service.name".to_owned(), "otelcol-contrib".to_owned()),
+                        ("service.version".to_owned(), "0.120.0".to_owned()),
+                    ]),
+                    non_identifying_attributes: std::collections::BTreeMap::from([(
+                        "os.type".to_owned(),
+                        "linux".to_owned(),
+                    )]),
+                }),
+                health: Some(crate::control::opamp::ComponentHealth {
+                    healthy: true,
+                    status: "StatusOK".to_owned(),
+                    ..Default::default()
+                }),
+                ..Default::default()
+            });
+        let opamp_req = Request::builder()
+            .method(Method::POST)
+            .uri(format!("{base}/v1/opamp"))
+            .header(CONTENT_TYPE, "application/x-protobuf")
+            .body(Full::new(Bytes::from(opamp_wire)))
+            .unwrap();
+        let opamp_resp = client.request(opamp_req).await.unwrap();
+        assert_eq!(opamp_resp.status(), StatusCode::OK);
+        let opamp_bytes = opamp_resp.into_body().collect().await.unwrap().to_bytes();
+        let decoded_opamp = crate::control::opamp::decode_server_to_agent(&opamp_bytes).unwrap();
+        assert_eq!(decoded_opamp.instance_uid, b"otelcol-test-001");
+        assert!(decoded_opamp.remote_config.is_some());
+        assert!(
+            call(Method::GET, "/api/v1/opamp/agents", None)
+                .await
+                .1
+                .contains("otelcol-contrib")
+        );
+        assert_eq!(
+            call(Method::POST, "/v1/opamp", Some("")).await.0,
+            StatusCode::BAD_REQUEST
         );
         assert_eq!(
             call(
