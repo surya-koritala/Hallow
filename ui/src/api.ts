@@ -228,6 +228,41 @@ export interface GitOpsStatus {
   last_error: string;
 }
 
+export interface SearchHit {
+  signal: string;
+  timestamp_ns: number;
+  service_name: string;
+  severity_number: number;
+  severity_text: string;
+  trace_id: string;
+  span_id: string;
+  span_name: string;
+  duration_ns: number;
+  status_code: number;
+  body: string;
+  attributes_json: string;
+  source_file: string;
+}
+
+export interface SearchBucket {
+  key: string;
+  count: number;
+  min_ts_ns: number;
+  max_ts_ns: number;
+}
+
+export interface SearchReport {
+  files_scanned: number;
+  files_pruned: number;
+  rows_scanned: number;
+  rows_matched: number;
+  total_hits_returned: number;
+  truncated: boolean;
+  elapsed_ms: number;
+  hits: SearchHit[];
+  buckets: SearchBucket[];
+}
+
 const TOKEN_STORAGE_KEY = 'hallow_console_token';
 
 export function getAuthToken(): string {

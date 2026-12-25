@@ -5,6 +5,7 @@
 //! - **Vector** (`TOML`, parsed via `toml::Value`)
 //! - **`OpenTelemetry` Collector** (`YAML`, parsed via a built-in indentation-aware parser)
 //! - **`Fluent Bit`** (`INI` `[INPUT]` / `[FILTER]` / `[OUTPUT]` sections)
+//! - **Cribl Stream** (`YAML` standalone `pipeline.yml` or combined bundle)
 //!
 //! into clean, idiomatic `hallow.toml` configurations. Every emitted document is
 //! validated through [`crate::config::HallowConfig::from_toml_str`] before returning,
@@ -12,7 +13,9 @@
 
 use crate::config::HallowConfig;
 use crate::destinations::push_json_str;
-use std::collections::BTreeSet;
+use regex_automata::meta::Regex as MetaRegex;
+use regex_automata::util::syntax;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write as _;
 use std::net::SocketAddr;
 
@@ -25,15 +28,18 @@ pub enum MigrateSource {
     Otel,
     /// `Fluent Bit` classic INI (`[INPUT]`, `[FILTER]`, `[OUTPUT]`).
     FluentBit,
+    /// Cribl Stream YAML (`pipeline.yml` or combined `inputs`/`pipelines`/`routes`/`outputs`).
+    Cribl,
 }
 
 impl MigrateSource {
-    /// Parse a CLI format identifier (`vector`, `otel`, `fluent-bit`, and common aliases).
+    /// Parse a CLI format identifier (`vector`, `otel`, `fluent-bit`, `cribl`, and common aliases).
     pub fn parse(raw: &str) -> Option<Self> {
         match raw.trim().to_ascii_lowercase().as_str() {
             "vector" => Some(Self::Vector),
             "otel" | "otel-collector" | "otel_collector" | "opentelemetry" => Some(Self::Otel),
             "fluent-bit" | "fluentbit" | "fluent_bit" => Some(Self::FluentBit),
+            "cribl" | "cribl-stream" | "cribl_stream" => Some(Self::Cribl),
             _ => None,
         }
     }
@@ -44,6 +50,7 @@ impl MigrateSource {
             Self::Vector => "vector",
             Self::Otel => "otel",
             Self::FluentBit => "fluent-bit",
+            Self::Cribl => "cribl",
         }
     }
 }
@@ -83,8 +90,8 @@ impl MigrateReport {
     }
 }
 
-/// Migrate a Vector TOML, `OpenTelemetry` Collector YAML, or `Fluent Bit` INI configuration
-/// into a strictly validated `hallow.toml` document.
+/// Migrate a Vector TOML, `OpenTelemetry` Collector YAML, `Fluent Bit` INI, or Cribl Stream YAML
+/// configuration into a strictly validated `hallow.toml` document.
 ///
 /// # Errors
 /// Returns an error string if the input is empty, syntactically malformed for `source`,
@@ -102,6 +109,7 @@ pub fn migrate_config(source: MigrateSource, input: &str) -> Result<MigrateRepor
         MigrateSource::Vector => migrate_vector(input, &mut ir)?,
         MigrateSource::Otel => migrate_otel(input, &mut ir)?,
         MigrateSource::FluentBit => migrate_fluent_bit(input, &mut ir)?,
+        MigrateSource::Cribl => migrate_cribl(input, &mut ir)?,
     }
 
     let toml = ir.render_toml();
@@ -184,15 +192,116 @@ struct MigratedHotExport {
     headers: Vec<(String, String)>,
 }
 
+#[derive(Debug, Default)]
+struct MigratedS3Sqs {
+    enabled: bool,
+    sqs_queue_url: String,
+    region: String,
+}
+
+#[derive(Debug, Default)]
+struct MigratedPromScrape {
+    enabled: bool,
+    scrape_interval_ms: u64,
+    targets: Vec<(String, String)>,
+}
+
+#[derive(Debug)]
+struct MigratedPiiRule {
+    name: String,
+    pattern: String,
+    action: &'static str,
+    replacement: String,
+}
+
+#[derive(Debug)]
+struct MigratedPipeRoute {
+    name: String,
+    filter: String,
+    pipeline: String,
+    output: String,
+    final_route: bool,
+}
+
 #[derive(Debug)]
 enum MigratedStep {
-    ParseJson,
-    Filter { expr: String, drop_on_false: bool },
-    Set { field: String, value: String },
-    Rename { from: String, to: String },
-    CopyField { from: String, to: String },
-    DropFields { fields: Vec<String> },
-    Correlate { key_field: String },
+    ParseJson {
+        source: String,
+    },
+    ParseKv {
+        source: String,
+    },
+    ParseCsv {
+        source: String,
+        headers: Vec<String>,
+        delimiter: char,
+    },
+    ParseSyslog {
+        source: String,
+    },
+    ParseCef {
+        source: String,
+    },
+    ParseLeef {
+        source: String,
+    },
+    ParseXml {
+        source: String,
+    },
+    RegexExtract {
+        source: String,
+        pattern: String,
+        fields: Vec<String>,
+    },
+    AutoTimestamp {
+        field: String,
+    },
+    Filter {
+        expr: String,
+        drop_on_false: bool,
+    },
+    DropEvent,
+    Set {
+        field: String,
+        value: String,
+    },
+    Eval {
+        field: String,
+        expr: String,
+    },
+    Rename {
+        from: String,
+        to: String,
+    },
+    CopyField {
+        from: String,
+        to: String,
+    },
+    DropFields {
+        fields: Vec<String>,
+    },
+    KeepFields {
+        fields: Vec<String>,
+    },
+    SerializeJson {
+        target_field: String,
+    },
+    SerializeKv {
+        target_field: String,
+    },
+    RedactPii,
+    Sample {
+        rate: u32,
+        key_field: String,
+    },
+    Suppress {
+        key_field: String,
+        window_ms: u64,
+        max_keys: Option<usize>,
+    },
+    Correlate {
+        key_field: String,
+    },
 }
 
 #[derive(Debug)]
@@ -211,6 +320,7 @@ struct MigratedDest {
     table: String,
     index: String,
     topic: String,
+    syslog_protocol: String,
     compression: String,
     token: String,
     token_env: String,
@@ -236,6 +346,8 @@ struct MigratedConfig {
     target_traces_per_sec: Option<u32>,
     hot_export: Option<MigratedHotExport>,
     cold_tap: Option<MigratedColdTap>,
+    pii_enabled: bool,
+    pii_custom_rules: Vec<MigratedPiiRule>,
     syslog: Option<MigratedSyslog>,
     http: Option<MigratedHttp>,
     kafka: Option<MigratedKafka>,
@@ -243,6 +355,9 @@ struct MigratedConfig {
     statsd: Option<MigratedStatsd>,
     fluent: Option<MigratedFluent>,
     nats: Option<MigratedNats>,
+    s3_sqs: Option<MigratedS3Sqs>,
+    prometheus_scrape: Option<MigratedPromScrape>,
+    pipe_routes: Vec<MigratedPipeRoute>,
     pipelines: Vec<MigratedPipeline>,
     destinations: Vec<MigratedDest>,
     used_dest_names: BTreeSet<String>,
@@ -268,6 +383,8 @@ impl MigratedConfig {
             target_traces_per_sec: None,
             hot_export: None,
             cold_tap: None,
+            pii_enabled: false,
+            pii_custom_rules: Vec::new(),
             syslog: None,
             http: None,
             kafka: None,
@@ -275,6 +392,9 @@ impl MigratedConfig {
             statsd: None,
             fluent: None,
             nats: None,
+            s3_sqs: None,
+            prometheus_scrape: None,
+            pipe_routes: Vec::new(),
             pipelines: Vec::new(),
             destinations: Vec::new(),
             used_dest_names: BTreeSet::new(),
@@ -450,6 +570,20 @@ impl MigratedConfig {
             }
             out.push('\n');
         }
+
+        if self.pii_enabled {
+            out.push_str("[pii]\nenabled = true\n\n");
+            for rule in &self.pii_custom_rules {
+                out.push_str("[[pii.custom_rules]]\n");
+                let _ = writeln!(out, "name = {}", toml_quote(&rule.name));
+                let _ = writeln!(out, "pattern = {}", toml_quote(&rule.pattern));
+                let _ = writeln!(out, "action = {}", toml_quote(rule.action));
+                if !rule.replacement.is_empty() {
+                    let _ = writeln!(out, "replacement = {}", toml_quote(&rule.replacement));
+                }
+                out.push('\n');
+            }
+        }
     }
 
     fn render_sources(&self, out: &mut String) {
@@ -521,24 +655,65 @@ impl MigratedConfig {
             let _ = writeln!(out, "subjects = {}", toml_str_array(&n.subjects));
             out.push('\n');
         }
+        if let Some(ref s3) = self.s3_sqs {
+            let _ = writeln!(out, "[sources.s3_sqs]\nenabled = {}", s3.enabled);
+            if !s3.sqs_queue_url.is_empty() {
+                let _ = writeln!(out, "sqs_queue_url = {}", toml_quote(&s3.sqs_queue_url));
+            }
+            if !s3.region.is_empty() {
+                let _ = writeln!(out, "region = {}", toml_quote(&s3.region));
+            }
+            out.push('\n');
+        }
+        if let Some(ref ps) = self.prometheus_scrape {
+            let _ = writeln!(out, "[sources.prometheus_scrape]\nenabled = {}", ps.enabled);
+            if ps.scrape_interval_ms > 0 {
+                let _ = writeln!(out, "scrape_interval_ms = {}", ps.scrape_interval_ms);
+                if ps.scrape_interval_ms < 5_000 {
+                    let _ = writeln!(out, "scrape_timeout_ms = {}", ps.scrape_interval_ms);
+                }
+            }
+            out.push('\n');
+            for (url, job) in &ps.targets {
+                out.push_str("[[sources.prometheus_scrape.targets]]\n");
+                let _ = writeln!(out, "url = {}", toml_quote(url));
+                if !job.is_empty() {
+                    let _ = writeln!(out, "job = {}", toml_quote(job));
+                }
+                out.push('\n');
+            }
+        }
     }
 
     fn render_pipelines(&self, out: &mut String) {
-        if self.pipelines.is_empty() {
+        if self.pipelines.is_empty() && self.pipe_routes.is_empty() {
             return;
         }
         out.push_str("[pipelines]\nenabled = true\n\n");
-        for (idx, pipe) in self.pipelines.iter().enumerate() {
-            let is_last = idx + 1 == self.pipelines.len();
-            out.push_str("[[pipelines.routes]]\n");
-            let _ = writeln!(
-                out,
-                "name = {}",
-                toml_quote(&format!("route_{}", pipe.name))
-            );
-            out.push_str("filter = \"true\"\n");
-            let _ = writeln!(out, "pipeline = {}", toml_quote(&pipe.name));
-            let _ = writeln!(out, "final_route = {is_last}\n");
+        if self.pipe_routes.is_empty() {
+            for (idx, pipe) in self.pipelines.iter().enumerate() {
+                let is_last = idx + 1 == self.pipelines.len();
+                out.push_str("[[pipelines.routes]]\n");
+                let _ = writeln!(
+                    out,
+                    "name = {}",
+                    toml_quote(&format!("route_{}", pipe.name))
+                );
+                out.push_str("filter = \"true\"\n");
+                let _ = writeln!(out, "pipeline = {}", toml_quote(&pipe.name));
+                let _ = writeln!(out, "final_route = {is_last}\n");
+            }
+        } else {
+            for route in &self.pipe_routes {
+                out.push_str("[[pipelines.routes]]\n");
+                let _ = writeln!(out, "name = {}", toml_quote(&route.name));
+                let _ = writeln!(out, "filter = {}", toml_quote(&route.filter));
+                let _ = writeln!(out, "pipeline = {}", toml_quote(&route.pipeline));
+                if !route.output.is_empty() {
+                    let _ = writeln!(out, "output = {}", toml_quote(&route.output));
+                }
+                let _ = writeln!(out, "final_route = {}\n", route.final_route);
+            }
         }
         for pipe in &self.pipelines {
             out.push_str("[[pipelines.pipelines]]\n");
@@ -580,6 +755,9 @@ impl MigratedConfig {
             if !d.topic.is_empty() {
                 let _ = writeln!(out, "topic = {}", toml_quote(&d.topic));
             }
+            if !d.syslog_protocol.is_empty() {
+                let _ = writeln!(out, "syslog_protocol = {}", toml_quote(&d.syslog_protocol));
+            }
             if !d.compression.is_empty() {
                 let _ = writeln!(out, "compression = {}", toml_quote(&d.compression));
             }
@@ -611,9 +789,77 @@ impl MigratedConfig {
     }
 }
 
+fn render_optional_source_step(out: &mut String, kind: &str, source: &str) {
+    if source.is_empty() {
+        let _ = write!(out, "{{ type = \"{kind}\" }}");
+    } else {
+        let _ = write!(
+            out,
+            "{{ type = \"{kind}\", source = {} }}",
+            toml_quote(source)
+        );
+    }
+}
+
+#[allow(clippy::too_many_lines)]
 fn render_step(out: &mut String, step: &MigratedStep) {
     match step {
-        MigratedStep::ParseJson => out.push_str("{ type = \"parse_json\" }"),
+        MigratedStep::ParseJson { source } => {
+            render_optional_source_step(out, "parse_json", source);
+        }
+        MigratedStep::ParseKv { source } => render_optional_source_step(out, "parse_kv", source),
+        MigratedStep::ParseCsv {
+            source,
+            headers,
+            delimiter,
+        } => {
+            out.push_str("{ type = \"parse_csv\"");
+            if !source.is_empty() {
+                let _ = write!(out, ", source = {}", toml_quote(source));
+            }
+            if !headers.is_empty() {
+                let _ = write!(out, ", headers = {}", toml_str_array(headers));
+            }
+            if *delimiter != ',' {
+                let _ = write!(out, ", delimiter = {}", toml_quote(&delimiter.to_string()));
+            }
+            out.push_str(" }");
+        }
+        MigratedStep::ParseSyslog { source } => {
+            render_optional_source_step(out, "parse_syslog", source);
+        }
+        MigratedStep::ParseCef { source } => render_optional_source_step(out, "parse_cef", source),
+        MigratedStep::ParseLeef { source } => {
+            render_optional_source_step(out, "parse_leef", source);
+        }
+        MigratedStep::ParseXml { source } => render_optional_source_step(out, "parse_xml", source),
+        MigratedStep::RegexExtract {
+            source,
+            pattern,
+            fields,
+        } => {
+            out.push_str("{ type = \"regex_extract\"");
+            if !source.is_empty() {
+                let _ = write!(out, ", source = {}", toml_quote(source));
+            }
+            let _ = write!(
+                out,
+                ", pattern = {}, fields = {} }}",
+                toml_quote(pattern),
+                toml_str_array(fields)
+            );
+        }
+        MigratedStep::AutoTimestamp { field } => {
+            if field.is_empty() {
+                out.push_str("{ type = \"auto_timestamp\" }");
+            } else {
+                let _ = write!(
+                    out,
+                    "{{ type = \"auto_timestamp\", field = {} }}",
+                    toml_quote(field)
+                );
+            }
+        }
         MigratedStep::Filter {
             expr,
             drop_on_false,
@@ -624,12 +870,21 @@ fn render_step(out: &mut String, step: &MigratedStep) {
                 toml_quote(expr)
             );
         }
+        MigratedStep::DropEvent => out.push_str("{ type = \"drop_event\" }"),
         MigratedStep::Set { field, value } => {
             let _ = write!(
                 out,
                 "{{ type = \"set\", field = {}, value = {} }}",
                 toml_quote(field),
                 toml_quote(value)
+            );
+        }
+        MigratedStep::Eval { field, expr } => {
+            let _ = write!(
+                out,
+                "{{ type = \"eval\", field = {}, expr = {} }}",
+                toml_quote(field),
+                toml_quote(expr)
             );
         }
         MigratedStep::Rename { from, to } => {
@@ -654,6 +909,59 @@ fn render_step(out: &mut String, step: &MigratedStep) {
                 "{{ type = \"drop_fields\", fields = {} }}",
                 toml_str_array(fields)
             );
+        }
+        MigratedStep::KeepFields { fields } => {
+            let _ = write!(
+                out,
+                "{{ type = \"keep_fields\", fields = {} }}",
+                toml_str_array(fields)
+            );
+        }
+        MigratedStep::SerializeJson { target_field } => {
+            if target_field.is_empty() {
+                out.push_str("{ type = \"serialize_json\" }");
+            } else {
+                let _ = write!(
+                    out,
+                    "{{ type = \"serialize_json\", target_field = {} }}",
+                    toml_quote(target_field)
+                );
+            }
+        }
+        MigratedStep::SerializeKv { target_field } => {
+            if target_field.is_empty() {
+                out.push_str("{ type = \"serialize_kv\" }");
+            } else {
+                let _ = write!(
+                    out,
+                    "{{ type = \"serialize_kv\", target_field = {} }}",
+                    toml_quote(target_field)
+                );
+            }
+        }
+        MigratedStep::RedactPii => out.push_str("{ type = \"redact_pii\" }"),
+        MigratedStep::Sample { rate, key_field } => {
+            out.push_str("{ type = \"sample\"");
+            let _ = write!(out, ", rate = {rate}");
+            if !key_field.is_empty() {
+                let _ = write!(out, ", key_field = {}", toml_quote(key_field));
+            }
+            out.push_str(" }");
+        }
+        MigratedStep::Suppress {
+            key_field,
+            window_ms,
+            max_keys,
+        } => {
+            let _ = write!(
+                out,
+                "{{ type = \"suppress\", key_field = {}, window_ms = {window_ms}",
+                toml_quote(key_field)
+            );
+            if let Some(mk) = max_keys {
+                let _ = write!(out, ", max_keys = {mk}");
+            }
+            out.push_str(" }");
         }
         MigratedStep::Correlate { key_field } => {
             let _ = write!(
@@ -1131,7 +1439,9 @@ fn translate_vrl_remap(source: &str) -> (Vec<MigratedStep>, Vec<String>) {
             continue;
         }
         if line.contains("parse_json") {
-            steps.push(MigratedStep::ParseJson);
+            steps.push(MigratedStep::ParseJson {
+                source: String::new(),
+            });
             continue;
         }
         if let Some(inner) = line
@@ -1455,11 +1765,14 @@ fn parse_yaml_kv_value(
 ) -> Result<YamlVal, String> {
     let trimmed = val_part.trim();
     if trimmed.is_empty() {
-        if let Some(next) = lines.get(*idx)
-            && next.indent > parent_indent
-        {
-            let child_indent = next.indent;
-            return parse_yaml_block(lines, idx, child_indent, depth);
+        if let Some(next) = lines.get(*idx) {
+            if next.indent > parent_indent {
+                let child_indent = next.indent;
+                return parse_yaml_block(lines, idx, child_indent, depth);
+            }
+            if next.indent == parent_indent && (next.text.starts_with("- ") || next.text == "-") {
+                return parse_yaml_seq(lines, idx, parent_indent, depth);
+            }
         }
         return Ok(YamlVal::Map(Vec::new()));
     }
@@ -2377,6 +2690,1557 @@ fn migrate_fb_output(idx: usize, sec: &IniSection, ir: &mut MigratedConfig) {
 
     ir.destinations.push(dest);
     ir.mapped_destinations += 1;
+}
+
+// ============================================================================
+// 4. Cribl Stream YAML Migration (pipeline.yml & Combined Bundle)
+// ============================================================================
+
+fn migrate_cribl(input: &str, ir: &mut MigratedConfig) -> Result<(), String> {
+    let root = parse_yaml_document(input)?;
+    let Some(top) = root.as_map() else {
+        return Err("Cribl Stream YAML root must be a mapping".to_owned());
+    };
+
+    let has_bundle_section = top
+        .iter()
+        .any(|(k, _)| matches!(k.as_str(), "inputs" | "pipelines" | "routes" | "outputs"));
+    let has_standalone_pipeline = root.get("conf").and_then(|c| c.get("functions")).is_some()
+        || root.get("functions").is_some();
+
+    if !has_bundle_section && !has_standalone_pipeline {
+        return Err(
+            "Cribl Stream YAML must contain at least one of inputs, pipelines, routes, outputs, or conf.functions"
+                .to_owned(),
+        );
+    }
+
+    if let Some(inputs) = root.get("inputs") {
+        for (id, cfg) in cribl_entries(inputs, "input") {
+            migrate_cribl_input(&id, cfg, ir);
+        }
+    }
+
+    let mut pipe_id_map: BTreeMap<String, String> = BTreeMap::new();
+    if let Some(pipelines) = root.get("pipelines") {
+        for (id, cfg) in cribl_entries(pipelines, "pipeline") {
+            let mapped = migrate_cribl_pipeline(&id, cfg, ir);
+            pipe_id_map.insert(id, mapped);
+        }
+    }
+    if has_standalone_pipeline {
+        let pipe_id = root
+            .get_str("id")
+            .unwrap_or_else(|| "cribl_pipeline".to_owned());
+        let mapped = migrate_cribl_pipeline(&pipe_id, &root, ir);
+        pipe_id_map.insert(pipe_id, mapped);
+    }
+
+    if let Some(routes_val) = root.get("routes") {
+        let route_items = routes_val
+            .as_seq()
+            .or_else(|| routes_val.get("routes").and_then(YamlVal::as_seq))
+            .unwrap_or(&[]);
+        migrate_cribl_routes(route_items, &mut pipe_id_map, ir);
+    }
+
+    if let Some(outputs) = root.get("outputs") {
+        for (id, cfg) in cribl_entries(outputs, "output") {
+            migrate_cribl_output(&id, cfg, ir);
+        }
+    }
+
+    Ok(())
+}
+
+fn cribl_entries<'a>(val: &'a YamlVal, fallback_prefix: &str) -> Vec<(String, &'a YamlVal)> {
+    match val {
+        YamlVal::Map(entries) => entries.iter().map(|(k, v)| (k.clone(), v)).collect(),
+        YamlVal::Seq(items) => items
+            .iter()
+            .enumerate()
+            .map(|(idx, item)| {
+                let id = item
+                    .get_str("id")
+                    .or_else(|| item.get_str("name"))
+                    .unwrap_or_else(|| format!("{fallback_prefix}_{idx}"));
+                (id, item)
+            })
+            .collect(),
+        YamlVal::Scalar(_) => Vec::new(),
+    }
+}
+
+fn cribl_is_disabled(cfg: &YamlVal) -> bool {
+    cfg.get_str("disabled")
+        .is_some_and(|v| v.eq_ignore_ascii_case("true"))
+}
+
+fn cribl_src_field(raw: Option<&str>) -> String {
+    match raw.map(str::trim) {
+        None | Some("" | "_raw" | "body") => String::new(),
+        Some(other) => other.to_owned(),
+    }
+}
+
+#[allow(clippy::too_many_lines)]
+fn migrate_cribl_input(id: &str, cfg: &YamlVal, ir: &mut MigratedConfig) {
+    if cribl_is_disabled(cfg) {
+        return;
+    }
+    let kind = cfg
+        .get_str("type")
+        .unwrap_or_else(|| id.to_owned())
+        .to_ascii_lowercase();
+    let host = cfg.get_str("host").unwrap_or_else(|| "0.0.0.0".to_owned());
+
+    match kind.as_str() {
+        "syslog" => {
+            let slot = ir.syslog.get_or_insert_with(MigratedSyslog::default);
+            if let Some(udp_port) = cfg.get_str("udpPort") {
+                slot.udp_addr = format!("{host}:{udp_port}");
+            }
+            if let Some(tcp_port) = cfg.get_str("tcpPort") {
+                slot.tcp_addr = format!("{host}:{tcp_port}");
+            }
+            if slot.udp_addr.is_empty() && slot.tcp_addr.is_empty() {
+                let port = cfg.get_str("port").unwrap_or_else(|| "5140".to_owned());
+                slot.udp_addr = format!("{host}:{port}");
+            }
+            if slot.default_service.is_empty() {
+                "syslog".clone_into(&mut slot.default_service);
+            }
+            ir.mapped_sources += 1;
+        }
+        "splunk_hec" => {
+            let port = cfg.get_str("port").unwrap_or_else(|| "8088".to_owned());
+            let slot = ir.http.get_or_insert_with(MigratedHttp::default);
+            if slot.addr.is_empty() {
+                slot.addr = format!("{host}:{port}");
+            }
+            let token_opt = cfg.get_str("token").or_else(|| {
+                cfg.get("authTokens")
+                    .and_then(YamlVal::as_seq)
+                    .and_then(|s| s.first())
+                    .and_then(|item| item.get_str("token"))
+            });
+            if let Some(tok) = token_opt {
+                if let Some(env_name) = extract_env_var(&tok) {
+                    slot.splunk_hec_token_env = env_name;
+                } else {
+                    ir.warnings.push(format!(
+                        "Cribl splunk_hec input '{id}' has literal token; configure sources.http.splunk_hec_token_env"
+                    ));
+                }
+            }
+            ir.mapped_sources += 1;
+        }
+        "open_telemetry" | "otlp" => {
+            ir.ingress_notes.push(format!(
+                "Migrated from Cribl open_telemetry input '{id}' (native Hallow OTLP ingress)."
+            ));
+            let grpc_port = cfg
+                .get_str("grpcPort")
+                .or_else(|| cfg.get_str("port"))
+                .unwrap_or_else(|| "4317".to_owned());
+            ir.set_ingress_grpc(&format!("{host}:{grpc_port}"));
+            if let Some(http_port) = cfg.get_str("httpPort") {
+                ir.set_ingress_http(&format!("{host}:{http_port}"));
+            }
+            ir.mapped_sources += 1;
+        }
+        "kafka" | "confluent_cloud" | "msk" => {
+            let brokers = cfg.get_str_list("brokers");
+            let topics = cfg.get_str_list("topics");
+            let valid = !brokers.is_empty() && !topics.is_empty();
+            if !valid {
+                ir.warnings.push(format!(
+                    "Cribl kafka input '{id}' missing brokers or topics; sources.kafka left disabled"
+                ));
+            }
+            let start_offset = if cfg
+                .get_str("fromBeginning")
+                .is_some_and(|v| v.eq_ignore_ascii_case("true"))
+            {
+                "earliest"
+            } else {
+                "latest"
+            };
+            ir.kafka = Some(MigratedKafka {
+                enabled: valid,
+                brokers,
+                topics,
+                consumer_group: cfg
+                    .get_str("groupId")
+                    .unwrap_or_else(|| "hallow-consumer".to_owned()),
+                start_offset: start_offset.to_owned(),
+            });
+            ir.mapped_sources += 1;
+        }
+        "s3" | "sqs" => {
+            let queue_url = cfg
+                .get_str("queueName")
+                .or_else(|| cfg.get_str("sqsQueueUrl"))
+                .or_else(|| cfg.get_str("queueUrl"))
+                .unwrap_or_default();
+            let region = cfg
+                .get_str("region")
+                .or_else(|| cfg.get_str("awsRegion"))
+                .unwrap_or_else(|| "us-east-1".to_owned());
+            let enabled = !queue_url.is_empty();
+            if !enabled {
+                ir.warnings.push(format!(
+                    "Cribl s3 input '{id}' missing SQS queueName/queueUrl; sources.s3_sqs left disabled"
+                ));
+            }
+            ir.s3_sqs = Some(MigratedS3Sqs {
+                enabled,
+                sqs_queue_url: queue_url,
+                region,
+            });
+            ir.mapped_sources += 1;
+        }
+        "http" | "http_raw" | "datadog" | "elastic" | "loki" => {
+            let port = cfg.get_str("port").unwrap_or_else(|| "8088".to_owned());
+            let slot = ir.http.get_or_insert_with(MigratedHttp::default);
+            if slot.addr.is_empty() {
+                slot.addr = format!("{host}:{port}");
+            }
+            ir.mapped_sources += 1;
+        }
+        "statsd" | "statsd_ext" => {
+            let slot = ir.statsd.get_or_insert_with(MigratedStatsd::default);
+            if let Some(udp_port) = cfg.get_str("udpPort").or_else(|| cfg.get_str("port")) {
+                slot.udp_addr = format!("{host}:{udp_port}");
+            }
+            if let Some(tcp_port) = cfg.get_str("tcpPort") {
+                slot.tcp_addr = format!("{host}:{tcp_port}");
+            }
+            if slot.udp_addr.is_empty() && slot.tcp_addr.is_empty() {
+                slot.udp_addr = format!("{host}:8125");
+            }
+            ir.mapped_sources += 1;
+        }
+        "prometheus" | "prometheus_rw" => {
+            let raw_targets = cfg
+                .get("targetList")
+                .or_else(|| cfg.get("targets"))
+                .and_then(YamlVal::as_seq);
+            let mut targets = Vec::new();
+            if let Some(items) = raw_targets {
+                for item in items {
+                    let raw_url = item
+                        .as_scalar()
+                        .map(str::to_owned)
+                        .or_else(|| item.get_str("url"))
+                        .or_else(|| item.get_str("host"));
+                    if let Some(u) = raw_url {
+                        let url = ensure_http_scheme(&u, false);
+                        if url
+                            .parse::<http::Uri>()
+                            .is_ok_and(|uri| uri.authority().is_some_and(|a| !a.host().is_empty()))
+                        {
+                            let job = item
+                                .get_str("job")
+                                .unwrap_or_else(|| sanitize_ident(id, "prometheus"));
+                            targets.push((url, job));
+                        }
+                    }
+                }
+            }
+            if targets.is_empty() {
+                let slot = ir.http.get_or_insert_with(MigratedHttp::default);
+                if slot.addr.is_empty() {
+                    let port = cfg.get_str("port").unwrap_or_else(|| "8088".to_owned());
+                    slot.addr = format!("{host}:{port}");
+                }
+                ir.warnings.push(format!(
+                    "Cribl prometheus input '{id}' mapped to [sources.http] (POST /api/v1/write Remote Write)"
+                ));
+            } else {
+                let interval_ms = cfg
+                    .get_str("interval")
+                    .and_then(|s| s.parse::<u64>().ok())
+                    .map_or(15_000, |sec| {
+                        sec.saturating_mul(1_000).clamp(200, 3_600_000)
+                    });
+                ir.prometheus_scrape = Some(MigratedPromScrape {
+                    enabled: true,
+                    scrape_interval_ms: interval_ms,
+                    targets,
+                });
+            }
+            ir.mapped_sources += 1;
+        }
+        other => {
+            ir.warnings.push(format!(
+                "Cribl input '{id}' (type='{other}') has no automatic mapping; configure manually"
+            ));
+        }
+    }
+}
+
+fn migrate_cribl_pipeline(id: &str, cfg: &YamlVal, ir: &mut MigratedConfig) -> String {
+    let pipe_name = ir.unique_pipe_name(id);
+    let funcs = cfg
+        .get("conf")
+        .and_then(|c| c.get("functions"))
+        .or_else(|| cfg.get("functions"))
+        .and_then(YamlVal::as_seq)
+        .unwrap_or(&[]);
+
+    let mut steps = Vec::new();
+    for func in funcs {
+        migrate_cribl_function(&pipe_name, func, &mut steps, ir);
+    }
+    ir.pipelines.push(MigratedPipeline {
+        name: pipe_name.clone(),
+        steps,
+    });
+    pipe_name
+}
+
+#[allow(clippy::too_many_lines)]
+fn migrate_cribl_function(
+    pipe_name: &str,
+    func: &YamlVal,
+    steps: &mut Vec<MigratedStep>,
+    ir: &mut MigratedConfig,
+) {
+    if cribl_is_disabled(func) {
+        return;
+    }
+    let func_id = func.get_str("id").unwrap_or_default().to_ascii_lowercase();
+    let conf = func.get("conf");
+    let fn_filter = func.get_str("filter").unwrap_or_default();
+
+    if func_id != "drop"
+        && func_id != "comment"
+        && !fn_filter.trim().is_empty()
+        && !fn_filter.trim().eq_ignore_ascii_case("true")
+    {
+        ir.warnings.push(format!(
+            "Cribl pipeline '{pipe_name}' function '{func_id}' has conditional filter '{fn_filter}'; review as a separate Hallow route or filter step"
+        ));
+    }
+
+    match func_id.as_str() {
+        "serde" | "parser" => {
+            migrate_cribl_serde(pipe_name, conf, steps, ir);
+        }
+        "serialize" => {
+            migrate_cribl_serialize(pipe_name, conf, steps, ir);
+        }
+        "drop" => {
+            let eff_filter = if fn_filter.trim().is_empty() {
+                conf.and_then(|c| c.get_str("filter")).unwrap_or_default()
+            } else {
+                fn_filter
+            };
+            let trimmed = eff_filter.trim();
+            if trimmed.is_empty() || trimmed.eq_ignore_ascii_case("true") {
+                steps.push(MigratedStep::DropEvent);
+                ir.mapped_transforms += 1;
+            } else if trimmed.eq_ignore_ascii_case("false") {
+                // Never drops; clean no-op.
+            } else if let Some(translated) = cribl_filter_to_hallow(trimmed) {
+                let keep_expr = format!("!({translated})");
+                if is_valid_hallow_filter_expr(&keep_expr) {
+                    steps.push(MigratedStep::Filter {
+                        expr: keep_expr,
+                        drop_on_false: true,
+                    });
+                    ir.mapped_transforms += 1;
+                } else {
+                    ir.warnings.push(format!(
+                        "Cribl drop filter '{trimmed}' in pipeline '{pipe_name}' requires manual Hallow-QL translation"
+                    ));
+                }
+            } else {
+                ir.warnings.push(format!(
+                    "Cribl drop filter '{trimmed}' in pipeline '{pipe_name}' requires manual Hallow-QL translation"
+                ));
+            }
+        }
+        "mask" => {
+            migrate_cribl_mask(pipe_name, conf, steps, ir);
+        }
+        "eval" => {
+            migrate_cribl_eval(pipe_name, conf, steps, ir);
+        }
+        "regex_extract" => {
+            migrate_cribl_regex_extract(pipe_name, conf, steps, ir);
+        }
+        "rename" => {
+            migrate_cribl_rename(pipe_name, conf, steps, ir);
+        }
+        "sampling" => {
+            migrate_cribl_sampling(pipe_name, conf, steps, ir);
+        }
+        "suppress" => {
+            migrate_cribl_suppress(pipe_name, conf, steps, ir);
+        }
+        "auto_timestamp" => {
+            let field = cribl_src_field(conf.and_then(|c| c.get_str("srcField")).as_deref());
+            steps.push(MigratedStep::AutoTimestamp { field });
+            ir.mapped_transforms += 1;
+        }
+        "comment" => {
+            // Pure documentation annotation in Cribl; skipped without warning.
+        }
+        "numerify" => {
+            ir.warnings.push(format!(
+                "Cribl pipeline '{pipe_name}' uses 'numerify'; Hallow typed parsers (parse_json/parse_kv) and eval numeric casts handle numeric typing automatically"
+            ));
+        }
+        other => {
+            ir.warnings.push(format!(
+                "Cribl pipeline '{pipe_name}' function '{other}' has no automatic mapping; review manually"
+            ));
+        }
+    }
+}
+
+fn migrate_cribl_serde(
+    pipe_name: &str,
+    conf: Option<&YamlVal>,
+    steps: &mut Vec<MigratedStep>,
+    ir: &mut MigratedConfig,
+) {
+    let mode = conf
+        .and_then(|c| c.get_str("mode"))
+        .unwrap_or_else(|| "extract".to_owned())
+        .to_ascii_lowercase();
+    let kind = conf
+        .and_then(|c| c.get_str("type"))
+        .unwrap_or_else(|| "json".to_owned())
+        .to_ascii_lowercase();
+
+    if mode == "reserialize" || mode == "serialize" {
+        migrate_cribl_serialize(pipe_name, conf, steps, ir);
+        return;
+    }
+
+    let source = cribl_src_field(conf.and_then(|c| c.get_str("srcField")).as_deref());
+    match kind.as_str() {
+        "json" => {
+            steps.push(MigratedStep::ParseJson { source });
+            ir.mapped_transforms += 1;
+        }
+        "kvp" | "kv" => {
+            steps.push(MigratedStep::ParseKv { source });
+            ir.mapped_transforms += 1;
+        }
+        "csv" | "delim" | "clf" | "elff" => {
+            let headers = conf.map(|c| c.get_str_list("fields")).unwrap_or_default();
+            let delimiter = conf
+                .and_then(|c| c.get_str("delimChar"))
+                .and_then(|d| d.chars().next())
+                .unwrap_or(',');
+            if kind == "clf" || kind == "elff" {
+                ir.warnings.push(format!(
+                    "Cribl parser type '{kind}' in pipeline '{pipe_name}' mapped to parse_csv; verify delimiter and header fields"
+                ));
+            }
+            steps.push(MigratedStep::ParseCsv {
+                source,
+                headers,
+                delimiter,
+            });
+            ir.mapped_transforms += 1;
+        }
+        "syslog" => {
+            steps.push(MigratedStep::ParseSyslog { source });
+            ir.mapped_transforms += 1;
+        }
+        "cef" => {
+            steps.push(MigratedStep::ParseCef { source });
+            ir.mapped_transforms += 1;
+        }
+        "leef" => {
+            steps.push(MigratedStep::ParseLeef { source });
+            ir.mapped_transforms += 1;
+        }
+        "xml" => {
+            steps.push(MigratedStep::ParseXml { source });
+            ir.mapped_transforms += 1;
+        }
+        other => {
+            ir.warnings.push(format!(
+                "Cribl serde/parser type '{other}' in pipeline '{pipe_name}' has no direct Hallow parser; review manually"
+            ));
+        }
+    }
+}
+
+fn migrate_cribl_serialize(
+    pipe_name: &str,
+    conf: Option<&YamlVal>,
+    steps: &mut Vec<MigratedStep>,
+    ir: &mut MigratedConfig,
+) {
+    let kind = conf
+        .and_then(|c| c.get_str("type"))
+        .unwrap_or_else(|| "json".to_owned())
+        .to_ascii_lowercase();
+    let target_field = cribl_src_field(conf.and_then(|c| c.get_str("dstField")).as_deref());
+    match kind.as_str() {
+        "json" => {
+            steps.push(MigratedStep::SerializeJson { target_field });
+            ir.mapped_transforms += 1;
+        }
+        "kvp" | "kv" => {
+            steps.push(MigratedStep::SerializeKv { target_field });
+            ir.mapped_transforms += 1;
+        }
+        other => {
+            ir.warnings.push(format!(
+                "Cribl serialize type '{other}' in pipeline '{pipe_name}' has no automatic mapping; review manually"
+            ));
+        }
+    }
+}
+
+fn migrate_cribl_mask(
+    pipe_name: &str,
+    conf: Option<&YamlVal>,
+    steps: &mut Vec<MigratedStep>,
+    ir: &mut MigratedConfig,
+) {
+    ir.pii_enabled = true;
+    steps.push(MigratedStep::RedactPii);
+    ir.mapped_transforms += 1;
+
+    let Some(rules) = conf.and_then(|c| c.get("rules")).and_then(YamlVal::as_seq) else {
+        return;
+    };
+
+    for (idx, rule) in rules.iter().enumerate() {
+        if cribl_is_disabled(rule) {
+            continue;
+        }
+        let Some(raw_re) = rule.get_str("matchRegex") else {
+            continue;
+        };
+        let pattern = strip_js_regex_delimiters(&raw_re);
+        let replace_expr = rule.get_str("replaceExpr").unwrap_or_default();
+        let compiles = MetaRegex::builder()
+            .syntax(syntax::Config::new().unicode(false))
+            .build(&pattern)
+            .is_ok();
+        if !compiles {
+            ir.warnings.push(format!(
+                "Cribl mask rule #{idx} regex '{raw_re}' in pipeline '{pipe_name}' uses unsupported syntax; review manually"
+            ));
+            continue;
+        }
+
+        let rule_name = sanitize_ident(&format!("{pipe_name}_mask_{idx}"), "cribl_mask");
+        if replace_expr.trim().is_empty() {
+            ir.pii_custom_rules.push(MigratedPiiRule {
+                name: rule_name,
+                pattern,
+                action: "mask",
+                replacement: "[REDACTED]".to_owned(),
+            });
+        } else if let Some(lit) = unquote_single_js_literal(&replace_expr) {
+            ir.pii_custom_rules.push(MigratedPiiRule {
+                name: rule_name,
+                pattern,
+                action: "mask",
+                replacement: lit,
+            });
+        } else if replace_expr.to_ascii_lowercase().contains("sha256") {
+            ir.pii_custom_rules.push(MigratedPiiRule {
+                name: rule_name,
+                pattern,
+                action: "sha256_hash",
+                replacement: String::new(),
+            });
+        } else {
+            ir.warnings.push(format!(
+                "Cribl mask rule #{idx} JS expression '{replace_expr}' in pipeline '{pipe_name}' needs manual [pii.custom_rules] review"
+            ));
+        }
+    }
+}
+
+fn migrate_cribl_eval(
+    pipe_name: &str,
+    conf: Option<&YamlVal>,
+    steps: &mut Vec<MigratedStep>,
+    ir: &mut MigratedConfig,
+) {
+    let Some(c) = conf else {
+        return;
+    };
+    let mut mapped_any = false;
+
+    if let Some(adds) = c.get("add").and_then(YamlVal::as_seq) {
+        for entry in adds {
+            if cribl_is_disabled(entry) {
+                continue;
+            }
+            let Some(name) = entry.get_str("name") else {
+                continue;
+            };
+            let raw_val = entry.get_str("value").unwrap_or_default();
+            match cribl_eval_value_to_step(&name, &raw_val) {
+                Ok(step) => {
+                    steps.push(step);
+                    mapped_any = true;
+                }
+                Err(expr) => {
+                    ir.warnings.push(format!(
+                        "Cribl eval expression for '{name}' ('{expr}') in pipeline '{pipe_name}' needs manual Hallow-QL translation"
+                    ));
+                }
+            }
+        }
+    }
+
+    let remove_list = c.get_str_list("remove");
+    if !remove_list.is_empty() {
+        let mut exact = Vec::new();
+        for f in remove_list {
+            if f.contains('*') {
+                ir.warnings.push(format!(
+                    "Cribl eval remove wildcard '{f}' in pipeline '{pipe_name}' needs explicit field list in drop_fields"
+                ));
+            } else {
+                exact.push(f);
+            }
+        }
+        if !exact.is_empty() {
+            steps.push(MigratedStep::DropFields { fields: exact });
+            mapped_any = true;
+        }
+    }
+
+    let keep_list = c.get_str_list("keep");
+    if !keep_list.is_empty() {
+        let mut exact = Vec::new();
+        for f in keep_list {
+            if f.contains('*') {
+                ir.warnings.push(format!(
+                    "Cribl eval keep wildcard '{f}' in pipeline '{pipe_name}' needs explicit field list in keep_fields"
+                ));
+            } else {
+                exact.push(f);
+            }
+        }
+        if !exact.is_empty() {
+            steps.push(MigratedStep::KeepFields { fields: exact });
+            mapped_any = true;
+        }
+    }
+
+    if mapped_any {
+        ir.mapped_transforms += 1;
+    }
+}
+
+fn migrate_cribl_regex_extract(
+    pipe_name: &str,
+    conf: Option<&YamlVal>,
+    steps: &mut Vec<MigratedStep>,
+    ir: &mut MigratedConfig,
+) {
+    let Some(c) = conf else {
+        return;
+    };
+    let source = cribl_src_field(
+        c.get_str("source")
+            .or_else(|| c.get_str("srcField"))
+            .as_deref(),
+    );
+    let mut patterns = Vec::new();
+    if let Some(re) = c.get_str("regex") {
+        patterns.push(re);
+    }
+    if let Some(list) = c.get("regexList").and_then(YamlVal::as_seq) {
+        for item in list {
+            if let Some(re) = item
+                .get_str("regex")
+                .or_else(|| item.as_scalar().map(str::to_owned))
+            {
+                patterns.push(re);
+            }
+        }
+    }
+
+    let mut emitted = false;
+    for raw_re in patterns {
+        if let Some((pattern, fields)) = parse_cribl_regex(&raw_re) {
+            steps.push(MigratedStep::RegexExtract {
+                source: source.clone(),
+                pattern,
+                fields,
+            });
+            emitted = true;
+        } else {
+            ir.warnings.push(format!(
+                "Cribl regex_extract pattern '{raw_re}' in pipeline '{pipe_name}' could not be converted (needs capture groups and RE2-compatible syntax)"
+            ));
+        }
+    }
+    if emitted {
+        ir.mapped_transforms += 1;
+    }
+}
+
+fn migrate_cribl_rename(
+    pipe_name: &str,
+    conf: Option<&YamlVal>,
+    steps: &mut Vec<MigratedStep>,
+    ir: &mut MigratedConfig,
+) {
+    let Some(c) = conf else {
+        return;
+    };
+    if c.get_str("renameExpr").is_some() {
+        ir.warnings.push(format!(
+            "Cribl renameExpr JS expression in pipeline '{pipe_name}' requires manual Hallow-QL review"
+        ));
+    }
+    let mut emitted = false;
+    if let Some(pairs) = c.get("rename").and_then(YamlVal::as_seq) {
+        for pair in pairs {
+            let from = pair
+                .get_str("currentName")
+                .or_else(|| pair.get_str("from"))
+                .unwrap_or_default();
+            let to = pair
+                .get_str("newName")
+                .or_else(|| pair.get_str("to"))
+                .unwrap_or_default();
+            if !from.is_empty() && !to.is_empty() && from != to {
+                steps.push(MigratedStep::Rename { from, to });
+                emitted = true;
+            }
+        }
+    }
+    if emitted {
+        ir.mapped_transforms += 1;
+    }
+}
+
+fn migrate_cribl_sampling(
+    pipe_name: &str,
+    conf: Option<&YamlVal>,
+    steps: &mut Vec<MigratedStep>,
+    ir: &mut MigratedConfig,
+) {
+    let mut rate = conf
+        .and_then(|c| c.get_str("sampleRate").or_else(|| c.get_str("rate")))
+        .and_then(|s| s.parse::<u32>().ok())
+        .unwrap_or(0);
+
+    if let Some(rules) = conf.and_then(|c| c.get("rules")).and_then(YamlVal::as_seq)
+        && !rules.is_empty()
+    {
+        if rate == 0 {
+            rate = rules
+                .first()
+                .and_then(|r| r.get_str("rate").or_else(|| r.get_str("sampleRate")))
+                .and_then(|s| s.parse::<u32>().ok())
+                .unwrap_or(10);
+        }
+        if rules.len() > 1 {
+            ir.warnings.push(format!(
+                "Cribl sampling in pipeline '{pipe_name}' defines {} conditional rules; mapped primary rate=1/{rate}, split remaining rules into dedicated Hallow routes",
+                rules.len()
+            ));
+        }
+    }
+
+    let eff_rate = rate.max(1);
+    let key_field = conf.and_then(|c| c.get_str("keyField")).unwrap_or_default();
+    steps.push(MigratedStep::Sample {
+        rate: eff_rate,
+        key_field,
+    });
+    ir.mapped_transforms += 1;
+}
+
+fn migrate_cribl_suppress(
+    pipe_name: &str,
+    conf: Option<&YamlVal>,
+    steps: &mut Vec<MigratedStep>,
+    ir: &mut MigratedConfig,
+) {
+    let raw_key = conf.and_then(|c| c.get_str("keyExpr")).unwrap_or_default();
+    let key_field = extract_cribl_suppress_key(&raw_key).unwrap_or_else(|| {
+        if !raw_key.trim().is_empty() {
+            ir.warnings.push(format!(
+                "Cribl suppress keyExpr '{raw_key}' in pipeline '{pipe_name}' defaulted to key_field=\"body\"; review composite key"
+            ));
+        }
+        "body".to_owned()
+    });
+    let drop_period_sec = conf
+        .and_then(|c| c.get_str("dropPeriodSec"))
+        .and_then(|s| s.parse::<u64>().ok())
+        .unwrap_or(30)
+        .max(1);
+    let window_ms = drop_period_sec.saturating_mul(1_000);
+    if let Some(allow) = conf
+        .and_then(|c| c.get_str("allow"))
+        .and_then(|s| s.parse::<u64>().ok())
+        && allow > 1
+    {
+        ir.warnings.push(format!(
+            "Cribl suppress allow={allow} in pipeline '{pipe_name}' mapped to Hallow suppress (allows 1 event per key per {window_ms}ms window)"
+        ));
+    }
+    let max_keys = conf
+        .and_then(|c| c.get_str("maxCacheSize"))
+        .and_then(|s| s.parse::<usize>().ok())
+        .filter(|&n| n > 0);
+    steps.push(MigratedStep::Suppress {
+        key_field,
+        window_ms,
+        max_keys,
+    });
+    ir.mapped_transforms += 1;
+}
+
+fn migrate_cribl_routes(
+    routes: &[YamlVal],
+    pipe_id_map: &mut BTreeMap<String, String>,
+    ir: &mut MigratedConfig,
+) {
+    let mut used_route_names = BTreeSet::new();
+    let mut drop_pipe_name: Option<String> = None;
+
+    for (idx, route) in routes.iter().enumerate() {
+        if cribl_is_disabled(route) {
+            continue;
+        }
+        let raw_name = route
+            .get_str("name")
+            .or_else(|| route.get_str("id"))
+            .unwrap_or_else(|| format!("cribl_route_{idx}"));
+        let base_rname = sanitize_ident(&raw_name, "cribl_route");
+        let mut route_name = base_rname.clone();
+        if !used_route_names.insert(route_name.clone()) {
+            for suffix in 2u32..10_000 {
+                let cand = format!("{base_rname}_{suffix}");
+                if used_route_names.insert(cand.clone()) {
+                    route_name = cand;
+                    break;
+                }
+            }
+        }
+
+        let raw_filter = route.get_str("filter").unwrap_or_else(|| "true".to_owned());
+        let filter = if let Some(translated) = cribl_filter_to_hallow(&raw_filter) {
+            translated
+        } else {
+            ir.warnings.push(format!(
+                "Cribl route '{raw_name}' filter '{raw_filter}' uses complex JS; defaulted to \"true\" — translate manually"
+            ));
+            "true".to_owned()
+        };
+
+        let raw_pipe = route
+            .get_str("pipeline")
+            .unwrap_or_else(|| "passthru".to_owned());
+        let output = route
+            .get_str("output")
+            .unwrap_or_else(|| "default".to_owned());
+        let final_route = route
+            .get_str("final")
+            .or_else(|| route.get_str("final_route"))
+            .is_none_or(|v| !v.eq_ignore_ascii_case("false"));
+
+        let pipeline = if let Some(mapped) = pipe_id_map.get(&raw_pipe) {
+            if output.eq_ignore_ascii_case("devnull") {
+                ir.warnings.push(format!(
+                    "Cribl route '{raw_name}' targets 'devnull' after pipeline '{raw_pipe}'; add a drop_event step if events should be discarded"
+                ));
+            }
+            mapped.clone()
+        } else if output.eq_ignore_ascii_case("devnull")
+            && (raw_pipe.eq_ignore_ascii_case("passthru") || raw_pipe.is_empty())
+        {
+            if let Some(ref existing_drop) = drop_pipe_name {
+                existing_drop.clone()
+            } else {
+                let dp = ir.unique_pipe_name("cribl_devnull_drop");
+                ir.pipelines.push(MigratedPipeline {
+                    name: dp.clone(),
+                    steps: vec![MigratedStep::DropEvent],
+                });
+                drop_pipe_name = Some(dp.clone());
+                dp
+            }
+        } else {
+            let stub = ir.unique_pipe_name(&raw_pipe);
+            ir.pipelines.push(MigratedPipeline {
+                name: stub.clone(),
+                steps: Vec::new(),
+            });
+            pipe_id_map.insert(raw_pipe.clone(), stub.clone());
+            if !raw_pipe.eq_ignore_ascii_case("passthru") {
+                ir.warnings.push(format!(
+                    "Cribl route '{raw_name}' references pipeline '{raw_pipe}' not defined in bundle; generated empty stub pipeline '{stub}'"
+                ));
+            }
+            stub
+        };
+
+        ir.pipe_routes.push(MigratedPipeRoute {
+            name: route_name,
+            filter,
+            pipeline,
+            output,
+            final_route,
+        });
+    }
+}
+
+#[allow(clippy::too_many_lines)]
+fn migrate_cribl_output(id: &str, cfg: &YamlVal, ir: &mut MigratedConfig) {
+    if cribl_is_disabled(cfg) {
+        return;
+    }
+    let kind = cfg
+        .get_str("type")
+        .unwrap_or_else(|| id.to_owned())
+        .to_ascii_lowercase();
+
+    if kind == "devnull" {
+        ir.warnings.push(format!(
+            "Cribl devnull output '{id}' omitted; use Hallow pipeline drop_event or filter steps to discard events"
+        ));
+        return;
+    }
+
+    if kind == "s3" {
+        let raw_bucket = cfg.get_str("bucket").unwrap_or_default();
+        let bucket = raw_bucket.trim().to_ascii_lowercase();
+        let valid_bucket = bucket.len() >= 3
+            && bucket.len() <= 63
+            && bucket
+                .bytes()
+                .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-' || b == b'.');
+        if !valid_bucket {
+            ir.warnings.push(format!(
+                "Cribl s3 output '{id}' has missing or dynamic bucket '{raw_bucket}'; configure [cold_tap] manually"
+            ));
+            return;
+        }
+        let prefix = cfg
+            .get_str("destPath")
+            .or_else(|| cfg.get_str("prefix"))
+            .unwrap_or_default()
+            .trim_matches(|c| c == '\'' || c == '"' || c == '`')
+            .split('$')
+            .next()
+            .unwrap_or("")
+            .trim_matches('/')
+            .replace("..", "");
+        let destination = if prefix.is_empty() || prefix.contains(char::is_whitespace) {
+            format!("s3://{bucket}")
+        } else {
+            format!("s3://{bucket}/{prefix}")
+        };
+        let endpoint = cfg
+            .get_str("endpoint")
+            .map(|e| ensure_http_scheme(&e, true))
+            .unwrap_or_default();
+        ir.cold_tap = Some(MigratedColdTap {
+            destination,
+            region: cfg.get_str("region").unwrap_or_default(),
+            endpoint,
+        });
+        ir.mapped_destinations += 1;
+        return;
+    }
+
+    if kind == "open_telemetry" || kind == "otlp" {
+        let raw_ep = cfg
+            .get_str("endpoint")
+            .or_else(|| cfg.get_str("url"))
+            .unwrap_or_else(|| "http://127.0.0.1:4317".to_owned());
+        let endpoint = ensure_http_scheme(&raw_ep, false);
+        let proto = cfg
+            .get_str("protocol")
+            .unwrap_or_else(|| "grpc".to_owned())
+            .to_ascii_lowercase();
+        if proto != "http" && ir.hot_export.is_none() {
+            ir.hot_export = Some(MigratedHotExport {
+                endpoint,
+                protocol: "grpc".to_owned(),
+                headers: Vec::new(),
+            });
+            ir.mapped_destinations += 1;
+            return;
+        }
+        let dest_name = ir.unique_dest_name(id);
+        ir.destinations.push(MigratedDest {
+            name: dest_name,
+            kind: "otlp_http",
+            endpoint,
+            ..MigratedDest::default()
+        });
+        ir.mapped_destinations += 1;
+        return;
+    }
+
+    let dest_name = ir.unique_dest_name(id);
+    let mut dest = MigratedDest {
+        name: dest_name.clone(),
+        ..MigratedDest::default()
+    };
+
+    if let Some(comp) = cfg
+        .get_str("compress")
+        .or_else(|| cfg.get_str("compression"))
+    {
+        dest.compression = normalize_compression(&comp);
+    }
+    if cfg
+        .get_str("pqEnabled")
+        .is_some_and(|v| v.eq_ignore_ascii_case("true"))
+    {
+        dest.wal_mode = "on_backpressure";
+        dest.wal_dir = format!("/var/lib/hallow/wal/{dest_name}");
+        dest.wal_max_bytes = "2GiB";
+    }
+
+    match kind.as_str() {
+        "splunk_hec" => {
+            dest.kind = "splunk_hec";
+            let raw_url = cfg
+                .get_str("url")
+                .or_else(|| cfg.get_str_list("urls").into_iter().next())
+                .unwrap_or_else(|| "https://127.0.0.1:8088".to_owned());
+            dest.endpoint = ensure_http_scheme(&raw_url, true);
+            dest.index = cfg.get_str("index").unwrap_or_else(|| "main".to_owned());
+            if let Some(tok) = cfg.get_str("token") {
+                assign_secret(&tok, &mut dest.token, &mut dest.token_env, id, ir);
+            }
+        }
+        "splunk" | "splunk_lb" => {
+            dest.kind = "splunk_s2s";
+            let host = cfg
+                .get_str("host")
+                .unwrap_or_else(|| "127.0.0.1".to_owned());
+            let port = cfg.get_str("port").unwrap_or_else(|| "9997".to_owned());
+            dest.endpoint = format!("{host}:{port}");
+        }
+        "clickhouse" => {
+            dest.kind = "clickhouse";
+            let raw_url = cfg
+                .get_str("url")
+                .or_else(|| cfg.get_str("endpoint"))
+                .unwrap_or_else(|| "http://127.0.0.1:8123".to_owned());
+            dest.endpoint = ensure_http_scheme(&raw_url, false);
+            dest.database = cfg
+                .get_str("database")
+                .unwrap_or_else(|| "default".to_owned());
+            dest.table = cfg
+                .get_str("tableName")
+                .or_else(|| cfg.get_str("table"))
+                .unwrap_or_else(|| "hallow_logs".to_owned());
+            if let Some(u) = cfg.get_str("username") {
+                dest.username = u;
+            }
+            if let Some(p) = cfg.get_str("password") {
+                assign_secret(&p, &mut dest.password, &mut dest.password_env, id, ir);
+            }
+        }
+        "elastic" | "elasticsearch" | "opensearch" => {
+            dest.kind = "elastic_bulk";
+            let raw_url = cfg
+                .get_str("url")
+                .or_else(|| cfg.get_str_list("urls").into_iter().next())
+                .or_else(|| cfg.get_str("endpoint"))
+                .unwrap_or_else(|| "http://127.0.0.1:9200".to_owned());
+            dest.endpoint = ensure_http_scheme(&raw_url, false);
+            dest.index = cfg
+                .get_str("index")
+                .unwrap_or_else(|| "hallow-logs".to_owned());
+            if let Some(u) = cfg.get_str("username") {
+                dest.username = u;
+            }
+            if let Some(p) = cfg.get_str("password") {
+                assign_secret(&p, &mut dest.password, &mut dest.password_env, id, ir);
+            } else if let Some(key) = cfg.get_str("apiKey") {
+                assign_secret(&key, &mut dest.token, &mut dest.token_env, id, ir);
+            }
+        }
+        "datadog" => {
+            dest.kind = "datadog_logs";
+            let site = cfg
+                .get_str("site")
+                .unwrap_or_else(|| "datadoghq.com".to_owned());
+            dest.endpoint = cfg.get_str("url").map_or_else(
+                || format!("https://http-intake.logs.{site}"),
+                |u| ensure_http_scheme(&u, true),
+            );
+            if let Some(key) = cfg.get_str("apiKey").or_else(|| cfg.get_str("token")) {
+                assign_secret(&key, &mut dest.token, &mut dest.token_env, id, ir);
+            }
+        }
+        "loki" | "grafana_cloud" => {
+            dest.kind = "loki";
+            let raw_url = cfg
+                .get_str("url")
+                .or_else(|| cfg.get_str("endpoint"))
+                .unwrap_or_else(|| "http://127.0.0.1:3100".to_owned());
+            dest.endpoint = ensure_http_scheme(&raw_url, false);
+            if let Some(u) = cfg.get_str("username") {
+                dest.username = u;
+            }
+            if let Some(p) = cfg.get_str("password") {
+                assign_secret(&p, &mut dest.password, &mut dest.password_env, id, ir);
+            }
+        }
+        "kafka" | "confluent_cloud" | "msk" => {
+            dest.kind = "kafka";
+            let brokers = cfg.get_str_list("brokers");
+            dest.brokers = if brokers.is_empty() {
+                vec!["127.0.0.1:9092".to_owned()]
+            } else {
+                brokers
+            };
+            dest.topic = cfg
+                .get_str("topic")
+                .unwrap_or_else(|| "hallow-events".to_owned());
+        }
+        "syslog" => {
+            dest.kind = "syslog";
+            let host = cfg
+                .get_str("host")
+                .unwrap_or_else(|| "127.0.0.1".to_owned());
+            let port = cfg.get_str("port").unwrap_or_else(|| "514".to_owned());
+            dest.endpoint = format!("{host}:{port}");
+            let proto = cfg
+                .get_str("protocol")
+                .unwrap_or_else(|| "tcp".to_owned())
+                .to_ascii_lowercase();
+            dest.syslog_protocol = if proto == "udp" {
+                "udp".to_owned()
+            } else {
+                "tcp".to_owned()
+            };
+        }
+        "prometheus" => {
+            dest.kind = "prom_remote_write";
+            let raw_url = cfg
+                .get_str("url")
+                .or_else(|| cfg.get_str("endpoint"))
+                .unwrap_or_else(|| "http://127.0.0.1:9090/api/v1/write".to_owned());
+            dest.endpoint = ensure_http_scheme(&raw_url, false);
+        }
+        "webhook" | "http" => {
+            dest.kind = "webhook";
+            let raw_url = cfg
+                .get_str("url")
+                .or_else(|| cfg.get_str("endpoint"))
+                .unwrap_or_else(|| "http://127.0.0.1:8080".to_owned());
+            dest.endpoint = ensure_http_scheme(&raw_url, false);
+        }
+        other => {
+            ir.warnings.push(format!(
+                "Cribl output '{id}' (type='{other}') has no automatic mapping; configure manually"
+            ));
+            return;
+        }
+    }
+
+    ir.destinations.push(dest);
+    ir.mapped_destinations += 1;
+}
+
+// --- Cribl JS Filter, Eval & Regex Translation Helpers ---
+
+fn cribl_filter_to_hallow(raw: &str) -> Option<String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed.eq_ignore_ascii_case("true") {
+        return Some("true".to_owned());
+    }
+    if trimmed.eq_ignore_ascii_case("false") {
+        return Some("false".to_owned());
+    }
+
+    let step1 = normalize_js_ops_and_quotes(trimmed);
+    let step2 = rewrite_js_method_predicates(&step1);
+    if is_valid_hallow_filter_expr(&step2) {
+        Some(step2)
+    } else {
+        None
+    }
+}
+
+/// Convert `===`/`!==` to `==`/`!=` and single-quoted JS string literals to double-quoted
+/// literals outside of already double-quoted strings.
+fn normalize_js_ops_and_quotes(raw: &str) -> String {
+    let bytes = raw.as_bytes();
+    let mut out = String::with_capacity(raw.len() + 8);
+    let mut i = 0usize;
+    while i < bytes.len() {
+        match bytes[i] {
+            b'"' => {
+                out.push('"');
+                i += 1;
+                while i < bytes.len() {
+                    let b = bytes[i];
+                    if b == b'\\' && i + 1 < bytes.len() {
+                        out.push('\\');
+                        out.push(bytes[i + 1] as char);
+                        i += 2;
+                        continue;
+                    }
+                    out.push(b as char);
+                    i += 1;
+                    if b == b'"' {
+                        break;
+                    }
+                }
+            }
+            b'\'' => {
+                out.push('"');
+                i += 1;
+                while i < bytes.len() {
+                    let b = bytes[i];
+                    if b == b'\\' && i + 1 < bytes.len() {
+                        let next = bytes[i + 1];
+                        if next == b'\'' {
+                            out.push('\'');
+                        } else {
+                            out.push('\\');
+                            out.push(next as char);
+                        }
+                        i += 2;
+                        continue;
+                    }
+                    if b == b'\'' {
+                        i += 1;
+                        break;
+                    }
+                    if b == b'"' {
+                        out.push_str("\\\"");
+                    } else {
+                        out.push(b as char);
+                    }
+                    i += 1;
+                }
+                out.push('"');
+            }
+            b'=' if bytes.get(i..i + 3) == Some(b"===") => {
+                push_spaced_op(&mut out, "==", bytes.get(i + 3));
+                i += 3;
+            }
+            b'=' if bytes.get(i..i + 2) == Some(b"==") => {
+                push_spaced_op(&mut out, "==", bytes.get(i + 2));
+                i += 2;
+            }
+            b'!' if bytes.get(i..i + 3) == Some(b"!==") => {
+                push_spaced_op(&mut out, "!=", bytes.get(i + 3));
+                i += 3;
+            }
+            b'!' if bytes.get(i..i + 2) == Some(b"!=") => {
+                push_spaced_op(&mut out, "!=", bytes.get(i + 2));
+                i += 2;
+            }
+            b => {
+                out.push(b as char);
+                i += 1;
+            }
+        }
+    }
+    out
+}
+
+fn push_spaced_op(out: &mut String, op: &str, next: Option<&u8>) {
+    if !out.is_empty() && !out.ends_with(' ') {
+        out.push(' ');
+    }
+    out.push_str(op);
+    if !matches!(next, Some(b' ' | b'\t')) {
+        out.push(' ');
+    }
+}
+
+/// Rewrite simple JS predicate calls like `field.includes("x")`, `field.startsWith("x")`,
+/// `Boolean(field)`, and `field.match(/pat/)` into Hallow filter syntax.
+fn rewrite_js_method_predicates(input: &str) -> String {
+    let mut s = input.to_owned();
+    for (method, hallow_op) in [
+        (".includes(", " contains "),
+        (".startsWith(", " starts_with "),
+    ] {
+        while let Some(pos) = s.find(method) {
+            let after = &s[pos + method.len()..];
+            let Some(close_rel) = find_closing_paren(after) else {
+                break;
+            };
+            let arg = after[..close_rel].trim();
+            let rest = &after[close_rel + 1..];
+            s = format!("{}{hallow_op}{arg}{rest}", &s[..pos]);
+        }
+    }
+    while let Some(pos) = s.find("Boolean(") {
+        let after = &s[pos + "Boolean(".len()..];
+        let Some(close_rel) = find_closing_paren(after) else {
+            break;
+        };
+        let arg = after[..close_rel].trim();
+        let rest = &after[close_rel + 1..];
+        s = format!("{}exists({arg}){rest}", &s[..pos]);
+    }
+    while let Some(pos) = s.find(".match(") {
+        let after = &s[pos + ".match(".len()..];
+        let Some(close_rel) = find_closing_paren(after) else {
+            break;
+        };
+        let arg = after[..close_rel].trim();
+        let pat = strip_js_regex_delimiters(arg);
+        let rest = &after[close_rel + 1..];
+        s = format!("{} ~= {}{rest}", &s[..pos], toml_quote(&pat));
+    }
+    s
+}
+
+fn find_closing_paren(s: &str) -> Option<usize> {
+    let bytes = s.as_bytes();
+    let mut in_double = false;
+    let mut depth = 0usize;
+    let mut i = 0usize;
+    while i < bytes.len() {
+        match bytes[i] {
+            b'\\' if in_double => {
+                i += 2;
+                continue;
+            }
+            b'"' => in_double = !in_double,
+            b'(' if !in_double => depth += 1,
+            b')' if !in_double => {
+                if depth == 0 {
+                    return Some(i);
+                }
+                depth -= 1;
+            }
+            _ => {}
+        }
+        i += 1;
+    }
+    None
+}
+
+fn unquote_single_js_literal(raw: &str) -> Option<String> {
+    let t = raw.trim();
+    let bytes = t.as_bytes();
+    if bytes.len() < 2 {
+        return None;
+    }
+    let quote = bytes[0];
+    if (quote != b'\'' && quote != b'"') || bytes[bytes.len() - 1] != quote {
+        return None;
+    }
+    let mut out = String::with_capacity(bytes.len() - 2);
+    let mut i = 1usize;
+    while i + 1 < bytes.len() {
+        let b = bytes[i];
+        if b == b'\\' {
+            if i + 2 >= bytes.len() {
+                return None;
+            }
+            out.push(bytes[i + 1] as char);
+            i += 2;
+            continue;
+        }
+        if b == quote {
+            // Unescaped quote before end -> e.g. `'a' + 'b'`, not a single string literal.
+            return None;
+        }
+        out.push(b as char);
+        i += 1;
+    }
+    Some(out)
+}
+
+fn cribl_eval_value_to_step(field: &str, raw_value: &str) -> Result<MigratedStep, String> {
+    let t = raw_value.trim();
+    if t.is_empty() {
+        return Err(raw_value.to_owned());
+    }
+    if let Some(lit) = unquote_single_js_literal(t) {
+        return Ok(MigratedStep::Set {
+            field: field.to_owned(),
+            value: lit,
+        });
+    }
+    if is_simple_field_ident(t) && !matches!(t, "true" | "false" | "null") {
+        return Ok(MigratedStep::CopyField {
+            from: t.to_owned(),
+            to: field.to_owned(),
+        });
+    }
+
+    let mut expr = normalize_js_ops_and_quotes(t);
+    for (suffix, fn_name) in [
+        (".toLowerCase()", "lower"),
+        (".toUpperCase()", "upper"),
+        (".trim()", "trim"),
+    ] {
+        if let Some(base) = expr.strip_suffix(suffix)
+            && is_simple_field_ident(base.trim())
+        {
+            expr = format!("{fn_name}({})", base.trim());
+        }
+    }
+
+    if crate::expr::CompiledExpr::compile(&expr).is_ok() {
+        Ok(MigratedStep::Eval {
+            field: field.to_owned(),
+            expr,
+        })
+    } else {
+        Err(raw_value.to_owned())
+    }
+}
+
+fn is_simple_field_ident(s: &str) -> bool {
+    let mut chars = s.chars();
+    let Some(first) = chars.next() else {
+        return false;
+    };
+    (first.is_ascii_alphabetic() || first == '_')
+        && chars.all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '.' | '-'))
+}
+
+fn strip_js_regex_delimiters(raw: &str) -> String {
+    let t = raw.trim();
+    if let Some(rest) = t.strip_prefix('/')
+        && let Some(last_slash) = rest.rfind('/')
+    {
+        let body = &rest[..last_slash];
+        let flags = &rest[last_slash + 1..];
+        if flags
+            .bytes()
+            .all(|b| matches!(b, b'g' | b'i' | b'm' | b's' | b'u' | b'y'))
+        {
+            if flags.contains('i') && !body.starts_with("(?i)") {
+                return format!("(?i){body}");
+            }
+            return body.to_owned();
+        }
+    }
+    t.to_owned()
+}
+
+fn parse_cribl_regex(raw: &str) -> Option<(String, Vec<String>)> {
+    let stripped = strip_js_regex_delimiters(raw);
+    if stripped.is_empty() {
+        return None;
+    }
+
+    let bytes = stripped.as_bytes();
+    let mut normalized = String::with_capacity(stripped.len() + 8);
+    let mut fields: Vec<String> = Vec::new();
+    let mut in_class = false;
+    let mut i = 0usize;
+
+    while i < bytes.len() {
+        let b = bytes[i];
+        if b == b'\\' && i + 1 < bytes.len() {
+            normalized.push('\\');
+            normalized.push(bytes[i + 1] as char);
+            i += 2;
+            continue;
+        }
+        if b == b'[' && !in_class {
+            in_class = true;
+            normalized.push('[');
+            i += 1;
+            continue;
+        }
+        if b == b']' && in_class {
+            in_class = false;
+            normalized.push(']');
+            i += 1;
+            continue;
+        }
+        if b == b'(' && !in_class {
+            if bytes.get(i + 1) == Some(&b'?') {
+                // Check `(?<name>...)` or `(?P<name>...)`
+                let name_start = if bytes.get(i + 2) == Some(&b'<') {
+                    Some(i + 3)
+                } else if bytes.get(i + 2) == Some(&b'P') && bytes.get(i + 3) == Some(&b'<') {
+                    Some(i + 4)
+                } else {
+                    None
+                };
+                if let Some(ns) = name_start
+                    && let Some(end_rel) = bytes[ns..].iter().position(|&c| c == b'>')
+                {
+                    let name_bytes = &bytes[ns..ns + end_rel];
+                    if !name_bytes.is_empty()
+                        && name_bytes
+                            .iter()
+                            .all(|&c| c.is_ascii_alphanumeric() || c == b'_')
+                        && let Ok(name_str) = std::str::from_utf8(name_bytes)
+                    {
+                        fields.push(name_str.to_owned());
+                        normalized.push_str("(?P<");
+                        normalized.push_str(name_str);
+                        normalized.push('>');
+                        i = ns + end_rel + 1;
+                        continue;
+                    }
+                }
+                normalized.push('(');
+                i += 1;
+                continue;
+            }
+            let idx = fields.len() + 1;
+            fields.push(format!("group_{idx}"));
+            normalized.push('(');
+            i += 1;
+            continue;
+        }
+        normalized.push(b as char);
+        i += 1;
+    }
+
+    if fields.is_empty() {
+        return None;
+    }
+    MetaRegex::builder()
+        .syntax(syntax::Config::new().unicode(false))
+        .build(&normalized)
+        .ok()?;
+    Some((normalized, fields))
+}
+
+fn extract_cribl_suppress_key(raw: &str) -> Option<String> {
+    let t = raw.trim();
+    if t.is_empty() {
+        return None;
+    }
+    if is_simple_field_ident(t) {
+        return Some(t.to_owned());
+    }
+    if let Some(lit) = unquote_single_js_literal(t)
+        && is_simple_field_ident(lit.trim())
+    {
+        return Some(lit.trim().to_owned());
+    }
+    if let Some(inner) = t
+        .strip_prefix('`')
+        .and_then(|s| s.strip_suffix('`'))
+        .and_then(|s| s.strip_prefix("${"))
+        .and_then(|s| s.strip_suffix('}'))
+        && is_simple_field_ident(inner.trim())
+    {
+        return Some(inner.trim().to_owned());
+    }
+    None
 }
 
 // ============================================================================
@@ -3418,5 +5282,540 @@ exporters:
         let mut ir = MigratedConfig::new(MigrateSource::Vector);
         assert_eq!(ir.unique_pipe_name("p"), "p");
         assert_eq!(ir.unique_pipe_name("p"), "p_2");
+    }
+
+    #[test]
+    fn cribl_source_parse_and_as_str_roundtrip() {
+        assert_eq!(MigrateSource::parse("cribl"), Some(MigrateSource::Cribl));
+        assert_eq!(
+            MigrateSource::parse("cribl-stream"),
+            Some(MigrateSource::Cribl)
+        );
+        assert_eq!(
+            MigrateSource::parse("CRIBL_STREAM"),
+            Some(MigrateSource::Cribl)
+        );
+        assert_eq!(MigrateSource::Cribl.as_str(), "cribl");
+    }
+
+    #[test]
+    #[allow(clippy::too_many_lines)]
+    fn cribl_full_bundle_inputs_pipelines_routes_and_outputs_validate() -> Result<(), String> {
+        let cribl_bundle = r#"
+inputs:
+  syslog_in:
+    type: syslog
+    host: 0.0.0.0
+    udpPort: 5140
+    tcpPort: 6514
+  hec_in:
+    type: splunk_hec
+    host: 0.0.0.0
+    port: 8088
+    authTokens:
+      - token: "${SPLUNK_HEC_IN_TOKEN}"
+  otel_in:
+    type: open_telemetry
+    host: 0.0.0.0
+    grpcPort: 4317
+    httpPort: 4318
+  kafka_in:
+    type: kafka
+    brokers: [kafka-1:9092, kafka-2:9092]
+    topics: [app-logs]
+    groupId: cribl-prod
+    fromBeginning: true
+  s3_in:
+    type: s3
+    queueName: "https://sqs.us-east-1.amazonaws.com/123456789012/cribl-s3-q"
+    region: us-east-1
+  statsd_in:
+    type: statsd
+    host: 0.0.0.0
+    udpPort: 8125
+    tcpPort: 8126
+  prom_in:
+    type: prometheus
+    interval: 10
+    targetList:
+      - url: "http://app-1:9100/metrics"
+        job: app_metrics
+  disabled_in:
+    type: syslog
+    disabled: true
+    udpPort: 9999
+
+pipelines:
+  - id: main_sec
+    conf:
+      functions:
+        - id: comment
+          conf:
+            comment: "Parse JSON, mask PII, enrich, and suppress duplicates"
+        - id: serde
+          conf:
+            mode: extract
+            type: json
+            srcField: _raw
+        - id: serde
+          conf:
+            mode: extract
+            type: kvp
+            srcField: kv_blob
+        - id: serde
+          conf:
+            mode: extract
+            type: csv
+            srcField: csv_line
+            fields: [col_a, col_b]
+            delimChar: ";"
+        - id: serde
+          conf:
+            mode: extract
+            type: syslog
+        - id: serde
+          conf:
+            mode: extract
+            type: cef
+        - id: serde
+          conf:
+            mode: extract
+            type: leef
+        - id: serde
+          conf:
+            mode: extract
+            type: xml
+        - id: drop
+          filter: "level === 'debug' || _raw.includes('healthcheck')"
+        - id: mask
+          conf:
+            rules:
+              - matchRegex: "/secret=[A-Za-z0-9]+/g"
+                replaceExpr: "'secret=[MASKED]'"
+              - matchRegex: "/token=[A-Za-z0-9]+/i"
+                replaceExpr: "C.Mask.sha256(g0)"
+              - matchRegex: "/custom=[0-9]+/"
+                replaceExpr: "`custom=${g0.slice(-2)}`"
+              - matchRegex: "/[unclosed/"
+                replaceExpr: "'x'"
+              - matchRegex: "/disabled=1/"
+                disabled: true
+        - id: eval
+          conf:
+            add:
+              - name: env
+                value: "'prod'"
+              - name: orig_host
+                value: host
+              - name: lower_host
+                value: host.toLowerCase()
+              - name: total_cost
+                value: "10 + 20"
+              - name: skipped_eval
+                disabled: true
+                value: "'nope'"
+              - name: complex_js
+                value: "C.Lookup('geo.csv').match(ip)"
+            remove:
+              - debug_blob
+              - "tmp_*"
+            keep:
+              - env
+              - orig_host
+              - "keep_*"
+        - id: regex_extract
+          conf:
+            source: _raw
+            regex: "/user=(?<username>\\w+) ip=(?<client_ip>[0-9.]+)/i"
+            regexList:
+              - regex: "/code=([0-9]{3})/"
+        - id: rename
+          conf:
+            rename:
+              - currentName: orig_host
+                newName: server_host
+            renameExpr: "name.toLowerCase()"
+        - id: sampling
+          conf:
+            rules:
+              - filter: "true"
+                rate: 5
+              - filter: "level == 'info'"
+                rate: 20
+        - id: suppress
+          conf:
+            keyExpr: "`${server_host}`"
+            allow: 2
+            dropPeriodSec: 60
+            maxCacheSize: 2048
+        - id: auto_timestamp
+          conf:
+            srcField: timestamp
+        - id: serialize
+          conf:
+            type: json
+            dstField: rendered_json
+        - id: serde
+          conf:
+            mode: reserialize
+            type: kvp
+            dstField: rendered_kv
+        - id: numerify
+          conf: {}
+        - id: disabled_fn
+          disabled: true
+          conf: {}
+        - id: mystery_cribl_fn
+          conf: {}
+
+routes:
+- id: r_sec
+  name: route_security
+  filter: "host=='web' && sourcetype!='noise' && _raw.startsWith('ERR') && Boolean(host) && _raw.match(/fail/i)"
+  pipeline: main_sec
+  output: splunk_prod
+  final: true
+- id: r_disabled
+  filter: "true"
+  pipeline: main_sec
+  output: splunk_prod
+  disabled: true
+- id: r_drop_noise
+  filter: "sourcetype == 'health'"
+  pipeline: passthru
+  output: devnull
+  final: true
+- id: r_complex
+  filter: "C.Text.isValidJson(_raw) ? true : false"
+  pipeline: external_missing_pipe
+  output: ch_out
+  final: false
+
+outputs:
+  splunk_prod:
+    type: splunk_hec
+    url: https://splunk.internal:8088/services/collector
+    token: "${SPLUNK_HEC_OUT}"
+    index: sec_idx
+    pqEnabled: true
+    compress: gzip
+  ch_out:
+    type: clickhouse
+    url: http://clickhouse.internal:8123
+    database: logs_db
+    tableName: events_v2
+    username: writer
+    password: "${CH_PASS}"
+  s3_lake:
+    type: s3
+    bucket: Corp-Cribl-Lake
+    destPath: /cribl/prod/${_time}
+    region: us-west-2
+  es_out:
+    type: elastic
+    url: https://es.internal:9200
+    index: cribl-logs
+    apiKey: "${ES_API_KEY}"
+  os_out:
+    type: opensearch
+    urls: [https://os.internal:9200]
+    username: admin
+    password: "${OS_PASS}"
+  dd_out:
+    type: datadog
+    site: us3.datadoghq.com
+    apiKey: "${DD_OUT_KEY}"
+  loki_out:
+    type: loki
+    url: http://loki.internal:3100
+    username: loki_u
+    password: "${LOKI_PASS}"
+  kafka_out:
+    type: kafka
+    brokers: [kafka-out:9092]
+    topic: cribl-out
+    compression: zstd
+  syslog_out:
+    type: syslog
+    host: siem.internal
+    port: 514
+    protocol: udp
+  prom_out:
+    type: prometheus
+    url: http://mimir.internal:9009/api/v1/push
+  otel_grpc:
+    type: open_telemetry
+    endpoint: tempo.internal:4317
+    protocol: grpc
+  otel_http:
+    type: otlp
+    endpoint: https://otlp.internal:4318
+    protocol: http
+  hook_out:
+    type: webhook
+    url: https://hooks.internal/ingest
+  s2s_out:
+    type: splunk
+    host: idx.internal
+    port: 9997
+  trash_out:
+    type: devnull
+  disabled_out:
+    type: loki
+    disabled: true
+    url: http://ignored:3100
+  unknown_out:
+    type: exotic_vendor
+"#;
+
+        let report = migrate_config(MigrateSource::Cribl, cribl_bundle)?;
+        let cfg = HallowConfig::from_toml_str(&report.toml).map_err(|e| e.to_string())?;
+
+        assert_eq!(report.mapped_sources, 7);
+        assert_eq!(report.mapped_transforms, 17);
+        assert_eq!(report.mapped_destinations, 14);
+
+        // Sources
+        assert!(cfg.sources.syslog.enabled);
+        assert_eq!(cfg.sources.syslog.udp_addr, "0.0.0.0:5140");
+        assert_eq!(cfg.sources.syslog.tcp_addr, "0.0.0.0:6514");
+        assert!(cfg.sources.http.enabled);
+        assert_eq!(cfg.sources.http.splunk_hec_token_env, "SPLUNK_HEC_IN_TOKEN");
+        assert!(cfg.sources.kafka.enabled);
+        assert_eq!(cfg.sources.kafka.start_offset, "earliest");
+        assert!(cfg.sources.s3_sqs.enabled);
+        assert!(cfg.sources.statsd.enabled);
+        assert!(cfg.sources.prometheus_scrape.enabled);
+        assert_eq!(cfg.sources.prometheus_scrape.targets.len(), 1);
+
+        // PII enabled with valid custom rules
+        assert!(cfg.pii.enabled);
+        assert_eq!(cfg.pii.custom_rules.len(), 2);
+
+        // Pipelines & Routes (disabled route omitted, devnull drop & stub created)
+        assert!(cfg.pipelines.enabled);
+        assert_eq!(cfg.pipelines.routes.len(), 3);
+        assert_eq!(cfg.pipelines.routes[0].output, "splunk_prod");
+        assert!(cfg.pipelines.routes[0].filter.contains("host == \"web\""));
+        assert!(cfg.pipelines.routes[0].filter.contains("exists(host)"));
+        assert_eq!(cfg.pipelines.routes[2].filter, "true");
+
+        // Cold tap & hot export & destinations
+        assert!(cfg.cold_tap.enabled);
+        assert_eq!(cfg.cold_tap.destination, "s3://corp-cribl-lake/cribl/prod");
+        assert!(cfg.hot_export.enabled);
+        assert_eq!(cfg.hot_export.endpoint, "http://tempo.internal:4317");
+        assert_eq!(cfg.destinations.destinations.len(), 12);
+
+        let splunk = cfg
+            .destinations
+            .destinations
+            .iter()
+            .find(|d| d.name == "splunk_prod");
+        assert!(splunk.is_some());
+        if let Some(sp) = splunk {
+            assert_eq!(sp.wal_mode, "on_backpressure");
+            assert_eq!(sp.compression, "gzip");
+            assert_eq!(sp.token_env, "SPLUNK_HEC_OUT");
+        }
+        let sys_out = cfg
+            .destinations
+            .destinations
+            .iter()
+            .find(|d| d.name == "syslog_out");
+        assert!(sys_out.is_some_and(|d| d.syslog_protocol == "udp"));
+
+        // Warnings captured for unknown plugins/functions/devnull/complex JS
+        assert!(
+            report
+                .warnings
+                .iter()
+                .any(|w| w.contains("mystery_cribl_fn"))
+        );
+        assert!(report.warnings.iter().any(|w| w.contains("exotic_vendor")));
+        assert!(report.warnings.iter().any(|w| w.contains("devnull")));
+        assert!(report.warnings.iter().any(|w| w.contains("numerify")));
+        assert!(!report.warnings.iter().any(|w| w.contains("comment")));
+        Ok(())
+    }
+
+    #[test]
+    #[allow(clippy::too_many_lines)]
+    fn cribl_standalone_pipeline_yml_and_edge_cases_validate() -> Result<(), String> {
+        let standalone = r#"
+id: apache-cleanup
+conf:
+  output: default
+  functions:
+    - id: serde
+      conf:
+        mode: extract
+        type: clf
+    - id: drop
+      conf:
+        filter: "true"
+    - id: drop
+      filter: "false"
+    - id: drop
+      filter: "C.UnknownFn(x)"
+    - id: mask
+      conf:
+        rules:
+          - matchRegex: "/\\bPIN=[0-9]{4}\\b/"
+    - id: regex_extract
+      filter: "host == 'edge'"
+      conf:
+        source: msg
+        regex: "/val=(\\d+)/"
+    - id: regex_extract
+      conf:
+        regex: "no_capture_groups"
+    - id: auto_timestamp
+      conf: {}
+    - id: serialize
+      conf:
+        type: json
+    - id: serialize
+      conf:
+        type: kvp
+    - id: sampling
+      conf:
+        sampleRate: 4
+        keyField: trace_id
+    - id: suppress
+      conf:
+        keyExpr: "host + ':' + service"
+        dropPeriodSec: 15
+    - id: serde
+      conf:
+        mode: extract
+        type: unknown_fmt
+    - id: serialize
+      conf:
+        type: unknown_ser
+"#;
+        let rep = migrate_config(MigrateSource::Cribl, standalone)?;
+        let cfg = HallowConfig::from_toml_str(&rep.toml).map_err(|e| e.to_string())?;
+        assert!(cfg.pipelines.enabled);
+        assert_eq!(cfg.pipelines.pipelines.len(), 1);
+        assert_eq!(cfg.pipelines.pipelines[0].name, "apache-cleanup");
+        assert!(cfg.pii.enabled);
+        assert!(rep.warnings.len() >= 5);
+
+        // Edge cases for inputs/outputs as YAML sequences, empty/missing required fields, invalid root:
+        let seq_bundle = r#"
+inputs:
+  - id: http_raw_in
+    type: http_raw
+    port: 9080
+  - id: prom_rw_in
+    type: prometheus_rw
+  - id: kafka_empty
+    type: kafka
+  - id: s3_empty
+    type: s3
+  - id: hec_literal
+    type: splunk_hec
+    token: literal-placeholder
+  - id: syslog_default
+    type: syslog
+  - id: statsd_default
+    type: statsd
+  - id: prom_fast
+    type: prometheus
+    interval: 2
+    targetList:
+      - "http://fast-app:9100/metrics"
+  - id: unknown_in
+    type: custom_input
+pipelines:
+  - id: p_real
+    conf:
+      functions:
+        - id: rename
+          conf:
+            rename:
+              - from: a
+                to: b
+routes:
+  routes:
+    - id: dup_r
+      filter: "host == 'a'"
+      pipeline: passthru
+      output: default
+    - id: dup_r
+      filter: "host == 'b'"
+      pipeline: passthru
+      output: devnull
+    - id: dup_r2
+      filter: "host == 'c'"
+      pipeline: passthru
+      output: devnull
+    - id: r_pipe_devnull
+      filter: 'msg.includes("x\\\"y") && host == "z"'
+      pipeline: p_real
+      output: devnull
+outputs:
+  - id: bad_s3
+    type: s3
+    bucket: "${DYNAMIC}"
+  - id: s3_min
+    type: s3
+    bucket: simple-cribl-bucket
+    endpoint: http://127.0.0.1:9000
+  - id: kafka_defaults
+    type: kafka
+  - id: syslog_tcp_default
+    type: syslog
+"#;
+        let rep2 = migrate_config(MigrateSource::Cribl, seq_bundle)?;
+        let cfg2 = HallowConfig::from_toml_str(&rep2.toml).map_err(|e| e.to_string())?;
+        assert!(!cfg2.sources.kafka.enabled);
+        assert!(!cfg2.sources.s3_sqs.enabled);
+        assert!(cfg2.sources.http.enabled);
+        assert!(cfg2.sources.syslog.enabled);
+        assert!(cfg2.sources.statsd.enabled);
+        assert!(cfg2.sources.prometheus_scrape.enabled);
+        assert_eq!(cfg2.sources.prometheus_scrape.scrape_timeout_ms, 2_000);
+        assert_eq!(cfg2.cold_tap.destination, "s3://simple-cribl-bucket");
+        assert_eq!(cfg2.pipelines.routes.len(), 4);
+        assert_eq!(cfg2.destinations.destinations.len(), 2);
+
+        // Invalid Cribl YAML inputs
+        assert!(migrate_config(MigrateSource::Cribl, "   ").is_err());
+        assert!(migrate_config(MigrateSource::Cribl, "- list_root\n").is_err());
+        assert!(migrate_config(MigrateSource::Cribl, "unrelated_key: true\n").is_err());
+
+        // Helper unit checks
+        assert_eq!(unquote_single_js_literal("'a' + 'b'"), None);
+        assert_eq!(unquote_single_js_literal("x"), None);
+        assert_eq!(unquote_single_js_literal("'bad\\"), None);
+        assert_eq!(
+            unquote_single_js_literal("'ok\\'s'"),
+            Some("ok's".to_owned())
+        );
+        assert_eq!(
+            extract_cribl_suppress_key("'my_field'"),
+            Some("my_field".to_owned())
+        );
+        assert_eq!(
+            extract_cribl_suppress_key("bare_field"),
+            Some("bare_field".to_owned())
+        );
+        assert_eq!(extract_cribl_suppress_key(""), None);
+        assert_eq!(cribl_filter_to_hallow("false"), Some("false".to_owned()));
+        assert_eq!(cribl_filter_to_hallow(""), Some("true".to_owned()));
+        assert!(cribl_filter_to_hallow("msg.includes(\"a)b\")").is_some());
+        assert_eq!(find_closing_paren("(nested) rest"), None);
+        assert_eq!(find_closing_paren("a(b)c)tail"), Some(5));
+        assert!(parse_cribl_regex("/(?P<id>[0-9]+)(?:\\s+)([a-z]+)/").is_some());
+        assert!(parse_cribl_regex("/[()]+(?<val>\\d+)/").is_some());
+        assert!(parse_cribl_regex("").is_none());
+        assert!(cribl_eval_value_to_step("u", "host.toUpperCase()").is_ok());
+        assert!(cribl_eval_value_to_step("t", "host.trim()").is_ok());
+        assert!(cribl_eval_value_to_step("e", "   ").is_err());
+        assert!(cribl_entries(&YamlVal::Scalar("x".to_owned()), "p").is_empty());
+        assert!(!is_simple_field_ident(""));
+        Ok(())
     }
 }

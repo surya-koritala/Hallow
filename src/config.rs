@@ -252,6 +252,7 @@ pub struct HallowConfig {
     pub pii: crate::pii::PiiConfig,
     pub lookups: crate::lookup::LookupsConfig,
     pub pipelines: crate::pipeline::PipelinesConfig,
+    pub metric_transforms: crate::metric_transforms::MetricTransformsConfig,
     pub sources: crate::sources::SourcesConfig,
     pub destinations: crate::destinations::DestinationsConfig,
     pub control_plane: crate::control::ControlPlaneConfig,
@@ -1358,6 +1359,11 @@ impl HallowConfig {
             && let Err(err) = crate::pipeline::PipelineEngine::compile(&self.pipelines)
         {
             errors.push(format!("pipelines: {err}"));
+        }
+        if (self.metric_transforms.enabled || !self.metric_transforms.rules.is_empty())
+            && let Err(err) = self.metric_transforms.validate()
+        {
+            errors.push(format!("metric_transforms: {err}"));
         }
         for c in &self.lookups.csv {
             if c.name.trim().is_empty()

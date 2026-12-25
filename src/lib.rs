@@ -20,13 +20,16 @@ pub mod io_uring_transport;
 pub mod k8s_enrich;
 pub mod logs;
 pub mod lookup;
+pub mod metric_transforms;
 pub mod migrate;
 pub mod obslog;
 pub mod otlp_json;
 pub mod pii;
 pub mod pipeline;
+pub mod pipeline_test;
 pub mod red;
 pub mod replay;
+pub mod search;
 pub mod server;
 pub mod sources;
 pub mod stateful;
@@ -158,6 +161,58 @@ struct LeaderCliArgs {
     ha_advertise_url: Option<String>,
 }
 
+#[derive(Debug, Args)]
+struct SearchCliArgs {
+    /// Cold storage URI (`file:///...`, `s3://bucket/prefix`, `gs://...`, `az://...`).
+    #[arg(long)]
+    source: String,
+    /// Signal to search (`logs`, `traces`, or `all`).
+    #[arg(long, default_value = "logs")]
+    signal: String,
+    /// Optional cloud region for `s3://` source.
+    #[arg(long, default_value = "")]
+    region: String,
+    /// Optional custom endpoint URL (e.g. `MinIO` / `RustFS`) for `s3://` source.
+    #[arg(long, default_value = "")]
+    endpoint: String,
+    /// Allow plaintext HTTP for custom S3 endpoints.
+    #[arg(long, default_value_t = false)]
+    allow_http: bool,
+    /// Inclusive UTC start timestamp filter in nanoseconds.
+    #[arg(long)]
+    from_ns: Option<u64>,
+    /// Inclusive UTC end timestamp filter in nanoseconds.
+    #[arg(long)]
+    to_ns: Option<u64>,
+    /// Optional exact or prefix/glob (`pay*`) `service.name` filter.
+    #[arg(long, default_value = "")]
+    service: String,
+    /// Optional hex `trace_id` prefix filter.
+    #[arg(long, default_value = "")]
+    trace_id: String,
+    /// Minimum OTLP log severity number (`17` = ERROR+).
+    #[arg(long, default_value_t = 0)]
+    min_severity: u8,
+    /// Optional linear-time regex matched against log `body` or trace `span_name`.
+    #[arg(long, default_value = "")]
+    regex: String,
+    /// Optional streaming aggregation dimension (`service`, `severity`, `hour`, `span_name`, `status`).
+    #[arg(long, default_value = "")]
+    group_by: String,
+    /// Maximum hits returned per page (`1..=10000`).
+    #[arg(long, default_value_t = 100)]
+    limit: usize,
+    /// Hit pagination offset (`0`-based).
+    #[arg(long, default_value_t = 0)]
+    offset: usize,
+    /// Maximum aggregation buckets returned (`1..=1000`).
+    #[arg(long, default_value_t = 20)]
+    top_k: usize,
+    /// Emit machine-readable JSON instead of tabular text.
+    #[arg(long)]
+    json: bool,
+}
+
 #[derive(Debug, Subcommand)]
 enum Command {
     /// Start the Hallow OTLP firewall server.
@@ -174,6 +229,18 @@ enum Command {
         #[arg(short, long)]
         config: PathBuf,
     },
+    /// Run declarative pipeline, PII, lookup, and destination routing unit tests against a `hallow.toml`.
+    Test {
+        /// Path to `hallow.toml` configuration under test.
+        #[arg(short, long)]
+        config: PathBuf,
+        /// Path to declarative TOML test suite file (`[[tests]]`).
+        #[arg(short = 't', long = "tests")]
+        tests: PathBuf,
+        /// Emit machine-readable JSON report instead of human-readable text.
+        #[arg(long)]
+        json: bool,
+    },
     /// Run preflight host, cgroup memory, storage, `io_uring`, TLS, and secret diagnostics.
     Doctor {
         /// Optional TOML configuration file to inspect (uses defaults if omitted).
@@ -183,9 +250,9 @@ enum Command {
         #[arg(long)]
         json: bool,
     },
-    /// Convert a Vector TOML, `OpenTelemetry` Collector YAML, or Fluent Bit INI config into validated `hallow.toml`.
+    /// Convert a Vector TOML, `OpenTelemetry` Collector YAML, Fluent Bit INI, or Cribl Stream YAML config into validated `hallow.toml`.
     Migrate {
-        /// Source format (`vector`, `otel`, or `fluent-bit`).
+        /// Source format (`vector`, `otel`, `fluent-bit`, or `cribl`).
         #[arg(long)]
         from: String,
         /// Input configuration file path.
@@ -197,6 +264,8 @@ enum Command {
         #[arg(long)]
         json: bool,
     },
+    /// Search and aggregate archived Zstd Parquet/NDJSON telemetry directly in cold storage.
+    Search(Box<SearchCliArgs>),
     /// Stream and filter archived Parquet/NDJSON telemetry from cold storage into a live destination.
     Replay(Box<ReplayCliArgs>),
     /// Print Hallow version information.
@@ -362,6 +431,98 @@ fn run_doctor_cli<W: Write, E: Write>(
     }
 }
 
+fn run_search_cli<W: Write, E: Write>(
+    args: SearchCliArgs,
+    stdout: &mut W,
+    stderr: &mut E,
+) -> ExitCode {
+    let req = search::SearchRequest {
+        source: args.source,
+        region: args.region,
+        endpoint: args.endpoint,
+        allow_http: args.allow_http,
+        signal: args.signal,
+        from_ns: args.from_ns,
+        to_ns: args.to_ns,
+        service: args.service,
+        trace_id_hex: args.trace_id,
+        min_severity: args.min_severity,
+        body_regex: args.regex,
+        limit: args.limit,
+        offset: args.offset,
+        group_by: args.group_by,
+        top_k: args.top_k,
+        ..Default::default()
+    };
+    let Ok(rt) = tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .build()
+    else {
+        let _ = writeln!(stderr, "failed to initialize async runtime");
+        return ExitCode::FAILURE;
+    };
+    match rt.block_on(search::execute_search(&req)) {
+        Ok(report) => {
+            let rendered = if args.json {
+                report.to_json()
+            } else {
+                report.to_table()
+            };
+            if writeln!(stdout, "{rendered}").is_err() {
+                return ExitCode::FAILURE;
+            }
+            ExitCode::SUCCESS
+        }
+        Err(err) => {
+            let _ = writeln!(stderr, "search error: {err}");
+            ExitCode::from(2)
+        }
+    }
+}
+
+fn run_test_cli<W: Write, E: Write>(
+    config: &std::path::Path,
+    tests: &std::path::Path,
+    json: bool,
+    stdout: &mut W,
+    stderr: &mut E,
+) -> ExitCode {
+    let cfg = match HallowConfig::from_file(config) {
+        Ok(c) => c,
+        Err(err) => {
+            let _ = writeln!(stderr, "invalid config '{}': {err}", config.display());
+            return ExitCode::from(2);
+        }
+    };
+    let suite_raw = match std::fs::read_to_string(tests) {
+        Ok(s) => s,
+        Err(err) => {
+            let _ = writeln!(stderr, "failed to read tests '{}': {err}", tests.display());
+            return ExitCode::from(2);
+        }
+    };
+    let report = match pipeline_test::run_pipeline_tests(&cfg, &suite_raw) {
+        Ok(r) => r,
+        Err(err) => {
+            let _ = writeln!(stderr, "test suite error: {err}");
+            return ExitCode::from(2);
+        }
+    };
+    let rendered = if json {
+        report.to_json()
+    } else {
+        report.to_text()
+    };
+    if writeln!(stdout, "{rendered}").is_err() {
+        return ExitCode::FAILURE;
+    }
+    if report.all_passed() {
+        ExitCode::SUCCESS
+    } else {
+        ExitCode::FAILURE
+    }
+}
+
 fn run_migrate_cli<W: Write, E: Write>(
     from: &str,
     input: &std::path::Path,
@@ -373,7 +534,7 @@ fn run_migrate_cli<W: Write, E: Write>(
     let Some(source) = migrate::MigrateSource::parse(from) else {
         let _ = writeln!(
             stderr,
-            "unsupported --from '{from}' (expected vector, otel, or fluent-bit)"
+            "unsupported --from '{from}' (expected vector, otel, fluent-bit, or cribl)"
         );
         return ExitCode::from(2);
     };
@@ -470,6 +631,11 @@ where
                 ExitCode::from(2)
             }
         },
+        Command::Test {
+            config,
+            tests,
+            json,
+        } => run_test_cli(&config, &tests, json, stdout, stderr),
         Command::Doctor { config, json } => run_doctor_cli(config.as_ref(), json, stdout, stderr),
         Command::Migrate {
             from,
@@ -477,6 +643,7 @@ where
             output,
             json,
         } => run_migrate_cli(&from, &input, output.as_ref(), json, stdout, stderr),
+        Command::Search(args) => run_search_cli(*args, stdout, stderr),
         Command::Replay(args) => run_replay_cli(*args, stdout, stderr),
         Command::Leader(args) => run_leader_cli(*args, stdout, stderr),
         Command::Run { config } => {
@@ -977,5 +1144,190 @@ mod tests {
         }
 
         let _ = fs::remove_file(&valid_path);
+    }
+
+    #[test]
+    #[allow(clippy::too_many_lines)]
+    fn search_test_and_cribl_migrate_cli_end_to_end() {
+        let dir = std::env::temp_dir().join(format!("hallow-cli-m22-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(dir.join("cold/logs")).unwrap();
+        fs::write(
+            dir.join("cold/logs/events.ndjson"),
+            "{\"timestamp_ns\":1700000000000000000,\"service_name\":\"checkout\",\"severity_number\":17,\"body\":\"db timeout\"}\n",
+        )
+        .unwrap();
+        let cold_uri = format!("file://{}", dir.join("cold").display());
+
+        // 1. hallow search (JSON + tabular + error path)
+        let mut out = Vec::new();
+        let mut err = Vec::new();
+        assert_eq!(
+            run(
+                os_args(&[
+                    "hallow",
+                    "search",
+                    "--source",
+                    &cold_uri,
+                    "--service",
+                    "check*",
+                    "--min-severity",
+                    "17",
+                    "--group-by",
+                    "service",
+                    "--json"
+                ]),
+                &mut out,
+                &mut err
+            ),
+            ExitCode::SUCCESS
+        );
+        let search_json = String::from_utf8(out).unwrap();
+        assert!(search_json.contains("\"rows_matched\":1"));
+        assert!(search_json.contains("\"checkout\""));
+
+        let mut out = Vec::new();
+        let mut err = Vec::new();
+        assert_eq!(
+            run(
+                os_args(&["hallow", "search", "--source", &cold_uri]),
+                &mut out,
+                &mut err
+            ),
+            ExitCode::SUCCESS
+        );
+        assert!(String::from_utf8(out).unwrap().contains("checkout"));
+
+        let mut out = Vec::new();
+        let mut err = Vec::new();
+        assert_eq!(
+            run(
+                os_args(&["hallow", "search", "--source", "bogus://bad"]),
+                &mut out,
+                &mut err
+            ),
+            ExitCode::from(2)
+        );
+        assert!(String::from_utf8(err).unwrap().contains("search error"));
+
+        // 2. hallow migrate --from cribl -> hallow test (passing & failing suites)
+        let cribl_path = dir.join("cribl.yml");
+        fs::write(
+            &cribl_path,
+            "id: sec_pipe\nconf:\n  functions:\n    - id: mask\n      conf:\n        rules:\n          - matchRegex: '/secret/'\n            replaceExpr: '\"[REDACTED]\"'\n",
+        )
+        .unwrap();
+        let cfg_path = dir.join("hallow.toml");
+        let mut out = Vec::new();
+        let mut err = Vec::new();
+        assert_eq!(
+            run(
+                os_args(&[
+                    "hallow",
+                    "migrate",
+                    "--from",
+                    "cribl",
+                    cribl_path.to_str().unwrap(),
+                    "-o",
+                    cfg_path.to_str().unwrap(),
+                    "--json"
+                ]),
+                &mut out,
+                &mut err
+            ),
+            ExitCode::SUCCESS
+        );
+        assert!(
+            String::from_utf8(out)
+                .unwrap()
+                .contains("\"mapped_transforms\":")
+        );
+
+        let pass_tests = dir.join("pass.toml");
+        fs::write(
+            &pass_tests,
+            "[[tests]]\nname = \"pii_ok\"\n[tests.input]\nservice = \"auth\"\nseverity = \"ERROR\"\nbody = \"email=alice@example.com\"\n[tests.expect]\ndropped = false\nbody_not_contains = [\"alice@example.com\"]\npii_redactions_min = 1\n",
+        )
+        .unwrap();
+        let mut out = Vec::new();
+        let mut err = Vec::new();
+        assert_eq!(
+            run(
+                os_args(&[
+                    "hallow",
+                    "test",
+                    "-c",
+                    cfg_path.to_str().unwrap(),
+                    "-t",
+                    pass_tests.to_str().unwrap(),
+                    "--json"
+                ]),
+                &mut out,
+                &mut err
+            ),
+            ExitCode::SUCCESS
+        );
+        assert!(String::from_utf8(out).unwrap().contains("\"passed\":1"));
+
+        let fail_tests = dir.join("fail.toml");
+        fs::write(
+            &fail_tests,
+            "[[tests]]\nname = \"must_fail\"\n[tests.input]\nservice = \"auth\"\nbody = \"ok\"\n[tests.expect]\ndropped = true\n",
+        )
+        .unwrap();
+        let mut out = Vec::new();
+        let mut err = Vec::new();
+        assert_eq!(
+            run(
+                os_args(&[
+                    "hallow",
+                    "test",
+                    "-c",
+                    cfg_path.to_str().unwrap(),
+                    "-t",
+                    fail_tests.to_str().unwrap()
+                ]),
+                &mut out,
+                &mut err
+            ),
+            ExitCode::FAILURE
+        );
+        assert!(String::from_utf8(out).unwrap().contains("FAIL"));
+
+        // Missing test suite / bad config
+        let mut out = Vec::new();
+        let mut err = Vec::new();
+        assert_eq!(
+            run(
+                os_args(&[
+                    "hallow",
+                    "test",
+                    "-c",
+                    "/nonexistent/hallow.toml",
+                    "-t",
+                    pass_tests.to_str().unwrap()
+                ]),
+                &mut out,
+                &mut err
+            ),
+            ExitCode::from(2)
+        );
+        assert_eq!(
+            run(
+                os_args(&[
+                    "hallow",
+                    "test",
+                    "-c",
+                    cfg_path.to_str().unwrap(),
+                    "-t",
+                    "/nonexistent/tests.toml"
+                ]),
+                &mut out,
+                &mut err
+            ),
+            ExitCode::from(2)
+        );
+
+        let _ = fs::remove_dir_all(&dir);
     }
 }
