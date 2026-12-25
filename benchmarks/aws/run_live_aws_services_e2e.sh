@@ -10,7 +10,7 @@
 #   Teardown: Guaranteed `trap cleanup EXIT` deletion + Live AWS CLI post-cleanup verification (0 lingering resources)
 #
 # Usage:
-#   AWS_PROFILE=glyd AWS_REGION=us-east-2 ./benchmarks/aws/run_live_aws_services_e2e.sh
+#   AWS_PROFILE=default AWS_REGION=us-east-2 ./benchmarks/aws/run_live_aws_services_e2e.sh
 #
 # Dedicated host ports: 34317, 34318, 39090, 34327, 34328, 39091, 39095, 39096, 38088.
 # ZERO hardcoded AWS account IDs, access keys, or ARNs in this script.
@@ -21,7 +21,7 @@ ROOT_DIR="$(cd "$(dirname "$0")/../.." && pwd)"
 cd "$ROOT_DIR"
 
 HALLOW_BIN="${HALLOW_BIN:-$ROOT_DIR/target/release/hallow}"
-AWS_PROFILE="${AWS_PROFILE:-glyd}"
+AWS_PROFILE="${AWS_PROFILE:-default}"
 AWS_REGION="${AWS_REGION:-us-east-2}"
 
 PORT_GRPC_A=34317

@@ -197,7 +197,7 @@ export function App() {
                 /
               </span>
               <span class="brand-sub">Docs</span>
-              <span class="version-pill">v0.18.0</span>
+              <span class="version-pill">v0.19.0</span>
             </a>
           </div>
 

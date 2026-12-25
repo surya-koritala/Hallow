@@ -196,6 +196,101 @@ export const LIVE_BUGS_FIXED: BugFixedRow[] = [
       'AuthManager::parse_and_validate_claims applied OIDC custom role_claim/groups_claim to SAML-minted session JWTs, downgrading SAML admins to viewer when OIDC and SAML coexisted.',
     file: 'src/control/auth.rs',
   },
+  {
+    num: 7,
+    summary:
+      'ClickHouse header auth sent X-ClickHouse-Key without X-ClickHouse-User: default when username was empty (HTTP 403 on password-protected ClickHouse 25.1), and hallow replay lacked --username.',
+    file: 'src/destinations/http_sinks.rs, src/lib.rs',
+  },
+  {
+    num: 8,
+    summary:
+      'ReplayRequest::body_regex called .trim() before compiling the regex, stripping intentional leading/trailing whitespace anchors like " seq=([1-9]|1[0-5]) ".',
+    file: 'src/replay.rs',
+  },
+];
+
+export interface ScaleCeilingRow {
+  workload: string;
+  volume: string;
+  throughput: string;
+  wireGbps: string;
+  p99: string;
+  costPerTb: string;
+  integrity: string;
+}
+
+export const SCALE_CEILING_ROWS: ScaleCeilingRow[] = [
+  {
+    workload: 'Ceiling A: OTLP HTTP/1.1 Traces',
+    volume: '16,000,000 spans (6.26 GB)',
+    throughput: '14,967,259 spans/s',
+    wireGbps: '46.83 Gbps (93.7% NIC)',
+    p99: '13.12 ms',
+    costPerTb: '$0.047 / TB',
+    integrity: '100.00% err & slow recall (80,041/80,041), 0 drops',
+  },
+  {
+    workload: 'Ceiling D: OTLP gRPC HTTP/2 Traces',
+    volume: '8,000,000 spans (3.13 GB)',
+    throughput: '14,732,965 spans/s',
+    wireGbps: '46.13 Gbps (92.3% NIC)',
+    p99: '10.23 ms',
+    costPerTb: '$0.048 / TB',
+    integrity: '100.00% err & slow recall (39,803/39,803), 0 drops',
+  },
+  {
+    workload: 'Ceiling B: Syslog TCP 512B + PII → ClickHouse',
+    volume: '5,000,000 events (2.58 GB)',
+    throughput: '4.43M in · 2.23M e2e ev/s',
+    wireGbps: '18.35 ing · 9.21 RX / 7.56 TX',
+    p99: '68.24 ms',
+    costPerTb: '$0.241 / TB',
+    integrity: '5M/5M egress, 15M PII redactions, 0 leaks',
+  },
+  {
+    workload: 'Ceiling C: Simultaneous 4-Signal Saturation',
+    volume: '8,050,000 events (4 signals)',
+    throughput: '5,012,453 ev/s',
+    wireGbps: '13.91 Gbps (peak 18.57)',
+    p99: '15.34 ms',
+    costPerTb: '$0.159 / TB',
+    integrity: '100% err recall, 13M PII (0 leaks), 5M Drain, 997k Card',
+  },
+];
+
+export interface ChaosGateRow {
+  scenario: string;
+  observed: string;
+  sla: string;
+}
+
+export const CHAOS_SOAK_ROWS: ChaosGateRow[] = [
+  {
+    scenario: 'Fault #1 — Active Leader SIGKILL (S3 CAS)',
+    observed: 'Standby promoted to epoch=2 in 3,400 ms; 3/3 workers followed; killed leader rejoined standby',
+    sla: '< 5,000 ms, 0 drops',
+  },
+  {
+    scenario: 'Fault #2 — Canary (34%) & 1-Click Rollback',
+    observed: 'Live mixed fleet (2 on v2, 1 on v1, 28,900 ClickHouse v2 rows) → 3/3 v1 rollback in 1,085 ms',
+    sla: 'Mixed fleet + 3/3 v1',
+  },
+  {
+    scenario: 'Fault #3 — ClickHouse Outage + worker-2 SIGKILL',
+    observed: '3/3 circuit_open=1; worker-2 recovered exact 3,355,446 B fsync DiskWal post-SIGKILL; auto-drained in 4,171 ms',
+    sla: 'WAL intact + auto-drain',
+  },
+  {
+    scenario: '100.00% ClickHouse Exact SQL Reconciliation',
+    observed: '2,695,100 / 2,695,100 uniqExact(seq) across w1 (900.6k), w2 (893.9k), w3 (900.6k); 0 PII leaks, 0 OOMs',
+    sla: '100.0000% (0 lost)',
+  },
+  {
+    scenario: 'Real AWS S3 Cold Parquet + hallow replay',
+    observed: '135 Zstd .parquet files (76.5 MiB); replayed 2,691,600 rows (574.1 MiB, 42,180 batches) into ClickHouse 25.1 with 0 failures',
+    sla: 'Real S3 + 0 failures',
+  },
 ];
 
 export interface FuzzTargetRow {

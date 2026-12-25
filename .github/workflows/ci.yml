@@ -91,6 +91,9 @@ jobs:
           bash -n scripts/live_resilience_and_auth_e2e.sh
           bash -n scripts/ci_live_container_e2e.sh
           bash -n benchmarks/aws/run_live_aws_services_e2e.sh
+          bash -n benchmarks/aws/run_v019_io_uring_shootout.sh
+          bash -n benchmarks/aws/run_v019_scale_ceiling.sh
+          bash -n benchmarks/aws/run_v019_ha_chaos_soak.sh
           bash -n scripts/soak_test.sh
 
   io-uring-check:

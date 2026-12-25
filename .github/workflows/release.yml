@@ -201,6 +201,8 @@ jobs:
     steps:
       - uses: actions/checkout@v7
       - uses: azure/setup-helm@v5
+        with:
+          version: v3.17.3
       - name: Log in to GHCR OCI registry
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
@@ -214,7 +216,17 @@ jobs:
           CHART_TGZ="dist-helm/hallow-${VER}.tgz"
           test -f "${CHART_TGZ}"
           (cd dist-helm && sha256sum "hallow-${VER}.tgz" > "hallow-${VER}.tgz.sha256")
-          helm push "${CHART_TGZ}" oci://ghcr.io/surya-koritala/charts
+          for attempt in 1 2 3; do
+            if helm push --debug "${CHART_TGZ}" oci://ghcr.io/surya-koritala/charts; then
+              break
+            fi
+            if [ "${attempt}" -eq 3 ]; then
+              echo "helm push failed after 3 attempts" >&2
+              exit 1
+            fi
+            echo "helm push attempt ${attempt} failed (transient OCI consistency); retrying in 5s..." >&2
+            sleep 5
+          done
       - uses: actions/upload-artifact@v7
         with:
           name: hallow-helm-chart
