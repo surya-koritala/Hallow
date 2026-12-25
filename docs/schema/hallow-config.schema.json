@@ -3637,6 +3637,44 @@
         }
       }
     },
+    "CloudWatchLogsSourceConfig": {
+      "description": "AWS CloudWatch Logs FilterLogEvents puller with pure-Rust SigV4 & Cloud IAM chain ([sources.cloudwatch_logs]).",
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "enabled": { "type": "boolean", "default": false, "description": "Enable AWS CloudWatch Logs pull source." },
+        "log_group_name": { "type": "string", "default": "", "description": "CloudWatch Log Group name to poll." },
+        "log_stream_prefix": { "type": "string", "default": "", "description": "Optional CloudWatch Log Stream name prefix filter." },
+        "filter_pattern": { "type": "string", "default": "", "description": "Optional CloudWatch FilterLogEvents filter pattern." },
+        "region": { "type": "string", "default": "us-east-1", "description": "AWS region for SigV4 signing and endpoint resolution." },
+        "endpoint": { "type": "string", "default": "", "description": "Optional custom endpoint override (e.g., LocalStack or mock server)." },
+        "poll_interval_ms": { "type": "integer", "minimum": 50, "maximum": 300000, "default": 2000, "description": "Poll interval in milliseconds." },
+        "max_events_per_poll": { "type": "integer", "minimum": 1, "maximum": 10000, "default": 1000, "description": "Maximum events requested per FilterLogEvents call." },
+        "checkpoint_path": { "type": "string", "default": "", "description": "Optional atomic high-watermark checkpoint JSON file path." },
+        "default_service": { "type": "string", "default": "aws-cloudwatch", "description": "Default OTLP service.name attribute." },
+        "start_from_head": { "type": "boolean", "default": false, "description": "Start from epoch 0 (true) or current time (false) when no checkpoint exists." },
+        "access_key_id": { "type": "string", "default": "", "description": "Optional explicit AWS Access Key ID (prefer IAM chain or env)." },
+        "access_key_id_env": { "type": "string", "default": "", "description": "Environment variable supplying AWS Access Key ID." },
+        "secret_access_key": { "type": "string", "default": "", "description": "Optional explicit AWS Secret Access Key (prefer IAM chain or env)." },
+        "secret_access_key_env": { "type": "string", "default": "", "description": "Environment variable supplying AWS Secret Access Key." },
+        "session_token": { "type": "string", "default": "", "description": "Optional explicit AWS STS session token." },
+        "session_token_env": { "type": "string", "default": "", "description": "Environment variable supplying AWS STS session token." },
+        "tls": { "$ref": "#/$defs/ClientTlsConfig", "description": "Outbound TLS/mTLS and HTTP proxy configuration." }
+      }
+    },
+    "UnixSocketSourceConfig": {
+      "description": "Local Unix Domain Socket (SOCK_STREAM or SOCK_DGRAM) log ingress ([sources.unix_socket]).",
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "enabled": { "type": "boolean", "default": false, "description": "Enable Unix Domain Socket listener." },
+        "path": { "type": "string", "default": "", "description": "Filesystem socket path to bind (e.g., /var/run/hallow.sock)." },
+        "mode": { "type": "string", "enum": ["stream", "dgram"], "default": "stream", "description": "Socket mode: stream (SOCK_STREAM newline-delimited) or dgram (SOCK_DGRAM)." },
+        "default_service": { "type": "string", "default": "unix-socket", "description": "Default OTLP service.name attribute." },
+        "max_line_bytes": { "type": "integer", "minimum": 64, "maximum": 16777216, "default": 262144, "description": "Maximum bytes accepted per line or datagram." },
+        "unlink_existing": { "type": "boolean", "default": true, "description": "Remove stale socket file at path before binding." }
+      }
+    },
     "RestCollectorConfig": {
       "description": "Scheduled SaaS & Cloud REST API collector ([[sources.collectors]]).",
       "type": "object",
@@ -3877,6 +3915,12 @@
         "k8s_events": {
           "$ref": "#/$defs/K8sEventsSourceConfig"
         },
+        "cloudwatch_logs": {
+          "$ref": "#/$defs/CloudWatchLogsSourceConfig"
+        },
+        "unix_socket": {
+          "$ref": "#/$defs/UnixSocketSourceConfig"
+        },
         "collectors": {
           "type": "array",
           "items": {
@@ -3914,7 +3958,10 @@
         "pagerduty",
         "webhook",
         "otlp_grpc",
-        "opensearch"
+        "opensearch",
+        "cloudwatch_logs",
+        "gcp_logging",
+        "azure_monitor"
       ],
       "default": "otlp_http",
       "description": "Native enterprise destination wire connector kind."

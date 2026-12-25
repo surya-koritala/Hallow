@@ -49,8 +49,11 @@ pub enum DestinationKind {
     Kafka,
     Nats,
     Kinesis,
+    CloudwatchLogs,
     Pubsub,
+    GcpLogging,
     EventHubs,
+    AzureMonitor,
     Syslog,
     Snowflake,
     Bigquery,
@@ -80,8 +83,11 @@ impl DestinationKind {
             Self::Kafka => "kafka",
             Self::Nats => "nats",
             Self::Kinesis => "kinesis",
+            Self::CloudwatchLogs => "cloudwatch_logs",
             Self::Pubsub => "pubsub",
+            Self::GcpLogging => "gcp_logging",
             Self::EventHubs => "event_hubs",
+            Self::AzureMonitor => "azure_monitor",
             Self::Syslog => "syslog",
             Self::Snowflake => "snowflake",
             Self::Bigquery => "bigquery",
@@ -262,7 +268,11 @@ impl DestinationConfig {
         if name.is_empty() {
             return Err("enabled destinations entry requires non-empty name".to_owned());
         }
-        if self.endpoint.trim().is_empty() && self.brokers.is_empty() {
+        let has_default_endpoint = matches!(
+            self.kind,
+            DestinationKind::CloudwatchLogs | DestinationKind::GcpLogging
+        );
+        if self.endpoint.trim().is_empty() && self.brokers.is_empty() && !has_default_endpoint {
             return Err(format!(
                 "destination '{name}' requires non-empty endpoint or brokers"
             ));
@@ -345,10 +355,25 @@ impl DestinationConfig {
 
     /// Safe non-secret connection metadata surfaced in the Control Plane UI.
     pub fn public_meta(&self) -> DestinationMeta {
-        let endpoint = if self.brokers.is_empty() {
-            self.endpoint.clone()
-        } else {
+        let endpoint = if !self.brokers.is_empty() {
             self.brokers.join(",")
+        } else if self.endpoint.trim().is_empty() {
+            match self.kind {
+                DestinationKind::CloudwatchLogs => {
+                    let region = if self.region.trim().is_empty() {
+                        "us-east-1"
+                    } else {
+                        self.region.trim()
+                    };
+                    format!("https://logs.{region}.amazonaws.com/")
+                }
+                DestinationKind::GcpLogging => {
+                    "https://logging.googleapis.com/v2/entries:write".to_owned()
+                }
+                _ => String::new(),
+            }
+        } else {
+            self.endpoint.clone()
         };
         let resource = match self.kind {
             DestinationKind::Clickhouse | DestinationKind::Snowflake => {
@@ -360,6 +385,21 @@ impl DestinationConfig {
             | DestinationKind::Kinesis
             | DestinationKind::Pubsub
             | DestinationKind::EventHubs => self.topic.clone(),
+            DestinationKind::CloudwatchLogs => format!("{}/{}", self.index, self.topic),
+            DestinationKind::GcpLogging => {
+                let idx = self.index.trim();
+                if idx.starts_with("projects/") {
+                    idx.to_owned()
+                } else {
+                    let proj = if self.database.trim().is_empty() {
+                        "default"
+                    } else {
+                        self.database.trim()
+                    };
+                    let log = if idx.is_empty() { "hallow-logs" } else { idx };
+                    format!("projects/{proj}/logs/{log}")
+                }
+            }
             DestinationKind::SplunkHec
             | DestinationKind::ElasticBulk
             | DestinationKind::Opensearch => self.index.clone(),
@@ -1241,8 +1281,11 @@ circuit_breaker_cooldown_ms = 2500
             DestinationKind::Kafka,
             DestinationKind::Nats,
             DestinationKind::Kinesis,
+            DestinationKind::CloudwatchLogs,
             DestinationKind::Pubsub,
+            DestinationKind::GcpLogging,
             DestinationKind::EventHubs,
+            DestinationKind::AzureMonitor,
             DestinationKind::Syslog,
             DestinationKind::Snowflake,
             DestinationKind::Bigquery,
@@ -1257,6 +1300,90 @@ circuit_breaker_cooldown_ms = 2500
         }
         assert_eq!(DestinationKind::OtlpGrpc.as_str(), "otlp_grpc");
         assert_eq!(DestinationKind::Opensearch.as_str(), "opensearch");
+        assert_eq!(DestinationKind::CloudwatchLogs.as_str(), "cloudwatch_logs");
+        assert_eq!(DestinationKind::GcpLogging.as_str(), "gcp_logging");
+        assert_eq!(DestinationKind::AzureMonitor.as_str(), "azure_monitor");
+
+        // Validate cloud log destinations (default endpoints & metadata)
+        let cloudwatch_cfg = DestinationConfig {
+            name: "cw_prod".to_owned(),
+            kind: DestinationKind::CloudwatchLogs,
+            region: "eu-west-1".to_owned(),
+            index: "/prod/api".to_owned(),
+            topic: "stream-${service}".to_owned(),
+            ..Default::default()
+        };
+        assert!(cloudwatch_cfg.validate().is_ok());
+        assert!(cloudwatch_cfg.accepts_signal(DestSignal::Logs));
+        assert!(!cloudwatch_cfg.accepts_signal(DestSignal::Metrics));
+        assert_eq!(
+            cloudwatch_cfg.public_meta().endpoint,
+            "https://logs.eu-west-1.amazonaws.com/"
+        );
+        assert_eq!(
+            cloudwatch_cfg.public_meta().resource,
+            "/prod/api/stream-${service}"
+        );
+        assert_eq!(
+            DestinationConfig {
+                kind: DestinationKind::CloudwatchLogs,
+                ..Default::default()
+            }
+            .public_meta()
+            .endpoint,
+            "https://logs.us-east-1.amazonaws.com/"
+        );
+
+        let gcp_cfg = DestinationConfig {
+            name: "gcp_prod".to_owned(),
+            kind: DestinationKind::GcpLogging,
+            database: "my-proj".to_owned(),
+            index: "app-logs".to_owned(),
+            ..Default::default()
+        };
+        assert!(gcp_cfg.validate().is_ok());
+        assert_eq!(
+            gcp_cfg.public_meta().endpoint,
+            "https://logging.googleapis.com/v2/entries:write"
+        );
+        assert_eq!(
+            gcp_cfg.public_meta().resource,
+            "projects/my-proj/logs/app-logs"
+        );
+        assert_eq!(
+            DestinationConfig {
+                kind: DestinationKind::GcpLogging,
+                database: String::new(),
+                index: String::new(),
+                ..Default::default()
+            }
+            .public_meta()
+            .resource,
+            "projects/default/logs/hallow-logs"
+        );
+
+        let gcp_full = DestinationConfig {
+            name: "gcp_full".to_owned(),
+            kind: DestinationKind::GcpLogging,
+            index: "projects/p1/logs/custom".to_owned(),
+            ..Default::default()
+        };
+        assert_eq!(gcp_full.public_meta().resource, "projects/p1/logs/custom");
+
+        let az_no_ep = DestinationConfig {
+            name: "az_bad".to_owned(),
+            kind: DestinationKind::AzureMonitor,
+            ..Default::default()
+        };
+        assert!(az_no_ep.validate().is_err());
+        let az_ok = DestinationConfig {
+            name: "az_prod".to_owned(),
+            kind: DestinationKind::AzureMonitor,
+            endpoint: "https://dce.ingest.monitor.azure.com/dataCollectionRules/dcr/streams/Custom-Logs?api-version=2023-01-01".to_owned(),
+            ..Default::default()
+        };
+        assert!(az_ok.validate().is_ok());
+        assert!(az_ok.accepts_signal(DestSignal::Logs));
 
         let grpc_default = DestinationConfig {
             kind: DestinationKind::OtlpGrpc,

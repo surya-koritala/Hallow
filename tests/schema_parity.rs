@@ -469,6 +469,9 @@ fn all_destination_kinds() -> Vec<DestinationKind> {
         DestinationKind::GoogleSecops,
         DestinationKind::Slack,
         DestinationKind::Pagerduty,
+        DestinationKind::CloudwatchLogs,
+        DestinationKind::GcpLogging,
+        DestinationKind::AzureMonitor,
         DestinationKind::Webhook,
     ];
     // Compile-time exhaustiveness guard: adding a new DestinationKind forces updating this list.
@@ -498,6 +501,9 @@ fn all_destination_kinds() -> Vec<DestinationKind> {
             | DestinationKind::GoogleSecops
             | DestinationKind::Slack
             | DestinationKind::Pagerduty
+            | DestinationKind::CloudwatchLogs
+            | DestinationKind::GcpLogging
+            | DestinationKind::AzureMonitor
             | DestinationKind::Webhook => {}
         }
     }
@@ -601,6 +607,8 @@ fn schema_metadata_and_all_top_level_hallow_config_keys_match_bidirectionally() 
         "host_metrics",
         "journald",
         "k8s_events",
+        "cloudwatch_logs",
+        "unix_socket",
         "collectors",
     ]
     .into_iter()
@@ -608,7 +616,7 @@ fn schema_metadata_and_all_top_level_hallow_config_keys_match_bidirectionally() 
     let schema_sources: BTreeSet<&str> = source_props.keys().map(String::as_str).collect();
     assert_eq!(
         schema_sources, expected_sources,
-        "JSON Schema [sources.*] keys must match all 23 SourcesConfig fields"
+        "JSON Schema [sources.*] keys must match all 25 SourcesConfig fields"
     );
 
     let mut sources_toml = String::new();

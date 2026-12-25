@@ -201,6 +201,9 @@ struct SearchCliArgs {
     /// Optional streaming aggregation dimension (`service`, `severity`, `hour`, `span_name`, `status`).
     #[arg(long, default_value = "")]
     group_by: String,
+    /// Optional Pipe Query Language expression (e.g. `service=pay* | stats count(), p95(duration_ms) by service | timechart span=5m`).
+    #[arg(short = 'q', long, default_value = "")]
+    query: String,
     /// Maximum hits returned per page (`1..=10000`).
     #[arg(long, default_value_t = 100)]
     limit: usize,
@@ -456,6 +459,7 @@ fn run_search_cli<W: Write, E: Write>(
         limit: args.limit,
         offset: args.offset,
         group_by: args.group_by,
+        query: args.query,
         top_k: args.top_k,
         ..Default::default()
     };

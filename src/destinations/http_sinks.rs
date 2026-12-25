@@ -9,6 +9,9 @@
 //! - **Grafana Loki** (`POST /loki/api/v1/push`)
 //! - **`ClickHouse`** (`POST /?query=INSERT+INTO+<table>+FORMAT+(JSONEachRow|RowBinary|ArrowStream)`)
 //! - **Prometheus Remote Write** (`POST /api/v1/write`, Snappy `prompb.WriteRequest`)
+//! - **AWS `CloudWatch` Logs** (`POST /`, `Logs_20140328.PutLogEvents`, native AWS `SigV4` `logs` signing)
+//! - **GCP Cloud Logging** (`POST /v2/entries:write`, automatic cached Metadata Server Bearer auth)
+//! - **Azure Monitor Logs Ingestion** (`POST <dce>/dataCollectionRules/.../streams/...`, automatic IMDS Bearer auth)
 //! - **Snowflake / `BigQuery` / Microsoft Sentinel / `CrowdStrike` `LogScale` / Google `SecOps` /
 //!   Slack / `PagerDuty` / Generic Webhook / OTLP HTTP**.
 
@@ -322,6 +325,70 @@ pub fn encode_http_destination_batch(
                 extra_header: None,
                 body,
                 event_count: logs.len(),
+            })
+        }
+        DestinationKind::CloudwatchLogs => {
+            let logs = extract_otlp_logs(otlp_payload);
+            if logs.is_empty() {
+                return None;
+            }
+            let raw_group = if cfg.index.trim().is_empty() {
+                "hallow-logs"
+            } else {
+                cfg.index.trim()
+            };
+            let group = resolve_log_template(raw_group, &logs[0], "hallow-logs");
+            let raw_stream = if cfg.topic.trim().is_empty() {
+                "hallow-events"
+            } else {
+                cfg.topic.trim()
+            };
+            let stream = resolve_log_template(raw_stream, &logs[0], "hallow-events");
+            let raw = encode_cloudwatch_put_log_events_json(&group, &stream, &logs);
+            Some(EncodedHttpBatch {
+                uri: resolve_cloudwatch_logs_endpoint(cfg),
+                content_type: "application/x-amz-json-1.1",
+                content_encoding: None,
+                extra_header: Some(("x-amz-target", "Logs_20140328.PutLogEvents")),
+                body: Bytes::from(raw),
+                event_count: logs.len(),
+            })
+        }
+        DestinationKind::GcpLogging => {
+            let logs = extract_otlp_logs(otlp_payload);
+            if logs.is_empty() {
+                return None;
+            }
+            let log_name = resolve_gcp_log_name(cfg);
+            let raw = encode_gcp_logging_entries_json(&log_name, &logs);
+            let (body, enc) = compress_outbound(&cfg.compression, Bytes::from(raw));
+            let uri = if cfg.endpoint.trim().is_empty() {
+                "https://logging.googleapis.com/v2/entries:write".to_owned()
+            } else {
+                cfg.endpoint.trim().to_owned()
+            };
+            Some(EncodedHttpBatch {
+                uri,
+                content_type: "application/json",
+                content_encoding: enc,
+                extra_header: None,
+                body,
+                event_count: logs.len(),
+            })
+        }
+        DestinationKind::AzureMonitor => {
+            let (raw, count) = encode_azure_monitor_logs_json(otlp_payload);
+            if count == 0 {
+                return None;
+            }
+            let (body, enc) = compress_outbound(&cfg.compression, Bytes::from(raw));
+            Some(EncodedHttpBatch {
+                uri: cfg.endpoint.trim().to_owned(),
+                content_type: "application/json",
+                content_encoding: enc,
+                extra_header: None,
+                body,
+                event_count: count,
             })
         }
         DestinationKind::Snowflake
@@ -1082,6 +1149,255 @@ pub fn encode_cloud_or_alert_json(
     out
 }
 
+/// Resolve default or custom AWS `CloudWatch` Logs endpoint URL.
+fn resolve_cloudwatch_logs_endpoint(cfg: &DestinationConfig) -> String {
+    let trimmed = cfg.endpoint.trim();
+    if !trimmed.is_empty() {
+        return trimmed.to_owned();
+    }
+    let region = if cfg.region.trim().is_empty() {
+        "us-east-1"
+    } else {
+        cfg.region.trim()
+    };
+    format!("https://logs.{region}.amazonaws.com/")
+}
+
+/// Resolve GCP Cloud Logging `logName` (`projects/{project}/logs/{log}` or verbatim `projects/...`).
+fn resolve_gcp_log_name(cfg: &DestinationConfig) -> String {
+    let idx = cfg.index.trim();
+    if idx.starts_with("projects/") {
+        return idx.to_owned();
+    }
+    let project = if cfg.database.trim().is_empty() {
+        "default"
+    } else {
+        cfg.database.trim()
+    };
+    let log = if idx.is_empty() { "hallow-logs" } else { idx };
+    format!("projects/{project}/logs/{log}")
+}
+
+/// Encode OTLP logs into an AWS `CloudWatch` Logs `Logs_20140328.PutLogEvents` JSON payload
+/// with `logEvents` strictly sorted ascending by Unix millisecond timestamp.
+pub fn encode_cloudwatch_put_log_events_json(
+    log_group: &str,
+    log_stream: &str,
+    logs: &[ExtractedLog],
+) -> String {
+    let now_ms = crate::sources::unix_now_ns() / 1_000_000;
+    let mut items: Vec<(u64, &str)> = logs
+        .iter()
+        .map(|l| {
+            let ts_ms = if l.timestamp_ns > 0 {
+                l.timestamp_ns / 1_000_000
+            } else {
+                now_ms
+            };
+            (ts_ms, l.body.as_str())
+        })
+        .collect();
+    items.sort_by_key(|(ts, _)| *ts);
+
+    let mut out = String::with_capacity(
+        logs.len().saturating_mul(128) + log_group.len() + log_stream.len() + 64,
+    );
+    out.push_str("{\"logGroupName\":");
+    push_json_str(&mut out, log_group);
+    out.push_str(",\"logStreamName\":");
+    push_json_str(&mut out, log_stream);
+    out.push_str(",\"logEvents\":[");
+    for (i, (ts_ms, msg)) in items.iter().enumerate() {
+        if i > 0 {
+            out.push(',');
+        }
+        let _ = write!(out, "{{\"timestamp\":{ts_ms},\"message\":");
+        push_json_str(&mut out, msg);
+        out.push('}');
+    }
+    out.push_str("]}");
+    out
+}
+
+/// Compute pure-Rust AWS `SigV4` signed headers (`host`, `x-amz-date`, optional
+/// `x-amz-security-token`, `authorization`) for `CloudWatch` Logs `Logs_20140328.PutLogEvents`.
+pub fn sign_cloudwatch_put_headers(
+    endpoint_uri: &str,
+    region: &str,
+    payload: &[u8],
+    access_key: &str,
+    secret_key: &str,
+    session_token: Option<&str>,
+) -> Vec<(String, String)> {
+    let amz_date = format_amz_date_now();
+    sign_cloudwatch_put_headers_at(
+        endpoint_uri,
+        region,
+        payload,
+        access_key,
+        secret_key,
+        session_token,
+        &amz_date,
+    )
+}
+
+/// Deterministic variant of [`sign_cloudwatch_put_headers`] accepting an explicit UTC
+/// `amz_date` (`YYYYMMDDTHHMMSSZ`).
+#[allow(clippy::too_many_arguments)]
+pub fn sign_cloudwatch_put_headers_at(
+    endpoint_uri: &str,
+    region: &str,
+    payload: &[u8],
+    access_key: &str,
+    secret_key: &str,
+    session_token: Option<&str>,
+    amz_date: &str,
+) -> Vec<(String, String)> {
+    let (host, canonical_uri, _) = parse_sigv4_uri(endpoint_uri);
+    let tok = session_token.map(str::trim).filter(|t| !t.is_empty());
+    let auth = crate::sources::cloud_streams::sign_aws_json_rpc(
+        &host,
+        &canonical_uri,
+        region.trim(),
+        "logs",
+        amz_date.trim(),
+        "Logs_20140328.PutLogEvents",
+        "application/x-amz-json-1.1",
+        payload,
+        access_key.trim(),
+        secret_key.trim(),
+        tok,
+    );
+    let mut out = vec![
+        ("host".to_owned(), host),
+        ("x-amz-date".to_owned(), amz_date.trim().to_owned()),
+    ];
+    if let Some(st) = tok {
+        out.push(("x-amz-security-token".to_owned(), st.to_owned()));
+    }
+    out.push(("authorization".to_owned(), auth));
+    out
+}
+
+fn gcp_logging_severity(severity_number: u8, severity_text: &str) -> &'static str {
+    match severity_number {
+        17..=20 => "ERROR",
+        13..=16 => "WARNING",
+        9..=12 => "INFO",
+        1..=8 => "DEBUG",
+        0 => {
+            let t = severity_text.trim();
+            if t.eq_ignore_ascii_case("fatal") || t.eq_ignore_ascii_case("critical") {
+                "CRITICAL"
+            } else if t.eq_ignore_ascii_case("error") || t.eq_ignore_ascii_case("err") {
+                "ERROR"
+            } else if t.eq_ignore_ascii_case("warn") || t.eq_ignore_ascii_case("warning") {
+                "WARNING"
+            } else if t.eq_ignore_ascii_case("debug") || t.eq_ignore_ascii_case("trace") {
+                "DEBUG"
+            } else {
+                "INFO"
+            }
+        }
+        _ => "CRITICAL",
+    }
+}
+
+/// Encode OTLP logs into a GCP Cloud Logging v2 `entries:write` JSON payload.
+pub fn encode_gcp_logging_entries_json(log_name: &str, logs: &[ExtractedLog]) -> String {
+    let now_ns = crate::sources::unix_now_ns();
+    let res_svc = logs
+        .first()
+        .map(|l| l.service_name.as_str())
+        .filter(|s| !s.is_empty())
+        .unwrap_or("hallow");
+    let mut out = String::with_capacity(logs.len().saturating_mul(180) + log_name.len() + 96);
+    out.push_str("{\"logName\":");
+    push_json_str(&mut out, log_name);
+    out.push_str(",\"resource\":{\"type\":\"global\",\"labels\":{\"service\":");
+    push_json_str(&mut out, res_svc);
+    out.push_str("}},\"entries\":[");
+    for (i, l) in logs.iter().enumerate() {
+        if i > 0 {
+            out.push(',');
+        }
+        let ts_ns = if l.timestamp_ns > 0 {
+            l.timestamp_ns
+        } else {
+            now_ns
+        };
+        let sev = gcp_logging_severity(l.severity_number, &l.severity_text);
+        let svc = if l.service_name.is_empty() {
+            "hallow"
+        } else {
+            l.service_name.as_str()
+        };
+        out.push_str("{\"severity\":");
+        push_json_str(&mut out, sev);
+        out.push_str(",\"timestamp\":");
+        push_json_str(&mut out, &format_iso8601_utc_ms(ts_ns));
+        out.push_str(",\"textPayload\":");
+        push_json_str(&mut out, &l.body);
+        out.push_str(",\"labels\":{\"service\":");
+        push_json_str(&mut out, svc);
+        out.push_str("}}");
+    }
+    out.push_str("]}");
+    out
+}
+
+/// Encode OTLP log wire bytes into an Azure Monitor Logs Ingestion DCE JSON array
+/// (`[{"TimeGenerated","Service","Severity","SeverityNumber","Message","TraceId"}]`).
+pub fn encode_azure_monitor_logs_json(otlp_payload: &[u8]) -> (String, usize) {
+    let now_ns = crate::sources::unix_now_ns();
+    let mut out = String::with_capacity(otlp_payload.len().saturating_mul(2).max(128));
+    out.push('[');
+    let mut count = 0usize;
+    let _ = scan_export_logs_request(otlp_payload, |rec| {
+        if count > 0 {
+            out.push(',');
+        }
+        count += 1;
+        let ts_ns = if rec.time_unix_nano > 0 {
+            rec.time_unix_nano
+        } else if rec.observed_time_unix_nano > 0 {
+            rec.observed_time_unix_nano
+        } else {
+            now_ns
+        };
+        let svc = if rec.service_name.is_empty() {
+            "unknown".to_owned()
+        } else {
+            String::from_utf8_lossy(rec.service_name).into_owned()
+        };
+        let sev_text = if rec.severity_text.is_empty() {
+            severity_num_to_text(rec.severity_number).to_owned()
+        } else {
+            String::from_utf8_lossy(rec.severity_text).into_owned()
+        };
+        let body = String::from_utf8_lossy(rec.body);
+        let trace_id = hex_lower(rec.trace_id);
+
+        out.push_str("{\"TimeGenerated\":");
+        push_json_str(&mut out, &format_iso8601_utc_ms(ts_ns));
+        out.push_str(",\"Service\":");
+        push_json_str(&mut out, &svc);
+        out.push_str(",\"Severity\":");
+        push_json_str(&mut out, &sev_text);
+        let _ = write!(
+            out,
+            ",\"SeverityNumber\":{},\"Message\":",
+            rec.severity_number
+        );
+        push_json_str(&mut out, &body);
+        out.push_str(",\"TraceId\":");
+        push_json_str(&mut out, &trace_id);
+        out.push('}');
+    });
+    out.push(']');
+    (out, count)
+}
+
 #[derive(Debug, Clone, Default)]
 struct AwsEnvCreds {
     access_key: Option<String>,
@@ -1131,6 +1447,40 @@ fn classify_grpc_status_header(raw: Option<&str>, msg: Option<&str>) -> GrpcChec
     }
 }
 
+const AZURE_MONITOR_RESOURCE: &str = "https://monitor.azure.com/";
+
+async fn resolve_cloud_bearer_token(
+    client: &HallowHttpClient,
+    cfg: &DestinationConfig,
+    explicit_token: Option<&str>,
+    gcp_metadata_base: Option<&str>,
+    azure_imds_base: Option<&str>,
+) -> Option<String> {
+    if explicit_token.is_some() {
+        return None;
+    }
+    let mode_trim = cfg.auth_mode.trim();
+    let wants_bearer = mode_trim.is_empty()
+        || mode_trim.eq_ignore_ascii_case("auto")
+        || mode_trim.eq_ignore_ascii_case("bearer");
+    if !wants_bearer {
+        return None;
+    }
+    match cfg.kind {
+        DestinationKind::GcpLogging => crate::cloud_auth::global_cloud_token_cache()
+            .get_gcp_token(client, gcp_metadata_base)
+            .await
+            .ok()
+            .map(|t| t.token),
+        DestinationKind::AzureMonitor => crate::cloud_auth::global_cloud_token_cache()
+            .get_azure_token(client, AZURE_MONITOR_RESOURCE, None, azure_imds_base)
+            .await
+            .ok()
+            .map(|t| t.token),
+        _ => None,
+    }
+}
+
 /// Transmit an encoded batch to an HTTP or `HTTP/2` gRPC destination with bounded timeout and
 /// exponential backoff.
 pub async fn send_http_destination_batch(
@@ -1139,12 +1489,19 @@ pub async fn send_http_destination_batch(
     batch: &EncodedHttpBatch,
 ) -> HttpDeliverOutcome {
     let mut aws_env = AwsEnvCreds::from_env();
+    let mode_trim = cfg.auth_mode.trim();
+    let is_auto_or_sigv4 = mode_trim.is_empty()
+        || mode_trim.eq_ignore_ascii_case("auto")
+        || mode_trim.eq_ignore_ascii_case("aws_sigv4");
     let needs_aws_chain = (aws_env.access_key.is_none() || aws_env.secret_key.is_none())
-        && (cfg.auth_mode.trim().eq_ignore_ascii_case("aws_sigv4")
-            || matches!(
-                cfg.kind,
-                DestinationKind::Kinesis | DestinationKind::Opensearch
-            ))
+        && (mode_trim.eq_ignore_ascii_case("aws_sigv4")
+            || (is_auto_or_sigv4
+                && matches!(
+                    cfg.kind,
+                    DestinationKind::Kinesis
+                        | DestinationKind::Opensearch
+                        | DestinationKind::CloudwatchLogs
+                )))
         && cfg.username.trim().is_empty();
     if needs_aws_chain
         && let Some(resolved) = crate::cloud_auth::global_aws_provider()
@@ -1158,19 +1515,35 @@ pub async fn send_http_destination_batch(
             aws_env.region = resolved.region;
         }
     }
-    send_http_destination_batch_with_env(client, cfg, batch, &aws_env).await
+    let explicit_token = resolve_secret(&cfg.token_env, &cfg.token);
+    let cloud_bearer =
+        resolve_cloud_bearer_token(client, cfg, explicit_token.as_deref(), None, None).await;
+    send_http_destination_batch_with_auth(client, cfg, batch, &aws_env, cloud_bearer.as_deref())
+        .await
 }
 
-#[allow(clippy::too_many_lines)]
+#[cfg(test)]
 async fn send_http_destination_batch_with_env(
     client: &HallowHttpClient,
     cfg: &DestinationConfig,
     batch: &EncodedHttpBatch,
     aws_env: &AwsEnvCreds,
 ) -> HttpDeliverOutcome {
+    send_http_destination_batch_with_auth(client, cfg, batch, aws_env, None).await
+}
+
+#[allow(clippy::too_many_lines)]
+async fn send_http_destination_batch_with_auth(
+    client: &HallowHttpClient,
+    cfg: &DestinationConfig,
+    batch: &EncodedHttpBatch,
+    aws_env: &AwsEnvCreds,
+    cloud_bearer: Option<&str>,
+) -> HttpDeliverOutcome {
     let timeout = Duration::from_millis(cfg.timeout_ms.clamp(200, 120_000));
     let max_retries = cfg.max_retries.min(10);
-    let token = resolve_secret(&cfg.token_env, &cfg.token);
+    let token =
+        resolve_secret(&cfg.token_env, &cfg.token).or_else(|| cloud_bearer.map(str::to_owned));
     let password = resolve_secret(&cfg.password_env, &cfg.password);
     let is_grpc = cfg.kind == DestinationKind::OtlpGrpc;
 
@@ -1397,7 +1770,11 @@ fn apply_dest_auth_or_sigv4(
         }
     }
 
-    if cfg.kind == DestinationKind::Kinesis && (is_auto || is_explicit_sigv4) {
+    if matches!(
+        cfg.kind,
+        DestinationKind::Kinesis | DestinationKind::CloudwatchLogs
+    ) && (is_auto || is_explicit_sigv4)
+    {
         let access_key = if cfg.username.trim().is_empty() {
             aws_env.access_key.clone()
         } else {
@@ -1409,15 +1786,29 @@ fn apply_dest_auth_or_sigv4(
             .or_else(|| aws_env.secret_key.clone());
         if let (Some(ak), Some(sk)) = (access_key, secret_key) {
             let region = resolve_aws_region(cfg, aws_env);
-            for (hk, hv) in crate::sources::cloud_streams::sign_kinesis_put_headers(
-                &batch.uri,
-                &region,
-                &batch.body,
-                &ak,
-                &sk,
-                aws_env.session_token.as_deref(),
-            ) {
-                if hk != "content-type"
+            let signed = if cfg.kind == DestinationKind::CloudwatchLogs {
+                sign_cloudwatch_put_headers(
+                    &batch.uri,
+                    &region,
+                    &batch.body,
+                    &ak,
+                    &sk,
+                    aws_env.session_token.as_deref(),
+                )
+            } else {
+                crate::sources::cloud_streams::sign_kinesis_put_headers(
+                    &batch.uri,
+                    &region,
+                    &batch.body,
+                    &ak,
+                    &sk,
+                    aws_env.session_token.as_deref(),
+                )
+            };
+            for (hk, hv) in signed {
+                if hk == "host" {
+                    rb = rb.header(HOST, hv);
+                } else if hk != "content-type"
                     && hk != "x-amz-target"
                     && let Ok(name) = HeaderName::from_bytes(hk.as_bytes())
                 {
@@ -1441,6 +1832,7 @@ fn apply_dest_auth(
             DestinationKind::SplunkHec => "splunk",
             DestinationKind::DatadogLogs | DestinationKind::DatadogSeries => "datadog",
             DestinationKind::Clickhouse => "clickhouse",
+            DestinationKind::GcpLogging | DestinationKind::AzureMonitor => "bearer",
             DestinationKind::ElasticBulk
             | DestinationKind::Opensearch
             | DestinationKind::Loki
@@ -3064,6 +3456,450 @@ mod tests {
                     .unwrap();
             let bs: Vec<RecordBatch> = rdr.map(Result::unwrap).collect();
             assert_eq!(bs[0].num_rows(), 2);
+        }
+
+        srv.abort();
+    }
+
+    #[tokio::test]
+    #[allow(clippy::too_many_lines)]
+    async fn live_cloudwatch_logs_gcp_logging_and_azure_monitor_destinations() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let seen = Arc::new(Mutex::new(Vec::<CapturedHttpReq>::new()));
+        let seen_c = Arc::clone(&seen);
+
+        let srv = tokio::spawn(async move {
+            loop {
+                let Ok((stream, _)) = listener.accept().await else {
+                    break;
+                };
+                let s_i = Arc::clone(&seen_c);
+                tokio::spawn(async move {
+                    let svc = service_fn(move |req: Request<Incoming>| {
+                        let s_r = Arc::clone(&s_i);
+                        async move {
+                            let uri = req.uri().to_string();
+                            let mut headers = BTreeMap::new();
+                            for (k, v) in req.headers() {
+                                if let Ok(vs) = v.to_str() {
+                                    headers.insert(k.as_str().to_owned(), vs.to_owned());
+                                }
+                            }
+                            let body = req
+                                .into_body()
+                                .collect()
+                                .await
+                                .map(http_body_util::Collected::to_bytes)
+                                .unwrap_or_default();
+
+                            // Serve loopback GCP Metadata Server & Azure IMDS endpoints too
+                            if uri == "/computeMetadata/v1/instance/service-accounts/default/token"
+                                && headers.get("metadata-flavor").map(String::as_str)
+                                    == Some("Google")
+                            {
+                                return Ok::<_, Infallible>(Response::new(Full::new(
+                                    Bytes::from_static(
+                                        br#"{"access_token":"gcp-imds-tok","expires_in":3600}"#,
+                                    ),
+                                )));
+                            }
+                            if uri.starts_with("/metadata/identity/oauth2/token?")
+                                && uri.contains("monitor.azure.com")
+                                && headers.get("metadata").map(String::as_str) == Some("true")
+                            {
+                                return Ok(Response::new(Full::new(Bytes::from_static(
+                                    br#"{"access_token":"az-imds-tok","expires_in":"3600"}"#,
+                                ))));
+                            }
+
+                            s_r.lock()
+                                .unwrap()
+                                .push(CapturedHttpReq { uri, headers, body });
+                            Ok(Response::new(Full::new(Bytes::from_static(b"{}"))))
+                        }
+                    });
+                    let _ = AutoServerBuilder::new(TokioExecutor::new())
+                        .serve_connection(TokioIo::new(stream), svc)
+                        .await;
+                });
+            }
+        });
+
+        let client =
+            crate::tls::build_http_client(&crate::config::ClientTlsConfig::default(), false)
+                .unwrap();
+
+        // Empty OTLP payloads return None for all 3 new cloud log sinks
+        for kind in [
+            DestinationKind::CloudwatchLogs,
+            DestinationKind::GcpLogging,
+            DestinationKind::AzureMonitor,
+        ] {
+            let empty_cfg = DestinationConfig {
+                kind,
+                endpoint: format!("http://{addr}"),
+                ..Default::default()
+            };
+            assert!(
+                encode_http_destination_batch(&empty_cfg, DestSignal::Logs, &Bytes::new())
+                    .is_none()
+            );
+        }
+
+        // Build OTLP logs with deliberately OUT-OF-ORDER timestamps & all severity tiers
+        let mut lenc = OtlpLogBatchEncoder::new("cloud-sink-test");
+        lenc.push_record(
+            b"payments/v2",
+            1_700_000_003_000_000_000,
+            21,
+            b"FATAL",
+            b"third-ts-fatal",
+            &[],
+        );
+        lenc.push_record(
+            b"payments/v2",
+            1_700_000_001_000_000_000,
+            13,
+            b"WARN",
+            b"first-ts-warn",
+            &[],
+        );
+        lenc.push_record(
+            b"payments/v2",
+            1_700_000_002_000_000_000,
+            5,
+            b"DEBUG",
+            b"second-ts-debug",
+            &[],
+        );
+        let (unsorted_wire, _) = lenc.finish().unwrap();
+
+        // 1. AWS CloudWatch Logs: default endpoint URLs + ascending timestamp sort + ${service} + SigV4 (logs + STS)
+        assert_eq!(
+            resolve_cloudwatch_logs_endpoint(&DestinationConfig {
+                kind: DestinationKind::CloudwatchLogs,
+                ..Default::default()
+            }),
+            "https://logs.us-east-1.amazonaws.com/"
+        );
+        assert_eq!(
+            resolve_cloudwatch_logs_endpoint(&DestinationConfig {
+                kind: DestinationKind::CloudwatchLogs,
+                region: "eu-central-1".to_owned(),
+                ..Default::default()
+            }),
+            "https://logs.eu-central-1.amazonaws.com/"
+        );
+        // Zero-timestamp fallback check
+        let zero_ts_json = encode_cloudwatch_put_log_events_json(
+            "/app",
+            "s",
+            &[ExtractedLog {
+                timestamp_ns: 0,
+                severity_number: 9,
+                severity_text: "INFO".to_owned(),
+                service_name: "svc".to_owned(),
+                body: "now-ts".to_owned(),
+            }],
+        );
+        assert!(!zero_ts_json.contains("\"timestamp\":0"));
+
+        let cw_cfg = DestinationConfig {
+            name: "cw_sink".to_owned(),
+            kind: DestinationKind::CloudwatchLogs,
+            endpoint: format!("http://{addr}/"),
+            region: "us-west-2".to_owned(),
+            index: "/prod/payments".to_owned(),
+            topic: "svc-${service}".to_owned(),
+            ..Default::default()
+        };
+        let cw_batch =
+            encode_http_destination_batch(&cw_cfg, DestSignal::Logs, &unsorted_wire).unwrap();
+        assert_eq!(cw_batch.content_type, "application/x-amz-json-1.1");
+        assert_eq!(
+            cw_batch.extra_header,
+            Some(("x-amz-target", "Logs_20140328.PutLogEvents"))
+        );
+        let cw_env = AwsEnvCreds {
+            access_key: Some("AKIACWSINK".to_owned()),
+            secret_key: Some("SECRETCWSINK".to_owned()),
+            session_token: Some("STS-CW-SINK-TOK".to_owned()),
+            region: Some("us-east-1".to_owned()),
+        };
+        assert!(matches!(
+            send_http_destination_batch_with_env(&client, &cw_cfg, &cw_batch, &cw_env).await,
+            HttpDeliverOutcome::Delivered { events: 3, .. }
+        ));
+
+        // 2. GCP Cloud Logging: default URL + logName forms + severity mapping + explicit & IMDS Bearer auth
+        let gcp_default = DestinationConfig {
+            kind: DestinationKind::GcpLogging,
+            database: "prod-proj".to_owned(),
+            index: "hallow-app".to_owned(),
+            ..Default::default()
+        };
+        let gcp_def_batch =
+            encode_http_destination_batch(&gcp_default, DestSignal::Logs, &unsorted_wire).unwrap();
+        assert_eq!(
+            gcp_def_batch.uri,
+            "https://logging.googleapis.com/v2/entries:write"
+        );
+        assert!(
+            String::from_utf8_lossy(&gcp_def_batch.body)
+                .contains(r#""logName":"projects/prod-proj/logs/hallow-app""#)
+        );
+        assert_eq!(
+            resolve_gcp_log_name(&DestinationConfig {
+                index: "projects/direct/logs/custom".to_owned(),
+                ..Default::default()
+            }),
+            "projects/direct/logs/custom"
+        );
+        assert_eq!(
+            resolve_gcp_log_name(&DestinationConfig {
+                database: String::new(),
+                index: String::new(),
+                ..Default::default()
+            }),
+            "projects/default/logs/hallow-logs"
+        );
+        // Exercise zero-ts & empty-service fallbacks for GCP Logging and CloudWatch empty index/topic
+        let gcp_fallback_json = encode_gcp_logging_entries_json(
+            "projects/p/logs/l",
+            &[ExtractedLog {
+                timestamp_ns: 0,
+                severity_number: 9,
+                severity_text: "INFO".to_owned(),
+                service_name: String::new(),
+                body: "anon".to_owned(),
+            }],
+        );
+        assert!(gcp_fallback_json.contains(r#""service":"hallow""#));
+        let cw_empty_names = encode_http_destination_batch(
+            &DestinationConfig {
+                kind: DestinationKind::CloudwatchLogs,
+                index: String::new(),
+                topic: String::new(),
+                ..Default::default()
+            },
+            DestSignal::Logs,
+            &unsorted_wire,
+        )
+        .unwrap();
+        assert!(
+            String::from_utf8_lossy(&cw_empty_names.body)
+                .contains(r#""logGroupName":"hallow-logs","logStreamName":"hallow-events""#)
+        );
+        // Exercise auth_mode="none" and non-cloud kinds in resolve_cloud_bearer_token
+        assert!(
+            resolve_cloud_bearer_token(
+                &client,
+                &DestinationConfig {
+                    kind: DestinationKind::GcpLogging,
+                    auth_mode: "none".to_owned(),
+                    ..Default::default()
+                },
+                None,
+                None,
+                None,
+            )
+            .await
+            .is_none()
+        );
+        assert!(
+            resolve_cloud_bearer_token(
+                &client,
+                &DestinationConfig {
+                    kind: DestinationKind::Webhook,
+                    ..Default::default()
+                },
+                None,
+                None,
+                None,
+            )
+            .await
+            .is_none()
+        );
+        assert_eq!(gcp_logging_severity(0, "fatal"), "CRITICAL");
+        assert_eq!(gcp_logging_severity(0, "error"), "ERROR");
+        assert_eq!(gcp_logging_severity(0, "warn"), "WARNING");
+        assert_eq!(gcp_logging_severity(0, "debug"), "DEBUG");
+        assert_eq!(gcp_logging_severity(0, "other"), "INFO");
+        assert_eq!(gcp_logging_severity(17, ""), "ERROR");
+        assert_eq!(gcp_logging_severity(9, ""), "INFO");
+
+        let gcp_live_cfg = DestinationConfig {
+            name: "gcp_sink".to_owned(),
+            kind: DestinationKind::GcpLogging,
+            endpoint: format!("http://{addr}/v2/entries:write"),
+            database: "my-gcp-project".to_owned(),
+            index: "payments".to_owned(),
+            token: "explicit-gcp-bearer".to_owned(),
+            ..Default::default()
+        };
+        let gcp_batch =
+            encode_http_destination_batch(&gcp_live_cfg, DestSignal::Logs, &unsorted_wire).unwrap();
+        assert!(matches!(
+            send_http_destination_batch(&client, &gcp_live_cfg, &gcp_batch).await,
+            HttpDeliverOutcome::Delivered { events: 3, .. }
+        ));
+
+        // GCP Metadata Server auto-fetch Bearer token
+        let gcp_auto_cfg = DestinationConfig {
+            name: "gcp_auto".to_owned(),
+            kind: DestinationKind::GcpLogging,
+            endpoint: format!("http://{addr}/v2/entries:write"),
+            ..Default::default()
+        };
+        let gcp_base = format!("http://{addr}");
+        let gcp_tok =
+            resolve_cloud_bearer_token(&client, &gcp_auto_cfg, None, Some(&gcp_base), None).await;
+        assert_eq!(gcp_tok.as_deref(), Some("gcp-imds-tok"));
+        assert!(matches!(
+            send_http_destination_batch_with_auth(
+                &client,
+                &gcp_auto_cfg,
+                &gcp_batch,
+                &AwsEnvCreds::default(),
+                gcp_tok.as_deref(),
+            )
+            .await,
+            HttpDeliverOutcome::Delivered { events: 3, .. }
+        ));
+
+        // 3. Azure Monitor Logs Ingestion: rich JSON array + TraceId + gzip + explicit & IMDS Bearer auth
+        let rich_wire = build_rich_otlp_log_wire();
+        let az_cfg = DestinationConfig {
+            name: "az_sink".to_owned(),
+            kind: DestinationKind::AzureMonitor,
+            endpoint: format!(
+                "http://{addr}/dataCollectionRules/dcr-1/streams/Custom-Hallow?api-version=2023-01-01"
+            ),
+            token: "explicit-az-bearer".to_owned(),
+            compression: "gzip".to_owned(),
+            ..Default::default()
+        };
+        let az_batch =
+            encode_http_destination_batch(&az_cfg, DestSignal::Logs, &rich_wire).unwrap();
+        assert_eq!(az_batch.content_type, "application/json");
+        assert_eq!(az_batch.content_encoding, Some("gzip"));
+        assert_eq!(az_batch.event_count, 2);
+        assert!(matches!(
+            send_http_destination_batch(&client, &az_cfg, &az_batch).await,
+            HttpDeliverOutcome::Delivered { events: 2, .. }
+        ));
+
+        // Azure IMDS auto-fetch Bearer token
+        let az_auto_cfg = DestinationConfig {
+            name: "az_auto".to_owned(),
+            kind: DestinationKind::AzureMonitor,
+            endpoint: format!(
+                "http://{addr}/dataCollectionRules/dcr-1/streams/Custom-Hallow?api-version=2023-01-01"
+            ),
+            ..Default::default()
+        };
+        let az_tok =
+            resolve_cloud_bearer_token(&client, &az_auto_cfg, None, None, Some(&gcp_base)).await;
+        assert_eq!(az_tok.as_deref(), Some("az-imds-tok"));
+        let az_plain_batch =
+            encode_http_destination_batch(&az_auto_cfg, DestSignal::Logs, &rich_wire).unwrap();
+        assert!(matches!(
+            send_http_destination_batch_with_auth(
+                &client,
+                &az_auto_cfg,
+                &az_plain_batch,
+                &AwsEnvCreds::default(),
+                az_tok.as_deref(),
+            )
+            .await,
+            HttpDeliverOutcome::Delivered { events: 2, .. }
+        ));
+
+        // Verify all 5 captured requests on the loopback server
+        {
+            let reqs = seen.lock().unwrap();
+            assert_eq!(reqs.len(), 5);
+
+            // Request 0: CloudWatch PutLogEvents + ascending timestamps + SigV4 (logs + STS)
+            assert_eq!(
+                reqs[0].headers["x-amz-target"],
+                "Logs_20140328.PutLogEvents"
+            );
+            assert_eq!(
+                reqs[0].headers["content-type"],
+                "application/x-amz-json-1.1"
+            );
+            assert_eq!(reqs[0].headers["x-amz-security-token"], "STS-CW-SINK-TOK");
+            let amz_date = reqs[0].headers["x-amz-date"].as_str();
+            let expected_cw: BTreeMap<String, String> = sign_cloudwatch_put_headers_at(
+                &format!("http://{addr}/"),
+                "us-west-2",
+                &reqs[0].body,
+                "AKIACWSINK",
+                "SECRETCWSINK",
+                Some("STS-CW-SINK-TOK"),
+                amz_date,
+            )
+            .into_iter()
+            .collect();
+            assert_eq!(
+                reqs[0].headers["authorization"],
+                expected_cw["authorization"]
+            );
+            assert!(reqs[0].headers["authorization"].contains("/us-west-2/logs/aws4_request"));
+
+            let cw_body = String::from_utf8(reqs[0].body.to_vec()).unwrap();
+            assert!(cw_body.contains(r#""logGroupName":"/prod/payments""#));
+            assert!(cw_body.contains(r#""logStreamName":"svc-payments_v2""#));
+            let pos1 = cw_body.find("first-ts-warn").unwrap();
+            let pos2 = cw_body.find("second-ts-debug").unwrap();
+            let pos3 = cw_body.find("third-ts-fatal").unwrap();
+            assert!(
+                pos1 < pos2 && pos2 < pos3,
+                "CloudWatch logEvents must be strictly sorted ascending: {cw_body}"
+            );
+
+            // Request 1: GCP Cloud Logging explicit Bearer
+            assert_eq!(reqs[1].uri, "/v2/entries:write");
+            assert_eq!(
+                reqs[1].headers["authorization"],
+                "Bearer explicit-gcp-bearer"
+            );
+            let gcp_body = String::from_utf8(reqs[1].body.to_vec()).unwrap();
+            assert!(gcp_body.contains(r#""logName":"projects/my-gcp-project/logs/payments""#));
+            assert!(
+                gcp_body
+                    .contains(r#""resource":{"type":"global","labels":{"service":"payments/v2"}}"#)
+            );
+            assert!(gcp_body.contains(r#""severity":"CRITICAL""#));
+            assert!(gcp_body.contains(r#""severity":"WARNING""#));
+            assert!(gcp_body.contains(r#""severity":"DEBUG""#));
+            assert!(gcp_body.contains(r#""textPayload":"first-ts-warn""#));
+            assert!(gcp_body.contains(r#""timestamp":"2023-11-14T22:13:21.000Z""#));
+
+            // Request 2: GCP Cloud Logging auto-fetched IMDS Bearer
+            assert_eq!(reqs[2].headers["authorization"], "Bearer gcp-imds-tok");
+
+            // Request 3: Azure Monitor gzip + explicit Bearer + JSON array schema + TraceId
+            assert_eq!(
+                reqs[3].headers["authorization"],
+                "Bearer explicit-az-bearer"
+            );
+            assert_eq!(reqs[3].headers["content-encoding"], "gzip");
+            let mut dec = flate2::read::GzDecoder::new(reqs[3].body.as_ref());
+            let mut az_plain = String::new();
+            std::io::Read::read_to_string(&mut dec, &mut az_plain).unwrap();
+            assert!(az_plain.starts_with('[') && az_plain.ends_with(']'));
+            assert!(az_plain.contains(r#""TimeGenerated":"2023-11-14T22:13:20.123Z""#));
+            assert!(az_plain.contains(r#""Service":"checkout/api""#));
+            assert!(az_plain.contains(r#""Severity":"ERROR""#));
+            assert!(az_plain.contains(r#""SeverityNumber":17"#));
+            assert!(az_plain.contains(r#""Message":"payment failed""#));
+            assert!(az_plain.contains(r#""TraceId":"abababababababababababababababab""#));
+
+            // Request 4: Azure Monitor auto-fetched IMDS Bearer
+            assert_eq!(reqs[4].headers["authorization"], "Bearer az-imds-tok");
         }
 
         srv.abort();

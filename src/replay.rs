@@ -252,6 +252,9 @@ pub fn parse_destination_kind(raw: &str) -> Option<DestinationKind> {
         "google_secops" | "secops" => Some(DestinationKind::GoogleSecops),
         "slack" => Some(DestinationKind::Slack),
         "pagerduty" => Some(DestinationKind::Pagerduty),
+        "cloudwatch_logs" | "cloudwatch" => Some(DestinationKind::CloudwatchLogs),
+        "gcp_logging" | "cloud_logging" => Some(DestinationKind::GcpLogging),
+        "azure_monitor" => Some(DestinationKind::AzureMonitor),
         "webhook" => Some(DestinationKind::Webhook),
         _ => None,
     }
