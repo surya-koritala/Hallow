@@ -229,11 +229,13 @@ fn parse_target_json(raw: &[u8], target: &mut DestinationConfig) {
 pub fn parse_destination_kind(raw: &str) -> Option<DestinationKind> {
     match raw.trim().to_ascii_lowercase().as_str() {
         "otlp_http" | "otlp" => Some(DestinationKind::OtlpHttp),
+        "otlp_grpc" | "grpc" => Some(DestinationKind::OtlpGrpc),
         "splunk_hec" | "splunk" => Some(DestinationKind::SplunkHec),
         "splunk_s2s" => Some(DestinationKind::SplunkS2s),
         "datadog_logs" | "datadog" => Some(DestinationKind::DatadogLogs),
         "datadog_series" => Some(DestinationKind::DatadogSeries),
         "elastic_bulk" | "elastic" | "elasticsearch" => Some(DestinationKind::ElasticBulk),
+        "opensearch" => Some(DestinationKind::Opensearch),
         "loki" => Some(DestinationKind::Loki),
         "clickhouse" => Some(DestinationKind::Clickhouse),
         "prom_remote_write" | "promrw" => Some(DestinationKind::PromRemoteWrite),
@@ -376,8 +378,11 @@ pub async fn execute_replay(req: &ReplayRequest) -> Result<ReplayReport, String>
     };
     let (store, prefix) =
         build_object_store(&store_cfg).map_err(|e| format!("replay source store error: {e}"))?;
-    let client = build_http_client(&req.target.tls, false)
-        .map_err(|e| format!("replay target TLS error: {e}"))?;
+    let client = build_http_client(
+        &req.target.tls,
+        req.target.kind == DestinationKind::OtlpGrpc,
+    )
+    .map_err(|e| format!("replay target TLS error: {e}"))?;
 
     let started = Instant::now();
     let batch_size = req.batch_size.clamp(1, 8_192);

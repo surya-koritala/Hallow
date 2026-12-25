@@ -1,11 +1,12 @@
 //! Pure-Rust Cold Lake Search-in-Place Engine (`hallow search` & `POST /api/v1/search`).
 //!
-//! Queries archived Zstd/uncompressed Parquet (`logs/` and `traces/` written by [`crate::cold`])
-//! and raw/Gzip/Zstd NDJSON objects directly in local storage (`file://`), AWS S3 / `MinIO` / R2
-//! (`s3://`), Google Cloud Storage (`gs://`), or Azure Blob Storage (`az://`) with zero external
-//! query engine, Hive UTC partition pruning (`year=YYYY/month=MM/day=DD/hour=HH`), pushdown
-//! predicates (`service`, `trace_id_hex`, `min_severity`, linear-time `body_regex`), deterministic
-//! pagination (`offset`/`limit`), and bounded-memory top-K aggregations (`group_by`).
+//! Queries archived Zstd/uncompressed Parquet (`logs/`, `traces/`, and `metrics/` written by
+//! [`crate::cold`]) and raw/Gzip/Zstd NDJSON objects directly in local storage (`file://`),
+//! AWS S3 / `MinIO` / R2 (`s3://`), Google Cloud Storage (`gs://`), or Azure Blob Storage
+//! (`az://`) with zero external query engine, Hive UTC partition pruning
+//! (`year=YYYY/month=MM/day=DD/hour=HH`), pushdown predicates (`service`, `trace_id_hex`,
+//! `min_severity`, linear-time `body_regex`), deterministic pagination (`offset`/`limit`), and
+//! bounded-memory top-K aggregations (`group_by`).
 
 use crate::cold::build_object_store;
 use crate::config::ColdTapConfig;
@@ -16,8 +17,8 @@ use crate::wire::{read_fixed64, read_len_delimited, read_tag, read_varint, skip_
 use arrow_array::cast::AsArray;
 use arrow_array::types::{Int32Type, TimestampNanosecondType};
 use arrow_array::{
-    Array, BinaryArray, FixedSizeBinaryArray, Int8Array, Int64Array, RecordBatch, StringArray,
-    UInt8Array, UInt64Array,
+    Array, BinaryArray, FixedSizeBinaryArray, Float64Array, Int8Array, Int64Array, RecordBatch,
+    StringArray, UInt8Array, UInt64Array,
 };
 use arrow_schema::Schema;
 use bytes::Bytes;
@@ -62,7 +63,7 @@ pub struct SearchRequest {
     pub endpoint: String,
     /// Allow plaintext HTTP for custom endpoints (`MinIO`/local emulators).
     pub allow_http: bool,
-    /// Signal to search: `"logs"` (default), `"traces"`, or `"all"`.
+    /// Signal to search: `"logs"` (default), `"traces"`, `"metrics"`, or `"all"`.
     pub signal: String,
     /// Inclusive UTC start timestamp filter in nanoseconds since Unix epoch.
     pub from_ns: Option<u64>,
@@ -74,14 +75,14 @@ pub struct SearchRequest {
     pub trace_id_hex: String,
     /// Optional minimum OTLP log severity number (`0` = all; `17` = ERROR+); applies to logs.
     pub min_severity: u8,
-    /// Optional linear-time regex matched against log `body` or trace `span_name`.
+    /// Optional linear-time regex matched against log `body`, trace `span_name`, or metric text.
     /// Leading and trailing whitespace is preserved verbatim.
     pub body_regex: String,
     /// Maximum hits returned per page (default `100`, clamped to `1..=10_000`).
     pub limit: usize,
     /// Deterministic pagination offset across matching hits (default `0`).
     pub offset: usize,
-    /// Optional aggregation dimension: `""` (none), `"service"`, `"severity"`, `"hour"`, `"span_name"`, or `"status"`.
+    /// Optional aggregation dimension: `""` (none), `"service"`, `"severity"`, `"hour"`, `"span_name"`, `"status"`, or `"metric"`.
     pub group_by: String,
     /// Maximum aggregation buckets returned when `group_by` is set (default `20`, clamped to `1..=1_000`).
     pub top_k: usize,
@@ -146,8 +147,8 @@ impl SearchRequest {
     }
 }
 
-/// Single matched log record or trace span returned by a Cold Lake search.
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
+/// Single matched log record, trace span, or metric datapoint returned by a Cold Lake search.
+#[derive(Debug, Clone, Default, PartialEq)]
 pub struct SearchHit {
     pub signal: String,
     pub timestamp_ns: u64,
@@ -160,6 +161,8 @@ pub struct SearchHit {
     pub duration_ns: u64,
     pub status_code: u8,
     pub body: String,
+    pub metric_name: String,
+    pub metric_value: Option<f64>,
     pub attributes_json: String,
     pub source_file: String,
 }
@@ -174,7 +177,7 @@ pub struct SearchBucket {
 }
 
 /// Deterministic summary, paginated hits, and top-K aggregations returned by [`execute_search`].
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
+#[derive(Debug, Clone, Default, PartialEq)]
 pub struct SearchReport {
     pub files_scanned: u64,
     pub files_pruned: u64,
@@ -233,6 +236,15 @@ impl SearchReport {
                 hit.duration_ns, hit.status_code
             );
             push_json_str(&mut out, &hit.body);
+            out.push_str(",\"metric_name\":");
+            push_json_str(&mut out, &hit.metric_name);
+            out.push_str(",\"metric_value\":");
+            match hit.metric_value {
+                Some(v) if v.is_finite() => {
+                    let _ = write!(out, "{v}");
+                }
+                _ => out.push_str("null"),
+            }
             out.push_str(",\"attributes_json\":");
             push_json_str(&mut out, &hit.attributes_json);
             out.push_str(",\"source_file\":");
@@ -297,10 +309,10 @@ impl SearchReport {
         let _ = writeln!(out, "\nHits ({} shown):", self.hits.len());
         let _ = writeln!(
             out,
-            "{:<6}  {:<20}  {:<16}  {:<14}  {:<16}  DETAIL",
+            "{:<7}  {:<20}  {:<16}  {:<14}  {:<16}  DETAIL",
             "SIGNAL", "TIMESTAMP_UTC", "SERVICE", "SEV/STATUS", "TRACE_ID"
         );
-        let _ = writeln!(out, "{}", "-".repeat(96));
+        let _ = writeln!(out, "{}", "-".repeat(97));
         for hit in &self.hits {
             let ts = format_utc_timestamp(hit.timestamp_ns);
             let svc = sanitize_table_cell(
@@ -311,41 +323,64 @@ impl SearchReport {
                 },
                 16,
             );
-            let level_col = if hit.signal == "traces" {
-                let st = status_code_label(hit.status_code);
-                let dur = format_duration_human(hit.duration_ns);
-                sanitize_table_cell(&format!("{st} {dur}"), 14)
-            } else {
-                let sev = if hit.severity_text.is_empty() {
-                    if hit.severity_number > 0 {
-                        severity_num_to_text(hit.severity_number)
-                    } else {
-                        "UNSET"
-                    }
-                } else {
-                    &hit.severity_text
-                };
-                sanitize_table_cell(sev, 14)
-            };
             let tid = if hit.trace_id.is_empty() {
                 "-".to_owned()
             } else {
                 sanitize_table_cell(&hit.trace_id, 16)
             };
-            let detail_raw = if hit.signal == "traces" {
-                &hit.span_name
-            } else {
-                &hit.body
-            };
-            let detail = sanitize_table_cell(detail_raw, 120);
+            let (level_col, detail) = format_hit_level_and_detail(hit);
             let _ = writeln!(
                 out,
-                "{:<6}  {ts:<20}  {svc:<16}  {level_col:<14}  {tid:<16}  {detail}",
+                "{:<7}  {ts:<20}  {svc:<16}  {level_col:<14}  {tid:<16}  {detail}",
                 hit.signal
             );
         }
         out
     }
+}
+
+fn format_hit_level_and_detail(hit: &SearchHit) -> (String, String) {
+    let level_col = if hit.signal == "traces" {
+        let st = status_code_label(hit.status_code);
+        let dur = format_duration_human(hit.duration_ns);
+        sanitize_table_cell(&format!("{st} {dur}"), 14)
+    } else if hit.signal == "metrics" {
+        let kind = if hit.severity_text.is_empty() {
+            "METRIC"
+        } else {
+            &hit.severity_text
+        };
+        sanitize_table_cell(kind, 14)
+    } else {
+        let sev = if hit.severity_text.is_empty() {
+            if hit.severity_number > 0 {
+                severity_num_to_text(hit.severity_number)
+            } else {
+                "UNSET"
+            }
+        } else {
+            &hit.severity_text
+        };
+        sanitize_table_cell(sev, 14)
+    };
+    let detail_raw: Cow<'_, str> = if hit.signal == "traces" {
+        Cow::Borrowed(&hit.span_name)
+    } else if hit.signal == "metrics" {
+        if !hit.body.is_empty() {
+            Cow::Borrowed(&hit.body)
+        } else if let Some(val) = hit.metric_value {
+            if hit.attributes_json.is_empty() || hit.attributes_json == "{}" {
+                Cow::Owned(format!("{}={val}", hit.metric_name))
+            } else {
+                Cow::Owned(format!("{}={val} {}", hit.metric_name, hit.attributes_json))
+            }
+        } else {
+            Cow::Borrowed(&hit.metric_name)
+        }
+    } else {
+        Cow::Borrowed(&hit.body)
+    };
+    (level_col, sanitize_table_cell(detail_raw.as_ref(), 120))
 }
 
 /// Lock-free Prometheus telemetry counters for Cold Lake search execution.
@@ -559,6 +594,7 @@ pub async fn execute_search_with_metrics(
 enum SearchSignal {
     Logs,
     Traces,
+    Metrics,
     All,
 }
 
@@ -567,9 +603,10 @@ impl SearchSignal {
         match raw.trim().to_ascii_lowercase().as_str() {
             "" | "logs" => Ok(Self::Logs),
             "traces" => Ok(Self::Traces),
+            "metrics" => Ok(Self::Metrics),
             "all" => Ok(Self::All),
             other => Err(format!(
-                "unsupported search signal '{other}' (expected 'logs', 'traces', or 'all')"
+                "unsupported search signal '{other}' (expected 'logs', 'traces', 'metrics', or 'all')"
             )),
         }
     }
@@ -581,6 +618,10 @@ impl SearchSignal {
     const fn matches_traces(self) -> bool {
         matches!(self, Self::Traces | Self::All)
     }
+
+    const fn matches_metrics(self) -> bool {
+        matches!(self, Self::Metrics | Self::All)
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -591,6 +632,7 @@ enum GroupBy {
     Hour,
     SpanName,
     Status,
+    Metric,
 }
 
 impl GroupBy {
@@ -602,8 +644,9 @@ impl GroupBy {
             "hour" => Ok(Self::Hour),
             "span_name" => Ok(Self::SpanName),
             "status" => Ok(Self::Status),
+            "metric" => Ok(Self::Metric),
             other => Err(format!(
-                "unsupported search group_by '{other}' (expected '', 'service', 'severity', 'hour', 'span_name', or 'status')"
+                "unsupported search group_by '{other}' (expected '', 'service', 'severity', 'hour', 'span_name', 'status', or 'metric')"
             )),
         }
     }
@@ -618,7 +661,7 @@ impl GroupBy {
             }),
             Self::Severity => Some(severity_bucket_key(sev_num, sev_text)),
             Self::Hour => Some(format_utc_hour(ts_ns)),
-            Self::SpanName => Some("(none)".to_owned()),
+            Self::SpanName | Self::Metric => Some("(none)".to_owned()),
             Self::Status => Some(status_code_label(0).to_owned()),
         }
     }
@@ -645,6 +688,27 @@ impl GroupBy {
                 span_name.to_owned()
             }),
             Self::Status => Some(status_code_label(status_code).to_owned()),
+            Self::Metric => Some("(none)".to_owned()),
+        }
+    }
+
+    fn key_for_metric(self, ts_ns: u64, service: &str, metric_name: &str) -> Option<String> {
+        match self {
+            Self::None => None,
+            Self::Service => Some(if service.is_empty() {
+                "unknown".to_owned()
+            } else {
+                service.to_owned()
+            }),
+            Self::Severity => Some("UNSET".to_owned()),
+            Self::Hour => Some(format_utc_hour(ts_ns)),
+            Self::SpanName => Some("(none)".to_owned()),
+            Self::Status => Some(status_code_label(0).to_owned()),
+            Self::Metric => Some(if metric_name.is_empty() {
+                "(none)".to_owned()
+            } else {
+                metric_name.to_owned()
+            }),
         }
     }
 }
@@ -916,11 +980,6 @@ async fn list_candidate_objects(
         Some(ObjPath::from(prefix))
     }];
     let mut out = Vec::new();
-    let other_signal_dir = match filter.signal {
-        SearchSignal::Logs => "traces",
-        SearchSignal::Traces => "logs",
-        SearchSignal::All => "",
-    };
 
     while let Some(dir) = stack.pop() {
         let Ok(listed) = store.list_with_delimiter(dir.as_ref()).await else {
@@ -928,7 +987,7 @@ async fn list_candidate_objects(
         };
         for sub in listed.common_prefixes {
             let sub_str = sub.as_ref();
-            if !other_signal_dir.is_empty() && path_has_segment(sub_str, other_signal_dir) {
+            if signal_dir_pruned(filter.signal, sub_str) {
                 *files_pruned += 1;
                 continue;
             }
@@ -943,7 +1002,7 @@ async fn list_candidate_objects(
             if !is_searchable_extension(p) {
                 continue;
             }
-            if !other_signal_dir.is_empty() && path_has_segment(p, other_signal_dir) {
+            if signal_dir_pruned(filter.signal, p) {
                 *files_pruned += 1;
                 continue;
             }
@@ -956,6 +1015,15 @@ async fn list_candidate_objects(
     }
     out.sort();
     out
+}
+
+fn signal_dir_pruned(signal: SearchSignal, path: &str) -> bool {
+    match signal {
+        SearchSignal::Logs => path_has_segment(path, "traces") || path_has_segment(path, "metrics"),
+        SearchSignal::Traces => path_has_segment(path, "logs") || path_has_segment(path, "metrics"),
+        SearchSignal::Metrics => path_has_segment(path, "logs") || path_has_segment(path, "traces"),
+        SearchSignal::All => false,
+    }
 }
 
 fn path_has_segment(path: &str, segment: &str) -> bool {
@@ -975,10 +1043,24 @@ fn is_searchable_extension(path: &str) -> bool {
         || low.ends_with(".jsonl.zst")
 }
 
-fn is_trace_parquet_schema(schema: &Schema) -> bool {
-    schema.index_of("raw_otlp_span").is_ok()
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ParquetSchemaKind {
+    Logs,
+    Traces,
+    Metrics,
+}
+
+fn detect_parquet_schema_kind(schema: &Schema) -> ParquetSchemaKind {
+    if schema.index_of("raw_otlp_metric").is_ok() || schema.index_of("metric_name").is_ok() {
+        ParquetSchemaKind::Metrics
+    } else if schema.index_of("raw_otlp_span").is_ok()
         || schema.index_of("start_time_unix_nano").is_ok()
         || schema.index_of("span_name").is_ok()
+    {
+        ParquetSchemaKind::Traces
+    } else {
+        ParquetSchemaKind::Logs
+    }
 }
 
 fn scan_parquet_file(
@@ -990,11 +1072,13 @@ fn scan_parquet_file(
     let Ok(builder) = ParquetRecordBatchReaderBuilder::try_new(raw) else {
         return;
     };
-    let is_traces = is_trace_parquet_schema(builder.schema());
-    if is_traces && !filter.signal.matches_traces() {
-        return;
-    }
-    if !is_traces && !filter.signal.matches_logs() {
+    let schema_kind = detect_parquet_schema_kind(builder.schema());
+    let matches_signal = match schema_kind {
+        ParquetSchemaKind::Logs => filter.signal.matches_logs(),
+        ParquetSchemaKind::Traces => filter.signal.matches_traces(),
+        ParquetSchemaKind::Metrics => filter.signal.matches_metrics(),
+    };
+    if !matches_signal {
         return;
     }
     let Ok(reader) = builder.with_batch_size(4096).build() else {
@@ -1005,10 +1089,12 @@ fn scan_parquet_file(
         let Ok(batch) = batch_res else {
             continue;
         };
-        if is_traces {
-            scan_parquet_trace_batch(&batch, source_file, filter, acc);
-        } else {
-            scan_parquet_log_batch(&batch, source_file, filter, acc);
+        match schema_kind {
+            ParquetSchemaKind::Logs => scan_parquet_log_batch(&batch, source_file, filter, acc),
+            ParquetSchemaKind::Traces => scan_parquet_trace_batch(&batch, source_file, filter, acc),
+            ParquetSchemaKind::Metrics => {
+                scan_parquet_metric_batch(&batch, source_file, filter, acc);
+            }
         }
     }
 }
@@ -1094,6 +1180,8 @@ fn scan_parquet_log_batch(
                 duration_ns: 0,
                 status_code: 0,
                 body,
+                metric_name: String::new(),
+                metric_value: None,
                 attributes_json: attrs,
                 source_file: source_file.to_owned(),
             }
@@ -1160,7 +1248,76 @@ fn scan_parquet_trace_batch(
                 duration_ns,
                 status_code,
                 body: String::new(),
+                metric_name: String::new(),
+                metric_value: None,
                 attributes_json: attrs,
+                source_file: source_file.to_owned(),
+            }
+        });
+    }
+}
+
+#[allow(clippy::cast_sign_loss)]
+fn scan_parquet_metric_batch(
+    batch: &RecordBatch,
+    source_file: &str,
+    filter: &CompiledSearchFilter,
+    acc: &mut SearchAccumulator,
+) {
+    let rows = batch.num_rows();
+    let ts_col = batch
+        .column_by_name("time_unix_nano")
+        .and_then(|c| c.as_primitive_opt::<TimestampNanosecondType>());
+    let val_col = batch
+        .column_by_name("value")
+        .and_then(|c| c.as_any().downcast_ref::<Float64Array>());
+
+    for row in 0..rows {
+        acc.report.rows_scanned += 1;
+        let ts_ns = ts_col
+            .filter(|c| !c.is_null(row))
+            .map_or(0, |c| c.value(row).max(0) as u64);
+        if !filter.matches_time(ts_ns) {
+            continue;
+        }
+        if !filter.matches_trace_id_hex("") {
+            continue;
+        }
+        let svc = str_col_at(batch, "service_name", row).unwrap_or_default();
+        if !filter.matches_service(&svc) {
+            continue;
+        }
+        let metric_name = str_col_at(batch, "metric_name", row).unwrap_or_default();
+        let value = val_col.filter(|c| !c.is_null(row)).map(|c| c.value(row));
+        let labels_json = str_col_at(batch, "labels_json", row)
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| "{}".to_owned());
+        let formatted = match value {
+            Some(v) => format!("{metric_name}={v} {labels_json}"),
+            None => format!("{metric_name} {labels_json}"),
+        };
+        if !filter.matches_text(&metric_name) && !filter.matches_text(&formatted) {
+            continue;
+        }
+        let group_key = filter.group_by.key_for_metric(ts_ns, &svc, &metric_name);
+
+        acc.on_match(group_key, ts_ns, || {
+            let metric_type = str_col_at(batch, "metric_type", row).unwrap_or_default();
+            SearchHit {
+                signal: "metrics".to_owned(),
+                timestamp_ns: ts_ns,
+                service_name: svc,
+                severity_number: 0,
+                severity_text: metric_type,
+                trace_id: String::new(),
+                span_id: String::new(),
+                span_name: String::new(),
+                duration_ns: 0,
+                status_code: 0,
+                body: formatted,
+                metric_name,
+                metric_value: value,
+                attributes_json: labels_json,
                 source_file: source_file.to_owned(),
             }
         });
@@ -1423,6 +1580,8 @@ fn scan_ndjson_row(
             duration_ns: row.duration_ns,
             status_code: row.status_code,
             body: String::new(),
+            metric_name: String::new(),
+            metric_value: None,
             attributes_json: if row.attrs_json.is_empty() {
                 "{}".to_owned()
             } else {
@@ -1468,6 +1627,8 @@ fn scan_ndjson_row(
         duration_ns: 0,
         status_code: 0,
         body: row.body,
+        metric_name: String::new(),
+        metric_value: None,
         attributes_json: if row.attrs_json.is_empty() {
             "{}".to_owned()
         } else {
@@ -2367,7 +2528,7 @@ mod tests {
             },
             SearchRequest {
                 source: "file:///tmp".to_owned(),
-                signal: "metrics".to_owned(),
+                signal: "profiles".to_owned(),
                 ..Default::default()
             },
             SearchRequest {
@@ -2702,6 +2863,481 @@ mod tests {
         assert!(parse_search_request(r#"{"offset": "bad"}"#).is_err());
         assert!(parse_search_request(r#"{"top_k": "bad"}"#).is_err());
         assert!(parse_search_request(r#"{"max_files": "bad"}"#).is_err());
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    #[allow(clippy::too_many_lines)]
+    async fn cold_tap_metrics_parquet_search_pruning_filters_group_by_json_and_table() {
+        use crate::cold::MetricArrowBatcher;
+        use opentelemetry_proto::tonic::collector::metrics::v1::ExportMetricsServiceRequest;
+        use opentelemetry_proto::tonic::common::v1::{AnyValue, KeyValue, any_value};
+        use opentelemetry_proto::tonic::metrics::v1::{
+            ExponentialHistogram, ExponentialHistogramDataPoint, Gauge, Histogram,
+            HistogramDataPoint, Metric, NumberDataPoint, ResourceMetrics, ScopeMetrics, Sum,
+            Summary, SummaryDataPoint, metric, number_data_point,
+        };
+        use opentelemetry_proto::tonic::resource::v1::Resource;
+        use prost::Message as _;
+
+        let kv = |k: &str, v: &str| KeyValue {
+            key: k.to_owned(),
+            value: Some(AnyValue {
+                value: Some(any_value::Value::StringValue(v.to_owned())),
+            }),
+            ..Default::default()
+        };
+
+        let make_metrics = |svc: &str, metrics: Vec<Metric>| -> Bytes {
+            let req = ExportMetricsServiceRequest {
+                resource_metrics: vec![ResourceMetrics {
+                    resource: Some(Resource {
+                        attributes: vec![kv("service.name", svc)],
+                        dropped_attributes_count: 0,
+                        entity_refs: vec![],
+                    }),
+                    scope_metrics: vec![ScopeMetrics {
+                        scope: None,
+                        metrics,
+                        schema_url: String::new(),
+                    }],
+                    schema_url: String::new(),
+                }],
+            };
+            Bytes::from(req.encode_to_vec())
+        };
+
+        let dir = fresh_temp_dir("cold-metrics-search");
+        // 2025-01-15T10:00:00Z and 2025-01-16T14:00:00Z
+        let ts_day1: u64 = 1_736_935_200_000_000_000;
+        let ts_day2: u64 = 1_737_036_000_000_000_000;
+
+        let tap_cfg = ColdTapConfig {
+            enabled: true,
+            destination: format!("file://{}", dir.display()),
+            max_rows: 1,
+            node_id: "msearch".to_owned(),
+            ..Default::default()
+        };
+        let (handle, worker) = spawn_cold_tap(tap_cfg).unwrap();
+
+        // Day 1 metrics across services & all 5 OTLP metric types
+        assert!(handle.try_enqueue_metrics(make_metrics(
+            "payments-api",
+            vec![
+                Metric {
+                    name: "http_requests_total".to_owned(),
+                    description: String::new(),
+                    unit: "1".to_owned(),
+                    metadata: vec![],
+                    data: Some(metric::Data::Sum(Sum {
+                        data_points: vec![NumberDataPoint {
+                            attributes: vec![kv("env", "prod"), kv("method", "POST")],
+                            start_time_unix_nano: ts_day1,
+                            time_unix_nano: ts_day1 + 100,
+                            exemplars: vec![],
+                            flags: 0,
+                            value: Some(number_data_point::Value::AsInt(42)),
+                        }],
+                        aggregation_temporality: 2,
+                        is_monotonic: true,
+                    })),
+                },
+                Metric {
+                    name: "cpu_utilization".to_owned(),
+                    description: String::new(),
+                    unit: "%".to_owned(),
+                    metadata: vec![],
+                    data: Some(metric::Data::Gauge(Gauge {
+                        data_points: vec![NumberDataPoint {
+                            attributes: vec![kv("env", "prod")],
+                            start_time_unix_nano: ts_day1,
+                            time_unix_nano: ts_day1 + 200,
+                            exemplars: vec![],
+                            flags: 0,
+                            value: Some(number_data_point::Value::AsDouble(78.5)),
+                        }],
+                    })),
+                },
+            ],
+        )));
+        assert!(handle.try_enqueue_metrics(make_metrics(
+            "payments-worker",
+            vec![
+                Metric {
+                    name: "http_requests_total".to_owned(),
+                    description: String::new(),
+                    unit: "1".to_owned(),
+                    metadata: vec![],
+                    data: Some(metric::Data::Histogram(Histogram {
+                        data_points: vec![HistogramDataPoint {
+                            attributes: vec![kv("env", "staging")],
+                            start_time_unix_nano: ts_day1,
+                            time_unix_nano: ts_day1 + 300,
+                            count: 4,
+                            sum: Some(12.5),
+                            bucket_counts: vec![],
+                            explicit_bounds: vec![],
+                            exemplars: vec![],
+                            flags: 0,
+                            min: None,
+                            max: None,
+                        }],
+                        aggregation_temporality: 2,
+                    })),
+                },
+                Metric {
+                    name: "db_latency_exp".to_owned(),
+                    description: String::new(),
+                    unit: "ms".to_owned(),
+                    metadata: vec![],
+                    data: Some(metric::Data::ExponentialHistogram(ExponentialHistogram {
+                        data_points: vec![ExponentialHistogramDataPoint {
+                            attributes: vec![kv("db", "pg")],
+                            start_time_unix_nano: ts_day1,
+                            time_unix_nano: ts_day1 + 400,
+                            count: 8,
+                            sum: None,
+                            scale: 1,
+                            zero_count: 0,
+                            positive: None,
+                            negative: None,
+                            flags: 0,
+                            exemplars: vec![],
+                            min: None,
+                            max: None,
+                            zero_threshold: 0.0,
+                        }],
+                        aggregation_temporality: 2,
+                    })),
+                },
+            ],
+        )));
+        // Day 2 metric (separate Hive partition)
+        assert!(handle.try_enqueue_metrics(make_metrics(
+            "auth-svc",
+            vec![Metric {
+                name: "token_latency".to_owned(),
+                description: String::new(),
+                unit: "s".to_owned(),
+                metadata: vec![],
+                data: Some(metric::Data::Summary(Summary {
+                    data_points: vec![SummaryDataPoint {
+                        attributes: vec![kv("region", "eu-west-1")],
+                        start_time_unix_nano: ts_day2,
+                        time_unix_nano: ts_day2 + 50,
+                        count: 3,
+                        sum: 9.25,
+                        quantile_values: vec![],
+                        flags: 0,
+                    }],
+                })),
+            }],
+        )));
+
+        // Also write 1 log and 1 trace to verify `signal = "all"` and cross-signal pruning!
+        let tid = [0xAAu8; 16];
+        let sid = [0xBBu8; 8];
+        assert!(handle.try_enqueue_logs(build_otlp_log_wire_with_trace(
+            b"payments-api",
+            ts_day1 + 150,
+            17,
+            b"ERROR",
+            b"log line",
+            &tid,
+            &sid,
+            &[],
+        )));
+        assert!(handle.try_enqueue(build_otlp_span_wire(
+            b"payments-api",
+            tid,
+            sid,
+            b"POST /charge",
+            ts_day1 + 180,
+            ts_day1 + 2_180,
+            1,
+            &[],
+        )));
+
+        drop(handle);
+        worker.await.unwrap();
+
+        // 1. signal = "metrics" with group_by = "metric"
+        let rep_m = execute_search(&SearchRequest {
+            source: format!("file://{}", dir.display()),
+            signal: "metrics".to_owned(),
+            group_by: "metric".to_owned(),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+        assert_eq!(rep_m.rows_matched, 5);
+        assert!(rep_m.files_pruned >= 2); // logs/ and traces/ pruned
+        assert_eq!(rep_m.buckets[0].key, "http_requests_total");
+        assert_eq!(rep_m.buckets[0].count, 2);
+        assert_eq!(rep_m.buckets[0].min_ts_ns, ts_day1 + 100);
+        assert_eq!(rep_m.buckets[0].max_ts_ns, ts_day1 + 300);
+        assert!(rep_m.hits.iter().any(|h| {
+            h.signal == "metrics"
+                && h.metric_name == "http_requests_total"
+                && h.metric_value == Some(42.0)
+                && h.service_name == "payments-api"
+                && h.severity_text == "sum"
+                && h.attributes_json == r#"{"env":"prod","method":"POST"}"#
+        }));
+        assert!(rep_m.hits.iter().any(|h| {
+            h.metric_name == "db_latency_exp"
+                && h.metric_value == Some(8.0)
+                && h.severity_text == "exp_histogram"
+        }));
+        assert!(rep_m.hits.iter().any(|h| {
+            h.metric_name == "token_latency"
+                && h.metric_value == Some(9.25)
+                && h.severity_text == "summary"
+        }));
+
+        // 2. signal = "all" searches logs + traces + metrics together!
+        let rep_all = execute_search(&SearchRequest {
+            source: format!("file://{}", dir.display()),
+            signal: "all".to_owned(),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+        assert_eq!(rep_all.rows_matched, 7); // 5 metrics + 1 log + 1 trace
+        assert!(rep_all.hits.iter().any(|h| h.signal == "logs"));
+        assert!(rep_all.hits.iter().any(|h| h.signal == "traces"));
+        assert!(rep_all.hits.iter().any(|h| h.signal == "metrics"));
+
+        // 3. service glob `pay*` + [from_ns, to_ns] Hive partition & row pruning
+        let rep_pruned = execute_search(&SearchRequest {
+            source: format!("file://{}", dir.display()),
+            signal: "metrics".to_owned(),
+            service: "pay*".to_owned(),
+            from_ns: Some(ts_day1 + 150),
+            to_ns: Some(ts_day1 + 350),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+        assert_eq!(rep_pruned.rows_matched, 2); // cpu_utilization (+200) and histogram (+300)
+        assert!(rep_pruned.files_pruned >= 3); // logs/, traces/, and day=16 pruned
+
+        // 4. body_regex matched against exact anchored metric_name AND formatted "<name>=<val> <labels>"
+        let rep_name_re = execute_search(&SearchRequest {
+            source: format!("file://{}", dir.display()),
+            signal: "metrics".to_owned(),
+            body_regex: "^cpu_utilization$".to_owned(),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+        assert_eq!(rep_name_re.rows_matched, 1);
+        assert_eq!(rep_name_re.hits[0].metric_value, Some(78.5));
+
+        let rep_fmt_re = execute_search(&SearchRequest {
+            source: format!("file://{}", dir.display()),
+            signal: "metrics".to_owned(),
+            body_regex: r#"http_requests_total=42 .*"method":"POST""#.to_owned(),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+        assert_eq!(rep_fmt_re.rows_matched, 1);
+        assert_eq!(rep_fmt_re.hits[0].service_name, "payments-api");
+
+        // 5. trace_id_hex filter excludes metrics (metrics have no trace_id)
+        let rep_tid = execute_search(&SearchRequest {
+            source: format!("file://{}", dir.display()),
+            signal: "metrics".to_owned(),
+            trace_id_hex: "aaaa".to_owned(),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+        assert_eq!(rep_tid.rows_matched, 0);
+
+        // 6. signal = "logs" and "traces" prune metrics/ directory cleanly
+        let rep_logs_only = execute_search(&SearchRequest {
+            source: format!("file://{}", dir.display()),
+            signal: "logs".to_owned(),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+        assert_eq!(rep_logs_only.rows_matched, 1);
+        assert!(rep_logs_only.files_pruned >= 2); // traces/ and metrics/
+
+        let rep_traces_only = execute_search(&SearchRequest {
+            source: format!("file://{}", dir.display()),
+            signal: "traces".to_owned(),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+        assert_eq!(rep_traces_only.rows_matched, 1);
+        assert!(rep_traces_only.files_pruned >= 2); // logs/ and metrics/
+
+        // 7. Root-level metric parquet skipped cleanly when signal = "logs"
+        let mut mb = MetricArrowBatcher::new(8, 65_536, Duration::from_secs(10));
+        let _ = mb.push_otlp_metrics_wire(&make_metrics(
+            "root-svc",
+            vec![Metric {
+                name: "root_m".to_owned(),
+                description: String::new(),
+                unit: String::new(),
+                metadata: vec![],
+                data: Some(metric::Data::Gauge(Gauge {
+                    data_points: vec![NumberDataPoint {
+                        attributes: vec![],
+                        start_time_unix_nano: ts_day1,
+                        time_unix_nano: ts_day1 + 10,
+                        exemplars: vec![],
+                        flags: 0,
+                        value: Some(number_data_point::Value::AsDouble(1.0)),
+                    }],
+                })),
+            }],
+        ));
+        let (root_batch, _) = mb.finish().unwrap().unwrap();
+        let root_pq = crate::cold::encode_parquet_zstd(&root_batch, 1).unwrap();
+        let root_file = dir.join("root_metric.parquet");
+        std::fs::write(&root_file, &root_pq).unwrap();
+        let skipped = execute_search(&SearchRequest {
+            source: format!("file://{}", root_file.display()),
+            signal: "logs".to_owned(),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+        assert_eq!(skipped.rows_matched, 0);
+
+        // 8. to_json() and to_table() formatting for metrics (including finite, NaN, and manual hits)
+        let json_all = rep_all.to_json();
+        assert!(json_all.contains(r#""metric_name":"http_requests_total""#));
+        assert!(json_all.contains(r#""metric_value":42"#));
+        assert!(json_all.contains(r#""metric_name":"","metric_value":null"#));
+        assert!(mini_json::for_each_object_field(
+            json_all.as_bytes(),
+            |_, _| {}
+        ));
+
+        let table_m = rep_m.to_table();
+        assert!(table_m.contains("metrics"));
+        assert!(table_m.contains("http_requests_total=42"));
+        assert!(table_m.contains("sum"));
+        assert!(table_m.contains("Aggregations"));
+
+        let manual_rep = SearchReport {
+            rows_matched: 3,
+            total_hits_returned: 3,
+            hits: vec![
+                SearchHit {
+                    signal: "metrics".to_owned(),
+                    timestamp_ns: ts_day1,
+                    service_name: "svc".to_owned(),
+                    metric_name: "m_val_only".to_owned(),
+                    metric_value: Some(3.25),
+                    ..Default::default()
+                },
+                SearchHit {
+                    signal: "metrics".to_owned(),
+                    timestamp_ns: ts_day1,
+                    service_name: "svc".to_owned(),
+                    metric_name: "m_val_attrs".to_owned(),
+                    metric_value: Some(9.5),
+                    attributes_json: r#"{"k":"v"}"#.to_owned(),
+                    ..Default::default()
+                },
+                SearchHit {
+                    signal: "metrics".to_owned(),
+                    timestamp_ns: ts_day1,
+                    service_name: "svc".to_owned(),
+                    metric_name: "m_nan".to_owned(),
+                    metric_value: Some(f64::NAN),
+                    ..Default::default()
+                },
+                SearchHit {
+                    signal: "metrics".to_owned(),
+                    timestamp_ns: ts_day1,
+                    service_name: "svc".to_owned(),
+                    metric_name: "m_none".to_owned(),
+                    metric_value: None,
+                    ..Default::default()
+                },
+            ],
+            ..Default::default()
+        };
+        let manual_json = manual_rep.to_json();
+        assert!(manual_json.contains(r#""metric_name":"m_nan","metric_value":null"#));
+        assert!(manual_json.contains(r#""metric_name":"m_val_only","metric_value":3.25"#));
+        let manual_tbl = manual_rep.to_table();
+        assert!(manual_tbl.contains("METRIC"));
+        assert!(manual_tbl.contains("m_val_only=3.25"));
+        assert!(manual_tbl.contains(r#"m_val_attrs=9.5 {"k":"v"}"#));
+        assert!(manual_tbl.contains("m_none"));
+
+        // 9. GroupBy key_for_metric & GroupBy::Metric across all dimensions
+        assert_eq!(GroupBy::None.key_for_metric(ts_day1, "s", "m"), None);
+        assert_eq!(
+            GroupBy::Service
+                .key_for_metric(ts_day1, "svc", "m")
+                .as_deref(),
+            Some("svc")
+        );
+        assert_eq!(
+            GroupBy::Service.key_for_metric(ts_day1, "", "m").as_deref(),
+            Some("unknown")
+        );
+        assert_eq!(
+            GroupBy::Severity
+                .key_for_metric(ts_day1, "s", "m")
+                .as_deref(),
+            Some("UNSET")
+        );
+        assert_eq!(
+            GroupBy::Hour.key_for_metric(ts_day1, "s", "m").as_deref(),
+            Some("2025-01-15T10:00Z")
+        );
+        assert_eq!(
+            GroupBy::SpanName
+                .key_for_metric(ts_day1, "s", "m")
+                .as_deref(),
+            Some("(none)")
+        );
+        assert_eq!(
+            GroupBy::Status.key_for_metric(ts_day1, "s", "m").as_deref(),
+            Some("UNSET")
+        );
+        assert_eq!(
+            GroupBy::Metric.key_for_metric(ts_day1, "s", "").as_deref(),
+            Some("(none)")
+        );
+        assert_eq!(
+            GroupBy::Metric
+                .key_for_log(ts_day1, "s", 9, "INFO")
+                .as_deref(),
+            Some("(none)")
+        );
+        assert_eq!(
+            GroupBy::Metric
+                .key_for_trace(ts_day1, "s", "op", 1)
+                .as_deref(),
+            Some("(none)")
+        );
+
+        // 10. JSON & TOML request parsing with signal="metrics" and group_by="metric"
+        let parsed_j = parse_search_request(
+            r#"{"source":"file:///tmp/m","signal":"metrics","group_by":"metric"}"#,
+        )
+        .unwrap();
+        parsed_j.validate().unwrap();
+        let parsed_t = parse_search_request(
+            "source = \"file:///tmp/m\"\nsignal = \"metrics\"\ngroup_by = \"metric\"\n",
+        )
+        .unwrap();
+        parsed_t.validate().unwrap();
 
         let _ = std::fs::remove_dir_all(&dir);
     }

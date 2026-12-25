@@ -252,6 +252,24 @@ export function ProofPage() {
           </tbody>
         </DataTable>
 
+        <h3>v0.22 4-Agent Edge Shootout: Hallow vs Fluent Bit, Vector &amp; OTel Collector (<code>2× c7g.2xlarge</code>)</h3>
+        <p>
+          Head-to-head on identical AL2023 ARM64 hardware inside tight cgroups (<code>MemoryMax=512M</code> /{' '}
+          <code>256M</code>, <code>MemorySwapMax=0</code>): on a 250k-line Kubernetes CRI pod log storm (20% partial{' '}
+          <code>P</code>+<code>F</code> lines) with email + credit-card PII redaction (<code>0</code> leaks,{' '}
+          <code>0</code> OOMs), <strong>Hallow <code>v0.22.0</code></strong> (23.8 MiB) hit{' '}
+          <strong>540,735 ev/s</strong> in <strong>0.323 s CPU</strong> — <strong>9.12×</strong> faster and{' '}
+          <strong>11.58×</strong> less CPU than <strong>Fluent Bit <code>v3.2.10</code></strong> (59.3k ev/s, 37.1 MiB
+          RSS), <strong>8.67×</strong> faster and <strong>12.66×</strong> less CPU than{' '}
+          <strong>OTel Collector <code>v0.167.0</code></strong> (62.4k ev/s, 221.1 MiB RSS), and{' '}
+          <strong>6.14×</strong> faster with <strong>24.97×</strong> less CPU and <strong>2.08×</strong> less RAM than{' '}
+          <strong>Vector <code>v0.64.0</code></strong> (88.0k ev/s, 310.4 MiB RSS). On 2,000-series Prometheus pull +
+          Linux <code>/proc</code> host metrics (<code>MemoryMax=256M</code>), Hallow used <strong>0.045 s CPU</strong>{' '}
+          at <strong>76.4 MiB</strong> RSS (<strong>7.11×</strong> less CPU than Vector, <strong>6.81×</strong> less CPU
+          and <strong>2.78×</strong> less RAM than OTel Collector, while Fluent Bit <code>v3.2.10</code> crashed with{' '}
+          <code>SIGSEGV</code>).
+        </p>
+
         <h3>v0.20 Lock-Free Multi-Ring <code>io_uring</code> vs <code>tokio</code> Shootout (<code>2× c7g.2xlarge</code>)</h3>
         <p>
           On AL2023 kernel <code>6.18.65</code> with <code>LimitMEMLOCK=infinity</code>, <code>v0.20.0</code> upgrades{' '}

@@ -451,7 +451,7 @@ export default function App() {
               </svg>
               <span>Hallow</span>
             </div>
-            <span class="brand-ver">v{overview()?.version ?? '0.21.0'}</span>
+            <span class="brand-ver">v{overview()?.version ?? '0.22.0'}</span>
           </div>
 
           <nav class="rail-nav" aria-label="Primary">

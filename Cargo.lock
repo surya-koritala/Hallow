@@ -933,10 +933,11 @@ dependencies = [
 
 [[package]]
 name = "hallow"
-version = "0.21.0"
+version = "0.22.0"
 dependencies = [
  "aes",
  "arrow-array",
+ "arrow-ipc",
  "arrow-schema",
  "async-trait",
  "bytes",

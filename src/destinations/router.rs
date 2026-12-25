@@ -504,7 +504,7 @@ impl DestinationRouter {
             if name_to_idx.contains_key(d.name.trim()) {
                 return Err(format!("duplicate destination name '{}'", d.name));
             }
-            let client = crate::tls::build_http_client(&d.tls, false)
+            let client = crate::tls::build_http_client(&d.tls, d.kind == DestinationKind::OtlpGrpc)
                 .map_err(|e| format!("destination '{}' TLS error: {e}", d.name))?;
             let dlq_store = if d.dlq_uri.trim().is_empty() {
                 None
@@ -2568,5 +2568,172 @@ mod tests {
         router.shutdown().await;
         srv.abort();
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    #[allow(clippy::too_many_lines)]
+    async fn router_delivers_otlp_grpc_all_three_signals_opensearch_and_clickhouse_arrow_stream() {
+        use http_body_util::BodyExt;
+
+        // Strict HTTP/2-only gRPC loopback receiver (proves router uses http2_only=true for OtlpGrpc)
+        let grpc_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let grpc_addr = grpc_listener.local_addr().unwrap();
+        let grpc_paths = Arc::new(Mutex::new(Vec::<String>::new()));
+        let gp_c = Arc::clone(&grpc_paths);
+        let grpc_srv = tokio::spawn(async move {
+            loop {
+                let Ok((stream, _)) = grpc_listener.accept().await else {
+                    break;
+                };
+                let gp_i = Arc::clone(&gp_c);
+                tokio::spawn(async move {
+                    let svc = service_fn(move |req: Request<Incoming>| {
+                        let gp_r = Arc::clone(&gp_i);
+                        async move {
+                            assert_eq!(req.version(), http::Version::HTTP_2);
+                            gp_r.lock().unwrap().push(req.uri().path().to_owned());
+                            let _ = req.into_body().collect().await;
+                            Ok::<_, Infallible>(
+                                Response::builder()
+                                    .status(StatusCode::OK)
+                                    .header("content-type", "application/grpc")
+                                    .header("grpc-status", "0")
+                                    .body(Full::new(Bytes::new()))
+                                    .unwrap(),
+                            )
+                        }
+                    });
+                    let _ = hyper::server::conn::http2::Builder::new(TokioExecutor::new())
+                        .serve_connection(TokioIo::new(stream), svc)
+                        .await;
+                });
+            }
+        });
+
+        // HTTP loopback receiver for OpenSearch + ClickHouse ArrowStream
+        let http_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let http_addr = http_listener.local_addr().unwrap();
+        let http_uris = Arc::new(Mutex::new(Vec::<String>::new()));
+        let hu_c = Arc::clone(&http_uris);
+        let http_srv = tokio::spawn(async move {
+            loop {
+                let Ok((stream, _)) = http_listener.accept().await else {
+                    break;
+                };
+                let hu_i = Arc::clone(&hu_c);
+                tokio::spawn(async move {
+                    let svc = service_fn(move |req: Request<Incoming>| {
+                        let hu_r = Arc::clone(&hu_i);
+                        async move {
+                            hu_r.lock().unwrap().push(req.uri().to_string());
+                            let _ = req.into_body().collect().await;
+                            Ok::<_, Infallible>(Response::new(Full::new(Bytes::new())))
+                        }
+                    });
+                    let _ = AutoServerBuilder::new(TokioExecutor::new())
+                        .serve_connection(TokioIo::new(stream), svc)
+                        .await;
+                });
+            }
+        });
+
+        let cfg = DestinationsConfig {
+            enabled: true,
+            destinations: vec![
+                DestinationConfig {
+                    name: "jaeger_h2".to_owned(),
+                    kind: DestinationKind::OtlpGrpc,
+                    endpoint: format!("http://{grpc_addr}"),
+                    compression: "gzip".to_owned(),
+                    max_retries: 0,
+                    ..Default::default()
+                },
+                DestinationConfig {
+                    name: "os_logs".to_owned(),
+                    kind: DestinationKind::Opensearch,
+                    endpoint: format!("http://{http_addr}"),
+                    index: "hallow-${service}".to_owned(),
+                    max_retries: 0,
+                    ..Default::default()
+                },
+                DestinationConfig {
+                    name: "ch_arrow".to_owned(),
+                    kind: DestinationKind::Clickhouse,
+                    endpoint: format!("http://{http_addr}"),
+                    format: "arrow_stream".to_owned(),
+                    max_retries: 0,
+                    ..Default::default()
+                },
+            ],
+            routes: Vec::new(),
+        };
+
+        let router = DestinationRouter::spawn(&cfg).unwrap();
+        let mut lenc = OtlpLogBatchEncoder::new("r");
+        lenc.push_record(
+            b"orders",
+            1_700_000_000_000_000_000,
+            17,
+            b"ERROR",
+            b"order timeout",
+            &[],
+        );
+        let (log_wire, _) = lenc.finish().unwrap();
+
+        router
+            .dispatch_backpressured(
+                DestSignal::Traces,
+                "orders",
+                &Bytes::from_static(b"\x0a\x02t1"),
+            )
+            .await;
+        router
+            .dispatch_backpressured(
+                DestSignal::Metrics,
+                "orders",
+                &Bytes::from_static(b"\x0a\x02m1"),
+            )
+            .await;
+        router
+            .dispatch_backpressured(DestSignal::Logs, "orders", &log_wire)
+            .await;
+
+        let deadline = Instant::now() + Duration::from_secs(3);
+        while Instant::now() < deadline {
+            if grpc_paths.lock().unwrap().len() >= 3 && http_uris.lock().unwrap().len() >= 2 {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(15)).await;
+        }
+
+        router.shutdown().await;
+        grpc_srv.abort();
+        http_srv.abort();
+
+        let paths = grpc_paths.lock().unwrap().clone();
+        assert_eq!(paths.len(), 3);
+        assert!(
+            paths
+                .iter()
+                .any(|p| p == "/opentelemetry.proto.collector.trace.v1.TraceService/Export")
+        );
+        assert!(
+            paths
+                .iter()
+                .any(|p| p == "/opentelemetry.proto.collector.metrics.v1.MetricsService/Export")
+        );
+        assert!(
+            paths
+                .iter()
+                .any(|p| p == "/opentelemetry.proto.collector.logs.v1.LogsService/Export")
+        );
+
+        let uris = http_uris.lock().unwrap().clone();
+        assert_eq!(uris.len(), 2);
+        assert!(uris.iter().any(|u| u == "/_bulk"));
+        assert!(
+            uris.iter()
+                .any(|u| u == "/?database=default&query=INSERT+INTO+hallow_logs+FORMAT+ArrowStream")
+        );
     }
 }

@@ -36,11 +36,13 @@ pub struct DestinationsConfig {
 pub enum DestinationKind {
     #[default]
     OtlpHttp,
+    OtlpGrpc,
     SplunkHec,
     SplunkS2s,
     DatadogLogs,
     DatadogSeries,
     ElasticBulk,
+    Opensearch,
     Loki,
     Clickhouse,
     PromRemoteWrite,
@@ -65,11 +67,13 @@ impl DestinationKind {
     pub const fn as_str(self) -> &'static str {
         match self {
             Self::OtlpHttp => "otlp_http",
+            Self::OtlpGrpc => "otlp_grpc",
             Self::SplunkHec => "splunk_hec",
             Self::SplunkS2s => "splunk_s2s",
             Self::DatadogLogs => "datadog_logs",
             Self::DatadogSeries => "datadog_series",
             Self::ElasticBulk => "elastic_bulk",
+            Self::Opensearch => "opensearch",
             Self::Loki => "loki",
             Self::Clickhouse => "clickhouse",
             Self::PromRemoteWrite => "prom_remote_write",
@@ -126,7 +130,7 @@ pub struct DestinationConfig {
     pub endpoint: String,
     /// Signals accepted (`["logs"]`, `["metrics"]`, `["traces"]`). Empty auto-selects by `kind`.
     pub signals: Vec<String>,
-    /// Auth mode: `auto`, `none`, `bearer`, `splunk`, `api_key`, `basic`.
+    /// Auth mode: `auto`, `none`, `bearer`, `splunk`, `api_key`, `basic`, `aws_sigv4`.
     pub auth_mode: String,
     pub auth_header: String,
     pub token: String,
@@ -134,9 +138,11 @@ pub struct DestinationConfig {
     pub username: String,
     pub password: String,
     pub password_env: String,
+    /// Optional cloud region (e.g. `us-east-1` for AWS `OpenSearch` / Kinesis `SigV4`).
+    pub region: String,
     /// Outbound HTTP/Kafka compression: `none`, `gzip`, `zstd`, or `snappy` (`PromRW`).
     pub compression: String,
-    /// Optional wire payload format override (e.g. `"row_binary"` or `"json_each_row"` for `ClickHouse`).
+    /// Optional wire payload format override (e.g. `"row_binary"`, `"arrow_stream"`, or `"json_each_row"` for `ClickHouse`).
     pub format: String,
     /// Target index (`Splunk` / `Elasticsearch`) or routing key (`PagerDuty`).
     pub index: String,
@@ -203,6 +209,7 @@ impl Default for DestinationConfig {
             username: String::new(),
             password: String::new(),
             password_env: String::new(),
+            region: String::new(),
             compression: "none".to_owned(),
             format: String::new(),
             index: "hallow-logs".to_owned(),
@@ -239,15 +246,92 @@ impl Default for DestinationConfig {
 }
 
 impl DestinationConfig {
+    /// Validate this destination's declarative configuration (`auth_mode`, `ClickHouse` `format`,
+    /// WAL & backpressure settings, and endpoint presence).
+    ///
+    /// # Errors
+    /// Returns a descriptive diagnostic string on invalid configuration values.
+    pub fn validate(&self) -> Result<(), String> {
+        if !self.enabled {
+            return Ok(());
+        }
+        let name = self.name.trim();
+        if name.is_empty() {
+            return Err("enabled destinations entry requires non-empty name".to_owned());
+        }
+        if self.endpoint.trim().is_empty() && self.brokers.is_empty() {
+            return Err(format!(
+                "destination '{name}' requires non-empty endpoint or brokers"
+            ));
+        }
+        if !matches!(
+            self.auth_mode.trim().to_ascii_lowercase().as_str(),
+            "" | "auto" | "none" | "bearer" | "splunk" | "api_key" | "basic" | "aws_sigv4"
+        ) {
+            return Err(format!(
+                "destination '{name}' has invalid auth_mode '{}' (expected auto, none, bearer, splunk, api_key, basic, or aws_sigv4)",
+                self.auth_mode
+            ));
+        }
+        if !matches!(
+            self.on_backpressure.trim().to_ascii_lowercase().as_str(),
+            "" | "block" | "drop"
+        ) {
+            return Err(format!(
+                "destination '{name}' has invalid on_backpressure '{}' (expected block or drop)",
+                self.on_backpressure
+            ));
+        }
+        if !matches!(
+            self.wal_mode.trim().to_ascii_lowercase().as_str(),
+            "" | "off" | "backpressure" | "on_backpressure" | "always"
+        ) {
+            return Err(format!(
+                "destination '{name}' has invalid wal_mode '{}' (expected off, backpressure, on_backpressure, or always)",
+                self.wal_mode
+            ));
+        }
+        if !matches!(
+            self.wal_sync_mode.trim().to_ascii_lowercase().as_str(),
+            "" | "relaxed" | "fsync"
+        ) {
+            return Err(format!(
+                "destination '{name}' has invalid wal_sync_mode '{}' (expected relaxed or fsync)",
+                self.wal_sync_mode
+            ));
+        }
+        if self.kind == DestinationKind::Clickhouse
+            && !matches!(
+                self.format.trim().to_ascii_lowercase().as_str(),
+                "" | "json_each_row" | "row_binary" | "arrow_stream"
+            )
+        {
+            return Err(format!(
+                "clickhouse destination '{name}' has invalid format '{}' (expected json_each_row, row_binary, or arrow_stream)",
+                self.format
+            ));
+        }
+        Ok(())
+    }
+
     /// Returns `true` if this destination accepts `signal`.
     pub fn accepts_signal(&self, signal: DestSignal) -> bool {
         if self.signals.is_empty() {
             return match signal {
                 DestSignal::Metrics => {
-                    self.kind.is_metric_sink() || self.kind == DestinationKind::OtlpHttp
+                    self.kind.is_metric_sink()
+                        || matches!(
+                            self.kind,
+                            DestinationKind::OtlpHttp | DestinationKind::OtlpGrpc
+                        )
                 }
                 DestSignal::Logs => !self.kind.is_metric_sink(),
-                DestSignal::Traces => self.kind == DestinationKind::OtlpHttp,
+                DestSignal::Traces => {
+                    matches!(
+                        self.kind,
+                        DestinationKind::OtlpHttp | DestinationKind::OtlpGrpc
+                    )
+                }
             };
         }
         let target = signal.as_str();
@@ -273,7 +357,9 @@ impl DestinationConfig {
             | DestinationKind::Kinesis
             | DestinationKind::Pubsub
             | DestinationKind::EventHubs => self.topic.clone(),
-            DestinationKind::SplunkHec | DestinationKind::ElasticBulk => self.index.clone(),
+            DestinationKind::SplunkHec
+            | DestinationKind::ElasticBulk
+            | DestinationKind::Opensearch => self.index.clone(),
             _ => String::new(),
         };
         DestinationMeta {
@@ -716,6 +802,11 @@ fn parse_number_datapoint(
     })
 }
 
+/// Extract `LogRecord.attributes` (protobuf field 6) as `(key, string_value)` pairs.
+pub(crate) fn extract_otlp_log_attributes(raw_log_record: &[u8]) -> Vec<(String, String)> {
+    parse_otlp_kv_list(raw_log_record, 6)
+}
+
 fn parse_otlp_kv_list(msg: &[u8], kv_field_num: u64) -> Vec<(String, String)> {
     let mut out = Vec::new();
     let mut pos = 0usize;
@@ -1134,15 +1225,18 @@ circuit_breaker_cooldown_ms = 2500
         // Exercise remaining enum variants, severity levels, AnyValue scalar types & proto skips
         for kind in [
             DestinationKind::OtlpHttp,
+            DestinationKind::OtlpGrpc,
             DestinationKind::SplunkHec,
             DestinationKind::SplunkS2s,
             DestinationKind::DatadogLogs,
             DestinationKind::DatadogSeries,
             DestinationKind::ElasticBulk,
+            DestinationKind::Opensearch,
             DestinationKind::Loki,
             DestinationKind::Clickhouse,
             DestinationKind::PromRemoteWrite,
             DestinationKind::Kafka,
+            DestinationKind::Nats,
             DestinationKind::Kinesis,
             DestinationKind::Pubsub,
             DestinationKind::EventHubs,
@@ -1158,6 +1252,117 @@ circuit_breaker_cooldown_ms = 2500
         ] {
             assert!(!kind.as_str().is_empty());
         }
+        assert_eq!(DestinationKind::OtlpGrpc.as_str(), "otlp_grpc");
+        assert_eq!(DestinationKind::Opensearch.as_str(), "opensearch");
+
+        let grpc_default = DestinationConfig {
+            kind: DestinationKind::OtlpGrpc,
+            ..Default::default()
+        };
+        assert!(grpc_default.accepts_signal(DestSignal::Logs));
+        assert!(grpc_default.accepts_signal(DestSignal::Metrics));
+        assert!(grpc_default.accepts_signal(DestSignal::Traces));
+
+        let os_cfg = DestinationConfig {
+            name: "os_prod".to_owned(),
+            kind: DestinationKind::Opensearch,
+            endpoint: "https://search-logs.us-east-1.es.amazonaws.com".to_owned(),
+            index: "otel-logs".to_owned(),
+            auth_mode: "aws_sigv4".to_owned(),
+            region: "us-east-1".to_owned(),
+            ..Default::default()
+        };
+        assert_eq!(os_cfg.public_meta().resource, "otel-logs");
+        assert!(os_cfg.accepts_signal(DestSignal::Logs));
+        assert!(!os_cfg.accepts_signal(DestSignal::Metrics));
+        assert!(!os_cfg.accepts_signal(DestSignal::Traces));
+        assert!(os_cfg.validate().is_ok());
+
+        // Validate ClickHouse arrow_stream + auth_mode + error paths
+        let ch_arrow = DestinationConfig {
+            name: "ch_arrow".to_owned(),
+            kind: DestinationKind::Clickhouse,
+            endpoint: "http://127.0.0.1:8123".to_owned(),
+            format: "arrow_stream".to_owned(),
+            ..Default::default()
+        };
+        assert!(ch_arrow.validate().is_ok());
+        assert!(
+            DestinationConfig {
+                enabled: false,
+                ..Default::default()
+            }
+            .validate()
+            .is_ok()
+        );
+        assert!(
+            DestinationConfig {
+                name: String::new(),
+                endpoint: "http://127.0.0.1:8123".to_owned(),
+                ..Default::default()
+            }
+            .validate()
+            .is_err()
+        );
+        assert!(
+            DestinationConfig {
+                name: "no_ep".to_owned(),
+                ..Default::default()
+            }
+            .validate()
+            .is_err()
+        );
+        assert!(
+            DestinationConfig {
+                name: "bad_auth".to_owned(),
+                endpoint: "http://127.0.0.1:9200".to_owned(),
+                auth_mode: "kerberos".to_owned(),
+                ..Default::default()
+            }
+            .validate()
+            .is_err()
+        );
+        assert!(
+            DestinationConfig {
+                name: "bad_bp".to_owned(),
+                endpoint: "http://127.0.0.1:9200".to_owned(),
+                on_backpressure: "stall".to_owned(),
+                ..Default::default()
+            }
+            .validate()
+            .is_err()
+        );
+        assert!(
+            DestinationConfig {
+                name: "bad_wal".to_owned(),
+                endpoint: "http://127.0.0.1:9200".to_owned(),
+                wal_mode: "sometimes".to_owned(),
+                ..Default::default()
+            }
+            .validate()
+            .is_err()
+        );
+        assert!(
+            DestinationConfig {
+                name: "bad_sync".to_owned(),
+                endpoint: "http://127.0.0.1:9200".to_owned(),
+                wal_sync_mode: "async".to_owned(),
+                ..Default::default()
+            }
+            .validate()
+            .is_err()
+        );
+        assert!(
+            DestinationConfig {
+                name: "bad_ch_fmt".to_owned(),
+                kind: DestinationKind::Clickhouse,
+                endpoint: "http://127.0.0.1:8123".to_owned(),
+                format: "parquet".to_owned(),
+                ..Default::default()
+            }
+            .validate()
+            .is_err()
+        );
         assert_eq!(DestSignal::Logs.as_str(), "logs");
         assert_eq!(DestSignal::Metrics.as_str(), "metrics");
         assert_eq!(DestSignal::Traces.as_str(), "traces");

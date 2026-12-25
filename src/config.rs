@@ -1540,12 +1540,21 @@ impl HallowConfig {
             if dest.kind == crate::destinations::DestinationKind::Clickhouse
                 && !matches!(
                     dest.format.trim().to_ascii_lowercase().as_str(),
-                    "" | "json_each_row" | "row_binary"
+                    "" | "json_each_row" | "row_binary" | "arrow_stream"
                 )
             {
                 errors.push(format!(
-                    "clickhouse destination '{name}' has invalid format '{}' (expected json_each_row or row_binary)",
+                    "clickhouse destination '{name}' has invalid format '{}' (expected json_each_row, row_binary, or arrow_stream)",
                     dest.format
+                ));
+            }
+            if !matches!(
+                dest.auth_mode.trim().to_ascii_lowercase().as_str(),
+                "" | "auto" | "none" | "bearer" | "splunk" | "api_key" | "basic" | "aws_sigv4"
+            ) {
+                errors.push(format!(
+                    "destination '{name}' has invalid auth_mode '{}'",
+                    dest.auth_mode
                 ));
             }
         }
