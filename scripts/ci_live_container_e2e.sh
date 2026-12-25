@@ -3,10 +3,10 @@
 # Runs deterministically on macOS ARM64 Docker Desktop and Linux x86_64 (ubuntu-latest).
 #
 # Real official containers (isolated namespace hallow-ci-e2e-* + hallow-ci-e2e-net):
-#   1. clickhouse/clickhouse-server:25.1  (127.0.0.1:38123)
-#   2. grafana/loki:3.3.2                 (127.0.0.1:33100)
-#   3. redis:7-alpine                     (127.0.0.1:36379)
-#   4. rustfs/rustfs:latest               (127.0.0.1:39000)
+#   1. clickhouse/clickhouse-server:25.1  (127.0.0.1:23123)
+#   2. grafana/loki:3.3.2                 (127.0.0.1:23100)
+#   3. redis:7-alpine                     (127.0.0.1:23379)
+#   4. rustfs/rustfs:latest               (127.0.0.1:23900)
 #
 # Guarantees proven end-to-end (zero mocks):
 #   [1/5] Real ClickHouse RowBinary + Real Grafana Loki + Real Redis 7 enrich_redis + PII redaction (2,000 logs)
@@ -28,17 +28,18 @@ fi
 WORK_DIR="$(mktemp -d "${TMPDIR:-/tmp}/hallow-ci-e2e.XXXXXX")"
 SUITE_START_EPOCH="$(date +%s)"
 
-# Dedicated isolated ports (no collisions with other local services or concurrent runs)
-CH_PORT=38123
-LOKI_PORT=33100
-REDIS_PORT=36379
-S3_PORT=39000
-GRPC_PORT=34337
-HTTP_OTLP_PORT=34338
-ADMIN_PORT=39092
-HEC_PORT=38099
-LEADER1_PORT=39097
-LEADER2_PORT=39098
+# Dedicated isolated ports below Linux ip_local_port_range (32768..60999)
+# and macOS ephemeral range (49152..65535) to prevent TIME_WAIT bind collisions.
+CH_PORT=23123
+LOKI_PORT=23100
+REDIS_PORT=23379
+S3_PORT=23900
+GRPC_PORT=23317
+HTTP_OTLP_PORT=23318
+ADMIN_PORT=23092
+HEC_PORT=23099
+LEADER1_PORT=23097
+LEADER2_PORT=23098
 
 S3_ACCESS_KEY="rustfsadmin"
 S3_SECRET_KEY="rustfsadmin"
