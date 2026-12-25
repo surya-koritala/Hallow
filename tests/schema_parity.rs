@@ -501,6 +501,7 @@ fn all_destination_kinds() -> Vec<DestinationKind> {
 }
 
 #[test]
+#[allow(clippy::too_many_lines)]
 fn schema_metadata_and_all_top_level_hallow_config_keys_match_bidirectionally() {
     let schema = load_schema().expect("schema must parse");
     assert_eq!(
@@ -591,6 +592,10 @@ fn schema_metadata_and_all_top_level_hallow_config_keys_match_bidirectionally() 
         "s3_sqs",
         "files",
         "evtx",
+        "prometheus_scrape",
+        "host_metrics",
+        "journald",
+        "k8s_events",
         "collectors",
     ]
     .into_iter()
@@ -598,7 +603,7 @@ fn schema_metadata_and_all_top_level_hallow_config_keys_match_bidirectionally() 
     let schema_sources: BTreeSet<&str> = source_props.keys().map(String::as_str).collect();
     assert_eq!(
         schema_sources, expected_sources,
-        "JSON Schema [sources.*] keys must match all 19 SourcesConfig fields"
+        "JSON Schema [sources.*] keys must match all 23 SourcesConfig fields"
     );
 
     let mut sources_toml = String::new();

@@ -142,6 +142,12 @@ impl K8sPodIndex {
         Self::default()
     }
 
+    /// Immutable slice of all indexed pod records (used by Prometheus Kubernetes SD).
+    #[inline]
+    pub fn records(&self) -> &[K8sPodRecord] {
+        &self.records
+    }
+
     /// Parse a standard Kubernetes `PodList` JSON document (`{"items": [...]}`).
     ///
     /// # Errors

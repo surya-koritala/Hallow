@@ -65,6 +65,8 @@ jobs:
             --set serviceMonitor.scrapeLeader=true >/dev/null
           helm template hallow deploy/helm/hallow/ \
             --set worker.mode=daemonset \
+            --set worker.mountHostFs=true \
+            --set worker.mountJournald=true \
             --set leader.enabled=true \
             --set leader.replicaCount=2 \
             --set leader.ha.enabled=true \
@@ -88,12 +90,14 @@ jobs:
           bash -n scripts/demo_real_jaeger.sh
           bash -n scripts/live_backends_e2e.sh
           bash -n scripts/live_sources_e2e.sh
+          bash -n scripts/live_edge_sources_e2e.sh
           bash -n scripts/live_resilience_and_auth_e2e.sh
           bash -n scripts/ci_live_container_e2e.sh
           bash -n benchmarks/aws/run_live_aws_services_e2e.sh
           bash -n benchmarks/aws/run_v019_io_uring_shootout.sh
           bash -n benchmarks/aws/run_v019_scale_ceiling.sh
           bash -n benchmarks/aws/run_v019_ha_chaos_soak.sh
+          bash -n benchmarks/aws/run_v020_multiring_iouring_and_edge.sh
           bash -n scripts/soak_test.sh
 
   io-uring-check:

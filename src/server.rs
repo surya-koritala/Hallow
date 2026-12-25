@@ -1267,6 +1267,21 @@ fn merge_sources_partial(
     if src_table.contains_key("files") {
         dst.files = src.files.clone();
     }
+    if src_table.contains_key("evtx") {
+        dst.evtx = src.evtx.clone();
+    }
+    if src_table.contains_key("prometheus_scrape") {
+        dst.prometheus_scrape = src.prometheus_scrape.clone();
+    }
+    if src_table.contains_key("host_metrics") {
+        dst.host_metrics = src.host_metrics.clone();
+    }
+    if src_table.contains_key("journald") {
+        dst.journald = src.journald.clone();
+    }
+    if src_table.contains_key("k8s_events") {
+        dst.k8s_events = src.k8s_events.clone();
+    }
     if src_table.contains_key("collectors") {
         dst.collectors.clone_from(&src.collectors);
     }
@@ -1998,12 +2013,16 @@ async fn start_with_config_path_inner(
     });
     let io_uring_metrics = Arc::new(crate::io_uring_transport::IoUringMetrics::default());
     let io_uring_backend = cfg.io_uring.effective_backend();
-    let sources = Arc::new(SourceSupervisor::spawn_with_io_uring(
+    let k8s_sd_rx = transform_rx.clone();
+    let k8s_pods_cb: crate::sources::K8sPodSnapshotFn =
+        Arc::new(move || k8s_sd_rx.borrow().lookups.k8s_pod_records());
+    let sources = Arc::new(SourceSupervisor::spawn_with_runtime(
         &cfg.sources,
         source_sink,
         Arc::clone(&source_metrics),
         Some(&cfg.io_uring),
         Some(Arc::clone(&io_uring_metrics)),
+        Some(k8s_pods_cb),
     )?);
     let source_addrs = sources.addrs();
 

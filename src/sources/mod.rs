@@ -9,9 +9,11 @@
 pub mod beats;
 pub mod cloud_streams;
 pub mod collectors;
+pub mod edge;
 pub mod evtx;
 pub mod extra_protocols;
 pub mod http_intake;
+pub mod prometheus_scrape;
 pub mod streaming;
 pub mod syslog;
 pub mod wire_protocols;
@@ -34,6 +36,13 @@ pub use cloud_streams::{
     PubSubSourceHandle, spawn_kinesis_source, spawn_pubsub_source,
 };
 pub use collectors::{CollectorsHandle, RestCollectorConfig, spawn_rest_collectors};
+pub use edge::{
+    ContainerLogFormat, CriPartialAssembler, EdgeSourcesMetrics, HostMetricsConfig,
+    HostMetricsHandle, JournaldSourceConfig, JournaldSourceHandle, K8sEventsSourceConfig,
+    K8sEventsSourceHandle, K8sPodLogMeta, UnwrappedContainerLog, parse_k8s_pod_log_path,
+    spawn_host_metrics_source, spawn_journald_source, spawn_k8s_events_source,
+    unwrap_container_log_line,
+};
 pub use evtx::{EvtxSourceConfig, EvtxSourceHandle, spawn_evtx_source};
 pub use extra_protocols::{
     GelfSourceConfig, GelfSourceHandle, MetricsLineSourceConfig, MetricsLineSourceHandle,
@@ -41,6 +50,12 @@ pub use extra_protocols::{
     spawn_gelf_source, spawn_metrics_line_source, spawn_nats_source, spawn_snmp_trap_source,
 };
 pub use http_intake::{HttpIntakeConfig, HttpIntakeHandle, spawn_http_intake_source};
+pub use prometheus_scrape::{
+    K8sPodSnapshotFn, PromMetricType, PrometheusScrapeConfig, PrometheusScrapeMetrics,
+    PrometheusScrapeTarget, ScrapeMetricFilter, ScrapedMetricSample, discover_k8s_scrape_targets,
+    encode_scraped_metrics_to_otlp, parse_prometheus_exposition, scrape_target_once,
+    spawn_prometheus_scrape_source,
+};
 pub use streaming::{
     FileTailConfig, FileTailHandle, KafkaSourceConfig, KafkaSourceHandle, S3SqsSourceConfig,
     S3SqsSourceHandle, spawn_file_tail_source, spawn_kafka_source, spawn_s3_sqs_source,
@@ -82,6 +97,10 @@ pub struct SourcesConfig {
     pub s3_sqs: S3SqsSourceConfig,
     pub files: FileTailConfig,
     pub evtx: EvtxSourceConfig,
+    pub prometheus_scrape: PrometheusScrapeConfig,
+    pub host_metrics: HostMetricsConfig,
+    pub journald: JournaldSourceConfig,
+    pub k8s_events: K8sEventsSourceConfig,
     pub collectors: Vec<RestCollectorConfig>,
 }
 
@@ -187,6 +206,10 @@ struct SupervisorInner {
     s3_sqs: SourceSlot<S3SqsSourceConfig, S3SqsSourceHandle>,
     files: SourceSlot<FileTailConfig, FileTailHandle>,
     evtx: SourceSlot<EvtxSourceConfig, EvtxSourceHandle>,
+    prometheus_scrape: SourceSlot<PrometheusScrapeConfig, tokio::task::JoinHandle<()>>,
+    host_metrics: SourceSlot<HostMetricsConfig, HostMetricsHandle>,
+    journald: SourceSlot<JournaldSourceConfig, JournaldSourceHandle>,
+    k8s_events: SourceSlot<K8sEventsSourceConfig, K8sEventsSourceHandle>,
     collectors: SourceSlot<Vec<RestCollectorConfig>, CollectorsHandle>,
 }
 
@@ -224,6 +247,7 @@ pub struct SourceSupervisor {
     metrics: std::sync::Arc<SourceMetrics>,
     io_uring: Option<crate::io_uring_transport::IoUringConfig>,
     io_uring_metrics: Option<std::sync::Arc<crate::io_uring_transport::IoUringMetrics>>,
+    k8s_pods: Option<K8sPodSnapshotFn>,
     inner: std::sync::Mutex<SupervisorInner>,
 }
 
@@ -262,9 +286,27 @@ impl SourceSupervisor {
         io_uring: Option<&crate::io_uring_transport::IoUringConfig>,
         io_uring_metrics: Option<std::sync::Arc<crate::io_uring_transport::IoUringMetrics>>,
     ) -> std::io::Result<Self> {
+        Self::spawn_with_runtime(cfg, sink, metrics, io_uring, io_uring_metrics, None)
+    }
+
+    /// Spawn all enabled telemetry sources configured under `[sources]`, wiring optional Linux
+    /// `io_uring` transport and live Kubernetes pod snapshot discovery for Prometheus scraping.
+    ///
+    /// # Errors
+    /// Returns `std::io::Error` if any enabled source fails address validation, bind, or TLS setup.
+    #[allow(clippy::too_many_lines)]
+    pub fn spawn_with_runtime(
+        cfg: &SourcesConfig,
+        sink: std::sync::Arc<dyn SourceSink>,
+        metrics: std::sync::Arc<SourceMetrics>,
+        io_uring: Option<&crate::io_uring_transport::IoUringConfig>,
+        io_uring_metrics: Option<std::sync::Arc<crate::io_uring_transport::IoUringMetrics>>,
+        k8s_pods: Option<K8sPodSnapshotFn>,
+    ) -> std::io::Result<Self> {
         let s = &sink;
         let m = &metrics;
         let u_metrics = &io_uring_metrics;
+        let k8s_cb = &k8s_pods;
         let mut inner = SupervisorInner {
             addrs: SourceAddresses::default(),
             syslog: SourceSlot::spawn(&cfg.syslog, |c, rx| {
@@ -342,6 +384,40 @@ impl SourceSupervisor {
             evtx: SourceSlot::spawn(&cfg.evtx, |c, rx| {
                 spawn_evtx_source(c, std::sync::Arc::clone(s), std::sync::Arc::clone(m), rx)
             })?,
+            prometheus_scrape: SourceSlot::spawn(&cfg.prometheus_scrape, |c, rx| {
+                Ok(spawn_prometheus_scrape_source(
+                    c.clone(),
+                    std::sync::Arc::clone(s),
+                    std::sync::Arc::clone(&m.prometheus_scrape),
+                    Some(std::sync::Arc::clone(m)),
+                    k8s_cb.clone(),
+                    rx,
+                ))
+            })?,
+            host_metrics: SourceSlot::spawn(&cfg.host_metrics, |c, rx| {
+                spawn_host_metrics_source(
+                    c,
+                    std::sync::Arc::clone(s),
+                    std::sync::Arc::clone(&m.edge),
+                    rx,
+                )
+            })?,
+            journald: SourceSlot::spawn(&cfg.journald, |c, rx| {
+                spawn_journald_source(
+                    c,
+                    std::sync::Arc::clone(s),
+                    std::sync::Arc::clone(&m.edge),
+                    rx,
+                )
+            })?,
+            k8s_events: SourceSlot::spawn(&cfg.k8s_events, |c, rx| {
+                spawn_k8s_events_source(
+                    c,
+                    std::sync::Arc::clone(s),
+                    std::sync::Arc::clone(&m.edge),
+                    rx,
+                )
+            })?,
             collectors: SourceSlot::spawn(&cfg.collectors, |c, rx| {
                 spawn_rest_collectors(c, s, m, &rx)
             })?,
@@ -352,6 +428,7 @@ impl SourceSupervisor {
             metrics,
             io_uring: io_uring.cloned(),
             io_uring_metrics,
+            k8s_pods,
             inner: std::sync::Mutex::new(inner),
         })
     }
@@ -378,6 +455,7 @@ impl SourceSupervisor {
         let m = &self.metrics;
         let u_cfg = self.io_uring.as_ref();
         let u_metrics = &self.io_uring_metrics;
+        let k8s_cb = &self.k8s_pods;
         g.syslog.reload(
             &next.syslog,
             |c, rx| {
@@ -507,6 +585,58 @@ impl SourceSupervisor {
             |c, rx| spawn_evtx_source(c, std::sync::Arc::clone(s), std::sync::Arc::clone(m), rx),
             EvtxSourceHandle::join,
         )?;
+        g.prometheus_scrape.reload(
+            &next.prometheus_scrape,
+            |c, rx| {
+                Ok(spawn_prometheus_scrape_source(
+                    c.clone(),
+                    std::sync::Arc::clone(s),
+                    std::sync::Arc::clone(&m.prometheus_scrape),
+                    Some(std::sync::Arc::clone(m)),
+                    k8s_cb.clone(),
+                    rx,
+                ))
+            },
+            |h| async move {
+                let _ = h.await;
+            },
+        )?;
+        g.host_metrics.reload(
+            &next.host_metrics,
+            |c, rx| {
+                spawn_host_metrics_source(
+                    c,
+                    std::sync::Arc::clone(s),
+                    std::sync::Arc::clone(&m.edge),
+                    rx,
+                )
+            },
+            HostMetricsHandle::join,
+        )?;
+        g.journald.reload(
+            &next.journald,
+            |c, rx| {
+                spawn_journald_source(
+                    c,
+                    std::sync::Arc::clone(s),
+                    std::sync::Arc::clone(&m.edge),
+                    rx,
+                )
+            },
+            JournaldSourceHandle::join,
+        )?;
+        g.k8s_events.reload(
+            &next.k8s_events,
+            |c, rx| {
+                spawn_k8s_events_source(
+                    c,
+                    std::sync::Arc::clone(s),
+                    std::sync::Arc::clone(&m.edge),
+                    rx,
+                )
+            },
+            K8sEventsSourceHandle::join,
+        )?;
         g.collectors.reload(
             &next.collectors,
             |c, rx| spawn_rest_collectors(c, s, m, &rx),
@@ -516,6 +646,7 @@ impl SourceSupervisor {
     }
 
     /// Gracefully signal and await shutdown of every live source handle.
+    #[allow(clippy::too_many_lines)]
     pub async fn shutdown(&self) {
         let handles = {
             let mut g = self
@@ -541,6 +672,10 @@ impl SourceSupervisor {
                 g.s3_sqs.take_stop(),
                 g.files.take_stop(),
                 g.evtx.take_stop(),
+                g.prometheus_scrape.take_stop(),
+                g.host_metrics.take_stop(),
+                g.journald.take_stop(),
+                g.k8s_events.take_stop(),
                 g.collectors.take_stop(),
             )
         };
@@ -599,6 +734,18 @@ impl SourceSupervisor {
             h.join().await;
         }
         if let Some(h) = handles.18 {
+            let _ = h.await;
+        }
+        if let Some(h) = handles.19 {
+            h.join().await;
+        }
+        if let Some(h) = handles.20 {
+            h.join().await;
+        }
+        if let Some(h) = handles.21 {
+            h.join().await;
+        }
+        if let Some(h) = handles.22 {
             h.join().await;
         }
     }
@@ -642,6 +789,8 @@ pub struct SourceMetrics {
     pub rejected_auth: AtomicU64,
     pub rejected_bad_payload: AtomicU64,
     pub backpressure_drops: AtomicU64,
+    pub prometheus_scrape: std::sync::Arc<PrometheusScrapeMetrics>,
+    pub edge: std::sync::Arc<EdgeSourcesMetrics>,
 }
 
 impl SourceMetrics {
@@ -761,6 +910,8 @@ impl SourceMetrics {
         for (name, atom) in items {
             let _ = writeln!(out, "{name} {}", atom.load(Ordering::Relaxed));
         }
+        self.prometheus_scrape.render_prometheus(out);
+        self.edge.render_prometheus(out);
     }
 }
 
