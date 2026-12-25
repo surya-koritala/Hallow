@@ -16,6 +16,7 @@ data:
     max_ingest_queue_bytes = "{{ .Values.config.ingress.maxIngestQueueBytes }}"
 
     [arena]
+    enabled = {{ if hasKey .Values.config.arena "enabled" }}{{ .Values.config.arena.enabled }}{{ else }}true{{ end }}
     max_trace_mem = "{{ .Values.config.arena.maxTraceMem }}"
     decision_wait = "{{ .Values.config.arena.decisionWait }}"
     late_span_window = "{{ .Values.config.arena.lateSpanWindow }}"
@@ -33,6 +34,7 @@ data:
     max_series = {{ .Values.config.redMetrics.maxSeries }}
 
     [hot_export]
+    enabled = {{ if hasKey .Values.config.hotExport "enabled" }}{{ .Values.config.hotExport.enabled }}{{ else }}true{{ end }}
     endpoint = "{{ .Values.config.hotExport.endpoint }}"
     protocol = "{{ .Values.config.hotExport.protocol }}"
     batch_max_spans = {{ .Values.config.hotExport.batchMaxSpans }}

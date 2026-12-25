@@ -24,11 +24,18 @@ interface ConnectionsViewProps {
   onApplyToFleet: (toml: string, desc: string) => void;
 }
 
+type ClickHouseFormat = 'json_each_row' | 'row_binary' | 'arrow_stream';
+type SaslMechanism = '' | 'PLAIN' | 'SCRAM-SHA-256' | 'SCRAM-SHA-512';
+type ContainerLogFormat = 'auto' | 'none' | 'cri' | 'docker';
+
 export default function ConnectionsView(props: ConnectionsViewProps) {
   const [catalogTab, setCatalogTab] = createSignal<'destination' | 'source'>('destination');
   const [search, setSearch] = createSignal('');
   const [inlineProbes, setInlineProbes] = createSignal<Record<string, ConnectionTestResult>>({});
   const [testingKey, setTestingKey] = createSignal<string | null>(null);
+
+  let destTabBtn: HTMLButtonElement | undefined;
+  let sourceTabBtn: HTMLButtonElement | undefined;
 
   // Settings Modal state
   let settingsDialogRef: HTMLDialogElement | undefined;
@@ -37,16 +44,34 @@ export default function ConnectionsView(props: ConnectionsViewProps) {
   const [endpoint, setEndpoint] = createSignal('http://127.0.0.1:8123');
   const [database, setDatabase] = createSignal('default');
   const [resource, setResource] = createSignal('hallow_logs');
+  const [cloudRegion, setCloudRegion] = createSignal('us-east-1');
   const [authMode, setAuthMode] = createSignal('auto');
   const [tokenEnv, setTokenEnv] = createSignal('CLICKHOUSE_PASSWORD');
+  const [saslMechanism, setSaslMechanism] = createSignal<SaslMechanism>('');
+  const [saslUsername, setSaslUsername] = createSignal('');
+  const [tlsProxyUrl, setTlsProxyUrl] = createSignal('');
   const [compression, setCompression] = createSignal('zstd');
-  const [wireFormat, setWireFormat] = createSignal<'json_each_row' | 'row_binary'>('json_each_row');
+  const [wireFormat, setWireFormat] = createSignal<ClickHouseFormat>('json_each_row');
   const [dlqUri, setDlqUri] = createSignal('file:///var/lib/hallow/dlq');
   const [syslogProto, setSyslogProto] = createSignal<'tcp' | 'udp'>('tcp');
   const [pollIntervalMs, setPollIntervalMs] = createSignal(60000);
   const [oauthTokenUrl, setOauthTokenUrl] = createSignal('');
   const [oauthClientId, setOauthClientId] = createSignal('');
   const [dryRunToken, setDryRunToken] = createSignal('');
+
+  // v0.20–v0.24 Edge & File source fields
+  const [promK8sSd, setPromK8sSd] = createSignal(false);
+  const [containerLogFormat, setContainerLogFormat] = createSignal<ContainerLogFormat>('auto');
+  const [tailWorkers, setTailWorkers] = createSignal(0);
+  const [unixSocketMode, setUnixSocketMode] = createSignal<'stream' | 'dgram'>('stream');
+  const [journaldMaxPriority, setJournaldMaxPriority] = createSignal(7);
+  const [checkpointPath, setCheckpointPath] = createSignal('');
+  const [hmCpu, setHmCpu] = createSignal(true);
+  const [hmMem, setHmMem] = createSignal(true);
+  const [hmLoad, setHmLoad] = createSignal(true);
+  const [hmDisk, setHmDisk] = createSignal(true);
+  const [hmNet, setHmNet] = createSignal(true);
+
   const [collectorTesting, setCollectorTesting] = createSignal(false);
   const [collectorReport, setCollectorReport] = createSignal<CollectorDryRunReport | null>(null);
   const [modalTesting, setModalTesting] = createSignal(false);
@@ -58,7 +83,9 @@ export default function ConnectionsView(props: ConnectionsViewProps) {
       let downOutside = false;
       const outside = (e: PointerEvent) => {
         const r = settingsDialogRef!.getBoundingClientRect();
-        return e.clientX < r.left || e.clientX > r.right || e.clientY < r.top || e.clientY > r.bottom;
+        return (
+          e.clientX < r.left || e.clientX > r.right || e.clientY < r.top || e.clientY > r.bottom
+        );
       };
       settingsDialogRef.addEventListener('pointerdown', (e) => {
         downOutside = outside(e);
@@ -68,6 +95,23 @@ export default function ConnectionsView(props: ConnectionsViewProps) {
       });
     }
   });
+
+  function onCatalogTabKeyDown(e: KeyboardEvent) {
+    if (e.key === 'ArrowRight' || e.key === 'ArrowLeft' || e.key === 'Home' || e.key === 'End') {
+      e.preventDefault();
+      const next =
+        e.key === 'Home'
+          ? 'destination'
+          : e.key === 'End'
+            ? 'source'
+            : catalogTab() === 'destination'
+              ? 'source'
+              : 'destination';
+      setCatalogTab(next);
+      if (next === 'destination') destTabBtn?.focus();
+      else sourceTabBtn?.focus();
+    }
+  }
 
   const destCount = CONNECTOR_CATALOG.filter((c) => c.category === 'destination').length;
   const sourceCount = CONNECTOR_CATALOG.filter((c) => c.category === 'source').length;
@@ -86,22 +130,45 @@ export default function ConnectionsView(props: ConnectionsViewProps) {
     });
   });
 
+  function defaultIntervalFor(id: string): number {
+    if (id === 'src_prometheus_scrape') return 15000;
+    if (id === 'src_host_metrics') return 10000;
+    if (id === 'src_k8s_events') return 5000;
+    if (id === 'src_cloudwatch_logs') return 2000;
+    return 60000;
+  }
+
   function openCatalogSettings(info: ConnectorInfo) {
     setActiveConnector(info);
     setConnName(`${info.id.replace(/^src_/, '')}-prod`);
     setEndpoint(info.defaultEndpoint);
     setDatabase(info.defaultDatabase ?? 'default');
     setResource(info.defaultResource ?? '');
+    setCloudRegion(info.defaultRegion ?? 'us-east-1');
     setAuthMode(info.defaultAuthMode);
     setTokenEnv(info.defaultTokenEnv);
+    setSaslMechanism('');
+    setSaslUsername('');
+    setTlsProxyUrl('');
     setCompression(info.defaultCompression);
     setWireFormat('json_each_row');
     setDlqUri('');
     setSyslogProto('tcp');
-    setPollIntervalMs(60000);
+    setPollIntervalMs(defaultIntervalFor(info.id));
     setOauthTokenUrl(info.defaultOAuthTokenUrl ?? '');
     setOauthClientId('');
     setDryRunToken('');
+    setPromK8sSd(false);
+    setContainerLogFormat('auto');
+    setTailWorkers(0);
+    setUnixSocketMode('stream');
+    setJournaldMaxPriority(7);
+    setCheckpointPath(info.id === 'src_journald' ? '/var/lib/hallow/journald.cursor' : '');
+    setHmCpu(true);
+    setHmMem(true);
+    setHmLoad(true);
+    setHmDisk(true);
+    setHmNet(true);
     setCollectorReport(null);
     setModalProbe(null);
     settingsDialogRef?.showModal();
@@ -112,17 +179,35 @@ export default function ConnectionsView(props: ConnectionsViewProps) {
     setActiveConnector(info);
     setConnName(d.name);
     setEndpoint(d.endpoint && d.endpoint.trim() ? d.endpoint : info.defaultEndpoint);
-    if (info.databaseLabel && d.resource && d.resource.includes('.')) {
+    if (info.id === 'gcp_logging' && d.resource) {
+      const m = d.resource.match(/^projects\/([^/]+)\/logs\/(.+)$/);
+      if (m) {
+        setDatabase(m[1]);
+        setResource(m[2]);
+      } else {
+        setDatabase(info.defaultDatabase ?? 'my-gcp-project');
+        setResource(d.resource);
+      }
+    } else if (info.id === 'cloudwatch_logs' && d.resource && d.resource.includes('/')) {
+      const lastSlash = d.resource.lastIndexOf('/');
+      setDatabase(d.resource.slice(0, lastSlash) || info.defaultDatabase || '/hallow/prod');
+      setResource(d.resource.slice(lastSlash + 1) || info.defaultResource || 'hallow-${service}');
+    } else if (info.databaseLabel && d.resource && d.resource.includes('.')) {
       const [db, tbl] = d.resource.split('.', 2);
       setDatabase(db || info.defaultDatabase || 'default');
       setResource(tbl || info.defaultResource || '');
     } else {
       setDatabase(info.defaultDatabase ?? 'default');
-      setResource(d.resource && d.resource.trim() ? d.resource : info.defaultResource ?? '');
+      setResource(d.resource && d.resource.trim() ? d.resource : (info.defaultResource ?? ''));
     }
+    setCloudRegion(info.defaultRegion ?? 'us-east-1');
     setAuthMode(info.defaultAuthMode);
     setTokenEnv(info.defaultTokenEnv);
+    setSaslMechanism('');
+    setSaslUsername('');
+    setTlsProxyUrl('');
     setCompression(d.compression && d.compression.trim() ? d.compression : info.defaultCompression);
+    setWireFormat('json_each_row');
     setDlqUri(d.dlq_uri ?? '');
     setModalProbe(null);
     settingsDialogRef?.showModal();
@@ -140,9 +225,7 @@ export default function ConnectionsView(props: ConnectionsViewProps) {
       });
       setInlineProbes((prev) => ({ ...prev, [key]: res }));
       props.onNotify(
-        res.reachable
-          ? `${d.name}: ${res.message}`
-          : `${d.name} unreachable: ${res.message}`,
+        res.reachable ? `${d.name}: ${res.message}` : `${d.name} unreachable: ${res.message}`,
         !res.reachable,
       );
     } catch (err) {
@@ -241,6 +324,8 @@ export default function ConnectionsView(props: ConnectionsViewProps) {
     const comp = compression();
     const dlq = dlqUri().trim();
     const tok = tokenEnv().trim();
+    const proxy = tlsProxyUrl().trim();
+    const reg = cloudRegion().trim();
 
     if (c.isColdLake) {
       return `# Lossless Parquet Cold Archive (${c.name})
@@ -271,6 +356,9 @@ max_rows = 65536
           lines.push(`token_env = "${tok}"`);
         }
         lines.push(`default_service = "${name}"`);
+        if (proxy) {
+          lines.push(`tls = { proxy_url = "${proxy}" }`);
+        }
         return `${lines.join('\n')}\n`;
       }
       if (c.id === 'src_otlp') {
@@ -280,19 +368,173 @@ grpc_addr = "${ep}"
 http_addr = "0.0.0.0:4318"
 `;
       }
+      if (c.id === 'src_prometheus_scrape') {
+        const lines = [
+          '# Prometheus 0.0.4 & OpenMetrics 1.0 Pull Scraper',
+          '[sources.prometheus_scrape]',
+          'enabled = true',
+          `scrape_interval_ms = ${Math.max(200, Math.round(pollIntervalMs() || 15000))}`,
+          `kubernetes_sd = ${promK8sSd()}`,
+        ];
+        if (proxy) {
+          lines.push('', '[sources.prometheus_scrape.tls]', `proxy_url = "${proxy}"`);
+        }
+        lines.push(
+          '',
+          '[[sources.prometheus_scrape.targets]]',
+          `url = "${ep}"`,
+          `job = "${resource().trim() || name}"`,
+          `service = "${name}"`,
+        );
+        if (tok) {
+          lines.push(`bearer_token_env = "${tok}"`);
+        }
+        return `${lines.join('\n')}\n`;
+      }
+      if (c.id === 'src_files') {
+        const rawPaths = endpoint().trim() || c.defaultEndpoint;
+        const pathsToml = rawPaths
+          .split(',')
+          .map((p) => p.trim())
+          .filter(Boolean)
+          .map((p) => `"${p}"`)
+          .join(', ');
+        const workers = Math.max(0, Math.min(16, Math.round(tailWorkers() || 0)));
+        const lines = [
+          '# Local Log Files & Kubernetes Container Logs Tailer',
+          '[sources.files]',
+          'enabled = true',
+          `paths = [${pathsToml}]`,
+          `container_log_format = "${containerLogFormat()}"`,
+          `tail_workers = ${workers}`,
+          `default_service = "${name}"`,
+        ];
+        if (resource().trim()) {
+          lines.push(`checkpoint_path = "${resource().trim()}"`);
+        }
+        return `${lines.join('\n')}\n`;
+      }
+      if (c.id === 'src_host_metrics') {
+        const lines = [
+          '# OS /proc Host Metrics Collector',
+          '[sources.host_metrics]',
+          'enabled = true',
+          `interval_ms = ${Math.max(250, Math.round(pollIntervalMs() || 10000))}`,
+        ];
+        if (endpoint().trim()) {
+          lines.push(`host_root = "${endpoint().trim()}"`);
+        }
+        lines.push(
+          `service = "${name}"`,
+          `collect_cpu = ${hmCpu()}`,
+          `collect_memory = ${hmMem()}`,
+          `collect_load = ${hmLoad()}`,
+          `collect_disk = ${hmDisk()}`,
+          `collect_network = ${hmNet()}`,
+        );
+        return `${lines.join('\n')}\n`;
+      }
+      if (c.id === 'src_journald') {
+        const units = resource()
+          .split(',')
+          .map((u) => u.trim())
+          .filter(Boolean);
+        const lines = [
+          '# Linux systemd-journald JSON Stream Collector',
+          '[sources.journald]',
+          'enabled = true',
+          `service = "${name}"`,
+          `max_priority = ${Math.max(0, Math.min(7, journaldMaxPriority()))}`,
+        ];
+        if (endpoint().trim()) {
+          lines.push(`directory = "${endpoint().trim()}"`);
+        }
+        if (units.length > 0) {
+          lines.push(`units = [${units.map((u) => `"${u}"`).join(', ')}]`);
+        }
+        if (checkpointPath().trim()) {
+          lines.push(`checkpoint_path = "${checkpointPath().trim()}"`);
+        }
+        return `${lines.join('\n')}\n`;
+      }
+      if (c.id === 'src_k8s_events') {
+        const lines = [
+          '# Kubernetes EventList API Collector (FIFO Dedup)',
+          '[sources.k8s_events]',
+          'enabled = true',
+          `api_url = "${ep}"`,
+          `poll_interval_ms = ${Math.max(500, Math.round(pollIntervalMs() || 5000))}`,
+          `service = "${name}"`,
+        ];
+        if (resource().trim()) {
+          lines.push(`namespace = "${resource().trim()}"`);
+        }
+        if (tok) {
+          lines.push(`bearer_token_env = "${tok}"`);
+        }
+        if (proxy) {
+          lines.push('', '[sources.k8s_events.tls]', `proxy_url = "${proxy}"`);
+        }
+        return `${lines.join('\n')}\n`;
+      }
+      if (c.id === 'src_cloudwatch_logs') {
+        const lines = [
+          '# AWS CloudWatch Logs Pull Source (Pure-Rust SigV4 FilterLogEvents)',
+          '[sources.cloudwatch_logs]',
+          'enabled = true',
+          `log_group_name = "${resource().trim() || '/aws/lambda/checkout'}"`,
+          `region = "${reg || 'us-east-1'}"`,
+          `poll_interval_ms = ${Math.max(50, Math.round(pollIntervalMs() || 2000))}`,
+          `default_service = "${name}"`,
+        ];
+        if (endpoint().trim()) {
+          lines.push(`endpoint = "${endpoint().trim()}"`);
+        }
+        if (tok) {
+          lines.push(`secret_access_key_env = "${tok}"`);
+        }
+        if (proxy) {
+          lines.push('', '[sources.cloudwatch_logs.tls]', `proxy_url = "${proxy}"`);
+        }
+        return `${lines.join('\n')}\n`;
+      }
+      if (c.id === 'src_unix_socket') {
+        return `# Local Unix Domain Socket Listener (${unixSocketMode().toUpperCase()})
+[sources.unix_socket]
+enabled = true
+path = "${ep}"
+mode = "${unixSocketMode()}"
+default_service = "${name}"
+unlink_existing = true
+`;
+      }
       if (c.id === 'src_kafka') {
         const brokers = ep
           .split(',')
           .map((b) => `"${b.trim()}"`)
           .filter(Boolean)
           .join(', ');
-        return `# Apache Kafka / Redpanda Consumer Source
-[sources.kafka]
-enabled = true
-brokers = [${brokers}]
-topics = ["${resource().trim() || 'raw-logs'}"]
-consumer_group = "${name}"
-`;
+        const lines = [
+          '# Apache Kafka / Redpanda Consumer Source',
+          '[sources.kafka]',
+          'enabled = true',
+          `brokers = [${brokers}]`,
+          `topics = ["${resource().trim() || 'raw-logs'}"]`,
+          `consumer_group = "${name}"`,
+        ];
+        if (saslMechanism()) {
+          lines.push(`sasl_mechanism = "${saslMechanism()}"`);
+        }
+        if (saslUsername().trim()) {
+          lines.push(`sasl_username = "${saslUsername().trim()}"`);
+        }
+        if (tok) {
+          lines.push(`sasl_password_env = "${tok}"`);
+        }
+        if (proxy) {
+          lines.push('', '[sources.kafka.tls]', `proxy_url = "${proxy}"`);
+        }
+        return `${lines.join('\n')}\n`;
       }
       if (c.id === 'src_syslog') {
         return `# Syslog RFC 3164 / 5424 Receiver
@@ -325,41 +567,57 @@ default_service = "${name}"
 `;
       }
       if (c.id === 'src_kinesis') {
-        return `# AWS Kinesis Data Streams Consumer (Pure-Rust SigV4)
-[sources.kinesis]
-enabled = true
-stream_name = "${resource().trim() || 'app-telemetry'}"
-region = "us-east-1"
-endpoint = "${ep}"${tok ? `\nsecret_access_key_env = "${tok}"` : ''}
-default_service = "${name}"
-`;
+        const lines = [
+          '# AWS Kinesis Data Streams Consumer (Pure-Rust SigV4)',
+          '[sources.kinesis]',
+          'enabled = true',
+          `stream_name = "${resource().trim() || 'app-telemetry'}"`,
+          `region = "${reg || 'us-east-1'}"`,
+          `endpoint = "${ep}"`,
+          `default_service = "${name}"`,
+        ];
+        if (tok) lines.push(`secret_access_key_env = "${tok}"`);
+        if (proxy) lines.push('', '[sources.kinesis.tls]', `proxy_url = "${proxy}"`);
+        return `${lines.join('\n')}\n`;
       }
       if (c.id === 'src_pubsub') {
-        return `# Google Cloud Pub/Sub Pull Consumer
-[sources.pubsub]
-enabled = true
-subscription = "${resource().trim() || 'projects/my-proj/subscriptions/hallow-sub'}"
-endpoint = "${ep}"${tok ? `\nbearer_token_env = "${tok}"` : ''}
-default_service = "${name}"
-`;
+        const lines = [
+          '# Google Cloud Pub/Sub Pull Consumer',
+          '[sources.pubsub]',
+          'enabled = true',
+          `subscription = "${resource().trim() || 'projects/my-proj/subscriptions/hallow-sub'}"`,
+          `endpoint = "${ep}"`,
+          `default_service = "${name}"`,
+        ];
+        if (tok) lines.push(`bearer_token_env = "${tok}"`);
+        if (proxy) lines.push('', '[sources.pubsub.tls]', `proxy_url = "${proxy}"`);
+        return `${lines.join('\n')}\n`;
       }
       if (c.id === 'src_event_hubs') {
-        return `# Azure Event Hubs Consumer (Kafka TLS SASL/PLAIN)
-[sources.event_hubs]
-enabled = true
-namespace = "${ep}"
-event_hub = "${resource().trim() || 'telemetry'}"${tok ? `\nconnection_string_env = "${tok}"` : ''}
-default_service = "${name}"
-`;
+        const lines = [
+          '# Azure Event Hubs Consumer (Kafka TLS SASL/PLAIN)',
+          '[sources.event_hubs]',
+          'enabled = true',
+          `namespace = "${ep}"`,
+          `event_hub = "${resource().trim() || 'telemetry'}"`,
+          `default_service = "${name}"`,
+        ];
+        if (tok) lines.push(`connection_string_env = "${tok}"`);
+        if (proxy) lines.push('', '[sources.event_hubs.tls]', `proxy_url = "${proxy}"`);
+        return `${lines.join('\n')}\n`;
       }
       if (c.id === 'src_nats') {
-        return `# NATS / JetStream Subscriber (Zero-Downtime Hot-Reloadable)
-[sources.nats]
-enabled = true
-addr = "${ep}"
-subjects = ["${resource().trim() || 'app.logs.>'}"]${tok ? `\nauth_token_env = "${tok}"` : ''}
-default_service = "${name}"
-`;
+        const lines = [
+          '# NATS / JetStream Subscriber (Zero-Downtime Hot-Reloadable)',
+          '[sources.nats]',
+          'enabled = true',
+          `addr = "${ep}"`,
+          `subjects = ["${resource().trim() || 'app.logs.>'}"]`,
+          `default_service = "${name}"`,
+        ];
+        if (tok) lines.push(`auth_token_env = "${tok}"`);
+        if (proxy) lines.push('', '[sources.nats.tls]', `proxy_url = "${proxy}"`);
+        return `${lines.join('\n')}\n`;
       }
       if (c.id === 'src_metrics_line') {
         const graphite = resource().trim();
@@ -402,6 +660,7 @@ default_service = "${name}"
 `;
     }
 
+    // Destinations
     const kind = c.id === 'redpanda' ? 'kafka' : c.id;
     const lines: string[] = [
       `# ${c.name} (${c.protocol})`,
@@ -422,24 +681,43 @@ default_service = "${name}"
         .join(', ');
       lines.push(`brokers = [${brokers}]`);
       lines.push(`topic = "${resource().trim() || 'hallow-events'}"`);
+      if (saslMechanism()) {
+        lines.push(`sasl_mechanism = "${saslMechanism()}"`);
+      }
+      if (saslUsername().trim()) {
+        lines.push(`username = "${saslUsername().trim()}"`);
+      }
     } else {
       lines.push(`endpoint = "${ep}"`);
     }
 
-    if (c.databaseLabel && database().trim()) {
-      lines.push(`database = "${database().trim()}"`);
+    if (c.hasRegion && reg) {
+      lines.push(`region = "${reg}"`);
     }
-    if (c.resourceLabel && resource().trim() && !c.isKafka) {
-      const key =
-        c.id === 'splunk_hec' || c.id === 'elastic_bulk'
-          ? 'index'
-          : c.id === 'kinesis' || c.id === 'nats'
-            ? 'topic'
-            : 'table';
-      lines.push(`${key} = "${resource().trim()}"`);
+
+    if (c.id === 'cloudwatch_logs') {
+      if (database().trim()) lines.push(`index = "${database().trim()}"`);
+      if (resource().trim()) lines.push(`topic = "${resource().trim()}"`);
+    } else if (c.id === 'gcp_logging') {
+      if (database().trim()) lines.push(`database = "${database().trim()}"`);
+      if (resource().trim()) lines.push(`index = "${resource().trim()}"`);
+    } else {
+      if (c.databaseLabel && database().trim()) {
+        lines.push(`database = "${database().trim()}"`);
+      }
+      if (c.resourceLabel && resource().trim() && !c.isKafka) {
+        const key =
+          c.id === 'splunk_hec' || c.id === 'elastic_bulk' || c.id === 'opensearch'
+            ? 'index'
+            : c.id === 'kinesis' || c.id === 'nats'
+              ? 'topic'
+              : 'table';
+        lines.push(`${key} = "${resource().trim()}"`);
+      }
     }
-    if (c.hasWireFormat && wireFormat() === 'row_binary') {
-      lines.push('format = "row_binary"');
+
+    if (c.hasWireFormat && wireFormat() !== 'json_each_row') {
+      lines.push(`format = "${wireFormat()}"`);
     }
     if (c.isSyslog) {
       lines.push(`syslog_protocol = "${syslogProto()}"`);
@@ -448,7 +726,8 @@ default_service = "${name}"
       lines.push(`auth_mode = "${authMode()}"`);
     }
     if (tok) {
-      const key = authMode() === 'basic' ? 'password_env' : 'token_env';
+      const key =
+        authMode() === 'basic' || (c.isKafka && saslMechanism()) ? 'password_env' : 'token_env';
       lines.push(`${key} = "${tok}"`);
     }
     if (comp && comp !== 'none') {
@@ -458,6 +737,9 @@ default_service = "${name}"
     lines.push('max_retries = 3');
     if (dlq) {
       lines.push(`dlq_uri = "${dlq}"`);
+    }
+    if (proxy) {
+      lines.push(`tls = { proxy_url = "${proxy}" }`);
     }
     return `${lines.join('\n')}\n`;
   });
@@ -477,19 +759,16 @@ default_service = "${name}"
     }
     setApplyingLive(true);
     try {
-      const res = await apiFetch<{ applied: boolean; version?: number }>(
-        '/api/v1/config/apply',
-        {
-          method: 'POST',
-          body: JSON.stringify({
-            config_toml: generatedToml(),
-            merge_destinations: true,
-            group: 'default',
-            description: `Configure ${c.name} (${connName().trim() || c.id})`,
-            canary_pct: 100,
-          }),
-        },
-      );
+      const res = await apiFetch<{ applied: boolean; version?: number }>('/api/v1/config/apply', {
+        method: 'POST',
+        body: JSON.stringify({
+          config_toml: generatedToml(),
+          merge_destinations: true,
+          group: 'default',
+          description: `Configure ${c.name} (${connName().trim() || c.id})`,
+          canary_pct: 100,
+        }),
+      });
       settingsDialogRef?.close();
       props.onNotify(
         res.version
@@ -514,6 +793,59 @@ default_service = "${name}"
     props.onNotify(`Downloaded ${a.download}`);
   }
 
+  const endpointLabel = () => {
+    const c = activeConnector();
+    if (c.isKafka) return 'Bootstrap Brokers (comma-separated)';
+    if (c.isColdLake) return 'Object Store URI (s3://, gs://, az://, file://)';
+    if (c.id === 'src_files') return 'File Paths / Globs (comma-separated)';
+    if (c.id === 'src_host_metrics') return 'Host Root Prefix (optional, e.g. /hostfs)';
+    if (c.id === 'src_journald') return 'Journal Directory (optional, e.g. /var/log/journal)';
+    if (c.id === 'src_unix_socket') return 'Unix Socket Path';
+    if (c.id === 'src_k8s_events') return 'Kubernetes API Server URL';
+    if (c.id === 'src_prometheus_scrape') return 'Scrape Target URL';
+    if (c.id === 'src_cloudwatch_logs') return 'Custom Endpoint URL (optional)';
+    return 'Endpoint URL or Host:Port';
+  };
+
+  const endpointRequired = () => {
+    const id = activeConnector().id;
+    return id !== 'src_host_metrics' && id !== 'src_journald' && id !== 'src_cloudwatch_logs';
+  };
+
+  const showPollInterval = () => {
+    const c = activeConnector();
+    return (
+      Boolean(c.collectorPreset) ||
+      c.id === 'src_prometheus_scrape' ||
+      c.id === 'src_host_metrics' ||
+      c.id === 'src_k8s_events' ||
+      c.id === 'src_cloudwatch_logs'
+    );
+  };
+
+  const showSourceTokenEnv = () => {
+    const c = activeConnector();
+    if (c.category !== 'source' || c.collectorPreset) return false;
+    return (
+      c.id === 'src_prometheus_scrape' ||
+      c.id === 'src_k8s_events' ||
+      c.id === 'src_cloudwatch_logs' ||
+      c.id === 'src_kafka' ||
+      c.id === 'src_splunk_hec' ||
+      c.id === 'src_datadog' ||
+      c.id === 'src_kinesis' ||
+      c.id === 'src_pubsub' ||
+      c.id === 'src_event_hubs' ||
+      c.id === 'src_nats' ||
+      c.id === 'src_wef'
+    );
+  };
+
+  const showTlsProxyField = () => {
+    const c = activeConnector();
+    return Boolean(c.hasTlsProxy || c.collectorPreset);
+  };
+
   return (
     <>
       <div class="between">
@@ -521,18 +853,10 @@ default_service = "${name}"
           Manage external sources &amp; sinks, verify live connectivity, and replay DLQ or Parquet archives.
         </span>
         <div class="row">
-          <button
-            type="button"
-            class="btn"
-            onClick={() => props.onOpenDlq('', '')}
-          >
+          <button type="button" class="btn" onClick={() => props.onOpenDlq('', '')}>
             Replay DLQ
           </button>
-          <button
-            type="button"
-            class="btn"
-            onClick={() => props.onOpenColdReplay()}
-          >
+          <button type="button" class="btn" onClick={() => props.onOpenColdReplay()}>
             Cold Parquet Replay
           </button>
           <button
@@ -549,11 +873,18 @@ default_service = "${name}"
       <section class="panel">
         <div class="panel-head">
           <div class="row">
-            <h2 class="panel-title">Active Connections ({props.destinations().length})</h2>
+            <h2 id="active-conns-heading" class="panel-title">
+              Active Connections ({props.destinations().length})
+            </h2>
             <span class="muted">Live telemetry delivery pools reported by workers</span>
           </div>
         </div>
-        <div class="table-wrap">
+        <div
+          tabindex="0"
+          role="region"
+          aria-labelledby="active-conns-heading"
+          class="table-region"
+        >
           <table>
             <thead>
               <tr>
@@ -609,16 +940,18 @@ default_service = "${name}"
                                   <span
                                     class={`tag ${pr().reachable ? 'tag-ok' : 'tag-danger'}`}
                                   >
-                                    {pr().reachable
-                                      ? `● ${pr().latency_ms} ms`
-                                      : '✕ Unreachable'}
+                                    {pr().reachable ? `● ${pr().latency_ms} ms` : '✕ Unreachable'}
                                   </span>
                                 )}
                               </Show>
                             </div>
                           </div>
                         </td>
-                        <td class="num muted" style="max-inline-size: 120px; overflow: hidden; text-overflow: ellipsis" title={d.worker_id}>
+                        <td
+                          class="num muted"
+                          style="max-inline-size: 120px; overflow: hidden; text-overflow: ellipsis"
+                          title={d.worker_id}
+                        >
                           {d.worker_id}
                         </td>
                         <td class="num">
@@ -629,9 +962,7 @@ default_service = "${name}"
                         </td>
                         <td class="num">
                           <div class="row-nowrap">
-                            <span
-                              class={d.failures > 0 ? 'tag tag-danger' : 'tag tag-ok'}
-                            >
+                            <span class={d.failures > 0 ? 'tag tag-danger' : 'tag tag-ok'}>
                               {d.failures === 0 ? 'Healthy' : `${d.failures} err`}
                             </span>
                             <Show when={d.dlq_written > 0}>
@@ -682,32 +1013,50 @@ default_service = "${name}"
 
       {/* External Connectors Catalog (Sources & Destinations) */}
       <section class="panel">
-        <div class="panel-head">
-          <div class="row">
-            <h2 class="panel-title">Connector Integrations</h2>
-            <div class="segmented" role="tablist" aria-label="Connector direction">
+        <div class="panel-head" style="padding-block-end: 0; align-items: flex-end">
+          <div class="row" style="gap: 14px; align-items: flex-end">
+            <h2 class="panel-title" style="padding-block-end: 10px">
+              Connector Integrations
+            </h2>
+            <div
+              class="nav-tabs"
+              role="tablist"
+              aria-label="Connector direction"
+              style="border-block-end: 0"
+              onKeyDown={onCatalogTabKeyDown}
+            >
               <button
+                ref={destTabBtn}
+                id="conn-tab-dest"
                 type="button"
                 role="tab"
-                class="seg-btn"
+                class="nav-tab"
                 aria-selected={catalogTab() === 'destination'}
+                aria-controls="conn-panel-catalog"
+                tabindex={catalogTab() === 'destination' ? 0 : -1}
                 onClick={() => setCatalogTab('destination')}
               >
-                Destinations ({destCount})
+                <span>Destinations</span>
+                <span class="nav-tab-badge">{destCount}</span>
               </button>
               <button
+                ref={sourceTabBtn}
+                id="conn-tab-source"
                 type="button"
                 role="tab"
-                class="seg-btn"
+                class="nav-tab"
                 aria-selected={catalogTab() === 'source'}
+                aria-controls="conn-panel-catalog"
+                tabindex={catalogTab() === 'source' ? 0 : -1}
                 onClick={() => setCatalogTab('source')}
               >
-                Sources ({sourceCount})
+                <span>Sources</span>
+                <span class="nav-tab-badge">{sourceCount}</span>
               </button>
             </div>
           </div>
 
-          <search>
+          <search style="padding-block-end: 8px">
             <label for="conn-search" class="sr-only">
               Search connectors
             </label>
@@ -716,7 +1065,7 @@ default_service = "${name}"
               type="search"
               class="input"
               style="min-inline-size: 256px"
-              placeholder="Search connectors (Kafka, Splunk…)"
+              placeholder="Search connectors (OpenSearch, CloudWatch…)"
               autocomplete="off"
               autocorrect="off"
               autocapitalize="none"
@@ -727,7 +1076,12 @@ default_service = "${name}"
           </search>
         </div>
 
-        <div class="conn-grid">
+        <div
+          id="conn-panel-catalog"
+          role="tabpanel"
+          aria-labelledby={catalogTab() === 'destination' ? 'conn-tab-dest' : 'conn-tab-source'}
+          class="conn-grid"
+        >
           <Show
             when={filteredCatalog().length > 0}
             fallback={
@@ -811,37 +1165,62 @@ default_service = "${name}"
                 />
               </div>
 
-              <div class="field">
-                <label for="cs-comp">Compression</label>
-                <select
-                  id="cs-comp"
-                  name="compression"
-                  class="select"
-                  value={compression()}
-                  onChange={(e) => setCompression(e.currentTarget.value)}
-                >
-                  <option value="none">None</option>
-                  <option value="zstd">Zstd (recommended)</option>
-                  <option value="gzip">Gzip</option>
-                  <option value="snappy">Snappy (PromRW)</option>
-                </select>
-              </div>
+              <Show
+                when={activeConnector().category === 'destination' && !activeConnector().isColdLake}
+                fallback={
+                  <Show when={showPollInterval()}>
+                    <div class="field">
+                      <label for="cs-src-interval">
+                        {activeConnector().id === 'src_prometheus_scrape'
+                          ? 'Scrape Interval (ms)'
+                          : 'Poll / Scrape Interval (ms)'}
+                      </label>
+                      <input
+                        id="cs-src-interval"
+                        name="interval_ms"
+                        class="input mono"
+                        type="number"
+                        min="200"
+                        step="500"
+                        value={pollIntervalMs()}
+                        onInput={(e) =>
+                          setPollIntervalMs(Number.parseInt(e.currentTarget.value, 10) || 5000)
+                        }
+                      />
+                    </div>
+                  </Show>
+                }
+              >
+                <div class="field">
+                  <label for="cs-comp">Compression</label>
+                  <select
+                    id="cs-comp"
+                    name="compression"
+                    class="select"
+                    value={compression()}
+                    onChange={(e) => setCompression(e.currentTarget.value)}
+                  >
+                    <option value="none">None</option>
+                    <option value="zstd">Zstd (recommended)</option>
+                    <option value="gzip">Gzip</option>
+                    <option value="snappy">Snappy (PromRW)</option>
+                  </select>
+                </div>
+              </Show>
             </div>
 
             <div class="field">
               <label for="cs-ep">
-                {activeConnector().isKafka
-                  ? 'Bootstrap Brokers (comma-separated)'
-                  : activeConnector().isColdLake
-                    ? 'Object Store URI (s3://, gs://, az://, file://)'
-                    : 'Endpoint URL or Host:Port'}{' '}
-                <span aria-hidden="true">*</span>
+                {endpointLabel()}{' '}
+                <Show when={endpointRequired()}>
+                  <span aria-hidden="true">*</span>
+                </Show>
               </label>
               <input
                 id="cs-ep"
                 name="endpoint"
                 class="input mono"
-                required
+                required={endpointRequired()}
                 autocorrect="off"
                 autocapitalize="none"
                 spellcheck={false}
@@ -887,12 +1266,31 @@ default_service = "${name}"
               </div>
             </Show>
 
+            {/* Cloud Region (OpenSearch SigV4, CloudWatch Logs, Kinesis) */}
+            <Show when={activeConnector().hasRegion}>
+              <div class="field">
+                <label for="cs-region">AWS Region</label>
+                <input
+                  id="cs-region"
+                  name="region"
+                  class="input mono"
+                  autocorrect="off"
+                  autocapitalize="none"
+                  spellcheck={false}
+                  placeholder="us-east-1"
+                  value={cloudRegion()}
+                  onInput={(e) => setCloudRegion(e.currentTarget.value)}
+                />
+              </div>
+            </Show>
+
+            {/* ClickHouse Wire Payload Format (JSONEachRow / RowBinary / ArrowStream) */}
             <Show when={activeConnector().hasWireFormat}>
               <fieldset class="field" style="border: 0; padding: 0; margin: 0">
-                <legend style="font-size: 12px; color: var(--text-secondary); margin-block-end: 6px">
+                <legend style="font-size: 11px; font-weight: 500; color: var(--text-secondary); margin-block-end: 6px">
                   Wire Payload Format
                 </legend>
-                <div class="row" style="gap: 14px">
+                <div class="row" style="gap: 12px">
                   <label class="row" for="cs-fmt-json" style="gap: 6px; cursor: pointer">
                     <input
                       id="cs-fmt-json"
@@ -913,12 +1311,217 @@ default_service = "${name}"
                       checked={wireFormat() === 'row_binary'}
                       onChange={() => setWireFormat('row_binary')}
                     />
-                    <span>RowBinary (LEB128 native)</span>
+                    <span>RowBinary</span>
+                  </label>
+                  <label class="row" for="cs-fmt-arrow" style="gap: 6px; cursor: pointer">
+                    <input
+                      id="cs-fmt-arrow"
+                      type="radio"
+                      name="wire_format"
+                      value="arrow_stream"
+                      checked={wireFormat() === 'arrow_stream'}
+                      onChange={() => setWireFormat('arrow_stream')}
+                    />
+                    <span>ArrowStream (IPC)</span>
                   </label>
                 </div>
               </fieldset>
             </Show>
 
+            {/* Kafka / Redpanda SASL Mechanism (PLAIN / SCRAM-SHA-256 / SCRAM-SHA-512) */}
+            <Show when={activeConnector().isKafka}>
+              <div class="two-col">
+                <div class="field">
+                  <label for="cs-sasl-mech">SASL Mechanism</label>
+                  <select
+                    id="cs-sasl-mech"
+                    name="sasl_mechanism"
+                    class="select"
+                    value={saslMechanism()}
+                    onChange={(e) => setSaslMechanism(e.currentTarget.value as SaslMechanism)}
+                  >
+                    <option value="">None / Default (PLAIN if creds set)</option>
+                    <option value="PLAIN">PLAIN</option>
+                    <option value="SCRAM-SHA-256">SCRAM-SHA-256</option>
+                    <option value="SCRAM-SHA-512">SCRAM-SHA-512</option>
+                  </select>
+                </div>
+                <div class="field">
+                  <label for="cs-sasl-user">SASL Username</label>
+                  <input
+                    id="cs-sasl-user"
+                    name="sasl_username"
+                    class="input mono"
+                    autocorrect="off"
+                    autocapitalize="none"
+                    spellcheck={false}
+                    placeholder="hallow-client"
+                    value={saslUsername()}
+                    onInput={(e) => setSaslUsername(e.currentTarget.value)}
+                  />
+                </div>
+              </div>
+            </Show>
+
+            {/* File Tail (`[sources.files]`) container_log_format & tail_workers */}
+            <Show when={activeConnector().id === 'src_files'}>
+              <div class="two-col">
+                <div class="field">
+                  <label for="cs-files-fmt">Container Log Format</label>
+                  <select
+                    id="cs-files-fmt"
+                    name="container_log_format"
+                    class="select"
+                    value={containerLogFormat()}
+                    onChange={(e) =>
+                      setContainerLogFormat(e.currentTarget.value as ContainerLogFormat)
+                    }
+                  >
+                    <option value="auto">auto (Detect CRI / Docker / Raw)</option>
+                    <option value="cri">cri (containerd / CRI-O)</option>
+                    <option value="docker">docker (JSON-file envelope)</option>
+                    <option value="none">none (Raw plaintext lines)</option>
+                  </select>
+                </div>
+                <div class="field">
+                  <label for="cs-files-workers">Tail Workers (0 = auto, 1–16 parallel)</label>
+                  <input
+                    id="cs-files-workers"
+                    name="tail_workers"
+                    class="input mono"
+                    type="number"
+                    min="0"
+                    max="16"
+                    value={tailWorkers()}
+                    onInput={(e) =>
+                      setTailWorkers(
+                        Math.max(0, Math.min(16, Number.parseInt(e.currentTarget.value, 10) || 0)),
+                      )
+                    }
+                  />
+                </div>
+              </div>
+            </Show>
+
+            {/* Prometheus Pull Scraper Kubernetes SD Toggle */}
+            <Show when={activeConnector().id === 'src_prometheus_scrape'}>
+              <label class="vb-toggle" for="cs-prom-k8s">
+                <input
+                  id="cs-prom-k8s"
+                  type="checkbox"
+                  checked={promK8sSd()}
+                  onChange={(e) => setPromK8sSd(e.currentTarget.checked)}
+                />
+                <span>Enable Kubernetes Pod Annotation SD (<code>prometheus.io/scrape</code>)</span>
+              </label>
+            </Show>
+
+            {/* OS /proc Host Metrics Subsystem Toggles */}
+            <Show when={activeConnector().id === 'src_host_metrics'}>
+              <fieldset class="field" style="border: 0; padding: 0; margin: 0">
+                <legend style="font-size: 11px; font-weight: 500; color: var(--text-secondary); margin-block-end: 6px">
+                  Host Subsystems
+                </legend>
+                <div class="row" style="gap: 10px">
+                  <label class="vb-toggle" for="cs-hm-cpu">
+                    <input
+                      id="cs-hm-cpu"
+                      type="checkbox"
+                      checked={hmCpu()}
+                      onChange={(e) => setHmCpu(e.currentTarget.checked)}
+                    />
+                    <span>CPU</span>
+                  </label>
+                  <label class="vb-toggle" for="cs-hm-mem">
+                    <input
+                      id="cs-hm-mem"
+                      type="checkbox"
+                      checked={hmMem()}
+                      onChange={(e) => setHmMem(e.currentTarget.checked)}
+                    />
+                    <span>Memory</span>
+                  </label>
+                  <label class="vb-toggle" for="cs-hm-load">
+                    <input
+                      id="cs-hm-load"
+                      type="checkbox"
+                      checked={hmLoad()}
+                      onChange={(e) => setHmLoad(e.currentTarget.checked)}
+                    />
+                    <span>Load</span>
+                  </label>
+                  <label class="vb-toggle" for="cs-hm-disk">
+                    <input
+                      id="cs-hm-disk"
+                      type="checkbox"
+                      checked={hmDisk()}
+                      onChange={(e) => setHmDisk(e.currentTarget.checked)}
+                    />
+                    <span>Disk</span>
+                  </label>
+                  <label class="vb-toggle" for="cs-hm-net">
+                    <input
+                      id="cs-hm-net"
+                      type="checkbox"
+                      checked={hmNet()}
+                      onChange={(e) => setHmNet(e.currentTarget.checked)}
+                    />
+                    <span>Network</span>
+                  </label>
+                </div>
+              </fieldset>
+            </Show>
+
+            {/* systemd-journald Priority & Checkpoint */}
+            <Show when={activeConnector().id === 'src_journald'}>
+              <div class="two-col">
+                <div class="field">
+                  <label for="cs-j-prio">Max Syslog Priority (0–7)</label>
+                  <select
+                    id="cs-j-prio"
+                    class="select"
+                    value={String(journaldMaxPriority())}
+                    onChange={(e) => setJournaldMaxPriority(Number(e.currentTarget.value))}
+                  >
+                    <option value="7">7 — DEBUG (All)</option>
+                    <option value="6">6 — INFO+</option>
+                    <option value="4">4 — WARN+</option>
+                    <option value="3">3 — ERR+</option>
+                    <option value="2">2 — CRIT+</option>
+                  </select>
+                </div>
+                <div class="field">
+                  <label for="cs-j-ckpt">Cursor Checkpoint Path</label>
+                  <input
+                    id="cs-j-ckpt"
+                    class="input mono"
+                    placeholder="/var/lib/hallow/journald.cursor"
+                    value={checkpointPath()}
+                    onInput={(e) => setCheckpointPath(e.currentTarget.value)}
+                  />
+                </div>
+              </div>
+            </Show>
+
+            {/* Unix Domain Socket Mode */}
+            <Show when={activeConnector().id === 'src_unix_socket'}>
+              <div class="field">
+                <label for="cs-unix-mode">Socket Mode</label>
+                <select
+                  id="cs-unix-mode"
+                  class="select"
+                  value={unixSocketMode()}
+                  onChange={(e) =>
+                    setUnixSocketMode(e.currentTarget.value === 'dgram' ? 'dgram' : 'stream')
+                  }
+                >
+                  <option value="stream">stream (SOCK_STREAM, newline-delimited)</option>
+                  <option value="dgram">dgram (SOCK_DGRAM, 1 datagram = 1 event)</option>
+                </select>
+              </div>
+            </Show>
+
+            {/* Syslog Transport Protocol */}
             <Show when={activeConnector().isSyslog}>
               <div class="field">
                 <label for="cs-syslog-proto">Transport Protocol</label>
@@ -936,40 +1539,46 @@ default_service = "${name}"
               </div>
             </Show>
 
+            {/* Non-collector Source Secret Env Var */}
+            <Show when={showSourceTokenEnv()}>
+              <div class="field">
+                <label for="cs-src-tok">
+                  {activeConnector().isKafka
+                    ? 'SASL Password Env Variable'
+                    : 'Secret / Token Env Variable (optional)'}
+                </label>
+                <input
+                  id="cs-src-tok"
+                  name="src_token_env"
+                  class="input mono"
+                  autocorrect="off"
+                  autocapitalize="none"
+                  spellcheck={false}
+                  placeholder={activeConnector().defaultTokenEnv || 'SECRET_TOKEN'}
+                  value={tokenEnv()}
+                  onInput={(e) => setTokenEnv(e.currentTarget.value)}
+                />
+              </div>
+            </Show>
+
+            {/* SaaS Scheduled Collector Fields + Live Dry-Run */}
             <Show when={Boolean(activeConnector().collectorPreset)}>
-              <div class="two-col">
-                <div class="field">
-                  <label for="cs-col-interval">Poll Interval (ms)</label>
-                  <input
-                    id="cs-col-interval"
-                    name="interval_ms"
-                    class="input mono"
-                    type="number"
-                    min="1000"
-                    step="1000"
-                    value={pollIntervalMs()}
-                    onInput={(e) =>
-                      setPollIntervalMs(Number.parseInt(e.currentTarget.value, 10) || 60000)
-                    }
-                  />
-                </div>
-                <div class="field">
-                  <label for="cs-col-env">
-                    {authMode() === 'oauth2_client_credentials'
-                      ? 'Client Secret Env Var'
-                      : 'API Token Env Var'}
-                  </label>
-                  <input
-                    id="cs-col-env"
-                    name="token_env"
-                    class="input mono"
-                    autocorrect="off"
-                    autocapitalize="none"
-                    spellcheck={false}
-                    value={tokenEnv()}
-                    onInput={(e) => setTokenEnv(e.currentTarget.value)}
-                  />
-                </div>
+              <div class="field">
+                <label for="cs-col-env">
+                  {authMode() === 'oauth2_client_credentials'
+                    ? 'Client Secret Env Var'
+                    : 'API Token Env Var'}
+                </label>
+                <input
+                  id="cs-col-env"
+                  name="token_env"
+                  class="input mono"
+                  autocorrect="off"
+                  autocapitalize="none"
+                  spellcheck={false}
+                  value={tokenEnv()}
+                  onInput={(e) => setTokenEnv(e.currentTarget.value)}
+                />
               </div>
 
               <Show when={authMode() === 'oauth2_client_credentials'}>
@@ -1059,8 +1668,8 @@ default_service = "${name}"
                         </div>
                         <Show when={rep().samples.length > 0}>
                           <pre
-                            class="mono"
-                            style="margin: 0; padding: 8px; border-radius: 6px; background: var(--bg-surface); font-size: 11px; max-block-size: 120px; overflow: auto; white-space: pre-wrap; word-break: break-word"
+                            class="code-box"
+                            style="max-block-size: 120px; font-size: 11px"
                           >
                             {rep().samples[0]}
                           </pre>
@@ -1072,6 +1681,7 @@ default_service = "${name}"
               </div>
             </Show>
 
+            {/* Destination Auth, Secret Env & DLQ */}
             <Show when={!activeConnector().isColdLake && activeConnector().category === 'destination'}>
               <div class="two-col">
                 <div class="field">
@@ -1084,18 +1694,21 @@ default_service = "${name}"
                     onChange={(e) => setAuthMode(e.currentTarget.value)}
                   >
                     <option value="none">None (VPC / Local)</option>
-                    <option value="auto">Auto</option>
-                    <option value="bearer">Bearer Token</option>
+                    <option value="auto">Auto (IAM / Managed Identity / Env)</option>
+                    <option value="bearer">Bearer Token / OAuth2</option>
                     <option value="api_key">API Key Header</option>
                     <option value="splunk">Splunk HEC Token</option>
                     <option value="basic">HTTP Basic Auth</option>
-                    <option value="aws_sigv4">AWS SigV4 (Kinesis)</option>
-                    <option value="event_hubs_sas">Azure Event Hubs SAS</option>
+                    <option value="aws_sigv4">AWS SigV4 (OpenSearch / CloudWatch / Kinesis)</option>
                   </select>
                 </div>
 
                 <div class="field">
-                  <label for="cs-tok">Secret Env Variable</label>
+                  <label for="cs-tok">
+                    {activeConnector().isKafka && saslMechanism()
+                      ? 'SASL Password Env Var'
+                      : 'Secret Env Variable'}
+                  </label>
                   <input
                     id="cs-tok"
                     name="token_env"
@@ -1126,6 +1739,26 @@ default_service = "${name}"
               </div>
             </Show>
 
+            {/* Outbound TLS & Corporate Forward Proxy (`tls.proxy_url`) */}
+            <Show when={showTlsProxyField()}>
+              <div class="field">
+                <label for="cs-tls-proxy">
+                  Corporate HTTP Proxy URL (<code>tls.proxy_url</code>, optional)
+                </label>
+                <input
+                  id="cs-tls-proxy"
+                  name="proxy_url"
+                  class="input mono"
+                  autocorrect="off"
+                  autocapitalize="none"
+                  spellcheck={false}
+                  placeholder='http://proxy.corp:8080 (empty = HTTPS_PROXY env, "none" = bypass)'
+                  value={tlsProxyUrl()}
+                  onInput={(e) => setTlsProxyUrl(e.currentTarget.value)}
+                />
+              </div>
+            </Show>
+
             {/* Live Connectivity Verification */}
             <Show when={!activeConnector().isColdLake && activeConnector().category === 'destination'}>
               <div class="probe-box">
@@ -1151,9 +1784,7 @@ default_service = "${name}"
                   >
                     {(pr) => (
                       <div class="row" style="gap: 7px">
-                        <span
-                          class={`dot ${pr().reachable ? 'dot-ok' : 'dot-danger'}`}
-                        />
+                        <span class={`dot ${pr().reachable ? 'dot-ok' : 'dot-danger'}`} />
                         <span
                           class="num"
                           style={{
@@ -1178,7 +1809,7 @@ default_service = "${name}"
               <span class="panel-title">Generated hallow.toml</span>
               <span class="tag">{activeConnector().category}</span>
             </div>
-            <TomlCodeView code={generatedToml()} copyable maxHeight="340px" />
+            <TomlCodeView code={generatedToml()} copyable maxHeight="360px" />
             <div class="muted" style="line-height: 1.5">
               Append this block to <code>hallow.toml</code> and run{' '}
               <code>hallow run --config hallow.toml</code>, or hot-reload via{' '}

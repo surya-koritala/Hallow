@@ -39,6 +39,10 @@ STATSD_TCP_EVENTS="${STATSD_TCP_EVENTS:-1000000}"
 NETFLOW_UDP_EVENTS="${NETFLOW_UDP_EVENTS:-500000}"
 TCP_CONNS="${TCP_CONNS:-16}"
 UDP_THREADS="${UDP_THREADS:-4}"
+RMEM_MAX="${RMEM_MAX:-16777216}"
+RING_ENTRIES="${RING_ENTRIES:-1024}"
+FIXED_BUFFER_COUNT="${FIXED_BUFFER_COUNT:-256}"
+UDP_INFLIGHT="${UDP_INFLIGHT:-32}"
 
 aws_cmd() {
   if [ -n "$AWS_PROFILE" ]; then
@@ -618,14 +622,18 @@ REMOTE_LG_BUILD
 LG_BUILD_PID=$!
 
 # Build BOTH Hallow release binaries on SUT (default tokio + --features io-uring)
-ssh $SSH_OPTS "ec2-user@${SUT_PUB}" bash <<'REMOTE_SUT_BUILD' | tee "${OUT_DIR}/sut-build.log"
+ssh $SSH_OPTS "ec2-user@${SUT_PUB}" bash -s "$RMEM_MAX" "$RING_ENTRIES" "$FIXED_BUFFER_COUNT" "$UDP_INFLIGHT" <<'REMOTE_SUT_BUILD' | tee "${OUT_DIR}/sut-build.log"
 set -euo pipefail
+RMEM_MAX="$1"
+RING_ENTRIES="$2"
+FIXED_BUFFER_COUNT="$3"
+UDP_INFLIGHT="$4"
 sudo dnf install -y -q gcc gcc-c++ make perl-FindBin perl-IPC-Cmd tar gzip python3 >/dev/null
 sudo sysctl -w \
-  net.core.rmem_max=16777216 \
+  net.core.rmem_max="${RMEM_MAX}" \
   net.core.rmem_default=4194304 \
   net.core.wmem_max=16777216 \
-  net.core.netdev_max_backlog=16384 \
+  net.core.netdev_max_backlog=32768 \
   net.core.somaxconn=4096 >/dev/null
 
 if ! command -v cargo >/dev/null 2>&1; then
@@ -689,13 +697,13 @@ enabled = false
 
 [io_uring]
 enabled = ${uring_enabled}
-ring_entries = 1024
-fixed_buffer_count = 256
+ring_entries = ${RING_ENTRIES}
+fixed_buffer_count = ${FIXED_BUFFER_COUNT}
 fixed_buffer_bytes = 65536
 sqpoll = false
 max_line_bytes = 65536
 ring_workers = 8
-udp_inflight = 32
+udp_inflight = ${UDP_INFLIGHT}
 pin_ring_cores = true
 
 ${source_block}
@@ -1200,10 +1208,10 @@ echo ""
 echo "==> [6/6] Generating Sanitized Markdown Shootout Summary"
 SUMMARY_MD="${OUT_DIR}/summary.md"
 
-python3 - "$RESULTS_TSV" "${OUT_DIR}/sut-build.log" "$AWS_REGION" "$INSTANCE_TYPE" "$AMI_ID" > "$SUMMARY_MD" <<'PYREPORT'
+python3 - "$RESULTS_TSV" "${OUT_DIR}/sut-build.log" "$AWS_REGION" "$INSTANCE_TYPE" "$AMI_ID" "$RING_ENTRIES" "$FIXED_BUFFER_COUNT" "$UDP_INFLIGHT" > "$SUMMARY_MD" <<'PYREPORT'
 import csv, sys
 
-tsv_path, build_log, region, itype, ami = sys.argv[1:6]
+tsv_path, build_log, region, itype, ami, ring_entries, fixed_buf_count, udp_inflight = sys.argv[1:9]
 meta = {}
 with open(build_log) as f:
     for line in f:
@@ -1221,7 +1229,7 @@ print(f"- **Kernel:** `{meta.get('SUT_KERNEL', 'unknown')}` | **CPU:** `{meta.ge
 print(f"- **Socket ceiling:** `net.core.rmem_max={meta.get('SUT_RMEM_MAX', 'unknown')}`, `LimitMEMLOCK=infinity`")
 print(f"- **Tokio binary:** `{meta.get('TOKIO_VERSION', 'unknown')}` ({int(meta.get('SUT_TOKIO_BYTES', '0')):,} bytes)")
 print(f"- **io_uring binary:** `{meta.get('URING_VERSION', 'unknown')}` ({int(meta.get('SUT_URING_BYTES', '0')):,} bytes)")
-print("- **`[io_uring]` config:** `ring_entries = 1024`, `fixed_buffer_count = 256`, `fixed_buffer_bytes = 65536`, `ring_workers = 8`, `udp_inflight = 32`, `pin_ring_cores = true`, `sqpoll = false`")
+print(f"- **`[io_uring]` config:** `ring_entries = {ring_entries}`, `fixed_buffer_count = {fixed_buf_count}`, `fixed_buffer_bytes = 65536`, `ring_workers = 8`, `udp_inflight = {udp_inflight}`, `pin_ring_cores = true`, `sqpoll = false`")
 print()
 print("## Head-to-Head Results")
 print()

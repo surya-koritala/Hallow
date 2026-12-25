@@ -30,7 +30,7 @@ hallow version`,
     filename: 'Ubuntu 22.04+ · Debian 12+ (amd64 / arm64)',
     note: 'Installs the signed .deb package with a hardened systemd unit and default /etc/hallow/hallow.toml.',
     code: `ARCH="$(dpkg --print-architecture)"
-VER="0.22.0"
+VER="0.25.0"
 curl -fsSLO "https://github.com/surya-koritala/Hallow/releases/download/v\${VER}/hallow_\${VER}_\${ARCH}.deb"
 sudo dpkg -i "hallow_\${VER}_\${ARCH}.deb"
 hallow version`,
@@ -42,7 +42,7 @@ hallow version`,
     filename: 'RHEL 9 · Rocky 9 · Amazon Linux 2023 (x86_64 / aarch64)',
     note: 'Installs the .rpm package with systemd unit (/usr/lib/systemd/system/hallow.service) and /etc/hallow/hallow.toml.',
     code: `ARCH="$(uname -m)"
-VER="0.22.0"
+VER="0.25.0"
 curl -fsSLO "https://github.com/surya-koritala/Hallow/releases/download/v\${VER}/hallow-\${VER}.\${ARCH}.rpm"
 sudo dnf install -y "./hallow-\${VER}.\${ARCH}.rpm"
 hallow version`,

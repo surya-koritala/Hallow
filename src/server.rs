@@ -1047,6 +1047,13 @@ impl ConfigReloader {
         self.apply_validated(merged)
     }
 
+    /// Clone and return the currently active validated [`HallowConfig`].
+    pub fn current_config(&self) -> HallowConfig {
+        self.current_cfg
+            .lock()
+            .map_or_else(|e| e.into_inner().clone(), |g| g.clone())
+    }
+
     /// Return a safe non-secret JSON summary of the currently active live configuration.
     pub fn active_config_json(&self) -> String {
         let cfg = self
@@ -2430,10 +2437,11 @@ async fn run_engine_worker(
     let mut tick_interval = tokio::time::interval(Duration::from_millis(50));
     tick_interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
 
-    let mut export_flush = tokio::time::interval(export_flush_dur);
+    let now_tokio = tokio::time::Instant::now();
+    let mut export_flush = tokio::time::interval_at(now_tokio + export_flush_dur, export_flush_dur);
     export_flush.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
 
-    let mut red_flush = tokio::time::interval(red_flush_dur);
+    let mut red_flush = tokio::time::interval_at(now_tokio + red_flush_dur, red_flush_dur);
     red_flush.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
 
     loop {
@@ -2776,6 +2784,93 @@ fn encode_transformed_log_record(
     false
 }
 
+fn load_otlp_log_attrs_into_tape(raw_log_record: &[u8], tape: &mut EventTape, ev_idx: usize) {
+    let mut pos = 0usize;
+    while pos < raw_log_record.len() {
+        let Ok((field_num, wire_type)) = crate::wire::read_tag(raw_log_record, &mut pos) else {
+            break;
+        };
+        if field_num == 6 && wire_type == 2 {
+            let Ok(kv_bytes) = crate::wire::read_len_delimited(raw_log_record, &mut pos) else {
+                break;
+            };
+            let mut k_pos = 0usize;
+            let mut key: &[u8] = &[];
+            let mut any_bytes: &[u8] = &[];
+            while k_pos < kv_bytes.len() {
+                let Ok((kf, kw)) = crate::wire::read_tag(kv_bytes, &mut k_pos) else {
+                    break;
+                };
+                match (kf, kw) {
+                    (1, 2) => {
+                        let Ok(k) = crate::wire::read_len_delimited(kv_bytes, &mut k_pos) else {
+                            break;
+                        };
+                        key = k;
+                    }
+                    (2, 2) => {
+                        let Ok(v) = crate::wire::read_len_delimited(kv_bytes, &mut k_pos) else {
+                            break;
+                        };
+                        any_bytes = v;
+                    }
+                    _ => {
+                        if crate::wire::skip_field(kv_bytes, &mut k_pos, kw).is_err() {
+                            break;
+                        }
+                    }
+                }
+            }
+            if key.is_empty() || any_bytes.is_empty() {
+                continue;
+            }
+            let mut a_pos = 0usize;
+            while a_pos < any_bytes.len() {
+                let Ok((af, aw)) = crate::wire::read_tag(any_bytes, &mut a_pos) else {
+                    break;
+                };
+                match (af, aw) {
+                    (1 | 7, 2) => {
+                        if let Ok(s) = crate::wire::read_len_delimited(any_bytes, &mut a_pos) {
+                            let _ = tape.set_str(ev_idx, key, s);
+                        }
+                        break;
+                    }
+                    (2, 0) => {
+                        if let Ok(b) = crate::wire::read_varint(any_bytes, &mut a_pos) {
+                            let _ = tape.set_field(ev_idx, key, FieldValue::Bool(b != 0));
+                        }
+                        break;
+                    }
+                    (3, 0) => {
+                        if let Ok(i) = crate::wire::read_varint(any_bytes, &mut a_pos) {
+                            let _ = tape.set_field(ev_idx, key, FieldValue::Int(i.cast_signed()));
+                        }
+                        break;
+                    }
+                    (4, 1) => {
+                        if let Ok(bits) = crate::wire::read_fixed64(any_bytes, &mut a_pos) {
+                            let _ = tape.set_field(
+                                ev_idx,
+                                key,
+                                FieldValue::Float(f64::from_bits(bits)),
+                            );
+                        }
+                        break;
+                    }
+                    _ => {
+                        if crate::wire::skip_field(any_bytes, &mut a_pos, aw).is_err() {
+                            break;
+                        }
+                    }
+                }
+            }
+        } else if crate::wire::skip_field(raw_log_record, &mut pos, wire_type).is_err() {
+            break;
+        }
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn process_log_shard_batch(
     batch: &LogShardBatch,
@@ -2809,6 +2904,7 @@ fn process_log_shard_batch(
             log.service_name,
             log.body,
         );
+        load_otlp_log_attrs_into_tape(log.raw_log_record, &mut tx_ctx.tape, ev_idx);
         if tx_ctx.snap.pipelines.is_enabled() {
             let outcome = tx_ctx.snap.pipelines.execute_event(
                 &mut tx_ctx.tape,
@@ -3991,6 +4087,35 @@ async fn handle_admin(req: Request<Incoming>, state: &AdminState) -> Response<Co
             Err(msg) => json_resp(StatusCode::BAD_REQUEST, json_error(&msg)),
         };
     }
+    if path == "/-/test" || path == "/api/v1/test" {
+        if req.method() != Method::POST {
+            return admin_text(StatusCode::METHOD_NOT_ALLOWED, "method not allowed");
+        }
+        if let Some(unauth) = check_admin_auth(&req, state) {
+            return unauth;
+        }
+        let Ok(body) = read_bounded_body(req.into_body(), MAX_RELOAD_BODY_BYTES).await else {
+            return json_resp(
+                StatusCode::BAD_REQUEST,
+                json_error("test body invalid or too large"),
+            );
+        };
+        let Ok(raw) = std::str::from_utf8(&body) else {
+            return json_resp(
+                StatusCode::BAD_REQUEST,
+                json_error("test body must be UTF-8"),
+            );
+        };
+        let parsed = match crate::pipeline_test::parse_pipeline_test_request_json(raw) {
+            Ok(r) => r,
+            Err(msg) => return json_resp(StatusCode::BAD_REQUEST, json_error(&msg)),
+        };
+        let active_cfg = state.reloader.current_config();
+        return match crate::pipeline_test::run_pipeline_tests_api(&parsed, Some(&active_cfg)) {
+            Ok(rep) => json_resp(StatusCode::OK, rep.to_json()),
+            Err(msg) => json_resp(StatusCode::BAD_REQUEST, json_error(&msg)),
+        };
+    }
     if path == "/api/v1/connections/test" {
         if req.method() != Method::POST {
             return admin_text(StatusCode::METHOD_NOT_ALLOWED, "method not allowed");
@@ -4729,5 +4854,219 @@ name = "c1"
         assert!(received.load(Ordering::Relaxed) >= 1);
         srv.shutdown().await;
         collector_task.abort();
+    }
+
+    #[tokio::test]
+    async fn admin_pipeline_test_endpoint_runs_against_live_and_inline_configs() {
+        let mut cfg = HallowConfig::default();
+        cfg.apply_edge_profile();
+        cfg.pii.enabled = true;
+        cfg.ingress.grpc_addr = SocketAddr::from(([127, 0, 0, 1], 0));
+        cfg.ingress.http_addr = SocketAddr::from(([127, 0, 0, 1], 0));
+        cfg.ingress.admin_addr = SocketAddr::from(([127, 0, 0, 1], 0));
+
+        let srv = start(cfg).await.unwrap();
+        let client =
+            crate::tls::build_http_client(&crate::config::ClientTlsConfig::default(), false)
+                .unwrap();
+
+        // GET is rejected with 405 Method Not Allowed
+        let get_resp = client
+            .request(
+                Request::builder()
+                    .method(Method::GET)
+                    .uri(format!("http://{}/api/v1/test", srv.admin_addr))
+                    .body(Full::new(Bytes::new()))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(get_resp.status(), StatusCode::METHOD_NOT_ALLOWED);
+
+        // POST /api/v1/test without config_toml runs against live running config (pii.enabled = true)
+        let suite_body = r#"{"suite_toml":"[[tests]]\nname = \"live_pii\"\n[tests.input]\nservice = \"checkout\"\nbody = \"user=alice@example.com\"\n[tests.expect]\nbody_not_contains = [\"alice@example.com\"]\npii_redactions_min = 1\n"}"#;
+        let ok_resp = client
+            .request(
+                Request::builder()
+                    .method(Method::POST)
+                    .uri(format!("http://{}/api/v1/test", srv.admin_addr))
+                    .body(Full::new(Bytes::from(suite_body)))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(ok_resp.status(), StatusCode::OK);
+        let ok_text = String::from_utf8(
+            ok_resp
+                .into_body()
+                .collect()
+                .await
+                .unwrap()
+                .to_bytes()
+                .to_vec(),
+        )
+        .unwrap();
+        assert!(ok_text.contains("\"all_passed\":true"), "{ok_text}");
+
+        // POST /-/test alias also works and returns 400 on invalid JSON
+        let bad_resp = client
+            .request(
+                Request::builder()
+                    .method(Method::POST)
+                    .uri(format!("http://{}/-/test", srv.admin_addr))
+                    .body(Full::new(Bytes::from("{}")))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(bad_resp.status(), StatusCode::BAD_REQUEST);
+
+        srv.shutdown().await;
+    }
+
+    #[test]
+    #[allow(clippy::too_many_lines)]
+    fn process_log_shard_batch_preserves_and_redacts_incoming_otlp_attributes() {
+        let mut enc = crate::sources::OtlpLogBatchEncoder::new("k8s-cri");
+        enc.push_record(
+            b"checkout-api",
+            1_700_000_000_000_000_000,
+            17,
+            b"ERROR",
+            b"order failed for alice@example.com",
+            &[
+                (b"k8s.pod.name", b"checkout-pod-0"),
+                (b"k8s.namespace.name", b"prod"),
+                (b"customer.email", b"bob@example.com"),
+            ],
+        );
+        let (payload, _) = enc.finish().unwrap();
+
+        // Also exercise scalar Bool/Int/Float OTLP attributes directly in load_otlp_log_attrs_into_tape
+        let mut scalar_rec = Vec::new();
+        let mut tmp_any = Vec::new();
+        let mut tmp_kv = Vec::new();
+        let empty_tape = EventTape::default();
+        append_otlp_attr_kv(
+            6,
+            b"flag",
+            FieldValue::Bool(true),
+            &empty_tape,
+            &mut tmp_any,
+            &mut tmp_kv,
+            &mut scalar_rec,
+        );
+        append_otlp_attr_kv(
+            6,
+            b"code",
+            FieldValue::Int(503),
+            &empty_tape,
+            &mut tmp_any,
+            &mut tmp_kv,
+            &mut scalar_rec,
+        );
+        append_otlp_attr_kv(
+            6,
+            b"ratio",
+            FieldValue::Float(0.75),
+            &empty_tape,
+            &mut tmp_any,
+            &mut tmp_kv,
+            &mut scalar_rec,
+        );
+        let mut scalar_tape = EventTape::default();
+        let s_idx = scalar_tape.push_event(EventKind::Log, 1, 9, b"svc", b"hi");
+        load_otlp_log_attrs_into_tape(&scalar_rec, &mut scalar_tape, s_idx);
+        assert_eq!(
+            scalar_tape.get_field(s_idx, b"flag"),
+            Some(FieldValue::Bool(true))
+        );
+        assert_eq!(
+            scalar_tape.get_field(s_idx, b"code"),
+            Some(FieldValue::Int(503))
+        );
+        assert_eq!(
+            scalar_tape.get_field(s_idx, b"ratio"),
+            Some(FieldValue::Float(0.75))
+        );
+
+        let mut cfg = HallowConfig::default();
+        cfg.pii.enabled = true;
+        cfg.logs.enabled = false;
+        let pii = Arc::new(crate::pii::PiiFirewall::compile(&cfg.pii).unwrap());
+        let lookups = Arc::new(crate::lookup::LookupRegistry::default());
+        let pipelines = Arc::new(crate::pipeline::PipelineEngine::compile(&cfg.pipelines).unwrap());
+        let metric_transforms = Arc::new(
+            crate::metric_transforms::MetricTransformEngine::compile(&cfg.metric_transforms)
+                .unwrap(),
+        );
+        let snap = Arc::new(LiveTransformSnapshot {
+            pii,
+            lookups,
+            pipelines,
+            metric_transforms,
+        });
+        let mut tx_ctx = LogShardTransformCtx::new(snap);
+        let mut folder = DrainLogFolder::new(&cfg.logs);
+        let mut framer = LogBatchFramer::new(1024);
+        let mut out = Vec::new();
+        let metrics = RuntimeMetrics::with_shards(1);
+        let sem = Arc::new(Semaphore::new(1024));
+        let permit = sem.try_acquire_owned().unwrap();
+
+        process_log_shard_batch(
+            &LogShardBatch {
+                payload,
+                _permit: permit,
+            },
+            1_700_000_000_000_000_000,
+            &mut folder,
+            &mut framer,
+            &mut tx_ctx,
+            &mut out,
+            &metrics,
+        );
+        if let Some(rem) = framer.take_batch() {
+            out.push(rem);
+        }
+        assert_eq!(out.len(), 1);
+        let wire_out = &out[0].0;
+        let mut found_pod = false;
+        let mut found_ns = false;
+        let mut saw_raw_email = false;
+        let mut saw_redacted = false;
+        scan_export_logs_request(wire_out, |log| {
+            let mut verify_tape = EventTape::default();
+            let vi = verify_tape.push_event(EventKind::Log, 0, 0, b"", log.body);
+            load_otlp_log_attrs_into_tape(log.raw_log_record, &mut verify_tape, vi);
+            for (k, v) in verify_tape.iter_fields(vi) {
+                if let FieldValue::Str(r) = v {
+                    let s = verify_tape.slice(r);
+                    if k == b"k8s.pod.name" && s == b"checkout-pod-0" {
+                        found_pod = true;
+                    }
+                    if k == b"k8s.namespace.name" && s == b"prod" {
+                        found_ns = true;
+                    }
+                    if s.windows(15).any(|w| w == b"bob@example.com") {
+                        saw_raw_email = true;
+                    }
+                    if k == b"customer.email" && !s.is_empty() && s != b"bob@example.com" {
+                        saw_redacted = true;
+                    }
+                }
+            }
+            if log.body.windows(17).any(|w| w == b"alice@example.com") {
+                saw_raw_email = true;
+            }
+        })
+        .unwrap();
+        assert!(found_pod, "k8s.pod.name attribute must be preserved");
+        assert!(found_ns, "k8s.namespace.name attribute must be preserved");
+        assert!(
+            saw_redacted,
+            "customer.email attribute must be PII-redacted"
+        );
+        assert!(!saw_raw_email, "no raw PII may leak in body or attributes");
     }
 }

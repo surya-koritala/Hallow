@@ -7,7 +7,7 @@ metadata:
   labels:
     {{- include "hallow.leaderLabels" . | nindent 4 }}
 spec:
-  serviceName: {{ include "hallow.leaderFullname" . }}
+  serviceName: {{ include "hallow.leaderFullname" . }}-headless
   replicas: {{ .Values.leader.replicaCount }}
   selector:
     matchLabels:
@@ -78,7 +78,7 @@ spec:
             - name: HALLOW_HA_NODE_ID
               value: "$(POD_NAME)"
             - name: HALLOW_HA_ADVERTISE_URL
-              value: "{{ ternary "https" "http" .Values.leader.tls.enabled }}://$(POD_NAME).{{ include "hallow.leaderFullname" . }}:{{ .Values.leader.service.port }}"
+              value: "{{ ternary "https" "http" .Values.leader.tls.enabled }}://$(POD_NAME).{{ include "hallow.leaderFullname" . }}-headless:{{ .Values.leader.service.port }}"
             {{- end }}
             {{- if and .Values.leader.existingSecret .Values.leader.signingSecretKey }}
             - name: HALLOW_BUNDLE_SIGNING_SECRET

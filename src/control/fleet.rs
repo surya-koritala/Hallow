@@ -2690,6 +2690,55 @@ async fn handle_leader_req(
                 Err(msg) => json_resp(StatusCode::BAD_REQUEST, json_error(&msg)),
             }
         }
+        (Method::POST, "/api/v1/test") => {
+            let p = match authz(req.headers(), Action::Preview, None) {
+                Ok(p) => p,
+                Err(e) => return auth_err_resp(&e),
+            };
+            let Ok(body) = read_body_bounded(req.into_body(), MAX_API_BODY_BYTES).await else {
+                return json_resp(StatusCode::BAD_REQUEST, json_error("test body too large"));
+            };
+            let Ok(raw) = std::str::from_utf8(&body) else {
+                return json_resp(
+                    StatusCode::BAD_REQUEST,
+                    json_error("test body must be UTF-8"),
+                );
+            };
+            let parsed = match crate::pipeline_test::parse_pipeline_test_request_json(raw) {
+                Ok(r) => r,
+                Err(msg) => return json_resp(StatusCode::BAD_REQUEST, json_error(&msg)),
+            };
+            let fallback_cfg = if parsed.config_toml.is_none() {
+                let grp = parsed.group.as_deref().unwrap_or("default");
+                match fleet.active_bundle_toml(grp) {
+                    Some(toml_str) => match HallowConfig::from_toml_str(&toml_str) {
+                        Ok(cfg) => Some(cfg),
+                        Err(err) => {
+                            return json_resp(
+                                StatusCode::BAD_REQUEST,
+                                json_error(&format!("active bundle invalid: {err}")),
+                            );
+                        }
+                    },
+                    None => None,
+                }
+            } else {
+                None
+            };
+            match crate::pipeline_test::run_pipeline_tests_api(&parsed, fallback_cfg.as_ref()) {
+                Ok(rep) => {
+                    fleet.audit.record(
+                        &p,
+                        "pipeline.test",
+                        parsed.group.as_deref().unwrap_or("inline"),
+                        "ok",
+                        &format!("passed={}/{} failed={}", rep.passed, rep.total, rep.failed),
+                    );
+                    json_resp(StatusCode::OK, rep.to_json())
+                }
+                Err(msg) => json_resp(StatusCode::BAD_REQUEST, json_error(&msg)),
+            }
+        }
         (Method::GET, "/api/v1/capture") => {
             if let Err(e) = authz(req.headers(), Action::Preview, None) {
                 return auth_err_resp(&e);
@@ -6153,5 +6202,84 @@ renew_interval_ms = 1000
         let _ = w1_task.await;
         leader.shutdown().await;
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn leader_pipeline_test_api_runs_inline_and_active_bundle_suites() {
+        let leader = start_leader(LeaderConfig {
+            bind_addr: SocketAddr::from(([127, 0, 0, 1], 0)),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+        let base_url = format!("http://{}", leader.addr);
+        let client = build_http_client(&ClientTlsConfig::default(), false).unwrap();
+
+        // 1. Inline config_toml with passing + failing cases returns 200 with structured report
+        let inline_payload = r#"{"config_toml":"[pii]\nenabled = true\ndefault_action = \"mask\"\nmask_keep_last = 4\n","suite_toml":"[[tests]]\nname = \"mask_ok\"\n[tests.input]\nservice = \"api\"\nbody = \"email=bob@example.com\"\n[tests.expect]\nbody_not_contains = [\"bob@example.com\"]\npii_redactions_min = 1\n\n[[tests]]\nname = \"expect_fail\"\n[tests.input]\nservice = \"api\"\nbody = \"ok\"\n[tests.expect]\ndropped = true\n"}"#;
+        let resp = client
+            .request(
+                Request::builder()
+                    .method(Method::POST)
+                    .uri(format!("{base_url}/api/v1/test"))
+                    .body(Full::new(Bytes::from(inline_payload)))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        let body = String::from_utf8(
+            resp.into_body()
+                .collect()
+                .await
+                .unwrap()
+                .to_bytes()
+                .to_vec(),
+        )
+        .unwrap();
+        assert!(body.contains("\"total\":2"), "{body}");
+        assert!(body.contains("\"passed\":1"), "{body}");
+        assert!(body.contains("\"failed\":1"), "{body}");
+        assert!(body.contains("\"all_passed\":false"), "{body}");
+
+        // 2. Fallback to default group active bundle (none yet -> HallowConfig::default())
+        let fallback_payload = r#"{"group":"default","suite_toml":"[[tests]]\nname = \"passthrough\"\n[tests.input]\nservice = \"svc\"\nbody = \"hello\"\n[tests.expect]\nbody_equals = \"hello\"\n"}"#;
+        let fb_resp = client
+            .request(
+                Request::builder()
+                    .method(Method::POST)
+                    .uri(format!("{base_url}/api/v1/test"))
+                    .body(Full::new(Bytes::from(fallback_payload)))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(fb_resp.status(), StatusCode::OK);
+        let fb_body = String::from_utf8(
+            fb_resp
+                .into_body()
+                .collect()
+                .await
+                .unwrap()
+                .to_bytes()
+                .to_vec(),
+        )
+        .unwrap();
+        assert!(fb_body.contains("\"all_passed\":true"), "{fb_body}");
+
+        // 3. Missing suite_toml -> 400 Bad Request
+        let bad_resp = client
+            .request(
+                Request::builder()
+                    .method(Method::POST)
+                    .uri(format!("{base_url}/api/v1/test"))
+                    .body(Full::new(Bytes::from("{}")))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(bad_resp.status(), StatusCode::BAD_REQUEST);
+
+        leader.shutdown().await;
     }
 }
