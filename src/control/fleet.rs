@@ -1852,6 +1852,11 @@ pub async fn start_leader(mut cfg: LeaderConfig) -> Result<RunningLeader, String
 
     let fleet = Arc::new(FleetManager::open(&cfg)?);
 
+    // Eagerly populate OIDC RS256 JWKS before accepting traffic when `jwks_url` is configured.
+    if !cfg.auth.jwt.jwks_url.trim().is_empty() {
+        let _ = tokio::time::timeout(Duration::from_secs(5), fleet.auth.refresh_jwks()).await;
+    }
+
     let (shutdown_tx, mut shutdown_rx) = watch::channel(false);
 
     let ha_task = if let Some(ref ha) = fleet.ha {
@@ -1876,15 +1881,28 @@ pub async fn start_leader(mut cfg: LeaderConfig) -> Result<RunningLeader, String
     };
 
     let alert_fleet = Arc::clone(&fleet);
+    let jwks_enabled = !cfg.auth.jwt.jwks_url.trim().is_empty();
     let mut alert_shutdown = shutdown_rx.clone();
     let alert_task = tokio::spawn(async move {
         let mut tick = tokio::time::interval(Duration::from_secs(5));
         tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+        let mut jwks_ticks: u32 = 0;
         loop {
             tokio::select! {
                 _ = alert_shutdown.changed() => break,
                 _ = tick.tick() => {
                     let _ = alert_fleet.evaluate_alerts().await;
+                    if jwks_enabled {
+                        jwks_ticks = jwks_ticks.wrapping_add(1);
+                        // Refresh JWKS every 5 minutes (60 * 5s) for live key rotation.
+                        if jwks_ticks.is_multiple_of(60) {
+                            let _ = tokio::time::timeout(
+                                Duration::from_secs(5),
+                                alert_fleet.auth.refresh_jwks(),
+                            )
+                            .await;
+                        }
+                    }
                 }
             }
         }

@@ -3,7 +3,7 @@
 //! (`#![forbid(unsafe_code)]`, 0 external crate additions):
 //!
 //! 1. **AWS Kinesis Data Streams (`[sources.kinesis]` + destination helpers):**
-//!    Pure-Rust AWS `SigV4` JSON-RPC signing (`AmazonKinesis_20131202.ListShards`,
+//!    Pure-Rust AWS `SigV4` JSON-RPC signing (`Kinesis_20131202.ListShards`,
 //!    `GetShardIterator`, `GetRecords`, and `PutRecords` encoding/signing) with
 //!    atomic `tmp + rename` shard sequence-number checkpointing.
 //! 2. **Google Cloud Pub/Sub (`[sources.pubsub]` + destination helpers):**
@@ -40,10 +40,10 @@ use tokio::task::JoinHandle;
 
 const MAX_CLOUD_RESPONSE_BYTES: usize = 32 * 1024 * 1024;
 const KINESIS_CONTENT_TYPE: &str = "application/x-amz-json-1.1";
-const KINESIS_LIST_SHARDS_TARGET: &str = "AmazonKinesis_20131202.ListShards";
-const KINESIS_GET_ITERATOR_TARGET: &str = "AmazonKinesis_20131202.GetShardIterator";
-const KINESIS_GET_RECORDS_TARGET: &str = "AmazonKinesis_20131202.GetRecords";
-const KINESIS_PUT_RECORDS_TARGET: &str = "AmazonKinesis_20131202.PutRecords";
+const KINESIS_LIST_SHARDS_TARGET: &str = "Kinesis_20131202.ListShards";
+const KINESIS_GET_ITERATOR_TARGET: &str = "Kinesis_20131202.GetShardIterator";
+const KINESIS_GET_RECORDS_TARGET: &str = "Kinesis_20131202.GetRecords";
+const KINESIS_PUT_RECORDS_TARGET: &str = "Kinesis_20131202.PutRecords";
 const DEFAULT_PUBSUB_ENDPOINT: &str = "https://pubsub.googleapis.com";
 const DEFAULT_GCP_TOKEN_URI: &str = "https://oauth2.googleapis.com/token";
 const PUBSUB_OAUTH_SCOPE: &str = "https://www.googleapis.com/auth/pubsub";
@@ -1814,7 +1814,7 @@ mod tests {
         assert!(
             kin_hdrs
                 .iter()
-                .any(|(k, v)| { k == "x-amz-target" && v == "AmazonKinesis_20131202.PutRecords" })
+                .any(|(k, v)| { k == "x-amz-target" && v == "Kinesis_20131202.PutRecords" })
         );
 
         let mut kin_count = 0usize;

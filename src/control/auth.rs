@@ -1111,6 +1111,17 @@ impl AuthManager {
         let mut role_str = String::new();
         let mut groups: Vec<String> = Vec::new();
 
+        let role_claim_key = if verified_as_saml {
+            "role"
+        } else {
+            self.role_claim.as_str()
+        };
+        let groups_claim_key = if verified_as_saml {
+            "groups"
+        } else {
+            self.groups_claim.as_str()
+        };
+
         let ok = mini_json::for_each_object_field(payload_bytes, |k, v| {
             if k == "sub" {
                 sub = mini_json::value_as_string(v);
@@ -1132,9 +1143,9 @@ impl AuthManager {
                 nbf = std::str::from_utf8(v)
                     .ok()
                     .and_then(|s| s.trim().parse().ok());
-            } else if k == self.role_claim {
+            } else if k == role_claim_key {
                 role_str = mini_json::value_as_string(v);
-            } else if k == self.groups_claim {
+            } else if k == groups_claim_key {
                 if v.starts_with(b"[") {
                     let _ = mini_json::for_each_array_item(v, |item| {
                         groups.push(mini_json::value_as_string(item));
@@ -1832,10 +1843,15 @@ impl SecretsResolver {
     #[allow(clippy::too_many_lines)]
     async fn resolve_aws_sm(&self, spec: &str) -> Result<String, String> {
         let region = if self.cfg.aws_region.trim().is_empty() {
-            "us-east-1"
+            std::env::var("AWS_REGION")
+                .or_else(|_| std::env::var("AWS_DEFAULT_REGION"))
+                .ok()
+                .filter(|v| !v.trim().is_empty())
+                .unwrap_or_else(|| "us-east-1".to_owned())
         } else {
-            self.cfg.aws_region.trim()
+            self.cfg.aws_region.trim().to_owned()
         };
+        let region = region.as_str();
         let access_key =
             resolve_secret(&self.cfg.aws_access_key_id_env, &self.cfg.aws_access_key_id)
                 .or_else(|| std::env::var("AWS_ACCESS_KEY_ID").ok())
@@ -1895,6 +1911,7 @@ impl SecretsResolver {
             payload.as_bytes(),
             &access_key,
             &secret_key,
+            session_token.as_deref(),
         );
 
         let mut builder = Request::builder()
@@ -2053,10 +2070,15 @@ impl SecretsResolver {
     #[allow(clippy::too_many_lines)]
     async fn resolve_aws_kms(&self, spec: &str) -> Result<String, String> {
         let region = if self.cfg.aws_region.trim().is_empty() {
-            "us-east-1"
+            std::env::var("AWS_REGION")
+                .or_else(|_| std::env::var("AWS_DEFAULT_REGION"))
+                .ok()
+                .filter(|v| !v.trim().is_empty())
+                .unwrap_or_else(|| "us-east-1".to_owned())
         } else {
-            self.cfg.aws_region.trim()
+            self.cfg.aws_region.trim().to_owned()
         };
+        let region = region.as_str();
         let access_key =
             resolve_secret(&self.cfg.aws_access_key_id_env, &self.cfg.aws_access_key_id)
                 .or_else(|| std::env::var("AWS_ACCESS_KEY_ID").ok())
@@ -2122,6 +2144,7 @@ impl SecretsResolver {
             payload.as_bytes(),
             &access_key,
             &secret_key,
+            session_token.as_deref(),
         );
 
         let mut builder = Request::builder()
@@ -2210,12 +2233,18 @@ fn sign_aws_sigv4(
     payload: &[u8],
     access_key: &str,
     secret_key: &str,
+    session_token: Option<&str>,
 ) -> String {
     let payload_hash = hex_encode(digest::digest(&digest::SHA256, payload).as_ref());
     let mut headers = BTreeMap::new();
     headers.insert("content-type", "application/x-amz-json-1.1");
     headers.insert("host", host);
     headers.insert("x-amz-date", amz_date);
+    if let Some(st) = session_token
+        && !st.is_empty()
+    {
+        headers.insert("x-amz-security-token", st);
+    }
     headers.insert("x-amz-target", amz_target);
 
     let mut canonical_headers = String::new();
@@ -3473,5 +3502,64 @@ mod tests {
 
         srv.abort();
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn saml_session_jwt_preserves_role_and_groups_when_oidc_uses_custom_claims_and_sigv4_signs_sts()
+    {
+        // Regression test for Bug #6: OIDC custom role_claim="name" must not downgrade SAML JWTs.
+        let mut cfg = AuthConfig::default();
+        cfg.jwt.enabled = true;
+        cfg.jwt.hs256_secret = "oidc-hs-secret".to_owned();
+        cfg.jwt.role_claim = "custom_oidc_role".to_owned();
+        cfg.jwt.groups_claim = "custom_oidc_groups".to_owned();
+        cfg.saml.enabled = true;
+        cfg.saml.entity_id = "urn:hallow:sp".to_owned();
+        cfg.saml.session_secret = "saml-session-secret".to_owned();
+        let auth = AuthManager::from_config(&cfg).unwrap();
+
+        let now = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_secs();
+        let header = base64url_encode(br#"{"alg":"HS256","typ":"JWT"}"#);
+        let payload = base64url_encode(
+            format!(
+                r#"{{"sub":"alice@corp","role":"admin","groups":["prod"],"iss":"urn:hallow:sp","aud":"urn:hallow:sp","exp":{}}}"#,
+                now + 300
+            )
+            .as_bytes(),
+        );
+        let signing_input = format!("{header}.{payload}");
+        let key = hmac::Key::new(hmac::HMAC_SHA256, b"saml-session-secret");
+        let sig = base64url_encode(hmac::sign(&key, signing_input.as_bytes()).as_ref());
+        let token = format!("{signing_input}.{sig}");
+
+        let mut headers = HeaderMap::new();
+        headers.insert(
+            AUTHORIZATION,
+            HeaderValue::from_str(&format!("Bearer {token}")).unwrap(),
+        );
+        let principal = auth.authenticate(&headers).unwrap();
+        assert_eq!(principal.subject, "alice@corp");
+        assert_eq!(principal.role, Role::Admin);
+        assert_eq!(principal.groups, vec!["prod".to_owned()]);
+
+        // Regression test for Bug #4: STS x-amz-security-token is included in SignedHeaders.
+        let sigv4 = sign_aws_sigv4(
+            "POST",
+            "/",
+            "kms.us-east-2.amazonaws.com",
+            "us-east-2",
+            "kms",
+            "20261225T000000Z",
+            "20261225",
+            "TrentService.Decrypt",
+            b"{}",
+            "AKTEST",
+            "SKTEST",
+            Some("STS_SESSION_TOKEN_XYZ"),
+        );
+        assert!(sigv4.contains("x-amz-security-token"));
     }
 }

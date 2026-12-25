@@ -236,6 +236,38 @@ struct RawKafkaRecord {
     val: Vec<u8>,
 }
 
+const XERIAL_SNAPPY_MAGIC: &[u8; 8] = b"\x82SNAPPY\x00";
+
+/// Decompress a Kafka `RecordBatch v2` Snappy payload, supporting BOTH standard Xerial
+/// (`\x82SNAPPY\x00` + version/compat + `[len:u32 BE][chunk]`...) framing used by Java
+/// `kafka-clients` AND raw Snappy blocks produced by `rpk` / `franz-go` / `librdkafka`.
+fn decompress_kafka_snappy(raw: &[u8], max_out: usize) -> Result<Vec<u8>, &'static str> {
+    if raw.len() >= 16 && &raw[..8] == XERIAL_SNAPPY_MAGIC {
+        let mut out = Vec::new();
+        let mut off = 16usize;
+        while off < raw.len() {
+            if off + 4 > raw.len() {
+                return Err("truncated xerial snappy chunk header");
+            }
+            let chunk_len =
+                u32::from_be_bytes([raw[off], raw[off + 1], raw[off + 2], raw[off + 3]]) as usize;
+            off += 4;
+            if chunk_len == 0 || off.saturating_add(chunk_len) > raw.len() {
+                return Err("invalid xerial snappy chunk length");
+            }
+            let remaining = max_out.saturating_sub(out.len());
+            let decoded = crate::sources::wire_protocols::snappy_decompress(
+                &raw[off..off + chunk_len],
+                remaining,
+            )?;
+            out.extend_from_slice(&decoded);
+            off += chunk_len;
+        }
+        return Ok(out);
+    }
+    crate::sources::wire_protocols::snappy_decompress(raw, max_out)
+}
+
 #[allow(clippy::too_many_lines)]
 fn extract_kafka_batch_records(records_bytes: &[u8]) -> (Vec<RawKafkaRecord>, Option<i64>) {
     let mut pos = 0usize;
@@ -289,6 +321,13 @@ fn extract_kafka_batch_records(records_bytes: &[u8]) -> (Vec<RawKafkaRecord>, Op
         let recs_slice = match attributes & 0x07 {
             0 => raw_recs,
             1 => match decompress_http_body("gzip", raw_recs, MAX_KAFKA_FRAME) {
+                Ok(b) => {
+                    decomp_buf = b;
+                    decomp_buf.as_slice()
+                }
+                Err(_) => continue,
+            },
+            2 => match decompress_kafka_snappy(raw_recs, MAX_KAFKA_FRAME) {
                 Ok(b) => {
                     decomp_buf = b;
                     decomp_buf.as_slice()
@@ -2769,5 +2808,66 @@ mod tests {
         fetch.extend_from_slice(&0i64.to_be_bytes()); // lso
         fetch.extend_from_slice(&i32::MAX.to_be_bytes()); // hostile aborted_txns count
         assert!(parse_kafka_fetch_response(&fetch).is_none());
+    }
+
+    #[test]
+    fn kafka_record_batch_v2_decodes_both_raw_snappy_and_xerial_framed_snappy() {
+        // Minimal valid single-record payload inside RecordBatch v2.
+        let mut recs = Vec::new();
+        let mut rec = vec![0u8, 0, 0, 1, 12]; // attrs, ts_delta, off_delta, key_len=-1, val_len=6
+        rec.extend_from_slice(b"snappy");
+        rec.push(0); // headers = 0
+        let rlen_zz = u8::try_from(rec.len() << 1).unwrap();
+        recs.push(rlen_zz);
+        recs.extend_from_slice(&rec);
+
+        // Encode uncompressed literal-only raw Snappy block: varint(len) + literal tag + bytes.
+        let mut raw_snappy = Vec::new();
+        raw_snappy.push(u8::try_from(recs.len()).unwrap());
+        raw_snappy.push(u8::try_from((recs.len() - 1) << 2).unwrap());
+        raw_snappy.extend_from_slice(&recs);
+
+        // Build Xerial-framed Snappy wrapper (`\x82SNAPPY\x00` + version 1 + compat 1 + chunk).
+        let mut xerial = Vec::new();
+        xerial.extend_from_slice(XERIAL_SNAPPY_MAGIC);
+        xerial.extend_from_slice(&1u32.to_be_bytes());
+        xerial.extend_from_slice(&1u32.to_be_bytes());
+        xerial.extend_from_slice(&u32::try_from(raw_snappy.len()).unwrap().to_be_bytes());
+        xerial.extend_from_slice(&raw_snappy);
+
+        for compressed in [&raw_snappy, &xerial] {
+            let mut batch = Vec::new();
+            batch.extend_from_slice(&42i64.to_be_bytes()); // base_offset
+            batch.extend_from_slice(&i32::try_from(49 + compressed.len()).unwrap().to_be_bytes());
+            batch.extend_from_slice(&0i32.to_be_bytes()); // leader epoch
+            batch.push(2); // magic
+            batch.extend_from_slice(&0i32.to_be_bytes()); // crc
+            batch.extend_from_slice(&2i16.to_be_bytes()); // attributes = codec 2 (Snappy)
+            batch.extend_from_slice(&0i32.to_be_bytes()); // last_offset_delta
+            batch.extend_from_slice(&1_700_000_000_000i64.to_be_bytes());
+            batch.extend_from_slice(&1_700_000_000_000i64.to_be_bytes());
+            batch.extend_from_slice(&(-1i64).to_be_bytes());
+            batch.extend_from_slice(&(-1i16).to_be_bytes());
+            batch.extend_from_slice(&(-1i32).to_be_bytes());
+            batch.extend_from_slice(&1i32.to_be_bytes());
+            batch.extend_from_slice(compressed);
+
+            let (parsed, next_off) = extract_kafka_batch_records(&batch);
+            assert_eq!(parsed.len(), 1);
+            assert_eq!(parsed[0].offset, 42);
+            assert_eq!(parsed[0].val, b"snappy");
+            assert_eq!(next_off, Some(43));
+        }
+
+        // Truncated/corrupt Xerial headers error cleanly without panicking.
+        let mut bad_xerial = XERIAL_SNAPPY_MAGIC.to_vec();
+        bad_xerial.extend_from_slice(&[0u8; 8]);
+        bad_xerial.extend_from_slice(&[0, 0]); // truncated 2-byte chunk len
+        assert!(decompress_kafka_snappy(&bad_xerial, 1024).is_err());
+
+        let mut bad_len = XERIAL_SNAPPY_MAGIC.to_vec();
+        bad_len.extend_from_slice(&[0u8; 8]);
+        bad_len.extend_from_slice(&999u32.to_be_bytes()); // out-of-bounds len
+        assert!(decompress_kafka_snappy(&bad_len, 1024).is_err());
     }
 }

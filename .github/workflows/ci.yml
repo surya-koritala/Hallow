@@ -65,6 +65,9 @@ jobs:
           helm template hallow deploy/helm/hallow/ \
             --set worker.mode=daemonset \
             --set leader.enabled=true \
+            --set leader.replicaCount=2 \
+            --set leader.ha.enabled=true \
+            --set leader.ha.storeUri=s3://example-bucket/hallow-ha \
             --set serviceMonitor.enabled=true >/dev/null
       - name: Validate Grafana overview dashboard JSON
         run: python3 -m json.tool deploy/grafana/hallow-overview-dashboard.json >/dev/null
@@ -74,6 +77,10 @@ jobs:
           bash -n scripts/check.sh
           bash -n scripts/demo_real_jaeger.sh
           bash -n scripts/live_backends_e2e.sh
+          bash -n scripts/live_sources_e2e.sh
+          bash -n scripts/live_resilience_and_auth_e2e.sh
+          bash -n scripts/ci_live_container_e2e.sh
+          bash -n benchmarks/aws/run_live_aws_services_e2e.sh
           bash -n scripts/soak_test.sh
 
   io-uring-check:
@@ -108,3 +115,17 @@ jobs:
         run: |
           cargo check --all-targets
           cargo test --lib sources::evtx
+
+  live-container-e2e:
+    name: Live Container E2E (ClickHouse, Loki, Redis, S3 HA & SIGKILL WAL)
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v7
+      - uses: dtolnay/rust-toolchain@1.97.1
+      - name: Build hallow binary for live container E2E
+        run: cargo build --bin hallow
+      - name: Run real multi-container live E2E suite
+        env:
+          HALLOW_BIN: ./target/debug/hallow
+        run: ./scripts/ci_live_container_e2e.sh

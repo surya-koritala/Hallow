@@ -2636,7 +2636,7 @@ fn process_log_shard_batch(
     metrics: &RuntimeMetrics,
 ) {
     let active = tx_ctx.is_active();
-    let clock_ms = now_ns / 1_000_000;
+    let clock_ms = crate::sources::unix_now_ns() / 1_000_000;
     let res = scan_export_logs_request(&batch.payload, |log| {
         if !active {
             folder.ingest_log(&log, now_ns, &mut |ev| {
