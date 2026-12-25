@@ -18,8 +18,8 @@ jobs:
     name: Rust Check & Coverage (>=95%)
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
-      - uses: dtolnay/rust-toolchain@1.97.1
+      - uses: actions/checkout@v7
+      - uses: dtolnay/rust-toolchain@1.120.0
         with:
           components: rustfmt, clippy, llvm-tools-preview
       - uses: taiki-e/install-action@cargo-llvm-cov
@@ -32,8 +32,8 @@ jobs:
     name: Embedded Web Console (TypeScript + Bundle Sync)
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-node@v4
+      - uses: actions/checkout@v7
+      - uses: actions/setup-node@v7
         with:
           node-version: "22"
           cache: npm
@@ -51,7 +51,7 @@ jobs:
     name: Helm Lint & Shell Scripts
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       - uses: azure/setup-helm@v5
       - name: Lint and template Helm chart (default + umbrella matrices)
         run: |
@@ -80,8 +80,8 @@ jobs:
     name: Optional Linux io_uring Transport
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
-      - uses: dtolnay/rust-toolchain@1.97.1
+      - uses: actions/checkout@v7
+      - uses: dtolnay/rust-toolchain@1.120.0
       - name: Build and differentially test --features io-uring on Linux
         run: cargo test --lib --features io-uring io_uring_transport
 
@@ -89,8 +89,8 @@ jobs:
     name: Optional FIPS 140-3 Crypto Profile
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
-      - uses: dtolnay/rust-toolchain@1.97.1
+      - uses: actions/checkout@v7
+      - uses: dtolnay/rust-toolchain@1.120.0
       - name: Ensure AWS-LC FIPS build toolchain (cmake, go, clang, libclang)
         run: |
           sudo apt-get update -qq
