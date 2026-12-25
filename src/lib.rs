@@ -20,6 +20,7 @@ pub mod io_uring_transport;
 pub mod k8s_enrich;
 pub mod logs;
 pub mod lookup;
+pub mod migrate;
 pub mod obslog;
 pub mod otlp_json;
 pub mod pii;
@@ -176,6 +177,20 @@ enum Command {
         #[arg(short, long)]
         config: Option<PathBuf>,
         /// Emit machine-readable JSON instead of human-readable text.
+        #[arg(long)]
+        json: bool,
+    },
+    /// Convert a Vector TOML, `OpenTelemetry` Collector YAML, or Fluent Bit INI config into validated `hallow.toml`.
+    Migrate {
+        /// Source format (`vector`, `otel`, or `fluent-bit`).
+        #[arg(long)]
+        from: String,
+        /// Input configuration file path.
+        input: PathBuf,
+        /// Optional output file path (writes generated TOML to stdout if omitted).
+        #[arg(short, long)]
+        output: Option<PathBuf>,
+        /// Emit machine-readable migration summary JSON to stdout (requires `-o` or writes summary only).
         #[arg(long)]
         json: bool,
     },
@@ -343,6 +358,66 @@ fn run_doctor_cli<W: Write, E: Write>(
     }
 }
 
+fn run_migrate_cli<W: Write, E: Write>(
+    from: &str,
+    input: &std::path::Path,
+    output: Option<&PathBuf>,
+    json: bool,
+    stdout: &mut W,
+    stderr: &mut E,
+) -> ExitCode {
+    let Some(source) = migrate::MigrateSource::parse(from) else {
+        let _ = writeln!(
+            stderr,
+            "unsupported --from '{from}' (expected vector, otel, or fluent-bit)"
+        );
+        return ExitCode::from(2);
+    };
+    let raw = match std::fs::read_to_string(input) {
+        Ok(s) => s,
+        Err(err) => {
+            let _ = writeln!(stderr, "failed to read '{}': {err}", input.display());
+            return ExitCode::from(2);
+        }
+    };
+    let report = match migrate::migrate_config(source, &raw) {
+        Ok(r) => r,
+        Err(err) => {
+            let _ = writeln!(stderr, "migration failed: {err}");
+            return ExitCode::from(2);
+        }
+    };
+    if let Some(out_path) = output {
+        if let Err(err) = std::fs::write(out_path, &report.toml) {
+            let _ = writeln!(stderr, "failed to write '{}': {err}", out_path.display());
+            return ExitCode::FAILURE;
+        }
+        let msg = if json {
+            report.to_summary_json()
+        } else {
+            format!(
+                "migrated {} config to '{}' (sources={}, destinations={}, transforms={}, warnings={})",
+                source.as_str(),
+                out_path.display(),
+                report.mapped_sources,
+                report.mapped_destinations,
+                report.mapped_transforms,
+                report.warnings.len()
+            )
+        };
+        if writeln!(stdout, "{msg}").is_err() {
+            return ExitCode::FAILURE;
+        }
+    } else if json {
+        if writeln!(stdout, "{}", report.to_summary_json()).is_err() {
+            return ExitCode::FAILURE;
+        }
+    } else if write!(stdout, "{}", report.toml).is_err() {
+        return ExitCode::FAILURE;
+    }
+    ExitCode::SUCCESS
+}
+
 /// Minimal CLI entrypoint invoked by `main` and testable end-to-end.
 pub fn run<I, W, E>(args: I, stdout: &mut W, stderr: &mut E) -> ExitCode
 where
@@ -392,6 +467,12 @@ where
             }
         },
         Command::Doctor { config, json } => run_doctor_cli(config.as_ref(), json, stdout, stderr),
+        Command::Migrate {
+            from,
+            input,
+            output,
+            json,
+        } => run_migrate_cli(&from, &input, output.as_ref(), json, stdout, stderr),
         Command::Replay(args) => run_replay_cli(*args, stdout, stderr),
         Command::Leader(args) => run_leader_cli(*args, stdout, stderr),
         Command::Run { config } => {
@@ -592,6 +673,110 @@ mod tests {
                 .unwrap()
                 .contains("failed to read config")
         );
+    }
+
+    #[test]
+    fn migrate_cli_converts_vector_config_and_handles_errors() {
+        let dir = std::env::temp_dir().join(format!("hallow-cli-migrate-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let in_path = dir.join("vector.toml");
+        let out_path = dir.join("hallow.toml");
+        fs::write(
+            &in_path,
+            "[sources.sys]\ntype = \"syslog\"\naddress = \"0.0.0.0:5140\"\nmode = \"tcp\"\n[sinks.ch]\ntype = \"clickhouse\"\nendpoint = \"http://127.0.0.1:8123\"\ndatabase = \"default\"\ntable = \"logs\"\n",
+        )
+        .unwrap();
+
+        let mut out = Vec::new();
+        let mut err = Vec::new();
+        assert_eq!(
+            run(
+                os_args(&[
+                    "hallow",
+                    "migrate",
+                    "--from",
+                    "vector",
+                    in_path.to_str().unwrap(),
+                    "-o",
+                    out_path.to_str().unwrap(),
+                    "--json"
+                ]),
+                &mut out,
+                &mut err
+            ),
+            ExitCode::SUCCESS
+        );
+        assert!(
+            String::from_utf8(out)
+                .unwrap()
+                .contains("\"mapped_destinations\":1")
+        );
+        let generated = fs::read_to_string(&out_path).unwrap();
+        assert!(HallowConfig::from_toml_str(&generated).is_ok());
+
+        // Stdout mode (no -o)
+        let mut out = Vec::new();
+        let mut err = Vec::new();
+        assert_eq!(
+            run(
+                os_args(&[
+                    "hallow",
+                    "migrate",
+                    "--from",
+                    "vector",
+                    in_path.to_str().unwrap()
+                ]),
+                &mut out,
+                &mut err
+            ),
+            ExitCode::SUCCESS
+        );
+        assert!(HallowConfig::from_toml_str(&String::from_utf8(out).unwrap()).is_ok());
+
+        // Bad --from
+        let mut out = Vec::new();
+        let mut err = Vec::new();
+        assert_eq!(
+            run(
+                os_args(&[
+                    "hallow",
+                    "migrate",
+                    "--from",
+                    "unknown",
+                    in_path.to_str().unwrap()
+                ]),
+                &mut out,
+                &mut err
+            ),
+            ExitCode::from(2)
+        );
+        assert!(
+            String::from_utf8(err)
+                .unwrap()
+                .contains("unsupported --from")
+        );
+
+        // Missing input file
+        let mut out = Vec::new();
+        let mut err = Vec::new();
+        assert_eq!(
+            run(
+                os_args(&[
+                    "hallow",
+                    "migrate",
+                    "--from",
+                    "otel",
+                    "/nonexistent/otel.yaml"
+                ]),
+                &mut out,
+                &mut err
+            ),
+            ExitCode::from(2)
+        );
+        assert!(String::from_utf8(err).unwrap().contains("failed to read"));
+
+        let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]

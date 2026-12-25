@@ -2,6 +2,13 @@
 
 All notable changes to **Hallow** are documented in this file.
 
+## [0.18.0] - 2026-12-25
+### Added
+- **Supply-Chain Signing, OS Packaging & OCI Helm Charts (`.github/workflows/release.yml`, `deploy/`):** Keyless Cosign signing for multi-arch GHCR Distroless images and all release archives/packages (`.sigstore.json`), GitHub SLSA Build Provenance attestations (`actions/attest-build-provenance`), CycloneDX SBOM (`hallow-v*.cdx.json`), native `.deb` & `.rpm` Linux packages (`deploy/nfpm.yaml`) with hardened `systemd` unit (`deploy/systemd/hallow.service`), OCI Helm chart publishing (`oci://ghcr.io/surya-koritala/charts/hallow`), SHA-256-stamped Homebrew formula (`deploy/homebrew/hallow.rb`), and CI `cargo package --locked` verification.
+- **Draft 2020-12 Config JSON Schema & Parity Tests (`docs/schema/hallow-config.schema.json`, `tests/schema_parity.rs`):** Full IDE autocompletion/validation schema covering all 17 `HallowConfig` sections, 19 sources, 23 destination kinds, and 38 transform steps with automated CI parity tests against `deploy/hallow.example.toml` and all 8 built-in Solution Packs.
+- **Pure-Rust Config Migration CLI (`src/migrate.rs`, `hallow migrate`):** Converts Vector TOML (including automatic `buffer.type = "disk"` → persistent FIFO WAL), OpenTelemetry Collector YAML (`receivers`/`processors`/`exporters`), and Fluent Bit INI (`[INPUT]`/`[FILTER]`/`[OUTPUT]`) directly into strictly validated `hallow.toml`, plus documented `v0.x` evolution rules in `docs/COMPATIBILITY_POLICY.md`.
+- **GitHub Pages Documentation & Migration Site (`docs-site/`, `.github/workflows/docs.yml`):** Editorial static site deployed to `https://surya-koritala.github.io/Hallow/` featuring tabbed multi-OS installation, Cribl Stream & Vector migration guides, an interactive container memory & sizing calculator backed by Hallow's empirical `512 MiB` cgroup rule, CLI/schema reference, `Cmd+K` instant offline search, Light/Dark modes, and the complete verified Proof & Security Ledger.
+
 ## [0.17.0] - 2026-12-25
 ### Added
 - **Real-Vendor Sources & Wire Protocol Live E2E (`scripts/live_sources_e2e.sh`):** Live Docker proof across real Elastic Filebeat 8.17 (`Lumberjack v2` zlib → ClickHouse 25.1 `RowBinary` with 0 PII leaks), Fluent Bit 3.2 (`MessagePack Forward` + ACK → OpenSearch 2.18 `_bulk`), OpenTelemetry Collector 0.120 (`OTLP gRPC` + `HTTP Protobuf` + `HTTP JSON`) & Prometheus 3.2 (`Snappy Remote Write`) → Jaeger 2.4 + Grafana Loki 3.3 + VictoriaMetrics 1.110, Redpanda 24.3 + Schema Registry (binary Apache Avro + Snappy `RecordBatch v2` → Kafka Zstd sink), and NATS JetStream 2.11 round-trip.

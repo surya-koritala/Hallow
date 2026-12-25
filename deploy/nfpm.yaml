@@ -1,0 +1,26 @@
+name: hallow
+arch: "${ARCH}"
+platform: linux
+version: "${VERSION}"
+section: net
+priority: optional
+maintainer: "Hallow Maintainers"
+description: "Ultra-fast telemetry router that cuts observability & SIEM bills up to 95%."
+homepage: "https://github.com/surya-koritala/Hallow"
+license: "Apache-2.0"
+
+contents:
+  - src: "${BIN_PATH}"
+    dst: /usr/bin/hallow
+    expand: true
+    file_info:
+      mode: 0755
+  - src: deploy/hallow.example.toml
+    dst: /etc/hallow/hallow.toml
+    type: config|noreplace
+    file_info:
+      mode: 0644
+  - src: deploy/systemd/hallow.service
+    dst: /usr/lib/systemd/system/hallow.service
+    file_info:
+      mode: 0644

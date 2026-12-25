@@ -8,6 +8,8 @@ on:
 permissions:
   contents: write
   packages: write
+  id-token: write
+  attestations: write
 
 jobs:
   check:
@@ -19,10 +21,12 @@ jobs:
         run: |
           TAG_VER="${GITHUB_REF_NAME#v}"
           CARGO_VER="$(awk -F'"' '/^version =/{print $2; exit}' Cargo.toml)"
+          CHART_VER="$(awk '/^version:/{gsub(/"/,"",$2); print $2; exit}' deploy/helm/hallow/Chart.yaml)"
           HELM_VER="$(awk '/^appVersion:/{gsub(/"/,"",$2); print $2; exit}' deploy/helm/hallow/Chart.yaml)"
           VALUES_VER="$(awk '/^  tag:/{gsub(/"/,"",$2); print $2; exit}' deploy/helm/hallow/values.yaml)"
-          echo "Tag: ${TAG_VER} | Cargo: ${CARGO_VER} | Helm: ${HELM_VER} | Values: ${VALUES_VER}"
+          echo "Tag: ${TAG_VER} | Cargo: ${CARGO_VER} | Chart: ${CHART_VER} | Helm: ${HELM_VER} | Values: ${VALUES_VER}"
           test "${TAG_VER}" = "${CARGO_VER}"
+          test "${TAG_VER}" = "${CHART_VER}"
           test "${TAG_VER}" = "${HELM_VER}"
           test "${TAG_VER}" = "${VALUES_VER}"
       - uses: dtolnay/rust-toolchain@1.97.1
@@ -41,9 +45,13 @@ jobs:
           - target: x86_64-unknown-linux-gnu
             os: ubuntu-latest
             artifact: hallow-linux-amd64
+            deb_arch: amd64
+            rpm_arch: x86_64
           - target: aarch64-unknown-linux-gnu
             os: ubuntu-24.04-arm
             artifact: hallow-linux-arm64
+            deb_arch: arm64
+            rpm_arch: aarch64
           - target: aarch64-apple-darwin
             os: macos-latest
             artifact: hallow-darwin-arm64
@@ -60,23 +68,57 @@ jobs:
         if: runner.os != 'Windows'
         run: |
           mkdir -p dist
-          cp target/${{ matrix.target }}/release/hallow dist/hallow
-          tar -czf dist/${{ matrix.artifact }}.tar.gz -C dist hallow
-          (cd dist && sha256sum ${{ matrix.artifact }}.tar.gz > ${{ matrix.artifact }}.tar.gz.sha256)
+          tar -czf "dist/${{ matrix.artifact }}.tar.gz" -C "target/${{ matrix.target }}/release" hallow
+          (cd dist && sha256sum "${{ matrix.artifact }}.tar.gz" > "${{ matrix.artifact }}.tar.gz.sha256")
+      - name: Package native .deb and .rpm + SHA-256 (Linux)
+        if: runner.os == 'Linux'
+        run: |
+          VER="${GITHUB_REF_NAME#v}"
+          NFPM_VER="2.41.2"
+          case "$(uname -m)" in
+            x86_64)
+              NFPM_ARCH="x86_64"
+              NFPM_SHA="e763ba82cc844c0084b66a386ccaff801b3e655a5bb20d222c3329880ff2e958"
+              ;;
+            aarch64)
+              NFPM_ARCH="arm64"
+              NFPM_SHA="985496acee0bc6d7fdb2a41f94208120a7cf025e37446286c4aaa0988a18f268"
+              ;;
+            *)
+              echo "Unsupported Linux architecture: $(uname -m)" >&2
+              exit 1
+              ;;
+          esac
+          NFPM_TGZ="nfpm_${NFPM_VER}_Linux_${NFPM_ARCH}.tar.gz"
+          curl -fsSL "https://github.com/goreleaser/nfpm/releases/download/v${NFPM_VER}/${NFPM_TGZ}" -o "/tmp/${NFPM_TGZ}"
+          echo "${NFPM_SHA}  /tmp/${NFPM_TGZ}" | sha256sum -c -
+          tar -xzf "/tmp/${NFPM_TGZ}" -C /tmp nfpm
+          chmod +x /tmp/nfpm
+
+          DEB_FILE="hallow_${VER}_${{ matrix.deb_arch }}.deb"
+          RPM_FILE="hallow-${VER}.${{ matrix.rpm_arch }}.rpm"
+          BIN_PATH="target/${{ matrix.target }}/release/hallow"
+
+          VERSION="${VER}" ARCH="${{ matrix.deb_arch }}" BIN_PATH="${BIN_PATH}" \
+            /tmp/nfpm package --config deploy/nfpm.yaml --packager deb --target "dist/${DEB_FILE}"
+          VERSION="${VER}" ARCH="${{ matrix.rpm_arch }}" BIN_PATH="${BIN_PATH}" \
+            /tmp/nfpm package --config deploy/nfpm.yaml --packager rpm --target "dist/${RPM_FILE}"
+
+          (cd dist && sha256sum "${DEB_FILE}" > "${DEB_FILE}.sha256")
+          (cd dist && sha256sum "${RPM_FILE}" > "${RPM_FILE}.sha256")
       - name: Package zip + SHA-256 (Windows)
         if: runner.os == 'Windows'
         shell: pwsh
         run: |
           New-Item -ItemType Directory -Force -Path dist | Out-Null
-          Copy-Item "target/${{ matrix.target }}/release/hallow.exe" "dist/hallow.exe"
-          Compress-Archive -Path "dist/hallow.exe" -DestinationPath "dist/${{ matrix.artifact }}.zip" -Force
+          Compress-Archive -Path "target/${{ matrix.target }}/release/hallow.exe" -DestinationPath "dist/${{ matrix.artifact }}.zip" -Force
           $hash = (Get-FileHash -Algorithm SHA256 "dist/${{ matrix.artifact }}.zip").Hash.ToLowerInvariant()
           $shaPath = Join-Path (Get-Location) "dist/${{ matrix.artifact }}.zip.sha256"
           [System.IO.File]::WriteAllText($shaPath, "$hash  ${{ matrix.artifact }}.zip`n")
       - uses: actions/upload-artifact@v7
         with:
           name: ${{ matrix.artifact }}
-          path: dist/${{ matrix.artifact }}.*
+          path: dist/*
 
   docker-build:
     name: Build Distroless Image (${{ matrix.arch }})
@@ -111,7 +153,7 @@ jobs:
           cache-to: type=gha,scope=docker-${{ matrix.arch }},mode=max
 
   docker-manifest:
-    name: Publish Multi-Arch GHCR Manifest
+    name: Publish & Sign Multi-Arch GHCR Manifest
     needs: docker-build
     runs-on: ubuntu-latest
     steps:
@@ -122,6 +164,7 @@ jobs:
           username: ${{ github.actor }}
           password: ${{ secrets.GITHUB_TOKEN }}
       - name: Create and push multi-arch manifest list
+        id: manifest
         run: |
           TAG="${GITHUB_REF_NAME}"
           VER="${TAG#v}"
@@ -131,16 +174,143 @@ jobs:
             -t "ghcr.io/surya-koritala/hallow:latest" \
             "ghcr.io/surya-koritala/hallow:${TAG}-amd64" \
             "ghcr.io/surya-koritala/hallow:${TAG}-arm64"
+          DIGEST="$(docker buildx imagetools inspect "ghcr.io/surya-koritala/hallow:${TAG}" --format '{{.Manifest.Digest}}')"
+          echo "Multi-arch manifest digest: ${DIGEST}"
+          case "${DIGEST}" in
+            sha256:*) ;;
+            *) echo "Unexpected manifest digest: ${DIGEST}" >&2; exit 1 ;;
+          esac
+          echo "digest=${DIGEST}" >> "${GITHUB_OUTPUT}"
+      - name: Install Cosign
+        uses: sigstore/cosign-installer@v3
+      - name: Keyless Cosign sign multi-arch container image
+        env:
+          DIGEST: ${{ steps.manifest.outputs.digest }}
+        run: cosign sign --yes "ghcr.io/surya-koritala/hallow@${DIGEST}"
+      - name: Attest SLSA Build Provenance for multi-arch container image
+        uses: actions/attest-build-provenance@v2
+        with:
+          subject-name: ghcr.io/surya-koritala/hallow
+          subject-digest: ${{ steps.manifest.outputs.digest }}
+          push-to-registry: true
 
-  publish:
-    needs: [check, build, docker-manifest]
+  helm-oci:
+    name: Publish OCI Helm Chart
+    needs: check
     runs-on: ubuntu-latest
     steps:
+      - uses: actions/checkout@v7
+      - uses: azure/setup-helm@v5
+      - name: Log in to GHCR OCI registry
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: echo "${GITHUB_TOKEN}" | helm registry login ghcr.io --username "${GITHUB_ACTOR}" --password-stdin
+      - name: Package and push OCI Helm chart
+        run: |
+          VER="${GITHUB_REF_NAME#v}"
+          mkdir -p dist-helm
+          helm lint deploy/helm/hallow/
+          helm package deploy/helm/hallow/ --version "${VER}" --app-version "${VER}" --destination dist-helm
+          CHART_TGZ="dist-helm/hallow-${VER}.tgz"
+          test -f "${CHART_TGZ}"
+          (cd dist-helm && sha256sum "hallow-${VER}.tgz" > "hallow-${VER}.tgz.sha256")
+          helm push "${CHART_TGZ}" oci://ghcr.io/surya-koritala/charts
+      - uses: actions/upload-artifact@v7
+        with:
+          name: hallow-helm-chart
+          path: dist-helm/hallow-*
+
+  publish:
+    name: Sign, Attest & Publish Release Assets
+    needs: [check, build, docker-manifest, helm-oci]
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - name: Prepare CycloneDX SBOM directory
+        run: mkdir -p sbom
+      - name: Generate CycloneDX SBOM
+        uses: anchore/sbom-action@v0
+        with:
+          path: .
+          format: cyclonedx-json
+          output-file: sbom/hallow-${{ github.ref_name }}.cdx.json
+          upload-artifact: false
+          upload-release-assets: false
       - uses: actions/download-artifact@v8
         with:
           pattern: hallow-*
           path: dist
           merge-multiple: true
+      - name: Stage CycloneDX SBOM in dist
+        run: mv "sbom/hallow-${GITHUB_REF_NAME}.cdx.json" dist/
+      - name: Generate Homebrew formula (dist/hallow.rb)
+        run: |
+          python3 - <<'PY'
+          import os, pathlib, re
+
+          tag = os.environ["GITHUB_REF_NAME"]
+          ver = tag.removeprefix("v")
+
+          def read_sha(name: str) -> str:
+              text = pathlib.Path("dist", f"{name}.sha256").read_text().strip()
+              sha = text.split()[0]
+              assert len(sha) == 64 and all(c in "0123456789abcdef" for c in sha), f"Invalid sha256 for {name}: {sha}"
+              return sha
+
+          darwin_arm64 = read_sha("hallow-darwin-arm64.tar.gz")
+          linux_arm64 = read_sha("hallow-linux-arm64.tar.gz")
+          linux_amd64 = read_sha("hallow-linux-amd64.tar.gz")
+
+          formula = pathlib.Path("deploy/homebrew/hallow.rb").read_text()
+          formula, v_count = re.subn(
+              r'(^\s*version\s+")[^"]+(")',
+              rf'\g<1>{ver}\g<2>',
+              formula,
+              count=1,
+              flags=re.MULTILINE,
+          )
+          assert v_count == 1, "Failed to stamp formula version"
+          formula, u_count = re.subn(
+              r'(https://github\.com/surya-koritala/Hallow/releases/download/)v[^/]+(/hallow-)',
+              rf'\g<1>v{ver}\g<2>',
+              formula,
+          )
+          assert u_count == 3, f"Expected 3 formula URLs, stamped {u_count}"
+          for artifact, sha in [
+              ("hallow-darwin-arm64.tar.gz", darwin_arm64),
+              ("hallow-linux-arm64.tar.gz", linux_arm64),
+              ("hallow-linux-amd64.tar.gz", linux_amd64),
+          ]:
+              pattern = rf'(url\s+"[^"]*/{re.escape(artifact)}"\n\s*sha256\s+")[^"]+(")'
+              formula, count = re.subn(pattern, rf'\g<1>{sha}\g<2>', formula, count=1)
+              assert count == 1, f"Failed to stamp sha256 for {artifact}"
+
+          out = pathlib.Path("dist/hallow.rb")
+          out.write_text(formula)
+          print(f"Generated {out} for v{ver}")
+          PY
+          ruby -c dist/hallow.rb
+      - name: Install Cosign
+        uses: sigstore/cosign-installer@v3
+      - name: Keyless Cosign sign release archives and OS packages
+        run: |
+          shopt -s nullglob
+          SIGNED=0
+          for f in dist/*.tar.gz dist/*.zip dist/*.deb dist/*.rpm dist/*.tgz; do
+            echo "Signing ${f}..."
+            cosign sign-blob --yes --bundle "${f}.sigstore.json" "${f}"
+            SIGNED=$((SIGNED + 1))
+          done
+          test "${SIGNED}" -gt 0
+      - name: Attest SLSA Build Provenance for release archives and OS packages
+        uses: actions/attest-build-provenance@v2
+        with:
+          subject-path: |
+            dist/hallow-*.tar.gz
+            dist/hallow-*.zip
+            dist/hallow_*.deb
+            dist/hallow-*.rpm
+            dist/hallow-*.tgz
       - uses: softprops/action-gh-release@v3
         with:
           generate_release_notes: true

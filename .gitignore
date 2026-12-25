@@ -3,6 +3,8 @@
 /fuzz/target
 /examples/otel-sdk-demo/target
 ui/node_modules/
+docs-site/node_modules/
+docs-site/dist/
 
 # Fuzzing & benchmark caches
 /.cache

@@ -1,0 +1,3422 @@
+#![forbid(unsafe_code)]
+//! Pure-Rust configuration migration engine (`hallow migrate`).
+//!
+//! Converts existing telemetry agent configurations from:
+//! - **Vector** (`TOML`, parsed via `toml::Value`)
+//! - **`OpenTelemetry` Collector** (`YAML`, parsed via a built-in indentation-aware parser)
+//! - **`Fluent Bit`** (`INI` `[INPUT]` / `[FILTER]` / `[OUTPUT]` sections)
+//!
+//! into clean, idiomatic `hallow.toml` configurations. Every emitted document is
+//! validated through [`crate::config::HallowConfig::from_toml_str`] before returning,
+//! guaranteeing that `hallow migrate` never produces an invalid configuration.
+
+use crate::config::HallowConfig;
+use crate::destinations::push_json_str;
+use std::collections::BTreeSet;
+use std::fmt::Write as _;
+use std::net::SocketAddr;
+
+/// Supported external telemetry agent configuration formats.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MigrateSource {
+    /// Vector TOML configuration (`[sources.*]`, `[transforms.*]`, `[sinks.*]`).
+    Vector,
+    /// `OpenTelemetry` Collector YAML (`receivers:`, `processors:`, `exporters:`).
+    Otel,
+    /// `Fluent Bit` classic INI (`[INPUT]`, `[FILTER]`, `[OUTPUT]`).
+    FluentBit,
+}
+
+impl MigrateSource {
+    /// Parse a CLI format identifier (`vector`, `otel`, `fluent-bit`, and common aliases).
+    pub fn parse(raw: &str) -> Option<Self> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "vector" => Some(Self::Vector),
+            "otel" | "otel-collector" | "otel_collector" | "opentelemetry" => Some(Self::Otel),
+            "fluent-bit" | "fluentbit" | "fluent_bit" => Some(Self::FluentBit),
+            _ => None,
+        }
+    }
+
+    /// Canonical lowercase CLI string identifier for this migration format.
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Vector => "vector",
+            Self::Otel => "otel",
+            Self::FluentBit => "fluent-bit",
+        }
+    }
+}
+
+/// Result of migrating an external agent configuration to `hallow.toml`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MigrateReport {
+    /// Validated `hallow.toml` document ready to write to disk or pass to `hallow validate`.
+    pub toml: String,
+    /// Human-readable warnings for unmapped plugins, manual review items, or secret best practices.
+    pub warnings: Vec<String>,
+    /// Number of external sources/receivers/inputs mapped.
+    pub mapped_sources: usize,
+    /// Number of external sinks/exporters/outputs mapped (including `[cold_tap]` and `[hot_export]`).
+    pub mapped_destinations: usize,
+    /// Number of external transforms/processors/filters mapped.
+    pub mapped_transforms: usize,
+}
+
+impl MigrateReport {
+    /// Render a machine-readable JSON summary of migration counts and warnings.
+    pub fn to_summary_json(&self) -> String {
+        let mut out = String::with_capacity(128 + self.warnings.len() * 48);
+        let _ = write!(
+            out,
+            "{{\"mapped_sources\":{},\"mapped_destinations\":{},\"mapped_transforms\":{},\"warnings\":[",
+            self.mapped_sources, self.mapped_destinations, self.mapped_transforms
+        );
+        for (i, warning) in self.warnings.iter().enumerate() {
+            if i > 0 {
+                out.push(',');
+            }
+            push_json_str(&mut out, warning);
+        }
+        out.push_str("]}");
+        out
+    }
+}
+
+/// Migrate a Vector TOML, `OpenTelemetry` Collector YAML, or `Fluent Bit` INI configuration
+/// into a strictly validated `hallow.toml` document.
+///
+/// # Errors
+/// Returns an error string if the input is empty, syntactically malformed for `source`,
+/// or if the generated configuration fails [`HallowConfig::from_toml_str`].
+pub fn migrate_config(source: MigrateSource, input: &str) -> Result<MigrateReport, String> {
+    if input.trim().is_empty() {
+        return Err(format!(
+            "cannot migrate empty {} configuration",
+            source.as_str()
+        ));
+    }
+
+    let mut ir = MigratedConfig::new(source);
+    match source {
+        MigrateSource::Vector => migrate_vector(input, &mut ir)?,
+        MigrateSource::Otel => migrate_otel(input, &mut ir)?,
+        MigrateSource::FluentBit => migrate_fluent_bit(input, &mut ir)?,
+    }
+
+    let toml = ir.render_toml();
+    HallowConfig::from_toml_str(&toml)
+        .map_err(|err| format!("internal migration validation error: {err}"))?;
+
+    Ok(MigrateReport {
+        toml,
+        warnings: ir.warnings,
+        mapped_sources: ir.mapped_sources,
+        mapped_destinations: ir.mapped_destinations,
+        mapped_transforms: ir.mapped_transforms,
+    })
+}
+
+// ============================================================================
+// Shared Intermediate Representation & Safe TOML Renderer
+// ============================================================================
+
+#[derive(Debug, Default)]
+struct MigratedSyslog {
+    udp_addr: String,
+    tcp_addr: String,
+    default_service: String,
+}
+
+#[derive(Debug, Default)]
+struct MigratedHttp {
+    addr: String,
+    splunk_hec_token_env: String,
+    datadog_api_key_env: String,
+}
+
+#[derive(Debug, Default)]
+struct MigratedKafka {
+    enabled: bool,
+    brokers: Vec<String>,
+    topics: Vec<String>,
+    consumer_group: String,
+    start_offset: String,
+}
+
+#[derive(Debug, Default)]
+struct MigratedFiles {
+    enabled: bool,
+    paths: Vec<String>,
+    checkpoint_path: String,
+    multiline: bool,
+}
+
+#[derive(Debug, Default)]
+struct MigratedStatsd {
+    udp_addr: String,
+    tcp_addr: String,
+}
+
+#[derive(Debug, Default)]
+struct MigratedFluent {
+    addr: String,
+}
+
+#[derive(Debug, Default)]
+struct MigratedNats {
+    enabled: bool,
+    addr: String,
+    subjects: Vec<String>,
+}
+
+#[derive(Debug, Default)]
+struct MigratedColdTap {
+    destination: String,
+    region: String,
+    endpoint: String,
+}
+
+#[derive(Debug, Default)]
+struct MigratedHotExport {
+    endpoint: String,
+    protocol: String,
+    headers: Vec<(String, String)>,
+}
+
+#[derive(Debug)]
+enum MigratedStep {
+    ParseJson,
+    Filter { expr: String, drop_on_false: bool },
+    Set { field: String, value: String },
+    Rename { from: String, to: String },
+    CopyField { from: String, to: String },
+    DropFields { fields: Vec<String> },
+    Correlate { key_field: String },
+}
+
+#[derive(Debug)]
+struct MigratedPipeline {
+    name: String,
+    steps: Vec<MigratedStep>,
+}
+
+#[derive(Debug, Default)]
+struct MigratedDest {
+    name: String,
+    kind: &'static str,
+    endpoint: String,
+    brokers: Vec<String>,
+    database: String,
+    table: String,
+    index: String,
+    topic: String,
+    compression: String,
+    token: String,
+    token_env: String,
+    username: String,
+    password: String,
+    password_env: String,
+    wal_mode: &'static str,
+    wal_dir: String,
+    wal_max_bytes: &'static str,
+}
+
+#[derive(Debug)]
+struct MigratedConfig {
+    source: MigrateSource,
+    grpc_addr: Option<String>,
+    http_addr: Option<String>,
+    ingress_notes: Vec<String>,
+    max_trace_mem: Option<String>,
+    decision_wait: Option<String>,
+    keep_errors: Option<bool>,
+    latency_threshold: Option<String>,
+    probabilistic_rate: Option<String>,
+    target_traces_per_sec: Option<u32>,
+    hot_export: Option<MigratedHotExport>,
+    cold_tap: Option<MigratedColdTap>,
+    syslog: Option<MigratedSyslog>,
+    http: Option<MigratedHttp>,
+    kafka: Option<MigratedKafka>,
+    files: Option<MigratedFiles>,
+    statsd: Option<MigratedStatsd>,
+    fluent: Option<MigratedFluent>,
+    nats: Option<MigratedNats>,
+    pipelines: Vec<MigratedPipeline>,
+    destinations: Vec<MigratedDest>,
+    used_dest_names: BTreeSet<String>,
+    used_pipe_names: BTreeSet<String>,
+    warnings: Vec<String>,
+    mapped_sources: usize,
+    mapped_destinations: usize,
+    mapped_transforms: usize,
+}
+
+impl MigratedConfig {
+    const fn new(source: MigrateSource) -> Self {
+        Self {
+            source,
+            grpc_addr: None,
+            http_addr: None,
+            ingress_notes: Vec::new(),
+            max_trace_mem: None,
+            decision_wait: None,
+            keep_errors: None,
+            latency_threshold: None,
+            probabilistic_rate: None,
+            target_traces_per_sec: None,
+            hot_export: None,
+            cold_tap: None,
+            syslog: None,
+            http: None,
+            kafka: None,
+            files: None,
+            statsd: None,
+            fluent: None,
+            nats: None,
+            pipelines: Vec::new(),
+            destinations: Vec::new(),
+            used_dest_names: BTreeSet::new(),
+            used_pipe_names: BTreeSet::new(),
+            warnings: Vec::new(),
+            mapped_sources: 0,
+            mapped_destinations: 0,
+            mapped_transforms: 0,
+        }
+    }
+
+    fn unique_dest_name(&mut self, raw: &str) -> String {
+        let base = sanitize_ident(raw, "dest");
+        if self.used_dest_names.insert(base.clone()) {
+            return base;
+        }
+        for suffix in 2u32..10_000 {
+            let candidate = format!("{base}_{suffix}");
+            if self.used_dest_names.insert(candidate.clone()) {
+                return candidate;
+            }
+        }
+        base
+    }
+
+    fn unique_pipe_name(&mut self, raw: &str) -> String {
+        let base = sanitize_ident(raw, "pipeline");
+        if self.used_pipe_names.insert(base.clone()) {
+            return base;
+        }
+        for suffix in 2u32..10_000 {
+            let candidate = format!("{base}_{suffix}");
+            if self.used_pipe_names.insert(candidate.clone()) {
+                return candidate;
+            }
+        }
+        base
+    }
+
+    fn set_ingress_grpc(&mut self, raw: &str) {
+        let Some(addr) = normalize_socket_addr(raw, 4317) else {
+            self.warnings.push(format!(
+                "could not parse OTLP gRPC address '{raw}'; keeping default ingress.grpc_addr"
+            ));
+            return;
+        };
+        if addr_port(&addr) == Some(9090) || self.http_addr.as_deref() == Some(addr.as_str()) {
+            self.warnings.push(format!(
+                "OTLP gRPC address '{addr}' collides with another listener; keeping default 0.0.0.0:4317"
+            ));
+            return;
+        }
+        self.grpc_addr = Some(addr);
+    }
+
+    fn set_ingress_http(&mut self, raw: &str) {
+        let Some(addr) = normalize_socket_addr(raw, 4318) else {
+            self.warnings.push(format!(
+                "could not parse OTLP HTTP address '{raw}'; keeping default ingress.http_addr"
+            ));
+            return;
+        };
+        if addr_port(&addr) == Some(9090)
+            || self.grpc_addr.as_deref() == Some(addr.as_str())
+            || (self.grpc_addr.is_none() && addr_port(&addr) == Some(4317))
+        {
+            self.warnings.push(format!(
+                "OTLP HTTP address '{addr}' collides with another listener; keeping default 0.0.0.0:4318"
+            ));
+            return;
+        }
+        self.http_addr = Some(addr);
+    }
+
+    fn render_toml(&self) -> String {
+        let mut out = String::with_capacity(1024);
+        let _ = writeln!(
+            out,
+            "# Generated by `hallow migrate --from {}`",
+            self.source.as_str()
+        );
+        let _ = writeln!(
+            out,
+            "# Validate with `hallow validate -c <file>` before deploying.\n"
+        );
+
+        self.render_core_sections(&mut out);
+        self.render_sources(&mut out);
+        self.render_pipelines(&mut out);
+        self.render_destinations(&mut out);
+
+        if !self.warnings.is_empty() {
+            out.push_str("# --- Migration Warnings ---\n");
+            for w in &self.warnings {
+                for line in w.lines() {
+                    let _ = writeln!(out, "# WARNING: {line}");
+                }
+            }
+        }
+        out
+    }
+
+    fn render_core_sections(&self, out: &mut String) {
+        if self.grpc_addr.is_some() || self.http_addr.is_some() || !self.ingress_notes.is_empty() {
+            out.push_str("[ingress]\n");
+            for note in &self.ingress_notes {
+                let _ = writeln!(out, "# {note}");
+            }
+            if let Some(ref g) = self.grpc_addr {
+                let _ = writeln!(out, "grpc_addr = {}", toml_quote(g));
+            }
+            if let Some(ref h) = self.http_addr {
+                let _ = writeln!(out, "http_addr = {}", toml_quote(h));
+            }
+            out.push('\n');
+        }
+
+        if self.max_trace_mem.is_some() || self.decision_wait.is_some() {
+            out.push_str("[arena]\n");
+            if let Some(ref mem) = self.max_trace_mem {
+                let _ = writeln!(out, "max_trace_mem = {}", toml_quote(mem));
+            }
+            if let Some(ref wait) = self.decision_wait {
+                let _ = writeln!(out, "decision_wait = {}", toml_quote(wait));
+            }
+            out.push('\n');
+        }
+
+        if self.keep_errors.is_some()
+            || self.latency_threshold.is_some()
+            || self.probabilistic_rate.is_some()
+            || self.target_traces_per_sec.is_some()
+        {
+            out.push_str("[sampling]\n");
+            if let Some(v) = self.keep_errors {
+                let _ = writeln!(out, "keep_errors = {v}");
+            }
+            if let Some(ref lat) = self.latency_threshold {
+                let _ = writeln!(out, "latency_threshold = {}", toml_quote(lat));
+            }
+            if let Some(ref rate) = self.probabilistic_rate {
+                let _ = writeln!(out, "probabilistic_rate = {rate}");
+            }
+            if let Some(tps) = self.target_traces_per_sec {
+                let _ = writeln!(out, "target_traces_per_sec = {tps}");
+            }
+            out.push('\n');
+        }
+
+        if let Some(ref hot) = self.hot_export {
+            out.push_str("[hot_export]\nenabled = true\n");
+            let _ = writeln!(out, "endpoint = {}", toml_quote(&hot.endpoint));
+            if !hot.protocol.is_empty() {
+                let _ = writeln!(out, "protocol = {}", toml_quote(&hot.protocol));
+            }
+            if !hot.headers.is_empty() {
+                out.push_str("\n[hot_export.headers]\n");
+                for (k, v) in &hot.headers {
+                    let _ = writeln!(out, "{} = {}", toml_quote(k), toml_quote(v));
+                }
+            }
+            out.push('\n');
+        }
+
+        if let Some(ref cold) = self.cold_tap {
+            out.push_str("[cold_tap]\nenabled = true\n");
+            let _ = writeln!(out, "destination = {}", toml_quote(&cold.destination));
+            if !cold.region.is_empty() {
+                let _ = writeln!(out, "region = {}", toml_quote(&cold.region));
+            }
+            if !cold.endpoint.is_empty() {
+                let _ = writeln!(out, "endpoint = {}", toml_quote(&cold.endpoint));
+            }
+            out.push('\n');
+        }
+    }
+
+    fn render_sources(&self, out: &mut String) {
+        if let Some(ref s) = self.syslog {
+            out.push_str("[sources.syslog]\nenabled = true\n");
+            let _ = writeln!(out, "udp_addr = {}", toml_quote(&s.udp_addr));
+            let _ = writeln!(out, "tcp_addr = {}", toml_quote(&s.tcp_addr));
+            if !s.default_service.is_empty() {
+                let _ = writeln!(out, "default_service = {}", toml_quote(&s.default_service));
+            }
+            out.push('\n');
+        }
+        if let Some(ref h) = self.http {
+            out.push_str("[sources.http]\nenabled = true\n");
+            let _ = writeln!(out, "addr = {}", toml_quote(&h.addr));
+            if !h.splunk_hec_token_env.is_empty() {
+                let _ = writeln!(
+                    out,
+                    "splunk_hec_token_env = {}",
+                    toml_quote(&h.splunk_hec_token_env)
+                );
+            }
+            if !h.datadog_api_key_env.is_empty() {
+                let _ = writeln!(
+                    out,
+                    "datadog_api_key_env = {}",
+                    toml_quote(&h.datadog_api_key_env)
+                );
+            }
+            out.push('\n');
+        }
+        if let Some(ref k) = self.kafka {
+            let _ = writeln!(out, "[sources.kafka]\nenabled = {}", k.enabled);
+            let _ = writeln!(out, "brokers = {}", toml_str_array(&k.brokers));
+            let _ = writeln!(out, "topics = {}", toml_str_array(&k.topics));
+            if !k.consumer_group.is_empty() {
+                let _ = writeln!(out, "consumer_group = {}", toml_quote(&k.consumer_group));
+            }
+            if !k.start_offset.is_empty() {
+                let _ = writeln!(out, "start_offset = {}", toml_quote(&k.start_offset));
+            }
+            out.push('\n');
+        }
+        if let Some(ref f) = self.files {
+            let _ = writeln!(out, "[sources.files]\nenabled = {}", f.enabled);
+            let _ = writeln!(out, "paths = {}", toml_str_array(&f.paths));
+            if !f.checkpoint_path.is_empty() {
+                let _ = writeln!(out, "checkpoint_path = {}", toml_quote(&f.checkpoint_path));
+            }
+            if f.multiline {
+                out.push_str("multiline = true\n");
+            }
+            out.push('\n');
+        }
+        if let Some(ref st) = self.statsd {
+            out.push_str("[sources.statsd]\nenabled = true\n");
+            let _ = writeln!(out, "udp_addr = {}", toml_quote(&st.udp_addr));
+            let _ = writeln!(out, "tcp_addr = {}", toml_quote(&st.tcp_addr));
+            out.push('\n');
+        }
+        if let Some(ref fl) = self.fluent {
+            out.push_str("[sources.fluent]\nenabled = true\n");
+            let _ = writeln!(out, "addr = {}", toml_quote(&fl.addr));
+            out.push('\n');
+        }
+        if let Some(ref n) = self.nats {
+            let _ = writeln!(out, "[sources.nats]\nenabled = {}", n.enabled);
+            let _ = writeln!(out, "addr = {}", toml_quote(&n.addr));
+            let _ = writeln!(out, "subjects = {}", toml_str_array(&n.subjects));
+            out.push('\n');
+        }
+    }
+
+    fn render_pipelines(&self, out: &mut String) {
+        if self.pipelines.is_empty() {
+            return;
+        }
+        out.push_str("[pipelines]\nenabled = true\n\n");
+        for (idx, pipe) in self.pipelines.iter().enumerate() {
+            let is_last = idx + 1 == self.pipelines.len();
+            out.push_str("[[pipelines.routes]]\n");
+            let _ = writeln!(
+                out,
+                "name = {}",
+                toml_quote(&format!("route_{}", pipe.name))
+            );
+            out.push_str("filter = \"true\"\n");
+            let _ = writeln!(out, "pipeline = {}", toml_quote(&pipe.name));
+            let _ = writeln!(out, "final_route = {is_last}\n");
+        }
+        for pipe in &self.pipelines {
+            out.push_str("[[pipelines.pipelines]]\n");
+            let _ = writeln!(out, "name = {}", toml_quote(&pipe.name));
+            out.push_str("steps = [\n");
+            for step in &pipe.steps {
+                out.push_str("  ");
+                render_step(out, step);
+                out.push_str(",\n");
+            }
+            out.push_str("]\n\n");
+        }
+    }
+
+    fn render_destinations(&self, out: &mut String) {
+        if self.destinations.is_empty() {
+            return;
+        }
+        out.push_str("[destinations]\nenabled = true\n\n");
+        for d in &self.destinations {
+            out.push_str("[[destinations.destinations]]\n");
+            let _ = writeln!(out, "name = {}", toml_quote(&d.name));
+            let _ = writeln!(out, "kind = {}", toml_quote(d.kind));
+            if !d.endpoint.is_empty() {
+                let _ = writeln!(out, "endpoint = {}", toml_quote(&d.endpoint));
+            }
+            if !d.brokers.is_empty() {
+                let _ = writeln!(out, "brokers = {}", toml_str_array(&d.brokers));
+            }
+            if !d.database.is_empty() {
+                let _ = writeln!(out, "database = {}", toml_quote(&d.database));
+            }
+            if !d.table.is_empty() {
+                let _ = writeln!(out, "table = {}", toml_quote(&d.table));
+            }
+            if !d.index.is_empty() {
+                let _ = writeln!(out, "index = {}", toml_quote(&d.index));
+            }
+            if !d.topic.is_empty() {
+                let _ = writeln!(out, "topic = {}", toml_quote(&d.topic));
+            }
+            if !d.compression.is_empty() {
+                let _ = writeln!(out, "compression = {}", toml_quote(&d.compression));
+            }
+            if !d.token_env.is_empty() {
+                let _ = writeln!(out, "token_env = {}", toml_quote(&d.token_env));
+            } else if !d.token.is_empty() {
+                let _ = writeln!(out, "token = {}", toml_quote(&d.token));
+            }
+            if !d.username.is_empty() {
+                let _ = writeln!(out, "username = {}", toml_quote(&d.username));
+            }
+            if !d.password_env.is_empty() {
+                let _ = writeln!(out, "password_env = {}", toml_quote(&d.password_env));
+            } else if !d.password.is_empty() {
+                let _ = writeln!(out, "password = {}", toml_quote(&d.password));
+            }
+            if !d.wal_mode.is_empty() {
+                let _ = writeln!(out, "wal_mode = {}", toml_quote(d.wal_mode));
+                let _ = writeln!(out, "wal_dir = {}", toml_quote(&d.wal_dir));
+                let _ = writeln!(out, "wal_max_bytes = {}", toml_quote(d.wal_max_bytes));
+            }
+            out.push('\n');
+        }
+        let target_names: Vec<String> = self.destinations.iter().map(|d| d.name.clone()).collect();
+        out.push_str("[[destinations.routes]]\n");
+        out.push_str("name = \"migrated_default\"\n");
+        let _ = writeln!(out, "targets = {}", toml_str_array(&target_names));
+        out.push_str("pool_mode = \"fanout\"\nfinal_route = true\n\n");
+    }
+}
+
+fn render_step(out: &mut String, step: &MigratedStep) {
+    match step {
+        MigratedStep::ParseJson => out.push_str("{ type = \"parse_json\" }"),
+        MigratedStep::Filter {
+            expr,
+            drop_on_false,
+        } => {
+            let _ = write!(
+                out,
+                "{{ type = \"filter\", expr = {}, drop_on_false = {drop_on_false} }}",
+                toml_quote(expr)
+            );
+        }
+        MigratedStep::Set { field, value } => {
+            let _ = write!(
+                out,
+                "{{ type = \"set\", field = {}, value = {} }}",
+                toml_quote(field),
+                toml_quote(value)
+            );
+        }
+        MigratedStep::Rename { from, to } => {
+            let _ = write!(
+                out,
+                "{{ type = \"rename\", from = {}, to = {} }}",
+                toml_quote(from),
+                toml_quote(to)
+            );
+        }
+        MigratedStep::CopyField { from, to } => {
+            let _ = write!(
+                out,
+                "{{ type = \"copy_field\", from = {}, to = {} }}",
+                toml_quote(from),
+                toml_quote(to)
+            );
+        }
+        MigratedStep::DropFields { fields } => {
+            let _ = write!(
+                out,
+                "{{ type = \"drop_fields\", fields = {} }}",
+                toml_str_array(fields)
+            );
+        }
+        MigratedStep::Correlate { key_field } => {
+            let _ = write!(
+                out,
+                "{{ type = \"correlate\", key_field = {} }}",
+                toml_quote(key_field)
+            );
+        }
+    }
+}
+
+// ============================================================================
+// 1. Vector TOML Migration
+// ============================================================================
+
+fn migrate_vector(input: &str, ir: &mut MigratedConfig) -> Result<(), String> {
+    let doc: toml::Value =
+        toml::from_str(input).map_err(|err| format!("failed to parse Vector TOML: {err}"))?;
+    let Some(root) = doc.as_table() else {
+        return Err("Vector TOML root must be a table".to_owned());
+    };
+
+    if let Some(sources) = root.get("sources").and_then(toml::Value::as_table) {
+        for (name, val) in sources {
+            if let Some(tbl) = val.as_table() {
+                migrate_vector_source(name, tbl, ir);
+            }
+        }
+    }
+    if let Some(transforms) = root.get("transforms").and_then(toml::Value::as_table) {
+        for (name, val) in transforms {
+            if let Some(tbl) = val.as_table() {
+                migrate_vector_transform(name, tbl, ir);
+            }
+        }
+    }
+    if let Some(sinks) = root.get("sinks").and_then(toml::Value::as_table) {
+        for (name, val) in sinks {
+            if let Some(tbl) = val.as_table() {
+                migrate_vector_sink(name, tbl, ir);
+            }
+        }
+    }
+    Ok(())
+}
+
+#[allow(clippy::too_many_lines)]
+fn migrate_vector_source(
+    name: &str,
+    tbl: &toml::map::Map<String, toml::Value>,
+    ir: &mut MigratedConfig,
+) {
+    let kind = toml_str(tbl, "type")
+        .unwrap_or_default()
+        .to_ascii_lowercase();
+    match kind.as_str() {
+        "syslog" => {
+            let mode = toml_str(tbl, "mode")
+                .unwrap_or_else(|| "udp".to_owned())
+                .to_ascii_lowercase();
+            let addr = toml_str(tbl, "address").unwrap_or_else(|| {
+                if mode == "tcp" {
+                    "0.0.0.0:6514".to_owned()
+                } else {
+                    "0.0.0.0:5140".to_owned()
+                }
+            });
+            let slot = ir.syslog.get_or_insert_with(MigratedSyslog::default);
+            if mode == "tcp" {
+                slot.tcp_addr = addr;
+            } else {
+                slot.udp_addr = addr;
+            }
+            if slot.default_service.is_empty() {
+                "syslog".clone_into(&mut slot.default_service);
+            }
+            ir.mapped_sources += 1;
+        }
+        "splunk_hec" | "http_server" | "datadog_logs" => {
+            let addr = toml_str(tbl, "address").unwrap_or_else(|| "0.0.0.0:8088".to_owned());
+            let slot = ir.http.get_or_insert_with(MigratedHttp::default);
+            if slot.addr.is_empty() {
+                slot.addr = addr;
+            }
+            if kind == "splunk_hec"
+                && let Some(tok) = toml_str(tbl, "token")
+            {
+                if let Some(env_name) = extract_env_var(&tok) {
+                    slot.splunk_hec_token_env = env_name;
+                } else {
+                    ir.warnings.push(format!(
+                        "vector source '{name}' has literal Splunk HEC token; configure sources.http.splunk_hec_token_env"
+                    ));
+                }
+            }
+            if kind == "datadog_logs"
+                && let Some(key) = toml_str(tbl, "api_key")
+                && let Some(env_name) = extract_env_var(&key)
+            {
+                slot.datadog_api_key_env = env_name;
+            }
+            ir.mapped_sources += 1;
+        }
+        "kafka" => {
+            let brokers = toml_str_or_list(tbl, "bootstrap_servers");
+            let topics = toml_str_or_list(tbl, "topics");
+            let group = toml_str(tbl, "group_id").unwrap_or_else(|| "hallow-consumer".to_owned());
+            let valid = !brokers.is_empty() && !topics.is_empty();
+            if !valid {
+                ir.warnings.push(format!(
+                    "vector kafka source '{name}' missing bootstrap_servers or topics; disabled until populated"
+                ));
+            }
+            ir.kafka = Some(MigratedKafka {
+                enabled: valid,
+                brokers,
+                topics,
+                consumer_group: group,
+                start_offset: "latest".to_owned(),
+            });
+            ir.mapped_sources += 1;
+        }
+        "file" => {
+            let paths = toml_str_or_list(tbl, "include");
+            let multiline = tbl.contains_key("multiline");
+            let slot = ir.files.get_or_insert_with(MigratedFiles::default);
+            for p in paths {
+                if !slot.paths.contains(&p) {
+                    slot.paths.push(p);
+                }
+            }
+            slot.multiline |= multiline;
+            slot.enabled = !slot.paths.is_empty();
+            if !slot.enabled {
+                ir.warnings.push(format!(
+                    "vector file source '{name}' has empty include list; sources.files left disabled"
+                ));
+            }
+            ir.mapped_sources += 1;
+        }
+        "statsd" => {
+            let mode = toml_str(tbl, "mode")
+                .unwrap_or_else(|| "udp".to_owned())
+                .to_ascii_lowercase();
+            let addr = toml_str(tbl, "address").unwrap_or_else(|| "0.0.0.0:8125".to_owned());
+            let slot = ir.statsd.get_or_insert_with(MigratedStatsd::default);
+            if mode == "tcp" {
+                slot.tcp_addr = addr;
+            } else {
+                slot.udp_addr = addr;
+            }
+            ir.mapped_sources += 1;
+        }
+        "opentelemetry" => {
+            ir.ingress_notes.push(format!(
+                "Migrated from Vector opentelemetry source '{name}' (Hallow ingests OTLP natively on [ingress])."
+            ));
+            if let Some(grpc_addr) = tbl
+                .get("grpc")
+                .and_then(toml::Value::as_table)
+                .and_then(|g| toml_str(g, "address"))
+            {
+                ir.set_ingress_grpc(&grpc_addr);
+            }
+            if let Some(http_addr) = tbl
+                .get("http")
+                .and_then(toml::Value::as_table)
+                .and_then(|h| toml_str(h, "address"))
+            {
+                ir.set_ingress_http(&http_addr);
+            }
+            ir.mapped_sources += 1;
+        }
+        "fluent" => {
+            let addr = toml_str(tbl, "address").unwrap_or_else(|| "0.0.0.0:24224".to_owned());
+            ir.fluent = Some(MigratedFluent { addr });
+            ir.mapped_sources += 1;
+        }
+        "nats" => {
+            let raw_addr = toml_str(tbl, "url")
+                .or_else(|| toml_str(tbl, "addr"))
+                .unwrap_or_else(|| "127.0.0.1:4222".to_owned());
+            let addr = strip_scheme(&raw_addr).to_owned();
+            let mut subjects = toml_str_or_list(tbl, "subjects");
+            if subjects.is_empty()
+                && let Some(s) = toml_str(tbl, "subject")
+            {
+                subjects.push(s);
+            }
+            let enabled = !addr.is_empty() && !subjects.is_empty();
+            if !enabled {
+                ir.warnings.push(format!(
+                    "vector nats source '{name}' missing subject; sources.nats left disabled"
+                ));
+            }
+            ir.nats = Some(MigratedNats {
+                enabled,
+                addr,
+                subjects,
+            });
+            ir.mapped_sources += 1;
+        }
+        other => {
+            ir.warnings.push(format!(
+                "vector source '{name}' (type='{other}') has no automatic mapping; configure manually"
+            ));
+        }
+    }
+}
+
+fn migrate_vector_transform(
+    name: &str,
+    tbl: &toml::map::Map<String, toml::Value>,
+    ir: &mut MigratedConfig,
+) {
+    let kind = toml_str(tbl, "type")
+        .unwrap_or_default()
+        .to_ascii_lowercase();
+    match kind.as_str() {
+        "remap" => {
+            let source = toml_str(tbl, "source").unwrap_or_default();
+            let (steps, unmapped_lines) = translate_vrl_remap(&source);
+            if !unmapped_lines.is_empty() {
+                ir.warnings.push(format!(
+                    "vector remap transform '{name}' contains {} VRL statement(s) requiring manual Hallow-QL review",
+                    unmapped_lines.len()
+                ));
+            }
+            if !steps.is_empty() {
+                let pipe_name = ir.unique_pipe_name(name);
+                ir.pipelines.push(MigratedPipeline {
+                    name: pipe_name,
+                    steps,
+                });
+            }
+            ir.mapped_transforms += 1;
+        }
+        "filter" => {
+            let cond = toml_str(tbl, "condition").or_else(|| {
+                tbl.get("condition")
+                    .and_then(toml::Value::as_table)
+                    .and_then(|c| toml_str(c, "source"))
+            });
+            if let Some(raw_cond) = cond {
+                if let Some(expr) = translate_simple_vrl_condition(&raw_cond)
+                    && is_valid_hallow_filter_expr(&expr)
+                {
+                    let pipe_name = ir.unique_pipe_name(name);
+                    ir.pipelines.push(MigratedPipeline {
+                        name: pipe_name,
+                        steps: vec![MigratedStep::Filter {
+                            expr,
+                            drop_on_false: true,
+                        }],
+                    });
+                } else {
+                    ir.warnings.push(format!(
+                        "vector filter transform '{name}' condition '{}' needs manual Hallow-QL translation",
+                        raw_cond.trim()
+                    ));
+                }
+            } else {
+                ir.warnings.push(format!(
+                    "vector filter transform '{name}' has no recognizable condition; review manually"
+                ));
+            }
+            ir.mapped_transforms += 1;
+        }
+        "reduce" => {
+            let group_by = toml_str_or_list(tbl, "group_by");
+            if let Some(first_key) = group_by.first() {
+                let pipe_name = ir.unique_pipe_name(name);
+                ir.pipelines.push(MigratedPipeline {
+                    name: pipe_name,
+                    steps: vec![MigratedStep::Correlate {
+                        key_field: first_key.clone(),
+                    }],
+                });
+                ir.warnings.push(format!(
+                    "vector reduce transform '{name}' mapped to correlate(key_field='{first_key}'); verify merge/end rules"
+                ));
+            } else {
+                ir.warnings.push(format!(
+                    "vector reduce transform '{name}' missing group_by; review manually as a Hallow correlate/window_aggregate step"
+                ));
+            }
+            ir.mapped_transforms += 1;
+        }
+        other => {
+            ir.warnings.push(format!(
+                "vector transform '{name}' (type='{other}') has no automatic mapping; review manually"
+            ));
+        }
+    }
+}
+
+#[allow(clippy::too_many_lines)]
+fn migrate_vector_sink(
+    name: &str,
+    tbl: &toml::map::Map<String, toml::Value>,
+    ir: &mut MigratedConfig,
+) {
+    let kind = toml_str(tbl, "type")
+        .unwrap_or_default()
+        .to_ascii_lowercase();
+    if kind == "aws_s3" {
+        let bucket = toml_str(tbl, "bucket").unwrap_or_default();
+        if bucket.trim().is_empty() {
+            ir.warnings.push(format!(
+                "vector aws_s3 sink '{name}' missing bucket; skipped [cold_tap] mapping"
+            ));
+            return;
+        }
+        let prefix = toml_str(tbl, "key_prefix")
+            .unwrap_or_default()
+            .trim_matches('/')
+            .to_owned();
+        let destination = if prefix.is_empty() {
+            format!("s3://{}", bucket.trim())
+        } else {
+            format!("s3://{}/{prefix}", bucket.trim())
+        };
+        let region = toml_str(tbl, "region").unwrap_or_default();
+        let endpoint = toml_str(tbl, "endpoint").unwrap_or_default();
+        if ir.cold_tap.is_some() {
+            ir.warnings.push(format!(
+                "multiple S3 sinks found; vector sink '{name}' overwrote [cold_tap]"
+            ));
+        }
+        ir.cold_tap = Some(MigratedColdTap {
+            destination,
+            region,
+            endpoint,
+        });
+        ir.mapped_destinations += 1;
+        return;
+    }
+
+    let dest_name = ir.unique_dest_name(name);
+    let mut dest = MigratedDest {
+        name: dest_name.clone(),
+        ..MigratedDest::default()
+    };
+
+    if let Some(comp) = toml_str(tbl, "compression") {
+        dest.compression = normalize_compression(&comp);
+    }
+    if vector_sink_has_disk_buffer(tbl) {
+        dest.wal_mode = "on_backpressure";
+        dest.wal_dir = format!("/var/lib/hallow/wal/{dest_name}");
+        dest.wal_max_bytes = "2GiB";
+    }
+
+    match kind.as_str() {
+        "clickhouse" => {
+            dest.kind = "clickhouse";
+            dest.endpoint =
+                toml_str(tbl, "endpoint").unwrap_or_else(|| "http://127.0.0.1:8123".to_owned());
+            dest.database = toml_str(tbl, "database").unwrap_or_else(|| "default".to_owned());
+            dest.table = toml_str(tbl, "table").unwrap_or_else(|| "hallow_logs".to_owned());
+        }
+        "elasticsearch" | "opensearch" => {
+            dest.kind = "elastic_bulk";
+            let endpoints = toml_str_or_list(tbl, "endpoints");
+            dest.endpoint = endpoints
+                .first()
+                .cloned()
+                .or_else(|| toml_str(tbl, "endpoint"))
+                .unwrap_or_else(|| "http://127.0.0.1:9200".to_owned());
+            if endpoints.len() > 1 {
+                ir.warnings.push(format!(
+                    "vector sink '{name}' listed {} endpoints; using first '{}'",
+                    endpoints.len(),
+                    dest.endpoint
+                ));
+            }
+            dest.index = tbl
+                .get("bulk")
+                .and_then(toml::Value::as_table)
+                .and_then(|b| toml_str(b, "index"))
+                .or_else(|| toml_str(tbl, "index"))
+                .unwrap_or_else(|| "hallow-logs".to_owned());
+        }
+        "loki" => {
+            dest.kind = "loki";
+            dest.endpoint =
+                toml_str(tbl, "endpoint").unwrap_or_else(|| "http://127.0.0.1:3100".to_owned());
+        }
+        "splunk_hec_logs" | "splunk_hec" => {
+            dest.kind = "splunk_hec";
+            dest.endpoint =
+                toml_str(tbl, "endpoint").unwrap_or_else(|| "https://127.0.0.1:8088".to_owned());
+            dest.index = toml_str(tbl, "index").unwrap_or_else(|| "main".to_owned());
+            if let Some(tok) = toml_str(tbl, "default_token").or_else(|| toml_str(tbl, "token")) {
+                assign_secret(&tok, &mut dest.token, &mut dest.token_env, name, ir);
+            }
+        }
+        "datadog_logs" => {
+            dest.kind = "datadog_logs";
+            let site = toml_str(tbl, "site").unwrap_or_else(|| "datadoghq.com".to_owned());
+            dest.endpoint = toml_str(tbl, "endpoint")
+                .unwrap_or_else(|| format!("https://http-intake.logs.{site}"));
+            if let Some(key) = toml_str(tbl, "default_api_key").or_else(|| toml_str(tbl, "api_key"))
+            {
+                assign_secret(&key, &mut dest.token, &mut dest.token_env, name, ir);
+            }
+        }
+        "kafka" => {
+            dest.kind = "kafka";
+            let brokers = toml_str_or_list(tbl, "bootstrap_servers");
+            if brokers.is_empty() {
+                dest.brokers.push("127.0.0.1:9092".to_owned());
+                ir.warnings.push(format!(
+                    "vector kafka sink '{name}' missing bootstrap_servers; defaulted to 127.0.0.1:9092"
+                ));
+            } else {
+                dest.brokers = brokers;
+            }
+            dest.topic = toml_str(tbl, "topic").unwrap_or_else(|| "hallow-events".to_owned());
+        }
+        "prometheus_remote_write" => {
+            dest.kind = "prom_remote_write";
+            dest.endpoint = toml_str(tbl, "endpoint")
+                .unwrap_or_else(|| "http://127.0.0.1:9090/api/v1/write".to_owned());
+        }
+        "nats" => {
+            dest.kind = "nats";
+            let raw = toml_str(tbl, "url")
+                .or_else(|| toml_str(tbl, "addr"))
+                .unwrap_or_else(|| "127.0.0.1:4222".to_owned());
+            strip_scheme(&raw).clone_into(&mut dest.endpoint);
+            dest.topic = toml_str(tbl, "subject").unwrap_or_else(|| "hallow.events".to_owned());
+        }
+        "http" => {
+            dest.kind = "webhook";
+            dest.endpoint = toml_str(tbl, "uri")
+                .or_else(|| toml_str(tbl, "endpoint"))
+                .unwrap_or_else(|| "http://127.0.0.1:8080".to_owned());
+        }
+        other => {
+            ir.warnings.push(format!(
+                "vector sink '{name}' (type='{other}') has no automatic mapping; configure manually"
+            ));
+            return;
+        }
+    }
+
+    ir.destinations.push(dest);
+    ir.mapped_destinations += 1;
+}
+
+fn vector_sink_has_disk_buffer(tbl: &toml::map::Map<String, toml::Value>) -> bool {
+    match tbl.get("buffer") {
+        Some(toml::Value::Table(b)) => toml_str(b, "type")
+            .is_some_and(|t| t.eq_ignore_ascii_case("disk") || t.eq_ignore_ascii_case("disk_v2")),
+        Some(toml::Value::Array(items)) => items.iter().any(|item| {
+            item.as_table().is_some_and(|b| {
+                toml_str(b, "type").is_some_and(|t| {
+                    t.eq_ignore_ascii_case("disk") || t.eq_ignore_ascii_case("disk_v2")
+                })
+            })
+        }),
+        _ => false,
+    }
+}
+
+fn translate_vrl_remap(source: &str) -> (Vec<MigratedStep>, Vec<String>) {
+    let mut steps = Vec::new();
+    let mut unmapped = Vec::new();
+    let mut dropped = Vec::new();
+
+    for raw_line in source.lines() {
+        let line = raw_line.trim().trim_end_matches(';').trim();
+        if line.is_empty() || line.starts_with('#') {
+            continue;
+        }
+        if line.contains("parse_json") {
+            steps.push(MigratedStep::ParseJson);
+            continue;
+        }
+        if let Some(inner) = line
+            .strip_prefix("del(")
+            .and_then(|s| s.strip_suffix(')'))
+            .map(str::trim)
+            && let Some(field) = clean_vrl_path(inner)
+        {
+            dropped.push(field);
+            continue;
+        }
+        if let Some((lhs, rhs)) = line.split_once('=')
+            && !lhs.ends_with(['!', '<', '>', '='])
+            && !rhs.starts_with('=')
+        {
+            let lhs_t = lhs.trim();
+            let rhs_t = rhs.trim();
+            if let Some(target_field) = clean_vrl_path(lhs_t) {
+                if let Some(old_inner) = rhs_t
+                    .strip_prefix("del(")
+                    .and_then(|s| s.strip_suffix(')'))
+                    .map(str::trim)
+                    && let Some(old_field) = clean_vrl_path(old_inner)
+                {
+                    steps.push(MigratedStep::Rename {
+                        from: old_field,
+                        to: target_field,
+                    });
+                    continue;
+                }
+                if let Some(lit) = unquote_simple(rhs_t) {
+                    steps.push(MigratedStep::Set {
+                        field: target_field,
+                        value: lit,
+                    });
+                    continue;
+                }
+            }
+        }
+        unmapped.push(line.to_owned());
+    }
+
+    if !dropped.is_empty() {
+        steps.push(MigratedStep::DropFields { fields: dropped });
+    }
+    (steps, unmapped)
+}
+
+fn translate_simple_vrl_condition(raw: &str) -> Option<String> {
+    let s = raw.trim();
+    if s.is_empty() {
+        return None;
+    }
+    for op in ["!=", "==", ">=", "<=", ">", "<"] {
+        if let Some((lhs, rhs)) = s.split_once(op) {
+            let field = clean_vrl_path(lhs.trim())?;
+            let rhs_t = rhs.trim();
+            if let Some(lit) = unquote_simple(rhs_t) {
+                return Some(format!("{field} {op} {}", toml_quote(&lit)));
+            }
+            if rhs_t.parse::<i64>().is_ok() {
+                return Some(format!("{field} {op} {rhs_t}"));
+            }
+        }
+    }
+    if let Some(inner) = s
+        .strip_prefix("contains!(")
+        .or_else(|| s.strip_prefix("contains("))
+        .and_then(|v| v.strip_suffix(')'))
+        && let Some((arg1, arg2)) = inner.split_once(',')
+    {
+        let field = clean_vrl_path(arg1.trim())?;
+        let lit = unquote_simple(arg2.trim())?;
+        return Some(format!("{field} contains {}", toml_quote(&lit)));
+    }
+    None
+}
+
+fn clean_vrl_path(raw: &str) -> Option<String> {
+    let trimmed = raw.trim().strip_prefix('.')?;
+    if trimmed.is_empty()
+        || !trimmed
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'.' | b'-'))
+    {
+        return None;
+    }
+    Some(trimmed.to_owned())
+}
+
+// ============================================================================
+// 2. OpenTelemetry Collector YAML Parser & Migration (Zero Extra Crates)
+// ============================================================================
+
+#[derive(Debug, Clone)]
+enum YamlVal {
+    Scalar(String),
+    Seq(Vec<Self>),
+    Map(Vec<(String, Self)>),
+}
+
+impl YamlVal {
+    fn as_map(&self) -> Option<&[(String, Self)]> {
+        match self {
+            Self::Map(entries) => Some(entries),
+            _ => None,
+        }
+    }
+
+    fn as_seq(&self) -> Option<&[Self]> {
+        match self {
+            Self::Seq(items) => Some(items),
+            _ => None,
+        }
+    }
+
+    fn as_scalar(&self) -> Option<&str> {
+        match self {
+            Self::Scalar(s) => Some(s.as_str()),
+            _ => None,
+        }
+    }
+
+    fn get(&self, key: &str) -> Option<&Self> {
+        self.as_map()
+            .and_then(|m| m.iter().find(|(k, _)| k == key).map(|(_, v)| v))
+    }
+
+    fn get_str(&self, key: &str) -> Option<String> {
+        self.get(key)
+            .and_then(Self::as_scalar)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned)
+    }
+
+    fn get_str_list(&self, key: &str) -> Vec<String> {
+        match self.get(key) {
+            Some(Self::Seq(items)) => items
+                .iter()
+                .filter_map(Self::as_scalar)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_owned)
+                .collect(),
+            Some(Self::Scalar(s)) => split_csv_values(s),
+            _ => Vec::new(),
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+struct YamlLine {
+    indent: usize,
+    text: String,
+}
+
+fn preprocess_yaml_lines(input: &str) -> Result<Vec<YamlLine>, String> {
+    let mut lines = Vec::new();
+    for (idx, raw) in input.lines().enumerate() {
+        let stripped = strip_yaml_comment(raw);
+        let trimmed_end = stripped.trim_end();
+        if trimmed_end.trim().is_empty() {
+            continue;
+        }
+        let indent = trimmed_end
+            .bytes()
+            .take_while(|&b| b == b' ' || b == b'\t')
+            .count();
+        if trimmed_end.as_bytes()[..indent].contains(&b'\t') {
+            return Err(format!(
+                "YAML line {} uses tab indentation; spaces are required",
+                idx + 1
+            ));
+        }
+        let text = trimmed_end[indent..].to_owned();
+        if text == "---" || text == "..." {
+            continue;
+        }
+        lines.push(YamlLine { indent, text });
+    }
+    Ok(lines)
+}
+
+fn strip_yaml_comment(line: &str) -> &str {
+    let bytes = line.as_bytes();
+    let mut in_single = false;
+    let mut in_double = false;
+    let mut i = 0usize;
+    while i < bytes.len() {
+        match bytes[i] {
+            b'\\' if in_double => {
+                i += 2;
+                continue;
+            }
+            b'\'' if !in_double => in_single = !in_single,
+            b'"' if !in_single => in_double = !in_double,
+            b'#' if !in_single && !in_double && (i == 0 || bytes[i - 1].is_ascii_whitespace()) => {
+                return &line[..i];
+            }
+            _ => {}
+        }
+        i += 1;
+    }
+    line
+}
+
+fn parse_yaml_document(input: &str) -> Result<YamlVal, String> {
+    let lines = preprocess_yaml_lines(input)?;
+    if lines.is_empty() {
+        return Err("YAML document contains no configuration keys".to_owned());
+    }
+    let mut idx = 0usize;
+    let base_indent = lines[0].indent;
+    parse_yaml_block(&lines, &mut idx, base_indent, 0)
+}
+
+fn parse_yaml_block(
+    lines: &[YamlLine],
+    idx: &mut usize,
+    indent: usize,
+    depth: usize,
+) -> Result<YamlVal, String> {
+    if depth > 32 {
+        return Err("YAML nesting depth exceeded 32".to_owned());
+    }
+    let Some(first) = lines.get(*idx) else {
+        return Ok(YamlVal::Map(Vec::new()));
+    };
+    if first.text.starts_with("- ") || first.text == "-" {
+        parse_yaml_seq(lines, idx, indent, depth)
+    } else {
+        parse_yaml_map(lines, idx, indent, depth)
+    }
+}
+
+fn parse_yaml_seq(
+    lines: &[YamlLine],
+    idx: &mut usize,
+    indent: usize,
+    depth: usize,
+) -> Result<YamlVal, String> {
+    let mut items = Vec::new();
+    while let Some(line) = lines.get(*idx) {
+        if line.indent < indent {
+            break;
+        }
+        if line.indent > indent {
+            return Err(format!("unexpected indentation near '{}'", line.text));
+        }
+        let rest = if let Some(r) = line.text.strip_prefix("- ") {
+            r.trim()
+        } else if line.text == "-" {
+            ""
+        } else {
+            break;
+        };
+        *idx += 1;
+        if rest.is_empty() {
+            if let Some(next) = lines.get(*idx)
+                && next.indent > indent
+            {
+                let child_indent = next.indent;
+                items.push(parse_yaml_block(lines, idx, child_indent, depth + 1)?);
+            } else {
+                items.push(YamlVal::Scalar(String::new()));
+            }
+        } else if let Some((k, v_part)) = split_yaml_kv(rest) {
+            let mut entries = Vec::new();
+            let first_val = parse_yaml_kv_value(v_part, lines, idx, indent + 2, depth + 1)?;
+            entries.push((k, first_val));
+            if let Some(next) = lines.get(*idx)
+                && next.indent > indent
+            {
+                let map_indent = next.indent;
+                if let YamlVal::Map(more) = parse_yaml_map(lines, idx, map_indent, depth + 1)? {
+                    entries.extend(more);
+                }
+            }
+            items.push(YamlVal::Map(entries));
+        } else {
+            items.push(parse_yaml_inline_value(rest));
+        }
+    }
+    Ok(YamlVal::Seq(items))
+}
+
+fn parse_yaml_map(
+    lines: &[YamlLine],
+    idx: &mut usize,
+    indent: usize,
+    depth: usize,
+) -> Result<YamlVal, String> {
+    let mut entries = Vec::new();
+    while let Some(line) = lines.get(*idx) {
+        if line.indent < indent {
+            break;
+        }
+        if line.indent > indent {
+            return Err(format!("unexpected indentation near '{}'", line.text));
+        }
+        if line.text.starts_with("- ") || line.text == "-" {
+            break;
+        }
+        let Some((key, val_part)) = split_yaml_kv(&line.text) else {
+            return Err(format!("invalid YAML key-value line '{}'", line.text));
+        };
+        *idx += 1;
+        let val = parse_yaml_kv_value(val_part, lines, idx, indent, depth + 1)?;
+        entries.push((key, val));
+    }
+    Ok(YamlVal::Map(entries))
+}
+
+fn parse_yaml_kv_value(
+    val_part: &str,
+    lines: &[YamlLine],
+    idx: &mut usize,
+    parent_indent: usize,
+    depth: usize,
+) -> Result<YamlVal, String> {
+    let trimmed = val_part.trim();
+    if trimmed.is_empty() {
+        if let Some(next) = lines.get(*idx)
+            && next.indent > parent_indent
+        {
+            let child_indent = next.indent;
+            return parse_yaml_block(lines, idx, child_indent, depth);
+        }
+        return Ok(YamlVal::Map(Vec::new()));
+    }
+    Ok(parse_yaml_inline_value(trimmed))
+}
+
+fn split_yaml_kv(line: &str) -> Option<(String, &str)> {
+    let bytes = line.as_bytes();
+    let mut in_single = false;
+    let mut in_double = false;
+    for (i, &b) in bytes.iter().enumerate() {
+        match b {
+            b'\'' if !in_double => in_single = !in_single,
+            b'"' if !in_single => in_double = !in_double,
+            b':' if !in_single && !in_double => {
+                let at_end = i + 1 == bytes.len();
+                let next_ws = bytes.get(i + 1).is_some_and(u8::is_ascii_whitespace);
+                if at_end || next_ws {
+                    let key_raw = line[..i].trim();
+                    let key = unquote_yaml_scalar(key_raw);
+                    let rest = if at_end { "" } else { &line[i + 1..] };
+                    return Some((key, rest));
+                }
+            }
+            _ => {}
+        }
+    }
+    None
+}
+
+fn parse_yaml_inline_value(raw: &str) -> YamlVal {
+    let trimmed = raw.trim();
+    if let Some(inner) = trimmed.strip_prefix('[').and_then(|s| s.strip_suffix(']')) {
+        let items = split_yaml_flow(inner)
+            .into_iter()
+            .filter(|item| !item.is_empty())
+            .map(|item| parse_yaml_inline_value(&item))
+            .collect();
+        return YamlVal::Seq(items);
+    }
+    if let Some(inner) = trimmed.strip_prefix('{').and_then(|s| s.strip_suffix('}')) {
+        let mut entries = Vec::new();
+        for part in split_yaml_flow(inner) {
+            if let Some((k, v)) = split_yaml_kv(&part) {
+                entries.push((k, parse_yaml_inline_value(v)));
+            }
+        }
+        return YamlVal::Map(entries);
+    }
+    YamlVal::Scalar(unquote_yaml_scalar(trimmed))
+}
+
+fn split_yaml_flow(inner: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut cur = String::new();
+    let mut in_single = false;
+    let mut in_double = false;
+    let mut depth = 0usize;
+    for ch in inner.chars() {
+        match ch {
+            '\'' if !in_double => {
+                in_single = !in_single;
+                cur.push(ch);
+            }
+            '"' if !in_single => {
+                in_double = !in_double;
+                cur.push(ch);
+            }
+            '[' | '{' if !in_single && !in_double => {
+                depth += 1;
+                cur.push(ch);
+            }
+            ']' | '}' if !in_single && !in_double => {
+                depth = depth.saturating_sub(1);
+                cur.push(ch);
+            }
+            ',' if !in_single && !in_double && depth == 0 => {
+                out.push(cur.trim().to_owned());
+                cur.clear();
+            }
+            _ => cur.push(ch),
+        }
+    }
+    let tail = cur.trim();
+    if !tail.is_empty() {
+        out.push(tail.to_owned());
+    }
+    out
+}
+
+fn unquote_yaml_scalar(raw: &str) -> String {
+    let t = raw.trim();
+    if let Some(inner) = t.strip_prefix('"').and_then(|s| s.strip_suffix('"')) {
+        return inner
+            .replace("\\\"", "\"")
+            .replace("\\\\", "\\")
+            .replace("\\n", "\n");
+    }
+    if let Some(inner) = t.strip_prefix('\'').and_then(|s| s.strip_suffix('\'')) {
+        return inner.replace("''", "'");
+    }
+    t.to_owned()
+}
+
+fn migrate_otel(input: &str, ir: &mut MigratedConfig) -> Result<(), String> {
+    let root = parse_yaml_document(input)?;
+    let Some(top) = root.as_map() else {
+        return Err("OpenTelemetry Collector YAML root must be a mapping".to_owned());
+    };
+    let has_known = top.iter().any(|(k, _)| {
+        matches!(
+            k.as_str(),
+            "receivers" | "processors" | "exporters" | "service"
+        )
+    });
+    if !has_known {
+        return Err(
+            "OpenTelemetry Collector YAML must contain at least one of receivers, processors, exporters, or service"
+                .to_owned(),
+        );
+    }
+
+    if let Some(receivers) = root.get("receivers").and_then(YamlVal::as_map) {
+        for (name, cfg) in receivers {
+            migrate_otel_receiver(name, cfg, ir);
+        }
+    }
+    if let Some(processors) = root.get("processors").and_then(YamlVal::as_map) {
+        for (name, cfg) in processors {
+            migrate_otel_processor(name, cfg, ir);
+        }
+    }
+    if let Some(exporters) = root.get("exporters").and_then(YamlVal::as_map) {
+        for (name, cfg) in exporters {
+            migrate_otel_exporter(name, cfg, ir);
+        }
+    }
+    Ok(())
+}
+
+fn migrate_otel_receiver(name: &str, cfg: &YamlVal, ir: &mut MigratedConfig) {
+    let kind = name.split('/').next().unwrap_or(name).to_ascii_lowercase();
+    match kind.as_str() {
+        "otlp" => {
+            ir.ingress_notes.push(format!(
+                "Migrated from OTel receiver '{name}' (native Hallow OTLP ingress)."
+            ));
+            if let Some(protos) = cfg.get("protocols") {
+                if let Some(grpc_ep) = protos.get("grpc").and_then(|g| g.get_str("endpoint")) {
+                    ir.set_ingress_grpc(&grpc_ep);
+                }
+                if let Some(http_ep) = protos.get("http").and_then(|h| h.get_str("endpoint")) {
+                    ir.set_ingress_http(&http_ep);
+                }
+            }
+            ir.mapped_sources += 1;
+        }
+        "syslog" => {
+            let slot = ir.syslog.get_or_insert_with(MigratedSyslog::default);
+            if let Some(udp) = cfg.get("udp").and_then(|u| u.get_str("listen_address")) {
+                slot.udp_addr = udp;
+            }
+            if let Some(tcp) = cfg.get("tcp").and_then(|t| t.get_str("listen_address")) {
+                slot.tcp_addr = tcp;
+            }
+            if slot.udp_addr.is_empty() && slot.tcp_addr.is_empty() {
+                "0.0.0.0:5140".clone_into(&mut slot.udp_addr);
+            }
+            ir.mapped_sources += 1;
+        }
+        "splunk_hec" => {
+            let addr = cfg
+                .get_str("endpoint")
+                .unwrap_or_else(|| "0.0.0.0:8088".to_owned());
+            let slot = ir.http.get_or_insert_with(MigratedHttp::default);
+            if slot.addr.is_empty() {
+                slot.addr = addr;
+            }
+            ir.mapped_sources += 1;
+        }
+        "filelog" => {
+            let paths = cfg.get_str_list("include");
+            let slot = ir.files.get_or_insert_with(MigratedFiles::default);
+            for p in paths {
+                if !slot.paths.contains(&p) {
+                    slot.paths.push(p);
+                }
+            }
+            slot.enabled = !slot.paths.is_empty();
+            if !slot.enabled {
+                ir.warnings.push(format!(
+                    "OTel filelog receiver '{name}' missing include paths; sources.files left disabled"
+                ));
+            }
+            ir.mapped_sources += 1;
+        }
+        "prometheus" => {
+            let slot = ir.http.get_or_insert_with(MigratedHttp::default);
+            if slot.addr.is_empty() {
+                "0.0.0.0:8088".clone_into(&mut slot.addr);
+            }
+            ir.warnings.push(format!(
+                "OTel prometheus scrape receiver '{name}' mapped to [sources.http] (POST /api/v1/write Prometheus Remote Write); point Prometheus remote_write here"
+            ));
+            ir.mapped_sources += 1;
+        }
+        "kafka" => {
+            let brokers = cfg.get_str_list("brokers");
+            let topics = cfg.get_str_list("topic");
+            let valid = !brokers.is_empty() && !topics.is_empty();
+            ir.kafka = Some(MigratedKafka {
+                enabled: valid,
+                brokers,
+                topics,
+                consumer_group: cfg
+                    .get_str("group_id")
+                    .unwrap_or_else(|| "hallow-consumer".to_owned()),
+                start_offset: "latest".to_owned(),
+            });
+            ir.mapped_sources += 1;
+        }
+        other => {
+            ir.warnings.push(format!(
+                "OTel receiver '{name}' (type='{other}') has no automatic mapping; configure manually"
+            ));
+        }
+    }
+}
+
+fn migrate_otel_processor(name: &str, cfg: &YamlVal, ir: &mut MigratedConfig) {
+    let kind = name.split('/').next().unwrap_or(name).to_ascii_lowercase();
+    match kind.as_str() {
+        "memory_limiter" => {
+            if let Some(mib_raw) = cfg.get_str("limit_mib")
+                && let Ok(mib) = mib_raw.parse::<u64>()
+            {
+                let clamped = mib.clamp(16, 65_536);
+                if clamped != mib {
+                    ir.warnings.push(format!(
+                        "OTel memory_limiter limit_mib={mib} clamped to valid Hallow range ({clamped}MiB)"
+                    ));
+                }
+                ir.max_trace_mem = Some(format!("{clamped}MiB"));
+            } else {
+                ir.max_trace_mem = Some("512MiB".to_owned());
+                ir.warnings.push(format!(
+                    "OTel memory_limiter '{name}' had no limit_mib; defaulted [arena].max_trace_mem = \"512MiB\""
+                ));
+            }
+            ir.mapped_transforms += 1;
+        }
+        "tail_sampling" => {
+            if let Some(wait) = cfg.get_str("decision_wait")
+                && is_valid_human_duration(&wait)
+            {
+                ir.decision_wait = Some(wait);
+            }
+            if let Some(policies) = cfg.get("policies").and_then(YamlVal::as_seq) {
+                for policy in policies {
+                    migrate_otel_tail_policy(policy, ir);
+                }
+            }
+            ir.mapped_transforms += 1;
+        }
+        "batch" => {
+            ir.warnings.push(format!(
+                "OTel batch processor '{name}' is handled natively by Hallow per-exporter/destination batching"
+            ));
+            ir.mapped_transforms += 1;
+        }
+        other => {
+            ir.warnings.push(format!(
+                "OTel processor '{name}' (type='{other}') has no automatic mapping; translate to [pipelines] if needed"
+            ));
+        }
+    }
+}
+
+fn migrate_otel_tail_policy(policy: &YamlVal, ir: &mut MigratedConfig) {
+    let ptype = policy
+        .get_str("type")
+        .unwrap_or_default()
+        .to_ascii_lowercase();
+    match ptype.as_str() {
+        "status_code" => {
+            let codes = policy
+                .get("status_code")
+                .map(|sc| sc.get_str_list("status_codes"))
+                .unwrap_or_default();
+            if codes.is_empty() || codes.iter().any(|c| c.eq_ignore_ascii_case("error")) {
+                ir.keep_errors = Some(true);
+            }
+        }
+        "latency" => {
+            if let Some(ms_raw) = policy
+                .get("latency")
+                .and_then(|l| l.get_str("threshold_ms"))
+                && let Ok(ms) = ms_raw.parse::<u64>()
+            {
+                let clamped = ms.clamp(1, 3_600_000);
+                ir.latency_threshold = Some(format!("{clamped}ms"));
+            }
+        }
+        "probabilistic" => {
+            if let Some(pct_raw) = policy
+                .get("probabilistic")
+                .and_then(|p| p.get_str("sampling_percentage"))
+                && let Ok(pct) = pct_raw.parse::<f64>()
+            {
+                let rate = (pct / 100.0).clamp(0.0, 1.0);
+                ir.probabilistic_rate = Some(format!("{rate:.4}"));
+            }
+        }
+        "rate_limiting" => {
+            if let Some(sps_raw) = policy
+                .get("rate_limiting")
+                .and_then(|r| r.get_str("spans_per_second"))
+                && let Ok(sps) = sps_raw.parse::<u32>()
+            {
+                ir.target_traces_per_sec = Some(sps.min(10_000_000));
+            }
+        }
+        other => {
+            ir.warnings.push(format!(
+                "OTel tail_sampling policy type '{other}' has no direct [sampling] equivalent; review manually"
+            ));
+        }
+    }
+}
+
+#[allow(clippy::too_many_lines)]
+fn migrate_otel_exporter(name: &str, cfg: &YamlVal, ir: &mut MigratedConfig) {
+    let kind = name.split('/').next().unwrap_or(name).to_ascii_lowercase();
+    if kind == "otlp" {
+        let raw_ep = cfg
+            .get_str("endpoint")
+            .unwrap_or_else(|| "http://127.0.0.1:4317".to_owned());
+        let insecure = cfg
+            .get("tls")
+            .and_then(|t| t.get_str("insecure"))
+            .is_some_and(|v| v.eq_ignore_ascii_case("true"));
+        let endpoint = ensure_http_scheme(&raw_ep, !insecure);
+        let mut headers = Vec::new();
+        if let Some(hdrs) = cfg.get("headers").and_then(YamlVal::as_map) {
+            for (k, v) in hdrs {
+                if let Some(sv) = v.as_scalar() {
+                    headers.push((k.clone(), sv.to_owned()));
+                }
+            }
+        }
+        if ir.hot_export.is_none() {
+            ir.hot_export = Some(MigratedHotExport {
+                endpoint,
+                protocol: "grpc".to_owned(),
+                headers,
+            });
+            ir.mapped_destinations += 1;
+            return;
+        }
+        let dest_name = ir.unique_dest_name(name);
+        ir.destinations.push(MigratedDest {
+            name: dest_name,
+            kind: "otlp_http",
+            endpoint,
+            ..MigratedDest::default()
+        });
+        ir.mapped_destinations += 1;
+        return;
+    }
+
+    if kind == "awss3" {
+        if let Some(s3) = cfg.get("s3uploader")
+            && let Some(bucket) = s3.get_str("s3_bucket")
+        {
+            let prefix = s3
+                .get_str("s3_prefix")
+                .unwrap_or_default()
+                .trim_matches('/')
+                .to_owned();
+            let destination = if prefix.is_empty() {
+                format!("s3://{bucket}")
+            } else {
+                format!("s3://{bucket}/{prefix}")
+            };
+            ir.cold_tap = Some(MigratedColdTap {
+                destination,
+                region: s3.get_str("region").unwrap_or_default(),
+                endpoint: s3.get_str("endpoint").unwrap_or_default(),
+            });
+            ir.mapped_destinations += 1;
+            return;
+        }
+        ir.warnings.push(format!(
+            "OTel awss3 exporter '{name}' missing s3uploader.s3_bucket; skipped [cold_tap]"
+        ));
+        return;
+    }
+
+    let dest_name = ir.unique_dest_name(name);
+    let mut dest = MigratedDest {
+        name: dest_name,
+        ..MigratedDest::default()
+    };
+    if let Some(comp) = cfg
+        .get_str("compression")
+        .or_else(|| cfg.get_str("compress"))
+    {
+        dest.compression = normalize_compression(&comp);
+    }
+
+    match kind.as_str() {
+        "otlphttp" => {
+            dest.kind = "otlp_http";
+            let raw_ep = cfg
+                .get_str("endpoint")
+                .unwrap_or_else(|| "http://127.0.0.1:4318".to_owned());
+            dest.endpoint = ensure_http_scheme(&raw_ep, false);
+        }
+        "clickhouse" => {
+            dest.kind = "clickhouse";
+            let raw_ep = cfg
+                .get_str("endpoint")
+                .unwrap_or_else(|| "http://127.0.0.1:8123".to_owned());
+            dest.endpoint = ensure_http_scheme(&raw_ep, false);
+            dest.database = cfg
+                .get_str("database")
+                .unwrap_or_else(|| "default".to_owned());
+            dest.table = cfg
+                .get_str("logs_table_name")
+                .or_else(|| cfg.get_str("traces_table_name"))
+                .or_else(|| cfg.get_str("table"))
+                .unwrap_or_else(|| "hallow_logs".to_owned());
+        }
+        "loki" => {
+            dest.kind = "loki";
+            let raw_ep = cfg
+                .get_str("endpoint")
+                .unwrap_or_else(|| "http://127.0.0.1:3100".to_owned());
+            dest.endpoint = ensure_http_scheme(&raw_ep, false);
+        }
+        "datadog" => {
+            dest.kind = "datadog_logs";
+            let site = cfg
+                .get("api")
+                .and_then(|a| a.get_str("site"))
+                .unwrap_or_else(|| "datadoghq.com".to_owned());
+            dest.endpoint = format!("https://http-intake.logs.{site}");
+            if let Some(key) = cfg.get("api").and_then(|a| a.get_str("key")) {
+                assign_secret(&key, &mut dest.token, &mut dest.token_env, name, ir);
+            }
+        }
+        "splunk_hec" => {
+            dest.kind = "splunk_hec";
+            let raw_ep = cfg
+                .get_str("endpoint")
+                .unwrap_or_else(|| "https://127.0.0.1:8088".to_owned());
+            dest.endpoint = ensure_http_scheme(&raw_ep, true);
+            dest.index = cfg.get_str("index").unwrap_or_else(|| "main".to_owned());
+            if let Some(tok) = cfg.get_str("token") {
+                assign_secret(&tok, &mut dest.token, &mut dest.token_env, name, ir);
+            }
+        }
+        "kafka" => {
+            dest.kind = "kafka";
+            let brokers = cfg.get_str_list("brokers");
+            if brokers.is_empty() {
+                dest.brokers.push("127.0.0.1:9092".to_owned());
+            } else {
+                dest.brokers = brokers;
+            }
+            dest.topic = cfg
+                .get_str("topic")
+                .unwrap_or_else(|| "hallow-events".to_owned());
+        }
+        "elasticsearch" | "opensearch" => {
+            dest.kind = "elastic_bulk";
+            let endpoints = cfg.get_str_list("endpoints");
+            let raw_ep = endpoints
+                .first()
+                .cloned()
+                .or_else(|| cfg.get_str("endpoint"))
+                .unwrap_or_else(|| "http://127.0.0.1:9200".to_owned());
+            dest.endpoint = ensure_http_scheme(&raw_ep, false);
+            dest.index = cfg
+                .get_str("logs_index")
+                .or_else(|| cfg.get_str("index"))
+                .unwrap_or_else(|| "hallow-logs".to_owned());
+        }
+        "prometheusremotewrite" => {
+            dest.kind = "prom_remote_write";
+            let raw_ep = cfg
+                .get_str("endpoint")
+                .unwrap_or_else(|| "http://127.0.0.1:9090/api/v1/write".to_owned());
+            dest.endpoint = ensure_http_scheme(&raw_ep, false);
+        }
+        "debug" | "logging" => {
+            ir.warnings.push(format!(
+                "OTel '{name}' debug exporter omitted; use Hallow's Live Capture UI or [logging] level=\"debug\""
+            ));
+            return;
+        }
+        other => {
+            ir.warnings.push(format!(
+                "OTel exporter '{name}' (type='{other}') has no automatic mapping; configure manually"
+            ));
+            return;
+        }
+    }
+
+    ir.destinations.push(dest);
+    ir.mapped_destinations += 1;
+}
+
+// ============================================================================
+// 3. Fluent Bit INI Parser & Migration
+// ============================================================================
+
+#[derive(Debug)]
+struct IniSection {
+    header: String,
+    pairs: Vec<(String, String)>,
+}
+
+impl IniSection {
+    fn get(&self, key: &str) -> Option<&str> {
+        self.pairs
+            .iter()
+            .find(|(k, _)| k.eq_ignore_ascii_case(key))
+            .map(|(_, v)| v.as_str())
+    }
+
+    fn get_all(&self, key: &str) -> Vec<&str> {
+        self.pairs
+            .iter()
+            .filter(|(k, _)| k.eq_ignore_ascii_case(key))
+            .map(|(_, v)| v.as_str())
+            .collect()
+    }
+}
+
+fn parse_fluent_bit_ini(input: &str) -> Result<Vec<IniSection>, String> {
+    let mut sections: Vec<IniSection> = Vec::new();
+    for (idx, raw) in input.lines().enumerate() {
+        let line = raw.trim();
+        if line.is_empty() || line.starts_with('#') {
+            continue;
+        }
+        if let Some(inner) = line.strip_prefix('[').and_then(|s| s.strip_suffix(']')) {
+            let header = inner.trim().to_ascii_uppercase();
+            if header.is_empty() {
+                return Err(format!("empty INI section header on line {}", idx + 1));
+            }
+            sections.push(IniSection {
+                header,
+                pairs: Vec::new(),
+            });
+            continue;
+        }
+        let Some(cur) = sections.last_mut() else {
+            return Err(format!(
+                "Fluent Bit key-value line {} appeared before any [SECTION] header",
+                idx + 1
+            ));
+        };
+        let split_pos = line
+            .find(|c: char| c.is_ascii_whitespace())
+            .ok_or_else(|| format!("malformed Fluent Bit INI directive on line {}", idx + 1))?;
+        let key = line[..split_pos].trim().to_owned();
+        let val = line[split_pos..].trim().to_owned();
+        cur.pairs.push((key, val));
+    }
+    if sections.is_empty() {
+        return Err("no Fluent Bit [INPUT], [FILTER], or [OUTPUT] sections found".to_owned());
+    }
+    Ok(sections)
+}
+
+fn migrate_fluent_bit(input: &str, ir: &mut MigratedConfig) -> Result<(), String> {
+    let sections = parse_fluent_bit_ini(input)?;
+    for (idx, sec) in sections.iter().enumerate() {
+        match sec.header.as_str() {
+            "INPUT" => migrate_fb_input(sec, ir),
+            "FILTER" => migrate_fb_filter(idx, sec, ir),
+            "OUTPUT" => migrate_fb_output(idx, sec, ir),
+            "SERVICE" | "PARSER" | "MULTILINE_PARSER" => {}
+            other => {
+                ir.warnings.push(format!(
+                    "Fluent Bit section '[{other}]' has no automatic mapping; skipped"
+                ));
+            }
+        }
+    }
+    Ok(())
+}
+
+fn migrate_fb_input(sec: &IniSection, ir: &mut MigratedConfig) {
+    let name = sec.get("Name").unwrap_or("").trim().to_ascii_lowercase();
+    let listen = sec.get("Listen").unwrap_or("0.0.0.0").trim();
+    match name.as_str() {
+        "tail" => {
+            let paths = sec.get("Path").map(split_csv_values).unwrap_or_default();
+            let slot = ir.files.get_or_insert_with(MigratedFiles::default);
+            for p in paths {
+                if !slot.paths.contains(&p) {
+                    slot.paths.push(p);
+                }
+            }
+            if let Some(db) = sec.get("DB")
+                && slot.checkpoint_path.is_empty()
+            {
+                db.clone_into(&mut slot.checkpoint_path);
+            }
+            if sec
+                .get("Multiline")
+                .is_some_and(|v| v.eq_ignore_ascii_case("on"))
+                || sec.get("multiline.parser").is_some()
+            {
+                slot.multiline = true;
+            }
+            slot.enabled = !slot.paths.is_empty();
+            if !slot.enabled {
+                ir.warnings.push(
+                    "Fluent Bit [INPUT] tail missing Path; sources.files left disabled".to_owned(),
+                );
+            }
+            ir.mapped_sources += 1;
+        }
+        "syslog" => {
+            let port = sec.get("Port").unwrap_or("5140").trim();
+            let mode = sec.get("Mode").unwrap_or("udp").trim().to_ascii_lowercase();
+            let addr = format!("{listen}:{port}");
+            let slot = ir.syslog.get_or_insert_with(MigratedSyslog::default);
+            if mode == "tcp" {
+                slot.tcp_addr = addr;
+            } else {
+                slot.udp_addr = addr;
+            }
+            ir.mapped_sources += 1;
+        }
+        "forward" => {
+            let port = sec.get("Port").unwrap_or("24224").trim();
+            ir.fluent = Some(MigratedFluent {
+                addr: format!("{listen}:{port}"),
+            });
+            ir.mapped_sources += 1;
+        }
+        "http" => {
+            let port = sec.get("Port").unwrap_or("8088").trim();
+            let slot = ir.http.get_or_insert_with(MigratedHttp::default);
+            if slot.addr.is_empty() {
+                slot.addr = format!("{listen}:{port}");
+            }
+            ir.mapped_sources += 1;
+        }
+        "opentelemetry" => {
+            let port = sec.get("Port").unwrap_or("4318").trim();
+            ir.ingress_notes.push(
+                "Migrated from Fluent Bit [INPUT] opentelemetry (native Hallow OTLP HTTP ingress)."
+                    .to_owned(),
+            );
+            ir.set_ingress_http(&format!("{listen}:{port}"));
+            ir.mapped_sources += 1;
+        }
+        "statsd" => {
+            let port = sec.get("Port").unwrap_or("8125").trim();
+            let slot = ir.statsd.get_or_insert_with(MigratedStatsd::default);
+            slot.udp_addr = format!("{listen}:{port}");
+            ir.mapped_sources += 1;
+        }
+        other => {
+            ir.warnings.push(format!(
+                "Fluent Bit [INPUT] Name='{other}' has no automatic mapping; configure manually"
+            ));
+        }
+    }
+}
+
+fn migrate_fb_filter(idx: usize, sec: &IniSection, ir: &mut MigratedConfig) {
+    let name = sec.get("Name").unwrap_or("").trim().to_ascii_lowercase();
+    match name.as_str() {
+        "grep" => {
+            let mut steps = Vec::new();
+            for rule in sec.get_all("Regex") {
+                if let Some((field, pat)) = split_two_tokens(rule) {
+                    let expr = format!("{field} ~= {}", toml_quote(pat));
+                    if is_valid_hallow_filter_expr(&expr) {
+                        steps.push(MigratedStep::Filter {
+                            expr,
+                            drop_on_false: true,
+                        });
+                    } else {
+                        ir.warnings.push(format!(
+                            "Fluent Bit grep Regex '{rule}' could not be compiled as Hallow filter; review manually"
+                        ));
+                    }
+                }
+            }
+            for rule in sec.get_all("Exclude") {
+                if let Some((field, pat)) = split_two_tokens(rule) {
+                    let expr = format!("!({field} ~= {})", toml_quote(pat));
+                    if is_valid_hallow_filter_expr(&expr) {
+                        steps.push(MigratedStep::Filter {
+                            expr,
+                            drop_on_false: true,
+                        });
+                    } else {
+                        ir.warnings.push(format!(
+                            "Fluent Bit grep Exclude '{rule}' could not be compiled as Hallow filter; review manually"
+                        ));
+                    }
+                }
+            }
+            if !steps.is_empty() {
+                let pipe_name = ir.unique_pipe_name(&format!("fb_grep_{idx}"));
+                ir.pipelines.push(MigratedPipeline {
+                    name: pipe_name,
+                    steps,
+                });
+            }
+            ir.mapped_transforms += 1;
+        }
+        "modify" => {
+            let mut steps = Vec::new();
+            let mut dropped = Vec::new();
+            for (k, v) in &sec.pairs {
+                match k.to_ascii_lowercase().as_str() {
+                    "set" | "add" => {
+                        if let Some((field, val)) = split_two_tokens(v) {
+                            steps.push(MigratedStep::Set {
+                                field: field.to_owned(),
+                                value: val.to_owned(),
+                            });
+                        }
+                    }
+                    "rename" => {
+                        if let Some((from, to)) = split_two_tokens(v) {
+                            steps.push(MigratedStep::Rename {
+                                from: from.to_owned(),
+                                to: to.to_owned(),
+                            });
+                        }
+                    }
+                    "copy" => {
+                        if let Some((from, to)) = split_two_tokens(v) {
+                            steps.push(MigratedStep::CopyField {
+                                from: from.to_owned(),
+                                to: to.to_owned(),
+                            });
+                        }
+                    }
+                    "remove" => {
+                        let f = v.trim();
+                        if !f.is_empty() {
+                            dropped.push(f.to_owned());
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            if !dropped.is_empty() {
+                steps.push(MigratedStep::DropFields { fields: dropped });
+            }
+            if !steps.is_empty() {
+                let pipe_name = ir.unique_pipe_name(&format!("fb_modify_{idx}"));
+                ir.pipelines.push(MigratedPipeline {
+                    name: pipe_name,
+                    steps,
+                });
+            }
+            ir.mapped_transforms += 1;
+        }
+        other => {
+            ir.warnings.push(format!(
+                "Fluent Bit [FILTER] Name='{other}' has no automatic mapping; translate to [pipelines] if needed"
+            ));
+        }
+    }
+}
+
+#[allow(clippy::too_many_lines)]
+fn migrate_fb_output(idx: usize, sec: &IniSection, ir: &mut MigratedConfig) {
+    let name = sec.get("Name").unwrap_or("").trim().to_ascii_lowercase();
+    let tls_on = sec.get("TLS").is_some_and(|v| v.eq_ignore_ascii_case("on"));
+    let scheme = if tls_on { "https" } else { "http" };
+    let host = sec.get("Host").unwrap_or("127.0.0.1").trim();
+
+    if name == "s3" {
+        let bucket = sec.get("bucket").unwrap_or("").trim();
+        if bucket.is_empty() {
+            ir.warnings
+                .push("Fluent Bit [OUTPUT] s3 missing bucket; skipped [cold_tap]".to_owned());
+            return;
+        }
+        let region = sec.get("region").unwrap_or("").trim().to_owned();
+        let prefix = sec
+            .get("s3_key_format")
+            .unwrap_or("")
+            .split('$')
+            .next()
+            .unwrap_or("")
+            .trim_matches('/')
+            .to_owned();
+        let destination = if prefix.is_empty() {
+            format!("s3://{bucket}")
+        } else {
+            format!("s3://{bucket}/{prefix}")
+        };
+        ir.cold_tap = Some(MigratedColdTap {
+            destination,
+            region,
+            endpoint: sec.get("endpoint").unwrap_or("").trim().to_owned(),
+        });
+        ir.mapped_destinations += 1;
+        return;
+    }
+
+    let dest_name = ir.unique_dest_name(sec.get("Alias").unwrap_or(&format!("{name}_{idx}")));
+    let mut dest = MigratedDest {
+        name: dest_name,
+        ..MigratedDest::default()
+    };
+    if let Some(comp) = sec.get("compress") {
+        dest.compression = normalize_compression(comp);
+    }
+
+    match name.as_str() {
+        "es" | "opensearch" => {
+            let port = sec.get("Port").unwrap_or("9200").trim();
+            dest.kind = "elastic_bulk";
+            dest.endpoint = format!("{scheme}://{host}:{port}");
+            sec.get("Index")
+                .or_else(|| sec.get("Logstash_Prefix"))
+                .unwrap_or("hallow-logs")
+                .trim()
+                .clone_into(&mut dest.index);
+            if let Some(u) = sec.get("HTTP_User") {
+                u.trim().clone_into(&mut dest.username);
+            }
+            if let Some(p) = sec.get("HTTP_Passwd") {
+                assign_secret(p, &mut dest.password, &mut dest.password_env, &name, ir);
+            }
+        }
+        "loki" => {
+            let port = sec.get("Port").unwrap_or("3100").trim();
+            dest.kind = "loki";
+            dest.endpoint = format!("{scheme}://{host}:{port}");
+        }
+        "splunk" => {
+            let port = sec.get("Port").unwrap_or("8088").trim();
+            dest.kind = "splunk_hec";
+            dest.endpoint = format!("{scheme}://{host}:{port}");
+            if let Some(tok) = sec.get("Splunk_Token") {
+                assign_secret(tok, &mut dest.token, &mut dest.token_env, &name, ir);
+            }
+        }
+        "datadog" => {
+            let dd_host = sec
+                .get("Host")
+                .unwrap_or("http-intake.logs.datadoghq.com")
+                .trim();
+            let dd_scheme = if sec
+                .get("TLS")
+                .is_some_and(|v| v.eq_ignore_ascii_case("off"))
+            {
+                "http"
+            } else {
+                "https"
+            };
+            dest.kind = "datadog_logs";
+            dest.endpoint = format!("{dd_scheme}://{dd_host}");
+            if let Some(key) = sec.get("apikey") {
+                assign_secret(key, &mut dest.token, &mut dest.token_env, &name, ir);
+            }
+        }
+        "kafka" => {
+            dest.kind = "kafka";
+            let brokers = sec.get("Brokers").map(split_csv_values).unwrap_or_default();
+            dest.brokers = if brokers.is_empty() {
+                vec!["127.0.0.1:9092".to_owned()]
+            } else {
+                brokers
+            };
+            sec.get("Topics")
+                .and_then(|t| t.split(',').next())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .unwrap_or("hallow-events")
+                .clone_into(&mut dest.topic);
+        }
+        "http" => {
+            let port = sec.get("Port").unwrap_or("8080").trim();
+            let uri = sec.get("URI").unwrap_or("/").trim();
+            let sep = if uri.starts_with('/') { "" } else { "/" };
+            dest.kind = "webhook";
+            dest.endpoint = format!("{scheme}://{host}:{port}{sep}{uri}");
+        }
+        "opentelemetry" => {
+            let port = sec.get("Port").unwrap_or("4318").trim();
+            dest.kind = "otlp_http";
+            dest.endpoint = format!("{scheme}://{host}:{port}");
+        }
+        "stdout" | "null" => {
+            ir.warnings.push(format!(
+                "Fluent Bit [OUTPUT] '{name}' omitted; use Hallow Live Capture UI or [logging]"
+            ));
+            return;
+        }
+        other => {
+            ir.warnings.push(format!(
+                "Fluent Bit [OUTPUT] Name='{other}' has no automatic mapping; configure manually"
+            ));
+            return;
+        }
+    }
+
+    ir.destinations.push(dest);
+    ir.mapped_destinations += 1;
+}
+
+// ============================================================================
+// Shared String, Secret, Address & Validation Helpers
+// ============================================================================
+
+fn toml_str(tbl: &toml::map::Map<String, toml::Value>, key: &str) -> Option<String> {
+    tbl.get(key)
+        .and_then(toml::Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned)
+}
+
+fn toml_str_or_list(tbl: &toml::map::Map<String, toml::Value>, key: &str) -> Vec<String> {
+    match tbl.get(key) {
+        Some(toml::Value::Array(items)) => items
+            .iter()
+            .filter_map(toml::Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned)
+            .collect(),
+        Some(toml::Value::String(s)) => split_csv_values(s),
+        _ => Vec::new(),
+    }
+}
+
+fn split_csv_values(raw: &str) -> Vec<String> {
+    raw.split(',')
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned)
+        .collect()
+}
+
+fn split_two_tokens(raw: &str) -> Option<(&str, &str)> {
+    let t = raw.trim();
+    let pos = t.find(|c: char| c.is_ascii_whitespace())?;
+    let first = t[..pos].trim();
+    let rest = t[pos..].trim();
+    if first.is_empty() || rest.is_empty() {
+        None
+    } else {
+        Some((first, rest))
+    }
+}
+
+fn extract_env_var(raw: &str) -> Option<String> {
+    let t = raw.trim();
+    let inner = t
+        .strip_prefix("${env:")
+        .or_else(|| t.strip_prefix("${"))
+        .and_then(|s| s.strip_suffix('}'))?;
+    let name = inner.split(':').next().unwrap_or(inner).trim();
+    if !name.is_empty() && name.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_') {
+        Some(name.to_owned())
+    } else {
+        None
+    }
+}
+
+fn assign_secret(
+    raw: &str,
+    literal_out: &mut String,
+    env_out: &mut String,
+    label: &str,
+    ir: &mut MigratedConfig,
+) {
+    if let Some(env_name) = extract_env_var(raw) {
+        *env_out = env_name;
+    } else if !raw.trim().is_empty() {
+        raw.trim().clone_into(literal_out);
+        ir.warnings.push(format!(
+            "destination '{label}' contains a literal credential; move it to an environment variable (*_env) before production deployment"
+        ));
+    }
+}
+
+fn normalize_compression(raw: &str) -> String {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "gzip" | "gz" => "gzip".to_owned(),
+        "zstd" => "zstd".to_owned(),
+        "snappy" => "snappy".to_owned(),
+        _ => "none".to_owned(),
+    }
+}
+
+fn strip_scheme(raw: &str) -> &str {
+    let t = raw.trim();
+    if let Some((_, rest)) = t.split_once("://") {
+        rest
+    } else {
+        t
+    }
+}
+
+fn ensure_http_scheme(raw: &str, prefer_https: bool) -> String {
+    let t = raw.trim();
+    if t.starts_with("http://") || t.starts_with("https://") {
+        t.to_owned()
+    } else if prefer_https {
+        format!("https://{t}")
+    } else {
+        format!("http://{t}")
+    }
+}
+
+fn normalize_socket_addr(raw: &str, default_port: u16) -> Option<String> {
+    let cleaned = strip_scheme(raw).split('/').next()?.trim();
+    if cleaned.is_empty() {
+        return None;
+    }
+    let candidate = if let Some(port) = cleaned.strip_prefix(':') {
+        format!("0.0.0.0:{port}")
+    } else if let Some(rest) = cleaned.strip_prefix("localhost:") {
+        format!("127.0.0.1:{rest}")
+    } else if cleaned.eq_ignore_ascii_case("localhost") {
+        format!("127.0.0.1:{default_port}")
+    } else if !cleaned.contains(':') {
+        format!("{cleaned}:{default_port}")
+    } else {
+        cleaned.to_owned()
+    };
+    candidate.parse::<SocketAddr>().ok().map(|a| a.to_string())
+}
+
+fn addr_port(addr: &str) -> Option<u16> {
+    addr.parse::<SocketAddr>().ok().map(|s| s.port())
+}
+
+fn is_valid_human_duration(raw: &str) -> bool {
+    let t = raw.trim();
+    let split = t.find(|c: char| !c.is_ascii_digit()).unwrap_or(t.len());
+    let (num, unit) = t.split_at(split);
+    !num.is_empty() && num.parse::<u64>().is_ok() && matches!(unit.trim(), "ms" | "s" | "m" | "h")
+}
+
+fn sanitize_ident(raw: &str, fallback: &str) -> String {
+    let mut out = String::with_capacity(raw.len());
+    for ch in raw.chars() {
+        if ch.is_ascii_alphanumeric() || ch == '_' || ch == '-' {
+            out.push(ch.to_ascii_lowercase());
+        } else if !out.ends_with('_') {
+            out.push('_');
+        }
+    }
+    let trimmed = out.trim_matches('_');
+    if trimmed.is_empty() {
+        fallback.to_owned()
+    } else {
+        trimmed.to_owned()
+    }
+}
+
+fn unquote_simple(raw: &str) -> Option<String> {
+    let t = raw.trim();
+    if let Some(inner) = t.strip_prefix('"').and_then(|s| s.strip_suffix('"')) {
+        return Some(inner.replace("\\\"", "\"").replace("\\\\", "\\"));
+    }
+    if let Some(inner) = t.strip_prefix('\'').and_then(|s| s.strip_suffix('\'')) {
+        return Some(inner.to_owned());
+    }
+    None
+}
+
+fn toml_quote(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len() + 2);
+    out.push('"');
+    for ch in raw.chars() {
+        match ch {
+            '\\' => out.push_str("\\\\"),
+            '"' => out.push_str("\\\""),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\t' => out.push_str("\\t"),
+            c if c.is_control() => {
+                let _ = write!(out, "\\u{:04x}", u32::from(c));
+            }
+            c => out.push(c),
+        }
+    }
+    out.push('"');
+    out
+}
+
+fn toml_str_array(items: &[String]) -> String {
+    let mut out = String::from("[");
+    for (i, item) in items.iter().enumerate() {
+        if i > 0 {
+            out.push_str(", ");
+        }
+        out.push_str(&toml_quote(item));
+    }
+    out.push(']');
+    out
+}
+
+fn is_valid_hallow_filter_expr(expr: &str) -> bool {
+    let probe = format!(
+        "[pipelines]\nenabled = true\n[[pipelines.routes]]\nname = \"probe\"\npipeline = \"p\"\n[[pipelines.pipelines]]\nname = \"p\"\nsteps = [{{ type = \"filter\", expr = {}, drop_on_false = true }}]\n",
+        toml_quote(expr)
+    );
+    HallowConfig::from_toml_str(&probe).is_ok()
+}
+
+// ============================================================================
+// Unit Tests
+// ============================================================================
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn migrate_source_parse_and_as_str_roundtrip() {
+        assert_eq!(MigrateSource::parse("vector"), Some(MigrateSource::Vector));
+        assert_eq!(MigrateSource::parse("VECTOR"), Some(MigrateSource::Vector));
+        assert_eq!(MigrateSource::parse("otel"), Some(MigrateSource::Otel));
+        assert_eq!(
+            MigrateSource::parse("otel-collector"),
+            Some(MigrateSource::Otel)
+        );
+        assert_eq!(
+            MigrateSource::parse("opentelemetry"),
+            Some(MigrateSource::Otel)
+        );
+        assert_eq!(
+            MigrateSource::parse("fluent-bit"),
+            Some(MigrateSource::FluentBit)
+        );
+        assert_eq!(
+            MigrateSource::parse("fluentbit"),
+            Some(MigrateSource::FluentBit)
+        );
+        assert_eq!(MigrateSource::parse("unknown"), None);
+
+        assert_eq!(MigrateSource::Vector.as_str(), "vector");
+        assert_eq!(MigrateSource::Otel.as_str(), "otel");
+        assert_eq!(MigrateSource::FluentBit.as_str(), "fluent-bit");
+    }
+
+    #[test]
+    fn vector_full_pipeline_disk_wal_s3_clickhouse_kafka_validates() {
+        let vector_toml = r#"
+[sources.sys_in]
+type = "syslog"
+address = "0.0.0.0:5140"
+mode = "udp"
+
+[sources.hec_in]
+type = "splunk_hec"
+address = "0.0.0.0:8088"
+token = "${SPLUNK_INGEST_TOKEN}"
+
+[sources.kafka_in]
+type = "kafka"
+bootstrap_servers = "kafka-1:9092,kafka-2:9092"
+topics = ["app-logs", "audit-logs"]
+group_id = "vector-prod"
+
+[sources.app_files]
+type = "file"
+include = ["/var/log/app/*.log"]
+
+[sources.app_files.multiline]
+mode = "continue_through"
+
+[sources.statsd_in]
+type = "statsd"
+address = "0.0.0.0:8125"
+mode = "udp"
+
+[sources.otel_in]
+type = "opentelemetry"
+[sources.otel_in.grpc]
+address = "0.0.0.0:4317"
+[sources.otel_in.http]
+address = "0.0.0.0:4318"
+
+[sources.fluent_in]
+type = "fluent"
+address = "0.0.0.0:24224"
+
+[sources.nats_in]
+type = "nats"
+url = "nats://nats.internal:4222"
+subject = "telemetry.>"
+
+[transforms.parse_and_clean]
+type = "remap"
+source = '''
+. = parse_json!(.message)
+del(.debug_trace)
+.src_ip = del(.client_ip)
+.env = "prod"
+if exists(.custom) { .x = 1 }
+'''
+
+[transforms.drop_debug]
+type = "filter"
+condition = '.level != "debug"'
+
+[transforms.group_sessions]
+type = "reduce"
+group_by = ["session_id"]
+
+[sinks.ch_out]
+type = "clickhouse"
+endpoint = "http://clickhouse:8123"
+database = "observability"
+table = "logs_v2"
+compression = "gzip"
+[sinks.ch_out.buffer]
+type = "disk"
+max_size = 2147483648
+
+[sinks.es_out]
+type = "elasticsearch"
+endpoints = ["http://es-1:9200", "http://es-2:9200"]
+[sinks.es_out.bulk]
+index = "prod-logs"
+
+[sinks.loki_out]
+type = "loki"
+endpoint = "http://loki:3100"
+
+[sinks.splunk_out]
+type = "splunk_hec_logs"
+endpoint = "https://splunk:8088"
+default_token = "${SPLUNK_OUT_TOKEN}"
+index = "sec"
+
+[sinks.dd_out]
+type = "datadog_logs"
+default_api_key = "${DD_API_KEY}"
+
+[sinks.kafka_out]
+type = "kafka"
+bootstrap_servers = "kafka-out:9092"
+topic = "filtered-logs"
+compression = "zstd"
+
+[sinks.prom_out]
+type = "prometheus_remote_write"
+endpoint = "http://mimir:9009/api/v1/push"
+
+[sinks.nats_out]
+type = "nats"
+url = "nats://127.0.0.1:4222"
+subject = "out.logs"
+
+[sinks.cold_archive]
+type = "aws_s3"
+bucket = "corp-telemetry-lake"
+region = "us-west-2"
+key_prefix = "vector/prod/"
+"#;
+
+        let report = migrate_config(MigrateSource::Vector, vector_toml).unwrap();
+        assert_eq!(report.mapped_sources, 8);
+        assert_eq!(report.mapped_transforms, 3);
+        assert_eq!(report.mapped_destinations, 9);
+
+        // Verify generated TOML strictly passes HallowConfig validation and matches expectations.
+        let cfg = HallowConfig::from_toml_str(&report.toml).unwrap();
+        assert!(cfg.sources.syslog.enabled);
+        assert!(cfg.sources.http.enabled);
+        assert_eq!(cfg.sources.http.splunk_hec_token_env, "SPLUNK_INGEST_TOKEN");
+        assert!(cfg.sources.kafka.enabled);
+        assert_eq!(cfg.sources.kafka.brokers.len(), 2);
+        assert!(cfg.sources.files.enabled);
+        assert!(cfg.sources.files.multiline);
+        assert!(cfg.sources.statsd.enabled);
+        assert!(cfg.sources.fluent.enabled);
+        assert!(cfg.sources.nats.enabled);
+        assert!(cfg.cold_tap.enabled);
+        assert_eq!(
+            cfg.cold_tap.destination,
+            "s3://corp-telemetry-lake/vector/prod"
+        );
+        assert_eq!(cfg.cold_tap.region, "us-west-2");
+        assert!(cfg.pipelines.enabled);
+        assert_eq!(cfg.pipelines.pipelines.len(), 3);
+
+        // Verify disk buffer automatically mapped to WAL settings on ClickHouse destination.
+        let ch = cfg
+            .destinations
+            .destinations
+            .iter()
+            .find(|d| d.name == "ch_out")
+            .unwrap();
+        assert_eq!(ch.wal_mode, "on_backpressure");
+        assert_eq!(ch.wal_dir, "/var/lib/hallow/wal/ch_out");
+        assert_eq!(ch.wal_max_bytes.as_u64(), 2 * 1024 * 1024 * 1024);
+        assert_eq!(ch.database, "observability");
+        assert_eq!(ch.table, "logs_v2");
+        assert_eq!(ch.compression, "gzip");
+
+        // Verify summary JSON renders cleanly.
+        let summary = report.to_summary_json();
+        assert!(summary.contains("\"mapped_sources\":8"));
+        assert!(summary.contains("\"mapped_destinations\":9"));
+        assert!(summary.contains("\"mapped_transforms\":3"));
+        assert!(!report.warnings.is_empty());
+    }
+
+    #[test]
+    fn otel_collector_yaml_tail_sampling_memory_limiter_and_exporters_validate() {
+        let otel_yaml = r"
+# Production OpenTelemetry Collector gateway config
+receivers:
+  otlp:
+    protocols:
+      grpc:
+        endpoint: 0.0.0.0:4317
+      http:
+        endpoint: 0.0.0.0:4318
+  syslog/prod:
+    tcp:
+      listen_address: 0.0.0.0:6514
+  splunk_hec:
+    endpoint: 0.0.0.0:8088
+  filelog/pods:
+    include:
+      - /var/log/pods/*/*/*.log
+      - /var/log/containers/*.log
+  prometheus:
+    config: {}
+
+processors:
+  memory_limiter:
+    check_interval: 1s
+    limit_mib: 1024
+  tail_sampling:
+    decision_wait: 15s
+    policies:
+      - name: keep-errors
+        type: status_code
+        status_code:
+          status_codes: [ERROR]
+      - name: slow-traces
+        type: latency
+        latency:
+          threshold_ms: 1500
+      - name: baseline-sample
+        type: probabilistic
+        probabilistic:
+          sampling_percentage: 5
+      - name: rate-cap
+        type: rate_limiting
+        rate_limiting:
+          spans_per_second: 2500
+  batch:
+    send_batch_size: 1024
+
+exporters:
+  otlp:
+    endpoint: tempo.monitoring.svc:4317
+    tls:
+      insecure: true
+    headers:
+      X-Scope-OrgID: prod
+  otlphttp/backup:
+    endpoint: https://otlp.backup.internal:4318
+    compression: zstd
+  clickhouse:
+    endpoint: http://clickhouse:8123
+    database: otel
+    logs_table_name: otel_logs
+  loki:
+    endpoint: http://loki:3100/loki/api/v1/push
+  datadog:
+    api:
+      key: ${env:DD_API_KEY}
+      site: us5.datadoghq.com
+  splunk_hec:
+    endpoint: https://splunk.internal:8088
+    token: ${env:SPLUNK_HEC_TOKEN}
+    index: otel
+  kafka:
+    brokers: [kafka-0:9092, kafka-1:9092]
+    topic: otel-logs
+  elasticsearch:
+    endpoints: [https://es.internal:9200]
+    logs_index: otel-logs
+  debug:
+    verbosity: detailed
+";
+
+        let report = migrate_config(MigrateSource::Otel, otel_yaml).unwrap();
+        assert_eq!(report.mapped_sources, 5);
+        assert_eq!(report.mapped_transforms, 3);
+        assert_eq!(report.mapped_destinations, 8);
+
+        let cfg = HallowConfig::from_toml_str(&report.toml).unwrap();
+        assert_eq!(cfg.arena.max_trace_mem.as_u64(), 1024 * 1024 * 1024);
+        assert_eq!(cfg.arena.decision_wait.as_duration().as_secs(), 15);
+        assert!(cfg.sampling.keep_errors);
+        assert_eq!(
+            cfg.sampling.latency_threshold.as_duration().as_millis(),
+            1500
+        );
+        assert!((cfg.sampling.probabilistic_rate - 0.05).abs() < 1e-4);
+        assert_eq!(cfg.sampling.target_traces_per_sec, 2500);
+        assert_eq!(cfg.hot_export.endpoint, "http://tempo.monitoring.svc:4317");
+        assert_eq!(
+            cfg.hot_export
+                .headers
+                .get("X-Scope-OrgID")
+                .map(String::as_str),
+            Some("prod")
+        );
+        assert!(cfg.sources.syslog.enabled);
+        assert!(cfg.sources.files.enabled);
+        assert_eq!(cfg.sources.files.paths.len(), 2);
+        assert_eq!(cfg.destinations.destinations.len(), 7);
+    }
+
+    #[test]
+    fn fluent_bit_ini_inputs_filters_outputs_and_s3_validate() {
+        let fb_ini = r"
+[SERVICE]
+    Flush        5
+    Log_Level    info
+
+[INPUT]
+    Name              tail
+    Path              /var/log/containers/*.log,/var/log/syslog
+    DB                /var/lib/fluent-bit/tail.db
+    Multiline         On
+
+[INPUT]
+    Name   syslog
+    Listen 0.0.0.0
+    Port   5140
+    Mode   udp
+
+[INPUT]
+    Name   forward
+    Listen 0.0.0.0
+    Port   24224
+
+[INPUT]
+    Name   http
+    Listen 0.0.0.0
+    Port   8088
+
+[INPUT]
+    Name   opentelemetry
+    Listen 0.0.0.0
+    Port   4318
+
+[FILTER]
+    Name    grep
+    Match   *
+    Regex   body ERROR|WARN
+    Exclude body healthcheck
+
+[FILTER]
+    Name   modify
+    Match  *
+    Set    cluster prod-us-east
+    Rename msg message
+    Copy   host source_host
+    Remove debug_id
+
+[OUTPUT]
+    Name            opensearch
+    Match           *
+    Host            opensearch.internal
+    Port            9200
+    TLS             On
+    Index           app-logs
+    HTTP_User       ingest
+    HTTP_Passwd     ${OS_PASSWORD}
+
+[OUTPUT]
+    Name  loki
+    Match *
+    Host  loki.internal
+    Port  3100
+
+[OUTPUT]
+    Name         splunk
+    Match        *
+    Host         splunk.internal
+    Port         8088
+    TLS          On
+    Splunk_Token ${SPLUNK_TOKEN}
+
+[OUTPUT]
+    Name   datadog
+    Match  *
+    Host   http-intake.logs.datadoghq.com
+    TLS    On
+    apikey ${DD_KEY}
+
+[OUTPUT]
+    Name    kafka
+    Match   *
+    Brokers kafka-0:9092,kafka-1:9092
+    Topics  fb-logs
+
+[OUTPUT]
+    Name          s3
+    Match         *
+    bucket        fb-cold-archive
+    region        us-east-1
+    s3_key_format /fluent-bit/$TAG/%Y/%m/%d/$UUID.gz
+
+[OUTPUT]
+    Name     http
+    Match    *
+    Host     webhook.internal
+    Port     8443
+    URI      /ingest
+    TLS      On
+    compress gzip
+";
+
+        let report = migrate_config(MigrateSource::FluentBit, fb_ini).unwrap();
+        assert_eq!(report.mapped_sources, 5);
+        assert_eq!(report.mapped_transforms, 2);
+        assert_eq!(report.mapped_destinations, 7);
+
+        let cfg = HallowConfig::from_toml_str(&report.toml).unwrap();
+        assert!(cfg.sources.files.enabled);
+        assert_eq!(cfg.sources.files.paths.len(), 2);
+        assert!(cfg.sources.files.multiline);
+        assert!(cfg.sources.syslog.enabled);
+        assert!(cfg.sources.fluent.enabled);
+        assert!(cfg.sources.http.enabled);
+        assert!(cfg.cold_tap.enabled);
+        assert_eq!(cfg.cold_tap.destination, "s3://fb-cold-archive/fluent-bit");
+        assert!(cfg.pipelines.enabled);
+        assert_eq!(cfg.pipelines.pipelines.len(), 2);
+        assert_eq!(cfg.destinations.destinations.len(), 6);
+    }
+
+    #[test]
+    fn rejects_empty_and_malformed_inputs_and_warns_on_unknown_plugins() {
+        assert!(migrate_config(MigrateSource::Vector, "   ").is_err());
+        assert!(migrate_config(MigrateSource::Vector, "[sources.bad\nnot valid toml").is_err());
+        assert!(migrate_config(MigrateSource::Otel, "not_otel: true\n").is_err());
+        assert!(migrate_config(MigrateSource::Otel, "receivers:\n\totlp: {}\n").is_err());
+        assert!(migrate_config(MigrateSource::FluentBit, "KeyWithoutSection value\n").is_err());
+        assert!(migrate_config(MigrateSource::FluentBit, "# comment only\n").is_err());
+
+        // Unknown plugins in Vector/OTel/Fluent Bit produce warnings and still validate cleanly.
+        let vec_unknown = r#"
+[sources.custom_src]
+type = "journald"
+[transforms.custom_tf]
+type = "lua"
+[sinks.custom_sink]
+type = "console"
+"#;
+        let rep = migrate_config(MigrateSource::Vector, vec_unknown).unwrap();
+        assert_eq!(rep.mapped_sources, 0);
+        assert_eq!(rep.mapped_transforms, 0);
+        assert_eq!(rep.mapped_destinations, 0);
+        assert_eq!(rep.warnings.len(), 3);
+        HallowConfig::from_toml_str(&rep.toml).unwrap();
+
+        let otel_edge = r#"
+receivers:
+  otlp:
+    protocols:
+      grpc:
+        endpoint: ":9090"
+      http:
+        endpoint: "not-a-valid-host:99999"
+  unknown_recv: {}
+processors:
+  memory_limiter:
+    limit_mib: 4
+  tail_sampling:
+    policies:
+      - name: exotic
+        type: string_attribute
+  custom_proc: {}
+exporters:
+  awss3:
+    s3uploader:
+      s3_bucket: otel-bucket
+      region: eu-west-1
+  prometheusremotewrite:
+    endpoint: http://prom:9090/api/v1/write
+  mystery_exp: {}
+"#;
+        let otel_rep = migrate_config(MigrateSource::Otel, otel_edge).unwrap();
+        assert!(otel_rep.warnings.len() >= 5);
+        let cfg = HallowConfig::from_toml_str(&otel_rep.toml).unwrap();
+        assert_eq!(cfg.arena.max_trace_mem.as_u64(), 16 * 1024 * 1024);
+        assert!(cfg.cold_tap.enabled);
+        assert_eq!(cfg.cold_tap.destination, "s3://otel-bucket");
+
+        let fb_unknown = r"
+[UNKNOWN]
+    Foo bar
+[INPUT]
+    Name cpu
+[FILTER]
+    Name lua
+[OUTPUT]
+    Name stdout
+[OUTPUT]
+    Name custom_sink
+";
+        let fb_rep = migrate_config(MigrateSource::FluentBit, fb_unknown).unwrap();
+        assert!(fb_rep.warnings.len() >= 4);
+        HallowConfig::from_toml_str(&fb_rep.toml).unwrap();
+    }
+
+    #[test]
+    fn duplicate_destination_names_and_literal_secret_warnings_are_handled_safely() {
+        let fb_dups = r"
+[OUTPUT]
+    Name   loki
+    Alias  shared_loki
+    Host   loki-a
+    Port   3100
+
+[OUTPUT]
+    Name   loki
+    Alias  shared_loki
+    Host   loki-b
+    Port   3100
+
+[OUTPUT]
+    Name         splunk
+    Host         splunk.local
+    Port         8088
+    Splunk_Token example-placeholder-val
+";
+        let rep = migrate_config(MigrateSource::FluentBit, fb_dups).unwrap();
+        let cfg = HallowConfig::from_toml_str(&rep.toml).unwrap();
+        assert_eq!(cfg.destinations.destinations.len(), 3);
+        assert_eq!(cfg.destinations.destinations[0].name, "shared_loki");
+        assert_eq!(cfg.destinations.destinations[1].name, "shared_loki_2");
+        assert!(
+            rep.warnings
+                .iter()
+                .any(|w| w.contains("literal credential"))
+        );
+    }
+
+    #[test]
+    fn vector_filter_contains_and_empty_source_guards_validate() {
+        let vec_partial = r#"
+[sources.empty_kafka]
+type = "kafka"
+
+[sources.empty_files]
+type = "file"
+
+[sources.empty_nats]
+type = "nats"
+
+[transforms.keep_err]
+type = "filter"
+condition = 'contains!(.body, "timeout")'
+
+[transforms.complex_filter]
+type = "filter"
+condition = 'match(.body, r"foo") && .x == .y'
+
+[sinks.web_out]
+type = "http"
+uri = "https://hooks.example.com/ingest"
+"#;
+        let rep = migrate_config(MigrateSource::Vector, vec_partial).unwrap();
+        let cfg = HallowConfig::from_toml_str(&rep.toml).unwrap();
+        assert!(!cfg.sources.kafka.enabled);
+        assert!(!cfg.sources.files.enabled);
+        assert!(!cfg.sources.nats.enabled);
+        assert_eq!(cfg.pipelines.pipelines.len(), 1);
+        assert_eq!(cfg.destinations.destinations.len(), 1);
+        assert!(rep.warnings.len() >= 4);
+    }
+
+    #[test]
+    fn vector_edge_variants_tcp_array_buffers_numeric_vrl_and_duplicate_s3_validate() {
+        let vec_edges = r#"
+[sources.sys_tcp]
+type = "syslog"
+mode = "tcp"
+
+[sources.sys_udp_default]
+type = "syslog"
+
+[sources.dd_in]
+type = "datadog_logs"
+address = "0.0.0.0:8088"
+api_key = "${DD_INGEST_KEY}"
+
+[sources.hec_lit]
+type = "splunk_hec"
+token = "placeholder-token-value"
+
+[sources.statsd_tcp]
+type = "statsd"
+mode = "tcp"
+address = "0.0.0.0:8126"
+
+[sources.otel_bad]
+type = "opentelemetry"
+[sources.otel_bad.grpc]
+address = "invalid-host:99999"
+[sources.otel_bad.http]
+address = "0.0.0.0:4317"
+
+[transforms.vrl_single_quote]
+type = "remap"
+source = """
+# comment line
+.tag = 'alpha'
+"""
+
+[transforms.num_filter]
+type = "filter"
+[transforms.num_filter.condition]
+source = ".status >= 500"
+
+[transforms.empty_filter]
+type = "filter"
+
+[transforms.no_group_reduce]
+type = "reduce"
+
+[sinks.ch_arr_buf]
+type = "clickhouse"
+endpoint = "http://ch:8123"
+compression = "snappy"
+[[sinks.ch_arr_buf.buffer]]
+type = "disk_v2"
+
+[sinks.k_no_brokers]
+type = "kafka"
+compression = "lz4"
+
+[sinks.s3_empty]
+type = "aws_s3"
+
+[sinks.s3_one]
+type = "aws_s3"
+bucket = "bucket-one"
+
+[sinks.s3_two]
+type = "aws_s3"
+bucket = "bucket-two"
+endpoint = "http://127.0.0.1:9000"
+"#;
+        let rep = migrate_config(MigrateSource::Vector, vec_edges).unwrap();
+        let cfg = HallowConfig::from_toml_str(&rep.toml).unwrap();
+        assert_eq!(cfg.sources.syslog.tcp_addr, "0.0.0.0:6514");
+        assert_eq!(cfg.sources.syslog.udp_addr, "0.0.0.0:5140");
+        assert_eq!(cfg.sources.http.datadog_api_key_env, "DD_INGEST_KEY");
+        assert_eq!(cfg.sources.statsd.tcp_addr, "0.0.0.0:8126");
+        assert_eq!(cfg.cold_tap.destination, "s3://bucket-two");
+        assert_eq!(cfg.cold_tap.endpoint, "http://127.0.0.1:9000");
+        let ch = cfg
+            .destinations
+            .destinations
+            .iter()
+            .find(|d| d.name == "ch_arr_buf")
+            .unwrap();
+        assert_eq!(ch.wal_mode, "on_backpressure");
+        assert_eq!(ch.compression, "snappy");
+    }
+
+    #[test]
+    fn otel_yaml_edge_constructs_and_error_paths_are_covered() {
+        let otel_more = r#"---
+receivers:
+  syslog/udp:
+    udp:
+      listen_address: 0.0.0.0:5140
+  syslog/default: {}
+  filelog/empty: {}
+  kafka/in:
+    brokers: "k1:9092,k2:9092"
+    topic: "otel-in"
+    group_id: 'otel-grp'
+  prometheus/metrics:
+    config: { scrape_configs: [{ job_name: "a \"b\" # not comment" }] }
+
+processors:
+  memory_limiter: {}
+
+exporters:
+  otlp/primary:
+    endpoint: collector.internal:4317
+    headers:
+      x-note: 'it''s ok'
+  otlp/secondary:
+    endpoint: https://backup.internal:4318
+  awss3/valid:
+    s3uploader:
+      s3_bucket: otel-lake
+      s3_prefix: /traces/raw/
+      region: us-east-1
+  awss3/missing:
+    s3uploader: {}
+  kafka/default: {}
+...
+"#;
+        let rep = migrate_config(MigrateSource::Otel, otel_more).unwrap();
+        let cfg = HallowConfig::from_toml_str(&rep.toml).unwrap();
+        assert_eq!(cfg.hot_export.endpoint, "https://collector.internal:4317");
+        assert_eq!(
+            cfg.hot_export.headers.get("x-note").map(String::as_str),
+            Some("it's ok")
+        );
+        assert!(cfg.sources.kafka.enabled);
+        assert_eq!(cfg.cold_tap.destination, "s3://otel-lake/traces/raw");
+
+        // Malformed YAML parser paths:
+        assert!(parse_yaml_document("# only comment\n---\n").is_err());
+        assert!(parse_yaml_document("- a\n- b\n").is_ok());
+        assert!(migrate_config(MigrateSource::Otel, "- item1\n- item2\n").is_err());
+        assert!(parse_yaml_document("a:\n  b: 1\n    c: 2\n").is_err());
+        assert!(parse_yaml_document("a:\n  - 1\n    - 2\n").is_err());
+        assert!(parse_yaml_document("not_a_kv_line\n").is_err());
+        let nested_seq = parse_yaml_document("items:\n  -\n    k: v\n  -\n").unwrap();
+        assert_eq!(
+            nested_seq
+                .get("items")
+                .and_then(YamlVal::as_seq)
+                .map(<[_]>::len),
+            Some(2)
+        );
+        // Deep nesting cap:
+        let mut deep = String::new();
+        for i in 0..40 {
+            for _ in 0..i {
+                deep.push_str("  ");
+            }
+            let _ = writeln!(deep, "k{i}:");
+        }
+        assert!(parse_yaml_document(&deep).is_err());
+    }
+
+    #[test]
+    fn fluent_bit_edge_cases_and_helper_functions_are_covered() {
+        let fb_edges = r"
+[INPUT]
+    Name             tail
+    multiline.parser java
+
+[INPUT]
+    Name   syslog
+    Mode   tcp
+    Port   6514
+
+[INPUT]
+    Name   statsd
+    Listen 0.0.0.0
+    Port   8125
+
+[FILTER]
+    Name    grep
+    Regex   body [unclosed_regex
+    Exclude body (unclosed_regex
+
+[OUTPUT]
+    Name   s3
+
+[OUTPUT]
+    Name   s3
+    bucket plain-bucket
+
+[OUTPUT]
+    Name   datadog
+    TLS    Off
+    apikey dd-placeholder-key
+
+[OUTPUT]
+    Name kafka
+
+[OUTPUT]
+    Name opentelemetry
+    Host otel.internal
+    Port 4318
+
+[OUTPUT]
+    Name        es
+    Host        es.internal
+    HTTP_User   u
+    HTTP_Passwd literal-pass-placeholder
+";
+        let rep = migrate_config(MigrateSource::FluentBit, fb_edges).unwrap();
+        let cfg = HallowConfig::from_toml_str(&rep.toml).unwrap();
+        assert!(!cfg.sources.files.enabled);
+        assert!(cfg.sources.files.multiline);
+        assert_eq!(cfg.sources.syslog.tcp_addr, "0.0.0.0:6514");
+        assert!(cfg.sources.statsd.enabled);
+        assert_eq!(cfg.cold_tap.destination, "s3://plain-bucket");
+        assert!(
+            cfg.destinations
+                .destinations
+                .iter()
+                .any(|d| d.kind == crate::destinations::DestinationKind::OtlpHttp)
+        );
+        assert!(migrate_config(MigrateSource::FluentBit, "[]\nName tail\n").is_err());
+        assert!(migrate_config(MigrateSource::FluentBit, "[INPUT]\nNoValueHere\n").is_err());
+
+        // Direct helper edge-case checks:
+        assert_eq!(
+            toml_quote("a\\b\n\r\t\x01\""),
+            "\"a\\\\b\\n\\r\\t\\u0001\\\"\""
+        );
+        assert_eq!(sanitize_ident("!!!", "fallback"), "fallback");
+        assert_eq!(normalize_socket_addr("", 4317), None);
+        assert_eq!(
+            normalize_socket_addr("localhost:4317", 4317).as_deref(),
+            Some("127.0.0.1:4317")
+        );
+        assert_eq!(
+            normalize_socket_addr("localhost", 4318).as_deref(),
+            Some("127.0.0.1:4318")
+        );
+        assert_eq!(
+            normalize_socket_addr("127.0.0.1", 4318).as_deref(),
+            Some("127.0.0.1:4318")
+        );
+        assert_eq!(extract_env_var("${bad-name!}"), None);
+        assert_eq!(split_two_tokens("onlyone"), None);
+        assert_eq!(unquote_simple("bare"), None);
+        assert_eq!(translate_simple_vrl_condition("   "), None);
+        assert_eq!(clean_vrl_path(".bad$field"), None);
+        assert!(YamlVal::Scalar("x".to_owned()).as_map().is_none());
+        assert!(YamlVal::Scalar("x".to_owned()).as_seq().is_none());
+        assert_eq!(YamlVal::Seq(Vec::new()).as_scalar(), None);
+        assert!(YamlVal::Map(Vec::new()).get_str_list("missing").is_empty());
+
+        // Duplicate pipeline names deduplicate cleanly:
+        let mut ir = MigratedConfig::new(MigrateSource::Vector);
+        assert_eq!(ir.unique_pipe_name("p"), "p");
+        assert_eq!(ir.unique_pipe_name("p"), "p_2");
+    }
+}
