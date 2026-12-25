@@ -433,6 +433,7 @@ async fn live_leader_mtls_x509_client_cert_rbac_enforces_roles_and_groups() {
             ca_path: ca_p.display().to_string(),
             cert_path: ed_c.display().to_string(),
             key_path: ed_k.display().to_string(),
+            ..Default::default()
         },
         false,
     )
@@ -442,6 +443,7 @@ async fn live_leader_mtls_x509_client_cert_rbac_enforces_roles_and_groups() {
             ca_path: ca_p.display().to_string(),
             cert_path: bob_c.display().to_string(),
             key_path: bob_k.display().to_string(),
+            ..Default::default()
         },
         false,
     )

@@ -144,6 +144,11 @@
           "type": "string",
           "default": "",
           "description": "Optional PEM client private key file path for outbound mTLS (must be paired with cert_path)."
+        },
+        "proxy_url": {
+          "type": "string",
+          "default": "",
+          "description": "Optional corporate HTTP/HTTPS forward proxy URL (http://[user:pass@]host:port). Empty honors HTTPS_PROXY/HTTP_PROXY/NO_PROXY; set to 'none' to bypass env proxies."
         }
       }
     },
@@ -256,6 +261,11 @@
       "type": "object",
       "additionalProperties": false,
       "properties": {
+        "enabled": {
+          "type": "boolean",
+          "default": true,
+          "description": "Enable fixed-memory tail-sampling trace arena and trace shard threads. Set false for ultra-low-RAM edge log/metric agents."
+        },
         "max_trace_mem": {
           "$ref": "#/$defs/ByteSize",
           "default": "512MiB",
@@ -2663,7 +2673,18 @@
         "sasl_password_env": {
           "type": "string",
           "default": "",
-          "description": "Environment variable supplying the SASL/PLAIN password."
+          "description": "Environment variable supplying the SASL password."
+        },
+        "sasl_mechanism": {
+          "type": "string",
+          "enum": [
+            "",
+            "PLAIN",
+            "SCRAM-SHA-256",
+            "SCRAM-SHA-512"
+          ],
+          "default": "",
+          "description": "Kafka SASL authentication mechanism (default PLAIN when username/password set, or SCRAM-SHA-256 / SCRAM-SHA-512)."
         },
         "value_format": {
           "type": "string",
@@ -3215,6 +3236,13 @@
           "minimum": 1024,
           "default": 262144,
           "description": "Maximum buffered bytes per stream when reassembling CRI partial (P) lines."
+        },
+        "tail_workers": {
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 16,
+          "default": 0,
+          "description": "Concurrent file-reader workers (0 = auto single high-speed streaming reader, 1..=16 = parallel file readers)."
         }
       }
     },
@@ -3971,6 +3999,17 @@
           "type": "string",
           "default": "",
           "description": "Environment variable supplying the destination password."
+        },
+        "sasl_mechanism": {
+          "type": "string",
+          "enum": [
+            "",
+            "PLAIN",
+            "SCRAM-SHA-256",
+            "SCRAM-SHA-512"
+          ],
+          "default": "",
+          "description": "Kafka SASL authentication mechanism (default PLAIN when credentials set, or SCRAM-SHA-256 / SCRAM-SHA-512)."
         },
         "compression": {
           "type": "string",

@@ -1,9 +1,9 @@
 //! Pure-safe streaming & binary wire destinations + multi-format lake encoders &
 //! decoupled Iceberg REST catalog registration (`#![forbid(unsafe_code)]`, 0 C deps):
 //!
-//! 1. **Native Pure-Rust Kafka / Redpanda Producer:** Direct TCP/TLS + optional SASL PLAIN +
-//!    `Produce v3` carrying spec-compliant `RecordBatch v2` with RFC 3720 CRC-32C and
-//!    `none` / `gzip` / `zstd` batch compression.
+//! 1. **Native Pure-Rust Kafka / Redpanda Producer:** Direct TCP/TLS + optional SASL
+//!    (`PLAIN`, `SCRAM-SHA-256`, `SCRAM-SHA-512`) + `Produce v3` carrying spec-compliant
+//!    `RecordBatch v2` with RFC 3720 CRC-32C and `none` / `gzip` / `zstd` batch compression.
 //! 2. **Syslog Forwarder:** RFC 5424 (`<PRI>1 ...`) over UDP, TCP, or TLS/mTLS with optional
 //!    RFC 6587 octet-counting (`<LEN> <MSG>`).
 //! 3. **Splunk S2S v3 Forwarder:** 128-byte `--splunk-cooked-mode-v3--` header + binary KV
@@ -242,38 +242,37 @@ pub async fn send_kafka_batch(cfg: &DestinationConfig, otlp_payload: &Bytes) -> 
     let timeout = Duration::from_millis(cfg.timeout_ms.clamp(200, 60_000));
     let record_batch = encode_kafka_record_batch_v2(&logs, &cfg.compression);
 
+    // Optional SASL credentials & mechanism validation (PLAIN, SCRAM-SHA-256, SCRAM-SHA-512)
+    let pass = resolve_secret(&cfg.password_env, &cfg.password)
+        .or_else(|| resolve_secret(&cfg.token_env, &cfg.token));
+    let sasl_creds = if !cfg.username.trim().is_empty()
+        && let Some(pw) = pass
+    {
+        match crate::kafka_auth::SaslMechanism::parse(&cfg.sasl_mechanism) {
+            Ok(mech) => Some((mech, cfg.username.trim().to_owned(), pw)),
+            Err(e) => return WireDeliverOutcome::Failed(e),
+        }
+    } else {
+        None
+    };
+
     let fut = async {
         let mut stream = connect_wire_tcp(cfg, broker)
             .await
             .map_err(|e| format!("kafka connect: {e}"))?;
 
-        // Optional SASL PLAIN handshake + authentication
-        let pass = resolve_secret(&cfg.password_env, &cfg.password)
-            .or_else(|| resolve_secret(&cfg.token_env, &cfg.token));
-        if !cfg.username.trim().is_empty()
-            && let Some(pw) = pass
-        {
-            let mut hs = Vec::new();
-            push_kafka_str(&mut hs, "PLAIN");
-            let hs_r = kafka_wire_rpc(stream.as_mut(), 17, 1, 1, &hs)
-                .await
-                .map_err(|e| format!("kafka sasl handshake: {e}"))?;
-            if hs_r.len() < 2 || i16::from_be_bytes([hs_r[0], hs_r[1]]) != 0 {
-                return Err("kafka SaslHandshake rejected".to_owned());
-            }
-            let mut tok = Vec::with_capacity(cfg.username.len() + pw.len() + 2);
-            tok.push(0);
-            tok.extend_from_slice(cfg.username.trim().as_bytes());
-            tok.push(0);
-            tok.extend_from_slice(pw.as_bytes());
-            let mut auth_b = Vec::new();
-            push_kafka_bytes(&mut auth_b, &tok);
-            let auth_r = kafka_wire_rpc(stream.as_mut(), 36, 0, 2, &auth_b)
-                .await
-                .map_err(|e| format!("kafka sasl auth: {e}"))?;
-            if auth_r.len() < 2 || i16::from_be_bytes([auth_r[0], auth_r[1]]) != 0 {
-                return Err("kafka SaslAuthenticate PLAIN rejected".to_owned());
-            }
+        let mut corr_id = 0i32;
+        if let Some((mech, user, pw)) = &sasl_creds {
+            crate::kafka_auth::authenticate_kafka_sasl(
+                stream.as_mut(),
+                "hallow-prod",
+                *mech,
+                user,
+                pw,
+                &mut corr_id,
+            )
+            .await
+            .map_err(|e| format!("kafka sasl auth: {e}"))?;
         }
 
         // Produce v3 request (API key=0, version=3): transactional_id=null, acks=1, timeout_ms=5000
@@ -287,7 +286,7 @@ pub async fn send_kafka_batch(cfg: &DestinationConfig, otlp_payload: &Bytes) -> 
         body.extend_from_slice(&0i32.to_be_bytes()); // partition 0
         push_kafka_bytes(&mut body, &record_batch);
 
-        let resp = kafka_wire_rpc(stream.as_mut(), 0, 3, 3, &body)
+        let resp = kafka_wire_rpc(stream.as_mut(), 0, 3, corr_id + 1, &body)
             .await
             .map_err(|e| format!("kafka produce rpc: {e}"))?;
         // Parse Produce v3 response error code: topics_count(4) + topic_str(2+n) + parts(4) + pid(4) + err(2)
@@ -1206,5 +1205,246 @@ mod tests {
             WireDeliverOutcome::Failed(_)
         ));
         let _ = dropper.await;
+    }
+
+    #[tokio::test]
+    #[allow(clippy::too_many_lines)]
+    async fn kafka_producer_scram_sha256_handshake_auth_and_produce() {
+        use crate::kafka_auth::{base64_decode, base64_encode};
+        use crate::sources::constant_time_eq;
+        use ring::{digest, hmac, pbkdf2};
+        use std::num::NonZeroU32;
+
+        let mut lenc = OtlpLogBatchEncoder::new("t");
+        lenc.push_record(
+            b"payments",
+            1_700_000_000_000_000_000,
+            17,
+            b"ERROR",
+            b"scram256-msg-1",
+            &[],
+        );
+        lenc.push_record(
+            b"payments",
+            1_700_000_001_000_000_000,
+            9,
+            b"INFO",
+            b"scram256-msg-2",
+            &[],
+        );
+        let (otlp_wire, _) = lenc.finish().unwrap();
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let seen_steps = Arc::new(Mutex::new(Vec::<(i16, i32)>::new()));
+        let seen_batches = Arc::new(Mutex::new(Vec::<Vec<u8>>::new()));
+        let steps_c = Arc::clone(&seen_steps);
+        let batches_c = Arc::clone(&seen_batches);
+
+        let broker = tokio::spawn(async move {
+            let salt = b"broker-scram-salt".to_vec();
+            let iterations = 4_096u32;
+            let expected_pw = b"s3cr3t-scram-pw";
+            // Handle 2 connections: 1 valid SCRAM-SHA-256 + Produce, 1 invalid password rejection
+            for _ in 0..2 {
+                let Ok((mut s, _)) = listener.accept().await else {
+                    break;
+                };
+                let mut client_first_bare = String::new();
+                let mut server_first = String::new();
+                let mut combined_nonce = String::new();
+                let mut scram_round = 0u8;
+
+                loop {
+                    let mut lb = [0u8; 4];
+                    if s.read_exact(&mut lb).await.is_err() {
+                        break;
+                    }
+                    let n = usize::try_from(i32::from_be_bytes(lb)).unwrap_or(0);
+                    let mut req = vec![0u8; n];
+                    if s.read_exact(&mut req).await.is_err() {
+                        break;
+                    }
+                    let api_key = i16::from_be_bytes([req[0], req[1]]);
+                    let corr = i32::from_be_bytes([req[4], req[5], req[6], req[7]]);
+                    let cid_len = usize::try_from(i16::from_be_bytes([req[8], req[9]])).unwrap();
+                    let body = &req[10 + cid_len..];
+                    steps_c.lock().unwrap().push((api_key, corr));
+
+                    let mut resp = Vec::new();
+                    resp.extend_from_slice(&corr.to_be_bytes());
+                    match api_key {
+                        17 => {
+                            let mlen =
+                                usize::try_from(i16::from_be_bytes([body[0], body[1]])).unwrap();
+                            let mech = std::str::from_utf8(&body[2..2 + mlen]).unwrap();
+                            assert_eq!(mech, "SCRAM-SHA-256");
+                            resp.extend_from_slice(&0i16.to_be_bytes());
+                            resp.extend_from_slice(&1i32.to_be_bytes());
+                            push_kafka_str(&mut resp, "SCRAM-SHA-256");
+                        }
+                        36 if scram_round == 0 => {
+                            scram_round = 1;
+                            let alen = usize::try_from(i32::from_be_bytes([
+                                body[0], body[1], body[2], body[3],
+                            ]))
+                            .unwrap();
+                            let c1 = std::str::from_utf8(&body[4..4 + alen]).unwrap();
+                            let bare = c1.strip_prefix("n,,").unwrap();
+                            client_first_bare = bare.to_owned();
+                            let c_nonce =
+                                bare.split(',').find_map(|p| p.strip_prefix("r=")).unwrap();
+                            combined_nonce = format!("{c_nonce}MockSrvNonce99");
+                            server_first = format!(
+                                "r={combined_nonce},s={},i={iterations}",
+                                base64_encode(&salt)
+                            );
+                            resp.extend_from_slice(&0i16.to_be_bytes());
+                            resp.extend_from_slice(&(-1i16).to_be_bytes());
+                            push_kafka_bytes(&mut resp, server_first.as_bytes());
+                        }
+                        36 => {
+                            let alen = usize::try_from(i32::from_be_bytes([
+                                body[0], body[1], body[2], body[3],
+                            ]))
+                            .unwrap();
+                            let c2 = std::str::from_utf8(&body[4..4 + alen]).unwrap();
+                            let proof_b64 =
+                                c2.split(',').find_map(|p| p.strip_prefix("p=")).unwrap();
+                            let client_proof = base64_decode(proof_b64).unwrap();
+
+                            let mut salted = vec![0u8; digest::SHA256_OUTPUT_LEN];
+                            pbkdf2::derive(
+                                pbkdf2::PBKDF2_HMAC_SHA256,
+                                NonZeroU32::new(iterations).unwrap(),
+                                &salt,
+                                expected_pw,
+                                &mut salted,
+                            );
+                            let salted_key = hmac::Key::new(hmac::HMAC_SHA256, &salted);
+                            let client_key = hmac::sign(&salted_key, b"Client Key");
+                            let stored_key = digest::digest(&digest::SHA256, client_key.as_ref());
+                            let auth_msg = format!(
+                                "{client_first_bare},{server_first},c=biws,r={combined_nonce}"
+                            );
+                            let stored_hmac =
+                                hmac::Key::new(hmac::HMAC_SHA256, stored_key.as_ref());
+                            let client_sig = hmac::sign(&stored_hmac, auth_msg.as_bytes());
+                            let recovered_ck: Vec<u8> = client_proof
+                                .iter()
+                                .zip(client_sig.as_ref())
+                                .map(|(a, b)| a ^ b)
+                                .collect();
+                            let recovered_stored = digest::digest(&digest::SHA256, &recovered_ck);
+
+                            if constant_time_eq(stored_key.as_ref(), recovered_stored.as_ref()) {
+                                let server_key = hmac::sign(&salted_key, b"Server Key");
+                                let server_hmac =
+                                    hmac::Key::new(hmac::HMAC_SHA256, server_key.as_ref());
+                                let server_sig = hmac::sign(&server_hmac, auth_msg.as_bytes());
+                                let s2 = format!("v={}", base64_encode(server_sig.as_ref()));
+                                resp.extend_from_slice(&0i16.to_be_bytes());
+                                resp.extend_from_slice(&(-1i16).to_be_bytes());
+                                push_kafka_bytes(&mut resp, s2.as_bytes());
+                            } else {
+                                resp.extend_from_slice(&58i16.to_be_bytes());
+                                push_kafka_str(&mut resp, "SCRAM proof invalid");
+                                push_kafka_bytes(&mut resp, b"e=invalid-proof");
+                            }
+                        }
+                        0 => {
+                            let mut p = 2 + 2 + 4 + 4; // tx_id + acks + timeout + topics_count
+                            let tlen = usize::try_from(i16::from_be_bytes([body[p], body[p + 1]]))
+                                .unwrap();
+                            let topic_s = std::str::from_utf8(&body[p + 2..p + 2 + tlen])
+                                .unwrap()
+                                .to_owned();
+                            p += 2 + tlen + 4 + 4; // parts_n + pid
+                            let blen = usize::try_from(i32::from_be_bytes([
+                                body[p],
+                                body[p + 1],
+                                body[p + 2],
+                                body[p + 3],
+                            ]))
+                            .unwrap();
+                            batches_c
+                                .lock()
+                                .unwrap()
+                                .push(body[p + 4..p + 4 + blen].to_vec());
+
+                            resp.extend_from_slice(&1i32.to_be_bytes());
+                            push_kafka_str(&mut resp, &topic_s);
+                            resp.extend_from_slice(&1i32.to_be_bytes());
+                            resp.extend_from_slice(&0i32.to_be_bytes());
+                            resp.extend_from_slice(&0i16.to_be_bytes());
+                            resp.extend_from_slice(&0i64.to_be_bytes());
+                            resp.extend_from_slice(&(-1i64).to_be_bytes());
+                            resp.extend_from_slice(&0i32.to_be_bytes());
+                        }
+                        _ => break,
+                    }
+                    let mut framed = Vec::with_capacity(4 + resp.len());
+                    framed.extend_from_slice(&i32::try_from(resp.len()).unwrap().to_be_bytes());
+                    framed.extend_from_slice(&resp);
+                    if s.write_all(&framed).await.is_err() {
+                        break;
+                    }
+                }
+            }
+        });
+
+        // 1. Valid SCRAM-SHA-256 auth + Produce v3 delivery
+        let ok_cfg = DestinationConfig {
+            name: "kafka-scram".to_owned(),
+            brokers: vec![addr.to_string()],
+            topic: "scram-out".to_owned(),
+            username: "hallow-svc".to_owned(),
+            password: "s3cr3t-scram-pw".to_owned(),
+            sasl_mechanism: "SCRAM-SHA-256".to_owned(),
+            ..Default::default()
+        };
+        let out = send_kafka_batch(&ok_cfg, &otlp_wire).await;
+        assert!(
+            matches!(out, WireDeliverOutcome::Delivered { events: 2, .. }),
+            "expected Delivered, got {out:?}"
+        );
+
+        // Verify exact 4-step sequence & correlation IDs: SaslHandshake(1) -> SaslAuth(2) -> SaslAuth(3) -> Produce(4)
+        {
+            let steps = seen_steps.lock().unwrap();
+            assert_eq!(steps.as_slice(), &[(17, 1), (36, 2), (36, 3), (0, 4)]);
+            let batches = seen_batches.lock().unwrap();
+            assert_eq!(batches.len(), 1);
+            let b = &batches[0];
+            assert_eq!(
+                u32::from_be_bytes([b[17], b[18], b[19], b[20]]),
+                crc32c(&b[21..])
+            );
+            let mut dec = OtlpLogBatchEncoder::new("v");
+            let (cnt, _) = decode_kafka_record_batches(b, "scram-out", 0, "d", &mut dec);
+            assert_eq!(cnt, 2);
+        }
+
+        // 2. Wrong password fails SCRAM auth cleanly
+        let bad_pw_cfg = DestinationConfig {
+            password: "wrong-password".to_owned(),
+            ..ok_cfg.clone()
+        };
+        let fail_pw = send_kafka_batch(&bad_pw_cfg, &otlp_wire).await;
+        assert!(
+            matches!(fail_pw, WireDeliverOutcome::Failed(ref m) if m.contains("kafka sasl auth"))
+        );
+
+        // 3. Invalid sasl_mechanism fails cleanly
+        let bad_mech_cfg = DestinationConfig {
+            sasl_mechanism: "GSSAPI".to_owned(),
+            ..ok_cfg
+        };
+        let fail_mech = send_kafka_batch(&bad_mech_cfg, &otlp_wire).await;
+        assert!(
+            matches!(fail_mech, WireDeliverOutcome::Failed(ref m) if m.contains("unsupported Kafka SASL mechanism"))
+        );
+
+        broker.await.unwrap();
     }
 }

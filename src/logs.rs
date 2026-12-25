@@ -557,16 +557,22 @@ pub struct DrainLogFolder {
 }
 
 impl DrainLogFolder {
-    /// Pre-allocate the bounded Drain template slab up front.
+    /// Pre-allocate the bounded Drain template slab up front when enabled, or start with
+    /// zero template slab memory when `cfg.enabled == false` (lazily allocated if hot-reloaded on).
     pub fn new(cfg: &LogsConfig) -> Self {
         let cap = cfg.max_templates.max(1);
-        let mut slots = Vec::with_capacity(cap);
-        let mut free_list = Vec::with_capacity(cap);
-        for i in (0..cap).rev() {
-            slots.push(TemplateSlot::empty());
-            #[allow(clippy::cast_possible_truncation)]
-            free_list.push(i as u32);
-        }
+        let (slots, free_list, buckets) = if cfg.enabled {
+            let mut slots = Vec::with_capacity(cap);
+            let mut free_list = Vec::with_capacity(cap);
+            for i in (0..cap).rev() {
+                slots.push(TemplateSlot::empty());
+                #[allow(clippy::cast_possible_truncation)]
+                free_list.push(i as u32);
+            }
+            (slots, free_list, HashMap::with_capacity(cap.min(4_096)))
+        } else {
+            (Vec::new(), Vec::new(), HashMap::new())
+        };
         let fold_window_ns =
             u64::try_from(cfg.fold_window.as_duration().as_nanos()).unwrap_or(5_000_000_000);
         Self {
@@ -578,7 +584,7 @@ impl DrainLogFolder {
             passthrough_severity_min: cfg.passthrough_severity_min,
             slots,
             free_list,
-            buckets: HashMap::with_capacity(cap.min(4_096)),
+            buckets,
             lru_head: NONE_IDX,
             lru_tail: NONE_IDX,
             next_template_seq: 1,
@@ -596,6 +602,17 @@ impl DrainLogFolder {
         let fold_window_ns =
             u64::try_from(cfg.fold_window.as_duration().as_nanos()).unwrap_or(5_000_000_000);
         self.enabled = cfg.enabled;
+        if self.enabled && self.slots.is_empty() {
+            let cap = self.max_templates.max(1);
+            self.slots.reserve_exact(cap);
+            self.free_list.reserve_exact(cap);
+            for i in (0..cap).rev() {
+                self.slots.push(TemplateSlot::empty());
+                #[allow(clippy::cast_possible_truncation)]
+                self.free_list.push(i as u32);
+            }
+            self.buckets.reserve(cap.min(4_096));
+        }
         self.fold_window_ns = fold_window_ns.max(1);
         self.similarity_threshold = cfg.similarity_threshold;
         self.max_children_per_node = cfg.max_children_per_node.max(1);
@@ -1402,5 +1419,17 @@ mod tests {
         assert_eq!(punct.len(), 2);
         assert_eq!(punct.as_slice()[0].bytes, b"hello");
         assert_eq!(punct.as_slice()[1].kind, TokenKind::Wildcard);
+
+        // Disabled DrainLogFolder starts with zero template slab allocations and lazily initializes on hot-reload!
+        let mut lazy_cfg = LogsConfig {
+            enabled: false,
+            max_templates: 16,
+            ..Default::default()
+        };
+        let mut lazy = DrainLogFolder::new(&lazy_cfg);
+        assert!(lazy.slots.is_empty());
+        lazy_cfg.enabled = true;
+        lazy.update_config(&lazy_cfg);
+        assert_eq!(lazy.slots.len(), 16);
     }
 }

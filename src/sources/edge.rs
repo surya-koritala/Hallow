@@ -2464,34 +2464,52 @@ pub fn unwrap_container_log_line(
     }
 }
 
-fn parse_cri_line(line: &[u8]) -> Option<UnwrappedContainerLog> {
+#[inline]
+fn split_cri_line_ref(line: &[u8]) -> Option<(&[u8], &'static str, bool, &[u8])> {
     // Format: `<RFC3339Nano> <stdout|stderr> <F|P[:tags]>[ <message>]`
-    let sp1 = line.iter().position(|&b| b == b' ')?;
-    let ts_str = std::str::from_utf8(&line[..sp1]).ok()?;
-    let timestamp_ns = parse_rfc3339_ns(ts_str)?;
+    // Shortest valid CRI line: `<20B rfc3339> <6B stream> <1B tag>` = 29 bytes.
+    if line.len() < 29 || !line[0].is_ascii_digit() {
+        return None;
+    }
+    let sp1 = memchr::memchr(b' ', line)?;
+    let ts_bytes = &line[..sp1];
 
     let rest1 = &line[sp1 + 1..];
-    let sp2 = rest1.iter().position(|&b| b == b' ')?;
-    let stream_bytes = &rest1[..sp2];
-    let stream = match stream_bytes {
-        b"stdout" => "stdout",
-        b"stderr" => "stderr",
-        _ => return None,
-    };
-
-    let rest2 = &rest1[sp2 + 1..];
-    let (tag, message) = match rest2.iter().position(|&b| b == b' ') {
-        Some(sp3) => (&rest2[..sp3], &rest2[sp3 + 1..]),
-        None => (rest2, b"".as_slice()),
-    };
-
-    let is_partial = if tag == b"F" || tag.starts_with(b"F:") {
-        false
-    } else if tag == b"P" || tag.starts_with(b"P:") {
-        true
+    let (stream, rest2) = if let Some(r) = rest1.strip_prefix(b"stdout ") {
+        ("stdout", r)
     } else {
-        return None;
+        let r = rest1.strip_prefix(b"stderr ")?;
+        ("stderr", r)
     };
+
+    let (is_partial, message) = if let Some(msg) = rest2.strip_prefix(b"F ") {
+        (false, msg)
+    } else if let Some(msg) = rest2.strip_prefix(b"P ") {
+        (true, msg)
+    } else if rest2 == b"F" {
+        (false, b"".as_slice())
+    } else if rest2 == b"P" {
+        (true, b"".as_slice())
+    } else {
+        let (tag, msg) = match memchr::memchr(b' ', rest2) {
+            Some(sp3) => (&rest2[..sp3], &rest2[sp3 + 1..]),
+            None => (rest2, b"".as_slice()),
+        };
+        if tag.starts_with(b"F:") {
+            (false, msg)
+        } else if tag.starts_with(b"P:") {
+            (true, msg)
+        } else {
+            return None;
+        }
+    };
+
+    Some((ts_bytes, stream, is_partial, message))
+}
+
+fn parse_cri_line(line: &[u8]) -> Option<UnwrappedContainerLog> {
+    let (ts_bytes, stream, is_partial, message) = split_cri_line_ref(line)?;
+    let timestamp_ns = parse_rfc3339_ns_bytes(ts_bytes)?;
 
     Some(UnwrappedContainerLog {
         message: message.to_vec(),
@@ -2584,6 +2602,21 @@ impl PartialStreamBuf {
         self.partials = 0;
         out
     }
+
+    fn emit_and_clear<F>(&mut self, stream: &str, emit: &mut F)
+    where
+        F: FnMut(u64, &str, &[u8], usize),
+    {
+        let ts = self.timestamp_ns;
+        let partials = self.partials;
+        emit(ts, stream, &self.bytes, partials);
+        self.bytes.clear();
+        if self.bytes.capacity() > 64 * 1024 {
+            self.bytes.shrink_to(16 * 1024);
+        }
+        self.timestamp_ns = 0;
+        self.partials = 0;
+    }
 }
 
 /// Stateful per-stream CRI `P` partial-line reassembler with a strict maximum byte cap.
@@ -2595,6 +2628,8 @@ pub struct CriPartialAssembler {
     max_bytes: usize,
     stdout: PartialStreamBuf,
     stderr: PartialStreamBuf,
+    cached_ts_prefix: [u8; 19],
+    cached_ts_base_ns: u64,
 }
 
 impl Default for CriPartialAssembler {
@@ -2610,6 +2645,8 @@ impl CriPartialAssembler {
             max_bytes: max_bytes.max(1),
             stdout: PartialStreamBuf::default(),
             stderr: PartialStreamBuf::default(),
+            cached_ts_prefix: [0u8; 19],
+            cached_ts_base_ns: 0,
         }
     }
 
@@ -2718,6 +2755,149 @@ impl CriPartialAssembler {
         true
     }
 
+    /// Zero-allocation borrowed fast path combining container envelope unwrapping and CRI `P`
+    /// partial-line reassembly.
+    ///
+    /// Invokes `emit(timestamp_ns, stream, message_slice, reassembled_partials)` for each complete
+    /// (or `max_bytes`-bounded) record produced. For complete (`F`) CRI lines with no pending
+    /// partials, invokes `emit` directly on borrowed `&[u8]` slices with zero heap allocations.
+    ///
+    /// Returns `true` if `line` matched a container envelope (and was either emitted or buffered
+    /// as a CRI partial), or `false` if the line should be processed verbatim as a plain log line.
+    pub fn push_line_ref<F>(&mut self, line: &[u8], format: ContainerLogFormat, mut emit: F) -> bool
+    where
+        F: FnMut(u64, &str, &[u8], usize),
+    {
+        let trimmed = strip_line_ending(line);
+        if trimmed.is_empty() {
+            return false;
+        }
+        match format {
+            ContainerLogFormat::None => false,
+            ContainerLogFormat::Docker => {
+                let Some(u) = parse_docker_json_line(trimmed, false) else {
+                    return false;
+                };
+                emit(
+                    u.timestamp_ns,
+                    &u.stream,
+                    &u.message,
+                    u.reassembled_partials,
+                );
+                true
+            }
+            ContainerLogFormat::Auto if trimmed[0] == b'{' => {
+                let Some(u) = parse_docker_json_line(trimmed, true) else {
+                    return false;
+                };
+                emit(
+                    u.timestamp_ns,
+                    &u.stream,
+                    &u.message,
+                    u.reassembled_partials,
+                );
+                true
+            }
+            ContainerLogFormat::Cri | ContainerLogFormat::Auto => {
+                let Some((ts_bytes, stream, is_partial, message)) = split_cri_line_ref(trimmed)
+                else {
+                    return false;
+                };
+                let Some(timestamp_ns) = self.parse_cri_timestamp_ns(ts_bytes) else {
+                    return false;
+                };
+                self.push_cri_ref(timestamp_ns, stream, is_partial, message, &mut emit);
+                true
+            }
+        }
+    }
+
+    #[inline]
+    fn parse_cri_timestamp_ns(&mut self, ts: &[u8]) -> Option<u64> {
+        if self.cached_ts_base_ns != 0 && ts.len() >= 20 && ts[..19] == self.cached_ts_prefix {
+            let last = ts[ts.len() - 1];
+            if last == b'Z' || last == b'z' {
+                if ts.len() == 20 {
+                    return Some(self.cached_ts_base_ns);
+                }
+                if ts[19] == b'.' {
+                    let nanos = parse_rfc3339_frac_nanos(&ts[20..ts.len() - 1])?;
+                    return self.cached_ts_base_ns.checked_add(nanos);
+                }
+            }
+        }
+        let ns = parse_rfc3339_ns_bytes(ts)?;
+        if ts.len() >= 20 && matches!(ts[ts.len() - 1], b'Z' | b'z') {
+            let base = ns - (ns % 1_000_000_000);
+            if base > 0 {
+                self.cached_ts_prefix.copy_from_slice(&ts[..19]);
+                self.cached_ts_base_ns = base;
+            }
+        }
+        Some(ns)
+    }
+
+    #[inline]
+    fn push_cri_ref<F>(
+        &mut self,
+        timestamp_ns: u64,
+        stream: &'static str,
+        is_partial: bool,
+        message: &[u8],
+        emit: &mut F,
+    ) where
+        F: FnMut(u64, &str, &[u8], usize),
+    {
+        let max_bytes = self.max_bytes;
+        let slot = if stream == "stderr" {
+            &mut self.stderr
+        } else {
+            &mut self.stdout
+        };
+
+        if !is_partial && slot.is_empty() {
+            emit(timestamp_ns, stream, message, 0);
+            return;
+        }
+
+        if is_partial {
+            if slot.is_empty() {
+                slot.timestamp_ns = timestamp_ns;
+            }
+            let remaining = max_bytes.saturating_sub(slot.bytes.len());
+            if message.len() > remaining {
+                slot.bytes.extend_from_slice(&message[..remaining]);
+                slot.partials += 1;
+                slot.emit_and_clear(stream, emit);
+                let overflow = &message[remaining..];
+                let cap = overflow.len().min(max_bytes);
+                slot.timestamp_ns = timestamp_ns;
+                slot.bytes.extend_from_slice(&overflow[..cap]);
+                slot.partials = 1;
+                if slot.bytes.len() >= max_bytes {
+                    slot.emit_and_clear(stream, emit);
+                }
+            } else {
+                slot.bytes.extend_from_slice(message);
+                slot.partials += 1;
+                if slot.bytes.len() >= max_bytes {
+                    slot.emit_and_clear(stream, emit);
+                }
+            }
+        } else {
+            let remaining = max_bytes.saturating_sub(slot.bytes.len());
+            if message.len() <= remaining {
+                slot.bytes.extend_from_slice(message);
+                slot.emit_and_clear(stream, emit);
+            } else {
+                slot.bytes.extend_from_slice(&message[..remaining]);
+                slot.emit_and_clear(stream, emit);
+                let tail = &message[remaining..];
+                emit(timestamp_ns, stream, &tail[..tail.len().min(max_bytes)], 0);
+            }
+        }
+    }
+
     /// Flush any incomplete buffered CRI partial lines (e.g. on file rotation or shutdown).
     pub fn flush<F>(&mut self, mut emit: F)
     where
@@ -2821,10 +3001,59 @@ fn strip_line_ending(line: &[u8]) -> &[u8] {
     s.strip_suffix(b"\r").unwrap_or(s)
 }
 
+const FRAC_SCALES: [u64; 9] = [
+    100_000_000,
+    10_000_000,
+    1_000_000,
+    100_000,
+    10_000,
+    1_000,
+    100,
+    10,
+    1,
+];
+
+#[inline]
+fn parse_2_digits(b: &[u8], idx: usize) -> Option<u32> {
+    let d0 = b[idx].wrapping_sub(b'0');
+    let d1 = b[idx + 1].wrapping_sub(b'0');
+    if d0 > 9 || d1 > 9 {
+        return None;
+    }
+    Some(u32::from(d0) * 10 + u32::from(d1))
+}
+
+#[inline]
+fn parse_4_digits(b: &[u8], idx: usize) -> Option<i64> {
+    let hi = parse_2_digits(b, idx)?;
+    let lo = parse_2_digits(b, idx + 2)?;
+    Some(i64::from(hi * 100 + lo))
+}
+
+#[inline]
+fn parse_rfc3339_frac_nanos(frac: &[u8]) -> Option<u64> {
+    if frac.is_empty() {
+        return None;
+    }
+    let mut nanos = 0u64;
+    for (i, &ch) in frac.iter().enumerate() {
+        let d = ch.wrapping_sub(b'0');
+        if d > 9 {
+            return None;
+        }
+        if let Some(&scale) = FRAC_SCALES.get(i) {
+            nanos += u64::from(d) * scale;
+        }
+    }
+    Some(nanos)
+}
+
+#[inline]
 fn is_leap_year(year: i64) -> bool {
     (year % 4 == 0 && year % 100 != 0) || year % 400 == 0
 }
 
+#[inline]
 fn days_in_month(year: i64, month: u64) -> Option<u64> {
     match month {
         1 | 3 | 5 | 7 | 8 | 10 | 12 => Some(31),
@@ -2835,6 +3064,7 @@ fn days_in_month(year: i64, month: u64) -> Option<u64> {
 }
 
 /// Howard Hinnant's civil-to-days algorithm returning days since `1970-01-01`.
+#[inline]
 fn days_from_civil(year: i64, month: u64, day: u64) -> Option<i64> {
     let max_day = days_in_month(year, month)?;
     if day == 0 || day > max_day {
@@ -2850,11 +3080,10 @@ fn days_from_civil(year: i64, month: u64, day: u64) -> Option<i64> {
     Some(era * 146_097 + doe_i - 719_468)
 }
 
-/// Parse an RFC 3339 timestamp (`YYYY-MM-DDTHH:MM:SS[.frac](Z|±HH:MM)`) into Unix nanoseconds.
-fn parse_rfc3339_ns(raw: &str) -> Option<u64> {
-    let s = raw.trim();
-    let b = s.as_bytes();
-    if b.len() < 20 || !b.is_ascii() {
+/// Parse an RFC 3339 timestamp byte slice (`YYYY-MM-DDTHH:MM:SS[.frac](Z|±HH:MM)`) into Unix nanoseconds.
+#[inline]
+fn parse_rfc3339_ns_bytes(b: &[u8]) -> Option<u64> {
+    if b.len() < 20 {
         return None;
     }
     if b[4] != b'-'
@@ -2865,12 +3094,12 @@ fn parse_rfc3339_ns(raw: &str) -> Option<u64> {
     {
         return None;
     }
-    let year = s[0..4].parse::<i64>().ok()?;
-    let month = s[5..7].parse::<u64>().ok()?;
-    let day = s[8..10].parse::<u64>().ok()?;
-    let hour = s[11..13].parse::<u64>().ok()?;
-    let min = s[14..16].parse::<u64>().ok()?;
-    let sec = s[17..19].parse::<u64>().ok()?;
+    let year = parse_4_digits(b, 0)?;
+    let month = u64::from(parse_2_digits(b, 5)?);
+    let day = u64::from(parse_2_digits(b, 8)?);
+    let hour = parse_2_digits(b, 11)?;
+    let min = parse_2_digits(b, 14)?;
+    let sec = parse_2_digits(b, 17)?;
     if hour > 23 || min > 59 || sec > 60 {
         return None;
     }
@@ -2881,17 +3110,10 @@ fn parse_rfc3339_ns(raw: &str) -> Option<u64> {
     if pos < b.len() && b[pos] == b'.' {
         pos += 1;
         let frac_start = pos;
-        let mut scale = 100_000_000u64;
         while pos < b.len() && b[pos].is_ascii_digit() {
-            if scale > 0 {
-                nanos += u64::from(b[pos] - b'0') * scale;
-                scale /= 10;
-            }
             pos += 1;
         }
-        if pos == frac_start {
-            return None;
-        }
+        nanos = parse_rfc3339_frac_nanos(&b[frac_start..pos])?;
     }
 
     let tz_offset_secs: i64 = match b.get(pos).copied()? {
@@ -2905,7 +3127,7 @@ fn parse_rfc3339_ns(raw: &str) -> Option<u64> {
             if pos + 2 > b.len() {
                 return None;
             }
-            let tz_h = s[pos..pos + 2].parse::<i64>().ok()?;
+            let tz_h = i64::from(parse_2_digits(b, pos)?);
             pos += 2;
             if b.get(pos) == Some(&b':') {
                 pos += 1;
@@ -2913,7 +3135,7 @@ fn parse_rfc3339_ns(raw: &str) -> Option<u64> {
             if pos + 2 > b.len() {
                 return None;
             }
-            let tz_m = s[pos..pos + 2].parse::<i64>().ok()?;
+            let tz_m = i64::from(parse_2_digits(b, pos)?);
             pos += 2;
             if tz_h > 23 || tz_m > 59 {
                 return None;
@@ -2927,13 +3149,19 @@ fn parse_rfc3339_ns(raw: &str) -> Option<u64> {
         return None;
     }
 
-    let sec_clamped = sec.min(59);
+    let day_secs = i64::from(hour * 3_600 + min * 60 + sec.min(59));
     let unix_secs_signed = days
         .checked_mul(86_400)?
-        .checked_add(i64::try_from(hour * 3_600 + min * 60 + sec_clamped).ok()?)?
+        .checked_add(day_secs)?
         .checked_sub(tz_offset_secs)?;
     let unix_secs = u64::try_from(unix_secs_signed).ok()?;
     unix_secs.checked_mul(1_000_000_000)?.checked_add(nanos)
+}
+
+/// Parse an RFC 3339 timestamp (`YYYY-MM-DDTHH:MM:SS[.frac](Z|±HH:MM)`) into Unix nanoseconds.
+#[inline]
+fn parse_rfc3339_ns(raw: &str) -> Option<u64> {
+    parse_rfc3339_ns_bytes(raw.trim().as_bytes())
 }
 
 // ============================================================================
@@ -4361,6 +4589,258 @@ Inter-|   Receive                                                |  Transmit
         assert!(parse_k8s_pod_log_path("/var/log/pods/badsegment/c/0.log").is_none());
         assert!(parse_k8s_pod_log_path("/var/log/pods/ns_pod_uid/c/0.txt").is_none());
         assert!(parse_k8s_pod_log_path("/var/log/pods/ns_pod_uid/c/0.log/extra").is_none());
+    }
+
+    #[test]
+    #[allow(clippy::too_many_lines)]
+    fn cri_partial_assembler_push_line_ref_fast_path_partials_docker_and_bounds() {
+        fn push_rec(
+            asm: &mut CriPartialAssembler,
+            line: &[u8],
+            fmt: ContainerLogFormat,
+            out: &mut Vec<(u64, String, Vec<u8>, usize)>,
+        ) -> bool {
+            asm.push_line_ref(line, fmt, |ts, stream, msg, partials| {
+                out.push((ts, stream.to_owned(), msg.to_vec(), partials));
+            })
+        }
+
+        let mut asm = CriPartialAssembler::new(16);
+        let mut out: Vec<(u64, String, Vec<u8>, usize)> = Vec::new();
+
+        // 1. Complete `F` fast path: cold parse + same-second UTC prefix cache hit (nanos + whole sec) + TZ offset + extended tags
+        assert!(push_rec(
+            &mut asm,
+            b"2026-12-25T10:15:30.123456789Z stdout F first line\r\n",
+            ContainerLogFormat::Auto,
+            &mut out,
+        ));
+        assert!(push_rec(
+            &mut asm,
+            b"2026-12-25T10:15:30.987654321Z stdout F second same-sec\n",
+            ContainerLogFormat::Cri,
+            &mut out,
+        ));
+        assert!(push_rec(
+            &mut asm,
+            b"2026-12-25T10:15:30Z stderr F whole-sec-cached",
+            ContainerLogFormat::Cri,
+            &mut out,
+        ));
+        assert!(push_rec(
+            &mut asm,
+            b"2026-12-25T12:15:30+02:00 stderr F:ext with ext tag",
+            ContainerLogFormat::Cri,
+            &mut out,
+        ));
+        assert!(push_rec(
+            &mut asm,
+            b"2026-12-25T10:15:30Z stdout F",
+            ContainerLogFormat::Cri,
+            &mut out,
+        ));
+        assert_eq!(out.len(), 5);
+        assert_eq!(
+            out[0],
+            (
+                1_798_193_730_123_456_789,
+                "stdout".to_owned(),
+                b"first line".to_vec(),
+                0
+            )
+        );
+        assert_eq!(out[1].0, 1_798_193_730_987_654_321);
+        assert_eq!(out[1].2, b"second same-sec");
+        assert_eq!(out[2].0, 1_798_193_730_000_000_000);
+        assert_eq!(out[2].1, "stderr");
+        assert_eq!(out[3].0, 1_798_193_730_000_000_000);
+        assert_eq!(out[3].2, b"with ext tag");
+        assert!(out[4].2.is_empty());
+
+        // 2. Interleaved stdout/stderr P+F partials (including bare `P` and `P:ext`)
+        out.clear();
+        assert!(push_rec(
+            &mut asm,
+            b"2026-12-25T10:15:31.000000001Z stdout P hello ",
+            ContainerLogFormat::Auto,
+            &mut out,
+        ));
+        assert!(push_rec(
+            &mut asm,
+            b"2026-12-25T10:15:31.000000002Z stderr P:ext err-",
+            ContainerLogFormat::Auto,
+            &mut out,
+        ));
+        assert!(push_rec(
+            &mut asm,
+            b"2026-12-25T10:15:31.000000003Z stdout P",
+            ContainerLogFormat::Auto,
+            &mut out,
+        ));
+        assert!(push_rec(
+            &mut asm,
+            b"2026-12-25T10:15:31.000000004Z stderr F ok",
+            ContainerLogFormat::Auto,
+            &mut out,
+        ));
+        assert!(push_rec(
+            &mut asm,
+            b"2026-12-25T10:15:31.000000005Z stdout F world",
+            ContainerLogFormat::Auto,
+            &mut out,
+        ));
+        assert_eq!(out.len(), 2);
+        assert_eq!(
+            out[0],
+            (
+                1_798_193_731_000_000_002,
+                "stderr".to_owned(),
+                b"err-ok".to_vec(),
+                1
+            )
+        );
+        assert_eq!(
+            out[1],
+            (
+                1_798_193_731_000_000_001,
+                "stdout".to_owned(),
+                b"hello world".to_vec(),
+                2
+            )
+        );
+        assert!(asm.is_empty());
+
+        // 3. max_bytes truncation & overflow in push_line_ref (P overflow, exact P, oversized P, oversized F tail)
+        out.clear();
+        assert!(push_rec(
+            &mut asm,
+            b"2026-12-25T10:15:32Z stdout P 0123456789",
+            ContainerLogFormat::Cri,
+            &mut out,
+        ));
+        assert!(push_rec(
+            &mut asm,
+            b"2026-12-25T10:15:32Z stdout P abcdefghij",
+            ContainerLogFormat::Cri,
+            &mut out,
+        ));
+        assert_eq!(out.len(), 1);
+        assert_eq!(out[0].2, b"0123456789abcdef");
+        assert_eq!(out[0].3, 2);
+        assert!(push_rec(
+            &mut asm,
+            b"2026-12-25T10:15:32Z stdout F klmnopqrstuvwxyz0123",
+            ContainerLogFormat::Cri,
+            &mut out,
+        ));
+        assert_eq!(out.len(), 3);
+        assert_eq!(out[1].2, b"ghijklmnopqrstuv");
+        assert_eq!(out[2].2, b"wxyz0123");
+
+        out.clear();
+        assert!(push_rec(
+            &mut asm,
+            b"2026-12-25T10:15:32Z stdout P 0123456789abcdef",
+            ContainerLogFormat::Cri,
+            &mut out,
+        ));
+        assert_eq!(out.len(), 1);
+        assert_eq!(out[0].2, b"0123456789abcdef");
+
+        out.clear();
+        assert!(push_rec(
+            &mut asm,
+            b"2026-12-25T10:15:32Z stdout P 12345678901234567890123456789012",
+            ContainerLogFormat::Cri,
+            &mut out,
+        ));
+        assert_eq!(out.len(), 2);
+
+        // Large (> 64 KiB) partial triggers shrink_to in emit_and_clear without losing data
+        let mut big_asm = CriPartialAssembler::new(128 * 1024);
+        let mut big_line = b"2026-12-25T10:15:33Z stdout P ".to_vec();
+        big_line.extend(std::iter::repeat_n(b'a', 70 * 1024));
+        let mut big_seen = 0usize;
+        assert!(big_asm.push_line_ref(&big_line, ContainerLogFormat::Cri, |_, _, _, _| {}));
+        assert!(big_asm.push_line_ref(
+            b"2026-12-25T10:15:33Z stdout F end",
+            ContainerLogFormat::Cri,
+            |_, _, msg, partials| {
+                big_seen = msg.len();
+                assert_eq!(partials, 1);
+            },
+        ));
+        assert_eq!(big_seen, 70 * 1024 + 3);
+
+        // 4. Docker JSON envelope (Auto + Docker modes) & non-container fallbacks
+        out.clear();
+        let docker_line =
+            br#"{"log":"docker msg\n","stream":"stderr","time":"2026-12-25T10:15:30.123456789Z"}"#;
+        assert!(push_rec(
+            &mut asm,
+            docker_line,
+            ContainerLogFormat::Auto,
+            &mut out
+        ));
+        assert!(push_rec(
+            &mut asm,
+            docker_line,
+            ContainerLogFormat::Docker,
+            &mut out
+        ));
+        assert_eq!(out.len(), 2);
+        assert_eq!(out[0].1, "stderr");
+        assert_eq!(out[0].2, b"docker msg");
+
+        assert!(!push_rec(
+            &mut asm,
+            docker_line,
+            ContainerLogFormat::None,
+            &mut out
+        ));
+        assert!(!push_rec(&mut asm, b"", ContainerLogFormat::Auto, &mut out));
+        assert!(!push_rec(
+            &mut asm,
+            b"plain text",
+            ContainerLogFormat::Auto,
+            &mut out
+        ));
+        assert!(!push_rec(
+            &mut asm,
+            br#"{"log":"only-app-json"}"#,
+            ContainerLogFormat::Auto,
+            &mut out
+        ));
+        assert!(!push_rec(
+            &mut asm,
+            b"{invalid",
+            ContainerLogFormat::Docker,
+            &mut out
+        ));
+        assert!(!push_rec(
+            &mut asm,
+            b"2026-12-25T10:15:30.12xZ stdout F bad-cached-frac",
+            ContainerLogFormat::Cri,
+            &mut out
+        ));
+        assert!(!push_rec(
+            &mut asm,
+            b"2026-12-25T10:15:30.Z stdout F empty-cached-frac",
+            ContainerLogFormat::Cri,
+            &mut out
+        ));
+        assert!(!push_rec(
+            &mut asm,
+            b"9999-99-99T10:15:30Z stdout F bad-date",
+            ContainerLogFormat::Cri,
+            &mut out
+        ));
+        assert!(!push_rec(
+            &mut asm,
+            b"2026-12-25T10:15:30Z stdout X bad-tag",
+            ContainerLogFormat::Cri,
+            &mut out
+        ));
     }
 
     // ------------------------------------------------------------------------

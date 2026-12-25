@@ -936,11 +936,23 @@ pub fn spawn_kinesis_source(
     let task = tokio::spawn(async move {
         let poll_dur = Duration::from_millis(cfg.poll_interval_ms.clamp(20, 60_000));
         let checkpoints = load_string_map_checkpoint(&cfg.checkpoint_path);
+        let resolved_creds = if creds.is_some() {
+            creds
+        } else {
+            crate::cloud_auth::global_aws_provider()
+                .get_credentials(&client)
+                .await
+                .map(|c| AwsCreds {
+                    access_key: c.access_key_id,
+                    secret_key: c.secret_access_key,
+                    session_token: c.session_token,
+                })
+        };
         let mut poller = KinesisPoller {
             client,
             endpoint,
             cfg,
-            creds,
+            creds: resolved_creds,
             checkpoints,
             shard_iterators: HashMap::new(),
             sink,

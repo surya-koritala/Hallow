@@ -138,6 +138,8 @@ pub struct DestinationConfig {
     pub username: String,
     pub password: String,
     pub password_env: String,
+    /// Optional Kafka SASL mechanism: `""` / `"PLAIN"` (default when credentials set), `"SCRAM-SHA-256"`, or `"SCRAM-SHA-512"`.
+    pub sasl_mechanism: String,
     /// Optional cloud region (e.g. `us-east-1` for AWS `OpenSearch` / Kinesis `SigV4`).
     pub region: String,
     /// Outbound HTTP/Kafka compression: `none`, `gzip`, `zstd`, or `snappy` (`PromRW`).
@@ -209,6 +211,7 @@ impl Default for DestinationConfig {
             username: String::new(),
             password: String::new(),
             password_env: String::new(),
+            sasl_mechanism: String::new(),
             region: String::new(),
             compression: "none".to_owned(),
             format: String::new(),

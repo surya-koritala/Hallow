@@ -1138,7 +1138,26 @@ pub async fn send_http_destination_batch(
     cfg: &DestinationConfig,
     batch: &EncodedHttpBatch,
 ) -> HttpDeliverOutcome {
-    let aws_env = AwsEnvCreds::from_env();
+    let mut aws_env = AwsEnvCreds::from_env();
+    let needs_aws_chain = (aws_env.access_key.is_none() || aws_env.secret_key.is_none())
+        && (cfg.auth_mode.trim().eq_ignore_ascii_case("aws_sigv4")
+            || matches!(
+                cfg.kind,
+                DestinationKind::Kinesis | DestinationKind::Opensearch
+            ))
+        && cfg.username.trim().is_empty();
+    if needs_aws_chain
+        && let Some(resolved) = crate::cloud_auth::global_aws_provider()
+            .get_credentials(client)
+            .await
+    {
+        aws_env.access_key = Some(resolved.access_key_id);
+        aws_env.secret_key = Some(resolved.secret_access_key);
+        aws_env.session_token = resolved.session_token;
+        if aws_env.region.is_none() {
+            aws_env.region = resolved.region;
+        }
+    }
     send_http_destination_batch_with_env(client, cfg, batch, &aws_env).await
 }
 

@@ -264,14 +264,21 @@ pub struct CardinalityFirewall {
 }
 
 impl CardinalityFirewall {
-    /// Pre-allocate the complete fixed-memory lock-free cardinality tracker up front.
+    /// Pre-allocate the fixed-memory lock-free cardinality tracker up front.
+    ///
+    /// When `cfg.enabled == false`, allocates only the minimal 64-slot standby table (~80 KiB)
+    /// instead of the full `max_cardinality_mem` slab so edge agents stay ultra-low-RAM.
     pub fn new(cfg: &CardinalityConfig) -> Self {
-        let mem_bytes =
-            usize::try_from(cfg.max_cardinality_mem.as_u64()).unwrap_or(16 * 1024 * 1024);
-        let slot_size = std::mem::size_of::<CardinalitySlot>().max(1);
-        let raw_slots = (mem_bytes / slot_size).clamp(64, 65_536);
-        let pow2_slots = (raw_slots + 1).next_power_of_two() / 2;
-        let slot_count = pow2_slots.max(64);
+        let slot_count = if cfg.enabled {
+            let mem_bytes =
+                usize::try_from(cfg.max_cardinality_mem.as_u64()).unwrap_or(16 * 1024 * 1024);
+            let slot_size = std::mem::size_of::<CardinalitySlot>().max(1);
+            let raw_slots = (mem_bytes / slot_size).clamp(64, 65_536);
+            let pow2_slots = (raw_slots + 1).next_power_of_two() / 2;
+            pow2_slots.max(64)
+        } else {
+            64
+        };
 
         let slots: Box<[CardinalitySlot]> = (0..slot_count)
             .map(|_| CardinalitySlot::new())

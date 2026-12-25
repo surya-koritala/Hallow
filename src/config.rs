@@ -273,7 +273,7 @@ pub struct ServerTlsConfig {
     pub client_ca_path: String,
 }
 
-/// Outbound client TLS / mTLS configuration (`[hot_export.tls]`, `[cluster.tls]`).
+/// Outbound client TLS / mTLS & corporate HTTP proxy configuration (`[hot_export.tls]`, `[cluster.tls]`).
 #[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct ClientTlsConfig {
@@ -283,6 +283,10 @@ pub struct ClientTlsConfig {
     pub cert_path: String,
     /// Optional PEM client private key file path for outbound mTLS.
     pub key_path: String,
+    /// Optional corporate HTTP/HTTPS forward proxy URL (`http://[user:pass@]host:port`).
+    /// When empty, automatically honors `HTTPS_PROXY`, `HTTP_PROXY`, and `NO_PROXY` env vars.
+    /// Set to `"none"` to bypass environment proxy variables explicitly.
+    pub proxy_url: String,
 }
 
 /// OTLP ingress and admin listener configuration.
@@ -373,6 +377,9 @@ impl IngressConfig {
 #[derive(Debug, Clone, PartialEq, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct ArenaConfig {
+    /// Enable the fixed-memory tail-sampling trace arena and dedicated trace shard threads.
+    /// Set to `false` for ultra-low-RAM edge log/metric agents (skips trace slab allocation).
+    pub enabled: bool,
     pub max_trace_mem: ByteSize,
     pub decision_wait: HumanDuration,
     pub late_span_window: HumanDuration,
@@ -385,6 +392,7 @@ pub struct ArenaConfig {
 impl Default for ArenaConfig {
     fn default() -> Self {
         Self {
+            enabled: true,
             max_trace_mem: ByteSize::bytes(512 * MIB),
             decision_wait: HumanDuration::from_duration(Duration::from_secs(10)),
             late_span_window: HumanDuration::from_duration(Duration::from_secs(5)),
@@ -792,6 +800,56 @@ impl HallowConfig {
         Ok(cfg)
     }
 
+    /// Apply ultra-low-RAM edge agent defaults (`--profile edge`) suitable for Kubernetes
+    /// `DaemonSet` and VM log/metric forwarder deployments targeting `< 35 MiB` steady RSS.
+    ///
+    /// Disables the fixed tail-sampling trace arena (`arena.enabled = false`), RED span metrics,
+    /// and HLL cardinality slab, and clamps queue/template buffers while preserving explicit
+    /// sources, pipelines, PII rules, and destinations from the user's configuration.
+    pub fn apply_edge_profile(&mut self) {
+        self.arena.enabled = false;
+        self.red_metrics.enabled = false;
+        self.cardinality.enabled = false;
+        self.cardinality.max_cardinality_mem = ByteSize::bytes(MIB);
+        if self.ingress.engine_shards == 0 {
+            self.ingress.engine_shards = 2;
+        }
+        self.ingress.pin_shard_cores = false;
+        self.ingress.reuse_port = false;
+        self.ingress.ingest_queue_capacity = self.ingress.ingest_queue_capacity.min(256);
+        self.ingress.max_request_bytes =
+            self.ingress.max_request_bytes.min(ByteSize::bytes(2 * MIB));
+        self.ingress.max_decompressed_bytes = self
+            .ingress
+            .max_decompressed_bytes
+            .min(ByteSize::bytes(8 * MIB))
+            .max(self.ingress.max_request_bytes);
+        self.ingress.max_ingest_queue_bytes = self
+            .ingress
+            .max_ingest_queue_bytes
+            .min(ByteSize::bytes(4 * MIB))
+            .max(self.ingress.max_request_bytes);
+        self.hot_export.queue_capacity = self.hot_export.queue_capacity.min(256);
+        self.logs.max_templates = self.logs.max_templates.min(256);
+        self.control_plane.capture_capacity = self.control_plane.capture_capacity.min(16);
+    }
+
+    /// Resolve active shared-nothing engine shard count for this configuration.
+    ///
+    /// When `arena.enabled == false`, shard count is not constrained by `arena.max_trace_mem`
+    /// and defaults to `1..=4` lightweight log shards.
+    pub fn resolved_shards(&self) -> usize {
+        if self.arena.enabled {
+            self.ingress
+                .resolved_engine_shards(self.arena.max_trace_mem.as_u64())
+        } else if self.ingress.engine_shards > 0 {
+            self.ingress.engine_shards.clamp(1, 64)
+        } else {
+            let cpus = std::thread::available_parallelism().map_or(1, std::num::NonZeroUsize::get);
+            (cpus / 2).clamp(1, 4)
+        }
+    }
+
     /// Verify that a reloaded configuration only modifies live-reloadable policy fields
     /// and does not alter startup-bound sockets, TLS acceptors, or pre-allocated fixed slabs.
     ///
@@ -818,6 +876,9 @@ impl HallowConfig {
                 "ingress settings (bind addresses, limits, tls.enabled toggle) require a restart"
                     .to_owned(),
             );
+        }
+        if self.arena.enabled != next.arena.enabled {
+            diffs.push("arena.enabled cannot be toggled without a restart".to_owned());
         }
         if self.arena.max_trace_mem != next.arena.max_trace_mem {
             diffs.push("arena.max_trace_mem cannot be resized without a restart".to_owned());
@@ -884,6 +945,26 @@ impl HallowConfig {
         self.validate_sources(&mut errors);
         self.validate_destinations(&mut errors);
         self.validate_control_plane(&mut errors);
+        if self.sources.files.tail_workers > 16 {
+            errors.push(format!(
+                "sources.files.tail_workers ({}) must be within 0..=16",
+                self.sources.files.tail_workers
+            ));
+        }
+        if !matches!(
+            self.sources
+                .kafka
+                .sasl_mechanism
+                .trim()
+                .to_ascii_uppercase()
+                .as_str(),
+            "" | "PLAIN" | "SCRAM-SHA-256" | "SCRAM-SHA-512" | "SCRAM256" | "SCRAM512"
+        ) {
+            errors.push(format!(
+                "sources.kafka.sasl_mechanism ('{}') must be PLAIN, SCRAM-SHA-256, or SCRAM-SHA-512",
+                self.sources.kafka.sasl_mechanism
+            ));
+        }
         if let Err(err) = self.io_uring.validate() {
             errors.push(err);
         }
@@ -977,6 +1058,9 @@ impl HallowConfig {
 
     fn validate_arena(&self, errors: &mut Vec<String>) {
         let a = &self.arena;
+        if !a.enabled {
+            return;
+        }
         let mem = a.max_trace_mem.as_u64();
         if !(MIN_TRACE_MEM..=MAX_TRACE_MEM).contains(&mem) {
             errors.push(format!(
@@ -1487,6 +1571,7 @@ impl HallowConfig {
         }
     }
 
+    #[allow(clippy::too_many_lines)]
     fn validate_destinations(&self, errors: &mut Vec<String>) {
         let d = &self.destinations;
         if !d.enabled {
@@ -1555,6 +1640,15 @@ impl HallowConfig {
                 errors.push(format!(
                     "destination '{name}' has invalid auth_mode '{}'",
                     dest.auth_mode
+                ));
+            }
+            if !matches!(
+                dest.sasl_mechanism.trim().to_ascii_uppercase().as_str(),
+                "" | "PLAIN" | "SCRAM-SHA-256" | "SCRAM-SHA-512" | "SCRAM256" | "SCRAM512"
+            ) {
+                errors.push(format!(
+                    "destination '{name}' has invalid sasl_mechanism '{}' (expected PLAIN, SCRAM-SHA-256, or SCRAM-SHA-512)",
+                    dest.sasl_mechanism
                 ));
             }
         }
@@ -2022,6 +2116,7 @@ batch_max_records = 256
                 ca_path: String::new(),
                 cert_path: "/only-cert.pem".to_owned(),
                 key_path: String::new(),
+                proxy_url: String::new(),
             }),
         });
         cfg.cold_tap.destination = "ftp://invalid".to_owned();
@@ -2284,6 +2379,44 @@ targets = ["missing_dest"]
         let mut changed_d = base_d.clone();
         changed_d.destinations.enabled = true;
         assert!(base_d.check_reload_compatibility(&changed_d).is_ok());
+
+        // Edge profile + arena.enabled = false + sasl_mechanism / tail_workers validation
+        let mut edge = HallowConfig::default();
+        edge.apply_edge_profile();
+        assert!(!edge.arena.enabled);
+        assert!(!edge.red_metrics.enabled);
+        assert!(!edge.cardinality.enabled);
+        assert_eq!(edge.resolved_shards(), 2);
+        assert!(edge.validate().is_ok());
+
+        let mut arena_toggled = HallowConfig::default();
+        arena_toggled.arena.enabled = false;
+        assert!(base_d.check_reload_compatibility(&arena_toggled).is_err());
+
+        let mut auto_edge = HallowConfig::default();
+        auto_edge.arena.enabled = false;
+        auto_edge.ingress.engine_shards = 0;
+        assert!((1..=4).contains(&auto_edge.resolved_shards()));
+
+        let bad_m24 = HallowConfig::from_toml_str(
+            r#"
+[sources.files]
+tail_workers = 99
+[sources.kafka]
+sasl_mechanism = "KERBEROS_FAKE"
+[destinations]
+enabled = true
+[[destinations.destinations]]
+name = "k1"
+kind = "kafka"
+endpoint = "127.0.0.1:9092"
+sasl_mechanism = "BOGUS"
+"#,
+        );
+        let Err(ConfigError::Validation(m24_errs)) = bad_m24 else {
+            panic!("expected M24 validation errors");
+        };
+        assert!(m24_errs.len() >= 3, "m24_errs={m24_errs:?}");
     }
 
     impl HumanDuration {
