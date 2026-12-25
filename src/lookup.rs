@@ -1487,6 +1487,17 @@ impl LookupRegistry {
         &self.metrics
     }
 
+    /// Snapshot currently indexed Kubernetes pod records (live poller or static snapshot).
+    pub fn k8s_pod_records(&self) -> Vec<crate::k8s_enrich::K8sPodRecord> {
+        if let Some(ref rx) = self.k8s_pods_rx {
+            return rx.borrow().records().to_vec();
+        }
+        if let Some(ref idx) = self.k8s_pods {
+            return idx.records().to_vec();
+        }
+        Vec::new()
+    }
+
     /// Render both static lookup and async Redis/HTTP enrichment metrics in Prometheus format.
     pub fn render_prometheus(&self, out: &mut String) {
         self.metrics.render_prometheus(out);

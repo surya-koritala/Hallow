@@ -98,6 +98,22 @@ spec:
               mountPath: /var/log/containers
               readOnly: true
             {{- end }}
+            {{- if .Values.worker.daemonset.mountHostFs }}
+            - name: hostproc
+              mountPath: /hostfs/proc
+              readOnly: true
+            - name: hostsys
+              mountPath: /hostfs/sys
+              readOnly: true
+            {{- end }}
+            {{- if .Values.worker.daemonset.mountJournald }}
+            - name: varlogjournal
+              mountPath: /var/log/journal
+              readOnly: true
+            - name: runlogjournal
+              mountPath: /run/log/journal
+              readOnly: true
+            {{- end }}
             {{- with .Values.worker.extraVolumeMounts }}
             {{- toYaml . | nindent 12 }}
             {{- end }}
@@ -113,6 +129,26 @@ spec:
         - name: varlogcontainers
           hostPath:
             path: /var/log/containers
+            type: DirectoryOrCreate
+        {{- end }}
+        {{- if .Values.worker.daemonset.mountHostFs }}
+        - name: hostproc
+          hostPath:
+            path: /proc
+            type: Directory
+        - name: hostsys
+          hostPath:
+            path: /sys
+            type: Directory
+        {{- end }}
+        {{- if .Values.worker.daemonset.mountJournald }}
+        - name: varlogjournal
+          hostPath:
+            path: /var/log/journal
+            type: DirectoryOrCreate
+        - name: runlogjournal
+          hostPath:
+            path: /run/log/journal
             type: DirectoryOrCreate
         {{- end }}
         {{- with .Values.worker.extraVolumes }}

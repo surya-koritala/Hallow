@@ -2,10 +2,12 @@
 //! with a clean cross-platform Tokio default backend.
 //!
 //! When compiled on Linux with `--features io-uring` and enabled via [`IoUringConfig`],
-//! UDP datagram and TCP newline-framed ingress loops run on a dedicated `tokio-uring`
-//! thread backed by kernel-registered fixed buffers (`IORING_REGISTER_BUFFERS` via
+//! UDP datagram and TCP ingress loops run across `N` per-core `SO_REUSEPORT` `tokio-uring`
+//! OS threads (optionally pinned to distinct CPU cores via `core_affinity`), each backed by
+//! kernel-registered fixed buffers (`IORING_REGISTER_BUFFERS` via
 //! `tokio_uring::buf::fixed::FixedBufRegistry`), falling back cleanly to owned ring buffers
-//! if `RLIMIT_MEMLOCK` rejects buffer registration. On macOS and default Linux builds,
+//! if `RLIMIT_MEMLOCK` rejects buffer registration. UDP rings pipeline `udp_inflight`
+//! concurrent fixed-buffer receive tasks per core. On macOS and default Linux builds,
 //! identical framing and telemetry semantics execute on standard Tokio sockets.
 
 use serde::Deserialize;
@@ -27,6 +29,9 @@ const MIN_FIXED_BUFFER_BYTES: usize = 512;
 const MAX_FIXED_BUFFER_BYTES: usize = 1_048_576;
 const MIN_MAX_LINE_BYTES: usize = 64;
 const MAX_MAX_LINE_BYTES: usize = 16 * 1024 * 1024;
+const MAX_RING_WORKERS: usize = 64;
+const MIN_UDP_INFLIGHT: usize = 1;
+const MAX_UDP_INFLIGHT: usize = 256;
 const TCP_LISTEN_BACKLOG: i32 = 1_024;
 
 /// Declarative configuration for optional Linux `io_uring` registered-buffer transport.
@@ -37,7 +42,7 @@ pub struct IoUringConfig {
     pub enabled: bool,
     /// Submission queue entries (power of two in `16..=32768`, default `256`).
     pub ring_entries: u32,
-    /// Number of kernel-registered fixed I/O buffers (`1..=1024`, default `64`).
+    /// Number of kernel-registered fixed I/O buffers per ring (`1..=1024`, default `64`).
     pub fixed_buffer_count: usize,
     /// Capacity in bytes of each fixed I/O buffer (`512..=1_048_576`, default `65_536`).
     pub fixed_buffer_bytes: usize,
@@ -45,6 +50,13 @@ pub struct IoUringConfig {
     pub sqpoll: bool,
     /// Maximum accepted TCP line length in bytes (`64..=16_777_216`, default `65_536`).
     pub max_line_bytes: usize,
+    /// Number of per-core `SO_REUSEPORT` `io_uring` worker threads (`0` = auto-detect available
+    /// CPU parallelism capped to `1..=64`; explicit `1..=64` honored; default `0`).
+    pub ring_workers: usize,
+    /// Concurrent in-flight UDP receive tasks submitted per ring thread (`1..=256`, default `32`).
+    pub udp_inflight: usize,
+    /// Pin each `io_uring` worker thread to a distinct CPU core via `core_affinity` (default `true`).
+    pub pin_ring_cores: bool,
 }
 
 impl Default for IoUringConfig {
@@ -56,12 +68,29 @@ impl Default for IoUringConfig {
             fixed_buffer_bytes: 65_536,
             sqpoll: false,
             max_line_bytes: 65_536,
+            ring_workers: 0,
+            udp_inflight: 32,
+            pin_ring_cores: true,
         }
     }
 }
 
 impl IoUringConfig {
-    /// Validate ring sizing, fixed-buffer dimensions, and framing bounds.
+    /// Resolve the active `io_uring` per-core worker thread count (`1..=64`).
+    ///
+    /// When `ring_workers == 0`, auto-detects `std::thread::available_parallelism()` and clamps
+    /// to `1..=64`. Explicit non-zero values are clamped to `1..=64`.
+    pub fn resolved_ring_workers(&self) -> usize {
+        if self.ring_workers == 0 {
+            std::thread::available_parallelism()
+                .map_or(1, std::num::NonZeroUsize::get)
+                .clamp(1, MAX_RING_WORKERS)
+        } else {
+            self.ring_workers.clamp(1, MAX_RING_WORKERS)
+        }
+    }
+
+    /// Validate ring sizing, fixed-buffer dimensions, worker counts, and framing bounds.
     ///
     /// # Errors
     /// Returns a human-readable validation error if any field falls outside safe limits.
@@ -90,6 +119,18 @@ impl IoUringConfig {
             return Err(format!(
                 "io_uring.max_line_bytes ({}) must be in {MIN_MAX_LINE_BYTES}..={MAX_MAX_LINE_BYTES}",
                 self.max_line_bytes
+            ));
+        }
+        if self.ring_workers > MAX_RING_WORKERS {
+            return Err(format!(
+                "io_uring.ring_workers ({}) must be in 0..={MAX_RING_WORKERS}",
+                self.ring_workers
+            ));
+        }
+        if !(MIN_UDP_INFLIGHT..=MAX_UDP_INFLIGHT).contains(&self.udp_inflight) {
+            return Err(format!(
+                "io_uring.udp_inflight ({}) must be in {MIN_UDP_INFLIGHT}..={MAX_UDP_INFLIGHT}",
+                self.udp_inflight
             ));
         }
         Ok(())
@@ -165,6 +206,8 @@ pub struct IoUringMetrics {
     pub tcp_bytes: AtomicU64,
     pub fixed_buf_reuses: AtomicU64,
     pub dropped_oversize: AtomicU64,
+    pub ring_workers: AtomicU64,
+    pub udp_inflight: AtomicU64,
 }
 
 /// Backwards-compatible alias for [`IoUringMetrics`].
@@ -183,6 +226,25 @@ impl IoUringMetrics {
             "hallow_transport_backend{{backend=\"{}\"}} 1",
             backend.as_str()
         );
+
+        let gauges: [(&str, &str, &AtomicU64); 2] = [
+            (
+                "hallow_transport_ring_workers",
+                "Active per-core io_uring worker threads",
+                &self.ring_workers,
+            ),
+            (
+                "hallow_transport_udp_inflight",
+                "Active concurrent UDP receive tasks per io_uring ring",
+                &self.udp_inflight,
+            ),
+        ];
+
+        for (name, help, gauge) in gauges {
+            let _ = writeln!(out, "# HELP {name} {help}");
+            let _ = writeln!(out, "# TYPE {name} gauge");
+            let _ = writeln!(out, "{name} {}", gauge.load(Ordering::Relaxed));
+        }
 
         let metrics: [(&str, &str, &AtomicU64); 7] = [
             (
@@ -230,6 +292,15 @@ impl IoUringMetrics {
     }
 }
 
+/// Event delivered to a per-worker UDP handler by [`spawn_udp_per_worker_ingress`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum UdpWorkerEvent<'a> {
+    /// Non-empty UDP datagram payload received on this worker's socket.
+    Datagram(&'a [u8]),
+    /// Periodic flush tick or final graceful-shutdown flush on this worker.
+    Flush,
+}
+
 /// Raw chunk event emitted per accepted TCP connection by [`spawn_tcp_stream_ingress`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum TcpChunkEvent<'a> {
@@ -243,7 +314,7 @@ pub enum TcpChunkEvent<'a> {
 enum DriverHandle {
     Tokio(JoinHandle<io::Result<()>>),
     #[cfg(all(target_os = "linux", feature = "io-uring"))]
-    IoUring(std::thread::JoinHandle<io::Result<()>>),
+    IoUring(Vec<std::thread::JoinHandle<io::Result<()>>>),
 }
 
 /// Live handle to a running UDP or TCP transport ingress loop.
@@ -275,10 +346,25 @@ impl TransportHandle {
                 .await
                 .map_err(|err| io::Error::other(format!("transport task join failed: {err}")))?,
             #[cfg(all(target_os = "linux", feature = "io-uring"))]
-            DriverHandle::IoUring(thread) => tokio::task::spawn_blocking(move || {
-                thread
-                    .join()
-                    .map_err(|_| io::Error::other("io_uring worker thread panicked"))?
+            DriverHandle::IoUring(threads) => tokio::task::spawn_blocking(move || {
+                let mut first_err: Option<io::Error> = None;
+                for thread in threads {
+                    match thread.join() {
+                        Ok(Ok(())) => {}
+                        Ok(Err(err)) => {
+                            if first_err.is_none() {
+                                first_err = Some(err);
+                            }
+                        }
+                        Err(_) => {
+                            if first_err.is_none() {
+                                first_err =
+                                    Some(io::Error::other("io_uring worker thread panicked"));
+                            }
+                        }
+                    }
+                }
+                first_err.map_or(Ok(()), Err)
             })
             .await
             .map_err(|err| io::Error::other(format!("io_uring thread join failed: {err}")))?,
@@ -304,16 +390,57 @@ where
 {
     #[cfg(all(target_os = "linux", feature = "io-uring"))]
     if cfg.effective_backend() == TransportBackend::IoUring {
-        return serve_udp_io_uring_with_reuse(
+        return serve_udp_io_uring_fnmut(addr, reuse_port, cfg, metrics, shutdown_rx, on_datagram);
+    }
+    serve_udp_tokio_with_reuse(addr, reuse_port, cfg, metrics, shutdown_rx, on_datagram)
+}
+
+/// Start a lock-free per-worker UDP datagram ingress loop using Linux `io_uring` with
+/// kernel-registered fixed buffers when `cfg.effective_backend() == TransportBackend::IoUring`,
+/// and Tokio otherwise.
+///
+/// Unlike [`spawn_udp_datagram_ingress`], each `SO_REUSEPORT` `io_uring` worker thread invokes
+/// `on_worker()` once to construct its own thread-local stateful handler (such as a local
+/// `EventTape` + OTLP encoder), eliminating cross-core mutex contention on hot UDP paths.
+/// When `flush_interval` is non-zero, each worker also receives periodic [`UdpWorkerEvent::Flush`]
+/// notifications plus a guaranteed final flush on shutdown.
+///
+/// # Errors
+/// Returns an `io::Error` if configuration validation, socket binding, or runtime initialization fails.
+pub fn spawn_udp_per_worker_ingress<F, C>(
+    addr: SocketAddr,
+    reuse_port: bool,
+    cfg: &IoUringConfig,
+    metrics: Arc<IoUringMetrics>,
+    flush_interval: std::time::Duration,
+    shutdown_rx: watch::Receiver<bool>,
+    on_worker: F,
+) -> io::Result<TransportHandle>
+where
+    F: Fn() -> C + Send + Sync + 'static,
+    C: FnMut(UdpWorkerEvent<'_>) + Send + 'static,
+{
+    #[cfg(all(target_os = "linux", feature = "io-uring"))]
+    if cfg.effective_backend() == TransportBackend::IoUring {
+        return serve_udp_io_uring_per_worker(
             addr,
             reuse_port,
             cfg,
-            metrics,
-            shutdown_rx,
-            on_datagram,
+            &metrics,
+            flush_interval,
+            &shutdown_rx,
+            on_worker,
         );
     }
-    serve_udp_tokio_with_reuse(addr, reuse_port, cfg, metrics, shutdown_rx, on_datagram)
+    serve_udp_per_worker_tokio(
+        addr,
+        reuse_port,
+        cfg,
+        metrics,
+        flush_interval,
+        shutdown_rx,
+        on_worker,
+    )
 }
 
 /// Start a reusable raw-chunk TCP stream ingress loop using Linux `io_uring` with kernel-registered
@@ -344,8 +471,8 @@ where
             addr,
             reuse_port,
             cfg,
-            metrics,
-            shutdown_rx,
+            &metrics,
+            &shutdown_rx,
             on_connection,
         );
     }
@@ -367,7 +494,18 @@ pub fn serve_udp<F>(
 where
     F: Fn(&[u8]) + Send + Sync + 'static,
 {
-    spawn_udp_datagram_ingress(addr, true, cfg, stats, shutdown_rx, on_datagram)
+    #[cfg(all(target_os = "linux", feature = "io-uring"))]
+    if cfg.effective_backend() == TransportBackend::IoUring {
+        return serve_udp_io_uring_shared(
+            addr,
+            true,
+            cfg,
+            &stats,
+            &shutdown_rx,
+            &Arc::new(on_datagram),
+        );
+    }
+    serve_udp_tokio_with_reuse(addr, true, cfg, stats, shutdown_rx, on_datagram)
 }
 
 /// Start a TCP newline-framed ingress loop using Linux `io_uring` when compiled with
@@ -449,6 +587,69 @@ where
                 }
             }
         }
+        Ok(())
+    });
+
+    Ok(TransportHandle {
+        local_addr,
+        backend: TransportBackend::Tokio,
+        driver: DriverHandle::Tokio(task),
+    })
+}
+
+fn serve_udp_per_worker_tokio<F, C>(
+    addr: SocketAddr,
+    reuse_port: bool,
+    cfg: &IoUringConfig,
+    stats: Arc<IoUringMetrics>,
+    flush_interval: std::time::Duration,
+    mut shutdown_rx: watch::Receiver<bool>,
+    on_worker: F,
+) -> io::Result<TransportHandle>
+where
+    F: Fn() -> C + Send + Sync + 'static,
+    C: FnMut(UdpWorkerEvent<'_>) + Send + 'static,
+{
+    validate_config_io(cfg)?;
+    let std_sock = bind_udp_socket(addr, reuse_port, true)?;
+    let local_addr = std_sock.local_addr()?;
+    let socket = tokio::net::UdpSocket::from_std(std_sock)?;
+    let buf_len = cfg.fixed_buffer_bytes;
+
+    let task = tokio::spawn(async move {
+        let mut handler = on_worker();
+        let mut buf = vec![0u8; buf_len];
+        let flush_enabled = !flush_interval.is_zero();
+        let mut tick = tokio::time::interval(if flush_enabled {
+            flush_interval
+        } else {
+            std::time::Duration::from_hours(1)
+        });
+        tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+        loop {
+            if *shutdown_rx.borrow() {
+                break;
+            }
+            tokio::select! {
+                res = socket.recv_from(&mut buf) => {
+                    let Ok((n, _peer)) = res else {
+                        break;
+                    };
+                    if n > 0 {
+                        stats.udp_datagrams.fetch_add(1, Ordering::Relaxed);
+                        stats.udp_bytes.fetch_add(u64::try_from(n).unwrap_or(u64::MAX), Ordering::Relaxed);
+                        handler(UdpWorkerEvent::Datagram(&buf[..n]));
+                    }
+                }
+                _ = tick.tick(), if flush_enabled => {
+                    handler(UdpWorkerEvent::Flush);
+                }
+                () = wait_for_shutdown(&mut shutdown_rx) => {
+                    break;
+                }
+            }
+        }
+        handler(UdpWorkerEvent::Flush);
         Ok(())
     });
 
@@ -621,13 +822,15 @@ where
     })
 }
 
-/// Start a Linux `io_uring` UDP datagram ingress loop on a dedicated OS thread with
-/// `SO_REUSEPORT` binding and kernel-registered fixed buffers (`IORING_REGISTER_BUFFERS`),
-/// automatically falling back to owned ring buffers if `RLIMIT_MEMLOCK` rejects registration.
+/// Start a Linux `io_uring` UDP datagram ingress loop across `N` per-core `SO_REUSEPORT`
+/// OS threads with `udp_inflight` concurrent pipelined receive tasks per ring backed by
+/// kernel-registered fixed buffers (`IORING_REGISTER_BUFFERS`), automatically falling back
+/// to owned ring buffers if `RLIMIT_MEMLOCK` rejects registration.
 ///
 /// # Errors
 /// Returns an `io::Error` if `cfg` fails validation, socket binding fails, or `io_uring` setup fails.
 #[cfg(all(target_os = "linux", feature = "io-uring"))]
+#[allow(clippy::needless_pass_by_value)]
 pub fn serve_udp_io_uring<F>(
     addr: SocketAddr,
     cfg: &IoUringConfig,
@@ -638,11 +841,72 @@ pub fn serve_udp_io_uring<F>(
 where
     F: Fn(&[u8]) + Send + Sync + 'static,
 {
-    serve_udp_io_uring_with_reuse(addr, true, cfg, stats, shutdown_rx, on_datagram)
+    serve_udp_io_uring_shared(
+        addr,
+        true,
+        cfg,
+        &stats,
+        &shutdown_rx,
+        &Arc::new(on_datagram),
+    )
 }
 
 #[cfg(all(target_os = "linux", feature = "io-uring"))]
-fn serve_udp_io_uring_with_reuse<F>(
+struct WorkerStartSync {
+    ready_tx: std::sync::mpsc::SyncSender<io::Result<()>>,
+    gate_rx: watch::Receiver<Option<bool>>,
+}
+
+#[cfg(all(target_os = "linux", feature = "io-uring"))]
+impl WorkerStartSync {
+    fn fail(&self, err: &io::Error) {
+        let _ = self
+            .ready_tx
+            .send(Err(io::Error::new(err.kind(), err.to_string())));
+    }
+
+    async fn ready_and_wait(mut self) -> bool {
+        let _ = self.ready_tx.send(Ok(()));
+        loop {
+            if let Some(go) = *self.gate_rx.borrow() {
+                return go;
+            }
+            if self.gate_rx.changed().await.is_err() {
+                return false;
+            }
+        }
+    }
+}
+
+#[cfg(all(target_os = "linux", feature = "io-uring"))]
+fn effective_ring_workers(cfg: &IoUringConfig, reuse_port: bool) -> usize {
+    if reuse_port {
+        cfg.resolved_ring_workers()
+    } else {
+        1
+    }
+}
+
+#[cfg(all(target_os = "linux", feature = "io-uring"))]
+fn available_ring_cores(pin_ring_cores: bool) -> Arc<[core_affinity::CoreId]> {
+    if !pin_ring_cores {
+        return Arc::from([]);
+    }
+    Arc::from(core_affinity::get_core_ids().unwrap_or_default())
+}
+
+#[cfg(all(target_os = "linux", feature = "io-uring"))]
+fn pin_ring_worker_core(pin_ring_cores: bool, worker_idx: usize, cores: &[core_affinity::CoreId]) {
+    if !pin_ring_cores || cores.is_empty() {
+        return;
+    }
+    if let Some(&core_id) = cores.get(worker_idx % cores.len()) {
+        let _ = core_affinity::set_for_current(core_id);
+    }
+}
+
+#[cfg(all(target_os = "linux", feature = "io-uring"))]
+fn serve_udp_io_uring_fnmut<F>(
     addr: SocketAddr,
     reuse_port: bool,
     cfg: &IoUringConfig,
@@ -654,35 +918,279 @@ where
     F: FnMut(&[u8]) + Send + 'static,
 {
     validate_config_io(cfg)?;
+    if effective_ring_workers(cfg, reuse_port) == 1 {
+        return serve_udp_io_uring_single_fnmut(
+            addr,
+            reuse_port,
+            cfg,
+            stats,
+            shutdown_rx,
+            on_datagram,
+        );
+    }
+    let shared_cb = std::sync::Mutex::new(on_datagram);
+    let dispatch = Arc::new(move |pkt: &[u8]| {
+        let mut guard = shared_cb
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        guard(pkt);
+    });
+    serve_udp_io_uring_shared(addr, reuse_port, cfg, &stats, &shutdown_rx, &dispatch)
+}
+
+#[cfg(all(target_os = "linux", feature = "io-uring"))]
+fn serve_udp_io_uring_single_fnmut<F>(
+    addr: SocketAddr,
+    reuse_port: bool,
+    cfg: &IoUringConfig,
+    stats: Arc<IoUringMetrics>,
+    shutdown_rx: watch::Receiver<bool>,
+    on_datagram: F,
+) -> io::Result<TransportHandle>
+where
+    F: FnMut(&[u8]) + Send + 'static,
+{
     let std_sock = bind_udp_socket(addr, reuse_port, false)?;
     let local_addr = std_sock.local_addr()?;
+    stats.ring_workers.fetch_max(1, Ordering::Relaxed);
     let cfg_owned = cfg.clone();
+    let cores = available_ring_cores(cfg.pin_ring_cores);
+    let (gate_tx, gate_rx) = watch::channel(None::<bool>);
     let (ready_tx, ready_rx) = std::sync::mpsc::sync_channel::<io::Result<()>>(1);
+    let start = WorkerStartSync { ready_tx, gate_rx };
 
     let thread = std::thread::Builder::new()
-        .name("hallow-io-uring-udp".to_owned())
+        .name("hallow-uring-udp-0".to_owned())
         .spawn(move || {
+            pin_ring_worker_core(cfg_owned.pin_ring_cores, 0, &cores);
             let rt = match build_uring_runtime(&cfg_owned) {
                 Ok(rt) => rt,
                 Err(err) => {
-                    let _ = ready_tx.send(Err(io::Error::new(err.kind(), err.to_string())));
+                    start.fail(&err);
                     return Err(err);
                 }
             };
             rt.block_on(async move {
-                drive_io_uring_udp(
-                    std_sock,
-                    &cfg_owned,
-                    stats,
-                    shutdown_rx,
-                    on_datagram,
-                    &ready_tx,
-                )
-                .await
+                let cell = std::cell::RefCell::new(on_datagram);
+                let cb = std::rc::Rc::new(move |pkt: &[u8]| (cell.borrow_mut())(pkt));
+                drive_io_uring_udp_worker(std_sock, &cfg_owned, stats, shutdown_rx, cb, None, start)
+                    .await
             })
         })?;
 
-    await_uring_ready(local_addr, thread, &ready_rx)
+    finalize_uring_workers(local_addr, vec![thread], &[ready_rx], &gate_tx, None)
+}
+
+#[cfg(all(target_os = "linux", feature = "io-uring"))]
+fn serve_udp_io_uring_per_worker<F, C>(
+    addr: SocketAddr,
+    reuse_port: bool,
+    cfg: &IoUringConfig,
+    stats: &Arc<IoUringMetrics>,
+    flush_interval: std::time::Duration,
+    shutdown_rx: &watch::Receiver<bool>,
+    on_worker: F,
+) -> io::Result<TransportHandle>
+where
+    F: Fn() -> C + Send + Sync + 'static,
+    C: FnMut(UdpWorkerEvent<'_>) + Send + 'static,
+{
+    validate_config_io(cfg)?;
+    let first_sock = bind_udp_socket(addr, reuse_port, false)?;
+    let local_addr = first_sock.local_addr()?;
+    let worker_count = effective_ring_workers(cfg, reuse_port);
+    stats.ring_workers.fetch_max(
+        u64::try_from(worker_count).unwrap_or(u64::MAX),
+        Ordering::Relaxed,
+    );
+    let cores = available_ring_cores(cfg.pin_ring_cores);
+    let factory = Arc::new(on_worker);
+    let flush_rx_proto = if !flush_interval.is_zero() {
+        let (flush_tx, flush_rx) = watch::channel(0u64);
+        if let Ok(handle) = tokio::runtime::Handle::try_current() {
+            let mut srx = shutdown_rx.clone();
+            handle.spawn(async move {
+                let mut tick = tokio::time::interval(flush_interval);
+                tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+                let mut seq = 0u64;
+                loop {
+                    tokio::select! {
+                        () = wait_for_shutdown(&mut srx) => break,
+                        () = flush_tx.closed() => break,
+                        _ = tick.tick() => {
+                            seq = seq.wrapping_add(1);
+                            if flush_tx.send(seq).is_err() {
+                                break;
+                            }
+                        }
+                    }
+                }
+            });
+        }
+        Some(flush_rx)
+    } else {
+        None
+    };
+
+    let (gate_tx, gate_rx) = watch::channel(None::<bool>);
+    let mut sock0 = Some(first_sock);
+    let mut threads = Vec::with_capacity(worker_count);
+    let mut ready_rxs = Vec::with_capacity(worker_count);
+    let mut spawn_err = None;
+
+    for idx in 0..worker_count {
+        let initial_sock = if idx == 0 { sock0.take() } else { None };
+        let cfg_owned = cfg.clone();
+        let w_stats = Arc::clone(stats);
+        let w_shutdown = shutdown_rx.clone();
+        let w_factory = Arc::clone(&factory);
+        let w_cores = Arc::clone(&cores);
+        let w_flush_rx = flush_rx_proto.clone();
+        let (ready_tx, ready_rx) = std::sync::mpsc::sync_channel::<io::Result<()>>(1);
+        let start = WorkerStartSync {
+            ready_tx,
+            gate_rx: gate_rx.clone(),
+        };
+
+        let spawned = std::thread::Builder::new()
+            .name(format!("hallow-uring-udp-{idx}"))
+            .spawn(move || {
+                pin_ring_worker_core(cfg_owned.pin_ring_cores, idx, &w_cores);
+                let std_sock = if let Some(s) = initial_sock {
+                    s
+                } else {
+                    match bind_udp_socket(local_addr, true, false) {
+                        Ok(s) => s,
+                        Err(err) => {
+                            start.fail(&err);
+                            return Err(err);
+                        }
+                    }
+                };
+                let rt = match build_uring_runtime(&cfg_owned) {
+                    Ok(rt) => rt,
+                    Err(err) => {
+                        start.fail(&err);
+                        return Err(err);
+                    }
+                };
+                rt.block_on(async move {
+                    let cell = std::rc::Rc::new(std::cell::RefCell::new(w_factory()));
+                    let dgram_cell = std::rc::Rc::clone(&cell);
+                    let cb = std::rc::Rc::new(move |pkt: &[u8]| {
+                        (dgram_cell.borrow_mut())(UdpWorkerEvent::Datagram(pkt));
+                    });
+                    let flush_cell = std::rc::Rc::clone(&cell);
+                    let on_flush: std::rc::Rc<dyn Fn()> = std::rc::Rc::new(move || {
+                        (flush_cell.borrow_mut())(UdpWorkerEvent::Flush);
+                    });
+                    let flush_hook = Some((w_flush_rx, on_flush));
+                    drive_io_uring_udp_worker(
+                        std_sock, &cfg_owned, w_stats, w_shutdown, cb, flush_hook, start,
+                    )
+                    .await
+                })
+            });
+
+        match spawned {
+            Ok(thread) => {
+                threads.push(thread);
+                ready_rxs.push(ready_rx);
+            }
+            Err(err) => {
+                spawn_err = Some(err);
+                break;
+            }
+        }
+    }
+
+    finalize_uring_workers(local_addr, threads, &ready_rxs, &gate_tx, spawn_err)
+}
+
+#[cfg(all(target_os = "linux", feature = "io-uring"))]
+fn serve_udp_io_uring_shared<F>(
+    addr: SocketAddr,
+    reuse_port: bool,
+    cfg: &IoUringConfig,
+    stats: &Arc<IoUringMetrics>,
+    shutdown_rx: &watch::Receiver<bool>,
+    on_datagram: &Arc<F>,
+) -> io::Result<TransportHandle>
+where
+    F: Fn(&[u8]) + Send + Sync + 'static,
+{
+    validate_config_io(cfg)?;
+    let first_sock = bind_udp_socket(addr, reuse_port, false)?;
+    let local_addr = first_sock.local_addr()?;
+    let worker_count = effective_ring_workers(cfg, reuse_port);
+    stats.ring_workers.fetch_max(
+        u64::try_from(worker_count).unwrap_or(u64::MAX),
+        Ordering::Relaxed,
+    );
+    let cores = available_ring_cores(cfg.pin_ring_cores);
+    let (gate_tx, gate_rx) = watch::channel(None::<bool>);
+    let mut sock0 = Some(first_sock);
+    let mut threads = Vec::with_capacity(worker_count);
+    let mut ready_rxs = Vec::with_capacity(worker_count);
+    let mut spawn_err = None;
+
+    for idx in 0..worker_count {
+        let initial_sock = if idx == 0 { sock0.take() } else { None };
+        let cfg_owned = cfg.clone();
+        let w_stats = Arc::clone(stats);
+        let w_shutdown = shutdown_rx.clone();
+        let w_handler = Arc::clone(on_datagram);
+        let w_cores = Arc::clone(&cores);
+        let (ready_tx, ready_rx) = std::sync::mpsc::sync_channel::<io::Result<()>>(1);
+        let start = WorkerStartSync {
+            ready_tx,
+            gate_rx: gate_rx.clone(),
+        };
+
+        let spawned = std::thread::Builder::new()
+            .name(format!("hallow-uring-udp-{idx}"))
+            .spawn(move || {
+                pin_ring_worker_core(cfg_owned.pin_ring_cores, idx, &w_cores);
+                let std_sock = if let Some(s) = initial_sock {
+                    s
+                } else {
+                    match bind_udp_socket(local_addr, true, false) {
+                        Ok(s) => s,
+                        Err(err) => {
+                            start.fail(&err);
+                            return Err(err);
+                        }
+                    }
+                };
+                let rt = match build_uring_runtime(&cfg_owned) {
+                    Ok(rt) => rt,
+                    Err(err) => {
+                        start.fail(&err);
+                        return Err(err);
+                    }
+                };
+                rt.block_on(async move {
+                    let cb = std::rc::Rc::new(move |pkt: &[u8]| w_handler(pkt));
+                    drive_io_uring_udp_worker(
+                        std_sock, &cfg_owned, w_stats, w_shutdown, cb, None, start,
+                    )
+                    .await
+                })
+            });
+
+        match spawned {
+            Ok(thread) => {
+                threads.push(thread);
+                ready_rxs.push(ready_rx);
+            }
+            Err(err) => {
+                spawn_err = Some(err);
+                break;
+            }
+        }
+    }
+
+    finalize_uring_workers(local_addr, threads, &ready_rxs, &gate_tx, spawn_err)
 }
 
 #[cfg(all(target_os = "linux", feature = "io-uring"))]
@@ -690,8 +1198,8 @@ fn serve_tcp_stream_io_uring<F, C>(
     addr: SocketAddr,
     reuse_port: bool,
     cfg: &IoUringConfig,
-    stats: Arc<IoUringMetrics>,
-    shutdown_rx: watch::Receiver<bool>,
+    stats: &Arc<IoUringMetrics>,
+    shutdown_rx: &watch::Receiver<bool>,
     on_connection: F,
 ) -> io::Result<TransportHandle>
 where
@@ -699,44 +1207,91 @@ where
     C: FnMut(TcpChunkEvent<'_>) + Send + 'static,
 {
     validate_config_io(cfg)?;
-    let std_listener = bind_tcp_listener(addr, reuse_port, false)?;
-    let local_addr = std_listener.local_addr()?;
-    let cfg_owned = cfg.clone();
+    let first_listener = bind_tcp_listener(addr, reuse_port, false)?;
+    let local_addr = first_listener.local_addr()?;
+    let worker_count = effective_ring_workers(cfg, reuse_port);
+    stats.ring_workers.fetch_max(
+        u64::try_from(worker_count).unwrap_or(u64::MAX),
+        Ordering::Relaxed,
+    );
+    let cores = available_ring_cores(cfg.pin_ring_cores);
     let factory = Arc::new(on_connection);
-    let (ready_tx, ready_rx) = std::sync::mpsc::sync_channel::<io::Result<()>>(1);
+    let (gate_tx, gate_rx) = watch::channel(None::<bool>);
+    let mut listener0 = Some(first_listener);
+    let mut threads = Vec::with_capacity(worker_count);
+    let mut ready_rxs = Vec::with_capacity(worker_count);
+    let mut spawn_err = None;
 
-    let thread = std::thread::Builder::new()
-        .name("hallow-io-uring-tcp-stream".to_owned())
-        .spawn(move || {
-            let rt = match build_uring_runtime(&cfg_owned) {
-                Ok(rt) => rt,
-                Err(err) => {
-                    let _ = ready_tx.send(Err(io::Error::new(err.kind(), err.to_string())));
-                    return Err(err);
-                }
-            };
-            rt.block_on(async move {
-                drive_io_uring_tcp_stream(
-                    std_listener,
-                    &cfg_owned,
-                    stats,
-                    shutdown_rx,
-                    factory,
-                    &ready_tx,
-                )
-                .await
-            })
-        })?;
+    for idx in 0..worker_count {
+        let initial_listener = if idx == 0 { listener0.take() } else { None };
+        let cfg_owned = cfg.clone();
+        let w_stats = Arc::clone(stats);
+        let w_shutdown = shutdown_rx.clone();
+        let w_factory = Arc::clone(&factory);
+        let w_cores = Arc::clone(&cores);
+        let (ready_tx, ready_rx) = std::sync::mpsc::sync_channel::<io::Result<()>>(1);
+        let start = WorkerStartSync {
+            ready_tx,
+            gate_rx: gate_rx.clone(),
+        };
 
-    await_uring_ready(local_addr, thread, &ready_rx)
+        let spawned = std::thread::Builder::new()
+            .name(format!("hallow-uring-tcp-{idx}"))
+            .spawn(move || {
+                pin_ring_worker_core(cfg_owned.pin_ring_cores, idx, &w_cores);
+                let std_listener = if let Some(l) = initial_listener {
+                    l
+                } else {
+                    match bind_tcp_listener(local_addr, true, false) {
+                        Ok(l) => l,
+                        Err(err) => {
+                            start.fail(&err);
+                            return Err(err);
+                        }
+                    }
+                };
+                let rt = match build_uring_runtime(&cfg_owned) {
+                    Ok(rt) => rt,
+                    Err(err) => {
+                        start.fail(&err);
+                        return Err(err);
+                    }
+                };
+                rt.block_on(async move {
+                    drive_io_uring_tcp_stream(
+                        std_listener,
+                        &cfg_owned,
+                        w_stats,
+                        w_shutdown,
+                        w_factory,
+                        start,
+                    )
+                    .await
+                })
+            });
+
+        match spawned {
+            Ok(thread) => {
+                threads.push(thread);
+                ready_rxs.push(ready_rx);
+            }
+            Err(err) => {
+                spawn_err = Some(err);
+                break;
+            }
+        }
+    }
+
+    finalize_uring_workers(local_addr, threads, &ready_rxs, &gate_tx, spawn_err)
 }
 
-/// Start a Linux `io_uring` TCP newline-framed ingress loop on a dedicated OS thread with
-/// `SO_REUSEPORT` listening and per-connection kernel-registered fixed buffer reads.
+/// Start a Linux `io_uring` TCP newline-framed ingress loop across `N` per-core `SO_REUSEPORT`
+/// OS threads with per-connection kernel-registered fixed buffer reads.
 ///
 /// # Errors
 /// Returns an `io::Error` if `cfg` fails validation, socket binding fails, or `io_uring` setup fails.
 #[cfg(all(target_os = "linux", feature = "io-uring"))]
+#[allow(clippy::needless_pass_by_value)]
 pub fn serve_tcp_lines_io_uring<F>(
     addr: SocketAddr,
     cfg: &IoUringConfig,
@@ -748,36 +1303,82 @@ where
     F: Fn(&[u8]) + Send + Sync + 'static,
 {
     validate_config_io(cfg)?;
-    let std_listener = bind_tcp_listener(addr, true, false)?;
-    let local_addr = std_listener.local_addr()?;
-    let cfg_owned = cfg.clone();
+    let first_listener = bind_tcp_listener(addr, true, false)?;
+    let local_addr = first_listener.local_addr()?;
+    let worker_count = cfg.resolved_ring_workers();
+    stats.ring_workers.fetch_max(
+        u64::try_from(worker_count).unwrap_or(u64::MAX),
+        Ordering::Relaxed,
+    );
+    let cores = available_ring_cores(cfg.pin_ring_cores);
     let handler = Arc::new(on_line);
-    let (ready_tx, ready_rx) = std::sync::mpsc::sync_channel::<io::Result<()>>(1);
+    let (gate_tx, gate_rx) = watch::channel(None::<bool>);
+    let mut listener0 = Some(first_listener);
+    let mut threads = Vec::with_capacity(worker_count);
+    let mut ready_rxs = Vec::with_capacity(worker_count);
+    let mut spawn_err = None;
 
-    let thread = std::thread::Builder::new()
-        .name("hallow-io-uring-tcp".to_owned())
-        .spawn(move || {
-            let rt = match build_uring_runtime(&cfg_owned) {
-                Ok(rt) => rt,
-                Err(err) => {
-                    let _ = ready_tx.send(Err(io::Error::new(err.kind(), err.to_string())));
-                    return Err(err);
-                }
-            };
-            rt.block_on(async move {
-                drive_io_uring_tcp(
-                    std_listener,
-                    &cfg_owned,
-                    stats,
-                    shutdown_rx,
-                    handler,
-                    &ready_tx,
-                )
-                .await
-            })
-        })?;
+    for idx in 0..worker_count {
+        let initial_listener = if idx == 0 { listener0.take() } else { None };
+        let cfg_owned = cfg.clone();
+        let w_stats = Arc::clone(&stats);
+        let w_shutdown = shutdown_rx.clone();
+        let w_handler = Arc::clone(&handler);
+        let w_cores = Arc::clone(&cores);
+        let (ready_tx, ready_rx) = std::sync::mpsc::sync_channel::<io::Result<()>>(1);
+        let start = WorkerStartSync {
+            ready_tx,
+            gate_rx: gate_rx.clone(),
+        };
 
-    await_uring_ready(local_addr, thread, &ready_rx)
+        let spawned = std::thread::Builder::new()
+            .name(format!("hallow-uring-tcp-{idx}"))
+            .spawn(move || {
+                pin_ring_worker_core(cfg_owned.pin_ring_cores, idx, &w_cores);
+                let std_listener = if let Some(l) = initial_listener {
+                    l
+                } else {
+                    match bind_tcp_listener(local_addr, true, false) {
+                        Ok(l) => l,
+                        Err(err) => {
+                            start.fail(&err);
+                            return Err(err);
+                        }
+                    }
+                };
+                let rt = match build_uring_runtime(&cfg_owned) {
+                    Ok(rt) => rt,
+                    Err(err) => {
+                        start.fail(&err);
+                        return Err(err);
+                    }
+                };
+                rt.block_on(async move {
+                    drive_io_uring_tcp(
+                        std_listener,
+                        &cfg_owned,
+                        w_stats,
+                        w_shutdown,
+                        w_handler,
+                        start,
+                    )
+                    .await
+                })
+            });
+
+        match spawned {
+            Ok(thread) => {
+                threads.push(thread);
+                ready_rxs.push(ready_rx);
+            }
+            Err(err) => {
+                spawn_err = Some(err);
+                break;
+            }
+        }
+    }
+
+    finalize_uring_workers(local_addr, threads, &ready_rxs, &gate_tx, spawn_err)
 }
 
 #[cfg(all(target_os = "linux", feature = "io-uring"))]
@@ -793,111 +1394,225 @@ fn build_uring_runtime(cfg: &IoUringConfig) -> io::Result<tokio_uring::Runtime> 
 }
 
 #[cfg(all(target_os = "linux", feature = "io-uring"))]
-fn await_uring_ready(
+fn finalize_uring_workers(
     local_addr: SocketAddr,
-    thread: std::thread::JoinHandle<io::Result<()>>,
-    ready_rx: &std::sync::mpsc::Receiver<io::Result<()>>,
+    threads: Vec<std::thread::JoinHandle<io::Result<()>>>,
+    ready_rxs: &[std::sync::mpsc::Receiver<io::Result<()>>],
+    gate_tx: &watch::Sender<Option<bool>>,
+    spawn_err: Option<io::Error>,
 ) -> io::Result<TransportHandle> {
-    match ready_rx.recv() {
-        Ok(Ok(())) => Ok(TransportHandle {
-            local_addr,
-            backend: TransportBackend::IoUring,
-            driver: DriverHandle::IoUring(thread),
-        }),
-        Ok(Err(err)) => {
-            let _ = thread.join();
-            Err(err)
-        }
-        Err(_) => {
-            let _ = thread.join();
-            Err(io::Error::other(
-                "io_uring worker thread exited before ready",
-            ))
+    let mut first_err = spawn_err;
+    if first_err.is_none() {
+        for ready_rx in ready_rxs {
+            match ready_rx.recv() {
+                Ok(Ok(())) => {}
+                Ok(Err(err)) => {
+                    first_err = Some(err);
+                    break;
+                }
+                Err(_) => {
+                    first_err = Some(io::Error::other(
+                        "io_uring worker thread exited before ready",
+                    ));
+                    break;
+                }
+            }
         }
     }
+
+    if let Some(err) = first_err {
+        let _ = gate_tx.send(Some(false));
+        for thread in threads {
+            let _ = thread.join();
+        }
+        return Err(err);
+    }
+
+    let _ = gate_tx.send(Some(true));
+    Ok(TransportHandle {
+        local_addr,
+        backend: TransportBackend::IoUring,
+        driver: DriverHandle::IoUring(threads),
+    })
 }
 
 #[cfg(all(target_os = "linux", feature = "io-uring"))]
-async fn drive_io_uring_udp<F>(
+async fn drive_io_uring_udp_worker<F>(
     std_sock: std::net::UdpSocket,
     cfg: &IoUringConfig,
     stats: Arc<IoUringMetrics>,
-    mut shutdown_rx: watch::Receiver<bool>,
-    mut on_datagram: F,
-    ready_tx: &std::sync::mpsc::SyncSender<io::Result<()>>,
+    shutdown_rx: watch::Receiver<bool>,
+    on_datagram: std::rc::Rc<F>,
+    flush_hook: Option<(Option<watch::Receiver<u64>>, std::rc::Rc<dyn Fn()>)>,
+    start: WorkerStartSync,
 ) -> io::Result<()>
 where
-    F: FnMut(&[u8]) + Send + 'static,
+    F: Fn(&[u8]) + 'static,
 {
-    let socket = tokio_uring::net::UdpSocket::from_std(std_sock);
+    let socket = std::rc::Rc::new(tokio_uring::net::UdpSocket::from_std(std_sock));
+    let reg_buf_count = cfg.fixed_buffer_count;
     let registry = tokio_uring::buf::fixed::FixedBufRegistry::new(
-        std::iter::repeat_with(|| Vec::with_capacity(cfg.fixed_buffer_bytes))
-            .take(cfg.fixed_buffer_count),
+        std::iter::repeat_with(|| Vec::with_capacity(cfg.fixed_buffer_bytes)).take(reg_buf_count),
     );
-    let registered_buf = if registry.register().is_ok() {
-        registry.check_out(0)
+    let registered = registry.register().is_ok();
+    let ring_cap = usize::try_from(cfg.ring_entries)
+        .unwrap_or(usize::MAX)
+        .max(1);
+    let max_inflight = cfg.udp_inflight.min(ring_cap);
+    let inflight = if registered {
+        max_inflight.min(reg_buf_count.max(1))
+    } else {
+        max_inflight
+    };
+
+    let mut task_bufs = Vec::with_capacity(inflight);
+    for slot in 0..inflight {
+        let fixed = if registered {
+            registry.check_out(slot)
+        } else {
+            None
+        };
+        task_bufs.push(fixed);
+    }
+
+    stats.udp_inflight.fetch_max(
+        u64::try_from(inflight).unwrap_or(u64::MAX),
+        Ordering::Relaxed,
+    );
+    if !start.ready_and_wait().await || *shutdown_rx.borrow() {
+        return Ok(());
+    }
+
+    let buf_bytes = cfg.fixed_buffer_bytes;
+    let mut tasks: Vec<JoinHandle<()>> = Vec::with_capacity(inflight + 1);
+    for fixed_buf in task_bufs {
+        tasks.push(tokio_uring::spawn(drive_io_uring_udp_slot(
+            std::rc::Rc::clone(&socket),
+            fixed_buf,
+            buf_bytes,
+            Arc::clone(&stats),
+            shutdown_rx.clone(),
+            std::rc::Rc::clone(&on_datagram),
+        )));
+    }
+    let final_flush = if let Some((flush_rx_opt, on_flush)) = flush_hook {
+        if let Some(mut flush_rx) = flush_rx_opt {
+            let mut f_shutdown = shutdown_rx.clone();
+            let tick_flush = std::rc::Rc::clone(&on_flush);
+            tasks.push(tokio_uring::spawn(async move {
+                loop {
+                    if *f_shutdown.borrow() {
+                        break;
+                    }
+                    tokio::select! {
+                        biased;
+                        () = wait_for_shutdown(&mut f_shutdown) => break,
+                        res = flush_rx.changed() => {
+                            if res.is_err() {
+                                break;
+                            }
+                            tick_flush();
+                        }
+                    }
+                }
+            }));
+        }
+        Some(on_flush)
     } else {
         None
     };
-    let _ = ready_tx.send(Ok(()));
+    for task in tasks {
+        let _ = task.await;
+    }
+    if let Some(on_flush) = final_flush {
+        on_flush();
+    }
+    Ok(())
+}
 
-    if let Some(mut fixed_buf) = registered_buf {
+#[cfg(all(target_os = "linux", feature = "io-uring"))]
+async fn drive_io_uring_udp_slot<F>(
+    socket: std::rc::Rc<tokio_uring::net::UdpSocket>,
+    fixed_buf: Option<tokio_uring::buf::fixed::FixedBuf>,
+    buf_bytes: usize,
+    stats: Arc<IoUringMetrics>,
+    mut shutdown_rx: watch::Receiver<bool>,
+    on_datagram: std::rc::Rc<F>,
+) where
+    F: Fn(&[u8]) + 'static,
+{
+    if let Some(mut fbuf) = fixed_buf {
         let mut fallback_to_owned = false;
         loop {
             if *shutdown_rx.borrow() {
                 break;
             }
             tokio::select! {
-                (res, returned) = socket.read_fixed(fixed_buf) => {
-                    fixed_buf = returned;
+                biased;
+                () = wait_for_shutdown(&mut shutdown_rx) => {
+                    break;
+                }
+                (res, returned) = socket.read_fixed(fbuf) => {
+                    fbuf = returned;
                     match res {
-                        Ok(n) if n > 0 => {
-                            stats.fixed_buf_reuses.fetch_add(1, Ordering::Relaxed);
-                            stats.udp_datagrams.fetch_add(1, Ordering::Relaxed);
-                            stats.udp_bytes.fetch_add(u64::try_from(n).unwrap_or(u64::MAX), Ordering::Relaxed);
-                            on_datagram(&fixed_buf[..n]);
+                        Ok(n) => {
+                            if n > 0 {
+                                stats.fixed_buf_reuses.fetch_add(1, Ordering::Relaxed);
+                                stats.udp_datagrams.fetch_add(1, Ordering::Relaxed);
+                                stats.udp_bytes.fetch_add(
+                                    u64::try_from(n).unwrap_or(u64::MAX),
+                                    Ordering::Relaxed,
+                                );
+                                on_datagram(&fbuf[..n]);
+                            }
                         }
-                        Ok(_) => {}
-                        Err(err) if matches!(err.kind(), io::ErrorKind::InvalidInput | io::ErrorKind::Unsupported) => {
+                        Err(err) if matches!(
+                            err.kind(),
+                            io::ErrorKind::InvalidInput | io::ErrorKind::Unsupported
+                        ) => {
                             fallback_to_owned = true;
                             break;
                         }
+                        Err(err) if err.kind() == io::ErrorKind::Interrupted => {}
                         Err(_) => break,
                     }
-                }
-                () = wait_for_shutdown(&mut shutdown_rx) => {
-                    break;
                 }
             }
         }
         if !fallback_to_owned {
-            return Ok(());
+            return;
         }
     }
 
-    let mut owned_buf = Vec::with_capacity(cfg.fixed_buffer_bytes);
+    let mut owned_buf = Vec::with_capacity(buf_bytes);
     loop {
         if *shutdown_rx.borrow() {
             break;
         }
         tokio::select! {
-            (res, returned) = socket.recv_from(owned_buf) => {
-                owned_buf = returned;
-                let Ok((n, _peer)) = res else {
-                    break;
-                };
-                if n > 0 {
-                    stats.udp_datagrams.fetch_add(1, Ordering::Relaxed);
-                    stats.udp_bytes.fetch_add(u64::try_from(n).unwrap_or(u64::MAX), Ordering::Relaxed);
-                    on_datagram(&owned_buf[..n]);
-                }
-            }
+            biased;
             () = wait_for_shutdown(&mut shutdown_rx) => {
                 break;
             }
+            (res, returned) = socket.recv_from(owned_buf) => {
+                owned_buf = returned;
+                match res {
+                    Ok((n, _peer)) => {
+                        if n > 0 {
+                            stats.udp_datagrams.fetch_add(1, Ordering::Relaxed);
+                            stats.udp_bytes.fetch_add(
+                                u64::try_from(n).unwrap_or(u64::MAX),
+                                Ordering::Relaxed,
+                            );
+                            on_datagram(&owned_buf[..n]);
+                        }
+                    }
+                    Err(err) if err.kind() == io::ErrorKind::Interrupted => {}
+                    Err(_) => break,
+                }
+            }
         }
     }
-    Ok(())
 }
 
 #[cfg(all(target_os = "linux", feature = "io-uring"))]
@@ -914,7 +1629,7 @@ async fn drive_io_uring_tcp_stream<F, C>(
     stats: Arc<IoUringMetrics>,
     mut shutdown_rx: watch::Receiver<bool>,
     factory: Arc<F>,
-    ready_tx: &std::sync::mpsc::SyncSender<io::Result<()>>,
+    start: WorkerStartSync,
 ) -> io::Result<()>
 where
     F: Fn(SocketAddr) -> C + Send + Sync + 'static,
@@ -926,7 +1641,9 @@ where
             .take(cfg.fixed_buffer_count),
     );
     let registered = registry.register().is_ok();
-    let _ = ready_tx.send(Ok(()));
+    if !start.ready_and_wait().await || *shutdown_rx.borrow() {
+        return Ok(());
+    }
 
     let buf_bytes = cfg.fixed_buffer_bytes;
     let mut conn_tasks: Vec<JoinHandle<()>> = Vec::new();
@@ -935,9 +1652,21 @@ where
             break;
         }
         tokio::select! {
+            biased;
+            () = wait_for_shutdown(&mut shutdown_rx) => {
+                break;
+            }
             accepted = listener.accept() => {
-                let Ok((stream, peer)) = accepted else {
-                    break;
+                let (stream, peer) = match accepted {
+                    Ok(pair) => pair,
+                    Err(err) if matches!(
+                        err.kind(),
+                        io::ErrorKind::Interrupted
+                            | io::ErrorKind::ConnectionAborted
+                            | io::ErrorKind::ConnectionReset
+                            | io::ErrorKind::WouldBlock
+                    ) => continue,
+                    Err(_) => break,
                 };
                 let _ = stream.set_nodelay(true);
                 stats.tcp_connections.fetch_add(1, Ordering::Relaxed);
@@ -956,9 +1685,6 @@ where
                     conn_handler,
                     shutdown_rx.clone(),
                 )));
-            }
-            () = wait_for_shutdown(&mut shutdown_rx) => {
-                break;
             }
         }
     }
@@ -980,16 +1706,20 @@ async fn drive_io_uring_tcp_stream_conn<C>(
     C: FnMut(TcpChunkEvent<'_>) + Send + 'static,
 {
     if let Some(mut fbuf) = fixed_buf {
+        let mut fallback_to_owned = false;
         loop {
             if *shutdown_rx.borrow() {
                 break;
             }
             tokio::select! {
+                biased;
+                () = wait_for_shutdown(&mut shutdown_rx) => {
+                    break;
+                }
                 (res, returned) = stream.read_fixed(fbuf) => {
                     fbuf = returned;
                     match res {
-                        Ok(0) | Err(_) => break,
-                        Ok(n) => {
+                        Ok(n) if n > 0 => {
                             stats.fixed_buf_reuses.fetch_add(1, Ordering::Relaxed);
                             stats.tcp_bytes.fetch_add(
                                 u64::try_from(n).unwrap_or(u64::MAX),
@@ -997,35 +1727,47 @@ async fn drive_io_uring_tcp_stream_conn<C>(
                             );
                             conn_handler(TcpChunkEvent::Data(&fbuf[..n]));
                         }
+                        Err(err) if matches!(
+                            err.kind(),
+                            io::ErrorKind::InvalidInput | io::ErrorKind::Unsupported
+                        ) => {
+                            fallback_to_owned = true;
+                            break;
+                        }
+                        Err(err) if err.kind() == io::ErrorKind::Interrupted => {}
+                        Ok(_) | Err(_) => break,
                     }
-                }
-                () = wait_for_shutdown(&mut shutdown_rx) => {
-                    break;
                 }
             }
         }
-    } else {
-        let mut buf = Vec::with_capacity(buf_bytes);
-        loop {
-            if *shutdown_rx.borrow() {
+        if !fallback_to_owned {
+            conn_handler(TcpChunkEvent::Eof);
+            return;
+        }
+    }
+
+    let mut buf = Vec::with_capacity(buf_bytes);
+    loop {
+        if *shutdown_rx.borrow() {
+            break;
+        }
+        tokio::select! {
+            biased;
+            () = wait_for_shutdown(&mut shutdown_rx) => {
                 break;
             }
-            tokio::select! {
-                (res, returned) = stream.read(buf) => {
-                    buf = returned;
-                    match res {
-                        Ok(0) | Err(_) => break,
-                        Ok(n) => {
-                            stats.tcp_bytes.fetch_add(
-                                u64::try_from(n).unwrap_or(u64::MAX),
-                                Ordering::Relaxed,
-                            );
-                            conn_handler(TcpChunkEvent::Data(&buf[..n]));
-                        }
+            (res, returned) = stream.read(buf) => {
+                buf = returned;
+                match res {
+                    Ok(n) if n > 0 => {
+                        stats.tcp_bytes.fetch_add(
+                            u64::try_from(n).unwrap_or(u64::MAX),
+                            Ordering::Relaxed,
+                        );
+                        conn_handler(TcpChunkEvent::Data(&buf[..n]));
                     }
-                }
-                () = wait_for_shutdown(&mut shutdown_rx) => {
-                    break;
+                    Err(err) if err.kind() == io::ErrorKind::Interrupted => {}
+                    Ok(_) | Err(_) => break,
                 }
             }
         }
@@ -1040,7 +1782,7 @@ async fn drive_io_uring_tcp<F>(
     stats: Arc<IoUringMetrics>,
     mut shutdown_rx: watch::Receiver<bool>,
     handler: Arc<F>,
-    ready_tx: &std::sync::mpsc::SyncSender<io::Result<()>>,
+    start: WorkerStartSync,
 ) -> io::Result<()>
 where
     F: Fn(&[u8]) + Send + Sync + 'static,
@@ -1051,7 +1793,9 @@ where
             .take(cfg.fixed_buffer_count),
     );
     let registered = registry.register().is_ok();
-    let _ = ready_tx.send(Ok(()));
+    if !start.ready_and_wait().await || *shutdown_rx.borrow() {
+        return Ok(());
+    }
 
     let limits = TcpConnLimits {
         buf_bytes: cfg.fixed_buffer_bytes,
@@ -1063,9 +1807,21 @@ where
             break;
         }
         tokio::select! {
+            biased;
+            () = wait_for_shutdown(&mut shutdown_rx) => {
+                break;
+            }
             accepted = listener.accept() => {
-                let Ok((stream, _peer)) = accepted else {
-                    break;
+                let (stream, _peer) = match accepted {
+                    Ok(pair) => pair,
+                    Err(err) if matches!(
+                        err.kind(),
+                        io::ErrorKind::Interrupted
+                            | io::ErrorKind::ConnectionAborted
+                            | io::ErrorKind::ConnectionReset
+                            | io::ErrorKind::WouldBlock
+                    ) => continue,
+                    Err(_) => break,
                 };
                 let _ = stream.set_nodelay(true);
                 stats.tcp_connections.fetch_add(1, Ordering::Relaxed);
@@ -1083,9 +1839,6 @@ where
                     Arc::clone(&handler),
                     shutdown_rx.clone(),
                 )));
-            }
-            () = wait_for_shutdown(&mut shutdown_rx) => {
-                break;
             }
         }
     }
@@ -1110,42 +1863,58 @@ async fn drive_io_uring_tcp_conn<F>(
     let mut emit = |line: &[u8]| handler(line);
 
     if let Some(mut fbuf) = fixed_buf {
+        let mut fallback_to_owned = false;
         loop {
             if *shutdown_rx.borrow() {
                 break;
             }
             tokio::select! {
+                biased;
+                () = wait_for_shutdown(&mut shutdown_rx) => {
+                    break;
+                }
                 (res, returned) = stream.read_fixed(fbuf) => {
                     fbuf = returned;
                     match res {
-                        Ok(0) | Err(_) => break,
-                        Ok(n) => {
+                        Ok(n) if n > 0 => {
                             stats.fixed_buf_reuses.fetch_add(1, Ordering::Relaxed);
                             acc.push_chunk(&fbuf[..n], &stats, &mut emit);
                         }
+                        Err(err) if matches!(
+                            err.kind(),
+                            io::ErrorKind::InvalidInput | io::ErrorKind::Unsupported
+                        ) => {
+                            fallback_to_owned = true;
+                            break;
+                        }
+                        Err(err) if err.kind() == io::ErrorKind::Interrupted => {}
+                        Ok(_) | Err(_) => break,
                     }
-                }
-                () = wait_for_shutdown(&mut shutdown_rx) => {
-                    break;
                 }
             }
         }
-    } else {
-        let mut buf = Vec::with_capacity(limits.buf_bytes);
-        loop {
-            if *shutdown_rx.borrow() {
+        if !fallback_to_owned {
+            acc.finish(&stats, &mut emit);
+            return;
+        }
+    }
+
+    let mut buf = Vec::with_capacity(limits.buf_bytes);
+    loop {
+        if *shutdown_rx.borrow() {
+            break;
+        }
+        tokio::select! {
+            biased;
+            () = wait_for_shutdown(&mut shutdown_rx) => {
                 break;
             }
-            tokio::select! {
-                (res, returned) = stream.read(buf) => {
-                    buf = returned;
-                    match res {
-                        Ok(0) | Err(_) => break,
-                        Ok(n) => acc.push_chunk(&buf[..n], &stats, &mut emit),
-                    }
-                }
-                () = wait_for_shutdown(&mut shutdown_rx) => {
-                    break;
+            (res, returned) = stream.read(buf) => {
+                buf = returned;
+                match res {
+                    Ok(n) if n > 0 => acc.push_chunk(&buf[..n], &stats, &mut emit),
+                    Err(err) if err.kind() == io::ErrorKind::Interrupted => {}
+                    Ok(_) | Err(_) => break,
                 }
             }
         }
@@ -1171,7 +1940,9 @@ fn bind_udp_socket(
     }
     #[cfg(not(unix))]
     let _ = reuse_port;
-    let _ = sock.set_recv_buffer_size(4 * 1024 * 1024);
+    if sock.set_recv_buffer_size(16 * 1024 * 1024).is_err() {
+        let _ = sock.set_recv_buffer_size(4 * 1024 * 1024);
+    }
     sock.set_nonblocking(nonblocking)?;
     sock.bind(&addr.into())?;
     Ok(sock.into())
@@ -1190,6 +1961,7 @@ fn bind_tcp_listener(
     }
     #[cfg(not(unix))]
     let _ = reuse_port;
+    let _ = sock.set_tcp_nodelay(true);
     sock.set_nonblocking(nonblocking)?;
     sock.bind(&addr.into())?;
     sock.listen(TCP_LISTEN_BACKLOG)?;
@@ -1319,14 +2091,20 @@ mod tests {
         assert_eq!(cfg.fixed_buffer_bytes, 65_536);
         assert!(!cfg.sqpoll);
         assert_eq!(cfg.max_line_bytes, 65_536);
+        assert_eq!(cfg.ring_workers, 0);
+        assert_eq!(cfg.udp_inflight, 32);
+        assert!(cfg.pin_ring_cores);
         assert!(cfg.validate().is_ok());
 
-        // TOML deserialization with partial fields uses safe defaults.
+        // TOML deserialization with legacy partial fields uses safe defaults for new fields.
         let parsed: IoUringConfig =
             toml::from_str("enabled = true\nring_entries = 512\nsqpoll = true\n").unwrap();
         assert!(parsed.enabled);
         assert_eq!(parsed.ring_entries, 512);
         assert!(parsed.sqpoll);
+        assert_eq!(parsed.ring_workers, 0);
+        assert_eq!(parsed.udp_inflight, 32);
+        assert!(parsed.pin_ring_cores);
         assert!(parsed.validate().is_ok());
 
         // Validation error branches
@@ -1396,9 +2174,13 @@ mod tests {
             assert_eq!(parsed.effective_backend(), TransportBackend::Tokio);
             assert_eq!(cfg.effective_backend(), TransportBackend::Tokio);
         }
+    }
 
-        // Prometheus rendering across backend label + all 7 counters
+    #[test]
+    fn prometheus_rendering_includes_backend_gauges_and_counters() {
         let stats = IoUringMetrics::default();
+        stats.ring_workers.store(8, Ordering::Relaxed);
+        stats.udp_inflight.store(32, Ordering::Relaxed);
         stats.udp_datagrams.store(11, Ordering::Relaxed);
         stats.udp_bytes.store(220, Ordering::Relaxed);
         stats.tcp_connections.store(3, Ordering::Relaxed);
@@ -1410,6 +2192,8 @@ mod tests {
         let mut prom = String::new();
         stats.render_prometheus(TransportBackend::Tokio, &mut prom);
         assert!(prom.contains("hallow_transport_backend{backend=\"tokio\"} 1"));
+        assert!(prom.contains("hallow_transport_ring_workers 8"));
+        assert!(prom.contains("hallow_transport_udp_inflight 32"));
         assert!(prom.contains("hallow_transport_udp_datagrams_total 11"));
         assert!(prom.contains("hallow_transport_udp_bytes_total 220"));
         assert!(prom.contains("hallow_transport_tcp_connections_total 3"));
@@ -1421,6 +2205,74 @@ mod tests {
         let mut prom_uring = String::new();
         stats.render_prometheus(TransportBackend::IoUring, &mut prom_uring);
         assert!(prom_uring.contains("hallow_transport_backend{backend=\"io_uring\"} 1"));
+    }
+
+    #[test]
+    fn multi_ring_config_resolution_toml_and_validation_bounds() {
+        let default_cfg = IoUringConfig::default();
+        assert!((1..=MAX_RING_WORKERS).contains(&default_cfg.resolved_ring_workers()));
+
+        // Explicit ring_workers resolution and clamping
+        for (configured, expected) in [(1, 1), (8, 8), (64, 64), (128, 64)] {
+            let cfg = IoUringConfig {
+                ring_workers: configured,
+                ..Default::default()
+            };
+            assert_eq!(cfg.resolved_ring_workers(), expected);
+        }
+
+        // Explicit TOML deserialization + deny_unknown_fields preservation
+        let parsed: IoUringConfig = toml::from_str(
+            "enabled = true\nring_workers = 8\nudp_inflight = 64\npin_ring_cores = false\n",
+        )
+        .unwrap();
+        assert_eq!(parsed.ring_workers, 8);
+        assert_eq!(parsed.resolved_ring_workers(), 8);
+        assert_eq!(parsed.udp_inflight, 64);
+        assert!(!parsed.pin_ring_cores);
+        assert!(parsed.validate().is_ok());
+        assert!(toml::from_str::<IoUringConfig>("unknown_key = true\n").is_err());
+
+        // Valid lower/upper bounds pass
+        for good in [
+            IoUringConfig {
+                ring_workers: 0,
+                udp_inflight: 1,
+                ..Default::default()
+            },
+            IoUringConfig {
+                ring_workers: 64,
+                udp_inflight: 256,
+                pin_ring_cores: false,
+                ..Default::default()
+            },
+        ] {
+            assert!(
+                good.validate().is_ok(),
+                "expected validation success for {good:?}"
+            );
+        }
+
+        // Out-of-range ring_workers and udp_inflight fail validation
+        for bad in [
+            IoUringConfig {
+                ring_workers: 65,
+                ..Default::default()
+            },
+            IoUringConfig {
+                udp_inflight: 0,
+                ..Default::default()
+            },
+            IoUringConfig {
+                udp_inflight: 257,
+                ..Default::default()
+            },
+        ] {
+            assert!(
+                bad.validate().is_err(),
+                "expected validation failure for {bad:?}"
+            );
+        }
     }
 
     #[test]
@@ -1829,6 +2681,9 @@ mod tests {
             fixed_buffer_bytes: 4_096,
             sqpoll: false,
             max_line_bytes: 64,
+            ring_workers: 2,
+            udp_inflight: 8,
+            pin_ring_cores: true,
         };
 
         let run_stream = |use_uring: bool| {
@@ -1906,6 +2761,9 @@ mod tests {
             fixed_buffer_bytes: 4_096,
             sqpoll: false,
             max_line_bytes: 64,
+            ring_workers: 2,
+            udp_inflight: 8,
+            pin_ring_cores: true,
         };
         let udp_payloads: Vec<Vec<u8>> = vec![
             b"<134>1 2026-12-24T12:00:00Z node-1 hallow 100 - - udp-one".to_vec(),
@@ -1951,8 +2809,10 @@ mod tests {
                 }
                 let _ = tx.send(true);
                 handle.join().await?;
+                let mut collected = out.lock().unwrap().clone();
+                collected.sort();
                 Ok::<_, io::Error>((
-                    out.lock().unwrap().clone(),
+                    collected,
                     stats.udp_datagrams.load(Ordering::Relaxed),
                     stats.udp_bytes.load(Ordering::Relaxed),
                 ))
@@ -1976,6 +2836,9 @@ mod tests {
             fixed_buffer_bytes: 4_096,
             sqpoll: false,
             max_line_bytes: 64,
+            ring_workers: 2,
+            udp_inflight: 8,
+            pin_ring_cores: true,
         };
 
         let run_tcp = |use_uring: bool| {
@@ -2038,5 +2901,165 @@ mod tests {
         assert_eq!(uring_tcp, tokio_tcp);
         assert_eq!(uring_tcp.0.len(), 5);
         assert_eq!(uring_tcp.4, 1);
+    }
+
+    #[cfg(all(target_os = "linux", feature = "io-uring"))]
+    #[tokio::test]
+    async fn multi_ring_tcp_and_pipelined_udp_io_uring_scale_and_shutdown_cleanly() {
+        let cfg = IoUringConfig {
+            enabled: true,
+            ring_entries: 128,
+            fixed_buffer_count: 16,
+            fixed_buffer_bytes: 4_096,
+            sqpoll: false,
+            max_line_bytes: 256,
+            ring_workers: 2,
+            udp_inflight: 8,
+            pin_ring_cores: true,
+        };
+
+        // 1. Multi-ring SO_REUSEPORT + pipelined UDP
+        let udp_metrics = Arc::new(IoUringMetrics::default());
+        let (udp_tx, udp_rx) = watch::channel(false);
+        let udp_count = Arc::new(AtomicU64::new(0));
+        let udp_count_cb = Arc::clone(&udp_count);
+        let udp_h = spawn_udp_datagram_ingress(
+            "127.0.0.1:0".parse().unwrap(),
+            true,
+            &cfg,
+            Arc::clone(&udp_metrics),
+            udp_rx,
+            move |_pkt| {
+                udp_count_cb.fetch_add(1, Ordering::Relaxed);
+            },
+        )
+        .unwrap();
+        assert_eq!(udp_h.backend(), TransportBackend::IoUring);
+        assert_eq!(udp_metrics.ring_workers.load(Ordering::Relaxed), 2);
+        assert_eq!(udp_metrics.udp_inflight.load(Ordering::Relaxed), 8);
+
+        for i in 0u32..16 {
+            let cli = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+            let msg = format!("datagram-{i}");
+            cli.send_to(msg.as_bytes(), udp_h.local_addr())
+                .await
+                .unwrap();
+        }
+        for _ in 0..100 {
+            if udp_count.load(Ordering::Relaxed) >= 16 {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        let _ = udp_tx.send(true);
+        udp_h.join().await.unwrap();
+        assert_eq!(udp_count.load(Ordering::Relaxed), 16);
+        assert_eq!(udp_metrics.udp_datagrams.load(Ordering::Relaxed), 16);
+
+        // 2. Multi-ring SO_REUSEPORT TCP across multiple concurrent client connections
+        let tcp_metrics = Arc::new(IoUringMetrics::default());
+        let (tcp_tx, tcp_rx) = watch::channel(false);
+        let tcp_lines = Arc::new(AtomicU64::new(0));
+        let tcp_lines_cb = Arc::clone(&tcp_lines);
+        let tcp_h = serve_tcp_lines(
+            "127.0.0.1:0".parse().unwrap(),
+            &cfg,
+            Arc::clone(&tcp_metrics),
+            tcp_rx,
+            move |_line| {
+                tcp_lines_cb.fetch_add(1, Ordering::Relaxed);
+            },
+        )
+        .unwrap();
+        assert_eq!(tcp_h.backend(), TransportBackend::IoUring);
+        assert_eq!(tcp_metrics.ring_workers.load(Ordering::Relaxed), 2);
+
+        let mut clients = Vec::new();
+        for c in 0u32..8 {
+            let addr = tcp_h.local_addr();
+            clients.push(tokio::spawn(async move {
+                let mut stream = tokio::net::TcpStream::connect(addr).await.unwrap();
+                let payload = format!("conn-{c}-a\nconn-{c}-b\nconn-{c}-c\n");
+                stream.write_all(payload.as_bytes()).await.unwrap();
+                stream.shutdown().await.unwrap();
+            }));
+        }
+        for c in clients {
+            c.await.unwrap();
+        }
+        for _ in 0..100 {
+            if tcp_lines.load(Ordering::Relaxed) >= 24 {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        let _ = tcp_tx.send(true);
+        tcp_h.join().await.unwrap();
+        assert_eq!(tcp_metrics.tcp_connections.load(Ordering::Relaxed), 8);
+        assert_eq!(tcp_lines.load(Ordering::Relaxed), 24);
+    }
+
+    #[tokio::test]
+    async fn udp_per_worker_ingress_delivers_datagrams_and_flushes() {
+        let cfg = IoUringConfig {
+            enabled: true,
+            ring_workers: 2,
+            udp_inflight: 4,
+            fixed_buffer_count: 8,
+            ..IoUringConfig::default()
+        };
+        let metrics = Arc::new(IoUringMetrics::default());
+        let (tx, rx) = watch::channel(false);
+        let received = Arc::new(AtomicU64::new(0));
+        let flushes = Arc::new(AtomicU64::new(0));
+        let r_f = Arc::clone(&received);
+        let f_f = Arc::clone(&flushes);
+        let handle = spawn_udp_per_worker_ingress(
+            "127.0.0.1:0".parse().unwrap(),
+            true,
+            &cfg,
+            Arc::clone(&metrics),
+            Duration::from_millis(15),
+            rx,
+            move || {
+                let mut local_pending = 0u64;
+                let r_c = Arc::clone(&r_f);
+                let f_c = Arc::clone(&f_f);
+                move |ev: UdpWorkerEvent<'_>| match ev {
+                    UdpWorkerEvent::Datagram(pkt) => {
+                        if !pkt.is_empty() {
+                            local_pending += 1;
+                        }
+                    }
+                    UdpWorkerEvent::Flush => {
+                        if local_pending > 0 {
+                            r_c.fetch_add(local_pending, Ordering::Relaxed);
+                            local_pending = 0;
+                        }
+                        f_c.fetch_add(1, Ordering::Relaxed);
+                    }
+                }
+            },
+        )
+        .unwrap();
+
+        for i in 0u32..8 {
+            let cli = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+            let msg = format!("worker-dgram-{i}");
+            cli.send_to(msg.as_bytes(), handle.local_addr())
+                .await
+                .unwrap();
+        }
+        for _ in 0..100 {
+            if received.load(Ordering::Relaxed) >= 8 {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        let _ = tx.send(true);
+        handle.join().await.unwrap();
+        assert_eq!(received.load(Ordering::Relaxed), 8);
+        assert!(flushes.load(Ordering::Relaxed) >= 1);
+        assert_eq!(metrics.udp_datagrams.load(Ordering::Relaxed), 8);
     }
 }

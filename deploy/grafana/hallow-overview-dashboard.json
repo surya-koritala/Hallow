@@ -2111,6 +2111,262 @@
       ],
       "title": "Destination Circuit Breaker State",
       "type": "timeseries"
+    },
+    {
+      "id": 105,
+      "type": "row",
+      "title": "Edge Agent Collectors & Multi-Ring io_uring (v0.20+)",
+      "collapsed": false,
+      "gridPos": {
+        "h": 1,
+        "w": 24,
+        "x": 0,
+        "y": 42
+      },
+      "panels": []
+    },
+    {
+      "id": 106,
+      "type": "timeseries",
+      "title": "Prometheus Pull Scrape & Host Metrics Rate",
+      "datasource": {
+        "type": "prometheus",
+        "uid": "${datasource}"
+      },
+      "gridPos": {
+        "h": 7,
+        "w": 12,
+        "x": 0,
+        "y": 43
+      },
+      "fieldConfig": {
+        "defaults": {
+          "unit": "ops",
+          "custom": {
+            "drawStyle": "line",
+            "fillOpacity": 12
+          }
+        },
+        "overrides": []
+      },
+      "options": {
+        "legend": {
+          "displayMode": "table",
+          "placement": "bottom"
+        },
+        "tooltip": {
+          "mode": "multi"
+        }
+      },
+      "targets": [
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "${datasource}"
+          },
+          "expr": "sum(rate(hallow_source_prometheus_scrape_samples_total{job=~\"$job\",instance=~\"$instance\"}[1m]))",
+          "legendFormat": "Prom Scrape Samples/s",
+          "refId": "A"
+        },
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "${datasource}"
+          },
+          "expr": "sum(rate(hallow_source_host_metrics_datapoints_total{job=~\"$job\",instance=~\"$instance\"}[1m]))",
+          "legendFormat": "Host Metrics Datapoints/s",
+          "refId": "B"
+        },
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "${datasource}"
+          },
+          "expr": "sum(rate(hallow_source_prometheus_scrape_errors_total{job=~\"$job\",instance=~\"$instance\"}[1m]))",
+          "legendFormat": "Prom Scrape Errors/s",
+          "refId": "C"
+        }
+      ]
+    },
+    {
+      "id": 107,
+      "type": "timeseries",
+      "title": "Edge Log Collectors (journald, K8s Events, CRI/Docker)",
+      "datasource": {
+        "type": "prometheus",
+        "uid": "${datasource}"
+      },
+      "gridPos": {
+        "h": 7,
+        "w": 12,
+        "x": 12,
+        "y": 43
+      },
+      "fieldConfig": {
+        "defaults": {
+          "unit": "ops",
+          "custom": {
+            "drawStyle": "line",
+            "fillOpacity": 12
+          }
+        },
+        "overrides": []
+      },
+      "options": {
+        "legend": {
+          "displayMode": "table",
+          "placement": "bottom"
+        },
+        "tooltip": {
+          "mode": "multi"
+        }
+      },
+      "targets": [
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "${datasource}"
+          },
+          "expr": "sum(rate(hallow_source_journald_records_total{job=~\"$job\",instance=~\"$instance\"}[1m]))",
+          "legendFormat": "journald Records/s",
+          "refId": "A"
+        },
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "${datasource}"
+          },
+          "expr": "sum(rate(hallow_source_k8s_events_emitted_total{job=~\"$job\",instance=~\"$instance\"}[1m]))",
+          "legendFormat": "K8s Events Emitted/s",
+          "refId": "B"
+        },
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "${datasource}"
+          },
+          "expr": "sum(rate(hallow_source_file_cri_unwrapped_total{job=~\"$job\",instance=~\"$instance\"}[1m]))",
+          "legendFormat": "CRI/Docker Unwrapped/s",
+          "refId": "C"
+        }
+      ]
+    },
+    {
+      "id": 108,
+      "type": "timeseries",
+      "title": "Transport Ring Workers & UDP Pipeline Depth",
+      "datasource": {
+        "type": "prometheus",
+        "uid": "${datasource}"
+      },
+      "gridPos": {
+        "h": 7,
+        "w": 12,
+        "x": 0,
+        "y": 50
+      },
+      "fieldConfig": {
+        "defaults": {
+          "unit": "short",
+          "custom": {
+            "drawStyle": "line",
+            "fillOpacity": 12
+          }
+        },
+        "overrides": []
+      },
+      "options": {
+        "legend": {
+          "displayMode": "table",
+          "placement": "bottom"
+        },
+        "tooltip": {
+          "mode": "multi"
+        }
+      },
+      "targets": [
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "${datasource}"
+          },
+          "expr": "max(hallow_transport_ring_workers{job=~\"$job\",instance=~\"$instance\"})",
+          "legendFormat": "io_uring Ring Workers",
+          "refId": "A"
+        },
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "${datasource}"
+          },
+          "expr": "max(hallow_transport_udp_inflight{job=~\"$job\",instance=~\"$instance\"})",
+          "legendFormat": "UDP In-Flight SQEs/Ring",
+          "refId": "B"
+        }
+      ]
+    },
+    {
+      "id": 109,
+      "type": "timeseries",
+      "title": "Kernel Fixed-Buffer Reuses vs UDP/TCP Ingress Rate",
+      "datasource": {
+        "type": "prometheus",
+        "uid": "${datasource}"
+      },
+      "gridPos": {
+        "h": 7,
+        "w": 12,
+        "x": 12,
+        "y": 50
+      },
+      "fieldConfig": {
+        "defaults": {
+          "unit": "ops",
+          "custom": {
+            "drawStyle": "line",
+            "fillOpacity": 12
+          }
+        },
+        "overrides": []
+      },
+      "options": {
+        "legend": {
+          "displayMode": "table",
+          "placement": "bottom"
+        },
+        "tooltip": {
+          "mode": "multi"
+        }
+      },
+      "targets": [
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "${datasource}"
+          },
+          "expr": "sum(rate(hallow_transport_fixed_buf_reuses_total{job=~\"$job\",instance=~\"$instance\"}[1m]))",
+          "legendFormat": "Fixed-Buf Reuses/s",
+          "refId": "A"
+        },
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "${datasource}"
+          },
+          "expr": "sum(rate(hallow_transport_udp_datagrams_total{job=~\"$job\",instance=~\"$instance\"}[1m]))",
+          "legendFormat": "UDP Datagrams/s",
+          "refId": "B"
+        },
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "${datasource}"
+          },
+          "expr": "sum(rate(hallow_transport_tcp_bytes_total{job=~\"$job\",instance=~\"$instance\"}[1m]))",
+          "legendFormat": "TCP Bytes/s",
+          "refId": "C"
+        }
+      ]
     }
   ],
   "refresh": "15s",
@@ -2217,7 +2473,7 @@
   },
   "timepicker": {},
   "timezone": "browser",
-  "title": "Hallow — Telemetry Firewall & Pipeline Overview",
+  "title": "Hallow \u2014 Telemetry Firewall & Pipeline Overview",
   "uid": "hallow-overview",
   "version": 1,
   "weekStart": ""

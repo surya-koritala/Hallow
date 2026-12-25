@@ -1460,6 +1460,18 @@ impl HallowConfig {
         if s.files.enabled && s.files.paths.is_empty() {
             errors.push("sources.files.paths must be non-empty when enabled".to_owned());
         }
+        if let Err(err) = s.prometheus_scrape.validate() {
+            errors.push(err);
+        }
+        if let Err(err) = s.host_metrics.validate() {
+            errors.push(err);
+        }
+        if let Err(err) = s.journald.validate() {
+            errors.push(err);
+        }
+        if let Err(err) = s.k8s_events.validate() {
+            errors.push(err);
+        }
         for c in &s.collectors {
             if c.enabled && (c.name.trim().is_empty() || c.url.trim().is_empty()) {
                 errors.push(

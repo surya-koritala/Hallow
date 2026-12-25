@@ -252,16 +252,18 @@ export function ProofPage() {
           </tbody>
         </DataTable>
 
-        <h3>v0.19 Linux <code>io_uring</code> vs <code>tokio</code> Honest Assessment (<code>2× c7g.2xlarge</code>)</h3>
+        <h3>v0.20 Lock-Free Multi-Ring <code>io_uring</code> vs <code>tokio</code> Shootout (<code>2× c7g.2xlarge</code>)</h3>
         <p>
-          On AL2023 kernel <code>6.18.65</code> with <code>LimitMEMLOCK=infinity</code>, opt-in{' '}
-          <code>--features io-uring</code> achieved <strong>100% kernel-registered fixed-buffer reuse</strong> and cut
-          kernel <code>sys</code> CPU across all four protocols (up to <strong>-63.6%</strong> on StatsD TCP and{' '}
-          <strong>-27.8 MiB</strong> RSS on Syslog TCP). However, single-ring <code>tokio-uring</code> remains
-          throughput-bound compared to Hallow&apos;s multi-core <code>SO_REUSEPORT</code> Tokio listeners (
-          <strong>7.72M ev/s</strong> Syslog TCP, <strong>15.38M ev/s</strong> StatsD TCP), so default{' '}
-          <code>tokio</code> remains recommended in <code>v0.19.0</code> until multi-ring per-core <code>io_uring</code>{' '}
-          + <code>IORING_OP_RECV_MULTISHOT</code> lands in <code>v0.20+</code>.
+          On AL2023 kernel <code>6.18.65</code> with <code>LimitMEMLOCK=infinity</code>, <code>v0.20.0</code> upgrades{' '}
+          <code>--features io-uring</code> to <code>8</code> pinned per-core <code>SO_REUSEPORT</code> rings with{' '}
+          <code>32</code> pipelined fixed-buffer UDP receives and zero cross-core mutexes: <strong>NetFlow UDP</strong>{' '}
+          reaches <strong>879k ev/s</strong> (<strong>2.68×</strong> faster than Tokio, <strong>-25.45 pp</strong> fewer
+          drops, <strong>-37%</strong> p99) and <strong>Syslog UDP</strong> reaches <strong>852k ev/s</strong> (
+          <strong>1.22×</strong> faster than Tokio, <strong>-6.88 pp</strong> fewer drops), while TCP jumps{' '}
+          <strong>7.1×–10.2×</strong> over <code>v0.19.0</code> (<strong>5.38M ev/s</strong> Syslog TCP,{' '}
+          <strong>10.80M ev/s</strong> StatsD TCP at <strong>-1.9%</strong> total CPU). Default work-stealing{' '}
+          <code>tokio</code> remains faster for low-connection-count TCP bursts (<strong>8.87M</strong> /{' '}
+          <strong>17.04M ev/s</strong>) with lower fixed-buffer RSS.
         </p>
 
         <h3>1-Hour Sustained Mixed-Pipeline <code>VmRSS</code> Checkpoints (<code>MemoryMax=512M</code>, <code>MemorySwapMax=0</code>)</h3>

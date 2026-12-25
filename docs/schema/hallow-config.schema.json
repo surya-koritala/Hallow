@@ -2020,7 +2020,19 @@
         "multiline": { "type": "boolean", "default": false, "description": "Enable stack-trace multiline event stitching." },
         "multiline_max_lines": { "type": "integer", "minimum": 1, "default": 64, "description": "Maximum lines merged into one multiline record." },
         "batch_max_lines": { "type": "integer", "minimum": 1, "default": 256, "description": "Maximum log lines packed per OTLP batch." },
-        "start_at_beginning": { "type": "boolean", "default": true, "description": "Read newly discovered files from byte 0 (true) or tail from EOF (false)." }
+        "start_at_beginning": { "type": "boolean", "default": true, "description": "Read newly discovered files from byte 0 (true) or tail from EOF (false)." },
+        "container_log_format": {
+          "type": "string",
+          "enum": ["auto", "none", "cri", "docker"],
+          "default": "auto",
+          "description": "Automatic CRI / Docker JSON container log envelope unwrapping."
+        },
+        "cri_max_partial_bytes": {
+          "type": "integer",
+          "minimum": 1024,
+          "default": 262144,
+          "description": "Maximum buffered bytes per stream when reassembling CRI partial (P) lines."
+        }
       }
     },
     "EvtxSourceConfig": {
@@ -2035,6 +2047,100 @@
         "batch_max_records": { "type": "integer", "minimum": 1, "default": 256, "description": "Maximum records packed per OTLP wire batch." },
         "max_file_bytes": { "type": "integer", "minimum": 4096, "default": 134217728, "description": "Maximum .evtx file size read per file in bytes." },
         "read_from_beginning": { "type": "boolean", "default": true, "description": "Emit existing records on first scan (true) or tail only newly appended records (false)." }
+      }
+    },
+    "PrometheusScrapeTarget": {
+      "description": "Static Prometheus / OpenMetrics HTTP(S) scrape target ([[sources.prometheus_scrape.targets]]).",
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "url": { "type": "string", "default": "", "description": "Target metrics URL (http:// or https://)." },
+        "job": { "type": "string", "default": "", "description": "Logical Prometheus job label." },
+        "service": { "type": "string", "default": "", "description": "OTLP service.name resource attribute (defaults to job)." },
+        "bearer_token": { "type": "string", "default": "", "description": "Optional inline Bearer token." },
+        "bearer_token_env": { "type": "string", "default": "", "description": "Environment variable supplying HTTP Bearer token." },
+        "username": { "type": "string", "default": "", "description": "Optional HTTP Basic auth username." },
+        "password": { "type": "string", "default": "", "description": "Optional inline HTTP Basic auth password." },
+        "password_env": { "type": "string", "default": "", "description": "Environment variable supplying HTTP Basic auth password." },
+        "extra_labels": {
+          "type": "object",
+          "additionalProperties": { "type": "string" },
+          "default": {},
+          "description": "Extra static labels attached to every scraped sample."
+        }
+      }
+    },
+    "PrometheusScrapeConfig": {
+      "description": "Prometheus / OpenMetrics HTTP pull scraper with Kubernetes Pod annotation discovery ([sources.prometheus_scrape]).",
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "enabled": { "type": "boolean", "default": false, "description": "Enable Prometheus pull scraping." },
+        "scrape_interval_ms": { "type": "integer", "minimum": 200, "maximum": 3600000, "default": 15000, "description": "Scrape interval in milliseconds." },
+        "scrape_timeout_ms": { "type": "integer", "minimum": 100, "maximum": 120000, "default": 5000, "description": "Per-target HTTP scrape timeout in milliseconds." },
+        "targets": { "type": "array", "items": { "$ref": "#/$defs/PrometheusScrapeTarget" }, "default": [], "description": "Static HTTP/HTTPS scrape targets." },
+        "kubernetes_sd": { "type": "boolean", "default": false, "description": "Enable automatic Kubernetes Pod annotation service discovery." },
+        "k8s_annotation_scrape": { "type": "string", "default": "prometheus.io/scrape", "description": "Pod annotation enabling scraping." },
+        "k8s_annotation_port": { "type": "string", "default": "prometheus.io/port", "description": "Pod annotation specifying scrape port." },
+        "k8s_annotation_path": { "type": "string", "default": "prometheus.io/path", "description": "Pod annotation specifying scrape path." },
+        "k8s_annotation_scheme": { "type": "string", "default": "prometheus.io/scheme", "description": "Pod annotation specifying http or https scheme." },
+        "drop_metrics": { "type": "array", "items": { "type": "string" }, "default": [], "description": "Regex patterns matching metric names to drop." },
+        "keep_metrics": { "type": "array", "items": { "type": "string" }, "default": [], "description": "Regex patterns matching metric names to keep (when non-empty)." },
+        "drop_labels": { "type": "array", "items": { "type": "string" }, "default": [], "description": "Label keys stripped from scraped samples." },
+        "honor_timestamps": { "type": "boolean", "default": true, "description": "Preserve exposition timestamps when present." },
+        "max_body_bytes": { "type": "integer", "minimum": 1024, "maximum": 134217728, "default": 16777216, "description": "Maximum raw/decompressed scrape response size in bytes." },
+        "tls": { "$ref": "#/$defs/ClientTlsConfig", "description": "Outbound TLS/mTLS configuration." }
+      }
+    },
+    "HostMetricsConfig": {
+      "description": "Native OS host metrics collector (CPU, memory, load, disk I/O, network) ([sources.host_metrics]).",
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "enabled": { "type": "boolean", "default": false, "description": "Enable native host metrics collection." },
+        "interval_ms": { "type": "integer", "minimum": 250, "maximum": 3600000, "default": 10000, "description": "Collection cadence in milliseconds." },
+        "host_root": { "type": "string", "default": "", "description": "Optional host filesystem root prefix (e.g. /hostfs in Kubernetes DaemonSets)." },
+        "service": { "type": "string", "default": "host-metrics", "description": "OTLP service.name attribute." },
+        "hostname": { "type": "string", "default": "", "description": "Optional explicit hostname override." },
+        "collect_cpu": { "type": "boolean", "default": true, "description": "Collect CPU utilization and time counters." },
+        "collect_memory": { "type": "boolean", "default": true, "description": "Collect memory usage metrics." },
+        "collect_load": { "type": "boolean", "default": true, "description": "Collect 1m/5m/15m load averages." },
+        "collect_disk": { "type": "boolean", "default": true, "description": "Collect block device read/write byte counters." },
+        "collect_network": { "type": "boolean", "default": true, "description": "Collect non-loopback network RX/TX counters." }
+      }
+    },
+    "JournaldSourceConfig": {
+      "description": "Linux systemd-journald structured log collector with cursor checkpointing ([sources.journald]).",
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "enabled": { "type": "boolean", "default": false, "description": "Enable systemd-journald collection." },
+        "units": { "type": "array", "items": { "type": "string" }, "default": [], "description": "Systemd unit include filter (empty = all units)." },
+        "exclude_units": { "type": "array", "items": { "type": "string" }, "default": [], "description": "Systemd unit / syslog identifier exclude filter." },
+        "directory": { "type": "string", "default": "", "description": "Optional journal directory override (e.g. /var/log/journal)." },
+        "checkpoint_path": { "type": "string", "default": "", "description": "Atomic cursor checkpoint file path." },
+        "max_priority": { "type": "integer", "minimum": 0, "maximum": 7, "default": 7, "description": "Maximum syslog priority accepted (0=EMERG..7=DEBUG)." },
+        "service": { "type": "string", "default": "journald", "description": "Default service.name attribute." },
+        "batch_size": { "type": "integer", "minimum": 1, "maximum": 4096, "default": 128, "description": "Maximum entries per OTLP batch." },
+        "flush_interval_ms": { "type": "integer", "minimum": 50, "maximum": 60000, "default": 500, "description": "Periodic batch flush cadence in milliseconds." },
+        "journalctl_bin": { "type": "string", "default": "journalctl", "description": "Path or binary name of journalctl." }
+      }
+    },
+    "K8sEventsSourceConfig": {
+      "description": "Kubernetes Cluster Events collector with bounded deduplication ([sources.k8s_events]).",
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "enabled": { "type": "boolean", "default": false, "description": "Enable Kubernetes Events polling." },
+        "api_url": { "type": "string", "default": "https://kubernetes.default.svc", "description": "Kubernetes API server base URL." },
+        "namespace": { "type": "string", "default": "", "description": "Optional namespace filter (empty = cluster-wide /api/v1/events)." },
+        "token_file": { "type": "string", "default": "/var/run/secrets/kubernetes.io/serviceaccount/token", "description": "ServiceAccount bearer token file path." },
+        "bearer_token": { "type": "string", "default": "", "description": "Optional literal bearer token." },
+        "bearer_token_env": { "type": "string", "default": "", "description": "Environment variable supplying bearer token." },
+        "poll_interval_ms": { "type": "integer", "minimum": 500, "maximum": 300000, "default": 5000, "description": "Polling cadence in milliseconds." },
+        "max_dedup_entries": { "type": "integer", "minimum": 64, "maximum": 500000, "default": 16384, "description": "Bounded FIFO deduplication table capacity." },
+        "service": { "type": "string", "default": "k8s-events", "description": "OTLP service.name attribute." },
+        "tls": { "$ref": "#/$defs/ClientTlsConfig", "description": "Outbound TLS/mTLS configuration." }
       }
     },
     "RestCollectorConfig": {
@@ -2119,6 +2225,10 @@
         "s3_sqs": { "$ref": "#/$defs/S3SqsSourceConfig" },
         "files": { "$ref": "#/$defs/FileTailConfig" },
         "evtx": { "$ref": "#/$defs/EvtxSourceConfig" },
+        "prometheus_scrape": { "$ref": "#/$defs/PrometheusScrapeConfig" },
+        "host_metrics": { "$ref": "#/$defs/HostMetricsConfig" },
+        "journald": { "$ref": "#/$defs/JournaldSourceConfig" },
+        "k8s_events": { "$ref": "#/$defs/K8sEventsSourceConfig" },
         "collectors": {
           "type": "array",
           "items": { "$ref": "#/$defs/RestCollectorConfig" },
@@ -2346,6 +2456,25 @@
           "maximum": 16777216,
           "default": 65536,
           "description": "Maximum accepted TCP line length in bytes."
+        },
+        "ring_workers": {
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 64,
+          "default": 0,
+          "description": "Number of dedicated per-core SO_REUSEPORT io_uring OS threads (0 = auto CPU count)."
+        },
+        "udp_inflight": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 256,
+          "default": 32,
+          "description": "Concurrent pipelined fixed-buffer UDP receive SQEs per io_uring ring thread."
+        },
+        "pin_ring_cores": {
+          "type": "boolean",
+          "default": true,
+          "description": "Pin each io_uring worker thread to a distinct CPU core."
         }
       }
     }

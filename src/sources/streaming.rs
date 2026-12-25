@@ -1574,6 +1574,10 @@ pub struct FileTailConfig {
     pub batch_max_lines: usize,
     /// Start from byte 0 on newly discovered files (`true`) or tail from EOF (`false`).
     pub start_at_beginning: bool,
+    /// Container log envelope auto-unwrapping mode (`"auto"`, `"none"`, `"cri"`, `"docker"`).
+    pub container_log_format: crate::sources::edge::ContainerLogFormat,
+    /// Maximum buffered bytes per stream when reassembling CRI partial (`P`) lines.
+    pub cri_max_partial_bytes: usize,
 }
 
 impl Default for FileTailConfig {
@@ -1588,6 +1592,8 @@ impl Default for FileTailConfig {
             multiline_max_lines: 64,
             batch_max_lines: 256,
             start_at_beginning: true,
+            container_log_format: crate::sources::edge::ContainerLogFormat::Auto,
+            cri_max_partial_bytes: 256 * 1024,
         }
     }
 }
@@ -1641,9 +1647,42 @@ pub fn glob_matches(pattern: &str, text: &str) -> bool {
     pi == p.len()
 }
 
+fn walk_recursive_glob(dir: &Path, name_pat: &str, depth: usize, out: &mut Vec<PathBuf>) {
+    if depth > 16 {
+        return;
+    }
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let ep = entry.path();
+        if ep.is_dir() {
+            walk_recursive_glob(&ep, name_pat, depth + 1, out);
+        } else if ep.is_file()
+            && let Some(fname) = ep.file_name().and_then(|s| s.to_str())
+            && glob_matches(name_pat, fname)
+        {
+            out.push(ep);
+        }
+    }
+}
+
 fn expand_watch_paths(patterns: &[String]) -> Vec<PathBuf> {
     let mut out = Vec::new();
     for raw in patterns {
+        if let Some((prefix, rest)) = raw.split_once("**") {
+            let root = if prefix.trim().is_empty() {
+                Path::new(".")
+            } else {
+                Path::new(prefix.trim_end_matches('/'))
+            };
+            let name_pat = Path::new(rest.trim_start_matches('/'))
+                .file_name()
+                .and_then(|s| s.to_str())
+                .unwrap_or("*");
+            walk_recursive_glob(root, name_pat, 0, &mut out);
+            continue;
+        }
         let p = Path::new(raw);
         if raw.contains('*') || raw.contains('?') {
             let dir = p.parent().unwrap_or_else(|| Path::new("."));
@@ -1730,11 +1769,38 @@ fn save_checkpoints_atomic(path: &str, map: &HashMap<String, FileCursor>) {
     }
 }
 
+fn push_tail_record(
+    enc: &mut OtlpLogBatchEncoder,
+    service: &[u8],
+    timestamp_ns: u64,
+    body: &[u8],
+    path_key: &str,
+    stream: &str,
+    pod_meta: Option<&crate::sources::edge::K8sPodLogMeta>,
+) {
+    let mut attrs: Vec<(&[u8], &[u8])> = Vec::with_capacity(6);
+    attrs.push((b"log.file.path", path_key.as_bytes()));
+    if !stream.is_empty() {
+        attrs.push((b"log.iostream", stream.as_bytes()));
+    }
+    if let Some(pm) = pod_meta {
+        attrs.push((b"k8s.namespace.name", pm.namespace.as_bytes()));
+        attrs.push((b"k8s.pod.name", pm.pod.as_bytes()));
+        attrs.push((b"k8s.pod.uid", pm.uid.as_bytes()));
+        attrs.push((b"k8s.container.name", pm.container.as_bytes()));
+    }
+    let capped = &body[..body.len().min(MAX_TAIL_LINE_BYTES)];
+    enc.push_record(service, timestamp_ns, 9, b"INFO", capped, &attrs);
+}
+
+#[allow(clippy::too_many_arguments, clippy::too_many_lines)]
 fn tail_file_once(
     path: &Path,
     cfg: &FileTailConfig,
     cursors: &mut HashMap<String, FileCursor>,
     assemblers: &mut HashMap<String, MultilineAssembler>,
+    cri_assemblers: &mut HashMap<String, crate::sources::edge::CriPartialAssembler>,
+    metrics: &SourceMetrics,
     enc: &mut OtlpLogBatchEncoder,
 ) -> bool {
     let Ok(meta) = std::fs::metadata(path) else {
@@ -1743,12 +1809,41 @@ fn tail_file_once(
     let ino = file_inode(&meta);
     let len = meta.len();
     let key = path.to_string_lossy().into_owned();
+    let pod_meta = crate::sources::edge::parse_k8s_pod_log_path(&key);
+    let fname = pod_meta.as_ref().map_or_else(
+        || {
+            path.file_name()
+                .and_then(|s| s.to_str())
+                .unwrap_or(cfg.default_service.as_str())
+        },
+        |pm| pm.container.as_str(),
+    );
+
     let entry = cursors.entry(key.clone()).or_insert_with(|| FileCursor {
         inode: ino,
         offset: if cfg.start_at_beginning { 0 } else { len },
     });
     // Handle log rotation (inode changed) or copytruncate (file shrunk)
     if (ino != 0 && entry.inode != 0 && entry.inode != ino) || len < entry.offset {
+        if let Some(cri) = cri_assemblers.get_mut(&key) {
+            cri.flush(|u| {
+                if !u.message.is_empty() {
+                    metrics
+                        .edge
+                        .container_logs_unwrapped
+                        .fetch_add(1, Ordering::Relaxed);
+                    push_tail_record(
+                        enc,
+                        fname.as_bytes(),
+                        u.timestamp_ns,
+                        &u.message,
+                        &key,
+                        &u.stream,
+                        pod_meta.as_ref(),
+                    );
+                }
+            });
+        }
         entry.inode = ino;
         entry.offset = 0;
     }
@@ -1781,11 +1876,10 @@ fn tail_file_once(
     let complete = &buf[..=last_nl];
     entry.offset = entry.offset.saturating_add((last_nl + 1) as u64);
 
-    let fname = path
-        .file_name()
-        .and_then(|s| s.to_str())
-        .unwrap_or(cfg.default_service.as_str());
-    let attrs: [(&[u8], &[u8]); 1] = [(b"log.file.path", key.as_bytes())];
+    let cri_cap = cfg.cri_max_partial_bytes.clamp(1024, MAX_TAIL_LINE_BYTES);
+    let cri = cri_assemblers
+        .entry(key.clone())
+        .or_insert_with(|| crate::sources::edge::CriPartialAssembler::new(cri_cap));
 
     if cfg.multiline {
         let ml = assemblers
@@ -1794,20 +1888,89 @@ fn tail_file_once(
         let mut pos = 0usize;
         while pos < complete.len() {
             let rel_end = memchr(b'\n', &complete[pos..]).unwrap_or(complete.len() - pos);
-            let line = &complete[pos..pos + rel_end];
+            let raw_line = &complete[pos..pos + rel_end];
+            let trimmed = raw_line.strip_suffix(b"\r").unwrap_or(raw_line);
             pos += rel_end + 1;
-            ml.push_line(line, |ev_bytes| {
-                if !ev_bytes.is_empty() {
-                    enc.push_record(fname.as_bytes(), 0, 9, b"INFO", ev_bytes, &attrs);
+            let matched_container = cri.push_line(trimmed, cfg.container_log_format, |u| {
+                metrics
+                    .edge
+                    .container_logs_unwrapped
+                    .fetch_add(1, Ordering::Relaxed);
+                if u.reassembled_partials > 0 {
+                    metrics
+                        .edge
+                        .cri_partials_reassembled
+                        .fetch_add(1, Ordering::Relaxed);
                 }
+                ml.push_line(&u.message, |ev_bytes| {
+                    if !ev_bytes.is_empty() {
+                        push_tail_record(
+                            enc,
+                            fname.as_bytes(),
+                            u.timestamp_ns,
+                            ev_bytes,
+                            &key,
+                            &u.stream,
+                            pod_meta.as_ref(),
+                        );
+                    }
+                });
             });
+            if !matched_container {
+                ml.push_line(raw_line, |ev_bytes| {
+                    if !ev_bytes.is_empty() {
+                        push_tail_record(
+                            enc,
+                            fname.as_bytes(),
+                            0,
+                            ev_bytes,
+                            &key,
+                            "",
+                            pod_meta.as_ref(),
+                        );
+                    }
+                });
+            }
         }
     } else {
         for line in complete.split(|&b| b == b'\n') {
             let trimmed = line.strip_suffix(b"\r").unwrap_or(line);
-            if !trimmed.is_empty() {
-                let capped = &trimmed[..trimmed.len().min(MAX_TAIL_LINE_BYTES)];
-                enc.push_record(fname.as_bytes(), 0, 9, b"INFO", capped, &attrs);
+            if trimmed.is_empty() {
+                continue;
+            }
+            let matched_container = cri.push_line(trimmed, cfg.container_log_format, |u| {
+                metrics
+                    .edge
+                    .container_logs_unwrapped
+                    .fetch_add(1, Ordering::Relaxed);
+                if u.reassembled_partials > 0 {
+                    metrics
+                        .edge
+                        .cri_partials_reassembled
+                        .fetch_add(1, Ordering::Relaxed);
+                }
+                if !u.message.is_empty() {
+                    push_tail_record(
+                        enc,
+                        fname.as_bytes(),
+                        u.timestamp_ns,
+                        &u.message,
+                        &key,
+                        &u.stream,
+                        pod_meta.as_ref(),
+                    );
+                }
+            });
+            if !matched_container {
+                push_tail_record(
+                    enc,
+                    fname.as_bytes(),
+                    0,
+                    trimmed,
+                    &key,
+                    "",
+                    pod_meta.as_ref(),
+                );
             }
         }
     }
@@ -1818,6 +1981,7 @@ fn tail_file_once(
 ///
 /// # Errors
 /// Returns `std::io::Error` if enabled with empty `paths`.
+#[allow(clippy::too_many_lines)]
 pub fn spawn_file_tail_source(
     cfg: &FileTailConfig,
     sink: Arc<dyn SourceSink>,
@@ -1839,13 +2003,23 @@ pub fn spawn_file_tail_source(
         let poll_dur = Duration::from_millis(cfg.poll_interval_ms.clamp(20, 10_000));
         let mut cursors = load_checkpoints(&cfg.checkpoint_path);
         let mut assemblers: HashMap<String, MultilineAssembler> = HashMap::new();
+        let mut cri_assemblers: HashMap<String, crate::sources::edge::CriPartialAssembler> =
+            HashMap::new();
         let mut enc = OtlpLogBatchEncoder::new("hallow.source.files");
 
         loop {
             let files = expand_watch_paths(&cfg.paths);
             let mut dirty = false;
             for f in files {
-                if tail_file_once(&f, &cfg, &mut cursors, &mut assemblers, &mut enc) {
+                if tail_file_once(
+                    &f,
+                    &cfg,
+                    &mut cursors,
+                    &mut assemblers,
+                    &mut cri_assemblers,
+                    &metrics,
+                    &mut enc,
+                ) {
                     dirty = true;
                 }
                 if enc.len() >= cfg.batch_max_lines.max(1) {
@@ -1855,14 +2029,27 @@ pub fn spawn_file_tail_source(
             if !dirty {
                 // Idle flush of any buffered multiline stack traces so single final traces ship promptly.
                 for (path_key, ml) in &mut assemblers {
-                    let fname = Path::new(path_key)
-                        .file_name()
-                        .and_then(|s| s.to_str())
-                        .unwrap_or(cfg.default_service.as_str());
-                    let attrs: [(&[u8], &[u8]); 1] = [(b"log.file.path", path_key.as_bytes())];
+                    let pod_meta = crate::sources::edge::parse_k8s_pod_log_path(path_key);
+                    let fname = pod_meta.as_ref().map_or_else(
+                        || {
+                            Path::new(path_key)
+                                .file_name()
+                                .and_then(|s| s.to_str())
+                                .unwrap_or(cfg.default_service.as_str())
+                        },
+                        |pm| pm.container.as_str(),
+                    );
                     ml.flush(|ev_bytes| {
                         if !ev_bytes.is_empty() {
-                            enc.push_record(fname.as_bytes(), 0, 9, b"INFO", ev_bytes, &attrs);
+                            push_tail_record(
+                                &mut enc,
+                                fname.as_bytes(),
+                                0,
+                                ev_bytes,
+                                path_key,
+                                "",
+                                pod_meta.as_ref(),
+                            );
                         }
                     });
                 }
@@ -1876,16 +2063,54 @@ pub fn spawn_file_tail_source(
                 () = tokio::time::sleep(poll_dur) => {}
             }
         }
-        // Final multiline flush & checkpoint commit on shutdown
+        // Final CRI partial + multiline flush & checkpoint commit on shutdown
+        for (path_key, cri) in &mut cri_assemblers {
+            let pod_meta = crate::sources::edge::parse_k8s_pod_log_path(path_key);
+            let fname = pod_meta.as_ref().map_or_else(
+                || {
+                    Path::new(path_key)
+                        .file_name()
+                        .and_then(|s| s.to_str())
+                        .unwrap_or(cfg.default_service.as_str())
+                },
+                |pm| pm.container.as_str(),
+            );
+            cri.flush(|u| {
+                if !u.message.is_empty() {
+                    push_tail_record(
+                        &mut enc,
+                        fname.as_bytes(),
+                        u.timestamp_ns,
+                        &u.message,
+                        path_key,
+                        &u.stream,
+                        pod_meta.as_ref(),
+                    );
+                }
+            });
+        }
         for (path_key, ml) in &mut assemblers {
-            let fname = Path::new(path_key)
-                .file_name()
-                .and_then(|s| s.to_str())
-                .unwrap_or(cfg.default_service.as_str());
-            let attrs: [(&[u8], &[u8]); 1] = [(b"log.file.path", path_key.as_bytes())];
+            let pod_meta = crate::sources::edge::parse_k8s_pod_log_path(path_key);
+            let fname = pod_meta.as_ref().map_or_else(
+                || {
+                    Path::new(path_key)
+                        .file_name()
+                        .and_then(|s| s.to_str())
+                        .unwrap_or(cfg.default_service.as_str())
+                },
+                |pm| pm.container.as_str(),
+            );
             ml.flush(|ev_bytes| {
                 if !ev_bytes.is_empty() {
-                    enc.push_record(fname.as_bytes(), 0, 9, b"INFO", ev_bytes, &attrs);
+                    push_tail_record(
+                        &mut enc,
+                        fname.as_bytes(),
+                        0,
+                        ev_bytes,
+                        path_key,
+                        "",
+                        pod_meta.as_ref(),
+                    );
                 }
             });
         }
@@ -2581,23 +2806,74 @@ mod tests {
         };
         let mut cursors = HashMap::new();
         let mut assemblers = HashMap::new();
+        let mut cri_assemblers = HashMap::new();
+        let metrics = Arc::new(SourceMetrics::default());
         assert_eq!(expand_watch_paths(&cfg.paths).len(), 1);
         assert!(tail_file_once(
             &p,
             &cfg,
             &mut cursors,
             &mut assemblers,
+            &mut cri_assemblers,
+            &metrics,
             &mut enc
         ));
         assert_eq!(enc.len(), 2);
 
-        let metrics = Arc::new(SourceMetrics::default());
         flush_tail_enc(
             &mut enc,
             &(Arc::new(RejectSink) as Arc<dyn SourceSink>),
             &metrics,
         );
         assert_eq!(metrics.backpressure_drops.load(Ordering::Relaxed), 1);
+
+        // 3b. Recursive `**` globbing + CRI partial reassembly + Docker JSON + K8s pod path metadata
+        let pod_dir = dir.join("var/log/pods/prod_payments-7d9_abc12345/app");
+        std::fs::create_dir_all(&pod_dir).unwrap();
+        let cri_log = pod_dir.join("0.log");
+        std::fs::write(
+            &cri_log,
+            "2026-12-25T10:15:30.123456789Z stdout P hello \n2026-12-25T10:15:30.123456790Z stdout F world\n{\"log\":\"docker line\\n\",\"stream\":\"stderr\",\"time\":\"2026-12-25T10:15:31.000000000Z\"}\n",
+        )
+        .unwrap();
+        let glob_pat = format!("{}/var/log/pods/**/*.log", dir.display());
+        let found = expand_watch_paths(&[glob_pat]);
+        assert_eq!(found.len(), 1);
+        assert_eq!(found[0], cri_log);
+        let mut cri_enc = OtlpLogBatchEncoder::new("test.cri");
+        assert!(tail_file_once(
+            &cri_log,
+            &cfg,
+            &mut cursors,
+            &mut assemblers,
+            &mut cri_assemblers,
+            &metrics,
+            &mut cri_enc
+        ));
+        assert_eq!(cri_enc.len(), 2);
+        assert_eq!(
+            metrics
+                .edge
+                .container_logs_unwrapped
+                .load(Ordering::Relaxed),
+            2
+        );
+        assert_eq!(
+            metrics
+                .edge
+                .cri_partials_reassembled
+                .load(Ordering::Relaxed),
+            1
+        );
+        let (wire_cri, _) = cri_enc.finish().unwrap();
+        let mut bodies = Vec::new();
+        let mut svcs = Vec::new();
+        let _ = crate::wire::scan_export_logs_request(&wire_cri, |rec| {
+            bodies.push(String::from_utf8_lossy(rec.body).into_owned());
+            svcs.push(String::from_utf8_lossy(rec.service_name).into_owned());
+        });
+        assert_eq!(bodies, vec!["hello world", "docker line"]);
+        assert_eq!(svcs, vec!["app", "app"]);
 
         // 4. Kafka RPC / SASL error & TLS error paths
         let k_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();

@@ -3,8 +3,8 @@
 
 use crate::config::ServerTlsConfig;
 use crate::io_uring_transport::{
-    IoUringConfig, IoUringMetrics, TcpChunkEvent, TransportBackend, spawn_tcp_stream_ingress,
-    spawn_udp_datagram_ingress,
+    IoUringConfig, IoUringMetrics, TcpChunkEvent, TransportBackend, UdpWorkerEvent,
+    spawn_tcp_stream_ingress, spawn_udp_per_worker_ingress,
 };
 use crate::sources::{
     OtlpLogBatchEncoder, SourceMetrics, SourceSink, bind_source_tcp, bind_source_udp,
@@ -14,8 +14,8 @@ use crate::tls::ReloadableServerTls;
 use memchr::memchr;
 use serde::Deserialize;
 use std::net::SocketAddr;
+use std::sync::Arc;
 use std::sync::atomic::Ordering;
-use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use tokio::io::AsyncReadExt;
 use tokio::sync::watch;
@@ -99,71 +99,89 @@ impl SyslogStreamFramer {
     }
 
     /// Push freshly read bytes and invoke `on_frame` for each complete syslog message.
+    ///
+    /// Scans linearly with a zero-copy fast path when no partial frame is buffered, avoiding
+    /// quadratic front-drains on large TCP chunks.
     pub fn push_bytes<F>(&mut self, chunk: &[u8], mut on_frame: F)
     where
         F: FnMut(&[u8]),
     {
+        if self.buf.is_empty() {
+            let consumed = Self::scan_frames(chunk, self.max_line_bytes, &mut on_frame);
+            if consumed < chunk.len() {
+                self.buf.extend_from_slice(&chunk[consumed..]);
+            }
+            return;
+        }
         self.buf.extend_from_slice(chunk);
-        loop {
-            // Skip any leading blank newlines between frames.
-            let mut skip = 0usize;
-            while skip < self.buf.len() && matches!(self.buf[skip], b'\r' | b'\n') {
-                skip += 1;
+        let consumed = Self::scan_frames(&self.buf, self.max_line_bytes, &mut on_frame);
+        if consumed >= self.buf.len() {
+            self.buf.clear();
+        } else if consumed > 0 {
+            self.buf.drain(..consumed);
+        }
+    }
+
+    fn scan_frames<F>(data: &[u8], max_line_bytes: usize, on_frame: &mut F) -> usize
+    where
+        F: FnMut(&[u8]),
+    {
+        let mut pos = 0usize;
+        while pos < data.len() {
+            while pos < data.len() && matches!(data[pos], b'\r' | b'\n') {
+                pos += 1;
             }
-            if skip > 0 {
-                self.buf.drain(..skip);
-            }
-            if self.buf.is_empty() {
+            if pos >= data.len() {
                 break;
             }
+            let rest = &data[pos..];
 
             // RFC 6587 octet-counting detection: starts with ASCII digit followed by space `<len> <msg>`.
-            if self.buf[0].is_ascii_digit()
-                && let Some((hdr_end, msg_len)) = parse_octet_count_prefix(&self.buf)
+            if rest[0].is_ascii_digit()
+                && let Some((hdr_end, msg_len)) = parse_octet_count_prefix(rest)
             {
-                if msg_len == 0 || msg_len > self.max_line_bytes {
+                if msg_len == 0 || msg_len > max_line_bytes {
                     // Reject absurd/hostile length prefix by falling back to next newline.
-                    if let Some(nl) = memchr(b'\n', &self.buf) {
-                        self.buf.drain(..=nl);
+                    if let Some(nl) = memchr(b'\n', rest) {
+                        pos += nl + 1;
                         continue;
                     }
-                    self.buf.clear();
-                    break;
+                    return data.len();
                 }
                 let total = hdr_end.saturating_add(msg_len);
-                if self.buf.len() < total {
+                if rest.len() < total {
                     break; // wait for more TCP bytes
                 }
-                let frame = &self.buf[hdr_end..total];
+                let frame = &rest[hdr_end..total];
                 if !frame.is_empty() {
                     on_frame(frame);
                 }
-                self.buf.drain(..total);
+                pos += total;
                 continue;
             }
 
             // Newline-delimited framing (`\n` or `\r\n`).
-            if let Some(nl) = memchr(b'\n', &self.buf) {
+            if let Some(nl) = memchr(b'\n', rest) {
                 let mut end = nl;
-                if end > 0 && self.buf[end - 1] == b'\r' {
+                if end > 0 && rest[end - 1] == b'\r' {
                     end -= 1;
                 }
                 if end > 0 {
-                    let capped = end.min(self.max_line_bytes);
-                    on_frame(&self.buf[..capped]);
+                    let capped = end.min(max_line_bytes);
+                    on_frame(&rest[..capped]);
                 }
-                self.buf.drain(..=nl);
+                pos += nl + 1;
                 continue;
             }
 
             // Guard against unbounded single line without newline.
-            if self.buf.len() > self.max_line_bytes {
-                let capped = self.max_line_bytes;
-                on_frame(&self.buf[..capped]);
-                self.buf.clear();
+            if rest.len() > max_line_bytes {
+                on_frame(&rest[..max_line_bytes]);
+                return data.len();
             }
             break;
         }
+        pos
     }
 
     /// Flush any trailing non-empty incomplete frame on EOF.
@@ -472,89 +490,56 @@ fn spawn_syslog_udp_transport(
     metrics: Arc<SourceMetrics>,
     shutdown_rx: watch::Receiver<bool>,
 ) -> std::io::Result<(SocketAddr, JoinHandle<()>)> {
-    let state = Arc::new(Mutex::new((
-        EventTape::with_capacity(8 * 1024, 64, 4),
-        OtlpLogBatchEncoder::new("hallow.source.syslog"),
-    )));
-    let state_cb = Arc::clone(&state);
-    let svc_cb = Arc::clone(default_service);
-    let sink_cb = Arc::clone(&sink);
-    let metrics_cb = Arc::clone(&metrics);
+    let svc_f = Arc::clone(default_service);
 
-    let transport = spawn_udp_datagram_ingress(
+    let transport = spawn_udp_per_worker_ingress(
         addr,
         reuse_port,
         uring_cfg,
         uring_metrics,
+        flush_dur,
         shutdown_rx,
-        move |pkt| {
-            let ready = {
-                let mut g = state_cb
-                    .lock()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner);
-                let (tape, enc) = &mut *g;
-                encode_syslog_frame(pkt, &svc_cb, tape, enc);
-                if enc.len() >= batch_max {
-                    enc.finish()
-                } else {
-                    None
+        move || {
+            let mut tape = EventTape::with_capacity(8 * 1024, 64, 4);
+            let mut enc = OtlpLogBatchEncoder::new("hallow.source.syslog");
+            let w_svc = Arc::clone(&svc_f);
+            let w_sink = Arc::clone(&sink);
+            let w_metrics = Arc::clone(&metrics);
+            move |ev: UdpWorkerEvent<'_>| match ev {
+                UdpWorkerEvent::Datagram(pkt) => {
+                    encode_syslog_frame(pkt, &w_svc, &mut tape, &mut enc);
+                    if enc.len() >= batch_max {
+                        flush_syslog_encoder(&mut enc, &w_sink, &w_metrics);
+                    }
                 }
-            };
-            if let Some((payload, count)) = ready {
-                deliver_syslog_udp_batch(payload, count, &sink_cb, &metrics_cb);
+                UdpWorkerEvent::Flush => {
+                    flush_syslog_encoder(&mut enc, &w_sink, &w_metrics);
+                }
             }
         },
     )?;
 
     let local_addr = transport.local_addr();
     let task = tokio::spawn(async move {
-        let mut tick = tokio::time::interval(flush_dur);
-        tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
-        let mut transport_fut = std::pin::pin!(transport.join());
-        loop {
-            tokio::select! {
-                _ = &mut transport_fut => break,
-                _ = tick.tick() => {
-                    let batch = state
-                        .lock()
-                        .unwrap_or_else(std::sync::PoisonError::into_inner)
-                        .1
-                        .finish();
-                    if let Some((payload, count)) = batch {
-                        deliver_syslog_udp_batch(payload, count, &sink, &metrics);
-                    }
-                }
-            }
-        }
-        let final_batch = state
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .1
-            .finish();
-        if let Some((payload, count)) = final_batch {
-            deliver_syslog_udp_batch(payload, count, &sink, &metrics);
-        }
+        let _ = transport.join().await;
     });
 
     Ok((local_addr, task))
 }
 
-fn push_syslog_frame_locked(
-    state: &Mutex<(EventTape, OtlpLogBatchEncoder)>,
-    frame: &[u8],
-    default_service: &[u8],
-    batch_max: usize,
-    pending: &mut Vec<(bytes::Bytes, usize)>,
+fn deliver_syslog_tcp_batch(
+    payload: bytes::Bytes,
+    count: usize,
+    sink: &Arc<dyn SourceSink>,
+    metrics: &Arc<SourceMetrics>,
+    retry: &tokio::sync::mpsc::Sender<(bytes::Bytes, usize)>,
 ) {
-    let mut g = state
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
-    let (tape, enc) = &mut *g;
-    encode_syslog_frame(frame, default_service, tape, enc);
-    if enc.len() >= batch_max
-        && let Some(batch) = enc.finish()
-    {
-        pending.push(batch);
+    if sink.send_logs(payload.clone()) {
+        metrics
+            .syslog_events
+            .fetch_add(count as u64, Ordering::Relaxed);
+    } else if retry.try_send((payload, count)).is_err() {
+        metrics.backpressure_drops.fetch_add(1, Ordering::Relaxed);
     }
 }
 
@@ -567,18 +552,13 @@ fn spawn_syslog_tcp_transport(
     uring_metrics: Arc<IoUringMetrics>,
     default_service: &Arc<[u8]>,
     batch_max: usize,
-    flush_dur: Duration,
+    _flush_dur: Duration,
     sink: Arc<dyn SourceSink>,
     metrics: Arc<SourceMetrics>,
     shutdown_rx: watch::Receiver<bool>,
 ) -> std::io::Result<(SocketAddr, JoinHandle<()>)> {
-    let state = Arc::new(Mutex::new((
-        EventTape::with_capacity(8 * 1024, 64, 4),
-        OtlpLogBatchEncoder::new("hallow.source.syslog"),
-    )));
     let (retry_tx, retry_rx) = tokio::sync::mpsc::channel::<(bytes::Bytes, usize)>(256);
 
-    let state_f = Arc::clone(&state);
     let svc_f = Arc::clone(default_service);
     let sink_f = Arc::clone(&sink);
     let metrics_f = Arc::clone(&metrics);
@@ -592,54 +572,50 @@ fn spawn_syslog_tcp_transport(
         shutdown_rx.clone(),
         move |_peer| {
             let mut framer = SyslogStreamFramer::new(max_line_bytes);
-            let mut pending: Vec<(bytes::Bytes, usize)> = Vec::with_capacity(8);
-            let conn_state = Arc::clone(&state_f);
+            let mut tape = EventTape::with_capacity(8 * 1024, 64, 4);
+            let mut enc = OtlpLogBatchEncoder::new("hallow.source.syslog");
             let conn_svc = Arc::clone(&svc_f);
             let conn_sink = Arc::clone(&sink_f);
             let conn_metrics = Arc::clone(&metrics_f);
             let conn_retry = retry_f.clone();
-            move |ev: TcpChunkEvent<'_>| {
-                match ev {
-                    TcpChunkEvent::Data(chunk) => {
-                        framer.push_bytes(chunk, |frame| {
-                            push_syslog_frame_locked(
-                                &conn_state,
-                                frame,
-                                &conn_svc,
-                                batch_max,
-                                &mut pending,
-                            );
-                        });
-                    }
-                    TcpChunkEvent::Eof => {
-                        framer.finish(|frame| {
-                            push_syslog_frame_locked(
-                                &conn_state,
-                                frame,
-                                &conn_svc,
-                                batch_max,
-                                &mut pending,
-                            );
-                        });
-                        if let Some(batch) = conn_state
-                            .lock()
-                            .unwrap_or_else(std::sync::PoisonError::into_inner)
-                            .1
-                            .finish()
+            move |ev: TcpChunkEvent<'_>| match ev {
+                TcpChunkEvent::Data(chunk) => {
+                    framer.push_bytes(chunk, |frame| {
+                        encode_syslog_frame(frame, &conn_svc, &mut tape, &mut enc);
+                        if enc.len() >= batch_max
+                            && let Some((payload, count)) = enc.finish()
                         {
-                            pending.push(batch);
+                            deliver_syslog_tcp_batch(
+                                payload,
+                                count,
+                                &conn_sink,
+                                &conn_metrics,
+                                &conn_retry,
+                            );
                         }
+                    });
+                    if let Some((payload, count)) = enc.finish() {
+                        deliver_syslog_tcp_batch(
+                            payload,
+                            count,
+                            &conn_sink,
+                            &conn_metrics,
+                            &conn_retry,
+                        );
                     }
                 }
-                for (payload, count) in pending.drain(..) {
-                    if conn_sink.send_logs(payload.clone()) {
-                        conn_metrics
-                            .syslog_events
-                            .fetch_add(count as u64, Ordering::Relaxed);
-                    } else if conn_retry.try_send((payload, count)).is_err() {
-                        conn_metrics
-                            .backpressure_drops
-                            .fetch_add(1, Ordering::Relaxed);
+                TcpChunkEvent::Eof => {
+                    framer.finish(|frame| {
+                        encode_syslog_frame(frame, &conn_svc, &mut tape, &mut enc);
+                    });
+                    if let Some((payload, count)) = enc.finish() {
+                        deliver_syslog_tcp_batch(
+                            payload,
+                            count,
+                            &conn_sink,
+                            &conn_metrics,
+                            &conn_retry,
+                        );
                     }
                 }
             }
@@ -649,9 +625,7 @@ fn spawn_syslog_tcp_transport(
     let local_addr = transport.local_addr();
     let task = tokio::spawn(drive_syslog_tcp_transport(
         transport,
-        state,
         retry_rx,
-        flush_dur,
         sink,
         metrics,
         shutdown_rx,
@@ -662,15 +636,11 @@ fn spawn_syslog_tcp_transport(
 
 async fn drive_syslog_tcp_transport(
     transport: crate::io_uring_transport::TransportHandle,
-    state: Arc<Mutex<(EventTape, OtlpLogBatchEncoder)>>,
     mut retry_rx: tokio::sync::mpsc::Receiver<(bytes::Bytes, usize)>,
-    flush_dur: Duration,
     sink: Arc<dyn SourceSink>,
     metrics: Arc<SourceMetrics>,
     shutdown_rx: watch::Receiver<bool>,
 ) {
-    let mut tick = tokio::time::interval(flush_dur);
-    tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     let mut transport_fut = std::pin::pin!(transport.join());
     loop {
         tokio::select! {
@@ -678,27 +648,9 @@ async fn drive_syslog_tcp_transport(
             Some((payload, count)) = retry_rx.recv() => {
                 send_syslog_batch_tcp(payload, count, &sink, &metrics, &shutdown_rx).await;
             }
-            _ = tick.tick() => {
-                let batch = state
-                    .lock()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner)
-                    .1
-                    .finish();
-                if let Some((payload, count)) = batch {
-                    send_syslog_batch_tcp(payload, count, &sink, &metrics, &shutdown_rx).await;
-                }
-            }
         }
     }
     while let Ok((payload, count)) = retry_rx.try_recv() {
-        send_syslog_batch_tcp(payload, count, &sink, &metrics, &shutdown_rx).await;
-    }
-    let final_batch = state
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner)
-        .1
-        .finish();
-    if let Some((payload, count)) = final_batch {
         send_syslog_batch_tcp(payload, count, &sink, &metrics, &shutdown_rx).await;
     }
 }
@@ -910,6 +862,7 @@ mod tests {
     use super::*;
     use crate::wire::scan_export_logs_request;
     use bytes::Bytes;
+    use std::sync::Mutex;
     use tokio::io::AsyncWriteExt;
     use tokio::net::{TcpStream, UdpSocket};
 
