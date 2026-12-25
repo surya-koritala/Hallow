@@ -7,6 +7,7 @@ pub mod async_enrich;
 pub mod avro;
 pub mod bench;
 pub mod cardinality;
+pub mod cloud_auth;
 pub mod cluster;
 pub mod cold;
 pub mod config;
@@ -18,6 +19,7 @@ pub mod expr;
 pub mod framer;
 pub mod io_uring_transport;
 pub mod k8s_enrich;
+pub mod kafka_auth;
 pub mod logs;
 pub mod lookup;
 pub mod metric_transforms;
@@ -220,6 +222,9 @@ enum Command {
         /// Path to TOML configuration file (uses safe defaults if omitted).
         #[arg(short, long)]
         config: Option<PathBuf>,
+        /// Runtime resource profile (`default` or `edge` for ultra-low-RAM DaemonSet/agent mode).
+        #[arg(long, default_value = "default")]
+        profile: String,
     },
     /// Start the Hallow Fleet Control Plane Leader & Web Console server.
     Leader(Box<LeaderCliArgs>),
@@ -584,6 +589,7 @@ fn run_migrate_cli<W: Write, E: Write>(
 }
 
 /// Minimal CLI entrypoint invoked by `main` and testable end-to-end.
+#[allow(clippy::too_many_lines)]
 pub fn run<I, W, E>(args: I, stdout: &mut W, stderr: &mut E) -> ExitCode
 where
     I: IntoIterator<Item = OsString>,
@@ -646,11 +652,39 @@ where
         Command::Search(args) => run_search_cli(*args, stdout, stderr),
         Command::Replay(args) => run_replay_cli(*args, stdout, stderr),
         Command::Leader(args) => run_leader_cli(*args, stdout, stderr),
-        Command::Run { config } => {
+        Command::Run { config, profile } => {
+            let is_edge = match profile.trim().to_ascii_lowercase().as_str() {
+                "" | "default" => false,
+                "edge" => true,
+                other => {
+                    let _ = writeln!(
+                        stderr,
+                        "unsupported --profile '{other}' (expected 'default' or 'edge')"
+                    );
+                    return ExitCode::from(2);
+                }
+            };
             let loaded = if let Some(ref path) = config {
-                HallowConfig::from_file(path)
+                match std::fs::read_to_string(path) {
+                    Ok(raw) => match toml::from_str::<HallowConfig>(&raw) {
+                        Ok(mut cfg) => {
+                            if is_edge {
+                                cfg.apply_edge_profile();
+                            }
+                            cfg.validate().map(|()| cfg)
+                        }
+                        Err(e) => Err(config::ConfigError::Parse(e.to_string())),
+                    },
+                    Err(e) => Err(config::ConfigError::Io {
+                        path: path.display().to_string(),
+                        message: e.to_string(),
+                    }),
+                }
             } else {
-                let cfg = HallowConfig::default();
+                let mut cfg = HallowConfig::default();
+                if is_edge {
+                    cfg.apply_edge_profile();
+                }
                 cfg.validate().map(|()| cfg)
             };
             let cfg = match loaded {
@@ -660,10 +694,13 @@ where
                     return ExitCode::from(2);
                 }
             };
-            let Ok(rt) = tokio::runtime::Builder::new_multi_thread()
-                .enable_all()
-                .build()
-            else {
+            let mut rt_builder = tokio::runtime::Builder::new_multi_thread();
+            rt_builder.enable_all();
+            if is_edge {
+                // Keep Tokio thread pool + mimalloc thread-local segments lean in edge mode (<35 MiB RSS).
+                rt_builder.worker_threads(2);
+            }
+            let Ok(rt) = rt_builder.build() else {
                 let _ = writeln!(stderr, "failed to initialize async runtime");
                 return ExitCode::FAILURE;
             };
@@ -1326,6 +1363,20 @@ mod tests {
                 &mut err
             ),
             ExitCode::from(2)
+        );
+
+        assert_eq!(
+            run(
+                os_args(&["hallow", "run", "--profile", "unknown-profile"]),
+                &mut out,
+                &mut err
+            ),
+            ExitCode::from(2)
+        );
+        assert!(
+            String::from_utf8(err)
+                .unwrap()
+                .contains("unsupported --profile")
         );
 
         let _ = fs::remove_dir_all(&dir);

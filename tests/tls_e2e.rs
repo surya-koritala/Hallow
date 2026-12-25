@@ -211,6 +211,7 @@ async fn strict_mtls_ingress_grpc_and_https_hot_export_end_to_end() {
                 ca_path: pki.ca_cert_path.clone(),
                 cert_path: pki.client_cert_path.clone(),
                 key_path: pki.client_key_path.clone(),
+                ..Default::default()
             },
             ..Default::default()
         },
@@ -225,6 +226,7 @@ async fn strict_mtls_ingress_grpc_and_https_hot_export_end_to_end() {
             ca_path: pki.ca_cert_path.clone(),
             cert_path: String::new(),
             key_path: String::new(),
+            ..Default::default()
         },
         false,
     )
@@ -249,6 +251,7 @@ async fn strict_mtls_ingress_grpc_and_https_hot_export_end_to_end() {
             ca_path: pki.ca_cert_path.clone(),
             cert_path: pki.rogue_cert_path.clone(),
             key_path: pki.rogue_key_path.clone(),
+            ..Default::default()
         },
         false,
     )
@@ -272,6 +275,7 @@ async fn strict_mtls_ingress_grpc_and_https_hot_export_end_to_end() {
         ca_path: pki.ca_cert_path.clone(),
         cert_path: pki.client_cert_path.clone(),
         key_path: pki.client_key_path.clone(),
+        ..Default::default()
     };
     let https_client = build_http_client(&valid_tls, false).unwrap();
     let grpc_tls_client = build_http_client(&valid_tls, true).unwrap();
@@ -400,6 +404,7 @@ async fn two_node_mtls_peer_ring_forwards_spans_over_https_with_100pct_error_rec
         ca_path: pki.ca_cert_path.clone(),
         cert_path: pki.client_cert_path.clone(),
         key_path: pki.client_key_path.clone(),
+        ..Default::default()
     };
     let server_tls = ServerTlsConfig {
         enabled: true,
@@ -562,6 +567,7 @@ max_retries = 0
             ca_path: pki_v1.ca_cert_path.clone(),
             cert_path: pki_v1.client_cert_path.clone(),
             key_path: pki_v1.client_key_path.clone(),
+            ..Default::default()
         },
         false,
     )
@@ -571,6 +577,7 @@ max_retries = 0
             ca_path: pki_v2.ca_cert_path.clone(),
             cert_path: pki_v2.client_cert_path.clone(),
             key_path: pki_v2.client_key_path.clone(),
+            ..Default::default()
         },
         false,
     )
@@ -632,6 +639,7 @@ max_retries = 0
             ca_path: pki_v1.ca_cert_path.clone(),
             cert_path: pki_v1.client_cert_path.clone(),
             key_path: pki_v1.client_key_path.clone(),
+            ..Default::default()
         },
         false,
     )
@@ -701,6 +709,7 @@ max_retries = 0
             ca_path: pki_v1.ca_cert_path.clone(),
             cert_path: pki_v1.client_cert_path.clone(),
             key_path: pki_v1.client_key_path.clone(),
+            ..Default::default()
         },
         false,
     )

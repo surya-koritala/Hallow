@@ -1852,19 +1852,28 @@ impl SecretsResolver {
             self.cfg.aws_region.trim().to_owned()
         };
         let region = region.as_str();
-        let access_key =
+        let explicit_access_key =
             resolve_secret(&self.cfg.aws_access_key_id_env, &self.cfg.aws_access_key_id)
-                .or_else(|| std::env::var("AWS_ACCESS_KEY_ID").ok())
-                .ok_or_else(|| "AWS access key ID is not configured".to_owned())?;
-        let secret_key = resolve_secret(
+                .or_else(|| std::env::var("AWS_ACCESS_KEY_ID").ok());
+        let explicit_secret_key = resolve_secret(
             &self.cfg.aws_secret_access_key_env,
             &self.cfg.aws_secret_access_key,
         )
-        .or_else(|| std::env::var("AWS_SECRET_ACCESS_KEY").ok())
-        .ok_or_else(|| "AWS secret access key is not configured".to_owned())?;
-        let session_token =
+        .or_else(|| std::env::var("AWS_SECRET_ACCESS_KEY").ok());
+        let explicit_token =
             resolve_secret(&self.cfg.aws_session_token_env, &self.cfg.aws_session_token)
                 .or_else(|| std::env::var("AWS_SESSION_TOKEN").ok());
+        let (access_key, secret_key, session_token) =
+            if let (Some(ak), Some(sk)) = (explicit_access_key, explicit_secret_key) {
+                (ak, sk, explicit_token)
+            } else if let Some(c) = crate::cloud_auth::global_aws_provider()
+                .get_credentials(&self.client)
+                .await
+            {
+                (c.access_key_id, c.secret_access_key, c.session_token)
+            } else {
+                return Err("AWS credentials are not configured".to_owned());
+            };
 
         let (secret_id, json_key) = match spec.split_once('#') {
             Some((id, k)) => (id.trim(), Some(k.trim())),
@@ -2079,19 +2088,28 @@ impl SecretsResolver {
             self.cfg.aws_region.trim().to_owned()
         };
         let region = region.as_str();
-        let access_key =
+        let explicit_access_key =
             resolve_secret(&self.cfg.aws_access_key_id_env, &self.cfg.aws_access_key_id)
-                .or_else(|| std::env::var("AWS_ACCESS_KEY_ID").ok())
-                .ok_or_else(|| "AWS access key ID is not configured".to_owned())?;
-        let secret_key = resolve_secret(
+                .or_else(|| std::env::var("AWS_ACCESS_KEY_ID").ok());
+        let explicit_secret_key = resolve_secret(
             &self.cfg.aws_secret_access_key_env,
             &self.cfg.aws_secret_access_key,
         )
-        .or_else(|| std::env::var("AWS_SECRET_ACCESS_KEY").ok())
-        .ok_or_else(|| "AWS secret access key is not configured".to_owned())?;
-        let session_token =
+        .or_else(|| std::env::var("AWS_SECRET_ACCESS_KEY").ok());
+        let explicit_token =
             resolve_secret(&self.cfg.aws_session_token_env, &self.cfg.aws_session_token)
                 .or_else(|| std::env::var("AWS_SESSION_TOKEN").ok());
+        let (access_key, secret_key, session_token) =
+            if let (Some(ak), Some(sk)) = (explicit_access_key, explicit_secret_key) {
+                (ak, sk, explicit_token)
+            } else if let Some(c) = crate::cloud_auth::global_aws_provider()
+                .get_credentials(&self.client)
+                .await
+            {
+                (c.access_key_id, c.secret_access_key, c.session_token)
+            } else {
+                return Err("AWS credentials are not configured".to_owned());
+            };
 
         let (key_id, ciphertext_b64) = match spec.trim().split_once('#') {
             Some((k, c)) => (Some(k.trim()), c.trim()),

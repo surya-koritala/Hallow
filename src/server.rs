@@ -251,18 +251,31 @@ fn counting_sort_spans(
 struct TraceIngestRouter {
     shards: Arc<[mpsc::Sender<TraceShardBatch>]>,
     byte_budget: Arc<Semaphore>,
+    exporter: HotExporterHandle,
     cold_tap: Option<ColdTapHandle>,
     metrics: Arc<RuntimeMetrics>,
 }
 
 impl TraceIngestRouter {
+    #[allow(clippy::too_many_lines)]
     fn try_send(&self, payload: Bytes) -> bool {
+        let n = self.shards.len();
+        if n == 0 {
+            // Edge / arena-disabled pass-through mode: zero trace slab allocation, forward raw OTLP directly.
+            if let Some(ref cold) = self.cold_tap {
+                let _ = cold.try_enqueue(payload.clone());
+            }
+            return self.exporter.try_enqueue(ExportJob {
+                kind: ExportKind::Traces,
+                payload,
+                item_count: 1,
+            });
+        }
         let cost = u32::try_from(payload.len().max(1)).unwrap_or(u32::MAX);
         let Ok(permit) = Arc::clone(&self.byte_budget).try_acquire_many_owned(cost) else {
             return false;
         };
-        let n = self.shards.len();
-        if n <= 1 {
+        if n == 1 {
             let Ok(slot) = self.shards[0].try_reserve() else {
                 return false;
             };
@@ -1573,6 +1586,7 @@ fn init_tls_acceptors(
 fn init_ingest_routers(
     cfg: &HallowConfig,
     shard_count: usize,
+    exporter: &HotExporterHandle,
     cold_tap: Option<ColdTapHandle>,
     metrics: &Arc<RuntimeMetrics>,
 ) -> (
@@ -1582,15 +1596,18 @@ fn init_ingest_routers(
     Vec<mpsc::Receiver<LogShardBatch>>,
 ) {
     let per_shard_cap = (cfg.ingress.ingest_queue_capacity / shard_count).max(64);
-    let mut trace_senders = Vec::with_capacity(shard_count);
-    let mut trace_receivers = Vec::with_capacity(shard_count);
+    let trace_shards = if cfg.arena.enabled { shard_count } else { 0 };
+    let mut trace_senders = Vec::with_capacity(trace_shards);
+    let mut trace_receivers = Vec::with_capacity(trace_shards);
+    for _ in 0..trace_shards {
+        let (ttx, trx) = mpsc::channel::<TraceShardBatch>(per_shard_cap);
+        trace_senders.push(ttx);
+        trace_receivers.push(trx);
+    }
     let mut log_senders = Vec::with_capacity(shard_count);
     let mut log_receivers = Vec::with_capacity(shard_count);
     for _ in 0..shard_count {
-        let (ttx, trx) = mpsc::channel::<TraceShardBatch>(per_shard_cap);
         let (ltx, lrx) = mpsc::channel::<LogShardBatch>(per_shard_cap);
-        trace_senders.push(ttx);
-        trace_receivers.push(trx);
         log_senders.push(ltx);
         log_receivers.push(lrx);
     }
@@ -1601,6 +1618,7 @@ fn init_ingest_routers(
     let ingest_tx = TraceIngestRouter {
         shards: trace_senders.into(),
         byte_budget: trace_budget,
+        exporter: exporter.clone(),
         cold_tap: cold_tap.clone(),
         metrics: Arc::clone(metrics),
     };
@@ -2059,9 +2077,7 @@ async fn start_with_config_path_inner(
     let exporter_handle = exporter_handle.with_reloadable_destinations(destinations_rx.clone());
     let exporter_metrics = Arc::clone(exporter_handle.metrics());
     let (cold_handle, cold_metrics, cold_task) = init_cold_tap(&cfg)?;
-    let shard_count = cfg
-        .ingress
-        .resolved_engine_shards(cfg.arena.max_trace_mem.as_u64());
+    let shard_count = cfg.resolved_shards();
     let listeners = bind_listeners(&cfg, shard_count)?;
     let (grpc_addr, http_addr, admin_addr) = (
         listeners.grpc_addr,
@@ -2070,8 +2086,13 @@ async fn start_with_config_path_inner(
     );
 
     let metrics = Arc::new(RuntimeMetrics::with_shards(shard_count));
-    let (ingest_tx, trace_rxs, log_ingest_tx, log_rxs) =
-        init_ingest_routers(&cfg, shard_count, cold_handle.clone(), &metrics);
+    let (ingest_tx, trace_rxs, log_ingest_tx, log_rxs) = init_ingest_routers(
+        &cfg,
+        shard_count,
+        &exporter_handle,
+        cold_handle.clone(),
+        &metrics,
+    );
     let (shutdown_tx, shutdown_rx) = watch::channel(false);
     let (engine_tx, engine_policy_rx, logs_tx, logs_cfg_rx) = build_policy_channels(&cfg);
     let initial_transform = LiveTransformSnapshot::build(&cfg)
@@ -4511,10 +4532,15 @@ mod tests {
 
     #[test]
     fn ingest_router_enforces_byte_budget_and_releases_on_drop() {
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        let _guard = rt.enter();
+        let (exp_handle, _exp_task) =
+            try_spawn_hot_exporter(&crate::config::HotExportConfig::default()).unwrap();
         let (tx, mut rx) = mpsc::channel::<TraceShardBatch>(64);
         let router = TraceIngestRouter {
             shards: vec![tx].into(),
             byte_budget: Arc::new(Semaphore::new(1024)),
+            exporter: exp_handle,
             cold_tap: None,
             metrics: Arc::new(RuntimeMetrics::with_shards(1)),
         };
@@ -4630,5 +4656,72 @@ name = "c1"
         router.folding_enabled.store(false, Ordering::Relaxed);
         assert!(router.try_send(Bytes::from_static(b"rr1")));
         assert!(router.try_send(Bytes::from_static(b"rr2")));
+    }
+
+    #[tokio::test]
+    async fn edge_profile_skips_trace_arena_and_passes_traces_through() {
+        let received = Arc::new(AtomicU64::new(0));
+        let received_srv = Arc::clone(&received);
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let collector_addr = listener.local_addr().unwrap();
+        let collector_task = tokio::spawn(async move {
+            while let Ok((stream, _)) = listener.accept().await {
+                let cnt = Arc::clone(&received_srv);
+                tokio::spawn(async move {
+                    let svc = service_fn(move |req: Request<Incoming>| {
+                        let cnt = Arc::clone(&cnt);
+                        async move {
+                            let _ = req.into_body().collect().await;
+                            cnt.fetch_add(1, Ordering::Relaxed);
+                            Ok::<_, Infallible>(
+                                Response::builder()
+                                    .status(StatusCode::OK)
+                                    .body(Full::new(Bytes::new()))
+                                    .unwrap(),
+                            )
+                        }
+                    });
+                    let _ = AutoServerBuilder::new(TokioExecutor::new())
+                        .serve_connection(TokioIo::new(stream), svc)
+                        .await;
+                });
+            }
+        });
+
+        let mut cfg = HallowConfig::default();
+        cfg.apply_edge_profile();
+        cfg.ingress.grpc_addr = SocketAddr::from(([127, 0, 0, 1], 0));
+        cfg.ingress.http_addr = SocketAddr::from(([127, 0, 0, 1], 0));
+        cfg.ingress.admin_addr = SocketAddr::from(([127, 0, 0, 1], 0));
+        cfg.hot_export.endpoint = format!("http://{collector_addr}/v1/traces");
+        cfg.hot_export.protocol = crate::config::ExportProtocol::Http;
+        cfg.hot_export.flush_interval =
+            crate::config::HumanDuration::from_duration(Duration::from_millis(50));
+
+        let srv = start(cfg).await.unwrap();
+        assert!(srv.engine_threads.is_empty());
+
+        // Send a trace over HTTP while arena.enabled == false -> forwarded directly to hot_export!
+        let mut span_bytes = Vec::new();
+        append_len_field(1, b"", &mut span_bytes);
+        let client =
+            crate::tls::build_http_client(&crate::config::ClientTlsConfig::default(), false)
+                .unwrap();
+        let req = Request::builder()
+            .method(Method::POST)
+            .uri(format!("http://{}/v1/traces", srv.http_addr))
+            .header(CONTENT_TYPE, "application/x-protobuf")
+            .body(Full::new(Bytes::from(span_bytes)))
+            .unwrap();
+        let resp = client.request(req).await.unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+
+        let deadline = Instant::now() + Duration::from_secs(3);
+        while received.load(Ordering::Relaxed) == 0 && Instant::now() < deadline {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        assert!(received.load(Ordering::Relaxed) >= 1);
+        srv.shutdown().await;
+        collector_task.abort();
     }
 }
