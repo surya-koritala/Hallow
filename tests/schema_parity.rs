@@ -809,6 +809,96 @@ fn core_config_enums_match_json_schema() {
         read_schema_enum(&schema, "DestinationConfig", Some("format")).unwrap(),
         BTreeSet::from(["", "json_each_row", "row_binary", "arrow_stream"])
     );
+    let expected_sasl = BTreeSet::from([
+        "",
+        "PLAIN",
+        "SCRAM-SHA-256",
+        "SCRAM-SHA-512",
+        "OAUTHBEARER",
+        "AWS_MSK_IAM",
+    ]);
+    assert_eq!(
+        read_schema_enum(&schema, "KafkaSourceConfig", Some("sasl_mechanism")).unwrap(),
+        expected_sasl
+    );
+    assert_eq!(
+        read_schema_enum(&schema, "DestinationConfig", Some("sasl_mechanism")).unwrap(),
+        expected_sasl
+    );
+}
+
+#[test]
+fn kafka_oauthbearer_and_aws_msk_iam_configs_match_json_schema() {
+    let schema = load_schema().expect("schema must parse");
+    let toml_cfg = r#"
+[sources.kafka]
+enabled = true
+brokers = ["b-1.cluster.kafka.us-east-1.amazonaws.com:9098"]
+topics = ["app-logs"]
+sasl_mechanism = "OAUTHBEARER"
+oauth_token_url = "https://idp.example.com/oauth2/token"
+oauth_client_id = "hallow-client"
+oauth_client_secret_env = "HALLOW_OAUTH_SECRET"
+oauth_scope = "kafka:read"
+oauth_token_env = ""
+aws_region = "us-east-1"
+aws_role_arn = "arn:aws:iam::123456789012:role/hallow-msk"
+
+[sources.kafka.oauth_extensions]
+logicalCluster = "lkc-12345"
+
+[destinations]
+enabled = true
+
+[[destinations.destinations]]
+name = "msk_sink"
+kind = "kafka"
+brokers = ["b-1.cluster.kafka.us-east-1.amazonaws.com:9098"]
+topic = "otel-logs"
+sasl_mechanism = "AWS_MSK_IAM"
+region = "us-east-1"
+aws_role_arn = "arn:aws:iam::123456789012:role/hallow-msk-writer"
+tls_enabled = true
+
+[[destinations.destinations]]
+name = "oauth_sink"
+kind = "kafka"
+brokers = ["broker.example.com:9093"]
+topic = "otel-oauth"
+sasl_mechanism = "OAUTHBEARER"
+oauth_token_url = "https://idp.example.com/oauth2/token"
+oauth_client_id = "hallow-writer"
+oauth_client_secret_env = "HALLOW_OAUTH_WRITER_SECRET"
+oauth_scope = "kafka:write"
+oauth_token_env = ""
+tls_enabled = true
+
+[destinations.destinations.oauth_extensions]
+identityPoolId = "pool-abc"
+"#;
+    HallowConfig::from_toml_str(toml_cfg)
+        .expect("Kafka OAUTHBEARER and AWS_MSK_IAM TOML must pass HallowConfig validation");
+    let parsed: toml::Value = toml::from_str(toml_cfg).expect("TOML must parse");
+    validate_toml_against_schema(&schema, &schema, &parsed, "")
+        .expect("Kafka OAUTHBEARER and AWS_MSK_IAM fields must match JSON Schema");
+
+    // Also verify `kind = "redpanda"` serde alias maps cleanly to DestinationKind::Kafka.
+    let rp_toml = r#"
+[destinations]
+enabled = true
+[[destinations.destinations]]
+name = "rp_sink"
+kind = "redpanda"
+brokers = ["127.0.0.1:9092"]
+topic = "rp-logs"
+sasl_mechanism = "AWS_MSK_IAM"
+region = "us-west-2"
+"#;
+    let rp_cfg = HallowConfig::from_toml_str(rp_toml).expect("redpanda alias must parse");
+    assert_eq!(
+        rp_cfg.destinations.destinations[0].kind,
+        DestinationKind::Kafka
+    );
 }
 
 #[test]

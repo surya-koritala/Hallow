@@ -1,15 +1,68 @@
-import { For, Show, createMemo, createSignal } from 'solid-js';
+import { For, Show, createMemo, createSignal, onMount } from 'solid-js';
 import {
   apiFetch,
   fmtDateTimeNs,
   fmtNumber,
   fmtTimestampNs,
   severityLabel,
+  type SavedLakeQuery,
   type SearchHit,
   type SearchReport,
   type SearchTimechartBucket,
 } from '../api';
 import { CopyButton, JsonCodeView, StructuredTailSummary } from '../components/CodeView';
+
+const SAVED_QUERIES_STORAGE_KEY = 'hallow_saved_queries_v1';
+
+function readLocalSavedQueries(): SavedLakeQuery[] {
+  try {
+    const raw = localStorage.getItem(SAVED_QUERIES_STORAGE_KEY);
+    if (!raw) return [];
+    const parsed = JSON.parse(raw) as unknown;
+    if (!Array.isArray(parsed)) return [];
+    return parsed.filter(
+      (item): item is SavedLakeQuery =>
+        Boolean(item) &&
+        typeof item === 'object' &&
+        typeof (item as SavedLakeQuery).id === 'string' &&
+        typeof (item as SavedLakeQuery).name === 'string',
+    );
+  } catch {
+    return [];
+  }
+}
+
+function writeLocalSavedQueries(queries: SavedLakeQuery[]): void {
+  try {
+    localStorage.setItem(SAVED_QUERIES_STORAGE_KEY, JSON.stringify(queries));
+  } catch {
+    // Ignore restricted storage contexts
+  }
+}
+
+function escapeCsvCell(raw: unknown): string {
+  if (raw === null || raw === undefined) return '';
+  const str = String(raw);
+  if (str.includes(',') || str.includes('"') || str.includes('\n') || str.includes('\r')) {
+    return `"${str.replaceAll('"', '""')}"`;
+  }
+  return str;
+}
+
+function toRfc4180Csv(
+  headers: readonly string[],
+  rows: readonly (readonly unknown[])[],
+): string {
+  const lines: string[] = [headers.map(escapeCsvCell).join(',')];
+  for (const row of rows) {
+    lines.push(row.map(escapeCsvCell).join(','));
+  }
+  return `${lines.join('\r\n')}\r\n`;
+}
+
+function safeIsoFilenameTimestamp(): string {
+  return `${new Date().toISOString().replace(/[:.]/g, '-').slice(0, 19)}Z`;
+}
 
 export interface SearchViewProps {
   mode?: () => 'leader' | 'standalone';
@@ -107,6 +160,144 @@ export default function SearchView(props: SearchViewProps) {
   const [error, setError] = createSignal<string | null>(null);
   const [report, setReport] = createSignal<SearchReport | null>(null);
   const [selectedHit, setSelectedHit] = createSignal<SearchHit | null>(null);
+  const [resultsTab, setResultsTab] = createSignal<'hits' | 'stats'>('hits');
+
+  // Saved Lake Queries state
+  const [savedQueries, setSavedQueries] = createSignal<SavedLakeQuery[]>([]);
+  const [savePopoverOpen, setSavePopoverOpen] = createSignal(false);
+  const [saveQueryName, setSaveQueryName] = createSignal('');
+  const [saveNameError, setSaveNameError] = createSignal<string | null>(null);
+  const [savingQuery, setSavingQuery] = createSignal(false);
+  let saveNameInputRef: HTMLInputElement | undefined;
+  let saveTriggerBtnRef: HTMLButtonElement | undefined;
+
+  onMount(() => {
+    void (async () => {
+      try {
+        const res = await apiFetch<{ queries: SavedLakeQuery[] }>('/api/v1/search/saved');
+        setSavedQueries(res.queries ?? []);
+      } catch {
+        setSavedQueries(readLocalSavedQueries());
+      }
+    })();
+  });
+
+  function openSavePopover() {
+    setSaveNameError(null);
+    if (!saveQueryName().trim()) {
+      const q = pipeQuery().trim();
+      const suggested = q
+        ? q.slice(0, 32).replace(/\s+/g, ' ')
+        : `${signal()} · ${service().trim() || 'all'}`;
+      setSaveQueryName(suggested);
+    }
+    setSavePopoverOpen(true);
+    queueMicrotask(() => {
+      saveNameInputRef?.focus();
+      saveNameInputRef?.select();
+    });
+  }
+
+  function closeSavePopover(restoreFocus = false) {
+    setSavePopoverOpen(false);
+    setSaveNameError(null);
+    if (restoreFocus) {
+      saveTriggerBtnRef?.focus();
+    }
+  }
+
+  async function saveCurrentQuery() {
+    const trimmedName = saveQueryName().trim();
+    if (!trimmedName) {
+      setSaveNameError('Enter a name for this saved query.');
+      saveNameInputRef?.focus();
+      return;
+    }
+    setSaveNameError(null);
+    setSavingQuery(true);
+
+    const normalizedSignal: 'logs' | 'traces' | 'metrics' =
+      signal() === 'traces' || signal() === 'metrics'
+        ? (signal() as 'traces' | 'metrics')
+        : 'logs';
+    const payload = {
+      name: trimmedName,
+      query: pipeQuery().trim(),
+      source: source().trim(),
+      signal: normalizedSignal,
+      distributed: distributed(),
+    };
+
+    try {
+      const res = await apiFetch<{ queries: SavedLakeQuery[]; saved: SavedLakeQuery }>(
+        '/api/v1/search/saved',
+        {
+          method: 'POST',
+          body: JSON.stringify(payload),
+        },
+      );
+      const next = res.queries ?? [res.saved, ...savedQueries()];
+      setSavedQueries(next);
+      setSaveQueryName('');
+      closeSavePopover(true);
+      props.onNotify(`Saved query "${trimmedName}"`);
+    } catch {
+      const now = Date.now();
+      const slug = trimmedName
+        .toLowerCase()
+        .replace(/[^a-z0-9]+/g, '-')
+        .replace(/^-+|-+$/g, '')
+        .slice(0, 40);
+      const localSaved: SavedLakeQuery = {
+        id: `${slug || 'query'}-${now}`,
+        name: trimmedName,
+        query: payload.query,
+        source: payload.source,
+        signal: payload.signal,
+        distributed: payload.distributed,
+        created_at_ms: now,
+      };
+      const existing = savedQueries().filter(
+        (item) => item.name.toLowerCase() !== trimmedName.toLowerCase(),
+      );
+      const next = [localSaved, ...existing];
+      setSavedQueries(next);
+      writeLocalSavedQueries(next);
+      setSaveQueryName('');
+      closeSavePopover(true);
+      props.onNotify(`Saved query "${trimmedName}" locally`);
+    } finally {
+      setSavingQuery(false);
+    }
+  }
+
+  function applySavedQuery(saved: SavedLakeQuery) {
+    setPipeQuery(saved.query);
+    if (saved.source.trim()) {
+      setSource(saved.source);
+    }
+    setSignal(saved.signal);
+    setDistributed(Boolean(saved.distributed));
+    setError(null);
+    void runSearch(0);
+  }
+
+  async function deleteSavedQuery(saved: SavedLakeQuery) {
+    try {
+      const res = await apiFetch<{ queries: SavedLakeQuery[] }>(
+        `/api/v1/search/saved?id=${encodeURIComponent(saved.id)}`,
+        { method: 'DELETE' },
+      );
+      const next = res.queries ?? savedQueries().filter((item) => item.id !== saved.id);
+      setSavedQueries(next);
+      props.onNotify(`Deleted saved query "${saved.name}"`);
+    } catch {
+      const next = savedQueries().filter((item) => item.id !== saved.id);
+      setSavedQueries(next);
+      writeLocalSavedQueries(next);
+      props.onNotify(`Deleted saved query "${saved.name}"`);
+    }
+  }
 
   async function runSearch(nextOffset: number) {
     if (!source().trim()) {
@@ -140,7 +331,7 @@ export default function SearchView(props: SearchViewProps) {
           top_k: 20,
         }),
       });
-      setReport({
+      const normalized: SearchReport = {
         ...res,
         hits: res.hits ?? [],
         buckets: res.buckets ?? [],
@@ -148,8 +339,14 @@ export default function SearchView(props: SearchViewProps) {
         timeline: res.timeline ?? [],
         distributed: Boolean(res.distributed),
         workers_queried: res.workers_queried ?? 0,
-      });
-      setSelectedHit(res.hits?.[0] ?? null);
+      };
+      setReport(normalized);
+      setSelectedHit(normalized.hits[0] ?? null);
+      if (normalized.stats_rows.length > 0) {
+        setResultsTab('stats');
+      } else {
+        setResultsTab('hits');
+      }
       const distNote = res.distributed
         ? ` across ${res.workers_queried} worker${res.workers_queried === 1 ? '' : 's'}`
         : '';
@@ -206,6 +403,148 @@ export default function SearchView(props: SearchViewProps) {
     const showStandaloneCount = !seenVal.has('count');
     return { groupCols, valueCols, showStandaloneCount };
   });
+
+  const hasExportableResults = createMemo(() => {
+    const r = report();
+    if (!r) return false;
+    return r.hits.length > 0 || r.stats_rows.length > 0;
+  });
+
+  const exportingStats = createMemo(() => {
+    const r = report();
+    if (!r || r.stats_rows.length === 0) return false;
+    return resultsTab() === 'stats' || r.hits.length === 0;
+  });
+
+  function triggerBlobDownload(filename: string, content: string, mime: string) {
+    const blob = new Blob([content], { type: mime });
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement('a');
+    a.href = url;
+    a.download = filename;
+    document.body.appendChild(a);
+    a.click();
+    a.remove();
+    window.setTimeout(() => URL.revokeObjectURL(url), 0);
+  }
+
+  function exportResults(format: 'csv' | 'json') {
+    const r = report();
+    if (!r || (r.hits.length === 0 && r.stats_rows.length === 0)) return;
+
+    const sig = signal();
+    const filename = `hallow-search-${sig}-${safeIsoFilenameTimestamp()}.${format}`;
+
+    if (exportingStats()) {
+      const cols = statsColumns();
+      const headers = [
+        ...cols.groupCols,
+        ...(cols.showStandaloneCount ? ['count'] : []),
+        ...cols.valueCols,
+      ];
+
+      if (format === 'csv') {
+        const rows = r.stats_rows.map((row) => [
+          ...cols.groupCols.map((k) => row.group_keys?.[k] ?? ''),
+          ...(cols.showStandaloneCount ? [row.count] : []),
+          ...cols.valueCols.map((k) => (k in (row.values ?? {}) ? row.values[k] : '')),
+        ]);
+        triggerBlobDownload(filename, toRfc4180Csv(headers, rows), 'text/csv;charset=utf-8');
+      } else {
+        const objects = r.stats_rows.map((row) => {
+          const obj: Record<string, string | number | null> = {};
+          for (const k of cols.groupCols) {
+            obj[k] = row.group_keys?.[k] ?? '';
+          }
+          if (cols.showStandaloneCount) {
+            obj.count = row.count;
+          }
+          for (const k of cols.valueCols) {
+            obj[k] = k in (row.values ?? {}) ? row.values[k] : null;
+          }
+          return obj;
+        });
+        triggerBlobDownload(
+          filename,
+          `${JSON.stringify(objects, null, 2)}\n`,
+          'application/json;charset=utf-8',
+        );
+      }
+
+      props.onNotify(
+        `Exported ${r.stats_rows.length} stats ${r.stats_rows.length === 1 ? 'row' : 'rows'} to ${filename}`,
+      );
+      return;
+    }
+
+    const hitHeaders = [
+      'timestamp_ns',
+      'timestamp_utc',
+      'service',
+      'severity',
+      'body',
+      'trace_id',
+      'span_name',
+      'duration_ms',
+      'metric_name',
+      'metric_value',
+      'file',
+    ] as const;
+
+    const mapHit = (hit: SearchHit) => {
+      const tsUtc =
+        Number.isFinite(hit.timestamp_ns) && hit.timestamp_ns > 0
+          ? new Date(Math.floor(hit.timestamp_ns / 1_000_000)).toISOString()
+          : '';
+      const sev =
+        hit.signal === 'logs'
+          ? hit.severity_text || severityLabel(hit.severity_number).label
+          : hit.severity_text || (hit.signal === 'traces' ? (hit.status_code === 2 ? 'ERR' : 'OK') : '');
+      const durationMs =
+        hit.duration_ns > 0 ? Number((hit.duration_ns / 1_000_000).toFixed(3)) : null;
+      return {
+        timestamp_ns: hit.timestamp_ns,
+        timestamp_utc: tsUtc,
+        service: hit.service_name ?? '',
+        severity: sev,
+        body: hit.body ?? '',
+        trace_id: hit.trace_id ?? '',
+        span_name: hit.span_name ?? '',
+        duration_ms: durationMs,
+        metric_name: hit.metric_name ?? '',
+        metric_value: hit.metric_value ?? null,
+        file: hit.source_file ?? '',
+      };
+    };
+
+    const mapped = r.hits.map(mapHit);
+    if (format === 'csv') {
+      const rows = mapped.map((m) => [
+        m.timestamp_ns,
+        m.timestamp_utc,
+        m.service,
+        m.severity,
+        m.body,
+        m.trace_id,
+        m.span_name,
+        m.duration_ms ?? '',
+        m.metric_name,
+        m.metric_value ?? '',
+        m.file,
+      ]);
+      triggerBlobDownload(filename, toRfc4180Csv(hitHeaders, rows), 'text/csv;charset=utf-8');
+    } else {
+      triggerBlobDownload(
+        filename,
+        `${JSON.stringify(mapped, null, 2)}\n`,
+        'application/json;charset=utf-8',
+      );
+    }
+
+    props.onNotify(
+      `Exported ${r.hits.length} ${r.hits.length === 1 ? 'hit' : 'hits'} to ${filename}`,
+    );
+  }
 
   // Interactive SVG Timechart geometry
   const timechartModel = createMemo(() => {
@@ -435,7 +774,78 @@ export default function SearchView(props: SearchViewProps) {
                     value={pipeQuery()}
                     onInput={(e) => setPipeQuery(e.currentTarget.value)}
                   />
+                  <button
+                    ref={saveTriggerBtnRef}
+                    type="button"
+                    class="btn btn-xs pipe-bar-save-btn"
+                    aria-expanded={savePopoverOpen()}
+                    aria-controls="ls-save-popover"
+                    onClick={() =>
+                      savePopoverOpen() ? closeSavePopover(false) : openSavePopover()
+                    }
+                  >
+                    Save Query
+                  </button>
                 </div>
+
+                <Show when={savePopoverOpen()}>
+                  <div
+                    id="ls-save-popover"
+                    class="save-query-popover"
+                    role="region"
+                    aria-label="Save current query"
+                  >
+                    <label for="ls-save-name" class="sr-only">
+                      Saved query name
+                    </label>
+                    <input
+                      ref={saveNameInputRef}
+                      id="ls-save-name"
+                      type="text"
+                      class="input save-query-input"
+                      maxlength="120"
+                      placeholder="Query name (e.g. Checkout 5xx Spike)"
+                      aria-invalid={saveNameError() ? 'true' : undefined}
+                      value={saveQueryName()}
+                      onInput={(e) => {
+                        setSaveQueryName(e.currentTarget.value);
+                        if (saveNameError()) setSaveNameError(null);
+                      }}
+                      onKeyDown={(e) => {
+                        if (e.key === 'Enter') {
+                          e.preventDefault();
+                          void saveCurrentQuery();
+                        } else if (e.key === 'Escape') {
+                          e.preventDefault();
+                          closeSavePopover(true);
+                        }
+                      }}
+                    />
+                    <button
+                      type="button"
+                      class="btn btn-primary btn-xs"
+                      disabled={savingQuery()}
+                      onClick={() => void saveCurrentQuery()}
+                    >
+                      {savingQuery() ? 'Saving…' : 'Save'}
+                    </button>
+                    <button
+                      type="button"
+                      class="btn btn-ghost btn-xs"
+                      onClick={() => closeSavePopover(true)}
+                    >
+                      Cancel
+                    </button>
+                    <Show when={saveNameError()}>
+                      {(msg) => (
+                        <span class="field-error" style="flex-basis: 100%">
+                          {msg()}
+                        </span>
+                      )}
+                    </Show>
+                  </div>
+                </Show>
+
                 <div class="preset-chips" aria-label="Starter pipe query presets">
                   <span class="muted" style="font-size: 11px">
                     Presets:
@@ -462,6 +872,38 @@ export default function SearchView(props: SearchViewProps) {
                     </button>
                   </Show>
                 </div>
+
+                <Show when={savedQueries().length > 0}>
+                  <div class="saved-strip" aria-label="Saved lake queries">
+                    <span class="muted" style="font-size: 11px">
+                      Saved Queries:
+                    </span>
+                    <For each={savedQueries()}>
+                      {(q) => (
+                        <div class="saved-chip">
+                          <button
+                            type="button"
+                            class="saved-chip-load"
+                            disabled={busy()}
+                            title={`${q.query || '(filter query)'} · ${q.source}`}
+                            onClick={() => applySavedQuery(q)}
+                          >
+                            <span class="saved-chip-name">{q.name}</span>
+                            <span class="saved-chip-sig">{q.signal}</span>
+                          </button>
+                          <button
+                            type="button"
+                            class="saved-chip-del"
+                            aria-label={`Delete saved query ${q.name}`}
+                            onClick={() => void deleteSavedQuery(q)}
+                          >
+                            ×
+                          </button>
+                        </div>
+                      )}
+                    </For>
+                  </div>
+                </Show>
               </div>
 
               <div class="two-col">
@@ -934,23 +1376,280 @@ export default function SearchView(props: SearchViewProps) {
         )}
       </Show>
 
-      {/* Pipe Stats Aggregation Table */}
-      <Show when={(report()?.stats_rows?.length ?? 0) > 0}>
-        <section class="panel" aria-labelledby="stats-table-heading">
+      {/* Legacy group_by Bucket Breakdown */}
+      <Show when={(report()?.buckets?.length ?? 0) > 0}>
+        <section class="panel" aria-labelledby="buckets-heading">
           <div class="panel-head">
-            <h3 id="stats-table-heading" class="panel-title">
-              Stats Aggregation ({report()?.stats_rows.length}{' '}
-              {(report()?.stats_rows.length ?? 0) === 1 ? 'row' : 'rows'})
+            <h3 id="buckets-heading" class="panel-title">
+              Aggregation Breakdown (group_by = {groupBy() || 'bucket'})
             </h3>
-            <span class="muted">Computed via Pipe Query Language streaming reducers</span>
+            <span class="muted">{report()?.buckets.length} buckets</span>
           </div>
+          <div class="panel-body" style="gap: 6px">
+            <For each={report()?.buckets ?? []}>
+              {(bucket) => {
+                const pct = () => Math.max(2, Math.round((bucket.count / maxBucketCount()) * 100));
+                return (
+                  <div style="display: grid; grid-template-columns: minmax(90px, 220px) 1fr auto; gap: 10px; align-items: center; font-size: 12px">
+                    <span class="mono" style="overflow: hidden; text-overflow: ellipsis; white-space: nowrap">
+                      {bucket.key}
+                    </span>
+                    <div style="height: 8px; border-radius: 999px; background: var(--bg-subtle); overflow: hidden">
+                      <div
+                        style={`height: 100%; width: ${pct()}%; background: var(--info); border-radius: 999px`}
+                      />
+                    </div>
+                    <span class="num muted" style="text-align: end">
+                      {fmtNumber(bucket.count)}
+                    </span>
+                  </div>
+                );
+              }}
+            </For>
+          </div>
+        </section>
+      </Show>
+
+      {/* Search Results Panel (Stats / Hits + RFC 4180 CSV & JSON Export) */}
+      <section class="panel" aria-labelledby="search-results-heading">
+        <div class="panel-head">
+          <div class="row" style="gap: 10px">
+            <h3 id="search-results-heading" class="panel-title">
+              Search Results
+            </h3>
+            <Show when={(report()?.stats_rows?.length ?? 0) > 0}>
+              <div class="segmented" role="group" aria-label="Results view">
+                <button
+                  type="button"
+                  class="seg-btn"
+                  aria-pressed={resultsTab() === 'stats'}
+                  onClick={() => setResultsTab('stats')}
+                >
+                  Stats ({report()?.stats_rows.length ?? 0})
+                </button>
+                <button
+                  type="button"
+                  class="seg-btn"
+                  aria-pressed={resultsTab() === 'hits'}
+                  onClick={() => setResultsTab('hits')}
+                >
+                  Hits ({report()?.hits.length ?? 0})
+                </button>
+              </div>
+            </Show>
+          </div>
+
+          <div class="cluster" style="gap: 6px">
+            <button
+              type="button"
+              class="btn btn-xs"
+              disabled={!hasExportableResults()}
+              onClick={() => exportResults('csv')}
+            >
+              Export CSV
+            </button>
+            <button
+              type="button"
+              class="btn btn-xs"
+              disabled={!hasExportableResults()}
+              onClick={() => exportResults('json')}
+            >
+              Export JSON
+            </button>
+          </div>
+        </div>
+
+        <Show
+          when={(report()?.stats_rows?.length ?? 0) > 0 && resultsTab() === 'stats'}
+          fallback={
+            <div class="tail-split" style="border: 0; border-radius: 0">
+              <div
+                tabindex="0"
+                role="region"
+                aria-labelledby="lake-results-caption"
+                class="table-region"
+                style="max-block-size: min(560px, 68vh); border-inline-end: 1px solid var(--line)"
+              >
+                <Show
+                  when={(report()?.hits?.length ?? 0) > 0}
+                  fallback={
+                    <div class="empty">
+                      <Show
+                        when={report()}
+                        fallback={
+                          <>
+                            Enter a Cold Lake archive URI (e.g. <code>file:///tmp/hallow-cold</code> or{' '}
+                            <code>s3://bucket/hallow</code>) and click <strong>Search Cold Lake</strong>.
+                          </>
+                        }
+                      >
+                        {(r) => (
+                          <>
+                            Scanned {fmtNumber(r().rows_scanned)} rows across{' '}
+                            {fmtNumber(r().files_scanned)} files with{' '}
+                            {r().stats_rows.length > 0 || r().timeline.length > 0
+                              ? 'aggregated pipe results available in Stats / Timechart.'
+                              : '0 matching rows.'}
+                          </>
+                        )}
+                      </Show>
+                    </div>
+                  }
+                >
+                  <table>
+                    <caption id="lake-results-caption" class="sr-only">
+                      Cold Lake Search Results
+                    </caption>
+                    <thead>
+                      <tr>
+                        <th scope="col">Timestamp (UTC)</th>
+                        <th scope="col">Signal</th>
+                        <th scope="col">Severity</th>
+                        <th scope="col">Service</th>
+                        <th scope="col">Summary</th>
+                      </tr>
+                    </thead>
+                    <tbody>
+                      <For each={report()?.hits ?? []}>
+                        {(hit) => {
+                          const sev = severityLabel(hit.severity_number);
+                          const isSel = () => selectedHit() === hit;
+                          return (
+                            <tr
+                              style={
+                                isSel()
+                                  ? 'background: var(--bg-hover); cursor: pointer'
+                                  : 'cursor: pointer'
+                              }
+                              onClick={() => setSelectedHit(hit)}
+                            >
+                              <th
+                                scope="row"
+                                class="num muted"
+                                style="font-weight: 400"
+                                title={fmtDateTimeNs(hit.timestamp_ns)}
+                              >
+                                {fmtTimestampNs(hit.timestamp_ns)}
+                              </th>
+                              <td>
+                                <span class="tag">{hit.signal}</span>
+                              </td>
+                              <td>
+                                <Show
+                                  when={hit.signal === 'logs'}
+                                  fallback={
+                                    <span
+                                      class={`tag ${hit.status_code === 2 ? 'tag-danger' : 'tag-ok'}`}
+                                    >
+                                      {hit.status_code === 2 ? 'ERR' : 'OK'}
+                                    </span>
+                                  }
+                                >
+                                  <span class={`tag tag-${sev.tone}`}>
+                                    {hit.severity_text || sev.label}
+                                  </span>
+                                </Show>
+                              </td>
+                              <td class="num">{hit.service_name}</td>
+                              <td style="max-inline-size: 420px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap">
+                                <Show
+                                  when={hit.signal === 'logs'}
+                                  fallback={
+                                    <span class="num">
+                                      {hit.signal === 'metrics'
+                                        ? `${hit.metric_name ?? ''}=${hit.metric_value ?? ''}`
+                                        : hit.span_name}
+                                    </span>
+                                  }
+                                >
+                                  <StructuredTailSummary body={hit.body} />
+                                </Show>
+                              </td>
+                            </tr>
+                          );
+                        }}
+                      </For>
+                    </tbody>
+                  </table>
+                </Show>
+              </div>
+
+              <aside class="inspector-pane" aria-label="Selected cold lake record">
+                <Show
+                  when={selectedHit()}
+                  fallback={
+                    <div class="empty">
+                      Select any search hit to inspect attributes, trace ID, and source Parquet file.
+                    </div>
+                  }
+                >
+                  {(hit) => (
+                    <>
+                      <div class="between">
+                        <span class="panel-title">{hit().service_name}</span>
+                        <CopyButton text={() => hit().body || hit().span_name} label="Copy body" />
+                      </div>
+                      <div class="kv-grid">
+                        <span class="kv-k">timestamp</span>
+                        <span class="kv-v">{fmtDateTimeNs(hit().timestamp_ns)}</span>
+                        <span class="kv-k">signal</span>
+                        <span class="kv-v">{hit().signal}</span>
+                        <Show when={hit().trace_id}>
+                          <span class="kv-k">trace_id</span>
+                          <span class="kv-v">{hit().trace_id}</span>
+                        </Show>
+                        <Show when={hit().span_id}>
+                          <span class="kv-k">span_id</span>
+                          <span class="kv-v">{hit().span_id}</span>
+                        </Show>
+                        <Show when={hit().signal === 'traces'}>
+                          <span class="kv-k">duration</span>
+                          <span class="kv-v">{(hit().duration_ns / 1_000_000).toFixed(2)} ms</span>
+                        </Show>
+                        <Show when={hit().signal === 'metrics' && hit().metric_name}>
+                          <span class="kv-k">metric</span>
+                          <span class="kv-v">
+                            {hit().metric_name} = {hit().metric_value ?? '—'}
+                          </span>
+                        </Show>
+                        <span class="kv-k">source_file</span>
+                        <span class="kv-v" style="word-break: break-all">
+                          {hit().source_file}
+                        </span>
+                      </div>
+                      <Show when={hit().body}>
+                        <div>
+                          <div class="muted" style="margin-block-end: 6px">
+                            Record Body
+                          </div>
+                          <JsonCodeView code={hit().body} copyable />
+                        </div>
+                      </Show>
+                      <Show when={hit().attributes_json && hit().attributes_json !== '{}'}>
+                        <div>
+                          <div class="muted" style="margin-block-end: 6px">
+                            Attributes
+                          </div>
+                          <JsonCodeView code={hit().attributes_json} copyable />
+                        </div>
+                      </Show>
+                    </>
+                  )}
+                </Show>
+              </aside>
+            </div>
+          }
+        >
           <div
             tabindex="0"
             role="region"
-            aria-labelledby="stats-table-heading"
+            aria-labelledby="stats-table-caption"
             class="table-region"
           >
             <table>
+              <caption id="stats-table-caption" class="sr-only">
+                Stats Aggregation ({report()?.stats_rows.length ?? 0} rows)
+              </caption>
               <thead>
                 <tr>
                   <Show
@@ -1011,220 +1710,8 @@ export default function SearchView(props: SearchViewProps) {
               </tbody>
             </table>
           </div>
-        </section>
-      </Show>
-
-      {/* Legacy group_by Bucket Breakdown */}
-      <Show when={(report()?.buckets?.length ?? 0) > 0}>
-        <section class="panel" aria-labelledby="buckets-heading">
-          <div class="panel-head">
-            <h3 id="buckets-heading" class="panel-title">
-              Aggregation Breakdown (group_by = {groupBy() || 'bucket'})
-            </h3>
-            <span class="muted">{report()?.buckets.length} buckets</span>
-          </div>
-          <div class="panel-body" style="gap: 6px">
-            <For each={report()?.buckets ?? []}>
-              {(bucket) => {
-                const pct = () => Math.max(2, Math.round((bucket.count / maxBucketCount()) * 100));
-                return (
-                  <div style="display: grid; grid-template-columns: minmax(140px, 240px) 1fr 90px; gap: 10px; align-items: center; font-size: 12px">
-                    <span class="mono" style="overflow: hidden; text-overflow: ellipsis; white-space: nowrap">
-                      {bucket.key}
-                    </span>
-                    <div style="height: 8px; border-radius: 999px; background: var(--bg-subtle); overflow: hidden">
-                      <div
-                        style={`height: 100%; width: ${pct()}%; background: var(--info); border-radius: 999px`}
-                      />
-                    </div>
-                    <span class="num muted" style="text-align: end">
-                      {fmtNumber(bucket.count)}
-                    </span>
-                  </div>
-                );
-              }}
-            </For>
-          </div>
-        </section>
-      </Show>
-
-      {/* Paginated Hits Table + Record Inspector */}
-      <div class="tail-split">
-        <div
-          tabindex="0"
-          role="region"
-          aria-labelledby="lake-results-caption"
-          class="table-region"
-          style="max-block-size: min(560px, 68vh); border-inline-end: 1px solid var(--line)"
-        >
-          <Show
-            when={(report()?.hits?.length ?? 0) > 0}
-            fallback={
-              <div class="empty">
-                <Show
-                  when={report()}
-                  fallback={
-                    <>
-                      Enter a Cold Lake archive URI (e.g. <code>file:///tmp/hallow-cold</code> or{' '}
-                      <code>s3://bucket/hallow</code>) and click <strong>Search Cold Lake</strong>.
-                    </>
-                  }
-                >
-                  {(r) => (
-                    <>
-                      Scanned {fmtNumber(r().rows_scanned)} rows across{' '}
-                      {fmtNumber(r().files_scanned)} files with{' '}
-                      {r().stats_rows.length > 0 || r().timeline.length > 0
-                        ? 'aggregated pipe results shown above.'
-                        : '0 matching rows.'}
-                    </>
-                  )}
-                </Show>
-              </div>
-            }
-          >
-            <table>
-              <caption id="lake-results-caption" class="sr-only">
-                Cold Lake Search Results
-              </caption>
-              <thead>
-                <tr>
-                  <th scope="col">Timestamp (UTC)</th>
-                  <th scope="col">Signal</th>
-                  <th scope="col">Severity</th>
-                  <th scope="col">Service</th>
-                  <th scope="col">Summary</th>
-                </tr>
-              </thead>
-              <tbody>
-                <For each={report()?.hits ?? []}>
-                  {(hit) => {
-                    const sev = severityLabel(hit.severity_number);
-                    const isSel = () => selectedHit() === hit;
-                    return (
-                      <tr
-                        style={
-                          isSel()
-                            ? 'background: var(--bg-hover); cursor: pointer'
-                            : 'cursor: pointer'
-                        }
-                        onClick={() => setSelectedHit(hit)}
-                      >
-                        <th
-                          scope="row"
-                          class="num muted"
-                          style="font-weight: 400"
-                          title={fmtDateTimeNs(hit.timestamp_ns)}
-                        >
-                          {fmtTimestampNs(hit.timestamp_ns)}
-                        </th>
-                        <td>
-                          <span class="tag">{hit.signal}</span>
-                        </td>
-                        <td>
-                          <Show
-                            when={hit.signal === 'logs'}
-                            fallback={
-                              <span
-                                class={`tag ${hit.status_code === 2 ? 'tag-danger' : 'tag-ok'}`}
-                              >
-                                {hit.status_code === 2 ? 'ERR' : 'OK'}
-                              </span>
-                            }
-                          >
-                            <span class={`tag tag-${sev.tone}`}>
-                              {hit.severity_text || sev.label}
-                            </span>
-                          </Show>
-                        </td>
-                        <td class="num">{hit.service_name}</td>
-                        <td style="max-inline-size: 420px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap">
-                          <Show
-                            when={hit.signal === 'logs'}
-                            fallback={
-                              <span class="num">
-                                {hit.signal === 'metrics'
-                                  ? `${hit.metric_name ?? ''}=${hit.metric_value ?? ''}`
-                                  : hit.span_name}
-                              </span>
-                            }
-                          >
-                            <StructuredTailSummary body={hit.body} />
-                          </Show>
-                        </td>
-                      </tr>
-                    );
-                  }}
-                </For>
-              </tbody>
-            </table>
-          </Show>
-        </div>
-
-        <aside class="inspector-pane" aria-label="Selected cold lake record">
-          <Show
-            when={selectedHit()}
-            fallback={
-              <div class="empty">
-                Select any search hit to inspect attributes, trace ID, and source Parquet file.
-              </div>
-            }
-          >
-            {(hit) => (
-              <>
-                <div class="between">
-                  <span class="panel-title">{hit().service_name}</span>
-                  <CopyButton text={() => hit().body || hit().span_name} label="Copy body" />
-                </div>
-                <div class="kv-grid">
-                  <span class="kv-k">timestamp</span>
-                  <span class="kv-v">{fmtDateTimeNs(hit().timestamp_ns)}</span>
-                  <span class="kv-k">signal</span>
-                  <span class="kv-v">{hit().signal}</span>
-                  <Show when={hit().trace_id}>
-                    <span class="kv-k">trace_id</span>
-                    <span class="kv-v">{hit().trace_id}</span>
-                  </Show>
-                  <Show when={hit().span_id}>
-                    <span class="kv-k">span_id</span>
-                    <span class="kv-v">{hit().span_id}</span>
-                  </Show>
-                  <Show when={hit().signal === 'traces'}>
-                    <span class="kv-k">duration</span>
-                    <span class="kv-v">{(hit().duration_ns / 1_000_000).toFixed(2)} ms</span>
-                  </Show>
-                  <Show when={hit().signal === 'metrics' && hit().metric_name}>
-                    <span class="kv-k">metric</span>
-                    <span class="kv-v">
-                      {hit().metric_name} = {hit().metric_value ?? '—'}
-                    </span>
-                  </Show>
-                  <span class="kv-k">source_file</span>
-                  <span class="kv-v" style="word-break: break-all">
-                    {hit().source_file}
-                  </span>
-                </div>
-                <Show when={hit().body}>
-                  <div>
-                    <div class="muted" style="margin-block-end: 6px">
-                      Record Body
-                    </div>
-                    <JsonCodeView code={hit().body} copyable />
-                  </div>
-                </Show>
-                <Show when={hit().attributes_json && hit().attributes_json !== '{}'}>
-                  <div>
-                    <div class="muted" style="margin-block-end: 6px">
-                      Attributes
-                    </div>
-                    <JsonCodeView code={hit().attributes_json} copyable />
-                  </div>
-                </Show>
-              </>
-            )}
-          </Show>
-        </aside>
-      </div>
+        </Show>
+      </section>
     </section>
   );
 }

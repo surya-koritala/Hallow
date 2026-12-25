@@ -951,19 +951,10 @@ impl HallowConfig {
                 self.sources.files.tail_workers
             ));
         }
-        if !matches!(
-            self.sources
-                .kafka
-                .sasl_mechanism
-                .trim()
-                .to_ascii_uppercase()
-                .as_str(),
-            "" | "PLAIN" | "SCRAM-SHA-256" | "SCRAM-SHA-512" | "SCRAM256" | "SCRAM512"
-        ) {
-            errors.push(format!(
-                "sources.kafka.sasl_mechanism ('{}') must be PLAIN, SCRAM-SHA-256, or SCRAM-SHA-512",
-                self.sources.kafka.sasl_mechanism
-            ));
+        if let Err(err) =
+            crate::kafka_auth::SaslMechanism::parse(&self.sources.kafka.sasl_mechanism)
+        {
+            errors.push(format!("sources.kafka.sasl_mechanism: {err}"));
         }
         if let Err(err) = self.io_uring.validate() {
             errors.push(err);
@@ -1486,22 +1477,78 @@ impl HallowConfig {
         }
     }
 
-    fn validate_sources(&self, errors: &mut Vec<String>) {
-        let s = &self.sources;
-        if s.kafka.enabled && (s.kafka.brokers.is_empty() || s.kafka.topics.is_empty()) {
+    fn validate_kafka_source(&self, errors: &mut Vec<String>) {
+        let k = &self.sources.kafka;
+        if k.enabled && (k.brokers.is_empty() || k.topics.is_empty()) {
             errors.push(
                 "sources.kafka requires non-empty brokers and topics when enabled".to_owned(),
             );
         }
-        if s.kafka.enabled
-            && s.kafka.value_format.trim().eq_ignore_ascii_case("avro")
-            && !is_valid_http_endpoint(&s.kafka.schema_registry_url)
+        if k.enabled
+            && k.value_format.trim().eq_ignore_ascii_case("avro")
+            && !is_valid_http_endpoint(&k.schema_registry_url)
         {
             errors.push(
                 "sources.kafka.schema_registry_url must be a valid http:// or https:// URL when value_format = \"avro\""
                     .to_owned(),
             );
         }
+        let kafka_oauth_url = k.oauth_token_url.trim();
+        if !kafka_oauth_url.is_empty() && !is_valid_http_endpoint(kafka_oauth_url) {
+            errors.push(format!(
+                "sources.kafka.oauth_token_url ('{kafka_oauth_url}') must be a valid http:// or https:// URL"
+            ));
+        }
+        if let Ok(mech) = crate::kafka_auth::SaslMechanism::parse(&k.sasl_mechanism) {
+            if k.enabled && mech == crate::kafka_auth::SaslMechanism::OAuthBearer {
+                let has_static = !k.oauth_token_env.trim().is_empty()
+                    || !k.sasl_password_env.trim().is_empty()
+                    || !k.sasl_password.trim().is_empty();
+                let has_oauth_url = !kafka_oauth_url.is_empty();
+                if has_oauth_url
+                    && (k.oauth_client_id.trim().is_empty()
+                        || k.oauth_client_secret_env.trim().is_empty())
+                {
+                    errors.push(
+                        "sources.kafka OAUTHBEARER with oauth_token_url requires non-empty oauth_client_id and oauth_client_secret_env"
+                            .to_owned(),
+                    );
+                }
+                if !has_static && !has_oauth_url {
+                    errors.push(
+                        "sources.kafka OAUTHBEARER requires a static token (oauth_token_env / sasl_password_env / sasl_password) or oauth_token_url"
+                            .to_owned(),
+                    );
+                }
+            }
+            if mech == crate::kafka_auth::SaslMechanism::AwsMskIam {
+                if k.aws_region
+                    .trim()
+                    .bytes()
+                    .any(|b| b.is_ascii_whitespace() || b.is_ascii_control())
+                {
+                    errors.push(format!(
+                        "sources.kafka.aws_region ('{}') must not contain whitespace",
+                        k.aws_region
+                    ));
+                }
+                if k.aws_role_arn
+                    .trim()
+                    .bytes()
+                    .any(|b| b.is_ascii_whitespace() || b.is_ascii_control())
+                {
+                    errors.push(format!(
+                        "sources.kafka.aws_role_arn ('{}') must not contain whitespace",
+                        k.aws_role_arn
+                    ));
+                }
+            }
+        }
+    }
+
+    fn validate_sources(&self, errors: &mut Vec<String>) {
+        let s = &self.sources;
+        self.validate_kafka_source(errors);
         if s.nats.enabled && (s.nats.addr.trim().is_empty() || s.nats.subjects.is_empty()) {
             errors
                 .push("sources.nats requires non-empty addr and subjects when enabled".to_owned());
@@ -1656,14 +1703,62 @@ impl HallowConfig {
                     dest.auth_mode
                 ));
             }
-            if !matches!(
-                dest.sasl_mechanism.trim().to_ascii_uppercase().as_str(),
-                "" | "PLAIN" | "SCRAM-SHA-256" | "SCRAM-SHA-512" | "SCRAM256" | "SCRAM512"
-            ) {
+            let dest_oauth_url = dest.oauth_token_url.trim();
+            if !dest_oauth_url.is_empty() && !is_valid_http_endpoint(dest_oauth_url) {
                 errors.push(format!(
-                    "destination '{name}' has invalid sasl_mechanism '{}' (expected PLAIN, SCRAM-SHA-256, or SCRAM-SHA-512)",
-                    dest.sasl_mechanism
+                    "destination '{name}' oauth_token_url ('{dest_oauth_url}') must be a valid http:// or https:// URL"
                 ));
+            }
+            match crate::kafka_auth::SaslMechanism::parse(&dest.sasl_mechanism) {
+                Err(err) => errors.push(format!(
+                    "destination '{name}' has invalid sasl_mechanism: {err}"
+                )),
+                Ok(crate::kafka_auth::SaslMechanism::OAuthBearer) => {
+                    let has_static = !dest.oauth_token_env.trim().is_empty()
+                        || !dest.password_env.trim().is_empty()
+                        || !dest.password.trim().is_empty()
+                        || !dest.token_env.trim().is_empty()
+                        || !dest.token.trim().is_empty();
+                    let has_oauth_url = !dest_oauth_url.is_empty();
+                    if has_oauth_url
+                        && (dest.oauth_client_id.trim().is_empty()
+                            || dest.oauth_client_secret_env.trim().is_empty())
+                    {
+                        errors.push(format!(
+                            "destination '{name}' OAUTHBEARER with oauth_token_url requires non-empty oauth_client_id and oauth_client_secret_env"
+                        ));
+                    }
+                    if !has_static && !has_oauth_url {
+                        errors.push(format!(
+                            "destination '{name}' OAUTHBEARER requires a static token (oauth_token_env / password_env / password / token_env / token) or oauth_token_url"
+                        ));
+                    }
+                }
+                Ok(crate::kafka_auth::SaslMechanism::AwsMskIam) => {
+                    if dest
+                        .region
+                        .trim()
+                        .bytes()
+                        .any(|b| b.is_ascii_whitespace() || b.is_ascii_control())
+                    {
+                        errors.push(format!(
+                            "destination '{name}' AWS_MSK_IAM region ('{}') must not contain whitespace",
+                            dest.region
+                        ));
+                    }
+                    if dest
+                        .aws_role_arn
+                        .trim()
+                        .bytes()
+                        .any(|b| b.is_ascii_whitespace() || b.is_ascii_control())
+                    {
+                        errors.push(format!(
+                            "destination '{name}' AWS_MSK_IAM aws_role_arn ('{}') must not contain whitespace",
+                            dest.aws_role_arn
+                        ));
+                    }
+                }
+                Ok(_) => {}
             }
         }
         for r in &d.routes {
@@ -2431,6 +2526,86 @@ sasl_mechanism = "BOGUS"
             panic!("expected M24 validation errors");
         };
         assert!(m24_errs.len() >= 3, "m24_errs={m24_errs:?}");
+
+        // M27: Kafka OAUTHBEARER and AWS_MSK_IAM config validation (positive + negative)
+        let ok_m27 = HallowConfig::from_toml_str(
+            r#"
+[sources.kafka]
+enabled = true
+brokers = ["b-1.msk.us-east-1.amazonaws.com:9098"]
+topics = ["events"]
+sasl_mechanism = "AWS_MSK_IAM"
+aws_region = "us-east-1"
+aws_role_arn = "arn:aws:iam::123456789012:role/kafka-reader"
+
+[destinations]
+enabled = true
+[[destinations.destinations]]
+name = "msk_out"
+kind = "kafka"
+brokers = ["b-1.msk.us-east-1.amazonaws.com:9098"]
+topic = "events-out"
+sasl_mechanism = "AWS_MSK_IAM"
+
+[[destinations.destinations]]
+name = "oauth_static"
+kind = "redpanda"
+brokers = ["rp.internal:9092"]
+topic = "events-oauth"
+sasl_mechanism = "OAUTHBEARER"
+oauth_token_env = "KAFKA_STATIC_TOKEN"
+
+[[destinations.destinations]]
+name = "oauth_cc"
+kind = "kafka"
+brokers = ["rp.internal:9092"]
+topic = "events-oauth2"
+sasl_mechanism = "OAUTHBEARER"
+oauth_token_url = "https://idp.example.com/oauth2/token"
+oauth_client_id = "cid"
+oauth_client_secret_env = "OAUTH_SECRET"
+oauth_scope = "kafka:write"
+"#,
+        );
+        assert!(ok_m27.is_ok(), "unexpected error: {ok_m27:?}");
+
+        let bad_m27 = HallowConfig::from_toml_str(
+            r#"
+[sources.kafka]
+enabled = true
+brokers = ["b:9092"]
+topics = ["t"]
+sasl_mechanism = "OAUTHBEARER"
+oauth_token_url = "ftp://bad"
+
+[destinations]
+enabled = true
+[[destinations.destinations]]
+name = "d_oauth_missing"
+kind = "kafka"
+brokers = ["b:9092"]
+sasl_mechanism = "OAUTHBEARER"
+
+[[destinations.destinations]]
+name = "d_oauth_partial"
+kind = "kafka"
+brokers = ["b:9092"]
+sasl_mechanism = "OAUTHBEARER"
+oauth_token_url = "https://idp.example.com/token"
+
+[[destinations.destinations]]
+name = "d_msk_bad"
+kind = "kafka"
+brokers = ["b:9092"]
+sasl_mechanism = "AWS_MSK_IAM"
+region = "us east 1"
+aws_role_arn = "arn:aws:iam::123:role/bad role"
+"#,
+        );
+        let Err(ConfigError::Validation(m27_errs)) = bad_m27 else {
+            panic!("expected M27 validation errors");
+        };
+        assert!(m27_errs.len() >= 6, "m27_errs={m27_errs:?}");
     }
 
     impl HumanDuration {

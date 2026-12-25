@@ -2227,6 +2227,7 @@ async fn start_with_config_path_inner(
             transform_rx: transform_rx.clone(),
             reloader: Arc::clone(&reloader),
             capture: Arc::clone(&capture),
+            saved_queries: Arc::new(crate::control::fleet::SavedQueryStore::default()),
             ui_enabled: cfg.control_plane.ui_enabled,
             admin_token: cfg.ingress.resolve_admin_token().map(Arc::<str>::from),
         },
@@ -3813,6 +3814,7 @@ struct AdminState {
     transform_rx: watch::Receiver<Arc<LiveTransformSnapshot>>,
     reloader: Arc<ConfigReloader>,
     capture: Arc<LiveCaptureHub>,
+    saved_queries: Arc<crate::control::fleet::SavedQueryStore>,
     ui_enabled: bool,
     admin_token: Option<Arc<str>>,
 }
@@ -3835,7 +3837,9 @@ fn spawn_admin_server(
                     let handle = tokio::spawn(async move {
                         let svc = service_fn(move |req| {
                             let st = st.clone();
-                            async move { Ok::<_, Infallible>(handle_admin(req, &st).await) }
+                            async move {
+                                Ok::<_, Infallible>(Box::pin(handle_admin(req, &st)).await)
+                            }
                         });
                         serve_auto_graceful(
                             TokioIo::new(stream),
@@ -4057,6 +4061,45 @@ async fn handle_admin(req: Request<Incoming>, state: &AdminState) -> Response<Co
         {
             Ok(rep) => json_resp(StatusCode::OK, rep.to_json()),
             Err(msg) => json_resp(StatusCode::BAD_REQUEST, json_error(&msg)),
+        };
+    }
+    if path == "/api/v1/search/saved" {
+        if let Some(unauth) = check_admin_auth(&req, state) {
+            return unauth;
+        }
+        return match *req.method() {
+            Method::GET => json_resp(StatusCode::OK, state.saved_queries.list_json()),
+            Method::POST => {
+                let Ok(body) = read_bounded_body(req.into_body(), MAX_RELOAD_BODY_BYTES).await
+                else {
+                    return json_resp(
+                        StatusCode::BAD_REQUEST,
+                        json_error("saved query body invalid or too large"),
+                    );
+                };
+                let Ok(raw) = std::str::from_utf8(&body) else {
+                    return json_resp(
+                        StatusCode::BAD_REQUEST,
+                        json_error("saved query body must be UTF-8"),
+                    );
+                };
+                match state.saved_queries.upsert_from_json(raw) {
+                    Ok((_saved, json)) => json_resp(StatusCode::CREATED, json),
+                    Err(msg) => json_resp(StatusCode::BAD_REQUEST, json_error(&msg)),
+                }
+            }
+            Method::DELETE => {
+                let id = crate::control::fleet::extract_query_param(query.as_deref(), "id")
+                    .unwrap_or_default();
+                match state.saved_queries.delete_by_id(&id) {
+                    Ok(json) => json_resp(StatusCode::OK, json),
+                    Err(msg) if msg.contains("not found") => {
+                        json_resp(StatusCode::NOT_FOUND, json_error(&msg))
+                    }
+                    Err(msg) => json_resp(StatusCode::BAD_REQUEST, json_error(&msg)),
+                }
+            }
+            _ => admin_text(StatusCode::METHOD_NOT_ALLOWED, "method not allowed"),
         };
     }
     if path == "/api/v1/preview" {
@@ -4920,6 +4963,46 @@ name = "c1"
             .await
             .unwrap();
         assert_eq!(bad_resp.status(), StatusCode::BAD_REQUEST);
+
+        // Standalone /api/v1/search/saved CRUD smoke check
+        let save_resp = client
+            .request(
+                Request::builder()
+                    .method(Method::POST)
+                    .uri(format!("http://{}/api/v1/search/saved", srv.admin_addr))
+                    .body(Full::new(Bytes::from(
+                        r#"{"id":"q1","name":"Top Errors","query":"| stats count() by service","source":"file:///tmp","signal":"logs","distributed":false}"#,
+                    )))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(save_resp.status(), StatusCode::CREATED);
+        let list_resp = client
+            .request(
+                Request::builder()
+                    .method(Method::GET)
+                    .uri(format!("http://{}/api/v1/search/saved", srv.admin_addr))
+                    .body(Full::new(Bytes::new()))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(list_resp.status(), StatusCode::OK);
+        let del_resp = client
+            .request(
+                Request::builder()
+                    .method(Method::DELETE)
+                    .uri(format!(
+                        "http://{}/api/v1/search/saved?id=q1",
+                        srv.admin_addr
+                    ))
+                    .body(Full::new(Bytes::new()))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(del_resp.status(), StatusCode::OK);
 
         srv.shutdown().await;
     }

@@ -2,8 +2,9 @@
 //! decoupled Iceberg REST catalog registration (`#![forbid(unsafe_code)]`, 0 C deps):
 //!
 //! 1. **Native Pure-Rust Kafka / Redpanda Producer:** Direct TCP/TLS + optional SASL
-//!    (`PLAIN`, `SCRAM-SHA-256`, `SCRAM-SHA-512`) + `Produce v3` carrying spec-compliant
-//!    `RecordBatch v2` with RFC 3720 CRC-32C and `none` / `gzip` / `zstd` batch compression.
+//!    (`PLAIN`, `SCRAM-SHA-256`, `SCRAM-SHA-512`, `OAUTHBEARER`, `AWS_MSK_IAM`) + `Produce v3`
+//!    carrying spec-compliant `RecordBatch v2` with RFC 3720 CRC-32C and `none` / `gzip` /
+//!    `zstd` batch compression.
 //! 2. **Syslog Forwarder:** RFC 5424 (`<PRI>1 ...`) over UDP, TCP, or TLS/mTLS with optional
 //!    RFC 6587 octet-counting (`<LEN> <MSG>`).
 //! 3. **Splunk S2S v3 Forwarder:** 128-byte `--splunk-cooked-mode-v3--` header + binary KV
@@ -199,6 +200,71 @@ async fn connect_wire_tcp(cfg: &DestinationConfig, addr: &str) -> std::io::Resul
     }
 }
 
+fn non_empty_trimmed(raw: &str) -> Option<String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        None
+    } else {
+        Some(trimmed.to_owned())
+    }
+}
+
+fn build_dest_sasl_config(
+    cfg: &DestinationConfig,
+    broker: &str,
+) -> Result<Option<crate::kafka_auth::KafkaSaslConfig>, String> {
+    let mech = crate::kafka_auth::SaslMechanism::parse(&cfg.sasl_mechanism)?;
+    match mech {
+        crate::kafka_auth::SaslMechanism::OAuthBearer => {
+            let oauth_token = resolve_secret(&cfg.oauth_token_env, "")
+                .or_else(|| resolve_secret(&cfg.password_env, &cfg.password))
+                .or_else(|| resolve_secret(&cfg.token_env, &cfg.token));
+            Ok(Some(crate::kafka_auth::KafkaSaslConfig {
+                mechanism: mech,
+                oauth_token,
+                oauth_token_url: non_empty_trimmed(&cfg.oauth_token_url),
+                oauth_client_id: non_empty_trimmed(&cfg.oauth_client_id),
+                oauth_client_secret: resolve_secret(&cfg.oauth_client_secret_env, ""),
+                oauth_scope: non_empty_trimmed(&cfg.oauth_scope),
+                oauth_extensions: cfg.oauth_extensions.clone(),
+                broker_host: broker.to_owned(),
+                tls: cfg.tls.clone(),
+                ..Default::default()
+            }))
+        }
+        crate::kafka_auth::SaslMechanism::AwsMskIam => {
+            Ok(Some(crate::kafka_auth::KafkaSaslConfig {
+                mechanism: mech,
+                broker_host: broker.to_owned(),
+                aws_region: non_empty_trimmed(&cfg.region),
+                aws_role_arn: non_empty_trimmed(&cfg.aws_role_arn),
+                tls: cfg.tls.clone(),
+                ..Default::default()
+            }))
+        }
+        crate::kafka_auth::SaslMechanism::Plain
+        | crate::kafka_auth::SaslMechanism::ScramSha256
+        | crate::kafka_auth::SaslMechanism::ScramSha512 => {
+            let pass = resolve_secret(&cfg.password_env, &cfg.password)
+                .or_else(|| resolve_secret(&cfg.token_env, &cfg.token));
+            if !cfg.username.trim().is_empty()
+                && let Some(pw) = pass
+            {
+                Ok(Some(crate::kafka_auth::KafkaSaslConfig {
+                    mechanism: mech,
+                    username: cfg.username.trim().to_owned(),
+                    password: pw,
+                    broker_host: broker.to_owned(),
+                    tls: cfg.tls.clone(),
+                    ..Default::default()
+                }))
+            } else {
+                Ok(None)
+            }
+        }
+    }
+}
+
 /// Deliver an OTLP log batch directly to Kafka / Redpanda via `Produce v3` (`RecordBatch v2`).
 #[allow(clippy::too_many_lines)]
 pub async fn send_kafka_batch(cfg: &DestinationConfig, otlp_payload: &Bytes) -> WireDeliverOutcome {
@@ -242,18 +308,10 @@ pub async fn send_kafka_batch(cfg: &DestinationConfig, otlp_payload: &Bytes) -> 
     let timeout = Duration::from_millis(cfg.timeout_ms.clamp(200, 60_000));
     let record_batch = encode_kafka_record_batch_v2(&logs, &cfg.compression);
 
-    // Optional SASL credentials & mechanism validation (PLAIN, SCRAM-SHA-256, SCRAM-SHA-512)
-    let pass = resolve_secret(&cfg.password_env, &cfg.password)
-        .or_else(|| resolve_secret(&cfg.token_env, &cfg.token));
-    let sasl_creds = if !cfg.username.trim().is_empty()
-        && let Some(pw) = pass
-    {
-        match crate::kafka_auth::SaslMechanism::parse(&cfg.sasl_mechanism) {
-            Ok(mech) => Some((mech, cfg.username.trim().to_owned(), pw)),
-            Err(e) => return WireDeliverOutcome::Failed(e),
-        }
-    } else {
-        None
+    // Optional SASL authentication (`PLAIN`, `SCRAM-SHA-256`, `SCRAM-SHA-512`, `OAUTHBEARER`, `AWS_MSK_IAM`)
+    let sasl_cfg = match build_dest_sasl_config(cfg, broker) {
+        Ok(c) => c,
+        Err(e) => return WireDeliverOutcome::Failed(e),
     };
 
     let fut = async {
@@ -262,13 +320,11 @@ pub async fn send_kafka_batch(cfg: &DestinationConfig, otlp_payload: &Bytes) -> 
             .map_err(|e| format!("kafka connect: {e}"))?;
 
         let mut corr_id = 0i32;
-        if let Some((mech, user, pw)) = &sasl_creds {
-            crate::kafka_auth::authenticate_kafka_sasl(
+        if let Some(ref scfg) = sasl_cfg {
+            crate::kafka_auth::authenticate_kafka_sasl_with_config(
                 stream.as_mut(),
                 "hallow-prod",
-                *mech,
-                user,
-                pw,
+                scfg,
                 &mut corr_id,
             )
             .await
@@ -1446,5 +1502,122 @@ mod tests {
         );
 
         broker.await.unwrap();
+    }
+
+    #[tokio::test]
+    #[allow(clippy::too_many_lines)]
+    async fn kafka_producer_oauthbearer_and_aws_msk_iam_wiring() {
+        let mut lenc = OtlpLogBatchEncoder::new("t");
+        lenc.push_record(
+            b"payments",
+            1_700_000_000_000_000_000,
+            9,
+            b"INFO",
+            b"oauth-event",
+            &[],
+        );
+        let (otlp_wire, _) = lenc.finish().unwrap();
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let broker = tokio::spawn(async move {
+            let (mut s, _) = listener.accept().await.unwrap();
+            loop {
+                let mut lb = [0u8; 4];
+                if s.read_exact(&mut lb).await.is_err() {
+                    break;
+                }
+                let n = usize::try_from(i32::from_be_bytes(lb)).unwrap_or(0);
+                let mut req = vec![0u8; n];
+                if s.read_exact(&mut req).await.is_err() {
+                    break;
+                }
+                let api_key = i16::from_be_bytes([req[0], req[1]]);
+                let api_ver = i16::from_be_bytes([req[2], req[3]]);
+                let corr = i32::from_be_bytes([req[4], req[5], req[6], req[7]]);
+                let cid_len = usize::try_from(i16::from_be_bytes([req[8], req[9]])).unwrap();
+                let body = &req[10 + cid_len..];
+                let mut resp = Vec::new();
+                resp.extend_from_slice(&corr.to_be_bytes());
+                match api_key {
+                    17 => {
+                        assert_eq!(api_ver, 1);
+                        let mlen = usize::try_from(i16::from_be_bytes([body[0], body[1]])).unwrap();
+                        assert_eq!(&body[2..2 + mlen], b"OAUTHBEARER");
+                        resp.extend_from_slice(&0i16.to_be_bytes());
+                        resp.extend_from_slice(&1i32.to_be_bytes());
+                        push_kafka_str(&mut resp, "OAUTHBEARER");
+                    }
+                    36 => {
+                        assert_eq!(api_ver, 1);
+                        let alen = usize::try_from(i32::from_be_bytes([
+                            body[0], body[1], body[2], body[3],
+                        ]))
+                        .unwrap();
+                        assert_eq!(
+                            &body[4..4 + alen],
+                            b"n,,\x01auth=Bearer prod-bearer-tok\x01\x01"
+                        );
+                        resp.extend_from_slice(&0i16.to_be_bytes());
+                        resp.extend_from_slice(&(-1i16).to_be_bytes());
+                        resp.extend_from_slice(&0i32.to_be_bytes());
+                        resp.extend_from_slice(&60_000i64.to_be_bytes());
+                    }
+                    0 => {
+                        resp.extend_from_slice(&1i32.to_be_bytes());
+                        push_kafka_str(&mut resp, "oauth-out");
+                        resp.extend_from_slice(&1i32.to_be_bytes());
+                        resp.extend_from_slice(&0i32.to_be_bytes());
+                        resp.extend_from_slice(&0i16.to_be_bytes());
+                        resp.extend_from_slice(&0i64.to_be_bytes());
+                        resp.extend_from_slice(&(-1i64).to_be_bytes());
+                        resp.extend_from_slice(&0i32.to_be_bytes());
+                    }
+                    _ => break,
+                }
+                let mut framed = Vec::with_capacity(4 + resp.len());
+                framed.extend_from_slice(&i32::try_from(resp.len()).unwrap().to_be_bytes());
+                framed.extend_from_slice(&resp);
+                if s.write_all(&framed).await.is_err() {
+                    break;
+                }
+            }
+        });
+
+        let oauth_cfg = DestinationConfig {
+            name: "kafka-oauth".to_owned(),
+            kind: crate::destinations::DestinationKind::Kafka,
+            brokers: vec![addr.to_string()],
+            topic: "oauth-out".to_owned(),
+            sasl_mechanism: "OAUTHBEARER".to_owned(),
+            token: "prod-bearer-tok".to_owned(),
+            ..Default::default()
+        };
+        let out = send_kafka_batch(&oauth_cfg, &otlp_wire).await;
+        assert!(matches!(
+            out,
+            WireDeliverOutcome::Delivered { events: 1, .. }
+        ));
+        broker.await.unwrap();
+
+        // Verify AWS_MSK_IAM DestinationConfig builds KafkaSaslConfig without username/password
+        let msk_cfg = DestinationConfig {
+            name: "kafka-msk".to_owned(),
+            kind: crate::destinations::DestinationKind::Kafka,
+            brokers: vec!["b-1.cluster.kafka.us-east-1.amazonaws.com:9098".to_owned()],
+            sasl_mechanism: "AWS_MSK_IAM".to_owned(),
+            region: "us-east-1".to_owned(),
+            aws_role_arn: "arn:aws:iam::123456789012:role/msk-writer".to_owned(),
+            ..Default::default()
+        };
+        let built = build_dest_sasl_config(&msk_cfg, &msk_cfg.brokers[0])
+            .unwrap()
+            .unwrap();
+        assert_eq!(built.mechanism, crate::kafka_auth::SaslMechanism::AwsMskIam);
+        assert_eq!(built.aws_region.as_deref(), Some("us-east-1"));
+        assert_eq!(
+            built.aws_role_arn.as_deref(),
+            Some("arn:aws:iam::123456789012:role/msk-writer")
+        );
     }
 }

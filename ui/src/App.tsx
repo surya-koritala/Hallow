@@ -130,6 +130,11 @@ export default function App() {
   let authDialogRef: HTMLDialogElement | undefined;
   let dlqDialogRef: HTMLDialogElement | undefined;
   let replayDialogRef: HTMLDialogElement | undefined;
+  let mobileDrawerRef: HTMLDialogElement | undefined;
+  let drawerScrollerRef: HTMLDivElement | undefined;
+  let drawerSheetRef: HTMLDivElement | undefined;
+  const [drawerOpen, setDrawerOpen] = createSignal(false);
+  let drawerEnteredViewport = false;
   const [tokenInput, setTokenInput] = createSignal(getAuthToken());
   const [dlqDest, setDlqDest] = createSignal('');
   const [dlqWorker, setDlqWorker] = createSignal('');
@@ -352,6 +357,57 @@ export default function App() {
     void refreshGovernance();
   }
 
+  async function openDrawer() {
+    const drawer = mobileDrawerRef;
+    const scroller = drawerScrollerRef;
+    if (!drawer || !scroller || drawer.open) return;
+
+    drawerEnteredViewport = false;
+    drawer.showModal();
+
+    if (!CSS.supports('scroll-initial-target', 'nearest')) {
+      scroller.scrollTo({ left: scroller.offsetWidth, behavior: 'instant' });
+      await new Promise<void>((resolve) =>
+        requestAnimationFrame(() => requestAnimationFrame(() => resolve())),
+      );
+    }
+
+    if (drawer.open) {
+      scroller.scrollTo({ left: 0, behavior: 'auto' });
+    }
+  }
+
+  function closeDrawer() {
+    const drawer = mobileDrawerRef;
+    const scroller = drawerScrollerRef;
+    if (!drawer || !drawer.open) {
+      setDrawerOpen(false);
+      return;
+    }
+    if (!scroller || scroller.offsetWidth <= 0) {
+      drawer.close();
+      drawerEnteredViewport = false;
+      setDrawerOpen(false);
+      return;
+    }
+    drawerEnteredViewport = true;
+    scroller.scrollTo({ left: scroller.offsetWidth, behavior: 'auto' });
+  }
+
+  function selectMobilePage(next: PageId) {
+    setPage(next);
+    closeDrawer();
+  }
+
+  function openAuthFromDrawer() {
+    if (mobileDrawerRef?.open) {
+      mobileDrawerRef.close();
+    }
+    drawerEnteredViewport = false;
+    setDrawerOpen(false);
+    authDialogRef?.showModal();
+  }
+
   onMount(() => {
     void refreshCore();
     const timer = window.setInterval(() => void refreshCore(), 2000);
@@ -381,10 +437,110 @@ export default function App() {
       }
     }
 
+    const drawer = mobileDrawerRef;
+    const scroller = drawerScrollerRef;
+    const sheet = drawerSheetRef;
+    let drawerObserver: IntersectionObserver | undefined;
+    let removeScrollFallback: (() => void) | undefined;
+    let removeDrawerListeners: (() => void) | undefined;
+    let removeDesktopMediaListener: (() => void) | undefined;
+
+    if (drawer && scroller && sheet) {
+      const supportsScrollTimeline = CSS.supports('animation-timeline: scroll()');
+
+      const onDrawerOpened = () => {
+        if (!supportsScrollTimeline) {
+          drawer.style.setProperty('--drawer-backdrop', '1');
+        }
+        setDrawerOpen(true);
+      };
+
+      const onDrawerClosed = () => {
+        if (!supportsScrollTimeline) {
+          drawer.style.setProperty('--drawer-backdrop', '0');
+        }
+        if (drawer.open) {
+          drawer.close();
+        }
+        drawerEnteredViewport = false;
+        setDrawerOpen(false);
+      };
+
+      const visibleThreshold = Math.min(0.05, 1 / Math.max(window.innerWidth || 320, 320));
+      drawerObserver = new IntersectionObserver(
+        (entries) => {
+          const entry = entries.at(-1);
+          if (!entry) return;
+          if (entry.intersectionRatio >= visibleThreshold) {
+            drawerEnteredViewport = true;
+          }
+          if (entry.intersectionRatio >= 0.99) {
+            onDrawerOpened();
+          } else if (entry.intersectionRatio < visibleThreshold && drawerEnteredViewport) {
+            onDrawerClosed();
+          }
+        },
+        { root: drawer, threshold: [visibleThreshold, 0.99, 1] },
+      );
+      drawerObserver.observe(sheet);
+
+      if (!supportsScrollTimeline) {
+        const onDrawerScroll = () => {
+          const w = sheet.offsetWidth || 1;
+          const ratio = Math.max(0, Math.min(1, 1 - scroller.scrollLeft / w));
+          drawer.style.setProperty('--drawer-backdrop', String(ratio));
+        };
+        scroller.addEventListener('scroll', onDrawerScroll, { passive: true });
+        removeScrollFallback = () => scroller.removeEventListener('scroll', onDrawerScroll);
+      }
+
+      const onBackdropClick = (event: MouseEvent) => {
+        if (event.target instanceof Node && !sheet.contains(event.target)) {
+          closeDrawer();
+        }
+      };
+
+      const onCancel = (event: Event) => {
+        if (event.cancelable) {
+          event.preventDefault();
+          closeDrawer();
+        }
+      };
+
+      const onNativeClose = () => {
+        drawerEnteredViewport = false;
+        setDrawerOpen(false);
+      };
+
+      drawer.addEventListener('click', onBackdropClick);
+      drawer.addEventListener('cancel', onCancel);
+      drawer.addEventListener('close', onNativeClose);
+      removeDrawerListeners = () => {
+        drawer.removeEventListener('click', onBackdropClick);
+        drawer.removeEventListener('cancel', onCancel);
+        drawer.removeEventListener('close', onNativeClose);
+      };
+
+      const desktopMq = window.matchMedia('(min-width: 900px)');
+      const onDesktopChange = (ev: MediaQueryListEvent) => {
+        if (ev.matches && drawer.open) {
+          drawer.close();
+          drawerEnteredViewport = false;
+          setDrawerOpen(false);
+        }
+      };
+      desktopMq.addEventListener('change', onDesktopChange);
+      removeDesktopMediaListener = () => desktopMq.removeEventListener('change', onDesktopChange);
+    }
+
     onCleanup(() => {
       window.clearInterval(timer);
       window.clearTimeout(toastTimer);
       window.removeEventListener('storage', onStorage);
+      drawerObserver?.disconnect();
+      removeScrollFallback?.();
+      removeDrawerListeners?.();
+      removeDesktopMediaListener?.();
       stopTail();
     });
   });
@@ -432,13 +588,190 @@ export default function App() {
     return { niceMax, midVal: niceMax / 2, x0, x1, y0, y1, yMid: (y0 + y1) / 2, inLine, outLine, outArea };
   };
 
+  const renderNavGroups = (onSelect: (id: PageId) => void) => (
+    <>
+      <div class="nav-group">
+        <span class="nav-group-label">Observe</span>
+        <button
+          type="button"
+          class="rail-item"
+          aria-current={page() === 'topology' ? 'page' : undefined}
+          onClick={() => onSelect('topology')}
+        >
+          <span class="rail-item-left">
+            <svg class="rail-icon" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.4" aria-hidden="true">
+              <rect x="1.5" y="5.5" width="3.5" height="5" rx="1" />
+              <rect x="6.25" y="2.5" width="3.5" height="11" rx="1" />
+              <rect x="11" y="5.5" width="3.5" height="5" rx="1" />
+            </svg>
+            Topology
+          </span>
+        </button>
+        <button
+          type="button"
+          class="rail-item"
+          aria-current={page() === 'tail' ? 'page' : undefined}
+          onClick={() => onSelect('tail')}
+        >
+          <span class="rail-item-left">
+            <svg class="rail-icon" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.4" aria-hidden="true">
+              <path d="M2 4h12M2 8h8M2 12h10" stroke-linecap="round" />
+            </svg>
+            Live Tail
+          </span>
+          <Show when={tailLive()}>
+            <span class="dot dot-ok" aria-label="Streaming live" />
+          </Show>
+        </button>
+        <button
+          type="button"
+          class="rail-item"
+          aria-current={page() === 'search' ? 'page' : undefined}
+          onClick={() => onSelect('search')}
+        >
+          <span class="rail-item-left">
+            <svg class="rail-icon" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.4" aria-hidden="true">
+              <circle cx="7" cy="7" r="4.5" />
+              <path d="M10.5 10.5 14 14" stroke-linecap="round" />
+            </svg>
+            Lake Search
+          </span>
+        </button>
+      </div>
+
+      <div class="nav-group">
+        <span class="nav-group-label">Transform</span>
+        <button
+          type="button"
+          class="rail-item"
+          aria-current={page() === 'workbench' ? 'page' : undefined}
+          onClick={() => onSelect('workbench')}
+        >
+          <span class="rail-item-left">
+            <svg class="rail-icon" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.4" aria-hidden="true">
+              <path d="M5.5 4.5 2 8l3.5 3.5M10.5 4.5 14 8l-3.5 3.5" stroke-linecap="round" stroke-linejoin="round" />
+            </svg>
+            Workbench
+          </span>
+        </button>
+        <button
+          type="button"
+          class="rail-item"
+          aria-current={page() === 'packs' ? 'page' : undefined}
+          onClick={() => onSelect('packs')}
+        >
+          <span class="rail-item-left">
+            <svg class="rail-icon" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.4" aria-hidden="true">
+              <path d="M8 2 2.5 5v6L8 14l5.5-3V5L8 2Z" stroke-linejoin="round" />
+              <path d="M2.5 5 8 8l5.5-3M8 8v6" stroke-linejoin="round" />
+            </svg>
+            Packs
+          </span>
+          <span class="rail-count">8</span>
+        </button>
+      </div>
+
+      <div class="nav-group">
+        <span class="nav-group-label">Delivery</span>
+        <button
+          type="button"
+          class="rail-item"
+          aria-current={page() === 'destinations' ? 'page' : undefined}
+          onClick={() => onSelect('destinations')}
+        >
+          <span class="rail-item-left">
+            <svg class="rail-icon" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.4" aria-hidden="true">
+              <path d="M2 8h9m0 0-3-3m3 3-3 3M13.5 3v10" stroke-linecap="round" stroke-linejoin="round" />
+            </svg>
+            Connections
+          </span>
+          <span class="rail-count">{destinations().length}</span>
+        </button>
+      </div>
+
+      <div class="nav-group">
+        <span class="nav-group-label">Control</span>
+        <button
+          type="button"
+          class="rail-item"
+          aria-current={page() === 'fleet' ? 'page' : undefined}
+          onClick={() => onSelect('fleet')}
+        >
+          <span class="rail-item-left">
+            <svg class="rail-icon" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.4" aria-hidden="true">
+              <rect x="2" y="2.5" width="12" height="4" rx="1" />
+              <rect x="2" y="9.5" width="12" height="4" rx="1" />
+            </svg>
+            Fleet
+          </span>
+          <span class="rail-count">
+            {overview()?.workers_healthy ?? 0}/{overview()?.workers_total ?? 0}
+          </span>
+        </button>
+        <button
+          type="button"
+          class="rail-item"
+          aria-current={page() === 'governance' ? 'page' : undefined}
+          onClick={() => onSelect('governance')}
+        >
+          <span class="rail-item-left">
+            <svg class="rail-icon" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.4" aria-hidden="true">
+              <path d="M8 2 3 4.2v3.6c0 3 2.1 5.1 5 6.2 2.9-1.1 5-3.2 5-6.2V4.2L8 2Z" stroke-linejoin="round" />
+            </svg>
+            Audit &amp; Access
+          </span>
+        </button>
+      </div>
+    </>
+  );
+
+  const renderThemeSwitch = () => (
+    <div class="theme-switch" role="group" aria-label="Color theme">
+      <button
+        type="button"
+        class="theme-icon-btn"
+        aria-label="System theme"
+        aria-pressed={theme() === 'system'}
+        onClick={() => updateTheme('system')}
+      >
+        <svg width="12" height="12" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" aria-hidden="true">
+          <circle cx="8" cy="8" r="5.5" />
+          <path d="M8 2.5v11" />
+        </svg>
+      </button>
+      <button
+        type="button"
+        class="theme-icon-btn"
+        aria-label="Light theme"
+        aria-pressed={theme() === 'light'}
+        onClick={() => updateTheme('light')}
+      >
+        <svg width="12" height="12" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" aria-hidden="true">
+          <circle cx="8" cy="8" r="3" />
+          <path d="M8 1.5v2M8 12.5v2M1.5 8h2M12.5 8h2M3.4 3.4l1.4 1.4M11.2 11.2l1.4 1.4M12.6 3.4l-1.4 1.4M4.8 11.2l-1.4 1.4" stroke-linecap="round" />
+        </svg>
+      </button>
+      <button
+        type="button"
+        class="theme-icon-btn"
+        aria-label="Dark theme"
+        aria-pressed={theme() === 'dark'}
+        onClick={() => updateTheme('dark')}
+      >
+        <svg width="12" height="12" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" aria-hidden="true">
+          <path d="M12.5 9.8A5.2 5.2 0 1 1 6.2 3.5a4.2 4.2 0 0 0 6.3 6.3Z" stroke-linejoin="round" />
+        </svg>
+      </button>
+    </div>
+  );
+
   return (
     <div class="workspace">
       <a href="#main-view" class="sr-only">
         Skip to main content
       </a>
 
-      {/* Left Instrument Sidebar */}
+      {/* Left Instrument Sidebar (desktop >= 900px) */}
       <aside class="rail">
         <div class="rail-top">
           <div class="rail-brand">
@@ -451,142 +784,11 @@ export default function App() {
               </svg>
               <span>Hallow</span>
             </div>
-            <span class="brand-ver">v{overview()?.version ?? '0.25.0'}</span>
+            <span class="brand-ver">v{overview()?.version ?? '0.26.0'}</span>
           </div>
 
           <nav class="rail-nav" aria-label="Primary">
-            <div class="nav-group">
-              <span class="nav-group-label">Observe</span>
-              <button
-                type="button"
-                class="rail-item"
-                aria-current={page() === 'topology' ? 'page' : undefined}
-                onClick={() => setPage('topology')}
-              >
-                <span class="rail-item-left">
-                  <svg class="rail-icon" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.4" aria-hidden="true">
-                    <rect x="1.5" y="5.5" width="3.5" height="5" rx="1" />
-                    <rect x="6.25" y="2.5" width="3.5" height="11" rx="1" />
-                    <rect x="11" y="5.5" width="3.5" height="5" rx="1" />
-                  </svg>
-                  Topology
-                </span>
-              </button>
-              <button
-                type="button"
-                class="rail-item"
-                aria-current={page() === 'tail' ? 'page' : undefined}
-                onClick={() => setPage('tail')}
-              >
-                <span class="rail-item-left">
-                  <svg class="rail-icon" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.4" aria-hidden="true">
-                    <path d="M2 4h12M2 8h8M2 12h10" stroke-linecap="round" />
-                  </svg>
-                  Live Tail
-                </span>
-                <Show when={tailLive()}>
-                  <span class="dot dot-ok" aria-label="Streaming live" />
-                </Show>
-              </button>
-              <button
-                type="button"
-                class="rail-item"
-                aria-current={page() === 'search' ? 'page' : undefined}
-                onClick={() => setPage('search')}
-              >
-                <span class="rail-item-left">
-                  <svg class="rail-icon" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.4" aria-hidden="true">
-                    <circle cx="7" cy="7" r="4.5" />
-                    <path d="M10.5 10.5 14 14" stroke-linecap="round" />
-                  </svg>
-                  Lake Search
-                </span>
-              </button>
-            </div>
-
-            <div class="nav-group">
-              <span class="nav-group-label">Transform</span>
-              <button
-                type="button"
-                class="rail-item"
-                aria-current={page() === 'workbench' ? 'page' : undefined}
-                onClick={() => setPage('workbench')}
-              >
-                <span class="rail-item-left">
-                  <svg class="rail-icon" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.4" aria-hidden="true">
-                    <path d="M5.5 4.5 2 8l3.5 3.5M10.5 4.5 14 8l-3.5 3.5" stroke-linecap="round" stroke-linejoin="round" />
-                  </svg>
-                  Workbench
-                </span>
-              </button>
-              <button
-                type="button"
-                class="rail-item"
-                aria-current={page() === 'packs' ? 'page' : undefined}
-                onClick={() => setPage('packs')}
-              >
-                <span class="rail-item-left">
-                  <svg class="rail-icon" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.4" aria-hidden="true">
-                    <path d="M8 2 2.5 5v6L8 14l5.5-3V5L8 2Z" stroke-linejoin="round" />
-                    <path d="M2.5 5 8 8l5.5-3M8 8v6" stroke-linejoin="round" />
-                  </svg>
-                  Packs
-                </span>
-                <span class="rail-count">8</span>
-              </button>
-            </div>
-
-            <div class="nav-group">
-              <span class="nav-group-label">Delivery</span>
-              <button
-                type="button"
-                class="rail-item"
-                aria-current={page() === 'destinations' ? 'page' : undefined}
-                onClick={() => setPage('destinations')}
-              >
-                <span class="rail-item-left">
-                  <svg class="rail-icon" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.4" aria-hidden="true">
-                    <path d="M2 8h9m0 0-3-3m3 3-3 3M13.5 3v10" stroke-linecap="round" stroke-linejoin="round" />
-                  </svg>
-                  Connections
-                </span>
-                <span class="rail-count">{destinations().length}</span>
-              </button>
-            </div>
-
-            <div class="nav-group">
-              <span class="nav-group-label">Control</span>
-              <button
-                type="button"
-                class="rail-item"
-                aria-current={page() === 'fleet' ? 'page' : undefined}
-                onClick={() => setPage('fleet')}
-              >
-                <span class="rail-item-left">
-                  <svg class="rail-icon" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.4" aria-hidden="true">
-                    <rect x="2" y="2.5" width="12" height="4" rx="1" />
-                    <rect x="2" y="9.5" width="12" height="4" rx="1" />
-                  </svg>
-                  Fleet
-                </span>
-                <span class="rail-count">
-                  {overview()?.workers_healthy ?? 0}/{overview()?.workers_total ?? 0}
-                </span>
-              </button>
-              <button
-                type="button"
-                class="rail-item"
-                aria-current={page() === 'governance' ? 'page' : undefined}
-                onClick={() => setPage('governance')}
-              >
-                <span class="rail-item-left">
-                  <svg class="rail-icon" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.4" aria-hidden="true">
-                    <path d="M8 2 3 4.2v3.6c0 3 2.1 5.1 5 6.2 2.9-1.1 5-3.2 5-6.2V4.2L8 2Z" stroke-linejoin="round" />
-                  </svg>
-                  Audit &amp; Access
-                </span>
-              </button>
-            </div>
+            {renderNavGroups((id) => setPage(id))}
           </nav>
         </div>
 
@@ -602,63 +804,100 @@ export default function App() {
             </span>
           </button>
 
-          <div class="theme-switch" role="group" aria-label="Color theme">
-            <button
-              type="button"
-              class="theme-icon-btn"
-              aria-label="System theme"
-              aria-pressed={theme() === 'system'}
-              onClick={() => updateTheme('system')}
-            >
-              <svg width="12" height="12" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" aria-hidden="true">
-                <circle cx="8" cy="8" r="5.5" />
-                <path d="M8 2.5v11" />
-              </svg>
-            </button>
-            <button
-              type="button"
-              class="theme-icon-btn"
-              aria-label="Light theme"
-              aria-pressed={theme() === 'light'}
-              onClick={() => updateTheme('light')}
-            >
-              <svg width="12" height="12" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" aria-hidden="true">
-                <circle cx="8" cy="8" r="3" />
-                <path d="M8 1.5v2M8 12.5v2M1.5 8h2M12.5 8h2M3.4 3.4l1.4 1.4M11.2 11.2l1.4 1.4M12.6 3.4l-1.4 1.4M4.8 11.2l-1.4 1.4" stroke-linecap="round" />
-              </svg>
-            </button>
-            <button
-              type="button"
-              class="theme-icon-btn"
-              aria-label="Dark theme"
-              aria-pressed={theme() === 'dark'}
-              onClick={() => updateTheme('dark')}
-            >
-              <svg width="12" height="12" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" aria-hidden="true">
-                <path d="M12.5 9.8A5.2 5.2 0 1 1 6.2 3.5a4.2 4.2 0 0 0 6.3 6.3Z" stroke-linejoin="round" />
-              </svg>
-            </button>
-          </div>
+          {renderThemeSwitch()}
         </div>
       </aside>
+
+      {/* Top-Layer Collapsible Navigation Drawer (< 900px) */}
+      <dialog
+        ref={mobileDrawerRef}
+        class="Drawer"
+        id="mobile-nav-drawer"
+        aria-label="Navigation drawer"
+      >
+        <div ref={drawerScrollerRef} class="Drawer-scroller">
+          <div ref={drawerSheetRef} class="Drawer-sheet">
+            <div class="Drawer-header">
+              <div class="brand-lockup">
+                <svg class="brand-mark" viewBox="0 0 128 128" aria-hidden="true">
+                  <path
+                    fill="currentColor"
+                    d="M 95.20 24.93 A 50.0 50.0 0 1 0 111.98 49.92 A 15.5 15.5 0 0 1 104.86 54.37 A 34.5 34.5 0 1 1 89.43 28.65 A 15.5 15.5 0 0 1 95.20 24.93 Z"
+                  />
+                </svg>
+                <span>Hallow</span>
+                <span class="brand-ver">v{overview()?.version ?? '0.26.0'}</span>
+              </div>
+              <button
+                type="button"
+                class="btn btn-ghost btn-xs drawer-close-btn"
+                aria-label="Close navigation menu"
+                autofocus
+                onClick={closeDrawer}
+              >
+                <svg width="14" height="14" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.6" aria-hidden="true">
+                  <path d="M4 4l8 8M12 4l-8 8" stroke-linecap="round" />
+                </svg>
+              </button>
+            </div>
+
+            <nav class="rail-nav Drawer-nav" aria-label="Mobile navigation">
+              {renderNavGroups(selectMobilePage)}
+            </nav>
+
+            <div class="rail-footer">
+              <button
+                type="button"
+                class="identity-btn"
+                onClick={openAuthFromDrawer}
+              >
+                <span class={`dot ${whoami() ? 'dot-ok' : 'dot-warn'}`} />
+                <span class="identity-name">
+                  {whoami() ? whoami()!.subject : 'Sign in'}
+                </span>
+              </button>
+
+              {renderThemeSwitch()}
+            </div>
+          </div>
+        </div>
+      </dialog>
 
       {/* Main Content Workspace */}
       <div class="main-pane">
         <header class="context-bar">
-          <div class="breadcrumb">
-            <span class="crumb-root">{PAGE_META[page()].section}</span>
-            <span class="crumb-sep">/</span>
-            <h1 id="main-view" class="crumb-current" tabindex="-1">
-              {PAGE_META[page()].title}
-            </h1>
+          <div class="context-left">
+            <button
+              type="button"
+              class="drawer-menu-btn"
+              aria-label="Open navigation menu"
+              aria-controls="mobile-nav-drawer"
+              aria-expanded={drawerOpen()}
+              onClick={() => void openDrawer()}
+            >
+              <svg class="drawer-menu-icon" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" aria-hidden="true">
+                <path d="M2.5 4h11M2.5 8h11M2.5 12h11" stroke-linecap="round" />
+              </svg>
+              <span class="drawer-menu-label">Menu</span>
+            </button>
+
+            <div class="breadcrumb">
+              <span class="crumb-root">{PAGE_META[page()].section}</span>
+              <span class="crumb-sep">/</span>
+              <h1 id="main-view" class="crumb-current" tabindex="-1">
+                {PAGE_META[page()].title}
+              </h1>
+            </div>
           </div>
 
           <div class="context-meta">
-            <span class="row" style="gap: 5px">
+            <span class="context-status">
               <span class="dot dot-ok" />
-              <span>
-                {mode() === 'leader' ? 'Leader' : 'Standalone'} ·{' '}
-                {overview()?.workers_healthy ?? 0}/{overview()?.workers_total ?? 0} healthy
+              <span class="context-status-text">
+                {mode() === 'leader' ? 'Leader' : 'Standalone'}
+                <span class="context-status-health">
+                  {' '}· {overview()?.workers_healthy ?? 0}/{overview()?.workers_total ?? 0} healthy
+                </span>
               </span>
             </span>
             <Show when={alerts().length > 0}>
@@ -667,7 +906,7 @@ export default function App() {
             <Show when={page() === 'topology'}>
               <button
                 type="button"
-                class="btn btn-primary btn-xs"
+                class="btn btn-primary btn-xs context-quick-cta"
                 onClick={() => setPage('workbench')}
               >
                 Open Workbench

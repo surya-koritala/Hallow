@@ -2681,10 +2681,54 @@
             "",
             "PLAIN",
             "SCRAM-SHA-256",
-            "SCRAM-SHA-512"
+            "SCRAM-SHA-512",
+            "OAUTHBEARER",
+            "AWS_MSK_IAM"
           ],
           "default": "",
-          "description": "Kafka SASL authentication mechanism (default PLAIN when username/password set, or SCRAM-SHA-256 / SCRAM-SHA-512)."
+          "description": "Kafka SASL authentication mechanism (default PLAIN when username/password set, or SCRAM-SHA-256 / SCRAM-SHA-512 / OAUTHBEARER / AWS_MSK_IAM)."
+        },
+        "oauth_token_url": {
+          "type": "string",
+          "default": "",
+          "description": "Optional OAuth2 token endpoint URL for OAUTHBEARER client_credentials token acquisition."
+        },
+        "oauth_client_id": {
+          "type": "string",
+          "default": "",
+          "description": "Optional OAuth2 client_id for OAUTHBEARER client_credentials grant."
+        },
+        "oauth_client_secret_env": {
+          "type": "string",
+          "default": "",
+          "description": "Optional environment variable name supplying the OAuth2 client_secret for OAUTHBEARER."
+        },
+        "oauth_scope": {
+          "type": "string",
+          "default": "",
+          "description": "Optional OAuth2 scope for OAUTHBEARER client_credentials grant."
+        },
+        "oauth_token_env": {
+          "type": "string",
+          "default": "",
+          "description": "Optional environment variable name supplying a static OAUTHBEARER bearer token."
+        },
+        "oauth_extensions": {
+          "type": "object",
+          "additionalProperties": {
+            "type": "string"
+          },
+          "description": "Optional RFC 7628 OAUTHBEARER key-value extension pairs (e.g. logicalCluster, identityPoolId)."
+        },
+        "aws_region": {
+          "type": "string",
+          "default": "",
+          "description": "Optional AWS region for AWS_MSK_IAM authentication (falls back to AWS_REGION / AWS_DEFAULT_REGION)."
+        },
+        "aws_role_arn": {
+          "type": "string",
+          "default": "",
+          "description": "Optional AWS IAM role ARN to assume via STS AssumeRole for AWS_MSK_IAM authentication."
         },
         "value_format": {
           "type": "string",
@@ -4053,10 +4097,49 @@
             "",
             "PLAIN",
             "SCRAM-SHA-256",
-            "SCRAM-SHA-512"
+            "SCRAM-SHA-512",
+            "OAUTHBEARER",
+            "AWS_MSK_IAM"
           ],
           "default": "",
-          "description": "Kafka SASL authentication mechanism (default PLAIN when credentials set, or SCRAM-SHA-256 / SCRAM-SHA-512)."
+          "description": "Kafka SASL authentication mechanism (default PLAIN when credentials set, or SCRAM-SHA-256 / SCRAM-SHA-512 / OAUTHBEARER / AWS_MSK_IAM)."
+        },
+        "oauth_token_url": {
+          "type": "string",
+          "default": "",
+          "description": "Optional OAuth2 token endpoint URL for Kafka OAUTHBEARER client_credentials token acquisition."
+        },
+        "oauth_client_id": {
+          "type": "string",
+          "default": "",
+          "description": "Optional OAuth2 client_id for Kafka OAUTHBEARER client_credentials grant."
+        },
+        "oauth_client_secret_env": {
+          "type": "string",
+          "default": "",
+          "description": "Optional environment variable name supplying the OAuth2 client_secret for Kafka OAUTHBEARER."
+        },
+        "oauth_scope": {
+          "type": "string",
+          "default": "",
+          "description": "Optional OAuth2 scope for Kafka OAUTHBEARER client_credentials grant."
+        },
+        "oauth_token_env": {
+          "type": "string",
+          "default": "",
+          "description": "Optional environment variable name supplying a static bearer token for Kafka OAUTHBEARER."
+        },
+        "oauth_extensions": {
+          "type": "object",
+          "additionalProperties": {
+            "type": "string"
+          },
+          "description": "Optional RFC 7628 OAUTHBEARER key-value extension pairs (e.g. logicalCluster, identityPoolId)."
+        },
+        "aws_role_arn": {
+          "type": "string",
+          "default": "",
+          "description": "Optional AWS IAM role ARN to assume via STS AssumeRole (e.g. for Kafka AWS_MSK_IAM)."
         },
         "compression": {
           "type": "string",
@@ -4260,7 +4343,7 @@
         "region": {
           "type": "string",
           "default": "",
-          "description": "Optional cloud region override (e.g. AWS OpenSearch Service SigV4 / Kinesis)."
+          "description": "Optional cloud region override (e.g. AWS OpenSearch Service SigV4, Kinesis, or Kafka AWS_MSK_IAM)."
         }
       }
     },
