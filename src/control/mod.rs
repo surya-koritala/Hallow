@@ -5,6 +5,7 @@
 pub mod auth;
 pub mod fleet;
 pub mod gitops;
+pub mod ha;
 pub mod packs;
 pub mod preview;
 pub mod saml;
@@ -30,6 +31,8 @@ pub struct ControlPlaneConfig {
     pub enabled: bool,
     /// Leader base URL (e.g. `http://127.0.0.1:9095` or `https://leader.internal:9095`).
     pub leader_url: String,
+    /// Optional ordered list of HA Leader URLs for automatic failover (combined with `leader_url`).
+    pub leader_urls: Vec<String>,
     /// Logical Worker Group name (e.g. `"prod-us-east"`, `"default"`).
     pub worker_group: String,
     /// Stable unique Worker identifier (defaults to `"worker-0"`).
@@ -57,6 +60,7 @@ impl Default for ControlPlaneConfig {
         Self {
             enabled: false,
             leader_url: String::new(),
+            leader_urls: Vec::new(),
             worker_group: "default".to_owned(),
             worker_id: "worker-0".to_owned(),
             auth_token: String::new(),
@@ -80,6 +84,22 @@ impl ControlPlaneConfig {
     /// Resolve bundle HMAC-SHA256 secret (`signing_secret_env` overrides literal `signing_secret`).
     pub fn resolve_signing_secret(&self) -> Option<String> {
         crate::sources::resolve_secret(&self.signing_secret_env, &self.signing_secret)
+    }
+
+    /// Build the ordered, deduplicated list of candidate Leader base URLs (stripped of trailing `/`).
+    pub fn candidate_leader_urls(&self) -> Vec<String> {
+        let mut out = Vec::new();
+        let primary = self.leader_url.trim().trim_end_matches('/');
+        if !primary.is_empty() {
+            out.push(primary.to_owned());
+        }
+        for raw in &self.leader_urls {
+            let trimmed = raw.trim().trim_end_matches('/');
+            if !trimmed.is_empty() && !out.iter().any(|existing| existing == trimmed) {
+                out.push(trimmed.to_owned());
+            }
+        }
+        out
     }
 }
 
@@ -252,12 +272,20 @@ mod tests {
 [control_plane]
 enabled = true
 leader_url = "http://127.0.0.1:9095"
+leader_urls = ["http://127.0.0.1:9095/", "http://127.0.0.1:9096"]
 worker_group = "prod-us-east"
 worker_id = "worker-01"
 heartbeat_interval_ms = 1000
 capture_capacity = 256
 "#;
-        assert!(crate::config::HallowConfig::from_toml_str(ok_toml).is_ok());
+        let parsed_ok = crate::config::HallowConfig::from_toml_str(ok_toml).unwrap();
+        assert_eq!(
+            parsed_ok.control_plane.candidate_leader_urls(),
+            vec![
+                "http://127.0.0.1:9095".to_owned(),
+                "http://127.0.0.1:9096".to_owned()
+            ]
+        );
 
         let bad_toml = r#"
 [control_plane]

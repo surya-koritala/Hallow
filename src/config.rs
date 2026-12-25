@@ -255,6 +255,7 @@ pub struct HallowConfig {
     pub sources: crate::sources::SourcesConfig,
     pub destinations: crate::destinations::DestinationsConfig,
     pub control_plane: crate::control::ControlPlaneConfig,
+    pub io_uring: crate::io_uring_transport::IoUringConfig,
 }
 
 /// Inbound server TLS / mutual TLS (mTLS) configuration (`[ingress.tls]`).
@@ -856,6 +857,9 @@ impl HallowConfig {
         if self.control_plane != next.control_plane {
             diffs.push("control_plane settings require a restart".to_owned());
         }
+        if self.io_uring != next.io_uring {
+            diffs.push("io_uring transport settings require a restart".to_owned());
+        }
         if diffs.is_empty() { Ok(()) } else { Err(diffs) }
     }
 
@@ -879,6 +883,9 @@ impl HallowConfig {
         self.validate_sources(&mut errors);
         self.validate_destinations(&mut errors);
         self.validate_control_plane(&mut errors);
+        if let Err(err) = self.io_uring.validate() {
+            errors.push(err);
+        }
 
         if errors.is_empty() {
             Ok(())
@@ -1496,11 +1503,20 @@ impl HallowConfig {
             }
             if !matches!(
                 dest.wal_mode.trim().to_ascii_lowercase().as_str(),
-                "" | "off" | "backpressure" | "always"
+                "" | "off" | "backpressure" | "on_backpressure" | "always"
             ) {
                 errors.push(format!(
-                    "destination '{name}' has invalid wal_mode '{}' (expected off, backpressure, or always)",
+                    "destination '{name}' has invalid wal_mode '{}' (expected off, backpressure, on_backpressure, or always)",
                     dest.wal_mode
+                ));
+            }
+            if !matches!(
+                dest.wal_sync_mode.trim().to_ascii_lowercase().as_str(),
+                "" | "relaxed" | "fsync"
+            ) {
+                errors.push(format!(
+                    "destination '{name}' has invalid wal_sync_mode '{}' (expected relaxed or fsync)",
+                    dest.wal_sync_mode
                 ));
             }
             if dest.kind == crate::destinations::DestinationKind::Clickhouse
@@ -1560,11 +1576,19 @@ impl HallowConfig {
             ));
         }
         if cp.enabled {
-            if !is_valid_http_endpoint(&cp.leader_url) {
-                errors.push(format!(
-                    "control_plane.leader_url ('{}') must be a valid http:// or https:// URL when enabled",
-                    cp.leader_url
-                ));
+            let candidates = cp.candidate_leader_urls();
+            if candidates.is_empty() {
+                errors.push(
+                    "control_plane requires at least one valid leader_url or leader_urls entry when enabled"
+                        .to_owned(),
+                );
+            }
+            for url in &candidates {
+                if !is_valid_http_endpoint(url) {
+                    errors.push(format!(
+                        "control_plane.leader_url ('{url}') must be a valid http:// or https:// URL when enabled"
+                    ));
+                }
             }
             if !is_safe_node_id(&cp.worker_group) {
                 errors.push(format!(

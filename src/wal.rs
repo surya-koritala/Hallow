@@ -56,9 +56,12 @@ pub struct DiskWal {
     dir: PathBuf,
     max_disk_bytes: u64,
     segment_bytes: u64,
+    fsync_on_write: bool,
     next_seg_id: u64,
     /// All segments currently on disk (`seg_id -> size_bytes`), ordered oldest-first.
     segments: BTreeMap<u64, u64>,
+    /// Tracked frame count per segment (`seg_id -> frame_count`) for accurate replay accounting.
+    segment_frames: BTreeMap<u64, u64>,
     total_bytes: u64,
     active: Option<ActiveWriter>,
     metrics: Arc<WalMetrics>,
@@ -67,12 +70,30 @@ pub struct DiskWal {
 impl DiskWal {
     /// Open or create a WAL directory, recovering any existing `seg-*.wal` segments across restarts.
     ///
+    /// Uses relaxed durability (`fsync_on_write = false`). Use [`Self::open_with_options`]
+    /// to enable per-append `sync_data` durability.
+    ///
     /// # Errors
     /// Returns `io::Error` if the directory cannot be created or listed.
     pub fn open(
         dir: PathBuf,
         max_disk_bytes: u64,
         segment_bytes: u64,
+        metrics: Arc<WalMetrics>,
+    ) -> io::Result<Self> {
+        Self::open_with_options(dir, max_disk_bytes, segment_bytes, false, metrics)
+    }
+
+    /// Open or create a WAL directory with explicit durability options, recovering any
+    /// existing `seg-*.wal` segments across restarts.
+    ///
+    /// # Errors
+    /// Returns `io::Error` if the directory cannot be created or listed.
+    pub fn open_with_options(
+        dir: PathBuf,
+        max_disk_bytes: u64,
+        segment_bytes: u64,
+        fsync_on_write: bool,
         metrics: Arc<WalMetrics>,
     ) -> io::Result<Self> {
         fs::create_dir_all(&dir)?;
@@ -98,12 +119,15 @@ impl DiskWal {
 
         metrics.disk_bytes.fetch_add(total_bytes, Ordering::Relaxed);
 
+        let max_disk = max_disk_bytes.max(64 * 1024);
         let mut wal = Self {
             dir,
-            max_disk_bytes: max_disk_bytes.max(64 * 1024),
-            segment_bytes: segment_bytes.clamp(4 * 1024, max_disk_bytes.max(64 * 1024)),
+            max_disk_bytes: max_disk,
+            segment_bytes: segment_bytes.clamp(4 * 1024, max_disk),
+            fsync_on_write,
             next_seg_id: max_id.saturating_add(1),
             segments,
+            segment_frames: BTreeMap::new(),
             total_bytes,
             active: None,
             metrics,
@@ -176,10 +200,15 @@ impl DiskWal {
             act.file.write_all(&header)?;
             act.file.write_all(payload)?;
             act.file.flush()?;
+            if self.fsync_on_write {
+                act.file.sync_data()?;
+            }
             act.bytes = act.bytes.saturating_add(frame_len);
             if let Some(entry) = self.segments.get_mut(&act.seg_id) {
                 *entry = act.bytes;
             }
+            let frames = self.segment_frames.entry(act.seg_id).or_insert(0);
+            *frames = frames.saturating_add(1);
             self.total_bytes = self.total_bytes.saturating_add(frame_len);
             self.metrics
                 .disk_bytes
@@ -187,6 +216,83 @@ impl DiskWal {
             self.metrics.spilled_batches.fetch_add(1, Ordering::Relaxed);
         }
 
+        Ok(())
+    }
+
+    /// Seal the active segment writer if it has buffered bytes so it becomes immediately
+    /// readable without waiting for `segment_bytes` to fill.
+    pub fn seal_if_nonempty(&mut self) {
+        if self.active.as_ref().is_some_and(|act| act.bytes > 0) {
+            self.seal_active();
+        }
+    }
+
+    /// Inspect the oldest pending segment without deleting it, verifying every CRC-32 frame.
+    ///
+    /// If a segment contains zero valid frames (empty or wholly corrupt), it is deleted
+    /// immediately and scanning advances to the next oldest segment.
+    ///
+    /// # Errors
+    /// Returns `io::Error` if reading a segment file fails.
+    pub fn peek_oldest_segment(&mut self) -> io::Result<Option<(u64, Vec<ExportJob>)>> {
+        loop {
+            let Some(&oldest_id) = self.segments.keys().next() else {
+                return Ok(None);
+            };
+            if self.active.as_ref().is_some_and(|a| a.seg_id == oldest_id) {
+                self.seal_active();
+            }
+
+            let path = self.segment_path(oldest_id);
+            let raw = match fs::read(&path) {
+                Ok(b) => b,
+                Err(err) if err.kind() == io::ErrorKind::NotFound => {
+                    self.remove_segment_bookkeeping(oldest_id);
+                    continue;
+                }
+                Err(err) => return Err(err),
+            };
+
+            let (jobs, corrupt) = decode_segment_frames(&raw);
+            if corrupt > 0 {
+                self.metrics
+                    .corrupt_records
+                    .fetch_add(corrupt, Ordering::Relaxed);
+            }
+            if jobs.is_empty() {
+                let _ = fs::remove_file(&path);
+                self.remove_segment_bookkeeping(oldest_id);
+                continue;
+            }
+            self.segment_frames
+                .insert(oldest_id, u64::try_from(jobs.len()).unwrap_or(u64::MAX));
+            return Ok(Some((oldest_id, jobs)));
+        }
+    }
+
+    /// Acknowledge and delete `seg_id` only after upstream delivery succeeds, reclaiming
+    /// disk accounting and advancing `replayed_batches`.
+    ///
+    /// # Errors
+    /// Returns `io::Error` if removing the segment file fails for a reason other than `NotFound`.
+    pub fn ack_segment(&mut self, seg_id: u64) -> io::Result<()> {
+        if self.active.as_ref().is_some_and(|a| a.seg_id == seg_id) {
+            self.seal_active();
+        }
+        let path = self.segment_path(seg_id);
+        match fs::remove_file(&path) {
+            Ok(()) => {}
+            Err(err) if err.kind() == io::ErrorKind::NotFound => {}
+            Err(err) => return Err(err),
+        }
+        let existed = self.segments.contains_key(&seg_id);
+        let replayed = self.segment_frames.remove(&seg_id).unwrap_or(1);
+        self.remove_segment_bookkeeping(seg_id);
+        if existed {
+            self.metrics
+                .replayed_batches
+                .fetch_add(replayed, Ordering::Relaxed);
+        }
         Ok(())
     }
 
@@ -238,6 +344,9 @@ impl DiskWal {
     fn seal_active(&mut self) {
         if let Some(mut act) = self.active.take() {
             let _ = act.file.flush();
+            if self.fsync_on_write {
+                let _ = act.file.sync_data();
+            }
         }
     }
 
@@ -259,6 +368,7 @@ impl DiskWal {
     }
 
     fn remove_segment_bookkeeping(&mut self, seg_id: u64) {
+        self.segment_frames.remove(&seg_id);
         if let Some(sz) = self.segments.remove(&seg_id) {
             self.total_bytes = self.total_bytes.saturating_sub(sz);
             // Saturating atomic subtraction on global disk_bytes gauge.
@@ -477,6 +587,167 @@ mod tests {
         metrics2.render_prometheus(&mut prom);
         assert!(prom.contains("hallow_wal_spilled_batches_total"));
         assert!(prom.contains("hallow_wal_evicted_segments_total"));
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn wal_peek_preserves_segment_until_ack_and_skips_corrupt_segments() {
+        let dir = temp_wal_dir("peek-ack");
+        let metrics = Arc::new(WalMetrics::default());
+
+        let mut wal = DiskWal::open_with_options(
+            dir.clone(),
+            256 * 1024,
+            16 * 1024,
+            false,
+            Arc::clone(&metrics),
+        )
+        .unwrap();
+
+        wal.append(&ExportJob {
+            kind: ExportKind::Logs,
+            payload: Bytes::from_static(b"batch-alpha"),
+            item_count: 2,
+        })
+        .unwrap();
+        wal.append(&ExportJob {
+            kind: ExportKind::Traces,
+            payload: Bytes::from_static(b"batch-beta"),
+            item_count: 3,
+        })
+        .unwrap();
+
+        // Seal non-empty active writer so segment is immediately readable.
+        wal.seal_if_nonempty();
+        // Calling seal_if_nonempty again on empty active writer is a safe no-op.
+        wal.seal_if_nonempty();
+
+        // First peek simulates failed upstream delivery: segment MUST remain on disk!
+        let (seg_id_1, jobs_1) = wal.peek_oldest_segment().unwrap().unwrap();
+        assert_eq!(jobs_1.len(), 2);
+        assert_eq!(jobs_1[0].payload, Bytes::from_static(b"batch-alpha"));
+        assert_eq!(jobs_1[1].payload, Bytes::from_static(b"batch-beta"));
+        assert!(wal.has_pending());
+        assert!(wal.total_bytes() > 0);
+        assert_eq!(metrics.replayed_batches.load(Ordering::Relaxed), 0);
+
+        // Second peek returns the exact same un-acknowledged segment!
+        let (seg_id_2, jobs_2) = wal.peek_oldest_segment().unwrap().unwrap();
+        assert_eq!(seg_id_1, seg_id_2);
+        assert_eq!(jobs_2.len(), 2);
+
+        // Acknowledge after delivery succeeds: deletes segment and zeroes disk_bytes!
+        wal.ack_segment(seg_id_1).unwrap();
+        assert!(!wal.has_pending());
+        assert_eq!(wal.total_bytes(), 0);
+        assert_eq!(metrics.disk_bytes.load(Ordering::Relaxed), 0);
+        assert_eq!(metrics.replayed_batches.load(Ordering::Relaxed), 2);
+        // Double ack is idempotent and does not double-count replayed_batches.
+        wal.ack_segment(seg_id_1).unwrap();
+        assert_eq!(metrics.replayed_batches.load(Ordering::Relaxed), 2);
+
+        // Write a wholly corrupt oldest segment followed by a valid segment:
+        // peek_oldest_segment deletes the corrupt segment and advances cleanly!
+        let corrupt_path = dir.join("seg-0000000000000001.wal");
+        fs::write(&corrupt_path, b"not-a-valid-hwl1-frame-at-all").unwrap();
+        wal.append(&ExportJob {
+            kind: ExportKind::Metrics,
+            payload: Bytes::from_static(b"metric-after-corrupt"),
+            item_count: 5,
+        })
+        .unwrap();
+        wal.seal_if_nonempty();
+        drop(wal);
+
+        let metrics_reopen = Arc::new(WalMetrics::default());
+        let mut wal_reopen = DiskWal::open_with_options(
+            dir.clone(),
+            256 * 1024,
+            16 * 1024,
+            false,
+            Arc::clone(&metrics_reopen),
+        )
+        .unwrap();
+        let (valid_seg, valid_jobs) = wal_reopen.peek_oldest_segment().unwrap().unwrap();
+        assert_eq!(valid_jobs.len(), 1);
+        assert_eq!(
+            valid_jobs[0].payload,
+            Bytes::from_static(b"metric-after-corrupt")
+        );
+        assert!(metrics_reopen.corrupt_records.load(Ordering::Relaxed) >= 1);
+        assert!(!corrupt_path.exists());
+
+        wal_reopen.ack_segment(valid_seg).unwrap();
+        assert_eq!(wal_reopen.total_bytes(), 0);
+        assert_eq!(metrics_reopen.disk_bytes.load(Ordering::Relaxed), 0);
+        assert_eq!(metrics_reopen.replayed_batches.load(Ordering::Relaxed), 1);
+        assert!(wal_reopen.peek_oldest_segment().unwrap().is_none());
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn wal_fsync_mode_writes_and_recovers_cleanly() {
+        let dir = temp_wal_dir("fsync");
+        let metrics = Arc::new(WalMetrics::default());
+
+        {
+            let mut wal = DiskWal::open_with_options(
+                dir.clone(),
+                128 * 1024,
+                4 * 1024,
+                true,
+                Arc::clone(&metrics),
+            )
+            .unwrap();
+            for i in 0..5u32 {
+                wal.append(&ExportJob {
+                    kind: ExportKind::Logs,
+                    payload: Bytes::from(format!("fsync-batch-{i}")),
+                    item_count: 1,
+                })
+                .unwrap();
+            }
+            assert!(wal.total_bytes() > 0);
+            // Drop without explicit seal to simulate crash after fsynced appends.
+        }
+
+        let metrics2 = Arc::new(WalMetrics::default());
+        let mut recovered = DiskWal::open_with_options(
+            dir.clone(),
+            128 * 1024,
+            4 * 1024,
+            true,
+            Arc::clone(&metrics2),
+        )
+        .unwrap();
+        assert!(recovered.has_pending());
+        assert_eq!(
+            metrics2.disk_bytes.load(Ordering::Relaxed),
+            recovered.total_bytes()
+        );
+
+        let mut got = Vec::new();
+        while let Some((seg_id, jobs)) = recovered.peek_oldest_segment().unwrap() {
+            for j in jobs {
+                got.push(String::from_utf8(j.payload.to_vec()).unwrap());
+            }
+            recovered.ack_segment(seg_id).unwrap();
+        }
+        assert_eq!(
+            got,
+            vec![
+                "fsync-batch-0",
+                "fsync-batch-1",
+                "fsync-batch-2",
+                "fsync-batch-3",
+                "fsync-batch-4",
+            ]
+        );
+        assert_eq!(recovered.total_bytes(), 0);
+        assert_eq!(metrics2.disk_bytes.load(Ordering::Relaxed), 0);
+        assert_eq!(metrics2.replayed_batches.load(Ordering::Relaxed), 5);
 
         let _ = fs::remove_dir_all(&dir);
     }

@@ -1996,10 +1996,14 @@ async fn start_with_config_path_inner(
         metrics: Arc::clone(&metrics),
         capture: Arc::clone(&capture),
     });
-    let sources = Arc::new(SourceSupervisor::spawn(
+    let io_uring_metrics = Arc::new(crate::io_uring_transport::IoUringMetrics::default());
+    let io_uring_backend = cfg.io_uring.effective_backend();
+    let sources = Arc::new(SourceSupervisor::spawn_with_io_uring(
         &cfg.sources,
         source_sink,
         Arc::clone(&source_metrics),
+        Some(&cfg.io_uring),
+        Some(Arc::clone(&io_uring_metrics)),
     )?);
     let source_addrs = sources.addrs();
 
@@ -2065,6 +2069,8 @@ async fn start_with_config_path_inner(
             cardinality: Arc::clone(&cardinality),
             cluster_metrics: Arc::clone(&cluster_metrics),
             source_metrics: Arc::clone(&source_metrics),
+            io_uring_metrics: Arc::clone(&io_uring_metrics),
+            io_uring_backend,
             destinations_rx: destinations_rx.clone(),
             transform_rx,
             reloader: Arc::clone(&reloader),
@@ -3525,6 +3531,8 @@ struct AdminState {
     cardinality: Arc<CardinalityFirewall>,
     cluster_metrics: Arc<ClusterMetrics>,
     source_metrics: Arc<SourceMetrics>,
+    io_uring_metrics: Arc<crate::io_uring_transport::IoUringMetrics>,
+    io_uring_backend: crate::io_uring_transport::TransportBackend,
     destinations_rx: watch::Receiver<Arc<DestinationRouter>>,
     transform_rx: watch::Receiver<Arc<LiveTransformSnapshot>>,
     reloader: Arc<ConfigReloader>,
@@ -3920,6 +3928,9 @@ async fn handle_admin(req: Request<Incoming>, state: &AdminState) -> Response<Co
             snap.lookups.render_prometheus(&mut body);
             snap.pipelines.metrics().render_prometheus(&mut body);
             state.source_metrics.render_prometheus(&mut body);
+            state
+                .io_uring_metrics
+                .render_prometheus(state.io_uring_backend, &mut body);
             let dest_router = Arc::clone(&*state.destinations_rx.borrow());
             dest_router.metrics().render_prometheus(&mut body);
             let mut resp = Response::new(ControlBody::full(Bytes::from(body)));

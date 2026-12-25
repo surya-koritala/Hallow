@@ -13,7 +13,7 @@ pub mod wire_sinks;
 
 pub use router::{DestinationRouter, DlqReplaySummary};
 
-use crate::config::ClientTlsConfig;
+use crate::config::{ByteSize, ClientTlsConfig};
 use crate::wire::{encode_varint, scan_export_logs_request};
 use bytes::Bytes;
 use serde::Deserialize;
@@ -168,9 +168,21 @@ pub struct DestinationConfig {
     /// Optional cloud region / custom S3 endpoint for `s3://` or `gs://`/`az://` DLQ.
     pub dlq_region: String,
     pub dlq_endpoint: String,
-    /// Per-destination WAL mode: `off`, `backpressure`, or `always`.
+    /// Per-destination WAL mode: `off`, `backpressure`, `on_backpressure`, or `always`.
     pub wal_mode: String,
     pub wal_dir: String,
+    /// Maximum persistent disk buffer size for this destination (clamped `64 KiB ..= 64 GiB`).
+    pub wal_max_bytes: ByteSize,
+    /// Target WAL segment rotation size.
+    pub wal_segment_bytes: ByteSize,
+    /// WAL durability mode: `"relaxed"` (flush only) or `"fsync"` (`sync_data` per append).
+    pub wal_sync_mode: String,
+    /// Optional WAL replay rate limit in bytes/sec (`0` = unlimited).
+    pub wal_drain_max_bps: u64,
+    /// Consecutive upstream delivery failures required to open the circuit breaker (`0` disables).
+    pub circuit_breaker_failures: u32,
+    /// Circuit breaker open cooldown duration in milliseconds (clamped `100..=300_000`).
+    pub circuit_breaker_cooldown_ms: u64,
     pub tls: ClientTlsConfig,
     pub tls_enabled: bool,
     pub extra_headers: BTreeMap<String, String>,
@@ -213,6 +225,12 @@ impl Default for DestinationConfig {
             dlq_endpoint: String::new(),
             wal_mode: "off".to_owned(),
             wal_dir: String::new(),
+            wal_max_bytes: ByteSize::bytes(1024 * 1024 * 1024),
+            wal_segment_bytes: ByteSize::bytes(16 * 1024 * 1024),
+            wal_sync_mode: "relaxed".to_owned(),
+            wal_drain_max_bps: 0,
+            circuit_breaker_failures: 5,
+            circuit_breaker_cooldown_ms: 5_000,
             tls: ClientTlsConfig::default(),
             tls_enabled: false,
             extra_headers: BTreeMap::new(),
@@ -310,6 +328,10 @@ pub struct SingleDestMetrics {
     pub dlq_replayed: AtomicU64,
     pub failovers: AtomicU64,
     pub backpressure_drops: AtomicU64,
+    pub disk_buffer_bytes: AtomicU64,
+    pub disk_buffer_spilled: AtomicU64,
+    pub disk_buffer_replayed: AtomicU64,
+    pub circuit_open: AtomicU64,
 }
 
 /// Non-secret connection metadata exposed in `/api/v1/destinations`.
@@ -377,6 +399,26 @@ impl DestinationsMetrics {
                 out,
                 "hallow_dest_backpressure_drops_total{{dest=\"{name}\",kind=\"{k}\"}} {}",
                 m.backpressure_drops.load(Ordering::Relaxed)
+            );
+            let _ = writeln!(
+                out,
+                "hallow_dest_disk_buffer_bytes{{dest=\"{name}\",kind=\"{k}\"}} {}",
+                m.disk_buffer_bytes.load(Ordering::Relaxed)
+            );
+            let _ = writeln!(
+                out,
+                "hallow_dest_disk_buffer_spilled_total{{dest=\"{name}\",kind=\"{k}\"}} {}",
+                m.disk_buffer_spilled.load(Ordering::Relaxed)
+            );
+            let _ = writeln!(
+                out,
+                "hallow_dest_disk_buffer_replayed_total{{dest=\"{name}\",kind=\"{k}\"}} {}",
+                m.disk_buffer_replayed.load(Ordering::Relaxed)
+            );
+            let _ = writeln!(
+                out,
+                "hallow_dest_circuit_open{{dest=\"{name}\",kind=\"{k}\"}} {}",
+                m.circuit_open.load(Ordering::Relaxed)
             );
         }
     }
@@ -1045,6 +1087,49 @@ mod tests {
         let mut prom = String::new();
         reg.render_prometheus(&mut prom);
         assert!(prom.contains("hallow_dest_events_sent_total{dest=\"ch\",kind=\"clickhouse\"} 0"));
+        assert!(prom.contains("hallow_dest_disk_buffer_bytes{dest=\"ch\",kind=\"clickhouse\"} 0"));
+        assert!(
+            prom.contains(
+                "hallow_dest_disk_buffer_spilled_total{dest=\"ch\",kind=\"clickhouse\"} 0"
+            )
+        );
+        assert!(
+            prom.contains(
+                "hallow_dest_disk_buffer_replayed_total{dest=\"ch\",kind=\"clickhouse\"} 0"
+            )
+        );
+        assert!(prom.contains("hallow_dest_circuit_open{dest=\"ch\",kind=\"clickhouse\"} 0"));
+
+        // Verify new WAL & circuit-breaker config fields deserialize with backwards-compatible defaults.
+        let minimal: DestinationConfig = toml::from_str("name = \"d1\"").unwrap();
+        assert_eq!(minimal.wal_max_bytes, ByteSize::bytes(1024 * 1024 * 1024));
+        assert_eq!(minimal.wal_segment_bytes, ByteSize::bytes(16 * 1024 * 1024));
+        assert_eq!(minimal.wal_sync_mode, "relaxed");
+        assert_eq!(minimal.wal_drain_max_bps, 0);
+        assert_eq!(minimal.circuit_breaker_failures, 5);
+        assert_eq!(minimal.circuit_breaker_cooldown_ms, 5_000);
+
+        let custom: DestinationConfig = toml::from_str(
+            r#"
+name = "d2"
+wal_max_bytes = "2GiB"
+wal_segment_bytes = "8MiB"
+wal_sync_mode = "fsync"
+wal_drain_max_bps = 1048576
+circuit_breaker_failures = 3
+circuit_breaker_cooldown_ms = 2500
+"#,
+        )
+        .unwrap();
+        assert_eq!(
+            custom.wal_max_bytes,
+            ByteSize::bytes(2 * 1024 * 1024 * 1024)
+        );
+        assert_eq!(custom.wal_segment_bytes, ByteSize::bytes(8 * 1024 * 1024));
+        assert_eq!(custom.wal_sync_mode, "fsync");
+        assert_eq!(custom.wal_drain_max_bps, 1_048_576);
+        assert_eq!(custom.circuit_breaker_failures, 3);
+        assert_eq!(custom.circuit_breaker_cooldown_ms, 2_500);
 
         // Exercise remaining enum variants, severity levels, AnyValue scalar types & proto skips
         for kind in [

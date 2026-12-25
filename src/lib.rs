@@ -12,6 +12,7 @@ pub mod cold;
 pub mod config;
 pub mod control;
 pub mod destinations;
+pub mod doctor;
 pub mod exporter;
 pub mod expr;
 pub mod framer;
@@ -142,6 +143,15 @@ struct LeaderCliArgs {
     /// Optional bootstrap Admin Bearer token (enables RBAC enforcement immediately).
     #[arg(long)]
     admin_token: Option<String>,
+    /// Optional object-store URI (`s3://...`, `file://...`) enabling Active-Standby HA Leader election.
+    #[arg(long)]
+    ha_store_uri: Option<String>,
+    /// Optional explicit HA node ID override.
+    #[arg(long)]
+    ha_node_id: Option<String>,
+    /// Optional advertised HTTP URL used for standby `307` leader redirects.
+    #[arg(long)]
+    ha_advertise_url: Option<String>,
 }
 
 #[derive(Debug, Subcommand)]
@@ -159,6 +169,15 @@ enum Command {
         /// Path to TOML configuration file to validate.
         #[arg(short, long)]
         config: PathBuf,
+    },
+    /// Run preflight host, cgroup memory, storage, `io_uring`, TLS, and secret diagnostics.
+    Doctor {
+        /// Optional TOML configuration file to inspect (uses defaults if omitted).
+        #[arg(short, long)]
+        config: Option<PathBuf>,
+        /// Emit machine-readable JSON instead of human-readable text.
+        #[arg(long)]
+        json: bool,
     },
     /// Stream and filter archived Parquet/NDJSON telemetry from cold storage into a live destination.
     Replay(Box<ReplayCliArgs>),
@@ -259,6 +278,16 @@ fn run_leader_cli<W: Write, E: Write>(
             ..Default::default()
         });
     }
+    if let Some(store_uri) = args.ha_store_uri {
+        cfg.ha.enabled = true;
+        cfg.ha.store_uri = store_uri;
+    }
+    if let Some(node_id) = args.ha_node_id {
+        cfg.ha.node_id = node_id;
+    }
+    if let Some(adv_url) = args.ha_advertise_url {
+        cfg.ha.advertise_url = adv_url;
+    }
     let Ok(rt) = tokio::runtime::Builder::new_multi_thread()
         .enable_all()
         .build()
@@ -272,6 +301,45 @@ fn run_leader_cli<W: Write, E: Write>(
             let _ = writeln!(stderr, "leader error: {err}");
             ExitCode::FAILURE
         }
+    }
+}
+
+fn run_doctor_cli<W: Write, E: Write>(
+    config: Option<&PathBuf>,
+    json: bool,
+    stdout: &mut W,
+    stderr: &mut E,
+) -> ExitCode {
+    let cfg = match config {
+        Some(path) => match std::fs::read_to_string(path) {
+            Ok(raw) => match toml::from_str::<HallowConfig>(&raw) {
+                Ok(c) => c,
+                Err(err) => {
+                    let _ = writeln!(stderr, "invalid config TOML: {err}");
+                    return ExitCode::from(2);
+                }
+            },
+            Err(err) => {
+                let _ = writeln!(stderr, "failed to read config '{}': {err}", path.display());
+                return ExitCode::from(2);
+            }
+        },
+        None => HallowConfig::default(),
+    };
+    let env = doctor::HostEnvironment::detect();
+    let report = doctor::run_doctor_full(&cfg, Some(&cfg.io_uring), &env);
+    let rendered = if json {
+        report.to_json()
+    } else {
+        report.render_text()
+    };
+    if writeln!(stdout, "{rendered}").is_err() {
+        return ExitCode::FAILURE;
+    }
+    if report.has_failures() {
+        ExitCode::FAILURE
+    } else {
+        ExitCode::SUCCESS
     }
 }
 
@@ -323,6 +391,7 @@ where
                 ExitCode::from(2)
             }
         },
+        Command::Doctor { config, json } => run_doctor_cli(config.as_ref(), json, stdout, stderr),
         Command::Replay(args) => run_replay_cli(*args, stdout, stderr),
         Command::Leader(args) => run_leader_cli(*args, stdout, stderr),
         Command::Run { config } => {
@@ -458,6 +527,71 @@ mod tests {
 
         let _ = fs::remove_file(&valid_path);
         let _ = fs::remove_file(&bad_path);
+    }
+
+    #[test]
+    fn doctor_cli_runs_text_and_json_and_flags_invalid_configs() {
+        let mut out = Vec::new();
+        let mut err = Vec::new();
+        assert_eq!(
+            run(os_args(&["hallow", "doctor"]), &mut out, &mut err),
+            ExitCode::SUCCESS
+        );
+        let text = String::from_utf8(out).unwrap();
+        assert!(text.contains("config_validation"));
+        assert!(text.contains("memory_sizing"));
+
+        let mut out = Vec::new();
+        let mut err = Vec::new();
+        assert_eq!(
+            run(os_args(&["hallow", "doctor", "--json"]), &mut out, &mut err),
+            ExitCode::SUCCESS
+        );
+        let json = String::from_utf8(out).unwrap();
+        assert!(json.contains("\"checks\":["));
+        assert!(json.contains("\"fail\":0"));
+
+        let dir = std::env::temp_dir();
+        let bad_path = dir.join(format!("hallow-doc-bad-{}.toml", std::process::id()));
+        fs::write(&bad_path, "[arena]\nmax_trace_mem = \"1MiB\"\n").unwrap();
+        let mut out = Vec::new();
+        let mut err = Vec::new();
+        assert_eq!(
+            run(
+                os_args(&[
+                    "hallow",
+                    "doctor",
+                    "-c",
+                    bad_path.to_str().unwrap(),
+                    "--json"
+                ]),
+                &mut out,
+                &mut err
+            ),
+            ExitCode::FAILURE
+        );
+        assert!(
+            String::from_utf8(out)
+                .unwrap()
+                .contains("\"status\":\"fail\"")
+        );
+        let _ = fs::remove_file(&bad_path);
+
+        let mut out = Vec::new();
+        let mut err = Vec::new();
+        assert_eq!(
+            run(
+                os_args(&["hallow", "doctor", "-c", "/nonexistent/hallow-doctor.toml"]),
+                &mut out,
+                &mut err
+            ),
+            ExitCode::from(2)
+        );
+        assert!(
+            String::from_utf8(err)
+                .unwrap()
+                .contains("failed to read config")
+        );
     }
 
     #[test]

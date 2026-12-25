@@ -1,4 +1,5 @@
 {{- if .Values.leader.enabled }}
+{{- $hasConfig := or .Values.leader.configToml .Values.leader.ha.enabled }}
 apiVersion: apps/v1
 kind: StatefulSet
 metadata:
@@ -18,9 +19,9 @@ spec:
         {{- with .Values.leader.podLabels }}
         {{- toYaml . | nindent 8 }}
         {{- end }}
-      {{- if or .Values.leader.configToml .Values.leader.podAnnotations }}
+      {{- if or $hasConfig .Values.leader.podAnnotations }}
       annotations:
-        {{- if .Values.leader.configToml }}
+        {{- if $hasConfig }}
         checksum/leader-config: {{ include (print $.Template.BasePath "/leader-configmap.yaml") . | sha256sum }}
         {{- end }}
         {{- with .Values.leader.podAnnotations }}
@@ -51,7 +52,7 @@ spec:
             - "0.0.0.0:{{ .Values.leader.service.port }}"
             - --data-dir
             - /var/lib/hallow-leader
-            {{- if .Values.leader.configToml }}
+            {{- if $hasConfig }}
             - --config
             - /etc/hallow-leader/leader.toml
             {{- end }}
@@ -67,8 +68,18 @@ spec:
             - name: http
               containerPort: {{ .Values.leader.service.port }}
               protocol: TCP
-          {{- if or (and .Values.leader.existingSecret (or .Values.leader.signingSecretKey .Values.leader.adminTokenKey)) .Values.leader.extraEnv }}
+          {{- if or .Values.leader.ha.enabled (and .Values.leader.existingSecret (or .Values.leader.signingSecretKey .Values.leader.adminTokenKey)) .Values.leader.extraEnv }}
           env:
+            {{- if .Values.leader.ha.enabled }}
+            - name: POD_NAME
+              valueFrom:
+                fieldRef:
+                  fieldPath: metadata.name
+            - name: HALLOW_HA_NODE_ID
+              value: "$(POD_NAME)"
+            - name: HALLOW_HA_ADVERTISE_URL
+              value: "{{ ternary "https" "http" .Values.leader.tls.enabled }}://$(POD_NAME).{{ include "hallow.leaderFullname" . }}:{{ .Values.leader.service.port }}"
+            {{- end }}
             {{- if and .Values.leader.existingSecret .Values.leader.signingSecretKey }}
             - name: HALLOW_BUNDLE_SIGNING_SECRET
               valueFrom:
@@ -112,7 +123,7 @@ spec:
           volumeMounts:
             - name: data
               mountPath: /var/lib/hallow-leader
-            {{- if .Values.leader.configToml }}
+            {{- if $hasConfig }}
             - name: leader-config
               mountPath: /etc/hallow-leader/leader.toml
               subPath: leader.toml
@@ -123,13 +134,13 @@ spec:
               mountPath: /etc/hallow-leader/tls
               readOnly: true
             {{- end }}
-      {{- if or (not .Values.leader.persistence.enabled) .Values.leader.configToml .Values.leader.tls.secretName }}
+      {{- if or (not .Values.leader.persistence.enabled) $hasConfig .Values.leader.tls.secretName }}
       volumes:
         {{- if not .Values.leader.persistence.enabled }}
         - name: data
           emptyDir: {}
         {{- end }}
-        {{- if .Values.leader.configToml }}
+        {{- if $hasConfig }}
         - name: leader-config
           configMap:
             name: {{ include "hallow.leaderFullname" . }}-config
