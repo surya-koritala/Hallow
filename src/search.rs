@@ -44,8 +44,10 @@ const MAX_TOP_K: usize = 1_000;
 const DEFAULT_MAX_FILES: usize = 10_000;
 const HARD_MAX_FILES: usize = 100_000;
 const MAX_AGG_BUCKETS: usize = 65_536;
+const MAX_RESERVOIR_SAMPLES: usize = 4_096;
 const OVERFLOW_BUCKET_KEY: &str = "__overflow__";
 const MAX_DECOMPRESSED_BYTES: usize = 256 * 1024 * 1024;
+const DEFAULT_TIMECHART_SPAN_NS: u64 = 300_000_000_000;
 
 const WIRE_VARINT: u8 = 0;
 const WIRE_I64: u8 = 1;
@@ -88,6 +90,12 @@ pub struct SearchRequest {
     pub top_k: usize,
     /// Bounded safety cap on the number of non-pruned files scanned (default `10_000`).
     pub max_files: usize,
+    /// Optional Pipe Query Language expression (e.g., `service=api* severity>=ERROR | stats count() by service`).
+    pub query: String,
+    /// Optional explicit object-key allowlist used by Leader distributed search to assign disjoint file shards.
+    pub files: Vec<String>,
+    /// When `true` on the Fleet Leader (`POST /api/v1/search`), fans out matching file shards across healthy workers.
+    pub distributed: bool,
 }
 
 impl Default for SearchRequest {
@@ -109,12 +117,15 @@ impl Default for SearchRequest {
             group_by: String::new(),
             top_k: DEFAULT_TOP_K,
             max_files: DEFAULT_MAX_FILES,
+            query: String::new(),
+            files: Vec::new(),
+            distributed: false,
         }
     }
 }
 
 impl SearchRequest {
-    /// Validate query syntax, URI scheme, signal, time range, regex, and `group_by` dimension.
+    /// Validate query syntax, URI scheme, signal, time range, regex, `group_by` dimension, and pipe query.
     ///
     /// # Errors
     /// Returns a diagnostic error string when any field is invalid.
@@ -143,7 +154,68 @@ impl SearchRequest {
                 .map_err(|e| format!("invalid search body_regex: {e}"))?;
         }
         let _ = GroupBy::parse(&self.group_by)?;
+        if !self.query.trim().is_empty() {
+            let _ = parse_pipe_query(&self.query)?;
+        }
         Ok(())
+    }
+
+    /// Serialize this search request as valid compact JSON (used for Leader-to-Worker shard fan-out).
+    pub fn to_json(&self) -> String {
+        let mut out = String::with_capacity(256 + self.files.len() * 64 + self.query.len());
+        out.push_str("{\"source\":");
+        push_json_str(&mut out, &self.source);
+        out.push_str(",\"region\":");
+        push_json_str(&mut out, &self.region);
+        out.push_str(",\"endpoint\":");
+        push_json_str(&mut out, &self.endpoint);
+        let _ = write!(out, ",\"allow_http\":{},\"signal\":", self.allow_http);
+        push_json_str(&mut out, &self.signal);
+        out.push_str(",\"from_ns\":");
+        match self.from_ns {
+            Some(v) => {
+                let _ = write!(out, "{v}");
+            }
+            None => out.push_str("null"),
+        }
+        out.push_str(",\"to_ns\":");
+        match self.to_ns {
+            Some(v) => {
+                let _ = write!(out, "{v}");
+            }
+            None => out.push_str("null"),
+        }
+        out.push_str(",\"service\":");
+        push_json_str(&mut out, &self.service);
+        out.push_str(",\"trace_id_hex\":");
+        push_json_str(&mut out, &self.trace_id_hex);
+        let _ = write!(
+            out,
+            ",\"min_severity\":{},\"body_regex\":",
+            self.min_severity
+        );
+        push_json_str(&mut out, &self.body_regex);
+        let _ = write!(
+            out,
+            ",\"limit\":{},\"offset\":{},\"group_by\":",
+            self.limit, self.offset
+        );
+        push_json_str(&mut out, &self.group_by);
+        let _ = write!(
+            out,
+            ",\"top_k\":{},\"max_files\":{},\"query\":",
+            self.top_k, self.max_files
+        );
+        push_json_str(&mut out, &self.query);
+        out.push_str(",\"files\":[");
+        for (i, f) in self.files.iter().enumerate() {
+            if i > 0 {
+                out.push(',');
+            }
+            push_json_str(&mut out, f);
+        }
+        let _ = write!(out, "],\"distributed\":{}}}", self.distributed);
+        out
     }
 }
 
@@ -176,7 +248,24 @@ pub struct SearchBucket {
     pub max_ts_ns: u64,
 }
 
-/// Deterministic summary, paginated hits, and top-K aggregations returned by [`execute_search`].
+/// Single grouped statistics row produced by `| stats ...`.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct StatsRow {
+    pub group_keys: Vec<(String, String)>,
+    pub values: Vec<(String, f64)>,
+    pub count: u64,
+}
+
+/// Time-aligned series bucket produced by `| timechart ...`.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct TimechartBucket {
+    pub bucket_start_ns: u64,
+    pub series: String,
+    pub count: u64,
+    pub value: f64,
+}
+
+/// Deterministic summary, paginated hits, pipe stats, timechart, and top-K aggregations returned by [`execute_search`].
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct SearchReport {
     pub files_scanned: u64,
@@ -188,16 +277,24 @@ pub struct SearchReport {
     pub elapsed_ms: u64,
     pub hits: Vec<SearchHit>,
     pub buckets: Vec<SearchBucket>,
+    pub stats_rows: Vec<StatsRow>,
+    pub timeline: Vec<TimechartBucket>,
+    pub distributed: bool,
+    pub workers_queried: usize,
 }
 
 impl SearchReport {
     /// Serialize the full search report as valid compact JSON (escaping all strings safely).
     pub fn to_json(&self) -> String {
-        let cap = 256 + self.hits.len() * 256 + self.buckets.len() * 64;
+        let cap = 320
+            + self.hits.len() * 256
+            + self.buckets.len() * 64
+            + self.stats_rows.len() * 128
+            + self.timeline.len() * 80;
         let mut out = String::with_capacity(cap);
         let _ = write!(
             out,
-            "{{\"files_scanned\":{},\"files_pruned\":{},\"rows_scanned\":{},\"rows_matched\":{},\"total_hits_returned\":{},\"truncated\":{},\"elapsed_ms\":{},\"hits\":[",
+            "{{\"files_scanned\":{},\"files_pruned\":{},\"rows_scanned\":{},\"rows_matched\":{},\"total_hits_returned\":{},\"truncated\":{},\"elapsed_ms\":{},\"distributed\":{},\"workers_queried\":{},\"hits\":[",
             self.files_scanned,
             self.files_pruned,
             self.rows_scanned,
@@ -205,51 +302,14 @@ impl SearchReport {
             self.total_hits_returned,
             self.truncated,
             self.elapsed_ms,
+            self.distributed,
+            self.workers_queried,
         );
         for (i, hit) in self.hits.iter().enumerate() {
             if i > 0 {
                 out.push(',');
             }
-            out.push_str("{\"signal\":");
-            push_json_str(&mut out, &hit.signal);
-            let _ = write!(
-                out,
-                ",\"timestamp_ns\":{},\"service_name\":",
-                hit.timestamp_ns
-            );
-            push_json_str(&mut out, &hit.service_name);
-            let _ = write!(
-                out,
-                ",\"severity_number\":{},\"severity_text\":",
-                hit.severity_number
-            );
-            push_json_str(&mut out, &hit.severity_text);
-            out.push_str(",\"trace_id\":");
-            push_json_str(&mut out, &hit.trace_id);
-            out.push_str(",\"span_id\":");
-            push_json_str(&mut out, &hit.span_id);
-            out.push_str(",\"span_name\":");
-            push_json_str(&mut out, &hit.span_name);
-            let _ = write!(
-                out,
-                ",\"duration_ns\":{},\"status_code\":{},\"body\":",
-                hit.duration_ns, hit.status_code
-            );
-            push_json_str(&mut out, &hit.body);
-            out.push_str(",\"metric_name\":");
-            push_json_str(&mut out, &hit.metric_name);
-            out.push_str(",\"metric_value\":");
-            match hit.metric_value {
-                Some(v) if v.is_finite() => {
-                    let _ = write!(out, "{v}");
-                }
-                _ => out.push_str("null"),
-            }
-            out.push_str(",\"attributes_json\":");
-            push_json_str(&mut out, &hit.attributes_json);
-            out.push_str(",\"source_file\":");
-            push_json_str(&mut out, &hit.source_file);
-            out.push('}');
+            write_hit_json(&mut out, hit);
         }
         out.push_str("],\"buckets\":[");
         for (i, b) in self.buckets.iter().enumerate() {
@@ -264,17 +324,100 @@ impl SearchReport {
                 b.count, b.min_ts_ns, b.max_ts_ns
             );
         }
+        out.push_str("],\"stats_rows\":[");
+        for (i, row) in self.stats_rows.iter().enumerate() {
+            if i > 0 {
+                out.push(',');
+            }
+            write_stats_row_json(&mut out, row);
+        }
+        out.push_str("],\"timeline\":[");
+        for (i, tb) in self.timeline.iter().enumerate() {
+            if i > 0 {
+                out.push(',');
+            }
+            let _ = write!(
+                out,
+                "{{\"bucket_start_ns\":{},\"series\":",
+                tb.bucket_start_ns
+            );
+            push_json_str(&mut out, &tb.series);
+            let _ = write!(out, ",\"count\":{},\"value\":", tb.count);
+            write_json_f64(&mut out, tb.value);
+            out.push('}');
+        }
         out.push_str("]}");
         out
     }
 
-    /// Format a clean human-readable CLI report with summary header, optional buckets, and hits table.
+    /// Deserialize a [`SearchReport`] from JSON bytes (used by Leader distributed shard aggregation).
+    ///
+    /// # Errors
+    /// Returns a diagnostic error string on invalid JSON or malformed field types.
+    pub fn from_json(raw: &[u8]) -> Result<Self, String> {
+        let mut check_pos = 0usize;
+        let Some((_, end_pos)) = mini_json::skip_value(raw, &mut check_pos, 0) else {
+            return Err("invalid search report JSON object".to_owned());
+        };
+        if !raw[end_pos..].trim_ascii().is_empty() {
+            return Err("unexpected trailing tokens after search report JSON".to_owned());
+        }
+        let mut report = Self::default();
+        let mut err: Option<String> = None;
+        let ok = mini_json::for_each_object_field(raw, |k, v| {
+            if err.is_some() {
+                return;
+            }
+            match k {
+                "files_scanned" => report.files_scanned = parse_json_u64_val(k, v, &mut err),
+                "files_pruned" => report.files_pruned = parse_json_u64_val(k, v, &mut err),
+                "rows_scanned" => report.rows_scanned = parse_json_u64_val(k, v, &mut err),
+                "rows_matched" => report.rows_matched = parse_json_u64_val(k, v, &mut err),
+                "total_hits_returned" => {
+                    report.total_hits_returned = parse_json_u64_val(k, v, &mut err);
+                }
+                "elapsed_ms" => report.elapsed_ms = parse_json_u64_val(k, v, &mut err),
+                "truncated" => parse_json_bool(k, v, &mut report.truncated, &mut err),
+                "distributed" => parse_json_bool(k, v, &mut report.distributed, &mut err),
+                "workers_queried" => parse_json_usize(k, v, &mut report.workers_queried, &mut err),
+                "hits" => report.hits = parse_report_hits_json(v, &mut err),
+                "buckets" => report.buckets = parse_report_buckets_json(v, &mut err),
+                "stats_rows" => report.stats_rows = parse_report_stats_json(v, &mut err),
+                "timeline" => report.timeline = parse_report_timeline_json(v, &mut err),
+                _ => {}
+            }
+        });
+        if !ok {
+            return Err("invalid search report JSON object".to_owned());
+        }
+        if let Some(msg) = err {
+            return Err(msg);
+        }
+        Ok(report)
+    }
+
+    /// Format a clean human-readable CLI report (alias for [`Self::to_table`]).
+    pub fn render_text(&self) -> String {
+        self.to_table()
+    }
+
+    /// Format a clean human-readable CLI report with summary header, optional buckets, stats, timechart, and hits table.
     pub fn to_table(&self) -> String {
-        let mut out = String::with_capacity(512 + self.hits.len() * 128 + self.buckets.len() * 64);
+        let mut out = String::with_capacity(
+            512 + self.hits.len() * 128
+                + self.buckets.len() * 64
+                + self.stats_rows.len() * 96
+                + self.timeline.len() * 64,
+        );
         let trunc_tag = if self.truncated { " [truncated]" } else { "" };
+        let dist_tag = if self.distributed {
+            format!(" [distributed: {} workers]", self.workers_queried)
+        } else {
+            String::new()
+        };
         let _ = writeln!(
             out,
-            "Cold Lake Search: matched={} returned={} scanned_rows={} files={} (pruned={}) elapsed={}ms{trunc_tag}",
+            "Cold Lake Search: matched={} returned={} scanned_rows={} files={} (pruned={}) elapsed={}ms{dist_tag}{trunc_tag}",
             self.rows_matched,
             self.total_hits_returned,
             self.rows_scanned,
@@ -283,59 +426,190 @@ impl SearchReport {
             self.elapsed_ms,
         );
 
-        if !self.buckets.is_empty() {
-            let _ = writeln!(out, "\nAggregations ({} buckets):", self.buckets.len());
-            let _ = writeln!(
-                out,
-                "{:<28} {:>10}  {:<21}  {:<21}",
-                "KEY", "COUNT", "MIN_TS_NS", "MAX_TS_NS"
-            );
-            let _ = writeln!(out, "{}", "-".repeat(86));
-            for b in &self.buckets {
-                let key = sanitize_table_cell(&b.key, 28);
-                let _ = writeln!(
-                    out,
-                    "{key:<28} {:>10}  {:<21}  {:<21}",
-                    b.count, b.min_ts_ns, b.max_ts_ns
-                );
-            }
-        }
+        render_buckets_table(&mut out, &self.buckets);
+        render_stats_table(&mut out, &self.stats_rows);
+        render_timeline_table(&mut out, &self.timeline);
+        render_hits_table(&mut out, &self.hits);
+        out
+    }
+}
 
-        if self.hits.is_empty() {
-            let _ = writeln!(out, "\nNo matching hits returned.");
-            return out;
-        }
+fn write_json_f64(out: &mut String, val: f64) {
+    if val.is_finite() {
+        let _ = write!(out, "{val}");
+    } else {
+        out.push_str("null");
+    }
+}
 
-        let _ = writeln!(out, "\nHits ({} shown):", self.hits.len());
+fn write_hit_json(out: &mut String, hit: &SearchHit) {
+    out.push_str("{\"signal\":");
+    push_json_str(out, &hit.signal);
+    let _ = write!(
+        out,
+        ",\"timestamp_ns\":{},\"service_name\":",
+        hit.timestamp_ns
+    );
+    push_json_str(out, &hit.service_name);
+    let _ = write!(
+        out,
+        ",\"severity_number\":{},\"severity_text\":",
+        hit.severity_number
+    );
+    push_json_str(out, &hit.severity_text);
+    out.push_str(",\"trace_id\":");
+    push_json_str(out, &hit.trace_id);
+    out.push_str(",\"span_id\":");
+    push_json_str(out, &hit.span_id);
+    out.push_str(",\"span_name\":");
+    push_json_str(out, &hit.span_name);
+    let _ = write!(
+        out,
+        ",\"duration_ns\":{},\"status_code\":{},\"body\":",
+        hit.duration_ns, hit.status_code
+    );
+    push_json_str(out, &hit.body);
+    out.push_str(",\"metric_name\":");
+    push_json_str(out, &hit.metric_name);
+    out.push_str(",\"metric_value\":");
+    match hit.metric_value {
+        Some(v) => write_json_f64(out, v),
+        None => out.push_str("null"),
+    }
+    out.push_str(",\"attributes_json\":");
+    push_json_str(out, &hit.attributes_json);
+    out.push_str(",\"source_file\":");
+    push_json_str(out, &hit.source_file);
+    out.push('}');
+}
+
+fn write_stats_row_json(out: &mut String, row: &StatsRow) {
+    out.push_str("{\"group_keys\":{");
+    for (i, (k, v)) in row.group_keys.iter().enumerate() {
+        if i > 0 {
+            out.push(',');
+        }
+        push_json_str(out, k);
+        out.push(':');
+        push_json_str(out, v);
+    }
+    out.push_str("},\"values\":{");
+    for (i, (k, v)) in row.values.iter().enumerate() {
+        if i > 0 {
+            out.push(',');
+        }
+        push_json_str(out, k);
+        out.push(':');
+        write_json_f64(out, *v);
+    }
+    let _ = write!(out, "}},\"count\":{}}}", row.count);
+}
+
+fn render_buckets_table(out: &mut String, buckets: &[SearchBucket]) {
+    if buckets.is_empty() {
+        return;
+    }
+    let _ = writeln!(out, "\nAggregations ({} buckets):", buckets.len());
+    let _ = writeln!(
+        out,
+        "{:<28} {:>10}  {:<21}  {:<21}",
+        "KEY", "COUNT", "MIN_TS_NS", "MAX_TS_NS"
+    );
+    let _ = writeln!(out, "{}", "-".repeat(86));
+    for b in buckets {
+        let key = sanitize_table_cell(&b.key, 28);
         let _ = writeln!(
             out,
-            "{:<7}  {:<20}  {:<16}  {:<14}  {:<16}  DETAIL",
-            "SIGNAL", "TIMESTAMP_UTC", "SERVICE", "SEV/STATUS", "TRACE_ID"
+            "{key:<28} {:>10}  {:<21}  {:<21}",
+            b.count, b.min_ts_ns, b.max_ts_ns
         );
-        let _ = writeln!(out, "{}", "-".repeat(97));
-        for hit in &self.hits {
-            let ts = format_utc_timestamp(hit.timestamp_ns);
-            let svc = sanitize_table_cell(
-                if hit.service_name.is_empty() {
-                    "-"
-                } else {
-                    &hit.service_name
-                },
-                16,
-            );
-            let tid = if hit.trace_id.is_empty() {
-                "-".to_owned()
+    }
+}
+
+fn render_stats_table(out: &mut String, rows: &[StatsRow]) {
+    if rows.is_empty() {
+        return;
+    }
+    let _ = writeln!(out, "\nStats ({} rows):", rows.len());
+    for row in rows {
+        let group_part = if row.group_keys.is_empty() {
+            "all".to_owned()
+        } else {
+            row.group_keys
+                .iter()
+                .map(|(k, v)| format!("{k}={}", sanitize_table_cell(v, 24)))
+                .collect::<Vec<_>>()
+                .join(", ")
+        };
+        let vals_part = row
+            .values
+            .iter()
+            .map(|(k, v)| format!("{k}={v:.3}"))
+            .collect::<Vec<_>>()
+            .join("  ");
+        let _ = writeln!(
+            out,
+            "  {group_part:<28}  count={:<8}  {vals_part}",
+            row.count
+        );
+    }
+}
+
+fn render_timeline_table(out: &mut String, timeline: &[TimechartBucket]) {
+    if timeline.is_empty() {
+        return;
+    }
+    let _ = writeln!(out, "\nTimechart ({} buckets):", timeline.len());
+    let _ = writeln!(
+        out,
+        "{:<20}  {:<20}  {:>10}  {:>14}",
+        "TIMESTAMP_UTC", "SERIES", "COUNT", "VALUE"
+    );
+    let _ = writeln!(out, "{}", "-".repeat(70));
+    for tb in timeline {
+        let ts = format_utc_timestamp(tb.bucket_start_ns);
+        let series = sanitize_table_cell(&tb.series, 20);
+        let _ = writeln!(
+            out,
+            "{ts:<20}  {series:<20}  {:>10}  {:>14.3}",
+            tb.count, tb.value
+        );
+    }
+}
+
+fn render_hits_table(out: &mut String, hits: &[SearchHit]) {
+    if hits.is_empty() {
+        let _ = writeln!(out, "\nNo matching hits returned.");
+        return;
+    }
+    let _ = writeln!(out, "\nHits ({} shown):", hits.len());
+    let _ = writeln!(
+        out,
+        "{:<7}  {:<20}  {:<16}  {:<14}  {:<16}  DETAIL",
+        "SIGNAL", "TIMESTAMP_UTC", "SERVICE", "SEV/STATUS", "TRACE_ID"
+    );
+    let _ = writeln!(out, "{}", "-".repeat(97));
+    for hit in hits {
+        let ts = format_utc_timestamp(hit.timestamp_ns);
+        let svc = sanitize_table_cell(
+            if hit.service_name.is_empty() {
+                "-"
             } else {
-                sanitize_table_cell(&hit.trace_id, 16)
-            };
-            let (level_col, detail) = format_hit_level_and_detail(hit);
-            let _ = writeln!(
-                out,
-                "{:<7}  {ts:<20}  {svc:<16}  {level_col:<14}  {tid:<16}  {detail}",
-                hit.signal
-            );
-        }
-        out
+                &hit.service_name
+            },
+            16,
+        );
+        let tid = if hit.trace_id.is_empty() {
+            "-".to_owned()
+        } else {
+            sanitize_table_cell(&hit.trace_id, 16)
+        };
+        let (level_col, detail) = format_hit_level_and_detail(hit);
+        let _ = writeln!(
+            out,
+            "{:<7}  {ts:<20}  {svc:<16}  {level_col:<14}  {tid:<16}  {detail}",
+            hit.signal
+        );
     }
 }
 
@@ -472,11 +746,10 @@ fn parse_search_request_json(raw: &str) -> Result<SearchRequest, String> {
             "trace_id_hex" => parse_json_string_into(k, v, &mut req.trace_id_hex, &mut err),
             "body_regex" => parse_json_string_into(k, v, &mut req.body_regex, &mut err),
             "group_by" => parse_json_string_into(k, v, &mut req.group_by, &mut err),
-            "allow_http" => match v {
-                b"true" => req.allow_http = true,
-                b"false" | b"null" => req.allow_http = false,
-                _ => err = Some("field 'allow_http' must be a JSON boolean".to_owned()),
-            },
+            "query" => parse_json_string_into(k, v, &mut req.query, &mut err),
+            "files" => parse_json_string_array(k, v, &mut req.files, &mut err),
+            "allow_http" => parse_json_bool(k, v, &mut req.allow_http, &mut err),
+            "distributed" => parse_json_bool(k, v, &mut req.distributed, &mut err),
             "from_ns" => parse_json_opt_u64(k, v, &mut req.from_ns, &mut err),
             "to_ns" => parse_json_opt_u64(k, v, &mut req.to_ns, &mut err),
             "min_severity" => parse_json_u8(k, v, &mut req.min_severity, &mut err),
@@ -495,6 +768,237 @@ fn parse_search_request_json(raw: &str) -> Result<SearchRequest, String> {
         return Err(msg);
     }
     Ok(req)
+}
+
+fn parse_json_bool(field: &str, v: &[u8], dst: &mut bool, err: &mut Option<String>) {
+    match v {
+        b"true" => *dst = true,
+        b"false" | b"null" => *dst = false,
+        _ => *err = Some(format!("field '{field}' must be a JSON boolean")),
+    }
+}
+
+fn parse_json_string_array(field: &str, v: &[u8], dst: &mut Vec<String>, err: &mut Option<String>) {
+    if v == b"null" {
+        dst.clear();
+        return;
+    }
+    let mut items = Vec::new();
+    let mut bad_item = false;
+    let ok = mini_json::for_each_array_item(v, |item| {
+        if item.starts_with(b"\"") {
+            items.push(mini_json::value_as_string(item));
+        } else {
+            bad_item = true;
+        }
+    });
+    if !ok || bad_item {
+        *err = Some(format!("field '{field}' must be a JSON array of strings"));
+        return;
+    }
+    *dst = items;
+}
+
+fn parse_json_u64_val(field: &str, v: &[u8], err: &mut Option<String>) -> u64 {
+    if v == b"null" {
+        return 0;
+    }
+    if let Some(n) = std::str::from_utf8(v)
+        .ok()
+        .and_then(|s| s.parse::<u64>().ok())
+    {
+        n
+    } else {
+        *err = Some(format!("invalid u64 for field '{field}'"));
+        0
+    }
+}
+
+fn parse_json_opt_f64(field: &str, v: &[u8], err: &mut Option<String>) -> Option<f64> {
+    if v == b"null" {
+        return None;
+    }
+    if let Some(n) = std::str::from_utf8(v)
+        .ok()
+        .and_then(|s| s.parse::<f64>().ok())
+        .filter(|n| n.is_finite())
+    {
+        Some(n)
+    } else {
+        *err = Some(format!("invalid f64 for field '{field}'"));
+        None
+    }
+}
+
+fn parse_report_hits_json(v: &[u8], err: &mut Option<String>) -> Vec<SearchHit> {
+    if v == b"null" {
+        return Vec::new();
+    }
+    let mut hits = Vec::new();
+    let ok = mini_json::for_each_array_item(v, |item| {
+        if err.is_some() {
+            return;
+        }
+        let mut hit = SearchHit::default();
+        let item_ok = mini_json::for_each_object_field(item, |k, val| {
+            if err.is_some() {
+                return;
+            }
+            match k {
+                "signal" => parse_json_string_into(k, val, &mut hit.signal, err),
+                "timestamp_ns" => hit.timestamp_ns = parse_json_u64_val(k, val, err),
+                "service_name" => parse_json_string_into(k, val, &mut hit.service_name, err),
+                "severity_number" => parse_json_u8(k, val, &mut hit.severity_number, err),
+                "severity_text" => parse_json_string_into(k, val, &mut hit.severity_text, err),
+                "trace_id" => parse_json_string_into(k, val, &mut hit.trace_id, err),
+                "span_id" => parse_json_string_into(k, val, &mut hit.span_id, err),
+                "span_name" => parse_json_string_into(k, val, &mut hit.span_name, err),
+                "duration_ns" => hit.duration_ns = parse_json_u64_val(k, val, err),
+                "status_code" => parse_json_u8(k, val, &mut hit.status_code, err),
+                "body" => parse_json_string_into(k, val, &mut hit.body, err),
+                "metric_name" => parse_json_string_into(k, val, &mut hit.metric_name, err),
+                "metric_value" => hit.metric_value = parse_json_opt_f64(k, val, err),
+                "attributes_json" => {
+                    parse_json_string_into(k, val, &mut hit.attributes_json, err);
+                }
+                "source_file" => parse_json_string_into(k, val, &mut hit.source_file, err),
+                _ => {}
+            }
+        });
+        if !item_ok && err.is_none() {
+            *err = Some("invalid hit object in search report JSON".to_owned());
+            return;
+        }
+        hits.push(hit);
+    });
+    if !ok && err.is_none() {
+        *err = Some("field 'hits' must be a JSON array".to_owned());
+    }
+    hits
+}
+
+fn parse_report_buckets_json(v: &[u8], err: &mut Option<String>) -> Vec<SearchBucket> {
+    if v == b"null" {
+        return Vec::new();
+    }
+    let mut buckets = Vec::new();
+    let ok = mini_json::for_each_array_item(v, |item| {
+        if err.is_some() {
+            return;
+        }
+        let mut b = SearchBucket::default();
+        let item_ok = mini_json::for_each_object_field(item, |k, val| {
+            if err.is_some() {
+                return;
+            }
+            match k {
+                "key" => parse_json_string_into(k, val, &mut b.key, err),
+                "count" => b.count = parse_json_u64_val(k, val, err),
+                "min_ts_ns" => b.min_ts_ns = parse_json_u64_val(k, val, err),
+                "max_ts_ns" => b.max_ts_ns = parse_json_u64_val(k, val, err),
+                _ => {}
+            }
+        });
+        if !item_ok && err.is_none() {
+            *err = Some("invalid bucket object in search report JSON".to_owned());
+            return;
+        }
+        buckets.push(b);
+    });
+    if !ok && err.is_none() {
+        *err = Some("field 'buckets' must be a JSON array".to_owned());
+    }
+    buckets
+}
+
+fn parse_report_stats_json(v: &[u8], err: &mut Option<String>) -> Vec<StatsRow> {
+    if v == b"null" {
+        return Vec::new();
+    }
+    let mut rows = Vec::new();
+    let ok = mini_json::for_each_array_item(v, |item| {
+        if err.is_some() {
+            return;
+        }
+        let mut row = StatsRow::default();
+        let item_ok = mini_json::for_each_object_field(item, |k, val| {
+            if err.is_some() {
+                return;
+            }
+            match k {
+                "count" => row.count = parse_json_u64_val(k, val, err),
+                "group_keys" => {
+                    let g_ok = mini_json::for_each_object_field(val, |gk, gv| {
+                        if err.is_some() {
+                            return;
+                        }
+                        let mut s = String::new();
+                        parse_json_string_into(gk, gv, &mut s, err);
+                        row.group_keys.push((gk.to_owned(), s));
+                    });
+                    if !g_ok && err.is_none() {
+                        *err = Some("invalid 'group_keys' object in stats_rows".to_owned());
+                    }
+                }
+                "values" => {
+                    let v_ok = mini_json::for_each_object_field(val, |vk, vv| {
+                        if err.is_some() {
+                            return;
+                        }
+                        let num = parse_json_opt_f64(vk, vv, err).unwrap_or(0.0);
+                        row.values.push((vk.to_owned(), num));
+                    });
+                    if !v_ok && err.is_none() {
+                        *err = Some("invalid 'values' object in stats_rows".to_owned());
+                    }
+                }
+                _ => {}
+            }
+        });
+        if !item_ok && err.is_none() {
+            *err = Some("invalid stats_row object in search report JSON".to_owned());
+            return;
+        }
+        rows.push(row);
+    });
+    if !ok && err.is_none() {
+        *err = Some("field 'stats_rows' must be a JSON array".to_owned());
+    }
+    rows
+}
+
+fn parse_report_timeline_json(v: &[u8], err: &mut Option<String>) -> Vec<TimechartBucket> {
+    if v == b"null" {
+        return Vec::new();
+    }
+    let mut timeline = Vec::new();
+    let ok = mini_json::for_each_array_item(v, |item| {
+        if err.is_some() {
+            return;
+        }
+        let mut tb = TimechartBucket::default();
+        let item_ok = mini_json::for_each_object_field(item, |k, val| {
+            if err.is_some() {
+                return;
+            }
+            match k {
+                "bucket_start_ns" => tb.bucket_start_ns = parse_json_u64_val(k, val, err),
+                "series" => parse_json_string_into(k, val, &mut tb.series, err),
+                "count" => tb.count = parse_json_u64_val(k, val, err),
+                "value" => tb.value = parse_json_opt_f64(k, val, err).unwrap_or(0.0),
+                _ => {}
+            }
+        });
+        if !item_ok && err.is_none() {
+            *err = Some("invalid timechart bucket object in search report JSON".to_owned());
+            return;
+        }
+        timeline.push(tb);
+    });
+    if !ok && err.is_none() {
+        *err = Some("field 'timeline' must be a JSON array".to_owned());
+    }
+    timeline
 }
 
 fn parse_json_string_into(field: &str, v: &[u8], dst: &mut String, err: &mut Option<String>) {
@@ -713,6 +1217,835 @@ impl GroupBy {
     }
 }
 
+/// Parsed filter predicates from stage 0 of a Pipe Query Language expression.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct PipeFilterSpec {
+    pub signal: Option<String>,
+    pub service: Option<String>,
+    pub trace_id_hex: Option<String>,
+    pub min_severity: Option<u8>,
+    pub body_regex: Option<String>,
+    pub extra_body_regexes: Vec<String>,
+}
+
+/// Numeric row field supported by `| stats` and `| timechart` aggregations.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum MetricField {
+    DurationMs,
+    DurationNs,
+    MetricValue,
+    SeverityNumber,
+    BodyBytes,
+    TimestampNs,
+}
+
+impl MetricField {
+    fn parse(raw: &str) -> Result<Self, String> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "duration_ms" => Ok(Self::DurationMs),
+            "duration_ns" => Ok(Self::DurationNs),
+            "metric_value" => Ok(Self::MetricValue),
+            "severity_number" => Ok(Self::SeverityNumber),
+            "body_bytes" => Ok(Self::BodyBytes),
+            "timestamp_ns" => Ok(Self::TimestampNs),
+            other => Err(format!(
+                "unsupported aggregation field '{other}' (expected duration_ms, duration_ns, metric_value, severity_number, body_bytes, or timestamp_ns)"
+            )),
+        }
+    }
+
+    const fn as_str(self) -> &'static str {
+        match self {
+            Self::DurationMs => "duration_ms",
+            Self::DurationNs => "duration_ns",
+            Self::MetricValue => "metric_value",
+            Self::SeverityNumber => "severity_number",
+            Self::BodyBytes => "body_bytes",
+            Self::TimestampNs => "timestamp_ns",
+        }
+    }
+
+    #[allow(clippy::cast_precision_loss)]
+    fn extract(self, row: &MatchedRowRef<'_>) -> Option<f64> {
+        match self {
+            Self::DurationMs => (row.signal == "traces" || row.duration_ns > 0)
+                .then(|| row.duration_ns as f64 / 1_000_000.0),
+            Self::DurationNs => {
+                (row.signal == "traces" || row.duration_ns > 0).then_some(row.duration_ns as f64)
+            }
+            Self::MetricValue => row.metric_value.filter(|v| v.is_finite()),
+            Self::SeverityNumber => (row.signal == "logs" || row.severity_number > 0)
+                .then(|| f64::from(row.severity_number)),
+            Self::BodyBytes => Some(row.body_bytes as f64),
+            Self::TimestampNs => Some(row.timestamp_ns as f64),
+        }
+    }
+}
+
+/// Supported aggregation functions in `| stats` and `| timechart`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum AggFunc {
+    Count,
+    Sum(MetricField),
+    Avg(MetricField),
+    Min(MetricField),
+    Max(MetricField),
+    P50(MetricField),
+    P95(MetricField),
+    P99(MetricField),
+}
+
+impl AggFunc {
+    const fn field(self) -> Option<MetricField> {
+        match self {
+            Self::Count => None,
+            Self::Sum(f)
+            | Self::Avg(f)
+            | Self::Min(f)
+            | Self::Max(f)
+            | Self::P50(f)
+            | Self::P95(f)
+            | Self::P99(f) => Some(f),
+        }
+    }
+
+    const fn needs_reservoir(self) -> bool {
+        matches!(self, Self::P50(_) | Self::P95(_) | Self::P99(_))
+    }
+}
+
+/// Single aggregation expression and its output column alias.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AggSpec {
+    pub func: AggFunc,
+    pub alias: String,
+}
+
+/// Grouping dimension supported in `| stats ... by <dim>` and `| timechart ... by <dim>`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum PipeDimension {
+    Service,
+    Severity,
+    Hour,
+    SpanName,
+    Status,
+    Metric,
+    Signal,
+}
+
+impl PipeDimension {
+    fn parse(raw: &str) -> Result<Self, String> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "service" | "service_name" => Ok(Self::Service),
+            "severity" => Ok(Self::Severity),
+            "hour" => Ok(Self::Hour),
+            "span_name" => Ok(Self::SpanName),
+            "status" => Ok(Self::Status),
+            "metric" | "metric_name" => Ok(Self::Metric),
+            "signal" => Ok(Self::Signal),
+            other => Err(format!(
+                "unsupported pipe group_by dimension '{other}' (expected service, severity, hour, span_name, status, metric, or signal)"
+            )),
+        }
+    }
+
+    const fn as_str(self) -> &'static str {
+        match self {
+            Self::Service => "service",
+            Self::Severity => "severity",
+            Self::Hour => "hour",
+            Self::SpanName => "span_name",
+            Self::Status => "status",
+            Self::Metric => "metric",
+            Self::Signal => "signal",
+        }
+    }
+
+    fn extract(self, row: &MatchedRowRef<'_>) -> String {
+        match self {
+            Self::Service => {
+                if row.service_name.is_empty() {
+                    "unknown".to_owned()
+                } else {
+                    row.service_name.to_owned()
+                }
+            }
+            Self::Severity => {
+                if row.signal == "logs" {
+                    severity_bucket_key(row.severity_number, row.severity_text)
+                } else {
+                    "UNSET".to_owned()
+                }
+            }
+            Self::Hour => format_utc_hour(row.timestamp_ns),
+            Self::SpanName => {
+                if row.span_name.is_empty() {
+                    "(none)".to_owned()
+                } else {
+                    row.span_name.to_owned()
+                }
+            }
+            Self::Status => status_code_label(row.status_code).to_owned(),
+            Self::Metric => {
+                if row.metric_name.is_empty() {
+                    "(none)".to_owned()
+                } else {
+                    row.metric_name.to_owned()
+                }
+            }
+            Self::Signal => row.signal.to_owned(),
+        }
+    }
+}
+
+/// Parsed `| stats <aggs> [by <dims>]` pipe stage.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct StatsStage {
+    pub aggs: Vec<AggSpec>,
+    pub group_by: Vec<PipeDimension>,
+}
+
+/// Parsed `| timechart [span=<dur>] [<agg>] [by <dim>]` pipe stage.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TimechartStage {
+    pub span_ns: u64,
+    pub agg: AggSpec,
+    pub group_by: Option<PipeDimension>,
+}
+
+/// Parsed `| sort [-|+]<field>` pipe stage.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SortStage {
+    pub field: String,
+    pub descending: bool,
+}
+
+/// Complete parsed representation of a Cold Lake Pipe Query Language expression.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ParsedPipeQuery {
+    pub filter: PipeFilterSpec,
+    pub stats: Option<StatsStage>,
+    pub timechart: Option<TimechartStage>,
+    pub sort: Option<SortStage>,
+    pub limit: Option<usize>,
+}
+
+/// Parse a Pipe Query Language expression (e.g., `service=api* severity>=ERROR | stats count(), p95(duration_ms) by service | sort -count | limit 10`).
+///
+/// # Errors
+/// Returns a diagnostic error string on malformed quotes, invalid predicates, unsupported stages,
+/// invalid durations/aggregations, or invalid sort/limit arguments.
+pub fn parse_pipe_query(raw: &str) -> Result<ParsedPipeQuery, String> {
+    if raw.trim().is_empty() {
+        return Ok(ParsedPipeQuery::default());
+    }
+    let stages = split_pipe_stages(raw)?;
+    let mut parsed = ParsedPipeQuery::default();
+    if let Some(first) = stages.first()
+        && !first.trim().is_empty()
+    {
+        parsed.filter = parse_pipe_filter_stage(first.trim())?;
+    }
+    for stage_raw in stages.iter().skip(1) {
+        let trimmed = stage_raw.trim();
+        if trimmed.is_empty() {
+            return Err("empty pipe stage in query".to_owned());
+        }
+        let (cmd, rest) = split_first_word(trimmed);
+        match cmd.to_ascii_lowercase().as_str() {
+            "stats" => {
+                if parsed.stats.is_some() {
+                    return Err("duplicate 'stats' stage in pipe query".to_owned());
+                }
+                parsed.stats = Some(parse_stats_stage(rest)?);
+            }
+            "timechart" => {
+                if parsed.timechart.is_some() {
+                    return Err("duplicate 'timechart' stage in pipe query".to_owned());
+                }
+                parsed.timechart = Some(parse_timechart_stage(rest)?);
+            }
+            "sort" => {
+                if parsed.sort.is_some() {
+                    return Err("duplicate 'sort' stage in pipe query".to_owned());
+                }
+                parsed.sort = Some(parse_sort_stage(rest)?);
+            }
+            "limit" => {
+                if parsed.limit.is_some() {
+                    return Err("duplicate 'limit' stage in pipe query".to_owned());
+                }
+                parsed.limit = Some(parse_limit_stage(rest)?);
+            }
+            other => {
+                return Err(format!(
+                    "unknown pipe stage '{other}' (expected stats, timechart, sort, or limit)"
+                ));
+            }
+        }
+    }
+    validate_sort_field(&parsed)?;
+    Ok(parsed)
+}
+
+/// Remove any `| limit <N>` stage from a pipe query when fanning out shard requests to workers so
+/// the Fleet Leader can apply the exact global limit after merging shard results.
+pub(crate) fn strip_pipe_limit_for_shard(query: &str) -> String {
+    let Ok(stages) = split_pipe_stages(query) else {
+        return query.to_owned();
+    };
+    if stages.len() <= 1 {
+        return query.to_owned();
+    }
+    let mut kept = Vec::with_capacity(stages.len());
+    kept.push(stages[0].trim());
+    let mut removed = false;
+    for stage in stages.iter().skip(1) {
+        let trimmed = stage.trim();
+        let (cmd, _) = split_first_word(trimmed);
+        if cmd.eq_ignore_ascii_case("limit") {
+            removed = true;
+            continue;
+        }
+        kept.push(trimmed);
+    }
+    if !removed {
+        return query.to_owned();
+    }
+    if kept.len() == 1 {
+        kept[0].to_owned()
+    } else {
+        kept.join(" | ")
+    }
+}
+
+/// Return the effective hit pagination limit for `req`, accounting for any non-stats `| limit <N>`.
+pub(crate) fn effective_hit_limit(req: &SearchRequest) -> usize {
+    if !req.query.trim().is_empty()
+        && let Ok(pipe) = parse_pipe_query(&req.query)
+        && pipe.stats.is_none()
+        && let Some(lim) = pipe.limit
+    {
+        return lim.clamp(1, MAX_LIMIT);
+    }
+    req.limit.clamp(1, MAX_LIMIT)
+}
+
+fn split_pipe_stages(raw: &str) -> Result<Vec<&str>, String> {
+    let mut stages = Vec::new();
+    let mut start = 0usize;
+    let mut in_quote: Option<char> = None;
+    let mut escaped = false;
+    for (idx, ch) in raw.char_indices() {
+        if let Some(q) = in_quote {
+            if escaped {
+                escaped = false;
+            } else if ch == '\\' {
+                escaped = true;
+            } else if ch == q {
+                in_quote = None;
+            }
+            continue;
+        }
+        match ch {
+            '"' | '\'' => in_quote = Some(ch),
+            '|' => {
+                stages.push(&raw[start..idx]);
+                start = idx + 1;
+            }
+            _ => {}
+        }
+    }
+    if in_quote.is_some() {
+        return Err("unterminated quoted string in pipe query".to_owned());
+    }
+    stages.push(&raw[start..]);
+    Ok(stages)
+}
+
+fn split_first_word(s: &str) -> (&str, &str) {
+    match s.find(char::is_whitespace) {
+        Some(idx) => (&s[..idx], s[idx..].trim()),
+        None => (s, ""),
+    }
+}
+
+fn split_whitespace_quote_aware(input: &str) -> Vec<&str> {
+    let mut tokens = Vec::new();
+    let mut start: Option<usize> = None;
+    let mut in_quote: Option<char> = None;
+    let mut escaped = false;
+    for (idx, ch) in input.char_indices() {
+        if let Some(q) = in_quote {
+            if escaped {
+                escaped = false;
+            } else if ch == '\\' {
+                escaped = true;
+            } else if ch == q {
+                in_quote = None;
+            }
+            continue;
+        }
+        if ch == '"' || ch == '\'' {
+            if start.is_none() {
+                start = Some(idx);
+            }
+            in_quote = Some(ch);
+        } else if ch.is_ascii_whitespace() {
+            if let Some(s) = start.take() {
+                tokens.push(&input[s..idx]);
+            }
+        } else if start.is_none() {
+            start = Some(idx);
+        }
+    }
+    if let Some(s) = start {
+        tokens.push(&input[s..]);
+    }
+    tokens
+}
+
+fn unquote_pipe_value(raw: &str) -> String {
+    let bytes = raw.as_bytes();
+    if bytes.len() >= 2
+        && ((bytes[0] == b'"' && bytes[bytes.len() - 1] == b'"')
+            || (bytes[0] == b'\'' && bytes[bytes.len() - 1] == b'\''))
+    {
+        let quote = bytes[0] as char;
+        let inner = &raw[1..raw.len() - 1];
+        let mut out = String::with_capacity(inner.len());
+        let mut chars = inner.chars();
+        while let Some(c) = chars.next() {
+            if c == '\\'
+                && let Some(next) = chars.next()
+            {
+                match next {
+                    'n' => out.push('\n'),
+                    'r' => out.push('\r'),
+                    't' => out.push('\t'),
+                    '\\' => out.push('\\'),
+                    q if q == quote => out.push(q),
+                    other => {
+                        out.push('\\');
+                        out.push(other);
+                    }
+                }
+            } else {
+                out.push(c);
+            }
+        }
+        return out;
+    }
+    raw.to_owned()
+}
+
+fn find_unquoted_predicate_op(tok: &str) -> Option<(&str, &str, &str)> {
+    let bytes = tok.as_bytes();
+    if matches!(bytes.first(), Some(b'"' | b'\'')) {
+        return None;
+    }
+    for (i, &b) in bytes.iter().enumerate() {
+        if b == b'"' || b == b'\'' {
+            return None;
+        }
+        if b == b'>' && bytes.get(i + 1) == Some(&b'=') {
+            return Some((&tok[..i], ">=", &tok[i + 2..]));
+        }
+        if b == b'~' {
+            return Some((&tok[..i], "~", &tok[i + 1..]));
+        }
+        if b == b'=' {
+            return Some((&tok[..i], "=", &tok[i + 1..]));
+        }
+    }
+    None
+}
+
+fn append_pipe_regex(filter: &mut PipeFilterSpec, pattern: String) -> Result<(), String> {
+    if pattern.is_empty() {
+        return Ok(());
+    }
+    let _ = Regex::new(&pattern).map_err(|e| format!("invalid pipe regex '{pattern}': {e}"))?;
+    if filter.body_regex.is_none() {
+        filter.body_regex = Some(pattern);
+    } else {
+        filter.extra_body_regexes.push(pattern);
+    }
+    Ok(())
+}
+
+fn parse_severity_threshold(raw: &str) -> Result<u8, String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Err("empty severity threshold in pipe query".to_owned());
+    }
+    if let Ok(n) = trimmed.parse::<u8>() {
+        return Ok(n);
+    }
+    match trimmed.to_ascii_uppercase().as_str() {
+        "TRACE" => Ok(1),
+        "DEBUG" => Ok(5),
+        "INFO" => Ok(9),
+        "WARN" | "WARNING" => Ok(13),
+        "ERROR" | "ERR" => Ok(17),
+        "FATAL" | "CRIT" | "CRITICAL" => Ok(21),
+        other => Err(format!("invalid severity threshold '{other}'")),
+    }
+}
+
+fn parse_pipe_filter_stage(stage: &str) -> Result<PipeFilterSpec, String> {
+    let mut filter = PipeFilterSpec::default();
+    for tok in split_whitespace_quote_aware(stage) {
+        if let Some((key, op, raw_val)) = find_unquoted_predicate_op(tok) {
+            let val = unquote_pipe_value(raw_val);
+            match (key.to_ascii_lowercase().as_str(), op) {
+                ("service" | "service_name", "=") => {
+                    if val.trim().is_empty() {
+                        return Err("service filter value must not be empty".to_owned());
+                    }
+                    filter.service = Some(val.trim().to_owned());
+                }
+                ("signal", "=") => {
+                    let _ = SearchSignal::parse(&val)?;
+                    filter.signal = Some(val.trim().to_ascii_lowercase());
+                }
+                ("trace_id" | "trace_id_hex", "=") => {
+                    if val.trim().is_empty() {
+                        return Err("trace_id filter value must not be empty".to_owned());
+                    }
+                    filter.trace_id_hex = Some(val.trim().to_ascii_lowercase());
+                }
+                ("severity" | "min_severity", ">=" | "=") => {
+                    filter.min_severity = Some(parse_severity_threshold(&val)?);
+                }
+                ("body" | "regex" | "body_regex", "~" | "=") => {
+                    append_pipe_regex(&mut filter, val)?;
+                }
+                _ => {
+                    return Err(format!("unsupported filter predicate '{tok}'"));
+                }
+            }
+        } else {
+            append_pipe_regex(&mut filter, unquote_pipe_value(tok))?;
+        }
+    }
+    Ok(filter)
+}
+
+fn split_on_top_level_by(input: &str) -> (&str, Option<&str>) {
+    let bytes = input.as_bytes();
+    let mut depth = 0usize;
+    let mut i = 0usize;
+    while i < bytes.len() {
+        match bytes[i] {
+            b'(' => depth += 1,
+            b')' => depth = depth.saturating_sub(1),
+            _ if depth == 0 && i + 2 <= bytes.len() => {
+                let is_by = bytes[i..i + 2].eq_ignore_ascii_case(b"by");
+                let prev_ws = i > 0 && bytes[i - 1].is_ascii_whitespace();
+                let next_ws = i + 2 == bytes.len() || bytes[i + 2].is_ascii_whitespace();
+                if is_by && prev_ws && next_ws {
+                    return (input[..i].trim(), Some(input[i + 2..].trim()));
+                }
+            }
+            _ => {}
+        }
+        i += 1;
+    }
+    (input.trim(), None)
+}
+
+fn split_top_level_commas(input: &str) -> Vec<&str> {
+    let mut parts = Vec::new();
+    let mut start = 0usize;
+    let mut depth = 0usize;
+    for (idx, ch) in input.char_indices() {
+        match ch {
+            '(' => depth += 1,
+            ')' => depth = depth.saturating_sub(1),
+            ',' if depth == 0 => {
+                parts.push(input[start..idx].trim());
+                start = idx + 1;
+            }
+            _ => {}
+        }
+    }
+    parts.push(input[start..].trim());
+    parts
+}
+
+fn parse_agg_spec(raw: &str) -> Result<AggSpec, String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Err("empty aggregation expression".to_owned());
+    }
+    let Some(close_idx) = trimmed.rfind(')') else {
+        return Err(format!(
+            "invalid aggregation '{trimmed}' (expected func(field))"
+        ));
+    };
+    let expr = trimmed[..=close_idx].trim();
+    let tail = trimmed[close_idx + 1..].trim();
+    let custom_alias = if tail.is_empty() {
+        None
+    } else {
+        let (kw, alias_str) = split_first_word(tail);
+        if !kw.eq_ignore_ascii_case("as")
+            || alias_str.is_empty()
+            || !alias_str
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b == b'_')
+        {
+            return Err(format!("invalid aggregation alias clause '{tail}'"));
+        }
+        Some(alias_str.to_owned())
+    };
+
+    let Some(open_idx) = expr.find('(') else {
+        return Err(format!(
+            "invalid aggregation '{expr}' (missing opening parenthesis)"
+        ));
+    };
+    let fn_name = expr[..open_idx].trim().to_ascii_lowercase();
+    let arg = expr[open_idx + 1..expr.len() - 1].trim();
+    let (func, default_alias) = match fn_name.as_str() {
+        "count" => {
+            if !arg.is_empty() && arg != "*" {
+                return Err(format!("count() does not accept argument '{arg}'"));
+            }
+            (AggFunc::Count, "count".to_owned())
+        }
+        "sum" => {
+            let f = MetricField::parse(arg)?;
+            (AggFunc::Sum(f), format!("sum_{}", f.as_str()))
+        }
+        "avg" => {
+            let f = MetricField::parse(arg)?;
+            (AggFunc::Avg(f), format!("avg_{}", f.as_str()))
+        }
+        "min" => {
+            let f = MetricField::parse(arg)?;
+            (AggFunc::Min(f), format!("min_{}", f.as_str()))
+        }
+        "max" => {
+            let f = MetricField::parse(arg)?;
+            (AggFunc::Max(f), format!("max_{}", f.as_str()))
+        }
+        "p50" => {
+            let f = MetricField::parse(arg)?;
+            (AggFunc::P50(f), format!("p50_{}", f.as_str()))
+        }
+        "p95" => {
+            let f = MetricField::parse(arg)?;
+            (AggFunc::P95(f), format!("p95_{}", f.as_str()))
+        }
+        "p99" => {
+            let f = MetricField::parse(arg)?;
+            (AggFunc::P99(f), format!("p99_{}", f.as_str()))
+        }
+        other => {
+            return Err(format!(
+                "unsupported aggregation function '{other}' (expected count, sum, avg, min, max, p50, p95, or p99)"
+            ));
+        }
+    };
+    Ok(AggSpec {
+        func,
+        alias: custom_alias.unwrap_or(default_alias),
+    })
+}
+
+fn parse_stats_stage(rest: &str) -> Result<StatsStage, String> {
+    if rest.trim().is_empty() {
+        return Err("stats stage requires at least one aggregation".to_owned());
+    }
+    let (aggs_part, dims_opt) = split_on_top_level_by(rest);
+    if aggs_part.is_empty() {
+        return Err("stats stage requires at least one aggregation before 'by'".to_owned());
+    }
+    let mut aggs = Vec::new();
+    for item in split_top_level_commas(aggs_part) {
+        aggs.push(parse_agg_spec(item)?);
+    }
+    let mut group_by = Vec::new();
+    if let Some(dims_str) = dims_opt {
+        if dims_str.is_empty() {
+            return Err("stats 'by' clause requires at least one dimension".to_owned());
+        }
+        for dim in split_top_level_commas(dims_str) {
+            group_by.push(PipeDimension::parse(dim)?);
+        }
+    }
+    Ok(StatsStage { aggs, group_by })
+}
+
+fn parse_timechart_span_ns(raw: &str) -> Result<u64, String> {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "10s" => Ok(10_000_000_000),
+        "30s" => Ok(30_000_000_000),
+        "1m" => Ok(60_000_000_000),
+        "5m" => Ok(300_000_000_000),
+        "15m" => Ok(900_000_000_000),
+        "30m" => Ok(1_800_000_000_000),
+        "1h" => Ok(3_600_000_000_000),
+        "6h" => Ok(21_600_000_000_000),
+        "1d" => Ok(86_400_000_000_000),
+        other => Err(format!(
+            "unsupported timechart span '{other}' (expected 10s, 30s, 1m, 5m, 15m, 30m, 1h, 6h, or 1d)"
+        )),
+    }
+}
+
+fn parse_timechart_stage(rest: &str) -> Result<TimechartStage, String> {
+    let (head, dim_opt) = split_on_top_level_by(rest);
+    let group_by = match dim_opt {
+        Some(dim_str) => {
+            if dim_str.is_empty() {
+                return Err("timechart 'by' clause requires a dimension".to_owned());
+            }
+            if dim_str.contains(',') {
+                return Err("timechart 'by' supports a single series dimension".to_owned());
+            }
+            Some(PipeDimension::parse(dim_str)?)
+        }
+        None => None,
+    };
+
+    let mut span_ns = DEFAULT_TIMECHART_SPAN_NS;
+    let mut agg_parts = Vec::new();
+    for tok in head.split_whitespace() {
+        if let Some(span_val) = tok
+            .strip_prefix("span=")
+            .or_else(|| tok.strip_prefix("SPAN="))
+        {
+            span_ns = parse_timechart_span_ns(span_val)?;
+        } else {
+            agg_parts.push(tok);
+        }
+    }
+    let agg = if agg_parts.is_empty() {
+        AggSpec {
+            func: AggFunc::Count,
+            alias: "count".to_owned(),
+        }
+    } else {
+        parse_agg_spec(&agg_parts.join(" "))?
+    };
+    Ok(TimechartStage {
+        span_ns,
+        agg,
+        group_by,
+    })
+}
+
+fn parse_sort_stage(rest: &str) -> Result<SortStage, String> {
+    let parts: Vec<&str> = rest.split_whitespace().collect();
+    if parts.is_empty() || parts.len() > 2 {
+        return Err("sort stage expects '[-|+]<field>'".to_owned());
+    }
+    let raw_field = parts[0];
+    let (mut descending, field_str) = if let Some(f) = raw_field.strip_prefix('-') {
+        (true, f)
+    } else if let Some(f) = raw_field.strip_prefix('+') {
+        (false, f)
+    } else {
+        (false, raw_field)
+    };
+    if let Some(dir) = parts.get(1) {
+        if dir.eq_ignore_ascii_case("desc") {
+            descending = true;
+        } else if dir.eq_ignore_ascii_case("asc") {
+            descending = false;
+        } else {
+            return Err(format!(
+                "invalid sort direction '{dir}' (expected asc or desc)"
+            ));
+        }
+    }
+    if field_str.is_empty()
+        || !field_str
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'_')
+    {
+        return Err(format!("invalid sort field '{raw_field}'"));
+    }
+    Ok(SortStage {
+        field: field_str.to_ascii_lowercase(),
+        descending,
+    })
+}
+
+fn parse_limit_stage(rest: &str) -> Result<usize, String> {
+    let trimmed = rest.trim();
+    let n = trimmed
+        .parse::<usize>()
+        .map_err(|_| format!("invalid limit '{trimmed}' (expected integer 1..={MAX_LIMIT})"))?;
+    if n == 0 {
+        return Err("limit must be at least 1".to_owned());
+    }
+    Ok(n.clamp(1, MAX_LIMIT))
+}
+
+fn is_valid_hit_sort_field(field: &str) -> bool {
+    matches!(
+        field,
+        "count"
+            | "timestamp"
+            | "timestamp_ns"
+            | "duration_ms"
+            | "duration_ns"
+            | "metric_value"
+            | "service"
+            | "service_name"
+            | "severity"
+            | "severity_number"
+            | "span_name"
+            | "status"
+            | "status_code"
+            | "metric"
+            | "metric_name"
+            | "signal"
+            | "body_bytes"
+    )
+}
+
+fn validate_sort_field(parsed: &ParsedPipeQuery) -> Result<(), String> {
+    let Some(ref sort) = parsed.sort else {
+        return Ok(());
+    };
+    if let Some(ref stats) = parsed.stats {
+        let valid = sort.field == "count"
+            || stats
+                .aggs
+                .iter()
+                .any(|a| a.alias.eq_ignore_ascii_case(&sort.field))
+            || stats
+                .group_by
+                .iter()
+                .any(|d| d.as_str().eq_ignore_ascii_case(&sort.field));
+        if !valid {
+            return Err(format!("unknown stats sort field '{}'", sort.field));
+        }
+    } else if !is_valid_hit_sort_field(&sort.field) {
+        return Err(format!("unknown sort field '{}'", sort.field));
+    }
+    Ok(())
+}
+
+struct MatchedRowRef<'a> {
+    signal: &'a str,
+    timestamp_ns: u64,
+    service_name: &'a str,
+    severity_number: u8,
+    severity_text: &'a str,
+    span_name: &'a str,
+    duration_ns: u64,
+    status_code: u8,
+    body_bytes: usize,
+    metric_name: &'a str,
+    metric_value: Option<f64>,
+}
+
 struct CompiledSearchFilter {
     signal: SearchSignal,
     from_ns: Option<u64>,
@@ -721,17 +2054,25 @@ struct CompiledSearchFilter {
     trace_id_hex: String,
     min_severity: u8,
     regex: Option<Regex>,
+    pipe_regexes: Vec<Regex>,
     group_by: GroupBy,
     limit: usize,
     offset: usize,
     top_k: usize,
     max_files: usize,
+    pipe: ParsedPipeQuery,
 }
 
 impl CompiledSearchFilter {
     fn from_req(req: &SearchRequest) -> Result<Self, String> {
         req.validate()?;
-        let signal = SearchSignal::parse(&req.signal)?;
+        let pipe = if req.query.trim().is_empty() {
+            ParsedPipeQuery::default()
+        } else {
+            parse_pipe_query(&req.query)?
+        };
+        let eff_signal = pipe.filter.signal.as_deref().unwrap_or(&req.signal);
+        let signal = SearchSignal::parse(eff_signal)?;
         let group_by = GroupBy::parse(&req.group_by)?;
         let regex = if req.body_regex.is_empty() {
             None
@@ -741,19 +2082,57 @@ impl CompiledSearchFilter {
                     .map_err(|e| format!("invalid search body_regex: {e}"))?,
             )
         };
+        let mut pipe_regexes = Vec::new();
+        if let Some(pat) = pipe.filter.body_regex.as_deref()
+            && !pat.is_empty()
+        {
+            pipe_regexes
+                .push(Regex::new(pat).map_err(|e| format!("invalid pipe query regex: {e}"))?);
+        }
+        for pat in &pipe.filter.extra_body_regexes {
+            if !pat.is_empty() {
+                pipe_regexes
+                    .push(Regex::new(pat).map_err(|e| format!("invalid pipe query regex: {e}"))?);
+            }
+        }
+        let service = pipe
+            .filter
+            .service
+            .as_deref()
+            .unwrap_or(&req.service)
+            .trim()
+            .to_owned();
+        let trace_id_hex = pipe
+            .filter
+            .trace_id_hex
+            .as_deref()
+            .unwrap_or(&req.trace_id_hex)
+            .trim()
+            .to_ascii_lowercase();
+        let min_severity = pipe
+            .filter
+            .min_severity
+            .map_or(req.min_severity, |p| req.min_severity.max(p));
+        let limit = if pipe.stats.is_none() {
+            pipe.limit.unwrap_or(req.limit).clamp(1, MAX_LIMIT)
+        } else {
+            req.limit.clamp(1, MAX_LIMIT)
+        };
         Ok(Self {
             signal,
             from_ns: req.from_ns,
             to_ns: req.to_ns,
-            service: req.service.trim().to_owned(),
-            trace_id_hex: req.trace_id_hex.trim().to_ascii_lowercase(),
-            min_severity: req.min_severity,
+            service,
+            trace_id_hex,
+            min_severity,
             regex,
+            pipe_regexes,
             group_by,
-            limit: req.limit.clamp(1, MAX_LIMIT),
+            limit,
             offset: req.offset,
             top_k: req.top_k.clamp(1, MAX_TOP_K),
             max_files: req.max_files.clamp(1, HARD_MAX_FILES),
+            pipe,
         })
     }
 
@@ -794,10 +2173,358 @@ impl CompiledSearchFilter {
     }
 
     fn matches_text(&self, text: &str) -> bool {
-        self.regex
-            .as_ref()
-            .is_none_or(|re| re.is_match(text.as_bytes()))
+        let bytes = text.as_bytes();
+        self.regex.as_ref().is_none_or(|re| re.is_match(bytes))
+            && self.pipe_regexes.iter().all(|re| re.is_match(bytes))
     }
+}
+
+#[derive(Debug, Clone)]
+struct NumericAggState {
+    sample_count: u64,
+    sum: f64,
+    min: f64,
+    max: f64,
+    samples: Vec<f64>,
+    rng_state: u64,
+    track_samples: bool,
+}
+
+impl NumericAggState {
+    const fn new(track_samples: bool) -> Self {
+        Self {
+            sample_count: 0,
+            sum: 0.0,
+            min: f64::INFINITY,
+            max: f64::NEG_INFINITY,
+            samples: Vec::new(),
+            rng_state: 0x9E37_79B9_7F4A_7C15,
+            track_samples,
+        }
+    }
+
+    #[allow(clippy::cast_possible_truncation)]
+    fn push(&mut self, val: f64) {
+        if !val.is_finite() {
+            return;
+        }
+        self.sample_count += 1;
+        self.sum += val;
+        if val < self.min {
+            self.min = val;
+        }
+        if val > self.max {
+            self.max = val;
+        }
+        if self.track_samples {
+            if self.samples.len() < MAX_RESERVOIR_SAMPLES {
+                self.samples.push(val);
+            } else {
+                // Deterministic SplitMix64 reservoir sampling (Algorithm R).
+                self.rng_state = self.rng_state.wrapping_add(0x9E37_79B9_7F4A_7C15);
+                let mut z = self.rng_state;
+                z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+                z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+                z ^= z >> 31;
+                let slot = (z % self.sample_count) as usize;
+                if slot < MAX_RESERVOIR_SAMPLES {
+                    self.samples[slot] = val;
+                }
+            }
+        }
+    }
+
+    #[allow(clippy::cast_precision_loss)]
+    fn eval(&mut self, func: AggFunc, row_count: u64) -> f64 {
+        match func {
+            AggFunc::Count => row_count as f64,
+            AggFunc::Sum(_) => {
+                if self.sample_count == 0 {
+                    0.0
+                } else {
+                    self.sum
+                }
+            }
+            AggFunc::Avg(_) => {
+                if self.sample_count == 0 {
+                    0.0
+                } else {
+                    self.sum / self.sample_count as f64
+                }
+            }
+            AggFunc::Min(_) => {
+                if self.sample_count == 0 {
+                    0.0
+                } else {
+                    self.min
+                }
+            }
+            AggFunc::Max(_) => {
+                if self.sample_count == 0 {
+                    0.0
+                } else {
+                    self.max
+                }
+            }
+            AggFunc::P50(_) => self.percentile(0.50),
+            AggFunc::P95(_) => self.percentile(0.95),
+            AggFunc::P99(_) => self.percentile(0.99),
+        }
+    }
+
+    #[allow(
+        clippy::cast_precision_loss,
+        clippy::cast_possible_truncation,
+        clippy::cast_sign_loss
+    )]
+    fn percentile(&mut self, q: f64) -> f64 {
+        if self.samples.is_empty() {
+            return 0.0;
+        }
+        self.samples.sort_by(f64::total_cmp);
+        let n = self.samples.len();
+        if n == 1 {
+            return self.samples[0];
+        }
+        let pos = q.clamp(0.0, 1.0) * (n - 1) as f64;
+        let lo = (pos.floor() as usize).min(n - 1);
+        let hi = (pos.ceil() as usize).min(n - 1);
+        let frac = pos - lo as f64;
+        self.samples[lo] + frac * (self.samples[hi] - self.samples[lo])
+    }
+}
+
+struct StatsGroupState {
+    row_count: u64,
+    aggs: Vec<NumericAggState>,
+}
+
+struct StatsAggregator {
+    stage: StatsStage,
+    groups: HashMap<Vec<String>, StatsGroupState>,
+}
+
+impl StatsAggregator {
+    fn new(stage: StatsStage) -> Self {
+        Self {
+            stage,
+            groups: HashMap::new(),
+        }
+    }
+
+    fn record(&mut self, row: &MatchedRowRef<'_>) {
+        let mut key: Vec<String> = self
+            .stage
+            .group_by
+            .iter()
+            .map(|dim| dim.extract(row))
+            .collect();
+        if !self.groups.contains_key(&key) && self.groups.len() >= MAX_AGG_BUCKETS {
+            key = vec![OVERFLOW_BUCKET_KEY.to_owned(); self.stage.group_by.len()];
+        }
+        let state = self.groups.entry(key).or_insert_with(|| StatsGroupState {
+            row_count: 0,
+            aggs: self
+                .stage
+                .aggs
+                .iter()
+                .map(|a| NumericAggState::new(a.func.needs_reservoir()))
+                .collect(),
+        });
+        state.row_count += 1;
+        for (spec, agg_state) in self.stage.aggs.iter().zip(&mut state.aggs) {
+            if let Some(field) = spec.func.field()
+                && let Some(val) = field.extract(row)
+            {
+                agg_state.push(val);
+            }
+        }
+    }
+
+    fn finish(self, sort: Option<&SortStage>, limit: Option<usize>) -> Vec<StatsRow> {
+        let mut rows: Vec<StatsRow> = self
+            .groups
+            .into_iter()
+            .map(|(vals, mut state)| {
+                let group_keys = self
+                    .stage
+                    .group_by
+                    .iter()
+                    .zip(vals)
+                    .map(|(d, v)| (d.as_str().to_owned(), v))
+                    .collect();
+                let values = self
+                    .stage
+                    .aggs
+                    .iter()
+                    .zip(&mut state.aggs)
+                    .map(|(spec, agg_state)| {
+                        (
+                            spec.alias.clone(),
+                            agg_state.eval(spec.func, state.row_count),
+                        )
+                    })
+                    .collect();
+                StatsRow {
+                    group_keys,
+                    values,
+                    count: state.row_count,
+                }
+            })
+            .collect();
+        sort_stats_rows(&mut rows, sort);
+        if let Some(lim) = limit {
+            rows.truncate(lim.clamp(1, MAX_LIMIT));
+        }
+        rows
+    }
+}
+
+struct TimechartBucketState {
+    row_count: u64,
+    agg: NumericAggState,
+}
+
+struct TimechartAggregator {
+    stage: TimechartStage,
+    buckets: HashMap<(u64, String), TimechartBucketState>,
+}
+
+impl TimechartAggregator {
+    fn new(stage: TimechartStage) -> Self {
+        Self {
+            stage,
+            buckets: HashMap::new(),
+        }
+    }
+
+    fn record(&mut self, row: &MatchedRowRef<'_>) {
+        let span = self.stage.span_ns.max(1);
+        let bucket_start_ns = (row.timestamp_ns / span) * span;
+        let series = self
+            .stage
+            .group_by
+            .map_or_else(|| "all".to_owned(), |d| d.extract(row));
+        let mut key = (bucket_start_ns, series);
+        if !self.buckets.contains_key(&key) && self.buckets.len() >= MAX_AGG_BUCKETS {
+            key = (0, OVERFLOW_BUCKET_KEY.to_owned());
+        }
+        let track = self.stage.agg.func.needs_reservoir();
+        let state = self
+            .buckets
+            .entry(key)
+            .or_insert_with(|| TimechartBucketState {
+                row_count: 0,
+                agg: NumericAggState::new(track),
+            });
+        state.row_count += 1;
+        if let Some(field) = self.stage.agg.func.field()
+            && let Some(val) = field.extract(row)
+        {
+            state.agg.push(val);
+        }
+    }
+
+    fn finish(self) -> Vec<TimechartBucket> {
+        let mut out: Vec<TimechartBucket> = self
+            .buckets
+            .into_iter()
+            .map(|((bucket_start_ns, series), mut state)| TimechartBucket {
+                bucket_start_ns,
+                series,
+                count: state.row_count,
+                value: state.agg.eval(self.stage.agg.func, state.row_count),
+            })
+            .collect();
+        out.sort_by(|a, b| {
+            a.bucket_start_ns
+                .cmp(&b.bucket_start_ns)
+                .then_with(|| a.series.cmp(&b.series))
+        });
+        out
+    }
+}
+
+#[allow(clippy::cast_precision_loss)]
+fn sort_stats_rows(rows: &mut [StatsRow], sort: Option<&SortStage>) {
+    rows.sort_by(|a, b| {
+        if let Some(spec) = sort {
+            let primary = compare_stats_row_field(a, b, &spec.field);
+            let ordered = if spec.descending {
+                primary.reverse()
+            } else {
+                primary
+            };
+            ordered
+                .then_with(|| b.count.cmp(&a.count))
+                .then_with(|| a.group_keys.cmp(&b.group_keys))
+        } else {
+            b.count
+                .cmp(&a.count)
+                .then_with(|| a.group_keys.cmp(&b.group_keys))
+        }
+    });
+}
+
+#[allow(clippy::cast_precision_loss)]
+fn compare_stats_row_field(a: &StatsRow, b: &StatsRow, field: &str) -> std::cmp::Ordering {
+    let val_a = a
+        .values
+        .iter()
+        .find(|(k, _)| k.eq_ignore_ascii_case(field))
+        .map(|(_, v)| *v);
+    let val_b = b
+        .values
+        .iter()
+        .find(|(k, _)| k.eq_ignore_ascii_case(field))
+        .map(|(_, v)| *v);
+    if val_a.is_some() || val_b.is_some() {
+        return val_a.unwrap_or(0.0).total_cmp(&val_b.unwrap_or(0.0));
+    }
+    if field == "count" {
+        return a.count.cmp(&b.count);
+    }
+    let key_a = a
+        .group_keys
+        .iter()
+        .find(|(k, _)| k.eq_ignore_ascii_case(field))
+        .map_or("", |(_, v)| v.as_str());
+    let key_b = b
+        .group_keys
+        .iter()
+        .find(|(k, _)| k.eq_ignore_ascii_case(field))
+        .map_or("", |(_, v)| v.as_str());
+    key_a.cmp(key_b)
+}
+
+fn sort_hits(hits: &mut [SearchHit], sort: &SortStage) {
+    hits.sort_by(|a, b| {
+        let primary = match sort.field.as_str() {
+            "timestamp" | "timestamp_ns" => a.timestamp_ns.cmp(&b.timestamp_ns),
+            "duration_ms" | "duration_ns" => a.duration_ns.cmp(&b.duration_ns),
+            "metric_value" => a
+                .metric_value
+                .unwrap_or(f64::NEG_INFINITY)
+                .total_cmp(&b.metric_value.unwrap_or(f64::NEG_INFINITY)),
+            "service" | "service_name" => a.service_name.cmp(&b.service_name),
+            "severity" | "severity_number" => a.severity_number.cmp(&b.severity_number),
+            "span_name" => a.span_name.cmp(&b.span_name),
+            "status" | "status_code" => a.status_code.cmp(&b.status_code),
+            "metric" | "metric_name" => a.metric_name.cmp(&b.metric_name),
+            "signal" => a.signal.cmp(&b.signal),
+            "body_bytes" => a.body.len().cmp(&b.body.len()),
+            _ => std::cmp::Ordering::Equal,
+        };
+        let ordered = if sort.descending {
+            primary.reverse()
+        } else {
+            primary
+        };
+        ordered
+            .then_with(|| b.timestamp_ns.cmp(&a.timestamp_ns))
+            .then_with(|| a.source_file.cmp(&b.source_file))
+            .then_with(|| a.service_name.cmp(&b.service_name))
+    });
 }
 
 #[derive(Default)]
@@ -845,54 +2572,486 @@ impl BucketAggregator {
 
 struct SearchAccumulator {
     report: SearchReport,
+    limit: usize,
+    offset: usize,
     offset_u64: u64,
     end_u64: u64,
     agg: BucketAggregator,
+    stats: Option<StatsAggregator>,
+    timechart: Option<TimechartAggregator>,
+    hit_sort: Option<SortStage>,
+    stats_sort: Option<SortStage>,
+    stats_limit: Option<usize>,
 }
 
 impl SearchAccumulator {
-    fn new(limit: usize, offset: usize) -> Self {
-        let offset_u64 = u64::try_from(offset).unwrap_or(u64::MAX);
-        let limit_u64 = u64::try_from(limit).unwrap_or(u64::MAX);
+    fn new(filter: &CompiledSearchFilter) -> Self {
+        let offset_u64 = u64::try_from(filter.offset).unwrap_or(u64::MAX);
+        let limit_u64 = u64::try_from(filter.limit).unwrap_or(u64::MAX);
+        let has_stats = filter.pipe.stats.is_some();
         Self {
             report: SearchReport {
-                hits: Vec::with_capacity(limit.min(256)),
+                hits: Vec::with_capacity(filter.limit.min(256)),
                 ..Default::default()
             },
+            limit: filter.limit,
+            offset: filter.offset,
             offset_u64,
             end_u64: offset_u64.saturating_add(limit_u64),
             agg: BucketAggregator::default(),
+            stats: filter.pipe.stats.clone().map(StatsAggregator::new),
+            timechart: filter.pipe.timechart.clone().map(TimechartAggregator::new),
+            hit_sort: (!has_stats).then(|| filter.pipe.sort.clone()).flatten(),
+            stats_sort: has_stats.then(|| filter.pipe.sort.clone()).flatten(),
+            stats_limit: has_stats.then_some(filter.pipe.limit).flatten(),
         }
     }
 
-    fn on_match<F>(&mut self, group_key: Option<String>, ts_ns: u64, build_hit: F)
-    where
-        F: FnOnce() -> SearchHit,
-    {
+    fn record_match(&mut self, row: &MatchedRowRef<'_>, group_key: Option<String>) -> bool {
         let idx = self.report.rows_matched;
         self.report.rows_matched += 1;
         if let Some(k) = group_key {
-            self.agg.record(&k, ts_ns);
+            self.agg.record(&k, row.timestamp_ns);
+        }
+        if let Some(ref mut stats) = self.stats {
+            stats.record(row);
+        }
+        if let Some(ref mut tc) = self.timechart {
+            tc.record(row);
+        }
+        if self.hit_sort.is_some() {
+            return true;
         }
         if idx >= self.offset_u64 && idx < self.end_u64 {
-            self.report.hits.push(build_hit());
-        } else if idx >= self.end_u64 {
-            self.report.truncated = true;
+            true
+        } else {
+            if idx >= self.end_u64 {
+                self.report.truncated = true;
+            }
+            false
+        }
+    }
+
+    fn push_hit(&mut self, hit: SearchHit) {
+        self.report.hits.push(hit);
+        if let Some(ref sort) = self.hit_sort {
+            let keep = self.offset.saturating_add(self.limit).min(MAX_LIMIT);
+            let compact_at = keep.saturating_mul(2).max(256);
+            if self.report.hits.len() >= compact_at {
+                sort_hits(&mut self.report.hits, sort);
+                self.report.hits.truncate(keep);
+            }
         }
     }
 
     fn finish(mut self, top_k: usize, started: Instant) -> SearchReport {
+        if let Some(ref sort) = self.hit_sort {
+            sort_hits(&mut self.report.hits, sort);
+            let start = self.offset.min(self.report.hits.len());
+            let end = start.saturating_add(self.limit).min(self.report.hits.len());
+            self.report.hits = self.report.hits[start..end].to_vec();
+            let returned = u64::try_from(self.report.hits.len()).unwrap_or(u64::MAX);
+            if self.offset_u64.saturating_add(returned) < self.report.rows_matched {
+                self.report.truncated = true;
+            }
+        }
         self.report.total_hits_returned = u64::try_from(self.report.hits.len()).unwrap_or(u64::MAX);
         self.report.buckets = self.agg.into_top_k(top_k);
+        if let Some(stats) = self.stats {
+            self.report.stats_rows = stats.finish(self.stats_sort.as_ref(), self.stats_limit);
+        }
+        if let Some(tc) = self.timechart {
+            self.report.timeline = tc.finish();
+        }
         self.report.elapsed_ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
         self.report
     }
 }
 
+fn open_search_store(req: &SearchRequest) -> Result<(Arc<dyn ObjectStore>, String), String> {
+    let dest = req.source.trim();
+    let allow_http = req.allow_http || req.endpoint.trim().starts_with("http://");
+    let store_cfg = ColdTapConfig {
+        enabled: true,
+        destination: dest.to_owned(),
+        region: req.region.trim().to_owned(),
+        endpoint: req.endpoint.trim().to_owned(),
+        allow_http,
+        ..Default::default()
+    };
+    build_object_store(&store_cfg).map_err(|e| format!("search source store error: {e}"))
+}
+
+/// List matching object paths and Hive partition pruning count for `req` without reading file contents.
+///
+/// Used by the Fleet Leader to shard disjoint Cold Lake files across healthy workers.
+///
+/// # Errors
+/// Returns a diagnostic error string on invalid request parameters or unreachable storage.
+pub async fn list_matching_files(req: &SearchRequest) -> Result<(Vec<String>, u64), String> {
+    let filter = CompiledSearchFilter::from_req(req)?;
+    let dest = req.source.trim();
+    if let Some(raw_path) = dest.strip_prefix("file://") {
+        let fs_path = Path::new(raw_path);
+        if !fs_path.exists() {
+            return Err(format!("search source path does not exist: {raw_path}"));
+        }
+        if fs_path.is_file() {
+            let source_name = fs_path
+                .file_name()
+                .and_then(|n| n.to_str())
+                .unwrap_or(raw_path)
+                .to_owned();
+            if !is_searchable_extension(&source_name) {
+                return Ok((Vec::new(), 0));
+            }
+            if !partition_prefix_overlaps_range(raw_path, filter.from_ns, filter.to_ns) {
+                return Ok((Vec::new(), 1));
+            }
+            return Ok((vec![source_name], 0));
+        }
+    }
+
+    let (store, prefix) = open_search_store(req)?;
+    let mut files_pruned = 0u64;
+    let mut objects = list_candidate_objects(&store, &prefix, &filter, &mut files_pruned).await;
+    if objects.len() > filter.max_files {
+        objects.truncate(filter.max_files);
+    }
+    let paths = objects.into_iter().map(|p| p.as_ref().to_owned()).collect();
+    Ok((paths, files_pruned))
+}
+
+/// Deterministically merge per-shard [`SearchReport`] results from distributed worker queries into
+/// a single global report honoring pagination, top-K buckets, pipe `stats`, `timechart`, `sort`, and `limit`.
+pub fn merge_search_reports(
+    reports: Vec<SearchReport>,
+    req: &SearchRequest,
+    workers_queried: usize,
+    files_pruned: u64,
+) -> SearchReport {
+    let pipe = parse_pipe_query(&req.query).unwrap_or_default();
+    let mut merged = SearchReport {
+        files_pruned,
+        distributed: true,
+        workers_queried,
+        ..Default::default()
+    };
+
+    let mut all_hits = Vec::new();
+    let mut bucket_map: HashMap<String, (u64, u64, u64)> = HashMap::new();
+    let mut shard_stats = Vec::new();
+    let mut shard_timeline = Vec::new();
+    let mut any_truncated = false;
+
+    for rep in reports {
+        merged.files_scanned = merged.files_scanned.saturating_add(rep.files_scanned);
+        merged.files_pruned = merged.files_pruned.saturating_add(rep.files_pruned);
+        merged.rows_scanned = merged.rows_scanned.saturating_add(rep.rows_scanned);
+        merged.rows_matched = merged.rows_matched.saturating_add(rep.rows_matched);
+        merged.elapsed_ms = merged.elapsed_ms.max(rep.elapsed_ms);
+        any_truncated |= rep.truncated;
+        all_hits.extend(rep.hits);
+        for b in rep.buckets {
+            bucket_map
+                .entry(b.key)
+                .and_modify(|e| {
+                    e.0 = e.0.saturating_add(b.count);
+                    e.1 = e.1.min(b.min_ts_ns);
+                    e.2 = e.2.max(b.max_ts_ns);
+                })
+                .or_insert((b.count, b.min_ts_ns, b.max_ts_ns));
+        }
+        shard_stats.extend(rep.stats_rows);
+        shard_timeline.extend(rep.timeline);
+    }
+
+    merge_hits_into(&mut merged, all_hits, req, &pipe, any_truncated);
+
+    let top_k = req.top_k.clamp(1, MAX_TOP_K);
+    let mut buckets: Vec<SearchBucket> = bucket_map
+        .into_iter()
+        .map(|(key, (count, min_ts_ns, max_ts_ns))| SearchBucket {
+            key,
+            count,
+            min_ts_ns,
+            max_ts_ns,
+        })
+        .collect();
+    buckets.sort_by(|a, b| b.count.cmp(&a.count).then_with(|| a.key.cmp(&b.key)));
+    buckets.truncate(top_k);
+    merged.buckets = buckets;
+
+    merged.timeline =
+        merge_timeline_buckets(shard_timeline, pipe.timechart.as_ref().map(|t| t.agg.func));
+    merged.stats_rows = merge_stats_rows(shard_stats, &pipe);
+    merged
+}
+
+fn merge_hits_into(
+    merged: &mut SearchReport,
+    mut hits: Vec<SearchHit>,
+    req: &SearchRequest,
+    pipe: &ParsedPipeQuery,
+    any_truncated: bool,
+) {
+    if pipe.stats.is_none()
+        && let Some(ref sort) = pipe.sort
+    {
+        sort_hits(&mut hits, sort);
+    } else {
+        hits.sort_by(|a, b| {
+            b.timestamp_ns
+                .cmp(&a.timestamp_ns)
+                .then_with(|| a.source_file.cmp(&b.source_file))
+                .then_with(|| a.service_name.cmp(&b.service_name))
+        });
+    }
+    let eff_limit = if pipe.stats.is_none() {
+        pipe.limit.unwrap_or(req.limit).clamp(1, MAX_LIMIT)
+    } else {
+        req.limit.clamp(1, MAX_LIMIT)
+    };
+    let start = req.offset.min(hits.len());
+    let end = start.saturating_add(eff_limit).min(hits.len());
+    merged.hits = hits[start..end].to_vec();
+    merged.total_hits_returned = u64::try_from(merged.hits.len()).unwrap_or(u64::MAX);
+    let offset_u64 = u64::try_from(req.offset).unwrap_or(u64::MAX);
+    merged.truncated = any_truncated
+        || offset_u64.saturating_add(merged.total_hits_returned) < merged.rows_matched;
+}
+
+#[derive(Debug, Clone, Copy)]
+enum MergeAggKind {
+    Count,
+    Sum,
+    Min,
+    Max,
+    WeightedAvg,
+}
+
+fn merge_kind_for_func(func: AggFunc) -> MergeAggKind {
+    match func {
+        AggFunc::Count => MergeAggKind::Count,
+        AggFunc::Sum(_) => MergeAggKind::Sum,
+        AggFunc::Min(_) => MergeAggKind::Min,
+        AggFunc::Max(_) => MergeAggKind::Max,
+        AggFunc::Avg(_) | AggFunc::P50(_) | AggFunc::P95(_) | AggFunc::P99(_) => {
+            MergeAggKind::WeightedAvg
+        }
+    }
+}
+
+fn infer_merge_kind(alias: &str, lookup: &HashMap<String, MergeAggKind>) -> MergeAggKind {
+    if let Some(&k) = lookup.get(&alias.to_ascii_lowercase()) {
+        return k;
+    }
+    let low = alias.to_ascii_lowercase();
+    if low == "count" {
+        MergeAggKind::Count
+    } else if low.starts_with("sum_") {
+        MergeAggKind::Sum
+    } else if low.starts_with("min_") {
+        MergeAggKind::Min
+    } else if low.starts_with("max_") {
+        MergeAggKind::Max
+    } else {
+        MergeAggKind::WeightedAvg
+    }
+}
+
+#[allow(clippy::cast_precision_loss)]
+fn merge_timeline_buckets(
+    items: Vec<TimechartBucket>,
+    tc_func: Option<AggFunc>,
+) -> Vec<TimechartBucket> {
+    if items.is_empty() {
+        return Vec::new();
+    }
+    let kind = tc_func.map_or(MergeAggKind::Count, merge_kind_for_func);
+    // (total_count, weighted_or_sum_acc, min_val, max_val)
+    let mut grouped: HashMap<(u64, String), (u64, f64, f64, f64)> = HashMap::new();
+    for item in items {
+        let entry = grouped
+            .entry((item.bucket_start_ns, item.series))
+            .or_insert((0, 0.0, f64::INFINITY, f64::NEG_INFINITY));
+        entry.0 = entry.0.saturating_add(item.count);
+        match kind {
+            MergeAggKind::Count | MergeAggKind::Sum => entry.1 += item.value,
+            MergeAggKind::WeightedAvg => entry.1 += item.value * item.count as f64,
+            MergeAggKind::Min => {
+                if item.count > 0 && item.value < entry.2 {
+                    entry.2 = item.value;
+                }
+            }
+            MergeAggKind::Max => {
+                if item.count > 0 && item.value > entry.3 {
+                    entry.3 = item.value;
+                }
+            }
+        }
+    }
+    let mut out: Vec<TimechartBucket> = grouped
+        .into_iter()
+        .map(|((bucket_start_ns, series), (count, acc, min_v, max_v))| {
+            let value = match kind {
+                MergeAggKind::Count => count as f64,
+                MergeAggKind::Sum => acc,
+                MergeAggKind::Min => {
+                    if min_v.is_finite() {
+                        min_v
+                    } else {
+                        0.0
+                    }
+                }
+                MergeAggKind::Max => {
+                    if max_v.is_finite() {
+                        max_v
+                    } else {
+                        0.0
+                    }
+                }
+                MergeAggKind::WeightedAvg => {
+                    if count == 0 {
+                        0.0
+                    } else {
+                        acc / count as f64
+                    }
+                }
+            };
+            TimechartBucket {
+                bucket_start_ns,
+                series,
+                count,
+                value,
+            }
+        })
+        .collect();
+    out.sort_by(|a, b| {
+        a.bucket_start_ns
+            .cmp(&b.bucket_start_ns)
+            .then_with(|| a.series.cmp(&b.series))
+    });
+    out
+}
+
+struct MergedStatsGroup {
+    total_count: u64,
+    col_order: Vec<String>,
+    cols: HashMap<String, (f64, f64, f64, u64)>,
+}
+
+#[allow(clippy::cast_precision_loss)]
+fn merge_stats_rows(rows: Vec<StatsRow>, pipe: &ParsedPipeQuery) -> Vec<StatsRow> {
+    if rows.is_empty() {
+        return Vec::new();
+    }
+    let mut kind_lookup: HashMap<String, MergeAggKind> = HashMap::new();
+    if let Some(ref stats) = pipe.stats {
+        for spec in &stats.aggs {
+            kind_lookup.insert(
+                spec.alias.to_ascii_lowercase(),
+                merge_kind_for_func(spec.func),
+            );
+        }
+    }
+
+    let mut groups: HashMap<Vec<(String, String)>, MergedStatsGroup> = HashMap::new();
+    for row in rows {
+        let g = groups
+            .entry(row.group_keys)
+            .or_insert_with(|| MergedStatsGroup {
+                total_count: 0,
+                col_order: Vec::new(),
+                cols: HashMap::new(),
+            });
+        g.total_count = g.total_count.saturating_add(row.count);
+        for (alias, val) in row.values {
+            let kind = infer_merge_kind(&alias, &kind_lookup);
+            if !g.cols.contains_key(&alias) {
+                g.col_order.push(alias.clone());
+            }
+            let entry = g
+                .cols
+                .entry(alias)
+                .or_insert((0.0, f64::INFINITY, f64::NEG_INFINITY, 0));
+            match kind {
+                MergeAggKind::Count | MergeAggKind::Sum => entry.0 += val,
+                MergeAggKind::WeightedAvg => {
+                    entry.0 += val * row.count as f64;
+                    entry.3 = entry.3.saturating_add(row.count);
+                }
+                MergeAggKind::Min => {
+                    if row.count > 0 && val < entry.1 {
+                        entry.1 = val;
+                    }
+                }
+                MergeAggKind::Max => {
+                    if row.count > 0 && val > entry.2 {
+                        entry.2 = val;
+                    }
+                }
+            }
+        }
+    }
+
+    let mut out: Vec<StatsRow> = groups
+        .into_iter()
+        .map(|(group_keys, g)| {
+            let values = g
+                .col_order
+                .into_iter()
+                .map(|alias| {
+                    let kind = infer_merge_kind(&alias, &kind_lookup);
+                    let (acc, min_v, max_v, weight) =
+                        g.cols.get(&alias).copied().unwrap_or((0.0, 0.0, 0.0, 0));
+                    let merged_val = match kind {
+                        MergeAggKind::Count => g.total_count as f64,
+                        MergeAggKind::Sum => acc,
+                        MergeAggKind::Min => {
+                            if min_v.is_finite() {
+                                min_v
+                            } else {
+                                0.0
+                            }
+                        }
+                        MergeAggKind::Max => {
+                            if max_v.is_finite() {
+                                max_v
+                            } else {
+                                0.0
+                            }
+                        }
+                        MergeAggKind::WeightedAvg => {
+                            if weight == 0 {
+                                0.0
+                            } else {
+                                acc / weight as f64
+                            }
+                        }
+                    };
+                    (alias, merged_val)
+                })
+                .collect();
+            StatsRow {
+                group_keys,
+                values,
+                count: g.total_count,
+            }
+        })
+        .collect();
+
+    sort_stats_rows(&mut out, pipe.sort.as_ref());
+    if let Some(lim) = pipe.limit {
+        out.truncate(lim.clamp(1, MAX_LIMIT));
+    }
+    out
+}
+
 async fn execute_search_inner(req: &SearchRequest) -> Result<SearchReport, String> {
     let filter = CompiledSearchFilter::from_req(req)?;
     let started = Instant::now();
-    let mut acc = SearchAccumulator::new(filter.limit, filter.offset);
+    let mut acc = SearchAccumulator::new(&filter);
 
     let dest = req.source.trim();
     if let Some(raw_path) = dest.strip_prefix("file://") {
@@ -906,6 +3065,11 @@ async fn execute_search_inner(req: &SearchRequest) -> Result<SearchReport, Strin
                 .and_then(|n| n.to_str())
                 .unwrap_or(raw_path)
                 .to_owned();
+            if !req.files.is_empty()
+                && !req.files.iter().any(|f| f == &source_name || f == raw_path)
+            {
+                return Ok(acc.finish(filter.top_k, started));
+            }
             if !is_searchable_extension(&source_name) {
                 return Ok(acc.finish(filter.top_k, started));
             }
@@ -921,20 +3085,19 @@ async fn execute_search_inner(req: &SearchRequest) -> Result<SearchReport, Strin
         }
     }
 
-    let allow_http = req.allow_http || req.endpoint.trim().starts_with("http://");
-    let store_cfg = ColdTapConfig {
-        enabled: true,
-        destination: dest.to_owned(),
-        region: req.region.trim().to_owned(),
-        endpoint: req.endpoint.trim().to_owned(),
-        allow_http,
-        ..Default::default()
-    };
-    let (store, prefix) =
-        build_object_store(&store_cfg).map_err(|e| format!("search source store error: {e}"))?;
+    let (store, prefix) = open_search_store(req)?;
 
-    let mut objects =
-        list_candidate_objects(&store, &prefix, &filter, &mut acc.report.files_pruned).await;
+    let mut objects = if req.files.is_empty() {
+        list_candidate_objects(&store, &prefix, &filter, &mut acc.report.files_pruned).await
+    } else {
+        req.files
+            .iter()
+            .map(String::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(ObjPath::from)
+            .collect()
+    };
     if objects.len() > filter.max_files {
         objects.truncate(filter.max_files);
         acc.report.truncated = true;
@@ -1161,14 +3324,26 @@ fn scan_parquet_log_batch(
             raw_sev_text
         };
         let group_key = filter.group_by.key_for_log(ts_ns, &svc, sev_num, &sev_text);
-
-        acc.on_match(group_key, ts_ns, || {
+        let row_ref = MatchedRowRef {
+            signal: "logs",
+            timestamp_ns: ts_ns,
+            service_name: &svc,
+            severity_number: sev_num,
+            severity_text: &sev_text,
+            span_name: "",
+            duration_ns: 0,
+            status_code: 0,
+            body_bytes: body.len(),
+            metric_name: "",
+            metric_value: None,
+        };
+        if acc.record_match(&row_ref, group_key) {
             let sid_hex = hex_id_col_at(batch, "span_id", row);
             let attrs = raw_col.filter(|c| !c.is_null(row)).map_or_else(
                 || "{}".to_owned(),
                 |c| extract_otlp_attrs_json(c.value(row), 6),
             );
-            SearchHit {
+            acc.push_hit(SearchHit {
                 signal: "logs".to_owned(),
                 timestamp_ns: ts_ns,
                 service_name: svc,
@@ -1184,8 +3359,8 @@ fn scan_parquet_log_batch(
                 metric_value: None,
                 attributes_json: attrs,
                 source_file: source_file.to_owned(),
-            }
-        });
+            });
+        }
     }
 }
 
@@ -1225,18 +3400,30 @@ fn scan_parquet_trace_batch(
             continue;
         }
         let status_code = status_col_at(batch, "status_code", row);
+        let duration_ns = duration_col_at(batch, "duration_ns", row);
         let group_key = filter
             .group_by
             .key_for_trace(ts_ns, &svc, &span_name, status_code);
-
-        acc.on_match(group_key, ts_ns, || {
+        let row_ref = MatchedRowRef {
+            signal: "traces",
+            timestamp_ns: ts_ns,
+            service_name: &svc,
+            severity_number: 0,
+            severity_text: "",
+            span_name: &span_name,
+            duration_ns,
+            status_code,
+            body_bytes: span_name.len(),
+            metric_name: "",
+            metric_value: None,
+        };
+        if acc.record_match(&row_ref, group_key) {
             let sid_hex = hex_id_col_at(batch, "span_id", row);
-            let duration_ns = duration_col_at(batch, "duration_ns", row);
             let attrs = raw_span_col.filter(|c| !c.is_null(row)).map_or_else(
                 || "{}".to_owned(),
                 |c| extract_otlp_attrs_json(c.value(row), 9),
             );
-            SearchHit {
+            acc.push_hit(SearchHit {
                 signal: "traces".to_owned(),
                 timestamp_ns: ts_ns,
                 service_name: svc,
@@ -1252,8 +3439,8 @@ fn scan_parquet_trace_batch(
                 metric_value: None,
                 attributes_json: attrs,
                 source_file: source_file.to_owned(),
-            }
-        });
+            });
+        }
     }
 }
 
@@ -1300,10 +3487,22 @@ fn scan_parquet_metric_batch(
             continue;
         }
         let group_key = filter.group_by.key_for_metric(ts_ns, &svc, &metric_name);
-
-        acc.on_match(group_key, ts_ns, || {
+        let row_ref = MatchedRowRef {
+            signal: "metrics",
+            timestamp_ns: ts_ns,
+            service_name: &svc,
+            severity_number: 0,
+            severity_text: "",
+            span_name: "",
+            duration_ns: 0,
+            status_code: 0,
+            body_bytes: formatted.len(),
+            metric_name: &metric_name,
+            metric_value: value,
+        };
+        if acc.record_match(&row_ref, group_key) {
             let metric_type = str_col_at(batch, "metric_type", row).unwrap_or_default();
-            SearchHit {
+            acc.push_hit(SearchHit {
                 signal: "metrics".to_owned(),
                 timestamp_ns: ts_ns,
                 service_name: svc,
@@ -1319,8 +3518,8 @@ fn scan_parquet_metric_batch(
                 metric_value: value,
                 attributes_json: labels_json,
                 source_file: source_file.to_owned(),
-            }
-        });
+            });
+        }
     }
 }
 
@@ -1525,6 +3724,57 @@ impl ParsedNdjsonRow {
     }
 }
 
+fn scan_ndjson_trace_row(
+    row: ParsedNdjsonRow,
+    source_file: &str,
+    filter: &CompiledSearchFilter,
+    acc: &mut SearchAccumulator,
+) {
+    if !filter.matches_text(&row.span_name) {
+        return;
+    }
+    let group_key =
+        filter
+            .group_by
+            .key_for_trace(row.ts_ns, &row.service, &row.span_name, row.status_code);
+    let row_ref = MatchedRowRef {
+        signal: "traces",
+        timestamp_ns: row.ts_ns,
+        service_name: &row.service,
+        severity_number: 0,
+        severity_text: "",
+        span_name: &row.span_name,
+        duration_ns: row.duration_ns,
+        status_code: row.status_code,
+        body_bytes: row.span_name.len(),
+        metric_name: "",
+        metric_value: None,
+    };
+    if acc.record_match(&row_ref, group_key) {
+        acc.push_hit(SearchHit {
+            signal: "traces".to_owned(),
+            timestamp_ns: row.ts_ns,
+            service_name: row.service,
+            severity_number: 0,
+            severity_text: String::new(),
+            trace_id: row.trace_hex,
+            span_id: row.span_hex,
+            span_name: row.span_name,
+            duration_ns: row.duration_ns,
+            status_code: row.status_code,
+            body: String::new(),
+            metric_name: String::new(),
+            metric_value: None,
+            attributes_json: if row.attrs_json.is_empty() {
+                "{}".to_owned()
+            } else {
+                row.attrs_json
+            },
+            source_file: source_file.to_owned(),
+        });
+    }
+}
+
 fn scan_ndjson_row(
     trimmed: &[u8],
     path_is_traces: bool,
@@ -1561,34 +3811,7 @@ fn scan_ndjson_row(
     }
 
     if is_trace {
-        if !filter.matches_text(&row.span_name) {
-            return;
-        }
-        let group_key =
-            filter
-                .group_by
-                .key_for_trace(row.ts_ns, &row.service, &row.span_name, row.status_code);
-        acc.on_match(group_key, row.ts_ns, || SearchHit {
-            signal: "traces".to_owned(),
-            timestamp_ns: row.ts_ns,
-            service_name: row.service,
-            severity_number: 0,
-            severity_text: String::new(),
-            trace_id: row.trace_hex,
-            span_id: row.span_hex,
-            span_name: row.span_name,
-            duration_ns: row.duration_ns,
-            status_code: row.status_code,
-            body: String::new(),
-            metric_name: String::new(),
-            metric_value: None,
-            attributes_json: if row.attrs_json.is_empty() {
-                "{}".to_owned()
-            } else {
-                row.attrs_json
-            },
-            source_file: source_file.to_owned(),
-        });
+        scan_ndjson_trace_row(row, source_file, filter, acc);
         return;
     }
 
@@ -1614,28 +3837,42 @@ fn scan_ndjson_row(
     let group_key = filter
         .group_by
         .key_for_log(row.ts_ns, &row.service, sev_num, &row.sev_text);
-
-    acc.on_match(group_key, row.ts_ns, || SearchHit {
-        signal: "logs".to_owned(),
+    let row_ref = MatchedRowRef {
+        signal: "logs",
         timestamp_ns: row.ts_ns,
-        service_name: row.service,
+        service_name: &row.service,
         severity_number: sev_num,
-        severity_text: row.sev_text,
-        trace_id: row.trace_hex,
-        span_id: row.span_hex,
-        span_name: String::new(),
+        severity_text: &row.sev_text,
+        span_name: "",
         duration_ns: 0,
         status_code: 0,
-        body: row.body,
-        metric_name: String::new(),
+        body_bytes: row.body.len(),
+        metric_name: "",
         metric_value: None,
-        attributes_json: if row.attrs_json.is_empty() {
-            "{}".to_owned()
-        } else {
-            row.attrs_json
-        },
-        source_file: source_file.to_owned(),
-    });
+    };
+    if acc.record_match(&row_ref, group_key) {
+        acc.push_hit(SearchHit {
+            signal: "logs".to_owned(),
+            timestamp_ns: row.ts_ns,
+            service_name: row.service,
+            severity_number: sev_num,
+            severity_text: row.sev_text,
+            trace_id: row.trace_hex,
+            span_id: row.span_hex,
+            span_name: String::new(),
+            duration_ns: 0,
+            status_code: 0,
+            body: row.body,
+            metric_name: String::new(),
+            metric_value: None,
+            attributes_json: if row.attrs_json.is_empty() {
+                "{}".to_owned()
+            } else {
+                row.attrs_json
+            },
+            source_file: source_file.to_owned(),
+        });
+    }
 }
 
 fn extract_otlp_attrs_json(raw_proto: &[u8], attr_field_num: u32) -> String {
@@ -3340,5 +5577,911 @@ mod tests {
         parsed_t.validate().unwrap();
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    fn make_test_metric_wire(svc: &str, name: &str, ts_ns: u64, val: f64) -> Bytes {
+        use opentelemetry_proto::tonic::collector::metrics::v1::ExportMetricsServiceRequest;
+        use opentelemetry_proto::tonic::common::v1::{AnyValue, KeyValue, any_value};
+        use opentelemetry_proto::tonic::metrics::v1::{
+            Gauge, Metric, NumberDataPoint, ResourceMetrics, ScopeMetrics, metric,
+            number_data_point,
+        };
+        use opentelemetry_proto::tonic::resource::v1::Resource;
+        use prost::Message as _;
+
+        let req = ExportMetricsServiceRequest {
+            resource_metrics: vec![ResourceMetrics {
+                resource: Some(Resource {
+                    attributes: vec![KeyValue {
+                        key: "service.name".to_owned(),
+                        value: Some(AnyValue {
+                            value: Some(any_value::Value::StringValue(svc.to_owned())),
+                        }),
+                        ..Default::default()
+                    }],
+                    dropped_attributes_count: 0,
+                    entity_refs: vec![],
+                }),
+                scope_metrics: vec![ScopeMetrics {
+                    scope: None,
+                    metrics: vec![Metric {
+                        name: name.to_owned(),
+                        description: String::new(),
+                        unit: "ms".to_owned(),
+                        metadata: vec![],
+                        data: Some(metric::Data::Gauge(Gauge {
+                            data_points: vec![NumberDataPoint {
+                                attributes: vec![],
+                                start_time_unix_nano: ts_ns,
+                                time_unix_nano: ts_ns,
+                                exemplars: vec![],
+                                flags: 0,
+                                value: Some(number_data_point::Value::AsDouble(val)),
+                            }],
+                        })),
+                    }],
+                    schema_url: String::new(),
+                }],
+                schema_url: String::new(),
+            }],
+        };
+        Bytes::from(req.encode_to_vec())
+    }
+
+    fn stat_val(row: &StatsRow, col: &str) -> f64 {
+        row.values
+            .iter()
+            .find(|(k, _)| k == col)
+            .map(|(_, v)| *v)
+            .unwrap()
+    }
+
+    #[tokio::test]
+    #[allow(clippy::too_many_lines)]
+    async fn pipe_query_stats_timechart_sort_limit_on_real_zstd_parquet_all_signals() {
+        let dir = fresh_temp_dir("pipe-zstd-all-signals");
+        // 2025-01-15T10:00:00Z
+        let base_ns: u64 = 1_736_935_200_000_000_000;
+        let min_ns: u64 = 60_000_000_000;
+
+        let tap_cfg = ColdTapConfig {
+            enabled: true,
+            destination: format!("file://{}", dir.display()),
+            max_rows: 1,
+            node_id: "pipe-node".to_owned(),
+            ..Default::default()
+        };
+        let (handle, worker) = spawn_cold_tap(tap_cfg).unwrap();
+
+        let tid = [0xAA; 16];
+        let sid = [0x11; 8];
+
+        // Logs across services & minutes
+        assert!(handle.try_enqueue_logs(build_otlp_log_wire_with_trace(
+            b"pay-api",
+            base_ns + 5_000_000_000,
+            17,
+            b"ERROR",
+            b"timeout charging card",
+            &tid,
+            &sid,
+            &[],
+        )));
+        assert!(handle.try_enqueue_logs(build_otlp_log_wire_with_trace(
+            b"pay-api",
+            base_ns + min_ns + 10_000_000_000,
+            21,
+            b"FATAL",
+            b"timeout db unavailable",
+            &tid,
+            &sid,
+            &[],
+        )));
+        assert!(handle.try_enqueue_logs(build_otlp_log_wire_with_trace(
+            b"pay-worker",
+            base_ns + min_ns + 20_000_000_000,
+            13,
+            b"WARN",
+            b"retry backoff",
+            &tid,
+            &sid,
+            &[],
+        )));
+        assert!(handle.try_enqueue_logs(build_otlp_log_wire_with_trace(
+            b"auth-svc",
+            base_ns + 2 * min_ns + 5_000_000_000,
+            17,
+            b"ERROR",
+            b"bad jwt",
+            &tid,
+            &sid,
+            &[],
+        )));
+
+        // Traces with known durations in ms: pay-api -> [10, 20, 30, 40, 50]ms; pay-worker -> [100, 200]ms
+        for (i, dur_ms) in [10u64, 20, 30, 40, 50].into_iter().enumerate() {
+            let st = base_ns + (i as u64 % 2) * min_ns + (i as u64) * 1_000_000_000;
+            assert!(handle.try_enqueue(build_otlp_span_wire(
+                b"pay-api",
+                tid,
+                sid,
+                b"POST /charge",
+                st,
+                st + dur_ms * 1_000_000,
+                2,
+                &[],
+            )));
+        }
+        for (i, dur_ms) in [100u64, 200].into_iter().enumerate() {
+            let st = base_ns + min_ns + (i as u64) * 1_000_000_000;
+            assert!(handle.try_enqueue(build_otlp_span_wire(
+                b"pay-worker",
+                tid,
+                sid,
+                b"JOB settle",
+                st,
+                st + dur_ms * 1_000_000,
+                1,
+                &[],
+            )));
+        }
+
+        // Metrics for edge-gw across 5m buckets
+        assert!(handle.try_enqueue_metrics(make_test_metric_wire(
+            "edge-gw",
+            "req_latency",
+            base_ns + 10_000_000_000,
+            10.0,
+        )));
+        assert!(handle.try_enqueue_metrics(make_test_metric_wire(
+            "edge-gw",
+            "req_latency",
+            base_ns + 20_000_000_000,
+            30.0,
+        )));
+        assert!(handle.try_enqueue_metrics(make_test_metric_wire(
+            "edge-gw",
+            "cpu_pct",
+            base_ns + 5 * min_ns + 10_000_000_000,
+            80.0,
+        )));
+        assert!(handle.try_enqueue_metrics(make_test_metric_wire(
+            "edge-gw",
+            "cpu_pct",
+            base_ns + 5 * min_ns + 20_000_000_000,
+            100.0,
+        )));
+
+        drop(handle);
+        worker.await.unwrap();
+
+        // 1. Full pipe stats query across all signals: service=pay* severity>=ERROR | stats ... by service | sort -count | limit 5
+        let rep_pipe = execute_search(&SearchRequest {
+            source: format!("file://{}", dir.display()),
+            signal: "all".to_owned(),
+            query: "service=pay* severity>=ERROR | stats count(), avg(duration_ms), p50(duration_ms), p95(duration_ms), p99(duration_ms), min(duration_ms), max(duration_ms) by service | sort -count | limit 5".to_owned(),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+        // pay-api: 2 ERROR/FATAL logs + 5 traces = 7 rows; pay-worker: 0 ERROR+ logs + 2 traces = 2 rows
+        assert_eq!(rep_pipe.rows_matched, 9);
+        assert_eq!(rep_pipe.stats_rows.len(), 2);
+        let row0 = &rep_pipe.stats_rows[0];
+        assert_eq!(
+            row0.group_keys,
+            vec![("service".to_owned(), "pay-api".to_owned())]
+        );
+        assert_eq!(row0.count, 7);
+        assert!((stat_val(row0, "avg_duration_ms") - 30.0).abs() < 1e-6);
+        assert!((stat_val(row0, "p50_duration_ms") - 30.0).abs() < 1e-6);
+        assert!((stat_val(row0, "p95_duration_ms") - 48.0).abs() < 1e-6);
+        assert!((stat_val(row0, "p99_duration_ms") - 49.6).abs() < 1e-6);
+        assert!((stat_val(row0, "min_duration_ms") - 10.0).abs() < 1e-6);
+        assert!((stat_val(row0, "max_duration_ms") - 50.0).abs() < 1e-6);
+
+        let row1 = &rep_pipe.stats_rows[1];
+        assert_eq!(
+            row1.group_keys,
+            vec![("service".to_owned(), "pay-worker".to_owned())]
+        );
+        assert_eq!(row1.count, 2);
+        assert!((stat_val(row1, "avg_duration_ms") - 150.0).abs() < 1e-6);
+        assert!((stat_val(row1, "min_duration_ms") - 100.0).abs() < 1e-6);
+        assert!((stat_val(row1, "max_duration_ms") - 200.0).abs() < 1e-6);
+
+        // 2. Metrics pipe stats query with sum/avg/min/max + sort -avg_metric_value + limit 10
+        let rep_metrics = execute_search(&SearchRequest {
+            source: format!("file://{}", dir.display()),
+            query: "signal=metrics service=edge* | stats count(), sum(metric_value), avg(metric_value), min(metric_value), max(metric_value) by metric | sort -avg_metric_value | limit 10".to_owned(),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+        assert_eq!(rep_metrics.rows_matched, 4);
+        assert_eq!(rep_metrics.stats_rows.len(), 2);
+        assert_eq!(
+            rep_metrics.stats_rows[0].group_keys,
+            vec![("metric".to_owned(), "cpu_pct".to_owned())]
+        );
+        assert!((stat_val(&rep_metrics.stats_rows[0], "sum_metric_value") - 180.0).abs() < 1e-6);
+        assert!((stat_val(&rep_metrics.stats_rows[0], "avg_metric_value") - 90.0).abs() < 1e-6);
+        assert!((stat_val(&rep_metrics.stats_rows[0], "min_metric_value") - 80.0).abs() < 1e-6);
+        assert!((stat_val(&rep_metrics.stats_rows[0], "max_metric_value") - 100.0).abs() < 1e-6);
+        assert_eq!(
+            rep_metrics.stats_rows[1].group_keys,
+            vec![("metric".to_owned(), "req_latency".to_owned())]
+        );
+        assert!((stat_val(&rep_metrics.stats_rows[1], "avg_metric_value") - 20.0).abs() < 1e-6);
+
+        // 3. Timechart 1m count() by service (exact aligned boundaries)
+        let rep_tc1 = execute_search(&SearchRequest {
+            source: format!("file://{}", dir.display()),
+            signal: "logs".to_owned(),
+            query: "| timechart span=1m count() by service".to_owned(),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+        assert_eq!(rep_tc1.timeline.len(), 4);
+        assert_eq!(rep_tc1.timeline[0].bucket_start_ns, base_ns);
+        assert_eq!(rep_tc1.timeline[0].series, "pay-api");
+        assert_eq!(rep_tc1.timeline[0].count, 1);
+        assert!((rep_tc1.timeline[0].value - 1.0).abs() < 1e-6);
+        assert_eq!(rep_tc1.timeline[1].bucket_start_ns, base_ns + min_ns);
+        assert_eq!(rep_tc1.timeline[1].series, "pay-api");
+        assert_eq!(rep_tc1.timeline[2].bucket_start_ns, base_ns + min_ns);
+        assert_eq!(rep_tc1.timeline[2].series, "pay-worker");
+        assert_eq!(rep_tc1.timeline[3].bucket_start_ns, base_ns + 2 * min_ns);
+        assert_eq!(rep_tc1.timeline[3].series, "auth-svc");
+
+        // Verify JSON & render_text() include stats_rows & timeline cleanly
+        let text_tc = rep_tc1.render_text();
+        assert!(text_tc.contains("Timechart (4 buckets):"));
+        assert!(text_tc.contains("pay-api"));
+        let text_stats = rep_pipe.render_text();
+        assert!(text_stats.contains("Stats (2 rows):"));
+        assert!(text_stats.contains("avg_duration_ms=30.000"));
+
+        // 4. Timechart 5m avg(metric_value) without `by` -> series="all"
+        let rep_tc2 = execute_search(&SearchRequest {
+            source: format!("file://{}", dir.display()),
+            query: "signal=metrics | timechart span=5m avg(metric_value)".to_owned(),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+        assert_eq!(rep_tc2.timeline.len(), 2);
+        assert_eq!(rep_tc2.timeline[0].bucket_start_ns, base_ns);
+        assert_eq!(rep_tc2.timeline[0].series, "all");
+        assert_eq!(rep_tc2.timeline[0].count, 2);
+        assert!((rep_tc2.timeline[0].value - 20.0).abs() < 1e-6);
+        assert_eq!(rep_tc2.timeline[1].bucket_start_ns, base_ns + 5 * min_ns);
+        assert_eq!(rep_tc2.timeline[1].series, "all");
+        assert!((rep_tc2.timeline[1].value - 90.0).abs() < 1e-6);
+
+        // 5. Filter stage 0 predicates (body~, bare quoted, trace_id, severity>=, custom aliases, non-stats sort + limit)
+        let rep_log_filter = execute_search(&SearchRequest {
+            source: format!("file://{}", dir.display()),
+            query: r#"service="pay-api" trace_id=aaaa severity>=ERROR body~"timeout.*(card|db)" "timeout" | stats count(*) as total, sum(body_bytes), avg(severity_number), max(timestamp_ns) by severity, signal | sort total desc | limit 2"#.to_owned(),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+        assert_eq!(rep_log_filter.rows_matched, 2);
+        assert_eq!(rep_log_filter.stats_rows.len(), 2);
+
+        // Non-stats hit sorting (`| sort -duration_ms | limit 2`)
+        let rep_hit_sort = execute_search(&SearchRequest {
+            source: format!("file://{}", dir.display()),
+            query: "signal=traces | sort -duration_ms | limit 2".to_owned(),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+        assert_eq!(rep_hit_sort.rows_matched, 7);
+        assert_eq!(rep_hit_sort.total_hits_returned, 2);
+        assert!(rep_hit_sort.truncated);
+        assert_eq!(rep_hit_sort.hits[0].duration_ns, 200_000_000);
+        assert_eq!(rep_hit_sort.hits[1].duration_ns, 100_000_000);
+
+        // Global stats without `by` + `render_text` for global "all" group
+        let rep_global = execute_search(&SearchRequest {
+            source: format!("file://{}", dir.display()),
+            query: "signal=traces | stats count(), sum(duration_ns) | timechart span=1m p95(duration_ms)".to_owned(),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+        assert_eq!(rep_global.stats_rows.len(), 1);
+        assert!(rep_global.stats_rows[0].group_keys.is_empty());
+        assert_eq!(rep_global.stats_rows[0].count, 7);
+        assert!(rep_global.render_text().contains("all"));
+        assert!(!rep_global.timeline.is_empty());
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    #[allow(clippy::too_many_lines)]
+    async fn distributed_primitives_json_roundtrip_sharding_and_merge_match_full_scan() {
+        let dir = fresh_temp_dir("shard-merge-e2e");
+        let base_ns: u64 = 1_736_935_200_000_000_000;
+        let min_ns: u64 = 60_000_000_000;
+
+        let tap_cfg = ColdTapConfig {
+            enabled: true,
+            destination: format!("file://{}", dir.display()),
+            max_rows: 1,
+            node_id: "shard-test".to_owned(),
+            ..Default::default()
+        };
+        let (handle, worker) = spawn_cold_tap(tap_cfg).unwrap();
+        let tid = [0xBB; 16];
+        let sid = [0x22; 8];
+
+        for i in 0..6u64 {
+            let svc: &[u8] = if i % 2 == 0 { b"svc-a" } else { b"svc-b" };
+            let ts = base_ns + (i % 3) * min_ns + i * 1_000_000_000;
+            assert!(handle.try_enqueue(build_otlp_span_wire(
+                svc,
+                tid,
+                sid,
+                b"GET /items",
+                ts,
+                ts + (i + 1) * 10_000_000,
+                if i % 2 == 0 { 1 } else { 2 },
+                &[],
+            )));
+            assert!(handle.try_enqueue_logs(build_otlp_log_wire_with_trace(
+                svc,
+                ts + 500,
+                17,
+                b"ERROR",
+                format!("err seq={i}").as_bytes(),
+                &tid,
+                &sid,
+                &[],
+            )));
+        }
+        drop(handle);
+        worker.await.unwrap();
+
+        let full_req = SearchRequest {
+            source: format!("file://{}", dir.display()),
+            signal: "all".to_owned(),
+            group_by: "service".to_owned(),
+            query: "| stats count(), sum(duration_ms), avg(duration_ms), min(duration_ms), max(duration_ms) by service | timechart span=1m count() by service | sort -count | limit 5".to_owned(),
+            limit: 50,
+            offset: 0,
+            distributed: true,
+            ..Default::default()
+        };
+
+        // SearchRequest JSON round-trip with all fields populated
+        let rt_req = SearchRequest {
+            region: "us-east-1".to_owned(),
+            endpoint: "http://127.0.0.1:9000".to_owned(),
+            allow_http: true,
+            from_ns: Some(base_ns),
+            to_ns: Some(base_ns + 10 * min_ns),
+            service: "svc-*".to_owned(),
+            trace_id_hex: "bbbb".to_owned(),
+            min_severity: 17,
+            body_regex: "err|GET".to_owned(),
+            files: vec!["a.parquet".to_owned(), "b.parquet".to_owned()],
+            ..full_req.clone()
+        };
+        let rt_json = rt_req.to_json();
+        let rt_parsed = parse_search_request(&rt_json).unwrap();
+        assert_eq!(rt_parsed, rt_req);
+
+        // Full single-node scan
+        let single_rep = execute_search(&full_req).await.unwrap();
+        assert_eq!(single_rep.rows_matched, 12);
+        assert_eq!(single_rep.files_scanned, 12);
+
+        // List matching files & shard round-robin across 2 disjoint shards
+        let (matched_files, pruned) = list_matching_files(&full_req).await.unwrap();
+        assert_eq!(matched_files.len(), 12);
+        assert_eq!(pruned, single_rep.files_pruned);
+
+        let mut shard0 = Vec::new();
+        let mut shard1 = Vec::new();
+        for (idx, f) in matched_files.into_iter().enumerate() {
+            if idx % 2 == 0 {
+                shard0.push(f);
+            } else {
+                shard1.push(f);
+            }
+        }
+        let shard_query = strip_pipe_limit_for_shard(&full_req.query);
+        assert!(!shard_query.contains("limit"));
+        assert_eq!(effective_hit_limit(&full_req), 50);
+
+        let mut shard_reports = Vec::new();
+        for shard_files in [shard0, shard1] {
+            let sreq = SearchRequest {
+                distributed: false,
+                query: shard_query.clone(),
+                files: shard_files,
+                ..full_req.clone()
+            };
+            let srep = execute_search(&sreq).await.unwrap();
+            // Verify SearchReport JSON round-trip on every shard report!
+            let json = srep.to_json();
+            let decoded = SearchReport::from_json(json.as_bytes()).unwrap();
+            assert_eq!(decoded, srep);
+            shard_reports.push(decoded);
+        }
+
+        let merged = merge_search_reports(shard_reports, &full_req, 2, pruned);
+        assert!(merged.distributed);
+        assert_eq!(merged.workers_queried, 2);
+        assert_eq!(merged.files_scanned, single_rep.files_scanned);
+        assert_eq!(merged.files_pruned, single_rep.files_pruned);
+        assert_eq!(merged.rows_scanned, single_rep.rows_scanned);
+        assert_eq!(merged.rows_matched, single_rep.rows_matched);
+        assert_eq!(merged.total_hits_returned, single_rep.total_hits_returned);
+        assert_eq!(merged.buckets, single_rep.buckets);
+        assert_eq!(merged.timeline, single_rep.timeline);
+        assert_eq!(merged.stats_rows.len(), single_rep.stats_rows.len());
+        for (m_row, s_row) in merged.stats_rows.iter().zip(&single_rep.stats_rows) {
+            assert_eq!(m_row.group_keys, s_row.group_keys);
+            assert_eq!(m_row.count, s_row.count);
+            for ((mk, mv), (sk, sv)) in m_row.values.iter().zip(&s_row.values) {
+                assert_eq!(mk, sk);
+                assert!((mv - sv).abs() < 1e-6, "col {mk}: merged={mv} single={sv}");
+            }
+        }
+        assert!(merged.render_text().contains("[distributed: 2 workers]"));
+
+        // Round-trip the merged distributed SearchReport as JSON
+        let merged_rt = SearchReport::from_json(merged.to_json().as_bytes()).unwrap();
+        assert_eq!(merged_rt, merged);
+
+        // Single-file `list_matching_files` & `files` allowlist edge cases
+        let one_nd = dir.join("solo.ndjson");
+        std::fs::write(
+            &one_nd,
+            format!("{{\"timestamp_ns\":{base_ns},\"service\":\"s\",\"body\":\"hi\"}}\n"),
+        )
+        .unwrap();
+        let (one_list, one_pruned) = list_matching_files(&SearchRequest {
+            source: format!("file://{}", one_nd.display()),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+        assert_eq!(one_list, vec!["solo.ndjson".to_owned()]);
+        assert_eq!(one_pruned, 0);
+
+        let skipped_by_allowlist = execute_search(&SearchRequest {
+            source: format!("file://{}", one_nd.display()),
+            files: vec!["other.ndjson".to_owned()],
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+        assert_eq!(skipped_by_allowlist.files_scanned, 0);
+
+        let bad_ext = dir.join("ignore.txt");
+        std::fs::write(&bad_ext, b"noop").unwrap();
+        assert_eq!(
+            list_matching_files(&SearchRequest {
+                source: format!("file://{}", bad_ext.display()),
+                ..Default::default()
+            })
+            .await
+            .unwrap(),
+            (Vec::new(), 0)
+        );
+        assert!(
+            list_matching_files(&SearchRequest {
+                source: format!("file://{}/missing.parquet", dir.display()),
+                ..Default::default()
+            })
+            .await
+            .is_err()
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    #[allow(clippy::too_many_lines)]
+    fn pipe_parser_negative_errors_reservoir_bounds_sort_and_merge_variants() {
+        // Empty query returns default
+        assert_eq!(parse_pipe_query("   ").unwrap(), ParsedPipeQuery::default());
+
+        // Quoted pipe, single quotes, escapes, all spans, all dimensions, all fields
+        let complex = parse_pipe_query(
+            r#"service='api-*' signal=all min_severity=WARN body~"foo|bar\t\n\d+\"\\\\" | stats count(), sum(duration_ns), avg(metric_value), min(severity_number), max(body_bytes), p50(timestamp_ns) by service, severity, hour, span_name, status, metric, signal | timechart span=1d p99(duration_ms) by status | sort +service | limit 25"#,
+        )
+        .unwrap();
+        assert_eq!(complex.filter.service.as_deref(), Some("api-*"));
+        assert_eq!(complex.filter.min_severity, Some(13));
+        assert_eq!(
+            complex.timechart.as_ref().unwrap().span_ns,
+            86_400_000_000_000
+        );
+        assert_eq!(complex.limit, Some(25));
+        assert_eq!(
+            effective_hit_limit(&SearchRequest {
+                query: "service=api | limit 7".to_owned(),
+                ..Default::default()
+            }),
+            7
+        );
+        assert_eq!(
+            strip_pipe_limit_for_shard("service=api | limit 7"),
+            "service=api"
+        );
+        assert_eq!(strip_pipe_limit_for_shard("service=api"), "service=api");
+        assert_eq!(
+            strip_pipe_limit_for_shard("service=api | stats count()"),
+            "service=api | stats count()"
+        );
+
+        // Verify all valid timechart spans & default timechart
+        for span in ["10s", "30s", "1m", "5m", "15m", "30m", "1h", "6h", "1d"] {
+            assert!(parse_pipe_query(&format!("| timechart span={span}")).is_ok());
+        }
+        assert_eq!(
+            parse_pipe_query("| timechart")
+                .unwrap()
+                .timechart
+                .unwrap()
+                .span_ns,
+            DEFAULT_TIMECHART_SPAN_NS
+        );
+
+        // Verify all severity thresholds
+        for (lbl, expected) in [
+            ("TRACE", 1u8),
+            ("DEBUG", 5),
+            ("INFO", 9),
+            ("WARN", 13),
+            ("ERROR", 17),
+            ("FATAL", 21),
+            ("19", 19),
+        ] {
+            assert_eq!(parse_severity_threshold(lbl).unwrap(), expected);
+        }
+
+        // Negative syntax error cases
+        for bad_query in [
+            r#"body~"unterminated"#,
+            "service=api | ",
+            "service=api || stats count()",
+            "| unknown_stage foo",
+            "| stats count() | stats count()",
+            "| timechart | timechart",
+            "| sort -count | sort +count",
+            "| limit 5 | limit 10",
+            "unknown_key=val",
+            "service=",
+            "trace_id=",
+            "signal=profiles",
+            "severity>=BOGUS",
+            "severity>=",
+            r#"body~"[unclosed""#,
+            "| stats",
+            "| stats by service",
+            "| stats count() by",
+            "| stats median(duration_ms)",
+            "| stats count(duration_ms)",
+            "| stats avg(no_such_field)",
+            "| stats count() by bad_dim",
+            "| stats avg",
+            "| stats avg(duration_ms) nope",
+            "| stats avg(duration_ms) as bad-name",
+            "| timechart span=7m count()",
+            "| timechart by",
+            "| timechart by service, metric",
+            "| timechart badfn()",
+            "| sort",
+            "| sort -",
+            "| sort a b c",
+            "| sort count sideways",
+            "| sort -bogus_hit_field",
+            "| stats count() by service | sort -bogus_col",
+            "| limit",
+            "| limit 0",
+            "| limit nope",
+        ] {
+            assert!(
+                parse_pipe_query(bad_query).is_err(),
+                "expected parse error for: {bad_query}"
+            );
+        }
+
+        // Deterministic bounded reservoir sampling (> MAX_RESERVOIR_SAMPLES)
+        let mut n_agg = NumericAggState::new(true);
+        for i in 0u32..u32::try_from(MAX_RESERVOIR_SAMPLES + 500).unwrap_or(5000) {
+            n_agg.push(f64::from(i));
+        }
+        n_agg.push(f64::NAN);
+        assert_eq!(n_agg.samples.len(), MAX_RESERVOIR_SAMPLES);
+        let p50 = n_agg.eval(AggFunc::P50(MetricField::DurationMs), n_agg.sample_count);
+        let p95 = n_agg.eval(AggFunc::P95(MetricField::DurationMs), n_agg.sample_count);
+        let p99 = n_agg.eval(AggFunc::P99(MetricField::DurationMs), n_agg.sample_count);
+        assert!(p50 < p95 && p95 <= p99);
+
+        // Empty NumericAggState returns 0.0 safely for all functions
+        let mut empty_agg = NumericAggState::new(true);
+        for func in [
+            AggFunc::Sum(MetricField::DurationMs),
+            AggFunc::Avg(MetricField::DurationMs),
+            AggFunc::Min(MetricField::DurationMs),
+            AggFunc::Max(MetricField::DurationMs),
+            AggFunc::P50(MetricField::DurationMs),
+        ] {
+            assert!((empty_agg.eval(func, 0)).abs() < 1e-9);
+        }
+        let mut one_agg = NumericAggState::new(true);
+        one_agg.push(42.0);
+        assert!((one_agg.eval(AggFunc::P95(MetricField::DurationMs), 1) - 42.0).abs() < 1e-9);
+
+        // Sort hits across every supported sort field + compaction overflow
+        let mut hits = vec![
+            SearchHit {
+                signal: "traces".to_owned(),
+                timestamp_ns: 100,
+                service_name: "b".to_owned(),
+                severity_number: 9,
+                span_name: "op_b".to_owned(),
+                duration_ns: 50,
+                status_code: 1,
+                body: "short".to_owned(),
+                metric_name: "m_b".to_owned(),
+                metric_value: Some(1.0),
+                ..Default::default()
+            },
+            SearchHit {
+                signal: "logs".to_owned(),
+                timestamp_ns: 200,
+                service_name: "a".to_owned(),
+                severity_number: 17,
+                span_name: "op_a".to_owned(),
+                duration_ns: 10,
+                status_code: 2,
+                body: "much longer body".to_owned(),
+                metric_name: "m_a".to_owned(),
+                metric_value: Some(9.0),
+                ..Default::default()
+            },
+        ];
+        for field in [
+            "timestamp",
+            "duration_ms",
+            "metric_value",
+            "service",
+            "severity",
+            "span_name",
+            "status",
+            "metric",
+            "signal",
+            "body_bytes",
+            "count",
+        ] {
+            sort_hits(
+                &mut hits,
+                &SortStage {
+                    field: field.to_owned(),
+                    descending: true,
+                },
+            );
+            sort_hits(
+                &mut hits,
+                &SortStage {
+                    field: field.to_owned(),
+                    descending: false,
+                },
+            );
+        }
+
+        // Merge timeline across Sum / Min / Max / Avg and merge stats with inferred kinds
+        let tb_a = TimechartBucket {
+            bucket_start_ns: 60_000_000_000,
+            series: "s".to_owned(),
+            count: 2,
+            value: 10.0,
+        };
+        let tb_b = TimechartBucket {
+            bucket_start_ns: 60_000_000_000,
+            series: "s".to_owned(),
+            count: 3,
+            value: 20.0,
+        };
+        assert!(
+            (merge_timeline_buckets(
+                vec![tb_a.clone(), tb_b.clone()],
+                Some(AggFunc::Sum(MetricField::MetricValue))
+            )[0]
+            .value
+                - 30.0)
+                .abs()
+                < 1e-6
+        );
+        assert!(
+            (merge_timeline_buckets(
+                vec![tb_a.clone(), tb_b.clone()],
+                Some(AggFunc::Min(MetricField::MetricValue))
+            )[0]
+            .value
+                - 10.0)
+                .abs()
+                < 1e-6
+        );
+        assert!(
+            (merge_timeline_buckets(
+                vec![tb_a.clone(), tb_b.clone()],
+                Some(AggFunc::Max(MetricField::MetricValue))
+            )[0]
+            .value
+                - 20.0)
+                .abs()
+                < 1e-6
+        );
+        assert!(
+            (merge_timeline_buckets(
+                vec![tb_a, tb_b],
+                Some(AggFunc::Avg(MetricField::MetricValue))
+            )[0]
+            .value
+                - 16.0)
+                .abs()
+                < 1e-6
+        );
+
+        let inferred_merged = merge_stats_rows(
+            vec![
+                StatsRow {
+                    group_keys: vec![("service".to_owned(), "a".to_owned())],
+                    values: vec![
+                        ("count".to_owned(), 2.0),
+                        ("sum_v".to_owned(), 10.0),
+                        ("min_v".to_owned(), 3.0),
+                        ("max_v".to_owned(), 7.0),
+                        ("avg_v".to_owned(), 5.0),
+                    ],
+                    count: 2,
+                },
+                StatsRow {
+                    group_keys: vec![("service".to_owned(), "a".to_owned())],
+                    values: vec![
+                        ("count".to_owned(), 3.0),
+                        ("sum_v".to_owned(), 30.0),
+                        ("min_v".to_owned(), 2.0),
+                        ("max_v".to_owned(), 15.0),
+                        ("avg_v".to_owned(), 10.0),
+                    ],
+                    count: 3,
+                },
+            ],
+            &ParsedPipeQuery::default(),
+        );
+        assert_eq!(inferred_merged[0].count, 5);
+        assert!((stat_val(&inferred_merged[0], "sum_v") - 40.0).abs() < 1e-6);
+        assert!((stat_val(&inferred_merged[0], "min_v") - 2.0).abs() < 1e-6);
+        assert!((stat_val(&inferred_merged[0], "max_v") - 15.0).abs() < 1e-6);
+        assert!((stat_val(&inferred_merged[0], "avg_v") - 8.0).abs() < 1e-6);
+
+        // JSON request/report negative error paths
+        assert!(parse_search_request(r#"{"files": "not-array"}"#).is_err());
+        assert!(parse_search_request(r#"{"files": [123]}"#).is_err());
+        assert!(parse_search_request(r#"{"distributed": "yes"}"#).is_err());
+        assert_eq!(
+            parse_search_request(r#"{"source":"file:///tmp","files":null,"distributed":null}"#)
+                .unwrap()
+                .files,
+            Vec::<String>::new()
+        );
+        assert!(SearchReport::from_json(b"{bad").is_err());
+        assert!(SearchReport::from_json(b"{} trailing").is_err());
+        assert!(SearchReport::from_json(b"[1,2]").is_err());
+        assert!(SearchReport::from_json(br#"{"files_scanned":"bad"}"#).is_err());
+        assert!(SearchReport::from_json(br#"{"hits":"bad"}"#).is_err());
+        assert!(SearchReport::from_json(br#"{"buckets":"bad"}"#).is_err());
+        assert!(SearchReport::from_json(br#"{"stats_rows":"bad"}"#).is_err());
+        assert!(SearchReport::from_json(br#"{"timeline":"bad"}"#).is_err());
+        assert!(SearchReport::from_json(br#"{"hits":[{"metric_value":"nan"}]}"#).is_err());
+        assert!(
+            SearchReport::from_json(
+                br#"{"hits":null,"buckets":null,"stats_rows":null,"timeline":null,"files_scanned":null}"#
+            )
+            .is_ok()
+        );
+
+        // PipeDimension::extract across all dimensions + empty fallbacks
+        let empty_row = MatchedRowRef {
+            signal: "traces",
+            timestamp_ns: 1_736_935_200_000_000_000,
+            service_name: "",
+            severity_number: 0,
+            severity_text: "",
+            span_name: "",
+            duration_ns: 0,
+            status_code: 2,
+            body_bytes: 0,
+            metric_name: "",
+            metric_value: None,
+        };
+        assert_eq!(PipeDimension::Service.extract(&empty_row), "unknown");
+        assert_eq!(PipeDimension::Severity.extract(&empty_row), "UNSET");
+        assert_eq!(PipeDimension::Hour.extract(&empty_row), "2025-01-15T10:00Z");
+        assert_eq!(PipeDimension::SpanName.extract(&empty_row), "(none)");
+        assert_eq!(PipeDimension::Status.extract(&empty_row), "ERROR");
+        assert_eq!(PipeDimension::Metric.extract(&empty_row), "(none)");
+        assert_eq!(PipeDimension::Signal.extract(&empty_row), "traces");
+
+        // sort_stats_rows by group_key dimension and by count when "count" isn't in values
+        let mut s_rows = vec![
+            StatsRow {
+                group_keys: vec![("service".to_owned(), "zeta".to_owned())],
+                values: vec![("avg_duration_ms".to_owned(), 10.0)],
+                count: 5,
+            },
+            StatsRow {
+                group_keys: vec![("service".to_owned(), "alpha".to_owned())],
+                values: vec![("avg_duration_ms".to_owned(), 20.0)],
+                count: 2,
+            },
+        ];
+        sort_stats_rows(
+            &mut s_rows,
+            Some(&SortStage {
+                field: "service".to_owned(),
+                descending: false,
+            }),
+        );
+        assert_eq!(s_rows[0].group_keys[0].1, "alpha");
+        sort_stats_rows(
+            &mut s_rows,
+            Some(&SortStage {
+                field: "count".to_owned(),
+                descending: true,
+            }),
+        );
+        assert_eq!(s_rows[0].count, 5);
+
+        // Bounded-memory hit-sort compaction (> 256 matching hits)
+        let compact_req = SearchRequest {
+            source: "file:///tmp".to_owned(),
+            query: "| sort -timestamp | limit 5".to_owned(),
+            ..Default::default()
+        };
+        let compact_filter = CompiledSearchFilter::from_req(&compact_req).unwrap();
+        let mut compact_acc = SearchAccumulator::new(&compact_filter);
+        for i in 0..300u64 {
+            let r = MatchedRowRef {
+                signal: "logs",
+                timestamp_ns: i,
+                service_name: "svc",
+                severity_number: 9,
+                severity_text: "INFO",
+                span_name: "",
+                duration_ns: 0,
+                status_code: 0,
+                body_bytes: 2,
+                metric_name: "",
+                metric_value: None,
+            };
+            if compact_acc.record_match(&r, None) {
+                compact_acc.push_hit(SearchHit {
+                    signal: "logs".to_owned(),
+                    timestamp_ns: i,
+                    service_name: "svc".to_owned(),
+                    ..Default::default()
+                });
+            }
+        }
+        let compact_rep = compact_acc.finish(20, Instant::now());
+        assert_eq!(compact_rep.rows_matched, 300);
+        assert_eq!(compact_rep.total_hits_returned, 5);
+        assert!(compact_rep.truncated);
+        assert_eq!(compact_rep.hits[0].timestamp_ns, 299);
+        assert_eq!(compact_rep.hits[4].timestamp_ns, 295);
     }
 }

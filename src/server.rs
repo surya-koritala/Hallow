@@ -1314,6 +1314,12 @@ fn merge_sources_partial(
     if src_table.contains_key("k8s_events") {
         dst.k8s_events = src.k8s_events.clone();
     }
+    if src_table.contains_key("cloudwatch_logs") {
+        dst.cloudwatch_logs = src.cloudwatch_logs.clone();
+    }
+    if src_table.contains_key("unix_socket") {
+        dst.unix_socket = src.unix_socket.clone();
+    }
     if src_table.contains_key("collectors") {
         dst.collectors.clone_from(&src.collectors);
     }

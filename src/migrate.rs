@@ -1434,14 +1434,15 @@ fn translate_vrl_remap(source: &str) -> (Vec<MigratedStep>, Vec<String>) {
     let mut dropped = Vec::new();
 
     for raw_line in source.lines() {
-        let line = raw_line.trim().trim_end_matches(';').trim();
-        if line.is_empty() || line.starts_with('#') {
+        let line = strip_vrl_comment(raw_line)
+            .trim()
+            .trim_end_matches(';')
+            .trim();
+        if line.is_empty() {
             continue;
         }
-        if line.contains("parse_json") {
-            steps.push(MigratedStep::ParseJson {
-                source: String::new(),
-            });
+        if let Some(parse_src) = extract_vrl_parse_json(line) {
+            steps.push(MigratedStep::ParseJson { source: parse_src });
             continue;
         }
         if let Some(inner) = line
@@ -1453,33 +1454,12 @@ fn translate_vrl_remap(source: &str) -> (Vec<MigratedStep>, Vec<String>) {
             dropped.push(field);
             continue;
         }
-        if let Some((lhs, rhs)) = line.split_once('=')
-            && !lhs.ends_with(['!', '<', '>', '='])
-            && !rhs.starts_with('=')
+        if let Some((lhs, rhs)) = split_vrl_assignment(line)
+            && let Some(target_field) = clean_vrl_path(lhs)
+            && let Some(step) = translate_vrl_assignment(&target_field, rhs)
         {
-            let lhs_t = lhs.trim();
-            let rhs_t = rhs.trim();
-            if let Some(target_field) = clean_vrl_path(lhs_t) {
-                if let Some(old_inner) = rhs_t
-                    .strip_prefix("del(")
-                    .and_then(|s| s.strip_suffix(')'))
-                    .map(str::trim)
-                    && let Some(old_field) = clean_vrl_path(old_inner)
-                {
-                    steps.push(MigratedStep::Rename {
-                        from: old_field,
-                        to: target_field,
-                    });
-                    continue;
-                }
-                if let Some(lit) = unquote_simple(rhs_t) {
-                    steps.push(MigratedStep::Set {
-                        field: target_field,
-                        value: lit,
-                    });
-                    continue;
-                }
-            }
+            steps.push(step);
+            continue;
         }
         unmapped.push(line.to_owned());
     }
@@ -1488,6 +1468,572 @@ fn translate_vrl_remap(source: &str) -> (Vec<MigratedStep>, Vec<String>) {
         steps.push(MigratedStep::DropFields { fields: dropped });
     }
     (steps, unmapped)
+}
+
+fn strip_vrl_comment(line: &str) -> &str {
+    let bytes = line.as_bytes();
+    let mut in_single = false;
+    let mut in_double = false;
+    let mut i = 0usize;
+    while i < bytes.len() {
+        match bytes[i] {
+            b'\\' if in_double || in_single => {
+                i += 2;
+                continue;
+            }
+            b'\'' if !in_double => in_single = !in_single,
+            b'"' if !in_single => in_double = !in_double,
+            b'#' if !in_single && !in_double => return &line[..i],
+            _ => {}
+        }
+        i += 1;
+    }
+    line
+}
+
+fn split_vrl_assignment(line: &str) -> Option<(&str, &str)> {
+    let bytes = line.as_bytes();
+    let mut in_single = false;
+    let mut in_double = false;
+    let mut paren_depth = 0usize;
+    let mut brace_depth = 0usize;
+    let mut i = 0usize;
+    while i < bytes.len() {
+        match bytes[i] {
+            b'\\' if in_single || in_double => {
+                i += 2;
+                continue;
+            }
+            b'\'' if !in_double => in_single = !in_single,
+            b'"' if !in_single => in_double = !in_double,
+            b'(' if !in_single && !in_double => paren_depth += 1,
+            b')' if !in_single && !in_double => paren_depth = paren_depth.saturating_sub(1),
+            b'{' if !in_single && !in_double => brace_depth += 1,
+            b'}' if !in_single && !in_double => brace_depth = brace_depth.saturating_sub(1),
+            b'=' if !in_single && !in_double && paren_depth == 0 && brace_depth == 0 => {
+                let prev = if i > 0 { Some(bytes[i - 1]) } else { None };
+                let next = bytes.get(i + 1).copied();
+                if !matches!(prev, Some(b'!' | b'<' | b'>' | b'=')) && next != Some(b'=') {
+                    return Some((line[..i].trim(), line[i + 1..].trim()));
+                }
+            }
+            _ => {}
+        }
+        i += 1;
+    }
+    None
+}
+
+fn extract_vrl_parse_json(line: &str) -> Option<String> {
+    let rhs = if let Some((lhs, rhs)) = split_vrl_assignment(line) {
+        if lhs != "." && clean_vrl_path(lhs).is_none() {
+            return None;
+        }
+        rhs
+    } else {
+        line
+    };
+    let inner = rhs
+        .strip_prefix("parse_json!(")
+        .or_else(|| rhs.strip_prefix("parse_json("))
+        .and_then(|s| s.strip_suffix(')'))?
+        .trim();
+    let field = clean_vrl_path(inner)?;
+    if matches!(field.as_str(), "message" | "body" | "_raw") {
+        Some(String::new())
+    } else {
+        Some(field)
+    }
+}
+
+fn translate_vrl_assignment(target_field: &str, rhs: &str) -> Option<MigratedStep> {
+    if let Some(old_inner) = rhs
+        .strip_prefix("del(")
+        .and_then(|s| s.strip_suffix(')'))
+        .map(str::trim)
+        && let Some(old_field) = clean_vrl_path(old_inner)
+    {
+        return Some(MigratedStep::Rename {
+            from: old_field,
+            to: target_field.to_owned(),
+        });
+    }
+    if let Some(lit) = unquote_single_js_literal(rhs) {
+        return Some(MigratedStep::Set {
+            field: target_field.to_owned(),
+            value: lit,
+        });
+    }
+    if let Some(src_field) = clean_vrl_path(rhs) {
+        if !src_field.contains('-') && crate::expr::CompiledExpr::compile(&src_field).is_ok() {
+            return Some(MigratedStep::Eval {
+                field: target_field.to_owned(),
+                expr: src_field,
+            });
+        }
+        return Some(MigratedStep::CopyField {
+            from: src_field,
+            to: target_field.to_owned(),
+        });
+    }
+    let expr = translate_vrl_expr(rhs, 0)?;
+    if crate::expr::CompiledExpr::compile(&expr).is_ok() {
+        Some(MigratedStep::Eval {
+            field: target_field.to_owned(),
+            expr,
+        })
+    } else {
+        None
+    }
+}
+
+fn translate_vrl_expr(raw: &str, depth: usize) -> Option<String> {
+    if depth > 24 {
+        return None;
+    }
+    let s = raw.trim();
+    if s.is_empty() {
+        return None;
+    }
+    if let Some(inner) = strip_outer_parens(s) {
+        let translated = translate_vrl_expr(inner, depth + 1)?;
+        return Some(format!("({translated})"));
+    }
+    if s.starts_with("if")
+        && s.as_bytes()
+            .get(2)
+            .is_some_and(|&b| b.is_ascii_whitespace() || b == b'(')
+    {
+        return translate_vrl_if_expr(s, depth + 1);
+    }
+    if let Some((lhs, op, rhs)) = split_vrl_binary(s) {
+        let l = translate_vrl_expr(lhs, depth + 1)?;
+        let r = translate_vrl_expr(rhs, depth + 1)?;
+        if op == "??" {
+            return Some(format!("coalesce({l}, {r})"));
+        }
+        return Some(format!("{l} {op} {r}"));
+    }
+    if let Some(rest) = s.strip_prefix('!') {
+        let inner = translate_vrl_expr(rest, depth + 1)?;
+        return Some(format!("!{inner}"));
+    }
+    if let Some(rest) = s.strip_prefix('-')
+        && !rest.trim().is_empty()
+        && !rest.chars().next().is_some_and(|c| c.is_ascii_digit())
+    {
+        let inner = translate_vrl_expr(rest, depth + 1)?;
+        return Some(format!("-{inner}"));
+    }
+    translate_vrl_atom(s, depth + 1)
+}
+
+fn translate_vrl_if_expr(s: &str, depth: usize) -> Option<String> {
+    let after_if = s[2..].trim_start();
+    let open_brace = find_top_level_char(after_if, b'{')?;
+    let cond_raw = after_if[..open_brace].trim();
+    let after_open = &after_if[open_brace + 1..];
+    let close_brace = find_matching_brace(after_open)?;
+    let then_raw = after_open[..close_brace].trim();
+    let rest = after_open[close_brace + 1..].trim_start();
+    let after_else = rest.strip_prefix("else")?;
+    if !after_else
+        .as_bytes()
+        .first()
+        .is_some_and(|&b| b.is_ascii_whitespace() || b == b'{')
+    {
+        return None;
+    }
+    let else_part = after_else.trim_start();
+    let else_hql = if else_part.starts_with("if")
+        && else_part
+            .as_bytes()
+            .get(2)
+            .is_some_and(|&b| b.is_ascii_whitespace() || b == b'(')
+    {
+        translate_vrl_if_expr(else_part, depth + 1)?
+    } else {
+        let inner_after = else_part.strip_prefix('{')?;
+        let end_brace = find_matching_brace(inner_after)?;
+        if !inner_after[end_brace + 1..].trim().is_empty() {
+            return None;
+        }
+        translate_vrl_expr(inner_after[..end_brace].trim(), depth + 1)?
+    };
+    let cond_hql = translate_vrl_expr(cond_raw, depth + 1)?;
+    let then_hql = translate_vrl_expr(then_raw, depth + 1)?;
+    Some(format!("if({cond_hql}, {then_hql}, {else_hql})"))
+}
+
+fn translate_vrl_atom(s: &str, depth: usize) -> Option<String> {
+    if let Some(raw_inner) = s
+        .strip_prefix("r'")
+        .and_then(|rest| rest.strip_suffix('\''))
+        && !raw_inner.contains('\'')
+    {
+        return Some(toml_quote(raw_inner));
+    }
+    if let Some(lit) = unquote_single_js_literal(s) {
+        return Some(toml_quote(&lit));
+    }
+    if matches!(s, "true" | "false" | "null")
+        || s.parse::<i64>().is_ok()
+        || s.parse::<f64>().is_ok()
+    {
+        return Some(s.to_owned());
+    }
+    if let Some(field) = clean_vrl_expr_path(s) {
+        return Some(field);
+    }
+    if let Some((fn_name, arg_str)) = split_vrl_call(s) {
+        return translate_vrl_call(fn_name, arg_str, depth);
+    }
+    None
+}
+
+fn split_vrl_call(s: &str) -> Option<(&str, &str)> {
+    let open = s.find('(')?;
+    let prefix = s[..open].trim();
+    if prefix.is_empty() || !s.ends_with(')') {
+        return None;
+    }
+    let inner = &s[open + 1..];
+    if find_closing_paren_any_quote(inner)? + 1 != inner.len() {
+        return None;
+    }
+    let fn_name = prefix.strip_suffix('!').unwrap_or(prefix);
+    if fn_name.is_empty()
+        || !fn_name
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'_')
+    {
+        return None;
+    }
+    Some((fn_name, &inner[..inner.len() - 1]))
+}
+
+fn translate_vrl_call(fn_name: &str, arg_str: &str, depth: usize) -> Option<String> {
+    let raw_args = split_top_level_commas(arg_str);
+    if fn_name == "sha2" {
+        return translate_vrl_sha2(&raw_args, depth);
+    }
+    if fn_name == "ip_cidr_contains" {
+        if raw_args.len() != 2 {
+            return None;
+        }
+        let cidr = translate_vrl_expr(&raw_args[0], depth + 1)?;
+        let ip = translate_vrl_expr(&raw_args[1], depth + 1)?;
+        return Some(format!("cidr_match({ip}, {cidr})"));
+    }
+    if fn_name == "replace" && raw_args.len() == 3 {
+        let is_regex = raw_args[1].trim().starts_with("r'");
+        let a0 = translate_vrl_expr(&raw_args[0], depth + 1)?;
+        let a1 = translate_vrl_expr(&raw_args[1], depth + 1)?;
+        let a2 = translate_vrl_expr(&raw_args[2], depth + 1)?;
+        let target_fn = if is_regex { "regex_replace" } else { "replace" };
+        return Some(format!("{target_fn}({a0}, {a1}, {a2})"));
+    }
+    if fn_name == "now" {
+        return raw_args.is_empty().then(|| "now_ms()".to_owned());
+    }
+    let mapped = match fn_name {
+        "downcase" => "lower",
+        "upcase" => "upper",
+        "trim" | "strip_whitespace" => "trim",
+        "encode_base64" => "base64_encode",
+        "decode_base64" => "base64_decode",
+        "encode_percent" => "url_encode",
+        "decode_percent" => "url_decode",
+        "encode_json" => "encode_json_str",
+        "to_int" => "to_int",
+        "to_float" => "to_float",
+        "to_string" => "to_string",
+        "to_bool" => "to_bool",
+        "strlen" | "length" => "len",
+        "contains" => "contains",
+        "starts_with" => "starts_with",
+        "ends_with" => "ends_with",
+        "match" => "regex_match",
+        "truncate" => "truncate",
+        "exists" => "exists",
+        "is_null" => "is_null",
+        "is_empty" => "is_empty",
+        "abs" => "abs",
+        "floor" => "floor",
+        "ceil" => "ceil",
+        "round" => "round",
+        "coalesce" => "coalesce",
+        _ => return None,
+    };
+    let mut translated = Vec::with_capacity(raw_args.len());
+    for arg in &raw_args {
+        translated.push(translate_vrl_expr(arg, depth + 1)?);
+    }
+    Some(format!("{mapped}({})", translated.join(", ")))
+}
+
+fn translate_vrl_sha2(raw_args: &[String], depth: usize) -> Option<String> {
+    if raw_args.is_empty() || raw_args.len() > 2 {
+        return None;
+    }
+    let src = translate_vrl_expr(&raw_args[0], depth + 1)?;
+    if raw_args.len() == 1 {
+        return Some(format!("sha512({src})"));
+    }
+    let variant_raw = raw_args[1].trim();
+    let variant_val = variant_raw
+        .strip_prefix("variant:")
+        .map_or(variant_raw, str::trim);
+    let variant = unquote_single_js_literal(variant_val)?;
+    match variant.trim().to_ascii_uppercase().as_str() {
+        "SHA-256" | "SHA256" => Some(format!("sha256({src})")),
+        "SHA-512" | "SHA512" => Some(format!("sha512({src})")),
+        _ => None,
+    }
+}
+
+fn split_vrl_binary(s: &str) -> Option<(&str, &'static str, &str)> {
+    const PRECEDENCE: &[&[&str]] = &[
+        &["??"],
+        &["||"],
+        &["&&"],
+        &["==", "!="],
+        &["<=", ">=", "<", ">"],
+        &["+", "-"],
+        &["*", "/", "%"],
+    ];
+    for group in PRECEDENCE {
+        if let Some(found) = find_rightmost_top_level_op(s, group) {
+            return Some(found);
+        }
+    }
+    None
+}
+
+fn find_rightmost_top_level_op<'a>(
+    s: &'a str,
+    ops: &[&'static str],
+) -> Option<(&'a str, &'static str, &'a str)> {
+    let bytes = s.as_bytes();
+    let mut in_single = false;
+    let mut in_double = false;
+    let mut paren = 0usize;
+    let mut brace = 0usize;
+    let mut found: Option<(&'a str, &'static str, &'a str)> = None;
+    let mut i = 0usize;
+    while i < bytes.len() {
+        match bytes[i] {
+            b'\\' if in_single || in_double => {
+                i += 2;
+                continue;
+            }
+            b'\'' if !in_double => in_single = !in_single,
+            b'"' if !in_single => in_double = !in_double,
+            b'(' if !in_single && !in_double => paren += 1,
+            b')' if !in_single && !in_double => paren = paren.saturating_sub(1),
+            b'{' if !in_single && !in_double => brace += 1,
+            b'}' if !in_single && !in_double => brace = brace.saturating_sub(1),
+            _ if !in_single && !in_double && paren == 0 && brace == 0 => {
+                let mut matched = false;
+                for &op in ops {
+                    if s[i..].starts_with(op) && is_valid_binary_op_boundary(bytes, i, op) {
+                        let lhs = s[..i].trim();
+                        let rhs = s[i + op.len()..].trim();
+                        if !lhs.is_empty() && !rhs.is_empty() {
+                            found = Some((lhs, op, rhs));
+                        }
+                        i += op.len();
+                        matched = true;
+                        break;
+                    }
+                }
+                if matched {
+                    continue;
+                }
+            }
+            _ => {}
+        }
+        i += 1;
+    }
+    found
+}
+
+fn is_valid_binary_op_boundary(bytes: &[u8], pos: usize, op: &str) -> bool {
+    if (op == "<" || op == ">") && bytes.get(pos + 1) == Some(&b'=') {
+        return false;
+    }
+    if op == "-" {
+        let prev = bytes[..pos]
+            .iter()
+            .rev()
+            .find(|b| !b.is_ascii_whitespace())
+            .copied();
+        if matches!(
+            prev,
+            None | Some(
+                b'(' | b','
+                    | b'='
+                    | b'!'
+                    | b'<'
+                    | b'>'
+                    | b'+'
+                    | b'-'
+                    | b'*'
+                    | b'/'
+                    | b'%'
+                    | b'&'
+                    | b'|'
+                    | b'?'
+            )
+        ) {
+            return false;
+        }
+    }
+    true
+}
+
+fn strip_outer_parens(s: &str) -> Option<&str> {
+    if !s.starts_with('(') || !s.ends_with(')') {
+        return None;
+    }
+    let inner = &s[1..];
+    if find_closing_paren_any_quote(inner)? + 1 == inner.len() {
+        Some(&inner[..inner.len() - 1])
+    } else {
+        None
+    }
+}
+
+fn find_top_level_char(s: &str, target: u8) -> Option<usize> {
+    let bytes = s.as_bytes();
+    let mut in_single = false;
+    let mut in_double = false;
+    let mut paren = 0usize;
+    let mut i = 0usize;
+    while i < bytes.len() {
+        match bytes[i] {
+            b'\\' if in_single || in_double => {
+                i += 2;
+                continue;
+            }
+            b'\'' if !in_double => in_single = !in_single,
+            b'"' if !in_single => in_double = !in_double,
+            b'(' if !in_single && !in_double => paren += 1,
+            b')' if !in_single && !in_double => paren = paren.saturating_sub(1),
+            b if b == target && !in_single && !in_double && paren == 0 => return Some(i),
+            _ => {}
+        }
+        i += 1;
+    }
+    None
+}
+
+fn find_matching_brace(s: &str) -> Option<usize> {
+    let bytes = s.as_bytes();
+    let mut in_single = false;
+    let mut in_double = false;
+    let mut depth = 0usize;
+    let mut i = 0usize;
+    while i < bytes.len() {
+        match bytes[i] {
+            b'\\' if in_single || in_double => {
+                i += 2;
+                continue;
+            }
+            b'\'' if !in_double => in_single = !in_single,
+            b'"' if !in_single => in_double = !in_double,
+            b'{' if !in_single && !in_double => depth += 1,
+            b'}' if !in_single && !in_double => {
+                if depth == 0 {
+                    return Some(i);
+                }
+                depth -= 1;
+            }
+            _ => {}
+        }
+        i += 1;
+    }
+    None
+}
+
+fn find_closing_paren_any_quote(s: &str) -> Option<usize> {
+    let bytes = s.as_bytes();
+    let mut in_single = false;
+    let mut in_double = false;
+    let mut depth = 0usize;
+    let mut i = 0usize;
+    while i < bytes.len() {
+        match bytes[i] {
+            b'\\' if in_single || in_double => {
+                i += 2;
+                continue;
+            }
+            b'\'' if !in_double => in_single = !in_single,
+            b'"' if !in_single => in_double = !in_double,
+            b'(' if !in_single && !in_double => depth += 1,
+            b')' if !in_single && !in_double => {
+                if depth == 0 {
+                    return Some(i);
+                }
+                depth -= 1;
+            }
+            _ => {}
+        }
+        i += 1;
+    }
+    None
+}
+
+fn split_top_level_commas(s: &str) -> Vec<String> {
+    let trimmed = s.trim();
+    if trimmed.is_empty() {
+        return Vec::new();
+    }
+    let bytes = trimmed.as_bytes();
+    let mut out = Vec::new();
+    let mut start = 0usize;
+    let mut in_single = false;
+    let mut in_double = false;
+    let mut paren = 0usize;
+    let mut brace = 0usize;
+    let mut i = 0usize;
+    while i < bytes.len() {
+        match bytes[i] {
+            b'\\' if in_single || in_double => {
+                i += 2;
+                continue;
+            }
+            b'\'' if !in_double => in_single = !in_single,
+            b'"' if !in_single => in_double = !in_double,
+            b'(' if !in_single && !in_double => paren += 1,
+            b')' if !in_single && !in_double => paren = paren.saturating_sub(1),
+            b'{' if !in_single && !in_double => brace += 1,
+            b'}' if !in_single && !in_double => brace = brace.saturating_sub(1),
+            b',' if !in_single && !in_double && paren == 0 && brace == 0 => {
+                out.push(trimmed[start..i].trim().to_owned());
+                start = i + 1;
+            }
+            _ => {}
+        }
+        i += 1;
+    }
+    out.push(trimmed[start..].trim().to_owned());
+    out
+}
+
+fn clean_vrl_expr_path(raw: &str) -> Option<String> {
+    let trimmed = raw.trim().strip_prefix('.')?;
+    let first = trimmed.as_bytes().first()?;
+    if !(first.is_ascii_alphabetic() || *first == b'_') {
+        return None;
+    }
+    if !trimmed
+        .bytes()
+        .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'.' | b'[' | b']'))
+    {
+        return None;
+    }
+    Some(trimmed.to_owned())
 }
 
 fn translate_simple_vrl_condition(raw: &str) -> Option<String> {
@@ -3015,6 +3561,7 @@ fn migrate_cribl_function(
     let fn_filter = func.get_str("filter").unwrap_or_default();
 
     if func_id != "drop"
+        && func_id != "filter"
         && func_id != "comment"
         && !fn_filter.trim().is_empty()
         && !fn_filter.trim().eq_ignore_ascii_case("true")
@@ -3032,35 +3579,10 @@ fn migrate_cribl_function(
             migrate_cribl_serialize(pipe_name, conf, steps, ir);
         }
         "drop" => {
-            let eff_filter = if fn_filter.trim().is_empty() {
-                conf.and_then(|c| c.get_str("filter")).unwrap_or_default()
-            } else {
-                fn_filter
-            };
-            let trimmed = eff_filter.trim();
-            if trimmed.is_empty() || trimmed.eq_ignore_ascii_case("true") {
-                steps.push(MigratedStep::DropEvent);
-                ir.mapped_transforms += 1;
-            } else if trimmed.eq_ignore_ascii_case("false") {
-                // Never drops; clean no-op.
-            } else if let Some(translated) = cribl_filter_to_hallow(trimmed) {
-                let keep_expr = format!("!({translated})");
-                if is_valid_hallow_filter_expr(&keep_expr) {
-                    steps.push(MigratedStep::Filter {
-                        expr: keep_expr,
-                        drop_on_false: true,
-                    });
-                    ir.mapped_transforms += 1;
-                } else {
-                    ir.warnings.push(format!(
-                        "Cribl drop filter '{trimmed}' in pipeline '{pipe_name}' requires manual Hallow-QL translation"
-                    ));
-                }
-            } else {
-                ir.warnings.push(format!(
-                    "Cribl drop filter '{trimmed}' in pipeline '{pipe_name}' requires manual Hallow-QL translation"
-                ));
-            }
+            migrate_cribl_drop_or_filter(pipe_name, &fn_filter, conf, true, steps, ir);
+        }
+        "filter" => {
+            migrate_cribl_drop_or_filter(pipe_name, &fn_filter, conf, false, steps, ir);
         }
         "mask" => {
             migrate_cribl_mask(pipe_name, conf, steps, ir);
@@ -3099,6 +3621,82 @@ fn migrate_cribl_function(
             ));
         }
     }
+}
+
+fn migrate_cribl_drop_or_filter(
+    pipe_name: &str,
+    fn_filter: &str,
+    conf: Option<&YamlVal>,
+    is_drop: bool,
+    steps: &mut Vec<MigratedStep>,
+    ir: &mut MigratedConfig,
+) {
+    let eff_filter = if fn_filter.trim().is_empty() {
+        conf.and_then(|c| c.get_str("filter")).unwrap_or_default()
+    } else {
+        fn_filter.to_owned()
+    };
+    let trimmed = eff_filter.trim();
+    if is_drop {
+        if trimmed.is_empty() || trimmed.eq_ignore_ascii_case("true") {
+            steps.push(MigratedStep::DropEvent);
+            ir.mapped_transforms += 1;
+            return;
+        }
+        if trimmed.eq_ignore_ascii_case("false") {
+            return;
+        }
+    } else {
+        if trimmed.is_empty() || trimmed.eq_ignore_ascii_case("true") {
+            return;
+        }
+        if trimmed.eq_ignore_ascii_case("false") {
+            steps.push(MigratedStep::DropEvent);
+            ir.mapped_transforms += 1;
+            return;
+        }
+    }
+
+    if let Some(translated) = cribl_filter_to_hallow(trimmed) {
+        let keep_expr = if is_drop {
+            format!("!({translated})")
+        } else {
+            translated
+        };
+        if is_valid_hallow_filter_expr(&keep_expr) {
+            steps.push(MigratedStep::Filter {
+                expr: keep_expr,
+                drop_on_false: true,
+            });
+            ir.mapped_transforms += 1;
+            return;
+        }
+    }
+
+    if let Some(hql) = cribl_js_to_hallow_ql(trimmed) {
+        let keep_hql = if is_drop { format!("!({hql})") } else { hql };
+        if crate::expr::CompiledExpr::compile(&keep_hql).is_ok() {
+            let tmp_field = "__hallow_filter".to_owned();
+            steps.push(MigratedStep::Eval {
+                field: tmp_field.clone(),
+                expr: keep_hql,
+            });
+            steps.push(MigratedStep::Filter {
+                expr: "__hallow_filter == true".to_owned(),
+                drop_on_false: true,
+            });
+            steps.push(MigratedStep::DropFields {
+                fields: vec![tmp_field],
+            });
+            ir.mapped_transforms += 1;
+            return;
+        }
+    }
+
+    let kind = if is_drop { "drop" } else { "filter" };
+    ir.warnings.push(format!(
+        "Cribl {kind} filter '{trimmed}' in pipeline '{pipe_name}' requires manual Hallow-QL translation"
+    ));
 }
 
 fn migrate_cribl_serde(
@@ -3993,6 +4591,19 @@ fn rewrite_js_method_predicates(input: &str) -> String {
         let rest = &after[close_rel + 1..];
         s = format!("{}exists({arg}){rest}", &s[..pos]);
     }
+    while let Some(pos) = s.find(".endsWith(") {
+        let after = &s[pos + ".endsWith(".len()..];
+        let Some(close_rel) = find_closing_paren(after) else {
+            break;
+        };
+        let arg = after[..close_rel].trim();
+        let Some(lit) = unquote_single_js_literal(arg) else {
+            break;
+        };
+        let pat = format!("{}$", escape_regex_literal(&lit));
+        let rest = &after[close_rel + 1..];
+        s = format!("{} ~= {}{rest}", &s[..pos], toml_quote(&pat));
+    }
     while let Some(pos) = s.find(".match(") {
         let after = &s[pos + ".match(".len()..];
         let Some(close_rel) = find_closing_paren(after) else {
@@ -4064,6 +4675,20 @@ fn unquote_single_js_literal(raw: &str) -> Option<String> {
     Some(out)
 }
 
+fn escape_regex_literal(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len());
+    for ch in raw.chars() {
+        if matches!(
+            ch,
+            '\\' | '.' | '+' | '*' | '?' | '(' | ')' | '|' | '[' | ']' | '{' | '}' | '^' | '$'
+        ) {
+            out.push('\\');
+        }
+        out.push(ch);
+    }
+    out
+}
+
 fn cribl_eval_value_to_step(field: &str, raw_value: &str) -> Result<MigratedStep, String> {
     let t = raw_value.trim();
     if t.is_empty() {
@@ -4082,26 +4707,204 @@ fn cribl_eval_value_to_step(field: &str, raw_value: &str) -> Result<MigratedStep
         });
     }
 
-    let mut expr = normalize_js_ops_and_quotes(t);
-    for (suffix, fn_name) in [
-        (".toLowerCase()", "lower"),
-        (".toUpperCase()", "upper"),
-        (".trim()", "trim"),
-    ] {
-        if let Some(base) = expr.strip_suffix(suffix)
-            && is_simple_field_ident(base.trim())
-        {
-            expr = format!("{fn_name}({})", base.trim());
-        }
-    }
-
-    if crate::expr::CompiledExpr::compile(&expr).is_ok() {
+    if let Some(expr) = cribl_js_to_hallow_ql(t) {
         Ok(MigratedStep::Eval {
             field: field.to_owned(),
             expr,
         })
     } else {
         Err(raw_value.to_owned())
+    }
+}
+
+/// Auto-translate common Cribl Stream JS expressions into validated `Hallow-QL` v2.
+fn cribl_js_to_hallow_ql(raw: &str) -> Option<String> {
+    let normalized = normalize_js_ops_and_quotes(raw.trim());
+    let with_helpers = rewrite_cribl_c_helpers(&normalized)?;
+    let translated = rewrite_js_postfix_methods(&with_helpers);
+    crate::expr::CompiledExpr::compile(&translated)
+        .ok()
+        .map(|_| translated)
+}
+
+fn rewrite_cribl_c_helpers(input: &str) -> Option<String> {
+    const DIRECT_MAP: &[(&str, &str)] = &[
+        ("C.Text.slugify(", "slugify("),
+        ("C.Crypto.sha256(", "sha256("),
+        ("C.Crypto.sha512(", "sha512("),
+        ("C.Mask.sha256(", "sha256("),
+        ("C.Encode.base64(", "base64_encode("),
+        ("C.Decode.base64(", "base64_decode("),
+        ("C.Encode.hex(", "hex_encode("),
+        ("C.Decode.hex(", "hex_decode("),
+        ("Boolean(", "exists("),
+        ("Date.now(", "now_ms("),
+    ];
+
+    let mut s = input.to_owned();
+    for &(from, to) in DIRECT_MAP {
+        let mut cursor = 0usize;
+        while let Some(pos) = find_outside_double_quotes(&s, from, cursor) {
+            let valid_start = pos == 0
+                || !s.as_bytes()[pos - 1].is_ascii_alphanumeric() && s.as_bytes()[pos - 1] != b'_';
+            if !valid_start {
+                cursor = pos + from.len();
+                continue;
+            }
+            s.replace_range(pos..pos + from.len(), to);
+            cursor = pos + to.len();
+        }
+    }
+
+    let mut cursor = 0usize;
+    while let Some(pos) = find_outside_double_quotes(&s, "C.Net.cidrMatch(", cursor) {
+        let after = &s[pos + "C.Net.cidrMatch(".len()..];
+        let close_rel = find_closing_paren(after)?;
+        let args = split_top_level_commas(&after[..close_rel]);
+        if args.len() != 2 {
+            return None;
+        }
+        let replacement = format!("cidr_match({}, {})", args[1], args[0]);
+        let end = pos + "C.Net.cidrMatch(".len() + close_rel + 1;
+        s.replace_range(pos..end, &replacement);
+        cursor = pos + replacement.len();
+    }
+    Some(s)
+}
+
+fn rewrite_js_postfix_methods(input: &str) -> String {
+    const METHODS: &[(&str, &str, bool)] = &[
+        (".toLowerCase(", "lower", false),
+        (".toUpperCase(", "upper", false),
+        (".trim(", "trim", false),
+        (".trimStart(", "trim_start", false),
+        (".trimEnd(", "trim_end", false),
+        (".startsWith(", "starts_with", true),
+        (".endsWith(", "ends_with", true),
+        (".includes(", "contains", true),
+        (".replace(", "replace", true),
+    ];
+
+    let mut s = input.to_owned();
+    for _ in 0..32 {
+        let mut earliest: Option<(usize, &str, &str, bool)> = None;
+        for &(needle, fn_name, takes_args) in METHODS {
+            if let Some(pos) = find_outside_double_quotes(&s, needle, 0)
+                && earliest.is_none_or(|(best, ..)| pos < best)
+            {
+                earliest = Some((pos, needle, fn_name, takes_args));
+            }
+        }
+        let Some((dot_pos, needle, fn_name, takes_args)) = earliest else {
+            break;
+        };
+        let Some(recv_start) = find_js_receiver_start(&s, dot_pos) else {
+            break;
+        };
+        let after_open = &s[dot_pos + needle.len()..];
+        let Some(close_rel) = find_closing_paren(after_open) else {
+            break;
+        };
+        let args_raw = after_open[..close_rel].trim();
+        let recv = s[recv_start..dot_pos].trim();
+        let replacement = if takes_args {
+            if args_raw.is_empty() {
+                break;
+            }
+            format!("{fn_name}({recv}, {args_raw})")
+        } else {
+            if !args_raw.is_empty() {
+                break;
+            }
+            format!("{fn_name}({recv})")
+        };
+        let end = dot_pos + needle.len() + close_rel + 1;
+        s.replace_range(recv_start..end, &replacement);
+    }
+    s
+}
+
+fn find_outside_double_quotes(s: &str, needle: &str, start: usize) -> Option<usize> {
+    let bytes = s.as_bytes();
+    let mut in_double = false;
+    let mut i = 0usize;
+    while i < bytes.len() {
+        if bytes[i] == b'\\' && in_double {
+            i += 2;
+            continue;
+        }
+        if bytes[i] == b'"' {
+            in_double = !in_double;
+            i += 1;
+            continue;
+        }
+        if !in_double && i >= start && s[i..].starts_with(needle) {
+            return Some(i);
+        }
+        i += 1;
+    }
+    None
+}
+
+fn find_js_receiver_start(s: &str, dot_pos: usize) -> Option<usize> {
+    let bytes = s.as_bytes();
+    let mut end = dot_pos;
+    while end > 0 && bytes[end - 1].is_ascii_whitespace() {
+        end -= 1;
+    }
+    if end == 0 {
+        return None;
+    }
+    let last = bytes[end - 1];
+    if last == b')' {
+        let mut depth = 0usize;
+        let mut in_double = false;
+        let mut i = end;
+        while i > 0 {
+            i -= 1;
+            if bytes[i] == b'"' && (i == 0 || bytes[i - 1] != b'\\') {
+                in_double = !in_double;
+            } else if !in_double {
+                if bytes[i] == b')' {
+                    depth += 1;
+                } else if bytes[i] == b'(' {
+                    depth = depth.saturating_sub(1);
+                    if depth == 0 {
+                        let mut fn_start = i;
+                        while fn_start > 0
+                            && (bytes[fn_start - 1].is_ascii_alphanumeric()
+                                || matches!(bytes[fn_start - 1], b'_' | b'.'))
+                        {
+                            fn_start -= 1;
+                        }
+                        return Some(fn_start);
+                    }
+                }
+            }
+        }
+        return None;
+    }
+    if last == b'"' {
+        let mut i = end - 1;
+        while i > 0 {
+            i -= 1;
+            if bytes[i] == b'"' && (i == 0 || bytes[i - 1] != b'\\') {
+                return Some(i);
+            }
+        }
+        return None;
+    }
+    let mut i = end;
+    while i > 0
+        && (bytes[i - 1].is_ascii_alphanumeric()
+            || matches!(bytes[i - 1], b'_' | b'.' | b'[' | b']'))
+    {
+        i -= 1;
+    }
+    if i == end || bytes[i] == b'.' {
+        None
+    } else {
+        Some(i)
     }
 }
 
@@ -5816,6 +6619,281 @@ outputs:
         assert!(cribl_eval_value_to_step("e", "   ").is_err());
         assert!(cribl_entries(&YamlVal::Scalar("x".to_owned()), "p").is_empty());
         assert!(!is_simple_field_ident(""));
+        Ok(())
+    }
+
+    #[test]
+    #[allow(clippy::too_many_lines)]
+    fn vector_vrl_auto_translator_emits_validated_hallow_ql_v2() -> Result<(), String> {
+        let vector_vrl = r#"
+[transforms.enrich_vrl]
+type = "remap"
+source = '''
+# Normalize fields & enrich with Hallow-QL v2
+. = parse_json!(.payload)
+del(.secret_token)
+.low_host = downcase(.host) # trailing comment
+.up_env = upcase(.env)
+.clean_msg = trim(.msg)
+.stripped = strip_whitespace(.raw_msg)
+.hash256 = sha2(.email, variant: "SHA-256")
+.hash512 = sha2(.email, variant: "SHA-512")
+.hash_def = sha2(.email)
+.b64_enc = encode_base64(.payload)
+.b64_dec = decode_base64!(.b64_in)
+.url_enc = encode_percent(.q)
+.url_dec = decode_percent!(.q)
+.json_esc = encode_json(.msg)
+.replaced = replace(.path, "/v1", "/v2")
+.re_replaced = replace(.msg, r'\d+', "X")
+.is_priv = ip_cidr_contains!("10.0.0.0/8", .client_ip)
+.code_i = to_int!(.code)
+.lat_f = to_float!(.latency)
+.code_s = to_string(.code)
+.ok_b = to_bool!(.flag)
+.ingested_ms = now()
+.msg_len = strlen(.msg)
+.has_err = contains(.msg, "err")
+.is_api = starts_with(.path, "/api")
+.is_json = ends_with(.path, ".json")
+.re_ok = match(.msg, r'^ERR')
+.short_msg = truncate(.msg, 32)
+.has_user = exists(.user)
+.no_err = is_null(.err)
+.empty_tag = is_empty(.tag)
+.abs_delta = abs(-5)
+.flr = floor(.lat)
+.cl = ceil(.lat)
+.rnd = round(.lat)
+.fallback = .nick ?? "anon"
+.sum_val = (.a + .b) * 2 - 1
+.neg_val = -.offset
+.not_ok = !.ok
+.copied = .service
+.copied_dash = .my-field
+.literal_env = "prod"
+.tier = if .status >= 500 { "crit" } else if .status >= 400 { "warn" } else { "ok" }
+.zone = if ip_cidr_contains!("10.0.0.0/8", .client_ip) { "internal" } else { "external" }
+.bad_sha = sha2(.email, variant: "MD5")
+.unsupported = custom_vrl_macro(.x)
+'''
+"#;
+        let rep = migrate_config(MigrateSource::Vector, vector_vrl)?;
+        let cfg = HallowConfig::from_toml_str(&rep.toml).map_err(|e| e.to_string())?;
+        assert_eq!(cfg.pipelines.pipelines.len(), 1);
+        let pipe = &cfg.pipelines.pipelines[0];
+        assert!(pipe.steps.len() >= 40);
+
+        // Verify key emitted Hallow-QL v2 expressions in rendered TOML:
+        assert!(rep.toml.contains("source = \"payload\""));
+        assert!(
+            rep.toml
+                .contains("type = \"drop_fields\", fields = [\"secret_token\"]")
+        );
+        assert!(rep.toml.contains("expr = \"lower(host)\""));
+        assert!(rep.toml.contains("expr = \"upper(env)\""));
+        assert!(rep.toml.contains("expr = \"trim(msg)\""));
+        assert!(rep.toml.contains("expr = \"trim(raw_msg)\""));
+        assert!(rep.toml.contains("expr = \"sha256(email)\""));
+        assert!(rep.toml.contains("expr = \"sha512(email)\""));
+        assert!(rep.toml.contains("expr = \"base64_encode(payload)\""));
+        assert!(rep.toml.contains("expr = \"base64_decode(b64_in)\""));
+        assert!(
+            rep.toml
+                .contains("expr = \"replace(path, \\\"/v1\\\", \\\"/v2\\\")\"")
+        );
+        assert!(pipe.steps.iter().any(|s| matches!(
+            s,
+            crate::pipeline::TransformStep::Eval { field, expr }
+                if field == "re_replaced" && expr == r#"regex_replace(msg, "\\d+", "X")"#
+        )));
+        assert!(
+            rep.toml
+                .contains("expr = \"cidr_match(client_ip, \\\"10.0.0.0/8\\\")\"")
+        );
+        assert!(rep.toml.contains("expr = \"to_int(code)\""));
+        assert!(rep.toml.contains("expr = \"to_float(latency)\""));
+        assert!(rep.toml.contains("expr = \"to_string(code)\""));
+        assert!(rep.toml.contains("expr = \"now_ms()\""));
+        assert!(rep.toml.contains("expr = \"coalesce(nick, \\\"anon\\\")\""));
+        assert!(rep.toml.contains(
+            "expr = \"if(status >= 500, \\\"crit\\\", if(status >= 400, \\\"warn\\\", \\\"ok\\\"))\""
+        ));
+        assert!(rep.toml.contains(
+            "expr = \"if(cidr_match(client_ip, \\\"10.0.0.0/8\\\"), \\\"internal\\\", \\\"external\\\")\""
+        ));
+        assert!(
+            rep.toml
+                .contains("type = \"copy_field\", from = \"my-field\", to = \"copied_dash\"")
+        );
+
+        // Unsupported VRL constructs fall back cleanly to migration warning (2 lines: bad_sha & unsupported)
+        assert!(
+            rep.warnings
+                .iter()
+                .any(|w| w.contains("2 VRL statement(s) requiring manual Hallow-QL review")),
+            "warnings: {:?}",
+            rep.warnings
+        );
+
+        // Edge-case helper coverage for VRL parser
+        assert!(translate_vrl_expr("", 0).is_none());
+        assert!(translate_vrl_expr(".a", 25).is_none());
+        assert!(translate_vrl_expr("if .a { 1 }", 0).is_none());
+        assert!(translate_vrl_expr("if .a { 1 } elseX { 2 }", 0).is_none());
+        assert!(translate_vrl_expr("if .a { 1 } else { 2 } trailing", 0).is_none());
+        assert!(translate_vrl_expr("ip_cidr_contains!(.only_one)", 0).is_none());
+        assert!(translate_vrl_expr("sha2()", 0).is_none());
+        assert!(translate_vrl_expr("sha2(.a, .b, .c)", 0).is_none());
+        assert_eq!(
+            extract_vrl_parse_json("parse_json!(.body)").as_deref(),
+            Some("")
+        );
+        assert!(extract_vrl_parse_json("bad = parse_json!(.a)").is_none());
+        assert!(clean_vrl_expr_path(".9bad").is_none());
+        assert!(clean_vrl_expr_path(".bad$").is_none());
+        assert!(split_vrl_call("not_a_call").is_none());
+        assert!(split_vrl_call("fn(a) + fn(b)").is_none());
+        assert!(split_vrl_call("bad-fn(a)").is_none());
+        assert!(strip_outer_parens("(a) + (b)").is_none());
+        assert!(find_matching_brace("{unclosed").is_none());
+        assert!(find_top_level_char("(a{b})", b'{').is_none());
+        assert!(find_closing_paren_any_quote("(')' + (").is_none());
+        assert_eq!(strip_vrl_comment(r#".a = "x#y" # real"#), r#".a = "x#y" "#);
+        Ok(())
+    }
+
+    #[test]
+    #[allow(clippy::too_many_lines)]
+    fn cribl_js_v2_eval_and_filter_auto_translation_validates() -> Result<(), String> {
+        let cribl_js = r#"
+id: js_v2_pipe
+conf:
+  functions:
+    - id: eval
+      conf:
+        add:
+          - name: low_host
+            value: "host.toLowerCase()"
+          - name: up_host
+            value: "host.toUpperCase()"
+          - name: trimmed
+            value: "host.trim()"
+          - name: chained
+            value: "host.trim().toLowerCase()"
+          - name: is_api
+            value: "path.startsWith('/api')"
+          - name: is_json
+            value: "path.endsWith('.json')"
+          - name: has_err
+            value: "msg.includes('error')"
+          - name: slug
+            value: "C.Text.slugify(title)"
+          - name: digest256
+            value: "C.Crypto.sha256(email)"
+          - name: digest512
+            value: "C.Crypto.sha512(email)"
+          - name: b64e
+            value: "C.Encode.base64(payload)"
+          - name: b64d
+            value: "C.Decode.base64(encoded)"
+          - name: hexe
+            value: "C.Encode.hex(payload)"
+          - name: hexd
+            value: "C.Decode.hex(hex_in)"
+          - name: in_cidr
+            value: "C.Net.cidrMatch('10.0.0.0/8', client_ip)"
+          - name: tier
+            value: "env === 'prod' && status !== 200 ? host.toLowerCase() : C.Text.slugify(host)"
+          - name: lit_recv
+            value: "'HELLO'.toLowerCase()"
+          - name: expr_recv
+            value: "(prefix + host).trim()"
+          - name: replaced
+            value: "path.replace('/v1', '/v2')"
+          - name: ts_now
+            value: "Date.now()"
+          - name: bad_cidr
+            value: "C.Net.cidrMatch('10.0.0.0/8')"
+    - id: filter
+      conf:
+        filter: "C.Net.cidrMatch('10.0.0.0/8', client_ip) && path.endsWith('.json')"
+    - id: filter
+      conf:
+        filter: "host === 'web' && path.endsWith('.log')"
+    - id: filter
+      conf:
+        filter: "true"
+    - id: filter
+      conf:
+        filter: "false"
+    - id: filter
+      conf:
+        filter: "C.UnsupportedFn(x)"
+    - id: drop
+      filter: "C.Net.cidrMatch('192.168.0.0/16', client_ip)"
+"#;
+        let rep = migrate_config(MigrateSource::Cribl, cribl_js)?;
+        let cfg = HallowConfig::from_toml_str(&rep.toml).map_err(|e| e.to_string())?;
+        assert_eq!(cfg.pipelines.pipelines.len(), 1);
+
+        // Verify exact Hallow-QL v2 translations
+        assert!(rep.toml.contains("expr = \"lower(host)\""));
+        assert!(rep.toml.contains("expr = \"upper(host)\""));
+        assert!(rep.toml.contains("expr = \"trim(host)\""));
+        assert!(rep.toml.contains("expr = \"lower(trim(host))\""));
+        assert!(
+            rep.toml
+                .contains("expr = \"starts_with(path, \\\"/api\\\")\"")
+        );
+        assert!(
+            rep.toml
+                .contains("expr = \"ends_with(path, \\\".json\\\")\"")
+        );
+        assert!(rep.toml.contains("expr = \"contains(msg, \\\"error\\\")\""));
+        assert!(rep.toml.contains("expr = \"slugify(title)\""));
+        assert!(rep.toml.contains("expr = \"sha256(email)\""));
+        assert!(rep.toml.contains("expr = \"sha512(email)\""));
+        assert!(rep.toml.contains("expr = \"base64_encode(payload)\""));
+        assert!(rep.toml.contains("expr = \"base64_decode(encoded)\""));
+        assert!(rep.toml.contains("expr = \"hex_encode(payload)\""));
+        assert!(rep.toml.contains("expr = \"hex_decode(hex_in)\""));
+        assert!(
+            rep.toml
+                .contains("expr = \"cidr_match(client_ip, \\\"10.0.0.0/8\\\")\"")
+        );
+        assert!(rep.toml.contains(
+            "expr = \"env == \\\"prod\\\" && status != 200 ? lower(host) : slugify(host)\""
+        ));
+        assert!(rep.toml.contains("expr = \"lower(\\\"HELLO\\\")\""));
+        assert!(rep.toml.contains("expr = \"trim((prefix + host))\""));
+        assert!(
+            rep.toml
+                .contains("expr = \"replace(path, \\\"/v1\\\", \\\"/v2\\\")\"")
+        );
+        assert!(rep.toml.contains("expr = \"now_ms()\""));
+        assert!(
+            rep.toml
+                .contains("expr = \"!(cidr_match(client_ip, \\\"192.168.0.0/16\\\"))\"")
+        );
+        assert!(cfg.pipelines.pipelines[0].steps.iter().any(|s| matches!(
+            s,
+            crate::pipeline::TransformStep::Filter { expr, drop_on_false: true }
+                if expr == r#"host == "web" && path ~= "\\.log$""#
+        )));
+
+        // Unsupported calls produce warnings rather than invalid config
+        assert!(rep.warnings.iter().any(|w| w.contains("bad_cidr")));
+        assert!(rep.warnings.iter().any(|w| w.contains("C.UnsupportedFn")));
+
+        // Helper edge cases
+        assert!(find_js_receiver_start(".toLowerCase()", 0).is_none());
+        assert!(find_js_receiver_start("unclosed).trim()", 9).is_none());
+        assert!(find_js_receiver_start("unclosed\".trim()", 9).is_none());
+        assert!(find_js_receiver_start("  .trim()", 2).is_none());
+        assert!(cribl_js_to_hallow_ql("x.toLowerCase(1)").is_none());
+        assert!(cribl_js_to_hallow_ql("x.includes()").is_none());
+        assert!(cribl_js_to_hallow_ql("myC.Text.slugify(x)").is_none());
         Ok(())
     }
 }

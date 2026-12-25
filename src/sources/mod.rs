@@ -7,6 +7,7 @@
 //! multi-destination routing, and lossless S3 Parquet cold archival.
 
 pub mod beats;
+pub mod cloud_logs;
 pub mod cloud_streams;
 pub mod collectors;
 pub mod edge;
@@ -31,6 +32,11 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use tokio::net::{TcpListener, UdpSocket};
 
 pub use beats::{BeatsSourceConfig, BeatsSourceHandle, spawn_beats_source};
+pub use cloud_logs::{
+    CloudLogsSourceMetrics, CloudWatchLogsSourceConfig, CloudWatchLogsSourceHandle,
+    UnixSocketSourceConfig, UnixSocketSourceHandle, spawn_cloudwatch_logs_source,
+    spawn_unix_socket_source,
+};
 pub use cloud_streams::{
     EventHubsSourceConfig, KinesisSourceConfig, KinesisSourceHandle, PubSubSourceConfig,
     PubSubSourceHandle, spawn_kinesis_source, spawn_pubsub_source,
@@ -101,6 +107,8 @@ pub struct SourcesConfig {
     pub host_metrics: HostMetricsConfig,
     pub journald: JournaldSourceConfig,
     pub k8s_events: K8sEventsSourceConfig,
+    pub cloudwatch_logs: CloudWatchLogsSourceConfig,
+    pub unix_socket: UnixSocketSourceConfig,
     pub collectors: Vec<RestCollectorConfig>,
 }
 
@@ -210,6 +218,8 @@ struct SupervisorInner {
     host_metrics: SourceSlot<HostMetricsConfig, HostMetricsHandle>,
     journald: SourceSlot<JournaldSourceConfig, JournaldSourceHandle>,
     k8s_events: SourceSlot<K8sEventsSourceConfig, K8sEventsSourceHandle>,
+    cloudwatch_logs: SourceSlot<CloudWatchLogsSourceConfig, CloudWatchLogsSourceHandle>,
+    unix_socket: SourceSlot<UnixSocketSourceConfig, UnixSocketSourceHandle>,
     collectors: SourceSlot<Vec<RestCollectorConfig>, CollectorsHandle>,
 }
 
@@ -415,6 +425,22 @@ impl SourceSupervisor {
                     c,
                     std::sync::Arc::clone(s),
                     std::sync::Arc::clone(&m.edge),
+                    rx,
+                )
+            })?,
+            cloudwatch_logs: SourceSlot::spawn(&cfg.cloudwatch_logs, |c, rx| {
+                spawn_cloudwatch_logs_source(
+                    c,
+                    std::sync::Arc::clone(s),
+                    std::sync::Arc::clone(&m.cloud_logs),
+                    rx,
+                )
+            })?,
+            unix_socket: SourceSlot::spawn(&cfg.unix_socket, |c, rx| {
+                spawn_unix_socket_source(
+                    c,
+                    std::sync::Arc::clone(s),
+                    std::sync::Arc::clone(&m.cloud_logs),
                     rx,
                 )
             })?,
@@ -637,6 +663,30 @@ impl SourceSupervisor {
             },
             K8sEventsSourceHandle::join,
         )?;
+        g.cloudwatch_logs.reload(
+            &next.cloudwatch_logs,
+            |c, rx| {
+                spawn_cloudwatch_logs_source(
+                    c,
+                    std::sync::Arc::clone(s),
+                    std::sync::Arc::clone(&m.cloud_logs),
+                    rx,
+                )
+            },
+            CloudWatchLogsSourceHandle::join,
+        )?;
+        g.unix_socket.reload(
+            &next.unix_socket,
+            |c, rx| {
+                spawn_unix_socket_source(
+                    c,
+                    std::sync::Arc::clone(s),
+                    std::sync::Arc::clone(&m.cloud_logs),
+                    rx,
+                )
+            },
+            UnixSocketSourceHandle::join,
+        )?;
         g.collectors.reload(
             &next.collectors,
             |c, rx| spawn_rest_collectors(c, s, m, &rx),
@@ -676,6 +726,8 @@ impl SourceSupervisor {
                 g.host_metrics.take_stop(),
                 g.journald.take_stop(),
                 g.k8s_events.take_stop(),
+                g.cloudwatch_logs.take_stop(),
+                g.unix_socket.take_stop(),
                 g.collectors.take_stop(),
             )
         };
@@ -748,6 +800,12 @@ impl SourceSupervisor {
         if let Some(h) = handles.22 {
             h.join().await;
         }
+        if let Some(h) = handles.23 {
+            h.join().await;
+        }
+        if let Some(h) = handles.24 {
+            h.join().await;
+        }
     }
 }
 
@@ -791,6 +849,7 @@ pub struct SourceMetrics {
     pub backpressure_drops: AtomicU64,
     pub prometheus_scrape: std::sync::Arc<PrometheusScrapeMetrics>,
     pub edge: std::sync::Arc<EdgeSourcesMetrics>,
+    pub cloud_logs: std::sync::Arc<CloudLogsSourceMetrics>,
 }
 
 impl SourceMetrics {
@@ -912,6 +971,7 @@ impl SourceMetrics {
         }
         self.prometheus_scrape.render_prometheus(out);
         self.edge.render_prometheus(out);
+        self.cloud_logs.render_prometheus(out);
     }
 }
 

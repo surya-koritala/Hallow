@@ -1562,6 +1562,12 @@ impl HallowConfig {
         if let Err(err) = s.k8s_events.validate() {
             errors.push(err);
         }
+        if let Err(err) = s.cloudwatch_logs.validate() {
+            errors.push(err);
+        }
+        if let Err(err) = s.unix_socket.validate() {
+            errors.push(err);
+        }
         for c in &s.collectors {
             if c.enabled && (c.name.trim().is_empty() || c.url.trim().is_empty()) {
                 errors.push(
@@ -1590,7 +1596,15 @@ impl HallowConfig {
             if !names.insert(name.to_owned()) {
                 errors.push(format!("duplicate destination name '{name}'"));
             }
-            if dest.endpoint.trim().is_empty() && dest.brokers.is_empty() {
+            let allows_default_endpoint = matches!(
+                dest.kind,
+                crate::destinations::DestinationKind::CloudwatchLogs
+                    | crate::destinations::DestinationKind::GcpLogging
+            );
+            if !allows_default_endpoint
+                && dest.endpoint.trim().is_empty()
+                && dest.brokers.is_empty()
+            {
                 errors.push(format!(
                     "destination '{name}' requires non-empty endpoint or brokers"
                 ));

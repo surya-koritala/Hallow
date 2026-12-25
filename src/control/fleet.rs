@@ -47,6 +47,8 @@ use tokio::sync::{mpsc, watch};
 use tokio::task::JoinHandle;
 
 const MAX_API_BODY_BYTES: usize = 4 * 1024 * 1024;
+const MAX_DISTRIBUTED_SEARCH_RESPONSE_BYTES: usize = 32 * 1024 * 1024;
+const DISTRIBUTED_SEARCH_TIMEOUT: Duration = Duration::from_secs(30);
 
 // ============================================================================
 // 1. Leader & Alerting Configuration
@@ -1578,6 +1580,138 @@ impl FleetManager {
             .find(|w| !w.hb.admin_url.is_empty())
             .map(|w| w.hb.admin_url.clone())
     }
+
+    fn healthy_searchable_workers(&self) -> Vec<(String, String)> {
+        let now_ms = unix_now_ns() / 1_000_000;
+        let Ok(guard) = self.inner.read() else {
+            return Vec::new();
+        };
+        guard
+            .workers
+            .iter()
+            .filter_map(|(wid, rec)| {
+                let age_ms = now_ms.saturating_sub(rec.last_seen_ns / 1_000_000);
+                let url = rec.hb.admin_url.trim();
+                let valid_scheme = url.starts_with("http://") || url.starts_with("https://");
+                (age_ms <= self.alerts_cfg.stale_worker_after_ms && valid_scheme)
+                    .then(|| (wid.clone(), url.trim_end_matches('/').to_owned()))
+            })
+            .collect()
+    }
+
+    /// Execute a Cold Lake search, optionally sharding matched files across healthy workers when
+    /// `req.distributed` is `true` with automatic local failover for any unreachable shard.
+    ///
+    /// # Errors
+    /// Returns a diagnostic error string on invalid search parameters or storage failure.
+    pub async fn execute_distributed_search(
+        &self,
+        req: &crate::search::SearchRequest,
+    ) -> Result<crate::search::SearchReport, String> {
+        if !req.distributed {
+            return crate::search::execute_search(req).await;
+        }
+        let workers = self.healthy_searchable_workers();
+        if workers.is_empty() {
+            return crate::search::execute_search(req).await;
+        }
+        let (matched_files, files_pruned) = crate::search::list_matching_files(req).await?;
+        if matched_files.is_empty() {
+            return Ok(crate::search::SearchReport {
+                files_pruned,
+                distributed: true,
+                workers_queried: 0,
+                ..Default::default()
+            });
+        }
+
+        let active_workers = workers.len().min(matched_files.len());
+        let mut shards: Vec<Vec<String>> = vec![Vec::new(); active_workers];
+        for (idx, file) in matched_files.into_iter().enumerate() {
+            shards[idx % active_workers].push(file);
+        }
+
+        let effective_limit = crate::search::effective_hit_limit(req);
+        let shard_limit = req.offset.saturating_add(effective_limit).clamp(1, 10_000);
+        let shard_query = crate::search::strip_pipe_limit_for_shard(&req.query);
+
+        let mut handles = Vec::with_capacity(active_workers);
+        for (idx, shard_files) in shards.into_iter().enumerate() {
+            let admin_url = workers[idx].1.clone();
+            let client = self.http_client.clone();
+            let shard_req = crate::search::SearchRequest {
+                distributed: false,
+                offset: 0,
+                limit: shard_limit,
+                query: shard_query.clone(),
+                files: shard_files,
+                ..req.clone()
+            };
+            handles.push(tokio::spawn(async move {
+                query_worker_shard_with_failover(client, admin_url, shard_req).await
+            }));
+        }
+
+        let mut shard_reports = Vec::with_capacity(handles.len());
+        let mut workers_succeeded = 0usize;
+        for handle in handles {
+            let (rep, remote_ok) = handle
+                .await
+                .map_err(|e| format!("distributed search shard task failed: {e}"))??;
+            if remote_ok {
+                workers_succeeded += 1;
+            }
+            shard_reports.push(rep);
+        }
+
+        Ok(crate::search::merge_search_reports(
+            shard_reports,
+            req,
+            workers_succeeded,
+            files_pruned,
+        ))
+    }
+}
+
+async fn query_worker_shard_with_failover(
+    client: HallowHttpClient,
+    admin_url: String,
+    shard_req: crate::search::SearchRequest,
+) -> Result<(crate::search::SearchReport, bool), String> {
+    if let Some(remote_rep) = query_worker_shard_http(&client, &admin_url, &shard_req).await {
+        return Ok((remote_rep, true));
+    }
+    let local_rep = crate::search::execute_search(&shard_req).await?;
+    Ok((local_rep, false))
+}
+
+async fn query_worker_shard_http(
+    client: &HallowHttpClient,
+    admin_url: &str,
+    shard_req: &crate::search::SearchRequest,
+) -> Option<crate::search::SearchReport> {
+    let url = format!("{admin_url}/api/v1/search");
+    let http_req = Request::builder()
+        .method(Method::POST)
+        .uri(&url)
+        .header(CONTENT_TYPE, "application/json")
+        .body(Full::new(Bytes::from(shard_req.to_json())))
+        .ok()?;
+    let resp = tokio::time::timeout(DISTRIBUTED_SEARCH_TIMEOUT, client.request(http_req))
+        .await
+        .ok()?
+        .ok()?;
+    if resp.status() != StatusCode::OK {
+        return None;
+    }
+    let bytes = tokio::time::timeout(
+        DISTRIBUTED_SEARCH_TIMEOUT,
+        read_body_bounded(resp.into_body(), MAX_DISTRIBUTED_SEARCH_RESPONSE_BYTES),
+    )
+    .await
+    .ok()?
+    .ok()?;
+    crate::search::SearchReport::from_json(&bytes).ok()
 }
 
 fn resolve_worker_assignment(
@@ -2774,14 +2908,17 @@ async fn handle_leader_req(
                 Ok(r) => r,
                 Err(msg) => return json_resp(StatusCode::BAD_REQUEST, json_error(&msg)),
             };
-            match crate::search::execute_search(&parsed).await {
+            match fleet.execute_distributed_search(&parsed).await {
                 Ok(rep) => {
                     fleet.audit.record(
                         &p,
                         "cold.search",
                         &parsed.source,
                         "ok",
-                        &format!("matched={}", rep.rows_matched),
+                        &format!(
+                            "matched={} distributed={} workers={}",
+                            rep.rows_matched, rep.distributed, rep.workers_queried
+                        ),
                     );
                     json_resp(StatusCode::OK, rep.to_json())
                 }
@@ -5711,5 +5848,310 @@ renew_interval_ms = 1000
 
         srv_503.abort();
         solo.shutdown().await;
+    }
+
+    async fn spawn_mock_search_worker(
+        counter: Arc<AtomicU64>,
+    ) -> (SocketAddr, watch::Sender<bool>, JoinHandle<()>) {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let (shut_tx, mut shut_rx) = watch::channel(false);
+        let task = tokio::spawn(async move {
+            loop {
+                let accepted = tokio::select! {
+                    _ = shut_rx.changed() => break,
+                    res = listener.accept() => res,
+                };
+                let Ok((stream, _)) = accepted else {
+                    break;
+                };
+                let c = Arc::clone(&counter);
+                let mut conn_shut = shut_rx.clone();
+                tokio::spawn(async move {
+                    let svc = service_fn(move |req: Request<Incoming>| {
+                        let c = Arc::clone(&c);
+                        async move {
+                            if req.method() == Method::POST && req.uri().path() == "/api/v1/search"
+                            {
+                                c.fetch_add(1, Ordering::Relaxed);
+                                let body = req
+                                    .into_body()
+                                    .collect()
+                                    .await
+                                    .map(http_body_util::Collected::to_bytes)
+                                    .unwrap_or_default();
+                                let raw = std::str::from_utf8(&body).unwrap_or("");
+                                let mut resp = match crate::search::parse_search_request(raw) {
+                                    Ok(parsed) => {
+                                        match crate::search::execute_search(&parsed).await {
+                                            Ok(rep) => json_resp(StatusCode::OK, rep.to_json()),
+                                            Err(msg) => {
+                                                json_resp(StatusCode::BAD_REQUEST, json_error(&msg))
+                                            }
+                                        }
+                                    }
+                                    Err(msg) => {
+                                        json_resp(StatusCode::BAD_REQUEST, json_error(&msg))
+                                    }
+                                };
+                                resp.headers_mut().insert(
+                                    http::header::CONNECTION,
+                                    HeaderValue::from_static("close"),
+                                );
+                                return Ok::<_, Infallible>(resp);
+                            }
+                            Ok(json_resp(StatusCode::NOT_FOUND, json_error("not found")))
+                        }
+                    });
+                    let builder = AutoServerBuilder::new(TokioExecutor::new());
+                    let conn = builder.serve_connection(TokioIo::new(stream), svc);
+                    tokio::select! {
+                        _ = conn_shut.changed() => {}
+                        _ = conn => {}
+                    }
+                });
+            }
+        });
+        (addr, shut_tx, task)
+    }
+
+    #[tokio::test]
+    #[allow(clippy::too_many_lines, clippy::similar_names)]
+    async fn distributed_cold_lake_search_multi_worker_fanout_and_failover() {
+        use crate::cold::spawn_cold_tap;
+        use crate::config::ColdTapConfig;
+        use crate::sources::OtlpLogBatchEncoder;
+
+        let dir =
+            std::env::temp_dir().join(format!("hallow-fleet-dist-search-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+
+        // Write 6 real Hive-partitioned Zstd Parquet files across 2 services & 3 minutes
+        let base_ns: u64 = 1_736_935_200_000_000_000;
+        let min_ns: u64 = 60_000_000_000;
+        let (tap_handle, tap_worker) = spawn_cold_tap(ColdTapConfig {
+            enabled: true,
+            destination: format!("file://{}", dir.display()),
+            max_rows: 1,
+            node_id: "dist-lake".to_owned(),
+            ..Default::default()
+        })
+        .unwrap();
+
+        for i in 0..6u64 {
+            let svc: &[u8] = if i % 2 == 0 {
+                b"checkout-api"
+            } else {
+                b"payments-api"
+            };
+            let mut enc = OtlpLogBatchEncoder::new("dist-test");
+            enc.push_record(
+                svc,
+                base_ns + (i % 3) * min_ns + i * 1_000_000_000,
+                17,
+                b"ERROR",
+                format!("distributed error event #{i}").as_bytes(),
+                &[(b"shard", b"cold")],
+            );
+            let (wire, _) = enc.finish().unwrap();
+            assert!(tap_handle.try_enqueue_logs(wire));
+        }
+        drop(tap_handle);
+        tap_worker.await.unwrap();
+
+        // Spin up 2 live mock workers executing real `crate::search::execute_search`
+        let w1_hits = Arc::new(AtomicU64::new(0));
+        let w2_hits = Arc::new(AtomicU64::new(0));
+        let (w1_addr, w1_shut, w1_task) = spawn_mock_search_worker(Arc::clone(&w1_hits)).await;
+        let (w2_addr, w2_shut, w2_task) = spawn_mock_search_worker(Arc::clone(&w2_hits)).await;
+
+        let leader = start_leader(LeaderConfig {
+            bind_addr: SocketAddr::from(([127, 0, 0, 1], 0)),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+        let base_url = format!("http://{}", leader.addr);
+        let client = build_http_client(&ClientTlsConfig::default(), false).unwrap();
+
+        // 0. Before any workers register, distributed=true seamlessly falls back locally
+        let query_str = "| stats count() by service | timechart span=1m count()";
+        let req_payload = crate::search::SearchRequest {
+            source: format!("file://{}", dir.display()),
+            signal: "logs".to_owned(),
+            query: query_str.to_owned(),
+            distributed: true,
+            ..Default::default()
+        };
+        let fallback_resp = client
+            .request(
+                Request::builder()
+                    .method(Method::POST)
+                    .uri(format!("{base_url}/api/v1/search"))
+                    .body(Full::new(Bytes::from(req_payload.to_json())))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(fallback_resp.status(), StatusCode::OK);
+        let fallback_bytes = fallback_resp
+            .into_body()
+            .collect()
+            .await
+            .unwrap()
+            .to_bytes();
+        let fallback_rep = crate::search::SearchReport::from_json(&fallback_bytes).unwrap();
+        assert!(!fallback_rep.distributed);
+        assert_eq!(fallback_rep.workers_queried, 0);
+        assert_eq!(fallback_rep.rows_matched, 6);
+        assert_eq!(fallback_rep.files_scanned, 6);
+
+        // 1. Register both live workers via heartbeats with their admin_url
+        for (wid, waddr) in [("worker-1", w1_addr), ("worker-2", w2_addr)] {
+            let hb = WorkerHeartbeat {
+                worker_id: wid.to_owned(),
+                group: "default".to_owned(),
+                hallow_version: crate::VERSION.to_owned(),
+                admin_url: format!("http://{waddr}"),
+                ..Default::default()
+            };
+            let hb_resp = client
+                .request(
+                    Request::builder()
+                        .method(Method::POST)
+                        .uri(format!("{base_url}/api/v1/workers/heartbeat"))
+                        .body(Full::new(Bytes::from(hb.to_json())))
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(hb_resp.status(), StatusCode::OK);
+        }
+
+        // 2. Distributed fan-out across both healthy workers!
+        let dist_resp = client
+            .request(
+                Request::builder()
+                    .method(Method::POST)
+                    .uri(format!("{base_url}/api/v1/search"))
+                    .body(Full::new(Bytes::from(req_payload.to_json())))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(dist_resp.status(), StatusCode::OK);
+        let dist_bytes = dist_resp.into_body().collect().await.unwrap().to_bytes();
+        let dist_rep = crate::search::SearchReport::from_json(&dist_bytes).unwrap();
+        assert!(dist_rep.distributed);
+        assert_eq!(dist_rep.workers_queried, 2);
+        assert_eq!(dist_rep.rows_matched, 6);
+        assert_eq!(dist_rep.files_scanned, 6);
+        assert_eq!(dist_rep.stats_rows, fallback_rep.stats_rows);
+        assert_eq!(dist_rep.timeline, fallback_rep.timeline);
+        assert_eq!(w1_hits.load(Ordering::Relaxed), 1);
+        assert_eq!(w2_hits.load(Ordering::Relaxed), 1);
+
+        // 3. Empty matched files short-circuits cleanly with distributed=true, workers_queried=0
+        let empty_req = crate::search::SearchRequest {
+            from_ns: Some(base_ns + 86_400_000_000_000 * 30),
+            ..req_payload.clone()
+        };
+        let empty_resp = client
+            .request(
+                Request::builder()
+                    .method(Method::POST)
+                    .uri(format!("{base_url}/api/v1/search"))
+                    .body(Full::new(Bytes::from(empty_req.to_json())))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(empty_resp.status(), StatusCode::OK);
+        let empty_bytes = empty_resp.into_body().collect().await.unwrap().to_bytes();
+        let empty_rep = crate::search::SearchReport::from_json(&empty_bytes).unwrap();
+        assert!(empty_rep.distributed);
+        assert_eq!(empty_rep.workers_queried, 0);
+        assert_eq!(empty_rep.rows_matched, 0);
+        assert!(empty_rep.files_pruned >= 1);
+
+        // 4. Non-200 worker error failover + unreachable worker failover -> ZERO rows lost!
+        let err_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let err_addr = err_listener.local_addr().unwrap();
+        let err_task = tokio::spawn(async move {
+            while let Ok((stream, _)) = err_listener.accept().await {
+                tokio::spawn(async move {
+                    let svc = service_fn(|_req: Request<Incoming>| async {
+                        let mut r = json_resp(
+                            StatusCode::INTERNAL_SERVER_ERROR,
+                            json_error("simulated worker error"),
+                        );
+                        r.headers_mut()
+                            .insert(http::header::CONNECTION, HeaderValue::from_static("close"));
+                        Ok::<_, Infallible>(r)
+                    });
+                    let _ = AutoServerBuilder::new(TokioExecutor::new())
+                        .serve_connection(TokioIo::new(stream), svc)
+                        .await;
+                });
+            }
+        });
+        let hb_err = WorkerHeartbeat {
+            worker_id: "worker-3".to_owned(),
+            group: "default".to_owned(),
+            hallow_version: crate::VERSION.to_owned(),
+            admin_url: format!("http://{err_addr}"),
+            ..Default::default()
+        };
+        assert_eq!(
+            client
+                .request(
+                    Request::builder()
+                        .method(Method::POST)
+                        .uri(format!("{base_url}/api/v1/workers/heartbeat"))
+                        .body(Full::new(Bytes::from(hb_err.to_json())))
+                        .unwrap(),
+                )
+                .await
+                .unwrap()
+                .status(),
+            StatusCode::OK
+        );
+
+        // Shut down worker-2 completely while worker-3 returns HTTP 500 -> only worker-1 succeeds remotely!
+        let _ = w2_shut.send(true);
+        let _ = w2_task.await;
+
+        let failover_resp = client
+            .request(
+                Request::builder()
+                    .method(Method::POST)
+                    .uri(format!("{base_url}/api/v1/search"))
+                    .body(Full::new(Bytes::from(req_payload.to_json())))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(failover_resp.status(), StatusCode::OK);
+        let failover_bytes = failover_resp
+            .into_body()
+            .collect()
+            .await
+            .unwrap()
+            .to_bytes();
+        let failover_rep = crate::search::SearchReport::from_json(&failover_bytes).unwrap();
+        assert!(failover_rep.distributed);
+        assert_eq!(failover_rep.workers_queried, 1);
+        assert_eq!(failover_rep.rows_matched, 6);
+        assert_eq!(failover_rep.files_scanned, 6);
+        assert_eq!(failover_rep.stats_rows, fallback_rep.stats_rows);
+        assert_eq!(failover_rep.timeline, fallback_rep.timeline);
+        assert_eq!(w1_hits.load(Ordering::Relaxed), 2);
+
+        err_task.abort();
+        let _ = w1_shut.send(true);
+        let _ = w1_task.await;
+        leader.shutdown().await;
+        let _ = fs::remove_dir_all(&dir);
     }
 }
