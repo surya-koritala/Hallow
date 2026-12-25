@@ -1,0 +1,1 @@
+SOAK_SINK_FINAL={"spans":3341944,"trace_batches":13755,"metric_batches":172180,"metric_datapoints":84664400,"log_batches":13544,"log_records":6772,"log_bytes":2140582,"raw_pii_leaks":0}

@@ -33,3 +33,94 @@ path = "fuzz_targets/fuzz_logs_wire_and_tokenizer.rs"
 test = false
 doc = false
 bench = false
+
+[[bin]]
+name = "fuzz_syslog_parser"
+path = "fuzz_targets/fuzz_syslog_parser.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "fuzz_http_intake_decoders"
+path = "fuzz_targets/fuzz_http_intake_decoders.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "fuzz_splunk_s2s_decoder"
+path = "fuzz_targets/fuzz_splunk_s2s_decoder.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "fuzz_fluent_msgpack"
+path = "fuzz_targets/fuzz_fluent_msgpack.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "fuzz_netflow_ipfix"
+path = "fuzz_targets/fuzz_netflow_ipfix.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "fuzz_prom_rw_snappy"
+path = "fuzz_targets/fuzz_prom_rw_snappy.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "fuzz_beats_lumberjack"
+path = "fuzz_targets/fuzz_beats_lumberjack.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "fuzz_event_tape_parsers"
+path = "fuzz_targets/fuzz_event_tape_parsers.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "fuzz_kafka_record_batch"
+path = "fuzz_targets/fuzz_kafka_record_batch.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "fuzz_otlp_json_and_avro"
+path = "fuzz_targets/fuzz_otlp_json_and_avro.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "fuzz_snmp_and_wef"
+path = "fuzz_targets/fuzz_snmp_and_wef.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "fuzz_pii_and_expr"
+path = "fuzz_targets/fuzz_pii_and_expr.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "fuzz_auth_jwt_saml"
+path = "fuzz_targets/fuzz_auth_jwt_saml.rs"
+test = false
+doc = false
+bench = false

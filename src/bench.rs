@@ -403,6 +403,28 @@ async fn handle_sink_request(
     state: Arc<SinkState>,
 ) -> Result<Response<SinkGrpcOk>, Infallible> {
     let path = req.uri().path().to_owned();
+    if path == "/_bench_stats" {
+        let _ = req.into_body().collect().await;
+        let body = format!(
+            "{{\"spans\":{},\"trace_batches\":{},\"metric_batches\":{},\"metric_datapoints\":{},\"log_batches\":{},\"log_records\":{},\"log_bytes\":{},\"raw_pii_leaks\":{}}}",
+            state.spans.load(Ordering::Relaxed),
+            state.trace_batches.load(Ordering::Relaxed),
+            state.metric_batches.load(Ordering::Relaxed),
+            state.metric_datapoints.load(Ordering::Relaxed),
+            state.log_batches.load(Ordering::Relaxed),
+            state.log_records.load(Ordering::Relaxed),
+            state.log_bytes.load(Ordering::Relaxed),
+            state.raw_pii_leaks.load(Ordering::Relaxed),
+        );
+        let mut resp = Response::new(SinkGrpcOk {
+            data: Some(Bytes::from(body)),
+            trailers: None,
+        });
+        *resp.status_mut() = StatusCode::OK;
+        resp.headers_mut()
+            .insert(CONTENT_TYPE, HeaderValue::from_static("application/json"));
+        return Ok(resp);
+    }
     if path.starts_with("/fail") {
         let _ = req.into_body().collect().await;
         let mut resp = Response::new(SinkGrpcOk {
@@ -1939,10 +1961,28 @@ where
             }
             Some(report)
         }),
+        "sink" => rt.block_on(async {
+            let bind = cli
+                .sink_bind
+                .unwrap_or_else(|| SocketAddr::from(([0, 0, 0, 0], 4319)));
+            let sink = start_optional_sink(Some(bind), stderr).await?;
+            let snap = finish_optional_sink(sink, cli.drain_wait_ms).await;
+            Some(format!(
+                "{{\n  \"mode\": \"sink\",\n  \"spans\": {},\n  \"trace_batches\": {},\n  \"metric_batches\": {},\n  \"metric_datapoints\": {},\n  \"log_batches\": {},\n  \"log_records\": {},\n  \"log_bytes\": {},\n  \"raw_pii_leaks\": {}\n}}",
+                snap.received_spans,
+                snap.received_trace_batches,
+                snap.received_metric_batches,
+                snap.received_metric_datapoints,
+                snap.received_log_batches,
+                snap.received_log_records,
+                snap.received_log_bytes,
+                snap.raw_pii_leaks,
+            ))
+        }),
         other => {
             let _ = writeln!(
                 stderr,
-                "invalid mode '{other}' (expected traces, metrics-bomb, tri-signal, transform-logs, syslog-tcp, splunk-hec, or prom-rw)"
+                "invalid mode '{other}' (expected traces, metrics-bomb, tri-signal, transform-logs, syslog-tcp, splunk-hec, prom-rw, or sink)"
             );
             return ExitCode::from(2);
         }
@@ -3090,6 +3130,44 @@ splunk_hec_token = "bench-tok"
             assert_eq!(r.status(), StatusCode::OK);
         }
         assert!(sink.snapshot().received_log_records >= 4);
+
+        let stats_resp = cli
+            .request(
+                Request::builder()
+                    .method(Method::GET)
+                    .uri(format!("http://{}/_bench_stats", sink.addr))
+                    .body(Full::new(Bytes::new()))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(stats_resp.status(), StatusCode::OK);
+        let stats_bytes = stats_resp.into_body().collect().await.unwrap().to_bytes();
+        let stats_str = String::from_utf8(stats_bytes.to_vec()).unwrap();
+        assert!(stats_str.contains("\"log_records\":"));
+        assert!(stats_str.contains("\"raw_pii_leaks\":0"));
+
+        tokio::task::spawn_blocking(|| {
+            let args = vec![
+                OsString::from("hallow-benchgen"),
+                OsString::from("--mode"),
+                OsString::from("sink"),
+                OsString::from("--sink-bind"),
+                OsString::from("127.0.0.1:0"),
+                OsString::from("--drain-wait-ms"),
+                OsString::from("20"),
+            ];
+            let mut out = Vec::new();
+            let mut err = Vec::new();
+            assert_eq!(run_cli(args, &mut out, &mut err), ExitCode::SUCCESS);
+            assert!(
+                String::from_utf8(out)
+                    .unwrap()
+                    .contains("\"mode\": \"sink\"")
+            );
+        })
+        .await
+        .unwrap();
 
         srv.shutdown().await;
         sink.shutdown().await;

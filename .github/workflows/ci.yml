@@ -53,10 +53,21 @@ jobs:
     steps:
       - uses: actions/checkout@v4
       - uses: azure/setup-helm@v5
-      - name: Lint and template Helm chart
+      - name: Lint and template Helm chart (default + umbrella matrices)
         run: |
           helm lint deploy/helm/hallow/
           helm template hallow deploy/helm/hallow/ >/dev/null
+          helm template hallow deploy/helm/hallow/ \
+            --set leader.enabled=true \
+            --set autoscaling.enabled=true \
+            --set serviceMonitor.enabled=true \
+            --set serviceMonitor.scrapeLeader=true >/dev/null
+          helm template hallow deploy/helm/hallow/ \
+            --set worker.mode=daemonset \
+            --set leader.enabled=true \
+            --set serviceMonitor.enabled=true >/dev/null
+      - name: Validate Grafana overview dashboard JSON
+        run: python3 -m json.tool deploy/grafana/hallow-overview-dashboard.json >/dev/null
       - name: Verify shell script syntax
         run: |
           sh -n scripts/install.sh
@@ -64,6 +75,15 @@ jobs:
           bash -n scripts/demo_real_jaeger.sh
           bash -n scripts/live_backends_e2e.sh
           bash -n scripts/soak_test.sh
+
+  io-uring-check:
+    name: Optional Linux io_uring Transport
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@1.97.1
+      - name: Build and differentially test --features io-uring on Linux
+        run: cargo test --lib --features io-uring io_uring_transport
 
   fips-check:
     name: Optional FIPS 140-3 Crypto Profile

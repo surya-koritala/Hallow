@@ -992,6 +992,15 @@ impl AuthManager {
         Ok(principal)
     }
 
+    /// Verify a raw JWT string (`HS256` or `RS256`) and validate its claims against this manager.
+    ///
+    /// # Errors
+    /// Returns [`AuthError::Unauthorized`] if the token is malformed, fails signature
+    /// verification, or violates issuer/audience/expiration constraints.
+    pub fn verify_jwt_token(&self, token: &str) -> Result<Principal, AuthError> {
+        self.verify_jwt(token)
+    }
+
     fn verify_jwt(&self, token: &str) -> Result<Principal, AuthError> {
         let mut parts = token.split('.');
         let (Some(h_b64), Some(p_b64), Some(s_b64), None) =

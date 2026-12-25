@@ -1,0 +1,26 @@
+WALL_MS=5384
+SINK_STATS={"spans":0,"trace_batches":0,"metric_batches":0,"metric_datapoints":0,"log_batches":7809,"log_records":2000000,"log_bytes":614325531,"raw_pii_leaks":7775}
+=== SYSLOG_JSON ===
+{
+  "mode": "syslog-tcp",
+  "total_records_sent": 500000,
+  "elapsed_ms": 4390,
+  "records_per_sec": 113895.2,
+  "failed_connections": 0,
+  "sink_received_records": 0,
+  "sink_received_bytes": 0,
+  "raw_pii_leaks": 0
+}
+=== HEC_JSON ===
+{
+  "mode": "splunk-hec",
+  "total_records_sent": 500000,
+  "elapsed_ms": 5324,
+  "records_per_sec": 93914.4,
+  "p99_us": 135074,
+  "failed_requests": 0,
+  "backpressure_retries": 0,
+  "sink_received_records": 0,
+  "sink_received_bytes": 0,
+  "raw_pii_leaks": 0
+}

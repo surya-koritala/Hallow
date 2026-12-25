@@ -388,13 +388,16 @@ const fn encode_ack(seq: u32) -> [u8; 6] {
     [LUMBERJACK_VERSION, FRAME_ACK, b[0], b[1], b[2], b[3]]
 }
 
-enum FrameStatus {
+/// Result of inspecting the leading bytes of a Lumberjack v2 TCP buffer.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FrameStatus {
     Complete(usize),
     Incomplete,
     Invalid,
 }
 
-fn inspect_lumberjack_frame(buf: &[u8], max_frame_bytes: usize) -> FrameStatus {
+/// Inspect the leading Lumberjack v2 frame in `buf` without decoding payloads.
+pub fn inspect_lumberjack_frame(buf: &[u8], max_frame_bytes: usize) -> FrameStatus {
     if buf.len() < 2 {
         return FrameStatus::Incomplete;
     }

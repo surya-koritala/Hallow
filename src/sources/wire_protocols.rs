@@ -658,6 +658,9 @@ pub enum MsgPackVal {
     Ext(i8, Vec<u8>),
 }
 
+const MAX_FLUENT_JSON_BYTES: usize = 256 * 1024;
+const MAX_MSGPACK_NODES: usize = 16_384;
+
 impl MsgPackVal {
     fn as_str(&self) -> Option<&str> {
         match self {
@@ -681,11 +684,14 @@ impl MsgPackVal {
 
     fn to_json_string(&self) -> String {
         let mut out = String::new();
-        self.write_json(&mut out);
+        self.write_json(&mut out, MAX_FLUENT_JSON_BYTES);
         out
     }
 
-    fn write_json(&self, out: &mut String) {
+    fn write_json(&self, out: &mut String, max_bytes: usize) {
+        if out.len() >= max_bytes {
+            return;
+        }
         match self {
             Self::Nil => out.push_str("null"),
             Self::Bool(b) => out.push_str(if *b { "true" } else { "false" }),
@@ -702,30 +708,36 @@ impl MsgPackVal {
                     out.push_str("null");
                 }
             }
-            Self::Str(s) => write_json_escaped(s, out),
-            Self::Bin(b) => write_json_escaped(&String::from_utf8_lossy(b), out),
+            Self::Str(s) => write_json_escaped(s, out, max_bytes),
+            Self::Bin(b) => {
+                let slice = &b[..b.len().min(max_bytes.saturating_sub(out.len()))];
+                write_json_escaped(&String::from_utf8_lossy(slice), out, max_bytes);
+            }
             Self::Array(items) => {
                 out.push('[');
                 for (i, item) in items.iter().enumerate() {
+                    if out.len() >= max_bytes {
+                        break;
+                    }
                     if i > 0 {
                         out.push(',');
                     }
-                    item.write_json(out);
+                    item.write_json(out, max_bytes);
                 }
                 out.push(']');
             }
             Self::Map(pairs) => {
                 out.push('{');
                 for (i, (k, v)) in pairs.iter().enumerate() {
+                    if out.len() >= max_bytes {
+                        break;
+                    }
                     if i > 0 {
                         out.push(',');
                     }
-                    match k {
-                        Self::Str(ks) => write_json_escaped(ks, out),
-                        _ => write_json_escaped(&k.to_json_string(), out),
-                    }
+                    write_json_map_key(k, out, max_bytes);
                     out.push(':');
-                    v.write_json(out);
+                    v.write_json(out, max_bytes);
                 }
                 out.push('}');
             }
@@ -736,9 +748,44 @@ impl MsgPackVal {
     }
 }
 
-fn write_json_escaped(s: &str, out: &mut String) {
+fn write_json_map_key(key: &MsgPackVal, out: &mut String, max_bytes: usize) {
+    match key {
+        MsgPackVal::Str(ks) => write_json_escaped(ks, out, max_bytes),
+        MsgPackVal::Int(n) => {
+            let _ = write!(out, "\"{n}\"");
+        }
+        MsgPackVal::Uint(n) => {
+            let _ = write!(out, "\"{n}\"");
+        }
+        MsgPackVal::Bool(b) => out.push_str(if *b { "\"true\"" } else { "\"false\"" }),
+        MsgPackVal::Nil => out.push_str("\"null\""),
+        MsgPackVal::Float(f) => {
+            if f.is_finite() {
+                let _ = write!(out, "\"{f}\"");
+            } else {
+                out.push_str("\"null\"");
+            }
+        }
+        MsgPackVal::Bin(b) => {
+            let slice = &b[..b.len().min(256)];
+            write_json_escaped(&String::from_utf8_lossy(slice), out, max_bytes);
+        }
+        // Never recursively re-escape compound map keys; nested maps-as-keys
+        // cause 2^depth exponential backslash amplification under adversarial input.
+        MsgPackVal::Array(_) => out.push_str("\"[array]\""),
+        MsgPackVal::Map(_) => out.push_str("\"[map]\""),
+        MsgPackVal::Ext(t, _) => {
+            let _ = write!(out, "\"ext:{t}\"");
+        }
+    }
+}
+
+fn write_json_escaped(s: &str, out: &mut String, max_bytes: usize) {
     out.push('"');
     for ch in s.chars() {
+        if out.len() >= max_bytes {
+            break;
+        }
         match ch {
             '"' => out.push_str("\\\""),
             '\\' => out.push_str("\\\\"),
@@ -765,10 +812,11 @@ pub enum MsgPackDecode {
     Invalid,
 }
 
-/// Decode one complete `MessagePack` value starting at `src[0]` with recursion cap.
+/// Decode one complete `MessagePack` value starting at `src[0]` with recursion and node caps.
 pub fn decode_msgpack(src: &[u8]) -> MsgPackDecode {
     let mut pos = 0usize;
-    match decode_mp_inner(src, &mut pos, 0) {
+    let mut nodes_left = MAX_MSGPACK_NODES;
+    match decode_mp_inner(src, &mut pos, 0, &mut nodes_left) {
         Ok(v) => MsgPackDecode::Ok(v, pos),
         Err(true) => MsgPackDecode::Incomplete,
         Err(false) => MsgPackDecode::Invalid,
@@ -786,16 +834,22 @@ fn mp_take<'a>(src: &'a [u8], pos: &mut usize, n: usize) -> Result<&'a [u8], boo
 }
 
 #[allow(clippy::too_many_lines)]
-fn decode_mp_inner(src: &[u8], pos: &mut usize, depth: usize) -> Result<MsgPackVal, bool> {
-    if depth > 24 {
+fn decode_mp_inner(
+    src: &[u8],
+    pos: &mut usize,
+    depth: usize,
+    nodes_left: &mut usize,
+) -> Result<MsgPackVal, bool> {
+    if depth > 24 || *nodes_left == 0 {
         return Err(false);
     }
+    *nodes_left -= 1;
     let tag = *mp_take(src, pos, 1)?.first().ok_or(true)?;
     match tag {
         0x00..=0x7F => Ok(MsgPackVal::Uint(u64::from(tag))),
         0xE0..=0xFF => Ok(MsgPackVal::Int(i64::from(i8::from_ne_bytes([tag])))),
-        0x80..=0x8F => decode_mp_map(src, pos, usize::from(tag & 0x0F), depth),
-        0x90..=0x9F => decode_mp_array(src, pos, usize::from(tag & 0x0F), depth),
+        0x80..=0x8F => decode_mp_map(src, pos, usize::from(tag & 0x0F), depth, nodes_left),
+        0x90..=0x9F => decode_mp_array(src, pos, usize::from(tag & 0x0F), depth, nodes_left),
         0xA0..=0xBF => decode_mp_str(src, pos, usize::from(tag & 0x1F)),
         0xC0 => Ok(MsgPackVal::Nil),
         0xC2 => Ok(MsgPackVal::Bool(false)),
@@ -900,16 +954,17 @@ fn decode_mp_inner(src: &[u8], pos: &mut usize, depth: usize) -> Result<MsgPackV
                 pos,
                 usize::from(u16::from_be_bytes([b[0], b[1]])),
                 depth,
+                nodes_left,
             )
         }
         0xDD => {
             let b = mp_take(src, pos, 4)?;
             let n =
                 usize::try_from(u32::from_be_bytes([b[0], b[1], b[2], b[3]])).map_err(|_| false)?;
-            if n > 100_000 {
+            if n > MAX_MSGPACK_NODES {
                 return Err(false);
             }
-            decode_mp_array(src, pos, n, depth)
+            decode_mp_array(src, pos, n, depth, nodes_left)
         }
         0xDE => {
             let b = mp_take(src, pos, 2)?;
@@ -918,16 +973,17 @@ fn decode_mp_inner(src: &[u8], pos: &mut usize, depth: usize) -> Result<MsgPackV
                 pos,
                 usize::from(u16::from_be_bytes([b[0], b[1]])),
                 depth,
+                nodes_left,
             )
         }
         0xDF => {
             let b = mp_take(src, pos, 4)?;
             let n =
                 usize::try_from(u32::from_be_bytes([b[0], b[1], b[2], b[3]])).map_err(|_| false)?;
-            if n > 100_000 {
+            if n > MAX_MSGPACK_NODES {
                 return Err(false);
             }
-            decode_mp_map(src, pos, n, depth)
+            decode_mp_map(src, pos, n, depth, nodes_left)
         }
         _ => Err(false),
     }
@@ -943,19 +999,32 @@ fn decode_mp_array(
     pos: &mut usize,
     n: usize,
     depth: usize,
+    nodes_left: &mut usize,
 ) -> Result<MsgPackVal, bool> {
+    if n > *nodes_left {
+        return Err(false);
+    }
     let mut items = Vec::with_capacity(n.min(256));
     for _ in 0..n {
-        items.push(decode_mp_inner(src, pos, depth + 1)?);
+        items.push(decode_mp_inner(src, pos, depth + 1, nodes_left)?);
     }
     Ok(MsgPackVal::Array(items))
 }
 
-fn decode_mp_map(src: &[u8], pos: &mut usize, n: usize, depth: usize) -> Result<MsgPackVal, bool> {
+fn decode_mp_map(
+    src: &[u8],
+    pos: &mut usize,
+    n: usize,
+    depth: usize,
+    nodes_left: &mut usize,
+) -> Result<MsgPackVal, bool> {
+    if n.saturating_mul(2) > *nodes_left {
+        return Err(false);
+    }
     let mut pairs = Vec::with_capacity(n.min(64));
     for _ in 0..n {
-        let k = decode_mp_inner(src, pos, depth + 1)?;
-        let v = decode_mp_inner(src, pos, depth + 1)?;
+        let k = decode_mp_inner(src, pos, depth + 1, nodes_left)?;
+        let v = decode_mp_inner(src, pos, depth + 1, nodes_left)?;
         pairs.push((k, v));
     }
     Ok(MsgPackVal::Map(pairs))
@@ -2338,6 +2407,41 @@ mod tests {
         assert!(
             decode_fluent_frame(&MsgPackVal::Array(vec![MsgPackVal::Nil]), "d", 4096).is_none()
         );
+
+        // Regression for ASan fuzzer OOM: 24-deep nested Map-as-Map-key exponential escaping bomb
+        let mut bomb = vec![0x81; 24]; // fixmap(1) where key is another fixmap(1)
+        bomb.push(0xA1);
+        bomb.push(b'"');
+        bomb.extend(std::iter::repeat_n(0xC0, 24)); // nil value for each enclosing map
+        let MsgPackDecode::Ok(bomb_val, consumed) = decode_msgpack(&bomb) else {
+            panic!("nested map bomb should decode within depth=24");
+        };
+        assert_eq!(consumed, bomb.len());
+        let bomb_json = bomb_val.to_json_string();
+        assert!(
+            bomb_json.len() < 1024,
+            "nested map-as-key JSON amplified to {} bytes!",
+            bomb_json.len()
+        );
+        // Exercise all scalar + compound map key variants cleanly
+        let multi_key_map = MsgPackVal::Map(vec![
+            (MsgPackVal::Int(-5), MsgPackVal::Uint(1)),
+            (MsgPackVal::Bool(true), MsgPackVal::Bool(false)),
+            (MsgPackVal::Nil, MsgPackVal::Nil),
+            (MsgPackVal::Float(1.5), MsgPackVal::Float(f64::NAN)),
+            (MsgPackVal::Float(f64::INFINITY), MsgPackVal::Uint(0)),
+            (MsgPackVal::Bin(b"raw".to_vec()), MsgPackVal::Uint(2)),
+            (
+                MsgPackVal::Array(vec![MsgPackVal::Nil]),
+                MsgPackVal::Uint(3),
+            ),
+            (MsgPackVal::Map(vec![]), MsgPackVal::Uint(4)),
+            (MsgPackVal::Ext(7, vec![1]), MsgPackVal::Uint(5)),
+        ]);
+        let multi_json = multi_key_map.to_json_string();
+        assert!(multi_json.contains("\"[array]\":3"));
+        assert!(multi_json.contains("\"[map]\":4"));
+        assert!(multi_json.contains("\"ext:7\":5"));
 
         // Protobuf skip_proto_field for all 4 valid wire types + invalid wire type
         assert_eq!(skip_proto_field(&[0x05], 0, 0), Some(1));

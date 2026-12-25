@@ -1,0 +1,63 @@
+WB_WALL_MS=578
+WB_SINK_STATS={"spans":10088,"trace_batches":8,"metric_batches":500,"metric_datapoints":250000,"log_batches":52,"log_records":26,"log_bytes":8287,"raw_pii_leaks":0}
+=== TRACES ===
+{
+  "seed": 42,
+  "protocol": "http",
+  "total_traces_sent": 50000,
+  "total_spans_sent": 200000,
+  "total_batches_sent": 782,
+  "backpressure_retries": 0,
+  "failed_requests": 0,
+  "elapsed_ms": 67,
+  "throughput_spans_per_sec": 2985074.6,
+  "latency_p50_us": 609,
+  "latency_p95_us": 1190,
+  "latency_p99_us": 2445,
+  "latency_p999_us": 2932,
+  "expected_error_traces": 1019,
+  "recalled_error_traces": 0,
+  "error_recall_pct": 0.00,
+  "expected_slow_traces": 529,
+  "recalled_slow_traces": 0,
+  "slow_recall_pct": 0.00,
+  "sink_received_spans": 0,
+  "sink_received_unique_traces": 0,
+  "sink_received_metric_batches": 0,
+  "hot_span_reduction_pct": 100.00
+}
+=== SYSLOG ===
+{
+  "mode": "syslog-tcp",
+  "total_records_sent": 500000,
+  "elapsed_ms": 531,
+  "records_per_sec": 941619.6,
+  "failed_connections": 0,
+  "sink_received_records": 0,
+  "sink_received_bytes": 0,
+  "raw_pii_leaks": 0
+}
+=== HEC ===
+{
+  "mode": "splunk-hec",
+  "total_records_sent": 500000,
+  "elapsed_ms": 425,
+  "records_per_sec": 1176470.6,
+  "p99_us": 4443,
+  "failed_requests": 0,
+  "backpressure_retries": 438,
+  "sink_received_records": 0,
+  "sink_received_bytes": 0,
+  "raw_pii_leaks": 0
+}
+=== PROM_RW ===
+{
+  "mode": "prom-rw",
+  "total_samples_sent": 250000,
+  "elapsed_ms": 132,
+  "samples_per_sec": 1893939.4,
+  "p99_us": 5913,
+  "failed_requests": 0,
+  "backpressure_retries": 0,
+  "sink_received_datapoints": 0
+}

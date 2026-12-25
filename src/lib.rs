@@ -15,6 +15,7 @@ pub mod destinations;
 pub mod exporter;
 pub mod expr;
 pub mod framer;
+pub mod io_uring_transport;
 pub mod k8s_enrich;
 pub mod logs;
 pub mod lookup;
@@ -42,9 +43,14 @@ use std::process::ExitCode;
 /// Crate semantic version from `Cargo.toml`.
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");
 
-/// Returns the formatted single-line version banner including active TLS crypto provider.
+/// Returns the formatted single-line version banner including active TLS crypto provider
+/// and network transport backend.
 pub fn version_banner() -> String {
-    format!("hallow {VERSION} (crypto={})", tls::crypto_provider_name())
+    format!(
+        "hallow {VERSION} (crypto={}, transport={})",
+        tls::crypto_provider_name(),
+        io_uring_transport::transport_backend_name()
+    )
 }
 
 #[derive(Debug, Parser)]

@@ -1,0 +1,17 @@
+target	rc	executed_units	exec_per_sec	cov	ft	peak_rss_mb	elapsed_s
+fuzz_auth_jwt_saml	0	10000000	5252	2337	8916	656	1905
+fuzz_beats_lumberjack	0	10000000	5861	1006	5376	527	1710
+fuzz_event_tape_parsers	0	10000000	4631	4711	11251	570	2163
+fuzz_fluent_msgpack	71	6665030	1419	774	4653	2061	4697
+fuzz_http_intake_decoders	0	10000000	5324	2084	9433	443	1879
+fuzz_kafka_record_batch	0	10000000	4524	767	3030	398	2211
+fuzz_logs_wire_and_tokenizer	0	10000000	5494	780	4075	574	1821
+fuzz_metrics_wire_scanner	0	10000000	5621	451	1531	539	1780
+fuzz_netflow_ipfix	0	10000000	4777	512	2223	550	2095
+fuzz_otlp_json_and_avro	0	10000000	6297	1649	6154	565	1589
+fuzz_pii_and_expr	0	10000000	2091	6072	19457	727	4786
+fuzz_prom_rw_snappy	0	10000000	5440	275	954	458	1839
+fuzz_snmp_and_wef	0	10000000	5279	3075	16512	558	1895
+fuzz_splunk_s2s_decoder	0	10000000	5899	195	428	299	1699
+fuzz_syslog_parser	0	10000000	2914	972	6068	524	3435
+fuzz_trace_wire_scanner	0	10000000	5938	409	1632	567	1685

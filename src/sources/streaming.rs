@@ -365,7 +365,8 @@ fn extract_kafka_batch_records(records_bytes: &[u8]) -> (Vec<RawKafkaRecord>, Op
                 key: key_bytes.to_vec(),
                 val: val_bytes.to_vec(),
             });
-            max_offset = Some(max_offset.map_or(offset + 1, |m| m.max(offset + 1)));
+            let next_off = offset.saturating_add(1);
+            max_offset = Some(max_offset.map_or(next_off, |m| m.max(next_off)));
         }
 
         let batch_next = base_offset
@@ -512,6 +513,129 @@ async fn kafka_authenticate_plain<S: KafkaIo + ?Sized>(
     Ok(())
 }
 
+fn parse_kafka_metadata_partitions(resp: &[u8], p: &mut usize, topic_err: i16) -> Option<Vec<i32>> {
+    let parts_n = read_be_i32(resp, p)?;
+    if parts_n < 0 {
+        return None;
+    }
+    let mut parts = Vec::new();
+    for _ in 0..parts_n {
+        let perr = read_be_i16(resp, p)?;
+        let pid = read_be_i32(resp, p)?;
+        let _leader = read_be_i32(resp, p)?;
+        let rep_n = read_be_i32(resp, p)?;
+        if rep_n < 0 {
+            return None;
+        }
+        for _ in 0..rep_n {
+            let _ = read_be_i32(resp, p)?;
+        }
+        let isr_n = read_be_i32(resp, p)?;
+        if isr_n < 0 {
+            return None;
+        }
+        for _ in 0..isr_n {
+            let _ = read_be_i32(resp, p)?;
+        }
+        if topic_err == 0 && perr == 0 {
+            parts.push(pid);
+        }
+    }
+    Some(parts)
+}
+
+/// Parse a Kafka Metadata v1 response body (after the 4-byte correlation ID)
+/// into `(topic_name, healthy_partition_ids)` entries without unbounded loops.
+pub fn parse_kafka_metadata_response(resp: &[u8]) -> Vec<(String, Vec<i32>)> {
+    let mut p = 0usize;
+    let Some(brokers_n) = read_be_i32(resp, &mut p) else {
+        return Vec::new();
+    };
+    if brokers_n < 0 {
+        return Vec::new();
+    }
+    for _ in 0..brokers_n {
+        if read_be_i32(resp, &mut p).is_none()
+            || read_kafka_str(resp, &mut p).is_none()
+            || read_be_i32(resp, &mut p).is_none()
+            || read_kafka_str(resp, &mut p).is_none()
+        {
+            return Vec::new();
+        }
+    }
+    if read_be_i32(resp, &mut p).is_none() {
+        return Vec::new();
+    }
+    let Some(topics_n) = read_be_i32(resp, &mut p) else {
+        return Vec::new();
+    };
+    if topics_n < 0 {
+        return Vec::new();
+    }
+    let mut out = Vec::new();
+    for _ in 0..topics_n {
+        let Some(err) = read_be_i16(resp, &mut p) else {
+            break;
+        };
+        let Some(name_str) = read_kafka_str(resp, &mut p) else {
+            break;
+        };
+        let name = name_str.to_owned();
+        if resp.get(p).is_none() {
+            break;
+        }
+        p += 1; // is_internal
+        let Some(parts) = parse_kafka_metadata_partitions(resp, &mut p, err) else {
+            break;
+        };
+        if !parts.is_empty() {
+            out.push((name, parts));
+        }
+    }
+    out
+}
+
+/// Parse a Kafka `ListOffsets` v1 response body (after the 4-byte correlation ID)
+/// returning the resolved partition offset (or `0` on error/truncation).
+pub fn parse_kafka_list_offset_response(resp: &[u8]) -> i64 {
+    let mut p = 0usize;
+    let _topics_n = read_be_i32(resp, &mut p);
+    let _tname = read_kafka_str(resp, &mut p);
+    let _parts_n = read_be_i32(resp, &mut p);
+    let _pid = read_be_i32(resp, &mut p);
+    let err = read_be_i16(resp, &mut p).unwrap_or(-1);
+    let _ts = read_be_i64(resp, &mut p);
+    let off = read_be_i64(resp, &mut p).unwrap_or(0);
+    if err == 0 { off.max(0) } else { 0 }
+}
+
+/// Parse a Kafka Fetch v4 response body (after the 4-byte correlation ID)
+/// and return the raw `RecordBatch` bytes slice when error-free and non-empty.
+pub fn parse_kafka_fetch_response(resp: &[u8]) -> Option<&[u8]> {
+    let mut p = 0usize;
+    let _throttle = read_be_i32(resp, &mut p)?;
+    let _topics_n = read_be_i32(resp, &mut p)?;
+    let _tname = read_kafka_str(resp, &mut p)?;
+    let _parts_n = read_be_i32(resp, &mut p)?;
+    let _pid = read_be_i32(resp, &mut p)?;
+    let err = read_be_i16(resp, &mut p)?;
+    let _hwm = read_be_i64(resp, &mut p)?;
+    let _lso = read_be_i64(resp, &mut p)?;
+    let ab_n = read_be_i32(resp, &mut p)?;
+    if ab_n > 0 {
+        for _ in 0..ab_n {
+            let _ = read_be_i64(resp, &mut p)?;
+            let _ = read_be_i64(resp, &mut p)?;
+        }
+    }
+    let rec_len = read_be_i32(resp, &mut p)?;
+    if err != 0 || rec_len <= 0 {
+        return None;
+    }
+    let rlen = usize::try_from(rec_len).ok()?;
+    resp.get(p..p.checked_add(rlen)?)
+}
+
 async fn kafka_fetch_metadata<S: KafkaIo + ?Sized>(
     stream: &mut S,
     client_id: &str,
@@ -525,45 +649,7 @@ async fn kafka_fetch_metadata<S: KafkaIo + ?Sized>(
     }
     *corr += 1;
     let resp = kafka_rpc(stream, 3, 1, *corr, client_id, &body).await?;
-    let mut p = 0usize;
-    let brokers_n = read_be_i32(&resp, &mut p).unwrap_or(0);
-    for _ in 0..brokers_n {
-        let _node_id = read_be_i32(&resp, &mut p);
-        let _host = read_kafka_str(&resp, &mut p);
-        let _port = read_be_i32(&resp, &mut p);
-        let _rack = read_kafka_str(&resp, &mut p);
-    }
-    let _controller = read_be_i32(&resp, &mut p);
-    let topics_n = read_be_i32(&resp, &mut p).unwrap_or(0);
-    let mut out = Vec::new();
-    for _ in 0..topics_n {
-        let err = read_be_i16(&resp, &mut p).unwrap_or(-1);
-        let name = read_kafka_str(&resp, &mut p).unwrap_or("").to_owned();
-        let _is_internal = resp.get(p).copied();
-        p = p.saturating_add(1);
-        let parts_n = read_be_i32(&resp, &mut p).unwrap_or(0);
-        let mut parts = Vec::new();
-        for _ in 0..parts_n {
-            let perr = read_be_i16(&resp, &mut p).unwrap_or(-1);
-            let pid = read_be_i32(&resp, &mut p).unwrap_or(0);
-            let _leader = read_be_i32(&resp, &mut p);
-            let rep_n = read_be_i32(&resp, &mut p).unwrap_or(0);
-            for _ in 0..rep_n {
-                let _ = read_be_i32(&resp, &mut p);
-            }
-            let isr_n = read_be_i32(&resp, &mut p).unwrap_or(0);
-            for _ in 0..isr_n {
-                let _ = read_be_i32(&resp, &mut p);
-            }
-            if err == 0 && perr == 0 {
-                parts.push(pid);
-            }
-        }
-        if !parts.is_empty() {
-            out.push((name, parts));
-        }
-    }
-    Ok(out)
+    Ok(parse_kafka_metadata_response(&resp))
 }
 
 async fn kafka_list_offset<S: KafkaIo + ?Sized>(
@@ -583,15 +669,7 @@ async fn kafka_list_offset<S: KafkaIo + ?Sized>(
     body.extend_from_slice(&timestamp_sentinel.to_be_bytes());
     *corr += 1;
     let resp = kafka_rpc(stream, 2, 1, *corr, client_id, &body).await?;
-    let mut p = 0usize;
-    let _topics_n = read_be_i32(&resp, &mut p);
-    let _tname = read_kafka_str(&resp, &mut p);
-    let _parts_n = read_be_i32(&resp, &mut p);
-    let _pid = read_be_i32(&resp, &mut p);
-    let err = read_be_i16(&resp, &mut p).unwrap_or(-1);
-    let _ts = read_be_i64(&resp, &mut p);
-    let off = read_be_i64(&resp, &mut p).unwrap_or(0);
-    if err == 0 { Ok(off.max(0)) } else { Ok(0) }
+    Ok(parse_kafka_list_offset_response(&resp))
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -622,26 +700,7 @@ async fn kafka_fetch_partition<S: KafkaIo + ?Sized>(
     body.extend_from_slice(&max_bytes.to_be_bytes());
     *corr += 1;
     let resp = kafka_rpc(stream, 1, 4, *corr, client_id, &body).await?;
-    let mut p = 0usize;
-    let _throttle = read_be_i32(&resp, &mut p);
-    let _topics_n = read_be_i32(&resp, &mut p);
-    let _tname = read_kafka_str(&resp, &mut p);
-    let _parts_n = read_be_i32(&resp, &mut p);
-    let _pid = read_be_i32(&resp, &mut p);
-    let err = read_be_i16(&resp, &mut p).unwrap_or(-1);
-    let _hwm = read_be_i64(&resp, &mut p);
-    let _lso = read_be_i64(&resp, &mut p);
-    let ab_n = read_be_i32(&resp, &mut p).unwrap_or(0);
-    for _ in 0..ab_n.max(0) {
-        let _ = read_be_i64(&resp, &mut p);
-        let _ = read_be_i64(&resp, &mut p);
-    }
-    let rec_len = read_be_i32(&resp, &mut p).unwrap_or(0);
-    if err != 0 || rec_len <= 0 {
-        return Ok((0, None));
-    }
-    let rlen = usize::try_from(rec_len).unwrap_or(0);
-    let Some(records_slice) = resp.get(p..p.saturating_add(rlen)) else {
+    let Some(records_slice) = parse_kafka_fetch_response(&resp) else {
         return Ok((0, None));
     };
     Ok(decode_kafka_record_batches_with_registry(
@@ -2664,5 +2723,51 @@ mod tests {
         });
         assert_eq!(bodies[0], r#"{"msg":"hi"}"#);
         reg_srv.abort();
+    }
+
+    #[test]
+    fn kafka_parsers_handle_max_offset_and_hostile_wire_counts_without_overflow_or_hang() {
+        // 1. RecordBatch v2 with base_offset = i64::MAX must saturate next_offset instead of overflowing.
+        let rec = [0u8, 0, 0, 1, 2, b'x', 0]; // attr=0, ts_delta=0, off_delta=0, key=-1, val="x", 0 hdrs
+        let mut recs = Vec::new();
+        recs.push(u8::try_from(rec.len() * 2).unwrap());
+        recs.extend_from_slice(&rec);
+        let mut batch = Vec::new();
+        batch.extend_from_slice(&i64::MAX.to_be_bytes());
+        batch.extend_from_slice(&i32::try_from(49 + recs.len()).unwrap().to_be_bytes());
+        batch.extend_from_slice(&0i32.to_be_bytes()); // leader epoch
+        batch.push(2); // magic
+        batch.extend_from_slice(&0i32.to_be_bytes()); // crc
+        batch.extend_from_slice(&0i16.to_be_bytes()); // attributes
+        batch.extend_from_slice(&0i32.to_be_bytes()); // last_offset_delta
+        batch.extend_from_slice(&1_700_000_000_000i64.to_be_bytes());
+        batch.extend_from_slice(&1_700_000_000_000i64.to_be_bytes());
+        batch.extend_from_slice(&(-1i64).to_be_bytes());
+        batch.extend_from_slice(&(-1i16).to_be_bytes());
+        batch.extend_from_slice(&(-1i32).to_be_bytes());
+        batch.extend_from_slice(&1i32.to_be_bytes());
+        batch.extend_from_slice(&recs);
+
+        let mut enc = OtlpLogBatchEncoder::new("hallow.source.kafka");
+        let (cnt, next_off) = decode_kafka_record_batches(&batch, "t", 0, "kafka", &mut enc);
+        assert_eq!(cnt, 1);
+        assert_eq!(next_off, Some(i64::MAX));
+
+        // 2. Hostile Metadata response declaring i32::MAX brokers returns immediately.
+        assert!(parse_kafka_metadata_response(&i32::MAX.to_be_bytes()).is_empty());
+
+        // 3. Hostile Fetch response declaring i32::MAX aborted transactions returns None immediately.
+        let mut fetch = Vec::new();
+        fetch.extend_from_slice(&0i32.to_be_bytes()); // throttle
+        fetch.extend_from_slice(&1i32.to_be_bytes()); // topics_n
+        fetch.extend_from_slice(&1i16.to_be_bytes()); // tname len
+        fetch.push(b't');
+        fetch.extend_from_slice(&1i32.to_be_bytes()); // parts_n
+        fetch.extend_from_slice(&0i32.to_be_bytes()); // pid
+        fetch.extend_from_slice(&0i16.to_be_bytes()); // err
+        fetch.extend_from_slice(&0i64.to_be_bytes()); // hwm
+        fetch.extend_from_slice(&0i64.to_be_bytes()); // lso
+        fetch.extend_from_slice(&i32::MAX.to_be_bytes()); // hostile aborted_txns count
+        assert!(parse_kafka_fetch_response(&fetch).is_none());
     }
 }

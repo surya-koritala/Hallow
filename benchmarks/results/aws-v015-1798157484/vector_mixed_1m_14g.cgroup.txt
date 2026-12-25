@@ -1,0 +1,6 @@
+UNIT=vector-v015-m14
+RESULT=success
+CPU_NS=9356021000
+MEM_PEAK_BYTES=313565184
+oom 0
+oom_kill 0

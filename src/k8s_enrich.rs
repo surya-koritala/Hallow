@@ -132,7 +132,7 @@ pub struct K8sPodRecord {
 pub struct K8sPodIndex {
     records: Vec<K8sPodRecord>,
     by_ip: HashMap<String, usize>,
-    by_ns_pod: HashMap<(String, String), usize>,
+    by_ns_pod: HashMap<String, HashMap<String, usize>>,
     by_pod: HashMap<String, usize>,
 }
 
@@ -181,7 +181,9 @@ impl K8sPodIndex {
             if !rec.namespace.is_empty() && !rec.name.is_empty() {
                 index
                     .by_ns_pod
-                    .insert((rec.namespace.clone(), rec.name.clone()), idx);
+                    .entry(rec.namespace.clone())
+                    .or_default()
+                    .insert(rec.name.clone(), idx);
             }
             if !rec.name.is_empty() {
                 index.by_pod.entry(rec.name.clone()).or_insert(idx);
@@ -208,11 +210,12 @@ impl K8sPodIndex {
             .and_then(|&idx| self.records.get(idx))
     }
 
-    /// Look up a pod record by exact `(namespace, pod)` pair.
+    /// Look up a pod record by exact `(namespace, pod)` pair (zero heap allocations).
     #[inline]
     pub fn lookup_by_ns_pod(&self, namespace: &str, pod: &str) -> Option<&K8sPodRecord> {
         self.by_ns_pod
-            .get(&(namespace.trim().to_owned(), pod.trim().to_owned()))
+            .get(namespace.trim())
+            .and_then(|pods| pods.get(pod.trim()))
             .and_then(|&idx| self.records.get(idx))
     }
 
@@ -254,14 +257,16 @@ impl K8sPodIndex {
         if self.is_empty() || tape.event(event_idx).is_none_or(|ev| ev.dropped) {
             return false;
         }
-        let matched = self.match_event(
+        let Some(rec_idx) = self.match_event_idx(
             tape,
             event_idx,
             ip_field.as_bytes(),
             pod_field.as_bytes(),
             ns_field.as_bytes(),
-        );
-        let Some(rec) = matched.cloned() else {
+        ) else {
+            return false;
+        };
+        let Some(rec) = self.records.get(rec_idx) else {
             return false;
         };
         let include_all_labels = include_labels.iter().any(|l| l == "*");
@@ -270,7 +275,7 @@ impl K8sPodIndex {
             tape,
             event_idx,
             prefix.as_bytes(),
-            &rec,
+            rec,
             include_all_labels,
             include_labels,
             &mut kbuf,
@@ -315,19 +320,19 @@ impl K8sPodIndex {
         enriched_any
     }
 
-    fn match_event(
+    fn match_event_idx(
         &self,
         tape: &EventTape,
         event_idx: usize,
         ip_key: &[u8],
         pod_key: &[u8],
         ns_key: &[u8],
-    ) -> Option<&K8sPodRecord> {
+    ) -> Option<usize> {
         if !ip_key.is_empty()
             && let Some(ip) = tape_trimmed_str(tape, event_idx, ip_key)
-            && let Some(rec) = self.lookup_by_ip(ip)
+            && let Some(&idx) = self.by_ip.get(ip.trim())
         {
-            return Some(rec);
+            return Some(idx);
         }
 
         let pod = (!pod_key.is_empty())
@@ -338,12 +343,15 @@ impl K8sPodIndex {
             .flatten();
 
         if let (Some(ns_val), Some(pod_val)) = (ns, pod)
-            && let Some(rec) = self.lookup_by_ns_pod(ns_val, pod_val)
+            && let Some(&idx) = self
+                .by_ns_pod
+                .get(ns_val.trim())
+                .and_then(|pods| pods.get(pod_val.trim()))
         {
-            return Some(rec);
+            return Some(idx);
         }
         if let Some(pod_val) = pod {
-            return self.lookup_by_pod_name(pod_val);
+            return self.by_pod.get(pod_val.trim()).copied();
         }
         None
     }

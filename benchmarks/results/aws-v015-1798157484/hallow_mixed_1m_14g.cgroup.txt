@@ -1,0 +1,50 @@
+hallow_pii_events_scanned_total 1000000
+hallow_pii_fields_scanned_total 1000000
+hallow_pii_redactions_total 2000000
+hallow_pii_fields_dropped_total 0
+hallow_source_events_total{source="syslog"} 500000
+hallow_source_events_total{source="splunk_hec"} 500000
+hallow_source_events_total{source="datadog_logs"} 0
+hallow_source_events_total{source="datadog_series"} 0
+hallow_source_events_total{source="elastic_bulk"} 0
+hallow_source_events_total{source="loki"} 0
+hallow_source_events_total{source="webhook"} 0
+hallow_source_events_total{source="prom_rw"} 0
+hallow_source_events_total{source="statsd"} 0
+hallow_source_events_total{source="fluent"} 0
+hallow_source_events_total{source="splunk_s2s"} 0
+hallow_source_events_total{source="netflow"} 0
+hallow_source_events_total{source="kafka"} 0
+hallow_source_events_total{source="beats"} 0
+hallow_source_events_total{source="kinesis"} 0
+hallow_source_events_total{source="pubsub"} 0
+hallow_source_events_total{source="nats"} 0
+hallow_source_events_total{source="influx_graphite"} 0
+hallow_source_events_total{source="gelf"} 0
+hallow_source_events_total{source="snmp"} 0
+hallow_source_events_total{source="wef"} 0
+hallow_source_events_total{source="s3_sqs"} 0
+hallow_source_events_total{source="files"} 0
+hallow_source_events_total{source="collectors"} 0
+hallow_dest_events_sent_total{dest="dest_clickhouse_rb",kind="clickhouse"} 1000000
+hallow_dest_batches_sent_total{dest="dest_clickhouse_rb",kind="clickhouse"} 2089
+hallow_dest_bytes_sent_total{dest="dest_clickhouse_rb",kind="clickhouse"} 100277780
+hallow_dest_failures_total{dest="dest_clickhouse_rb",kind="clickhouse"} 0
+hallow_dest_dlq_written_total{dest="dest_clickhouse_rb",kind="clickhouse"} 0
+hallow_dest_dlq_replayed_total{dest="dest_clickhouse_rb",kind="clickhouse"} 0
+hallow_dest_failovers_total{dest="dest_clickhouse_rb",kind="clickhouse"} 0
+hallow_dest_backpressure_drops_total{dest="dest_clickhouse_rb",kind="clickhouse"} 0
+hallow_dest_events_sent_total{dest="dest_splunk_hec",kind="splunk_hec"} 1000000
+hallow_dest_batches_sent_total{dest="dest_splunk_hec",kind="splunk_hec"} 2089
+hallow_dest_bytes_sent_total{dest="dest_splunk_hec",kind="splunk_hec"} 175277780
+hallow_dest_failures_total{dest="dest_splunk_hec",kind="splunk_hec"} 0
+hallow_dest_dlq_written_total{dest="dest_splunk_hec",kind="splunk_hec"} 0
+hallow_dest_dlq_replayed_total{dest="dest_splunk_hec",kind="splunk_hec"} 0
+hallow_dest_failovers_total{dest="dest_splunk_hec",kind="splunk_hec"} 0
+hallow_dest_backpressure_drops_total{dest="dest_splunk_hec",kind="splunk_hec"} 0
+UNIT=hallow-v015-m14
+RESULT=success
+CPU_NS=3133885000
+MEM_PEAK_BYTES=348135424
+oom 0
+oom_kill 0

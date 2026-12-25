@@ -1,0 +1,11 @@
+{{- if and .Values.leader.enabled .Values.leader.configToml }}
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: {{ include "hallow.leaderFullname" . }}-config
+  labels:
+    {{- include "hallow.leaderLabels" . | nindent 4 }}
+data:
+  leader.toml: |
+{{ .Values.leader.configToml | trim | indent 4 }}
+{{- end }}
