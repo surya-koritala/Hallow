@@ -1,0 +1,263 @@
+import { createSignal, Show } from 'solid-js';
+import { DataTable } from '../components/DataTable';
+import {
+  FUZZ_TARGET_ROWS,
+  LIVE_BUGS_FIXED,
+  LIVE_E2E_ROWS,
+  SOAK_CHECKPOINTS,
+} from '../data/benchmarks';
+import { REPO_URL } from '../data/snippets';
+
+export function ProofPage() {
+  const [showAllFuzz, setShowAllFuzz] = createSignal(false);
+
+  return (
+    <article class="doc-article">
+      <header class="page-hero">
+        <div class="eyebrow">Verification &amp; Transparency · Zero Unverified Claims</div>
+        <h1 class="page-title">Verified Proof &amp; Security Ledger</h1>
+        <p class="page-lead">
+          Every number on this site comes directly from reproducible test suites, AddressSanitizer fuzzing campaigns,
+          real vendor container runs, real AWS cloud E2E tests, and published EC2 Graviton3 reports—including every bug
+          those campaigns caught and fixed.
+        </p>
+      </header>
+
+      <section class="doc-section" id="security-fuzzing">
+        <h2>Security Hardening &amp; 160M-Run ASan Fuzzing</h2>
+        <div class="ledger-grid">
+          <div class="ledger-item">
+            <span class="ledger-label">Memory Safety</span>
+            <strong class="ledger-value"><code>#![forbid(unsafe_code)]</code></strong>
+            <p>Enforced at crate root (<code>src/main.rs</code> &amp; <code>src/lib.rs</code>) with zero C dependencies in default build.</p>
+          </div>
+          <div class="ledger-item">
+            <span class="ledger-label">Hot-Path Allocations</span>
+            <strong class="ledger-value">0 B steady-state</strong>
+            <p>Verified by counting allocator across all 6 phases: <code>EventTape</code>, <code>PiiFirewall</code>, Drain, HLL, K8s index, and <code>Hallow-QL</code>.</p>
+          </div>
+          <div class="ledger-item">
+            <span class="ledger-label">Test Coverage Gate</span>
+            <strong class="ledger-value">95%+ line coverage</strong>
+            <p>Enforced by <code>./scripts/check.sh</code> (<code>cargo-llvm-cov</code>) + live container E2E gate on every pull request.</p>
+          </div>
+          <div class="ledger-item">
+            <span class="ledger-label">Compliance &amp; Supply Chain</span>
+            <strong class="ledger-value">FIPS 140-3 · Cosign · SLSA · SBOM</strong>
+            <p>Optional <code>--features fips</code> (<code>aws-lc-rs</code>) plus signed releases, SLSA provenance, and CycloneDX SBOMs.</p>
+          </div>
+        </div>
+
+        <h3>16-Target Untrusted Parser ASan <code>libFuzzer</code> Campaign</h3>
+        <p>
+          Every untrusted network and text parser ran <strong>10,000,000 AddressSanitizer <code>libFuzzer</code>{' '}
+          executions</strong> (<code>-max_len=4096 -timeout=10 -rss_limit_mb=2048</code>) on AWS Graviton3 Linux ARM64 ={' '}
+          <strong>160,000,000 total runs, 0 crashes</strong>. Fuzzing caught and fixed <strong>4 real parser bugs</strong>{' '}
+          before release (each locked with regression tests):
+        </p>
+        <ul class="bullet-list">
+          <li>
+            <strong>WEF XML UTF-8 char-boundary panic</strong> (<code>src/sources/extra_protocols.rs</code>): enforced{' '}
+            <code>b[..19].is_ascii()</code> before timestamp slicing.
+          </li>
+          <li>
+            <strong>Kafka <code>RecordBatch v2</code> <code>i64::MAX</code> overflow</strong> (
+            <code>src/sources/streaming.rs</code>): replaced unchecked increment with <code>saturating_add(1)</code>.
+          </li>
+          <li>
+            <strong>Kafka malformed EOF unbounded loop</strong> (<code>src/sources/streaming.rs</code>): bails
+            immediately on negative count or EOF.
+          </li>
+          <li>
+            <strong>Fluentd MessagePack exponential nested-map-key JSON OOM</strong> (
+            <code>src/sources/wire_protocols.rs</code>): caught at run 6,665,030 (<code>2,061 MiB</code> RSS on a
+            2,317-byte payload); fixed with non-recursive key rendering, <code>256 KiB</code> output cap, and{' '}
+            <code>16,384</code> node budget—reproducer dropped to <strong>1 ms</strong> and post-fix 10M run passed with{' '}
+            <code>0</code> crashes.
+          </li>
+        </ul>
+
+        <div class="expand-bar">
+          <button type="button" class="btn-secondary btn-sm" onClick={() => setShowAllFuzz(!showAllFuzz())}>
+            {showAllFuzz() ? 'Hide 16-target fuzz table' : 'Inspect all 16 fuzz targets (160M runs)'}
+          </button>
+        </div>
+
+        <Show when={showAllFuzz()}>
+          <DataTable id="fuzz-table-caption" caption="16-target ASan libFuzzer campaign results (160M total runs)" dense>
+            <thead>
+              <tr>
+                <th scope="col">Fuzz Target</th>
+                <th scope="col">Protocol / Parser Coverage</th>
+                <th scope="col" class="num">Exec/s</th>
+                <th scope="col" class="num">Peak RSS</th>
+                <th scope="col">Result</th>
+              </tr>
+            </thead>
+            <tbody>
+              {FUZZ_TARGET_ROWS.map((row) => (
+                <tr>
+                  <th scope="row"><code>{row.target}</code></th>
+                  <td>{row.coverage}</td>
+                  <td class="num">{row.execPerSec}</td>
+                  <td class="num">{row.peakRss}</td>
+                  <td><span class="pill-ok">{row.result}</span></td>
+                </tr>
+              ))}
+            </tbody>
+          </DataTable>
+        </Show>
+      </section>
+
+      <section class="doc-section" id="live-ecosystem">
+        <h2>Real Live Ecosystem &amp; AWS Cloud E2E (v0.17.0)</h2>
+        <p>
+          Executed live against official upstream/downstream vendor Docker containers and real AWS cloud services (
+          <code>us-east-2</code>)—zero mocks, zero skipped assertions. Full report:{' '}
+          <a
+            href={`${REPO_URL}/blob/main/benchmarks/results/v0.17-live-ecosystem-and-aws-e2e.md`}
+            target="_blank"
+            rel="noreferrer"
+          >
+            benchmarks/results/v0.17-live-ecosystem-and-aws-e2e.md
+          </a>
+          .
+        </p>
+
+        <DataTable id="live-e2e-caption" caption="v0.17.0 real vendor container and AWS cloud end-to-end verification" dense>
+          <thead>
+            <tr>
+              <th scope="col">Suite</th>
+              <th scope="col">Real Vendor / AWS Stack</th>
+              <th scope="col">Wire Protocol &amp; Scenario</th>
+              <th scope="col">Measured Proof</th>
+            </tr>
+          </thead>
+          <tbody>
+            {LIVE_E2E_ROWS.map((row) => (
+              <tr>
+                <th scope="row">{row.category}</th>
+                <td>{row.stack}</td>
+                <td>{row.protocol}</td>
+                <td><strong>{row.measured}</strong></td>
+              </tr>
+            ))}
+          </tbody>
+        </DataTable>
+      </section>
+
+      <section class="doc-section" id="bugs-caught">
+        <h2>Six Genuine Production Bugs Caught &amp; Fixed by Live Testing</h2>
+        <p>
+          Running against real vendor wire stacks and AWS APIs uncovered six genuine production bugs that unit tests
+          missed. All six were fixed and locked permanently into our CI live container gate (
+          <code>scripts/ci_live_container_e2e.sh</code>).
+        </p>
+
+        <DataTable id="bugs-caught-caption" caption="Six real bugs uncovered by live vendor and AWS testing" dense>
+          <thead>
+            <tr>
+              <th scope="col">#</th>
+              <th scope="col">Bug Exposed by Live Vendor / AWS</th>
+              <th scope="col">File(s) Fixed</th>
+            </tr>
+          </thead>
+          <tbody>
+            {LIVE_BUGS_FIXED.map((b) => (
+              <tr>
+                <th scope="row">{b.num}</th>
+                <td>{b.summary}</td>
+                <td><code>{b.file}</code></td>
+              </tr>
+            ))}
+          </tbody>
+        </DataTable>
+      </section>
+
+      <section class="doc-section" id="aws-benchmarks">
+        <h2>AWS Graviton3 Benchmarks &amp; 1-Hour Sustained Soak</h2>
+        <div class="ledger-grid three-col">
+          <div class="ledger-item">
+            <span class="ledger-label">Mixed Enterprise Shootout (v0.15)</span>
+            <strong class="ledger-value">2.53M in-ev/s</strong>
+            <p>
+              5.06M out-ev/s across ClickHouse <code>RowBinary</code> + Splunk HEC · <code>3.10 s</code> CPU ·{' '}
+              <code>$0.18/TB</code> · <code>0</code> PII leaks.
+            </p>
+          </div>
+          <div class="ledger-item">
+            <span class="ledger-label">Silicon OTLP Burst (v0.6)</span>
+            <strong class="ledger-value">12.05M spans/s</strong>
+            <p>
+              HTTP Zstd reusable <code>DCtx</code> (<code>83 ms</code>), <code>10.00M</code> spans/s Gzip,{' '}
+              <code>6.54M</code> spans/s gRPC · <code>100.0%</code> error recall · <code>92.1%</code> hot cut.
+            </p>
+          </div>
+          <div class="ledger-item">
+            <span class="ledger-label">1-Hour 512 MiB Soak (v0.15)</span>
+            <strong class="ledger-value">490.97M events</strong>
+            <p>
+              <code>3,609 s</code> (1,693 waves, <code>0</code> failures) · <code>+0.68 MiB/hr</code> RSS drift ·{' '}
+              <code>148.92 GB → 4.31 GB</code> Parquet (<code>34.55×</code>) · <code>0</code> OOMs.
+            </p>
+          </div>
+        </div>
+
+        <h3>1-Hour Sustained Mixed-Pipeline <code>VmRSS</code> Checkpoints (<code>MemoryMax=512M</code>, <code>MemorySwapMax=0</code>)</h3>
+        <DataTable id="soak-table-caption" caption="1-hour sustained soak VmRSS and cumulative event checkpoints" dense>
+          <thead>
+            <tr>
+              <th scope="col">Elapsed</th>
+              <th scope="col" class="num">Process VmRSS</th>
+              <th scope="col" class="num">cgroup memory.current</th>
+              <th scope="col" class="num">OTLP Spans</th>
+              <th scope="col" class="num">Syslog + HEC Logs</th>
+              <th scope="col" class="num">PromRW Samples</th>
+              <th scope="col" class="num">Cold Parquet Logs</th>
+            </tr>
+          </thead>
+          <tbody>
+            {SOAK_CHECKPOINTS.map((row, idx) => (
+              <tr class={idx === SOAK_CHECKPOINTS.length - 1 ? 'row-highlight' : ''}>
+                <th scope="row">{row.elapsed}</th>
+                <td class="num">{row.vmRss}</td>
+                <td class="num">{row.cgroupCurrent}</td>
+                <td class="num">{row.spans}</td>
+                <td class="num">{row.logs}</td>
+                <td class="num">{row.promRw}</td>
+                <td class="num">{row.coldLogs}</td>
+              </tr>
+            ))}
+          </tbody>
+        </DataTable>
+
+        <p class="section-foot">
+          Published AWS reports:{' '}
+          <a
+            href={`${REPO_URL}/blob/main/benchmarks/results/v0.15-aws-mixed-shootout.md`}
+            target="_blank"
+            rel="noreferrer"
+          >
+            v0.15 Mixed Shootout &amp; 1-Hr Soak
+          </a>{' '}
+          ·{' '}
+          <a
+            href={`${REPO_URL}/blob/main/benchmarks/results/v0.6-silicon-shootout.md`}
+            target="_blank"
+            rel="noreferrer"
+          >
+            v0.6 12M Spans/s Silicon Shootout
+          </a>{' '}
+          ·{' '}
+          <a
+            href={`${REPO_URL}/blob/main/benchmarks/results/v0.17-live-ecosystem-and-aws-e2e.md`}
+            target="_blank"
+            rel="noreferrer"
+          >
+            v0.17 Live Ecosystem &amp; AWS E2E
+          </a>
+        </p>
+      </section>
+    </article>
+  );
+}

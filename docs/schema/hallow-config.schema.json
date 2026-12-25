@@ -1,0 +1,2353 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://surya-koritala.github.io/Hallow/schema/hallow-config.schema.json",
+  "title": "Hallow Configuration",
+  "description": "Declarative TOML configuration schema for Hallow, the ultra-fast Rust telemetry router, tail-sampler, cardinality firewall, PII redaction engine, and lossless Zstd Parquet archiver.",
+  "type": "object",
+  "additionalProperties": false,
+  "properties": {
+    "logging": {
+      "$ref": "#/$defs/LoggingConfig",
+      "description": "Structured JSON operational logging emitted to stderr (live-reloadable)."
+    },
+    "ingress": {
+      "$ref": "#/$defs/IngressConfig",
+      "description": "OTLP gRPC (:4317), OTLP HTTP (:4318), and admin (:9090) network listeners, memory limits, CPU sharding, and inbound TLS/mTLS."
+    },
+    "arena": {
+      "$ref": "#/$defs/ArenaConfig",
+      "description": "Fixed-memory pre-allocated trace slab arena and tail-sampling decision windows."
+    },
+    "sampling": {
+      "$ref": "#/$defs/SamplingConfig",
+      "description": "Tail-sampling policy for error preservation, slow-trace retention, probabilistic sampling, and adaptive EMA rate budgeting (live-reloadable)."
+    },
+    "red_metrics": {
+      "$ref": "#/$defs/RedMetricsConfig",
+      "description": "Pre-sampling 100% span-to-RED-metrics (Rate, Errors, Duration) aggregator."
+    },
+    "hot_export": {
+      "$ref": "#/$defs/HotExportConfig",
+      "description": "Default hot OTLP downstream exporter with per-signal overrides and optional CRC-32 disk WAL."
+    },
+    "cold_tap": {
+      "$ref": "#/$defs/ColdTapConfig",
+      "description": "Decoupled 100% lossless cold Zstd Parquet archival tap to local disk or S3/R2/GCS/Azure object storage."
+    },
+    "cardinality": {
+      "$ref": "#/$defs/CardinalityConfig",
+      "description": "Lock-free fixed-memory HyperLogLog OTLP metrics cardinality firewall."
+    },
+    "logs": {
+      "$ref": "#/$defs/LogsConfig",
+      "description": "Fixed-memory SIMD Drain log-template folding engine for log-storm suppression."
+    },
+    "cluster": {
+      "$ref": "#/$defs/ClusterConfig",
+      "description": "Built-in single-tier trace_id Maglev consistent-hash peer ring for horizontal tail-sampling."
+    },
+    "pii": {
+      "$ref": "#/$defs/PiiConfig",
+      "description": "Single-pass multi-pattern PII & compliance firewall supporting masking, salted SHA-256 hashing, NIST SP 800-38G FF1 format-preserving encryption, and field dropping (live-reloadable)."
+    },
+    "lookups": {
+      "$ref": "#/$defs/LookupsConfig",
+      "description": "Zero-copy enrichment tables: CSV arenas, MaxMind GeoIP2 MMDBs, Threat-Intel IOC feeds, Kubernetes pod metadata, cloud instance metadata, and async Redis/HTTP lookup connectors (live-reloadable)."
+    },
+    "pipelines": {
+      "$ref": "#/$defs/PipelinesConfig",
+      "description": "Compiled zero-allocation transform pipelines, conditional routing, metrics-from-logs, stateful rollups, and OCSF/ECS/CIM normalization (live-reloadable)."
+    },
+    "sources": {
+      "$ref": "#/$defs/SourcesConfig",
+      "description": "Enterprise non-OTLP telemetry source connectors normalizing directly into Hallow's OTLP pipelines (zero-downtime reloadable)."
+    },
+    "destinations": {
+      "$ref": "#/$defs/DestinationsConfig",
+      "description": "Multi-destination fan-out, weighted pools, failover, per-destination disk WAL, circuit breakers, and Dead-Letter Queue (DLQ) sinks."
+    },
+    "control_plane": {
+      "$ref": "#/$defs/ControlPlaneConfig",
+      "description": "Worker fleet control-plane attachment, signed bundle sync, embedded Web Console toggle, and live data capture ring buffer."
+    },
+    "io_uring": {
+      "$ref": "#/$defs/IoUringConfig",
+      "description": "Optional Linux io_uring registered-buffer network transport settings (requires Linux builds compiled with --features io-uring)."
+    }
+  },
+  "$defs": {
+    "ByteSize": {
+      "description": "Non-negative byte count as an integer or human-readable string (units: B, KiB/KB/K, MiB/MB/M, GiB/GB/G, e.g. \"512MiB\", \"64KiB\", \"2GiB\").",
+      "oneOf": [
+        {
+          "type": "integer",
+          "minimum": 0
+        },
+        {
+          "type": "string",
+          "pattern": "^\\s*[0-9]+\\s*(B|b|KiB|KB|kib|kb|K|k|MiB|MB|mib|mb|M|m|GiB|GB|gib|gb|G|g)?\\s*$"
+        }
+      ]
+    },
+    "HumanDuration": {
+      "description": "Human-readable duration string with unit suffix ms, s, m, or h (e.g. \"500ms\", \"10s\", \"5m\", \"1h\").",
+      "type": "string",
+      "pattern": "^\\s*[0-9]+\\s*(ms|s|m|h)\\s*$"
+    },
+    "ServerTlsConfig": {
+      "description": "Inbound pure-Rust TLS and optional mutual TLS (mTLS) listener settings.",
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "enabled": {
+          "type": "boolean",
+          "default": false,
+          "description": "Enable TLS on the associated listener."
+        },
+        "cert_path": {
+          "type": "string",
+          "default": "",
+          "description": "Path to PEM-encoded X.509 server certificate chain file."
+        },
+        "key_path": {
+          "type": "string",
+          "default": "",
+          "description": "Path to PEM-encoded server private key file (PKCS#8, RSA, or EC)."
+        },
+        "client_ca_path": {
+          "type": "string",
+          "default": "",
+          "description": "Optional PEM-encoded client CA bundle path; when set, enforces strict mutual TLS (mTLS)."
+        }
+      }
+    },
+    "ClientTlsConfig": {
+      "description": "Outbound pure-Rust client TLS and optional mTLS credentials.",
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "ca_path": {
+          "type": "string",
+          "default": "",
+          "description": "Optional custom PEM CA certificate path added alongside Mozilla WebPKI roots."
+        },
+        "cert_path": {
+          "type": "string",
+          "default": "",
+          "description": "Optional PEM client certificate chain file path for outbound mTLS (must be paired with key_path)."
+        },
+        "key_path": {
+          "type": "string",
+          "default": "",
+          "description": "Optional PEM client private key file path for outbound mTLS (must be paired with cert_path)."
+        }
+      }
+    },
+    "LoggingConfig": {
+      "description": "Structured JSON operational logging configuration ([logging]).",
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "level": {
+          "type": "string",
+          "enum": ["off", "error", "warn", "info", "debug"],
+          "default": "info",
+          "description": "Minimum structured JSON log severity emitted to stderr."
+        },
+        "rate_limit_interval": {
+          "$ref": "#/$defs/HumanDuration",
+          "default": "1s",
+          "description": "Minimum interval between repeated hot-path failure warnings (<= 300s)."
+        }
+      }
+    },
+    "IngressConfig": {
+      "description": "OTLP ingress and admin listener configuration ([ingress]).",
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "grpc_addr": {
+          "type": "string",
+          "default": "0.0.0.0:4317",
+          "description": "Socket address (ip:port) for OTLP gRPC ingress."
+        },
+        "http_addr": {
+          "type": "string",
+          "default": "0.0.0.0:4318",
+          "description": "Socket address (ip:port) for OTLP HTTP/JSON/Protobuf ingress."
+        },
+        "admin_addr": {
+          "type": "string",
+          "default": "127.0.0.1:9090",
+          "description": "Socket address (ip:port) for /metrics, /healthz, /readyz, /-/reload, Control Plane UI, and /api/v1/* endpoints."
+        },
+        "max_request_bytes": {
+          "$ref": "#/$defs/ByteSize",
+          "default": "16MiB",
+          "description": "Maximum accepted compressed HTTP/gRPC request body size (64KiB..=128MiB)."
+        },
+        "max_decompressed_bytes": {
+          "$ref": "#/$defs/ByteSize",
+          "default": "64MiB",
+          "description": "Maximum allowed decompressed request size preventing gzip/zstd zip bombs (>= max_request_bytes and <= 256MiB)."
+        },
+        "ingest_queue_capacity": {
+          "type": "integer",
+          "minimum": 64,
+          "maximum": 1048576,
+          "default": 4096,
+          "description": "Bounded in-flight batch queue capacity between ingress listeners and engine shards."
+        },
+        "max_ingest_queue_bytes": {
+          "$ref": "#/$defs/ByteSize",
+          "default": "32MiB",
+          "description": "Hard byte budget across queued ingress batches (>= max_request_bytes and <= 512MiB)."
+        },
+        "engine_shards": {
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 64,
+          "default": 0,
+          "description": "Number of shared-nothing per-core engine shards (0 = auto-detect available CPU cores)."
+        },
+        "reuse_port": {
+          "type": "boolean",
+          "default": true,
+          "description": "Enable kernel SO_REUSEPORT multi-accept listeners on gRPC and HTTP ingress ports."
+        },
+        "pin_shard_cores": {
+          "type": "boolean",
+          "default": true,
+          "description": "Pin each dedicated OS trace-shard thread to a physical CPU core for L1/L2 cache locality."
+        },
+        "shutdown_grace_period": {
+          "$ref": "#/$defs/HumanDuration",
+          "default": "5s",
+          "description": "Graceful HTTP/2 GOAWAY and HTTP/1.1 keep-alive connection drain timeout on SIGTERM (50ms..=60s)."
+        },
+        "admin_auth_token": {
+          "type": "string",
+          "default": "",
+          "description": "Optional literal Bearer token protecting POST /-/reload (prefer admin_auth_token_env in production)."
+        },
+        "admin_auth_token_env": {
+          "type": "string",
+          "default": "",
+          "description": "Environment variable name supplying the Bearer token protecting POST /-/reload."
+        },
+        "tls": {
+          "$ref": "#/$defs/ServerTlsConfig",
+          "description": "Inbound TLS / mutual TLS (mTLS) configuration for OTLP gRPC and HTTP listeners."
+        }
+      }
+    },
+    "ArenaConfig": {
+      "description": "Fixed-memory trace slab arena configuration ([arena]).",
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "max_trace_mem": {
+          "$ref": "#/$defs/ByteSize",
+          "default": "512MiB",
+          "description": "Hard pre-allocated slab memory ceiling for buffered in-flight traces (16MiB..=64GiB)."
+        },
+        "decision_wait": {
+          "$ref": "#/$defs/HumanDuration",
+          "default": "10s",
+          "description": "How long to buffer trace spans before evaluating tail-sampling decisions (100ms..=300s)."
+        },
+        "late_span_window": {
+          "$ref": "#/$defs/HumanDuration",
+          "default": "5s",
+          "description": "Grace window for remembering sampling decisions for late-arriving spans (<= 300s)."
+        },
+        "evict_watermark": {
+          "type": "number",
+          "minimum": 0.5,
+          "maximum": 0.95,
+          "default": 0.85,
+          "description": "Slab utilization ratio triggering oldest-trace eviction."
+        },
+        "target_watermark": {
+          "type": "number",
+          "minimum": 0.3,
+          "maximum": 0.95,
+          "default": 0.75,
+          "description": "Slab utilization ratio eviction drains down to (must be strictly less than evict_watermark)."
+        },
+        "max_single_span_bytes": {
+          "$ref": "#/$defs/ByteSize",
+          "default": "256KiB",
+          "description": "Maximum allowed encoded byte size of any single span (4KiB..=4MiB and <= max_trace_mem / 16)."
+        },
+        "max_spans_per_trace": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 1000000,
+          "default": 10000,
+          "description": "Hard cap on buffered spans per individual trace_id."
+        }
+      }
+    },
+    "SamplingConfig": {
+      "description": "Tail-sampling policy configuration ([sampling], live-reloadable).",
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "keep_errors": {
+          "type": "boolean",
+          "default": true,
+          "description": "Always retain 100% of traces containing any span with OTLP StatusCode::ERROR."
+        },
+        "keep_http_5xx": {
+          "type": "boolean",
+          "default": true,
+          "description": "Always retain 100% of traces containing an HTTP 5xx status code."
+        },
+        "latency_threshold": {
+          "$ref": "#/$defs/HumanDuration",
+          "default": "2s",
+          "description": "Always retain 100% of traces whose total duration meets or exceeds this threshold (1ms..=3600s)."
+        },
+        "probabilistic_rate": {
+          "type": "number",
+          "minimum": 0.0,
+          "maximum": 1.0,
+          "default": 0.05,
+          "description": "Baseline deterministic sampling probability for healthy fast traces when target_traces_per_sec = 0."
+        },
+        "target_traces_per_sec": {
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 10000000,
+          "default": 0,
+          "description": "Per-route EMA adaptive trace budget in traces/sec (0 disables adaptive budgeting and uses probabilistic_rate)."
+        }
+      }
+    },
+    "RedMetricsConfig": {
+      "description": "Pre-sampling 100% span-to-RED-metrics configuration ([red_metrics]).",
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "enabled": {
+          "type": "boolean",
+          "default": true,
+          "description": "Compute 100% accurate Rate, Error, and Duration metrics from every span prior to tail-sampling."
+        },
+        "flush_interval": {
+          "$ref": "#/$defs/HumanDuration",
+          "default": "10s",
+          "description": "Interval between exported OTLP RED metric flushes (1s..=300s)."
+        },
+        "max_series": {
+          "type": "integer",
+          "minimum": 64,
+          "maximum": 1000000,
+          "default": 10000,
+          "description": "Hard cardinality ceiling on distinct (service, operation) RED metric series."
+        }
+      }
+    },
+    "ExportProtocol": {
+      "type": "string",
+      "enum": ["grpc", "http"],
+      "default": "grpc",
+      "description": "Outbound OTLP wire protocol (grpc or http)."
+    },
+    "SignalExportOverride": {
+      "description": "Optional per-signal downstream OTLP export override inheriting omitted fields from [hot_export].",
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "endpoint": {
+          "type": "string",
+          "description": "Downstream http:// or https:// OTLP endpoint URL override."
+        },
+        "protocol": {
+          "$ref": "#/$defs/ExportProtocol"
+        },
+        "headers": {
+          "type": "object",
+          "additionalProperties": { "type": "string" },
+          "description": "Custom HTTP/gRPC metadata headers sent with outbound export requests."
+        },
+        "timeout": {
+          "$ref": "#/$defs/HumanDuration",
+          "description": "Per-request export timeout override (100ms..=60s)."
+        },
+        "max_retries": {
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 20,
+          "description": "Maximum retry attempts on transient downstream errors."
+        },
+        "tls": {
+          "$ref": "#/$defs/ClientTlsConfig",
+          "description": "Custom outbound TLS/mTLS credentials for this signal."
+        }
+      }
+    },
+    "WalConfig": {
+      "description": "Bounded CRC-32 disk Write-Ahead Log ([hot_export.wal]) for vendor outage survival.",
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "enabled": {
+          "type": "boolean",
+          "default": false,
+          "description": "Enable bounded disk spill and automatic background replay when hot exports fail."
+        },
+        "dir": {
+          "type": "string",
+          "default": "/tmp/hallow-wal",
+          "description": "Root directory for per-signal segmented WAL files."
+        },
+        "max_disk_bytes": {
+          "$ref": "#/$defs/ByteSize",
+          "default": "512MiB",
+          "description": "Hard disk cap across all WAL segments; oldest segments are evicted first (1MiB..=1024GiB)."
+        },
+        "segment_bytes": {
+          "$ref": "#/$defs/ByteSize",
+          "default": "8MiB",
+          "description": "Target rotation size per WAL segment file (64KiB..=64MiB and <= max_disk_bytes)."
+        },
+        "replay_interval": {
+          "$ref": "#/$defs/HumanDuration",
+          "default": "1s",
+          "description": "Delay between background WAL replay attempts (50ms..=60s)."
+        }
+      }
+    },
+    "HotExportConfig": {
+      "description": "Resilient hot OTLP exporter configuration ([hot_export]).",
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "enabled": {
+          "type": "boolean",
+          "default": true,
+          "description": "Enable legacy single-endpoint hot OTLP export (set false when routing exclusively via [destinations])."
+        },
+        "endpoint": {
+          "type": "string",
+          "default": "http://127.0.0.1:4319",
+          "description": "Default downstream OTLP http:// or https:// endpoint URL."
+        },
+        "protocol": {
+          "$ref": "#/$defs/ExportProtocol"
+        },
+        "headers": {
+          "type": "object",
+          "additionalProperties": { "type": "string" },
+          "description": "Static HTTP/gRPC headers attached to every hot OTLP export."
+        },
+        "batch_max_spans": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 65536,
+          "default": 2048,
+          "description": "Maximum spans packed per outbound hot OTLP batch."
+        },
+        "flush_interval": {
+          "$ref": "#/$defs/HumanDuration",
+          "default": "1s",
+          "description": "Maximum latency before flushing partial outbound batches (50ms..=60s)."
+        },
+        "timeout": {
+          "$ref": "#/$defs/HumanDuration",
+          "default": "5s",
+          "description": "Per-request outbound OTLP export timeout (100ms..=60s)."
+        },
+        "queue_capacity": {
+          "type": "integer",
+          "minimum": 16,
+          "maximum": 1048576,
+          "default": 2048,
+          "description": "Bounded outbound export queue capacity in batches."
+        },
+        "max_retries": {
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 20,
+          "default": 5,
+          "description": "Maximum exponential-backoff retry attempts per failed batch."
+        },
+        "tls": {
+          "$ref": "#/$defs/ClientTlsConfig",
+          "description": "Outbound TLS / mTLS settings for https:// hot collectors."
+        },
+        "wal": {
+          "$ref": "#/$defs/WalConfig",
+          "description": "Optional bounded disk-backed spill WAL for surviving vendor outages."
+        },
+        "traces": {
+          "$ref": "#/$defs/SignalExportOverride",
+          "description": "Optional dedicated OTLP Traces destination override (e.g. Tempo / Jaeger)."
+        },
+        "metrics": {
+          "$ref": "#/$defs/SignalExportOverride",
+          "description": "Optional dedicated OTLP Metrics destination override (e.g. Mimir / Datadog)."
+        },
+        "logs": {
+          "$ref": "#/$defs/SignalExportOverride",
+          "description": "Optional dedicated OTLP Logs destination override (e.g. Loki / OpenSearch)."
+        }
+      }
+    },
+    "ColdTapConfig": {
+      "description": "Decoupled 100% lossless cold Zstd Parquet tap configuration ([cold_tap]).",
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "enabled": {
+          "type": "boolean",
+          "default": false,
+          "description": "Enable lossless 100% raw telemetry archival to Zstd-compressed Apache Parquet."
+        },
+        "destination": {
+          "type": "string",
+          "default": "file:///tmp/hallow-cold",
+          "description": "Archive destination URI: file:///abs/path, s3://bucket[/prefix], gs://bucket[/prefix], or az://container[/prefix]."
+        },
+        "node_id": {
+          "type": "string",
+          "default": "hallow-0",
+          "pattern": "^[A-Za-z0-9._-]{1,64}$",
+          "description": "Unique node identifier embedded in Parquet filenames to prevent multi-node overwrites."
+        },
+        "region": {
+          "type": "string",
+          "default": "",
+          "description": "Optional cloud region override for s3:// destinations."
+        },
+        "endpoint": {
+          "type": "string",
+          "default": "",
+          "description": "Optional custom S3-compatible endpoint URL (Cloudflare R2, MinIO, LocalStack)."
+        },
+        "allow_http": {
+          "type": "boolean",
+          "default": false,
+          "description": "Allow plaintext HTTP for local S3-compatible endpoints (never enable for public AWS)."
+        },
+        "zstd_level": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 22,
+          "default": 3,
+          "description": "Zstandard compression level for Parquet row groups."
+        },
+        "max_rows": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 1000000,
+          "default": 65536,
+          "description": "Maximum buffered rows before flushing a Parquet file."
+        },
+        "max_bytes": {
+          "$ref": "#/$defs/ByteSize",
+          "default": "32MiB",
+          "description": "Maximum approximate raw bytes buffered before flushing a Parquet file (64KiB..=512MiB)."
+        },
+        "flush_interval": {
+          "$ref": "#/$defs/HumanDuration",
+          "default": "30s",
+          "description": "Maximum interval before flushing buffered Parquet batches (100ms..=600s)."
+        },
+        "queue_capacity": {
+          "type": "integer",
+          "minimum": 16,
+          "maximum": 65536,
+          "default": 2048,
+          "description": "Bounded batch queue capacity between ingress and the Arrow/Parquet writer worker."
+        },
+        "max_queue_bytes": {
+          "$ref": "#/$defs/ByteSize",
+          "default": "64MiB",
+          "description": "Hard byte ceiling on queued cold batches (64KiB..=512MiB)."
+        },
+        "max_retries": {
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 20,
+          "default": 5,
+          "description": "Maximum object-store upload retry attempts on transient errors."
+        }
+      }
+    },
+    "CardinalityConfig": {
+      "description": "Lock-free fixed-memory OTLP Metrics Cardinality Firewall ([cardinality]).",
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "enabled": {
+          "type": "boolean",
+          "default": true,
+          "description": "Enable HyperLogLog label cardinality tracking and quarantine on OTLP metrics."
+        },
+        "max_cardinality_mem": {
+          "$ref": "#/$defs/ByteSize",
+          "default": "16MiB",
+          "description": "Fixed memory ceiling for the lock-free AtomicHll and heavy-hitter slot pool (1MiB..=2GiB)."
+        },
+        "default_max_label_cardinality": {
+          "type": "integer",
+          "minimum": 16,
+          "maximum": 10000000,
+          "default": 1000,
+          "description": "Default maximum distinct values per (metric_name, label_key) per tumbling window."
+        },
+        "window_interval": {
+          "$ref": "#/$defs/HumanDuration",
+          "default": "5m",
+          "description": "Tumbling window duration after which HLL registers and quarantine state reset (1s..=24h)."
+        },
+        "action": {
+          "type": "string",
+          "enum": ["rewrite_overflow", "drop_tag", "audit_only"],
+          "default": "rewrite_overflow",
+          "description": "Enforcement action when a metric label exceeds its cardinality cap."
+        },
+        "allowlist_keys": {
+          "type": "array",
+          "items": { "type": "string" },
+          "default": ["service.name", "deployment.environment"],
+          "description": "Metric attribute keys permanently exempt from cardinality quarantine."
+        },
+        "metric_overrides": {
+          "type": "object",
+          "additionalProperties": {
+            "type": "integer",
+            "minimum": 16,
+            "maximum": 10000000
+          },
+          "description": "Per-metric custom label cardinality ceilings (metric_name -> max distinct values)."
+        }
+      }
+    },
+    "LogsConfig": {
+      "description": "Fixed-memory SIMD Drain log-storm folder configuration ([logs]).",
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "enabled": {
+          "type": "boolean",
+          "default": true,
+          "description": "Enable Drain log-template folding on ingested OTLP logs."
+        },
+        "max_templates": {
+          "type": "integer",
+          "minimum": 64,
+          "maximum": 65536,
+          "default": 4096,
+          "description": "Hard LRU-bounded template table cap preventing OOM under unbounded log noise."
+        },
+        "fold_window": {
+          "$ref": "#/$defs/HumanDuration",
+          "default": "5s",
+          "description": "Tumbling fold window duration before emitting hallow.dedup.count summaries (100ms..=300s)."
+        },
+        "similarity_threshold": {
+          "type": "number",
+          "minimum": 0.1,
+          "maximum": 1.0,
+          "default": 0.5,
+          "description": "Drain token similarity threshold for clustering messages into the same template."
+        },
+        "max_children_per_node": {
+          "type": "integer",
+          "minimum": 4,
+          "maximum": 256,
+          "default": 64,
+          "description": "Maximum leaf templates per depth-4 prefix tree bucket."
+        },
+        "passthrough_severity_min": {
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 24,
+          "default": 0,
+          "description": "Minimum OTLP severity number forwarded immediately without folding (0 folds all after 1st occurrence; 13=WARN, 17=ERROR)."
+        },
+        "batch_max_records": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 16384,
+          "default": 512,
+          "description": "Maximum hot log records packed into one outbound OTLP ExportLogsServiceRequest batch."
+        }
+      }
+    },
+    "PeerConfig": {
+      "description": "Single static peer entry inside [cluster.peers].",
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["id", "otlp_endpoint", "admin_endpoint"],
+      "properties": {
+        "id": {
+          "type": "string",
+          "minLength": 1,
+          "description": "Stable unique peer identifier (e.g. \"hallow-0\")."
+        },
+        "otlp_endpoint": {
+          "type": "string",
+          "description": "Peer OTLP HTTP base URL (e.g. \"http://10.0.1.10:4318\")."
+        },
+        "admin_endpoint": {
+          "type": "string",
+          "description": "Peer admin HTTP base URL used for /readyz health probing (e.g. \"http://10.0.1.10:9090\")."
+        }
+      }
+    },
+    "ClusterConfig": {
+      "description": "Built-in trace_id Maglev consistent-hash peer ring configuration ([cluster]).",
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "enabled": {
+          "type": "boolean",
+          "default": false,
+          "description": "Enable single-tier horizontal tail-sampling via consistent-hash peer forwarding."
+        },
+        "self_id": {
+          "type": "string",
+          "minLength": 1,
+          "default": "hallow-0",
+          "description": "This node's unique peer ID (must match its entry in peers or DNS IP)."
+        },
+        "peers": {
+          "type": "array",
+          "items": { "$ref": "#/$defs/PeerConfig" },
+          "default": [],
+          "description": "Static cluster peer definitions including self."
+        },
+        "dns_discovery": {
+          "type": "string",
+          "default": "",
+          "description": "Optional Kubernetes headless Service DNS name for dynamic peer discovery."
+        },
+        "dns_otlp_port": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 65535,
+          "default": 4318,
+          "description": "OTLP HTTP port for DNS-discovered peers."
+        },
+        "dns_admin_port": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 65535,
+          "default": 9090,
+          "description": "Admin /readyz probe port for DNS-discovered peers."
+        },
+        "health_check_interval": {
+          "$ref": "#/$defs/HumanDuration",
+          "default": "2s",
+          "description": "Interval between active /readyz peer probes and DNS refreshes (50ms..=300s)."
+        },
+        "health_check_timeout": {
+          "$ref": "#/$defs/HumanDuration",
+          "default": "1s",
+          "description": "Per-probe HTTP timeout for peer /readyz checks (50ms..=30s)."
+        },
+        "unhealthy_threshold": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 20,
+          "default": 2,
+          "description": "Consecutive failed probes before auto-excluding a peer from the Maglev ring."
+        },
+        "forward_batch_max_spans": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 8192,
+          "default": 256,
+          "description": "Maximum spans batched per peer forwarding HTTP request."
+        },
+        "forward_queue_capacity": {
+          "type": "integer",
+          "minimum": 16,
+          "maximum": 65536,
+          "default": 1024,
+          "description": "Bounded outbound forwarding queue capacity per peer."
+        },
+        "forward_timeout": {
+          "$ref": "#/$defs/HumanDuration",
+          "default": "2s",
+          "description": "Per-request timeout for peer trace forwarding (50ms..=30s)."
+        },
+        "tls": {
+          "$ref": "#/$defs/ClientTlsConfig",
+          "description": "Outbound TLS / mTLS credentials for inter-node forwarding and health probes."
+        }
+      }
+    },
+    "PiiAction": {
+      "type": "string",
+      "enum": ["mask", "sha256_hash", "ff1_encrypt", "drop_field"],
+      "default": "mask",
+      "description": "Compliance action applied when a PII pattern matches."
+    },
+    "CustomPiiRule": {
+      "description": "User-defined linear-time regex redaction rule compiled into the single-pass PII automaton.",
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["name", "pattern"],
+      "properties": {
+        "name": {
+          "type": "string",
+          "minLength": 1,
+          "description": "Rule identifier used in default replacement markers and diagnostics."
+        },
+        "pattern": {
+          "type": "string",
+          "minLength": 1,
+          "description": "Linear-time regex-automata pattern."
+        },
+        "action": {
+          "$ref": "#/$defs/PiiAction"
+        },
+        "replacement": {
+          "type": "string",
+          "default": "",
+          "description": "Optional explicit mask replacement string."
+        },
+        "keep_last": {
+          "type": "integer",
+          "minimum": 0,
+          "default": 0,
+          "description": "Trailing characters to keep unmasked when action = \"mask\"."
+        }
+      }
+    },
+    "PiiConfig": {
+      "description": "Single-pass multi-pattern PII & compliance firewall ([pii], live-reloadable).",
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "enabled": {
+          "type": "boolean",
+          "default": false,
+          "description": "Enable single-pass PII scanning and redaction."
+        },
+        "default_action": {
+          "$ref": "#/$defs/PiiAction"
+        },
+        "detect_ssn": {
+          "type": "boolean",
+          "default": true,
+          "description": "Detect US Social Security Numbers."
+        },
+        "detect_credit_card": {
+          "type": "boolean",
+          "default": true,
+          "description": "Detect Luhn-validated credit card numbers."
+        },
+        "detect_email": {
+          "type": "boolean",
+          "default": true,
+          "description": "Detect email addresses."
+        },
+        "detect_jwt": {
+          "type": "boolean",
+          "default": true,
+          "description": "Detect JSON Web Tokens (JWT)."
+        },
+        "detect_aws_key": {
+          "type": "boolean",
+          "default": true,
+          "description": "Detect AWS access key IDs."
+        },
+        "detect_gcp_key": {
+          "type": "boolean",
+          "default": true,
+          "description": "Detect Google Cloud API keys."
+        },
+        "detect_github_token": {
+          "type": "boolean",
+          "default": true,
+          "description": "Detect GitHub personal/OAuth/fine-grained tokens."
+        },
+        "detect_ipv4": {
+          "type": "boolean",
+          "default": false,
+          "description": "Detect IPv4 addresses."
+        },
+        "detect_phone": {
+          "type": "boolean",
+          "default": false,
+          "description": "Detect North American / international phone numbers."
+        },
+        "mask_keep_last": {
+          "type": "integer",
+          "minimum": 0,
+          "default": 0,
+          "description": "Number of trailing characters preserved in mask mode (e.g. 4 -> ***-**-6789)."
+        },
+        "hash_hex_len": {
+          "type": "integer",
+          "minimum": 8,
+          "maximum": 64,
+          "default": 16,
+          "description": "Hex characters emitted by sha256_hash redaction."
+        },
+        "hash_salt": {
+          "type": "string",
+          "default": "",
+          "description": "Optional literal salt for sha256_hash (prefer hash_salt_env)."
+        },
+        "hash_salt_env": {
+          "type": "string",
+          "default": "",
+          "description": "Environment variable supplying the sha256_hash salt."
+        },
+        "ff1_key_hex": {
+          "type": "string",
+          "default": "",
+          "description": "Literal 32-hex (AES-128) or 64-hex (AES-256) key for NIST SP 800-38G FF1 encryption (prefer ff1_key_env)."
+        },
+        "ff1_key_env": {
+          "type": "string",
+          "default": "",
+          "description": "Environment variable supplying the FF1 AES hex key."
+        },
+        "ff1_tweak": {
+          "type": "string",
+          "default": "hallow-ff1",
+          "description": "Domain-separation tweak string for FF1 format-preserving encryption."
+        },
+        "skip_fields": {
+          "type": "array",
+          "items": { "type": "string" },
+          "default": ["trace_id", "span_id"],
+          "description": "Field keys bypassed during PII redaction."
+        },
+        "custom_rules": {
+          "type": "array",
+          "items": { "$ref": "#/$defs/CustomPiiRule" },
+          "default": [],
+          "description": "Additional custom regex redaction rules compiled into the same single-pass automaton."
+        }
+      }
+    },
+    "CsvLookupConfig": {
+      "description": "Flat-arena O(1) CSV enrichment table ([[lookups.csv]]).",
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["name", "path", "key_column"],
+      "properties": {
+        "name": {
+          "type": "string",
+          "minLength": 1,
+          "description": "Logical table name referenced by enrich_csv pipeline steps."
+        },
+        "path": {
+          "type": "string",
+          "minLength": 1,
+          "description": "Filesystem path to the CSV file."
+        },
+        "key_column": {
+          "type": "string",
+          "minLength": 1,
+          "description": "Header name of the lookup key column."
+        },
+        "delimiter": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 1,
+          "default": ",",
+          "description": "Single-character CSV delimiter."
+        }
+      }
+    },
+    "IocLookupConfig": {
+      "description": "Threat-Intel IOC feed ([[lookups.ioc]]) supporting IPv4/IPv6 CIDRs and domain suffixes.",
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["name", "path"],
+      "properties": {
+        "name": {
+          "type": "string",
+          "minLength": 1,
+          "description": "Logical IOC table name referenced by enrich_ioc pipeline steps."
+        },
+        "path": {
+          "type": "string",
+          "minLength": 1,
+          "description": "Filesystem path to the IOC feed file."
+        }
+      }
+    },
+    "K8sEnrichConfig": {
+      "description": "Kubernetes Pod & Namespace metadata enrichment ([lookups.k8s]).",
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "enabled": {
+          "type": "boolean",
+          "default": false,
+          "description": "Enable periodic Kubernetes API pod polling or static snapshot loading."
+        },
+        "api_server": {
+          "type": "string",
+          "default": "https://kubernetes.default.svc",
+          "description": "Kubernetes API server base URL."
+        },
+        "token_path": {
+          "type": "string",
+          "default": "/var/run/secrets/kubernetes.io/serviceaccount/token",
+          "description": "ServiceAccount bearer token path."
+        },
+        "ca_path": {
+          "type": "string",
+          "default": "/var/run/secrets/kubernetes.io/serviceaccount/ca.crt",
+          "description": "Cluster CA certificate PEM path."
+        },
+        "static_pods_path": {
+          "type": "string",
+          "default": "",
+          "description": "Optional local PodList JSON file for offline or CI runs."
+        },
+        "namespace": {
+          "type": "string",
+          "default": "",
+          "description": "Optional Kubernetes namespace filter (empty queries all namespaces)."
+        },
+        "poll_interval_ms": {
+          "type": "integer",
+          "minimum": 10,
+          "default": 15000,
+          "description": "Pod metadata refresh interval in milliseconds."
+        },
+        "tls": {
+          "$ref": "#/$defs/ClientTlsConfig",
+          "description": "Outbound TLS/mTLS credentials for the Kubernetes API server."
+        }
+      }
+    },
+    "CloudMetaConfig": {
+      "description": "Cloud instance metadata enrichment ([lookups.cloud_meta]).",
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "enabled": {
+          "type": "boolean",
+          "default": false,
+          "description": "Enable cloud instance metadata discovery."
+        },
+        "provider": {
+          "type": "string",
+          "enum": ["auto", "aws", "gcp", "azure", "static"],
+          "default": "auto",
+          "description": "Cloud metadata provider selector."
+        },
+        "endpoint": {
+          "type": "string",
+          "default": "",
+          "description": "Optional custom metadata server URL override."
+        },
+        "static_region": {
+          "type": "string",
+          "default": "",
+          "description": "Static cloud region override or fallback."
+        },
+        "static_zone": {
+          "type": "string",
+          "default": "",
+          "description": "Static availability zone override or fallback."
+        },
+        "static_instance_id": {
+          "type": "string",
+          "default": "",
+          "description": "Static instance/host ID override or fallback."
+        },
+        "static_account_id": {
+          "type": "string",
+          "default": "",
+          "description": "Static cloud account/project/subscription ID override or fallback."
+        },
+        "static_host_type": {
+          "type": "string",
+          "default": "",
+          "description": "Static instance/machine type override or fallback."
+        }
+      }
+    },
+    "RedisEnrichConfig": {
+      "description": "Async non-blocking Redis (RESP2/RESP3) enrichment connector ([[lookups.redis]]).",
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "name": {
+          "type": "string",
+          "default": "",
+          "description": "Unique connection identifier referenced by enrich_redis pipeline steps."
+        },
+        "addr": {
+          "type": "string",
+          "default": "127.0.0.1:6379",
+          "description": "Redis TCP endpoint (host:port)."
+        },
+        "username": {
+          "type": "string",
+          "default": "",
+          "description": "Optional Redis ACL username."
+        },
+        "password": {
+          "type": "string",
+          "default": "",
+          "description": "Optional literal Redis password (prefer password_env)."
+        },
+        "password_env": {
+          "type": "string",
+          "default": "",
+          "description": "Environment variable supplying the Redis password."
+        },
+        "db": {
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 255,
+          "default": 0,
+          "description": "Redis logical database index."
+        },
+        "mode": {
+          "type": "string",
+          "enum": ["get", "hgetall"],
+          "default": "hgetall",
+          "description": "Redis lookup command mode."
+        },
+        "tls_enabled": {
+          "type": "boolean",
+          "default": false,
+          "description": "Enable outbound TLS to Redis."
+        },
+        "tls": {
+          "$ref": "#/$defs/ClientTlsConfig",
+          "description": "Custom CA/mTLS credentials for Redis."
+        },
+        "timeout_ms": {
+          "type": "integer",
+          "minimum": 1,
+          "default": 500,
+          "description": "Per-fetch timeout in milliseconds."
+        },
+        "max_entries": {
+          "type": "integer",
+          "minimum": 1,
+          "default": 16384,
+          "description": "Maximum cached entries before LRU eviction."
+        },
+        "ttl_ms": {
+          "type": "integer",
+          "minimum": 0,
+          "default": 60000,
+          "description": "Positive cache TTL in milliseconds."
+        },
+        "negative_ttl_ms": {
+          "type": "integer",
+          "minimum": 0,
+          "default": 10000,
+          "description": "Negative cache TTL (missing keys) in milliseconds."
+        },
+        "failure_threshold": {
+          "type": "integer",
+          "minimum": 0,
+          "default": 5,
+          "description": "Consecutive backend failures required to trip the circuit breaker."
+        },
+        "cooldown_ms": {
+          "type": "integer",
+          "minimum": 0,
+          "default": 15000,
+          "description": "Circuit breaker open cooldown in milliseconds."
+        }
+      }
+    },
+    "HttpEnrichConfig": {
+      "description": "Async non-blocking HTTP JSON enrichment connector ([[lookups.http]]).",
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "name": {
+          "type": "string",
+          "default": "",
+          "description": "Unique connection identifier referenced by enrich_http pipeline steps."
+        },
+        "url_template": {
+          "type": "string",
+          "default": "",
+          "description": "Target HTTP/HTTPS URL template supporting ${key} safe percent-encoded substitution."
+        },
+        "auth_header": {
+          "type": "string",
+          "default": "Authorization",
+          "description": "HTTP authentication header name."
+        },
+        "token": {
+          "type": "string",
+          "default": "",
+          "description": "Optional literal auth token (prefer token_env)."
+        },
+        "token_env": {
+          "type": "string",
+          "default": "",
+          "description": "Environment variable supplying the HTTP auth token."
+        },
+        "tls": {
+          "$ref": "#/$defs/ClientTlsConfig",
+          "description": "Custom CA/mTLS credentials for the enrichment API."
+        },
+        "timeout_ms": {
+          "type": "integer",
+          "minimum": 1,
+          "default": 1000,
+          "description": "Per-fetch HTTP deadline in milliseconds."
+        },
+        "max_entries": {
+          "type": "integer",
+          "minimum": 1,
+          "default": 16384,
+          "description": "Maximum cached entries before LRU eviction."
+        },
+        "ttl_ms": {
+          "type": "integer",
+          "minimum": 0,
+          "default": 60000,
+          "description": "Positive cache TTL in milliseconds."
+        },
+        "negative_ttl_ms": {
+          "type": "integer",
+          "minimum": 0,
+          "default": 10000,
+          "description": "Negative cache TTL (404 Not Found) in milliseconds."
+        },
+        "failure_threshold": {
+          "type": "integer",
+          "minimum": 0,
+          "default": 5,
+          "description": "Consecutive failures required to trip the circuit breaker."
+        },
+        "cooldown_ms": {
+          "type": "integer",
+          "minimum": 0,
+          "default": 15000,
+          "description": "Circuit breaker open cooldown in milliseconds."
+        }
+      }
+    },
+    "LookupsConfig": {
+      "description": "Zero-copy and async lookup enrichment registry ([lookups], live-reloadable).",
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "geoip_city_mmdb": {
+          "type": "string",
+          "default": "",
+          "description": "Optional path to a MaxMind GeoIP2 / GeoLite2 City or Country .mmdb file."
+        },
+        "geoip_asn_mmdb": {
+          "type": "string",
+          "default": "",
+          "description": "Optional path to a MaxMind GeoIP2 / GeoLite2 ASN .mmdb file."
+        },
+        "csv": {
+          "type": "array",
+          "items": { "$ref": "#/$defs/CsvLookupConfig" },
+          "default": [],
+          "description": "Named flat-arena CSV lookup tables."
+        },
+        "ioc": {
+          "type": "array",
+          "items": { "$ref": "#/$defs/IocLookupConfig" },
+          "default": [],
+          "description": "Named Threat-Intel IOC feeds."
+        },
+        "k8s": {
+          "$ref": "#/$defs/K8sEnrichConfig",
+          "description": "Kubernetes Pod & Namespace metadata enrichment."
+        },
+        "cloud_meta": {
+          "$ref": "#/$defs/CloudMetaConfig",
+          "description": "Cloud instance metadata enrichment (AWS/GCP/Azure/static)."
+        },
+        "redis": {
+          "type": "array",
+          "items": { "$ref": "#/$defs/RedisEnrichConfig" },
+          "default": [],
+          "description": "Named async Redis enrichment connectors."
+        },
+        "http": {
+          "type": "array",
+          "items": { "$ref": "#/$defs/HttpEnrichConfig" },
+          "default": [],
+          "description": "Named async HTTP JSON enrichment connectors."
+        }
+      }
+    },
+    "RouteConfig": {
+      "description": "Conditional pipeline route entry ([[pipelines.routes]]).",
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["name", "pipeline"],
+      "properties": {
+        "name": {
+          "type": "string",
+          "minLength": 1,
+          "description": "Unique human-readable route name."
+        },
+        "filter": {
+          "type": "string",
+          "default": "true",
+          "description": "Hallow-QL boolean predicate expression (\"true\" matches all events)."
+        },
+        "pipeline": {
+          "type": "string",
+          "minLength": 1,
+          "description": "Name of the pipeline in [[pipelines.pipelines]] to execute on match."
+        },
+        "output": {
+          "type": "string",
+          "default": "default",
+          "description": "Logical destination tag emitted on match."
+        },
+        "final_route": {
+          "type": "boolean",
+          "default": true,
+          "description": "Stop evaluating subsequent routes after this route matches."
+        }
+      }
+    },
+    "TransformStep": {
+      "description": "Compiled transform pipeline bytecode stage discriminated by the `type` tag.",
+      "oneOf": [
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["type", "expr"],
+          "properties": {
+            "type": { "const": "filter" },
+            "expr": { "type": "string", "description": "Hallow-QL boolean predicate expression." },
+            "drop_on_false": { "type": "boolean", "default": false, "description": "Drop the event when expr evaluates to false (otherwise halts remaining steps)." }
+          }
+        },
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["type"],
+          "properties": {
+            "type": { "const": "parse_json" },
+            "source": { "type": "string", "default": "", "description": "Source field to parse (empty = log body)." }
+          }
+        },
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["type"],
+          "properties": {
+            "type": { "const": "parse_kv" },
+            "source": { "type": "string", "default": "", "description": "Source field containing logfmt/KV pairs (empty = log body)." }
+          }
+        },
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["type"],
+          "properties": {
+            "type": { "const": "parse_csv" },
+            "source": { "type": "string", "default": "" },
+            "headers": { "type": "array", "items": { "type": "string" }, "default": [] },
+            "delimiter": { "type": "string", "minLength": 1, "maxLength": 1, "default": "," }
+          }
+        },
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["type"],
+          "properties": {
+            "type": { "const": "parse_syslog" },
+            "source": { "type": "string", "default": "" }
+          }
+        },
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["type"],
+          "properties": {
+            "type": { "const": "parse_cef" },
+            "source": { "type": "string", "default": "" }
+          }
+        },
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["type"],
+          "properties": {
+            "type": { "const": "parse_leef" },
+            "source": { "type": "string", "default": "" }
+          }
+        },
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["type"],
+          "properties": {
+            "type": { "const": "parse_xml" },
+            "source": { "type": "string", "default": "" }
+          }
+        },
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["type", "pattern", "fields"],
+          "properties": {
+            "type": { "const": "regex_extract" },
+            "source": { "type": "string", "default": "" },
+            "pattern": { "type": "string" },
+            "fields": { "type": "array", "items": { "type": "string" } }
+          }
+        },
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["type"],
+          "properties": {
+            "type": { "const": "auto_timestamp" },
+            "field": { "type": "string", "default": "" }
+          }
+        },
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["type", "field", "value"],
+          "properties": {
+            "type": { "const": "set" },
+            "field": { "type": "string" },
+            "value": { "type": "string" }
+          }
+        },
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["type", "from", "to"],
+          "properties": {
+            "type": { "const": "copy_field" },
+            "from": { "type": "string" },
+            "to": { "type": "string" }
+          }
+        },
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["type", "from", "to"],
+          "properties": {
+            "type": { "const": "rename" },
+            "from": { "type": "string" },
+            "to": { "type": "string" }
+          }
+        },
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["type", "fields"],
+          "properties": {
+            "type": { "const": "drop_fields" },
+            "fields": { "type": "array", "items": { "type": "string" } }
+          }
+        },
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["type", "fields"],
+          "properties": {
+            "type": { "const": "keep_fields" },
+            "fields": { "type": "array", "items": { "type": "string" } }
+          }
+        },
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["type"],
+          "properties": {
+            "type": { "const": "flatten" },
+            "prefix": { "type": "string", "default": "" },
+            "delimiter": { "type": "string", "default": "_" }
+          }
+        },
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["type"],
+          "properties": {
+            "type": { "const": "unflatten" },
+            "prefix": { "type": "string", "default": "" },
+            "delimiter": { "type": "string", "default": "_" }
+          }
+        },
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["type", "field", "max_bytes"],
+          "properties": {
+            "type": { "const": "truncate" },
+            "field": { "type": "string" },
+            "max_bytes": { "type": "integer", "minimum": 0 }
+          }
+        },
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["type"],
+          "properties": {
+            "type": { "const": "serialize_json" },
+            "target_field": { "type": "string", "default": "" }
+          }
+        },
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["type"],
+          "properties": {
+            "type": { "const": "serialize_kv" },
+            "target_field": { "type": "string", "default": "" }
+          }
+        },
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["type"],
+          "properties": {
+            "type": { "const": "drop_event" }
+          }
+        },
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["type", "rate"],
+          "properties": {
+            "type": { "const": "sample" },
+            "rate": { "type": "integer", "minimum": 1 },
+            "key_field": { "type": "string", "default": "" }
+          }
+        },
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["type", "key_field", "window_ms"],
+          "properties": {
+            "type": { "const": "suppress" },
+            "key_field": { "type": "string" },
+            "window_ms": { "type": "integer", "minimum": 1 },
+            "max_keys": { "type": "integer", "minimum": 1, "default": 4096 }
+          }
+        },
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["type"],
+          "properties": {
+            "type": { "const": "redact_pii" }
+          }
+        },
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["type", "table", "match_field"],
+          "properties": {
+            "type": { "const": "enrich_csv" },
+            "table": { "type": "string" },
+            "match_field": { "type": "string" },
+            "prefix": { "type": "string", "default": "" }
+          }
+        },
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["type", "ip_field"],
+          "properties": {
+            "type": { "const": "enrich_geo_ip" },
+            "ip_field": { "type": "string" },
+            "prefix": { "type": "string", "default": "geo." }
+          }
+        },
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["type", "table", "field"],
+          "properties": {
+            "type": { "const": "enrich_ioc" },
+            "table": { "type": "string" },
+            "field": { "type": "string" }
+          }
+        },
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["type"],
+          "properties": {
+            "type": { "const": "enrich_k8s" },
+            "ip_field": { "type": "string", "default": "" },
+            "pod_field": { "type": "string", "default": "" },
+            "namespace_field": { "type": "string", "default": "" },
+            "prefix": { "type": "string", "default": "k8s." },
+            "include_labels": { "type": "array", "items": { "type": "string" }, "default": [] }
+          }
+        },
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["type"],
+          "properties": {
+            "type": { "const": "enrich_cloud_meta" },
+            "prefix": { "type": "string", "default": "cloud." }
+          }
+        },
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["type", "conn", "key_field"],
+          "properties": {
+            "type": { "const": "enrich_redis" },
+            "conn": { "type": "string" },
+            "key_field": { "type": "string" },
+            "prefix": { "type": "string", "default": "" }
+          }
+        },
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["type", "conn", "key_field"],
+          "properties": {
+            "type": { "const": "enrich_http" },
+            "conn": { "type": "string" },
+            "key_field": { "type": "string" },
+            "prefix": { "type": "string", "default": "" }
+          }
+        },
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["type", "metric_name"],
+          "properties": {
+            "type": { "const": "aggregate_metric" },
+            "metric_name": { "type": "string" },
+            "kind": { "type": "string", "enum": ["counter", "sum", "histogram"], "default": "counter" },
+            "value_field": { "type": "string", "default": "" },
+            "group_by": { "type": "array", "items": { "type": "string" }, "default": [] },
+            "max_series": { "type": "integer", "minimum": 1, "default": 4096 }
+          }
+        },
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["type", "schema"],
+          "properties": {
+            "type": { "const": "normalize_schema" },
+            "schema": { "type": "string", "enum": ["ocsf", "ecs", "cim"] }
+          }
+        },
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["type", "field", "expr"],
+          "properties": {
+            "type": { "const": "eval" },
+            "field": { "type": "string" },
+            "expr": { "type": "string" }
+          }
+        },
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["type", "field"],
+          "properties": {
+            "type": { "const": "unwind" },
+            "field": { "type": "string" },
+            "target": { "type": "string", "default": "" },
+            "max_items": { "type": "integer", "minimum": 1, "default": 64 }
+          }
+        },
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["type", "schema_json"],
+          "properties": {
+            "type": { "const": "parse_avro" },
+            "source": { "type": "string", "default": "" },
+            "schema_json": { "type": "string" }
+          }
+        },
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["type", "name", "value_field"],
+          "properties": {
+            "type": { "const": "window_aggregate" },
+            "name": { "type": "string" },
+            "window_ms": { "type": "integer", "minimum": 1, "default": 60000 },
+            "value_field": { "type": "string" },
+            "group_by": { "type": "array", "items": { "type": "string" }, "default": [] },
+            "max_groups": { "type": "integer", "minimum": 1, "default": 4096 },
+            "max_samples_per_group": { "type": "integer", "minimum": 1, "default": 256 }
+          }
+        },
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["type", "key_field"],
+          "properties": {
+            "type": { "const": "correlate" },
+            "key_field": { "type": "string" },
+            "window_ms": { "type": "integer", "minimum": 1, "default": 30000 },
+            "max_sessions": { "type": "integer", "minimum": 1, "default": 4096 },
+            "max_events_per_session": { "type": "integer", "minimum": 1, "default": 64 },
+            "end_field": { "type": "string", "default": "" },
+            "end_value": { "type": "string", "default": "" }
+          }
+        }
+      ]
+    },
+    "PipelineDef": {
+      "description": "Named ordered list of transform stages ([[pipelines.pipelines]]).",
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["name"],
+      "properties": {
+        "name": {
+          "type": "string",
+          "minLength": 1,
+          "description": "Unique pipeline identifier referenced by [[pipelines.routes]]."
+        },
+        "steps": {
+          "type": "array",
+          "items": { "$ref": "#/$defs/TransformStep" },
+          "default": [],
+          "description": "Ordered sequence of compiled transform steps."
+        }
+      }
+    },
+    "PipelinesConfig": {
+      "description": "Compiled zero-allocation transform pipelines ([pipelines], live-reloadable).",
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "enabled": {
+          "type": "boolean",
+          "default": false,
+          "description": "Master switch for pipeline routing and transformations."
+        },
+        "routes": {
+          "type": "array",
+          "items": { "$ref": "#/$defs/RouteConfig" },
+          "default": [],
+          "description": "Ordered conditional routing rules."
+        },
+        "pipelines": {
+          "type": "array",
+          "items": { "$ref": "#/$defs/PipelineDef" },
+          "default": [],
+          "description": "Named transform pipelines."
+        }
+      }
+    },
+    "SyslogSourceConfig": {
+      "description": "RFC 5424 / RFC 3164 / RFC 6587 Syslog UDP/TCP/TLS intake ([sources.syslog]).",
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "enabled": { "type": "boolean", "default": false, "description": "Enable Syslog listeners." },
+        "udp_addr": { "type": "string", "default": "0.0.0.0:5140", "description": "UDP bind address (empty disables UDP)." },
+        "tcp_addr": { "type": "string", "default": "0.0.0.0:6514", "description": "TCP/TLS bind address (empty disables TCP)." },
+        "max_line_bytes": { "type": "integer", "minimum": 256, "default": 65536, "description": "Maximum single Syslog frame length in bytes." },
+        "default_service": { "type": "string", "default": "syslog", "description": "Fallback service.name when APP-NAME is absent." },
+        "batch_max_records": { "type": "integer", "minimum": 1, "default": 256, "description": "Maximum records packed per OTLP batch." },
+        "flush_interval_ms": { "type": "integer", "minimum": 1, "default": 50, "description": "Maximum batch flush latency in milliseconds." },
+        "reuse_port": { "type": "boolean", "default": true, "description": "Enable SO_REUSEPORT on bound sockets." },
+        "tls": { "$ref": "#/$defs/ServerTlsConfig", "description": "Optional RFC 5425 TLS/mTLS settings for the TCP listener." }
+      }
+    },
+    "HttpIntakeConfig": {
+      "description": "Unified HTTP intake for Splunk HEC, Datadog, Elastic _bulk, Loki, Prometheus Remote Write, and Webhooks ([sources.http]).",
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "enabled": { "type": "boolean", "default": false, "description": "Enable Enterprise HTTP intake listener." },
+        "addr": { "type": "string", "default": "0.0.0.0:8088", "description": "TCP/TLS bind address." },
+        "max_request_bytes": { "type": "integer", "minimum": 1024, "default": 16777216, "description": "Maximum accepted HTTP request body size in bytes." },
+        "max_decompressed_bytes": { "type": "integer", "minimum": 1024, "default": 67108864, "description": "Maximum decompressed request body size in bytes." },
+        "splunk_hec_token": { "type": "string", "default": "", "description": "Literal Splunk HEC token (prefer splunk_hec_token_env)." },
+        "splunk_hec_token_env": { "type": "string", "default": "", "description": "Environment variable supplying the Splunk HEC token." },
+        "datadog_api_key": { "type": "string", "default": "", "description": "Literal Datadog API key (prefer datadog_api_key_env)." },
+        "datadog_api_key_env": { "type": "string", "default": "", "description": "Environment variable supplying the Datadog API key." },
+        "bearer_token": { "type": "string", "default": "", "description": "Literal Bearer token for generic webhook/bulk intake (prefer bearer_token_env)." },
+        "bearer_token_env": { "type": "string", "default": "", "description": "Environment variable supplying the Bearer token." },
+        "default_service": { "type": "string", "default": "http-intake", "description": "Fallback service.name for untagged HTTP payloads." },
+        "reuse_port": { "type": "boolean", "default": true, "description": "Enable SO_REUSEPORT on the listener socket." },
+        "tls": { "$ref": "#/$defs/ServerTlsConfig", "description": "Inbound TLS/mTLS configuration." }
+      }
+    },
+    "StatsdSourceConfig": {
+      "description": "StatsD / DogStatsD UDP & TCP metrics intake ([sources.statsd]).",
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "enabled": { "type": "boolean", "default": false, "description": "Enable StatsD listeners." },
+        "udp_addr": { "type": "string", "default": "0.0.0.0:8125", "description": "UDP bind address (empty disables UDP)." },
+        "tcp_addr": { "type": "string", "default": "", "description": "Optional TCP bind address." },
+        "default_service": { "type": "string", "default": "statsd", "description": "Default service.name for StatsD metrics." },
+        "batch_max_metrics": { "type": "integer", "minimum": 1, "default": 256, "description": "Maximum metrics per OTLP batch." },
+        "flush_interval_ms": { "type": "integer", "minimum": 1, "default": 50, "description": "Maximum flush interval in milliseconds." },
+        "reuse_port": { "type": "boolean", "default": true, "description": "Enable SO_REUSEPORT on bound sockets." }
+      }
+    },
+    "FluentSourceConfig": {
+      "description": "Fluentd / Fluent Bit Forward v1 MessagePack TCP/TLS listener ([sources.fluent]).",
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "enabled": { "type": "boolean", "default": false, "description": "Enable Fluent Forward listener." },
+        "addr": { "type": "string", "default": "0.0.0.0:24224", "description": "TCP/TLS bind address." },
+        "default_service": { "type": "string", "default": "fluent", "description": "Fallback service.name." },
+        "max_frame_bytes": { "type": "integer", "minimum": 1024, "default": 16777216, "description": "Maximum accepted MessagePack frame size in bytes." },
+        "reuse_port": { "type": "boolean", "default": true, "description": "Enable SO_REUSEPORT." },
+        "tls": { "$ref": "#/$defs/ServerTlsConfig", "description": "Inbound TLS/mTLS configuration." }
+      }
+    },
+    "SplunkS2sSourceConfig": {
+      "description": "Splunk S2S v3/v4 binary forwarder TCP/TLS listener ([sources.splunk_s2s]).",
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "enabled": { "type": "boolean", "default": false, "description": "Enable Splunk S2S listener." },
+        "addr": { "type": "string", "default": "0.0.0.0:9997", "description": "TCP/TLS bind address." },
+        "default_service": { "type": "string", "default": "splunk-s2s", "description": "Fallback service.name." },
+        "max_frame_bytes": { "type": "integer", "minimum": 1024, "default": 8388608, "description": "Maximum S2S frame size in bytes." },
+        "reuse_port": { "type": "boolean", "default": true, "description": "Enable SO_REUSEPORT." },
+        "tls": { "$ref": "#/$defs/ServerTlsConfig", "description": "Inbound TLS/mTLS configuration." }
+      }
+    },
+    "NetflowSourceConfig": {
+      "description": "NetFlow v5/v9 and IPFIX UDP flow listener ([sources.netflow]).",
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "enabled": { "type": "boolean", "default": false, "description": "Enable NetFlow/IPFIX UDP listener." },
+        "udp_addr": { "type": "string", "default": "0.0.0.0:2055", "description": "UDP bind address." },
+        "default_service": { "type": "string", "default": "netflow", "description": "Default service.name for flow logs." },
+        "reuse_port": { "type": "boolean", "default": true, "description": "Enable SO_REUSEPORT." }
+      }
+    },
+    "BeatsSourceConfig": {
+      "description": "Elastic Beats / Lumberjack v2 TCP/TLS listener ([sources.beats]).",
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "enabled": { "type": "boolean", "default": false, "description": "Enable Elastic Beats / Lumberjack v2 listener." },
+        "addr": { "type": "string", "default": "0.0.0.0:5044", "description": "TCP/TLS bind address." },
+        "max_frame_bytes": { "type": "integer", "minimum": 1024, "default": 16777216, "description": "Maximum Lumberjack frame size in bytes." },
+        "max_decompressed_bytes": { "type": "integer", "minimum": 1024, "default": 67108864, "description": "Maximum zlib-decompressed 2C batch size in bytes." },
+        "default_service": { "type": "string", "default": "beats", "description": "Fallback service.name when agent.type/service.name is absent." },
+        "reuse_port": { "type": "boolean", "default": true, "description": "Enable SO_REUSEPORT." },
+        "tls": { "$ref": "#/$defs/ServerTlsConfig", "description": "Inbound TLS/mTLS configuration." }
+      }
+    },
+    "KafkaSourceConfig": {
+      "description": "Native pure-Rust Kafka / Redpanda consumer ([sources.kafka]).",
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "enabled": { "type": "boolean", "default": false, "description": "Enable Kafka consumer." },
+        "brokers": { "type": "array", "items": { "type": "string" }, "default": [], "description": "Bootstrap broker host:port list." },
+        "topics": { "type": "array", "items": { "type": "string" }, "default": [], "description": "Kafka topics to consume." },
+        "consumer_group": { "type": "string", "default": "hallow-consumer", "description": "Consumer group ID for OffsetCommit." },
+        "client_id": { "type": "string", "default": "hallow", "description": "Kafka client.id header." },
+        "start_offset": { "type": "string", "enum": ["earliest", "latest"], "default": "latest", "description": "Initial offset when no committed offset exists." },
+        "default_service": { "type": "string", "default": "kafka", "description": "Fallback service.name." },
+        "poll_interval_ms": { "type": "integer", "minimum": 1, "default": 250, "description": "Fetch polling interval in milliseconds." },
+        "max_fetch_bytes": { "type": "integer", "minimum": 1024, "default": 1048576, "description": "Maximum bytes requested per Fetch RPC." },
+        "sasl_username": { "type": "string", "default": "", "description": "Optional SASL/PLAIN username." },
+        "sasl_password": { "type": "string", "default": "", "description": "Optional literal SASL/PLAIN password (prefer sasl_password_env)." },
+        "sasl_password_env": { "type": "string", "default": "", "description": "Environment variable supplying the SASL/PLAIN password." },
+        "value_format": { "type": "string", "enum": ["", "raw", "avro"], "default": "", "description": "Message value decoder (raw or Confluent wire-framed avro)." },
+        "schema_registry_url": { "type": "string", "default": "", "description": "Confluent Schema Registry base URL when value_format = \"avro\"." },
+        "schema_registry_auth_env": { "type": "string", "default": "", "description": "Environment variable supplying the Schema Registry Authorization header value." },
+        "tls": { "$ref": "#/$defs/ClientTlsConfig", "description": "Outbound TLS/mTLS credentials." },
+        "tls_enabled": { "type": "boolean", "default": false, "description": "Enable TLS transport to Kafka brokers." }
+      }
+    },
+    "KinesisSourceConfig": {
+      "description": "AWS Kinesis Data Streams puller using pure-Rust SigV4 ([sources.kinesis]).",
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "enabled": { "type": "boolean", "default": false, "description": "Enable Kinesis Data Streams puller." },
+        "stream_name": { "type": "string", "default": "", "description": "Kinesis stream name." },
+        "region": { "type": "string", "default": "us-east-1", "description": "AWS region." },
+        "endpoint": { "type": "string", "default": "", "description": "Optional custom endpoint override (e.g. LocalStack)." },
+        "shard_iterator_type": { "type": "string", "enum": ["LATEST", "TRIM_HORIZON"], "default": "LATEST", "description": "Initial shard iterator type when no checkpoint exists." },
+        "poll_interval_ms": { "type": "integer", "minimum": 1, "default": 1000, "description": "GetRecords polling interval in milliseconds." },
+        "limit": { "type": "integer", "minimum": 1, "maximum": 10000, "default": 1000, "description": "Maximum records requested per GetRecords call." },
+        "access_key_id": { "type": "string", "default": "", "description": "Optional literal AWS access key ID (prefer access_key_id_env)." },
+        "access_key_id_env": { "type": "string", "default": "", "description": "Environment variable supplying AWS access key ID." },
+        "secret_access_key": { "type": "string", "default": "", "description": "Optional literal AWS secret access key (prefer secret_access_key_env)." },
+        "secret_access_key_env": { "type": "string", "default": "", "description": "Environment variable supplying AWS secret access key." },
+        "session_token": { "type": "string", "default": "", "description": "Optional literal AWS STS session token." },
+        "session_token_env": { "type": "string", "default": "", "description": "Environment variable supplying AWS STS session token." },
+        "checkpoint_path": { "type": "string", "default": "", "description": "Atomic shard sequence-number checkpoint JSON path." },
+        "default_service": { "type": "string", "default": "kinesis", "description": "Default service.name." },
+        "tls": { "$ref": "#/$defs/ClientTlsConfig", "description": "Outbound TLS/mTLS configuration." }
+      }
+    },
+    "PubSubSourceConfig": {
+      "description": "Google Cloud Pub/Sub pull consumer ([sources.pubsub]).",
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "enabled": { "type": "boolean", "default": false, "description": "Enable Google Cloud Pub/Sub puller." },
+        "subscription": { "type": "string", "default": "", "description": "Full Pub/Sub subscription resource name (projects/.../subscriptions/...)." },
+        "endpoint": { "type": "string", "default": "https://pubsub.googleapis.com", "description": "Pub/Sub API base URL (override for emulator)." },
+        "max_messages": { "type": "integer", "minimum": 1, "default": 500, "description": "Maximum messages fetched per :pull request." },
+        "poll_interval_ms": { "type": "integer", "minimum": 1, "default": 1000, "description": "Pull loop interval in milliseconds." },
+        "bearer_token": { "type": "string", "default": "", "description": "Optional literal OAuth2 bearer token (prefer bearer_token_env or service_account_json_path)." },
+        "bearer_token_env": { "type": "string", "default": "", "description": "Environment variable supplying a GCP OAuth2 bearer token." },
+        "service_account_json_path": { "type": "string", "default": "", "description": "Path to GCP Service Account JSON key for RS256 JWT token minting." },
+        "token_uri": { "type": "string", "default": "https://oauth2.googleapis.com/token", "description": "OAuth2 token exchange URL." },
+        "default_service": { "type": "string", "default": "pubsub", "description": "Default service.name." },
+        "tls": { "$ref": "#/$defs/ClientTlsConfig", "description": "Outbound TLS/mTLS configuration." }
+      }
+    },
+    "EventHubsSourceConfig": {
+      "description": "Azure Event Hubs source via TLS SASL/PLAIN Kafka wire endpoint ([sources.event_hubs]).",
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "enabled": { "type": "boolean", "default": false, "description": "Enable Azure Event Hubs consumer." },
+        "namespace": { "type": "string", "default": "", "description": "Event Hubs namespace hostname or prefix." },
+        "event_hub": { "type": "string", "default": "", "description": "Event Hub name (Kafka topic)." },
+        "consumer_group": { "type": "string", "default": "$Default", "description": "Consumer group name." },
+        "connection_string": { "type": "string", "default": "", "description": "Literal Event Hubs connection string (prefer connection_string_env)." },
+        "connection_string_env": { "type": "string", "default": "", "description": "Environment variable supplying the Event Hubs connection string." },
+        "default_service": { "type": "string", "default": "event-hubs", "description": "Default service.name." },
+        "tls": { "$ref": "#/$defs/ClientTlsConfig", "description": "Outbound TLS/mTLS configuration." }
+      }
+    },
+    "NatsSourceConfig": {
+      "description": "Native NATS / JetStream subscriber ([sources.nats]).",
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "enabled": { "type": "boolean", "default": false, "description": "Enable NATS subscriber." },
+        "addr": { "type": "string", "default": "127.0.0.1:4222", "description": "NATS server host:port." },
+        "subjects": { "type": "array", "items": { "type": "string" }, "default": [], "description": "NATS subjects (including wildcards like app.logs.>) to subscribe to." },
+        "queue_group": { "type": "string", "default": "", "description": "Optional NATS queue group for load-balanced consumption." },
+        "auth_token": { "type": "string", "default": "", "description": "Optional literal NATS auth token (prefer auth_token_env)." },
+        "auth_token_env": { "type": "string", "default": "", "description": "Environment variable supplying NATS auth token." },
+        "username": { "type": "string", "default": "", "description": "Optional NATS username." },
+        "password": { "type": "string", "default": "", "description": "Optional literal NATS password (prefer password_env)." },
+        "password_env": { "type": "string", "default": "", "description": "Environment variable supplying NATS password." },
+        "default_service": { "type": "string", "default": "nats", "description": "Default service.name." },
+        "tls": { "$ref": "#/$defs/ClientTlsConfig", "description": "Outbound TLS/mTLS credentials." },
+        "tls_enabled": { "type": "boolean", "default": false, "description": "Enable TLS connection to NATS." }
+      }
+    },
+    "MetricsLineSourceConfig": {
+      "description": "InfluxDB Line Protocol HTTP and Graphite Plaintext TCP metrics listeners ([sources.metrics_line]).",
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "enabled": { "type": "boolean", "default": false, "description": "Enable InfluxDB/Graphite metrics intake." },
+        "http_addr": { "type": "string", "default": "", "description": "HTTP bind address serving InfluxDB /write and /api/v2/write." },
+        "graphite_tcp_addr": { "type": "string", "default": "", "description": "TCP bind address serving Graphite plaintext metrics." },
+        "max_request_bytes": { "type": "integer", "minimum": 1024, "default": 16777216, "description": "Maximum HTTP request body size in bytes." },
+        "default_service": { "type": "string", "default": "metrics-line", "description": "Default service.name." },
+        "reuse_port": { "type": "boolean", "default": true, "description": "Enable SO_REUSEPORT." },
+        "tls": { "$ref": "#/$defs/ServerTlsConfig", "description": "Inbound TLS/mTLS settings for HTTP intake." }
+      }
+    },
+    "GelfSourceConfig": {
+      "description": "Graylog Extended Log Format (GELF) UDP, TCP, and HTTP intake ([sources.gelf]).",
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "enabled": { "type": "boolean", "default": false, "description": "Enable GELF listeners." },
+        "udp_addr": { "type": "string", "default": "", "description": "UDP bind address (supports single and chunked GELF datagrams)." },
+        "tcp_addr": { "type": "string", "default": "", "description": "TCP bind address (null-byte delimited GELF frames)." },
+        "http_addr": { "type": "string", "default": "", "description": "HTTP bind address serving POST /gelf." },
+        "max_payload_bytes": { "type": "integer", "minimum": 1024, "default": 1048576, "description": "Maximum accepted GELF message size in bytes." },
+        "default_service": { "type": "string", "default": "gelf", "description": "Default service.name." },
+        "reuse_port": { "type": "boolean", "default": true, "description": "Enable SO_REUSEPORT." },
+        "tls": { "$ref": "#/$defs/ServerTlsConfig", "description": "Inbound TLS/mTLS settings for TCP/HTTP." }
+      }
+    },
+    "SnmpTrapSourceConfig": {
+      "description": "SNMPv1/SNMPv2c ASN.1 BER UDP trap listener ([sources.snmp]).",
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "enabled": { "type": "boolean", "default": false, "description": "Enable SNMP trap UDP listener." },
+        "udp_addr": { "type": "string", "default": "", "description": "UDP bind address (e.g. \"0.0.0.0:1162\")." },
+        "default_service": { "type": "string", "default": "snmp", "description": "Default service.name for decoded trap JSON logs." },
+        "reuse_port": { "type": "boolean", "default": true, "description": "Enable SO_REUSEPORT." }
+      }
+    },
+    "S3SqsSourceConfig": {
+      "description": "AWS S3 + SQS event notification puller with CloudTrail/VPC Flow/ALB/NDJSON decoding ([sources.s3_sqs]).",
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "enabled": { "type": "boolean", "default": false, "description": "Enable S3+SQS puller." },
+        "sqs_queue_url": { "type": "string", "default": "", "description": "Full AWS SQS queue URL." },
+        "region": { "type": "string", "default": "us-east-1", "description": "AWS region for SigV4 signing." },
+        "s3_endpoint_override": { "type": "string", "default": "", "description": "Optional local file:///path or S3-compatible endpoint override." },
+        "allow_http": { "type": "boolean", "default": false, "description": "Allow plain HTTP for custom S3/SQS endpoints." },
+        "default_service": { "type": "string", "default": "aws-s3", "description": "Default service.name." },
+        "poll_interval_ms": { "type": "integer", "minimum": 1, "default": 500, "description": "SQS polling interval in milliseconds." },
+        "max_messages_per_poll": { "type": "integer", "minimum": 1, "maximum": 10, "default": 10, "description": "Maximum SQS messages fetched per poll (1..=10)." },
+        "max_object_bytes": { "type": "integer", "minimum": 1024, "default": 67108864, "description": "Maximum decompressed S3 object size in bytes." },
+        "tls": { "$ref": "#/$defs/ClientTlsConfig", "description": "Outbound TLS/mTLS configuration." }
+      }
+    },
+    "FileTailConfig": {
+      "description": "Checkpointed glob-aware file and directory tailer with rotation detection and multiline stitching ([sources.files]).",
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "enabled": { "type": "boolean", "default": false, "description": "Enable file tailer." },
+        "paths": { "type": "array", "items": { "type": "string" }, "default": [], "description": "Exact paths or glob patterns (e.g. [\"/var/log/app/*.log\"])." },
+        "checkpoint_path": { "type": "string", "default": "", "description": "Crash-safe JSON checkpoint path tracking {inode, offset} cursors." },
+        "default_service": { "type": "string", "default": "file-tail", "description": "Default service.name." },
+        "poll_interval_ms": { "type": "integer", "minimum": 1, "default": 100, "description": "File scan and tail poll interval in milliseconds." },
+        "multiline": { "type": "boolean", "default": false, "description": "Enable stack-trace multiline event stitching." },
+        "multiline_max_lines": { "type": "integer", "minimum": 1, "default": 64, "description": "Maximum lines merged into one multiline record." },
+        "batch_max_lines": { "type": "integer", "minimum": 1, "default": 256, "description": "Maximum log lines packed per OTLP batch." },
+        "start_at_beginning": { "type": "boolean", "default": true, "description": "Read newly discovered files from byte 0 (true) or tail from EOF (false)." }
+      }
+    },
+    "EvtxSourceConfig": {
+      "description": "Pure-Rust binary Windows Event Log (.evtx) BinXML parser and continuous tailer ([sources.evtx]).",
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "enabled": { "type": "boolean", "default": false, "description": "Enable binary .evtx file tailer." },
+        "paths": { "type": "array", "items": { "type": "string" }, "default": [], "description": "List of .evtx files or directories containing .evtx files." },
+        "poll_interval_ms": { "type": "integer", "minimum": 50, "maximum": 60000, "default": 1000, "description": "Polling cadence in milliseconds." },
+        "default_service": { "type": "string", "default": "windows-evtx", "description": "Default service.name attached to emitted OTLP records." },
+        "batch_max_records": { "type": "integer", "minimum": 1, "default": 256, "description": "Maximum records packed per OTLP wire batch." },
+        "max_file_bytes": { "type": "integer", "minimum": 4096, "default": 134217728, "description": "Maximum .evtx file size read per file in bytes." },
+        "read_from_beginning": { "type": "boolean", "default": true, "description": "Emit existing records on first scan (true) or tail only newly appended records (false)." }
+      }
+    },
+    "RestCollectorConfig": {
+      "description": "Scheduled SaaS & Cloud REST API collector ([[sources.collectors]]).",
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "name": { "type": "string", "default": "", "description": "Unique collector identifier (used for checkpoints and fallback service.name)." },
+        "enabled": { "type": "boolean", "default": false, "description": "Enable this scheduled collector." },
+        "preset": {
+          "type": "string",
+          "enum": [
+            "generic_rest",
+            "okta_system_log",
+            "crowdstrike_falcon",
+            "github_audit",
+            "m365_entra",
+            "wiz",
+            "palo_alto",
+            "salesforce",
+            "workday",
+            "cloudflare"
+          ],
+          "default": "generic_rest",
+          "description": "Built-in SaaS collector preset supplying default auth, pagination, and cursor rules."
+        },
+        "url": { "type": "string", "default": "", "description": "REST endpoint URL to poll." },
+        "method": { "type": "string", "enum": ["GET", "POST"], "default": "GET", "description": "HTTP method." },
+        "request_body": { "type": "string", "default": "", "description": "Optional HTTP request body when method = \"POST\"." },
+        "interval_ms": { "type": "integer", "minimum": 100, "default": 60000, "description": "Polling interval in milliseconds." },
+        "max_pages_per_run": { "type": "integer", "minimum": 1, "default": 10, "description": "Safety cap on pages fetched per scheduled cycle." },
+        "auth_mode": {
+          "type": "string",
+          "enum": ["none", "bearer", "ssws", "api_key", "basic", "oauth2_client_credentials"],
+          "default": "none",
+          "description": "REST authentication mode."
+        },
+        "auth_header": { "type": "string", "default": "X-API-Key", "description": "Header name for api_key auth mode." },
+        "token": { "type": "string", "default": "", "description": "Optional literal token/API key (prefer token_env)." },
+        "token_env": { "type": "string", "default": "", "description": "Environment variable supplying the token or basic password." },
+        "basic_username": { "type": "string", "default": "", "description": "Username for HTTP basic authentication." },
+        "oauth_token_url": { "type": "string", "default": "", "description": "OAuth2 token endpoint URL for client_credentials flow." },
+        "oauth_client_id": { "type": "string", "default": "", "description": "OAuth2 client_id." },
+        "oauth_client_secret": { "type": "string", "default": "", "description": "Literal OAuth2 client_secret (prefer oauth_client_secret_env)." },
+        "oauth_client_secret_env": { "type": "string", "default": "", "description": "Environment variable supplying OAuth2 client_secret." },
+        "oauth_scope": { "type": "string", "default": "", "description": "Optional OAuth2 scope string." },
+        "pagination_mode": {
+          "type": "string",
+          "enum": ["auto", "link_header", "json_cursor", "page_number", "none"],
+          "default": "auto",
+          "description": "API pagination strategy."
+        },
+        "items_field": { "type": "string", "default": "", "description": "JSON field path containing event array (empty = root array or preset default)." },
+        "next_cursor_field": { "type": "string", "default": "", "description": "Dotted JSON field path containing the next cursor or nextLink URL." },
+        "cursor_query_param": { "type": "string", "default": "cursor", "description": "Query parameter name for non-URL cursor tokens." },
+        "page_query_param": { "type": "string", "default": "page", "description": "Query parameter name for page_number pagination." },
+        "checkpoint_path": { "type": "string", "default": "", "description": "Atomic JSON cursor checkpoint file path." },
+        "default_service": { "type": "string", "default": "", "description": "Fallback service.name (defaults to collector name)." },
+        "tls": { "$ref": "#/$defs/ClientTlsConfig", "description": "Outbound TLS/mTLS configuration." }
+      }
+    },
+    "SourcesConfig": {
+      "description": "Top-level [sources] configuration enabling non-OTLP push listeners and streaming/file/SaaS pullers.",
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "syslog": { "$ref": "#/$defs/SyslogSourceConfig" },
+        "http": { "$ref": "#/$defs/HttpIntakeConfig" },
+        "statsd": { "$ref": "#/$defs/StatsdSourceConfig" },
+        "fluent": { "$ref": "#/$defs/FluentSourceConfig" },
+        "splunk_s2s": { "$ref": "#/$defs/SplunkS2sSourceConfig" },
+        "netflow": { "$ref": "#/$defs/NetflowSourceConfig" },
+        "beats": { "$ref": "#/$defs/BeatsSourceConfig" },
+        "kafka": { "$ref": "#/$defs/KafkaSourceConfig" },
+        "kinesis": { "$ref": "#/$defs/KinesisSourceConfig" },
+        "pubsub": { "$ref": "#/$defs/PubSubSourceConfig" },
+        "event_hubs": { "$ref": "#/$defs/EventHubsSourceConfig" },
+        "nats": { "$ref": "#/$defs/NatsSourceConfig" },
+        "metrics_line": { "$ref": "#/$defs/MetricsLineSourceConfig" },
+        "gelf": { "$ref": "#/$defs/GelfSourceConfig" },
+        "snmp": { "$ref": "#/$defs/SnmpTrapSourceConfig" },
+        "s3_sqs": { "$ref": "#/$defs/S3SqsSourceConfig" },
+        "files": { "$ref": "#/$defs/FileTailConfig" },
+        "evtx": { "$ref": "#/$defs/EvtxSourceConfig" },
+        "collectors": {
+          "type": "array",
+          "items": { "$ref": "#/$defs/RestCollectorConfig" },
+          "default": [],
+          "description": "Scheduled SaaS and cloud REST API collectors."
+        }
+      }
+    },
+    "DestinationKind": {
+      "type": "string",
+      "enum": [
+        "otlp_http",
+        "splunk_hec",
+        "splunk_s2s",
+        "datadog_logs",
+        "datadog_series",
+        "elastic_bulk",
+        "loki",
+        "clickhouse",
+        "prom_remote_write",
+        "kafka",
+        "nats",
+        "kinesis",
+        "pubsub",
+        "event_hubs",
+        "syslog",
+        "snowflake",
+        "bigquery",
+        "sentinel",
+        "logscale",
+        "google_secops",
+        "slack",
+        "pagerduty",
+        "webhook"
+      ],
+      "default": "otlp_http",
+      "description": "Native enterprise destination wire connector kind."
+    },
+    "DestinationConfig": {
+      "description": "Per-destination sink configuration ([[destinations.destinations]]).",
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "name": { "type": "string", "default": "", "description": "Unique destination name referenced by [[destinations.routes]] and failover_to." },
+        "kind": { "$ref": "#/$defs/DestinationKind" },
+        "enabled": { "type": "boolean", "default": true, "description": "Enable or pause delivery to this destination." },
+        "endpoint": { "type": "string", "default": "", "description": "Target HTTP/HTTPS URL or host:port (for Kafka/NATS/Syslog/Splunk S2S)." },
+        "signals": {
+          "type": "array",
+          "items": { "type": "string", "enum": ["logs", "metrics", "traces", "*"] },
+          "default": [],
+          "description": "Signals accepted by this sink (empty auto-selects based on kind)."
+        },
+        "auth_mode": {
+          "type": "string",
+          "enum": ["auto", "none", "bearer", "splunk", "api_key", "basic"],
+          "default": "auto",
+          "description": "Authentication strategy for outbound requests."
+        },
+        "auth_header": { "type": "string", "default": "X-API-Key", "description": "Custom header name when auth_mode = \"api_key\"." },
+        "token": { "type": "string", "default": "", "description": "Optional literal auth token or API key (prefer token_env)." },
+        "token_env": { "type": "string", "default": "", "description": "Environment variable supplying the destination auth token or API key." },
+        "username": { "type": "string", "default": "", "description": "Optional basic/SASL username." },
+        "password": { "type": "string", "default": "", "description": "Optional literal password (prefer password_env)." },
+        "password_env": { "type": "string", "default": "", "description": "Environment variable supplying the destination password." },
+        "compression": {
+          "type": "string",
+          "enum": ["none", "gzip", "zstd", "snappy"],
+          "default": "none",
+          "description": "Outbound wire payload compression."
+        },
+        "format": {
+          "type": "string",
+          "enum": ["", "json_each_row", "row_binary"],
+          "default": "",
+          "description": "Optional wire format override (e.g. json_each_row or native LEB128 row_binary for ClickHouse)."
+        },
+        "index": { "type": "string", "default": "hallow-logs", "description": "Target index (Splunk/Elasticsearch) or routing key (PagerDuty)." },
+        "table": { "type": "string", "default": "hallow_logs", "description": "Target SQL table (ClickHouse/Snowflake/BigQuery; supports ${service}/${severity} templates)." },
+        "database": { "type": "string", "default": "default", "description": "Target database (ClickHouse/Snowflake)." },
+        "topic": { "type": "string", "default": "hallow-events", "description": "Target Kafka topic, NATS subject, Kinesis stream, Pub/Sub topic, or Event Hub." },
+        "brokers": { "type": "array", "items": { "type": "string" }, "default": [], "description": "Optional Kafka bootstrap broker list ([\"host:9092\"])." },
+        "syslog_protocol": { "type": "string", "enum": ["tcp", "udp"], "default": "tcp", "description": "Syslog sink transport protocol." },
+        "syslog_octet_counting": { "type": "boolean", "default": false, "description": "Enable RFC 6587 octet-counting framing on TCP Syslog sinks." },
+        "queue_capacity": { "type": "integer", "minimum": 1, "default": 1024, "description": "Bounded per-destination batch queue capacity." },
+        "max_queue_bytes": { "type": "integer", "minimum": 1024, "default": 33554432, "description": "Hard byte cap on queued batches for this destination." },
+        "on_backpressure": {
+          "type": "string",
+          "enum": ["block", "drop"],
+          "default": "block",
+          "description": "Queue saturation policy: block (lossless backpressure) or drop (non-blocking)."
+        },
+        "concurrency": { "type": "integer", "minimum": 1, "default": 8, "description": "Concurrent outbound worker tasks per destination." },
+        "max_retries": { "type": "integer", "minimum": 0, "default": 3, "description": "Maximum delivery retry attempts before failover/DLQ." },
+        "timeout_ms": { "type": "integer", "minimum": 1, "default": 5000, "description": "Per-request outbound timeout in milliseconds." },
+        "weight": { "type": "integer", "minimum": 1, "default": 1, "description": "Relative weight inside weighted routing pools." },
+        "failover_to": { "type": "string", "default": "", "description": "Backup destination name invoked when all retries fail." },
+        "dlq_uri": { "type": "string", "default": "", "description": "Optional Dead-Letter Queue URI (file:///path or s3://bucket/prefix)." },
+        "dlq_region": { "type": "string", "default": "", "description": "Optional cloud region for s3:// DLQ." },
+        "dlq_endpoint": { "type": "string", "default": "", "description": "Optional custom S3-compatible endpoint for DLQ." },
+        "wal_mode": {
+          "type": "string",
+          "enum": ["off", "backpressure", "on_backpressure", "always"],
+          "default": "off",
+          "description": "Per-destination persistent disk WAL mode."
+        },
+        "wal_dir": { "type": "string", "default": "", "description": "Directory storing per-destination segmented WAL files." },
+        "wal_max_bytes": { "$ref": "#/$defs/ByteSize", "default": "1GiB", "description": "Maximum persistent disk buffer size for this destination (clamped 64KiB..=64GiB)." },
+        "wal_segment_bytes": { "$ref": "#/$defs/ByteSize", "default": "16MiB", "description": "Target WAL segment rotation size." },
+        "wal_sync_mode": {
+          "type": "string",
+          "enum": ["relaxed", "fsync"],
+          "default": "relaxed",
+          "description": "WAL durability mode: relaxed (flush only) or fsync (sync_data per append)."
+        },
+        "wal_drain_max_bps": { "type": "integer", "minimum": 0, "default": 0, "description": "Optional WAL replay rate limit in bytes/sec (0 = unlimited)." },
+        "circuit_breaker_failures": { "type": "integer", "minimum": 0, "default": 5, "description": "Consecutive delivery failures required to open the circuit breaker (0 disables)." },
+        "circuit_breaker_cooldown_ms": { "type": "integer", "minimum": 100, "maximum": 300000, "default": 5000, "description": "Circuit breaker open cooldown duration in milliseconds." },
+        "tls": { "$ref": "#/$defs/ClientTlsConfig", "description": "Outbound TLS/mTLS credentials." },
+        "tls_enabled": { "type": "boolean", "default": false, "description": "Enable TLS for non-HTTPS TCP sinks (Kafka, NATS, Syslog, Splunk S2S)." },
+        "extra_headers": {
+          "type": "object",
+          "additionalProperties": { "type": "string" },
+          "description": "Additional custom HTTP headers sent to this destination."
+        }
+      }
+    },
+    "DestinationRouteConfig": {
+      "description": "Signal/service routing policy targeting named destinations ([[destinations.routes]]).",
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "name": { "type": "string", "default": "", "description": "Human-readable destination route name." },
+        "match_signal": {
+          "type": "string",
+          "enum": ["", "*", "logs", "metrics", "traces"],
+          "default": "",
+          "description": "Optional signal filter (empty or \"*\" matches all signals)."
+        },
+        "match_service": { "type": "string", "default": "", "description": "Optional exact or prefix (\"pay*\") service.name match." },
+        "targets": { "type": "array", "items": { "type": "string" }, "default": [], "description": "Ordered list of named destinations in [[destinations.destinations]]." },
+        "pool_mode": {
+          "type": "string",
+          "enum": ["fanout", "weighted", "failover"],
+          "default": "fanout",
+          "description": "Target dispatch strategy: fanout, weighted round-robin, or ordered failover."
+        },
+        "final_route": { "type": "boolean", "default": false, "description": "Stop evaluating later routes when matched." }
+      }
+    },
+    "DestinationsConfig": {
+      "description": "Multi-destination fan-out, failover, WAL, and DLQ configuration ([destinations]).",
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "enabled": { "type": "boolean", "default": false, "description": "Enable multi-destination routing." },
+        "destinations": {
+          "type": "array",
+          "items": { "$ref": "#/$defs/DestinationConfig" },
+          "default": [],
+          "description": "Named destination sink definitions."
+        },
+        "routes": {
+          "type": "array",
+          "items": { "$ref": "#/$defs/DestinationRouteConfig" },
+          "default": [],
+          "description": "Routing rules mapping signals and services to destinations."
+        }
+      }
+    },
+    "ControlPlaneConfig": {
+      "description": "Worker fleet control-plane attachment and standalone Web Console settings ([control_plane]).",
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "enabled": { "type": "boolean", "default": false, "description": "Enable worker heartbeat and signed configuration bundle polling from a Hallow Leader." },
+        "leader_url": { "type": "string", "default": "", "description": "Primary Hallow Fleet Leader base URL." },
+        "leader_urls": { "type": "array", "items": { "type": "string" }, "default": [], "description": "Optional ordered list of HA Leader URLs for automatic failover." },
+        "worker_group": { "type": "string", "default": "default", "pattern": "^[A-Za-z0-9._-]{1,64}$", "description": "Logical Worker Group identifier." },
+        "worker_id": { "type": "string", "default": "worker-0", "pattern": "^[A-Za-z0-9._-]{1,64}$", "description": "Stable unique Worker identifier." },
+        "auth_token": { "type": "string", "default": "", "description": "Literal Leader Bearer token (prefer auth_token_env)." },
+        "auth_token_env": { "type": "string", "default": "", "description": "Environment variable supplying the Leader Bearer token." },
+        "signing_secret": { "type": "string", "default": "", "description": "Literal HMAC-SHA256 bundle verification secret (prefer signing_secret_env)." },
+        "signing_secret_env": { "type": "string", "default": "", "description": "Environment variable supplying the HMAC-SHA256 bundle signing secret." },
+        "heartbeat_interval_ms": { "type": "integer", "minimum": 100, "maximum": 300000, "default": 2000, "description": "Heartbeat and bundle poll interval in milliseconds." },
+        "ui_enabled": { "type": "boolean", "default": true, "description": "Serve the embedded SolidJS Control Plane Web Console on the admin listener." },
+        "capture_capacity": { "type": "integer", "minimum": 16, "maximum": 16384, "default": 512, "description": "Bounded ring-buffer capacity for Live Data Capture." },
+        "tls": { "$ref": "#/$defs/ClientTlsConfig", "description": "Outbound TLS/mTLS credentials for Leader communication." }
+      }
+    },
+    "IoUringConfig": {
+      "description": "Optional Linux io_uring registered-buffer network transport configuration ([io_uring]).",
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "enabled": { "type": "boolean", "default": false, "description": "Enable Linux io_uring backend on builds compiled with --features io-uring." },
+        "ring_entries": {
+          "type": "integer",
+          "enum": [16, 32, 64, 128, 256, 512, 1024, 2048, 4096, 8192, 16384, 32768],
+          "default": 256,
+          "description": "Submission queue entries (must be a power of two in 16..=32768)."
+        },
+        "fixed_buffer_count": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 1024,
+          "default": 64,
+          "description": "Number of kernel-registered fixed I/O buffers."
+        },
+        "fixed_buffer_bytes": {
+          "type": "integer",
+          "minimum": 512,
+          "maximum": 1048576,
+          "default": 65536,
+          "description": "Capacity in bytes of each fixed I/O buffer."
+        },
+        "sqpoll": {
+          "type": "boolean",
+          "default": false,
+          "description": "Enable kernel submission-queue polling (IORING_SETUP_SQPOLL)."
+        },
+        "max_line_bytes": {
+          "type": "integer",
+          "minimum": 64,
+          "maximum": 16777216,
+          "default": 65536,
+          "description": "Maximum accepted TCP line length in bytes."
+        }
+      }
+    }
+  }
+}

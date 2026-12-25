@@ -48,10 +48,11 @@ jobs:
         run: git diff --exit-code ui/dist
 
   packaging-check:
-    name: Helm Lint & Shell Scripts
+    name: Packaging, Helm Lint & Shell Scripts
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v7
+      - uses: dtolnay/rust-toolchain@1.97.1
       - uses: azure/setup-helm@v5
       - name: Lint and template Helm chart (default + umbrella matrices)
         run: |
@@ -71,6 +72,15 @@ jobs:
             --set serviceMonitor.enabled=true >/dev/null
       - name: Validate Grafana overview dashboard JSON
         run: python3 -m json.tool deploy/grafana/hallow-overview-dashboard.json >/dev/null
+      - name: Verify crates.io package dry-run
+        run: cargo package --locked --allow-dirty --no-verify
+      - name: Validate nfpm YAML, Homebrew formula, and systemd unit
+        run: |
+          ruby -ryaml -e 'YAML.safe_load(File.read("deploy/nfpm.yaml"))'
+          ruby -c deploy/homebrew/hallow.rb
+          grep -q '^\[Unit\]$' deploy/systemd/hallow.service
+          grep -q '^\[Service\]$' deploy/systemd/hallow.service
+          grep -q '^\[Install\]$' deploy/systemd/hallow.service
       - name: Verify shell script syntax
         run: |
           sh -n scripts/install.sh
