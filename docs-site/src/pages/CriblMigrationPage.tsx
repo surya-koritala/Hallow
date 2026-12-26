@@ -16,8 +16,8 @@ export function CriblMigrationPage() {
         <p class="page-lead">
           Replace Node.js V8 worker fleets with a single pure-Rust binary that keeps identical telemetry routing
           concepts—Sources, Routes, Pipelines, Packs, Destinations, Persistent Queues, Leader/Workers, and Replay—at{' '}
-          <strong>13.3× higher throughput</strong>, <strong>23.6× less CPU</strong>, and{' '}
-          <strong>10.9× lower memory footprint</strong> on AWS Graviton3.
+          <strong>13.3× faster ingest speed</strong> (1M-event burst, ~160 B events), <strong>23.6× less CPU</strong>,
+          and <strong>10.9× lower memory footprint</strong> on AWS Graviton3.
         </p>
       </header>
 
@@ -79,25 +79,26 @@ export function CriblMigrationPage() {
       <section class="doc-section" id="cribl-benchmarks">
         <h2>Measured AWS Graviton3 Comparison</h2>
         <p>
-          Same-host Linux ARM64 shootout on <code>2× c7g.2xlarge</code> (8 vCPU Graviton3, Amazon Linux 2023, cgroup v2{' '}
-          <code>MemorySwapMax=0</code>): simultaneous <strong>500k Syslog TCP + 500k Splunk HEC JSON</strong> (1,000,000
-          events in) → Email &amp; Credit Card PII redaction → 2-way fan-out to ClickHouse + Splunk HEC (2,000,000
-          events delivered).
+          Same-host Linux ARM64 1M-event burst shootout on <code>2× c7g.2xlarge</code> (8 vCPU Graviton3, Amazon Linux
+          2023, cgroup v2 <code>MemorySwapMax=0</code>): simultaneous{' '}
+          <strong>500k Syslog TCP + 500k Splunk HEC JSON</strong> (1,000,000 events in, <code>162.28 MB</code> / ~162 B
+          avg input) → Email &amp; Credit Card PII redaction → 2-way fan-out to ClickHouse-format + Splunk HEC test
+          endpoints. Rates below are <strong>ingest speed</strong> (measured when generators completed, before sink
+          drain).
         </p>
 
-        <DataTable id="cribl-bench-caption" caption="Measured Graviton3 comparison: Hallow v0.15.0 vs Cribl Stream v4.21.2" dense>
+        <DataTable id="cribl-bench-caption" caption="Measured Graviton3 1M-event burst comparison: Hallow v0.15.0 vs Cribl Stream v4.21.2" dense>
           <thead>
             <tr>
               <th scope="col">Engine &amp; cgroup</th>
-              <th scope="col" class="num">Wall Time</th>
-              <th scope="col" class="num">In Rate</th>
-              <th scope="col" class="num">Out Rate</th>
+              <th scope="col" class="num">Ingest Wall</th>
+              <th scope="col" class="num">Ingest Rate (1M burst, ~160 B)</th>
               <th scope="col" class="num">CPU Time</th>
               <th scope="col" class="num">Peak RAM</th>
               <th scope="col" class="num">HEC p99</th>
               <th scope="col" class="num">Wire Egress</th>
               <th scope="col" class="num">PII Leaks</th>
-              <th scope="col" class="num">Compute Cost</th>
+              <th scope="col" class="num">Compute Cost (ingest-based)</th>
             </tr>
           </thead>
           <tbody>
@@ -106,7 +107,6 @@ export function CriblMigrationPage() {
                 <th scope="row">{row.engine}</th>
                 <td class="num">{row.wallTime}</td>
                 <td class="num">{row.inRate}</td>
-                <td class="num">{row.outRate}</td>
                 <td class="num">{row.cpuTime}</td>
                 <td class="num">{row.peakRam}</td>
                 <td class="num">{row.hecP99}</td>
@@ -121,11 +121,13 @@ export function CriblMigrationPage() {
         <div class="callout callout-note">
           <div class="callout-title">Transparent benchmark notes &amp; raw report</div>
           <p>
-            Compute cost uses AWS <code>c7g.2xlarge</code> On-Demand (<code>$0.290/hr</code>, <code>us-east-2</code>)
-            over <code>175.3 MB</code> canonical payload per 1M events. <code>*7,775</code> Cribl PII leaks occurred
-            because Cribl&apos;s standard <code>mask</code> function masked <code>_raw</code> while Splunk HEC parsed
-            fields into JSON properties alongside <code>_raw</code>; adding per-field mask rules would close those leaks
-            at additional V8 CPU cost. Full reproducible script and artifacts:{' '}
+            Ingest-based compute cost uses AWS <code>c7g.2xlarge</code> On-Demand (<code>$0.290/hr</code>,{' '}
+            <code>us-east-2</code>) over <code>162.28 MB</code> actual input bytes per 1M events (<code>162.28 B</code>{' '}
+            avg). Hallow emitted ClickHouse <code>RowBinary</code> while Cribl emitted JSON, and <code>*7,775</code>{' '}
+            Cribl PII leaks occurred because Cribl&apos;s standard <code>mask</code> function masked <code>_raw</code>{' '}
+            while Splunk HEC parsed fields into JSON properties alongside <code>_raw</code>. Sustained{' '}
+            <code>delivered_eps</code> benchmarks matching JSON output and full-field masking are tracked in the updated
+            benchmark suite. Full report:{' '}
             <a
               href={`${REPO_URL}/blob/main/benchmarks/results/v0.15-aws-mixed-shootout.md`}
               target="_blank"
