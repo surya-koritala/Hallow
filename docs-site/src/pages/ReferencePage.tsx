@@ -160,11 +160,16 @@ export function ReferencePage() {
         </DataTable>
         <p>
           <strong>HTTP Error Routing:</strong> Permanent client rejections (<code>HTTP 400</code>, <code>413</code>,{' '}
-          <code>422</code>) increment <code>hallow_dest_permanent_errors_total</code>, route straight to{' '}
-          <code>dlq_uri</code>, and advance the WAL segment checkpoint so a single malformed batch never blocks healthy
-          traffic behind it. Authentication errors (<code>HTTP 401</code>, <code>403</code>) increment{' '}
-          <code>hallow_dest_auth_errors_total</code>, emit a rate-limited <code>dest_auth_error</code> alert, and keep
-          batches in the WAL until credentials are fixed.
+          <code>422</code>) increment <code>hallow_dest_permanent_errors_total</code>, route to <code>dlq_uri</code>{' '}
+          (or a bounded on-disk quarantine folder via <code>quarantine_dir</code> / <code>&lt;wal_dir&gt;/quarantine</code>{' '}
+          when no DLQ is configured, counted in <code>hallow_dest_quarantined_events_total</code>), and advance the WAL
+          segment checkpoint so a single malformed batch never blocks healthy traffic behind it. Authentication errors
+          (<code>HTTP 401</code>, <code>403</code>) and missing upstream resources (<code>HTTP 404</code>, e.g., a
+          missing ClickHouse table or database) increment <code>hallow_dest_auth_errors_total</code> /{' '}
+          <code>hallow_dest_not_found_errors_total</code>, emit rate-limited error alerts, and stay in the WAL to retry
+          once fixed. If <code>splunk_hec_ack_enabled = true</code> and the server returns <code>HTTP 200</code> without
+          an <code>ackId</code>, Hallow logs a <code>splunk_hec_ack_config_error</code>, increments{' '}
+          <code>hallow_dest_splunk_ack_config_errors_total</code>, and does not resend the already-accepted batch.
         </p>
       </section>
 

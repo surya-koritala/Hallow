@@ -49,15 +49,17 @@ pub struct EncodedHttpBatch {
     pub event_count: usize,
 }
 
-/// Classification of an outbound HTTP/gRPC delivery failure driving WAL vs. DLQ routing.
+/// Classification of an outbound HTTP/gRPC delivery failure driving WAL vs. DLQ/quarantine routing.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum HttpFailureClass {
     /// Transient transport/timeout/429/5xx or Splunk indexer ack timeout (retry / retain in WAL).
     Retryable,
-    /// Permanent client rejection (e.g. HTTP 400/404/413/422) — route to DLQ, never block WAL.
+    /// Permanent client rejection (e.g. HTTP 400/413/422) — route to DLQ or bounded quarantine, never block WAL.
     Permanent,
     /// Authentication or authorization failure (HTTP 401/403, gRPC 7/16) — retain in WAL and alert.
     Auth,
+    /// Missing upstream resource (HTTP 404, e.g. `ClickHouse` missing table/DB) — retain in WAL, retry, and alert.
+    NotFound,
 }
 
 /// Outcome of delivering one batch to an HTTP destination.
@@ -68,12 +70,16 @@ pub enum HttpDeliverOutcome {
         bytes: usize,
         retries: u32,
         ack_timeouts: u32,
+        /// `true` when `splunk_hec_ack_enabled = true` but the HTTP 200 response omitted `ackId`
+        /// (server accepted the data without indexer ack — treated as a config error, not resent).
+        ack_config_error: bool,
     },
     Failed {
         reason: String,
         retries: u32,
         class: HttpFailureClass,
         ack_timeouts: u32,
+        status_code: Option<u16>,
     },
 }
 
@@ -937,8 +943,21 @@ pub fn resolve_splunk_ack_uri(event_uri: &str) -> String {
     format!("{trimmed}/services/collector/ack")
 }
 
-/// Parse `ackId` from a Splunk HEC HTTP 200 JSON response (`{"text":"Success","code":0,"ackId":42}`).
-pub fn parse_splunk_ack_id(body: &[u8]) -> Option<u64> {
+/// Parsed outcome of a Splunk HEC HTTP 200 JSON body when indexer ack is enabled.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SplunkHec200Body {
+    /// Server returned `ackId` (`{"text":"Success","code":0,"ackId":42}`).
+    AckId(u64),
+    /// Server returned HTTP 200 (`code == 0` or omitted) with NO `ackId` — data was accepted,
+    /// so HEC indexer ack is not enabled on the server token (config error; must NOT resend).
+    AcceptedWithoutAckId,
+    /// Server returned HTTP 200 with a non-zero Splunk error code.
+    ErrorCode(u64),
+}
+
+/// Parse a Splunk HEC HTTP 200 response body to distinguish a valid `ackId`, an accepted
+/// response lacking `ackId` (server ack disabled), and an explicit non-zero Splunk error code.
+pub fn parse_splunk_hec_200_body(body: &[u8]) -> SplunkHec200Body {
     let mut ack_id: Option<u64> = None;
     let mut code: Option<u64> = None;
     let _ = mini_json::for_each_object_field(body, |k, v| match k {
@@ -954,10 +973,23 @@ pub fn parse_splunk_ack_id(body: &[u8]) -> Option<u64> {
         }
         _ => {}
     });
-    if code.is_some_and(|c| c != 0) {
-        return None;
+    if let Some(c) = code
+        && c != 0
+    {
+        return SplunkHec200Body::ErrorCode(c);
     }
-    ack_id
+    match ack_id {
+        Some(id) => SplunkHec200Body::AckId(id),
+        None => SplunkHec200Body::AcceptedWithoutAckId,
+    }
+}
+
+/// Parse `ackId` from a Splunk HEC HTTP 200 JSON response (`{"text":"Success","code":0,"ackId":42}`).
+pub fn parse_splunk_ack_id(body: &[u8]) -> Option<u64> {
+    match parse_splunk_hec_200_body(body) {
+        SplunkHec200Body::AckId(id) => Some(id),
+        SplunkHec200Body::AcceptedWithoutAckId | SplunkHec200Body::ErrorCode(_) => None,
+    }
 }
 
 /// Parse `acks["<ack_id>"]` boolean status from a Splunk `/services/collector/ack` response
@@ -1701,10 +1733,13 @@ fn classify_grpc_status_header(raw: Option<&str>, msg: Option<&str>) -> GrpcChec
     }
 }
 
-/// Classify a non-2xx HTTP status into retryable, auth (`401`/`403`), or permanent client rejection.
+/// Classify a non-2xx HTTP status into retryable, auth (`401`/`403`), missing resource (`404`),
+/// or permanent client rejection (`400`/`413`/`422`/other `4xx`).
 pub fn classify_http_failure_status(status: StatusCode) -> HttpFailureClass {
     if status == StatusCode::UNAUTHORIZED || status == StatusCode::FORBIDDEN {
         HttpFailureClass::Auth
+    } else if status == StatusCode::NOT_FOUND {
+        HttpFailureClass::NotFound
     } else if status == StatusCode::TOO_MANY_REQUESTS
         || status == StatusCode::REQUEST_TIMEOUT
         || status.is_server_error()
@@ -1967,6 +2002,7 @@ async fn send_http_destination_batch_with_auth(
                 retries: attempt,
                 class: HttpFailureClass::Permanent,
                 ack_timeouts,
+                status_code: None,
             };
         };
 
@@ -2003,6 +2039,7 @@ async fn send_http_destination_batch_with_auth(
                                     bytes: batch.body.len(),
                                     retries: attempt,
                                     ack_timeouts,
+                                    ack_config_error: false,
                                 };
                             }
                             GrpcCheckOutcome::Permanent(reason) => {
@@ -2011,6 +2048,7 @@ async fn send_http_destination_batch_with_auth(
                                     retries: attempt,
                                     class: HttpFailureClass::Permanent,
                                     ack_timeouts,
+                                    status_code: None,
                                 };
                             }
                             GrpcCheckOutcome::Auth(reason) => {
@@ -2019,6 +2057,7 @@ async fn send_http_destination_batch_with_auth(
                                     retries: attempt,
                                     class: HttpFailureClass::Auth,
                                     ack_timeouts,
+                                    status_code: None,
                                 };
                             }
                             GrpcCheckOutcome::Retryable(reason) => {
@@ -2028,6 +2067,7 @@ async fn send_http_destination_batch_with_auth(
                                         retries: attempt,
                                         class: HttpFailureClass::Retryable,
                                         ack_timeouts,
+                                        status_code: None,
                                     };
                                 }
                             }
@@ -2042,6 +2082,7 @@ async fn send_http_destination_batch_with_auth(
                                     retries: attempt,
                                     class: HttpFailureClass::Permanent,
                                     ack_timeouts,
+                                    status_code: None,
                                 };
                             }
                             GrpcCheckOutcome::Auth(reason) => {
@@ -2050,6 +2091,7 @@ async fn send_http_destination_batch_with_auth(
                                     retries: attempt,
                                     class: HttpFailureClass::Auth,
                                     ack_timeouts,
+                                    status_code: None,
                                 };
                             }
                             GrpcCheckOutcome::Ok | GrpcCheckOutcome::Retryable(_) => {}
@@ -2060,6 +2102,7 @@ async fn send_http_destination_batch_with_auth(
                                 retries: attempt,
                                 class: HttpFailureClass::Retryable,
                                 ack_timeouts,
+                                status_code: None,
                             };
                         }
                     }
@@ -2070,6 +2113,7 @@ async fn send_http_destination_batch_with_auth(
                                 retries: attempt,
                                 class: HttpFailureClass::Retryable,
                                 ack_timeouts,
+                                status_code: None,
                             };
                         }
                     }
@@ -2089,6 +2133,7 @@ async fn send_http_destination_batch_with_auth(
                                         retries: attempt,
                                         class: HttpFailureClass::Retryable,
                                         ack_timeouts,
+                                        status_code: Some(StatusCode::OK.as_u16()),
                                     };
                                 }
                                 attempt += 1;
@@ -2104,6 +2149,7 @@ async fn send_http_destination_batch_with_auth(
                                         retries: attempt,
                                         class: HttpFailureClass::Retryable,
                                         ack_timeouts,
+                                        status_code: Some(StatusCode::OK.as_u16()),
                                     };
                                 }
                                 attempt += 1;
@@ -2113,20 +2159,29 @@ async fn send_http_destination_batch_with_auth(
                                 continue;
                             }
                         };
-                    let Some(ack_id) = parse_splunk_ack_id(&body_bytes) else {
-                        if attempt >= max_retries {
-                            return HttpDeliverOutcome::Failed {
-                                reason: "Splunk HEC indexer ack enabled but HTTP 200 response missing ackId"
-                                    .to_owned(),
+                    let ack_id = match parse_splunk_hec_200_body(&body_bytes) {
+                        SplunkHec200Body::AckId(id) => id,
+                        SplunkHec200Body::AcceptedWithoutAckId => {
+                            // Server already accepted the batch (HTTP 200) without returning ackId
+                            // (indexer ack disabled on HEC token). Never resend or loop in WAL;
+                            // surface a clear config error metric and log instead.
+                            return HttpDeliverOutcome::Delivered {
+                                events: batch.event_count,
+                                bytes: batch.body.len(),
                                 retries: attempt,
-                                class: HttpFailureClass::Retryable,
                                 ack_timeouts,
+                                ack_config_error: true,
                             };
                         }
-                        attempt += 1;
-                        let backoff_ms = 25u64.saturating_mul(1u64 << attempt.min(5)).min(1_000);
-                        tokio::time::sleep(Duration::from_millis(backoff_ms)).await;
-                        continue;
+                        SplunkHec200Body::ErrorCode(code) => {
+                            return HttpDeliverOutcome::Failed {
+                                reason: format!("Splunk HEC JSON error code {code}"),
+                                retries: attempt,
+                                class: HttpFailureClass::Permanent,
+                                ack_timeouts,
+                                status_code: Some(StatusCode::BAD_REQUEST.as_u16()),
+                            };
+                        }
                     };
                     match poll_splunk_hec_ack(
                         client,
@@ -2146,6 +2201,7 @@ async fn send_http_destination_batch_with_auth(
                                 bytes: batch.body.len(),
                                 retries: attempt,
                                 ack_timeouts,
+                                ack_config_error: false,
                             };
                         }
                         SplunkAckPollResult::AuthFailed(reason) => {
@@ -2154,6 +2210,7 @@ async fn send_http_destination_batch_with_auth(
                                 retries: attempt,
                                 class: HttpFailureClass::Auth,
                                 ack_timeouts,
+                                status_code: Some(StatusCode::UNAUTHORIZED.as_u16()),
                             };
                         }
                         SplunkAckPollResult::TimedOut(reason) => {
@@ -2164,6 +2221,7 @@ async fn send_http_destination_batch_with_auth(
                                     retries: attempt,
                                     class: HttpFailureClass::Retryable,
                                     ack_timeouts,
+                                    status_code: None,
                                 };
                             }
                         }
@@ -2175,6 +2233,7 @@ async fn send_http_destination_batch_with_auth(
                         bytes: batch.body.len(),
                         retries: attempt,
                         ack_timeouts,
+                        ack_config_error: false,
                     };
                 }
             }
@@ -2188,6 +2247,7 @@ async fn send_http_destination_batch_with_auth(
                         retries: attempt,
                         class,
                         ack_timeouts,
+                        status_code: Some(status.as_u16()),
                     };
                 }
             }
@@ -2198,6 +2258,7 @@ async fn send_http_destination_batch_with_auth(
                         retries: attempt,
                         class: HttpFailureClass::Retryable,
                         ack_timeouts,
+                        status_code: None,
                     };
                 }
             }
@@ -2208,6 +2269,7 @@ async fn send_http_destination_batch_with_auth(
                         retries: attempt,
                         class: HttpFailureClass::Retryable,
                         ack_timeouts,
+                        status_code: None,
                     };
                 }
             }
@@ -3233,6 +3295,7 @@ mod tests {
                     bytes: batch.body.len(),
                     retries: 0,
                     ack_timeouts: 0,
+                    ack_config_error: false,
                 }
             );
         }
@@ -4487,6 +4550,18 @@ mod tests {
             HttpFailureClass::Auth
         );
         assert_eq!(
+            classify_http_failure_status(StatusCode::NOT_FOUND),
+            HttpFailureClass::NotFound
+        );
+        assert_eq!(
+            parse_splunk_hec_200_body(br#"{"text":"Success","code":0}"#),
+            SplunkHec200Body::AcceptedWithoutAckId
+        );
+        assert_eq!(
+            parse_splunk_hec_200_body(br#"{"text":"Invalid","code":6}"#),
+            SplunkHec200Body::ErrorCode(6)
+        );
+        assert_eq!(
             classify_http_failure_status(StatusCode::SERVICE_UNAVAILABLE),
             HttpFailureClass::Retryable
         );
@@ -4633,6 +4708,7 @@ mod tests {
                 bytes: batch_a.body.len(),
                 retries: 1,
                 ack_timeouts: 1,
+                ack_config_error: false,
             }
         );
         assert_eq!(event_posts.load(Ordering::Relaxed), 2);

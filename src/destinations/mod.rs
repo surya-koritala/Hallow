@@ -198,6 +198,11 @@ pub struct DestinationConfig {
     /// Optional cloud region / custom S3 endpoint for `s3://` or `gs://`/`az://` DLQ.
     pub dlq_region: String,
     pub dlq_endpoint: String,
+    /// Optional bounded on-disk quarantine folder for permanent `400`/`413`/`422` rejections
+    /// when `dlq_uri` is not configured. Defaults to `<wal_dir>/quarantine` when `wal_dir` is set.
+    pub quarantine_dir: String,
+    /// Maximum disk budget for the local quarantine folder (clamped `64 KiB ..= 16 GiB`, default `64 MiB`).
+    pub quarantine_max_bytes: ByteSize,
     /// Per-destination WAL mode: `off` (default), `backpressure`, `on_backpressure`, or `always`.
     ///
     /// **Default durability behavior:** With the default `wal_mode = "off"` and no `dlq_uri` or
@@ -281,6 +286,8 @@ impl Default for DestinationConfig {
             dlq_uri: String::new(),
             dlq_region: String::new(),
             dlq_endpoint: String::new(),
+            quarantine_dir: String::new(),
+            quarantine_max_bytes: ByteSize::bytes(64 * 1024 * 1024),
             wal_mode: "off".to_owned(),
             wal_dir: String::new(),
             wal_max_bytes: ByteSize::bytes(1024 * 1024 * 1024),
@@ -593,13 +600,26 @@ pub struct SingleDestMetrics {
     pub disk_buffer_spilled: AtomicU64,
     pub disk_buffer_replayed: AtomicU64,
     pub circuit_open: AtomicU64,
-    /// Permanent client rejections (e.g. HTTP 400/413/422) routed straight to DLQ without
-    /// blocking the WAL.
+    /// Permanent client rejections (e.g. HTTP 400/413/422) routed straight to DLQ or bounded
+    /// quarantine without blocking the WAL.
     pub permanent_errors: AtomicU64,
     /// Authentication / authorization rejections (HTTP 401/403) retained in WAL with error alert.
     pub auth_errors: AtomicU64,
+    /// Upstream missing-resource rejections (HTTP 404, e.g. missing `ClickHouse` table/DB) retained
+    /// in WAL, retried, and alerted.
+    pub not_found_errors: AtomicU64,
     /// Splunk HEC indexer acknowledgement timeouts triggering batch resends.
     pub splunk_ack_timeouts: AtomicU64,
+    /// Splunk HEC config mismatches where `splunk_hec_ack_enabled = true` but HTTP 200 returned no `ackId`.
+    pub splunk_ack_config_errors: AtomicU64,
+    /// Batches diverted to the bounded on-disk quarantine folder when no `dlq_uri` is configured.
+    pub quarantined_batches: AtomicU64,
+    /// Telemetry events diverted to the bounded on-disk quarantine folder.
+    pub quarantined_events: AtomicU64,
+    /// Current disk bytes held in this destination's bounded quarantine folder.
+    pub quarantine_bytes: AtomicU64,
+    /// Oldest quarantine files evicted to stay within `quarantine_max_bytes`.
+    pub quarantine_evicted: AtomicU64,
 }
 
 /// Non-secret connection metadata exposed in `/api/v1/destinations`.
@@ -627,88 +647,104 @@ impl DestinationsMetrics {
     /// Render Prometheus exposition lines for all configured destinations.
     pub fn render_prometheus(&self, out: &mut String) {
         for (name, kind, m) in &self.per_dest {
-            let k = kind.as_str();
-            let _ = writeln!(
-                out,
-                "hallow_dest_events_sent_total{{dest=\"{name}\",kind=\"{k}\"}} {}",
-                m.events_sent.load(Ordering::Relaxed)
-            );
-            let _ = writeln!(
-                out,
-                "hallow_dest_batches_sent_total{{dest=\"{name}\",kind=\"{k}\"}} {}",
-                m.batches_sent.load(Ordering::Relaxed)
-            );
-            let _ = writeln!(
-                out,
-                "hallow_dest_bytes_sent_total{{dest=\"{name}\",kind=\"{k}\"}} {}",
-                m.bytes_sent.load(Ordering::Relaxed)
-            );
-            let _ = writeln!(
-                out,
-                "hallow_dest_failures_total{{dest=\"{name}\",kind=\"{k}\"}} {}",
-                m.failures.load(Ordering::Relaxed)
-            );
-            let _ = writeln!(
-                out,
-                "hallow_dest_dlq_written_total{{dest=\"{name}\",kind=\"{k}\"}} {}",
-                m.dlq_written.load(Ordering::Relaxed)
-            );
-            let _ = writeln!(
-                out,
-                "hallow_dest_dlq_replayed_total{{dest=\"{name}\",kind=\"{k}\"}} {}",
-                m.dlq_replayed.load(Ordering::Relaxed)
-            );
-            let _ = writeln!(
-                out,
-                "hallow_dest_failovers_total{{dest=\"{name}\",kind=\"{k}\"}} {}",
-                m.failovers.load(Ordering::Relaxed)
-            );
-            let _ = writeln!(
-                out,
-                "hallow_dest_backpressure_drops_total{{dest=\"{name}\",kind=\"{k}\"}} {}",
-                m.backpressure_drops.load(Ordering::Relaxed)
-            );
-            let _ = writeln!(
-                out,
-                "hallow_dest_dropped_events_total{{dest=\"{name}\",kind=\"{k}\"}} {}",
-                m.dropped_events.load(Ordering::Relaxed)
-            );
-            let _ = writeln!(
-                out,
-                "hallow_dest_disk_buffer_bytes{{dest=\"{name}\",kind=\"{k}\"}} {}",
-                m.disk_buffer_bytes.load(Ordering::Relaxed)
-            );
-            let _ = writeln!(
-                out,
-                "hallow_dest_disk_buffer_spilled_total{{dest=\"{name}\",kind=\"{k}\"}} {}",
-                m.disk_buffer_spilled.load(Ordering::Relaxed)
-            );
-            let _ = writeln!(
-                out,
-                "hallow_dest_disk_buffer_replayed_total{{dest=\"{name}\",kind=\"{k}\"}} {}",
-                m.disk_buffer_replayed.load(Ordering::Relaxed)
-            );
-            let _ = writeln!(
-                out,
-                "hallow_dest_circuit_open{{dest=\"{name}\",kind=\"{k}\"}} {}",
-                m.circuit_open.load(Ordering::Relaxed)
-            );
-            let _ = writeln!(
-                out,
-                "hallow_dest_permanent_errors_total{{dest=\"{name}\",kind=\"{k}\"}} {}",
-                m.permanent_errors.load(Ordering::Relaxed)
-            );
-            let _ = writeln!(
-                out,
-                "hallow_dest_auth_errors_total{{dest=\"{name}\",kind=\"{k}\"}} {}",
-                m.auth_errors.load(Ordering::Relaxed)
-            );
-            let _ = writeln!(
-                out,
-                "hallow_dest_splunk_ack_timeouts_total{{dest=\"{name}\",kind=\"{k}\"}} {}",
-                m.splunk_ack_timeouts.load(Ordering::Relaxed)
-            );
+            render_single_dest_prometheus(out, name, kind.as_str(), m);
         }
+    }
+}
+
+fn render_single_dest_prometheus(out: &mut String, name: &str, k: &str, m: &SingleDestMetrics) {
+    let counters: [(&str, u64); 22] = [
+        (
+            "hallow_dest_events_sent_total",
+            m.events_sent.load(Ordering::Relaxed),
+        ),
+        (
+            "hallow_dest_batches_sent_total",
+            m.batches_sent.load(Ordering::Relaxed),
+        ),
+        (
+            "hallow_dest_bytes_sent_total",
+            m.bytes_sent.load(Ordering::Relaxed),
+        ),
+        (
+            "hallow_dest_failures_total",
+            m.failures.load(Ordering::Relaxed),
+        ),
+        (
+            "hallow_dest_dlq_written_total",
+            m.dlq_written.load(Ordering::Relaxed),
+        ),
+        (
+            "hallow_dest_dlq_replayed_total",
+            m.dlq_replayed.load(Ordering::Relaxed),
+        ),
+        (
+            "hallow_dest_failovers_total",
+            m.failovers.load(Ordering::Relaxed),
+        ),
+        (
+            "hallow_dest_backpressure_drops_total",
+            m.backpressure_drops.load(Ordering::Relaxed),
+        ),
+        (
+            "hallow_dest_dropped_events_total",
+            m.dropped_events.load(Ordering::Relaxed),
+        ),
+        (
+            "hallow_dest_disk_buffer_bytes",
+            m.disk_buffer_bytes.load(Ordering::Relaxed),
+        ),
+        (
+            "hallow_dest_disk_buffer_spilled_total",
+            m.disk_buffer_spilled.load(Ordering::Relaxed),
+        ),
+        (
+            "hallow_dest_disk_buffer_replayed_total",
+            m.disk_buffer_replayed.load(Ordering::Relaxed),
+        ),
+        (
+            "hallow_dest_circuit_open",
+            m.circuit_open.load(Ordering::Relaxed),
+        ),
+        (
+            "hallow_dest_permanent_errors_total",
+            m.permanent_errors.load(Ordering::Relaxed),
+        ),
+        (
+            "hallow_dest_auth_errors_total",
+            m.auth_errors.load(Ordering::Relaxed),
+        ),
+        (
+            "hallow_dest_not_found_errors_total",
+            m.not_found_errors.load(Ordering::Relaxed),
+        ),
+        (
+            "hallow_dest_splunk_ack_timeouts_total",
+            m.splunk_ack_timeouts.load(Ordering::Relaxed),
+        ),
+        (
+            "hallow_dest_splunk_ack_config_errors_total",
+            m.splunk_ack_config_errors.load(Ordering::Relaxed),
+        ),
+        (
+            "hallow_dest_quarantined_batches_total",
+            m.quarantined_batches.load(Ordering::Relaxed),
+        ),
+        (
+            "hallow_dest_quarantined_events_total",
+            m.quarantined_events.load(Ordering::Relaxed),
+        ),
+        (
+            "hallow_dest_quarantine_bytes",
+            m.quarantine_bytes.load(Ordering::Relaxed),
+        ),
+        (
+            "hallow_dest_quarantine_evicted_total",
+            m.quarantine_evicted.load(Ordering::Relaxed),
+        ),
+    ];
+    for (metric, val) in counters {
+        let _ = writeln!(out, "{metric}{{dest=\"{name}\",kind=\"{k}\"}} {val}");
     }
 }
 

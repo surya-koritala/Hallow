@@ -4270,6 +4270,16 @@
           "default": "",
           "description": "Optional custom S3-compatible endpoint for DLQ."
         },
+        "quarantine_dir": {
+          "type": "string",
+          "default": "",
+          "description": "Optional bounded on-disk quarantine folder for permanent 400/413/422 rejections when dlq_uri is not configured. Defaults to <wal_dir>/quarantine when wal_dir is set."
+        },
+        "quarantine_max_bytes": {
+          "$ref": "#/$defs/ByteSize",
+          "default": "64MiB",
+          "description": "Maximum disk budget for the local quarantine folder (clamped 64KiB..=16GiB; oldest files evicted when exceeded)."
+        },
         "wal_mode": {
           "type": "string",
           "enum": [
