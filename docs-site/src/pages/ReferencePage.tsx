@@ -98,6 +98,20 @@ export function ReferencePage() {
           <code>max_queue_bytes</code> is specified as an integer byte count, while <code>wal_max_bytes</code> and{' '}
           <code>wal_segment_bytes</code> accept human sizes such as <code>"4GiB"</code> and <code>"16MiB"</code>.
         </p>
+        <div class="callout callout-warn" role="note" aria-label="Default destination drop behavior">
+          <div class="callout-title">Default behavior: wal_mode = &quot;off&quot; drops batches after retries</div>
+          <p>
+            By default, destinations start with <code>wal_mode = &quot;off&quot;</code> and no <code>dlq_uri</code> or{' '}
+            <code>failover_to</code>. If a downstream destination is unreachable and exhausts <code>max_retries</code>,
+            those batches are permanently dropped, counted per destination in{' '}
+            <code>hallow_dest_dropped_events_total</code>, and reported via a rate-limited{' '}
+            <code>dest_events_dropped</code> error log. Hallow also emits a{' '}
+            <code>dest_no_durability_fallback</code> startup warning whenever an enabled destination lacks WAL, DLQ,
+            and failover. Enable <code>wal_mode = &quot;on_backpressure&quot;</code> (or <code>&quot;always&quot;</code>
+            ) with <code>wal_dir</code> on real disk, or configure <code>dlq_uri</code> / <code>failover_to</code> for
+            outage retention.
+          </p>
+        </div>
         <CodeBlock code={REF_DESTINATIONS_WAL_TOML} lang="toml" label="[destinations] FIFO WAL & Circuit Breaker" />
       </section>
 

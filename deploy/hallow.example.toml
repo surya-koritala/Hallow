@@ -298,6 +298,12 @@ multiline = true
 
 [destinations]
 enabled = false
+# Default durability note: each destination defaults to `wal_mode = "off"` with no `dlq_uri` or
+# `failover_to`. In that default mode, batches that fail after `max_retries` are permanently
+# dropped (counted in `hallow_dest_dropped_events_total`, rate-limited error log
+# `dest_events_dropped`, and startup warning `dest_no_durability_fallback`).
+# Set `wal_mode = "on_backpressure"` + `wal_dir`, `dlq_uri`, or `failover_to` to retain data
+# during downstream outages.
 
 # [[destinations.destinations]]
 # name = "clickhouse_logs"
