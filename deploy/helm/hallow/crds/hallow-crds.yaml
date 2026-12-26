@@ -1,0 +1,323 @@
+apiVersion: apiextensions.k8s.io/v1
+kind: CustomResourceDefinition
+metadata:
+  name: hallowpipelines.hallow.io
+spec:
+  group: hallow.io
+  names:
+    plural: hallowpipelines
+    singular: hallowpipeline
+    kind: HallowPipeline
+    listKind: HallowPipelineList
+    shortNames:
+      - hp
+  scope: Namespaced
+  versions:
+    - name: v1alpha1
+      served: true
+      storage: true
+      subresources:
+        status: {}
+      additionalPrinterColumns:
+        - name: Group
+          type: string
+          jsonPath: .spec.workerGroup
+        - name: Enabled
+          type: boolean
+          jsonPath: .spec.enabled
+        - name: Phase
+          type: string
+          jsonPath: .status.phase
+        - name: Bundle
+          type: integer
+          jsonPath: .status.bundleVersion
+        - name: Age
+          type: date
+          jsonPath: .metadata.creationTimestamp
+      schema:
+        openAPIV3Schema:
+          type: object
+          description: Declarative Hallow telemetry pipeline, PII firewall, metric transforms, log folding, and tail-sampling policy fragment.
+          properties:
+            spec:
+              type: object
+              required:
+                - toml
+              properties:
+                workerGroup:
+                  type: string
+                  default: default
+                  minLength: 1
+                  maxLength: 64
+                  pattern: "^[A-Za-z0-9._-]+$"
+                  description: Target Hallow Fleet Worker Group name.
+                enabled:
+                  type: boolean
+                  default: true
+                  description: Whether this fragment is included when compiling the Worker Group bundle.
+                priority:
+                  type: integer
+                  format: int32
+                  default: 100
+                  description: Deterministic merge ordering priority (lower values merge first).
+                toml:
+                  type: string
+                  minLength: 1
+                  description: Hallow TOML configuration fragment ([pipelines], [pii], [metric_transforms], [logs], [sampling]).
+            status:
+              type: object
+              properties:
+                observedGeneration:
+                  type: integer
+                  format: int64
+                  description: Most recent metadata.generation observed by the Hallow Operator.
+                phase:
+                  type: string
+                  description: Current reconciliation phase (Synced, Invalid, Error, Disabled).
+                bundleVersion:
+                  type: integer
+                  format: int64
+                  description: Active Fleet Leader bundle version containing this CRD.
+                bundleSha256:
+                  type: string
+                  description: SHA-256 hex digest of the compiled Worker Group TOML bundle.
+                lastSyncedAt:
+                  type: string
+                  description: RFC 3339 UTC timestamp of the last status reconciliation.
+                message:
+                  type: string
+                  description: Human-readable status summary or validation/sync diagnostic error.
+                conditions:
+                  type: array
+                  items:
+                    type: object
+                    required:
+                      - type
+                      - status
+                    properties:
+                      type:
+                        type: string
+                      status:
+                        type: string
+                      reason:
+                        type: string
+                      message:
+                        type: string
+                      lastTransitionTime:
+                        type: string
+---
+apiVersion: apiextensions.k8s.io/v1
+kind: CustomResourceDefinition
+metadata:
+  name: hallowsources.hallow.io
+spec:
+  group: hallow.io
+  names:
+    plural: hallowsources
+    singular: hallowsource
+    kind: HallowSource
+    listKind: HallowSourceList
+    shortNames:
+      - hs
+  scope: Namespaced
+  versions:
+    - name: v1alpha1
+      served: true
+      storage: true
+      subresources:
+        status: {}
+      additionalPrinterColumns:
+        - name: Group
+          type: string
+          jsonPath: .spec.workerGroup
+        - name: Enabled
+          type: boolean
+          jsonPath: .spec.enabled
+        - name: Phase
+          type: string
+          jsonPath: .status.phase
+        - name: Bundle
+          type: integer
+          jsonPath: .status.bundleVersion
+        - name: Age
+          type: date
+          jsonPath: .metadata.creationTimestamp
+      schema:
+        openAPIV3Schema:
+          type: object
+          description: Declarative Hallow telemetry ingestion source fragment ([sources.*]).
+          properties:
+            spec:
+              type: object
+              required:
+                - toml
+              properties:
+                workerGroup:
+                  type: string
+                  default: default
+                  minLength: 1
+                  maxLength: 64
+                  pattern: "^[A-Za-z0-9._-]+$"
+                  description: Target Hallow Fleet Worker Group name.
+                enabled:
+                  type: boolean
+                  default: true
+                  description: Whether this fragment is included when compiling the Worker Group bundle.
+                priority:
+                  type: integer
+                  format: int32
+                  default: 100
+                  description: Deterministic merge ordering priority (lower values merge first).
+                toml:
+                  type: string
+                  minLength: 1
+                  description: Hallow TOML configuration fragment ([sources.*]).
+            status:
+              type: object
+              properties:
+                observedGeneration:
+                  type: integer
+                  format: int64
+                  description: Most recent metadata.generation observed by the Hallow Operator.
+                phase:
+                  type: string
+                  description: Current reconciliation phase (Synced, Invalid, Error, Disabled).
+                bundleVersion:
+                  type: integer
+                  format: int64
+                  description: Active Fleet Leader bundle version containing this CRD.
+                bundleSha256:
+                  type: string
+                  description: SHA-256 hex digest of the compiled Worker Group TOML bundle.
+                lastSyncedAt:
+                  type: string
+                  description: RFC 3339 UTC timestamp of the last status reconciliation.
+                message:
+                  type: string
+                  description: Human-readable status summary or validation/sync diagnostic error.
+                conditions:
+                  type: array
+                  items:
+                    type: object
+                    required:
+                      - type
+                      - status
+                    properties:
+                      type:
+                        type: string
+                      status:
+                        type: string
+                      reason:
+                        type: string
+                      message:
+                        type: string
+                      lastTransitionTime:
+                        type: string
+---
+apiVersion: apiextensions.k8s.io/v1
+kind: CustomResourceDefinition
+metadata:
+  name: hallowdestinations.hallow.io
+spec:
+  group: hallow.io
+  names:
+    plural: hallowdestinations
+    singular: hallowdestination
+    kind: HallowDestination
+    listKind: HallowDestinationList
+    shortNames:
+      - hd
+  scope: Namespaced
+  versions:
+    - name: v1alpha1
+      served: true
+      storage: true
+      subresources:
+        status: {}
+      additionalPrinterColumns:
+        - name: Group
+          type: string
+          jsonPath: .spec.workerGroup
+        - name: Enabled
+          type: boolean
+          jsonPath: .spec.enabled
+        - name: Phase
+          type: string
+          jsonPath: .status.phase
+        - name: Bundle
+          type: integer
+          jsonPath: .status.bundleVersion
+        - name: Age
+          type: date
+          jsonPath: .metadata.creationTimestamp
+      schema:
+        openAPIV3Schema:
+          type: object
+          description: Declarative Hallow telemetry destination sink and routing fragment ([destinations]).
+          properties:
+            spec:
+              type: object
+              required:
+                - toml
+              properties:
+                workerGroup:
+                  type: string
+                  default: default
+                  minLength: 1
+                  maxLength: 64
+                  pattern: "^[A-Za-z0-9._-]+$"
+                  description: Target Hallow Fleet Worker Group name.
+                enabled:
+                  type: boolean
+                  default: true
+                  description: Whether this fragment is included when compiling the Worker Group bundle.
+                priority:
+                  type: integer
+                  format: int32
+                  default: 100
+                  description: Deterministic merge ordering priority (lower values merge first).
+                toml:
+                  type: string
+                  minLength: 1
+                  description: Hallow TOML configuration fragment ([destinations], [[destinations.destinations]], [[destinations.routes]]).
+            status:
+              type: object
+              properties:
+                observedGeneration:
+                  type: integer
+                  format: int64
+                  description: Most recent metadata.generation observed by the Hallow Operator.
+                phase:
+                  type: string
+                  description: Current reconciliation phase (Synced, Invalid, Error, Disabled).
+                bundleVersion:
+                  type: integer
+                  format: int64
+                  description: Active Fleet Leader bundle version containing this CRD.
+                bundleSha256:
+                  type: string
+                  description: SHA-256 hex digest of the compiled Worker Group TOML bundle.
+                lastSyncedAt:
+                  type: string
+                  description: RFC 3339 UTC timestamp of the last status reconciliation.
+                message:
+                  type: string
+                  description: Human-readable status summary or validation/sync diagnostic error.
+                conditions:
+                  type: array
+                  items:
+                    type: object
+                    required:
+                      - type
+                      - status
+                    properties:
+                      type:
+                        type: string
+                      status:
+                        type: string
+                      reason:
+                        type: string
+                      message:
+                        type: string
+                      lastTransitionTime:
+                        type: string

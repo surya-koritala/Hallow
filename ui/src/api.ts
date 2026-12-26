@@ -292,6 +292,44 @@ export interface SavedLakeQuery {
   created_at_ms: number;
 }
 
+export interface ColdAlertRule {
+  id: string;
+  name: string;
+  enabled: boolean;
+  source: string;
+  signal: 'logs' | 'traces' | 'metrics';
+  query: string;
+  distributed: boolean;
+  interval_secs: number;
+  lookback_secs: number;
+  metric_field: string;
+  condition_op: 'gt' | 'gte' | 'lt' | 'lte' | 'eq';
+  threshold: number;
+  cooldown_secs: number;
+  notify_kind: 'webhook' | 'slack' | 'pagerduty';
+  notify_url: string;
+  has_token: boolean;
+  last_run_ms: number;
+  last_value: number;
+  last_status: 'pending' | 'ok' | 'firing' | 'error';
+  last_error: string;
+  last_fired_ms: number;
+  fire_count: number;
+}
+
+export interface ColdAlertEvaluation {
+  rule_id: string;
+  rule_name: string;
+  status: 'ok' | 'firing' | 'error';
+  observed_value: number;
+  threshold: number;
+  rows_matched: number;
+  notified: boolean;
+  cooldown_suppressed: boolean;
+  error: string;
+  evaluated_at_ms: number;
+}
+
 export interface OpAmpAgentRow {
   instance_uid: string;
   status: 'healthy' | 'stale';
@@ -435,6 +473,13 @@ export function fmtTimestampNs(ns: number): string {
 export function fmtDateTimeNs(ns: number): string {
   if (!Number.isFinite(ns) || ns <= 0) return '—';
   const d = new Date(Math.floor(ns / 1_000_000));
+  if (Number.isNaN(d.getTime())) return '—';
+  return d.toISOString().replace('T', ' ').slice(0, 19) + 'Z';
+}
+
+export function fmtDateTimeMs(ms: number): string {
+  if (!Number.isFinite(ms) || ms <= 0) return '—';
+  const d = new Date(ms);
   if (Number.isNaN(d.getTime())) return '—';
   return d.toISOString().replace('T', ' ').slice(0, 19) + 'Z';
 }

@@ -71,6 +71,8 @@ jobs:
             --set leader.replicaCount=2 \
             --set leader.ha.enabled=true \
             --set leader.ha.storeUri=s3://example-bucket/hallow-ha \
+            --set operator.enabled=true \
+            --set operator.namespace=observability \
             --set serviceMonitor.enabled=true >/dev/null
       - name: Validate Grafana overview dashboard JSON
         run: python3 -m json.tool deploy/grafana/hallow-overview-dashboard.json >/dev/null
@@ -97,6 +99,7 @@ jobs:
           bash -n scripts/live_m25_ql_dist_search_cloud_e2e.sh
           bash -n scripts/live_k8s_helm_e2e.sh
           bash -n scripts/live_rolling_upgrade_e2e.sh
+          bash -n scripts/live_m28_operator_and_cold_alerts_e2e.sh
           bash -n scripts/live_resilience_and_auth_e2e.sh
           bash -n scripts/ci_live_container_e2e.sh
           bash -n benchmarks/aws/run_live_aws_services_e2e.sh

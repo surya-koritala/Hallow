@@ -937,6 +937,7 @@ pub struct FleetManager {
     pub ha: Option<Arc<HaCoordinator>>,
     pub opamp: Arc<crate::control::opamp::OpAmpRegistry>,
     pub saved_queries: Arc<SavedQueryStore>,
+    pub cold_alerts: Arc<crate::control::cold_alerts::ColdAlertStore>,
     ha_node_id: String,
     ui_enabled: bool,
 }
@@ -952,6 +953,10 @@ impl FleetManager {
         let audit = Arc::new(AuditLog::open(audit_path)?);
         let saved_queries_path = cfg.data_dir.as_ref().map(|d| d.join("saved_queries.json"));
         let saved_queries = Arc::new(SavedQueryStore::open(saved_queries_path)?);
+        let cold_alerts_path = cfg.data_dir.as_ref().map(|d| d.join("cold_alerts.json"));
+        let cold_alerts = Arc::new(crate::control::cold_alerts::ColdAlertStore::open(
+            cold_alerts_path,
+        )?);
         let capture = Arc::new(LiveCaptureHub::new(cfg.capture_capacity));
         let gitops = Arc::new(GitOpsManager::new(cfg.gitops.clone())?);
         let ha = if cfg.ha.enabled {
@@ -993,6 +998,7 @@ impl FleetManager {
             ha,
             opamp: Arc::new(crate::control::opamp::OpAmpRegistry::default()),
             saved_queries,
+            cold_alerts,
             ha_node_id,
             ui_enabled: cfg.ui_enabled,
         })
@@ -1036,7 +1042,63 @@ impl FleetManager {
              hallow_leader_active_alerts {alerts}\n"
         );
         self.opamp.metrics().render_prometheus(&mut out);
+        self.cold_alerts.metrics().render_prometheus(&mut out);
         out
+    }
+
+    /// Evaluate all due scheduled cold-lake alert rules (only when Active Leader in HA mode).
+    pub async fn evaluate_due_cold_alerts(&self) {
+        if let Some(ref ha) = self.ha
+            && !ha.is_active()
+        {
+            return;
+        }
+        let eval_ns = unix_now_ns();
+        let now_ms = eval_ns / 1_000_000;
+        let due_ids = self.cold_alerts.due_rule_ids(now_ms);
+        for rule_id in due_ids {
+            let Some(rule) = self.cold_alerts.get_rule(&rule_id) else {
+                continue;
+            };
+            let req =
+                crate::control::cold_alerts::ColdAlertStore::build_search_request(&rule, eval_ns);
+            let report_res = self.execute_distributed_search(&req).await;
+            let _ = self
+                .cold_alerts
+                .evaluate_rule_with_report(&rule_id, report_res, &self.http_client, now_ms, false)
+                .await;
+        }
+    }
+
+    /// Evaluate a single cold-lake alert rule on demand (bypassing cooldown) and return JSON.
+    ///
+    /// # Errors
+    /// Returns an error string if the rule ID does not exist.
+    pub async fn evaluate_cold_alert_now(
+        &self,
+        rule_id: &str,
+    ) -> Result<(crate::control::cold_alerts::ColdAlertEvaluation, String), String> {
+        let Some(rule) = self.cold_alerts.get_rule(rule_id) else {
+            return Err(format!("cold alert rule '{rule_id}' not found"));
+        };
+        let eval_ns = unix_now_ns();
+        let now_ms = eval_ns / 1_000_000;
+        let req = crate::control::cold_alerts::ColdAlertStore::build_search_request(&rule, eval_ns);
+        let report_res = self.execute_distributed_search(&req).await;
+        let eval = self
+            .cold_alerts
+            .evaluate_rule_with_report(rule_id, report_res, &self.http_client, now_ms, true)
+            .await?;
+        let alerts_json = self.cold_alerts.list_json();
+        let alerts_arr = alerts_json
+            .strip_prefix("{\"alerts\":")
+            .and_then(|s| s.strip_suffix('}'))
+            .unwrap_or("[]");
+        let combined = format!(
+            "{{\"evaluation\":{},\"alerts\":{alerts_arr}}}",
+            eval.to_json()
+        );
+        Ok((eval, combined))
     }
 
     /// Return the active bundle TOML for `group` (or `"default"`) if published, used to push
@@ -2358,6 +2420,7 @@ pub async fn start_leader(mut cfg: LeaderConfig) -> Result<RunningLeader, String
                 _ = alert_shutdown.changed() => break,
                 _ = tick.tick() => {
                     let _ = alert_fleet.evaluate_alerts().await;
+                    alert_fleet.evaluate_due_cold_alerts().await;
                     if jwks_enabled {
                         jwks_ticks = jwks_ticks.wrapping_add(1);
                         // Refresh JWKS every 5 minutes (60 * 5s) for live key rotation.
@@ -3340,6 +3403,94 @@ async fn handle_leader_req(
                     fleet
                         .audit
                         .record(&p, "cold.search.delete", &id, "ok", "deleted");
+                    json_resp(StatusCode::OK, json)
+                }
+                Err(msg) if msg.contains("not found") => {
+                    json_resp(StatusCode::NOT_FOUND, json_error(&msg))
+                }
+                Err(msg) => json_resp(StatusCode::BAD_REQUEST, json_error(&msg)),
+            }
+        }
+        (Method::GET, "/api/v1/search/alerts") => {
+            if let Err(e) = authz(req.headers(), Action::Read, None) {
+                return auth_err_resp(&e);
+            }
+            json_resp(StatusCode::OK, fleet.cold_alerts.list_json())
+        }
+        (Method::POST, "/api/v1/search/alerts") => {
+            let p = match authz(req.headers(), Action::Edit, None) {
+                Ok(p) => p,
+                Err(e) => return auth_err_resp(&e),
+            };
+            let Ok(body) = read_body_bounded(req.into_body(), MAX_API_BODY_BYTES).await else {
+                return json_resp(
+                    StatusCode::BAD_REQUEST,
+                    json_error("cold alert body too large"),
+                );
+            };
+            let Ok(raw) = std::str::from_utf8(&body) else {
+                return json_resp(
+                    StatusCode::BAD_REQUEST,
+                    json_error("cold alert body must be UTF-8"),
+                );
+            };
+            match fleet.cold_alerts.upsert_from_json(raw) {
+                Ok((rule, json)) => {
+                    fleet.audit.record(
+                        &p,
+                        "cold.alerts.save",
+                        &rule.id,
+                        "ok",
+                        &format!("name={} notify={}", rule.name, rule.notify_kind),
+                    );
+                    json_resp(StatusCode::CREATED, json)
+                }
+                Err(msg) => json_resp(StatusCode::BAD_REQUEST, json_error(&msg)),
+            }
+        }
+        (Method::DELETE, "/api/v1/search/alerts") => {
+            let p = match authz(req.headers(), Action::Edit, None) {
+                Ok(p) => p,
+                Err(e) => return auth_err_resp(&e),
+            };
+            let id = extract_query_param(query_str.as_deref(), "id").unwrap_or_default();
+            match fleet.cold_alerts.delete_by_id(&id) {
+                Ok(json) => {
+                    fleet
+                        .audit
+                        .record(&p, "cold.alerts.delete", &id, "ok", "deleted");
+                    json_resp(StatusCode::OK, json)
+                }
+                Err(msg) if msg.contains("not found") => {
+                    json_resp(StatusCode::NOT_FOUND, json_error(&msg))
+                }
+                Err(msg) => json_resp(StatusCode::BAD_REQUEST, json_error(&msg)),
+            }
+        }
+        (Method::POST, "/api/v1/search/alerts/evaluate") => {
+            let p = match authz(req.headers(), Action::Operate, None) {
+                Ok(p) => p,
+                Err(e) => return auth_err_resp(&e),
+            };
+            let id = extract_query_param(query_str.as_deref(), "id").unwrap_or_default();
+            if id.trim().is_empty() {
+                return json_resp(
+                    StatusCode::BAD_REQUEST,
+                    json_error("missing 'id' query parameter"),
+                );
+            }
+            match fleet.evaluate_cold_alert_now(&id).await {
+                Ok((eval, json)) => {
+                    fleet.audit.record(
+                        &p,
+                        "cold.alerts.evaluate",
+                        &id,
+                        &eval.status,
+                        &format!(
+                            "value={} threshold={} notified={}",
+                            eval.observed_value, eval.threshold, eval.notified
+                        ),
+                    );
                     json_resp(StatusCode::OK, json)
                 }
                 Err(msg) if msg.contains("not found") => {
@@ -6792,6 +6943,245 @@ renew_interval_ms = 1000
             Some("my query 1")
         );
 
+        leader.shutdown().await;
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    #[allow(clippy::too_many_lines)]
+    async fn leader_cold_alerts_crud_evaluate_and_persistence_end_to_end() {
+        let dir = std::env::temp_dir().join(format!(
+            "hallow-cold-alerts-http-{}-{}",
+            std::process::id(),
+            unix_now_ns()
+        ));
+        let lake_dir = dir.join("lake");
+        fs::create_dir_all(&lake_dir).unwrap();
+
+        // Seed 3 real ERROR logs into Parquet cold lake
+        let mut enc = crate::sources::OtlpLogBatchEncoder::new("checkout-api");
+        let seed_ns = unix_now_ns();
+        for i in 0..3u64 {
+            enc.push_record(
+                b"checkout-api",
+                seed_ns.saturating_sub(5_000_000_000) + i * 1_000_000,
+                17,
+                b"ERROR",
+                b"payment gateway timeout",
+                &[],
+            );
+        }
+        let (otlp_bytes, _) = enc.finish().unwrap();
+        let tap_cfg = crate::config::ColdTapConfig {
+            enabled: true,
+            destination: format!("file://{}", lake_dir.display()),
+            max_rows: 1,
+            node_id: "fleet-alert-e2e".to_owned(),
+            ..Default::default()
+        };
+        let (handle, worker) = crate::cold::spawn_cold_tap(tap_cfg).unwrap();
+        assert!(handle.try_enqueue_logs(otlp_bytes));
+        drop(handle);
+        worker.await.unwrap();
+
+        // Spin up a real loopback webhook receiver
+        let wh_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let wh_addr = wh_listener.local_addr().unwrap();
+        let wh_received = Arc::new(Mutex::new(Vec::<String>::new()));
+        let wh_received_bg = Arc::clone(&wh_received);
+        let wh_task = tokio::spawn(async move {
+            for _ in 0..4 {
+                let Ok((stream, _)) = wh_listener.accept().await else {
+                    break;
+                };
+                let rec = Arc::clone(&wh_received_bg);
+                tokio::spawn(async move {
+                    let _ = AutoServerBuilder::new(TokioExecutor::new())
+                        .serve_connection(
+                            TokioIo::new(stream),
+                            service_fn(move |req: Request<Incoming>| {
+                                let rec = Arc::clone(&rec);
+                                async move {
+                                    let body = req.into_body().collect().await.unwrap().to_bytes();
+                                    rec.lock()
+                                        .unwrap()
+                                        .push(String::from_utf8_lossy(&body).into_owned());
+                                    Ok::<_, Infallible>(
+                                        Response::builder()
+                                            .status(StatusCode::OK)
+                                            .body(Full::new(Bytes::from_static(b"ok")))
+                                            .unwrap(),
+                                    )
+                                }
+                            }),
+                        )
+                        .await;
+                });
+            }
+        });
+
+        let cfg = LeaderConfig {
+            bind_addr: "127.0.0.1:0".parse().unwrap(),
+            data_dir: Some(dir.clone()),
+            signing_secret: "secret".to_owned(),
+            ..Default::default()
+        };
+        let leader = start_leader(cfg).await.unwrap();
+        let base_url = format!("http://{}", leader.addr);
+        let client = build_http_client(&ClientTlsConfig::default(), false).unwrap();
+
+        // 1. Initial GET returns empty alerts
+        let init = client
+            .request(
+                Request::builder()
+                    .method(Method::GET)
+                    .uri(format!("{base_url}/api/v1/search/alerts"))
+                    .body(Full::new(Bytes::new()))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(init.status(), StatusCode::OK);
+        let init_body = String::from_utf8(
+            init.into_body()
+                .collect()
+                .await
+                .unwrap()
+                .to_bytes()
+                .to_vec(),
+        )
+        .unwrap();
+        assert_eq!(init_body, "{\"alerts\":[]}");
+
+        // 2. POST creates a cold alert rule pointing at local Parquet + webhook
+        let create_payload = format!(
+            "{{\"id\":\"checkout-err\",\"name\":\"Checkout Errors\",\"source\":\"file://{}\",\"signal\":\"logs\",\"query\":\"service=checkout-api | stats count() by service\",\"lookback_secs\":300,\"interval_secs\":60,\"condition_op\":\"gte\",\"threshold\":3,\"notify_kind\":\"webhook\",\"notify_url\":\"http://{wh_addr}/alert\",\"notify_token\":\"top-secret-tok\",\"cooldown_secs\":300,\"enabled\":true}}",
+            lake_dir.display()
+        );
+        let created = client
+            .request(
+                Request::builder()
+                    .method(Method::POST)
+                    .uri(format!("{base_url}/api/v1/search/alerts"))
+                    .body(Full::new(Bytes::from(create_payload)))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(created.status(), StatusCode::CREATED);
+        let created_body = String::from_utf8(
+            created
+                .into_body()
+                .collect()
+                .await
+                .unwrap()
+                .to_bytes()
+                .to_vec(),
+        )
+        .unwrap();
+        assert!(created_body.contains("Checkout Errors"), "{created_body}");
+        assert!(!created_body.contains("top-secret-tok"), "{created_body}");
+        assert!(dir.join("cold_alerts.json").exists());
+
+        // 3. Invalid POST rejected with 400
+        let bad = client
+            .request(
+                Request::builder()
+                    .method(Method::POST)
+                    .uri(format!("{base_url}/api/v1/search/alerts"))
+                    .body(Full::new(Bytes::from(r#"{"name":"Bad","source":""}"#)))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(bad.status(), StatusCode::BAD_REQUEST);
+
+        // 4. POST /api/v1/search/alerts/evaluate fires rule & delivers real webhook
+        let eval_resp = client
+            .request(
+                Request::builder()
+                    .method(Method::POST)
+                    .uri(format!(
+                        "{base_url}/api/v1/search/alerts/evaluate?id=checkout-err"
+                    ))
+                    .body(Full::new(Bytes::new()))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(eval_resp.status(), StatusCode::OK);
+        let eval_body = String::from_utf8(
+            eval_resp
+                .into_body()
+                .collect()
+                .await
+                .unwrap()
+                .to_bytes()
+                .to_vec(),
+        )
+        .unwrap();
+        assert!(eval_body.contains("\"status\":\"firing\""), "{eval_body}");
+        assert!(eval_body.contains("\"notified\":true"), "{eval_body}");
+        assert!(!wh_received.lock().unwrap().is_empty());
+
+        // 5. Missing evaluate ID returns 404
+        let eval_miss = client
+            .request(
+                Request::builder()
+                    .method(Method::POST)
+                    .uri(format!("{base_url}/api/v1/search/alerts/evaluate?id=nope"))
+                    .body(Full::new(Bytes::new()))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(eval_miss.status(), StatusCode::NOT_FOUND);
+
+        // 6. Scheduler pass + Prometheus metrics check
+        leader.fleet.evaluate_due_cold_alerts().await;
+        let prom = leader.fleet.metrics_prometheus();
+        assert!(
+            prom.contains("hallow_cold_alerts_evaluations_total"),
+            "{prom}"
+        );
+
+        // 7. DELETE missing returns 404; DELETE existing returns 200
+        let del_miss = client
+            .request(
+                Request::builder()
+                    .method(Method::DELETE)
+                    .uri(format!("{base_url}/api/v1/search/alerts?id=missing"))
+                    .body(Full::new(Bytes::new()))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(del_miss.status(), StatusCode::NOT_FOUND);
+
+        let del_ok = client
+            .request(
+                Request::builder()
+                    .method(Method::DELETE)
+                    .uri(format!("{base_url}/api/v1/search/alerts?id=checkout-err"))
+                    .body(Full::new(Bytes::new()))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(del_ok.status(), StatusCode::OK);
+        let del_body = String::from_utf8(
+            del_ok
+                .into_body()
+                .collect()
+                .await
+                .unwrap()
+                .to_bytes()
+                .to_vec(),
+        )
+        .unwrap();
+        assert_eq!(del_body, "{\"alerts\":[]}");
+
+        wh_task.abort();
         leader.shutdown().await;
         let _ = fs::remove_dir_all(&dir);
     }
