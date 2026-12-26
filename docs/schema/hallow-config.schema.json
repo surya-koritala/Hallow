@@ -4215,7 +4215,28 @@
           "type": "integer",
           "minimum": 1024,
           "default": 33554432,
-          "description": "Hard byte cap on queued batches for this destination."
+          "description": "Hard byte cap on queued and open-batch payloads for this destination."
+        },
+        "batch_max_rows": {
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 1000000,
+          "default": 0,
+          "description": "Post-routing per-destination batch row limit (0 uses vendor-safe defaults, e.g. 50000 for ClickHouse, 5000 for Splunk HEC, 1000 for Datadog Logs; 1 disables combining)."
+        },
+        "batch_max_bytes": {
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 268435456,
+          "default": 0,
+          "description": "Post-routing per-destination batch byte limit before sending (0 uses vendor-safe defaults clamped to max_queue_bytes)."
+        },
+        "batch_max_wait_ms": {
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 300000,
+          "default": 0,
+          "description": "Maximum milliseconds to hold a partial open batch before flushing (0 uses vendor-safe defaults)."
         },
         "on_backpressure": {
           "type": "string",

@@ -104,6 +104,10 @@ jobs:
           bash -n scripts/smoke_delivered_benchmark.sh
           bash -n scripts/ci_live_container_e2e.sh
           bash -n benchmarks/aws/run_hec_outage_suite.sh
+          bash -n benchmarks/aws/run_clickhouse_batching_bench.sh
+          bash -n benchmarks/aws/run_mixed_delivered_shootout.sh
+          bash -n benchmarks/aws/run_k8s_edge_sustained.sh
+          bash -n benchmarks/aws/run_crash_wal_durability.sh
           bash -n benchmarks/aws/run_live_aws_services_e2e.sh
           bash -n benchmarks/aws/run_v019_io_uring_shootout.sh
           bash -n benchmarks/aws/run_v019_scale_ceiling.sh

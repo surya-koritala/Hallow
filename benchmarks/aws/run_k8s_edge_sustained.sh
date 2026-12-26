@@ -71,6 +71,19 @@ RUN_TIMEOUT_S="${RUN_TIMEOUT_S:-300}"
 SAME_CORPUS_ALL="${SAME_CORPUS_ALL:-0}"
 ALLOW_EBS_FALLBACK="${ALLOW_EBS_FALLBACK:-0}"
 
+# Calculate estimated runtime (4 agents x REPEATS x ~95s + 30m build/corpus/margin) and refuse if >= AUTO_TERMINATE_MINS
+EST_WORK_MINS=$(((4 * REPEATS * 95 + 59) / 60))
+if [ "$SAME_CORPUS_ALL" = "1" ]; then
+  EST_WORK_MINS=$(((4 * REPEATS * RUN_TIMEOUT_S + 59) / 60))
+fi
+SETUP_AND_MARGIN_MINS=30
+EST_TOTAL_MINS=$((EST_WORK_MINS + SETUP_AND_MARGIN_MINS))
+if [ "$EST_TOTAL_MINS" -ge "$AUTO_TERMINATE_MINS" ]; then
+  echo "ERROR: Estimated run time (${EST_TOTAL_MINS} min = 4 agents x ${REPEATS} repeat(s) + ${SETUP_AND_MARGIN_MINS}m setup/corpus/margin) meets or exceeds AUTO_TERMINATE_MINS=${AUTO_TERMINATE_MINS}." >&2
+  echo "       Lower REPEATS or raise AUTO_TERMINATE_MINS." >&2
+  exit 2
+fi
+
 # Per-agent physical CRI line counts (each MUST be divisible by 10: 8 'F' + 1 'P' + 1 'F' = 9 logical events).
 # Sized so EVERY agent sustains >= 60s to full EOF + sink receipt while keeping 4x5 repeats inside ~25 min.
 HALLOW_CRI_LINES="${HALLOW_CRI_LINES:-60000000}"
