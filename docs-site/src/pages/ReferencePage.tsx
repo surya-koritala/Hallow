@@ -171,6 +171,101 @@ export function ReferencePage() {
           an <code>ackId</code>, Hallow logs a <code>splunk_hec_ack_config_error</code>, increments{' '}
           <code>hallow_dest_splunk_ack_config_errors_total</code>, and does not resend the already-accepted batch.
         </p>
+
+        <h3>Per-Destination Batching Defaults</h3>
+        <p>
+          Each destination combines routed OTLP batches independently inside its own worker pool until any of{' '}
+          <code>batch_max_rows</code>, <code>batch_max_bytes</code>, or <code>batch_max_wait_ms</code> is reached, so
+          one slow destination never stalls siblings. Memory held in an open batch counts directly against{' '}
+          <code>max_queue_bytes</code> (exposed as <code>hallow_dest_open_batch_bytes</code>), open batches flush on
+          graceful shutdown, WAL frames are checkpointed or deleted only after the combined request succeeds, and
+          retries resend the exact same encoded bytes so ClickHouse tables with <code>insert_deduplicate</code> can
+          deduplicate retries cleanly. Setting any field to <code>0</code> applies the vendor-safe default below (set{' '}
+          <code>batch_max_rows = 1</code> to disable combining).
+        </p>
+        <DataTable id="dest-batch-defaults-caption" caption="Default per-destination batch limits and vendor caps">
+          <thead>
+            <tr>
+              <th scope="col">Destination Kind</th>
+              <th scope="col">Default Rows</th>
+              <th scope="col">Default Bytes</th>
+              <th scope="col">Max Wait</th>
+              <th scope="col">Vendor Limit &amp; Rationale</th>
+            </tr>
+          </thead>
+          <tbody>
+            <tr>
+              <th scope="row"><code>clickhouse</code></th>
+              <td><code>50,000</code></td>
+              <td><code>10 MiB</code></td>
+              <td><code>1,000 ms</code></td>
+              <td>MergeTree performs best at 10k–100k rows/insert to prevent <code>Too many parts</code>.</td>
+            </tr>
+            <tr>
+              <th scope="row"><code>snowflake</code>, <code>bigquery</code></th>
+              <td><code>10,000</code></td>
+              <td><code>8 MiB</code></td>
+              <td><code>1,000 ms</code></td>
+              <td>BigQuery <code>insertAll</code> hard limit is 10 MiB / 10k rows; leaves JSON headroom.</td>
+            </tr>
+            <tr>
+              <th scope="row"><code>splunk_hec</code></th>
+              <td><code>5,000</code></td>
+              <td><code>2 MiB</code></td>
+              <td><code>500 ms</code></td>
+              <td>Keeps POSTs within Splunk HEC best-practice 1–5 MB sizing for low indexer ack latency.</td>
+            </tr>
+            <tr>
+              <th scope="row"><code>elastic_bulk</code>, <code>opensearch</code></th>
+              <td><code>5,000</code></td>
+              <td><code>5 MiB</code></td>
+              <td><code>500 ms</code></td>
+              <td>Matches Elastic/OpenSearch 5–15 MB <code>_bulk</code> guidance; stays under AWS 10 MiB cap.</td>
+            </tr>
+            <tr>
+              <th scope="row"><code>datadog_logs</code>, <code>datadog_series</code></th>
+              <td><code>1,000</code></td>
+              <td><code>4 MiB</code></td>
+              <td><code>500 ms</code></td>
+              <td>Datadog Logs v2 hard cap is 1,000 events and 5 MiB uncompressed per request.</td>
+            </tr>
+            <tr>
+              <th scope="row"><code>loki</code>, <code>otlp_http</code>, <code>otlp_grpc</code>, <code>prom_remote_write</code></th>
+              <td><code>2,000–2,048</code></td>
+              <td><code>2 MiB</code></td>
+              <td><code>500 ms</code></td>
+              <td>Stays safely below standard 4 MiB gRPC / Loki distributor request ceilings.</td>
+            </tr>
+            <tr>
+              <th scope="row"><code>cloudwatch_logs</code>, <code>event_hubs</code>, <code>azure_monitor</code></th>
+              <td><code>1,000</code></td>
+              <td><code>768 KiB</code></td>
+              <td><code>500 ms</code></td>
+              <td>Hard 1 MiB API payload limit across CloudWatch <code>PutLogEvents</code> and Azure ingestion.</td>
+            </tr>
+            <tr>
+              <th scope="row"><code>kinesis</code></th>
+              <td><code>500</code></td>
+              <td><code>4 MiB</code></td>
+              <td><code>500 ms</code></td>
+              <td>AWS Kinesis <code>PutRecords</code> hard cap is 500 records and 5 MiB per call.</td>
+            </tr>
+            <tr>
+              <th scope="row"><code>kafka</code>, <code>nats</code>, <code>syslog</code>, <code>splunk_s2s</code></th>
+              <td><code>1,024–2,048</code></td>
+              <td><code>512–768 KiB</code></td>
+              <td><code>200 ms</code></td>
+              <td>Respects default 1 MiB Kafka/NATS broker limits with low streaming flush latency.</td>
+            </tr>
+            <tr>
+              <th scope="row"><code>slack</code>, <code>pagerduty</code>, <code>webhook</code></th>
+              <td><code>100</code></td>
+              <td><code>256 KiB</code></td>
+              <td><code>250 ms</code></td>
+              <td>Tight webhook payload limits and fast alert delivery.</td>
+            </tr>
+          </tbody>
+        </DataTable>
       </section>
 
       <section class="doc-section" id="ha-leader">
