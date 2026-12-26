@@ -37,15 +37,41 @@ cd "$ROOT_DIR"
 AWS_PROFILE="${AWS_PROFILE:-}"
 AWS_REGION="${AWS_REGION:-us-east-2}"
 INSTANCE_TYPE="${INSTANCE_TYPE:-c7g.2xlarge}"
+AUTO_TERMINATE_MINS="${AUTO_TERMINATE_MINS:-180}"
 SIZES="${SIZES:-160 512 1024}"
 DURATION_SECS="${DURATION_SECS:-60}"
 REPEATS="${REPEATS:-5}"
 SEQ_CHECK_RECORDS="${SEQ_CHECK_RECORDS:-5000000}"
 VECTOR_VER="${VECTOR_VER:-0.64.0}"
+INCLUDE_CRIBL="${INCLUDE_CRIBL:-0}"
 CRIBL_VER="${CRIBL_VER:-4.21.2}"
 CRIBL_BUILD="${CRIBL_BUILD:-4.21.2-6bb7f54b}"
 RUST_TOOLCHAIN="${RUST_TOOLCHAIN:-1.97.1}"
 INSTANCE_HOURLY_USD="${INSTANCE_HOURLY_USD:-0.290}"
+
+if [ -z "$AWS_PROFILE" ]; then
+  echo "ERROR: AWS_PROFILE must be set (refusing to use the default AWS profile)." >&2
+  exit 2
+fi
+
+GIT_SHA="$(git rev-parse HEAD 2>/dev/null || echo unknown)"
+GIT_BRANCH="$(git rev-parse --abbrev-ref HEAD 2>/dev/null || echo unknown)"
+GIT_DIRTY="$(git status --porcelain 2>/dev/null | wc -l | tr -d ' ')"
+
+if [ "$GIT_DIRTY" != "0" ]; then
+  echo "ERROR: Refusing to run benchmark on a dirty working tree (${GIT_DIRTY} modified/untracked files). Commit/merge all code first." >&2
+  exit 2
+fi
+for req_file in src/bench.rs src/destinations/router.rs src/wal.rs; do
+  if [ ! -f "$req_file" ]; then
+    echo "ERROR: Missing required source file '$req_file' on HEAD (${GIT_SHA})." >&2
+    exit 2
+  fi
+done
+if ! grep -q "splunk_hec_ack_enabled" src/destinations/mod.rs || ! grep -q "batch_max_rows" src/destinations/mod.rs; then
+  echo "ERROR: HEAD (${GIT_SHA}) does not contain all merged code (missing splunk_hec_ack_enabled/batch_max_rows). Run benchmarks only on a commit with all merged PRs." >&2
+  exit 2
+fi
 
 RUN_ID="${RUN_ID:-$(date -u +%Y%m%dT%H%M%SZ)-$(openssl rand -hex 3)}"
 OUT_DIR="${OUT_DIR:-$ROOT_DIR/benchmarks/results/raw/mixed-delivered-${RUN_ID}}"
@@ -59,16 +85,14 @@ log() {
 }
 
 aws_cmd() {
-  if [ -n "$AWS_PROFILE" ]; then
-    aws --profile "$AWS_PROFILE" --region "$AWS_REGION" "$@"
-  else
-    aws --region "$AWS_REGION" "$@"
-  fi
+  aws --profile "$AWS_PROFILE" --region "$AWS_REGION" "$@"
 }
 
-GIT_SHA="$(git rev-parse HEAD 2>/dev/null || echo unknown)"
-GIT_BRANCH="$(git rev-parse --abbrev-ref HEAD 2>/dev/null || echo unknown)"
-GIT_DIRTY="$(git status --porcelain 2>/dev/null | wc -l | tr -d ' ')"
+USER_DATA_FILE="${OUT_DIR}/.ec2-userdata.sh"
+cat > "$USER_DATA_FILE" <<EOF
+#!/bin/bash
+shutdown -h +${AUTO_TERMINATE_MINS} "Hallow benchmark safety auto-terminate timer"
+EOF
 
 KEY_NAME="hallow-mixed-${RUN_ID}"
 SG_NAME="hallow-mixed-sg-${RUN_ID}"
@@ -110,7 +134,7 @@ cleanup() {
 
   local all_ids=()
   local id seen existing
-  for id in "${EC2_IDS[@]}" $tagged_ids; do
+  for id in ${EC2_IDS[@]+"${EC2_IDS[@]}"} $tagged_ids; do
     if [ -n "$id" ] && [ "$id" != "None" ]; then
       seen=0
       if [ "${#all_ids[@]}" -gt 0 ]; then
@@ -155,6 +179,7 @@ cleanup() {
   fi
 
   rm -rf "$LOCAL_TMP"
+  rm -f "$USER_DATA_FILE"
 
   log "==> [POST-CLEANUP VERIFICATION] Querying live AWS (${AWS_REGION})..."
   local rem_run rem_all rem_sg
@@ -239,19 +264,45 @@ launch_node() {
     --security-group-ids "$SG_ID" \
     --subnet-id "$SUBNET_ID" \
     --associate-public-ip-address \
-    "${extra_args[@]}" \
+    --instance-initiated-shutdown-behavior terminate \
+    --user-data "file://${USER_DATA_FILE}" \
+    ${extra_args[@]+"${extra_args[@]}"} \
     --block-device-mappings "[{\"DeviceName\":\"/dev/xvda\",\"Ebs\":{\"VolumeSize\":${vol_gb},\"VolumeType\":\"gp3\",\"DeleteOnTermination\":true}}]" \
     --tag-specifications "ResourceType=instance,Tags=[{Key=Name,Value=hallow-mixed-${role}-${RUN_ID}},{Key=Project,Value=Hallow},{Key=Suite,Value=mixed-delivered},{Key=Role,Value=${role}},{Key=RunId,Value=${RUN_ID}}]" \
     --query 'Instances[0].InstanceId' --output text
 }
 
-log "==> [3/9] Launching 3x ${INSTANCE_TYPE} (LOADGEN + SUT + SINK)"
+record_instance() {
+  local id="$1"
+  if [ -n "$id" ] && [ "$id" != "None" ]; then
+    EC2_IDS+=("$id")
+    printf '%s\n' "$id" >> "${OUT_DIR}/launched_instances.txt"
+  fi
+}
+
+log "==> [3/9] Launching 3x ${INSTANCE_TYPE} (LOADGEN + SUT + SINK, auto-terminate=${AUTO_TERMINATE_MINS}m)"
 if [ "$CREATED_PG" -eq 1 ]; then
-  if SUT_ID="$(launch_node "sut" 48 1 2>/dev/null)" \
-     && LG_ID="$(launch_node "loadgen" 32 1 2>/dev/null)" \
-     && SINK_ID="$(launch_node "sink" 32 1 2>/dev/null)"; then
-    EC2_IDS+=("$SUT_ID" "$LG_ID" "$SINK_ID")
+  PG_OK=1
+  if SUT_ID="$(launch_node "sut" 48 1 2>/dev/null)"; then
+    record_instance "$SUT_ID"
   else
+    PG_OK=0
+  fi
+  if [ "$PG_OK" -eq 1 ]; then
+    if LG_ID="$(launch_node "loadgen" 32 1 2>/dev/null)"; then
+      record_instance "$LG_ID"
+    else
+      PG_OK=0
+    fi
+  fi
+  if [ "$PG_OK" -eq 1 ]; then
+    if SINK_ID="$(launch_node "sink" 32 1 2>/dev/null)"; then
+      record_instance "$SINK_ID"
+    else
+      PG_OK=0
+    fi
+  fi
+  if [ "$PG_OK" -eq 0 ]; then
     log "    Cluster Placement Group launch failed (capacity); terminating partial instances and retrying in same subnet (${SUBNET_ID})..."
     PARTIAL_IDS=()
     [ -n "$SUT_ID" ] && PARTIAL_IDS+=("$SUT_ID")
@@ -265,15 +316,15 @@ if [ "$CREATED_PG" -eq 1 ]; then
     aws_cmd ec2 delete-placement-group --group-name "$PG_NAME" >/dev/null 2>&1 || true
     CREATED_PG=0
     PLACEMENT_MODE="same-subnet:${SUBNET_AZ}"
-    SUT_ID="$(launch_node "sut" 48 0)"; EC2_IDS+=("$SUT_ID")
-    LG_ID="$(launch_node "loadgen" 32 0)"; EC2_IDS+=("$LG_ID")
-    SINK_ID="$(launch_node "sink" 32 0)"; EC2_IDS+=("$SINK_ID")
+    SUT_ID="$(launch_node "sut" 48 0)"; record_instance "$SUT_ID"
+    LG_ID="$(launch_node "loadgen" 32 0)"; record_instance "$LG_ID"
+    SINK_ID="$(launch_node "sink" 32 0)"; record_instance "$SINK_ID"
   fi
 else
   PLACEMENT_MODE="same-subnet:${SUBNET_AZ}"
-  SUT_ID="$(launch_node "sut" 48 0)"; EC2_IDS+=("$SUT_ID")
-  LG_ID="$(launch_node "loadgen" 32 0)"; EC2_IDS+=("$LG_ID")
-  SINK_ID="$(launch_node "sink" 32 0)"; EC2_IDS+=("$SINK_ID")
+  SUT_ID="$(launch_node "sut" 48 0)"; record_instance "$SUT_ID"
+  LG_ID="$(launch_node "loadgen" 32 0)"; record_instance "$LG_ID"
+  SINK_ID="$(launch_node "sink" 32 0)"; record_instance "$SINK_ID"
 fi
 
 log "    SUT=${SUT_ID} | LOADGEN=${LG_ID} | SINK=${SINK_ID} (${PLACEMENT_MODE}) — waiting for running..."
@@ -404,13 +455,14 @@ REMOTE_CPUMON
 install_cpu_monitor "$LG_PUB"   & PM1=$!
 install_cpu_monitor "$SINK_PUB" & PM2=$!
 
-log "==> [5/9] Building Hallow + hallow-benchgen on SUT & downloading Vector v${VECTOR_VER} and Cribl Stream v${CRIBL_VER}"
-ssh $SSH_OPTS "ec2-user@${SUT_PUB}" bash -s "$RUST_TOOLCHAIN" "$VECTOR_VER" "$CRIBL_VER" "$CRIBL_BUILD" <<'REMOTE_BUILD' | tee "${OUT_DIR}/env-meta.txt" | tee -a "$LOG_FILE"
+log "==> [5/9] Building Hallow + hallow-benchgen on SUT & downloading Vector v${VECTOR_VER} (INCLUDE_CRIBL=${INCLUDE_CRIBL})"
+ssh $SSH_OPTS "ec2-user@${SUT_PUB}" bash -s "$RUST_TOOLCHAIN" "$VECTOR_VER" "$CRIBL_VER" "$CRIBL_BUILD" "$INCLUDE_CRIBL" <<'REMOTE_BUILD' | tee "${OUT_DIR}/env-meta.txt" | tee -a "$LOG_FILE"
 set -euo pipefail
 RUST_TOOLCHAIN="$1"
 VECTOR_VER="$2"
 CRIBL_VER="$3"
 CRIBL_BUILD="$4"
+INCLUDE_CRIBL="$5"
 
 sudo dnf install -y -q gcc gcc-c++ clang cmake make perl-FindBin perl-IPC-Cmd tar gzip python3 >/dev/null
 if ! command -v cargo >/dev/null 2>&1; then
@@ -435,19 +487,24 @@ rm -f /tmp/hallow-src.tar.gz
 ) > /tmp/dl-vector.log 2>&1 &
 VEC_PID=$!
 
-(
-  cd "$HOME/cribl-pkg"
-  PINNED_URL="https://cdn.cribl.io/dl/${CRIBL_BUILD}/cribl-${CRIBL_BUILD}-linux-arm64.tgz"
-  if curl -fsSL -o cribl.tgz "$PINNED_URL" 2>/dev/null; then
-    CRIBL_URL="$PINNED_URL"
-  else
-    CRIBL_URL="$(curl -fsSL https://cdn.cribl.io/dl/latest-arm64 | tr -d '[:space:]')"
-    curl -fsSL -o cribl.tgz "$CRIBL_URL"
-  fi
-  echo "CRIBL_URL=${CRIBL_URL}" > cribl.meta
-  tar -xzf cribl.tgz -C "$HOME"
-) > /tmp/dl-cribl.log 2>&1 &
-CRIBL_PID=$!
+CRIBL_PID=""
+if [ "$INCLUDE_CRIBL" = "1" ]; then
+  (
+    cd "$HOME/cribl-pkg"
+    PINNED_URL="https://cdn.cribl.io/dl/${CRIBL_BUILD}/cribl-${CRIBL_BUILD}-linux-arm64.tgz"
+    if curl -fsSL -o cribl.tgz "$PINNED_URL" 2>/dev/null; then
+      CRIBL_URL="$PINNED_URL"
+    else
+      CRIBL_URL="$(curl -fsSL https://cdn.cribl.io/dl/latest-arm64 | tr -d '[:space:]')"
+      curl -fsSL -o cribl.tgz "$CRIBL_URL"
+    fi
+    echo "CRIBL_URL=${CRIBL_URL}" > cribl.meta
+    tar -xzf cribl.tgz -C "$HOME"
+  ) > /tmp/dl-cribl.log 2>&1 &
+  CRIBL_PID=$!
+else
+  echo "CRIBL_URL=skipped(INCLUDE_CRIBL=0)" > "$HOME/cribl-pkg/cribl.meta"
+fi
 
 cd "$HOME/hallow-src"
 cargo build --release --bins --quiet
@@ -457,7 +514,9 @@ chmod +x "$HOME/bin/hallow" "$HOME/bin/hallow-benchgen"
 
 FAIL=0
 wait "$VEC_PID" || { echo "=== VECTOR DOWNLOAD FAILED ===" >&2; cat /tmp/dl-vector.log >&2; FAIL=1; }
-wait "$CRIBL_PID" || { echo "=== CRIBL DOWNLOAD FAILED ===" >&2; cat /tmp/dl-cribl.log >&2; FAIL=1; }
+if [ -n "$CRIBL_PID" ]; then
+  wait "$CRIBL_PID" || { echo "=== CRIBL DOWNLOAD FAILED ===" >&2; cat /tmp/dl-cribl.log >&2; FAIL=1; }
+fi
 [ "$FAIL" -eq 0 ] || exit 1
 
 # Install 1s SUT cgroup RAM + VmRSS monitor script
@@ -543,7 +602,11 @@ echo "VECTOR_VERSION=$("$HOME/bin/vector" --version | head -n 1)"
 echo "VECTOR_BYTES=$(stat -c%s "$HOME/bin/vector")"
 cat "$HOME/vector-pkg/vector.meta"
 cat "$HOME/cribl-pkg/cribl.meta"
-echo "CRIBL_VERSION=$("$HOME/cribl/bin/cribl" version 2>&1 | head -n 3 | tr '\n' ' ' | sed 's/[[:space:]]\+/ /g')"
+if [ "$INCLUDE_CRIBL" = "1" ] && [ -x "$HOME/cribl/bin/cribl" ]; then
+  echo "CRIBL_VERSION=$("$HOME/cribl/bin/cribl" version 2>&1 | head -n 3 | tr '\n' ' ' | sed 's/[[:space:]]\+/ /g')"
+else
+  echo "CRIBL_VERSION=skipped(INCLUDE_CRIBL=0)"
+fi
 echo "BUILD_DONE"
 REMOTE_BUILD
 
@@ -562,10 +625,11 @@ for peer in "$@"; do
 done
 REMOTE_FANOUT
 
-# Write and validate all 4 tool configs on SUT
-ssh $SSH_OPTS "ec2-user@${SUT_PUB}" bash -s "$SINK_PRIV" <<'CONFIG_ALL' | tee "${OUT_DIR}/config-validate.log" | tee -a "$LOG_FILE"
+# Write and validate active tool configs on SUT
+ssh $SSH_OPTS "ec2-user@${SUT_PUB}" bash -s "$SINK_PRIV" "$INCLUDE_CRIBL" <<'CONFIG_ALL' | tee "${OUT_DIR}/config-validate.log" | tee -a "$LOG_FILE"
 set -euo pipefail
 SINK_PRIV="$1"
+INCLUDE_CRIBL="$2"
 export CRIBL_HOME="$HOME/cribl"
 
 CH_JSON_URL="http://${SINK_PRIV}:4319/dest/clickhouse?query=INSERT+INTO+default.hallow_logs+FORMAT+JSONEachRow"
@@ -794,6 +858,7 @@ fi
 "$HOME/bin/vector" validate --no-environment "$HOME/configs/vector-mixed.toml"
 
 # ---- 4. Cribl Stream v4.21.2 equally tuned (6 workers on 8 vCPU + fixed mask pipeline on _raw, event, and *) ----
+if [ "$INCLUDE_CRIBL" = "1" ]; then
 mkdir -p "$CRIBL_HOME/local/cribl/pipelines/pii_mask"
 
 cat > "$CRIBL_HOME/local/cribl/cribl.yml" <<'EOF'
@@ -902,6 +967,7 @@ cp "$CRIBL_HOME/local/cribl/inputs.yml" "$HOME/configs/cribl/"
 cp "$CRIBL_HOME/local/cribl/outputs.yml" "$HOME/configs/cribl/"
 cp "$CRIBL_HOME/local/cribl/pipelines/pii_mask/conf.yml" "$HOME/configs/cribl/pipelines/pii_mask/"
 cp "$CRIBL_HOME/local/cribl/pipelines/route.yml" "$HOME/configs/cribl/pipelines/"
+fi
 
 echo "CONFIG_ALL_OK"
 CONFIG_ALL
@@ -974,6 +1040,17 @@ ssh $SSH_OPTS "ec2-user@${LG_PUB}" \
 stop_cpu_mon "$LG_PUB"   "direct_lg"   "${OUT_DIR}/timeseries/direct_sink_check_loadgen_cpu"
 stop_cpu_mon "$SINK_PUB" "direct_sink" "${OUT_DIR}/timeseries/direct_sink_check_sink_cpu"
 log "    Direct sink check complete (rc=${DIRECT_RC}): $(tr '\n' ' ' < "${OUT_DIR}/direct_sink_check.json" | cut -c1-240)"
+if [ "$DIRECT_RC" -ne 0 ]; then
+  log "ERROR: direct-sink-check failed with rc=${DIRECT_RC}; aborting benchmark run."
+  exit 1
+fi
+python3 - "${OUT_DIR}/direct_sink_check.json" <<'PYDIRECT'
+import json, sys
+d = json.load(open(sys.argv[1], encoding="utf-8"))
+eps = float(d.get("direct_eps") or d.get("delivered_eps") or d.get("sink_eps") or 0.0)
+if eps <= 0.0 or str(d.get("status", "PASS")).upper() == "FAILED":
+    raise SystemExit(f"ERROR: direct-sink-check did not pass (status={d.get('status')}, eps={eps})")
+PYDIRECT
 
 # Helper: start/stop fresh SUT process under systemd-run (MemoryMax=14G, MemorySwapMax=0)
 start_sut_tool() {
@@ -1155,8 +1232,14 @@ REMOTE_STOP
 
 # Pre-flight 1,000-event PII & 2-way routing gate across ALL 4 configs (specifically proves Cribl fixed mask == 0 leaks)
 log ""
-log "==> [8/9] Pre-Flight 1,000-Event 0-PII-Leak & Dual-Destination Gate (all 4 configs)"
-TOOLS=(hallow_json hallow_rowbinary vector cribl)
+log "==> [8/9] Pre-Flight 1,000-Event 0-PII-Leak & Dual-Destination Gate (INCLUDE_CRIBL=${INCLUDE_CRIBL})"
+if [ "$INCLUDE_CRIBL" = "1" ]; then
+  TOOLS=(hallow_json hallow_rowbinary vector cribl)
+else
+  TOOLS=(hallow_json hallow_rowbinary vector)
+fi
+TOOL_COUNT="${#TOOLS[@]}"
+TOOLS_CSV="$(IFS=,; echo "${TOOLS[*]}")"
 for tool in "${TOOLS[@]}"; do
   unit="preflight-${tool}"
   pf_json="${OUT_DIR}/preflight/${tool}.bench.json"
@@ -1224,22 +1307,26 @@ if da < 990 or db < 990:
 PYPF
 done
 
-# Timed Matrix: SIZES x REPEATS x 4 rotated tools
+# Timed Matrix: SIZES x REPEATS x rotated tools
 log ""
-log "==> [9/9] Executing Timed Matrix (Sizes=[${SIZES}], Duration=${DURATION_SECS}s, Repeats=${REPEATS}, Rotated Order)"
+log "==> [9/9] Executing Timed Matrix (Sizes=[${SIZES}], Duration=${DURATION_SECS}s, Repeats=${REPEATS}, Tools=[${TOOLS_CSV}], Rotated Order)"
 for size in $SIZES; do
   for r in $(seq 0 $((REPEATS - 1))); do
     round_num=$((r + 1))
     order_str=""
-    for idx in 0 1 2 3; do
-      t="${TOOLS[$(( (idx + r) % 4 ))]}"
+    idx=0
+    while [ "$idx" -lt "$TOOL_COUNT" ]; do
+      t="${TOOLS[$(( (idx + r) % TOOL_COUNT ))]}"
       order_str="${order_str:+${order_str}, }${t}"
+      idx=$((idx + 1))
     done
     log ""
     log "--- Size=${size}B | Round ${round_num}/${REPEATS} | Order: [${order_str}] ---"
 
-    for idx in 0 1 2 3; do
-      tool="${TOOLS[$(( (idx + r) % 4 ))]}"
+    idx=0
+    while [ "$idx" -lt "$TOOL_COUNT" ]; do
+      tool="${TOOLS[$(( (idx + r) % TOOL_COUNT ))]}"
+      idx=$((idx + 1))
       tag="s${size}_${tool}_r${round_num}"
       unit="mix-${size}-${tool//_/-}-r${round_num}"
       run_json="${OUT_DIR}/runs/${tag}.bench.json"
@@ -1270,6 +1357,7 @@ for size in $SIZES; do
           --concurrency 16 \
           --sink-timeout-secs 180" \
         > "$run_json" || BENCH_RC=$?
+      printf '%s\n' "$BENCH_RC" > "${OUT_DIR}/runs/${tag}.rc"
 
       ssh -n $SSH_OPTS "ec2-user@${LG_PUB}" "curl -fsS 'http://${SINK_PRIV}:4319/_bench_stats'" > "$sink_json"
 
@@ -1387,7 +1475,7 @@ log ""
 log "==> Generating Commit-Ready Aggregates -> ${OUT_DIR}/summary.json & ${OUT_DIR}/summary.md"
 python3 - "$OUT_DIR" "$RUN_ID" "$AWS_REGION" "$SUBNET_AZ" "$INSTANCE_TYPE" "$AMI_ID" "$PLACEMENT_MODE" \
   "$SIZES" "$DURATION_SECS" "$REPEATS" "$SEQ_CHECK_RECORDS" "$INSTANCE_HOURLY_USD" \
-  "$GIT_SHA" "$GIT_BRANCH" "$GIT_DIRTY" <<'PYAGG'
+  "$GIT_SHA" "$GIT_BRANCH" "$GIT_DIRTY" "$TOOLS_CSV" <<'PYAGG'
 import json
 import os
 import statistics
@@ -1396,15 +1484,15 @@ import sys
 (
     out_dir, run_id, region, az, itype, ami_id, placement_mode,
     sizes_s, duration_s, repeats_s, seq_records_s, hourly_usd_s,
-    git_sha, git_branch, git_dirty_s,
-) = sys.argv[1:16]
+    git_sha, git_branch, git_dirty_s, tools_csv,
+) = sys.argv[1:17]
 
 sizes = [int(x) for x in sizes_s.split()]
 duration_secs = int(duration_s)
 repeats = int(repeats_s)
 seq_records = int(seq_records_s)
 hourly_usd = float(hourly_usd_s)
-tools = ["hallow_json", "hallow_rowbinary", "vector", "cribl"]
+tools = [t.strip() for t in tools_csv.split(",") if t.strip()]
 
 env_meta = {}
 meta_txt = os.path.join(out_dir, "env-meta.txt")
@@ -1695,6 +1783,27 @@ metadata = {
 with open(os.path.join(out_dir, "metadata.json"), "w", encoding="utf-8") as f:
     json.dump(metadata, f, indent=2)
 
+failed_runs = []
+for r in raw_runs:
+    rc_path = os.path.join(out_dir, "runs", f"{r['tag']}.rc")
+    rc_val = int(open(rc_path).read().strip()) if os.path.exists(rc_path) else 0
+    r["rc"] = rc_val
+    reasons = []
+    if rc_val != 0:
+        reasons.append(f"rc={rc_val}")
+    if str(r.get("status", "PASS")).upper() != "PASS":
+        reasons.append(f"status={r.get('status')}")
+    if r.get("loss_events", 0) > 0:
+        reasons.append(f"loss={r['loss_events']:,}")
+    if r.get("raw_pii_leaks", 0) > 0:
+        reasons.append(f"pii_leaks={r['raw_pii_leaks']}")
+    if r.get("oom_kill", 0) > 0:
+        reasons.append(f"oom_kill={r['oom_kill']}")
+    if r.get("cpu_over_80"):
+        reasons.append(f"cpu_over_80(lg={r['loadgen_cpu_max_pct']:.1f}%,sink={r['sink_cpu_max_pct']:.1f}%)")
+    if reasons:
+        failed_runs.append({"tag": r["tag"], "size": r["size_bytes"], "tool": r["tool"], "reasons": reasons})
+
 summary = {
     "metadata": metadata,
     "direct_sink_check": {
@@ -1707,6 +1816,7 @@ summary = {
     },
     "aggregates": aggregates,
     "seq_integrity": seq_results,
+    "failed_runs": failed_runs,
     "runs": raw_runs,
 }
 
@@ -1738,7 +1848,7 @@ lines.append("")
 for size in sizes:
     lines.append(f"## Event Size: `{size} B` — Median (Min–Max) across `{repeats}` Rotated Rounds (`{duration_secs}s` each)")
     lines.append("")
-    lines.append("| Config | Delivered EPS (Headline) | Ingest EPS | Avg Input (B) | In Events (med) | Dest A ClickHouse (med) | Dest B Splunk HEC (med) | Loss (med) | Retries (med) | Failed Reqs (med) | PII Leaks | CPU (s) | Peak RAM (MiB) | LG / SINK CPU Max (%) | CPU Flag | `$/TB` (Delivered) |")
+    lines.append("| Config | Delivered EPS (Headline) | Ingest EPS | Avg Input (B) | In Events (med) | Dest A ClickHouse (med) | Dest B Splunk HEC (med) | Loss (med / worst) | Retries (med) | Failed Reqs (med) | PII Leaks | CPU (s) | Peak RAM (MiB) | LG / SINK CPU Max (%) | CPU Flag | `$/TB` (Delivered) |")
     lines.append("|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---|---:|")
     for tool in tools:
         a = agg_lookup[(size, tool)]
@@ -1746,7 +1856,7 @@ for size in sizes:
             f"| `{tool}` | **{fmt_mmm(a['delivered_eps'])}** | {fmt_mmm(a['ingest_eps'])} | "
             f"{a['avg_input_bytes']['median']:.1f} | {int(a['in_events']['median']):,} | "
             f"{int(a['dest_a_events']['median']):,} | {int(a['dest_b_events']['median']):,} | "
-            f"{int(a['loss_events']['median']):,} | {int(a['retries']['median']):,} | "
+            f"{int(a['loss_events']['median']):,} / **{int(a['loss_events']['max']):,}** | {int(a['retries']['median']):,} | "
             f"{int(a['failed_requests']['median']):,} | {a['raw_pii_leaks_total']} | "
             f"{fmt_mmm(a['cpu_s'], '{:.2f}')} | {fmt_mmm(a['peak_ram_mib'], '{:.1f}')} | "
             f"{a['loadgen_cpu_max_pct']['max']:.1f}% / {a['sink_cpu_max_pct']['max']:.1f}% | `{a['cpu_flag']}` | "
@@ -1754,9 +1864,18 @@ for size in sizes:
         )
     lines.append("")
 
-lines.append("## Apples-to-Apples JSON Comparison (`hallow_json` vs `vector` & `cribl`)")
+lines.append("## Failed / Flagged Runs")
 lines.append("")
-lines.append("> All `x faster` headline ratios compare **`hallow_json`** (`ClickHouse JSONEachRow` + `Splunk HEC JSON`) against `vector` and `cribl` JSON outputs. `hallow_rowbinary` (`ClickHouse RowBinary`) is reported separately below.")
+if not failed_runs:
+    lines.append("- None (all timed runs passed with 0 loss, 0 PII leaks, 0 OOMs, and loadgen/sink CPU <= 80%).")
+else:
+    for fr in failed_runs:
+        lines.append(f"- `{fr['tag']}` (`{fr['tool']}`, `{fr['size']}B`): {', '.join(fr['reasons'])}")
+lines.append("")
+
+lines.append("## Apples-to-Apples JSON Comparison (`hallow_json` vs `vector` & optional `cribl`)")
+lines.append("")
+lines.append("> All `x faster` headline ratios compare **`hallow_json`** (`ClickHouse JSONEachRow` + `Splunk HEC JSON`) against `vector` (and `cribl` when `INCLUDE_CRIBL=1`). `hallow_rowbinary` (`ClickHouse RowBinary`) is reported separately below.")
 lines.append("")
 lines.append("| Size | `hallow_json` Med Delivered EPS | vs `vector` (Speedup / RAM / `$/TB`) | vs `cribl` (Speedup / RAM / `$/TB`) | `hallow_rowbinary` Med Delivered EPS (Separate) |")
 lines.append("|---:|---:|---|---|---:|")
@@ -1764,19 +1883,23 @@ for size in sizes:
     hj = agg_lookup[(size, "hallow_json")]
     hr = agg_lookup[(size, "hallow_rowbinary")]
     vc = agg_lookup[(size, "vector")]
-    cr = agg_lookup[(size, "cribl")]
+    cr = agg_lookup.get((size, "cribl"))
     def ratio_str(a, b):
         return f"{a / b:.2f}x" if b > 0 else "n/a"
     v_sp = ratio_str(hj["delivered_eps"]["median"], vc["delivered_eps"]["median"])
     v_ram = ratio_str(vc["peak_ram_mib"]["median"], hj["peak_ram_mib"]["median"])
     v_cost = ratio_str(vc["usd_per_tb"]["median"], hj["usd_per_tb"]["median"])
-    c_sp = ratio_str(hj["delivered_eps"]["median"], cr["delivered_eps"]["median"])
-    c_ram = ratio_str(cr["peak_ram_mib"]["median"], hj["peak_ram_mib"]["median"])
-    c_cost = ratio_str(cr["usd_per_tb"]["median"], hj["usd_per_tb"]["median"])
+    if cr is not None:
+        c_sp = ratio_str(hj["delivered_eps"]["median"], cr["delivered_eps"]["median"])
+        c_ram = ratio_str(cr["peak_ram_mib"]["median"], hj["peak_ram_mib"]["median"])
+        c_cost = ratio_str(cr["usd_per_tb"]["median"], hj["usd_per_tb"]["median"])
+        cribl_cell = f"{c_sp} faster · {c_ram} less RAM · {c_cost} cheaper"
+    else:
+        cribl_cell = "skipped (`INCLUDE_CRIBL=0`)"
     lines.append(
         f"| `{size} B` | **{hj['delivered_eps']['median']:,.0f}** | "
         f"{v_sp} faster · {v_ram} less RAM · {v_cost} cheaper | "
-        f"{c_sp} faster · {c_ram} less RAM · {c_cost} cheaper | "
+        f"{cribl_cell} | "
         f"{hr['delivered_eps']['median']:,.0f} |"
     )
 lines.append("")
@@ -1800,6 +1923,11 @@ md_text = "\n".join(lines) + "\n"
 with open(os.path.join(out_dir, "summary.md"), "w", encoding="utf-8") as f:
     f.write(md_text)
 print(md_text)
+if not direct_pass:
+    raise SystemExit(
+        f"ERROR: Direct sink 2x headroom check FAILED (direct_eps={direct_eps:,.0f}, "
+        f"max_router_output_eps={max_router_output_eps:,.0f}, ratio={direct_ratio:.2f}x < 2.0x)!"
+    )
 PYAGG
 
 log "==> Complete! All commit-ready raw outputs saved to: ${OUT_DIR}"

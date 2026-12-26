@@ -38,8 +38,27 @@ cd "$ROOT_DIR"
 AWS_PROFILE="${AWS_PROFILE:-}"
 AWS_REGION="${AWS_REGION:-us-east-2}"
 INSTANCE_TYPE="${INSTANCE_TYPE:-c7g.2xlarge}"
+AUTO_TERMINATE_MINS="${AUTO_TERMINATE_MINS:-90}"
 CLICKHOUSE_IMAGE="${CLICKHOUSE_IMAGE:-clickhouse/clickhouse-server:25.1}"
 RUST_TOOLCHAIN="${RUST_TOOLCHAIN:-1.97.1}"
+
+if [ -z "$AWS_PROFILE" ]; then
+  echo "ERROR: AWS_PROFILE must be set (refusing to use the default AWS profile)." >&2
+  exit 2
+fi
+
+GIT_SHA="$(git rev-parse HEAD 2>/dev/null || echo unknown)"
+GIT_BRANCH="$(git rev-parse --abbrev-ref HEAD 2>/dev/null || echo unknown)"
+GIT_DIRTY="$(git status --porcelain 2>/dev/null | wc -l | tr -d ' ')"
+
+if [ "$GIT_DIRTY" != "0" ]; then
+  echo "ERROR: Refusing to run benchmark on a dirty working tree (${GIT_DIRTY} modified/untracked files). Commit/merge all code first." >&2
+  exit 2
+fi
+if ! grep -q "splunk_hec_ack_enabled" src/destinations/mod.rs || ! grep -q "batch_max_rows" src/destinations/mod.rs; then
+  echo "ERROR: HEAD (${GIT_SHA}) does not contain all merged code (missing splunk_hec_ack_enabled/batch_max_rows). Run benchmarks only on a commit with all merged PRs." >&2
+  exit 2
+fi
 
 GEN_CONCURRENCY="${GEN_CONCURRENCY:-4}"
 GEN_BATCH_SIZE="${GEN_BATCH_SIZE:-100}"
@@ -63,20 +82,18 @@ log() {
 }
 
 aws_cmd() {
-  if [ -n "$AWS_PROFILE" ]; then
-    aws --profile "$AWS_PROFILE" --region "$AWS_REGION" "$@"
-  else
-    aws --region "$AWS_REGION" "$@"
-  fi
+  aws --profile "$AWS_PROFILE" --region "$AWS_REGION" "$@"
 }
+
+USER_DATA_FILE="${OUT_DIR}/.ec2-userdata.sh"
+cat > "$USER_DATA_FILE" <<EOF
+#!/bin/bash
+shutdown -h +${AUTO_TERMINATE_MINS} "Hallow crash WAL durability safety auto-terminate timer"
+EOF
 
 now_ms() {
   python3 -c 'import time; print(int(time.monotonic() * 1000))'
 }
-
-GIT_SHA="$(git rev-parse HEAD 2>/dev/null || echo unknown)"
-GIT_BRANCH="$(git rev-parse --abbrev-ref HEAD 2>/dev/null || echo unknown)"
-GIT_DIRTY="$(git status --porcelain 2>/dev/null | wc -l | tr -d ' ')"
 
 CH_PASSWORD="hallow_dur_$(openssl rand -hex 8)"
 KEY_NAME="hallow-dur-${RUN_ID}"
@@ -115,7 +132,7 @@ cleanup() {
 
   local all_ids=()
   local id seen existing
-  for id in "${EC2_IDS[@]}" $tagged_ids; do
+  for id in ${EC2_IDS[@]+"${EC2_IDS[@]}"} $tagged_ids; do
     if [ -n "$id" ] && [ "$id" != "None" ]; then
       seen=0
       if [ "${#all_ids[@]}" -gt 0 ]; then
@@ -150,6 +167,7 @@ cleanup() {
   fi
 
   rm -rf "$LOCAL_TMP"
+  rm -f "$USER_DATA_FILE"
 
   log "==> [POST-CLEANUP VERIFICATION] Querying live AWS (${AWS_REGION})..."
   local rem_run rem_all rem_sg
@@ -212,24 +230,30 @@ aws_cmd ec2 authorize-security-group-ingress --group-id "$SG_ID" --protocol tcp 
 aws_cmd ec2 authorize-security-group-ingress --group-id "$SG_ID" --protocol tcp --port 0-65535 --source-group "$SG_ID" >/dev/null
 aws_cmd ec2 authorize-security-group-ingress --group-id "$SG_ID" --protocol udp --port 0-65535 --source-group "$SG_ID" >/dev/null
 
-log "==> [3/7] Launching 2x ${INSTANCE_TYPE} (SUT + SINK)"
+log "==> [3/7] Launching 2x ${INSTANCE_TYPE} (SUT + SINK, auto-terminate=${AUTO_TERMINATE_MINS}m)"
 SUT_ID="$(aws_cmd ec2 run-instances \
   --image-id "$AMI_ID" --instance-type "$INSTANCE_TYPE" \
   --key-name "$KEY_NAME" --security-group-ids "$SG_ID" --subnet-id "$SUBNET_ID" \
   --associate-public-ip-address \
+  --instance-initiated-shutdown-behavior terminate \
+  --user-data "file://${USER_DATA_FILE}" \
   --block-device-mappings '[{"DeviceName":"/dev/xvda","Ebs":{"VolumeSize":40,"VolumeType":"gp3","DeleteOnTermination":true}}]' \
   --tag-specifications "ResourceType=instance,Tags=[{Key=Name,Value=hallow-dur-sut-${RUN_ID}},{Key=Project,Value=Hallow},{Key=Suite,Value=crash-wal-durability},{Key=Role,Value=sut},{Key=RunId,Value=${RUN_ID}}]" \
   --query 'Instances[0].InstanceId' --output text)"
 EC2_IDS+=("$SUT_ID")
+printf '%s\n' "$SUT_ID" >> "${OUT_DIR}/launched_instances.txt"
 
 SINK_ID="$(aws_cmd ec2 run-instances \
   --image-id "$AMI_ID" --instance-type "$INSTANCE_TYPE" \
   --key-name "$KEY_NAME" --security-group-ids "$SG_ID" --subnet-id "$SUBNET_ID" \
   --associate-public-ip-address \
+  --instance-initiated-shutdown-behavior terminate \
+  --user-data "file://${USER_DATA_FILE}" \
   --block-device-mappings '[{"DeviceName":"/dev/xvda","Ebs":{"VolumeSize":40,"VolumeType":"gp3","DeleteOnTermination":true}}]' \
   --tag-specifications "ResourceType=instance,Tags=[{Key=Name,Value=hallow-dur-sink-${RUN_ID}},{Key=Project,Value=Hallow},{Key=Suite,Value=crash-wal-durability},{Key=Role,Value=sink},{Key=RunId,Value=${RUN_ID}}]" \
   --query 'Instances[0].InstanceId' --output text)"
 EC2_IDS+=("$SINK_ID")
+printf '%s\n' "$SINK_ID" >> "${OUT_DIR}/launched_instances.txt"
 
 log "    SUT=${SUT_ID} | SINK=${SINK_ID} — waiting for running..."
 aws_cmd ec2 wait instance-running --instance-ids "$SUT_ID" "$SINK_ID"
