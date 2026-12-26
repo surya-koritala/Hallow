@@ -83,7 +83,7 @@ pub struct ColdTapMetrics {
     pub retries: AtomicU64,
 }
 
-/// Canonical `DuckDB` / AWS Athena-friendly Arrow schema for 100% lossless raw OTLP logs.
+/// Canonical `DuckDB` / AWS Athena-friendly Arrow schema for archived OTLP logs.
 pub fn log_arrow_schema() -> SchemaRef {
     Arc::new(Schema::new(vec![
         Field::new(
@@ -302,7 +302,7 @@ impl LogArrowBatcher {
     }
 }
 
-/// Canonical `DuckDB` / AWS Athena-friendly Arrow schema for 100% lossless raw OTLP metrics.
+/// Canonical `DuckDB` / AWS Athena-friendly Arrow schema for archived OTLP metrics.
 pub fn metric_arrow_schema() -> SchemaRef {
     Arc::new(Schema::new(vec![
         Field::new(
@@ -893,7 +893,7 @@ impl MetricArrowBatcher {
     }
 }
 
-/// Canonical `DuckDB` / AWS Athena-friendly Arrow schema for 100% lossless raw OTLP spans.
+/// Canonical `DuckDB` / AWS Athena-friendly Arrow schema for archived OTLP spans.
 pub fn span_arrow_schema() -> SchemaRef {
     Arc::new(Schema::new(vec![
         Field::new("trace_id", DataType::FixedSizeBinary(16), false),
@@ -1399,12 +1399,12 @@ impl ColdTapHandle {
         self.try_enqueue_kind(ColdSignalKind::Traces, wire_bytes)
     }
 
-    /// Non-blocking zero-copy enqueue for 100% lossless raw OTLP logs archival.
+    /// Non-blocking zero-copy enqueue for cold OTLP logs archival.
     pub fn try_enqueue_logs(&self, wire_bytes: Bytes) -> bool {
         self.try_enqueue_kind(ColdSignalKind::Logs, wire_bytes)
     }
 
-    /// Non-blocking zero-copy enqueue for 100% lossless raw OTLP metrics archival.
+    /// Non-blocking zero-copy enqueue for cold OTLP metrics archival.
     pub fn try_enqueue_metrics(&self, payload: Bytes) -> bool {
         self.try_enqueue_kind(ColdSignalKind::Metrics, payload)
     }

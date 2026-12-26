@@ -7,7 +7,7 @@
 #
 # Agents Compared (fresh process + fresh checkpoint dir + cold NVMe page cache per run,
 # rotated order across REPEATS rounds under systemd-run MemoryMax=512M, MemorySwapMax=0):
-#   1. hallow_edge  (Hallow --profile edge, pure safe Rust)
+#   1. hallow_edge  (Hallow --profile edge, #![forbid(unsafe_code)] in hallow crate)
 #   2. fluent_bit   (Fluent Bit 3.2 official AL2023 ARM64 package / fallback official container ELF)
 #   3. vector       (Vector v0.64.0 official ARM64 release binary)
 #   4. otelcol      (OpenTelemetry Collector Contrib v0.167.0 official ARM64 release binary)
@@ -41,11 +41,12 @@ AWS_PROFILE="${AWS_PROFILE:-}"
 AWS_REGION="${AWS_REGION:-us-east-2}"
 SUT_INSTANCE_TYPE="${SUT_INSTANCE_TYPE:-c7gd.2xlarge}"
 SINK_INSTANCE_TYPE="${SINK_INSTANCE_TYPE:-c7g.2xlarge}"
-AUTO_TERMINATE_MINS="${AUTO_TERMINATE_MINS:-120}"
+AUTO_TERMINATE_MINS="${AUTO_TERMINATE_MINS:-240}"
 VECTOR_VER="${VECTOR_VER:-0.64.0}"
 OTEL_VER="${OTEL_VER:-0.167.0}"
 FLUENTBIT_VER="${FLUENTBIT_VER:-3.2}"
 RUST_TOOLCHAIN="${RUST_TOOLCHAIN:-1.97.1}"
+ALLOW_SMALL_SMOKE="${ALLOW_SMALL_SMOKE:-0}"
 
 if [ -z "$AWS_PROFILE" ]; then
   echo "ERROR: AWS_PROFILE must be set (refusing to use the default AWS profile)." >&2
@@ -72,11 +73,19 @@ SAME_CORPUS_ALL="${SAME_CORPUS_ALL:-0}"
 ALLOW_EBS_FALLBACK="${ALLOW_EBS_FALLBACK:-0}"
 
 # Per-agent physical CRI line counts (each MUST be divisible by 10: 8 'F' + 1 'P' + 1 'F' = 9 logical events).
-# Sized so EVERY agent sustains >= 60s to full EOF + sink receipt while keeping 4x5 repeats inside ~25 min.
+# Every agent receives >= 5,000,000 logical events (>= 5,555,560 physical lines) and sustains >= 60s on NVMe.
 HALLOW_CRI_LINES="${HALLOW_CRI_LINES:-60000000}"
-FLUENTBIT_CRI_LINES="${FLUENTBIT_CRI_LINES:-4500000}"
+FLUENTBIT_CRI_LINES="${FLUENTBIT_CRI_LINES:-12000000}"
 VECTOR_CRI_LINES="${VECTOR_CRI_LINES:-6500000}"
-OTEL_CRI_LINES="${OTEL_CRI_LINES:-4600000}"
+OTEL_CRI_LINES="${OTEL_CRI_LINES:-6000000}"
+
+# Preflight runtime guard: refuse to start if estimated duration could exceed AUTO_TERMINATE_MINS.
+EST_SECS=$(( 900 + (4 * REPEATS * 95) ))
+EST_MINS=$(( (EST_SECS + 59) / 60 ))
+if [ "$EST_MINS" -ge "$AUTO_TERMINATE_MINS" ]; then
+  echo "ERROR: Estimated runtime (${EST_MINS} min for REPEATS=${REPEATS}) >= AUTO_TERMINATE_MINS (${AUTO_TERMINATE_MINS} min)." >&2
+  exit 2
+fi
 
 if [ "$SAME_CORPUS_ALL" = "1" ]; then
   FLUENTBIT_CRI_LINES="$HALLOW_CRI_LINES"
@@ -93,6 +102,11 @@ for pair in \
   v="${pair##*:}"
   if ! [[ "$v" =~ ^[0-9]+$ ]] || [ "$v" -le 0 ] || [ $((v % 10)) -ne 0 ]; then
     echo "ERROR: ${k} (${v}) must be a positive integer divisible by 10" >&2
+    exit 2
+  fi
+  logical_ev=$(( (v / 10) * 9 ))
+  if [ "$ALLOW_SMALL_SMOKE" != "1" ] && [ "$logical_ev" -lt 5000000 ]; then
+    echo "ERROR: ${k} (${v} lines = ${logical_ev} logical events) is below the 5,000,000-event minimum (set ALLOW_SMALL_SMOKE=1 only for local smoke tests)." >&2
     exit 2
   fi
 done
@@ -1358,8 +1372,11 @@ enabled = true
 
 [[destinations.destinations]]
 name = "sink_logs"
-kind = "otlp_http"
-endpoint = "http://${SINK_PRIV}:19080/v1/logs"
+kind = "clickhouse"
+endpoint = "http://${SINK_PRIV}:19080"
+database = "default"
+table = "edge_logs"
+format = "json_each_row"
 signals = ["logs"]
 compression = "none"
 concurrency = 4
@@ -1377,18 +1394,18 @@ final_route = true
 EOF
 "$HOME/bin/hallow" validate -c "$HOME/configs/hallow-edge.toml" >/dev/null
 
-# 2. Fluent Bit 3.2
-cat > "$HOME/configs/fb_redact.lua" <<'LUA'
-function redact_pii(tag, timestamp, record)
-    local msg = record["log"]
-    if msg ~= nil then
-        msg = string.gsub(msg, "[%w%._%+%-]+@[%w%.%-]+%.%a+", "[REDACTED:EMAIL]")
-        msg = string.gsub(msg, "%d%d%d%d[%-%s]?%d%d%d%d[%-%s]?%d%d%d%d[%-%s]?%d%d%d%d", "[REDACTED:CC]")
-        record["log"] = msg
-    end
-    return 2, timestamp, record
-end
-LUA
+# 2. Fluent Bit 3.2 (fastest native C parser+modify masking, matching HTTP JSON NDJSON output)
+cat > "$HOME/configs/fluentbit-edge-parsers.conf" <<'PARSERS'
+[PARSER]
+    Name        cri_kv_pair
+    Format      regex
+    Regex       ^(?<p1>.*?)user=\S+\s+card=\S+(?<p2>.*?)user=\S+\s+card=\S+(?<p3>.*)$
+
+[PARSER]
+    Name        cri_kv_single
+    Format      regex
+    Regex       ^(?<p1>.*?)user=\S+\s+card=\S+(?<p2>.*)$
+PARSERS
 
 cat > "$HOME/configs/fluentbit-edge.conf" <<EOF
 [SERVICE]
@@ -1396,6 +1413,7 @@ cat > "$HOME/configs/fluentbit-edge.conf" <<EOF
     Daemon            Off
     Log_Level         error
     HTTP_Server       Off
+    Parsers_File      ${HOME}/configs/fluentbit-edge-parsers.conf
 
 [INPUT]
     Name              tail
@@ -1409,10 +1427,19 @@ cat > "$HOME/configs/fluentbit-edge.conf" <<EOF
     Skip_Long_Lines   Off
 
 [FILTER]
-    Name              lua
+    Name              parser
     Match             kube.cri
-    Script            ${HOME}/configs/fb_redact.lua
-    Call              redact_pii
+    Key_Name          log
+    Parser            cri_kv_pair
+    Parser            cri_kv_single
+    Reserve_Data      On
+    Preserve_Key      Off
+
+[FILTER]
+    Name              modify
+    Match             kube.cri
+    Set               user [REDACTED:EMAIL]
+    Set               card [REDACTED:CC]
 
 [OUTPUT]
     Name              http
@@ -1483,6 +1510,7 @@ inputs = ["redact_pii"]
 uri = "http://${SINK_PRIV}:19080/v1/logs"
 healthcheck.enabled = false
 encoding.codec = "json"
+framing.method = "newline_delimited"
 batch.max_bytes = 2097152
 batch.timeout_secs = 0.2
 request.concurrency = 8
@@ -1490,10 +1518,11 @@ EOF
 mkdir -p /tmp/vector-edge-data
 "$HOME/bin/vector" validate --no-environment "$HOME/configs/vector-edge.toml" >/dev/null
 
-# 4. OpenTelemetry Collector Contrib
+# 4. OpenTelemetry Collector Contrib (OTLP/HTTP JSON)
 write_otel_cfg() {
   local exp_name="$1"
   local body_ref="$2"
+  local enc_line="$3"
   cat > "$HOME/configs/otelcol-edge.yaml" <<EOF
 receivers:
   filelog:
@@ -1522,7 +1551,7 @@ exporters:
   ${exp_name}:
     endpoint: "http://${SINK_PRIV}:19080"
     compression: none
-    sending_queue:
+${enc_line}    sending_queue:
       enabled: true
       num_consumers: 8
       queue_size: 2048
@@ -1542,11 +1571,14 @@ EOF
 OTEL_OK=0
 for exp in otlp_http otlphttp; do
   for bref in body log.body; do
-    write_otel_cfg "$exp" "$bref"
-    if "$HOME/bin/otelcol-contrib" validate --config="$HOME/configs/otelcol-edge.yaml" >/dev/null 2>&1; then
-      OTEL_OK=1
-      break 2
-    fi
+    for enc_opt in "    encoding: json
+" ""; do
+      write_otel_cfg "$exp" "$bref" "$enc_opt"
+      if "$HOME/bin/otelcol-contrib" validate --config="$HOME/configs/otelcol-edge.yaml" >/dev/null 2>&1; then
+        OTEL_OK=1
+        break 3
+      fi
+    done
   done
 done
 if [ "$OTEL_OK" -ne 1 ]; then

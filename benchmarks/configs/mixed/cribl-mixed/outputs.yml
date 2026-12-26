@@ -1,0 +1,23 @@
+outputs:
+  dest_clickhouse:
+    type: webhook
+    disabled: false
+    url: "http://127.0.0.1:4319/dest/clickhouse"
+    method: POST
+    format: ndjson
+    compress: false
+    concurrency: 16
+    maxPayloadSizeKB: 4096
+    timeoutSec: 30
+    onBackpressure: block
+  dest_splunk:
+    type: webhook
+    disabled: false
+    url: "http://127.0.0.1:4319/dest/splunk_hec"
+    method: POST
+    format: ndjson
+    compress: false
+    concurrency: 16
+    maxPayloadSizeKB: 4096
+    timeoutSec: 30
+    onBackpressure: block

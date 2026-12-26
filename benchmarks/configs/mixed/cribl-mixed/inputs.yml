@@ -1,0 +1,21 @@
+inputs:
+  syslog_tcp:
+    type: syslog
+    disabled: false
+    host: 0.0.0.0
+    tcpPort: 6514
+    sendToRoutes: true
+    tls:
+      disabled: true
+  splunk_hec_in:
+    type: splunk_hec
+    disabled: false
+    host: 0.0.0.0
+    port: 8088
+    splunkHecAPI: /services/collector
+    authTokens:
+      - token: bench-hec
+        enabled: true
+    sendToRoutes: true
+    tls:
+      disabled: true

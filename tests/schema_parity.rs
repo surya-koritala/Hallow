@@ -18,7 +18,7 @@ const SCHEMA_PATH: &str = "docs/schema/hallow-config.schema.json";
 const EXAMPLE_TOML_PATH: &str = "deploy/hallow.example.toml";
 
 // ============================================================================
-// Lightweight Pure-Rust Recursive JSON Parser (Zero External Crates)
+// Lightweight Native Rust Recursive JSON Parser (Zero External Crates)
 // ============================================================================
 
 #[derive(Debug, Clone, PartialEq)]

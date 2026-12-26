@@ -4,7 +4,7 @@
 #   - 3x Hallow v0.3 nodes (`hallow-0`, `hallow-1`, `hallow-2`) wired in built-in Maglev
 #     consistent-hash peer ring (single-tier, zero external coordinator)
 #   - 1x Loadgen + Ground-Truth Sink + DuckDB S3 Parquet Verifier node
-#   - Real AWS S3 private bucket for 100% lossless Cold Spans + Cold Logs Zstd Parquet
+#   - Real AWS S3 private bucket for Cold Spans + Cold Logs Zstd Parquet (on_backpressure=block)
 #
 # Usage:
 #   AWS_REGION=us-west-2 ./benchmarks/aws/run_v03_multinode_scale.sh
@@ -372,7 +372,7 @@ REMOTE_STOP
 done
 
 echo ""
-echo "==> [8/8] Verifying 100% Lossless Spans + Logs inside REAL AWS S3 Parquet via DuckDB!"
+echo "==> [8/8] Verifying Spans + Logs inside REAL AWS S3 Parquet via DuckDB!"
 aws_cmd s3 ls "s3://${BUCKET}/v03-run-${RUN_ID}/" --recursive --summarize | tee "${OUT_DIR}/s3-objects.txt"
 
 # Sync S3 Parquet files onto LOADGEN and query directly with DuckDB SQL!

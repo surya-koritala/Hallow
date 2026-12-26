@@ -14,10 +14,15 @@ export function VectorMigrationPage() {
         <div class="eyebrow">Migration Guide · Vector → Hallow</div>
         <h1 class="page-title">Migrate from Vector to Hallow</h1>
         <p class="page-lead">
-          Keep a single static Rust binary while gaining <strong>3.2× faster ingest speed</strong> (1M-event burst,
-          ~160 B events), <strong>3.0× less CPU</strong>, a <strong>7.2× smaller binary</strong> (<code>21.1 MiB</code>{' '}
-          vs <code>151.3 MiB</code>), built-in tail sampling, SIMD Drain folding, HLL cardinality quarantine, native
-          ClickHouse <code>RowBinary</code>, and an embedded HA Fleet Control Plane.
+          Keep a single static Rust binary while gaining <strong>1.36× sustained delivered throughput</strong> and{' '}
+          <strong>1.39× less CPU per million events</strong> (independent 2-core 60 s benchmark in{' '}
+          <a href={`${REPO_URL}/issues/35`} target="_blank" rel="noreferrer">
+            Issue #35
+          </a>
+          ; note Hallow used <strong>1.32× more peak RAM</strong>: <code>228 MiB</code> vs <code>173 MiB</code>), a{' '}
+          <strong>7.2× smaller binary</strong> (<code>21.1 MiB</code> vs <code>151.3 MiB</code>), built-in tail
+          sampling, SIMD Drain folding, HLL cardinality quarantine, native ClickHouse <code>RowBinary</code>, and an
+          embedded HA Fleet Control Plane.
         </p>
       </header>
 
@@ -81,15 +86,28 @@ export function VectorMigrationPage() {
       </section>
 
       <section class="doc-section" id="vector-benchmarks">
-        <h2>Measured AWS Graviton3 Comparison</h2>
+        <h2>Sustained Delivered Comparison (Independent Benchmark, Issue #35)</h2>
         <p>
-          Head-to-head 1M-event burst on <code>2× c7g.2xlarge</code> (8 vCPU ARM64, AL2023): 500k Syslog TCP + 500k
-          Splunk HEC JSON (1M in, <code>162.28 MB</code> / ~162 B avg input) → Email + Credit Card PII redaction → 2-way
-          fan-out to ClickHouse-format + Splunk HEC test endpoints. Rates below are <strong>ingest speed</strong>{' '}
-          (measured when generators finished sending, before sink drain).
+          Independent 60 s × 3 median benchmark reported in{' '}
+          <a href={`${REPO_URL}/issues/35`} target="_blank" rel="noreferrer">
+            Issue #35
+          </a>{' '}
+          (2 pinned x86_64 cores, TCP syslog in → email PII masking → HTTP NDJSON out, same output format on both
+          sides): <strong>Hallow v0.27.0</strong> delivered <strong>347k ev/s</strong> (<strong>1.36×</strong>{' '}
+          Vector&apos;s <code>255k ev/s</code>) at <strong>4.90 CPU-s/M</strong> (<strong>1.39× less CPU</strong> than
+          Vector&apos;s <code>6.81 CPU-s/M</code>), with <strong>0% loss</strong> on both sides, while using{' '}
+          <strong>1.32× more peak RSS</strong> (<code>228 MiB</code> vs Vector&apos;s <code>173 MiB</code>).
         </p>
 
-        <DataTable id="vector-bench-caption" caption="Measured Graviton3 1M-event burst comparison: Hallow v0.15.0 vs Vector v0.64.0" dense>
+        <h3>Short Burst, Ingest Only (v0.15.0 AWS Graviton3 Archive)</h3>
+        <p>
+          Historical 1M-event burst on <code>2× c7g.2xlarge</code> (8 vCPU ARM64, AL2023): 500k Syslog TCP + 500k Splunk
+          HEC JSON (1M in, <code>162.28 MB</code> / ~162 B avg input) → Email + Credit Card PII redaction → 2-way
+          fan-out. Rates below are <strong>short burst, ingest only</strong> (Hallow ran <code>395 ms</code>, timer
+          stopped before sink drain, and Hallow emitted <code>RowBinary</code> while Vector emitted JSON).
+        </p>
+
+        <DataTable id="vector-bench-caption" caption="Short burst, ingest only (v0.15.0 Graviton3): Hallow v0.15.0 vs Vector v0.64.0" dense>
           <thead>
             <tr>
               <th scope="col">Engine &amp; cgroup</th>
@@ -121,12 +139,15 @@ export function VectorMigrationPage() {
         <div class="callout callout-note">
           <div class="callout-title">Balanced trade-offs (full transparency)</div>
           <p>
-            On this 1M-event ingest burst (~160 B events), Hallow is <strong>3.16×–3.23× faster on ingest speed</strong>,
-            uses <strong>3.0× less CPU</strong> (<code>3.10s</code> vs <code>9.36s</code>), cuts egress wire bytes by{' '}
-            <strong>49.4%</strong> via native ClickHouse <code>RowBinary</code> (Vector emitted JSON), and lowers
-            ingest-based compute cost <strong>3.2×</strong> (<code>$0.20</code> vs <code>$0.63/TB</code>). Vector was
-            slightly leaner in peak RAM (<code>299.0 MiB</code> vs <code>332.0 MiB</code>) and HEC p99 (
-            <code>18.6 ms</code> vs <code>21.0 ms</code>) in the 14 GiB cgroup. Source report:{' '}
+            On sustained 60 s HTTP NDJSON delivery (Issue #35), Hallow is <strong>1.36× faster</strong> and uses{' '}
+            <strong>1.39× less CPU</strong>, while Vector uses <strong>1.32× less RAM</strong> (<code>173 MiB</code> vs{' '}
+            <code>228 MiB</code>). On the historical v0.15.0 1M-event ingest burst, Vector was also leaner in peak RAM (
+            <code>299.0 MiB</code> vs <code>332.0 MiB</code>) and HEC p99 (<code>18.6 ms</code> vs <code>21.0 ms</code>)
+            in the 14 GiB cgroup. Source reports:{' '}
+            <a href={`${REPO_URL}/issues/35`} target="_blank" rel="noreferrer">
+              Issue #35
+            </a>{' '}
+            ·{' '}
             <a
               href={`${REPO_URL}/blob/main/benchmarks/results/v0.15-aws-mixed-shootout.md`}
               target="_blank"

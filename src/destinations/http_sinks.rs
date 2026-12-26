@@ -608,7 +608,7 @@ pub fn encode_clickhouse_arrow_stream(logs: &[ExtractedLog]) -> Result<Vec<u8>, 
     Ok(buf)
 }
 
-/// Input parameters for pure-Rust AWS `SigV4` signing of `OpenSearch` (`es` / `aoss`) HTTP requests.
+/// Input parameters for native Rust AWS `SigV4` signing of `OpenSearch` (`es` / `aoss`) HTTP requests.
 #[derive(Debug, Clone, Copy)]
 pub struct OpensearchSigV4Input<'a> {
     pub endpoint_uri: &'a str,
@@ -636,7 +636,7 @@ pub fn opensearch_sigv4_service(host: &str) -> &'static str {
     }
 }
 
-/// Compute pure-Rust AWS `SigV4` signed HTTP headers (`host`, `x-amz-content-sha256`,
+/// Compute native Rust AWS `SigV4` signed HTTP headers (`host`, `x-amz-content-sha256`,
 /// `x-amz-date`, optional `x-amz-security-token`, `authorization`) for `OpenSearch` (`es` / `aoss`).
 pub fn sign_opensearch_sigv4_headers(input: &OpensearchSigV4Input<'_>) -> Vec<(String, String)> {
     let amz_date = format_amz_date_now();
@@ -1219,7 +1219,7 @@ pub fn encode_cloudwatch_put_log_events_json(
     out
 }
 
-/// Compute pure-Rust AWS `SigV4` signed headers (`host`, `x-amz-date`, optional
+/// Compute native Rust AWS `SigV4` signed headers (`host`, `x-amz-date`, optional
 /// `x-amz-security-token`, `authorization`) for `CloudWatch` Logs `Logs_20140328.PutLogEvents`.
 pub fn sign_cloudwatch_put_headers(
     endpoint_uri: &str,

@@ -16,7 +16,7 @@ Hallow eliminates both failure modes by construction:
 - **Zero-Allocation Hot Scan:** Extract routing and sampling metadata directly from raw Protobuf wire bytes (`&[u8]` backed by `Bytes`) with **0 heap `String`/`Vec` allocations** per span.
 - **Physically OOM-Proof Fixed Arena:** Pre-allocate 100% of trace-buffering memory once at startup from `--max-trace-mem`. Zero post-init slab growth.
 - **Priority Isolation:** Isolate `HAS_ERROR` and `SLOW_TAIL` traces from nominal healthy traffic so a 10x flood of `200 OK` spans can never overwrite or evict an error trace.
-- **Zero `unsafe` Code:** Achieve cache-line efficiency and ABA-free circular ring addressing using pure safe Rust integer offsets (`u64` monotonic cursors) and flat boxed slices (`Box<[T]>`).
+- **Zero `unsafe` Code:** Achieve cache-line efficiency and ABA-free circular ring addressing using safe Rust integer offsets (`u64` monotonic cursors) and flat boxed slices (`Box<[T]>`).
 
 ---
 

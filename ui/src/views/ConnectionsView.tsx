@@ -505,7 +505,7 @@ http_addr = "0.0.0.0:4318"
       }
       if (c.id === 'src_cloudwatch_logs') {
         const lines = [
-          '# AWS CloudWatch Logs Pull Source (Pure-Rust SigV4 FilterLogEvents)',
+          '# AWS CloudWatch Logs Pull Source (Rust SigV4 FilterLogEvents)',
           '[sources.cloudwatch_logs]',
           'enabled = true',
           `log_group_name = "${resource().trim() || '/aws/lambda/checkout'}"`,
@@ -608,7 +608,7 @@ default_service = "${name}"
       }
       if (c.id === 'src_kinesis') {
         const lines = [
-          '# AWS Kinesis Data Streams Consumer (Pure-Rust SigV4)',
+          '# AWS Kinesis Data Streams Consumer (Rust SigV4)',
           '[sources.kinesis]',
           'enabled = true',
           `stream_name = "${resource().trim() || 'app-telemetry'}"`,

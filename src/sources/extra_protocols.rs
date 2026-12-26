@@ -11,9 +11,9 @@
 //!    `decode_gelf_payload`): `UDP` (single + bounded chunked `0x1e 0x0f` reassembly),
 //!    `TCP` `\0`-delimited frames, and `HTTP` `POST /gelf`, with bounded gzip/zlib decoding.
 //! 4. **`SNMP` Traps v1/v2c (`ASN.1` `BER`)** (`SnmpTrapSourceConfig`, `spawn_snmp_trap_source`,
-//!    `decode_snmp_trap_ber`): pure-Rust `BER` decoder emitting structured `JSON` `OTLP` logs.
+//!    `decode_snmp_trap_ber`): native Rust `BER` decoder emitting structured `JSON` `OTLP` logs.
 //! 5. **Windows Event Forwarding (`WEF` / `EVTX` `XML`)** (`decode_wef_xml_events`):
-//!    pure-Rust `XML` scanner handling standalone `<Event>`, `<Events>`, and `WinRM` `SOAP`
+//!    native Rust `XML` scanner handling standalone `<Event>`, `<Events>`, and `WinRM` `SOAP`
 //!    envelopes with entity-bomb rejection.
 
 use crate::config::{ClientTlsConfig, ServerTlsConfig};
@@ -1931,7 +1931,7 @@ pub fn spawn_gelf_source(
 }
 
 // ============================================================================
-// 4. SNMP Traps v1 / v2c (Pure-Rust ASN.1 BER Decoder)
+// 4. SNMP Traps v1 / v2c (Native Rust ASN.1 BER Decoder)
 // ============================================================================
 
 /// Declarative `[sources.snmp_trap]` configuration for `UDP` `SNMPv1` / `SNMPv2c` trap intake.
@@ -2308,7 +2308,7 @@ pub fn spawn_snmp_trap_source(
 }
 
 // ============================================================================
-// 5. Windows Event Forwarding (WEF / EVTX XML) Pure-Rust Scanner
+// 5. Windows Event Forwarding (WEF / EVTX XML) Native Rust Scanner
 // ============================================================================
 
 fn contains_xml_bomb_marker(raw: &str) -> bool {

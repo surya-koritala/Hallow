@@ -579,7 +579,7 @@ impl HotExportConfig {
     }
 }
 
-/// Decoupled 100% lossless cold Zstd Parquet tap configuration (Local Disk or S3/R2/GCS).
+/// Decoupled cold Zstd Parquet tap configuration (Local Disk or S3/R2/GCS/Azure).
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct ColdTapConfig {

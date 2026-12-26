@@ -1,0 +1,54 @@
+# Vector 0.64.0 mixed Syslog TCP + Splunk HEC -> recursive VRL email/CC mask -> 2x HTTP JSON NDJSON
+[sources.syslog_in]
+type = "syslog"
+address = "0.0.0.0:6514"
+mode = "tcp"
+
+[sources.hec_in]
+type = "splunk_hec"
+address = "0.0.0.0:8088"
+valid_tokens = ["bench-hec"]
+
+[transforms.mask_logs]
+type = "remap"
+inputs = ["syslog_in", "hec_in"]
+source = '''
+. = map_values(., recursive: true) -> |val| {
+  if is_string(val) {
+    s = replace(val, r'[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}', "[REDACTED:EMAIL]")
+    replace(s, r'\b\d{4}[- ]?\d{4}[- ]?\d{4}[- ]?\d{4}\b', "[REDACTED:CC]")
+  } else {
+    val
+  }
+}
+'''
+
+[sinks.dest_clickhouse]
+type = "http"
+inputs = ["mask_logs"]
+uri = "http://127.0.0.1:4319/dest/clickhouse"
+compression = "none"
+healthcheck.enabled = false
+encoding.codec = "json"
+framing.method = "newline_delimited"
+batch.max_bytes = 4194304
+batch.timeout_secs = 0.5
+request.concurrency = 16
+buffer.type = "memory"
+buffer.max_events = 65536
+buffer.when_full = "block"
+
+[sinks.dest_splunk]
+type = "http"
+inputs = ["mask_logs"]
+uri = "http://127.0.0.1:4319/dest/splunk_hec"
+compression = "none"
+healthcheck.enabled = false
+encoding.codec = "json"
+framing.method = "newline_delimited"
+batch.max_bytes = 4194304
+batch.timeout_secs = 0.5
+request.concurrency = 16
+buffer.type = "memory"
+buffer.max_events = 65536
+buffer.when_full = "block"

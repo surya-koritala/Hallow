@@ -1,0 +1,73 @@
+# Hallow --profile edge Workload 1: CRI container tail + email/CC PII mask -> HTTP JSON NDJSON
+# Same uncompressed NDJSON output format as Fluent Bit (json_lines) and Vector (json + newline_delimited).
+
+[ingress]
+grpc_addr = "127.0.0.1:4317"
+http_addr = "127.0.0.1:4318"
+admin_addr = "127.0.0.1:9090"
+engine_shards = 2
+max_request_bytes = "2MiB"
+max_decompressed_bytes = "8MiB"
+ingest_queue_capacity = 256
+max_ingest_queue_bytes = "4MiB"
+
+[arena]
+enabled = false
+
+[hot_export]
+enabled = false
+
+[cold_tap]
+enabled = false
+
+[logs]
+enabled = false
+batch_max_records = 1024
+
+[cardinality]
+enabled = false
+
+[pii]
+enabled = true
+default_action = "mask"
+detect_email = true
+detect_credit_card = true
+detect_ssn = false
+detect_aws_key = false
+detect_gcp_key = false
+detect_github_token = false
+detect_jwt = false
+
+[sources.files]
+enabled = true
+paths = ["/var/log/pods/prod_checkout-7f9b_uid1/app/bench-*.log"]
+checkpoint_path = "/tmp/hallow-w1-ckpt/files.ckpt.json"
+poll_interval_ms = 20
+batch_max_lines = 1024
+start_at_beginning = true
+container_log_format = "cri"
+
+[destinations]
+enabled = true
+
+[[destinations.destinations]]
+name = "sink_logs"
+kind = "clickhouse"
+endpoint = "http://127.0.0.1:19080"
+database = "default"
+table = "edge_logs"
+format = "json_each_row"
+signals = ["logs"]
+compression = "none"
+concurrency = 4
+queue_capacity = 256
+max_queue_bytes = 8388608
+on_backpressure = "block"
+max_retries = 2
+
+[[destinations.routes]]
+name = "r_logs"
+match_signal = "logs"
+match_service = "*"
+targets = ["sink_logs"]
+final_route = true

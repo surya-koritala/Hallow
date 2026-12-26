@@ -3,7 +3,7 @@
 //!
 //! Provides:
 //! - Declarative TOML configs ([`RedisEnrichConfig`], [`HttpEnrichConfig`]).
-//! - Pure-Rust RESP2/RESP3 encoder/decoder and live TCP/TLS helpers
+//! - Native Rust RESP2/RESP3 encoder/decoder and live TCP/TLS helpers
 //!   ([`redis_fetch_key`], [`redis_mget`]).
 //! - Bounded, percent-encoded HTTP JSON fetcher ([`http_fetch_json`]).
 //! - Fixed-cap LRU [`BoundedTtlCache`] with positive/negative TTLs, per-backend
@@ -216,7 +216,7 @@ fn effective_auth_header_name(raw: &str) -> &str {
 }
 
 // ============================================================================
-// 2. Pure-Rust RESP2 / RESP3 Wire Codec
+// 2. Native Rust RESP2 / RESP3 Wire Codec
 // ============================================================================
 
 /// Decoded RESP2 / RESP3 protocol value.

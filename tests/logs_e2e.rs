@@ -1,6 +1,6 @@
 //! Differential proptest, single-core throughput, and dual-path live HTTP/gRPC E2E tests
 //! for OTLP Logs: Zero-Copy Scanner, SIMD `memchr` Tokenizer, Drain Log-Storm Folder,
-//! and 100% Lossless Cold Logs Parquet Archival.
+//! and Cold Logs Zstd Parquet Archival (`on_backpressure=block`).
 
 #![allow(clippy::unwrap_used, clippy::too_many_lines)]
 

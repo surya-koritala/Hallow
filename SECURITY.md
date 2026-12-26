@@ -26,7 +26,7 @@ We aim to acknowledge reports within **48 hours** and provide a remediation time
 
 ## Security Architecture & Guarantees
 
-- **Memory Safety:** `#![forbid(unsafe_code)]` across the core crate, eliminating buffer overflows and use-after-free bugs in untrusted network/wire parsers.
+- **Memory Safety:** `#![forbid(unsafe_code)]` across the `hallow` crate, eliminating buffer overflows and use-after-free bugs in untrusted network/wire parsers. Note: the default build links native C/assembly dependencies via `zstd-sys`, `libmimalloc-sys`, `ring`, and `aws-lc-sys`.
 - **Bounded Resources:** Strict `max_request_bytes`, `max_decompressed_bytes` (decompression-bomb protection), bounded arenas, bounded queue byte budgets, and linear-time regex execution (`regex-automata`) preventing ReDoS.
-- **Cryptography:** Pure-Rust TLS 1.3/mTLS (`rustls` + `ring`), HMAC-SHA256 signed Fleet bundles, constant-time token comparison, SHA-256 hash-chained audit logs, and NIST SP 800-38G FF1 format-preserving PII encryption.
+- **Cryptography:** Rust TLS 1.3/mTLS (`rustls` + `ring`, or optional `--features fips` via `aws-lc-rs`), HMAC-SHA256 signed Fleet bundles, constant-time token comparison, SHA-256 hash-chained audit logs, and NIST SP 800-38G FF1 format-preserving PII encryption.
 - **Minimal Container Surface:** Static `musl` binary packaged on `gcr.io/distroless/static-debian12:nonroot` (no shell, no package manager, non-root UID `65532`).

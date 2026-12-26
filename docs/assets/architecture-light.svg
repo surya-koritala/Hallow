@@ -16,7 +16,7 @@
     <path fill="#1D1D1F" d="M 95.20 24.93 A 50.0 50.0 0 1 0 111.98 49.92 A 15.5 15.5 0 0 1 104.86 54.37 A 34.5 34.5 0 1 1 89.43 28.65 A 15.5 15.5 0 0 1 95.20 24.93 Z"/>
   </g>
   <text x="260" y="38" font-family="-apple-system, BlinkMacSystemFont, 'SF Pro Text', 'Inter', 'Helvetica Neue', Arial, sans-serif" font-size="13.5" font-weight="600" letter-spacing="-0.2" fill="#1D1D1F">Hallow Proxy</text>
-  <text x="354" y="38" font-family="-apple-system, BlinkMacSystemFont, 'SF Pro Text', 'Inter', 'Helvetica Neue', Arial, sans-serif" font-size="11.5" font-weight="400" fill="#71717A">~12 MiB static Rust binary · Fixed memory · Zero unsafe</text>
+  <text x="354" y="38" font-family="-apple-system, BlinkMacSystemFont, 'SF Pro Text', 'Inter', 'Helvetica Neue', Arial, sans-serif" font-size="11.5" font-weight="400" fill="#71717A">~21 MiB Rust binary · Fixed memory · #![forbid(unsafe_code)]</text>
 
   <!-- COLUMN 1: Sources -->
   <text x="16" y="140" font-family="-apple-system, BlinkMacSystemFont, 'SF Pro Text', 'Inter', 'Helvetica Neue', Arial, sans-serif" font-size="10.5" font-weight="600" letter-spacing="0.8" fill="#71717A">SOURCES</text>
@@ -52,8 +52,8 @@
   <text x="250" y="288" font-family="-apple-system, BlinkMacSystemFont, 'SF Pro Text', 'Inter', 'Helvetica Neue', Arial, sans-serif" font-size="11" fill="#52525B">/readyz auto-exclusion</text>
 
   <rect x="250" y="308" width="126" height="40" rx="6" fill="#F1F5F9" stroke="#E2E8F0" stroke-width="1"/>
-  <text x="313" y="325" text-anchor="middle" font-family="-apple-system, BlinkMacSystemFont, 'SF Pro Text', 'Inter', 'Helvetica Neue', Arial, sans-serif" font-size="10.5" font-weight="600" fill="#1D1D1F">Zero-Copy Fork</text>
-  <text x="313" y="340" text-anchor="middle" font-family="-apple-system, BlinkMacSystemFont, 'SF Pro Text', 'Inter', 'Helvetica Neue', Arial, sans-serif" font-size="10" fill="#52525B">100% raw bytes tap</text>
+  <text x="313" y="325" text-anchor="middle" font-family="-apple-system, BlinkMacSystemFont, 'SF Pro Text', 'Inter', 'Helvetica Neue', Arial, sans-serif" font-size="10.5" font-weight="600" fill="#1D1D1F">Masked Archive Tap</text>
+  <text x="313" y="340" text-anchor="middle" font-family="-apple-system, BlinkMacSystemFont, 'SF Pro Text', 'Inter', 'Helvetica Neue', Arial, sans-serif" font-size="10" fill="#52525B">PII-redacted by default</text>
 
   <!-- Connectors: Ingest -> 3 Firewalls + Cold Tap -->
   <path d="M 390 148 C 414 148, 412 88, 434 88" fill="none" stroke="#94A3B8" stroke-width="1.5" marker-end="url(#arrow)"/>
@@ -80,14 +80,14 @@
   <text x="456" y="233" font-family="-apple-system, BlinkMacSystemFont, 'SF Pro Text', 'Inter', 'Helvetica Neue', Arial, sans-serif" font-size="13" font-weight="600" fill="#1D1D1F">Logs · SIMD Drain Storm Folder</text>
   <text x="456" y="253" font-family="-apple-system, BlinkMacSystemFont, 'SF Pro Text', 'Inter', 'Helvetica Neue', Arial, sans-serif" font-size="11.2" fill="#52525B">99.99% storm dedup · &lt;1ms 1st alert + summaries</text>
 
-  <!-- Subtle divider separating Hot path from Lossless Cold path -->
+  <!-- Subtle divider separating Hot path from Cold path -->
   <line x1="440" y1="286" x2="726" y2="286" stroke="#E2E8F0" stroke-width="1" stroke-dasharray="3 3"/>
 
   <!-- Row 3: Cold Parquet Tap -->
   <rect x="440" y="300" width="286" height="64" rx="10" fill="#FFFFFF" stroke="#E2E8F0" stroke-width="1.25"/>
   <rect x="440" y="310" width="3.5" height="44" rx="1.75" fill="#059669"/>
-  <text x="456" y="325" font-family="-apple-system, BlinkMacSystemFont, 'SF Pro Text', 'Inter', 'Helvetica Neue', Arial, sans-serif" font-size="13" font-weight="600" fill="#1D1D1F">Cold Tap · Lossless Zstd Parquet</text>
-  <text x="456" y="345" font-family="-apple-system, BlinkMacSystemFont, 'SF Pro Text', 'Inter', 'Helvetica Neue', Arial, sans-serif" font-size="11.2" fill="#52525B">100% raw spans &amp; logs · 8–16× Zstd compression</text>
+  <text x="456" y="325" font-family="-apple-system, BlinkMacSystemFont, 'SF Pro Text', 'Inter', 'Helvetica Neue', Arial, sans-serif" font-size="13" font-weight="600" fill="#1D1D1F">Cold Tap · Masked Zstd Parquet</text>
+  <text x="456" y="345" font-family="-apple-system, BlinkMacSystemFont, 'SF Pro Text', 'Inter', 'Helvetica Neue', Arial, sans-serif" font-size="11.2" fill="#52525B">block/drop backpressure · disk spool · Zstd Parquet</text>
 
   <!-- Footer Control Plane Strip inside Hallow frame (clean sans font, generous padding) -->
   <rect x="236" y="378" width="490" height="32" rx="7" fill="#F1F5F9" stroke="#E2E8F0" stroke-width="1"/>
@@ -119,7 +119,7 @@
   <text x="804" y="252" font-family="-apple-system, BlinkMacSystemFont, 'SF Pro Text', 'Inter', 'Helvetica Neue', Arial, sans-serif" font-size="10.8" fill="#52525B">Loki · Datadog · OTLP</text>
 
   <!-- Dest 3: Cold Lake -->
-  <text x="790" y="293" font-family="-apple-system, BlinkMacSystemFont, 'SF Pro Text', 'Inter', 'Helvetica Neue', Arial, sans-serif" font-size="10.5" font-weight="600" letter-spacing="0.8" fill="#71717A">COLD LAKE (100% RAW)</text>
+  <text x="790" y="293" font-family="-apple-system, BlinkMacSystemFont, 'SF Pro Text', 'Inter', 'Helvetica Neue', Arial, sans-serif" font-size="10.5" font-weight="600" letter-spacing="0.8" fill="#71717A">COLD LAKE (MASKED)</text>
   <rect x="790" y="300" width="174" height="64" rx="10" fill="#FFFFFF" stroke="#CBD5E1" stroke-width="1.25"/>
   <text x="804" y="325" font-family="-apple-system, BlinkMacSystemFont, 'SF Pro Text', 'Inter', 'Helvetica Neue', Arial, sans-serif" font-size="12.5" font-weight="600" fill="#1D1D1F">S3 · R2 · MinIO · Disk</text>
   <text x="804" y="344" font-family="-apple-system, BlinkMacSystemFont, 'SF Pro Text', 'Inter', 'Helvetica Neue', Arial, sans-serif" font-size="10.8" fill="#52525B">DuckDB · Athena · Trino</text>

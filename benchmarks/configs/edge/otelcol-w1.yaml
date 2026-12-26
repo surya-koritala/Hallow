@@ -1,0 +1,43 @@
+# OpenTelemetry Collector Contrib 0.167.0 Workload 1: CRI container tail + OTTL email/CC mask -> OTLP/HTTP JSON
+receivers:
+  filelog:
+    include:
+      - /var/log/pods/prod_checkout-7f9b_uid1/app/bench-*.log
+    start_at: beginning
+    include_file_path: true
+    poll_interval: 50ms
+    operators:
+      - id: container-parser
+        type: container
+
+processors:
+  transform:
+    error_mode: ignore
+    log_statements:
+      - context: log
+        statements:
+          - replace_pattern(body, "[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\\.[A-Za-z]{2,}", "[REDACTED:EMAIL]")
+          - replace_pattern(body, "\\b\\d{4}[- ]?\\d{4}[- ]?\\d{4}[- ]?\\d{4}\\b", "[REDACTED:CC]")
+  batch:
+    send_batch_size: 2048
+    timeout: 200ms
+
+exporters:
+  otlphttp:
+    endpoint: "http://127.0.0.1:19080"
+    compression: none
+    encoding: json
+    sending_queue:
+      enabled: true
+      num_consumers: 8
+      queue_size: 2048
+
+service:
+  telemetry:
+    metrics:
+      level: none
+  pipelines:
+    logs:
+      receivers: [filelog]
+      processors: [transform, batch]
+      exporters: [otlphttp]

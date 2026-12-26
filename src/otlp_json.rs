@@ -1,4 +1,4 @@
-//! Pure-Rust OTLP/HTTP JSON (`application/json`) to OTLP Protobuf wire transcoder.
+//! Native Rust OTLP/HTTP JSON (`application/json`) to OTLP Protobuf wire transcoder.
 //!
 //! Converts `ExportTraceServiceRequest`, `ExportLogsServiceRequest`, and
 //! `ExportMetricsServiceRequest` payloads (accepting both proto3 camelCase and

@@ -1,5 +1,5 @@
 #![forbid(unsafe_code)]
-//! Pure-Rust binary Windows Event Log (`.evtx`) parser and continuous file tailer.
+//! Native Rust binary Windows Event Log (`.evtx`) parser and continuous file tailer.
 //!
 //! Decodes native `ElfFile` / `ElfChnk` binary files and `BinXML` fragments directly
 //! into structured [`EvtxRecord`] values and compact `OTLP` `ExportLogsServiceRequest`

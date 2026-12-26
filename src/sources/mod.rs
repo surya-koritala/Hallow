@@ -1390,7 +1390,7 @@ pub fn bind_source_udp(addr: SocketAddr, reuse_port: bool) -> std::io::Result<Ud
     UdpSocket::from_std(sock.into())
 }
 
-/// Lightweight pure-Rust JSON value parser helpers (no `serde_json` dependency bloat).
+/// Lightweight native Rust JSON value parser helpers (no `serde_json` dependency bloat).
 pub(crate) mod mini_json {
     #[inline]
     pub(crate) fn skip_ws(src: &[u8], pos: &mut usize) {

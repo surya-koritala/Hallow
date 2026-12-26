@@ -1,4 +1,4 @@
-//! Pure-Rust Cold Lake Search-in-Place Engine (`hallow search` & `POST /api/v1/search`).
+//! Native Rust Cold Lake Search-in-Place Engine (`hallow search` & `POST /api/v1/search`).
 //!
 //! Queries archived Zstd/uncompressed Parquet (`logs/`, `traces/`, and `metrics/` written by
 //! [`crate::cold`]) and raw/Gzip/Zstd NDJSON objects directly in local storage (`file://`),

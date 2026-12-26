@@ -1,5 +1,5 @@
 #![forbid(unsafe_code)]
-//! Pure-Rust declarative pipeline unit testing engine (`hallow test`).
+//! Native Rust declarative pipeline unit testing engine (`hallow test`).
 //!
 //! Executes declarative TOML test suites against real compiled [`PiiFirewall`],
 //! [`LookupRegistry`], [`PipelineEngine`], and `[destinations]` routing rules on

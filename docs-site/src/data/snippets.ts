@@ -90,7 +90,7 @@ hallow version`,
     label: 'Windows',
     lang: 'powershell',
     filename: 'Windows x86_64 (includes native binary .evtx tailer)',
-    note: 'Native x86_64 release archive with pure-Rust binary .evtx + WEF ingestion.',
+    note: 'Native x86_64 release archive with native Rust binary .evtx + WEF ingestion.',
     code: `Invoke-WebRequest \`
   -Uri "https://github.com/surya-koritala/Hallow/releases/latest/download/hallow-windows-amd64.zip" \`
   -OutFile "hallow-windows-amd64.zip"
@@ -98,6 +98,19 @@ Expand-Archive -Path "hallow-windows-amd64.zip" -DestinationPath "C:\\Program Fi
 & "C:\\Program Files\\Hallow\\hallow.exe" version`,
   },
 ];
+
+export const REF_COLD_TAP_TOML = `[cold_tap]
+enabled = true
+destination = "s3://telemetry-lake/hallow"
+# Masks PII by default across logs, traces, and metrics (including raw_otlp_* columns).
+# Setting archive_raw = true is an explicit opt-in that stores unmasked telemetry and logs a startup warning.
+archive_raw = false
+# "block" (default) applies backpressure to HTTP/gRPC/TCP senders when the archive queue is full.
+# Set "drop" to drop excess batches with rate-limited error logs and hallow_cold_tap_dropped_events_total.
+on_backpressure = "block"
+# Local disk spool for failed S3/GCS/Azure uploads (replayed automatically on tick and restart).
+spool_dir = "/var/lib/hallow/cold-spool"
+spool_max_bytes = "2GiB"`;
 
 export const FIRST_THREE_COMMANDS = `# 1. Preflight check config schema, cgroup memory budget, /tmp tmpfs hazards, RLIMIT_NOFILE, and TLS
 hallow doctor -c hallow.toml

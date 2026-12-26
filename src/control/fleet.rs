@@ -216,7 +216,7 @@ pub fn canary_bucket(group: &str, worker_id: &str) -> u8 {
     }
 }
 
-/// Pure-Rust unified line diff between two TOML policy versions using LCS.
+/// Native Rust unified line diff between two TOML policy versions using LCS.
 #[allow(clippy::many_single_char_names)]
 pub fn unified_line_diff(
     from_label: &str,

@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # Milestone M18.3: Real Live AWS Cloud Services E2E Suite for Hallow
 #
-# Exercises Hallow's pure-Rust AWS integrations directly against real AWS services:
+# Exercises Hallow's native Rust AWS integrations directly against real AWS services:
 #   Test 1: Real AWS Kinesis Data Streams (`PutRecords` Destination -> `GetRecords` Source, 500/500 logs)
 #   Test 2: Real AWS S3 Native `If-Match` HA Leader `SIGKILL` Failover (< 5000 ms, epoch 1 -> 2, v1 preserved)
 #           + Real AWS S3 Cold Zstd Parquet Archival + Live `hallow replay` (1,000/1,000 rows)
@@ -426,7 +426,7 @@ timeout_ms = 5000
 max_retries = 3
 EOF
 
-# Producer Hallow (:34317/:34318/:39090) writing via pure-Rust SigV4 PutRecords to real AWS Kinesis
+# Producer Hallow (:34317/:34318/:39090) writing via native Rust SigV4 PutRecords to real AWS Kinesis
 # Uses AWS_ACCESS_KEY_ID / AWS_SECRET_ACCESS_KEY / AWS_SESSION_TOKEN / AWS_REGION from env (0 creds on disk)
 cat > "$WORK_DIR/kinesis_producer.toml" <<EOF
 [ingress]

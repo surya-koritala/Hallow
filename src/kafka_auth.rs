@@ -1,5 +1,5 @@
-//! Pure-Rust Kafka SASL authentication (`PLAIN`, `SCRAM-SHA-256`, `SCRAM-SHA-512` per RFC 5802/7677,
-//! `OAUTHBEARER` per RFC 7628, and `AWS_MSK_IAM` `SigV4`) using `ring` (`#![forbid(unsafe_code)]`, 0 C deps).
+//! Native Rust Kafka SASL authentication (`PLAIN`, `SCRAM-SHA-256`, `SCRAM-SHA-512` per RFC 5802/7677,
+//! `OAUTHBEARER` per RFC 7628, and `AWS_MSK_IAM` `SigV4`) using `ring` (`#![forbid(unsafe_code)]`).
 //!
 //! Shared by both the native Kafka producer (`destinations::wire_sinks`) and the native
 //! Kafka consumer (`sources::streaming`).
@@ -103,7 +103,7 @@ impl SaslMechanism {
     }
 }
 
-/// Unified pure-Rust Kafka SASL authentication configuration supporting `PLAIN`,
+/// Unified native Rust Kafka SASL authentication configuration supporting `PLAIN`,
 /// `SCRAM-SHA-256`, `SCRAM-SHA-512`, `OAUTHBEARER` (RFC 7628), and `AWS_MSK_IAM`.
 #[derive(Clone, Default)]
 pub struct KafkaSaslConfig {
@@ -252,7 +252,7 @@ pub fn escape_sasl_username(username: &str) -> String {
     out
 }
 
-/// Pure-Rust RFC 5802 / RFC 7677 SCRAM client state machine (`SCRAM-SHA-256` and `SCRAM-SHA-512`).
+/// Native Rust RFC 5802 / RFC 7677 SCRAM client state machine (`SCRAM-SHA-256` and `SCRAM-SHA-512`).
 pub struct ScramClient {
     mechanism: SaslMechanism,
     username: String,
@@ -1037,7 +1037,7 @@ async fn resolve_oauthbearer_token(
 }
 
 // ============================================================================
-// AWS_MSK_IAM (Pure-Rust SigV4 Presigned kafka-cluster:Connect)
+// AWS_MSK_IAM (Native Rust SigV4 Presigned kafka-cluster:Connect)
 // ============================================================================
 
 /// Normalize a Kafka broker address (`host:port`, `HOST:9098`, `[::1]:9098`, or bare host)
@@ -1088,7 +1088,7 @@ pub fn normalize_broker_host(broker: &str) -> Result<String, String> {
     Ok(host)
 }
 
-/// Build the pure-Rust `AWS_MSK_IAM` `SigV4` presigned `kafka-cluster:Connect` UTF-8 JSON
+/// Build the native Rust `AWS_MSK_IAM` `SigV4` presigned `kafka-cluster:Connect` UTF-8 JSON
 /// authentication payload (`version = "2020_10_22"`).
 ///
 /// Uses `GET /` with URI-encoded sorted canonical query parameters, service `"kafka-cluster"`,

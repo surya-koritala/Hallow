@@ -1,47 +1,84 @@
 #!/usr/bin/env bash
-# Reproducible AWS EC2 Head-to-Head Edge Agent Shootout (Hallow v0.23.0 --profile edge vs Fluent Bit 3.2 vs Vector vs OTel Collector Contrib)
-# Provisioning: 2x c7g.2xlarge (8 vCPU Graviton3 ARM64, Amazon Linux 2023, same VPC subnet, 12.5 Gbps VPC)
+# Reproducible AWS EC2 Sustained (>=60s) Edge Agent Shootout
+# (Hallow --profile edge vs Fluent Bit 3.2 Native C + Lua vs Vector 0.64.0 vs OTel Collector Contrib)
+# Provisioning: 1x c7gd.2xlarge (SUT, local NVMe) + 1x c7g.2xlarge (LOADGEN/SINK) on Amazon Linux 2023.
 #
-# Agents Compared on Identical Hardware & Tight Linux cgroup v2 Limits:
-#   1. Hallow v0.23.0 (--profile edge) (compiled --release on SUT from local repo, pure safe Rust, zero C deps)
-#   2. Fluent Bit 3.2          (official AL2023 ARM64 package / fallback official 3.2 container binary)
-#   3. Vector                  (official ARM64 release tarball, default v0.64.0)
-#   4. OTel Collector Contrib  (official ARM64 release tarball, default v0.167.0)
-#
-# Workloads:
-#   1A. CRI Kubernetes Pod Log Storm + PII Redaction (Tight DaemonSet MemoryMax=128M, MemorySwapMax=0)
-#   1B. CRI Kubernetes Pod Log Storm + PII Redaction (Standard DaemonSet MemoryMax=512M, MemorySwapMax=0)
-#   2.  Prometheus Pull Scrape (2,000 series @ 1s) + Linux /proc Host Metrics (MemoryMax=128M, MemorySwapMax=0)
+# Methodology:
+#   - Minimum 5M logical events per agent (>= 5,555,560 physical CRI lines) and >= 60s steady window.
+#   - First-to-last delivered timing excluding startup: startup_ms is measured via a readiness probe
+#     before the timed corpus is moved in, and headline steady throughput uses
+#     events_delivered / ((last_log_us - first_log_us) / 1e6).
+#   - Same output format on both sides: Hallow (clickhouse json_each_row), Fluent Bit (json_lines),
+#     and Vector (json + newline_delimited) all emit uncompressed HTTP JSON NDJSON to the identical
+#     sink; OTel Collector emits OTLP/HTTP JSON (encoding: json) and is labeled accordingly.
+#   - Repeats: REPEATS=3 (default) with rotated agent order; median, min, and max reported.
+#   - Fluent Bit masking: runs BOTH Fluent Bit's fastest native C parser+modify filter (0 Lua)
+#     AND Lua inline regex fallback, publishing ALL agent configs into ${OUT_DIR}/configs/
+#     (reference copies also published under benchmarks/configs/edge/).
+#   - Safety: requires explicit AWS_PROFILE, auto-terminate shutdown timer in user-data,
+#     --instance-initiated-shutdown-behavior terminate, preflight runtime guard, and verified teardown.
 #
 # Usage:
-#   AWS_PROFILE=default AWS_REGION=us-east-2 ./benchmarks/aws/run_v023_edge_ram_shootout.sh
-#
-# Strictly tears down ALL temporary AWS resources (EC2, SG, KeyPair) and temp files on EXIT,
-# and verifies RunId=<id> remaining=0 | Project=Hallow remaining=0 via aws ec2 describe-instances.
+#   AWS_PROFILE=myprofile AWS_REGION=us-east-2 ./benchmarks/aws/run_v023_edge_ram_shootout.sh
 
 set -euo pipefail
 
 ROOT_DIR="$(cd "$(dirname "$0")/../.." && pwd)"
 cd "$ROOT_DIR"
 
-AWS_PROFILE="${AWS_PROFILE:-default}"
+AWS_PROFILE="${AWS_PROFILE:-}"
 AWS_REGION="${AWS_REGION:-us-east-2}"
-INSTANCE_TYPE="${INSTANCE_TYPE:-c7g.2xlarge}"
+SUT_INSTANCE_TYPE="${SUT_INSTANCE_TYPE:-c7gd.2xlarge}"
+LG_INSTANCE_TYPE="${LG_INSTANCE_TYPE:-c7g.2xlarge}"
+AUTO_TERMINATE_MINS="${AUTO_TERMINATE_MINS:-300}"
 VECTOR_VER="${VECTOR_VER:-0.64.0}"
 OTEL_VER="${OTEL_VER:-0.167.0}"
 FLUENTBIT_VER="${FLUENTBIT_VER:-3.2}"
+REPEATS="${REPEATS:-3}"
+SAME_CORPUS_ALL="${SAME_CORPUS_ALL:-0}"
+ALLOW_EBS_FALLBACK="${ALLOW_EBS_FALLBACK:-0}"
+ALLOW_SMALL_SMOKE="${ALLOW_SMALL_SMOKE:-0}"
 
-CRI_PHYSICAL_LINES="${CRI_PHYSICAL_LINES:-250000}"
+if [ -z "$AWS_PROFILE" ]; then
+  echo "ERROR: AWS_PROFILE must be set (refusing to use the default AWS profile)." >&2
+  exit 2
+fi
+
+# Per-agent physical CRI line counts (divisible by 10: 8 'F' + 1 'P' + 1 'F' = 9 logical events).
+# Every agent receives >= 5,000,000 logical events (>= 5,555,560 physical lines) and sustains >= 60s on NVMe.
+HALLOW_CRI_LINES="${HALLOW_CRI_LINES:-60000000}"
+FB_NATIVE_CRI_LINES="${FB_NATIVE_CRI_LINES:-12000000}"
+FB_LUA_CRI_LINES="${FB_LUA_CRI_LINES:-6000000}"
+VECTOR_CRI_LINES="${VECTOR_CRI_LINES:-6500000}"
+OTEL_CRI_LINES="${OTEL_CRI_LINES:-6000000}"
+
+if [ "$SAME_CORPUS_ALL" = "1" ]; then
+  FB_NATIVE_CRI_LINES="$HALLOW_CRI_LINES"
+  FB_LUA_CRI_LINES="$HALLOW_CRI_LINES"
+  VECTOR_CRI_LINES="$HALLOW_CRI_LINES"
+  OTEL_CRI_LINES="$HALLOW_CRI_LINES"
+fi
+
 W1_TIGHT_MEM_MAX="${W1_TIGHT_MEM_MAX:-128M}"
 W1_MEM_MAX="${W1_MEM_MAX:-512M}"
-W1_TIMEOUT_S="${W1_TIMEOUT_S:-30}"
+W1_TIMEOUT_S="${W1_TIMEOUT_S:-300}"
 W2_MEM_MAX="${W2_MEM_MAX:-128M}"
-W2_DURATION_S="${W2_DURATION_S:-15}"
+W2_DURATION_S="${W2_DURATION_S:-60}"
 
-RUN_ID="$(date +%s)"
-BASE_OUT_DIR="${BASE_OUT_DIR:-/tmp/hallow-v023-edge}"
+# Preflight estimated runtime guard (refuse to start if run could exceed AUTO_TERMINATE_MINS).
+# Provisioning ~15m + (2 W1 suites * 5 agents * REPEATS * ~95s) + (1 W2 suite * 4 agents * REPEATS * (W2_DURATION_S+15s))
+EST_SECS=$(( 900 + (2 * 5 * REPEATS * 95) + (4 * REPEATS * (W2_DURATION_S + 15)) ))
+EST_MINS=$(( (EST_SECS + 59) / 60 ))
+if [ "$EST_MINS" -ge "$AUTO_TERMINATE_MINS" ]; then
+  echo "ERROR: Estimated runtime (${EST_MINS} min for REPEATS=${REPEATS}) >= AUTO_TERMINATE_MINS (${AUTO_TERMINATE_MINS} min)." >&2
+  echo "       Raise AUTO_TERMINATE_MINS or reduce REPEATS." >&2
+  exit 2
+fi
+
+RUN_ID="${RUN_ID:-$(date -u +%Y%m%dT%H%M%SZ)-$(openssl rand -hex 3)}"
+BASE_OUT_DIR="${BASE_OUT_DIR:-$ROOT_DIR/benchmarks/results/raw/edge-ram-sustained}"
 OUT_DIR="${OUT_DIR:-${BASE_OUT_DIR}/run-${RUN_ID}}"
-mkdir -p "$OUT_DIR"
+mkdir -p "${OUT_DIR}/configs" "${OUT_DIR}/runs"
 
 LOG_FILE="${OUT_DIR}/edge-shootout.log"
 RESULTS_TSV="${OUT_DIR}/results.tsv"
@@ -53,30 +90,47 @@ log() {
 }
 
 aws_cmd() {
-  if [ -n "$AWS_PROFILE" ]; then
-    aws --profile "$AWS_PROFILE" --region "$AWS_REGION" "$@"
-  else
-    aws --region "$AWS_REGION" "$@"
-  fi
+  aws --profile "$AWS_PROFILE" --region "$AWS_REGION" "$@"
 }
 
-KEY_NAME="hallow-v023-edge-${RUN_ID}"
+KEY_NAME="hallow-edge60-${RUN_ID}"
 KEY_FILE="/tmp/${KEY_NAME}.pem"
-SG_NAME="hallow-v023-edge-sg-${RUN_ID}"
-SRC_TAR="/tmp/hallow-v023-edge-${RUN_ID}.tar.gz"
+SG_NAME="hallow-edge60-sg-${RUN_ID}"
+SRC_TAR="/tmp/hallow-edge60-${RUN_ID}.tar.gz"
+USER_DATA_FILE="${OUT_DIR}/.ec2-userdata.sh"
+cat > "$USER_DATA_FILE" <<EOF
+#!/bin/bash
+shutdown -h +${AUTO_TERMINATE_MINS} "Hallow edge benchmark safety auto-terminate timer"
+EOF
 
+EC2_IDS=()
 SUT_ID=""
 LG_ID=""
 SG_ID=""
 CREATED_KEY=0
+CLEANUP_DONE=0
 
 cleanup() {
   local rc=$?
+  if [ "$CLEANUP_DONE" -eq 1 ]; then
+    return "$rc"
+  fi
+  CLEANUP_DONE=1
+  trap - EXIT INT TERM
+  set +eu
   log ""
   log "==> [CLEANUP] Tearing down ALL temporary AWS resources for RunId=${RUN_ID} (exit=${rc})..."
+  local tagged_ids
+  tagged_ids="$(aws_cmd ec2 describe-instances \
+    --filters "Name=tag:RunId,Values=${RUN_ID}" "Name=instance-state-name,Values=pending,running,stopping,stopped" \
+    --query 'Reservations[*].Instances[*].InstanceId' --output text 2>/dev/null || true)"
   local ids=()
-  [ -n "$SUT_ID" ] && ids+=("$SUT_ID")
-  [ -n "$LG_ID" ] && ids+=("$LG_ID")
+  local id
+  for id in ${EC2_IDS[@]+"${EC2_IDS[@]}"} $tagged_ids; do
+    if [ -n "$id" ] && [ "$id" != "None" ]; then
+      ids+=("$id")
+    fi
+  done
   if [ "${#ids[@]}" -gt 0 ]; then
     aws_cmd ec2 terminate-instances --instance-ids "${ids[@]}" >/dev/null 2>&1 || true
     log "    Waiting for EC2 instances (${ids[*]}) to terminate..."
@@ -93,7 +147,7 @@ cleanup() {
   if [ "$CREATED_KEY" -eq 1 ]; then
     aws_cmd ec2 delete-key-pair --key-name "$KEY_NAME" >/dev/null 2>&1 || true
   fi
-  rm -f "$KEY_FILE" "${KEY_FILE}.pub" "$SRC_TAR"
+  rm -f "$KEY_FILE" "${KEY_FILE}.pub" "$SRC_TAR" "$USER_DATA_FILE"
 
   local rem_run rem_all rem_run_count rem_all_count
   rem_run="$(aws_cmd ec2 describe-instances \
@@ -110,26 +164,48 @@ cleanup() {
   fi
   exit "$rc"
 }
-trap cleanup EXIT
+trap cleanup EXIT INT TERM
 
-# CRI log math: groups of 10 physical lines = 8 standalone 'F' + 1 'P' + 1 'F' = 9 reassembled events
-if [ $((CRI_PHYSICAL_LINES % 10)) -ne 0 ]; then
-  echo "ERROR: CRI_PHYSICAL_LINES (${CRI_PHYSICAL_LINES}) must be divisible by 10" >&2
-  exit 2
-fi
-CRI_GROUPS=$((CRI_PHYSICAL_LINES / 10))
-CRI_LOGICAL_EVENTS=$((CRI_GROUPS * 9))
-CRI_TARGET_99=$(( (CRI_LOGICAL_EVENTS * 99) / 100 ))
+for pair in \
+  "HALLOW_CRI_LINES:${HALLOW_CRI_LINES}" \
+  "FB_NATIVE_CRI_LINES:${FB_NATIVE_CRI_LINES}" \
+  "FB_LUA_CRI_LINES:${FB_LUA_CRI_LINES}" \
+  "VECTOR_CRI_LINES:${VECTOR_CRI_LINES}" \
+  "OTEL_CRI_LINES:${OTEL_CRI_LINES}"; do
+  k="${pair%%:*}"
+  v="${pair##*:}"
+  if ! [[ "$v" =~ ^[0-9]+$ ]] || [ "$v" -le 0 ] || [ $((v % 10)) -ne 0 ]; then
+    echo "ERROR: ${k} (${v}) must be a positive integer divisible by 10" >&2
+    exit 2
+  fi
+  logical_ev=$(( (v / 10) * 9 ))
+  if [ "$ALLOW_SMALL_SMOKE" != "1" ] && [ "$logical_ev" -lt 5000000 ]; then
+    echo "ERROR: ${k} (${v} lines = ${logical_ev} logical events) is below the 5,000,000-event minimum (set ALLOW_SMALL_SMOKE=1 only for local smoke tests)." >&2
+    exit 2
+  fi
+done
 
-log "==> [1/6] Resolving VPC, subnet, AL2023 ARM64 AMI, and caller IP"
+agent_cri_lines() {
+  case "$1" in
+    hallow) echo "$HALLOW_CRI_LINES" ;;
+    fluent-bit-native) echo "$FB_NATIVE_CRI_LINES" ;;
+    fluent-bit-lua) echo "$FB_LUA_CRI_LINES" ;;
+    vector) echo "$VECTOR_CRI_LINES" ;;
+    otelcol-contrib) echo "$OTEL_CRI_LINES" ;;
+    *) echo "Unknown agent for CRI lines: $1" >&2; exit 2 ;;
+  esac
+}
+
+log "==> [1/7] Resolving VPC, subnet, AL2023 ARM64 AMI, and caller IP"
 MY_IP="$(curl -fsS https://checkip.amazonaws.com)/32"
 VPC_ID="$(aws_cmd ec2 describe-vpcs --filters Name=isDefault,Values=true --query 'Vpcs[0].VpcId' --output text)"
 SUBNET_ID="$(aws_cmd ec2 describe-subnets --filters "Name=vpc-id,Values=${VPC_ID}" --query 'Subnets[0].SubnetId' --output text)"
 AMI_ID="$(aws_cmd ssm get-parameter --name /aws/service/ami-amazon-linux-latest/al2023-ami-kernel-default-arm64 --query 'Parameter.Value' --output text)"
-log "    Profile=${AWS_PROFILE:-env} Region=${AWS_REGION} VPC=${VPC_ID} Subnet=${SUBNET_ID} AMI=${AMI_ID} Type=${INSTANCE_TYPE} OutDir=${OUT_DIR}"
-log "    CRI: physical=${CRI_PHYSICAL_LINES} logical_events=${CRI_LOGICAL_EVENTS} target_99=${CRI_TARGET_99} | W1=${W1_MEM_MAX}/${W1_TIMEOUT_S}s | W2=${W2_MEM_MAX}/${W2_DURATION_S}s"
+log "    Profile=${AWS_PROFILE} Region=${AWS_REGION} VPC=${VPC_ID} Subnet=${SUBNET_ID} AMI=${AMI_ID}"
+log "    SUT=${SUT_INSTANCE_TYPE} (NVMe) | LOADGEN=${LG_INSTANCE_TYPE} | REPEATS=${REPEATS} | Est=${EST_MINS}m / Guard=${AUTO_TERMINATE_MINS}m"
+log "    CRI lines: hallow=${HALLOW_CRI_LINES} fb_native=${FB_NATIVE_CRI_LINES} fb_lua=${FB_LUA_CRI_LINES} vector=${VECTOR_CRI_LINES} otel=${OTEL_CRI_LINES} | W2=${W2_DURATION_S}s"
 
-log "==> [2/6] Creating ephemeral SSH key & locked-down Security Group"
+log "==> [2/7] Creating ephemeral SSH key & locked-down Security Group"
 ssh-keygen -t ed25519 -N "" -f "$KEY_FILE" -q
 chmod 600 "$KEY_FILE"
 aws_cmd ec2 import-key-pair --key-name "$KEY_NAME" --public-key-material "fileb://${KEY_FILE}.pub" >/dev/null
@@ -137,29 +213,35 @@ CREATED_KEY=1
 
 SG_ID="$(aws_cmd ec2 create-security-group \
   --group-name "$SG_NAME" \
-  --description "Temp Hallow v0.22 edge agent shootout SG ${RUN_ID}" \
+  --description "Temp Hallow sustained edge agent shootout SG ${RUN_ID}" \
   --vpc-id "$VPC_ID" \
   --query 'GroupId' --output text)"
 aws_cmd ec2 authorize-security-group-ingress --group-id "$SG_ID" --protocol tcp --port 22 --cidr "$MY_IP" >/dev/null
 aws_cmd ec2 authorize-security-group-ingress --group-id "$SG_ID" --protocol tcp --port 0-65535 --source-group "$SG_ID" >/dev/null
 aws_cmd ec2 authorize-security-group-ingress --group-id "$SG_ID" --protocol udp --port 0-65535 --source-group "$SG_ID" >/dev/null
 
-log "==> [3/6] Launching 2x ${INSTANCE_TYPE} (SUT + LOADGEN) in same subnet"
+log "==> [3/7] Launching ${SUT_INSTANCE_TYPE} (SUT) + ${LG_INSTANCE_TYPE} (LOADGEN) in same subnet"
 SUT_ID="$(aws_cmd ec2 run-instances \
-  --image-id "$AMI_ID" --instance-type "$INSTANCE_TYPE" \
+  --image-id "$AMI_ID" --instance-type "$SUT_INSTANCE_TYPE" \
   --key-name "$KEY_NAME" --security-group-ids "$SG_ID" --subnet-id "$SUBNET_ID" \
   --associate-public-ip-address \
+  --instance-initiated-shutdown-behavior terminate \
+  --user-data "file://${USER_DATA_FILE}" \
   --block-device-mappings '[{"DeviceName":"/dev/xvda","Ebs":{"VolumeSize":32,"VolumeType":"gp3","DeleteOnTermination":true}}]' \
-  --tag-specifications "ResourceType=instance,Tags=[{Key=Name,Value=hallow-v022-edge-sut-${RUN_ID}},{Key=Project,Value=Hallow},{Key=RunId,Value=${RUN_ID}}]" \
+  --tag-specifications "ResourceType=instance,Tags=[{Key=Name,Value=hallow-edge60-sut-${RUN_ID}},{Key=Project,Value=Hallow},{Key=RunId,Value=${RUN_ID}}]" \
   --query 'Instances[0].InstanceId' --output text)"
+EC2_IDS+=("$SUT_ID")
 
 LG_ID="$(aws_cmd ec2 run-instances \
-  --image-id "$AMI_ID" --instance-type "$INSTANCE_TYPE" \
+  --image-id "$AMI_ID" --instance-type "$LG_INSTANCE_TYPE" \
   --key-name "$KEY_NAME" --security-group-ids "$SG_ID" --subnet-id "$SUBNET_ID" \
   --associate-public-ip-address \
+  --instance-initiated-shutdown-behavior terminate \
+  --user-data "file://${USER_DATA_FILE}" \
   --block-device-mappings '[{"DeviceName":"/dev/xvda","Ebs":{"VolumeSize":20,"VolumeType":"gp3","DeleteOnTermination":true}}]' \
-  --tag-specifications "ResourceType=instance,Tags=[{Key=Name,Value=hallow-v022-edge-lg-${RUN_ID}},{Key=Project,Value=Hallow},{Key=RunId,Value=${RUN_ID}}]" \
+  --tag-specifications "ResourceType=instance,Tags=[{Key=Name,Value=hallow-edge60-lg-${RUN_ID}},{Key=Project,Value=Hallow},{Key=RunId,Value=${RUN_ID}}]" \
   --query 'Instances[0].InstanceId' --output text)"
+EC2_IDS+=("$LG_ID")
 
 log "    SUT=${SUT_ID} | LOADGEN=${LG_ID} — waiting for running..."
 aws_cmd ec2 wait instance-running --instance-ids "$SUT_ID" "$LG_ID"
@@ -930,22 +1012,60 @@ echo "LOADGEN_BUILD_OK"
 REMOTE_LG_BUILD
 LG_BUILD_PID=$!
 
-# ---- Provision SUT: build Hallow, install Fluent Bit 3.2 + Vector + OTel Collector, generate CRI log, validate all configs ----
-ssh $SSH_OPTS "ec2-user@${SUT_PUB}" bash -s "$LG_PRIV" "$VECTOR_VER" "$OTEL_VER" "$FLUENTBIT_VER" "$CRI_PHYSICAL_LINES" <<'REMOTE_SUT_BUILD' | tee "${OUT_DIR}/sut-build.log" | tee -a "$LOG_FILE"
+# ---- Provision SUT: mount NVMe, build Hallow + fast CRI generator, install competitors, validate all configs ----
+ssh $SSH_OPTS "ec2-user@${SUT_PUB}" bash -s \
+  "$LG_PRIV" "$VECTOR_VER" "$OTEL_VER" "$FLUENTBIT_VER" \
+  "$HALLOW_CRI_LINES" "$FB_NATIVE_CRI_LINES" "$FB_LUA_CRI_LINES" "$VECTOR_CRI_LINES" "$OTEL_CRI_LINES" "$ALLOW_EBS_FALLBACK" \
+  <<'REMOTE_SUT_BUILD' | tee "${OUT_DIR}/sut-build.log" | tee -a "$LOG_FILE"
 set -euo pipefail
 LG_PRIV="$1"
 VECTOR_VER="$2"
 OTEL_VER="$3"
 FLUENTBIT_VER="$4"
-CRI_PHYSICAL_LINES="$5"
+HALLOW_CRI_LINES="$5"
+FB_NATIVE_CRI_LINES="$6"
+FB_LUA_CRI_LINES="$7"
+VECTOR_CRI_LINES="$8"
+OTEL_CRI_LINES="$9"
+ALLOW_EBS_FALLBACK="${10}"
 
-sudo dnf install -y -q gcc gcc-c++ make perl-FindBin perl-IPC-Cmd tar gzip python3 >/dev/null
+sudo dnf install -y -q gcc gcc-c++ make perl-FindBin perl-IPC-Cmd tar gzip python3 xfsprogs >/dev/null
 if ! command -v cargo >/dev/null 2>&1; then
   curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y --default-toolchain 1.97.1 --profile minimal -q
 fi
 source "$HOME/.cargo/env"
 
-mkdir -p "$HOME/hallow-src" "$HOME/bin" "$HOME/configs" "$HOME/downloads"
+# Mount local NVMe instance store onto /mnt/nvme so multi-GB sustained >=60s CRI tailing never hits EBS limits.
+ROOT_DISK="$(lsblk -no pkname "$(findmnt -n -o SOURCE /)" 2>/dev/null || true)"
+NVME_DEV=""
+for dev in /dev/nvme*n1; do
+  [ -b "$dev" ] || continue
+  base="$(basename "$dev")"
+  if [ "$base" != "$ROOT_DISK" ] && ! findmnt -n -o TARGET "$dev" >/dev/null 2>&1; then
+    NVME_DEV="$dev"
+    break
+  fi
+done
+if [ -n "$NVME_DEV" ]; then
+  sudo mkfs.xfs -f -q "$NVME_DEV"
+  sudo mkdir -p /mnt/nvme
+  sudo mount -o noatime "$NVME_DEV" /mnt/nvme
+  sudo chown -R ec2-user:ec2-user /mnt/nvme
+  echo "NVME_MOUNTED=${NVME_DEV}"
+elif [ "$ALLOW_EBS_FALLBACK" = "1" ]; then
+  sudo mkdir -p /mnt/nvme
+  sudo chown -R ec2-user:ec2-user /mnt/nvme
+  echo "NVME_MOUNTED=ebs_fallback"
+else
+  echo "ERROR: No local NVMe disk found on SUT (use c7gd.2xlarge or set ALLOW_EBS_FALLBACK=1)." >&2
+  exit 1
+fi
+
+mkdir -p "$HOME/hallow-src" "$HOME/bin" "$HOME/configs" "$HOME/downloads" \
+  /mnt/nvme/pods/prod_checkout-7f9b_uid1/app /mnt/nvme/staging
+sudo mkdir -p /var/log/pods
+sudo rm -rf /var/log/pods/prod_checkout-7f9b_uid1
+sudo ln -s /mnt/nvme/pods/prod_checkout-7f9b_uid1 /var/log/pods/prod_checkout-7f9b_uid1
 tar -xzf /tmp/hallow-src.tar.gz -C "$HOME/hallow-src"
 
 # 1. Build Hallow (--release) in background while downloading competitors in parallel
@@ -1055,47 +1175,69 @@ WRAP
 ) > /tmp/build-fluentbit.log 2>&1 &
 PID_FB=$!
 
-# 5. Pre-generate identical 250,000-line CRI pod log file while builds run
-sudo mkdir -p /var/log/pods/prod_checkout-7f9b_uid1/app
-sudo chown -R ec2-user:ec2-user /var/log/pods/prod_checkout-7f9b_uid1
-CRI_LOG="/var/log/pods/prod_checkout-7f9b_uid1/app/0.log"
-python3 - "$CRI_LOG" "$CRI_PHYSICAL_LINES" <<'PYGEN'
-import sys
-out_path = sys.argv[1]
-total_lines = int(sys.argv[2])
-groups = total_lines // 10
-with open(out_path, "w", buffering=1024 * 1024) as f:
-    seq = 0
-    for g in range(groups):
-        sec = g // 1000
-        m = sec // 60
-        s = sec % 60
-        ms_base = (g % 1000) * 1000000
-        # 8 standalone full 'F' lines
-        for j in range(8):
-            seq += 1
-            ns = ms_base + j * 1000
-            f.write(
-                f"2026-12-25T10:{m:02d}:{s:02d}.{ns:09d}Z stdout F "
-                f"level=info service=checkout req={seq} user=user{seq}@corp.example "
-                f"card=4111-1111-1111-1111 msg=\"order_processed status=ok\"\n"
-            )
-        # 1 partial 'P' line + 1 continuation 'F' line (= 1 reassembled logical event)
-        seq += 1
-        ns_p = ms_base + 8000
-        f.write(
-            f"2026-12-25T10:{m:02d}:{s:02d}.{ns_p:09d}Z stdout P "
-            f"level=info service=checkout req={seq} part=1 user=user{seq}@corp.example "
-            f"card=4111-1111-1111-1111 \n"
-        )
-        seq += 1
-        ns_f = ms_base + 9000
-        f.write(
-            f"2026-12-25T10:{m:02d}:{s:02d}.{ns_f:09d}Z stdout F "
-            f"part=2 user=user{seq}@corp.example card=4111-1111-1111-1111 "
-            f"msg=\"order_continued status=ok\"\n"
-        )
-PYGEN
+# 5. Build fast Rust CRI generator & pre-generate per-agent sustained (>=60s) corpora on local NVMe
+cat > /tmp/cri_gen.rs <<'CRIGEN'
+use std::env;
+use std::fs::File;
+use std::io::{BufWriter, Write};
+
+fn main() {
+    let args: Vec<String> = env::args().collect();
+    if args.len() != 3 {
+        eprintln!("usage: cri_gen <out_path> <physical_lines>");
+        std::process::exit(2);
+    }
+    let out_path = &args[1];
+    let total_lines: u64 = args[2].parse().expect("lines");
+    assert_eq!(total_lines % 10, 0, "physical lines must be divisible by 10");
+    let groups = total_lines / 10;
+    let file = File::create(out_path).expect("create");
+    let mut w = BufWriter::with_capacity(4 * 1024 * 1024, file);
+    let mut seq: u64 = 0;
+    for g in 0..groups {
+        let sec = (g / 1000) % 3600;
+        let m = sec / 60;
+        let s = sec % 60;
+        let ms_base = (g % 1000) * 1_000_000;
+        for j in 0..8u64 {
+            seq += 1;
+            let ns = ms_base + j * 1000;
+            writeln!(
+                w,
+                "2026-12-25T10:{m:02}:{s:02}.{ns:09}Z stdout F level=info service=checkout req={seq} user=user{seq}@corp.example card=4111-1111-1111-1111 msg=\"order_processed status=ok\""
+            ).unwrap();
+        }
+        seq += 1;
+        let ns_p = ms_base + 8000;
+        writeln!(
+            w,
+            "2026-12-25T10:{m:02}:{s:02}.{ns_p:09}Z stdout P level=info service=checkout req={seq} part=1 user=user{seq}@corp.example card=4111-1111-1111-1111 "
+        ).unwrap();
+        seq += 1;
+        let ns_f = ms_base + 9000;
+        writeln!(
+            w,
+            "2026-12-25T10:{m:02}:{s:02}.{ns_f:09}Z stdout F part=2 user=user{seq}@corp.example card=4111-1111-1111-1111 msg=\"order_continued status=ok\""
+        ).unwrap();
+    }
+    w.flush().unwrap();
+}
+CRIGEN
+rustc -O /tmp/cri_gen.rs -o "$HOME/bin/cri_gen"
+for spec in \
+  "hallow:${HALLOW_CRI_LINES}" \
+  "fluent-bit-native:${FB_NATIVE_CRI_LINES}" \
+  "fluent-bit-lua:${FB_LUA_CRI_LINES}" \
+  "vector:${VECTOR_CRI_LINES}" \
+  "otelcol-contrib:${OTEL_CRI_LINES}"; do
+  ag="${spec%%:*}"
+  ln_cnt="${spec##*:}"
+  out_f="/mnt/nvme/staging/corpus-${ag}.log"
+  if [ ! -f "$out_f" ]; then
+    "$HOME/bin/cri_gen" "$out_f" "$ln_cnt"
+  fi
+done
+CRI_LOG="/mnt/nvme/staging/corpus-hallow.log"
 
 FAIL=0
 wait "$PID_HALLOW" || { echo "=== HALLOW BUILD FAILED ===" >&2; cat /tmp/build-hallow.log >&2; FAIL=1; }
@@ -1108,7 +1250,7 @@ FB_ELF="$(cat "$HOME/downloads/fb_elf.path")"
 
 # ---- Write & validate all 8 agent configs (Workload 1 + Workload 2) ----
 
-# 1a. Hallow Workload 1 (CRI tail + PII redaction -> OTLP HTTP)
+# 1a. Hallow Workload 1 (CRI tail + PII redaction -> HTTP JSON NDJSON, matching Fluent Bit & Vector)
 cat > "$HOME/configs/hallow-w1.toml" <<EOF
 [ingress]
 grpc_addr = "127.0.0.1:4317"
@@ -1149,7 +1291,7 @@ detect_jwt = false
 
 [sources.files]
 enabled = true
-paths = ["/var/log/pods/prod_checkout-7f9b_uid1/app/0.log"]
+paths = ["/var/log/pods/prod_checkout-7f9b_uid1/app/bench-*.log"]
 checkpoint_path = "/tmp/hallow-w1-ckpt/files.ckpt.json"
 poll_interval_ms = 20
 batch_max_lines = 1024
@@ -1161,8 +1303,11 @@ enabled = true
 
 [[destinations.destinations]]
 name = "sink_logs"
-kind = "otlp_http"
-endpoint = "http://${LG_PRIV}:19080/v1/logs"
+kind = "clickhouse"
+endpoint = "http://${LG_PRIV}:19080"
+database = "default"
+table = "edge_logs"
+format = "json_each_row"
 signals = ["logs"]
 compression = "none"
 concurrency = 4
@@ -1247,7 +1392,66 @@ EOF
 "$HOME/bin/hallow" validate -c "$HOME/configs/hallow-w1.toml" >/dev/null
 "$HOME/bin/hallow" validate -c "$HOME/configs/hallow-w2.toml" >/dev/null
 
-# 2a. Fluent Bit Workload 1 (CRI tail + Lua PII redaction -> HTTP json_lines)
+# 2a-1. Fluent Bit Workload 1 — Fastest Supported Native C Masking (parser + modify, 0 Lua overhead)
+cat > "$HOME/configs/fluentbit-w1-parsers.conf" <<'PARSERS'
+[PARSER]
+    Name        cri_kv_pair
+    Format      regex
+    Regex       ^(?<p1>.*?)user=\S+\s+card=\S+(?<p2>.*?)user=\S+\s+card=\S+(?<p3>.*)$
+
+[PARSER]
+    Name        cri_kv_single
+    Format      regex
+    Regex       ^(?<p1>.*?)user=\S+\s+card=\S+(?<p2>.*)$
+PARSERS
+
+cat > "$HOME/configs/fluentbit-w1-native.conf" <<EOF
+[SERVICE]
+    Flush             0.2
+    Daemon            Off
+    Log_Level         error
+    HTTP_Server       Off
+    Parsers_File      ${HOME}/configs/fluentbit-w1-parsers.conf
+
+[INPUT]
+    Name              tail
+    Tag               kube.cri
+    Path              /var/log/pods/prod_checkout-7f9b_uid1/app/bench-*.log
+    Refresh_Interval  1
+    Read_from_Head    True
+    multiline.parser  cri
+    Buffer_Chunk_Size 1M
+    Buffer_Max_Size   4M
+    Mem_Buf_Limit     128MB
+    Skip_Long_Lines   Off
+
+[FILTER]
+    Name              parser
+    Match             kube.cri
+    Key_Name          log
+    Parser            cri_kv_pair
+    Parser            cri_kv_single
+    Reserve_Data      On
+    Preserve_Key      Off
+
+[FILTER]
+    Name              modify
+    Match             kube.cri
+    Set               user [REDACTED:EMAIL]
+    Set               card [REDACTED:CC]
+
+[OUTPUT]
+    Name              http
+    Match             kube.cri
+    Host              ${LG_PRIV}
+    Port              19080
+    URI               /v1/logs
+    Format            json_lines
+    Tls               Off
+    Workers           4
+EOF
+
+# 2a-2. Fluent Bit Workload 1 — Lua Inline Regex Fallback (for arbitrary unstructured text)
 cat > "$HOME/configs/fb_redact.lua" <<'LUA'
 function redact_pii(tag, timestamp, record)
     local msg = record["log"]
@@ -1260,7 +1464,7 @@ function redact_pii(tag, timestamp, record)
 end
 LUA
 
-cat > "$HOME/configs/fluentbit-w1.conf" <<EOF
+cat > "$HOME/configs/fluentbit-w1-lua.conf" <<EOF
 [SERVICE]
     Flush             0.2
     Daemon            Off
@@ -1270,7 +1474,8 @@ cat > "$HOME/configs/fluentbit-w1.conf" <<EOF
 [INPUT]
     Name              tail
     Tag               kube.cri
-    Path              /var/log/pods/prod_checkout-7f9b_uid1/app/0.log
+    Path              /var/log/pods/prod_checkout-7f9b_uid1/app/bench-*.log
+    Refresh_Interval  1
     Read_from_Head    True
     multiline.parser  cri
     Buffer_Chunk_Size 1M
@@ -1326,7 +1531,8 @@ cat > "$HOME/configs/fluentbit-w2.conf" <<EOF
 EOF
 
 if "$HOME/bin/fluent-bit" --help 2>&1 | grep -q -- '--dry-run'; then
-  "$HOME/bin/fluent-bit" --dry-run -c "$HOME/configs/fluentbit-w1.conf" >/dev/null
+  "$HOME/bin/fluent-bit" --dry-run -c "$HOME/configs/fluentbit-w1-native.conf" >/dev/null
+  "$HOME/bin/fluent-bit" --dry-run -c "$HOME/configs/fluentbit-w1-lua.conf" >/dev/null
   "$HOME/bin/fluent-bit" --dry-run -c "$HOME/configs/fluentbit-w2.conf" >/dev/null
 fi
 
@@ -1336,7 +1542,7 @@ data_dir = "/tmp/vector-w1-data"
 
 [sources.cri_logs]
 type = "file"
-include = ["/var/log/pods/prod_checkout-7f9b_uid1/app/0.log"]
+include = ["/var/log/pods/prod_checkout-7f9b_uid1/app/bench-*.log"]
 read_from = "beginning"
 max_read_bytes = 4194304
 
@@ -1385,6 +1591,7 @@ inputs = ["redact_pii"]
 uri = "http://${LG_PRIV}:19080/v1/logs"
 healthcheck.enabled = false
 encoding.codec = "json"
+framing.method = "newline_delimited"
 batch.max_bytes = 2097152
 batch.timeout_secs = 0.2
 request.concurrency = 8
@@ -1421,15 +1628,16 @@ if ! "$HOME/bin/vector" validate --no-environment "$HOME/configs/vector-w2.toml"
   "$HOME/bin/vector" validate --no-environment "$HOME/configs/vector-w2.toml" >/dev/null
 fi
 
-# 4a. OpenTelemetry Collector Contrib Workload 1 (filelog + container CRI + OTTL PII redact -> otlp_http)
+# 4a. OpenTelemetry Collector Contrib Workload 1 (filelog + container CRI + OTTL PII redact -> OTLP/HTTP JSON)
 write_otel_w1() {
   local exp_name="$1"
   local body_ref="$2"
+  local enc_line="$3"
   cat > "$HOME/configs/otelcol-w1.yaml" <<EOF
 receivers:
   filelog:
     include:
-      - /var/log/pods/prod_checkout-7f9b_uid1/app/0.log
+      - /var/log/pods/prod_checkout-7f9b_uid1/app/bench-*.log
     start_at: beginning
     include_file_path: true
     poll_interval: 50ms
@@ -1453,7 +1661,7 @@ exporters:
   ${exp_name}:
     endpoint: "http://${LG_PRIV}:19080"
     compression: none
-    sending_queue:
+${enc_line}    sending_queue:
       enabled: true
       num_consumers: 8
       queue_size: 2048
@@ -1516,11 +1724,14 @@ EOF
 OTEL_W1_OK=0
 for exp in otlp_http otlphttp; do
   for bref in body log.body; do
-    write_otel_w1 "$exp" "$bref"
-    if "$HOME/bin/otelcol-contrib" validate --config="$HOME/configs/otelcol-w1.yaml" >/dev/null 2>&1; then
-      OTEL_W1_OK=1
-      break 2
-    fi
+    for enc_opt in "    encoding: json
+" ""; do
+      write_otel_w1 "$exp" "$bref" "$enc_opt"
+      if "$HOME/bin/otelcol-contrib" validate --config="$HOME/configs/otelcol-w1.yaml" >/dev/null 2>&1; then
+        OTEL_W1_OK=1
+        break 3
+      fi
+    done
   done
 done
 if [ "$OTEL_W1_OK" -ne 1 ]; then
@@ -1662,26 +1873,30 @@ def main():
     lg_host = sys.argv[4]
     lg_port = int(sys.argv[5])
     target_full = int(sys.argv[6])
-    target_99 = int(sys.argv[7])
+    staging_path = sys.argv[7]   # NVMe staging corpus path (or "-" for w2)
     duration_s = float(sys.argv[8])
     cmd = sys.argv[9:]
+
+    pod_dir = "/var/log/pods/prod_checkout-7f9b_uid1/app"
+    ready_file = os.path.join(pod_dir, "bench-ready.log")
+    corpus_file = os.path.join(pod_dir, "bench-corpus.log")
 
     clk_tck = float(os.sysconf(os.sysconf_names["SC_CLK_TCK"]))
     log_path = f"/tmp/{unit}.log"
     sh(["sudo", "systemctl", "stop", f"{unit}.service"])
     sh(["sudo", "systemctl", "reset-failed", f"{unit}.service"])
-    try:
-        os.remove(log_path)
-    except OSError:
-        pass
+    for p in (log_path, ready_file, corpus_file):
+        try:
+            os.remove(p)
+        except OSError:
+            pass
 
-    # Reset LOADGEN sink right before launching SUT unit
-    t_reset = time.monotonic()
     st, _ = sink_req(lg_host, lg_port, "POST", "/reset")
     if st != 200:
         raise RuntimeError(f"sink /reset returned HTTP {st}")
 
-    t0 = time.monotonic()
+    # Launch agent BEFORE starting benchmark clock (t0 starts strictly AFTER readiness)
+    t_launch = time.monotonic()
     run_cmd = [
         "sudo", "systemd-run",
         f"--unit={unit}",
@@ -1716,16 +1931,21 @@ def main():
     exec_status = 0
     status = "TIMEOUT"
 
-    prev_events = 0
-    t_last_advance = t0
-    wall_s = duration_s
-    final_sink = {}
-    poll_s = 0.05 if mode == "w1" else 0.25
+    # Wait for agent readiness BEFORE starting t0:
+    # - w1: write 1 CRI readiness sentinel line and wait for sink log_events >= 1
+    # - w2: wait for sink metric_requests >= 1
+    if mode == "w1":
+        with open(ready_file, "w") as rf:
+            rf.write(
+                "2026-12-25T10:00:00.000000000Z stdout F "
+                "level=info service=readiness req=0 user=ready@corp.example "
+                "card=4111-1111-1111-1111 msg=\"readiness_probe\"\n"
+            )
+            rf.flush()
 
-    while True:
-        now = time.monotonic()
-        elapsed = now - t0
-
+    ready_deadline = t_launch + 30.0
+    ready = False
+    while time.monotonic() < ready_deadline:
         props = get_unit_props(unit)
         p_pid = int(props.get("MainPID", "0") or "0")
         if p_pid > 0:
@@ -1735,97 +1955,127 @@ def main():
             cg = p_cg
         active_state = props.get("ActiveState", "")
         unit_result = props.get("Result", "")
-        try:
-            exec_status = int(props.get("ExecMainStatus", "0") or "0")
-        except ValueError:
-            exec_status = 0
-
-        if pid > 0:
-            hwm, rss, ut, st_t = read_proc_stats(pid)
-            if hwm > max_vmhwm_kb:
-                max_vmhwm_kb = hwm
-            if rss > max_vmrss_kb:
-                max_vmrss_kb = rss
-            if ut >= last_utime:
-                last_utime = ut
-            if st_t >= last_stime:
-                last_stime = st_t
-
-        cu, cusr, csys, cpeak, ook, _ = read_cgroup_stats(cg)
-        if cu > last_cg_usage:
-            last_cg_usage = cu
-        if cusr > last_cg_user:
-            last_cg_user = cusr
-        if csys > last_cg_sys:
-            last_cg_sys = csys
-        if cpeak > max_cg_peak:
-            max_cg_peak = cpeak
-        if ook > max_oom_kill:
-            max_oom_kill = ook
-
+        cu, _, _, cpeak, ook, _ = read_cgroup_stats(cg)
+        max_cg_peak = max(max_cg_peak, cpeak)
+        max_oom_kill = max(max_oom_kill, ook)
+        if max_oom_kill > 0 or unit_result == "oom-kill":
+            status = "OOM"
+            break
+        if active_state in ("failed", "inactive") and (time.monotonic() - t_launch) > 0.35:
+            status = "EXITED"
+            break
         try:
             _, s_raw = sink_req(lg_host, lg_port, "GET", "/stats")
-            final_sink = json.loads(s_raw)
+            s_now = json.loads(s_raw)
+            if mode == "w1" and int(s_now.get("log_events", 0)) >= 1:
+                ready = True
+                break
+            if mode == "w2" and int(s_now.get("metric_requests", 0)) >= 1:
+                ready = True
+                break
         except Exception:
             pass
+        time.sleep(0.05)
 
-        ev = int(final_sink.get("log_events", 0))
-        if ev > prev_events:
-            prev_events = ev
-            t_last_advance = now
+    t_ready = time.monotonic()
+    startup_ms = (t_ready - t_launch) * 1000.0
 
-        if max_oom_kill > 0 or unit_result == "oom-kill":
-            wall_s = max(0.001, elapsed)
-            status = "OOM"
-            time.sleep(0.25)
+    # Snapshot baseline CPU after startup so steady CPU excludes agent boot
+    base_cg_usage, base_cg_user, base_cg_sys, _, _, _ = read_cgroup_stats(cg)
+    base_utime, base_stime = 0, 0
+    if pid > 0:
+        _, _, base_utime, base_stime = read_proc_stats(pid)
+
+    t_reset = time.monotonic()
+    t0 = t_reset
+    final_sink = {}
+    wall_s = 0.0
+    steady_wall_s = 0.0
+    moved_corpus = False
+
+    if ready:
+        st, _ = sink_req(lg_host, lg_port, "POST", "/reset")
+        if st != 200:
+            raise RuntimeError(f"post-readiness sink /reset returned HTTP {st}")
+        t_reset = time.monotonic()
+        t0 = t_reset
+        if mode == "w1" and staging_path != "-":
+            os.rename(staging_path, corpus_file)
+            moved_corpus = True
+
+        poll_s = 0.05 if mode == "w1" else 0.25
+        while True:
+            now = time.monotonic()
+            elapsed = now - t0
+
+            props = get_unit_props(unit)
+            p_pid = int(props.get("MainPID", "0") or "0")
+            if p_pid > 0:
+                pid = p_pid
+            p_cg = props.get("ControlGroup", "")
+            if p_cg:
+                cg = p_cg
+            active_state = props.get("ActiveState", "")
+            unit_result = props.get("Result", "")
+            try:
+                exec_status = int(props.get("ExecMainStatus", "0") or "0")
+            except ValueError:
+                exec_status = 0
+
+            if pid > 0:
+                hwm, rss, ut, st_t = read_proc_stats(pid)
+                max_vmhwm_kb = max(max_vmhwm_kb, hwm)
+                max_vmrss_kb = max(max_vmrss_kb, rss)
+                last_utime = max(last_utime, ut)
+                last_stime = max(last_stime, st_t)
+
+            cu, cusr, csys, cpeak, ook, _ = read_cgroup_stats(cg)
+            last_cg_usage = max(last_cg_usage, cu)
+            last_cg_user = max(last_cg_user, cusr)
+            last_cg_sys = max(last_cg_sys, csys)
+            max_cg_peak = max(max_cg_peak, cpeak)
+            max_oom_kill = max(max_oom_kill, ook)
+
             try:
                 _, s_raw = sink_req(lg_host, lg_port, "GET", "/stats")
                 final_sink = json.loads(s_raw)
             except Exception:
                 pass
-            break
 
-        if active_state in ("failed", "inactive") and elapsed > 0.35:
-            wall_s = max(0.001, elapsed)
-            status = "OOM" if (exec_status in (9, 137) and max_cg_peak >= 128 * 1024 * 1024) else "EXITED"
-            time.sleep(0.25)
-            try:
-                _, s_raw = sink_req(lg_host, lg_port, "GET", "/stats")
-                final_sink = json.loads(s_raw)
-            except Exception:
-                pass
-            break
+            ev = int(final_sink.get("log_events", 0))
 
-        if mode == "w1":
-            if ev >= target_full:
-                last_us = int(final_sink.get("last_log_us", 0))
-                if last_us > 0:
-                    w = (last_us / 1e6) - (t0 - t_reset)
-                    wall_s = max(0.001, min(elapsed, w if w > 0.001 else elapsed))
-                else:
-                    wall_s = max(0.001, elapsed)
-                status = "PASS"
-                break
-            if ev >= target_99 and (now - t_last_advance) >= 0.6:
-                last_us = int(final_sink.get("last_log_us", 0))
-                if last_us > 0:
-                    w = (last_us / 1e6) - (t0 - t_reset)
-                    wall_s = max(0.001, min(t_last_advance - t0, w if w > 0.001 else (t_last_advance - t0)))
-                else:
-                    wall_s = max(0.001, t_last_advance - t0)
-                status = "PASS"
-                break
-            if elapsed >= duration_s:
-                wall_s = duration_s
-                status = "TIMEOUT"
-                break
-        else:
-            if elapsed >= duration_s:
-                wall_s = elapsed
-                status = "PASS"
+            if max_oom_kill > 0 or unit_result == "oom-kill":
+                wall_s = max(0.001, elapsed)
+                status = "OOM"
                 break
 
-        time.sleep(poll_s)
+            if active_state in ("failed", "inactive"):
+                wall_s = max(0.001, elapsed)
+                status = "OOM" if (exec_status in (9, 137) and max_cg_peak >= 120 * 1024 * 1024) else "EXITED"
+                break
+
+            if mode == "w1":
+                if ev >= target_full:
+                    first_us = int(final_sink.get("first_log_us", 0))
+                    last_us = int(final_sink.get("last_log_us", 0))
+                    wall_s = (last_us / 1e6) if last_us > 0 else max(0.001, elapsed)
+                    steady_wall_s = ((last_us - first_us) / 1e6) if (last_us > first_us > 0) else wall_s
+                    status = "PASS"
+                    break
+                if elapsed >= duration_s:
+                    wall_s = elapsed
+                    status = "TIMEOUT"
+                    break
+            else:
+                if elapsed >= duration_s:
+                    wall_s = elapsed
+                    steady_wall_s = elapsed
+                    status = "PASS"
+                    break
+
+            time.sleep(poll_s)
+    elif status == "TIMEOUT":
+        status = "READINESS_TIMEOUT"
 
     # Final pre-stop snapshot while cgroup & process are still alive
     if pid > 0:
@@ -1854,17 +2104,27 @@ def main():
     sh(["sudo", "systemctl", "stop", f"{unit}.service"])
     sh(["sudo", "systemctl", "reset-failed", f"{unit}.service"])
 
+    # Atomically move NVMe corpus back to staging so next repeat reuses it cleanly with zero disk copy
+    if moved_corpus and os.path.exists(corpus_file):
+        os.rename(corpus_file, staging_path)
+    try:
+        os.remove(ready_file)
+    except OSError:
+        pass
+
     oom_flag = 1 if (max_oom_kill > 0 or status == "OOM") else 0
     if oom_flag:
         status = "OOM"
 
-    proc_cpu_s = (last_utime + last_stime) / clk_tck
-    total_cpu_s = (last_cg_usage / 1e6) if last_cg_usage > 0 else proc_cpu_s
-    user_cpu_s = (last_cg_user / 1e6) if last_cg_user > 0 else (last_utime / clk_tck)
-    sys_cpu_s = (last_cg_sys / 1e6) if last_cg_sys > 0 else (last_stime / clk_tck)
+    proc_cpu_s = max(0.0, (last_utime + last_stime - base_utime - base_stime) / clk_tck)
+    total_cpu_s = (max(0, last_cg_usage - base_cg_usage) / 1e6) if last_cg_usage >= base_cg_usage and last_cg_usage > 0 else proc_cpu_s
+    user_cpu_s = (max(0, last_cg_user - base_cg_user) / 1e6) if last_cg_user >= base_cg_user and last_cg_user > 0 else max(0.0, (last_utime - base_utime) / clk_tck)
+    sys_cpu_s = (max(0, last_cg_sys - base_cg_sys) / 1e6) if last_cg_sys >= base_cg_sys and last_cg_sys > 0 else max(0.0, (last_stime - base_stime) / clk_tck)
     peak_rss_kb = max(max_vmhwm_kb, max_vmrss_kb)
     peak_rss_mib = (peak_rss_kb / 1024.0) if peak_rss_kb > 0 else (max_cg_peak / (1024.0 * 1024.0))
     cg_peak_mib = max_cg_peak / (1024.0 * 1024.0)
+    missing = max(0, target_full - int(final_sink.get("log_events", 0))) if mode == "w1" else 0
+    under_60s = (status == "PASS" and wall_s < 60.0)
 
     out = {
         "mode": mode,
@@ -1875,7 +2135,11 @@ def main():
         "oom_kills": max_oom_kill,
         "unit_result": unit_result,
         "exec_status": exec_status,
+        "startup_ms": round(startup_ms, 2),
         "wall_s": round(wall_s, 4),
+        "steady_wall_s": round(steady_wall_s, 4),
+        "under_60s": under_60s,
+        "missing_events": missing,
         "total_cpu_s": round(total_cpu_s, 4),
         "cpu_user_s": round(user_cpu_s, 4),
         "cpu_sys_s": round(sys_cpu_s, 4),
@@ -1911,6 +2175,9 @@ REMOTE_SUT_BUILD
 wait "$LG_BUILD_PID"
 cat "${OUT_DIR}/loadgen-build.log" | tee -a "$LOG_FILE"
 
+# Copy ALL agent configs from SUT into ${OUT_DIR}/configs/ so every benchmark config is published verbatim
+scp $SSH_OPTS -q "ec2-user@${SUT_PUB}:/home/ec2-user/configs/*" "${OUT_DIR}/configs/"
+
 # Verify SUT -> LOADGEN private VPC path before launching benchmarks
 ssh -n $SSH_OPTS "ec2-user@${SUT_PUB}" \
   "curl -fsS http://${LG_PRIV}:19080/healthz >/dev/null && test \"\$(curl -fsS http://${LG_PRIV}:19100/metrics | grep -c '^edge_bench_')\" -eq 2000"
@@ -1932,7 +2199,7 @@ OTEL_BYTES="$(meta_val OTEL_BYTES)"
 agent_bytes() {
   case "$1" in
     hallow) echo "$HALLOW_BYTES" ;;
-    fluent-bit) echo "$FLUENTBIT_BYTES" ;;
+    fluent-bit|fluent-bit-native|fluent-bit-lua) echo "$FLUENTBIT_BYTES" ;;
     vector) echo "$VECTOR_BYTES" ;;
     otelcol-contrib) echo "$OTEL_BYTES" ;;
   esac
@@ -1941,43 +2208,54 @@ agent_bytes() {
 agent_ver() {
   case "$1" in
     hallow) echo "$HALLOW_VER" ;;
-    fluent-bit) echo "$FLUENTBIT_VER_STR" ;;
+    fluent-bit|fluent-bit-native|fluent-bit-lua) echo "$FLUENTBIT_VER_STR" ;;
     vector) echo "$VECTOR_VER_STR" ;;
     otelcol-contrib) echo "$OTEL_VER_STR" ;;
   esac
 }
 
-printf "workload\tagent\tversion\tbinary_mib\tmem_limit\tevents_delivered\thttp_requests\tbytes_delivered\tprom_scrapes\twall_s\tthroughput_ev_s\ttotal_cpu_s\tcpu_user_s\tcpu_sys_s\tproc_cpu_s\tpeak_vmrss_mib\tcg_mem_peak_mib\toom\tpii_leaks\tstatus\n" > "$RESULTS_TSV"
+printf "workload\trepeat\tagent\tversion\tbinary_mib\tmem_limit\tevents_expected\tevents_delivered\tmissing_events\thttp_requests\tbytes_delivered\tprom_scrapes\tstartup_ms\tpost_ready_wall_s\tsteady_wall_s\tpost_ready_ev_s\tsteady_ev_s\ttotal_cpu_s\tcpu_user_s\tcpu_sys_s\tproc_cpu_s\tpeak_vmrss_mib\tcg_mem_peak_mib\toom\tpii_leaks\tunder_60s\tstatus\n" > "$RESULTS_TSV"
 
 run_edge_case() {
-  local wl="$1"      # w1_cri_pii | w2_prom_host
+  local wl="$1"      # w1_cri_pii_128m | w1_cri_pii_512m | w2_prom_host_128m
   local mode="$2"    # w1 | w2
-  local agent="$3"   # hallow | fluent-bit | vector | otelcol-contrib
+  local agent="$3"   # hallow | fluent-bit-native | fluent-bit-lua | fluent-bit | vector | otelcol-contrib
   local mem_max="$4"
   local dur_s="$5"
-  local unit="edge-${mode}-${agent}"
-  local json_out="${OUT_DIR}/${wl}_${agent}.json"
-  local agent_log="${OUT_DIR}/${wl}_${agent}.agent.log"
+  local rep="$6"
+  local unit="edge-${mode}-${agent}-r${rep}"
+  local json_out="${OUT_DIR}/runs/${wl}_${agent}_r${rep}.json"
+  local agent_log="${OUT_DIR}/runs/${wl}_${agent}_r${rep}.agent.log"
+
+  local target_full=0
+  local staging_path="-"
+  if [ "$mode" = "w1" ]; then
+    local phys_lines
+    phys_lines="$(agent_cri_lines "$agent")"
+    target_full=$(( (phys_lines / 10) * 9 ))
+    staging_path="/mnt/nvme/staging/corpus-${agent}.log"
+  fi
 
   log ""
-  log ">>> [${wl}] Agent=${agent} (MemoryMax=${mem_max}, MemorySwapMax=0, limit=${dur_s}s)"
+  log ">>> [${wl} r${rep}/${REPEATS}] Agent=${agent} (MemoryMax=${mem_max}, MemorySwapMax=0, expected=${target_full}, limit=${dur_s}s)"
 
   local cmd_str=""
   case "${mode}:${agent}" in
-    w1:hallow)          cmd_str="/home/ec2-user/bin/hallow run --profile edge -c /home/ec2-user/configs/hallow-w1.toml" ;;
-    w1:fluent-bit)      cmd_str="/home/ec2-user/bin/fluent-bit -c /home/ec2-user/configs/fluentbit-w1.conf" ;;
-    w1:vector)          cmd_str="/home/ec2-user/bin/vector --config /home/ec2-user/configs/vector-w1.toml" ;;
-    w1:otelcol-contrib) cmd_str="/home/ec2-user/bin/otelcol-contrib --config=/home/ec2-user/configs/otelcol-w1.yaml" ;;
-    w2:hallow)          cmd_str="/home/ec2-user/bin/hallow run --profile edge -c /home/ec2-user/configs/hallow-w2.toml" ;;
-    w2:fluent-bit)      cmd_str="/home/ec2-user/bin/fluent-bit -c /home/ec2-user/configs/fluentbit-w2.conf" ;;
-    w2:vector)          cmd_str="/home/ec2-user/bin/vector --config /home/ec2-user/configs/vector-w2.toml" ;;
-    w2:otelcol-contrib) cmd_str="/home/ec2-user/bin/otelcol-contrib --config=/home/ec2-user/configs/otelcol-w2.yaml" ;;
+    w1:hallow)            cmd_str="/home/ec2-user/bin/hallow run --profile edge -c /home/ec2-user/configs/hallow-w1.toml" ;;
+    w1:fluent-bit-native) cmd_str="/home/ec2-user/bin/fluent-bit -c /home/ec2-user/configs/fluentbit-w1-native.conf" ;;
+    w1:fluent-bit-lua)    cmd_str="/home/ec2-user/bin/fluent-bit -c /home/ec2-user/configs/fluentbit-w1-lua.conf" ;;
+    w1:vector)            cmd_str="/home/ec2-user/bin/vector --config /home/ec2-user/configs/vector-w1.toml" ;;
+    w1:otelcol-contrib)   cmd_str="/home/ec2-user/bin/otelcol-contrib --config=/home/ec2-user/configs/otelcol-w1.yaml" ;;
+    w2:hallow)            cmd_str="/home/ec2-user/bin/hallow run --profile edge -c /home/ec2-user/configs/hallow-w2.toml" ;;
+    w2:fluent-bit)        cmd_str="/home/ec2-user/bin/fluent-bit -c /home/ec2-user/configs/fluentbit-w2.conf" ;;
+    w2:vector)            cmd_str="/home/ec2-user/bin/vector --config /home/ec2-user/configs/vector-w2.toml" ;;
+    w2:otelcol-contrib)   cmd_str="/home/ec2-user/bin/otelcol-contrib --config=/home/ec2-user/configs/otelcol-w2.yaml" ;;
     *) echo "Unknown mode/agent: ${mode}:${agent}" >&2; exit 2 ;;
   esac
 
-  ssh $SSH_OPTS "ec2-user@${SUT_PUB}" bash -s "$mode" "$unit" "$mem_max" "$LG_PRIV" "$CRI_LOGICAL_EVENTS" "$CRI_TARGET_99" "$dur_s" "$cmd_str" <<'REMOTE_CASE' > "$json_out"
+  ssh $SSH_OPTS "ec2-user@${SUT_PUB}" bash -s "$mode" "$unit" "$mem_max" "$LG_PRIV" "$target_full" "$staging_path" "$dur_s" "$cmd_str" <<'REMOTE_CASE' > "$json_out"
 set -euo pipefail
-MODE="$1"; UNIT="$2"; MEM_MAX="$3"; LG_PRIV="$4"; TARGET_FULL="$5"; TARGET_99="$6"; DUR_S="$7"
+MODE="$1"; UNIT="$2"; MEM_MAX="$3"; LG_PRIV="$4"; TARGET_FULL="$5"; STAGING_PATH="$6"; DUR_S="$7"
 shift 7
 
 sudo pkill -9 -x hallow >/dev/null 2>&1 || true
@@ -1988,12 +2266,10 @@ sudo rm -rf /tmp/hallow-w1-ckpt /tmp/vector-w1-data /tmp/vector-w2-data
 mkdir -p /tmp/hallow-w1-ckpt /tmp/vector-w1-data /tmp/vector-w2-data
 sleep 0.3
 
-# Ensure identical warm kernel page cache before every Workload 1 run
-if [ "$MODE" = "w1" ]; then
-  cat /var/log/pods/prod_checkout-7f9b_uid1/app/0.log >/dev/null
-fi
+# Drop kernel page cache so every repeat reads identically from local NVMe
+sudo sh -c 'sync && echo 3 > /proc/sys/vm/drop_caches' >/dev/null 2>&1 || true
 
-python3 "$HOME/edge_runner.py" "$MODE" "$UNIT" "$MEM_MAX" "$LG_PRIV" 19080 "$TARGET_FULL" "$TARGET_99" "$DUR_S" "$@"
+python3 "$HOME/edge_runner.py" "$MODE" "$UNIT" "$MEM_MAX" "$LG_PRIV" 19080 "$TARGET_FULL" "$STAGING_PATH" "$DUR_S" "$@"
 REMOTE_CASE
 
   ssh -n $SSH_OPTS "ec2-user@${SUT_PUB}" "sudo tail -n 60 /tmp/${unit}.log 2>/dev/null || true" > "$agent_log"
@@ -2002,14 +2278,19 @@ REMOTE_CASE
   abytes="$(agent_bytes "$agent")"
   aver="$(agent_ver "$agent")"
 
-  res_summary="$(python3 - "$wl" "$mode" "$agent" "$aver" "$abytes" "$mem_max" "$json_out" "$RESULTS_TSV" <<'PYROW'
+  res_summary="$(python3 - "$wl" "$rep" "$mode" "$agent" "$aver" "$abytes" "$mem_max" "$target_full" "$json_out" "$RESULTS_TSV" <<'PYROW'
 import json, sys
 
-wl, mode, agent, ver, abytes_s, mem_max, jpath, tsv_path = sys.argv[1:9]
+wl, rep, mode, agent, ver, abytes_s, mem_max, expected_s, jpath, tsv_path = sys.argv[1:11]
 d = json.load(open(jpath))
 sink = d.get("sink", {})
+expected = int(expected_s)
 bin_mib = int(abytes_s) / (1024.0 * 1024.0)
+startup_ms = float(d.get("startup_ms", 0.0))
 wall_s = float(d["wall_s"])
+steady_s = float(d.get("steady_wall_s", wall_s))
+under_60s = 1 if d.get("under_60s") else 0
+missing = int(d.get("missing_events", 0))
 tot_cpu = float(d["total_cpu_s"])
 u_cpu = float(d["cpu_user_s"])
 s_cpu = float(d["cpu_sys_s"])
@@ -2025,10 +2306,15 @@ if mode == "w1":
     nbytes = int(sink.get("log_bytes", 0))
     scrapes = 0
     leaks = int(sink.get("pii_leaks", 0))
+    if leaks > 0 and status == "PASS":
+        status = "PII_LEAK"
     rate = (events / wall_s) if wall_s > 0 else 0.0
+    steady_rate = (events / steady_s) if steady_s > 0 else 0.0
+    flag = " [UNDER_60S]" if under_60s else ""
     summary = (
-        f"    RESULT [{agent}]: status={status} events={events:,} reqs={reqs:,} "
-        f"wall={wall_s:.3f}s rate={rate:,.0f} ev/s cpu={tot_cpu:.3f}s "
+        f"    RESULT [{agent} r{rep}]: status={status}{flag} startup={startup_ms:.0f}ms "
+        f"events={events:,}/{expected:,} missing={missing:,} wall={wall_s:.2f}s steady={steady_s:.2f}s "
+        f"rate={rate:,.0f} ev/s (steady={steady_rate:,.0f} ev/s) cpu={tot_cpu:.2f}s "
         f"peak_vmrss={rss_mib:.1f} MiB cg_peak={cg_mib:.1f} MiB oom={oom} pii_leaks={leaks}"
     )
 else:
@@ -2038,17 +2324,19 @@ else:
     scrapes = int(sink.get("prom_scrapes", 0))
     leaks = 0
     rate = (reqs / wall_s) if wall_s > 0 else 0.0
+    steady_rate = rate
     summary = (
-        f"    RESULT [{agent}]: status={status} prom_scrapes={scrapes} http_reqs={reqs:,} "
-        f"bytes={nbytes:,} wall={wall_s:.2f}s cpu={tot_cpu:.3f}s "
-        f"peak_vmrss={rss_mib:.1f} MiB cg_peak={cg_mib:.1f} MiB oom={oom}"
+        f"    RESULT [{agent} r{rep}]: status={status} startup={startup_ms:.0f}ms "
+        f"prom_scrapes={scrapes} http_reqs={reqs:,} bytes={nbytes:,} wall={wall_s:.2f}s "
+        f"cpu={tot_cpu:.2f}s peak_vmrss={rss_mib:.1f} MiB cg_peak={cg_mib:.1f} MiB oom={oom}"
     )
 
 with open(tsv_path, "a") as tf:
     tf.write(
-        f"{wl}\t{agent}\t{ver}\t{bin_mib:.2f}\t{mem_max}\t{events}\t{reqs}\t{nbytes}\t{scrapes}\t"
-        f"{wall_s:.4f}\t{rate:.1f}\t{tot_cpu:.4f}\t{u_cpu:.4f}\t{s_cpu:.4f}\t{p_cpu:.4f}\t"
-        f"{rss_mib:.2f}\t{cg_mib:.2f}\t{oom}\t{leaks}\t{status}\n"
+        f"{wl}\t{rep}\t{agent}\t{ver}\t{bin_mib:.2f}\t{mem_max}\t{expected}\t{events}\t{missing}\t"
+        f"{reqs}\t{nbytes}\t{scrapes}\t{startup_ms:.2f}\t{wall_s:.4f}\t{steady_s:.4f}\t"
+        f"{rate:.1f}\t{steady_rate:.1f}\t{tot_cpu:.4f}\t{u_cpu:.4f}\t{s_cpu:.4f}\t{p_cpu:.4f}\t"
+        f"{rss_mib:.2f}\t{cg_mib:.2f}\t{oom}\t{leaks}\t{under_60s}\t{status}\n"
     )
 print(summary)
 PYROW
@@ -2056,37 +2344,49 @@ PYROW
   log "$res_summary"
 }
 
-log ""
-log "==> [5/7] Workload 1A: Tight DaemonSet CRI Pod Log Storm + PII Redaction (${CRI_PHYSICAL_LINES} lines / ${CRI_LOGICAL_EVENTS} events, MemoryMax=${W1_TIGHT_MEM_MAX})"
-run_edge_case "w1_cri_pii_128m" "w1" "hallow"          "$W1_TIGHT_MEM_MAX" "$W1_TIMEOUT_S"
-run_edge_case "w1_cri_pii_128m" "w1" "fluent-bit"      "$W1_TIGHT_MEM_MAX" "$W1_TIMEOUT_S"
-run_edge_case "w1_cri_pii_128m" "w1" "vector"          "$W1_TIGHT_MEM_MAX" "$W1_TIMEOUT_S"
-run_edge_case "w1_cri_pii_128m" "w1" "otelcol-contrib" "$W1_TIGHT_MEM_MAX" "$W1_TIMEOUT_S"
+W1_AGENTS=("hallow" "fluent-bit-native" "fluent-bit-lua" "vector" "otelcol-contrib")
+W2_AGENTS=("hallow" "fluent-bit" "vector" "otelcol-contrib")
 
 log ""
-log "==> [6/7] Workload 1B: Standard DaemonSet CRI Pod Log Storm + PII Redaction (${CRI_PHYSICAL_LINES} lines / ${CRI_LOGICAL_EVENTS} events, MemoryMax=${W1_MEM_MAX})"
-run_edge_case "w1_cri_pii_512m" "w1" "hallow"          "$W1_MEM_MAX" "$W1_TIMEOUT_S"
-run_edge_case "w1_cri_pii_512m" "w1" "fluent-bit"      "$W1_MEM_MAX" "$W1_TIMEOUT_S"
-run_edge_case "w1_cri_pii_512m" "w1" "vector"          "$W1_MEM_MAX" "$W1_TIMEOUT_S"
-run_edge_case "w1_cri_pii_512m" "w1" "otelcol-contrib" "$W1_MEM_MAX" "$W1_TIMEOUT_S"
+log "==> [5/7] Workload 1A: Tight DaemonSet CRI Log Storm + PII (MemoryMax=${W1_TIGHT_MEM_MAX}, REPEATS=${REPEATS}, rotated order)"
+for rep in $(seq 1 "$REPEATS"); do
+  n="${#W1_AGENTS[@]}"
+  for i in $(seq 0 $((n - 1))); do
+    idx=$(( (i + rep - 1) % n ))
+    run_edge_case "w1_cri_pii_128m" "w1" "${W1_AGENTS[$idx]}" "$W1_TIGHT_MEM_MAX" "$W1_TIMEOUT_S" "$rep"
+  done
+done
 
 log ""
-log "==> [7/7] Workload 2: Prometheus Pull Scrape (2,000 series @ 1s) + Linux /proc Host Metrics (${W2_DURATION_S}s soak, MemoryMax=${W2_MEM_MAX})"
-run_edge_case "w2_prom_host_128m" "w2" "hallow"          "$W2_MEM_MAX" "$W2_DURATION_S"
-run_edge_case "w2_prom_host_128m" "w2" "fluent-bit"      "$W2_MEM_MAX" "$W2_DURATION_S"
-run_edge_case "w2_prom_host_128m" "w2" "vector"          "$W2_MEM_MAX" "$W2_DURATION_S"
-run_edge_case "w2_prom_host_128m" "w2" "otelcol-contrib" "$W2_MEM_MAX" "$W2_DURATION_S"
+log "==> [6/7] Workload 1B: Standard DaemonSet CRI Log Storm + PII (MemoryMax=${W1_MEM_MAX}, REPEATS=${REPEATS}, rotated order)"
+for rep in $(seq 1 "$REPEATS"); do
+  n="${#W1_AGENTS[@]}"
+  for i in $(seq 0 $((n - 1))); do
+    idx=$(( (i + rep - 1) % n ))
+    run_edge_case "w1_cri_pii_512m" "w1" "${W1_AGENTS[$idx]}" "$W1_MEM_MAX" "$W1_TIMEOUT_S" "$rep"
+  done
+done
+
+log ""
+log "==> [7/7] Workload 2: Prometheus Pull Scrape (2,000 series @ 1s) + /proc Host Metrics (${W2_DURATION_S}s post-ready, MemoryMax=${W2_MEM_MAX}, REPEATS=${REPEATS})"
+for rep in $(seq 1 "$REPEATS"); do
+  n="${#W2_AGENTS[@]}"
+  for i in $(seq 0 $((n - 1))); do
+    idx=$(( (i + rep - 1) % n ))
+    run_edge_case "w2_prom_host_128m" "w2" "${W2_AGENTS[$idx]}" "$W2_MEM_MAX" "$W2_DURATION_S" "$rep"
+  done
+done
 
 # Stop LOADGEN sink cleanly
 ssh -n $SSH_OPTS "ec2-user@${LG_PUB}" "sudo systemctl stop edge-bench-sink.service >/dev/null 2>&1 || true"
 
 log ""
-log "==> Generating Sanitized Markdown Edge Agent Shootout Summary -> ${SUMMARY_MD}"
-python3 - "$RESULTS_TSV" "${OUT_DIR}/sut-build.log" "$AWS_REGION" "$INSTANCE_TYPE" "$AMI_ID" "$CRI_PHYSICAL_LINES" "$CRI_LOGICAL_EVENTS" "$W1_TIGHT_MEM_MAX" "$W1_MEM_MAX" "$W2_MEM_MAX" "$W2_DURATION_S" > "$SUMMARY_MD" <<'PYREPORT'
-import csv, sys
+log "==> Generating Median-of-${REPEATS} Sustained Edge Agent Shootout Summary -> ${SUMMARY_MD}"
+python3 - "$RESULTS_TSV" "${OUT_DIR}/sut-build.log" "$AWS_REGION" "$SUT_INSTANCE_TYPE" "$LG_INSTANCE_TYPE" "$AMI_ID" "$W1_TIGHT_MEM_MAX" "$W1_MEM_MAX" "$W2_MEM_MAX" "$W2_DURATION_S" "$REPEATS" "${OUT_DIR}/configs" > "$SUMMARY_MD" <<'PYREPORT'
+import csv, os, statistics, sys
 
-(tsv_path, build_log, region, itype, ami,
- cri_lines, cri_logical, w1_tight, w1_mem, w2_mem, w2_dur) = sys.argv[1:12]
+(tsv_path, build_log, region, sut_type, lg_type, ami,
+ w1_tight, w1_mem, w2_mem, w2_dur, repeats, cfg_dir) = sys.argv[1:13]
 
 meta = {}
 with open(build_log) as f:
@@ -2096,85 +2396,91 @@ with open(build_log) as f:
             meta[k] = v
 
 rows = list(csv.DictReader(open(tsv_path), delimiter="\t"))
-w1a = [r for r in rows if r["workload"] == "w1_cri_pii_128m"]
-w1b = [r for r in rows if r["workload"] == "w1_cri_pii_512m"]
-w2  = [r for r in rows if r["workload"] == "w2_prom_host_128m"]
 
 def mib(k):
     return int(meta.get(k, "0")) / (1024.0 * 1024.0)
 
-print("# Hallow `v0.23.0` (`--profile edge`) Head-to-Head Edge Agent Shootout (AWS EC2)")
+def med(vals):
+    return statistics.median(vals) if vals else 0.0
+
+print(f"# Sustained (>={60}s, Median of {repeats}) Kubernetes Edge Agent Shootout (AWS EC2)")
 print()
-print("## Environment")
-print(f"- **Topology:** 2x `{itype}` (8 vCPU AWS Graviton3 ARM64, `SUT` + `LOADGEN`), same VPC subnet, `{region}`, AMI `{ami}`")
+print("## Environment & Methodology")
+print(f"- **Topology:** 1× `{sut_type}` (SUT, local NVMe `{meta.get('NVME_MOUNTED', 'unknown')}`) + 1× `{lg_type}` (LOADGEN/SINK), same VPC subnet, `{region}`, AMI `{ami}`")
 print(f"- **Kernel:** `{meta.get('SUT_KERNEL', 'unknown')}` | **CPU:** `{meta.get('SUT_CPU', 'unknown').strip()}`")
-print(f"- **CRI Pod Log Corpus:** `{int(cri_lines):,}` physical CRI lines (`{int(cri_logical):,}` reassembled events: 80% standalone `F`, 20% `P`+`F` partial pairs, `{int(meta.get('CRI_LOG_BYTES', '0')) / (1024*1024):.1f} MiB`), every line containing email + credit-card PII")
+print("- **First-to-Last Delivered Timing (Startup Excluded):** Each agent first passes a readiness probe (`startup_ms` reported separately); the timed corpus (>= 5M logical events per agent) is then moved in, and headline `Steady Delivered` uses `events_delivered / ((last_log_us - first_log_us) / 1e6)`. Page cache dropped before every repeat; agent order rotated across repeats.")
+print("- **Output Format Parity:** Hallow (`clickhouse` `json_each_row`), Fluent Bit (`Format json_lines`), and Vector (`encoding.codec = \"json\"`, `framing.method = \"newline_delimited\"`) all emit uncompressed HTTP JSON NDJSON to the identical sink (`otelcol-contrib` uses `otlphttp` `encoding: json`).")
+print("- **Fluent Bit Masking:** Tested BOTH `fluent-bit-native` (compiled C Onigmo `parser` + `modify`, 0 Lua overhead) AND `fluent-bit-lua` (Lua inline regex fallback).")
+print("- **Published Configs (`configs/` & `benchmarks/configs/edge/`):** " + ", ".join(f"`{n}`" for n in sorted(os.listdir(cfg_dir))))
 print("- **Binaries Tested:**")
-print(f"  - **Hallow (`--profile edge`):** `{meta.get('HALLOW_VERSION', 'unknown')}` — **{mib('HALLOW_BYTES'):.2f} MiB** (`{int(meta.get('HALLOW_BYTES', '0')):,}` B)")
-print(f"  - **Fluent Bit:** `{meta.get('FLUENTBIT_VERSION', 'unknown')}` — **{mib('FLUENTBIT_BYTES'):.2f} MiB** (`{int(meta.get('FLUENTBIT_BYTES', '0')):,}` B)")
-print(f"  - **Vector:** `{meta.get('VECTOR_VERSION', 'unknown')}` — **{mib('VECTOR_BYTES'):.2f} MiB** (`{int(meta.get('VECTOR_BYTES', '0')):,}` B)")
-print(f"  - **OTel Collector Contrib:** `{meta.get('OTEL_VERSION', 'unknown')}` — **{mib('OTEL_BYTES'):.2f} MiB** (`{int(meta.get('OTEL_BYTES', '0')):,}` B)")
+print(f"  - **Hallow (`--profile edge`):** `{meta.get('HALLOW_VERSION', 'unknown')}` — **{mib('HALLOW_BYTES'):.2f} MiB**")
+print(f"  - **Fluent Bit:** `{meta.get('FLUENTBIT_VERSION', 'unknown')}` — **{mib('FLUENTBIT_BYTES'):.2f} MiB**")
+print(f"  - **Vector:** `{meta.get('VECTOR_VERSION', 'unknown')}` — **{mib('VECTOR_BYTES'):.2f} MiB**")
+print(f"  - **OTel Collector Contrib:** `{meta.get('OTEL_VERSION', 'unknown')}` — **{mib('OTEL_BYTES'):.2f} MiB**")
 print()
 
-for title, subset in [
-    (f"## Workload 1A: Tight DaemonSet CRI Log Storm + PII (`MemoryMax={w1_tight}`, `MemorySwapMax=0`)", w1a),
-    (f"## Workload 1B: Standard DaemonSet CRI Log Storm + PII (`MemoryMax={w1_mem}`, `MemorySwapMax=0`)", w1b),
+for title, wl_key in [
+    (f"## Workload 1A: Tight DaemonSet CRI + PII (`MemoryMax={w1_tight}`, `MemorySwapMax=0`, Median of {repeats})", "w1_cri_pii_128m"),
+    (f"## Workload 1B: Standard DaemonSet CRI + PII (`MemoryMax={w1_mem}`, `MemorySwapMax=0`, Median of {repeats})", "w1_cri_pii_512m"),
 ]:
     print(title)
     print()
-    print("| Agent | Binary Size (MiB) | Events Delivered | Wall (s) | Throughput (ev/s) | Total CPU (s) | Peak VmRSS (MiB) | Cgroup Peak (MiB) | OOM | PII Leaks | Status |")
-    print("|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---|")
-    for r in subset:
+    print("| Agent | Startup (ms) | Steady Window (s, first→last) | Steady Delivered (ev/s, med [min..max]) | Post-Ready Delivered (ev/s, med) | CPU (s, med) | Peak VmRSS (MiB) | Cgroup Peak (MiB) | Worst Missing | OOMs | PII Leaks | Pass / Runs |")
+    print("|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|")
+    subset = [r for r in rows if r["workload"] == wl_key]
+    for ag in ("hallow", "fluent-bit-native", "fluent-bit-lua", "vector", "otelcol-contrib"):
+        ar = [r for r in subset if r["agent"] == ag]
+        if not ar:
+            continue
+        passed = [r for r in ar if r["status"] == "PASS"]
+        src = passed if passed else ar
+        rates = [float(r["post_ready_ev_s"]) for r in src]
+        srates = [float(r["steady_ev_s"]) for r in src]
+        swalls = [float(r["steady_wall_s"]) for r in src]
+        starts = [float(r["startup_ms"]) for r in ar]
+        cpus = [float(r["total_cpu_s"]) for r in src]
+        rsss = [float(r["peak_vmrss_mib"]) for r in ar]
+        cgs = [float(r["cg_mem_peak_mib"]) for r in ar]
+        worst_miss = max(int(r["missing_events"]) for r in ar)
+        ooms = sum(int(r["oom"]) for r in ar)
+        leaks = sum(int(r["pii_leaks"]) for r in ar)
+        under = sum(int(r["under_60s"]) for r in ar)
+        warn = " (UNDER 60s!)" if under else ""
         print(
-            f"| `{r['agent']}` | {float(r['binary_mib']):.2f} | {int(r['events_delivered']):,} | "
-            f"{float(r['wall_s']):.3f} | {float(r['throughput_ev_s']):,.0f} | "
-            f"{float(r['total_cpu_s']):.3f} | {float(r['peak_vmrss_mib']):.1f} | "
-            f"{float(r['cg_mem_peak_mib']):.1f} | {int(r['oom'])} | {int(r['pii_leaks'])} | `{r['status']}` |"
+            f"| `{ag}` | {med(starts):.0f} | {med(swalls):.1f}{warn} | "
+            f"{med(srates):,.0f} [{min(srates):,.0f}..{max(srates):,.0f}] | {med(rates):,.0f} | "
+            f"{med(cpus):.2f} | {med(rsss):.1f} | {med(cgs):.1f} | {worst_miss:,} | {ooms} | {leaks} | {len(passed)}/{len(ar)} |"
         )
     print()
 
-print(f"## Workload 2: Prometheus Pull Scrape (2,000 series @ 1s) + Linux `/proc` Host Metrics ({w2_dur}s soak, `MemoryMax={w2_mem}`, `MemorySwapMax=0`)")
+print(f"## Workload 2: Prometheus Pull (2,000 series @ 1s) + `/proc` Host Metrics ({w2_dur}s post-ready, `MemoryMax={w2_mem}`, Median of {repeats})")
 print()
-print("| Agent | Binary Size (MiB) | Prom Scrapes | HTTP Requests | Bytes Delivered | Total CPU (s) | Peak VmRSS (MiB) | Cgroup Peak (MiB) | OOM | Status |")
-print("|---|---:|---:|---:|---:|---:|---:|---:|---:|---|")
-for r in w2:
+print("| Agent | Startup (ms) | Prom Scrapes (med) | HTTP Requests (med) | Bytes Delivered (med) | CPU (s, med) | Peak VmRSS (MiB) | Cgroup Peak (MiB) | OOMs | Pass / Runs |")
+print("|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|")
+w2 = [r for r in rows if r["workload"] == "w2_prom_host_128m"]
+for ag in ("hallow", "fluent-bit", "vector", "otelcol-contrib"):
+    ar = [r for r in w2 if r["agent"] == ag]
+    if not ar:
+        continue
+    passed = [r for r in ar if r["status"] == "PASS"]
+    src = passed if passed else ar
     print(
-        f"| `{r['agent']}` | {float(r['binary_mib']):.2f} | {int(r['prom_scrapes']):,} | "
-        f"{int(r['http_requests']):,} | {int(r['bytes_delivered']):,} | "
-        f"{float(r['total_cpu_s']):.3f} | {float(r['peak_vmrss_mib']):.1f} | "
-        f"{float(r['cg_mem_peak_mib']):.1f} | {int(r['oom'])} | `{r['status']}` |"
+        f"| `{ag}` | {med([float(r['startup_ms']) for r in ar]):.0f} | "
+        f"{med([int(r['prom_scrapes']) for r in src]):.0f} | "
+        f"{med([int(r['http_requests']) for r in src]):.0f} | "
+        f"{med([int(r['bytes_delivered']) for r in src]):,.0f} | "
+        f"{med([float(r['total_cpu_s']) for r in src]):.3f} | "
+        f"{med([float(r['peak_vmrss_mib']) for r in ar]):.1f} | "
+        f"{med([float(r['cg_mem_peak_mib']) for r in ar]):.1f} | "
+        f"{sum(int(r['oom']) for r in ar)} | {len(passed)}/{len(ar)} |"
     )
-
-h1 = next((r for r in w1b if r["agent"] == "hallow"), None)
-h2 = next((r for r in w2 if r["agent"] == "hallow"), None)
-if h1 and h2:
-    print()
-    print("## Head-to-Head Comparison Ratios (Hallow `--profile edge` vs Competitors, W1B 512M + W2 128M)")
-    print()
-    print("| Competitor | Binary Size Ratio | W1B Throughput (`Hallow / Other`) | W1B CPU (`Other / Hallow`) | W1B Peak VmRSS (`Other / Hallow`) | W2 CPU (`Other / Hallow`) | W2 Peak VmRSS (`Other / Hallow`) |")
-    print("|---|---:|---:|---:|---:|---:|---:|")
-    w1_map = {r["agent"]: r for r in w1b}
-    w2_map = {r["agent"]: r for r in w2}
-    for comp in ("fluent-bit", "vector", "otelcol-contrib"):
-        c1 = w1_map.get(comp)
-        c2 = w2_map.get(comp)
-        if not c1 or not c2:
-            continue
-        def ratio(a, b):
-            return f"{(a / b):.2f}x" if b > 0 else "n/a"
-        bs_r = ratio(float(c1["binary_mib"]), float(h1["binary_mib"]))
-        tp_r = ratio(float(h1["throughput_ev_s"]), float(c1["throughput_ev_s"]))
-        c1_r = ratio(float(c1["total_cpu_s"]), float(h1["total_cpu_s"]))
-        r1_r = ratio(float(c1["peak_vmrss_mib"]), float(h1["peak_vmrss_mib"]))
-        c2_r = ratio(float(c2["total_cpu_s"]), float(h2["total_cpu_s"]))
-        r2_r = ratio(float(c2["peak_vmrss_mib"]), float(h2["peak_vmrss_mib"]))
-        print(f"| `{comp}` | {bs_r} | {tp_r} | {c1_r} | {r1_r} | {c2_r} | {r2_r} |")
 PYREPORT
 
 cp "$SUMMARY_MD" "${BASE_OUT_DIR}/latest-summary.md"
 cat "$SUMMARY_MD" | tee -a "$LOG_FILE"
 log ""
-log "==> Full raw artifacts saved to: ${OUT_DIR}"
+log "==> Full raw artifacts & published configs saved to: ${OUT_DIR}"
 log "    - Summary: ${SUMMARY_MD}"
 log "    - TSV:     ${RESULTS_TSV}"
+log "    - Configs: ${OUT_DIR}/configs/"
 log "    - Log:     ${LOG_FILE}"

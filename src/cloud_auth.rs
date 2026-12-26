@@ -1,4 +1,4 @@
-//! Pure-Rust cached Cloud IAM credential provider chain (`#![forbid(unsafe_code)]`, 0 C deps):
+//! Native Rust cached Cloud IAM credential provider chain (`#![forbid(unsafe_code)]`):
 //! `AWS` (`Env` -> `EKS` `IRSA` -> `ECS` Task Role -> `EC2` `IMDSv2` -> `STS` `AssumeRole`),
 //! `GCP` (Metadata / Service Account), and `Azure` (Managed Identity `IMDS`).
 
@@ -952,7 +952,7 @@ pub fn global_cloud_token_cache() -> &'static CloudTokenCache {
     CACHE.get_or_init(CloudTokenCache::new)
 }
 
-/// Pure-Rust `ISO-8601` / `RFC3339` timestamp parser returning Unix epoch seconds (`UTC`).
+/// Native Rust `ISO-8601` / `RFC3339` timestamp parser returning Unix epoch seconds (`UTC`).
 ///
 /// Accepts `YYYY-MM-DDTHH:MM:SSZ`, fractional seconds (`.123456Z`), and explicit
 /// numeric offsets (`+HH:MM` / `-HH:MM`). Returns `None` for invalid dates or pre-1970 timestamps.

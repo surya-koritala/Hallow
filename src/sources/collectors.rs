@@ -1,7 +1,7 @@
 //! Pure-safe scheduled `SaaS` & Cloud REST collectors (`#![forbid(unsafe_code)]`, 0 new crates).
 //!
 //! Supports scheduled polling with:
-//! - Auth modes: `none`, `bearer`, `ssws` (`Okta`), `api_key`, `basic` (pure-Rust Base64),
+//! - Auth modes: `none`, `bearer`, `ssws` (`Okta`), `api_key`, `basic` (native Rust Base64),
 //!   and `oauth2_client_credentials` (automatic token exchange + expiry-aware caching).
 //! - Pagination modes: RFC 5988 `Link: <...>; rel="next"`, JSON cursor / `nextLink`
 //!   (`@odata.nextLink`, `next_cursor`, `nextRecordsUrl`, nested `meta.pagination.after`),
@@ -244,7 +244,7 @@ fn resolve_preset(cfg: &RestCollectorConfig) -> EffectivePreset {
     }
 }
 
-/// Pure-Rust standard Base64 encoder (RFC 4648) for HTTP Basic authentication.
+/// Native Rust standard Base64 encoder (RFC 4648) for HTTP Basic authentication.
 pub fn encode_base64(input: &[u8]) -> String {
     const TABLE: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
     let mut out = String::with_capacity(input.len().div_ceil(3) * 4);

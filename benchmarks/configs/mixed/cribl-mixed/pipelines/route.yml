@@ -1,0 +1,19 @@
+id: default
+groups: {}
+routes:
+  - id: fanout_ch
+    name: Fanout ClickHouse
+    disabled: false
+    final: false
+    filter: "true"
+    pipeline: pii_mask
+    output: dest_clickhouse
+    enableOutputExpression: false
+  - id: fanout_hec
+    name: Fanout Splunk HEC
+    disabled: false
+    final: true
+    filter: "true"
+    pipeline: pii_mask
+    output: dest_splunk
+    enableOutputExpression: false

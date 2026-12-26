@@ -11,14 +11,17 @@ export function QuickstartPage(props: QuickstartPageProps) {
   return (
     <article class="doc-article">
       <header class="page-hero" id="overview">
-        <div class="eyebrow">Pure-Rust Telemetry Router · v0.22.0</div>
+        <div class="eyebrow">Rust Telemetry Router · v0.27.0</div>
         <h1 class="page-title">Cut observability &amp; SIEM bills up to 95% without losing a single error.</h1>
         <p class="page-lead">
-          <strong>Hallow</strong> is a single <code>~21 MiB</code> pure-Rust binary (
-          <code>#![forbid(unsafe_code)]</code>, <code>~35 MB</code> Distroless OCI image, zero C dependencies by
-          default) that sits in front of any SIEM, observability backend, or data lake. It ingests logs, metrics, and
-          traces from 25+ protocols, applies zero-allocation filtering, PII redaction, Drain folding, and tail sampling,
-          and archives 100% of raw telemetry to Zstd Parquet on S3, GCS, or Azure.
+          <strong>Hallow</strong> is a single <code>~21 MiB</code> Rust binary (
+          <code>#![forbid(unsafe_code)]</code> in the <code>hallow</code> crate; default build links{' '}
+          <code>zstd-sys</code>, <code>libmimalloc-sys</code>, <code>ring</code>, and <code>aws-lc-sys</code>;{' '}
+          <code>~35 MB</code> Distroless OCI image) that sits in front of any SIEM, observability backend, or data lake.
+          It ingests logs, metrics, and traces from 31+ protocols, applies filtering, PII redaction, Drain folding, and
+          tail sampling, and archives masked telemetry by default to Zstd Parquet on S3, GCS, or Azure (with{' '}
+          <code>on_backpressure = &quot;block&quot;</code> pushing back on TCP/HTTP/gRPC; UDP cannot push back and
+          counts drops explicitly).
         </p>
 
         <div class="hero-actions">
@@ -36,16 +39,16 @@ export function QuickstartPage(props: QuickstartPageProps) {
           </button>
         </div>
 
-        <dl class="kpi-grid" aria-label="Verified AWS Graviton3 and hardening metrics">
+        <dl class="kpi-grid" aria-label="Verified sustained delivered, soak, and hardening metrics">
           <div class="kpi-card">
-            <dt>Mixed Pipeline Ingest</dt>
-            <dd class="kpi-val">2.53M ev/s</dd>
-            <dd class="kpi-sub">ingest, 1M-event burst, ~160 B events · $0.20/TB ingest-based (c7g.2xlarge)</dd>
+            <dt>Sustained Delivered (Issue #35)</dt>
+            <dd class="kpi-val">347k ev/s</dd>
+            <dd class="kpi-sub">1.36× Vector (255k) · 2-core 60s × 3 median · TCP→mask→HTTP NDJSON · 0% loss</dd>
           </div>
           <div class="kpi-card">
-            <dt>vs Cribl Stream v4.21.2</dt>
-            <dd class="kpi-val">13.3× ingest speed</dd>
-            <dd class="kpi-sub">23.6× less CPU · 10.9× less RAM (3.2× ingest speed vs Vector)</dd>
+            <dt>CPU &amp; Memory vs Vector</dt>
+            <dd class="kpi-val">4.90 CPU-s/M</dd>
+            <dd class="kpi-sub">1.39× less CPU (vs 6.81) · 228 vs 173 MiB RSS (1.32× more RAM)</dd>
           </div>
           <div class="kpi-card">
             <dt>1-Hour 512 MiB Soak</dt>

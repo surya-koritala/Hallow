@@ -1,0 +1,75 @@
+# Hallow mixed Syslog TCP + Splunk HEC -> PII mask -> ClickHouse RowBinary + Splunk HEC JSON
+# Reported separately from the apples-to-apples JSON comparison.
+
+[ingress]
+grpc_addr = "0.0.0.0:4317"
+http_addr = "0.0.0.0:4318"
+admin_addr = "0.0.0.0:9090"
+engine_shards = 8
+reuse_port = true
+max_ingest_queue_bytes = "64MiB"
+
+[hot_export]
+enabled = false
+
+[logs]
+enabled = false
+
+[pii]
+enabled = true
+default_action = "mask"
+detect_email = true
+detect_credit_card = true
+detect_ssn = false
+detect_aws_key = false
+detect_gcp_key = false
+detect_github_token = false
+detect_jwt = false
+
+[sources.syslog]
+enabled = true
+udp_addr = ""
+tcp_addr = "0.0.0.0:6514"
+batch_max_records = 512
+flush_interval_ms = 25
+
+[sources.http]
+enabled = true
+addr = "0.0.0.0:8088"
+splunk_hec_token = "bench-hec"
+
+[destinations]
+enabled = true
+
+[[destinations.destinations]]
+name = "dest_clickhouse_rb"
+kind = "clickhouse"
+endpoint = "http://127.0.0.1:4319/dest/clickhouse"
+database = "default"
+table = "hallow_logs"
+format = "row_binary"
+compression = "none"
+concurrency = 16
+queue_capacity = 2048
+max_queue_bytes = 33554432
+on_backpressure = "block"
+max_retries = 3
+
+[[destinations.destinations]]
+name = "dest_splunk_hec"
+kind = "splunk_hec"
+endpoint = "http://127.0.0.1:4319/dest/splunk_hec"
+compression = "none"
+concurrency = 16
+queue_capacity = 2048
+max_queue_bytes = 33554432
+on_backpressure = "block"
+max_retries = 3
+
+[[destinations.routes]]
+name = "mixed_fanout_2way"
+match_signal = "logs"
+match_service = "*"
+targets = ["dest_clickhouse_rb", "dest_splunk_hec"]
+pool_mode = "fanout"
+final_route = true

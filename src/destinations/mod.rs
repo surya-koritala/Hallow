@@ -1,5 +1,5 @@
 //! Pure-safe enterprise telemetry destination connectors, multi-destination fan-out,
-//! failover pools, and Dead-Letter Queue (`#![forbid(unsafe_code)]`, 0 C deps).
+//! failover pools, and Dead-Letter Queue (`#![forbid(unsafe_code)]`).
 //!
 //! Every destination receives OTLP wire batches after Hallow's compiled pipelines, PII FF1
 //! redaction firewall, CSV/`GeoIP2`/IOC lookups, Drain log folding, and HLL cardinality
@@ -1232,7 +1232,7 @@ mod tests {
         // RFC 3720 / Castagnoli official CRC32C check vector ("123456789" -> 0xE3069283)
         assert_eq!(crc32c(b"123456789"), 0xE306_9283);
 
-        // Snappy round-trip with our pure-Rust decompressor
+        // Snappy round-trip with our native Rust decompressor
         let payload = vec![b'A'; 120];
         let comp = snappy_compress(&payload);
         assert_eq!(

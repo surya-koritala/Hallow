@@ -1,0 +1,19 @@
+output: default
+streamtags: []
+groups: {}
+asyncFuncTimeout: 1000
+functions:
+  - id: mask
+    filter: "true"
+    disabled: false
+    conf:
+      rules:
+        - matchRegex: "/[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\\.[A-Za-z]{2,}/g"
+          replaceExpr: "'[REDACTED:EMAIL]'"
+        - matchRegex: "/\\b\\d{4}[- ]?\\d{4}[- ]?\\d{4}[- ]?\\d{4}\\b/g"
+          replaceExpr: "'[REDACTED:CC]'"
+      fields:
+        - _raw
+        - event
+        - "*"
+      depth: 5

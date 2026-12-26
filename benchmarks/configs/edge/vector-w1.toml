@@ -1,0 +1,58 @@
+# Vector 0.64.0 Workload 1: CRI file tail + P/F merge + VRL email/CC mask -> HTTP JSON NDJSON
+data_dir = "/tmp/vector-w1-data"
+
+[sources.cri_logs]
+type = "file"
+include = ["/var/log/pods/prod_checkout-7f9b_uid1/app/bench-*.log"]
+read_from = "beginning"
+max_read_bytes = 4194304
+
+[transforms.parse_cri]
+type = "remap"
+inputs = ["cri_logs"]
+source = '''
+parsed, err = parse_regex(.message, r'^(?P<ts>\S+) (?P<stream>stdout|stderr) (?P<flag>F|P) (?P<msg>.*)$')
+if err == null {
+  .timestamp_cri = parsed.ts
+  .stream = parsed.stream
+  .flag = parsed.flag
+  .message = parsed.msg
+} else {
+  .stream = "stdout"
+  .flag = "F"
+}
+'''
+
+[transforms.merge_cri]
+type = "reduce"
+inputs = ["parse_cri"]
+group_by = ["file", "stream"]
+expire_after_ms = 2000
+
+[transforms.merge_cri.merge_strategies]
+message = "concat_raw"
+
+[transforms.merge_cri.ends_when]
+type = "vrl"
+source = '.flag == "F"'
+
+[transforms.redact_pii]
+type = "remap"
+inputs = ["merge_cri"]
+source = '''
+msg = string!(.message)
+msg = replace(msg, r'[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}', "[REDACTED:EMAIL]")
+msg = replace(msg, r'\b\d{4}[- ]?\d{4}[- ]?\d{4}[- ]?\d{4}\b', "[REDACTED:CC]")
+.message = msg
+'''
+
+[sinks.http_out]
+type = "http"
+inputs = ["redact_pii"]
+uri = "http://127.0.0.1:19080/v1/logs"
+healthcheck.enabled = false
+encoding.codec = "json"
+framing.method = "newline_delimited"
+batch.max_bytes = 2097152
+batch.timeout_secs = 0.2
+request.concurrency = 8

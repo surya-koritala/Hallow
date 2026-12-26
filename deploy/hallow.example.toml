@@ -22,7 +22,7 @@ pin_shard_cores = true
 shutdown_grace_period = "5s"
 # Optional Bearer token protecting POST /-/reload (prefer env var in Kubernetes)
 # admin_auth_token_env = "HALLOW_ADMIN_TOKEN"
-# Optional pure-Rust TLS / mutual TLS (mTLS) on :4317 gRPC & :4318 HTTP
+# Optional rustls TLS / mutual TLS (mTLS) on :4317 gRPC & :4318 HTTP
 # [ingress.tls]
 # enabled = true
 # cert_path = "/etc/hallow/certs/server.pem"

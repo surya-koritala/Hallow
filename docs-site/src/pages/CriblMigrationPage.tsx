@@ -14,10 +14,9 @@ export function CriblMigrationPage() {
         <div class="eyebrow">Migration Guide · Cribl Stream → Hallow</div>
         <h1 class="page-title">Migrate from Cribl Stream to Hallow</h1>
         <p class="page-lead">
-          Replace Node.js V8 worker fleets with a single pure-Rust binary that keeps identical telemetry routing
-          concepts—Sources, Routes, Pipelines, Packs, Destinations, Persistent Queues, Leader/Workers, and Replay—at{' '}
-          <strong>13.3× faster ingest speed</strong> (1M-event burst, ~160 B events), <strong>23.6× less CPU</strong>,
-          and <strong>10.9× lower memory footprint</strong> on AWS Graviton3.
+          Replace Node.js V8 worker fleets with a single Rust binary that keeps identical telemetry routing
+          concepts—Sources, Routes, Pipelines, Packs, Destinations, Persistent Queues, Leader/Workers, and Replay—with
+          deterministic fixed-memory arenas, single-pass PII masking, and native ClickHouse/OTLP/Parquet sinks.
         </p>
       </header>
 
@@ -35,7 +34,7 @@ export function CriblMigrationPage() {
             <tr>
               <th scope="row">Sources (Syslog, HEC, S2S, OTLP, Beats, Kafka, REST)</th>
               <td><code>[sources.*]</code> &amp; <code>[ingress]</code></td>
-              <td>25+ pure-Rust wire receivers + 10 SaaS REST collectors; zero-downtime per-source hot-reload.</td>
+              <td>30+ native Rust wire receivers + 10 SaaS REST collectors; zero-downtime per-source hot-reload.</td>
             </tr>
             <tr>
               <th scope="row">Routes &amp; <code>final</code> Flag</th>
@@ -77,17 +76,17 @@ export function CriblMigrationPage() {
       </section>
 
       <section class="doc-section" id="cribl-benchmarks">
-        <h2>Measured AWS Graviton3 Comparison</h2>
+        <h2>Short Burst, Ingest Only Comparison (v0.15.0 AWS Graviton3 Archive)</h2>
         <p>
-          Same-host Linux ARM64 1M-event burst shootout on <code>2× c7g.2xlarge</code> (8 vCPU Graviton3, Amazon Linux
-          2023, cgroup v2 <code>MemorySwapMax=0</code>): simultaneous{' '}
-          <strong>500k Syslog TCP + 500k Splunk HEC JSON</strong> (1,000,000 events in, <code>162.28 MB</code> / ~162 B
-          avg input) → Email &amp; Credit Card PII redaction → 2-way fan-out to ClickHouse-format + Splunk HEC test
-          endpoints. Rates below are <strong>ingest speed</strong> (measured when generators completed, before sink
-          drain).
+          Historical 1M-event burst on <code>2× c7g.2xlarge</code> (8 vCPU Graviton3, Amazon Linux 2023, cgroup v2{' '}
+          <code>MemorySwapMax=0</code>): simultaneous <strong>500k Syslog TCP + 500k Splunk HEC JSON</strong>{' '}
+          (1,000,000 events in, <code>162.28 MB</code> / ~162 B avg input) → Email &amp; Credit Card PII redaction →
+          2-way fan-out. Rates below are <strong>short burst, ingest only</strong> (Hallow ran <code>395 ms</code>,
+          measured when generators completed before sink drain). Sustained 60 s <code>delivered_eps</code> runs with
+          matching JSON output and full-field Cribl masking are pending the updated AWS suite.
         </p>
 
-        <DataTable id="cribl-bench-caption" caption="Measured Graviton3 1M-event burst comparison: Hallow v0.15.0 vs Cribl Stream v4.21.2" dense>
+        <DataTable id="cribl-bench-caption" caption="Short burst, ingest only (v0.15.0 Graviton3): Hallow v0.15.0 vs Cribl Stream v4.21.2" dense>
           <thead>
             <tr>
               <th scope="col">Engine &amp; cgroup</th>

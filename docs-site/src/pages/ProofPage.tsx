@@ -31,7 +31,7 @@ export function ProofPage() {
           <div class="ledger-item">
             <span class="ledger-label">Memory Safety</span>
             <strong class="ledger-value"><code>#![forbid(unsafe_code)]</code></strong>
-            <p>Enforced at crate root (<code>src/main.rs</code> &amp; <code>src/lib.rs</code>) with zero C dependencies in default build.</p>
+            <p>Enforced at crate root (<code>src/main.rs</code> &amp; <code>src/lib.rs</code>). Default build links C/assembly dependencies via <code>zstd-sys</code>, <code>libmimalloc-sys</code>, <code>ring</code>, and <code>aws-lc-sys</code>.</p>
           </div>
           <div class="ledger-item">
             <span class="ledger-label">Hot-Path Allocations</span>

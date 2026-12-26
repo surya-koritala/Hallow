@@ -1,4 +1,4 @@
-//! Pure-Rust Kubernetes CRD Operator Controller (`#![forbid(unsafe_code)]`, zero new crates).
+//! Native Rust Kubernetes CRD Operator Controller (`#![forbid(unsafe_code)]`, zero new crates).
 //!
 //! Reconciles declarative `hallow.io/v1alpha1` Custom Resources (`HallowPipeline`,
 //! `HallowSource`, and `HallowDestination`) from the Kubernetes API server into validated,
@@ -631,7 +631,7 @@ struct PatchedStatusKey {
     message: String,
 }
 
-/// Pure-Rust Kubernetes CRD Operator reconciling `hallow.io/v1alpha1` CRDs to a Hallow Leader.
+/// Native Rust Kubernetes CRD Operator reconciling `hallow.io/v1alpha1` CRDs to a Hallow Leader.
 #[derive(Debug)]
 pub struct HallowOperator {
     cfg: OperatorConfig,

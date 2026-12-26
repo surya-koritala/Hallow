@@ -3,7 +3,7 @@
 # Provisioning: 2x c7g.2xlarge (8 vCPU Graviton3 ARM64, Amazon Linux 2023, same VPC subnet, 12.5 Gbps VPC)
 #
 # Agents Compared on Identical Hardware & Tight Linux cgroup v2 Limits:
-#   1. Hallow v0.22.0          (compiled --release on SUT from local repo, pure safe Rust, zero C deps)
+#   1. Hallow v0.22.0          (compiled --release on SUT from local repo, #![forbid(unsafe_code)] in hallow crate)
 #   2. Fluent Bit 3.2          (official AL2023 ARM64 package / fallback official 3.2 container binary)
 #   3. Vector                  (official ARM64 release tarball, default v0.64.0)
 #   4. OTel Collector Contrib  (official ARM64 release tarball, default v0.167.0)
