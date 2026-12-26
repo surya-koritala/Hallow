@@ -38,14 +38,14 @@ export function QuickstartPage(props: QuickstartPageProps) {
 
         <dl class="kpi-grid" aria-label="Verified AWS Graviton3 and hardening metrics">
           <div class="kpi-card">
-            <dt>Mixed Pipeline Throughput</dt>
+            <dt>Mixed Pipeline Ingest</dt>
             <dd class="kpi-val">2.53M ev/s</dd>
-            <dd class="kpi-sub">5.06M fanned-out ev/s · $0.18/TB on c7g.2xlarge</dd>
+            <dd class="kpi-sub">ingest, 1M-event burst, ~160 B events · $0.20/TB ingest-based (c7g.2xlarge)</dd>
           </div>
           <div class="kpi-card">
             <dt>vs Cribl Stream v4.21.2</dt>
-            <dd class="kpi-val">13.3× faster</dd>
-            <dd class="kpi-sub">23.6× less CPU · 10.9× less RAM (3.2× vs Vector)</dd>
+            <dd class="kpi-val">13.3× ingest speed</dd>
+            <dd class="kpi-sub">23.6× less CPU · 10.9× less RAM (3.2× ingest speed vs Vector)</dd>
           </div>
           <div class="kpi-card">
             <dt>1-Hour 512 MiB Soak</dt>
