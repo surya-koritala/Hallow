@@ -2,7 +2,6 @@ export interface ShootoutRow {
   engine: string;
   wallTime: string;
   inRate: string;
-  outRate: string;
   hecP99: string;
   cpuTime: string;
   peakRam: string;
@@ -16,52 +15,48 @@ export const MIXED_SHOOTOUT_ROWS: ShootoutRow[] = [
   {
     engine: 'Hallow v0.15.0 (512 MiB cgroup)',
     wallTime: '395 ms',
-    inRate: '2.53M ev/s (443.7 MB/s)',
-    outRate: '5.06M ev/s',
+    inRate: '2.53M ev/s (410.8 MB/s, ingest burst)',
     hecP99: '27.8 ms',
     cpuTime: '3.10 s',
     peakRam: '334.2 MiB (0 OOM)',
     wireEgress: '275.6 MB',
     piiLeaks: '0',
-    costPerTb: '$0.18 / TB',
+    costPerTb: '$0.20 / TB (ingest)',
     highlight: true,
   },
   {
     engine: 'Hallow v0.15.0 (14 GiB cgroup)',
     wallTime: '404 ms',
-    inRate: '2.48M ev/s (433.9 MB/s)',
-    outRate: '4.95M ev/s',
+    inRate: '2.48M ev/s (401.7 MB/s, ingest burst)',
     hecP99: '21.0 ms',
     cpuTime: '3.13 s',
     peakRam: '332.0 MiB (0 OOM)',
     wireEgress: '275.6 MB',
     piiLeaks: '0',
-    costPerTb: '$0.19 / TB',
+    costPerTb: '$0.20 / TB (ingest)',
     highlight: true,
   },
   {
     engine: 'Vector v0.64.0 (14 GiB cgroup)',
     wallTime: '1,276 ms',
-    inRate: '784k ev/s (137.4 MB/s)',
-    outRate: '1.57M ev/s',
+    inRate: '784k ev/s (127.2 MB/s, ingest burst)',
     hecP99: '18.6 ms',
     cpuTime: '9.36 s',
     peakRam: '299.0 MiB (0 OOM)',
     wireEgress: '544.6 MB',
     piiLeaks: '0',
-    costPerTb: '$0.59 / TB',
+    costPerTb: '$0.63 / TB (ingest)',
   },
   {
     engine: 'Cribl Stream v4.21.2 (14 GiB cgroup)',
     wallTime: '5,384 ms',
-    inRate: '186k ev/s (32.6 MB/s)',
-    outRate: '371k ev/s',
+    inRate: '186k ev/s (30.1 MB/s, ingest burst)',
     hecP99: '135.1 ms',
     cpuTime: '74.06 s',
     peakRam: '3,603.3 MiB (3.52 GiB)',
     wireEgress: '614.3 MB',
     piiLeaks: '7,775*',
-    costPerTb: '$2.47 / TB',
+    costPerTb: '$2.67 / TB (ingest)',
   },
 ];
 
@@ -240,13 +235,13 @@ export const SCALE_CEILING_ROWS: ScaleCeilingRow[] = [
     integrity: '100.00% err & slow recall (39,803/39,803), 0 drops',
   },
   {
-    workload: 'Ceiling B: Syslog TCP 512B + PII → ClickHouse',
+    workload: 'Ceiling B: Syslog TCP 512B + PII → RowBinary (fast_http_sink C server)',
     volume: '5,000,000 events (2.58 GB)',
-    throughput: '4.43M in · 2.23M e2e ev/s',
+    throughput: '4.43M in · 2.23M to fast_http_sink',
     wireGbps: '18.35 ing · 9.21 RX / 7.56 TX',
     p99: '68.24 ms',
     costPerTb: '$0.241 / TB',
-    integrity: '5M/5M egress, 15M PII redactions, 0 leaks',
+    integrity: '5M/5M to fast_http_sink (not ClickHouse DB), 15M PII redactions, 0 leaks',
   },
   {
     workload: 'Ceiling C: Simultaneous 4-Signal Saturation',
