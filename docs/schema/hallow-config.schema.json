@@ -3336,6 +3336,11 @@
           "type": "boolean",
           "default": true,
           "description": "Emit existing records on first scan (true) or tail only newly appended records (false)."
+        },
+        "checkpoint_path": {
+          "type": "string",
+          "default": "",
+          "description": "Optional atomic checkpoint file persisting the highest accepted record_id per .evtx file."
         }
       }
     },
@@ -3674,6 +3679,11 @@
           "type": "string",
           "default": "k8s-events",
           "description": "OTLP service.name attribute."
+        },
+        "checkpoint_path": {
+          "type": "string",
+          "default": "",
+          "description": "Optional atomic checkpoint file persisting accepted Kubernetes event dedup keys across restarts."
         },
         "tls": {
           "$ref": "#/$defs/ClientTlsConfig",

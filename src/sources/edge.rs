@@ -1581,6 +1581,7 @@ pub fn build_journalctl_args(cfg: &JournaldSourceConfig, cursor: Option<&str>) -
 /// `journalctl -o json` records from any async buffered reader.
 ///
 /// Returns the last committed `journald` cursor observed on the stream (if any).
+#[allow(clippy::too_many_lines)]
 pub async fn ingest_journald_lines<R>(
     mut reader: R,
     cfg: &JournaldSourceConfig,
@@ -1603,6 +1604,7 @@ where
     let mut line_buf = Vec::with_capacity(4096);
     let mut pending_cursor: Option<String> = None;
     let mut committed_cursor: Option<String> = None;
+    let mut pending_batch: Option<(Bytes, usize, Option<String>)> = None;
 
     loop {
         if *shutdown_rx.borrow() {
@@ -1630,15 +1632,21 @@ where
                                 }
                                 if cfg.matches_entry(&entry) {
                                     encode_journald_entry(&entry, &cfg.service, &mut enc);
-                                    if enc.len() >= batch_size {
-                                        flush_journald_batch(
+                                    if enc.len() >= batch_size
+                                        && !flush_journald_batch_blocking(
                                             &mut enc,
+                                            &mut pending_batch,
                                             sink,
                                             metrics,
                                             cursor_store,
                                             &mut pending_cursor,
                                             &mut committed_cursor,
-                                        );
+                                            &mut shutdown_rx,
+                                            false,
+                                        )
+                                        .await
+                                    {
+                                        break;
                                     }
                                 } else {
                                     metrics.journald_filtered.fetch_add(1, Ordering::Relaxed);
@@ -1656,26 +1664,37 @@ where
                 }
             }
             _ = flush_tick.tick() => {
-                flush_journald_batch(
+                if !flush_journald_batch_blocking(
                     &mut enc,
+                    &mut pending_batch,
                     sink,
                     metrics,
                     cursor_store,
                     &mut pending_cursor,
                     &mut committed_cursor,
-                );
+                    &mut shutdown_rx,
+                    false,
+                )
+                .await
+                {
+                    break;
+                }
             }
         }
     }
 
-    flush_journald_batch(
+    let _ = flush_journald_batch_blocking(
         &mut enc,
+        &mut pending_batch,
         sink,
         metrics,
         cursor_store,
         &mut pending_cursor,
         &mut committed_cursor,
-    );
+        &mut shutdown_rx,
+        true,
+    )
+    .await;
     committed_cursor
 }
 
@@ -1727,25 +1746,13 @@ fn encode_journald_entry(
     );
 }
 
-fn flush_journald_batch(
-    enc: &mut OtlpLogBatchEncoder,
-    sink: &Arc<dyn SourceSink>,
-    metrics: &Arc<EdgeSourcesMetrics>,
+fn commit_journald_cursor(
+    cursor: Option<String>,
     cursor_store: &JournaldCursorStore,
-    pending_cursor: &mut Option<String>,
     committed_cursor: &mut Option<String>,
+    metrics: &Arc<EdgeSourcesMetrics>,
 ) {
-    if let Some((payload, n)) = enc.finish() {
-        if sink.send_logs(payload) {
-            metrics
-                .journald_records
-                .fetch_add(n as u64, Ordering::Relaxed);
-        } else {
-            metrics.backpressure_drops.fetch_add(1, Ordering::Relaxed);
-            return;
-        }
-    }
-    if let Some(cursor) = pending_cursor.take() {
+    if let Some(cursor) = cursor {
         let changed = committed_cursor.as_deref() != Some(cursor.as_str());
         if changed {
             if cursor_store.path().is_some() {
@@ -1760,6 +1767,77 @@ fn flush_journald_batch(
             *committed_cursor = Some(cursor);
         }
     }
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn flush_journald_batch_blocking(
+    enc: &mut OtlpLogBatchEncoder,
+    pending_batch: &mut Option<(Bytes, usize, Option<String>)>,
+    sink: &Arc<dyn SourceSink>,
+    metrics: &Arc<EdgeSourcesMetrics>,
+    cursor_store: &JournaldCursorStore,
+    pending_cursor: &mut Option<String>,
+    committed_cursor: &mut Option<String>,
+    shutdown_rx: &mut watch::Receiver<bool>,
+    is_shutdown: bool,
+) -> bool {
+    if pending_batch.is_none()
+        && let Some((payload, n)) = enc.finish()
+    {
+        *pending_batch = Some((payload, n, pending_cursor.take()));
+    }
+
+    if let Some((payload, n, batch_cursor)) = pending_batch.take() {
+        let mut accepted = false;
+        if !is_shutdown {
+            while !*shutdown_rx.borrow() {
+                if sink.send_logs(payload.clone()) {
+                    accepted = true;
+                    break;
+                }
+                tokio::select! {
+                    biased;
+                    changed = shutdown_rx.changed() => {
+                        if changed.is_err() || *shutdown_rx.borrow() {
+                            break;
+                        }
+                    }
+                    () = tokio::time::sleep(Duration::from_millis(10)) => {}
+                }
+            }
+        }
+        if !accepted {
+            // Bounded drain on shutdown/EOF; never advance cursor if batch is still refused.
+            let deadline = tokio::time::Instant::now() + Duration::from_millis(250);
+            while tokio::time::Instant::now() < deadline {
+                if sink.send_logs(payload.clone()) {
+                    accepted = true;
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        }
+        if accepted {
+            metrics
+                .journald_records
+                .fetch_add(n as u64, Ordering::Relaxed);
+            commit_journald_cursor(batch_cursor, cursor_store, committed_cursor, metrics);
+        } else {
+            metrics.backpressure_drops.fetch_add(1, Ordering::Relaxed);
+            return false;
+        }
+    }
+
+    // Filtered-only entries with no unaccepted batch may safely advance the cursor.
+    if pending_batch.is_none() {
+        commit_journald_cursor(
+            pending_cursor.take(),
+            cursor_store,
+            committed_cursor,
+            metrics,
+        );
+    }
+    true
 }
 
 /// Spawn the `systemd-journald` collector streaming JSON lines from `journalctl`.
@@ -1883,6 +1961,8 @@ pub struct K8sEventsSourceConfig {
     pub max_dedup_entries: usize,
     /// `service.name` attached to emitted OTLP log batches (default `"k8s-events"`).
     pub service: String,
+    /// Optional atomic checkpoint file persisting accepted deduplication keys across restarts.
+    pub checkpoint_path: String,
     /// Outbound TLS / mTLS configuration for the Kubernetes API server.
     pub tls: ClientTlsConfig,
 }
@@ -1899,6 +1979,7 @@ impl Default for K8sEventsSourceConfig {
             poll_interval_ms: DEFAULT_K8S_POLL_INTERVAL_MS,
             max_dedup_entries: DEFAULT_K8S_MAX_DEDUP_ENTRIES,
             service: "k8s-events".to_owned(),
+            checkpoint_path: String::new(),
             tls: ClientTlsConfig::default(),
         }
     }
@@ -2141,18 +2222,30 @@ impl K8sEventDeduper {
         }
     }
 
-    /// Check whether `event` has not yet been seen for its `(uid, resourceVersion, count)` tuple.
-    ///
-    /// Returns `true` if the event is new (and records it), or `false` if it is a duplicate.
-    pub fn check_and_insert(&mut self, event: &K8sEventRecord) -> bool {
+    fn dedup_key(event: &K8sEventRecord) -> (String, String, u64) {
         let id = if event.uid.is_empty() {
             format!("{}/{}", event.namespace, event.name)
         } else {
             event.uid.clone()
         };
-        let key = (id, event.resource_version.clone(), event.count);
+        (id, event.resource_version.clone(), event.count)
+    }
+
+    /// Read-only check whether `event` has already been accepted and recorded.
+    pub fn contains(&self, event: &K8sEventRecord) -> bool {
+        let key = Self::dedup_key(event);
+        self.seen.contains(&key)
+    }
+
+    /// Record `event` as accepted into the bounded FIFO deduplication table.
+    pub fn insert(&mut self, event: &K8sEventRecord) {
+        let key = Self::dedup_key(event);
+        self.insert_key(key);
+    }
+
+    fn insert_key(&mut self, key: (String, String, u64)) {
         if self.seen.contains(&key) {
-            return false;
+            return;
         }
         while self.order.len() >= self.max_entries {
             if let Some(oldest) = self.order.pop_front() {
@@ -2161,7 +2254,58 @@ impl K8sEventDeduper {
         }
         self.seen.insert(key.clone());
         self.order.push_back(key);
+    }
+
+    /// Check whether `event` has not yet been seen for its `(uid, resourceVersion, count)` tuple.
+    ///
+    /// Returns `true` if the event is new (and records it), or `false` if it is a duplicate.
+    pub fn check_and_insert(&mut self, event: &K8sEventRecord) -> bool {
+        let key = Self::dedup_key(event);
+        if self.seen.contains(&key) {
+            return false;
+        }
+        self.insert_key(key);
         true
+    }
+
+    fn load_checkpoint(&mut self, path: &str) {
+        if path.trim().is_empty() {
+            return;
+        }
+        let Ok(raw) = fs::read_to_string(path) else {
+            return;
+        };
+        for line in raw.lines() {
+            let mut parts = line.splitn(3, '\t');
+            let (Some(id), Some(rv), Some(cnt_s)) = (parts.next(), parts.next(), parts.next())
+            else {
+                continue;
+            };
+            if let Ok(cnt) = cnt_s.parse::<u64>() {
+                self.insert_key((id.to_owned(), rv.to_owned(), cnt));
+            }
+        }
+    }
+
+    fn save_checkpoint_atomic(&self, path: &str) {
+        if path.trim().is_empty() {
+            return;
+        }
+        let mut out = String::with_capacity(self.order.len() * 48);
+        for (id, rv, cnt) in &self.order {
+            let clean_id = id.replace(['\t', '\r', '\n'], "_");
+            let clean_rv = rv.replace(['\t', '\r', '\n'], "_");
+            let _ = writeln!(out, "{clean_id}\t{clean_rv}\t{cnt}");
+        }
+        if let Some(parent) = Path::new(path).parent()
+            && !parent.as_os_str().is_empty()
+        {
+            let _ = fs::create_dir_all(parent);
+        }
+        let tmp = format!("{path}.tmp");
+        if fs::write(&tmp, out.as_bytes()).is_ok() {
+            let _ = fs::rename(&tmp, path);
+        }
     }
 
     /// Current number of deduplication keys stored.
@@ -2336,6 +2480,7 @@ pub async fn fetch_k8s_events_once(
 ///
 /// # Errors
 /// Returns `std::io::Error` if configuration validation or outbound TLS client initialization fails.
+#[allow(clippy::too_many_lines)]
 pub fn spawn_k8s_events_source(
     cfg: &K8sEventsSourceConfig,
     sink: Arc<dyn SourceSink>,
@@ -2353,52 +2498,112 @@ pub fn spawn_k8s_events_source(
     let cfg = cfg.clone();
 
     let task = tokio::spawn(async move {
-        let mut ticker = tokio::time::interval(Duration::from_millis(cfg.poll_interval_ms));
-        ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+        let poll_dur = Duration::from_millis(cfg.poll_interval_ms);
+        let retry_dur = poll_dur.min(Duration::from_millis(25));
         let mut deduper = K8sEventDeduper::new(cfg.max_dedup_entries);
+        deduper.load_checkpoint(&cfg.checkpoint_path);
+        let mut pending: Option<(Bytes, usize, Vec<K8sEventRecord>)> = None;
 
         loop {
             if *shutdown_rx.borrow() {
                 break;
             }
-            tokio::select! {
-                _ = ticker.tick() => {
-                    if *shutdown_rx.borrow() {
-                        break;
+            if let Some((payload, n, fresh)) = pending.take() {
+                if sink.send_logs(payload.clone()) {
+                    metrics
+                        .k8s_events_emitted
+                        .fetch_add(n as u64, Ordering::Relaxed);
+                    for ev in &fresh {
+                        deduper.insert(ev);
                     }
-                    metrics.k8s_events_polls.fetch_add(1, Ordering::Relaxed);
-                    match fetch_k8s_events_once(&client, &cfg).await {
-                        Ok(events) => {
-                            let mut fresh = Vec::new();
-                            for ev in events {
-                                if deduper.check_and_insert(&ev) {
-                                    fresh.push(ev);
-                                } else {
-                                    metrics.k8s_events_deduped.fetch_add(1, Ordering::Relaxed);
-                                }
-                            }
-                            if let Some((payload, n)) =
-                                encode_k8s_events_to_otlp(&fresh, &cfg.service)
-                            {
-                                if sink.send_logs(payload) {
-                                    metrics
-                                        .k8s_events_emitted
-                                        .fetch_add(n as u64, Ordering::Relaxed);
-                                } else {
-                                    metrics.backpressure_drops.fetch_add(1, Ordering::Relaxed);
-                                }
+                    deduper.save_checkpoint_atomic(&cfg.checkpoint_path);
+                } else {
+                    pending = Some((payload, n, fresh));
+                    tokio::select! {
+                        changed = shutdown_rx.changed() => {
+                            if changed.is_err() || *shutdown_rx.borrow() {
+                                break;
                             }
                         }
-                        Err(_) => {
-                            metrics.k8s_events_errors.fetch_add(1, Ordering::Relaxed);
+                        () = tokio::time::sleep(retry_dur) => {}
+                    }
+                    continue;
+                }
+            }
+
+            metrics.k8s_events_polls.fetch_add(1, Ordering::Relaxed);
+            match fetch_k8s_events_once(&client, &cfg).await {
+                Ok(events) => {
+                    let mut batch_seen: HashSet<(String, String, u64)> = HashSet::new();
+                    let mut fresh = Vec::new();
+                    for ev in events {
+                        let key = K8sEventDeduper::dedup_key(&ev);
+                        if !deduper.contains(&ev) && batch_seen.insert(key) {
+                            fresh.push(ev);
+                        } else {
+                            metrics.k8s_events_deduped.fetch_add(1, Ordering::Relaxed);
+                        }
+                    }
+                    if let Some((payload, n)) = encode_k8s_events_to_otlp(&fresh, &cfg.service) {
+                        if sink.send_logs(payload.clone()) {
+                            metrics
+                                .k8s_events_emitted
+                                .fetch_add(n as u64, Ordering::Relaxed);
+                            for ev in &fresh {
+                                deduper.insert(ev);
+                            }
+                            deduper.save_checkpoint_atomic(&cfg.checkpoint_path);
+                        } else {
+                            // Keep batch and do NOT mark events seen until send_logs succeeds.
+                            pending = Some((payload, n, fresh));
+                            tokio::select! {
+                                changed = shutdown_rx.changed() => {
+                                    if changed.is_err() || *shutdown_rx.borrow() {
+                                        break;
+                                    }
+                                }
+                                () = tokio::time::sleep(retry_dur) => {}
+                            }
+                            continue;
                         }
                     }
                 }
+                Err(_) => {
+                    metrics.k8s_events_errors.fetch_add(1, Ordering::Relaxed);
+                }
+            }
+
+            tokio::select! {
                 changed = shutdown_rx.changed() => {
                     if changed.is_err() || *shutdown_rx.borrow() {
                         break;
                     }
                 }
+                () = tokio::time::sleep(poll_dur) => {}
+            }
+        }
+
+        // Bounded drain on shutdown: if still refused, count drop without marking events seen.
+        if let Some((payload, n, fresh)) = pending.take() {
+            let deadline = tokio::time::Instant::now() + Duration::from_millis(250);
+            let mut accepted = false;
+            while tokio::time::Instant::now() < deadline {
+                if sink.send_logs(payload.clone()) {
+                    accepted = true;
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+            if accepted {
+                metrics
+                    .k8s_events_emitted
+                    .fetch_add(n as u64, Ordering::Relaxed);
+                for ev in &fresh {
+                    deduper.insert(ev);
+                }
+                deduper.save_checkpoint_atomic(&cfg.checkpoint_path);
+            } else {
+                metrics.backpressure_drops.fetch_add(1, Ordering::Relaxed);
             }
         }
     });
@@ -3767,12 +3972,18 @@ Inter-|   Receive                                                |  Transmit
             flush_interval_ms: 25,
             ..Default::default()
         };
-        // Point cursor store at an existing directory so rename/write returns Err -> journald_errors++
+        // Point cursor store at an existing directory so rename/write returns Err -> journald_errors++.
+        // When sink rejects, ingest_journald_lines pauses reading (no drop while running) until shutdown,
+        // then exits boundedly with backpressure_drops >= 1 and without committing the refused cursor.
         let bad_store = JournaldCursorStore::new(&dir.to_string_lossy());
         let bp_sink = CaptureSink::new(false);
         let bp_metrics = Arc::new(EdgeSourcesMetrics::default());
-        let (_t1, r1) = watch::channel(false);
-        let _ = ingest_journald_lines(
+        let (t1, r1) = watch::channel(false);
+        let stop_task = tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(60)).await;
+            let _ = t1.send(true);
+        });
+        let committed_on_bp = ingest_journald_lines(
             BufReader::new(std::io::Cursor::new(big_line.as_slice())),
             &fallback_cfg,
             &(Arc::clone(&bp_sink) as Arc<dyn SourceSink>),
@@ -3781,6 +3992,8 @@ Inter-|   Receive                                                |  Transmit
             r1,
         )
         .await;
+        let _ = stop_task.await;
+        assert!(committed_on_bp.is_none());
         assert!(bp_metrics.journald_errors.load(Ordering::Relaxed) >= 1);
         assert!(bp_metrics.backpressure_drops.load(Ordering::Relaxed) >= 1);
 
@@ -4334,7 +4547,8 @@ Inter-|   Receive                                                |  Transmit
         };
         assert!(fetch_k8s_events_once(&client, &bad_tok_cfg).await.is_err());
 
-        // Spawn with backpressure sink + erroring config + pre-canceled watch
+        // Spawn with backpressure sink -> retains batch without dropping while stalled,
+        // then shuts down cleanly on cancel and counts the bounded-shutdown drop without marking seen.
         let bp_sink = CaptureSink::new(false);
         let bp_metrics = Arc::new(EdgeSourcesMetrics::default());
         let (bp_tx, bp_rx) = watch::channel(false);
@@ -4346,12 +4560,15 @@ Inter-|   Receive                                                |  Transmit
         )
         .unwrap();
         wait_until(
-            || bp_metrics.backpressure_drops.load(Ordering::Relaxed) >= 1,
+            || bp_metrics.k8s_events_polls.load(Ordering::Relaxed) >= 1,
             Duration::from_secs(2),
         )
         .await;
+        tokio::time::sleep(Duration::from_millis(60)).await;
+        assert_eq!(bp_metrics.backpressure_drops.load(Ordering::Relaxed), 0);
         let _ = bp_tx.send(true);
         bp_handle.join().await;
+        assert!(bp_metrics.backpressure_drops.load(Ordering::Relaxed) >= 1);
 
         let err_metrics = Arc::new(EdgeSourcesMetrics::default());
         let (err_tx, err_rx) = watch::channel(false);

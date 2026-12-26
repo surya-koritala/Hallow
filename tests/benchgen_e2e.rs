@@ -122,14 +122,18 @@ fn benchgen_binary_cli_runs_against_live_hallow_end_to_end() {
         .build()
         .unwrap();
 
-    // Pick a free port for benchgen's built-in sink, start Hallow pointing at it!
-    let temp = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-    let sink_addr = temp.local_addr().unwrap();
-    drop(temp);
+    // Bind GroundTruthSink directly on ephemeral port 0 and keep it open (zero bind-drop-rebind race).
+    let sink = rt
+        .block_on(GroundTruthSink::start(SocketAddr::from((
+            [127, 0, 0, 1],
+            0,
+        ))))
+        .unwrap();
+    let sink_url = format!("http://{}", sink.addr);
 
     let hallow = rt
         .block_on(server::start(bench_hallow_config(
-            sink_addr,
+            sink.addr,
             ExportProtocol::Http,
         )))
         .unwrap();
@@ -140,8 +144,8 @@ fn benchgen_binary_cli_runs_against_live_hallow_end_to_end() {
             &format!("http://{}", hallow.http_addr),
             "--protocol",
             "http",
-            "--sink-bind",
-            &sink_addr.to_string(),
+            "--sink-url",
+            &sink_url,
             "--traces",
             "200",
             "--spans-per-trace",
@@ -157,6 +161,7 @@ fn benchgen_binary_cli_runs_against_live_hallow_end_to_end() {
         .expect("run hallow-benchgen binary");
 
     rt.block_on(hallow.shutdown());
+    rt.block_on(sink.shutdown());
 
     assert!(
         output.status.success(),
@@ -179,11 +184,15 @@ fn benchgen_metrics_bomb_cli_proves_cardinality_quarantine_end_to_end() {
         ("http", ExportProtocol::Http),
         ("grpc", ExportProtocol::Grpc),
     ] {
-        let temp = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-        let sink_addr = temp.local_addr().unwrap();
-        drop(temp);
+        let sink = rt
+            .block_on(GroundTruthSink::start(SocketAddr::from((
+                [127, 0, 0, 1],
+                0,
+            ))))
+            .unwrap();
+        let sink_url = format!("http://{}", sink.addr);
 
-        let mut cfg = bench_hallow_config(sink_addr, protocol);
+        let mut cfg = bench_hallow_config(sink.addr, protocol);
         cfg.cardinality.default_max_label_cardinality = 50;
         cfg.cardinality.allowlist_keys =
             vec!["env".to_owned(), "route".to_owned(), "status".to_owned()];
@@ -202,8 +211,8 @@ fn benchgen_metrics_bomb_cli_proves_cardinality_quarantine_end_to_end() {
                 &format!("http://{target_addr}"),
                 "--protocol",
                 proto_str,
-                "--sink-bind",
-                &sink_addr.to_string(),
+                "--sink-url",
+                &sink_url,
                 "--unique-tags",
                 "4000",
                 "--bomb-metrics",
@@ -221,6 +230,7 @@ fn benchgen_metrics_bomb_cli_proves_cardinality_quarantine_end_to_end() {
             .unwrap();
 
         rt.block_on(hallow.shutdown());
+        rt.block_on(sink.shutdown());
         assert!(
             output.status.success(),
             "proto={proto_str} stderr: {}",
@@ -245,11 +255,15 @@ fn benchgen_tri_signal_cli_drives_traces_metrics_and_logs_simultaneously() {
         .build()
         .unwrap();
 
-    let temp = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-    let sink_addr = temp.local_addr().unwrap();
-    drop(temp);
+    let sink = rt
+        .block_on(GroundTruthSink::start(SocketAddr::from((
+            [127, 0, 0, 1],
+            0,
+        ))))
+        .unwrap();
+    let sink_url = format!("http://{}", sink.addr);
 
-    let mut cfg = bench_hallow_config(sink_addr, ExportProtocol::Http);
+    let mut cfg = bench_hallow_config(sink.addr, ExportProtocol::Http);
     cfg.cardinality.default_max_label_cardinality = 50;
     cfg.cardinality.allowlist_keys =
         vec!["env".to_owned(), "route".to_owned(), "status".to_owned()];
@@ -264,8 +278,8 @@ fn benchgen_tri_signal_cli_drives_traces_metrics_and_logs_simultaneously() {
             &format!("http://{}", hallow.http_addr),
             "--protocol",
             "http",
-            "--sink-bind",
-            &sink_addr.to_string(),
+            "--sink-url",
+            &sink_url,
             "--traces",
             "300",
             "--spans-per-trace",
@@ -295,6 +309,7 @@ fn benchgen_tri_signal_cli_drives_traces_metrics_and_logs_simultaneously() {
         .unwrap();
 
     rt.block_on(hallow.shutdown());
+    rt.block_on(sink.shutdown());
     assert!(
         output.status.success(),
         "stderr: {}",

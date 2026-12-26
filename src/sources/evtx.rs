@@ -6,7 +6,8 @@
 //! wire batches with zero `unsafe` code, zero external parser crates, strict bounds
 //! checks, `CRC-32` validation, recursion depth caps, and bounded output allocation.
 
-use crate::sources::{OtlpLogBatchEncoder, SourceMetrics, SourceSink};
+use crate::sources::{OtlpLogBatchEncoder, SourceMetrics, SourceSink, mini_json};
+use bytes::Bytes;
 use flate2::Crc;
 use serde::Deserialize;
 use std::collections::HashMap;
@@ -51,6 +52,8 @@ pub struct EvtxSourceConfig {
     pub max_file_bytes: usize,
     /// Emit existing records on first scan (`true`) or tail only new records (`false`).
     pub read_from_beginning: bool,
+    /// Optional atomic checkpoint file persisting last accepted `record_id` per `.evtx` file.
+    pub checkpoint_path: String,
 }
 
 impl Default for EvtxSourceConfig {
@@ -63,6 +66,7 @@ impl Default for EvtxSourceConfig {
             batch_max_records: 256,
             max_file_bytes: 128 * 1024 * 1024,
             read_from_beginning: true,
+            checkpoint_path: String::new(),
         }
     }
 }
@@ -1205,28 +1209,133 @@ fn discover_evtx_files(paths: &[String]) -> Vec<PathBuf> {
     out
 }
 
-fn flush_evtx_encoder(
-    enc: &mut OtlpLogBatchEncoder,
+fn load_evtx_checkpoints(path: &str) -> HashMap<PathBuf, u64> {
+    let mut map = HashMap::new();
+    if path.trim().is_empty() {
+        return map;
+    }
+    let Ok(raw) = std::fs::read(path) else {
+        return map;
+    };
+    let _ = mini_json::for_each_object_field(&raw, |k, v| {
+        if let Ok(id) = mini_json::value_as_string(v).parse::<u64>() {
+            map.insert(PathBuf::from(k), id);
+        }
+    });
+    map
+}
+
+fn save_evtx_checkpoints_atomic(path: &str, map: &HashMap<PathBuf, u64>) {
+    if path.trim().is_empty() {
+        return;
+    }
+    let mut entries: Vec<(String, u64)> = map
+        .iter()
+        .map(|(k, &v)| (k.to_string_lossy().into_owned(), v))
+        .collect();
+    entries.sort_by(|a, b| a.0.cmp(&b.0));
+    let mut out = String::from("{");
+    for (i, (k, v)) in entries.iter().enumerate() {
+        if i > 0 {
+            out.push(',');
+        }
+        let esc = k.replace('\\', "\\\\").replace('"', "\\\"");
+        let _ = write!(out, "\"{esc}\":{v}");
+    }
+    out.push('}');
+    if let Some(parent) = Path::new(path).parent()
+        && !parent.as_os_str().is_empty()
+    {
+        let _ = std::fs::create_dir_all(parent);
+    }
+    let tmp = format!("{path}.tmp");
+    if std::fs::write(&tmp, out.as_bytes()).is_ok() {
+        let _ = std::fs::rename(&tmp, path);
+    }
+}
+
+struct PendingEvtxBatch {
+    payload: Bytes,
+    count: u64,
+    path: PathBuf,
+    max_record_id: u64,
+}
+
+fn drain_pending_evtx(
+    pending: &mut Option<PendingEvtxBatch>,
+    last_record_ids: &mut HashMap<PathBuf, u64>,
+    checkpoint_path: &str,
     sink: &Arc<dyn SourceSink>,
     metrics: &Arc<SourceMetrics>,
-) {
-    if let Some((batch, count)) = enc.finish() {
-        let n = u64::try_from(count).unwrap_or(u64::MAX);
-        if sink.send_logs(batch) {
-            metrics.wef_events.fetch_add(n, Ordering::Relaxed);
-        } else {
-            metrics.backpressure_drops.fetch_add(n, Ordering::Relaxed);
-        }
+) -> bool {
+    let Some(ref p) = *pending else {
+        return true;
+    };
+    if sink.send_logs(p.payload.clone()) {
+        let done = pending.take().unwrap_or(PendingEvtxBatch {
+            payload: Bytes::new(),
+            count: 0,
+            path: PathBuf::new(),
+            max_record_id: 0,
+        });
+        metrics.wef_events.fetch_add(done.count, Ordering::Relaxed);
+        last_record_ids.insert(done.path, done.max_record_id);
+        save_evtx_checkpoints_atomic(checkpoint_path, last_record_ids);
+        true
+    } else {
+        false
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn send_or_hold_evtx_batch(
+    enc: &mut OtlpLogBatchEncoder,
+    path: &Path,
+    batch_max_id: u64,
+    pending: &mut Option<PendingEvtxBatch>,
+    last_record_ids: &mut HashMap<PathBuf, u64>,
+    checkpoint_path: &str,
+    sink: &Arc<dyn SourceSink>,
+    metrics: &Arc<SourceMetrics>,
+) -> bool {
+    let Some((batch, count)) = enc.finish() else {
+        return true;
+    };
+    let n = u64::try_from(count).unwrap_or(u64::MAX);
+    if sink.send_logs(batch.clone()) {
+        metrics.wef_events.fetch_add(n, Ordering::Relaxed);
+        last_record_ids.insert(path.to_path_buf(), batch_max_id);
+        save_evtx_checkpoints_atomic(checkpoint_path, last_record_ids);
+        true
+    } else {
+        *pending = Some(PendingEvtxBatch {
+            payload: batch,
+            count: n,
+            path: path.to_path_buf(),
+            max_record_id: batch_max_id,
+        });
+        false
     }
 }
 
 fn poll_evtx_once(
     cfg: &EvtxSourceConfig,
     last_record_ids: &mut HashMap<PathBuf, u64>,
+    pending: &mut Option<PendingEvtxBatch>,
     enc: &mut OtlpLogBatchEncoder,
     sink: &Arc<dyn SourceSink>,
     metrics: &Arc<SourceMetrics>,
-) {
+) -> bool {
+    if !drain_pending_evtx(
+        pending,
+        last_record_ids,
+        &cfg.checkpoint_path,
+        sink,
+        metrics,
+    ) {
+        return false;
+    }
+
     let batch_max = cfg.batch_max_records.max(1);
     let max_bytes =
         u64::try_from(cfg.max_file_bytes.max(EVTX_FILE_HEADER_SIZE)).unwrap_or(u64::MAX);
@@ -1243,50 +1352,68 @@ fn poll_evtx_once(
         let Ok(raw) = std::fs::read(&path) else {
             continue;
         };
-        let Ok(records) = parse_evtx_file_bytes(&raw) else {
+        let Ok(mut records) = parse_evtx_file_bytes(&raw) else {
             metrics.rejected_bad_payload.fetch_add(1, Ordering::Relaxed);
             continue;
         };
+        records.sort_by_key(|r| r.record_id);
 
-        let Some(&last_seen) = last_record_ids.get(&path) else {
+        let last_seen = if let Some(&seen) = last_record_ids.get(&path) {
+            seen
+        } else if !cfg.read_from_beginning {
             let max_id = records.iter().map(|r| r.record_id).max().unwrap_or(0);
-            if !cfg.read_from_beginning {
-                last_record_ids.insert(path, max_id);
-                continue;
-            }
-            let fp = path.to_string_lossy();
-            for rec in &records {
-                encode_evtx_record(rec, &cfg.default_service, Some(&fp), enc);
-                if enc.len() >= batch_max {
-                    flush_evtx_encoder(enc, sink, metrics);
-                }
-            }
             last_record_ids.insert(path, max_id);
+            save_evtx_checkpoints_atomic(&cfg.checkpoint_path, last_record_ids);
             continue;
+        } else {
+            0
         };
 
         let fp = path.to_string_lossy();
-        let mut newest = last_seen;
+        let mut batch_max_id = last_seen;
         for rec in &records {
             if rec.record_id > last_seen {
                 encode_evtx_record(rec, &cfg.default_service, Some(&fp), enc);
-                newest = newest.max(rec.record_id);
-                if enc.len() >= batch_max {
-                    flush_evtx_encoder(enc, sink, metrics);
+                batch_max_id = batch_max_id.max(rec.record_id);
+                if enc.len() >= batch_max
+                    && !send_or_hold_evtx_batch(
+                        enc,
+                        &path,
+                        batch_max_id,
+                        pending,
+                        last_record_ids,
+                        &cfg.checkpoint_path,
+                        sink,
+                        metrics,
+                    )
+                {
+                    return false;
                 }
             }
         }
-        if newest > last_seen {
-            last_record_ids.insert(path, newest);
+        if !enc.is_empty()
+            && !send_or_hold_evtx_batch(
+                enc,
+                &path,
+                batch_max_id,
+                pending,
+                last_record_ids,
+                &cfg.checkpoint_path,
+                sink,
+                metrics,
+            )
+        {
+            return false;
         }
     }
-    flush_evtx_encoder(enc, sink, metrics);
+    true
 }
 
 /// Spawn the continuous binary Windows Event Log (`.evtx`) file and directory tailer.
 ///
 /// Polls configured `.evtx` files/directories at `poll_interval_ms` (clamped `50..=60_000`),
-/// tracks the highest seen `record_id` per file, emits only newly arrived records into `sink`,
+/// tracks the highest accepted `record_id` per file (retaining refused batches and pausing reads
+/// on backpressure so `last_record_ids` only advances after `sink.send_logs` succeeds),
 /// and exits cleanly on `shutdown_rx`.
 ///
 /// # Errors
@@ -1310,15 +1437,45 @@ pub fn spawn_evtx_source(
     let cfg_owned = cfg.clone();
     let task = tokio::spawn(async move {
         let poll_dur = Duration::from_millis(cfg_owned.poll_interval_ms.clamp(50, 60_000));
-        let mut last_record_ids: HashMap<PathBuf, u64> = HashMap::new();
+        let retry_dur = poll_dur.min(Duration::from_millis(25));
+        let mut last_record_ids = load_evtx_checkpoints(&cfg_owned.checkpoint_path);
+        let mut pending: Option<PendingEvtxBatch> = None;
         let mut enc = OtlpLogBatchEncoder::new("hallow.evtx");
 
         while !*shutdown_rx.borrow() {
-            poll_evtx_once(&cfg_owned, &mut last_record_ids, &mut enc, &sink, &metrics);
+            let ok = poll_evtx_once(
+                &cfg_owned,
+                &mut last_record_ids,
+                &mut pending,
+                &mut enc,
+                &sink,
+                &metrics,
+            );
+            let wait = if ok { poll_dur } else { retry_dur };
             tokio::select! {
                 _ = shutdown_rx.changed() => break,
-                () = tokio::time::sleep(poll_dur) => {}
+                () = tokio::time::sleep(wait) => {}
             }
+        }
+
+        // Bounded drain on shutdown: if still refused, count drop and leave checkpoint unadvanced.
+        let deadline = tokio::time::Instant::now() + Duration::from_millis(250);
+        while pending.is_some() && tokio::time::Instant::now() < deadline {
+            if drain_pending_evtx(
+                &mut pending,
+                &mut last_record_ids,
+                &cfg_owned.checkpoint_path,
+                &sink,
+                &metrics,
+            ) {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        if let Some(leftover) = pending.take() {
+            metrics
+                .backpressure_drops
+                .fetch_add(leftover.count, Ordering::Relaxed);
         }
     });
 
@@ -2288,6 +2445,7 @@ mod tests {
             batch_max_records: 1,
             max_file_bytes: 16 * 1024 * 1024,
             read_from_beginning: true,
+            checkpoint_path: String::new(),
         };
         let handle = spawn_evtx_source(
             &cfg,
@@ -2335,7 +2493,8 @@ mod tests {
         }
         assert_eq!(metrics.wef_events.load(Ordering::Relaxed), 2);
 
-        // Verify backpressure drop & corrupt file rejection counters
+        // Verify backpressure retains record 3 without dropping while running, delivers once
+        // recovered, and still rejects corrupt files cleanly.
         sink.reject.store(true, Ordering::Relaxed);
         let mut c3 = ChunkBuilder::new();
         let _ = c3.add_templated_event(
@@ -2361,14 +2520,25 @@ mod tests {
         std::fs::write(&corrupt_path, vec![0xFFu8; EVTX_FILE_HEADER_SIZE]).unwrap();
 
         let deadline3 = tokio::time::Instant::now() + Duration::from_secs(3);
-        while (metrics.backpressure_drops.load(Ordering::Relaxed) < 1
-            || metrics.rejected_bad_payload.load(Ordering::Relaxed) < 1)
+        while metrics.rejected_bad_payload.load(Ordering::Relaxed) < 1
             && tokio::time::Instant::now() < deadline3
         {
             tokio::time::sleep(Duration::from_millis(20)).await;
         }
-        assert!(metrics.backpressure_drops.load(Ordering::Relaxed) >= 1);
         assert!(metrics.rejected_bad_payload.load(Ordering::Relaxed) >= 1);
+        // Record 3 must not be dropped while stalled
+        assert_eq!(metrics.wef_events.load(Ordering::Relaxed), 2);
+        assert_eq!(metrics.backpressure_drops.load(Ordering::Relaxed), 0);
+        // Unblock sink -> record 3 delivers with 0 loss!
+        sink.reject.store(false, Ordering::Relaxed);
+        let deadline_recover = tokio::time::Instant::now() + Duration::from_secs(3);
+        while metrics.wef_events.load(Ordering::Relaxed) < 3
+            && tokio::time::Instant::now() < deadline_recover
+        {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        assert_eq!(metrics.wef_events.load(Ordering::Relaxed), 3);
+        assert_eq!(metrics.backpressure_drops.load(Ordering::Relaxed), 0);
 
         let _ = tx.send(true);
         handle.join().await;

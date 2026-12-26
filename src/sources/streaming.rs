@@ -26,7 +26,7 @@ use object_store::path::Path as ObjPath;
 use object_store::{ObjectStore, ObjectStoreExt};
 use ring::{digest, hmac};
 use serde::Deserialize;
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::fmt::Write as _;
 use std::io::{Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
@@ -1849,24 +1849,77 @@ struct CachedFileMeta {
 }
 
 struct TailWorkerState {
+    /// Current read position per file (advances as bytes are decoded into `enc`/`pending`).
     cursors: HashMap<String, FileCursor>,
+    /// Durable checkpoint position per file; updated ONLY after every batch read up to
+    /// `cursors` has been accepted by `SourceSink::send_logs`.
+    committed_cursors: HashMap<String, FileCursor>,
     assemblers: HashMap<String, MultilineAssembler>,
     cri_assemblers: HashMap<String, crate::sources::edge::CriPartialAssembler>,
     meta_cache: HashMap<String, CachedFileMeta>,
     read_buf: Vec<u8>,
     enc: OtlpLogBatchEncoder,
+    /// Encoded batches refused by the sink; retained and retried in FIFO order while reading pauses.
+    pending: VecDeque<(Bytes, usize)>,
 }
 
 impl TailWorkerState {
     fn new() -> Self {
         Self {
             cursors: HashMap::new(),
+            committed_cursors: HashMap::new(),
             assemblers: HashMap::new(),
             cri_assemblers: HashMap::new(),
             meta_cache: HashMap::new(),
             read_buf: Vec::new(),
             enc: OtlpLogBatchEncoder::new("hallow.source.files"),
+            pending: VecDeque::new(),
         }
+    }
+
+    fn has_pending(&self) -> bool {
+        !self.pending.is_empty()
+    }
+
+    fn sync_committed_if_drained(&mut self) {
+        if self.pending.is_empty() && self.enc.is_empty() {
+            self.committed_cursors.clone_from(&self.cursors);
+        }
+    }
+
+    fn drain_pending(&mut self, sink: &Arc<dyn SourceSink>, metrics: &Arc<SourceMetrics>) -> bool {
+        while let Some((payload, n)) = self.pending.front() {
+            if sink.send_logs(payload.clone()) {
+                let count = *n;
+                self.pending.pop_front();
+                metrics
+                    .file_lines
+                    .fetch_add(count as u64, Ordering::Relaxed);
+            } else {
+                return false;
+            }
+        }
+        self.sync_committed_if_drained();
+        true
+    }
+
+    fn flush_or_queue(&mut self, sink: &Arc<dyn SourceSink>, metrics: &Arc<SourceMetrics>) -> bool {
+        if !self.drain_pending(sink, metrics) {
+            if let Some(pair) = self.enc.finish() {
+                self.pending.push_back(pair);
+            }
+            return false;
+        }
+        if let Some((payload, n)) = self.enc.finish() {
+            if sink.send_logs(payload.clone()) {
+                metrics.file_lines.fetch_add(n as u64, Ordering::Relaxed);
+            } else {
+                self.pending.push_back((payload, n));
+                return false;
+            }
+        }
+        self.sync_committed_if_drained();
+        true
     }
 }
 
@@ -1936,13 +1989,15 @@ fn ensure_file_registered(
             .insert(key.to_owned(), CachedFileMeta { pod_meta, service });
     }
     if !state.cursors.contains_key(key) {
-        state.cursors.insert(
-            key.to_owned(),
-            FileCursor {
-                inode: ino,
-                offset: if cfg.start_at_beginning { 0 } else { len },
-            },
-        );
+        let init = FileCursor {
+            inode: ino,
+            offset: if cfg.start_at_beginning { 0 } else { len },
+        };
+        state.cursors.insert(key.to_owned(), init);
+        state
+            .committed_cursors
+            .entry(key.to_owned())
+            .or_insert(init);
     }
     if !state.cri_assemblers.contains_key(key) {
         let cri_cap = cfg.cri_max_partial_bytes.clamp(1024, MAX_TAIL_LINE_BYTES);
@@ -1991,6 +2046,7 @@ fn process_single_lines(
     ctx: &TailEmitCtx<'_>,
     cri: &mut crate::sources::edge::CriPartialAssembler,
     enc: &mut OtlpLogBatchEncoder,
+    pending: &mut VecDeque<(Bytes, usize)>,
 ) -> (u64, u64) {
     let mut unwrapped = 0u64;
     let mut partials = 0u64;
@@ -2020,7 +2076,7 @@ fn process_single_lines(
                 if let Some(s) = ctx.sink
                     && enc.len() >= ctx.batch_max
                 {
-                    flush_tail_enc(enc, s, ctx.metrics);
+                    flush_or_queue_tail_enc(enc, pending, s, ctx.metrics);
                 }
             }
         });
@@ -2029,7 +2085,7 @@ fn process_single_lines(
             if let Some(s) = ctx.sink
                 && enc.len() >= ctx.batch_max
             {
-                flush_tail_enc(enc, s, ctx.metrics);
+                flush_or_queue_tail_enc(enc, pending, s, ctx.metrics);
             }
         }
     }
@@ -2042,6 +2098,7 @@ fn process_multiline_lines(
     cri: &mut crate::sources::edge::CriPartialAssembler,
     ml: &mut MultilineAssembler,
     enc: &mut OtlpLogBatchEncoder,
+    pending: &mut VecDeque<(Bytes, usize)>,
 ) -> (u64, u64) {
     let mut unwrapped = 0u64;
     let mut partials = 0u64;
@@ -2069,7 +2126,7 @@ fn process_multiline_lines(
                     if let Some(s) = ctx.sink
                         && enc.len() >= ctx.batch_max
                     {
-                        flush_tail_enc(enc, s, ctx.metrics);
+                        flush_or_queue_tail_enc(enc, pending, s, ctx.metrics);
                     }
                 }
             });
@@ -2081,7 +2138,7 @@ fn process_multiline_lines(
                     if let Some(s) = ctx.sink
                         && enc.len() >= ctx.batch_max
                     {
-                        flush_tail_enc(enc, s, ctx.metrics);
+                        flush_or_queue_tail_enc(enc, pending, s, ctx.metrics);
                     }
                 }
             });
@@ -2097,6 +2154,12 @@ fn tail_file_once(
     sink: Option<&Arc<dyn SourceSink>>,
     metrics: &Arc<SourceMetrics>,
 ) -> bool {
+    if let Some(s) = sink
+        && state.has_pending()
+        && !state.drain_pending(s, metrics)
+    {
+        return false;
+    }
     let Ok(meta) = std::fs::metadata(path) else {
         return false;
     };
@@ -2136,7 +2199,7 @@ fn tail_file_once(
                 if let Some(s) = sink
                     && state.enc.len() >= batch_max
                 {
-                    flush_tail_enc(&mut state.enc, s, metrics);
+                    flush_or_queue_tail_enc(&mut state.enc, &mut state.pending, s, metrics);
                 }
             }
         });
@@ -2150,14 +2213,16 @@ fn tail_file_once(
         entry.offset = 0;
         rotated = true;
     }
-    if len == entry.offset {
+    let cur_offset = entry.offset;
+    if len == cur_offset || !state.pending.is_empty() {
+        state.sync_committed_if_drained();
         return rotated;
     }
 
-    let Some(complete_len) = read_tail_chunk(path, entry.offset, len, &mut state.read_buf) else {
+    let Some(complete_len) = read_tail_chunk(path, cur_offset, len, &mut state.read_buf) else {
         return rotated;
     };
-    entry.offset = entry.offset.saturating_add(complete_len as u64);
+    entry.offset = cur_offset.saturating_add(complete_len as u64);
     let complete = &state.read_buf[..complete_len];
     let ctx = TailEmitCtx {
         key,
@@ -2171,9 +2236,9 @@ fn tail_file_once(
     let (unwrapped, partials) = if cfg.multiline
         && let Some(ml) = state.assemblers.get_mut(key)
     {
-        process_multiline_lines(complete, &ctx, cri, ml, &mut state.enc)
+        process_multiline_lines(complete, &ctx, cri, ml, &mut state.enc, &mut state.pending)
     } else {
-        process_single_lines(complete, &ctx, cri, &mut state.enc)
+        process_single_lines(complete, &ctx, cri, &mut state.enc, &mut state.pending)
     };
     if unwrapped > 0 {
         metrics
@@ -2187,6 +2252,7 @@ fn tail_file_once(
             .cri_partials_reassembled
             .fetch_add(partials, Ordering::Relaxed);
     }
+    state.sync_committed_if_drained();
     true
 }
 
@@ -2196,6 +2262,9 @@ fn flush_idle_worker(
     sink: &Arc<dyn SourceSink>,
     metrics: &Arc<SourceMetrics>,
 ) {
+    if !state.drain_pending(sink, metrics) {
+        return;
+    }
     for (path_key, ml) in &mut state.assemblers {
         let (svc_bytes, pod_meta) = if let Some(cached) = state.meta_cache.get(path_key) {
             (cached.service.as_bytes(), cached.pod_meta.as_ref())
@@ -2216,7 +2285,7 @@ fn flush_idle_worker(
             }
         });
     }
-    flush_tail_enc(&mut state.enc, sink, metrics);
+    let _ = state.flush_or_queue(sink, metrics);
 }
 
 fn flush_shutdown_worker(
@@ -2286,11 +2355,29 @@ impl TailWorkerPool {
             };
             let w = self.workers[shard].get_or_insert_with(TailWorkerState::new);
             if let Some(saved) = self.unclaimed_cursors.remove(key.as_ref()) {
-                w.cursors.insert(key.into_owned(), saved);
+                w.cursors.insert(key.as_ref().to_owned(), saved);
+                w.committed_cursors.insert(key.into_owned(), saved);
             }
             buckets[shard].push(f.clone());
         }
         buckets
+    }
+
+    fn has_pending(&self) -> bool {
+        self.workers
+            .iter()
+            .flatten()
+            .any(TailWorkerState::has_pending)
+    }
+
+    fn drain_pending(&mut self, sink: &Arc<dyn SourceSink>, metrics: &Arc<SourceMetrics>) -> bool {
+        let mut all_ok = true;
+        for w in self.workers.iter_mut().flatten() {
+            if !w.drain_pending(sink, metrics) {
+                all_ok = false;
+            }
+        }
+        all_ok
     }
 
     async fn run_pass(
@@ -2307,11 +2394,15 @@ impl TailWorkerPool {
             let w0 = self.workers[0].get_or_insert_with(TailWorkerState::new);
             if !self.unclaimed_cursors.is_empty() {
                 for (k, v) in self.unclaimed_cursors.drain() {
-                    w0.cursors.entry(k).or_insert(v);
+                    w0.cursors.entry(k.clone()).or_insert(v);
+                    w0.committed_cursors.entry(k).or_insert(v);
                 }
             }
             let mut made_progress = false;
             for f in files {
+                if w0.has_pending() {
+                    break;
+                }
                 if tail_file_once(f, cfg, w0, Some(sink), metrics) {
                     made_progress = true;
                 }
@@ -2373,7 +2464,7 @@ impl TailWorkerPool {
 
     fn flush_encoders(&mut self, sink: &Arc<dyn SourceSink>, metrics: &Arc<SourceMetrics>) {
         for w in self.workers.iter_mut().flatten() {
-            flush_tail_enc(&mut w.enc, sink, metrics);
+            let _ = w.flush_or_queue(sink, metrics);
         }
     }
 
@@ -2399,6 +2490,21 @@ impl TailWorkerPool {
         }
     }
 
+    fn record_shutdown_unflushed(&mut self, metrics: &Arc<SourceMetrics>) {
+        let mut remaining = 0u64;
+        for w in self.workers.iter_mut().flatten() {
+            if !w.pending.is_empty() {
+                remaining = remaining.saturating_add(w.pending.len() as u64);
+                w.pending.clear();
+            }
+        }
+        if remaining > 0 {
+            metrics
+                .backpressure_drops
+                .fetch_add(remaining, Ordering::Relaxed);
+        }
+    }
+
     fn save_checkpoints(&self, checkpoint_path: &str) {
         if checkpoint_path.trim().is_empty() {
             return;
@@ -2407,12 +2513,12 @@ impl TailWorkerPool {
             && self.unclaimed_cursors.is_empty()
             && let Some(Some(w0)) = self.workers.first()
         {
-            save_checkpoints_atomic(checkpoint_path, &w0.cursors);
+            save_checkpoints_atomic(checkpoint_path, &w0.committed_cursors);
             return;
         }
         let mut merged = self.unclaimed_cursors.clone();
         for w in self.workers.iter().flatten() {
-            for (k, &v) in &w.cursors {
+            for (k, &v) in &w.committed_cursors {
                 merged.insert(k.clone(), v);
             }
         }
@@ -2443,6 +2549,7 @@ pub fn spawn_file_tail_source(
 
     let task = tokio::spawn(async move {
         let poll_dur = Duration::from_millis(cfg.poll_interval_ms.clamp(20, 10_000));
+        let retry_dur = poll_dur.min(Duration::from_millis(25));
         let mut pool = TailWorkerPool::new(&cfg);
         let mut files = expand_watch_paths(&cfg.paths);
         let mut uncheckpointed = false;
@@ -2453,7 +2560,28 @@ pub fn spawn_file_tail_source(
             if *shutdown_rx.borrow() {
                 break;
             }
+            if pool.has_pending() {
+                if !pool.drain_pending(&sink, &metrics) {
+                    tokio::select! {
+                        _ = shutdown_rx.changed() => break,
+                        () = tokio::time::sleep(retry_dur) => {}
+                    }
+                    continue;
+                }
+                pool.save_checkpoints(&cfg.checkpoint_path);
+                uncheckpointed = false;
+                chunks_since_ckpt = 0;
+                last_ckpt = Instant::now();
+            }
             let made_progress = pool.run_pass(&files, &cfg, &sink, &metrics).await;
+            if pool.has_pending() {
+                uncheckpointed = true;
+                tokio::select! {
+                    _ = shutdown_rx.changed() => break,
+                    () = tokio::time::sleep(retry_dur) => {}
+                }
+                continue;
+            }
             if made_progress {
                 uncheckpointed = true;
                 chunks_since_ckpt += 1;
@@ -2462,7 +2590,7 @@ pub fn spawn_file_tail_source(
                 {
                     pool.flush_encoders(&sink, &metrics);
                     pool.save_checkpoints(&cfg.checkpoint_path);
-                    uncheckpointed = false;
+                    uncheckpointed = pool.has_pending();
                     chunks_since_ckpt = 0;
                     last_ckpt = Instant::now();
                     files = expand_watch_paths(&cfg.paths);
@@ -2473,6 +2601,14 @@ pub fn spawn_file_tail_source(
 
             // Idle flush of buffered multiline stack traces and any trailing < batch_max records.
             pool.flush_idle(&cfg.default_service, &sink, &metrics);
+            if pool.has_pending() {
+                uncheckpointed = true;
+                tokio::select! {
+                    _ = shutdown_rx.changed() => break,
+                    () = tokio::time::sleep(retry_dur) => {}
+                }
+                continue;
+            }
             if uncheckpointed {
                 pool.save_checkpoints(&cfg.checkpoint_path);
                 uncheckpointed = false;
@@ -2486,24 +2622,34 @@ pub fn spawn_file_tail_source(
             files = expand_watch_paths(&cfg.paths);
         }
 
-        // Final CRI partial + multiline flush & checkpoint commit on shutdown.
+        // Bounded final flush & checkpoint commit on shutdown (committed_cursors only advances
+        // for batches accepted by sink; any still-pending batch leaves checkpoint at last safe offset).
         pool.flush_shutdown(&cfg.default_service, &sink, &metrics);
+        let deadline = tokio::time::Instant::now() + Duration::from_millis(250);
+        while pool.has_pending() && tokio::time::Instant::now() < deadline {
+            if pool.drain_pending(&sink, &metrics) {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        pool.record_shutdown_unflushed(&metrics);
         pool.save_checkpoints(&cfg.checkpoint_path);
     });
 
     Ok(FileTailHandle { task: Some(task) })
 }
 
-fn flush_tail_enc(
+fn flush_or_queue_tail_enc(
     enc: &mut OtlpLogBatchEncoder,
+    pending: &mut VecDeque<(Bytes, usize)>,
     sink: &Arc<dyn SourceSink>,
     metrics: &Arc<SourceMetrics>,
 ) {
     if let Some((payload, n)) = enc.finish() {
-        if sink.send_logs(payload) {
+        if pending.is_empty() && sink.send_logs(payload.clone()) {
             metrics.file_lines.fetch_add(n as u64, Ordering::Relaxed);
         } else {
-            metrics.backpressure_drops.fetch_add(1, Ordering::Relaxed);
+            pending.push_back((payload, n));
         }
     }
 }
@@ -3183,12 +3329,19 @@ mod tests {
         assert!(tail_file_once(&p, &cfg, &mut state, None, &metrics));
         assert_eq!(state.enc.len(), 2);
 
-        flush_tail_enc(
-            &mut state.enc,
-            &(Arc::new(RejectSink) as Arc<dyn SourceSink>),
-            &metrics,
+        // Refused batch is retained in pending (never thrown away) and committed_cursors stays at 0
+        assert!(!state.flush_or_queue(&(Arc::new(RejectSink) as Arc<dyn SourceSink>), &metrics));
+        assert!(state.has_pending());
+        assert_eq!(
+            state.committed_cursors[&p.to_string_lossy().into_owned()].offset,
+            0
         );
-        assert_eq!(metrics.backpressure_drops.load(Ordering::Relaxed), 1);
+        // Once sink recovers, pending drains cleanly and committed_cursors advances
+        let ok_sink = Arc::new(CaptureSink::default());
+        assert!(state.drain_pending(&(Arc::clone(&ok_sink) as Arc<dyn SourceSink>), &metrics));
+        assert!(!state.has_pending());
+        assert_eq!(metrics.file_lines.load(Ordering::Relaxed), 2);
+        assert!(state.committed_cursors[&p.to_string_lossy().into_owned()].offset > 0);
 
         // 3b. Recursive `**` globbing + CRI partial reassembly + Docker JSON + K8s pod path metadata
         let pod_dir = dir.join("var/log/pods/prod_payments-7d9_abc12345/app");

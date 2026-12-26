@@ -706,6 +706,76 @@ impl SinkState {
         out.push_str("}}");
         out
     }
+
+    fn render_snapshot_text(&self) -> String {
+        let mut out = String::with_capacity(512);
+        let _ = writeln!(out, "received_spans={}", self.spans.load(Ordering::Relaxed));
+        let _ = writeln!(
+            out,
+            "received_trace_batches={}",
+            self.trace_batches.load(Ordering::Relaxed)
+        );
+        let _ = writeln!(
+            out,
+            "received_metric_batches={}",
+            self.metric_batches.load(Ordering::Relaxed)
+        );
+        let _ = writeln!(
+            out,
+            "received_metric_datapoints={}",
+            self.metric_datapoints.load(Ordering::Relaxed)
+        );
+        let _ = writeln!(
+            out,
+            "received_metric_overflow_attrs={}",
+            self.metric_overflow_attrs.load(Ordering::Relaxed)
+        );
+        let _ = writeln!(
+            out,
+            "received_healthy_metric_datapoints={}",
+            self.healthy_metric_datapoints.load(Ordering::Relaxed)
+        );
+        let _ = writeln!(
+            out,
+            "received_log_batches={}",
+            self.log_batches.load(Ordering::Relaxed)
+        );
+        let _ = writeln!(
+            out,
+            "received_log_records={}",
+            self.log_records.load(Ordering::Relaxed)
+        );
+        let _ = writeln!(
+            out,
+            "received_log_bytes={}",
+            self.log_bytes.load(Ordering::Relaxed)
+        );
+        let _ = writeln!(
+            out,
+            "raw_pii_leaks={}",
+            self.raw_pii_leaks.load(Ordering::Relaxed)
+        );
+        let _ = writeln!(
+            out,
+            "first_receipt_ns={}",
+            self.first_receipt_ns.load(Ordering::Relaxed)
+        );
+        let _ = writeln!(
+            out,
+            "last_receipt_ns={}",
+            self.last_receipt_ns.load(Ordering::Relaxed)
+        );
+        if let Ok(ids) = self.trace_ids.lock() {
+            for tid in ids.iter() {
+                out.push_str("trace_id=");
+                for b in tid {
+                    let _ = write!(out, "{b:02x}");
+                }
+                out.push('\n');
+            }
+        }
+        out
+    }
 }
 
 fn push_json_escaped(out: &mut String, s: &str) {
@@ -1067,6 +1137,18 @@ async fn handle_sink_request(
         *resp.status_mut() = StatusCode::OK;
         resp.headers_mut()
             .insert(CONTENT_TYPE, HeaderValue::from_static("application/json"));
+        return Ok(resp);
+    }
+    if path == "/_bench_snapshot" {
+        let _ = req.into_body().collect().await;
+        let body = state.render_snapshot_text();
+        let mut resp = Response::new(SinkGrpcOk {
+            data: Some(Bytes::from(body)),
+            trailers: None,
+        });
+        *resp.status_mut() = StatusCode::OK;
+        resp.headers_mut()
+            .insert(CONTENT_TYPE, HeaderValue::from_static("text/plain"));
         return Ok(resp);
     }
     if path == "/_bench_reset" {
@@ -2180,6 +2262,16 @@ pub async fn run_tri_signal_compressed(
     sink: Option<&GroundTruthSink>,
     drain_wait_ms: u64,
 ) -> TriSignalReport {
+    run_tri_signal_compressed_with_url(params, compression, sink, "", drain_wait_ms).await
+}
+
+async fn run_tri_signal_compressed_with_url(
+    params: &TriSignalParams,
+    compression: BenchCompression,
+    sink: Option<&GroundTruthSink>,
+    sink_url: &str,
+    drain_wait_ms: u64,
+) -> TriSignalReport {
     let PreparedBatches {
         batches: trace_pairs,
         error_ids,
@@ -2235,10 +2327,18 @@ pub async fn run_tri_signal_compressed(
         .unwrap_or(1)
         .max(1);
 
-    if sink.is_some() && drain_wait_ms > 0 {
+    if (sink.is_some() || !sink_url.trim().is_empty()) && drain_wait_ms > 0 {
         tokio::time::sleep(Duration::from_millis(drain_wait_ms)).await;
     }
-    let snap = sink.map_or_else(empty_sink_snapshot, GroundTruthSink::snapshot);
+    let snap = if let Some(s) = sink {
+        s.snapshot()
+    } else if !sink_url.trim().is_empty() {
+        fetch_bench_snapshot(sink_url)
+            .await
+            .unwrap_or_else(empty_sink_snapshot)
+    } else {
+        empty_sink_snapshot()
+    };
     t_lats.sort_unstable();
     m_lats.sort_unstable();
     l_lats.sort_unstable();
@@ -2543,7 +2643,7 @@ where
                 )
                 .await?;
                 let generated = run_load_compressed(&params, compression).await;
-                let snap = finish_optional_sink(sink, cli.drain_wait_ms).await;
+                let snap = finish_optional_sink_or_url(sink, &cli.sink_url, cli.drain_wait_ms).await;
                 Some((build_report(&params, generated, &snap).to_json(), ExitCode::SUCCESS))
             })
         }
@@ -2567,7 +2667,7 @@ where
                 )
                 .await?;
                 let generated = run_metrics_bomb_compressed(&params, compression).await;
-                let snap = finish_optional_sink(sink, cli.drain_wait_ms).await;
+                let snap = finish_optional_sink_or_url(sink, &cli.sink_url, cli.drain_wait_ms).await;
                 Some((
                     build_metrics_bomb_report(&params, generated, &snap).to_json(),
                     ExitCode::SUCCESS,
@@ -2585,10 +2685,11 @@ where
                     stderr,
                 )
                 .await?;
-                let report = run_tri_signal_compressed(
+                let report = run_tri_signal_compressed_with_url(
                     &params,
                     compression,
                     sink.as_ref(),
+                    &cli.sink_url,
                     cli.drain_wait_ms,
                 )
                 .await;
@@ -2847,7 +2948,7 @@ where
                 stderr,
             )
             .await?;
-            let snap = finish_optional_sink(sink, cli.drain_wait_ms).await;
+            let snap = finish_optional_sink_or_url(sink, "", cli.drain_wait_ms).await;
             Some((
                 format!(
                     "{{\n  \"mode\": \"sink\",\n  \"spans\": {},\n  \"trace_batches\": {},\n  \"metric_batches\": {},\n  \"metric_datapoints\": {},\n  \"log_batches\": {},\n  \"log_records\": {},\n  \"log_bytes\": {},\n  \"raw_pii_leaks\": {},\n  \"first_receipt_ns\": {},\n  \"last_receipt_ns\": {}\n}}",
@@ -2938,7 +3039,11 @@ pub async fn run_syslog_tcp_bench(
     if sink.is_some() && drain_wait_ms > 0 {
         tokio::time::sleep(Duration::from_millis(drain_wait_ms)).await;
     }
-    let snap = sink.map_or_else(empty_sink_snapshot, GroundTruthSink::snapshot);
+    let snap = if let Some(s) = sink {
+        s.snapshot()
+    } else {
+        empty_sink_snapshot()
+    };
     let rate = (total_records as f64) / (elapsed_ms as f64 / 1000.0);
     format!(
         "{{\n  \"mode\": \"syslog-tcp\",\n  \"total_records_sent\": {total_records},\n  \"elapsed_ms\": {elapsed_ms},\n  \"records_per_sec\": {rate:.1},\n  \"failed_connections\": {failed},\n  \"sink_received_records\": {},\n  \"sink_received_bytes\": {},\n  \"raw_pii_leaks\": {}\n}}",
@@ -3057,7 +3162,11 @@ pub async fn run_splunk_hec_bench(
     if sink.is_some() && drain_wait_ms > 0 {
         tokio::time::sleep(Duration::from_millis(drain_wait_ms)).await;
     }
-    let snap = sink.map_or_else(empty_sink_snapshot, GroundTruthSink::snapshot);
+    let snap = if let Some(s) = sink {
+        s.snapshot()
+    } else {
+        empty_sink_snapshot()
+    };
     all_lats.sort_unstable();
     let p99 = percentile(&all_lats, 0.99);
     let rate = (total_records as f64) / (elapsed_ms as f64 / 1000.0);
@@ -3208,7 +3317,11 @@ pub async fn run_prom_rw_bench(
     if sink.is_some() && drain_wait_ms > 0 {
         tokio::time::sleep(Duration::from_millis(drain_wait_ms)).await;
     }
-    let snap = sink.map_or_else(empty_sink_snapshot, GroundTruthSink::snapshot);
+    let snap = if let Some(s) = sink {
+        s.snapshot()
+    } else {
+        empty_sink_snapshot()
+    };
     all_lats.sort_unstable();
     let p99 = percentile(&all_lats, 0.99);
     let rate = (total_samples as f64) / (elapsed_ms as f64 / 1000.0);
@@ -4447,7 +4560,11 @@ async fn run_syslog_tcp_bench_buffered(
     if sink.is_some() && drain_wait_ms > 0 {
         tokio::time::sleep(Duration::from_millis(drain_wait_ms)).await;
     }
-    let snap = sink.map_or_else(empty_sink_snapshot, GroundTruthSink::snapshot);
+    let snap = if let Some(s) = sink {
+        s.snapshot()
+    } else {
+        empty_sink_snapshot()
+    };
     let rate = (sent as f64) / (elapsed_ms as f64 / 1000.0);
     let avg_bytes = if sent > 0 {
         input_bytes as f64 / sent as f64
@@ -4513,7 +4630,11 @@ async fn run_splunk_hec_bench_buffered(
     if sink.is_some() && drain_wait_ms > 0 {
         tokio::time::sleep(Duration::from_millis(drain_wait_ms)).await;
     }
-    let snap = sink.map_or_else(empty_sink_snapshot, GroundTruthSink::snapshot);
+    let snap = if let Some(s) = sink {
+        s.snapshot()
+    } else {
+        empty_sink_snapshot()
+    };
     all_lats.sort_unstable();
     let p99 = percentile(&all_lats, 0.99);
     let rate = (sent as f64) / (elapsed_ms as f64 / 1000.0);
@@ -4753,7 +4874,73 @@ fn count_json_log_records(payload: &[u8]) -> u64 {
     scan_json_log_records(payload, |_| {})
 }
 
-async fn finish_optional_sink(sink: Option<GroundTruthSink>, drain_wait_ms: u64) -> SinkSnapshot {
+async fn fetch_bench_snapshot(sink_url: &str) -> Option<SinkSnapshot> {
+    let url = format!("{}/_bench_snapshot", sink_url.trim_end_matches('/'));
+    let cli = Client::builder(TokioExecutor::new()).build_http::<Full<Bytes>>();
+    let req = Request::builder()
+        .method(Method::GET)
+        .uri(&url)
+        .body(Full::new(Bytes::new()))
+        .ok()?;
+    let resp = tokio::time::timeout(Duration::from_secs(5), cli.request(req))
+        .await
+        .ok()?
+        .ok()?;
+    if !resp.status().is_success() {
+        return None;
+    }
+    let body = resp.into_body().collect().await.ok()?.to_bytes();
+    let text = std::str::from_utf8(&body).ok()?;
+    let mut snap = empty_sink_snapshot();
+    for line in text.lines() {
+        let Some((k, v)) = line.split_once('=') else {
+            continue;
+        };
+        match k {
+            "received_spans" => snap.received_spans = v.parse().unwrap_or(0),
+            "received_trace_batches" => snap.received_trace_batches = v.parse().unwrap_or(0),
+            "received_metric_batches" => snap.received_metric_batches = v.parse().unwrap_or(0),
+            "received_metric_datapoints" => {
+                snap.received_metric_datapoints = v.parse().unwrap_or(0);
+            }
+            "received_metric_overflow_attrs" => {
+                snap.received_metric_overflow_attrs = v.parse().unwrap_or(0);
+            }
+            "received_healthy_metric_datapoints" => {
+                snap.received_healthy_metric_datapoints = v.parse().unwrap_or(0);
+            }
+            "received_log_batches" => snap.received_log_batches = v.parse().unwrap_or(0),
+            "received_log_records" => snap.received_log_records = v.parse().unwrap_or(0),
+            "received_log_bytes" => snap.received_log_bytes = v.parse().unwrap_or(0),
+            "raw_pii_leaks" => snap.raw_pii_leaks = v.parse().unwrap_or(0),
+            "first_receipt_ns" => snap.first_receipt_ns = v.parse().unwrap_or(0),
+            "last_receipt_ns" => snap.last_receipt_ns = v.parse().unwrap_or(0),
+            "trace_id" if v.len() == 32 => {
+                let mut tid = [0u8; 16];
+                let mut ok = true;
+                for i in 0..16 {
+                    if let Ok(byte) = u8::from_str_radix(&v[i * 2..i * 2 + 2], 16) {
+                        tid[i] = byte;
+                    } else {
+                        ok = false;
+                        break;
+                    }
+                }
+                if ok {
+                    snap.received_trace_ids.insert(tid);
+                }
+            }
+            _ => {}
+        }
+    }
+    Some(snap)
+}
+
+async fn finish_optional_sink_or_url(
+    sink: Option<GroundTruthSink>,
+    sink_url: &str,
+    drain_wait_ms: u64,
+) -> SinkSnapshot {
     if let Some(s) = sink {
         if drain_wait_ms > 0 {
             tokio::time::sleep(Duration::from_millis(drain_wait_ms)).await;
@@ -4761,6 +4948,13 @@ async fn finish_optional_sink(sink: Option<GroundTruthSink>, drain_wait_ms: u64)
         let snap = s.snapshot();
         s.shutdown().await;
         snap
+    } else if !sink_url.trim().is_empty() {
+        if drain_wait_ms > 0 {
+            tokio::time::sleep(Duration::from_millis(drain_wait_ms)).await;
+        }
+        fetch_bench_snapshot(sink_url)
+            .await
+            .unwrap_or_else(empty_sink_snapshot)
     } else {
         empty_sink_snapshot()
     }
