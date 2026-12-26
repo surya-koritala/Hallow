@@ -21,7 +21,7 @@ use crate::obslog::{RateLimitedLog, log_event};
 use crate::sources::collectors::encode_base64;
 use crate::sources::{mini_json, unix_now_ns};
 use crate::tls::HallowHttpClient;
-use crate::wal::{DiskWal, WalMetrics};
+use crate::wal::{DiskWal, WalAppendError, WalFullPolicy, WalMetrics};
 use crate::wire::{scan_export_logs_request, scan_export_trace_request};
 use bytes::Bytes;
 use object_store::path::Path as ObjPath;
@@ -29,7 +29,7 @@ use object_store::{ObjectStore, ObjectStoreExt, PutPayload};
 use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::fmt::Write as _;
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicU8, AtomicU32, AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 use tokio::sync::{Notify, OwnedSemaphorePermit, Semaphore, mpsc, watch};
@@ -449,6 +449,13 @@ fn sanitize_dest_name(name: &str) -> String {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum SpillOutcome {
+    Spilled,
+    DiskFull,
+    Unavailable,
+}
+
 #[derive(Clone)]
 struct DestRuntime {
     cfg: DestinationConfig,
@@ -458,7 +465,10 @@ struct DestRuntime {
     dlq_store: Option<(Arc<dyn ObjectStore>, String)>,
     quarantine: Arc<Mutex<BoundedQuarantine>>,
     wal: Option<Arc<Mutex<DiskWal>>>,
+    wal_policy: WalFullPolicy,
+    wal_full: Arc<AtomicBool>,
     wal_notify: Arc<Notify>,
+    wal_space_notify: Arc<Notify>,
     circuit_breaker: Arc<DestCircuitBreaker>,
     drop_log: Arc<RateLimitedLog>,
     auth_log: Arc<RateLimitedLog>,
@@ -565,47 +575,128 @@ impl DestRuntime {
             .await
     }
 
-    fn spill_to_wal(&self, signal: DestSignal, payload: &Bytes, batch_uid: u64) -> bool {
+    fn spill_to_wal(&self, signal: DestSignal, payload: &Bytes, batch_uid: u64) -> SpillOutcome {
         let Some(ref wal_mu) = self.wal else {
-            return false;
+            return SpillOutcome::Unavailable;
         };
         let Ok(mut wal) = wal_mu.lock() else {
-            return false;
+            return SpillOutcome::Unavailable;
         };
+        let ev_count = usize::try_from(count_otlp_batch_events(signal, payload))
+            .unwrap_or(usize::MAX)
+            .max(1);
         let job = ExportJob {
             kind: signal_to_export_kind(signal),
             payload: payload.clone(),
-            item_count: 1,
+            item_count: ev_count,
         };
-        if wal.append_with_uid(&job, batch_uid).is_ok() {
-            self.metrics
-                .disk_buffer_spilled
-                .fetch_add(1, Ordering::Relaxed);
-            self.metrics
-                .disk_buffer_bytes
-                .store(wal.total_bytes(), Ordering::Relaxed);
-            drop(wal);
-            self.wal_notify.notify_one();
-            true
-        } else {
-            self.metrics
-                .disk_buffer_bytes
-                .store(wal.total_bytes(), Ordering::Relaxed);
-            false
+        match wal.append_with_policy(&job, batch_uid, self.wal_policy) {
+            Ok(stats) => {
+                self.metrics
+                    .disk_buffer_spilled
+                    .fetch_add(1, Ordering::Relaxed);
+                self.metrics
+                    .disk_buffer_bytes
+                    .store(wal.total_bytes(), Ordering::Relaxed);
+                if stats.evicted_segments > 0 || stats.evicted_events > 0 {
+                    self.metrics
+                        .wal_evicted_segments
+                        .fetch_add(stats.evicted_segments, Ordering::Relaxed);
+                    let prev = self
+                        .metrics
+                        .dropped_events
+                        .fetch_add(stats.evicted_events, Ordering::Relaxed);
+                    let total = prev.saturating_add(stats.evicted_events);
+                    let dropped_s = stats.evicted_events.to_string();
+                    let total_s = total.to_string();
+                    let segs_s = stats.evicted_segments.to_string();
+                    self.drop_log.emit(
+                        LogLevel::Error,
+                        "dest_events_dropped",
+                        &[
+                            ("dest", self.cfg.name.trim()),
+                            ("kind", self.cfg.kind.as_str()),
+                            ("signal", signal.as_str()),
+                            ("dropped_events", &dropped_s),
+                            ("total_dropped_events", &total_s),
+                            ("evicted_segments", &segs_s),
+                            ("reason", "wal_disk_full_evicted"),
+                        ],
+                    );
+                }
+                if self.wal_policy == WalFullPolicy::RejectWhenFull
+                    && wal.total_bytes() >= wal.max_disk_bytes()
+                {
+                    self.wal_full.store(true, Ordering::Release);
+                }
+                drop(wal);
+                self.wal_notify.notify_one();
+                SpillOutcome::Spilled
+            }
+            Err(WalAppendError::DiskFull) => {
+                self.metrics
+                    .disk_buffer_bytes
+                    .store(wal.total_bytes(), Ordering::Relaxed);
+                self.wal_full.store(true, Ordering::Release);
+                SpillOutcome::DiskFull
+            }
+            Err(WalAppendError::Io(_)) => {
+                self.metrics
+                    .disk_buffer_bytes
+                    .store(wal.total_bytes(), Ordering::Relaxed);
+                SpillOutcome::Unavailable
+            }
         }
     }
 
-    fn spill_items_to_wal(&self, signal: DestSignal, items: &[BatchItem]) -> bool {
+    /// Spill `items` into WAL, returning any tail items that could not fit under
+    /// `WalFullPolicy::RejectWhenFull` (or `Err(())` if WAL is disabled/unavailable).
+    fn spill_items_to_wal_checked(
+        &self,
+        signal: DestSignal,
+        items: &[BatchItem],
+    ) -> Result<Vec<BatchItem>, ()> {
         if self.wal.is_none() {
-            return false;
+            return Err(());
         }
-        let mut all_ok = true;
-        for item in items {
-            if !self.spill_to_wal(signal, &item.payload, item.batch_uid) {
-                all_ok = false;
+        for (i, item) in items.iter().enumerate() {
+            match self.spill_to_wal(signal, &item.payload, item.batch_uid) {
+                SpillOutcome::Spilled => {}
+                SpillOutcome::DiskFull => return Ok(items[i..].to_vec()),
+                SpillOutcome::Unavailable => return Err(()),
             }
         }
-        all_ok
+        Ok(Vec::new())
+    }
+
+    fn would_reject_wal_full(
+        &self,
+        signal: DestSignal,
+        incoming_bytes: usize,
+        in_flight_ingress_bytes: usize,
+    ) -> bool {
+        if !self.cfg.accepts_signal(signal) || self.wal_policy != WalFullPolicy::RejectWhenFull {
+            return false;
+        }
+        let Some(ref wal_mu) = self.wal else {
+            return false;
+        };
+        if self.wal_full.load(Ordering::Acquire) {
+            return true;
+        }
+        let Ok(wal) = wal_mu.lock() else {
+            return false;
+        };
+        let extra = if wal.has_pending() {
+            u64::try_from(in_flight_ingress_bytes).unwrap_or(u64::MAX)
+        } else {
+            0
+        };
+        let need = u64::try_from(incoming_bytes)
+            .unwrap_or(u64::MAX)
+            .saturating_add(32)
+            .saturating_add(extra);
+        wal.is_full_for(need)
     }
 
     fn wal_has_pending(&self) -> bool {
@@ -631,6 +722,7 @@ struct DestWorkerHandle {
     rt: DestRuntime,
     tx: mpsc::Sender<DestJob>,
     byte_budget: Arc<Semaphore>,
+    shutdown_rx: watch::Receiver<bool>,
 }
 
 impl std::fmt::Debug for DestWorkerHandle {
@@ -648,15 +740,19 @@ impl DestWorkerHandle {
             return true;
         }
         let batch_uid = next_batch_uid();
-        if self.rt.cfg.wal_mode.trim().eq_ignore_ascii_case("always")
-            && self.rt.spill_to_wal(signal, payload, batch_uid)
-        {
-            return true;
+        if self.rt.cfg.wal_mode.trim().eq_ignore_ascii_case("always") {
+            match self.rt.spill_to_wal(signal, payload, batch_uid) {
+                SpillOutcome::Spilled => return true,
+                SpillOutcome::DiskFull => return false,
+                SpillOutcome::Unavailable => {}
+            }
         }
         let cost = u32::try_from(payload.len().max(1)).unwrap_or(u32::MAX);
         let Ok(permit) = Arc::clone(&self.byte_budget).try_acquire_many_owned(cost) else {
-            if self.rt.spill_to_wal(signal, payload, batch_uid) {
-                return true;
+            match self.rt.spill_to_wal(signal, payload, batch_uid) {
+                SpillOutcome::Spilled => return true,
+                SpillOutcome::DiskFull => return false,
+                SpillOutcome::Unavailable => {}
             }
             self.rt
                 .metrics
@@ -669,8 +765,10 @@ impl DestWorkerHandle {
         if let Ok(()) = self.tx.try_send(job) {
             true
         } else {
-            if self.rt.spill_to_wal(signal, payload, batch_uid) {
-                return true;
+            match self.rt.spill_to_wal(signal, payload, batch_uid) {
+                SpillOutcome::Spilled => return true,
+                SpillOutcome::DiskFull => return false,
+                SpillOutcome::Unavailable => {}
             }
             self.rt
                 .metrics
@@ -686,10 +784,28 @@ impl DestWorkerHandle {
             return true;
         }
         let batch_uid = next_batch_uid();
-        if self.rt.cfg.wal_mode.trim().eq_ignore_ascii_case("always")
-            && self.rt.spill_to_wal(signal, payload, batch_uid)
-        {
-            return true;
+        if self.rt.cfg.wal_mode.trim().eq_ignore_ascii_case("always") {
+            let mut s_rx = self.shutdown_rx.clone();
+            loop {
+                let notified = self.rt.wal_space_notify.notified();
+                match self.rt.spill_to_wal(signal, payload, batch_uid) {
+                    SpillOutcome::Spilled => return true,
+                    SpillOutcome::DiskFull => {
+                        if is_shutdown(&s_rx) {
+                            return false;
+                        }
+                        tokio::select! {
+                            () = notified => {}
+                            _ = s_rx.changed() => {
+                                if is_shutdown(&s_rx) {
+                                    return false;
+                                }
+                            }
+                        }
+                    }
+                    SpillOutcome::Unavailable => break,
+                }
+            }
         }
         if self.rt.cfg.on_backpressure.eq_ignore_ascii_case("drop") {
             return self.try_enqueue(signal, payload);
@@ -774,6 +890,7 @@ impl DestinationRouter {
         let mut name_to_idx = HashMap::new();
         let mut per_dest_metrics = Vec::new();
         let mut per_dest_meta = Vec::new();
+        let (shutdown_tx, shutdown_rx) = watch::channel(false);
 
         for d in &cfg.destinations {
             if !d.enabled {
@@ -815,17 +932,23 @@ impl DestinationRouter {
             };
             let wal_mode_norm = d.wal_mode.trim().to_ascii_lowercase();
             let wal_enabled = !wal_mode_norm.is_empty() && wal_mode_norm != "off";
+            let wal_policy = if d.on_backpressure.trim().eq_ignore_ascii_case("drop") {
+                WalFullPolicy::EvictOldest
+            } else {
+                WalFullPolicy::RejectWhenFull
+            };
             let wal = if wal_enabled && !d.wal_dir.trim().is_empty() {
                 let wal_max = d
                     .wal_max_bytes
                     .as_u64()
                     .clamp(MIN_WAL_MAX_BYTES, MAX_WAL_MAX_BYTES);
                 let wal_seg = d.wal_segment_bytes.as_u64().clamp(4 * 1024, wal_max);
-                let opened = DiskWal::open_with_options(
+                let opened = DiskWal::open_with_policy(
                     PathBuf::from(d.wal_dir.trim()),
                     wal_max,
                     wal_seg,
                     fsync_on_write,
+                    wal_policy,
                     Arc::new(WalMetrics::default()),
                 )
                 .map_err(|e| format!("destination '{}' WAL error: {e}", d.name))?;
@@ -896,7 +1019,10 @@ impl DestinationRouter {
                 dlq_store,
                 quarantine,
                 wal,
+                wal_policy,
+                wal_full: Arc::new(AtomicBool::new(false)),
                 wal_notify: Arc::new(Notify::new()),
+                wal_space_notify: Arc::new(Notify::new()),
                 circuit_breaker,
                 drop_log: Arc::new(RateLimitedLog::new()),
                 auth_log: Arc::new(RateLimitedLog::new()),
@@ -908,6 +1034,7 @@ impl DestinationRouter {
                 rt,
                 tx,
                 byte_budget: Arc::new(Semaphore::new(max_bytes)),
+                shutdown_rx: shutdown_rx.clone(),
             });
             receivers.push(rx);
         }
@@ -921,7 +1048,6 @@ impl DestinationRouter {
             Arc::from(workers.iter().map(|w| w.rt.clone()).collect::<Vec<_>>());
         let shared_map = Arc::new(name_to_idx.clone());
         let seq = Arc::new(AtomicU64::new(0));
-        let (shutdown_tx, shutdown_rx) = watch::channel(false);
 
         let mut tasks = Vec::with_capacity(workers.len());
         for (idx, rx) in receivers.into_iter().enumerate() {
@@ -957,6 +1083,62 @@ impl DestinationRouter {
     /// Shared per-destination Prometheus metrics registry.
     pub fn metrics(&self) -> &Arc<DestinationsMetrics> {
         &self.metrics
+    }
+
+    /// Returns `true` when any matching `on_backpressure = "block"` destination has a full
+    /// disk WAL and cannot accept `payload_bytes` without deleting already-accepted segments.
+    /// Used by HTTP/gRPC ingress to immediately return HTTP `503`/`429` to senders.
+    pub fn would_reject_wal_full(
+        &self,
+        signal: DestSignal,
+        service_name: &str,
+        payload_bytes: usize,
+        in_flight_ingress_bytes: usize,
+    ) -> bool {
+        if !self.enabled {
+            return false;
+        }
+        if self.routes.is_empty() {
+            return self.workers.iter().any(|w| {
+                w.rt.would_reject_wal_full(signal, payload_bytes, in_flight_ingress_bytes)
+            });
+        }
+        for route in &self.routes {
+            if let Some(req_sig) = route.match_signal
+                && req_sig != signal
+            {
+                continue;
+            }
+            if !service_matches(&route.match_service, service_name) {
+                continue;
+            }
+            let blocked = match route.pool_mode {
+                RoutePoolMode::Fanout | RoutePoolMode::Weighted => route.targets.iter().any(|&i| {
+                    self.workers[i].rt.would_reject_wal_full(
+                        signal,
+                        payload_bytes,
+                        in_flight_ingress_bytes,
+                    )
+                }),
+                RoutePoolMode::Failover => {
+                    !route.targets.is_empty()
+                        && route.targets.iter().all(|&i| {
+                            self.workers[i].rt.would_reject_wal_full(
+                                signal,
+                                payload_bytes,
+                                in_flight_ingress_bytes,
+                            )
+                        })
+                }
+            };
+            if blocked {
+                return true;
+            }
+            if route.final_route {
+                break;
+            }
+        }
+        false
     }
 
     /// Non-blocking zero-copy dispatch of one OTLP wire batch across all matching routes.
@@ -1457,9 +1639,48 @@ async fn route_permanent_rejection(
     }
 }
 
+fn flush_pending_wal_spill(
+    dest: &DestRuntime,
+    pending_wal_spill: &mut VecDeque<(DestSignal, BatchItem)>,
+) {
+    while let Some((sig, item)) = pending_wal_spill.front() {
+        match dest.spill_to_wal(*sig, &item.payload, item.batch_uid) {
+            SpillOutcome::Spilled => {
+                pending_wal_spill.pop_front();
+            }
+            SpillOutcome::DiskFull | SpillOutcome::Unavailable => break,
+        }
+    }
+    if pending_wal_spill.is_empty()
+        && let Some(ref wal_mu) = dest.wal
+        && let Ok(wal) = wal_mu.lock()
+        && wal.total_bytes() < wal.max_disk_bytes()
+    {
+        dest.wal_full.store(false, Ordering::Release);
+        dest.wal_space_notify.notify_waiters();
+    }
+}
+
+fn spill_items_or_defer(
+    dest: &DestRuntime,
+    signal: DestSignal,
+    items: &[BatchItem],
+    pending_wal_spill: &mut VecDeque<(DestSignal, BatchItem)>,
+) -> bool {
+    if let Ok(overflow) = dest.spill_items_to_wal_checked(signal, items) {
+        for item in overflow {
+            pending_wal_spill.push_back((signal, item));
+        }
+        true
+    } else {
+        false
+    }
+}
+
 async fn handle_delivery_outcome(
     dest: &DestRuntime,
     outcome: DeliveryOutcome,
+    pending_wal_spill: &mut VecDeque<(DestSignal, BatchItem)>,
     dlq_seq: &AtomicU64,
 ) {
     match outcome {
@@ -1489,7 +1710,8 @@ async fn handle_delivery_outcome(
             HttpFailureClass::Auth => {
                 // Auth errors (401/403) stay in the WAL when configured and raise an error alert.
                 dest.circuit_breaker.record_failure(&dest.metrics);
-                let retained = dest.spill_items_to_wal(job.signal, &job.items);
+                let retained =
+                    spill_items_or_defer(dest, job.signal, &job.items, pending_wal_spill);
                 emit_auth_error_alert(dest, job.signal, &reason, retained);
                 if !retained {
                     for item in &job.items {
@@ -1509,7 +1731,8 @@ async fn handle_delivery_outcome(
                 // HTTP 404 (e.g. ClickHouse missing table/database): keep in WAL, retry on
                 // circuit-breaker cooldown, and raise an error alert — just like 401/403.
                 dest.circuit_breaker.record_failure(&dest.metrics);
-                let retained = dest.spill_items_to_wal(job.signal, &job.items);
+                let retained =
+                    spill_items_or_defer(dest, job.signal, &job.items, pending_wal_spill);
                 emit_not_found_error_alert(dest, job.signal, &reason, retained);
                 if !retained {
                     for item in &job.items {
@@ -1527,9 +1750,9 @@ async fn handle_delivery_outcome(
             }
             HttpFailureClass::Retryable => {
                 dest.circuit_breaker.record_failure(&dest.metrics);
-                // Spill failed batch into persistent DiskWal when configured; fall back to
-                // object-store DLQ if WAL is disabled or WAL append returns an error.
-                if dest.spill_items_to_wal(job.signal, &job.items) {
+                // Spill failed batch into persistent DiskWal when configured; in "block" mode
+                // keep any overflow in pending_wal_spill until WAL frees space (never evicting).
+                if spill_items_or_defer(dest, job.signal, &job.items, pending_wal_spill) {
                     return;
                 }
                 for item in &job.items {
@@ -1753,6 +1976,10 @@ async fn drain_one_wal_segment(
             dest.metrics
                 .disk_buffer_bytes
                 .store(wal.total_bytes(), Ordering::Relaxed);
+            if wal.total_bytes() < wal.max_disk_bytes() {
+                dest.wal_full.store(false, Ordering::Release);
+                dest.wal_space_notify.notify_waiters();
+            }
         }
         WalDrainStep::Drained
     } else {
@@ -1762,6 +1989,7 @@ async fn drain_one_wal_segment(
 
 async fn drain_pending_wal_segments(
     dest: &DestRuntime,
+    pending_wal_spill: &mut VecDeque<(DestSignal, BatchItem)>,
     pacer: &mut DrainPacer,
     dlq_seq: &AtomicU64,
     shutdown_rx: &mut watch::Receiver<bool>,
@@ -1771,8 +1999,14 @@ async fn drain_pending_wal_segments(
             break;
         }
         match drain_one_wal_segment(dest, pacer, dlq_seq, shutdown_rx).await {
-            WalDrainStep::Drained => {}
-            WalDrainStep::Empty | WalDrainStep::BlockedOrFailed => break,
+            WalDrainStep::Drained => {
+                flush_pending_wal_spill(dest, pending_wal_spill);
+            }
+            WalDrainStep::Empty => {
+                flush_pending_wal_spill(dest, pending_wal_spill);
+                break;
+            }
+            WalDrainStep::BlockedOrFailed => break,
         }
     }
 }
@@ -1783,6 +2017,7 @@ async fn dispatch_ready_job(
     job: DestJob,
     sem: &Arc<Semaphore>,
     in_flight: &mut VecDeque<JoinHandle<DeliveryOutcome>>,
+    pending_wal_spill: &mut VecDeque<(DestSignal, BatchItem)>,
     runtimes: &Arc<[DestRuntime]>,
     name_to_idx: &Arc<HashMap<String, usize>>,
     dlq_seq: &Arc<AtomicU64>,
@@ -1792,9 +2027,13 @@ async fn dispatch_ready_job(
     let dest = &runtimes[idx];
     if dest.wal.is_some() && dest.wal_has_pending() {
         // Preserve strict FIFO ordering behind existing WAL segments.
-        if dest.spill_items_to_wal(job.signal, &job.items) {
+        if let Ok(overflow) = dest.spill_items_to_wal_checked(job.signal, &job.items) {
+            for item in overflow {
+                pending_wal_spill.push_back((job.signal, item));
+            }
             if !is_shutdown(shutdown_rx) {
                 let _ = drain_one_wal_segment(dest, pacer, dlq_seq, shutdown_rx).await;
+                flush_pending_wal_spill(dest, pending_wal_spill);
             }
             return true;
         }
@@ -1802,7 +2041,10 @@ async fn dispatch_ready_job(
     if !dest.circuit_breaker.allow_request() {
         // Circuit is open (cooldown active) or half-open probe already in flight:
         // fast-path spill directly into DiskWal without hammering dead upstream!
-        if dest.spill_items_to_wal(job.signal, &job.items) {
+        if let Ok(overflow) = dest.spill_items_to_wal_checked(job.signal, &job.items) {
+            for item in overflow {
+                pending_wal_spill.push_back((job.signal, item));
+            }
             return true;
         }
         dest.metrics.failures.fetch_add(1, Ordering::Relaxed);
@@ -1842,6 +2084,7 @@ async fn flush_open_batch(
     open_batch: &mut Option<OpenBatch>,
     sem: &Arc<Semaphore>,
     in_flight: &mut VecDeque<JoinHandle<DeliveryOutcome>>,
+    pending_wal_spill: &mut VecDeque<(DestSignal, BatchItem)>,
     runtimes: &Arc<[DestRuntime]>,
     name_to_idx: &Arc<HashMap<String, usize>>,
     dlq_seq: &Arc<AtomicU64>,
@@ -1861,6 +2104,7 @@ async fn flush_open_batch(
         combined,
         sem,
         in_flight,
+        pending_wal_spill,
         runtimes,
         name_to_idx,
         dlq_seq,
@@ -1878,6 +2122,7 @@ async fn ingest_into_batcher(
     open_batch: &mut Option<OpenBatch>,
     sem: &Arc<Semaphore>,
     in_flight: &mut VecDeque<JoinHandle<DeliveryOutcome>>,
+    pending_wal_spill: &mut VecDeque<(DestSignal, BatchItem)>,
     runtimes: &Arc<[DestRuntime]>,
     name_to_idx: &Arc<HashMap<String, usize>>,
     dlq_seq: &Arc<AtomicU64>,
@@ -1891,6 +2136,7 @@ async fn ingest_into_batcher(
             job,
             sem,
             in_flight,
+            pending_wal_spill,
             runtimes,
             name_to_idx,
             dlq_seq,
@@ -1907,6 +2153,7 @@ async fn ingest_into_batcher(
             open_batch,
             sem,
             in_flight,
+            pending_wal_spill,
             runtimes,
             name_to_idx,
             dlq_seq,
@@ -1922,6 +2169,7 @@ async fn ingest_into_batcher(
             job,
             sem,
             in_flight,
+            pending_wal_spill,
             runtimes,
             name_to_idx,
             dlq_seq,
@@ -1951,6 +2199,7 @@ async fn ingest_into_batcher(
             open_batch,
             sem,
             in_flight,
+            pending_wal_spill,
             runtimes,
             name_to_idx,
             dlq_seq,
@@ -1980,6 +2229,7 @@ async fn ingest_into_batcher(
             open_batch,
             sem,
             in_flight,
+            pending_wal_spill,
             runtimes,
             name_to_idx,
             dlq_seq,
@@ -1999,6 +2249,7 @@ async fn flush_remaining_rx_on_shutdown(
     open_batch: &mut Option<OpenBatch>,
     sem: &Arc<Semaphore>,
     in_flight: &mut VecDeque<JoinHandle<DeliveryOutcome>>,
+    pending_wal_spill: &mut VecDeque<(DestSignal, BatchItem)>,
     runtimes: &Arc<[DestRuntime]>,
     name_to_idx: &Arc<HashMap<String, usize>>,
     dlq_seq: &Arc<AtomicU64>,
@@ -2014,6 +2265,7 @@ async fn flush_remaining_rx_on_shutdown(
                 open_batch,
                 sem,
                 in_flight,
+                pending_wal_spill,
                 runtimes,
                 name_to_idx,
                 dlq_seq,
@@ -2023,20 +2275,27 @@ async fn flush_remaining_rx_on_shutdown(
             .await;
             while let Some(h) = in_flight.pop_front() {
                 if let Ok(outcome) = h.await {
-                    handle_delivery_outcome(dest, outcome, dlq_seq).await;
+                    handle_delivery_outcome(dest, outcome, pending_wal_spill, dlq_seq).await;
                 }
             }
-            if !dest.spill_items_to_wal(job.signal, &job.items) {
-                for item in &job.items {
-                    write_dlq_envelope(
-                        dest,
-                        job.signal,
-                        item.batch_uid,
-                        "wal_spill_failed_on_shutdown",
-                        &item.payload,
-                        dlq_seq,
-                    )
-                    .await;
+            match dest.spill_items_to_wal_checked(job.signal, &job.items) {
+                Ok(overflow) => {
+                    for item in overflow {
+                        pending_wal_spill.push_back((job.signal, item));
+                    }
+                }
+                Err(()) => {
+                    for item in &job.items {
+                        write_dlq_envelope(
+                            dest,
+                            job.signal,
+                            item.batch_uid,
+                            "wal_spill_failed_on_shutdown",
+                            &item.payload,
+                            dlq_seq,
+                        )
+                        .await;
+                    }
                 }
             }
             continue;
@@ -2048,6 +2307,7 @@ async fn flush_remaining_rx_on_shutdown(
             open_batch,
             sem,
             in_flight,
+            pending_wal_spill,
             runtimes,
             name_to_idx,
             dlq_seq,
@@ -2062,6 +2322,7 @@ async fn flush_remaining_rx_on_shutdown(
         open_batch,
         sem,
         in_flight,
+        pending_wal_spill,
         runtimes,
         name_to_idx,
         dlq_seq,
@@ -2085,6 +2346,7 @@ async fn run_destination_worker(
     let limits = dest.cfg.effective_batch_limits();
     let sem = Arc::new(Semaphore::new(conc));
     let mut in_flight: VecDeque<JoinHandle<DeliveryOutcome>> = VecDeque::new();
+    let mut pending_wal_spill: VecDeque<(DestSignal, BatchItem)> = VecDeque::new();
     let mut open_batch: Option<OpenBatch> = None;
     let mut drain_tick = tokio::time::interval(Duration::from_millis(WAL_DRAIN_INTERVAL_MS));
     drain_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
@@ -2099,8 +2361,12 @@ async fn run_destination_worker(
 
         let hold_rx_for_order =
             !in_flight.is_empty() && (dest.wal_has_pending() || !dest.circuit_breaker.is_closed());
-        let accept_rx =
-            !rx_closed && !shutting_down && in_flight.len() < conc && !hold_rx_for_order;
+        let accept_rx = !rx_closed
+            && !shutting_down
+            && in_flight.len() < conc
+            && !hold_rx_for_order
+            && pending_wal_spill.is_empty()
+            && !dest.wal_full.load(Ordering::Acquire);
         let can_drain_wal = !shutting_down
             && in_flight.is_empty()
             && open_batch.is_none()
@@ -2124,7 +2390,7 @@ async fn run_destination_worker(
             biased;
             Some(joined) = next_in_flight(&mut in_flight), if !in_flight.is_empty() => {
                 if let Ok(outcome) = joined {
-                    handle_delivery_outcome(dest, outcome, &dlq_seq).await;
+                    handle_delivery_outcome(dest, outcome, &mut pending_wal_spill, &dlq_seq).await;
                 }
             }
             _ = shutdown_rx.changed(), if !shutting_down => {
@@ -2136,6 +2402,7 @@ async fn run_destination_worker(
                     &mut open_batch,
                     &sem,
                     &mut in_flight,
+                    &mut pending_wal_spill,
                     &runtimes,
                     &name_to_idx,
                     &dlq_seq,
@@ -2152,6 +2419,7 @@ async fn run_destination_worker(
                         &mut open_batch,
                         &sem,
                         &mut in_flight,
+                        &mut pending_wal_spill,
                         &runtimes,
                         &name_to_idx,
                         &dlq_seq,
@@ -2169,6 +2437,7 @@ async fn run_destination_worker(
                     &mut open_batch,
                     &sem,
                     &mut in_flight,
+                    &mut pending_wal_spill,
                     &runtimes,
                     &name_to_idx,
                     &dlq_seq,
@@ -2186,6 +2455,7 @@ async fn run_destination_worker(
                     &mut open_batch,
                     &sem,
                     &mut in_flight,
+                    &mut pending_wal_spill,
                     &runtimes,
                     &name_to_idx,
                     &dlq_seq,
@@ -2195,10 +2465,10 @@ async fn run_destination_worker(
                 .await;
             }
             () = dest.wal_notify.notified(), if wait_wal_notify => {
-                drain_pending_wal_segments(dest, &mut pacer, &dlq_seq, &mut shutdown_rx).await;
+                drain_pending_wal_segments(dest, &mut pending_wal_spill, &mut pacer, &dlq_seq, &mut shutdown_rx).await;
             }
             _ = drain_tick.tick(), if can_drain_wal => {
-                drain_pending_wal_segments(dest, &mut pacer, &dlq_seq, &mut shutdown_rx).await;
+                drain_pending_wal_segments(dest, &mut pending_wal_spill, &mut pacer, &dlq_seq, &mut shutdown_rx).await;
             }
         }
     }
@@ -2208,6 +2478,7 @@ async fn run_destination_worker(
         &mut open_batch,
         &sem,
         &mut in_flight,
+        &mut pending_wal_spill,
         &runtimes,
         &name_to_idx,
         &dlq_seq,
@@ -2218,9 +2489,10 @@ async fn run_destination_worker(
 
     while let Some(h) = in_flight.pop_front() {
         if let Ok(outcome) = h.await {
-            handle_delivery_outcome(dest, outcome, &dlq_seq).await;
+            handle_delivery_outcome(dest, outcome, &mut pending_wal_spill, &dlq_seq).await;
         }
     }
+    flush_pending_wal_spill(dest, &mut pending_wal_spill);
 
     // Graceful shutdown: seal active WAL writer without deleting un-acknowledged segments.
     dest.seal_wal_if_nonempty();
@@ -5580,5 +5852,245 @@ mod tests {
         }
 
         srv.abort();
+    }
+
+    #[tokio::test]
+    #[allow(clippy::too_many_lines)]
+    async fn wal_full_block_mode_stops_accepting_without_eviction_and_drop_mode_counts_evicted_events()
+     {
+        use crate::config::ByteSize;
+        use http_body_util::BodyExt;
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let sink_up = Arc::new(AtomicBool::new(false));
+        let received_seqs = Arc::new(Mutex::new(Vec::<usize>::new()));
+        let up_c = Arc::clone(&sink_up);
+        let rec_c = Arc::clone(&received_seqs);
+
+        let srv = tokio::spawn(async move {
+            while let Ok((stream, _)) = listener.accept().await {
+                let up_i = Arc::clone(&up_c);
+                let rec_i = Arc::clone(&rec_c);
+                tokio::spawn(async move {
+                    let svc = service_fn(move |req: Request<Incoming>| {
+                        let up_r = Arc::clone(&up_i);
+                        let rec_r = Arc::clone(&rec_i);
+                        async move {
+                            let body = req
+                                .into_body()
+                                .collect()
+                                .await
+                                .map(http_body_util::Collected::to_bytes)
+                                .unwrap_or_default();
+                            if !up_r.load(Ordering::Relaxed) {
+                                return Ok::<_, Infallible>(
+                                    Response::builder()
+                                        .status(StatusCode::SERVICE_UNAVAILABLE)
+                                        .body(Full::new(Bytes::from_static(b"down")))
+                                        .unwrap(),
+                                );
+                            }
+                            let text = String::from_utf8_lossy(&body);
+                            let mut guard = rec_r.lock().unwrap();
+                            for line in text.lines() {
+                                if let Some(pos) = line.find("seq=") {
+                                    let rest = &line[pos + 4..];
+                                    let num: String =
+                                        rest.chars().take_while(char::is_ascii_digit).collect();
+                                    if let Ok(n) = num.parse::<usize>() {
+                                        guard.push(n);
+                                    }
+                                }
+                            }
+                            Ok(Response::builder()
+                                .status(StatusCode::OK)
+                                .body(Full::new(Bytes::from_static(
+                                    b"{\"text\":\"Success\",\"code\":0}",
+                                )))
+                                .unwrap())
+                        }
+                    });
+                    let _ = AutoServerBuilder::new(TokioExecutor::new())
+                        .serve_connection(TokioIo::new(stream), svc)
+                        .await;
+                });
+            }
+        });
+
+        let make_batch = |batch_idx: usize, n_events: usize, pad_len: usize| {
+            let mut enc = OtlpLogBatchEncoder::new("wal-full");
+            let pad = "P".repeat(pad_len);
+            for j in 0..n_events {
+                let seq = batch_idx * 100 + j;
+                let body = format!("seq={seq} {pad}");
+                enc.push_record(
+                    b"svc",
+                    1_700_000_000_000_000_000 + (seq as u64),
+                    9,
+                    b"INFO",
+                    body.as_bytes(),
+                    &[],
+                );
+            }
+            enc.finish().unwrap().0
+        };
+
+        // 1) on_backpressure = "block": fills 64 KiB WAL, stops accepting, evicts 0 segments,
+        //    loses ZERO accepted events once sink recovers!
+        let dir_block = std::env::temp_dir().join(format!(
+            "hallow-wal-full-block-{}",
+            crate::sources::unix_now_ns()
+        ));
+        let _ = std::fs::remove_dir_all(&dir_block);
+        let cfg_block = DestinationsConfig {
+            enabled: true,
+            destinations: vec![DestinationConfig {
+                name: "hec_block".to_owned(),
+                kind: DestinationKind::SplunkHec,
+                endpoint: format!("http://{addr}"),
+                token: "tok".to_owned(),
+                wal_mode: "always".to_owned(),
+                wal_dir: dir_block.join("wal").display().to_string(),
+                wal_max_bytes: ByteSize::bytes(64 * 1024),
+                wal_segment_bytes: ByteSize::bytes(16 * 1024),
+                on_backpressure: "block".to_owned(),
+                batch_max_rows: 1,
+                max_retries: 0,
+                circuit_breaker_failures: 1,
+                circuit_breaker_cooldown_ms: 100,
+                concurrency: 1,
+                ..Default::default()
+            }],
+            routes: Vec::new(),
+        };
+        let r_block = DestinationRouter::spawn(&cfg_block).unwrap();
+        let m_block = r_block.dest_metrics("hec_block").unwrap();
+
+        let mut accepted_seqs = Vec::new();
+        let mut rejected_batches = 0usize;
+        for b in 0..10 {
+            let wire = make_batch(b, 5, 2_800);
+            if r_block.would_reject_wal_full(DestSignal::Logs, "svc", wire.len(), 0) {
+                rejected_batches += 1;
+                continue;
+            }
+            r_block
+                .dispatch_backpressured(DestSignal::Logs, "svc", &wire)
+                .await;
+            for j in 0..5 {
+                accepted_seqs.push(b * 100 + j);
+            }
+        }
+        assert!(!accepted_seqs.is_empty());
+        assert!(
+            rejected_batches >= 1,
+            "block mode must reject once WAL is full"
+        );
+        assert_eq!(m_block.wal_evicted_segments.load(Ordering::Relaxed), 0);
+        assert_eq!(m_block.dropped_events.load(Ordering::Relaxed), 0);
+
+        // Bring sink up -> EVERY accepted event delivers with ZERO loss!
+        sink_up.store(true, Ordering::Relaxed);
+        let d1 = Instant::now() + Duration::from_secs(4);
+        while Instant::now() < d1 {
+            if m_block.disk_buffer_bytes.load(Ordering::Relaxed) == 0
+                && received_seqs.lock().unwrap().len() >= accepted_seqs.len()
+            {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        {
+            let got: std::collections::BTreeSet<usize> =
+                received_seqs.lock().unwrap().iter().copied().collect();
+            let exp: std::collections::BTreeSet<usize> = accepted_seqs.iter().copied().collect();
+            assert_eq!(got, exp, "block mode must lose ZERO accepted events");
+        }
+        assert_eq!(m_block.wal_evicted_segments.load(Ordering::Relaxed), 0);
+        assert_eq!(m_block.dropped_events.load(Ordering::Relaxed), 0);
+        r_block.shutdown().await;
+        let _ = std::fs::remove_dir_all(&dir_block);
+
+        // 2) on_backpressure = "drop": evicts oldest WAL segments and counts exact evicted events
+        //    in hallow_dest_dropped_events_total + hallow_dest_wal_evicted_segments_total!
+        sink_up.store(false, Ordering::Relaxed);
+        received_seqs.lock().unwrap().clear();
+        let dir_drop = std::env::temp_dir().join(format!(
+            "hallow-wal-full-drop-{}",
+            crate::sources::unix_now_ns()
+        ));
+        let _ = std::fs::remove_dir_all(&dir_drop);
+        let cfg_drop = DestinationsConfig {
+            enabled: true,
+            destinations: vec![DestinationConfig {
+                name: "hec_drop".to_owned(),
+                kind: DestinationKind::SplunkHec,
+                endpoint: format!("http://{addr}"),
+                token: "tok".to_owned(),
+                wal_mode: "always".to_owned(),
+                wal_dir: dir_drop.join("wal").display().to_string(),
+                wal_max_bytes: ByteSize::bytes(64 * 1024),
+                wal_segment_bytes: ByteSize::bytes(16 * 1024),
+                on_backpressure: "drop".to_owned(),
+                batch_max_rows: 1,
+                max_retries: 0,
+                circuit_breaker_failures: 1,
+                circuit_breaker_cooldown_ms: 100,
+                concurrency: 1,
+                ..Default::default()
+            }],
+            routes: Vec::new(),
+        };
+        let r_drop = DestinationRouter::spawn(&cfg_drop).unwrap();
+        let m_drop = r_drop.dest_metrics("hec_drop").unwrap();
+
+        let total_sent_events = 10 * 5u64;
+        for b in 0..10 {
+            let wire = make_batch(b, 5, 2_800);
+            assert!(!r_drop.would_reject_wal_full(DestSignal::Logs, "svc", wire.len(), 0));
+            r_drop
+                .dispatch_backpressured(DestSignal::Logs, "svc", &wire)
+                .await;
+        }
+        let evicted_segs = m_drop.wal_evicted_segments.load(Ordering::Relaxed);
+        let dropped_evs = m_drop.dropped_events.load(Ordering::Relaxed);
+        assert!(
+            evicted_segs >= 1,
+            "drop mode should evict oldest WAL segments"
+        );
+        assert!(
+            dropped_evs >= 5,
+            "drop mode must count evicted events in hallow_dest_dropped_events_total"
+        );
+
+        let mut prom = String::new();
+        r_drop.metrics().render_prometheus(&mut prom);
+        assert!(prom.contains(&format!(
+            "hallow_dest_dropped_events_total{{dest=\"hec_drop\",kind=\"splunk_hec\"}} {dropped_evs}"
+        )));
+        assert!(prom.contains(&format!(
+            "hallow_dest_wal_evicted_segments_total{{dest=\"hec_drop\",kind=\"splunk_hec\"}} {evicted_segs}"
+        )));
+
+        sink_up.store(true, Ordering::Relaxed);
+        let d2 = Instant::now() + Duration::from_secs(4);
+        while Instant::now() < d2 {
+            if m_drop.disk_buffer_bytes.load(Ordering::Relaxed) == 0 {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        let got_drop: std::collections::BTreeSet<usize> =
+            received_seqs.lock().unwrap().iter().copied().collect();
+        assert_eq!(
+            got_drop.len() as u64 + dropped_evs,
+            total_sent_events,
+            "delivered + dropped_events must equal total sent events"
+        );
+
+        r_drop.shutdown().await;
+        srv.abort();
+        let _ = std::fs::remove_dir_all(&dir_drop);
     }
 }

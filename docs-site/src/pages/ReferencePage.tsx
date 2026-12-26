@@ -171,6 +171,16 @@ export function ReferencePage() {
           an <code>ackId</code>, Hallow logs a <code>splunk_hec_ack_config_error</code>, increments{' '}
           <code>hallow_dest_splunk_ack_config_errors_total</code>, and does not resend the already-accepted batch.
         </p>
+        <p>
+          <strong>WAL Full Backpressure:</strong> When a destination&apos;s on-disk WAL reaches{' '}
+          <code>wal_max_bytes</code>, <code>on_backpressure = &quot;block&quot;</code> (default) stops accepting new
+          batches and returns HTTP <code>503 Service Unavailable</code> (Splunk HEC) or <code>429 Too Many Requests</code>{' '}
+          (OTLP/Datadog/Elastic/Loki) to the sender without ever evicting already-accepted WAL segments. With{' '}
+          <code>on_backpressure = &quot;drop&quot;</code>, Hallow evicts the oldest sealed segment to make room,
+          increments <code>hallow_dest_wal_evicted_segments_total</code> and{' '}
+          <code>hallow_dest_dropped_events_total</code> by the exact evicted event count, and emits a rate-limited{' '}
+          <code>dest_events_dropped</code> error log.
+        </p>
 
         <h3>Per-Destination Batching Defaults</h3>
         <p>

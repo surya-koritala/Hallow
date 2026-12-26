@@ -859,6 +859,8 @@ pub struct SingleDestMetrics {
     pub disk_buffer_bytes: AtomicU64,
     pub disk_buffer_spilled: AtomicU64,
     pub disk_buffer_replayed: AtomicU64,
+    /// Number of oldest WAL segments evicted when `on_backpressure = "drop"` exceeds `wal_max_bytes`.
+    pub wal_evicted_segments: AtomicU64,
     pub circuit_open: AtomicU64,
     /// Permanent client rejections (e.g. HTTP 400/413/422) routed straight to DLQ or bounded
     /// quarantine without blocking the WAL.
@@ -915,101 +917,61 @@ impl DestinationsMetrics {
 }
 
 fn render_single_dest_prometheus(out: &mut String, name: &str, k: &str, m: &SingleDestMetrics) {
-    let counters: [(&str, u64); 23] = [
-        (
-            "hallow_dest_events_sent_total",
-            m.events_sent.load(Ordering::Relaxed),
-        ),
-        (
-            "hallow_dest_batches_sent_total",
-            m.batches_sent.load(Ordering::Relaxed),
-        ),
-        (
-            "hallow_dest_bytes_sent_total",
-            m.bytes_sent.load(Ordering::Relaxed),
-        ),
-        (
-            "hallow_dest_failures_total",
-            m.failures.load(Ordering::Relaxed),
-        ),
-        (
-            "hallow_dest_dlq_written_total",
-            m.dlq_written.load(Ordering::Relaxed),
-        ),
-        (
-            "hallow_dest_dlq_replayed_total",
-            m.dlq_replayed.load(Ordering::Relaxed),
-        ),
-        (
-            "hallow_dest_failovers_total",
-            m.failovers.load(Ordering::Relaxed),
-        ),
+    let counters: [(&str, &AtomicU64); 24] = [
+        ("hallow_dest_events_sent_total", &m.events_sent),
+        ("hallow_dest_batches_sent_total", &m.batches_sent),
+        ("hallow_dest_bytes_sent_total", &m.bytes_sent),
+        ("hallow_dest_failures_total", &m.failures),
+        ("hallow_dest_dlq_written_total", &m.dlq_written),
+        ("hallow_dest_dlq_replayed_total", &m.dlq_replayed),
+        ("hallow_dest_failovers_total", &m.failovers),
         (
             "hallow_dest_backpressure_drops_total",
-            m.backpressure_drops.load(Ordering::Relaxed),
+            &m.backpressure_drops,
         ),
-        (
-            "hallow_dest_dropped_events_total",
-            m.dropped_events.load(Ordering::Relaxed),
-        ),
-        (
-            "hallow_dest_disk_buffer_bytes",
-            m.disk_buffer_bytes.load(Ordering::Relaxed),
-        ),
+        ("hallow_dest_dropped_events_total", &m.dropped_events),
+        ("hallow_dest_disk_buffer_bytes", &m.disk_buffer_bytes),
         (
             "hallow_dest_disk_buffer_spilled_total",
-            m.disk_buffer_spilled.load(Ordering::Relaxed),
+            &m.disk_buffer_spilled,
         ),
         (
             "hallow_dest_disk_buffer_replayed_total",
-            m.disk_buffer_replayed.load(Ordering::Relaxed),
+            &m.disk_buffer_replayed,
         ),
         (
-            "hallow_dest_circuit_open",
-            m.circuit_open.load(Ordering::Relaxed),
+            "hallow_dest_wal_evicted_segments_total",
+            &m.wal_evicted_segments,
         ),
-        (
-            "hallow_dest_permanent_errors_total",
-            m.permanent_errors.load(Ordering::Relaxed),
-        ),
-        (
-            "hallow_dest_auth_errors_total",
-            m.auth_errors.load(Ordering::Relaxed),
-        ),
-        (
-            "hallow_dest_not_found_errors_total",
-            m.not_found_errors.load(Ordering::Relaxed),
-        ),
+        ("hallow_dest_circuit_open", &m.circuit_open),
+        ("hallow_dest_permanent_errors_total", &m.permanent_errors),
+        ("hallow_dest_auth_errors_total", &m.auth_errors),
+        ("hallow_dest_not_found_errors_total", &m.not_found_errors),
         (
             "hallow_dest_splunk_ack_timeouts_total",
-            m.splunk_ack_timeouts.load(Ordering::Relaxed),
+            &m.splunk_ack_timeouts,
         ),
         (
             "hallow_dest_splunk_ack_config_errors_total",
-            m.splunk_ack_config_errors.load(Ordering::Relaxed),
+            &m.splunk_ack_config_errors,
         ),
         (
             "hallow_dest_quarantined_batches_total",
-            m.quarantined_batches.load(Ordering::Relaxed),
+            &m.quarantined_batches,
         ),
         (
             "hallow_dest_quarantined_events_total",
-            m.quarantined_events.load(Ordering::Relaxed),
+            &m.quarantined_events,
         ),
-        (
-            "hallow_dest_quarantine_bytes",
-            m.quarantine_bytes.load(Ordering::Relaxed),
-        ),
+        ("hallow_dest_quarantine_bytes", &m.quarantine_bytes),
         (
             "hallow_dest_quarantine_evicted_total",
-            m.quarantine_evicted.load(Ordering::Relaxed),
+            &m.quarantine_evicted,
         ),
-        (
-            "hallow_dest_open_batch_bytes",
-            m.open_batch_bytes.load(Ordering::Relaxed),
-        ),
+        ("hallow_dest_open_batch_bytes", &m.open_batch_bytes),
     ];
-    for (metric, val) in counters {
+    for (metric, atom) in counters {
+        let val = atom.load(Ordering::Relaxed);
         let _ = writeln!(out, "{metric}{{dest=\"{name}\",kind=\"{k}\"}} {val}");
     }
 }

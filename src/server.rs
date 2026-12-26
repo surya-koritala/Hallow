@@ -384,11 +384,31 @@ struct LogIngestRouter {
     folding_enabled: Arc<AtomicBool>,
     spill_cursor: Arc<AtomicU64>,
     byte_budget: Arc<Semaphore>,
+    max_ingest_bytes: usize,
+    destinations: Option<watch::Receiver<Arc<DestinationRouter>>>,
     cold_tap: Option<ColdTapHandle>,
 }
 
 impl LogIngestRouter {
     fn try_send(&self, payload: Bytes) -> bool {
+        if let Some(ref dest_rx) = self.destinations {
+            let router = dest_rx.borrow();
+            if router.is_enabled() {
+                let svc =
+                    std::str::from_utf8(peek_first_resource_service_name(&payload)).unwrap_or("");
+                let in_flight = self
+                    .max_ingest_bytes
+                    .saturating_sub(self.byte_budget.available_permits());
+                if router.would_reject_wal_full(
+                    crate::destinations::DestSignal::Logs,
+                    svc,
+                    payload.len(),
+                    in_flight,
+                ) {
+                    return false;
+                }
+            }
+        }
         let cost = u32::try_from(payload.len().max(1)).unwrap_or(u32::MAX);
         let Ok(permit) = Arc::clone(&self.byte_budget).try_acquire_many_owned(cost) else {
             return false;
@@ -1641,6 +1661,8 @@ fn init_ingest_routers(
         folding_enabled: Arc::new(AtomicBool::new(cfg.logs.enabled)),
         spill_cursor: Arc::new(AtomicU64::new(0)),
         byte_budget: log_budget,
+        max_ingest_bytes,
+        destinations: exporter.destinations_rx(),
         cold_tap,
     };
     (ingest_tx, trace_receivers, log_ingest_tx, log_receivers)
@@ -4911,6 +4933,8 @@ name = "c1"
             folding_enabled: Arc::new(AtomicBool::new(true)),
             spill_cursor: Arc::new(AtomicU64::new(0)),
             byte_budget: Arc::new(Semaphore::new(1024)),
+            max_ingest_bytes: 1024,
+            destinations: None,
             cold_tap: None,
         };
         assert!(router.try_send(Bytes::from_static(b"msg1")));
@@ -5322,5 +5346,195 @@ name = "c1"
             "customer.email attribute must be PII-redacted"
         );
         assert!(!saw_raw_email, "no raw PII may leak in body or attributes");
+    }
+
+    #[tokio::test]
+    #[allow(clippy::too_many_lines)]
+    async fn http_splunk_hec_and_otlp_return_503_429_when_block_wal_full_with_zero_accepted_loss() {
+        use crate::destinations::{DestinationConfig, DestinationKind};
+        use crate::sources::OtlpLogBatchEncoder;
+        use http_body_util::BodyExt;
+
+        // Mock downstream HEC sink (starts DOWN returning 503, then flips UP).
+        let sink_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let sink_addr = sink_listener.local_addr().unwrap();
+        let sink_up = Arc::new(AtomicBool::new(false));
+        let received_seqs = Arc::new(std::sync::Mutex::new(
+            std::collections::BTreeSet::<usize>::new(),
+        ));
+        let up_c = Arc::clone(&sink_up);
+        let rec_c = Arc::clone(&received_seqs);
+        let sink_task = tokio::spawn(async move {
+            while let Ok((stream, _)) = sink_listener.accept().await {
+                let up_i = Arc::clone(&up_c);
+                let rec_i = Arc::clone(&rec_c);
+                tokio::spawn(async move {
+                    let svc = service_fn(move |req: Request<Incoming>| {
+                        let up_r = Arc::clone(&up_i);
+                        let rec_r = Arc::clone(&rec_i);
+                        async move {
+                            let body = req
+                                .into_body()
+                                .collect()
+                                .await
+                                .map(http_body_util::Collected::to_bytes)
+                                .unwrap_or_default();
+                            if !up_r.load(Ordering::Relaxed) {
+                                return Ok::<_, Infallible>(
+                                    Response::builder()
+                                        .status(StatusCode::SERVICE_UNAVAILABLE)
+                                        .body(Full::new(Bytes::from_static(b"busy")))
+                                        .unwrap(),
+                                );
+                            }
+                            let text = String::from_utf8_lossy(&body);
+                            let mut g = rec_r.lock().unwrap();
+                            for line in text.lines() {
+                                if let Some(p) = line.find("seq_id=") {
+                                    let num: String = line[p + 7..]
+                                        .chars()
+                                        .take_while(char::is_ascii_digit)
+                                        .collect();
+                                    if let Ok(n) = num.parse::<usize>() {
+                                        g.insert(n);
+                                    }
+                                }
+                            }
+                            Ok(Response::builder()
+                                .status(StatusCode::OK)
+                                .body(Full::new(Bytes::from_static(
+                                    b"{\"text\":\"Success\",\"code\":0}",
+                                )))
+                                .unwrap())
+                        }
+                    });
+                    let _ = AutoServerBuilder::new(TokioExecutor::new())
+                        .serve_connection(TokioIo::new(stream), svc)
+                        .await;
+                });
+            }
+        });
+
+        // Reserve a free ephemeral port for Hallow's Splunk HEC HTTP source.
+        let hec_probe = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let hec_port = hec_probe.local_addr().unwrap().port();
+        drop(hec_probe);
+
+        let dir = std::env::temp_dir().join(format!(
+            "hallow-srv-wal-block-{}",
+            crate::sources::unix_now_ns()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+
+        let mut cfg = HallowConfig::default();
+        cfg.ingress.grpc_addr = "127.0.0.1:0".parse().unwrap();
+        cfg.ingress.http_addr = "127.0.0.1:0".parse().unwrap();
+        cfg.ingress.admin_addr = "127.0.0.1:0".parse().unwrap();
+        cfg.logs.enabled = false;
+        cfg.hot_export.enabled = false;
+        cfg.sources.http.enabled = true;
+        cfg.sources.http.addr = format!("127.0.0.1:{hec_port}");
+        cfg.sources.http.splunk_hec_token = "tok".to_owned();
+        cfg.destinations.enabled = true;
+        cfg.destinations.destinations.push(DestinationConfig {
+            name: "hec_block".to_owned(),
+            kind: DestinationKind::SplunkHec,
+            endpoint: format!("http://{sink_addr}"),
+            token: "tok".to_owned(),
+            wal_mode: "always".to_owned(),
+            wal_dir: dir.join("wal").display().to_string(),
+            wal_max_bytes: ByteSize::bytes(64 * 1024),
+            wal_segment_bytes: ByteSize::bytes(16 * 1024),
+            wal_sync_mode: "fsync".to_owned(),
+            on_backpressure: "block".to_owned(),
+            batch_max_rows: 1,
+            max_retries: 0,
+            circuit_breaker_failures: 1,
+            circuit_breaker_cooldown_ms: 100,
+            concurrency: 1,
+            ..Default::default()
+        });
+
+        let server = start(cfg).await.unwrap();
+        let http_addr = server.http_addr;
+        let client =
+            crate::tls::build_http_client(&crate::config::ClientTlsConfig::default(), false)
+                .unwrap();
+
+        let mut accepted_seqs = std::collections::BTreeSet::new();
+        let mut got_503 = 0usize;
+        let pad = "Z".repeat(7_500);
+        for seq in 1..=20usize {
+            let body = format!("{{\"event\":\"seq_id={seq} {pad}\",\"sourcetype\":\"test\"}}");
+            let req = Request::builder()
+                .method(Method::POST)
+                .uri(format!(
+                    "http://127.0.0.1:{hec_port}/services/collector/event"
+                ))
+                .header(AUTHORIZATION, "Splunk tok")
+                .header(CONTENT_TYPE, "application/json")
+                .body(Full::new(Bytes::from(body)))
+                .unwrap();
+            let resp = client.request(req).await.unwrap();
+            let st = resp.status();
+            let _ = resp.into_body().collect().await;
+            if st == StatusCode::OK {
+                accepted_seqs.insert(seq);
+                // Let the shard flush this accepted batch into DiskWal before next send.
+                tokio::time::sleep(Duration::from_millis(25)).await;
+            } else {
+                assert_eq!(st, StatusCode::SERVICE_UNAVAILABLE);
+                got_503 += 1;
+            }
+        }
+        assert!(!accepted_seqs.is_empty(), "must accept until WAL fills");
+        assert!(
+            got_503 >= 1,
+            "Splunk HEC must return HTTP 503 when block WAL is full"
+        );
+
+        // Also verify OTLP HTTP /v1/logs returns HTTP 429 when block WAL is full!
+        let mut enc = OtlpLogBatchEncoder::new("otlp-429");
+        let otlp_msg = format!("seq_id=99999 {pad}");
+        enc.push_record(
+            b"svc",
+            1_700_000_000_000_000_000,
+            9,
+            b"INFO",
+            otlp_msg.as_bytes(),
+            &[],
+        );
+        let (otlp_wire, _) = enc.finish().unwrap();
+        let otlp_req = Request::builder()
+            .method(Method::POST)
+            .uri(format!("http://{http_addr}/v1/logs"))
+            .header(CONTENT_TYPE, "application/x-protobuf")
+            .body(Full::new(otlp_wire))
+            .unwrap();
+        let otlp_resp = client.request(otlp_req).await.unwrap();
+        assert_eq!(
+            otlp_resp.status(),
+            StatusCode::TOO_MANY_REQUESTS,
+            "OTLP /v1/logs must return HTTP 429 when block WAL is full"
+        );
+
+        // Bring sink back online -> every single HTTP-200-accepted event arrives with ZERO loss!
+        sink_up.store(true, Ordering::Relaxed);
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while Instant::now() < deadline {
+            if received_seqs.lock().unwrap().len() >= accepted_seqs.len() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(30)).await;
+        }
+        let delivered = received_seqs.lock().unwrap().clone();
+        assert_eq!(
+            delivered, accepted_seqs,
+            "ZERO accepted events may be lost in block mode after WAL fills and sink recovers"
+        );
+
+        server.shutdown().await;
+        sink_task.abort();
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
