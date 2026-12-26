@@ -8,7 +8,7 @@
 # (`hec_test_server.py`), NOT Splunk Enterprise. All generated results and
 # reports are labeled: "HEC-compatible test server, not Splunk".
 #
-# Tests all 6 outage scenarios x REPEATS (default 3) with continuous traffic
+# Tests all 7 outage scenarios x REPEATS (default 3) with continuous traffic
 # flowing before, during, and after every outage:
 #   1. server_stopped               : stop HEC test server (ECONNREFUSED)
 #   2. server_stalled               : freeze HEC test server (TCP accepts hang)
@@ -19,42 +19,57 @@
 #                                     (indexer ack OFF on router)
 #   5b. accept_no_index_ack_on      : server returns HTTP 200 + ackId (ack=false)
 #                                     but never indexes (indexer ack ON on router)
-#   6. spool_overflow               : outage exceeding equal 256 MiB disk buffer
-#                                     (268,435,488 B — Vector disk minimum) across
-#                                     every tool (Vector uses when_full="block")
+#   6. spool_overflow               : outage exceeding equal 260 MiB disk buffer
+#                                     (272,629,760 B > Vector's 268,435,488 B
+#                                     minimum) across every tool (Vector uses
+#                                     buffer.when_full="block")
 #
 # Guarantees:
 #   - Requires non-empty AWS_PROFILE (refuses to use default profile).
 #   - Refuses to run on a dirty git tree or commit missing all merged code.
+#   - Calculates estimated total run time up front and refuses to start if it
+#     meets or exceeds AUTO_TERMINATE_MINS (run one tool or case subset per
+#     invocation so instances never outlive their safety timer).
 #   - Launches EC2 with `--instance-initiated-shutdown-behavior terminate` and
-#     an auto-terminate user-data shutdown timer (`AUTO_TERMINATE_MINS`).
+#     `shutdown -h +AUTO_TERMINATE_MINS` user-data safety timer.
 #   - Records each instance ID immediately after its launch so partial launch
 #     failures can never orphan an instance.
-#   - macOS bash 3.2 compatible (no ${VAR,,}, no unguarded empty arrays under
-#     set -u, no date +%s%N).
+#   - macOS bash 3.2 compatible (no bash 4+ case conversion, no unguarded empty
+#     arrays under set -u, no GNU date +%s%N).
 #   - Cribl is OFF by default (`INCLUDE_CRIBL=0`).
+#   - Separates config validation from daemon startup and redirects stdin,
+#     stdout, and stderr on every background remote process (no SSH hangs).
+#   - Tracks exact saved daemon PIDs (never `pgrep -f`) for Case 4 kill -9 proof.
+#   - Polls `/services/collector/ack` for any tool whose HEC source returns an
+#     `ackId` (such as Vector) and reports BOTH HTTP 2xx accepted events and
+#     ack-confirmed accepted events.
 #   - Proves 100% healthy baseline delivery before every case and actively
 #     verifies each outage actually occurred during the outage window.
-#   - Computes loss by exact set diff (`acked_seq_ids - received_seq_ids`),
+#   - Computes loss by exact set diff (`accepted_seq_ids - received_seq_ids`),
 #     reports duplicates separately, and measures recovery identically on the
 #     test server's clock from "server is back" to "last missing ID arrived".
 #
 # Usage (ONLY after explicit approval of AWS instance list & cost):
-#   AWS_PROFILE=myprofile ./benchmarks/aws/run_hec_outage_suite.sh
+#   AWS_PROFILE=myprofile TOOLS=hallow ./benchmarks/aws/run_hec_outage_suite.sh
+#   AWS_PROFILE=myprofile TOOLS=vector ./benchmarks/aws/run_hec_outage_suite.sh
 #
 # Optional overrides:
 #   AWS_REGION=us-east-2
 #   INSTANCE_TYPE=c7g.2xlarge
-#   AUTO_TERMINATE_MINS=240
+#   TOOLS=hallow                      # run one tool per invocation ("hallow" or "vector")
+#   CASES="1 2 3 4 5a 5b 6"           # or split into e.g. "1 2 3 4" and "5a 5b 6"
+#   AUTO_TERMINATE_MINS=360           # must exceed calculated estimated run time
 #   OUTAGE_SECS=600
 #   REPEATS=3
 #   EVENTS_PER_SEC=200
-#   CASE6_EVENTS_PER_SEC=1800         # ~550 KB/s => ~330 MiB in 600s (> 256 MiB cap)
+#   PAYLOAD_BYTES=220
+#   CASE6_SPOOL_MB=260                # 272,629,760 B (> Vector 268,435,488 B min)
+#   CASE6_EVENTS_PER_SEC=500
+#   CASE6_PAYLOAD_BYTES=2048          # ~1.1 MB/s => ~660 MiB in 600s (> 260 MiB cap)
 #   INCLUDE_CRIBL=0                   # set 1 only after clearing Cribl license terms
 #   VECTOR_VER=0.64.0
 #   CRIBL_VER=4.21.2
 #   CRIBL_BUILD=4.21.2-6bb7f54b
-#   CASES="1 2 3 4 5a 5b 6"
 # ==============================================================================
 set -euo pipefail
 
@@ -65,18 +80,23 @@ cd "${REPO_ROOT}"
 AWS_PROFILE="${AWS_PROFILE:-}"
 AWS_REGION="${AWS_REGION:-us-east-2}"
 INSTANCE_TYPE="${INSTANCE_TYPE:-c7g.2xlarge}"
-AUTO_TERMINATE_MINS="${AUTO_TERMINATE_MINS:-240}"
+AUTO_TERMINATE_MINS="${AUTO_TERMINATE_MINS:-360}"
 OUTAGE_SECS="${OUTAGE_SECS:-600}"
 WARMUP_SECS="${WARMUP_SECS:-20}"
 POST_RECOVERY_SECS="${POST_RECOVERY_SECS:-20}"
 REPEATS="${REPEATS:-3}"
 EVENTS_PER_SEC="${EVENTS_PER_SEC:-200}"
-CASE6_EVENTS_PER_SEC="${CASE6_EVENTS_PER_SEC:-1800}"
+PAYLOAD_BYTES="${PAYLOAD_BYTES:-220}"
+NORMAL_SPOOL_MB="${NORMAL_SPOOL_MB:-512}"
+CASE6_SPOOL_MB="${CASE6_SPOOL_MB:-260}"
+CASE6_EVENTS_PER_SEC="${CASE6_EVENTS_PER_SEC:-600}"
+CASE6_PAYLOAD_BYTES="${CASE6_PAYLOAD_BYTES:-2048}"
 INCLUDE_CRIBL="${INCLUDE_CRIBL:-0}"
 VECTOR_VER="${VECTOR_VER:-0.64.0}"
 CRIBL_VER="${CRIBL_VER:-4.21.2}"
 CRIBL_BUILD="${CRIBL_BUILD:-4.21.2-6bb7f54b}"
 RUST_TOOLCHAIN="${RUST_TOOLCHAIN:-1.97.1}"
+TOOLS="${TOOLS:-hallow}"
 CASES="${CASES:-1 2 3 4 5a 5b 6}"
 HEC_TOKEN="${HEC_TOKEN:-11111111-2222-3333-4444-555555555555}"
 
@@ -85,8 +105,37 @@ if [ -z "$AWS_PROFILE" ]; then
   exit 2
 fi
 
+if [ "$CASE6_SPOOL_MB" -lt 260 ]; then
+  echo "ERROR: CASE6_SPOOL_MB=${CASE6_SPOOL_MB} is too small; Vector v2 disk buffer requires >= 268,435,488 B (use >= 260 MiB)." >&2
+  exit 2
+fi
+
+# Validate Cribl opt-in if explicitly requested in TOOLS
+for t in $TOOLS; do
+  if [ "$t" = "cribl" ] && [ "$INCLUDE_CRIBL" != "1" ]; then
+    echo "ERROR: 'cribl' requested in TOOLS without INCLUDE_CRIBL=1 (Cribl is off by default until license terms are cleared)." >&2
+    exit 2
+  fi
+done
+TOOLS_LIST="$TOOLS"
+
+# Calculate estimated runtime and refuse to start if >= AUTO_TERMINATE_MINS
+TOOL_COUNT=0
+for _ in $TOOLS_LIST; do TOOL_COUNT=$((TOOL_COUNT + 1)); done
+CASE_COUNT=0
+for _ in $CASES; do CASE_COUNT=$((CASE_COUNT + 1)); done
+# Per repeat: preflight (~15s) + warmup + outage + post_recovery + drain/reconcile (~90s)
+PER_REPEAT_SECS=$((WARMUP_SECS + OUTAGE_SECS + POST_RECOVERY_SECS + 105))
+SETUP_AND_MARGIN_MINS=40
+EST_WORK_MINS=$(((TOOL_COUNT * CASE_COUNT * REPEATS * PER_REPEAT_SECS + 59) / 60))
+EST_TOTAL_MINS=$((EST_WORK_MINS + SETUP_AND_MARGIN_MINS))
+if [ "$EST_TOTAL_MINS" -ge "$AUTO_TERMINATE_MINS" ]; then
+  echo "ERROR: Estimated run time (${EST_TOTAL_MINS} min = ${TOOL_COUNT} tool(s) x ${CASE_COUNT} case(s) x ${REPEATS} repeat(s) x ${PER_REPEAT_SECS}s + ${SETUP_AND_MARGIN_MINS}m setup/margin) meets or exceeds AUTO_TERMINATE_MINS=${AUTO_TERMINATE_MINS}." >&2
+  echo "       Split into separate runs per tool (TOOLS=hallow / TOOLS=vector) or case subset (CASES='1 2 3 4'), or raise AUTO_TERMINATE_MINS." >&2
+  exit 2
+fi
+
 GIT_SHA="$(git rev-parse HEAD 2>/dev/null || echo unknown)"
-GIT_BRANCH="$(git rev-parse --abbrev-ref HEAD 2>/dev/null || echo unknown)"
 GIT_DIRTY="$(git status --porcelain 2>/dev/null | wc -l | tr -d ' ')"
 
 if [ "$GIT_DIRTY" != "0" ]; then
@@ -96,12 +145,6 @@ fi
 if ! grep -q "splunk_hec_ack_enabled" src/destinations/mod.rs || ! grep -q "batch_max_rows" src/destinations/mod.rs || ! grep -q "mixed-load" src/bench.rs; then
   echo "ERROR: HEAD (${GIT_SHA}) does not contain all merged code (requires PRs #30, #31, #32, #33 merged). Refusing to run." >&2
   exit 2
-fi
-
-if [ "$INCLUDE_CRIBL" = "1" ]; then
-  TOOLS_LIST="hallow vector cribl"
-else
-  TOOLS_LIST="hallow vector"
 fi
 
 RUN_TS="$(date -u +%Y%m%dT%H%M%SZ)"
@@ -139,61 +182,41 @@ record_instance() {
 }
 
 cleanup() {
-  local rc=$?
-  if [ "$CLEANUP_DONE" -eq 1 ]; then
-    return "$rc"
-  fi
+  if [ "$CLEANUP_DONE" = "1" ]; then return; fi
   CLEANUP_DONE=1
-  trap - EXIT INT TERM
-  set +eu
-  log "==> Cleaning up ephemeral AWS resources (${RUN_ID}, exit=${rc})..."
-  local tagged_ids
-  tagged_ids="$(aws_cmd ec2 describe-instances \
-    --filters "Name=tag:RunId,Values=${RUN_ID}" "Name=instance-state-name,Values=pending,running,stopping,stopped" \
-    --query 'Reservations[*].Instances[*].InstanceId' --output text 2>/dev/null || true)"
-  local all_ids=()
-  local id seen existing
-  for id in ${INSTANCE_IDS[@]+"${INSTANCE_IDS[@]}"} $tagged_ids; do
-    if [ -n "$id" ] && [ "$id" != "None" ]; then
-      seen=0
-      if [ "${#all_ids[@]}" -gt 0 ]; then
-        for existing in "${all_ids[@]}"; do
-          [ "$existing" = "$id" ] && seen=1 && break
-        done
-      fi
-      [ "$seen" -eq 0 ] && all_ids+=("$id")
-    fi
-  done
-  if [ "${#all_ids[@]}" -gt 0 ]; then
-    aws_cmd ec2 terminate-instances --instance-ids "${all_ids[@]}" >/dev/null 2>&1 || true
-    aws_cmd ec2 wait instance-terminated --instance-ids "${all_ids[@]}" >/dev/null 2>&1 || true
+  local rc=$?
+  log "==> Cleaning up ephemeral AWS resources (${RUN_ID})..."
+  if [ "${#INSTANCE_IDS[@]}" -gt 0 ]; then
+    aws_cmd ec2 terminate-instances --instance-ids ${INSTANCE_IDS[@]+"${INSTANCE_IDS[@]}"} >/dev/null 2>&1 || true
+    aws_cmd ec2 wait instance-terminated --instance-ids ${INSTANCE_IDS[@]+"${INSTANCE_IDS[@]}"} >/dev/null 2>&1 || true
   fi
   if [ -n "$SG_ID" ]; then
-    for _ in 1 2 3 4 5 6; do
+    local i=0
+    while [ "$i" -lt 6 ]; do
       aws_cmd ec2 delete-security-group --group-id "$SG_ID" >/dev/null 2>&1 && break || sleep 5
+      i=$((i + 1))
     done
   fi
-  if [ "$CREATED_KEY" -eq 1 ]; then
+  if [ "$CREATED_KEY" = "1" ]; then
     aws_cmd ec2 delete-key-pair --key-name "$KEY_NAME" >/dev/null 2>&1 || true
   fi
   rm -f "$KEY_FILE" "$USER_DATA_FILE"
-  log "==> AWS cleanup complete."
+  log "==> AWS cleanup complete (exit=${rc})."
   exit "$rc"
 }
 trap cleanup EXIT INT TERM
 
-log "==> [1/7] Resolving AL2023 ARM64 AMI in ${AWS_REGION} (HEC-compatible test server, not Splunk)"
-aws_cmd sts get-caller-identity >/dev/null
+log "==> [1/7] Resolving AL2023 ARM64 AMI in ${AWS_REGION} (profile=${AWS_PROFILE}, commit=${GIT_SHA}, est=${EST_TOTAL_MINS}m < timer=${AUTO_TERMINATE_MINS}m)"
 AMI_ARM="$(aws_cmd ssm get-parameter --name /aws/service/ami-amazon-linux-latest/al2023-ami-kernel-default-arm64 --query Parameter.Value --output text)"
 VPC_ID="$(aws_cmd ec2 describe-vpcs --filters Name=isDefault,Values=true --query 'Vpcs[0].VpcId' --output text)"
-SUBNET_ID="$(aws_cmd ec2 describe-subnets --filters "Name=vpc-id,Values=${VPC_ID}" --query 'Subnets[0].SubnetId' --output text)"
+SUBNET_ID="$(aws_cmd ec2 describe-subnets --filters Name=vpc-id,Values="${VPC_ID}" --query 'Subnets[0].SubnetId' --output text)"
 MY_IP="$(curl -fsS https://checkip.amazonaws.com | tr -d '[:space:]')"
 
 log "==> [2/7] Creating ephemeral SSH keypair & VPC security group"
 aws_cmd ec2 create-key-pair --key-name "$KEY_NAME" --query KeyMaterial --output text > "$KEY_FILE"
-chmod 600 "$KEY_FILE"
 CREATED_KEY=1
-SG_ID="$(aws_cmd ec2 create-security-group --group-name "${RUN_ID}-sg" --description "Ephemeral Hallow Task 7 HEC-compatible test server outage suite" --vpc-id "$VPC_ID" --query GroupId --output text)"
+chmod 600 "$KEY_FILE"
+SG_ID="$(aws_cmd ec2 create-security-group --group-name "${RUN_ID}-sg" --description "Ephemeral Hallow Task 7 HEC outage suite" --vpc-id "$VPC_ID" --query GroupId --output text)"
 aws_cmd ec2 authorize-security-group-ingress --group-id "$SG_ID" --protocol tcp --port 22 --cidr "${MY_IP}/32" >/dev/null
 aws_cmd ec2 authorize-security-group-ingress --group-id "$SG_ID" --protocol all --source-group "$SG_ID" >/dev/null
 
@@ -205,20 +228,27 @@ launch_node() {
     --key-name "$KEY_NAME" \
     --security-group-ids "$SG_ID" \
     --subnet-id "$SUBNET_ID" \
-    --associate-public-ip-address \
     --instance-initiated-shutdown-behavior terminate \
     --user-data "file://${USER_DATA_FILE}" \
     --block-device-mappings "[{\"DeviceName\":\"/dev/xvda\",\"Ebs\":{\"VolumeSize\":${vol_gb},\"VolumeType\":\"gp3\",\"DeleteOnTermination\":true}}]" \
-    --tag-specifications "ResourceType=instance,Tags=[{Key=Name,Value=${RUN_ID}-${role}},{Key=Project,Value=Hallow},{Key=RunId,Value=${RUN_ID}}]" \
+    --tag-specifications "ResourceType=instance,Tags=[{Key=Name,Value=${RUN_ID}-${role}},{Key=Project,Value=Hallow}]" \
     --query 'Instances[0].InstanceId' --output text
 }
 
 log "==> [3/7] Launching 3x ${INSTANCE_TYPE} (HECSRV + SUT + LOADGEN, auto-terminate=${AUTO_TERMINATE_MINS}m)"
-HECSRV_ID="$(launch_node hecsrv 30)"; record_instance "$HECSRV_ID"
-SUT_ID="$(launch_node sut 40)"; record_instance "$SUT_ID"
-LOADGEN_ID="$(launch_node loadgen 20)"; record_instance "$LOADGEN_ID"
+HECSRV_ID="$(launch_node hecsrv 30)"
+record_instance "$HECSRV_ID"
+log "    HECSRV launched: ${HECSRV_ID}"
 
-aws_cmd ec2 wait instance-running --instance-ids "$HECSRV_ID" "$SUT_ID" "$LOADGEN_ID"
+SUT_ID="$(launch_node sut 30)"
+record_instance "$SUT_ID"
+log "    SUT launched: ${SUT_ID}"
+
+LOADGEN_ID="$(launch_node loadgen 20)"
+record_instance "$LOADGEN_ID"
+log "    LOADGEN launched: ${LOADGEN_ID}"
+
+aws_cmd ec2 wait instance-running --instance-ids ${INSTANCE_IDS[@]+"${INSTANCE_IDS[@]}"}
 get_ip() { aws_cmd ec2 describe-instances --instance-ids "$1" --query "Reservations[0].Instances[0].$2" --output text; }
 HECSRV_PUB="$(get_ip "$HECSRV_ID" PublicIpAddress)"
 HECSRV_PRIV="$(get_ip "$HECSRV_ID" PrivateIpAddress)"
@@ -230,22 +260,24 @@ SSH_OPTS=(-i "$KEY_FILE" -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/
 rssh() { ssh "${SSH_OPTS[@]}" "ec2-user@$1" "$2"; }
 
 for host in "$HECSRV_PUB" "$SUT_PUB" "$LOADGEN_PUB"; do
-  for _ in $(seq 1 60); do
+  i=0
+  while [ "$i" -lt 60 ]; do
     if rssh "$host" "true" >/dev/null 2>&1; then break; fi
     sleep 3
+    i=$((i + 1))
   done
 done
 
-log "==> [4/7] Installing fake HEC-compatible test server on HECSRV, building Hallow + Vector v${VECTOR_VER} (INCLUDE_CRIBL=${INCLUDE_CRIBL}) on SUT"
+log "==> [4/7] Provisioning HEC-compatible test server, Hallow + Vector v${VECTOR_VER} (Cribl=${INCLUDE_CRIBL}), and loadgen"
 rssh "$HECSRV_PUB" "sudo dnf install -y -q python3 curl jq"
 rssh "$LOADGEN_PUB" "sudo dnf install -y -q python3 curl jq"
 
-# Upload lightweight pure-Python HEC-compatible test server (NOT Splunk) to HECSRV.
-# Supports:
+# Upload lightweight HEC-compatible test server ("HEC-compatible test server, not Splunk"):
 #   - POST /services/collector/event (gzip or plain, NDJSON or concatenated JSON)
 #   - POST /services/collector/ack (per-channel ackId -> true|false)
-#   - POST /_ctrl (mode=ok|503|stall|accept_no_index, ack_enabled=true|false, reset=true)
-#   - GET /_stats and GET /_export (exact received seq_ids, timestamps, duplicates)
+#   - GET  /services/collector/health* (200 OK)
+#   - POST /_ctrl (mode=ok|503|stall|accept_no_index, ack_enabled=true|false, reset=true, save=true)
+#   - GET  /_stats and GET /_export (exact received seq_ids, timestamps, duplicates)
 cat <<'PYEOF' | ssh "${SSH_OPTS[@]}" "ec2-user@${HECSRV_PUB}" "cat > /home/ec2-user/hec_test_server.py && chmod +x /home/ec2-user/hec_test_server.py"
 #!/usr/bin/env python3
 import argparse, gzip, json, os, re, signal, threading, time
@@ -402,8 +434,8 @@ def make_handler(state):
             self.wfile.write(body)
 
         def do_GET(self):
-            if self.path == "/_health":
-                self._send_json(200, {"status": "ok", "server": "HEC-compatible test server, not Splunk"})
+            if self.path == "/_health" or self.path.startswith("/services/collector/health"):
+                self._send_json(200, {"text": "HEC is healthy", "code": 17, "status": "ok", "server": "HEC-compatible test server, not Splunk"})
                 return
             if self.path == "/_stats":
                 with state.lock:
@@ -618,10 +650,14 @@ fi
 
 # Upload continuous HTTP HEC load generator to LOADGEN:
 # - Sends X-Splunk-Request-Channel header on every POST (required when Vector source acks are on!)
-# - Records EVERY exact seq_id acknowledged (HTTP 2xx) by the router into --acked-out!
+# - Records BOTH:
+#   * --http2xx-out : every seq_id that received HTTP 2xx from the router
+#   * --acked-out   : every seq_id confirmed accepted — for any tool returning an `ackId`
+#                     (like Vector), polls `/services/collector/ack` and records the seq_id
+#                     ONLY when `acks[str(ackId)] == true`.
 cat <<'PYEOF' | ssh "${SSH_OPTS[@]}" "ec2-user@${LOADGEN_PUB}" "cat > /home/ec2-user/outage_loadgen.py && chmod +x /home/ec2-user/outage_loadgen.py"
 #!/usr/bin/env python3
-import argparse, json, signal, time, urllib.request, uuid
+import argparse, json, signal, threading, time, urllib.request, uuid
 
 stop = False
 def handle_sig(signum, frame):
@@ -630,24 +666,38 @@ def handle_sig(signum, frame):
 signal.signal(signal.SIGTERM, handle_sig)
 signal.signal(signal.SIGINT, handle_sig)
 
+def derive_ack_url(event_url):
+    base = event_url.split("?")[0].rstrip("/")
+    for suf in ("/services/collector/event/1.0", "/services/collector/event", "/services/collector/raw", "/services/collector"):
+        if base.endswith(suf):
+            return base[:-len(suf)] + "/services/collector/ack"
+    return base + "/services/collector/ack"
+
 p = argparse.ArgumentParser()
 p.add_argument("--url", required=True)
+p.add_argument("--ack-url", default="")
 p.add_argument("--token", default="")
 p.add_argument("--tool", required=True)
 p.add_argument("--case", required=True)
 p.add_argument("--eps", type=float, default=200.0)
 p.add_argument("--batch-size", type=int, default=20)
+p.add_argument("--payload-bytes", type=int, default=220)
 p.add_argument("--start-seq", type=int, default=1)
 p.add_argument("--max-events", type=int, default=0)
+p.add_argument("--ack-drain-secs", type=float, default=30.0)
 p.add_argument("--out", required=True)
+p.add_argument("--http2xx-out", required=True)
 p.add_argument("--acked-out", required=True)
 args = p.parse_args()
 
+ack_url = args.ack_url or derive_ack_url(args.url)
 interval = args.batch_size / max(args.eps, 1.0)
 seq = args.start_seq - 1
 sent_events = 0
-acked_events = 0
+http_2xx_events = 0
+ack_confirmed_events = 0
 failed_batches = 0
+router_returned_ack_id = False
 start_ts = time.time()
 channel = str(uuid.uuid4())
 headers = {
@@ -657,7 +707,61 @@ headers = {
 if args.token:
     headers["Authorization"] = f"Splunk {args.token}"
 
-with open(args.acked_out, "w") as ack_f:
+lock = threading.Lock()
+pending_acks = {}  # ack_id(int) -> list[int] seq_ids
+poller_done = False
+
+ack_f = open(args.acked_out, "w", encoding="utf-8")
+h2xx_f = open(args.http2xx_out, "w", encoding="utf-8")
+
+def poll_pending_once():
+    global ack_confirmed_events
+    with lock:
+        ids = list(pending_acks.keys())
+    if not ids:
+        return False
+    # Poll in chunks of 500 ackIds so request stays small
+    any_confirmed = False
+    for i in range(0, len(ids), 500):
+        chunk = ids[i:i + 500]
+        req = urllib.request.Request(
+            ack_url,
+            data=json.dumps({"acks": chunk}).encode("utf-8"),
+            headers=headers,
+            method="POST",
+        )
+        try:
+            with urllib.request.urlopen(req, timeout=5) as resp:
+                data = json.loads(resp.read().decode("utf-8") or "{}")
+            acks_map = data.get("acks", {})
+            confirmed_seqs = []
+            with lock:
+                for aid in chunk:
+                    if acks_map.get(str(aid)) is True:
+                        seqs = pending_acks.pop(aid, None)
+                        if seqs:
+                            confirmed_seqs.extend(seqs)
+            if confirmed_seqs:
+                any_confirmed = True
+                with lock:
+                    ack_confirmed_events += len(confirmed_seqs)
+                    for sid in confirmed_seqs:
+                        ack_f.write(f"{sid}\n")
+                    ack_f.flush()
+        except Exception:
+            pass
+    return any_confirmed
+
+def poller_loop():
+    while not poller_done:
+        poll_pending_once()
+        time.sleep(0.4)
+
+poller = threading.Thread(target=poller_loop, daemon=True)
+poller.start()
+
+pad = "X" * max(1, args.payload_bytes)
+try:
     while not stop:
         if args.max_events > 0 and sent_events >= args.max_events:
             break
@@ -674,7 +778,7 @@ with open(args.acked_out, "w") as ack_f:
                 "time": round(time.time(), 3),
                 "source": "outage-loadgen",
                 "sourcetype": "hallow_outage_test",
-                "event": f"tool={args.tool} test_case={args.case} seq_id={seq} payload={'X'*220}",
+                "event": f"tool={args.tool} test_case={args.case} seq_id={seq} payload={pad}",
                 "fields": {
                     "tool": args.tool,
                     "test_case": args.case,
@@ -687,12 +791,29 @@ with open(args.acked_out, "w") as ack_f:
         req = urllib.request.Request(args.url, data=body, headers=headers, method="POST")
         try:
             with urllib.request.urlopen(req, timeout=5) as resp:
-                resp.read()
+                resp_raw = resp.read()
                 if 200 <= resp.status < 300:
-                    acked_events += len(batch_seqs)
+                    http_2xx_events += len(batch_seqs)
                     for sid in batch_seqs:
-                        ack_f.write(f"{sid}\n")
-                    ack_f.flush()
+                        h2xx_f.write(f"{sid}\n")
+                    h2xx_f.flush()
+                    ack_id = None
+                    try:
+                        parsed = json.loads(resp_raw.decode("utf-8") or "{}")
+                        if isinstance(parsed, dict) and "ackId" in parsed and parsed["ackId"] is not None:
+                            ack_id = int(parsed["ackId"])
+                    except Exception:
+                        ack_id = None
+                    if ack_id is not None:
+                        router_returned_ack_id = True
+                        with lock:
+                            pending_acks[ack_id] = batch_seqs
+                    else:
+                        with lock:
+                            ack_confirmed_events += len(batch_seqs)
+                            for sid in batch_seqs:
+                                ack_f.write(f"{sid}\n")
+                            ack_f.flush()
                 else:
                     failed_batches += 1
         except Exception:
@@ -701,29 +822,68 @@ with open(args.acked_out, "w") as ack_f:
         if dt < interval:
             time.sleep(interval - dt)
 
+    # After sends stop, continue polling pending ackIds until drained or timeout
+    drain_deadline = time.monotonic() + max(0.0, args.ack_drain_secs)
+    while time.monotonic() < drain_deadline:
+        with lock:
+            rem = len(pending_acks)
+        if rem == 0:
+            break
+        poll_pending_once()
+        time.sleep(0.4)
+finally:
+    poller_done = True
+    poller.join(timeout=2.0)
+    h2xx_f.close()
+    ack_f.close()
+
+with lock:
+    pending_unacked_events = sum(len(v) for v in pending_acks.values())
+
 summary = {
     "tool": args.tool,
     "case": args.case,
     "duration_s": round(time.time() - start_ts, 2),
     "sent_events": sent_events,
-    "acked_by_router_events": acked_events,
+    "http_2xx_events": http_2xx_events,
+    "ack_confirmed_events": ack_confirmed_events,
+    "pending_unacked_events": pending_unacked_events,
+    "router_returned_ack_id": router_returned_ack_id,
     "failed_batches": failed_batches,
     "max_seq_id": seq,
 }
-with open(args.out, "w") as f:
+with open(args.out, "w", encoding="utf-8") as f:
     json.dump(summary, f, indent=2)
 print(json.dumps(summary))
 PYEOF
 
+start_sut_daemon() {
+  local tool="$1"
+  if [ "$tool" = "hallow" ]; then
+    rssh "$SUT_PUB" "nohup /home/ec2-user/bin/hallow run -c /home/ec2-user/hallow-case.toml </dev/null >>/home/ec2-user/sut.log 2>&1 & echo \$! > /home/ec2-user/sut.pid"
+  elif [ "$tool" = "vector" ]; then
+    rssh "$SUT_PUB" "nohup /home/ec2-user/bin/vector -c /home/ec2-user/vector-case.toml </dev/null >>/home/ec2-user/sut.log 2>&1 & echo \$! > /home/ec2-user/sut.pid"
+  elif [ "$tool" = "cribl" ]; then
+    rssh "$SUT_PUB" "CRIBL_HOME=/home/ec2-user/work/cribl /home/ec2-user/work/cribl/bin/cribl start </dev/null >>/home/ec2-user/sut.log 2>&1"
+    rssh "$SUT_PUB" "pgrep -x cribl | head -n 1 > /home/ec2-user/sut.pid || true"
+  fi
+}
+
 write_sut_config_and_start() {
   local tool="$1" ack_enabled="$2" spool_mb="$3"
-  # Equal disk buffer size across ALL tools (minimum 256 MiB = 268,435,488 B for Vector v2 disk buffer)
+  # Equal disk buffer size across ALL tools (Case 6 uses >= 260 MiB = 272,629,760 B > Vector's 268,435,488 B min)
   local spool_bytes=$((spool_mb * 1024 * 1024))
   rssh "$SUT_PUB" "set -euo pipefail
+if [ -f /home/ec2-user/sut.pid ]; then
+  old_p=\$(cat /home/ec2-user/sut.pid 2>/dev/null || true)
+  if [ -n \"\$old_p\" ]; then kill -9 \"\$old_p\" >/dev/null 2>&1 || true; fi
+fi
 pkill -9 -x hallow >/dev/null 2>&1 || true
 pkill -9 -x vector >/dev/null 2>&1 || true
-pkill -9 -f 'cribl' >/dev/null 2>&1 || true
-rm -rf /home/ec2-user/spool /home/ec2-user/dlq
+if [ -x /home/ec2-user/work/cribl/bin/cribl ]; then
+  CRIBL_HOME=/home/ec2-user/work/cribl /home/ec2-user/work/cribl/bin/cribl stop >/dev/null 2>&1 || true
+fi
+rm -rf /home/ec2-user/spool /home/ec2-user/dlq /home/ec2-user/sut.log /home/ec2-user/sut.pid
 mkdir -p /home/ec2-user/spool /home/ec2-user/dlq
 "
   if [ "$tool" = "hallow" ]; then
@@ -732,6 +892,9 @@ mkdir -p /home/ec2-user/spool /home/ec2-user/dlq
 grpc_addr = "127.0.0.1:4317"
 http_addr = "127.0.0.1:4318"
 admin_addr = "0.0.0.0:9090"
+
+[logs]
+enabled = false
 
 [sources.http]
 enabled = true
@@ -761,9 +924,13 @@ dlq_uri = "file:///home/ec2-user/dlq"
 circuit_breaker_failures = 3
 circuit_breaker_cooldown_ms = 2000
 TOML
-    rssh "$SUT_PUB" "/home/ec2-user/bin/hallow validate -c /home/ec2-user/hallow-case.toml && nohup /home/ec2-user/bin/hallow run -c /home/ec2-user/hallow-case.toml >/home/ec2-user/sut.log 2>&1 &"
+    # Run validate synchronously FIRST, then start daemon in separate command with </dev/null >/log 2>&1 &
+    rssh "$SUT_PUB" "/home/ec2-user/bin/hallow validate -c /home/ec2-user/hallow-case.toml"
+    start_sut_daemon "hallow"
   elif [ "$tool" = "vector" ]; then
     cat <<TOML | ssh "${SSH_OPTS[@]}" "ec2-user@${SUT_PUB}" "cat > /home/ec2-user/vector-case.toml"
+data_dir = "/home/ec2-user/spool"
+
 [api]
 enabled = true
 address = "127.0.0.1:8686"
@@ -772,7 +939,10 @@ address = "127.0.0.1:8686"
 type = "splunk_hec"
 address = "0.0.0.0:8088"
 valid_tokens = ["${HEC_TOKEN}"]
-acknowledgements = true
+
+[sources.hec_in.acknowledgements]
+enabled = true
+max_pending_acks = 10000000
 
 [transforms.stamp_id]
 type = "remap"
@@ -788,15 +958,19 @@ endpoint = "http://${HECSRV_PRIV}:8088"
 default_token = "${HEC_TOKEN}"
 index = "hallow_outage"
 indexed_fields = ["hallow_event_id"]
+encoding.codec = "text"
+healthcheck.enabled = false
+request.timeout_secs = 5
 acknowledgements.enabled = true
 acknowledgements.indexer_acknowledgements_enabled = ${ack_enabled}
 acknowledgements.query_interval = 1
-encoding.codec = "text"
+acknowledgements.retry_limit = 30
 buffer.type = "disk"
 buffer.max_size = ${spool_bytes}
 buffer.when_full = "block"
 TOML
-    rssh "$SUT_PUB" "VECTOR_DATA_DIR=/home/ec2-user/spool /home/ec2-user/bin/vector validate --no-environment /home/ec2-user/vector-case.toml && VECTOR_DATA_DIR=/home/ec2-user/spool nohup /home/ec2-user/bin/vector -c /home/ec2-user/vector-case.toml >/home/ec2-user/sut.log 2>&1 &"
+    rssh "$SUT_PUB" "/home/ec2-user/bin/vector validate --no-environment /home/ec2-user/vector-case.toml"
+    start_sut_daemon "vector"
   elif [ "$tool" = "cribl" ]; then
     rssh "$SUT_PUB" "set -euo pipefail
 CRIBL_HOME=/home/ec2-user/work/cribl
@@ -839,8 +1013,8 @@ routes:
     output: splunk_out
     enableOutputExpression: false
 EOF
-CRIBL_HOME=\"\$CRIBL_HOME\" \"\$CRIBL_HOME/bin/cribl\" restart >/home/ec2-user/sut.log 2>&1
 "
+    start_sut_daemon "cribl"
   fi
   sleep 4
 }
@@ -854,7 +1028,7 @@ while true; do
   echo \"\$max_b\" > /home/ec2-user/peak_spool.txt
   sleep 1
 done
-' >/dev/null 2>&1 & echo \$! > /home/ec2-user/spool_mon.pid"
+' </dev/null >/dev/null 2>&1 & echo \$! > /home/ec2-user/spool_mon.pid"
 }
 
 measure_peak_spool_stop() {
@@ -864,16 +1038,18 @@ measure_peak_spool_stop() {
 run_case_repeat() {
   local tool="$1" case_id="$2" rep="$3"
   local ack_enabled="true"
-  local spool_mb=512
+  local spool_mb="$NORMAL_SPOOL_MB"
   local eps="$EVENTS_PER_SEC"
+  local pay_bytes="$PAYLOAD_BYTES"
   if [ "$case_id" = "5a" ]; then ack_enabled="false"; fi
   if [ "$case_id" = "6" ]; then
-    # Equal 256 MiB (268,435,488 B) disk buffer across ALL tools (Vector disk minimum)
-    spool_mb=256
+    # Equal >= 260 MiB (272,629,760 B > Vector 268,435,488 B minimum) across ALL tools
+    spool_mb="$CASE6_SPOOL_MB"
     eps="$CASE6_EVENTS_PER_SEC"
+    pay_bytes="$CASE6_PAYLOAD_BYTES"
   fi
 
-  log "=== tool=${tool} case=${case_id} repeat=${rep}/${REPEATS} (ack=${ack_enabled}, spool=${spool_mb}MiB, eps=${eps}, outage=${OUTAGE_SECS}s) ==="
+  log "=== tool=${tool} case=${case_id} repeat=${rep}/${REPEATS} (ack=${ack_enabled}, spool=${spool_mb}MiB, eps=${eps}, payload=${pay_bytes}B, outage=${OUTAGE_SECS}s) ==="
   rssh "$HECSRV_PUB" "sudo systemctl start hec-test-server.service; sleep 1; curl -fsS -X POST http://127.0.0.1:8088/_ctrl -d '{\"reset\":true,\"mode\":\"ok\",\"ack_enabled\":${ack_enabled}}' >/dev/null"
   write_sut_config_and_start "$tool" "$ack_enabled" "$spool_mb"
 
@@ -882,8 +1058,10 @@ run_case_repeat() {
   rssh "$LOADGEN_PUB" "python3 /home/ec2-user/outage_loadgen.py \
     --url 'http://${SUT_PRIV}:8088/services/collector/event' \
     --token '${HEC_TOKEN}' --tool '${tool}' --case 'preflight_${case_id}' \
-    --eps 200 --batch-size 20 --start-seq 1 --max-events 400 \
-    --out '/home/ec2-user/${pf_tag}.json' --acked-out '/home/ec2-user/${pf_tag}.acked.txt'" >/dev/null
+    --eps 200 --batch-size 20 --payload-bytes 220 --start-seq 1 --max-events 400 --ack-drain-secs 15 \
+    --out '/home/ec2-user/${pf_tag}.json' \
+    --http2xx-out '/home/ec2-user/${pf_tag}.http2xx.txt' \
+    --acked-out '/home/ec2-user/${pf_tag}.acked.txt'" >/dev/null
   sleep 4
   local pf_acked pf_export pf_ok
   pf_acked="$(rssh "$LOADGEN_PUB" "cat /home/ec2-user/${pf_tag}.acked.txt")"
@@ -907,7 +1085,8 @@ open(p, "w").write(json.dumps({
     "server_label": "HEC-compatible test server, not Splunk",
     "git_commit": sha, "tool": tool, "case": case_id, "repeat": int(rep),
     "status": "PREFLIGHT_FAILED", "preflight": pf, "outage_verified": False,
-    "missing_vs_acked": -1, "duplicates": 0
+    "http_2xx_exact_count": 0, "ack_confirmed_exact_count": 0,
+    "missing_vs_http_2xx": -1, "missing_vs_ack_confirmed": -1, "duplicates": 0
 }, indent=2))
 PYEOF
     return 0
@@ -921,15 +1100,18 @@ PYEOF
   rssh "$LOADGEN_PUB" "nohup python3 /home/ec2-user/outage_loadgen.py \
     --url 'http://${SUT_PRIV}:8088/services/collector/event' \
     --token '${HEC_TOKEN}' --tool '${tool}' --case 'case_${case_id}_r${rep}' \
-    --eps '${eps}' --batch-size 20 --start-seq 10000 \
-    --out '/home/ec2-user/${run_tag}.json' --acked-out '/home/ec2-user/${run_tag}.acked.txt' \
-    >/home/ec2-user/loadgen.log 2>&1 & echo \$! > /home/ec2-user/loadgen.pid"
+    --eps '${eps}' --batch-size 20 --payload-bytes '${pay_bytes}' --start-seq 10000 --ack-drain-secs 45 \
+    --out '/home/ec2-user/${run_tag}.json' \
+    --http2xx-out '/home/ec2-user/${run_tag}.http2xx.txt' \
+    --acked-out '/home/ec2-user/${run_tag}.acked.txt' \
+    </dev/null >/home/ec2-user/loadgen.log 2>&1 & echo \$! > /home/ec2-user/loadgen.pid"
 
   sleep "$WARMUP_SECS"
 
   # 2. INJECT OUTAGE & ACTIVELY PROVE IT HAPPENED
   local outage_proof="unverified"
   local server_back_ts="0"
+  local snap_before_back_cmd="cp /home/ec2-user/${run_tag}.http2xx.txt /home/ec2-user/${run_tag}.http2xx_before_back.txt 2>/dev/null || touch /home/ec2-user/${run_tag}.http2xx_before_back.txt"
   case "$case_id" in
     1)
       rssh "$HECSRV_PUB" "curl -fsS -X POST http://127.0.0.1:8088/_ctrl -d '{\"save\":true}' >/dev/null; sudo systemctl stop hec-test-server.service"
@@ -938,7 +1120,7 @@ PYEOF
         outage_proof="verified_tcp_refused"
       fi
       sleep "$OUTAGE_SECS"
-      rssh "$LOADGEN_PUB" "cp /home/ec2-user/${run_tag}.acked.txt /home/ec2-user/${run_tag}.acked_before_back.txt 2>/dev/null || touch /home/ec2-user/${run_tag}.acked_before_back.txt"
+      rssh "$LOADGEN_PUB" "$snap_before_back_cmd"
       rssh "$HECSRV_PUB" "sudo systemctl start hec-test-server.service; sleep 1"
       server_back_ts="$(rssh "$HECSRV_PUB" "curl -fsS -X POST http://127.0.0.1:8088/_ctrl -d '{\"mode\":\"ok\",\"ack_enabled\":${ack_enabled},\"mark_back\":true}' | jq -r .server_back_ts")"
       ;;
@@ -949,7 +1131,7 @@ PYEOF
       stalled_n="$(rssh "$HECSRV_PUB" "curl -fsS http://127.0.0.1:8088/_stats | jq -r .stalled_count")"
       if [ "${stalled_n:-0}" -gt 0 ]; then outage_proof="verified_stalled(${stalled_n})"; fi
       sleep "$OUTAGE_SECS"
-      rssh "$LOADGEN_PUB" "cp /home/ec2-user/${run_tag}.acked.txt /home/ec2-user/${run_tag}.acked_before_back.txt 2>/dev/null || touch /home/ec2-user/${run_tag}.acked_before_back.txt"
+      rssh "$LOADGEN_PUB" "$snap_before_back_cmd"
       server_back_ts="$(rssh "$HECSRV_PUB" "curl -fsS -X POST http://127.0.0.1:8088/_ctrl -d '{\"mode\":\"ok\",\"mark_back\":true}' | jq -r .server_back_ts")"
       ;;
     3)
@@ -959,30 +1141,27 @@ PYEOF
       c503="$(rssh "$HECSRV_PUB" "curl -fsS http://127.0.0.1:8088/_stats | jq -r .http_503_count")"
       if [ "${c503:-0}" -gt 0 ]; then outage_proof="verified_http_503(${c503})"; fi
       sleep "$OUTAGE_SECS"
-      rssh "$LOADGEN_PUB" "cp /home/ec2-user/${run_tag}.acked.txt /home/ec2-user/${run_tag}.acked_before_back.txt 2>/dev/null || touch /home/ec2-user/${run_tag}.acked_before_back.txt"
+      rssh "$LOADGEN_PUB" "$snap_before_back_cmd"
       server_back_ts="$(rssh "$HECSRV_PUB" "curl -fsS -X POST http://127.0.0.1:8088/_ctrl -d '{\"mode\":\"ok\",\"mark_back\":true}' | jq -r .server_back_ts")"
       ;;
     4)
       rssh "$HECSRV_PUB" "curl -fsS -X POST http://127.0.0.1:8088/_ctrl -d '{\"save\":true}' >/dev/null; sudo systemctl stop hec-test-server.service"
       sleep "$((OUTAGE_SECS / 3))"
-      local old_pid new_pid
-      old_pid="$(rssh "$SUT_PUB" "pgrep -f '${tool}' | head -n 1 || echo 0")"
-      rssh "$SUT_PUB" "pkill -9 -x hallow || pkill -9 -x vector || pkill -9 -f cribl || true"
-      sleep 2
-      if [ "$tool" = "hallow" ]; then
-        rssh "$SUT_PUB" "nohup /home/ec2-user/bin/hallow run -c /home/ec2-user/hallow-case.toml >>/home/ec2-user/sut.log 2>&1 &"
-      elif [ "$tool" = "vector" ]; then
-        rssh "$SUT_PUB" "VECTOR_DATA_DIR=/home/ec2-user/spool nohup /home/ec2-user/bin/vector -c /home/ec2-user/vector-case.toml >>/home/ec2-user/sut.log 2>&1 &"
-      else
-        rssh "$SUT_PUB" "CRIBL_HOME=/home/ec2-user/work/cribl /home/ec2-user/work/cribl/bin/cribl start >>/home/ec2-user/sut.log 2>&1"
-      fi
-      sleep 2
-      new_pid="$(rssh "$SUT_PUB" "pgrep -f '${tool}' | head -n 1 || echo 0")"
-      if [ "$old_pid" != "$new_pid" ] && [ "$new_pid" != "0" ]; then
+      local old_pid new_pid was_alive killed_ok new_alive
+      old_pid="$(rssh "$SUT_PUB" "cat /home/ec2-user/sut.pid 2>/dev/null || pgrep -x '${tool}' | head -n 1 || echo 0")"
+      was_alive="$(rssh "$SUT_PUB" "kill -0 '${old_pid}' 2>/dev/null && echo 1 || echo 0")"
+      rssh "$SUT_PUB" "kill -9 '${old_pid}' >/dev/null 2>&1 || true"
+      sleep 1
+      killed_ok="$(rssh "$SUT_PUB" "kill -0 '${old_pid}' 2>/dev/null && echo 0 || echo 1")"
+      start_sut_daemon "$tool"
+      sleep 3
+      new_pid="$(rssh "$SUT_PUB" "cat /home/ec2-user/sut.pid 2>/dev/null || pgrep -x '${tool}' | head -n 1 || echo 0")"
+      new_alive="$(rssh "$SUT_PUB" "kill -0 '${new_pid}' 2>/dev/null && echo 1 || echo 0")"
+      if [ "$was_alive" = "1" ] && [ "$killed_ok" = "1" ] && [ "$new_alive" = "1" ] && [ "$old_pid" != "$new_pid" ] && [ "$new_pid" != "0" ]; then
         outage_proof="verified_stopped_and_kill9(${old_pid}->${new_pid})"
       fi
       sleep "$((OUTAGE_SECS - OUTAGE_SECS / 3))"
-      rssh "$LOADGEN_PUB" "cp /home/ec2-user/${run_tag}.acked.txt /home/ec2-user/${run_tag}.acked_before_back.txt 2>/dev/null || touch /home/ec2-user/${run_tag}.acked_before_back.txt"
+      rssh "$LOADGEN_PUB" "$snap_before_back_cmd"
       rssh "$HECSRV_PUB" "sudo systemctl start hec-test-server.service; sleep 1"
       server_back_ts="$(rssh "$HECSRV_PUB" "curl -fsS -X POST http://127.0.0.1:8088/_ctrl -d '{\"mode\":\"ok\",\"ack_enabled\":${ack_enabled},\"mark_back\":true}' | jq -r .server_back_ts")"
       ;;
@@ -993,27 +1172,30 @@ PYEOF
       ani_n="$(rssh "$HECSRV_PUB" "curl -fsS http://127.0.0.1:8088/_stats | jq -r .accepted_not_indexed")"
       if [ "${ani_n:-0}" -gt 0 ]; then outage_proof="verified_accept_no_index(${ani_n})"; fi
       sleep "$((OUTAGE_SECS > 10 ? OUTAGE_SECS - 10 : 1))"
-      rssh "$LOADGEN_PUB" "cp /home/ec2-user/${run_tag}.acked.txt /home/ec2-user/${run_tag}.acked_before_back.txt 2>/dev/null || touch /home/ec2-user/${run_tag}.acked_before_back.txt"
+      rssh "$LOADGEN_PUB" "$snap_before_back_cmd"
       server_back_ts="$(rssh "$HECSRV_PUB" "curl -fsS -X POST http://127.0.0.1:8088/_ctrl -d '{\"mode\":\"ok\",\"mark_back\":true}' | jq -r .server_back_ts")"
       ;;
     6)
       rssh "$HECSRV_PUB" "curl -fsS -X POST http://127.0.0.1:8088/_ctrl -d '{\"save\":true}' >/dev/null; sudo systemctl stop hec-test-server.service"
       sleep "$OUTAGE_SECS"
-      local cur_sp
+      local cur_sp min_fill_bytes
       cur_sp="$(rssh "$SUT_PUB" "cat /home/ec2-user/peak_spool.txt 2>/dev/null || echo 0")"
-      if [ "${cur_sp:-0}" -ge 200000000 ]; then
+      min_fill_bytes=$((spool_mb * 1024 * 1024 * 80 / 100))
+      if [ "${cur_sp:-0}" -ge "$min_fill_bytes" ]; then
         outage_proof="verified_spool_filled(${cur_sp}B)"
       else
         outage_proof="spool_reached(${cur_sp}B)"
       fi
-      rssh "$LOADGEN_PUB" "cp /home/ec2-user/${run_tag}.acked.txt /home/ec2-user/${run_tag}.acked_before_back.txt 2>/dev/null || touch /home/ec2-user/${run_tag}.acked_before_back.txt"
+      rssh "$LOADGEN_PUB" "$snap_before_back_cmd"
       rssh "$HECSRV_PUB" "sudo systemctl start hec-test-server.service; sleep 1"
       server_back_ts="$(rssh "$HECSRV_PUB" "curl -fsS -X POST http://127.0.0.1:8088/_ctrl -d '{\"mode\":\"ok\",\"ack_enabled\":${ack_enabled},\"mark_back\":true}' | jq -r .server_back_ts")"
       ;;
   esac
 
   sleep "$POST_RECOVERY_SECS"
-  rssh "$LOADGEN_PUB" "kill -TERM \$(cat /home/ec2-user/loadgen.pid) >/dev/null 2>&1 || true; sleep 2"
+  rssh "$LOADGEN_PUB" "kill -TERM \$(cat /home/ec2-user/loadgen.pid) >/dev/null 2>&1 || true"
+  # Wait for loadgen (including its /services/collector/ack drain poll) to exit cleanly
+  rssh "$LOADGEN_PUB" "lg_p=\$(cat /home/ec2-user/loadgen.pid 2>/dev/null || true); if [ -n \"\$lg_p\" ]; then for _ in \$(seq 1 60); do kill -0 \"\$lg_p\" 2>/dev/null || break; sleep 1; done; fi"
 
   # Wait up to 240s for HEC test server unique_seq_ids to stop increasing for 6 consecutive seconds
   local last_u=0 stable=0
@@ -1033,8 +1215,9 @@ PYEOF
   local peak_spool
   peak_spool="$(measure_peak_spool_stop)"
   scp "${SSH_OPTS[@]}" -q "ec2-user@${LOADGEN_PUB}:/home/ec2-user/${run_tag}.json" "${RAW_DIR}/runs/${run_tag}.loadgen.json"
+  scp "${SSH_OPTS[@]}" -q "ec2-user@${LOADGEN_PUB}:/home/ec2-user/${run_tag}.http2xx.txt" "${RAW_DIR}/runs/${run_tag}.http2xx.txt"
   scp "${SSH_OPTS[@]}" -q "ec2-user@${LOADGEN_PUB}:/home/ec2-user/${run_tag}.acked.txt" "${RAW_DIR}/runs/${run_tag}.acked.txt"
-  scp "${SSH_OPTS[@]}" -q "ec2-user@${LOADGEN_PUB}:/home/ec2-user/${run_tag}.acked_before_back.txt" "${RAW_DIR}/runs/${run_tag}.acked_before_back.txt"
+  scp "${SSH_OPTS[@]}" -q "ec2-user@${LOADGEN_PUB}:/home/ec2-user/${run_tag}.http2xx_before_back.txt" "${RAW_DIR}/runs/${run_tag}.http2xx_before_back.txt"
   rssh "$HECSRV_PUB" "curl -fsS http://127.0.0.1:8088/_export" > "${RAW_DIR}/runs/${run_tag}.hecsrv.json"
 
   local hallow_metrics=""
@@ -1042,37 +1225,46 @@ PYEOF
     hallow_metrics="$(rssh "$SUT_PUB" "curl -fsS http://127.0.0.1:9090/metrics 2>/dev/null | grep -E 'hallow_(dest|wal)_' || true")"
   fi
 
-  # 3. EXACT SET-DIFF RECONCILIATION & SERVER-CLOCK RECOVERY TIME
+  # 3. EXACT SET-DIFF RECONCILIATION (BOTH HTTP 2xx AND ACK-CONFIRMED) & SERVER-CLOCK RECOVERY
+  if [ "$case_id" = "6" ]; then
+    local min_fill_final=$((spool_mb * 1024 * 1024 * 80 / 100))
+    if [ "${peak_spool:-0}" -ge "$min_fill_final" ]; then
+      outage_proof="verified_spool_filled(${peak_spool}B)"
+    fi
+  fi
   python3 - "${RAW_DIR}/runs/${tool}_case_${case_id}_r${rep}.json" \
     "${RAW_DIR}/runs/${run_tag}.loadgen.json" \
+    "${RAW_DIR}/runs/${run_tag}.http2xx.txt" \
     "${RAW_DIR}/runs/${run_tag}.acked.txt" \
-    "${RAW_DIR}/runs/${run_tag}.acked_before_back.txt" \
+    "${RAW_DIR}/runs/${run_tag}.http2xx_before_back.txt" \
     "${RAW_DIR}/runs/${run_tag}.hecsrv.json" \
     "$tool" "$case_id" "$rep" "$outage_proof" "$server_back_ts" "$peak_spool" "$hallow_metrics" "$GIT_SHA" <<'PYEOF'
 import json, sys
-(out_p, lg_p, ack_p, ack_back_p, srv_p, tool, case_id, rep, proof, back_ts_s, peak_sp, metrics_s, sha) = sys.argv[1:14]
+(out_p, lg_p, h2xx_p, ack_p, before_back_p, srv_p, tool, case_id, rep, proof, back_ts_s, peak_sp, metrics_s, sha) = sys.argv[1:15]
 ld = json.load(open(lg_p))
 sv = json.load(open(srv_p))
+http_2xx_ids = {int(x) for x in open(h2xx_p) if x.strip()}
 acked_ids = {int(x) for x in open(ack_p) if x.strip()}
-acked_before_back_ids = {int(x) for x in open(ack_back_p) if x.strip()}
+before_back_ids = {int(x) for x in open(before_back_p) if x.strip()}
 rec_counts = {int(k): int(v) for k, v in sv.get("received_counts", {}).items()}
 first_ts = {int(k): float(v) for k, v in sv.get("first_arrival_ts", {}).items()}
 received_ids = set(rec_counts.keys())
 
-missing_ids = sorted(acked_ids - received_ids)
+missing_vs_http_2xx = sorted(http_2xx_ids - received_ids)
+missing_vs_ack_confirmed = sorted(acked_ids - received_ids)
 unacked_received = sorted(received_ids - acked_ids)
 duplicates = sum(c - 1 for c in rec_counts.values() if c > 1)
 
 back_ts = float(back_ts_s or sv.get("server_back_ts") or 0.0)
 # Identical recovery metric for every tool: time from server_back_ts until the LAST
-# outage-buffered missing ID (acked before server came back, arrived after server_back_ts)
+# outage-buffered ID (2xx'd before server came back, first arrived at/after server_back_ts)
 # was indexed on the HEC test server — unpolluted by post-recovery loadgen traffic!
 outage_buffered_arrivals = [
     first_ts[sid]
-    for sid in (acked_before_back_ids & received_ids)
+    for sid in (before_back_ids & received_ids)
     if first_ts.get(sid, 0.0) >= back_ts
 ]
-if missing_ids:
+if missing_vs_ack_confirmed:
     recovery_s = None
     recovery_status = "INCOMPLETE_MISSING_IDS"
 elif back_ts > 0.0 and outage_buffered_arrivals:
@@ -1088,7 +1280,7 @@ for line in metrics_s.splitlines():
         evictions = int(float(line.split()[-1]))
 
 outage_verified = proof.startswith("verified_")
-status = "PASS" if (outage_verified and len(missing_ids) == 0) else "FAIL_OR_LOSS"
+status = "PASS" if (outage_verified and len(missing_vs_ack_confirmed) == 0) else "FAIL_OR_LOSS"
 rec = {
     "server_label": "HEC-compatible test server, not Splunk",
     "git_commit": sha,
@@ -1099,10 +1291,14 @@ rec = {
     "outage_verified": outage_verified,
     "outage_proof": proof,
     "sent_events": int(ld.get("sent_events", 0)),
-    "acked_by_router_exact_count": len(acked_ids),
+    "router_returned_ack_id": bool(ld.get("router_returned_ack_id", False)),
+    "http_2xx_exact_count": len(http_2xx_ids),
+    "ack_confirmed_exact_count": len(acked_ids),
+    "pending_unacked_events": int(ld.get("pending_unacked_events", 0)),
     "received_unique_exact_count": len(received_ids),
-    "missing_vs_acked": len(missing_ids),
-    "missing_sample_ids": missing_ids[:20],
+    "missing_vs_http_2xx": len(missing_vs_http_2xx),
+    "missing_vs_ack_confirmed": len(missing_vs_ack_confirmed),
+    "missing_sample_ids": missing_vs_ack_confirmed[:20],
     "unacked_but_received": len(unacked_received),
     "duplicates": duplicates,
     "peak_spool_bytes": int(peak_sp),
@@ -1149,27 +1345,34 @@ lines = [
     f"- **Outage duration:** `{outage_s} s` per case · **Repeats:** `{reps}` per case",
     f"- **Raw results:** `{os.path.relpath(raw_dir)}`",
     "",
-    "| Tool | Case | Repeats | Acked (med) | Missing (med / worst) | Duplicates (med / max) | Peak Spool MiB (max) | Recovery s (med) | Outage Verified |",
-    "| :--- | :--- | ---: | ---: | ---: | ---: | ---: | ---: | :--- |",
+    "| Tool | Case | Repeats | HTTP 2xx (med) | Ack Confirmed (med) | Missing vs 2xx (med/worst) | Missing vs Acked (med/worst) | Duplicates (med/max) | Peak Spool MiB (max) | Recovery s (med) | Outage Verified |",
+    "| :--- | :--- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | :--- |",
 ]
 failed = []
 for (tool, case_id), items in sorted(by_key.items()):
-    acked_med = int(statistics.median([x.get("acked_by_router_exact_count", 0) for x in items]))
-    miss_vals = [x.get("missing_vs_acked", -1) for x in items]
+    h2xx_med = int(statistics.median([x.get("http_2xx_exact_count", 0) for x in items]))
+    acked_med = int(statistics.median([x.get("ack_confirmed_exact_count", 0) for x in items]))
+    m2xx = [x.get("missing_vs_http_2xx", -1) for x in items]
+    mack = [x.get("missing_vs_ack_confirmed", -1) for x in items]
     dup_vals = [x.get("duplicates", 0) for x in items]
     spool_max = max(x.get("peak_spool_bytes", 0) for x in items) / (1024.0 * 1024.0)
     recs = [x["recovery_s"] for x in items if x.get("recovery_s") is not None]
     rec_s = f"{statistics.median(recs):.1f}" if recs else "INCOMPLETE"
     ver = sum(1 for x in items if x.get("outage_verified"))
     lines.append(
-        f"| `{tool}` | `{case_id}` | {len(items)} | {acked_med:,} "
-        f"| {int(statistics.median(miss_vals)):,} / **{max(miss_vals):,}** "
+        f"| `{tool}` | `{case_id}` | {len(items)} | {h2xx_med:,} | {acked_med:,} "
+        f"| {int(statistics.median(m2xx)):,} / **{max(m2xx):,}** "
+        f"| {int(statistics.median(mack)):,} / **{max(mack):,}** "
         f"| {int(statistics.median(dup_vals)):,} / {max(dup_vals):,} "
         f"| {spool_max:.1f} | {rec_s} | {ver}/{len(items)} |"
     )
     for x in items:
         if x.get("status") != "PASS":
-            failed.append(f"- `{tool}` case `{case_id}` repeat `{x.get('repeat')}`: status=`{x.get('status')}` missing=`{x.get('missing_vs_acked')}` proof=`{x.get('outage_proof', x.get('preflight'))}`")
+            failed.append(
+                f"- `{tool}` case `{case_id}` repeat `{x.get('repeat')}`: status=`{x.get('status')}` "
+                f"missing_vs_2xx=`{x.get('missing_vs_http_2xx')}` missing_vs_ack=`{x.get('missing_vs_ack_confirmed')}` "
+                f"proof=`{x.get('outage_proof', x.get('preflight'))}`"
+            )
 
 lines.append("")
 lines.append("## Failed / Lossy Repeats")
