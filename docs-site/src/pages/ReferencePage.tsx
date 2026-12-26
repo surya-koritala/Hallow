@@ -114,6 +114,176 @@ export function ReferencePage() {
           </p>
         </div>
         <CodeBlock code={REF_DESTINATIONS_WAL_TOML} lang="toml" label="[destinations] FIFO WAL & Circuit Breaker" />
+
+        <h3>At-Least-Once Delivery, Splunk HEC Indexer Ack &amp; Error Handling</h3>
+        <p>
+          Hallow provides <strong>at-least-once delivery</strong> (not exactly-once): during downstream crashes,
+          network partitions, or ack timeouts, an event may be delivered more than once. For <code>splunk_hec</code>{' '}
+          destinations, Hallow stamps a stable indexed <code>fields.hallow_event_id</code> on every event that stays
+          identical across retries and WAL replays so Splunk queries can measure and remove duplicates with{' '}
+          <code>| stats count, dc(hallow_event_id)</code> or <code>| dedup hallow_event_id</code>.
+        </p>
+        <DataTable id="splunk-wal-modes-caption" caption="How unacked Splunk HEC batches behave under each wal_mode">
+          <thead>
+            <tr>
+              <th scope="col"><code>wal_mode</code></th>
+              <th scope="col">Splunk HEC Indexer Ack &amp; Crash Behavior</th>
+            </tr>
+          </thead>
+          <tbody>
+            <tr>
+              <th scope="row"><code>&quot;always&quot;</code> (+ <code>wal_sync_mode = &quot;fsync&quot;</code>)</th>
+              <td>
+                Every batch is persisted to the WAL before sending to Splunk HEC and its per-segment replay checkpoint
+                advances only after <code>/services/collector/ack</code> returns <code>true</code>. Survives both
+                Splunk crashes and Hallow <code>SIGKILL</code> without losing unacked batches (resends with the same{' '}
+                <code>hallow_event_id</code>; at-least-once).
+              </td>
+            </tr>
+            <tr>
+              <th scope="row"><code>&quot;on_backpressure&quot;</code></th>
+              <td>
+                Healthy batches stream through RAM. If Splunk stalls, returns <code>503</code>, or an indexer ack
+                times out after retries, the unacked batch spills to the WAL and stays there until acked. Note: an
+                in-flight batch awaiting its first ack in RAM is not yet on disk if Hallow itself is{' '}
+                <code>SIGKILL</code>&apos;d; use <code>wal_mode = &quot;always&quot;</code> when Hallow crash recovery
+                for in-flight unacked batches is required.
+              </td>
+            </tr>
+            <tr>
+              <th scope="row"><code>&quot;off&quot;</code> (default)</th>
+              <td>
+                Unacked batches retry in memory up to <code>max_retries</code>, then go to <code>failover_to</code> /{' '}
+                <code>dlq_uri</code> or drop (<code>hallow_dest_dropped_events_total</code>).
+              </td>
+            </tr>
+          </tbody>
+        </DataTable>
+        <p>
+          <strong>HTTP Error Routing:</strong> Permanent client rejections (<code>HTTP 400</code>, <code>413</code>,{' '}
+          <code>422</code>) increment <code>hallow_dest_permanent_errors_total</code>, route to <code>dlq_uri</code>{' '}
+          (or a bounded on-disk quarantine folder via <code>quarantine_dir</code> / <code>&lt;wal_dir&gt;/quarantine</code>{' '}
+          when no DLQ is configured, counted in <code>hallow_dest_quarantined_events_total</code>), and advance the WAL
+          segment checkpoint so a single malformed batch never blocks healthy traffic behind it. Authentication errors
+          (<code>HTTP 401</code>, <code>403</code>) and missing upstream resources (<code>HTTP 404</code>, e.g., a
+          missing ClickHouse table or database) increment <code>hallow_dest_auth_errors_total</code> /{' '}
+          <code>hallow_dest_not_found_errors_total</code>, emit rate-limited error alerts, and stay in the WAL to retry
+          once fixed. If <code>splunk_hec_ack_enabled = true</code> and the server returns <code>HTTP 200</code> without
+          an <code>ackId</code>, Hallow logs a <code>splunk_hec_ack_config_error</code>, increments{' '}
+          <code>hallow_dest_splunk_ack_config_errors_total</code>, and does not resend the already-accepted batch.
+        </p>
+        <p>
+          <strong>WAL Full Backpressure &amp; Shared Routes:</strong> When a destination&apos;s on-disk WAL reaches{' '}
+          <code>wal_max_bytes</code>, <code>on_backpressure = &quot;block&quot;</code> (default) stops accepting new
+          batches and returns HTTP <code>503 Service Unavailable</code> (Splunk HEC) or <code>429 Too Many Requests</code>{' '}
+          (OTLP/Datadog/Elastic/Loki) to the sender without ever evicting already-accepted WAL segments. On graceful
+          shutdown while the WAL is full, already-accepted in-flight batches are still persisted to disk (temporarily
+          exceeding <code>wal_max_bytes</code>) and replayed on restart; if that disk write fails, Hallow falls back to{' '}
+          <code>dlq_uri</code> or counts the exact events in <code>hallow_dest_dropped_events_total</code> with an
+          error log. Note that in <code>&quot;block&quot;</code> mode, a single destination with a full WAL causes
+          Hallow to reject incoming logs for <strong>every</strong> destination sharing that fan-out or weighted route
+          so no accepted data is dropped — set <code>on_backpressure = &quot;drop&quot;</code> on secondary or
+          lower-priority destinations so a stalled secondary cannot block critical destinations. With{' '}
+          <code>on_backpressure = &quot;drop&quot;</code>, Hallow evicts the oldest sealed segment to make room,
+          increments <code>hallow_dest_wal_evicted_segments_total</code> and{' '}
+          <code>hallow_dest_dropped_events_total</code> by the exact evicted event count, and emits a rate-limited{' '}
+          <code>dest_events_dropped</code> error log.
+        </p>
+
+        <h3>Per-Destination Batching Defaults</h3>
+        <p>
+          Each destination combines routed OTLP batches independently inside its own worker pool until any of{' '}
+          <code>batch_max_rows</code>, <code>batch_max_bytes</code>, or <code>batch_max_wait_ms</code> is reached, so
+          one slow destination never stalls siblings. Memory held in an open batch counts directly against{' '}
+          <code>max_queue_bytes</code> (exposed as <code>hallow_dest_open_batch_bytes</code>), open batches flush on
+          graceful shutdown, WAL frames are checkpointed or deleted only after the combined request succeeds, and
+          retries resend the exact same encoded bytes so ClickHouse tables with <code>insert_deduplicate</code> can
+          deduplicate retries cleanly. Setting any field to <code>0</code> applies the vendor-safe default below (set{' '}
+          <code>batch_max_rows = 1</code> to disable combining).
+        </p>
+        <DataTable id="dest-batch-defaults-caption" caption="Default per-destination batch limits and vendor caps">
+          <thead>
+            <tr>
+              <th scope="col">Destination Kind</th>
+              <th scope="col">Default Rows</th>
+              <th scope="col">Default Bytes</th>
+              <th scope="col">Max Wait</th>
+              <th scope="col">Vendor Limit &amp; Rationale</th>
+            </tr>
+          </thead>
+          <tbody>
+            <tr>
+              <th scope="row"><code>clickhouse</code></th>
+              <td><code>50,000</code></td>
+              <td><code>10 MiB</code></td>
+              <td><code>1,000 ms</code></td>
+              <td>MergeTree performs best at 10k–100k rows/insert to prevent <code>Too many parts</code>.</td>
+            </tr>
+            <tr>
+              <th scope="row"><code>snowflake</code>, <code>bigquery</code></th>
+              <td><code>10,000</code></td>
+              <td><code>8 MiB</code></td>
+              <td><code>1,000 ms</code></td>
+              <td>BigQuery <code>insertAll</code> hard limit is 10 MiB / 10k rows; leaves JSON headroom.</td>
+            </tr>
+            <tr>
+              <th scope="row"><code>splunk_hec</code></th>
+              <td><code>5,000</code></td>
+              <td><code>2 MiB</code></td>
+              <td><code>500 ms</code></td>
+              <td>Keeps POSTs within Splunk HEC best-practice 1–5 MB sizing for low indexer ack latency.</td>
+            </tr>
+            <tr>
+              <th scope="row"><code>elastic_bulk</code>, <code>opensearch</code></th>
+              <td><code>5,000</code></td>
+              <td><code>5 MiB</code></td>
+              <td><code>500 ms</code></td>
+              <td>Matches Elastic/OpenSearch 5–15 MB <code>_bulk</code> guidance; stays under AWS 10 MiB cap.</td>
+            </tr>
+            <tr>
+              <th scope="row"><code>datadog_logs</code>, <code>datadog_series</code></th>
+              <td><code>1,000</code></td>
+              <td><code>4 MiB</code></td>
+              <td><code>500 ms</code></td>
+              <td>Datadog Logs v2 hard cap is 1,000 events and 5 MiB uncompressed per request.</td>
+            </tr>
+            <tr>
+              <th scope="row"><code>loki</code>, <code>otlp_http</code>, <code>otlp_grpc</code>, <code>prom_remote_write</code></th>
+              <td><code>2,000–2,048</code></td>
+              <td><code>2 MiB</code></td>
+              <td><code>500 ms</code></td>
+              <td>Stays safely below standard 4 MiB gRPC / Loki distributor request ceilings.</td>
+            </tr>
+            <tr>
+              <th scope="row"><code>cloudwatch_logs</code>, <code>event_hubs</code>, <code>azure_monitor</code>, <code>sentinel</code></th>
+              <td><code>1,000</code></td>
+              <td><code>768 KiB</code></td>
+              <td><code>500 ms</code></td>
+              <td>Hard 1 MiB API payload limit across CloudWatch <code>PutLogEvents</code>, Azure Monitor, and Sentinel DCR.</td>
+            </tr>
+            <tr>
+              <th scope="row"><code>kinesis</code></th>
+              <td><code>500</code></td>
+              <td><code>4 MiB</code></td>
+              <td><code>500 ms</code></td>
+              <td>AWS Kinesis <code>PutRecords</code> hard cap is 500 records and 5 MiB per call.</td>
+            </tr>
+            <tr>
+              <th scope="row"><code>kafka</code>, <code>nats</code>, <code>syslog</code>, <code>splunk_s2s</code></th>
+              <td><code>1,024–2,048</code></td>
+              <td><code>512–768 KiB</code></td>
+              <td><code>200 ms</code></td>
+              <td>Respects default 1 MiB Kafka/NATS broker limits with low streaming flush latency.</td>
+            </tr>
+            <tr>
+              <th scope="row"><code>slack</code>, <code>pagerduty</code>, <code>webhook</code></th>
+              <td><code>100</code></td>
+              <td><code>192–256 KiB</code></td>
+              <td><code>250 ms</code></td>
+              <td>Tight webhook payload limits (Slack 256 KiB, PagerDuty 512 KiB) and fast alert delivery. Encoded payloads are checked against every vendor hard cap and split automatically; HTTP <code>400</code>/<code>413</code> on combined batches binary-splits down to original batches while keeping <code>hallow_event_id</code> stable.</td>
+            </tr>
+          </tbody>
+        </DataTable>
       </section>
 
       <section class="doc-section" id="cold-tap">

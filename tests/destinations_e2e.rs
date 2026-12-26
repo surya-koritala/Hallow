@@ -122,6 +122,7 @@ async fn live_server_fanout_pii_redaction_outage_dlq_and_cold_replay() {
                 kind: DestinationKind::Clickhouse,
                 endpoint: format!("http://{ch_addr}"),
                 max_retries: 0,
+                batch_max_wait_ms: 50,
                 ..Default::default()
             },
             DestinationConfig {
@@ -129,6 +130,7 @@ async fn live_server_fanout_pii_redaction_outage_dlq_and_cold_replay() {
                 kind: DestinationKind::SplunkHec,
                 endpoint: format!("http://{splunk_addr}"),
                 max_retries: 0,
+                batch_max_wait_ms: 50,
                 dlq_uri: format!("file://{}", dlq_dir.display()),
                 ..Default::default()
             },
@@ -137,6 +139,7 @@ async fn live_server_fanout_pii_redaction_outage_dlq_and_cold_replay() {
                 kind: DestinationKind::Loki,
                 endpoint: format!("http://{loki_addr}"),
                 max_retries: 0,
+                batch_max_wait_ms: 50,
                 ..Default::default()
             },
         ],

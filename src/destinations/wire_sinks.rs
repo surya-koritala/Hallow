@@ -15,7 +15,8 @@
 //!    commit payload registering written lake files without embedding `iceberg-rust`.
 
 use crate::destinations::{
-    DestinationConfig, ExtractedLog, compress_outbound, crc32c, extract_otlp_logs, push_json_str,
+    DestinationConfig, DestinationKind, ExtractedLog, compress_outbound, crc32c, extract_otlp_logs,
+    push_json_str,
 };
 use crate::sources::resolve_secret;
 use crate::tls::HallowHttpClient;
@@ -135,6 +136,77 @@ pub fn encode_kafka_record_batch_v2(logs: &[ExtractedLog], compression: &str) ->
     out.push(2); // magic = 2
     out.extend_from_slice(&checksum.to_be_bytes());
     out.extend_from_slice(&crc_body);
+    out
+}
+
+/// Encode `logs` into one or more Kafka `RecordBatch v2` frames, splitting in half whenever
+/// an encoded batch exceeds Kafka's hard `message.max.bytes` cap (1 MiB).
+pub fn encode_kafka_batches_within_cap(
+    logs: &[ExtractedLog],
+    compression: &str,
+) -> Vec<(usize, Vec<u8>)> {
+    if logs.is_empty() {
+        return Vec::new();
+    }
+    let cap = DestinationKind::Kafka
+        .vendor_payload_cap()
+        .map_or(1024 * 1024, |c| c.max_wire_bytes);
+    let mut out = Vec::new();
+    let mut stack: Vec<&[ExtractedLog]> = vec![logs];
+    while let Some(chunk) = stack.pop() {
+        let encoded = encode_kafka_record_batch_v2(chunk, compression);
+        if encoded.len() <= cap || chunk.len() <= 1 {
+            out.push((chunk.len(), encoded));
+        } else {
+            let mid = chunk.len() / 2;
+            stack.push(&chunk[mid..]);
+            stack.push(&chunk[..mid]);
+        }
+    }
+    out
+}
+
+/// Compute exact NATS `PUB <subject> <len>\r\n<json>\r\n` wire bytes for a slice of logs
+/// and split into chunks each strictly within NATS's 1 MiB `max_payload` cap.
+pub fn split_nats_logs_within_cap(subject: &str, logs: &[ExtractedLog]) -> Vec<(usize, Vec<u8>)> {
+    if logs.is_empty() {
+        return Vec::new();
+    }
+    let cap = DestinationKind::Nats
+        .vendor_payload_cap()
+        .map_or(1024 * 1024, |c| c.max_wire_bytes);
+    let encode_chunk = |slice: &[ExtractedLog]| -> Vec<u8> {
+        let mut out = String::with_capacity(slice.len().saturating_mul(160));
+        let mut json = String::with_capacity(256);
+        for log in slice {
+            json.clear();
+            let _ = write!(
+                json,
+                "{{\"timestamp_ns\":{},\"severity_number\":{},\"severity_text\":",
+                log.timestamp_ns, log.severity_number
+            );
+            push_json_str(&mut json, &log.severity_text);
+            json.push_str(",\"service_name\":");
+            push_json_str(&mut json, &log.service_name);
+            json.push_str(",\"body\":");
+            push_json_str(&mut json, &log.body);
+            json.push('}');
+            let _ = write!(out, "PUB {subject} {}\r\n{json}\r\n", json.len());
+        }
+        out.into_bytes()
+    };
+    let mut out = Vec::new();
+    let mut stack: Vec<&[ExtractedLog]> = vec![logs];
+    while let Some(chunk) = stack.pop() {
+        let wire = encode_chunk(chunk);
+        if wire.len() <= cap || chunk.len() <= 1 {
+            out.push((chunk.len(), wire));
+        } else {
+            let mid = chunk.len() / 2;
+            stack.push(&chunk[mid..]);
+            stack.push(&chunk[..mid]);
+        }
+    }
     out
 }
 
@@ -306,7 +378,7 @@ pub async fn send_kafka_batch(cfg: &DestinationConfig, otlp_payload: &Bytes) -> 
         raw_topic
     };
     let timeout = Duration::from_millis(cfg.timeout_ms.clamp(200, 60_000));
-    let record_batch = encode_kafka_record_batch_v2(&logs, &cfg.compression);
+    let capped_batches = encode_kafka_batches_within_cap(&logs, &cfg.compression);
 
     // Optional SASL authentication (`PLAIN`, `SCRAM-SHA-256`, `SCRAM-SHA-512`, `OAUTHBEARER`, `AWS_MSK_IAM`)
     let sasl_cfg = match build_dest_sasl_config(cfg, broker) {
@@ -331,32 +403,39 @@ pub async fn send_kafka_batch(cfg: &DestinationConfig, otlp_payload: &Bytes) -> 
             .map_err(|e| format!("kafka sasl auth: {e}"))?;
         }
 
-        // Produce v3 request (API key=0, version=3): transactional_id=null, acks=1, timeout_ms=5000
-        let mut body = Vec::with_capacity(64 + topic.len() + record_batch.len());
-        body.extend_from_slice(&(-1i16).to_be_bytes()); // transactional_id = null
-        body.extend_from_slice(&1i16.to_be_bytes()); // acks = 1 (leader)
-        body.extend_from_slice(&5_000i32.to_be_bytes()); // timeout_ms
-        body.extend_from_slice(&1i32.to_be_bytes()); // 1 topic
-        push_kafka_str(&mut body, topic);
-        body.extend_from_slice(&1i32.to_be_bytes()); // 1 partition
-        body.extend_from_slice(&0i32.to_be_bytes()); // partition 0
-        push_kafka_bytes(&mut body, &record_batch);
+        let mut total_events = 0usize;
+        let mut total_bytes = 0usize;
+        for (ev_count, record_batch) in &capped_batches {
+            corr_id += 1;
+            // Produce v3 request (API key=0, version=3): transactional_id=null, acks=1, timeout_ms=5000
+            let mut body = Vec::with_capacity(64 + topic.len() + record_batch.len());
+            body.extend_from_slice(&(-1i16).to_be_bytes()); // transactional_id = null
+            body.extend_from_slice(&1i16.to_be_bytes()); // acks = 1 (leader)
+            body.extend_from_slice(&5_000i32.to_be_bytes()); // timeout_ms
+            body.extend_from_slice(&1i32.to_be_bytes()); // 1 topic
+            push_kafka_str(&mut body, topic);
+            body.extend_from_slice(&1i32.to_be_bytes()); // 1 partition
+            body.extend_from_slice(&0i32.to_be_bytes()); // partition 0
+            push_kafka_bytes(&mut body, record_batch);
 
-        let resp = kafka_wire_rpc(stream.as_mut(), 0, 3, corr_id + 1, &body)
-            .await
-            .map_err(|e| format!("kafka produce rpc: {e}"))?;
-        // Parse Produce v3 response error code: topics_count(4) + topic_str(2+n) + parts(4) + pid(4) + err(2)
-        if resp.len() >= 16 {
-            let tlen = usize::try_from(i16::from_be_bytes([resp[4], resp[5]])).unwrap_or(0);
-            let err_off = 6 + tlen + 4 + 4;
-            if let Some(eb) = resp.get(err_off..err_off + 2) {
-                let code = i16::from_be_bytes([eb[0], eb[1]]);
-                if code != 0 {
-                    return Err(format!("kafka broker error code {code}"));
+            let resp = kafka_wire_rpc(stream.as_mut(), 0, 3, corr_id, &body)
+                .await
+                .map_err(|e| format!("kafka produce rpc: {e}"))?;
+            // Parse Produce v3 response error code: topics_count(4) + topic_str(2+n) + parts(4) + pid(4) + err(2)
+            if resp.len() >= 16 {
+                let tlen = usize::try_from(i16::from_be_bytes([resp[4], resp[5]])).unwrap_or(0);
+                let err_off = 6 + tlen + 4 + 4;
+                if let Some(eb) = resp.get(err_off..err_off + 2) {
+                    let code = i16::from_be_bytes([eb[0], eb[1]]);
+                    if code != 0 {
+                        return Err(format!("kafka broker error code {code}"));
+                    }
                 }
             }
+            total_events += *ev_count;
+            total_bytes += record_batch.len();
         }
-        Ok((logs.len(), record_batch.len()))
+        Ok((total_events, total_bytes))
     };
 
     match tokio::time::timeout(timeout, fut).await {
@@ -408,20 +487,32 @@ pub async fn send_nats_batch(cfg: &DestinationConfig, otlp_payload: &Bytes) -> W
     };
     let token = resolve_secret(&cfg.token_env, &cfg.token);
     let timeout = Duration::from_millis(cfg.timeout_ms.clamp(200, 60_000));
-    match crate::sources::extra_protocols::nats_publish_batch(
-        addr,
-        subject,
-        token.as_deref(),
-        &logs,
-        timeout,
-    )
-    .await
-    {
-        Ok(events) => WireDeliverOutcome::Delivered {
-            events,
-            bytes: otlp_payload.len(),
-        },
-        Err(reason) => WireDeliverOutcome::Failed(reason),
+    let chunks = split_nats_logs_within_cap(subject, &logs);
+    let mut offset = 0usize;
+    let mut total_events = 0usize;
+    let mut total_bytes = 0usize;
+    for (ev_count, wire) in chunks {
+        let slice = &logs[offset..offset + ev_count];
+        offset += ev_count;
+        match crate::sources::extra_protocols::nats_publish_batch(
+            addr,
+            subject,
+            token.as_deref(),
+            slice,
+            timeout,
+        )
+        .await
+        {
+            Ok(events) => {
+                total_events += events;
+                total_bytes += wire.len();
+            }
+            Err(reason) => return WireDeliverOutcome::Failed(reason),
+        }
+    }
+    WireDeliverOutcome::Delivered {
+        events: total_events,
+        bytes: total_bytes,
     }
 }
 
