@@ -347,7 +347,8 @@ async fn cold_tap_retries_transient_s3_errors_and_handles_permanent_failure_and_
         cfg,
         Arc::clone(&store) as Arc<dyn ObjectStore>,
         "lake".into(),
-    );
+    )
+    .unwrap();
     assert!(handle.try_enqueue(sample_wire.clone()));
     tokio::time::sleep(Duration::from_millis(350)).await;
     let m = Arc::clone(handle.metrics());
@@ -377,7 +378,8 @@ async fn cold_tap_retries_transient_s3_errors_and_handles_permanent_failure_and_
         fail_cfg,
         Arc::clone(&failing) as Arc<dyn ObjectStore>,
         String::new(),
-    );
+    )
+    .unwrap();
     let mut dropped = 0u32;
     for _ in 0..8 {
         if !h2.try_enqueue(sample_wire.clone()) {
@@ -948,7 +950,8 @@ async fn cold_archive_no_double_archive_on_hot_reject_and_s3_outage_spool_recove
         cfg,
         Arc::clone(&store) as Arc<dyn ObjectStore>,
         "lake".into(),
-    );
+    )
+    .unwrap();
     let metrics = Arc::clone(handle.metrics());
 
     let mk_log = |n: usize| {
@@ -1393,4 +1396,218 @@ async fn cold_archive_metrics_not_double_archived_on_hot_reject_and_retry() {
         accepted_points,
         "rejected metrics requests must NOT be archived before hot accepts (zero double-archiving on retry)"
     );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn cold_spool_uncreatable_dir_fails_startup_and_unreadable_file_is_counted_and_logged() {
+    use hallow::cold::spawn_cold_tap_with_store;
+    use opentelemetry_proto::tonic::collector::logs::v1::ExportLogsServiceRequest;
+    use opentelemetry_proto::tonic::common::v1::{AnyValue, any_value};
+    use opentelemetry_proto::tonic::logs::v1::{LogRecord, ResourceLogs, ScopeLogs};
+    use prost::Message as _;
+
+    // 1. Point cold_tap.spool_dir under a regular file so create_dir_all fails -> startup MUST error!
+    let base = std::env::temp_dir().join(format!(
+        "hallow-spool-err-{}",
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    let _ = fs::remove_dir_all(&base);
+    fs::create_dir_all(&base).unwrap();
+    let blocker_file = base.join("not-a-dir");
+    fs::write(&blocker_file, b"file").unwrap();
+    let impossible_spool = blocker_file.join("child-spool");
+
+    let mut bad_cfg = HallowConfig::default();
+    bad_cfg.ingress.grpc_addr = SocketAddr::from(([127, 0, 0, 1], 0));
+    bad_cfg.ingress.http_addr = SocketAddr::from(([127, 0, 0, 1], 0));
+    bad_cfg.ingress.admin_addr = SocketAddr::from(([127, 0, 0, 1], 0));
+    bad_cfg.hot_export.enabled = false;
+    bad_cfg.cold_tap.enabled = true;
+    bad_cfg.cold_tap.destination = format!("file://{}", base.join("dest").display());
+    bad_cfg.cold_tap.spool_dir = impossible_spool.display().to_string();
+
+    let start_err = server::start(bad_cfg)
+        .await
+        .expect_err("uncreatable cold_tap.spool_dir must fail server startup");
+    let err_msg = start_err.to_string();
+    assert!(
+        err_msg.contains("spool_dir"),
+        "startup error must clearly mention spool_dir, got: {err_msg}"
+    );
+
+    // 2. Unreadable spool file during drain_spool_once must increment spool_read_errors + dropped_events
+    let spool_dir = base.join("unreadable-spool");
+    fs::create_dir_all(&spool_dir).unwrap();
+    let fail_flag = Arc::new(std::sync::atomic::AtomicBool::new(true));
+    let payloads = Arc::new(std::sync::Mutex::new(Vec::<Bytes>::new()));
+    let store = Arc::new(SlowStore {
+        inner: InMemory::new(),
+        delay: Duration::from_millis(2),
+        fail_puts: Arc::clone(&fail_flag),
+        put_payloads: Arc::clone(&payloads),
+    });
+
+    let cfg = ColdTapConfig {
+        enabled: true,
+        destination: "s3://test-bucket/archive".to_owned(),
+        on_backpressure: "block".to_owned(),
+        spool_dir: spool_dir.display().to_string(),
+        spool_max_bytes: ByteSize::bytes(4 * 1024 * 1024),
+        max_rows: 5,
+        flush_interval: HumanDuration::from_duration(Duration::from_millis(60)),
+        max_retries: 0,
+        ..Default::default()
+    };
+    let (handle, worker) = spawn_cold_tap_with_store(
+        cfg,
+        Arc::clone(&store) as Arc<dyn ObjectStore>,
+        "lake".into(),
+    )
+    .unwrap();
+    let metrics = Arc::clone(handle.metrics());
+
+    let log_wire = Bytes::from(
+        ExportLogsServiceRequest {
+            resource_logs: vec![ResourceLogs {
+                scope_logs: vec![ScopeLogs {
+                    log_records: (0..5)
+                        .map(|i| LogRecord {
+                            time_unix_nano: 1_736_935_200_000_000_000 + i,
+                            severity_number: 9,
+                            body: Some(AnyValue {
+                                value: Some(any_value::Value::StringValue(format!("ev-{i}"))),
+                            }),
+                            ..Default::default()
+                        })
+                        .collect(),
+                    ..Default::default()
+                }],
+                ..Default::default()
+            }],
+        }
+        .encode_to_vec(),
+    );
+    assert!(handle.try_enqueue_logs(log_wire));
+
+    let deadline = Instant::now() + Duration::from_secs(4);
+    while Instant::now() < deadline && metrics.spooled_files.load(Ordering::Relaxed) < 1 {
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    assert_eq!(metrics.spooled_files.load(Ordering::Relaxed), 1);
+
+    // Delete the .parquet backing file while leaving its .meta entry in memory so drain_spool_once
+    // hits an unreadable file on the next recovery tick.
+    for entry in fs::read_dir(&spool_dir).unwrap().flatten() {
+        if entry.path().extension().is_some_and(|ext| ext == "parquet") {
+            fs::remove_file(entry.path()).unwrap();
+        }
+    }
+    fail_flag.store(false, Ordering::SeqCst);
+
+    let err_deadline = Instant::now() + Duration::from_secs(4);
+    while Instant::now() < err_deadline && metrics.spool_read_errors.load(Ordering::Relaxed) < 1 {
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+    drop(handle);
+    worker.await.unwrap();
+
+    assert_eq!(metrics.spool_read_errors.load(Ordering::Relaxed), 1);
+    assert_eq!(metrics.dropped_events.load(Ordering::Relaxed), 5);
+    assert_eq!(metrics.spooled_bytes.load(Ordering::Relaxed), 0);
+    let _ = fs::remove_dir_all(&base);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn cold_archive_single_payload_larger_than_max_queue_bytes_succeeds_in_block_mode() {
+    use http_body_util::{BodyExt, Full};
+    use hyper::{Method, Request, StatusCode, header};
+    use hyper_util::client::legacy::Client;
+    use hyper_util::rt::TokioExecutor;
+    use opentelemetry_proto::tonic::collector::logs::v1::ExportLogsServiceRequest;
+    use opentelemetry_proto::tonic::common::v1::{AnyValue, any_value};
+    use opentelemetry_proto::tonic::logs::v1::{LogRecord, ResourceLogs, ScopeLogs};
+    use prost::Message as _;
+
+    let out_dir = std::env::temp_dir().join(format!(
+        "hallow-cold-oversized-{}",
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    let _ = fs::remove_dir_all(&out_dir);
+
+    let mut cfg = HallowConfig::default();
+    cfg.ingress.grpc_addr = SocketAddr::from(([127, 0, 0, 1], 0));
+    cfg.ingress.http_addr = SocketAddr::from(([127, 0, 0, 1], 0));
+    cfg.ingress.admin_addr = SocketAddr::from(([127, 0, 0, 1], 0));
+    cfg.ingress.max_request_bytes = ByteSize::bytes(4 * 1024 * 1024);
+    cfg.ingress.max_ingest_queue_bytes = ByteSize::bytes(4 * 1024 * 1024);
+    cfg.hot_export.enabled = false;
+    cfg.logs.enabled = false;
+    cfg.cold_tap.enabled = true;
+    cfg.cold_tap.destination = format!("file://{}", out_dir.display());
+    cfg.cold_tap.on_backpressure = "block".to_owned();
+    cfg.cold_tap.max_queue_bytes = ByteSize::bytes(64 * 1024); // 64 KiB budget
+    cfg.cold_tap.max_rows = 10;
+    cfg.cold_tap.flush_interval = HumanDuration::from_duration(Duration::from_millis(100));
+
+    let srv = server::start(cfg).await.unwrap();
+    let http_addr = srv.http_addr;
+    let cm = Arc::clone(&srv.cold_metrics);
+
+    // Build ONE single valid OTLP log payload (~100 KiB) strictly larger than max_queue_bytes (64 KiB)
+    let big_msg = "oversized-block-payload-".to_owned() + &"Z".repeat(100 * 1024);
+    let wire = Bytes::from(
+        ExportLogsServiceRequest {
+            resource_logs: vec![ResourceLogs {
+                scope_logs: vec![ScopeLogs {
+                    log_records: vec![LogRecord {
+                        time_unix_nano: 1_736_935_200_000_000_000,
+                        severity_number: 9,
+                        body: Some(AnyValue {
+                            value: Some(any_value::Value::StringValue(big_msg)),
+                        }),
+                        ..Default::default()
+                    }],
+                    ..Default::default()
+                }],
+                ..Default::default()
+            }],
+        }
+        .encode_to_vec(),
+    );
+    assert!(
+        wire.len() > 64 * 1024,
+        "test payload ({} B) must exceed cold_tap.max_queue_bytes (65536 B)",
+        wire.len()
+    );
+
+    let client = Client::builder(TokioExecutor::new()).build_http::<Full<Bytes>>();
+    let resp = client
+        .request(
+            Request::builder()
+                .method(Method::POST)
+                .uri(format!("http://{http_addr}/v1/logs"))
+                .header(header::CONTENT_TYPE, "application/x-protobuf")
+                .body(Full::new(wire))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    let status = resp.status();
+    let _ = resp.into_body().collect().await;
+    assert_eq!(
+        status,
+        StatusCode::OK,
+        "single payload > max_queue_bytes in block mode must NOT be rejected forever"
+    );
+
+    srv.shutdown().await;
+    assert_eq!(cm.logs_written.load(Ordering::Relaxed), 1);
+    assert_eq!(cm.dropped_events.load(Ordering::Relaxed), 0);
+    let _ = fs::remove_dir_all(&out_dir);
 }

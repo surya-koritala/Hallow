@@ -91,9 +91,12 @@ node_id = "hallow-local-0"
 archive_raw = false
 # "block" (default) pushes back on HTTP/gRPC/TCP senders when the archive queue/spool is full
 # (UDP cannot push back and counts lost events in hallow_source_backpressure_dropped_events_total).
+# WARNING: In "block" mode WITHOUT spool_dir, an S3/GCS/Azure outage fills the in-memory queue and
+# pushes back on ALL ingestion across every signal until object storage recovers. Set spool_dir on
+# real disk (not /tmp tmpfs) for remote buckets, or set on_backpressure = "drop" to keep ingesting.
 # "drop" is opt-in and counts dropped events in hallow_cold_tap_dropped_events_total.
 on_backpressure = "block"
-# Optional local spool directory for failed S3/GCS/Azure uploads (replayed on recovery/restart):
+# Local spool directory for failed S3/GCS/Azure uploads (replayed on recovery/restart; fails startup if unwritable):
 # spool_dir = "/data/hallow-cold-spool"
 # spool_max_bytes = "1GiB"
 zstd_level = 3

@@ -167,6 +167,7 @@ pub struct PiiMetrics {
     pub fields_scanned: AtomicU64,
     pub redactions_total: AtomicU64,
     pub fields_dropped: AtomicU64,
+    pub depth_limit_redactions: AtomicU64,
 }
 
 impl PiiMetrics {
@@ -192,8 +193,18 @@ impl PiiMetrics {
             "hallow_pii_fields_dropped_total {}",
             self.fields_dropped.load(Ordering::Relaxed)
         );
+        let _ = writeln!(
+            out,
+            "hallow_pii_depth_limit_redactions_total {}",
+            self.depth_limit_redactions.load(Ordering::Relaxed)
+        );
     }
 }
+
+/// Maximum recursive OTLP `AnyValue` container nesting depth (`ArrayValue` / `KeyValueList`)
+/// traversed before replacing/dropping the over-deep subtree (never copied unmasked).
+const MAX_OTLP_REDACT_DEPTH: u8 = 32;
+const DEPTH_LIMIT_REDACTED: &[u8] = b"[REDACTED:DEPTH_LIMIT]";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum PostValidator {
@@ -666,9 +677,19 @@ impl PiiFirewall {
         schema: ProtoSchema,
         depth: u8,
     ) -> bool {
-        if depth >= 12 {
-            out.extend_from_slice(input);
-            return false;
+        if depth >= MAX_OTLP_REDACT_DEPTH {
+            // Never copy unmasked payloads past the nesting limit: replace AnyValue with an
+            // explicit sentinel or drop the over-deep container and count the event.
+            self.metrics
+                .depth_limit_redactions
+                .fetch_add(1, Ordering::Relaxed);
+            self.metrics
+                .redactions_total
+                .fetch_add(1, Ordering::Relaxed);
+            if matches!(schema, ProtoSchema::AnyValue) {
+                append_len_field(1, DEPTH_LIMIT_REDACTED, out);
+            }
+            return true;
         }
         let mut pos = 0usize;
         let mut modified = false;
@@ -714,7 +735,7 @@ impl PiiFirewall {
                         out.extend_from_slice(&input[field_start..pos]);
                     } else {
                         let mut child = Vec::with_capacity(payload.len());
-                        match self.rewrite_key_value(payload, cache, &mut child, depth + 1) {
+                        match self.rewrite_key_value(payload, cache, &mut child, depth) {
                             KvRewrite::Clean => {
                                 out.extend_from_slice(&input[field_start..pos]);
                             }
@@ -740,8 +761,16 @@ impl PiiFirewall {
                     ) {
                         self.metrics.events_scanned.fetch_add(1, Ordering::Relaxed);
                     }
+                    let next_depth = if matches!(
+                        sub_schema,
+                        ProtoSchema::ArrayValue | ProtoSchema::KeyValueList
+                    ) {
+                        depth.saturating_add(1)
+                    } else {
+                        depth
+                    };
                     let mut child = Vec::with_capacity(payload.len());
-                    if self.rewrite_proto_msg(payload, cache, &mut child, sub_schema, depth + 1) {
+                    if self.rewrite_proto_msg(payload, cache, &mut child, sub_schema, next_depth) {
                         modified = true;
                         append_len_field(fnum, &child, out);
                     } else {
@@ -782,9 +811,12 @@ impl PiiFirewall {
         out: &mut Vec<u8>,
         depth: u8,
     ) -> KvRewrite {
-        if depth >= 12 {
-            out.extend_from_slice(kv_bytes);
-            return KvRewrite::Clean;
+        if depth >= MAX_OTLP_REDACT_DEPTH {
+            self.metrics
+                .depth_limit_redactions
+                .fetch_add(1, Ordering::Relaxed);
+            self.metrics.fields_dropped.fetch_add(1, Ordering::Relaxed);
+            return KvRewrite::Drop;
         }
         let mut pos = 0usize;
         let mut modified = false;
@@ -808,7 +840,7 @@ impl PiiFirewall {
                     };
                 };
                 let mut child = Vec::with_capacity(any_bytes.len());
-                match self.rewrite_any_value(any_bytes, cache, &mut child, depth + 1) {
+                match self.rewrite_any_value(any_bytes, cache, &mut child, depth) {
                     KvRewrite::Clean => out.extend_from_slice(&kv_bytes[field_start..pos]),
                     KvRewrite::Redacted => {
                         modified = true;
@@ -842,9 +874,15 @@ impl PiiFirewall {
         out: &mut Vec<u8>,
         depth: u8,
     ) -> KvRewrite {
-        if depth >= 12 {
-            out.extend_from_slice(any_bytes);
-            return KvRewrite::Clean;
+        if depth >= MAX_OTLP_REDACT_DEPTH {
+            self.metrics
+                .depth_limit_redactions
+                .fetch_add(1, Ordering::Relaxed);
+            self.metrics
+                .redactions_total
+                .fetch_add(1, Ordering::Relaxed);
+            append_len_field(1, DEPTH_LIMIT_REDACTED, out);
+            return KvRewrite::Redacted;
         }
         let mut pos = 0usize;
         let mut modified = false;
@@ -899,7 +937,7 @@ impl PiiFirewall {
                         cache,
                         &mut child,
                         ProtoSchema::ArrayValue,
-                        depth + 1,
+                        depth.saturating_add(1),
                     ) {
                         modified = true;
                         append_len_field(5, &child, out);
@@ -914,7 +952,7 @@ impl PiiFirewall {
                         cache,
                         &mut child,
                         ProtoSchema::KeyValueList,
-                        depth + 1,
+                        depth.saturating_add(1),
                     ) {
                         modified = true;
                         append_len_field(6, &child, out);
@@ -1165,7 +1203,8 @@ const fn proto_field_action(schema: ProtoSchema, field_num: u32) -> ProtoFieldAc
         (ProtoSchema::AnyValue, 5) => ProtoFieldAction::Sub(ProtoSchema::ArrayValue),
         (ProtoSchema::AnyValue, 6) => ProtoFieldAction::Sub(ProtoSchema::KeyValueList),
         (ProtoSchema::LogRecord, 3 | 12)
-        | (ProtoSchema::Span, 4 | 5)
+        | (ProtoSchema::Span, 3 | 5)
+        | (ProtoSchema::SpanLink, 3)
         | (ProtoSchema::SpanEvent | ProtoSchema::SpanStatus, 2)
         | (ProtoSchema::Metric, 1..=3)
         | (ProtoSchema::Scope, 1 | 2)
@@ -1175,12 +1214,12 @@ const fn proto_field_action(schema: ProtoSchema, field_num: u32) -> ProtoFieldAc
         | (ProtoSchema::SpanEvent | ProtoSchema::Scope, 3)
         | (ProtoSchema::SpanLink, 4)
         | (ProtoSchema::Metric, 12)
-        | (ProtoSchema::NumberDataPoint | ProtoSchema::SummaryDataPoint, 7)
         | (
-            ProtoSchema::ExpHistogramDataPoint
-            | ProtoSchema::Exemplar
-            | ProtoSchema::Resource
-            | ProtoSchema::KeyValueList,
+            ProtoSchema::NumberDataPoint | ProtoSchema::SummaryDataPoint | ProtoSchema::Exemplar,
+            7,
+        )
+        | (
+            ProtoSchema::ExpHistogramDataPoint | ProtoSchema::Resource | ProtoSchema::KeyValueList,
             1,
         ) => ProtoFieldAction::KeyValue,
         _ => ProtoFieldAction::Copy,
@@ -2057,5 +2096,225 @@ mod tests {
         }
         .encode_to_vec();
         assert!(matches!(fw.redact_otlp_logs(&clean_log), Cow::Borrowed(_)));
+    }
+
+    #[test]
+    #[allow(clippy::too_many_lines)]
+    fn otlp_wire_redaction_covers_exemplars_trace_state_preserves_parent_span_id_and_nested_depths()
+    {
+        use opentelemetry_proto::tonic::collector::logs::v1::ExportLogsServiceRequest;
+        use opentelemetry_proto::tonic::collector::metrics::v1::ExportMetricsServiceRequest;
+        use opentelemetry_proto::tonic::collector::trace::v1::ExportTraceServiceRequest;
+        use opentelemetry_proto::tonic::common::v1::{AnyValue, KeyValue, KeyValueList, any_value};
+        use opentelemetry_proto::tonic::logs::v1::{LogRecord, ResourceLogs, ScopeLogs};
+        use opentelemetry_proto::tonic::metrics::v1::{
+            Exemplar, Gauge, Metric, NumberDataPoint, ResourceMetrics, ScopeMetrics, exemplar,
+            metric, number_data_point,
+        };
+        use opentelemetry_proto::tonic::trace::v1::{ResourceSpans, ScopeSpans, Span, span};
+        use prost::Message as _;
+
+        let fw = PiiFirewall::compile(&PiiConfig {
+            enabled: true,
+            detect_email: true,
+            ..Default::default()
+        })
+        .unwrap();
+
+        let kv = |k: &str, v: &str| KeyValue {
+            key: k.to_owned(),
+            value: Some(AnyValue {
+                value: Some(any_value::Value::StringValue(v.to_owned())),
+            }),
+            ..Default::default()
+        };
+
+        // 1) Email in Metric Exemplar.filtered_attributes (field 7)
+        let ex_email = "exemplar.user@example.com";
+        let metric_req = ExportMetricsServiceRequest {
+            resource_metrics: vec![ResourceMetrics {
+                scope_metrics: vec![ScopeMetrics {
+                    metrics: vec![Metric {
+                        name: "latency_ms".to_owned(),
+                        data: Some(metric::Data::Gauge(Gauge {
+                            data_points: vec![NumberDataPoint {
+                                value: Some(number_data_point::Value::AsDouble(42.0)),
+                                exemplars: vec![Exemplar {
+                                    filtered_attributes: vec![kv("actor", ex_email)],
+                                    span_id: vec![0xAA; 8],
+                                    trace_id: vec![0xBB; 16],
+                                    value: Some(exemplar::Value::AsDouble(42.0)),
+                                    ..Default::default()
+                                }],
+                                ..Default::default()
+                            }],
+                        })),
+                        ..Default::default()
+                    }],
+                    ..Default::default()
+                }],
+                ..Default::default()
+            }],
+        };
+        let metric_wire = metric_req.encode_to_vec();
+        let masked_metrics = fw.redact_otlp_metrics(&metric_wire);
+        assert!(
+            !String::from_utf8_lossy(&masked_metrics).contains(ex_email),
+            "Exemplar.filtered_attributes (field 7) must be redacted"
+        );
+        let decoded_m = ExportMetricsServiceRequest::decode(masked_metrics.as_ref()).unwrap();
+        let Some(metric::Data::Gauge(g)) =
+            &decoded_m.resource_metrics[0].scope_metrics[0].metrics[0].data
+        else {
+            panic!("expected gauge");
+        };
+        let ex_val = match g.data_points[0].exemplars[0].filtered_attributes[0]
+            .value
+            .as_ref()
+            .and_then(|v| v.value.as_ref())
+        {
+            Some(any_value::Value::StringValue(s)) => s.as_str(),
+            other => panic!("unexpected exemplar value: {other:?}"),
+        };
+        assert_eq!(ex_val, "[REDACTED:EMAIL]");
+        assert_eq!(g.data_points[0].exemplars[0].span_id, vec![0xAA; 8]);
+        assert_eq!(g.data_points[0].exemplars[0].trace_id, vec![0xBB; 16]);
+
+        // 2) Email in Span.trace_state (field 3) and Span.Link.trace_state (field 3);
+        //    Span.parent_span_id (field 4) contains bytes that match the email regex ("a@b.co!!")
+        //    and MUST remain byte-identical!
+        let span_ts_email = "span.ts@example.com";
+        let link_ts_email = "link.ts@example.com";
+        let parent_id_email_bytes = b"a@b.co!!".to_vec();
+        let trace_req = ExportTraceServiceRequest {
+            resource_spans: vec![ResourceSpans {
+                scope_spans: vec![ScopeSpans {
+                    spans: vec![Span {
+                        trace_id: vec![1u8; 16],
+                        span_id: vec![2u8; 8],
+                        trace_state: format!("vendor={span_ts_email}"),
+                        parent_span_id: parent_id_email_bytes.clone(),
+                        name: "GET /checkout".to_owned(),
+                        links: vec![span::Link {
+                            trace_id: vec![3u8; 16],
+                            span_id: vec![4u8; 8],
+                            trace_state: format!("link={link_ts_email}"),
+                            ..Default::default()
+                        }],
+                        ..Default::default()
+                    }],
+                    ..Default::default()
+                }],
+                ..Default::default()
+            }],
+        };
+        let trace_wire = trace_req.encode_to_vec();
+        let masked_traces = fw.redact_otlp_traces(&trace_wire);
+        let trace_text = String::from_utf8_lossy(&masked_traces);
+        assert!(
+            !trace_text.contains(span_ts_email),
+            "Span.trace_state (field 3) must be redacted"
+        );
+        assert!(
+            !trace_text.contains(link_ts_email),
+            "Span.Link.trace_state (field 3) must be redacted"
+        );
+        let decoded_t = ExportTraceServiceRequest::decode(masked_traces.as_ref()).unwrap();
+        let sp = &decoded_t.resource_spans[0].scope_spans[0].spans[0];
+        assert_eq!(sp.trace_state, "vendor=[REDACTED:EMAIL]");
+        assert_eq!(sp.links[0].trace_state, "link=[REDACTED:EMAIL]");
+        assert_eq!(
+            sp.parent_span_id, parent_id_email_bytes,
+            "Span.parent_span_id (field 4) must remain byte-identical"
+        );
+
+        // 3) Nested LogRecord.body: 3, 6, and 20 levels deep must all mask the leaf email properly,
+        //    and nesting beyond MAX_OTLP_REDACT_DEPTH (36 levels) must NEVER leak unmasked bytes
+        //    and must increment hallow_pii_depth_limit_redactions_total.
+        let build_nested_log = |levels: usize, secret_email: &str| -> Vec<u8> {
+            let mut val = AnyValue {
+                value: Some(any_value::Value::StringValue(format!(
+                    "contact {secret_email}"
+                ))),
+            };
+            for lvl in (0..levels).rev() {
+                val = AnyValue {
+                    value: Some(any_value::Value::KvlistValue(KeyValueList {
+                        values: vec![KeyValue {
+                            key: format!("lvl_{lvl}"),
+                            value: Some(val),
+                            ..Default::default()
+                        }],
+                    })),
+                };
+            }
+            ExportLogsServiceRequest {
+                resource_logs: vec![ResourceLogs {
+                    scope_logs: vec![ScopeLogs {
+                        log_records: vec![LogRecord {
+                            body: Some(val),
+                            ..Default::default()
+                        }],
+                        ..Default::default()
+                    }],
+                    ..Default::default()
+                }],
+            }
+            .encode_to_vec()
+        };
+
+        for levels in [3usize, 6, 20] {
+            let secret = format!("nested{levels}@example.com");
+            let wire = build_nested_log(levels, &secret);
+            let masked = fw.redact_otlp_logs(&wire);
+            let text = String::from_utf8_lossy(&masked);
+            assert!(
+                !text.contains(&secret),
+                "email nested {levels} levels deep must be masked"
+            );
+            assert!(
+                text.contains("[REDACTED:EMAIL]"),
+                "email nested {levels} levels deep must be replaced with [REDACTED:EMAIL]"
+            );
+            let decoded = ExportLogsServiceRequest::decode(masked.as_ref()).unwrap();
+            let mut cur = decoded.resource_logs[0].scope_logs[0].log_records[0]
+                .body
+                .as_ref()
+                .unwrap();
+            for _ in 0..levels {
+                match cur.value.as_ref() {
+                    Some(any_value::Value::KvlistValue(kvl)) => {
+                        cur = kvl.values[0].value.as_ref().unwrap();
+                    }
+                    other => panic!("expected nested kvlist at level {levels}, got {other:?}"),
+                }
+            }
+            assert_eq!(
+                cur.value,
+                Some(any_value::Value::StringValue(
+                    "contact [REDACTED:EMAIL]".to_owned()
+                ))
+            );
+        }
+        assert_eq!(
+            fw.metrics().depth_limit_redactions.load(Ordering::Relaxed),
+            0
+        );
+
+        // Over-deep nesting (36 > MAX_OTLP_REDACT_DEPTH=32): never leaks unmasked data, increments counter
+        let over_deep_secret = "overdeep36@example.com";
+        let over_deep_wire = build_nested_log(36, over_deep_secret);
+        let masked_over_deep = fw.redact_otlp_logs(&over_deep_wire);
+        assert!(
+            !String::from_utf8_lossy(&masked_over_deep).contains(over_deep_secret),
+            "over-deep payload must NEVER copy unmasked bytes"
+        );
+        assert!(
+            fw.metrics().depth_limit_redactions.load(Ordering::Relaxed) >= 1,
+            "over-deep redaction must increment depth_limit_redactions"
+        );
+        let mut prom = String::new();
+        fw.metrics().render_prometheus(&mut prom);
+        assert!(prom.contains("hallow_pii_depth_limit_redactions_total 1"));
     }
 }

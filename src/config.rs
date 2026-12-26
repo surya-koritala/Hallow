@@ -604,9 +604,13 @@ pub struct ColdTapConfig {
     pub archive_raw: bool,
     /// Queue/spool saturation policy: `"block"` (default; pushes back on senders) or `"drop"`
     /// (opt-in; drops new cold batches, counts exact lost events, and emits rate-limited errors).
+    ///
+    /// Note: in `"block"` mode without `spool_dir` on remote S3/GCS/Azure storage, an object-store
+    /// outage fills the in-memory queue and pushes back on ALL ingestion until storage recovers.
     pub on_backpressure: String,
     /// Optional local directory where failed remote object-store Parquet uploads are spooled and
-    /// retried automatically across outages and restarts.
+    /// retried automatically across outages and restarts. Strongly recommended when using
+    /// `on_backpressure = "block"` with S3/GCS/Azure so outages do not stall all ingestion.
     pub spool_dir: String,
     /// Disk cap for `spool_dir` (`64KiB..=256GiB`, default `1GiB`).
     pub spool_max_bytes: ByteSize,

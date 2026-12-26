@@ -568,12 +568,12 @@
           "type": "string",
           "enum": ["block", "drop"],
           "default": "block",
-          "description": "Behavior when the cold archive queue or spool is full: 'block' pushes back on HTTP/gRPC/TCP senders (UDP cannot push back and counts drops); 'drop' drops cold batches while counting lost events and logging rate-limited errors."
+          "description": "Behavior when the cold archive queue or spool is full: 'block' pushes back on HTTP/gRPC/TCP senders (UDP cannot push back and counts drops; note that 'block' without spool_dir means an S3/GCS/Azure outage pushes back on all ingestion until storage recovers); 'drop' drops cold batches while counting lost events and logging rate-limited errors."
         },
         "spool_dir": {
           "type": "string",
           "default": "",
-          "description": "Optional local disk spool directory for failed remote object-store (S3/GCS/Azure) Parquet uploads; replayed automatically on recovery and restart."
+          "description": "Optional local disk spool directory for failed remote object-store (S3/GCS/Azure) Parquet uploads; replayed automatically on recovery and restart. Fails startup if it cannot be created or written. Recommended with on_backpressure='block' so object-store outages do not push back on all ingestion."
         },
         "spool_max_bytes": {
           "$ref": "#/$defs/ByteSize",

@@ -850,7 +850,7 @@ impl RuntimeMetrics {
         cold: &ColdTapMetrics,
         out: &mut String,
     ) {
-        let log_items: [(&str, &AtomicU64); 19] = [
+        let log_items: [(&str, &AtomicU64); 20] = [
             (
                 "hallow_hot_export_log_batches_total",
                 &exporter.log_batches_sent,
@@ -878,6 +878,10 @@ impl RuntimeMetrics {
             (
                 "hallow_cold_tap_spool_replayed_files_total",
                 &cold.spool_replayed_files,
+            ),
+            (
+                "hallow_cold_tap_spool_read_errors_total",
+                &cold.spool_read_errors,
             ),
             ("hallow_logs_ingested_total", &self.logs_ingested),
             (
@@ -1746,21 +1750,29 @@ fn init_cold_tap(
         let is_remote =
             dest.starts_with("s3://") || dest.starts_with("gs://") || dest.starts_with("az://");
         if is_remote && cfg.cold_tap.spool_dir.trim().is_empty() {
+            let warn_msg = if cfg
+                .cold_tap
+                .on_backpressure
+                .trim()
+                .eq_ignore_ascii_case("drop")
+            {
+                "remote cold_tap has no spool_dir configured; failed S3/GCS/Azure uploads will be dropped after retries and counted in hallow_cold_tap_dropped_events_total"
+            } else {
+                "remote cold_tap has on_backpressure='block' with no spool_dir configured; an S3/GCS/Azure outage will fill the in-memory queue and push back on ALL ingestion across every signal until object storage recovers"
+            };
             obslog::log_event(
                 LogLevel::Warn,
                 "cold_tap_no_disk_spool",
                 &[
                     ("destination", dest),
                     ("on_backpressure", cfg.cold_tap.on_backpressure.trim()),
-                    (
-                        "message",
-                        "remote cold_tap has no spool_dir configured; set cold_tap.spool_dir to persist failed S3/GCS/Azure uploads across outages and restarts",
-                    ),
+                    ("message", warn_msg),
                 ],
             );
         }
         let (handle, task) = if let Some((store, prefix)) = injected_store {
             spawn_cold_tap_with_store_and_pii(cfg.cold_tap.clone(), store, prefix, pii_rx)
+                .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidInput, e.to_string()))?
         } else {
             spawn_cold_tap_with_pii(cfg.cold_tap.clone(), pii_rx)
                 .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidInput, e.to_string()))?

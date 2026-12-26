@@ -90,6 +90,7 @@ pub struct ColdTapMetrics {
     pub spooled_files: AtomicU64,
     pub spooled_bytes: AtomicU64,
     pub spool_replayed_files: AtomicU64,
+    pub spool_read_errors: AtomicU64,
 }
 
 /// Canonical `DuckDB` / AWS Athena-friendly Arrow schema for archived OTLP logs.
@@ -1592,6 +1593,7 @@ impl ColdTapReservation {
 pub struct ColdTapHandle {
     tx: mpsc::Sender<ColdBatchJob>,
     byte_budget: Arc<Semaphore>,
+    max_queue_bytes: usize,
     full_policy: ColdFullPolicy,
     spool_full: Arc<AtomicBool>,
     metrics: Arc<ColdTapMetrics>,
@@ -1634,7 +1636,9 @@ impl ColdTapHandle {
         if self.spool_full.load(Ordering::Acquire) {
             return None;
         }
-        let cost = u32::try_from(payload_len.max(1)).unwrap_or(u32::MAX);
+        // Clamp cost to max_queue_bytes so a single valid payload larger than max_queue_bytes
+        // waits for the queue to drain empty and then proceeds instead of rejecting forever.
+        let cost = u32::try_from(payload_len.max(1).min(self.max_queue_bytes)).unwrap_or(u32::MAX);
         let byte_permit = Arc::clone(&self.byte_budget)
             .try_acquire_many_owned(cost)
             .ok()?;
@@ -1705,9 +1709,7 @@ pub fn spawn_cold_tap_with_pii(
     pii_rx: Option<watch::Receiver<Arc<PiiFirewall>>>,
 ) -> Result<(ColdTapHandle, JoinHandle<()>), ColdTapError> {
     let (store, prefix) = build_object_store(&cfg)?;
-    Ok(spawn_cold_tap_with_store_and_pii(
-        cfg, store, prefix, pii_rx,
-    ))
+    spawn_cold_tap_with_store_and_pii(cfg, store, prefix, pii_rx)
 }
 
 fn spawn_parquet_encoder_thread(
@@ -1907,70 +1909,85 @@ struct ColdUploadSpool {
 }
 
 impl ColdUploadSpool {
-    fn open(dir: PathBuf, max_bytes: u64) -> Option<Self> {
-        if fs::create_dir_all(&dir).is_err() {
-            return None;
-        }
+    fn open(dir: PathBuf, max_bytes: u64) -> Result<Self, ColdTapError> {
+        fs::create_dir_all(&dir).map_err(|e| {
+            ColdTapError::Store(format!(
+                "failed to create cold_tap.spool_dir '{}': {e}",
+                dir.display()
+            ))
+        })?;
+        let probe = dir.join(format!(".hallow-spool-probe-{}", std::process::id()));
+        fs::write(&probe, b"").map_err(|e| {
+            ColdTapError::Store(format!(
+                "cold_tap.spool_dir '{}' is not writable: {e}",
+                dir.display()
+            ))
+        })?;
+        let _ = fs::remove_file(&probe);
         let mut entries = BTreeMap::new();
         let mut total_bytes = 0u64;
         let mut max_id = 0u64;
-        if let Ok(rd) = fs::read_dir(&dir) {
-            for ent in rd.flatten() {
-                let path = ent.path();
-                let Some(name) = path.file_name().and_then(|s| s.to_str()) else {
-                    continue;
-                };
-                let Some(stem) = name
-                    .strip_prefix("cold-")
-                    .and_then(|s| s.strip_suffix(".meta"))
-                else {
-                    continue;
-                };
-                let Ok(id) = stem.parse::<u64>() else {
-                    continue;
-                };
-                let pq_path = dir.join(format!("cold-{id:016}.parquet"));
-                let Ok(pq_meta) = fs::metadata(&pq_path) else {
-                    let _ = fs::remove_file(&path);
-                    continue;
-                };
-                let Ok(raw_meta) = fs::read_to_string(&path) else {
-                    continue;
-                };
-                let mut lines = raw_meta.lines();
-                let Some(key) = lines.next().map(str::to_owned) else {
-                    continue;
-                };
-                let Some(kind) = lines.next().and_then(ColdSignalKind::from_str) else {
-                    continue;
-                };
-                let row_count = lines
-                    .next()
-                    .and_then(|s| s.parse::<usize>().ok())
-                    .unwrap_or(1);
-                let raw_wire_bytes = lines
-                    .next()
-                    .and_then(|s| s.parse::<u64>().ok())
-                    .unwrap_or(0);
-                let pq_len = pq_meta.len();
-                entries.insert(
+        let rd = fs::read_dir(&dir).map_err(|e| {
+            ColdTapError::Store(format!(
+                "failed to read cold_tap.spool_dir '{}': {e}",
+                dir.display()
+            ))
+        })?;
+        for ent in rd.flatten() {
+            let path = ent.path();
+            let Some(name) = path.file_name().and_then(|s| s.to_str()) else {
+                continue;
+            };
+            let Some(stem) = name
+                .strip_prefix("cold-")
+                .and_then(|s| s.strip_suffix(".meta"))
+            else {
+                continue;
+            };
+            let Ok(id) = stem.parse::<u64>() else {
+                continue;
+            };
+            let pq_path = dir.join(format!("cold-{id:016}.parquet"));
+            let Ok(pq_meta) = fs::metadata(&pq_path) else {
+                let _ = fs::remove_file(&path);
+                continue;
+            };
+            let Ok(raw_meta) = fs::read_to_string(&path) else {
+                continue;
+            };
+            let mut lines = raw_meta.lines();
+            let Some(key) = lines.next().map(str::to_owned) else {
+                continue;
+            };
+            let Some(kind) = lines.next().and_then(ColdSignalKind::from_str) else {
+                continue;
+            };
+            let row_count = lines
+                .next()
+                .and_then(|s| s.parse::<usize>().ok())
+                .unwrap_or(1);
+            let raw_wire_bytes = lines
+                .next()
+                .and_then(|s| s.parse::<u64>().ok())
+                .unwrap_or(0);
+            let pq_len = pq_meta.len();
+            entries.insert(
+                id,
+                SpooledUploadMeta {
                     id,
-                    SpooledUploadMeta {
-                        id,
-                        key,
-                        kind,
-                        row_count,
-                        raw_wire_bytes,
-                        parquet_bytes: pq_len,
-                    },
-                );
-                total_bytes = total_bytes.saturating_add(pq_len);
-                if id > max_id {
-                    max_id = id;
-                }
+                    key,
+                    kind,
+                    row_count,
+                    raw_wire_bytes,
+                    parquet_bytes: pq_len,
+                },
+            );
+            total_bytes = total_bytes.saturating_add(pq_len);
+            if id > max_id {
+                max_id = id;
             }
         }
-        Some(Self {
+        Ok(Self {
             dir,
             max_bytes: max_bytes.max(64 * 1024),
             next_id: max_id.saturating_add(1),
@@ -2063,13 +2080,37 @@ async fn drain_spool_once(
         let Some((meta, pq_path)) = next else {
             return;
         };
-        let Ok(raw) = fs::read(&pq_path) else {
-            if let Ok(mut sp) = spool_mu.lock() {
-                let bytes = sp.remove(meta.id);
-                metrics.spooled_bytes.store(bytes, Ordering::Relaxed);
-                spool_full.store(sp.is_full(), Ordering::Release);
+        let raw = match fs::read(&pq_path) {
+            Ok(raw) => raw,
+            Err(err) => {
+                metrics.spool_read_errors.fetch_add(1, Ordering::Relaxed);
+                let path_s = pq_path.display().to_string();
+                let err_s = err.to_string();
+                let rows_s = meta.row_count.to_string();
+                crate::obslog::log_event(
+                    LogLevel::Error,
+                    "cold_tap_spool_read_error",
+                    &[
+                        ("signal", meta.kind.as_str()),
+                        ("path", &path_s),
+                        ("rows", &rows_s),
+                        ("error", &err_s),
+                    ],
+                );
+                record_cold_drop(
+                    metrics,
+                    meta.kind,
+                    meta.row_count as u64,
+                    true,
+                    "spool_file_unreadable",
+                );
+                if let Ok(mut sp) = spool_mu.lock() {
+                    let bytes = sp.remove(meta.id);
+                    metrics.spooled_bytes.store(bytes, Ordering::Relaxed);
+                    spool_full.store(sp.is_full(), Ordering::Release);
+                }
+                continue;
             }
-            continue;
         };
         let obj_path = ObjPath::from(meta.key.clone());
         if store
@@ -2097,26 +2138,34 @@ async fn drain_spool_once(
 }
 
 /// Spawn the cold archival worker with an injected `ObjectStore` (without PII watcher).
+///
+/// # Errors
+/// Returns [`ColdTapError`] if `cold_tap.spool_dir` is set and cannot be created or opened.
 pub fn spawn_cold_tap_with_store(
     cfg: ColdTapConfig,
     store: Arc<dyn ObjectStore>,
     prefix: String,
-) -> (ColdTapHandle, JoinHandle<()>) {
+) -> Result<(ColdTapHandle, JoinHandle<()>), ColdTapError> {
     spawn_cold_tap_with_store_and_pii(cfg, store, prefix, None)
 }
 
 /// Spawn the cold archival worker with an injected `ObjectStore` and optional live [`PiiFirewall`] watcher.
+///
+/// # Errors
+/// Returns [`ColdTapError`] if `cold_tap.spool_dir` is set and cannot be created or opened.
 #[allow(clippy::too_many_lines)]
 pub fn spawn_cold_tap_with_store_and_pii(
     cfg: ColdTapConfig,
     store: Arc<dyn ObjectStore>,
     prefix: String,
     pii_rx: Option<watch::Receiver<Arc<PiiFirewall>>>,
-) -> (ColdTapHandle, JoinHandle<()>) {
+) -> Result<(ColdTapHandle, JoinHandle<()>), ColdTapError> {
     let full_policy = ColdFullPolicy::from_str(&cfg.on_backpressure);
     let (tx, mut rx) = mpsc::channel::<ColdBatchJob>(cfg.queue_capacity.max(1));
-    let max_queue_bytes = usize::try_from(cfg.max_queue_bytes.as_u64()).unwrap_or(32 * 1024 * 1024);
-    let byte_budget = Arc::new(Semaphore::new(max_queue_bytes.max(1)));
+    let max_queue_bytes = usize::try_from(cfg.max_queue_bytes.as_u64())
+        .unwrap_or(32 * 1024 * 1024)
+        .max(1);
+    let byte_budget = Arc::new(Semaphore::new(max_queue_bytes));
     let metrics = Arc::new(ColdTapMetrics::default());
     let task_metrics = Arc::clone(&metrics);
     let spool_full = Arc::new(AtomicBool::new(false));
@@ -2125,19 +2174,17 @@ pub fn spawn_cold_tap_with_store_and_pii(
     let spool = if cfg.spool_dir.trim().is_empty() {
         None
     } else {
-        ColdUploadSpool::open(
+        let sp = ColdUploadSpool::open(
             PathBuf::from(cfg.spool_dir.trim()),
             cfg.spool_max_bytes.as_u64(),
-        )
-        .map(|sp| {
-            task_metrics
-                .spooled_bytes
-                .store(sp.total_bytes, Ordering::Relaxed);
-            if full_policy == ColdFullPolicy::Block && sp.is_full() {
-                task_spool_full.store(true, Ordering::Release);
-            }
-            Arc::new(Mutex::new(sp))
-        })
+        )?;
+        task_metrics
+            .spooled_bytes
+            .store(sp.total_bytes, Ordering::Relaxed);
+        if full_policy == ColdFullPolicy::Block && sp.is_full() {
+            task_spool_full.store(true, Ordering::Release);
+        }
+        Some(Arc::new(Mutex::new(sp)))
     };
 
     let handle = tokio::spawn(async move {
@@ -2206,16 +2253,17 @@ pub fn spawn_cold_tap_with_store_and_pii(
         }
     });
 
-    (
+    Ok((
         ColdTapHandle {
             tx,
             byte_budget,
+            max_queue_bytes,
             full_policy,
             spool_full,
             metrics,
         },
         handle,
-    )
+    ))
 }
 
 struct EncodeRequest {
@@ -3245,7 +3293,8 @@ mod tests {
         }
         assert_eq!(total_rows, 12);
 
-        // Verify byte-budget semaphore drops without stalling when budget is too small
+        // Verify one oversized payload (> max_queue_bytes) succeeds when queue is empty (never
+        // rejected forever), while subsequent payloads drop once the byte budget is held.
         let tiny_cfg = ColdTapConfig {
             enabled: true,
             destination: format!("file://{}", dir.display()),
@@ -3253,6 +3302,9 @@ mod tests {
             ..Default::default()
         };
         let (tiny_handle, tiny_worker) = spawn_cold_tap(tiny_cfg).unwrap();
+        let held = tiny_handle
+            .try_reserve_metrics(64)
+            .expect("single payload > max_queue_bytes must succeed when queue is empty");
         assert!(!tiny_handle.try_enqueue_metrics(Bytes::from_static(&[1u8; 64])));
         assert_eq!(
             tiny_handle
@@ -3261,6 +3313,8 @@ mod tests {
                 .load(Ordering::Relaxed),
             1
         );
+        assert!(tiny_handle.metrics().dropped_events.load(Ordering::Relaxed) >= 1);
+        drop(held);
         drop(tiny_handle);
         tiny_worker.await.unwrap();
 
