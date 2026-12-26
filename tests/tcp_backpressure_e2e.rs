@@ -175,25 +175,24 @@ async fn syslog_tcp_30s_destination_stall_resumes_with_zero_drops() {
     stalled.store(true, Ordering::SeqCst);
     let stall_start = Instant::now();
     let sent_counter = Arc::new(AtomicU64::new(100));
-    let stop_sending = Arc::new(AtomicBool::new(false));
+    let target_after_resume = Arc::new(AtomicU64::new(0));
 
     let sent_c = Arc::clone(&sent_counter);
-    let stop_c = Arc::clone(&stop_sending);
+    let target_c = Arc::clone(&target_after_resume);
     let pad_c = pad.clone();
     let sender_task = tokio::spawn(async move {
         let mut seq = 100u64;
-        // Send enough volume to overflow Hallow queues + kernel socket buffers so TCP backpressure engages.
-        while !stop_c.load(Ordering::Relaxed) || seq < 2_500 {
+        // Stream continuously up to ~32 MiB so Hallow queues + kernel loopback buffers fill on
+        // both macOS (~1.3 MiB) and Linux (~3-6 MiB), stalling write_all via TCP ZeroWindow.
+        while seq < 32_000 {
+            let target = target_c.load(Ordering::Acquire);
+            if target > 0 && seq >= target {
+                break;
+            }
             seq += 1;
             let line = format!("<134>1 2026-04-12T10:00:00Z host app - - - seq={seq} {pad_c}\n");
             cli.write_all(line.as_bytes()).await.unwrap();
             sent_c.store(seq, Ordering::Release);
-            if stop_c.load(Ordering::Relaxed) && seq >= 2_500 {
-                break;
-            }
-            if seq >= 4_000 {
-                break;
-            }
         }
         cli.shutdown().await.unwrap();
         seq
@@ -210,15 +209,15 @@ async fn syslog_tcp_30s_destination_stall_resumes_with_zero_drops() {
         "destination must remain stalled for at least 30s"
     );
 
-    // Phase 3: Resume destination and stop sender after post-resume flow.
+    // Phase 3: Resume destination and stream 200 more post-resume events before closing cleanly.
     let sent_during_stall = sent_counter.load(Ordering::Acquire);
     assert!(
-        sent_during_stall < 2_500,
+        sent_during_stall < 30_000,
         "kernel TCP backpressure must stall the sender during the 30s outage (sent_during_stall={sent_during_stall})"
     );
+    target_after_resume.store(sent_during_stall + 200, Ordering::Release);
     stalled.store(false, Ordering::SeqCst);
     resume_notify.notify_waiters();
-    stop_sending.store(true, Ordering::Relaxed);
 
     let total_sent = tokio::time::timeout(Duration::from_secs(15), sender_task)
         .await
