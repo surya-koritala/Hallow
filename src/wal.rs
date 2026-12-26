@@ -62,6 +62,42 @@ struct ActiveWriter {
     bytes: u64,
 }
 
+/// Policy governing what [`DiskWal`] does when appending a frame would exceed `max_disk_bytes`.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum WalFullPolicy {
+    /// Evict the oldest segment(s) to stay within `max_disk_bytes` (used by `on_backpressure = "drop"`).
+    #[default]
+    EvictOldest,
+    /// Refuse the append with [`WalAppendError::DiskFull`] and never delete already-accepted segments
+    /// (used by `on_backpressure = "block"`).
+    RejectWhenFull,
+    /// Persist already-accepted shutdown/in-flight overflow frames even if disk usage temporarily
+    /// exceeds `max_disk_bytes`, without deleting any existing segments so everything replays on restart.
+    AllowOverflow,
+}
+
+/// Statistics returned when a WAL append succeeds.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct WalAppendStats {
+    pub evicted_segments: u64,
+    pub evicted_events: u64,
+}
+
+/// Failure modes for [`DiskWal::append_with_policy`].
+#[derive(Debug)]
+pub enum WalAppendError {
+    /// WAL is at `max_disk_bytes` under [`WalFullPolicy::RejectWhenFull`]; no data was deleted.
+    DiskFull,
+    /// Underlying filesystem I/O or frame-size validation error.
+    Io(io::Error),
+}
+
+impl From<io::Error> for WalAppendError {
+    fn from(err: io::Error) -> Self {
+        Self::Io(err)
+    }
+}
+
 /// Bounded CRC-32 segmented disk queue owned exclusively by one per-signal exporter worker.
 #[derive(Debug)]
 pub struct DiskWal {
@@ -69,11 +105,14 @@ pub struct DiskWal {
     max_disk_bytes: u64,
     segment_bytes: u64,
     fsync_on_write: bool,
+    full_policy: WalFullPolicy,
     next_seg_id: u64,
     /// All segments currently on disk (`seg_id -> size_bytes`), ordered oldest-first.
     segments: BTreeMap<u64, u64>,
     /// Tracked frame count per segment (`seg_id -> frame_count`) for accurate replay accounting.
     segment_frames: BTreeMap<u64, u64>,
+    /// Tracked total event count per segment (`seg_id -> event_count`) for exact eviction drop metrics.
+    segment_events: BTreeMap<u64, u64>,
     /// Persisted replay progress per segment (`seg_id -> completed_frames`) so a failure
     /// mid-segment resumes from the failing frame rather than resending already-acked frames.
     segment_progress: BTreeMap<u64, usize>,
@@ -100,7 +139,7 @@ impl DiskWal {
     }
 
     /// Open or create a WAL directory with explicit durability options, recovering any
-    /// existing `seg-*.wal` segments across restarts.
+    /// existing `seg-*.wal` segments across restarts (defaults to [`WalFullPolicy::EvictOldest`]).
     ///
     /// # Errors
     /// Returns `io::Error` if the directory cannot be created or listed.
@@ -109,6 +148,29 @@ impl DiskWal {
         max_disk_bytes: u64,
         segment_bytes: u64,
         fsync_on_write: bool,
+        metrics: Arc<WalMetrics>,
+    ) -> io::Result<Self> {
+        Self::open_with_policy(
+            dir,
+            max_disk_bytes,
+            segment_bytes,
+            fsync_on_write,
+            WalFullPolicy::EvictOldest,
+            metrics,
+        )
+    }
+
+    /// Open or create a WAL directory with explicit durability and full-disk eviction policy,
+    /// recovering any existing `seg-*.wal` segments across restarts.
+    ///
+    /// # Errors
+    /// Returns `io::Error` if the directory cannot be created or listed.
+    pub fn open_with_policy(
+        dir: PathBuf,
+        max_disk_bytes: u64,
+        segment_bytes: u64,
+        fsync_on_write: bool,
+        full_policy: WalFullPolicy,
         metrics: Arc<WalMetrics>,
     ) -> io::Result<Self> {
         fs::create_dir_all(&dir)?;
@@ -161,15 +223,19 @@ impl DiskWal {
             max_disk_bytes: max_disk,
             segment_bytes: segment_bytes.clamp(4 * 1024, max_disk),
             fsync_on_write,
+            full_policy,
             next_seg_id: max_id.saturating_add(1),
             segments,
             segment_frames: BTreeMap::new(),
+            segment_events: BTreeMap::new(),
             segment_progress,
             total_bytes,
             active: None,
             metrics,
         };
-        wal.enforce_disk_budget(0);
+        if full_policy == WalFullPolicy::EvictOldest {
+            let _ = wal.enforce_disk_budget(0);
+        }
         Ok(wal)
     }
 
@@ -183,6 +249,18 @@ impl DiskWal {
     #[inline]
     pub const fn total_bytes(&self) -> u64 {
         self.total_bytes
+    }
+
+    /// Configured maximum disk capacity in bytes.
+    #[inline]
+    pub const fn max_disk_bytes(&self) -> u64 {
+        self.max_disk_bytes
+    }
+
+    /// Returns `true` if appending `incoming_bytes` would exceed `max_disk_bytes`.
+    #[inline]
+    pub const fn is_full_for(&self, incoming_bytes: u64) -> bool {
+        self.total_bytes.saturating_add(incoming_bytes) > self.max_disk_bytes
     }
 
     /// Append one failed/spilled [`ExportJob`] framed with magic + CRC-32 to disk.
@@ -203,12 +281,33 @@ impl DiskWal {
     /// # Errors
     /// Returns `io::Error` if writing to disk fails.
     pub fn append_with_uid(&mut self, job: &ExportJob, batch_uid: u64) -> io::Result<()> {
+        match self.append_with_policy(job, batch_uid, self.full_policy) {
+            Ok(_) => Ok(()),
+            Err(WalAppendError::DiskFull) => Err(io::Error::other("WAL disk budget exhausted")),
+            Err(WalAppendError::Io(e)) => Err(e),
+        }
+    }
+
+    /// Append one [`ExportJob`] using an explicit [`WalFullPolicy`], returning exact
+    /// evicted segment/event counts under [`WalFullPolicy::EvictOldest`] or
+    /// [`WalAppendError::DiskFull`] without deleting any accepted data under
+    /// [`WalFullPolicy::RejectWhenFull`].
+    ///
+    /// # Errors
+    /// Returns [`WalAppendError::DiskFull`] if full under `RejectWhenFull`, or
+    /// [`WalAppendError::Io`] on I/O or frame-size error.
+    pub fn append_with_policy(
+        &mut self,
+        job: &ExportJob,
+        batch_uid: u64,
+        policy: WalFullPolicy,
+    ) -> Result<WalAppendStats, WalAppendError> {
         let payload = job.payload.as_ref();
         if payload.len() > MAX_FRAME_PAYLOAD_BYTES {
-            return Err(io::Error::new(
+            return Err(WalAppendError::Io(io::Error::new(
                 io::ErrorKind::InvalidInput,
                 "WAL payload exceeds 64MiB frame limit",
-            ));
+            )));
         }
 
         let header_len = if batch_uid == 0 {
@@ -217,12 +316,32 @@ impl DiskWal {
             FRAME_HEADER_LEN_V2
         };
         let frame_len = (header_len + payload.len()) as u64;
-        if frame_len > self.max_disk_bytes {
-            return Err(io::Error::new(
+        if policy != WalFullPolicy::AllowOverflow && frame_len > self.max_disk_bytes {
+            return Err(WalAppendError::Io(io::Error::new(
                 io::ErrorKind::InvalidInput,
                 "WAL frame exceeds max_disk_bytes ceiling",
-            ));
+            )));
         }
+
+        let (evicted_segments, evicted_events) = match policy {
+            WalFullPolicy::RejectWhenFull => {
+                if self.is_full_for(frame_len) {
+                    return Err(WalAppendError::DiskFull);
+                }
+                (0, 0)
+            }
+            WalFullPolicy::AllowOverflow => (0, 0),
+            WalFullPolicy::EvictOldest => {
+                // Rotate active segment before evicting so active segment isn't partially truncated.
+                if let Some(ref act) = self.active
+                    && act.bytes > 0
+                    && act.bytes.saturating_add(frame_len) > self.segment_bytes
+                {
+                    self.seal_active();
+                }
+                self.enforce_disk_budget(frame_len)
+            }
+        };
 
         // Rotate active segment if adding this frame would exceed target segment_bytes.
         if let Some(ref act) = self.active
@@ -231,8 +350,6 @@ impl DiskWal {
         {
             self.seal_active();
         }
-
-        self.enforce_disk_budget(frame_len);
 
         if self.active.is_none() {
             let seg_id = self.next_seg_id;
@@ -266,6 +383,9 @@ impl DiskWal {
             }
             let frames = self.segment_frames.entry(act.seg_id).or_insert(0);
             *frames = frames.saturating_add(1);
+            let ev_add = u64::try_from(job.item_count.max(1)).unwrap_or(u64::MAX);
+            let evs = self.segment_events.entry(act.seg_id).or_insert(0);
+            *evs = evs.saturating_add(ev_add);
             self.total_bytes = self.total_bytes.saturating_add(frame_len);
             self.metrics
                 .disk_bytes
@@ -273,7 +393,10 @@ impl DiskWal {
             self.metrics.spilled_batches.fetch_add(1, Ordering::Relaxed);
         }
 
-        Ok(())
+        Ok(WalAppendStats {
+            evicted_segments,
+            evicted_events,
+        })
     }
 
     /// Seal the active segment writer if it has buffered bytes so it becomes immediately
@@ -476,7 +599,30 @@ impl DiskWal {
         }
     }
 
-    fn enforce_disk_budget(&mut self, incoming_bytes: u64) {
+    fn count_remaining_events_in_segment(&self, seg_id: u64) -> u64 {
+        let completed = self.segment_progress.get(&seg_id).copied().unwrap_or(0);
+        if completed == 0
+            && let Some(&cached) = self.segment_events.get(&seg_id)
+            && cached > 0
+        {
+            return cached;
+        }
+        let path = self.segment_path(seg_id);
+        let Ok(raw) = fs::read(&path) else {
+            return self.segment_events.get(&seg_id).copied().unwrap_or(1);
+        };
+        let (frames, _) = decode_segment_frames(&raw);
+        let sum: u64 = frames
+            .into_iter()
+            .skip(completed)
+            .map(|f| u64::try_from(f.item_count.max(1)).unwrap_or(u64::MAX))
+            .fold(0u64, u64::saturating_add);
+        sum.max(1)
+    }
+
+    fn enforce_disk_budget(&mut self, incoming_bytes: u64) -> (u64, u64) {
+        let mut evicted_segments = 0u64;
+        let mut evicted_events = 0u64;
         while self.total_bytes.saturating_add(incoming_bytes) > self.max_disk_bytes {
             let Some(&oldest_id) = self.segments.keys().next() else {
                 break;
@@ -484,6 +630,7 @@ impl DiskWal {
             if self.active.as_ref().is_some_and(|a| a.seg_id == oldest_id) {
                 self.seal_active();
             }
+            let ev = self.count_remaining_events_in_segment(oldest_id);
             let path = self.segment_path(oldest_id);
             let _ = fs::remove_file(path);
             self.remove_progress_files(oldest_id);
@@ -491,11 +638,15 @@ impl DiskWal {
             self.metrics
                 .evicted_segments
                 .fetch_add(1, Ordering::Relaxed);
+            evicted_segments = evicted_segments.saturating_add(1);
+            evicted_events = evicted_events.saturating_add(ev);
         }
+        (evicted_segments, evicted_events)
     }
 
     fn remove_segment_bookkeeping(&mut self, seg_id: u64) {
         self.segment_frames.remove(&seg_id);
+        self.segment_events.remove(&seg_id);
         self.segment_progress.remove(&seg_id);
         if let Some(sz) = self.segments.remove(&seg_id) {
             self.total_bytes = self.total_bytes.saturating_sub(sz);
@@ -1116,5 +1267,91 @@ mod tests {
         assert!(!wal4.has_pending());
 
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn wal_full_reject_when_full_preserves_segments_and_evict_oldest_counts_exact_events() {
+        let dir_block = temp_wal_dir("full-block");
+        let m_block = Arc::new(WalMetrics::default());
+        let mut wal_b = DiskWal::open_with_policy(
+            dir_block.clone(),
+            64 * 1024,
+            16 * 1024,
+            false,
+            WalFullPolicy::RejectWhenFull,
+            Arc::clone(&m_block),
+        )
+        .unwrap();
+
+        let payload = Bytes::from(vec![b'A'; 15 * 1024]);
+        let mut accepted = 0u64;
+        let mut rejected = 0u64;
+        for i in 0..10u64 {
+            let job = ExportJob {
+                kind: ExportKind::Logs,
+                payload: payload.clone(),
+                item_count: 25,
+            };
+            match wal_b.append_with_policy(&job, 100 + i, WalFullPolicy::RejectWhenFull) {
+                Ok(stats) => {
+                    assert_eq!(stats.evicted_segments, 0);
+                    assert_eq!(stats.evicted_events, 0);
+                    accepted += 1;
+                }
+                Err(WalAppendError::DiskFull) => {
+                    rejected += 1;
+                }
+                Err(WalAppendError::Io(e)) => panic!("unexpected io error: {e}"),
+            }
+        }
+        assert!(accepted >= 4);
+        assert!(rejected >= 1);
+        assert_eq!(m_block.evicted_segments.load(Ordering::Relaxed), 0);
+
+        // Drain every accepted segment and confirm ZERO accepted batches were deleted!
+        let mut recovered_uids = Vec::new();
+        while let Some((sid, _, frames)) = wal_b.peek_oldest_segment_with_progress().unwrap() {
+            for f in frames {
+                recovered_uids.push(f.batch_uid);
+            }
+            wal_b.ack_segment(sid).unwrap();
+        }
+        assert_eq!(recovered_uids.len() as u64, accepted);
+        assert_eq!(recovered_uids[0], 100, "oldest accepted batch preserved");
+        let _ = fs::remove_dir_all(&dir_block);
+
+        // Now test EvictOldest: evicts oldest segment(s) and reports exact evicted_events!
+        let dir_drop = temp_wal_dir("full-drop");
+        let m_drop = Arc::new(WalMetrics::default());
+        let mut wal_d = DiskWal::open_with_policy(
+            dir_drop.clone(),
+            64 * 1024,
+            16 * 1024,
+            false,
+            WalFullPolicy::EvictOldest,
+            Arc::clone(&m_drop),
+        )
+        .unwrap();
+        let mut total_evicted_segs = 0u64;
+        let mut total_evicted_events = 0u64;
+        for i in 0..8u64 {
+            let job = ExportJob {
+                kind: ExportKind::Logs,
+                payload: payload.clone(),
+                item_count: 17,
+            };
+            let stats = wal_d
+                .append_with_policy(&job, 200 + i, WalFullPolicy::EvictOldest)
+                .unwrap();
+            total_evicted_segs += stats.evicted_segments;
+            total_evicted_events += stats.evicted_events;
+        }
+        assert!(total_evicted_segs >= 4);
+        assert_eq!(total_evicted_events, total_evicted_segs * 17);
+        assert_eq!(
+            m_drop.evicted_segments.load(Ordering::Relaxed),
+            total_evicted_segs
+        );
+        let _ = fs::remove_dir_all(&dir_drop);
     }
 }
