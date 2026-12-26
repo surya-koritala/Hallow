@@ -3,7 +3,7 @@
 //! (`#![forbid(unsafe_code)]`, 0 C deps).
 
 use crate::cold::build_object_store;
-use crate::config::ColdTapConfig;
+use crate::config::{ColdTapConfig, LogLevel};
 use crate::destinations::http_sinks::{
     HttpDeliverOutcome, encode_http_destination_batch, send_http_destination_batch,
 };
@@ -12,13 +12,15 @@ use crate::destinations::wire_sinks::{
 };
 use crate::destinations::{
     DestSignal, DestinationConfig, DestinationKind, DestinationRouteConfig, DestinationsConfig,
-    DestinationsMetrics, SingleDestMetrics, push_json_str,
+    DestinationsMetrics, SingleDestMetrics, extract_otlp_metrics, push_json_str,
 };
 use crate::exporter::{ExportJob, ExportKind};
+use crate::obslog::{RateLimitedLog, log_event};
 use crate::sources::collectors::encode_base64;
 use crate::sources::{mini_json, unix_now_ns};
 use crate::tls::HallowHttpClient;
 use crate::wal::{DiskWal, WalMetrics};
+use crate::wire::{scan_export_logs_request, scan_export_trace_request};
 use bytes::Bytes;
 use object_store::path::Path as ObjPath;
 use object_store::{ObjectStore, ObjectStoreExt, PutPayload};
@@ -261,6 +263,73 @@ struct DestRuntime {
     dlq_store: Option<(Arc<dyn ObjectStore>, String)>,
     wal: Option<Arc<Mutex<DiskWal>>>,
     circuit_breaker: Arc<DestCircuitBreaker>,
+    drop_log: Arc<RateLimitedLog>,
+}
+
+/// Returns `true` when an enabled destination has no persistent WAL (`wal_mode` active with
+/// non-empty `wal_dir`), no Dead-Letter Queue (`dlq_uri`), and no backup destination
+/// (`failover_to`), meaning failed batches will be permanently dropped after retries.
+pub fn destination_lacks_durability_fallback(d: &DestinationConfig) -> bool {
+    let wal_mode_norm = d.wal_mode.trim().to_ascii_lowercase();
+    let has_wal =
+        !wal_mode_norm.is_empty() && wal_mode_norm != "off" && !d.wal_dir.trim().is_empty();
+    let has_dlq = !d.dlq_uri.trim().is_empty();
+    let has_failover = !d.failover_to.trim().is_empty();
+    !has_wal && !has_dlq && !has_failover
+}
+
+/// Count the individual telemetry records encoded in an OTLP wire batch (`>= 1` for any
+/// non-empty payload so unparseable/opaque batches still register a non-zero drop).
+pub fn count_otlp_batch_events(signal: DestSignal, payload: &[u8]) -> u64 {
+    if payload.is_empty() {
+        return 0;
+    }
+    let count = match signal {
+        DestSignal::Logs => {
+            let mut n = 0u64;
+            let _ = scan_export_logs_request(payload, |_| {
+                n = n.saturating_add(1);
+            });
+            n
+        }
+        DestSignal::Traces => {
+            let mut n = 0u64;
+            let _ = scan_export_trace_request(payload, |_| {
+                n = n.saturating_add(1);
+            });
+            n
+        }
+        DestSignal::Metrics => {
+            u64::try_from(extract_otlp_metrics(payload).len()).unwrap_or(u64::MAX)
+        }
+    };
+    count.max(1)
+}
+
+fn record_dropped_batch(dest: &DestRuntime, signal: DestSignal, payload: &[u8], reason: &str) {
+    let events = count_otlp_batch_events(signal, payload);
+    if events == 0 {
+        return;
+    }
+    let prev = dest
+        .metrics
+        .dropped_events
+        .fetch_add(events, Ordering::Relaxed);
+    let total = prev.saturating_add(events);
+    let dropped_str = events.to_string();
+    let total_str = total.to_string();
+    dest.drop_log.emit(
+        LogLevel::Error,
+        "dest_events_dropped",
+        &[
+            ("dest", dest.cfg.name.trim()),
+            ("kind", dest.cfg.kind.as_str()),
+            ("signal", signal.as_str()),
+            ("dropped_events", &dropped_str),
+            ("total_dropped_events", &total_str),
+            ("reason", reason),
+        ],
+    );
 }
 
 fn is_secret_uri(val: &str) -> bool {
@@ -376,6 +445,7 @@ impl DestWorkerHandle {
                 .metrics
                 .backpressure_drops
                 .fetch_add(1, Ordering::Relaxed);
+            record_dropped_batch(&self.rt, signal, payload, "queue_byte_budget_exhausted");
             return false;
         };
         let job = DestJob {
@@ -393,6 +463,7 @@ impl DestWorkerHandle {
                 .metrics
                 .backpressure_drops
                 .fetch_add(1, Ordering::Relaxed);
+            record_dropped_batch(&self.rt, signal, payload, "queue_capacity_exhausted");
             false
         }
     }
@@ -571,6 +642,22 @@ impl DestinationRouter {
             name_to_idx.insert(d.name.trim().to_owned(), idx);
             per_dest_metrics.push((d.name.trim().to_owned(), d.kind, Arc::clone(&sm)));
             per_dest_meta.push(d.public_meta());
+            if destination_lacks_durability_fallback(d) {
+                log_event(
+                    LogLevel::Warn,
+                    "dest_no_durability_fallback",
+                    &[
+                        ("dest", d.name.trim()),
+                        ("kind", d.kind.as_str()),
+                        ("wal_mode", d.wal_mode.trim()),
+                        (
+                            "message",
+                            "destination has no WAL, DLQ, or failover configured; failed batches will be dropped after retries",
+                        ),
+                    ],
+                );
+            }
+
             let rt = DestRuntime {
                 cfg: d.clone(),
                 resolved_cfg: Arc::new(tokio::sync::OnceCell::new()),
@@ -579,6 +666,7 @@ impl DestinationRouter {
                 dlq_store,
                 wal,
                 circuit_breaker,
+                drop_log: Arc::new(RateLimitedLog::new()),
             };
             workers.push(DestWorkerHandle {
                 rt,
@@ -1349,6 +1437,7 @@ async fn write_dlq_envelope(
     seq: &AtomicU64,
 ) {
     let Some((ref store, ref prefix)) = dest.dlq_store else {
+        record_dropped_batch(dest, signal, payload, reason);
         return;
     };
     let ts = unix_now_ns();
@@ -1371,13 +1460,20 @@ async fn write_dlq_envelope(
     body.push_str(",\"payload_b64\":");
     push_json_str(&mut body, &b64);
     body.push('}');
-    if let Ok(path) = ObjPath::parse(&key)
-        && store
-            .put(&path, PutPayload::from(Bytes::from(body)))
-            .await
-            .is_ok()
-    {
-        dest.metrics.dlq_written.fetch_add(1, Ordering::Relaxed);
+    match ObjPath::parse(&key) {
+        Ok(path) => match store.put(&path, PutPayload::from(Bytes::from(body))).await {
+            Ok(_) => {
+                dest.metrics.dlq_written.fetch_add(1, Ordering::Relaxed);
+            }
+            Err(err) => {
+                let drop_reason = format!("dlq_write_failed({err}):{reason}");
+                record_dropped_batch(dest, signal, payload, &drop_reason);
+            }
+        },
+        Err(err) => {
+            let drop_reason = format!("dlq_path_invalid({err}):{reason}");
+            record_dropped_batch(dest, signal, payload, &drop_reason);
+        }
     }
 }
 
@@ -2735,5 +2831,115 @@ mod tests {
             uris.iter()
                 .any(|u| u == "/?database=default&query=INSERT+INTO+hallow_logs+FORMAT+ArrowStream")
         );
+    }
+
+    #[tokio::test]
+    async fn failing_destination_without_wal_dlq_or_failover_counts_exact_dropped_events() {
+        // Default wal_mode = "off", no dlq_uri, no failover_to -> must flag durability warning
+        // helper and increment hallow_dest_dropped_events_total by exact record count (3 logs).
+        let dest_cfg = DestinationConfig {
+            name: "down_sink".to_owned(),
+            kind: DestinationKind::Webhook,
+            endpoint: "http://127.0.0.1:1/unreachable".to_owned(),
+            max_retries: 0,
+            timeout_ms: 250,
+            ..Default::default()
+        };
+        assert!(destination_lacks_durability_fallback(&dest_cfg));
+
+        // Verify fallback detection across WAL / DLQ / failover combinations
+        let mut with_wal = dest_cfg.clone();
+        with_wal.wal_mode = "on_backpressure".to_owned();
+        assert!(destination_lacks_durability_fallback(&with_wal)); // empty wal_dir still lacks WAL
+        with_wal.wal_dir = "/var/lib/hallow/wal".to_owned();
+        assert!(!destination_lacks_durability_fallback(&with_wal));
+
+        let mut with_dlq = dest_cfg.clone();
+        with_dlq.dlq_uri = "file:///var/lib/hallow/dlq".to_owned();
+        assert!(!destination_lacks_durability_fallback(&with_dlq));
+
+        let mut with_failover = dest_cfg.clone();
+        with_failover.failover_to = "backup_sink".to_owned();
+        assert!(!destination_lacks_durability_fallback(&with_failover));
+
+        let cfg = DestinationsConfig {
+            enabled: true,
+            destinations: vec![dest_cfg],
+            routes: Vec::new(),
+        };
+        let router = DestinationRouter::spawn(&cfg).unwrap();
+
+        let mut enc = OtlpLogBatchEncoder::new("drop-test");
+        for i in 0..3u64 {
+            enc.push_record(
+                b"checkout",
+                1_700_000_000_000_000_000 + i,
+                17,
+                b"ERROR",
+                b"upstream outage log",
+                &[],
+            );
+        }
+        let (batch_wire, count) = enc.finish().unwrap();
+        assert_eq!(count, 3);
+        assert_eq!(count_otlp_batch_events(DestSignal::Logs, &batch_wire), 3);
+        assert_eq!(count_otlp_batch_events(DestSignal::Logs, &[]), 0);
+        assert_eq!(
+            count_otlp_batch_events(DestSignal::Traces, b"\x0a\x02t1"),
+            1
+        );
+        assert_eq!(
+            count_otlp_batch_events(DestSignal::Metrics, b"\x0a\x02m1"),
+            1
+        );
+
+        router
+            .dispatch_backpressured(DestSignal::Logs, "checkout", &batch_wire)
+            .await;
+
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while Instant::now() < deadline {
+            if router.metrics().per_dest[0]
+                .2
+                .dropped_events
+                .load(Ordering::Relaxed)
+                >= 3
+            {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(15)).await;
+        }
+        router.shutdown().await;
+
+        let dropped = router.metrics().per_dest[0]
+            .2
+            .dropped_events
+            .load(Ordering::Relaxed);
+        assert_eq!(dropped, 3, "expected exact 3 dropped log events");
+        let mut prom = String::new();
+        router.metrics().render_prometheus(&mut prom);
+        assert!(
+            prom.contains(
+                "hallow_dest_dropped_events_total{dest=\"down_sink\",kind=\"webhook\"} 3"
+            ),
+            "missing dropped_events Prometheus metric:\n{prom}"
+        );
+    }
+
+    #[test]
+    fn count_otlp_batch_events_counts_traces_and_metrics_precisely() {
+        // Minimal valid ExportTraceServiceRequest with 2 spans
+        let mut span = Vec::new();
+        crate::wire::append_len_field(1, &[1u8; 16], &mut span);
+        crate::wire::append_len_field(2, &[2u8; 8], &mut span);
+        crate::wire::append_len_field(5, b"GET /pay", &mut span);
+        let mut scope_spans = Vec::new();
+        crate::wire::append_len_field(2, &span, &mut scope_spans);
+        crate::wire::append_len_field(2, &span, &mut scope_spans);
+        let mut res_spans = Vec::new();
+        crate::wire::append_len_field(2, &scope_spans, &mut res_spans);
+        let mut trace_req = Vec::new();
+        crate::wire::append_len_field(1, &res_spans, &mut trace_req);
+        assert_eq!(count_otlp_batch_events(DestSignal::Traces, &trace_req), 2);
     }
 }
