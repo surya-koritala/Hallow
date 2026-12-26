@@ -139,6 +139,34 @@ impl HotExporterHandle {
         self
     }
 
+    pub fn destinations_rx(&self) -> Option<watch::Receiver<Arc<DestinationRouter>>> {
+        self.destinations.clone()
+    }
+
+    /// Returns `true` when any matching `on_backpressure = "block"` destination has a full
+    /// disk WAL and cannot accept `payload` without deleting already-accepted data.
+    pub fn destinations_would_reject_wal_full(
+        &self,
+        kind: ExportKind,
+        payload: &[u8],
+        in_flight_ingress_bytes: usize,
+    ) -> bool {
+        let Some(ref rx) = self.destinations else {
+            return false;
+        };
+        let router = rx.borrow();
+        if !router.is_enabled() {
+            return false;
+        }
+        let sig = match kind {
+            ExportKind::Traces => DestSignal::Traces,
+            ExportKind::Metrics => DestSignal::Metrics,
+            ExportKind::Logs => DestSignal::Logs,
+        };
+        let svc = std::str::from_utf8(peek_first_resource_service_name(payload)).unwrap_or("");
+        router.would_reject_wal_full(sig, svc, payload.len(), in_flight_ingress_bytes)
+    }
+
     fn dispatch_to_destinations(&self, job: &ExportJob) {
         if let Some(ref rx) = self.destinations {
             let router = rx.borrow();
@@ -159,6 +187,12 @@ impl HotExporterHandle {
     /// and that signal's queue is full, increments `dropped_queue_full` and returns `false`
     /// without stalling ingress or affecting the other two telemetry signals.
     pub fn try_enqueue(&self, job: ExportJob) -> bool {
+        if self.destinations_would_reject_wal_full(job.kind, &job.payload, 0) {
+            self.metrics
+                .dropped_queue_full
+                .fetch_add(1, Ordering::Relaxed);
+            return false;
+        }
         self.dispatch_to_destinations(&job);
         if !self.hot_enabled {
             return true;
