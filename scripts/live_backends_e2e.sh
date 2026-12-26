@@ -348,6 +348,6 @@ echo "==========================================================================
 echo " ALL LIVE REAL-BACKEND TESTS PASSED 100% (0 MOCKS, 0 DATA LOSS, 0 LEAKS!)"
 echo "  - ClickHouse 24.8 (gzip JSONEachRow + real docker stop outage + S3 DLQ): 250/250 rows"
 echo "  - Grafana Loki 3.1.1 (gzip JSON push + live LogQL query_range):         250/250 rows"
-echo "  - Redpanda v24.2.8 (pure-Rust Produce v3 Zstd RecordBatch v2 + rpk):    250/250 msgs"
+echo "  - Redpanda v24.2.8 (native Rust Produce v3 Zstd RecordBatch v2 + rpk):    250/250 msgs"
 echo "  - RustFS S3 Parquet cold-to-hot 'hallow replay' CLI -> ClickHouse:     50/50 filtered rows"
 echo "==========================================================================="

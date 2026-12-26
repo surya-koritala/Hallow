@@ -1,4 +1,4 @@
-//! Pure-Rust HTTPS `GitOps` Bundle Sync (`GitHub`, `GitLab`, and Generic HTTP)
+//! Native Rust HTTPS `GitOps` Bundle Sync (`GitHub`, `GitLab`, and Generic HTTP)
 //! for `hallow leader` (`#![forbid(unsafe_code)]`, 0 external crates, no `git` binary).
 
 #![forbid(unsafe_code)]
@@ -32,7 +32,7 @@ const MAX_GITOPS_BODY_BYTES: usize = 4 * 1024 * 1024;
 // 1. Provider, Configuration & Status Types
 // ============================================================================
 
-/// Supported pure-Rust HTTPS `GitOps` backing providers.
+/// Supported native Rust HTTPS `GitOps` backing providers.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum GitOpsProvider {
     /// `GitHub` Contents REST API (`/repos/{repo}/contents/{path}`).
@@ -176,7 +176,7 @@ impl GitOpsStatus {
 }
 
 // ============================================================================
-// 2. Pure-Rust Base64 Decoder & RFC 3986 Percent-Encoder
+// 2. Native Rust Base64 Decoder & RFC 3986 Percent-Encoder
 // ============================================================================
 
 /// Percent-encode a string using RFC 3986 unreserved characters (`A-Za-z0-9-._~`).
@@ -330,7 +330,7 @@ struct GroupSnapshot {
     active_sha256: String,
 }
 
-/// Thread-safe pure-Rust HTTPS `GitOps` synchronizer attached to a `hallow leader`.
+/// Thread-safe native Rust HTTPS `GitOps` synchronizer attached to a `hallow leader`.
 #[derive(Debug)]
 pub struct GitOpsManager {
     cfg: GitOpsConfig,

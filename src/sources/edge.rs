@@ -9,7 +9,7 @@
 //!    (supporting both JSON string and byte-array `MESSAGE` payloads), syslog priority mapping,
 //!    unit include/exclude filters, atomic write-rename cursor checkpointing, and a reusable
 //!    async `ingest_journald_lines` reader.
-//! 3. **Kubernetes Events Collector:** Pure-Rust JSON `EventList` poller with bounded FIFO
+//! 3. **Kubernetes Events Collector:** Native Rust JSON `EventList` poller with bounded FIFO
 //!    `(uid, resourceVersion, count)` deduplication and OTLP `ExportLogsServiceRequest` encoding.
 //! 4. **CRI & Docker Container Log Auto-Unwrapper:** Unwraps CRI (`F` + bounded `P` partial-line
 //!    reassembly) and Docker JSON-file log envelopes plus `/var/log/pods/...` path metadata.
@@ -2973,7 +2973,7 @@ pub fn parse_k8s_pod_log_path(path: &str) -> Option<K8sPodLogMeta> {
 }
 
 // ============================================================================
-// Shared Pure-Rust Byte & RFC 3339 Helpers
+// Shared Native Rust Byte & RFC 3339 Helpers
 // ============================================================================
 
 #[inline]

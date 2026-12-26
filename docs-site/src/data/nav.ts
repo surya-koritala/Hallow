@@ -99,6 +99,7 @@ export const NAV_ITEMS: NavItem[] = [
       { id: 'cli-commands', label: 'CLI Reference' },
       { id: 'json-schema', label: 'VS Code #:schema Setup' },
       { id: 'dest-wal-cb', label: 'FIFO Disk Buffer & Circuit Breaker' },
+      { id: 'cold-tap', label: 'Cold Archive Masking & Backpressure' },
       { id: 'ha-leader', label: 'Active-Standby HA Leader' },
       { id: 'io-uring', label: 'Linux io_uring Transport' },
       { id: 'compat-policy', label: 'v0.x Compatibility Policy' },
@@ -154,7 +155,7 @@ export const SEARCH_INDEX: SearchEntry[] = [
     anchor: 'overview',
     category: 'Quickstart',
     title: '5-Second Overview & Architecture',
-    summary: '~21 MiB pure-Rust telemetry router (#![forbid(unsafe_code)], ~35 MB Distroless image) cutting SIEM bills up to 95%.',
+    summary: '~21 MiB Rust telemetry router (#![forbid(unsafe_code)] in the hallow crate, ~35 MB Distroless image) cutting SIEM bills up to 95%.',
     keywords: 'rust telemetry router otlp siem parquet distroless unsafe_code binary overview',
   },
   {

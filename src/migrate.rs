@@ -1,5 +1,5 @@
 #![forbid(unsafe_code)]
-//! Pure-Rust configuration migration engine (`hallow migrate`).
+//! Native Rust configuration migration engine (`hallow migrate`).
 //!
 //! Converts existing telemetry agent configurations from:
 //! - **Vector** (`TOML`, parsed via `toml::Value`)

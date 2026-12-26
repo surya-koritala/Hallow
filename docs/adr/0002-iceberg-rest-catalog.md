@@ -8,7 +8,7 @@
 
 ## Context
 
-Hallow's Cold Parquet Tap (`src/cold.rs`) writes 100% lossless raw OTLP spans and logs as Zstd-compressed Apache Parquet files partitioned cleanly by UTC date and hour:
+Hallow's Cold Parquet Tap (`src/cold.rs`) writes Zstd-compressed Apache Parquet files (PII-masked by default; raw opt-in via `archive_raw = true`, with `on_full = "block"` backpressure on TCP/HTTP/gRPC) partitioned cleanly by UTC date and hour:
 - Spans: `s3://<bucket>/<prefix>/traces/year=YYYY/month=MM/day=DD/hour=HH/<node_id>-<ts>-<seq>.parquet`
 - Logs: `s3://<bucket>/<prefix>/logs/year=YYYY/month=MM/day=DD/hour=HH/<node_id>-<ts>-<seq>.parquet`
 

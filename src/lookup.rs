@@ -2,7 +2,7 @@
 //!
 //! 1. **Flat-Arena CSV Lookup Tables (`CsvLookupTable`)**: O(1) open-addressed FNV-1a index
 //!    over a single contiguous byte slab with 0 heap allocations per lookup.
-//! 2. **Native Pure-Rust `MaxMind` MMDB v2 Reader (`MmdbReader`)**: Binary search tree +
+//! 2. **Native Rust `MaxMind` MMDB v2 Reader (`MmdbReader`)**: Binary search tree +
 //!    data-section decoder supporting 24/28/32-bit records, IPv4 & IPv6, `GeoIP2` City/Country
 //!    & ASN metadata with 0 heap allocations per IP lookup.
 //! 3. **Threat-Intel IOC Matcher (`IocTable`)**: Longest-prefix IPv4/IPv6 CIDR matching and
@@ -430,7 +430,7 @@ fn parse_csv_line_into_arena(
 }
 
 // ============================================================================
-// 2. Native Pure-Rust MaxMind MMDB v2 GeoIP2 / GeoLite2 Reader (0-Alloc)
+// 2. Native Rust MaxMind MMDB v2 GeoIP2 / GeoLite2 Reader (0-Alloc)
 // ============================================================================
 
 const MMDB_METADATA_MARKER: &[u8] = b"\xAB\xCD\xEFMaxMind.com";

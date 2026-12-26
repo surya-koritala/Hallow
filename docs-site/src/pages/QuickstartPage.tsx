@@ -11,14 +11,16 @@ export function QuickstartPage(props: QuickstartPageProps) {
   return (
     <article class="doc-article">
       <header class="page-hero" id="overview">
-        <div class="eyebrow">Pure-Rust Telemetry Router · v0.22.0</div>
+        <div class="eyebrow">Rust Telemetry Router · v0.27.0</div>
         <h1 class="page-title">Cut observability &amp; SIEM bills up to 95% without losing a single error.</h1>
         <p class="page-lead">
-          <strong>Hallow</strong> is a single <code>~21 MiB</code> pure-Rust binary (
-          <code>#![forbid(unsafe_code)]</code>, <code>~35 MB</code> Distroless OCI image, zero C dependencies by
-          default) that sits in front of any SIEM, observability backend, or data lake. It ingests logs, metrics, and
-          traces from 25+ protocols, applies zero-allocation filtering, PII redaction, Drain folding, and tail sampling,
-          and archives 100% of raw telemetry to Zstd Parquet on S3, GCS, or Azure.
+          <strong>Hallow</strong> is a single <code>~21 MiB</code> Rust binary (
+          <code>#![forbid(unsafe_code)]</code> in the <code>hallow</code> crate; default build links{' '}
+          <code>zstd-sys</code>, <code>libmimalloc-sys</code>, and <code>ring</code>; <code>~35 MB</code> Distroless
+          OCI image) that sits in front of any SIEM, observability backend, or data lake. It ingests logs, metrics, and
+          traces from 31+ protocols, applies filtering, PII redaction, Drain folding, and tail sampling, and archives
+          masked telemetry by default to Zstd Parquet on S3, GCS, or Azure (with <code>on_full = &quot;block&quot;</code>{' '}
+          backpressure on TCP/HTTP/gRPC; UDP cannot push back and counts drops explicitly).
         </p>
 
         <div class="hero-actions">

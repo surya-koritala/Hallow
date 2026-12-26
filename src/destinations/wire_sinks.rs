@@ -1,7 +1,7 @@
 //! Pure-safe streaming & binary wire destinations + multi-format lake encoders &
-//! decoupled Iceberg REST catalog registration (`#![forbid(unsafe_code)]`, 0 C deps):
+//! decoupled Iceberg REST catalog registration (`#![forbid(unsafe_code)]`):
 //!
-//! 1. **Native Pure-Rust Kafka / Redpanda Producer:** Direct TCP/TLS + optional SASL
+//! 1. **Native Rust Kafka / Redpanda Producer:** Direct TCP/TLS + optional SASL
 //!    (`PLAIN`, `SCRAM-SHA-256`, `SCRAM-SHA-512`, `OAUTHBEARER`, `AWS_MSK_IAM`) + `Produce v3`
 //!    carrying spec-compliant `RecordBatch v2` with RFC 3720 CRC-32C and `none` / `gzip` /
 //!    `zstd` batch compression.
@@ -42,7 +42,7 @@ pub enum WireDeliverOutcome {
 }
 
 // ============================================================================
-// 1. Native Pure-Rust Kafka / Redpanda Producer (RecordBatch v2 + CRC-32C)
+// 1. Native Rust Kafka / Redpanda Producer (RecordBatch v2 + CRC-32C)
 // ============================================================================
 
 trait WireIo: AsyncRead + AsyncWrite + Unpin + Send {}

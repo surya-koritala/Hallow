@@ -567,7 +567,7 @@ export function SizingCalculatorPage() {
                   />
                   <div>
                     <span class="toggle-title">Cold Zstd Parquet Archival</span>
-                    <span class="toggle-desc">100% lossless archival to S3/GCS/Azure (~34.5× compression)</span>
+                    <span class="toggle-desc">Masked Zstd Parquet archival to S3/GCS/Azure (<code>on_full = &quot;block&quot;</code> pushes back on TCP/HTTP/gRPC; ~34.5× compression)</span>
                   </div>
                 </label>
                 <label class="toggle-row">
@@ -753,7 +753,7 @@ export function SizingCalculatorPage() {
               </div>
               <Show when={coldParquet()}>
                 <div class="metric-pair metric-wide">
-                  <dt>Cold Zstd-3 Parquet Lake Footprint (100% Raw Retained)</dt>
+                  <dt>Cold Zstd-3 Parquet Lake Footprint (Masked by Default)</dt>
                   <dd class="metric-big">{calc().dailyColdGB.toFixed(1)} GB/day</dd>
                   <dd class="metric-sub">
                     Calculated at Hallow&apos;s 34.55× verified 1-hour soak compression ratio (148.92 GB raw → 4.31 GB

@@ -1,10 +1,10 @@
-//! Pure-Rust SAML 2.0 Service Provider (SP) Authentication Module
+//! Native Rust SAML 2.0 Service Provider (SP) Authentication Module
 //! (`#![forbid(unsafe_code)]`, 0 new crates).
 //!
 //! Provides:
 //! - SP Metadata XML generation (`render_sp_metadata`)
 //! - HTTP-Redirect `AuthnRequest` builder with raw `RFC 1951` Deflate (`build_authn_request_redirect`)
-//! - Pure-Rust `X.509` `DER`/`PEM` RSA `SubjectPublicKeyInfo` extractor (`extract_x509_spki_from_pem`)
+//! - Native Rust `X.509` `DER`/`PEM` RSA `SubjectPublicKeyInfo` extractor (`extract_x509_spki_from_pem`)
 //! - Namespace-agnostic SAML 2.0 Response & Assertion verification with `SHA-256` digest check
 //!   and `RSA-PKCS1-SHA256` XML signature verification via `ring` (`verify_saml_response`)
 //! - `application/x-www-form-urlencoded` ACS payload field parser (`parse_form_urlencoded_field`)
@@ -257,7 +257,7 @@ fn percent_encode_rfc3986(input: &str) -> String {
 }
 
 // ============================================================================
-// 3. Pure-Rust X.509 PEM/DER RSA Public Key Extractor
+// 3. Native Rust X.509 PEM/DER RSA Public Key Extractor
 // ============================================================================
 
 #[derive(Debug, Clone, Copy)]
@@ -681,7 +681,7 @@ fn contains_ascii_ci(haystack: &str, needle_lower: &str) -> bool {
 }
 
 // ============================================================================
-// 5. Pure-Rust RFC 3339 Timestamp Formatting & Parsing
+// 5. Native Rust RFC 3339 Timestamp Formatting & Parsing
 // ============================================================================
 
 fn format_rfc3339_utc(unix_secs: i64) -> String {

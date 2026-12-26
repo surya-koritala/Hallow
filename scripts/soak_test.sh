@@ -5,7 +5,7 @@ set -euo pipefail
 #   1. Flat RSS (zero memory leaks under continuous waves + arena slab wrap-around)
 #   2. 100.00% error & slow trace recall across EVERY single wave
 #   3. Zero failed requests, zero OOMs, and zero-downtime mid-soak live config reload
-#   4. 100% lossless Zstd Parquet cold archival verified by DuckDB SQL
+#   4. Zstd Parquet cold archival (on_full=block) verified by DuckDB SQL
 
 ROOT_DIR="$(cd "$(dirname "$0")/.." && pwd)"
 WAVES="${SOAK_WAVES:-18}"
@@ -246,4 +246,4 @@ assert drift_pct <= 5.0, f"RSS drift too high: {drift_pct:.2f}% ({warm_rss} -> {
 PY
 
 cat "${OUT_DIR}/summary.json"
-echo "==> SOAK PASSED: Flat RSS, 100% error/slow recall across all ${WAVES} waves, 100% lossless Cold Parquet!"
+echo "==> SOAK PASSED: Flat RSS, 100% error/slow recall across all ${WAVES} waves, Cold Parquet (on_full=block)!"

@@ -5,7 +5,7 @@ set -euo pipefail
 # Official Rust OpenTelemetry SDK (opentelemetry-otlp 0.33.1)
 #   -> Live Hallow (--release)
 #      -> Real Jaeger all-in-one:1.60 container (OTLP gRPC :4317, Query API :16686)
-#      -> 100% Lossless Zstd Parquet Cold Tap queried directly by real DuckDB SQL
+#      -> Zstd Parquet Cold Tap (on_full=block) queried directly by real DuckDB SQL
 
 ROOT_DIR="$(cd "$(dirname "$0")/.." && pwd)"
 WORK_DIR="$(mktemp -d /tmp/hallow-jaeger-demo.XXXXXX)"
@@ -185,7 +185,7 @@ assert card_breaches >= 1 and card_quarantined > 0, "Expected cardinality firewa
 assert logs_ingested == 501 and logs_folded >= 490, f"Expected 501 logs ingested & >=490 folded, got {logs_ingested}/{logs_folded}"
 PY
 
-echo "==> [6/6] Verifying 100% lossless Cold Parquet directly with real DuckDB SQL"
+echo "==> [6/6] Verifying Cold Parquet (on_full=block) directly with real DuckDB SQL"
 if command -v duckdb >/dev/null 2>&1; then
   duckdb -c "
     SELECT

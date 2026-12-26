@@ -1,6 +1,7 @@
 import { CodeBlock } from '../components/CodeBlock';
 import { DataTable } from '../components/DataTable';
 import {
+  REF_COLD_TAP_TOML,
   REF_DESTINATIONS_WAL_TOML,
   REF_HA_LEADER_TOML,
   REF_IO_URING_TOML,
@@ -113,6 +114,51 @@ export function ReferencePage() {
           </p>
         </div>
         <CodeBlock code={REF_DESTINATIONS_WAL_TOML} lang="toml" label="[destinations] FIFO WAL & Circuit Breaker" />
+      </section>
+
+      <section class="doc-section" id="cold-tap">
+        <h2>Cold Parquet Archive: Masking, Backpressure &amp; Upload Durability</h2>
+        <p>
+          When <code>[cold_tap]</code> is enabled, Hallow writes Zstd-compressed Apache Parquet files for logs, traces,
+          and metrics to local disk, S3, GCS, or Azure Blob. By default, PII masking runs <strong>before</strong>{' '}
+          archival across every source and signal (including <code>raw_otlp_*</code> columns), and{' '}
+          <code>on_full = &quot;block&quot;</code> applies backpressure to HTTP, gRPC, and TCP senders whenever the
+          archive queue saturates.
+        </p>
+        <div class="callout callout-warn" role="note" aria-label="Raw archiving PII security warning">
+          <div class="callout-title">Security warning: cold_tap.archive_raw = true stores unmasked PII</div>
+          <p>
+            <code>archive_raw</code> defaults to <code>false</code> so Parquet archives never retain unmasked PII when{' '}
+            <code>[pii]</code> is enabled. Only set <code>archive_raw = true</code> when a compliance regime explicitly
+            requires raw pre-redaction archival into an isolated, restricted bucket. Hallow logs a{' '}
+            <code>cold_tap_archive_raw_enabled</code> warning at startup whenever <code>archive_raw = true</code>.
+          </p>
+        </div>
+        <div class="callout callout-warn" role="note" aria-label="Cold archive backpressure, UDP, and S3 upload outage behavior">
+          <div class="callout-title">Backpressure modes, UDP limitations &amp; S3/GCS/Azure outages</div>
+          <p>
+            <strong>Block vs Drop:</strong> In default <code>on_full = &quot;block&quot;</code> mode, Hallow performs an
+            atomic hot+cold queue reservation so hot-rejected retries are never archived twice, and returns HTTP{' '}
+            <code>429</code> / gRPC <code>RESOURCE_EXHAUSTED</code> / TCP flow control when the archive queue is full.
+            <strong>UDP cannot push back:</strong> datagram sources (<code>syslog_udp</code>, <code>statsd</code> UDP,{' '}
+            <code>netflow</code>, <code>gelf</code> UDP, <code>snmp</code>) drop datagrams that cannot be accepted and
+            count exact lost events in <code>hallow_source_backpressure_dropped_events_total</code> with a rate-limited{' '}
+            <code>source_events_dropped</code> error log. Opt-in <code>on_full = &quot;drop&quot;</code> never stalls
+            senders, counting every dropped event in <code>hallow_cold_tap_dropped_events_total</code> and logging{' '}
+            <code>cold_tap_events_dropped</code>.
+          </p>
+          <p>
+            <strong>Remote upload failures (S3/GCS/Azure):</strong> Set <code>spool_dir</code> +{' '}
+            <code>spool_max_bytes</code> on real local disk so failed Parquet uploads persist to bounded disk storage
+            and replay automatically when the bucket recovers or after restart (tracked via{' '}
+            <code>hallow_cold_tap_spooled_files_total</code> and{' '}
+            <code>hallow_cold_tap_spool_replayed_files_total</code>). Without <code>spool_dir</code>,{' '}
+            <code>on_full = &quot;block&quot;</code> keeps retrying with capped backoff while pushing back on senders,
+            whereas <code>on_full = &quot;drop&quot;</code> drops the Parquet file after retries and increments{' '}
+            <code>hallow_cold_tap_dropped_events_total</code>.
+          </p>
+        </div>
+        <CodeBlock code={REF_COLD_TAP_TOML} lang="toml" label="[cold_tap] masked archival, backpressure & disk spool" />
       </section>
 
       <section class="doc-section" id="ha-leader">

@@ -14,7 +14,7 @@ export function CriblMigrationPage() {
         <div class="eyebrow">Migration Guide · Cribl Stream → Hallow</div>
         <h1 class="page-title">Migrate from Cribl Stream to Hallow</h1>
         <p class="page-lead">
-          Replace Node.js V8 worker fleets with a single pure-Rust binary that keeps identical telemetry routing
+          Replace Node.js V8 worker fleets with a single Rust binary that keeps identical telemetry routing
           concepts—Sources, Routes, Pipelines, Packs, Destinations, Persistent Queues, Leader/Workers, and Replay—at{' '}
           <strong>13.3× faster ingest speed</strong> (1M-event burst, ~160 B events), <strong>23.6× less CPU</strong>,
           and <strong>10.9× lower memory footprint</strong> on AWS Graviton3.
@@ -35,7 +35,7 @@ export function CriblMigrationPage() {
             <tr>
               <th scope="row">Sources (Syslog, HEC, S2S, OTLP, Beats, Kafka, REST)</th>
               <td><code>[sources.*]</code> &amp; <code>[ingress]</code></td>
-              <td>25+ pure-Rust wire receivers + 10 SaaS REST collectors; zero-downtime per-source hot-reload.</td>
+              <td>30+ native Rust wire receivers + 10 SaaS REST collectors; zero-downtime per-source hot-reload.</td>
             </tr>
             <tr>
               <th scope="row">Routes &amp; <code>final</code> Flag</th>

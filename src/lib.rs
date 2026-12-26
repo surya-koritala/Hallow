@@ -265,7 +265,7 @@ enum Command {
     },
     /// Start the Hallow Fleet Control Plane Leader & Web Console server.
     Leader(Box<LeaderCliArgs>),
-    /// Run the pure-Rust Kubernetes CRD Operator reconciling `hallow.io/v1alpha1` resources to a Leader.
+    /// Run the native Rust Kubernetes CRD Operator reconciling `hallow.io/v1alpha1` resources to a Leader.
     Operator(Box<OperatorCliArgs>),
     /// Parse and strictly validate a TOML configuration file, then exit.
     Validate {

@@ -1,13 +1,13 @@
-//! Pure-safe streaming pull sources (`#![forbid(unsafe_code)]`, 0 C deps, 0 new crates):
+//! Safe Rust streaming pull sources (`#![forbid(unsafe_code)]`, 0 new crates):
 //!
-//! 1. **Native Pure-Rust Kafka / Redpanda Consumer:** Direct Kafka TCP/TLS binary wire client
+//! 1. **Native Rust Kafka / Redpanda Consumer:** Direct Kafka TCP/TLS binary wire client
 //!    (`SaslHandshake`, `SaslAuthenticate` PLAIN, `Metadata`, `ListOffsets`, `Fetch v4`,
 //!    `OffsetCommit v2`) + `RecordBatch v2` decoder supporting uncompressed, `gzip`, and `zstd`
 //!    record batches with zigzag varints.
-//! 2. **AWS S3 + SQS Puller:** Pure-Rust AWS `SigV4` (`ring` HMAC-SHA256) SQS `ReceiveMessage` /
+//! 2. **AWS S3 + SQS Puller:** Native Rust AWS `SigV4` (`ring` HMAC-SHA256) SQS `ReceiveMessage` /
 //!    `DeleteMessage` + `object_store` (`s3://` or `file://`) fetch + bounded gzip decompression +
 //!    native **`CloudTrail` JSON**, **VPC Flow Logs**, **ALB / `GuardDuty`**, and **NDJSON** decoders.
-//! 3. **Checkpointed File & Directory Tailer:** Pure-Rust glob matcher, inode/truncation rotation
+//! 3. **Checkpointed File & Directory Tailer:** Native Rust glob matcher, inode/truncation rotation
 //!    detection, atomic crash-safe offset checkpoint file, and optional `MultilineAssembler`
 //!    stack-trace stitching.
 
@@ -43,7 +43,7 @@ const MAX_S3_OBJECT_BYTES: usize = 64 * 1024 * 1024;
 const MAX_TAIL_LINE_BYTES: usize = 1024 * 1024;
 
 // ============================================================================
-// 1. Native Pure-Rust Kafka / Redpanda Consumer (Wire Protocol + RecordBatch v2)
+// 1. Native Rust Kafka / Redpanda Consumer (Wire Protocol + RecordBatch v2)
 // ============================================================================
 
 /// Declarative `[sources.kafka]` configuration.
@@ -857,7 +857,7 @@ fn build_source_sasl_config(
     }
 }
 
-/// Spawn the pure-Rust native Kafka / Redpanda pull consumer.
+/// Spawn the native Rust native Kafka / Redpanda pull consumer.
 ///
 /// # Errors
 /// Returns `std::io::Error` if enabled with empty `brokers` or `topics`.
@@ -1092,7 +1092,7 @@ impl S3SqsSourceHandle {
     }
 }
 
-/// Pure-Rust AWS `SigV4` `Authorization` header computation (`ring` HMAC-SHA256, zero AWS SDK).
+/// Native Rust AWS `SigV4` `Authorization` header computation (`ring` HMAC-SHA256, zero AWS SDK).
 #[allow(clippy::too_many_arguments)]
 pub fn aws_sigv4_authorization(
     method: &str,
@@ -1688,7 +1688,7 @@ struct FileCursor {
     offset: u64,
 }
 
-/// Pure-Rust wildcard matcher supporting `*` and `?` against a file name.
+/// Native Rust wildcard matcher supporting `*` and `?` against a file name.
 pub fn glob_matches(pattern: &str, text: &str) -> bool {
     let p = pattern.as_bytes();
     let t = text.as_bytes();

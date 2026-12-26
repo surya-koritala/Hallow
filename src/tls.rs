@@ -1,4 +1,4 @@
-//! Pure-Rust TLS, mutual TLS (`mTLS`), and corporate HTTP/HTTPS forward proxy helpers
+//! Native Rust TLS, mutual TLS (`mTLS`), and corporate HTTP/HTTPS forward proxy helpers
 //! powered by `rustls` (`ring` default provider, or optional FIPS 140-3 `aws-lc-rs`
 //! provider via `--features fips`) and `hyper-rustls` (`#![forbid(unsafe_code)]`,
 //! zero `OpenSSL` C dependency).
@@ -786,7 +786,7 @@ fn crypto_provider() -> Arc<rustls::crypto::CryptoProvider> {
     }
     #[cfg(not(feature = "fips"))]
     {
-        // Pure-Rust `ring` is already pulled in by `object_store`; avoids C/CMake `aws-lc-rs` bloat.
+        // `ring` (C/asm crypto) is already pulled in by `object_store`; avoids `aws-lc-rs` unless `--features fips` is enabled.
         Arc::new(rustls::crypto::ring::default_provider())
     }
 }

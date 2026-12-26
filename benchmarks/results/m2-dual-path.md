@@ -1,4 +1,4 @@
-# Hallow Dual-Path Benchmark Report: Hot Tail-Sampling + 100% Lossless Zstd Parquet Cold Tap
+# Hallow Dual-Path Benchmark Report: Hot Tail-Sampling + Zstd Parquet Cold Tap (on_full=block)
 
 Reproducible locally with `./scripts/bench_m2_dual_path.sh` and `./scripts/check.sh`.
 

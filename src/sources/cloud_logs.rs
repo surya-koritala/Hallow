@@ -1,11 +1,11 @@
 #![forbid(unsafe_code)]
-//! Pure-Rust AWS `CloudWatch` Logs pull source (`[sources.cloudwatch_logs]`) and
+//! Native Rust AWS `CloudWatch` Logs pull source (`[sources.cloudwatch_logs]`) and
 //! Unix Domain Socket (`SOCK_STREAM` / `SOCK_DGRAM`) ingress (`[sources.unix_socket]`)
-//! (`#![forbid(unsafe_code)]`, zero C deps).
+//! (`#![forbid(unsafe_code)]`).
 //!
 //! 1. **AWS `CloudWatch` Logs Pull Source (`[sources.cloudwatch_logs]`):**
 //!    Calls AWS `CloudWatch` Logs JSON-1.1 RPC `POST /` (`X-Amz-Target:
-//!    Logs_20140328.FilterLogEvents`) signed with pure-Rust AWS `SigV4` (`logs`
+//!    Logs_20140328.FilterLogEvents`) signed with native Rust AWS `SigV4` (`logs`
 //!    service, optional `STS` session token, and `cloud_auth` IAM provider chain
 //!    fallback), follows `nextToken` pagination, deduplicates same-millisecond
 //!    `eventId`s via a bounded FIFO ring, encodes OTLP `ExportLogsServiceRequest`

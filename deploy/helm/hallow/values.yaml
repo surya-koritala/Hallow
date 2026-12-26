@@ -246,7 +246,7 @@ config:
   extraToml: ""
 
 operator:
-  # Deploy the pure-Rust Kubernetes CRD Operator (`hallow operator`) reconciling
+  # Deploy the Kubernetes CRD Operator (`hallow operator`) reconciling
   # HallowPipeline, HallowSource, and HallowDestination CRDs to the Fleet Leader.
   enabled: false
   replicaCount: 1

@@ -1,4 +1,4 @@
-//! Pure-Rust OpenTelemetry `OpAMP` (Open Agent Management Protocol) HTTP Server Bridge.
+//! Native Rust OpenTelemetry `OpAMP` (Open Agent Management Protocol) HTTP Server Bridge.
 //!
 //! Implements zero-dependency Protobuf wire decoding for `AgentToServer` and encoding
 //! for `ServerToAgent` per the official OpenTelemetry `opamp/v1/opamp.proto` specification,
@@ -237,7 +237,7 @@ pub struct ServerToAgent {
 }
 
 // ============================================================================
-// 2. Pure-Rust Protobuf Wire Codecs (`opamp/v1/opamp.proto`)
+// 2. Native Rust Protobuf Wire Codecs (`opamp/v1/opamp.proto`)
 // ============================================================================
 
 #[inline]

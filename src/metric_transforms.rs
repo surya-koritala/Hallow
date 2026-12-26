@@ -1,4 +1,4 @@
-//! Pure-Rust compiled OTLP metrics pipeline transform, relabeling, and downsampling engine
+//! Native Rust compiled OTLP metrics pipeline transform, relabeling, and downsampling engine
 //! (`#![forbid(unsafe_code)]`, zero new crates).
 //!
 //! Operates directly on OTLP `ExportMetricsServiceRequest` Protobuf wire buffers:

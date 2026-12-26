@@ -7,7 +7,7 @@
 #
 # Agents Compared (fresh process + fresh checkpoint dir + cold NVMe page cache per run,
 # rotated order across REPEATS rounds under systemd-run MemoryMax=512M, MemorySwapMax=0):
-#   1. hallow_edge  (Hallow --profile edge, pure safe Rust)
+#   1. hallow_edge  (Hallow --profile edge, #![forbid(unsafe_code)] in hallow crate)
 #   2. fluent_bit   (Fluent Bit 3.2 official AL2023 ARM64 package / fallback official container ELF)
 #   3. vector       (Vector v0.64.0 official ARM64 release binary)
 #   4. otelcol      (OpenTelemetry Collector Contrib v0.167.0 official ARM64 release binary)

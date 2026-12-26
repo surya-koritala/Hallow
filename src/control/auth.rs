@@ -1,4 +1,4 @@
-//! Enterprise RBAC, Pure-Rust JWT/OIDC Verification (`HS256` & `RS256` via `ring`),
+//! Enterprise RBAC, Native Rust JWT/OIDC Verification (`HS256` & `RS256` via `ring`),
 //! mTLS X.509 Client-Certificate RBAC (`CN` / `OU` / `SPIFFE` SAN URI),
 //! Tamper-Evident SHA-256 Hash-Chained Audit Log, and External Secrets Resolver
 //! (`env://`, `file://`, `HashiCorp` `vault://`, AWS Secrets Manager `aws-sm://`,
@@ -177,7 +177,7 @@ impl fmt::Display for AuthError {
 impl std::error::Error for AuthError {}
 
 // ============================================================================
-// 2. Auth Configuration, Base64url & Pure-Rust JWT/OIDC Verifier
+// 2. Auth Configuration, Base64url & Native Rust JWT/OIDC Verifier
 // ============================================================================
 
 /// Static API token rule bound to a subject, RBAC role, and worker-group scopes.
@@ -297,7 +297,7 @@ impl X509ClientIdentity {
     }
 }
 
-/// Pure-Rust ASN.1 DER X.509 v3 parser extracting Subject `CN`, `OU`, and `subjectAltName`
+/// Native Rust ASN.1 DER X.509 v3 parser extracting Subject `CN`, `OU`, and `subjectAltName`
 /// `URI`/`DNS` entries without external crates (`#![forbid(unsafe_code)]`).
 ///
 /// # Errors

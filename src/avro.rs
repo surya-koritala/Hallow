@@ -1,4 +1,4 @@
-//! Pure-Rust Apache Avro binary decoder and bounded Confluent Schema Registry client.
+//! Native Rust Apache Avro binary decoder and bounded Confluent Schema Registry client.
 //!
 //! Supports Avro primitive and complex schemas (records, enums, arrays, maps, unions,
 //! fixed, and intra-schema named type references), Confluent 5-byte wire framing,

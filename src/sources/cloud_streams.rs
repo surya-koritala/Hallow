@@ -1,18 +1,18 @@
 #![forbid(unsafe_code)]
-//! Pure-Rust cloud streaming sources and destination payload/auth helpers
+//! Native Rust cloud streaming sources and destination payload/auth helpers
 //! (`#![forbid(unsafe_code)]`, 0 external crate additions):
 //!
 //! 1. **AWS Kinesis Data Streams (`[sources.kinesis]` + destination helpers):**
-//!    Pure-Rust AWS `SigV4` JSON-RPC signing (`Kinesis_20131202.ListShards`,
+//!    Native Rust AWS `SigV4` JSON-RPC signing (`Kinesis_20131202.ListShards`,
 //!    `GetShardIterator`, `GetRecords`, and `PutRecords` encoding/signing) with
 //!    atomic `tmp + rename` shard sequence-number checkpointing.
 //! 2. **Google Cloud Pub/Sub (`[sources.pubsub]` + destination helpers):**
-//!    Pure-Rust `OAuth2` Service Account RS256 JWT minting + token exchange caching,
+//!    Native Rust `OAuth2` Service Account RS256 JWT minting + token exchange caching,
 //!    static bearer token, or emulator no-auth mode; polls `:pull`, Base64-decodes
 //!    `receivedMessages[].message.data`, emits OTLP logs, and calls `:acknowledge`.
 //! 3. **Azure Event Hubs (`EventHubsSourceConfig` + SAS helpers):**
 //!    Converts cleanly into a TLS `SASL/PLAIN` [`KafkaSourceConfig`] targeting
-//!    `{namespace}.servicebus.windows.net:9093`, plus pure-Rust HMAC-SHA256
+//!    `{namespace}.servicebus.windows.net:9093`, plus native Rust HMAC-SHA256
 //!    `SharedAccessSignature` token generation and Event Hubs batch JSON encoding.
 
 use crate::config::ClientTlsConfig;
@@ -53,7 +53,7 @@ const KINESIS_MAX_PARTITION_KEY_BYTES: usize = 256;
 // Shared Encoding, Crypto, Time & Checkpoint Helpers
 // ============================================================================
 
-/// Pure-Rust strict padded RFC 4648 standard Base64 decoder (ignores ASCII whitespace).
+/// Native Rust strict padded RFC 4648 standard Base64 decoder (ignores ASCII whitespace).
 ///
 /// Returns `None` on invalid characters, unaligned length, or malformed padding.
 pub fn decode_base64(input: &str) -> Option<Vec<u8>> {
@@ -336,7 +336,7 @@ impl KinesisSourceHandle {
     }
 }
 
-/// Pure-Rust AWS `SigV4` `Authorization` header signer for JSON-RPC services (e.g. Kinesis).
+/// Native Rust AWS `SigV4` `Authorization` header signer for JSON-RPC services (e.g. Kinesis).
 ///
 /// Signs canonical headers `content-type;host;x-amz-date;x-amz-target` (plus
 /// `x-amz-security-token` in alphabetical order when `session_token` is non-empty).
@@ -896,7 +896,7 @@ impl KinesisPoller {
     }
 }
 
-/// Spawn the AWS Kinesis Data Streams pure-Rust `SigV4` pull worker.
+/// Spawn the AWS Kinesis Data Streams native Rust `SigV4` pull worker.
 ///
 /// # Errors
 /// Returns `std::io::Error` if `stream_name` is empty, `endpoint` is invalid, or TLS setup fails.
@@ -1447,7 +1447,7 @@ impl PubSubWorker {
     }
 }
 
-/// Spawn the Google Cloud Pub/Sub pure-Rust pull worker.
+/// Spawn the Google Cloud Pub/Sub native Rust pull worker.
 ///
 /// # Errors
 /// Returns `std::io::Error` if `subscription` is empty, `endpoint` is invalid,
@@ -1636,7 +1636,7 @@ impl EventHubsSourceConfig {
     }
 }
 
-/// Build a pure-Rust Azure Event Hubs `SharedAccessSignature` token using HMAC-SHA256
+/// Build a native Rust Azure Event Hubs `SharedAccessSignature` token using HMAC-SHA256
 /// and RFC 3986 percent-encoding.
 pub fn build_event_hubs_sas_token(
     resource_uri: &str,
