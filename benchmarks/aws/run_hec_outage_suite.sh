@@ -290,6 +290,7 @@ class State:
         self.lock = threading.Lock()
         self.token = token
         self.state_file = state_file
+        self.shutting_down = False
         self.reset(mode="ok", ack_enabled=True, clear_disk=False)
         if state_file and os.path.exists(state_file):
             self.load_from_disk()
@@ -522,6 +523,9 @@ def make_handler(state):
                 req = json.loads(raw.decode("utf-8") or "{}")
                 acks_out = {}
                 with state.lock:
+                    if state.shutting_down:
+                        self._send_json(503, {"text": "Server stopping", "code": 9})
+                        return
                     for aid in req.get("acks", []):
                         acks_out[str(aid)] = bool(state.acks.get((chan, int(aid)), False))
                 self._send_json(200, {"acks": acks_out})
@@ -529,6 +533,9 @@ def make_handler(state):
 
             if self.path.startswith("/services/collector"):
                 with state.lock:
+                    if state.shutting_down:
+                        self._send_json(503, {"text": "Server stopping", "code": 9})
+                        return
                     mode = state.mode
                     ack_enabled = state.ack_enabled
                 if mode == "stall":
@@ -548,6 +555,9 @@ def make_handler(state):
                 objs = parse_json_stream(raw)
                 now = time.time()
                 with state.lock:
+                    if state.shutting_down:
+                        self._send_json(503, {"text": "Server stopping", "code": 9})
+                        return
                     aid = state.next_ack_id
                     state.next_ack_id += 1
                     if mode == "accept_no_index":
@@ -589,6 +599,8 @@ if __name__ == "__main__":
     srv = ThreadingHTTPServer((args.bind, args.port), make_handler(st))
     srv.daemon_threads = True
     def _on_term(signum, frame):
+        with st.lock:
+            st.shutting_down = True
         st.save_to_disk()
         os._exit(0)
     signal.signal(signal.SIGTERM, _on_term)
@@ -1276,8 +1288,8 @@ else:
 
 evictions = 0
 for line in metrics_s.splitlines():
-    if line.startswith("hallow_wal_evicted_segments_total "):
-        evictions = int(float(line.split()[-1]))
+    if line.startswith("hallow_wal_evicted_segments_total ") or line.startswith("hallow_dest_wal_evicted_segments_total{"):
+        evictions += int(float(line.split()[-1]))
 
 outage_verified = proof.startswith("verified_")
 status = "PASS" if (outage_verified and len(missing_vs_ack_confirmed) == 0) else "FAIL_OR_LOSS"
