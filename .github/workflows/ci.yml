@@ -103,6 +103,7 @@ jobs:
           bash -n scripts/live_resilience_and_auth_e2e.sh
           bash -n scripts/smoke_delivered_benchmark.sh
           bash -n scripts/ci_live_container_e2e.sh
+          bash -n benchmarks/aws/run_hec_outage_suite.sh
           bash -n benchmarks/aws/run_live_aws_services_e2e.sh
           bash -n benchmarks/aws/run_v019_io_uring_shootout.sh
           bash -n benchmarks/aws/run_v019_scale_ceiling.sh

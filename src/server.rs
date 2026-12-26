@@ -4027,7 +4027,7 @@ async fn handle_admin(req: Request<Incoming>, state: &AdminState) -> Response<Co
         return handle_admin_dlq_replay(req, state).await;
     }
     if path == "/-/replay" || path == "/api/v1/replay" {
-        return handle_admin_cold_replay(req, state).await;
+        return Box::pin(handle_admin_cold_replay(req, state)).await;
     }
     if path == "/-/search" || path == "/api/v1/search" {
         if req.method() != Method::POST {

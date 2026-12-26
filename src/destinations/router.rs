@@ -5,7 +5,8 @@
 use crate::cold::build_object_store;
 use crate::config::{ColdTapConfig, LogLevel};
 use crate::destinations::http_sinks::{
-    HttpDeliverOutcome, encode_http_destination_batch, send_http_destination_batch,
+    HttpDeliverOutcome, HttpFailureClass, encode_http_destination_batch_with_uid,
+    generate_splunk_hec_channel, send_http_destination_batch,
 };
 use crate::destinations::wire_sinks::{
     WireDeliverOutcome, send_kafka_batch, send_nats_batch, send_splunk_s2s_batch, send_syslog_batch,
@@ -24,17 +25,19 @@ use crate::wire::{scan_export_logs_request, scan_export_trace_request};
 use bytes::Bytes;
 use object_store::path::Path as ObjPath;
 use object_store::{ObjectStore, ObjectStoreExt, PutPayload};
-use std::collections::{HashMap, VecDeque};
+use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::fmt::Write as _;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU8, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
-use tokio::sync::{OwnedSemaphorePermit, Semaphore, mpsc, watch};
+use tokio::sync::{Notify, OwnedSemaphorePermit, Semaphore, mpsc, watch};
 use tokio::task::JoinHandle;
 
 const MIN_WAL_MAX_BYTES: u64 = 64 * 1024;
 const MAX_WAL_MAX_BYTES: u64 = 64 * 1024 * 1024 * 1024;
+const MIN_QUARANTINE_MAX_BYTES: u64 = 64 * 1024;
+const MAX_QUARANTINE_MAX_BYTES: u64 = 16 * 1024 * 1024 * 1024;
 const WAL_DRAIN_INTERVAL_MS: u64 = 150;
 const MAX_WAL_SEGMENTS_PER_TICK: usize = 32;
 
@@ -251,7 +254,128 @@ impl DlqReplaySummary {
 struct DestJob {
     signal: DestSignal,
     payload: Bytes,
+    batch_uid: u64,
     _permit: OwnedSemaphorePermit,
+}
+
+fn next_batch_uid() -> u64 {
+    static NEXT_UID: AtomicU64 = AtomicU64::new(0);
+    let boot = NEXT_UID.load(Ordering::Relaxed);
+    if boot == 0 {
+        let mut seed_bytes = [0u8; 8];
+        let seed =
+            if ring::rand::SecureRandom::fill(&ring::rand::SystemRandom::new(), &mut seed_bytes)
+                .is_ok()
+            {
+                u64::from_le_bytes(seed_bytes) & 0x7FFF_FFFF_FFFF_0000
+            } else {
+                unix_now_ns() & 0x7FFF_FFFF_FFFF_0000
+            }
+            .max(1 << 16);
+        let _ = NEXT_UID.compare_exchange(0, seed, Ordering::AcqRel, Ordering::Relaxed);
+    }
+    let val = NEXT_UID.fetch_add(1, Ordering::Relaxed).wrapping_add(1);
+    if val == 0 { 1 } else { val }
+}
+
+/// Bounded on-disk quarantine folder for permanent client rejections (`400`/`413`/`422`)
+/// when no external `dlq_uri` is configured, preventing silent data loss without blocking
+/// the WAL or unboundedly filling disk.
+#[derive(Debug)]
+struct BoundedQuarantine {
+    dir: PathBuf,
+    max_bytes: u64,
+    initialized: bool,
+    total_bytes: u64,
+    files: BTreeMap<String, u64>,
+}
+
+impl BoundedQuarantine {
+    fn new(dir: PathBuf, max_bytes: u64) -> Self {
+        Self {
+            dir,
+            max_bytes: max_bytes.clamp(MIN_QUARANTINE_MAX_BYTES, MAX_QUARANTINE_MAX_BYTES),
+            initialized: false,
+            total_bytes: 0,
+            files: BTreeMap::new(),
+        }
+    }
+
+    fn ensure_loaded(&mut self) -> std::io::Result<()> {
+        if self.initialized {
+            return Ok(());
+        }
+        std::fs::create_dir_all(&self.dir)?;
+        let mut files = BTreeMap::new();
+        let mut total = 0u64;
+        for entry in std::fs::read_dir(&self.dir)? {
+            let entry = entry?;
+            let path = entry.path();
+            if let Some(name) = path.file_name().and_then(|s| s.to_str())
+                && name.starts_with("q-")
+                && std::path::Path::new(name)
+                    .extension()
+                    .is_some_and(|ext| ext.eq_ignore_ascii_case("json"))
+            {
+                let len = entry.metadata().map_or(0, |m| m.len());
+                files.insert(name.to_owned(), len);
+                total = total.saturating_add(len);
+            }
+        }
+        self.files = files;
+        self.total_bytes = total;
+        self.initialized = true;
+        Ok(())
+    }
+
+    fn write_envelope(
+        &mut self,
+        file_name: &str,
+        body: &[u8],
+    ) -> std::io::Result<(PathBuf, u64, u64)> {
+        self.ensure_loaded()?;
+        let incoming = u64::try_from(body.len()).unwrap_or(u64::MAX);
+        if incoming > self.max_bytes {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                "quarantine envelope exceeds quarantine_max_bytes",
+            ));
+        }
+        let mut evicted = 0u64;
+        while self.total_bytes.saturating_add(incoming) > self.max_bytes {
+            let Some(oldest) = self.files.keys().next().cloned() else {
+                break;
+            };
+            if let Some(sz) = self.files.remove(&oldest) {
+                let _ = std::fs::remove_file(self.dir.join(&oldest));
+                self.total_bytes = self.total_bytes.saturating_sub(sz);
+                evicted = evicted.saturating_add(1);
+            }
+        }
+        let path = self.dir.join(file_name);
+        std::fs::write(&path, body)?;
+        self.files.insert(file_name.to_owned(), incoming);
+        self.total_bytes = self.total_bytes.saturating_add(incoming);
+        Ok((path, self.total_bytes, evicted))
+    }
+}
+
+fn sanitize_dest_name(name: &str) -> String {
+    let cleaned: String = name
+        .chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || c == '-' || c == '_' {
+                c
+            } else {
+                '_'
+            }
+        })
+        .collect();
+    if cleaned.is_empty() {
+        "dest".to_owned()
+    } else {
+        cleaned
+    }
 }
 
 #[derive(Clone)]
@@ -261,9 +385,15 @@ struct DestRuntime {
     metrics: Arc<SingleDestMetrics>,
     client: HallowHttpClient,
     dlq_store: Option<(Arc<dyn ObjectStore>, String)>,
+    quarantine: Arc<Mutex<BoundedQuarantine>>,
     wal: Option<Arc<Mutex<DiskWal>>>,
+    wal_notify: Arc<Notify>,
     circuit_breaker: Arc<DestCircuitBreaker>,
     drop_log: Arc<RateLimitedLog>,
+    auth_log: Arc<RateLimitedLog>,
+    not_found_log: Arc<RateLimitedLog>,
+    perm_log: Arc<RateLimitedLog>,
+    ack_cfg_log: Arc<RateLimitedLog>,
 }
 
 /// Returns `true` when an enabled destination has no persistent WAL (`wal_mode` active with
@@ -364,7 +494,7 @@ impl DestRuntime {
             .await
     }
 
-    fn spill_to_wal(&self, signal: DestSignal, payload: &Bytes) -> bool {
+    fn spill_to_wal(&self, signal: DestSignal, payload: &Bytes, batch_uid: u64) -> bool {
         let Some(ref wal_mu) = self.wal else {
             return false;
         };
@@ -376,13 +506,15 @@ impl DestRuntime {
             payload: payload.clone(),
             item_count: 1,
         };
-        if wal.append(&job).is_ok() {
+        if wal.append_with_uid(&job, batch_uid).is_ok() {
             self.metrics
                 .disk_buffer_spilled
                 .fetch_add(1, Ordering::Relaxed);
             self.metrics
                 .disk_buffer_bytes
                 .store(wal.total_bytes(), Ordering::Relaxed);
+            drop(wal);
+            self.wal_notify.notify_one();
             true
         } else {
             self.metrics
@@ -431,14 +563,15 @@ impl DestWorkerHandle {
         if !self.rt.cfg.accepts_signal(signal) {
             return true;
         }
+        let batch_uid = next_batch_uid();
         if self.rt.cfg.wal_mode.trim().eq_ignore_ascii_case("always")
-            && self.rt.spill_to_wal(signal, payload)
+            && self.rt.spill_to_wal(signal, payload, batch_uid)
         {
             return true;
         }
         let cost = u32::try_from(payload.len().max(1)).unwrap_or(u32::MAX);
         let Ok(permit) = Arc::clone(&self.byte_budget).try_acquire_many_owned(cost) else {
-            if self.rt.spill_to_wal(signal, payload) {
+            if self.rt.spill_to_wal(signal, payload, batch_uid) {
                 return true;
             }
             self.rt
@@ -451,12 +584,13 @@ impl DestWorkerHandle {
         let job = DestJob {
             signal,
             payload: payload.clone(),
+            batch_uid,
             _permit: permit,
         };
         if let Ok(()) = self.tx.try_send(job) {
             true
         } else {
-            if self.rt.spill_to_wal(signal, payload) {
+            if self.rt.spill_to_wal(signal, payload, batch_uid) {
                 return true;
             }
             self.rt
@@ -472,8 +606,9 @@ impl DestWorkerHandle {
         if !self.rt.cfg.accepts_signal(signal) {
             return true;
         }
+        let batch_uid = next_batch_uid();
         if self.rt.cfg.wal_mode.trim().eq_ignore_ascii_case("always")
-            && self.rt.spill_to_wal(signal, payload)
+            && self.rt.spill_to_wal(signal, payload, batch_uid)
         {
             return true;
         }
@@ -498,6 +633,7 @@ impl DestWorkerHandle {
         let job = DestJob {
             signal,
             payload: payload.clone(),
+            batch_uid,
             _permit: permit,
         };
         self.tx.send(job).await.is_ok()
@@ -658,15 +794,41 @@ impl DestinationRouter {
                 );
             }
 
+            let mut rt_cfg = d.clone();
+            if rt_cfg.kind == DestinationKind::SplunkHec
+                && rt_cfg.splunk_hec_ack_enabled
+                && rt_cfg.splunk_hec_channel.trim().is_empty()
+            {
+                rt_cfg.splunk_hec_channel = generate_splunk_hec_channel();
+            }
+            let quarantine_path = if !d.quarantine_dir.trim().is_empty() {
+                PathBuf::from(d.quarantine_dir.trim())
+            } else if !d.wal_dir.trim().is_empty() {
+                PathBuf::from(d.wal_dir.trim()).join("quarantine")
+            } else {
+                std::env::temp_dir()
+                    .join("hallow-quarantine")
+                    .join(sanitize_dest_name(d.name.trim()))
+            };
+            let quarantine = Arc::new(Mutex::new(BoundedQuarantine::new(
+                quarantine_path,
+                d.quarantine_max_bytes.as_u64(),
+            )));
             let rt = DestRuntime {
-                cfg: d.clone(),
+                cfg: rt_cfg,
                 resolved_cfg: Arc::new(tokio::sync::OnceCell::new()),
                 metrics: sm,
                 client,
                 dlq_store,
+                quarantine,
                 wal,
+                wal_notify: Arc::new(Notify::new()),
                 circuit_breaker,
                 drop_log: Arc::new(RateLimitedLog::new()),
+                auth_log: Arc::new(RateLimitedLog::new()),
+                not_found_log: Arc::new(RateLimitedLog::new()),
+                perm_log: Arc::new(RateLimitedLog::new()),
+                ack_cfg_log: Arc::new(RateLimitedLog::new()),
             };
             workers.push(DestWorkerHandle {
                 rt,
@@ -884,11 +1046,11 @@ impl DestinationRouter {
                     summary.failed += 1;
                     continue;
                 };
-                let Some((sig, payload)) = decode_dlq_envelope(&raw) else {
+                let Some((sig, batch_uid, payload)) = decode_dlq_envelope(&raw) else {
                     summary.failed += 1;
                     continue;
                 };
-                match deliver_single_batch(rt, sig, &payload).await {
+                match deliver_single_batch(rt, sig, &payload, batch_uid).await {
                     Ok((events, bytes)) => {
                         rt.metrics
                             .events_sent
@@ -1000,10 +1162,20 @@ fn service_matches(pattern: &str, service: &str) -> bool {
     }
 }
 
+#[derive(Debug, Clone)]
+struct DeliverError {
+    reason: String,
+    class: HttpFailureClass,
+}
+
 enum DeliveryOutcome {
     Delivered,
     FailedOver,
-    Failed { job: DestJob, reason: String },
+    Failed {
+        job: DestJob,
+        reason: String,
+        class: HttpFailureClass,
+    },
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -1017,6 +1189,7 @@ async fn try_failover_delivery(
     idx: usize,
     signal: DestSignal,
     payload: &Bytes,
+    batch_uid: u64,
     runtimes: &[DestRuntime],
     name_to_idx: &HashMap<String, usize>,
 ) -> bool {
@@ -1027,7 +1200,7 @@ async fn try_failover_delivery(
     {
         dest.metrics.failovers.fetch_add(1, Ordering::Relaxed);
         let backup = &runtimes[b_idx];
-        if let Ok((ev, b)) = deliver_single_batch(backup, signal, payload).await {
+        if let Ok((ev, b)) = deliver_single_batch(backup, signal, payload, batch_uid).await {
             backup
                 .metrics
                 .events_sent
@@ -1053,7 +1226,7 @@ fn spawn_delivery_task(
     tokio::spawn(async move {
         let _c_permit = permit;
         let dest = &runtimes[idx];
-        match deliver_single_batch(dest, job.signal, &job.payload).await {
+        match deliver_single_batch(dest, job.signal, &job.payload, job.batch_uid).await {
             Ok((events, bytes)) => {
                 dest.metrics
                     .events_sent
@@ -1064,17 +1237,114 @@ fn spawn_delivery_task(
                     .fetch_add(bytes as u64, Ordering::Relaxed);
                 DeliveryOutcome::Delivered
             }
-            Err(reason) => {
+            Err(err) => {
                 dest.metrics.failures.fetch_add(1, Ordering::Relaxed);
-                if try_failover_delivery(idx, job.signal, &job.payload, &runtimes, &name_to_idx)
+                if err.class == HttpFailureClass::Retryable
+                    && try_failover_delivery(
+                        idx,
+                        job.signal,
+                        &job.payload,
+                        job.batch_uid,
+                        &runtimes,
+                        &name_to_idx,
+                    )
                     .await
                 {
                     return DeliveryOutcome::FailedOver;
                 }
-                DeliveryOutcome::Failed { job, reason }
+                DeliveryOutcome::Failed {
+                    job,
+                    reason: err.reason,
+                    class: err.class,
+                }
             }
         }
     })
+}
+
+fn emit_auth_error_alert(dest: &DestRuntime, signal: DestSignal, reason: &str, wal_retained: bool) {
+    let total = dest
+        .metrics
+        .auth_errors
+        .fetch_add(1, Ordering::Relaxed)
+        .saturating_add(1);
+    let total_str = total.to_string();
+    dest.auth_log.emit(
+        LogLevel::Error,
+        "dest_auth_error",
+        &[
+            ("dest", dest.cfg.name.trim()),
+            ("kind", dest.cfg.kind.as_str()),
+            ("signal", signal.as_str()),
+            ("reason", reason),
+            ("wal_retained", if wal_retained { "true" } else { "false" }),
+            ("total_auth_errors", &total_str),
+        ],
+    );
+}
+
+fn emit_not_found_error_alert(
+    dest: &DestRuntime,
+    signal: DestSignal,
+    reason: &str,
+    wal_retained: bool,
+) {
+    let total = dest
+        .metrics
+        .not_found_errors
+        .fetch_add(1, Ordering::Relaxed)
+        .saturating_add(1);
+    let total_str = total.to_string();
+    dest.not_found_log.emit(
+        LogLevel::Error,
+        "dest_not_found_error",
+        &[
+            ("dest", dest.cfg.name.trim()),
+            ("kind", dest.cfg.kind.as_str()),
+            ("signal", signal.as_str()),
+            ("reason", reason),
+            ("wal_retained", if wal_retained { "true" } else { "false" }),
+            ("total_not_found_errors", &total_str),
+        ],
+    );
+}
+
+fn emit_permanent_error_log(dest: &DestRuntime, signal: DestSignal, reason: &str, action: &str) {
+    let total = dest
+        .metrics
+        .permanent_errors
+        .fetch_add(1, Ordering::Relaxed)
+        .saturating_add(1);
+    let total_str = total.to_string();
+    dest.perm_log.emit(
+        LogLevel::Error,
+        "dest_permanent_error",
+        &[
+            ("dest", dest.cfg.name.trim()),
+            ("kind", dest.cfg.kind.as_str()),
+            ("signal", signal.as_str()),
+            ("reason", reason),
+            ("action", action),
+            ("total_permanent_errors", &total_str),
+        ],
+    );
+}
+
+async fn route_permanent_rejection(
+    dest: &DestRuntime,
+    signal: DestSignal,
+    batch_uid: u64,
+    reason: &str,
+    payload: &Bytes,
+    dlq_seq: &AtomicU64,
+) {
+    if dest.dlq_store.is_some() {
+        emit_permanent_error_log(dest, signal, reason, "dlq");
+        write_dlq_envelope(dest, signal, batch_uid, reason, payload, dlq_seq).await;
+    } else {
+        emit_permanent_error_log(dest, signal, reason, "quarantine");
+        write_quarantine_envelope(dest, signal, batch_uid, reason, payload, dlq_seq);
+    }
 }
 
 async fn handle_delivery_outcome(
@@ -1089,15 +1359,74 @@ async fn handle_delivery_outcome(
         DeliveryOutcome::FailedOver => {
             dest.circuit_breaker.record_failure(&dest.metrics);
         }
-        DeliveryOutcome::Failed { job, reason } => {
-            dest.circuit_breaker.record_failure(&dest.metrics);
-            // Spill failed batch into persistent DiskWal when configured; fall back to
-            // object-store DLQ if WAL is disabled or WAL append returns an error.
-            if dest.spill_to_wal(job.signal, &job.payload) {
-                return;
+        DeliveryOutcome::Failed { job, reason, class } => match class {
+            HttpFailureClass::Permanent => {
+                // Permanent client rejections (400/413/422) go straight to DLQ or bounded
+                // on-disk quarantine without tripping the circuit breaker or blocking the WAL.
+                dest.circuit_breaker.record_success(&dest.metrics);
+                route_permanent_rejection(
+                    dest,
+                    job.signal,
+                    job.batch_uid,
+                    &reason,
+                    &job.payload,
+                    dlq_seq,
+                )
+                .await;
             }
-            write_dlq_envelope(dest, job.signal, &reason, &job.payload, dlq_seq).await;
-        }
+            HttpFailureClass::Auth => {
+                // Auth errors (401/403) stay in the WAL when configured and raise an error alert.
+                dest.circuit_breaker.record_failure(&dest.metrics);
+                let retained = dest.spill_to_wal(job.signal, &job.payload, job.batch_uid);
+                emit_auth_error_alert(dest, job.signal, &reason, retained);
+                if !retained {
+                    write_dlq_envelope(
+                        dest,
+                        job.signal,
+                        job.batch_uid,
+                        &reason,
+                        &job.payload,
+                        dlq_seq,
+                    )
+                    .await;
+                }
+            }
+            HttpFailureClass::NotFound => {
+                // HTTP 404 (e.g. ClickHouse missing table/database): keep in WAL, retry on
+                // circuit-breaker cooldown, and raise an error alert — just like 401/403.
+                dest.circuit_breaker.record_failure(&dest.metrics);
+                let retained = dest.spill_to_wal(job.signal, &job.payload, job.batch_uid);
+                emit_not_found_error_alert(dest, job.signal, &reason, retained);
+                if !retained {
+                    write_dlq_envelope(
+                        dest,
+                        job.signal,
+                        job.batch_uid,
+                        &reason,
+                        &job.payload,
+                        dlq_seq,
+                    )
+                    .await;
+                }
+            }
+            HttpFailureClass::Retryable => {
+                dest.circuit_breaker.record_failure(&dest.metrics);
+                // Spill failed batch into persistent DiskWal when configured; fall back to
+                // object-store DLQ if WAL is disabled or WAL append returns an error.
+                if dest.spill_to_wal(job.signal, &job.payload, job.batch_uid) {
+                    return;
+                }
+                write_dlq_envelope(
+                    dest,
+                    job.signal,
+                    job.batch_uid,
+                    &reason,
+                    &job.payload,
+                    dlq_seq,
+                )
+                .await;
+            }
+        },
     }
 }
 
@@ -1114,9 +1443,11 @@ async fn next_in_flight<T>(
     }
 }
 
+#[allow(clippy::too_many_lines)]
 async fn drain_one_wal_segment(
     dest: &DestRuntime,
     pacer: &mut DrainPacer,
+    dlq_seq: &AtomicU64,
     shutdown_rx: &mut watch::Receiver<bool>,
 ) -> WalDrainStep {
     let Some(ref wal_mu) = dest.wal else {
@@ -1137,15 +1468,15 @@ async fn drain_one_wal_segment(
             return WalDrainStep::Empty;
         }
         wal.seal_if_nonempty();
-        let res = wal.peek_oldest_segment();
+        let res = wal.peek_oldest_segment_with_progress();
         dest.metrics
             .disk_buffer_bytes
             .store(wal.total_bytes(), Ordering::Relaxed);
         res
     };
 
-    let (seg_id, jobs) = match peeked {
-        Ok(Some(pair)) => pair,
+    let (seg_id, start_idx, frames) = match peeked {
+        Ok(Some(tuple)) => tuple,
         Ok(None) => return WalDrainStep::Empty,
         Err(_) => return WalDrainStep::BlockedOrFailed,
     };
@@ -1155,40 +1486,86 @@ async fn drain_one_wal_segment(
     }
 
     let mut all_ok = true;
-    for job in &jobs {
+    for (offset, frame) in frames.iter().enumerate().skip(start_idx) {
         if is_shutdown(shutdown_rx) || !pacer.wait_before_send(shutdown_rx).await {
             all_ok = false;
             break;
         }
         let send_started = Instant::now();
-        let signal = export_kind_to_signal(job.kind);
-        if let Ok((events, bytes)) = deliver_single_batch(dest, signal, &job.payload).await {
-            dest.circuit_breaker.record_success(&dest.metrics);
-            dest.metrics
-                .events_sent
-                .fetch_add(events as u64, Ordering::Relaxed);
-            dest.metrics.batches_sent.fetch_add(1, Ordering::Relaxed);
-            dest.metrics
-                .bytes_sent
-                .fetch_add(bytes as u64, Ordering::Relaxed);
-            let paced_bytes = if bytes > 0 { bytes } else { job.payload.len() };
-            pacer.record_sent(send_started, paced_bytes);
-        } else {
-            dest.metrics.failures.fetch_add(1, Ordering::Relaxed);
-            dest.circuit_breaker.record_failure(&dest.metrics);
-            all_ok = false;
-            break;
+        let signal = export_kind_to_signal(frame.job.kind);
+        match deliver_single_batch(dest, signal, &frame.job.payload, frame.batch_uid).await {
+            Ok((events, bytes)) => {
+                dest.circuit_breaker.record_success(&dest.metrics);
+                dest.metrics
+                    .events_sent
+                    .fetch_add(events as u64, Ordering::Relaxed);
+                dest.metrics.batches_sent.fetch_add(1, Ordering::Relaxed);
+                dest.metrics
+                    .bytes_sent
+                    .fetch_add(bytes as u64, Ordering::Relaxed);
+                dest.metrics
+                    .disk_buffer_replayed
+                    .fetch_add(1, Ordering::Relaxed);
+                if offset + 1 < frames.len()
+                    && let Ok(mut wal) = wal_mu.lock()
+                {
+                    let _ = wal.checkpoint_segment_progress(seg_id, offset + 1);
+                }
+                let paced_bytes = if bytes > 0 {
+                    bytes
+                } else {
+                    frame.job.payload.len()
+                };
+                pacer.record_sent(send_started, paced_bytes);
+            }
+            Err(err) if err.class == HttpFailureClass::Permanent => {
+                // Permanent error (400/413/422): divert to DLQ or bounded on-disk quarantine
+                // and advance segment progress so one malformed batch never blocks the WAL.
+                dest.metrics.failures.fetch_add(1, Ordering::Relaxed);
+                dest.circuit_breaker.record_success(&dest.metrics);
+                route_permanent_rejection(
+                    dest,
+                    signal,
+                    frame.batch_uid,
+                    &err.reason,
+                    &frame.job.payload,
+                    dlq_seq,
+                )
+                .await;
+                if offset + 1 < frames.len()
+                    && let Ok(mut wal) = wal_mu.lock()
+                {
+                    let _ = wal.checkpoint_segment_progress(seg_id, offset + 1);
+                }
+            }
+            Err(err) if err.class == HttpFailureClass::Auth => {
+                // Auth error (401/403): retain this frame in WAL and raise an error alert.
+                dest.metrics.failures.fetch_add(1, Ordering::Relaxed);
+                emit_auth_error_alert(dest, signal, &err.reason, true);
+                dest.circuit_breaker.record_failure(&dest.metrics);
+                all_ok = false;
+                break;
+            }
+            Err(err) if err.class == HttpFailureClass::NotFound => {
+                // Missing resource (404, e.g. missing ClickHouse table): retain in WAL, retry, alert.
+                dest.metrics.failures.fetch_add(1, Ordering::Relaxed);
+                emit_not_found_error_alert(dest, signal, &err.reason, true);
+                dest.circuit_breaker.record_failure(&dest.metrics);
+                all_ok = false;
+                break;
+            }
+            Err(_) => {
+                dest.metrics.failures.fetch_add(1, Ordering::Relaxed);
+                dest.circuit_breaker.record_failure(&dest.metrics);
+                all_ok = false;
+                break;
+            }
         }
     }
 
     if all_ok {
         if let Ok(mut wal) = wal_mu.lock() {
-            if wal.ack_segment(seg_id).is_ok() {
-                dest.metrics.disk_buffer_replayed.fetch_add(
-                    u64::try_from(jobs.len()).unwrap_or(u64::MAX),
-                    Ordering::Relaxed,
-                );
-            }
+            let _ = wal.ack_segment(seg_id);
             dest.metrics
                 .disk_buffer_bytes
                 .store(wal.total_bytes(), Ordering::Relaxed);
@@ -1202,13 +1579,14 @@ async fn drain_one_wal_segment(
 async fn drain_pending_wal_segments(
     dest: &DestRuntime,
     pacer: &mut DrainPacer,
+    dlq_seq: &AtomicU64,
     shutdown_rx: &mut watch::Receiver<bool>,
 ) {
     for _ in 0..MAX_WAL_SEGMENTS_PER_TICK {
         if is_shutdown(shutdown_rx) {
             break;
         }
-        match drain_one_wal_segment(dest, pacer, shutdown_rx).await {
+        match drain_one_wal_segment(dest, pacer, dlq_seq, shutdown_rx).await {
             WalDrainStep::Drained => {}
             WalDrainStep::Empty | WalDrainStep::BlockedOrFailed => break,
         }
@@ -1234,10 +1612,11 @@ async fn flush_remaining_rx_on_shutdown(
                     handle_delivery_outcome(dest, outcome, dlq_seq).await;
                 }
             }
-            if !dest.spill_to_wal(job.signal, &job.payload) {
+            if !dest.spill_to_wal(job.signal, &job.payload, job.batch_uid) {
                 write_dlq_envelope(
                     dest,
                     job.signal,
+                    job.batch_uid,
                     "wal_spill_failed_on_shutdown",
                     &job.payload,
                     dlq_seq,
@@ -1287,6 +1666,8 @@ async fn run_destination_worker(
         let accept_rx =
             !rx_closed && !shutting_down && in_flight.len() < conc && !hold_rx_for_order;
         let can_drain_wal = !shutting_down && in_flight.is_empty() && dest.wal_has_pending();
+        let wait_wal_notify =
+            !shutting_down && in_flight.is_empty() && dest.wal.is_some() && !can_drain_wal;
 
         tokio::select! {
             biased;
@@ -1316,15 +1697,15 @@ async fn run_destination_worker(
                 };
                 if dest.wal.is_some() && dest.wal_has_pending() {
                     // Preserve strict FIFO ordering behind existing WAL segments.
-                    if dest.spill_to_wal(job.signal, &job.payload) {
-                        let _ = drain_one_wal_segment(dest, &mut pacer, &mut shutdown_rx).await;
+                    if dest.spill_to_wal(job.signal, &job.payload, job.batch_uid) {
+                        let _ = drain_one_wal_segment(dest, &mut pacer, &dlq_seq, &mut shutdown_rx).await;
                         continue;
                     }
                 }
                 if !dest.circuit_breaker.allow_request() {
                     // Circuit is open (cooldown active) or half-open probe already in flight:
                     // fast-path spill directly into DiskWal without hammering dead upstream!
-                    if dest.spill_to_wal(job.signal, &job.payload) {
+                    if dest.spill_to_wal(job.signal, &job.payload, job.batch_uid) {
                         continue;
                     }
                     dest.metrics.failures.fetch_add(1, Ordering::Relaxed);
@@ -1332,6 +1713,7 @@ async fn run_destination_worker(
                         idx,
                         job.signal,
                         &job.payload,
+                        job.batch_uid,
                         &runtimes,
                         &name_to_idx,
                     )
@@ -1342,6 +1724,7 @@ async fn run_destination_worker(
                     write_dlq_envelope(
                         dest,
                         job.signal,
+                        job.batch_uid,
                         "circuit_breaker_open",
                         &job.payload,
                         &dlq_seq,
@@ -1360,8 +1743,11 @@ async fn run_destination_worker(
                     Arc::clone(&name_to_idx),
                 ));
             }
+            () = dest.wal_notify.notified(), if wait_wal_notify => {
+                drain_pending_wal_segments(dest, &mut pacer, &dlq_seq, &mut shutdown_rx).await;
+            }
             _ = drain_tick.tick(), if can_drain_wal => {
-                drain_pending_wal_segments(dest, &mut pacer, &mut shutdown_rx).await;
+                drain_pending_wal_segments(dest, &mut pacer, &dlq_seq, &mut shutdown_rx).await;
             }
         }
     }
@@ -1380,51 +1766,199 @@ async fn deliver_single_batch(
     dest: &DestRuntime,
     signal: DestSignal,
     payload: &Bytes,
-) -> Result<(usize, usize), String> {
-    let eff_cfg = dest.effective_cfg().await?;
+    batch_uid: u64,
+) -> Result<(usize, usize), DeliverError> {
+    let eff_cfg = dest.effective_cfg().await.map_err(|reason| DeliverError {
+        reason,
+        class: HttpFailureClass::Retryable,
+    })?;
     match eff_cfg.kind {
         DestinationKind::Kafka => match send_kafka_batch(eff_cfg, payload).await {
             WireDeliverOutcome::Delivered { events, bytes } => Ok((events, bytes)),
-            WireDeliverOutcome::Failed(reason) => Err(reason),
+            WireDeliverOutcome::Failed(reason) => Err(DeliverError {
+                reason,
+                class: HttpFailureClass::Retryable,
+            }),
         },
         DestinationKind::Nats => match send_nats_batch(eff_cfg, payload).await {
             WireDeliverOutcome::Delivered { events, bytes } => Ok((events, bytes)),
-            WireDeliverOutcome::Failed(reason) => Err(reason),
+            WireDeliverOutcome::Failed(reason) => Err(DeliverError {
+                reason,
+                class: HttpFailureClass::Retryable,
+            }),
         },
         DestinationKind::Syslog => match send_syslog_batch(eff_cfg, payload).await {
             WireDeliverOutcome::Delivered { events, bytes } => Ok((events, bytes)),
-            WireDeliverOutcome::Failed(reason) => Err(reason),
+            WireDeliverOutcome::Failed(reason) => Err(DeliverError {
+                reason,
+                class: HttpFailureClass::Retryable,
+            }),
         },
         DestinationKind::SplunkS2s => match send_splunk_s2s_batch(eff_cfg, payload).await {
             WireDeliverOutcome::Delivered { events, bytes } => Ok((events, bytes)),
-            WireDeliverOutcome::Failed(reason) => Err(reason),
+            WireDeliverOutcome::Failed(reason) => Err(DeliverError {
+                reason,
+                class: HttpFailureClass::Retryable,
+            }),
         },
         _ => {
-            let Some(batch) = encode_http_destination_batch(eff_cfg, signal, payload) else {
+            let Some(batch) =
+                encode_http_destination_batch_with_uid(eff_cfg, signal, payload, batch_uid)
+            else {
                 return Ok((0, 0));
             };
-            match send_http_destination_batch(&dest.client, eff_cfg, &batch).await {
-                HttpDeliverOutcome::Delivered {
-                    events,
-                    bytes,
-                    retries,
-                } => {
-                    if retries > 0 {
-                        dest.metrics
-                            .retries
-                            .fetch_add(u64::from(retries), Ordering::Relaxed);
-                    }
-                    Ok((events, bytes))
-                }
-                HttpDeliverOutcome::Failed { reason, retries } => {
-                    if retries > 0 {
-                        dest.metrics
-                            .retries
-                            .fetch_add(u64::from(retries), Ordering::Relaxed);
-                    }
-                    Err(reason)
-                }
+            let outcome = send_http_destination_batch(&dest.client, eff_cfg, &batch).await;
+            record_http_deliver_outcome(dest, outcome)
+        }
+    }
+}
+
+fn record_http_deliver_outcome(
+    dest: &DestRuntime,
+    outcome: HttpDeliverOutcome,
+) -> Result<(usize, usize), DeliverError> {
+    match outcome {
+        HttpDeliverOutcome::Delivered {
+            events,
+            bytes,
+            retries,
+            ack_timeouts,
+            ack_config_error,
+        } => {
+            if retries > 0 {
+                dest.metrics
+                    .retries
+                    .fetch_add(u64::from(retries), Ordering::Relaxed);
             }
+            if ack_timeouts > 0 {
+                dest.metrics
+                    .splunk_ack_timeouts
+                    .fetch_add(u64::from(ack_timeouts), Ordering::Relaxed);
+            }
+            if ack_config_error {
+                let total = dest
+                    .metrics
+                    .splunk_ack_config_errors
+                    .fetch_add(1, Ordering::Relaxed)
+                    .saturating_add(1);
+                let total_str = total.to_string();
+                dest.ack_cfg_log.emit(
+                    LogLevel::Error,
+                    "splunk_hec_ack_config_error",
+                    &[
+                        ("dest", dest.cfg.name.trim()),
+                        ("kind", dest.cfg.kind.as_str()),
+                        ("total_ack_config_errors", &total_str),
+                        (
+                            "message",
+                            "Splunk HEC returned HTTP 200 without ackId while splunk_hec_ack_enabled=true; data was accepted and will not be resent — enable useACK on the HEC token or disable splunk_hec_ack_enabled",
+                        ),
+                    ],
+                );
+            }
+            Ok((events, bytes))
+        }
+        HttpDeliverOutcome::Failed {
+            reason,
+            retries,
+            class,
+            ack_timeouts,
+            ..
+        } => {
+            if retries > 0 {
+                dest.metrics
+                    .retries
+                    .fetch_add(u64::from(retries), Ordering::Relaxed);
+            }
+            if ack_timeouts > 0 {
+                dest.metrics
+                    .splunk_ack_timeouts
+                    .fetch_add(u64::from(ack_timeouts), Ordering::Relaxed);
+            }
+            Err(DeliverError { reason, class })
+        }
+    }
+}
+
+fn build_rejection_envelope_json(
+    dest_name: &str,
+    signal: DestSignal,
+    batch_uid: u64,
+    ts: u64,
+    reason: &str,
+    payload: &Bytes,
+) -> String {
+    let b64 = encode_base64(payload);
+    let mut body = String::with_capacity(b64.len() + 160);
+    body.push_str("{\"dest\":");
+    push_json_str(&mut body, dest_name);
+    let _ = write!(
+        body,
+        ",\"signal\":\"{}\",\"batch_uid\":{batch_uid},\"failed_at_ns\":{ts},\"reason\":",
+        signal.as_str()
+    );
+    push_json_str(&mut body, reason);
+    body.push_str(",\"payload_b64\":");
+    push_json_str(&mut body, &b64);
+    body.push('}');
+    body
+}
+
+fn write_quarantine_envelope(
+    dest: &DestRuntime,
+    signal: DestSignal,
+    batch_uid: u64,
+    reason: &str,
+    payload: &Bytes,
+    seq: &AtomicU64,
+) {
+    let ts = unix_now_ns();
+    let id = seq.fetch_add(1, Ordering::Relaxed);
+    let file_name = format!("q-{ts:020}-{id:06}.json");
+    let body =
+        build_rejection_envelope_json(&dest.cfg.name, signal, batch_uid, ts, reason, payload);
+    let events = count_otlp_batch_events(signal, payload);
+    let write_res = dest
+        .quarantine
+        .lock()
+        .map_err(|_| std::io::Error::other("quarantine lock poisoned"))
+        .and_then(|mut q| q.write_envelope(&file_name, body.as_bytes()));
+    match write_res {
+        Ok((path, total_bytes, evicted)) => {
+            dest.metrics
+                .quarantined_batches
+                .fetch_add(1, Ordering::Relaxed);
+            dest.metrics
+                .quarantined_events
+                .fetch_add(events, Ordering::Relaxed);
+            dest.metrics
+                .quarantine_bytes
+                .store(total_bytes, Ordering::Relaxed);
+            if evicted > 0 {
+                dest.metrics
+                    .quarantine_evicted
+                    .fetch_add(evicted, Ordering::Relaxed);
+            }
+            let ev_str = events.to_string();
+            let bytes_str = total_bytes.to_string();
+            let path_str = path.display().to_string();
+            dest.perm_log.emit(
+                LogLevel::Error,
+                "dest_batch_quarantined",
+                &[
+                    ("dest", dest.cfg.name.trim()),
+                    ("kind", dest.cfg.kind.as_str()),
+                    ("signal", signal.as_str()),
+                    ("reason", reason),
+                    ("events", &ev_str),
+                    ("quarantine_file", &path_str),
+                    ("quarantine_bytes", &bytes_str),
+                ],
+            );
+        }
+        Err(err) => {
+            let drop_reason = format!("quarantine_write_failed({err}):{reason}");
+            record_dropped_batch(dest, signal, payload, &drop_reason);
         }
     }
 }
@@ -1432,6 +1966,7 @@ async fn deliver_single_batch(
 async fn write_dlq_envelope(
     dest: &DestRuntime,
     signal: DestSignal,
+    batch_uid: u64,
     reason: &str,
     payload: &Bytes,
     seq: &AtomicU64,
@@ -1447,19 +1982,8 @@ async fn write_dlq_envelope(
     } else {
         format!("{prefix}/{}/dlq-{ts}-{id:06}.json", dest.cfg.name)
     };
-    let b64 = encode_base64(payload);
-    let mut body = String::with_capacity(b64.len() + 128);
-    body.push_str("{\"dest\":");
-    push_json_str(&mut body, &dest.cfg.name);
-    let _ = write!(
-        body,
-        ",\"signal\":\"{}\",\"failed_at_ns\":{ts},\"reason\":",
-        signal.as_str()
-    );
-    push_json_str(&mut body, reason);
-    body.push_str(",\"payload_b64\":");
-    push_json_str(&mut body, &b64);
-    body.push('}');
+    let body =
+        build_rejection_envelope_json(&dest.cfg.name, signal, batch_uid, ts, reason, payload);
     match ObjPath::parse(&key) {
         Ok(path) => match store.put(&path, PutPayload::from(Bytes::from(body))).await {
             Ok(_) => {
@@ -1477,12 +2001,18 @@ async fn write_dlq_envelope(
     }
 }
 
-fn decode_dlq_envelope(raw: &[u8]) -> Option<(DestSignal, Bytes)> {
+fn decode_dlq_envelope(raw: &[u8]) -> Option<(DestSignal, u64, Bytes)> {
     let mut sig_s = String::new();
     let mut b64 = String::new();
+    let mut batch_uid = 0u64;
     let _ = mini_json::for_each_object_field(raw, |k, v| match k {
         "signal" => sig_s = mini_json::value_as_string(v),
         "payload_b64" => b64 = mini_json::value_as_string(v),
+        "batch_uid" => {
+            if let Ok(n) = mini_json::value_as_string(v).trim().parse::<u64>() {
+                batch_uid = n;
+            }
+        }
         _ => {}
     });
     let sig = match sig_s.as_str() {
@@ -1492,7 +2022,7 @@ fn decode_dlq_envelope(raw: &[u8]) -> Option<(DestSignal, Bytes)> {
         _ => return None,
     };
     let decoded = decode_base64(&b64)?;
-    Some((sig, Bytes::from(decoded)))
+    Some((sig, batch_uid, Bytes::from(decoded)))
 }
 
 /// Pure-safe RFC 4648 Base64 decoder used for DLQ replay envelopes.
@@ -2941,5 +3471,806 @@ mod tests {
         let mut trace_req = Vec::new();
         crate::wire::append_len_field(1, &res_spans, &mut trace_req);
         assert_eq!(count_otlp_batch_events(DestSignal::Traces, &trace_req), 2);
+    }
+
+    #[tokio::test]
+    #[allow(clippy::too_many_lines)]
+    async fn permanent_http_400_goes_to_dlq_without_blocking_wal_and_auth_401_403_stays_in_wal() {
+        use http_body_util::BodyExt;
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let ok_hits = Arc::new(AtomicUsize::new(0));
+        let bad_hits = Arc::new(AtomicUsize::new(0));
+        let auth_mode = Arc::new(AtomicU8::new(0)); // 0=ok, 1=401, 2=403
+        let ok_c = Arc::clone(&ok_hits);
+        let bad_c = Arc::clone(&bad_hits);
+        let auth_c = Arc::clone(&auth_mode);
+        let srv = tokio::spawn(async move {
+            loop {
+                let Ok((stream, _)) = listener.accept().await else {
+                    break;
+                };
+                let ok_i = Arc::clone(&ok_c);
+                let bad_i = Arc::clone(&bad_c);
+                let auth_i = Arc::clone(&auth_c);
+                tokio::spawn(async move {
+                    let svc = service_fn(move |req: Request<Incoming>| {
+                        let ok_r = Arc::clone(&ok_i);
+                        let bad_r = Arc::clone(&bad_i);
+                        let auth_r = Arc::clone(&auth_i);
+                        async move {
+                            let body = req
+                                .into_body()
+                                .collect()
+                                .await
+                                .map(http_body_util::Collected::to_bytes)
+                                .unwrap_or_default();
+                            match auth_r.load(Ordering::Relaxed) {
+                                1 => {
+                                    return Ok::<_, Infallible>(
+                                        Response::builder()
+                                            .status(StatusCode::UNAUTHORIZED)
+                                            .body(Full::new(Bytes::from_static(
+                                                b"{\"text\":\"Invalid token\",\"code\":4}",
+                                            )))
+                                            .unwrap(),
+                                    );
+                                }
+                                2 => {
+                                    return Ok(Response::builder()
+                                        .status(StatusCode::FORBIDDEN)
+                                        .body(Full::new(Bytes::from_static(
+                                            b"{\"text\":\"Token disabled\",\"code\":4}",
+                                        )))
+                                        .unwrap());
+                                }
+                                _ => {}
+                            }
+                            if body.windows(10).any(|w| w == b"POISON_400") {
+                                bad_r.fetch_add(1, Ordering::Relaxed);
+                                Ok(Response::builder()
+                                    .status(StatusCode::BAD_REQUEST)
+                                    .body(Full::new(Bytes::from_static(
+                                        b"{\"text\":\"Invalid data format\",\"code\":6}",
+                                    )))
+                                    .unwrap())
+                            } else {
+                                ok_r.fetch_add(1, Ordering::Relaxed);
+                                Ok(Response::builder()
+                                    .status(StatusCode::OK)
+                                    .body(Full::new(Bytes::from_static(
+                                        b"{\"text\":\"Success\",\"code\":0}",
+                                    )))
+                                    .unwrap())
+                            }
+                        }
+                    });
+                    let _ = AutoServerBuilder::new(TokioExecutor::new())
+                        .serve_connection(TokioIo::new(stream), svc)
+                        .await;
+                });
+            }
+        });
+
+        let dir = std::env::temp_dir().join(format!(
+            "hallow-task7e-400-401-{}",
+            crate::sources::unix_now_ns()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        let wal_dir = dir.join("wal");
+        let dlq_dir = dir.join("dlq");
+        std::fs::create_dir_all(&dlq_dir).unwrap();
+
+        let cfg = DestinationsConfig {
+            enabled: true,
+            destinations: vec![DestinationConfig {
+                name: "splunk_err_class".to_owned(),
+                kind: DestinationKind::SplunkHec,
+                endpoint: format!("http://{addr}"),
+                token: "test-tok".to_owned(),
+                wal_mode: "always".to_owned(),
+                wal_dir: wal_dir.display().to_string(),
+                dlq_uri: format!("file://{}", dlq_dir.display()),
+                max_retries: 0,
+                circuit_breaker_failures: 2,
+                circuit_breaker_cooldown_ms: 150,
+                concurrency: 1,
+                ..Default::default()
+            }],
+            routes: Vec::new(),
+        };
+        let router = DestinationRouter::spawn(&cfg).unwrap();
+
+        let make_batch = |msg: &[u8]| {
+            let mut enc = OtlpLogBatchEncoder::new("t7e");
+            enc.push_record(b"svc", 1_700_000_000_000_000_000, 9, b"INFO", msg, &[]);
+            enc.finish().unwrap().0
+        };
+
+        // Part 1: Poison HTTP 400 followed by 3 healthy batches must NOT block the WAL.
+        router
+            .dispatch_backpressured(DestSignal::Logs, "svc", &make_batch(b"POISON_400 bad json"))
+            .await;
+        for i in 1..=3 {
+            let msg = format!("HEALTHY_EVENT_{i}");
+            router
+                .dispatch_backpressured(DestSignal::Logs, "svc", &make_batch(msg.as_bytes()))
+                .await;
+        }
+
+        let m = router.dest_metrics("splunk_err_class").unwrap();
+        let deadline = Instant::now() + Duration::from_secs(3);
+        while Instant::now() < deadline {
+            if ok_hits.load(Ordering::Relaxed) == 3
+                && m.dlq_written.load(Ordering::Relaxed) == 1
+                && m.disk_buffer_bytes.load(Ordering::Relaxed) == 0
+            {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        assert_eq!(
+            bad_hits.load(Ordering::Relaxed),
+            1,
+            "400 must not be retried"
+        );
+        assert_eq!(
+            ok_hits.load(Ordering::Relaxed),
+            3,
+            "all 3 healthy batches must drain past 400"
+        );
+        assert_eq!(
+            m.dlq_written.load(Ordering::Relaxed),
+            1,
+            "400 batch must go to DLQ"
+        );
+        assert_eq!(m.permanent_errors.load(Ordering::Relaxed), 1);
+        assert_eq!(
+            m.disk_buffer_bytes.load(Ordering::Relaxed),
+            0,
+            "WAL must empty cleanly"
+        );
+
+        // Part 2: HTTP 401 and 403 must stay in WAL (NOT DLQ'd or dropped) and increment auth_errors.
+        auth_mode.store(1, Ordering::Relaxed);
+        router
+            .dispatch_backpressured(DestSignal::Logs, "svc", &make_batch(b"AUTH_401_EVENT"))
+            .await;
+        let deadline2 = Instant::now() + Duration::from_secs(2);
+        while Instant::now() < deadline2 {
+            if m.auth_errors.load(Ordering::Relaxed) >= 1 {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        assert!(m.auth_errors.load(Ordering::Relaxed) >= 1);
+        assert_eq!(
+            m.dlq_written.load(Ordering::Relaxed),
+            1,
+            "401 must NOT be sent to DLQ"
+        );
+        assert_eq!(
+            m.dropped_events.load(Ordering::Relaxed),
+            0,
+            "401 must NOT be dropped"
+        );
+        assert!(
+            m.disk_buffer_bytes.load(Ordering::Relaxed) > 0,
+            "401 must stay in WAL"
+        );
+
+        // Switch to 403 Forbidden and verify it also stays in WAL and increments auth_errors.
+        let prev_auth = m.auth_errors.load(Ordering::Relaxed);
+        auth_mode.store(2, Ordering::Relaxed);
+        let deadline3 = Instant::now() + Duration::from_secs(2);
+        while Instant::now() < deadline3 {
+            if m.auth_errors.load(Ordering::Relaxed) > prev_auth {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        assert!(m.auth_errors.load(Ordering::Relaxed) > prev_auth);
+        assert_eq!(m.dlq_written.load(Ordering::Relaxed), 1);
+        assert!(m.disk_buffer_bytes.load(Ordering::Relaxed) > 0);
+
+        // Restore valid auth (200 OK): previously 401/403 batch MUST deliver from WAL!
+        auth_mode.store(0, Ordering::Relaxed);
+        let deadline4 = Instant::now() + Duration::from_secs(3);
+        while Instant::now() < deadline4 {
+            if ok_hits.load(Ordering::Relaxed) == 4
+                && m.disk_buffer_bytes.load(Ordering::Relaxed) == 0
+            {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        assert_eq!(ok_hits.load(Ordering::Relaxed), 4);
+        assert_eq!(m.disk_buffer_bytes.load(Ordering::Relaxed), 0);
+
+        let mut prom = String::new();
+        router.metrics().render_prometheus(&mut prom);
+        assert!(prom.contains(
+            "hallow_dest_permanent_errors_total{dest=\"splunk_err_class\",kind=\"splunk_hec\"} 1"
+        ));
+        assert!(prom.contains(
+            "hallow_dest_auth_errors_total{dest=\"splunk_err_class\",kind=\"splunk_hec\"} "
+        ));
+
+        router.shutdown().await;
+        srv.abort();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    #[allow(clippy::too_many_lines)]
+    async fn splunk_wal_unacked_batch_survives_restart_and_resumes_at_checkpoint_without_resending_acked_frames()
+     {
+        use http_body_util::BodyExt;
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+
+        let fail_b2_ack = Arc::new(AtomicBool::new(true));
+        let received_events = Arc::new(Mutex::new(Vec::<String>::new()));
+        let next_ack_id = Arc::new(AtomicU64::new(1));
+        let ack_map = Arc::new(Mutex::new(HashMap::<u64, bool>::new()));
+
+        let fb_c = Arc::clone(&fail_b2_ack);
+        let re_c = Arc::clone(&received_events);
+        let na_c = Arc::clone(&next_ack_id);
+        let am_c = Arc::clone(&ack_map);
+
+        let srv = tokio::spawn(async move {
+            loop {
+                let Ok((stream, _)) = listener.accept().await else {
+                    break;
+                };
+                let fb_i = Arc::clone(&fb_c);
+                let re_i = Arc::clone(&re_c);
+                let na_i = Arc::clone(&na_c);
+                let am_i = Arc::clone(&am_c);
+                tokio::spawn(async move {
+                    let svc = service_fn(move |req: Request<Incoming>| {
+                        let fb_r = Arc::clone(&fb_i);
+                        let re_r = Arc::clone(&re_i);
+                        let na_r = Arc::clone(&na_i);
+                        let am_r = Arc::clone(&am_i);
+                        async move {
+                            let path = req.uri().path().to_owned();
+                            let body = req
+                                .into_body()
+                                .collect()
+                                .await
+                                .map(http_body_util::Collected::to_bytes)
+                                .unwrap_or_default();
+                            let body_s = String::from_utf8_lossy(&body).into_owned();
+                            if path == "/services/collector/event" {
+                                re_r.lock().unwrap().push(body_s.clone());
+                                let aid = na_r.fetch_add(1, Ordering::Relaxed);
+                                let should_ack =
+                                    !(body_s.contains("BATCH_2") && fb_r.load(Ordering::Relaxed));
+                                am_r.lock().unwrap().insert(aid, should_ack);
+                                let resp =
+                                    format!("{{\"text\":\"Success\",\"code\":0,\"ackId\":{aid}}}");
+                                Ok::<_, Infallible>(
+                                    Response::builder()
+                                        .status(StatusCode::OK)
+                                        .body(Full::new(Bytes::from(resp)))
+                                        .unwrap(),
+                                )
+                            } else if path == "/services/collector/ack" {
+                                // Parse single ack id inside {"acks":[N]}
+                                let digits: String =
+                                    body_s.chars().filter(char::is_ascii_digit).collect();
+                                let aid = digits.parse::<u64>().unwrap_or(0);
+                                let acked =
+                                    am_r.lock().unwrap().get(&aid).copied().unwrap_or(false);
+                                let resp = format!("{{\"acks\":{{\"{aid}\":{acked}}}}}");
+                                Ok(Response::builder()
+                                    .status(StatusCode::OK)
+                                    .body(Full::new(Bytes::from(resp)))
+                                    .unwrap())
+                            } else {
+                                Ok(Response::builder()
+                                    .status(StatusCode::NOT_FOUND)
+                                    .body(Full::new(Bytes::new()))
+                                    .unwrap())
+                            }
+                        }
+                    });
+                    let _ = AutoServerBuilder::new(TokioExecutor::new())
+                        .serve_connection(TokioIo::new(stream), svc)
+                        .await;
+                });
+            }
+        });
+
+        let dir = std::env::temp_dir().join(format!(
+            "hallow-task7-wal-ack-ckpt-{}",
+            crate::sources::unix_now_ns()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        let wal_dir = dir.join("wal");
+
+        let dest_cfg = DestinationConfig {
+            name: "splunk_durable".to_owned(),
+            kind: DestinationKind::SplunkHec,
+            endpoint: format!("http://{addr}"),
+            token: "tok".to_owned(),
+            wal_mode: "always".to_owned(),
+            wal_dir: wal_dir.display().to_string(),
+            wal_sync_mode: "fsync".to_owned(),
+            splunk_hec_ack_enabled: true,
+            splunk_hec_ack_timeout_ms: 80,
+            splunk_hec_ack_poll_interval_ms: 20,
+            max_retries: 0,
+            circuit_breaker_failures: 1,
+            circuit_breaker_cooldown_ms: 10_000,
+            concurrency: 1,
+            ..Default::default()
+        };
+
+        // Run 1: enqueue 4 batches [BATCH_0, BATCH_1, BATCH_2, BATCH_3] into one WAL segment.
+        // BATCH_0 and BATCH_1 get acked; BATCH_2 times out on ack -> circuit opens, router stops.
+        {
+            let cfg = DestinationsConfig {
+                enabled: true,
+                destinations: vec![dest_cfg.clone()],
+                routes: Vec::new(),
+            };
+            let router = DestinationRouter::spawn(&cfg).unwrap();
+            for i in 0..4 {
+                let mut enc = OtlpLogBatchEncoder::new("ckpt");
+                let msg = format!("BATCH_{i}");
+                enc.push_record(
+                    b"payments",
+                    1_700_000_000_000_000_000,
+                    9,
+                    b"INFO",
+                    msg.as_bytes(),
+                    &[],
+                );
+                let (wire, _) = enc.finish().unwrap();
+                router
+                    .dispatch_backpressured(DestSignal::Logs, "payments", &wire)
+                    .await;
+            }
+            let m = router.dest_metrics("splunk_durable").unwrap();
+            let deadline = Instant::now() + Duration::from_secs(3);
+            while Instant::now() < deadline {
+                if m.splunk_ack_timeouts.load(Ordering::Relaxed) >= 1 {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+            assert_eq!(m.splunk_ack_timeouts.load(Ordering::Relaxed), 1);
+            assert!(m.disk_buffer_bytes.load(Ordering::Relaxed) > 0);
+            router.shutdown().await;
+        }
+
+        // Run 2 (simulated restart after crash): Splunk now acks everything true.
+        // Must resume directly at BATCH_2 (NEVER resending BATCH_0 or BATCH_1) with identical hallow_event_id!
+        fail_b2_ack.store(false, Ordering::Relaxed);
+        {
+            let mut cfg2_dest = dest_cfg;
+            cfg2_dest.circuit_breaker_cooldown_ms = 100;
+            let cfg2 = DestinationsConfig {
+                enabled: true,
+                destinations: vec![cfg2_dest],
+                routes: Vec::new(),
+            };
+            let router2 = DestinationRouter::spawn(&cfg2).unwrap();
+            let m2 = router2.dest_metrics("splunk_durable").unwrap();
+            let deadline = Instant::now() + Duration::from_secs(3);
+            while Instant::now() < deadline {
+                if m2.disk_buffer_bytes.load(Ordering::Relaxed) == 0 {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+            assert_eq!(m2.disk_buffer_bytes.load(Ordering::Relaxed), 0);
+            router2.shutdown().await;
+        }
+
+        let got = received_events.lock().unwrap().clone();
+        let b0: Vec<&String> = got.iter().filter(|s| s.contains("BATCH_0")).collect();
+        let b1: Vec<&String> = got.iter().filter(|s| s.contains("BATCH_1")).collect();
+        let b2: Vec<&String> = got.iter().filter(|s| s.contains("BATCH_2")).collect();
+        let b3: Vec<&String> = got.iter().filter(|s| s.contains("BATCH_3")).collect();
+        assert_eq!(
+            b0.len(),
+            1,
+            "BATCH_0 must NOT be resent after segment progress checkpoint"
+        );
+        assert_eq!(
+            b1.len(),
+            1,
+            "BATCH_1 must NOT be resent after segment progress checkpoint"
+        );
+        assert_eq!(b2.len(), 2, "unacked BATCH_2 must be resent after restart");
+        assert_eq!(
+            b2[0], b2[1],
+            "replayed BATCH_2 must preserve the exact same hallow_event_id across restart"
+        );
+        assert_eq!(
+            b3.len(),
+            1,
+            "BATCH_3 must be delivered once after BATCH_2 recovers"
+        );
+
+        srv.abort();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    #[allow(clippy::too_many_lines)]
+    async fn wal_on_no_dlq_handles_404_in_wal_and_quarantines_400_and_413_on_live_and_wal_replay() {
+        use crate::config::ByteSize;
+        use http_body_util::BodyExt;
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let table_missing = Arc::new(AtomicBool::new(false));
+        let ok_bodies = Arc::new(Mutex::new(Vec::<String>::new()));
+        let tm_c = Arc::clone(&table_missing);
+        let ok_c = Arc::clone(&ok_bodies);
+
+        let srv = tokio::spawn(async move {
+            loop {
+                let Ok((stream, _)) = listener.accept().await else {
+                    break;
+                };
+                let tm_i = Arc::clone(&tm_c);
+                let ok_i = Arc::clone(&ok_c);
+                tokio::spawn(async move {
+                    let svc = service_fn(move |req: Request<Incoming>| {
+                        let tm_r = Arc::clone(&tm_i);
+                        let ok_r = Arc::clone(&ok_i);
+                        async move {
+                            let body = req
+                                .into_body()
+                                .collect()
+                                .await
+                                .map(http_body_util::Collected::to_bytes)
+                                .unwrap_or_default();
+                            let s = String::from_utf8_lossy(&body).into_owned();
+                            if s.contains("FORCE_400") {
+                                return Ok::<_, Infallible>(
+                                    Response::builder()
+                                        .status(StatusCode::BAD_REQUEST)
+                                        .body(Full::new(Bytes::from_static(b"bad request")))
+                                        .unwrap(),
+                                );
+                            }
+                            if s.contains("FORCE_413") {
+                                return Ok(Response::builder()
+                                    .status(StatusCode::PAYLOAD_TOO_LARGE)
+                                    .body(Full::new(Bytes::from_static(b"payload too large")))
+                                    .unwrap());
+                            }
+                            if tm_r.load(Ordering::Relaxed) {
+                                return Ok(Response::builder()
+                                    .status(StatusCode::NOT_FOUND)
+                                    .body(Full::new(Bytes::from_static(b"table not found")))
+                                    .unwrap());
+                            }
+                            ok_r.lock().unwrap().push(s);
+                            Ok(Response::new(Full::new(Bytes::new())))
+                        }
+                    });
+                    let _ = AutoServerBuilder::new(TokioExecutor::new())
+                        .serve_connection(TokioIo::new(stream), svc)
+                        .await;
+                });
+            }
+        });
+
+        let make_batch = |msg: &[u8]| {
+            let mut enc = OtlpLogBatchEncoder::new("item1");
+            enc.push_record(b"svc", 1_700_000_000_000_000_000, 9, b"INFO", msg, &[]);
+            enc.finish().unwrap().0
+        };
+
+        // Run BOTH modes with WAL ON and NO DLQ:
+        //   - "on_backpressure" exercises the LIVE path first (400/413/404 directly on live send)
+        //   - "always" exercises the WAL REPLAY path (all batches spill to WAL first, then replay)
+        for (tag, wal_mode) in [("live", "on_backpressure"), ("wal_replay", "always")] {
+            ok_bodies.lock().unwrap().clear();
+            table_missing.store(false, Ordering::Relaxed);
+
+            let dir = std::env::temp_dir().join(format!(
+                "hallow-item1-{tag}-{}",
+                crate::sources::unix_now_ns()
+            ));
+            let _ = std::fs::remove_dir_all(&dir);
+            let wal_dir = dir.join("wal");
+
+            let cfg = DestinationsConfig {
+                enabled: true,
+                destinations: vec![DestinationConfig {
+                    name: format!("ch_{tag}"),
+                    kind: DestinationKind::Clickhouse,
+                    endpoint: format!("http://{addr}"),
+                    wal_mode: wal_mode.to_owned(),
+                    wal_dir: wal_dir.display().to_string(),
+                    dlq_uri: String::new(), // explicitly NO DLQ!
+                    quarantine_max_bytes: ByteSize::bytes(64 * 1024),
+                    max_retries: 0,
+                    circuit_breaker_failures: 1,
+                    circuit_breaker_cooldown_ms: 100,
+                    concurrency: 1,
+                    ..Default::default()
+                }],
+                routes: Vec::new(),
+            };
+            let router = DestinationRouter::spawn(&cfg).unwrap();
+            let m = router.dest_metrics(&format!("ch_{tag}")).unwrap();
+
+            // 1) 400 and 413 with NO DLQ -> quarantined on disk (NOT dropped!), queue unblocked!
+            router
+                .dispatch_backpressured(DestSignal::Logs, "svc", &make_batch(b"FORCE_400 bad"))
+                .await;
+            router
+                .dispatch_backpressured(DestSignal::Logs, "svc", &make_batch(b"FORCE_413 huge"))
+                .await;
+            router
+                .dispatch_backpressured(DestSignal::Logs, "svc", &make_batch(b"HEALTHY_AFTER_4XX"))
+                .await;
+
+            let d1 = Instant::now() + Duration::from_secs(3);
+            while Instant::now() < d1 {
+                if m.quarantined_batches.load(Ordering::Relaxed) == 2
+                    && ok_bodies
+                        .lock()
+                        .unwrap()
+                        .iter()
+                        .any(|b| b.contains("HEALTHY_AFTER_4XX"))
+                    && m.disk_buffer_bytes.load(Ordering::Relaxed) == 0
+                {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+            assert_eq!(
+                m.quarantined_batches.load(Ordering::Relaxed),
+                2,
+                "{tag}: 400+413 quarantined"
+            );
+            assert_eq!(
+                m.quarantined_events.load(Ordering::Relaxed),
+                2,
+                "{tag}: 2 events quarantined"
+            );
+            assert_eq!(
+                m.dropped_events.load(Ordering::Relaxed),
+                0,
+                "{tag}: 0 events silently dropped"
+            );
+            assert!(
+                m.quarantine_bytes.load(Ordering::Relaxed) > 0,
+                "{tag}: quarantine_bytes > 0"
+            );
+            let q_dir = wal_dir.join("quarantine");
+            let q_files: Vec<_> = std::fs::read_dir(&q_dir)
+                .unwrap()
+                .filter_map(Result::ok)
+                .collect();
+            assert_eq!(
+                q_files.len(),
+                2,
+                "{tag}: expected 2 quarantine files on disk"
+            );
+            assert!(
+                ok_bodies
+                    .lock()
+                    .unwrap()
+                    .iter()
+                    .any(|b| b.contains("HEALTHY_AFTER_4XX")),
+                "{tag}: healthy batch behind 400/413 must not be blocked"
+            );
+
+            // 2) HTTP 404 (missing table/database) -> kept in WAL, retried, alerted, NOT dropped/quarantined!
+            table_missing.store(true, Ordering::Relaxed);
+            router
+                .dispatch_backpressured(DestSignal::Logs, "svc", &make_batch(b"EVENT_DURING_404"))
+                .await;
+            let d2 = Instant::now() + Duration::from_secs(3);
+            while Instant::now() < d2 {
+                if m.not_found_errors.load(Ordering::Relaxed) >= 1
+                    && m.disk_buffer_bytes.load(Ordering::Relaxed) > 0
+                {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+            assert!(
+                m.not_found_errors.load(Ordering::Relaxed) >= 1,
+                "{tag}: 404 metric incremented"
+            );
+            assert!(
+                m.disk_buffer_bytes.load(Ordering::Relaxed) > 0,
+                "{tag}: 404 batch retained in WAL"
+            );
+            assert_eq!(
+                m.quarantined_batches.load(Ordering::Relaxed),
+                2,
+                "{tag}: 404 must NOT quarantine"
+            );
+            assert_eq!(
+                m.dropped_events.load(Ordering::Relaxed),
+                0,
+                "{tag}: 404 must NOT drop"
+            );
+
+            // Table created -> 404 clears -> WAL replays EVENT_DURING_404 cleanly!
+            table_missing.store(false, Ordering::Relaxed);
+            let d3 = Instant::now() + Duration::from_secs(3);
+            while Instant::now() < d3 {
+                if m.disk_buffer_bytes.load(Ordering::Relaxed) == 0
+                    && ok_bodies
+                        .lock()
+                        .unwrap()
+                        .iter()
+                        .any(|b| b.contains("EVENT_DURING_404"))
+                {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+            assert_eq!(
+                m.disk_buffer_bytes.load(Ordering::Relaxed),
+                0,
+                "{tag}: WAL drained after 404 fixed"
+            );
+            assert!(
+                ok_bodies
+                    .lock()
+                    .unwrap()
+                    .iter()
+                    .any(|b| b.contains("EVENT_DURING_404")),
+                "{tag}: 404 event delivered once table exists"
+            );
+
+            // 3) Bounded quarantine enforces max_bytes ceiling via oldest-file eviction.
+            let big_413 = {
+                let mut enc = OtlpLogBatchEncoder::new("evict");
+                let mut payload = b"FORCE_413 ".to_vec();
+                payload.extend(std::iter::repeat_n(b'Q', 20 * 1024));
+                enc.push_record(b"svc", 1_700_000_000_000_000_000, 9, b"INFO", &payload, &[]);
+                enc.finish().unwrap().0
+            };
+            for _ in 0..4 {
+                router
+                    .dispatch_backpressured(DestSignal::Logs, "svc", &big_413)
+                    .await;
+            }
+            let d4 = Instant::now() + Duration::from_secs(3);
+            while Instant::now() < d4 {
+                if m.quarantined_batches.load(Ordering::Relaxed) >= 6 {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+            assert_eq!(m.quarantined_batches.load(Ordering::Relaxed), 6);
+            assert!(m.quarantine_bytes.load(Ordering::Relaxed) <= 64 * 1024);
+            assert!(m.quarantine_evicted.load(Ordering::Relaxed) >= 1);
+
+            let mut prom = String::new();
+            router.metrics().render_prometheus(&mut prom);
+            assert!(prom.contains("hallow_dest_not_found_errors_total"));
+            assert!(prom.contains("hallow_dest_quarantined_batches_total"));
+            assert!(prom.contains("hallow_dest_quarantined_events_total"));
+            assert!(prom.contains("hallow_dest_quarantine_bytes"));
+
+            router.shutdown().await;
+            let _ = std::fs::remove_dir_all(&dir);
+        }
+
+        srv.abort();
+    }
+
+    #[tokio::test]
+    async fn splunk_hec_200_without_ack_id_is_not_resent_or_replayed_and_logs_config_error() {
+        use http_body_util::BodyExt;
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let post_count = Arc::new(AtomicUsize::new(0));
+        let pc_c = Arc::clone(&post_count);
+
+        // Mock HEC server returning HTTP 200 {"text":"Success","code":0} WITHOUT ackId.
+        let srv = tokio::spawn(async move {
+            while let Ok((stream, _)) = listener.accept().await {
+                let pc_i = Arc::clone(&pc_c);
+                tokio::spawn(async move {
+                    let svc = service_fn(move |req: Request<Incoming>| {
+                        let pc_r = Arc::clone(&pc_i);
+                        async move {
+                            let _ = req.into_body().collect().await;
+                            pc_r.fetch_add(1, Ordering::Relaxed);
+                            Ok::<_, Infallible>(
+                                Response::builder()
+                                    .status(StatusCode::OK)
+                                    .body(Full::new(Bytes::from_static(
+                                        b"{\"text\":\"Success\",\"code\":0}",
+                                    )))
+                                    .unwrap(),
+                            )
+                        }
+                    });
+                    let _ = AutoServerBuilder::new(TokioExecutor::new())
+                        .serve_connection(TokioIo::new(stream), svc)
+                        .await;
+                });
+            }
+        });
+
+        let dir = std::env::temp_dir().join(format!(
+            "hallow-item2-no-ackid-{}",
+            crate::sources::unix_now_ns()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        let cfg = DestinationsConfig {
+            enabled: true,
+            destinations: vec![DestinationConfig {
+                name: "splunk_no_ackid".to_owned(),
+                kind: DestinationKind::SplunkHec,
+                endpoint: format!("http://{addr}"),
+                token: "tok".to_owned(),
+                wal_mode: "always".to_owned(),
+                wal_dir: dir.join("wal").display().to_string(),
+                splunk_hec_ack_enabled: true,
+                splunk_hec_ack_timeout_ms: 100,
+                max_retries: 3,
+                concurrency: 1,
+                ..Default::default()
+            }],
+            routes: Vec::new(),
+        };
+        let router = DestinationRouter::spawn(&cfg).unwrap();
+        let m = router.dest_metrics("splunk_no_ackid").unwrap();
+
+        let mut enc = OtlpLogBatchEncoder::new("item2");
+        enc.push_record(
+            b"payments",
+            1_700_000_000_000_000_000,
+            9,
+            b"INFO",
+            b"accepted without ackId",
+            &[],
+        );
+        let (wire, _) = enc.finish().unwrap();
+        router
+            .dispatch_backpressured(DestSignal::Logs, "payments", &wire)
+            .await;
+
+        let deadline = Instant::now() + Duration::from_secs(3);
+        while Instant::now() < deadline {
+            if m.splunk_ack_config_errors.load(Ordering::Relaxed) >= 1
+                && m.disk_buffer_bytes.load(Ordering::Relaxed) == 0
+            {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        // Confirm WAL never replays or creates duplicates.
+        tokio::time::sleep(Duration::from_millis(400)).await;
+
+        assert_eq!(post_count.load(Ordering::Relaxed), 1);
+        assert_eq!(m.splunk_ack_config_errors.load(Ordering::Relaxed), 1);
+        assert_eq!(m.disk_buffer_bytes.load(Ordering::Relaxed), 0);
+        assert_eq!(m.events_sent.load(Ordering::Relaxed), 1);
+        assert_eq!(m.retries.load(Ordering::Relaxed), 0);
+
+        let mut prom = String::new();
+        router.metrics().render_prometheus(&mut prom);
+        assert!(prom.contains(
+            "hallow_dest_splunk_ack_config_errors_total{dest=\"splunk_no_ackid\",kind=\"splunk_hec\"} 1"
+        ));
+
+        router.shutdown().await;
+        srv.abort();
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

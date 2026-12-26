@@ -318,6 +318,26 @@ enabled = false
 # wal_dir = "/var/lib/hallow/wal-clickhouse"
 
 # [[destinations.destinations]]
+# name = "splunk_prod"
+# kind = "splunk_hec"
+# endpoint = "https://splunk.internal:8088"
+# index = "main"
+# token_env = "SPLUNK_HEC_TOKEN"
+# # At-least-once delivery: every event includes a stable indexed `fields.hallow_event_id`
+# # so retries/replays can be counted and deduplicated in Splunk (`| dedup hallow_event_id`).
+# splunk_hec_ack_enabled = true
+# splunk_hec_ack_timeout_ms = 30000
+# splunk_hec_ack_poll_interval_ms = 250
+# # Keep unacked batches on disk across both Splunk outages and Hallow SIGKILL crashes:
+# wal_mode = "always"
+# wal_dir = "/var/lib/hallow/wal-splunk"
+# wal_max_bytes = "4GiB"
+# wal_sync_mode = "fsync"
+# # Permanent 4xx errors (e.g. HTTP 400) route to DLQ without blocking the WAL;
+# # auth errors (HTTP 401/403) stay in WAL and raise a rate-limited `dest_auth_error` alert.
+# dlq_uri = "file:///var/lib/hallow/dlq"
+
+# [[destinations.destinations]]
 # name = "loki_logs"
 # kind = "loki"
 # endpoint = "http://loki:3100"
