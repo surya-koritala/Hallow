@@ -32,7 +32,7 @@
     },
     "cold_tap": {
       "$ref": "#/$defs/ColdTapConfig",
-      "description": "Decoupled 100% lossless cold Zstd Parquet archival tap to local disk or S3/R2/GCS/Azure object storage."
+      "description": "Cold Zstd Parquet archival tap to local disk or S3/R2/GCS/Azure object storage (masks PII by default; on_backpressure='block' pushes back on TCP/HTTP/gRPC senders)."
     },
     "cardinality": {
       "$ref": "#/$defs/CardinalityConfig",
@@ -99,7 +99,7 @@
       "pattern": "^\\s*[0-9]+\\s*(ms|s|m|h)\\s*$"
     },
     "ServerTlsConfig": {
-      "description": "Inbound pure-Rust TLS and optional mutual TLS (mTLS) listener settings.",
+      "description": "Inbound TLS and optional mutual TLS (mTLS) listener settings.",
       "type": "object",
       "additionalProperties": false,
       "properties": {
@@ -126,7 +126,7 @@
       }
     },
     "ClientTlsConfig": {
-      "description": "Outbound pure-Rust client TLS and optional mTLS credentials.",
+      "description": "Outbound client TLS and optional mTLS credentials.",
       "type": "object",
       "additionalProperties": false,
       "properties": {
@@ -524,14 +524,14 @@
       }
     },
     "ColdTapConfig": {
-      "description": "Decoupled 100% lossless cold Zstd Parquet tap configuration ([cold_tap]).",
+      "description": "Cold Zstd Parquet tap configuration ([cold_tap]). Masks telemetry by default; set on_backpressure='block' (default) to push back on senders or 'drop' to drop with counted event metrics.",
       "type": "object",
       "additionalProperties": false,
       "properties": {
         "enabled": {
           "type": "boolean",
           "default": false,
-          "description": "Enable lossless 100% raw telemetry archival to Zstd-compressed Apache Parquet."
+          "description": "Enable telemetry archival to Zstd-compressed Apache Parquet (masked by default when [pii].enabled=true)."
         },
         "destination": {
           "type": "string",
@@ -558,6 +558,27 @@
           "type": "boolean",
           "default": false,
           "description": "Allow plaintext HTTP for local S3-compatible endpoints (never enable for public AWS)."
+        },
+        "archive_raw": {
+          "type": "boolean",
+          "default": false,
+          "description": "Explicit opt-in to archive unmasked raw telemetry before [pii] masking. Emits a startup warning when enabled."
+        },
+        "on_backpressure": {
+          "type": "string",
+          "enum": ["block", "drop"],
+          "default": "block",
+          "description": "Behavior when the cold archive queue or spool is full: 'block' pushes back on HTTP/gRPC/TCP senders (UDP cannot push back and counts drops); 'drop' drops cold batches while counting lost events and logging rate-limited errors."
+        },
+        "spool_dir": {
+          "type": "string",
+          "default": "",
+          "description": "Optional local disk spool directory for failed remote object-store (S3/GCS/Azure) Parquet uploads; replayed automatically on recovery and restart."
+        },
+        "spool_max_bytes": {
+          "$ref": "#/$defs/ByteSize",
+          "default": "1GiB",
+          "description": "Maximum local disk bytes for cold_tap.spool_dir (64KiB..=256GiB)."
         },
         "zstd_level": {
           "type": "integer",
@@ -2599,7 +2620,7 @@
       }
     },
     "KafkaSourceConfig": {
-      "description": "Native pure-Rust Kafka / Redpanda consumer ([sources.kafka]).",
+      "description": "Native Rust Kafka / Redpanda consumer ([sources.kafka]).",
       "type": "object",
       "additionalProperties": false,
       "properties": {
@@ -2762,7 +2783,7 @@
       }
     },
     "KinesisSourceConfig": {
-      "description": "AWS Kinesis Data Streams puller using pure-Rust SigV4 ([sources.kinesis]).",
+      "description": "AWS Kinesis Data Streams puller using Rust SigV4 ([sources.kinesis]).",
       "type": "object",
       "additionalProperties": false,
       "properties": {
@@ -3291,7 +3312,7 @@
       }
     },
     "EvtxSourceConfig": {
-      "description": "Pure-Rust binary Windows Event Log (.evtx) BinXML parser and continuous tailer ([sources.evtx]).",
+      "description": "Native Rust binary Windows Event Log (.evtx) BinXML parser and continuous tailer ([sources.evtx]).",
       "type": "object",
       "additionalProperties": false,
       "properties": {
@@ -3682,7 +3703,7 @@
       }
     },
     "CloudWatchLogsSourceConfig": {
-      "description": "AWS CloudWatch Logs FilterLogEvents puller with pure-Rust SigV4 & Cloud IAM chain ([sources.cloudwatch_logs]).",
+      "description": "AWS CloudWatch Logs FilterLogEvents puller with Rust SigV4 & Cloud IAM chain ([sources.cloudwatch_logs]).",
       "type": "object",
       "additionalProperties": false,
       "properties": {

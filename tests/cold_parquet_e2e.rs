@@ -442,3 +442,955 @@ proptest! {
         prop_assert_eq!(flushed_rows, expected_rows);
     }
 }
+
+/// Slow object store wrapper injecting fixed latency per `put_opts` to test sustained slow-archive
+/// backpressure (`on_backpressure = "block"`) and exact drop-event accounting (`on_backpressure = "drop"`).
+struct SlowStore {
+    inner: InMemory,
+    delay: Duration,
+    fail_puts: Arc<std::sync::atomic::AtomicBool>,
+    put_payloads: Arc<std::sync::Mutex<Vec<Bytes>>>,
+}
+
+impl fmt::Debug for SlowStore {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("SlowStore")
+            .field("delay", &self.delay)
+            .finish_non_exhaustive()
+    }
+}
+
+impl fmt::Display for SlowStore {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "SlowStore({:?})", self.delay)
+    }
+}
+
+#[async_trait::async_trait]
+impl ObjectStore for SlowStore {
+    async fn put_opts(
+        &self,
+        location: &ObjPath,
+        payload: PutPayload,
+        opts: PutOptions,
+    ) -> object_store::Result<PutResult> {
+        if !self.delay.is_zero() {
+            tokio::time::sleep(self.delay).await;
+        }
+        if self.fail_puts.load(Ordering::Relaxed) {
+            return Err(object_store::Error::Generic {
+                store: "slow_s3",
+                source: "simulated S3 outage".into(),
+            });
+        }
+        let raw: Bytes = payload.clone().into();
+        self.put_payloads.lock().unwrap().push(raw);
+        self.inner.put_opts(location, payload, opts).await
+    }
+
+    async fn put_multipart_opts(
+        &self,
+        location: &ObjPath,
+        opts: PutMultipartOptions,
+    ) -> object_store::Result<Box<dyn MultipartUpload>> {
+        self.inner.put_multipart_opts(location, opts).await
+    }
+
+    async fn get_opts(
+        &self,
+        location: &ObjPath,
+        options: GetOptions,
+    ) -> object_store::Result<GetResult> {
+        self.inner.get_opts(location, options).await
+    }
+
+    fn delete_stream(
+        &self,
+        locations: futures_util::stream::BoxStream<'static, object_store::Result<ObjPath>>,
+    ) -> futures_util::stream::BoxStream<'static, object_store::Result<ObjPath>> {
+        self.inner.delete_stream(locations)
+    }
+
+    fn list(
+        &self,
+        prefix: Option<&ObjPath>,
+    ) -> futures_util::stream::BoxStream<'static, object_store::Result<ObjectMeta>> {
+        self.inner.list(prefix)
+    }
+
+    async fn list_with_delimiter(
+        &self,
+        prefix: Option<&ObjPath>,
+    ) -> object_store::Result<ListResult> {
+        self.inner.list_with_delimiter(prefix).await
+    }
+
+    async fn copy_opts(
+        &self,
+        from: &ObjPath,
+        to: &ObjPath,
+        options: object_store::CopyOptions,
+    ) -> object_store::Result<()> {
+        self.inner.copy_opts(from, to, options).await
+    }
+}
+
+fn read_all_parquet_bytes_and_rows(dir: &Path) -> (usize, Vec<u8>) {
+    use arrow_array::{BinaryArray, StringArray};
+    let mut files = Vec::new();
+    collect_parquet_files(dir, &mut files);
+    let mut total_rows = 0usize;
+    let mut all_text_and_raw = Vec::new();
+    for f in &files {
+        let raw = Bytes::from(fs::read(f).unwrap());
+        let reader = ParquetRecordBatchReaderBuilder::try_new(raw)
+            .unwrap()
+            .build()
+            .unwrap();
+        for rb in reader {
+            let batch = rb.unwrap();
+            total_rows += batch.num_rows();
+            for col in batch.columns() {
+                if let Some(arr) = col.as_any().downcast_ref::<StringArray>() {
+                    for i in 0..arr.len() {
+                        if !arr.is_null(i) {
+                            all_text_and_raw.extend_from_slice(arr.value(i).as_bytes());
+                            all_text_and_raw.push(b'\n');
+                        }
+                    }
+                } else if let Some(arr) = col.as_any().downcast_ref::<BinaryArray>() {
+                    for i in 0..arr.len() {
+                        if !arr.is_null(i) {
+                            all_text_and_raw.extend_from_slice(arr.value(i));
+                            all_text_and_raw.push(b'\n');
+                        }
+                    }
+                } else if let Some(dict) = col.as_dictionary_opt::<Int32Type>() {
+                    if let Some(vals) = dict.values().as_any().downcast_ref::<StringArray>() {
+                        for i in 0..vals.len() {
+                            if !vals.is_null(i) {
+                                all_text_and_raw.extend_from_slice(vals.value(i).as_bytes());
+                                all_text_and_raw.push(b'\n');
+                            }
+                        }
+                    } else if let Some(vals) = dict.values().as_any().downcast_ref::<BinaryArray>()
+                    {
+                        for i in 0..vals.len() {
+                            if !vals.is_null(i) {
+                                all_text_and_raw.extend_from_slice(vals.value(i));
+                                all_text_and_raw.push(b'\n');
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    (total_rows, all_text_and_raw)
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn cold_archive_masks_emails_and_cards_across_logs_traces_metrics_and_raw_otlp_columns() {
+    use http::{Method, Request, StatusCode, header};
+    use http_body_util::{BodyExt, Full};
+    use opentelemetry_proto::tonic::collector::logs::v1::ExportLogsServiceRequest;
+    use opentelemetry_proto::tonic::collector::metrics::v1::ExportMetricsServiceRequest;
+    use opentelemetry_proto::tonic::collector::trace::v1::ExportTraceServiceRequest;
+    use opentelemetry_proto::tonic::common::v1::{AnyValue, KeyValue, any_value};
+    use opentelemetry_proto::tonic::logs::v1::{LogRecord, ResourceLogs, ScopeLogs};
+    use opentelemetry_proto::tonic::metrics::v1::{
+        Gauge, Metric, NumberDataPoint, ResourceMetrics, ScopeMetrics, metric, number_data_point,
+    };
+    use opentelemetry_proto::tonic::resource::v1::Resource;
+    use opentelemetry_proto::tonic::trace::v1::{ResourceSpans, ScopeSpans, Span, Status, span};
+    use prost::Message as _;
+    use tokio::io::AsyncWriteExt;
+
+    let email = "secret.customer@example.com";
+    let card = "4111-1111-1111-1111";
+
+    let kv = |k: &str, v: &str| KeyValue {
+        key: k.to_owned(),
+        value: Some(AnyValue {
+            value: Some(any_value::Value::StringValue(v.to_owned())),
+        }),
+        ..Default::default()
+    };
+
+    let build_cfg = |archive_raw: bool, cold_dir: &Path, hec_port: u16, tcp_port: u16| {
+        let mut cfg = HallowConfig::default();
+        cfg.ingress.grpc_addr = "127.0.0.1:0".parse().unwrap();
+        cfg.ingress.http_addr = "127.0.0.1:0".parse().unwrap();
+        cfg.ingress.admin_addr = "127.0.0.1:0".parse().unwrap();
+        cfg.hot_export.enabled = false;
+        cfg.logs.enabled = false;
+        cfg.pii.enabled = true;
+        cfg.pii.detect_email = true;
+        cfg.pii.detect_credit_card = true;
+        cfg.sources.http.enabled = true;
+        cfg.sources.http.addr = format!("127.0.0.1:{hec_port}");
+        cfg.sources.http.splunk_hec_token = "tok".to_owned();
+        cfg.sources.syslog.enabled = true;
+        cfg.sources.syslog.udp_addr.clear();
+        cfg.sources.syslog.tcp_addr = format!("127.0.0.1:{tcp_port}");
+        cfg.cold_tap = ColdTapConfig {
+            enabled: true,
+            destination: format!("file://{}", cold_dir.display()),
+            archive_raw,
+            on_backpressure: "block".to_owned(),
+            max_rows: 100,
+            flush_interval: HumanDuration::from_duration(Duration::from_millis(100)),
+            ..Default::default()
+        };
+        cfg
+    };
+
+    let reserve_port = || async {
+        let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let p = l.local_addr().unwrap().port();
+        drop(l);
+        p
+    };
+
+    let dir_masked = std::env::temp_dir().join(format!(
+        "hallow-cold-masked-{}",
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    let _ = fs::remove_dir_all(&dir_masked);
+    fs::create_dir_all(&dir_masked).unwrap();
+
+    let hec_port = reserve_port().await;
+    let tcp_port = reserve_port().await;
+    let running = server::start(build_cfg(false, &dir_masked, hec_port, tcp_port))
+        .await
+        .unwrap();
+    let http_addr = running.http_addr;
+    let client =
+        hallow::tls::build_http_client(&hallow::config::ClientTlsConfig::default(), false).unwrap();
+
+    // 1. OTLP HTTP /v1/logs with email + card in body, attribute, and resource
+    let log_wire = ExportLogsServiceRequest {
+        resource_logs: vec![ResourceLogs {
+            resource: Some(Resource {
+                attributes: vec![kv("service.name", "billing"), kv("owner", email)],
+                ..Default::default()
+            }),
+            scope_logs: vec![ScopeLogs {
+                log_records: vec![LogRecord {
+                    time_unix_nano: 1_736_935_200_000_000_000,
+                    severity_number: 9,
+                    severity_text: "INFO".to_owned(),
+                    body: Some(AnyValue {
+                        value: Some(any_value::Value::StringValue(format!(
+                            "otlp log email={email} card={card}"
+                        ))),
+                    }),
+                    attributes: vec![kv("pan", card), kv("user_email", email)],
+                    ..Default::default()
+                }],
+                ..Default::default()
+            }],
+            ..Default::default()
+        }],
+    }
+    .encode_to_vec();
+    let r = client
+        .request(
+            Request::builder()
+                .method(Method::POST)
+                .uri(format!("http://{http_addr}/v1/logs"))
+                .header(header::CONTENT_TYPE, "application/x-protobuf")
+                .body(Full::new(Bytes::from(log_wire)))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(r.status(), StatusCode::OK);
+    let _ = r.into_body().collect().await;
+
+    // 2. OTLP HTTP /v1/traces with email + card in span name, attributes, event, status, resource
+    let trace_wire = ExportTraceServiceRequest {
+        resource_spans: vec![ResourceSpans {
+            resource: Some(Resource {
+                attributes: vec![kv("service.name", "checkout"), kv("user", email)],
+                ..Default::default()
+            }),
+            scope_spans: vec![ScopeSpans {
+                spans: vec![Span {
+                    trace_id: vec![7u8; 16],
+                    span_id: vec![8u8; 8],
+                    name: format!("POST /pay/{email}"),
+                    start_time_unix_nano: 1_736_935_200_000_000_000,
+                    end_time_unix_nano: 1_736_935_200_010_000_000,
+                    attributes: vec![kv("card_number", card), kv("email", email)],
+                    events: vec![span::Event {
+                        name: format!("charged {card}"),
+                        attributes: vec![kv("receipt", email)],
+                        ..Default::default()
+                    }],
+                    status: Some(Status {
+                        message: format!("failed {card} for {email}"),
+                        code: 2,
+                    }),
+                    ..Default::default()
+                }],
+                ..Default::default()
+            }],
+            ..Default::default()
+        }],
+    }
+    .encode_to_vec();
+    let r = client
+        .request(
+            Request::builder()
+                .method(Method::POST)
+                .uri(format!("http://{http_addr}/v1/traces"))
+                .header(header::CONTENT_TYPE, "application/x-protobuf")
+                .body(Full::new(Bytes::from(trace_wire)))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(r.status(), StatusCode::OK);
+    let _ = r.into_body().collect().await;
+
+    // 3. OTLP HTTP /v1/metrics with email + card in resource, description, datapoint attributes
+    let metric_wire = ExportMetricsServiceRequest {
+        resource_metrics: vec![ResourceMetrics {
+            resource: Some(Resource {
+                attributes: vec![kv("service.name", "payments"), kv("owner", email)],
+                ..Default::default()
+            }),
+            scope_metrics: vec![ScopeMetrics {
+                metrics: vec![Metric {
+                    name: "payment_amount".to_owned(),
+                    description: format!("payment for {email}"),
+                    data: Some(metric::Data::Gauge(Gauge {
+                        data_points: vec![NumberDataPoint {
+                            time_unix_nano: 1_736_935_200_000_000_000,
+                            attributes: vec![kv("customer", email), kv("card", card)],
+                            value: Some(number_data_point::Value::AsDouble(99.5)),
+                            ..Default::default()
+                        }],
+                    })),
+                    ..Default::default()
+                }],
+                ..Default::default()
+            }],
+            ..Default::default()
+        }],
+    }
+    .encode_to_vec();
+    let r = client
+        .request(
+            Request::builder()
+                .method(Method::POST)
+                .uri(format!("http://{http_addr}/v1/metrics"))
+                .header(header::CONTENT_TYPE, "application/x-protobuf")
+                .body(Full::new(Bytes::from(metric_wire)))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(r.status(), StatusCode::OK);
+    let _ = r.into_body().collect().await;
+
+    // 4. Non-OTLP HTTP source (Splunk HEC)
+    let hec_body = format!("{{\"event\":\"hec login email={email} card={card}\"}}");
+    let r = client
+        .request(
+            Request::builder()
+                .method(Method::POST)
+                .uri(format!(
+                    "http://127.0.0.1:{hec_port}/services/collector/event"
+                ))
+                .header(header::AUTHORIZATION, "Splunk tok")
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Full::new(Bytes::from(hec_body)))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(r.status(), StatusCode::OK);
+    let _ = r.into_body().collect().await;
+
+    // 5. Non-OTLP TCP source (Syslog TCP)
+    let mut tcp = tokio::net::TcpStream::connect(format!("127.0.0.1:{tcp_port}"))
+        .await
+        .unwrap();
+    tcp.write_all(
+        format!("<134>1 2026-05-01T12:00:00Z web1 app - - - syslog email={email} card={card}\n")
+            .as_bytes(),
+    )
+    .await
+    .unwrap();
+    tcp.shutdown().await.unwrap();
+    tokio::time::sleep(Duration::from_millis(150)).await;
+
+    // Graceful shutdown flushes all Parquet files cleanly.
+    running.shutdown().await;
+
+    let (log_rows, log_dump) = read_all_parquet_bytes_and_rows(&dir_masked.join("logs"));
+    let (span_rows, span_dump) = read_all_parquet_bytes_and_rows(&dir_masked.join("traces"));
+    let (metric_rows, metric_dump) = read_all_parquet_bytes_and_rows(&dir_masked.join("metrics"));
+    assert_eq!(
+        log_rows, 3,
+        "OTLP log + HEC log + Syslog TCP log must all be archived"
+    );
+    assert_eq!(span_rows, 1, "OTLP span must be archived");
+    assert_eq!(metric_rows, 1, "OTLP metric must be archived");
+
+    for (label, dump) in [
+        ("logs", &log_dump),
+        ("traces", &span_dump),
+        ("metrics", &metric_dump),
+    ] {
+        let s = String::from_utf8_lossy(dump);
+        assert!(
+            !s.contains(email),
+            "{label} Parquet (including raw_otlp_* columns) leaked unmasked email!"
+        );
+        assert!(
+            !s.contains(card),
+            "{label} Parquet (including raw_otlp_* columns) leaked unmasked card number!"
+        );
+        assert!(
+            s.contains("[REDACTED:EMAIL]") && s.contains("[REDACTED:CC]"),
+            "{label} Parquet must contain redacted PII placeholders"
+        );
+    }
+    let _ = fs::remove_dir_all(&dir_masked);
+
+    // Explicit opt-in archive_raw = true preserves raw unmasked payload when requested.
+    let dir_raw = std::env::temp_dir().join(format!(
+        "hallow-cold-raw-optin-{}",
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    let _ = fs::remove_dir_all(&dir_raw);
+    fs::create_dir_all(&dir_raw).unwrap();
+    let hec_port_2 = reserve_port().await;
+    let tcp_port_2 = reserve_port().await;
+    let running_raw = server::start(build_cfg(true, &dir_raw, hec_port_2, tcp_port_2))
+        .await
+        .unwrap();
+    let r = client
+        .request(
+            Request::builder()
+                .method(Method::POST)
+                .uri(format!(
+                    "http://127.0.0.1:{hec_port_2}/services/collector/event"
+                ))
+                .header(header::AUTHORIZATION, "Splunk tok")
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Full::new(Bytes::from(format!(
+                    "{{\"event\":\"raw optin email={email} card={card}\"}}"
+                ))))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(r.status(), StatusCode::OK);
+    let _ = r.into_body().collect().await;
+    running_raw.shutdown().await;
+
+    let (raw_rows, raw_dump) = read_all_parquet_bytes_and_rows(&dir_raw.join("logs"));
+    assert_eq!(raw_rows, 1);
+    let raw_s = String::from_utf8_lossy(&raw_dump);
+    assert!(raw_s.contains(email) && raw_s.contains(card));
+    let _ = fs::remove_dir_all(&dir_raw);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn cold_archive_no_double_archive_on_hot_reject_and_s3_outage_spool_recovery() {
+    use hallow::cold::spawn_cold_tap_with_store;
+    use opentelemetry_proto::tonic::collector::logs::v1::ExportLogsServiceRequest;
+    use opentelemetry_proto::tonic::common::v1::{AnyValue, any_value};
+    use opentelemetry_proto::tonic::logs::v1::{LogRecord, ResourceLogs, ScopeLogs};
+    use prost::Message as _;
+
+    // Part A: S3/GCS/Azure outage with spool_dir -> failed Parquet files spool to disk,
+    // replay automatically once store recovers, 0 events dropped!
+    let spool_dir = std::env::temp_dir().join(format!(
+        "hallow-cold-spool-test-{}",
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    let _ = fs::remove_dir_all(&spool_dir);
+    let fail_flag = Arc::new(std::sync::atomic::AtomicBool::new(true));
+    let payloads = Arc::new(std::sync::Mutex::new(Vec::<Bytes>::new()));
+    let store = Arc::new(SlowStore {
+        inner: InMemory::new(),
+        delay: Duration::from_millis(5),
+        fail_puts: Arc::clone(&fail_flag),
+        put_payloads: Arc::clone(&payloads),
+    });
+
+    let cfg = ColdTapConfig {
+        enabled: true,
+        destination: "s3://test-bucket/archive".to_owned(),
+        on_backpressure: "block".to_owned(),
+        spool_dir: spool_dir.display().to_string(),
+        spool_max_bytes: ByteSize::bytes(16 * 1024 * 1024),
+        max_rows: 10,
+        flush_interval: HumanDuration::from_duration(Duration::from_millis(80)),
+        max_retries: 1,
+        ..Default::default()
+    };
+    let (handle, worker) = spawn_cold_tap_with_store(
+        cfg,
+        Arc::clone(&store) as Arc<dyn ObjectStore>,
+        "lake".into(),
+    );
+    let metrics = Arc::clone(handle.metrics());
+
+    let mk_log = |n: usize| {
+        let recs: Vec<LogRecord> = (0..n)
+            .map(|i| LogRecord {
+                time_unix_nano: 1_736_935_200_000_000_000 + (i as u64),
+                severity_number: 9,
+                body: Some(AnyValue {
+                    value: Some(any_value::Value::StringValue(format!("spool-ev-{i}"))),
+                }),
+                ..Default::default()
+            })
+            .collect();
+        Bytes::from(
+            ExportLogsServiceRequest {
+                resource_logs: vec![ResourceLogs {
+                    scope_logs: vec![ScopeLogs {
+                        log_records: recs,
+                        ..Default::default()
+                    }],
+                    ..Default::default()
+                }],
+            }
+            .encode_to_vec(),
+        )
+    };
+
+    assert!(handle.try_enqueue_logs(mk_log(10)));
+    assert!(handle.try_enqueue_logs(mk_log(10)));
+
+    // Wait for upload retries to fail and spool both Parquet files to disk.
+    let deadline = Instant::now() + Duration::from_secs(4);
+    while Instant::now() < deadline {
+        if metrics.spooled_files.load(Ordering::Relaxed) >= 2 {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+    assert!(
+        metrics.spooled_files.load(Ordering::Relaxed) >= 2,
+        "failed S3 uploads must spool to spool_dir instead of dropping"
+    );
+    assert_eq!(metrics.dropped_events.load(Ordering::Relaxed), 0);
+
+    // Bring S3 back up -> spool automatically replays both files with zero loss!
+    fail_flag.store(false, Ordering::Relaxed);
+    let rec_deadline = Instant::now() + Duration::from_secs(4);
+    while Instant::now() < rec_deadline {
+        if metrics.logs_written.load(Ordering::Relaxed) >= 20
+            && metrics.spooled_bytes.load(Ordering::Relaxed) == 0
+        {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+    drop(handle);
+    worker.await.unwrap();
+
+    assert_eq!(metrics.logs_written.load(Ordering::Relaxed), 20);
+    assert!(metrics.spool_replayed_files.load(Ordering::Relaxed) >= 2);
+    assert_eq!(metrics.spooled_bytes.load(Ordering::Relaxed), 0);
+    assert_eq!(metrics.dropped_events.load(Ordering::Relaxed), 0);
+    let _ = fs::remove_dir_all(&spool_dir);
+
+    // Part B: Rejected hot-path request retried by sender must NOT be archived twice.
+    // Point hot_export at a stalling TCP listener (accepts but never replies) with queue_capacity=1
+    // so the hot exporter deterministically saturates and returns HTTP 429.
+    let stall_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let stall_addr = stall_listener.local_addr().unwrap();
+    let stall_task = tokio::spawn(async move {
+        let mut conns = Vec::new();
+        while let Ok((sock, _)) = stall_listener.accept().await {
+            conns.push(sock);
+        }
+    });
+
+    let p_store = Arc::new(SlowStore {
+        inner: InMemory::new(),
+        delay: Duration::ZERO,
+        fail_puts: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+        put_payloads: Arc::new(std::sync::Mutex::new(Vec::new())),
+    });
+    let mut cfg_hot = HallowConfig::default();
+    cfg_hot.ingress.grpc_addr = "127.0.0.1:0".parse().unwrap();
+    cfg_hot.ingress.http_addr = "127.0.0.1:0".parse().unwrap();
+    cfg_hot.ingress.admin_addr = "127.0.0.1:0".parse().unwrap();
+    cfg_hot.arena.enabled = false; // passthrough traces straight to hot exporter
+    cfg_hot.hot_export.enabled = true;
+    cfg_hot.hot_export.endpoint = format!("http://{stall_addr}");
+    cfg_hot.hot_export.timeout = HumanDuration::from_duration(Duration::from_secs(5));
+    cfg_hot.hot_export.max_retries = 0;
+    cfg_hot.hot_export.queue_capacity = 1;
+    cfg_hot.cold_tap = ColdTapConfig {
+        enabled: true,
+        on_backpressure: "block".to_owned(),
+        max_rows: 100,
+        flush_interval: HumanDuration::from_duration(Duration::from_millis(100)),
+        ..Default::default()
+    };
+    let srv = server::start_with_cold_store(
+        cfg_hot,
+        Arc::clone(&p_store) as Arc<dyn ObjectStore>,
+        "hotrej".into(),
+    )
+    .await
+    .unwrap();
+    let http_addr = srv.http_addr;
+    let client =
+        hallow::tls::build_http_client(&hallow::config::ClientTlsConfig::default(), false).unwrap();
+
+    let prepared = hallow::bench::build_deterministic_batches(&BenchParams {
+        total_traces: 1,
+        spans_per_trace: 3,
+        spans_per_batch: 3,
+        ..Default::default()
+    });
+    let trace_wire = prepared.batches[0].0.clone();
+
+    let mut accepted_spans = 0u64;
+    let mut rejected = 0u64;
+    for _ in 0..20 {
+        let resp = client
+            .request(
+                http::Request::builder()
+                    .method(http::Method::POST)
+                    .uri(format!("http://{http_addr}/v1/traces"))
+                    .header(http::header::CONTENT_TYPE, "application/x-protobuf")
+                    .body(http_body_util::Full::new(trace_wire.clone()))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        let st = resp.status();
+        let _ = http_body_util::BodyExt::collect(resp.into_body()).await;
+        if st == http::StatusCode::OK {
+            accepted_spans += 3;
+        } else {
+            assert_eq!(st, http::StatusCode::TOO_MANY_REQUESTS);
+            rejected += 1;
+        }
+    }
+    stall_task.abort();
+    let cm = Arc::clone(&srv.cold_metrics);
+    srv.shutdown().await;
+    assert!(
+        rejected >= 1,
+        "hot path must reject at least one batch when queue_capacity=1"
+    );
+    assert_eq!(
+        cm.spans_written.load(Ordering::Relaxed),
+        accepted_spans,
+        "rejected hot-path requests must NOT be archived (zero double-archiving on retry)"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn cold_archive_sustained_60s_slow_target_block_and_drop_accounting() {
+    use http::{Method, Request, StatusCode, header};
+    use http_body_util::{BodyExt, Full};
+    use opentelemetry_proto::tonic::collector::logs::v1::ExportLogsServiceRequest;
+    use opentelemetry_proto::tonic::common::v1::{AnyValue, any_value};
+    use opentelemetry_proto::tonic::logs::v1::{LogRecord, ResourceLogs, ScopeLogs};
+    use prost::Message as _;
+
+    let make_log_batch = |batch_id: u64, n: usize| -> Bytes {
+        let pad = "P".repeat(2_048);
+        let recs: Vec<LogRecord> = (0..n)
+            .map(|i| LogRecord {
+                time_unix_nano: 1_736_935_200_000_000_000 + batch_id * 100 + (i as u64),
+                severity_number: 9,
+                severity_text: "INFO".to_owned(),
+                body: Some(AnyValue {
+                    value: Some(any_value::Value::StringValue(format!(
+                        "batch={batch_id} idx={i} {pad}"
+                    ))),
+                }),
+                ..Default::default()
+            })
+            .collect();
+        Bytes::from(
+            ExportLogsServiceRequest {
+                resource_logs: vec![ResourceLogs {
+                    scope_logs: vec![ScopeLogs {
+                        log_records: recs,
+                        ..Default::default()
+                    }],
+                    ..Default::default()
+                }],
+            }
+            .encode_to_vec(),
+        )
+    };
+
+    let count_parquet_rows = |payloads: &[Bytes]| -> u64 {
+        let mut total = 0u64;
+        for pq in payloads {
+            let reader = ParquetRecordBatchReaderBuilder::try_new(pq.clone())
+                .unwrap()
+                .build()
+                .unwrap();
+            for rb in reader {
+                total += rb.unwrap().num_rows() as u64;
+            }
+        }
+        total
+    };
+
+    let run_sustained_60s = |on_backpressure: &'static str| async move {
+        let payloads = Arc::new(std::sync::Mutex::new(Vec::<Bytes>::new()));
+        let slow_store = Arc::new(SlowStore {
+            inner: InMemory::new(),
+            delay: Duration::from_millis(120),
+            fail_puts: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            put_payloads: Arc::clone(&payloads),
+        });
+        let mut cfg = HallowConfig::default();
+        cfg.ingress.grpc_addr = "127.0.0.1:0".parse().unwrap();
+        cfg.ingress.http_addr = "127.0.0.1:0".parse().unwrap();
+        cfg.ingress.admin_addr = "127.0.0.1:0".parse().unwrap();
+        cfg.hot_export.enabled = false;
+        cfg.logs.enabled = false;
+        cfg.cold_tap = ColdTapConfig {
+            enabled: true,
+            on_backpressure: on_backpressure.to_owned(),
+            max_rows: 20,
+            max_bytes: ByteSize::bytes(64 * 1024),
+            flush_interval: HumanDuration::from_duration(Duration::from_millis(100)),
+            queue_capacity: 4,
+            max_queue_bytes: ByteSize::bytes(64 * 1024),
+            ..Default::default()
+        };
+
+        let srv = server::start_with_cold_store(
+            cfg,
+            Arc::clone(&slow_store) as Arc<dyn ObjectStore>,
+            format!("slow-{on_backpressure}"),
+        )
+        .await
+        .unwrap();
+        let http_addr = srv.http_addr;
+        let cold_metrics = Arc::clone(&srv.cold_metrics);
+        let client =
+            hallow::tls::build_http_client(&hallow::config::ClientTlsConfig::default(), false)
+                .unwrap();
+
+        let deadline = Instant::now() + Duration::from_mins(1);
+        let events_per_batch = 5usize;
+        let mut batch_id = 0u64;
+        let mut accepted_events = 0u64;
+        let mut http_429_count = 0u64;
+
+        while Instant::now() < deadline {
+            let wire = make_log_batch(batch_id, events_per_batch);
+            let resp = client
+                .request(
+                    Request::builder()
+                        .method(Method::POST)
+                        .uri(format!("http://{http_addr}/v1/logs"))
+                        .header(header::CONTENT_TYPE, "application/x-protobuf")
+                        .body(Full::new(wire))
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            let st = resp.status();
+            let _ = resp.into_body().collect().await;
+            if st == StatusCode::OK {
+                accepted_events += events_per_batch as u64;
+                batch_id += 1;
+            } else {
+                assert_eq!(st, StatusCode::TOO_MANY_REQUESTS);
+                http_429_count += 1;
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        }
+
+        srv.shutdown().await;
+        let archived_rows = count_parquet_rows(&payloads.lock().unwrap());
+        let written_metric = cold_metrics.logs_written.load(Ordering::Relaxed);
+        let dropped_events = cold_metrics.dropped_events.load(Ordering::Relaxed);
+        let dropped_batches = cold_metrics.dropped_batches.load(Ordering::Relaxed);
+        (
+            accepted_events,
+            archived_rows,
+            written_metric,
+            dropped_events,
+            dropped_batches,
+            http_429_count,
+        )
+    };
+
+    // Run both 60-second sustained loads concurrently against isolated servers & slow stores.
+    let (block_res, drop_res) = tokio::join!(run_sustained_60s("block"), run_sustained_60s("drop"));
+
+    let (b_sent, b_arch, b_metric, b_drop_ev, b_drop_b, b_429) = block_res;
+    eprintln!(
+        "[60s slow-archive block] accepted_events={b_sent} archived_parquet_rows={b_arch} logs_written_metric={b_metric} dropped_events={b_drop_ev} dropped_batches={b_drop_b} http_429={b_429}"
+    );
+    assert!(
+        b_sent > 0,
+        "block mode must accept and archive events over 60s"
+    );
+    assert!(
+        b_429 >= 1,
+        "slow archive target in block mode must push back with HTTP 429"
+    );
+    assert_eq!(b_drop_ev, 0, "block mode must drop 0 events");
+    assert_eq!(b_drop_b, 0, "block mode must drop 0 batches");
+    assert_eq!(
+        b_sent, b_arch,
+        "block mode: accepted events must equal archived Parquet rows"
+    );
+    assert_eq!(b_sent, b_metric);
+
+    let (d_sent, d_arch, d_metric, d_drop_ev, d_drop_b, d_429) = drop_res;
+    eprintln!(
+        "[60s slow-archive drop]  accepted_events={d_sent} archived_parquet_rows={d_arch} logs_written_metric={d_metric} dropped_events={d_drop_ev} dropped_batches={d_drop_b} http_429={d_429}"
+    );
+    assert!(d_sent > 0, "drop mode must accept events over 60s");
+    assert!(
+        d_drop_ev > 0 && d_drop_b > 0,
+        "slow archive target in drop mode must exercise counted drops"
+    );
+    assert_eq!(d_arch, d_metric);
+    assert_eq!(
+        d_sent,
+        d_arch + d_drop_ev,
+        "drop mode: accepted events must equal archived Parquet rows + counted dropped events"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn cold_archive_metrics_not_double_archived_on_hot_reject_and_retry() {
+    use http::{Method, Request, StatusCode, header};
+    use http_body_util::{BodyExt, Full};
+    use opentelemetry_proto::tonic::collector::metrics::v1::ExportMetricsServiceRequest;
+    use opentelemetry_proto::tonic::metrics::v1::{
+        Gauge, Metric, NumberDataPoint, ResourceMetrics, ScopeMetrics, metric, number_data_point,
+    };
+    use prost::Message as _;
+
+    // Stalling TCP listener fills hot_export queue so /v1/metrics returns HTTP 429.
+    let stall_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let stall_addr = stall_listener.local_addr().unwrap();
+    let stall_task = tokio::spawn(async move {
+        let mut conns = Vec::new();
+        while let Ok((sock, _)) = stall_listener.accept().await {
+            conns.push(sock);
+        }
+    });
+
+    let p_store = Arc::new(SlowStore {
+        inner: InMemory::new(),
+        delay: Duration::ZERO,
+        fail_puts: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+        put_payloads: Arc::new(std::sync::Mutex::new(Vec::new())),
+    });
+    let mut cfg = HallowConfig::default();
+    cfg.ingress.grpc_addr = "127.0.0.1:0".parse().unwrap();
+    cfg.ingress.http_addr = "127.0.0.1:0".parse().unwrap();
+    cfg.ingress.admin_addr = "127.0.0.1:0".parse().unwrap();
+    cfg.arena.enabled = false;
+    cfg.hot_export.enabled = true;
+    cfg.hot_export.endpoint = format!("http://{stall_addr}");
+    cfg.hot_export.timeout = HumanDuration::from_duration(Duration::from_secs(5));
+    cfg.hot_export.max_retries = 0;
+    cfg.hot_export.queue_capacity = 1;
+    cfg.cold_tap = ColdTapConfig {
+        enabled: true,
+        on_backpressure: "block".to_owned(),
+        max_rows: 100,
+        flush_interval: HumanDuration::from_duration(Duration::from_millis(100)),
+        ..Default::default()
+    };
+
+    let srv = server::start_with_cold_store(
+        cfg,
+        Arc::clone(&p_store) as Arc<dyn ObjectStore>,
+        "metrics-hotrej".into(),
+    )
+    .await
+    .unwrap();
+    let http_addr = srv.http_addr;
+    let client =
+        hallow::tls::build_http_client(&hallow::config::ClientTlsConfig::default(), false).unwrap();
+
+    let metrics_wire = Bytes::from(
+        ExportMetricsServiceRequest {
+            resource_metrics: vec![ResourceMetrics {
+                scope_metrics: vec![ScopeMetrics {
+                    metrics: vec![Metric {
+                        name: "http.requests.total".to_owned(),
+                        data: Some(metric::Data::Gauge(Gauge {
+                            data_points: vec![NumberDataPoint {
+                                time_unix_nano: 1_736_935_200_000_000_000,
+                                value: Some(number_data_point::Value::AsInt(42)),
+                                ..Default::default()
+                            }],
+                        })),
+                        ..Default::default()
+                    }],
+                    ..Default::default()
+                }],
+                ..Default::default()
+            }],
+        }
+        .encode_to_vec(),
+    );
+
+    let mut accepted_points = 0u64;
+    let mut rejected = 0u64;
+    for _ in 0..20 {
+        let resp = client
+            .request(
+                Request::builder()
+                    .method(Method::POST)
+                    .uri(format!("http://{http_addr}/v1/metrics"))
+                    .header(header::CONTENT_TYPE, "application/x-protobuf")
+                    .body(Full::new(metrics_wire.clone()))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        let st = resp.status();
+        let _ = resp.into_body().collect().await;
+        if st == StatusCode::OK {
+            accepted_points += 1;
+        } else {
+            assert_eq!(st, StatusCode::TOO_MANY_REQUESTS);
+            rejected += 1;
+        }
+    }
+    stall_task.abort();
+    let cm = Arc::clone(&srv.cold_metrics);
+    srv.shutdown().await;
+    assert!(
+        rejected >= 1,
+        "hot path must reject at least one metrics batch when queue_capacity=1"
+    );
+    assert_eq!(
+        cm.metrics_written.load(Ordering::Relaxed),
+        accepted_points,
+        "rejected metrics requests must NOT be archived before hot accepts (zero double-archiving on retry)"
+    );
+}
