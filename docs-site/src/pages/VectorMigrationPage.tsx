@@ -14,9 +14,9 @@ export function VectorMigrationPage() {
         <div class="eyebrow">Migration Guide · Vector → Hallow</div>
         <h1 class="page-title">Migrate from Vector to Hallow</h1>
         <p class="page-lead">
-          Keep a single static Rust binary while gaining <strong>3.2× faster throughput</strong>,{' '}
-          <strong>3.0× less CPU</strong>, a <strong>7.2× smaller binary</strong> (<code>21.1 MiB</code> vs{' '}
-          <code>151.3 MiB</code>), built-in tail sampling, SIMD Drain folding, HLL cardinality quarantine, native
+          Keep a single static Rust binary while gaining <strong>3.2× faster ingest speed</strong> (1M-event burst,
+          ~160 B events), <strong>3.0× less CPU</strong>, a <strong>7.2× smaller binary</strong> (<code>21.1 MiB</code>{' '}
+          vs <code>151.3 MiB</code>), built-in tail sampling, SIMD Drain folding, HLL cardinality quarantine, native
           ClickHouse <code>RowBinary</code>, and an embedded HA Fleet Control Plane.
         </p>
       </header>
@@ -83,22 +83,23 @@ export function VectorMigrationPage() {
       <section class="doc-section" id="vector-benchmarks">
         <h2>Measured AWS Graviton3 Comparison</h2>
         <p>
-          Head-to-head on <code>2× c7g.2xlarge</code> (8 vCPU ARM64, AL2023): 500k Syslog TCP + 500k Splunk HEC JSON
-          (1M in) → Email + Credit Card PII redaction → 2-way fan-out to ClickHouse + Splunk HEC (2M out).
+          Head-to-head 1M-event burst on <code>2× c7g.2xlarge</code> (8 vCPU ARM64, AL2023): 500k Syslog TCP + 500k
+          Splunk HEC JSON (1M in, <code>162.28 MB</code> / ~162 B avg input) → Email + Credit Card PII redaction → 2-way
+          fan-out to ClickHouse-format + Splunk HEC test endpoints. Rates below are <strong>ingest speed</strong>{' '}
+          (measured when generators finished sending, before sink drain).
         </p>
 
-        <DataTable id="vector-bench-caption" caption="Measured Graviton3 comparison: Hallow v0.15.0 vs Vector v0.64.0" dense>
+        <DataTable id="vector-bench-caption" caption="Measured Graviton3 1M-event burst comparison: Hallow v0.15.0 vs Vector v0.64.0" dense>
           <thead>
             <tr>
               <th scope="col">Engine &amp; cgroup</th>
-              <th scope="col" class="num">Wall Time</th>
-              <th scope="col" class="num">In Rate</th>
-              <th scope="col" class="num">Out Rate</th>
+              <th scope="col" class="num">Ingest Wall</th>
+              <th scope="col" class="num">Ingest Rate (1M burst, ~160 B)</th>
               <th scope="col" class="num">CPU Time</th>
               <th scope="col" class="num">Peak RAM</th>
               <th scope="col" class="num">HEC p99</th>
               <th scope="col" class="num">Wire Egress</th>
-              <th scope="col" class="num">Compute Cost</th>
+              <th scope="col" class="num">Compute Cost (ingest-based)</th>
             </tr>
           </thead>
           <tbody>
@@ -107,7 +108,6 @@ export function VectorMigrationPage() {
                 <th scope="row">{row.engine}</th>
                 <td class="num">{row.wallTime}</td>
                 <td class="num">{row.inRate}</td>
-                <td class="num">{row.outRate}</td>
                 <td class="num">{row.cpuTime}</td>
                 <td class="num">{row.peakRam}</td>
                 <td class="num">{row.hecP99}</td>
@@ -121,12 +121,12 @@ export function VectorMigrationPage() {
         <div class="callout callout-note">
           <div class="callout-title">Balanced trade-offs (full transparency)</div>
           <p>
-            Hallow is <strong>3.16×–3.23× faster</strong> end-to-end, uses <strong>3.0× less CPU</strong> (
-            <code>3.10s</code> vs <code>9.36s</code>), cuts egress wire bytes by <strong>49.4%</strong> via native
-            ClickHouse <code>RowBinary</code>, and lowers compute cost <strong>3.2×</strong> (<code>$0.18</code> vs{' '}
-            <code>$0.59/TB</code>). Vector was slightly leaner in peak RAM (<code>299.0 MiB</code> vs{' '}
-            <code>332.0 MiB</code>) and HEC p99 (<code>18.6 ms</code> vs <code>21.0 ms</code>) in the 14 GiB cgroup.
-            Source report:{' '}
+            On this 1M-event ingest burst (~160 B events), Hallow is <strong>3.16×–3.23× faster on ingest speed</strong>,
+            uses <strong>3.0× less CPU</strong> (<code>3.10s</code> vs <code>9.36s</code>), cuts egress wire bytes by{' '}
+            <strong>49.4%</strong> via native ClickHouse <code>RowBinary</code> (Vector emitted JSON), and lowers
+            ingest-based compute cost <strong>3.2×</strong> (<code>$0.20</code> vs <code>$0.63/TB</code>). Vector was
+            slightly leaner in peak RAM (<code>299.0 MiB</code> vs <code>332.0 MiB</code>) and HEC p99 (
+            <code>18.6 ms</code> vs <code>21.0 ms</code>) in the 14 GiB cgroup. Source report:{' '}
             <a
               href={`${REPO_URL}/blob/main/benchmarks/results/v0.15-aws-mixed-shootout.md`}
               target="_blank"

@@ -4279,7 +4279,7 @@
             "always"
           ],
           "default": "off",
-          "description": "Per-destination persistent disk WAL mode."
+          "description": "Per-destination persistent disk WAL mode. Default is \"off\": without WAL, dlq_uri, or failover_to, batches that exhaust max_retries while a destination is down are permanently dropped (counted in hallow_dest_dropped_events_total and warned at startup)."
         },
         "wal_dir": {
           "type": "string",
