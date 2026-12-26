@@ -13,9 +13,11 @@ const MEMORY_LIMIT_OPTIONS = [
 
 const BASE_OVERHEAD_MIB = 64;
 const SOAK_PARQUET_RATIO = 34.55;
-const HALLOW_USD_PER_TB = 0.18;
-const VECTOR_USD_PER_TB = 0.59;
-const CRIBL_USD_PER_TB = 2.47;
+// Ingest-based $/TB from v0.15.0 1M-event burst (~162 B real input on c7g.2xlarge @ $0.290/hr).
+// Will be updated to sustained delivered_eps rates after the multi-size sustained benchmark run.
+const HALLOW_USD_PER_TB = 0.2;
+const VECTOR_USD_PER_TB = 0.63;
+const CRIBL_USD_PER_TB = 2.67;
 
 function formatInt(n: number): string {
   return Math.round(n).toLocaleString('en-US');
@@ -153,8 +155,9 @@ export function SizingCalculatorPage() {
     const recommendedTier =
       MEMORY_LIMIT_OPTIONS.find((opt) => opt.mib >= minSafeMiB)?.label ?? '> 16 GiB (scale horizontally)';
 
-    // AWS Graviton3 vCPU sizing grounded in c7g.2xlarge (8 vCPU -> 2.53M ev/s, 443.7 MB/s saturated)
-    // Provision with ~50% sustained operational headroom: ~200k ev/s or ~35 MB/s per vCPU
+    // Provisional AWS Graviton3 vCPU sizing based on v0.15.0 1M-event ingest burst (2.53M ev/s,
+    // 410.8 MB/s @ ~162 B avg input on c7g.2xlarge). Will be updated to sustained delivered_eps
+    // measurements after the multi-size 60s benchmark run.
     const overheadFactor = 1 + (coldOn ? 0.15 : 0) + (walOn ? 0.08 : 0) - (uringOn ? 0.08 : 0);
     const rawVcpus = Math.max(eps / 200_000, rawMBPerSec / 35) * overheadFactor;
     const recommendedVcpus = Math.max(2, Math.ceil(rawVcpus / 2) * 2);
@@ -168,7 +171,7 @@ export function SizingCalculatorPage() {
       instanceRec = `${nodes}× c7g.2xlarge (${nodes * 8} vCPU fleet)`;
     }
 
-    // Monthly & daily compute cost at verified $0.18/TB (c7g.2xlarge On-Demand)
+    // Monthly & daily compute cost at ingest-based $0.20/TB (c7g.2xlarge On-Demand, ~162 B input)
     const dailyHallowCost = dailyRawTB * HALLOW_USD_PER_TB;
     const monthlyHallowCost = dailyHallowCost * 30;
     const monthlyVectorCost = dailyRawTB * VECTOR_USD_PER_TB * 30;
@@ -360,9 +363,19 @@ export function SizingCalculatorPage() {
         <p class="page-lead">
           Model exact container cgroup memory budgets using Hallow&apos;s empirical{' '}
           <code>&lt;= 70%</code> sizing rule (identical to <code>hallow doctor</code>), estimate AWS Graviton3 vCPUs and
-          compute cost at verified <code>$0.18/TB</code>, and export a ready-to-validate <code>hallow.toml</code>.
+          ingest-based compute cost (<code>$0.20/TB</code>), and export a ready-to-validate <code>hallow.toml</code>.
         </p>
-        <div class="preset-row" aria-label="Verified workload presets">
+        <div class="callout callout-warn" role="note" aria-label="Provisional vCPU and compute cost sizing warning">
+          <div class="callout-title">Warning: vCPU &amp; $/TB sizing currently uses ingest-burst data</div>
+          <p>
+            Container memory budgets match <code>hallow doctor</code> directly, but the Graviton3 vCPU recommendation
+            and <code>$/TB</code> compute estimates below are currently calibrated from the <code>v0.15.0</code>{' '}
+            <strong>2.53M ev/s ingest-only, 1M-event burst (~160 B events)</strong> run rather than sustained end-to-end
+            delivery. Treat vCPU counts as provisional and load-test your own event sizes and destinations until these
+            formulas switch to sustained <code>delivered_eps</code> measurements.
+          </p>
+        </div>
+        <div class="preset-row" aria-label="Workload presets">
           <span class="preset-label">Presets:</span>
           <button type="button" class="preset-btn" onClick={() => applyPreset('soak512')}>
             512 MiB 1-Hr Soak (136k ev/s)
@@ -371,7 +384,7 @@ export function SizingCalculatorPage() {
             1 GiB Production Node (250k ev/s)
           </button>
           <button type="button" class="preset-btn" onClick={() => applyPreset('shootout25m')}>
-            2.5M ev/s Graviton3 Shootout
+            2.5M ev/s Ingest Burst Preset
           </button>
         </div>
       </header>
@@ -731,10 +744,11 @@ export function SizingCalculatorPage() {
                 <dd class="metric-sub">{calc().instanceRec}</dd>
               </div>
               <div class="metric-pair">
-                <dt>Est. Hallow Compute ($0.18/TB)</dt>
+                <dt>Est. Hallow Compute ($0.20/TB, ingest-based)</dt>
                 <dd class="metric-big">${calc().monthlyHallowCost.toFixed(0)} / mo</dd>
                 <dd class="metric-sub">
                   vs ~${calc().monthlyVectorCost.toFixed(0)} Vector · ~${calc().monthlyCriblCost.toFixed(0)} Cribl
+                  (ingest-based)
                 </dd>
               </div>
               <Show when={coldParquet()}>
