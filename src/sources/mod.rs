@@ -27,9 +27,11 @@ use socket2::{Domain, Protocol, SockAddr, Socket, Type};
 use std::fmt::Write as _;
 use std::io::Read;
 use std::net::SocketAddr;
+use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use tokio::net::{TcpListener, UdpSocket};
+use tokio::sync::watch;
 
 pub use beats::{BeatsSourceConfig, BeatsSourceHandle, spawn_beats_source};
 pub use cloud_logs::{
@@ -847,16 +849,136 @@ pub struct SourceMetrics {
     pub rejected_auth: AtomicU64,
     pub rejected_bad_payload: AtomicU64,
     pub backpressure_drops: AtomicU64,
+    pub backpressure_dropped_events: AtomicU64,
     pub prometheus_scrape: std::sync::Arc<PrometheusScrapeMetrics>,
     pub edge: std::sync::Arc<EdgeSourcesMetrics>,
     pub cloud_logs: std::sync::Arc<CloudLogsSourceMetrics>,
 }
 
+static SOURCE_DROP_LOG: crate::obslog::RateLimitedLog = crate::obslog::RateLimitedLog::new();
+
+/// Maximum bounded wait for an in-flight TCP/stream source batch to drain after shutdown is signaled.
+pub(crate) const TCP_SHUTDOWN_DRAIN_TIMEOUT: Duration = Duration::from_millis(250);
+
+/// Deliver an OTLP log batch from a stream/TCP source without dropping while running.
+///
+/// While `shutdown_rx` is `false`, this pauses the caller (halting socket reads so TCP flow
+/// control pushes back on the sender) until `sink.send_logs` succeeds. Once shutdown is
+/// signaled, retries are bounded by [`TCP_SHUTDOWN_DRAIN_TIMEOUT`]; if still undelivered,
+/// exact lost events are recorded and logged.
+pub(crate) async fn send_logs_blocking_until_shutdown(
+    payload: Bytes,
+    count: usize,
+    source: &str,
+    sink: &Arc<dyn SourceSink>,
+    metrics: &Arc<SourceMetrics>,
+    counter: &AtomicU64,
+    shutdown_rx: &watch::Receiver<bool>,
+) -> bool {
+    let added = u64::try_from(count).unwrap_or(u64::MAX);
+    if sink.send_logs(payload.clone()) {
+        counter.fetch_add(added, Ordering::Relaxed);
+        return true;
+    }
+    let mut rx = shutdown_rx.clone();
+    while !*rx.borrow() {
+        tokio::select! {
+            biased;
+            _ = rx.changed() => {}
+            () = tokio::time::sleep(Duration::from_millis(2)) => {}
+        }
+        if sink.send_logs(payload.clone()) {
+            counter.fetch_add(added, Ordering::Relaxed);
+            return true;
+        }
+    }
+    let deadline = tokio::time::Instant::now() + TCP_SHUTDOWN_DRAIN_TIMEOUT;
+    loop {
+        if sink.send_logs(payload.clone()) {
+            counter.fetch_add(added, Ordering::Relaxed);
+            return true;
+        }
+        if tokio::time::Instant::now() >= deadline {
+            metrics.record_backpressure_drop(source, added, "shutdown_timeout");
+            return false;
+        }
+        tokio::time::sleep(Duration::from_millis(2)).await;
+    }
+}
+
+/// Deliver an OTLP metrics batch from a stream/TCP source without dropping while running.
+///
+/// Pauses socket reads while running until `sink.send_metrics` succeeds, and performs a
+/// bounded drain on shutdown before counting and logging any lost samples.
+pub(crate) async fn send_metrics_blocking_until_shutdown(
+    payload: Bytes,
+    count: usize,
+    source: &str,
+    sink: &Arc<dyn SourceSink>,
+    metrics: &Arc<SourceMetrics>,
+    counter: &AtomicU64,
+    shutdown_rx: &watch::Receiver<bool>,
+) -> bool {
+    let added = u64::try_from(count).unwrap_or(u64::MAX);
+    if sink.send_metrics(payload.clone()) {
+        counter.fetch_add(added, Ordering::Relaxed);
+        return true;
+    }
+    let mut rx = shutdown_rx.clone();
+    while !*rx.borrow() {
+        tokio::select! {
+            biased;
+            _ = rx.changed() => {}
+            () = tokio::time::sleep(Duration::from_millis(2)) => {}
+        }
+        if sink.send_metrics(payload.clone()) {
+            counter.fetch_add(added, Ordering::Relaxed);
+            return true;
+        }
+    }
+    let deadline = tokio::time::Instant::now() + TCP_SHUTDOWN_DRAIN_TIMEOUT;
+    loop {
+        if sink.send_metrics(payload.clone()) {
+            counter.fetch_add(added, Ordering::Relaxed);
+            return true;
+        }
+        if tokio::time::Instant::now() >= deadline {
+            metrics.record_backpressure_drop(source, added, "shutdown_timeout");
+            return false;
+        }
+        tokio::time::sleep(Duration::from_millis(2)).await;
+    }
+}
+
 impl SourceMetrics {
+    /// Record a source-side drop (such as UDP datagrams that cannot apply transport backpressure,
+    /// HTTP 429/503 rejections, or bounded shutdown drain timeouts) in both batch and event
+    /// counters and emit a rate-limited error log.
+    pub fn record_backpressure_drop(&self, source: &str, events: u64, reason: &str) {
+        let ev = events.max(1);
+        self.backpressure_drops.fetch_add(1, Ordering::Relaxed);
+        let prev = self
+            .backpressure_dropped_events
+            .fetch_add(ev, Ordering::Relaxed);
+        let total = prev.saturating_add(ev);
+        let ev_s = ev.to_string();
+        let total_s = total.to_string();
+        SOURCE_DROP_LOG.emit(
+            crate::config::LogLevel::Error,
+            "source_events_dropped",
+            &[
+                ("source", source),
+                ("dropped_events", &ev_s),
+                ("total_dropped_events", &total_s),
+                ("reason", reason),
+            ],
+        );
+    }
+
     /// Append Prometheus exposition lines for all source connectors.
     #[allow(clippy::too_many_lines)]
     pub fn render_prometheus(&self, out: &mut String) {
-        let items: [(&str, &AtomicU64); 27] = [
+        let items: [(&str, &AtomicU64); 28] = [
             (
                 "hallow_source_events_total{source=\"syslog\"}",
                 &self.syslog_events,
@@ -964,6 +1086,10 @@ impl SourceMetrics {
             (
                 "hallow_source_backpressure_drops_total",
                 &self.backpressure_drops,
+            ),
+            (
+                "hallow_source_backpressure_dropped_events_total",
+                &self.backpressure_dropped_events,
             ),
         ];
         for (name, atom) in items {

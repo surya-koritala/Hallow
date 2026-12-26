@@ -13,12 +13,13 @@
 
 use crate::config::ServerTlsConfig;
 use crate::io_uring_transport::{
-    IoUringConfig, IoUringMetrics, TcpChunkEvent, TransportBackend, UdpWorkerEvent,
-    spawn_tcp_stream_ingress, spawn_udp_per_worker_ingress,
+    IoUringConfig, IoUringMetrics, TcpChunkEvent, TcpStreamHandler, TransportBackend,
+    UdpWorkerEvent, spawn_tcp_stream_ingress_backpressured, spawn_udp_per_worker_ingress,
 };
 use crate::sources::{
     OtlpLogBatchEncoder, OtlpMetricBatchEncoder, SourceMetrics, SourceSink, bind_source_tcp,
-    bind_source_udp, decompress_http_body,
+    bind_source_udp, decompress_http_body, send_logs_blocking_until_shutdown,
+    send_metrics_blocking_until_shutdown,
 };
 use crate::tls::ReloadableServerTls;
 use bytes::Bytes;
@@ -592,32 +593,50 @@ pub fn spawn_statsd_source_with_transport(
                                             match r {
                                                 Ok(0) | Err(_) => break,
                                                 Ok(n) => {
-                                                    push_statsd_tcp_chunk(
+                                                    push_statsd_tcp_chunk_blocking(
                                                         &read_buf[..n],
                                                         &mut acc_buf,
                                                         &mut enc,
                                                         batch_max,
                                                         &sink_c,
                                                         &metrics_c,
-                                                    );
+                                                        &crx,
+                                                    )
+                                                    .await;
                                                 }
                                             }
                                         }
                                         _ = tick.tick() => {
-                                            flush_metric_enc(&mut enc, &sink_c, &metrics_c, &metrics_c.statsd_metrics);
+                                            flush_metric_enc_blocking(
+                                                &mut enc,
+                                                "statsd_tcp",
+                                                &sink_c,
+                                                &metrics_c,
+                                                &metrics_c.statsd_metrics,
+                                                &crx,
+                                            )
+                                            .await;
                                         }
                                     }
                                 }
                                 if !acc_buf.is_empty() {
                                     let _ = encode_statsd_line(&acc_buf, &mut enc);
                                 }
-                                flush_metric_enc(&mut enc, &sink_c, &metrics_c, &metrics_c.statsd_metrics);
+                                flush_metric_enc_blocking(
+                                    &mut enc,
+                                    "statsd_tcp",
+                                    &sink_c,
+                                    &metrics_c,
+                                    &metrics_c.statsd_metrics,
+                                    &crx,
+                                )
+                                .await;
                             }));
                         }
                     }
                 }
                 for mut c in conns {
-                    if tokio::time::timeout(Duration::from_millis(200), &mut c)
+                    if tokio::time::timeout(Duration::from_millis(500), &mut c)
                         .await
                         .is_err()
                     {
@@ -645,7 +664,7 @@ fn deliver_metric_batch(
     if sink.send_metrics(payload) {
         counter.fetch_add(n as u64, Ordering::Relaxed);
     } else {
-        metrics.backpressure_drops.fetch_add(1, Ordering::Relaxed);
+        metrics.record_backpressure_drop("statsd_udp", n as u64, "udp_backpressure");
     }
 }
 
@@ -660,13 +679,36 @@ fn flush_metric_enc(
     }
 }
 
-fn push_statsd_tcp_chunk(
+async fn flush_metric_enc_blocking(
+    enc: &mut OtlpMetricBatchEncoder,
+    source: &str,
+    sink: &Arc<dyn SourceSink>,
+    metrics: &Arc<SourceMetrics>,
+    counter: &std::sync::atomic::AtomicU64,
+    shutdown_rx: &watch::Receiver<bool>,
+) {
+    if let Some((payload, n)) = enc.finish() {
+        let _ = send_metrics_blocking_until_shutdown(
+            payload,
+            n,
+            source,
+            sink,
+            metrics,
+            counter,
+            shutdown_rx,
+        )
+        .await;
+    }
+}
+
+async fn push_statsd_tcp_chunk_blocking(
     chunk: &[u8],
     acc_buf: &mut Vec<u8>,
     enc: &mut OtlpMetricBatchEncoder,
     batch_max: usize,
     sink: &Arc<dyn SourceSink>,
     metrics: &Arc<SourceMetrics>,
+    shutdown_rx: &watch::Receiver<bool>,
 ) {
     if acc_buf.is_empty() {
         let mut pos = 0usize;
@@ -675,7 +717,15 @@ fn push_statsd_tcp_chunk(
             let _ = encode_statsd_line(&chunk[pos..line_end], enc);
             pos = line_end + 1;
             if enc.len() >= batch_max {
-                flush_metric_enc(enc, sink, metrics, &metrics.statsd_metrics);
+                flush_metric_enc_blocking(
+                    enc,
+                    "statsd_tcp",
+                    sink,
+                    metrics,
+                    &metrics.statsd_metrics,
+                    shutdown_rx,
+                )
+                .await;
             }
         }
         if pos < chunk.len() {
@@ -694,7 +744,15 @@ fn push_statsd_tcp_chunk(
         let _ = encode_statsd_line(&acc_buf[pos..line_end], enc);
         pos = line_end + 1;
         if enc.len() >= batch_max {
-            flush_metric_enc(enc, sink, metrics, &metrics.statsd_metrics);
+            flush_metric_enc_blocking(
+                enc,
+                "statsd_tcp",
+                sink,
+                metrics,
+                &metrics.statsd_metrics,
+                shutdown_rx,
+            )
+            .await;
         }
     }
     if pos >= acc_buf.len() {
@@ -757,6 +815,116 @@ fn spawn_statsd_udp_transport(
     Ok((local_addr, task))
 }
 
+struct StatsdTcpStreamHandler {
+    acc_buf: Vec<u8>,
+    enc: OtlpMetricBatchEncoder,
+    batch_max: usize,
+    sink: Arc<dyn SourceSink>,
+    metrics: Arc<SourceMetrics>,
+    pending: std::collections::VecDeque<(Bytes, usize)>,
+}
+
+impl StatsdTcpStreamHandler {
+    fn queue_or_send(&mut self, payload: Bytes, count: usize) {
+        if self.pending.is_empty() && self.sink.send_metrics(payload.clone()) {
+            self.metrics
+                .statsd_metrics
+                .fetch_add(count as u64, Ordering::Relaxed);
+        } else {
+            self.pending.push_back((payload, count));
+        }
+    }
+
+    fn flush_encoder(&mut self) {
+        if let Some((payload, count)) = self.enc.finish() {
+            self.queue_or_send(payload, count);
+        }
+    }
+}
+
+impl TcpStreamHandler for StatsdTcpStreamHandler {
+    fn on_event(&mut self, ev: TcpChunkEvent<'_>) {
+        match ev {
+            TcpChunkEvent::Data(chunk) => {
+                if self.acc_buf.is_empty() {
+                    let mut pos = 0usize;
+                    while let Some(rel) = memchr(b'\n', &chunk[pos..]) {
+                        let line_end = pos + rel;
+                        let _ = encode_statsd_line(&chunk[pos..line_end], &mut self.enc);
+                        pos = line_end + 1;
+                        if self.enc.len() >= self.batch_max {
+                            self.flush_encoder();
+                        }
+                    }
+                    if pos < chunk.len() {
+                        let rem = &chunk[pos..];
+                        if rem.len() <= 64 * 1024 {
+                            self.acc_buf.extend_from_slice(rem);
+                        }
+                    }
+                } else {
+                    self.acc_buf.extend_from_slice(chunk);
+                    let mut pos = 0usize;
+                    while let Some(rel) = memchr(b'\n', &self.acc_buf[pos..]) {
+                        let line_end = pos + rel;
+                        let _ = encode_statsd_line(&self.acc_buf[pos..line_end], &mut self.enc);
+                        pos = line_end + 1;
+                        if self.enc.len() >= self.batch_max {
+                            self.flush_encoder();
+                        }
+                    }
+                    if pos >= self.acc_buf.len() {
+                        self.acc_buf.clear();
+                    } else if pos > 0 {
+                        self.acc_buf.drain(..pos);
+                    }
+                    if self.acc_buf.len() > 64 * 1024 {
+                        self.acc_buf.clear();
+                    }
+                }
+                self.flush_encoder();
+            }
+            TcpChunkEvent::Eof => {
+                if !self.acc_buf.is_empty() {
+                    let _ = encode_statsd_line(&self.acc_buf, &mut self.enc);
+                    self.acc_buf.clear();
+                }
+                self.flush_encoder();
+            }
+        }
+    }
+
+    fn has_pending(&self) -> bool {
+        !self.pending.is_empty()
+    }
+
+    fn flush_pending(&mut self) -> bool {
+        while let Some((payload, count)) = self.pending.front() {
+            if self.sink.send_metrics(payload.clone()) {
+                let count = *count;
+                self.pending.pop_front();
+                self.metrics
+                    .statsd_metrics
+                    .fetch_add(count as u64, Ordering::Relaxed);
+            } else {
+                return false;
+            }
+        }
+        true
+    }
+
+    fn on_shutdown_drop(&mut self) {
+        let mut dropped = 0u64;
+        while let Some((_, count)) = self.pending.pop_front() {
+            dropped = dropped.saturating_add(count as u64);
+        }
+        if dropped > 0 {
+            self.metrics
+                .record_backpressure_drop("statsd_tcp", dropped, "shutdown_timeout");
+        }
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn spawn_statsd_tcp_transport(
     addr: SocketAddr,
@@ -772,37 +940,19 @@ fn spawn_statsd_tcp_transport(
 ) -> std::io::Result<(SocketAddr, JoinHandle<()>)> {
     let svc_f: Arc<[u8]> = Arc::from(svc);
 
-    let transport = spawn_tcp_stream_ingress(
+    let transport = spawn_tcp_stream_ingress_backpressured(
         addr,
         reuse_port,
         uring_cfg,
         uring_metrics,
         shutdown_rx,
-        move |_peer| {
-            let mut acc_buf = Vec::with_capacity(8192);
-            let mut enc = OtlpMetricBatchEncoder::new("hallow.source.statsd", &svc_f);
-            let sink_c = Arc::clone(&sink);
-            let metrics_c = Arc::clone(&metrics);
-            move |ev: TcpChunkEvent<'_>| match ev {
-                TcpChunkEvent::Data(chunk) => {
-                    push_statsd_tcp_chunk(
-                        chunk,
-                        &mut acc_buf,
-                        &mut enc,
-                        batch_max,
-                        &sink_c,
-                        &metrics_c,
-                    );
-                    flush_metric_enc(&mut enc, &sink_c, &metrics_c, &metrics_c.statsd_metrics);
-                }
-                TcpChunkEvent::Eof => {
-                    if !acc_buf.is_empty() {
-                        let _ = encode_statsd_line(&acc_buf, &mut enc);
-                        acc_buf.clear();
-                    }
-                    flush_metric_enc(&mut enc, &sink_c, &metrics_c, &metrics_c.statsd_metrics);
-                }
-            }
+        move |_peer| StatsdTcpStreamHandler {
+            acc_buf: Vec::with_capacity(8192),
+            enc: OtlpMetricBatchEncoder::new("hallow.source.statsd", &svc_f),
+            batch_max,
+            sink: Arc::clone(&sink),
+            metrics: Arc::clone(&metrics),
+            pending: std::collections::VecDeque::new(),
         },
     )?;
 
@@ -1430,7 +1580,7 @@ pub fn spawn_fluent_source(
             }
         }
         for c in conns {
-            let _ = tokio::time::timeout(Duration::from_millis(200), c).await;
+            let _ = tokio::time::timeout(Duration::from_millis(500), c).await;
         }
     });
 
@@ -1474,18 +1624,20 @@ async fn serve_fluent_stream<S>(
                                     if let Some((wire, count, ack)) =
                                         decode_fluent_frame(&val, default_service, max_frame)
                                     {
-                                        if sink.send_logs(wire) {
-                                            metrics
-                                                .fluent_events
-                                                .fetch_add(count as u64, Ordering::Relaxed);
-                                            if let Some(chunk) = ack {
-                                                let ack_bytes = encode_fluent_ack(&chunk);
-                                                let _ = stream.write_all(&ack_bytes).await;
-                                            }
-                                        } else {
-                                            metrics
-                                                .backpressure_drops
-                                                .fetch_add(1, Ordering::Relaxed);
+                                        if send_logs_blocking_until_shutdown(
+                                            wire,
+                                            count,
+                                            "fluent_tcp",
+                                            sink,
+                                            metrics,
+                                            &metrics.fluent_events,
+                                            shutdown_rx,
+                                        )
+                                        .await
+                                            && let Some(chunk) = ack
+                                        {
+                                            let ack_bytes = encode_fluent_ack(&chunk);
+                                            let _ = stream.write_all(&ack_bytes).await;
                                         }
                                     } else {
                                         metrics
@@ -1713,7 +1865,7 @@ pub fn spawn_splunk_s2s_source(
             }
         }
         for c in conns {
-            let _ = tokio::time::timeout(Duration::from_millis(200), c).await;
+            let _ = tokio::time::timeout(Duration::from_millis(500), c).await;
         }
     });
 
@@ -1770,16 +1922,62 @@ async fn serve_s2s_stream<S>(
                                 metrics.rejected_bad_payload.fetch_add(1, Ordering::Relaxed);
                             }
                             if enc.len() >= 128 {
-                                flush_log_enc(&mut enc, sink, metrics, &metrics.splunk_s2s_events);
+                                flush_log_enc_blocking(
+                                    &mut enc,
+                                    "splunk_s2s_tcp",
+                                    sink,
+                                    metrics,
+                                    &metrics.splunk_s2s_events,
+                                    shutdown_rx,
+                                )
+                                .await;
                             }
                         }
-                        flush_log_enc(&mut enc, sink, metrics, &metrics.splunk_s2s_events);
+                        flush_log_enc_blocking(
+                            &mut enc,
+                            "splunk_s2s_tcp",
+                            sink,
+                            metrics,
+                            &metrics.splunk_s2s_events,
+                            shutdown_rx,
+                        )
+                        .await;
                     }
                 }
             }
         }
     }
-    flush_log_enc(&mut enc, sink, metrics, &metrics.splunk_s2s_events);
+    flush_log_enc_blocking(
+        &mut enc,
+        "splunk_s2s_tcp",
+        sink,
+        metrics,
+        &metrics.splunk_s2s_events,
+        shutdown_rx,
+    )
+    .await;
+}
+
+async fn flush_log_enc_blocking(
+    enc: &mut OtlpLogBatchEncoder,
+    source: &str,
+    sink: &Arc<dyn SourceSink>,
+    metrics: &Arc<SourceMetrics>,
+    counter: &std::sync::atomic::AtomicU64,
+    shutdown_rx: &watch::Receiver<bool>,
+) {
+    if let Some((payload, n)) = enc.finish() {
+        let _ = send_logs_blocking_until_shutdown(
+            payload,
+            n,
+            source,
+            sink,
+            metrics,
+            counter,
+            shutdown_rx,
+        )
+        .await;
+    }
 }
 
 fn flush_log_enc(
@@ -1792,7 +1990,7 @@ fn flush_log_enc(
         if sink.send_logs(payload) {
             counter.fetch_add(n as u64, Ordering::Relaxed);
         } else {
-            metrics.backpressure_drops.fetch_add(1, Ordering::Relaxed);
+            metrics.record_backpressure_drop("netflow_udp", n as u64, "udp_backpressure");
         }
     }
 }
@@ -2999,14 +3197,38 @@ mod tests {
         udp.send_to(&v5, nf_udp_addr).await.unwrap();
 
         tokio::time::sleep(Duration::from_millis(80)).await;
+        assert_eq!(metrics.statsd_metrics.load(Ordering::Relaxed), 7);
+
+        // Exercise StatsD TCP transport backpressure (blocks while stalled, resumes cleanly)
+        // and bounded shutdown drop accounting.
+        sink.reject.store(true, Ordering::Relaxed);
+        let mut tcp_bp = TcpStream::connect(sd_tcp_addr).await.unwrap();
+        tcp_bp.write_all(b"t.bp1:1|c\nt.bp2:2|c\n").await.unwrap();
+        tcp_bp.shutdown().await.unwrap();
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        sink.reject.store(false, Ordering::Relaxed);
+        tokio::time::sleep(Duration::from_millis(60)).await;
+        assert_eq!(metrics.statsd_metrics.load(Ordering::Relaxed), 9);
+        assert_eq!(metrics.backpressure_drops.load(Ordering::Relaxed), 0);
+
+        sink.reject.store(true, Ordering::Relaxed);
+        let mut tcp_drop = TcpStream::connect(sd_tcp_addr).await.unwrap();
+        tcp_drop
+            .write_all(b"t.drop1:1|c\nt.drop2:2|c\n")
+            .await
+            .unwrap();
+        tokio::time::sleep(Duration::from_millis(20)).await;
+
         let _ = tx.send(true);
         let _ = sd_udp_task.await;
         let _ = sd_tcp_task.await;
         let _ = nf_udp_task.await;
 
-        assert_eq!(metrics.statsd_metrics.load(Ordering::Relaxed), 7);
+        assert_eq!(metrics.statsd_metrics.load(Ordering::Relaxed), 9);
+        assert!(metrics.backpressure_drops.load(Ordering::Relaxed) >= 1);
+        assert!(metrics.backpressure_dropped_events.load(Ordering::Relaxed) >= 1);
         assert_eq!(metrics.netflow_records.load(Ordering::Relaxed), 2);
         assert!(uring_metrics.udp_datagrams.load(Ordering::Relaxed) >= 3);
-        assert!(uring_metrics.tcp_connections.load(Ordering::Relaxed) >= 1);
+        assert!(uring_metrics.tcp_connections.load(Ordering::Relaxed) >= 3);
     }
 }
