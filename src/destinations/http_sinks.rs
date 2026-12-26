@@ -17,9 +17,11 @@
 
 use crate::destinations::{
     DestSignal, DestinationConfig, DestinationKind, ExtractedLog, ExtractedMetric,
-    compress_outbound, extract_otlp_log_attributes, extract_otlp_logs, extract_otlp_metrics,
-    push_json_str, severity_num_to_text, snappy_compress,
+    combine_otlp_items, compress_outbound, encode_extracted_metrics_otlp,
+    extract_otlp_log_attributes, extract_otlp_logs, extract_otlp_metrics, push_json_str,
+    severity_num_to_text, snappy_compress, split_repeated_proto_field_in_half,
 };
+use crate::sources::OtlpLogBatchEncoder;
 use crate::sources::collectors::encode_base64;
 use crate::sources::{mini_json, resolve_secret};
 use crate::tls::HallowHttpClient;
@@ -46,7 +48,31 @@ pub struct EncodedHttpBatch {
     pub content_encoding: Option<&'static str>,
     pub extra_header: Option<(&'static str, &'static str)>,
     pub body: Bytes,
+    /// Exact uncompressed encoded payload size in bytes (before gzip/zstd/snappy).
+    pub raw_encoded_bytes: usize,
     pub event_count: usize,
+}
+
+impl EncodedHttpBatch {
+    /// Returns `true` when this encoded batch exceeds the documented hard payload or record
+    /// cap for `kind` (checked against both uncompressed encoded size and wire body size).
+    pub fn exceeds_vendor_cap(&self, kind: DestinationKind) -> bool {
+        let Some(cap) = kind.vendor_payload_cap() else {
+            return false;
+        };
+        if self.raw_encoded_bytes > cap.max_uncompressed_bytes {
+            return true;
+        }
+        let wire_cap = if self.content_encoding.is_some() {
+            cap.max_compressed_wire_bytes.unwrap_or(cap.max_wire_bytes)
+        } else {
+            cap.max_wire_bytes
+        };
+        if self.body.len() > wire_cap {
+            return true;
+        }
+        cap.max_records.is_some_and(|mr| self.event_count > mr)
+    }
 }
 
 /// Classification of an outbound HTTP/gRPC delivery failure driving WAL vs. DLQ/quarantine routing.
@@ -95,13 +121,194 @@ pub fn encode_http_destination_batch(
 /// Encode an OTLP wire payload into the native HTTP wire format for `cfg.kind`, incorporating
 /// a stable `batch_uid` so per-event IDs (e.g. Splunk HEC `fields.hallow_event_id`) remain
 /// identical across retries and WAL replays while staying unique across distinct batches.
-#[allow(clippy::too_many_lines)]
 pub fn encode_http_destination_batch_with_uid(
     cfg: &DestinationConfig,
     signal: DestSignal,
     otlp_payload: &Bytes,
     batch_uid: u64,
 ) -> Option<EncodedHttpBatch> {
+    encode_http_destination_batch_from_items(cfg, signal, &[(batch_uid, otlp_payload.clone())])
+}
+
+/// Split a single OTLP wire payload in half so an oversized single batch can fit under a
+/// vendor's hard encoded payload cap. For `Logs`, every record's `hallow_event_id` is
+/// stamped explicitly before splitting so event IDs stay identical across splits.
+pub fn split_otlp_payload_in_half(
+    signal: DestSignal,
+    payload: &Bytes,
+    batch_uid: u64,
+) -> Option<(Bytes, Bytes)> {
+    match signal {
+        DestSignal::Logs => split_otlp_logs_payload_in_half(payload, batch_uid),
+        DestSignal::Metrics => {
+            if let Some(halves) = split_repeated_proto_field_in_half(payload, 1) {
+                return Some(halves);
+            }
+            let mets = extract_otlp_metrics(payload);
+            if mets.len() < 2 {
+                return None;
+            }
+            let mid = mets.len() / 2;
+            Some((
+                encode_extracted_metrics_otlp(&mets[..mid]),
+                encode_extracted_metrics_otlp(&mets[mid..]),
+            ))
+        }
+        DestSignal::Traces => split_repeated_proto_field_in_half(payload, 1),
+    }
+}
+
+fn split_otlp_logs_payload_in_half(payload: &Bytes, batch_uid: u64) -> Option<(Bytes, Bytes)> {
+    struct OwnedLogRec {
+        svc: String,
+        ts_ns: u64,
+        sev_num: u8,
+        sev_text: String,
+        body: Vec<u8>,
+        attrs: Vec<(String, String)>,
+    }
+
+    let mut recs: Vec<OwnedLogRec> = Vec::new();
+    let _ = scan_export_logs_request(payload, |rec| {
+        let local_idx = recs.len();
+        let ts_ns = if rec.time_unix_nano > 0 {
+            rec.time_unix_nano
+        } else {
+            rec.observed_time_unix_nano
+        };
+        let svc = if rec.service_name.is_empty() {
+            "unknown".to_owned()
+        } else {
+            String::from_utf8_lossy(rec.service_name).into_owned()
+        };
+        let sev_text = if rec.severity_text.is_empty() {
+            severity_num_to_text(rec.severity_number).to_owned()
+        } else {
+            String::from_utf8_lossy(rec.severity_text).into_owned()
+        };
+        let mut attrs = extract_otlp_log_attributes(rec.raw_log_record);
+        let has_id = attrs
+            .iter()
+            .any(|(k, v)| (k == "hallow_event_id" || k == "event.id") && !v.trim().is_empty());
+        if !has_id {
+            let body_s = String::from_utf8_lossy(rec.body);
+            let eid = stable_splunk_event_id(
+                batch_uid,
+                local_idx,
+                ts_ns,
+                rec.severity_number,
+                &svc,
+                &body_s,
+            );
+            attrs.push(("hallow_event_id".to_owned(), eid));
+        }
+        recs.push(OwnedLogRec {
+            svc,
+            ts_ns,
+            sev_num: rec.severity_number,
+            sev_text,
+            body: rec.body.to_vec(),
+            attrs,
+        });
+    });
+
+    if recs.len() < 2 {
+        return None;
+    }
+    let mid = recs.len() / 2;
+    let encode_slice = |slice: &[OwnedLogRec]| -> Option<Bytes> {
+        let mut enc = OtlpLogBatchEncoder::new("split");
+        for r in slice {
+            let attr_refs: Vec<(&[u8], &[u8])> = r
+                .attrs
+                .iter()
+                .map(|(k, v)| (k.as_bytes(), v.as_bytes()))
+                .collect();
+            enc.push_record(
+                r.svc.as_bytes(),
+                r.ts_ns,
+                r.sev_num,
+                r.sev_text.as_bytes(),
+                &r.body,
+                &attr_refs,
+            );
+        }
+        enc.finish().map(|(b, _)| b)
+    };
+    Some((encode_slice(&recs[..mid])?, encode_slice(&recs[mid..])?))
+}
+
+/// Encode one or more `(batch_uid, otlp_payload)` items into one or more [`EncodedHttpBatch`]es,
+/// checking every encoded payload against `cfg.kind.vendor_payload_cap()` and splitting in half
+/// recursively whenever the encoded size (uncompressed or wire) or record count exceeds the cap.
+pub fn encode_http_batches_within_vendor_cap(
+    cfg: &DestinationConfig,
+    signal: DestSignal,
+    items: &[(u64, Bytes)],
+) -> Vec<EncodedHttpBatch> {
+    if items.is_empty() {
+        return Vec::new();
+    }
+    let mut out = Vec::new();
+    let mut stack: Vec<Vec<(u64, Bytes)>> = vec![items.to_vec()];
+    while let Some(mut chunk) = stack.pop() {
+        let Some(batch) = encode_http_destination_batch_from_items(cfg, signal, &chunk) else {
+            continue;
+        };
+        if !batch.exceeds_vendor_cap(cfg.kind) {
+            out.push(batch);
+            continue;
+        }
+        if chunk.len() > 1 {
+            let mid = chunk.len() / 2;
+            let right = chunk.split_off(mid);
+            stack.push(right);
+            stack.push(chunk);
+            continue;
+        }
+        let (uid, ref payload) = chunk[0];
+        if let Some((left, right)) = split_otlp_payload_in_half(signal, payload, uid) {
+            stack.push(vec![(uid, right)]);
+            stack.push(vec![(uid, left)]);
+        } else {
+            // Unsplittable single record: emit as-is so upstream returns 413 -> DLQ/quarantine.
+            out.push(batch);
+        }
+    }
+    out
+}
+
+/// Encode one or more `(batch_uid, otlp_payload)` items into a single [`EncodedHttpBatch`]
+/// while preserving per-item `batch_uid` and local record indices for stable event IDs.
+#[allow(clippy::too_many_lines)]
+pub fn encode_http_destination_batch_from_items(
+    cfg: &DestinationConfig,
+    signal: DestSignal,
+    items: &[(u64, Bytes)],
+) -> Option<EncodedHttpBatch> {
+    if items.is_empty() {
+        return None;
+    }
+    if cfg.kind == DestinationKind::SplunkHec {
+        let (raw, count) = encode_splunk_hec_ndjson_from_items(items, &cfg.index);
+        if count == 0 {
+            return None;
+        }
+        let raw_encoded_bytes = raw.len();
+        let (body, enc) = compress_outbound(&cfg.compression, Bytes::from(raw));
+        return Some(EncodedHttpBatch {
+            uri: append_path_if_missing(&cfg.endpoint, "/services/collector/event"),
+            content_type: "application/json",
+            content_encoding: enc,
+            extra_header: None,
+            body,
+            raw_encoded_bytes,
+            event_count: count,
+        });
+    }
+
+    let combined = combine_otlp_items(items);
+    let otlp_payload = &combined;
     match cfg.kind {
         DestinationKind::OtlpHttp => {
             if otlp_payload.is_empty() {
@@ -113,6 +320,7 @@ pub fn encode_http_destination_batch_with_uid(
                 DestSignal::Logs => "/v1/logs",
             };
             let uri = append_path_if_missing(&cfg.endpoint, suffix);
+            let raw_encoded_bytes = otlp_payload.len();
             let (body, enc) = compress_outbound(&cfg.compression, otlp_payload.clone());
             Some(EncodedHttpBatch {
                 uri,
@@ -120,6 +328,7 @@ pub fn encode_http_destination_batch_with_uid(
                 content_encoding: enc,
                 extra_header: None,
                 body,
+                raw_encoded_bytes,
                 event_count: 1,
             })
         }
@@ -135,6 +344,7 @@ pub fn encode_http_destination_batch_with_uid(
                 DestSignal::Logs => "/opentelemetry.proto.collector.logs.v1.LogsService/Export",
             };
             let uri = append_path_if_missing(&cfg.endpoint, suffix);
+            let raw_encoded_bytes = 5usize.saturating_add(otlp_payload.len());
             let (body, grpc_enc) =
                 encode_grpc_frame_with_compression(otlp_payload, &cfg.compression);
             Some(EncodedHttpBatch {
@@ -143,31 +353,18 @@ pub fn encode_http_destination_batch_with_uid(
                 content_encoding: None,
                 extra_header: grpc_enc.map(|enc| ("grpc-encoding", enc)),
                 body,
+                raw_encoded_bytes,
                 event_count: 1,
             })
         }
-        DestinationKind::SplunkHec => {
-            let (raw, count) =
-                encode_splunk_hec_ndjson_from_otlp(otlp_payload, &cfg.index, batch_uid);
-            if count == 0 {
-                return None;
-            }
-            let (body, enc) = compress_outbound(&cfg.compression, Bytes::from(raw));
-            Some(EncodedHttpBatch {
-                uri: append_path_if_missing(&cfg.endpoint, "/services/collector/event"),
-                content_type: "application/json",
-                content_encoding: enc,
-                extra_header: None,
-                body,
-                event_count: count,
-            })
-        }
+        DestinationKind::SplunkHec => unreachable!("handled above"),
         DestinationKind::DatadogLogs => {
             let logs = extract_otlp_logs(otlp_payload);
             if logs.is_empty() {
                 return None;
             }
             let raw = encode_datadog_logs_json(&logs);
+            let raw_encoded_bytes = raw.len();
             let (body, enc) = compress_outbound(&cfg.compression, Bytes::from(raw));
             Some(EncodedHttpBatch {
                 uri: append_path_if_missing(&cfg.endpoint, "/api/v2/logs"),
@@ -175,6 +372,7 @@ pub fn encode_http_destination_batch_with_uid(
                 content_encoding: enc,
                 extra_header: None,
                 body,
+                raw_encoded_bytes,
                 event_count: logs.len(),
             })
         }
@@ -184,6 +382,7 @@ pub fn encode_http_destination_batch_with_uid(
                 return None;
             }
             let raw = encode_datadog_series_json(&mets);
+            let raw_encoded_bytes = raw.len();
             let (body, enc) = compress_outbound(&cfg.compression, Bytes::from(raw));
             Some(EncodedHttpBatch {
                 uri: append_path_if_missing(&cfg.endpoint, "/api/v2/series"),
@@ -191,6 +390,7 @@ pub fn encode_http_destination_batch_with_uid(
                 content_encoding: enc,
                 extra_header: None,
                 body,
+                raw_encoded_bytes,
                 event_count: mets.len(),
             })
         }
@@ -200,6 +400,7 @@ pub fn encode_http_destination_batch_with_uid(
                 return None;
             }
             let raw = encode_elastic_bulk_ndjson(&logs, &cfg.index);
+            let raw_encoded_bytes = raw.len();
             let (body, enc) = compress_outbound(&cfg.compression, Bytes::from(raw));
             Some(EncodedHttpBatch {
                 uri: append_path_if_missing(&cfg.endpoint, "/_bulk"),
@@ -207,6 +408,7 @@ pub fn encode_http_destination_batch_with_uid(
                 content_encoding: enc,
                 extra_header: None,
                 body,
+                raw_encoded_bytes,
                 event_count: logs.len(),
             })
         }
@@ -215,6 +417,7 @@ pub fn encode_http_destination_batch_with_uid(
             if count == 0 {
                 return None;
             }
+            let raw_encoded_bytes = raw.len();
             let (body, enc) = compress_outbound(&cfg.compression, Bytes::from(raw));
             Some(EncodedHttpBatch {
                 uri: append_path_if_missing(&cfg.endpoint, "/_bulk"),
@@ -222,6 +425,7 @@ pub fn encode_http_destination_batch_with_uid(
                 content_encoding: enc,
                 extra_header: None,
                 body,
+                raw_encoded_bytes,
                 event_count: count,
             })
         }
@@ -231,6 +435,7 @@ pub fn encode_http_destination_batch_with_uid(
                 return None;
             }
             let raw = encode_loki_push_json(&logs);
+            let raw_encoded_bytes = raw.len();
             let (body, enc) = compress_outbound(&cfg.compression, Bytes::from(raw));
             Some(EncodedHttpBatch {
                 uri: append_path_if_missing(&cfg.endpoint, "/loki/api/v1/push"),
@@ -238,6 +443,7 @@ pub fn encode_http_destination_batch_with_uid(
                 content_encoding: enc,
                 extra_header: None,
                 body,
+                raw_encoded_bytes,
                 event_count: logs.len(),
             })
         }
@@ -264,6 +470,7 @@ pub fn encode_http_destination_batch_with_uid(
                         "application/x-ndjson",
                     )
                 };
+            let raw_encoded_bytes = raw_bytes.len();
             let (body, enc) = compress_outbound(&cfg.compression, Bytes::from(raw_bytes));
             let base = cfg.endpoint.trim_end_matches('/');
             let uri = if base.contains("query=") {
@@ -288,6 +495,7 @@ pub fn encode_http_destination_batch_with_uid(
                 content_encoding: enc,
                 extra_header: None,
                 body,
+                raw_encoded_bytes,
                 event_count: logs.len(),
             })
         }
@@ -297,6 +505,7 @@ pub fn encode_http_destination_batch_with_uid(
                 return None;
             }
             let wr = encode_prom_write_request(&mets);
+            let raw_encoded_bytes = wr.len();
             let body = Bytes::from(snappy_compress(&wr));
             Some(EncodedHttpBatch {
                 uri: append_path_if_missing(&cfg.endpoint, "/api/v1/write"),
@@ -304,6 +513,7 @@ pub fn encode_http_destination_batch_with_uid(
                 content_encoding: Some("snappy"),
                 extra_header: Some(("x-prometheus-remote-write-version", "0.1.0")),
                 body,
+                raw_encoded_bytes,
                 event_count: mets.len(),
             })
         }
@@ -320,12 +530,14 @@ pub fn encode_http_destination_batch_with_uid(
             let stream = resolve_log_template(raw_stream, &logs[0], "hallow-stream");
             let raw =
                 crate::sources::cloud_streams::encode_kinesis_put_records_json(&stream, &logs);
+            let raw_encoded_bytes = raw.len();
             Some(EncodedHttpBatch {
                 uri: cfg.endpoint.clone(),
                 content_type: "application/x-amz-json-1.1",
                 content_encoding: None,
                 extra_header: Some(("x-amz-target", "Kinesis_20131202.PutRecords")),
                 body: Bytes::from(raw),
+                raw_encoded_bytes,
                 event_count: logs.len(),
             })
         }
@@ -335,6 +547,7 @@ pub fn encode_http_destination_batch_with_uid(
                 return None;
             }
             let raw = crate::sources::cloud_streams::encode_pubsub_publish_json(&logs);
+            let raw_encoded_bytes = raw.len();
             let (body, enc) = compress_outbound(&cfg.compression, Bytes::from(raw));
             Some(EncodedHttpBatch {
                 uri: cfg.endpoint.clone(),
@@ -342,6 +555,7 @@ pub fn encode_http_destination_batch_with_uid(
                 content_encoding: enc,
                 extra_header: None,
                 body,
+                raw_encoded_bytes,
                 event_count: logs.len(),
             })
         }
@@ -351,6 +565,7 @@ pub fn encode_http_destination_batch_with_uid(
                 return None;
             }
             let raw = crate::sources::cloud_streams::encode_event_hubs_batch_json(&logs);
+            let raw_encoded_bytes = raw.len();
             let (body, enc) = compress_outbound(&cfg.compression, Bytes::from(raw));
             Some(EncodedHttpBatch {
                 uri: cfg.endpoint.clone(),
@@ -358,6 +573,7 @@ pub fn encode_http_destination_batch_with_uid(
                 content_encoding: enc,
                 extra_header: None,
                 body,
+                raw_encoded_bytes,
                 event_count: logs.len(),
             })
         }
@@ -379,12 +595,14 @@ pub fn encode_http_destination_batch_with_uid(
             };
             let stream = resolve_log_template(raw_stream, &logs[0], "hallow-events");
             let raw = encode_cloudwatch_put_log_events_json(&group, &stream, &logs);
+            let raw_encoded_bytes = raw.len();
             Some(EncodedHttpBatch {
                 uri: resolve_cloudwatch_logs_endpoint(cfg),
                 content_type: "application/x-amz-json-1.1",
                 content_encoding: None,
                 extra_header: Some(("x-amz-target", "Logs_20140328.PutLogEvents")),
                 body: Bytes::from(raw),
+                raw_encoded_bytes,
                 event_count: logs.len(),
             })
         }
@@ -395,6 +613,7 @@ pub fn encode_http_destination_batch_with_uid(
             }
             let log_name = resolve_gcp_log_name(cfg);
             let raw = encode_gcp_logging_entries_json(&log_name, &logs);
+            let raw_encoded_bytes = raw.len();
             let (body, enc) = compress_outbound(&cfg.compression, Bytes::from(raw));
             let uri = if cfg.endpoint.trim().is_empty() {
                 "https://logging.googleapis.com/v2/entries:write".to_owned()
@@ -407,6 +626,7 @@ pub fn encode_http_destination_batch_with_uid(
                 content_encoding: enc,
                 extra_header: None,
                 body,
+                raw_encoded_bytes,
                 event_count: logs.len(),
             })
         }
@@ -415,6 +635,7 @@ pub fn encode_http_destination_batch_with_uid(
             if count == 0 {
                 return None;
             }
+            let raw_encoded_bytes = raw.len();
             let (body, enc) = compress_outbound(&cfg.compression, Bytes::from(raw));
             Some(EncodedHttpBatch {
                 uri: cfg.endpoint.trim().to_owned(),
@@ -422,6 +643,7 @@ pub fn encode_http_destination_batch_with_uid(
                 content_encoding: enc,
                 extra_header: None,
                 body,
+                raw_encoded_bytes,
                 event_count: count,
             })
         }
@@ -438,6 +660,7 @@ pub fn encode_http_destination_batch_with_uid(
                 return None;
             }
             let raw = encode_cloud_or_alert_json(cfg.kind, &logs, &cfg.index);
+            let raw_encoded_bytes = raw.len();
             let (body, enc) = compress_outbound(&cfg.compression, Bytes::from(raw));
             Some(EncodedHttpBatch {
                 uri: cfg.endpoint.clone(),
@@ -445,6 +668,7 @@ pub fn encode_http_destination_batch_with_uid(
                 content_encoding: enc,
                 extra_header: None,
                 body,
+                raw_encoded_bytes,
                 event_count: logs.len(),
             })
         }
@@ -1015,6 +1239,75 @@ pub fn parse_splunk_ack_status(body: &[u8], ack_id: u64) -> Option<bool> {
     result
 }
 
+/// Encode one or more `(batch_uid, otlp_payload)` items as Splunk HEC NDJSON, hashing each
+/// item with its own `(batch_uid, local_record_idx)` so splitting a combined batch preserves
+/// bit-for-bit identical `fields.hallow_event_id` values for every event.
+pub fn encode_splunk_hec_ndjson_from_items(items: &[(u64, Bytes)], index: &str) -> (String, usize) {
+    let dynamic_idx = crate::expr::has_template_vars(index);
+    let total_in: usize = items.iter().map(|(_, p)| p.len()).sum();
+    let mut out = String::with_capacity(total_in.saturating_mul(2).max(256));
+    let mut total_count = 0usize;
+
+    for (batch_uid, otlp_payload) in items {
+        let mut local_idx = 0usize;
+        let _ = scan_export_logs_request(otlp_payload, |rec| {
+            let idx = local_idx;
+            local_idx += 1;
+            total_count += 1;
+            let ts_ns = if rec.time_unix_nano > 0 {
+                rec.time_unix_nano
+            } else {
+                rec.observed_time_unix_nano
+            };
+            let svc = if rec.service_name.is_empty() {
+                "unknown".to_owned()
+            } else {
+                String::from_utf8_lossy(rec.service_name).into_owned()
+            };
+            let sev_text = if rec.severity_text.is_empty() {
+                severity_num_to_text(rec.severity_number).to_owned()
+            } else {
+                String::from_utf8_lossy(rec.severity_text).into_owned()
+            };
+            let body = String::from_utf8_lossy(rec.body);
+            let explicit_id = extract_otlp_log_attributes(rec.raw_log_record)
+                .into_iter()
+                .find(|(k, v)| (k == "hallow_event_id" || k == "event.id") && !v.trim().is_empty())
+                .map(|(_, v)| v);
+            let event_id = explicit_id.unwrap_or_else(|| {
+                stable_splunk_event_id(*batch_uid, idx, ts_ns, rec.severity_number, &svc, &body)
+            });
+
+            #[allow(clippy::cast_precision_loss)]
+            let time_sec = (ts_ns as f64) / 1_000_000_000.0;
+            let _ = write!(out, "{{\"time\":{time_sec:.3},\"source\":");
+            push_json_str(&mut out, &svc);
+            out.push_str(",\"sourcetype\":\"hallow\",\"index\":");
+            if dynamic_idx {
+                let resolved = crate::expr::interpolate_template(
+                    index,
+                    |k| match k {
+                        "service" | "service.name" => Some(svc.as_str()),
+                        "severity" | "level" => Some(sev_text.as_str()),
+                        _ => None,
+                    },
+                    "hallow-logs",
+                );
+                push_json_str(&mut out, &resolved);
+            } else {
+                push_json_str(&mut out, index);
+            }
+            out.push_str(",\"fields\":{\"hallow_event_id\":");
+            push_json_str(&mut out, &event_id);
+            out.push_str("},\"event\":");
+            push_json_str(&mut out, &body);
+            out.push_str("}\n");
+        });
+    }
+
+    (out, total_count)
+}
+
 /// Encode OTLP log wire bytes as Splunk HEC NDJSON including a stable indexed
 /// `fields.hallow_event_id` for duplicate detection and `| dedup hallow_event_id` in Splunk.
 pub fn encode_splunk_hec_ndjson_from_otlp(
@@ -1022,64 +1315,7 @@ pub fn encode_splunk_hec_ndjson_from_otlp(
     index: &str,
     batch_uid: u64,
 ) -> (String, usize) {
-    let dynamic_idx = crate::expr::has_template_vars(index);
-    let mut out = String::with_capacity(otlp_payload.len().saturating_mul(2).max(256));
-    let mut count = 0usize;
-
-    let _ = scan_export_logs_request(otlp_payload, |rec| {
-        let idx = count;
-        count += 1;
-        let ts_ns = if rec.time_unix_nano > 0 {
-            rec.time_unix_nano
-        } else {
-            rec.observed_time_unix_nano
-        };
-        let svc = if rec.service_name.is_empty() {
-            "unknown".to_owned()
-        } else {
-            String::from_utf8_lossy(rec.service_name).into_owned()
-        };
-        let sev_text = if rec.severity_text.is_empty() {
-            severity_num_to_text(rec.severity_number).to_owned()
-        } else {
-            String::from_utf8_lossy(rec.severity_text).into_owned()
-        };
-        let body = String::from_utf8_lossy(rec.body);
-        let explicit_id = extract_otlp_log_attributes(rec.raw_log_record)
-            .into_iter()
-            .find(|(k, v)| (k == "hallow_event_id" || k == "event.id") && !v.trim().is_empty())
-            .map(|(_, v)| v);
-        let event_id = explicit_id.unwrap_or_else(|| {
-            stable_splunk_event_id(batch_uid, idx, ts_ns, rec.severity_number, &svc, &body)
-        });
-
-        #[allow(clippy::cast_precision_loss)]
-        let time_sec = (ts_ns as f64) / 1_000_000_000.0;
-        let _ = write!(out, "{{\"time\":{time_sec:.3},\"source\":");
-        push_json_str(&mut out, &svc);
-        out.push_str(",\"sourcetype\":\"hallow\",\"index\":");
-        if dynamic_idx {
-            let resolved = crate::expr::interpolate_template(
-                index,
-                |k| match k {
-                    "service" | "service.name" => Some(svc.as_str()),
-                    "severity" | "level" => Some(sev_text.as_str()),
-                    _ => None,
-                },
-                "hallow-logs",
-            );
-            push_json_str(&mut out, &resolved);
-        } else {
-            push_json_str(&mut out, index);
-        }
-        out.push_str(",\"fields\":{\"hallow_event_id\":");
-        push_json_str(&mut out, &event_id);
-        out.push_str("},\"event\":");
-        push_json_str(&mut out, &body);
-        out.push_str("}\n");
-    });
-
-    (out, count)
+    encode_splunk_hec_ndjson_from_items(&[(batch_uid, Bytes::copy_from_slice(otlp_payload))], index)
 }
 
 /// Encode logs as Splunk HEC NDJSON (`{"time":...,"source":...,"sourcetype":...,"index":...,"fields":{"hallow_event_id":...},"event":...}`).
@@ -2926,6 +3162,7 @@ mod tests {
             content_encoding: None,
             extra_header: None,
             body: Bytes::from_static(b"{}"),
+            raw_encoded_bytes: 2,
             event_count: 1,
         };
         assert!(matches!(
@@ -4725,5 +4962,306 @@ mod tests {
         }
 
         srv.abort();
+    }
+
+    #[test]
+    #[allow(clippy::too_many_lines)]
+    fn every_capped_vendor_splits_oversized_encoded_batches_under_hard_cap() {
+        use crate::destinations::wire_sinks::{
+            encode_kafka_batches_within_cap, split_nats_logs_within_cap,
+        };
+
+        let pseudo_ascii = |mut state: u64, len: usize| -> Vec<u8> {
+            let mut out = Vec::with_capacity(len);
+            for _ in 0..len {
+                state = state.wrapping_add(0x9E37_79B9_7F4A_7C15);
+                let mut z = state;
+                z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+                z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+                z ^= z >> 31;
+                out.push(b'!' + u8::try_from(z % 90).unwrap_or(0));
+            }
+            out
+        };
+
+        let make_log_item = |uid: u64, n_recs: usize, body_len: usize| -> (u64, Bytes) {
+            let mut enc = OtlpLogBatchEncoder::new("cap-test");
+            for i in 0..n_recs {
+                let body = pseudo_ascii(uid.wrapping_mul(100_003).wrapping_add(i as u64), body_len);
+                enc.push_record(
+                    b"svc-cap",
+                    1_700_000_000_000_000_000 + (i as u64),
+                    9,
+                    b"INFO",
+                    &body,
+                    &[],
+                );
+            }
+            (uid, enc.finish().unwrap().0)
+        };
+
+        let make_metric_item = |uid: u64, n_pts: usize, label_len: usize| -> (u64, Bytes) {
+            let mut mets = Vec::with_capacity(n_pts);
+            for i in 0..n_pts {
+                let pad_bytes =
+                    pseudo_ascii(uid.wrapping_mul(100_019).wrapping_add(i as u64), label_len);
+                let pad = String::from_utf8(pad_bytes).unwrap();
+                mets.push(ExtractedMetric {
+                    name: format!("metric_series_{uid}_{i}"),
+                    service_name: "svc-metrics".to_owned(),
+                    timestamp_ns: 1_700_000_000_000_000_000 + (i as u64) * 1_000_000_000,
+                    value: f64::from(u32::try_from(i).unwrap_or(0)) + 1.5,
+                    is_sum: false,
+                    labels: vec![("pad".to_owned(), pad)],
+                });
+            }
+            (uid, encode_extracted_metrics_otlp(&mets))
+        };
+
+        let mut tested_capped = 0usize;
+        for &kind in DestinationKind::all_variants() {
+            let Some(cap) = kind.vendor_payload_cap() else {
+                continue;
+            };
+            tested_capped += 1;
+
+            // Verify default pre-encoding byte limit is strictly below the vendor hard cap.
+            let defaults = kind.default_batch_limits();
+            assert!(
+                defaults.max_bytes <= cap.max_uncompressed_bytes,
+                "{}: default_batch_limits().max_bytes ({}) > vendor cap ({})",
+                kind.as_str(),
+                defaults.max_bytes,
+                cap.max_uncompressed_bytes
+            );
+
+            match kind {
+                DestinationKind::Kafka => {
+                    let item = make_log_item(1, 200, 8 * 1024);
+                    let logs = extract_otlp_logs(&item.1);
+                    let chunks = encode_kafka_batches_within_cap(&logs, "none");
+                    assert!(chunks.len() >= 2, "kafka must split >1MiB batch");
+                    let total_ev: usize = chunks.iter().map(|(n, _)| *n).sum();
+                    assert_eq!(total_ev, logs.len());
+                    for (_, wire) in &chunks {
+                        assert!(wire.len() <= cap.max_wire_bytes, "kafka chunk > 1MiB");
+                    }
+                }
+                DestinationKind::Nats => {
+                    let item = make_log_item(2, 200, 8 * 1024);
+                    let logs = extract_otlp_logs(&item.1);
+                    let chunks = split_nats_logs_within_cap("hallow.events", &logs);
+                    assert!(chunks.len() >= 2, "nats must split >1MiB batch");
+                    let total_ev: usize = chunks.iter().map(|(n, _)| *n).sum();
+                    assert_eq!(total_ev, logs.len());
+                    for (_, wire) in &chunks {
+                        assert!(wire.len() <= cap.max_wire_bytes, "nats chunk > 1MiB");
+                    }
+                }
+                DestinationKind::DatadogSeries | DestinationKind::PromRemoteWrite => {
+                    // Build metrics items whose uncompressed/wire encoded size exceeds vendor cap.
+                    let target = cap.max_wire_bytes.min(cap.max_uncompressed_bytes);
+                    let per_item_pts = 80;
+                    let label_len = (target / (per_item_pts * 3)).max(256);
+                    let items: Vec<(u64, Bytes)> = (0..6u64)
+                        .map(|u| make_metric_item(100 + u, per_item_pts, label_len))
+                        .collect();
+                    let cfg = DestinationConfig {
+                        name: kind.as_str().to_owned(),
+                        kind,
+                        endpoint: "http://127.0.0.1:9999".to_owned(),
+                        compression: "none".to_owned(),
+                        ..Default::default()
+                    };
+                    let unsplit =
+                        encode_http_destination_batch_from_items(&cfg, DestSignal::Metrics, &items)
+                            .unwrap();
+                    assert!(
+                        unsplit.exceeds_vendor_cap(kind),
+                        "{}: test setup should exceed vendor cap (raw={}, wire={}, cap={:?})",
+                        kind.as_str(),
+                        unsplit.raw_encoded_bytes,
+                        unsplit.body.len(),
+                        cap
+                    );
+                    let split =
+                        encode_http_batches_within_vendor_cap(&cfg, DestSignal::Metrics, &items);
+                    assert!(
+                        split.len() >= 2,
+                        "{}: expected split into >=2 batches",
+                        kind.as_str()
+                    );
+                    let total_ev: usize = split.iter().map(|b| b.event_count).sum();
+                    assert_eq!(total_ev, 6 * per_item_pts);
+                    for b in &split {
+                        assert!(
+                            !b.exceeds_vendor_cap(kind),
+                            "{}: split batch still exceeds cap (raw={}, wire={}, cap={:?})",
+                            kind.as_str(),
+                            b.raw_encoded_bytes,
+                            b.body.len(),
+                            cap
+                        );
+                    }
+                    // Also verify DatadogSeries enforces its stricter 512 KiB compressed wire cap.
+                    if kind == DestinationKind::DatadogSeries {
+                        let gz_items: Vec<(u64, Bytes)> = (0..4u64)
+                            .map(|u| make_metric_item(900 + u, 40, 6_000))
+                            .collect();
+                        let gz_cfg = DestinationConfig {
+                            name: "dd_series_gz".to_owned(),
+                            kind,
+                            endpoint: "http://127.0.0.1:9999".to_owned(),
+                            compression: "gzip".to_owned(),
+                            ..Default::default()
+                        };
+                        let gz_unsplit = encode_http_destination_batch_from_items(
+                            &gz_cfg,
+                            DestSignal::Metrics,
+                            &gz_items,
+                        )
+                        .unwrap();
+                        assert!(gz_unsplit.body.len() > 512 * 1024);
+                        assert!(gz_unsplit.exceeds_vendor_cap(kind));
+                        let gz_split = encode_http_batches_within_vendor_cap(
+                            &gz_cfg,
+                            DestSignal::Metrics,
+                            &gz_items,
+                        );
+                        assert!(gz_split.len() >= 2);
+                        for b in &gz_split {
+                            assert!(b.body.len() <= 512 * 1024);
+                            assert!(!b.exceeds_vendor_cap(kind));
+                        }
+                    }
+                }
+                DestinationKind::Slack | DestinationKind::Pagerduty => {
+                    // Alert webhooks summarize logs[0] with max_records = 100 hard cap.
+                    let items: Vec<(u64, Bytes)> =
+                        (0..4u64).map(|u| make_log_item(200 + u, 40, 64)).collect();
+                    let cfg = DestinationConfig {
+                        name: kind.as_str().to_owned(),
+                        kind,
+                        endpoint: "http://127.0.0.1:9999".to_owned(),
+                        ..Default::default()
+                    };
+                    let unsplit =
+                        encode_http_destination_batch_from_items(&cfg, DestSignal::Logs, &items)
+                            .unwrap();
+                    assert!(unsplit.exceeds_vendor_cap(kind));
+                    let split =
+                        encode_http_batches_within_vendor_cap(&cfg, DestSignal::Logs, &items);
+                    assert!(
+                        split.len() >= 2,
+                        "{}: expected record-cap split",
+                        kind.as_str()
+                    );
+                    assert_eq!(split.iter().map(|b| b.event_count).sum::<usize>(), 160);
+                    for b in &split {
+                        assert!(!b.exceeds_vendor_cap(kind));
+                    }
+                }
+                _ => {
+                    // Build 4 combined log items whose encoded payload exceeds cap.max_uncompressed_bytes.
+                    let per_item_recs = 20usize;
+                    let body_len = (cap.max_uncompressed_bytes / (per_item_recs * 3)).max(1024);
+                    let items: Vec<(u64, Bytes)> = (0..4u64)
+                        .map(|u| make_log_item(300 + u, per_item_recs, body_len))
+                        .collect();
+                    // Enable gzip on DatadogLogs/Cloudwatch/etc. to prove uncompressed cap is STILL enforced!
+                    let comp = if kind == DestinationKind::DatadogLogs {
+                        "gzip"
+                    } else {
+                        "none"
+                    };
+                    let cfg = DestinationConfig {
+                        name: kind.as_str().to_owned(),
+                        kind,
+                        endpoint: "http://127.0.0.1:9999".to_owned(),
+                        index: "bench-idx".to_owned(),
+                        topic: "bench-stream".to_owned(),
+                        compression: comp.to_owned(),
+                        ..Default::default()
+                    };
+                    let unsplit =
+                        encode_http_destination_batch_from_items(&cfg, DestSignal::Logs, &items)
+                            .unwrap();
+                    assert!(
+                        unsplit.exceeds_vendor_cap(kind),
+                        "{}: unsplit raw={} wire={} should exceed {:?}",
+                        kind.as_str(),
+                        unsplit.raw_encoded_bytes,
+                        unsplit.body.len(),
+                        cap
+                    );
+                    let split =
+                        encode_http_batches_within_vendor_cap(&cfg, DestSignal::Logs, &items);
+                    assert!(
+                        split.len() >= 2,
+                        "{}: expected split into >=2 batches",
+                        kind.as_str()
+                    );
+                    for b in &split {
+                        assert!(
+                            !b.exceeds_vendor_cap(kind),
+                            "{}: emitted batch exceeded cap (raw={}, wire={}, ev={}, cap={:?})",
+                            kind.as_str(),
+                            b.raw_encoded_bytes,
+                            b.body.len(),
+                            b.event_count,
+                            cap
+                        );
+                    }
+                    if kind == DestinationKind::OtlpGrpc {
+                        let total_ev: usize = split
+                            .iter()
+                            .map(|b| extract_otlp_logs(&b.body[5..]).len())
+                            .sum();
+                        assert_eq!(
+                            total_ev,
+                            4 * per_item_recs,
+                            "otlp_grpc event count conserved"
+                        );
+                    } else {
+                        let total_ev: usize = split.iter().map(|b| b.event_count).sum();
+                        assert_eq!(
+                            total_ev,
+                            4 * per_item_recs,
+                            "{}: event count conserved",
+                            kind.as_str()
+                        );
+                    }
+                    // For SplunkHec, also verify every single hallow_event_id is identical after splitting!
+                    if kind == DestinationKind::SplunkHec {
+                        let extract_ids = |raw: &[u8]| -> Vec<String> {
+                            String::from_utf8_lossy(raw)
+                                .lines()
+                                .filter_map(|line| {
+                                    let marker = "\"hallow_event_id\":\"";
+                                    let pos = line.find(marker)?;
+                                    let rest = &line[pos + marker.len()..];
+                                    let end = rest.find('"')?;
+                                    Some(rest[..end].to_owned())
+                                })
+                                .collect()
+                        };
+                        let unsplit_ids = extract_ids(&unsplit.body);
+                        let mut split_ids = Vec::new();
+                        for b in &split {
+                            split_ids.extend(extract_ids(&b.body));
+                        }
+                        assert_eq!(unsplit_ids.len(), 4 * per_item_recs);
+                        assert_eq!(
+                            unsplit_ids, split_ids,
+                            "SplunkHec cap split must preserve bit-for-bit identical hallow_event_id"
+                        );
+                    }
+                }
+            }
+        }
+        assert_eq!(
+            tested_capped, 23,
+            "expected all 23 capped DestinationKind variants to be tested"
+        );
     }
 }

@@ -237,11 +237,11 @@ export function ReferencePage() {
               <td>Stays safely below standard 4 MiB gRPC / Loki distributor request ceilings.</td>
             </tr>
             <tr>
-              <th scope="row"><code>cloudwatch_logs</code>, <code>event_hubs</code>, <code>azure_monitor</code></th>
+              <th scope="row"><code>cloudwatch_logs</code>, <code>event_hubs</code>, <code>azure_monitor</code>, <code>sentinel</code></th>
               <td><code>1,000</code></td>
               <td><code>768 KiB</code></td>
               <td><code>500 ms</code></td>
-              <td>Hard 1 MiB API payload limit across CloudWatch <code>PutLogEvents</code> and Azure ingestion.</td>
+              <td>Hard 1 MiB API payload limit across CloudWatch <code>PutLogEvents</code>, Azure Monitor, and Sentinel DCR.</td>
             </tr>
             <tr>
               <th scope="row"><code>kinesis</code></th>
@@ -260,9 +260,9 @@ export function ReferencePage() {
             <tr>
               <th scope="row"><code>slack</code>, <code>pagerduty</code>, <code>webhook</code></th>
               <td><code>100</code></td>
-              <td><code>256 KiB</code></td>
+              <td><code>192–256 KiB</code></td>
               <td><code>250 ms</code></td>
-              <td>Tight webhook payload limits and fast alert delivery.</td>
+              <td>Tight webhook payload limits (Slack 256 KiB, PagerDuty 512 KiB) and fast alert delivery. Encoded payloads are checked against every vendor hard cap and split automatically; HTTP <code>400</code>/<code>413</code> on combined batches binary-splits down to original batches while keeping <code>hallow_event_id</code> stable.</td>
             </tr>
           </tbody>
         </DataTable>
