@@ -5693,6 +5693,7 @@ concurrency = 2
 queue_capacity = 2048
 max_queue_bytes = 33554432
 max_retries = 2
+batch_max_wait_ms = 50
 
 [[destinations.destinations]]
 name = "dest_splunk_hec"
@@ -5702,6 +5703,7 @@ concurrency = 2
 queue_capacity = 2048
 max_queue_bytes = 33554432
 max_retries = 2
+batch_max_wait_ms = 50
 
 [[destinations.routes]]
 name = "mixed_fanout_2way"
