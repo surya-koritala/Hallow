@@ -20,15 +20,15 @@
 
 ---
 
-**Hallow** is a single **~21 MiB** Rust telemetry router (`~35 MB` Distroless image) that sits in front of any SIEM, observability backend, or object-storage data lake. The `hallow` crate enforces `#![forbid(unsafe_code)]`; the default build links native C/assembly dependencies via `zstd-sys`, `libmimalloc-sys`, `ring`, and `aws-lc-sys`. It ingests logs, metrics, and traces from 31+ protocols, cuts hot vendor spend up to **95%** via tail sampling, cardinality quarantine, and Drain log folding, and writes PII-masked Zstd Parquet archives to S3, GCS, or Azure.
+**Hallow** is a single **~21 MiB** Rust telemetry router (`~35 MB` Distroless image) that sits in front of any SIEM, observability backend, or object-storage data lake. The `hallow` crate enforces `#![forbid(unsafe_code)]`; the default build links native C/assembly dependencies via `zstd-sys`, `libmimalloc-sys`, `ring`, and `aws-lc-sys`. It ingests logs, metrics, and traces from 31+ protocols, cuts trace volume up to **95%** via tail sampling (plus cardinality quarantine and Drain log folding), and writes PII-masked Zstd Parquet archives to S3, GCS, or Azure.
 
 ### Delivery & Archival Guarantees by Mode
 
 | Subsystem | Default Mode | Behavior & Trade-offs |
 | :--- | :--- | :--- |
 | **Destinations (`[destinations]`)** | `wal_mode = "off"`, `on_backpressure = "block"` | Without WAL, DLQ, or failover, a batch that exhausts `max_retries` during a downstream outage is dropped, counted in `hallow_dest_dropped_events_total`, and logged (`dest_events_dropped` + startup warning `dest_no_durability_fallback`). Enable `wal_mode = "on_backpressure"` or `"always"` with `wal_sync_mode = "fsync"` for at-least-once disk spooling across outages and crashes. |
-| **Cold Archive (`[cold_tap]`)** | `archive_raw = false`, `on_backpressure = "block"` | Masks PII across logs, traces, and metrics (including `raw_otlp_*` columns) before Parquet encoding (`archive_raw = true` is opt-in with startup warning). In `"block"` mode, Hallow pushes back on HTTP (`429`), gRPC (`RESOURCE_EXHAUSTED`), and TCP senders when full and spools failed S3/GCS/Azure uploads to `spool_dir`. Opt-in `"drop"` counts lost events in `hallow_cold_tap_dropped_events_total` with rate-limited logs. |
-| **Sources (`[sources.*]`)** | TCP/HTTP pushback · UDP lossy | TCP/stream sources pause socket reads under backpressure (bounded 250 ms shutdown drain logs/counts any leftover events); HTTP push sources return `429`/`503`. UDP/datagram sources cannot push back and count lost events in `hallow_source_backpressure_dropped_events_total` with rate-limited `source_events_dropped` error logs. |
+| **Cold Archive (`[cold_tap]`)** | `archive_raw = false`, `on_backpressure = "block"` | Masks PII across logs, traces, and metrics (including `raw_otlp_*` columns) before Parquet encoding (`archive_raw = true` is opt-in with startup warning). In `"block"` mode, Hallow pushes back on HTTP (`429`), gRPC (`RESOURCE_EXHAUSTED`), and TCP senders when full and spools failed S3/GCS/Azure uploads to `spool_dir`; **without `spool_dir`, `"block"` mode pushes back on all ingestion during an S3/GCS/Azure outage until storage recovers**. Opt-in `"drop"` counts lost events in `hallow_cold_tap_dropped_events_total` with rate-limited logs. |
+| **Sources (`[sources.*]`)** | TCP/HTTP pushback · UDP & local pull caveats | TCP/stream sources pause socket reads under backpressure (bounded 250 ms shutdown drain logs/counts any leftover events); HTTP push sources return `429`/`503`. UDP/datagram sources cannot push back and count lost events in `hallow_source_backpressure_dropped_events_total` with rate-limited `source_events_dropped` error logs. File, `journald`, `evtx`, and `k8s_events` sources can lose data when the ingestion queue is full. |
 
 ---
 
@@ -36,7 +36,9 @@
 
 ### Sustained Delivered Throughput (60 s+, Verified Delivery)
 
-Until our own updated multi-size AWS EC2 delivered-throughput suite runs, the primary head-to-head sustained result below is the **independent 2-core benchmark from [Issue #35](https://github.com/surya-koritala/Hallow/issues/35)** (x86_64 Linux 6.12, 2 pinned cores per router, TCP syslog `184.5 B/line` → email PII masking → **identical HTTP NDJSON output format** on both sides, 60 s sustained, median of 3 runs):
+Two 2-core sustained delivered runs (TCP syslog in → email PII masking → **identical HTTP JSON output format** on both sides, 60 s sustained, median of 3 runs, `0.00%` event loss and `0` PII leaks):
+1. **Independent benchmark ([Issue #35](https://github.com/surya-koritala/Hallow/issues/35)):** bare-metal/VM x86_64 Linux 6.12, 2 pinned cores per router, `184.5 B/line`, HTTP NDJSON out.
+2. **Local Docker run ([repro script](benchmarks/repro_reviewer_2core_tcp_mask_http.sh) · [raw results & summary](benchmarks/results/raw/reviewer-2core-tcp-mask-http/summary.md)):** local ARM64 Docker (`aarch64 7.0.14-linuxkit`, `cpuset=0,1`, `memory=2g`), `160.0 B/line`, HTTP JSON array out, rotated order, sink-confirmed completion timer.
 
 <p align="center">
   <picture>
@@ -46,13 +48,15 @@ Until our own updated multi-size AWS EC2 delivered-throughput suite runs, the pr
   </picture>
 </p>
 
-| Engine | Delivered (ev/s, med) | CPU-s / 1M Events | Peak RSS | Event Loss | Relative vs Vector |
-| :--- | ---: | ---: | ---: | ---: | :--- |
-| **Hallow `v0.27.0`** | **347k ev/s** | **4.90 CPU-s/M** | 228 MiB | 0.00% | **1.36×** delivered · **1.39×** less CPU · **1.32× more RAM** |
-| **Vector `0.64.0`** | 255k ev/s | 6.81 CPU-s/M | **173 MiB** | 0.00% | baseline (lower peak RSS) |
+| Run & Environment | Engine | Delivered (ev/s, med) | CPU-s / 1M Events | Peak Memory | Event Loss | Relative vs Vector |
+| :--- | :--- | ---: | ---: | ---: | ---: | :--- |
+| **Independent ([Issue #35](https://github.com/surya-koritala/Hallow/issues/35), x86_64 Linux, 2 cores)** | **Hallow `v0.27.0`** | **347k ev/s** | **4.90 CPU-s/M** | 228 MiB RSS | 0.00% | **1.36×** delivered · **1.39×** less CPU · **1.32× more RAM** |
+| **Independent ([Issue #35](https://github.com/surya-koritala/Hallow/issues/35), x86_64 Linux, 2 cores)** | **Vector `0.64.0`** | 255k ev/s | 6.81 CPU-s/M | **173 MiB RSS** | 0.00% | baseline (lower peak RSS) |
+| **Local Docker run (ARM64 `linuxkit`, 2 cores · [summary](benchmarks/results/raw/reviewer-2core-tcp-mask-http/summary.md))** | **Hallow `v0.27.0`** | **551k ev/s** (`528k–588k`) | **3.62 CPU-s/M** | **184.1 MiB** cgroup (`141.6 MiB` VmHWM) | 0.00% | **1.30×** delivered · **1.28×** less CPU · `0.83×` cgroup RAM |
+| **Local Docker run (ARM64 `linuxkit`, 2 cores · [summary](benchmarks/results/raw/reviewer-2core-tcp-mask-http/summary.md))** | **Vector `0.64.0`** | 424k ev/s (`303k–432k`) | 4.64 CPU-s/M | 222.0 MiB cgroup (`211.7 MiB` VmHWM) | 0.00% | baseline (local Docker run) |
 
 **Where Hallow is worse (trade-offs):**
-- **Memory vs Vector:** Hallow used **1.32× more peak RSS** (`228 MiB` vs `173 MiB`) in the independent 2-core sustained test ([Issue #35](https://github.com/surya-koritala/Hallow/issues/35)), and `332 MiB` vs `299 MiB` in the `v0.15` 14 GiB cgroup run.
+- **Memory vs Vector:** Hallow used **1.32× more peak RSS** (`228 MiB` vs `173 MiB`) in the independent x86_64 2-core sustained test ([Issue #35](https://github.com/surya-koritala/Hallow/issues/35)), and `332 MiB` vs `299 MiB` in the `v0.15` 14 GiB cgroup run.
 - **Footprint vs Fluent Bit:** Fluent Bit has a smaller Linux binary (`~13–15 MiB` vs Hallow's `~21–24 MiB`) and lower idle/edge VmRSS on minimal log forwarding (`34.5 MiB` vs `37.1 MiB` in `v0.23` `MemoryMax=512M`).
 
 **Sustained Soak, Durability & Hardening:**
@@ -61,7 +65,7 @@ Until our own updated multi-size AWS EC2 delivered-throughput suite runs, the pr
 - **Hardening:** `#![forbid(unsafe_code)]` in the `hallow` crate, **160M ASan `libFuzzer` runs** across 16 untrusted parsers (`0` crashes), **95%+ line coverage**, optional Linux `--features io-uring` and `--features fips` (FIPS 140-3).
 
 **Published Competitor Configs & Reproducible Suites:**
-- Published reference configs (same HTTP JSON NDJSON output format on both sides): [`benchmarks/configs/`](benchmarks/configs/README.md) ([`edge/`](benchmarks/configs/edge/), [`mixed/`](benchmarks/configs/mixed/)).
+- Published reference configs (same HTTP JSON output format on both sides): [`benchmarks/configs/`](benchmarks/configs/README.md) ([`edge/`](benchmarks/configs/edge/), [`mixed/`](benchmarks/configs/mixed/)) · 2-core local Docker repro: [`benchmarks/repro_reviewer_2core_tcp_mask_http.sh`](benchmarks/repro_reviewer_2core_tcp_mask_http.sh) ([raw results](benchmarks/results/raw/reviewer-2core-tcp-mask-http/)).
 - Sustained delivered scripts (awaiting AWS run): [`run_mixed_delivered_shootout.sh`](benchmarks/aws/run_mixed_delivered_shootout.sh) · [`run_v023_edge_ram_shootout.sh`](benchmarks/aws/run_v023_edge_ram_shootout.sh) · [`run_k8s_edge_sustained.sh`](benchmarks/aws/run_k8s_edge_sustained.sh) · [`run_crash_wal_durability.sh`](benchmarks/aws/run_crash_wal_durability.sh).
 
 ### Short Burst, Ingest Only (Historical Archive)

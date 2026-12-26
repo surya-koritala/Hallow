@@ -16,7 +16,7 @@ RUN cargo build --release --bin hallow \
 FROM gcr.io/distroless/static-debian12:nonroot
 
 LABEL org.opencontainers.image.title="Hallow" \
-      org.opencontainers.image.description="Ultra-fast telemetry router that cuts observability & SIEM bills up to 95%." \
+      org.opencontainers.image.description="High-throughput Rust telemetry router that cuts trace volume up to 95%." \
       org.opencontainers.image.source="https://github.com/surya-koritala/Hallow" \
       org.opencontainers.image.url="https://github.com/surya-koritala/Hallow" \
       org.opencontainers.image.licenses="Apache-2.0"

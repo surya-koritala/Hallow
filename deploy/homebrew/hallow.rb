@@ -5,7 +5,7 @@
 # Tagged GitHub Releases automatically stamp the exact release version and
 # SHA-256 checksums into the published `hallow.rb` release asset.
 class Hallow < Formula
-  desc "Ultra-fast telemetry router that cuts observability & SIEM bills up to 95%"
+  desc "High-throughput Rust telemetry router that cuts trace volume up to 95%"
   homepage "https://github.com/surya-koritala/Hallow"
   version "0.22.0"
   license "Apache-2.0"

@@ -5,7 +5,7 @@ version: "${VERSION}"
 section: net
 priority: optional
 maintainer: "Hallow Maintainers"
-description: "Ultra-fast telemetry router that cuts observability & SIEM bills up to 95%."
+description: "High-throughput Rust telemetry router that cuts trace volume up to 95%."
 homepage: "https://github.com/surya-koritala/Hallow"
 license: "Apache-2.0"
 

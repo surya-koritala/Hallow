@@ -12,7 +12,7 @@ export function QuickstartPage(props: QuickstartPageProps) {
     <article class="doc-article">
       <header class="page-hero" id="overview">
         <div class="eyebrow">Rust Telemetry Router · v0.27.0</div>
-        <h1 class="page-title">Cut observability &amp; SIEM bills up to 95% without losing a single error.</h1>
+        <h1 class="page-title">High-throughput Rust telemetry router that cuts trace volume up to 95%.</h1>
         <p class="page-lead">
           <strong>Hallow</strong> is a single <code>~21 MiB</code> Rust binary (
           <code>#![forbid(unsafe_code)]</code> in the <code>hallow</code> crate; default build links{' '}
@@ -41,14 +41,14 @@ export function QuickstartPage(props: QuickstartPageProps) {
 
         <dl class="kpi-grid" aria-label="Verified sustained delivered, soak, and hardening metrics">
           <div class="kpi-card">
-            <dt>Sustained Delivered (Issue #35)</dt>
-            <dd class="kpi-val">347k ev/s</dd>
-            <dd class="kpi-sub">1.36× Vector (255k) · 2-core 60s × 3 median · TCP→mask→HTTP NDJSON · 0% loss</dd>
+            <dt>Sustained Delivered (2-Core 60s)</dt>
+            <dd class="kpi-val">347k / 551k ev/s</dd>
+            <dd class="kpi-sub">Issue #35 x86_64: 347k vs 255k (1.36× Vector) · Local Docker ARM64: 551k vs 424k (1.30×) · 0% loss</dd>
           </div>
           <div class="kpi-card">
             <dt>CPU &amp; Memory vs Vector</dt>
-            <dd class="kpi-val">4.90 CPU-s/M</dd>
-            <dd class="kpi-sub">1.39× less CPU (vs 6.81) · 228 vs 173 MiB RSS (1.32× more RAM)</dd>
+            <dd class="kpi-val">4.90 / 3.62 CPU-s/M</dd>
+            <dd class="kpi-sub">Issue #35: 1.39× less CPU, 228 vs 173 MiB RSS (1.32× more RAM) · Local Docker: 1.28× less CPU, 184 vs 222 MiB</dd>
           </div>
           <div class="kpi-card">
             <dt>1-Hour 512 MiB Soak</dt>

@@ -1,0 +1,7 @@
+repeat	agent	version	status	sent_events	delivered_events	missing_events	email_leaks	avg_input_bytes	ingest_wall_s	delivered_wall_s	ingest_eps	delivered_eps	delivered_mb_s	cpu_s	cpu_s_per_m	peak_ram_mib	peak_rss_mib	sink_cpu_pct	loadgen_cpu_pct
+1	hallow	hallow 0.27.0 (crypto=ring, transport=tokio)	PASS	33263616	33263616	0	0	160.00	60.1123	60.3778	553358.0	550924.7	88.15	120.4611	3.6214	184.09	134.55	17.9	0.8
+1	vector	vector 0.64.0 (aarch64-unknown-linux-gnu 04f8806 2026-12-14 17:49:47.708672185)	PASS	26156288	26156288	0	0	160.00	60.2916	60.6035	433829.4	431597.2	69.06	119.1321	4.5546	222.02	213.92	14.6	0.8
+2	vector	vector 0.64.0 (aarch64-unknown-linux-gnu 04f8806 2026-12-14 17:49:47.708672185)	PASS	25609216	25609216	0	0	160.00	60.0588	60.3867	426402.6	424086.9	67.85	118.8228	4.6398	224.50	211.66	14.2	0.8
+2	hallow	hallow 0.27.0 (crypto=ring, transport=tokio)	PASS	31860224	31860224	0	0	160.00	60.0999	60.3208	530120.9	528179.8	84.51	120.4092	3.7793	186.35	141.59	17.6	0.9
+3	hallow	hallow 0.27.0 (crypto=ring, transport=tokio)	PASS	35473152	35473152	0	0	160.00	60.0846	60.2954	590386.6	588322.6	94.13	120.3684	3.3932	177.06	161.50	17.6	0.8
+3	vector	vector 0.64.0 (aarch64-unknown-linux-gnu 04f8806 2026-12-14 17:49:47.708672185)	PASS	18316032	18316032	0	0	160.00	60.0748	60.3845	304887.1	303323.5	48.53	118.1584	6.4511	212.21	197.36	13.6	1.0

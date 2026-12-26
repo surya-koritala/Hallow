@@ -86,17 +86,32 @@ export function VectorMigrationPage() {
       </section>
 
       <section class="doc-section" id="vector-benchmarks">
-        <h2>Sustained Delivered Comparison (Independent Benchmark, Issue #35)</h2>
+        <h2>Sustained Delivered Comparison (2-Core, 60 s × 3 Median)</h2>
         <p>
-          Independent 60 s × 3 median benchmark reported in{' '}
+          <strong>Independent benchmark (
           <a href={`${REPO_URL}/issues/35`} target="_blank" rel="noreferrer">
             Issue #35
-          </a>{' '}
-          (2 pinned x86_64 cores, TCP syslog in → email PII masking → HTTP NDJSON out, same output format on both
-          sides): <strong>Hallow v0.27.0</strong> delivered <strong>347k ev/s</strong> (<strong>1.36×</strong>{' '}
-          Vector&apos;s <code>255k ev/s</code>) at <strong>4.90 CPU-s/M</strong> (<strong>1.39× less CPU</strong> than
-          Vector&apos;s <code>6.81 CPU-s/M</code>), with <strong>0% loss</strong> on both sides, while using{' '}
-          <strong>1.32× more peak RSS</strong> (<code>228 MiB</code> vs Vector&apos;s <code>173 MiB</code>).
+          </a>
+          , x86_64 Linux 6.12, 2 pinned cores):</strong> TCP syslog (<code>184.5 B</code>) → email PII masking → HTTP
+          NDJSON out (same output format on both sides). <strong>Hallow v0.27.0</strong> delivered{' '}
+          <strong>347k ev/s</strong> (<strong>1.36×</strong> Vector&apos;s <code>255k ev/s</code>) at{' '}
+          <strong>4.90 CPU-s/M</strong> (<strong>1.39× less CPU</strong> than Vector&apos;s <code>6.81 CPU-s/M</code>),
+          with <strong>0% loss</strong> on both sides, while using <strong>1.32× more peak RSS</strong> (
+          <code>228 MiB</code> vs Vector&apos;s <code>173 MiB</code>).
+        </p>
+        <p>
+          <strong>Local Docker run (
+          <a href={`${REPO_URL}/blob/main/benchmarks/results/raw/reviewer-2core-tcp-mask-http/summary.md`} target="_blank" rel="noreferrer">
+            summary &amp; raw results
+          </a>
+          , ARM64 <code>linuxkit</code>, 2 pinned cores, <code>160 B</code> events):</strong>{' '}
+          <strong>Hallow v0.27.0</strong> delivered <strong>550,925 ev/s</strong> (<code>528k–588k</code>) at{' '}
+          <strong>3.62 CPU-s/M</strong> and <code>184.1 MiB</code> peak cgroup RAM (<code>141.6 MiB</code> VmHWM) vs{' '}
+          <strong>Vector 0.64.0</strong> at <strong>424,087 ev/s</strong> (<code>303k–432k</code>),{' '}
+          <code>4.64 CPU-s/M</code>, and <code>222.0 MiB</code> peak cgroup RAM (<code>211.7 MiB</code> VmHWM), with{' '}
+          <strong>0% loss</strong> and <strong>0 email leaks</strong> on both sides (<strong>1.30×</strong> delivered,{' '}
+          <strong>1.28× less CPU</strong>; reproduced with{' '}
+          <code>benchmarks/repro_reviewer_2core_tcp_mask_http.sh</code>).
         </p>
 
         <h3>Short Burst, Ingest Only (v0.15.0 AWS Graviton3 Archive)</h3>

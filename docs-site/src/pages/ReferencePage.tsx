@@ -323,9 +323,11 @@ export function ReferencePage() {
             and replay automatically when the bucket recovers or after restart (tracked via{' '}
             <code>hallow_cold_tap_spooled_files_total</code> and{' '}
             <code>hallow_cold_tap_spool_replayed_files_total</code>). Without <code>spool_dir</code>,{' '}
-            <code>on_backpressure = &quot;block&quot;</code> keeps retrying with capped backoff while pushing back on senders,
-            whereas <code>on_backpressure = &quot;drop&quot;</code> drops the Parquet file after retries and increments{' '}
-            <code>hallow_cold_tap_dropped_events_total</code>.
+            <code>on_backpressure = &quot;block&quot;</code> keeps retrying with capped backoff and pushes back on all
+            ingestion until object storage recovers, whereas <code>on_backpressure = &quot;drop&quot;</code> drops the
+            Parquet file after retries and increments <code>hallow_cold_tap_dropped_events_total</code>. Note that local
+            pull/tail sources (<code>files</code>, <code>journald</code>, <code>evtx</code>, and{' '}
+            <code>k8s_events</code>) can lose data when the ingestion queue is full.
           </p>
         </div>
         <CodeBlock code={REF_COLD_TAP_TOML} lang="toml" label="[cold_tap] masked archival, backpressure & disk spool" />

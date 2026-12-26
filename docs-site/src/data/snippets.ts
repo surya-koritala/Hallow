@@ -322,7 +322,7 @@ token_env = "CLICKHOUSE_TOKEN" # supports env://, file://, vault://, aws-sm://, 
 concurrency = 8
 queue_capacity = 1024
 max_queue_bytes = 33554432     # 32 MiB integer byte cap isolating slow sinks
-on_backpressure = "block"      # "block" (lossless) | "drop"
+on_backpressure = "block"      # "block" (push back on senders) | "drop"
 
 # Per-destination persistent CRC-32 FIFO disk buffer (survives vendor outages & SIGKILL)
 wal_mode = "on_backpressure"   # "off" | "on_backpressure" | "always"

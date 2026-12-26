@@ -1,4 +1,4 @@
-//! Hallow: ultra-fast telemetry router that cuts observability & SIEM bills up to 95%.
+//! Hallow: high-throughput Rust telemetry router that cuts trace volume up to 95%.
 
 #![forbid(unsafe_code)]
 
@@ -64,7 +64,7 @@ pub fn version_banner() -> String {
 #[command(
     name = "hallow",
     version = VERSION,
-    about = "Ultra-fast telemetry router that cuts observability & SIEM bills up to 95%."
+    about = "High-throughput Rust telemetry router that cuts trace volume up to 95%."
 )]
 struct Cli {
     #[command(subcommand)]
