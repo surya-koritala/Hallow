@@ -847,16 +847,42 @@ pub struct SourceMetrics {
     pub rejected_auth: AtomicU64,
     pub rejected_bad_payload: AtomicU64,
     pub backpressure_drops: AtomicU64,
+    pub backpressure_dropped_events: AtomicU64,
     pub prometheus_scrape: std::sync::Arc<PrometheusScrapeMetrics>,
     pub edge: std::sync::Arc<EdgeSourcesMetrics>,
     pub cloud_logs: std::sync::Arc<CloudLogsSourceMetrics>,
 }
 
+static SOURCE_DROP_LOG: crate::obslog::RateLimitedLog = crate::obslog::RateLimitedLog::new();
+
 impl SourceMetrics {
+    /// Record a source-side drop (such as UDP datagrams that cannot apply transport backpressure)
+    /// in both batch and event counters and emit a rate-limited error log.
+    pub fn record_backpressure_drop(&self, source: &str, events: u64) {
+        let ev = events.max(1);
+        self.backpressure_drops.fetch_add(1, Ordering::Relaxed);
+        let prev = self
+            .backpressure_dropped_events
+            .fetch_add(ev, Ordering::Relaxed);
+        let total = prev.saturating_add(ev);
+        let ev_s = ev.to_string();
+        let total_s = total.to_string();
+        SOURCE_DROP_LOG.emit(
+            crate::config::LogLevel::Error,
+            "source_events_dropped",
+            &[
+                ("source", source),
+                ("dropped_events", &ev_s),
+                ("total_dropped_events", &total_s),
+                ("reason", "backpressure"),
+            ],
+        );
+    }
+
     /// Append Prometheus exposition lines for all source connectors.
     #[allow(clippy::too_many_lines)]
     pub fn render_prometheus(&self, out: &mut String) {
-        let items: [(&str, &AtomicU64); 27] = [
+        let items: [(&str, &AtomicU64); 28] = [
             (
                 "hallow_source_events_total{source=\"syslog\"}",
                 &self.syslog_events,
@@ -964,6 +990,10 @@ impl SourceMetrics {
             (
                 "hallow_source_backpressure_drops_total",
                 &self.backpressure_drops,
+            ),
+            (
+                "hallow_source_backpressure_dropped_events_total",
+                &self.backpressure_dropped_events,
             ),
         ];
         for (name, atom) in items {
@@ -1390,7 +1420,7 @@ pub fn bind_source_udp(addr: SocketAddr, reuse_port: bool) -> std::io::Result<Ud
     UdpSocket::from_std(sock.into())
 }
 
-/// Lightweight pure-Rust JSON value parser helpers (no `serde_json` dependency bloat).
+/// Lightweight native Rust JSON value parser helpers (no `serde_json` dependency bloat).
 pub(crate) mod mini_json {
     #[inline]
     pub(crate) fn skip_ws(src: &[u8], pos: &mut usize) {

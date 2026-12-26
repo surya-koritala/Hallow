@@ -463,7 +463,8 @@ fn deliver_syslog_udp_batch(
             .syslog_events
             .fetch_add(count as u64, Ordering::Relaxed);
     } else {
-        metrics.backpressure_drops.fetch_add(1, Ordering::Relaxed);
+        // UDP cannot apply transport-level backpressure; count exact lost events and log error.
+        metrics.record_backpressure_drop("syslog_udp", count as u64);
     }
 }
 
@@ -539,7 +540,7 @@ fn deliver_syslog_tcp_batch(
             .syslog_events
             .fetch_add(count as u64, Ordering::Relaxed);
     } else if retry.try_send((payload, count)).is_err() {
-        metrics.backpressure_drops.fetch_add(1, Ordering::Relaxed);
+        metrics.record_backpressure_drop("syslog_tcp", count as u64);
     }
 }
 
@@ -668,19 +669,23 @@ async fn send_syslog_batch_tcp(
             .fetch_add(count as u64, Ordering::Relaxed);
         return;
     }
-    for _ in 0..250 {
+    // Apply genuine TCP flow-control backpressure (pause reading the socket so the TCP window
+    // slows the sender) until accepted or graceful shutdown interrupts the wait.
+    let mut wait_ms = 1u64;
+    loop {
         if *shutdown_rx.borrow() {
             break;
         }
-        tokio::time::sleep(Duration::from_millis(2)).await;
+        tokio::time::sleep(Duration::from_millis(wait_ms)).await;
         if sink.send_logs(payload.clone()) {
             metrics
                 .syslog_events
                 .fetch_add(count as u64, Ordering::Relaxed);
             return;
         }
+        wait_ms = (wait_ms * 2).min(20);
     }
-    metrics.backpressure_drops.fetch_add(1, Ordering::Relaxed);
+    metrics.record_backpressure_drop("syslog_tcp", count as u64);
 }
 
 fn spawn_udp_loop(

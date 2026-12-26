@@ -14,6 +14,7 @@
 //! On clean telemetry (no PII matches), returns `Cow::Borrowed` with **zero heap allocations**.
 
 use crate::tape::{EventTape, FieldValue, MAX_KEY_BYTES};
+use crate::wire::{append_len_field, read_len_delimited, read_tag, skip_field};
 use aes::cipher::{Array, BlockCipherEncrypt, KeyInit};
 use aes::{Aes128, Aes256};
 use regex_automata::Input;
@@ -572,6 +573,365 @@ impl PiiFirewall {
         total
     }
 
+    /// Redact PII in an OTLP `ExportLogsServiceRequest` wire payload, preserving valid Protobuf
+    /// framing across resource/scope attributes, `LogRecord.body`, `attributes`, `severity_text`,
+    /// and `event_name`. Returns `Cow::Borrowed` on clean payloads or when PII firewall is disabled.
+    pub fn redact_otlp_logs<'a>(&self, wire: &'a [u8]) -> Cow<'a, [u8]> {
+        if !self.enabled || wire.is_empty() {
+            return Cow::Borrowed(wire);
+        }
+        let mut cache = self.new_cache();
+        self.redact_otlp_logs_cached(wire, &mut cache)
+    }
+
+    /// Cached variant of [`Self::redact_otlp_logs`] using a reusable per-worker [`PiiCache`].
+    pub fn redact_otlp_logs_cached<'a>(
+        &self,
+        wire: &'a [u8],
+        cache: &mut PiiCache,
+    ) -> Cow<'a, [u8]> {
+        if !self.enabled || wire.is_empty() {
+            return Cow::Borrowed(wire);
+        }
+        let mut out = Vec::with_capacity(wire.len());
+        if self.rewrite_proto_msg(wire, cache, &mut out, ProtoSchema::ExportLogs, 0) {
+            Cow::Owned(out)
+        } else {
+            Cow::Borrowed(wire)
+        }
+    }
+
+    /// Redact PII in an OTLP `ExportTraceServiceRequest` wire payload, preserving valid Protobuf
+    /// framing across resource/scope attributes, `Span.name`, `attributes`, `events`, `links`,
+    /// `status.message`, and `trace_state`.
+    pub fn redact_otlp_traces<'a>(&self, wire: &'a [u8]) -> Cow<'a, [u8]> {
+        if !self.enabled || wire.is_empty() {
+            return Cow::Borrowed(wire);
+        }
+        let mut cache = self.new_cache();
+        self.redact_otlp_traces_cached(wire, &mut cache)
+    }
+
+    /// Cached variant of [`Self::redact_otlp_traces`] using a reusable per-worker [`PiiCache`].
+    pub fn redact_otlp_traces_cached<'a>(
+        &self,
+        wire: &'a [u8],
+        cache: &mut PiiCache,
+    ) -> Cow<'a, [u8]> {
+        if !self.enabled || wire.is_empty() {
+            return Cow::Borrowed(wire);
+        }
+        let mut out = Vec::with_capacity(wire.len());
+        if self.rewrite_proto_msg(wire, cache, &mut out, ProtoSchema::ExportTraces, 0) {
+            Cow::Owned(out)
+        } else {
+            Cow::Borrowed(wire)
+        }
+    }
+
+    /// Redact PII in an OTLP `ExportMetricsServiceRequest` wire payload, preserving valid Protobuf
+    /// framing across resource/scope attributes, `Metric` name/description/unit/metadata, and all
+    /// datapoint attributes & exemplar filtered attributes (Gauge, Sum, Histogram, `ExpHistogram`, Summary).
+    pub fn redact_otlp_metrics<'a>(&self, wire: &'a [u8]) -> Cow<'a, [u8]> {
+        if !self.enabled || wire.is_empty() {
+            return Cow::Borrowed(wire);
+        }
+        let mut cache = self.new_cache();
+        self.redact_otlp_metrics_cached(wire, &mut cache)
+    }
+
+    /// Cached variant of [`Self::redact_otlp_metrics`] using a reusable per-worker [`PiiCache`].
+    pub fn redact_otlp_metrics_cached<'a>(
+        &self,
+        wire: &'a [u8],
+        cache: &mut PiiCache,
+    ) -> Cow<'a, [u8]> {
+        if !self.enabled || wire.is_empty() {
+            return Cow::Borrowed(wire);
+        }
+        let mut out = Vec::with_capacity(wire.len());
+        if self.rewrite_proto_msg(wire, cache, &mut out, ProtoSchema::ExportMetrics, 0) {
+            Cow::Owned(out)
+        } else {
+            Cow::Borrowed(wire)
+        }
+    }
+
+    #[allow(clippy::too_many_lines)]
+    fn rewrite_proto_msg(
+        &self,
+        input: &[u8],
+        cache: &mut PiiCache,
+        out: &mut Vec<u8>,
+        schema: ProtoSchema,
+        depth: u8,
+    ) -> bool {
+        if depth >= 12 {
+            out.extend_from_slice(input);
+            return false;
+        }
+        let mut pos = 0usize;
+        let mut modified = false;
+        while pos < input.len() {
+            let field_start = pos;
+            let Ok((fnum, wt)) = read_tag(input, &mut pos) else {
+                out.extend_from_slice(&input[field_start..]);
+                return modified;
+            };
+            if wt != 2 {
+                if skip_field(input, &mut pos, wt).is_err() {
+                    out.extend_from_slice(&input[field_start..]);
+                    return modified;
+                }
+                out.extend_from_slice(&input[field_start..pos]);
+                continue;
+            }
+            let Ok(payload) = read_len_delimited(input, &mut pos) else {
+                out.extend_from_slice(&input[field_start..]);
+                return modified;
+            };
+            match proto_field_action(schema, fnum) {
+                ProtoFieldAction::Copy => {
+                    out.extend_from_slice(&input[field_start..pos]);
+                }
+                ProtoFieldAction::RedactBytes => {
+                    self.metrics.fields_scanned.fetch_add(1, Ordering::Relaxed);
+                    match self.redact_slice_cached(payload, cache) {
+                        RedactOutcome::Clean(_) => {
+                            out.extend_from_slice(&input[field_start..pos]);
+                        }
+                        RedactOutcome::Redacted { .. } => {
+                            modified = true;
+                            append_len_field(fnum, &cache.scratch, out);
+                        }
+                        RedactOutcome::DropField => {
+                            modified = true;
+                        }
+                    }
+                }
+                ProtoFieldAction::KeyValue => {
+                    if self.is_kv_skipped(payload) {
+                        out.extend_from_slice(&input[field_start..pos]);
+                    } else {
+                        let mut child = Vec::with_capacity(payload.len());
+                        match self.rewrite_key_value(payload, cache, &mut child, depth + 1) {
+                            KvRewrite::Clean => {
+                                out.extend_from_slice(&input[field_start..pos]);
+                            }
+                            KvRewrite::Redacted => {
+                                modified = true;
+                                append_len_field(fnum, &child, out);
+                            }
+                            KvRewrite::Drop => {
+                                modified = true;
+                            }
+                        }
+                    }
+                }
+                ProtoFieldAction::Sub(sub_schema) => {
+                    if matches!(
+                        sub_schema,
+                        ProtoSchema::LogRecord
+                            | ProtoSchema::Span
+                            | ProtoSchema::NumberDataPoint
+                            | ProtoSchema::HistogramDataPoint
+                            | ProtoSchema::ExpHistogramDataPoint
+                            | ProtoSchema::SummaryDataPoint
+                    ) {
+                        self.metrics.events_scanned.fetch_add(1, Ordering::Relaxed);
+                    }
+                    let mut child = Vec::with_capacity(payload.len());
+                    if self.rewrite_proto_msg(payload, cache, &mut child, sub_schema, depth + 1) {
+                        modified = true;
+                        append_len_field(fnum, &child, out);
+                    } else {
+                        out.extend_from_slice(&input[field_start..pos]);
+                    }
+                }
+            }
+        }
+        modified
+    }
+
+    fn is_kv_skipped(&self, kv_bytes: &[u8]) -> bool {
+        if self.skip_fields.is_empty() {
+            return false;
+        }
+        let mut pos = 0usize;
+        while pos < kv_bytes.len() {
+            let Ok((fnum, wt)) = read_tag(kv_bytes, &mut pos) else {
+                break;
+            };
+            if fnum == 1 && wt == 2 {
+                if let Ok(key) = read_len_delimited(kv_bytes, &mut pos) {
+                    return self.skip_fields.iter().any(|s| s.as_slice() == key);
+                }
+                break;
+            }
+            if skip_field(kv_bytes, &mut pos, wt).is_err() {
+                break;
+            }
+        }
+        false
+    }
+
+    fn rewrite_key_value(
+        &self,
+        kv_bytes: &[u8],
+        cache: &mut PiiCache,
+        out: &mut Vec<u8>,
+        depth: u8,
+    ) -> KvRewrite {
+        if depth >= 12 {
+            out.extend_from_slice(kv_bytes);
+            return KvRewrite::Clean;
+        }
+        let mut pos = 0usize;
+        let mut modified = false;
+        while pos < kv_bytes.len() {
+            let field_start = pos;
+            let Ok((fnum, wt)) = read_tag(kv_bytes, &mut pos) else {
+                out.extend_from_slice(&kv_bytes[field_start..]);
+                return if modified {
+                    KvRewrite::Redacted
+                } else {
+                    KvRewrite::Clean
+                };
+            };
+            if fnum == 2 && wt == 2 {
+                let Ok(any_bytes) = read_len_delimited(kv_bytes, &mut pos) else {
+                    out.extend_from_slice(&kv_bytes[field_start..]);
+                    return if modified {
+                        KvRewrite::Redacted
+                    } else {
+                        KvRewrite::Clean
+                    };
+                };
+                let mut child = Vec::with_capacity(any_bytes.len());
+                match self.rewrite_any_value(any_bytes, cache, &mut child, depth + 1) {
+                    KvRewrite::Clean => out.extend_from_slice(&kv_bytes[field_start..pos]),
+                    KvRewrite::Redacted => {
+                        modified = true;
+                        append_len_field(2, &child, out);
+                    }
+                    KvRewrite::Drop => return KvRewrite::Drop,
+                }
+            } else {
+                if skip_field(kv_bytes, &mut pos, wt).is_err() {
+                    out.extend_from_slice(&kv_bytes[field_start..]);
+                    return if modified {
+                        KvRewrite::Redacted
+                    } else {
+                        KvRewrite::Clean
+                    };
+                }
+                out.extend_from_slice(&kv_bytes[field_start..pos]);
+            }
+        }
+        if modified {
+            KvRewrite::Redacted
+        } else {
+            KvRewrite::Clean
+        }
+    }
+
+    fn rewrite_any_value(
+        &self,
+        any_bytes: &[u8],
+        cache: &mut PiiCache,
+        out: &mut Vec<u8>,
+        depth: u8,
+    ) -> KvRewrite {
+        if depth >= 12 {
+            out.extend_from_slice(any_bytes);
+            return KvRewrite::Clean;
+        }
+        let mut pos = 0usize;
+        let mut modified = false;
+        while pos < any_bytes.len() {
+            let field_start = pos;
+            let Ok((fnum, wt)) = read_tag(any_bytes, &mut pos) else {
+                out.extend_from_slice(&any_bytes[field_start..]);
+                return if modified {
+                    KvRewrite::Redacted
+                } else {
+                    KvRewrite::Clean
+                };
+            };
+            if wt != 2 {
+                if skip_field(any_bytes, &mut pos, wt).is_err() {
+                    out.extend_from_slice(&any_bytes[field_start..]);
+                    return if modified {
+                        KvRewrite::Redacted
+                    } else {
+                        KvRewrite::Clean
+                    };
+                }
+                out.extend_from_slice(&any_bytes[field_start..pos]);
+                continue;
+            }
+            let Ok(payload) = read_len_delimited(any_bytes, &mut pos) else {
+                out.extend_from_slice(&any_bytes[field_start..]);
+                return if modified {
+                    KvRewrite::Redacted
+                } else {
+                    KvRewrite::Clean
+                };
+            };
+            match fnum {
+                1 | 7 => {
+                    self.metrics.fields_scanned.fetch_add(1, Ordering::Relaxed);
+                    match self.redact_slice_cached(payload, cache) {
+                        RedactOutcome::Clean(_) => {
+                            out.extend_from_slice(&any_bytes[field_start..pos]);
+                        }
+                        RedactOutcome::Redacted { .. } => {
+                            modified = true;
+                            append_len_field(fnum, &cache.scratch, out);
+                        }
+                        RedactOutcome::DropField => return KvRewrite::Drop,
+                    }
+                }
+                5 => {
+                    let mut child = Vec::with_capacity(payload.len());
+                    if self.rewrite_proto_msg(
+                        payload,
+                        cache,
+                        &mut child,
+                        ProtoSchema::ArrayValue,
+                        depth + 1,
+                    ) {
+                        modified = true;
+                        append_len_field(5, &child, out);
+                    } else {
+                        out.extend_from_slice(&any_bytes[field_start..pos]);
+                    }
+                }
+                6 => {
+                    let mut child = Vec::with_capacity(payload.len());
+                    if self.rewrite_proto_msg(
+                        payload,
+                        cache,
+                        &mut child,
+                        ProtoSchema::KeyValueList,
+                        depth + 1,
+                    ) {
+                        modified = true;
+                        append_len_field(6, &child, out);
+                    } else {
+                        out.extend_from_slice(&any_bytes[field_start..pos]);
+                    }
+                }
+                _ => out.extend_from_slice(&any_bytes[field_start..pos]),
+            }
+        }
+        if modified {
+            KvRewrite::Redacted
+        } else {
+            KvRewrite::Clean
+        }
+    }
+
     fn emit_redacted(&self, rule: &CompiledRule, matched: &[u8], out: &mut Vec<u8>) {
         match rule.action {
             PiiAction::Mask => {
@@ -714,6 +1074,116 @@ fn collect_builtin_pii_rules(
                 validator,
             });
         }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum KvRewrite {
+    Clean,
+    Redacted,
+    Drop,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ProtoSchema {
+    ExportLogs,
+    ResourceLogs,
+    ScopeLogs,
+    LogRecord,
+    ExportTraces,
+    ResourceSpans,
+    ScopeSpans,
+    Span,
+    SpanEvent,
+    SpanLink,
+    SpanStatus,
+    ExportMetrics,
+    ResourceMetrics,
+    ScopeMetrics,
+    Metric,
+    NumberMetricData,
+    NumberDataPoint,
+    HistogramData,
+    HistogramDataPoint,
+    ExpHistogramData,
+    ExpHistogramDataPoint,
+    SummaryData,
+    SummaryDataPoint,
+    Exemplar,
+    Resource,
+    Scope,
+    AnyValue,
+    ArrayValue,
+    KeyValueList,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ProtoFieldAction {
+    Copy,
+    RedactBytes,
+    KeyValue,
+    Sub(ProtoSchema),
+}
+
+const fn proto_field_action(schema: ProtoSchema, field_num: u32) -> ProtoFieldAction {
+    match (schema, field_num) {
+        (ProtoSchema::ExportLogs, 1) => ProtoFieldAction::Sub(ProtoSchema::ResourceLogs),
+        (
+            ProtoSchema::ResourceLogs | ProtoSchema::ResourceSpans | ProtoSchema::ResourceMetrics,
+            1,
+        ) => ProtoFieldAction::Sub(ProtoSchema::Resource),
+        (ProtoSchema::ResourceLogs, 2) => ProtoFieldAction::Sub(ProtoSchema::ScopeLogs),
+        (ProtoSchema::ScopeLogs | ProtoSchema::ScopeSpans | ProtoSchema::ScopeMetrics, 1) => {
+            ProtoFieldAction::Sub(ProtoSchema::Scope)
+        }
+        (ProtoSchema::ScopeLogs, 2) => ProtoFieldAction::Sub(ProtoSchema::LogRecord),
+        (ProtoSchema::LogRecord, 5) | (ProtoSchema::ArrayValue, 1) => {
+            ProtoFieldAction::Sub(ProtoSchema::AnyValue)
+        }
+        (ProtoSchema::ExportTraces, 1) => ProtoFieldAction::Sub(ProtoSchema::ResourceSpans),
+        (ProtoSchema::ResourceSpans, 2) => ProtoFieldAction::Sub(ProtoSchema::ScopeSpans),
+        (ProtoSchema::ScopeSpans, 2) => ProtoFieldAction::Sub(ProtoSchema::Span),
+        (ProtoSchema::Span, 11) => ProtoFieldAction::Sub(ProtoSchema::SpanEvent),
+        (ProtoSchema::Span, 13) => ProtoFieldAction::Sub(ProtoSchema::SpanLink),
+        (ProtoSchema::Span, 15) => ProtoFieldAction::Sub(ProtoSchema::SpanStatus),
+        (ProtoSchema::ExportMetrics, 1) => ProtoFieldAction::Sub(ProtoSchema::ResourceMetrics),
+        (ProtoSchema::ResourceMetrics, 2) => ProtoFieldAction::Sub(ProtoSchema::ScopeMetrics),
+        (ProtoSchema::ScopeMetrics, 2) => ProtoFieldAction::Sub(ProtoSchema::Metric),
+        (ProtoSchema::Metric, 5 | 7) => ProtoFieldAction::Sub(ProtoSchema::NumberMetricData),
+        (ProtoSchema::Metric, 9) => ProtoFieldAction::Sub(ProtoSchema::HistogramData),
+        (ProtoSchema::Metric, 10) => ProtoFieldAction::Sub(ProtoSchema::ExpHistogramData),
+        (ProtoSchema::Metric, 11) => ProtoFieldAction::Sub(ProtoSchema::SummaryData),
+        (ProtoSchema::NumberMetricData, 1) => ProtoFieldAction::Sub(ProtoSchema::NumberDataPoint),
+        (ProtoSchema::HistogramData, 1) => ProtoFieldAction::Sub(ProtoSchema::HistogramDataPoint),
+        (ProtoSchema::ExpHistogramData, 1) => {
+            ProtoFieldAction::Sub(ProtoSchema::ExpHistogramDataPoint)
+        }
+        (ProtoSchema::SummaryData, 1) => ProtoFieldAction::Sub(ProtoSchema::SummaryDataPoint),
+        (ProtoSchema::NumberDataPoint, 5)
+        | (ProtoSchema::HistogramDataPoint, 8)
+        | (ProtoSchema::ExpHistogramDataPoint, 11) => ProtoFieldAction::Sub(ProtoSchema::Exemplar),
+        (ProtoSchema::AnyValue, 5) => ProtoFieldAction::Sub(ProtoSchema::ArrayValue),
+        (ProtoSchema::AnyValue, 6) => ProtoFieldAction::Sub(ProtoSchema::KeyValueList),
+        (ProtoSchema::LogRecord, 3 | 12)
+        | (ProtoSchema::Span, 4 | 5)
+        | (ProtoSchema::SpanEvent | ProtoSchema::SpanStatus, 2)
+        | (ProtoSchema::Metric, 1..=3)
+        | (ProtoSchema::Scope, 1 | 2)
+        | (ProtoSchema::AnyValue, 1 | 7) => ProtoFieldAction::RedactBytes,
+        (ProtoSchema::LogRecord, 6)
+        | (ProtoSchema::Span | ProtoSchema::HistogramDataPoint, 9)
+        | (ProtoSchema::SpanEvent | ProtoSchema::Scope, 3)
+        | (ProtoSchema::SpanLink, 4)
+        | (ProtoSchema::Metric, 12)
+        | (ProtoSchema::NumberDataPoint | ProtoSchema::SummaryDataPoint, 7)
+        | (
+            ProtoSchema::ExpHistogramDataPoint
+            | ProtoSchema::Exemplar
+            | ProtoSchema::Resource
+            | ProtoSchema::KeyValueList,
+            1,
+        ) => ProtoFieldAction::KeyValue,
+        _ => ProtoFieldAction::Copy,
     }
 }
 
@@ -1402,5 +1872,190 @@ mod tests {
         assert!(!is_valid_luhn_pan(b"4111-1111-1111-111a"));
         assert!(!is_valid_us_ssn(b"abc-de-fghi"));
         assert!(!is_valid_us_ssn(b"12345"));
+    }
+
+    #[test]
+    #[allow(clippy::too_many_lines)]
+    fn redact_otlp_wire_masks_logs_traces_and_metrics_without_corrupting_protobuf() {
+        use opentelemetry_proto::tonic::collector::logs::v1::ExportLogsServiceRequest;
+        use opentelemetry_proto::tonic::collector::metrics::v1::ExportMetricsServiceRequest;
+        use opentelemetry_proto::tonic::collector::trace::v1::ExportTraceServiceRequest;
+        use opentelemetry_proto::tonic::common::v1::{
+            AnyValue, ArrayValue, KeyValue, KeyValueList, any_value,
+        };
+        use opentelemetry_proto::tonic::logs::v1::{LogRecord, ResourceLogs, ScopeLogs};
+        use opentelemetry_proto::tonic::metrics::v1::{
+            Gauge, Metric, NumberDataPoint, ResourceMetrics, ScopeMetrics, metric,
+            number_data_point,
+        };
+        use opentelemetry_proto::tonic::resource::v1::Resource;
+        use opentelemetry_proto::tonic::trace::v1::{
+            ResourceSpans, ScopeSpans, Span, Status, span,
+        };
+        use prost::Message as _;
+
+        let kv = |k: &str, v: &str| KeyValue {
+            key: k.to_owned(),
+            value: Some(AnyValue {
+                value: Some(any_value::Value::StringValue(v.to_owned())),
+            }),
+            ..Default::default()
+        };
+
+        let fw = PiiFirewall::compile(&PiiConfig {
+            enabled: true,
+            ..Default::default()
+        })
+        .unwrap();
+
+        let email = "alice.secret@example.com";
+        let card = "4111-1111-1111-1111";
+
+        // 1) Logs: body, attributes, nested kvlist/array, and resource attributes
+        let log_req = ExportLogsServiceRequest {
+            resource_logs: vec![ResourceLogs {
+                resource: Some(Resource {
+                    attributes: vec![kv("service.name", "billing"), kv("owner", email)],
+                    ..Default::default()
+                }),
+                scope_logs: vec![ScopeLogs {
+                    log_records: vec![LogRecord {
+                        body: Some(AnyValue {
+                            value: Some(any_value::Value::StringValue(format!(
+                                "charged {email} card={card}"
+                            ))),
+                        }),
+                        attributes: vec![
+                            kv("customer_email", email),
+                            KeyValue {
+                                key: "nested".to_owned(),
+                                value: Some(AnyValue {
+                                    value: Some(any_value::Value::ArrayValue(ArrayValue {
+                                        values: vec![AnyValue {
+                                            value: Some(any_value::Value::KvlistValue(
+                                                KeyValueList {
+                                                    values: vec![kv("pan", card)],
+                                                },
+                                            )),
+                                        }],
+                                    })),
+                                }),
+                                ..Default::default()
+                            },
+                        ],
+                        ..Default::default()
+                    }],
+                    ..Default::default()
+                }],
+                ..Default::default()
+            }],
+        };
+        let log_wire = log_req.encode_to_vec();
+        let masked_logs = fw.redact_otlp_logs(&log_wire);
+        assert!(!String::from_utf8_lossy(&masked_logs).contains(email));
+        assert!(!String::from_utf8_lossy(&masked_logs).contains(card));
+        let decoded_logs = ExportLogsServiceRequest::decode(masked_logs.as_ref()).unwrap();
+        assert_eq!(
+            decoded_logs.resource_logs[0].scope_logs[0]
+                .log_records
+                .len(),
+            1
+        );
+
+        // 2) Traces: span name, attributes, event, link, status message, resource
+        let trace_req = ExportTraceServiceRequest {
+            resource_spans: vec![ResourceSpans {
+                resource: Some(Resource {
+                    attributes: vec![kv("service.name", "checkout"), kv("user", email)],
+                    ..Default::default()
+                }),
+                scope_spans: vec![ScopeSpans {
+                    spans: vec![Span {
+                        trace_id: vec![1u8; 16],
+                        span_id: vec![2u8; 8],
+                        name: format!("POST /pay/{email}"),
+                        attributes: vec![kv("card", card)],
+                        events: vec![span::Event {
+                            name: format!("charged {card}"),
+                            attributes: vec![kv("receipt_to", email)],
+                            ..Default::default()
+                        }],
+                        links: vec![span::Link {
+                            attributes: vec![kv("ref_email", email)],
+                            ..Default::default()
+                        }],
+                        status: Some(Status {
+                            message: format!("declined {card} for {email}"),
+                            code: 2,
+                        }),
+                        ..Default::default()
+                    }],
+                    ..Default::default()
+                }],
+                ..Default::default()
+            }],
+        };
+        let trace_wire = trace_req.encode_to_vec();
+        let masked_traces = fw.redact_otlp_traces(&trace_wire);
+        assert!(!String::from_utf8_lossy(&masked_traces).contains(email));
+        assert!(!String::from_utf8_lossy(&masked_traces).contains(card));
+        let decoded_traces = ExportTraceServiceRequest::decode(masked_traces.as_ref()).unwrap();
+        assert_eq!(
+            decoded_traces.resource_spans[0].scope_spans[0].spans[0].trace_id,
+            vec![1u8; 16]
+        );
+
+        // 3) Metrics: resource, metric description, datapoint attributes
+        let metric_req = ExportMetricsServiceRequest {
+            resource_metrics: vec![ResourceMetrics {
+                resource: Some(Resource {
+                    attributes: vec![kv("service.name", "payments"), kv("owner", email)],
+                    ..Default::default()
+                }),
+                scope_metrics: vec![ScopeMetrics {
+                    metrics: vec![Metric {
+                        name: "payments_total".to_owned(),
+                        description: format!("charges for {email}"),
+                        data: Some(metric::Data::Gauge(Gauge {
+                            data_points: vec![NumberDataPoint {
+                                attributes: vec![kv("email", email), kv("pan", card)],
+                                value: Some(number_data_point::Value::AsDouble(1.0)),
+                                ..Default::default()
+                            }],
+                        })),
+                        ..Default::default()
+                    }],
+                    ..Default::default()
+                }],
+                ..Default::default()
+            }],
+        };
+        let metric_wire = metric_req.encode_to_vec();
+        let masked_metrics = fw.redact_otlp_metrics(&metric_wire);
+        assert!(!String::from_utf8_lossy(&masked_metrics).contains(email));
+        assert!(!String::from_utf8_lossy(&masked_metrics).contains(card));
+        let decoded_metrics = ExportMetricsServiceRequest::decode(masked_metrics.as_ref()).unwrap();
+        assert_eq!(
+            decoded_metrics.resource_metrics[0].scope_metrics[0].metrics[0].name,
+            "payments_total"
+        );
+
+        // Clean payload returns Cow::Borrowed (zero copy)
+        let clean_log = ExportLogsServiceRequest {
+            resource_logs: vec![ResourceLogs {
+                scope_logs: vec![ScopeLogs {
+                    log_records: vec![LogRecord {
+                        body: Some(AnyValue {
+                            value: Some(any_value::Value::StringValue("healthy ok".to_owned())),
+                        }),
+                        ..Default::default()
+                    }],
+                    ..Default::default()
+                }],
+                ..Default::default()
+            }],
+        }
+        .encode_to_vec();
+        assert!(matches!(fw.redact_otlp_logs(&clean_log), Cow::Borrowed(_)));
     }
 }

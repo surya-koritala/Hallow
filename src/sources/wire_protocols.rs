@@ -4,7 +4,7 @@
 //!    zero-copy `prompb.WriteRequest` protobuf decoder -> OTLP metrics.
 //! 2. **`StatsD` / `DogStatsD`** (UDP/TCP): counters, gauges, timers, histograms, sets,
 //!    `@sample_rate`, and `#tags` -> batched OTLP metrics.
-//! 3. **`Fluentd` / `Fluent Bit` Forward** (TCP/TLS): pure-Rust `MessagePack` decoder for
+//! 3. **`Fluentd` / `Fluent Bit` Forward** (TCP/TLS): native Rust `MessagePack` decoder for
 //!    `Message`, `Forward`, `PackedForward`, and gzip `CompressedPackedForward` with
 //!    `EventTime` ext support and mandatory chunk ACK.
 //! 4. **Splunk S2S v3/v4** (TCP/TLS): optional 128-byte signature + binary KV frame decoder.
@@ -41,7 +41,7 @@ const MAX_S2S_FRAME: usize = 8 * 1024 * 1024;
 const S2S_SIG_LEN: usize = 128;
 
 // ============================================================================
-// 1. Prometheus Remote Write (Pure-Rust Snappy + prompb.WriteRequest)
+// 1. Prometheus Remote Write (Native Rust Snappy + prompb.WriteRequest)
 // ============================================================================
 
 /// Pure-safe Snappy block decompressor with strict upper bound to prevent decompression bombs.
@@ -645,7 +645,7 @@ fn deliver_metric_batch(
     if sink.send_metrics(payload) {
         counter.fetch_add(n as u64, Ordering::Relaxed);
     } else {
-        metrics.backpressure_drops.fetch_add(1, Ordering::Relaxed);
+        metrics.record_backpressure_drop("statsd_udp", n as u64);
     }
 }
 
@@ -815,7 +815,7 @@ fn spawn_statsd_tcp_transport(
 }
 
 // ============================================================================
-// 3. Fluentd / Fluent Bit Forward (Pure-Rust MessagePack + Chunk ACK)
+// 3. Fluentd / Fluent Bit Forward (Native Rust MessagePack + Chunk ACK)
 // ============================================================================
 
 /// Declarative `[sources.fluent]` configuration.
@@ -1792,7 +1792,7 @@ fn flush_log_enc(
         if sink.send_logs(payload) {
             counter.fetch_add(n as u64, Ordering::Relaxed);
         } else {
-            metrics.backpressure_drops.fetch_add(1, Ordering::Relaxed);
+            metrics.record_backpressure_drop("netflow_udp", n as u64);
         }
     }
 }

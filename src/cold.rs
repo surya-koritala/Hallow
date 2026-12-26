@@ -1,14 +1,16 @@
-//! Streaming Apache Arrow `RecordBatch` span builder and Zstd-compressed
+//! Streaming Apache Arrow `RecordBatch` span, log, and metric builder and Zstd-compressed
 //! Parquet cold archival sink supporting local disk (`file://`) and AWS S3 /
-//! Cloudflare R2 / `MinIO` (`s3://`) via `object_store`.
+//! Cloudflare R2 / `MinIO` (`s3://`), GCS (`gs://`), and Azure Blob (`az://`) via `object_store`.
 //!
-//! Strictly decoupled from the hot OTLP ingest & tail-sampling path: raw wire `Bytes` are
-//! handed off via zero-copy refcount clone under a hard byte-budget semaphore so slow disk
-//! or S3 flushes NEVER stall hot OTLP ingestion or cause OOM.
+//! By default (`archive_raw = false`), telemetry is masked through `[pii]` before Parquet
+//! encoding so neither structured columns nor `raw_otlp_*` columns store unmasked PII.
+//! When `on_full = "block"` (default), ingress pushes back on senders rather than silently
+//! dropping cold archive batches.
 
 use crate::config::{ColdTapConfig, LogLevel};
 use crate::destinations::push_json_str;
 use crate::obslog::RateLimitedLog;
+use crate::pii::{PiiCache, PiiFirewall};
 use crate::wire::{
     LogRecordView, SpanView, extract_resource_service_name, read_fixed64, read_len_delimited,
     read_tag, read_varint, scan_export_logs_request, scan_export_trace_request, skip_field,
@@ -31,15 +33,18 @@ use object_store::{ObjectStore, ObjectStoreExt, PutPayload};
 use parquet::arrow::ArrowWriter;
 use parquet::basic::{Compression, ZstdLevel};
 use parquet::file::properties::{EnabledStatistics, WriterProperties};
+use std::collections::BTreeMap;
 use std::fmt;
+use std::fs;
 use std::path::PathBuf;
-use std::sync::Arc;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
-use tokio::sync::{OwnedSemaphorePermit, Semaphore, mpsc};
+use tokio::sync::{OwnedSemaphorePermit, Semaphore, mpsc, watch};
 use tokio::task::JoinHandle;
 
 static COLD_FLUSH_FAIL_LOG: RateLimitedLog = RateLimitedLog::new();
+static COLD_DROP_LOG: RateLimitedLog = RateLimitedLog::new();
 
 const WIRE_VARINT: u8 = 0;
 const WIRE_I64: u8 = 1;
@@ -79,11 +84,15 @@ pub struct ColdTapMetrics {
     pub raw_bytes: AtomicU64,
     pub parquet_bytes: AtomicU64,
     pub dropped_batches: AtomicU64,
+    pub dropped_events: AtomicU64,
     pub failed_flushes: AtomicU64,
     pub retries: AtomicU64,
+    pub spooled_files: AtomicU64,
+    pub spooled_bytes: AtomicU64,
+    pub spool_replayed_files: AtomicU64,
 }
 
-/// Canonical `DuckDB` / AWS Athena-friendly Arrow schema for 100% lossless raw OTLP logs.
+/// Canonical `DuckDB` / AWS Athena-friendly Arrow schema for archived OTLP logs.
 pub fn log_arrow_schema() -> SchemaRef {
     Arc::new(Schema::new(vec![
         Field::new(
@@ -114,7 +123,7 @@ pub fn log_arrow_schema() -> SchemaRef {
     ]))
 }
 
-/// Streaming, bounded-memory Arrow `RecordBatch` builder for 100% of raw ingested OTLP logs.
+/// Streaming, bounded-memory Arrow `RecordBatch` builder for archived OTLP logs.
 pub struct LogArrowBatcher {
     schema: SchemaRef,
     max_rows: usize,
@@ -302,7 +311,7 @@ impl LogArrowBatcher {
     }
 }
 
-/// Canonical `DuckDB` / AWS Athena-friendly Arrow schema for 100% lossless raw OTLP metrics.
+/// Canonical `DuckDB` / AWS Athena-friendly Arrow schema for archived OTLP metrics.
 pub fn metric_arrow_schema() -> SchemaRef {
     Arc::new(Schema::new(vec![
         Field::new(
@@ -540,7 +549,7 @@ fn push_otlp_any_value_json(av: &[u8], out: &mut String) {
     out.push_str("null");
 }
 
-/// Streaming, bounded-memory Arrow `RecordBatch` builder for 100% of raw ingested OTLP metrics.
+/// Streaming, bounded-memory Arrow `RecordBatch` builder for archived OTLP metrics.
 pub struct MetricArrowBatcher {
     schema: SchemaRef,
     max_rows: usize,
@@ -893,7 +902,7 @@ impl MetricArrowBatcher {
     }
 }
 
-/// Canonical `DuckDB` / AWS Athena-friendly Arrow schema for 100% lossless raw OTLP spans.
+/// Canonical `DuckDB` / AWS Athena-friendly Arrow schema for archived OTLP spans.
 pub fn span_arrow_schema() -> SchemaRef {
     Arc::new(Schema::new(vec![
         Field::new("trace_id", DataType::FixedSizeBinary(16), false),
@@ -936,7 +945,7 @@ pub struct FlushedSpanBatch {
     pub partition_unix_ns: u64,
 }
 
-/// Streaming, bounded-memory Arrow `RecordBatch` builder for 100% of raw ingested OTLP spans.
+/// Streaming, bounded-memory Arrow `RecordBatch` builder for archived OTLP spans.
 pub struct SpanArrowBatcher {
     schema: SchemaRef,
     max_rows: usize,
@@ -1377,6 +1386,171 @@ enum ColdSignalKind {
     Metrics,
 }
 
+impl ColdSignalKind {
+    const fn as_str(self) -> &'static str {
+        match self {
+            Self::Traces => "traces",
+            Self::Logs => "logs",
+            Self::Metrics => "metrics",
+        }
+    }
+
+    fn from_str(s: &str) -> Option<Self> {
+        match s.trim() {
+            "traces" => Some(Self::Traces),
+            "logs" => Some(Self::Logs),
+            "metrics" => Some(Self::Metrics),
+            _ => None,
+        }
+    }
+}
+
+/// Behavior when the cold archive queue or spool reaches capacity.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ColdFullPolicy {
+    /// Reject/push back on senders before committing hot or cold work (default).
+    Block,
+    /// Drop cold batches when saturated while counting exact dropped events and logging errors.
+    Drop,
+}
+
+impl ColdFullPolicy {
+    fn from_str(s: &str) -> Self {
+        if s.trim().eq_ignore_ascii_case("drop") {
+            Self::Drop
+        } else {
+            Self::Block
+        }
+    }
+}
+
+fn count_cold_wire_events(kind: ColdSignalKind, wire: &[u8]) -> u64 {
+    if wire.is_empty() {
+        return 0;
+    }
+    let mut n = 0u64;
+    match kind {
+        ColdSignalKind::Traces => {
+            let _ = scan_export_trace_request(wire, |_| {
+                n = n.saturating_add(1);
+            });
+        }
+        ColdSignalKind::Logs => {
+            let _ = scan_export_logs_request(wire, |_| {
+                n = n.saturating_add(1);
+            });
+        }
+        ColdSignalKind::Metrics => {
+            n = count_otlp_metric_datapoints(wire);
+        }
+    }
+    n.max(1)
+}
+
+fn count_otlp_metric_datapoints(wire: &[u8]) -> u64 {
+    let mut total = 0u64;
+    let mut pos = 0usize;
+    while pos < wire.len() {
+        let Ok((fnum, wt)) = read_tag(wire, &mut pos) else {
+            break;
+        };
+        if fnum == 1 && wt == WIRE_LEN {
+            let Ok(rm) = read_len_delimited(wire, &mut pos) else {
+                break;
+            };
+            let mut rm_pos = 0usize;
+            while rm_pos < rm.len() {
+                let Ok((rf, rwt)) = read_tag(rm, &mut rm_pos) else {
+                    break;
+                };
+                if rf == 2 && rwt == WIRE_LEN {
+                    let Ok(sm) = read_len_delimited(rm, &mut rm_pos) else {
+                        break;
+                    };
+                    let mut sm_pos = 0usize;
+                    while sm_pos < sm.len() {
+                        let Ok((sf, swt)) = read_tag(sm, &mut sm_pos) else {
+                            break;
+                        };
+                        if sf == 2 && swt == WIRE_LEN {
+                            let Ok(metric) = read_len_delimited(sm, &mut sm_pos) else {
+                                break;
+                            };
+                            total = total.saturating_add(count_metric_msg_points(metric));
+                        } else if skip_field(sm, &mut sm_pos, swt).is_err() {
+                            break;
+                        }
+                    }
+                } else if skip_field(rm, &mut rm_pos, rwt).is_err() {
+                    break;
+                }
+            }
+        } else if skip_field(wire, &mut pos, wt).is_err() {
+            break;
+        }
+    }
+    total
+}
+
+fn count_metric_msg_points(metric: &[u8]) -> u64 {
+    let mut count = 0u64;
+    let mut pos = 0usize;
+    while pos < metric.len() {
+        let Ok((fnum, wt)) = read_tag(metric, &mut pos) else {
+            break;
+        };
+        if matches!(fnum, 5 | 7 | 9 | 10 | 11) && wt == WIRE_LEN {
+            let Ok(container) = read_len_delimited(metric, &mut pos) else {
+                break;
+            };
+            let mut c_pos = 0usize;
+            while c_pos < container.len() {
+                let Ok((cf, cwt)) = read_tag(container, &mut c_pos) else {
+                    break;
+                };
+                if cf == 1 && cwt == WIRE_LEN {
+                    if read_len_delimited(container, &mut c_pos).is_err() {
+                        break;
+                    }
+                    count = count.saturating_add(1);
+                } else if skip_field(container, &mut c_pos, cwt).is_err() {
+                    break;
+                }
+            }
+        } else if skip_field(metric, &mut pos, wt).is_err() {
+            break;
+        }
+    }
+    count
+}
+
+fn record_cold_drop(
+    metrics: &ColdTapMetrics,
+    kind: ColdSignalKind,
+    events: u64,
+    count_batch: bool,
+    reason: &str,
+) {
+    if count_batch {
+        metrics.dropped_batches.fetch_add(1, Ordering::Relaxed);
+    }
+    let ev = events.max(1);
+    let prev = metrics.dropped_events.fetch_add(ev, Ordering::Relaxed);
+    let total = prev.saturating_add(ev);
+    let ev_s = ev.to_string();
+    let total_s = total.to_string();
+    COLD_DROP_LOG.emit(
+        LogLevel::Error,
+        "cold_tap_events_dropped",
+        &[
+            ("signal", kind.as_str()),
+            ("dropped_events", &ev_s),
+            ("total_dropped_events", &total_s),
+            ("reason", reason),
+        ],
+    );
+}
+
 #[derive(Debug)]
 struct ColdBatchJob {
     kind: ColdSignalKind,
@@ -1384,49 +1558,124 @@ struct ColdBatchJob {
     _permit: OwnedSemaphorePermit,
 }
 
-/// Non-blocking handle for handing raw OTLP wire `Bytes` to the decoupled cold Parquet worker.
+/// Cancel-safe two-phase reservation for atomic hot+cold admission.
+///
+/// Dropping a reservation without calling [`Self::commit`] releases both queue slot and byte
+/// budget permits immediately, guaranteeing a hot-rejected batch is never archived twice.
+pub struct ColdTapReservation {
+    kind: ColdSignalKind,
+    slot: mpsc::OwnedPermit<ColdBatchJob>,
+    byte_permit: OwnedSemaphorePermit,
+}
+
+impl fmt::Debug for ColdTapReservation {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("ColdTapReservation")
+            .field("kind", &self.kind)
+            .finish_non_exhaustive()
+    }
+}
+
+impl ColdTapReservation {
+    /// Commit `wire_bytes` into the reserved cold-tap queue slot (infallible).
+    pub fn commit(self, wire_bytes: Bytes) {
+        self.slot.send(ColdBatchJob {
+            kind: self.kind,
+            wire_bytes,
+            _permit: self.byte_permit,
+        });
+    }
+}
+
+/// Handle for handing OTLP wire `Bytes` to the cold Parquet archival worker.
 #[derive(Debug, Clone)]
 pub struct ColdTapHandle {
     tx: mpsc::Sender<ColdBatchJob>,
     byte_budget: Arc<Semaphore>,
+    full_policy: ColdFullPolicy,
+    spool_full: Arc<AtomicBool>,
     metrics: Arc<ColdTapMetrics>,
 }
 
 impl ColdTapHandle {
-    /// Non-blocking zero-copy enqueue for raw OTLP traces; if saturated, increments
-    /// `dropped_batches` and returns `false` rather than stalling hot OTLP ingestion.
+    /// Returns `true` when `cold_tap.on_full == "block"` (default).
+    #[inline]
+    pub const fn is_blocking(&self) -> bool {
+        matches!(self.full_policy, ColdFullPolicy::Block)
+    }
+
+    /// Configured queue/spool saturation policy.
+    #[inline]
+    pub const fn full_policy(&self) -> ColdFullPolicy {
+        self.full_policy
+    }
+
+    /// Reserve both channel slot and byte budget for an OTLP traces batch without counting a drop
+    /// on saturation (used by ingress in `on_full = "block"` mode to push back cleanly).
+    pub fn try_reserve_traces(&self, payload_len: usize) -> Option<ColdTapReservation> {
+        self.try_reserve_kind(ColdSignalKind::Traces, payload_len)
+    }
+
+    /// Reserve both channel slot and byte budget for an OTLP logs batch.
+    pub fn try_reserve_logs(&self, payload_len: usize) -> Option<ColdTapReservation> {
+        self.try_reserve_kind(ColdSignalKind::Logs, payload_len)
+    }
+
+    /// Reserve both channel slot and byte budget for an OTLP metrics batch.
+    pub fn try_reserve_metrics(&self, payload_len: usize) -> Option<ColdTapReservation> {
+        self.try_reserve_kind(ColdSignalKind::Metrics, payload_len)
+    }
+
+    fn try_reserve_kind(
+        &self,
+        kind: ColdSignalKind,
+        payload_len: usize,
+    ) -> Option<ColdTapReservation> {
+        if self.spool_full.load(Ordering::Acquire) {
+            return None;
+        }
+        let cost = u32::try_from(payload_len.max(1)).unwrap_or(u32::MAX);
+        let byte_permit = Arc::clone(&self.byte_budget)
+            .try_acquire_many_owned(cost)
+            .ok()?;
+        let slot = self.tx.clone().try_reserve_owned().ok()?;
+        Some(ColdTapReservation {
+            kind,
+            slot,
+            byte_permit,
+        })
+    }
+
+    /// Non-blocking enqueue for OTLP traces archival; if saturated, counts both the dropped batch
+    /// and exact dropped events and emits a rate-limited error log.
     pub fn try_enqueue(&self, wire_bytes: Bytes) -> bool {
         self.try_enqueue_kind(ColdSignalKind::Traces, wire_bytes)
     }
 
-    /// Non-blocking zero-copy enqueue for 100% lossless raw OTLP logs archival.
+    /// Non-blocking enqueue for OTLP logs archival; if saturated, counts both the dropped batch
+    /// and exact dropped events and emits a rate-limited error log.
     pub fn try_enqueue_logs(&self, wire_bytes: Bytes) -> bool {
         self.try_enqueue_kind(ColdSignalKind::Logs, wire_bytes)
     }
 
-    /// Non-blocking zero-copy enqueue for 100% lossless raw OTLP metrics archival.
+    /// Non-blocking enqueue for OTLP metrics archival; if saturated, counts both the dropped batch
+    /// and exact dropped events and emits a rate-limited error log.
     pub fn try_enqueue_metrics(&self, payload: Bytes) -> bool {
         self.try_enqueue_kind(ColdSignalKind::Metrics, payload)
     }
 
     fn try_enqueue_kind(&self, kind: ColdSignalKind, wire_bytes: Bytes) -> bool {
-        let cost = u32::try_from(wire_bytes.len().max(1)).unwrap_or(u32::MAX);
-        let Ok(permit) = Arc::clone(&self.byte_budget).try_acquire_many_owned(cost) else {
-            self.metrics.dropped_batches.fetch_add(1, Ordering::Relaxed);
-            return false;
-        };
-        if self
-            .tx
-            .try_send(ColdBatchJob {
-                kind,
-                wire_bytes,
-                _permit: permit,
-            })
-            .is_ok()
-        {
+        if let Some(res) = self.try_reserve_kind(kind, wire_bytes.len()) {
+            res.commit(wire_bytes);
             true
         } else {
-            self.metrics.dropped_batches.fetch_add(1, Ordering::Relaxed);
+            let reason = if self.spool_full.load(Ordering::Acquire) {
+                "spool_full"
+            } else {
+                "queue_saturated"
+            };
+            let ev = count_cold_wire_events(kind, &wire_bytes);
+            record_cold_drop(&self.metrics, kind, ev, true, reason);
             false
         }
     }
@@ -1437,13 +1686,28 @@ impl ColdTapHandle {
     }
 }
 
-/// Spawn the decoupled cold Arrow/Parquet archival worker backed by `object_store`.
+/// Spawn the cold Arrow/Parquet archival worker backed by `object_store` (without PII watcher).
 ///
 /// # Errors
 /// Returns [`ColdTapError`] if `destination` or object-store setup fails.
 pub fn spawn_cold_tap(cfg: ColdTapConfig) -> Result<(ColdTapHandle, JoinHandle<()>), ColdTapError> {
+    spawn_cold_tap_with_pii(cfg, None)
+}
+
+/// Spawn the cold Arrow/Parquet archival worker with a live-reloadable [`PiiFirewall`] watcher.
+/// When `cfg.archive_raw == false` (default), all traces, logs, and metrics are masked before
+/// Arrow/Parquet encoding.
+///
+/// # Errors
+/// Returns [`ColdTapError`] if `destination` or object-store setup fails.
+pub fn spawn_cold_tap_with_pii(
+    cfg: ColdTapConfig,
+    pii_rx: Option<watch::Receiver<Arc<PiiFirewall>>>,
+) -> Result<(ColdTapHandle, JoinHandle<()>), ColdTapError> {
     let (store, prefix) = build_object_store(&cfg)?;
-    Ok(spawn_cold_tap_with_store(cfg, store, prefix))
+    Ok(spawn_cold_tap_with_store_and_pii(
+        cfg, store, prefix, pii_rx,
+    ))
 }
 
 fn spawn_parquet_encoder_thread(
@@ -1473,28 +1737,102 @@ fn spawn_parquet_encoder_thread(
     (handle.as_ref().map(|_| enc_tx), handle)
 }
 
+struct ColdPiiState {
+    archive_raw: bool,
+    rx: Option<watch::Receiver<Arc<PiiFirewall>>>,
+    pii: Option<Arc<PiiFirewall>>,
+    cache: Option<PiiCache>,
+}
+
+impl ColdPiiState {
+    fn new(archive_raw: bool, mut rx: Option<watch::Receiver<Arc<PiiFirewall>>>) -> Self {
+        let (pii, cache) = if archive_raw {
+            (None, None)
+        } else if let Some(ref mut r) = rx {
+            let fw = Arc::clone(&*r.borrow_and_update());
+            let c = fw.new_cache();
+            (Some(fw), Some(c))
+        } else {
+            (None, None)
+        };
+        Self {
+            archive_raw,
+            rx,
+            pii,
+            cache,
+        }
+    }
+
+    fn refresh(&mut self) {
+        if self.archive_raw {
+            return;
+        }
+        if let Some(ref mut r) = self.rx
+            && r.has_changed().unwrap_or(false)
+        {
+            let fw = Arc::clone(&*r.borrow_and_update());
+            let c = fw.new_cache();
+            self.pii = Some(fw);
+            self.cache = Some(c);
+        }
+    }
+
+    fn mask_wire<'a>(
+        &mut self,
+        kind: ColdSignalKind,
+        wire: &'a [u8],
+    ) -> std::borrow::Cow<'a, [u8]> {
+        if self.archive_raw {
+            return std::borrow::Cow::Borrowed(wire);
+        }
+        self.refresh();
+        let (Some(fw), Some(cache)) = (&self.pii, &mut self.cache) else {
+            return std::borrow::Cow::Borrowed(wire);
+        };
+        if !fw.is_enabled() {
+            return std::borrow::Cow::Borrowed(wire);
+        }
+        match kind {
+            ColdSignalKind::Traces => fw.redact_otlp_traces_cached(wire, cache),
+            ColdSignalKind::Logs => fw.redact_otlp_logs_cached(wire, cache),
+            ColdSignalKind::Metrics => fw.redact_otlp_metrics_cached(wire, cache),
+        }
+    }
+}
+
 struct ColdBatchers {
     spans: SpanArrowBatcher,
     logs: LogArrowBatcher,
     metrics: MetricArrowBatcher,
+    pii: ColdPiiState,
 }
 
 impl ColdBatchers {
-    fn new(max_rows: usize, max_bytes: usize, flush_dur: Duration) -> Self {
+    fn new(
+        max_rows: usize,
+        max_bytes: usize,
+        flush_dur: Duration,
+        archive_raw: bool,
+        pii_rx: Option<watch::Receiver<Arc<PiiFirewall>>>,
+    ) -> Self {
         Self {
             spans: SpanArrowBatcher::new(max_rows, max_bytes, flush_dur),
             logs: LogArrowBatcher::new(max_rows, max_bytes, flush_dur),
             metrics: MetricArrowBatcher::new(max_rows, max_bytes, flush_dur),
+            pii: ColdPiiState::new(archive_raw, pii_rx),
         }
     }
 
     async fn ingest_job(&mut self, job: ColdBatchJob, ctx: &mut ColdFlushCtx, prefix: &str) {
         let now = Instant::now();
-        match job.kind {
+        let kind = job.kind;
+        let masked = self.pii.mask_wire(kind, &job.wire_bytes);
+        match kind {
             ColdSignalKind::Traces => {
-                let _ = scan_export_trace_request(&job.wire_bytes, |span| {
+                let _ = scan_export_trace_request(masked.as_ref(), |span| {
                     let _ = self.spans.push_span(&span, now);
                 });
+                drop(masked);
                 drop(job);
                 if self.spans.should_flush(now)
                     && let Ok(Some(flushed)) = self.spans.finish_batch(unix_now_ns())
@@ -1504,9 +1842,10 @@ impl ColdBatchers {
                 }
             }
             ColdSignalKind::Logs => {
-                let _ = scan_export_logs_request(&job.wire_bytes, |log| {
+                let _ = scan_export_logs_request(masked.as_ref(), |log| {
                     self.logs.push_log(&log, now);
                 });
+                drop(masked);
                 drop(job);
                 if self.logs.should_flush(now)
                     && let Ok(Some(flushed)) = self.logs.finish_batch(unix_now_ns())
@@ -1515,7 +1854,8 @@ impl ColdBatchers {
                 }
             }
             ColdSignalKind::Metrics => {
-                let _ = self.metrics.push_otlp_metrics_wire_at(&job.wire_bytes, now);
+                let _ = self.metrics.push_otlp_metrics_wire_at(masked.as_ref(), now);
+                drop(masked);
                 drop(job);
                 if self.metrics.should_flush(now)
                     && let Ok(Some(flushed)) = self.metrics.finish_batch(unix_now_ns())
@@ -1548,40 +1888,290 @@ impl ColdBatchers {
     }
 }
 
-/// Spawn the cold archival worker with an injected `ObjectStore` (ideal for chaos/failure testing).
+#[derive(Debug, Clone)]
+struct SpooledUploadMeta {
+    id: u64,
+    key: String,
+    kind: ColdSignalKind,
+    row_count: usize,
+    raw_wire_bytes: u64,
+    parquet_bytes: u64,
+}
+
+struct ColdUploadSpool {
+    dir: PathBuf,
+    max_bytes: u64,
+    next_id: u64,
+    entries: BTreeMap<u64, SpooledUploadMeta>,
+    total_bytes: u64,
+}
+
+impl ColdUploadSpool {
+    fn open(dir: PathBuf, max_bytes: u64) -> Option<Self> {
+        if fs::create_dir_all(&dir).is_err() {
+            return None;
+        }
+        let mut entries = BTreeMap::new();
+        let mut total_bytes = 0u64;
+        let mut max_id = 0u64;
+        if let Ok(rd) = fs::read_dir(&dir) {
+            for ent in rd.flatten() {
+                let path = ent.path();
+                let Some(name) = path.file_name().and_then(|s| s.to_str()) else {
+                    continue;
+                };
+                let Some(stem) = name
+                    .strip_prefix("cold-")
+                    .and_then(|s| s.strip_suffix(".meta"))
+                else {
+                    continue;
+                };
+                let Ok(id) = stem.parse::<u64>() else {
+                    continue;
+                };
+                let pq_path = dir.join(format!("cold-{id:016}.parquet"));
+                let Ok(pq_meta) = fs::metadata(&pq_path) else {
+                    let _ = fs::remove_file(&path);
+                    continue;
+                };
+                let Ok(raw_meta) = fs::read_to_string(&path) else {
+                    continue;
+                };
+                let mut lines = raw_meta.lines();
+                let Some(key) = lines.next().map(str::to_owned) else {
+                    continue;
+                };
+                let Some(kind) = lines.next().and_then(ColdSignalKind::from_str) else {
+                    continue;
+                };
+                let row_count = lines
+                    .next()
+                    .and_then(|s| s.parse::<usize>().ok())
+                    .unwrap_or(1);
+                let raw_wire_bytes = lines
+                    .next()
+                    .and_then(|s| s.parse::<u64>().ok())
+                    .unwrap_or(0);
+                let pq_len = pq_meta.len();
+                entries.insert(
+                    id,
+                    SpooledUploadMeta {
+                        id,
+                        key,
+                        kind,
+                        row_count,
+                        raw_wire_bytes,
+                        parquet_bytes: pq_len,
+                    },
+                );
+                total_bytes = total_bytes.saturating_add(pq_len);
+                if id > max_id {
+                    max_id = id;
+                }
+            }
+        }
+        Some(Self {
+            dir,
+            max_bytes: max_bytes.max(64 * 1024),
+            next_id: max_id.saturating_add(1),
+            entries,
+            total_bytes,
+        })
+    }
+
+    fn can_fit(&self, len: u64) -> bool {
+        self.total_bytes.saturating_add(len) <= self.max_bytes
+    }
+
+    fn save(
+        &mut self,
+        key: &str,
+        kind: ColdSignalKind,
+        row_count: usize,
+        raw_wire_bytes: u64,
+        parquet_bytes: &[u8],
+        allow_overflow: bool,
+    ) -> Result<u64, ()> {
+        let len = parquet_bytes.len() as u64;
+        if !allow_overflow && !self.can_fit(len) {
+            return Err(());
+        }
+        let id = self.next_id;
+        self.next_id = self.next_id.saturating_add(1);
+        let pq_tmp = self.dir.join(format!("cold-{id:016}.parquet.tmp"));
+        let pq_path = self.dir.join(format!("cold-{id:016}.parquet"));
+        let meta_tmp = self.dir.join(format!("cold-{id:016}.meta.tmp"));
+        let meta_path = self.dir.join(format!("cold-{id:016}.meta"));
+        if fs::write(&pq_tmp, parquet_bytes).is_err() || fs::rename(&pq_tmp, &pq_path).is_err() {
+            let _ = fs::remove_file(&pq_tmp);
+            return Err(());
+        }
+        let meta_body = format!("{key}\n{}\n{row_count}\n{raw_wire_bytes}\n", kind.as_str());
+        if fs::write(&meta_tmp, meta_body).is_err() || fs::rename(&meta_tmp, &meta_path).is_err() {
+            let _ = fs::remove_file(&meta_tmp);
+            let _ = fs::remove_file(&pq_path);
+            return Err(());
+        }
+        self.entries.insert(
+            id,
+            SpooledUploadMeta {
+                id,
+                key: key.to_owned(),
+                kind,
+                row_count,
+                raw_wire_bytes,
+                parquet_bytes: len,
+            },
+        );
+        self.total_bytes = self.total_bytes.saturating_add(len);
+        Ok(self.total_bytes)
+    }
+
+    fn peek_oldest(&self) -> Option<(SpooledUploadMeta, PathBuf)> {
+        let (_, meta) = self.entries.iter().next()?;
+        let pq_path = self.dir.join(format!("cold-{:016}.parquet", meta.id));
+        Some((meta.clone(), pq_path))
+    }
+
+    fn remove(&mut self, id: u64) -> u64 {
+        let pq_path = self.dir.join(format!("cold-{id:016}.parquet"));
+        let meta_path = self.dir.join(format!("cold-{id:016}.meta"));
+        let _ = fs::remove_file(pq_path);
+        let _ = fs::remove_file(meta_path);
+        if let Some(m) = self.entries.remove(&id) {
+            self.total_bytes = self.total_bytes.saturating_sub(m.parquet_bytes);
+        }
+        self.total_bytes
+    }
+
+    fn is_full(&self) -> bool {
+        self.total_bytes >= self.max_bytes
+    }
+}
+
+async fn drain_spool_once(
+    spool_mu: &Arc<Mutex<ColdUploadSpool>>,
+    store: &Arc<dyn ObjectStore>,
+    metrics: &Arc<ColdTapMetrics>,
+    spool_full: &Arc<AtomicBool>,
+) {
+    for _ in 0..8 {
+        let next = {
+            let Ok(sp) = spool_mu.lock() else { return };
+            sp.peek_oldest()
+        };
+        let Some((meta, pq_path)) = next else {
+            return;
+        };
+        let Ok(raw) = fs::read(&pq_path) else {
+            if let Ok(mut sp) = spool_mu.lock() {
+                let bytes = sp.remove(meta.id);
+                metrics.spooled_bytes.store(bytes, Ordering::Relaxed);
+                spool_full.store(sp.is_full(), Ordering::Release);
+            }
+            continue;
+        };
+        let obj_path = ObjPath::from(meta.key.clone());
+        if store
+            .put(&obj_path, PutPayload::from_bytes(Bytes::from(raw)))
+            .await
+            .is_ok()
+        {
+            record_flush_success(
+                metrics,
+                meta.kind,
+                meta.row_count,
+                meta.raw_wire_bytes,
+                meta.parquet_bytes,
+            );
+            metrics.spool_replayed_files.fetch_add(1, Ordering::Relaxed);
+            if let Ok(mut sp) = spool_mu.lock() {
+                let bytes = sp.remove(meta.id);
+                metrics.spooled_bytes.store(bytes, Ordering::Relaxed);
+                spool_full.store(sp.is_full(), Ordering::Release);
+            }
+        } else {
+            break;
+        }
+    }
+}
+
+/// Spawn the cold archival worker with an injected `ObjectStore` (without PII watcher).
 pub fn spawn_cold_tap_with_store(
     cfg: ColdTapConfig,
     store: Arc<dyn ObjectStore>,
     prefix: String,
 ) -> (ColdTapHandle, JoinHandle<()>) {
-    let (tx, mut rx) = mpsc::channel::<ColdBatchJob>(cfg.queue_capacity);
+    spawn_cold_tap_with_store_and_pii(cfg, store, prefix, None)
+}
+
+/// Spawn the cold archival worker with an injected `ObjectStore` and optional live [`PiiFirewall`] watcher.
+#[allow(clippy::too_many_lines)]
+pub fn spawn_cold_tap_with_store_and_pii(
+    cfg: ColdTapConfig,
+    store: Arc<dyn ObjectStore>,
+    prefix: String,
+    pii_rx: Option<watch::Receiver<Arc<PiiFirewall>>>,
+) -> (ColdTapHandle, JoinHandle<()>) {
+    let full_policy = ColdFullPolicy::from_str(&cfg.on_full);
+    let (tx, mut rx) = mpsc::channel::<ColdBatchJob>(cfg.queue_capacity.max(1));
     let max_queue_bytes = usize::try_from(cfg.max_queue_bytes.as_u64()).unwrap_or(32 * 1024 * 1024);
-    let byte_budget = Arc::new(Semaphore::new(max_queue_bytes));
+    let byte_budget = Arc::new(Semaphore::new(max_queue_bytes.max(1)));
     let metrics = Arc::new(ColdTapMetrics::default());
     let task_metrics = Arc::clone(&metrics);
+    let spool_full = Arc::new(AtomicBool::new(false));
+    let task_spool_full = Arc::clone(&spool_full);
+
+    let spool = if cfg.spool_dir.trim().is_empty() {
+        None
+    } else {
+        ColdUploadSpool::open(
+            PathBuf::from(cfg.spool_dir.trim()),
+            cfg.spool_max_bytes.as_u64(),
+        )
+        .map(|sp| {
+            task_metrics
+                .spooled_bytes
+                .store(sp.total_bytes, Ordering::Relaxed);
+            if full_policy == ColdFullPolicy::Block && sp.is_full() {
+                task_spool_full.store(true, Ordering::Release);
+            }
+            Arc::new(Mutex::new(sp))
+        })
+    };
 
     let handle = tokio::spawn(async move {
         let max_bytes = usize::try_from(cfg.max_bytes.as_u64()).unwrap_or(32 * 1024 * 1024);
         let flush_dur = cfg.flush_interval.as_duration();
-        let mut batchers = ColdBatchers::new(cfg.max_rows, max_bytes, flush_dur);
+        let mut batchers =
+            ColdBatchers::new(cfg.max_rows, max_bytes, flush_dur, cfg.archive_raw, pii_rx);
         let mut tick = tokio::time::interval(
             (flush_dur / 4).clamp(Duration::from_millis(50), Duration::from_secs(1)),
         );
         tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
 
         let (enc_tx, enc_thread) = spawn_parquet_encoder_thread(cfg.zstd_level);
+        let (shutdown_tx, shutdown_rx) = watch::channel(false);
 
         let mut ctx = ColdFlushCtx {
-            store,
+            store: Arc::clone(&store),
             node_id: cfg.node_id,
             zstd_level: cfg.zstd_level,
             max_retries: cfg.max_retries,
+            full_policy,
             seq: 0,
             in_flight_sem: Arc::new(Semaphore::new(2)),
             in_flight_tasks: Vec::new(),
             enc_tx,
+            spool: spool.clone(),
+            spool_full: Arc::clone(&task_spool_full),
+            shutdown_rx,
             metrics: task_metrics,
         };
+
+        if let Some(ref sp) = spool {
+            drain_spool_once(sp, &store, &ctx.metrics, &task_spool_full).await;
+        }
 
         loop {
             tokio::select! {
@@ -1591,15 +2181,24 @@ pub fn spawn_cold_tap_with_store(
                 }
                 _ = tick.tick() => {
                     batchers.flush_due(Instant::now(), false, &mut ctx, &prefix).await;
+                    if let Some(ref sp) = spool {
+                        drain_spool_once(sp, &store, &ctx.metrics, &task_spool_full).await;
+                    }
                 }
             }
         }
 
+        // Ingress channel closed: notify persistent upload retries so graceful shutdown completes
+        // cleanly after final retries / spooling rather than blocking forever.
+        let _ = shutdown_tx.send(true);
         batchers
             .flush_due(Instant::now(), true, &mut ctx, &prefix)
             .await;
         for t in ctx.in_flight_tasks {
             let _ = t.await;
+        }
+        if let Some(ref sp) = spool {
+            drain_spool_once(sp, &store, &ctx.metrics, &task_spool_full).await;
         }
         drop(ctx.enc_tx.take());
         if let Some(th) = enc_thread {
@@ -1611,6 +2210,8 @@ pub fn spawn_cold_tap_with_store(
         ColdTapHandle {
             tx,
             byte_budget,
+            full_policy,
+            spool_full,
             metrics,
         },
         handle,
@@ -1627,14 +2228,19 @@ struct ColdFlushCtx {
     node_id: String,
     zstd_level: i32,
     max_retries: u32,
+    full_policy: ColdFullPolicy,
     seq: u64,
     in_flight_sem: Arc<Semaphore>,
     in_flight_tasks: Vec<JoinHandle<()>>,
     enc_tx: Option<mpsc::Sender<EncodeRequest>>,
+    spool: Option<Arc<Mutex<ColdUploadSpool>>>,
+    spool_full: Arc<AtomicBool>,
+    shutdown_rx: watch::Receiver<bool>,
     metrics: Arc<ColdTapMetrics>,
 }
 
 impl ColdFlushCtx {
+    #[allow(clippy::too_many_lines)]
     async fn spawn_flush(&mut self, flushed: FlushedSpanBatch, kind: ColdSignalKind, prefix: &str) {
         let now_unix_ns = unix_now_ns();
         self.in_flight_tasks.retain(|h| !h.is_finished());
@@ -1644,11 +2250,7 @@ impl ColdFlushCtx {
 
         self.seq = self.seq.saturating_add(1);
         let my_seq = self.seq;
-        let signal_dir = match kind {
-            ColdSignalKind::Traces => "traces",
-            ColdSignalKind::Logs => "logs",
-            ColdSignalKind::Metrics => "metrics",
-        };
+        let signal_dir = kind.as_str();
         let key = format_signal_partition_key(
             prefix,
             signal_dir,
@@ -1661,10 +2263,16 @@ impl ColdFlushCtx {
         let metrics = Arc::clone(&self.metrics);
         let zstd_level = self.zstd_level;
         let max_retries = self.max_retries;
+        let full_policy = self.full_policy;
         let enc_tx = self.enc_tx.clone();
+        let spool = self.spool.clone();
+        let spool_full = Arc::clone(&self.spool_full);
+        let mut shutdown_rx = self.shutdown_rx.clone();
 
         self.in_flight_tasks.push(tokio::spawn(async move {
             let _permit = permit;
+            let row_count = flushed.row_count;
+            let raw_wire_bytes = flushed.raw_wire_bytes;
             let batch = flushed.batch;
             let encoded_res = if let Some(tx) = enc_tx {
                 let (reply_tx, reply_rx) = tokio::sync::oneshot::channel();
@@ -1685,48 +2293,137 @@ impl ColdFlushCtx {
             };
             let Some(Ok(parquet_bytes)) = encoded_res else {
                 metrics.failed_flushes.fetch_add(1, Ordering::Relaxed);
-                COLD_FLUSH_FAIL_LOG.emit(
-                    LogLevel::Error,
-                    "cold_flush_failed",
-                    &[("signal", signal_dir), ("reason", "parquet_encode")],
-                );
+                record_cold_drop(&metrics, kind, row_count as u64, false, "parquet_encode");
                 return;
             };
 
-            let obj_path = ObjPath::from(key);
+            let obj_path = ObjPath::from(key.clone());
             let pq_len = parquet_bytes.len() as u64;
             let mut rng_state =
                 0x9E37_79B9_7F4A_7C15u64 ^ my_seq.wrapping_mul(0x517C_C1B7_2722_0A95);
 
+            // First try bounded retries against object storage.
             if put_with_retries(
                 &store,
                 &obj_path,
-                parquet_bytes,
+                parquet_bytes.clone(),
                 max_retries,
                 &mut rng_state,
                 &metrics,
             )
             .await
             {
-                record_flush_success(
-                    &metrics,
-                    kind,
-                    flushed.row_count,
-                    flushed.raw_wire_bytes,
-                    pq_len,
-                );
-            } else {
-                metrics.failed_flushes.fetch_add(1, Ordering::Relaxed);
-                COLD_FLUSH_FAIL_LOG.emit(
-                    LogLevel::Error,
-                    "cold_flush_failed",
-                    &[
-                        ("signal", signal_dir),
-                        ("key", obj_path.as_ref()),
-                        ("reason", "object_store_put"),
-                    ],
-                );
+                record_flush_success(&metrics, kind, row_count, raw_wire_bytes, pq_len);
+                return;
             }
+
+            // Upload failed after max_retries:
+            // 1) If local spool_dir is configured, persist the Parquet file to disk for automatic
+            //    replay on recovery or restart (allowing slight overflow on shutdown in block mode).
+            if let Some(ref sp_mu) = spool {
+                let allow_overflow = full_policy == ColdFullPolicy::Block && *shutdown_rx.borrow();
+                let spooled_res = sp_mu.lock().ok().and_then(|mut sp| {
+                    sp.save(
+                        &key,
+                        kind,
+                        row_count,
+                        raw_wire_bytes,
+                        &parquet_bytes,
+                        allow_overflow,
+                    )
+                    .ok()
+                    .map(|bytes| (bytes, sp.is_full()))
+                });
+                if let Some((bytes, is_full)) = spooled_res {
+                    metrics.spooled_files.fetch_add(1, Ordering::Relaxed);
+                    metrics.spooled_bytes.store(bytes, Ordering::Relaxed);
+                    if full_policy == ColdFullPolicy::Block && is_full {
+                        spool_full.store(true, Ordering::Release);
+                    }
+                    COLD_FLUSH_FAIL_LOG.emit(
+                        LogLevel::Warn,
+                        "cold_flush_spooled",
+                        &[
+                            ("signal", signal_dir),
+                            ("key", obj_path.as_ref()),
+                            ("reason", "object_store_put_spooled_to_disk"),
+                        ],
+                    );
+                    return;
+                }
+            }
+
+            // 2) In on_full="block" mode without available disk spool, hold this in-flight upload
+            //    permit and keep retrying with capped backoff while live so ingress pushes back
+            //    (429/503/TCP) instead of silently dropping Parquet files.
+            if full_policy == ColdFullPolicy::Block {
+                let mut attempt = max_retries;
+                while !*shutdown_rx.borrow() {
+                    let delay = backoff_delay(attempt, &mut rng_state);
+                    attempt = attempt.saturating_add(1);
+                    tokio::select! {
+                        () = tokio::time::sleep(delay) => {}
+                        _ = shutdown_rx.changed() => {
+                            if *shutdown_rx.borrow() {
+                                break;
+                            }
+                        }
+                    }
+                    metrics.retries.fetch_add(1, Ordering::Relaxed);
+                    if store
+                        .put(&obj_path, PutPayload::from_bytes(parquet_bytes.clone()))
+                        .await
+                        .is_ok()
+                    {
+                        record_flush_success(&metrics, kind, row_count, raw_wire_bytes, pq_len);
+                        return;
+                    }
+                    // If a spool_dir exists and drained while we waited, try saving there too.
+                    if let Some(ref sp_mu) = spool
+                        && let Some((bytes, is_full)) = sp_mu.lock().ok().and_then(|mut sp| {
+                            sp.save(&key, kind, row_count, raw_wire_bytes, &parquet_bytes, false)
+                                .ok()
+                                .map(|b| (b, sp.is_full()))
+                        })
+                    {
+                        metrics.spooled_files.fetch_add(1, Ordering::Relaxed);
+                        metrics.spooled_bytes.store(bytes, Ordering::Relaxed);
+                        spool_full.store(is_full, Ordering::Release);
+                        return;
+                    }
+                }
+                // On shutdown with spool_dir, make one final overflow write so data survives restart.
+                if let Some(ref sp_mu) = spool
+                    && let Some(bytes) = sp_mu.lock().ok().and_then(|mut sp| {
+                        sp.save(&key, kind, row_count, raw_wire_bytes, &parquet_bytes, true)
+                            .ok()
+                    })
+                {
+                    metrics.spooled_files.fetch_add(1, Ordering::Relaxed);
+                    metrics.spooled_bytes.store(bytes, Ordering::Relaxed);
+                    return;
+                }
+            }
+
+            // 3) Unrecoverable upload failure (drop mode, or shutdown while remote store is still down):
+            //    NEVER fail silently — count both failed_flushes and exact dropped_events + log error.
+            metrics.failed_flushes.fetch_add(1, Ordering::Relaxed);
+            record_cold_drop(
+                &metrics,
+                kind,
+                row_count as u64,
+                false,
+                "object_store_put_failed",
+            );
+            COLD_FLUSH_FAIL_LOG.emit(
+                LogLevel::Error,
+                "cold_flush_failed",
+                &[
+                    ("signal", signal_dir),
+                    ("key", obj_path.as_ref()),
+                    ("reason", "object_store_put"),
+                ],
+            );
         }));
     }
 }
