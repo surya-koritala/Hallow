@@ -71,6 +71,9 @@ pub enum WalFullPolicy {
     /// Refuse the append with [`WalAppendError::DiskFull`] and never delete already-accepted segments
     /// (used by `on_backpressure = "block"`).
     RejectWhenFull,
+    /// Persist already-accepted shutdown/in-flight overflow frames even if disk usage temporarily
+    /// exceeds `max_disk_bytes`, without deleting any existing segments so everything replays on restart.
+    AllowOverflow,
 }
 
 /// Statistics returned when a WAL append succeeds.
@@ -313,7 +316,7 @@ impl DiskWal {
             FRAME_HEADER_LEN_V2
         };
         let frame_len = (header_len + payload.len()) as u64;
-        if frame_len > self.max_disk_bytes {
+        if policy != WalFullPolicy::AllowOverflow && frame_len > self.max_disk_bytes {
             return Err(WalAppendError::Io(io::Error::new(
                 io::ErrorKind::InvalidInput,
                 "WAL frame exceeds max_disk_bytes ceiling",
@@ -327,6 +330,7 @@ impl DiskWal {
                 }
                 (0, 0)
             }
+            WalFullPolicy::AllowOverflow => (0, 0),
             WalFullPolicy::EvictOldest => {
                 // Rotate active segment before evicting so active segment isn't partially truncated.
                 if let Some(ref act) = self.active

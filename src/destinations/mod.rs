@@ -412,7 +412,12 @@ pub struct DestinationConfig {
     /// Maximum wait time in milliseconds before flushing a partial open batch (`0` uses the
     /// vendor-safe default for `kind`).
     pub batch_max_wait_ms: u64,
-    /// Queue saturation behavior: `"block"` (lossless async backpressure, default) or `"drop"` (non-blocking).
+    /// Queue & WAL saturation behavior: `"block"` (lossless backpressure; returns HTTP 503/429
+    /// when full without evicting WAL segments — note that on a shared fan-out or weighted route,
+    /// one `"block"` destination with a full WAL causes Hallow to reject logs for every
+    /// destination on that route; use `"drop"` for secondary/lower-priority destinations) or
+    /// `"drop"` (non-blocking; evicts oldest WAL segment and counts exact events in
+    /// `hallow_dest_dropped_events_total`).
     pub on_backpressure: String,
     pub concurrency: usize,
     pub max_retries: u32,
