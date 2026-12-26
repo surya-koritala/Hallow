@@ -4324,6 +4324,30 @@
           "default": 5000,
           "description": "Circuit breaker open cooldown duration in milliseconds."
         },
+        "splunk_hec_ack_enabled": {
+          "type": "boolean",
+          "default": false,
+          "description": "Enable Splunk HEC indexer acknowledgement (X-Splunk-Request-Channel + /services/collector/ack polling). Batches are considered delivered only when ack returns true and are resent with the same fields.hallow_event_id on timeout (at-least-once delivery)."
+        },
+        "splunk_hec_channel": {
+          "type": "string",
+          "default": "",
+          "description": "Optional explicit channel GUID sent in X-Splunk-Request-Channel for Splunk HEC indexer ack. Auto-generated per destination when empty."
+        },
+        "splunk_hec_ack_timeout_ms": {
+          "type": "integer",
+          "minimum": 50,
+          "maximum": 600000,
+          "default": 30000,
+          "description": "Maximum milliseconds to wait for Splunk HEC /services/collector/ack true before resending the batch."
+        },
+        "splunk_hec_ack_poll_interval_ms": {
+          "type": "integer",
+          "minimum": 10,
+          "maximum": 30000,
+          "default": 250,
+          "description": "Polling interval in milliseconds for Splunk HEC /services/collector/ack."
+        },
         "tls": {
           "$ref": "#/$defs/ClientTlsConfig",
           "description": "Outbound TLS/mTLS credentials."

@@ -113,6 +113,59 @@ export function ReferencePage() {
           </p>
         </div>
         <CodeBlock code={REF_DESTINATIONS_WAL_TOML} lang="toml" label="[destinations] FIFO WAL & Circuit Breaker" />
+
+        <h3>At-Least-Once Delivery, Splunk HEC Indexer Ack &amp; Error Handling</h3>
+        <p>
+          Hallow provides <strong>at-least-once delivery</strong> (not exactly-once): during downstream crashes,
+          network partitions, or ack timeouts, an event may be delivered more than once. For <code>splunk_hec</code>{' '}
+          destinations, Hallow stamps a stable indexed <code>fields.hallow_event_id</code> on every event that stays
+          identical across retries and WAL replays so Splunk queries can measure and remove duplicates with{' '}
+          <code>| stats count, dc(hallow_event_id)</code> or <code>| dedup hallow_event_id</code>.
+        </p>
+        <DataTable id="splunk-wal-modes-caption" caption="How unacked Splunk HEC batches behave under each wal_mode">
+          <thead>
+            <tr>
+              <th scope="col"><code>wal_mode</code></th>
+              <th scope="col">Splunk HEC Indexer Ack &amp; Crash Behavior</th>
+            </tr>
+          </thead>
+          <tbody>
+            <tr>
+              <th scope="row"><code>&quot;always&quot;</code> (+ <code>wal_sync_mode = &quot;fsync&quot;</code>)</th>
+              <td>
+                Every batch is persisted to the WAL before sending to Splunk HEC and its per-segment replay checkpoint
+                advances only after <code>/services/collector/ack</code> returns <code>true</code>. Survives both
+                Splunk crashes and Hallow <code>SIGKILL</code> without losing unacked batches (resends with the same{' '}
+                <code>hallow_event_id</code>; at-least-once).
+              </td>
+            </tr>
+            <tr>
+              <th scope="row"><code>&quot;on_backpressure&quot;</code></th>
+              <td>
+                Healthy batches stream through RAM. If Splunk stalls, returns <code>503</code>, or an indexer ack
+                times out after retries, the unacked batch spills to the WAL and stays there until acked. Note: an
+                in-flight batch awaiting its first ack in RAM is not yet on disk if Hallow itself is{' '}
+                <code>SIGKILL</code>&apos;d; use <code>wal_mode = &quot;always&quot;</code> when Hallow crash recovery
+                for in-flight unacked batches is required.
+              </td>
+            </tr>
+            <tr>
+              <th scope="row"><code>&quot;off&quot;</code> (default)</th>
+              <td>
+                Unacked batches retry in memory up to <code>max_retries</code>, then go to <code>failover_to</code> /{' '}
+                <code>dlq_uri</code> or drop (<code>hallow_dest_dropped_events_total</code>).
+              </td>
+            </tr>
+          </tbody>
+        </DataTable>
+        <p>
+          <strong>HTTP Error Routing:</strong> Permanent client rejections (<code>HTTP 400</code>, <code>413</code>,{' '}
+          <code>422</code>) increment <code>hallow_dest_permanent_errors_total</code>, route straight to{' '}
+          <code>dlq_uri</code>, and advance the WAL segment checkpoint so a single malformed batch never blocks healthy
+          traffic behind it. Authentication errors (<code>HTTP 401</code>, <code>403</code>) increment{' '}
+          <code>hallow_dest_auth_errors_total</code>, emit a rate-limited <code>dest_auth_error</code> alert, and keep
+          batches in the WAL until credentials are fixed.
+        </p>
       </section>
 
       <section class="doc-section" id="ha-leader">

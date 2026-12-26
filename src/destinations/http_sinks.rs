@@ -21,7 +21,7 @@ use crate::destinations::{
     push_json_str, severity_num_to_text, snappy_compress,
 };
 use crate::sources::collectors::encode_base64;
-use crate::sources::resolve_secret;
+use crate::sources::{mini_json, resolve_secret};
 use crate::tls::HallowHttpClient;
 use crate::wire::{append_len_field, encode_varint, scan_export_logs_request};
 use arrow_array::{RecordBatch, StringArray, UInt8Array, UInt64Array};
@@ -30,11 +30,13 @@ use bytes::Bytes;
 use http::header::{AUTHORIZATION, CONTENT_ENCODING, CONTENT_TYPE, HOST, USER_AGENT};
 use http::{HeaderName, Method, Request, StatusCode, Uri};
 use http_body_util::{BodyExt, Full};
+use ring::rand::{SecureRandom, SystemRandom};
 use ring::{digest, hmac};
 use std::collections::BTreeMap;
 use std::fmt::Write as _;
 use std::sync::Arc;
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 /// Encoded outbound HTTP request ready to transmit to a destination endpoint.
 #[derive(Debug, Clone)]
@@ -47,6 +49,17 @@ pub struct EncodedHttpBatch {
     pub event_count: usize,
 }
 
+/// Classification of an outbound HTTP/gRPC delivery failure driving WAL vs. DLQ routing.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum HttpFailureClass {
+    /// Transient transport/timeout/429/5xx or Splunk indexer ack timeout (retry / retain in WAL).
+    Retryable,
+    /// Permanent client rejection (e.g. HTTP 400/404/413/422) — route to DLQ, never block WAL.
+    Permanent,
+    /// Authentication or authorization failure (HTTP 401/403, gRPC 7/16) — retain in WAL and alert.
+    Auth,
+}
+
 /// Outcome of delivering one batch to an HTTP destination.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum HttpDeliverOutcome {
@@ -54,19 +67,34 @@ pub enum HttpDeliverOutcome {
         events: usize,
         bytes: usize,
         retries: u32,
+        ack_timeouts: u32,
     },
     Failed {
         reason: String,
         retries: u32,
+        class: HttpFailureClass,
+        ack_timeouts: u32,
     },
 }
 
 /// Encode an OTLP wire payload into the native HTTP wire format for `cfg.kind`.
-#[allow(clippy::too_many_lines)]
 pub fn encode_http_destination_batch(
     cfg: &DestinationConfig,
     signal: DestSignal,
     otlp_payload: &Bytes,
+) -> Option<EncodedHttpBatch> {
+    encode_http_destination_batch_with_uid(cfg, signal, otlp_payload, 0)
+}
+
+/// Encode an OTLP wire payload into the native HTTP wire format for `cfg.kind`, incorporating
+/// a stable `batch_uid` so per-event IDs (e.g. Splunk HEC `fields.hallow_event_id`) remain
+/// identical across retries and WAL replays while staying unique across distinct batches.
+#[allow(clippy::too_many_lines)]
+pub fn encode_http_destination_batch_with_uid(
+    cfg: &DestinationConfig,
+    signal: DestSignal,
+    otlp_payload: &Bytes,
+    batch_uid: u64,
 ) -> Option<EncodedHttpBatch> {
     match cfg.kind {
         DestinationKind::OtlpHttp => {
@@ -113,11 +141,11 @@ pub fn encode_http_destination_batch(
             })
         }
         DestinationKind::SplunkHec => {
-            let logs = extract_otlp_logs(otlp_payload);
-            if logs.is_empty() {
+            let (raw, count) =
+                encode_splunk_hec_ndjson_from_otlp(otlp_payload, &cfg.index, batch_uid);
+            if count == 0 {
                 return None;
             }
-            let raw = encode_splunk_hec_ndjson(&logs, &cfg.index);
             let (body, enc) = compress_outbound(&cfg.compression, Bytes::from(raw));
             Some(EncodedHttpBatch {
                 uri: append_path_if_missing(&cfg.endpoint, "/services/collector/event"),
@@ -125,7 +153,7 @@ pub fn encode_http_destination_batch(
                 content_encoding: enc,
                 extra_header: None,
                 body,
-                event_count: logs.len(),
+                event_count: count,
             })
         }
         DestinationKind::DatadogLogs => {
@@ -810,11 +838,231 @@ fn format_iso8601_utc_ms(ts_ns: u64) -> String {
     format!("{y:04}-{m:02}-{d:02}T{hh:02}:{mm:02}:{ss:02}.{millis:03}Z")
 }
 
-/// Encode logs as Splunk HEC NDJSON (`{"time":...,"source":...,"sourcetype":...,"index":...,"event":...}`).
+/// Compute a deterministic 128-bit UUID-formatted `hallow_event_id` so retries and WAL replays
+/// emit the exact same event identifier for counting and deduplication in Splunk.
+pub fn stable_splunk_event_id(
+    batch_uid: u64,
+    record_idx: usize,
+    timestamp_ns: u64,
+    severity_number: u8,
+    service_name: &str,
+    body: &str,
+) -> String {
+    let mut ctx = digest::Context::new(&digest::SHA256);
+    ctx.update(b"hallow-event-id-v1");
+    ctx.update(&batch_uid.to_le_bytes());
+    ctx.update(&(u64::try_from(record_idx).unwrap_or(u64::MAX)).to_le_bytes());
+    ctx.update(&timestamp_ns.to_le_bytes());
+    ctx.update(&[severity_number]);
+    ctx.update(&(u64::try_from(service_name.len()).unwrap_or(u64::MAX)).to_le_bytes());
+    ctx.update(service_name.as_bytes());
+    ctx.update(&(u64::try_from(body.len()).unwrap_or(u64::MAX)).to_le_bytes());
+    ctx.update(body.as_bytes());
+    let hash = ctx.finish();
+    let b = hash.as_ref();
+    format!(
+        "{:02x}{:02x}{:02x}{:02x}-{:02x}{:02x}-{:02x}{:02x}-{:02x}{:02x}-{:02x}{:02x}{:02x}{:02x}{:02x}{:02x}",
+        b[0],
+        b[1],
+        b[2],
+        b[3],
+        b[4],
+        b[5],
+        b[6],
+        b[7],
+        b[8],
+        b[9],
+        b[10],
+        b[11],
+        b[12],
+        b[13],
+        b[14],
+        b[15]
+    )
+}
+
+/// Generate a random RFC 4122 `UUIDv4` string for Splunk HEC `X-Splunk-Request-Channel`.
+pub fn generate_splunk_hec_channel() -> String {
+    static FALLBACK_SEQ: AtomicU64 = AtomicU64::new(1);
+    let mut bytes = [0u8; 16];
+    let rng = SystemRandom::new();
+    if rng.fill(&mut bytes).is_err() {
+        let now = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map_or(0, |d| u64::try_from(d.as_nanos()).unwrap_or(0));
+        let seq = FALLBACK_SEQ.fetch_add(1, Ordering::Relaxed);
+        bytes[0..8].copy_from_slice(&now.to_le_bytes());
+        bytes[8..16].copy_from_slice(&seq.to_le_bytes());
+    }
+    bytes[6] = (bytes[6] & 0x0F) | 0x40;
+    bytes[8] = (bytes[8] & 0x3F) | 0x80;
+    format!(
+        "{:02x}{:02x}{:02x}{:02x}-{:02x}{:02x}-{:02x}{:02x}-{:02x}{:02x}-{:02x}{:02x}{:02x}{:02x}{:02x}{:02x}",
+        bytes[0],
+        bytes[1],
+        bytes[2],
+        bytes[3],
+        bytes[4],
+        bytes[5],
+        bytes[6],
+        bytes[7],
+        bytes[8],
+        bytes[9],
+        bytes[10],
+        bytes[11],
+        bytes[12],
+        bytes[13],
+        bytes[14],
+        bytes[15]
+    )
+}
+
+/// Resolve the Splunk HEC indexer acknowledgement endpoint (`/services/collector/ack`) from
+/// a Splunk HEC event URI.
+pub fn resolve_splunk_ack_uri(event_uri: &str) -> String {
+    let without_query = event_uri.split('?').next().unwrap_or(event_uri).trim();
+    let trimmed = without_query.trim_end_matches('/');
+    for suffix in [
+        "/services/collector/event/1.0",
+        "/services/collector/event",
+        "/services/collector/raw/1.0",
+        "/services/collector/raw",
+        "/services/collector/ack",
+        "/services/collector",
+    ] {
+        if let Some(base) = trimmed.strip_suffix(suffix) {
+            return format!("{base}/services/collector/ack");
+        }
+    }
+    format!("{trimmed}/services/collector/ack")
+}
+
+/// Parse `ackId` from a Splunk HEC HTTP 200 JSON response (`{"text":"Success","code":0,"ackId":42}`).
+pub fn parse_splunk_ack_id(body: &[u8]) -> Option<u64> {
+    let mut ack_id: Option<u64> = None;
+    let mut code: Option<u64> = None;
+    let _ = mini_json::for_each_object_field(body, |k, v| match k {
+        "ackId" => {
+            if let Ok(n) = mini_json::value_as_string(v).trim().parse::<u64>() {
+                ack_id = Some(n);
+            }
+        }
+        "code" => {
+            if let Ok(n) = mini_json::value_as_string(v).trim().parse::<u64>() {
+                code = Some(n);
+            }
+        }
+        _ => {}
+    });
+    if code.is_some_and(|c| c != 0) {
+        return None;
+    }
+    ack_id
+}
+
+/// Parse `acks["<ack_id>"]` boolean status from a Splunk `/services/collector/ack` response
+/// (`{"acks":{"42":true}}`).
+pub fn parse_splunk_ack_status(body: &[u8], ack_id: u64) -> Option<bool> {
+    let target = ack_id.to_string();
+    let mut result: Option<bool> = None;
+    let _ = mini_json::for_each_object_field(body, |k, v| {
+        if k == "acks" {
+            let _ = mini_json::for_each_object_field(v, |ak, av| {
+                if ak == target {
+                    let s = mini_json::value_as_string(av);
+                    let norm = s.trim();
+                    if norm.eq_ignore_ascii_case("true") {
+                        result = Some(true);
+                    } else if norm.eq_ignore_ascii_case("false") {
+                        result = Some(false);
+                    }
+                }
+            });
+        }
+    });
+    result
+}
+
+/// Encode OTLP log wire bytes as Splunk HEC NDJSON including a stable indexed
+/// `fields.hallow_event_id` for duplicate detection and `| dedup hallow_event_id` in Splunk.
+pub fn encode_splunk_hec_ndjson_from_otlp(
+    otlp_payload: &[u8],
+    index: &str,
+    batch_uid: u64,
+) -> (String, usize) {
+    let dynamic_idx = crate::expr::has_template_vars(index);
+    let mut out = String::with_capacity(otlp_payload.len().saturating_mul(2).max(256));
+    let mut count = 0usize;
+
+    let _ = scan_export_logs_request(otlp_payload, |rec| {
+        let idx = count;
+        count += 1;
+        let ts_ns = if rec.time_unix_nano > 0 {
+            rec.time_unix_nano
+        } else {
+            rec.observed_time_unix_nano
+        };
+        let svc = if rec.service_name.is_empty() {
+            "unknown".to_owned()
+        } else {
+            String::from_utf8_lossy(rec.service_name).into_owned()
+        };
+        let sev_text = if rec.severity_text.is_empty() {
+            severity_num_to_text(rec.severity_number).to_owned()
+        } else {
+            String::from_utf8_lossy(rec.severity_text).into_owned()
+        };
+        let body = String::from_utf8_lossy(rec.body);
+        let explicit_id = extract_otlp_log_attributes(rec.raw_log_record)
+            .into_iter()
+            .find(|(k, v)| (k == "hallow_event_id" || k == "event.id") && !v.trim().is_empty())
+            .map(|(_, v)| v);
+        let event_id = explicit_id.unwrap_or_else(|| {
+            stable_splunk_event_id(batch_uid, idx, ts_ns, rec.severity_number, &svc, &body)
+        });
+
+        #[allow(clippy::cast_precision_loss)]
+        let time_sec = (ts_ns as f64) / 1_000_000_000.0;
+        let _ = write!(out, "{{\"time\":{time_sec:.3},\"source\":");
+        push_json_str(&mut out, &svc);
+        out.push_str(",\"sourcetype\":\"hallow\",\"index\":");
+        if dynamic_idx {
+            let resolved = crate::expr::interpolate_template(
+                index,
+                |k| match k {
+                    "service" | "service.name" => Some(svc.as_str()),
+                    "severity" | "level" => Some(sev_text.as_str()),
+                    _ => None,
+                },
+                "hallow-logs",
+            );
+            push_json_str(&mut out, &resolved);
+        } else {
+            push_json_str(&mut out, index);
+        }
+        out.push_str(",\"fields\":{\"hallow_event_id\":");
+        push_json_str(&mut out, &event_id);
+        out.push_str("},\"event\":");
+        push_json_str(&mut out, &body);
+        out.push_str("}\n");
+    });
+
+    (out, count)
+}
+
+/// Encode logs as Splunk HEC NDJSON (`{"time":...,"source":...,"sourcetype":...,"index":...,"fields":{"hallow_event_id":...},"event":...}`).
 pub fn encode_splunk_hec_ndjson(logs: &[ExtractedLog], index: &str) -> String {
     let dynamic_idx = crate::expr::has_template_vars(index);
-    let mut out = String::with_capacity(logs.len() * 160);
-    for l in logs {
+    let mut out = String::with_capacity(logs.len() * 210);
+    for (idx, l) in logs.iter().enumerate() {
+        let event_id = stable_splunk_event_id(
+            0,
+            idx,
+            l.timestamp_ns,
+            l.severity_number,
+            &l.service_name,
+            &l.body,
+        );
         #[allow(clippy::cast_precision_loss)]
         let time_sec = (l.timestamp_ns as f64) / 1_000_000_000.0;
         let _ = write!(out, "{{\"time\":{time_sec:.3},\"source\":");
@@ -826,7 +1074,9 @@ pub fn encode_splunk_hec_ndjson(logs: &[ExtractedLog], index: &str) -> String {
         } else {
             push_json_str(&mut out, index);
         }
-        out.push_str(",\"event\":");
+        out.push_str(",\"fields\":{\"hallow_event_id\":");
+        push_json_str(&mut out, &event_id);
+        out.push_str("},\"event\":");
         push_json_str(&mut out, &l.body);
         out.push_str("}\n");
     }
@@ -1423,6 +1673,7 @@ enum GrpcCheckOutcome {
     Ok,
     Retryable(String),
     Permanent(String),
+    Auth(String),
 }
 
 fn classify_grpc_status_header(raw: Option<&str>, msg: Option<&str>) -> GrpcCheckOutcome {
@@ -1439,11 +1690,122 @@ fn classify_grpc_status_header(raw: Option<&str>, msg: Option<&str>) -> GrpcChec
         Some(m) => format!("gRPC status {code} ({m})"),
         None => format!("gRPC status {code}"),
     };
+    // PERMISSION_DENIED(7), UNAUTHENTICATED(16) -> Auth (retain in WAL + alert)
+    if matches!(code, 7 | 16) {
+        GrpcCheckOutcome::Auth(detail)
     // UNAVAILABLE(14), RESOURCE_EXHAUSTED(8), DEADLINE_EXCEEDED(4), ABORTED(10), INTERNAL(13)
-    if matches!(code, 4 | 8 | 10 | 13 | 14) {
+    } else if matches!(code, 4 | 8 | 10 | 13 | 14) {
         GrpcCheckOutcome::Retryable(detail)
     } else {
         GrpcCheckOutcome::Permanent(detail)
+    }
+}
+
+/// Classify a non-2xx HTTP status into retryable, auth (`401`/`403`), or permanent client rejection.
+pub fn classify_http_failure_status(status: StatusCode) -> HttpFailureClass {
+    if status == StatusCode::UNAUTHORIZED || status == StatusCode::FORBIDDEN {
+        HttpFailureClass::Auth
+    } else if status == StatusCode::TOO_MANY_REQUESTS
+        || status == StatusCode::REQUEST_TIMEOUT
+        || status.is_server_error()
+    {
+        HttpFailureClass::Retryable
+    } else {
+        HttpFailureClass::Permanent
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum SplunkAckPollResult {
+    Acked,
+    TimedOut(String),
+    AuthFailed(String),
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn poll_splunk_hec_ack(
+    client: &HallowHttpClient,
+    cfg: &DestinationConfig,
+    ack_uri: &str,
+    channel: &str,
+    token: Option<&str>,
+    password: Option<&str>,
+    ack_id: u64,
+    req_timeout: Duration,
+) -> SplunkAckPollResult {
+    let ack_timeout_ms = if cfg.splunk_hec_ack_timeout_ms == 0 {
+        30_000
+    } else {
+        cfg.splunk_hec_ack_timeout_ms.clamp(50, 600_000)
+    };
+    let poll_interval_ms = if cfg.splunk_hec_ack_poll_interval_ms == 0 {
+        250
+    } else {
+        cfg.splunk_hec_ack_poll_interval_ms.clamp(10, 30_000)
+    };
+    let deadline = Instant::now() + Duration::from_millis(ack_timeout_ms);
+    let poll_interval = Duration::from_millis(poll_interval_ms);
+    let ack_body = Bytes::from(format!("{{\"acks\":[{ack_id}]}}"));
+    let mut last_err = format!("Splunk HEC indexer ack timeout (ackId={ack_id})");
+
+    loop {
+        let now = Instant::now();
+        if now >= deadline {
+            return SplunkAckPollResult::TimedOut(last_err);
+        }
+        let remaining = deadline.saturating_duration_since(now);
+        let call_timeout = req_timeout.min(remaining).max(Duration::from_millis(25));
+
+        let mut rb = Request::builder()
+            .method(Method::POST)
+            .uri(ack_uri)
+            .header(CONTENT_TYPE, "application/json")
+            .header(USER_AGENT, concat!("hallow/", env!("CARGO_PKG_VERSION")))
+            .header("x-splunk-request-channel", channel);
+        rb = apply_dest_auth(rb, cfg, token, password);
+
+        let Ok(req) = rb.body(Full::new(ack_body.clone())) else {
+            return SplunkAckPollResult::TimedOut(format!(
+                "invalid Splunk HEC ack request URI '{ack_uri}'"
+            ));
+        };
+
+        match tokio::time::timeout(call_timeout, client.request(req)).await {
+            Ok(Ok(resp)) if resp.status().is_success() => {
+                let body_bytes =
+                    match tokio::time::timeout(call_timeout, resp.into_body().collect()).await {
+                        Ok(Ok(c)) => c.to_bytes(),
+                        _ => Bytes::new(),
+                    };
+                if parse_splunk_ack_status(&body_bytes, ack_id) == Some(true) {
+                    return SplunkAckPollResult::Acked;
+                }
+                last_err = format!("Splunk HEC indexer ack pending/false (ackId={ack_id})");
+            }
+            Ok(Ok(resp)) => {
+                let status = resp.status();
+                let _ = resp.into_body().collect().await;
+                if status == StatusCode::UNAUTHORIZED || status == StatusCode::FORBIDDEN {
+                    return SplunkAckPollResult::AuthFailed(format!(
+                        "Splunk HEC ack HTTP {status}"
+                    ));
+                }
+                last_err = format!("Splunk HEC ack HTTP {status} (ackId={ack_id})");
+            }
+            Ok(Err(e)) => {
+                last_err = format!("Splunk HEC ack transport error (ackId={ack_id}): {e}");
+            }
+            Err(_) => {
+                last_err = format!("Splunk HEC ack poll timeout (ackId={ack_id})");
+            }
+        }
+
+        let now2 = Instant::now();
+        if now2 >= deadline {
+            return SplunkAckPollResult::TimedOut(last_err);
+        }
+        let sleep_for = poll_interval.min(deadline.saturating_duration_since(now2));
+        tokio::time::sleep(sleep_for).await;
     }
 }
 
@@ -1546,8 +1908,25 @@ async fn send_http_destination_batch_with_auth(
         resolve_secret(&cfg.token_env, &cfg.token).or_else(|| cloud_bearer.map(str::to_owned));
     let password = resolve_secret(&cfg.password_env, &cfg.password);
     let is_grpc = cfg.kind == DestinationKind::OtlpGrpc;
+    let splunk_ack_active = cfg.kind == DestinationKind::SplunkHec && cfg.splunk_hec_ack_enabled;
+    let splunk_channel = if splunk_ack_active {
+        let ch = cfg.splunk_hec_channel.trim();
+        if ch.is_empty() {
+            Some(generate_splunk_hec_channel())
+        } else {
+            Some(ch.to_owned())
+        }
+    } else {
+        None
+    };
+    let splunk_ack_uri = if splunk_ack_active {
+        Some(resolve_splunk_ack_uri(&batch.uri))
+    } else {
+        None
+    };
 
     let mut attempt = 0u32;
+    let mut ack_timeouts = 0u32;
     loop {
         let mut rb = Request::builder()
             .method(Method::POST)
@@ -1556,6 +1935,9 @@ async fn send_http_destination_batch_with_auth(
             .header(USER_AGENT, concat!("hallow/", env!("CARGO_PKG_VERSION")));
         if is_grpc {
             rb = rb.header("te", "trailers");
+        }
+        if let Some(ref channel) = splunk_channel {
+            rb = rb.header("x-splunk-request-channel", channel.as_str());
         }
         if let Some(enc) = batch.content_encoding {
             rb = rb.header(CONTENT_ENCODING, enc);
@@ -1583,6 +1965,8 @@ async fn send_http_destination_batch_with_auth(
             return HttpDeliverOutcome::Failed {
                 reason: "invalid HTTP request".to_owned(),
                 retries: attempt,
+                class: HttpFailureClass::Permanent,
+                ack_timeouts,
             };
         };
 
@@ -1618,12 +2002,23 @@ async fn send_http_destination_batch_with_auth(
                                     events: batch.event_count,
                                     bytes: batch.body.len(),
                                     retries: attempt,
+                                    ack_timeouts,
                                 };
                             }
                             GrpcCheckOutcome::Permanent(reason) => {
                                 return HttpDeliverOutcome::Failed {
                                     reason,
                                     retries: attempt,
+                                    class: HttpFailureClass::Permanent,
+                                    ack_timeouts,
+                                };
+                            }
+                            GrpcCheckOutcome::Auth(reason) => {
+                                return HttpDeliverOutcome::Failed {
+                                    reason,
+                                    retries: attempt,
+                                    class: HttpFailureClass::Auth,
+                                    ack_timeouts,
                                 };
                             }
                             GrpcCheckOutcome::Retryable(reason) => {
@@ -1631,24 +2026,40 @@ async fn send_http_destination_batch_with_auth(
                                     return HttpDeliverOutcome::Failed {
                                         reason,
                                         retries: attempt,
+                                        class: HttpFailureClass::Retryable,
+                                        ack_timeouts,
                                     };
                                 }
                             }
                         }
                     }
                     Ok(Err(e)) => {
-                        if let GrpcCheckOutcome::Permanent(reason) =
-                            classify_grpc_status_header(hdr_status.as_deref(), hdr_msg.as_deref())
+                        match classify_grpc_status_header(hdr_status.as_deref(), hdr_msg.as_deref())
                         {
-                            return HttpDeliverOutcome::Failed {
-                                reason,
-                                retries: attempt,
-                            };
+                            GrpcCheckOutcome::Permanent(reason) => {
+                                return HttpDeliverOutcome::Failed {
+                                    reason,
+                                    retries: attempt,
+                                    class: HttpFailureClass::Permanent,
+                                    ack_timeouts,
+                                };
+                            }
+                            GrpcCheckOutcome::Auth(reason) => {
+                                return HttpDeliverOutcome::Failed {
+                                    reason,
+                                    retries: attempt,
+                                    class: HttpFailureClass::Auth,
+                                    ack_timeouts,
+                                };
+                            }
+                            GrpcCheckOutcome::Ok | GrpcCheckOutcome::Retryable(_) => {}
                         }
                         if attempt >= max_retries {
                             return HttpDeliverOutcome::Failed {
                                 reason: format!("gRPC body error: {e}"),
                                 retries: attempt,
+                                class: HttpFailureClass::Retryable,
+                                ack_timeouts,
                             };
                         }
                     }
@@ -1657,27 +2068,126 @@ async fn send_http_destination_batch_with_auth(
                             return HttpDeliverOutcome::Failed {
                                 reason: "gRPC response timeout".to_owned(),
                                 retries: attempt,
+                                class: HttpFailureClass::Retryable,
+                                ack_timeouts,
                             };
                         }
                     }
                 }
             }
             Ok(Ok(resp)) if !is_grpc && resp.status().is_success() => {
-                let _ = resp.into_body().collect().await;
-                return HttpDeliverOutcome::Delivered {
-                    events: batch.event_count,
-                    bytes: batch.body.len(),
-                    retries: attempt,
-                };
+                if let (Some(channel), Some(ack_uri)) =
+                    (splunk_channel.as_deref(), splunk_ack_uri.as_deref())
+                {
+                    let body_bytes =
+                        match tokio::time::timeout(timeout, resp.into_body().collect()).await {
+                            Ok(Ok(c)) => c.to_bytes(),
+                            Ok(Err(e)) => {
+                                if attempt >= max_retries {
+                                    return HttpDeliverOutcome::Failed {
+                                        reason: format!("Splunk HEC response body error: {e}"),
+                                        retries: attempt,
+                                        class: HttpFailureClass::Retryable,
+                                        ack_timeouts,
+                                    };
+                                }
+                                attempt += 1;
+                                let backoff_ms =
+                                    25u64.saturating_mul(1u64 << attempt.min(5)).min(1_000);
+                                tokio::time::sleep(Duration::from_millis(backoff_ms)).await;
+                                continue;
+                            }
+                            Err(_) => {
+                                if attempt >= max_retries {
+                                    return HttpDeliverOutcome::Failed {
+                                        reason: "Splunk HEC response body timeout".to_owned(),
+                                        retries: attempt,
+                                        class: HttpFailureClass::Retryable,
+                                        ack_timeouts,
+                                    };
+                                }
+                                attempt += 1;
+                                let backoff_ms =
+                                    25u64.saturating_mul(1u64 << attempt.min(5)).min(1_000);
+                                tokio::time::sleep(Duration::from_millis(backoff_ms)).await;
+                                continue;
+                            }
+                        };
+                    let Some(ack_id) = parse_splunk_ack_id(&body_bytes) else {
+                        if attempt >= max_retries {
+                            return HttpDeliverOutcome::Failed {
+                                reason: "Splunk HEC indexer ack enabled but HTTP 200 response missing ackId"
+                                    .to_owned(),
+                                retries: attempt,
+                                class: HttpFailureClass::Retryable,
+                                ack_timeouts,
+                            };
+                        }
+                        attempt += 1;
+                        let backoff_ms = 25u64.saturating_mul(1u64 << attempt.min(5)).min(1_000);
+                        tokio::time::sleep(Duration::from_millis(backoff_ms)).await;
+                        continue;
+                    };
+                    match poll_splunk_hec_ack(
+                        client,
+                        cfg,
+                        ack_uri,
+                        channel,
+                        token.as_deref(),
+                        password.as_deref(),
+                        ack_id,
+                        timeout,
+                    )
+                    .await
+                    {
+                        SplunkAckPollResult::Acked => {
+                            return HttpDeliverOutcome::Delivered {
+                                events: batch.event_count,
+                                bytes: batch.body.len(),
+                                retries: attempt,
+                                ack_timeouts,
+                            };
+                        }
+                        SplunkAckPollResult::AuthFailed(reason) => {
+                            return HttpDeliverOutcome::Failed {
+                                reason,
+                                retries: attempt,
+                                class: HttpFailureClass::Auth,
+                                ack_timeouts,
+                            };
+                        }
+                        SplunkAckPollResult::TimedOut(reason) => {
+                            ack_timeouts = ack_timeouts.saturating_add(1);
+                            if attempt >= max_retries {
+                                return HttpDeliverOutcome::Failed {
+                                    reason,
+                                    retries: attempt,
+                                    class: HttpFailureClass::Retryable,
+                                    ack_timeouts,
+                                };
+                            }
+                        }
+                    }
+                } else {
+                    let _ = resp.into_body().collect().await;
+                    return HttpDeliverOutcome::Delivered {
+                        events: batch.event_count,
+                        bytes: batch.body.len(),
+                        retries: attempt,
+                        ack_timeouts,
+                    };
+                }
             }
             Ok(Ok(resp)) => {
                 let status = resp.status();
                 let _ = resp.into_body().collect().await;
-                let retryable = status == StatusCode::TOO_MANY_REQUESTS || status.is_server_error();
-                if !retryable || attempt >= max_retries {
+                let class = classify_http_failure_status(status);
+                if class != HttpFailureClass::Retryable || attempt >= max_retries {
                     return HttpDeliverOutcome::Failed {
                         reason: format!("HTTP {status}"),
                         retries: attempt,
+                        class,
+                        ack_timeouts,
                     };
                 }
             }
@@ -1686,6 +2196,8 @@ async fn send_http_destination_batch_with_auth(
                     return HttpDeliverOutcome::Failed {
                         reason: format!("transport error: {e}"),
                         retries: attempt,
+                        class: HttpFailureClass::Retryable,
+                        ack_timeouts,
                     };
                 }
             }
@@ -1694,6 +2206,8 @@ async fn send_http_destination_batch_with_auth(
                     return HttpDeliverOutcome::Failed {
                         reason: "request timeout".to_owned(),
                         retries: attempt,
+                        class: HttpFailureClass::Retryable,
+                        ack_timeouts,
                     };
                 }
             }
@@ -2718,6 +3232,7 @@ mod tests {
                     events: 1,
                     bytes: batch.body.len(),
                     retries: 0,
+                    ack_timeouts: 0,
                 }
             );
         }
@@ -2780,7 +3295,12 @@ mod tests {
             .insert("x-test-mode".to_owned(), "always_unavail".to_owned());
         assert!(matches!(
             send_http_destination_batch(&h2_client, &mode_cfg, &trace_batch).await,
-            HttpDeliverOutcome::Failed { retries: 1, ref reason } if reason == "gRPC status 14"
+            HttpDeliverOutcome::Failed {
+                retries: 1,
+                ref reason,
+                class: HttpFailureClass::Retryable,
+                ..
+            } if reason == "gRPC status 14"
         ));
 
         // 6. Permanent grpc-status: 3 (InvalidArgument) fails without retry
@@ -2790,18 +3310,26 @@ mod tests {
             .insert("x-test-mode".to_owned(), "invalid_arg".to_owned());
         assert!(matches!(
             send_http_destination_batch(&h2_client, &mode_cfg, &trace_batch).await,
-            HttpDeliverOutcome::Failed { retries: 0, ref reason }
-                if reason == "gRPC status 3 (bad span)"
+            HttpDeliverOutcome::Failed {
+                retries: 0,
+                ref reason,
+                class: HttpFailureClass::Permanent,
+                ..
+            } if reason == "gRPC status 3 (bad span)"
         ));
 
-        // 7. Trailers-Only header grpc-status: 7 (PermissionDenied) fails without retry
+        // 7. Trailers-Only header grpc-status: 7 (PermissionDenied) fails as Auth without retry
         mode_cfg
             .extra_headers
             .insert("x-test-mode".to_owned(), "header_perm_denied".to_owned());
         assert!(matches!(
             send_http_destination_batch(&h2_client, &mode_cfg, &trace_batch).await,
-            HttpDeliverOutcome::Failed { retries: 0, ref reason }
-                if reason == "gRPC status 7 (denied)"
+            HttpDeliverOutcome::Failed {
+                retries: 0,
+                ref reason,
+                class: HttpFailureClass::Auth,
+                ..
+            } if reason == "gRPC status 7 (denied)"
         ));
 
         // 8. Invalid non-numeric grpc-status fails without retry
@@ -2810,8 +3338,12 @@ mod tests {
             .insert("x-test-mode".to_owned(), "invalid_status_str".to_owned());
         assert!(matches!(
             send_http_destination_batch(&h2_client, &mode_cfg, &trace_batch).await,
-            HttpDeliverOutcome::Failed { retries: 0, ref reason }
-                if reason.contains("invalid gRPC status")
+            HttpDeliverOutcome::Failed {
+                retries: 0,
+                ref reason,
+                class: HttpFailureClass::Permanent,
+                ..
+            } if reason.contains("invalid gRPC status")
         ));
 
         // 9. Non-200 HTTP 503 retries; HTTP 400 fails permanently
@@ -2821,14 +3353,24 @@ mod tests {
             .insert("x-test-mode".to_owned(), "http_503".to_owned());
         assert!(matches!(
             send_http_destination_batch(&h2_client, &mode_cfg, &trace_batch).await,
-            HttpDeliverOutcome::Failed { retries: 1, ref reason } if reason.contains("503")
+            HttpDeliverOutcome::Failed {
+                retries: 1,
+                ref reason,
+                class: HttpFailureClass::Retryable,
+                ..
+            } if reason.contains("503")
         ));
         mode_cfg
             .extra_headers
             .insert("x-test-mode".to_owned(), "http_400".to_owned());
         assert!(matches!(
             send_http_destination_batch(&h2_client, &mode_cfg, &trace_batch).await,
-            HttpDeliverOutcome::Failed { retries: 0, ref reason } if reason.contains("400")
+            HttpDeliverOutcome::Failed {
+                retries: 0,
+                ref reason,
+                class: HttpFailureClass::Permanent,
+                ..
+            } if reason.contains("400")
         ));
 
         // Verify captured wire requests on the strict HTTP/2 server
@@ -3900,6 +4442,210 @@ mod tests {
 
             // Request 4: Azure Monitor auto-fetched IMDS Bearer
             assert_eq!(reqs[4].headers["authorization"], "Bearer az-imds-tok");
+        }
+
+        srv.abort();
+    }
+
+    #[tokio::test]
+    #[allow(clippy::too_many_lines)]
+    async fn splunk_hec_indexer_ack_polls_until_true_resends_on_timeout_and_preserves_event_id() {
+        assert_eq!(
+            resolve_splunk_ack_uri("https://splunk:8088/services/collector/event"),
+            "https://splunk:8088/services/collector/ack"
+        );
+        assert_eq!(
+            resolve_splunk_ack_uri("https://splunk:8088/services/collector/raw?sourcetype=x"),
+            "https://splunk:8088/services/collector/ack"
+        );
+        assert_eq!(
+            parse_splunk_ack_id(br#"{"text":"Success","code":0,"ackId":42}"#),
+            Some(42)
+        );
+        assert_eq!(
+            parse_splunk_ack_id(br#"{"text":"Invalid data","code":6,"ackId":42}"#),
+            None
+        );
+        assert_eq!(
+            parse_splunk_ack_status(br#"{"acks":{"42":true,"43":false}}"#, 42),
+            Some(true)
+        );
+        assert_eq!(
+            parse_splunk_ack_status(br#"{"acks":{"42":false}}"#, 42),
+            Some(false)
+        );
+        assert_eq!(
+            classify_http_failure_status(StatusCode::BAD_REQUEST),
+            HttpFailureClass::Permanent
+        );
+        assert_eq!(
+            classify_http_failure_status(StatusCode::UNAUTHORIZED),
+            HttpFailureClass::Auth
+        );
+        assert_eq!(
+            classify_http_failure_status(StatusCode::FORBIDDEN),
+            HttpFailureClass::Auth
+        );
+        assert_eq!(
+            classify_http_failure_status(StatusCode::SERVICE_UNAVAILABLE),
+            HttpFailureClass::Retryable
+        );
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+
+        let event_posts = Arc::new(AtomicUsize::new(0));
+        let ack_polls = Arc::new(AtomicUsize::new(0));
+        let seen_channels = Arc::new(Mutex::new(Vec::<String>::new()));
+        let seen_bodies = Arc::new(Mutex::new(Vec::<String>::new()));
+
+        let ep_c = Arc::clone(&event_posts);
+        let ap_c = Arc::clone(&ack_polls);
+        let ch_c = Arc::clone(&seen_channels);
+        let bd_c = Arc::clone(&seen_bodies);
+
+        // Mock Splunk HEC server:
+        // - Post #1 gets ackId=1, whose /services/collector/ack ALWAYS returns false -> triggers ack timeout + resend!
+        // - Post #2 gets ackId=2, whose /services/collector/ack returns false on first poll, then true on second poll!
+        let srv = tokio::spawn(async move {
+            let second_ack_polls = Arc::new(AtomicUsize::new(0));
+            loop {
+                let Ok((stream, _)) = listener.accept().await else {
+                    break;
+                };
+                let ep_i = Arc::clone(&ep_c);
+                let ap_i = Arc::clone(&ap_c);
+                let ch_i = Arc::clone(&ch_c);
+                let bd_i = Arc::clone(&bd_c);
+                let second_i = Arc::clone(&second_ack_polls);
+                tokio::spawn(async move {
+                    let svc = service_fn(move |req: Request<Incoming>| {
+                        let ep_r = Arc::clone(&ep_i);
+                        let ap_r = Arc::clone(&ap_i);
+                        let ch_r = Arc::clone(&ch_i);
+                        let bd_r = Arc::clone(&bd_i);
+                        let second_r = Arc::clone(&second_i);
+                        async move {
+                            let path = req.uri().path().to_owned();
+                            let chan = req
+                                .headers()
+                                .get("x-splunk-request-channel")
+                                .and_then(|v| v.to_str().ok())
+                                .unwrap_or("")
+                                .to_owned();
+                            assert!(
+                                !chan.is_empty(),
+                                "X-Splunk-Request-Channel header must be set on {path}"
+                            );
+                            ch_r.lock().unwrap().push(chan);
+                            let body = req
+                                .into_body()
+                                .collect()
+                                .await
+                                .map(http_body_util::Collected::to_bytes)
+                                .unwrap_or_default();
+                            let body_str = String::from_utf8_lossy(&body).into_owned();
+                            if path == "/services/collector/event" {
+                                let n = ep_r.fetch_add(1, Ordering::Relaxed) + 1;
+                                bd_r.lock().unwrap().push(body_str);
+                                let resp =
+                                    format!("{{\"text\":\"Success\",\"code\":0,\"ackId\":{n}}}");
+                                Ok::<_, Infallible>(
+                                    Response::builder()
+                                        .status(StatusCode::OK)
+                                        .body(Full::new(Bytes::from(resp)))
+                                        .unwrap(),
+                                )
+                            } else if path == "/services/collector/ack" {
+                                ap_r.fetch_add(1, Ordering::Relaxed);
+                                let resp = if body_str.contains("[1]") {
+                                    "{\"acks\":{\"1\":false}}".to_owned()
+                                } else {
+                                    let p = second_r.fetch_add(1, Ordering::Relaxed);
+                                    if p == 0 {
+                                        "{\"acks\":{\"2\":false}}".to_owned()
+                                    } else {
+                                        "{\"acks\":{\"2\":true}}".to_owned()
+                                    }
+                                };
+                                Ok(Response::builder()
+                                    .status(StatusCode::OK)
+                                    .body(Full::new(Bytes::from(resp)))
+                                    .unwrap())
+                            } else {
+                                Ok(Response::builder()
+                                    .status(StatusCode::NOT_FOUND)
+                                    .body(Full::new(Bytes::new()))
+                                    .unwrap())
+                            }
+                        }
+                    });
+                    let _ = AutoServerBuilder::new(TokioExecutor::new())
+                        .serve_connection(TokioIo::new(stream), svc)
+                        .await;
+                });
+            }
+        });
+
+        let mut enc = OtlpLogBatchEncoder::new("splunk-ack");
+        enc.push_record(
+            b"payments",
+            1_700_000_000_000_000_000,
+            17,
+            b"ERROR",
+            b"charge timeout",
+            &[],
+        );
+        let (wire, _) = enc.finish().unwrap();
+
+        let cfg = DestinationConfig {
+            name: "splunk_ack".to_owned(),
+            kind: DestinationKind::SplunkHec,
+            endpoint: format!("http://{addr}"),
+            token: "hec-secret".to_owned(),
+            index: "prod".to_owned(),
+            max_retries: 2,
+            timeout_ms: 1_000,
+            splunk_hec_ack_enabled: true,
+            splunk_hec_channel: generate_splunk_hec_channel(),
+            splunk_hec_ack_timeout_ms: 90,
+            splunk_hec_ack_poll_interval_ms: 20,
+            ..Default::default()
+        };
+        let client = crate::tls::build_http_client(&cfg.tls, false).unwrap();
+
+        // Same batch_uid -> identical encoded payload & hallow_event_id; different batch_uid -> unique ID.
+        let batch_a =
+            encode_http_destination_batch_with_uid(&cfg, DestSignal::Logs, &wire, 555).unwrap();
+        let batch_a_again =
+            encode_http_destination_batch_with_uid(&cfg, DestSignal::Logs, &wire, 555).unwrap();
+        let batch_b =
+            encode_http_destination_batch_with_uid(&cfg, DestSignal::Logs, &wire, 556).unwrap();
+        assert_eq!(batch_a.body, batch_a_again.body);
+        assert_ne!(batch_a.body, batch_b.body);
+        assert!(String::from_utf8_lossy(&batch_a.body).contains("\"hallow_event_id\":"));
+
+        let outcome = send_http_destination_batch(&client, &cfg, &batch_a).await;
+        assert_eq!(
+            outcome,
+            HttpDeliverOutcome::Delivered {
+                events: 1,
+                bytes: batch_a.body.len(),
+                retries: 1,
+                ack_timeouts: 1,
+            }
+        );
+        assert_eq!(event_posts.load(Ordering::Relaxed), 2);
+        assert!(ack_polls.load(Ordering::Relaxed) >= 3);
+        {
+            let chans = seen_channels.lock().unwrap();
+            assert!(chans.iter().all(|c| c == &cfg.splunk_hec_channel));
+            let bodies = seen_bodies.lock().unwrap();
+            assert_eq!(bodies.len(), 2);
+            assert_eq!(
+                bodies[0], bodies[1],
+                "resend must preserve exact hallow_event_id"
+            );
         }
 
         srv.abort();

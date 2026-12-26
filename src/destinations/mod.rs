@@ -129,6 +129,7 @@ impl DestSignal {
 /// Declarative per-destination configuration under `[[destinations.destinations]]`.
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
 #[serde(default, deny_unknown_fields)]
+#[allow(clippy::struct_excessive_bools)]
 pub struct DestinationConfig {
     pub name: String,
     pub kind: DestinationKind,
@@ -218,6 +219,19 @@ pub struct DestinationConfig {
     pub circuit_breaker_failures: u32,
     /// Circuit breaker open cooldown duration in milliseconds (clamped `100..=300_000`).
     pub circuit_breaker_cooldown_ms: u64,
+    /// Enable Splunk HEC indexer acknowledgement (`X-Splunk-Request-Channel` + `/services/collector/ack`).
+    ///
+    /// When enabled on `splunk_hec` destinations, a batch is considered delivered only after
+    /// `/services/collector/ack` returns `true` for its `ackId`. On ack timeout, Hallow resends
+    /// the batch with the same `hallow_event_id` (at-least-once delivery).
+    pub splunk_hec_ack_enabled: bool,
+    /// Optional explicit GUID/channel sent in `X-Splunk-Request-Channel` for Splunk HEC indexer
+    /// acknowledgement. When empty, Hallow generates a stable `UUIDv4` channel per destination.
+    pub splunk_hec_channel: String,
+    /// Maximum time in milliseconds to wait for Splunk HEC indexer ack before resending (`50..=600_000`).
+    pub splunk_hec_ack_timeout_ms: u64,
+    /// Interval in milliseconds between `/services/collector/ack` poll requests (`10..=30_000`).
+    pub splunk_hec_ack_poll_interval_ms: u64,
     pub tls: ClientTlsConfig,
     pub tls_enabled: bool,
     pub extra_headers: BTreeMap<String, String>,
@@ -275,6 +289,10 @@ impl Default for DestinationConfig {
             wal_drain_max_bps: 0,
             circuit_breaker_failures: 5,
             circuit_breaker_cooldown_ms: 5_000,
+            splunk_hec_ack_enabled: false,
+            splunk_hec_channel: String::new(),
+            splunk_hec_ack_timeout_ms: 30_000,
+            splunk_hec_ack_poll_interval_ms: 250,
             tls: ClientTlsConfig::default(),
             tls_enabled: false,
             extra_headers: BTreeMap::new(),
@@ -350,6 +368,29 @@ impl DestinationConfig {
             return Err(format!(
                 "clickhouse destination '{name}' has invalid format '{}' (expected json_each_row, row_binary, or arrow_stream)",
                 self.format
+            ));
+        }
+        if self
+            .splunk_hec_channel
+            .trim()
+            .bytes()
+            .any(|b| b.is_ascii_whitespace() || b.is_ascii_control())
+        {
+            return Err(format!(
+                "destination '{name}' splunk_hec_channel '{}' must not contain whitespace or control characters",
+                self.splunk_hec_channel
+            ));
+        }
+        if self.splunk_hec_ack_timeout_ms > 0 && self.splunk_hec_ack_timeout_ms < 50 {
+            return Err(format!(
+                "destination '{name}' splunk_hec_ack_timeout_ms ({}) must be >= 50",
+                self.splunk_hec_ack_timeout_ms
+            ));
+        }
+        if self.splunk_hec_ack_poll_interval_ms > 0 && self.splunk_hec_ack_poll_interval_ms < 10 {
+            return Err(format!(
+                "destination '{name}' splunk_hec_ack_poll_interval_ms ({}) must be >= 10",
+                self.splunk_hec_ack_poll_interval_ms
             ));
         }
         self.validate_kafka_sasl(name)
@@ -552,6 +593,13 @@ pub struct SingleDestMetrics {
     pub disk_buffer_spilled: AtomicU64,
     pub disk_buffer_replayed: AtomicU64,
     pub circuit_open: AtomicU64,
+    /// Permanent client rejections (e.g. HTTP 400/413/422) routed straight to DLQ without
+    /// blocking the WAL.
+    pub permanent_errors: AtomicU64,
+    /// Authentication / authorization rejections (HTTP 401/403) retained in WAL with error alert.
+    pub auth_errors: AtomicU64,
+    /// Splunk HEC indexer acknowledgement timeouts triggering batch resends.
+    pub splunk_ack_timeouts: AtomicU64,
 }
 
 /// Non-secret connection metadata exposed in `/api/v1/destinations`.
@@ -644,6 +692,21 @@ impl DestinationsMetrics {
                 out,
                 "hallow_dest_circuit_open{{dest=\"{name}\",kind=\"{k}\"}} {}",
                 m.circuit_open.load(Ordering::Relaxed)
+            );
+            let _ = writeln!(
+                out,
+                "hallow_dest_permanent_errors_total{{dest=\"{name}\",kind=\"{k}\"}} {}",
+                m.permanent_errors.load(Ordering::Relaxed)
+            );
+            let _ = writeln!(
+                out,
+                "hallow_dest_auth_errors_total{{dest=\"{name}\",kind=\"{k}\"}} {}",
+                m.auth_errors.load(Ordering::Relaxed)
+            );
+            let _ = writeln!(
+                out,
+                "hallow_dest_splunk_ack_timeouts_total{{dest=\"{name}\",kind=\"{k}\"}} {}",
+                m.splunk_ack_timeouts.load(Ordering::Relaxed)
             );
         }
     }
