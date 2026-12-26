@@ -18,7 +18,11 @@
 #   5a. accept_no_index_ack_off     : server returns HTTP 200 but never indexes
 #                                     (indexer ack OFF on router)
 #   5b. accept_no_index_ack_on      : server returns HTTP 200 + ackId (ack=false)
-#                                     but never indexes (indexer ack ON on router)
+#                                     but never indexes (indexer ack ON on router).
+#                                     Hallow uses built-in default ack timeout (30s);
+#                                     Vector runs TWICE: 5b_default (query_interval=10,
+#                                     retry_limit=30 defaults) and 5b_retry255
+#                                     (query_interval=10, retry_limit=255).
 #   6. spool_overflow               : outage exceeding equal 260 MiB disk buffer
 #                                     (272,629,760 B > Vector's 268,435,488 B
 #                                     minimum) across every tool (Vector uses
@@ -58,7 +62,7 @@
 #   INSTANCE_TYPE=c7g.2xlarge
 #   TOOLS=hallow                      # run one tool per invocation ("hallow" or "vector")
 #   CASES="1 2 3 4 5a 5b 6"           # or split into e.g. "1 2 3 4" and "5a 5b 6"
-#   AUTO_TERMINATE_MINS=360           # must exceed calculated estimated run time
+#   AUTO_TERMINATE_MINS=420           # must exceed calculated estimated run time
 #   OUTAGE_SECS=600
 #   REPEATS=3
 #   EVENTS_PER_SEC=200
@@ -80,7 +84,7 @@ cd "${REPO_ROOT}"
 AWS_PROFILE="${AWS_PROFILE:-}"
 AWS_REGION="${AWS_REGION:-us-east-2}"
 INSTANCE_TYPE="${INSTANCE_TYPE:-c7g.2xlarge}"
-AUTO_TERMINATE_MINS="${AUTO_TERMINATE_MINS:-360}"
+AUTO_TERMINATE_MINS="${AUTO_TERMINATE_MINS:-420}"
 OUTAGE_SECS="${OUTAGE_SECS:-600}"
 WARMUP_SECS="${WARMUP_SECS:-20}"
 POST_RECOVERY_SECS="${POST_RECOVERY_SECS:-20}"
@@ -120,17 +124,31 @@ done
 TOOLS_LIST="$TOOLS"
 
 # Calculate estimated runtime and refuse to start if >= AUTO_TERMINATE_MINS
-TOOL_COUNT=0
-for _ in $TOOLS_LIST; do TOOL_COUNT=$((TOOL_COUNT + 1)); done
-CASE_COUNT=0
-for _ in $CASES; do CASE_COUNT=$((CASE_COUNT + 1)); done
+# Note: for Vector, case "5b" expands into two variants (5b_default + 5b_retry255).
+RUN_SLOTS=0
+EXTRA_5B_SECS=0
+for t in $TOOLS_LIST; do
+  for c in $CASES; do
+    if [ "$t" = "vector" ] && [ "$c" = "5b" ]; then
+      RUN_SLOTS=$((RUN_SLOTS + 2))
+      EXTRA_5B_SECS=$((EXTRA_5B_SECS + 300))
+    elif [ "$t" = "vector" ] && [ "$c" = "5b_default" ]; then
+      RUN_SLOTS=$((RUN_SLOTS + 1))
+      EXTRA_5B_SECS=$((EXTRA_5B_SECS + 300))
+    elif [ "$t" != "vector" ] && [ "$c" = "5b_retry255" ]; then
+      continue
+    else
+      RUN_SLOTS=$((RUN_SLOTS + 1))
+    fi
+  done
+done
 # Per repeat: preflight (~15s) + warmup + outage + post_recovery + drain/reconcile (~90s)
 PER_REPEAT_SECS=$((WARMUP_SECS + OUTAGE_SECS + POST_RECOVERY_SECS + 105))
 SETUP_AND_MARGIN_MINS=40
-EST_WORK_MINS=$(((TOOL_COUNT * CASE_COUNT * REPEATS * PER_REPEAT_SECS + 59) / 60))
+EST_WORK_MINS=$((((RUN_SLOTS * REPEATS * PER_REPEAT_SECS) + (EXTRA_5B_SECS * REPEATS) + 59) / 60))
 EST_TOTAL_MINS=$((EST_WORK_MINS + SETUP_AND_MARGIN_MINS))
 if [ "$EST_TOTAL_MINS" -ge "$AUTO_TERMINATE_MINS" ]; then
-  echo "ERROR: Estimated run time (${EST_TOTAL_MINS} min = ${TOOL_COUNT} tool(s) x ${CASE_COUNT} case(s) x ${REPEATS} repeat(s) x ${PER_REPEAT_SECS}s + ${SETUP_AND_MARGIN_MINS}m setup/margin) meets or exceeds AUTO_TERMINATE_MINS=${AUTO_TERMINATE_MINS}." >&2
+  echo "ERROR: Estimated run time (${EST_TOTAL_MINS} min = ${RUN_SLOTS} tool-case slot(s) x ${REPEATS} repeat(s) x ${PER_REPEAT_SECS}s + ${EXTRA_5B_SECS}s*${REPEATS} ack-drain + ${SETUP_AND_MARGIN_MINS}m setup/margin) meets or exceeds AUTO_TERMINATE_MINS=${AUTO_TERMINATE_MINS}." >&2
   echo "       Split into separate runs per tool (TOOLS=hallow / TOOLS=vector) or case subset (CASES='1 2 3 4'), or raise AUTO_TERMINATE_MINS." >&2
   exit 2
 fi
@@ -882,7 +900,7 @@ start_sut_daemon() {
 }
 
 write_sut_config_and_start() {
-  local tool="$1" ack_enabled="$2" spool_mb="$3"
+  local tool="$1" ack_enabled="$2" spool_mb="$3" ack_profile="${4:-default}"
   # Equal disk buffer size across ALL tools (Case 6 uses >= 260 MiB = 272,629,760 B > Vector's 268,435,488 B min)
   local spool_bytes=$((spool_mb * 1024 * 1024))
   rssh "$SUT_PUB" "set -euo pipefail
@@ -923,8 +941,7 @@ endpoint = "http://${HECSRV_PRIV}:8088"
 index = "hallow_outage"
 token = "${HEC_TOKEN}"
 splunk_hec_ack_enabled = ${ack_enabled}
-splunk_hec_ack_timeout_ms = 10000
-splunk_hec_ack_poll_interval_ms = 250
+# Uses Hallow built-in defaults: splunk_hec_ack_timeout_ms = 30000, splunk_hec_ack_poll_interval_ms = 250
 max_retries = 2
 timeout_ms = 5000
 wal_mode = "always"
@@ -940,6 +957,13 @@ TOML
     rssh "$SUT_PUB" "/home/ec2-user/bin/hallow validate -c /home/ec2-user/hallow-case.toml"
     start_sut_daemon "hallow"
   elif [ "$tool" = "vector" ]; then
+    local vec_ack_extra=""
+    if [ "$ack_profile" = "retry255" ]; then
+      vec_ack_extra="acknowledgements.query_interval = 10
+acknowledgements.retry_limit = 255"
+    else
+      vec_ack_extra="# Uses Vector built-in defaults: acknowledgements.query_interval = 10, acknowledgements.retry_limit = 30"
+    fi
     cat <<TOML | ssh "${SSH_OPTS[@]}" "ec2-user@${SUT_PUB}" "cat > /home/ec2-user/vector-case.toml"
 data_dir = "/home/ec2-user/spool"
 
@@ -975,8 +999,7 @@ healthcheck.enabled = false
 request.timeout_secs = 5
 acknowledgements.enabled = true
 acknowledgements.indexer_acknowledgements_enabled = ${ack_enabled}
-acknowledgements.query_interval = 1
-acknowledgements.retry_limit = 30
+${vec_ack_extra}
 buffer.type = "disk"
 buffer.max_size = ${spool_bytes}
 buffer.when_full = "block"
@@ -1050,10 +1073,26 @@ measure_peak_spool_stop() {
 run_case_repeat() {
   local tool="$1" case_id="$2" rep="$3"
   local ack_enabled="true"
+  local ack_profile="default"
+  local ack_settings=""
   local spool_mb="$NORMAL_SPOOL_MB"
   local eps="$EVENTS_PER_SEC"
   local pay_bytes="$PAYLOAD_BYTES"
   if [ "$case_id" = "5a" ]; then ack_enabled="false"; fi
+  if [ "$case_id" = "5b_retry255" ]; then ack_profile="retry255"; fi
+  if [ "$ack_enabled" = "false" ]; then
+    ack_settings="ack=off"
+  elif [ "$tool" = "hallow" ]; then
+    ack_settings="ack_timeout_ms=30000, poll_interval_ms=250 (default)"
+  elif [ "$tool" = "vector" ]; then
+    if [ "$ack_profile" = "retry255" ]; then
+      ack_settings="query_interval=10, retry_limit=255"
+    else
+      ack_settings="query_interval=10, retry_limit=30 (default)"
+    fi
+  else
+    ack_settings="useACK=true (default)"
+  fi
   if [ "$case_id" = "6" ]; then
     # Equal >= 260 MiB (272,629,760 B > Vector 268,435,488 B minimum) across ALL tools
     spool_mb="$CASE6_SPOOL_MB"
@@ -1061,9 +1100,9 @@ run_case_repeat() {
     pay_bytes="$CASE6_PAYLOAD_BYTES"
   fi
 
-  log "=== tool=${tool} case=${case_id} repeat=${rep}/${REPEATS} (ack=${ack_enabled}, spool=${spool_mb}MiB, eps=${eps}, payload=${pay_bytes}B, outage=${OUTAGE_SECS}s) ==="
+  log "=== tool=${tool} case=${case_id} repeat=${rep}/${REPEATS} (ack=${ack_enabled}, settings='${ack_settings}', spool=${spool_mb}MiB, eps=${eps}, payload=${pay_bytes}B, outage=${OUTAGE_SECS}s) ==="
   rssh "$HECSRV_PUB" "sudo systemctl start hec-test-server.service; sleep 1; curl -fsS -X POST http://127.0.0.1:8088/_ctrl -d '{\"reset\":true,\"mode\":\"ok\",\"ack_enabled\":${ack_enabled}}' >/dev/null"
-  write_sut_config_and_start "$tool" "$ack_enabled" "$spool_mb"
+  write_sut_config_and_start "$tool" "$ack_enabled" "$spool_mb" "$ack_profile"
 
   # 1. PRE-CASE HEALTHY BASELINE PROOF: prove 100% delivery with NO outage!
   local pf_tag="${tool}_c${case_id}_r${rep}_pf"
@@ -1090,12 +1129,12 @@ PYEOF
   log "    [preflight] ${tool} case=${case_id} r=${rep}: ${pf_ok}"
   if [ "$pf_ok" != "OK" ]; then
     log "    ERROR: Pre-case healthy baseline failed (${pf_ok}); recording PREFLIGHT_FAILED."
-    python3 - "${RAW_DIR}/runs/${tool}_case_${case_id}_r${rep}.json" "$tool" "$case_id" "$rep" "$pf_ok" "$GIT_SHA" <<'PYEOF'
+    python3 - "${RAW_DIR}/runs/${tool}_case_${case_id}_r${rep}.json" "$tool" "$case_id" "$rep" "$pf_ok" "$GIT_SHA" "$ack_settings" <<'PYEOF'
 import json, sys
-p, tool, case_id, rep, pf, sha = sys.argv[1:7]
+p, tool, case_id, rep, pf, sha, ack_s = sys.argv[1:8]
 open(p, "w").write(json.dumps({
     "server_label": "HEC-compatible test server, not Splunk",
-    "git_commit": sha, "tool": tool, "case": case_id, "repeat": int(rep),
+    "git_commit": sha, "tool": tool, "case": case_id, "ack_settings": ack_s, "repeat": int(rep),
     "status": "PREFLIGHT_FAILED", "preflight": pf, "outage_verified": False,
     "http_2xx_exact_count": 0, "ack_confirmed_exact_count": 0,
     "missing_vs_http_2xx": -1, "missing_vs_ack_confirmed": -1, "duplicates": 0
@@ -1177,7 +1216,7 @@ PYEOF
       rssh "$HECSRV_PUB" "sudo systemctl start hec-test-server.service; sleep 1"
       server_back_ts="$(rssh "$HECSRV_PUB" "curl -fsS -X POST http://127.0.0.1:8088/_ctrl -d '{\"mode\":\"ok\",\"ack_enabled\":${ack_enabled},\"mark_back\":true}' | jq -r .server_back_ts")"
       ;;
-    5a|5b)
+    5a|5b|5b_default|5b_retry255)
       rssh "$HECSRV_PUB" "curl -fsS -X POST http://127.0.0.1:8088/_ctrl -d '{\"mode\":\"accept_no_index\"}' >/dev/null"
       sleep 10
       local ani_n
@@ -1209,14 +1248,26 @@ PYEOF
   # Wait for loadgen (including its /services/collector/ack drain poll) to exit cleanly
   rssh "$LOADGEN_PUB" "lg_p=\$(cat /home/ec2-user/loadgen.pid 2>/dev/null || true); if [ -n \"\$lg_p\" ]; then for _ in \$(seq 1 60); do kill -0 \"\$lg_p\" 2>/dev/null || break; sleep 1; done; fi"
 
-  # Wait up to 240s for HEC test server unique_seq_ids to stop increasing for 6 consecutive seconds
-  local last_u=0 stable=0
-  for _ in $(seq 1 120); do
+  # Wait for HEC test server unique_seq_ids to reach expected acked count (or stabilize past ack timeout).
+  local acked_expected drain_max_loops min_stable_loops
+  acked_expected="$(rssh "$LOADGEN_PUB" "wc -l < /home/ec2-user/${run_tag}.acked.txt 2>/dev/null | tr -d ' ' || echo 0")"
+  drain_max_loops=120
+  min_stable_loops=20
+  if [ "$case_id" = "5b_default" ]; then
+    drain_max_loops=180
+    min_stable_loops=165
+  fi
+  local last_u=0 stable=0 loop_i=0
+  while [ "$loop_i" -lt "$drain_max_loops" ]; do
+    loop_i=$((loop_i + 1))
     local cur_u
     cur_u="$(rssh "$HECSRV_PUB" "curl -fsS http://127.0.0.1:8088/_stats | jq -r .unique_seq_ids")"
+    if [ "${acked_expected:-0}" -gt 0 ] && [ "${cur_u:-0}" -ge "${acked_expected}" ]; then
+      break
+    fi
     if [ "${cur_u:-0}" -eq "$last_u" ] && [ "${cur_u:-0}" -gt 0 ]; then
       stable=$((stable + 1))
-      if [ "$stable" -ge 3 ]; then break; fi
+      if [ "$stable" -ge "$min_stable_loops" ]; then break; fi
     else
       stable=0
       last_u="${cur_u:-0}"
@@ -1250,9 +1301,9 @@ PYEOF
     "${RAW_DIR}/runs/${run_tag}.acked.txt" \
     "${RAW_DIR}/runs/${run_tag}.http2xx_before_back.txt" \
     "${RAW_DIR}/runs/${run_tag}.hecsrv.json" \
-    "$tool" "$case_id" "$rep" "$outage_proof" "$server_back_ts" "$peak_spool" "$hallow_metrics" "$GIT_SHA" <<'PYEOF'
+    "$tool" "$case_id" "$rep" "$outage_proof" "$server_back_ts" "$peak_spool" "$hallow_metrics" "$GIT_SHA" "$ack_settings" <<'PYEOF'
 import json, sys
-(out_p, lg_p, h2xx_p, ack_p, before_back_p, srv_p, tool, case_id, rep, proof, back_ts_s, peak_sp, metrics_s, sha) = sys.argv[1:15]
+(out_p, lg_p, h2xx_p, ack_p, before_back_p, srv_p, tool, case_id, rep, proof, back_ts_s, peak_sp, metrics_s, sha, ack_s) = sys.argv[1:16]
 ld = json.load(open(lg_p))
 sv = json.load(open(srv_p))
 http_2xx_ids = {int(x) for x in open(h2xx_p) if x.strip()}
@@ -1298,6 +1349,7 @@ rec = {
     "git_commit": sha,
     "tool": tool,
     "case": case_id,
+    "ack_settings": ack_s,
     "repeat": int(rep),
     "status": status,
     "outage_verified": outage_verified,
@@ -1327,13 +1379,22 @@ print(json.dumps(rec, indent=2))
 PYEOF
 }
 
-log "==> [5/7] Executing HEC-compatible test server outage matrix: tools=[${TOOLS_LIST}] cases=[${CASES}] repeats=${REPEATS}"
+log "==> [5/7] Executing HEC-compatible test server outage matrix: tools=[${TOOLS_LIST}] cases=[${CASES}] repeats=${REPEATS} (slots=${RUN_SLOTS})"
 for tool in $TOOLS_LIST; do
   for case_id in $CASES; do
-    rep=1
-    while [ "$rep" -le "$REPEATS" ]; do
-      run_case_repeat "$tool" "$case_id" "$rep" || log "WARNING: tool=${tool} case=${case_id} r=${rep} recorded failure"
-      rep=$((rep + 1))
+    if [ "$tool" = "vector" ] && [ "$case_id" = "5b" ]; then
+      variants="5b_default 5b_retry255"
+    elif [ "$tool" != "vector" ] && [ "$case_id" = "5b_retry255" ]; then
+      continue
+    else
+      variants="$case_id"
+    fi
+    for variant_id in $variants; do
+      rep=1
+      while [ "$rep" -le "$REPEATS" ]; do
+        run_case_repeat "$tool" "$variant_id" "$rep" || log "WARNING: tool=${tool} case=${variant_id} r=${rep} recorded failure"
+        rep=$((rep + 1))
+      done
     done
   done
 done
@@ -1357,11 +1418,12 @@ lines = [
     f"- **Outage duration:** `{outage_s} s` per case · **Repeats:** `{reps}` per case",
     f"- **Raw results:** `{os.path.relpath(raw_dir)}`",
     "",
-    "| Tool | Case | Repeats | HTTP 2xx (med) | Ack Confirmed (med) | Missing vs 2xx (med/worst) | Missing vs Acked (med/worst) | Duplicates (med/max) | Peak Spool MiB (max) | Recovery s (med) | Outage Verified |",
-    "| :--- | :--- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | :--- |",
+    "| Tool | Case | Ack Settings | Repeats | HTTP 2xx (med) | Ack Confirmed (med) | Missing vs 2xx (med/worst) | Missing vs Acked (med/worst) | Duplicates (med/max) | Peak Spool MiB (max) | Recovery s (med) | Outage Verified |",
+    "| :--- | :--- | :--- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | :--- |",
 ]
 failed = []
 for (tool, case_id), items in sorted(by_key.items()):
+    ack_s = items[0].get("ack_settings", "")
     h2xx_med = int(statistics.median([x.get("http_2xx_exact_count", 0) for x in items]))
     acked_med = int(statistics.median([x.get("ack_confirmed_exact_count", 0) for x in items]))
     m2xx = [x.get("missing_vs_http_2xx", -1) for x in items]
@@ -1372,7 +1434,7 @@ for (tool, case_id), items in sorted(by_key.items()):
     rec_s = f"{statistics.median(recs):.1f}" if recs else "INCOMPLETE"
     ver = sum(1 for x in items if x.get("outage_verified"))
     lines.append(
-        f"| `{tool}` | `{case_id}` | {len(items)} | {h2xx_med:,} | {acked_med:,} "
+        f"| `{tool}` | `{case_id}` | `{ack_s}` | {len(items)} | {h2xx_med:,} | {acked_med:,} "
         f"| {int(statistics.median(m2xx)):,} / **{max(m2xx):,}** "
         f"| {int(statistics.median(mack)):,} / **{max(mack):,}** "
         f"| {int(statistics.median(dup_vals)):,} / {max(dup_vals):,} "
