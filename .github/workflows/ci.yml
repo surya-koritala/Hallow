@@ -113,6 +113,7 @@ jobs:
           bash -n benchmarks/aws/run_mixed_delivered_shootout.sh
           bash -n benchmarks/aws/run_k8s_edge_sustained.sh
           bash -n benchmarks/aws/run_crash_wal_durability.sh
+          bash -n benchmarks/repro_reviewer_2core_tcp_mask_http.sh
           bash -n scripts/soak_test.sh
 
   io-uring-check:

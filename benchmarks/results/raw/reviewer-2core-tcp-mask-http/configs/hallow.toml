@@ -1,0 +1,62 @@
+[ingress]
+grpc_addr = "127.0.0.1:4317"
+http_addr = "127.0.0.1:4318"
+admin_addr = "127.0.0.1:9090"
+engine_shards = 2
+ingest_queue_capacity = 2048
+max_ingest_queue_bytes = "32MiB"
+
+[arena]
+enabled = false
+
+[hot_export]
+enabled = false
+
+[cold_tap]
+enabled = false
+
+[logs]
+enabled = false
+batch_max_records = 1024
+
+[cardinality]
+enabled = false
+
+[pii]
+enabled = true
+default_action = "mask"
+detect_email = true
+detect_credit_card = false
+detect_ssn = false
+detect_aws_key = false
+detect_gcp_key = false
+detect_github_token = false
+detect_jwt = false
+
+[sources.syslog]
+enabled = true
+tcp_addr = "0.0.0.0:5514"
+batch_max_records = 1024
+flush_interval_ms = 50
+
+[destinations]
+enabled = true
+
+[[destinations.destinations]]
+name = "http_out"
+kind = "webhook"
+endpoint = "http://repro-sink:19080/logs"
+signals = ["logs"]
+compression = "none"
+concurrency = 8
+queue_capacity = 2048
+max_queue_bytes = 33554432
+on_backpressure = "block"
+max_retries = 2
+
+[[destinations.routes]]
+name = "r_logs"
+match_signal = "logs"
+match_service = "*"
+targets = ["http_out"]
+final_route = true
