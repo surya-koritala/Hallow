@@ -14,8 +14,8 @@ pub mod wire_sinks;
 pub use router::{DestinationRouter, DlqReplaySummary};
 
 use crate::config::{ByteSize, ClientTlsConfig};
-use crate::wire::{encode_varint, scan_export_logs_request};
-use bytes::Bytes;
+use crate::wire::{append_len_field, encode_varint, scan_export_logs_request};
+use bytes::{Bytes, BytesMut};
 use serde::Deserialize;
 use std::collections::BTreeMap;
 use std::fmt::Write as _;
@@ -66,7 +66,126 @@ pub enum DestinationKind {
     Webhook,
 }
 
+/// Resolved per-destination batching limits (`max_rows`, `max_bytes`, `max_wait_ms`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct BatchLimits {
+    pub max_rows: usize,
+    pub max_bytes: usize,
+    pub max_wait_ms: u64,
+}
+
+/// Hard outbound vendor request limits enforced on the *encoded* payload before transmission.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct VendorPayloadCap {
+    /// Maximum uncompressed encoded body size in bytes.
+    pub max_uncompressed_bytes: usize,
+    /// Maximum wire body size in bytes (when uncompressed or compressed).
+    pub max_wire_bytes: usize,
+    /// Optional stricter wire body cap when HTTP compression (`gzip`/`zstd`) is enabled
+    /// (e.g. Datadog Metrics v2: 5 MiB uncompressed, 512 KiB compressed).
+    pub max_compressed_wire_bytes: Option<usize>,
+    /// Optional hard maximum record count per request (e.g. Datadog Logs 1,000, Kinesis 500).
+    pub max_records: Option<usize>,
+}
+
 impl DestinationKind {
+    /// Every supported `DestinationKind` variant in declaration order.
+    pub const fn all_variants() -> &'static [Self] {
+        &[
+            Self::OtlpHttp,
+            Self::OtlpGrpc,
+            Self::SplunkHec,
+            Self::SplunkS2s,
+            Self::DatadogLogs,
+            Self::DatadogSeries,
+            Self::ElasticBulk,
+            Self::Opensearch,
+            Self::Loki,
+            Self::Clickhouse,
+            Self::PromRemoteWrite,
+            Self::Kafka,
+            Self::Nats,
+            Self::Kinesis,
+            Self::CloudwatchLogs,
+            Self::Pubsub,
+            Self::GcpLogging,
+            Self::EventHubs,
+            Self::AzureMonitor,
+            Self::Syslog,
+            Self::Snowflake,
+            Self::Bigquery,
+            Self::Sentinel,
+            Self::Logscale,
+            Self::GoogleSecops,
+            Self::Slack,
+            Self::Pagerduty,
+            Self::Webhook,
+        ]
+    }
+
+    /// Documented hard encoded request cap for each vendor with a fixed payload or record limit.
+    ///
+    /// Returns `None` for self-hosted/generic protocols with no universal fixed request cap
+    /// (`otlp_http`, `clickhouse`, `syslog`, `splunk_s2s`, `webhook`).
+    pub const fn vendor_payload_cap(self) -> Option<VendorPayloadCap> {
+        const KIB: usize = 1024;
+        const MIB: usize = 1024 * 1024;
+        const fn plain(bytes: usize, max_records: Option<usize>) -> VendorPayloadCap {
+            VendorPayloadCap {
+                max_uncompressed_bytes: bytes,
+                max_wire_bytes: bytes,
+                max_compressed_wire_bytes: None,
+                max_records,
+            }
+        }
+        match self {
+            // 4 MiB cap: OTLP gRPC (decompressed), Grafana Loki, CrowdStrike LogScale, Google SecOps.
+            Self::OtlpGrpc | Self::Loki | Self::Logscale | Self::GoogleSecops => {
+                Some(plain(4 * MIB, None))
+            }
+            // 5 MiB cap: Splunk Cloud HEC safe per-POST limit.
+            Self::SplunkHec => Some(plain(5 * MIB, None)),
+            // Datadog Logs Intake v2: 5 MiB uncompressed and 1,000 log entries.
+            Self::DatadogLogs => Some(plain(5 * MIB, Some(1_000))),
+            // Datadog Metrics v2: 5 MiB uncompressed, 512 KiB compressed wire body.
+            Self::DatadogSeries => Some(VendorPayloadCap {
+                max_uncompressed_bytes: 5 * MIB,
+                max_wire_bytes: 5 * MIB,
+                max_compressed_wire_bytes: Some(512 * KIB),
+                max_records: None,
+            }),
+            // 10 MiB cap: Elasticsearch / AWS OpenSearch _bulk, GCP Cloud Logging.
+            Self::ElasticBulk | Self::Opensearch | Self::GcpLogging => Some(plain(10 * MIB, None)),
+            // Prometheus Remote Write (Cortex/Mimir/Thanos default 4 MiB Snappy wire cap).
+            Self::PromRemoteWrite => Some(VendorPayloadCap {
+                max_uncompressed_bytes: 32 * MIB,
+                max_wire_bytes: 4 * MIB,
+                max_compressed_wire_bytes: None,
+                max_records: None,
+            }),
+            // 1 MiB cap: Kafka message.max.bytes, NATS max_payload, Azure Event Hubs / Monitor / Sentinel.
+            Self::Kafka | Self::Nats | Self::EventHubs | Self::AzureMonitor | Self::Sentinel => {
+                Some(plain(MIB, None))
+            }
+            // AWS Kinesis PutRecords: 5 MiB and 500 records per call.
+            Self::Kinesis => Some(plain(5 * MIB, Some(500))),
+            // AWS CloudWatch PutLogEvents: 1 MiB and 10,000 events per call.
+            Self::CloudwatchLogs => Some(plain(MIB, Some(10_000))),
+            // GCP Pub/Sub publish: 10 MiB and 1,000 messages per request.
+            Self::Pubsub => Some(plain(10 * MIB, Some(1_000))),
+            // Snowflake Snowpipe Streaming / REST batch cap: 16 MiB.
+            Self::Snowflake => Some(plain(16 * MIB, None)),
+            // BigQuery tabledata.insertAll: 10 MiB and 10,000 rows per request.
+            Self::Bigquery => Some(plain(10 * MIB, Some(10_000))),
+            // Slack Incoming Webhook: 256 KiB / 100 alerts summarized.
+            Self::Slack => Some(plain(256 * KIB, Some(100))),
+            // PagerDuty Events API v2: 512 KiB / 100 alerts summarized.
+            Self::Pagerduty => Some(plain(512 * KIB, Some(100))),
+            Self::OtlpHttp | Self::Clickhouse | Self::Syslog | Self::SplunkS2s | Self::Webhook => {
+                None
+            }
+        }
+    }
     /// Stable lowercase identifier used in Prometheus labels and logs.
     pub const fn as_str(self) -> &'static str {
         match self {
@@ -104,6 +223,106 @@ impl DestinationKind {
     /// Returns `true` when this connector handles OTLP metrics batches by default.
     pub const fn is_metric_sink(self) -> bool {
         matches!(self, Self::DatadogSeries | Self::PromRemoteWrite)
+    }
+
+    /// Recommended vendor-safe per-destination batching defaults respecting each vendor's
+    /// documented HTTP/API request size limits.
+    pub const fn default_batch_limits(self) -> BatchLimits {
+        match self {
+            // ClickHouse MergeTree recommends 10k-100k rows/insert to avoid "Too many parts".
+            Self::Clickhouse => BatchLimits {
+                max_rows: 50_000,
+                max_bytes: 10 * 1024 * 1024,
+                max_wait_ms: 1_000,
+            },
+            // BigQuery insertAll caps at 10 MiB / 10k rows; Snowflake prefers multi-MB micro-batches.
+            Self::Snowflake | Self::Bigquery => BatchLimits {
+                max_rows: 10_000,
+                max_bytes: 8 * 1024 * 1024,
+                max_wait_ms: 1_000,
+            },
+            // Splunk HEC best practice: ~1-5 MB POSTs to keep indexer ack latency low.
+            Self::SplunkHec => BatchLimits {
+                max_rows: 5_000,
+                max_bytes: 2 * 1024 * 1024,
+                max_wait_ms: 500,
+            },
+            // Elastic/OpenSearch _bulk best practice: 5-10 MiB (AWS OpenSearch caps at 10 MiB).
+            Self::ElasticBulk | Self::Opensearch => BatchLimits {
+                max_rows: 5_000,
+                max_bytes: 5 * 1024 * 1024,
+                max_wait_ms: 500,
+            },
+            // Datadog Logs v2 hard limit: 1,000 events and 5 MiB uncompressed per POST.
+            Self::DatadogLogs | Self::DatadogSeries => BatchLimits {
+                max_rows: 1_000,
+                max_bytes: 4 * 1024 * 1024,
+                max_wait_ms: 500,
+            },
+            // Grafana Loki (4 MiB distributor cap) & Prometheus Remote Write (500-2,000 samples).
+            Self::Loki | Self::PromRemoteWrite => BatchLimits {
+                max_rows: 2_000,
+                max_bytes: 2 * 1024 * 1024,
+                max_wait_ms: 500,
+            },
+            // AWS CloudWatch PutLogEvents (1 MiB), Azure Event Hubs Standard (1 MiB),
+            // Azure Monitor Logs Ingestion API (1 MiB), and Microsoft Sentinel DCR (1 MiB)
+            // hard limits -> 768 KiB raw headroom.
+            Self::CloudwatchLogs | Self::EventHubs | Self::AzureMonitor | Self::Sentinel => {
+                BatchLimits {
+                    max_rows: 1_000,
+                    max_bytes: 768 * 1024,
+                    max_wait_ms: 500,
+                }
+            }
+            // AWS Kinesis PutRecords hard limit: 500 records and 5 MiB total per call.
+            Self::Kinesis => BatchLimits {
+                max_rows: 500,
+                max_bytes: 4 * 1024 * 1024,
+                max_wait_ms: 500,
+            },
+            // GCP Pub/Sub publish (1,000 msgs / 10 MiB) & Cloud Logging entries:write (10 MiB).
+            Self::Pubsub | Self::GcpLogging => BatchLimits {
+                max_rows: 1_000,
+                max_bytes: 8 * 1024 * 1024,
+                max_wait_ms: 500,
+            },
+            // SIEM HTTP ingestion APIs (LogScale, Google SecOps) cap around 4 MiB -> 3 MiB headroom.
+            Self::Logscale | Self::GoogleSecops => BatchLimits {
+                max_rows: 2_000,
+                max_bytes: 3 * 1024 * 1024,
+                max_wait_ms: 500,
+            },
+            // Standard OTLP gRPC default max_recv_message_length is 4 MiB -> 2 MiB headroom.
+            Self::OtlpHttp | Self::OtlpGrpc => BatchLimits {
+                max_rows: 2_048,
+                max_bytes: 2 * 1024 * 1024,
+                max_wait_ms: 500,
+            },
+            // Kafka default message.max.bytes & NATS default max_payload are 1 MiB.
+            Self::Kafka | Self::Nats => BatchLimits {
+                max_rows: 2_048,
+                max_bytes: 768 * 1024,
+                max_wait_ms: 200,
+            },
+            // Streaming TCP Syslog / Splunk S2S benefit from 512 KiB write coalescing.
+            Self::Syslog | Self::SplunkS2s => BatchLimits {
+                max_rows: 1_024,
+                max_bytes: 512 * 1024,
+                max_wait_ms: 200,
+            },
+            // Alert webhooks (Slack 256 KiB cap, PagerDuty 512 KiB cap, generic Webhook).
+            Self::Slack => BatchLimits {
+                max_rows: 100,
+                max_bytes: 192 * 1024,
+                max_wait_ms: 250,
+            },
+            Self::Pagerduty | Self::Webhook => BatchLimits {
+                max_rows: 100,
+                max_bytes: 256 * 1024,
+                max_wait_ms: 250,
+            },
+        }
     }
 }
 
@@ -184,6 +403,15 @@ pub struct DestinationConfig {
     /// Bounded queue capacity & byte cap isolating this destination from slow siblings.
     pub queue_capacity: usize,
     pub max_queue_bytes: usize,
+    /// Per-destination combined batch row limit (`0` uses the vendor-safe default for `kind`;
+    /// set `1` to disable post-routing combining and flush every incoming batch immediately).
+    pub batch_max_rows: usize,
+    /// Per-destination combined batch byte limit before sending (`0` uses the vendor-safe default
+    /// for `kind`; automatically clamped to `max_queue_bytes` so open batches never deadlock).
+    pub batch_max_bytes: usize,
+    /// Maximum wait time in milliseconds before flushing a partial open batch (`0` uses the
+    /// vendor-safe default for `kind`).
+    pub batch_max_wait_ms: u64,
     /// Queue saturation behavior: `"block"` (lossless async backpressure, default) or `"drop"` (non-blocking).
     pub on_backpressure: String,
     pub concurrency: usize,
@@ -277,6 +505,9 @@ impl Default for DestinationConfig {
             syslog_octet_counting: false,
             queue_capacity: 1024,
             max_queue_bytes: 32 * 1024 * 1024,
+            batch_max_rows: 0,
+            batch_max_bytes: 0,
+            batch_max_wait_ms: 0,
             on_backpressure: "block".to_owned(),
             concurrency: 8,
             max_retries: 3,
@@ -308,6 +539,35 @@ impl Default for DestinationConfig {
 }
 
 impl DestinationConfig {
+    /// Resolve effective per-destination batch limits, filling any `0` field from
+    /// [`DestinationKind::default_batch_limits`] and clamping `max_bytes` to `max_queue_bytes`
+    /// so memory held in open batches can never exceed the destination's byte budget.
+    pub fn effective_batch_limits(&self) -> BatchLimits {
+        let defaults = self.kind.default_batch_limits();
+        let queue_cap = self.max_queue_bytes.clamp(64 * 1024, 512 * 1024 * 1024);
+        let max_rows = if self.batch_max_rows == 0 {
+            defaults.max_rows
+        } else {
+            self.batch_max_rows.min(1_000_000)
+        };
+        let raw_bytes = if self.batch_max_bytes == 0 {
+            defaults.max_bytes
+        } else {
+            self.batch_max_bytes.clamp(256, 256 * 1024 * 1024)
+        };
+        let max_bytes = raw_bytes.min(queue_cap);
+        let max_wait_ms = if self.batch_max_wait_ms == 0 {
+            defaults.max_wait_ms
+        } else {
+            self.batch_max_wait_ms.clamp(1, 300_000)
+        };
+        BatchLimits {
+            max_rows,
+            max_bytes,
+            max_wait_ms,
+        }
+    }
+
     /// Validate this destination's declarative configuration (`auth_mode`, `ClickHouse` `format`,
     /// WAL & backpressure settings, and endpoint presence).
     ///
@@ -620,6 +880,8 @@ pub struct SingleDestMetrics {
     pub quarantine_bytes: AtomicU64,
     /// Oldest quarantine files evicted to stay within `quarantine_max_bytes`.
     pub quarantine_evicted: AtomicU64,
+    /// Current bytes held in an open per-destination batch (counted against `max_queue_bytes`).
+    pub open_batch_bytes: AtomicU64,
 }
 
 /// Non-secret connection metadata exposed in `/api/v1/destinations`.
@@ -653,7 +915,7 @@ impl DestinationsMetrics {
 }
 
 fn render_single_dest_prometheus(out: &mut String, name: &str, k: &str, m: &SingleDestMetrics) {
-    let counters: [(&str, u64); 22] = [
+    let counters: [(&str, u64); 23] = [
         (
             "hallow_dest_events_sent_total",
             m.events_sent.load(Ordering::Relaxed),
@@ -741,6 +1003,10 @@ fn render_single_dest_prometheus(out: &mut String, name: &str, k: &str, m: &Sing
         (
             "hallow_dest_quarantine_evicted_total",
             m.quarantine_evicted.load(Ordering::Relaxed),
+        ),
+        (
+            "hallow_dest_open_batch_bytes",
+            m.open_batch_bytes.load(Ordering::Relaxed),
         ),
     ];
     for (metric, val) in counters {
@@ -1038,6 +1304,122 @@ fn parse_number_datapoint(
         is_sum,
         labels,
     })
+}
+
+/// Concatenate multiple OTLP protobuf batches (which consist of repeated field-1
+/// `ResourceLogs`/`ResourceMetrics`/`ResourceSpans` messages) into one valid wire payload.
+pub fn combine_otlp_items(items: &[(u64, Bytes)]) -> Bytes {
+    if items.is_empty() {
+        return Bytes::new();
+    }
+    if items.len() == 1 {
+        return items[0].1.clone();
+    }
+    let total: usize = items.iter().map(|(_, p)| p.len()).sum();
+    let mut buf = BytesMut::with_capacity(total);
+    for (_, p) in items {
+        buf.extend_from_slice(p);
+    }
+    buf.freeze()
+}
+
+/// Split a protobuf message containing `>= 2` repeated length-delimited top-level field
+/// entries (such as OTLP `ExportLogsServiceRequest.resource_logs`, `resource_metrics`,
+/// or `resource_spans` on field 1) into two non-empty halves without re-encoding.
+pub fn split_repeated_proto_field_in_half(
+    wire: &[u8],
+    target_field: u64,
+) -> Option<(Bytes, Bytes)> {
+    let mut slices: Vec<&[u8]> = Vec::new();
+    let mut pos = 0usize;
+    while pos < wire.len() {
+        let start = pos;
+        let (tag, n1) = read_proto_varint(&wire[pos..])?;
+        pos += n1;
+        let fnum = tag >> 3;
+        let wt = (tag & 0x07) as u8;
+        if fnum == target_field && wt == 2 {
+            let (len, n2) = read_proto_varint(&wire[pos..])?;
+            pos += n2;
+            let len = usize::try_from(len).ok()?;
+            let end = pos.checked_add(len)?;
+            if end > wire.len() {
+                return None;
+            }
+            pos = end;
+            slices.push(&wire[start..end]);
+        } else {
+            pos = skip_proto(wire, pos, wt)?;
+        }
+    }
+    if slices.len() < 2 {
+        return None;
+    }
+    let mid = slices.len() / 2;
+    let left_len: usize = slices[..mid].iter().map(|s| s.len()).sum();
+    let right_len: usize = slices[mid..].iter().map(|s| s.len()).sum();
+    let mut left = BytesMut::with_capacity(left_len);
+    for s in &slices[..mid] {
+        left.extend_from_slice(s);
+    }
+    let mut right = BytesMut::with_capacity(right_len);
+    for s in &slices[mid..] {
+        right.extend_from_slice(s);
+    }
+    Some((left.freeze(), right.freeze()))
+}
+
+/// Encode extracted metrics back into a valid OTLP `ExportMetricsServiceRequest` wire batch
+/// (used when a single `ResourceMetrics` payload exceeds a vendor's hard cap and must split).
+pub fn encode_extracted_metrics_otlp(mets: &[ExtractedMetric]) -> Bytes {
+    let mut out = Vec::with_capacity(mets.len().saturating_mul(96) + 32);
+    for m in mets {
+        let mut dp = Vec::with_capacity(64);
+        for (k, v) in &m.labels {
+            let mut any_v = Vec::with_capacity(v.len() + 4);
+            append_len_field(1, v.as_bytes(), &mut any_v);
+            let mut kv = Vec::with_capacity(k.len() + any_v.len() + 8);
+            append_len_field(1, k.as_bytes(), &mut kv);
+            append_len_field(2, &any_v, &mut kv);
+            append_len_field(7, &kv, &mut dp);
+        }
+        // time_unix_nano (field 3, fixed64)
+        encode_varint((3u64 << 3) | 1, &mut dp);
+        dp.extend_from_slice(&m.timestamp_ns.to_le_bytes());
+        // as_double (field 4, fixed64)
+        encode_varint((4u64 << 3) | 1, &mut dp);
+        dp.extend_from_slice(&m.value.to_le_bytes());
+
+        let mut data_body = Vec::with_capacity(dp.len() + 12);
+        append_len_field(1, &dp, &mut data_body);
+        if m.is_sum {
+            encode_varint(2u64 << 3, &mut data_body);
+            encode_varint(1, &mut data_body);
+            encode_varint(3u64 << 3, &mut data_body);
+            encode_varint(1, &mut data_body);
+        }
+
+        let mut metric = Vec::with_capacity(m.name.len() + data_body.len() + 12);
+        append_len_field(1, m.name.as_bytes(), &mut metric);
+        append_len_field(if m.is_sum { 7 } else { 5 }, &data_body, &mut metric);
+
+        let mut scope_m = Vec::with_capacity(metric.len() + 8);
+        append_len_field(2, &metric, &mut scope_m);
+
+        let mut svc_any = Vec::with_capacity(m.service_name.len() + 4);
+        append_len_field(1, m.service_name.as_bytes(), &mut svc_any);
+        let mut svc_kv = Vec::with_capacity(16 + svc_any.len());
+        append_len_field(1, b"service.name", &mut svc_kv);
+        append_len_field(2, &svc_any, &mut svc_kv);
+        let mut res = Vec::with_capacity(svc_kv.len() + 4);
+        append_len_field(1, &svc_kv, &mut res);
+
+        let mut rm = Vec::with_capacity(res.len() + scope_m.len() + 12);
+        append_len_field(1, &res, &mut rm);
+        append_len_field(2, &scope_m, &mut rm);
+        append_len_field(1, &rm, &mut out);
+    }
+    Bytes::from(out)
 }
 
 /// Extract `LogRecord.attributes` (protobuf field 6) as `(key, string_value)` pairs.
@@ -1858,5 +2240,55 @@ circuit_breaker_cooldown_ms = 2500
         assert!(extract_otlp_metrics(&[0x0A, 0x7F]).is_empty());
         assert!(read_proto_varint(&[0x80; 12]).is_none());
         assert_eq!(parse_any_value_str(&[15u8 << 3, 1]), "");
+    }
+
+    #[test]
+    fn vendor_default_batch_limits_respect_request_caps_and_queue_byte_ceiling() {
+        let ch = DestinationKind::Clickhouse.default_batch_limits();
+        assert_eq!(ch.max_rows, 50_000);
+        assert_eq!(ch.max_bytes, 10 * 1024 * 1024);
+        assert_eq!(ch.max_wait_ms, 1_000);
+
+        // Vendor hard caps: Datadog Logs <= 1k rows & < 5 MiB, CloudWatch/Azure < 1 MiB, Kinesis <= 500 rows & < 5 MiB
+        let dd = DestinationKind::DatadogLogs.default_batch_limits();
+        assert!(dd.max_rows <= 1_000 && dd.max_bytes < 5 * 1024 * 1024);
+        let cw = DestinationKind::CloudwatchLogs.default_batch_limits();
+        assert!(cw.max_bytes < 1024 * 1024);
+        let kin = DestinationKind::Kinesis.default_batch_limits();
+        assert!(kin.max_rows <= 500 && kin.max_bytes < 5 * 1024 * 1024);
+        let pubsub = DestinationKind::Pubsub.default_batch_limits();
+        assert!(pubsub.max_rows <= 1_000 && pubsub.max_bytes < 10 * 1024 * 1024);
+        let loki = DestinationKind::Loki.default_batch_limits();
+        assert!(loki.max_bytes < 4 * 1024 * 1024);
+        let kafka = DestinationKind::Kafka.default_batch_limits();
+        assert!(kafka.max_bytes < 1024 * 1024);
+
+        // Effective batch bytes must always clamp to max_queue_bytes so open batches never deadlock
+        let small_q = DestinationConfig {
+            kind: DestinationKind::Clickhouse,
+            max_queue_bytes: 256 * 1024,
+            ..Default::default()
+        };
+        let eff = small_q.effective_batch_limits();
+        assert_eq!(eff.max_rows, 50_000);
+        assert_eq!(eff.max_bytes, 256 * 1024);
+        assert_eq!(eff.max_wait_ms, 1_000);
+
+        // Explicit overrides honored
+        let custom = DestinationConfig {
+            kind: DestinationKind::SplunkHec,
+            batch_max_rows: 12_345,
+            batch_max_bytes: 512 * 1024,
+            batch_max_wait_ms: 150,
+            ..Default::default()
+        };
+        assert_eq!(
+            custom.effective_batch_limits(),
+            BatchLimits {
+                max_rows: 12_345,
+                max_bytes: 512 * 1024,
+                max_wait_ms: 150,
+            }
+        );
     }
 }
