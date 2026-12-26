@@ -14,8 +14,20 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 const WAL_MAGIC: [u8; 4] = *b"HWL1";
+const WAL_MAGIC_V2: [u8; 4] = *b"HWL2";
+const PROGRESS_MAGIC: [u8; 4] = *b"HWP1";
 const FRAME_HEADER_LEN: usize = 20;
+const FRAME_HEADER_LEN_V2: usize = 28;
+const PROGRESS_FILE_LEN: usize = 16;
 const MAX_FRAME_PAYLOAD_BYTES: usize = 64 * 1024 * 1024;
+
+/// A single CRC-verified WAL record carrying an [`ExportJob`] and its optional stable `batch_uid`
+/// (`0` for legacy `HWL1` frames).
+#[derive(Debug, Clone)]
+pub struct WalFrame {
+    pub job: ExportJob,
+    pub batch_uid: u64,
+}
 
 /// Lock-free WAL counters published on `/metrics`.
 #[derive(Debug, Default)]
@@ -62,6 +74,9 @@ pub struct DiskWal {
     segments: BTreeMap<u64, u64>,
     /// Tracked frame count per segment (`seg_id -> frame_count`) for accurate replay accounting.
     segment_frames: BTreeMap<u64, u64>,
+    /// Persisted replay progress per segment (`seg_id -> completed_frames`) so a failure
+    /// mid-segment resumes from the failing frame rather than resending already-acked frames.
+    segment_progress: BTreeMap<u64, usize>,
     total_bytes: u64,
     active: Option<ActiveWriter>,
     metrics: Arc<WalMetrics>,
@@ -99,6 +114,7 @@ impl DiskWal {
         fs::create_dir_all(&dir)?;
 
         let mut segments = BTreeMap::new();
+        let mut raw_progress: Vec<(u64, PathBuf)> = Vec::new();
         let mut total_bytes = 0u64;
         let mut max_id = 0u64;
 
@@ -114,6 +130,26 @@ impl DiskWal {
                 segments.insert(seg_id, len);
                 total_bytes = total_bytes.saturating_add(len);
                 max_id = max_id.max(seg_id);
+            } else if let Some(seg_id) = parse_progress_segment_id(&path) {
+                raw_progress.push((seg_id, path));
+            } else if is_temp_progress_file(&path) {
+                let _ = fs::remove_file(&path);
+            }
+        }
+
+        let mut segment_progress = BTreeMap::new();
+        for (seg_id, path) in raw_progress {
+            if !segments.contains_key(&seg_id) {
+                let _ = fs::remove_file(&path);
+                continue;
+            }
+            if let Ok(bytes) = fs::read(&path)
+                && let Some(completed) = decode_progress_file(&bytes)
+            {
+                segment_progress.insert(seg_id, completed);
+            } else {
+                // Corrupt progress sidecar: discard and fall back to frame 0 (at-least-once).
+                let _ = fs::remove_file(&path);
             }
         }
 
@@ -128,6 +164,7 @@ impl DiskWal {
             next_seg_id: max_id.saturating_add(1),
             segments,
             segment_frames: BTreeMap::new(),
+            segment_progress,
             total_bytes,
             active: None,
             metrics,
@@ -156,6 +193,16 @@ impl DiskWal {
     /// # Errors
     /// Returns `io::Error` if writing to disk fails.
     pub fn append(&mut self, job: &ExportJob) -> io::Result<()> {
+        self.append_with_uid(job, 0)
+    }
+
+    /// Append one [`ExportJob`] together with a stable `batch_uid` (`HWL2` when `batch_uid != 0`,
+    /// or backwards-compatible `HWL1` when `batch_uid == 0`) so retries and crash replays
+    /// regenerate identical per-event IDs.
+    ///
+    /// # Errors
+    /// Returns `io::Error` if writing to disk fails.
+    pub fn append_with_uid(&mut self, job: &ExportJob, batch_uid: u64) -> io::Result<()> {
         let payload = job.payload.as_ref();
         if payload.len() > MAX_FRAME_PAYLOAD_BYTES {
             return Err(io::Error::new(
@@ -164,7 +211,12 @@ impl DiskWal {
             ));
         }
 
-        let frame_len = (FRAME_HEADER_LEN + payload.len()) as u64;
+        let header_len = if batch_uid == 0 {
+            FRAME_HEADER_LEN
+        } else {
+            FRAME_HEADER_LEN_V2
+        };
+        let frame_len = (header_len + payload.len()) as u64;
         if frame_len > self.max_disk_bytes {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidInput,
@@ -195,9 +247,14 @@ impl DiskWal {
             });
         }
 
-        let header = encode_frame_header(job.kind, job.item_count, payload);
         if let Some(ref mut act) = self.active {
-            act.file.write_all(&header)?;
+            if batch_uid == 0 {
+                let header = encode_frame_header(job.kind, job.item_count, payload);
+                act.file.write_all(&header)?;
+            } else {
+                let header = encode_frame_header_v2(job.kind, job.item_count, batch_uid, payload);
+                act.file.write_all(&header)?;
+            }
             act.file.write_all(payload)?;
             act.file.flush()?;
             if self.fsync_on_write {
@@ -235,6 +292,25 @@ impl DiskWal {
     /// # Errors
     /// Returns `io::Error` if reading a segment file fails.
     pub fn peek_oldest_segment(&mut self) -> io::Result<Option<(u64, Vec<ExportJob>)>> {
+        let Some((seg_id, start_idx, frames)) = self.peek_oldest_segment_with_progress()? else {
+            return Ok(None);
+        };
+        let remaining = frames.into_iter().skip(start_idx).map(|f| f.job).collect();
+        Ok(Some((seg_id, remaining)))
+    }
+
+    /// Inspect the oldest pending segment together with its persisted frame-level replay
+    /// progress (`completed_frames`) and each frame's `batch_uid`.
+    ///
+    /// If a segment contains zero valid frames or its persisted progress already covers all
+    /// frames (e.g., crash occurred after checkpointing the final frame before segment delete),
+    /// the segment and its `.progress` sidecar are cleaned up and scanning advances cleanly.
+    ///
+    /// # Errors
+    /// Returns `io::Error` if reading a segment file fails.
+    pub fn peek_oldest_segment_with_progress(
+        &mut self,
+    ) -> io::Result<Option<(u64, usize, Vec<WalFrame>)>> {
         loop {
             let Some(&oldest_id) = self.segments.keys().next() else {
                 return Ok(None);
@@ -247,27 +323,72 @@ impl DiskWal {
             let raw = match fs::read(&path) {
                 Ok(b) => b,
                 Err(err) if err.kind() == io::ErrorKind::NotFound => {
+                    self.remove_progress_files(oldest_id);
                     self.remove_segment_bookkeeping(oldest_id);
                     continue;
                 }
                 Err(err) => return Err(err),
             };
 
-            let (jobs, corrupt) = decode_segment_frames(&raw);
+            let (frames, corrupt) = decode_segment_frames_v2(&raw);
             if corrupt > 0 {
                 self.metrics
                     .corrupt_records
                     .fetch_add(corrupt, Ordering::Relaxed);
             }
-            if jobs.is_empty() {
+            let completed = self.segment_progress.get(&oldest_id).copied().unwrap_or(0);
+            if frames.is_empty() || completed >= frames.len() {
                 let _ = fs::remove_file(&path);
+                self.remove_progress_files(oldest_id);
                 self.remove_segment_bookkeeping(oldest_id);
                 continue;
             }
             self.segment_frames
-                .insert(oldest_id, u64::try_from(jobs.len()).unwrap_or(u64::MAX));
-            return Ok(Some((oldest_id, jobs)));
+                .insert(oldest_id, u64::try_from(frames.len()).unwrap_or(u64::MAX));
+            return Ok(Some((oldest_id, completed, frames)));
         }
+    }
+
+    /// Atomically persist replay progress (`completed_frames` frames finished) for `seg_id`
+    /// so a downstream outage or `SIGKILL` mid-segment resumes from frame `completed_frames`
+    /// instead of resending earlier frames in the same segment.
+    ///
+    /// # Errors
+    /// Returns `io::Error` if writing or renaming the `.progress` sidecar fails.
+    pub fn checkpoint_segment_progress(
+        &mut self,
+        seg_id: u64,
+        completed_frames: usize,
+    ) -> io::Result<()> {
+        if !self.segments.contains_key(&seg_id) {
+            return Ok(());
+        }
+        let prev = self.segment_progress.get(&seg_id).copied().unwrap_or(0);
+        if completed_frames <= prev {
+            return Ok(());
+        }
+        let tmp_path = self.progress_tmp_path(seg_id);
+        let final_path = self.progress_path(seg_id);
+        let encoded = encode_progress_file(completed_frames);
+        {
+            let mut f = OpenOptions::new()
+                .create(true)
+                .write(true)
+                .truncate(true)
+                .open(&tmp_path)?;
+            f.write_all(&encoded)?;
+            f.flush()?;
+            if self.fsync_on_write {
+                f.sync_data()?;
+            }
+        }
+        fs::rename(&tmp_path, &final_path)?;
+        self.segment_progress.insert(seg_id, completed_frames);
+        let delta = u64::try_from(completed_frames.saturating_sub(prev)).unwrap_or(u64::MAX);
+        self.metrics
+            .replayed_batches
+            .fetch_add(delta, Ordering::Relaxed);
+        Ok(())
     }
 
     /// Acknowledge and delete `seg_id` only after upstream delivery succeeds, reclaiming
@@ -285,13 +406,17 @@ impl DiskWal {
             Err(err) if err.kind() == io::ErrorKind::NotFound => {}
             Err(err) => return Err(err),
         }
+        self.remove_progress_files(seg_id);
         let existed = self.segments.contains_key(&seg_id);
-        let replayed = self.segment_frames.remove(&seg_id).unwrap_or(1);
+        let already_checkpointed =
+            u64::try_from(self.segment_progress.remove(&seg_id).unwrap_or(0)).unwrap_or(u64::MAX);
+        let total_frames = self.segment_frames.remove(&seg_id).unwrap_or(1);
+        let remaining_replayed = total_frames.saturating_sub(already_checkpointed);
         self.remove_segment_bookkeeping(seg_id);
-        if existed {
+        if existed && remaining_replayed > 0 {
             self.metrics
                 .replayed_batches
-                .fetch_add(replayed, Ordering::Relaxed);
+                .fetch_add(remaining_replayed, Ordering::Relaxed);
         }
         Ok(())
     }
@@ -338,6 +463,7 @@ impl DiskWal {
         }
         let path = self.segment_path(seg_id);
         let _ = fs::remove_file(path);
+        self.remove_progress_files(seg_id);
         self.remove_segment_bookkeeping(seg_id);
     }
 
@@ -360,6 +486,7 @@ impl DiskWal {
             }
             let path = self.segment_path(oldest_id);
             let _ = fs::remove_file(path);
+            self.remove_progress_files(oldest_id);
             self.remove_segment_bookkeeping(oldest_id);
             self.metrics
                 .evicted_segments
@@ -369,6 +496,7 @@ impl DiskWal {
 
     fn remove_segment_bookkeeping(&mut self, seg_id: u64) {
         self.segment_frames.remove(&seg_id);
+        self.segment_progress.remove(&seg_id);
         if let Some(sz) = self.segments.remove(&seg_id) {
             self.total_bytes = self.total_bytes.saturating_sub(sz);
             // Saturating atomic subtraction on global disk_bytes gauge.
@@ -384,12 +512,64 @@ impl DiskWal {
     fn segment_path(&self, seg_id: u64) -> PathBuf {
         self.dir.join(format!("seg-{seg_id:016}.wal"))
     }
+
+    fn progress_path(&self, seg_id: u64) -> PathBuf {
+        self.dir.join(format!("seg-{seg_id:016}.progress"))
+    }
+
+    fn progress_tmp_path(&self, seg_id: u64) -> PathBuf {
+        self.dir.join(format!("seg-{seg_id:016}.progress.tmp"))
+    }
+
+    fn remove_progress_files(&self, seg_id: u64) {
+        let _ = fs::remove_file(self.progress_path(seg_id));
+        let _ = fs::remove_file(self.progress_tmp_path(seg_id));
+    }
 }
 
 fn parse_segment_id(path: &Path) -> Option<u64> {
     let name = path.file_name()?.to_str()?;
     let rest = name.strip_prefix("seg-")?.strip_suffix(".wal")?;
     rest.parse::<u64>().ok()
+}
+
+fn parse_progress_segment_id(path: &Path) -> Option<u64> {
+    let name = path.file_name()?.to_str()?;
+    let rest = name.strip_prefix("seg-")?.strip_suffix(".progress")?;
+    rest.parse::<u64>().ok()
+}
+
+fn is_temp_progress_file(path: &Path) -> bool {
+    path.file_name()
+        .and_then(|s| s.to_str())
+        .is_some_and(|n| n.starts_with("seg-") && n.ends_with(".progress.tmp"))
+}
+
+fn encode_progress_file(completed_frames: usize) -> [u8; PROGRESS_FILE_LEN] {
+    let mut out = [0u8; PROGRESS_FILE_LEN];
+    out[0..4].copy_from_slice(&PROGRESS_MAGIC);
+    let count = u64::try_from(completed_frames).unwrap_or(u64::MAX);
+    out[4..12].copy_from_slice(&count.to_le_bytes());
+    let mut crc = Crc::new();
+    crc.update(&out[0..12]);
+    out[12..16].copy_from_slice(&crc.sum().to_le_bytes());
+    out
+}
+
+fn decode_progress_file(raw: &[u8]) -> Option<usize> {
+    if raw.len() != PROGRESS_FILE_LEN || raw[0..4] != PROGRESS_MAGIC {
+        return None;
+    }
+    let expected = u32::from_le_bytes([raw[12], raw[13], raw[14], raw[15]]);
+    let mut crc = Crc::new();
+    crc.update(&raw[0..12]);
+    if crc.sum() != expected {
+        return None;
+    }
+    let count = u64::from_le_bytes([
+        raw[4], raw[5], raw[6], raw[7], raw[8], raw[9], raw[10], raw[11],
+    ]);
+    usize::try_from(count).ok()
 }
 
 fn kind_to_u8(kind: ExportKind) -> u8 {
@@ -429,30 +609,80 @@ fn encode_frame_header(
     hdr
 }
 
+fn encode_frame_header_v2(
+    kind: ExportKind,
+    item_count: usize,
+    batch_uid: u64,
+    payload: &[u8],
+) -> [u8; FRAME_HEADER_LEN_V2] {
+    let mut hdr = [0u8; FRAME_HEADER_LEN_V2];
+    hdr[0..4].copy_from_slice(&WAL_MAGIC_V2);
+    hdr[4] = kind_to_u8(kind);
+    let items_u32 = u32::try_from(item_count).unwrap_or(u32::MAX);
+    let len_u32 = u32::try_from(payload.len()).unwrap_or(u32::MAX);
+    hdr[8..12].copy_from_slice(&items_u32.to_le_bytes());
+    hdr[12..16].copy_from_slice(&len_u32.to_le_bytes());
+    hdr[16..24].copy_from_slice(&batch_uid.to_le_bytes());
+
+    let mut crc = Crc::new();
+    crc.update(&hdr[4..24]);
+    crc.update(payload);
+    hdr[24..28].copy_from_slice(&crc.sum().to_le_bytes());
+    hdr
+}
+
 fn decode_segment_frames(raw: &[u8]) -> (Vec<ExportJob>, u64) {
-    let mut jobs = Vec::new();
+    let (frames, corrupt) = decode_segment_frames_v2(raw);
+    (frames.into_iter().map(|f| f.job).collect(), corrupt)
+}
+
+fn decode_segment_frames_v2(raw: &[u8]) -> (Vec<WalFrame>, u64) {
+    let mut frames = Vec::new();
     let mut pos = 0usize;
     let mut corrupt = 0u64;
 
     while pos < raw.len() {
-        if pos + FRAME_HEADER_LEN > raw.len() {
+        if pos + 4 > raw.len() {
             corrupt += 1;
             break;
         }
-        let hdr = &raw[pos..pos + FRAME_HEADER_LEN];
-        if hdr[0..4] != WAL_MAGIC {
+        let magic = &raw[pos..pos + 4];
+        let is_v2 = if magic == WAL_MAGIC_V2 {
+            true
+        } else if magic == WAL_MAGIC {
+            false
+        } else {
+            corrupt += 1;
+            break;
+        };
+        let hdr_len = if is_v2 {
+            FRAME_HEADER_LEN_V2
+        } else {
+            FRAME_HEADER_LEN
+        };
+        if pos + hdr_len > raw.len() {
             corrupt += 1;
             break;
         }
+        let hdr = &raw[pos..pos + hdr_len];
         let Some(kind) = u8_to_kind(hdr[4]) else {
             corrupt += 1;
             break;
         };
         let item_count = u32::from_le_bytes([hdr[8], hdr[9], hdr[10], hdr[11]]) as usize;
         let payload_len = u32::from_le_bytes([hdr[12], hdr[13], hdr[14], hdr[15]]) as usize;
-        let expected_crc = u32::from_le_bytes([hdr[16], hdr[17], hdr[18], hdr[19]]);
+        let (batch_uid, crc_hdr_end, expected_crc) = if is_v2 {
+            let uid = u64::from_le_bytes([
+                hdr[16], hdr[17], hdr[18], hdr[19], hdr[20], hdr[21], hdr[22], hdr[23],
+            ]);
+            let crc_val = u32::from_le_bytes([hdr[24], hdr[25], hdr[26], hdr[27]]);
+            (uid, 24usize, crc_val)
+        } else {
+            let crc_val = u32::from_le_bytes([hdr[16], hdr[17], hdr[18], hdr[19]]);
+            (0u64, 16usize, crc_val)
+        };
 
-        let payload_start = pos + FRAME_HEADER_LEN;
+        let payload_start = pos + hdr_len;
         let Some(payload_end) = payload_start.checked_add(payload_len) else {
             corrupt += 1;
             break;
@@ -463,22 +693,25 @@ fn decode_segment_frames(raw: &[u8]) -> (Vec<ExportJob>, u64) {
         }
         let payload = &raw[payload_start..payload_end];
         let mut crc = Crc::new();
-        crc.update(&hdr[4..16]);
+        crc.update(&hdr[4..crc_hdr_end]);
         crc.update(payload);
         if crc.sum() != expected_crc {
             corrupt += 1;
             break;
         }
 
-        jobs.push(ExportJob {
-            kind,
-            payload: Bytes::copy_from_slice(payload),
-            item_count,
+        frames.push(WalFrame {
+            job: ExportJob {
+                kind,
+                payload: Bytes::copy_from_slice(payload),
+                item_count,
+            },
+            batch_uid,
         });
         pos = payload_end;
     }
 
-    (jobs, corrupt)
+    (frames, corrupt)
 }
 
 #[cfg(test)]
@@ -748,6 +981,139 @@ mod tests {
         assert_eq!(recovered.total_bytes(), 0);
         assert_eq!(metrics2.disk_bytes.load(Ordering::Relaxed), 0);
         assert_eq!(metrics2.replayed_batches.load(Ordering::Relaxed), 5);
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    #[allow(clippy::too_many_lines)]
+    fn wal_segment_progress_checkpoint_survives_restart_preserves_uid_and_handles_corruption() {
+        let dir = temp_wal_dir("progress-ckpt");
+        let metrics = Arc::new(WalMetrics::default());
+
+        // Write 4 frames (mixing HWL1 uid=0 and HWL2 non-zero batch_uids) into one segment,
+        // checkpoint progress after frame 2, and simulate crash before finishing segment.
+        let seg_id = {
+            let mut wal = DiskWal::open_with_options(
+                dir.clone(),
+                256 * 1024,
+                64 * 1024,
+                true,
+                Arc::clone(&metrics),
+            )
+            .unwrap();
+            wal.append(&ExportJob {
+                kind: ExportKind::Logs,
+                payload: Bytes::from_static(b"f0-v1"),
+                item_count: 1,
+            })
+            .unwrap();
+            for i in 1..=3u64 {
+                wal.append_with_uid(
+                    &ExportJob {
+                        kind: ExportKind::Logs,
+                        payload: Bytes::from(format!("f{i}-v2")),
+                        item_count: 1,
+                    },
+                    10_000 + i,
+                )
+                .unwrap();
+            }
+            let (sid, start_idx, frames) =
+                wal.peek_oldest_segment_with_progress().unwrap().unwrap();
+            assert_eq!(start_idx, 0);
+            assert_eq!(frames.len(), 4);
+            assert_eq!(frames[0].batch_uid, 0);
+            assert_eq!(frames[1].batch_uid, 10_001);
+            assert_eq!(frames[2].batch_uid, 10_002);
+            assert_eq!(frames[3].batch_uid, 10_003);
+
+            // Simulate delivering frames 0 and 1, then failing on frame 2 + process crash.
+            wal.checkpoint_segment_progress(sid, 2).unwrap();
+            // Idempotent/backward checkpoint is ignored.
+            wal.checkpoint_segment_progress(sid, 1).unwrap();
+            assert_eq!(metrics.replayed_batches.load(Ordering::Relaxed), 2);
+            sid
+        };
+
+        // Leave an orphan .progress and .progress.tmp to confirm open cleans them up.
+        fs::write(dir.join("seg-0000000000009999.progress"), b"orphan").unwrap();
+        fs::write(dir.join("seg-0000000000009999.progress.tmp"), b"orphan").unwrap();
+
+        // Reopen WAL after simulated crash: must resume at frame index 2!
+        let metrics2 = Arc::new(WalMetrics::default());
+        let mut wal2 = DiskWal::open_with_options(
+            dir.clone(),
+            256 * 1024,
+            64 * 1024,
+            true,
+            Arc::clone(&metrics2),
+        )
+        .unwrap();
+        assert!(!dir.join("seg-0000000000009999.progress").exists());
+        assert!(!dir.join("seg-0000000000009999.progress.tmp").exists());
+
+        let (sid2, start_idx2, frames2) =
+            wal2.peek_oldest_segment_with_progress().unwrap().unwrap();
+        assert_eq!(sid2, seg_id);
+        assert_eq!(start_idx2, 2);
+        assert_eq!(
+            frames2[start_idx2].job.payload,
+            Bytes::from_static(b"f2-v2")
+        );
+        assert_eq!(frames2[start_idx2].batch_uid, 10_002);
+
+        // Deliver frame 2 & checkpoint, then ack segment (only 1 remaining frame counted!).
+        wal2.checkpoint_segment_progress(sid2, 3).unwrap();
+        assert_eq!(metrics2.replayed_batches.load(Ordering::Relaxed), 1);
+        wal2.ack_segment(sid2).unwrap();
+        assert_eq!(metrics2.replayed_batches.load(Ordering::Relaxed), 2);
+        assert!(!dir.join(format!("seg-{seg_id:016}.progress")).exists());
+        assert!(!wal2.has_pending());
+
+        // Corrupt progress file falls back safely to frame 0 (at-least-once, never drops).
+        wal2.append_with_uid(
+            &ExportJob {
+                kind: ExportKind::Logs,
+                payload: Bytes::from_static(b"after-corrupt-ckpt"),
+                item_count: 1,
+            },
+            777,
+        )
+        .unwrap();
+        let (sid3, _, _) = wal2.peek_oldest_segment_with_progress().unwrap().unwrap();
+        drop(wal2);
+        fs::write(dir.join(format!("seg-{sid3:016}.progress")), b"corrupt!").unwrap();
+
+        let metrics3 = Arc::new(WalMetrics::default());
+        let mut wal3 = DiskWal::open_with_options(
+            dir.clone(),
+            256 * 1024,
+            64 * 1024,
+            false,
+            Arc::clone(&metrics3),
+        )
+        .unwrap();
+        let (sid3_b, start3, frames3) = wal3.peek_oldest_segment_with_progress().unwrap().unwrap();
+        assert_eq!(sid3_b, sid3);
+        assert_eq!(start3, 0);
+        assert_eq!(frames3[0].batch_uid, 777);
+
+        // Crash right after checkpointing final frame before ack_segment: reopen auto-cleans.
+        wal3.checkpoint_segment_progress(sid3_b, frames3.len())
+            .unwrap();
+        drop(wal3);
+        let metrics4 = Arc::new(WalMetrics::default());
+        let mut wal4 = DiskWal::open_with_options(
+            dir.clone(),
+            256 * 1024,
+            64 * 1024,
+            false,
+            Arc::clone(&metrics4),
+        )
+        .unwrap();
+        assert!(wal4.peek_oldest_segment_with_progress().unwrap().is_none());
+        assert!(!wal4.has_pending());
 
         let _ = fs::remove_dir_all(&dir);
     }
