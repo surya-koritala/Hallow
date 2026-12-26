@@ -11,7 +11,7 @@ replicaCount: 2
 
 image:
   repository: ghcr.io/surya-koritala/hallow
-  tag: "0.26.0"
+  tag: "0.27.0"
   pullPolicy: IfNotPresent
 
 imagePullSecrets: []
@@ -244,3 +244,41 @@ config:
     flushInterval: "30s"
   # Arbitrary additional TOML appended to hallow.toml (pipelines, sources, destinations, lookups, pii, etc.).
   extraToml: ""
+
+operator:
+  # Deploy the pure-Rust Kubernetes CRD Operator (`hallow operator`) reconciling
+  # HallowPipeline, HallowSource, and HallowDestination CRDs to the Fleet Leader.
+  enabled: false
+  replicaCount: 1
+  # Optional namespace scope (empty watches all namespaces cluster-wide).
+  namespace: ""
+  # Override Fleet Leader URL (defaults to http(s)://<release>-hallow-leader:<leader.service.port>).
+  leaderUrl: ""
+  # Default Worker Group used when a CRD omits spec.workerGroup.
+  defaultGroup: "default"
+  # CRD reconciliation poll interval in milliseconds.
+  pollIntervalMs: 5000
+  # Optional existing Secret name supplying the Leader admin Bearer token.
+  # Falls back to `leader.existingSecret` when `leader.enabled` is true and this is empty.
+  leaderTokenSecret: ""
+  leaderTokenKey: "admin-token"
+  serviceAccount:
+    create: true
+    name: ""
+    annotations: {}
+  rbac:
+    create: true
+  resources:
+    requests:
+      cpu: 100m
+      memory: 64Mi
+    limits:
+      cpu: 500m
+      memory: 128Mi
+  podAnnotations: {}
+  podLabels: {}
+  priorityClassName: ""
+  nodeSelector: {}
+  tolerations: []
+  affinity: {}
+  extraEnv: []

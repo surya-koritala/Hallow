@@ -1,0 +1,198 @@
+{{- if .Values.operator.enabled }}
+{{- $opFullname := printf "%s-operator" (include "hallow.fullname" .) | trunc 63 | trimSuffix "-" -}}
+{{- $opSaName := "" -}}
+{{- if .Values.operator.serviceAccount.create -}}
+  {{- $opSaName = default $opFullname .Values.operator.serviceAccount.name -}}
+{{- else -}}
+  {{- $opSaName = default "default" .Values.operator.serviceAccount.name -}}
+{{- end -}}
+{{- $opLeaderUrl := .Values.operator.leaderUrl | default (include "hallow.leaderUrl" .) -}}
+{{- $tokenSecret := "" -}}
+{{- $tokenKey := "" -}}
+{{- if .Values.operator.leaderTokenSecret -}}
+  {{- $tokenSecret = .Values.operator.leaderTokenSecret -}}
+  {{- $tokenKey = .Values.operator.leaderTokenKey -}}
+{{- else if and .Values.leader.enabled .Values.leader.existingSecret -}}
+  {{- $tokenSecret = .Values.leader.existingSecret -}}
+  {{- $tokenKey = .Values.leader.adminTokenKey -}}
+{{- end -}}
+{{- if .Values.operator.serviceAccount.create }}
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: {{ $opSaName }}
+  labels:
+    helm.sh/chart: {{ include "hallow.chart" . }}
+    app.kubernetes.io/name: {{ include "hallow.name" . }}-operator
+    app.kubernetes.io/instance: {{ .Release.Name }}
+    app.kubernetes.io/component: operator
+    {{- if .Chart.AppVersion }}
+    app.kubernetes.io/version: {{ .Chart.AppVersion | quote }}
+    {{- end }}
+    app.kubernetes.io/managed-by: {{ .Release.Service }}
+  {{- with .Values.operator.serviceAccount.annotations }}
+  annotations:
+    {{- toYaml . | nindent 4 }}
+  {{- end }}
+automountServiceAccountToken: true
+---
+{{- end }}
+{{- if .Values.operator.rbac.create }}
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRole
+metadata:
+  name: {{ $opFullname }}
+  labels:
+    helm.sh/chart: {{ include "hallow.chart" . }}
+    app.kubernetes.io/name: {{ include "hallow.name" . }}-operator
+    app.kubernetes.io/instance: {{ .Release.Name }}
+    app.kubernetes.io/component: operator
+    {{- if .Chart.AppVersion }}
+    app.kubernetes.io/version: {{ .Chart.AppVersion | quote }}
+    {{- end }}
+    app.kubernetes.io/managed-by: {{ .Release.Service }}
+rules:
+  - apiGroups: ["hallow.io"]
+    resources:
+      - hallowpipelines
+      - hallowsources
+      - hallowdestinations
+    verbs: ["get", "list", "watch"]
+  - apiGroups: ["hallow.io"]
+    resources:
+      - hallowpipelines/status
+      - hallowsources/status
+      - hallowdestinations/status
+    verbs: ["get", "patch", "update"]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRoleBinding
+metadata:
+  name: {{ $opFullname }}
+  labels:
+    helm.sh/chart: {{ include "hallow.chart" . }}
+    app.kubernetes.io/name: {{ include "hallow.name" . }}-operator
+    app.kubernetes.io/instance: {{ .Release.Name }}
+    app.kubernetes.io/component: operator
+    {{- if .Chart.AppVersion }}
+    app.kubernetes.io/version: {{ .Chart.AppVersion | quote }}
+    {{- end }}
+    app.kubernetes.io/managed-by: {{ .Release.Service }}
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: ClusterRole
+  name: {{ $opFullname }}
+subjects:
+  - kind: ServiceAccount
+    name: {{ $opSaName }}
+    namespace: {{ .Release.Namespace }}
+---
+{{- end }}
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: {{ $opFullname }}
+  labels:
+    helm.sh/chart: {{ include "hallow.chart" . }}
+    app.kubernetes.io/name: {{ include "hallow.name" . }}-operator
+    app.kubernetes.io/instance: {{ .Release.Name }}
+    app.kubernetes.io/component: operator
+    {{- if .Chart.AppVersion }}
+    app.kubernetes.io/version: {{ .Chart.AppVersion | quote }}
+    {{- end }}
+    app.kubernetes.io/managed-by: {{ .Release.Service }}
+spec:
+  replicas: {{ .Values.operator.replicaCount }}
+  selector:
+    matchLabels:
+      app.kubernetes.io/name: {{ include "hallow.name" . }}-operator
+      app.kubernetes.io/instance: {{ .Release.Name }}
+  template:
+    metadata:
+      labels:
+        helm.sh/chart: {{ include "hallow.chart" . }}
+        app.kubernetes.io/name: {{ include "hallow.name" . }}-operator
+        app.kubernetes.io/instance: {{ .Release.Name }}
+        app.kubernetes.io/component: operator
+        {{- if .Chart.AppVersion }}
+        app.kubernetes.io/version: {{ .Chart.AppVersion | quote }}
+        {{- end }}
+        app.kubernetes.io/managed-by: {{ .Release.Service }}
+        {{- with .Values.operator.podLabels }}
+        {{- toYaml . | nindent 8 }}
+        {{- end }}
+      {{- with .Values.operator.podAnnotations }}
+      annotations:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+    spec:
+      serviceAccountName: {{ $opSaName }}
+      automountServiceAccountToken: true
+      {{- with .Values.imagePullSecrets }}
+      imagePullSecrets:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      {{- with .Values.operator.priorityClassName }}
+      priorityClassName: {{ . | quote }}
+      {{- end }}
+      terminationGracePeriodSeconds: {{ .Values.terminationGracePeriodSeconds }}
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 65532
+        runAsGroup: 65532
+        fsGroup: 65532
+      containers:
+        - name: hallow-operator
+          image: "{{ .Values.image.repository }}:{{ .Values.image.tag }}"
+          imagePullPolicy: {{ .Values.image.pullPolicy }}
+          args:
+            - operator
+            - --leader-url
+            - {{ $opLeaderUrl | quote }}
+            - --default-group
+            - {{ .Values.operator.defaultGroup | quote }}
+            - --poll-interval-ms
+            - {{ .Values.operator.pollIntervalMs | quote }}
+            {{- if .Values.operator.namespace }}
+            - --namespace
+            - {{ .Values.operator.namespace | quote }}
+            {{- end }}
+            {{- if and $tokenSecret $tokenKey }}
+            - --leader-token
+            - "$(HALLOW_LEADER_TOKEN)"
+            {{- end }}
+          {{- if or (and $tokenSecret $tokenKey) .Values.operator.extraEnv }}
+          env:
+            {{- if and $tokenSecret $tokenKey }}
+            - name: HALLOW_LEADER_TOKEN
+              valueFrom:
+                secretKeyRef:
+                  name: {{ $tokenSecret | quote }}
+                  key: {{ $tokenKey | quote }}
+                  optional: true
+            {{- end }}
+            {{- with .Values.operator.extraEnv }}
+            {{- toYaml . | nindent 12 }}
+            {{- end }}
+          {{- end }}
+          resources:
+            {{- toYaml .Values.operator.resources | nindent 12 }}
+          securityContext:
+            runAsNonRoot: true
+            readOnlyRootFilesystem: true
+            allowPrivilegeEscalation: false
+            capabilities:
+              drop: ["ALL"]
+      {{- with .Values.operator.nodeSelector }}
+      nodeSelector:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      {{- with .Values.operator.tolerations }}
+      tolerations:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      {{- with .Values.operator.affinity }}
+      affinity:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+{{- end }}

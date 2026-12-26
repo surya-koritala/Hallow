@@ -3,10 +3,12 @@
 //! and Embedded `SolidJS` Web Console (`#![forbid(unsafe_code)]`, 0 heavy crates).
 
 pub mod auth;
+pub mod cold_alerts;
 pub mod fleet;
 pub mod gitops;
 pub mod ha;
 pub mod opamp;
+pub mod operator;
 pub mod packs;
 pub mod preview;
 pub mod saml;

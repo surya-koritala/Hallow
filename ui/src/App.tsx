@@ -784,7 +784,7 @@ export default function App() {
               </svg>
               <span>Hallow</span>
             </div>
-            <span class="brand-ver">v{overview()?.version ?? '0.26.0'}</span>
+            <span class="brand-ver">v{overview()?.version ?? '0.27.0'}</span>
           </div>
 
           <nav class="rail-nav" aria-label="Primary">
@@ -826,7 +826,7 @@ export default function App() {
                   />
                 </svg>
                 <span>Hallow</span>
-                <span class="brand-ver">v{overview()?.version ?? '0.26.0'}</span>
+                <span class="brand-ver">v{overview()?.version ?? '0.27.0'}</span>
               </div>
               <button
                 type="button"

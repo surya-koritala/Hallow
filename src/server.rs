@@ -2228,6 +2228,7 @@ async fn start_with_config_path_inner(
             reloader: Arc::clone(&reloader),
             capture: Arc::clone(&capture),
             saved_queries: Arc::new(crate::control::fleet::SavedQueryStore::default()),
+            cold_alerts: Arc::new(crate::control::cold_alerts::ColdAlertStore::default()),
             ui_enabled: cfg.control_plane.ui_enabled,
             admin_token: cfg.ingress.resolve_admin_token().map(Arc::<str>::from),
         },
@@ -3815,6 +3816,7 @@ struct AdminState {
     reloader: Arc<ConfigReloader>,
     capture: Arc<LiveCaptureHub>,
     saved_queries: Arc<crate::control::fleet::SavedQueryStore>,
+    cold_alerts: Arc<crate::control::cold_alerts::ColdAlertStore>,
     ui_enabled: bool,
     admin_token: Option<Arc<str>>,
 }
@@ -4100,6 +4102,97 @@ async fn handle_admin(req: Request<Incoming>, state: &AdminState) -> Response<Co
                 }
             }
             _ => admin_text(StatusCode::METHOD_NOT_ALLOWED, "method not allowed"),
+        };
+    }
+    if path == "/api/v1/search/alerts" {
+        if let Some(unauth) = check_admin_auth(&req, state) {
+            return unauth;
+        }
+        return match *req.method() {
+            Method::GET => json_resp(StatusCode::OK, state.cold_alerts.list_json()),
+            Method::POST => {
+                let Ok(body) = read_bounded_body(req.into_body(), MAX_RELOAD_BODY_BYTES).await
+                else {
+                    return json_resp(
+                        StatusCode::BAD_REQUEST,
+                        json_error("cold alert body invalid or too large"),
+                    );
+                };
+                let Ok(raw) = std::str::from_utf8(&body) else {
+                    return json_resp(
+                        StatusCode::BAD_REQUEST,
+                        json_error("cold alert body must be UTF-8"),
+                    );
+                };
+                match state.cold_alerts.upsert_from_json(raw) {
+                    Ok((_rule, json)) => json_resp(StatusCode::CREATED, json),
+                    Err(msg) => json_resp(StatusCode::BAD_REQUEST, json_error(&msg)),
+                }
+            }
+            Method::DELETE => {
+                let id = crate::control::fleet::extract_query_param(query.as_deref(), "id")
+                    .unwrap_or_default();
+                match state.cold_alerts.delete_by_id(&id) {
+                    Ok(json) => json_resp(StatusCode::OK, json),
+                    Err(msg) if msg.contains("not found") => {
+                        json_resp(StatusCode::NOT_FOUND, json_error(&msg))
+                    }
+                    Err(msg) => json_resp(StatusCode::BAD_REQUEST, json_error(&msg)),
+                }
+            }
+            _ => admin_text(StatusCode::METHOD_NOT_ALLOWED, "method not allowed"),
+        };
+    }
+    if path == "/api/v1/search/alerts/evaluate" {
+        if req.method() != Method::POST {
+            return admin_text(StatusCode::METHOD_NOT_ALLOWED, "method not allowed");
+        }
+        if let Some(unauth) = check_admin_auth(&req, state) {
+            return unauth;
+        }
+        let id =
+            crate::control::fleet::extract_query_param(query.as_deref(), "id").unwrap_or_default();
+        let Some(rule) = state.cold_alerts.get_rule(&id) else {
+            return json_resp(
+                StatusCode::NOT_FOUND,
+                json_error(&format!("cold alert rule '{id}' not found")),
+            );
+        };
+        let eval_ns = crate::sources::unix_now_ns();
+        let now_ms = eval_ns / 1_000_000;
+        let search_req =
+            crate::control::cold_alerts::ColdAlertStore::build_search_request(&rule, eval_ns);
+        let report_res =
+            crate::search::execute_search_with_metrics(&search_req, Some(&state.search_metrics))
+                .await;
+        let Ok(client) =
+            crate::tls::build_http_client(&crate::config::ClientTlsConfig::default(), false)
+        else {
+            return json_resp(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                json_error("failed building notification HTTP client"),
+            );
+        };
+        return match state
+            .cold_alerts
+            .evaluate_rule_with_report(&id, report_res, &client, now_ms, true)
+            .await
+        {
+            Ok(eval) => {
+                let alerts_json = state.cold_alerts.list_json();
+                let alerts_arr = alerts_json
+                    .strip_prefix("{\"alerts\":")
+                    .and_then(|s| s.strip_suffix('}'))
+                    .unwrap_or("[]");
+                json_resp(
+                    StatusCode::OK,
+                    format!(
+                        "{{\"evaluation\":{},\"alerts\":{alerts_arr}}}",
+                        eval.to_json()
+                    ),
+                )
+            }
+            Err(msg) => json_resp(StatusCode::BAD_REQUEST, json_error(&msg)),
         };
     }
     if path == "/api/v1/preview" {
@@ -4900,6 +4993,7 @@ name = "c1"
     }
 
     #[tokio::test]
+    #[allow(clippy::too_many_lines)]
     async fn admin_pipeline_test_endpoint_runs_against_live_and_inline_configs() {
         let mut cfg = HallowConfig::default();
         cfg.apply_edge_profile();
@@ -5003,6 +5097,83 @@ name = "c1"
             .await
             .unwrap();
         assert_eq!(del_resp.status(), StatusCode::OK);
+
+        // Standalone /api/v1/search/alerts CRUD + evaluate smoke check
+        let empty_alert_dir = std::env::temp_dir().join(format!(
+            "hallow-srv-alert-{}-{}",
+            std::process::id(),
+            crate::sources::unix_now_ns()
+        ));
+        std::fs::create_dir_all(&empty_alert_dir).unwrap();
+        let alert_create_body = format!(
+            "{{\"id\":\"a1\",\"name\":\"Standalone Error Alert\",\"source\":\"file://{}\",\"signal\":\"logs\",\"query\":\"| stats count() by service\",\"lookback_secs\":300,\"interval_secs\":60,\"condition_op\":\"gt\",\"threshold\":1000,\"notify_kind\":\"webhook\",\"notify_url\":\"http://127.0.0.1:9/noop\",\"enabled\":true}}",
+            empty_alert_dir.display()
+        );
+        let alert_create = client
+            .request(
+                Request::builder()
+                    .method(Method::POST)
+                    .uri(format!("http://{}/api/v1/search/alerts", srv.admin_addr))
+                    .body(Full::new(Bytes::from(alert_create_body)))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(alert_create.status(), StatusCode::CREATED);
+        let alert_list = client
+            .request(
+                Request::builder()
+                    .method(Method::GET)
+                    .uri(format!("http://{}/api/v1/search/alerts", srv.admin_addr))
+                    .body(Full::new(Bytes::new()))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(alert_list.status(), StatusCode::OK);
+        let alert_eval = client
+            .request(
+                Request::builder()
+                    .method(Method::POST)
+                    .uri(format!(
+                        "http://{}/api/v1/search/alerts/evaluate?id=a1",
+                        srv.admin_addr
+                    ))
+                    .body(Full::new(Bytes::new()))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(alert_eval.status(), StatusCode::OK);
+        let alert_eval_miss = client
+            .request(
+                Request::builder()
+                    .method(Method::POST)
+                    .uri(format!(
+                        "http://{}/api/v1/search/alerts/evaluate?id=nope",
+                        srv.admin_addr
+                    ))
+                    .body(Full::new(Bytes::new()))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(alert_eval_miss.status(), StatusCode::NOT_FOUND);
+        let alert_del = client
+            .request(
+                Request::builder()
+                    .method(Method::DELETE)
+                    .uri(format!(
+                        "http://{}/api/v1/search/alerts?id=a1",
+                        srv.admin_addr
+                    ))
+                    .body(Full::new(Bytes::new()))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(alert_del.status(), StatusCode::OK);
+        let _ = std::fs::remove_dir_all(&empty_alert_dir);
 
         srv.shutdown().await;
     }

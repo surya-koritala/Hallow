@@ -164,6 +164,40 @@ struct LeaderCliArgs {
 }
 
 #[derive(Debug, Args)]
+struct OperatorCliArgs {
+    /// Kubernetes API server base URL (auto-detected from `KUBERNETES_SERVICE_HOST`/`PORT` when omitted).
+    #[arg(long)]
+    api_url: Option<String>,
+    /// Optional Kubernetes namespace scope (empty watches cluster-wide across all namespaces).
+    #[arg(long, default_value = "")]
+    namespace: String,
+    /// Hallow Fleet Leader base URL.
+    #[arg(long, default_value = "http://127.0.0.1:9095")]
+    leader_url: String,
+    /// Default Fleet Worker Group when a CRD omits `spec.workerGroup`.
+    #[arg(long, default_value = "default")]
+    default_group: String,
+    /// Reconciliation polling interval in milliseconds (`>= 100`, default `5000`).
+    #[arg(long, default_value_t = 5_000)]
+    poll_interval_ms: u64,
+    /// Optional Bearer token for authenticating with the Hallow Fleet Leader API.
+    #[arg(long)]
+    leader_token: Option<String>,
+    /// Optional explicit Kubernetes API Bearer token (overrides projected `ServiceAccount` token).
+    #[arg(long)]
+    k8s_token: Option<String>,
+    /// Optional path to Kubernetes `ServiceAccount` token file.
+    #[arg(long)]
+    sa_token_path: Option<PathBuf>,
+    /// Optional CA PEM file for verifying the Kubernetes API server TLS certificate.
+    #[arg(long)]
+    ca_cert_path: Option<PathBuf>,
+    /// Execute one reconciliation pass, print JSON summary to stdout, and exit.
+    #[arg(long)]
+    once: bool,
+}
+
+#[derive(Debug, Args)]
 struct SearchCliArgs {
     /// Cold storage URI (`file:///...`, `s3://bucket/prefix`, `gs://...`, `az://...`).
     #[arg(long)]
@@ -231,6 +265,8 @@ enum Command {
     },
     /// Start the Hallow Fleet Control Plane Leader & Web Console server.
     Leader(Box<LeaderCliArgs>),
+    /// Run the pure-Rust Kubernetes CRD Operator reconciling `hallow.io/v1alpha1` resources to a Leader.
+    Operator(Box<OperatorCliArgs>),
     /// Parse and strictly validate a TOML configuration file, then exit.
     Validate {
         /// Path to TOML configuration file to validate.
@@ -398,6 +434,111 @@ fn run_leader_cli<W: Write, E: Write>(
             ExitCode::FAILURE
         }
     }
+}
+
+fn run_operator_cli<W: Write, E: Write>(
+    args: OperatorCliArgs,
+    stdout: &mut W,
+    stderr: &mut E,
+) -> ExitCode {
+    let mut cfg = control::operator::OperatorConfig::default();
+    if let Some(api_url) = args.api_url {
+        cfg.api_url = api_url;
+    }
+    cfg.namespace = args.namespace;
+    cfg.leader_url = args.leader_url;
+    cfg.default_group = args.default_group;
+    cfg.poll_interval = std::time::Duration::from_millis(args.poll_interval_ms);
+    if let Some(tok) = args.leader_token {
+        let trimmed = tok.trim();
+        if !trimmed.is_empty() && trimmed != "$(HALLOW_LEADER_TOKEN)" {
+            cfg.leader_token = Some(trimmed.to_owned());
+        }
+    }
+    if let Some(tok) = args.k8s_token {
+        let trimmed = tok.trim();
+        if !trimmed.is_empty() {
+            cfg.k8s_token = Some(trimmed.to_owned());
+        }
+    }
+    if let Some(sa_path) = args.sa_token_path {
+        cfg.sa_token_path = sa_path;
+    }
+    if let Some(ca_path) = args.ca_cert_path {
+        cfg.ca_cert_path = Some(ca_path);
+    }
+
+    let mut operator = match control::operator::HallowOperator::new(cfg) {
+        Ok(op) => op,
+        Err(err) => {
+            let _ = writeln!(stderr, "operator config error: {err}");
+            return ExitCode::from(2);
+        }
+    };
+    let Ok(rt) = tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .build()
+    else {
+        let _ = writeln!(stderr, "failed to initialize async runtime");
+        return ExitCode::FAILURE;
+    };
+
+    if args.once {
+        return match rt.block_on(operator.reconcile_once()) {
+            Ok(summary) => {
+                if writeln!(stdout, "{}", summary.to_json()).is_err() {
+                    return ExitCode::FAILURE;
+                }
+                if summary.errors == 0 {
+                    ExitCode::SUCCESS
+                } else {
+                    ExitCode::FAILURE
+                }
+            }
+            Err(err) => {
+                let _ = writeln!(stderr, "operator reconcile error: {err}");
+                ExitCode::FAILURE
+            }
+        };
+    }
+
+    let _ = writeln!(
+        stdout,
+        "hallow operator {} watching {} -> {} (group={})",
+        VERSION,
+        operator.config().api_url,
+        operator.config().leader_url,
+        operator.config().default_group
+    );
+    let _ = stdout.flush();
+
+    rt.block_on(async move {
+        let (tx, rx) = tokio::sync::watch::channel(false);
+        #[cfg(unix)]
+        let mut sigterm =
+            tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate()).ok();
+        let op_task = tokio::spawn(async move {
+            operator.run(rx).await;
+        });
+
+        #[cfg(unix)]
+        tokio::select! {
+            _ = tokio::signal::ctrl_c() => {}
+            () = async {
+                if let Some(ref mut s) = sigterm {
+                    let _ = s.recv().await;
+                } else {
+                    std::future::pending::<()>().await;
+                }
+            } => {}
+        }
+        #[cfg(not(unix))]
+        let _ = tokio::signal::ctrl_c().await;
+
+        let _ = tx.send(true);
+        let _ = op_task.await;
+    });
+    ExitCode::SUCCESS
 }
 
 fn run_doctor_cli<W: Write, E: Write>(
@@ -656,6 +797,7 @@ where
         Command::Search(args) => run_search_cli(*args, stdout, stderr),
         Command::Replay(args) => run_replay_cli(*args, stdout, stderr),
         Command::Leader(args) => run_leader_cli(*args, stdout, stderr),
+        Command::Operator(args) => run_operator_cli(*args, stdout, stderr),
         Command::Run { config, profile } => {
             let is_edge = match profile.trim().to_ascii_lowercase().as_str() {
                 "" | "default" => false,
@@ -1381,6 +1523,65 @@ mod tests {
             String::from_utf8(err)
                 .unwrap()
                 .contains("unsupported --profile")
+        );
+
+        // Operator CLI validation & --once error paths
+        let mut out = Vec::new();
+        let mut err = Vec::new();
+        assert_eq!(
+            run(
+                os_args(&[
+                    "hallow",
+                    "operator",
+                    "--api-url",
+                    "not-a-url",
+                    "--leader-url",
+                    "http://127.0.0.1:9095",
+                    "--once"
+                ]),
+                &mut out,
+                &mut err
+            ),
+            ExitCode::from(2)
+        );
+        assert!(
+            String::from_utf8(err)
+                .unwrap()
+                .contains("operator config error")
+        );
+
+        let mut out = Vec::new();
+        let mut err = Vec::new();
+        assert_eq!(
+            run(
+                os_args(&[
+                    "hallow",
+                    "operator",
+                    "--api-url",
+                    "http://127.0.0.1:1",
+                    "--leader-url",
+                    "http://127.0.0.1:1",
+                    "--default-group",
+                    "prod",
+                    "--poll-interval-ms",
+                    "1000",
+                    "--namespace",
+                    "observability",
+                    "--leader-token",
+                    "tok-123",
+                    "--k8s-token",
+                    "k8s-123",
+                    "--once"
+                ]),
+                &mut out,
+                &mut err
+            ),
+            ExitCode::FAILURE
+        );
+        assert!(
+            String::from_utf8(err)
+                .unwrap()
+                .contains("operator reconcile error")
         );
 
         let _ = fs::remove_dir_all(&dir);
