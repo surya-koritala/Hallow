@@ -54,6 +54,22 @@ if [ -z "$AWS_PROFILE" ]; then
   exit 2
 fi
 
+# Calculate estimated runtime and refuse to start if >= AUTO_TERMINATE_MINS
+SIZE_COUNT=0
+for _ in $SIZES; do SIZE_COUNT=$((SIZE_COUNT + 1)); done
+CFG_COUNT=3
+if [ "$INCLUDE_CRIBL" = "1" ]; then CFG_COUNT=4; fi
+PER_RUN_SECS=$((DURATION_SECS + 30))
+SEQ_CHECK_SECS=$((CFG_COUNT * 90))
+SETUP_AND_MARGIN_MINS=30
+EST_WORK_MINS=$(((SIZE_COUNT * REPEATS * CFG_COUNT * PER_RUN_SECS + SEQ_CHECK_SECS + 59) / 60))
+EST_TOTAL_MINS=$((EST_WORK_MINS + SETUP_AND_MARGIN_MINS))
+if [ "$EST_TOTAL_MINS" -ge "$AUTO_TERMINATE_MINS" ]; then
+  echo "ERROR: Estimated run time (${EST_TOTAL_MINS} min = ${SIZE_COUNT} size(s) x ${REPEATS} repeat(s) x ${CFG_COUNT} config(s) x ${PER_RUN_SECS}s + seq-check + ${SETUP_AND_MARGIN_MINS}m setup/margin) meets or exceeds AUTO_TERMINATE_MINS=${AUTO_TERMINATE_MINS}." >&2
+  echo "       Split SIZES or raise AUTO_TERMINATE_MINS." >&2
+  exit 2
+fi
+
 GIT_SHA="$(git rev-parse HEAD 2>/dev/null || echo unknown)"
 GIT_BRANCH="$(git rev-parse --abbrev-ref HEAD 2>/dev/null || echo unknown)"
 GIT_DIRTY="$(git status --porcelain 2>/dev/null | wc -l | tr -d ' ')"

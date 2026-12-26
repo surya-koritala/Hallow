@@ -72,6 +72,19 @@ if [ -z "$AWS_PROFILE" ]; then
   exit 2
 fi
 
+# Calculate estimated runtime and refuse to start if >= AUTO_TERMINATE_MINS
+BS_COUNT=0
+for _ in ${BATCH_SIZES}; do BS_COUNT=$((BS_COUNT + 1)); done
+PER_RUN_SECS=$((DURATION_SECS + 50))
+SETUP_AND_MARGIN_MINS=25
+EST_WORK_MINS=$(((BS_COUNT * REPEATS * PER_RUN_SECS + 59) / 60))
+EST_TOTAL_MINS=$((EST_WORK_MINS + SETUP_AND_MARGIN_MINS))
+if [ "${EST_TOTAL_MINS}" -ge "${AUTO_TERMINATE_MINS}" ]; then
+  echo "ERROR: Estimated run time (${EST_TOTAL_MINS} min = ${BS_COUNT} batch size(s) x ${REPEATS} repeat(s) x ${PER_RUN_SECS}s + ${SETUP_AND_MARGIN_MINS}m setup/margin) meets or exceeds AUTO_TERMINATE_MINS=${AUTO_TERMINATE_MINS}." >&2
+  echo "       Split BATCH_SIZES or raise AUTO_TERMINATE_MINS." >&2
+  exit 2
+fi
+
 GIT_COMMIT="$(git rev-parse HEAD 2>/dev/null || echo unknown)"
 GIT_SHORT="$(git rev-parse --short HEAD 2>/dev/null || echo unknown)"
 GIT_DIRTY="$(git status --porcelain 2>/dev/null | wc -l | tr -d ' ')"
@@ -111,8 +124,7 @@ INSTANCE_IDS=()
 
 cat > "${USER_DATA_FILE}" <<EOF
 #!/bin/bash
-# Hard safety fuse: self-terminate if caller Mac sleeps or crashes.
-(sleep $((AUTO_TERMINATE_MINS * 60)) && shutdown -h now) >/dev/null 2>&1 &
+shutdown -h +${AUTO_TERMINATE_MINS} "Hallow ClickHouse batching benchmark safety auto-terminate timer"
 EOF
 
 record_instance() {
@@ -295,6 +307,9 @@ grpc_addr = "127.0.0.1:4317"
 http_addr = "0.0.0.0:4318"
 admin_addr = "0.0.0.0:9090"
 
+[logs]
+enabled = false
+
 [sources.http]
 enabled = true
 addr = "0.0.0.0:8088"
@@ -320,10 +335,13 @@ max_retries = 3
 timeout_ms = 30000
 TOML
 
-    rssh "${SUT_PUB}" "pkill -9 -x hallow >/dev/null 2>&1 || true; sleep 1; /home/ec2-user/bin/hallow validate -c /home/ec2-user/hallow-ch-${bs}-r${rep}.toml && nohup /home/ec2-user/bin/hallow run -c /home/ec2-user/hallow-ch-${bs}-r${rep}.toml >/home/ec2-user/hallow-${bs}-r${rep}.log 2>&1 & sleep 2"
+    # Validate synchronously FIRST, then launch background daemon with stdin/stdout/stderr redirected (no SSH hang)
+    rssh "${SUT_PUB}" "pkill -9 -x hallow >/dev/null 2>&1 || true; sleep 1; /home/ec2-user/bin/hallow validate -c /home/ec2-user/hallow-ch-${bs}-r${rep}.toml"
+    rssh "${SUT_PUB}" "nohup /home/ec2-user/bin/hallow run -c /home/ec2-user/hallow-ch-${bs}-r${rep}.toml </dev/null >/home/ec2-user/hallow-${bs}-r${rep}.log 2>&1 & echo \$! > /home/ec2-user/hallow.pid"
+    sleep 2
 
-    rssh "${SUT_PUB}" "nohup python3 /home/ec2-user/cpu_mon.py /home/ec2-user/cpu_${bs}_r${rep}.json >/dev/null 2>&1 & echo \$! > /home/ec2-user/cpu_mon.pid"
-    rssh "${CH_PUB}" "nohup python3 /home/ec2-user/cpu_mon.py /home/ec2-user/cpu_${bs}_r${rep}.json >/dev/null 2>&1 & echo \$! > /home/ec2-user/cpu_mon.pid"
+    rssh "${SUT_PUB}" "nohup python3 /home/ec2-user/cpu_mon.py /home/ec2-user/cpu_${bs}_r${rep}.json </dev/null >/dev/null 2>&1 & echo \$! > /home/ec2-user/cpu_mon.pid"
+    rssh "${CH_PUB}" "nohup python3 /home/ec2-user/cpu_mon.py /home/ec2-user/cpu_${bs}_r${rep}.json </dev/null >/dev/null 2>&1 & echo \$! > /home/ec2-user/cpu_mon.pid"
 
     t0_ns="$(now_ns)"
     load_out="$(rssh "${LOADGEN_PUB}" "/home/ec2-user/hallow-benchgen --mode splunk-hec --target 'http://${SUT_PRIV}:8088/services/collector/event' --auth-header 'Splunk bench-tok' --duration-secs ${DURATION_SECS} --event-bytes ${EVENT_BYTES} --logs-per-batch 250 --concurrency 8 --drain-wait-ms 0")"

@@ -68,6 +68,17 @@ OUTAGE_PRE_KILL_SECS="${OUTAGE_PRE_KILL_SECS:-15}"
 OUTAGE_POST_KILL_SECS="${OUTAGE_POST_KILL_SECS:-6}"
 POST_RECOVERY_SECS="${POST_RECOVERY_SECS:-8}"
 
+# Calculate estimated runtime (3 crash cases x per-case window + drain + 25m setup/build/margin) and refuse if >= AUTO_TERMINATE_MINS
+PER_CASE_SECS=$((PRE_OUTAGE_SECS + OUTAGE_PRE_KILL_SECS + OUTAGE_POST_KILL_SECS + POST_RECOVERY_SECS + 120))
+SETUP_AND_MARGIN_MINS=25
+EST_WORK_MINS=$(((3 * PER_CASE_SECS + 59) / 60))
+EST_TOTAL_MINS=$((EST_WORK_MINS + SETUP_AND_MARGIN_MINS))
+if [ "$EST_TOTAL_MINS" -ge "$AUTO_TERMINATE_MINS" ]; then
+  echo "ERROR: Estimated run time (${EST_TOTAL_MINS} min = 3 cases x ${PER_CASE_SECS}s + ${SETUP_AND_MARGIN_MINS}m setup/margin) meets or exceeds AUTO_TERMINATE_MINS=${AUTO_TERMINATE_MINS}." >&2
+  echo "       Raise AUTO_TERMINATE_MINS." >&2
+  exit 2
+fi
+
 RUN_ID="${RUN_ID:-$(date -u +%Y%m%dT%H%M%SZ)-$(openssl rand -hex 3)}"
 OUT_DIR="${OUT_DIR:-$ROOT_DIR/benchmarks/results/raw/crash-wal-durability-${RUN_ID}}"
 mkdir -p "${OUT_DIR}/configs" "${OUT_DIR}/cases"
