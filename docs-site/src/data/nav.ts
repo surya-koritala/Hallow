@@ -190,7 +190,7 @@ export const SEARCH_INDEX: SearchEntry[] = [
     anchor: 'cribl-benchmarks',
     category: 'Cribl Migration',
     title: 'Cribl Stream vs Hallow AWS Graviton3 Benchmarks',
-    summary: '2.53M vs 186k in-ev/s (13.3x faster), 3.10s vs 74.06s CPU (23.6x less), $0.18/TB vs $2.47/TB, ~334 MiB vs 3.52 GiB RAM.',
+    summary: '2.53M vs 186k ev/s ingest (1M-event burst, ~160 B; 13.3x faster ingest speed), 3.10s vs 74.06s CPU (23.6x less), $0.20/TB vs $2.67/TB ingest-based, ~334 MiB vs 3.52 GiB RAM.',
     keywords: 'cribl benchmark graviton3 c7g throughput cpu ram memory cost per tb 13.3x 23.6x rowbinary',
   },
   {
@@ -226,7 +226,7 @@ export const SEARCH_INDEX: SearchEntry[] = [
     anchor: 'vector-benchmarks',
     category: 'Vector Migration',
     title: 'Vector v0.64.0 vs Hallow AWS Graviton3 Benchmarks',
-    summary: '2.53M vs 784k in-ev/s (3.2x faster), 3.10s vs 9.36s CPU (3.0x less), $0.18/TB vs $0.59/TB, 49.4% less egress.',
+    summary: '2.53M vs 784k ev/s ingest (1M-event burst, ~160 B; 3.2x faster ingest speed), 3.10s vs 9.36s CPU (3.0x less), $0.20/TB vs $0.63/TB ingest-based, 49.4% less egress.',
     keywords: 'vector benchmark graviton3 throughput cpu cost 3.2x 3.0x egress binary size',
   },
   {
@@ -334,7 +334,7 @@ export const SEARCH_INDEX: SearchEntry[] = [
     anchor: 'aws-benchmarks',
     category: 'Verified Proof',
     title: 'AWS Graviton3 Benchmarks & 1-Hour 491M-Event Soak',
-    summary: '2.53M mixed ev/s, 12.05M spans/s silicon burst, and 3,609s sustained soak in 512 MiB RAM (+0.68 MiB/hr drift, 0 OOMs).',
+    summary: '2.53M ev/s mixed ingest (1M-event burst, ~160 B), 12.05M spans/s silicon burst, and 3,609s sustained soak in 512 MiB RAM (+0.68 MiB/hr drift, 0 OOMs).',
     keywords: 'soak 1 hour 491m events 3609s 512 mib rss drift 12.05m spans graviton3 parquet 34.55x',
   },
 ];
