@@ -3180,8 +3180,11 @@ fn rekey_fields(
     }
 }
 
-fn utf8_floor_boundary(s: &[u8], max_bytes: usize) -> usize {
-    let mut cut = max_bytes.min(s.len());
+pub(crate) fn utf8_floor_boundary(s: &[u8], max_bytes: usize) -> usize {
+    if max_bytes >= s.len() {
+        return s.len();
+    }
+    let mut cut = max_bytes;
     while cut > 0 && (s[cut] & 0xC0) == 0x80 {
         cut -= 1;
     }

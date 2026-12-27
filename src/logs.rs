@@ -10,7 +10,11 @@
 //!   one summary `LogRecord` carrying `hallow.dedup.count` + `hallow.template_id` at window close.
 
 use crate::config::LogsConfig;
-use crate::wire::{LogRecordView, append_len_field, encode_varint};
+use crate::destinations::fields::value_text;
+use crate::pipeline::utf8_floor_boundary;
+use crate::wire::{
+    LogRecordView, append_len_field, encode_varint, read_len_delimited, read_tag, skip_field,
+};
 use bytes::Bytes;
 use std::collections::HashMap;
 
@@ -22,6 +26,10 @@ pub const MAX_LOG_BODY_SCAN_BYTES: usize = 4_096;
 
 /// Hard per-template stored sample payload cap (bytes) for window-close summary records.
 const MAX_SAMPLE_BYTES: usize = 2_048;
+/// The text of a log keeps this much, also when its other fields fill the sample.
+const MIN_SAMPLE_TEXT: usize = 256;
+/// The number of the text in a `LogRecord`.
+const RECORD_BODY: u32 = 5;
 
 /// Sentinel hash representing a wildcard (`*`) slot in Drain templates & prefix tree nodes.
 pub const WILDCARD_HASH: u64 = 0xFFFF_FFFF_FFFF_FFFD;
@@ -675,9 +683,13 @@ impl DrainLogFolder {
             // Immediate first-occurrence emission -> < 1ms alert latency!
             slot.window_start_ns = now_ns;
             slot.window_count = 1;
-            store_bounded(&mut slot.sample_resource, log.raw_resource);
-            store_bounded(&mut slot.sample_scope, log.raw_scope);
-            store_bounded(&mut slot.sample_record, log.raw_log_record);
+            store_sample(&mut slot.sample_resource, log.raw_resource, None);
+            store_sample(&mut slot.sample_scope, log.raw_scope, None);
+            store_sample(
+                &mut slot.sample_record,
+                log.raw_log_record,
+                Some(RECORD_BODY),
+            );
             self.stats.logs_emitted_immediate += 1;
             on_emit(EmittedLog {
                 raw_resource: log.raw_resource,
@@ -903,10 +915,40 @@ impl DrainLogFolder {
     }
 }
 
-fn store_bounded(dst: &mut Vec<u8>, src: &[u8]) {
+/// Copy a message. Of a long one, only the fields that fit are kept, and the text (field `body`) is
+/// cut.
+fn store_sample(dst: &mut Vec<u8>, src: &[u8], body: Option<u32>) {
     dst.clear();
-    let take = src.len().min(MAX_SAMPLE_BYTES);
-    dst.extend_from_slice(&src[..take]);
+    if src.len() <= MAX_SAMPLE_BYTES {
+        dst.extend_from_slice(src);
+        return;
+    }
+    let (mut at, mut text) = (0, None);
+    while at < src.len() {
+        let start = at;
+        let Ok((number, wire)) = read_tag(src, &mut at) else {
+            break;
+        };
+        let value = at;
+        if skip_field(src, &mut at, wire).is_err() {
+            break;
+        }
+        if Some(number) == body && wire == 2 {
+            text = read_len_delimited(src, &mut { value }).ok();
+        } else if dst.len() + (at - start) <= MAX_SAMPLE_BYTES {
+            dst.extend_from_slice(&src[start..at]);
+        }
+    }
+    if let (Some(number), Some(text)) = (body, text) {
+        let text = value_text(text);
+        let room = MAX_SAMPLE_BYTES
+            .saturating_sub(dst.len())
+            .max(MIN_SAMPLE_TEXT);
+        let cut = utf8_floor_boundary(&text, room);
+        let mut value = Vec::with_capacity(cut + 8);
+        append_len_field(1, &text[..cut], &mut value);
+        append_len_field(number, &value, dst);
+    }
 }
 
 fn compute_template_id(prefix: PrefixKey, tokens: &[Token<'_>], seq: u64) -> u64 {
@@ -1149,6 +1191,64 @@ mod tests {
         assert!(!is_dynamic_value(b"999.0.0.1"));
         assert!(!is_dynamic_value(b"10.0.0.1:abc"));
         assert!(!is_dynamic_value(b"deadbeef")); // all alpha hex without digit stays static word
+    }
+
+    #[test]
+    fn a_summary_of_a_long_log_is_a_valid_log() {
+        for (body_len, field_len, resource_len) in [(5000, 9, 9), (9, 5000, 9), (9, 9, 5000)] {
+            let text = |len: usize| "é".repeat(len / 2);
+            let mut enc = crate::sources::OtlpLogBatchEncoder::new("test");
+            let field = text(field_len);
+            let fields: [(&[u8], &[u8]); 3] =
+                [(b"long", field.as_bytes()), (b"host", b"h1"), (b"n", b"7")];
+            let body = format!("started {}", text(body_len));
+            enc.push_record(b"svc", 5, 9, b"INFO", body.as_bytes(), &fields);
+            let (batch, _) = enc.finish().unwrap();
+            let mut resource = Vec::new();
+            crate::direct_path::append_attribute(
+                1,
+                b"r",
+                text(resource_len).as_bytes(),
+                &mut resource,
+            );
+            crate::direct_path::append_attribute(1, b"zone", b"z1", &mut resource);
+
+            let mut folder = DrainLogFolder::new(&LogsConfig::default());
+            let mut framer = LogBatchFramer::new(100);
+            for _ in 0..3 {
+                scan_export_logs_request(&batch, |log| {
+                    let log = LogRecordView {
+                        raw_resource: &resource,
+                        ..log
+                    };
+                    folder.ingest_log(&log, 1, &mut |_| {});
+                })
+                .unwrap();
+            }
+            folder.drain_all(&mut |log| framer.push(&log));
+            let (summary, count) = framer.take_batch().unwrap();
+            assert_eq!(count, 1);
+            let mut seen = 0;
+            scan_export_logs_request(&summary, |log| {
+                seen += 1;
+                let mut names = Vec::new();
+                let fields = crate::destinations::fields::LogFields::of(&log);
+                fields.for_each(|name, value| {
+                    let value = String::from_utf8_lossy(&value.text()).into_owned();
+                    names.push(format!("{}={value}", String::from_utf8_lossy(name)));
+                });
+                assert!(log.body.starts_with(b"started "));
+                assert!(std::str::from_utf8(log.body).is_ok());
+                assert!(names.contains(&"host=h1".to_owned()), "{names:?}");
+                assert!(names.contains(&"zone=z1".to_owned()), "{names:?}");
+                assert!(
+                    names.contains(&"hallow.dedup.count=3".to_owned()),
+                    "{names:?}"
+                );
+            })
+            .unwrap();
+            assert_eq!(seen, 1);
+        }
     }
 
     #[test]

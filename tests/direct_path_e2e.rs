@@ -1608,8 +1608,13 @@ async fn a_request_that_grows_a_lot_arrives_once_or_not_at_all() {
     let answer = client.request(request).await.unwrap();
     assert_eq!(answer.status(), StatusCode::OK);
 
+    // Only what is new is read: this runs on the thread of the server.
+    let (mut requests, mut logs) = (0, 0);
     wait_until("all logs", || {
-        parse_webhook_records(&sink.take_bodies()).len() >= 3 * LOGS
+        let bodies = sink.bodies.lock().unwrap();
+        logs += parse_webhook_records(&bodies[requests..]).len();
+        requests = bodies.len();
+        logs >= 3 * LOGS
     })
     .await;
     let ingested = running.metrics.logs_ingested.load(Ordering::Relaxed);
