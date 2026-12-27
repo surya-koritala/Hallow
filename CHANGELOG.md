@@ -23,7 +23,7 @@ All notable changes to **Hallow** are documented in this file.
 
 ### Performance (Archive Search)
 - **Search for a word (`word` in the API and in queries, `src/word_index.rs`):** Every new log archive file has a small index of the words, trace IDs and service names in it, about 4% of the file. A search for a word, an ID or a trace reads only the few places that can have it. Older files are still searched in full.
-- **Faster listing and reading from S3, GCS and Azure (`src/search.rs`):** A small archive is listed with one request, folders of a large one are listed at the same time, and connections stay open between searches. `search.max_concurrent_requests` is now 128 by default (was 16).
+- **Faster listing and reading from S3, GCS and Azure (`src/search.rs`):** A small archive is listed with one request, folders of a large one are listed at the same time, and connections stay open between searches. A search makes up to 128 requests at the same time (`search.max_concurrent_requests`) and keeps to `search.memory_budget`. With `search.cache_dir`, parts of the files stay on the local disk for the next search.
 - **Local archives** are searched on threads of their own, without waiting for the server's other work.
 
 ### Fixed (Archive Search)
