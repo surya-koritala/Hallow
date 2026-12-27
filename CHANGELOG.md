@@ -70,6 +70,9 @@ All notable changes to **Hallow** are documented in this file.
 - **Metrics with many points (`src/cold.rs`):** Each row of an archived metric had the whole metric with all its points, so one large message could fill the memory and stop Hallow. `raw_otlp_metric` now has the metric with the point of its row. A name, unit and description of more than 512 bytes together are only in the first row.
 - **Shutdown while uploads fail:** Without `spool_dir` and with `on_backpressure = "block"`, Hallow could hang at shutdown when the storage did not answer.
 
+### Fixed (Search on Several Machines)
+- **Right averages, minimums and maximums (`src/search.rs`):** A search that is split between machines joined their numbers by the rows each one found, also those without the number. With `avg(duration_ms)` over logs and traces, the logs pulled the average up or down, and `min` and `max` could say 0. Each machine now also says how many rows had the number (`value_counts` for `stats`, `value_count` for `timechart`, only if not all had it). For the right numbers, every machine needs this version.
+
 ### Fixed (Fields of a Log)
 - **Splunk, ClickHouse and webhooks now get all fields of a log:** Only time, severity, service and text were sent. The host, file, pod, trace ids, all other fields, and the count of folded logs (`hallow.dedup.count`) were lost without a warning.
   - `splunk_hec`: in `fields`, and the host also in `host`.
