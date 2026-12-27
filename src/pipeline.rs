@@ -2670,9 +2670,10 @@ impl BodyText {
             CompiledOp::KeepFields(_) => (*self != Self::Untouched, false),
             CompiledOp::DropFields(fields) => (fields.iter().any(|f| touches(f)), false),
             CompiledOp::Truncate { field, .. } => (touches(field), false),
-            CompiledOp::Unwind { field, target, .. } => {
-                (writes(target) || names_field(text, field), false)
-            }
+            CompiledOp::Unwind { field, target, .. } => (
+                writes(target) || is_body_alias(field) || names_field(text, field),
+                false,
+            ),
             CompiledOp::Set { field, value } => (
                 writes(field),
                 matches!(value, SetValueTemplate::FieldRef(from) if is_body_alias(from)),
@@ -3708,6 +3709,18 @@ mod tests {
                 let out = run_steps(&steps, b"pin 9911 for jane");
                 assert!(!contains_subslice(&out, b"9911"), "{steps} {out:?}");
             }
+        }
+
+        // A list in the body that is split into a field is no longer text.
+        let unwind = r#"{type="unwind",field="body",target="tmp"}"#;
+        let drop_tmp = r#"{type="drop_fields",fields=["tmp"]}"#;
+        for steps in [
+            format!("{JSON},{unwind},{drop_tmp},{OUT}"),
+            format!("{unwind},{drop_tmp},{JSON},{OUT}"),
+            format!("{JSON},{unwind},{KEEP},{OUT}"),
+        ] {
+            let out = run_steps(&steps, b"[9911, 4242]");
+            assert!(!contains_subslice(&out, b"9911"), "{steps} {out:?}");
         }
 
         // Once a step writes the body, the record goes out as its fields.
