@@ -1659,6 +1659,7 @@ mod tests {
                         ("p95_duration_ms".to_owned(), 182.0),
                     ],
                     count: 7,
+                    ..StatsRow::default()
                 },
                 StatsRow {
                     group_keys: vec![("service".to_owned(), "pay-worker".to_owned())],
@@ -1667,6 +1668,7 @@ mod tests {
                         ("p95_duration_ms".to_owned(), 250.5),
                     ],
                     count: 5,
+                    ..StatsRow::default()
                 },
             ],
             ..SearchReport::default()
@@ -1862,6 +1864,7 @@ mod tests {
                 group_keys: vec![("service".to_owned(), "api".to_owned())],
                 values: vec![],
                 count: 2,
+                ..StatsRow::default()
             }],
             ..SearchReport::default()
         };
@@ -1881,6 +1884,7 @@ mod tests {
                 group_keys: vec![("service".to_owned(), "pay".to_owned())],
                 values: vec![],
                 count: 5,
+                ..StatsRow::default()
             }],
             ..SearchReport::default()
         };
@@ -1946,6 +1950,7 @@ mod tests {
                 group_keys: vec![("service".to_owned(), "checkout".to_owned())],
                 values: vec![("p95_duration_ms".to_owned(), 240.5)],
                 count: 4,
+                ..StatsRow::default()
             }],
             ..SearchReport::default()
         };
