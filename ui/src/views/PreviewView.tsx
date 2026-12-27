@@ -14,7 +14,7 @@ import VisualBuilder from '../components/VisualBuilder';
 
 const PRESETS: Record<string, { label: string; toml: string }> = {
   pii_drop: {
-    label: 'Mask PII + Drop Healthchecks',
+    label: 'Hide personal data, drop health checks',
     toml: `[pii]
 enabled = true
 default_action = "mask"
@@ -54,7 +54,7 @@ steps = [
 `,
   },
   ocsf: {
-    label: 'Normalize to OCSF Schema',
+    label: 'Convert to the OCSF security format',
     toml: `[pipelines]
 enabled = true
 
@@ -74,7 +74,7 @@ steps = [
 `,
   },
   pii_only: {
-    label: 'PII Compliance Firewall Only',
+    label: 'Only hide personal data',
     toml: `[pii]
 enabled = true
 default_action = "mask"
@@ -273,7 +273,7 @@ export default function PreviewView(props: PreviewViewProps) {
 
   async function runPipelineTests() {
     if (!testsToml().trim()) {
-      setTestError('Test suite TOML cannot be empty. Click "Load Starter Suite" to populate examples.');
+      setTestError('Write a test first, or load the example tests.');
       return;
     }
     setTestRunning(true);
@@ -294,8 +294,8 @@ export default function PreviewView(props: PreviewViewProps) {
       setExpandedCases(nextExpanded);
       props.onNotify(
         res.all_passed
-          ? `Pipeline tests passed (${res.passed}/${res.total} in ${res.elapsed_ms} ms)`
-          : `Pipeline tests: ${res.passed}/${res.total} passed, ${res.failed} failed`,
+          ? `All ${res.total} tests passed in ${res.elapsed_ms} ms`
+          : `${res.failed} of ${res.total} tests failed`,
         !res.all_passed,
       );
     } catch (e) {
@@ -319,15 +319,15 @@ export default function PreviewView(props: PreviewViewProps) {
             config_toml: configToml(),
             merge_destinations: true,
             group: 'default',
-            description: 'Applied from Workbench',
+            description: 'Applied from Rules',
             canary_pct: 100,
           }),
         },
       );
       props.onNotify(
         res.version
-          ? `Deployed pipeline policy to fleet (bundle v${res.version})`
-          : 'Applied pipeline policy live with zero downtime',
+          ? `Rules sent to the fleet as version ${res.version}`
+          : 'Rules applied',
       );
       props.onApplied?.();
     } catch (e) {
@@ -367,17 +367,6 @@ export default function PreviewView(props: PreviewViewProps) {
     return r.cases;
   };
 
-  const stagePcts = () => {
-    const r = report();
-    if (!r) return { tape: 0, vm: 0, pii: 0 };
-    const tot = Math.max(1, r.avg_tape_load_ns + r.avg_pipeline_ns + r.avg_pii_ns);
-    return {
-      tape: (r.avg_tape_load_ns / tot) * 100,
-      vm: (r.avg_pipeline_ns / tot) * 100,
-      pii: (r.avg_pii_ns / tot) * 100,
-    };
-  };
-
   const fmtNs = (ns: number) =>
     ns >= 1_000 ? `${(ns / 1_000).toFixed(1)} µs` : `${ns} ns`;
 
@@ -391,7 +380,7 @@ export default function PreviewView(props: PreviewViewProps) {
       <div
         class="nav-tabs"
         role="tablist"
-        aria-label="Workbench mode"
+        aria-label="Rules views"
         onKeyDown={onWorkbenchTabKeyDown}
       >
         <button
@@ -405,7 +394,7 @@ export default function PreviewView(props: PreviewViewProps) {
           tabindex={workbenchMode() === 'preview' ? 0 : -1}
           onClick={() => setWorkbenchMode('preview')}
         >
-          <span>Live Preview</span>
+          <span>Edit and preview</span>
         </button>
         <button
           ref={testsTabBtn}
@@ -418,7 +407,7 @@ export default function PreviewView(props: PreviewViewProps) {
           tabindex={workbenchMode() === 'tests' ? 0 : -1}
           onClick={() => setWorkbenchMode('tests')}
         >
-          <span>Pipeline Tests (hallow test)</span>
+          <span>Tests</span>
           <Show when={testReport()}>
             {(tr) => (
               <span
@@ -443,7 +432,7 @@ export default function PreviewView(props: PreviewViewProps) {
           <div class="between">
             <div class="row">
               <label for="preset-select" class="sr-only">
-                Pipeline Preset
+                Starting point
               </label>
               <select
                 id="preset-select"
@@ -463,13 +452,13 @@ export default function PreviewView(props: PreviewViewProps) {
                   void runPreview(DEFAULT_SAMPLE_EVENTS);
                 }}
               >
-                Reset Samples
+                Reset samples
               </button>
             </div>
 
             <div class="row">
               <label for="wb-cost" class="muted">
-                $/GB
+                Price per GB ($)
               </label>
               <input
                 id="wb-cost"
@@ -481,7 +470,7 @@ export default function PreviewView(props: PreviewViewProps) {
                 onInput={(e) => setCostPerGb(Number(e.currentTarget.value) || 0)}
               />
               <label for="wb-vol" class="muted">
-                GB/day
+                GB per day
               </label>
               <input
                 id="wb-vol"
@@ -498,7 +487,7 @@ export default function PreviewView(props: PreviewViewProps) {
                 disabled={loading()}
                 onClick={() => void runPreview()}
               >
-                {loading() ? 'Running…' : 'Run Preview'}
+                {loading() ? 'Running…' : 'Preview'}
               </button>
               <button
                 type="button"
@@ -509,13 +498,13 @@ export default function PreviewView(props: PreviewViewProps) {
                 {applying()
                   ? 'Applying…'
                   : props.mode() === 'leader'
-                    ? 'Deploy Live'
-                    : 'Apply Live'}
+                    ? 'Apply to fleet'
+                    : 'Apply'}
               </button>
             </div>
           </div>
 
-          <div aria-live="polite" aria-atomic="true">
+          <div class="live-slot" aria-live="polite" aria-atomic="true">
             <Show when={error()}>
               {(err) => <div class="alert-inline">{err()}</div>}
             </Show>
@@ -525,37 +514,37 @@ export default function PreviewView(props: PreviewViewProps) {
             {(r) => (
               <div class="metric-ribbon">
                 <div class="metric-cell">
-                  <span class="metric-k">Est. Annual Savings</span>
-                  <span class="metric-v" style="color: var(--ok)">
+                  <span class="metric-k">Saved per year at this price</span>
+                  <span class="metric-v">
                     {fmtUsd(r().estimated_annual_savings_usd)}
                   </span>
                   <span class="metric-sub">
-                    ${r().cost_per_gb_usd.toFixed(2)}/GB · {r().daily_gb.toLocaleString()} GB/day
+                    ${r().cost_per_gb_usd.toFixed(2)} per GB, {r().daily_gb.toLocaleString()} GB per day
                   </span>
                 </div>
                 <div class="metric-cell">
-                  <span class="metric-k">Byte Reduction</span>
-                  <span class="metric-v">-{r().bytes_saved_pct.toFixed(1)}%</span>
+                  <span class="metric-k">Smaller by</span>
+                  <span class="metric-v">{r().bytes_saved_pct.toFixed(1)}%</span>
                   <span class="metric-sub">
-                    {fmtBytes(r().bytes_in)} → {fmtBytes(r().bytes_out)}
+                    {fmtBytes(r().bytes_in)} in, {fmtBytes(r().bytes_out)} out
                   </span>
                 </div>
                 <div class="metric-cell">
-                  <span class="metric-k">Filter &amp; Compliance</span>
+                  <span class="metric-k">Logs removed</span>
                   <span class="metric-v">
-                    {r().events_dropped}/{r().events_in} dropped
+                    {r().events_dropped} of {r().events_in}
                   </span>
                   <span class="metric-sub">
-                    {r().pii_redactions_total} PII fields masked
+                    {r().pii_redactions_total} personal details hidden
                   </span>
                 </div>
                 <div class="metric-cell">
-                  <span class="metric-k">Engine Throughput</span>
+                  <span class="metric-k">Speed on one core</span>
                   <span class="metric-v">
                     {fmtNumber(r().estimated_single_core_eps)}/s
                   </span>
                   <span class="metric-sub">
-                    {fmtNs(r().avg_total_ns)}/ev (1 core)
+                    {fmtNs(r().avg_total_ns)} per log, rules only
                   </span>
                 </div>
               </div>
@@ -591,7 +580,7 @@ export default function PreviewView(props: PreviewViewProps) {
                     aria-selected={editorTab() === 'events'}
                     onClick={() => setEditorTab('events')}
                   >
-                    Input JSON
+                    Sample logs
                   </button>
                 </div>
                 <Show when={editorTab() !== 'visual'}>
@@ -703,7 +692,7 @@ export default function PreviewView(props: PreviewViewProps) {
                     aria-pressed={diffFilter() === 'dropped'}
                     onClick={() => setDiffFilter('dropped')}
                   >
-                    Dropped ({report()?.events_dropped ?? 0})
+                    Removed ({report()?.events_dropped ?? 0})
                   </button>
                   <button
                     type="button"
@@ -711,44 +700,15 @@ export default function PreviewView(props: PreviewViewProps) {
                     aria-pressed={diffFilter() === 'redacted'}
                     onClick={() => setDiffFilter('redacted')}
                   >
-                    Redacted
+                    Personal data hidden
                   </button>
                 </div>
-
-                <Show when={report()}>
-                  {(r) => (
-                    <div class="row" style="gap: 10px; font-size: 11px">
-                      <span class="num muted">Tape {fmtNs(r().avg_tape_load_ns)}</span>
-                      <span class="num muted">VM {fmtNs(r().avg_pipeline_ns)}</span>
-                      <span class="num muted">PII {fmtNs(r().avg_pii_ns)}</span>
-                    </div>
-                  )}
-                </Show>
               </div>
-
-              <Show when={report()}>
-                <div style="padding: 8px 14px; border-block-end: 1px solid var(--line)">
-                  <div class="stage-bar" aria-label="Stage execution breakdown">
-                    <div
-                      class="stage-tape"
-                      style={{ 'inline-size': `${Math.max(2, stagePcts().tape)}%` }}
-                    />
-                    <div
-                      class="stage-vm"
-                      style={{ 'inline-size': `${Math.max(2, stagePcts().vm)}%` }}
-                    />
-                    <div
-                      class="stage-pii"
-                      style={{ 'inline-size': `${Math.max(2, stagePcts().pii)}%` }}
-                    />
-                  </div>
-                </div>
-              </Show>
 
               <div class="diff-list">
                 <Show
                   when={filteredDiffs().length > 0}
-                  fallback={<div class="empty">No events match the selected filter.</div>}
+                  fallback={<div class="empty">No logs match this filter.</div>}
                 >
                   <For each={filteredDiffs()}>
                     {(d) => {
@@ -760,24 +720,26 @@ export default function PreviewView(props: PreviewViewProps) {
                         <div class="diff-item">
                           <div class="between" style="flex-wrap: nowrap; gap: 10px">
                             <div class="row" style="min-inline-size: 0">
-                              <span class="num muted">#{d.index + 1}</span>
-                              <span class="tag">{d.before_service}</span>
+                                                            <span class="tag">{d.before_service}</span>
                               <Show
                                 when={d.dropped}
                                 fallback={
-                                  <span class={pctDelta >= 0 ? 'tag tag-ok' : 'tag'}>
-                                    {fmtBytes(d.before_bytes)} → {fmtBytes(d.after_bytes)} (
-                                    {pctDelta >= 0 ? `-${pctDelta}%` : `+${Math.abs(pctDelta)}%`})
+                                  <span class="tag">
+                                    {pctDelta === 0
+                                      ? 'Same size'
+                                      : `${Math.abs(pctDelta)}% ${pctDelta > 0 ? 'smaller' : 'larger'}`}
                                   </span>
                                 }
                               >
-                                <span class="tag tag-danger">DROPPED (-100%)</span>
+                                <span class="tag">Removed</span>
                               </Show>
                               <Show when={d.pii_redactions > 0}>
-                                <span class="tag tag-warn">{d.pii_redactions} PII masked</span>
+                                <span class="tag tag-ink">{d.pii_redactions} hidden</span>
                               </Show>
-                              <Show when={d.outputs.length > 0}>
-                                <span class="tag tag-info">→ {d.outputs.join(', ')}</span>
+                              <Show when={d.outputs.filter((o) => o !== 'null').length > 0}>
+                                <span class="muted">
+                                  to {d.outputs.filter((o) => o !== 'null').join(', ')}
+                                </span>
                               </Show>
                             </div>
                             <span class="num muted" style="flex-shrink: 0">
@@ -788,20 +750,19 @@ export default function PreviewView(props: PreviewViewProps) {
                           <div class="diff-pair">
                             <div>
                               <div class="muted" style="margin-block-end: 4px">
-                                Input
+                                Before
                               </div>
                               <JsonCodeView code={d.before_body} />
                             </div>
                             <div>
                               <div class="muted" style="margin-block-end: 4px">
-                                Output
+                                After
                               </div>
                               <Show
                                 when={!d.dropped}
                                 fallback={
                                   <div class="code-box dropped-box">
-                                    <span class="dot dot-danger" />
-                                    <span>Dropped before hot destination (-100% egress)</span>
+                                    <span>Removed, not sent</span>
                                   </div>
                                 }
                               >
@@ -831,7 +792,7 @@ export default function PreviewView(props: PreviewViewProps) {
           <div class="between">
             <div class="row">
               <label for="wb-test-cfg-src" class="muted">
-                Policy Target
+                Rules to test
               </label>
               <select
                 id="wb-test-cfg-src"
@@ -843,8 +804,8 @@ export default function PreviewView(props: PreviewViewProps) {
                   )
                 }
               >
-                <option value="workbench">Workbench Policy TOML</option>
-                <option value="active">Active Running Node Config</option>
+                <option value="workbench">The rules open here</option>
+                <option value="active">The rules running now</option>
               </select>
               <button
                 type="button"
@@ -852,10 +813,10 @@ export default function PreviewView(props: PreviewViewProps) {
                 onClick={() => {
                   setTestsToml(STARTER_TEST_SUITE_TOML);
                   setTestError(null);
-                  props.onNotify('Loaded starter [[tests]] suite');
+                  props.onNotify('Loaded the example tests');
                 }}
               >
-                Load Starter Suite
+                Load examples
               </button>
             </div>
 
@@ -867,7 +828,7 @@ export default function PreviewView(props: PreviewViewProps) {
                 disabled={testRunning()}
                 onClick={() => void runPipelineTests()}
               >
-                {testRunning() ? 'Running Tests…' : 'Run Tests'}
+                {testRunning() ? 'Running…' : 'Run tests'}
               </button>
             </div>
           </div>
@@ -887,7 +848,7 @@ export default function PreviewView(props: PreviewViewProps) {
             <div class="ide-left">
               <div class="panel-head">
                 <label for="wb-tests-editor" class="panel-title">
-                  Declarative Suite (<code>[[tests]]</code> TOML)
+                  Tests
                 </label>
                 <div class="row" style="gap: 8px">
                   <div class="segmented" role="group" aria-label="Test suite view mode">
@@ -947,7 +908,7 @@ export default function PreviewView(props: PreviewViewProps) {
                 <div class="row" role="status" aria-live="polite">
                   <Show
                     when={testReport()}
-                    fallback={<span class="panel-title">Test Results</span>}
+                    fallback={<span class="panel-title">Results</span>}
                   >
                     {(tr) => (
                       <>
@@ -1002,14 +963,13 @@ export default function PreviewView(props: PreviewViewProps) {
                   when={testReport()}
                   fallback={
                     <div class="empty">
-                      Write declarative <code>[[tests]]</code> assertions on the left and click{' '}
-                      <strong>Run Tests</strong> to verify PII redaction, field extraction, drop rules, and destination routing against Hallow's real compiled engine.
+                      Describe a log and what should happen to it on the left, then press Run tests. They run on the same engine that handles your live logs.
                     </div>
                   }
                 >
                   <Show
                     when={filteredTestCases().length > 0}
-                    fallback={<div class="empty">No test cases match the selected filter.</div>}
+                    fallback={<div class="empty">No tests match this filter.</div>}
                   >
                     <For each={filteredTestCases()}>
                       {(tc) => {
@@ -1034,9 +994,9 @@ export default function PreviewView(props: PreviewViewProps) {
                                 </span>
                                 <Show
                                   when={tc.dropped}
-                                  fallback={<span class="tag">KEPT</span>}
+                                  fallback={<span class="tag">Kept</span>}
                                 >
-                                  <span class="tag tag-warn">DROPPED</span>
+                                  <span class="tag tag-warn">Dropped</span>
                                 </Show>
                                 <Show when={tc.pii_redactions > 0}>
                                   <span class="tag tag-warn">
@@ -1065,23 +1025,23 @@ export default function PreviewView(props: PreviewViewProps) {
                                 </Show>
 
                                 <div class="kv-grid">
-                                  <span class="kv-k">service</span>
+                                  <span class="kv-k">Service</span>
                                   <span class="kv-v">{tc.final_service || '—'}</span>
-                                  <span class="kv-k">severity</span>
+                                  <span class="kv-k">Severity</span>
                                   <span class="kv-v">
                                     <span class={`tag tag-${sev().tone}`}>
                                       {sev().label} ({tc.final_severity})
                                     </span>
                                   </span>
-                                  <span class="kv-k">pii_redactions</span>
+                                  <span class="kv-k">Values hidden</span>
                                   <span class="kv-v">{tc.pii_redactions}</span>
-                                  <span class="kv-k">route_output</span>
+                                  <span class="kv-k">Route</span>
                                   <span class="kv-v">{tc.route_output ?? '—'}</span>
-                                  <span class="kv-k">destinations</span>
+                                  <span class="kv-k">Sent to</span>
                                   <span class="kv-v">
                                     <Show
                                       when={tc.matched_destinations.length > 0}
-                                      fallback={<span class="muted">none matched</span>}
+                                      fallback={<span class="muted">Nothing</span>}
                                     >
                                       <span class="row" style="gap: 4px">
                                         <For each={tc.matched_destinations}>
@@ -1095,7 +1055,7 @@ export default function PreviewView(props: PreviewViewProps) {
                                 <Show when={tc.final_fields && Object.keys(tc.final_fields).length > 0}>
                                   <div>
                                     <div class="muted" style="margin-block-end: 4px">
-                                      Final Transformed Fields
+                                      Fields after the rules
                                     </div>
                                     <div class="kv-grid">
                                       <For each={Object.entries(tc.final_fields ?? {})}>
@@ -1112,14 +1072,14 @@ export default function PreviewView(props: PreviewViewProps) {
 
                                 <div>
                                   <div class="muted" style="margin-block-end: 4px">
-                                    Final Transformed Event Body
+                                    Log after the rules
                                   </div>
                                   <Show
                                     when={!tc.dropped}
                                     fallback={
                                       <div class="code-box dropped-box">
                                         <span class="dot dot-warn" />
-                                        <span>Event dropped by pipeline</span>
+                                        <span>Dropped by the rules</span>
                                       </div>
                                     }
                                   >

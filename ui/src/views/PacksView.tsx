@@ -51,7 +51,7 @@ export default function PacksView(props: PacksViewProps) {
   const [installingId, setInstallingId] = createSignal<string | null>(null);
   const [installedVersions, setInstalledVersions] = createSignal<Record<string, number | null>>({});
 
-  // Inspect TOML Modal state
+  // Details Modal state
   let inspectDialogRef: HTMLDialogElement | undefined;
   const [inspectedPack, setInspectedPack] = createSignal<TelemetryPack | null>(null);
 
@@ -64,7 +64,7 @@ export default function PacksView(props: PacksViewProps) {
     } catch (err) {
       const msg = err instanceof Error ? err.message : String(err);
       setLoadError(msg);
-      props.onNotify(`Failed to load solution packs: ${msg}`, true);
+      props.onNotify(`Could not load the packs: ${msg}`, true);
     } finally {
       setLoading(false);
     }
@@ -136,9 +136,9 @@ export default function PacksView(props: PacksViewProps) {
             : null;
       setInstalledVersions((prev) => ({ ...prev, [pack.id]: ver }));
       if (props.mode() === 'leader' && ver !== null) {
-        props.onNotify(`Installed ${pack.name} as bundle v${ver}`);
+        props.onNotify(`Installed ${pack.name} as version ${ver}`);
       } else {
-        props.onNotify(`Installed ${pack.name} live`);
+        props.onNotify(`Installed ${pack.name}`);
       }
       props.onInstalled();
     } catch (err) {
@@ -150,24 +150,13 @@ export default function PacksView(props: PacksViewProps) {
 
   return (
     <>
-      <div class="between">
-        <span class="muted">
-          Deploy turnkey telemetry pipelines for noise reduction, OCSF normalization, and PII masking — preview against realistic payloads or install live.
-        </span>
-        <div class="row">
-          <span class="tag">{filteredPacks().length} of {packs().length} packs</span>
-          <Show when={!loading() && loadError()}>
-            <button type="button" class="btn btn-xs" onClick={() => void loadPacks()}>
-              Retry
-            </button>
-          </Show>
-        </div>
-      </div>
+      <p class="muted">
+        Ready-made rules for common log types. Preview one on sample logs, then install it.
+      </p>
 
       <section class="panel">
         <div class="panel-head">
           <div class="row">
-            <h2 class="panel-title">Solution Packs</h2>
             <div class="segmented" role="group" aria-label="Filter packs by category">
               <For each={CATEGORIES}>
                 {(cat) => (
@@ -186,14 +175,14 @@ export default function PacksView(props: PacksViewProps) {
 
           <search>
             <label for="pack-search" class="sr-only">
-              Search solution packs
+              Search packs
             </label>
             <input
               id="pack-search"
               type="search"
               class="input"
               style="min-inline-size: 240px"
-              placeholder="Search packs (CloudTrail, OCSF, PII…)"
+              placeholder="Search packs"
               autocomplete="off"
               autocorrect="off"
               autocapitalize="none"
@@ -208,7 +197,7 @@ export default function PacksView(props: PacksViewProps) {
           when={!loading()}
           fallback={
             <div class="empty" role="status">
-              Loading solution packs…
+              Loading packs…
             </div>
           }
         >
@@ -216,7 +205,10 @@ export default function PacksView(props: PacksViewProps) {
             when={!loadError()}
             fallback={
               <div class="empty" role="alert">
-                Could not load packs: {loadError()}
+                <p>Could not load packs: {loadError()}</p>
+                <button type="button" class="btn btn-xs" onClick={() => void loadPacks()}>
+                  Try again
+                </button>
               </div>
             }
           >
@@ -225,7 +217,7 @@ export default function PacksView(props: PacksViewProps) {
                 when={filteredPacks().length > 0}
                 fallback={
                   <div class="empty" style="grid-column: 1 / -1">
-                    No solution packs match the current filter
+                    No packs match
                     {search().trim() ? ` "${search().trim()}"` : ''}.
                   </div>
                 }
@@ -239,22 +231,16 @@ export default function PacksView(props: PacksViewProps) {
                         <div class="conn-card-top">
                           <div
                             class="row"
-                            style="gap: 10px; min-inline-size: 0; flex-wrap: nowrap"
+                            style="gap: 14px; min-inline-size: 0; flex-wrap: nowrap"
                           >
-                            <ConnectorIcon kind={pack.icon} size={28} />
+                            <ConnectorIcon kind={pack.icon} size={44} />
                             <div class="conn-cell-meta">
                               <h3 class="conn-card-title">{pack.name}</h3>
-                              <div class="row" style="gap: 5px; margin-block-start: 2px">
-                                <span class="tag">{pack.category}</span>
-                                <Show
-                                  when={pack.est_volume_cut_pct > 0}
-                                  fallback={<span class="tag tag-info">Compliance</span>}
-                                >
-                                  <span class="tag tag-ok num">
-                                    -{pack.est_volume_cut_pct}% est. cut
-                                  </span>
-                                </Show>
-                              </div>
+                              <span class="conn-card-desc">
+                                {pack.est_volume_cut_pct > 0
+                                  ? `${pack.est_volume_cut_pct}% smaller on its ${pack.sample_events.length} sample logs`
+                                  : 'Hides personal data'}
+                              </span>
                             </div>
                           </div>
 
@@ -262,7 +248,7 @@ export default function PacksView(props: PacksViewProps) {
                             <span class="tag tag-ok">
                               <span class="dot dot-ok" aria-hidden="true" />
                               {installedVer() !== null
-                                ? `Installed v${installedVer()}`
+                                ? `Installed, version ${installedVer()}`
                                 : 'Installed'}
                             </span>
                           </Show>
@@ -270,41 +256,26 @@ export default function PacksView(props: PacksViewProps) {
 
                         <p class="conn-card-desc">{pack.summary}</p>
 
-                        <Show when={(pack.tags ?? []).length > 0}>
-                          <div class="row pack-tags">
-                            <For each={pack.tags}>
-                              {(tag) => <span class="tag">{tag}</span>}
-                            </For>
-                          </div>
-                        </Show>
-
-                        <div class="between pack-card-foot">
-                          <button
-                            type="button"
-                            class="btn btn-xs btn-ghost"
-                            onClick={() => openInspector(pack)}
-                          >
-                            Inspect TOML
-                          </button>
+                        <div class="pack-card-foot">
                           <div class="row-nowrap">
                             <button
                               type="button"
                               class="btn btn-xs"
                               onClick={() => props.onLoadIntoWorkbench(pack)}
                             >
-                              Preview in Workbench
+                              Preview
                             </button>
                             <button
                               type="button"
                               class={`btn btn-xs ${isInstalled(pack.id) ? '' : 'btn-primary'}`}
                               disabled={busy()}
-                              onClick={() => void installPack(pack)}
+                              onClick={() => openInspector(pack)}
                             >
                               {busy()
                                 ? 'Installing…'
                                 : isInstalled(pack.id)
-                                  ? 'Re-install'
-                                  : 'Install Live'}
+                                  ? 'Review and install again'
+                                  : 'Review and install'}
                             </button>
                           </div>
                         </div>
@@ -334,26 +305,20 @@ export default function PacksView(props: PacksViewProps) {
               <>
                 <div class="dlg-head between">
                   <div class="row" style="gap: 10px">
-                    <ConnectorIcon kind={p().icon} size={28} />
+                    <ConnectorIcon kind={p().icon} size={40} />
                     <div>
                       <h1 id="dlg-pack-title" class="conn-dlg-title">
                         {p().name}
                       </h1>
                       <div class="row" style="gap: 5px; margin-block-start: 2px">
-                        <span class="tag">{p().category}</span>
-                        <Show
-                          when={p().est_volume_cut_pct > 0}
-                          fallback={<span class="tag tag-info">Compliance</span>}
-                        >
-                          <span class="tag tag-ok num">
-                            -{p().est_volume_cut_pct}% est. cut
-                          </span>
-                        </Show>
+                                                <span class="tag">
+                          {p().est_volume_cut_pct}% smaller on its samples
+                        </span>
                         <Show when={isInstalled(p().id)}>
                           <span class="tag tag-ok">
                             <span class="dot dot-ok" aria-hidden="true" />
                             {installedVer() !== null
-                              ? `Installed v${installedVer()}`
+                              ? `Installed, version ${installedVer()}`
                               : 'Installed'}
                           </span>
                         </Show>
@@ -380,34 +345,34 @@ export default function PacksView(props: PacksViewProps) {
                   </Show>
 
                   <div class="between">
-                    <span class="panel-title">Pipeline Configuration (TOML)</span>
+                    <span class="panel-title">Rules</span>
                     <span class="muted">
                       {props.mode() === 'leader'
-                        ? 'Installs as active bundle on group "default"'
-                        : 'Applies live to the running pipeline'}
+                        ? 'Installs on every machine in the default group'
+                        : 'Replaces the running rules'}
                     </span>
                   </div>
                   <TomlCodeView code={p().config_toml} copyable maxHeight="280px" />
 
                   <div class="between">
                     <span class="panel-title">
-                      Included Sample Events ({samples().length})
+                      Sample logs
                     </span>
-                    <span class="muted">Loaded automatically when tested in Workbench</span>
+                    <span class="muted">Used when you preview this pack</span>
                   </div>
                   <Show
                     when={samples().length > 0}
                     fallback={
-                      <div class="muted">No sample events bundled with this pack.</div>
+                      <div class="muted">This pack has no sample logs.</div>
                     }
                   >
-                    <div class="table-wrap" style="border: 1px solid var(--line); border-radius: var(--radius-sm); max-block-size: 180px">
+                    <div class="table-wrap">
                       <table>
                         <thead>
                           <tr>
                             <th scope="col">Service</th>
                             <th scope="col">Severity</th>
-                            <th scope="col">Payload Preview</th>
+                            <th scope="col">Log</th>
                           </tr>
                         </thead>
                         <tbody>
@@ -457,7 +422,7 @@ export default function PacksView(props: PacksViewProps) {
                       props.onLoadIntoWorkbench(target);
                     }}
                   >
-                    Test in Workbench
+                    Preview
                   </button>
                   <button
                     type="button"
@@ -468,8 +433,8 @@ export default function PacksView(props: PacksViewProps) {
                     {busy()
                       ? 'Installing…'
                       : isInstalled(p().id)
-                        ? 'Re-install'
-                        : 'Install Live'}
+                        ? 'Install again'
+                        : 'Install'}
                   </button>
                 </div>
               </>

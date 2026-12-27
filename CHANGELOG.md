@@ -6,6 +6,11 @@ All notable changes to **Hallow** are documented in this file.
 ### Changed (License)
 - **New license terms (`LICENSE`):** Hallow now uses a modified Apache License 2.0. It stays free, including in production, for companies with yearly revenue of US $10M or less. Companies above that need a commercial license. Versions already published under Apache 2.0 (`v0.27.0` and earlier) stay under Apache 2.0.
 
+### Changed (Web Console)
+- **New design (`ui/`):** Every page is restyled, with light and dark themes and a phone layout. Wording is plainer, connections show each company's own logo (sources in `ui/src/logos/SOURCES.md`), and the fonts are built in, so the console makes no request to an outside server.
+- **New Overview page:** Received and sent totals, what was removed, a live chart, destinations and machines.
+- **Corrected savings numbers (`src/control/packs.rs`, `src/server.rs`):** "Removed before sending" now counts received minus sent events; the old number also counted folded lines and dropped traces and read too high. Pack savings now equal what each pack does to its own sample logs, and a test fails if they drift. The old pack figures were not measured.
+
 ### Security & Durability (Release Note for `v0.27.0` and Earlier Cold Archives)
 > **Action Required for Existing Cold Archive Users:** Cold Parquet archives written by Hallow `v0.27.0` and earlier may contain **unmasked PII/raw data** even when `[pii] enabled = true` was configured, because `cold_tap` previously enqueued raw payloads before `[pii]` redaction ran. Operators who enabled `[cold_tap]` with `[pii]` on `v0.27.0` or earlier should **review or delete previously written Parquet archive files**.
 
