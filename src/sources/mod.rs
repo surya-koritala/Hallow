@@ -17,6 +17,7 @@ pub mod http_intake;
 pub mod prometheus_scrape;
 pub mod streaming;
 pub mod syslog;
+pub mod tail;
 pub mod wire_protocols;
 
 use crate::wire::{append_len_field, encode_varint};
@@ -68,12 +69,16 @@ pub use prometheus_scrape::{
     spawn_prometheus_scrape_source,
 };
 pub use streaming::{
-    FileTailConfig, FileTailHandle, KafkaSourceConfig, KafkaSourceHandle, S3SqsSourceConfig,
-    S3SqsSourceHandle, spawn_file_tail_source, spawn_kafka_source, spawn_s3_sqs_source,
+    KafkaSourceConfig, KafkaSourceHandle, S3SqsSourceConfig, S3SqsSourceHandle, spawn_kafka_source,
+    spawn_s3_sqs_source,
 };
 pub use syslog::{
     SyslogSourceConfig, SyslogSourceHandle, spawn_syslog_source, spawn_syslog_source_with_direct,
     spawn_syslog_source_with_transport,
+};
+pub use tail::{
+    FileTailConfig, FileTailHandle, FileTailTurn, spawn_file_tail_source,
+    spawn_file_tail_source_with_direct,
 };
 pub use wire_protocols::{
     FluentSourceConfig, FluentSourceHandle, NetflowSourceConfig, NetflowSourceHandle,
@@ -265,6 +270,7 @@ pub struct SourceSupervisor {
     io_uring_metrics: Option<std::sync::Arc<crate::io_uring_transport::IoUringMetrics>>,
     k8s_pods: Option<K8sPodSnapshotFn>,
     direct_ctx: Option<crate::direct_path::DirectLogContext>,
+    files_turn: FileTailTurn,
     inner: std::sync::Mutex<SupervisorInner>,
 }
 
@@ -351,6 +357,7 @@ impl SourceSupervisor {
         let u_metrics = &io_uring_metrics;
         let k8s_cb = &k8s_pods;
         let d_ctx = &direct_ctx;
+        let files_turn = FileTailTurn::default();
         let mut inner = SupervisorInner {
             addrs: SourceAddresses::default(),
             syslog: SourceSlot::spawn(&cfg.syslog, |c, rx| {
@@ -430,7 +437,14 @@ impl SourceSupervisor {
                 spawn_s3_sqs_source(c, std::sync::Arc::clone(s), std::sync::Arc::clone(m), rx)
             })?,
             files: SourceSlot::spawn(&cfg.files, |c, rx| {
-                spawn_file_tail_source(c, std::sync::Arc::clone(s), std::sync::Arc::clone(m), rx)
+                spawn_file_tail_source_with_direct(
+                    c,
+                    std::sync::Arc::clone(s),
+                    std::sync::Arc::clone(m),
+                    rx,
+                    d_ctx.clone(),
+                    files_turn.clone(),
+                )
             })?,
             evtx: SourceSlot::spawn(&cfg.evtx, |c, rx| {
                 spawn_evtx_source(c, std::sync::Arc::clone(s), std::sync::Arc::clone(m), rx)
@@ -497,6 +511,7 @@ impl SourceSupervisor {
             io_uring_metrics,
             k8s_pods,
             direct_ctx,
+            files_turn,
             inner: std::sync::Mutex::new(inner),
         })
     }
@@ -652,7 +667,14 @@ impl SourceSupervisor {
         g.files.reload(
             &next.files,
             |c, rx| {
-                spawn_file_tail_source(c, std::sync::Arc::clone(s), std::sync::Arc::clone(m), rx)
+                spawn_file_tail_source_with_direct(
+                    c,
+                    std::sync::Arc::clone(s),
+                    std::sync::Arc::clone(m),
+                    rx,
+                    d_ctx.clone(),
+                    self.files_turn.clone(),
+                )
             },
             FileTailHandle::join,
         )?;
@@ -951,6 +973,62 @@ pub(crate) async fn send_logs_blocking_until_shutdown(
             return false;
         }
         tokio::time::sleep(Duration::from_millis(2)).await;
+    }
+}
+
+/// Count `input_records` and hand the batches to their destinations. Those that find no room within
+/// [`TCP_SHUTDOWN_DRAIN_TIMEOUT`] after a shutdown began stay in `ready`.
+pub(crate) async fn hand_over_direct_batches(
+    ready: &mut Vec<crate::direct_path::ReadyDirectBatch>,
+    input_records: u64,
+    state: &crate::direct_path::DirectLogState,
+    metrics: &crate::server::RuntimeMetrics,
+    shutdown_rx: &watch::Receiver<bool>,
+) {
+    if input_records > 0 {
+        metrics
+            .logs_ingested
+            .fetch_add(input_records, Ordering::Relaxed);
+        metrics
+            .logs_emitted_immediate
+            .fetch_add(input_records, Ordering::Relaxed);
+    }
+    metrics
+        .requests_accepted
+        .fetch_add(ready.len() as u64, Ordering::Relaxed);
+    let mut shutdown_rx = shutdown_rx.clone();
+    let give_up = async {
+        let _ = shutdown_rx.wait_for(|stopping| *stopping).await;
+        tokio::time::sleep(TCP_SHUTDOWN_DRAIN_TIMEOUT).await;
+    };
+    tokio::pin!(give_up);
+    let mut sent = 0;
+    for item in ready.iter() {
+        let enqueue = state.destinations.enqueue_preencoded_backpressured(
+            item.dest_idx,
+            item.batch.clone(),
+            item.batch_uid,
+        );
+        tokio::select! {
+            biased;
+            _ = enqueue => sent += 1,
+            () = &mut give_up => break,
+        }
+    }
+    ready.drain(..sent);
+}
+
+/// Keep batches that were not handed over: in the WAL or dead letter store of their destination if
+/// it has one, and otherwise count them as dropped.
+pub(crate) async fn persist_direct_batches(
+    ready: &mut Vec<crate::direct_path::ReadyDirectBatch>,
+    state: &crate::direct_path::DirectLogState,
+) {
+    for item in ready.drain(..) {
+        state
+            .destinations
+            .persist_preencoded(item.dest_idx, item.batch, item.batch_uid)
+            .await;
     }
 }
 

@@ -10,6 +10,9 @@ use hallow::pii::PiiConfig;
 use hallow::server;
 use hallow::sources::{HttpIntakeConfig, OtlpLogBatchEncoder, SyslogSourceConfig};
 use hallow::stateful::decode_clickhouse_row_binary;
+use hallow::wire::{
+    read_len_delimited, read_tag, scan_export_logs_request, scan_kv_raw, skip_field,
+};
 use http::{Method, Request, Response, StatusCode};
 use http_body_util::{BodyExt, Full};
 use hyper::body::Incoming;
@@ -19,7 +22,9 @@ use hyper_util::client::legacy::connect::HttpConnector;
 use hyper_util::rt::{TokioExecutor, TokioIo};
 use hyper_util::server::conn::auto::Builder as AutoServerBuilder;
 use std::convert::Infallible;
+use std::fmt::Write as _;
 use std::net::SocketAddr;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU16, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -254,21 +259,20 @@ fn parse_clickhouse_rows(batches: &[(String, Vec<u8>)], format: &str) -> Vec<Str
     rows.map(|row| format!("{row:?}")).collect()
 }
 
-async fn run_syslog_stream_scenario(
-    direct_path: bool,
+/// Every log goes to all three.
+fn to_three(
+    webhook: &MockHttpSink,
+    clickhouse: &MockHttpSink,
+    splunk: &MockHttpSink,
     clickhouse_format: &str,
-) -> (Vec<String>, Vec<String>, Vec<String>, u64) {
-    let wh_sink = MockHttpSink::start().await;
-    let ch_sink = MockHttpSink::start().await;
-    let hec_sink = MockHttpSink::start().await;
-
-    let dests = DestinationsConfig {
+) -> DestinationsConfig {
+    DestinationsConfig {
         enabled: true,
         destinations: vec![
             DestinationConfig {
                 name: "wh".to_owned(),
                 kind: DestinationKind::Webhook,
-                endpoint: format!("http://{}/logs", wh_sink.addr),
+                endpoint: format!("http://{}/logs", webhook.addr),
                 signals: vec!["logs".to_owned()],
                 batch_max_rows: 1,
                 ..Default::default()
@@ -276,7 +280,7 @@ async fn run_syslog_stream_scenario(
             DestinationConfig {
                 name: "ch".to_owned(),
                 kind: DestinationKind::Clickhouse,
-                endpoint: format!("http://{}", ch_sink.addr),
+                endpoint: format!("http://{}", clickhouse.addr),
                 format: clickhouse_format.to_owned(),
                 signals: vec!["logs".to_owned()],
                 batch_max_rows: 1,
@@ -285,7 +289,7 @@ async fn run_syslog_stream_scenario(
             DestinationConfig {
                 name: "hec".to_owned(),
                 kind: DestinationKind::SplunkHec,
-                endpoint: format!("http://{}", hec_sink.addr),
+                endpoint: format!("http://{}", splunk.addr),
                 signals: vec!["logs".to_owned()],
                 index: "idx-${severity}".to_owned(),
                 batch_max_rows: 1,
@@ -300,8 +304,18 @@ async fn run_syslog_stream_scenario(
             pool_mode: "fanout".to_owned(),
             final_route: true,
         }],
-    };
+    }
+}
 
+async fn run_syslog_stream_scenario(
+    direct_path: bool,
+    clickhouse_format: &str,
+) -> (Vec<String>, Vec<String>, Vec<String>, u64) {
+    let wh_sink = MockHttpSink::start().await;
+    let ch_sink = MockHttpSink::start().await;
+    let hec_sink = MockHttpSink::start().await;
+
+    let dests = to_three(&wh_sink, &ch_sink, &hec_sink, clickhouse_format);
     let cfg = base_server_config(direct_path, dests);
     let running = server::start(cfg).await.unwrap();
     let active_metric = running.metrics.direct_path_active.load(Ordering::Relaxed);
@@ -1610,4 +1624,392 @@ async fn a_request_that_grows_a_lot_arrives_once_or_not_at_all() {
     arrived.dedup();
     assert_eq!(arrived.len(), 3 * LOGS);
     sink.abort();
+}
+
+/// Logs of a pod, of a Docker container and of a program without containers.
+fn write_log_files(root: &Path) -> Vec<String> {
+    let mut cri = Vec::new();
+    for line in [
+        "00.123456789Z stdout F started",
+        "01Z stderr F user=alice@example.com ssn=123-45-6789",
+        "02Z stdout P first half 4111-1111-",
+        "02.5Z stderr F between the halves",
+        "03Z stdout F 1111-1111 second half",
+        "04Z stdout F ",
+        "05Z stdout F",
+        "06Z stdout F \"quoted\" \\path\tctrl=\0\u{8}\u{c} \u{e9}\u{1f600}",
+        "07Z stdout F with a carriage return\r",
+        r#"08Z stdout F {"level":"error","msg":"as JSON","to":"bob@corp.io"}"#,
+        "09Z stdout F level=warn disk almost full",
+        "10.25+02:00 stdout F other time zone",
+        "11Z stdout F:tag tagged",
+    ] {
+        cri.extend_from_slice(b"2026-04-12T10:00:");
+        cri.extend_from_slice(line.as_bytes());
+        cri.push(b'\n');
+    }
+    cri.extend_from_slice(b"2026-04-12T10:00:12Z stdout F bad=\xff\xfe end\n");
+    cri.extend_from_slice(b"no-time: not from the runtime\n");
+    cri.extend_from_slice(b"2026-04-12T10:00:13Z stdout F ");
+    cri.extend_from_slice("z".repeat(24_000).as_bytes());
+    cri.extend_from_slice(b" bob@corp.io\n");
+
+    let docker = [
+        r#"{"log":"hello alice@example.com\n","stream":"stdout","time":"2026-04-12T10:01:00.5Z"}"#,
+        r#"{"log":"one ","stream":"stderr","time":"2026-04-12T10:01:01Z"}"#,
+        r#"{"log":"line\n","stream":"stderr","time":"2026-04-12T10:01:02Z"}"#,
+        r#"{"log":"tab\t\"quoted\" \u00e9\u0001\n","stream":"stdout","time":"2026-04-12T10:01:03Z"}"#,
+        "",
+    ]
+    .join("\n");
+    let plain = "no-time: first\n\nno-time: ERROR card 4111-1111-1111-1111\r\nno-time: last\n";
+
+    [
+        (
+            "var/log/pods/shop_checkout-7d9f_0f3a1c52-1111-2222-3333-444455556666/app/0.log",
+            cri.as_slice(),
+        ),
+        ("docker/abc-json.log", docker.as_bytes()),
+        // Personal data can be in the name of a file too.
+        ("plain/carol@example.com.log", plain.as_bytes()),
+    ]
+    .map(|(path, content)| {
+        let path = root.join(path);
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(&path, content).unwrap();
+        path.to_string_lossy().into_owned()
+    })
+    .to_vec()
+}
+
+fn new_test_dir(name: &str) -> PathBuf {
+    let dir = std::env::temp_dir().join(format!("hallow-{name}-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    dir
+}
+
+/// Sorted, and without the numbers of logs that have no time: these get the time when they were
+/// read, which is not the same in two runs.
+fn sorted_without_read_time(records: &[String]) -> Vec<String> {
+    let mut records: Vec<String> = records
+        .iter()
+        .map(|record| {
+            if !record.contains("no-time") {
+                return record.clone();
+            }
+            let is_number = |c: char| c.is_ascii_digit() || c == '.';
+            let words: Vec<&str> = record.split(is_number).filter(|w| !w.is_empty()).collect();
+            words.join("#")
+        })
+        .collect();
+    records.sort();
+    records
+}
+
+/// The logs that an OTLP destination got, as text.
+fn parse_otlp_records(batches: &[(String, Vec<u8>)]) -> Vec<String> {
+    let text = |bytes: &[u8]| String::from_utf8_lossy(bytes).into_owned();
+    let mut out = Vec::new();
+    for (uri, raw) in batches {
+        assert_eq!(uri, "/v1/logs");
+        scan_export_logs_request(raw, |log| {
+            let mut record = format!(
+                "{} {} {} {} {:?} {:?} {:?}",
+                log.time_unix_nano,
+                log.severity_number,
+                text(log.severity_text),
+                text(log.service_name),
+                text(log.raw_resource),
+                text(log.raw_scope),
+                text(log.body),
+            );
+            let mut pos = 0;
+            while pos < log.raw_log_record.len() {
+                let (field, wire_type) = read_tag(log.raw_log_record, &mut pos).unwrap();
+                if field == 6 {
+                    let attribute = read_len_delimited(log.raw_log_record, &mut pos).unwrap();
+                    let (key, value) = scan_kv_raw(attribute, 1).unwrap();
+                    write!(record, " {}={:?}", text(key), text(value)).unwrap();
+                } else {
+                    skip_field(log.raw_log_record, &mut pos, wire_type).unwrap();
+                }
+            }
+            out.push(record);
+        })
+        .unwrap();
+    }
+    out
+}
+
+fn files_config(
+    direct_path: bool,
+    destinations: DestinationsConfig,
+    paths: &[String],
+) -> HallowConfig {
+    let mut cfg = base_server_config(direct_path, destinations);
+    cfg.sources.files.enabled = true;
+    cfg.sources.files.paths = paths.to_vec();
+    cfg.sources.files.poll_interval_ms = 10;
+    cfg.sources.files.batch_max_lines = 4;
+    cfg
+}
+
+const PRIVATE: [&str; 5] = [
+    "alice@",
+    "bob@",
+    "plain/carol@",
+    "123-45-6789",
+    "4111-1111-1111",
+];
+
+#[tokio::test]
+async fn logs_from_files_are_the_same_on_both_paths() {
+    let root = new_test_dir("direct-files");
+    let paths = write_log_files(&root);
+    for format in ["json_each_row", "row_binary"] {
+        let mut runs = Vec::new();
+        for direct_path in [true, false] {
+            let sinks = [
+                MockHttpSink::start().await,
+                MockHttpSink::start().await,
+                MockHttpSink::start().await,
+            ];
+            let destinations = to_three(&sinks[0], &sinks[1], &sinks[2], format);
+            let running = server::start(files_config(direct_path, destinations, &paths))
+                .await
+                .unwrap();
+            assert_eq!(
+                running.metrics.direct_path_active.load(Ordering::Relaxed),
+                u64::from(direct_path)
+            );
+            let arrived = || {
+                [
+                    parse_webhook_records(&sinks[0].take_bodies()),
+                    parse_clickhouse_rows(&sinks[1].take_bodies(), format),
+                    parse_ndjson_lines(&sinks[2].take_bodies())
+                        .iter()
+                        .map(|line| strip_splunk_event_id(line))
+                        .collect(),
+                ]
+            };
+            wait_until("all logs", || arrived().iter().all(|logs| logs.len() >= 20)).await;
+            // Any log that is sent twice has arrived by then.
+            tokio::time::sleep(Duration::from_millis(300)).await;
+            running.shutdown().await;
+            runs.push(arrived().map(|logs| sorted_without_read_time(&logs)));
+            for sink in sinks {
+                sink.abort();
+            }
+        }
+        for (i, name) in ["webhook", "clickhouse", "splunk"].iter().enumerate() {
+            assert_eq!(runs[0][i], runs[1][i], "{name} {format}");
+            assert_eq!(runs[0][i].len(), 20, "{name} {format}");
+            let all = runs[0][i].concat();
+            for private in PRIVATE {
+                assert!(!all.contains(private), "{name} {format} {private}");
+            }
+        }
+    }
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+#[tokio::test]
+async fn otlp_logs_from_files_are_the_same_on_both_paths() {
+    let root = new_test_dir("direct-files-otlp");
+    let paths = write_log_files(&root);
+    let mut runs = Vec::new();
+    for direct_path in [true, false] {
+        let sink = MockHttpSink::start().await;
+        let out = DestinationConfig {
+            kind: DestinationKind::OtlpHttp,
+            endpoint: format!("http://{}", sink.addr),
+            compression: "none".to_owned(),
+            ..one_webhook(&sink)
+        };
+        let running = server::start(files_config(direct_path, to_one(out), &paths))
+            .await
+            .unwrap();
+        assert_eq!(
+            running.metrics.direct_path_active.load(Ordering::Relaxed),
+            u64::from(direct_path)
+        );
+        // Other sources keep the standard path when the destination is OTLP.
+        let mut client = TcpStream::connect(running.source_addrs.syslog_tcp.unwrap())
+            .await
+            .unwrap();
+        client
+            .write_all(b"<134>1 2026-04-12T10:00:00Z h1 app 1 - - from syslog\n")
+            .await
+            .unwrap();
+        client.shutdown().await.unwrap();
+        let arrived = || parse_otlp_records(&sink.take_bodies());
+        wait_until("all logs", || arrived().len() >= 21).await;
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        running.shutdown().await;
+        runs.push(sorted_without_read_time(&arrived()));
+        sink.abort();
+    }
+    assert_eq!(runs[0], runs[1]);
+    assert_eq!(runs[0].len(), 21);
+    let all = runs[0].concat();
+    assert!(all.contains("k8s.pod.name") && all.contains("checkout-7d9f"));
+    for private in PRIVATE {
+        assert!(!all.contains(private), "{private}");
+    }
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+/// How often each of the numbers up to `count` is in a log that ends with it.
+fn times_arrived(records: &[String], count: usize) -> Vec<usize> {
+    let mut times = vec![0; count];
+    for record in records {
+        let (_, number) = record.split_once("number ").unwrap();
+        let end = number.find(|c: char| !c.is_ascii_digit()).unwrap();
+        times[number[..end].parse::<usize>().unwrap()] += 1;
+    }
+    times
+}
+
+#[tokio::test]
+async fn a_refused_otlp_batch_is_split_so_the_other_logs_arrive() {
+    const LOGS: usize = 3000;
+    let root = new_test_dir("direct-files-split");
+    for too_large in [false, true] {
+        let sink = MockHttpSink::start().await;
+        if too_large {
+            sink.max_body.store(100_000, Ordering::Relaxed);
+        }
+        // Two files, so that a batch has more than one group.
+        let paths = ["a.log", "b.log"].map(|name| {
+            let mut text = String::new();
+            for i in (0..LOGS).filter(|i| (i % 2 == 0) == (name == "a.log")) {
+                let word = if i == 777 && !too_large {
+                    POISON
+                } else {
+                    "fine"
+                };
+                writeln!(text, "{word} number {i}, {}", "x".repeat(i % 300)).unwrap();
+            }
+            let path = root.join(format!("{too_large}-{name}"));
+            std::fs::write(&path, text).unwrap();
+            path.to_string_lossy().into_owned()
+        });
+        let out = DestinationConfig {
+            kind: DestinationKind::OtlpHttp,
+            endpoint: format!("http://{}", sink.addr),
+            compression: "none".to_owned(),
+            quarantine_dir: root.join("quarantine").to_string_lossy().into_owned(),
+            ..one_webhook(&sink)
+        };
+        let running = server::start(files_config(true, to_one(out), &paths))
+            .await
+            .unwrap();
+        let metrics = running.current_destination_metrics();
+        let out = &metrics.per_dest[0].2;
+        let counts = || {
+            [
+                &out.events_sent,
+                &out.quarantined_events,
+                &out.dropped_events,
+            ]
+            .map(|n| usize::try_from(n.load(Ordering::Relaxed)).unwrap())
+        };
+        wait_until("all logs", || counts().iter().sum::<usize>() >= LOGS).await;
+        running.shutdown().await;
+        let [sent, refused, dropped] = counts();
+        assert_eq!((sent + refused, dropped), (LOGS, 0));
+        let times = times_arrived(&parse_otlp_records(&sink.take_bodies()), LOGS);
+        assert_eq!(times.iter().sum::<usize>(), sent);
+        assert!(times.iter().all(|times| *times <= 1));
+        if too_large {
+            assert_eq!(refused, 0);
+        } else {
+            assert!((1..=256).contains(&refused), "{refused}");
+            assert_eq!(times[777], 0);
+        }
+        sink.abort();
+    }
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+#[tokio::test]
+async fn a_reload_while_files_are_written_loses_and_repeats_nothing() {
+    for checkpoint in ["checkpoint.json", ""] {
+        reload_while_files_are_written(checkpoint).await;
+    }
+}
+
+async fn reload_while_files_are_written(checkpoint: &str) {
+    const PER_STEP: usize = 2000;
+    const STEPS: usize = 8;
+    let sink = MockHttpSink::start().await;
+    let root = new_test_dir("direct-files-reload");
+    let path = root.join("app.log");
+    std::fs::write(&path, "").unwrap();
+    let checkpoint = match checkpoint {
+        "" => String::new(),
+        name => root.join(name).to_string_lossy().into_owned(),
+    };
+    let config = |step: usize| {
+        let (direct_path, poll_interval_ms) = (step.is_multiple_of(2), 5 + step / 2);
+        let toml = format!(
+            r#"
+ingress = {{ grpc_addr = "127.0.0.1:0", http_addr = "127.0.0.1:0", admin_addr = "127.0.0.1:0", engine_shards = 2, reuse_port = false, pin_shard_cores = false }}
+arena.enabled = false
+red_metrics.enabled = false
+hot_export.enabled = false
+cold_tap.enabled = false
+cardinality.enabled = false
+logs = {{ enabled = false, direct_path = {direct_path} }}
+
+[sources.files]
+enabled = true
+paths = ["{0}/app.log"]
+checkpoint_path = "{checkpoint}"
+poll_interval_ms = {poll_interval_ms}
+
+[destinations]
+enabled = true
+
+[[destinations.destinations]]
+name = "out"
+kind = "webhook"
+endpoint = "http://{1}/logs"
+signals = ["logs"]
+"#,
+            root.display(),
+            sink.addr
+        );
+        toml
+    };
+    let first = HallowConfig::from_toml_str(&config(0)).unwrap();
+    let running = server::start(first).await.unwrap();
+    let mut log = std::fs::File::options().append(true).open(&path).unwrap();
+    // Each reload changes the path, and every second one the settings of the source too.
+    for step in 0..STEPS {
+        for part in 0..10 {
+            let first = step * PER_STEP + part * PER_STEP / 10;
+            let mut text = String::new();
+            for i in first..first + PER_STEP / 10 {
+                writeln!(text, "number {i}, {}", "x".repeat(100)).unwrap();
+            }
+            std::io::Write::write_all(&mut log, text.as_bytes()).unwrap();
+            tokio::time::sleep(Duration::from_millis(3)).await;
+        }
+        running.reload_from_toml(&config(step + 1)).unwrap();
+    }
+    let arrived = || parse_webhook_records(&sink.take_bodies());
+    wait_until("all logs", || arrived().len() >= STEPS * PER_STEP).await;
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    running.shutdown().await;
+    let times = times_arrived(&arrived(), STEPS * PER_STEP);
+    assert_eq!(times.iter().filter(|times| **times == 0).count(), 0, "lost");
+    assert_eq!(
+        times.iter().filter(|times| **times > 1).count(),
+        0,
+        "repeated"
+    );
+    sink.abort();
+    let _ = std::fs::remove_dir_all(&root);
 }

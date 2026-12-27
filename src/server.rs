@@ -1366,19 +1366,12 @@ impl ConfigReloader {
         ));
         self.metrics
             .direct_path_active
-            .store(u64::from(next_direct.is_active()), Ordering::Relaxed);
+            .store(u64::from(next_direct.takes_files()), Ordering::Relaxed);
         obslog::log_event(
             LogLevel::Info,
             "log_path_selected",
             &[
-                (
-                    "path",
-                    if next_direct.is_active() {
-                        "direct"
-                    } else {
-                        "standard"
-                    },
-                ),
+                ("path", next_direct.path_name()),
                 ("reason", next_direct.decision.reason()),
             ],
         );
@@ -2489,19 +2482,12 @@ async fn start_with_config_path_inner(
     ));
     metrics
         .direct_path_active
-        .store(u64::from(initial_direct.is_active()), Ordering::Relaxed);
+        .store(u64::from(initial_direct.takes_files()), Ordering::Relaxed);
     obslog::log_event(
         LogLevel::Info,
         "log_path_selected",
         &[
-            (
-                "path",
-                if initial_direct.is_active() {
-                    "direct"
-                } else {
-                    "standard"
-                },
-            ),
+            ("path", initial_direct.path_name()),
             ("reason", initial_direct.decision.reason()),
         ],
     );

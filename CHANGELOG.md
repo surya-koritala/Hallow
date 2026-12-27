@@ -30,7 +30,14 @@ All notable changes to **Hallow** are documented in this file.
 - **Clarified `v0.19.0` Ceiling B Test Receiver (`benchmarks/results/v0.19-scale-and-chaos-proof.md`, `docs-site/`):** Documented that the `2.23M ev/s` Ceiling B run sent ClickHouse `RowBinary` wire format to a multi-threaded C HTTP/1.1 test server (`fast_http_sink`) rather than a real ClickHouse database instance, and removed "zero mocks" from Section 1 (real ClickHouse `25.1` database verification remains in Section 3).
 - **Added Sizing Calculator Warning (`docs-site/src/pages/SizingCalculatorPage.tsx`):** Added an explicit warning that current vCPU and ingest-based `$/TB` sizing estimates derive from the `v0.15.0` 1M-event ingest burst (~160 B events) and will be updated to sustained `delivered_eps` after the new multi-size benchmark suite runs.
 
+### Fixed (Logs from Files and Kubernetes)
+- **Rotated and deleted files are read to their end (`src/sources/tail.rs`):** When a log file was rotated or deleted, lines that had not been read yet were lost, also when that happened while Hallow was stopped. A renamed file could be sent twice.
+- **A full queue no longer drops logs from files:** The reader now waits until there is room, and the logs stay in the file until then.
+- **Very long lines:** A line of more than 1 MB stopped its file for good. It is now sent in parts.
+- **Reload:** After a change to `[sources.files]`, some logs could be sent twice, and without a `checkpoint_path` all files were read again. The new settings now go on where the old ones stopped.
+
 ### Performance
+- **Faster logs from files and Kubernetes (`src/sources/tail.rs`):** Files now use the direct log path too, with several threads for one large file. This also works with `otlp_http` destinations.
 - **Direct log path (`src/direct_path.rs`, `src/byte_marks.rs`, `[logs] direct_path`):** Logs from syslog, OTLP and Splunk HEC are now read, masked and written in one pass when every active feature supports it. The output is byte for byte the same as before. It is on by default and used when log folding (`[logs] enabled`), `hot_export` and `cold_tap` are off, there are no pipelines or custom masking rules, and logs go to `webhook`, `splunk_hec` or `clickhouse` (`json_each_row` or `row_binary`) destinations. Set `direct_path = false` to turn it off.
 - **Batches kept on disk by the direct path** are stored already encoded, without the address of the destination. Older versions cannot read them, so let the disk buffer empty and replay the dead letter store before going back to an older version. Do the same before you change the `kind` of a destination.
 - **Faster masking (`src/pii.rs`):** All built-in detectors now look for candidates in one pass, and card numbers and e-mail addresses are checked before the regex runs. This speeds up every path, not only the direct one.

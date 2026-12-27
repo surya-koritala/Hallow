@@ -11,8 +11,8 @@ use crate::io_uring_transport::{
     UdpWorkerEvent, spawn_tcp_stream_ingress_backpressured, spawn_udp_per_worker_ingress,
 };
 use crate::sources::{
-    OtlpLogBatchEncoder, SourceMetrics, SourceSink, TCP_SHUTDOWN_DRAIN_TIMEOUT, bind_source_tcp,
-    bind_source_udp, send_logs_blocking_until_shutdown,
+    OtlpLogBatchEncoder, SourceMetrics, SourceSink, bind_source_tcp, bind_source_udp,
+    hand_over_direct_batches, persist_direct_batches, send_logs_blocking_until_shutdown,
 };
 use crate::tape::{EventKind, EventTape, FieldValue, parse_syslog_into};
 use crate::tls::ReloadableServerTls;
@@ -948,54 +948,15 @@ async fn deliver_direct_batches(
     runtime_metrics: &Arc<crate::server::RuntimeMetrics>,
     shutdown_rx: &watch::Receiver<bool>,
 ) {
-    if input_records > 0 {
-        source_metrics
-            .syslog_events
-            .fetch_add(input_records, Ordering::Relaxed);
-        runtime_metrics
-            .logs_ingested
-            .fetch_add(input_records, Ordering::Relaxed);
-        runtime_metrics
-            .logs_emitted_immediate
-            .fetch_add(input_records, Ordering::Relaxed);
-    }
-    runtime_metrics
-        .requests_accepted
-        .fetch_add(ready.len() as u64, Ordering::Relaxed);
-    let mut shutdown_rx = shutdown_rx.clone();
-    let give_up = async {
-        let _ = shutdown_rx.wait_for(|stopping| *stopping).await;
-        tokio::time::sleep(TCP_SHUTDOWN_DRAIN_TIMEOUT).await;
-    };
-    tokio::pin!(give_up);
-    let mut waiting = true;
-    for ReadyDirectBatch {
-        dest_idx,
-        batch,
-        batch_uid,
-    } in ready.drain(..)
-    {
-        if waiting {
-            let sent = state.destinations.enqueue_preencoded_backpressured(
-                dest_idx,
-                batch.clone(),
-                batch_uid,
-            );
-            tokio::select! {
-                biased;
-                _ = sent => continue,
-                () = &mut give_up => waiting = false,
-            }
-        }
-        state
-            .destinations
-            .persist_preencoded(dest_idx, batch, batch_uid)
-            .await;
-    }
+    source_metrics
+        .syslog_events
+        .fetch_add(input_records, Ordering::Relaxed);
+    hand_over_direct_batches(ready, input_records, state, runtime_metrics, shutdown_rx).await;
+    persist_direct_batches(ready, state).await;
 }
 
 /// Resolves when a reload has put another state in place.
-async fn state_replaced(ctx: Option<&mut DirectLogContext>) {
+pub(super) async fn state_replaced(ctx: Option<&mut DirectLogContext>) {
     if let Some(ctx) = ctx
         && ctx.state_rx.changed().await.is_ok()
     {

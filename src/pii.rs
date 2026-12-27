@@ -650,6 +650,27 @@ impl PiiFirewall {
         res
     }
 
+    /// The value of a field with everything personal masked, or nothing when the field has to go.
+    pub(crate) fn mask_field<'a>(
+        &self,
+        key: &[u8],
+        value: &'a [u8],
+        cache: &mut PiiCache,
+    ) -> Option<Cow<'a, [u8]>> {
+        if !self.enabled || self.skip_fields.iter().any(|skip| skip.as_slice() == key) {
+            return Some(Cow::Borrowed(value));
+        }
+        let mut masked = Vec::new();
+        let res = self.redact_uncounted(value, &mut masked, &mut cache.scan);
+        cache.tally.fields += 1;
+        cache.tally.count(&res);
+        match res {
+            RedactOutcome::Clean(value) => Some(value),
+            RedactOutcome::Redacted { .. } => Some(Cow::Owned(masked)),
+            RedactOutcome::DropField => None,
+        }
+    }
+
     /// Add what `cache` counted to the shared metrics. Every core writes to these, so doing it for
     /// each log makes the cores wait for each other.
     pub(crate) fn flush_tally(&self, cache: &mut PiiCache) {
