@@ -1,7 +1,7 @@
 //! Pure-safe Syslog source supporting UDP, TCP, and TLS/mTLS with automatic RFC 6587
 //! octet-counting (`<LEN> <MSG>`) and newline framing detection plus RFC 5424 / RFC 3164 parsing.
 
-use crate::byte_marks::{ByteMarks, NEWLINE};
+use crate::byte_marks::ByteMarks;
 use crate::config::ServerTlsConfig;
 use crate::direct_path::{
     DirectBatchSession, DirectLogContext, DirectLogState, LogText, ReadyDirectBatch,
@@ -130,23 +130,21 @@ impl SyslogStreamFramer {
 
     /// [`Self::scan_frames`] for text without marks.
     fn scan_text(data: &[u8], max_line_bytes: usize, on_frame: &mut impl FnMut(&[u8])) -> usize {
-        Self::scan_frames(
-            data,
-            max_line_bytes,
-            |from| memchr(b'\n', &data[from..]).map(|at| from + at),
-            |frame| on_frame(&data[frame]),
-        )
+        struct Plain<'a, F>(&'a [u8], F);
+        impl<F: FnMut(&[u8])> FrameScan for Plain<'_, F> {
+            fn next_line_end(&mut self, from: usize) -> Option<usize> {
+                memchr(b'\n', &self.0[from..]).map(|at| from + at)
+            }
+            fn on_frame(&mut self, frame: Range<usize>) {
+                (self.1)(&self.0[frame]);
+            }
+        }
+        Self::scan_frames(data, max_line_bytes, &mut Plain(data, on_frame))
     }
 
     /// Find every complete message in `data` and return how many bytes are done.
-    /// `next_line_end` gives the first line end at or after a position.
     #[inline]
-    fn scan_frames(
-        data: &[u8],
-        max_line_bytes: usize,
-        next_line_end: impl Fn(usize) -> Option<usize>,
-        mut on_frame: impl FnMut(Range<usize>),
-    ) -> usize {
+    fn scan_frames(data: &[u8], max_line_bytes: usize, scan: &mut impl FrameScan) -> usize {
         let mut pos = 0usize;
         while pos < data.len() {
             if matches!(data[pos], b'\r' | b'\n') {
@@ -160,7 +158,7 @@ impl SyslogStreamFramer {
             {
                 if msg_len == 0 || msg_len > max_line_bytes {
                     // Reject absurd/hostile length prefix by falling back to next newline.
-                    if let Some(line_end) = next_line_end(pos) {
+                    if let Some(line_end) = scan.next_line_end(pos) {
                         pos = line_end + 1;
                         continue;
                     }
@@ -171,22 +169,22 @@ impl SyslogStreamFramer {
                 if data.len() < end {
                     break; // wait for more TCP bytes
                 }
-                on_frame(start..end);
+                scan.on_frame(start..end);
                 pos = end;
                 continue;
             }
 
             // Newline-delimited framing (`\n` or `\r\n`).
-            if let Some(line_end) = next_line_end(pos) {
+            if let Some(line_end) = scan.next_line_end(pos) {
                 let end = line_end - usize::from(data[line_end - 1] == b'\r');
-                on_frame(pos..end.min(pos + max_line_bytes));
+                scan.on_frame(pos..end.min(pos + max_line_bytes));
                 pos = line_end + 1;
                 continue;
             }
 
             // Guard against unbounded single line without newline.
             if data.len() - pos > max_line_bytes {
-                on_frame(pos..pos + max_line_bytes);
+                scan.on_frame(pos..pos + max_line_bytes);
                 return data.len();
             }
             break;
@@ -208,6 +206,32 @@ impl SyslogStreamFramer {
     }
 }
 
+/// What [`SyslogStreamFramer::scan_frames`] needs from the text it scans.
+trait FrameScan {
+    /// The first line end at or after `from`.
+    fn next_line_end(&mut self, from: usize) -> Option<usize>;
+    fn on_frame(&mut self, frame: Range<usize>);
+}
+
+/// Text that is marked while it is scanned.
+struct MarkedScan<'a, F> {
+    data: &'a [u8],
+    marks: &'a mut ByteMarks,
+    on_frame: F,
+}
+
+impl<F: FnMut(LogText<'_>)> FrameScan for MarkedScan<'_, F> {
+    #[inline]
+    fn next_line_end(&mut self, from: usize) -> Option<usize> {
+        self.marks.next_line_end(self.data, from)
+    }
+    #[inline]
+    fn on_frame(&mut self, frame: Range<usize>) {
+        self.marks.cover(self.data, frame.end);
+        (self.on_frame)(LogText::marked(self.data, frame, self.marks));
+    }
+}
+
 /// Most bytes taken from a connection in one read. Quiet connections stay at `MIN_READ_BYTES`.
 const MAX_READ_BYTES: usize = 128 * 1024;
 const MIN_READ_BYTES: usize = 16 * 1024;
@@ -220,8 +244,6 @@ struct FrameReader {
     read: usize,
     max_line_bytes: usize,
     marks: ByteMarks,
-    /// Bytes of `buf` that `marks` are up to date for.
-    marked: usize,
 }
 
 impl FrameReader {
@@ -232,7 +254,6 @@ impl FrameReader {
             read: MIN_READ_BYTES,
             max_line_bytes: max_line_bytes.max(256),
             marks: ByteMarks::default(),
-            marked: 0,
         }
     }
 
@@ -251,23 +272,19 @@ impl FrameReader {
         let data = &self.buf[..self.have];
         let used = SyslogStreamFramer::scan_text(data, self.max_line_bytes, &mut on_frame);
         self.done(used);
-        self.marked = 0;
     }
 
-    /// Same as [`Self::frames`], but marks the new bytes first and passes the marks on.
-    fn marked_frames<F: FnMut(LogText<'_>)>(&mut self, n: usize, mut on_frame: F) {
+    /// Same as [`Self::frames`], but marks the text and passes the marks on.
+    fn marked_frames<F: FnMut(LogText<'_>)>(&mut self, n: usize, on_frame: F) {
         self.received(n);
         let data = &self.buf[..self.have];
-        self.marks.update(data, self.marked);
-        let marks = &self.marks;
-        let used = SyslogStreamFramer::scan_frames(
+        let mut scan = MarkedScan {
             data,
-            self.max_line_bytes,
-            |from| marks.next::<NEWLINE>(from, data.len()),
-            |frame| on_frame(LogText::marked(data, frame, marks)),
-        );
+            marks: &mut self.marks,
+            on_frame,
+        };
+        let used = SyslogStreamFramer::scan_frames(data, self.max_line_bytes, &mut scan);
         self.done(used);
-        self.marked = if used == 0 { self.have } else { 0 };
     }
 
     fn received(&mut self, n: usize) {
@@ -281,6 +298,7 @@ impl FrameReader {
     fn done(&mut self, used: usize) {
         self.buf.copy_within(used..self.have, 0);
         self.have -= used;
+        self.marks.keep(if used == 0 { self.have } else { 0 });
     }
 
     /// Pass on a last message that has no line end.

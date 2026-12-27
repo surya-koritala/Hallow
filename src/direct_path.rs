@@ -970,8 +970,40 @@ fn separator_mask(src: &[u8]) -> u64 {
     })
 }
 
-#[inline]
-fn next_ws_token<'a>(src: &'a [u8], pos: &mut usize, separators: u128) -> Option<&'a [u8]> {
+/// Where the words of a message end.
+#[derive(Clone, Copy)]
+enum Separators<'a> {
+    /// Marks, and where the message starts in them.
+    Marked(&'a ByteMarks, usize),
+    /// One bit for each of the first 64 bytes.
+    Near(u64),
+}
+
+impl Separators<'_> {
+    /// First space, tab or line end in `src[start..]`, or the end of `src`.
+    #[inline(always)]
+    #[allow(clippy::inline_always)]
+    fn word_end(self, src: &[u8], start: usize) -> usize {
+        let hit = match self {
+            Self::Marked(marks, at) => marks
+                .next::<SEPARATOR>(at + start, at + src.len())
+                .map(|hit| hit - at),
+            Self::Near(bits) if start < 64 && bits >> start != 0 => {
+                Some(start + (bits >> start).trailing_zeros() as usize)
+            }
+            Self::Near(_) => memchr3(b' ', b'\t', b'\n', &src[start..]).map(|hit| start + hit),
+        };
+        hit.unwrap_or(src.len())
+    }
+}
+
+#[inline(always)]
+#[allow(clippy::inline_always)]
+fn next_ws_token<'a>(
+    src: &'a [u8],
+    pos: &mut usize,
+    separators: Separators<'_>,
+) -> Option<&'a [u8]> {
     while *pos < src.len() && src[*pos] == b' ' {
         *pos += 1;
     }
@@ -979,14 +1011,7 @@ fn next_ws_token<'a>(src: &'a [u8], pos: &mut usize, separators: u128) -> Option
         return None;
     }
     let start = *pos;
-    let near = if start < 128 { separators >> start } else { 0 };
-    let len = if near != 0 {
-        // (the marks go on after the end of the message)
-        (near.trailing_zeros() as usize).min(src.len() - start)
-    } else {
-        memchr3(b' ', b'\t', b'\n', &src[start..]).unwrap_or(src.len() - start)
-    };
-    *pos = start + len;
+    *pos = separators.word_end(src, start);
     Some(&src[start..*pos])
 }
 
@@ -1051,7 +1076,9 @@ pub fn parse_syslog_direct<'a>(
     parse_syslog_text(LogText::unmarked(raw), default_service, day_cache)
 }
 
-#[allow(clippy::too_many_lines)]
+// Copying the parsed record between calls would cost more than parsing it.
+#[inline(always)]
+#[allow(clippy::inline_always, clippy::too_many_lines)]
 fn parse_syslog_text<'a>(
     raw: LogText<'a>,
     default_service: &'a [u8],
@@ -1135,10 +1162,9 @@ fn parse_syslog_text<'a>(
     let otlp_sev = syslog_severity_to_otlp((pri & 0x07) as u8);
     let sev_text = syslog_otlp_sev_text(otlp_sev);
     let rest = &line[close + 1..];
-    // Bits past the ones known here are 0, and then the text itself is searched.
     let separators = match raw.marks {
-        Some((marks, at)) => marks.window::<SEPARATOR>(at) >> (close + 1),
-        None => u128::from(separator_mask(rest)),
+        Some((marks, at)) => Separators::Marked(marks, at + close + 1),
+        None => Separators::Near(separator_mask(rest)),
     };
 
     // RFC 5424: "<PRI><digit> ..."
@@ -1893,6 +1919,8 @@ impl DirectBatchSession {
     }
 
     /// `body` is `rec.body`, with marks if it has any.
+    #[inline(always)]
+    #[allow(clippy::inline_always)]
     fn push_with_body(
         &mut self,
         rec: &DirectLogRecord<'_>,
@@ -3364,7 +3392,7 @@ final_route = true
                 data.extend_from_slice(body);
                 data.extend_from_slice(b"\"@");
                 let mut marks = ByteMarks::default();
-                marks.update(&data, 0);
+                marks.cover(&data, data.len());
                 for body in [
                     LogText::unmarked(body),
                     LogText::marked(&data, 61..61 + body.len(), &marks),

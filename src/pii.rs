@@ -27,6 +27,7 @@ use std::borrow::Cow;
 use std::fmt::{self, Write as _};
 use std::ops::Range;
 use std::sync::atomic::{AtomicU64, Ordering};
+use wide::u8x16;
 
 /// Compliance action applied when a PII pattern matches.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Deserialize)]
@@ -1547,6 +1548,48 @@ const fn is_jwt_char(b: u8) -> bool {
 /// (ASCII / `unicode(false)` mode) anchored on `@` at `at` with search lower bound `cursor`.
 #[inline]
 fn match_email_at(input: &[u8], cursor: usize, at: usize) -> Option<(usize, usize)> {
+    match_short_email(input, cursor, at).or_else(|| match_any_email(input, cursor, at))
+}
+
+/// The common case of [`match_any_email`], where each side of the `@` is shorter than 16 bytes,
+/// compared 16 bytes at once. `None` only means that a closer look is needed.
+#[inline]
+fn match_short_email(input: &[u8], cursor: usize, at: usize) -> Option<(usize, usize)> {
+    let classes = |text: [u8; 16]| {
+        let text = u8x16::from(text);
+        let is = |b: u8| text.simd_eq(u8x16::splat(b));
+        let from = |first: u8, count: u8, text: u8x16| {
+            (text - u8x16::splat(first)).simd_lt(u8x16::splat(count))
+        };
+        let letter = from(b'a', 26, text | u8x16::splat(0x20));
+        let dot = is(b'.');
+        let domain = letter | from(b'0', 10, text) | dot | is(b'-');
+        (letter, dot, domain, is(b'_') | is(b'%') | is(b'+'))
+    };
+    let (_, _, domain, local) = classes(*input[..at].last_chunk::<16>()?);
+    let before = ((domain | local).to_bitmask() << 16).leading_ones() as usize;
+    let start = at - before;
+    // The byte before `start` is no address byte, so a word starts there if `start` is in one.
+    if before == 16 || start < cursor || !is_ascii_word(input[start]) {
+        return None;
+    }
+
+    let after = &input[at + 1..];
+    let (letter, dot, domain, _) = classes(*after.first_chunk::<16>()?);
+    let len = domain.to_bitmask().trailing_ones();
+    let last_dot = (dot.to_bitmask() & ((1 << len) - 1)).checked_ilog2()?;
+    let ending = len - last_dot - 1;
+    let letters = (letter.to_bitmask() >> (last_dot + 1)).trailing_ones();
+    let end = len as usize;
+    (len < 16
+        && last_dot > 0
+        && (2..=12).contains(&ending)
+        && letters >= ending
+        && after[end] != b'_')
+        .then_some((start, at + 1 + end))
+}
+
+fn match_any_email(input: &[u8], cursor: usize, at: usize) -> Option<(usize, usize)> {
     let mut left = at;
     while left > cursor && is_email_local(input[left - 1]) {
         left -= 1;
@@ -2294,6 +2337,56 @@ fn hex_nibble(b: u8) -> Result<u8, PiiError> {
 mod tests {
     use super::*;
     use crate::tape::EventKind;
+
+    /// The hand-written e-mail matcher against the regex it stands for, on random text.
+    #[test]
+    fn email_matcher_finds_the_same_as_the_regex() {
+        const BYTES: &[u8] = b"abzAZ09...__%+--@@@@ /\xc3\xa9";
+        let regex = regex_automata::meta::Regex::builder()
+            .syntax(
+                regex_automata::util::syntax::Config::new()
+                    .unicode(false)
+                    .utf8(false),
+            )
+            .configure(regex_automata::meta::Config::new().utf8_empty(false))
+            .build(r"\b[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,12}\b")
+            .unwrap();
+        let mut seed = 0x2545_f491_4f6c_dd1d_u64;
+        let mut random = move |below: usize| {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            usize::try_from(seed % below as u64).unwrap()
+        };
+        let mut found = 0;
+        for round in 0..200_000 {
+            let mut text: Vec<u8> = (0..random(70))
+                .map(|_| BYTES[random(BYTES.len())])
+                .collect();
+            if round % 2 == 0 {
+                let at = random(text.len() + 1);
+                let name = &b"john.smith_9@mail-1.example.com"[random(12)..][..19];
+                text.splice(at..at, name.iter().copied());
+            }
+            let want: Vec<_> = regex
+                .find_iter(&text)
+                .map(|m| (m.start(), m.end()))
+                .collect();
+            let mut got = Vec::new();
+            let mut cursor = 0;
+            while let Some(at) = memchr(b'@', &text[cursor..]).map(|at| cursor + at) {
+                if let Some((start, end)) = match_email_at(&text, cursor, at) {
+                    got.push((start, end));
+                    cursor = end;
+                } else {
+                    cursor = at + 1;
+                }
+            }
+            found += got.len();
+            assert_eq!(got, want, "{:?}", text.escape_ascii().to_string());
+        }
+        assert!(found > 10_000, "{found}");
+    }
 
     #[test]
     fn single_pass_pii_mask_hash_ff1_drop_and_clean_fast_path() {
