@@ -81,6 +81,7 @@ struct IngressContext {
     peer_mesh: Arc<PeerMesh>,
     metrics: Arc<RuntimeMetrics>,
     capture: Arc<LiveCaptureHub>,
+    direct: DirectLogContext,
     max_req: usize,
     max_decomp: usize,
 }
@@ -2119,6 +2120,7 @@ fn build_ingress_context(
     peer_mesh: Arc<PeerMesh>,
     metrics: Arc<RuntimeMetrics>,
     capture: Arc<LiveCaptureHub>,
+    direct: DirectLogContext,
 ) -> IngressContext {
     IngressContext {
         ingest_tx,
@@ -2130,6 +2132,7 @@ fn build_ingress_context(
         peer_mesh,
         metrics,
         capture,
+        direct,
         max_req: usize::try_from(cfg.ingress.max_request_bytes.as_u64())
             .unwrap_or(16 * 1024 * 1024),
         max_decomp: usize::try_from(cfg.ingress.max_decompressed_bytes.as_u64())
@@ -2482,7 +2485,7 @@ async fn start_with_config_path_inner(
         Some(&cfg.io_uring),
         Some(Arc::clone(&io_uring_metrics)),
         Some(k8s_pods_cb),
-        Some(direct_ctx),
+        Some(direct_ctx.clone()),
     )?);
     let source_addrs = sources.addrs();
 
@@ -2517,6 +2520,7 @@ async fn start_with_config_path_inner(
         Arc::clone(&peer_mesh),
         Arc::clone(&metrics),
         Arc::clone(&capture),
+        direct_ctx,
     );
 
     let (worker_agent, worker_agent_task) = if cfg.control_plane.enabled {
@@ -3687,6 +3691,28 @@ async fn dispatch_otlp_payload(
             &ctx.metrics,
         ),
         ExportKind::Logs => {
+            if !ctx.capture.is_active() {
+                let dstate = Arc::clone(&*ctx.direct.state_rx.borrow());
+                if dstate.is_active() {
+                    if crate::direct_path::dispatch_otlp_logs_direct(
+                        &payload,
+                        &dstate,
+                        &ctx.direct.pools,
+                        &ctx.metrics,
+                    )
+                    .await
+                    {
+                        ctx.metrics
+                            .requests_accepted
+                            .fetch_add(1, Ordering::Relaxed);
+                        return DispatchOutcome::Accepted;
+                    }
+                    ctx.metrics
+                        .requests_rejected_backpressure
+                        .fetch_add(1, Ordering::Relaxed);
+                    return DispatchOutcome::Backpressure("log_ingest_queue_saturated");
+                }
+            }
             if ctx.capture.is_active() {
                 ctx.capture.tap_otlp_logs(&payload);
             }

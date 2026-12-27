@@ -8,11 +8,13 @@ use hallow::destinations::{
 };
 use hallow::pii::PiiConfig;
 use hallow::server;
-use hallow::sources::SyslogSourceConfig;
-use http::{Request, Response, StatusCode};
+use hallow::sources::{OtlpLogBatchEncoder, SyslogSourceConfig};
+use http::{Method, Request, Response, StatusCode};
 use http_body_util::{BodyExt, Full};
 use hyper::body::Incoming;
 use hyper::service::service_fn;
+use hyper_util::client::legacy::Client;
+use hyper_util::client::legacy::connect::HttpConnector;
 use hyper_util::rt::{TokioExecutor, TokioIo};
 use hyper_util::server::conn::auto::Builder as AutoServerBuilder;
 use std::convert::Infallible;
@@ -799,4 +801,156 @@ async fn direct_path_eight_connections_3kb_logs_reuses_pools_under_60mb_budget()
     assert!(delivered[0].contains("[REDACTED:EMAIL]"));
     assert!(!delivered[0].contains("alice@example.com"));
     sink.abort();
+}
+
+async fn run_otlp_logs_scenario(direct_path: bool) -> (Vec<String>, Vec<String>, Vec<String>) {
+    let wh_sink = MockHttpSink::start().await;
+    let ch_sink = MockHttpSink::start().await;
+    let hec_sink = MockHttpSink::start().await;
+
+    let dests = DestinationsConfig {
+        enabled: true,
+        destinations: vec![
+            DestinationConfig {
+                name: "wh".to_owned(),
+                kind: DestinationKind::Webhook,
+                endpoint: format!("http://{}/logs", wh_sink.addr),
+                signals: vec!["logs".to_owned()],
+                batch_max_rows: 1,
+                ..Default::default()
+            },
+            DestinationConfig {
+                name: "ch".to_owned(),
+                kind: DestinationKind::Clickhouse,
+                endpoint: format!("http://{}", ch_sink.addr),
+                signals: vec!["logs".to_owned()],
+                batch_max_rows: 1,
+                ..Default::default()
+            },
+            DestinationConfig {
+                name: "hec".to_owned(),
+                kind: DestinationKind::SplunkHec,
+                endpoint: format!("http://{}", hec_sink.addr),
+                signals: vec!["logs".to_owned()],
+                batch_max_rows: 1,
+                ..Default::default()
+            },
+        ],
+        routes: vec![DestinationRouteConfig {
+            name: "all".to_owned(),
+            match_signal: "logs".to_owned(),
+            match_service: "*".to_owned(),
+            targets: vec!["wh".to_owned(), "ch".to_owned(), "hec".to_owned()],
+            pool_mode: "fanout".to_owned(),
+            final_route: true,
+        }],
+    };
+    let mut cfg = base_server_config(direct_path, dests);
+    cfg.sources.syslog.enabled = false;
+
+    let running = server::start(cfg).await.unwrap();
+    assert_eq!(
+        running.metrics.direct_path_active.load(Ordering::Relaxed),
+        u64::from(direct_path)
+    );
+
+    let http_client: Client<HttpConnector, Full<Bytes>> =
+        Client::builder(TokioExecutor::new()).build(HttpConnector::new());
+    let grpc_client: Client<HttpConnector, Full<Bytes>> = Client::builder(TokioExecutor::new())
+        .http2_only(true)
+        .build(HttpConnector::new());
+
+    // 1. OTLP HTTP protobuf
+    let mut enc1 = OtlpLogBatchEncoder::new("otlp-http");
+    enc1.push_record(
+        b"checkout",
+        1_776_000_010_000_000_000,
+        17,
+        b"ERROR",
+        b"http-proto user=alice@example.com \"q\"\\\x08\xff",
+        &[(b"hallow_event_id", b"otlp-http-eid-1")],
+    );
+    let (proto_payload, _) = enc1.finish().unwrap();
+    let req1 = Request::builder()
+        .method(Method::POST)
+        .uri(format!("http://{}/v1/logs", running.http_addr))
+        .header("content-type", "application/x-protobuf")
+        .body(Full::new(proto_payload))
+        .unwrap();
+    let r1 = http_client.request(req1).await.unwrap();
+    assert_eq!(r1.status(), StatusCode::OK);
+
+    // 2. OTLP HTTP JSON
+    let json_body = r#"{"resourceLogs":[{"resource":{"attributes":[{"key":"service.name","value":{"stringValue":"billing"}}]},"scopeLogs":[{"logRecords":[{"timeUnixNano":"1776000011000000000","severityNumber":13,"severityText":"WARN","body":{"stringValue":"http-json ssn=123-45-6789"}}]}]}]}"#;
+    let req2 = Request::builder()
+        .method(Method::POST)
+        .uri(format!("http://{}/v1/logs", running.http_addr))
+        .header("content-type", "application/json")
+        .body(Full::new(Bytes::from_static(json_body.as_bytes())))
+        .unwrap();
+    let r2 = http_client.request(req2).await.unwrap();
+    assert_eq!(r2.status(), StatusCode::OK);
+
+    // 3. OTLP gRPC HTTP/2
+    let mut enc3 = OtlpLogBatchEncoder::new("otlp-grpc");
+    enc3.push_record(
+        b"payments",
+        1_776_000_012_000_000_000,
+        9,
+        b"INFO",
+        b"grpc-proto card=4111-1111-1111-1111",
+        &[],
+    );
+    let (grpc_proto, _) = enc3.finish().unwrap();
+    let grpc_frame = hallow::framer::encode_grpc_frame(&grpc_proto);
+    let req3 = Request::builder()
+        .method(Method::POST)
+        .uri(format!(
+            "http://{}/opentelemetry.proto.collector.logs.v1.LogsService/Export",
+            running.grpc_addr
+        ))
+        .header("content-type", "application/grpc")
+        .body(Full::new(grpc_frame))
+        .unwrap();
+    let r3 = grpc_client.request(req3).await.unwrap();
+    assert_eq!(r3.status(), StatusCode::OK);
+
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    while tokio::time::Instant::now() < deadline {
+        if parse_webhook_records(&wh_sink.take_bodies()).len() >= 3
+            && parse_ndjson_lines(&ch_sink.take_bodies()).len() >= 3
+            && parse_ndjson_lines(&hec_sink.take_bodies()).len() >= 3
+        {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(15)).await;
+    }
+
+    let metrics = Arc::clone(&running.metrics);
+    running.shutdown().await;
+    assert_eq!(metrics.logs_ingested.load(Ordering::Relaxed), 3);
+
+    let mut wh = parse_webhook_records(&wh_sink.take_bodies());
+    let mut ch = parse_ndjson_lines(&ch_sink.take_bodies());
+    let mut hec: Vec<String> = parse_ndjson_lines(&hec_sink.take_bodies())
+        .into_iter()
+        .map(|l| strip_splunk_event_id(&l))
+        .collect();
+    wh.sort();
+    ch.sort();
+    hec.sort();
+    wh_sink.abort();
+    ch_sink.abort();
+    hec_sink.abort();
+    (wh, ch, hec)
+}
+
+#[tokio::test]
+async fn live_otlp_logs_direct_and_standard_paths_produce_identical_output() {
+    let (dir_webhook, dir_clickhouse, dir_splunk) = run_otlp_logs_scenario(true).await;
+    let (std_webhook, std_clickhouse, std_splunk) = run_otlp_logs_scenario(false).await;
+    assert_eq!(dir_webhook.len(), 3);
+    assert_eq!(dir_webhook, std_webhook);
+    assert_eq!(dir_clickhouse, std_clickhouse);
+    assert_eq!(dir_splunk, std_splunk);
 }

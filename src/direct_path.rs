@@ -89,11 +89,12 @@ use crate::destinations::http_sinks::{
 use crate::destinations::router::next_batch_uid;
 use crate::destinations::{
     DestSignal, DestinationConfig, DestinationKind, DestinationRouter, compress_outbound,
-    severity_num_to_text, utf8_lossy,
+    find_otlp_log_event_id, severity_num_to_text, utf8_lossy,
 };
 use crate::pii::{PiiCache, PiiFirewall, RedactOutcome};
 use crate::server::RuntimeMetrics;
 use crate::sources::unix_now_ns;
+use crate::wire::{peek_first_resource_service_name, scan_export_logs_request};
 use bytes::Bytes;
 use memchr::{memchr, memchr2, memchr3};
 use std::borrow::Cow;
@@ -615,6 +616,7 @@ pub struct DirectRoutingPlan {
     routes: Vec<DirectRoute>,
     static_targets: Vec<usize>,
     is_per_batch_static: bool,
+    has_splunk_hec: bool,
 }
 
 impl DirectRoutingPlan {
@@ -633,6 +635,11 @@ impl DirectRoutingPlan {
             }
         }
 
+        let has_splunk_hec = targets.iter().any(|slot| {
+            slot.as_ref()
+                .is_some_and(|t| t.format == DirectDestFormat::SplunkHec)
+        });
+
         if cfg.destinations.routes.is_empty() {
             let static_targets: Vec<usize> = targets
                 .iter()
@@ -647,6 +654,7 @@ impl DirectRoutingPlan {
                 routes: Vec::new(),
                 static_targets,
                 is_per_batch_static: true,
+                has_splunk_hec,
             });
         }
 
@@ -703,7 +711,13 @@ impl DirectRoutingPlan {
             routes: compiled_routes,
             static_targets,
             is_per_batch_static,
+            has_splunk_hec,
         })
+    }
+
+    #[inline]
+    pub(crate) const fn has_splunk_hec(&self) -> bool {
+        self.has_splunk_hec
     }
 
     #[inline]
@@ -1731,6 +1745,162 @@ impl DirectBatchSession {
     }
 }
 
+/// Scan an OTLP `ExportLogsServiceRequest` wire payload, mask PII, encode directly into pooled
+/// destination HTTP batches, and enqueue them to `state.destinations` in one pass.
+///
+/// Returns `false` if a matching `on_backpressure = "block"` destination WAL is full (so callers
+/// can return HTTP `429` / gRPC `RESOURCE_EXHAUSTED` immediately without accepting new data).
+pub async fn dispatch_otlp_logs_direct(
+    otlp_wire: &[u8],
+    state: &DirectLogState,
+    pools: &DirectBufferPools,
+    runtime_metrics: &RuntimeMetrics,
+) -> bool {
+    let first_svc = std::str::from_utf8(peek_first_resource_service_name(otlp_wire)).unwrap_or("");
+    if state
+        .destinations
+        .would_reject_wal_full(DestSignal::Logs, first_svc, otlp_wire.len(), 0)
+    {
+        return false;
+    }
+
+    let check_event_id = state
+        .plan
+        .as_ref()
+        .is_some_and(DirectRoutingPlan::has_splunk_hec);
+    let mut session =
+        DirectBatchSession::new_with_pool(state, Some(Arc::clone(&pools.output_pool)));
+    let mut ready = Vec::with_capacity(4);
+    let mut eid_pii_scratch = Vec::new();
+
+    let scan_res = scan_export_logs_request(otlp_wire, |rec| {
+        let ts_ns = if rec.time_unix_nano > 0 {
+            rec.time_unix_nano
+        } else {
+            rec.observed_time_unix_nano
+        };
+        let svc = if rec.service_name.is_empty() {
+            b"unknown".as_slice()
+        } else {
+            rec.service_name
+        };
+        let sev_text = if rec.severity_text.is_empty() {
+            severity_num_to_text(rec.severity_number).as_bytes()
+        } else {
+            rec.severity_text
+        };
+        let resolved_eid = if check_event_id {
+            resolve_otlp_event_id_with_pii(rec.raw_log_record, &state.pii, &mut eid_pii_scratch)
+        } else {
+            None
+        };
+        let direct_rec = DirectLogRecord {
+            timestamp_ns: ts_ns,
+            severity_number: rec.severity_number,
+            severity_text: sev_text,
+            service_name: svc,
+            body: rec.body,
+            event_id: resolved_eid.as_deref(),
+        };
+        session.push_record(&direct_rec, state, usize::MAX, &mut ready);
+    });
+    if scan_res.is_err() {
+        runtime_metrics
+            .wire_scan_errors
+            .fetch_add(1, Ordering::Relaxed);
+    }
+
+    let count = session.flush_all(state, &mut ready);
+    if count > 0 {
+        runtime_metrics
+            .logs_ingested
+            .fetch_add(count, Ordering::Relaxed);
+        runtime_metrics
+            .logs_emitted_immediate
+            .fetch_add(count, Ordering::Relaxed);
+    }
+    for item in ready {
+        let _ = state
+            .destinations
+            .enqueue_preencoded_backpressured(item.dest_idx, item.batch, item.batch_uid)
+            .await;
+    }
+    true
+}
+
+fn resolve_otlp_event_id_with_pii(
+    raw_log_record: &[u8],
+    pii: &PiiFirewall,
+    scratch: &mut Vec<u8>,
+) -> Option<String> {
+    let eid = find_otlp_log_event_id(raw_log_record)?;
+    if !pii.is_enabled() {
+        return Some(eid);
+    }
+    match pii.redact_slice(eid.as_bytes(), scratch) {
+        RedactOutcome::Clean(_) => Some(eid),
+        RedactOutcome::Redacted { .. } => Some(String::from_utf8_lossy(scratch).into_owned()),
+        RedactOutcome::DropField => None,
+    }
+}
+
+/// Deterministic helper used by differential tests to encode an OTLP `ExportLogsServiceRequest`
+/// directly for one destination with an explicit `batch_uid`.
+pub fn encode_otlp_logs_direct_for_dest(
+    otlp_wire: &[u8],
+    pii: &PiiFirewall,
+    dest_cfg: &DestinationConfig,
+    batch_uid: u64,
+) -> Option<EncodedHttpBatch> {
+    let target = DirectDestTarget::from_config(0, dest_cfg)?;
+    let mut pii_cache = pii.new_cache();
+    let mut eid_scratch = Vec::new();
+    let mut dbuf = DirectDestBuffer::new(4096, None);
+    dbuf.batch_uid = batch_uid;
+    let check_event_id = target.format == DirectDestFormat::SplunkHec;
+    let _ = scan_export_logs_request(otlp_wire, |rec| {
+        let ts_ns = if rec.time_unix_nano > 0 {
+            rec.time_unix_nano
+        } else {
+            rec.observed_time_unix_nano
+        };
+        let svc = if rec.service_name.is_empty() {
+            b"unknown".as_slice()
+        } else {
+            rec.service_name
+        };
+        let sev_text = if rec.severity_text.is_empty() {
+            severity_num_to_text(rec.severity_number).as_bytes()
+        } else {
+            rec.severity_text
+        };
+        let body: &[u8] = if pii.is_enabled() && !rec.body.is_empty() {
+            match pii.redact_slice_cached(rec.body, &mut pii_cache) {
+                RedactOutcome::Clean(_) => rec.body,
+                RedactOutcome::Redacted { .. } => &pii_cache.scratch,
+                RedactOutcome::DropField => b"",
+            }
+        } else {
+            rec.body
+        };
+        let eid = if check_event_id {
+            resolve_otlp_event_id_with_pii(rec.raw_log_record, pii, &mut eid_scratch)
+        } else {
+            None
+        };
+        dbuf.append_encoded(
+            &target,
+            ts_ns,
+            rec.severity_number,
+            sev_text,
+            svc,
+            body,
+            eid.as_deref(),
+        );
+    });
+    dbuf.finish(&target).map(|r| r.batch)
+}
+
 /// Deterministic helper used by differential parity tests to encode a slice of syslog frames
 /// directly for one destination using an explicit `batch_uid` and fallback timestamp.
 pub fn encode_syslog_frames_direct_for_dest(
@@ -2334,6 +2504,79 @@ final_route = true
             );
             router.shutdown().await;
         });
+    }
+
+    #[test]
+    fn otlp_logs_direct_matches_standard_byte_for_byte_across_all_sinks() {
+        let mut enc = OtlpLogBatchEncoder::new("otlp-test");
+        enc.push_record(
+            b"payments-api",
+            1_776_000_000_123_456_789,
+            17,
+            b"ERROR",
+            b"user=alice@example.com ssn=123-45-6789 \"q\"\\\x08\xff",
+            &[(b"hallow_event_id", b"custom-eid-001")],
+        );
+        enc.push_record(
+            b"checkout",
+            1_776_000_001_000_000_000,
+            9,
+            b"",
+            b"card=4111-1111-1111-1111 ok",
+            &[],
+        );
+        enc.push_record(b"", 1_776_000_002_000_000_000, 5, b"DEBUG", b"", &[]);
+        let (wire, _) = enc.finish().unwrap();
+
+        let pii = PiiFirewall::compile(&PiiConfig {
+            enabled: true,
+            detect_email: true,
+            detect_ssn: true,
+            detect_credit_card: true,
+            detect_jwt: false,
+            detect_aws_key: false,
+            detect_gcp_key: false,
+            detect_github_token: false,
+            ..Default::default()
+        })
+        .unwrap();
+
+        let std_redacted = pii.redact_otlp_logs(&wire);
+        let std_bytes = Bytes::from(std_redacted.into_owned());
+
+        let dests = [
+            DestinationConfig {
+                name: "wh".to_owned(),
+                kind: DestinationKind::Webhook,
+                endpoint: "http://127.0.0.1:19080/logs".to_owned(),
+                ..Default::default()
+            },
+            DestinationConfig {
+                name: "ch".to_owned(),
+                kind: DestinationKind::Clickhouse,
+                endpoint: "http://127.0.0.1:8123".to_owned(),
+                table: "tbl_${service}".to_owned(),
+                ..Default::default()
+            },
+            DestinationConfig {
+                name: "hec".to_owned(),
+                kind: DestinationKind::SplunkHec,
+                endpoint: "http://127.0.0.1:8088".to_owned(),
+                index: "idx-${severity}".to_owned(),
+                ..Default::default()
+            },
+        ];
+
+        for dcfg in &dests {
+            let std_batch =
+                encode_http_destination_batch_with_uid(dcfg, DestSignal::Logs, &std_bytes, 321)
+                    .unwrap();
+            let dir_batch = encode_otlp_logs_direct_for_dest(&wire, &pii, dcfg, 321).unwrap();
+            assert_eq!(dir_batch.uri, std_batch.uri);
+            assert_eq!(dir_batch.content_type, std_batch.content_type);
+            assert_eq!(dir_batch.event_count, std_batch.event_count);
+            assert_eq!(dir_batch.body, std_batch.body);
+        }
     }
 
     #[test]
