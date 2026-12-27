@@ -4,7 +4,7 @@
 use crate::config::{ExportProtocol, HotExportConfig, LogLevel, ResolvedSignalExport};
 use crate::destinations::{DestSignal, DestinationRouter};
 use crate::framer::encode_grpc_frame;
-use crate::obslog::RateLimitedLog;
+use crate::obslog::{RateLimitedLog, log_event};
 use crate::tls::{HallowHttpClient, ReloadableHttpClient, TlsError};
 use crate::wal::{DiskWal, WalMetrics};
 use crate::wire::peek_first_resource_service_name;
@@ -14,8 +14,8 @@ use http::{Method, Request};
 use http_body_util::{BodyExt, Full};
 use std::fmt;
 use std::path::PathBuf;
-use std::sync::Arc;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU8, AtomicU64, Ordering};
+use std::sync::{Arc, OnceLock};
 use std::time::Duration;
 use tokio::sync::{OwnedSemaphorePermit, Semaphore, mpsc, watch};
 use tokio::task::JoinSet;
@@ -27,11 +27,76 @@ const OUTBOUND_LOG_BYTE_BUDGET: usize = 32 * 1024 * 1024;
 #[derive(Debug)]
 struct QueuedExport {
     job: ExportJob,
-    _permit: Option<OwnedSemaphorePermit>,
+    /// The part of the byte budget that the batch takes.
+    permit: Option<OwnedSemaphorePermit>,
 }
 
 static EXPORT_FAIL_LOG: RateLimitedLog = RateLimitedLog::new();
 static WAL_SPILL_LOG: RateLimitedLog = RateLimitedLog::new();
+
+/// How often a batch is tried while nothing answers at the default endpoint.
+const PROBE_INTERVAL: Duration = Duration::from_secs(1);
+
+/// Whether something answers at the endpoint for logs. This is for the default endpoint only, which
+/// is on even if nothing runs there: logs that also go to destinations do not wait for it until
+/// something has answered once.
+#[derive(Debug, Default)]
+struct Reach {
+    state: AtomicU8,
+    destinations: OnceLock<watch::Receiver<Arc<DestinationRouter>>>,
+}
+
+impl Reach {
+    const UNKNOWN: u8 = 0;
+    const NOBODY: u8 = 1;
+    const ANSWERED: u8 = 2;
+
+    fn is_nobody(&self) -> bool {
+        self.state.load(Ordering::Relaxed) == Self::NOBODY
+    }
+
+    /// Whether logs should go on without the exporter.
+    fn is_given_up(&self) -> bool {
+        self.is_nobody() && self.has_others()
+    }
+
+    fn has_others(&self) -> bool {
+        self.destinations.get().is_some_and(|rx| {
+            let router = rx.borrow();
+            let takes_logs = |at| {
+                let cfg = router.dest_config(at);
+                cfg.is_some_and(|cfg| cfg.accepts_signal(DestSignal::Logs))
+            };
+            router.is_enabled() && (0..router.dest_count()).any(takes_logs)
+        })
+    }
+
+    /// Remember how sending a batch ended.
+    fn note(&self, outcome: SendOutcome, endpoint: &str) {
+        if outcome != SendOutcome::NoAnswer {
+            self.state.store(Self::ANSWERED, Ordering::Relaxed);
+            return;
+        }
+        let relaxed = Ordering::Relaxed;
+        let is_first = self
+            .state
+            .compare_exchange(Self::UNKNOWN, Self::NOBODY, relaxed, relaxed)
+            .is_ok();
+        if is_first && self.has_others() {
+            log_event(
+                LogLevel::Warn,
+                "hot_export_no_answer",
+                &[
+                    ("endpoint", endpoint),
+                    (
+                        "message",
+                        "nothing answers at the default [hot_export] endpoint, so it gets no logs until something does; the destinations get all of them. Set enabled = false under [hot_export] if you do not use it",
+                    ),
+                ],
+            );
+        }
+    }
+}
 
 /// Errors returned when initializing hot OTLP exporters (TLS PEM load or disk WAL setup).
 #[derive(Debug)]
@@ -63,6 +128,8 @@ pub enum ExportKind {
     Traces,
     Metrics,
     Logs,
+    /// Logs that are already encoded for one destination. Only its stored batches have this kind.
+    EncodedLogs,
 }
 
 /// Outbound pre-framed OTLP protobuf payload.
@@ -112,20 +179,89 @@ pub struct HotExporterHandle {
     traces_client: ReloadableHttpClient,
     metrics_client: ReloadableHttpClient,
     logs_client: ReloadableHttpClient,
+    logs_reach: Option<Arc<Reach>>,
     metrics: Arc<ExporterMetrics>,
     destinations: Option<watch::Receiver<Arc<DestinationRouter>>>,
 }
 
+/// Hands logs to the exporter only, and does not keep it running.
+#[derive(Debug, Clone)]
+pub struct LogExporter {
+    queue: mpsc::WeakSender<QueuedExport>,
+    byte_budget: Arc<Semaphore>,
+    reach: Option<Arc<Reach>>,
+    metrics: Arc<ExporterMetrics>,
+}
+
+impl LogExporter {
+    /// Whether nothing has ever answered at the default endpoint. Logs that also go elsewhere need
+    /// not be made for it then.
+    #[inline]
+    pub fn has_no_answer(&self) -> bool {
+        self.reach.as_ref().is_some_and(|reach| reach.is_nobody())
+    }
+
+    /// Queue an OTLP batch of `count` logs as soon as there is room. Returns `false` when the
+    /// exporter has stopped.
+    pub async fn send(&self, payload: Bytes, count: usize) -> bool {
+        let job = ExportJob {
+            kind: ExportKind::Logs,
+            payload,
+            item_count: count,
+        };
+        let queued = match self.queue.upgrade() {
+            Some(queue) => queue_logs(&queue, &self.byte_budget, job).await,
+            None => false,
+        };
+        if !queued {
+            self.count_dropped();
+        }
+        queued
+    }
+
+    /// Count a batch that could not be handed over.
+    pub fn count_dropped(&self) {
+        let dropped = &self.metrics.dropped_queue_full;
+        dropped.fetch_add(1, Ordering::Relaxed);
+    }
+}
+
+async fn queue_logs(
+    queue: &mpsc::Sender<QueuedExport>,
+    byte_budget: &Arc<Semaphore>,
+    job: ExportJob,
+) -> bool {
+    let cost = u32::try_from(job.payload.len().clamp(1, OUTBOUND_LOG_BYTE_BUDGET));
+    let room = Arc::clone(byte_budget).acquire_many_owned(cost.unwrap_or(u32::MAX));
+    let Ok(permit) = room.await else {
+        return false;
+    };
+    let job = QueuedExport {
+        job,
+        permit: Some(permit),
+    };
+    queue.send(job).await.is_ok()
+}
+
 impl HotExporterHandle {
+    /// The part of the exporter that takes logs, if it is on.
+    pub fn logs(&self) -> Option<LogExporter> {
+        self.hot_enabled.then(|| LogExporter {
+            queue: self.logs_tx.downgrade(),
+            byte_budget: Arc::clone(&self.log_byte_budget),
+            reach: self.logs_reach.clone(),
+            metrics: Arc::clone(&self.metrics),
+        })
+    }
+
     /// Attach a static multi-destination isolated fan-out router.
     #[must_use]
     pub fn with_destinations(mut self, router: Arc<DestinationRouter>) -> Self {
         if router.is_enabled() {
             let (_tx, rx) = watch::channel(router);
-            self.destinations = Some(rx);
-        } else {
-            self.destinations = None;
+            return self.with_reloadable_destinations(rx);
         }
+        self.destinations = None;
         self
     }
 
@@ -135,6 +271,9 @@ impl HotExporterHandle {
         mut self,
         rx: watch::Receiver<Arc<DestinationRouter>>,
     ) -> Self {
+        if let Some(reach) = &self.logs_reach {
+            let _ = reach.destinations.set(rx.clone());
+        }
         self.destinations = Some(rx);
         self
     }
@@ -161,7 +300,7 @@ impl HotExporterHandle {
         let sig = match kind {
             ExportKind::Traces => DestSignal::Traces,
             ExportKind::Metrics => DestSignal::Metrics,
-            ExportKind::Logs => DestSignal::Logs,
+            ExportKind::Logs | ExportKind::EncodedLogs => DestSignal::Logs,
         };
         let svc = std::str::from_utf8(peek_first_resource_service_name(payload)).unwrap_or("");
         router.would_reject_wal_full(sig, svc, payload.len(), in_flight_ingress_bytes)
@@ -174,7 +313,7 @@ impl HotExporterHandle {
                 let sig = match job.kind {
                     ExportKind::Traces => DestSignal::Traces,
                     ExportKind::Metrics => DestSignal::Metrics,
-                    ExportKind::Logs => DestSignal::Logs,
+                    ExportKind::Logs | ExportKind::EncodedLogs => DestSignal::Logs,
                 };
                 let svc = std::str::from_utf8(peek_first_resource_service_name(&job.payload))
                     .unwrap_or("");
@@ -200,7 +339,7 @@ impl HotExporterHandle {
         let (tx, permit) = match job.kind {
             ExportKind::Traces => (&self.traces_tx, None),
             ExportKind::Metrics => (&self.metrics_tx, None),
-            ExportKind::Logs => {
+            ExportKind::Logs | ExportKind::EncodedLogs => {
                 let cost = u32::try_from(job.payload.len().clamp(1, OUTBOUND_LOG_BYTE_BUDGET))
                     .unwrap_or(u32::MAX);
                 let Ok(p) = Arc::clone(&self.log_byte_budget).try_acquire_many_owned(cost) else {
@@ -212,13 +351,7 @@ impl HotExporterHandle {
                 (&self.logs_tx, Some(p))
             }
         };
-        if tx
-            .try_send(QueuedExport {
-                job,
-                _permit: permit,
-            })
-            .is_ok()
-        {
+        if tx.try_send(QueuedExport { job, permit }).is_ok() {
             true
         } else {
             self.metrics
@@ -239,7 +372,7 @@ impl HotExporterHandle {
             let sig = match job.kind {
                 ExportKind::Traces => DestSignal::Traces,
                 ExportKind::Metrics => DestSignal::Metrics,
-                ExportKind::Logs => DestSignal::Logs,
+                ExportKind::Logs | ExportKind::EncodedLogs => DestSignal::Logs,
             };
             let svc =
                 std::str::from_utf8(peek_first_resource_service_name(&job.payload)).unwrap_or("");
@@ -255,36 +388,25 @@ impl HotExporterHandle {
         if !self.hot_enabled {
             return true;
         }
-        let (tx, permit) = match job.kind {
-            ExportKind::Traces => (&self.traces_tx, None),
-            ExportKind::Metrics => (&self.metrics_tx, None),
-            ExportKind::Logs => {
-                let cost = u32::try_from(job.payload.len().clamp(1, OUTBOUND_LOG_BYTE_BUDGET))
-                    .unwrap_or(u32::MAX);
-                let Ok(p) = Arc::clone(&self.log_byte_budget)
-                    .acquire_many_owned(cost)
-                    .await
-                else {
-                    return false;
+        let queued = match job.kind {
+            ExportKind::Logs | ExportKind::EncodedLogs => {
+                queue_logs(&self.logs_tx, &self.log_byte_budget, job).await
+            }
+            ExportKind::Traces | ExportKind::Metrics => {
+                let tx = match job.kind {
+                    ExportKind::Traces => &self.traces_tx,
+                    _ => &self.metrics_tx,
                 };
-                (&self.logs_tx, Some(p))
+                let job = QueuedExport { job, permit: None };
+                tx.send(job).await.is_ok()
             }
         };
-        if tx
-            .send(QueuedExport {
-                job,
-                _permit: permit,
-            })
-            .await
-            .is_ok()
-        {
-            true
-        } else {
+        if !queued {
             self.metrics
                 .dropped_queue_full
                 .fetch_add(1, Ordering::Relaxed);
-            false
         }
+        queued
     }
 
     /// Reference to shared atomic exporter metrics.
@@ -389,8 +511,11 @@ pub fn try_spawn_hot_exporter(
     let (traces_wal, metrics_wal, logs_wal) = open_signal_wals(&cfg.wal, &metrics.wal)?;
     let replay_interval = cfg.wal.replay_interval.as_duration();
 
+    let logs_reach = (*cfg == HotExportConfig::default()).then(Arc::<Reach>::default);
+
     let t_task = spawn_signal_worker(
         traces_cfg,
+        None,
         traces_client.clone(),
         traces_rx,
         traces_wal,
@@ -400,6 +525,7 @@ pub fn try_spawn_hot_exporter(
     );
     let m_task = spawn_signal_worker(
         metrics_cfg,
+        None,
         metrics_client.clone(),
         metrics_rx,
         metrics_wal,
@@ -409,6 +535,7 @@ pub fn try_spawn_hot_exporter(
     );
     let l_task = spawn_signal_worker(
         logs_cfg,
+        logs_reach.clone(),
         logs_client.clone(),
         logs_rx,
         logs_wal,
@@ -431,6 +558,7 @@ pub fn try_spawn_hot_exporter(
             traces_client,
             metrics_client,
             logs_client,
+            logs_reach,
             metrics,
             destinations: None,
         },
@@ -449,7 +577,7 @@ fn record_sent(metrics: &ExporterMetrics, job: &ExportJob) {
         ExportKind::Metrics => {
             metrics.metric_batches_sent.fetch_add(1, Ordering::Relaxed);
         }
-        ExportKind::Logs => {
+        ExportKind::Logs | ExportKind::EncodedLogs => {
             metrics.log_batches_sent.fetch_add(1, Ordering::Relaxed);
             metrics
                 .log_records_sent
@@ -480,7 +608,7 @@ async fn replay_pending_wal(
         }
         let mut failed_idx = None;
         for (idx, job) in jobs.iter().enumerate() {
-            let ok = send_with_retries(
+            let outcome = send_with_retries(
                 client,
                 base_url,
                 protocol,
@@ -492,7 +620,7 @@ async fn replay_pending_wal(
                 jitter_state,
             )
             .await;
-            if ok {
+            if outcome == SendOutcome::Ok {
                 record_sent(metrics, job);
                 metrics.wal.replayed_batches.fetch_add(1, Ordering::Relaxed);
             } else {
@@ -533,7 +661,7 @@ fn handle_export_outcome(
         let sig = match job.kind {
             ExportKind::Traces => "traces",
             ExportKind::Metrics => "metrics",
-            ExportKind::Logs => "logs",
+            ExportKind::Logs | ExportKind::EncodedLogs => "logs",
         };
         EXPORT_FAIL_LOG.emit(
             LogLevel::Warn,
@@ -543,9 +671,10 @@ fn handle_export_outcome(
     }
 }
 
-#[allow(clippy::too_many_arguments)]
+#[allow(clippy::too_many_arguments, clippy::too_many_lines)]
 fn spawn_signal_worker(
     target: ResolvedSignalExport,
+    reach: Option<Arc<Reach>>,
     client_holder: ReloadableHttpClient,
     mut rx: mpsc::Receiver<QueuedExport>,
     mut wal: Option<DiskWal>,
@@ -568,10 +697,43 @@ fn spawn_signal_worker(
 
         let base_url: Arc<str> = Arc::from(target.endpoint.trim_end_matches('/'));
         let req_timeout = target.timeout.as_duration();
+        let mut replay_jitter = jitter_state;
         let mut replay_tick = tokio::time::interval(replay_interval);
         replay_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
-        let mut in_flight: JoinSet<(QueuedExport, bool)> = JoinSet::new();
+        // With each batch, how often it was to be tried again.
+        let mut in_flight: JoinSet<(QueuedExport, SendOutcome, u32)> = JoinSet::new();
         let mut rx_closed = false;
+        let is_given_up = || reach.as_ref().is_some_and(|reach| reach.is_given_up());
+        // The batch that is tried again and again while nothing answers.
+        let mut probe: Option<QueuedExport> = None;
+        let mut probe_tick = tokio::time::interval(PROBE_INTERVAL);
+        probe_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+        let mut send = |queued: QueuedExport, max_retries: u32| {
+            let client = client_holder.load();
+            let url = Arc::clone(&base_url);
+            let hdrs = Arc::clone(&parsed_headers);
+            let m = Arc::clone(&task_metrics);
+            let protocol = target.protocol;
+            jitter_state ^= jitter_state >> 12;
+            jitter_state ^= jitter_state << 25;
+            jitter_state ^= jitter_state >> 27;
+            let mut task_jitter = jitter_state.wrapping_mul(0x2545_F491_4F6C_DD1D);
+            async move {
+                let outcome = send_with_retries(
+                    &client,
+                    &url,
+                    protocol,
+                    &hdrs,
+                    req_timeout,
+                    max_retries,
+                    &queued.job,
+                    &m,
+                    &mut task_jitter,
+                )
+                .await;
+                (queued, outcome, max_retries)
+            }
+        };
 
         loop {
             if rx_closed && in_flight.is_empty() {
@@ -583,35 +745,36 @@ fn spawn_signal_worker(
                         rx_closed = true;
                         continue;
                     };
-                    let client = client_holder.load();
-                    let url = Arc::clone(&base_url);
-                    let hdrs = Arc::clone(&parsed_headers);
-                    let m = Arc::clone(&task_metrics);
-                    let protocol = target.protocol;
-                    let max_retries = target.max_retries;
-                    jitter_state ^= jitter_state >> 12;
-                    jitter_state ^= jitter_state << 25;
-                    jitter_state ^= jitter_state >> 27;
-                    let mut task_jitter = jitter_state.wrapping_mul(0x2545_F491_4F6C_DD1D);
-                    in_flight.spawn(async move {
-                        let ok = send_with_retries(
-                            &client,
-                            &url,
-                            protocol,
-                            &hdrs,
-                            req_timeout,
-                            max_retries,
-                            &queued.job,
-                            &m,
-                            &mut task_jitter,
-                        )
-                        .await;
-                        (queued, ok)
-                    });
+                    if is_given_up() {
+                        handle_export_outcome(&queued.job, false, &mut wal, &base_url, &task_metrics);
+                        continue;
+                    }
+                    in_flight.spawn(send(queued, target.max_retries));
                 }
                 Some(joined) = in_flight.join_next(), if !in_flight.is_empty() => {
-                    if let Ok((queued, ok)) = joined {
+                    if let Ok((mut queued, outcome, max_retries)) = joined {
+                        if let Some(reach) = &reach {
+                            reach.note(outcome, &base_url);
+                        }
+                        if probe.is_none() && !rx_closed && is_given_up() {
+                            // It may wait forever, and a large batch needs the whole budget.
+                            queued.permit = None;
+                            probe = Some(queued);
+                            continue;
+                        }
+                        let ok = outcome == SendOutcome::Ok;
+                        let is_final = ok || outcome == SendOutcome::PermanentFail;
+                        if !is_final && max_retries < target.max_retries {
+                            // The endpoint is there now, so this batch gets all its tries.
+                            in_flight.spawn(send(queued, target.max_retries));
+                            continue;
+                        }
                         handle_export_outcome(&queued.job, ok, &mut wal, &base_url, &task_metrics);
+                    }
+                }
+                _ = probe_tick.tick(), if probe.is_some() && !rx_closed => {
+                    if let Some(queued) = probe.take() {
+                        in_flight.spawn(send(queued, 0));
                     }
                 }
                 _ = replay_tick.tick(), if !rx_closed && in_flight.is_empty() && wal.as_ref().is_some_and(DiskWal::has_pending) => {
@@ -626,12 +789,15 @@ fn spawn_signal_worker(
                             req_timeout,
                             target.max_retries,
                             &task_metrics,
-                            &mut jitter_state,
+                            &mut replay_jitter,
                         )
                         .await;
                     }
                 }
             }
+        }
+        if let Some(queued) = probe {
+            handle_export_outcome(&queued.job, false, &mut wal, &base_url, &task_metrics);
         }
     })
 }
@@ -647,7 +813,7 @@ async fn send_with_retries(
     job: &ExportJob,
     metrics: &ExporterMetrics,
     jitter_state: &mut u64,
-) -> bool {
+) -> SendOutcome {
     let uri = target_uri(base_url, protocol, job.kind);
     let body_bytes = match protocol {
         ExportProtocol::Grpc => encode_grpc_frame(&job.payload),
@@ -658,7 +824,8 @@ async fn send_with_retries(
         ExportProtocol::Http => "application/x-protobuf",
     };
 
-    for attempt in 0..=max_retries {
+    let mut attempt = 0;
+    loop {
         let outcome = send_once(
             client,
             &uri,
@@ -670,21 +837,15 @@ async fn send_with_retries(
         )
         .await;
 
-        match outcome {
-            SendOutcome::Ok => return true,
-            SendOutcome::PermanentFail => return false,
-            SendOutcome::RetryableFail => {
-                if attempt == max_retries {
-                    return false;
-                }
-                metrics.retries.fetch_add(1, Ordering::Relaxed);
-                let delay = backoff_delay(attempt, jitter_state);
-                tokio::time::sleep(delay).await;
-            }
+        let is_final = matches!(outcome, SendOutcome::Ok | SendOutcome::PermanentFail);
+        if is_final || attempt == max_retries {
+            return outcome;
         }
+        metrics.retries.fetch_add(1, Ordering::Relaxed);
+        let delay = backoff_delay(attempt, jitter_state);
+        tokio::time::sleep(delay).await;
+        attempt += 1;
     }
-
-    false
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -692,6 +853,8 @@ enum SendOutcome {
     Ok,
     RetryableFail,
     PermanentFail,
+    /// No connection, or no answer in time. This is tried again too.
+    NoAnswer,
 }
 
 async fn send_once(
@@ -719,11 +882,8 @@ async fn send_once(
         return SendOutcome::PermanentFail;
     };
 
-    let Ok(resp_res) = timeout(req_timeout, client.request(req)).await else {
-        return SendOutcome::RetryableFail;
-    };
-    let Ok(resp) = resp_res else {
-        return SendOutcome::RetryableFail;
+    let Ok(Ok(resp)) = timeout(req_timeout, client.request(req)).await else {
+        return SendOutcome::NoAnswer;
     };
 
     let status = resp.status().as_u16();
@@ -777,7 +937,7 @@ fn target_uri(base_url: &str, protocol: ExportProtocol, kind: ExportKind) -> Str
         (ExportProtocol::Grpc, ExportKind::Metrics) => {
             format!("{base_url}/opentelemetry.proto.collector.metrics.v1.MetricsService/Export")
         }
-        (ExportProtocol::Grpc, ExportKind::Logs) => {
+        (ExportProtocol::Grpc, ExportKind::Logs | ExportKind::EncodedLogs) => {
             format!("{base_url}/opentelemetry.proto.collector.logs.v1.LogsService/Export")
         }
         (ExportProtocol::Http, ExportKind::Traces) => {
@@ -794,7 +954,7 @@ fn target_uri(base_url: &str, protocol: ExportProtocol, kind: ExportKind) -> Str
                 format!("{base_url}/v1/metrics")
             }
         }
-        (ExportProtocol::Http, ExportKind::Logs) => {
+        (ExportProtocol::Http, ExportKind::Logs | ExportKind::EncodedLogs) => {
             if base_url.ends_with("/v1/logs") {
                 base_url.to_owned()
             } else {
@@ -901,6 +1061,143 @@ mod tests {
         assert!(wal_err.to_string().contains("disk"));
         let tls_err = ExporterInitError::from(TlsError::BuildConfig("bad".to_owned()));
         assert!(!tls_err.to_string().is_empty());
+    }
+
+    /// The default endpoint is on also when nothing runs there. It made all logs wait.
+    #[tokio::test]
+    async fn logs_do_not_wait_for_a_default_endpoint_that_never_answered() {
+        let reach = Reach::default();
+        assert!(!reach.is_nobody());
+        reach.note(SendOutcome::NoAnswer, "http://127.0.0.1:1");
+        assert!(reach.is_nobody() && !reach.is_given_up());
+
+        let destinations = |enabled| {
+            let out = crate::destinations::DestinationConfig {
+                name: "out".to_owned(),
+                enabled: true,
+                endpoint: "http://127.0.0.1:1".to_owned(),
+                ..Default::default()
+            };
+            let cfg = crate::destinations::DestinationsConfig {
+                enabled,
+                destinations: vec![out],
+                ..Default::default()
+            };
+            Arc::new(DestinationRouter::spawn(&cfg).unwrap())
+        };
+        // (destinations can come later, from the console)
+        let (router, rx) = watch::channel(destinations(false));
+        reach.destinations.set(rx).unwrap();
+        assert!(!reach.is_given_up());
+        router.send(destinations(true)).unwrap();
+        assert!(reach.is_given_up());
+        reach.note(SendOutcome::RetryableFail, "http://127.0.0.1:1");
+        assert!(!reach.is_nobody());
+        reach.note(SendOutcome::NoAnswer, "http://127.0.0.1:1");
+        assert!(!reach.is_nobody(), "it has answered before");
+
+        // Another endpoint, or any other setting, is one that somebody wants.
+        for (retries, is_default) in [(5, true), (4, false)] {
+            let cfg = HotExportConfig {
+                max_retries: retries,
+                ..Default::default()
+            };
+            let (handle, task) = try_spawn_hot_exporter(&cfg).unwrap();
+            assert_eq!(handle.logs_reach.is_some(), is_default);
+            drop(handle);
+            task.await.unwrap();
+        }
+    }
+
+    #[tokio::test]
+    async fn a_batch_waits_for_the_first_answer_and_the_others_do_not() {
+        // (other tests take any port, and then get one above 32767)
+        let port = (20_000..)
+            .find_map(|port| std::net::TcpListener::bind(("127.0.0.1", port)).ok())
+            .unwrap();
+        let addr = port.local_addr().unwrap();
+        drop(port);
+        let cfg = HotExportConfig {
+            endpoint: format!("http://{addr}"),
+            protocol: ExportProtocol::Http,
+            ..Default::default()
+        };
+        let out = crate::destinations::DestinationConfig {
+            name: "out".to_owned(),
+            enabled: true,
+            endpoint: "http://127.0.0.1:1".to_owned(),
+            ..Default::default()
+        };
+        let destinations = crate::destinations::DestinationsConfig {
+            enabled: true,
+            destinations: vec![out],
+            ..Default::default()
+        };
+        let router = Arc::new(DestinationRouter::spawn(&destinations).unwrap());
+        let reach = Arc::new(Reach::default());
+        reach.destinations.set(watch::channel(router).1).unwrap();
+        let metrics = Arc::new(ExporterMetrics::default());
+        let (queue, jobs) = mpsc::channel(4);
+        let worker = spawn_signal_worker(
+            cfg.resolve_signal(None),
+            Some(Arc::clone(&reach)),
+            ReloadableHttpClient::new(&cfg.tls, false).unwrap(),
+            jobs,
+            None,
+            Duration::from_secs(1),
+            Arc::clone(&metrics),
+            7,
+        );
+        let budget = Arc::new(Semaphore::new(4));
+        let send = async |item_count| {
+            let job = ExportJob {
+                kind: ExportKind::Logs,
+                payload: Bytes::from_static(b"logs"),
+                item_count,
+            };
+            queue_logs(&queue, &budget, job).await
+        };
+        assert!(send(1).await);
+        while !reach.is_nobody() {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        let started = tokio::time::Instant::now();
+        for _ in 0..1000 {
+            assert!(send(10).await, "each of them needs the whole budget");
+        }
+        assert!(started.elapsed() < Duration::from_millis(500));
+
+        let server = tokio::net::TcpListener::bind(addr).await.unwrap();
+        let answers = tokio::spawn(async move {
+            // It is not ready at first.
+            let answered = Arc::new(AtomicU64::new(0));
+            loop {
+                let (mut stream, _) = server.accept().await.unwrap();
+                let answered = Arc::clone(&answered);
+                tokio::spawn(async move {
+                    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+                    let mut request = [0; 4096];
+                    while stream.read(&mut request).await.is_ok_and(|len| len > 0) {
+                        let status = match answered.fetch_add(1, Ordering::Relaxed) {
+                            0 => "503 Service Unavailable",
+                            _ => "200 OK",
+                        };
+                        let answer = format!("HTTP/1.1 {status}\r\ncontent-length: 0\r\n\r\n");
+                        stream.write_all(answer.as_bytes()).await.unwrap();
+                    }
+                });
+            }
+        });
+        while reach.is_nobody() {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        assert!(send(100).await);
+        drop(queue);
+        worker.await.unwrap();
+        answers.abort();
+        let count = |n: &AtomicU64| n.load(Ordering::Relaxed);
+        assert_eq!(count(&metrics.log_records_sent), 101);
+        assert_eq!(count(&metrics.failed_batches), 1000);
     }
 
     #[tokio::test]

@@ -2,7 +2,8 @@
 //!
 //! Compiles all enabled built-in compliance detectors (SSN, Luhn-verified credit cards,
 //! emails, JWTs, AWS/GCP/GitHub secrets, optional IPv4/phone) plus custom regex rules into
-//! ONE deterministic linear-time `regex-automata` meta-automaton (ReDoS-proof, SIMD prefiltered).
+//! deterministic linear-time `regex-automata` regexes, one per rule. Built-in rules only look at
+//! the parts of the text that can hold a match, which one SIMD pass over the text finds.
 //!
 //! Supported compliance actions:
 //! - `Mask`: static token or format-preserving last-N masking (e.g. `***-**-6789`)
@@ -13,10 +14,17 @@
 //!
 //! On clean telemetry (no PII matches), returns `Cow::Borrowed` with **zero heap allocations**.
 
+use crate::byte_marks::{Wanted, find_starts};
+use crate::destinations::fields::{
+    RESOURCE_ATTRIBUTES, SCOPE_ATTRIBUTES, Value, for_each_attribute, for_each_resource_field,
+    is_number, next_field, value_text,
+};
+use crate::direct_path::is_plain_json_text;
 use crate::tape::{EventTape, FieldValue, MAX_KEY_BYTES};
 use crate::wire::{append_len_field, read_len_delimited, read_tag, skip_field};
 use aes::cipher::{Array, BlockCipherEncrypt, KeyInit};
 use aes::{Aes128, Aes256};
+use memchr::{memchr, memrchr};
 use regex_automata::Input;
 use regex_automata::meta::{Cache as MetaCache, Regex as MetaRegex};
 use regex_automata::util::syntax;
@@ -24,7 +32,9 @@ use ring::digest;
 use serde::Deserialize;
 use std::borrow::Cow;
 use std::fmt::{self, Write as _};
+use std::ops::Range;
 use std::sync::atomic::{AtomicU64, Ordering};
+use wide::u8x16;
 
 /// Compliance action applied when a PII pattern matches.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Deserialize)]
@@ -37,8 +47,8 @@ pub enum PiiAction {
     DropField,
 }
 
-/// Custom user-defined regex redaction rule compiled into the same single-pass automaton.
-#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+/// Custom user-defined regex redaction rule.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct CustomPiiRule {
     pub name: String,
@@ -83,7 +93,7 @@ pub struct PiiConfig {
     pub ff1_tweak: String,
     /// Field keys skipped during event redaction (e.g. `trace_id`, `span_id`).
     pub skip_fields: Vec<String>,
-    /// Additional user-defined regex rules compiled into the same single-pass automaton.
+    /// Additional user-defined regex rules, which come after the built-in ones.
     pub custom_rules: Vec<CustomPiiRule>,
 }
 
@@ -220,20 +230,323 @@ struct CompiledRule {
     replacement: Vec<u8>,
     keep_last: usize,
     validator: PostValidator,
+    /// What replaces a match is always plain text that JSON does not have to escape.
+    plain: bool,
 }
 
-/// Per-shard reusable scratchpad & automaton cache for lock-free, zero-allocation scanning.
+impl CompiledRule {
+    fn new(
+        name: &str,
+        action: PiiAction,
+        replacement: &[u8],
+        keep_last: usize,
+        validator: PostValidator,
+    ) -> Self {
+        Self {
+            name: name.to_owned(),
+            action,
+            replacement: replacement.to_vec(),
+            keep_last,
+            validator,
+            plain: match action {
+                PiiAction::Mask => keep_last == 0 && is_plain_json_text(replacement),
+                PiiAction::Sha256Hash => true,
+                PiiAction::Ff1Encrypt | PiiAction::DropField => false,
+            },
+        }
+    }
+}
+
+/// Per-shard reusable scratchpad & regex caches for lock-free, zero-allocation scanning.
 pub struct PiiCache {
-    meta: Option<MetaCache>,
     pub scratch: Vec<u8>,
+    scan: Scan,
+    tally: PiiTally,
+    clean: CleanTexts,
+}
+
+impl PiiCache {
+    /// Do something that masks without counting it, because the same is masked and counted again.
+    pub(crate) fn uncounted(&mut self, mask: impl FnOnce(&mut Self)) {
+        let tally = std::mem::take(&mut self.tally);
+        mask(self);
+        self.tally = tally;
+    }
+}
+
+/// Short texts that had nothing to mask. The same hosts and names come with most logs.
+#[derive(Default)]
+struct CleanTexts(Vec<[u8; Self::SLOT]>);
+
+impl CleanTexts {
+    /// A text and, at the end, its length.
+    const SLOT: usize = 32;
+    const SLOTS: usize = 256;
+
+    /// The place for a text, and the text as it would be there. `None` for long texts.
+    #[inline]
+    fn slot(text: &[u8]) -> Option<(usize, [u8; Self::SLOT])> {
+        let mut slot = [0; Self::SLOT];
+        slot.get_mut(..text.len())
+            .filter(|part| part.len() < Self::SLOT)?
+            .copy_from_slice(text);
+        slot[Self::SLOT - 1] = u8::try_from(text.len()).ok()?;
+        let (words, _) = slot.as_chunks::<8>();
+        let hash = words.iter().fold(0u64, |hash, word| {
+            (hash.rotate_left(23) ^ u64::from_le_bytes(*word)).wrapping_mul(0x9E37_79B9_7F4A_7C15)
+        });
+        Some(((hash >> 56) as usize, slot))
+    }
+
+    #[inline]
+    fn has(&self, text: &[u8]) -> bool {
+        Self::slot(text).is_some_and(|(at, slot)| self.0.get(at) == Some(&slot))
+    }
+
+    fn add(&mut self, text: &[u8]) {
+        if let Some((at, slot)) = Self::slot(text) {
+            self.0.resize(Self::SLOTS, [0; Self::SLOT]);
+            self.0[at] = slot;
+        }
+    }
+}
+
+/// What looking for matches in one text needs.
+#[derive(Default)]
+struct Scan {
+    /// One for each rule. When empty, each regex takes one from its own shared pool.
+    caches: Vec<Option<MetaCache>>,
+    windows: Vec<Window>,
+    /// The next match of each rule.
+    next: Vec<Next>,
+}
+
+#[derive(Debug, Clone, Copy)]
+struct Next {
+    /// `usize::MAX` when there is none.
+    start: usize,
+    end: usize,
+    /// Where in the list of windows the rule is.
+    window: usize,
+}
+
+/// Counts kept by one worker and added to [`PiiMetrics`] once per batch, because updating the
+/// shared counters for every log makes the cores wait for each other.
+#[derive(Debug, Clone, Copy, Default)]
+struct PiiTally {
+    events: u64,
+    fields: u64,
+    redactions: u64,
+    dropped: u64,
+}
+
+impl PiiTally {
+    fn count(&mut self, res: &RedactOutcome<'_>) {
+        match res {
+            RedactOutcome::Clean(_) => {}
+            RedactOutcome::Redacted { matches } => self.redactions += *matches as u64,
+            RedactOutcome::DropField => {
+                self.redactions += 1;
+                self.dropped += 1;
+            }
+        }
+    }
+}
+
+/// Where masked text is written: a plain buffer, or straight into the record being encoded.
+pub(crate) trait MaskOut {
+    /// Called once, before the first kept or masked part.
+    fn begin(&mut self);
+    fn keep(&mut self, input: &[u8], part: Range<usize>);
+    /// `plain` says that `write` only adds text that JSON does not have to escape.
+    fn mask(&mut self, plain: bool, write: impl FnOnce(&mut Vec<u8>));
+    /// Position of the first `@` in `input[from..]`.
+    #[inline]
+    fn find_at_sign(&self, input: &[u8], from: usize) -> Option<usize> {
+        memchr(b'@', &input[from..]).map(|at| from + at)
+    }
+}
+
+impl MaskOut for Vec<u8> {
+    fn begin(&mut self) {
+        self.clear();
+    }
+    fn keep(&mut self, input: &[u8], part: Range<usize>) {
+        self.extend_from_slice(&input[part]);
+    }
+    fn mask(&mut self, _plain: bool, write: impl FnOnce(&mut Vec<u8>)) {
+        write(self);
+    }
 }
 
 impl fmt::Debug for PiiCache {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("PiiCache")
-            .field("has_meta_cache", &self.meta.is_some())
             .field("scratch_cap", &self.scratch.capacity())
-            .finish()
+            .field("windows_cap", &self.scan.windows.capacity())
+            .field("tally", &self.tally)
+            .finish_non_exhaustive()
+    }
+}
+
+/// A part of the input that may hold personal data, and which triggers were found in it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct Window {
+    start: usize,
+    end: usize,
+    triggers: u16,
+    /// `start` is right after a JSON escape.
+    after_escape: bool,
+}
+
+// In the order of the built-in rules.
+const TRIG_SSN: u16 = 1 << 0;
+const TRIG_CC: u16 = 1 << 1;
+const TRIG_JWT: u16 = 1 << 2;
+const TRIG_AWS: u16 = 1 << 3;
+const TRIG_GCP: u16 = 1 << 4;
+const TRIG_GH: u16 = 1 << 5;
+const TRIG_EMAIL: u16 = 1 << 6;
+const TRIG_IPV4: u16 = 1 << 7;
+const TRIG_PHONE: u16 = 1 << 8;
+
+/// The bytes that show where a match of a built-in rule can be.
+#[derive(Debug, Clone)]
+struct Triggers {
+    /// Those of the rules that are on.
+    on: u16,
+    byte_bits: Box<[u16; 256]>,
+    wanted: Wanted,
+}
+
+impl Triggers {
+    fn new(cfg: &PiiConfig) -> Self {
+        let on = [
+            (cfg.detect_ssn, TRIG_SSN),
+            (cfg.detect_credit_card, TRIG_CC),
+            (cfg.detect_jwt, TRIG_JWT),
+            (cfg.detect_aws_key, TRIG_AWS),
+            (cfg.detect_gcp_key, TRIG_GCP),
+            (cfg.detect_github_token, TRIG_GH),
+            (cfg.detect_email, TRIG_EMAIL),
+            (cfg.detect_ipv4, TRIG_IPV4),
+            (cfg.detect_phone, TRIG_PHONE),
+        ]
+        .iter()
+        .filter(|(on, _)| cfg.enabled && *on)
+        .fold(0, |all, (_, trigger)| all | trigger);
+
+        let mut byte_bits = Box::new([0u16; 256]);
+        for (trigger, bytes) in [
+            (TRIG_SSN, &b"-"[..]),
+            (TRIG_CC, b"3456\\"),
+            (TRIG_JWT, b"J"),
+            (TRIG_AWS, b"A"),
+            (TRIG_GCP, b"z"),
+            (TRIG_GH, b"_"),
+            (TRIG_EMAIL, b"@"),
+            (TRIG_IPV4, b"."),
+            (TRIG_PHONE, b"0123456789"),
+        ] {
+            for &byte in bytes {
+                byte_bits[usize::from(byte)] |= trigger & on;
+            }
+        }
+        let wanted = |trigger: u16| if on & trigger == 0 { 0 } else { u64::MAX };
+        Self {
+            on,
+            byte_bits,
+            wanted: Wanted {
+                card: wanted(TRIG_CC),
+                ssn: wanted(TRIG_SSN),
+                github: wanted(TRIG_GH),
+                ip: wanted(TRIG_IPV4),
+                phone: wanted(TRIG_PHONE),
+            },
+        }
+    }
+}
+
+/// How to find the matches of one rule.
+#[derive(Debug, Clone)]
+struct Finder {
+    /// 0 for custom rules, whose matches can be anywhere in the text.
+    trigger: u16,
+    /// `None` for e-mail addresses, which [`next_email`] finds.
+    regex: Option<MetaRegex>,
+}
+
+impl Finder {
+    fn new(trigger: u16, pattern: &str, rule: &str) -> Result<Self, PiiError> {
+        let regex = if trigger == TRIG_EMAIL {
+            None
+        } else {
+            let regex = MetaRegex::builder()
+                .syntax(syntax::Config::new().unicode(false))
+                .build(pattern)
+                .map_err(|err| PiiError::InvalidRegex {
+                    rule: rule.to_owned(),
+                    message: err.to_string(),
+                })?;
+            Some(regex)
+        };
+        Ok(Self { trigger, regex })
+    }
+
+    /// The first match in `window` that starts at `from` or later.
+    #[inline]
+    fn find(
+        &self,
+        input: &[u8],
+        from: usize,
+        window: Window,
+        cache: Option<&mut MetaCache>,
+    ) -> Option<(usize, usize)> {
+        let part = from.max(window.start)..window.end;
+        let Some(regex) = &self.regex else {
+            return next_email(input, from, part);
+        };
+        // (the letter that ends an escape would look like the start of the word)
+        let hidden = if window.after_escape { window.start } else { 0 };
+        let part = Input::new(&input[hidden..]).span(part.start - hidden..part.end - hidden);
+        let found = match cache {
+            Some(cache) => regex.search_with(cache, &part),
+            None => regex.find(part),
+        };
+        found.map(|m| (m.start() + hidden, m.end() + hidden))
+    }
+
+    /// The first match that starts at `from` or later, going on in the window that `next` is at.
+    #[inline]
+    fn find_next(
+        &self,
+        input: &[u8],
+        from: usize,
+        windows: &[Window],
+        next: &mut Next,
+        mut cache: Option<&mut MetaCache>,
+    ) {
+        let mut found = None;
+        if self.trigger == 0 {
+            let all = Window {
+                start: 0,
+                end: input.len(),
+                triggers: 0,
+                after_escape: false,
+            };
+            found = self.find(input, from, all, cache);
+        } else {
+            while let Some(&window) = windows.get(next.window) {
+                if window.triggers & self.trigger != 0 && from < window.end {
+                    found = self.find(input, from, window, cache.as_deref_mut());
+                    if found.is_some() {
+                        break;
+                    }
+                }
+                next.window += 1;
+            }
+        }
+        (next.start, next.end) = found.unwrap_or((usize::MAX, usize::MAX));
     }
 }
 
@@ -251,8 +564,10 @@ pub enum RedactOutcome<'a> {
 /// Compiled single-pass multi-pattern PII redaction firewall.
 pub struct PiiFirewall {
     enabled: bool,
-    automaton: Option<MetaRegex>,
+    triggers: Triggers,
     rules: Vec<CompiledRule>,
+    /// One for each rule.
+    finders: Vec<Finder>,
     hash_salt: Vec<u8>,
     hash_hex_len: usize,
     ff1: Option<Ff1Cipher>,
@@ -270,8 +585,12 @@ impl fmt::Debug for PiiFirewall {
     }
 }
 
+fn own(text: Option<Cow<'_, [u8]>>) -> Option<Cow<'static, [u8]>> {
+    text.map(|text| Cow::Owned(text.into_owned()))
+}
+
 impl PiiFirewall {
-    /// Compile all enabled built-in and custom patterns into one deterministic multi-pattern DFA.
+    /// Compile all enabled built-in and custom patterns.
     ///
     /// # Errors
     /// Returns [`PiiError`] if any regex fails to compile or FF1 encryption is configured
@@ -279,32 +598,31 @@ impl PiiFirewall {
     pub fn compile(cfg: &PiiConfig) -> Result<Self, PiiError> {
         let mut patterns: Vec<String> = Vec::new();
         let mut rules: Vec<CompiledRule> = Vec::new();
+        let mut finders: Vec<Finder> = Vec::new();
+        let triggers = Triggers::new(cfg);
 
         if cfg.enabled {
             collect_builtin_pii_rules(cfg, &mut patterns, &mut rules);
+            let on = (0..u16::BITS)
+                .map(|rule| 1 << rule)
+                .filter(|trigger| triggers.on & trigger != 0);
+            for ((trigger, pattern), rule) in on.zip(&patterns).zip(&rules) {
+                finders.push(Finder::new(trigger, pattern, &rule.name)?);
+            }
             for custom in &cfg.custom_rules {
-                if let Err(err) = MetaRegex::builder()
-                    .syntax(syntax::Config::new().unicode(false))
-                    .build(&custom.pattern)
-                {
-                    return Err(PiiError::InvalidRegex {
-                        rule: custom.name.clone(),
-                        message: err.to_string(),
-                    });
-                }
+                finders.push(Finder::new(0, &custom.pattern, &custom.name)?);
                 let repl = if custom.replacement.is_empty() {
                     format!("[REDACTED:{}]", custom.name.to_ascii_uppercase()).into_bytes()
                 } else {
                     custom.replacement.as_bytes().to_vec()
                 };
-                patterns.push(custom.pattern.clone());
-                rules.push(CompiledRule {
-                    name: custom.name.clone(),
-                    action: custom.action,
-                    replacement: repl,
-                    keep_last: custom.keep_last,
-                    validator: PostValidator::None,
-                });
+                rules.push(CompiledRule::new(
+                    &custom.name,
+                    custom.action,
+                    &repl,
+                    custom.keep_last,
+                    PostValidator::None,
+                ));
             }
         }
 
@@ -320,23 +638,10 @@ impl PiiFirewall {
             None
         };
 
-        let automaton = if patterns.is_empty() {
-            None
-        } else {
-            Some(
-                MetaRegex::builder()
-                    .syntax(syntax::Config::new().unicode(false))
-                    .build_many(&patterns)
-                    .map_err(|err| PiiError::InvalidRegex {
-                        rule: "multi_pattern".to_owned(),
-                        message: err.to_string(),
-                    })?,
-            )
-        };
-
         Ok(Self {
-            enabled: cfg.enabled && automaton.is_some(),
-            automaton,
+            enabled: !rules.is_empty(),
+            triggers,
+            finders,
             rules,
             hash_salt: cfg.resolve_hash_salt().into_bytes(),
             hash_hex_len: cfg.hash_hex_len.clamp(8, 64),
@@ -356,6 +661,12 @@ impl PiiFirewall {
         self.enabled
     }
 
+    /// Whether there are no custom rules, which come last.
+    #[inline]
+    fn has_only_builtin(&self) -> bool {
+        self.finders.last().is_some_and(|last| last.trigger != 0)
+    }
+
     /// Access lock-free runtime metrics.
     #[inline]
     pub const fn metrics(&self) -> &PiiMetrics {
@@ -366,8 +677,18 @@ impl PiiFirewall {
     /// never contend on internal regex cache pools or allocate heap memory.
     pub fn new_cache(&self) -> PiiCache {
         PiiCache {
-            meta: self.automaton.as_ref().map(MetaRegex::create_cache),
             scratch: Vec::with_capacity(512),
+            scan: Scan {
+                caches: self
+                    .finders
+                    .iter()
+                    .map(|finder| finder.regex.as_ref().map(MetaRegex::create_cache))
+                    .collect(),
+                windows: Vec::with_capacity(16),
+                next: Vec::with_capacity(self.finders.len()),
+            },
+            tally: PiiTally::default(),
+            clean: CleanTexts::default(),
         }
     }
 
@@ -377,12 +698,7 @@ impl PiiFirewall {
         input: &'a [u8],
         cache: &mut PiiCache,
     ) -> RedactOutcome<'a> {
-        let (Some(regex), Some(meta_cache)) = (&self.automaton, &mut cache.meta) else {
-            return RedactOutcome::Clean(Cow::Borrowed(input));
-        };
-        self.redact_with_finder(input, &mut cache.scratch, |inp| {
-            regex.search_with(meta_cache, &inp)
-        })
+        self.redact_prefiltered(input, &mut cache.scratch, &mut cache.scan)
     }
 
     /// Single-pass scan & redaction of `input` into caller-supplied reusable `out` buffer.
@@ -390,36 +706,265 @@ impl PiiFirewall {
     /// On clean inputs (no validated PII matches), returns [`RedactOutcome::Clean`] without
     /// touching `out` or performing any heap allocation.
     pub fn redact_slice<'a>(&self, input: &'a [u8], out: &mut Vec<u8>) -> RedactOutcome<'a> {
-        let Some(ref regex) = self.automaton else {
-            return RedactOutcome::Clean(Cow::Borrowed(input));
-        };
-        self.redact_with_finder(input, out, |inp| regex.find(inp))
+        self.redact_prefiltered(input, out, &mut Scan::default())
     }
 
-    fn redact_with_finder<'a, F>(
+    /// Mask one log body into `out`, counting in `cache` until [`Self::flush_tally`].
+    /// With `DropField`, `out` may already hold part of the text and must be cut back.
+    pub(crate) fn mask_body<'a, O: MaskOut>(
+        &self,
+        input: &'a [u8],
+        cache: &mut PiiCache,
+        out: &mut O,
+    ) -> RedactOutcome<'a> {
+        cache.tally.events += 1;
+        cache.tally.fields += u64::from(!input.is_empty());
+        let res = self.redact_uncounted(input, out, &mut cache.scan);
+        cache.tally.count(&res);
+        res
+    }
+
+    /// The value of a field with everything personal masked, or nothing when the field has to go.
+    pub(crate) fn mask_field<'a>(
+        &self,
+        key: &[u8],
+        value: &'a [u8],
+        cache: &mut PiiCache,
+    ) -> Option<Cow<'a, [u8]>> {
+        if !self.enabled || self.skip_fields.iter().any(|skip| skip.as_slice() == key) {
+            return Some(Cow::Borrowed(value));
+        }
+        cache.tally.fields += 1;
+        if cache.clean.has(value) {
+            return Some(Cow::Borrowed(value));
+        }
+        let mut masked = Vec::new();
+        let res = self.redact_uncounted(value, &mut masked, &mut cache.scan);
+        cache.tally.count(&res);
+        match res {
+            RedactOutcome::Clean(text) => {
+                cache.clean.add(value);
+                Some(text)
+            }
+            RedactOutcome::Redacted { .. } => Some(Cow::Owned(masked)),
+            RedactOutcome::DropField => None,
+        }
+    }
+
+    /// An OTLP `AnyValue` with the texts inside a list or map and with bytes masked: they become
+    /// JSON and hex digits later, and the detectors do not see through escapes and hex digits.
+    /// Nothing when the field has to go.
+    pub(crate) fn mask_inside<'a>(
+        &self,
+        key: &[u8],
+        value: &'a [u8],
+        cache: &mut PiiCache,
+    ) -> Option<Cow<'a, [u8]>> {
+        let is_plain = is_number(value) || matches!(read_tag(value, &mut 0), Ok((1, 2)));
+        if !self.enabled || is_plain || self.skip_fields.iter().any(|skip| skip.as_slice() == key) {
+            return Some(Cow::Borrowed(value));
+        }
+        let mut masked = Vec::with_capacity(value.len());
+        match self.rewrite_any_value(value, cache, &mut masked, 0) {
+            KvRewrite::Clean => Some(Cow::Borrowed(value)),
+            KvRewrite::Redacted => Some(Cow::Owned(masked)),
+            KvRewrite::Drop => None,
+        }
+    }
+
+    /// The masked OTLP `AnyValue` of a field, or nothing when it has to go. A list or map becomes one
+    /// text only when there is something to mask in its names and numbers.
+    pub(crate) fn mask_any<'a>(
+        &self,
+        key: &[u8],
+        value: &'a [u8],
+        cache: &mut PiiCache,
+    ) -> Option<Cow<'a, [u8]>> {
+        let mut end = 0;
+        let is_one = read_tag(value, &mut end)
+            .and_then(|(_, wire)| skip_field(value, &mut end, wire))
+            .is_ok()
+            && end == value.len();
+        if !is_one {
+            // More than one value, of which only the first one counts elsewhere.
+            let text = value_text(value);
+            let text = self.mask_field(key, &text, cache)?;
+            let mut first = Vec::with_capacity(text.len() + 8);
+            append_len_field(1, &text, &mut first);
+            return Some(Cow::Owned(first));
+        }
+        if is_number(value) {
+            return Some(Cow::Borrowed(value));
+        }
+        let inside = self.mask_inside(key, value, cache)?;
+        let masked = match self.mask_field(key, &value_text(&inside), cache)? {
+            Cow::Owned(text) => Some(text),
+            Cow::Borrowed(_) => None,
+        };
+        let Some(text) = masked else {
+            return Some(inside);
+        };
+        let mut value = Vec::with_capacity(text.len() + 8);
+        append_len_field(1, &text, &mut value);
+        Some(Cow::Owned(value))
+    }
+
+    /// The masked text of a field, or nothing when it has to go.
+    pub(crate) fn mask_value<'a>(
+        &self,
+        key: &[u8],
+        value: Value<'a>,
+        cache: &mut PiiCache,
+    ) -> Option<Cow<'a, [u8]>> {
+        match value {
+            Value::Safe(_) | Value::Tape(..) => Some(value.text()),
+            Value::Text(text) => self.mask_field(key, text, cache),
+            Value::Any(any) if is_number(any) => Some(value_text(any)),
+            Value::Any(any) => match self.mask_inside(key, any, cache)? {
+                Cow::Borrowed(any) => match value_text(any) {
+                    Cow::Borrowed(text) => self.mask_field(key, text, cache),
+                    Cow::Owned(text) => own(self.mask_field(key, &text, cache)),
+                },
+                Cow::Owned(any) => own(self.mask_field(key, &value_text(&any), cache)),
+            },
+        }
+    }
+
+    /// Add what `cache` counted to the shared metrics. Every core writes to these, so doing it for
+    /// each log makes the cores wait for each other.
+    pub(crate) fn flush_tally(&self, cache: &mut PiiCache) {
+        self.add_counts(std::mem::take(&mut cache.tally));
+    }
+
+    fn add_counts(&self, t: PiiTally) {
+        for (total, n) in [
+            (&self.metrics.events_scanned, t.events),
+            (&self.metrics.fields_scanned, t.fields),
+            (&self.metrics.redactions_total, t.redactions),
+            (&self.metrics.fields_dropped, t.dropped),
+        ] {
+            if n > 0 {
+                total.fetch_add(n, Ordering::Relaxed);
+            }
+        }
+    }
+
+    fn redact_prefiltered<'a>(
         &self,
         input: &'a [u8],
         out: &mut Vec<u8>,
-        mut finder: F,
-    ) -> RedactOutcome<'a>
-    where
-        F: FnMut(Input<'a>) -> Option<regex_automata::Match>,
-    {
-        if input.is_empty() {
+        scan: &mut Scan,
+    ) -> RedactOutcome<'a> {
+        let res = self.redact_uncounted(input, out, scan);
+        let mut tally = PiiTally::default();
+        tally.count(&res);
+        self.add_counts(tally);
+        res
+    }
+
+    fn redact_uncounted<'a, O: MaskOut>(
+        &self,
+        input: &'a [u8],
+        out: &mut O,
+        scan: &mut Scan,
+    ) -> RedactOutcome<'a> {
+        if !self.enabled || input.is_empty() {
             return RedactOutcome::Clean(Cow::Borrowed(input));
         }
+        let only_builtin = self.has_only_builtin();
+        if only_builtin && self.triggers.on == TRIG_EMAIL {
+            return self.redact_email_only(input, out);
+        }
+        collect_trigger_windows(input, &self.triggers, &mut scan.windows);
+        if only_builtin && scan.windows.is_empty() {
+            return RedactOutcome::Clean(Cow::Borrowed(input));
+        }
+        self.redact_matches(input, out, scan)
+    }
 
+    fn redact_email_only<'a, O: MaskOut>(&self, input: &'a [u8], out: &mut O) -> RedactOutcome<'a> {
+        let rule = &self.rules[0];
         let mut cursor = 0usize;
         let mut last_copied = 0usize;
         let mut match_count = 0usize;
 
         while cursor < input.len() {
-            let Some(m) = finder(Input::new(input).span(cursor..input.len())) else {
+            let Some(at) = out.find_at_sign(input, cursor) else {
                 break;
             };
-            let start = m.start();
-            let end = m.end();
-            let rule = &self.rules[m.pattern().as_usize()];
+            if let Some((start, end)) = match_email_at(input, cursor, at) {
+                if rule.action == PiiAction::DropField {
+                    return RedactOutcome::DropField;
+                }
+                if match_count == 0 {
+                    out.begin();
+                }
+                out.keep(input, last_copied..start);
+                out.mask(rule.plain, |o| {
+                    self.emit_redacted(rule, &input[start..end], o);
+                });
+                last_copied = end;
+                match_count += 1;
+                cursor = end;
+            } else {
+                cursor = at + 1;
+            }
+        }
+
+        if match_count == 0 {
+            RedactOutcome::Clean(Cow::Borrowed(input))
+        } else {
+            out.keep(input, last_copied..input.len());
+            RedactOutcome::Redacted {
+                matches: match_count,
+            }
+        }
+    }
+
+    /// Same matches as one regex for all rules: the one that starts first, and of those the one
+    /// whose rule comes first. But that regex may read on to the end of the text after each match,
+    /// for a longer match of another rule, so here every rule remembers its own next match.
+    fn redact_matches<'a, O: MaskOut>(
+        &self,
+        input: &'a [u8],
+        out: &mut O,
+        scan: &mut Scan,
+    ) -> RedactOutcome<'a> {
+        let Scan {
+            caches,
+            windows,
+            next,
+        } = scan;
+        let mut cursor = 0usize;
+        let mut last_copied = 0usize;
+        let mut match_count = 0usize;
+
+        next.clear();
+        next.resize(
+            self.finders.len(),
+            Next {
+                start: 0,
+                end: 0,
+                window: 0,
+            },
+        );
+        let mut find_next = |next: &mut [Next], cursor: usize, all: bool| {
+            for (rule, next) in next.iter_mut().enumerate() {
+                if all || next.start < cursor {
+                    let cache = caches.get_mut(rule).and_then(Option::as_mut);
+                    self.finders[rule].find_next(input, cursor, windows, next, cache);
+                }
+            }
+        };
+        find_next(next, 0, true);
+        while cursor < input.len()
+            && let Some((rule, &Next { start, end, .. })) = next
+                .iter()
+                .enumerate()
+                .min_by_key(|(_, next)| next.start)
+                .filter(|(_, next)| next.start != usize::MAX)
+        {
+            let rule = &self.rules[rule];
             let matched = &input[start..end];
 
             let valid = match rule.validator {
@@ -430,30 +975,24 @@ impl PiiFirewall {
 
             if valid {
                 if rule.action == PiiAction::DropField {
-                    self.metrics
-                        .redactions_total
-                        .fetch_add(1, Ordering::Relaxed);
-                    self.metrics.fields_dropped.fetch_add(1, Ordering::Relaxed);
                     return RedactOutcome::DropField;
                 }
                 if match_count == 0 {
-                    out.clear();
+                    out.begin();
                 }
-                out.extend_from_slice(&input[last_copied..start]);
-                self.emit_redacted(rule, matched, out);
+                out.keep(input, last_copied..start);
+                out.mask(rule.plain, |o| self.emit_redacted(rule, matched, o));
                 last_copied = end;
                 match_count += 1;
             }
             cursor = if end > cursor { end } else { cursor + 1 };
+            find_next(next, cursor, false);
         }
 
         if match_count == 0 {
             RedactOutcome::Clean(Cow::Borrowed(input))
         } else {
-            out.extend_from_slice(&input[last_copied..]);
-            self.metrics
-                .redactions_total
-                .fetch_add(match_count as u64, Ordering::Relaxed);
+            out.keep(input, last_copied..input.len());
             RedactOutcome::Redacted {
                 matches: match_count,
             }
@@ -468,13 +1007,25 @@ impl PiiFirewall {
         event_idx: usize,
         cache: &mut PiiCache,
     ) -> usize {
-        if !self.enabled {
-            return 0;
-        }
-        let mut scratch = std::mem::take(&mut cache.scratch);
-        let n = self.redact_event_inner(tape, event_idx, cache.meta.as_mut(), &mut scratch);
-        cache.scratch = scratch;
-        n
+        let total = self.redact_event_tallied(tape, event_idx, cache);
+        self.flush_tally(cache);
+        total
+    }
+
+    /// [`Self::redact_event_cached`], counting in `cache` until [`Self::flush_tally`].
+    pub(crate) fn redact_event_tallied(
+        &self,
+        tape: &mut EventTape,
+        event_idx: usize,
+        cache: &mut PiiCache,
+    ) -> usize {
+        self.redact_event_inner(
+            tape,
+            event_idx,
+            &mut cache.scratch,
+            &mut cache.scan,
+            &mut cache.tally,
+        )
     }
 
     /// Scan and redact an event's body and all active string fields directly on an [`EventTape`].
@@ -485,35 +1036,37 @@ impl PiiFirewall {
         event_idx: usize,
         scratch: &mut Vec<u8>,
     ) -> usize {
-        self.redact_event_inner(tape, event_idx, None, scratch)
+        let mut tally = PiiTally::default();
+        let total =
+            self.redact_event_inner(tape, event_idx, scratch, &mut Scan::default(), &mut tally);
+        self.add_counts(tally);
+        total
     }
 
     fn redact_event_inner(
         &self,
         tape: &mut EventTape,
         event_idx: usize,
-        mut meta_cache: Option<&mut MetaCache>,
         scratch: &mut Vec<u8>,
+        scan: &mut Scan,
+        tally: &mut PiiTally,
     ) -> usize {
         if !self.enabled {
             return 0;
         }
-        self.metrics.events_scanned.fetch_add(1, Ordering::Relaxed);
+        tally.events += 1;
         let mut total = 0usize;
 
         // 1. Redact raw event body (zero-copy when clean).
         if let Some(ev) = tape.event(event_idx).copied()
             && !ev.body.is_empty()
+            && !ev.masks_body_late
         {
-            self.metrics.fields_scanned.fetch_add(1, Ordering::Relaxed);
+            tally.fields += 1;
             let outcome = {
                 let body = tape.slice(ev.body);
-                let res = match (&self.automaton, meta_cache.as_deref_mut()) {
-                    (Some(regex), Some(mc)) => {
-                        self.redact_with_finder(body, scratch, |inp| regex.search_with(mc, &inp))
-                    }
-                    _ => self.redact_slice(body, scratch),
-                };
+                let res = self.redact_uncounted(body, scratch, scan);
+                tally.count(&res);
                 match res {
                     RedactOutcome::Clean(_) => 0,
                     RedactOutcome::Redacted { matches } => matches,
@@ -552,14 +1105,11 @@ impl PiiFirewall {
                     continue;
                 }
             }
-            self.metrics.fields_scanned.fetch_add(1, Ordering::Relaxed);
+            tally.fields += 1;
             let action = {
                 let val_bytes = tape.slice(val_range);
-                let res = match (&self.automaton, meta_cache.as_deref_mut()) {
-                    (Some(regex), Some(mc)) => self
-                        .redact_with_finder(val_bytes, scratch, |inp| regex.search_with(mc, &inp)),
-                    _ => self.redact_slice(val_bytes, scratch),
-                };
+                let res = self.redact_uncounted(val_bytes, scratch, scan);
+                tally.count(&res);
                 match res {
                     RedactOutcome::Clean(_) => 0,
                     RedactOutcome::Redacted { matches } => matches,
@@ -666,6 +1216,91 @@ impl PiiFirewall {
         } else {
             Cow::Borrowed(wire)
         }
+    }
+
+    /// An OTLP `Resource` with everything personal masked but the service name, which routes and
+    /// tables go by.
+    pub(crate) fn redact_resource(&self, resource: &[u8], cache: &mut PiiCache) -> Vec<u8> {
+        let mut out = Vec::with_capacity(resource.len());
+        for_each_resource_field(resource, |field, is_service| {
+            if is_service || !self.enabled {
+                out.extend_from_slice(field);
+            } else if next_field(field, &mut 0).is_some() {
+                let schema = ProtoSchema::Resource;
+                self.redact_part(field, schema, RESOURCE_ATTRIBUTES, cache, &mut out);
+            }
+        });
+        out
+    }
+
+    /// An OTLP `InstrumentationScope` with everything personal masked.
+    pub(crate) fn redact_scope(&self, scope: &[u8], cache: &mut PiiCache) -> Vec<u8> {
+        if !self.enabled {
+            return scope.to_vec();
+        }
+        let mut out = Vec::with_capacity(scope.len());
+        let mut at = 0;
+        loop {
+            let start = at;
+            let Some(field) = next_field(scope, &mut at) else {
+                return out;
+            };
+            // (nothing says what is in fields that do not exist yet)
+            if matches!(field, (1..=3, 2) | (4, 0)) {
+                let schema = ProtoSchema::Scope;
+                self.redact_part(&scope[start..at], schema, SCOPE_ATTRIBUTES, cache, &mut out);
+            }
+        }
+    }
+
+    /// Append one field of an OTLP resource or scope, masked. Its attributes have the number
+    /// `attributes`.
+    fn redact_part(
+        &self,
+        field: &[u8],
+        schema: ProtoSchema,
+        attributes: u32,
+        cache: &mut PiiCache,
+        out: &mut Vec<u8>,
+    ) {
+        let start = out.len();
+        self.rewrite_proto_msg(field, cache, out, schema, 0);
+        // Lists and maps become text later, which also has names and numbers in it.
+        let mut masked = None;
+        for_each_attribute(&out[start..], attributes, |name, value| {
+            if !is_number(value)
+                && let Cow::Owned(text) = value_text(value)
+            {
+                let text = self.mask_field(name, &text, cache);
+                if !matches!(text, Some(Cow::Borrowed(_))) {
+                    masked = Some(text.map(|text| {
+                        let (mut value, mut pair) = (Vec::new(), Vec::new());
+                        append_len_field(1, &text, &mut value);
+                        append_len_field(1, name, &mut pair);
+                        append_len_field(2, &value, &mut pair);
+                        pair
+                    }));
+                }
+            }
+        });
+        if let Some(pair) = masked {
+            out.truncate(start);
+            if let Some(pair) = pair {
+                append_len_field(attributes, &pair, out);
+            }
+        }
+    }
+
+    /// The severity text of a log with everything personal masked.
+    #[inline]
+    pub(crate) fn mask_severity<'a>(&self, text: &'a [u8], cache: &mut PiiCache) -> Cow<'a, [u8]> {
+        // Only a custom rule finds something in a short word, and those have no trigger.
+        let is_word = || text.len() <= 8 && text.iter().all(u8::is_ascii_alphabetic);
+        if !self.enabled || self.has_only_builtin() && is_word() {
+            return Cow::Borrowed(text);
+        }
+        self.mask_field(b"severity_text", text, cache)
+            .unwrap_or_default()
     }
 
     #[allow(clippy::too_many_lines)]
@@ -1104,15 +1739,435 @@ fn collect_builtin_pii_rules(
     for (on, name, pat, repl, validator) in builtins {
         if on {
             patterns.push(pat.to_owned());
-            rules.push(CompiledRule {
-                name: name.to_owned(),
-                action: cfg.default_action,
-                replacement: repl.as_bytes().to_vec(),
-                keep_last: cfg.mask_keep_last,
+            rules.push(CompiledRule::new(
+                name,
+                cfg.default_action,
+                repl.as_bytes(),
+                cfg.mask_keep_last,
                 validator,
-            });
+            ));
         }
     }
+}
+
+#[inline]
+const fn is_ascii_word(b: u8) -> bool {
+    b.is_ascii_alphanumeric() || b == b'_'
+}
+
+#[inline]
+fn is_ascii_word_boundary(input: &[u8], pos: usize) -> bool {
+    let left_w = pos > 0 && is_ascii_word(input[pos - 1]);
+    let right_w = pos < input.len() && is_ascii_word(input[pos]);
+    left_w != right_w
+}
+
+/// The length of the JSON escape at the start of `text`, if it ends in a letter or digit.
+#[inline]
+fn escape_len(text: &[u8]) -> Option<usize> {
+    match text {
+        [b'\\', b'n' | b't' | b'r' | b'b' | b'f', ..] => Some(2),
+        [b'\\', b'u', hex @ ..] if hex.len() >= 4 && hex[..4].iter().all(u8::is_ascii_hexdigit) => {
+            Some(6)
+        }
+        _ => None,
+    }
+}
+
+/// Where the last JSON escape ends, if that is in `from..=to`. The letter that ends an escape is
+/// not part of the word that follows, and no built-in rule matches a backslash.
+fn after_escape(input: &[u8], from: usize, to: usize) -> Option<usize> {
+    let near = from.saturating_sub(6);
+    let slash = near + memrchr(b'\\', &input[near..to])?;
+    let end = slash + escape_len(&input[slash..])?;
+    (from..=to).contains(&end).then_some(end)
+}
+
+const EMAIL_LOCAL: u8 = 1;
+const EMAIL_DOMAIN: u8 = 2;
+
+/// Which part of an e-mail address each byte can be in.
+const EMAIL_BYTES: [u8; 256] = {
+    let mut table = [0u8; 256];
+    let mut b = 0u8;
+    while b < 128 {
+        if b.is_ascii_alphanumeric() || matches!(b, b'.' | b'-') {
+            table[b as usize] = EMAIL_LOCAL | EMAIL_DOMAIN;
+        } else if matches!(b, b'_' | b'%' | b'+') {
+            table[b as usize] = EMAIL_LOCAL;
+        }
+        b += 1;
+    }
+    table
+};
+
+#[inline]
+const fn is_email_local(b: u8) -> bool {
+    EMAIL_BYTES[b as usize] & EMAIL_LOCAL != 0
+}
+
+#[inline]
+const fn is_email_domain(b: u8) -> bool {
+    EMAIL_BYTES[b as usize] & EMAIL_DOMAIN != 0
+}
+
+#[inline]
+const fn is_jwt_char(b: u8) -> bool {
+    b.is_ascii_alphanumeric() || b == b'_' || b == b'-'
+}
+
+/// Exact deterministic matcher for `\b[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,12}\b`
+/// (ASCII / `unicode(false)` mode) anchored on `@` at `at` with search lower bound `cursor`.
+#[inline]
+fn match_email_at(input: &[u8], cursor: usize, at: usize) -> Option<(usize, usize)> {
+    if let Some((start, end)) = match_short_email(input, cursor, at) {
+        return Some((start, end));
+    }
+    match_any_email(input, cursor, at)
+}
+
+/// The common case of [`match_any_email`], where each side of the `@` is shorter than 16 bytes,
+/// compared 16 bytes at once. `None` only means that a closer look is needed.
+// (inlined, because handing the result over through memory costs as much as finding it)
+#[inline(always)]
+#[allow(clippy::inline_always)]
+fn match_short_email(input: &[u8], cursor: usize, at: usize) -> Option<(usize, usize)> {
+    let classes = |text: [u8; 16]| {
+        let text = u8x16::from(text);
+        let is = |b: u8| text.simd_eq(u8x16::splat(b));
+        let from = |first: u8, count: u8, text: u8x16| {
+            (text - u8x16::splat(first)).simd_lt(u8x16::splat(count))
+        };
+        let letter = from(b'a', 26, text | u8x16::splat(0x20));
+        let dot = is(b'.');
+        let domain = letter | from(b'0', 10, text) | dot | is(b'-');
+        (letter, dot, domain, is(b'_') | is(b'%') | is(b'+'))
+    };
+    // With less than 16 bytes on one side, the ones past the `@` are shifted out.
+    let near = &input[at.saturating_sub(16)..];
+    let (_, _, domain, local) = classes(*near.first_chunk::<16>()?);
+    let known = at.min(16);
+    if known == 0 {
+        return None;
+    }
+    let before = ((domain | local).to_bitmask() << (32 - known)).leading_ones() as usize;
+    let start = at - before;
+    // The byte before `start` is no address byte, so a word starts there if `start` is in one.
+    if before == 16
+        || start < cursor
+        || !is_ascii_word(input[start])
+        || (start > 0 && input[start - 1] == b'\\')
+    {
+        return None;
+    }
+
+    let after = &input[at + 1..];
+    let (near, skip) = match after.first_chunk::<16>() {
+        Some(near) => (near, 0),
+        None => (input.last_chunk::<16>()?, 16 - after.len()),
+    };
+    let (letter, dot, domain, _) = classes(*near);
+    let [letter, dot, domain] = [letter, dot, domain].map(|c| c.to_bitmask() >> skip);
+    let len = domain.trailing_ones();
+    let last_dot = (dot & ((1 << len) - 1)).checked_ilog2()?;
+    let ending = len - last_dot - 1;
+    let letters = (letter >> (last_dot + 1)).trailing_ones();
+    let end = len as usize;
+    (len < 16
+        && last_dot > 0
+        && (2..=12).contains(&ending)
+        && letters >= ending
+        && after.get(end) != Some(&b'_'))
+    .then_some((start, at + 1 + end))
+}
+
+/// Where the text after a JSON escape starts whose letters an address at `left` would include.
+/// Only when this must be an escape: in other text the letter belongs to the name, as in
+/// `CORP\nancy@example.com`.
+fn letter_after_escape(input: &[u8], left: usize) -> Option<usize> {
+    /// JSON text has a quote before any escape, and the first one is near the start.
+    const FIRST_QUOTE: usize = 4096;
+    let before = &input[..left];
+    let slashes = before.iter().rev().take_while(|&&b| b == b'\\').count();
+    if slashes % 2 == 0 || memchr(b'"', &before[..left.min(FIRST_QUOTE)]).is_none() {
+        return None;
+    }
+    Some(left - 1 + escape_len(&input[left - 1..])?)
+}
+
+fn match_any_email(input: &[u8], cursor: usize, at: usize) -> Option<(usize, usize)> {
+    let mut left = at;
+    while left > cursor && is_email_local(input[left - 1]) {
+        left -= 1;
+    }
+    let word_start = |hidden: usize| {
+        (left.max(hidden)..at).find(|&s| is_ascii_word_boundary(&input[hidden..], s - hidden))
+    };
+    let start = letter_after_escape(input, left)
+        .and_then(word_start)
+        .or_else(|| word_start(0))?;
+
+    let mut right = at + 1;
+    while right < input.len() && is_email_domain(input[right]) {
+        right += 1;
+    }
+    let mut q = right;
+    while q > at + 2 {
+        let domain = &input[at + 1..q];
+        let dot_rel = memrchr(b'.', domain)?;
+        let dot = at + 1 + dot_rel;
+        if dot > at + 1 {
+            let mut tld_end = dot + 1;
+            while tld_end < right && input[tld_end].is_ascii_alphabetic() {
+                tld_end += 1;
+            }
+            let tld_len = tld_end - (dot + 1);
+            if (2..=12).contains(&tld_len) && is_ascii_word_boundary(input, tld_end) {
+                return Some((start, tld_end));
+            }
+        }
+        q = dot;
+    }
+    None
+}
+
+/// The first e-mail address that starts at `from` or later and has its `@` in `part`.
+#[inline]
+fn next_email(input: &[u8], from: usize, part: Range<usize>) -> Option<(usize, usize)> {
+    let mut cursor = part.start;
+    let mut from = from;
+    loop {
+        let at = cursor + memchr(b'@', &input[cursor..part.end])?;
+        if let Some((start, end)) = match_email_at(input, from, at) {
+            return Some((start, end));
+        }
+        cursor = at + 1;
+        from = cursor;
+    }
+}
+
+/// Add a window, which starts at `escape` when that is known to be right after a JSON escape.
+/// Windows that touch become one, except that none goes over an escape.
+#[inline]
+fn push_merged_window(
+    windows: &mut Vec<Window>,
+    trigger: u16,
+    start: usize,
+    end: usize,
+    escape: Option<usize>,
+) {
+    let mut new = Window {
+        start: escape.unwrap_or(start),
+        end,
+        triggers: trigger,
+        after_escape: escape.is_some(),
+    };
+    while let Some(last) = windows.last_mut()
+        && new.start <= last.end
+    {
+        new.end = new.end.max(last.end);
+        new.triggers |= last.triggers;
+        if new.after_escape && last.start < new.start {
+            last.end = new.start;
+            break;
+        }
+        new.start = if last.after_escape {
+            last.start
+        } else {
+            new.start.min(last.start)
+        };
+        new.after_escape |= last.after_escape;
+        windows.pop();
+    }
+    windows.push(new);
+}
+
+/// Every credit card rule starts with four digits, maybe a separator, and four more digits.
+#[inline]
+fn starts_like_card(text: &[u8]) -> bool {
+    let Some((first, rest)) = text.split_first_chunk::<4>() else {
+        return false;
+    };
+    let rest = match rest {
+        [b' ' | b'-', rest @ ..] => rest,
+        _ => rest,
+    };
+    let digits = |four: &[u8; 4]| four.iter().all(u8::is_ascii_digit);
+    digits(first) && rest.first_chunk::<4>().is_some_and(digits)
+}
+
+#[inline]
+#[allow(clippy::too_many_lines)]
+fn inspect_trigger_pos(input: &[u8], pos: usize, bits: u16, windows: &mut Vec<Window>) {
+    let len = input.len();
+    // Where to go on looking for the end of a long token. Starting at `pos` each time would read
+    // text that repeats the start of a token over and over.
+    let reached = windows.last().map_or(0, |last| last.end);
+    if (bits & TRIG_EMAIL) != 0
+        && pos >= 1
+        && pos + 5 <= len
+        && is_email_local(input[pos - 1])
+        && is_email_domain(input[pos + 1])
+    {
+        // A short address reaches as far as the loops below would go.
+        let (ws, we) = match_short_email(input, 0, pos).unwrap_or_else(|| {
+            let mut ws = pos - 1;
+            while ws > 0 && is_email_local(input[ws - 1]) {
+                ws -= 1;
+            }
+            let mut we = pos + 2;
+            while we < len && is_email_domain(input[we]) {
+                we += 1;
+            }
+            (ws, we)
+        });
+        // (the matcher looks for an escape itself)
+        push_merged_window(windows, TRIG_EMAIL, ws, we, None);
+    }
+    // A card right after an escape that ends in a digit, which hides where the number starts.
+    if (bits & TRIG_CC) != 0
+        && input[pos] == b'\\'
+        && let Some(skip) = escape_len(&input[pos..])
+        && starts_like_card(&input[pos + skip..])
+    {
+        let start = pos + skip;
+        push_merged_window(windows, TRIG_CC, start, (start + 24).min(len), Some(start));
+    }
+    let mut push = |trigger, start, end| {
+        let escape = after_escape(input, start, pos);
+        push_merged_window(windows, trigger, start, end, escape);
+    };
+    if (bits & TRIG_SSN) != 0
+        && pos >= 3
+        && pos + 8 <= len
+        && input[pos + 3] == b'-'
+        && [pos - 3..pos, pos + 1..pos + 3, pos + 4..pos + 8]
+            .into_iter()
+            .all(|part| input[part].iter().all(u8::is_ascii_digit))
+    {
+        push(TRIG_SSN, pos - 3, pos + 8);
+    }
+    if (bits & TRIG_CC) != 0
+        && pos + 13 <= len
+        && starts_like_card(&input[pos..])
+        && (pos == 0 || !is_ascii_word(input[pos - 1]) || after_escape(input, pos, pos).is_some())
+    {
+        push(TRIG_CC, pos, (pos + 24).min(len));
+    }
+    if (bits & TRIG_JWT) != 0 && pos >= 14 && pos + 18 <= len && &input[pos - 3..pos] == b".ey" {
+        let mut ws = pos - 3;
+        while ws > 0 && is_jwt_char(input[ws - 1]) {
+            ws -= 1;
+        }
+        let mut we = reached.max(pos + 1);
+        while we < len && (is_jwt_char(input[we]) || input[we] == b'.') {
+            we += 1;
+        }
+        push(TRIG_JWT, ws, we);
+    }
+    if (bits & TRIG_AWS) != 0
+        && pos + 20 <= len
+        && matches!(&input[pos..pos + 4], b"AKIA" | b"ASIA" | b"ABIA" | b"ACCA")
+    {
+        push(TRIG_AWS, pos, pos + 20);
+    }
+    if (bits & TRIG_GCP) != 0 && pos >= 2 && pos + 37 <= len && &input[pos - 2..pos + 2] == b"AIza"
+    {
+        push(TRIG_GCP, pos - 2, pos + 37);
+    }
+    if (bits & TRIG_GH) != 0 {
+        if pos >= 3
+            && pos + 37 <= len
+            && matches!(
+                &input[pos - 3..pos],
+                b"ghp" | b"gho" | b"ghu" | b"ghs" | b"ghr"
+            )
+        {
+            push(TRIG_GH, pos - 3, pos + 37);
+        } else if pos >= 6
+            && pos + 27 <= len
+            && &input[pos - 6..pos] == b"github"
+            && input[pos + 1..].starts_with(b"pat_")
+        {
+            let mut we = reached.max(pos + 5);
+            while we < len && is_ascii_word(input[we]) {
+                we += 1;
+            }
+            push(TRIG_GH, pos - 6, we);
+        }
+    }
+    if (bits & TRIG_IPV4) != 0
+        && pos >= 1
+        && pos + 6 <= len
+        && input[pos - 1].is_ascii_digit()
+        && input[pos + 1].is_ascii_digit()
+    {
+        let mut ws = pos - 1;
+        let min_ws = pos.saturating_sub(12);
+        while ws > min_ws && (input[ws - 1].is_ascii_digit() || input[ws - 1] == b'.') {
+            ws -= 1;
+        }
+        let mut we = pos + 2;
+        let max_we = (pos + 14).min(len);
+        while we < max_we && (input[we].is_ascii_digit() || input[we] == b'.') {
+            we += 1;
+        }
+        push(TRIG_IPV4, ws, we);
+    }
+    if (bits & TRIG_PHONE) != 0
+        && pos + 12 <= len
+        && input[pos + 1].is_ascii_digit()
+        && input[pos + 2].is_ascii_digit()
+        && matches!(
+            input[pos + 3],
+            b'-' | b'.' | b' ' | b'\t' | b'\r' | b'\n' | 0x0b | 0x0c | b')'
+        )
+    {
+        push(TRIG_PHONE, pos.saturating_sub(4), (pos + 15).min(len));
+    }
+}
+
+/// Scan `input` once for bytes needed by active built-in detectors, populating `windows` with
+/// sorted, disjoint byte ranges around confirmed candidate hits.
+fn collect_trigger_windows(input: &[u8], triggers: &Triggers, windows: &mut Vec<Window>) {
+    const BLOCKS: usize = 16;
+    windows.clear();
+    let Triggers {
+        on,
+        byte_bits,
+        wanted,
+    } = triggers;
+    if *on == 0 {
+        return;
+    }
+    let mut inspect = |mut starts: u64, from: usize| {
+        while starts != 0 {
+            let pos = from + starts.trailing_zeros() as usize;
+            starts &= starts - 1;
+            inspect_trigger_pos(input, pos, byte_bits[usize::from(input[pos])], windows);
+        }
+    };
+    let mut starts = [0u64; BLOCKS];
+    let (whole, rest) = input.as_chunks::<64>();
+    for (part, text) in whole.chunks(BLOCKS).enumerate() {
+        find_starts(text, wanted, &mut starts);
+        for (block, &starts) in starts[..text.len()].iter().enumerate() {
+            inspect(starts, (part * BLOCKS + block) * 64);
+        }
+    }
+    if rest.is_empty() {
+        return;
+    }
+    // The last 64 bytes are read where they are, because reading a fresh copy has to wait for it.
+    let mut padded = [0u8; 64];
+    let (last, seen) = if let Some(last) = input.last_chunk::<64>() {
+        (last, 64 - rest.len())
+    } else {
+        padded[..rest.len()].copy_from_slice(rest);
+        (&padded, 0)
+    };
+    find_starts(std::slice::from_ref(last), wanted, &mut starts);
+    inspect(starts[0] >> seen, whole.len() * 64);
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -1636,6 +2691,292 @@ fn hex_nibble(b: u8) -> Result<u8, PiiError> {
 mod tests {
     use super::*;
     use crate::tape::EventKind;
+
+    /// The hand-written e-mail matcher against the regex it stands for, on random text.
+    #[test]
+    fn email_matcher_finds_the_same_as_the_regex() {
+        const BYTES: &[u8] = b"abzAZ09...__%+--@@@@ /\xc3\xa9\\\\\\nu\"";
+        let regex = regex_automata::meta::Regex::builder()
+            .syntax(
+                regex_automata::util::syntax::Config::new()
+                    .unicode(false)
+                    .utf8(false),
+            )
+            .configure(regex_automata::meta::Config::new().utf8_empty(false))
+            .build(r"\b[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,12}\b")
+            .unwrap();
+        let mut seed = 0x2545_f491_4f6c_dd1d_u64;
+        let mut random = move |below: usize| {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            usize::try_from(seed % below as u64).unwrap()
+        };
+        let mut found = 0;
+        for round in 0..200_000 {
+            let mut text: Vec<u8> = (0..random(70))
+                .map(|_| BYTES[random(BYTES.len())])
+                .collect();
+            if round % 2 == 0 {
+                let at = random(text.len() + 1);
+                let name = &b"john.smith_9@mail-1.example.com"[random(12)..][..19];
+                text.splice(at..at, name.iter().copied());
+            }
+            let (mut got, mut want) = (Vec::new(), Vec::new());
+            let mut cursor = 0;
+            while let Some((start, end)) = find_email(&regex, &text, cursor) {
+                want.push((start, end));
+                cursor = end;
+            }
+            cursor = 0;
+            while let Some(at) = memchr(b'@', &text[cursor..]).map(|at| cursor + at) {
+                if let Some((start, end)) = match_email_at(&text, cursor, at) {
+                    got.push((start, end));
+                    cursor = end;
+                } else {
+                    cursor = at + 1;
+                }
+            }
+            found += got.len();
+            assert_eq!(got, want, "{:?}", text.escape_ascii().to_string());
+        }
+        assert!(found > 10_000, "{found}");
+    }
+
+    #[test]
+    #[allow(clippy::too_many_lines)]
+    fn looking_only_near_triggers_finds_the_same_as_the_regex() {
+        const PIECES: [&[u8]; 47] = [
+            b"123-45-6789",
+            b"078-05-1120",
+            b"4111111111111111",
+            b"4111 1111 1111 1111",
+            b"5500-0000-0000-0004",
+            b"3782 822463 10005",
+            b"378282246310005",
+            b"6011000990139424",
+            b"4111",
+            b"3456",
+            b"55",
+            b"000001234567",
+            b"john.smith@example.com",
+            b"a@b.co",
+            b"@",
+            b"@example.org",
+            b"AKIAIOSFODNN7EXAMPLE",
+            b"ASIA",
+            b"AIzaSyA1234567890abcdefghijklmnopqrstuv",
+            b"AIza",
+            b"ghp_abcdefghijklmnopqrstuvwxyz0123456789",
+            b"github_pat_11ABCDEFG0abcdefghijklmnop",
+            b"gh",
+            b"_",
+            b"eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxMjM0In0.c2lnbmF0dXJl",
+            b".eyJ",
+            b"10.1.2.3",
+            b"255.255.255.255",
+            b"1.2.3",
+            b"(555) 123-4567",
+            b"1-555-123-4567",
+            b"555.123.4567",
+            b"-",
+            b" ",
+            b" ",
+            b".",
+            b"=",
+            b"status=200 path=/api/v1/x_y ",
+            b"\xc3\xa9",
+            b"\xff",
+            b"\\n",
+            b"\\t",
+            b"\\u003c",
+            b"\\u00a0",
+            b"\\u0009",
+            b"\\\"",
+            b"\\",
+        ];
+        const CUSTOM: [(&str, &str); 4] = [
+            ("path", r"/api/v\d+"),
+            ("digits", r"\d{3}[-.]\d+"),
+            ("anything_at", r"[a-z.]+@"),
+            ("maybe_nothing", r"(?:gh)?"),
+        ];
+        let mut seed = 0x9e37_79b9_7f4a_7c15_u64;
+        let mut random = move |below: usize| {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            usize::try_from(seed % below as u64).unwrap()
+        };
+        let mut redacted = 0;
+        for on in 0..512u32 {
+            let on = |detector: u32| on >> detector & 1 == 1;
+            let cfg = PiiConfig {
+                enabled: true,
+                default_action: PiiAction::Mask,
+                detect_ssn: on(0),
+                detect_credit_card: on(1),
+                detect_jwt: on(2),
+                detect_aws_key: on(3),
+                detect_gcp_key: on(4),
+                detect_github_token: on(5),
+                detect_email: on(6),
+                detect_ipv4: on(7),
+                detect_phone: on(8),
+                custom_rules: CUSTOM[..random(CUSTOM.len() + 1)]
+                    .iter()
+                    .map(|&(name, pattern)| CustomPiiRule {
+                        name: name.to_owned(),
+                        pattern: pattern.to_owned(),
+                        ..Default::default()
+                    })
+                    .collect(),
+                ..Default::default()
+            };
+            let fw = PiiFirewall::compile(&cfg).unwrap();
+            let regex = plain_regexes(&cfg);
+            let mut cache = fw.new_cache();
+            for _ in 0..100 {
+                let mut text = Vec::new();
+                for _ in 0..random(24) {
+                    text.extend_from_slice(PIECES[random(PIECES.len())]);
+                    if random(3) == 0 {
+                        text.push(b' ');
+                    }
+                }
+                let expected = redact_reference_full(&fw, &regex, &text);
+                let actual = redact_fast_cached(&fw, &mut cache, &text);
+                let shown = |(kind, text): &(u8, Vec<u8>)| (*kind, text.escape_ascii().to_string());
+                assert_eq!(
+                    shown(&actual),
+                    shown(&expected),
+                    "{} {cfg:?}",
+                    text.escape_ascii()
+                );
+                redacted += usize::from(actual.0 == 1);
+            }
+        }
+        assert!(redacted > 10_000, "{redacted}");
+    }
+
+    /// In JSON text a line end before a card number is the letter `n` after a backslash.
+    #[test]
+    fn json_escapes_are_not_part_of_the_word_that_follows() {
+        let all = PiiConfig {
+            enabled: true,
+            detect_ipv4: true,
+            detect_phone: true,
+            ..Default::default()
+        };
+        let only_email = PiiConfig {
+            detect_email: true,
+            ..all_off_pii_config()
+        };
+        let secrets = [
+            "john.smith_9@mail-1.example.com",
+            "a-long-name.of-someone@a-long-name.example.com",
+            "123-45-6789",
+            "4111111111111111",
+            "4111 1111 1111 1111",
+            "eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxMjM0In0.c2lnbmF0dXJl",
+            "AKIAIOSFODNN7EXAMPLE",
+            "AIzaSyA1234567890abcdefghijklmnopqrstuv",
+            "ghp_abcdefghijklmnopqrstuvwxyz0123456789",
+            "github_pat_11ABCDEFG0abcdefghijklmnop",
+            "10.1.2.3",
+            "555-123-4567",
+            "1-555-123-4567",
+        ];
+        let escapes = [
+            r"\n", r"\t", r"\r", r"\b", r"\f", r"\u003c", r"\u00a0", r"\u0009", r"\\n",
+        ];
+        for (cfg, secrets) in [(&all, &secrets[..]), (&only_email, &secrets[..2])] {
+            let fw = PiiFirewall::compile(cfg).unwrap();
+            let mut cache = fw.new_cache();
+            for secret in secrets {
+                for escape in escapes {
+                    for before in ["", "4111 1111 1111 1111", "a@b.co", "at 10.1.2.3"] {
+                        let mut mask = |between: &str| {
+                            let text = format!(r#"{{"m":"{before}{between}{secret}\n{secret}"}}"#);
+                            let (_, masked) = redact_fast_cached(&fw, &mut cache, text.as_bytes());
+                            String::from_utf8(masked).unwrap()
+                        };
+                        let masked = mask(escape);
+                        assert!(!masked.contains(secret), "{masked}");
+                        // (an address after a backslash that is text may include the letter)
+                        if !(escape.starts_with(r"\\") && secret.contains('@')) {
+                            assert_eq!(masked, mask("~").replacen('~', escape, 1));
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn a_name_after_a_backslash_is_masked_as_a_whole() {
+        let fw = PiiFirewall::compile(&PiiConfig {
+            enabled: true,
+            ..Default::default()
+        })
+        .unwrap();
+        let mut cache = fw.new_cache();
+        for (text, name) in [
+            (r"CORP\~", "u1234@corp.example"),
+            (r"CORP\~ logged in", "nancy@corp.example"),
+            (r#"{"user":"CORP\\~"}"#, "u1234@corp.example"),
+            (r#"{"user":"CORP\\~"}"#, "nancy@corp.example"),
+            // (nothing is left of the address without the escape)
+            (r#"{"user":"\~"}"#, "u1234@corp.example"),
+        ] {
+            let (_, masked) =
+                redact_fast_cached(&fw, &mut cache, text.replace('~', name).as_bytes());
+            let want = text.replace('~', "[REDACTED:EMAIL]");
+            assert_eq!(String::from_utf8(masked).unwrap(), want);
+        }
+    }
+
+    #[test]
+    fn repeated_starts_do_not_take_quadratic_time() {
+        let fw = PiiFirewall::compile(&PiiConfig {
+            enabled: true,
+            detect_ipv4: true,
+            detect_phone: true,
+            custom_rules: vec![CustomPiiRule {
+                name: "order".to_owned(),
+                pattern: r"order-\d+".to_owned(),
+                ..Default::default()
+            }],
+            ..Default::default()
+        })
+        .unwrap();
+        let mut cache = fw.new_cache();
+        let started = std::time::Instant::now();
+        for piece in [
+            ".eyJ",
+            "eyJ.",
+            "github_pat_",
+            "ghp_",
+            "a@",
+            "a@a.",
+            "a.",
+            "@",
+            "1.",
+            "123-45-",
+            "4111 ",
+            "4111",
+            "AKIA",
+            "AIza",
+            "555-",
+            "\\na@b.co",
+            "\\\\",
+        ] {
+            let text = piece.repeat((1 << 20) / piece.len());
+            let _ = fw.mask_body(text.as_bytes(), &mut cache, &mut Vec::new());
+        }
+        // (less than a second; quadratic work would take many minutes)
+        assert!(started.elapsed().as_secs() < 60);
+    }
 
     #[test]
     fn single_pass_pii_mask_hash_ff1_drop_and_clean_fast_path() {
@@ -2316,5 +3657,278 @@ mod tests {
         let mut prom = String::new();
         fw.metrics().render_prometheus(&mut prom);
         assert!(prom.contains("hallow_pii_depth_limit_redactions_total 1"));
+    }
+
+    /// One regex for all rules, run over the whole text.
+    /// One regex for each rule.
+    fn plain_regexes(cfg: &PiiConfig) -> Vec<MetaRegex> {
+        let mut patterns = Vec::new();
+        collect_builtin_pii_rules(cfg, &mut patterns, &mut Vec::new());
+        patterns.extend(cfg.custom_rules.iter().map(|rule| rule.pattern.clone()));
+        let regex = |pattern: &String| {
+            MetaRegex::builder()
+                .syntax(syntax::Config::new().unicode(false))
+                .build(pattern)
+                .unwrap()
+        };
+        patterns.iter().map(regex).collect()
+    }
+
+    /// The letters and digits of JSON escapes replaced, so that they are in no word.
+    fn without_escapes(input: &[u8], is_escape: impl Fn(usize) -> bool) -> Vec<u8> {
+        let mut out = input.to_vec();
+        for at in 0..input.len() {
+            if let Some(len) = escape_len(&input[at..])
+                && is_escape(at)
+            {
+                out[at + 1..at + len].fill(b'!');
+            }
+        }
+        out
+    }
+
+    /// An address does not include the letter of an escape before it, unless there would be no
+    /// address then or this may not be an escape.
+    fn find_email(regex: &MetaRegex, input: &[u8], from: usize) -> Option<(usize, usize)> {
+        let json = without_escapes(input, |at| {
+            let slashes = input[..=at].iter().rev().take_while(|&&b| b == b'\\');
+            slashes.count() % 2 == 1 && input[..at].contains(&b'"')
+        });
+        let [json, text] = [&json, input].map(|text| {
+            let found = regex.find(Input::new(text).span(from..input.len()))?;
+            Some((found.start(), found.end()))
+        });
+        let sign = |(start, _)| input[start..].iter().position(|&b| b == b'@').unwrap() + start;
+        json.filter(|&json| text.is_none_or(|text| sign(json) <= sign(text)))
+            .or(text)
+    }
+
+    fn redact_reference_full(
+        fw: &PiiFirewall,
+        regexes: &[MetaRegex],
+        input: &[u8],
+    ) -> (u8, Vec<u8>) {
+        let mut out = Vec::new();
+        let (mut cursor, mut last_copied, mut count) = (0, 0, 0);
+        let plain = without_escapes(input, |_| true);
+        while cursor < input.len() {
+            let first = regexes.iter().enumerate().filter_map(|(rule, regex)| {
+                let find = |text: &[u8]| {
+                    let found = regex.find(Input::new(text).span(cursor..text.len()))?;
+                    Some((found.start(), found.end()))
+                };
+                let (start, end) = match fw.finders[rule].trigger {
+                    0 => find(input),
+                    TRIG_EMAIL => find_email(regex, input, cursor),
+                    _ => find(&plain),
+                }?;
+                Some((start, rule, end))
+            });
+            let Some((start, rule, end)) = first.min() else {
+                break;
+            };
+            let rule = &fw.rules[rule];
+            let matched = &input[start..end];
+            let valid = match rule.validator {
+                PostValidator::None => true,
+                PostValidator::Ssn => is_valid_us_ssn(matched),
+                PostValidator::CreditCardLuhn => is_valid_luhn_pan(matched),
+            };
+            if valid {
+                if rule.action == PiiAction::DropField {
+                    return (2, Vec::new());
+                }
+                out.extend_from_slice(&input[last_copied..start]);
+                fw.emit_redacted(rule, matched, &mut out);
+                last_copied = end;
+                count += 1;
+            }
+            cursor = if end > cursor { end } else { cursor + 1 };
+        }
+        out.extend_from_slice(&input[last_copied..]);
+        (u8::from(count > 0), out)
+    }
+
+    fn redact_fast_cached(fw: &PiiFirewall, cache: &mut PiiCache, input: &[u8]) -> (u8, Vec<u8>) {
+        match fw.redact_slice_cached(input, cache) {
+            RedactOutcome::Clean(_) => (0, input.to_vec()),
+            RedactOutcome::Redacted { .. } => (1, cache.scratch.clone()),
+            RedactOutcome::DropField => (2, Vec::new()),
+        }
+    }
+
+    fn all_off_pii_config() -> PiiConfig {
+        PiiConfig {
+            enabled: true,
+            detect_ssn: false,
+            detect_credit_card: false,
+            detect_email: false,
+            detect_jwt: false,
+            detect_aws_key: false,
+            detect_gcp_key: false,
+            detect_github_token: false,
+            detect_ipv4: false,
+            detect_phone: false,
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    #[allow(clippy::too_many_lines)]
+    fn prefiltered_masking_matches_full_regex_byte_for_byte_across_all_detectors_and_actions() {
+        let jwt = "eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxMjM0NTY3ODkwIn0.SflKxwRJSMeKKF2QT4fwpMeJf36POk6yJV_adQssw5c";
+        let aws = "AKIAIOSFODNN7EXAMPLE";
+        let gcp = "AIzaSyD-9x0123456789abcdefGHIJKLMNOPQRS";
+        let gh1 = "ghp_0123456789abcdef0123456789abcdef0123";
+        let gh2 = "github_pat_0123456789abcdef0123456789_extra";
+        let corpus: Vec<Vec<u8>> = vec![
+            b"".to_vec(),
+            b"clean log with no sensitive data at all 12345".to_vec(),
+            b"user=alice@example.com status=200".to_vec(),
+            b"a@b.com.c@d.com".to_vec(),
+            b"...a@b.com ..@b.com a@.com a@b.co.uk1 a@b.abcdefghijklm a@b.com_foo a@b.com-foo"
+                .to_vec(),
+            b"foo@bar@baz.com x.y+z%1-2_3@sub.domain.co.uk".to_vec(),
+            b"ssn=123-45-6789 invalid=000-00-0000 invalid2=666-12-3456".to_vec(),
+            b"123-45-6789@example.com 000-00-0000@example.com".to_vec(),
+            b"cc=4111-1111-1111-1111 badcc=4111-1111-1111-1112 amex=378282246310005".to_vec(),
+            b"4111-1111-1111-1111@foo.com".to_vec(),
+            format!("auth=Bearer {jwt} done").into_bytes(),
+            format!("aws={aws} gcp={gcp}").into_bytes(),
+            format!("gh={gh1} pat={gh2}").into_bytes(),
+            b"ip=192.168.1.42 badip=999.1.2.3 ip2=10.0.0.1".to_vec(),
+            b"tel=415-555-0199 p2=+1-415-555-0199 p3=a+1-415-555-0199 p4=a(415) 555-0199"
+                .to_vec(),
+            format!("all: alice@example.com 123-45-6789 4111-1111-1111-1111 {jwt} {aws} {gcp} {gh1} {gh2} 10.1.2.3 415-555-0199")
+                .into_bytes(),
+            b"nonutf8 \xff\xfe alice@example.com \x00\x08 123-45-6789 \xff".to_vec(),
+        ];
+
+        // 1. Every detector alone, plus all 9 together
+        let mut configs = Vec::new();
+        for bit in 0u16..9 {
+            let mut c = all_off_pii_config();
+            c.detect_ssn = bit == 0;
+            c.detect_credit_card = bit == 1;
+            c.detect_email = bit == 2;
+            c.detect_jwt = bit == 3;
+            c.detect_aws_key = bit == 4;
+            c.detect_gcp_key = bit == 5;
+            c.detect_github_token = bit == 6;
+            c.detect_ipv4 = bit == 7;
+            c.detect_phone = bit == 8;
+            configs.push(c);
+        }
+        // Pairs & triples (SIMD 2/3 byte paths + table path)
+        for pair in [(2, 0), (2, 3), (2, 5), (0, 4), (2, 1), (7, 8)] {
+            let mut c = all_off_pii_config();
+            for b in [pair.0, pair.1] {
+                match b {
+                    0 => c.detect_ssn = true,
+                    1 => c.detect_credit_card = true,
+                    2 => c.detect_email = true,
+                    3 => c.detect_jwt = true,
+                    4 => c.detect_aws_key = true,
+                    5 => c.detect_gcp_key = true,
+                    6 => c.detect_github_token = true,
+                    7 => c.detect_ipv4 = true,
+                    _ => c.detect_phone = true,
+                }
+            }
+            configs.push(c);
+        }
+        // All 9 together across all 4 actions + mask_keep_last
+        for (action, keep_last) in [
+            (PiiAction::Mask, 0),
+            (PiiAction::Mask, 4),
+            (PiiAction::Sha256Hash, 0),
+            (PiiAction::Ff1Encrypt, 0),
+            (PiiAction::DropField, 0),
+        ] {
+            configs.push(PiiConfig {
+                enabled: true,
+                default_action: action,
+                mask_keep_last: keep_last,
+                hash_salt: "test-salt".to_owned(),
+                ff1_key_hex: "00112233445566778899aabbccddeeff".to_owned(),
+                detect_ssn: true,
+                detect_credit_card: true,
+                detect_email: true,
+                detect_jwt: true,
+                detect_aws_key: true,
+                detect_gcp_key: true,
+                detect_github_token: true,
+                detect_ipv4: true,
+                detect_phone: true,
+                ..Default::default()
+            });
+        }
+
+        for cfg in &configs {
+            let fw = PiiFirewall::compile(cfg).unwrap();
+            let regex = plain_regexes(cfg);
+            let mut cache = fw.new_cache();
+            for sample in &corpus {
+                let expected = redact_reference_full(&fw, &regex, sample);
+                let actual = redact_fast_cached(&fw, &mut cache, sample);
+                assert_eq!(
+                    actual,
+                    expected,
+                    "prefilter mismatch for cfg={cfg:?} input={:?}",
+                    String::from_utf8_lossy(sample)
+                );
+            }
+        }
+    }
+
+    proptest::proptest! {
+        #![proptest_config(proptest::prelude::ProptestConfig::with_cases(256))]
+
+        #[test]
+        fn proptest_prefiltered_masking_matches_full_regex(
+            mask_bits in 1u16..512,
+            parts in proptest::collection::vec(
+                proptest::prop_oneof![
+                    proptest::collection::vec(proptest::prelude::any::<u8>(), 0..24),
+                    proptest::prelude::Just(b"alice@example.com".to_vec()),
+                    proptest::prelude::Just(b".b@c.co".to_vec()),
+                    proptest::prelude::Just(b"123-45-6789".to_vec()),
+                    proptest::prelude::Just(b"000-00-0000".to_vec()),
+                    proptest::prelude::Just(b"4111-1111-1111-1111".to_vec()),
+                    proptest::prelude::Just(b"AKIAIOSFODNN7EXAMPLE".to_vec()),
+                    proptest::prelude::Just(b"AIzaSyD-9x0123456789abcdefGHIJKLMNOPQRS".to_vec()),
+                    proptest::prelude::Just(b"ghp_0123456789abcdef0123456789abcdef0123".to_vec()),
+                    proptest::prelude::Just(b"10.0.1.25".to_vec()),
+                    proptest::prelude::Just(b"+1-415-555-0199".to_vec()),
+                    proptest::prelude::Just(b"@.-_ ".to_vec()),
+                    proptest::prelude::Just(b"\\n".to_vec()),
+                    proptest::prelude::Just(b"\\u00a0".to_vec()),
+                ],
+                1..8,
+            ),
+        ) {
+            let mut input = Vec::new();
+            for p in parts {
+                input.extend_from_slice(&p);
+            }
+            let cfg = PiiConfig {
+                enabled: true,
+                detect_ssn: (mask_bits & (1 << 0)) != 0,
+                detect_credit_card: (mask_bits & (1 << 1)) != 0,
+                detect_email: (mask_bits & (1 << 2)) != 0,
+                detect_jwt: (mask_bits & (1 << 3)) != 0,
+                detect_aws_key: (mask_bits & (1 << 4)) != 0,
+                detect_gcp_key: (mask_bits & (1 << 5)) != 0,
+                detect_github_token: (mask_bits & (1 << 6)) != 0,
+                detect_ipv4: (mask_bits & (1 << 7)) != 0,
+                detect_phone: (mask_bits & (1 << 8)) != 0,
+                ..Default::default()
+            };
+            let fw = PiiFirewall::compile(&cfg).unwrap();
+            let mut cache = fw.new_cache();
+            let expected = redact_reference_full(&fw, &plain_regexes(&cfg), &input);
+            let actual = redact_fast_cached(&fw, &mut cache, &input);
+            proptest::prop_assert_eq!(actual, expected);
+        }
     }
 }

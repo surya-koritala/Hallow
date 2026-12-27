@@ -17,11 +17,14 @@ pub mod http_intake;
 pub mod prometheus_scrape;
 pub mod streaming;
 pub mod syslog;
+pub mod tail;
 pub mod wire_protocols;
 
+use crate::destinations::fields::LogFields;
+use crate::direct_path::DirectLogRecord;
 use crate::wire::{append_len_field, encode_varint};
 use bytes::Bytes;
-use flate2::read::GzDecoder;
+use flate2::read::MultiGzDecoder;
 use serde::Deserialize;
 use socket2::{Domain, Protocol, SockAddr, Socket, Type};
 use std::fmt::Write as _;
@@ -57,7 +60,10 @@ pub use extra_protocols::{
     NatsSourceConfig, NatsSourceHandle, SnmpTrapSourceConfig, SnmpTrapSourceHandle,
     spawn_gelf_source, spawn_metrics_line_source, spawn_nats_source, spawn_snmp_trap_source,
 };
-pub use http_intake::{HttpIntakeConfig, HttpIntakeHandle, spawn_http_intake_source};
+pub use http_intake::{
+    HttpIntakeConfig, HttpIntakeHandle, spawn_http_intake_source,
+    spawn_http_intake_source_with_direct,
+};
 pub use prometheus_scrape::{
     K8sPodSnapshotFn, PromMetricType, PrometheusScrapeConfig, PrometheusScrapeMetrics,
     PrometheusScrapeTarget, ScrapeMetricFilter, ScrapedMetricSample, discover_k8s_scrape_targets,
@@ -65,11 +71,16 @@ pub use prometheus_scrape::{
     spawn_prometheus_scrape_source,
 };
 pub use streaming::{
-    FileTailConfig, FileTailHandle, KafkaSourceConfig, KafkaSourceHandle, S3SqsSourceConfig,
-    S3SqsSourceHandle, spawn_file_tail_source, spawn_kafka_source, spawn_s3_sqs_source,
+    KafkaSourceConfig, KafkaSourceHandle, S3SqsSourceConfig, S3SqsSourceHandle, spawn_kafka_source,
+    spawn_s3_sqs_source,
 };
 pub use syslog::{
-    SyslogSourceConfig, SyslogSourceHandle, spawn_syslog_source, spawn_syslog_source_with_transport,
+    SyslogSourceConfig, SyslogSourceHandle, spawn_syslog_source, spawn_syslog_source_with_direct,
+    spawn_syslog_source_with_transport,
+};
+pub use tail::{
+    FileTailConfig, FileTailHandle, FileTailTurn, spawn_file_tail_source,
+    spawn_file_tail_source_with_direct,
 };
 pub use wire_protocols::{
     FluentSourceConfig, FluentSourceHandle, NetflowSourceConfig, NetflowSourceHandle,
@@ -260,6 +271,8 @@ pub struct SourceSupervisor {
     io_uring: Option<crate::io_uring_transport::IoUringConfig>,
     io_uring_metrics: Option<std::sync::Arc<crate::io_uring_transport::IoUringMetrics>>,
     k8s_pods: Option<K8sPodSnapshotFn>,
+    direct_ctx: Option<crate::direct_path::DirectLogContext>,
+    files_turn: FileTailTurn,
     inner: std::sync::Mutex<SupervisorInner>,
 }
 
@@ -315,24 +328,59 @@ impl SourceSupervisor {
         io_uring_metrics: Option<std::sync::Arc<crate::io_uring_transport::IoUringMetrics>>,
         k8s_pods: Option<K8sPodSnapshotFn>,
     ) -> std::io::Result<Self> {
+        Self::spawn_with_direct(
+            cfg,
+            sink,
+            metrics,
+            io_uring,
+            io_uring_metrics,
+            k8s_pods,
+            None,
+        )
+    }
+
+    /// Spawn all enabled telemetry sources configured under `[sources]`, wiring optional Linux
+    /// `io_uring` transport, live Kubernetes pod discovery, and the single-pass direct log path.
+    ///
+    /// # Errors
+    /// Returns `std::io::Error` if any enabled source fails address validation, bind, or TLS setup.
+    #[allow(clippy::too_many_lines)]
+    pub fn spawn_with_direct(
+        cfg: &SourcesConfig,
+        sink: std::sync::Arc<dyn SourceSink>,
+        metrics: std::sync::Arc<SourceMetrics>,
+        io_uring: Option<&crate::io_uring_transport::IoUringConfig>,
+        io_uring_metrics: Option<std::sync::Arc<crate::io_uring_transport::IoUringMetrics>>,
+        k8s_pods: Option<K8sPodSnapshotFn>,
+        direct_ctx: Option<crate::direct_path::DirectLogContext>,
+    ) -> std::io::Result<Self> {
         let s = &sink;
         let m = &metrics;
         let u_metrics = &io_uring_metrics;
         let k8s_cb = &k8s_pods;
+        let d_ctx = &direct_ctx;
+        let files_turn = FileTailTurn::default();
         let mut inner = SupervisorInner {
             addrs: SourceAddresses::default(),
             syslog: SourceSlot::spawn(&cfg.syslog, |c, rx| {
-                spawn_syslog_source_with_transport(
+                spawn_syslog_source_with_direct(
                     c,
                     std::sync::Arc::clone(s),
                     std::sync::Arc::clone(m),
                     rx,
                     io_uring,
                     u_metrics.clone(),
+                    d_ctx.clone(),
                 )
             })?,
             http: SourceSlot::spawn(&cfg.http, |c, rx| {
-                spawn_http_intake_source(c, std::sync::Arc::clone(s), std::sync::Arc::clone(m), rx)
+                spawn_http_intake_source_with_direct(
+                    c,
+                    std::sync::Arc::clone(s),
+                    std::sync::Arc::clone(m),
+                    rx,
+                    d_ctx.clone(),
+                )
             })?,
             statsd: SourceSlot::spawn(&cfg.statsd, |c, rx| {
                 spawn_statsd_source_with_transport(
@@ -391,7 +439,14 @@ impl SourceSupervisor {
                 spawn_s3_sqs_source(c, std::sync::Arc::clone(s), std::sync::Arc::clone(m), rx)
             })?,
             files: SourceSlot::spawn(&cfg.files, |c, rx| {
-                spawn_file_tail_source(c, std::sync::Arc::clone(s), std::sync::Arc::clone(m), rx)
+                spawn_file_tail_source_with_direct(
+                    c,
+                    std::sync::Arc::clone(s),
+                    std::sync::Arc::clone(m),
+                    rx,
+                    d_ctx.clone(),
+                    files_turn.clone(),
+                )
             })?,
             evtx: SourceSlot::spawn(&cfg.evtx, |c, rx| {
                 spawn_evtx_source(c, std::sync::Arc::clone(s), std::sync::Arc::clone(m), rx)
@@ -457,6 +512,8 @@ impl SourceSupervisor {
             io_uring: io_uring.cloned(),
             io_uring_metrics,
             k8s_pods,
+            direct_ctx,
+            files_turn,
             inner: std::sync::Mutex::new(inner),
         })
     }
@@ -484,16 +541,18 @@ impl SourceSupervisor {
         let u_cfg = self.io_uring.as_ref();
         let u_metrics = &self.io_uring_metrics;
         let k8s_cb = &self.k8s_pods;
+        let d_ctx = &self.direct_ctx;
         g.syslog.reload(
             &next.syslog,
             |c, rx| {
-                spawn_syslog_source_with_transport(
+                spawn_syslog_source_with_direct(
                     c,
                     std::sync::Arc::clone(s),
                     std::sync::Arc::clone(m),
                     rx,
                     u_cfg,
                     u_metrics.clone(),
+                    d_ctx.clone(),
                 )
             },
             SyslogSourceHandle::join,
@@ -501,7 +560,13 @@ impl SourceSupervisor {
         g.http.reload(
             &next.http,
             |c, rx| {
-                spawn_http_intake_source(c, std::sync::Arc::clone(s), std::sync::Arc::clone(m), rx)
+                spawn_http_intake_source_with_direct(
+                    c,
+                    std::sync::Arc::clone(s),
+                    std::sync::Arc::clone(m),
+                    rx,
+                    d_ctx.clone(),
+                )
             },
             HttpIntakeHandle::join,
         )?;
@@ -604,7 +669,14 @@ impl SourceSupervisor {
         g.files.reload(
             &next.files,
             |c, rx| {
-                spawn_file_tail_source(c, std::sync::Arc::clone(s), std::sync::Arc::clone(m), rx)
+                spawn_file_tail_source_with_direct(
+                    c,
+                    std::sync::Arc::clone(s),
+                    std::sync::Arc::clone(m),
+                    rx,
+                    d_ctx.clone(),
+                    self.files_turn.clone(),
+                )
             },
             FileTailHandle::join,
         )?;
@@ -906,6 +978,48 @@ pub(crate) async fn send_logs_blocking_until_shutdown(
     }
 }
 
+/// Count the logs and hand the batches to their destinations. Those that find no room within
+/// [`TCP_SHUTDOWN_DRAIN_TIMEOUT`] after a shutdown began stay in `ready`.
+pub(crate) async fn hand_over_direct_batches(
+    ready: &mut Vec<crate::direct_path::ReadyDirectBatch>,
+    logs: crate::direct_path::LogCounts,
+    state: &crate::direct_path::DirectLogState,
+    metrics: &crate::server::RuntimeMetrics,
+    shutdown_rx: &watch::Receiver<bool>,
+) {
+    metrics.count_direct_logs(logs);
+    metrics
+        .requests_accepted
+        .fetch_add(ready.len() as u64, Ordering::Relaxed);
+    let mut shutdown_rx = shutdown_rx.clone();
+    let give_up = async {
+        let _ = shutdown_rx.wait_for(|stopping| *stopping).await;
+        tokio::time::sleep(TCP_SHUTDOWN_DRAIN_TIMEOUT).await;
+    };
+    tokio::pin!(give_up);
+    let mut sent = 0;
+    for item in ready.iter() {
+        tokio::select! {
+            biased;
+            () = state.deliver(item.clone()) => sent += 1,
+            () = &mut give_up => break,
+        }
+    }
+    ready.drain(..sent);
+}
+
+/// Keep batches that were not handed over, see [`DirectLogState::persist`].
+///
+/// [`DirectLogState::persist`]: crate::direct_path::DirectLogState::persist
+pub(crate) async fn persist_direct_batches(
+    ready: &mut Vec<crate::direct_path::ReadyDirectBatch>,
+    state: &crate::direct_path::DirectLogState,
+) {
+    for item in ready.drain(..) {
+        state.persist(item).await;
+    }
+}
+
 /// Deliver an OTLP metrics batch from a stream/TCP source without dropping while running.
 ///
 /// Pauses socket reads while running until `sink.send_metrics` succeeds, and performs a
@@ -1162,6 +1276,29 @@ impl OtlpLogBatchEncoder {
         body: &[u8],
         attrs: &[(&[u8], &[u8])],
     ) {
+        let rec = DirectLogRecord {
+            timestamp_ns,
+            severity_number,
+            severity_text,
+            service_name: service,
+            body,
+        };
+        let fields = LogFields {
+            list: attrs,
+            ..Default::default()
+        };
+        self.push_direct(&rec, &fields);
+    }
+
+    /// Append a log with the `list` and the attributes in the `record` of its `fields`.
+    pub(crate) fn push_direct(&mut self, rec: &DirectLogRecord<'_>, fields: &LogFields<'_>) {
+        let &DirectLogRecord {
+            timestamp_ns,
+            severity_number,
+            severity_text,
+            service_name: service,
+            body,
+        } = rec;
         let svc = if service.is_empty() {
             b"unknown".as_slice()
         } else {
@@ -1190,7 +1327,7 @@ impl OtlpLogBatchEncoder {
         self.tmp_any.clear();
         append_len_field(1, body, &mut self.tmp_any);
         append_len_field(5, &self.tmp_any, &mut self.rec_buf);
-        for &(k, v) in attrs {
+        for &(k, v) in fields.list {
             if !k.is_empty() {
                 append_kv_str_buf(
                     6,
@@ -1202,6 +1339,7 @@ impl OtlpLogBatchEncoder {
                 );
             }
         }
+        self.rec_buf.extend_from_slice(fields.record);
         encode_varint((11u64 << 3) | u64::from(WIRE_I64), &mut self.rec_buf);
         self.rec_buf.extend_from_slice(&ts.to_le_bytes());
 
@@ -1452,7 +1590,8 @@ pub fn decompress_http_body(
         return Ok(raw.to_vec());
     }
     if encoding.eq_ignore_ascii_case("gzip") {
-        let mut dec = GzDecoder::new(raw);
+        // (a gzip body may have several parts)
+        let mut dec = MultiGzDecoder::new(raw);
         let mut out = Vec::with_capacity((raw.len().saturating_mul(3)).min(max_bytes));
         let mut limited = dec.by_ref().take((max_bytes as u64).saturating_add(1));
         limited
@@ -1518,10 +1657,42 @@ pub fn bind_source_udp(addr: SocketAddr, reuse_port: bool) -> std::io::Result<Ud
 
 /// Lightweight pure-Rust JSON value parser helpers (no `serde_json` dependency bloat).
 pub(crate) mod mini_json {
+    use std::borrow::Cow;
+
     #[inline]
     pub(crate) fn skip_ws(src: &[u8], pos: &mut usize) {
         while *pos < src.len() && src[*pos].is_ascii_whitespace() {
             *pos += 1;
+        }
+    }
+
+    /// Like [`parse_string`], without a copy when the string has no escapes and is valid UTF-8.
+    pub(crate) fn string_text<'a>(src: &'a [u8], pos: &mut usize) -> Option<Cow<'a, str>> {
+        let start = *pos + 1;
+        if src.get(*pos) == Some(&b'"')
+            && let Some(len) = memchr::memchr2(b'"', b'\\', &src[start..])
+            && src[start + len] == b'"'
+        {
+            *pos = start + len + 1;
+            return Some(crate::destinations::utf8_lossy(&src[start..start + len]));
+        }
+        parse_string(src, pos).map(Cow::Owned)
+    }
+
+    /// Move `*pos` past a JSON string literal. Accepts what [`parse_string`] accepts.
+    fn skip_string(src: &[u8], pos: &mut usize) -> Option<()> {
+        if src.get(*pos) != Some(&b'"') {
+            return None;
+        }
+        *pos += 1;
+        loop {
+            *pos += memchr::memchr2(b'"', b'\\', src.get(*pos..)?)? + 1;
+            if src[*pos - 1] == b'"' {
+                return Some(());
+            }
+            let hex = if *src.get(*pos)? == b'u' { 4 } else { 0 };
+            *pos += 1 + hex;
+            src.get(*pos - hex..*pos)?;
         }
     }
 
@@ -1584,7 +1755,7 @@ pub(crate) mod mini_json {
         let first = *src.get(*pos)?;
         match first {
             b'"' => {
-                let _ = parse_string(src, pos)?;
+                skip_string(src, pos)?;
                 Some((start, *pos))
             }
             b'{' => {
@@ -1596,7 +1767,7 @@ pub(crate) mod mini_json {
                 }
                 loop {
                     skip_ws(src, pos);
-                    let _ = parse_string(src, pos)?;
+                    skip_string(src, pos)?;
                     skip_ws(src, pos);
                     if src.get(*pos) != Some(&b':') {
                         return None;
@@ -1649,39 +1820,52 @@ pub(crate) mod mini_json {
     }
 
     /// Iterate top-level `(key, raw_value_slice)` pairs of a JSON object `{...}`.
-    pub(crate) fn for_each_object_field<'a, F>(obj: &'a [u8], mut f: F) -> bool
+    pub(crate) fn for_each_object_field<'a, F>(obj: &'a [u8], f: F) -> bool
     where
         F: FnMut(&str, &'a [u8]),
     {
-        let mut pos = 0;
-        skip_ws(obj, &mut pos);
-        if obj.get(pos) != Some(&b'{') {
-            return false;
+        object_fields(obj, &mut 0, 0, f).is_some()
+    }
+
+    /// [`for_each_object_field`] for the object at `*pos`, advancing `*pos` past it. `depth` is
+    /// that of its values.
+    pub(crate) fn object_fields<'a, F>(
+        src: &'a [u8],
+        pos: &mut usize,
+        depth: usize,
+        mut f: F,
+    ) -> Option<()>
+    where
+        F: FnMut(&str, &'a [u8]),
+    {
+        skip_ws(src, pos);
+        if src.get(*pos) != Some(&b'{') {
+            return None;
         }
-        pos += 1;
-        skip_ws(obj, &mut pos);
-        if obj.get(pos) == Some(&b'}') {
-            return true;
+        *pos += 1;
+        skip_ws(src, pos);
+        if src.get(*pos) == Some(&b'}') {
+            *pos += 1;
+            return Some(());
         }
         loop {
-            skip_ws(obj, &mut pos);
-            let Some(key) = parse_string(obj, &mut pos) else {
-                return false;
-            };
-            skip_ws(obj, &mut pos);
-            if obj.get(pos) != Some(&b':') {
-                return false;
+            skip_ws(src, pos);
+            let key = string_text(src, pos)?;
+            skip_ws(src, pos);
+            if src.get(*pos) != Some(&b':') {
+                return None;
             }
-            pos += 1;
-            let Some((vs, ve)) = skip_value(obj, &mut pos, 0) else {
-                return false;
-            };
-            f(&key, &obj[vs..ve]);
-            skip_ws(obj, &mut pos);
-            match obj.get(pos) {
-                Some(&b',') => pos += 1,
-                Some(&b'}') => return true,
-                _ => return false,
+            *pos += 1;
+            let (start, end) = skip_value(src, pos, depth)?;
+            f(&key, &src[start..end]);
+            skip_ws(src, pos);
+            match src.get(*pos) {
+                Some(&b',') => *pos += 1,
+                Some(&b'}') => {
+                    *pos += 1;
+                    return Some(());
+                }
+                _ => return None,
             }
         }
     }
@@ -1715,15 +1899,14 @@ pub(crate) mod mini_json {
         }
     }
 
-    /// Decode a JSON string literal slice into an unescaped `String`, or return raw UTF-8 text.
+    /// Decode a JSON string literal slice into unescaped text, or return raw UTF-8 text.
+    pub(crate) fn value_text(raw: &[u8]) -> Cow<'_, str> {
+        string_text(raw, &mut 0).unwrap_or_else(|| crate::destinations::utf8_lossy(raw))
+    }
+
+    /// [`value_text`] as a `String`.
     pub(crate) fn value_as_string(raw: &[u8]) -> String {
-        if raw.starts_with(b"\"") {
-            let mut p = 0;
-            if let Some(s) = parse_string(raw, &mut p) {
-                return s;
-            }
-        }
-        String::from_utf8_lossy(raw).into_owned()
+        value_text(raw).into_owned()
     }
 }
 
@@ -1797,6 +1980,9 @@ mod tests {
         gz.write_all(raw).unwrap();
         let gz_bytes = gz.finish().unwrap();
         assert_eq!(decompress_http_body("gzip", &gz_bytes, 1024).unwrap(), raw);
+        let two_parts = [&gz_bytes[..], &gz_bytes[..]].concat();
+        let both = decompress_http_body("gzip", &two_parts, 1024).unwrap();
+        assert_eq!(both, [&raw[..], &raw[..]].concat());
         assert!(decompress_http_body("gzip", &gz_bytes, 8).is_err());
         assert!(decompress_http_body("gzip", b"not-gzip", 1024).is_err());
 
@@ -1850,6 +2036,26 @@ mod tests {
         assert!(!mini_json::for_each_array_item(b"not-arr", |_| {}));
         assert!(mini_json::skip_value(b"\"unterminated", &mut 0, 0).is_none());
         assert!(mini_json::skip_value(b"{}", &mut 0, 33).is_none());
+
+        // Moving past a string, or borrowing it, gives what decoding it gives.
+        let mut seed = 7u32;
+        for _ in 0..50_000 {
+            let mut text = vec![b'"'];
+            for _ in 0..12 {
+                seed = seed.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+                text.push(b"\"\\u0a9n/\xe9\xff "[(seed >> 16) as usize % 11]);
+            }
+            text.truncate(1 + (seed >> 8) as usize % 13);
+            let (mut decoded_to, mut skipped_to, mut borrowed_to) = (0, 0, 0);
+            let decoded = mini_json::parse_string(&text, &mut decoded_to);
+            let skipped = mini_json::skip_value(&text, &mut skipped_to, 0);
+            let borrowed = mini_json::string_text(&text, &mut borrowed_to);
+            assert_eq!(skipped.is_some(), decoded.is_some(), "{text:?}");
+            assert_eq!(borrowed.as_deref(), decoded.as_deref(), "{text:?}");
+            if decoded.is_some() {
+                assert_eq!((skipped_to, borrowed_to), (decoded_to, decoded_to));
+            }
+        }
     }
 
     #[tokio::test]

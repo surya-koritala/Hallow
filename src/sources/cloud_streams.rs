@@ -1722,6 +1722,7 @@ mod tests {
                 severity_text: "ERROR".to_owned(),
                 service_name: "payments".to_owned(),
                 body: "charge \"failed\"\nretry".to_owned(),
+                ..Default::default()
             },
             ExtractedLog {
                 timestamp_ns: 1_700_000_000_000_000_001,
@@ -1729,6 +1730,7 @@ mod tests {
                 severity_text: "INFO".to_owned(),
                 service_name: String::new(),
                 body: "ok".to_owned(),
+                ..Default::default()
             },
         ]
     }

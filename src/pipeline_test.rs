@@ -662,7 +662,7 @@ fn execute_single_case(
     } else {
         item.case.input.timestamp_ns
     };
-    let ev_idx = tape.push_event(
+    let mut ev_idx = tape.push_event(
         item.event_kind,
         ts,
         item.severity,
@@ -682,6 +682,7 @@ fn execute_single_case(
         let outcome =
             pipelines.execute_event(tape, ev_idx, vm, Some(pii), Some(lookups), ts / 1_000_000);
         dropped = outcome.dropped;
+        ev_idx = tape.first_kept(ev_idx).unwrap_or(ev_idx);
         matched_any_route = outcome.matched_any_route;
         route_output = outcome
             .output_idx

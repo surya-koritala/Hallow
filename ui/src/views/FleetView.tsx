@@ -24,10 +24,6 @@ enabled = true
 default_action = "mask"
 detect_email = true
 detect_ssn = true
-
-[logs]
-enabled = true
-fold_window = "5s"
 `;
 
 const CANARY_STEPS = [10, 25, 50, 100];
@@ -89,7 +85,7 @@ export default function FleetView(props: FleetViewProps) {
 
   const [newGroupName, setNewGroupName] = createSignal('');
   const [newGroupDesc, setNewGroupDesc] = createSignal('');
-  const [bundleDesc, setBundleDesc] = createSignal('Hide personal data and fold repeats');
+  const [bundleDesc, setBundleDesc] = createSignal('Hide personal data');
   const [bundleToml, setBundleToml] = createSignal(DEFAULT_BUNDLE_TOML);
 
   let groupDialogRef: HTMLDialogElement | undefined;

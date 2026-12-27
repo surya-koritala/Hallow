@@ -274,6 +274,7 @@ async fn live_dual_path_log_storm_folds_hot_99pct_and_archives_100pct_cold_parqu
             max_children_per_node: 32,
             passthrough_severity_min: 0,
             batch_max_records: 256,
+            ..Default::default()
         },
         ..Default::default()
     };
@@ -452,7 +453,10 @@ fn single_core_tokenizer_and_drain_folder_throughput_benchmark() {
     );
 
     // Also measure full end-to-end wire scan + SIMD tokenize + DrainLogFolder storm collapse single-core!
-    let mut folder = hallow::logs::DrainLogFolder::new(&LogsConfig::default());
+    let mut folder = hallow::logs::DrainLogFolder::new(&LogsConfig {
+        enabled: true,
+        ..Default::default()
+    });
     let storm_lines: Vec<String> = (0..1_000)
         .map(|i| {
             format!(

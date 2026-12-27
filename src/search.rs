@@ -254,6 +254,24 @@ pub struct StatsRow {
     pub group_keys: Vec<(String, String)>,
     pub values: Vec<(String, f64)>,
     pub count: u64,
+    /// How many rows had a number, for each entry of `values`. Empty if all `count` rows had one.
+    pub value_counts: Vec<u64>,
+}
+
+impl StatsRow {
+    /// How many rows are behind the value at `idx`.
+    fn value_count(&self, idx: usize) -> u64 {
+        self.value_counts.get(idx).copied().unwrap_or(self.count)
+    }
+
+    /// Set `value_counts`, unless every row had every number.
+    fn set_value_counts(&mut self, counts: Vec<u64>) {
+        self.value_counts = if counts.iter().all(|n| *n == self.count) {
+            Vec::new()
+        } else {
+            counts
+        };
+    }
 }
 
 /// Time-aligned series bucket produced by `| timechart ...`.
@@ -263,6 +281,8 @@ pub struct TimechartBucket {
     pub series: String,
     pub count: u64,
     pub value: f64,
+    /// How many rows had a number, if not all `count` rows had one.
+    pub value_count: Option<u64>,
 }
 
 /// Deterministic summary, paginated hits, pipe stats, timechart, and top-K aggregations returned by [`execute_search`].
@@ -344,6 +364,9 @@ impl SearchReport {
             push_json_str(&mut out, &tb.series);
             let _ = write!(out, ",\"count\":{},\"value\":", tb.count);
             write_json_f64(&mut out, tb.value);
+            if let Some(n) = tb.value_count {
+                let _ = write!(out, ",\"value_count\":{n}");
+            }
             out.push('}');
         }
         out.push_str("]}");
@@ -502,7 +525,19 @@ fn write_stats_row_json(out: &mut String, row: &StatsRow) {
         out.push(':');
         write_json_f64(out, *v);
     }
-    let _ = write!(out, "}},\"count\":{}}}", row.count);
+    let _ = write!(out, "}},\"count\":{}", row.count);
+    if !row.value_counts.is_empty() {
+        out.push_str(",\"value_counts\":{");
+        for (i, ((k, _), n)) in row.values.iter().zip(&row.value_counts).enumerate() {
+            if i > 0 {
+                out.push(',');
+            }
+            push_json_str(out, k);
+            let _ = write!(out, ":{n}");
+        }
+        out.push('}');
+    }
+    out.push('}');
 }
 
 fn render_buckets_table(out: &mut String, buckets: &[SearchBucket]) {
@@ -921,6 +956,7 @@ fn parse_report_stats_json(v: &[u8], err: &mut Option<String>) -> Vec<StatsRow> 
             return;
         }
         let mut row = StatsRow::default();
+        let mut value_counts: Vec<(String, u64)> = Vec::new();
         let item_ok = mini_json::for_each_object_field(item, |k, val| {
             if err.is_some() {
                 return;
@@ -952,6 +988,14 @@ fn parse_report_stats_json(v: &[u8], err: &mut Option<String>) -> Vec<StatsRow> 
                         *err = Some("invalid 'values' object in stats_rows".to_owned());
                     }
                 }
+                "value_counts" => {
+                    let c_ok = mini_json::for_each_object_field(val, |ck, cv| {
+                        value_counts.push((ck.to_owned(), parse_json_u64_val(ck, cv, err)));
+                    });
+                    if !c_ok && err.is_none() {
+                        *err = Some("invalid 'value_counts' object in stats_rows".to_owned());
+                    }
+                }
                 _ => {}
             }
         });
@@ -959,6 +1003,12 @@ fn parse_report_stats_json(v: &[u8], err: &mut Option<String>) -> Vec<StatsRow> 
             *err = Some("invalid stats_row object in search report JSON".to_owned());
             return;
         }
+        let counts = row.values.iter().map(|(name, _)| {
+            let known = value_counts.iter().find(|(k, _)| k == name);
+            known.map_or(row.count, |(_, n)| *n)
+        });
+        let counts = counts.collect();
+        row.set_value_counts(counts);
         rows.push(row);
     });
     if !ok && err.is_none() {
@@ -986,6 +1036,7 @@ fn parse_report_timeline_json(v: &[u8], err: &mut Option<String>) -> Vec<Timecha
                 "series" => parse_json_string_into(k, val, &mut tb.series, err),
                 "count" => tb.count = parse_json_u64_val(k, val, err),
                 "value" => tb.value = parse_json_opt_f64(k, val, err).unwrap_or(0.0),
+                "value_count" => parse_json_opt_u64(k, val, &mut tb.value_count, err),
                 _ => {}
             }
         });
@@ -2234,6 +2285,15 @@ impl NumericAggState {
         }
     }
 
+    /// How many of the rows had a number for `func`.
+    const fn value_count(&self, func: AggFunc, row_count: u64) -> u64 {
+        if func.field().is_some() {
+            self.sample_count
+        } else {
+            row_count
+        }
+    }
+
     #[allow(clippy::cast_precision_loss)]
     fn eval(&mut self, func: AggFunc, row_count: u64) -> f64 {
         match func {
@@ -2365,11 +2425,17 @@ impl StatsAggregator {
                         )
                     })
                     .collect();
-                StatsRow {
+                let counts = self.stage.aggs.iter().zip(&state.aggs);
+                let counts = counts.map(|(spec, agg)| agg.value_count(spec.func, state.row_count));
+                let counts = counts.collect();
+                let mut row = StatsRow {
                     group_keys,
                     values,
                     count: state.row_count,
-                }
+                    value_counts: Vec::new(),
+                };
+                row.set_value_counts(counts);
+                row
             })
             .collect();
         sort_stats_rows(&mut rows, sort);
@@ -2429,11 +2495,15 @@ impl TimechartAggregator {
         let mut out: Vec<TimechartBucket> = self
             .buckets
             .into_iter()
-            .map(|((bucket_start_ns, series), mut state)| TimechartBucket {
-                bucket_start_ns,
-                series,
-                count: state.row_count,
-                value: state.agg.eval(self.stage.agg.func, state.row_count),
+            .map(|((bucket_start_ns, series), mut state)| {
+                let (func, count) = (self.stage.agg.func, state.row_count);
+                TimechartBucket {
+                    bucket_start_ns,
+                    series,
+                    count,
+                    value: state.agg.eval(func, count),
+                    value_count: Some(state.agg.value_count(func, count)).filter(|n| *n != count),
+                }
             })
             .collect();
         out.sort_by(|a, b| {
@@ -2860,72 +2930,74 @@ fn infer_merge_kind(alias: &str, lookup: &HashMap<String, MergeAggKind>) -> Merg
     }
 }
 
-#[allow(clippy::cast_precision_loss)]
+/// One number of a group, put together from the numbers of several shards.
+struct MergedValue {
+    kind: MergeAggKind,
+    /// How many rows had a number.
+    count: u64,
+    acc: f64,
+}
+
+impl MergedValue {
+    const fn new(kind: MergeAggKind) -> Self {
+        Self {
+            kind,
+            count: 0,
+            acc: 0.0,
+        }
+    }
+
+    /// Add the number of one shard, which `count` of its rows had. A shard without any says 0,
+    /// which is not a number to compare or to average with.
+    #[allow(clippy::cast_precision_loss)]
+    fn add(&mut self, value: f64, count: u64) {
+        if count == 0 {
+            return;
+        }
+        self.acc = match self.kind {
+            MergeAggKind::Count | MergeAggKind::Sum => self.acc + value,
+            MergeAggKind::WeightedAvg => value.mul_add(count as f64, self.acc),
+            MergeAggKind::Min if self.count > 0 => self.acc.min(value),
+            MergeAggKind::Max if self.count > 0 => self.acc.max(value),
+            MergeAggKind::Min | MergeAggKind::Max => value,
+        };
+        self.count = self.count.saturating_add(count);
+    }
+
+    #[allow(clippy::cast_precision_loss)]
+    fn value(&self) -> f64 {
+        match self.kind {
+            MergeAggKind::Count => self.count as f64,
+            MergeAggKind::WeightedAvg if self.count > 0 => self.acc / self.count as f64,
+            _ => self.acc,
+        }
+    }
+}
+
 fn merge_timeline_buckets(
     items: Vec<TimechartBucket>,
     tc_func: Option<AggFunc>,
 ) -> Vec<TimechartBucket> {
-    if items.is_empty() {
-        return Vec::new();
-    }
     let kind = tc_func.map_or(MergeAggKind::Count, merge_kind_for_func);
-    // (total_count, weighted_or_sum_acc, min_val, max_val)
-    let mut grouped: HashMap<(u64, String), (u64, f64, f64, f64)> = HashMap::new();
+    let mut grouped: HashMap<(u64, String), (u64, MergedValue)> = HashMap::new();
     for item in items {
-        let entry = grouped
+        let (count, merged) = grouped
             .entry((item.bucket_start_ns, item.series))
-            .or_insert((0, 0.0, f64::INFINITY, f64::NEG_INFINITY));
-        entry.0 = entry.0.saturating_add(item.count);
-        match kind {
-            MergeAggKind::Count | MergeAggKind::Sum => entry.1 += item.value,
-            MergeAggKind::WeightedAvg => entry.1 += item.value * item.count as f64,
-            MergeAggKind::Min => {
-                if item.count > 0 && item.value < entry.2 {
-                    entry.2 = item.value;
-                }
-            }
-            MergeAggKind::Max => {
-                if item.count > 0 && item.value > entry.3 {
-                    entry.3 = item.value;
-                }
-            }
-        }
+            .or_insert((0, MergedValue::new(kind)));
+        *count = count.saturating_add(item.count);
+        merged.add(item.value, item.value_count.unwrap_or(item.count));
     }
     let mut out: Vec<TimechartBucket> = grouped
         .into_iter()
-        .map(|((bucket_start_ns, series), (count, acc, min_v, max_v))| {
-            let value = match kind {
-                MergeAggKind::Count => count as f64,
-                MergeAggKind::Sum => acc,
-                MergeAggKind::Min => {
-                    if min_v.is_finite() {
-                        min_v
-                    } else {
-                        0.0
-                    }
-                }
-                MergeAggKind::Max => {
-                    if max_v.is_finite() {
-                        max_v
-                    } else {
-                        0.0
-                    }
-                }
-                MergeAggKind::WeightedAvg => {
-                    if count == 0 {
-                        0.0
-                    } else {
-                        acc / count as f64
-                    }
-                }
-            };
-            TimechartBucket {
+        .map(
+            |((bucket_start_ns, series), (count, merged))| TimechartBucket {
                 bucket_start_ns,
                 series,
                 count,
-                value,
-            }
-        })
+                value: merged.value(),
+                value_count: Some(merged.count).filter(|n| *n != count),
+            },
+        )
         .collect();
     out.sort_by(|a, b| {
         a.bucket_start_ns
@@ -2935,109 +3007,52 @@ fn merge_timeline_buckets(
     out
 }
 
-struct MergedStatsGroup {
-    total_count: u64,
-    col_order: Vec<String>,
-    cols: HashMap<String, (f64, f64, f64, u64)>,
-}
+/// The number of rows of a group, and its values.
+type MergedGroup = (u64, Vec<(String, MergedValue)>);
 
-#[allow(clippy::cast_precision_loss)]
 fn merge_stats_rows(rows: Vec<StatsRow>, pipe: &ParsedPipeQuery) -> Vec<StatsRow> {
-    if rows.is_empty() {
-        return Vec::new();
-    }
     let mut kind_lookup: HashMap<String, MergeAggKind> = HashMap::new();
     if let Some(ref stats) = pipe.stats {
         for spec in &stats.aggs {
-            kind_lookup.insert(
-                spec.alias.to_ascii_lowercase(),
-                merge_kind_for_func(spec.func),
-            );
+            kind_lookup
+                .entry(spec.alias.to_ascii_lowercase())
+                .or_insert(merge_kind_for_func(spec.func));
         }
     }
 
-    let mut groups: HashMap<Vec<(String, String)>, MergedStatsGroup> = HashMap::new();
-    for row in rows {
-        let g = groups
-            .entry(row.group_keys)
-            .or_insert_with(|| MergedStatsGroup {
-                total_count: 0,
-                col_order: Vec::new(),
-                cols: HashMap::new(),
+    // The rows of each group and its values in their first order.
+    let mut groups: HashMap<Vec<(String, String)>, MergedGroup> = HashMap::new();
+    for mut row in rows {
+        let group_keys = std::mem::take(&mut row.group_keys);
+        let (count, cols) = groups.entry(group_keys).or_default();
+        *count = count.saturating_add(row.count);
+        for (idx, (alias, value)) in row.values.iter().enumerate() {
+            if row.values[..idx].iter().any(|(name, _)| name == alias) {
+                continue; // (the query names this number twice)
+            }
+            let known = cols.iter().position(|(name, _)| name == alias);
+            let at = known.unwrap_or_else(|| {
+                let kind = infer_merge_kind(alias, &kind_lookup);
+                cols.push((alias.clone(), MergedValue::new(kind)));
+                cols.len() - 1
             });
-        g.total_count = g.total_count.saturating_add(row.count);
-        for (alias, val) in row.values {
-            let kind = infer_merge_kind(&alias, &kind_lookup);
-            if !g.cols.contains_key(&alias) {
-                g.col_order.push(alias.clone());
-            }
-            let entry = g
-                .cols
-                .entry(alias)
-                .or_insert((0.0, f64::INFINITY, f64::NEG_INFINITY, 0));
-            match kind {
-                MergeAggKind::Count | MergeAggKind::Sum => entry.0 += val,
-                MergeAggKind::WeightedAvg => {
-                    entry.0 += val * row.count as f64;
-                    entry.3 = entry.3.saturating_add(row.count);
-                }
-                MergeAggKind::Min => {
-                    if row.count > 0 && val < entry.1 {
-                        entry.1 = val;
-                    }
-                }
-                MergeAggKind::Max => {
-                    if row.count > 0 && val > entry.2 {
-                        entry.2 = val;
-                    }
-                }
-            }
+            cols[at].1.add(*value, row.value_count(idx));
         }
     }
 
     let mut out: Vec<StatsRow> = groups
         .into_iter()
-        .map(|(group_keys, g)| {
-            let values = g
-                .col_order
-                .into_iter()
-                .map(|alias| {
-                    let kind = infer_merge_kind(&alias, &kind_lookup);
-                    let (acc, min_v, max_v, weight) =
-                        g.cols.get(&alias).copied().unwrap_or((0.0, 0.0, 0.0, 0));
-                    let merged_val = match kind {
-                        MergeAggKind::Count => g.total_count as f64,
-                        MergeAggKind::Sum => acc,
-                        MergeAggKind::Min => {
-                            if min_v.is_finite() {
-                                min_v
-                            } else {
-                                0.0
-                            }
-                        }
-                        MergeAggKind::Max => {
-                            if max_v.is_finite() {
-                                max_v
-                            } else {
-                                0.0
-                            }
-                        }
-                        MergeAggKind::WeightedAvg => {
-                            if weight == 0 {
-                                0.0
-                            } else {
-                                acc / weight as f64
-                            }
-                        }
-                    };
-                    (alias, merged_val)
-                })
-                .collect();
-            StatsRow {
+        .map(|(group_keys, (count, cols))| {
+            let counts = cols.iter().map(|(_, merged)| merged.count).collect();
+            let values = cols.into_iter().map(|(name, m)| (name, m.value()));
+            let mut row = StatsRow {
                 group_keys,
-                values,
-                count: g.total_count,
-            }
+                values: values.collect(),
+                count,
+                value_counts: Vec::new(),
+            };
+            row.set_value_counts(counts);
+            row
         })
         .collect();
 
@@ -5902,6 +5917,66 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    /// Files that hold only logs have rows of a service, but no numbers to measure.
+    #[test]
+    fn shards_without_a_number_do_not_change_the_merged_numbers() {
+        let row = |service, value| MatchedRowRef {
+            signal: "metrics",
+            timestamp_ns: 60_000_000_000,
+            service_name: service,
+            severity_number: 0,
+            severity_text: "",
+            span_name: "",
+            duration_ns: 0,
+            status_code: 0,
+            body_bytes: 0,
+            metric_name: "",
+            metric_value: value,
+        };
+        let shards = [
+            vec![row("up", Some(5.0)), row("down", Some(-5.0))],
+            vec![row("up", None), row("down", None), row("none", None)],
+            vec![
+                row("up", None),
+                row("up", Some(7.0)),
+                row("up", Some(9.0)),
+                row("down", Some(-9.0)),
+            ],
+        ];
+        for func in ["avg", "min", "max", "sum"] {
+            let query = format!(
+                "| stats {func}(metric_value), count() by service \
+                 | timechart span=1m {func}(metric_value) by service"
+            );
+            let pipe = parse_pipe_query(&query).unwrap();
+            let report = |shards: &[Vec<MatchedRowRef<'_>>]| {
+                let mut stats = StatsAggregator::new(pipe.stats.clone().unwrap());
+                let mut timechart = TimechartAggregator::new(pipe.timechart.clone().unwrap());
+                for row in shards.iter().flatten() {
+                    stats.record(row);
+                    timechart.record(row);
+                }
+                SearchReport {
+                    stats_rows: stats.finish(None, None),
+                    timeline: timechart.finish(),
+                    ..SearchReport::default()
+                }
+            };
+            let from_shards = shards.chunks(1).map(|shard| {
+                let json = report(shard).to_json();
+                SearchReport::from_json(json.as_bytes()).unwrap()
+            });
+            let req = SearchRequest {
+                query: query.clone(),
+                ..SearchRequest::default()
+            };
+            let merged = merge_search_reports(from_shards.collect(), &req, 3, 0);
+            let single = report(&shards);
+            assert_eq!(merged.stats_rows, single.stats_rows, "{func}");
+            assert_eq!(merged.timeline, single.timeline, "{func}");
+        }
+    }
+
     #[tokio::test]
     #[allow(clippy::too_many_lines)]
     async fn distributed_primitives_json_roundtrip_sharding_and_merge_match_full_scan() {
@@ -6287,12 +6362,14 @@ mod tests {
             series: "s".to_owned(),
             count: 2,
             value: 10.0,
+            ..TimechartBucket::default()
         };
         let tb_b = TimechartBucket {
             bucket_start_ns: 60_000_000_000,
             series: "s".to_owned(),
             count: 3,
             value: 20.0,
+            ..TimechartBucket::default()
         };
         assert!(
             (merge_timeline_buckets(
@@ -6347,6 +6424,7 @@ mod tests {
                         ("avg_v".to_owned(), 5.0),
                     ],
                     count: 2,
+                    ..StatsRow::default()
                 },
                 StatsRow {
                     group_keys: vec![("service".to_owned(), "a".to_owned())],
@@ -6358,6 +6436,7 @@ mod tests {
                         ("avg_v".to_owned(), 10.0),
                     ],
                     count: 3,
+                    ..StatsRow::default()
                 },
             ],
             &ParsedPipeQuery::default(),
@@ -6367,6 +6446,7 @@ mod tests {
         assert!((stat_val(&inferred_merged[0], "min_v") - 2.0).abs() < 1e-6);
         assert!((stat_val(&inferred_merged[0], "max_v") - 15.0).abs() < 1e-6);
         assert!((stat_val(&inferred_merged[0], "avg_v") - 8.0).abs() < 1e-6);
+        assert!(inferred_merged[0].value_counts.is_empty());
 
         // JSON request/report negative error paths
         assert!(parse_search_request(r#"{"files": "not-array"}"#).is_err());
@@ -6422,11 +6502,13 @@ mod tests {
                 group_keys: vec![("service".to_owned(), "zeta".to_owned())],
                 values: vec![("avg_duration_ms".to_owned(), 10.0)],
                 count: 5,
+                ..StatsRow::default()
             },
             StatsRow {
                 group_keys: vec![("service".to_owned(), "alpha".to_owned())],
                 values: vec![("avg_duration_ms".to_owned(), 20.0)],
                 count: 2,
+                ..StatsRow::default()
             },
         ];
         sort_stats_rows(

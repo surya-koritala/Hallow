@@ -2465,7 +2465,7 @@ pub fn unwrap_container_log_line(
 }
 
 #[inline]
-fn split_cri_line_ref(line: &[u8]) -> Option<(&[u8], &'static str, bool, &[u8])> {
+pub(super) fn split_cri_line_ref(line: &[u8]) -> Option<(&[u8], &'static str, bool, &[u8])> {
     // Format: `<RFC3339Nano> <stdout|stderr> <F|P[:tags]>[ <message>]`
     // Shortest valid CRI line: `<20B rfc3339> <6B stream> <1B tag>` = 29 bytes.
     if line.len() < 29 || !line[0].is_ascii_digit() {

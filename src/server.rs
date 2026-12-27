@@ -5,7 +5,8 @@ use crate::arena::{ArenaStats, KeptSpan, TraceArena, hash_trace_id};
 use crate::cardinality::CardinalityFirewall;
 use crate::cluster::{ClusterMetrics, FORWARDED_HEADER, PeerMesh, PeerMeshTasks, RouteDecision};
 use crate::cold::{
-    ColdTapHandle, ColdTapMetrics, spawn_cold_tap_with_pii, spawn_cold_tap_with_store_and_pii,
+    ColdTapHandle, ColdTapMetrics, LogArchive, spawn_cold_tap_with_pii,
+    spawn_cold_tap_with_store_and_pii,
 };
 use crate::config::{
     ArenaConfig, ByteSize, HallowConfig, LogLevel, LogsConfig, RedMetricsConfig, SamplingConfig,
@@ -17,10 +18,15 @@ use crate::control::fleet::{
 };
 use crate::control::preview::{LiveCaptureHub, PreviewEngine, parse_preview_request_json};
 use crate::control::{ControlBody, json_error, ui_assets};
+use crate::destinations::fields::{for_each_resource_field, value_text};
 use crate::destinations::{DestinationRouter, DestinationsMetrics, push_json_str};
+use crate::direct_path::{
+    DirectBufferPools, DirectLogContext, DirectLogState, LogTaps, dispatch_otlp_logs_direct,
+};
 use crate::exporter::{
     ExportJob, ExportKind, ExporterMetrics, HotExporterHandle, try_spawn_hot_exporter,
 };
+use crate::fold::{LogFolders, lock};
 use crate::framer::TraceBatchFramer;
 use crate::logs::{DrainLogFolder, LogBatchFramer, LogFolderStats};
 use crate::lookup::LookupRegistry;
@@ -36,7 +42,7 @@ use crate::wire::{
     scan_export_logs_request, scan_export_trace_request,
 };
 use bytes::{BufMut, Bytes, BytesMut};
-use flate2::read::GzDecoder;
+use flate2::read::MultiGzDecoder;
 use http::header::{AUTHORIZATION, CONTENT_ENCODING, CONTENT_TYPE, HeaderValue, WWW_AUTHENTICATE};
 use http::{HeaderMap, Method, Request, Response, StatusCode};
 use http_body_util::{BodyExt, Full};
@@ -53,8 +59,8 @@ use std::io::Read;
 use std::net::SocketAddr;
 use std::path::PathBuf;
 use std::pin::Pin;
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
 use std::task::{Context, Poll};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use tokio::net::TcpListener;
@@ -80,6 +86,7 @@ struct IngressContext {
     peer_mesh: Arc<PeerMesh>,
     metrics: Arc<RuntimeMetrics>,
     capture: Arc<LiveCaptureHub>,
+    direct: DirectLogContext,
     max_req: usize,
     max_decomp: usize,
 }
@@ -581,6 +588,7 @@ pub struct RuntimeMetrics {
     pub logs_summaries_emitted: AtomicU64,
     pub logs_templates_active: AtomicU64,
     pub logs_templates_evicted: AtomicU64,
+    pub direct_path_active: AtomicU64,
     pub config_reloads: AtomicU64,
     pub config_reload_failures: AtomicU64,
     pub engine_shards: AtomicU64,
@@ -595,6 +603,16 @@ impl RuntimeMetrics {
         m.engine_shards.store(n as u64, Ordering::Relaxed);
         m.shard_gauges = (0..n).map(|_| ShardGaugeSlot::default()).collect();
         m
+    }
+
+    /// Count logs that took the direct path. Like on the standard path, those that a pipeline
+    /// dropped only count in its own metrics.
+    pub(crate) fn count_direct_logs(&self, logs: crate::direct_path::LogCounts) {
+        if logs.sent > 0 {
+            for total in [&self.logs_ingested, &self.logs_emitted_immediate] {
+                total.fetch_add(logs.sent, Ordering::Relaxed);
+            }
+        }
     }
 
     fn sync_log_shard(&self, shard_idx: usize, prev: &mut LogFolderStats, cur: &LogFolderStats) {
@@ -850,7 +868,7 @@ impl RuntimeMetrics {
         cold: &ColdTapMetrics,
         out: &mut String,
     ) {
-        let log_items: [(&str, &AtomicU64); 20] = [
+        let log_items: [(&str, &AtomicU64); 21] = [
             (
                 "hallow_hot_export_log_batches_total",
                 &exporter.log_batches_sent,
@@ -901,6 +919,7 @@ impl RuntimeMetrics {
                 "hallow_logs_templates_evicted_total",
                 &self.logs_templates_evicted,
             ),
+            ("hallow_logs_direct_path_active", &self.direct_path_active),
             ("hallow_config_reloads_total", &self.config_reloads),
             (
                 "hallow_config_reload_failures_total",
@@ -953,22 +972,31 @@ impl LiveTransformSnapshot {
 #[derive(Debug)]
 pub struct ConfigReloader {
     startup_cfg: HallowConfig,
-    current_cfg: std::sync::Mutex<HallowConfig>,
+    current_cfg: Mutex<HallowConfig>,
     config_path: Option<PathBuf>,
     engine_tx: watch::Sender<LiveEnginePolicy>,
     logs_tx: watch::Sender<LogsConfig>,
     logs_folding_enabled: Arc<AtomicBool>,
+    log_folders: Arc<LogFolders>,
     transform_tx: watch::Sender<Arc<LiveTransformSnapshot>>,
     cold_pii_tx: watch::Sender<Arc<PiiFirewall>>,
     destinations_tx: watch::Sender<Arc<DestinationRouter>>,
+    direct_tx: watch::Sender<Arc<DirectLogState>>,
+    /// Destinations that a reload replaced and that still have logs to send.
+    replaced_routers: Mutex<Vec<JoinHandle<()>>>,
     sources: Arc<SourceSupervisor>,
     cardinality: Arc<CardinalityFirewall>,
     grpc_tls: ReloadableServerTls,
     http_tls: ReloadableServerTls,
     exporter: HotExporterHandle,
+    archive: Option<LogArchive>,
     peer_mesh: Arc<PeerMesh>,
     metrics: Arc<RuntimeMetrics>,
 }
+
+/// How long shutdown and reload wait for logs that a destination has no room for, before the
+/// destination stops taking new ones and the rest goes to its WAL or dead letter store.
+const MAX_HANDOVER: Duration = Duration::from_secs(5);
 
 impl ConfigReloader {
     /// Parse, validate, and atomically apply a TOML configuration string live.
@@ -1035,6 +1063,7 @@ impl ConfigReloader {
         merged.logs.similarity_threshold = parsed.logs.similarity_threshold;
         merged.logs.max_children_per_node = parsed.logs.max_children_per_node;
         merged.logs.passthrough_severity_min = parsed.logs.passthrough_severity_min;
+        merged.logs.direct_path = parsed.logs.direct_path;
         merged.pii = parsed.pii;
         merged.lookups = parsed.lookups;
         merged.pipelines = parsed.pipelines;
@@ -1104,6 +1133,7 @@ impl ConfigReloader {
             merged.logs.similarity_threshold = parsed.logs.similarity_threshold;
             merged.logs.max_children_per_node = parsed.logs.max_children_per_node;
             merged.logs.passthrough_severity_min = parsed.logs.passthrough_severity_min;
+            merged.logs.direct_path = parsed.logs.direct_path;
         }
         if table.contains_key("pii") {
             merged.pii = parsed.pii;
@@ -1338,13 +1368,50 @@ impl ConfigReloader {
             .store(next.logs.enabled, Ordering::Relaxed);
         let _ = self.logs_tx.send(next.logs.clone());
         let _ = self.cold_pii_tx.send(Arc::clone(&next_transform.pii));
-        let _ = self.transform_tx.send(next_transform);
+        let _ = self.transform_tx.send(Arc::clone(&next_transform));
         self.cardinality.reload(&next.cardinality);
-        if let Some(new_router) = next_destinations_router {
-            let old_router = self.destinations_tx.send_replace(new_router);
-            tokio::spawn(async move {
-                old_router.shutdown().await;
+        let replaced_router = next_destinations_router
+            .map(|new_router| self.destinations_tx.send_replace(new_router));
+        let active_router = Arc::clone(&*self.destinations_tx.borrow());
+        let next_direct = Arc::new(DirectLogState::build(
+            &next,
+            Arc::clone(&next_transform.pii),
+            Arc::clone(&next_transform.pipelines),
+            Arc::clone(&next_transform.lookups),
+            active_router,
+            LogTaps {
+                exporter: self.exporter.logs(),
+                archive: self.archive.clone(),
+            },
+            &self.log_folders,
+        ));
+        self.metrics
+            .direct_path_active
+            .store(u64::from(next_direct.is_active()), Ordering::Relaxed);
+        obslog::log_event(
+            LogLevel::Info,
+            "log_path_selected",
+            &[
+                ("path", next_direct.path_name()),
+                ("reason", next_direct.decision.reason()),
+            ],
+        );
+        let replaced_direct = self.direct_tx.send_replace(next_direct);
+        if let Some(router) = replaced_router {
+            let task = tokio::spawn(async move {
+                // Connections first hand over the logs they have read for these destinations.
+                let handed_over = async {
+                    while Arc::strong_count(&replaced_direct) > 1 {
+                        tokio::time::sleep(Duration::from_millis(5)).await;
+                    }
+                };
+                let _ = tokio::time::timeout(MAX_HANDOVER, handed_over).await;
+                router.shutdown().await;
             });
+            if let Ok(mut tasks) = self.replaced_routers.lock() {
+                tasks.retain(|task| !task.is_finished());
+                tasks.push(task);
+            }
         }
         let log_level = next.logging.level.as_str();
         let tls_enabled = if next.ingress.tls.enabled {
@@ -1603,6 +1670,8 @@ pub struct RunningServer {
     pub cluster_metrics: Arc<ClusterMetrics>,
     pub source_metrics: Arc<SourceMetrics>,
     pub destination_metrics: Arc<DestinationsMetrics>,
+    pub direct_pools: Arc<DirectBufferPools>,
+    direct: DirectLogContext,
     pub capture: Arc<LiveCaptureHub>,
     pub worker_agent: Option<Arc<WorkerAgentState>>,
     destinations_rx: watch::Receiver<Arc<DestinationRouter>>,
@@ -1616,6 +1685,8 @@ pub struct RunningServer {
     engine_threads: Vec<std::thread::JoinHandle<()>>,
     log_tasks: Vec<JoinHandle<()>>,
     exporter_task: Option<JoinHandle<()>>,
+    /// Keeps the archive open until all logs are in it.
+    cold_tap: Option<ColdTapHandle>,
     cold_task: Option<JoinHandle<()>>,
 }
 
@@ -1670,6 +1741,13 @@ impl RunningServer {
         if let Some(sources) = self.sources.take() {
             sources.shutdown().await;
         }
+        let replaced_routers = self.reloader.as_ref().and_then(|reloader| {
+            let mut tasks = reloader.replaced_routers.lock().ok()?;
+            Some(std::mem::take(&mut *tasks))
+        });
+        for task in replaced_routers.unwrap_or_default() {
+            let _ = task.await;
+        }
         // Release exporter & peer_mesh handles held by ConfigReloader so worker tasks drain cleanly.
         self.reloader = None;
         if let (Some(mesh), Some(mesh_tasks)) = (self.peer_mesh.take(), self.peer_mesh_tasks.take())
@@ -1688,6 +1766,10 @@ impl RunningServer {
             })
             .await;
         }
+        // Accepted requests on the direct path: first normally, and what is stuck after the
+        // destinations have stopped goes to their WAL or dead letter store. The log workers come
+        // later, because they send what these requests folded.
+        let _ = tokio::time::timeout(MAX_HANDOVER, self.direct.all_delivered()).await;
         for logs in self.log_tasks.drain(..) {
             let _ = logs.await;
         }
@@ -1696,6 +1778,8 @@ impl RunningServer {
         }
         let final_dests = Arc::clone(&*self.destinations_rx.borrow());
         final_dests.shutdown().await;
+        let _ = tokio::time::timeout(MAX_HANDOVER, self.direct.all_delivered()).await;
+        self.cold_tap = None;
         if let Some(cold) = self.cold_task.take() {
             let _ = cold.await;
         }
@@ -2083,6 +2167,7 @@ fn build_ingress_context(
     peer_mesh: Arc<PeerMesh>,
     metrics: Arc<RuntimeMetrics>,
     capture: Arc<LiveCaptureHub>,
+    direct: DirectLogContext,
 ) -> IngressContext {
     IngressContext {
         ingest_tx,
@@ -2094,6 +2179,7 @@ fn build_ingress_context(
         peer_mesh,
         metrics,
         capture,
+        direct,
         max_req: usize::try_from(cfg.ingress.max_request_bytes.as_u64())
             .unwrap_or(16 * 1024 * 1024),
         max_decomp: usize::try_from(cfg.ingress.max_decompressed_bytes.as_u64())
@@ -2227,13 +2313,13 @@ fn spawn_all_shards(
     engine_policy_rx: &watch::Receiver<LiveEnginePolicy>,
     logs_cfg_rx: &watch::Receiver<LogsConfig>,
     transform_rx: &watch::Receiver<Arc<LiveTransformSnapshot>>,
+    log_folders: &Arc<LogFolders>,
     exporter_handle: &HotExporterHandle,
     metrics: &Arc<RuntimeMetrics>,
 ) -> std::io::Result<ShardHandles> {
     let sharded_arena_cfg = shard_arena_cfg(&cfg.arena, shard_count);
     let sharded_sampling_cfg = shard_sampling_cfg(&cfg.sampling, shard_count);
     let sharded_red_cfg = shard_red_cfg(&cfg.red_metrics, shard_count);
-    let sharded_logs_cfg = shard_logs_cfg(&cfg.logs, shard_count);
     let core_ids = if cfg.ingress.pin_shard_cores {
         core_affinity::get_core_ids().unwrap_or_default()
     } else {
@@ -2276,11 +2362,10 @@ fn spawn_all_shards(
         .into_iter()
         .enumerate()
         .map(|(shard_idx, log_rx)| {
-            let log_folder = DrainLogFolder::new(&sharded_logs_cfg);
             spawn_log_worker(
                 shard_idx,
                 shard_count,
-                log_folder,
+                Arc::clone(log_folders),
                 cfg,
                 log_rx,
                 logs_cfg_rx.clone(),
@@ -2383,6 +2468,8 @@ async fn start_with_config_path_inner(
 
     // Pre-allocate all N shared-nothing arenas, Drain log folders, & cardinality firewall BEFORE /readyz!
     let cardinality = Arc::new(CardinalityFirewall::new(&cfg.cardinality));
+    let shard_cfg = shard_logs_cfg(&cfg.logs, shard_count);
+    let log_folders = Arc::new(LogFolders::new(&shard_cfg, shard_count));
     let (engine_threads, log_tasks) = spawn_all_shards(
         &cfg,
         shard_count,
@@ -2391,6 +2478,7 @@ async fn start_with_config_path_inner(
         &engine_policy_rx,
         &logs_cfg_rx,
         &transform_rx,
+        &log_folders,
         &exporter_handle,
         &metrics,
     )?;
@@ -2414,31 +2502,70 @@ async fn start_with_config_path_inner(
     let k8s_sd_rx = transform_rx.clone();
     let k8s_pods_cb: crate::sources::K8sPodSnapshotFn =
         Arc::new(move || k8s_sd_rx.borrow().lookups.k8s_pod_records());
-    let sources = Arc::new(SourceSupervisor::spawn_with_runtime(
+    let transform = Arc::clone(&transform_rx.borrow());
+    let initial_direct = Arc::new(DirectLogState::build(
+        &cfg,
+        Arc::clone(&transform.pii),
+        Arc::clone(&transform.pipelines),
+        Arc::clone(&transform.lookups),
+        Arc::clone(&destinations),
+        LogTaps {
+            exporter: exporter_handle.logs(),
+            archive: cold_handle.as_ref().map(ColdTapHandle::logs),
+        },
+        &log_folders,
+    ));
+    metrics
+        .direct_path_active
+        .store(u64::from(initial_direct.is_active()), Ordering::Relaxed);
+    obslog::log_event(
+        LogLevel::Info,
+        "log_path_selected",
+        &[
+            ("path", initial_direct.path_name()),
+            ("reason", initial_direct.decision.reason()),
+        ],
+    );
+    let (direct_tx, direct_rx) = watch::channel(initial_direct);
+    let direct_pools = Arc::new(DirectBufferPools::default());
+    let direct_ctx = DirectLogContext {
+        state_rx: direct_rx,
+        runtime_metrics: Arc::clone(&metrics),
+        capture: Arc::clone(&capture),
+        pools: Arc::clone(&direct_pools),
+        ingest_budget: Arc::clone(&log_ingest_tx.byte_budget),
+        max_ingest_bytes: log_ingest_tx.max_ingest_bytes,
+    };
+    let sources = Arc::new(SourceSupervisor::spawn_with_direct(
         &cfg.sources,
         source_sink,
         Arc::clone(&source_metrics),
         Some(&cfg.io_uring),
         Some(Arc::clone(&io_uring_metrics)),
         Some(k8s_pods_cb),
+        Some(direct_ctx.clone()),
     )?);
     let source_addrs = sources.addrs();
 
     let reloader = Arc::new(ConfigReloader {
         startup_cfg: cfg.clone(),
-        current_cfg: std::sync::Mutex::new(cfg.clone()),
+        current_cfg: Mutex::new(cfg.clone()),
         config_path,
         engine_tx,
         logs_tx,
         logs_folding_enabled: Arc::clone(&log_ingest_tx.folding_enabled),
+        log_folders,
         transform_tx,
         cold_pii_tx,
         destinations_tx,
+        direct_tx,
+        replaced_routers: Mutex::default(),
         sources: Arc::clone(&sources),
         cardinality: Arc::clone(&cardinality),
         grpc_tls: grpc_tls.clone(),
         http_tls: http_tls.clone(),
         exporter: exporter_handle.clone(),
+        archive: cold_handle.as_ref().map(ColdTapHandle::logs),
         peer_mesh: Arc::clone(&peer_mesh),
         metrics: Arc::clone(&metrics),
     });
@@ -2448,12 +2575,13 @@ async fn start_with_config_path_inner(
         ingest_tx,
         log_ingest_tx,
         exporter_handle.clone(),
-        cold_handle,
+        cold_handle.clone(),
         Arc::clone(&cardinality),
         transform_rx.clone(),
         Arc::clone(&peer_mesh),
         Arc::clone(&metrics),
         Arc::clone(&capture),
+        direct_ctx.clone(),
     );
 
     let (worker_agent, worker_agent_task) = if cfg.control_plane.enabled {
@@ -2527,6 +2655,8 @@ async fn start_with_config_path_inner(
         cluster_metrics,
         source_metrics,
         destination_metrics,
+        direct_pools,
+        direct: direct_ctx,
         capture,
         worker_agent,
         destinations_rx,
@@ -2540,6 +2670,7 @@ async fn start_with_config_path_inner(
         engine_threads,
         log_tasks,
         exporter_task: Some(exporter_task),
+        cold_tap: cold_handle,
         cold_task,
     })
 }
@@ -2918,11 +3049,31 @@ fn sync_shard_metrics(
     );
 }
 
+/// The resource or the scope of the last log, masked. Logs that come together mostly have the same.
+#[derive(Default)]
+struct MaskedPart {
+    raw: Vec<u8>,
+    masked: Vec<u8>,
+}
+
+impl MaskedPart {
+    fn of(&mut self, raw: &[u8], mask: impl FnOnce(&[u8]) -> Vec<u8>) -> &[u8] {
+        if self.raw != raw {
+            self.raw.clear();
+            self.raw.extend_from_slice(raw);
+            self.masked = mask(raw);
+        }
+        &self.masked
+    }
+}
+
 struct LogShardTransformCtx {
     snap: Arc<LiveTransformSnapshot>,
     tape: EventTape,
     vm: PipelineVmState,
     pii_cache: PiiCache,
+    resource: MaskedPart,
+    scope: MaskedPart,
     record_buf: Vec<u8>,
     resource_buf: Vec<u8>,
     tmp_any: Vec<u8>,
@@ -2938,6 +3089,8 @@ impl LogShardTransformCtx {
             tape: EventTape::with_capacity(64 * 1024, 512, 16),
             vm,
             pii_cache,
+            resource: MaskedPart::default(),
+            scope: MaskedPart::default(),
             record_buf: Vec::with_capacity(2048),
             resource_buf: Vec::with_capacity(256),
             tmp_any: Vec::with_capacity(256),
@@ -2955,6 +3108,8 @@ impl LogShardTransformCtx {
         }
         self.vm = PipelineVmState::new(&next.pipelines, Some(&next.pii));
         self.pii_cache = next.pii.new_cache();
+        self.resource = MaskedPart::default();
+        self.scope = MaskedPart::default();
         self.snap = next;
     }
 
@@ -2964,7 +3119,7 @@ impl LogShardTransformCtx {
     }
 }
 
-fn append_otlp_attr_kv(
+pub(crate) fn append_otlp_attr_kv(
     field_num: u32,
     key: &[u8],
     val: FieldValue,
@@ -3056,7 +3211,13 @@ fn encode_transformed_log_record(
     false
 }
 
-fn load_otlp_log_attrs_into_tape(raw_log_record: &[u8], tape: &mut EventTape, ev_idx: usize) {
+/// With `masking`, what is inside a list, map or bytes is masked before it becomes one text.
+pub(crate) fn load_otlp_log_attrs_into_tape(
+    raw_log_record: &[u8],
+    tape: &mut EventTape,
+    ev_idx: usize,
+    mut masking: Option<(&PiiFirewall, &mut PiiCache)>,
+) {
     let mut pos = 0usize;
     while pos < raw_log_record.len() {
         let Ok((field_num, wire_type)) = crate::wire::read_tag(raw_log_record, &mut pos) else {
@@ -3102,9 +3263,20 @@ fn load_otlp_log_attrs_into_tape(raw_log_record: &[u8], tape: &mut EventTape, ev
                     break;
                 };
                 match (af, aw) {
-                    (1 | 7, 2) => {
+                    (1, 2) => {
                         if let Ok(s) = crate::wire::read_len_delimited(any_bytes, &mut a_pos) {
                             let _ = tape.set_str(ev_idx, key, s);
+                        }
+                        break;
+                    }
+                    // (lists, maps and bytes)
+                    (5..=7, 2) => {
+                        let value = match &mut masking {
+                            Some((pii, cache)) => pii.mask_inside(key, any_bytes, cache),
+                            None => Some(Cow::Borrowed(any_bytes)),
+                        };
+                        if let Some(value) = value {
+                            let _ = tape.set_str(ev_idx, key, &value_text(&value));
                         }
                         break;
                     }
@@ -3143,21 +3315,32 @@ fn load_otlp_log_attrs_into_tape(raw_log_record: &[u8], tape: &mut EventTape, ev
     }
 }
 
-#[allow(clippy::too_many_arguments)]
+/// Finished logs that a worker may hold before it has to send them.
+const MAX_PENDING_LOG_BYTES: usize = 64 * 1024 * 1024;
+
+/// Transform and fold the logs of `batch` after the first `skip`. Stops when `unwind` made so much
+/// of them that it has to be sent first, and returns the number of logs that are done.
+#[allow(clippy::too_many_arguments, clippy::too_many_lines)]
 fn process_log_shard_batch(
     batch: &LogShardBatch,
+    skip: usize,
     now_ns: u64,
-    folder: &mut DrainLogFolder,
+    folder: &Mutex<DrainLogFolder>,
     framer: &mut LogBatchFramer,
     tx_ctx: &mut LogShardTransformCtx,
     pending_out: &mut Vec<(Bytes, usize)>,
     metrics: &RuntimeMetrics,
-) {
+) -> Option<usize> {
     let active = tx_ctx.is_active();
     let clock_ms = crate::sources::unix_now_ns() / 1_000_000;
+    let (mut seen, mut stopped_at) = (0, None);
     let res = scan_export_logs_request(&batch.payload, |log| {
+        seen += 1;
+        if seen <= skip || stopped_at.is_some() {
+            return;
+        }
         if !active {
-            folder.ingest_log(&log, now_ns, &mut |ev| {
+            lock(folder).ingest_log(&log, now_ns, &mut |ev| {
                 framer.push(&ev);
                 if framer.should_flush()
                     && let Some(item) = framer.take_batch()
@@ -3176,9 +3359,21 @@ fn process_log_shard_batch(
             log.service_name,
             log.body,
         );
-        load_otlp_log_attrs_into_tape(log.raw_log_record, &mut tx_ctx.tape, ev_idx);
+        load_otlp_log_attrs_into_tape(
+            log.raw_log_record,
+            &mut tx_ctx.tape,
+            ev_idx,
+            Some((&tx_ctx.snap.pii, &mut tx_ctx.pii_cache)),
+        );
+        tx_ctx.tape.set_off_tape(
+            log.severity_text.len()
+                + log.trace_id.len()
+                + log.span_id.len()
+                + log.raw_resource.len()
+                + log.raw_scope.len(),
+        );
         if tx_ctx.snap.pipelines.is_enabled() {
-            let outcome = tx_ctx.snap.pipelines.execute_event(
+            let outcome = tx_ctx.snap.pipelines.execute_event_tallied(
                 &mut tx_ctx.tape,
                 ev_idx,
                 &mut tx_ctx.vm,
@@ -3190,20 +3385,34 @@ fn process_log_shard_batch(
                 return;
             }
             if !outcome.matched_any_route && tx_ctx.snap.pii.is_enabled() {
-                let _ = tx_ctx.snap.pii.redact_event_cached(
+                let _ = tx_ctx.snap.pii.redact_event_tallied(
                     &mut tx_ctx.tape,
                     ev_idx,
                     &mut tx_ctx.pii_cache,
                 );
             }
         } else if tx_ctx.snap.pii.is_enabled() {
-            let _ = tx_ctx.snap.pii.redact_event_cached(
+            let _ = tx_ctx.snap.pii.redact_event_tallied(
                 &mut tx_ctx.tape,
                 ev_idx,
                 &mut tx_ctx.pii_cache,
             );
         }
 
+        let (pii, cache) = (&tx_ctx.snap.pii, &mut tx_ctx.pii_cache);
+        let severity_text = pii.mask_severity(log.severity_text, cache);
+        let log = LogRecordView {
+            severity_text: &severity_text,
+            ..log
+        };
+        let (resource, scope) = if pii.is_enabled() {
+            let resource = |raw: &[u8]| pii.redact_resource(raw, cache);
+            let resource = tx_ctx.resource.of(log.raw_resource, resource);
+            let scope = |raw: &[u8]| pii.redact_scope(raw, cache);
+            (resource, tx_ctx.scope.of(log.raw_scope, scope))
+        } else {
+            (log.raw_resource, log.raw_scope)
+        };
         let out_len = tx_ctx.tape.len();
         for out_idx in 0..out_len {
             let Some(ev_meta) = tx_ctx.tape.event(out_idx).copied() else {
@@ -3231,14 +3440,20 @@ fn process_log_shard_batch(
                 trace_id: log.trace_id,
                 span_id: log.span_id,
                 raw_resource: if svc_changed {
+                    for_each_resource_field(resource, |field, is_service| {
+                        if !is_service {
+                            tx_ctx.resource_buf.extend_from_slice(field);
+                        }
+                    });
                     &tx_ctx.resource_buf
                 } else {
-                    log.raw_resource
+                    resource
                 },
-                raw_scope: log.raw_scope,
+                raw_scope: scope,
                 raw_log_record: &tx_ctx.record_buf,
+                raw_attributes: &tx_ctx.record_buf,
             };
-            folder.ingest_log(&transformed, now_ns, &mut |ev| {
+            lock(folder).ingest_log(&transformed, now_ns, &mut |ev| {
                 framer.push(&ev);
                 if framer.should_flush()
                     && let Some(item) = framer.take_batch()
@@ -3247,17 +3462,80 @@ fn process_log_shard_batch(
                 }
             });
         }
+        if out_len > 1 {
+            let finished = pending_out
+                .iter()
+                .map(|(logs, _)| logs.len())
+                .sum::<usize>();
+            if finished + framer.pending_bytes() > MAX_PENDING_LOG_BYTES {
+                stopped_at = Some(seen);
+            }
+        }
     });
-    if res.is_err() {
+    if active {
+        let snap = &tx_ctx.snap;
+        snap.pii.flush_tally(&mut tx_ctx.pii_cache);
+        snap.pipelines.flush_tally(&mut tx_ctx.vm, Some(&snap.pii));
+    }
+    if res.is_err() && stopped_at.is_none() {
         metrics.wire_scan_errors.fetch_add(1, Ordering::Relaxed);
     }
+    stopped_at
+}
+
+async fn send_logs(exporter: &HotExporterHandle, pending: &mut Vec<(Bytes, usize)>) {
+    for (payload, item_count) in pending.drain(..) {
+        let _ = exporter
+            .enqueue_backpressured(ExportJob {
+                kind: ExportKind::Logs,
+                payload,
+                item_count,
+            })
+            .await;
+    }
+}
+
+/// What a log worker makes of `payload` with nothing on but masking, pipelines and what `folder` does.
+#[cfg(test)]
+pub(crate) fn run_log_worker(
+    payload: Bytes,
+    pii: &Arc<PiiFirewall>,
+    pipelines: crate::pipeline::PipelinesConfig,
+    folder: &Mutex<DrainLogFolder>,
+) -> Bytes {
+    let cfg = HallowConfig {
+        pipelines,
+        ..Default::default()
+    };
+    let mut snap = LiveTransformSnapshot::build(&cfg).unwrap();
+    Arc::get_mut(&mut snap).unwrap().pii = Arc::clone(pii);
+    let mut framer = LogBatchFramer::new(usize::MAX);
+    let mut out = Vec::new();
+    let batch = LogShardBatch {
+        payload,
+        _permit: Arc::new(Semaphore::new(1)).try_acquire_owned().unwrap(),
+    };
+    let stopped_at = process_log_shard_batch(
+        &batch,
+        0,
+        unix_now_ns(),
+        folder,
+        &mut framer,
+        &mut LogShardTransformCtx::new(snap),
+        &mut out,
+        &RuntimeMetrics::with_shards(1),
+    );
+    assert_eq!(stopped_at, None);
+    out.extend(framer.take_batch());
+    assert!(out.len() < 2);
+    out.pop().map_or_else(Bytes::new, |(logs, _)| logs)
 }
 
 #[allow(clippy::too_many_arguments, clippy::too_many_lines)]
 fn spawn_log_worker(
     shard_idx: usize,
     shard_count: usize,
-    mut folder: DrainLogFolder,
+    folders: Arc<LogFolders>,
     cfg: &HallowConfig,
     mut log_rx: mpsc::Receiver<LogShardBatch>,
     mut logs_cfg_rx: watch::Receiver<LogsConfig>,
@@ -3269,7 +3547,7 @@ fn spawn_log_worker(
     let tick_dur = (cfg.logs.fold_window.as_duration() / 4)
         .clamp(Duration::from_millis(25), Duration::from_millis(50));
     tokio::spawn(async move {
-        let origin = Instant::now();
+        let folder = folders.shard(shard_idx);
         let mut framer = LogBatchFramer::new(batch_max);
         let mut tx_ctx = LogShardTransformCtx::new(Arc::clone(&transform_rx.borrow_and_update()));
         let mut pending_out: Vec<(Bytes, usize)> = Vec::with_capacity(16);
@@ -3282,66 +3560,54 @@ fn spawn_log_worker(
             tokio::select! {
                 Ok(()) = logs_cfg_rx.changed() => {
                     let next_cfg = shard_logs_cfg(&logs_cfg_rx.borrow_and_update(), shard_count);
-                    folder.update_config(&next_cfg);
+                    lock(folder).update_config(&next_cfg);
                 }
                 Ok(()) = transform_rx.changed() => {
                     let next_snap = Arc::clone(&transform_rx.borrow_and_update());
                     tx_ctx.reload(next_snap, &exporter);
                 }
                 maybe_batch = log_rx.recv() => {
-                    let Some(batch) = maybe_batch else {
+                    let Some(first) = maybe_batch else {
                         break;
                     };
-                    let now_ns = monotonic_ns(origin);
-                    process_log_shard_batch(
-                        &batch,
-                        now_ns,
-                        &mut folder,
-                        &mut framer,
-                        &mut tx_ctx,
-                        &mut pending_out,
-                        &metrics,
-                    );
-                    batches_since_sync += 1;
-                    for _ in 0..7 {
-                        if pending_out.len() >= 4 {
-                            break;
-                        }
-                        let Ok(next) = log_rx.try_recv() else {
+                    let now_ns = folders.now_ns();
+                    let mut next = Some(first);
+                    for _ in 0..8 {
+                        let Some(batch) = next.take().or_else(|| log_rx.try_recv().ok()) else {
                             break;
                         };
-                        process_log_shard_batch(
-                            &next,
+                        let mut done = 0;
+                        while let Some(stopped_at) = process_log_shard_batch(
+                            &batch,
+                            done,
                             now_ns,
-                            &mut folder,
+                            folder,
                             &mut framer,
                             &mut tx_ctx,
                             &mut pending_out,
                             &metrics,
-                        );
+                        ) {
+                            done = stopped_at;
+                            pending_out.extend(framer.take_batch());
+                            send_logs(&exporter, &mut pending_out).await;
+                        }
                         batches_since_sync += 1;
+                        if pending_out.len() >= 4 {
+                            break;
+                        }
                     }
                     // Flush immediate first-occurrence alerts without waiting on a timer (< 1ms alert latency)!
-                    if let Some(item) = framer.take_batch() {
-                        pending_out.push(item);
-                    }
-                    for (payload, count) in pending_out.drain(..) {
-                        let _ = exporter
-                            .enqueue_backpressured(ExportJob {
-                                kind: ExportKind::Logs,
-                                payload,
-                                item_count: count,
-                            })
-                            .await;
-                    }
+                    pending_out.extend(framer.take_batch());
+                    send_logs(&exporter, &mut pending_out).await;
                     if batches_since_sync >= 64 {
                         batches_since_sync = 0;
-                        metrics.sync_log_shard(shard_idx, &mut prev_logs, &folder.stats());
+                        let stats = lock(folder).stats();
+                        metrics.sync_log_shard(shard_idx, &mut prev_logs, &stats);
                     }
                 }
                 _ = tick_interval.tick() => {
-                    let now_ns = monotonic_ns(origin);
-                    folder.tick(now_ns, &mut |ev| {
+                    let now_ns = folders.now_ns();
+                    lock(folder).tick(now_ns, &mut |ev| {
                         framer.push(&ev);
                         if framer.should_flush()
                             && let Some(item) = framer.take_batch()
@@ -3349,18 +3615,8 @@ fn spawn_log_worker(
                             pending_out.push(item);
                         }
                     });
-                    if let Some(item) = framer.take_batch() {
-                        pending_out.push(item);
-                    }
-                    for (payload, count) in pending_out.drain(..) {
-                        let _ = exporter
-                            .enqueue_backpressured(ExportJob {
-                                kind: ExportKind::Logs,
-                                payload,
-                                item_count: count,
-                            })
-                            .await;
-                    }
+                    pending_out.extend(framer.take_batch());
+                    send_logs(&exporter, &mut pending_out).await;
                     if let Some(metrics_payload) = tx_ctx.vm.flush_metrics_otlp(unix_now_ns()) {
                         let _ = exporter.try_enqueue(ExportJob {
                             kind: ExportKind::Metrics,
@@ -3369,7 +3625,8 @@ fn spawn_log_worker(
                         });
                     }
                     batches_since_sync = 0;
-                    metrics.sync_log_shard(shard_idx, &mut prev_logs, &folder.stats());
+                    let stats = lock(folder).stats();
+                    metrics.sync_log_shard(shard_idx, &mut prev_logs, &stats);
                 }
             }
         }
@@ -3384,7 +3641,7 @@ fn spawn_log_worker(
         }
         drain_log_shard(
             shard_idx,
-            &mut folder,
+            folder,
             &mut framer,
             &exporter,
             &metrics,
@@ -3396,14 +3653,14 @@ fn spawn_log_worker(
 
 async fn drain_log_shard(
     shard_idx: usize,
-    folder: &mut DrainLogFolder,
+    folder: &Mutex<DrainLogFolder>,
     framer: &mut LogBatchFramer,
     exporter: &HotExporterHandle,
     metrics: &RuntimeMetrics,
     prev_logs: &mut LogFolderStats,
 ) {
     let mut pending = Vec::new();
-    folder.drain_all(&mut |ev| {
+    lock(folder).stop(&mut |ev| {
         framer.push(&ev);
         if framer.should_flush()
             && let Some(item) = framer.take_batch()
@@ -3411,19 +3668,10 @@ async fn drain_log_shard(
             pending.push(item);
         }
     });
-    if let Some(item) = framer.take_batch() {
-        pending.push(item);
-    }
-    for (payload, count) in pending {
-        let _ = exporter
-            .enqueue_backpressured(ExportJob {
-                kind: ExportKind::Logs,
-                payload,
-                item_count: count,
-            })
-            .await;
-    }
-    metrics.sync_log_shard(shard_idx, prev_logs, &folder.stats());
+    pending.extend(framer.take_batch());
+    send_logs(exporter, &mut pending).await;
+    let stats = lock(folder).stats();
+    metrics.sync_log_shard(shard_idx, prev_logs, &stats);
 }
 
 async fn serve_auto_graceful<I, S, B>(
@@ -3622,7 +3870,17 @@ async fn dispatch_otlp_payload(
             &ctx.exporter,
             &ctx.metrics,
         ),
-        ExportKind::Logs => {
+        ExportKind::Logs | ExportKind::EncodedLogs => {
+            if !ctx.capture.is_active() {
+                let dstate = Arc::clone(&*ctx.direct.state_rx.borrow());
+                if dstate.is_active() {
+                    return if dispatch_otlp_logs_direct(&payload, &dstate, &ctx.direct).await {
+                        DispatchOutcome::Accepted
+                    } else {
+                        DispatchOutcome::Backpressure("log_ingest_queue_saturated")
+                    };
+                }
+            }
             if ctx.capture.is_active() {
                 ctx.capture.tap_otlp_logs(&payload);
             }
@@ -3734,7 +3992,9 @@ async fn handle_http_otlp(
     let wire_payload = if is_json {
         let transcoded = match kind {
             ExportKind::Traces => crate::otlp_json::transcode_otlp_json_traces(&decoded),
-            ExportKind::Logs => crate::otlp_json::transcode_otlp_json_logs(&decoded),
+            ExportKind::Logs | ExportKind::EncodedLogs => {
+                crate::otlp_json::transcode_otlp_json_logs(&decoded)
+            }
             ExportKind::Metrics => crate::otlp_json::transcode_otlp_json_metrics(&decoded),
         };
         match transcoded {
@@ -4808,7 +5068,7 @@ fn decode_gzip_bounded(raw: &[u8], max_decompressed: usize) -> Result<Bytes, Dec
     };
     let limit = (max_decompressed as u64).saturating_add(1);
     let mut out = Vec::with_capacity(hint);
-    let mut limited = GzDecoder::new(raw).take(limit);
+    let mut limited = MultiGzDecoder::new(raw).take(limit);
     limited
         .read_to_end(&mut out)
         .map_err(|_| DecodeError::CorruptCompressedData)?;
@@ -5411,6 +5671,48 @@ name = "c1"
     }
 
     #[test]
+    fn a_log_worker_sends_split_logs_in_parts() {
+        let mut cfg = HallowConfig::default();
+        cfg.logs.enabled = false;
+        cfg.pipelines = toml::from_str(
+            r#"enabled = true
+            routes = [{ name = "r", filter = "true", pipeline = "p" }]
+            pipelines = [{ name = "p", steps = [{ type = "unwind", field = "body", target = "n" }] }]"#,
+        )
+        .unwrap();
+        let mut enc = crate::sources::OtlpLogBatchEncoder::new("test");
+        let body = format!(r#"[{}"{}"]"#, "1,".repeat(39), "x".repeat(1024 * 1024));
+        for _ in 0..4 {
+            enc.push_record(b"s", 1, 9, b"INFO", body.as_bytes(), &[]);
+        }
+        let batch = LogShardBatch {
+            payload: enc.finish().unwrap().0,
+            _permit: Arc::new(Semaphore::new(1)).try_acquire_owned().unwrap(),
+        };
+        let mut tx_ctx = LogShardTransformCtx::new(LiveTransformSnapshot::build(&cfg).unwrap());
+        let folder = Mutex::new(DrainLogFolder::new(&cfg.logs));
+        let mut framer = LogBatchFramer::new(512);
+        let metrics = RuntimeMetrics::with_shards(1);
+        let (mut next, mut parts) = (Some(0), Vec::new());
+        while let Some(done) = next {
+            let mut out = Vec::new();
+            next = process_log_shard_batch(
+                &batch,
+                done,
+                1,
+                &folder,
+                &mut framer,
+                &mut tx_ctx,
+                &mut out,
+                &metrics,
+            );
+            out.extend(framer.take_batch());
+            parts.push(out.iter().map(|(_, logs)| logs).sum::<usize>());
+        }
+        assert_eq!(parts, [80, 80, 0]);
+    }
+
+    #[test]
     #[allow(clippy::too_many_lines)]
     fn process_log_shard_batch_preserves_and_redacts_incoming_otlp_attributes() {
         let mut enc = crate::sources::OtlpLogBatchEncoder::new("k8s-cri");
@@ -5462,7 +5764,7 @@ name = "c1"
         );
         let mut scalar_tape = EventTape::default();
         let s_idx = scalar_tape.push_event(EventKind::Log, 1, 9, b"svc", b"hi");
-        load_otlp_log_attrs_into_tape(&scalar_rec, &mut scalar_tape, s_idx);
+        load_otlp_log_attrs_into_tape(&scalar_rec, &mut scalar_tape, s_idx, None);
         assert_eq!(
             scalar_tape.get_field(s_idx, b"flag"),
             Some(FieldValue::Bool(true))
@@ -5493,7 +5795,7 @@ name = "c1"
             metric_transforms,
         });
         let mut tx_ctx = LogShardTransformCtx::new(snap);
-        let mut folder = DrainLogFolder::new(&cfg.logs);
+        let folder = Mutex::new(DrainLogFolder::new(&cfg.logs));
         let mut framer = LogBatchFramer::new(1024);
         let mut out = Vec::new();
         let metrics = RuntimeMetrics::with_shards(1);
@@ -5505,8 +5807,9 @@ name = "c1"
                 payload,
                 _permit: permit,
             },
+            0,
             1_700_000_000_000_000_000,
-            &mut folder,
+            &folder,
             &mut framer,
             &mut tx_ctx,
             &mut out,
@@ -5524,7 +5827,7 @@ name = "c1"
         scan_export_logs_request(wire_out, |log| {
             let mut verify_tape = EventTape::default();
             let vi = verify_tape.push_event(EventKind::Log, 0, 0, b"", log.body);
-            load_otlp_log_attrs_into_tape(log.raw_log_record, &mut verify_tape, vi);
+            load_otlp_log_attrs_into_tape(log.raw_log_record, &mut verify_tape, vi, None);
             for (k, v) in verify_tape.iter_fields(vi) {
                 if let FieldValue::Str(r) = v {
                     let s = verify_tape.slice(r);
@@ -5567,9 +5870,7 @@ name = "c1"
         let sink_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let sink_addr = sink_listener.local_addr().unwrap();
         let sink_up = Arc::new(AtomicBool::new(false));
-        let received_seqs = Arc::new(std::sync::Mutex::new(
-            std::collections::BTreeSet::<usize>::new(),
-        ));
+        let received_seqs = Arc::new(Mutex::new(std::collections::BTreeSet::<usize>::new()));
         let up_c = Arc::clone(&sink_up);
         let rec_c = Arc::clone(&received_seqs);
         let sink_task = tokio::spawn(async move {
@@ -5752,8 +6053,8 @@ name = "c1"
         use crate::destinations::{DestinationConfig, DestinationKind};
 
         let sink_up = Arc::new(AtomicBool::new(false));
-        let received_seqs: Arc<std::sync::Mutex<std::collections::BTreeSet<usize>>> =
-            Arc::new(std::sync::Mutex::new(std::collections::BTreeSet::new()));
+        let received_seqs: Arc<Mutex<std::collections::BTreeSet<usize>>> =
+            Arc::new(Mutex::new(std::collections::BTreeSet::new()));
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let sink_addr = listener.local_addr().unwrap();
         let up_s = Arc::clone(&sink_up);

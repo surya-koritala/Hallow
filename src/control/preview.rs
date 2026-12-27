@@ -770,7 +770,7 @@ impl PreviewEngine {
                 } else {
                     ev.timestamp_ns
                 };
-                let ev_idx = tape.push_event(
+                let mut ev_idx = tape.push_event(
                     EventKind::Log,
                     ts,
                     ev.severity,
@@ -798,6 +798,7 @@ impl PreviewEngine {
                         ts / 1_000_000,
                     );
                     dropped = outcome.dropped;
+                    ev_idx = tape.first_kept(ev_idx).unwrap_or(ev_idx);
                     matched_any = outcome.matched_any_route;
                     if let Some(out_idx) = outcome.output_idx
                         && let Some(out_name) = pipelines.output_name(out_idx)

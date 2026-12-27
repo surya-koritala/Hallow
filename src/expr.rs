@@ -313,6 +313,12 @@ impl CompiledExpr {
         eval_ast(&self.root, tape, event_idx)
     }
 
+    /// Call `f` with every name that the expression looks for among the fields of an event, and with
+    /// `body` if it can look in the text.
+    pub(crate) fn for_each_field(&self, f: &mut impl FnMut(&str)) {
+        self.root.for_each_field(f);
+    }
+
     /// Evaluates this compiled expression and coerces the result to a boolean.
     pub fn eval_bool(&self, tape: &EventTape, event_idx: usize) -> bool {
         self.eval(tape, event_idx).is_truthy()
@@ -520,6 +526,76 @@ enum Ast {
         repl: Box<Self>,
         compiled: Option<MetaRegex>,
     },
+}
+
+impl Ast {
+    fn for_each_field(&self, f: &mut impl FnMut(&str)) {
+        match self {
+            Self::Literal(_) => {}
+            Self::Field(path) => {
+                f(path);
+                for (prefix, _) in candidate_prefixes(path) {
+                    f(prefix);
+                }
+                if !matches!(path.as_str(), "service" | "severity" | "timestamp_ns") {
+                    f("body");
+                }
+            }
+            Self::Unary { expr, .. } => expr.for_each_field(f),
+            Self::Binary { lhs, rhs, .. } => {
+                lhs.for_each_field(f);
+                rhs.for_each_field(f);
+            }
+            Self::Conditional {
+                cond,
+                then_expr,
+                else_expr,
+            } => {
+                cond.for_each_field(f);
+                then_expr.for_each_field(f);
+                else_expr.for_each_field(f);
+            }
+            Self::In { needle, candidates } => {
+                needle.for_each_field(f);
+                for candidate in candidates {
+                    candidate.for_each_field(f);
+                }
+            }
+            Self::Call { args, .. } => {
+                for arg in args {
+                    arg.for_each_field(f);
+                }
+            }
+            Self::RegexMatch {
+                target, pattern, ..
+            } => {
+                target.for_each_field(f);
+                pattern.for_each_field(f);
+            }
+            Self::RegexExtract {
+                target,
+                pattern,
+                group,
+                ..
+            } => {
+                target.for_each_field(f);
+                pattern.for_each_field(f);
+                if let Some(group) = group {
+                    group.for_each_field(f);
+                }
+            }
+            Self::RegexReplace {
+                target,
+                pattern,
+                repl,
+                ..
+            } => {
+                target.for_each_field(f);
+                pattern.for_each_field(f);
+                repl.for_each_field(f);
+            }
+        }
+    }
 }
 
 // ============================================================================

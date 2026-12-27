@@ -8,8 +8,10 @@
 //! execution performs **zero heap allocations**.
 
 use crate::avro::{AvroSchema, parse_confluent_wire_header};
+use crate::config::LogLevel;
 use crate::expr::{CompiledExpr, unwind_json_array};
 use crate::lookup::LookupRegistry;
+use crate::obslog::RateLimitedLog;
 use crate::pii::{PiiCache, PiiFirewall};
 use crate::red::DURATION_BOUNDS_MS;
 use crate::sources::cloud_streams::decode_base64;
@@ -50,6 +52,22 @@ pub struct PipelinesConfig {
     pub routes: Vec<RouteConfig>,
     /// Named transform pipelines referenced by routes.
     pub pipelines: Vec<PipelineDef>,
+}
+
+impl PipelinesConfig {
+    /// Whether a step remembers the logs that came before.
+    pub(crate) fn keeps_state(&self) -> bool {
+        let mut steps = self.pipelines.iter().flat_map(|pipeline| &pipeline.steps);
+        steps.any(|step| {
+            matches!(
+                step,
+                TransformStep::Suppress { .. }
+                    | TransformStep::AggregateMetric { .. }
+                    | TransformStep::WindowAggregate { .. }
+                    | TransformStep::Correlate { .. }
+            )
+        })
+    }
 }
 
 /// One conditional route binding a predicate expression to a named pipeline and output tag.
@@ -492,6 +510,7 @@ impl PipelineMetrics {
 /// Outcome of executing routes/pipelines on a single [`EventTape`] event.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ExecutionOutcome {
+    /// Nothing is left of the event, nor of any that `unwind` made of it.
     pub dropped: bool,
     pub matched_any_route: bool,
     pub output_idx: Option<usize>,
@@ -1176,10 +1195,200 @@ pub struct PipelineEngine {
     avro_schemas: Vec<AvroSchema>,
     window_specs: Vec<WindowAggregateSpec>,
     correlate_specs: Vec<CorrelateSpec>,
+    uses: Uses,
     metrics: PipelineMetrics,
 }
 
+/// What the routes and their steps do with the text and the fields of a log. What they leave alone
+/// does not have to be on the tape.
+#[derive(Debug, Default)]
+struct Uses {
+    /// They may use any field.
+    all_fields: bool,
+    /// The names of the fields that they use.
+    fields: Vec<Vec<u8>>,
+    /// They can add fields with names that are not in `fields`.
+    adds_fields: bool,
+    /// One of the steps so far is `redact_pii`.
+    masks: bool,
+    body: BodyUse,
+}
+
+#[derive(Debug, Default, PartialEq, Eq, PartialOrd, Ord)]
+enum BodyUse {
+    #[default]
+    None,
+    /// Only what came in.
+    Read,
+    /// It is changed, or read after `redact_pii`.
+    Masked,
+}
+
+impl Uses {
+    fn of(engine: &PipelineEngine) -> Self {
+        let mut uses = Self::default();
+        // (a log takes some of these routes, in this order)
+        for route in &engine.routes {
+            uses.read_by(&route.filter);
+            for op in &engine.pipelines[route.pipeline_idx] {
+                uses.add(op, engine);
+            }
+        }
+        uses
+    }
+
+    fn field(&mut self, name: &[u8]) {
+        if !self.fields.iter().any(|known| known == name) {
+            self.fields.push(name.to_vec());
+        }
+    }
+
+    fn read(&mut self, name: &[u8]) {
+        if is_body_alias(name) {
+            self.use_body(if self.masks {
+                BodyUse::Masked
+            } else {
+                BodyUse::Read
+            });
+        } else {
+            self.field(name);
+        }
+    }
+
+    fn write(&mut self, name: &[u8]) {
+        if is_body_alias(name) {
+            self.use_body(BodyUse::Masked);
+        } else {
+            self.field(name);
+        }
+    }
+
+    fn use_body(&mut self, body: BodyUse) {
+        if body > self.body {
+            self.body = body;
+        }
+    }
+
+    fn parse(&mut self, source: &[u8]) {
+        self.read(source);
+        self.adds_fields = true;
+    }
+
+    fn read_by(&mut self, filter: &Expr) {
+        match filter {
+            Expr::Const(_) => {}
+            Expr::Exists(field) | Expr::Cmp { field, .. } | Expr::Regex { field, .. } => {
+                self.read(field);
+            }
+            Expr::Not(inner) => self.read_by(inner),
+            Expr::And(a, b) | Expr::Or(a, b) => {
+                self.read_by(a);
+                self.read_by(b);
+            }
+        }
+    }
+
+    fn add(&mut self, op: &CompiledOp, engine: &PipelineEngine) {
+        match op {
+            CompiledOp::DropEvent => {}
+            CompiledOp::RedactPii => self.masks = true,
+            CompiledOp::Filter { expr, .. } => self.read_by(expr),
+            CompiledOp::ParseJson { source }
+            | CompiledOp::ParseKv { source }
+            | CompiledOp::ParseCsv { source, .. }
+            | CompiledOp::ParseCef { source }
+            | CompiledOp::ParseLeef { source }
+            | CompiledOp::ParseXml { source }
+            | CompiledOp::ParseAvro { source, .. }
+            | CompiledOp::RegexExtract { source, .. } => self.parse(source),
+            CompiledOp::ParseSyslog { source } => {
+                self.parse(source);
+                self.write(b"body");
+            }
+            CompiledOp::AutoTimestamp { field }
+            | CompiledOp::Sample {
+                key_field: field, ..
+            } => self.read(field),
+            CompiledOp::Truncate { field, .. } => self.write(field),
+            CompiledOp::Set { field, value } => {
+                if let SetValueTemplate::FieldRef(from) = value {
+                    self.read(from);
+                }
+                self.write(field);
+            }
+            CompiledOp::CopyField { from, to } | CompiledOp::Rename { from, to } => {
+                self.read(from);
+                self.write(to);
+            }
+            CompiledOp::DropFields(fields) => fields.iter().for_each(|name| self.field(name)),
+            CompiledOp::Eval {
+                field, expr_slot, ..
+            } => {
+                engine.compiled_exprs[*expr_slot]
+                    .for_each_field(&mut |name| self.read(name.as_bytes()));
+                self.write(field);
+            }
+            CompiledOp::Unwind { field, target, .. } => {
+                self.read(field);
+                self.read(b"body");
+                self.write(target);
+            }
+            CompiledOp::EnrichCsv {
+                match_field: field, ..
+            }
+            | CompiledOp::EnrichGeoIp {
+                ip_field: field, ..
+            }
+            | CompiledOp::EnrichIoc { field, .. }
+            | CompiledOp::EnrichRedis {
+                key_field: field, ..
+            }
+            | CompiledOp::EnrichHttp {
+                key_field: field, ..
+            } => {
+                self.field(field);
+                self.adds_fields = true;
+            }
+            CompiledOp::EnrichCloudMeta { .. } => self.adds_fields = true,
+            CompiledOp::KeepFields(_)
+            | CompiledOp::Flatten { .. }
+            | CompiledOp::Unflatten { .. }
+            | CompiledOp::SerializeJson { .. }
+            | CompiledOp::SerializeKv { .. }
+            | CompiledOp::NormalizeSchema(_)
+            | CompiledOp::EnrichK8s { .. }
+            | CompiledOp::Suppress { .. }
+            | CompiledOp::AggregateMetric { .. }
+            | CompiledOp::WindowAggregate { .. }
+            | CompiledOp::Correlate { .. } => {
+                self.all_fields = true;
+                self.write(b"body");
+            }
+        }
+    }
+}
+
 impl PipelineEngine {
+    /// Whether no step uses the field `name`, so that it does not have to be on the tape.
+    pub(crate) fn leaves_alone(&self, name: &[u8]) -> bool {
+        !self.uses.all_fields && !self.uses.fields.iter().any(|used| used == name)
+    }
+
+    /// Whether steps can add fields whose names are not known before.
+    pub(crate) const fn adds_fields(&self) -> bool {
+        self.uses.adds_fields
+    }
+
+    /// Whether the text of a log has to be on the tape.
+    pub(crate) fn reads_body(&self) -> bool {
+        self.uses.body != BodyUse::None
+    }
+
+    /// Whether `redact_pii` can leave the text of a log to the one who writes it.
+    pub(crate) fn can_mask_body_late(&self) -> bool {
+        self.uses.body != BodyUse::Masked
+    }
+
     /// Compile declarative TOML routes and pipelines into flat bytecode.
     ///
     /// # Errors
@@ -1239,7 +1448,7 @@ impl PipelineEngine {
                 final_route: r.final_route,
             });
         }
-
+        engine.uses = Uses::of(&engine);
         Ok(engine)
     }
 
@@ -1609,6 +1818,42 @@ impl PipelineEngine {
         lookups: Option<&LookupRegistry>,
         now_ms: u64,
     ) -> ExecutionOutcome {
+        let outcome = self.execute_event_tallied(tape, event_idx, state, pii, lookups, now_ms);
+        self.flush_tally(state, pii);
+        outcome
+    }
+
+    /// Add what `state` counted to the shared metrics. Every core writes to these, so doing it for
+    /// each event makes the cores wait for each other.
+    pub(crate) fn flush_tally(&self, state: &mut PipelineVmState, pii: Option<&PiiFirewall>) {
+        if let (Some(pii), Some(cache)) = (pii, &mut state.pii_cache) {
+            pii.flush_tally(cache);
+        }
+        let t = std::mem::take(&mut state.tally);
+        for (total, n) in [
+            (&self.metrics.events_in, t.events_in),
+            (&self.metrics.events_transformed, t.transformed),
+            (&self.metrics.events_dropped, t.dropped),
+            (&self.metrics.events_suppressed, t.suppressed),
+            (&self.metrics.routes_matched, t.routes_matched),
+            (&self.metrics.metric_points_recorded, t.metric_points),
+        ] {
+            if n > 0 {
+                total.fetch_add(n, Ordering::Relaxed);
+            }
+        }
+    }
+
+    /// [`Self::execute_event`], counting in `state` until [`Self::flush_tally`].
+    pub(crate) fn execute_event_tallied(
+        &self,
+        tape: &mut EventTape,
+        event_idx: usize,
+        state: &mut PipelineVmState,
+        pii: Option<&PiiFirewall>,
+        lookups: Option<&LookupRegistry>,
+        now_ms: u64,
+    ) -> ExecutionOutcome {
         if !self.enabled {
             return ExecutionOutcome {
                 dropped: false,
@@ -1616,155 +1861,134 @@ impl PipelineEngine {
                 output_idx: None,
             };
         }
-        self.metrics.events_in.fetch_add(1, Ordering::Relaxed);
-        state.unwound_kept = false;
-        let mut outcome = self.run_routes(
-            0,
-            tape,
-            event_idx,
-            state,
-            pii,
-            lookups,
-            now_ms,
-            BodyText::Untouched,
-        );
-        if outcome.matched_any_route && !outcome.dropped {
-            self.metrics
-                .events_transformed
-                .fetch_add(1, Ordering::Relaxed);
+        state.tally.events_in += 1;
+        let start = Place::start_of(event_idx);
+        let tape_len = tape.bytes().len();
+        let output_idx = self.run_routes(tape, start, state, pii, lookups, now_ms);
+        if !state.unwound.is_empty() {
+            let max_len = tape_len + MAX_UNWOUND_BYTES;
+            self.run_unwound(tape, event_idx, max_len, state, pii, lookups, now_ms);
         }
-        // The caller discards the whole log when `dropped` is set, so items that survived count.
-        outcome.dropped &= !state.unwound_kept;
-        outcome
+        let is_dropped = |idx: usize| tape.event(idx).is_some_and(|event| event.dropped);
+        let dropped = is_dropped(event_idx)
+            && state
+                .unwound
+                .iter()
+                .all(|place| is_dropped(place.event_idx));
+        state.unwound.clear();
+
+        if dropped {
+            state.tally.dropped += 1;
+        } else if output_idx.is_some() {
+            state.tally.transformed += 1;
+        }
+        ExecutionOutcome {
+            dropped,
+            matched_any_route: output_idx.is_some(),
+            output_idx,
+        }
     }
 
-    /// Run the routes from `first_route` on for one event.
+    /// Runs the steps after `unwind` on the events it made of `event_idx`. Those that would take
+    /// the tape and what comes out of it over `max_len` bytes are dropped.
     #[allow(clippy::too_many_arguments)]
-    fn run_routes(
+    #[cold]
+    fn run_unwound(
         &self,
-        first_route: usize,
         tape: &mut EventTape,
         event_idx: usize,
+        max_len: usize,
         state: &mut PipelineVmState,
         pii: Option<&PiiFirewall>,
         lookups: Option<&LookupRegistry>,
         now_ms: u64,
-        mut body_text: BodyText,
-    ) -> ExecutionOutcome {
-        let mut matched_any = false;
-        let mut selected_output = None;
-
-        for (route_idx, route) in self.routes.iter().enumerate().skip(first_route) {
-            if !eval_expr(
-                &route.filter,
-                tape,
-                event_idx,
-                &self.regexes,
-                &mut state.regex_caches,
-            ) {
-                continue;
+    ) {
+        let out_len = |tape: &EventTape, idx: usize| match tape.event(idx) {
+            Some(event) if !event.dropped => tape.text_len(idx),
+            _ => 0,
+        };
+        let mut len = out_len(tape, event_idx);
+        let mut too_many = 0;
+        let mut next = 0;
+        while let Some(&place) = state.unwound.get(next) {
+            next += 1;
+            if len + tape.bytes().len() <= max_len {
+                self.run_routes(tape, place, state, pii, lookups, now_ms);
+                len += out_len(tape, place.event_idx);
+            } else if let Some(event) = tape.event_mut(place.event_idx) {
+                event.dropped = true;
+                too_many += 1;
             }
-            matched_any = true;
-            selected_output = Some(route.output_idx);
-            self.metrics.routes_matched.fetch_add(1, Ordering::Relaxed);
-
-            self.run_ops(
-                route_idx,
-                0,
-                tape,
-                event_idx,
-                state,
-                pii,
-                lookups,
-                now_ms,
-                &mut body_text,
+        }
+        if too_many > 0 {
+            state.tally.dropped += too_many;
+            UNWIND_LOG.emit(
+                LogLevel::Warn,
+                "unwind_too_large",
+                &[
+                    ("dropped_events", &too_many.to_string()),
+                    ("message", "one log became more than 64 MB and the rest was dropped; drop the list and the text it came from before or right after unwind"),
+                ],
             );
+        }
+    }
 
-            if tape.event(event_idx).is_some_and(|e| e.dropped) {
-                self.metrics.events_dropped.fetch_add(1, Ordering::Relaxed);
-                return ExecutionOutcome {
-                    dropped: true,
-                    matched_any_route: true,
-                    output_idx: selected_output,
-                };
+    /// Runs the routes that match an event, from `at` on, and gives the output of the last one.
+    fn run_routes(
+        &self,
+        tape: &mut EventTape,
+        mut at: Place,
+        state: &mut PipelineVmState,
+        pii: Option<&PiiFirewall>,
+        lookups: Option<&LookupRegistry>,
+        now_ms: u64,
+    ) -> Option<usize> {
+        let mut output_idx = None;
+        for (route_idx, route) in self.routes.iter().enumerate().skip(at.route_idx) {
+            // An event made by `unwind` is already past the filter.
+            if at.op_idx == 0 {
+                let caches = &mut state.regex_caches;
+                if !eval_expr(&route.filter, tape, at.event_idx, &self.regexes, caches) {
+                    continue;
+                }
+                state.tally.routes_matched += 1;
             }
-            if route.final_route {
+            output_idx = Some(route.output_idx);
+            at.route_idx = route_idx;
+            let ops = &self.pipelines[route.pipeline_idx];
+            self.run_ops(ops, tape, &mut at, state, pii, lookups, now_ms);
+            at.op_idx = 0;
+
+            let is_dropped = tape.event(at.event_idx).is_some_and(|e| e.dropped);
+            if is_dropped || route.final_route {
                 break;
             }
         }
-
-        ExecutionOutcome {
-            dropped: false,
-            matched_any_route: matched_any,
-            output_idx: selected_output,
+        // No step masked it. An event that no route took is masked by the caller.
+        let event = tape.event(at.event_idx);
+        if output_idx.is_some() && event.is_some_and(|event| !event.dropped && !event.masked) {
+            mask_event(tape, at.event_idx, state, pii);
         }
+        output_idx
     }
 
-    /// Give an event made by `unwind` the rest of its route's steps, then the routes after it.
-    #[allow(clippy::too_many_arguments)]
-    fn run_unwound_event(
-        &self,
-        route_idx: usize,
-        first_op: usize,
-        tape: &mut EventTape,
-        event_idx: usize,
-        state: &mut PipelineVmState,
-        pii: Option<&PiiFirewall>,
-        lookups: Option<&LookupRegistry>,
-        now_ms: u64,
-        mut body_text: BodyText,
-    ) {
-        let is_dropped = |tape: &EventTape| tape.event(event_idx).is_some_and(|e| e.dropped);
-        if tape.bytes().len() > MAX_TAPE_BYTES {
-            // Never send an item that did not get its steps.
-            if let Some(ev) = tape.event_mut(event_idx) {
-                ev.dropped = true;
-            }
-        } else {
-            self.run_ops(
-                route_idx,
-                first_op,
-                tape,
-                event_idx,
-                state,
-                pii,
-                lookups,
-                now_ms,
-                &mut body_text,
-            );
-        }
-        if is_dropped(tape) {
-            self.metrics.events_dropped.fetch_add(1, Ordering::Relaxed);
-        } else if !self.routes[route_idx].final_route {
-            self.run_routes(
-                route_idx + 1,
-                tape,
-                event_idx,
-                state,
-                pii,
-                lookups,
-                now_ms,
-                body_text,
-            );
-        }
-        state.unwound_kept |= !is_dropped(tape);
-    }
-
-    /// Run the steps of a route from `first_op` on for one event.
     #[allow(clippy::too_many_arguments, clippy::too_many_lines)]
     fn run_ops(
         &self,
-        route_idx: usize,
-        first_op: usize,
+        ops: &[CompiledOp],
         tape: &mut EventTape,
-        event_idx: usize,
+        at: &mut Place,
         state: &mut PipelineVmState,
         pii: Option<&PiiFirewall>,
         lookups: Option<&LookupRegistry>,
         now_ms: u64,
-        body_text: &mut BodyText,
     ) {
-        let ops = &self.pipelines[self.routes[route_idx].pipeline_idx];
+        let Place {
+            event_idx,
+            route_idx,
+            op_idx: first_op,
+            ref mut body_text,
+        } = *at;
         for (op_idx, op) in ops.iter().enumerate().skip(first_op) {
             if *body_text != BodyText::Read
                 && let Some(ev) = tape.event(event_idx)
@@ -2014,24 +2238,14 @@ impl PipelineEngine {
                             *window_ms,
                         )
                     {
-                        self.metrics
-                            .events_suppressed
-                            .fetch_add(1, Ordering::Relaxed);
+                        state.tally.suppressed += 1;
                         if let Some(ev) = tape.event_mut(event_idx) {
                             ev.dropped = true;
                         }
                         return;
                     }
                 }
-                CompiledOp::RedactPii => {
-                    if let Some(fw) = pii {
-                        if let Some(ref mut pii_cache) = state.pii_cache {
-                            let _ = fw.redact_event_cached(tape, event_idx, pii_cache);
-                        } else {
-                            let _ = fw.redact_event(tape, event_idx, &mut state.scratch_a);
-                        }
-                    }
-                }
+                CompiledOp::RedactPii => mask_event(tape, event_idx, state, pii),
                 CompiledOp::EnrichCsv {
                     table,
                     match_field,
@@ -2112,9 +2326,7 @@ impl PipelineEngine {
                         val,
                         &mut state.scratch_b,
                     );
-                    self.metrics
-                        .metric_points_recorded
-                        .fetch_add(1, Ordering::Relaxed);
+                    state.tally.metric_points += 1;
                 }
                 CompiledOp::NormalizeSchema(schema) => {
                     apply_schema_preset(tape, event_idx, *schema);
@@ -2134,12 +2346,11 @@ impl PipelineEngine {
                     target,
                     max_items,
                 } => {
+                    let first_new = tape.len();
+                    let max_items = (*max_items).min(1 + MAX_UNWOUND_EVENTS - state.unwound.len());
                     let has_direct_arr =
                         copy_source_bytes(tape, event_idx, field, &mut state.scratch_a)
                             && state.scratch_a.trim_ascii_start().starts_with(b"[");
-                    let max_items =
-                        (*max_items).min(MAX_TAPE_EVENTS.saturating_sub(tape.len()).max(1));
-                    let first_new = tape.len();
                     if has_direct_arr {
                         apply_unwind_step(tape, event_idx, &state.scratch_a, target, max_items);
                     } else if let Some(arr_bytes) =
@@ -2147,18 +2358,13 @@ impl PipelineEngine {
                     {
                         apply_unwind_step(tape, event_idx, &arr_bytes, target, max_items);
                     }
-                    for new_idx in first_new..tape.len() {
-                        self.run_unwound_event(
+                    for event_idx in first_new..tape.len() {
+                        state.unwound.push(Place {
+                            event_idx,
                             route_idx,
-                            op_idx + 1,
-                            tape,
-                            new_idx,
-                            state,
-                            pii,
-                            lookups,
-                            now_ms,
-                            *body_text,
-                        );
+                            op_idx: op_idx + 1,
+                            body_text: *body_text,
+                        });
                     }
                 }
                 CompiledOp::ParseAvro {
@@ -2178,9 +2384,7 @@ impl PipelineEngine {
                 }
                 CompiledOp::WindowAggregate { slot } => {
                     state.window_aggs[*slot].record_event(tape, event_idx, now_ms);
-                    self.metrics
-                        .metric_points_recorded
-                        .fetch_add(1, Ordering::Relaxed);
+                    state.tally.metric_points += 1;
                 }
                 CompiledOp::Correlate { slot } => {
                     if let Some(session) =
@@ -2191,6 +2395,25 @@ impl PipelineEngine {
                 }
             }
         }
+    }
+}
+
+fn mask_event(
+    tape: &mut EventTape,
+    event_idx: usize,
+    state: &mut PipelineVmState,
+    pii: Option<&PiiFirewall>,
+) {
+    let Some(pii) = pii else {
+        return;
+    };
+    if let Some(cache) = &mut state.pii_cache {
+        let _ = pii.redact_event_tallied(tape, event_idx, cache);
+    } else {
+        let _ = pii.redact_event(tape, event_idx, &mut state.scratch_a);
+    }
+    if let Some(event) = tape.event_mut(event_idx) {
+        event.masked = true;
     }
 }
 
@@ -2214,11 +2437,6 @@ fn extract_json_array_from_body(
     found
 }
 
-/// Most events and bytes one log can become, so that several `unwind` steps, or steps that
-/// rewrite a large body for every item, cannot use memory without limit.
-const MAX_TAPE_EVENTS: usize = 10_000;
-const MAX_TAPE_BYTES: usize = if cfg!(test) { 1 << 20 } else { 512 << 20 };
-
 fn apply_unwind_step(
     tape: &mut EventTape,
     event_idx: usize,
@@ -2227,34 +2445,14 @@ fn apply_unwind_step(
     max_items: usize,
 ) {
     let items = unwind_json_array(raw_array, max_items);
-    if items.is_empty() {
-        return;
-    }
-    set_event_or_field_str(tape, event_idx, target, &items[0]);
-    if items.len() == 1 {
-        return;
-    }
-    let Some(meta) = tape.event(event_idx).copied() else {
+    let Some((first, others)) = items.split_first() else {
         return;
     };
-    let existing_fields: Vec<(Vec<u8>, FieldValue)> = tape
-        .iter_fields(event_idx)
-        .map(|(k, v)| (k.to_vec(), v))
-        .collect();
-    for item in &items[1..] {
-        if tape.bytes().len() > MAX_TAPE_BYTES {
-            break;
+    set_event_or_field_str(tape, event_idx, target, first);
+    for item in others {
+        if let Some(new_idx) = tape.push_copy(event_idx) {
+            set_event_or_field_str(tape, new_idx, target, item);
         }
-        let new_idx = tape.push_event(meta.kind, meta.timestamp_ns, meta.severity, b"", b"");
-        // Tape bytes are never overwritten, so the items can share the service and the body.
-        if let Some(ev) = tape.event_mut(new_idx) {
-            ev.service = meta.service;
-            ev.body = meta.body;
-        }
-        for (k, v) in &existing_fields {
-            let _ = tape.set_field(new_idx, k, *v);
-        }
-        set_event_or_field_str(tape, new_idx, target, item);
     }
 }
 
@@ -2272,9 +2470,21 @@ fn apply_parse_avro_step(schema: &AvroSchema, raw: &[u8], tape: &mut EventTape, 
     }
 }
 
+/// Counts of one shard that are not in [`PipelineMetrics`] yet.
+#[derive(Debug, Default)]
+struct PipelineTally {
+    events_in: u64,
+    transformed: u64,
+    dropped: u64,
+    suppressed: u64,
+    routes_matched: u64,
+    metric_points: u64,
+}
+
 /// Reusable per-shard VM state eliminating all steady-state heap allocations.
 pub struct PipelineVmState {
     pii_cache: Option<PiiCache>,
+    tally: PipelineTally,
     regex_caches: Vec<MetaCache>,
     regex_captures: Vec<Captures>,
     scratch_a: Vec<u8>,
@@ -2283,8 +2493,8 @@ pub struct PipelineVmState {
     metric_aggs: Vec<LogMetricAggregator>,
     window_aggs: Vec<WindowAggregator>,
     correlators: Vec<SessionCorrelator>,
-    /// An event made by `unwind` from the current log was not dropped.
-    unwound_kept: bool,
+    /// The events that `unwind` made of the current one.
+    unwound: Vec<Place>,
 }
 
 impl fmt::Debug for PipelineVmState {
@@ -2333,6 +2543,7 @@ impl PipelineVmState {
             .collect();
         Self {
             pii_cache: pii.map(PiiFirewall::new_cache),
+            tally: PipelineTally::default(),
             regex_caches,
             regex_captures,
             scratch_a: Vec::with_capacity(4096),
@@ -2341,7 +2552,7 @@ impl PipelineVmState {
             metric_aggs,
             window_aggs,
             correlators,
-            unwound_kept: false,
+            unwound: Vec::new(),
         }
     }
 
@@ -2747,6 +2958,32 @@ fn is_body_alias(field: &[u8]) -> bool {
     field.is_empty() || field == b"body" || field == b"_raw"
 }
 
+/// How many events `unwind` steps can make of one, which bounds one `unwind` after another.
+const MAX_UNWOUND_EVENTS: usize = 4096;
+/// How much memory the events made of one may take.
+const MAX_UNWOUND_BYTES: usize = 64 * 1024 * 1024;
+static UNWIND_LOG: RateLimitedLog = RateLimitedLog::new();
+
+/// Which step an event is at.
+#[derive(Clone, Copy)]
+struct Place {
+    event_idx: usize,
+    route_idx: usize,
+    op_idx: usize,
+    body_text: BodyText,
+}
+
+impl Place {
+    const fn start_of(event_idx: usize) -> Self {
+        Self {
+            event_idx,
+            route_idx: 0,
+            op_idx: 0,
+            body_text: BodyText::Untouched,
+        }
+    }
+}
+
 /// Whether the steps so far got any fields out of the body. While it is `Unread` or
 /// `Unnamed`, `serialize_*` leaves the text alone instead of replacing it with an empty record.
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -2956,8 +3193,11 @@ fn rekey_fields(
     }
 }
 
-fn utf8_floor_boundary(s: &[u8], max_bytes: usize) -> usize {
-    let mut cut = max_bytes.min(s.len());
+pub(crate) fn utf8_floor_boundary(s: &[u8], max_bytes: usize) -> usize {
+    if max_bytes >= s.len() {
+        return s.len();
+    }
+    let mut cut = max_bytes;
     while cut > 0 && (s[cut] & 0xC0) == 0x80 {
         cut -= 1;
     }
@@ -3588,9 +3828,10 @@ mod tests {
         tape.set_str(e2, b"sid", b"s-1");
         tape.set_str(e2, b"state", b"done");
         let _ = engine.execute_event(&mut tape, e2, &mut state, None, None, 1_500);
+        // Each of the 3 items of the first event counts.
         assert_eq!(
             tape.get_field(e2, b"correlation.event_count"),
-            Some(FieldValue::Int(4)) // the three items of the first log, then this one
+            Some(FieldValue::Int(4))
         );
         assert_eq!(
             tape.get_field(e2, b"correlation.completed"),
@@ -3650,6 +3891,170 @@ mod tests {
         let ev = tape.push_event(EventKind::Log, 0, 9, b"svc", body);
         engine.execute_event(&mut tape, ev, &mut state, Some(&pii), None, 100);
         tape.slice(tape.event(ev).unwrap().body).to_vec()
+    }
+
+    #[test]
+    fn a_log_that_a_route_takes_is_masked_once_also_without_a_step() {
+        let pii = PiiFirewall::compile(&PiiConfig {
+            enabled: true,
+            default_action: PiiAction::Ff1Encrypt,
+            ff1_key_hex: "2B7E151628AED2A6ABF7158809CF4F3C".to_owned(),
+            detect_credit_card: true,
+            ..PiiConfig::default()
+        })
+        .unwrap();
+        let run = |steps: [&str; 2], finals: bool| {
+            let cfg = format!(
+                r#"enabled = true
+                routes = [
+                    {{ name = "a", filter = "true", pipeline = "a", final_route = {finals} }},
+                    {{ name = "b", filter = "true", pipeline = "b" }},
+                ]
+                pipelines = [
+                    {{ name = "a", steps = [{}] }},
+                    {{ name = "b", steps = [{}] }},
+                ]"#,
+                steps[0], steps[1]
+            );
+            let engine = PipelineEngine::compile(&toml::from_str(&cfg).unwrap()).unwrap();
+            let mut state = PipelineVmState::new(&engine, Some(&pii));
+            let mut tape = EventTape::default();
+            let body = br#"{"card":"4111 1111 1111 1111"}"#;
+            let ev = tape.push_event(EventKind::Log, 0, 9, b"svc", body);
+            let _ = tape.set_str(ev, b"paid with", b"4111 1111 1111 1111");
+            engine.execute_event(&mut tape, ev, &mut state, Some(&pii), None, 100);
+            let text = |bytes: &[u8]| String::from_utf8_lossy(bytes).into_owned();
+            let body = text(tape.slice(tape.event(ev).unwrap().body));
+            (body, tape.get_str(ev, b"paid with").map(text))
+        };
+        let mask = r#"{ type = "redact_pii" }"#;
+        let masked = run([mask, ""], true);
+        assert!(!format!("{masked:?}").contains("4111 1111 1111 1111"));
+        for steps in [["", ""], [mask, ""], ["", mask]] {
+            for finals in [true, false] {
+                assert_eq!(run(steps, finals), masked, "{steps:?} {finals}");
+            }
+        }
+        let list = r#"{"items":["a jane@example.com","b bob@example.com","c"]}"#;
+        let split = r#"{type="parse_json"},{type="unwind",field="items",target="body"}"#;
+        let routes = format!(
+            "routes = [{{ name = 'r', filter = 'true', pipeline = 'p' }}]
+             pipelines = [{{ name = 'p', steps = [{split}] }}]"
+        );
+        let out = run_routes(&routes, list.as_bytes());
+        assert_eq!(out.lines().count(), 3);
+        assert!(!out.contains("example.com"), "{out}");
+    }
+
+    /// The bodies that come out of steps with routes, one line each.
+    fn run_routes(routes: &str, body: &[u8]) -> String {
+        let cfg: PipelinesConfig = toml::from_str(&format!("enabled = true\n{routes}")).unwrap();
+        let pii = PiiFirewall::compile(&PiiConfig {
+            enabled: true,
+            detect_email: true,
+            ..PiiConfig::default()
+        })
+        .unwrap();
+        let engine = PipelineEngine::compile(&cfg).unwrap();
+        let mut state = PipelineVmState::new(&engine, None);
+        let mut tape = EventTape::default();
+        let ev = tape.push_event(EventKind::Log, 0, 9, b"svc", body);
+        let outcome = engine.execute_event(&mut tape, ev, &mut state, Some(&pii), None, 100);
+        assert_eq!(outcome.dropped, tape.first_kept(0).is_none());
+        assert!(state.unwound.is_empty());
+        (0..tape.len())
+            .filter_map(|idx| tape.event(idx).filter(|event| !event.dropped))
+            .map(|event| String::from_utf8_lossy(tape.slice(event.body)).into_owned() + "\n")
+            .collect()
+    }
+
+    #[test]
+    fn steps_after_unwind_run_on_every_new_event() {
+        const JSON: &str = r#"{type="parse_json"}"#;
+        const SPLIT: &str = r#"{type="unwind",field="items",target="body"}"#;
+        let run = |steps: &str, body: &str| {
+            let route = "[[routes]]\nname = \"r\"\nfilter = \"true\"\npipeline = \"p\"\n";
+            let pipeline = format!("[[pipelines]]\nname = \"p\"\nsteps = [{steps}]\n");
+            run_routes(&format!("{route}{pipeline}"), body.as_bytes())
+        };
+        let mails = r#"{"items":["a jane@example.com","b bob@example.com","c"]}"#;
+        let out = run(&format!(r#"{JSON},{SPLIT},{{type="redact_pii"}}"#), mails);
+        assert_eq!(out.lines().count(), 3);
+        assert!(!out.contains("example.com"), "{out}");
+
+        let levels = r#"{"items":["drop me","keep 1","keep 2"]}"#;
+        let keep = r#"{type="filter",expr='body contains "keep"',drop_on_false=true}"#;
+        let out = run(&format!("{JSON},{SPLIT},{keep}"), levels);
+        assert_eq!(out, "keep 1\nkeep 2\n");
+        let none = r#"{type="filter",expr='body contains "other"',drop_on_false=true}"#;
+        assert_eq!(run(&format!("{JSON},{SPLIT},{none}"), levels), "");
+
+        // One list in another, and no more events than the limit.
+        let nested = r#"{"items":[[1,2],[3],4]}"#;
+        let again = r#"{type="unwind",field="body",target="body"}"#;
+        let out = run(&format!("{JSON},{SPLIT},{again}"), nested);
+        assert_eq!(out, "1\n3\n4\n2\n");
+        let long = format!("[{}1]", "1,".repeat(1000));
+        let split = r#"{type="unwind",field="body",target="n",max_items=1024}"#;
+        let out = run(&format!("{split},{split}"), &long);
+        assert_eq!(out.lines().count(), MAX_UNWOUND_EVENTS + 1);
+    }
+
+    #[test]
+    fn unwind_does_not_make_many_large_events() {
+        let routes = |after: &str| {
+            format!(
+                r#"[[routes]]
+                name = "r"
+                filter = "true"
+                pipeline = "p"
+                [[pipelines]]
+                name = "p"
+                steps = [
+                    {{type="parse_json"}},
+                    {{type="unwind",field="items",target="item",max_items=1024}},
+                    {after}
+                ]"#
+            )
+        };
+        let text = "x".repeat(1024 * 1024);
+        let body = format!(r#"{{"text":"{text}","items":[{}1]}}"#, "1,".repeat(1000));
+        for steps in ["", r#"{type="serialize_json"}"#] {
+            let out = run_routes(&routes(steps), body.as_bytes());
+            assert!(out.len() > MAX_UNWOUND_BYTES / 8, "{}", out.len());
+            assert!(
+                out.len() < MAX_UNWOUND_BYTES + 4 * body.len(),
+                "{}",
+                out.len()
+            );
+        }
+        // All of them fit once the large texts are gone.
+        let small = r#"{type="drop_fields",fields=["text","items"]},{type="set",field="body",value="small"}"#;
+        let out = run_routes(&routes(small), body.as_bytes());
+        assert_eq!(out, "small\n".repeat(1001));
+    }
+
+    #[test]
+    fn events_made_by_unwind_go_through_later_routes() {
+        let routes = r#"
+            [[routes]]
+            name = "split"
+            filter = 'body contains "items"'
+            pipeline = "split"
+            final_route = false
+            [[routes]]
+            name = "odd"
+            filter = 'body contains "odd"'
+            pipeline = "mask"
+            [[pipelines]]
+            name = "split"
+            steps = [{type="parse_json"},{type="unwind",field="items",target="body"}]
+            [[pipelines]]
+            name = "mask"
+            steps = [{type="set",field="body",value="was odd"}]
+        "#;
+        let out = run_routes(routes, br#"{"items":["odd 1","even 2","odd 3"]}"#);
+        assert_eq!(out, "was odd\neven 2\nwas odd\n");
     }
 
     #[test]
@@ -4000,7 +4405,7 @@ mod tests {
             format!(r#"{{"a":{list},"b":{list},"c":{list}}}"#).as_bytes(),
         );
         assert!(
-            events.len() > 200 && events.len() <= MAX_TAPE_EVENTS,
+            events.len() > 200 && events.len() <= MAX_UNWOUND_EVENTS + 1,
             "{}",
             events.len()
         );
@@ -4009,7 +4414,10 @@ mod tests {
     #[test]
     fn unwind_of_a_large_log_stays_within_the_byte_limit() {
         let items = vec!["\"x@example.com\""; 300].join(",");
-        let body = format!(r#"{{"pad":"{}","users":[{items}]}}"#, "p".repeat(20_000));
+        let body = format!(
+            r#"{{"pad":"{}","users":[{items}]}}"#,
+            "p".repeat(MAX_UNWOUND_BYTES / 100)
+        );
         let run = |tail: &str| {
             run_unwind(
                 &format!(

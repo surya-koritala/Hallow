@@ -189,6 +189,16 @@ export function ReferencePage() {
           <code>dest_events_dropped</code> error log.
         </p>
 
+        <h3>Fields of a Log</h3>
+        <p>
+          Besides time, severity, service and text, a log can have a host, a file, a pod, trace ids and other fields.
+          Folded logs also have <code>hallow.dedup.count</code>, the number of logs that one line stands for.{' '}
+          <code>splunk_hec</code> gets them in <code>fields</code> and <code>host</code>, and <code>webhook</code> in the
+          JSON member <code>attributes</code>. <code>clickhouse</code> needs a <code>Map(String, String)</code> column: add
+          it to the table and set <code>attributes_field</code> to its name. Set{' '}
+          <code>attributes_field = &quot;&quot;</code> to leave the fields out.
+        </p>
+
         <h3>Per-Destination Batching Defaults</h3>
         <p>
           Each destination combines routed OTLP batches independently inside its own worker pool until any of{' '}

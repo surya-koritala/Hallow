@@ -1,0 +1,684 @@
+//! The fields of a log besides its time, severity, service and text: what its source knows about it
+//! (host, file, pod, ...), what Hallow adds (`hallow.dedup.count`), and its trace.
+
+use super::{DestinationConfig, DestinationKind, utf8_lossy};
+use crate::direct_path::{append_attribute, push_json_bytes_lossy};
+use crate::stateful::encode_ch_string;
+use crate::tape::{EventTape, FieldValue};
+use crate::wire::{
+    LogRecordView, encode_varint, read_fixed64, read_len_delimited, read_tag, read_varint,
+    skip_field,
+};
+use std::borrow::Cow;
+use std::io::Write as _;
+
+/// The fields of one log. Those that come first win over later ones with the same name.
+#[derive(Debug, Clone, Copy, Default)]
+pub(crate) struct LogFields<'a> {
+    pub trace_id: &'a [u8],
+    pub span_id: &'a [u8],
+    /// Names and texts that the source has at hand.
+    pub list: &'a [(&'a [u8], &'a [u8])],
+    pub syslog: Option<&'a SyslogHeader<'a>>,
+    /// An OTLP `LogRecord`, or only its attributes.
+    pub record: &'a [u8],
+    /// What a pipeline made. It is masked already.
+    pub tape: Option<(&'a EventTape, usize)>,
+    /// A field on the tape may stand for one of the above with the same name.
+    pub tape_replaces: bool,
+    /// An OTLP `Resource`, which is masked as a whole.
+    pub resource: &'a [u8],
+    /// An OTLP `InstrumentationScope`, which only OTLP destinations get.
+    pub scope: &'a [u8],
+    /// The whole OTLP `LogRecord`, if the log came as one.
+    pub whole: &'a [u8],
+    /// A pipeline may have changed the log, so that `whole` is not what to send.
+    pub is_changed: bool,
+    /// When the log was seen, for one without a time of its own.
+    pub observed_ns: u64,
+}
+
+/// The value of a field.
+#[derive(Debug, Clone, Copy)]
+pub(crate) enum Value<'a> {
+    /// Text that needs no masking.
+    Safe(&'a [u8]),
+    Text(&'a [u8]),
+    /// An OTLP `AnyValue`.
+    Any(&'a [u8]),
+    /// From a pipeline, masked already.
+    Tape(&'a EventTape, FieldValue),
+}
+
+impl<'a> Value<'a> {
+    #[inline]
+    pub(crate) fn text(self) -> Cow<'a, [u8]> {
+        match self {
+            Self::Safe(text) | Self::Text(text) => Cow::Borrowed(text),
+            Self::Any(value) => value_text(value),
+            Self::Tape(tape, value) => match value {
+                FieldValue::Str(text) => Cow::Borrowed(tape.slice(text)),
+                FieldValue::Int(number) => Cow::Owned(number.to_string().into_bytes()),
+                FieldValue::Float(number) => Cow::Owned(number.to_string().into_bytes()),
+                FieldValue::Bool(true) => Cow::Borrowed(b"true"),
+                FieldValue::Bool(false) => Cow::Borrowed(b"false"),
+                FieldValue::Null => Cow::Borrowed(&[]),
+            },
+        }
+    }
+}
+
+impl Value<'_> {
+    /// Whether it is one text or number, and not a list, a map, bytes or nothing.
+    pub(crate) fn is_simple(self) -> bool {
+        let Self::Any(value) = self else {
+            return true;
+        };
+        let mut at = 0;
+        match read_tag(value, &mut at) {
+            Ok((1, 2)) => read_len_delimited(value, &mut at).is_ok(),
+            Ok((2 | 3, 0)) => read_varint(value, &mut at).is_ok(),
+            Ok((4, 1)) => read_fixed64(value, &mut at).is_ok(),
+            _ => false,
+        }
+    }
+}
+
+/// The numbers in the header of a syslog message.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub(crate) struct SyslogNumbers {
+    pub priority: u8,
+    /// Only RFC 5424 has one.
+    pub version: Option<u8>,
+}
+
+impl SyslogNumbers {
+    pub(crate) fn for_each(self, mut f: impl FnMut(&'static [u8], &[u8])) {
+        let numbers = [
+            (b"syslog.priority".as_slice(), Some(self.priority)),
+            (b"syslog.facility", Some(self.priority >> 3)),
+            (b"syslog.severity", Some(self.priority & 7)),
+            (b"syslog.version", self.version),
+        ];
+        for (name, number) in numbers {
+            if let Some(number) = number {
+                f(name, number.to_string().as_bytes());
+            }
+        }
+    }
+}
+
+/// What the header of a syslog message has besides the time, severity and service. Texts that are
+/// not there are `None`.
+#[derive(Debug, Clone, Copy, Default)]
+pub(crate) struct SyslogHeader<'a> {
+    pub numbers: Option<SyslogNumbers>,
+    pub host: Option<&'a [u8]>,
+    pub app: Option<&'a [u8]>,
+    pub process: Option<&'a [u8]>,
+    pub message: Option<&'a [u8]>,
+    /// The part of the line that the texts are in. The same part means the same texts.
+    pub words: &'a [u8],
+    /// There is structured data (`[id name="value"]`) too.
+    pub has_data: bool,
+}
+
+impl SyslogHeader<'_> {
+    /// The names of all fields that a header can have.
+    pub(crate) fn names() -> Vec<&'static [u8]> {
+        let mut names = Vec::new();
+        let numbers = SyslogNumbers {
+            priority: 0,
+            version: Some(1),
+        };
+        let text = Some(&b"x"[..]);
+        SyslogHeader {
+            numbers: Some(numbers),
+            host: text,
+            app: text,
+            process: text,
+            message: text,
+            ..Default::default()
+        }
+        .for_each(|name, _| names.push(name));
+        names
+    }
+
+    pub(crate) fn for_each(&self, mut f: impl FnMut(&'static [u8], Value<'_>)) {
+        for (name, text) in [
+            (b"host".as_slice(), self.host),
+            (b"app_name", self.app),
+            (b"proc_id", self.process),
+            (b"msg_id", self.message),
+        ] {
+            if let Some(text) = text {
+                f(name, Value::Text(text));
+            }
+        }
+        if let Some(numbers) = self.numbers {
+            numbers.for_each(|name, number| f(name, Value::Text(number)));
+        }
+    }
+}
+
+/// The number of the attributes in a `LogRecord` and in a `Resource`.
+pub(crate) const RECORD_ATTRIBUTES: u32 = 6;
+pub(crate) const SCOPE_ATTRIBUTES: u32 = 3;
+pub(crate) const RESOURCE_ATTRIBUTES: u32 = 1;
+
+impl<'a> LogFields<'a> {
+    pub(crate) fn of(log: &LogRecordView<'a>) -> Self {
+        Self {
+            trace_id: log.trace_id,
+            span_id: log.span_id,
+            record: log.raw_attributes,
+            resource: log.raw_resource,
+            scope: log.raw_scope,
+            whole: log.raw_log_record,
+            observed_ns: log.observed_time_unix_nano,
+            ..Default::default()
+        }
+    }
+
+    /// When the log was seen: at `time`, its own, unless it came as OTLP, which says so itself.
+    pub(crate) const fn observed_ns_of(&self, time: u64) -> u64 {
+        match self.observed_ns {
+            0 if self.whole.is_empty() => time,
+            seen => seen,
+        }
+    }
+
+    /// Call `f` with the name and the value of each field.
+    pub(crate) fn for_each(&self, mut f: impl FnMut(&[u8], Value<'_>)) {
+        self.for_each_id(|name, id| f(name, Value::Safe(id)));
+        self.for_each_of_source(|name, value| {
+            if !self.has_id(name)
+                && let Some(value) = self.replaced(name, value)
+            {
+                f(name, value);
+            }
+        });
+        for (name, value) in self.of_tape() {
+            let is_written = self.has_id(name) || (self.tape_replaces && self.source_has(name));
+            if !is_written {
+                f(name, value);
+            }
+        }
+        for_each_resource_attribute(self.resource, |name, value| {
+            if !self.has_id(name) && !self.has_own(name) {
+                f(name, Value::Safe(&value_text(value)));
+            }
+        });
+    }
+
+    /// Call `f` with the fields that the source gave to this log.
+    pub(crate) fn for_each_of_source(&self, mut f: impl FnMut(&'a [u8], Value<'_>)) {
+        for (name, text) in self.list {
+            f(name, Value::Text(text));
+        }
+        if let Some(header) = self.syslog {
+            // (`&mut f` would need names that live as long as the header)
+            #[allow(clippy::redundant_closure)]
+            header.for_each(|name, value| f(name, value));
+        }
+        for_each_attribute(self.record, RECORD_ATTRIBUTES, |name, value| {
+            f(name, Value::Any(value));
+        });
+    }
+
+    /// Bytes of text in the fields that are not on the tape.
+    pub(crate) fn text_len(&self) -> usize {
+        let list = self.list.iter().map(|(name, text)| name.len() + text.len());
+        let header = self.syslog.map_or(0, |header| header.words.len());
+        let ids = self.trace_id.len() + self.span_id.len();
+        ids + list.sum::<usize>() + header + self.record.len() + self.resource.len()
+    }
+
+    fn source_has(&self, name: &[u8]) -> bool {
+        let mut found = false;
+        self.for_each_of_source(|n, _| found |= n == name);
+        found
+    }
+
+    /// The value of a field of the source, or what a pipeline put in its place.
+    fn replaced<'v>(&self, name: &[u8], value: Value<'v>) -> Option<Value<'v>>
+    where
+        'a: 'v,
+    {
+        match self.tape {
+            Some((tape, event)) if self.tape_replaces => match tape.get_field(event, name) {
+                Some(FieldValue::Null) => None,
+                Some(new) => Some(Value::Tape(tape, new)),
+                None => Some(value),
+            },
+            _ => Some(value),
+        }
+    }
+
+    /// The fields on the tape.
+    pub(crate) fn of_tape(&self) -> impl Iterator<Item = (&'a [u8], Value<'a>)> {
+        self.tape
+            .into_iter()
+            .flat_map(|(tape, event)| {
+                tape.iter_fields(event)
+                    .map(move |(name, value)| (name, Value::Tape(tape, value)))
+            })
+            .filter(|(_, value)| !matches!(value, Value::Tape(_, FieldValue::Null)))
+    }
+
+    #[inline]
+    pub(crate) fn for_each_id(&self, mut f: impl FnMut(&'static [u8], &[u8])) {
+        for (name, id) in [
+            (b"trace_id".as_slice(), self.trace_id),
+            (b"span_id", self.span_id),
+        ] {
+            if is_id(id) {
+                f(name, &hex(id));
+            }
+        }
+    }
+
+    /// The id that the log has already, with the name of its field.
+    pub(crate) fn event_id(&self) -> Option<(&'a [u8], Value<'a>)> {
+        let is_event_id = |name: &[u8], id: Value<'_>| {
+            matches!(name, b"hallow_event_id" | b"event.id") && !id.text().trim_ascii().is_empty()
+        };
+        let mut in_list = self.list.iter().filter_map(|&(name, id)| {
+            let id = self.replaced(name, Value::Text(id))?;
+            Some((name, id))
+        });
+        let mut found = in_list.find(|&(name, id)| is_event_id(name, id));
+        if found.is_none() {
+            for_each_attribute(self.record, RECORD_ATTRIBUTES, |name, value| {
+                if found.is_none()
+                    && matches!(name, b"hallow_event_id" | b"event.id")
+                    && let Some(id) = self.replaced(name, Value::Any(value))
+                    && is_event_id(name, id)
+                {
+                    found = Some((name, id));
+                }
+            });
+        }
+        found.or_else(|| self.of_tape().find(|&(name, id)| is_event_id(name, id)))
+    }
+
+    fn has_id(&self, name: &[u8]) -> bool {
+        (name == b"trace_id" && is_id(self.trace_id)) || (name == b"span_id" && is_id(self.span_id))
+    }
+
+    fn has_own(&self, name: &[u8]) -> bool {
+        self.source_has(name) || self.of_tape().any(|(n, _)| n == name)
+    }
+
+    /// Whether two of the fields that are not on the tape may have the same name.
+    pub(crate) fn may_repeat(&self) -> bool {
+        let is_id = |name: &[u8]| matches!(name, b"trace_id" | b"span_id");
+        let mut repeats = false;
+        for_each_attribute(self.record, RECORD_ATTRIBUTES, |name, _| {
+            repeats |= is_id(name);
+        });
+        for_each_resource_attribute(self.resource, |name, _| {
+            repeats |= is_id(name) || self.source_has(name);
+        });
+        repeats
+    }
+
+    /// Whether a field on the tape may have the name of another field.
+    pub(crate) fn tape_may_repeat(&self) -> bool {
+        self.tape.is_some_and(|(tape, event)| {
+            tape.iter_fields(event).any(|(name, _)| {
+                let mut repeats = matches!(name, b"trace_id" | b"span_id")
+                    || (self.tape_replaces && self.source_has(name));
+                for_each_resource_attribute(self.resource, |other, _| repeats |= other == name);
+                repeats
+            })
+        })
+    }
+}
+
+/// [`for_each_attribute`] of a `Resource`, without the service: that has a place of its own in
+/// every row.
+pub(crate) fn for_each_resource_attribute<'a>(
+    resource: &'a [u8],
+    mut f: impl FnMut(&'a [u8], &'a [u8]),
+) {
+    for_each_attribute(resource, RESOURCE_ATTRIBUTES, |name, value| {
+        if name != b"service.name" {
+            f(name, value);
+        }
+    });
+}
+
+/// An id of only zeros means that there is none.
+fn is_id(id: &[u8]) -> bool {
+    id.iter().any(|&b| b != 0)
+}
+
+fn hex(raw: &[u8]) -> Vec<u8> {
+    const DIGITS: &[u8; 16] = b"0123456789abcdef";
+    raw.iter()
+        .flat_map(|&b| [b >> 4, b & 15].map(|digit| DIGITS[usize::from(digit)]))
+        .collect()
+}
+
+/// Call `f` with the name and the `AnyValue` of every attribute with this `number` in `message`, up
+/// to the first thing that is not valid.
+#[inline]
+pub(crate) fn for_each_attribute<'a>(
+    message: &'a [u8],
+    number: u32,
+    mut f: impl FnMut(&'a [u8], &'a [u8]),
+) {
+    let mut at = 0;
+    while let Ok((field, wire)) = read_tag(message, &mut at) {
+        if field != number || wire != 2 {
+            if skip_field(message, &mut at, wire).is_err() {
+                return;
+            }
+            continue;
+        }
+        let Ok(pair) = read_len_delimited(message, &mut at) else {
+            return;
+        };
+        let (mut name, mut value) = (&[][..], &[][..]);
+        let mut at = 0;
+        while let Ok((field, wire)) = read_tag(pair, &mut at) {
+            let part = match (field, wire) {
+                (1, 2) => &mut name,
+                (2, 2) => &mut value,
+                _ if skip_field(pair, &mut at, wire).is_ok() => continue,
+                _ => break,
+            };
+            let Ok(bytes) = read_len_delimited(pair, &mut at) else {
+                break;
+            };
+            *part = bytes;
+        }
+        if !name.is_empty() {
+            f(name, value);
+        }
+    }
+}
+
+/// Call `f` with every field of an OTLP `Resource`, tag included, and whether it is the name of the
+/// service. What is not valid comes last, as one field.
+pub(crate) fn for_each_resource_field(resource: &[u8], mut f: impl FnMut(&[u8], bool)) {
+    let mut at = 0;
+    while at < resource.len() {
+        let start = at;
+        if next_field(resource, &mut at).is_none() {
+            at = resource.len();
+        }
+        let field = &resource[start..at];
+        let mut is_service = false;
+        for_each_attribute(field, RESOURCE_ATTRIBUTES, |name, _| {
+            is_service = name == b"service.name";
+        });
+        f(field, is_service);
+    }
+}
+
+/// Move `at` past the next field of a message. Its number and wire type, or `None` if it is not
+/// valid.
+pub(crate) fn next_field(message: &[u8], at: &mut usize) -> Option<(u32, u8)> {
+    let (number, wire) = read_tag(message, at).ok()?;
+    skip_field(message, at, wire).ok()?;
+    Some((number, wire))
+}
+
+/// Whether an `AnyValue` is a number or yes / no. Those start with what [`value_text`] reads.
+pub(crate) fn is_number(value: &[u8]) -> bool {
+    matches!(read_tag(value, &mut 0), Ok((2 | 3, 0) | (4, 1)))
+}
+
+/// The text of an `AnyValue`. Lists and maps become JSON.
+pub(crate) fn value_text(value: &[u8]) -> Cow<'_, [u8]> {
+    let mut at = 0;
+    while let Ok((field, wire)) = read_tag(value, &mut at) {
+        match (field, wire) {
+            (1, 2) => {
+                return Cow::Borrowed(read_len_delimited(value, &mut at).unwrap_or_default());
+            }
+            (7, 2) => {
+                return Cow::Owned(hex(read_len_delimited(value, &mut at).unwrap_or_default()));
+            }
+            (2 | 3, 0) | (4, 1) | (5 | 6, 2) => {
+                let mut text = Vec::new();
+                push_json_value(&mut text, value, 0);
+                return Cow::Owned(text);
+            }
+            _ if skip_field(value, &mut at, wire).is_ok() => {}
+            _ => break,
+        }
+    }
+    Cow::Borrowed(&[])
+}
+
+/// Lists and maps inside each other are written up to this depth.
+const MAX_DEPTH: usize = 16;
+
+fn push_json_value(out: &mut Vec<u8>, value: &[u8], depth: usize) {
+    let mut at = 0;
+    while let Ok((field, wire)) = read_tag(value, &mut at) {
+        match (field, wire) {
+            (2, 0) => {
+                let yes = read_varint(value, &mut at).is_ok_and(|v| v != 0);
+                out.extend_from_slice(if yes { b"true" } else { b"false" });
+                return;
+            }
+            (3, 0) => {
+                let number = read_varint(value, &mut at).unwrap_or_default();
+                let _ = write!(out, "{}", number.cast_signed());
+                return;
+            }
+            (4, 1) => {
+                let number = f64::from_bits(read_fixed64(value, &mut at).unwrap_or_default());
+                // (inside JSON there is no number for these)
+                let quote = if number.is_finite() || depth == 0 {
+                    ""
+                } else {
+                    "\""
+                };
+                let _ = write!(out, "{quote}{number}{quote}");
+                return;
+            }
+            (1 | 7, 2) => return push_json_bytes_lossy(out, &value_text(value)),
+            (5 | 6, 2) if depth < MAX_DEPTH => {
+                let inner = read_len_delimited(value, &mut at).unwrap_or_default();
+                let start = out.len();
+                if field == 6 {
+                    for_each_attribute(inner, 1, |name, value| {
+                        out.push(b',');
+                        push_json_bytes_lossy(out, name);
+                        out.push(b':');
+                        push_json_value(out, value, depth + 1);
+                    });
+                    close(out, start, *b"{}");
+                } else {
+                    let mut at = 0;
+                    while let Ok((1, 2)) = read_tag(inner, &mut at)
+                        && let Ok(value) = read_len_delimited(inner, &mut at)
+                    {
+                        out.push(b',');
+                        push_json_value(out, value, depth + 1);
+                    }
+                    close(out, start, *b"[]");
+                }
+                return;
+            }
+            _ if skip_field(value, &mut at, wire).is_ok() => {}
+            _ => break,
+        }
+    }
+    out.extend_from_slice(b"null");
+}
+
+/// Put brackets around what follows `start`: a list with a comma in front of each item.
+fn close(out: &mut Vec<u8>, start: usize, brackets: [u8; 2]) {
+    match out.get_mut(start) {
+        Some(comma) => *comma = brackets[0],
+        None => out.push(brackets[0]),
+    }
+    out.push(brackets[1]);
+}
+
+/// How a destination takes the fields of its logs.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum FieldsForm {
+    /// Not at all.
+    None,
+    /// As the last member of a JSON object. This is what comes before the value: `,"name":`.
+    Json(Vec<u8>),
+    /// The rest of the `fields` of a Splunk HEC event, which has one already, and its `host`.
+    Splunk { send: bool },
+    /// A `Map(String, String)` at the end of a `RowBinary` row.
+    Binary,
+    /// As the attributes of an OTLP `LogRecord`.
+    Otlp,
+}
+
+impl FieldsForm {
+    pub fn of(cfg: &DestinationConfig) -> Self {
+        let name = cfg.fields_name();
+        match cfg.kind {
+            DestinationKind::OtlpHttp => Self::Otlp,
+            DestinationKind::SplunkHec => Self::Splunk {
+                send: !name.is_empty(),
+            },
+            _ if name.is_empty() => Self::None,
+            DestinationKind::Clickhouse
+                if !matches!(
+                    cfg.format.trim().to_ascii_lowercase().as_str(),
+                    "" | "json_each_row"
+                ) =>
+            {
+                Self::Binary
+            }
+            _ => {
+                let mut start = vec![b','];
+                push_json_bytes_lossy(&mut start, name.as_bytes());
+                start.push(b':');
+                Self::Json(start)
+            }
+        }
+    }
+
+    /// Whether a destination takes any fields.
+    pub(crate) const fn is_on(&self) -> bool {
+        !matches!(self, Self::None | Self::Splunk { send: false })
+    }
+
+    /// Encode one more field.
+    #[inline]
+    pub(crate) fn add(&self, to: &mut FieldsText, name: &[u8], text: &[u8]) {
+        match self {
+            Self::None | Self::Splunk { send: false } => return,
+            Self::Json(_) => {}
+            Self::Splunk { send: true } => {
+                let is_host = matches!(name, b"host" | b"host.name");
+                if is_host && to.host.is_empty() && !text.is_empty() {
+                    push_json_bytes_lossy(&mut to.host, text);
+                }
+                // (these two have a place of their own in the event)
+                if matches!(name, b"host" | b"hallow_event_id") {
+                    return;
+                }
+            }
+            Self::Binary => {
+                to.count += 1;
+                encode_ch_string(&utf8_lossy(name), &mut to.members);
+                encode_ch_string(&utf8_lossy(text), &mut to.members);
+                return;
+            }
+            Self::Otlp => {
+                let (name, text) = (utf8_lossy(name), utf8_lossy(text));
+                append_attribute(
+                    RECORD_ATTRIBUTES,
+                    name.as_bytes(),
+                    text.as_bytes(),
+                    &mut to.members,
+                );
+                return;
+            }
+        }
+        to.members.push(b',');
+        push_json_bytes_lossy(&mut to.members, name);
+        to.members.push(b':');
+        push_json_bytes_lossy(&mut to.members, text);
+    }
+
+    /// Append encoded fields to a row.
+    #[inline]
+    pub(crate) fn write(&self, parts: &[&FieldsText], out: &mut Vec<u8>) {
+        let members = |out: &mut Vec<u8>| {
+            for part in parts {
+                out.extend_from_slice(&part.members);
+            }
+        };
+        match self {
+            Self::None => {}
+            Self::Json(start) => {
+                if parts.iter().any(|part| !part.members.is_empty()) {
+                    out.extend_from_slice(start);
+                    let first = out.len();
+                    members(out);
+                    close(out, first, *b"{}");
+                }
+            }
+            Self::Splunk { .. } => {
+                members(out);
+                out.push(b'}');
+                if let Some(part) = parts.iter().find(|part| !part.host.is_empty()) {
+                    out.extend_from_slice(b",\"host\":");
+                    out.extend_from_slice(&part.host);
+                }
+            }
+            Self::Binary => {
+                encode_varint(parts.iter().map(|part| part.count).sum(), out);
+                members(out);
+            }
+            Self::Otlp => members(out),
+        }
+    }
+
+    /// What a row gets for these `fields`.
+    pub(crate) fn encode(&self, fields: &LogFields<'_>) -> Vec<u8> {
+        let (mut text, mut out) = (FieldsText::default(), Vec::new());
+        if self.is_on() {
+            fields.for_each(|name, value| self.add(&mut text, name, &value.text()));
+        }
+        self.write(&[&text], &mut out);
+        out
+    }
+}
+
+/// Encoded fields, to be put into a row together with others.
+#[derive(Debug, Default)]
+pub(crate) struct FieldsText {
+    members: Vec<u8>,
+    count: u64,
+    /// The JSON text for the `host` of a Splunk HEC event.
+    host: Vec<u8>,
+}
+
+impl FieldsText {
+    #[inline]
+    pub(crate) const fn is_empty(&self) -> bool {
+        self.members.is_empty() && self.host.is_empty()
+    }
+
+    /// What is encoded so far.
+    pub(crate) fn members(&self) -> &[u8] {
+        &self.members
+    }
+
+    pub(crate) const fn members_mut(&mut self) -> &mut Vec<u8> {
+        &mut self.members
+    }
+
+    pub(crate) fn clear(&mut self) {
+        self.members.clear();
+        self.count = 0;
+        self.host.clear();
+    }
+}

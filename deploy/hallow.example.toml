@@ -116,13 +116,18 @@ allowlist_keys = ["service.name", "env", "deployment.environment", "http.method"
 # "http.server.requests" = 500
 
 [logs]
-enabled = true
+# true: send only the first of similar logs in each fold_window and then how many there were. The logs
+# that are folded away can differ in ids, numbers and causes.
+enabled = false
 max_templates = 4096
 fold_window = "5s"
 similarity_threshold = 0.5
 max_children_per_node = 64
 passthrough_severity_min = 0
 batch_max_records = 512
+# Read, mask and write each log once when every active feature supports it (needs no pipeline step
+# that keeps state, and no failover). The output is the same.
+direct_path = true
 
 [cluster]
 # Set enabled = true for single-tier multi-node horizontal tail-sampling (Maglev consistent hashing)
@@ -325,6 +330,9 @@ enabled = false
 # database = "default"
 # table = "hallow_logs" # supports dynamic ${service} / ${severity} templates
 # format = "json_each_row" # json_each_row | row_binary (native LEB128)
+# # Host, trace ids, other fields and the count of folded logs go into this column. Create it first:
+# #   ALTER TABLE hallow_logs ADD COLUMN attributes Map(String, String)
+# attributes_field = "attributes"
 # compression = "gzip"
 # # Post-routing per-destination batching (0 = vendor-safe defaults: ClickHouse 50k rows / 10MiB / 1000ms)
 # batch_max_rows = 50000

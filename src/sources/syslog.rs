@@ -1,20 +1,25 @@
 //! Pure-safe Syslog source supporting UDP, TCP, and TLS/mTLS with automatic RFC 6587
 //! octet-counting (`<LEN> <MSG>`) and newline framing detection plus RFC 5424 / RFC 3164 parsing.
 
+use crate::byte_marks::ByteMarks;
 use crate::config::ServerTlsConfig;
+use crate::direct_path::{
+    DirectBatchSession, DirectLogContext, DirectLogState, LogCounts, LogText, ReadyDirectBatch,
+};
 use crate::io_uring_transport::{
     IoUringConfig, IoUringMetrics, TcpChunkEvent, TcpStreamHandler, TransportBackend,
     UdpWorkerEvent, spawn_tcp_stream_ingress_backpressured, spawn_udp_per_worker_ingress,
 };
 use crate::sources::{
     OtlpLogBatchEncoder, SourceMetrics, SourceSink, bind_source_tcp, bind_source_udp,
-    send_logs_blocking_until_shutdown,
+    hand_over_direct_batches, persist_direct_batches, send_logs_blocking_until_shutdown,
 };
 use crate::tape::{EventKind, EventTape, FieldValue, parse_syslog_into};
 use crate::tls::ReloadableServerTls;
 use memchr::memchr;
 use serde::Deserialize;
 use std::net::SocketAddr;
+use std::ops::Range;
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
 use std::time::Duration;
@@ -108,14 +113,14 @@ impl SyslogStreamFramer {
         F: FnMut(&[u8]),
     {
         if self.buf.is_empty() {
-            let consumed = Self::scan_frames(chunk, self.max_line_bytes, &mut on_frame);
+            let consumed = Self::scan_text(chunk, self.max_line_bytes, &mut on_frame);
             if consumed < chunk.len() {
                 self.buf.extend_from_slice(&chunk[consumed..]);
             }
             return;
         }
         self.buf.extend_from_slice(chunk);
-        let consumed = Self::scan_frames(&self.buf, self.max_line_bytes, &mut on_frame);
+        let consumed = Self::scan_text(&self.buf, self.max_line_bytes, &mut on_frame);
         if consumed >= self.buf.len() {
             self.buf.clear();
         } else if consumed > 0 {
@@ -123,61 +128,63 @@ impl SyslogStreamFramer {
         }
     }
 
-    fn scan_frames<F>(data: &[u8], max_line_bytes: usize, on_frame: &mut F) -> usize
-    where
-        F: FnMut(&[u8]),
-    {
+    /// [`Self::scan_frames`] for text without marks.
+    fn scan_text(data: &[u8], max_line_bytes: usize, on_frame: &mut impl FnMut(&[u8])) -> usize {
+        struct Plain<'a, F>(&'a [u8], F);
+        impl<F: FnMut(&[u8])> FrameScan for Plain<'_, F> {
+            fn next_line_end(&mut self, from: usize) -> Option<usize> {
+                memchr(b'\n', &self.0[from..]).map(|at| from + at)
+            }
+            fn on_frame(&mut self, frame: Range<usize>) {
+                (self.1)(&self.0[frame]);
+            }
+        }
+        Self::scan_frames(data, max_line_bytes, &mut Plain(data, on_frame))
+    }
+
+    /// Find every complete message in `data` and return how many bytes are done.
+    #[inline]
+    fn scan_frames(data: &[u8], max_line_bytes: usize, scan: &mut impl FrameScan) -> usize {
         let mut pos = 0usize;
         while pos < data.len() {
-            while pos < data.len() && matches!(data[pos], b'\r' | b'\n') {
+            if matches!(data[pos], b'\r' | b'\n') {
                 pos += 1;
+                continue;
             }
-            if pos >= data.len() {
-                break;
-            }
-            let rest = &data[pos..];
 
             // RFC 6587 octet-counting detection: starts with ASCII digit followed by space `<len> <msg>`.
-            if rest[0].is_ascii_digit()
-                && let Some((hdr_end, msg_len)) = parse_octet_count_prefix(rest)
+            if data[pos].is_ascii_digit()
+                && let Some((hdr_end, msg_len)) = parse_octet_count_prefix(&data[pos..])
             {
                 if msg_len == 0 || msg_len > max_line_bytes {
                     // Reject absurd/hostile length prefix by falling back to next newline.
-                    if let Some(nl) = memchr(b'\n', rest) {
-                        pos += nl + 1;
+                    if let Some(line_end) = scan.next_line_end(pos) {
+                        pos = line_end + 1;
                         continue;
                     }
                     return data.len();
                 }
-                let total = hdr_end.saturating_add(msg_len);
-                if rest.len() < total {
+                let start = pos + hdr_end;
+                let end = start.saturating_add(msg_len);
+                if data.len() < end {
                     break; // wait for more TCP bytes
                 }
-                let frame = &rest[hdr_end..total];
-                if !frame.is_empty() {
-                    on_frame(frame);
-                }
-                pos += total;
+                scan.on_frame(start..end);
+                pos = end;
                 continue;
             }
 
             // Newline-delimited framing (`\n` or `\r\n`).
-            if let Some(nl) = memchr(b'\n', rest) {
-                let mut end = nl;
-                if end > 0 && rest[end - 1] == b'\r' {
-                    end -= 1;
-                }
-                if end > 0 {
-                    let capped = end.min(max_line_bytes);
-                    on_frame(&rest[..capped]);
-                }
-                pos += nl + 1;
+            if let Some(line_end) = scan.next_line_end(pos) {
+                let end = line_end - usize::from(data[line_end - 1] == b'\r');
+                scan.on_frame(pos..end.min(pos + max_line_bytes));
+                pos = line_end + 1;
                 continue;
             }
 
             // Guard against unbounded single line without newline.
-            if rest.len() > max_line_bytes {
-                on_frame(&rest[..max_line_bytes]);
+            if data.len() - pos > max_line_bytes {
+                scan.on_frame(pos..pos + max_line_bytes);
                 return data.len();
             }
             break;
@@ -196,6 +203,111 @@ impl SyslogStreamFramer {
             on_frame(&trimmed[..capped]);
         }
         self.buf.clear();
+    }
+}
+
+/// What [`SyslogStreamFramer::scan_frames`] needs from the text it scans.
+trait FrameScan {
+    /// The first line end at or after `from`.
+    fn next_line_end(&mut self, from: usize) -> Option<usize>;
+    fn on_frame(&mut self, frame: Range<usize>);
+}
+
+/// Text that is marked while it is scanned.
+struct MarkedScan<'a, F> {
+    data: &'a [u8],
+    marks: &'a mut ByteMarks,
+    on_frame: F,
+}
+
+impl<F: FnMut(LogText<'_>)> FrameScan for MarkedScan<'_, F> {
+    #[inline]
+    fn next_line_end(&mut self, from: usize) -> Option<usize> {
+        self.marks.next_line_end(self.data, from)
+    }
+    #[inline]
+    fn on_frame(&mut self, frame: Range<usize>) {
+        self.marks.cover(self.data, frame.end);
+        (self.on_frame)(LogText::marked(self.data, frame, self.marks));
+    }
+}
+
+/// Most bytes taken from a connection in one read. Quiet connections stay at `MIN_READ_BYTES`.
+const MAX_READ_BYTES: usize = 128 * 1024;
+const MIN_READ_BYTES: usize = 16 * 1024;
+
+/// Reads a stream straight into the buffer that the frames are taken from, so that a message cut
+/// off at the end of one read costs a small move instead of a second copy of everything.
+struct FrameReader {
+    buf: Vec<u8>,
+    have: usize,
+    read: usize,
+    max_line_bytes: usize,
+    marks: ByteMarks,
+}
+
+impl FrameReader {
+    fn new(max_line_bytes: usize) -> Self {
+        Self {
+            buf: vec![0; MIN_READ_BYTES],
+            have: 0,
+            read: MIN_READ_BYTES,
+            max_line_bytes: max_line_bytes.max(256),
+            marks: ByteMarks::default(),
+        }
+    }
+
+    /// Room for the next read.
+    fn space(&mut self) -> &mut [u8] {
+        let end = self.have + self.read;
+        if self.buf.len() < end {
+            self.buf.resize(end, 0);
+        }
+        &mut self.buf[self.have..end]
+    }
+
+    /// Pass on every complete message after `n` more bytes were read into [`Self::space`].
+    fn frames<F: FnMut(&[u8])>(&mut self, n: usize, mut on_frame: F) {
+        self.received(n);
+        let data = &self.buf[..self.have];
+        let used = SyslogStreamFramer::scan_text(data, self.max_line_bytes, &mut on_frame);
+        self.done(used);
+    }
+
+    /// Same as [`Self::frames`], but marks the text and passes the marks on.
+    fn marked_frames<F: FnMut(LogText<'_>)>(&mut self, n: usize, on_frame: F) {
+        self.received(n);
+        let data = &self.buf[..self.have];
+        let mut scan = MarkedScan {
+            data,
+            marks: &mut self.marks,
+            on_frame,
+        };
+        let used = SyslogStreamFramer::scan_frames(data, self.max_line_bytes, &mut scan);
+        self.done(used);
+    }
+
+    fn received(&mut self, n: usize) {
+        if n == self.read {
+            self.read = (2 * self.read).min(MAX_READ_BYTES);
+        }
+        self.have += n;
+    }
+
+    /// Drop the first `used` bytes.
+    fn done(&mut self, used: usize) {
+        self.buf.copy_within(used..self.have, 0);
+        self.have -= used;
+        self.marks.keep(if used == 0 { self.have } else { 0 });
+    }
+
+    /// Pass on a last message that has no line end.
+    fn finish<F: FnMut(&[u8])>(&mut self, mut on_frame: F) {
+        let last = trim_crlf(&self.buf[..self.have]);
+        if !last.is_empty() {
+            on_frame(&last[..last.len().min(self.max_line_bytes)]);
+        }
+        self.have = 0;
     }
 }
 
@@ -226,6 +338,9 @@ fn trim_crlf(mut s: &[u8]) -> &[u8] {
     s
 }
 
+/// A message keeps this many fields with text, and all of its numbers.
+pub(crate) const MAX_SYSLOG_TEXTS: usize = 24;
+
 /// Parse one raw Syslog message (RFC 5424 / RFC 3164 / raw fallback) via `EventTape`
 /// and push it into `encoder` with zero per-field heap allocations.
 pub fn encode_syslog_frame(
@@ -250,7 +365,7 @@ pub fn encode_syslog_frame(
         if s.is_empty() { default_service } else { s }
     };
     let body = tape.slice(ev.body);
-    let mut attr_refs: [(&[u8], &[u8]); 24] = [(&[], &[]); 24];
+    let mut attr_refs: [(&[u8], &[u8]); MAX_SYSLOG_TEXTS + 4] = [(&[], &[]); MAX_SYSLOG_TEXTS + 4];
     let mut attr_len = 0usize;
     let mut int_keys: [&[u8]; 4] = [&[]; 4];
     let mut int_bufs = [[0u8; 24]; 4];
@@ -258,7 +373,7 @@ pub fn encode_syslog_frame(
     let mut int_len = 0usize;
     for (k, v) in tape.iter_fields(ev_idx) {
         match v {
-            FieldValue::Str(r) if attr_len < attr_refs.len() => {
+            FieldValue::Str(r) if attr_len < MAX_SYSLOG_TEXTS => {
                 attr_refs[attr_len] = (k, tape.slice(r));
                 attr_len += 1;
             }
@@ -272,9 +387,6 @@ pub fn encode_syslog_frame(
         }
     }
     for i in 0..int_len {
-        if attr_len >= attr_refs.len() {
-            break;
-        }
         let (s, e) = int_spans[i];
         attr_refs[attr_len] = (int_keys[i], &int_bufs[i][s..e]);
         attr_len += 1;
@@ -346,6 +458,32 @@ pub fn spawn_syslog_source_with_transport(
     shutdown_rx: watch::Receiver<bool>,
     io_uring: Option<&IoUringConfig>,
     io_uring_metrics: Option<Arc<IoUringMetrics>>,
+) -> std::io::Result<SyslogSourceHandle> {
+    spawn_syslog_source_with_direct(
+        cfg,
+        sink,
+        metrics,
+        shutdown_rx,
+        io_uring,
+        io_uring_metrics,
+        None,
+    )
+}
+
+/// Bind and spawn configured UDP and/or TCP/TLS Syslog listeners with optional single-pass
+/// direct log path support for TCP/TLS connections.
+///
+/// # Errors
+/// Returns `std::io::Error` if any configured bind address, transport config, or TLS cert fails.
+#[allow(clippy::too_many_lines)]
+pub fn spawn_syslog_source_with_direct(
+    cfg: &SyslogSourceConfig,
+    sink: Arc<dyn SourceSink>,
+    metrics: Arc<SourceMetrics>,
+    shutdown_rx: watch::Receiver<bool>,
+    io_uring: Option<&IoUringConfig>,
+    io_uring_metrics: Option<Arc<IoUringMetrics>>,
+    direct_ctx: Option<DirectLogContext>,
 ) -> std::io::Result<SyslogSourceHandle> {
     if !cfg.enabled {
         return Ok(SyslogSourceHandle {
@@ -441,6 +579,7 @@ pub fn spawn_syslog_source_with_transport(
                 flush_dur,
                 sink,
                 metrics,
+                direct_ctx,
                 shutdown_rx,
             ));
         }
@@ -735,6 +874,7 @@ fn spawn_tcp_loop(
     flush_dur: Duration,
     sink: Arc<dyn SourceSink>,
     metrics: Arc<SourceMetrics>,
+    direct_ctx: Option<DirectLogContext>,
     mut shutdown_rx: watch::Receiver<bool>,
 ) -> JoinHandle<()> {
     tokio::spawn(async move {
@@ -749,6 +889,7 @@ fn spawn_tcp_loop(
                     let svc = Arc::clone(&default_service);
                     let sink_c = Arc::clone(&sink);
                     let metrics_c = Arc::clone(&metrics);
+                    let direct_c = direct_ctx.clone();
                     let mut conn_shutdown = shutdown_rx.clone();
                     conns.retain(|h| !h.is_finished());
                     conns.push(tokio::spawn(async move {
@@ -762,6 +903,7 @@ fn spawn_tcp_loop(
                                     flush_dur,
                                     &sink_c,
                                     &metrics_c,
+                                    direct_c,
                                     &mut conn_shutdown,
                                 )
                                 .await;
@@ -775,6 +917,7 @@ fn spawn_tcp_loop(
                                 flush_dur,
                                 &sink_c,
                                 &metrics_c,
+                                direct_c,
                                 &mut conn_shutdown,
                             )
                             .await;
@@ -783,18 +926,46 @@ fn spawn_tcp_loop(
                 }
             }
         }
+        // Each connection gives up waiting for a destination soon after the shutdown began and then
+        // stores or counts what it still has, so this limit is only for one that hangs.
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
         for mut c in conns {
-            if tokio::time::timeout(Duration::from_millis(500), &mut c)
-                .await
-                .is_err()
-            {
+            if tokio::time::timeout_at(deadline, &mut c).await.is_err() {
                 c.abort();
             }
         }
     })
 }
 
-#[allow(clippy::too_many_arguments)]
+/// Count `input_records` and hand the batches to their destinations. When one has no room for them
+/// [`TCP_SHUTDOWN_DRAIN_TIMEOUT`] after a shutdown began, they go to its WAL or dead letter store,
+/// and without those they are counted as dropped.
+async fn deliver_direct_batches(
+    ready: &mut Vec<ReadyDirectBatch>,
+    logs: LogCounts,
+    state: &DirectLogState,
+    source_metrics: &Arc<SourceMetrics>,
+    runtime_metrics: &Arc<crate::server::RuntimeMetrics>,
+    shutdown_rx: &watch::Receiver<bool>,
+) {
+    source_metrics
+        .syslog_events
+        .fetch_add(logs.received, Ordering::Relaxed);
+    hand_over_direct_batches(ready, logs, state, runtime_metrics, shutdown_rx).await;
+    persist_direct_batches(ready, state).await;
+}
+
+/// Resolves when a reload has put another state in place.
+pub(super) async fn state_replaced(ctx: Option<&mut DirectLogContext>) {
+    if let Some(ctx) = ctx
+        && ctx.state_rx.changed().await.is_ok()
+    {
+        return;
+    }
+    std::future::pending::<()>().await;
+}
+
+#[allow(clippy::too_many_arguments, clippy::too_many_lines)]
 async fn read_syslog_stream<S>(
     mut stream: S,
     max_line_bytes: usize,
@@ -803,50 +974,227 @@ async fn read_syslog_stream<S>(
     flush_dur: Duration,
     sink: &Arc<dyn SourceSink>,
     metrics: &Arc<SourceMetrics>,
+    mut direct_ctx: Option<DirectLogContext>,
     shutdown_rx: &mut watch::Receiver<bool>,
 ) where
     S: tokio::io::AsyncRead + Unpin,
 {
-    let mut read_buf = vec![0u8; 16 * 1024];
-    let mut framer = SyslogStreamFramer::new(max_line_bytes);
-    let mut tape = EventTape::with_capacity(8 * 1024, 64, 4);
-    let mut enc = OtlpLogBatchEncoder::new("hallow.source.syslog");
+    let mut reader = FrameReader::new(max_line_bytes);
+    let mut tape: Option<EventTape> = None;
+    let mut enc: Option<OtlpLogBatchEncoder> = None;
     let mut pending_batches: Vec<(bytes::Bytes, usize)> = Vec::with_capacity(8);
+    let mut direct_state: Option<Arc<DirectLogState>> = direct_ctx
+        .as_mut()
+        .map(|ctx| Arc::clone(&*ctx.state_rx.borrow_and_update()));
+    let output_pool = direct_ctx
+        .as_ref()
+        .map(|ctx| Arc::clone(&ctx.pools.output_pool));
+    let mut direct_session: Option<DirectBatchSession> = direct_state
+        .as_deref()
+        .map(|st| DirectBatchSession::new_with_pool(st, output_pool.clone()));
+    let mut pending_direct: Vec<ReadyDirectBatch> = Vec::with_capacity(8);
     let mut tick = tokio::time::interval(flush_dur);
     tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
 
     loop {
+        // In this order, so that nothing read after a reload is masked with the old rules.
         tokio::select! {
+            biased;
             _ = shutdown_rx.changed() => break,
-            read_res = stream.read(&mut read_buf) => {
+            () = state_replaced(direct_ctx.as_mut()) => {
+                let Some(ctx) = direct_ctx.as_ref() else {
+                    continue;
+                };
+                if let (Some(old_state), Some(sess)) =
+                    (direct_state.as_deref(), direct_session.as_mut())
+                {
+                    let recs = sess.flush_all(old_state, &mut pending_direct);
+                    deliver_direct_batches(
+                        &mut pending_direct,
+                        recs,
+                        old_state,
+                        metrics,
+                        &ctx.runtime_metrics,
+                        shutdown_rx,
+                    )
+                    .await;
+                }
+                let next = Arc::clone(&*ctx.state_rx.borrow());
+                if let Some(sess) = direct_session.as_mut() {
+                    sess.reset_for_state(&next);
+                } else {
+                    direct_session =
+                        Some(DirectBatchSession::new_with_pool(&next, output_pool.clone()));
+                }
+                direct_state = Some(next);
+            }
+            _ = tick.tick() => {
+                if let (Some(ctx), Some(dstate), Some(sess)) = (
+                    direct_ctx.as_ref(),
+                    direct_state.as_deref(),
+                    direct_session.as_mut(),
+                ) && sess.has_buffered()
+                {
+                    let recs = sess.flush_all(dstate, &mut pending_direct);
+                    deliver_direct_batches(
+                        &mut pending_direct,
+                        recs,
+                        dstate,
+                        metrics,
+                        &ctx.runtime_metrics,
+                        shutdown_rx,
+                    )
+                    .await;
+                }
+                if let Some(std_enc) = enc.as_mut()
+                    && let Some((payload, count)) = std_enc.finish()
+                {
+                    send_syslog_batch_tcp(payload, count, sink, metrics, shutdown_rx).await;
+                }
+            }
+            read_res = stream.read(reader.space()) => {
                 match read_res {
                     Ok(0) | Err(_) => break,
                     Ok(n) => {
-                        framer.push_bytes(&read_buf[..n], |frame| {
-                            encode_syslog_frame(frame, default_service, &mut tape, &mut enc);
-                            if enc.len() >= batch_max
-                                && let Some(batch) = enc.finish()
-                            {
-                                pending_batches.push(batch);
-                            }
+                        let use_direct = direct_ctx.as_ref().is_some_and(|ctx| {
+                            !ctx.capture.is_active()
+                                && direct_state.as_deref().is_some_and(DirectLogState::is_active)
                         });
-                        for (payload, count) in pending_batches.drain(..) {
-                            send_syslog_batch_tcp(payload, count, sink, metrics, shutdown_rx).await;
+
+                        if use_direct
+                            && let (Some(ctx), Some(dstate), Some(sess)) = (
+                                direct_ctx.as_ref(),
+                                direct_state.as_deref(),
+                                direct_session.as_mut(),
+                            )
+                        {
+                            if let Some(std_enc) = enc.as_mut()
+                                && let Some((payload, count)) = std_enc.finish()
+                            {
+                                send_syslog_batch_tcp(payload, count, sink, metrics, shutdown_rx)
+                                    .await;
+                            }
+                            reader.marked_frames(n, |frame| {
+                                sess.push_syslog_text(
+                                    frame,
+                                    default_service,
+                                    dstate,
+                                    batch_max,
+                                    &mut pending_direct,
+                                );
+                            });
+                            if !pending_direct.is_empty() {
+                                let recs = sess.take_counts(dstate);
+                                deliver_direct_batches(
+                                    &mut pending_direct,
+                                    recs,
+                                    dstate,
+                                    metrics,
+                                    &ctx.runtime_metrics,
+                                    shutdown_rx,
+                                )
+                                .await;
+                            }
+                        } else {
+                            if let (Some(ctx), Some(dstate), Some(sess)) = (
+                                direct_ctx.as_ref(),
+                                direct_state.as_deref(),
+                                direct_session.as_mut(),
+                            ) && sess.has_buffered()
+                            {
+                                let recs = sess.flush_all(dstate, &mut pending_direct);
+                                deliver_direct_batches(
+                                    &mut pending_direct,
+                                    recs,
+                                    dstate,
+                                    metrics,
+                                    &ctx.runtime_metrics,
+                                    shutdown_rx,
+                                )
+                                .await;
+                            }
+                            let t = tape
+                                .get_or_insert_with(|| EventTape::with_capacity(8 * 1024, 64, 4));
+                            let e = enc
+                                .get_or_insert_with(|| OtlpLogBatchEncoder::new("hallow.source.syslog"));
+                            reader.frames(n, |frame| {
+                                encode_syslog_frame(frame, default_service, t, e);
+                                if e.len() >= batch_max
+                                    && let Some(batch) = e.finish()
+                                {
+                                    pending_batches.push(batch);
+                                }
+                            });
+                            for (payload, count) in pending_batches.drain(..) {
+                                send_syslog_batch_tcp(payload, count, sink, metrics, shutdown_rx)
+                                    .await;
+                            }
                         }
                     }
                 }
             }
-            _ = tick.tick() => {
-                if let Some((payload, count)) = enc.finish() {
-                    send_syslog_batch_tcp(payload, count, sink, metrics, shutdown_rx).await;
-                }
-            }
         }
     }
-    framer.finish(|frame| {
-        encode_syslog_frame(frame, default_service, &mut tape, &mut enc);
+
+    let use_direct = direct_ctx.as_ref().is_some_and(|ctx| {
+        !ctx.capture.is_active()
+            && direct_state
+                .as_deref()
+                .is_some_and(DirectLogState::is_active)
     });
-    if let Some((payload, count)) = enc.finish() {
+    if use_direct
+        && let (Some(ctx), Some(dstate), Some(sess)) = (
+            direct_ctx.as_ref(),
+            direct_state.as_deref(),
+            direct_session.as_mut(),
+        )
+    {
+        reader.finish(|frame| {
+            sess.push_syslog_frame(
+                frame,
+                default_service,
+                dstate,
+                batch_max,
+                &mut pending_direct,
+            );
+        });
+        let recs = sess.flush_all(dstate, &mut pending_direct);
+        deliver_direct_batches(
+            &mut pending_direct,
+            recs,
+            dstate,
+            metrics,
+            &ctx.runtime_metrics,
+            shutdown_rx,
+        )
+        .await;
+    } else {
+        if let (Some(ctx), Some(dstate), Some(sess)) = (
+            direct_ctx.as_ref(),
+            direct_state.as_deref(),
+            direct_session.as_mut(),
+        ) && sess.has_buffered()
+        {
+            let recs = sess.flush_all(dstate, &mut pending_direct);
+            deliver_direct_batches(
+                &mut pending_direct,
+                recs,
+                dstate,
+                metrics,
+                &ctx.runtime_metrics,
+                shutdown_rx,
+            )
+            .await;
+        }
+        let t = tape.get_or_insert_with(|| EventTape::with_capacity(8 * 1024, 64, 4));
+        let e = enc.get_or_insert_with(|| OtlpLogBatchEncoder::new("hallow.source.syslog"));
+        reader.finish(|frame| {
+            encode_syslog_frame(frame, default_service, t, e);
+        });
+    }
+    if let Some(std_enc) = enc.as_mut()
+        && let Some((payload, count)) = std_enc.finish()
+    {
         send_syslog_batch_tcp(payload, count, sink, metrics, shutdown_rx).await;
     }
 }
@@ -859,6 +1207,80 @@ mod tests {
     use std::sync::Mutex;
     use tokio::io::AsyncWriteExt;
     use tokio::net::{TcpStream, UdpSocket};
+
+    /// Streams made of random pieces, received in random amounts.
+    #[test]
+    fn marked_frames_match_unmarked_frames() {
+        const PIECES: [&[u8]; 24] = [
+            b"<134>1 2026-04-12T10:00:00.123Z h1 api 1 - - ",
+            b"<13>1 2026-04-12T10:00:01Z - - - - [a b=\"c\\\"]\"] ",
+            b"<11>Oct 11 22:14:15 host sshd[4]: ",
+            b"<34>",
+            b"\n",
+            b"\r\n",
+            b" ",
+            b"\t",
+            b"@",
+            b"a.b+c@example.com",
+            b"x_@y-z.co.uk_",
+            b"123-45-6789",
+            b"4111 1111 1111 1111",
+            b"\"",
+            b"\\",
+            b"\xff",
+            b"\xe2\x82",
+            "caf\u{e9} \u{1f600}".as_bytes(),
+            b"\0",
+            b"\x7f",
+            b"12 ",
+            b"70 ",
+            b"abcdefghijklmnopqrstuvwxyz0123456789",
+            b"-",
+        ];
+        let mut seed = 0x9e37_79b9_7f4a_7c15_u64;
+        let mut random = move |below: usize| {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            usize::try_from(seed % below as u64).unwrap()
+        };
+        let firewall = |all: bool| {
+            crate::pii::PiiFirewall::compile(&crate::pii::PiiConfig {
+                enabled: true,
+                detect_credit_card: all,
+                detect_ssn: all,
+                detect_aws_key: all,
+                detect_gcp_key: all,
+                detect_github_token: all,
+                detect_jwt: all,
+                ..Default::default()
+            })
+            .unwrap()
+        };
+        let firewalls = [firewall(false), firewall(true)];
+        let mut messages = 0;
+        for round in 0..400 {
+            let stream: Vec<u8> = (0..200).flat_map(|_| PIECES[random(24)].to_vec()).collect();
+            let (mut plain, mut marked) = (FrameReader::new(256), FrameReader::new(256));
+            let mut rest = stream.as_slice();
+            while !rest.is_empty() {
+                let (chunk, later) = rest.split_at((1 + random(600)).min(rest.len()));
+                rest = later;
+                let mut want = Vec::new();
+                plain.space()[..chunk.len()].copy_from_slice(chunk);
+                plain.frames(chunk.len(), |frame| want.push(frame.to_vec()));
+                let mut got = Vec::new();
+                marked.space()[..chunk.len()].copy_from_slice(chunk);
+                marked.marked_frames(chunk.len(), |frame| {
+                    crate::direct_path::assert_marks_change_nothing(frame, &firewalls[round % 2]);
+                    got.push(frame.text().to_vec());
+                });
+                assert_eq!(got, want);
+                messages += got.len();
+            }
+        }
+        assert!(messages > 1000, "{messages}");
+    }
 
     #[test]
     fn syslog_stream_framer_handles_octet_counting_newline_partials_and_caps() {
