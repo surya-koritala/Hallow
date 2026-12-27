@@ -11,17 +11,21 @@ use crate::config::{ColdTapConfig, LogLevel};
 use crate::destinations::push_json_str;
 use crate::obslog::RateLimitedLog;
 use crate::pii::{PiiCache, PiiFirewall};
+use crate::search_index::{
+    BODY_TOKEN_FILTER_META_KEY, BodyTokenFilter, TRACE_ID_EXACT_LEN_META_KEY,
+};
 use crate::wire::{
     LogRecordView, SpanView, extract_resource_service_name, read_fixed64, read_len_delimited,
     read_tag, read_varint, scan_export_logs_request, scan_export_trace_request, skip_field,
 };
-use arrow_array::RecordBatch;
 use arrow_array::builder::{
     BinaryBuilder, BinaryDictionaryBuilder, FixedSizeBinaryBuilder, Float64Builder, Int8Builder,
     Int64Builder, StringBuilder, StringDictionaryBuilder, TimestampNanosecondBuilder, UInt8Builder,
     UInt16Builder,
 };
+use arrow_array::cast::AsArray;
 use arrow_array::types::Int32Type;
+use arrow_array::{Array, BinaryArray, FixedSizeBinaryArray, RecordBatch, StringArray};
 use arrow_schema::{DataType, Field, Schema, SchemaRef, TimeUnit};
 use bytes::Bytes;
 use object_store::aws::AmazonS3Builder;
@@ -32,7 +36,9 @@ use object_store::path::Path as ObjPath;
 use object_store::{ObjectStore, ObjectStoreExt, PutPayload};
 use parquet::arrow::ArrowWriter;
 use parquet::basic::{Compression, ZstdLevel};
+use parquet::file::metadata::KeyValue;
 use parquet::file::properties::{EnabledStatistics, WriterProperties};
+use parquet::schema::types::ColumnPath;
 use std::collections::BTreeMap;
 use std::fmt;
 use std::fs;
@@ -1196,25 +1202,126 @@ pub fn encode_parquet_zstd(batch: &RecordBatch, zstd_level: i32) -> Result<Bytes
     Ok(Bytes::from(out))
 }
 
+fn build_body_token_filter_for_batch(batch: &RecordBatch) -> Option<BodyTokenFilter> {
+    let col = batch.column_by_name("body")?;
+    if let Some(arr) = col.as_any().downcast_ref::<StringArray>() {
+        let mut total_bytes = 0usize;
+        for row in 0..arr.len() {
+            if !arr.is_null(row) {
+                total_bytes = total_bytes.saturating_add(arr.value(row).len());
+            }
+        }
+        let mut filter = BodyTokenFilter::with_body_bytes_hint(total_bytes);
+        for row in 0..arr.len() {
+            if !arr.is_null(row) {
+                filter.insert_text(arr.value(row));
+            }
+        }
+        return Some(filter);
+    }
+    if let Some(dict) = col.as_dictionary_opt::<Int32Type>()
+        && let Some(vals) = dict.values().as_any().downcast_ref::<StringArray>()
+    {
+        let mut total_bytes = 0usize;
+        for i in 0..vals.len() {
+            if !vals.is_null(i) {
+                total_bytes = total_bytes.saturating_add(vals.value(i).len());
+            }
+        }
+        let mut filter = BodyTokenFilter::with_body_bytes_hint(total_bytes);
+        for i in 0..vals.len() {
+            if !vals.is_null(i) {
+                filter.insert_text(vals.value(i));
+            }
+        }
+        return Some(filter);
+    }
+    None
+}
+
+fn trace_id_all_exact_16_bytes(batch: &RecordBatch) -> bool {
+    let Some(col) = batch.column_by_name("trace_id") else {
+        return false;
+    };
+    if let Some(arr) = col.as_any().downcast_ref::<FixedSizeBinaryArray>() {
+        return arr.value_length() == 16;
+    }
+    if let Some(arr) = col.as_any().downcast_ref::<BinaryArray>() {
+        for row in 0..arr.len() {
+            if !arr.is_null(row) && arr.value(row).len() != 16 {
+                return false;
+            }
+        }
+        return true;
+    }
+    false
+}
+
+fn estimate_service_ndv(batch: &RecordBatch) -> u64 {
+    if let Some(col) = batch.column_by_name("service_name")
+        && let Some(dict) = col.as_dictionary_opt::<Int32Type>()
+    {
+        return u64::try_from(dict.values().len())
+            .unwrap_or(16)
+            .clamp(16, 4096);
+    }
+    u64::try_from(batch.num_rows())
+        .unwrap_or(16)
+        .clamp(16, 4096)
+}
+
 fn encode_parquet_zstd_into(
     batch: &RecordBatch,
     zstd_level: i32,
     out: &mut Vec<u8>,
 ) -> Result<(), ColdTapError> {
     let level = ZstdLevel::try_new(zstd_level).map_err(|e| ColdTapError::Parquet(e.to_string()))?;
-    let props = WriterProperties::builder()
+    let mut props_builder = WriterProperties::builder()
         .set_compression(Compression::ZSTD(level))
         .set_dictionary_enabled(true)
         .set_statistics_enabled(EnabledStatistics::Page)
-        .set_max_row_group_row_count(Some(batch.num_rows().max(1)))
-        .build();
+        .set_max_row_group_row_count(Some(batch.num_rows().max(1)));
+
+    let schema = batch.schema();
+    if schema.index_of("trace_id").is_ok() {
+        let tid_ndv = u64::try_from(batch.num_rows())
+            .unwrap_or(16)
+            .clamp(16, 65_536);
+        props_builder = props_builder
+            .set_column_bloom_filter_enabled(ColumnPath::from("trace_id"), true)
+            .set_column_bloom_filter_fpp(ColumnPath::from("trace_id"), 0.01)
+            .set_column_bloom_filter_max_ndv(ColumnPath::from("trace_id"), tid_ndv);
+    }
+    if schema.index_of("service_name").is_ok() {
+        let svc_ndv = estimate_service_ndv(batch);
+        props_builder = props_builder
+            .set_column_bloom_filter_enabled(ColumnPath::from("service_name"), true)
+            .set_column_bloom_filter_fpp(ColumnPath::from("service_name"), 0.01)
+            .set_column_bloom_filter_max_ndv(ColumnPath::from("service_name"), svc_ndv);
+    }
+
+    let props = props_builder.build();
+    let body_filter = build_body_token_filter_for_batch(batch);
+    let exact_tid_16 = trace_id_all_exact_16_bytes(batch);
 
     out.clear();
-    let mut writer = ArrowWriter::try_new(&mut *out, batch.schema(), Some(props))
+    let mut writer = ArrowWriter::try_new(&mut *out, schema, Some(props))
         .map_err(|e| ColdTapError::Parquet(e.to_string()))?;
     writer
         .write(batch)
         .map_err(|e| ColdTapError::Parquet(e.to_string()))?;
+    if let Some(bf) = body_filter {
+        writer.append_key_value_metadata(KeyValue::new(
+            BODY_TOKEN_FILTER_META_KEY.to_owned(),
+            bf.encode_metadata_value(),
+        ));
+    }
+    if exact_tid_16 {
+        writer.append_key_value_metadata(KeyValue::new(
+            TRACE_ID_EXACT_LEN_META_KEY.to_owned(),
+            "16".to_owned(),
+        ));
+    }
     writer
         .close()
         .map_err(|e| ColdTapError::Parquet(e.to_string()))?;

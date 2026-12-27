@@ -32,6 +32,7 @@ pub mod pipeline_test;
 pub mod red;
 pub mod replay;
 pub mod search;
+pub mod search_index;
 pub mod server;
 pub mod sources;
 pub mod stateful;

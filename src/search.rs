@@ -12,6 +12,10 @@ use crate::cold::build_object_store;
 use crate::config::{ColdTapConfig, SearchConfig};
 use crate::destinations::{push_json_str, severity_num_to_text};
 use crate::replay::partition_prefix_overlaps_range;
+use crate::search_index::{
+    BODY_TOKEN_FILTER_META_KEY, BodyTokenFilter, TRACE_ID_EXACT_LEN_META_KEY,
+    extract_required_literals,
+};
 use crate::sources::mini_json;
 use crate::wire::{read_fixed64, read_len_delimited, read_tag, read_varint, skip_field};
 use arrow_array::cast::AsArray;
@@ -32,6 +36,7 @@ use parquet::arrow::arrow_reader::{
     RowSelector,
 };
 use parquet::basic::{LogicalType, Type as PhysicalType};
+use parquet::bloom_filter::Sbbf;
 use parquet::file::metadata::{
     ColumnChunkMetaData, ParquetMetaData, ParquetMetaDataReader, RowGroupMetaData,
 };
@@ -62,7 +67,7 @@ const MAX_RESERVOIR_SAMPLES: usize = 4_096;
 const OVERFLOW_BUCKET_KEY: &str = "__overflow__";
 const MAX_DECOMPRESSED_BYTES: usize = 256 * 1024 * 1024;
 const DEFAULT_TIMECHART_SPAN_NS: u64 = 300_000_000_000;
-const PARQUET_FOOTER_PREFETCH_BYTES: u64 = 8 * 1024;
+const PARQUET_FOOTER_PREFETCH_BYTES: u64 = 12 * 1024;
 const RANGE_COALESCE_GAP_BYTES: u64 = 4 * 1024;
 const MAX_REPORT_ERRORS: usize = 128;
 
@@ -2119,9 +2124,11 @@ struct CompiledSearchFilter {
     to_ns: Option<u64>,
     service: String,
     trace_id_hex: String,
+    exact_trace_id_bytes: Option<[u8; 16]>,
     min_severity: u8,
     regex: Option<Regex>,
     pipe_regexes: Vec<Regex>,
+    required_body_literals: Vec<String>,
     group_by: GroupBy,
     limit: usize,
     offset: usize,
@@ -2141,9 +2148,11 @@ impl CompiledSearchFilter {
         let eff_signal = pipe.filter.signal.as_deref().unwrap_or(&req.signal);
         let signal = SearchSignal::parse(eff_signal)?;
         let group_by = GroupBy::parse(&req.group_by)?;
+        let mut required_body_literals = Vec::new();
         let regex = if req.body_regex.is_empty() {
             None
         } else {
+            required_body_literals.extend(extract_required_literals(&req.body_regex));
             Some(
                 Regex::new(&req.body_regex)
                     .map_err(|e| format!("invalid search body_regex: {e}"))?,
@@ -2153,15 +2162,19 @@ impl CompiledSearchFilter {
         if let Some(pat) = pipe.filter.body_regex.as_deref()
             && !pat.is_empty()
         {
+            required_body_literals.extend(extract_required_literals(pat));
             pipe_regexes
                 .push(Regex::new(pat).map_err(|e| format!("invalid pipe query regex: {e}"))?);
         }
         for pat in &pipe.filter.extra_body_regexes {
             if !pat.is_empty() {
+                required_body_literals.extend(extract_required_literals(pat));
                 pipe_regexes
                     .push(Regex::new(pat).map_err(|e| format!("invalid pipe query regex: {e}"))?);
             }
         }
+        required_body_literals.sort();
+        required_body_literals.dedup();
         let service = pipe
             .filter
             .service
@@ -2176,6 +2189,7 @@ impl CompiledSearchFilter {
             .unwrap_or(&req.trace_id_hex)
             .trim()
             .to_ascii_lowercase();
+        let exact_trace_id_bytes = decode_exact_trace_id_16(&trace_id_hex);
         let min_severity = pipe
             .filter
             .min_severity
@@ -2191,9 +2205,11 @@ impl CompiledSearchFilter {
             to_ns: req.to_ns,
             service,
             trace_id_hex,
+            exact_trace_id_bytes,
             min_severity,
             regex,
             pipe_regexes,
+            required_body_literals,
             group_by,
             limit,
             offset: req.offset,
@@ -3569,6 +3585,155 @@ fn next_prefix_bytes(prefix: &[u8]) -> Option<Vec<u8>> {
         out.pop();
     }
     None
+}
+
+fn decode_exact_trace_id_16(hex: &str) -> Option<[u8; 16]> {
+    if hex.len() != 32 {
+        return None;
+    }
+    let bytes = hex.as_bytes();
+    let mut out = [0u8; 16];
+    for (i, slot) in out.iter_mut().enumerate() {
+        let hi = hex_nibble(bytes[i * 2])?;
+        let lo = hex_nibble(bytes[i * 2 + 1])?;
+        *slot = (hi << 4) | lo;
+    }
+    Some(out)
+}
+
+fn kv_meta_str<'a>(meta: &'a ParquetMetaData, key: &str) -> Option<&'a str> {
+    meta.file_metadata()
+        .key_value_metadata()?
+        .iter()
+        .find(|kv| kv.key == key)
+        .and_then(|kv| kv.value.as_deref())
+}
+
+fn file_pruned_by_body_token_filter(
+    parquet_meta: &ParquetMetaData,
+    schema_kind: ParquetSchemaKind,
+    filter: &CompiledSearchFilter,
+) -> bool {
+    if schema_kind != ParquetSchemaKind::Logs || filter.required_body_literals.is_empty() {
+        return false;
+    }
+    let Some(encoded) = kv_meta_str(parquet_meta, BODY_TOKEN_FILTER_META_KEY) else {
+        return false;
+    };
+    let Some(token_filter) = BodyTokenFilter::decode_metadata_value(encoded) else {
+        return false;
+    };
+    filter
+        .required_body_literals
+        .iter()
+        .any(|lit| !token_filter.might_contain_literal(lit))
+}
+
+fn bloom_filter_range(col: &ColumnChunkMetaData) -> Option<Range<u64>> {
+    let off = col
+        .bloom_filter_offset()
+        .and_then(|v| u64::try_from(v).ok())?;
+    let len = col
+        .bloom_filter_length()
+        .and_then(|v| u64::try_from(v).ok())?;
+    if len == 0 {
+        return None;
+    }
+    Some(off..off.saturating_add(len))
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn filter_rgs_by_bloom_filters(
+    ctx: &SearchExecCtx,
+    path: &ObjPath,
+    file_size: u64,
+    parquet_meta: &ParquetMetaData,
+    schema_kind: ParquetSchemaKind,
+    candidate_rgs: Vec<usize>,
+    segments: &mut Vec<(u64, Bytes)>,
+    bytes_read: &mut u64,
+    mem_permits: &mut Vec<OwnedSemaphorePermit>,
+) -> Vec<usize> {
+    let filter = &ctx.filter;
+    let exact_svc = (!filter.service.is_empty()
+        && !filter.service.contains('*')
+        && !filter.service.contains('?'))
+    .then_some(filter.service.as_str());
+    let tid_meta_exact_16 = kv_meta_str(parquet_meta, TRACE_ID_EXACT_LEN_META_KEY) == Some("16");
+    let exact_tid = if matches!(
+        schema_kind,
+        ParquetSchemaKind::Logs | ParquetSchemaKind::Traces
+    ) {
+        filter.exact_trace_id_bytes
+    } else {
+        None
+    };
+
+    if exact_svc.is_none() && exact_tid.is_none() {
+        return candidate_rgs;
+    }
+
+    let mut bf_ranges: Vec<Range<u64>> = Vec::new();
+    for &rg_idx in &candidate_rgs {
+        let rg = parquet_meta.row_group(rg_idx);
+        if exact_svc.is_some()
+            && let Some(col) = find_leaf_col(rg, "service_name")
+            && let Some(r) = bloom_filter_range(col)
+        {
+            bf_ranges.push(r);
+        }
+        if exact_tid.is_some()
+            && let Some(col) = find_leaf_col(rg, "trace_id")
+        {
+            let fixed_16 = col.column_descr().physical_type() == PhysicalType::FIXED_LEN_BYTE_ARRAY
+                && col.column_descr().type_length() == 16;
+            if (fixed_16 || tid_meta_exact_16)
+                && let Some(r) = bloom_filter_range(col)
+            {
+                bf_ranges.push(r);
+            }
+        }
+    }
+    if bf_ranges.is_empty() {
+        return candidate_rgs;
+    }
+
+    // If fetching bloom filter bytes fails, fall back conservatively and keep all candidate row groups.
+    if fetch_missing_ranges(ctx, path, bf_ranges, segments, bytes_read, mem_permits)
+        .await
+        .is_err()
+    {
+        return candidate_rgs;
+    }
+
+    let reader = SparseRangeReader::new(file_size, segments.clone());
+    let mut kept = Vec::with_capacity(candidate_rgs.len());
+    for rg_idx in candidate_rgs {
+        let rg = parquet_meta.row_group(rg_idx);
+        if let Some(svc) = exact_svc
+            && let Some(col) = find_leaf_col(rg, "service_name")
+            && bloom_filter_range(col).is_some()
+            && let Ok(Some(sbbf)) = Sbbf::read_from_column_chunk(col, &reader)
+            && !sbbf.check(svc)
+        {
+            continue;
+        }
+        if let Some(ref tid16) = exact_tid
+            && let Some(col) = find_leaf_col(rg, "trace_id")
+        {
+            let fixed_16 = col.column_descr().physical_type() == PhysicalType::FIXED_LEN_BYTE_ARRAY
+                && col.column_descr().type_length() == 16;
+            if (fixed_16 || tid_meta_exact_16)
+                && bloom_filter_range(col).is_some()
+                && let Ok(Some(sbbf)) = Sbbf::read_from_column_chunk(col, &reader)
+                && !sbbf.check(tid16.as_slice())
+            {
+                continue;
+            }
+        }
+        kept.push(rg_idx);
+    }
+    kept
 }
 
 fn hex_nibble(b: u8) -> Option<u8> {
@@ -5055,6 +5220,7 @@ async fn scan_parquet_object_concurrent(
     };
     if !matches_signal
         || (schema_kind == ParquetSchemaKind::Metrics && !ctx.filter.trace_id_hex.is_empty())
+        || file_pruned_by_body_token_filter(&parquet_meta, schema_kind, &ctx.filter)
     {
         return FileScanOutcome {
             file_idx,
@@ -5080,6 +5246,20 @@ async fn scan_parquet_object_concurrent(
         if !row_group_pruned_by_stats(rg, schema_kind, &ctx.filter) {
             selected_rgs.push(rg_idx);
         }
+    }
+    if !selected_rgs.is_empty() {
+        selected_rgs = filter_rgs_by_bloom_filters(
+            &ctx,
+            &obj.location,
+            file_size,
+            &parquet_meta,
+            schema_kind,
+            selected_rgs,
+            &mut segments,
+            &mut bytes_read,
+            &mut mem_permits,
+        )
+        .await;
     }
     if num_rgs > 0 && selected_rgs.is_empty() {
         return FileScanOutcome {
@@ -10392,6 +10572,213 @@ mod tests {
             "observed {} concurrent requests, cap was 8",
             peak8.load(Ordering::SeqCst)
         );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    #[allow(clippy::too_many_lines)]
+    async fn bloom_filters_and_body_token_filter_skip_files_and_preserve_legacy_parity() {
+        let dir = fresh_temp_dir("step3-index-skip");
+        let base_ns: u64 = 1_736_935_200_000_000_000;
+
+        // 1. Write 12 indexed log files + 4 indexed trace files via real cold_tap writer.
+        // Each file holds both "alpha-svc" and "zeta-svc" so min/max stats CANNOT prune "middle-svc"
+        // (proving the service_name Parquet bloom filter does the pruning!).
+        let tap_cfg = ColdTapConfig {
+            enabled: true,
+            destination: format!("file://{}", dir.display()),
+            max_rows: 20,
+            node_id: "idx".to_owned(),
+            ..Default::default()
+        };
+        let (handle, worker) = spawn_cold_tap(tap_cfg).unwrap();
+
+        let rare_tid = [
+            0x77, 0x88, 0x99, 0xAA, 0x11, 0x22, 0x33, 0x44, 0x55, 0x66, 0x77, 0x88, 0x99, 0xAA,
+            0xBB, 0xCC,
+        ];
+        let rare_tid_hex = "778899aa112233445566778899aabbcc";
+
+        for f in 0..12usize {
+            for r in 0..20usize {
+                let svc: &[u8] = if f == 7 && r == 10 {
+                    b"middle-svc"
+                } else if r % 2 == 0 {
+                    b"alpha-svc"
+                } else {
+                    b"zeta-svc"
+                };
+                // Span 0x01..0xFE so trace_id min/max stats CANNOT prune 0x77...
+                let mut tid = [0u8; 16];
+                if f == 5 && r == 11 {
+                    tid = rare_tid;
+                } else {
+                    tid[0] = if r == 0 {
+                        0x01
+                    } else if r == 19 {
+                        0xFE
+                    } else {
+                        u8::try_from((f * 13 + r * 7) % 250 + 2).unwrap()
+                    };
+                    tid[1] = u8::try_from(f).unwrap();
+                    tid[2] = u8::try_from(r).unwrap();
+                }
+                let sid = ((f * 100 + r) as u64).to_le_bytes();
+                let body = if f == 3 && r == 9 {
+                    "upstream supercalifragilistic kestrel_unique_word ok".to_owned()
+                } else if f == 9 && r == 4 {
+                    "fraud_alert code=402 declined card".to_owned()
+                } else {
+                    format!("standard request file={f} row={r} status=200")
+                };
+                assert!(handle.try_enqueue_logs(build_otlp_log_wire_with_trace(
+                    svc,
+                    base_ns + (f * 1000 + r) as u64 * 1_000_000,
+                    17,
+                    b"ERROR",
+                    body.as_bytes(),
+                    &tid,
+                    &sid,
+                    &[(b"file", f.to_string().as_bytes())],
+                )));
+            }
+        }
+        drop(handle);
+        worker.await.unwrap();
+
+        // 2. Write 2 legacy Parquet files WITHOUT bloom filters and WITHOUT body token metadata.
+        let legacy_tid = [
+            0x77, 0x88, 0x99, 0xAA, 0xFE, 0xED, 0xFA, 0xCE, 0x00, 0x01, 0x02, 0x03, 0x04, 0x05,
+            0x06, 0x07,
+        ];
+        let legacy_tid_hex = "778899aafeedface0001020304050607";
+        for leg in 0..2usize {
+            let mut batcher = LogArrowBatcher::new(32, 1024 * 1024, Duration::from_secs(10));
+            let now = Instant::now();
+            let tid_bytes: &[u8] = if leg == 0 { &legacy_tid } else { &[0x12; 16] };
+            let body: &[u8] = if leg == 1 {
+                b"legacy_only_secret_marker"
+            } else {
+                b"legacy normal line"
+            };
+            let wire = build_otlp_log_wire_with_trace(
+                b"alpha-svc",
+                base_ns + 500_000 + leg as u64,
+                17,
+                b"ERROR",
+                body,
+                tid_bytes,
+                &[1, 2, 3, 4, 5, 6, 7, 8],
+                &[],
+            );
+            let _ = crate::wire::scan_export_logs_request(&wire, |l| batcher.push_log(&l, now));
+            let fb = batcher.finish_batch(base_ns).unwrap().unwrap();
+            let mut buf = Vec::new();
+            let props = WriterProperties::builder()
+                .set_compression(PqCompression::UNCOMPRESSED)
+                .build();
+            let mut writer =
+                ArrowWriter::try_new(&mut buf, fb.batch.schema(), Some(props)).unwrap();
+            writer.write(&fb.batch).unwrap();
+            writer.close().unwrap();
+            let key = format_signal_partition_key("", "logs", "legacy", base_ns, 999, leg as u64);
+            let full = dir.join(&key);
+            std::fs::create_dir_all(full.parent().unwrap()).unwrap();
+            std::fs::write(&full, &buf).unwrap();
+        }
+
+        let source = format!("file://{}", dir.display());
+
+        // A. Exact rare trace_id in indexed file -> bloom filter skips the 11 other indexed files!
+        let (rep_tid, _) = assert_parity_with_sequential_ref(&SearchRequest {
+            source: source.clone(),
+            signal: "logs".to_owned(),
+            trace_id_hex: rare_tid_hex.to_owned(),
+            ..Default::default()
+        })
+        .await;
+        assert_eq!(rep_tid.rows_matched, 1);
+        assert!(
+            rep_tid.files_pruned >= 10,
+            "expected trace_id bloom filter to prune >= 10 files, pruned={}",
+            rep_tid.files_pruned
+        );
+
+        // B. Exact trace_id in legacy file without bloom filter -> STILL found!
+        let (rep_leg_tid, _) = assert_parity_with_sequential_ref(&SearchRequest {
+            source: source.clone(),
+            signal: "logs".to_owned(),
+            trace_id_hex: legacy_tid_hex.to_owned(),
+            ..Default::default()
+        })
+        .await;
+        assert_eq!(rep_leg_tid.rows_matched, 1);
+
+        // C. Exact service_name inside [alpha-svc, zeta-svc] -> service bloom filter prunes >= 10 files!
+        let (rep_svc, _) = assert_parity_with_sequential_ref(&SearchRequest {
+            source: source.clone(),
+            signal: "logs".to_owned(),
+            service: "middle-svc".to_owned(),
+            ..Default::default()
+        })
+        .await;
+        assert_eq!(rep_svc.rows_matched, 1);
+        assert!(
+            rep_svc.files_pruned >= 10,
+            "expected service_name bloom filter to prune >= 10 files, pruned={}",
+            rep_svc.files_pruned
+        );
+
+        // D. Rare literal word & regex with required literal -> body token filter skips 11 indexed files!
+        let (rep_word, _) = assert_parity_with_sequential_ref(&SearchRequest {
+            source: source.clone(),
+            signal: "logs".to_owned(),
+            body_regex: "kestrel_unique_word".to_owned(),
+            ..Default::default()
+        })
+        .await;
+        assert_eq!(rep_word.rows_matched, 1);
+        assert!(
+            rep_word.files_pruned >= 10,
+            "expected body token filter to prune >= 10 files, pruned={}",
+            rep_word.files_pruned
+        );
+
+        let (rep_re, _) = assert_parity_with_sequential_ref(&SearchRequest {
+            source: source.clone(),
+            signal: "logs".to_owned(),
+            body_regex: "fraud_alert code=[0-9]{3} declined".to_owned(),
+            ..Default::default()
+        })
+        .await;
+        assert_eq!(rep_re.rows_matched, 1);
+        assert!(
+            rep_re.files_pruned >= 10,
+            "expected body token filter to prune >= 10 files for regex, pruned={}",
+            rep_re.files_pruned
+        );
+
+        // E. Substring inside compound word, case-insensitive regex, alternation, optional suffix, legacy word
+        for pat in [
+            "fragil",
+            "(?i)KESTREL_UNIQUE_WORD",
+            "kestrel_unique_word|fraud_alert",
+            "kestrel_unique_word?",
+            "legacy_only_secret_marker",
+        ] {
+            let (rep, _) = assert_parity_with_sequential_ref(&SearchRequest {
+                source: source.clone(),
+                signal: "logs".to_owned(),
+                body_regex: pat.to_owned(),
+                ..Default::default()
+            })
+            .await;
+            assert!(
+                rep.rows_matched >= 1,
+                "expected match for pattern '{pat}', got 0"
+            );
+        }
 
         let _ = std::fs::remove_dir_all(&dir);
     }
