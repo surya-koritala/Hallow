@@ -199,6 +199,7 @@ fn mark_blocks(text: &[[u8; 64]], marks: &mut [Block]) {
 }
 
 #[cfg(target_arch = "x86_64")]
+#[allow(clippy::inline_always)]
 mod wide_x86 {
     use super::{Block, Wanted, starts_in};
     use core::arch::x86_64::{__m128i, __m256i, __m512i};
