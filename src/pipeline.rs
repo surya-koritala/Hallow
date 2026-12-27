@@ -2663,29 +2663,24 @@ impl BodyText {
     /// Stops keeping the text once a step writes the body, or removes or rewrites a field that
     /// the text mentions.
     fn step(&mut self, op: &CompiledOp, text: &[u8]) {
-        let touches = |field: &[u8]| *self == Self::Unnamed || names_field(text, field);
+        let unnamed = matches!(self, Self::Copied | Self::Unnamed);
+        let touches = |field: &[u8]| unnamed || (*self == Self::Unread && names_field(text, field));
+        let writes = |field: &[u8]| is_body_alias(field) || touches(field);
         let (changed, unnamed) = match op {
-            CompiledOp::KeepFields(_) => (self.is_kept(), false),
-            CompiledOp::DropFields(fields) => {
-                (self.is_kept() && fields.iter().any(|f| touches(f)), false)
-            }
-            CompiledOp::Truncate { field, .. } | CompiledOp::Unwind { target: field, .. } => {
-                (self.is_kept() && touches(field), false)
+            CompiledOp::KeepFields(_) => (*self != Self::Untouched, false),
+            CompiledOp::DropFields(fields) => (fields.iter().any(|f| touches(f)), false),
+            CompiledOp::Truncate { field, .. } => (touches(field), false),
+            CompiledOp::Unwind { field, target, .. } => {
+                (writes(target) || names_field(text, field), false)
             }
             CompiledOp::Set { field, value } => (
-                is_body_alias(field) || (self.is_kept() && touches(field)),
+                writes(field),
                 matches!(value, SetValueTemplate::FieldRef(from) if is_body_alias(from)),
             ),
-            CompiledOp::CopyField { from, to } => (
-                is_body_alias(to) || (self.is_kept() && touches(to)),
-                is_body_alias(from),
-            ),
+            CompiledOp::CopyField { from, to } => (writes(to), is_body_alias(from)),
             CompiledOp::Eval {
                 field, reads_body, ..
-            } => (
-                is_body_alias(field) || (self.is_kept() && touches(field)),
-                *reads_body,
-            ),
+            } => (writes(field), *reads_body),
             CompiledOp::Rename { .. }
             | CompiledOp::NormalizeSchema(_)
             | CompiledOp::Flatten { .. }
@@ -3705,11 +3700,14 @@ mod tests {
                 b"pin 9911 for jane",
             );
             assert!(!contains_subslice(&out, b"9911"), "{copy} {out:?}");
-            let out = run_steps(
-                &format!(r#"{copy},{JSON},{{type="drop_fields",fields=["tmp"]}},{OUT}"#),
-                b"pin 9911 for jane",
-            );
-            assert!(!contains_subslice(&out, b"9911"), "{copy} {out:?}");
+            for steps in [
+                format!(r#"{copy},{JSON},{{type="drop_fields",fields=["tmp"]}},{OUT}"#),
+                format!(r#"{copy},{{type="drop_fields",fields=["tmp"]}},{JSON},{OUT}"#),
+                format!("{copy},{KEEP},{JSON},{OUT}"),
+            ] {
+                let out = run_steps(&steps, b"pin 9911 for jane");
+                assert!(!contains_subslice(&out, b"9911"), "{steps} {out:?}");
+            }
         }
 
         // Once a step writes the body, the record goes out as its fields.
@@ -3717,6 +3715,7 @@ mod tests {
             r#"{type="copy_field",from="secret",to="body"}"#,
             r#"{type="set",field="body",value="${secret}"}"#,
             r#"{type="eval",field="body",expr="secret"}"#,
+            r#"{type="unwind",field="secret",target="body"}"#,
         ] {
             let drop = r#"{type="drop_fields",fields=["secret"]}"#;
             for steps in [
