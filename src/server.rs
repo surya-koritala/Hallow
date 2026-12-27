@@ -4,7 +4,9 @@
 use crate::arena::{ArenaStats, KeptSpan, TraceArena, hash_trace_id};
 use crate::cardinality::CardinalityFirewall;
 use crate::cluster::{ClusterMetrics, FORWARDED_HEADER, PeerMesh, PeerMeshTasks, RouteDecision};
-use crate::cold::{ColdTapHandle, ColdTapMetrics, spawn_cold_tap};
+use crate::cold::{
+    ColdTapHandle, ColdTapMetrics, spawn_cold_tap_with_pii, spawn_cold_tap_with_store_and_pii,
+};
 use crate::config::{
     ArenaConfig, ByteSize, HallowConfig, LogLevel, LogsConfig, RedMetricsConfig, SamplingConfig,
 };
@@ -261,15 +263,39 @@ impl TraceIngestRouter {
     fn try_send(&self, payload: Bytes) -> bool {
         let n = self.shards.len();
         if n == 0 {
-            // Edge / arena-disabled pass-through mode: zero trace slab allocation, forward raw OTLP directly.
-            if let Some(ref cold) = self.cold_tap {
-                let _ = cold.try_enqueue(payload.clone());
-            }
-            return self.exporter.try_enqueue(ExportJob {
+            // Edge / arena-disabled pass-through mode: reserve cold before hot commit in block mode
+            // so a hot-rejected batch is never archived twice.
+            let cold_res = if let Some(ref cold) = self.cold_tap
+                && cold.is_blocking()
+            {
+                let Some(res) = cold.try_reserve_traces(payload.len()) else {
+                    return false;
+                };
+                Some(res)
+            } else {
+                None
+            };
+            let cold_clone = if self.cold_tap.is_some() {
+                Some(payload.clone())
+            } else {
+                None
+            };
+            if !self.exporter.try_enqueue(ExportJob {
                 kind: ExportKind::Traces,
                 payload,
                 item_count: 1,
-            });
+            }) {
+                drop(cold_res);
+                return false;
+            }
+            if let Some(res) = cold_res {
+                if let Some(b) = cold_clone {
+                    res.commit(b);
+                }
+            } else if let (Some(cold), Some(b)) = (&self.cold_tap, cold_clone) {
+                let _ = cold.try_enqueue(b);
+            }
+            return true;
         }
         let cost = u32::try_from(payload.len().max(1)).unwrap_or(u32::MAX);
         let Ok(permit) = Arc::clone(&self.byte_budget).try_acquire_many_owned(cost) else {
@@ -279,7 +305,19 @@ impl TraceIngestRouter {
             let Ok(slot) = self.shards[0].try_reserve() else {
                 return false;
             };
-            if let Some(ref cold) = self.cold_tap {
+            let cold_res = if let Some(ref cold) = self.cold_tap
+                && cold.is_blocking()
+            {
+                let Some(res) = cold.try_reserve_traces(payload.len()) else {
+                    return false;
+                };
+                Some(res)
+            } else {
+                None
+            };
+            if let Some(res) = cold_res {
+                res.commit(payload.clone());
+            } else if let Some(ref cold) = self.cold_tap {
                 let _ = cold.try_enqueue(payload.clone());
             }
             slot.send(TraceShardBatch::Raw {
@@ -318,7 +356,14 @@ impl TraceIngestRouter {
                 if scan_res.is_ok()
                     && let Some(ref cold) = self.cold_tap
                 {
-                    let _ = cold.try_enqueue(payload);
+                    if cold.is_blocking() {
+                        let Some(res) = cold.try_reserve_traces(payload.len()) else {
+                            return false;
+                        };
+                        res.commit(payload);
+                    } else {
+                        let _ = cold.try_enqueue(payload);
+                    }
                 }
                 return true;
             }
@@ -329,7 +374,19 @@ impl TraceIngestRouter {
                 let Ok(slot) = self.shards[first_shard].try_reserve() else {
                     return false;
                 };
-                if let Some(ref cold) = self.cold_tap {
+                let cold_res = if let Some(ref cold) = self.cold_tap
+                    && cold.is_blocking()
+                {
+                    let Some(res) = cold.try_reserve_traces(payload.len()) else {
+                        return false;
+                    };
+                    Some(res)
+                } else {
+                    None
+                };
+                if let Some(res) = cold_res {
+                    res.commit(payload.clone());
+                } else if let Some(ref cold) = self.cold_tap {
                     let _ = cold.try_enqueue(payload.clone());
                 }
                 slot.send(TraceShardBatch::Raw {
@@ -351,12 +408,25 @@ impl TraceIngestRouter {
                 };
                 reserved.push((idx, slot));
             }
+            let cold_res = if let Some(ref cold) = self.cold_tap
+                && cold.is_blocking()
+            {
+                let Some(res) = cold.try_reserve_traces(payload.len()) else {
+                    scratch.clear();
+                    return false;
+                };
+                Some(res)
+            } else {
+                None
+            };
 
             // Counting-sort into ONE single exact-size flat Arc<[IndexedSpan]> allocation!
             let (flat_arc, starts, cursors) = counting_sort_spans(&scratch, &counts, n);
             scratch.clear();
 
-            if let Some(ref cold) = self.cold_tap {
+            if let Some(res) = cold_res {
+                res.commit(payload.clone());
+            } else if let Some(ref cold) = self.cold_tap {
                 let _ = cold.try_enqueue(payload.clone());
             }
             let shared_permit = Arc::new(permit);
@@ -449,7 +519,19 @@ impl LogIngestRouter {
         let Ok(slot) = self.shards[idx].try_reserve() else {
             return false;
         };
-        if let Some(ref cold) = self.cold_tap {
+        let cold_res = if let Some(ref cold) = self.cold_tap
+            && cold.is_blocking()
+        {
+            let Some(res) = cold.try_reserve_logs(payload.len()) else {
+                return false;
+            };
+            Some(res)
+        } else {
+            None
+        };
+        if let Some(res) = cold_res {
+            res.commit(payload.clone());
+        } else if let Some(ref cold) = self.cold_tap {
             let _ = cold.try_enqueue_logs(payload.clone());
         }
         slot.send(LogShardBatch {
@@ -768,7 +850,7 @@ impl RuntimeMetrics {
         cold: &ColdTapMetrics,
         out: &mut String,
     ) {
-        let log_items: [(&str, &AtomicU64); 15] = [
+        let log_items: [(&str, &AtomicU64); 20] = [
             (
                 "hallow_hot_export_log_batches_total",
                 &exporter.log_batches_sent,
@@ -789,6 +871,17 @@ impl RuntimeMetrics {
             (
                 "hallow_cold_tap_metric_files_written_total",
                 &cold.metric_files_written,
+            ),
+            ("hallow_cold_tap_dropped_events_total", &cold.dropped_events),
+            ("hallow_cold_tap_spooled_files_total", &cold.spooled_files),
+            ("hallow_cold_tap_spooled_bytes", &cold.spooled_bytes),
+            (
+                "hallow_cold_tap_spool_replayed_files_total",
+                &cold.spool_replayed_files,
+            ),
+            (
+                "hallow_cold_tap_spool_read_errors_total",
+                &cold.spool_read_errors,
             ),
             ("hallow_logs_ingested_total", &self.logs_ingested),
             (
@@ -866,6 +959,7 @@ pub struct ConfigReloader {
     logs_tx: watch::Sender<LogsConfig>,
     logs_folding_enabled: Arc<AtomicBool>,
     transform_tx: watch::Sender<Arc<LiveTransformSnapshot>>,
+    cold_pii_tx: watch::Sender<Arc<PiiFirewall>>,
     destinations_tx: watch::Sender<Arc<DestinationRouter>>,
     sources: Arc<SourceSupervisor>,
     cardinality: Arc<CardinalityFirewall>,
@@ -1243,6 +1337,7 @@ impl ConfigReloader {
         self.logs_folding_enabled
             .store(next.logs.enabled, Ordering::Relaxed);
         let _ = self.logs_tx.send(next.logs.clone());
+        let _ = self.cold_pii_tx.send(Arc::clone(&next_transform.pii));
         let _ = self.transform_tx.send(next_transform);
         self.cardinality.reload(&next.cardinality);
         if let Some(new_router) = next_destinations_router {
@@ -1382,62 +1477,115 @@ impl SourceSink for ServerSourceSink {
     }
 
     fn send_metrics(&self, otlp_payload: Bytes) -> bool {
-        if let Some(ref cold) = self.cold_tap {
-            let _ = cold.try_enqueue_metrics(otlp_payload.clone());
+        match dispatch_metrics_with_cold(
+            otlp_payload,
+            self.cold_tap.as_ref(),
+            &self.transform_rx,
+            &self.cardinality,
+            &self.exporter,
+            &self.metrics,
+        ) {
+            DispatchOutcome::Accepted => true,
+            DispatchOutcome::InvalidMetrics | DispatchOutcome::Backpressure(_) => false,
         }
-        let epoch_ns = unix_now_ns();
-        let now_ms = epoch_ns / 1_000_000;
-        let now_secs = epoch_ns / 1_000_000_000;
-        let transformed = {
-            let snap = self.transform_rx.borrow();
-            match snap
-                .metric_transforms
-                .process_otlp_metrics(&otlp_payload, now_ms)
-            {
-                Ok(Some(Cow::Borrowed(_))) => otlp_payload,
-                Ok(Some(Cow::Owned(rewritten))) => Bytes::from(rewritten),
-                Ok(None) => {
-                    self.metrics
-                        .requests_accepted
-                        .fetch_add(1, Ordering::Relaxed);
-                    return true;
-                }
-                Err(_) => {
-                    self.metrics
-                        .requests_rejected_invalid
-                        .fetch_add(1, Ordering::Relaxed);
-                    return false;
-                }
-            }
-        };
-        let forwarded = match self
-            .cardinality
-            .process_otlp_metrics(&transformed, now_secs)
+    }
+}
+
+fn dispatch_metrics_with_cold(
+    payload: Bytes,
+    cold_tap: Option<&ColdTapHandle>,
+    transform_rx: &watch::Receiver<Arc<LiveTransformSnapshot>>,
+    cardinality: &CardinalityFirewall,
+    exporter: &HotExporterHandle,
+    metrics: &RuntimeMetrics,
+) -> DispatchOutcome {
+    let cold_orig = if cold_tap.is_some() {
+        Some(payload.clone())
+    } else {
+        None
+    };
+    let epoch_ns = unix_now_ns();
+    let now_ms = epoch_ns / 1_000_000;
+    let now_secs = epoch_ns / 1_000_000_000;
+    let transformed = {
+        let snap = transform_rx.borrow();
+        match snap
+            .metric_transforms
+            .process_otlp_metrics(&payload, now_ms)
         {
-            Ok(Cow::Borrowed(_)) => transformed,
-            Ok(Cow::Owned(rewritten)) => Bytes::from(rewritten),
+            Ok(Some(Cow::Borrowed(_))) => payload,
+            Ok(Some(Cow::Owned(rewritten))) => Bytes::from(rewritten),
+            Ok(None) => {
+                // Intentionally dropped from hot path by metric_transforms; still archive once.
+                if let (Some(cold), Some(raw)) = (cold_tap, cold_orig) {
+                    if cold.is_blocking() {
+                        let Some(res) = cold.try_reserve_metrics(raw.len()) else {
+                            metrics
+                                .requests_rejected_backpressure
+                                .fetch_add(1, Ordering::Relaxed);
+                            return DispatchOutcome::Backpressure("cold_tap_saturated");
+                        };
+                        res.commit(raw);
+                    } else {
+                        let _ = cold.try_enqueue_metrics(raw);
+                    }
+                }
+                metrics.requests_accepted.fetch_add(1, Ordering::Relaxed);
+                return DispatchOutcome::Accepted;
+            }
             Err(_) => {
-                self.metrics
+                metrics
                     .requests_rejected_invalid
                     .fetch_add(1, Ordering::Relaxed);
-                return false;
+                return DispatchOutcome::InvalidMetrics;
             }
-        };
-        if self.exporter.try_enqueue(ExportJob {
-            kind: ExportKind::Metrics,
-            payload: forwarded,
-            item_count: 1,
-        }) {
-            self.metrics
-                .requests_accepted
+        }
+    };
+    let forwarded = match cardinality.process_otlp_metrics(&transformed, now_secs) {
+        Ok(Cow::Borrowed(_)) => transformed,
+        Ok(Cow::Owned(rewritten)) => Bytes::from(rewritten),
+        Err(_) => {
+            metrics
+                .requests_rejected_invalid
                 .fetch_add(1, Ordering::Relaxed);
-            true
-        } else {
-            self.metrics
+            return DispatchOutcome::InvalidMetrics;
+        }
+    };
+    // Reserve cold tap BEFORE hot enqueue in block mode; if hot enqueue rejects, the unused
+    // reservation drops cleanly so a retried request is NEVER archived twice!
+    let cold_res = if let (Some(cold), Some(raw)) = (cold_tap, cold_orig.as_ref())
+        && cold.is_blocking()
+    {
+        let Some(res) = cold.try_reserve_metrics(raw.len()) else {
+            metrics
                 .requests_rejected_backpressure
                 .fetch_add(1, Ordering::Relaxed);
-            false
+            return DispatchOutcome::Backpressure("cold_tap_saturated");
+        };
+        Some(res)
+    } else {
+        None
+    };
+    if exporter.try_enqueue(ExportJob {
+        kind: ExportKind::Metrics,
+        payload: forwarded,
+        item_count: 1,
+    }) {
+        if let Some(res) = cold_res {
+            if let Some(raw) = cold_orig {
+                res.commit(raw);
+            }
+        } else if let (Some(cold), Some(raw)) = (cold_tap, cold_orig) {
+            let _ = cold.try_enqueue_metrics(raw);
         }
+        metrics.requests_accepted.fetch_add(1, Ordering::Relaxed);
+        DispatchOutcome::Accepted
+    } else {
+        drop(cold_res);
+        metrics
+            .requests_rejected_backpressure
+            .fetch_add(1, Ordering::Relaxed);
+        DispatchOutcome::Backpressure("metrics_export_queue_saturated")
     }
 }
 
@@ -1561,10 +1709,74 @@ type ColdTapParts = (
     Option<JoinHandle<()>>,
 );
 
-fn init_cold_tap(cfg: &HallowConfig) -> std::io::Result<ColdTapParts> {
+fn init_cold_tap(
+    cfg: &HallowConfig,
+    pii_rx: Option<watch::Receiver<Arc<PiiFirewall>>>,
+    injected_store: Option<(Arc<dyn object_store::ObjectStore>, String)>,
+) -> std::io::Result<ColdTapParts> {
     if cfg.cold_tap.enabled {
-        let (handle, task) = spawn_cold_tap(cfg.cold_tap.clone())
-            .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidInput, e.to_string()))?;
+        if cfg.cold_tap.archive_raw {
+            obslog::log_event(
+                LogLevel::Warn,
+                "cold_tap_archive_raw_enabled",
+                &[
+                    ("destination", cfg.cold_tap.destination.trim()),
+                    (
+                        "message",
+                        "cold_tap.archive_raw=true stores unmasked PII/raw telemetry in Parquet before [pii] redaction",
+                    ),
+                ],
+            );
+        }
+        if cfg
+            .cold_tap
+            .on_backpressure
+            .trim()
+            .eq_ignore_ascii_case("drop")
+        {
+            obslog::log_event(
+                LogLevel::Warn,
+                "cold_tap_drop_mode_enabled",
+                &[
+                    ("destination", cfg.cold_tap.destination.trim()),
+                    (
+                        "message",
+                        "cold_tap.on_backpressure=drop drops archive batches when saturated (counted in hallow_cold_tap_dropped_events_total)",
+                    ),
+                ],
+            );
+        }
+        let dest = cfg.cold_tap.destination.trim();
+        let is_remote =
+            dest.starts_with("s3://") || dest.starts_with("gs://") || dest.starts_with("az://");
+        if is_remote && cfg.cold_tap.spool_dir.trim().is_empty() {
+            let warn_msg = if cfg
+                .cold_tap
+                .on_backpressure
+                .trim()
+                .eq_ignore_ascii_case("drop")
+            {
+                "remote cold_tap has no spool_dir configured; failed S3/GCS/Azure uploads will be dropped after retries and counted in hallow_cold_tap_dropped_events_total"
+            } else {
+                "remote cold_tap has on_backpressure='block' with no spool_dir configured; an S3/GCS/Azure outage will fill the in-memory queue and push back on ALL ingestion across every signal until object storage recovers"
+            };
+            obslog::log_event(
+                LogLevel::Warn,
+                "cold_tap_no_disk_spool",
+                &[
+                    ("destination", dest),
+                    ("on_backpressure", cfg.cold_tap.on_backpressure.trim()),
+                    ("message", warn_msg),
+                ],
+            );
+        }
+        let (handle, task) = if let Some((store, prefix)) = injected_store {
+            spawn_cold_tap_with_store_and_pii(cfg.cold_tap.clone(), store, prefix, pii_rx)
+                .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidInput, e.to_string()))?
+        } else {
+            spawn_cold_tap_with_pii(cfg.cold_tap.clone(), pii_rx)
+                .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidInput, e.to_string()))?
+        };
         let cm = Arc::clone(handle.metrics());
         Ok((Some(handle), cm, Some(task)))
     } else {
@@ -2081,7 +2293,25 @@ fn spawn_all_shards(
 /// # Errors
 /// Returns an `std::io::Error` if any TCP listener fails to bind or TLS certs fail to load.
 pub async fn start(cfg: HallowConfig) -> std::io::Result<RunningServer> {
-    Box::pin(start_with_config_path_inner(Box::new(cfg), None)).await
+    Box::pin(start_with_config_path_inner(Box::new(cfg), None, None)).await
+}
+
+/// Bind listeners and launch a live server using an injected `ObjectStore` for `cold_tap`
+/// (useful for deterministic slow-target and outage testing).
+///
+/// # Errors
+/// Returns an `std::io::Error` if any listener fails to bind or configuration fails to initialize.
+pub async fn start_with_cold_store(
+    cfg: HallowConfig,
+    store: Arc<dyn object_store::ObjectStore>,
+    prefix: String,
+) -> std::io::Result<RunningServer> {
+    Box::pin(start_with_config_path_inner(
+        Box::new(cfg),
+        None,
+        Some((store, prefix)),
+    ))
+    .await
 }
 
 /// Bind listeners, pre-allocate the fixed arena, and launch all Hallow server tasks,
@@ -2093,13 +2323,19 @@ pub async fn start_with_config_path(
     cfg: HallowConfig,
     config_path: Option<PathBuf>,
 ) -> std::io::Result<RunningServer> {
-    Box::pin(start_with_config_path_inner(Box::new(cfg), config_path)).await
+    Box::pin(start_with_config_path_inner(
+        Box::new(cfg),
+        config_path,
+        None,
+    ))
+    .await
 }
 
 #[allow(clippy::too_many_lines)]
 async fn start_with_config_path_inner(
     cfg: Box<HallowConfig>,
     config_path: Option<PathBuf>,
+    injected_cold_store: Option<(Arc<dyn object_store::ObjectStore>, String)>,
 ) -> std::io::Result<RunningServer> {
     let cfg = *cfg;
     apply_logging_config(&cfg.logging);
@@ -2114,7 +2350,12 @@ async fn start_with_config_path_inner(
     let (destinations_tx, destinations_rx) = watch::channel(Arc::clone(&destinations));
     let exporter_handle = exporter_handle.with_reloadable_destinations(destinations_rx.clone());
     let exporter_metrics = Arc::clone(exporter_handle.metrics());
-    let (cold_handle, cold_metrics, cold_task) = init_cold_tap(&cfg)?;
+    let initial_transform = LiveTransformSnapshot::build(&cfg)
+        .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidInput, e))?;
+    let (cold_pii_tx, cold_pii_rx) = watch::channel(Arc::clone(&initial_transform.pii));
+    let (transform_tx, transform_rx) = watch::channel(initial_transform);
+    let (cold_handle, cold_metrics, cold_task) =
+        init_cold_tap(&cfg, Some(cold_pii_rx), injected_cold_store)?;
     let shard_count = cfg.resolved_shards();
     let listeners = bind_listeners(&cfg, shard_count)?;
     let (grpc_addr, http_addr, admin_addr) = (
@@ -2133,9 +2374,6 @@ async fn start_with_config_path_inner(
     );
     let (shutdown_tx, shutdown_rx) = watch::channel(false);
     let (engine_tx, engine_policy_rx, logs_tx, logs_cfg_rx) = build_policy_channels(&cfg);
-    let initial_transform = LiveTransformSnapshot::build(&cfg)
-        .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidInput, e))?;
-    let (transform_tx, transform_rx) = watch::channel(initial_transform);
 
     // Pre-allocate all N shared-nothing arenas, Drain log folders, & cardinality firewall BEFORE /readyz!
     let cardinality = Arc::new(CardinalityFirewall::new(&cfg.cardinality));
@@ -2188,6 +2426,7 @@ async fn start_with_config_path_inner(
         logs_tx,
         logs_folding_enabled: Arc::clone(&log_ingest_tx.folding_enabled),
         transform_tx,
+        cold_pii_tx,
         destinations_tx,
         sources: Arc::clone(&sources),
         cardinality: Arc::clone(&cardinality),
@@ -3369,61 +3608,14 @@ async fn dispatch_otlp_payload(
                 DispatchOutcome::Backpressure("ingest_queue_saturated")
             }
         }
-        ExportKind::Metrics => {
-            if let Some(ref cold) = ctx.cold_tap {
-                let _ = cold.try_enqueue_metrics(payload.clone());
-            }
-            let epoch_ns = unix_now_ns();
-            let now_ms = epoch_ns / 1_000_000;
-            let now_secs = epoch_ns / 1_000_000_000;
-            let transformed = {
-                let snap = ctx.transform_rx.borrow();
-                match snap
-                    .metric_transforms
-                    .process_otlp_metrics(&payload, now_ms)
-                {
-                    Ok(Some(Cow::Borrowed(_))) => payload,
-                    Ok(Some(Cow::Owned(rewritten))) => Bytes::from(rewritten),
-                    Ok(None) => {
-                        ctx.metrics
-                            .requests_accepted
-                            .fetch_add(1, Ordering::Relaxed);
-                        return DispatchOutcome::Accepted;
-                    }
-                    Err(_) => {
-                        ctx.metrics
-                            .requests_rejected_invalid
-                            .fetch_add(1, Ordering::Relaxed);
-                        return DispatchOutcome::InvalidMetrics;
-                    }
-                }
-            };
-            let forwarded = match ctx.cardinality.process_otlp_metrics(&transformed, now_secs) {
-                Ok(Cow::Borrowed(_)) => transformed,
-                Ok(Cow::Owned(rewritten)) => Bytes::from(rewritten),
-                Err(_) => {
-                    ctx.metrics
-                        .requests_rejected_invalid
-                        .fetch_add(1, Ordering::Relaxed);
-                    return DispatchOutcome::InvalidMetrics;
-                }
-            };
-            if ctx.exporter.try_enqueue(ExportJob {
-                kind: ExportKind::Metrics,
-                payload: forwarded,
-                item_count: 1,
-            }) {
-                ctx.metrics
-                    .requests_accepted
-                    .fetch_add(1, Ordering::Relaxed);
-                DispatchOutcome::Accepted
-            } else {
-                ctx.metrics
-                    .requests_rejected_backpressure
-                    .fetch_add(1, Ordering::Relaxed);
-                DispatchOutcome::Backpressure("metrics_export_queue_saturated")
-            }
-        }
+        ExportKind::Metrics => dispatch_metrics_with_cold(
+            payload,
+            ctx.cold_tap.as_ref(),
+            &ctx.transform_rx,
+            &ctx.cardinality,
+            &ctx.exporter,
+            &ctx.metrics,
+        ),
         ExportKind::Logs => {
             if ctx.capture.is_active() {
                 ctx.capture.tap_otlp_logs(&payload);

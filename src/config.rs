@@ -579,12 +579,17 @@ impl HotExportConfig {
     }
 }
 
-/// Decoupled 100% lossless cold Zstd Parquet tap configuration (Local Disk or S3/R2/GCS).
+/// Cold Zstd Parquet archival tap configuration (Local Disk or S3/R2/GCS/Azure).
+///
+/// By default (`archive_raw = false`), archived logs, traces, and metrics are masked through
+/// `[pii]` before Parquet encoding, and `on_backpressure = "block"` applies ingress backpressure when
+/// the archive queue or spool is full (HTTP 429/503, gRPC `RESOURCE_EXHAUSTED`, TCP flow control;
+/// UDP sources cannot push back and count drops in `hallow_source_backpressure_dropped_events_total`).
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct ColdTapConfig {
     pub enabled: bool,
-    /// Destination URI: `file:///abs/path` or `s3://bucket[/prefix]`.
+    /// Destination URI: `file:///abs/path`, `s3://bucket[/prefix]`, `gs://bucket[/prefix]`, or `az://container[/prefix]`.
     pub destination: String,
     /// Safe node identifier embedded in Parquet filenames to prevent multi-node collisions.
     pub node_id: String,
@@ -594,6 +599,21 @@ pub struct ColdTapConfig {
     pub endpoint: String,
     /// Allow plain HTTP for custom local S3-compatible endpoints (never enable for public AWS).
     pub allow_http: bool,
+    /// Explicit opt-in to archive unmasked raw wire payloads before `[pii]` redaction (`false` by default).
+    /// Enabling this emits a startup warning because unmasked PII will be stored in Parquet files.
+    pub archive_raw: bool,
+    /// Queue/spool saturation policy: `"block"` (default; pushes back on senders) or `"drop"`
+    /// (opt-in; drops new cold batches, counts exact lost events, and emits rate-limited errors).
+    ///
+    /// Note: in `"block"` mode without `spool_dir` on remote S3/GCS/Azure storage, an object-store
+    /// outage fills the in-memory queue and pushes back on ALL ingestion until storage recovers.
+    pub on_backpressure: String,
+    /// Optional local directory where failed remote object-store Parquet uploads are spooled and
+    /// retried automatically across outages and restarts. Strongly recommended when using
+    /// `on_backpressure = "block"` with S3/GCS/Azure so outages do not stall all ingestion.
+    pub spool_dir: String,
+    /// Disk cap for `spool_dir` (`64KiB..=256GiB`, default `1GiB`).
+    pub spool_max_bytes: ByteSize,
     /// Zstd compression level (`1..=22`, default `3`).
     pub zstd_level: i32,
     /// Maximum span rows buffered before flushing a Parquet file.
@@ -604,9 +624,9 @@ pub struct ColdTapConfig {
     pub flush_interval: HumanDuration,
     /// Bounded batch queue capacity between ingress and the cold Arrow/Parquet worker.
     pub queue_capacity: usize,
-    /// Hard byte budget on raw batches queued for cold Parquet archival.
+    /// Hard byte budget on batches queued for cold Parquet archival.
     pub max_queue_bytes: ByteSize,
-    /// Maximum upload retries on transient object-store errors.
+    /// Maximum upload retries per flush attempt on transient object-store errors.
     pub max_retries: u32,
 }
 
@@ -619,6 +639,10 @@ impl Default for ColdTapConfig {
             region: String::new(),
             endpoint: String::new(),
             allow_http: false,
+            archive_raw: false,
+            on_backpressure: "block".to_owned(),
+            spool_dir: String::new(),
+            spool_max_bytes: ByteSize::bytes(GIB),
             zstd_level: 3,
             max_rows: 65_536,
             max_bytes: ByteSize::bytes(32 * MIB),
@@ -1276,6 +1300,21 @@ impl HallowConfig {
         if !(64 * KIB..=512 * MIB).contains(&q_bytes) {
             errors.push(format!(
                 "cold_tap.max_queue_bytes ({q_bytes}) must be within 64KiB..=512MiB"
+            ));
+        }
+        if !matches!(
+            c.on_backpressure.trim().to_ascii_lowercase().as_str(),
+            "" | "block" | "drop"
+        ) {
+            errors.push(format!(
+                "cold_tap.on_backpressure ('{}') must be 'block' or 'drop'",
+                c.on_backpressure
+            ));
+        }
+        let spool_b = c.spool_max_bytes.as_u64();
+        if !(64 * KIB..=256 * GIB).contains(&spool_b) {
+            errors.push(format!(
+                "cold_tap.spool_max_bytes ({spool_b}) must be within 64KiB..=256GiB"
             ));
         }
         if c.max_retries > 20 {
