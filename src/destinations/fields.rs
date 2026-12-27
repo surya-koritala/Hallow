@@ -71,7 +71,7 @@ impl SyslogNumbers {
 
 /// The number of the attributes in a `LogRecord` and in a `Resource`.
 pub(crate) const RECORD_ATTRIBUTES: u32 = 6;
-const RESOURCE_ATTRIBUTES: u32 = 1;
+pub(crate) const RESOURCE_ATTRIBUTES: u32 = 1;
 
 impl<'a> LogFields<'a> {
     pub(crate) fn of(log: &LogRecordView<'a>) -> Self {

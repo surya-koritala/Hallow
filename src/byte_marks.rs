@@ -36,7 +36,7 @@ pub(crate) fn find_starts(text: &[[u8; 64]], wanted: &Wanted, starts: &mut [u64]
         }
     }
     for (block, starts) in text.iter().zip(starts) {
-        *starts = starts_in(byte_classes(block), wanted);
+        *starts = starts_in(byte_classes(block), backslashes(block), wanted);
     }
 }
 
@@ -45,7 +45,7 @@ type Classes = [u64; 8];
 
 #[inline(always)]
 #[allow(clippy::inline_always)]
-fn starts_in(classes: Classes, wanted: &Wanted) -> u64 {
+fn starts_in(classes: Classes, backslash: u64, wanted: &Wanted) -> u64 {
     let [
         digit,
         three_to_six,
@@ -59,8 +59,11 @@ fn starts_in(classes: Classes, wanted: &Wanted) -> u64 {
     let next = |mark: u64, by: u32| (mark >> by) | !(u64::MAX >> by);
     let prev = |mark: u64, by: u32| (mark << by) | !(u64::MAX << by);
     let three_digits = next(digit, 1) & next(digit, 2);
+    // (a card after a JSON escape such as `\u00a0`, whose last digit hides where the card starts)
+    let escaped_card = backslash & next(digit, 5) & next(three_to_six, 6);
     letter
         | (z & prev(letter, 2))
+        | (wanted.card & escaped_card)
         | (wanted.card & three_to_six & three_digits & next(digit, 3) & !(digit << 1))
         | (wanted.ssn & dash & prev(digit, 1) & next(digit, 1) & next(dash, 3))
         | (wanted.github & underscore & (prev(b_or_h, 1) | prev(b_or_h, 2)))
@@ -84,6 +87,13 @@ fn byte_classes(block: &[u8; 64]) -> Classes {
         is(b'.'),
     ]
     .map(u8x64::to_bitmask)
+}
+
+#[inline]
+fn backslashes(block: &[u8; 64]) -> u64 {
+    u8x64::from(*block)
+        .simd_eq(u8x64::splat(b'\\'))
+        .to_bitmask()
 }
 
 /// Line ends.
@@ -252,6 +262,7 @@ mod wide_x86 {
                 HALVES.map(|half| all._mm512_broadcast_i32x4(pulp::cast::<_, __m128i>(half)));
             let low = all._mm512_set1_epi8(0x0F);
             let class_bits = CLASS_BITS.map(|bits| all._mm512_set1_epi8(bits.cast_signed()));
+            let backslash = all._mm512_set1_epi8(b'\\'.cast_signed());
             for (block, starts) in self.text.iter().zip(self.starts) {
                 let text: __m512i = pulp::cast(*block);
                 let top = all._mm512_and_si512(bytes._mm512_srli_epi16::<4>(text), low);
@@ -261,7 +272,8 @@ mod wide_x86 {
                     bytes._mm512_shuffle_epi8(second, text),
                 );
                 let classes = class_bits.map(|bits| bytes._mm512_test_epi8_mask(found, bits));
-                *starts = starts_in(classes, self.wanted);
+                let backslashes = bytes._mm512_cmpeq_epi8_mask(text, backslash);
+                *starts = starts_in(classes, backslashes, self.wanted);
             }
         }
     }
@@ -283,6 +295,7 @@ mod wide_x86 {
                 HALVES.map(|half| avx2._mm256_broadcastsi128_si256(pulp::cast::<_, __m128i>(half)));
             let low = avx._mm256_set1_epi8(0x0F);
             let class_bits = CLASS_BITS.map(|bits| avx._mm256_set1_epi8(bits.cast_signed()));
+            let backslash = avx._mm256_set1_epi8(b'\\'.cast_signed());
             for (block, starts) in self.text.iter().zip(self.starts) {
                 let halves: [__m256i; 2] = pulp::cast(*block);
                 let found = halves.map(|text| {
@@ -302,7 +315,11 @@ mod wide_x86 {
                     });
                     low | (high << 32)
                 });
-                *starts = starts_in(classes, self.wanted);
+                let [low, high] = halves.map(|text| {
+                    let same = avx2._mm256_cmpeq_epi8(text, backslash);
+                    u64::from(avx2._mm256_movemask_epi8(same).cast_unsigned())
+                });
+                *starts = starts_in(classes, low | (high << 32), self.wanted);
             }
         }
     }
@@ -462,6 +479,7 @@ mod tests {
             let start = match b {
                 b'@' | b'A' | b'J' => true,
                 b'z' => is(before(2), b"@AJ"),
+                b'\\' => wanted.card != 0 && digit(after(5), true) && is(after(6), b"3456"),
                 b'-' => wanted.ssn != 0 && around && is(after(3), b"-"),
                 b'.' => wanted.ip != 0 && around,
                 b'_' => wanted.github != 0 && (is(before(1), b"bh") || is(before(2), b"bh")),
@@ -481,7 +499,7 @@ mod tests {
 
     #[test]
     fn starts_are_the_same_with_every_instruction_set() {
-        const BYTES: &[u8] = b"0123456789345634--__@AJzbhh.. axIa/\x00\xb0\xad\xc1\xff\n";
+        const BYTES: &[u8] = b"0123456789345634--__@AJzbhh.. axIa/\\\\\x00\xb0\xad\xc1\xff\n";
         let mut seed = 0x2545_f491_4f6c_dd1d_u64;
         for round in 0..20_000usize {
             let block: [u8; 64] = std::array::from_fn(|i| {
@@ -504,7 +522,11 @@ mod tests {
             };
             let want = starts_simply(&block, wanted);
             let shown = block.escape_ascii().to_string();
-            assert_eq!(starts_in(byte_classes(&block), wanted), want, "{shown}");
+            assert_eq!(
+                starts_in(byte_classes(&block), backslashes(&block), wanted),
+                want,
+                "{shown}"
+            );
             let mut starts = [0];
             find_starts(&[block], wanted, &mut starts);
             assert_eq!(starts, [want], "{shown}");

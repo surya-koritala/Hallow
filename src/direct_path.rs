@@ -4381,7 +4381,12 @@ final_route = true
             pair(1, b"line", &text("\t123-45-6789\n123-45-6789")),
         ]
         .concat();
+        // Names and numbers inside a map are only text in the end.
+        let mut card = vec![3 << 3];
+        encode_varint(4_111_111_111_111_111, &mut card);
+        let names = any(6, &pair(1, b"ann@example.com", &any(5, &any(1, &card))));
         let resource = [
+            pair(1, b"names", &names),
             pair(1, b"host.name", &text("pc-of-dora@example.com")),
             pair(1, b"service.name", &text("shop")),
             pair(1, b"region", &text("ca")),
@@ -4394,6 +4399,7 @@ final_route = true
             pair(6, b"ok", &number(2 << 3, &[1])),
             pair(6, b"list", &any(5, &list)),
             pair(6, b"map", &any(6, &map)),
+            pair(6, b"own names", &names),
             pair(6, b"raw", &any(7, b"\x00\xab")),
             pair(6, b"raw text", &any(7, b"\x00 123-45-6789")),
             // (what comes first is not a number, although it has the place of one)
@@ -4505,6 +4511,7 @@ final_route = true
                     if pii_cfg.enabled {
                         // (as text and as hex digits)
                         assert!(!sent.contains("123-45-6789"), "{what}");
+                        assert!(!sent.contains("4111111111111111"), "{what}");
                         assert!(!sent.contains("3132332d34352d36373839"), "{what}");
                     }
                 };

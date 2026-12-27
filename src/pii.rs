@@ -15,7 +15,9 @@
 //! On clean telemetry (no PII matches), returns `Cow::Borrowed` with **zero heap allocations**.
 
 use crate::byte_marks::{Wanted, find_starts};
-use crate::destinations::fields::{Value, for_each_resource_field, is_number, value_text};
+use crate::destinations::fields::{
+    RESOURCE_ATTRIBUTES, Value, for_each_attribute, for_each_resource_field, is_number, value_text,
+};
 use crate::direct_path::is_plain_json_text;
 use crate::tape::{EventTape, FieldValue, MAX_KEY_BYTES};
 use crate::wire::{append_len_field, read_len_delimited, read_tag, skip_field};
@@ -383,6 +385,8 @@ struct Window {
     start: usize,
     end: usize,
     triggers: u16,
+    /// `start` is right after a JSON escape.
+    after_escape: bool,
 }
 
 // In the order of the built-in rules.
@@ -425,7 +429,7 @@ impl Triggers {
         let mut byte_bits = Box::new([0u16; 256]);
         for (trigger, bytes) in [
             (TRIG_SSN, &b"-"[..]),
-            (TRIG_CC, b"3456"),
+            (TRIG_CC, b"3456\\"),
             (TRIG_JWT, b"J"),
             (TRIG_AWS, b"A"),
             (TRIG_GCP, b"z"),
@@ -513,8 +517,12 @@ impl Finder {
         } else {
             while let Some(window) = windows.get(next.window) {
                 if window.triggers & self.trigger != 0 && from < window.end {
-                    let part = from.max(window.start)..window.end;
-                    found = self.find(input, part, cache.as_deref_mut());
+                    // (the letter that ends an escape would look like the start of the word)
+                    let hidden = if window.after_escape { window.start } else { 0 };
+                    let part = from.max(window.start) - hidden..window.end - hidden;
+                    found = self
+                        .find(&input[hidden..], part, cache.as_deref_mut())
+                        .map(|(start, end)| (start + hidden, end + hidden));
                     if found.is_some() {
                         break;
                     }
@@ -1156,9 +1164,33 @@ impl PiiFirewall {
         let mut out = Vec::with_capacity(resource.len());
         for_each_resource_field(resource, |field, is_service| {
             if is_service || !self.enabled {
-                out.extend_from_slice(field);
-            } else {
-                self.rewrite_proto_msg(field, cache, &mut out, ProtoSchema::Resource, 0);
+                return out.extend_from_slice(field);
+            }
+            let start = out.len();
+            self.rewrite_proto_msg(field, cache, &mut out, ProtoSchema::Resource, 0);
+            // Lists and maps become text later, which also has names and numbers in it.
+            let mut masked = None;
+            for_each_attribute(&out[start..], RESOURCE_ATTRIBUTES, |name, value| {
+                if !is_number(value)
+                    && let Cow::Owned(text) = value_text(value)
+                {
+                    let text = self.mask_field(name, &text, cache);
+                    if !matches!(text, Some(Cow::Borrowed(_))) {
+                        masked = Some(text.map(|text| {
+                            let (mut value, mut pair) = (Vec::new(), Vec::new());
+                            append_len_field(1, &text, &mut value);
+                            append_len_field(1, name, &mut pair);
+                            append_len_field(2, &value, &mut pair);
+                            pair
+                        }));
+                    }
+                }
+            });
+            if let Some(pair) = masked {
+                out.truncate(start);
+                if let Some(pair) = pair {
+                    append_len_field(RESOURCE_ATTRIBUTES, &pair, &mut out);
+                }
             }
         });
         out
@@ -1623,6 +1655,27 @@ fn is_ascii_word_boundary(input: &[u8], pos: usize) -> bool {
     left_w != right_w
 }
 
+/// The length of the JSON escape at the start of `text`, if it ends in a letter or digit.
+#[inline]
+fn escape_len(text: &[u8]) -> Option<usize> {
+    match text {
+        [b'\\', b'n' | b't' | b'r' | b'b' | b'f', ..] => Some(2),
+        [b'\\', b'u', hex @ ..] if hex.len() >= 4 && hex[..4].iter().all(u8::is_ascii_hexdigit) => {
+            Some(6)
+        }
+        _ => None,
+    }
+}
+
+/// Where the last JSON escape ends, if that is in `from..=to`. The letter that ends an escape is
+/// not part of the word that follows, and no built-in rule matches a backslash.
+fn after_escape(input: &[u8], from: usize, to: usize) -> Option<usize> {
+    let near = from.saturating_sub(6);
+    let slash = near + memrchr(b'\\', &input[near..to])?;
+    let end = slash + escape_len(&input[slash..])?;
+    (from..=to).contains(&end).then_some(end)
+}
+
 const EMAIL_LOCAL: u8 = 1;
 const EMAIL_DOMAIN: u8 = 2;
 
@@ -1693,7 +1746,11 @@ fn match_short_email(input: &[u8], cursor: usize, at: usize) -> Option<(usize, u
     let before = ((domain | local).to_bitmask() << (32 - known)).leading_ones() as usize;
     let start = at - before;
     // The byte before `start` is no address byte, so a word starts there if `start` is in one.
-    if before == 16 || start < cursor || !is_ascii_word(input[start]) {
+    if before == 16
+        || start < cursor
+        || !is_ascii_word(input[start])
+        || (start > 0 && input[start - 1] == b'\\')
+    {
         return None;
     }
 
@@ -1722,7 +1779,9 @@ fn match_any_email(input: &[u8], cursor: usize, at: usize) -> Option<(usize, usi
     while left > cursor && is_email_local(input[left - 1]) {
         left -= 1;
     }
-    let start = (left..at).find(|&s| is_ascii_word_boundary(input, s))?;
+    let hidden = after_escape(input, left, at).unwrap_or(0);
+    let start =
+        (left.max(hidden)..at).find(|&s| is_ascii_word_boundary(&input[hidden..], s - hidden))?;
 
     let mut right = at + 1;
     while right < input.len() && is_email_domain(input[right]) {
@@ -1761,17 +1820,38 @@ fn next_email(input: &[u8], part: Range<usize>) -> Option<(usize, usize)> {
     }
 }
 
+/// Add a window, which starts at `escape` when that is known to be right after a JSON escape.
+/// Windows that touch become one, except that none goes over an escape.
 #[inline]
-fn push_merged_window(windows: &mut Vec<Window>, trigger: u16, start: usize, end: usize) {
+fn push_merged_window(
+    windows: &mut Vec<Window>,
+    trigger: u16,
+    start: usize,
+    end: usize,
+    escape: Option<usize>,
+) {
     let mut new = Window {
-        start,
+        start: escape.unwrap_or(start),
         end,
         triggers: trigger,
+        after_escape: escape.is_some(),
     };
-    while let Some(last) = windows.pop_if(|last| new.start <= last.end) {
-        new.start = new.start.min(last.start);
+    while let Some(last) = windows.last_mut()
+        && new.start <= last.end
+    {
         new.end = new.end.max(last.end);
         new.triggers |= last.triggers;
+        if new.after_escape && last.start < new.start {
+            last.end = new.start;
+            break;
+        }
+        new.start = if last.after_escape {
+            last.start
+        } else {
+            new.start.min(last.start)
+        };
+        new.after_escape |= last.after_escape;
+        windows.pop();
     }
     windows.push(new);
 }
@@ -1815,8 +1895,22 @@ fn inspect_trigger_pos(input: &[u8], pos: usize, bits: u16, windows: &mut Vec<Wi
             }
             (ws, we)
         });
-        push_merged_window(windows, TRIG_EMAIL, ws, we);
+        // (the matcher looks for an escape itself)
+        push_merged_window(windows, TRIG_EMAIL, ws, we, None);
     }
+    // A card right after an escape that ends in a digit, which hides where the number starts.
+    if (bits & TRIG_CC) != 0
+        && input[pos] == b'\\'
+        && let Some(skip) = escape_len(&input[pos..])
+        && starts_like_card(&input[pos + skip..])
+    {
+        let start = pos + skip;
+        push_merged_window(windows, TRIG_CC, start, (start + 24).min(len), Some(start));
+    }
+    let mut push = |trigger, start, end| {
+        let escape = after_escape(input, start, pos);
+        push_merged_window(windows, trigger, start, end, escape);
+    };
     if (bits & TRIG_SSN) != 0
         && pos >= 3
         && pos + 8 <= len
@@ -1825,14 +1919,14 @@ fn inspect_trigger_pos(input: &[u8], pos: usize, bits: u16, windows: &mut Vec<Wi
             .into_iter()
             .all(|part| input[part].iter().all(u8::is_ascii_digit))
     {
-        push_merged_window(windows, TRIG_SSN, pos - 3, pos + 8);
+        push(TRIG_SSN, pos - 3, pos + 8);
     }
     if (bits & TRIG_CC) != 0
         && pos + 13 <= len
-        && (pos == 0 || !is_ascii_word(input[pos - 1]))
         && starts_like_card(&input[pos..])
+        && (pos == 0 || !is_ascii_word(input[pos - 1]) || after_escape(input, pos, pos).is_some())
     {
-        push_merged_window(windows, TRIG_CC, pos, (pos + 24).min(len));
+        push(TRIG_CC, pos, (pos + 24).min(len));
     }
     if (bits & TRIG_JWT) != 0 && pos >= 14 && pos + 18 <= len && &input[pos - 3..pos] == b".ey" {
         let mut ws = pos - 3;
@@ -1843,17 +1937,17 @@ fn inspect_trigger_pos(input: &[u8], pos: usize, bits: u16, windows: &mut Vec<Wi
         while we < len && (is_jwt_char(input[we]) || input[we] == b'.') {
             we += 1;
         }
-        push_merged_window(windows, TRIG_JWT, ws, we);
+        push(TRIG_JWT, ws, we);
     }
     if (bits & TRIG_AWS) != 0
         && pos + 20 <= len
         && matches!(&input[pos..pos + 4], b"AKIA" | b"ASIA" | b"ABIA" | b"ACCA")
     {
-        push_merged_window(windows, TRIG_AWS, pos, pos + 20);
+        push(TRIG_AWS, pos, pos + 20);
     }
     if (bits & TRIG_GCP) != 0 && pos >= 2 && pos + 37 <= len && &input[pos - 2..pos + 2] == b"AIza"
     {
-        push_merged_window(windows, TRIG_GCP, pos - 2, pos + 37);
+        push(TRIG_GCP, pos - 2, pos + 37);
     }
     if (bits & TRIG_GH) != 0 {
         if pos >= 3
@@ -1863,7 +1957,7 @@ fn inspect_trigger_pos(input: &[u8], pos: usize, bits: u16, windows: &mut Vec<Wi
                 b"ghp" | b"gho" | b"ghu" | b"ghs" | b"ghr"
             )
         {
-            push_merged_window(windows, TRIG_GH, pos - 3, pos + 37);
+            push(TRIG_GH, pos - 3, pos + 37);
         } else if pos >= 6
             && pos + 27 <= len
             && &input[pos - 6..pos] == b"github"
@@ -1873,7 +1967,7 @@ fn inspect_trigger_pos(input: &[u8], pos: usize, bits: u16, windows: &mut Vec<Wi
             while we < len && is_ascii_word(input[we]) {
                 we += 1;
             }
-            push_merged_window(windows, TRIG_GH, pos - 6, we);
+            push(TRIG_GH, pos - 6, we);
         }
     }
     if (bits & TRIG_IPV4) != 0
@@ -1892,7 +1986,7 @@ fn inspect_trigger_pos(input: &[u8], pos: usize, bits: u16, windows: &mut Vec<Wi
         while we < max_we && (input[we].is_ascii_digit() || input[we] == b'.') {
             we += 1;
         }
-        push_merged_window(windows, TRIG_IPV4, ws, we);
+        push(TRIG_IPV4, ws, we);
     }
     if (bits & TRIG_PHONE) != 0
         && pos + 12 <= len
@@ -1903,12 +1997,7 @@ fn inspect_trigger_pos(input: &[u8], pos: usize, bits: u16, windows: &mut Vec<Wi
             b'-' | b'.' | b' ' | b'\t' | b'\r' | b'\n' | 0x0b | 0x0c | b')'
         )
     {
-        push_merged_window(
-            windows,
-            TRIG_PHONE,
-            pos.saturating_sub(4),
-            (pos + 15).min(len),
-        );
+        push(TRIG_PHONE, pos.saturating_sub(4), (pos + 15).min(len));
     }
 }
 
@@ -2480,7 +2569,7 @@ mod tests {
     /// The hand-written e-mail matcher against the regex it stands for, on random text.
     #[test]
     fn email_matcher_finds_the_same_as_the_regex() {
-        const BYTES: &[u8] = b"abzAZ09...__%+--@@@@ /\xc3\xa9";
+        const BYTES: &[u8] = b"abzAZ09...__%+--@@@@ /\xc3\xa9\\\\n";
         let regex = regex_automata::meta::Regex::builder()
             .syntax(
                 regex_automata::util::syntax::Config::new()
@@ -2508,7 +2597,7 @@ mod tests {
                 text.splice(at..at, name.iter().copied());
             }
             let want: Vec<_> = regex
-                .find_iter(&text)
+                .find_iter(&without_escapes(&text))
                 .map(|m| (m.start(), m.end()))
                 .collect();
             let mut got = Vec::new();
@@ -2530,7 +2619,7 @@ mod tests {
     #[test]
     #[allow(clippy::too_many_lines)]
     fn looking_only_near_triggers_finds_the_same_as_the_regex() {
-        const PIECES: [&[u8]; 40] = [
+        const PIECES: [&[u8]; 47] = [
             b"123-45-6789",
             b"078-05-1120",
             b"4111111111111111",
@@ -2571,6 +2660,13 @@ mod tests {
             b"status=200 path=/api/v1/x_y ",
             b"\xc3\xa9",
             b"\xff",
+            b"\\n",
+            b"\\t",
+            b"\\u003c",
+            b"\\u00a0",
+            b"\\u0009",
+            b"\\\"",
+            b"\\",
         ];
         const CUSTOM: [(&str, &str); 4] = [
             ("path", r"/api/v\d+"),
@@ -2611,7 +2707,7 @@ mod tests {
                 ..Default::default()
             };
             let fw = PiiFirewall::compile(&cfg).unwrap();
-            let regex = one_regex(&cfg);
+            let regex = plain_regexes(&cfg);
             let mut cache = fw.new_cache();
             for _ in 0..200 {
                 let mut text = Vec::new();
@@ -2634,6 +2730,57 @@ mod tests {
             }
         }
         assert!(redacted > 10_000, "{redacted}");
+    }
+
+    /// In JSON text a line end before a card number is the letter `n` after a backslash.
+    #[test]
+    fn json_escapes_are_not_part_of_the_word_that_follows() {
+        let all = PiiConfig {
+            enabled: true,
+            detect_ipv4: true,
+            detect_phone: true,
+            ..Default::default()
+        };
+        let only_email = PiiConfig {
+            detect_email: true,
+            ..all_off_pii_config()
+        };
+        let secrets = [
+            "john.smith_9@mail-1.example.com",
+            "a-long-name.of-someone@a-long-name.example.com",
+            "123-45-6789",
+            "4111111111111111",
+            "4111 1111 1111 1111",
+            "eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxMjM0In0.c2lnbmF0dXJl",
+            "AKIAIOSFODNN7EXAMPLE",
+            "AIzaSyA1234567890abcdefghijklmnopqrstuv",
+            "ghp_abcdefghijklmnopqrstuvwxyz0123456789",
+            "github_pat_11ABCDEFG0abcdefghijklmnop",
+            "10.1.2.3",
+            "555-123-4567",
+            "1-555-123-4567",
+        ];
+        let escapes = [
+            r"\n", r"\t", r"\r", r"\b", r"\f", r"\u003c", r"\u00a0", r"\u0009", r"\\n",
+        ];
+        for (cfg, secrets) in [(&all, &secrets[..]), (&only_email, &secrets[..2])] {
+            let fw = PiiFirewall::compile(cfg).unwrap();
+            let mut cache = fw.new_cache();
+            for secret in secrets {
+                for escape in escapes {
+                    for before in ["", "4111 1111 1111 1111", "a@b.co", "at 10.1.2.3"] {
+                        let mut mask = |between: &str| {
+                            let text = format!(r#"{{"m":"{before}{between}{secret}\n{secret}"}}"#);
+                            let (_, masked) = redact_fast_cached(&fw, &mut cache, text.as_bytes());
+                            String::from_utf8(masked).unwrap()
+                        };
+                        let masked = mask(escape);
+                        assert!(!masked.contains(secret), "{masked}");
+                        assert_eq!(masked, mask("~").replacen('~', escape, 1));
+                    }
+                }
+            }
+        }
     }
 
     #[test]
@@ -3358,25 +3505,52 @@ mod tests {
     }
 
     /// One regex for all rules, run over the whole text.
-    fn one_regex(cfg: &PiiConfig) -> MetaRegex {
-        let mut patterns = Vec::new();
-        collect_builtin_pii_rules(cfg, &mut patterns, &mut Vec::new());
-        patterns.extend(cfg.custom_rules.iter().map(|rule| rule.pattern.clone()));
-        MetaRegex::builder()
-            .syntax(syntax::Config::new().unicode(false))
-            .build_many(&patterns)
-            .unwrap()
+    /// One regex for the built-in rules and one for the custom ones.
+    fn plain_regexes(cfg: &PiiConfig) -> [MetaRegex; 2] {
+        let mut builtin = Vec::new();
+        collect_builtin_pii_rules(cfg, &mut builtin, &mut Vec::new());
+        let custom = cfg.custom_rules.iter().map(|rule| rule.pattern.clone());
+        [builtin, custom.collect()].map(|patterns: Vec<String>| {
+            MetaRegex::builder()
+                .syntax(syntax::Config::new().unicode(false))
+                .build_many(&patterns)
+                .unwrap()
+        })
     }
 
-    fn redact_reference_full(fw: &PiiFirewall, regex: &MetaRegex, input: &[u8]) -> (u8, Vec<u8>) {
+    /// The letters and digits of each JSON escape replaced, so that they are in no word.
+    fn without_escapes(input: &[u8]) -> Vec<u8> {
+        let mut out = input.to_vec();
+        for at in 0..input.len() {
+            if let Some(len) = escape_len(&input[at..]) {
+                out[at + 1..at + len].fill(b'!');
+            }
+        }
+        out
+    }
+
+    fn redact_reference_full(
+        fw: &PiiFirewall,
+        [builtin, custom]: &[MetaRegex; 2],
+        input: &[u8],
+    ) -> (u8, Vec<u8>) {
         let mut out = Vec::new();
         let (mut cursor, mut last_copied, mut count) = (0, 0, 0);
+        let plain = without_escapes(input);
         while cursor < input.len() {
-            let Some(m) = regex.find(Input::new(input).span(cursor..input.len())) else {
+            let first = builtin
+                .find(Input::new(&plain).span(cursor..input.len()))
+                .map(|m| (m.start(), m.pattern().as_usize(), m.end()));
+            let first_custom = custom
+                .find(Input::new(input).span(cursor..input.len()))
+                .map(|m| {
+                    let rule = builtin.pattern_len() + m.pattern().as_usize();
+                    (m.start(), rule, m.end())
+                });
+            let Some((start, rule, end)) = first.into_iter().chain(first_custom).min() else {
                 break;
             };
-            let (start, end) = (m.start(), m.end());
-            let rule = &fw.rules[m.pattern().as_usize()];
+            let rule = &fw.rules[rule];
             let matched = &input[start..end];
             let valid = match rule.validator {
                 PostValidator::None => true,
@@ -3515,7 +3689,7 @@ mod tests {
 
         for cfg in &configs {
             let fw = PiiFirewall::compile(cfg).unwrap();
-            let regex = one_regex(cfg);
+            let regex = plain_regexes(cfg);
             let mut cache = fw.new_cache();
             for sample in &corpus {
                 let expected = redact_reference_full(&fw, &regex, sample);
@@ -3550,6 +3724,8 @@ mod tests {
                     proptest::prelude::Just(b"10.0.1.25".to_vec()),
                     proptest::prelude::Just(b"+1-415-555-0199".to_vec()),
                     proptest::prelude::Just(b"@.-_ ".to_vec()),
+                    proptest::prelude::Just(b"\\n".to_vec()),
+                    proptest::prelude::Just(b"\\u00a0".to_vec()),
                 ],
                 1..8,
             ),
@@ -3573,7 +3749,7 @@ mod tests {
             };
             let fw = PiiFirewall::compile(&cfg).unwrap();
             let mut cache = fw.new_cache();
-            let expected = redact_reference_full(&fw, &one_regex(&cfg), &input);
+            let expected = redact_reference_full(&fw, &plain_regexes(&cfg), &input);
             let actual = redact_fast_cached(&fw, &mut cache, &input);
             proptest::prop_assert_eq!(actual, expected);
         }

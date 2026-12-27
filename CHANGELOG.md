@@ -36,6 +36,10 @@ All notable changes to **Hallow** are documented in this file.
 - **Very long lines:** A line of more than 1 MB stopped its file for good. It is now sent in parts.
 - **Reload:** After a change to `[sources.files]`, some logs could be sent twice, and without a `checkpoint_path` all files were read again. The new settings now go on where the old ones stopped.
 
+### Fixed (Masking in JSON Logs)
+- **Values right after a JSON escape are masked (`src/pii.rs`):** In a JSON log, a card number, key or other value directly after `\n`, `\t` or an escape such as `\u003c` was not masked. An e-mail address there was masked together with the letter of the escape, which left JSON that cannot be read.
+- **Names and numbers inside lists and maps (`src/pii.rs`):** In OTLP resource attributes, only the text values inside a list or map were masked. Names and numbers there are now masked too.
+
 ### Fixed (Fields of a Log)
 - **Splunk, ClickHouse and webhooks now get all fields of a log:** Only time, severity, service and text were sent. The host, file, pod, trace ids, all other fields, and the count of folded logs (`hallow.dedup.count`) were lost without a warning.
   - `splunk_hec`: in `fields`, and the host also in `host`.
