@@ -3320,4 +3320,160 @@ mod tests {
 
         let _ = std::fs::remove_dir_all(&dir);
     }
+
+    #[tokio::test]
+    #[allow(clippy::too_many_lines)]
+    async fn cold_upload_spool_event_counter_and_pii_state_cover_edge_cases() {
+        // 1. Signal kind parsing & full policy parsing
+        assert_eq!(
+            ColdSignalKind::from_str("traces"),
+            Some(ColdSignalKind::Traces)
+        );
+        assert_eq!(ColdSignalKind::from_str("logs"), Some(ColdSignalKind::Logs));
+        assert_eq!(
+            ColdSignalKind::from_str("metrics"),
+            Some(ColdSignalKind::Metrics)
+        );
+        assert_eq!(ColdSignalKind::from_str("unknown"), None);
+        assert_eq!(ColdFullPolicy::from_str("drop"), ColdFullPolicy::Drop);
+        assert_eq!(ColdFullPolicy::from_str("block"), ColdFullPolicy::Block);
+
+        // 2. Wire event counter across empty, valid traces/logs/metrics, and malformed inputs
+        assert_eq!(count_cold_wire_events(ColdSignalKind::Traces, b""), 0);
+        assert_eq!(
+            count_cold_wire_events(ColdSignalKind::Traces, b"\xff\xff"),
+            1
+        );
+        assert_eq!(count_cold_wire_events(ColdSignalKind::Logs, b"\xff\xff"), 1);
+        let metrics_wire = build_full_metrics_request("svc-m", 1_736_935_200_000_000_000);
+        assert_eq!(
+            count_cold_wire_events(ColdSignalKind::Metrics, &metrics_wire),
+            10
+        );
+        assert_eq!(count_otlp_metric_datapoints(b"\x08\x01\x12\x01\xff"), 0);
+        assert_eq!(count_metric_msg_points(b"\x08\x01\x2a\x02\x08\x01"), 0);
+
+        // 3. ColdUploadSpool lifecycle: save, budget enforcement, overflow, reopen, bad/orphan meta
+        let dir = fresh_cold_temp_dir("spool-unit");
+        let mut sp = ColdUploadSpool::open(dir.clone(), 64 * 1024).unwrap();
+        assert!(!sp.is_full());
+        assert!(sp.peek_oldest().is_none());
+        let data = vec![b'P'; 40 * 1024];
+        let b1 = sp
+            .save(
+                "traces/a.parquet",
+                ColdSignalKind::Traces,
+                5,
+                100,
+                &data,
+                false,
+            )
+            .unwrap();
+        assert_eq!(b1, 40 * 1024);
+        // Second 40 KiB exceeds 64 KiB budget when allow_overflow=false, succeeds when true.
+        assert!(
+            sp.save("logs/b.parquet", ColdSignalKind::Logs, 3, 80, &data, false)
+                .is_err()
+        );
+        let b2 = sp
+            .save("logs/b.parquet", ColdSignalKind::Logs, 3, 80, &data, true)
+            .unwrap();
+        assert_eq!(b2, 80 * 1024);
+        assert!(sp.is_full());
+
+        // Plant non-meta, invalid-id, orphan meta (missing .parquet), and corrupt meta files
+        fs::write(dir.join("ignore.txt"), b"x").unwrap();
+        fs::write(dir.join("cold-notanid.meta"), b"k\ntraces\n1\n1\n").unwrap();
+        fs::write(dir.join("cold-0000000000000099.meta"), b"k\ntraces\n1\n1\n").unwrap();
+        fs::write(dir.join("cold-0000000000000088.parquet"), b"pq").unwrap();
+        fs::write(
+            dir.join("cold-0000000000000088.meta"),
+            b"k\nbadkind\n1\n1\n",
+        )
+        .unwrap();
+
+        let mut reopened = ColdUploadSpool::open(dir.clone(), 64 * 1024).unwrap();
+        assert!(reopened.is_full());
+        assert!(!dir.join("cold-0000000000000099.meta").exists());
+        let (first_meta, first_pq) = reopened.peek_oldest().unwrap();
+        assert_eq!(first_meta.key, "traces/a.parquet");
+        assert!(first_pq.is_file());
+        let rem = reopened.remove(first_meta.id);
+        assert_eq!(rem, 40 * 1024);
+        assert!(!reopened.is_full());
+
+        // 4. ColdPiiState raw vs disabled vs enabled + live watch refresh
+        let fw_off = Arc::new(PiiFirewall::compile(&crate::pii::PiiConfig::default()).unwrap());
+        let (pii_tx, pii_rx) = watch::channel(Arc::clone(&fw_off));
+        let mut raw_state = ColdPiiState::new(true, Some(pii_rx.clone()));
+        assert_eq!(
+            raw_state
+                .mask_wire(ColdSignalKind::Logs, b"a@b.com")
+                .as_ref(),
+            b"a@b.com"
+        );
+        let mut pii_state = ColdPiiState::new(false, Some(pii_rx));
+        assert_eq!(
+            pii_state
+                .mask_wire(ColdSignalKind::Logs, b"alice@example.com")
+                .as_ref(),
+            b"alice@example.com"
+        );
+        let pii_cfg = crate::pii::PiiConfig {
+            enabled: true,
+            ..Default::default()
+        };
+        let fw_on = Arc::new(PiiFirewall::compile(&pii_cfg).unwrap());
+        let _ = pii_tx.send(fw_on);
+        let _ = pii_state.mask_wire(ColdSignalKind::Traces, &[]);
+        let _ = pii_state.mask_wire(ColdSignalKind::Metrics, &metrics_wire);
+
+        // 5. ColdTapHandle policy/reserve helpers & ColdTapReservation Debug impl
+        let spool_dir = fresh_cold_temp_dir("spool-full-handle");
+        let mut pre = ColdUploadSpool::open(spool_dir.clone(), 64 * 1024).unwrap();
+        pre.save(
+            "traces/full.parquet",
+            ColdSignalKind::Traces,
+            2,
+            10,
+            &vec![1u8; 70 * 1024],
+            true,
+        )
+        .unwrap();
+        let cfg = ColdTapConfig {
+            enabled: true,
+            destination: format!("file://{}", dir.display()),
+            spool_dir: spool_dir.to_string_lossy().into_owned(),
+            spool_max_bytes: ByteSize::bytes(64 * 1024),
+            on_backpressure: "block".to_owned(),
+            ..Default::default()
+        };
+        let (h, w) = spawn_cold_tap(cfg).unwrap();
+        assert!(h.is_blocking());
+        assert_eq!(h.full_policy(), ColdFullPolicy::Block);
+        // Spool starts full in block mode -> enqueue returns false with spool_full reason
+        assert!(!h.try_enqueue(Bytes::from_static(b"x")));
+        assert!(h.try_reserve_traces(8).is_none());
+        assert!(h.try_reserve_logs(8).is_none());
+        drop(h);
+        w.await.unwrap();
+
+        let ok_cfg = ColdTapConfig {
+            enabled: true,
+            destination: format!("file://{}", dir.display()),
+            on_backpressure: "drop".to_owned(),
+            ..Default::default()
+        };
+        let (h2, w2) = spawn_cold_tap(ok_cfg).unwrap();
+        assert!(!h2.is_blocking());
+        assert_eq!(h2.full_policy(), ColdFullPolicy::Drop);
+        let res = h2.try_reserve_logs(8).unwrap();
+        assert!(format!("{res:?}").contains("ColdTapReservation"));
+        drop(res);
+        drop(h2);
+        w2.await.unwrap();
+
+        let _ = fs::remove_dir_all(&dir);
+        let _ = fs::remove_dir_all(&spool_dir);
+    }
 }
