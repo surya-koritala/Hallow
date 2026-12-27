@@ -4,7 +4,7 @@
 use crate::byte_marks::ByteMarks;
 use crate::config::ServerTlsConfig;
 use crate::direct_path::{
-    DirectBatchSession, DirectLogContext, DirectLogState, LogText, ReadyDirectBatch,
+    DirectBatchSession, DirectLogContext, DirectLogState, LogCounts, LogText, ReadyDirectBatch,
 };
 use crate::io_uring_transport::{
     IoUringConfig, IoUringMetrics, TcpChunkEvent, TcpStreamHandler, TransportBackend,
@@ -942,7 +942,7 @@ fn spawn_tcp_loop(
 /// and without those they are counted as dropped.
 async fn deliver_direct_batches(
     ready: &mut Vec<ReadyDirectBatch>,
-    input_records: u64,
+    logs: LogCounts,
     state: &DirectLogState,
     source_metrics: &Arc<SourceMetrics>,
     runtime_metrics: &Arc<crate::server::RuntimeMetrics>,
@@ -950,8 +950,8 @@ async fn deliver_direct_batches(
 ) {
     source_metrics
         .syslog_events
-        .fetch_add(input_records, Ordering::Relaxed);
-    hand_over_direct_batches(ready, input_records, state, runtime_metrics, shutdown_rx).await;
+        .fetch_add(logs.received, Ordering::Relaxed);
+    hand_over_direct_batches(ready, logs, state, runtime_metrics, shutdown_rx).await;
     persist_direct_batches(ready, state).await;
 }
 
@@ -1084,7 +1084,7 @@ async fn read_syslog_stream<S>(
                                 );
                             });
                             if !pending_direct.is_empty() {
-                                let recs = sess.take_input_records(dstate);
+                                let recs = sess.take_counts(dstate);
                                 deliver_direct_batches(
                                     &mut pending_direct,
                                     recs,

@@ -603,6 +603,16 @@ impl RuntimeMetrics {
         m
     }
 
+    /// Count logs that took the direct path. Like on the standard path, those that a pipeline
+    /// dropped only count in its own metrics.
+    pub(crate) fn count_direct_logs(&self, logs: crate::direct_path::LogCounts) {
+        if logs.sent > 0 {
+            for total in [&self.logs_ingested, &self.logs_emitted_immediate] {
+                total.fetch_add(logs.sent, Ordering::Relaxed);
+            }
+        }
+    }
+
     fn sync_log_shard(&self, shard_idx: usize, prev: &mut LogFolderStats, cur: &LogFolderStats) {
         let add = |atom: &AtomicU64, c: u64, p: u64| {
             let d = c.saturating_sub(p);
@@ -1354,15 +1364,16 @@ impl ConfigReloader {
             .store(next.logs.enabled, Ordering::Relaxed);
         let _ = self.logs_tx.send(next.logs.clone());
         let _ = self.cold_pii_tx.send(Arc::clone(&next_transform.pii));
-        let next_pii_for_direct = Arc::clone(&next_transform.pii);
-        let _ = self.transform_tx.send(next_transform);
+        let _ = self.transform_tx.send(Arc::clone(&next_transform));
         self.cardinality.reload(&next.cardinality);
         let replaced_router = next_destinations_router
             .map(|new_router| self.destinations_tx.send_replace(new_router));
         let active_router = Arc::clone(&*self.destinations_tx.borrow());
         let next_direct = Arc::new(DirectLogState::build(
             &next,
-            next_pii_for_direct,
+            Arc::clone(&next_transform.pii),
+            Arc::clone(&next_transform.pipelines),
+            Arc::clone(&next_transform.lookups),
             active_router,
         ));
         self.metrics
@@ -2476,9 +2487,12 @@ async fn start_with_config_path_inner(
     let k8s_sd_rx = transform_rx.clone();
     let k8s_pods_cb: crate::sources::K8sPodSnapshotFn =
         Arc::new(move || k8s_sd_rx.borrow().lookups.k8s_pod_records());
+    let transform = Arc::clone(&transform_rx.borrow());
     let initial_direct = Arc::new(DirectLogState::build(
         &cfg,
-        Arc::clone(&transform_rx.borrow().pii),
+        Arc::clone(&transform.pii),
+        Arc::clone(&transform.pipelines),
+        Arc::clone(&transform.lookups),
         Arc::clone(&destinations),
     ));
     metrics
@@ -3079,7 +3093,7 @@ impl LogShardTransformCtx {
     }
 }
 
-fn append_otlp_attr_kv(
+pub(crate) fn append_otlp_attr_kv(
     field_num: u32,
     key: &[u8],
     val: FieldValue,
@@ -3172,7 +3186,7 @@ fn encode_transformed_log_record(
 }
 
 /// With `masking`, what is inside a list, map or bytes is masked before it becomes one text.
-fn load_otlp_log_attrs_into_tape(
+pub(crate) fn load_otlp_log_attrs_into_tape(
     raw_log_record: &[u8],
     tape: &mut EventTape,
     ev_idx: usize,
@@ -3407,11 +3421,16 @@ fn process_log_shard_batch(
     }
 }
 
-/// What a log worker makes of `payload` with nothing on but masking.
+/// What a log worker makes of `payload` with nothing on but masking and pipelines.
 #[cfg(test)]
-pub(crate) fn run_log_worker(payload: Bytes, pii: &Arc<PiiFirewall>) -> Bytes {
+pub(crate) fn run_log_worker(
+    payload: Bytes,
+    pii: &Arc<PiiFirewall>,
+    pipelines: crate::pipeline::PipelinesConfig,
+) -> Bytes {
     let mut cfg = HallowConfig::default();
     cfg.logs.enabled = false;
+    cfg.pipelines = pipelines;
     let mut snap = LiveTransformSnapshot::build(&cfg).unwrap();
     Arc::get_mut(&mut snap).unwrap().pii = Arc::clone(pii);
     let mut framer = LogBatchFramer::new(usize::MAX);
@@ -3430,8 +3449,8 @@ pub(crate) fn run_log_worker(payload: Bytes, pii: &Arc<PiiFirewall>) -> Bytes {
         &RuntimeMetrics::with_shards(1),
     );
     out.extend(framer.take_batch());
-    assert_eq!(out.len(), 1);
-    out.remove(0).0
+    assert!(out.len() < 2);
+    out.pop().map_or_else(Bytes::new, |(logs, _)| logs)
 }
 
 #[allow(clippy::too_many_arguments, clippy::too_many_lines)]

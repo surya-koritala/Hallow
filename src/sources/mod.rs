@@ -978,23 +978,16 @@ pub(crate) async fn send_logs_blocking_until_shutdown(
     }
 }
 
-/// Count `input_records` and hand the batches to their destinations. Those that find no room within
+/// Count the logs and hand the batches to their destinations. Those that find no room within
 /// [`TCP_SHUTDOWN_DRAIN_TIMEOUT`] after a shutdown began stay in `ready`.
 pub(crate) async fn hand_over_direct_batches(
     ready: &mut Vec<crate::direct_path::ReadyDirectBatch>,
-    input_records: u64,
+    logs: crate::direct_path::LogCounts,
     state: &crate::direct_path::DirectLogState,
     metrics: &crate::server::RuntimeMetrics,
     shutdown_rx: &watch::Receiver<bool>,
 ) {
-    if input_records > 0 {
-        metrics
-            .logs_ingested
-            .fetch_add(input_records, Ordering::Relaxed);
-        metrics
-            .logs_emitted_immediate
-            .fetch_add(input_records, Ordering::Relaxed);
-    }
+    metrics.count_direct_logs(logs);
     metrics
         .requests_accepted
         .fetch_add(ready.len() as u64, Ordering::Relaxed);

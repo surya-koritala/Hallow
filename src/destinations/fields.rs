@@ -4,6 +4,7 @@
 use super::{DestinationConfig, DestinationKind, utf8_lossy};
 use crate::direct_path::push_json_bytes_lossy;
 use crate::stateful::encode_ch_string;
+use crate::tape::{EventTape, FieldValue};
 use crate::wire::{
     LogRecordView, encode_varint, read_fixed64, read_len_delimited, read_tag, read_varint,
     skip_field,
@@ -21,8 +22,12 @@ pub(crate) struct LogFields<'a> {
     pub syslog: Option<&'a SyslogHeader<'a>>,
     /// An OTLP `LogRecord`, or only its attributes.
     pub record: &'a [u8],
+    /// What a pipeline made of the above (without the ids). It is masked already.
+    pub tape: Option<(&'a EventTape, usize)>,
     /// An OTLP `Resource`, which is masked as a whole.
     pub resource: &'a [u8],
+    /// When the log was seen, for one without a time of its own.
+    pub observed_ns: u64,
 }
 
 /// The value of a field.
@@ -33,6 +38,8 @@ pub(crate) enum Value<'a> {
     Text(&'a [u8]),
     /// An OTLP `AnyValue`.
     Any(&'a [u8]),
+    /// From a pipeline, masked already.
+    Tape(&'a EventTape, FieldValue),
 }
 
 impl<'a> Value<'a> {
@@ -41,6 +48,14 @@ impl<'a> Value<'a> {
         match self {
             Self::Safe(text) | Self::Text(text) => Cow::Borrowed(text),
             Self::Any(value) => value_text(value),
+            Self::Tape(tape, value) => match value {
+                FieldValue::Str(text) => Cow::Borrowed(tape.slice(text)),
+                FieldValue::Int(number) => Cow::Owned(number.to_string().into_bytes()),
+                FieldValue::Float(number) => Cow::Owned(number.to_string().into_bytes()),
+                FieldValue::Bool(true) => Cow::Borrowed(b"true"),
+                FieldValue::Bool(false) => Cow::Borrowed(b"false"),
+                FieldValue::Null => Cow::Borrowed(&[]),
+            },
         }
     }
 }
@@ -113,6 +128,7 @@ impl<'a> LogFields<'a> {
             span_id: log.span_id,
             record: log.raw_attributes,
             resource: log.raw_resource,
+            observed_ns: log.observed_time_unix_nano,
             ..Default::default()
         }
     }
@@ -131,11 +147,27 @@ impl<'a> LogFields<'a> {
                 f(name, Value::Any(value));
             }
         });
+        for (name, value) in self.of_tape() {
+            if !self.has_id(name) {
+                f(name, value);
+            }
+        }
         for_each_resource_attribute(self.resource, |name, value| {
             if !self.has_id(name) && !self.has_own(name) {
                 f(name, Value::Safe(&value_text(value)));
             }
         });
+    }
+
+    /// The fields on the tape.
+    pub(crate) fn of_tape(&self) -> impl Iterator<Item = (&'a [u8], Value<'a>)> {
+        self.tape
+            .into_iter()
+            .flat_map(|(tape, event)| {
+                tape.iter_fields(event)
+                    .map(move |(name, value)| (name, Value::Tape(tape, value)))
+            })
+            .filter(|(_, value)| !matches!(value, Value::Tape(_, FieldValue::Null)))
     }
 
     #[inline]
@@ -157,7 +189,7 @@ impl<'a> LogFields<'a> {
         };
         let in_list = self.list.iter().map(|&(name, id)| (name, Value::Text(id)));
         let mut found = in_list
-            .into_iter()
+            .chain(self.of_tape())
             .find(|&(name, id)| is_event_id(name, id));
         if found.is_none() {
             for_each_attribute(self.record, RECORD_ATTRIBUTES, |name, value| {
@@ -174,7 +206,8 @@ impl<'a> LogFields<'a> {
     }
 
     fn has_own(&self, name: &[u8]) -> bool {
-        let mut found = self.list.iter().any(|(n, _)| *n == name);
+        let mut found =
+            self.list.iter().any(|(n, _)| *n == name) || self.of_tape().any(|(n, _)| n == name);
         if let Some(header) = self.syslog {
             header.for_each(|n, _| found |= n == name);
         }
@@ -188,6 +221,9 @@ impl<'a> LogFields<'a> {
         for_each_attribute(self.record, RECORD_ATTRIBUTES, |name, _| {
             repeats |= matches!(name, b"trace_id" | b"span_id");
         });
+        for (name, _) in self.of_tape() {
+            repeats |= matches!(name, b"trace_id" | b"span_id");
+        }
         for_each_resource_attribute(self.resource, |name, _| {
             repeats |= matches!(name, b"trace_id" | b"span_id") || self.has_own(name);
         });

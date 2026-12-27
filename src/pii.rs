@@ -764,7 +764,7 @@ impl PiiFirewall {
         cache: &mut PiiCache,
     ) -> Option<Cow<'a, [u8]>> {
         match value {
-            Value::Safe(text) => Some(Cow::Borrowed(text)),
+            Value::Safe(_) | Value::Tape(..) => Some(value.text()),
             Value::Text(text) => self.mask_field(key, text, cache),
             Value::Any(any) if is_number(any) => Some(value_text(any)),
             Value::Any(any) => match self.mask_inside(key, any, cache)? {

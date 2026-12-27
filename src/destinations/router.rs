@@ -556,23 +556,15 @@ impl OpenBatch {
 }
 
 pub(crate) fn next_batch_uid() -> u64 {
-    static NEXT_UID: AtomicU64 = AtomicU64::new(0);
-    let boot = NEXT_UID.load(Ordering::Relaxed);
-    if boot == 0 {
-        let mut seed_bytes = [0u8; 8];
-        let seed =
-            if ring::rand::SecureRandom::fill(&ring::rand::SystemRandom::new(), &mut seed_bytes)
-                .is_ok()
-            {
-                u64::from_le_bytes(seed_bytes) & 0x7FFF_FFFF_FFFF_0000
-            } else {
-                unix_now_ns() & 0x7FFF_FFFF_FFFF_0000
-            }
-            .max(1 << 16);
-        let _ = NEXT_UID.compare_exchange(0, seed, Ordering::AcqRel, Ordering::Relaxed);
+    static FALLBACK: AtomicU64 = AtomicU64::new(0);
+    let mut id = [0u8; 8];
+    let random = ring::rand::SystemRandom::new();
+    if ring::rand::SecureRandom::fill(&random, &mut id).is_err() {
+        id = unix_now_ns()
+            .wrapping_add(FALLBACK.fetch_add(1, Ordering::Relaxed))
+            .to_le_bytes();
     }
-    let val = NEXT_UID.fetch_add(1, Ordering::Relaxed).wrapping_add(1);
-    if val == 0 { 1 } else { val }
+    u64::from_le_bytes(id).max(1)
 }
 
 /// Bounded on-disk quarantine folder for permanent client rejections (`400`/`413`/`422`)

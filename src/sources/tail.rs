@@ -23,6 +23,7 @@ use crate::tape::MultilineAssembler;
 use bytes::Bytes;
 use memchr::memrchr;
 use serde::Deserialize;
+use std::borrow::Cow;
 use std::collections::HashMap;
 use std::fmt::Write as _;
 use std::fs::{File, Metadata};
@@ -805,7 +806,8 @@ impl Reader {
 /// The streams of container logs. Other files have none.
 const STREAMS: [&str; 3] = ["", "stdout", "stderr"];
 
-/// The attributes of a file's logs as OTLP has them, masked, for each of [`STREAMS`].
+/// The attributes of a file's logs as OTLP has them, for each of [`STREAMS`]. They are masked,
+/// unless there are pipelines: those want to see them as they are.
 #[derive(Debug, Default)]
 struct EncodedAttributes {
     origin: Option<Arc<Origin>>,
@@ -817,8 +819,13 @@ impl EncodedAttributes {
         let mut cache = state.pii.new_cache();
         let mut out = Vec::with_capacity(384);
         for (key, value) in origin.attributes(stream) {
+            let value = if state.has_pipelines() {
+                Some(Cow::Borrowed(value))
+            } else {
+                state.pii.mask_field(key, value, &mut cache)
+            };
             if !key.is_empty()
-                && let Some(value) = state.pii.mask_field(key, value, &mut cache)
+                && let Some(value) = value
             {
                 append_attribute(6, key, &value, &mut out);
             }
@@ -1163,8 +1170,9 @@ impl Worker {
                 ..
             } => {
                 let Some(ctx) = &shared.direct else { return };
-                let logs = session.take_input_records(state);
-                shared.metrics.file_lines.fetch_add(logs, Ordering::Relaxed);
+                let logs = session.take_counts(state);
+                let lines = &shared.metrics.file_lines;
+                lines.fetch_add(logs.received, Ordering::Relaxed);
                 let metrics = &ctx.runtime_metrics;
                 hand_over_direct_batches(ready, logs, state, metrics, &shared.shutdown_rx).await;
                 if ready.is_empty() {

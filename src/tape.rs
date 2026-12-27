@@ -182,6 +182,35 @@ impl EventTape {
         idx
     }
 
+    /// Append a copy of an event, which shares the texts of the first one.
+    pub fn push_copy(&mut self, event_idx: usize) -> Option<usize> {
+        let ev = *self.events.get(event_idx)?;
+        let field_start = u32::try_from(self.fields.len()).ok()?;
+        let start = ev.field_start as usize;
+        let end = start
+            .saturating_add(ev.field_len as usize)
+            .min(self.fields.len());
+        let mut field_len = 0;
+        for idx in start..end {
+            let field = self.fields[idx];
+            if field.active {
+                self.fields.push(field);
+                field_len += 1;
+            }
+        }
+        self.events.push(TapeEvent {
+            field_start,
+            field_len,
+            ..ev
+        });
+        Some(self.events.len() - 1)
+    }
+
+    /// The first event from `from` on that was not dropped.
+    pub fn first_kept(&self, from: usize) -> Option<usize> {
+        (from..self.events.len()).find(|&idx| !self.events[idx].dropped)
+    }
+
     /// Immutable view of an event by index.
     #[inline]
     pub fn event(&self, idx: usize) -> Option<&TapeEvent> {
