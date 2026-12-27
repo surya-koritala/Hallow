@@ -6211,8 +6211,21 @@ fn outside_runtime() -> bool {
     tokio::runtime::Handle::try_current().is_err()
 }
 
+/// Searches of local files that run at the same time. Each one uses all cores.
+static LOCAL_SEARCHES: Semaphore = Semaphore::const_new(8);
+
 /// Run a future on this thread.
 fn block_on<T>(future: impl Future<Output = T>) -> T {
+    let mut future = std::pin::pin!(future);
+    loop {
+        if let Some(out) = block_on_while(future.as_mut(), || true) {
+            return out;
+        }
+    }
+}
+
+/// Run a future on this thread, but give up when it pauses and `wanted` says no.
+fn block_on_while<T>(future: impl Future<Output = T>, wanted: impl Fn() -> bool) -> Option<T> {
     struct Unpark(std::thread::Thread);
     impl std::task::Wake for Unpark {
         fn wake(self: Arc<Self>) {
@@ -6222,12 +6235,13 @@ fn block_on<T>(future: impl Future<Output = T>) -> T {
     let waker = Arc::new(Unpark(std::thread::current())).into();
     let mut cx = std::task::Context::from_waker(&waker);
     let mut future = std::pin::pin!(future);
-    loop {
+    while wanted() {
         if let std::task::Poll::Ready(out) = future.as_mut().poll(&mut cx) {
-            return out;
+            return Some(out);
         }
         std::thread::park();
     }
+    None
 }
 
 /// The files of a local search. Several threads scan them, one takes the results in order.
@@ -6357,6 +6371,7 @@ async fn run_concurrent_search_over_objects(
             }
         }
         while let Some(outcome) = scans.0.take_next() {
+            tokio::task::yield_now().await; // (a search that nobody waits for ends here)
             fold_file_outcome(
                 &ctx,
                 outcome,
@@ -6480,11 +6495,20 @@ async fn execute_search_inner(
     }
     // Local files are searched on threads outside the async runtime. To hand every read and every
     // decode to its blocking threads and back takes longer than the work itself.
+    let permit = LOCAL_SEARCHES.acquire().await;
+    let permit = permit.map_err(|_| "search is shutting down".to_owned())?;
     let (req, cfg) = (req.clone(), cfg.clone());
     let (tx, rx) = tokio::sync::oneshot::channel();
     std::thread::Builder::new()
         .name("hallow-search".to_owned())
-        .spawn(move || tx.send(block_on(search_source(&req, &cfg, None))).ok())
+        .spawn(move || {
+            let _permit = permit;
+            // (nobody waits for the result of a search that was given up)
+            let report = block_on_while(search_source(&req, &cfg, None), || !tx.is_closed());
+            if let Some(report) = report {
+                let _ = tx.send(report);
+            }
+        })
         .map_err(|e| format!("search thread did not start: {e}"))?;
     rx.await
         .map_err(|_| "search thread stopped early".to_owned())?
@@ -6752,6 +6776,7 @@ async fn list_by_folder(
     let mut out = Listing::default();
     let mut dirs = vec![(!prefix.is_empty()).then(|| ObjPath::from(prefix))];
     while !dirs.is_empty() {
+        tokio::task::yield_now().await; // (a search that nobody waits for ends here)
         let next = dirs.split_off(dirs.len().saturating_sub(at_once.max(1)));
         for (dir, listed) in list_dirs(store, next).await {
             let listed = match listed {
@@ -10881,6 +10906,26 @@ mod tests {
         ) -> object_store::Result<()> {
             self.inner.copy_opts(from, to, options).await
         }
+    }
+
+    #[test]
+    fn a_search_that_nobody_waits_for_ends_at_the_next_pause() {
+        let pauses = AtomicUsize::new(0);
+        let endless = async {
+            loop {
+                pauses.fetch_add(1, Ordering::SeqCst);
+                tokio::task::yield_now().await;
+            }
+        };
+        let out: Option<()> = block_on_while(endless, || pauses.load(Ordering::SeqCst) < 3);
+        assert!(out.is_none());
+        assert_eq!(
+            block_on(async {
+                tokio::task::yield_now().await;
+                7
+            }),
+            7
+        );
     }
 
     #[tokio::test]

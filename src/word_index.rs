@@ -17,7 +17,7 @@
 
 use crate::search_index::TrigramSet;
 use std::collections::HashSet;
-use std::hash::{BuildHasherDefault, Hasher};
+use std::hash::{BuildHasher, Hasher, RandomState};
 use std::ops::Range;
 
 /// Parquet key/value metadata key that says where the index is and how it is laid out.
@@ -98,27 +98,51 @@ pub fn service_key(name: &[u8]) -> u64 {
     finish_hash(name.iter().fold(!HASH_SEED, step))
 }
 
-/// The words are already hashed, so the set uses them as they are.
-#[derive(Default)]
-struct Hashed(u64);
+/// The words are already hashed, but anyone can work out that hash. A secret number is mixed in, so
+/// that nobody can write logs whose words all end up in one place of the set.
+#[derive(Clone)]
+struct Secret(u64);
 
-impl Hasher for Hashed {
+impl BuildHasher for Secret {
+    type Hasher = Self;
+    fn build_hasher(&self) -> Self {
+        self.clone()
+    }
+}
+
+impl Hasher for Secret {
     fn finish(&self) -> u64 {
         self.0
     }
     fn write(&mut self, _: &[u8]) {}
     fn write_u64(&mut self, v: u64) {
-        self.0 = v;
+        let product = u128::from(v ^ self.0) * 0x9E37_79B9_7F4A_7C15;
+        #[allow(clippy::cast_possible_truncation)]
+        let (low, high) = (product as u64, (product >> 64) as u64);
+        self.0 = low ^ high;
     }
 }
 
-type WordSet = HashSet<u64, BuildHasherDefault<Hashed>>;
+type WordSet = HashSet<u64, Secret>;
+
+/// A chunk with this many different words is not indexed: every search looks into it.
+const MOST_WORDS: usize = 1 << 18;
 
 /// Collects the words of a file, row by row.
-#[derive(Default)]
 pub struct WordIndexBuilder {
     chunks: Vec<WordSet>,
     rows: usize,
+    secret: Secret,
+}
+
+impl Default for WordIndexBuilder {
+    fn default() -> Self {
+        Self {
+            chunks: Vec::new(),
+            rows: 0,
+            secret: Secret(RandomState::new().hash_one(0)),
+        }
+    }
 }
 
 impl std::fmt::Debug for WordIndexBuilder {
@@ -133,14 +157,17 @@ impl WordIndexBuilder {
     /// Start the next row. Every row of the file has to be started, also an empty one.
     pub fn next_row(&mut self) {
         if self.rows.is_multiple_of(CHUNK_ROWS) {
-            self.chunks.push(WordSet::default());
+            let words = WordSet::with_hasher(self.secret.clone());
+            self.chunks.push(words);
         }
         self.rows += 1;
     }
 
     /// Add a key to the current row.
     pub fn add_key(&mut self, key: u64) {
-        if let Some(words) = self.chunks.last_mut() {
+        if let Some(words) = self.chunks.last_mut()
+            && words.len() < MOST_WORDS
+        {
             words.insert(key);
         }
     }
@@ -149,7 +176,7 @@ impl WordIndexBuilder {
     pub fn add_text(&mut self, text: &[u8], trigrams: &mut TrigramSet) {
         if let Some(words) = self.chunks.last_mut() {
             for_each_word_end(text, |h, end| {
-                if words.insert(h) {
+                if words.len() >= MOST_WORDS || words.insert(h) {
                     trigrams.add_word_before(text, end);
                 }
             });
@@ -158,7 +185,13 @@ impl WordIndexBuilder {
 
     /// Build the index bytes. `None` when the file has no words.
     pub fn finish(self) -> Option<(Vec<u8>, WordIndexLayout)> {
-        let most = self.chunks.iter().map(HashSet::len).max().unwrap_or(0);
+        // Every chunk gets as much space as the largest one. So that a few large chunks cannot blow
+        // up the index, those far above the average are not indexed.
+        let total: usize = self.chunks.iter().map(HashSet::len).sum();
+        let limit = (4 * total).max(1 << 20) / self.chunks.len().max(1);
+        let limit = limit.min(MOST_WORDS - 1);
+        let sizes = self.chunks.iter().map(HashSet::len);
+        let most = sizes.filter(|&n| n <= limit).max().unwrap_or(0);
         if most == 0 {
             return None;
         }
@@ -172,6 +205,9 @@ impl WordIndexBuilder {
         let mut out = vec![0u8; layout.byte_len()?];
         let mut rows = vec![0u64; layout.segments as usize * WINDOW];
         for (chunk, words) in self.chunks.iter().enumerate() {
+            if words.len() > limit {
+                continue; // (all zeros is a "maybe" for every word)
+            }
             rows.fill(0);
             for &key in words {
                 let (at, picks) = layout.slots_of(key);
@@ -387,6 +423,32 @@ mod tests {
         assert_eq!(words("GET /api/v1 id=Ab_9"), words("get.api.v1.ID.ab_9"));
         assert_eq!(words("caf\u{e9}7"), words("caf 7"));
         assert!(words(" =/-.\n").is_empty());
+    }
+
+    #[test]
+    fn a_chunk_with_far_more_words_is_always_searched_and_does_not_grow_the_index() {
+        let mut b = WordIndexBuilder::default();
+        for chunk in 0..100u64 {
+            for row in 0..CHUNK_ROWS as u64 {
+                b.next_row();
+                b.add_key(finish_hash(chunk * 10_000 + row));
+                if chunk == 7 {
+                    (0..200).for_each(|i| b.add_key(finish_hash((row * 200 + i) << 32)));
+                }
+            }
+        }
+        assert_eq!(b.chunks[7].len(), MOST_WORDS);
+        let (bytes, layout) = b.finish().unwrap();
+        assert!(bytes.len() < 100 * CHUNK_ROWS * 3, "{}", bytes.len());
+        for chunk in [0u64, 7, 99] {
+            let key = finish_hash(chunk * 10_000 + 5);
+            let range = layout.range(key);
+            let range = usize::try_from(range.start).unwrap()..usize::try_from(range.end).unwrap();
+            let mut keep = vec![true; 100];
+            layout.keep_chunks_with(key, &bytes[range], &mut keep);
+            assert!(keep[usize::try_from(chunk).unwrap()] && keep[7]);
+            assert!(keep.iter().filter(|&&k| k).count() <= 3);
+        }
     }
 
     #[test]
