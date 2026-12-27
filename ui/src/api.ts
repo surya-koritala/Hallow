@@ -26,6 +26,10 @@ export interface OverviewStats {
   dest_events_sent: number;
   dest_failures: number;
   dest_dlq_written: number;
+  /** Everything that arrived, including logs that rules dropped */
+  events_received: number;
+  /** Dropped by rules, folded away (minus the summaries sent instead) or sampled out */
+  events_removed: number;
   hot_reduction_pct: number;
 }
 

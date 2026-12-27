@@ -304,6 +304,7 @@ pub struct TelemetryPack {
     pub category: &'static str,
     pub icon: &'static str,
     pub summary: &'static str,
+    /// Size cut measured on this pack's own `sample_events`; a test keeps it true.
     pub est_volume_cut_pct: u8,
     pub tags: &'static [&'static str],
     pub config_toml: &'static str,
@@ -448,11 +449,11 @@ fn sample_ev(
 fn aws_cloudtrail_pack() -> TelemetryPack {
     TelemetryPack {
         id: "aws-cloudtrail",
-        name: "AWS CloudTrail Security & Noise Cut",
+        name: "AWS CloudTrail",
         category: "cloud",
-        icon: "s3_lake",
-        summary: "Drops noisy read-only Describe*, List*, and Get* API polling, strips verbose request/agent bloat, masks PII, and normalizes kept security events to OCSF.",
-        est_volume_cut_pct: 78,
+        icon: "cloudtrail",
+        summary: "Removes read-only Describe, List and Get calls. Keeps sign-ins and changes, in the OCSF format. Hides emails and AWS keys.",
+        est_volume_cut_pct: 64,
         tags: AWS_CLOUDTRAIL_TAGS,
         config_toml: AWS_CLOUDTRAIL_TOML,
         sample_events: vec![
@@ -491,11 +492,11 @@ fn aws_cloudtrail_pack() -> TelemetryPack {
 fn aws_vpc_flow_pack() -> TelemetryPack {
     TelemetryPack {
         id: "aws-vpc-flow",
-        name: "AWS VPC Flow Logs Optimizer",
+        name: "AWS VPC Flow Logs",
         category: "network",
-        icon: "clickhouse",
-        summary: "Parses KV flow records, drops routine internal ACCEPT healthcheck and metrics chatter, strips redundant flow headers, and retains REJECT and high-byte egress.",
-        est_volume_cut_pct: 82,
+        icon: "aws_vpc",
+        summary: "Removes small accepted connections inside your network. Keeps rejected connections and large transfers.",
+        est_volume_cut_pct: 34,
         tags: AWS_VPC_FLOW_TAGS,
         config_toml: AWS_VPC_FLOW_TOML,
         sample_events: vec![
@@ -534,11 +535,11 @@ fn aws_vpc_flow_pack() -> TelemetryPack {
 fn nginx_envoy_access_pack() -> TelemetryPack {
     TelemetryPack {
         id: "nginx-envoy-access",
-        name: "Nginx / Envoy HTTP Access Logs",
+        name: "NGINX and Envoy access logs",
         category: "network",
-        icon: "webhook",
-        summary: "Drops /healthz, /readyz, /metrics, and fast 200 static asset noise while preserving 4xx/5xx errors and slow requests with verbose header stripping and PII masking.",
-        est_volume_cut_pct: 74,
+        icon: "nginx",
+        summary: "Removes health checks, metrics calls and fast static files. Keeps errors and slow requests. Hides emails, IP addresses and login tokens.",
+        est_volume_cut_pct: 62,
         tags: NGINX_ENVOY_TAGS,
         config_toml: NGINX_ENVOY_ACCESS_TOML,
         sample_events: vec![
@@ -577,11 +578,11 @@ fn nginx_envoy_access_pack() -> TelemetryPack {
 fn k8s_container_logs_pack() -> TelemetryPack {
     TelemetryPack {
         id: "k8s-container-logs",
-        name: "Kubernetes Container & Pod Logs",
+        name: "Kubernetes container logs",
         category: "kubernetes",
-        icon: "otlp_http",
-        summary: "Parses structured JSON pod logs, drops kube-probe liveness checks and TRACE chatter, trims verbose pod metadata bloat, and masks customer PII.",
-        est_volume_cut_pct: 68,
+        icon: "k8s_events",
+        summary: "Removes health probes and TRACE lines, and trims container IDs and hashes. Hides emails, phone numbers and US Social Security numbers.",
+        est_volume_cut_pct: 60,
         tags: K8S_CONTAINER_TAGS,
         config_toml: K8S_CONTAINER_LOGS_TOML,
         sample_events: vec![
@@ -620,11 +621,11 @@ fn k8s_container_logs_pack() -> TelemetryPack {
 fn okta_ocsf_audit_pack() -> TelemetryPack {
     TelemetryPack {
         id: "okta-ocsf-audit",
-        name: "Okta & Identity Audit to OCSF",
+        name: "Okta audit logs",
         category: "security",
-        icon: "sentinel",
-        summary: "Parses Okta system log JSON, drops routine session keepalives, normalizes auth/MFA/admin events into OCSF, strips debug bloat, and masks actor emails.",
-        est_volume_cut_pct: 55,
+        icon: "col_okta",
+        summary: "Removes session refreshes and token checks. Keeps sign-ins, MFA and admin changes, in the OCSF format. Hides emails.",
+        est_volume_cut_pct: 26,
         tags: OKTA_OCSF_TAGS,
         config_toml: OKTA_OCSF_AUDIT_TOML,
         sample_events: vec![
@@ -663,11 +664,11 @@ fn okta_ocsf_audit_pack() -> TelemetryPack {
 fn palo_alto_firewall_pack() -> TelemetryPack {
     TelemetryPack {
         id: "palo-alto-firewall",
-        name: "Palo Alto Firewall Traffic Trim",
+        name: "Palo Alto firewall",
         category: "security",
-        icon: "syslog",
-        summary: "Parses PAN-OS CSV firewall records, drops repetitive allow traffic, preserves THREAT and deny/drop alerts normalized to OCSF, and masks user PII.",
-        est_volume_cut_pct: 80,
+        icon: "col_palo_alto",
+        summary: "Removes allowed traffic. Keeps threats and blocked connections, in the OCSF format. Hides emails and phone numbers.",
+        est_volume_cut_pct: 16,
         tags: PALO_ALTO_TAGS,
         config_toml: PALO_ALTO_FIREWALL_TOML,
         sample_events: vec![
@@ -706,11 +707,11 @@ fn palo_alto_firewall_pack() -> TelemetryPack {
 fn pci_hipaa_pii_pack() -> TelemetryPack {
     TelemetryPack {
         id: "pci-hipaa-pii",
-        name: "PCI / HIPAA / SOC2 Compliance Firewall",
+        name: "Personal and card data",
         category: "compliance",
-        icon: "pagerduty",
-        summary: "Single-pass multi-pattern PII masking across email, US SSN, Luhn-verified credit cards, phone numbers, IPv4 addresses, and JWT tokens.",
-        est_volume_cut_pct: 12,
+        icon: "shield",
+        summary: "Hides emails, card numbers, US Social Security numbers, phone numbers, IP addresses, login tokens and cloud keys. Removes no logs.",
+        est_volume_cut_pct: 10,
         tags: PCI_HIPAA_TAGS,
         config_toml: PCI_HIPAA_PII_TOML,
         sample_events: vec![
@@ -749,11 +750,11 @@ fn pci_hipaa_pii_pack() -> TelemetryPack {
 fn otel_noise_cut_pack() -> TelemetryPack {
     TelemetryPack {
         id: "otel-noise-cut",
-        name: "OpenTelemetry Noise & Log Fold",
+        name: "OpenTelemetry logs",
         category: "observability",
-        icon: "logscale",
-        summary: "Enables Drain log-template folding, drops DEBUG and heartbeat chatter, preserves 100% of WARN/ERROR/FATAL alerts, trims SDK metadata bloat, and masks PII.",
-        est_volume_cut_pct: 85,
+        icon: "otlp",
+        summary: "Removes DEBUG lines and heartbeats, and groups repeated logs. Keeps every warning and error. Hides emails, card numbers and login tokens.",
+        est_volume_cut_pct: 50,
         tags: OTEL_NOISE_TAGS,
         config_toml: OTEL_NOISE_CUT_TOML,
         sample_events: vec![
@@ -796,14 +797,14 @@ mod tests {
     use crate::sources::mini_json;
 
     const ALLOWED_ICONS: &[&str] = &[
-        "s3_lake",
-        "syslog",
-        "webhook",
-        "otlp_http",
-        "sentinel",
-        "logscale",
-        "pagerduty",
-        "clickhouse",
+        "cloudtrail",
+        "aws_vpc",
+        "nginx",
+        "k8s_events",
+        "col_okta",
+        "col_palo_alto",
+        "shield",
+        "otlp",
     ];
 
     const EXPECTED_IDS: &[&str] = &[
@@ -877,6 +878,12 @@ mod tests {
             let saved_pct = json_f64_field(&json, "bytes_saved_pct");
             let redactions = json_u64_field(&json, "pii_redactions_total");
             assert!(
+                (saved_pct - f64::from(pack.est_volume_cut_pct)).abs() < 1.0,
+                "pack '{}' says {}% but its samples show {saved_pct:.1}%",
+                pack.id,
+                pack.est_volume_cut_pct
+            );
+            assert!(
                 dropped > 0 || saved_pct > 0.0 || redactions > 0,
                 "pack '{}' had zero impact: dropped={dropped}, saved_pct={saved_pct}, redactions={redactions}",
                 pack.id
@@ -888,7 +895,7 @@ mod tests {
     fn find_pack_lookup_and_unknown_preview_error() {
         let hit = find_pack("okta-ocsf-audit").unwrap();
         assert_eq!(hit.category, "security");
-        assert_eq!(hit.icon, "sentinel");
+        assert_eq!(hit.icon, "col_okta");
 
         assert!(find_pack("nonexistent-pack").is_none());
         let err = preview_pack_json("nonexistent-pack", 2.50, 1000.0).unwrap_err();
