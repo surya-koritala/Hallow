@@ -93,7 +93,7 @@ use crate::destinations::{
 };
 use crate::pii::{PiiCache, PiiFirewall, RedactOutcome};
 use crate::server::RuntimeMetrics;
-use crate::sources::unix_now_ns;
+use crate::sources::{mini_json, unix_now_ns};
 use crate::wire::{peek_first_resource_service_name, scan_export_logs_request};
 use bytes::Bytes;
 use memchr::{memchr, memchr2, memchr3};
@@ -1844,6 +1844,292 @@ fn resolve_otlp_event_id_with_pii(
     }
 }
 
+/// Outcome of handling a Splunk HEC HTTP intake request on the direct path.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum HecDirectOutcome {
+    Accepted(usize),
+    Invalid,
+    Backpressure,
+}
+
+fn parse_splunk_epoch_ns(raw: &[u8]) -> u64 {
+    let s = mini_json::value_as_string(raw);
+    let Ok(secs) = s.trim().parse::<f64>() else {
+        return 0;
+    };
+    if !secs.is_finite() || secs <= 0.0 {
+        return 0;
+    }
+    #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+    {
+        (secs * 1_000_000_000.0) as u64
+    }
+}
+
+fn encode_splunk_hec_events_into_session(
+    body: &[u8],
+    default_service: &str,
+    fallback_ts_ns: Option<u64>,
+    state: &DirectLogState,
+    session: &mut DirectBatchSession,
+    ready: &mut Vec<ReadyDirectBatch>,
+) -> Option<usize> {
+    let mut pos = 0usize;
+    let mut count = 0usize;
+    loop {
+        mini_json::skip_ws(body, &mut pos);
+        if pos >= body.len() {
+            break;
+        }
+        let (start, end) = mini_json::skip_value(body, &mut pos, 0)?;
+        let obj = &body[start..end];
+        if !obj.starts_with(b"{") {
+            return None;
+        }
+        let mut event_body: Option<String> = None;
+        let mut source = String::new();
+        let mut sourcetype = String::new();
+        let mut ts_ns = 0u64;
+
+        if !mini_json::for_each_object_field(obj, |k, v| match k {
+            "event" => event_body = Some(mini_json::value_as_string(v)),
+            "source" => source = mini_json::value_as_string(v),
+            "sourcetype" => sourcetype = mini_json::value_as_string(v),
+            "time" => ts_ns = parse_splunk_epoch_ns(v),
+            _ => {}
+        }) {
+            return None;
+        }
+        if ts_ns == 0 {
+            ts_ns = fallback_ts_ns.unwrap_or_else(unix_now_ns);
+        }
+        let ev_text: Cow<'_, str> = match event_body {
+            Some(s) => Cow::Owned(s),
+            None => utf8_lossy(obj),
+        };
+        let svc = if !sourcetype.is_empty() {
+            sourcetype.as_bytes()
+        } else if !source.is_empty() {
+            source.as_bytes()
+        } else {
+            default_service.as_bytes()
+        };
+        let rec = DirectLogRecord {
+            timestamp_ns: ts_ns,
+            severity_number: 9,
+            severity_text: b"INFO",
+            service_name: svc,
+            body: ev_text.as_bytes(),
+            event_id: None,
+        };
+        session.push_record(&rec, state, usize::MAX, ready);
+        count += 1;
+    }
+    if count == 0 { None } else { Some(count) }
+}
+
+fn encode_splunk_hec_raw_into_session(
+    body: &[u8],
+    query: &str,
+    default_service: &str,
+    fallback_ts_ns: Option<u64>,
+    state: &DirectLogState,
+    session: &mut DirectBatchSession,
+    ready: &mut Vec<ReadyDirectBatch>,
+) -> Option<usize> {
+    let mut sourcetype = "";
+    for pair in query.split('&') {
+        if let Some(("sourcetype", v)) = pair.split_once('=') {
+            sourcetype = v;
+        }
+    }
+    let svc = if sourcetype.is_empty() {
+        default_service.as_bytes()
+    } else {
+        sourcetype.as_bytes()
+    };
+    let mut count = 0usize;
+    for line in body.split(|&b| b == b'\n') {
+        let trimmed = line.strip_suffix(b"\r").unwrap_or(line);
+        if trimmed.is_empty() {
+            continue;
+        }
+        let ts_ns = fallback_ts_ns.unwrap_or_else(unix_now_ns);
+        let rec = DirectLogRecord {
+            timestamp_ns: ts_ns,
+            severity_number: 9,
+            severity_text: b"INFO",
+            service_name: svc,
+            body: trimmed,
+            event_id: None,
+        };
+        session.push_record(&rec, state, usize::MAX, ready);
+        count += 1;
+    }
+    if count == 0 { None } else { Some(count) }
+}
+
+/// Parse Splunk HEC (`/services/collector`, `/services/collector/event`, or
+/// `/services/collector/raw`), mask PII, encode directly into pooled destination HTTP batches,
+/// and enqueue them to `state.destinations` in one pass.
+pub async fn dispatch_splunk_hec_direct(
+    body: &[u8],
+    query: &str,
+    is_raw: bool,
+    default_service: &str,
+    state: &DirectLogState,
+    pools: &DirectBufferPools,
+    runtime_metrics: &RuntimeMetrics,
+) -> HecDirectOutcome {
+    let mut session =
+        DirectBatchSession::new_with_pool(state, Some(Arc::clone(&pools.output_pool)));
+    let mut ready = Vec::with_capacity(4);
+    let parsed = if is_raw {
+        encode_splunk_hec_raw_into_session(
+            body,
+            query,
+            default_service,
+            None,
+            state,
+            &mut session,
+            &mut ready,
+        )
+    } else {
+        encode_splunk_hec_events_into_session(
+            body,
+            default_service,
+            None,
+            state,
+            &mut session,
+            &mut ready,
+        )
+    };
+    let Some(count) = parsed else {
+        return HecDirectOutcome::Invalid;
+    };
+    let _ = session.flush_all(state, &mut ready);
+
+    for item in &ready {
+        if state
+            .destinations
+            .is_wal_full_for_dest(item.dest_idx, item.batch.body.len())
+        {
+            return HecDirectOutcome::Backpressure;
+        }
+    }
+
+    let count_u64 = u64::try_from(count).unwrap_or(u64::MAX);
+    runtime_metrics
+        .logs_ingested
+        .fetch_add(count_u64, Ordering::Relaxed);
+    runtime_metrics
+        .logs_emitted_immediate
+        .fetch_add(count_u64, Ordering::Relaxed);
+    for item in ready {
+        let _ = state
+            .destinations
+            .enqueue_preencoded_backpressured(item.dest_idx, item.batch, item.batch_uid)
+            .await;
+    }
+    HecDirectOutcome::Accepted(count)
+}
+
+/// Deterministic helper used by differential tests to encode a Splunk HEC `/services/collector/event`
+/// or `/services/collector/raw` payload directly for one destination with an explicit `batch_uid`.
+#[allow(clippy::too_many_arguments)]
+pub fn encode_splunk_hec_direct_for_dest(
+    body: &[u8],
+    query: &str,
+    is_raw: bool,
+    default_service: &str,
+    fallback_ts_ns: u64,
+    pii: &PiiFirewall,
+    dest_cfg: &DestinationConfig,
+    batch_uid: u64,
+) -> Option<EncodedHttpBatch> {
+    let target = DirectDestTarget::from_config(0, dest_cfg)?;
+    let mut pii_cache = pii.new_cache();
+    let mut dbuf = DirectDestBuffer::new(4096, None);
+    dbuf.batch_uid = batch_uid;
+
+    let mut push_one = |ts_ns: u64, svc: &[u8], ev_body: &[u8]| {
+        let svc_eff = if svc.is_empty() { b"unknown" } else { svc };
+        let masked: &[u8] = if pii.is_enabled() && !ev_body.is_empty() {
+            match pii.redact_slice_cached(ev_body, &mut pii_cache) {
+                RedactOutcome::Clean(_) => ev_body,
+                RedactOutcome::Redacted { .. } => &pii_cache.scratch,
+                RedactOutcome::DropField => b"",
+            }
+        } else {
+            ev_body
+        };
+        dbuf.append_encoded(&target, ts_ns, 9, b"INFO", svc_eff, masked, None);
+    };
+
+    if is_raw {
+        let mut sourcetype = "";
+        for pair in query.split('&') {
+            if let Some(("sourcetype", v)) = pair.split_once('=') {
+                sourcetype = v;
+            }
+        }
+        let svc = if sourcetype.is_empty() {
+            default_service.as_bytes()
+        } else {
+            sourcetype.as_bytes()
+        };
+        for line in body.split(|&b| b == b'\n') {
+            let trimmed = line.strip_suffix(b"\r").unwrap_or(line);
+            if trimmed.is_empty() {
+                continue;
+            }
+            push_one(fallback_ts_ns, svc, trimmed);
+        }
+    } else {
+        let mut pos = 0usize;
+        loop {
+            mini_json::skip_ws(body, &mut pos);
+            if pos >= body.len() {
+                break;
+            }
+            let (start, end) = mini_json::skip_value(body, &mut pos, 0)?;
+            let obj = &body[start..end];
+            if !obj.starts_with(b"{") {
+                return None;
+            }
+            let mut event_body: Option<String> = None;
+            let mut source = String::new();
+            let mut sourcetype = String::new();
+            let mut ts_ns = 0u64;
+            if !mini_json::for_each_object_field(obj, |k, v| match k {
+                "event" => event_body = Some(mini_json::value_as_string(v)),
+                "source" => source = mini_json::value_as_string(v),
+                "sourcetype" => sourcetype = mini_json::value_as_string(v),
+                "time" => ts_ns = parse_splunk_epoch_ns(v),
+                _ => {}
+            }) {
+                return None;
+            }
+            if ts_ns == 0 {
+                ts_ns = fallback_ts_ns;
+            }
+            let ev_text: Cow<'_, str> = match event_body {
+                Some(s) => Cow::Owned(s),
+                None => utf8_lossy(obj),
+            };
+            let svc = if !sourcetype.is_empty() {
+                sourcetype.as_bytes()
+            } else if !source.is_empty() {
+                source.as_bytes()
+            } else {
+                default_service.as_bytes()
+            };
+            push_one(ts_ns, svc, ev_text.as_bytes());
+        }
+    }
+    dbuf.finish(&target).map(|r| r.batch)
+}
+
 /// Deterministic helper used by differential tests to encode an OTLP `ExportLogsServiceRequest`
 /// directly for one destination with an explicit `batch_uid`.
 pub fn encode_otlp_logs_direct_for_dest(
@@ -2504,6 +2790,85 @@ final_route = true
             );
             router.shutdown().await;
         });
+    }
+
+    #[test]
+    fn splunk_hec_direct_matches_standard_byte_for_byte_across_all_sinks() {
+        let hec_events = concat!(
+            r#"{"time":1776000020.25,"source":"auth-svc","sourcetype":"payments-api","event":"user=alice@example.com \"q\"\\"}"#,
+            "\n",
+            r#"{"time":1776000021,"source":"fallback-src","event":"ssn=123-45-6789 card=4111-1111-1111-1111"}"#,
+            "\n",
+            r#"{"time":1776000022,"event":{"nested":"ok","email":"bob@corp.io"}}"#,
+        );
+        let pii = PiiFirewall::compile(&PiiConfig {
+            enabled: true,
+            detect_email: true,
+            detect_ssn: true,
+            detect_credit_card: true,
+            detect_jwt: false,
+            detect_aws_key: false,
+            detect_gcp_key: false,
+            detect_github_token: false,
+            ..Default::default()
+        })
+        .unwrap();
+
+        let (std_otlp, _) =
+            crate::sources::http_intake::decode_splunk_hec_events(hec_events.as_bytes(), "hec-def")
+                .unwrap();
+        let std_redacted = Bytes::from(pii.redact_otlp_logs(&std_otlp).into_owned());
+
+        let dests = [
+            DestinationConfig {
+                name: "wh".to_owned(),
+                kind: DestinationKind::Webhook,
+                endpoint: "http://127.0.0.1:19080/logs".to_owned(),
+                ..Default::default()
+            },
+            DestinationConfig {
+                name: "ch".to_owned(),
+                kind: DestinationKind::Clickhouse,
+                endpoint: "http://127.0.0.1:8123".to_owned(),
+                table: "tbl_${service}".to_owned(),
+                ..Default::default()
+            },
+            DestinationConfig {
+                name: "hec".to_owned(),
+                kind: DestinationKind::SplunkHec,
+                endpoint: "http://127.0.0.1:8088".to_owned(),
+                index: "idx-${service}".to_owned(),
+                ..Default::default()
+            },
+        ];
+
+        for dcfg in &dests {
+            let std_batch =
+                encode_http_destination_batch_with_uid(dcfg, DestSignal::Logs, &std_redacted, 555)
+                    .unwrap();
+            let dir_batch = encode_splunk_hec_direct_for_dest(
+                hec_events.as_bytes(),
+                "",
+                false,
+                "hec-def",
+                0,
+                &pii,
+                dcfg,
+                555,
+            )
+            .unwrap();
+            assert_eq!(dir_batch.uri, std_batch.uri);
+            assert_eq!(dir_batch.content_type, std_batch.content_type);
+            assert_eq!(dir_batch.event_count, std_batch.event_count);
+            assert_eq!(dir_batch.body, std_batch.body);
+        }
+
+        // Malformed JSON object rejects atomically with None (matching decode_splunk_hec_events).
+        let bad = br#"{"time":1776000020,"event":"ok"} not-json"#;
+        assert!(
+            encode_splunk_hec_direct_for_dest(bad, "", false, "hec-def", 1, &pii, &dests[0], 1)
+                .is_none()
+        );
     }
 
     #[test]

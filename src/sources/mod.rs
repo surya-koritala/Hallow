@@ -57,7 +57,10 @@ pub use extra_protocols::{
     NatsSourceConfig, NatsSourceHandle, SnmpTrapSourceConfig, SnmpTrapSourceHandle,
     spawn_gelf_source, spawn_metrics_line_source, spawn_nats_source, spawn_snmp_trap_source,
 };
-pub use http_intake::{HttpIntakeConfig, HttpIntakeHandle, spawn_http_intake_source};
+pub use http_intake::{
+    HttpIntakeConfig, HttpIntakeHandle, spawn_http_intake_source,
+    spawn_http_intake_source_with_direct,
+};
 pub use prometheus_scrape::{
     K8sPodSnapshotFn, PromMetricType, PrometheusScrapeConfig, PrometheusScrapeMetrics,
     PrometheusScrapeTarget, ScrapeMetricFilter, ScrapedMetricSample, discover_k8s_scrape_targets,
@@ -362,7 +365,13 @@ impl SourceSupervisor {
                 )
             })?,
             http: SourceSlot::spawn(&cfg.http, |c, rx| {
-                spawn_http_intake_source(c, std::sync::Arc::clone(s), std::sync::Arc::clone(m), rx)
+                spawn_http_intake_source_with_direct(
+                    c,
+                    std::sync::Arc::clone(s),
+                    std::sync::Arc::clone(m),
+                    rx,
+                    d_ctx.clone(),
+                )
             })?,
             statsd: SourceSlot::spawn(&cfg.statsd, |c, rx| {
                 spawn_statsd_source_with_transport(
@@ -534,7 +543,13 @@ impl SourceSupervisor {
         g.http.reload(
             &next.http,
             |c, rx| {
-                spawn_http_intake_source(c, std::sync::Arc::clone(s), std::sync::Arc::clone(m), rx)
+                spawn_http_intake_source_with_direct(
+                    c,
+                    std::sync::Arc::clone(s),
+                    std::sync::Arc::clone(m),
+                    rx,
+                    d_ctx.clone(),
+                )
             },
             HttpIntakeHandle::join,
         )?;

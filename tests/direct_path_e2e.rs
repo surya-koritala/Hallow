@@ -8,7 +8,7 @@ use hallow::destinations::{
 };
 use hallow::pii::PiiConfig;
 use hallow::server;
-use hallow::sources::{OtlpLogBatchEncoder, SyslogSourceConfig};
+use hallow::sources::{HttpIntakeConfig, OtlpLogBatchEncoder, SyslogSourceConfig};
 use http::{Method, Request, Response, StatusCode};
 use http_body_util::{BodyExt, Full};
 use hyper::body::Incoming;
@@ -949,6 +949,187 @@ async fn run_otlp_logs_scenario(direct_path: bool) -> (Vec<String>, Vec<String>,
 async fn live_otlp_logs_direct_and_standard_paths_produce_identical_output() {
     let (dir_webhook, dir_clickhouse, dir_splunk) = run_otlp_logs_scenario(true).await;
     let (std_webhook, std_clickhouse, std_splunk) = run_otlp_logs_scenario(false).await;
+    assert_eq!(dir_webhook.len(), 3);
+    assert_eq!(dir_webhook, std_webhook);
+    assert_eq!(dir_clickhouse, std_clickhouse);
+    assert_eq!(dir_splunk, std_splunk);
+}
+
+async fn run_splunk_hec_scenario(direct_path: bool) -> (Vec<String>, Vec<String>, Vec<String>) {
+    let wh_sink = MockHttpSink::start().await;
+    let ch_sink = MockHttpSink::start().await;
+    let hec_sink = MockHttpSink::start().await;
+
+    let dests = DestinationsConfig {
+        enabled: true,
+        destinations: vec![
+            DestinationConfig {
+                name: "wh".to_owned(),
+                kind: DestinationKind::Webhook,
+                endpoint: format!("http://{}/logs", wh_sink.addr),
+                signals: vec!["logs".to_owned()],
+                batch_max_rows: 1,
+                ..Default::default()
+            },
+            DestinationConfig {
+                name: "ch".to_owned(),
+                kind: DestinationKind::Clickhouse,
+                endpoint: format!("http://{}", ch_sink.addr),
+                signals: vec!["logs".to_owned()],
+                batch_max_rows: 1,
+                ..Default::default()
+            },
+            DestinationConfig {
+                name: "hec".to_owned(),
+                kind: DestinationKind::SplunkHec,
+                endpoint: format!("http://{}", hec_sink.addr),
+                signals: vec!["logs".to_owned()],
+                batch_max_rows: 1,
+                ..Default::default()
+            },
+        ],
+        routes: vec![DestinationRouteConfig {
+            name: "all".to_owned(),
+            match_signal: "logs".to_owned(),
+            match_service: "*".to_owned(),
+            targets: vec!["wh".to_owned(), "ch".to_owned(), "hec".to_owned()],
+            pool_mode: "fanout".to_owned(),
+            final_route: true,
+        }],
+    };
+    let mut cfg = base_server_config(direct_path, dests);
+    cfg.sources.syslog.enabled = false;
+    cfg.sources.http = HttpIntakeConfig {
+        enabled: true,
+        addr: "127.0.0.1:0".to_owned(),
+        splunk_hec_token: "hec-secret-token".to_owned(),
+        reuse_port: false,
+        ..Default::default()
+    };
+
+    let running = server::start(cfg).await.unwrap();
+    let hec_addr = running.source_addrs.http_intake.unwrap();
+    let http_client: Client<HttpConnector, Full<Bytes>> =
+        Client::builder(TokioExecutor::new()).build(HttpConnector::new());
+
+    // 1. Auth rejection check
+    let bad_auth = Request::builder()
+        .method(Method::POST)
+        .uri(format!("http://{hec_addr}/services/collector/event"))
+        .header("authorization", "Splunk wrong")
+        .body(Full::new(Bytes::from_static(br#"{"event":"nope"}"#)))
+        .unwrap();
+    assert_eq!(
+        http_client.request(bad_auth).await.unwrap().status(),
+        StatusCode::FORBIDDEN
+    );
+
+    // 2. Malformed JSON rejection check (atomic 400, zero partial logs)
+    let bad_json = Request::builder()
+        .method(Method::POST)
+        .uri(format!("http://{hec_addr}/services/collector/event"))
+        .header("authorization", "Splunk hec-secret-token")
+        .body(Full::new(Bytes::from_static(
+            br#"{"time":1776000030,"event":"should-not-deliver"} corrupt"#,
+        )))
+        .unwrap();
+    assert_eq!(
+        http_client.request(bad_json).await.unwrap().status(),
+        StatusCode::BAD_REQUEST
+    );
+
+    // 3. Valid /services/collector/event NDJSON (2 events)
+    let valid_events = concat!(
+        r#"{"time":1776000031.5,"sourcetype":"payments","event":"hec1 user=alice@example.com \"q\"\\"}"#,
+        "\n",
+        r#"{"time":1776000032,"source":"checkout","event":"hec2 ssn=123-45-6789 card=4111-1111-1111-1111"}"#,
+    );
+    let req_ev = Request::builder()
+        .method(Method::POST)
+        .uri(format!("http://{hec_addr}/services/collector/event"))
+        .header("authorization", "Splunk hec-secret-token")
+        .body(Full::new(Bytes::from_static(valid_events.as_bytes())))
+        .unwrap();
+    assert_eq!(
+        http_client.request(req_ev).await.unwrap().status(),
+        StatusCode::OK
+    );
+
+    // 4. Valid /services/collector/raw (1 line with query sourcetype)
+    let req_raw = Request::builder()
+        .method(Method::POST)
+        .uri(format!(
+            "http://{hec_addr}/services/collector/raw?sourcetype=raw-app"
+        ))
+        .header("authorization", "Splunk hec-secret-token")
+        .body(Full::new(Bytes::from_static(b"raw line bob@test.org\r\n")))
+        .unwrap();
+    assert_eq!(
+        http_client.request(req_raw).await.unwrap().status(),
+        StatusCode::OK
+    );
+
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    while tokio::time::Instant::now() < deadline {
+        if parse_webhook_records(&wh_sink.take_bodies()).len() >= 3
+            && parse_ndjson_lines(&ch_sink.take_bodies()).len() >= 3
+            && parse_ndjson_lines(&hec_sink.take_bodies()).len() >= 3
+        {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(15)).await;
+    }
+
+    let hec_count = running
+        .source_metrics
+        .splunk_hec_events
+        .load(Ordering::Relaxed);
+    let metrics = Arc::clone(&running.metrics);
+    running.shutdown().await;
+    assert_eq!(hec_count, 3);
+    assert_eq!(metrics.logs_ingested.load(Ordering::Relaxed), 3);
+
+    // Normalize the single `/raw` timestamp (which uses unix_now_ns) when comparing both runs.
+    let strip_raw_ts = |s: String| -> String {
+        if s.contains("raw-app") {
+            if let Some(rest) = s.find("\"service\":") {
+                return s[rest..].to_owned();
+            }
+            if let Some(rest) = s.find("\"severity_num\":") {
+                return s[rest..].to_owned();
+            }
+            if let Some(rest) = s.find("\"source\":") {
+                return s[rest..].to_owned();
+            }
+        }
+        s
+    };
+
+    let mut wh: Vec<String> = parse_webhook_records(&wh_sink.take_bodies())
+        .into_iter()
+        .map(strip_raw_ts)
+        .collect();
+    let mut ch: Vec<String> = parse_ndjson_lines(&ch_sink.take_bodies())
+        .into_iter()
+        .map(strip_raw_ts)
+        .collect();
+    let mut hec: Vec<String> = parse_ndjson_lines(&hec_sink.take_bodies())
+        .into_iter()
+        .map(|l| strip_raw_ts(strip_splunk_event_id(&l)))
+        .collect();
+    wh.sort();
+    ch.sort();
+    hec.sort();
+    wh_sink.abort();
+    ch_sink.abort();
+    hec_sink.abort();
+    (wh, ch, hec)
+}
+
+#[tokio::test]
+async fn live_splunk_hec_direct_and_standard_paths_produce_identical_output() {
+    let (dir_webhook, dir_clickhouse, dir_splunk) = Box::pin(run_splunk_hec_scenario(true)).await;
+    let (std_webhook, std_clickhouse, std_splunk) = Box::pin(run_splunk_hec_scenario(false)).await;
     assert_eq!(dir_webhook.len(), 3);
     assert_eq!(dir_webhook, std_webhook);
     assert_eq!(dir_clickhouse, std_clickhouse);

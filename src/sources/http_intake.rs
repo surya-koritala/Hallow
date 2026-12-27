@@ -8,6 +8,9 @@
 //! - **Generic HTTP Webhook:** `POST /webhook`, `POST /ingest`, `POST /ingest/{service}`
 
 use crate::config::ServerTlsConfig;
+use crate::direct_path::{
+    DirectLogContext, DirectLogState, HecDirectOutcome, dispatch_splunk_hec_direct,
+};
 use crate::sources::mini_json;
 use crate::sources::{
     OtlpLogBatchEncoder, OtlpMetricBatchEncoder, SourceMetrics, SourceSink, bind_source_tcp,
@@ -90,6 +93,7 @@ impl HttpIntakeHandle {
 struct IntakeState {
     sink: Arc<dyn SourceSink>,
     metrics: Arc<SourceMetrics>,
+    direct_ctx: Option<DirectLogContext>,
     max_req: usize,
     max_decomp: usize,
     splunk_token: Option<Arc<str>>,
@@ -107,7 +111,23 @@ pub fn spawn_http_intake_source(
     cfg: &HttpIntakeConfig,
     sink: Arc<dyn SourceSink>,
     metrics: Arc<SourceMetrics>,
+    shutdown_rx: watch::Receiver<bool>,
+) -> std::io::Result<HttpIntakeHandle> {
+    spawn_http_intake_source_with_direct(cfg, sink, metrics, shutdown_rx, None)
+}
+
+/// Bind and spawn the Enterprise HTTP Intake listener with optional single-pass direct log path
+/// support for Splunk HEC endpoints (`/services/collector`, `/services/collector/event`,
+/// `/services/collector/raw`).
+///
+/// # Errors
+/// Returns `std::io::Error` on invalid bind address or TLS cert failure.
+pub fn spawn_http_intake_source_with_direct(
+    cfg: &HttpIntakeConfig,
+    sink: Arc<dyn SourceSink>,
+    metrics: Arc<SourceMetrics>,
     mut shutdown_rx: watch::Receiver<bool>,
+    direct_ctx: Option<DirectLogContext>,
 ) -> std::io::Result<HttpIntakeHandle> {
     if !cfg.enabled {
         return Ok(HttpIntakeHandle {
@@ -129,6 +149,7 @@ pub fn spawn_http_intake_source(
     let state = IntakeState {
         sink,
         metrics,
+        direct_ctx,
         max_req: cfg.max_request_bytes.max(1024),
         max_decomp: cfg
             .max_decompressed_bytes
@@ -204,6 +225,7 @@ pub fn spawn_http_intake_source(
     })
 }
 
+#[allow(clippy::too_many_lines)]
 async fn handle_intake_request(
     req: Request<Incoming>,
     state: &IntakeState,
@@ -281,6 +303,58 @@ async fn handle_intake_request(
             return json_resp_owned(StatusCode::BAD_REQUEST, format!(r#"{{"error":"{msg}"}}"#));
         }
     };
+
+    let is_hec_event = path == "/services/collector" || path == "/services/collector/event";
+    let is_hec_raw = path == "/services/collector/raw";
+    if (is_hec_event || is_hec_raw)
+        && let Some(ref dctx) = state.direct_ctx
+        && !dctx.capture.is_active()
+    {
+        let dstate = Arc::clone(&*dctx.state_rx.borrow());
+        if DirectLogState::is_active(&dstate) {
+            return match dispatch_splunk_hec_direct(
+                &body,
+                &query,
+                is_hec_raw,
+                &state.default_service,
+                &dstate,
+                &dctx.pools,
+                &dctx.runtime_metrics,
+            )
+            .await
+            {
+                HecDirectOutcome::Accepted(n) => {
+                    state
+                        .metrics
+                        .splunk_hec_events
+                        .fetch_add(n as u64, Ordering::Relaxed);
+                    json_resp(StatusCode::OK, r#"{"text":"Success","code":0}"#)
+                }
+                HecDirectOutcome::Invalid => {
+                    state
+                        .metrics
+                        .rejected_bad_payload
+                        .fetch_add(1, Ordering::Relaxed);
+                    let bad_body = if is_hec_raw {
+                        r#"{"text":"No data","code":5}"#
+                    } else {
+                        r#"{"text":"Invalid data format","code":6}"#
+                    };
+                    json_resp(StatusCode::BAD_REQUEST, bad_body)
+                }
+                HecDirectOutcome::Backpressure => {
+                    state
+                        .metrics
+                        .backpressure_drops
+                        .fetch_add(1, Ordering::Relaxed);
+                    json_resp(
+                        StatusCode::SERVICE_UNAVAILABLE,
+                        r#"{"text":"Server is busy","code":9}"#,
+                    )
+                }
+            };
+        }
+    }
 
     dispatch_intake_route(&path, &query, &body, state)
 }
