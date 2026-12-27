@@ -2485,6 +2485,7 @@ async fn start_with_config_path_inner(
             cluster_metrics: Arc::clone(&cluster_metrics),
             source_metrics: Arc::clone(&source_metrics),
             search_metrics,
+            search_config: cfg.search.clone(),
             io_uring_metrics: Arc::clone(&io_uring_metrics),
             io_uring_backend,
             destinations_rx: destinations_rx.clone(),
@@ -4026,6 +4027,7 @@ struct AdminState {
     cluster_metrics: Arc<ClusterMetrics>,
     source_metrics: Arc<SourceMetrics>,
     search_metrics: Arc<crate::search::SearchMetrics>,
+    search_config: crate::config::SearchConfig,
     io_uring_metrics: Arc<crate::io_uring_transport::IoUringMetrics>,
     io_uring_backend: crate::io_uring_transport::TransportBackend,
     destinations_rx: watch::Receiver<Arc<DestinationRouter>>,
@@ -4272,8 +4274,9 @@ async fn handle_admin(req: Request<Incoming>, state: &AdminState) -> Response<Co
                 return json_resp(StatusCode::BAD_REQUEST, json_error(&msg));
             }
         };
-        return match crate::search::execute_search_with_metrics(
+        return match crate::search::execute_search_with_config(
             &parsed,
+            &state.search_config,
             Some(&state.search_metrics),
         )
         .await
@@ -4379,9 +4382,12 @@ async fn handle_admin(req: Request<Incoming>, state: &AdminState) -> Response<Co
         let now_ms = eval_ns / 1_000_000;
         let search_req =
             crate::control::cold_alerts::ColdAlertStore::build_search_request(&rule, eval_ns);
-        let report_res =
-            crate::search::execute_search_with_metrics(&search_req, Some(&state.search_metrics))
-                .await;
+        let report_res = crate::search::execute_search_with_config(
+            &search_req,
+            &state.search_config,
+            Some(&state.search_metrics),
+        )
+        .await;
         let Ok(client) =
             crate::tls::build_http_client(&crate::config::ClientTlsConfig::default(), false)
         else {

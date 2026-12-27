@@ -548,6 +548,7 @@ fn schema_metadata_and_all_top_level_hallow_config_keys_match_bidirectionally() 
         "red_metrics",
         "hot_export",
         "cold_tap",
+        "search",
         "cardinality",
         "logs",
         "cluster",

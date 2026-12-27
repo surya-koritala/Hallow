@@ -9,7 +9,7 @@
 //! bounded-memory top-K aggregations (`group_by`).
 
 use crate::cold::build_object_store;
-use crate::config::ColdTapConfig;
+use crate::config::{ColdTapConfig, SearchConfig};
 use crate::destinations::{push_json_str, severity_num_to_text};
 use crate::replay::partition_prefix_overlaps_range;
 use crate::sources::mini_json;
@@ -46,8 +46,10 @@ use std::io::Read as _;
 use std::ops::Range;
 use std::path::Path;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::Instant;
+use tokio::sync::{OwnedSemaphorePermit, Semaphore};
+use tokio::task::JoinSet;
 
 const DEFAULT_LIMIT: usize = 100;
 const MAX_LIMIT: usize = 10_000;
@@ -1119,7 +1121,7 @@ fn parse_json_usize(field: &str, v: &[u8], dst: &mut usize, err: &mut Option<Str
 /// # Errors
 /// Returns a diagnostic error string on invalid request parameters or unreachable/invalid storage.
 pub async fn execute_search(req: &SearchRequest) -> Result<SearchReport, String> {
-    execute_search_with_metrics(req, None).await
+    execute_search_with_config(req, &SearchConfig::default(), None).await
 }
 
 /// Execute a Cold Lake search-in-place query and update optional [`SearchMetrics`] counters.
@@ -1130,7 +1132,20 @@ pub async fn execute_search_with_metrics(
     req: &SearchRequest,
     metrics: Option<&SearchMetrics>,
 ) -> Result<SearchReport, String> {
-    match execute_search_inner(req).await {
+    execute_search_with_config(req, &SearchConfig::default(), metrics).await
+}
+
+/// Execute a Cold Lake search-in-place query with explicit [`SearchConfig`] concurrency/memory
+/// controls and optional [`SearchMetrics`] counters.
+///
+/// # Errors
+/// Returns a diagnostic error string on invalid request parameters or unreachable/invalid storage.
+pub async fn execute_search_with_config(
+    req: &SearchRequest,
+    cfg: &SearchConfig,
+    metrics: Option<&SearchMetrics>,
+) -> Result<SearchReport, String> {
+    match execute_search_inner(req, cfg).await {
         Ok(report) => {
             if let Some(m) = metrics {
                 m.record_report(&report);
@@ -2605,6 +2620,27 @@ impl BucketAggregator {
         self.entries.insert(key.to_owned(), (1, ts_ns, ts_ns));
     }
 
+    fn merge_entry(&mut self, key: &str, count: u64, min_ts_ns: u64, max_ts_ns: u64) {
+        if let Some(entry) = self.entries.get_mut(key) {
+            entry.0 = entry.0.saturating_add(count);
+            entry.1 = entry.1.min(min_ts_ns);
+            entry.2 = entry.2.max(max_ts_ns);
+            return;
+        }
+        if self.entries.len() >= MAX_AGG_BUCKETS {
+            let entry = self
+                .entries
+                .entry(OVERFLOW_BUCKET_KEY.to_owned())
+                .or_insert((0, min_ts_ns, max_ts_ns));
+            entry.0 = entry.0.saturating_add(count);
+            entry.1 = entry.1.min(min_ts_ns);
+            entry.2 = entry.2.max(max_ts_ns);
+            return;
+        }
+        self.entries
+            .insert(key.to_owned(), (count, min_ts_ns, max_ts_ns));
+    }
+
     fn into_top_k(self, top_k: usize) -> Vec<SearchBucket> {
         let mut buckets: Vec<SearchBucket> = self
             .entries
@@ -3253,12 +3289,179 @@ fn coalesce_ranges(
     merged
 }
 
+struct MemoryBudget {
+    sem: Arc<Semaphore>,
+    max_kib: u32,
+}
+
+impl MemoryBudget {
+    fn new(budget_bytes: u64) -> Self {
+        let kib = budget_bytes.div_ceil(1024).max(1);
+        let max_kib = u32::try_from(kib).unwrap_or(u32::MAX / 2);
+        Self {
+            sem: Arc::new(Semaphore::new(usize::try_from(max_kib).unwrap_or(1))),
+            max_kib,
+        }
+    }
+
+    async fn acquire(&self, bytes: u64) -> Option<OwnedSemaphorePermit> {
+        let cost = u32::try_from(bytes.div_ceil(1024).max(1))
+            .unwrap_or(self.max_kib)
+            .min(self.max_kib);
+        Arc::clone(&self.sem).acquire_many_owned(cost).await.ok()
+    }
+}
+
+struct SearchExecCtx {
+    store: Arc<dyn ObjectStore>,
+    filter: Arc<CompiledSearchFilter>,
+    req_sem: Arc<Semaphore>,
+    max_concurrent_requests: usize,
+    cpu_sem: Arc<Semaphore>,
+    mem_budget: Arc<MemoryBudget>,
+    hit_sort: Option<SortStage>,
+    max_hits_per_file: usize,
+    hits_satisfied: Arc<AtomicBool>,
+}
+
+impl SearchExecCtx {
+    fn new(
+        store: Arc<dyn ObjectStore>,
+        filter: Arc<CompiledSearchFilter>,
+        cfg: &SearchConfig,
+    ) -> Self {
+        let max_reqs = cfg.max_concurrent_requests.clamp(1, 256);
+        let cpu_threads = std::thread::available_parallelism()
+            .map_or(4, std::num::NonZeroUsize::get)
+            .clamp(1, 64);
+        let has_stats = filter.pipe.stats.is_some();
+        let hit_sort = (!has_stats).then(|| filter.pipe.sort.clone()).flatten();
+        let max_hits_per_file = filter.offset.saturating_add(filter.limit).min(MAX_LIMIT);
+        Self {
+            store,
+            filter,
+            req_sem: Arc::new(Semaphore::new(max_reqs)),
+            max_concurrent_requests: max_reqs,
+            cpu_sem: Arc::new(Semaphore::new(cpu_threads)),
+            mem_budget: Arc::new(MemoryBudget::new(cfg.memory_budget.as_u64())),
+            hit_sort,
+            max_hits_per_file,
+            hits_satisfied: Arc::new(AtomicBool::new(false)),
+        }
+    }
+
+    async fn head_object(&self, path: &ObjPath) -> Result<object_store::ObjectMeta, String> {
+        let _permit = self
+            .req_sem
+            .acquire()
+            .await
+            .map_err(|_| "request semaphore closed".to_owned())?;
+        self.store
+            .head(path)
+            .await
+            .map_err(|e| format!("head failed: {e}"))
+    }
+
+    async fn get_object_bytes(
+        &self,
+        path: &ObjPath,
+        est_size: Option<u64>,
+        mem_permits: &mut Vec<OwnedSemaphorePermit>,
+    ) -> Result<Bytes, String> {
+        let pre_reserve = est_size.unwrap_or(64 * 1024);
+        if let Some(p) = self.mem_budget.acquire(pre_reserve).await {
+            mem_permits.push(p);
+        }
+        let _permit = self
+            .req_sem
+            .acquire()
+            .await
+            .map_err(|_| "request semaphore closed".to_owned())?;
+        let res = self
+            .store
+            .get(path)
+            .await
+            .map_err(|e| format!("download failed: {e}"))?;
+        res.bytes()
+            .await
+            .map_err(|e| format!("read body failed: {e}"))
+    }
+
+    async fn get_range_bytes(
+        &self,
+        path: &ObjPath,
+        range: Range<u64>,
+        mem_permits: &mut Vec<OwnedSemaphorePermit>,
+    ) -> Result<Bytes, String> {
+        let len = range.end.saturating_sub(range.start);
+        if let Some(p) = self.mem_budget.acquire(len).await {
+            mem_permits.push(p);
+        }
+        let _permit = self
+            .req_sem
+            .acquire()
+            .await
+            .map_err(|_| "request semaphore closed".to_owned())?;
+        self.store
+            .get_range(path, range)
+            .await
+            .map_err(|e| format!("range read failed: {e}"))
+    }
+
+    async fn get_ranges_bytes(
+        &self,
+        path: &ObjPath,
+        ranges: &[Range<u64>],
+        mem_permits: &mut Vec<OwnedSemaphorePermit>,
+    ) -> Result<Vec<Bytes>, String> {
+        let total_len: u64 = ranges
+            .iter()
+            .map(|r| r.end.saturating_sub(r.start))
+            .fold(0u64, u64::saturating_add);
+        if let Some(p) = self.mem_budget.acquire(total_len).await {
+            mem_permits.push(p);
+        }
+        let mut all = Vec::with_capacity(ranges.len());
+        for chunk in ranges.chunks(self.max_concurrent_requests) {
+            let need = u32::try_from(chunk.len()).unwrap_or(1).max(1);
+            let _permit = self
+                .req_sem
+                .acquire_many(need)
+                .await
+                .map_err(|_| "request semaphore closed".to_owned())?;
+            let fetched = self
+                .store
+                .get_ranges(path, chunk)
+                .await
+                .map_err(|e| format!("range read failed: {e}"))?;
+            all.extend(fetched);
+        }
+        Ok(all)
+    }
+
+    async fn run_cpu<F, T>(&self, f: F) -> Result<T, String>
+    where
+        F: FnOnce() -> T + Send + 'static,
+        T: Send + 'static,
+    {
+        let _permit = self
+            .cpu_sem
+            .acquire()
+            .await
+            .map_err(|_| "cpu semaphore closed".to_owned())?;
+        tokio::task::spawn_blocking(f)
+            .await
+            .map_err(|e| format!("cpu worker join error: {e}"))
+    }
+}
+
 async fn fetch_missing_ranges(
-    store: &Arc<dyn ObjectStore>,
+    ctx: &SearchExecCtx,
     path: &ObjPath,
     requested: Vec<Range<u64>>,
     segments: &mut Vec<(u64, Bytes)>,
     bytes_read: &mut u64,
+    mem_permits: &mut Vec<OwnedSemaphorePermit>,
 ) -> Result<(), String> {
     let missing: Vec<Range<u64>> = requested
         .into_iter()
@@ -3268,10 +3471,7 @@ async fn fetch_missing_ranges(
         return Ok(());
     }
     let coalesced = coalesce_ranges(missing, RANGE_COALESCE_GAP_BYTES, segments);
-    let fetched = store
-        .get_ranges(path, &coalesced)
-        .await
-        .map_err(|e| format!("range read failed: {e}"))?;
+    let fetched = ctx.get_ranges_bytes(path, &coalesced, mem_permits).await?;
     if fetched.len() != coalesced.len() {
         return Err("range read returned mismatched chunk count".to_owned());
     }
@@ -3291,20 +3491,21 @@ async fn fetch_missing_ranges(
 }
 
 async fn fetch_parquet_footer(
-    store: &Arc<dyn ObjectStore>,
+    ctx: &SearchExecCtx,
     path: &ObjPath,
     file_size: u64,
     bytes_read: &mut u64,
+    mem_permits: &mut Vec<OwnedSemaphorePermit>,
 ) -> Result<(Arc<ParquetMetaData>, Vec<(u64, Bytes)>), String> {
     if file_size < 12 {
         return Err(format!("truncated parquet file ({file_size} bytes)"));
     }
     let suffix_len = file_size.min(PARQUET_FOOTER_PREFETCH_BYTES);
     let suffix_start = file_size - suffix_len;
-    let tail = store
-        .get_range(path, suffix_start..file_size)
+    let tail = ctx
+        .get_range_bytes(path, suffix_start..file_size, mem_permits)
         .await
-        .map_err(|e| format!("footer range read failed: {e}"))?;
+        .map_err(|e| format!("footer {e}"))?;
     *bytes_read = bytes_read.saturating_add(tail.len() as u64);
     let expected_tail = usize::try_from(suffix_len).unwrap_or(usize::MAX);
     if tail.len() != expected_tail || tail.len() < 8 {
@@ -3332,10 +3533,10 @@ async fn fetch_parquet_footer(
             .map_err(|e| format!("corrupt parquet footer: {e}"))?
     } else {
         let footer_start = file_size - total_footer;
-        let prefix = store
-            .get_range(path, footer_start..suffix_start)
+        let prefix = ctx
+            .get_range_bytes(path, footer_start..suffix_start, mem_permits)
             .await
-            .map_err(|e| format!("footer prefix read failed: {e}"))?;
+            .map_err(|e| format!("footer prefix {e}"))?;
         *bytes_read = bytes_read.saturating_add(prefix.len() as u64);
         let expected_prefix = usize::try_from(suffix_start - footer_start).unwrap_or(usize::MAX);
         if prefix.len() != expected_prefix {
@@ -4206,70 +4407,65 @@ fn compact_candidates(
 
 #[allow(clippy::too_many_lines, clippy::too_many_arguments)]
 async fn filter_rg_surviving_rows(
-    store: &Arc<dyn ObjectStore>,
+    ctx: &SearchExecCtx,
     path: &ObjPath,
     file_size: u64,
     arrow_meta: &ArrowReaderMetadata,
     rg_idx: usize,
     schema_kind: ParquetSchemaKind,
-    filter: &CompiledSearchFilter,
     segments: &mut Vec<(u64, Bytes)>,
     bytes_read: &mut u64,
+    mem_permits: &mut Vec<OwnedSemaphorePermit>,
 ) -> Result<Option<Vec<usize>>, String> {
+    let filter = &ctx.filter;
     let rg = arrow_meta.metadata().row_group(rg_idx);
     let rg_num_rows = usize::try_from(rg.num_rows()).unwrap_or(0);
     let arrow_schema = arrow_meta.schema();
     let mut surviving: Option<Vec<usize>> = None;
 
-    macro_rules! narrow_stage {
-        ($col_names:expr, |$batches:ident, $cur:ident, $next:ident| $body:block) => {{
-            let (root_indices, ranges) = column_ranges_for_names(rg, arrow_schema, $col_names);
-            if !ranges.is_empty() {
-                fetch_missing_ranges(store, path, ranges, segments, bytes_read).await?;
-            }
-            let sel = surviving
-                .as_ref()
-                .map(|rows| row_selection_from_indices(rows, rg_num_rows));
-            let $batches = if root_indices.is_empty() {
-                Vec::new()
-            } else {
-                read_rg_projected_batches(
-                    arrow_meta,
-                    file_size,
-                    segments,
-                    rg_idx,
-                    &root_indices,
-                    sel,
-                )?
-            };
-            let mut $next = Vec::new();
-            let $cur = surviving.as_deref();
-            $body
-            if $next.is_empty() {
-                return Ok(Some(Vec::new()));
-            }
-            surviving = Some($next);
-        }};
-    }
-
     // Stage 1: severity_number (Logs only, 1 byte/row)
     if schema_kind == ParquetSchemaKind::Logs && filter.min_severity > 0 {
-        narrow_stage!(&["severity_number"], |batches, cur, next| {
-            let mut pos = 0usize;
-            for batch in &batches {
-                let sev_col = batch
-                    .column_by_name("severity_number")
-                    .and_then(|c| c.as_any().downcast_ref::<UInt8Array>());
-                for r in 0..batch.num_rows() {
-                    let orig = cur.map_or(pos, |s| s[pos]);
-                    pos += 1;
-                    let sev = sev_col.filter(|c| !c.is_null(r)).map_or(0, |c| c.value(r));
-                    if sev >= filter.min_severity {
-                        next.push(orig);
+        let (root_indices, ranges) =
+            column_ranges_for_names(rg, arrow_schema, &["severity_number"]);
+        if !ranges.is_empty() {
+            fetch_missing_ranges(ctx, path, ranges, segments, bytes_read, mem_permits).await?;
+        }
+        let meta = arrow_meta.clone();
+        let segs = segments.clone();
+        let f = Arc::clone(filter);
+        let cur = surviving.take();
+        let next = ctx
+            .run_cpu(move || -> Result<Vec<usize>, String> {
+                let sel = cur
+                    .as_ref()
+                    .map(|rows| row_selection_from_indices(rows, rg_num_rows));
+                let batches = if root_indices.is_empty() {
+                    Vec::new()
+                } else {
+                    read_rg_projected_batches(&meta, file_size, &segs, rg_idx, &root_indices, sel)?
+                };
+                let mut out = Vec::new();
+                let mut pos = 0usize;
+                for batch in &batches {
+                    let sev_col = batch
+                        .column_by_name("severity_number")
+                        .and_then(|c| c.as_any().downcast_ref::<UInt8Array>());
+                    for r in 0..batch.num_rows() {
+                        let orig = cur.as_deref().map_or(pos, |s| s[pos]);
+                        pos += 1;
+                        let sev = sev_col.filter(|c| !c.is_null(r)).map_or(0, |c| c.value(r));
+                        if sev >= f.min_severity {
+                            out.push(orig);
+                        }
                     }
                 }
-            }
-        });
+                Ok(out)
+            })
+            .await??;
+        if next.is_empty() {
+            return Ok(Some(Vec::new()));
+        }
+        surviving = Some(next);
     }
 
     // Stage 2: timestamp filter
@@ -4279,64 +4475,112 @@ async fn filter_rg_surviving_rows(
             ParquetSchemaKind::Traces => &["start_time_unix_nano"],
             ParquetSchemaKind::Metrics => &["time_unix_nano"],
         };
-        narrow_stage!(ts_cols, |batches, cur, next| {
-            if batches.is_empty() {
-                if filter.matches_time(0) {
-                    if let Some(s) = cur {
-                        next.extend_from_slice(s);
-                    } else {
-                        next.extend(0..rg_num_rows);
+        let (root_indices, ranges) = column_ranges_for_names(rg, arrow_schema, ts_cols);
+        if !ranges.is_empty() {
+            fetch_missing_ranges(ctx, path, ranges, segments, bytes_read, mem_permits).await?;
+        }
+        let meta = arrow_meta.clone();
+        let segs = segments.clone();
+        let f = Arc::clone(filter);
+        let cur = surviving.take();
+        let next = ctx
+            .run_cpu(move || -> Result<Vec<usize>, String> {
+                let sel = cur
+                    .as_ref()
+                    .map(|rows| row_selection_from_indices(rows, rg_num_rows));
+                let batches = if root_indices.is_empty() {
+                    Vec::new()
+                } else {
+                    read_rg_projected_batches(&meta, file_size, &segs, rg_idx, &root_indices, sel)?
+                };
+                let mut out = Vec::new();
+                if batches.is_empty() {
+                    if f.matches_time(0) {
+                        if let Some(s) = cur.as_deref() {
+                            out.extend_from_slice(s);
+                        } else {
+                            out.extend(0..rg_num_rows);
+                        }
                     }
-                }
-            } else {
-                let mut pos = 0usize;
-                for batch in &batches {
-                    for r in 0..batch.num_rows() {
-                        let orig = cur.map_or(pos, |s| s[pos]);
-                        pos += 1;
-                        let ts_ns = match schema_kind {
-                            ParquetSchemaKind::Logs => extract_log_ts_at(batch, r),
-                            ParquetSchemaKind::Traces => {
-                                extract_single_ts_at(batch, "start_time_unix_nano", r)
+                } else {
+                    let mut pos = 0usize;
+                    for batch in &batches {
+                        for r in 0..batch.num_rows() {
+                            let orig = cur.as_deref().map_or(pos, |s| s[pos]);
+                            pos += 1;
+                            let ts_ns = match schema_kind {
+                                ParquetSchemaKind::Logs => extract_log_ts_at(batch, r),
+                                ParquetSchemaKind::Traces => {
+                                    extract_single_ts_at(batch, "start_time_unix_nano", r)
+                                }
+                                ParquetSchemaKind::Metrics => {
+                                    extract_single_ts_at(batch, "time_unix_nano", r)
+                                }
+                            };
+                            if f.matches_time(ts_ns) {
+                                out.push(orig);
                             }
-                            ParquetSchemaKind::Metrics => {
-                                extract_single_ts_at(batch, "time_unix_nano", r)
-                            }
-                        };
-                        if filter.matches_time(ts_ns) {
-                            next.push(orig);
                         }
                     }
                 }
-            }
-        });
+                Ok(out)
+            })
+            .await??;
+        if next.is_empty() {
+            return Ok(Some(Vec::new()));
+        }
+        surviving = Some(next);
     }
 
     // Stage 3: service_name (dictionary-accelerated)
     if has_service_filter(filter) {
-        narrow_stage!(&["service_name"], |batches, cur, next| {
-            if batches.is_empty() {
-                if filter.matches_service("") {
-                    if let Some(s) = cur {
-                        next.extend_from_slice(s);
-                    } else {
-                        next.extend(0..rg_num_rows);
+        let (root_indices, ranges) = column_ranges_for_names(rg, arrow_schema, &["service_name"]);
+        if !ranges.is_empty() {
+            fetch_missing_ranges(ctx, path, ranges, segments, bytes_read, mem_permits).await?;
+        }
+        let meta = arrow_meta.clone();
+        let segs = segments.clone();
+        let f = Arc::clone(filter);
+        let cur = surviving.take();
+        let next = ctx
+            .run_cpu(move || -> Result<Vec<usize>, String> {
+                let sel = cur
+                    .as_ref()
+                    .map(|rows| row_selection_from_indices(rows, rg_num_rows));
+                let batches = if root_indices.is_empty() {
+                    Vec::new()
+                } else {
+                    read_rg_projected_batches(&meta, file_size, &segs, rg_idx, &root_indices, sel)?
+                };
+                let mut out = Vec::new();
+                if batches.is_empty() {
+                    if f.matches_service("") {
+                        if let Some(s) = cur.as_deref() {
+                            out.extend_from_slice(s);
+                        } else {
+                            out.extend(0..rg_num_rows);
+                        }
                     }
-                }
-            } else {
-                let mut pos = 0usize;
-                for batch in &batches {
-                    let flags = service_batch_matches(batch, filter);
-                    for matched in flags {
-                        let orig = cur.map_or(pos, |s| s[pos]);
-                        pos += 1;
-                        if matched {
-                            next.push(orig);
+                } else {
+                    let mut pos = 0usize;
+                    for batch in &batches {
+                        let flags = service_batch_matches(batch, &f);
+                        for matched in flags {
+                            let orig = cur.as_deref().map_or(pos, |s| s[pos]);
+                            pos += 1;
+                            if matched {
+                                out.push(orig);
+                            }
                         }
                     }
                 }
-            }
-        });
+                Ok(out)
+            })
+            .await??;
+        if next.is_empty() {
+            return Ok(Some(Vec::new()));
+        }
+        surviving = Some(next);
     }
 
     // Stage 4: trace_id filter (Logs & Traces)
@@ -4346,19 +4590,43 @@ async fn filter_rg_surviving_rows(
             ParquetSchemaKind::Logs | ParquetSchemaKind::Traces
         )
     {
-        narrow_stage!(&["trace_id"], |batches, cur, next| {
-            let mut pos = 0usize;
-            for batch in &batches {
-                for r in 0..batch.num_rows() {
-                    let orig = cur.map_or(pos, |s| s[pos]);
-                    pos += 1;
-                    let tid = hex_id_col_at(batch, "trace_id", r);
-                    if filter.matches_trace_id_hex(&tid) {
-                        next.push(orig);
+        let (root_indices, ranges) = column_ranges_for_names(rg, arrow_schema, &["trace_id"]);
+        if !ranges.is_empty() {
+            fetch_missing_ranges(ctx, path, ranges, segments, bytes_read, mem_permits).await?;
+        }
+        let meta = arrow_meta.clone();
+        let segs = segments.clone();
+        let f = Arc::clone(filter);
+        let cur = surviving.take();
+        let next = ctx
+            .run_cpu(move || -> Result<Vec<usize>, String> {
+                let sel = cur
+                    .as_ref()
+                    .map(|rows| row_selection_from_indices(rows, rg_num_rows));
+                let batches = if root_indices.is_empty() {
+                    Vec::new()
+                } else {
+                    read_rg_projected_batches(&meta, file_size, &segs, rg_idx, &root_indices, sel)?
+                };
+                let mut out = Vec::new();
+                let mut pos = 0usize;
+                for batch in &batches {
+                    for r in 0..batch.num_rows() {
+                        let orig = cur.as_deref().map_or(pos, |s| s[pos]);
+                        pos += 1;
+                        let tid = hex_id_col_at(batch, "trace_id", r);
+                        if f.matches_trace_id_hex(&tid) {
+                            out.push(orig);
+                        }
                     }
                 }
-            }
-        });
+                Ok(out)
+            })
+            .await??;
+        if next.is_empty() {
+            return Ok(Some(Vec::new()));
+        }
+        surviving = Some(next);
     }
 
     // Stage 5: text/regex filter (heaviest column: body / span_name / metric formatted text)
@@ -4368,519 +4636,1233 @@ async fn filter_rg_surviving_rows(
             ParquetSchemaKind::Traces => &["span_name"],
             ParquetSchemaKind::Metrics => &["metric_name", "value", "labels_json"],
         };
-        narrow_stage!(text_cols, |batches, cur, next| {
-            if batches.is_empty() {
-                let fallback = if schema_kind == ParquetSchemaKind::Metrics {
-                    " {}"
+        let (root_indices, ranges) = column_ranges_for_names(rg, arrow_schema, text_cols);
+        if !ranges.is_empty() {
+            fetch_missing_ranges(ctx, path, ranges, segments, bytes_read, mem_permits).await?;
+        }
+        let meta = arrow_meta.clone();
+        let segs = segments.clone();
+        let f = Arc::clone(filter);
+        let cur = surviving.take();
+        let next = ctx
+            .run_cpu(move || -> Result<Vec<usize>, String> {
+                let sel = cur
+                    .as_ref()
+                    .map(|rows| row_selection_from_indices(rows, rg_num_rows));
+                let batches = if root_indices.is_empty() {
+                    Vec::new()
                 } else {
-                    ""
+                    read_rg_projected_batches(&meta, file_size, &segs, rg_idx, &root_indices, sel)?
                 };
-                if filter.matches_text("") || filter.matches_text(fallback) {
-                    if let Some(s) = cur {
-                        next.extend_from_slice(s);
+                let mut out = Vec::new();
+                if batches.is_empty() {
+                    let fallback = if schema_kind == ParquetSchemaKind::Metrics {
+                        " {}"
                     } else {
-                        next.extend(0..rg_num_rows);
+                        ""
+                    };
+                    if f.matches_text("") || f.matches_text(fallback) {
+                        if let Some(s) = cur.as_deref() {
+                            out.extend_from_slice(s);
+                        } else {
+                            out.extend(0..rg_num_rows);
+                        }
                     }
-                }
-            } else {
-                let mut pos = 0usize;
-                for batch in &batches {
-                    let val_col = batch
-                        .column_by_name("value")
-                        .and_then(|c| c.as_any().downcast_ref::<Float64Array>());
-                    for r in 0..batch.num_rows() {
-                        let orig = cur.map_or(pos, |s| s[pos]);
-                        pos += 1;
-                        let matched = match schema_kind {
-                            ParquetSchemaKind::Logs => {
-                                let body = str_col_at(batch, "body", r).unwrap_or_default();
-                                filter.matches_text(&body)
+                } else {
+                    let mut pos = 0usize;
+                    for batch in &batches {
+                        let val_col = batch
+                            .column_by_name("value")
+                            .and_then(|c| c.as_any().downcast_ref::<Float64Array>());
+                        for r in 0..batch.num_rows() {
+                            let orig = cur.as_deref().map_or(pos, |s| s[pos]);
+                            pos += 1;
+                            let matched = match schema_kind {
+                                ParquetSchemaKind::Logs => {
+                                    let body = str_col_at(batch, "body", r).unwrap_or_default();
+                                    f.matches_text(&body)
+                                }
+                                ParquetSchemaKind::Traces => {
+                                    let sn = str_col_at(batch, "span_name", r).unwrap_or_default();
+                                    f.matches_text(&sn)
+                                }
+                                ParquetSchemaKind::Metrics => {
+                                    let mn =
+                                        str_col_at(batch, "metric_name", r).unwrap_or_default();
+                                    let v = val_col.filter(|c| !c.is_null(r)).map(|c| c.value(r));
+                                    let labels = str_col_at(batch, "labels_json", r)
+                                        .filter(|s| !s.is_empty())
+                                        .unwrap_or_else(|| "{}".to_owned());
+                                    let formatted = match v {
+                                        Some(fv) => format!("{mn}={fv} {labels}"),
+                                        None => format!("{mn} {labels}"),
+                                    };
+                                    f.matches_text(&mn) || f.matches_text(&formatted)
+                                }
+                            };
+                            if matched {
+                                out.push(orig);
                             }
-                            ParquetSchemaKind::Traces => {
-                                let sn = str_col_at(batch, "span_name", r).unwrap_or_default();
-                                filter.matches_text(&sn)
-                            }
-                            ParquetSchemaKind::Metrics => {
-                                let mn = str_col_at(batch, "metric_name", r).unwrap_or_default();
-                                let v = val_col.filter(|c| !c.is_null(r)).map(|c| c.value(r));
-                                let labels = str_col_at(batch, "labels_json", r)
-                                    .filter(|s| !s.is_empty())
-                                    .unwrap_or_else(|| "{}".to_owned());
-                                let formatted = match v {
-                                    Some(fv) => format!("{mn}={fv} {labels}"),
-                                    None => format!("{mn} {labels}"),
-                                };
-                                filter.matches_text(&mn) || filter.matches_text(&formatted)
-                            }
-                        };
-                        if matched {
-                            next.push(orig);
                         }
                     }
                 }
-            }
-        });
+                Ok(out)
+            })
+            .await??;
+        if next.is_empty() {
+            return Ok(Some(Vec::new()));
+        }
+        surviving = Some(next);
     }
 
     Ok(surviving)
 }
 
-#[allow(
-    clippy::too_many_arguments,
-    clippy::too_many_lines,
-    clippy::if_not_else
-)]
-async fn scan_parquet_object_range(
-    store: &Arc<dyn ObjectStore>,
-    obj: &CandidateObject,
-    source_file: &str,
+enum RgRowMatches {
+    All(usize),
+    Indices(Vec<usize>),
+}
+
+impl RgRowMatches {
+    fn len(&self) -> usize {
+        match self {
+            Self::All(n) => *n,
+            Self::Indices(v) => v.len(),
+        }
+    }
+
+    fn slice_rows(&self, rel_lo: usize, rel_hi: usize, dst: &mut Vec<usize>) {
+        match self {
+            Self::All(_) => dst.extend(rel_lo..rel_hi),
+            Self::Indices(v) => dst.extend_from_slice(&v[rel_lo..rel_hi]),
+        }
+    }
+}
+
+struct CompactRowData {
+    signal: &'static str,
+    timestamp_ns: u64,
+    service_name: String,
+    severity_number: u8,
+    severity_text: String,
+    span_name: String,
+    duration_ns: u64,
+    status_code: u8,
+    body_bytes: usize,
+    metric_name: String,
+    metric_value: Option<f64>,
+    group_key: Option<String>,
+    rg_idx: usize,
+    row_in_rg: usize,
+}
+
+impl CompactRowData {
+    fn as_ref(&self) -> MatchedRowRef<'_> {
+        MatchedRowRef {
+            signal: self.signal,
+            timestamp_ns: self.timestamp_ns,
+            service_name: &self.service_name,
+            severity_number: self.severity_number,
+            severity_text: &self.severity_text,
+            span_name: &self.span_name,
+            duration_ns: self.duration_ns,
+            status_code: self.status_code,
+            body_bytes: self.body_bytes,
+            metric_name: &self.metric_name,
+            metric_value: self.metric_value,
+        }
+    }
+}
+
+struct OrderedFileBuckets {
+    order: Vec<String>,
+    map: HashMap<String, (u64, u64, u64)>,
+}
+
+impl OrderedFileBuckets {
+    fn new() -> Self {
+        Self {
+            order: Vec::new(),
+            map: HashMap::new(),
+        }
+    }
+
+    fn record(&mut self, key: String, ts_ns: u64) {
+        if let Some(entry) = self.map.get_mut(&key) {
+            entry.0 += 1;
+            entry.1 = entry.1.min(ts_ns);
+            entry.2 = entry.2.max(ts_ns);
+        } else {
+            self.order.push(key.clone());
+            self.map.insert(key, (1, ts_ns, ts_ns));
+        }
+    }
+
+    fn into_vec(mut self) -> Vec<(String, u64, u64, u64)> {
+        self.order
+            .into_iter()
+            .filter_map(|k| self.map.remove(&k).map(|(c, lo, hi)| (k, c, lo, hi)))
+            .collect()
+    }
+}
+
+enum FileAggPayload {
+    None,
+    BucketsOnly(Vec<(String, u64, u64, u64)>),
+    Rows(Vec<CompactRowData>),
+}
+
+enum FileScanKind {
+    Parquet {
+        rg_matches: Vec<(usize, RgRowMatches)>,
+        deferred: Option<DeferredParquetFile>,
+    },
+    Ndjson {
+        hits: Vec<SearchHit>,
+    },
+}
+
+struct FileScanOutcome {
+    file_idx: usize,
+    source_file: String,
+    pruned: bool,
+    scanned: bool,
+    bytes_read: u64,
+    rows_scanned: u64,
+    matched_count: u64,
+    errors: Vec<String>,
+    agg: FileAggPayload,
+    kind: FileScanKind,
+}
+
+#[allow(clippy::too_many_lines)]
+fn extract_compact_row_from_batch(
+    batch: Option<&RecordBatch>,
+    r: usize,
+    schema_kind: ParquetSchemaKind,
     filter: &CompiledSearchFilter,
-    acc: &mut SearchAccumulator,
-    deferred_files: &mut Vec<DeferredParquetFile>,
-    sorted_candidates: &mut Vec<SortedHitCandidate>,
-    sort_seq: &mut u64,
-) {
+    needs_metric_body_bytes: bool,
+    rg_idx: usize,
+    orig_row: usize,
+) -> CompactRowData {
+    match schema_kind {
+        ParquetSchemaKind::Logs => {
+            let ts = batch.map_or(0, |b| extract_log_ts_at(b, r));
+            let sv = batch
+                .and_then(|b| str_col_at(b, "service_name", r))
+                .unwrap_or_default();
+            let sn = batch
+                .and_then(|b| b.column_by_name("severity_number"))
+                .and_then(|c| c.as_any().downcast_ref::<UInt8Array>())
+                .filter(|c| !c.is_null(r))
+                .map_or(0, |c| c.value(r));
+            let raw_st = batch
+                .and_then(|b| str_col_at(b, "severity_text", r))
+                .unwrap_or_default();
+            let st = if raw_st.is_empty() && sn > 0 {
+                severity_num_to_text(sn).to_owned()
+            } else {
+                raw_st
+            };
+            let b_len = batch
+                .and_then(|b| str_col_at(b, "body", r))
+                .map_or(0, |s| s.len());
+            let gk = filter.group_by.key_for_log(ts, &sv, sn, &st);
+            CompactRowData {
+                signal: "logs",
+                timestamp_ns: ts,
+                service_name: sv,
+                severity_number: sn,
+                severity_text: st,
+                span_name: String::new(),
+                duration_ns: 0,
+                status_code: 0,
+                body_bytes: b_len,
+                metric_name: String::new(),
+                metric_value: None,
+                group_key: gk,
+                rg_idx,
+                row_in_rg: orig_row,
+            }
+        }
+        ParquetSchemaKind::Traces => {
+            let ts = batch.map_or(0, |b| extract_single_ts_at(b, "start_time_unix_nano", r));
+            let sv = batch
+                .and_then(|b| str_col_at(b, "service_name", r))
+                .unwrap_or_default();
+            let sp = batch
+                .and_then(|b| str_col_at(b, "span_name", r))
+                .unwrap_or_default();
+            let dur = batch.map_or(0, |b| duration_col_at(b, "duration_ns", r));
+            let sc = batch.map_or(0, |b| status_col_at(b, "status_code", r));
+            let b_len = sp.len();
+            let gk = filter.group_by.key_for_trace(ts, &sv, &sp, sc);
+            CompactRowData {
+                signal: "traces",
+                timestamp_ns: ts,
+                service_name: sv,
+                severity_number: 0,
+                severity_text: String::new(),
+                span_name: sp,
+                duration_ns: dur,
+                status_code: sc,
+                body_bytes: b_len,
+                metric_name: String::new(),
+                metric_value: None,
+                group_key: gk,
+                rg_idx,
+                row_in_rg: orig_row,
+            }
+        }
+        ParquetSchemaKind::Metrics => {
+            let ts = batch.map_or(0, |b| extract_single_ts_at(b, "time_unix_nano", r));
+            let sv = batch
+                .and_then(|b| str_col_at(b, "service_name", r))
+                .unwrap_or_default();
+            let mn = batch
+                .and_then(|b| str_col_at(b, "metric_name", r))
+                .unwrap_or_default();
+            let mv = batch
+                .and_then(|b| b.column_by_name("value"))
+                .and_then(|c| c.as_any().downcast_ref::<Float64Array>())
+                .filter(|c| !c.is_null(r))
+                .map(|c| c.value(r));
+            let b_len = if needs_metric_body_bytes {
+                let labels = batch
+                    .and_then(|b| str_col_at(b, "labels_json", r))
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or_else(|| "{}".to_owned());
+                match mv {
+                    Some(v) => format!("{mn}={v} {labels}").len(),
+                    None => format!("{mn} {labels}").len(),
+                }
+            } else {
+                0
+            };
+            let gk = filter.group_by.key_for_metric(ts, &sv, &mn);
+            CompactRowData {
+                signal: "metrics",
+                timestamp_ns: ts,
+                service_name: sv,
+                severity_number: 0,
+                severity_text: String::new(),
+                span_name: String::new(),
+                duration_ns: 0,
+                status_code: 0,
+                body_bytes: b_len,
+                metric_name: mn,
+                metric_value: mv,
+                group_key: gk,
+                rg_idx,
+                row_in_rg: orig_row,
+            }
+        }
+    }
+}
+
+type RgAggOutput = (Vec<(String, u64)>, Vec<CompactRowData>);
+
+#[allow(clippy::too_many_lines)]
+async fn scan_parquet_object_concurrent(
+    ctx: Arc<SearchExecCtx>,
+    file_idx: usize,
+    obj: CandidateObject,
+) -> FileScanOutcome {
+    let source_file = obj.location.as_ref().to_owned();
+    let mut mem_permits: Vec<OwnedSemaphorePermit> = Vec::new();
+    let mut bytes_read = 0u64;
+
     let file_size = match obj.size {
         Some(sz) => sz,
-        None => match store.head(&obj.location).await {
+        None => match ctx.head_object(&obj.location).await {
             Ok(meta) => meta.size,
             Err(e) => {
-                acc.record_file_error(source_file, &format!("head failed: {e}"));
-                return;
+                return FileScanOutcome {
+                    file_idx,
+                    source_file,
+                    pruned: false,
+                    scanned: false,
+                    bytes_read,
+                    rows_scanned: 0,
+                    matched_count: 0,
+                    errors: vec![e],
+                    agg: FileAggPayload::None,
+                    kind: FileScanKind::Parquet {
+                        rg_matches: Vec::new(),
+                        deferred: None,
+                    },
+                };
             }
         },
     };
 
-    let mut file_bytes_read = 0u64;
-    let (parquet_meta, mut segments) =
-        match fetch_parquet_footer(store, &obj.location, file_size, &mut file_bytes_read).await {
-            Ok(res) => res,
-            Err(e) => {
-                acc.report.bytes_read = acc.report.bytes_read.saturating_add(file_bytes_read);
-                acc.record_file_error(source_file, &e);
-                return;
-            }
-        };
+    let (parquet_meta, mut segments) = match fetch_parquet_footer(
+        &ctx,
+        &obj.location,
+        file_size,
+        &mut bytes_read,
+        &mut mem_permits,
+    )
+    .await
+    {
+        Ok(res) => res,
+        Err(e) => {
+            return FileScanOutcome {
+                file_idx,
+                source_file,
+                pruned: false,
+                scanned: false,
+                bytes_read,
+                rows_scanned: 0,
+                matched_count: 0,
+                errors: vec![e],
+                agg: FileAggPayload::None,
+                kind: FileScanKind::Parquet {
+                    rg_matches: Vec::new(),
+                    deferred: None,
+                },
+            };
+        }
+    };
+
     let arrow_meta =
         match ArrowReaderMetadata::try_new(Arc::clone(&parquet_meta), ArrowReaderOptions::new()) {
             Ok(m) => m,
             Err(e) => {
-                acc.report.bytes_read = acc.report.bytes_read.saturating_add(file_bytes_read);
-                acc.record_file_error(source_file, &format!("arrow schema error: {e}"));
-                return;
+                return FileScanOutcome {
+                    file_idx,
+                    source_file,
+                    pruned: false,
+                    scanned: false,
+                    bytes_read,
+                    rows_scanned: 0,
+                    matched_count: 0,
+                    errors: vec![format!("arrow schema error: {e}")],
+                    agg: FileAggPayload::None,
+                    kind: FileScanKind::Parquet {
+                        rg_matches: Vec::new(),
+                        deferred: None,
+                    },
+                };
             }
         };
 
     let schema_kind = detect_parquet_schema_kind(arrow_meta.schema());
     let matches_signal = match schema_kind {
-        ParquetSchemaKind::Logs => filter.signal.matches_logs(),
-        ParquetSchemaKind::Traces => filter.signal.matches_traces(),
-        ParquetSchemaKind::Metrics => filter.signal.matches_metrics(),
+        ParquetSchemaKind::Logs => ctx.filter.signal.matches_logs(),
+        ParquetSchemaKind::Traces => ctx.filter.signal.matches_traces(),
+        ParquetSchemaKind::Metrics => ctx.filter.signal.matches_metrics(),
     };
     if !matches_signal
-        || (schema_kind == ParquetSchemaKind::Metrics && !filter.trace_id_hex.is_empty())
+        || (schema_kind == ParquetSchemaKind::Metrics && !ctx.filter.trace_id_hex.is_empty())
     {
-        acc.report.bytes_read = acc.report.bytes_read.saturating_add(file_bytes_read);
-        acc.report.files_pruned += 1;
-        return;
+        return FileScanOutcome {
+            file_idx,
+            source_file,
+            pruned: true,
+            scanned: false,
+            bytes_read,
+            rows_scanned: 0,
+            matched_count: 0,
+            errors: Vec::new(),
+            agg: FileAggPayload::None,
+            kind: FileScanKind::Parquet {
+                rg_matches: Vec::new(),
+                deferred: None,
+            },
+        };
     }
 
     let num_rgs = parquet_meta.num_row_groups();
     let mut selected_rgs = Vec::with_capacity(num_rgs);
     for rg_idx in 0..num_rgs {
         let rg = parquet_meta.row_group(rg_idx);
-        if !row_group_pruned_by_stats(rg, schema_kind, filter) {
+        if !row_group_pruned_by_stats(rg, schema_kind, &ctx.filter) {
             selected_rgs.push(rg_idx);
         }
     }
     if num_rgs > 0 && selected_rgs.is_empty() {
-        acc.report.bytes_read = acc.report.bytes_read.saturating_add(file_bytes_read);
-        acc.report.files_pruned += 1;
-        return;
+        return FileScanOutcome {
+            file_idx,
+            source_file,
+            pruned: true,
+            scanned: false,
+            bytes_read,
+            rows_scanned: 0,
+            matched_count: 0,
+            errors: Vec::new(),
+            agg: FileAggPayload::None,
+            kind: FileScanKind::Parquet {
+                rg_matches: Vec::new(),
+                deferred: None,
+            },
+        };
     }
 
-    acc.report.files_scanned += 1;
-    let mut deferred_file_id: Option<usize> = None;
-    let has_agg_or_sort = filter.group_by != GroupBy::None
-        || acc.stats.is_some()
-        || acc.timechart.is_some()
-        || acc.hit_sort.is_some();
+    let buckets_only = ctx.filter.group_by != GroupBy::None
+        && ctx.filter.pipe.stats.is_none()
+        && ctx.filter.pipe.timechart.is_none()
+        && ctx.hit_sort.is_none();
+    let needs_rows = ctx.filter.pipe.stats.is_some()
+        || ctx.filter.pipe.timechart.is_some()
+        || ctx.hit_sort.is_some();
+
+    let mut rows_scanned = 0u64;
+    let mut matched_count = 0u64;
+    let mut rg_matches: Vec<(usize, RgRowMatches)> = Vec::new();
+    let mut file_buckets = OrderedFileBuckets::new();
+    let mut compact_rows: Vec<CompactRowData> = Vec::new();
+    let mut errors: Vec<String> = Vec::new();
 
     for rg_idx in selected_rgs {
         let rg = parquet_meta.row_group(rg_idx);
         let rg_num_rows = usize::try_from(rg.num_rows()).unwrap_or(0);
-        acc.report.rows_scanned = acc.report.rows_scanned.saturating_add(rg_num_rows as u64);
+        rows_scanned = rows_scanned.saturating_add(rg_num_rows as u64);
 
         let surviving_opt = match filter_rg_surviving_rows(
-            store,
+            &ctx,
             &obj.location,
             file_size,
             &arrow_meta,
             rg_idx,
             schema_kind,
-            filter,
             &mut segments,
-            &mut file_bytes_read,
+            &mut bytes_read,
+            &mut mem_permits,
         )
         .await
         {
             Ok(s) => s,
             Err(e) => {
-                acc.record_file_error(source_file, &e);
+                errors.push(e);
                 break;
             }
         };
 
-        let surviving_count = match surviving_opt.as_ref() {
-            Some(rows) => rows.len(),
-            None => rg_num_rows,
-        };
+        let surviving_count = surviving_opt.as_ref().map_or(rg_num_rows, Vec::len);
         if surviving_count == 0 {
             continue;
         }
+        matched_count = matched_count.saturating_add(surviving_count as u64);
 
-        let mut hit_rows_to_materialize: Vec<usize> = Vec::new();
-
-        if !has_agg_or_sort {
-            // Fast path: no group_by / stats / timechart / hit_sort.
-            // Count matched rows and identify ONLY those rows falling in [offset, offset + limit).
-            let start_idx = acc.report.rows_matched;
-            let end_idx = start_idx.saturating_add(surviving_count as u64);
-            acc.report.rows_matched = end_idx;
-            if end_idx > acc.end_u64 {
-                acc.report.truncated = true;
-            }
-            let win_lo = start_idx.max(acc.offset_u64);
-            let win_hi = end_idx.min(acc.end_u64);
-            if win_lo < win_hi {
-                let rel_lo = usize::try_from(win_lo - start_idx).unwrap_or(0);
-                let rel_hi = usize::try_from(win_hi - start_idx).unwrap_or(0);
-                match surviving_opt.as_ref() {
-                    Some(rows) => hit_rows_to_materialize.extend_from_slice(&rows[rel_lo..rel_hi]),
-                    None => hit_rows_to_materialize.extend(rel_lo..rel_hi),
-                }
-            }
-        } else {
-            // Read ONLY the columns needed for group_by / stats / timechart / hit_sort.
-            let agg_cols = needed_agg_sort_cols(schema_kind, filter, acc.hit_sort.as_ref());
+        if buckets_only || needs_rows {
+            let agg_cols = needed_agg_sort_cols(schema_kind, &ctx.filter, ctx.hit_sort.as_ref());
             let (root_indices, ranges) =
                 column_ranges_for_names(rg, arrow_meta.schema(), &agg_cols);
             if !ranges.is_empty()
                 && let Err(e) = fetch_missing_ranges(
-                    store,
+                    &ctx,
                     &obj.location,
                     ranges,
                     &mut segments,
-                    &mut file_bytes_read,
+                    &mut bytes_read,
+                    &mut mem_permits,
                 )
                 .await
             {
-                acc.record_file_error(source_file, &e);
+                errors.push(e);
                 break;
             }
-            let sel = surviving_opt
-                .as_ref()
-                .map(|rows| row_selection_from_indices(rows, rg_num_rows));
-            let batches = if root_indices.is_empty() {
-                Vec::new()
-            } else {
-                match read_rg_projected_batches(
-                    &arrow_meta,
-                    file_size,
-                    &segments,
-                    rg_idx,
-                    &root_indices,
-                    sel,
-                ) {
-                    Ok(b) => b,
-                    Err(e) => {
-                        acc.record_file_error(source_file, &e);
-                        break;
-                    }
-                }
-            };
-
-            let needs_metric_body_bytes = acc
+            let meta = arrow_meta.clone();
+            let segs = segments.clone();
+            let f = Arc::clone(&ctx.filter);
+            let needs_metric_body_bytes = ctx
                 .hit_sort
                 .as_ref()
                 .is_some_and(|s| s.field == "body_bytes")
-                || filter.pipe.stats.as_ref().is_some_and(|s| {
+                || f.pipe.stats.as_ref().is_some_and(|s| {
                     s.aggs
                         .iter()
                         .any(|a| a.func.field() == Some(MetricField::BodyBytes))
                 })
-                || filter
-                    .pipe
+                || f.pipe
                     .timechart
                     .as_ref()
                     .is_some_and(|t| t.agg.func.field() == Some(MetricField::BodyBytes));
-            let mut record_one = |orig_row: usize, batch: Option<&RecordBatch>, r: usize| {
-                let (
-                    ts_ns,
-                    svc,
-                    sev_num,
-                    sev_text,
-                    span_name,
-                    duration_ns,
-                    status_code,
-                    body_bytes,
-                    metric_name,
-                    metric_value,
-                    signal_str,
-                    group_key,
-                ) = match schema_kind {
-                    ParquetSchemaKind::Logs => {
-                        let ts = batch.map_or(0, |b| extract_log_ts_at(b, r));
-                        let sv = batch
-                            .and_then(|b| str_col_at(b, "service_name", r))
-                            .unwrap_or_default();
-                        let sn = batch
-                            .and_then(|b| b.column_by_name("severity_number"))
-                            .and_then(|c| c.as_any().downcast_ref::<UInt8Array>())
-                            .filter(|c| !c.is_null(r))
-                            .map_or(0, |c| c.value(r));
-                        let raw_st = batch
-                            .and_then(|b| str_col_at(b, "severity_text", r))
-                            .unwrap_or_default();
-                        let st = if raw_st.is_empty() && sn > 0 {
-                            severity_num_to_text(sn).to_owned()
-                        } else {
-                            raw_st
-                        };
-                        let b_len = batch
-                            .and_then(|b| str_col_at(b, "body", r))
-                            .map_or(0, |s| s.len());
-                        let gk = filter.group_by.key_for_log(ts, &sv, sn, &st);
-                        (
-                            ts,
-                            sv,
-                            sn,
-                            st,
-                            String::new(),
-                            0u64,
-                            0u8,
-                            b_len,
-                            String::new(),
-                            None,
-                            "logs",
-                            gk,
-                        )
-                    }
-                    ParquetSchemaKind::Traces => {
-                        let ts =
-                            batch.map_or(0, |b| extract_single_ts_at(b, "start_time_unix_nano", r));
-                        let sv = batch
-                            .and_then(|b| str_col_at(b, "service_name", r))
-                            .unwrap_or_default();
-                        let sp = batch
-                            .and_then(|b| str_col_at(b, "span_name", r))
-                            .unwrap_or_default();
-                        let dur = batch.map_or(0, |b| duration_col_at(b, "duration_ns", r));
-                        let sc = batch.map_or(0, |b| status_col_at(b, "status_code", r));
-                        let b_len = sp.len();
-                        let gk = filter.group_by.key_for_trace(ts, &sv, &sp, sc);
-                        (
-                            ts,
-                            sv,
-                            0u8,
-                            String::new(),
-                            sp,
-                            dur,
-                            sc,
-                            b_len,
-                            String::new(),
-                            None,
-                            "traces",
-                            gk,
-                        )
-                    }
-                    ParquetSchemaKind::Metrics => {
-                        let ts = batch.map_or(0, |b| extract_single_ts_at(b, "time_unix_nano", r));
-                        let sv = batch
-                            .and_then(|b| str_col_at(b, "service_name", r))
-                            .unwrap_or_default();
-                        let mn = batch
-                            .and_then(|b| str_col_at(b, "metric_name", r))
-                            .unwrap_or_default();
-                        let mv = batch
-                            .and_then(|b| b.column_by_name("value"))
-                            .and_then(|c| c.as_any().downcast_ref::<Float64Array>())
-                            .filter(|c| !c.is_null(r))
-                            .map(|c| c.value(r));
-                        let b_len = if needs_metric_body_bytes {
-                            let labels = batch
-                                .and_then(|b| str_col_at(b, "labels_json", r))
-                                .filter(|s| !s.is_empty())
-                                .unwrap_or_else(|| "{}".to_owned());
-                            match mv {
-                                Some(v) => format!("{mn}={v} {labels}").len(),
-                                None => format!("{mn} {labels}").len(),
+            let surv_for_cpu = surviving_opt.clone();
+            let cpu_res = ctx
+                .run_cpu(move || -> Result<RgAggOutput, String> {
+                    let sel = surv_for_cpu
+                        .as_ref()
+                        .map(|rows| row_selection_from_indices(rows, rg_num_rows));
+                    let batches = if root_indices.is_empty() {
+                        Vec::new()
+                    } else {
+                        read_rg_projected_batches(
+                            &meta,
+                            file_size,
+                            &segs,
+                            rg_idx,
+                            &root_indices,
+                            sel,
+                        )?
+                    };
+                    if buckets_only {
+                        let mut pairs = Vec::with_capacity(surviving_count);
+                        if batches.is_empty() {
+                            for pos in 0..surviving_count {
+                                let orig = surv_for_cpu.as_deref().map_or(pos, |s| s[pos]);
+                                let row = extract_compact_row_from_batch(
+                                    None,
+                                    0,
+                                    schema_kind,
+                                    &f,
+                                    false,
+                                    rg_idx,
+                                    orig,
+                                );
+                                if let Some(k) = row.group_key {
+                                    pairs.push((k, row.timestamp_ns));
+                                }
                             }
                         } else {
-                            0
-                        };
-                        let gk = filter.group_by.key_for_metric(ts, &sv, &mn);
-                        (
-                            ts,
-                            sv,
-                            0u8,
-                            String::new(),
-                            String::new(),
-                            0u64,
-                            0u8,
-                            b_len,
-                            mn,
-                            mv,
-                            "metrics",
-                            gk,
-                        )
+                            let mut pos = 0usize;
+                            for batch in &batches {
+                                for r in 0..batch.num_rows() {
+                                    let orig = surv_for_cpu.as_deref().map_or(pos, |s| s[pos]);
+                                    pos += 1;
+                                    let row = extract_compact_row_from_batch(
+                                        Some(batch),
+                                        r,
+                                        schema_kind,
+                                        &f,
+                                        false,
+                                        rg_idx,
+                                        orig,
+                                    );
+                                    if let Some(k) = row.group_key {
+                                        pairs.push((k, row.timestamp_ns));
+                                    }
+                                }
+                            }
+                        }
+                        Ok((pairs, Vec::new()))
+                    } else {
+                        let mut rows_out = Vec::with_capacity(surviving_count);
+                        if batches.is_empty() {
+                            for pos in 0..surviving_count {
+                                let orig = surv_for_cpu.as_deref().map_or(pos, |s| s[pos]);
+                                rows_out.push(extract_compact_row_from_batch(
+                                    None,
+                                    0,
+                                    schema_kind,
+                                    &f,
+                                    needs_metric_body_bytes,
+                                    rg_idx,
+                                    orig,
+                                ));
+                            }
+                        } else {
+                            let mut pos = 0usize;
+                            for batch in &batches {
+                                for r in 0..batch.num_rows() {
+                                    let orig = surv_for_cpu.as_deref().map_or(pos, |s| s[pos]);
+                                    pos += 1;
+                                    rows_out.push(extract_compact_row_from_batch(
+                                        Some(batch),
+                                        r,
+                                        schema_kind,
+                                        &f,
+                                        needs_metric_body_bytes,
+                                        rg_idx,
+                                        orig,
+                                    ));
+                                }
+                            }
+                        }
+                        Ok((Vec::new(), rows_out))
                     }
-                };
-                let row_ref = MatchedRowRef {
-                    signal: signal_str,
-                    timestamp_ns: ts_ns,
-                    service_name: &svc,
+                })
+                .await;
+
+            match cpu_res {
+                Ok(Ok((bucket_pairs, rows_out))) => {
+                    for (k, ts) in bucket_pairs {
+                        file_buckets.record(k, ts);
+                    }
+                    compact_rows.extend(rows_out);
+                }
+                Ok(Err(e)) | Err(e) => {
+                    errors.push(e);
+                    break;
+                }
+            }
+        }
+
+        let rg_match = match surviving_opt {
+            Some(v) => RgRowMatches::Indices(v),
+            None => RgRowMatches::All(rg_num_rows),
+        };
+        rg_matches.push((rg_idx, rg_match));
+    }
+
+    let keep_deferred = matched_count > 0
+        && (ctx.hit_sort.is_some() || !ctx.hits_satisfied.load(Ordering::Acquire));
+    let deferred = if keep_deferred {
+        // Keep cached segments only when small relative to memory budget to keep ready queue lean.
+        let seg_bytes: usize = segments.iter().map(|(_, b)| b.len()).sum();
+        let seg_cap = usize::try_from(
+            u64::from(ctx.mem_budget.max_kib)
+                .saturating_mul(1024)
+                .saturating_div(ctx.max_concurrent_requests.max(1) as u64),
+        )
+        .unwrap_or(usize::MAX);
+        let kept_segments = if seg_bytes <= seg_cap.max(256 * 1024) {
+            segments
+        } else {
+            Vec::new()
+        };
+        Some(DeferredParquetFile {
+            path: obj.location,
+            source_file: source_file.clone(),
+            file_size,
+            schema_kind,
+            arrow_meta,
+            segments: kept_segments,
+        })
+    } else {
+        None
+    };
+
+    let agg = if buckets_only {
+        FileAggPayload::BucketsOnly(file_buckets.into_vec())
+    } else if needs_rows {
+        FileAggPayload::Rows(compact_rows)
+    } else {
+        FileAggPayload::None
+    };
+
+    FileScanOutcome {
+        file_idx,
+        source_file,
+        pruned: false,
+        scanned: true,
+        bytes_read,
+        rows_scanned,
+        matched_count,
+        errors,
+        agg,
+        kind: FileScanKind::Parquet {
+            rg_matches,
+            deferred,
+        },
+    }
+}
+
+async fn scan_ndjson_object_concurrent(
+    ctx: Arc<SearchExecCtx>,
+    file_idx: usize,
+    obj: CandidateObject,
+) -> FileScanOutcome {
+    let source_file = obj.location.as_ref().to_owned();
+    let mut mem_permits: Vec<OwnedSemaphorePermit> = Vec::new();
+    let raw = match ctx
+        .get_object_bytes(&obj.location, obj.size, &mut mem_permits)
+        .await
+    {
+        Ok(b) => b,
+        Err(e) => {
+            return FileScanOutcome {
+                file_idx,
+                source_file,
+                pruned: false,
+                scanned: false,
+                bytes_read: 0,
+                rows_scanned: 0,
+                matched_count: 0,
+                errors: vec![e],
+                agg: FileAggPayload::None,
+                kind: FileScanKind::Ndjson { hits: Vec::new() },
+            };
+        }
+    };
+    let bytes_read = raw.len() as u64;
+    let f = Arc::clone(&ctx.filter);
+    let sf = source_file.clone();
+    let keep_hits = if ctx.hit_sort.is_none() && ctx.hits_satisfied.load(Ordering::Acquire) {
+        0
+    } else {
+        ctx.max_hits_per_file
+    };
+    let hit_sort = ctx.hit_sort.clone();
+    let buckets_only = f.group_by != GroupBy::None
+        && f.pipe.stats.is_none()
+        && f.pipe.timechart.is_none()
+        && hit_sort.is_none();
+    let needs_rows = f.pipe.stats.is_some() || f.pipe.timechart.is_some() || hit_sort.is_some();
+
+    let res = ctx
+        .run_cpu(move || {
+            let lower = sf.to_ascii_lowercase();
+            let mut local_filter_acc = NdjsonLocalCollector {
+                rows_scanned: 0,
+                matched_count: 0,
+                keep_hits,
+                hit_sort,
+                buckets_only,
+                needs_rows,
+                buckets: OrderedFileBuckets::new(),
+                rows: Vec::new(),
+                hits: Vec::new(),
+            };
+            scan_ndjson_file_local(&lower, &raw, &sf, &f, &mut local_filter_acc)?;
+            Ok::<_, String>(local_filter_acc)
+        })
+        .await;
+
+    match res {
+        Ok(Ok(local)) => {
+            let agg = if local.buckets_only {
+                FileAggPayload::BucketsOnly(local.buckets.into_vec())
+            } else if local.needs_rows {
+                FileAggPayload::Rows(local.rows)
+            } else {
+                FileAggPayload::None
+            };
+            FileScanOutcome {
+                file_idx,
+                source_file,
+                pruned: false,
+                scanned: true,
+                bytes_read,
+                rows_scanned: local.rows_scanned,
+                matched_count: local.matched_count,
+                errors: Vec::new(),
+                agg,
+                kind: FileScanKind::Ndjson { hits: local.hits },
+            }
+        }
+        Ok(Err(e)) | Err(e) => FileScanOutcome {
+            file_idx,
+            source_file,
+            pruned: false,
+            scanned: false,
+            bytes_read,
+            rows_scanned: 0,
+            matched_count: 0,
+            errors: vec![e],
+            agg: FileAggPayload::None,
+            kind: FileScanKind::Ndjson { hits: Vec::new() },
+        },
+    }
+}
+
+struct NdjsonLocalCollector {
+    rows_scanned: u64,
+    matched_count: u64,
+    keep_hits: usize,
+    hit_sort: Option<SortStage>,
+    buckets_only: bool,
+    needs_rows: bool,
+    buckets: OrderedFileBuckets,
+    rows: Vec<CompactRowData>,
+    hits: Vec<SearchHit>,
+}
+
+#[allow(clippy::too_many_lines)]
+fn scan_ndjson_file_local(
+    lower_path: &str,
+    raw: &[u8],
+    source_file: &str,
+    filter: &CompiledSearchFilter,
+    out: &mut NdjsonLocalCollector,
+) -> Result<(), String> {
+    let data = decompress_bounded(lower_path, raw)?;
+    let path_is_traces = path_has_segment(source_file, "traces");
+
+    for line in data.split(|&b| b == b'\n') {
+        let trimmed = line.trim_ascii();
+        if trimmed.is_empty() {
+            continue;
+        }
+        out.rows_scanned += 1;
+        let mut row = ParsedNdjsonRow::parse(trimmed);
+        let is_trace = if row.explicit_signal == "traces" {
+            true
+        } else if row.explicit_signal == "logs" {
+            false
+        } else {
+            path_is_traces
+                || !row.span_name.is_empty()
+                || (row.has_trace_metrics && row.body.is_empty())
+        };
+        if (is_trace && !filter.signal.matches_traces())
+            || (!is_trace && !filter.signal.matches_logs())
+        {
+            continue;
+        }
+        if row.service.is_empty() {
+            "unknown".clone_into(&mut row.service);
+        }
+        if !filter.matches_time(row.ts_ns)
+            || !filter.matches_service(&row.service)
+            || !filter.matches_trace_id_hex(&row.trace_hex)
+        {
+            continue;
+        }
+        let hit = if is_trace {
+            if !filter.matches_text(&row.span_name) {
+                continue;
+            }
+            let gk = filter.group_by.key_for_trace(
+                row.ts_ns,
+                &row.service,
+                &row.span_name,
+                row.status_code,
+            );
+            out.matched_count += 1;
+            if out.buckets_only {
+                if let Some(k) = gk {
+                    out.buckets.record(k, row.ts_ns);
+                }
+            } else if out.needs_rows {
+                out.rows.push(CompactRowData {
+                    signal: "traces",
+                    timestamp_ns: row.ts_ns,
+                    service_name: row.service.clone(),
+                    severity_number: 0,
+                    severity_text: String::new(),
+                    span_name: row.span_name.clone(),
+                    duration_ns: row.duration_ns,
+                    status_code: row.status_code,
+                    body_bytes: row.span_name.len(),
+                    metric_name: String::new(),
+                    metric_value: None,
+                    group_key: gk,
+                    rg_idx: 0,
+                    row_in_rg: 0,
+                });
+            }
+            let want_hit = out.hit_sort.is_some() || out.hits.len() < out.keep_hits;
+            want_hit.then(|| SearchHit {
+                signal: "traces".to_owned(),
+                timestamp_ns: row.ts_ns,
+                service_name: row.service,
+                severity_number: 0,
+                severity_text: String::new(),
+                trace_id: row.trace_hex,
+                span_id: row.span_hex,
+                span_name: row.span_name,
+                duration_ns: row.duration_ns,
+                status_code: row.status_code,
+                body: String::new(),
+                metric_name: String::new(),
+                metric_value: None,
+                attributes_json: if row.attrs_json.is_empty() {
+                    "{}".to_owned()
+                } else {
+                    row.attrs_json
+                },
+                source_file: source_file.to_owned(),
+            })
+        } else {
+            let sev_num = row.explicit_sev_num.unwrap_or_else(|| {
+                if row.sev_text.is_empty() {
+                    0
+                } else {
+                    severity_from_label(&row.sev_text)
+                }
+            });
+            if sev_num < filter.min_severity {
+                continue;
+            }
+            if row.body.is_empty() {
+                row.body = String::from_utf8_lossy(trimmed).into_owned();
+            }
+            if !filter.matches_text(&row.body) {
+                continue;
+            }
+            if row.sev_text.is_empty() && sev_num > 0 {
+                severity_num_to_text(sev_num).clone_into(&mut row.sev_text);
+            }
+            let gk = filter
+                .group_by
+                .key_for_log(row.ts_ns, &row.service, sev_num, &row.sev_text);
+            out.matched_count += 1;
+            if out.buckets_only {
+                if let Some(k) = gk {
+                    out.buckets.record(k, row.ts_ns);
+                }
+            } else if out.needs_rows {
+                out.rows.push(CompactRowData {
+                    signal: "logs",
+                    timestamp_ns: row.ts_ns,
+                    service_name: row.service.clone(),
                     severity_number: sev_num,
-                    severity_text: &sev_text,
-                    span_name: &span_name,
-                    duration_ns,
-                    status_code,
-                    body_bytes,
-                    metric_name: &metric_name,
-                    metric_value,
-                };
-                if acc.record_match(&row_ref, group_key) {
+                    severity_text: row.sev_text.clone(),
+                    span_name: String::new(),
+                    duration_ns: 0,
+                    status_code: 0,
+                    body_bytes: row.body.len(),
+                    metric_name: String::new(),
+                    metric_value: None,
+                    group_key: gk,
+                    rg_idx: 0,
+                    row_in_rg: 0,
+                });
+            }
+            let want_hit = out.hit_sort.is_some() || out.hits.len() < out.keep_hits;
+            want_hit.then(|| SearchHit {
+                signal: "logs".to_owned(),
+                timestamp_ns: row.ts_ns,
+                service_name: row.service,
+                severity_number: sev_num,
+                severity_text: row.sev_text,
+                trace_id: row.trace_hex,
+                span_id: row.span_hex,
+                span_name: String::new(),
+                duration_ns: 0,
+                status_code: 0,
+                body: row.body,
+                metric_name: String::new(),
+                metric_value: None,
+                attributes_json: if row.attrs_json.is_empty() {
+                    "{}".to_owned()
+                } else {
+                    row.attrs_json
+                },
+                source_file: source_file.to_owned(),
+            })
+        };
+        if let Some(h) = hit {
+            out.hits.push(h);
+        }
+    }
+    Ok(())
+}
+
+async fn scan_object_concurrent(
+    ctx: Arc<SearchExecCtx>,
+    file_idx: usize,
+    obj: CandidateObject,
+) -> FileScanOutcome {
+    let lower = obj.location.as_ref().to_ascii_lowercase();
+    if lower.ends_with(".parquet") {
+        scan_parquet_object_concurrent(ctx, file_idx, obj).await
+    } else {
+        scan_ndjson_object_concurrent(ctx, file_idx, obj).await
+    }
+}
+
+async fn materialize_parquet_rg_hits(
+    ctx: &SearchExecCtx,
+    df: &mut DeferredParquetFile,
+    rg_idx: usize,
+    row_indices: &[usize],
+    acc: &mut SearchAccumulator,
+) {
+    if row_indices.is_empty() {
+        return;
+    }
+    let rg = df.arrow_meta.metadata().row_group(rg_idx);
+    let rg_num_rows = usize::try_from(rg.num_rows()).unwrap_or(0);
+    let (root_indices, ranges) =
+        column_ranges_for_names(rg, df.arrow_meta.schema(), hit_payload_cols(df.schema_kind));
+    let mut read_bytes = 0u64;
+    let mut mem_permits = Vec::new();
+    if !ranges.is_empty()
+        && let Err(e) = fetch_missing_ranges(
+            ctx,
+            &df.path,
+            ranges,
+            &mut df.segments,
+            &mut read_bytes,
+            &mut mem_permits,
+        )
+        .await
+    {
+        acc.report.bytes_read = acc.report.bytes_read.saturating_add(read_bytes);
+        acc.record_file_error(&df.source_file, &e);
+        return;
+    }
+    acc.report.bytes_read = acc.report.bytes_read.saturating_add(read_bytes);
+    let sel = row_selection_from_indices(row_indices, rg_num_rows);
+    let batches = match read_rg_projected_batches(
+        &df.arrow_meta,
+        df.file_size,
+        &df.segments,
+        rg_idx,
+        &root_indices,
+        Some(sel),
+    ) {
+        Ok(b) => b,
+        Err(e) => {
+            acc.record_file_error(&df.source_file, &e);
+            return;
+        }
+    };
+    for batch in &batches {
+        for r in 0..batch.num_rows() {
+            acc.push_hit(build_hit_from_batch(
+                batch,
+                r,
+                df.schema_kind,
+                &df.source_file,
+            ));
+        }
+    }
+}
+
+#[allow(clippy::too_many_lines)]
+async fn fold_file_outcome(
+    ctx: &SearchExecCtx,
+    outcome: FileScanOutcome,
+    acc: &mut SearchAccumulator,
+    deferred_files: &mut Vec<DeferredParquetFile>,
+    sorted_candidates: &mut Vec<SortedHitCandidate>,
+    sort_seq: &mut u64,
+) {
+    acc.report.bytes_read = acc.report.bytes_read.saturating_add(outcome.bytes_read);
+    acc.report.rows_scanned = acc.report.rows_scanned.saturating_add(outcome.rows_scanned);
+    if outcome.pruned {
+        acc.report.files_pruned += 1;
+    }
+    if outcome.scanned {
+        acc.report.files_scanned += 1;
+    }
+    for e in &outcome.errors {
+        acc.record_file_error(&outcome.source_file, e);
+    }
+
+    if outcome.matched_count == 0 {
+        return;
+    }
+
+    let start_global = acc.report.rows_matched;
+    let end_global = start_global.saturating_add(outcome.matched_count);
+
+    match outcome.agg {
+        FileAggPayload::None => {
+            acc.report.rows_matched = end_global;
+            if acc.hit_sort.is_none() && end_global > acc.end_u64 {
+                acc.report.truncated = true;
+            }
+        }
+        FileAggPayload::BucketsOnly(entries) => {
+            acc.report.rows_matched = end_global;
+            if acc.hit_sort.is_none() && end_global > acc.end_u64 {
+                acc.report.truncated = true;
+            }
+            for (k, c, lo, hi) in entries {
+                acc.agg.merge_entry(&k, c, lo, hi);
+            }
+        }
+        FileAggPayload::Rows(rows) => {
+            let mut deferred_file_id: Option<usize> = None;
+            let mut deferred_holder = match outcome.kind {
+                FileScanKind::Parquet {
+                    rg_matches: _,
+                    deferred,
+                } => (deferred, None),
+                FileScanKind::Ndjson { hits } => (None, Some(hits)),
+            };
+            let mut pq_hit_rows_by_rg: BTreeMap<usize, Vec<usize>> = BTreeMap::new();
+            let mut ndjson_hit_iter = deferred_holder.1.take().map(Vec::into_iter);
+
+            for row in rows {
+                let row_ref = row.as_ref();
+                let need_hit = acc.record_match(&row_ref, row.group_key.clone());
+                let nd_hit = ndjson_hit_iter.as_mut().and_then(Iterator::next);
+                if need_hit {
                     if let Some(ref sort) = acc.hit_sort {
-                        let fid = *deferred_file_id.get_or_insert_with(|| {
-                            let id = deferred_files.len();
-                            deferred_files.push(DeferredParquetFile {
-                                path: obj.location.clone(),
-                                source_file: source_file.to_owned(),
-                                file_size,
-                                schema_kind,
-                                arrow_meta: arrow_meta.clone(),
-                                segments: Vec::new(),
+                        let payload = if let Some(h) = nd_hit {
+                            PendingHitPayload::Materialized(Box::new(h))
+                        } else {
+                            let fid = *deferred_file_id.get_or_insert_with(|| {
+                                let id = deferred_files.len();
+                                if let Some(df) = deferred_holder.0.take() {
+                                    deferred_files.push(df);
+                                }
+                                id
                             });
-                            id
-                        });
+                            PendingHitPayload::ParquetRow {
+                                file_id: fid,
+                                rg_idx: row.rg_idx,
+                                row_in_rg: row.row_in_rg,
+                            }
+                        };
                         let seq = *sort_seq;
                         *sort_seq = sort_seq.saturating_add(1);
                         sorted_candidates.push(SortedHitCandidate {
                             sort_key: extract_sort_key(&row_ref, &sort.field),
-                            timestamp_ns: ts_ns,
-                            source_file: source_file.to_owned(),
-                            service_name: svc,
+                            timestamp_ns: row.timestamp_ns,
+                            source_file: outcome.source_file.clone(),
+                            service_name: row.service_name,
                             seq,
-                            payload: PendingHitPayload::ParquetRow {
-                                file_id: fid,
-                                rg_idx,
-                                row_in_rg: orig_row,
-                            },
+                            payload,
                         });
                         compact_candidates(sorted_candidates, sort, acc.offset, acc.limit);
+                    } else if let Some(h) = nd_hit {
+                        acc.push_hit(h);
                     } else {
-                        hit_rows_to_materialize.push(orig_row);
-                    }
-                }
-            };
-
-            if batches.is_empty() {
-                for pos in 0..surviving_count {
-                    let orig = surviving_opt.as_ref().map_or(pos, |s| s[pos]);
-                    record_one(orig, None, 0);
-                }
-            } else {
-                let mut pos = 0usize;
-                for batch in &batches {
-                    for r in 0..batch.num_rows() {
-                        let orig = surviving_opt.as_ref().map_or(pos, |s| s[pos]);
-                        pos += 1;
-                        record_one(orig, Some(batch), r);
+                        pq_hit_rows_by_rg
+                            .entry(row.rg_idx)
+                            .or_default()
+                            .push(row.row_in_rg);
                     }
                 }
             }
-        }
-
-        // Phase 2: materialize full SearchHits (including raw_otlp_log / raw_otlp_span) ONLY for
-        // rows that will actually be returned on this page.
-        if !hit_rows_to_materialize.is_empty() {
-            let payload_cols = hit_payload_cols(schema_kind);
-            let (root_indices, ranges) =
-                column_ranges_for_names(rg, arrow_meta.schema(), payload_cols);
-            if !ranges.is_empty()
-                && let Err(e) = fetch_missing_ranges(
-                    store,
-                    &obj.location,
-                    ranges,
-                    &mut segments,
-                    &mut file_bytes_read,
-                )
-                .await
+            if !pq_hit_rows_by_rg.is_empty()
+                && let Some(mut df) = deferred_holder.0
             {
-                acc.record_file_error(source_file, &e);
-                break;
-            }
-            let sel = row_selection_from_indices(&hit_rows_to_materialize, rg_num_rows);
-            let batches = match read_rg_projected_batches(
-                &arrow_meta,
-                file_size,
-                &segments,
-                rg_idx,
-                &root_indices,
-                Some(sel),
-            ) {
-                Ok(b) => b,
-                Err(e) => {
-                    acc.record_file_error(source_file, &e);
-                    break;
+                for (rg_idx, indices) in pq_hit_rows_by_rg {
+                    materialize_parquet_rg_hits(ctx, &mut df, rg_idx, &indices, acc).await;
                 }
-            };
-            for batch in &batches {
-                for r in 0..batch.num_rows() {
-                    acc.push_hit(build_hit_from_batch(batch, r, schema_kind, source_file));
+            }
+            if acc.hit_sort.is_none() && acc.report.rows_matched >= acc.end_u64 {
+                ctx.hits_satisfied.store(true, Ordering::Release);
+            }
+            return;
+        }
+    }
+
+    // For FileAggPayload::None and FileAggPayload::BucketsOnly, hit_sort is None.
+    // Materialize ONLY rows falling inside [offset_u64, end_u64).
+    let win_lo = start_global.max(acc.offset_u64);
+    let win_hi = end_global.min(acc.end_u64);
+    if win_lo < win_hi {
+        let rel_lo = usize::try_from(win_lo - start_global).unwrap_or(0);
+        let rel_hi = usize::try_from(win_hi - start_global).unwrap_or(0);
+        match outcome.kind {
+            FileScanKind::Parquet {
+                rg_matches,
+                deferred: Some(mut df),
+            } => {
+                let mut cursor = 0usize;
+                for (rg_idx, rgm) in rg_matches {
+                    let rg_len = rgm.len();
+                    let rg_end = cursor + rg_len;
+                    let ov_lo = rel_lo.max(cursor);
+                    let ov_hi = rel_hi.min(rg_end);
+                    if ov_lo < ov_hi {
+                        let mut indices = Vec::with_capacity(ov_hi - ov_lo);
+                        rgm.slice_rows(ov_lo - cursor, ov_hi - cursor, &mut indices);
+                        materialize_parquet_rg_hits(ctx, &mut df, rg_idx, &indices, acc).await;
+                    }
+                    cursor = rg_end;
+                }
+            }
+            FileScanKind::Parquet { deferred: None, .. } => {}
+            FileScanKind::Ndjson { hits } => {
+                for h in hits.into_iter().skip(rel_lo).take(rel_hi - rel_lo) {
+                    acc.push_hit(h);
                 }
             }
         }
     }
-
-    if let Some(fid) = deferred_file_id {
-        deferred_files[fid].segments = segments;
+    if acc.hit_sort.is_none() && acc.report.rows_matched >= acc.end_u64 {
+        ctx.hits_satisfied.store(true, Ordering::Release);
     }
-    acc.report.bytes_read = acc.report.bytes_read.saturating_add(file_bytes_read);
 }
 
 #[allow(clippy::too_many_lines)]
 async fn resolve_sorted_candidates(
-    store: &Arc<dyn ObjectStore>,
+    ctx: &SearchExecCtx,
     deferred_files: &mut [DeferredParquetFile],
     mut candidates: Vec<SortedHitCandidate>,
     sort: &SortStage,
     acc: &mut SearchAccumulator,
 ) {
-    // Include any NDJSON hits already accumulated in acc.report.hits (with seq preserved via sort).
-    for hit in std::mem::take(&mut acc.report.hits) {
-        let row_ref = MatchedRowRef {
-            signal: &hit.signal,
-            timestamp_ns: hit.timestamp_ns,
-            service_name: &hit.service_name,
-            severity_number: hit.severity_number,
-            severity_text: &hit.severity_text,
-            span_name: &hit.span_name,
-            duration_ns: hit.duration_ns,
-            status_code: hit.status_code,
-            body_bytes: hit.body.len(),
-            metric_name: &hit.metric_name,
-            metric_value: hit.metric_value,
-        };
-        candidates.push(SortedHitCandidate {
-            sort_key: extract_sort_key(&row_ref, &sort.field),
-            timestamp_ns: hit.timestamp_ns,
-            source_file: hit.source_file.clone(),
-            service_name: hit.service_name.clone(),
-            seq: u64::MAX,
-            payload: PendingHitPayload::Materialized(Box::new(hit)),
-        });
-    }
     sort_candidates(&mut candidates, sort);
     let start = acc.offset.min(candidates.len());
     let end = start.saturating_add(acc.limit).min(candidates.len());
@@ -4890,7 +5872,6 @@ async fn resolve_sorted_candidates(
         .take(end - start)
         .collect();
 
-    // Group winning Parquet rows by (file_id, rg_idx) so each file/rg is fetched at most once.
     let mut grouped: BTreeMap<(usize, usize), Vec<(usize, usize)>> = BTreeMap::new();
     for (slot, cand) in page.iter().enumerate() {
         if let PendingHitPayload::ParquetRow {
@@ -4923,10 +5904,17 @@ async fn resolve_sorted_candidates(
         let (root_indices, ranges) =
             column_ranges_for_names(rg, df.arrow_meta.schema(), hit_payload_cols(df.schema_kind));
         let mut read_bytes = 0u64;
+        let mut mem_permits = Vec::new();
         if !ranges.is_empty()
-            && let Err(e) =
-                fetch_missing_ranges(store, &df.path, ranges, &mut df.segments, &mut read_bytes)
-                    .await
+            && let Err(e) = fetch_missing_ranges(
+                ctx,
+                &df.path,
+                ranges,
+                &mut df.segments,
+                &mut read_bytes,
+                &mut mem_permits,
+            )
+            .await
         {
             acc.report.bytes_read = acc.report.bytes_read.saturating_add(read_bytes);
             acc.record_file_error(&df.source_file, &e);
@@ -4965,7 +5953,6 @@ async fn resolve_sorted_candidates(
     }
 
     acc.report.hits = resolved.into_iter().flatten().collect();
-    // Clear hit_sort so SearchAccumulator::finish does not re-slice an already-paginated page.
     let returned = u64::try_from(acc.report.hits.len()).unwrap_or(u64::MAX);
     if acc.offset_u64.saturating_add(returned) < acc.report.rows_matched {
         acc.report.truncated = true;
@@ -4973,14 +5960,117 @@ async fn resolve_sorted_candidates(
     acc.hit_sort = None;
 }
 
-#[allow(clippy::too_many_lines)]
-async fn execute_search_inner(req: &SearchRequest) -> Result<SearchReport, String> {
-    let filter = CompiledSearchFilter::from_req(req)?;
-    let started = Instant::now();
-    let mut acc = SearchAccumulator::new(&filter);
+async fn run_concurrent_search_over_objects(
+    store: Arc<dyn ObjectStore>,
+    objects: Vec<CandidateObject>,
+    filter: Arc<CompiledSearchFilter>,
+    cfg: &SearchConfig,
+    acc: &mut SearchAccumulator,
+) {
+    if objects.is_empty() {
+        return;
+    }
+    let ctx = Arc::new(SearchExecCtx::new(store, filter, cfg));
     let mut deferred_files: Vec<DeferredParquetFile> = Vec::new();
     let mut sorted_candidates: Vec<SortedHitCandidate> = Vec::new();
     let mut sort_seq = 0u64;
+
+    let cpu_threads = std::thread::available_parallelism().map_or(4, std::num::NonZeroUsize::get);
+    let max_in_flight = (ctx.max_concurrent_requests.max(cpu_threads * 2))
+        .clamp(1, 256)
+        .min(objects.len());
+
+    let mut join_set: JoinSet<FileScanOutcome> = JoinSet::new();
+    let mut ready: BTreeMap<usize, FileScanOutcome> = BTreeMap::new();
+    let mut next_spawn = 0usize;
+    let mut next_fold = 0usize;
+    let total = objects.len();
+
+    while next_fold < total {
+        while next_spawn < total && join_set.len() < max_in_flight && ready.len() < max_in_flight {
+            let file_idx = next_spawn;
+            next_spawn += 1;
+            let obj = objects[file_idx].clone();
+            let task_ctx = Arc::clone(&ctx);
+            join_set.spawn(async move { scan_object_concurrent(task_ctx, file_idx, obj).await });
+        }
+
+        let Some(joined) = join_set.join_next().await else {
+            break;
+        };
+        match joined {
+            Ok(outcome) => {
+                ready.insert(outcome.file_idx, outcome);
+            }
+            Err(e) => {
+                acc.record_file_error("<worker>", &format!("search worker failed: {e}"));
+                next_fold += 1;
+            }
+        }
+
+        while let Some(outcome) = ready.remove(&next_fold) {
+            fold_file_outcome(
+                &ctx,
+                outcome,
+                acc,
+                &mut deferred_files,
+                &mut sorted_candidates,
+                &mut sort_seq,
+            )
+            .await;
+            next_fold += 1;
+        }
+    }
+
+    if let Some(sort) = acc.hit_sort.clone() {
+        resolve_sorted_candidates(&ctx, &mut deferred_files, sorted_candidates, &sort, acc).await;
+    }
+}
+
+#[allow(clippy::too_many_lines)]
+async fn execute_search_with_store_and_config(
+    req: &SearchRequest,
+    store: Arc<dyn ObjectStore>,
+    prefix: &str,
+    cfg: &SearchConfig,
+) -> Result<SearchReport, String> {
+    let filter = Arc::new(CompiledSearchFilter::from_req(req)?);
+    let started = Instant::now();
+    let mut acc = SearchAccumulator::new(&filter);
+
+    let mut objects = if req.files.is_empty() {
+        list_candidate_objects_meta(&store, prefix, &filter, &mut acc.report.files_pruned).await
+    } else {
+        req.files
+            .iter()
+            .map(String::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(|p| CandidateObject {
+                location: ObjPath::from(p),
+                size: None,
+                e_tag: None,
+                last_modified_ns: 0,
+            })
+            .collect()
+    };
+    if objects.len() > filter.max_files {
+        objects.truncate(filter.max_files);
+        acc.report.truncated = true;
+    }
+
+    run_concurrent_search_over_objects(store, objects, Arc::clone(&filter), cfg, &mut acc).await;
+    Ok(acc.finish(filter.top_k, started))
+}
+
+#[allow(clippy::too_many_lines)]
+async fn execute_search_inner(
+    req: &SearchRequest,
+    cfg: &SearchConfig,
+) -> Result<SearchReport, String> {
+    let filter = Arc::new(CompiledSearchFilter::from_req(req)?);
+    let started = Instant::now();
+    let mut acc = SearchAccumulator::new(&filter);
 
     let dest = req.source.trim();
     if let Some(raw_path) = dest.strip_prefix("file://") {
@@ -5020,27 +6110,14 @@ async fn execute_search_inner(req: &SearchRequest) -> Result<SearchReport, Strin
                     e_tag: None,
                     last_modified_ns: 0,
                 };
-                scan_parquet_object_range(
-                    &local_store,
-                    &obj,
-                    &source_name,
-                    &filter,
+                run_concurrent_search_over_objects(
+                    local_store,
+                    vec![obj],
+                    Arc::clone(&filter),
+                    cfg,
                     &mut acc,
-                    &mut deferred_files,
-                    &mut sorted_candidates,
-                    &mut sort_seq,
                 )
                 .await;
-                if let Some(sort) = acc.hit_sort.clone() {
-                    resolve_sorted_candidates(
-                        &local_store,
-                        &mut deferred_files,
-                        sorted_candidates,
-                        &sort,
-                        &mut acc,
-                    )
-                    .await;
-                }
             } else {
                 let raw = std::fs::read(fs_path)
                     .map_err(|e| format!("failed reading search file '{raw_path}': {e}"))?;
@@ -5055,110 +6132,7 @@ async fn execute_search_inner(req: &SearchRequest) -> Result<SearchReport, Strin
     }
 
     let (store, prefix) = open_search_store(req)?;
-
-    let mut objects = if req.files.is_empty() {
-        list_candidate_objects_meta(&store, &prefix, &filter, &mut acc.report.files_pruned).await
-    } else {
-        req.files
-            .iter()
-            .map(String::as_str)
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .map(|p| CandidateObject {
-                location: ObjPath::from(p),
-                size: None,
-                e_tag: None,
-                last_modified_ns: 0,
-            })
-            .collect()
-    };
-    if objects.len() > filter.max_files {
-        objects.truncate(filter.max_files);
-        acc.report.truncated = true;
-    }
-
-    for obj in &objects {
-        let source_file = obj.location.as_ref();
-        let lower = source_file.to_ascii_lowercase();
-        if lower.ends_with(".parquet") {
-            scan_parquet_object_range(
-                &store,
-                obj,
-                source_file,
-                &filter,
-                &mut acc,
-                &mut deferred_files,
-                &mut sorted_candidates,
-                &mut sort_seq,
-            )
-            .await;
-        } else {
-            let raw = match store.get(&obj.location).await {
-                Ok(res) => match res.bytes().await {
-                    Ok(b) => b,
-                    Err(e) => {
-                        acc.record_file_error(source_file, &format!("read body failed: {e}"));
-                        continue;
-                    }
-                },
-                Err(e) => {
-                    acc.record_file_error(source_file, &format!("download failed: {e}"));
-                    continue;
-                }
-            };
-            acc.report.bytes_read = acc.report.bytes_read.saturating_add(raw.len() as u64);
-            let hits_before = acc.report.hits.len();
-            match scan_ndjson_file(&lower, &raw, source_file, &filter, &mut acc) {
-                Ok(()) => {
-                    acc.report.files_scanned += 1;
-                    if let Some(ref sort) = acc.hit_sort
-                        && acc.report.hits.len() > hits_before
-                    {
-                        for hit in acc.report.hits.drain(hits_before..) {
-                            let row_ref = MatchedRowRef {
-                                signal: &hit.signal,
-                                timestamp_ns: hit.timestamp_ns,
-                                service_name: &hit.service_name,
-                                severity_number: hit.severity_number,
-                                severity_text: &hit.severity_text,
-                                span_name: &hit.span_name,
-                                duration_ns: hit.duration_ns,
-                                status_code: hit.status_code,
-                                body_bytes: hit.body.len(),
-                                metric_name: &hit.metric_name,
-                                metric_value: hit.metric_value,
-                            };
-                            let seq = sort_seq;
-                            sort_seq = sort_seq.saturating_add(1);
-                            sorted_candidates.push(SortedHitCandidate {
-                                sort_key: extract_sort_key(&row_ref, &sort.field),
-                                timestamp_ns: hit.timestamp_ns,
-                                source_file: hit.source_file.clone(),
-                                service_name: hit.service_name.clone(),
-                                seq,
-                                payload: PendingHitPayload::Materialized(Box::new(hit)),
-                            });
-                            compact_candidates(&mut sorted_candidates, sort, acc.offset, acc.limit);
-                        }
-                    }
-                }
-                Err(e) => acc.record_file_error(source_file, &e),
-            }
-        }
-    }
-
-    if let Some(sort) = acc.hit_sort.clone() {
-        resolve_sorted_candidates(
-            &store,
-            &mut deferred_files,
-            sorted_candidates,
-            &sort,
-            &mut acc,
-        )
-        .await;
-    }
-
-    Ok(acc.finish(filter.top_k, started))
+    execute_search_with_store_and_config(req, store, &prefix, cfg).await
 }
 
 #[cfg(test)]
@@ -9112,6 +10086,312 @@ mod tests {
         let tbl = miss_fast.to_table();
         assert!(tbl.contains("file_errors=1"));
         assert!(tbl.contains("does_not_exist.parquet"));
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[derive(Debug)]
+    struct InstrumentedDelayStore {
+        inner: Arc<dyn ObjectStore>,
+        in_flight: Arc<AtomicUsize>,
+        peak_in_flight: Arc<AtomicUsize>,
+        reverse_delay: bool,
+    }
+
+    impl InstrumentedDelayStore {
+        fn record_enter(&self) -> usize {
+            let cur = self.in_flight.fetch_add(1, Ordering::SeqCst) + 1;
+            let mut prev = self.peak_in_flight.load(Ordering::SeqCst);
+            while cur > prev {
+                match self.peak_in_flight.compare_exchange_weak(
+                    prev,
+                    cur,
+                    Ordering::SeqCst,
+                    Ordering::SeqCst,
+                ) {
+                    Ok(_) => break,
+                    Err(actual) => prev = actual,
+                }
+            }
+            cur
+        }
+
+        fn delay_for_path(&self, path: &ObjPath) -> Duration {
+            if !self.reverse_delay {
+                return Duration::from_millis(2);
+            }
+            // Earlier lexicographic paths sleep longer so later files consistently finish first.
+            let b = path.as_ref().bytes().fold(0u64, |acc, x| {
+                acc.wrapping_mul(31).wrapping_add(u64::from(x))
+            });
+            let ms = 25u64.saturating_sub(b % 24);
+            Duration::from_millis(ms)
+        }
+    }
+
+    impl std::fmt::Display for InstrumentedDelayStore {
+        fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            write!(f, "InstrumentedDelayStore({})", self.inner)
+        }
+    }
+
+    #[async_trait::async_trait]
+    impl ObjectStore for InstrumentedDelayStore {
+        async fn put_opts(
+            &self,
+            location: &ObjPath,
+            payload: object_store::PutPayload,
+            opts: object_store::PutOptions,
+        ) -> object_store::Result<object_store::PutResult> {
+            self.inner.put_opts(location, payload, opts).await
+        }
+
+        async fn put_multipart_opts(
+            &self,
+            location: &ObjPath,
+            opts: object_store::PutMultipartOptions,
+        ) -> object_store::Result<Box<dyn object_store::MultipartUpload>> {
+            self.inner.put_multipart_opts(location, opts).await
+        }
+
+        async fn get_opts(
+            &self,
+            location: &ObjPath,
+            options: object_store::GetOptions,
+        ) -> object_store::Result<object_store::GetResult> {
+            let _ = self.record_enter();
+            tokio::time::sleep(self.delay_for_path(location)).await;
+            let res = self.inner.get_opts(location, options).await;
+            self.in_flight.fetch_sub(1, Ordering::SeqCst);
+            res
+        }
+
+        async fn get_ranges(
+            &self,
+            location: &ObjPath,
+            ranges: &[Range<u64>],
+        ) -> object_store::Result<Vec<Bytes>> {
+            let _ = self.record_enter();
+            tokio::time::sleep(self.delay_for_path(location)).await;
+            let res = self.inner.get_ranges(location, ranges).await;
+            self.in_flight.fetch_sub(1, Ordering::SeqCst);
+            res
+        }
+
+        fn delete_stream(
+            &self,
+            locations: futures_util::stream::BoxStream<'static, object_store::Result<ObjPath>>,
+        ) -> futures_util::stream::BoxStream<'static, object_store::Result<ObjPath>> {
+            self.inner.delete_stream(locations)
+        }
+
+        fn list(
+            &self,
+            prefix: Option<&ObjPath>,
+        ) -> futures_util::stream::BoxStream<'static, object_store::Result<object_store::ObjectMeta>>
+        {
+            self.inner.list(prefix)
+        }
+
+        async fn list_with_delimiter(
+            &self,
+            prefix: Option<&ObjPath>,
+        ) -> object_store::Result<object_store::ListResult> {
+            self.inner.list_with_delimiter(prefix).await
+        }
+
+        async fn copy_opts(
+            &self,
+            from: &ObjPath,
+            to: &ObjPath,
+            options: object_store::CopyOptions,
+        ) -> object_store::Result<()> {
+            self.inner.copy_opts(from, to, options).await
+        }
+    }
+
+    #[tokio::test]
+    #[allow(clippy::too_many_lines)]
+    async fn concurrent_out_of_order_finish_request_cap_and_tight_memory_budget_parity() {
+        let dir = fresh_temp_dir("step2-concurrent");
+        let base_ns: u64 = 1_736_935_200_000_000_000;
+        let min_ns: u64 = 60_000_000_000;
+
+        let tap_cfg = ColdTapConfig {
+            enabled: true,
+            destination: format!("file://{}", dir.display()),
+            max_rows: 10,
+            node_id: "conc".to_owned(),
+            ..Default::default()
+        };
+        let (handle, worker) = spawn_cold_tap(tap_cfg).unwrap();
+        let svcs: [&[u8]; 4] = [b"svc-a", b"svc-b", b"svc-c", b"svc-d"];
+        for f in 0..8usize {
+            for r in 0..10usize {
+                let idx = (f * 10 + r) as u64;
+                let tid = [
+                    u8::try_from((idx % 200) + 1).unwrap(),
+                    0xAA,
+                    0xBB,
+                    0xCC,
+                    0,
+                    0,
+                    0,
+                    0,
+                    0,
+                    0,
+                    0,
+                    0,
+                    0,
+                    0,
+                    0,
+                    u8::try_from(r).unwrap(),
+                ];
+                let sid = idx.to_le_bytes();
+                let ts = base_ns + (idx % 5) * min_ns + idx * 1_000_000;
+                assert!(handle.try_enqueue_logs(build_otlp_log_wire_with_trace(
+                    svcs[(f + r) % svcs.len()],
+                    ts,
+                    if r % 3 == 0 { 17 } else { 9 },
+                    if r % 3 == 0 { b"ERROR" } else { b"INFO" },
+                    format!("file={f} row={r} idx={idx}").as_bytes(),
+                    &tid,
+                    &sid,
+                    &[(b"idx", idx.to_string().as_bytes())],
+                )));
+                assert!(handle.try_enqueue(build_otlp_span_wire(
+                    svcs[(f + r) % svcs.len()],
+                    tid,
+                    sid,
+                    if r % 2 == 0 {
+                        b"POST /buy"
+                    } else {
+                        b"GET /buy"
+                    },
+                    ts,
+                    ts + (idx + 1) * 5_000_000,
+                    if r % 4 == 0 { 2 } else { 1 },
+                    &[(b"seq", idx.to_string().as_bytes())],
+                )));
+            }
+        }
+        drop(handle);
+        worker.await.unwrap();
+
+        // Mix in NDJSON + corrupt file
+        std::fs::write(
+            dir.join("00_extra.ndjson"),
+            format!("{{\"timestamp_ns\":{base_ns},\"service\":\"svc-a\",\"severity\":17,\"body\":\"ndjson_hit\"}}\n"),
+        )
+        .unwrap();
+        std::fs::write(dir.join("zz_broken.parquet"), b"not-parquet").unwrap();
+
+        let source = format!("file://{}", dir.display());
+        let queries = vec![
+            SearchRequest {
+                source: source.clone(),
+                signal: "all".to_owned(),
+                limit: 11,
+                offset: 7,
+                ..Default::default()
+            },
+            SearchRequest {
+                source: source.clone(),
+                signal: "all".to_owned(),
+                group_by: "service".to_owned(),
+                top_k: 3,
+                limit: 5,
+                offset: 3,
+                ..Default::default()
+            },
+            SearchRequest {
+                source: source.clone(),
+                signal: "all".to_owned(),
+                query: "| stats count(), sum(duration_ms), avg(duration_ms), p50(duration_ms), p95(duration_ms), p99(duration_ms) by service, signal | sort -count | limit 6".to_owned(),
+                ..Default::default()
+            },
+            SearchRequest {
+                source: source.clone(),
+                signal: "all".to_owned(),
+                query: "| timechart span=1m avg(duration_ms) by service".to_owned(),
+                ..Default::default()
+            },
+            SearchRequest {
+                source: source.clone(),
+                signal: "traces".to_owned(),
+                query: "| sort -duration_ms | limit 6".to_owned(),
+                offset: 4,
+                ..Default::default()
+            },
+        ];
+
+        let base_store: Arc<dyn ObjectStore> =
+            Arc::new(LocalFileSystem::new_with_prefix(&dir).unwrap());
+
+        // 1. Cap at 2 concurrent requests with reverse-order delays -> peak_in_flight <= 2 + exact JSON parity!
+        let in_flight = Arc::new(AtomicUsize::new(0));
+        let peak = Arc::new(AtomicUsize::new(0));
+        let delay_store: Arc<dyn ObjectStore> = Arc::new(InstrumentedDelayStore {
+            inner: Arc::clone(&base_store),
+            in_flight: Arc::clone(&in_flight),
+            peak_in_flight: Arc::clone(&peak),
+            reverse_delay: true,
+        });
+        let cfg_capped = SearchConfig {
+            max_concurrent_requests: 2,
+            memory_budget: crate::config::ByteSize::bytes(64 * 1024), // 64 KiB tight budget!
+        };
+        for req in &queries {
+            let conc = execute_search_with_store_and_config(
+                req,
+                Arc::clone(&delay_store),
+                "",
+                &cfg_capped,
+            )
+            .await
+            .unwrap();
+            let seq = execute_search_sequential_ref(req).await.unwrap();
+            assert_eq!(
+                normalize_report_for_parity(conc).to_json(),
+                normalize_report_for_parity(seq).to_json(),
+                "concurrent out-of-order mismatch for req={req:?}"
+            );
+        }
+        assert!(
+            peak.load(Ordering::SeqCst) <= 2,
+            "observed {} concurrent requests, cap was 2",
+            peak.load(Ordering::SeqCst)
+        );
+
+        // 2. Higher concurrency (8) with tight 64 KiB memory budget -> exact JSON parity, no deadlock!
+        let peak8 = Arc::new(AtomicUsize::new(0));
+        let fast_store: Arc<dyn ObjectStore> = Arc::new(InstrumentedDelayStore {
+            inner: base_store,
+            in_flight: Arc::new(AtomicUsize::new(0)),
+            peak_in_flight: Arc::clone(&peak8),
+            reverse_delay: true,
+        });
+        let cfg_tight = SearchConfig {
+            max_concurrent_requests: 8,
+            memory_budget: crate::config::ByteSize::bytes(64 * 1024),
+        };
+        for req in &queries {
+            let conc =
+                execute_search_with_store_and_config(req, Arc::clone(&fast_store), "", &cfg_tight)
+                    .await
+                    .unwrap();
+            let seq = execute_search_sequential_ref(req).await.unwrap();
+            assert_eq!(
+                normalize_report_for_parity(conc).to_json(),
+                normalize_report_for_parity(seq).to_json(),
+                "high-concurrency tight-memory mismatch for req={req:?}"
+            );
+        }
+        assert!(
+            peak8.load(Ordering::SeqCst) <= 8,
+            "observed {} concurrent requests, cap was 8",
+            peak8.load(Ordering::SeqCst)
+        );
 
         let _ = std::fs::remove_dir_all(&dir);
     }

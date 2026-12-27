@@ -247,6 +247,12 @@ struct SearchCliArgs {
     /// Maximum aggregation buckets returned (`1..=1000`).
     #[arg(long, default_value_t = 20)]
     top_k: usize,
+    /// Maximum concurrent storage requests (`1..=256`, default `16`).
+    #[arg(long, default_value_t = 16)]
+    max_concurrent_requests: usize,
+    /// Fixed memory budget for concurrent file reads/scans (e.g. `128MiB`).
+    #[arg(long, default_value = "128MiB")]
+    memory_budget: String,
     /// Emit machine-readable JSON instead of tabular text.
     #[arg(long)]
     json: bool,
@@ -604,6 +610,17 @@ fn run_search_cli<W: Write, E: Write>(
         top_k: args.top_k,
         ..Default::default()
     };
+    let memory_budget = match config::ByteSize::parse(&args.memory_budget) {
+        Ok(b) => b,
+        Err(err) => {
+            let _ = writeln!(stderr, "invalid --memory-budget: {err}");
+            return ExitCode::from(2);
+        }
+    };
+    let search_cfg = config::SearchConfig {
+        max_concurrent_requests: args.max_concurrent_requests.clamp(1, 256),
+        memory_budget,
+    };
     let Ok(rt) = tokio::runtime::Builder::new_multi_thread()
         .enable_all()
         .build()
@@ -611,7 +628,7 @@ fn run_search_cli<W: Write, E: Write>(
         let _ = writeln!(stderr, "failed to initialize async runtime");
         return ExitCode::FAILURE;
     };
-    match rt.block_on(search::execute_search(&req)) {
+    match rt.block_on(search::execute_search_with_config(&req, &search_cfg, None)) {
         Ok(report) => {
             let rendered = if args.json {
                 report.to_json()
