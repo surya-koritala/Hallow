@@ -41,6 +41,7 @@ pub mod tape;
 pub mod tls;
 pub mod wal;
 pub mod wire;
+pub mod word_index;
 
 use clap::{Args, Parser, Subcommand};
 use config::HallowConfig;
@@ -234,6 +235,9 @@ struct SearchCliArgs {
     /// Optional linear-time regex matched against log `body` or trace `span_name`.
     #[arg(long, default_value = "")]
     regex: String,
+    /// Optional whole word or phrase in the same text, matched without case. Fast on log archives.
+    #[arg(long, default_value = "")]
+    word: String,
     /// Optional streaming aggregation dimension (`service`, `severity`, `hour`, `span_name`, `status`).
     #[arg(long, default_value = "")]
     group_by: String,
@@ -611,6 +615,7 @@ fn run_search_cli<W: Write, E: Write>(
         trace_id_hex: args.trace_id,
         min_severity: args.min_severity,
         body_regex: args.regex,
+        word: args.word,
         limit: args.limit,
         offset: args.offset,
         group_by: args.group_by,

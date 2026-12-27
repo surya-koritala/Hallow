@@ -638,7 +638,7 @@
           "type": "integer",
           "minimum": 1,
           "maximum": 256,
-          "default": 16,
+          "default": 128,
           "description": "Maximum concurrent object-store range/get requests during archive search (1..=256)."
         },
         "memory_budget": {

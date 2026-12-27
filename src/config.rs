@@ -659,7 +659,7 @@ impl Default for ColdTapConfig {
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct SearchConfig {
-    /// Maximum concurrent object-store range/get requests (`1..=256`, default `16`).
+    /// Maximum concurrent object-store range/get requests (`1..=256`, default `128`).
     pub max_concurrent_requests: usize,
     /// Fixed memory budget shared across concurrent file reads and scan buffers (`64KiB..=16GiB`, default `128MiB`).
     pub memory_budget: ByteSize,
@@ -672,7 +672,7 @@ pub struct SearchConfig {
 impl Default for SearchConfig {
     fn default() -> Self {
         Self {
-            max_concurrent_requests: 16,
+            max_concurrent_requests: 128,
             memory_budget: ByteSize::bytes(128 * MIB),
             cache_dir: String::new(),
             cache_max_bytes: ByteSize::bytes(GIB),
@@ -2708,7 +2708,7 @@ aws_role_arn = "arn:aws:iam::123:role/bad role"
     #[test]
     fn search_config_defaults_parsing_and_validation() {
         let def = HallowConfig::default();
-        assert_eq!(def.search.max_concurrent_requests, 16);
+        assert_eq!(def.search.max_concurrent_requests, 128);
         assert_eq!(def.search.memory_budget.as_u64(), 128 * MIB);
         assert!(def.search.cache_dir.is_empty());
         assert_eq!(def.search.cache_max_bytes.as_u64(), GIB);

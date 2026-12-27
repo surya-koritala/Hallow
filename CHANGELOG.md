@@ -3,6 +3,15 @@
 All notable changes to **Hallow** are documented in this file.
 
 ## [Unreleased]
+### Performance (Archive Search)
+- **Search for a word (`word` in the API and in queries, `src/word_index.rs`):** Every new log archive file has a small index of the words, trace IDs and service names in it, about 4% of the file. A search for a word, an ID or a trace reads only the few places that can have it. Older files are still searched in full.
+- **Faster listing and reading from S3, GCS and Azure (`src/search.rs`):** A small archive is listed with one request, folders of a large one are listed at the same time, and connections stay open between searches. `search.max_concurrent_requests` is now 128 by default (was 16).
+- **Local archives** are searched on threads of their own, without waiting for the server's other work.
+
+### Fixed (Archive Search)
+- **Folders that cannot be listed are reported:** A search returned fewer results without a word when a folder could not be read.
+- **Gzip files with several parts** are searched to their end. Only the first part was read before.
+
 ### Security & Durability (Release Note for `v0.27.0` and Earlier Cold Archives)
 > **Action Required for Existing Cold Archive Users:** Cold Parquet archives written by Hallow `v0.27.0` and earlier may contain **unmasked PII/raw data** even when `[pii] enabled = true` was configured, because `cold_tap` previously enqueued raw payloads before `[pii]` redaction ran. Operators who enabled `[cold_tap]` with `[pii]` on `v0.27.0` or earlier should **review or delete previously written Parquet archive files**.
 

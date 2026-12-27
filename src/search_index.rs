@@ -1,22 +1,23 @@
-//! Compact file-level trigram token filter for log `body` metadata and sound regex
-//! required-literal extraction.
+//! Compact file-level trigram token filter for log `body` metadata, and what every match of a
+//! regex has to contain.
 //!
 //! Soundness invariant: every filter check may ONLY return `false` when it is mathematically
 //! certain that no row in the file can match. Whenever a regex construct is ambiguous,
 //! unsupported, or metadata is absent/corrupt, callers fall back to scanning.
 
+use crate::word_index::{for_each_word, is_word_byte};
+use regex_syntax::hir::{Class, Hir, HirKind, Look};
 use std::io::Write as _;
 
 /// Parquet key/value metadata key storing the encoded body trigram bloom filter.
 pub const BODY_TOKEN_FILTER_META_KEY: &str = "hallow.body_token_filter.v1";
-/// Parquet key/value metadata key indicating all non-null `trace_id` values have exact byte length `N`.
-pub const TRACE_ID_EXACT_LEN_META_KEY: &str = "hallow.trace_id_exact_len";
 
 const FILTER_NUM_HASHES: u8 = 3;
 const MIN_FILTER_BYTES: usize = 256;
 const MAX_FILTER_BYTES: usize = 4096;
 
-/// Compact ASCII-lowercased 3-byte trigram bloom filter stored in Parquet key/value metadata.
+/// Compact bloom filter of the ASCII-lowercased 3-byte trigrams inside words, stored in Parquet
+/// key/value metadata. It rules out files for a search for a piece of a word.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct BodyTokenFilter {
     bits: Vec<u8>,
@@ -41,52 +42,44 @@ impl BodyTokenFilter {
         }
     }
 
-    /// Insert all ASCII-lowercased 3-byte trigrams from `text`.
-    pub fn insert_text(&mut self, text: &str) {
-        let bytes = text.as_bytes();
-        if bytes.len() < 3 {
-            return;
-        }
+    /// Insert all ASCII-lowercased 3-byte trigrams that were collected in `seen`.
+    pub fn insert_trigrams(&mut self, seen: &TrigramSet) {
         let bit_mask = (self.bits.len() * 8) - 1;
-        let mut b0 = bytes[0].to_ascii_lowercase();
-        let mut b1 = bytes[1].to_ascii_lowercase();
-        for &raw in &bytes[2..] {
-            let b2 = raw.to_ascii_lowercase();
-            let (h1, h2) = hash_trigram(b0, b1, b2);
-            for i in 0..u64::from(self.k) {
-                let idx =
-                    usize::try_from(h1.wrapping_add(i.wrapping_mul(h2))).unwrap_or(0) & bit_mask;
-                self.bits[idx >> 3] |= 1u8 << (idx & 7);
+        for (word, &bits) in seen.0.iter().enumerate() {
+            let mut left = bits;
+            while left != 0 {
+                let id = word * 64 + left.trailing_zeros() as usize;
+                left &= left - 1;
+                let [b0, b1, b2, _] = u32::try_from(id).unwrap_or(0).to_le_bytes();
+                let (h1, h2) = hash_trigram(b0, b1, b2);
+                for i in 0..u64::from(self.k) {
+                    let idx = usize::try_from(h1.wrapping_add(i.wrapping_mul(h2))).unwrap_or(0)
+                        & bit_mask;
+                    self.bits[idx >> 3] |= 1u8 << (idx & 7);
+                }
             }
-            b0 = b1;
-            b1 = b2;
         }
     }
 
-    /// Returns `false` ONLY if `literal` (length >= 3) is definitely NOT a substring of any
-    /// indexed text; returns `true` when it may be present or `literal.len() < 3`.
+    /// Returns `false` ONLY if `literal` is definitely NOT a substring of any indexed text. Only
+    /// the trigrams inside a word are looked at, so a literal without one gives `true`.
     pub fn might_contain_literal(&self, literal: &str) -> bool {
-        let bytes = literal.as_bytes();
-        if bytes.len() < 3 || self.bits.is_empty() || !self.bits.len().is_power_of_two() {
+        if self.bits.is_empty() || !self.bits.len().is_power_of_two() {
             return true;
         }
         let bit_mask = (self.bits.len() * 8) - 1;
-        let mut b0 = bytes[0].to_ascii_lowercase();
-        let mut b1 = bytes[1].to_ascii_lowercase();
-        for &raw in &bytes[2..] {
-            let b2 = raw.to_ascii_lowercase();
+        let is_set = |idx: usize| self.bits[idx >> 3] & (1u8 << (idx & 7)) != 0;
+        let mut in_words = literal
+            .as_bytes()
+            .windows(3)
+            .filter(|w| w.iter().all(|&b| is_word_byte(b)));
+        in_words.all(|w| {
+            let [b0, b1, b2] = [0, 1, 2].map(|i| w[i].to_ascii_lowercase());
             let (h1, h2) = hash_trigram(b0, b1, b2);
-            for i in 0..u64::from(self.k) {
-                let idx =
-                    usize::try_from(h1.wrapping_add(i.wrapping_mul(h2))).unwrap_or(0) & bit_mask;
-                if (self.bits[idx >> 3] & (1u8 << (idx & 7))) == 0 {
-                    return false;
-                }
-            }
-            b0 = b1;
-            b1 = b2;
-        }
-        true
+            (0..u64::from(self.k)).all(|i| {
+                is_set(usize::try_from(h1.wrapping_add(i.wrapping_mul(h2))).unwrap_or(0) & bit_mask)
+            })
+        })
     }
 
     /// Encode this filter into a compact ASCII metadata string (Zstd-compressed if smaller).
@@ -122,6 +115,30 @@ impl BodyTokenFilter {
             return None;
         }
         Some(Self { bits, k })
+    }
+}
+
+/// The distinct ASCII-lowercased trigrams of the words of a file, one bit each.
+#[derive(Debug, Clone)]
+pub struct TrigramSet(Vec<u64>);
+
+impl Default for TrigramSet {
+    fn default() -> Self {
+        Self(vec![0; 1 << 18])
+    }
+}
+
+impl TrigramSet {
+    /// Add every trigram of the word that ends at `end`.
+    pub fn add_word_before(&mut self, text: &[u8], end: usize) {
+        let mut id = 0u32;
+        let word = text[..end].iter().rev().take_while(|&&b| is_word_byte(b));
+        for (i, raw) in word.enumerate() {
+            id = ((id << 8) | u32::from(raw.to_ascii_lowercase())) & 0x00FF_FFFF;
+            if i >= 2 {
+                self.0[(id >> 6) as usize] |= 1u64 << (id & 63);
+            }
+        }
     }
 }
 
@@ -233,417 +250,134 @@ fn base64_decode(input: &str) -> Option<Vec<u8>> {
     }
 }
 
-/// Extract guaranteed required literal substrings (length >= 3 bytes) that EVERY match of `pattern`
-/// must contain. Returns an empty `Vec` whenever unsure or when no 3+ byte literal is guaranteed.
-pub fn extract_required_literals(pattern: &str) -> Vec<String> {
-    if pattern.is_empty() {
-        return Vec::new();
-    }
-    let chars: Vec<char> = pattern.chars().collect();
-    let mut parser = RegexLitParser {
-        chars: &chars,
-        pos: 0,
-        case_insensitive: false,
-    };
-    let Some(res) = parser.parse_alt() else {
-        return Vec::new();
-    };
-    if parser.pos != chars.len() {
-        return Vec::new();
-    }
-    let mut out = res.required;
-    if res.prefix.len() >= 3 {
-        out.push(res.prefix);
-    }
-    if res.suffix.len() >= 3 {
-        out.push(res.suffix);
-    }
-    out.sort();
-    out.dedup();
-    out
+/// What every match of a regex has to contain.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct RegexNeeds {
+    /// Pieces of text of at least three bytes, compared without ASCII case.
+    pub literals: Vec<String>,
+    /// Hashes of whole words, see [`crate::word_index`].
+    pub words: Vec<u64>,
 }
 
-#[derive(Default)]
-struct LitSummary {
-    prefix: String,
-    suffix: String,
-    is_pure: bool,
-    required: Vec<String>,
-}
-
-impl LitSummary {
-    fn opaque() -> Self {
-        Self::default()
-    }
-
-    fn literal(ch: char) -> Self {
-        let mut s = String::new();
-        s.push(ch);
-        Self {
-            prefix: s.clone(),
-            suffix: s,
-            is_pure: true,
-            required: Vec::new(),
-        }
-    }
-
-    fn concat(mut self, other: Self) -> Self {
-        if self.is_pure && other.is_pure {
-            self.prefix.push_str(&other.prefix);
-            self.suffix.clone_from(&self.prefix);
-            return self;
-        }
-        let mut required = self.required;
-        required.extend(other.required);
-        if self.is_pure {
-            let mut prefix = self.prefix;
-            prefix.push_str(&other.prefix);
-            return Self {
-                prefix,
-                suffix: other.suffix,
-                is_pure: false,
-                required,
-            };
-        }
-        if other.is_pure {
-            let mut suffix = self.suffix;
-            suffix.push_str(&other.suffix);
-            return Self {
-                prefix: self.prefix,
-                suffix,
-                is_pure: false,
-                required,
-            };
-        }
-        let mut mid = self.suffix;
-        mid.push_str(&other.prefix);
-        if mid.len() >= 3 {
-            required.push(mid);
-        }
-        Self {
-            prefix: self.prefix,
-            suffix: other.suffix,
-            is_pure: false,
-            required,
-        }
-    }
-}
-
-struct RegexLitParser<'a> {
-    chars: &'a [char],
-    pos: usize,
-    case_insensitive: bool,
-}
-
-impl RegexLitParser<'_> {
-    fn peek(&self) -> Option<char> {
-        self.chars.get(self.pos).copied()
-    }
-
-    fn parse_alt(&mut self) -> Option<LitSummary> {
-        let first = self.parse_concat()?;
-        let mut has_alt = false;
-        while self.peek() == Some('|') {
-            self.pos += 1;
-            has_alt = true;
-            let _ = self.parse_concat()?;
-        }
-        if has_alt {
-            // Conservative on alternation: unless we intersect branches, do not emit literals.
-            Some(LitSummary::opaque())
-        } else {
-            Some(first)
-        }
-    }
-
-    fn parse_concat(&mut self) -> Option<LitSummary> {
-        let mut acc: Option<LitSummary> = None;
-        while let Some(ch) = self.peek() {
-            if ch == '|' || ch == ')' {
-                break;
-            }
-            let item = self.parse_quantified()?;
-            acc = Some(match acc {
-                Some(prev) => prev.concat(item),
-                None => item,
-            });
-        }
-        Some(acc.unwrap_or_else(|| LitSummary {
-            prefix: String::new(),
-            suffix: String::new(),
-            is_pure: true,
-            required: Vec::new(),
-        }))
-    }
-
-    fn parse_quantified(&mut self) -> Option<LitSummary> {
-        let atom = self.parse_atom()?;
-        let mut min_rep = 1usize;
-        let mut max_rep: Option<usize> = Some(1);
-        match self.peek() {
-            Some('*') => {
-                self.pos += 1;
-                min_rep = 0;
-                max_rep = None;
-            }
-            Some('?') => {
-                self.pos += 1;
-                min_rep = 0;
-                max_rep = Some(1);
-            }
-            Some('+') => {
-                self.pos += 1;
-                min_rep = 1;
-                max_rep = None;
-            }
-            Some('{') => {
-                if let Some((lo, hi)) = self.try_parse_brace_quantifier() {
-                    min_rep = lo;
-                    max_rep = hi;
-                }
-            }
-            _ => {}
-        }
-        // Optional non-greedy `?` modifier after quantifier
-        if (min_rep != 1 || max_rep != Some(1)) && self.peek() == Some('?') {
-            self.pos += 1;
-        }
-        if min_rep == 0 {
-            return Some(LitSummary::opaque());
-        }
-        if min_rep == 1 && max_rep == Some(1) {
-            return Some(atom);
-        }
-        // min_rep >= 1 and possibly repeated >1 times:
-        // The first occurrence still guarantees `atom.prefix` at the start and the last
-        // occurrence guarantees `atom.suffix` at the end, plus all `atom.required`.
-        let mut required = atom.required;
-        if atom.is_pure && atom.prefix.len() >= 3 {
-            required.push(atom.prefix.clone());
-        }
-        Some(LitSummary {
-            prefix: atom.prefix,
-            suffix: atom.suffix,
-            is_pure: false,
-            required,
-        })
-    }
-
-    fn try_parse_brace_quantifier(&mut self) -> Option<(usize, Option<usize>)> {
-        let save = self.pos;
-        if self.peek() != Some('{') {
-            return None;
-        }
-        self.pos += 1;
-        let lo_start = self.pos;
-        while self.peek().is_some_and(|c| c.is_ascii_digit()) {
-            self.pos += 1;
-        }
-        if self.pos == lo_start {
-            self.pos = save;
-            return None;
-        }
-        let lo_str: String = self.chars[lo_start..self.pos].iter().collect();
-        let Ok(lo) = lo_str.parse::<usize>() else {
-            self.pos = save;
-            return None;
+impl RegexNeeds {
+    /// Read the needs from the parsed regex. Anything that is not certain is left out, so an
+    /// invalid or unusual pattern gives an empty result and the file is searched.
+    pub fn of(pattern: &str) -> Self {
+        let Ok(hir) = regex_automata::util::syntax::parse(pattern) else {
+            return Self::default();
         };
-        match self.peek() {
-            Some('}') => {
-                self.pos += 1;
-                Some((lo, Some(lo)))
-            }
-            Some(',') => {
-                self.pos += 1;
-                if self.peek() == Some('}') {
-                    self.pos += 1;
-                    return Some((lo, None));
-                }
-                let hi_start = self.pos;
-                while self.peek().is_some_and(|c| c.is_ascii_digit()) {
-                    self.pos += 1;
-                }
-                if self.peek() != Some('}') || self.pos == hi_start {
-                    self.pos = save;
-                    return None;
-                }
-                let hi_str: String = self.chars[hi_start..self.pos].iter().collect();
-                let Ok(hi) = hi_str.parse::<usize>() else {
-                    self.pos = save;
-                    return None;
-                };
-                self.pos += 1;
-                Some((lo, Some(hi)))
-            }
-            _ => {
-                self.pos = save;
-                None
-            }
+        let mut parts = Vec::new();
+        if !push_parts(&hir, &mut parts) {
+            return Self::default();
         }
+        let mut out = Self::default();
+        let mut run: Vec<u8> = Vec::new();
+        let mut closed_left = false;
+        for part in parts.into_iter().chain([Part::Unknown]) {
+            if let Part::Bytes(b) = part {
+                run.extend_from_slice(&b);
+                continue;
+            }
+            let closed_right = matches!(part, Part::Boundary);
+            out.add_run(&run, closed_left, closed_right);
+            run.clear();
+            closed_left = closed_right;
+        }
+        out.literals.sort();
+        out.literals.dedup();
+        out.words.sort_unstable();
+        out.words.dedup();
+        out
     }
 
-    fn parse_atom(&mut self) -> Option<LitSummary> {
-        let ch = self.peek()?;
-        match ch {
-            '(' => self.parse_group(),
-            '[' => {
-                self.skip_char_class()?;
-                Some(LitSummary::opaque())
-            }
-            '\\' => self.parse_escape(),
-            '.' | '^' | '$' => {
-                self.pos += 1;
-                Some(LitSummary::opaque())
-            }
-            '*' | '+' | '?' => None,
-            _ => {
-                self.pos += 1;
-                if self.case_insensitive && !ch.is_ascii() {
-                    Some(LitSummary::opaque())
-                } else {
-                    Some(LitSummary::literal(ch))
-                }
-            }
+    fn add_run(&mut self, run: &[u8], closed_left: bool, closed_right: bool) {
+        if run.len() >= 3
+            && let Ok(text) = std::str::from_utf8(run)
+        {
+            self.literals.push(text.to_owned());
         }
+        // A word at an open end can be a piece of a longer word, so it is left out.
+        let mut words = run;
+        if !closed_left {
+            let cut = words.iter().take_while(|&&b| is_word_byte(b)).count();
+            words = &words[cut..];
+        }
+        if !closed_right {
+            let cut = words.iter().rev().take_while(|&&b| is_word_byte(b)).count();
+            words = &words[..words.len() - cut];
+        }
+        for_each_word(words, |h| self.words.push(h));
     }
+}
 
-    fn parse_group(&mut self) -> Option<LitSummary> {
-        self.pos += 1; // consume '('
-        let saved_ci = self.case_insensitive;
-        if self.peek() == Some('?') {
-            self.pos += 1;
-            match self.peek() {
-                Some(':') => {
-                    self.pos += 1;
-                }
-                Some('i' | 'm' | 's' | 'U' | 'u' | 'R' | '-') => {
-                    let mut neg = false;
-                    while let Some(fc) = self.peek() {
-                        match fc {
-                            '-' => {
-                                neg = true;
-                                self.pos += 1;
-                            }
-                            'i' => {
-                                self.case_insensitive = !neg;
-                                self.pos += 1;
-                            }
-                            'm' | 's' | 'U' | 'u' | 'R' => {
-                                self.pos += 1;
-                            }
-                            ':' => {
-                                self.pos += 1;
-                                let inner = self.parse_alt()?;
-                                if self.peek() != Some(')') {
-                                    return None;
-                                }
-                                self.pos += 1;
-                                self.case_insensitive = saved_ci;
-                                return Some(inner);
-                            }
-                            ')' => {
-                                // Standalone inline flag like `(?i)` applies to the rest of enclosing group.
-                                self.pos += 1;
-                                return Some(LitSummary {
-                                    prefix: String::new(),
-                                    suffix: String::new(),
-                                    is_pure: true,
-                                    required: Vec::new(),
-                                });
-                            }
-                            // Bail out conservatively on `(?x)` (whitespace-ignoring) or unknown flags.
-                            _ => return None,
-                        }
-                    }
-                    return None;
-                }
-                _ => return None,
-            }
-        }
-        let inner = self.parse_alt()?;
-        if self.peek() != Some(')') {
-            return None;
-        }
-        self.pos += 1;
-        self.case_insensitive = saved_ci;
-        Some(inner)
+/// A regex as a row of parts, for [`RegexNeeds`].
+enum Part {
+    /// These bytes, in any ASCII case.
+    Bytes(Vec<u8>),
+    /// The byte next to this point is not part of the word on the other side.
+    Boundary,
+    Unknown,
+}
+
+const MAX_REGEX_PARTS: usize = 4096;
+
+/// `false` when the pattern is too big to look at.
+fn push_parts(hir: &Hir, out: &mut Vec<Part>) -> bool {
+    if out.len() >= MAX_REGEX_PARTS {
+        return false;
     }
-
-    fn skip_char_class(&mut self) -> Option<()> {
-        self.pos += 1; // consume '['
-        let mut depth = 1usize;
-        if self.peek() == Some('^') {
-            self.pos += 1;
-        }
-        if self.peek() == Some(']') {
-            self.pos += 1;
-        }
-        while let Some(ch) = self.peek() {
-            match ch {
-                '\\' => {
-                    self.pos += 2;
-                    if self.pos > self.chars.len() {
-                        return None;
-                    }
-                }
-                '[' => {
-                    self.pos += 1;
-                    if self.peek() == Some(':') {
-                        // POSIX class `[:alpha:]`
-                        self.pos += 1;
-                        while let Some(pc) = self.peek() {
-                            self.pos += 1;
-                            if pc == ':' && self.peek() == Some(']') {
-                                self.pos += 1;
-                                break;
-                            }
-                        }
-                    } else {
-                        depth += 1;
-                    }
-                }
-                ']' => {
-                    self.pos += 1;
-                    depth -= 1;
-                    if depth == 0 {
-                        return Some(());
-                    }
-                }
-                _ => self.pos += 1,
+    match hir.kind() {
+        HirKind::Empty => {}
+        HirKind::Literal(lit) => out.push(Part::Bytes(lit.0.to_vec())),
+        HirKind::Class(class) => out.push(class_part(class)),
+        HirKind::Look(look) => out.push(match look {
+            Look::WordAsciiNegate | Look::WordUnicodeNegate => Part::Unknown,
+            _ => Part::Boundary,
+        }),
+        HirKind::Capture(c) => return push_parts(&c.sub, out),
+        HirKind::Concat(subs) => return subs.iter().all(|s| push_parts(s, out)),
+        HirKind::Repetition(r) if r.min > 0 => {
+            if !push_parts(&r.sub, out) {
+                return false;
+            }
+            if r.max != Some(1) {
+                out.push(Part::Unknown);
+                return push_parts(&r.sub, out);
             }
         }
-        None
+        HirKind::Repetition(_) | HirKind::Alternation(_) => out.push(Part::Unknown),
     }
+    true
+}
 
-    fn parse_escape(&mut self) -> Option<LitSummary> {
-        self.pos += 1; // consume '\'
-        let ch = self.peek()?;
-        self.pos += 1;
-        match ch {
-            'n' => Some(LitSummary::literal('\n')),
-            'r' => Some(LitSummary::literal('\r')),
-            't' => Some(LitSummary::literal('\t')),
-            'd' | 'D' | 'w' | 'W' | 's' | 'S' | 'b' | 'B' | 'A' | 'z' | '0'..='9' => {
-                Some(LitSummary::opaque())
-            }
-            'p' | 'P' => {
-                if self.peek() == Some('{') {
-                    while let Some(c) = self.peek() {
-                        self.pos += 1;
-                        if c == '}' {
-                            break;
-                        }
-                    }
-                }
-                Some(LitSummary::opaque())
-            }
-            'x' | 'u' | 'U' => {
-                // Bail out conservatively on hex/unicode escapes.
-                None
-            }
-            c if c.is_ascii_punctuation() || c == ' ' => Some(LitSummary::literal(c)),
-            _ => None,
-        }
+fn class_part(class: &Class) -> Part {
+    let ranges: Vec<(u32, u32)> = match class {
+        Class::Unicode(c) => c
+            .iter()
+            .map(|r| (r.start().into(), r.end().into()))
+            .collect(),
+        Class::Bytes(c) => c
+            .iter()
+            .map(|r| (r.start().into(), r.end().into()))
+            .collect(),
+    };
+    // The two cases of one letter, as in `(?i)a`.
+    if let [(up, up_end), (low, low_end)] = ranges[..]
+        && up == up_end
+        && low == low_end
+        && let (Ok(up), Ok(low)) = (u8::try_from(up), u8::try_from(low))
+        && low.is_ascii_lowercase()
+        && up == low.to_ascii_uppercase()
+    {
+        return Part::Bytes(vec![low]);
+    }
+    let holds_word_byte = |&(lo, hi): &(u32, u32)| {
+        (lo..=hi.min(0x7F)).any(|c| u8::try_from(c).is_ok_and(is_word_byte))
+    };
+    if ranges.is_empty() || ranges.iter().any(holds_word_byte) {
+        Part::Unknown
+    } else {
+        Part::Boundary
     }
 }
 
@@ -655,8 +389,16 @@ mod tests {
     #[test]
     fn body_token_filter_roundtrip_and_zero_false_negatives() {
         let mut f = BodyTokenFilter::with_body_bytes_hint(4096);
-        f.insert_text("upstream timeout kestrel_circuit_breaker_tripped shard=42");
-        f.insert_text("fraud_alert code=402 declined card_bin=411111");
+        let mut seen = TrigramSet::default();
+        for text in [
+            &b"upstream timeout kestrel_circuit_breaker_tripped shard=42"[..],
+            b"fraud_alert code=402 declined card_bin=411111",
+        ] {
+            for end in (0..=text.len()).filter(|&i| text.get(i).is_none_or(|&b| !is_word_byte(b))) {
+                seen.add_word_before(text, end);
+            }
+        }
+        f.insert_trigrams(&seen);
 
         let encoded = f.encode_metadata_value();
         let decoded = BodyTokenFilter::decode_metadata_value(&encoded).unwrap();
@@ -680,37 +422,70 @@ mod tests {
     }
 
     #[test]
-    fn regex_required_literal_extraction_soundness() {
+    fn regex_needs_are_certain() {
+        let literals = |p: &str| RegexNeeds::of(p).literals;
+        assert_eq!(literals("kestrel_tripped"), vec!["kestrel_tripped"]);
         assert_eq!(
-            extract_required_literals("kestrel_circuit_breaker_tripped"),
-            vec!["kestrel_circuit_breaker_tripped"]
-        );
-        assert_eq!(
-            extract_required_literals("fraud_alert code=[0-9]{3} declined"),
+            literals("fraud_alert code=[0-9]{3} declined"),
             vec![" declined", "fraud_alert code="]
         );
+        assert_eq!(literals(" seq=([1-9]|1[0-5]) "), vec![" seq="]);
+        assert_eq!(literals("timeout.*(card|db)"), vec!["timeout"]);
+        assert!(literals("foo?").is_empty());
+        assert!(literals("alpha|beta").is_empty());
+        assert_eq!(literals("foo+bar"), vec!["foo", "obar"]);
+        assert_eq!(literals("(?i)ERROR_CODE"), vec!["error_code"]);
+        assert_eq!(literals("(?x)foo bar"), vec!["foobar"]);
+        assert_eq!(literals(r"v1\.orders"), vec!["v1.orders"]);
+        // The Kelvin sign also matches `(?i)k`, so the letter is not certain.
+        assert_eq!(literals("(?i)token"), Vec::<String>::new());
+        assert_eq!(RegexNeeds::of("(unclosed"), RegexNeeds::default());
         assert_eq!(
-            extract_required_literals(" seq=([1-9]|1[0-5]) "),
-            vec![" seq="]
+            RegexNeeds::of("((a{100}){100}){100}"),
+            RegexNeeds::default()
         );
-        assert_eq!(
-            extract_required_literals("timeout.*(card|db)"),
-            vec!["timeout"]
-        );
-        // Optional trailing char: "foo?" only guarantees "fo" (< 3 bytes -> empty).
-        assert!(extract_required_literals("foo?").is_empty());
-        // Top-level alternation: empty (conservative).
-        assert!(extract_required_literals("alpha|beta").is_empty());
-        // `foo+bar` guarantees "foo" and "obar".
-        assert_eq!(extract_required_literals("foo+bar"), vec!["foo", "obar"]);
-        // Inline `(?i)` with ASCII literal is safe (trigrams are ASCII-lowercased).
-        assert_eq!(
-            extract_required_literals("(?i)ERROR_CODE"),
-            vec!["ERROR_CODE"]
-        );
-        // Whitespace-ignoring `(?x)` bails out safely.
-        assert!(extract_required_literals("(?x)foo bar").is_empty());
-        // Escaped punctuation literals.
-        assert_eq!(extract_required_literals(r"v1\.orders"), vec!["v1.orders"]);
+    }
+
+    #[test]
+    fn regex_words_are_whole_words_only() {
+        let check = |pattern: &str, want: &str| {
+            let mut words = Vec::new();
+            for_each_word(want.as_bytes(), |h| words.push(h));
+            words.sort_unstable();
+            assert_eq!(RegexNeeds::of(pattern).words, words, "{pattern}");
+        };
+        check("timeout", "");
+        check(r"\btimeout\b", "timeout");
+        check(r"^timeout$", "timeout");
+        check(r"\Btimeout\b", "");
+        check("GET /api/v1/items", "api v1");
+        check(r"\sretry \d+ now\b", "retry now");
+        check(r"(\W|x)retry ", "");
+        check(r"(?i)\bERROR\b", "error");
+        check(r"\bfoo\w*\b", "");
+        check(r"\bfoo\s+bar\b", "foo bar");
+        check(r"\bfoo\s*bar\b", "");
+        check(r"( one )+two ", "one two");
+        check("caf\u{e9} x", "");
+    }
+
+    proptest::proptest! {
+        #[test]
+        fn a_match_always_has_what_the_regex_needs(
+            pattern in r"(\\b|\^|\$|\\s|\\W|\\w|[abK1_ =.]|[ab]\+|[ab ]\*|\(a\|b1\)|\(\?i\)|\(ab \)\+|\(b\)\?){1,8}",
+            texts in proptest::collection::vec("[abAB1_ =kK\u{212A}\u{e9}\n]{0,12}", 32),
+        ) {
+            let Ok(re) = regex_automata::meta::Regex::new(&pattern) else { return Ok(()); };
+            let needs = RegexNeeds::of(&pattern);
+            for text in texts.iter().filter(|t| re.is_match(t.as_str())) {
+                let mut words = Vec::new();
+                for_each_word(text.as_bytes(), |h| words.push(h));
+                proptest::prop_assert!(needs.words.iter().all(|w| words.contains(w)), "{pattern:?} in {text:?}");
+                let low = text.to_ascii_lowercase();
+                for l in &needs.literals {
+                    proptest::prop_assert!(low.contains(&l.to_ascii_lowercase()), "{pattern:?} in {text:?}: {l:?}");
+                }
+            }
+        }
     }
 }

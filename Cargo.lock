@@ -959,6 +959,7 @@ dependencies = [
  "prost",
  "rcgen",
  "regex-automata",
+ "regex-syntax",
  "ring",
  "rustls",
  "rustls-pki-types",

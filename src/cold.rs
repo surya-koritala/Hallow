@@ -11,13 +11,15 @@ use crate::config::{ColdTapConfig, LogLevel};
 use crate::destinations::push_json_str;
 use crate::obslog::RateLimitedLog;
 use crate::pii::{PiiCache, PiiFirewall};
-use crate::search_index::{
-    BODY_TOKEN_FILTER_META_KEY, BodyTokenFilter, TRACE_ID_EXACT_LEN_META_KEY,
-};
+use crate::search_index::{BODY_TOKEN_FILTER_META_KEY, BodyTokenFilter, TrigramSet};
 use crate::wire::{
     LogRecordView, SpanView, extract_resource_service_name, read_fixed64, read_len_delimited,
     read_tag, read_varint, scan_export_logs_request, scan_export_trace_request, skip_field,
 };
+use crate::word_index::{
+    CHUNK_ROWS, WORD_INDEX_META_KEY, WordIndexBuilder, service_key, trace_id_key,
+};
+use arrow_array::RecordBatch;
 use arrow_array::builder::{
     BinaryBuilder, BinaryDictionaryBuilder, FixedSizeBinaryBuilder, Float64Builder, Int8Builder,
     Int64Builder, StringBuilder, StringDictionaryBuilder, TimestampNanosecondBuilder, UInt8Builder,
@@ -25,7 +27,6 @@ use arrow_array::builder::{
 };
 use arrow_array::cast::AsArray;
 use arrow_array::types::Int32Type;
-use arrow_array::{Array, BinaryArray, FixedSizeBinaryArray, RecordBatch, StringArray};
 use arrow_schema::{DataType, Field, Schema, SchemaRef, TimeUnit};
 use bytes::Bytes;
 use object_store::aws::AmazonS3Builder;
@@ -1202,72 +1203,64 @@ pub fn encode_parquet_zstd(batch: &RecordBatch, zstd_level: i32) -> Result<Bytes
     Ok(Bytes::from(out))
 }
 
-fn build_body_token_filter_for_batch(batch: &RecordBatch) -> Option<BodyTokenFilter> {
-    let col = batch.column_by_name("body")?;
-    if let Some(arr) = col.as_any().downcast_ref::<StringArray>() {
-        let mut total_bytes = 0usize;
-        for row in 0..arr.len() {
-            if !arr.is_null(row) {
-                total_bytes = total_bytes.saturating_add(arr.value(row).len());
-            }
-        }
-        let mut filter = BodyTokenFilter::with_body_bytes_hint(total_bytes);
-        for row in 0..arr.len() {
-            if !arr.is_null(row) {
-                filter.insert_text(arr.value(row));
-            }
-        }
-        return Some(filter);
+/// The bytes of every row of a text or binary column, empty where it is null.
+fn column_bytes<'a>(batch: &'a RecordBatch, name: &str) -> Option<Vec<&'a [u8]>> {
+    let col = batch.column_by_name(name)?;
+    if let Some(col) = col.as_string_opt::<i32>() {
+        return Some(
+            col.iter()
+                .map(|s| s.unwrap_or_default().as_bytes())
+                .collect(),
+        );
     }
-    if let Some(dict) = col.as_dictionary_opt::<Int32Type>()
-        && let Some(vals) = dict.values().as_any().downcast_ref::<StringArray>()
-    {
-        let mut total_bytes = 0usize;
-        for i in 0..vals.len() {
-            if !vals.is_null(i) {
-                total_bytes = total_bytes.saturating_add(vals.value(i).len());
-            }
-        }
-        let mut filter = BodyTokenFilter::with_body_bytes_hint(total_bytes);
-        for i in 0..vals.len() {
-            if !vals.is_null(i) {
-                filter.insert_text(vals.value(i));
-            }
-        }
-        return Some(filter);
+    if let Some(col) = col.as_binary_opt::<i32>() {
+        return Some(col.iter().map(Option::unwrap_or_default).collect());
     }
-    None
-}
-
-fn trace_id_all_exact_16_bytes(batch: &RecordBatch) -> bool {
-    let Some(col) = batch.column_by_name("trace_id") else {
-        return false;
+    if let Some(col) = col.as_fixed_size_binary_opt() {
+        return Some(col.iter().map(Option::unwrap_or_default).collect());
+    }
+    let dict = col.as_dictionary_opt::<Int32Type>()?;
+    let values = dict.values().as_string_opt::<i32>()?;
+    let text = |key: Option<i32>| {
+        let key = usize::try_from(key?).ok()?;
+        Some(values.value(key).as_bytes())
     };
-    if let Some(arr) = col.as_any().downcast_ref::<FixedSizeBinaryArray>() {
-        return arr.value_length() == 16;
-    }
-    if let Some(arr) = col.as_any().downcast_ref::<BinaryArray>() {
-        for row in 0..arr.len() {
-            if !arr.is_null(row) && arr.value(row).len() != 16 {
-                return false;
-            }
-        }
-        return true;
-    }
-    false
+    Some(
+        dict.keys()
+            .iter()
+            .map(|key| text(key).unwrap_or_default())
+            .collect(),
+    )
 }
 
-fn estimate_service_ndv(batch: &RecordBatch) -> u64 {
-    if let Some(col) = batch.column_by_name("service_name")
-        && let Some(dict) = col.as_dictionary_opt::<Int32Type>()
-    {
-        return u64::try_from(dict.values().len())
-            .unwrap_or(16)
-            .clamp(16, 4096);
+/// The word index of a batch and, for logs, the trigram filter of the bodies.
+fn build_search_index(batch: &RecordBatch) -> (WordIndexBuilder, Option<BodyTokenFilter>) {
+    let bodies = column_bytes(batch, "body");
+    let is_log = bodies.is_some();
+    let texts = bodies.or_else(|| column_bytes(batch, "span_name"));
+    let trace_ids = column_bytes(batch, "trace_id");
+    let services = column_bytes(batch, "service_name");
+    let mut trigrams = TrigramSet::default();
+    let mut words = WordIndexBuilder::default();
+    for row in 0..batch.num_rows() {
+        words.next_row();
+        if let Some(key) = trace_ids.as_ref().and_then(|ids| trace_id_key(ids[row])) {
+            words.add_key(key);
+        }
+        if let Some(services) = &services {
+            words.add_key(service_key(services[row]));
+        }
+        if let Some(texts) = &texts {
+            words.add_text(texts[row], &mut trigrams);
+        }
     }
-    u64::try_from(batch.num_rows())
-        .unwrap_or(16)
-        .clamp(16, 4096)
+    let filter = texts.filter(|_| is_log).map(|bodies| {
+        let bytes = bodies.iter().map(|b| b.len()).sum();
+        let mut filter = BodyTokenFilter::with_body_bytes_hint(bytes);
+        filter.insert_trigrams(&trigrams);
+        filter
+    });
+    (words, filter)
 }
 
 fn encode_parquet_zstd_into(
@@ -1280,46 +1273,53 @@ fn encode_parquet_zstd_into(
         .set_compression(Compression::ZSTD(level))
         .set_dictionary_enabled(true)
         .set_statistics_enabled(EnabledStatistics::Page)
+        .set_data_page_row_count_limit(CHUNK_ROWS)
         .set_max_row_group_row_count(Some(batch.num_rows().max(1)));
 
-    let schema = batch.schema();
-    if schema.index_of("trace_id").is_ok() {
-        let tid_ndv = u64::try_from(batch.num_rows())
-            .unwrap_or(16)
-            .clamp(16, 65_536);
-        props_builder = props_builder
-            .set_column_bloom_filter_enabled(ColumnPath::from("trace_id"), true)
-            .set_column_bloom_filter_fpp(ColumnPath::from("trace_id"), 0.01)
-            .set_column_bloom_filter_max_ndv(ColumnPath::from("trace_id"), tid_ndv);
-    }
-    if schema.index_of("service_name").is_ok() {
-        let svc_ndv = estimate_service_ndv(batch);
-        props_builder = props_builder
-            .set_column_bloom_filter_enabled(ColumnPath::from("service_name"), true)
-            .set_column_bloom_filter_fpp(ColumnPath::from("service_name"), 0.01)
-            .set_column_bloom_filter_max_ndv(ColumnPath::from("service_name"), svc_ndv);
+    // Almost every row has its own value here. A dictionary would only be one more large page that
+    // every reader has to decode first.
+    for name in [
+        "time_unix_nano",
+        "observed_time_unix_nano",
+        "start_time_unix_nano",
+        "duration_ns",
+        "trace_id",
+        "span_id",
+        "parent_span_id",
+        "body",
+        "raw_otlp_log",
+        "raw_otlp_span",
+        "raw_otlp_metric",
+    ] {
+        props_builder = props_builder.set_column_dictionary_enabled(ColumnPath::from(name), false);
     }
 
     let props = props_builder.build();
-    let body_filter = build_body_token_filter_for_batch(batch);
-    let exact_tid_16 = trace_id_all_exact_16_bytes(batch);
+    let (words, filter) = build_search_index(batch);
 
     out.clear();
-    let mut writer = ArrowWriter::try_new(&mut *out, schema, Some(props))
+    let mut writer = ArrowWriter::try_new(&mut *out, batch.schema(), Some(props))
         .map_err(|e| ColdTapError::Parquet(e.to_string()))?;
     writer
         .write(batch)
         .map_err(|e| ColdTapError::Parquet(e.to_string()))?;
-    if let Some(bf) = body_filter {
+    if let Some(filter) = filter {
         writer.append_key_value_metadata(KeyValue::new(
             BODY_TOKEN_FILTER_META_KEY.to_owned(),
-            bf.encode_metadata_value(),
+            filter.encode_metadata_value(),
         ));
     }
-    if exact_tid_16 {
+    if let Some((index, mut layout)) = words.finish() {
+        writer
+            .flush()
+            .map_err(|e| ColdTapError::Parquet(e.to_string()))?;
+        layout.offset = writer.bytes_written() as u64;
+        writer
+            .write_all(&index)
+            .map_err(|e| ColdTapError::Parquet(e.to_string()))?;
         writer.append_key_value_metadata(KeyValue::new(
-            TRACE_ID_EXACT_LEN_META_KEY.to_owned(),
-            "16".to_owned(),
+            WORD_INDEX_META_KEY.to_owned(),
+            layout.to_meta(),
         ));
     }
     writer

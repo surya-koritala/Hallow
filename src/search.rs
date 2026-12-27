@@ -13,46 +13,45 @@ use crate::config::{ColdTapConfig, SearchConfig};
 use crate::destinations::{push_json_str, severity_num_to_text};
 use crate::replay::partition_prefix_overlaps_range;
 use crate::search_cache::DiskRangeCache;
-use crate::search_index::{
-    BODY_TOKEN_FILTER_META_KEY, BodyTokenFilter, TRACE_ID_EXACT_LEN_META_KEY,
-    extract_required_literals,
-};
+use crate::search_index::{BODY_TOKEN_FILTER_META_KEY, BodyTokenFilter, RegexNeeds};
 use crate::sources::mini_json;
 use crate::wire::{read_fixed64, read_len_delimited, read_tag, read_varint, skip_field};
+use crate::word_index::{
+    CHUNK_ROWS, Phrase, WORD_INDEX_META_KEY, WordIndexLayout, service_key, trace_id_key,
+};
 use arrow_array::cast::AsArray;
 use arrow_array::types::{Int32Type, TimestampNanosecondType};
 use arrow_array::{
-    Array, BinaryArray, FixedSizeBinaryArray, Float64Array, Int8Array, Int64Array, RecordBatch,
-    StringArray, UInt8Array, UInt64Array,
+    Array, BinaryArray, DictionaryArray, FixedSizeBinaryArray, Float64Array, Int8Array, Int64Array,
+    PrimitiveArray, RecordBatch, StringArray, UInt8Array, UInt64Array,
 };
-use arrow_schema::Schema;
 use bytes::Bytes;
-use flate2::read::GzDecoder;
+use flate2::read::MultiGzDecoder;
+use futures_util::StreamExt as _;
 use object_store::local::LocalFileSystem;
 use object_store::path::Path as ObjPath;
-use object_store::{ObjectStore, ObjectStoreExt};
+use object_store::{ListResult, ObjectMeta, ObjectStore, ObjectStoreExt};
 use parquet::arrow::ProjectionMask;
 use parquet::arrow::arrow_reader::{
     ArrowReaderMetadata, ArrowReaderOptions, ParquetRecordBatchReaderBuilder, RowSelection,
     RowSelector,
 };
 use parquet::basic::{LogicalType, Type as PhysicalType};
-use parquet::bloom_filter::Sbbf;
 use parquet::file::metadata::{
-    ColumnChunkMetaData, ParquetMetaData, ParquetMetaDataReader, RowGroupMetaData,
+    ColumnChunkMetaData, PageIndexPolicy, ParquetMetaData, ParquetMetaDataReader, RowGroupMetaData,
 };
 use parquet::file::reader::{ChunkReader, Length};
 use parquet::file::statistics::Statistics;
-use regex_automata::meta::Regex;
+use regex_automata::{Input, meta::Regex};
 use serde::Deserialize;
 use std::borrow::Cow;
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::fmt::Write as _;
 use std::io::Read as _;
 use std::ops::Range;
 use std::path::Path;
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
 use std::time::Instant;
 use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 use tokio::task::JoinSet;
@@ -71,6 +70,8 @@ const DEFAULT_TIMECHART_SPAN_NS: u64 = 300_000_000_000;
 const PARQUET_FOOTER_PREFETCH_BYTES: u64 = 12 * 1024;
 const RANGE_COALESCE_GAP_BYTES: u64 = 4 * 1024;
 const MAX_REPORT_ERRORS: usize = 128;
+/// Folders of a bucket that a Leader lists at the same time.
+const LISTS_AT_ONCE: usize = 32;
 
 const WIRE_VARINT: u8 = 0;
 const WIRE_I64: u8 = 1;
@@ -103,6 +104,9 @@ pub struct SearchRequest {
     /// Optional linear-time regex matched against log `body`, trace `span_name`, or metric text.
     /// Leading and trailing whitespace is preserved verbatim.
     pub body_regex: String,
+    /// Optional whole word or phrase, matched without case in the same text as `body_regex`.
+    /// It is not found inside a longer word. Fast on log archives with a word index.
+    pub word: String,
     /// Maximum hits returned per page (default `100`, clamped to `1..=10_000`).
     pub limit: usize,
     /// Deterministic pagination offset across matching hits (default `0`).
@@ -135,6 +139,7 @@ impl Default for SearchRequest {
             trace_id_hex: String::new(),
             min_severity: 0,
             body_regex: String::new(),
+            word: String::new(),
             limit: DEFAULT_LIMIT,
             offset: 0,
             group_by: String::new(),
@@ -218,6 +223,10 @@ impl SearchRequest {
             self.min_severity
         );
         push_json_str(&mut out, &self.body_regex);
+        if !self.word.is_empty() {
+            out.push_str(",\"word\":");
+            push_json_str(&mut out, &self.word);
+        }
         let _ = write!(
             out,
             ",\"limit\":{},\"offset\":{},\"group_by\":",
@@ -805,6 +814,7 @@ fn parse_search_request_json(raw: &str) -> Result<SearchRequest, String> {
             "service" => parse_json_string_into(k, v, &mut req.service, &mut err),
             "trace_id_hex" => parse_json_string_into(k, v, &mut req.trace_id_hex, &mut err),
             "body_regex" => parse_json_string_into(k, v, &mut req.body_regex, &mut err),
+            "word" => parse_json_string_into(k, v, &mut req.word, &mut err),
             "group_by" => parse_json_string_into(k, v, &mut req.group_by, &mut err),
             "query" => parse_json_string_into(k, v, &mut req.query, &mut err),
             "files" => parse_json_string_array(k, v, &mut req.files, &mut err),
@@ -1321,6 +1331,7 @@ pub struct PipeFilterSpec {
     pub min_severity: Option<u8>,
     pub body_regex: Option<String>,
     pub extra_body_regexes: Vec<String>,
+    pub words: Vec<String>,
 }
 
 /// Numeric row field supported by `| stats` and `| timechart` aggregations.
@@ -1813,6 +1824,12 @@ fn parse_pipe_filter_stage(stage: &str) -> Result<PipeFilterSpec, String> {
                 ("severity" | "min_severity", ">=" | "=") => {
                     filter.min_severity = Some(parse_severity_threshold(&val)?);
                 }
+                ("word", "=") => {
+                    if val.trim().is_empty() {
+                        return Err("word filter value must not be empty".to_owned());
+                    }
+                    filter.words.push(val);
+                }
                 ("body" | "regex" | "body_regex", "~" | "=") => {
                     append_pipe_regex(&mut filter, val)?;
                 }
@@ -2151,7 +2168,9 @@ struct CompiledSearchFilter {
     min_severity: u8,
     regex: Option<Regex>,
     pipe_regexes: Vec<Regex>,
+    phrases: Vec<Phrase>,
     required_body_literals: Vec<String>,
+    required_words: Vec<u64>,
     group_by: GroupBy,
     limit: usize,
     offset: usize,
@@ -2172,10 +2191,16 @@ impl CompiledSearchFilter {
         let signal = SearchSignal::parse(eff_signal)?;
         let group_by = GroupBy::parse(&req.group_by)?;
         let mut required_body_literals = Vec::new();
+        let mut required_words = Vec::new();
+        let mut need = |pattern: &str| {
+            let needs = RegexNeeds::of(pattern);
+            required_body_literals.extend(needs.literals);
+            required_words.extend(needs.words);
+        };
         let regex = if req.body_regex.is_empty() {
             None
         } else {
-            required_body_literals.extend(extract_required_literals(&req.body_regex));
+            need(&req.body_regex);
             Some(
                 Regex::new(&req.body_regex)
                     .map_err(|e| format!("invalid search body_regex: {e}"))?,
@@ -2185,19 +2210,26 @@ impl CompiledSearchFilter {
         if let Some(pat) = pipe.filter.body_regex.as_deref()
             && !pat.is_empty()
         {
-            required_body_literals.extend(extract_required_literals(pat));
+            need(pat);
             pipe_regexes
                 .push(Regex::new(pat).map_err(|e| format!("invalid pipe query regex: {e}"))?);
         }
         for pat in &pipe.filter.extra_body_regexes {
             if !pat.is_empty() {
-                required_body_literals.extend(extract_required_literals(pat));
+                need(pat);
                 pipe_regexes
                     .push(Regex::new(pat).map_err(|e| format!("invalid pipe query regex: {e}"))?);
             }
         }
+        let words = pipe.filter.words.iter().chain([&req.word]);
+        let phrases: Vec<Phrase> = words.filter_map(|w| Phrase::new(w)).collect();
+        for phrase in &phrases {
+            required_words.extend(phrase.words());
+        }
         required_body_literals.sort();
         required_body_literals.dedup();
+        required_words.sort_unstable();
+        required_words.dedup();
         let service = pipe
             .filter
             .service
@@ -2232,7 +2264,9 @@ impl CompiledSearchFilter {
             min_severity,
             regex,
             pipe_regexes,
+            phrases,
             required_body_literals,
+            required_words,
             group_by,
             limit,
             offset: req.offset,
@@ -2282,6 +2316,31 @@ impl CompiledSearchFilter {
         let bytes = text.as_bytes();
         self.regex.as_ref().is_none_or(|re| re.is_match(bytes))
             && self.pipe_regexes.iter().all(|re| re.is_match(bytes))
+            && self.phrases.iter().all(|p| p.is_in(bytes))
+    }
+
+    fn text_matcher(&self) -> TextMatcher<'_> {
+        let regexes = self.regex.iter().chain(&self.pipe_regexes);
+        TextMatcher {
+            regexes: regexes.map(|re| (re, re.create_cache())).collect(),
+            phrases: &self.phrases,
+        }
+    }
+}
+
+/// [`CompiledSearchFilter::matches_text`] for many rows on one thread.
+struct TextMatcher<'a> {
+    regexes: Vec<(&'a Regex, regex_automata::meta::Cache)>,
+    phrases: &'a [Phrase],
+}
+
+impl TextMatcher<'_> {
+    fn is_match(&mut self, text: &str) -> bool {
+        let input = Input::new(text).earliest(true);
+        self.regexes
+            .iter_mut()
+            .all(|(re, cache)| re.search_half_with(cache, &input).is_some())
+            && self.phrases.iter().all(|p| p.is_in(text.as_bytes()))
     }
 }
 
@@ -2802,18 +2861,40 @@ impl SearchAccumulator {
     }
 }
 
-fn open_search_store(req: &SearchRequest) -> Result<(Arc<dyn ObjectStore>, String), String> {
-    let dest = req.source.trim();
-    let allow_http = req.allow_http || req.endpoint.trim().starts_with("http://");
+type OpenStore = (Arc<dyn ObjectStore>, String);
+
+/// Stores in the cloud that were searched last, by address, region and endpoint. Their open
+/// connections save the next search one or two round trips per request.
+static CLOUD_STORES: Mutex<VecDeque<([String; 3], OpenStore)>> = Mutex::new(VecDeque::new());
+const MAX_CLOUD_STORES: usize = 8;
+
+fn open_search_store(req: &SearchRequest) -> Result<OpenStore, String> {
+    let [dest, region, endpoint] =
+        [&req.source, &req.region, &req.endpoint].map(|part| part.trim().to_owned());
+    let allow_http = req.allow_http || endpoint.starts_with("http://");
+    let key = [dest.clone(), region.clone(), endpoint.clone()];
+    let keep = !dest.starts_with("file://") && !allow_http;
+    if keep
+        && let Ok(stores) = CLOUD_STORES.lock()
+        && let Some((_, store)) = stores.iter().find(|(known, _)| *known == key)
+    {
+        return Ok(store.clone());
+    }
     let store_cfg = ColdTapConfig {
         enabled: true,
-        destination: dest.to_owned(),
-        region: req.region.trim().to_owned(),
-        endpoint: req.endpoint.trim().to_owned(),
+        destination: dest,
+        region,
+        endpoint,
         allow_http,
         ..Default::default()
     };
-    build_object_store(&store_cfg).map_err(|e| format!("search source store error: {e}"))
+    let store =
+        build_object_store(&store_cfg).map_err(|e| format!("search source store error: {e}"))?;
+    if keep && let Ok(mut stores) = CLOUD_STORES.lock() {
+        stores.truncate(MAX_CLOUD_STORES - 1);
+        stores.push_front((key, store.clone()));
+    }
+    Ok(store)
 }
 
 /// List matching object paths and Hive partition pruning count for `req` without reading file contents.
@@ -2847,9 +2928,11 @@ pub async fn list_matching_files(req: &SearchRequest) -> Result<(Vec<String>, u6
     }
 
     let (store, prefix) = open_search_store(req)?;
-    let mut files_pruned = 0u64;
-    let mut objects =
-        list_candidate_objects_meta(&store, &prefix, &filter, &mut files_pruned).await;
+    let listing = list_candidate_objects_meta(&store, &prefix, &filter, LISTS_AT_ONCE).await;
+    if let Some((dir, err)) = listing.failed.first() {
+        return Err(format!("{dir}: {err}"));
+    }
+    let mut objects = listing.objects;
     if objects.len() > filter.max_files {
         objects.truncate(filter.max_files);
     }
@@ -2857,7 +2940,7 @@ pub async fn list_matching_files(req: &SearchRequest) -> Result<(Vec<String>, u6
         .into_iter()
         .map(|obj| obj.location.as_ref().to_owned())
         .collect();
-    Ok((paths, files_pruned))
+    Ok((paths, listing.pruned))
 }
 
 /// Deterministically merge per-shard [`SearchReport`] results from distributed worker queries into
@@ -3339,7 +3422,16 @@ fn coalesce_ranges(
 
 struct MemoryBudget {
     sem: Arc<Semaphore>,
+    /// Lets one file at a time go over the budget, see [`MemoryBudget::acquire`].
+    over: Arc<Semaphore>,
     max_kib: u32,
+}
+
+/// The part of the memory budget that one file holds.
+#[derive(Default)]
+struct HeldMemory {
+    permits: Vec<OwnedSemaphorePermit>,
+    over: Option<OwnedSemaphorePermit>,
 }
 
 impl MemoryBudget {
@@ -3348,15 +3440,33 @@ impl MemoryBudget {
         let max_kib = u32::try_from(kib).unwrap_or(u32::MAX / 2);
         Self {
             sem: Arc::new(Semaphore::new(usize::try_from(max_kib).unwrap_or(1))),
+            over: Arc::new(Semaphore::new(1)),
             max_kib,
         }
     }
 
-    async fn acquire(&self, bytes: u64) -> Option<OwnedSemaphorePermit> {
+    /// Wait until the file may use this much more memory. Files that all hold some and wait for
+    /// more would wait for each other forever, so one of them may then go over the budget.
+    async fn acquire(&self, bytes: u64, held: &mut HeldMemory) {
+        if held.over.is_some() {
+            return;
+        }
         let cost = u32::try_from(bytes.div_ceil(1024).max(1))
             .unwrap_or(self.max_kib)
             .min(self.max_kib);
-        Arc::clone(&self.sem).acquire_many_owned(cost).await.ok()
+        if let Ok(permit) = Arc::clone(&self.sem).try_acquire_many_owned(cost) {
+            held.permits.push(permit);
+            return;
+        }
+        let more = Arc::clone(&self.sem).acquire_many_owned(cost);
+        if held.permits.is_empty() {
+            held.permits.extend(more.await.ok());
+            return;
+        }
+        tokio::select! {
+            permit = more => held.permits.extend(permit.ok()),
+            over = Arc::clone(&self.over).acquire_owned() => held.over = over.ok(),
+        }
     }
 }
 
@@ -3419,12 +3529,10 @@ impl SearchExecCtx {
         etag_key: Option<&str>,
         est_size: Option<u64>,
         bytes_read: &mut u64,
-        mem_permits: &mut Vec<OwnedSemaphorePermit>,
+        held: &mut HeldMemory,
     ) -> Result<Bytes, String> {
         let pre_reserve = est_size.unwrap_or(64 * 1024);
-        if let Some(p) = self.mem_budget.acquire(pre_reserve).await {
-            mem_permits.push(p);
-        }
+        self.mem_budget.acquire(pre_reserve, held).await;
         if let (Some(cache), Some(et)) = (&self.cache, etag_key) {
             let c = Arc::clone(cache);
             let p_str = path.as_ref().to_owned();
@@ -3469,12 +3577,10 @@ impl SearchExecCtx {
         etag_key: &str,
         range: Range<u64>,
         bytes_read: &mut u64,
-        mem_permits: &mut Vec<OwnedSemaphorePermit>,
+        held: &mut HeldMemory,
     ) -> Result<Bytes, String> {
         let len = range.end.saturating_sub(range.start);
-        if let Some(p) = self.mem_budget.acquire(len).await {
-            mem_permits.push(p);
-        }
+        self.mem_budget.acquire(len, held).await;
         if let Some(ref cache) = self.cache {
             let c = Arc::clone(cache);
             let p_str = path.as_ref().to_owned();
@@ -3514,15 +3620,13 @@ impl SearchExecCtx {
         etag_key: &str,
         ranges: &[Range<u64>],
         bytes_read: &mut u64,
-        mem_permits: &mut Vec<OwnedSemaphorePermit>,
+        held: &mut HeldMemory,
     ) -> Result<Vec<Bytes>, String> {
         let total_len: u64 = ranges
             .iter()
             .map(|r| r.end.saturating_sub(r.start))
             .fold(0u64, u64::saturating_add);
-        if let Some(p) = self.mem_budget.acquire(total_len).await {
-            mem_permits.push(p);
-        }
+        self.mem_budget.acquire(total_len, held).await;
         let mut results: Vec<Option<Bytes>> = vec![None; ranges.len()];
         let mut missing_indices: Vec<usize> = Vec::new();
         let mut missing_ranges: Vec<Range<u64>> = Vec::new();
@@ -3608,6 +3712,9 @@ impl SearchExecCtx {
         F: FnOnce() -> T + Send + 'static,
         T: Send + 'static,
     {
+        if outside_runtime() {
+            return Ok(f());
+        }
         let _permit = self
             .cpu_sem
             .acquire()
@@ -3619,41 +3726,215 @@ impl SearchExecCtx {
     }
 }
 
-async fn fetch_missing_ranges(
-    ctx: &SearchExecCtx,
-    path: &ObjPath,
-    etag_key: &str,
-    requested: Vec<Range<u64>>,
-    segments: &mut Vec<(u64, Bytes)>,
-    bytes_read: &mut u64,
-    mem_permits: &mut Vec<OwnedSemaphorePermit>,
-) -> Result<(), String> {
-    let missing: Vec<Range<u64>> = requested
-        .into_iter()
-        .filter(|r| r.start < r.end && !segments_cover(segments, r))
-        .collect();
-    if missing.is_empty() {
-        return Ok(());
+/// An open Parquet file: its metadata and the parts of it that were read so far.
+struct ParquetFile {
+    path: ObjPath,
+    etag_key: String,
+    size: u64,
+    meta: Arc<ParquetMetaData>,
+    segments: Vec<(u64, Bytes)>,
+    bytes_read: u64,
+    held: HeldMemory,
+}
+
+impl ParquetFile {
+    /// On an error the number of bytes read comes with it.
+    async fn open(ctx: &SearchExecCtx, obj: &CandidateObject) -> Result<Self, (u64, String)> {
+        let (size, etag_key) = if let Some(size) = obj.size {
+            (size, obj.etag_cache_key(size))
+        } else {
+            let meta = ctx.head_object(&obj.location).await.map_err(|e| (0, e))?;
+            let etag = meta.e_tag.filter(|s| !s.is_empty()).unwrap_or_else(|| {
+                format!(
+                    "lm:{}:sz:{}",
+                    meta.last_modified.timestamp_nanos_opt().unwrap_or(0),
+                    meta.size
+                )
+            });
+            (meta.size, etag)
+        };
+        let mut bytes_read = 0;
+        let mut held = HeldMemory::default();
+        let path = obj.location.clone();
+        let (meta, segments) =
+            fetch_parquet_footer(ctx, &path, &etag_key, size, &mut bytes_read, &mut held)
+                .await
+                .map_err(|e| (bytes_read, e))?;
+        Ok(Self {
+            path,
+            etag_key,
+            size,
+            meta,
+            segments,
+            bytes_read,
+            held,
+        })
     }
-    let coalesced = coalesce_ranges(missing, RANGE_COALESCE_GAP_BYTES, segments);
-    let fetched = ctx
-        .get_ranges_bytes(path, etag_key, &coalesced, bytes_read, mem_permits)
-        .await?;
-    if fetched.len() != coalesced.len() {
-        return Err("range read returned mismatched chunk count".to_owned());
+
+    fn row_group_rows(&self, rg_idx: usize) -> usize {
+        usize::try_from(self.meta.row_group(rg_idx).num_rows()).unwrap_or(0)
     }
-    for (range, data) in coalesced.into_iter().zip(fetched) {
-        let expected = usize::try_from(range.end - range.start).unwrap_or(usize::MAX);
-        if data.len() != expected {
-            return Err(format!(
-                "truncated range read: expected {expected} bytes, got {}",
-                data.len()
-            ));
+
+    /// Read the ranges that were not read yet.
+    async fn fetch(
+        &mut self,
+        ctx: &SearchExecCtx,
+        ranges: impl IntoIterator<Item = Range<u64>>,
+    ) -> Result<(), String> {
+        let missing: Vec<Range<u64>> = ranges
+            .into_iter()
+            .filter(|r| r.start < r.end && !segments_cover(&self.segments, r))
+            .collect();
+        if missing.is_empty() {
+            return Ok(());
         }
-        segments.push((range.start, data));
+        let coalesced = coalesce_ranges(missing, RANGE_COALESCE_GAP_BYTES, &self.segments);
+        let fetched = ctx
+            .get_ranges_bytes(
+                &self.path,
+                &self.etag_key,
+                &coalesced,
+                &mut self.bytes_read,
+                &mut self.held,
+            )
+            .await?;
+        if fetched.len() != coalesced.len() {
+            return Err("range read returned mismatched chunk count".to_owned());
+        }
+        for (range, data) in coalesced.into_iter().zip(fetched) {
+            let expected = usize::try_from(range.end - range.start).unwrap_or(usize::MAX);
+            if data.len() != expected {
+                return Err(format!(
+                    "truncated range read: expected {expected} bytes, got {}",
+                    data.len()
+                ));
+            }
+            self.segments.push((range.start, data));
+        }
+        self.segments.sort_by_key(|(start, _)| *start);
+        Ok(())
     }
-    segments.sort_by_key(|(start, _)| *start);
-    Ok(())
+
+    /// Load the place of every page, so that only the pages with wanted rows are read. Without
+    /// it, as in a file that has no such index, whole columns are read.
+    async fn load_page_places(&mut self, ctx: &SearchExecCtx) {
+        let meta = Arc::clone(&self.meta);
+        if meta.page_index().is_some() {
+            return;
+        }
+        let places = meta.row_groups().iter().flat_map(RowGroupMetaData::columns);
+        let ranges: Vec<Range<u64>> = places
+            .filter_map(|c| {
+                let start = u64::try_from(c.offset_index_offset()?).ok()?;
+                Some(start..start + u64::try_from(c.offset_index_length()?).ok()?)
+            })
+            .collect();
+        let (Some(start), Some(end)) = (
+            ranges.iter().map(|r| r.start).min(),
+            ranges.iter().map(|r| r.end).max(),
+        ) else {
+            return;
+        };
+        if end > self.size || self.fetch(ctx, std::iter::once(start..end)).await.is_err() {
+            return;
+        }
+        let bytes = SparseRangeReader::new(self.size, self.segments.clone());
+        let mut reader = ParquetMetaDataReader::new_with_metadata(meta.as_ref().clone())
+            .with_column_index_policy(PageIndexPolicy::Skip)
+            .with_offset_index_policy(PageIndexPolicy::Optional);
+        if reader.read_page_indexes(&bytes).is_ok()
+            && let Ok(meta) = reader.finish()
+        {
+            self.meta = Arc::new(meta);
+        }
+    }
+
+    /// Read what is needed of these columns to decode the wanted rows of a row group, or all rows.
+    async fn read_columns(
+        &mut self,
+        ctx: &SearchExecCtx,
+        rg_idx: usize,
+        names: &[&str],
+        rows: Option<&[usize]>,
+    ) -> Result<RowGroupReader, String> {
+        let total = self.row_group_rows(rg_idx);
+        let selection = rows.map(|rows| row_selection_from_indices(rows, total));
+        if rows.is_some_and(|rows| rows.len() < total) {
+            self.load_page_places(ctx).await;
+        }
+        let meta = Arc::clone(&self.meta);
+        let mut leaves = Vec::with_capacity(names.len());
+        let mut ranges = Vec::with_capacity(names.len());
+        for &name in names {
+            let rg = meta.row_group(rg_idx);
+            let Some(leaf) = leaf_col_index(rg, name) else {
+                continue;
+            };
+            leaves.push(leaf);
+            let (start, len) = rg.column(leaf).byte_range();
+            let pages = meta
+                .page_index()
+                .and_then(|index| index.page_locations(rg_idx, leaf));
+            match (&selection, pages) {
+                (Some(selection), Some(pages)) if !pages.is_empty() => {
+                    let first = u64::try_from(pages[0].offset).unwrap_or(start);
+                    ranges.push(start..first); // the dictionary
+                    ranges.extend(selection.scan_ranges(pages));
+                }
+                _ => ranges.push(start..start.saturating_add(len)),
+            }
+        }
+        self.fetch(ctx, ranges).await?;
+        Ok(RowGroupReader {
+            meta: Arc::clone(&self.meta),
+            bytes: SparseRangeReader::new(self.size, self.segments.clone()),
+            rg_idx,
+            leaves,
+            selection,
+        })
+    }
+}
+
+/// Columns of one row group, read and ready to decode.
+struct RowGroupReader {
+    meta: Arc<ParquetMetaData>,
+    bytes: SparseRangeReader,
+    rg_idx: usize,
+    leaves: Vec<usize>,
+    selection: Option<RowSelection>,
+}
+
+impl RowGroupReader {
+    /// The file has none of the columns.
+    fn has_no_columns(&self) -> bool {
+        self.leaves.is_empty()
+    }
+
+    fn for_each_batch(self, mut f: impl FnMut(&RecordBatch)) -> Result<(), String> {
+        if self.has_no_columns() {
+            return Ok(());
+        }
+        let meta = ArrowReaderMetadata::try_new(self.meta, ArrowReaderOptions::new())
+            .map_err(|e| format!("arrow schema error: {e}"))?;
+        let mask = ProjectionMask::leaves(meta.parquet_schema(), self.leaves);
+        let mut builder = ParquetRecordBatchReaderBuilder::new_with_metadata(self.bytes, meta)
+            .with_row_groups(vec![self.rg_idx])
+            .with_projection(mask)
+            .with_batch_size(4096);
+        if let Some(selection) = self.selection {
+            builder = builder.with_row_selection(selection);
+        }
+        let batches = builder
+            .build()
+            .map_err(|e| format!("parquet reader build failed: {e}"))?;
+        for batch in batches {
+            let batch = batch.map_err(|e| format!("parquet batch decode failed: {e}"))?;
+            if batch.num_rows() > 0 {
+                f(&batch);
+            }
+        }
+        Ok(())
+    }
 }
 
 async fn fetch_parquet_footer(
@@ -3662,7 +3943,7 @@ async fn fetch_parquet_footer(
     etag_key: &str,
     file_size: u64,
     bytes_read: &mut u64,
-    mem_permits: &mut Vec<OwnedSemaphorePermit>,
+    held: &mut HeldMemory,
 ) -> Result<(Arc<ParquetMetaData>, Vec<(u64, Bytes)>), String> {
     if file_size < 12 {
         return Err(format!("truncated parquet file ({file_size} bytes)"));
@@ -3670,13 +3951,7 @@ async fn fetch_parquet_footer(
     let suffix_len = file_size.min(PARQUET_FOOTER_PREFETCH_BYTES);
     let suffix_start = file_size - suffix_len;
     let tail = ctx
-        .get_range_bytes(
-            path,
-            etag_key,
-            suffix_start..file_size,
-            bytes_read,
-            mem_permits,
-        )
+        .get_range_bytes(path, etag_key, suffix_start..file_size, bytes_read, held)
         .await
         .map_err(|e| format!("footer {e}"))?;
     let expected_tail = usize::try_from(suffix_len).unwrap_or(usize::MAX);
@@ -3706,13 +3981,7 @@ async fn fetch_parquet_footer(
     } else {
         let footer_start = file_size - total_footer;
         let prefix = ctx
-            .get_range_bytes(
-                path,
-                etag_key,
-                footer_start..suffix_start,
-                bytes_read,
-                mem_permits,
-            )
+            .get_range_bytes(path, etag_key, footer_start..suffix_start, bytes_read, held)
             .await
             .map_err(|e| format!("footer prefix {e}"))?;
         let expected_prefix = usize::try_from(suffix_start - footer_start).unwrap_or(usize::MAX);
@@ -3729,11 +3998,15 @@ async fn fetch_parquet_footer(
     Ok((Arc::new(meta), initial_segments))
 }
 
-fn find_leaf_col<'a>(rg: &'a RowGroupMetaData, name: &str) -> Option<&'a ColumnChunkMetaData> {
-    rg.columns().iter().find(|c| {
+fn leaf_col_index(rg: &RowGroupMetaData, name: &str) -> Option<usize> {
+    rg.columns().iter().position(|c| {
         let parts = c.column_descr().path().parts();
         parts.len() == 1 && parts[0] == name
     })
+}
+
+fn find_leaf_col<'a>(rg: &'a RowGroupMetaData, name: &str) -> Option<&'a ColumnChunkMetaData> {
+    leaf_col_index(rg, name).map(|i| rg.column(i))
 }
 
 fn next_prefix_bytes(prefix: &[u8]) -> Option<Vec<u8>> {
@@ -3790,120 +4063,49 @@ fn file_pruned_by_body_token_filter(
         .any(|lit| !token_filter.might_contain_literal(lit))
 }
 
-fn bloom_filter_range(col: &ColumnChunkMetaData) -> Option<Range<u64>> {
-    let off = col
-        .bloom_filter_offset()
-        .and_then(|v| u64::try_from(v).ok())?;
-    let len = col
-        .bloom_filter_length()
-        .and_then(|v| u64::try_from(v).ok())?;
-    if len == 0 {
-        return None;
+/// The keys of the word index that every matching row has.
+fn needed_keys(filter: &CompiledSearchFilter, kind: ParquetSchemaKind) -> Vec<u64> {
+    let mut keys = Vec::new();
+    if kind != ParquetSchemaKind::Metrics {
+        keys.extend(&filter.required_words);
+        keys.extend(filter.exact_trace_id_bytes.and_then(|id| trace_id_key(&id)));
     }
-    Some(off..off.saturating_add(len))
+    if !filter.service.is_empty() && !filter.service.contains(['*', '?']) {
+        keys.push(service_key(filter.service.as_bytes()));
+    }
+    keys
 }
 
-#[allow(clippy::too_many_arguments)]
-async fn filter_rgs_by_bloom_filters(
+/// The rows that can match, from the word index of the file. `None` when the search needs no
+/// exact word, trace id or service, or when the file has no index.
+async fn rows_by_word_index(
     ctx: &SearchExecCtx,
-    path: &ObjPath,
-    etag_key: &str,
-    file_size: u64,
-    parquet_meta: &ParquetMetaData,
+    file: &mut ParquetFile,
     schema_kind: ParquetSchemaKind,
-    candidate_rgs: Vec<usize>,
-    segments: &mut Vec<(u64, Bytes)>,
-    bytes_read: &mut u64,
-    mem_permits: &mut Vec<OwnedSemaphorePermit>,
-) -> Vec<usize> {
-    let filter = &ctx.filter;
-    let exact_svc = (!filter.service.is_empty()
-        && !filter.service.contains('*')
-        && !filter.service.contains('?'))
-    .then_some(filter.service.as_str());
-    let tid_meta_exact_16 = kv_meta_str(parquet_meta, TRACE_ID_EXACT_LEN_META_KEY) == Some("16");
-    let exact_tid = if matches!(
-        schema_kind,
-        ParquetSchemaKind::Logs | ParquetSchemaKind::Traces
-    ) {
-        filter.exact_trace_id_bytes
-    } else {
-        None
-    };
-
-    if exact_svc.is_none() && exact_tid.is_none() {
-        return candidate_rgs;
+) -> Option<Vec<usize>> {
+    let keys = needed_keys(&ctx.filter, schema_kind);
+    if keys.is_empty() || file.meta.num_row_groups() != 1 {
+        return None;
     }
-
-    let mut bf_ranges: Vec<Range<u64>> = Vec::new();
-    for &rg_idx in &candidate_rgs {
-        let rg = parquet_meta.row_group(rg_idx);
-        if exact_svc.is_some()
-            && let Some(col) = find_leaf_col(rg, "service_name")
-            && let Some(r) = bloom_filter_range(col)
-        {
-            bf_ranges.push(r);
-        }
-        if exact_tid.is_some()
-            && let Some(col) = find_leaf_col(rg, "trace_id")
-        {
-            let fixed_16 = col.column_descr().physical_type() == PhysicalType::FIXED_LEN_BYTE_ARRAY
-                && col.column_descr().type_length() == 16;
-            if (fixed_16 || tid_meta_exact_16)
-                && let Some(r) = bloom_filter_range(col)
-            {
-                bf_ranges.push(r);
-            }
-        }
+    let rows = file.row_group_rows(0);
+    let raw = kv_meta_str(&file.meta, WORD_INDEX_META_KEY)?;
+    let index = WordIndexLayout::from_meta(raw, rows, file.size)?;
+    let ranges: Vec<Range<u64>> = keys.iter().map(|&key| index.range(key)).collect();
+    file.fetch(ctx, ranges.clone()).await.ok()?;
+    let bytes = SparseRangeReader::new(file.size, file.segments.clone());
+    let mut keep = vec![true; rows.div_ceil(CHUNK_ROWS)];
+    for (&key, range) in keys.iter().zip(ranges) {
+        let len = usize::try_from(range.end - range.start).ok()?;
+        let bytes = bytes.get_bytes(range.start, len).ok()?;
+        index.keep_chunks_with(key, &bytes, &mut keep);
     }
-    if bf_ranges.is_empty() {
-        return candidate_rgs;
-    }
-
-    // If fetching bloom filter bytes fails, fall back conservatively and keep all candidate row groups.
-    if fetch_missing_ranges(
-        ctx,
-        path,
-        etag_key,
-        bf_ranges,
-        segments,
-        bytes_read,
-        mem_permits,
+    let chunk = |i: usize| i * CHUNK_ROWS..((i + 1) * CHUNK_ROWS).min(rows);
+    Some(
+        (0..keep.len())
+            .filter(|&i| keep[i])
+            .flat_map(chunk)
+            .collect(),
     )
-    .await
-    .is_err()
-    {
-        return candidate_rgs;
-    }
-
-    let reader = SparseRangeReader::new(file_size, segments.clone());
-    let mut kept = Vec::with_capacity(candidate_rgs.len());
-    for rg_idx in candidate_rgs {
-        let rg = parquet_meta.row_group(rg_idx);
-        if let Some(svc) = exact_svc
-            && let Some(col) = find_leaf_col(rg, "service_name")
-            && bloom_filter_range(col).is_some()
-            && let Ok(Some(sbbf)) = Sbbf::read_from_column_chunk(col, &reader)
-            && !sbbf.check(svc)
-        {
-            continue;
-        }
-        if let Some(ref tid16) = exact_tid
-            && let Some(col) = find_leaf_col(rg, "trace_id")
-        {
-            let fixed_16 = col.column_descr().physical_type() == PhysicalType::FIXED_LEN_BYTE_ARRAY
-                && col.column_descr().type_length() == 16;
-            if (fixed_16 || tid_meta_exact_16)
-                && bloom_filter_range(col).is_some()
-                && let Ok(Some(sbbf)) = Sbbf::read_from_column_chunk(col, &reader)
-                && !sbbf.check(tid16.as_slice())
-            {
-                continue;
-            }
-        }
-        kept.push(rg_idx);
-    }
-    kept
 }
 
 fn hex_nibble(b: u8) -> Option<u8> {
@@ -4185,107 +4387,141 @@ fn row_selection_from_indices(indices: &[usize], total_rows: usize) -> RowSelect
     RowSelection::from(selectors)
 }
 
-fn column_ranges_for_names(
-    rg: &RowGroupMetaData,
-    arrow_schema: &Schema,
-    col_names: &[&str],
-) -> (Vec<usize>, Vec<Range<u64>>) {
-    let mut root_indices = Vec::with_capacity(col_names.len());
-    let mut ranges = Vec::with_capacity(col_names.len());
-    for &name in col_names {
-        if let Ok(idx) = arrow_schema.index_of(name)
-            && !root_indices.contains(&idx)
-        {
-            root_indices.push(idx);
-            if let Some(col) = find_leaf_col(rg, name) {
-                let (offset, len) = col.byte_range();
-                if len > 0 {
-                    ranges.push(offset..offset.saturating_add(len));
-                }
-            }
-        }
-    }
-    root_indices.sort_unstable();
-    (root_indices, ranges)
-}
-
-fn read_rg_projected_batches(
-    arrow_meta: &ArrowReaderMetadata,
-    file_size: u64,
-    segments: &[(u64, Bytes)],
-    rg_idx: usize,
-    root_indices: &[usize],
-    selection: Option<RowSelection>,
-) -> Result<Vec<RecordBatch>, String> {
-    let reader = SparseRangeReader::new(file_size, segments.to_vec());
-    let mask = ProjectionMask::roots(arrow_meta.parquet_schema(), root_indices.iter().copied());
-    let mut builder =
-        ParquetRecordBatchReaderBuilder::new_with_metadata(reader, arrow_meta.clone())
-            .with_row_groups(vec![rg_idx])
-            .with_projection(mask)
-            .with_batch_size(4096);
-    if let Some(sel) = selection {
-        builder = builder.with_row_selection(sel);
-    }
-    let batch_reader = builder
-        .build()
-        .map_err(|e| format!("parquet reader build failed: {e}"))?;
-    let mut out = Vec::new();
-    for res in batch_reader {
-        let batch = res.map_err(|e| format!("parquet batch decode failed: {e}"))?;
-        if batch.num_rows() > 0 {
-            out.push(batch);
-        }
-    }
-    Ok(out)
-}
-
 fn has_text_filter(filter: &CompiledSearchFilter) -> bool {
-    filter.regex.is_some() || !filter.pipe_regexes.is_empty()
+    filter.regex.is_some() || !filter.pipe_regexes.is_empty() || !filter.phrases.is_empty()
 }
 
 fn has_service_filter(filter: &CompiledSearchFilter) -> bool {
     !filter.service.is_empty() && filter.service != "*"
 }
 
-fn service_batch_matches(batch: &RecordBatch, filter: &CompiledSearchFilter) -> Vec<bool> {
-    let rows = batch.num_rows();
-    let Some(col) = batch.column_by_name("service_name") else {
-        return vec![filter.matches_service(""); rows];
-    };
-    if let Some(dict) = col.as_dictionary_opt::<Int32Type>()
-        && let Some(vals) = dict.values().as_any().downcast_ref::<StringArray>()
-    {
-        let dict_match: Vec<bool> = (0..vals.len())
-            .map(|i| filter.matches_service(vals.value(i)))
-            .collect();
-        let empty_match = filter.matches_service("");
-        let keys = dict.keys();
-        let mut out = Vec::with_capacity(rows);
-        for row in 0..rows {
-            if dict.is_null(row) {
-                out.push(empty_match);
-            } else if let Ok(k) = usize::try_from(keys.value(row)) {
-                out.push(dict_match.get(k).copied().unwrap_or(empty_match));
-            } else {
-                out.push(empty_match);
+/// A text column, plain or dictionary encoded.
+enum TextColumn<'a> {
+    Plain(&'a StringArray),
+    Dictionary(&'a DictionaryArray<Int32Type>, &'a StringArray),
+}
+
+impl<'a> TextColumn<'a> {
+    fn of(batch: &'a RecordBatch, name: &str) -> Option<Self> {
+        let col = batch.column_by_name(name)?;
+        if let Some(dict) = col.as_dictionary_opt::<Int32Type>() {
+            return Some(Self::Dictionary(dict, dict.values().as_string_opt()?));
+        }
+        col.as_string_opt().map(Self::Plain)
+    }
+
+    fn get(&self, row: usize) -> Option<&'a str> {
+        match self {
+            Self::Plain(col) => (!col.is_null(row)).then(|| col.value(row)),
+            Self::Dictionary(col, values) => {
+                let key = (!col.is_null(row)).then(|| col.keys().value(row))?;
+                Some(values.value(usize::try_from(key).ok()?))
             }
         }
-        return out;
     }
-    if let Some(arr) = col.as_any().downcast_ref::<StringArray>() {
-        let empty_match = filter.matches_service("");
-        return (0..rows)
-            .map(|row| {
-                if arr.is_null(row) {
-                    empty_match
-                } else {
-                    filter.matches_service(arr.value(row))
-                }
-            })
-            .collect();
+}
+
+fn service_batch_matches(batch: &RecordBatch, filter: &CompiledSearchFilter, out: &mut Vec<bool>) {
+    let rows = 0..batch.num_rows();
+    let empty = filter.matches_service("");
+    match TextColumn::of(batch, "service_name") {
+        Some(TextColumn::Dictionary(col, values)) => {
+            let by_key: Vec<bool> = (0..values.len())
+                .map(|i| filter.matches_service(values.value(i)))
+                .collect();
+            let key = |row| usize::try_from(col.keys().value(row)).ok();
+            out.extend(
+                rows.map(|row| match key(row).filter(|_| !col.is_null(row)) {
+                    Some(key) => by_key.get(key).copied().unwrap_or(empty),
+                    None => empty,
+                }),
+            );
+        }
+        Some(col) => {
+            out.extend(rows.map(|row| col.get(row).map_or(empty, |s| filter.matches_service(s))));
+        }
+        None => out.extend(rows.map(|_| empty)),
     }
-    vec![filter.matches_service(""); rows]
+}
+
+/// The time of every row of a batch, `0` where there is none.
+fn row_times(batch: &RecordBatch, kind: ParquetSchemaKind) -> impl Fn(usize) -> u64 + '_ {
+    let col = |name| {
+        batch
+            .column_by_name(name)
+            .and_then(|c| c.as_primitive_opt::<TimestampNanosecondType>())
+    };
+    let (main, other) = match kind {
+        ParquetSchemaKind::Logs => (col("time_unix_nano"), col("observed_time_unix_nano")),
+        ParquetSchemaKind::Traces => (col("start_time_unix_nano"), None),
+        ParquetSchemaKind::Metrics => (col("time_unix_nano"), None),
+    };
+    move |row| {
+        let at = |col: Option<&PrimitiveArray<TimestampNanosecondType>>| {
+            let col = col.filter(|c| !c.is_null(row))?;
+            u64::try_from(col.value(row)).ok().filter(|&t| t > 0)
+        };
+        at(main).or_else(|| at(other)).unwrap_or(0)
+    }
+}
+
+/// Which rows of a batch have the wanted trace id.
+fn trace_id_matches(batch: &RecordBatch, filter: &CompiledSearchFilter, out: &mut Vec<bool>) {
+    let rows = 0..batch.num_rows();
+    let col = batch.column_by_name("trace_id");
+    // A longer id also matches by its first bytes.
+    if let Some(want) = &filter.exact_trace_id_bytes {
+        if let Some(col) = col.and_then(|c| c.as_fixed_size_binary_opt()) {
+            out.extend(rows.map(|row| !col.is_null(row) && col.value(row).starts_with(want)));
+            return;
+        }
+        if let Some(col) = col.and_then(|c| c.as_binary_opt::<i32>()) {
+            out.extend(rows.map(|row| !col.is_null(row) && col.value(row).starts_with(want)));
+            return;
+        }
+    }
+    out.extend(rows.map(|row| filter.matches_trace_id_hex(&hex_id_col_at(batch, "trace_id", row))));
+}
+
+/// Which rows of a batch match the regexes and phrases.
+fn text_matches(
+    batch: &RecordBatch,
+    kind: ParquetSchemaKind,
+    filter: &CompiledSearchFilter,
+    out: &mut Vec<bool>,
+) {
+    let rows = 0..batch.num_rows();
+    let mut matcher = filter.text_matcher();
+    let name = match kind {
+        ParquetSchemaKind::Logs => "body",
+        ParquetSchemaKind::Traces => "span_name",
+        ParquetSchemaKind::Metrics => "metric_name",
+    };
+    let text = TextColumn::of(batch, name);
+    let text = |row| text.as_ref().and_then(|t| t.get(row)).unwrap_or_default();
+    if kind != ParquetSchemaKind::Metrics {
+        out.extend(rows.map(|row| matcher.is_match(text(row))));
+        return;
+    }
+    let labels = TextColumn::of(batch, "labels_json");
+    let values = batch
+        .column_by_name("value")
+        .and_then(|c| c.as_any().downcast_ref::<Float64Array>());
+    out.extend(rows.map(|row| {
+        let name = text(row);
+        if matcher.is_match(name) {
+            return true;
+        }
+        let labels = labels
+            .as_ref()
+            .and_then(|l| l.get(row))
+            .filter(|s| !s.is_empty());
+        let labels = labels.unwrap_or("{}");
+        matcher.is_match(&match values.filter(|v| !v.is_null(row)) {
+            Some(v) => format!("{name}={} {labels}", v.value(row)),
+            None => format!("{name} {labels}"),
+        })
+    }));
 }
 
 #[allow(clippy::too_many_lines)]
@@ -4702,13 +4938,39 @@ struct SortedHitCandidate {
 }
 
 struct DeferredParquetFile {
-    path: ObjPath,
-    etag_key: String,
+    file: ParquetFile,
     source_file: String,
-    file_size: u64,
     schema_kind: ParquetSchemaKind,
-    arrow_meta: ArrowReaderMetadata,
-    segments: Vec<(u64, Bytes)>,
+}
+
+impl DeferredParquetFile {
+    /// Read whole rows, in order. An error goes into the report.
+    async fn read_hits(
+        &mut self,
+        ctx: &SearchExecCtx,
+        rg_idx: usize,
+        rows: &[usize],
+        acc: &mut SearchAccumulator,
+    ) -> Vec<SearchHit> {
+        let mut hits = Vec::with_capacity(rows.len());
+        let names = hit_payload_cols(self.schema_kind);
+        let read = self.file.read_columns(ctx, rg_idx, names, Some(rows)).await;
+        let read = read.and_then(|reader| {
+            reader.for_each_batch(|batch| {
+                hits.extend((0..batch.num_rows()).map(|row| {
+                    build_hit_from_batch(batch, row, self.schema_kind, &self.source_file)
+                }));
+            })
+        });
+        let bytes = std::mem::take(&mut self.file.bytes_read);
+        acc.report.bytes_read = acc.report.bytes_read.saturating_add(bytes);
+        self.file.held = HeldMemory::default();
+        if let Err(e) = read {
+            acc.record_file_error(&self.source_file, &e);
+            return Vec::new();
+        }
+        hits
+    }
 }
 
 fn sort_candidates(cands: &mut [SortedHitCandidate], sort: &SortStage) {
@@ -4741,363 +5003,145 @@ fn compact_candidates(
     }
 }
 
-#[allow(clippy::too_many_lines, clippy::too_many_arguments)]
+/// Keep the rows for which `test` says so. It gets every batch with an empty list and adds one
+/// answer per row. A file without the columns gives `missing` for every row.
+async fn keep_rows(
+    ctx: &SearchExecCtx,
+    file: &mut ParquetFile,
+    rg_idx: usize,
+    names: &[&str],
+    rows: Option<Vec<usize>>,
+    missing: bool,
+    test: impl Fn(&RecordBatch, &mut Vec<bool>) + Send + 'static,
+) -> Result<Option<Vec<usize>>, String> {
+    if rows.as_ref().is_some_and(Vec::is_empty) {
+        return Ok(rows);
+    }
+    let reader = file
+        .read_columns(ctx, rg_idx, names, rows.as_deref())
+        .await?;
+    if reader.has_no_columns() {
+        return Ok(if missing { rows } else { Some(Vec::new()) });
+    }
+    let kept = ctx.run_cpu(move || {
+        let mut out = Vec::new();
+        let mut pos = 0;
+        let mut keep = Vec::new();
+        reader.for_each_batch(|batch| {
+            keep.clear();
+            test(batch, &mut keep);
+            let hits = (pos..).zip(&keep).filter(|(_, keep)| **keep);
+            out.extend(hits.map(|(i, _)| rows.as_ref().map_or(i, |rows| rows[i])));
+            pos += batch.num_rows();
+        })?;
+        Ok::<_, String>(out)
+    });
+    kept.await?.map(Some)
+}
+
+/// The matching rows of a row group out of `rows`, or out of all when that is `None`. The result
+/// is `None` when every row matches. The cheap columns go first.
 async fn filter_rg_surviving_rows(
     ctx: &SearchExecCtx,
-    path: &ObjPath,
-    etag_key: &str,
-    file_size: u64,
-    arrow_meta: &ArrowReaderMetadata,
+    file: &mut ParquetFile,
     rg_idx: usize,
     schema_kind: ParquetSchemaKind,
-    segments: &mut Vec<(u64, Bytes)>,
-    bytes_read: &mut u64,
-    mem_permits: &mut Vec<OwnedSemaphorePermit>,
+    mut rows: Option<Vec<usize>>,
 ) -> Result<Option<Vec<usize>>, String> {
     let filter = &ctx.filter;
-    let rg = arrow_meta.metadata().row_group(rg_idx);
-    let rg_num_rows = usize::try_from(rg.num_rows()).unwrap_or(0);
-    let arrow_schema = arrow_meta.schema();
-    let mut surviving: Option<Vec<usize>> = None;
-
-    // Stage 1: severity_number (Logs only, 1 byte/row)
     if schema_kind == ParquetSchemaKind::Logs && filter.min_severity > 0 {
-        let (root_indices, ranges) =
-            column_ranges_for_names(rg, arrow_schema, &["severity_number"]);
-        if !ranges.is_empty() {
-            fetch_missing_ranges(
-                ctx,
-                path,
-                etag_key,
-                ranges,
-                segments,
-                bytes_read,
-                mem_permits,
-            )
-            .await?;
-        }
-        let meta = arrow_meta.clone();
-        let segs = segments.clone();
-        let f = Arc::clone(filter);
-        let cur = surviving.take();
-        let next = ctx
-            .run_cpu(move || -> Result<Vec<usize>, String> {
-                let sel = cur
-                    .as_ref()
-                    .map(|rows| row_selection_from_indices(rows, rg_num_rows));
-                let batches = if root_indices.is_empty() {
-                    Vec::new()
-                } else {
-                    read_rg_projected_batches(&meta, file_size, &segs, rg_idx, &root_indices, sel)?
-                };
-                let mut out = Vec::new();
-                let mut pos = 0usize;
-                for batch in &batches {
-                    let sev_col = batch
-                        .column_by_name("severity_number")
-                        .and_then(|c| c.as_any().downcast_ref::<UInt8Array>());
-                    for r in 0..batch.num_rows() {
-                        let orig = cur.as_deref().map_or(pos, |s| s[pos]);
-                        pos += 1;
-                        let sev = sev_col.filter(|c| !c.is_null(r)).map_or(0, |c| c.value(r));
-                        if sev >= f.min_severity {
-                            out.push(orig);
-                        }
-                    }
-                }
-                Ok(out)
-            })
-            .await??;
-        if next.is_empty() {
-            return Ok(Some(Vec::new()));
-        }
-        surviving = Some(next);
+        let min = filter.min_severity;
+        rows = keep_rows(
+            ctx,
+            file,
+            rg_idx,
+            &["severity_number"],
+            rows,
+            false,
+            move |batch, out| {
+                let col = batch
+                    .column_by_name("severity_number")
+                    .and_then(|c| c.as_any().downcast_ref::<UInt8Array>());
+                let severity = |row| col.filter(|c| !c.is_null(row)).map_or(0, |c| c.value(row));
+                out.extend((0..batch.num_rows()).map(|row| severity(row) >= min));
+            },
+        )
+        .await?;
     }
-
-    // Stage 2: timestamp filter
     if filter.from_ns.is_some() || filter.to_ns.is_some() {
-        let ts_cols: &[&str] = match schema_kind {
+        let names: &[&str] = match schema_kind {
             ParquetSchemaKind::Logs => &["time_unix_nano", "observed_time_unix_nano"],
             ParquetSchemaKind::Traces => &["start_time_unix_nano"],
             ParquetSchemaKind::Metrics => &["time_unix_nano"],
         };
-        let (root_indices, ranges) = column_ranges_for_names(rg, arrow_schema, ts_cols);
-        if !ranges.is_empty() {
-            fetch_missing_ranges(
-                ctx,
-                path,
-                etag_key,
-                ranges,
-                segments,
-                bytes_read,
-                mem_permits,
-            )
-            .await?;
-        }
-        let meta = arrow_meta.clone();
-        let segs = segments.clone();
         let f = Arc::clone(filter);
-        let cur = surviving.take();
-        let next = ctx
-            .run_cpu(move || -> Result<Vec<usize>, String> {
-                let sel = cur
-                    .as_ref()
-                    .map(|rows| row_selection_from_indices(rows, rg_num_rows));
-                let batches = if root_indices.is_empty() {
-                    Vec::new()
-                } else {
-                    read_rg_projected_batches(&meta, file_size, &segs, rg_idx, &root_indices, sel)?
-                };
-                let mut out = Vec::new();
-                if batches.is_empty() {
-                    if f.matches_time(0) {
-                        if let Some(s) = cur.as_deref() {
-                            out.extend_from_slice(s);
-                        } else {
-                            out.extend(0..rg_num_rows);
-                        }
-                    }
-                } else {
-                    let mut pos = 0usize;
-                    for batch in &batches {
-                        for r in 0..batch.num_rows() {
-                            let orig = cur.as_deref().map_or(pos, |s| s[pos]);
-                            pos += 1;
-                            let ts_ns = match schema_kind {
-                                ParquetSchemaKind::Logs => extract_log_ts_at(batch, r),
-                                ParquetSchemaKind::Traces => {
-                                    extract_single_ts_at(batch, "start_time_unix_nano", r)
-                                }
-                                ParquetSchemaKind::Metrics => {
-                                    extract_single_ts_at(batch, "time_unix_nano", r)
-                                }
-                            };
-                            if f.matches_time(ts_ns) {
-                                out.push(orig);
-                            }
-                        }
-                    }
-                }
-                Ok(out)
-            })
-            .await??;
-        if next.is_empty() {
-            return Ok(Some(Vec::new()));
-        }
-        surviving = Some(next);
-    }
-
-    // Stage 3: service_name (dictionary-accelerated)
-    if has_service_filter(filter) {
-        let (root_indices, ranges) = column_ranges_for_names(rg, arrow_schema, &["service_name"]);
-        if !ranges.is_empty() {
-            fetch_missing_ranges(
-                ctx,
-                path,
-                etag_key,
-                ranges,
-                segments,
-                bytes_read,
-                mem_permits,
-            )
-            .await?;
-        }
-        let meta = arrow_meta.clone();
-        let segs = segments.clone();
-        let f = Arc::clone(filter);
-        let cur = surviving.take();
-        let next = ctx
-            .run_cpu(move || -> Result<Vec<usize>, String> {
-                let sel = cur
-                    .as_ref()
-                    .map(|rows| row_selection_from_indices(rows, rg_num_rows));
-                let batches = if root_indices.is_empty() {
-                    Vec::new()
-                } else {
-                    read_rg_projected_batches(&meta, file_size, &segs, rg_idx, &root_indices, sel)?
-                };
-                let mut out = Vec::new();
-                if batches.is_empty() {
-                    if f.matches_service("") {
-                        if let Some(s) = cur.as_deref() {
-                            out.extend_from_slice(s);
-                        } else {
-                            out.extend(0..rg_num_rows);
-                        }
-                    }
-                } else {
-                    let mut pos = 0usize;
-                    for batch in &batches {
-                        let flags = service_batch_matches(batch, &f);
-                        for matched in flags {
-                            let orig = cur.as_deref().map_or(pos, |s| s[pos]);
-                            pos += 1;
-                            if matched {
-                                out.push(orig);
-                            }
-                        }
-                    }
-                }
-                Ok(out)
-            })
-            .await??;
-        if next.is_empty() {
-            return Ok(Some(Vec::new()));
-        }
-        surviving = Some(next);
-    }
-
-    // Stage 4: trace_id filter (Logs & Traces)
-    if !filter.trace_id_hex.is_empty()
-        && matches!(
-            schema_kind,
-            ParquetSchemaKind::Logs | ParquetSchemaKind::Traces
+        rows = keep_rows(
+            ctx,
+            file,
+            rg_idx,
+            names,
+            rows,
+            filter.matches_time(0),
+            move |batch, out| {
+                let time = row_times(batch, schema_kind);
+                out.extend((0..batch.num_rows()).map(|row| f.matches_time(time(row))));
+            },
         )
-    {
-        let (root_indices, ranges) = column_ranges_for_names(rg, arrow_schema, &["trace_id"]);
-        if !ranges.is_empty() {
-            fetch_missing_ranges(
-                ctx,
-                path,
-                etag_key,
-                ranges,
-                segments,
-                bytes_read,
-                mem_permits,
-            )
-            .await?;
-        }
-        let meta = arrow_meta.clone();
-        let segs = segments.clone();
-        let f = Arc::clone(filter);
-        let cur = surviving.take();
-        let next = ctx
-            .run_cpu(move || -> Result<Vec<usize>, String> {
-                let sel = cur
-                    .as_ref()
-                    .map(|rows| row_selection_from_indices(rows, rg_num_rows));
-                let batches = if root_indices.is_empty() {
-                    Vec::new()
-                } else {
-                    read_rg_projected_batches(&meta, file_size, &segs, rg_idx, &root_indices, sel)?
-                };
-                let mut out = Vec::new();
-                let mut pos = 0usize;
-                for batch in &batches {
-                    for r in 0..batch.num_rows() {
-                        let orig = cur.as_deref().map_or(pos, |s| s[pos]);
-                        pos += 1;
-                        let tid = hex_id_col_at(batch, "trace_id", r);
-                        if f.matches_trace_id_hex(&tid) {
-                            out.push(orig);
-                        }
-                    }
-                }
-                Ok(out)
-            })
-            .await??;
-        if next.is_empty() {
-            return Ok(Some(Vec::new()));
-        }
-        surviving = Some(next);
+        .await?;
     }
-
-    // Stage 5: text/regex filter (heaviest column: body / span_name / metric formatted text)
+    if has_service_filter(filter) {
+        let f = Arc::clone(filter);
+        let missing = filter.matches_service("");
+        rows = keep_rows(
+            ctx,
+            file,
+            rg_idx,
+            &["service_name"],
+            rows,
+            missing,
+            move |batch, out| {
+                service_batch_matches(batch, &f, out);
+            },
+        )
+        .await?;
+    }
+    if !filter.trace_id_hex.is_empty() && schema_kind != ParquetSchemaKind::Metrics {
+        let f = Arc::clone(filter);
+        rows = keep_rows(
+            ctx,
+            file,
+            rg_idx,
+            &["trace_id"],
+            rows,
+            false,
+            move |batch, out| {
+                trace_id_matches(batch, &f, out);
+            },
+        )
+        .await?;
+    }
     if has_text_filter(filter) {
-        let text_cols: &[&str] = match schema_kind {
-            ParquetSchemaKind::Logs => &["body"],
-            ParquetSchemaKind::Traces => &["span_name"],
-            ParquetSchemaKind::Metrics => &["metric_name", "value", "labels_json"],
+        let (names, empty): (&[&str], &str) = match schema_kind {
+            ParquetSchemaKind::Logs => (&["body"], ""),
+            ParquetSchemaKind::Traces => (&["span_name"], ""),
+            ParquetSchemaKind::Metrics => (&["metric_name", "value", "labels_json"], " {}"),
         };
-        let (root_indices, ranges) = column_ranges_for_names(rg, arrow_schema, text_cols);
-        if !ranges.is_empty() {
-            fetch_missing_ranges(
-                ctx,
-                path,
-                etag_key,
-                ranges,
-                segments,
-                bytes_read,
-                mem_permits,
-            )
-            .await?;
-        }
-        let meta = arrow_meta.clone();
-        let segs = segments.clone();
+        let missing = filter.matches_text("") || filter.matches_text(empty);
         let f = Arc::clone(filter);
-        let cur = surviving.take();
-        let next = ctx
-            .run_cpu(move || -> Result<Vec<usize>, String> {
-                let sel = cur
-                    .as_ref()
-                    .map(|rows| row_selection_from_indices(rows, rg_num_rows));
-                let batches = if root_indices.is_empty() {
-                    Vec::new()
-                } else {
-                    read_rg_projected_batches(&meta, file_size, &segs, rg_idx, &root_indices, sel)?
-                };
-                let mut out = Vec::new();
-                if batches.is_empty() {
-                    let fallback = if schema_kind == ParquetSchemaKind::Metrics {
-                        " {}"
-                    } else {
-                        ""
-                    };
-                    if f.matches_text("") || f.matches_text(fallback) {
-                        if let Some(s) = cur.as_deref() {
-                            out.extend_from_slice(s);
-                        } else {
-                            out.extend(0..rg_num_rows);
-                        }
-                    }
-                } else {
-                    let mut pos = 0usize;
-                    for batch in &batches {
-                        let val_col = batch
-                            .column_by_name("value")
-                            .and_then(|c| c.as_any().downcast_ref::<Float64Array>());
-                        for r in 0..batch.num_rows() {
-                            let orig = cur.as_deref().map_or(pos, |s| s[pos]);
-                            pos += 1;
-                            let matched = match schema_kind {
-                                ParquetSchemaKind::Logs => {
-                                    let body = str_col_at(batch, "body", r).unwrap_or_default();
-                                    f.matches_text(&body)
-                                }
-                                ParquetSchemaKind::Traces => {
-                                    let sn = str_col_at(batch, "span_name", r).unwrap_or_default();
-                                    f.matches_text(&sn)
-                                }
-                                ParquetSchemaKind::Metrics => {
-                                    let mn =
-                                        str_col_at(batch, "metric_name", r).unwrap_or_default();
-                                    let v = val_col.filter(|c| !c.is_null(r)).map(|c| c.value(r));
-                                    let labels = str_col_at(batch, "labels_json", r)
-                                        .filter(|s| !s.is_empty())
-                                        .unwrap_or_else(|| "{}".to_owned());
-                                    let formatted = match v {
-                                        Some(fv) => format!("{mn}={fv} {labels}"),
-                                        None => format!("{mn} {labels}"),
-                                    };
-                                    f.matches_text(&mn) || f.matches_text(&formatted)
-                                }
-                            };
-                            if matched {
-                                out.push(orig);
-                            }
-                        }
-                    }
-                }
-                Ok(out)
-            })
-            .await??;
-        if next.is_empty() {
-            return Ok(Some(Vec::new()));
-        }
-        surviving = Some(next);
+        rows = keep_rows(
+            ctx,
+            file,
+            rg_idx,
+            names,
+            rows,
+            missing,
+            move |batch, out| {
+                text_matches(batch, schema_kind, &f, out);
+            },
+        )
+        .await?;
     }
-
-    Ok(surviving)
+    Ok(rows)
 }
 
 enum RgRowMatches {
@@ -5170,14 +5214,60 @@ impl OrderedFileBuckets {
     }
 
     fn record(&mut self, key: String, ts_ns: u64) {
+        self.merge(key, 1, ts_ns, ts_ns);
+    }
+
+    fn merge(&mut self, key: String, count: u64, min_ts: u64, max_ts: u64) {
         if let Some(entry) = self.map.get_mut(&key) {
-            entry.0 += 1;
-            entry.1 = entry.1.min(ts_ns);
-            entry.2 = entry.2.max(ts_ns);
+            entry.0 += count;
+            entry.1 = entry.1.min(min_ts);
+            entry.2 = entry.2.max(max_ts);
         } else {
             self.order.push(key.clone());
-            self.map.insert(key, (1, ts_ns, ts_ns));
+            self.map.insert(key, (count, min_ts, max_ts));
         }
+    }
+
+    /// Count a batch by the keys of its dictionary. `false` when the group is not such a column.
+    fn count_by_dictionary(
+        &mut self,
+        batch: &RecordBatch,
+        kind: ParquetSchemaKind,
+        group_by: GroupBy,
+    ) -> bool {
+        let (name, empty) = match (group_by, kind) {
+            (GroupBy::Service, _) => ("service_name", "unknown"),
+            (GroupBy::SpanName, ParquetSchemaKind::Traces) => ("span_name", "(none)"),
+            (GroupBy::Metric, ParquetSchemaKind::Metrics) => ("metric_name", "(none)"),
+            _ => return false,
+        };
+        let Some(TextColumn::Dictionary(col, values)) = TextColumn::of(batch, name) else {
+            return false;
+        };
+        let time = row_times(batch, kind);
+        let mut groups = vec![(0u64, u64::MAX, 0u64); values.len() + 1];
+        let mut order = Vec::new();
+        for (row, key) in col.keys().iter().enumerate() {
+            let key = key.and_then(|k| usize::try_from(k).ok());
+            let key = key.unwrap_or(values.len()).min(values.len());
+            let ts = time(row);
+            let group = &mut groups[key];
+            if group.0 == 0 {
+                order.push(key);
+            }
+            *group = (group.0 + 1, group.1.min(ts), group.2.max(ts));
+        }
+        for key in order {
+            let (count, min_ts, max_ts) = groups[key];
+            let text = if key < values.len() {
+                values.value(key)
+            } else {
+                ""
+            };
+            let text = if text.is_empty() { empty } else { text };
+            self.merge(text.to_owned(), count, min_ts, max_ts);
+        }
+        true
     }
 
     fn into_vec(mut self) -> Vec<(String, u64, u64, u64)> {
@@ -5215,6 +5305,31 @@ struct FileScanOutcome {
     errors: Vec<String>,
     agg: FileAggPayload,
     kind: FileScanKind,
+}
+
+impl FileScanOutcome {
+    fn not_scanned(
+        file_idx: usize,
+        source_file: String,
+        bytes_read: u64,
+        errors: Vec<String>,
+    ) -> Self {
+        Self {
+            file_idx,
+            source_file,
+            pruned: errors.is_empty(),
+            scanned: false,
+            bytes_read,
+            rows_scanned: 0,
+            matched_count: 0,
+            errors,
+            agg: FileAggPayload::None,
+            kind: FileScanKind::Parquet {
+                rg_matches: Vec::new(),
+                deferred: None,
+            },
+        }
+    }
 }
 
 #[allow(clippy::too_many_lines)]
@@ -5342,7 +5457,77 @@ fn extract_compact_row_from_batch(
     }
 }
 
-type RgAggOutput = (Vec<(String, u64)>, Vec<CompactRowData>);
+type RgAggOutput = (OrderedFileBuckets, Vec<CompactRowData>);
+
+/// The groups or the compact rows of the matching rows of one row group.
+async fn read_aggregates(
+    ctx: &SearchExecCtx,
+    file: &mut ParquetFile,
+    rg_idx: usize,
+    schema_kind: ParquetSchemaKind,
+    rows: Option<Vec<usize>>,
+    buckets_only: bool,
+) -> Result<RgAggOutput, String> {
+    let filter = Arc::clone(&ctx.filter);
+    let count = rows.as_ref().map_or(file.row_group_rows(rg_idx), Vec::len);
+    let names = needed_agg_sort_cols(schema_kind, &filter, ctx.hit_sort.as_ref());
+    let reader = file
+        .read_columns(ctx, rg_idx, &names, rows.as_deref())
+        .await?;
+    let is_body_bytes = |func: AggFunc| func.field() == Some(MetricField::BodyBytes);
+    let needs_metric_body_bytes = ctx
+        .hit_sort
+        .as_ref()
+        .is_some_and(|s| s.field == "body_bytes")
+        || filter
+            .pipe
+            .stats
+            .as_ref()
+            .is_some_and(|s| s.aggs.iter().any(|a| is_body_bytes(a.func)))
+        || filter
+            .pipe
+            .timechart
+            .as_ref()
+            .is_some_and(|t| is_body_bytes(t.agg.func));
+    let output = ctx.run_cpu(move || {
+        let mut buckets = OrderedFileBuckets::new();
+        let mut rows_out = Vec::with_capacity(if buckets_only { 0 } else { count });
+        let mut pos = 0;
+        let mut add = |batch: Option<&RecordBatch>, len: usize| {
+            if buckets_only
+                && let Some(batch) = batch
+                && buckets.count_by_dictionary(batch, schema_kind, filter.group_by)
+            {
+                pos += len;
+                return;
+            }
+            for row in 0..len {
+                let row = extract_compact_row_from_batch(
+                    batch,
+                    row,
+                    schema_kind,
+                    &filter,
+                    needs_metric_body_bytes,
+                    rg_idx,
+                    rows.as_ref().map_or(pos + row, |rows| rows[pos + row]),
+                );
+                if !buckets_only {
+                    rows_out.push(row);
+                } else if let Some(key) = row.group_key {
+                    buckets.record(key, row.timestamp_ns);
+                }
+            }
+            pos += len;
+        };
+        if reader.has_no_columns() {
+            add(None, count);
+        } else {
+            reader.for_each_batch(|batch| add(Some(batch), batch.num_rows()))?;
+        }
+        Ok((buckets, rows_out))
+    });
+    output.await?
+}
 
 #[allow(clippy::too_many_lines)]
 async fn scan_parquet_object_concurrent(
@@ -5351,95 +5536,15 @@ async fn scan_parquet_object_concurrent(
     obj: CandidateObject,
 ) -> FileScanOutcome {
     let source_file = obj.location.as_ref().to_owned();
-    let mut mem_permits: Vec<OwnedSemaphorePermit> = Vec::new();
-    let mut bytes_read = 0u64;
-
-    let (file_size, etag_key) = match obj.size {
-        Some(sz) => (sz, obj.etag_cache_key(sz)),
-        None => match ctx.head_object(&obj.location).await {
-            Ok(meta) => {
-                let et = meta.e_tag.filter(|s| !s.is_empty()).unwrap_or_else(|| {
-                    format!(
-                        "lm:{}:sz:{}",
-                        meta.last_modified.timestamp_nanos_opt().unwrap_or(0),
-                        meta.size
-                    )
-                });
-                (meta.size, et)
-            }
-            Err(e) => {
-                return FileScanOutcome {
-                    file_idx,
-                    source_file,
-                    pruned: false,
-                    scanned: false,
-                    bytes_read,
-                    rows_scanned: 0,
-                    matched_count: 0,
-                    errors: vec![e],
-                    agg: FileAggPayload::None,
-                    kind: FileScanKind::Parquet {
-                        rg_matches: Vec::new(),
-                        deferred: None,
-                    },
-                };
-            }
-        },
-    };
-
-    let (parquet_meta, mut segments) = match fetch_parquet_footer(
-        &ctx,
-        &obj.location,
-        &etag_key,
-        file_size,
-        &mut bytes_read,
-        &mut mem_permits,
-    )
-    .await
-    {
-        Ok(res) => res,
-        Err(e) => {
-            return FileScanOutcome {
-                file_idx,
-                source_file,
-                pruned: false,
-                scanned: false,
-                bytes_read,
-                rows_scanned: 0,
-                matched_count: 0,
-                errors: vec![e],
-                agg: FileAggPayload::None,
-                kind: FileScanKind::Parquet {
-                    rg_matches: Vec::new(),
-                    deferred: None,
-                },
-            };
+    let mut file = match ParquetFile::open(&ctx, &obj).await {
+        Ok(file) => file,
+        Err((read, e)) => {
+            return FileScanOutcome::not_scanned(file_idx, source_file, read, vec![e]);
         }
     };
-
-    let arrow_meta =
-        match ArrowReaderMetadata::try_new(Arc::clone(&parquet_meta), ArrowReaderOptions::new()) {
-            Ok(m) => m,
-            Err(e) => {
-                return FileScanOutcome {
-                    file_idx,
-                    source_file,
-                    pruned: false,
-                    scanned: false,
-                    bytes_read,
-                    rows_scanned: 0,
-                    matched_count: 0,
-                    errors: vec![format!("arrow schema error: {e}")],
-                    agg: FileAggPayload::None,
-                    kind: FileScanKind::Parquet {
-                        rg_matches: Vec::new(),
-                        deferred: None,
-                    },
-                };
-            }
-        };
-
-    let schema_kind = detect_parquet_schema_kind(arrow_meta.schema());
+    let parquet_meta = Arc::clone(&file.meta);
+    let columns = parquet_meta.file_metadata().schema().get_fields();
+    let schema_kind = detect_parquet_schema_kind(|name| columns.iter().any(|c| c.name() == name));
     let matches_signal = match schema_kind {
         ParquetSchemaKind::Logs => ctx.filter.signal.matches_logs(),
         ParquetSchemaKind::Traces => ctx.filter.signal.matches_traces(),
@@ -5449,71 +5554,27 @@ async fn scan_parquet_object_concurrent(
         || (schema_kind == ParquetSchemaKind::Metrics && !ctx.filter.trace_id_hex.is_empty())
         || file_pruned_by_body_token_filter(&parquet_meta, schema_kind, &ctx.filter)
     {
-        return FileScanOutcome {
-            file_idx,
-            source_file,
-            pruned: true,
-            scanned: false,
-            bytes_read,
-            rows_scanned: 0,
-            matched_count: 0,
-            errors: Vec::new(),
-            agg: FileAggPayload::None,
-            kind: FileScanKind::Parquet {
-                rg_matches: Vec::new(),
-                deferred: None,
-            },
-        };
+        return FileScanOutcome::not_scanned(file_idx, source_file, file.bytes_read, Vec::new());
     }
 
     let num_rgs = parquet_meta.num_row_groups();
-    let mut selected_rgs = Vec::with_capacity(num_rgs);
-    for rg_idx in 0..num_rgs {
-        let rg = parquet_meta.row_group(rg_idx);
-        if !row_group_pruned_by_stats(rg, schema_kind, &ctx.filter) {
-            selected_rgs.push(rg_idx);
-        }
-    }
+    let selected_rgs: Vec<usize> = (0..num_rgs)
+        .filter(|&i| {
+            !row_group_pruned_by_stats(parquet_meta.row_group(i), schema_kind, &ctx.filter)
+        })
+        .collect();
+    let mut word_rows = None;
     if !selected_rgs.is_empty() {
-        selected_rgs = filter_rgs_by_bloom_filters(
-            &ctx,
-            &obj.location,
-            &etag_key,
-            file_size,
-            &parquet_meta,
-            schema_kind,
-            selected_rgs,
-            &mut segments,
-            &mut bytes_read,
-            &mut mem_permits,
-        )
-        .await;
+        word_rows = rows_by_word_index(&ctx, &mut file, schema_kind).await;
     }
-    if num_rgs > 0 && selected_rgs.is_empty() {
-        return FileScanOutcome {
-            file_idx,
-            source_file,
-            pruned: true,
-            scanned: false,
-            bytes_read,
-            rows_scanned: 0,
-            matched_count: 0,
-            errors: Vec::new(),
-            agg: FileAggPayload::None,
-            kind: FileScanKind::Parquet {
-                rg_matches: Vec::new(),
-                deferred: None,
-            },
-        };
+    if num_rgs > 0 && (selected_rgs.is_empty() || word_rows.as_ref().is_some_and(Vec::is_empty)) {
+        return FileScanOutcome::not_scanned(file_idx, source_file, file.bytes_read, Vec::new());
     }
 
-    let buckets_only = ctx.filter.group_by != GroupBy::None
-        && ctx.filter.pipe.stats.is_none()
-        && ctx.filter.pipe.timechart.is_none()
-        && ctx.hit_sort.is_none();
     let needs_rows = ctx.filter.pipe.stats.is_some()
         || ctx.filter.pipe.timechart.is_some()
         || ctx.hit_sort.is_some();
+    let buckets_only = ctx.filter.group_by != GroupBy::None && !needs_rows;
 
     let mut rows_scanned = 0u64;
     let mut matched_count = 0u64;
@@ -5523,217 +5584,75 @@ async fn scan_parquet_object_concurrent(
     let mut errors: Vec<String> = Vec::new();
 
     for rg_idx in selected_rgs {
-        let rg = parquet_meta.row_group(rg_idx);
-        let rg_num_rows = usize::try_from(rg.num_rows()).unwrap_or(0);
-        rows_scanned = rows_scanned.saturating_add(rg_num_rows as u64);
-
-        let surviving_opt = match filter_rg_surviving_rows(
-            &ctx,
-            &obj.location,
-            &etag_key,
-            file_size,
-            &arrow_meta,
-            rg_idx,
-            schema_kind,
-            &mut segments,
-            &mut bytes_read,
-            &mut mem_permits,
-        )
-        .await
+        let rg_rows = file.row_group_rows(rg_idx);
+        let candidates = word_rows.take();
+        let looked_at = candidates.as_ref().map_or(rg_rows, Vec::len);
+        rows_scanned = rows_scanned.saturating_add(looked_at as u64);
+        let rows = match filter_rg_surviving_rows(&ctx, &mut file, rg_idx, schema_kind, candidates)
+            .await
         {
-            Ok(s) => s,
+            Ok(rows) => rows,
             Err(e) => {
                 errors.push(e);
                 break;
             }
         };
-
-        let surviving_count = surviving_opt.as_ref().map_or(rg_num_rows, Vec::len);
-        if surviving_count == 0 {
+        let matched = rows.as_ref().map_or(rg_rows, Vec::len);
+        if matched == 0 {
             continue;
         }
-        matched_count = matched_count.saturating_add(surviving_count as u64);
-
+        matched_count = matched_count.saturating_add(matched as u64);
         if buckets_only || needs_rows {
-            let agg_cols = needed_agg_sort_cols(schema_kind, &ctx.filter, ctx.hit_sort.as_ref());
-            let (root_indices, ranges) =
-                column_ranges_for_names(rg, arrow_meta.schema(), &agg_cols);
-            if !ranges.is_empty()
-                && let Err(e) = fetch_missing_ranges(
-                    &ctx,
-                    &obj.location,
-                    &etag_key,
-                    ranges,
-                    &mut segments,
-                    &mut bytes_read,
-                    &mut mem_permits,
-                )
-                .await
+            match read_aggregates(
+                &ctx,
+                &mut file,
+                rg_idx,
+                schema_kind,
+                rows.clone(),
+                buckets_only,
+            )
+            .await
             {
-                errors.push(e);
-                break;
-            }
-            let meta = arrow_meta.clone();
-            let segs = segments.clone();
-            let f = Arc::clone(&ctx.filter);
-            let needs_metric_body_bytes = ctx
-                .hit_sort
-                .as_ref()
-                .is_some_and(|s| s.field == "body_bytes")
-                || f.pipe.stats.as_ref().is_some_and(|s| {
-                    s.aggs
-                        .iter()
-                        .any(|a| a.func.field() == Some(MetricField::BodyBytes))
-                })
-                || f.pipe
-                    .timechart
-                    .as_ref()
-                    .is_some_and(|t| t.agg.func.field() == Some(MetricField::BodyBytes));
-            let surv_for_cpu = surviving_opt.clone();
-            let cpu_res = ctx
-                .run_cpu(move || -> Result<RgAggOutput, String> {
-                    let sel = surv_for_cpu
-                        .as_ref()
-                        .map(|rows| row_selection_from_indices(rows, rg_num_rows));
-                    let batches = if root_indices.is_empty() {
-                        Vec::new()
-                    } else {
-                        read_rg_projected_batches(
-                            &meta,
-                            file_size,
-                            &segs,
-                            rg_idx,
-                            &root_indices,
-                            sel,
-                        )?
-                    };
-                    if buckets_only {
-                        let mut pairs = Vec::with_capacity(surviving_count);
-                        if batches.is_empty() {
-                            for pos in 0..surviving_count {
-                                let orig = surv_for_cpu.as_deref().map_or(pos, |s| s[pos]);
-                                let row = extract_compact_row_from_batch(
-                                    None,
-                                    0,
-                                    schema_kind,
-                                    &f,
-                                    false,
-                                    rg_idx,
-                                    orig,
-                                );
-                                if let Some(k) = row.group_key {
-                                    pairs.push((k, row.timestamp_ns));
-                                }
-                            }
-                        } else {
-                            let mut pos = 0usize;
-                            for batch in &batches {
-                                for r in 0..batch.num_rows() {
-                                    let orig = surv_for_cpu.as_deref().map_or(pos, |s| s[pos]);
-                                    pos += 1;
-                                    let row = extract_compact_row_from_batch(
-                                        Some(batch),
-                                        r,
-                                        schema_kind,
-                                        &f,
-                                        false,
-                                        rg_idx,
-                                        orig,
-                                    );
-                                    if let Some(k) = row.group_key {
-                                        pairs.push((k, row.timestamp_ns));
-                                    }
-                                }
-                            }
-                        }
-                        Ok((pairs, Vec::new()))
-                    } else {
-                        let mut rows_out = Vec::with_capacity(surviving_count);
-                        if batches.is_empty() {
-                            for pos in 0..surviving_count {
-                                let orig = surv_for_cpu.as_deref().map_or(pos, |s| s[pos]);
-                                rows_out.push(extract_compact_row_from_batch(
-                                    None,
-                                    0,
-                                    schema_kind,
-                                    &f,
-                                    needs_metric_body_bytes,
-                                    rg_idx,
-                                    orig,
-                                ));
-                            }
-                        } else {
-                            let mut pos = 0usize;
-                            for batch in &batches {
-                                for r in 0..batch.num_rows() {
-                                    let orig = surv_for_cpu.as_deref().map_or(pos, |s| s[pos]);
-                                    pos += 1;
-                                    rows_out.push(extract_compact_row_from_batch(
-                                        Some(batch),
-                                        r,
-                                        schema_kind,
-                                        &f,
-                                        needs_metric_body_bytes,
-                                        rg_idx,
-                                        orig,
-                                    ));
-                                }
-                            }
-                        }
-                        Ok((Vec::new(), rows_out))
-                    }
-                })
-                .await;
-
-            match cpu_res {
-                Ok(Ok((bucket_pairs, rows_out))) => {
-                    for (k, ts) in bucket_pairs {
-                        file_buckets.record(k, ts);
+                Ok((buckets, rows_out)) => {
+                    for (key, count, min_ts, max_ts) in buckets.into_vec() {
+                        file_buckets.merge(key, count, min_ts, max_ts);
                     }
                     compact_rows.extend(rows_out);
                 }
-                Ok(Err(e)) | Err(e) => {
+                Err(e) => {
                     errors.push(e);
                     break;
                 }
             }
         }
-
-        let rg_match = match surviving_opt {
-            Some(v) => RgRowMatches::Indices(v),
-            None => RgRowMatches::All(rg_num_rows),
-        };
-        rg_matches.push((rg_idx, rg_match));
+        rg_matches.push((
+            rg_idx,
+            rows.map_or(RgRowMatches::All(rg_rows), RgRowMatches::Indices),
+        ));
     }
 
+    let bytes_read = std::mem::take(&mut file.bytes_read);
     let keep_deferred = matched_count > 0
         && (ctx.hit_sort.is_some() || !ctx.hits_satisfied.load(Ordering::Acquire));
-    let deferred = if keep_deferred {
+    let deferred = keep_deferred.then(|| {
         // Keep cached segments only when small relative to memory budget to keep ready queue lean.
-        let seg_bytes: usize = segments.iter().map(|(_, b)| b.len()).sum();
+        let seg_bytes: usize = file.segments.iter().map(|(_, b)| b.len()).sum();
         let seg_cap = usize::try_from(
             u64::from(ctx.mem_budget.max_kib)
                 .saturating_mul(1024)
                 .saturating_div(ctx.max_concurrent_requests.max(1) as u64),
         )
         .unwrap_or(usize::MAX);
-        let kept_segments = if seg_bytes <= seg_cap.max(256 * 1024) {
-            segments
-        } else {
-            Vec::new()
-        };
-        Some(DeferredParquetFile {
-            path: obj.location,
-            etag_key,
+        if seg_bytes > seg_cap.max(256 * 1024) {
+            file.segments = Vec::new();
+        }
+        file.held = HeldMemory::default();
+        DeferredParquetFile {
+            file,
             source_file: source_file.clone(),
-            file_size,
             schema_kind,
-            arrow_meta,
-            segments: kept_segments,
-        })
-    } else {
-        None
-    };
+        }
+    });
 
     let agg = if buckets_only {
         FileAggPayload::BucketsOnly(file_buckets.into_vec())
@@ -5766,7 +5685,7 @@ async fn scan_ndjson_object_concurrent(
     obj: CandidateObject,
 ) -> FileScanOutcome {
     let source_file = obj.location.as_ref().to_owned();
-    let mut mem_permits: Vec<OwnedSemaphorePermit> = Vec::new();
+    let mut held = HeldMemory::default();
     let mut bytes_read = 0u64;
     let etag_opt = obj.size.map(|sz| obj.etag_cache_key(sz));
     let raw = match ctx
@@ -5775,7 +5694,7 @@ async fn scan_ndjson_object_concurrent(
             etag_opt.as_deref(),
             obj.size,
             &mut bytes_read,
-            &mut mem_permits,
+            &mut held,
         )
         .await
     {
@@ -6072,53 +5991,8 @@ async fn materialize_parquet_rg_hits(
     if row_indices.is_empty() {
         return;
     }
-    let rg = df.arrow_meta.metadata().row_group(rg_idx);
-    let rg_num_rows = usize::try_from(rg.num_rows()).unwrap_or(0);
-    let (root_indices, ranges) =
-        column_ranges_for_names(rg, df.arrow_meta.schema(), hit_payload_cols(df.schema_kind));
-    let mut read_bytes = 0u64;
-    let mut mem_permits = Vec::new();
-    if !ranges.is_empty()
-        && let Err(e) = fetch_missing_ranges(
-            ctx,
-            &df.path,
-            &df.etag_key,
-            ranges,
-            &mut df.segments,
-            &mut read_bytes,
-            &mut mem_permits,
-        )
-        .await
-    {
-        acc.report.bytes_read = acc.report.bytes_read.saturating_add(read_bytes);
-        acc.record_file_error(&df.source_file, &e);
-        return;
-    }
-    acc.report.bytes_read = acc.report.bytes_read.saturating_add(read_bytes);
-    let sel = row_selection_from_indices(row_indices, rg_num_rows);
-    let batches = match read_rg_projected_batches(
-        &df.arrow_meta,
-        df.file_size,
-        &df.segments,
-        rg_idx,
-        &root_indices,
-        Some(sel),
-    ) {
-        Ok(b) => b,
-        Err(e) => {
-            acc.record_file_error(&df.source_file, &e);
-            return;
-        }
-    };
-    for batch in &batches {
-        for r in 0..batch.num_rows() {
-            acc.push_hit(build_hit_from_batch(
-                batch,
-                r,
-                df.schema_kind,
-                &df.source_file,
-            ));
-        }
+    for hit in df.read_hits(ctx, rg_idx, row_indices, acc).await {
+        acc.push_hit(hit);
     }
 }
 
@@ -6318,57 +6192,9 @@ async fn resolve_sorted_candidates(
         let df = &mut deferred_files[file_id];
         row_slots.sort_by_key(|&(r, _)| r);
         let row_indices: Vec<usize> = row_slots.iter().map(|&(r, _)| r).collect();
-        let rg = df.arrow_meta.metadata().row_group(rg_idx);
-        let rg_num_rows = usize::try_from(rg.num_rows()).unwrap_or(0);
-        let (root_indices, ranges) =
-            column_ranges_for_names(rg, df.arrow_meta.schema(), hit_payload_cols(df.schema_kind));
-        let mut read_bytes = 0u64;
-        let mut mem_permits = Vec::new();
-        if !ranges.is_empty()
-            && let Err(e) = fetch_missing_ranges(
-                ctx,
-                &df.path,
-                &df.etag_key,
-                ranges,
-                &mut df.segments,
-                &mut read_bytes,
-                &mut mem_permits,
-            )
-            .await
-        {
-            acc.report.bytes_read = acc.report.bytes_read.saturating_add(read_bytes);
-            acc.record_file_error(&df.source_file, &e);
-            continue;
-        }
-        acc.report.bytes_read = acc.report.bytes_read.saturating_add(read_bytes);
-        let sel = row_selection_from_indices(&row_indices, rg_num_rows);
-        let batches = match read_rg_projected_batches(
-            &df.arrow_meta,
-            df.file_size,
-            &df.segments,
-            rg_idx,
-            &root_indices,
-            Some(sel),
-        ) {
-            Ok(b) => b,
-            Err(e) => {
-                acc.record_file_error(&df.source_file, &e);
-                continue;
-            }
-        };
-        let mut pos = 0usize;
-        for batch in &batches {
-            for r in 0..batch.num_rows() {
-                if let Some(&(_, slot)) = row_slots.get(pos) {
-                    resolved[slot] = Some(build_hit_from_batch(
-                        batch,
-                        r,
-                        df.schema_kind,
-                        &df.source_file,
-                    ));
-                }
-                pos += 1;
-            }
+        let hits = df.read_hits(ctx, rg_idx, &row_indices, acc).await;
+        for (hit, (_, slot)) in hits.into_iter().zip(row_slots) {
+            resolved[slot] = Some(hit);
         }
     }
 
@@ -6378,6 +6204,119 @@ async fn resolve_sorted_candidates(
         acc.report.truncated = true;
     }
     acc.hit_sort = None;
+}
+
+/// `true` on the threads of a local search: they are not part of the async runtime and may block.
+fn outside_runtime() -> bool {
+    tokio::runtime::Handle::try_current().is_err()
+}
+
+/// Run a future on this thread.
+fn block_on<T>(future: impl Future<Output = T>) -> T {
+    struct Unpark(std::thread::Thread);
+    impl std::task::Wake for Unpark {
+        fn wake(self: Arc<Self>) {
+            self.0.unpark();
+        }
+    }
+    let waker = Arc::new(Unpark(std::thread::current())).into();
+    let mut cx = std::task::Context::from_waker(&waker);
+    let mut future = std::pin::pin!(future);
+    loop {
+        if let std::task::Poll::Ready(out) = future.as_mut().poll(&mut cx) {
+            return out;
+        }
+        std::thread::park();
+    }
+}
+
+/// The files of a local search. Several threads scan them, one takes the results in order.
+struct LocalScans {
+    ctx: Arc<SearchExecCtx>,
+    objects: Vec<CandidateObject>,
+    /// How many files may be scanned ahead of the one that is taken next.
+    ahead: usize,
+    progress: Mutex<ScanProgress>,
+    result_added: Condvar,
+    result_taken: Condvar,
+}
+
+#[derive(Default)]
+struct ScanProgress {
+    started: usize,
+    taken: usize,
+    results: HashMap<usize, FileScanOutcome>,
+}
+
+impl LocalScans {
+    fn lock(&self) -> MutexGuard<'_, ScanProgress> {
+        self.progress.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// Scan the next file, if there is one that may be scanned now.
+    fn scan_one<'a>(
+        &'a self,
+        mut progress: MutexGuard<'a, ScanProgress>,
+    ) -> Result<(), MutexGuard<'a, ScanProgress>> {
+        let idx = progress.started;
+        if idx >= self.objects.len() || idx >= progress.taken + self.ahead {
+            return Err(progress);
+        }
+        progress.started += 1;
+        drop(progress);
+        let object = self.objects[idx].clone();
+        let name = object.location.as_ref().to_owned();
+        let scan = scan_object_concurrent(Arc::clone(&self.ctx), idx, object);
+        let scan = std::panic::AssertUnwindSafe(|| block_on(scan));
+        let result = std::panic::catch_unwind(scan).unwrap_or_else(|_| {
+            FileScanOutcome::not_scanned(idx, name, 0, vec!["search worker failed".to_owned()])
+        });
+        self.lock().results.insert(idx, result);
+        self.result_added.notify_one();
+        Ok(())
+    }
+
+    /// Scan files until all are started.
+    fn help(&self) {
+        loop {
+            let progress = self.lock();
+            if progress.started >= self.objects.len() {
+                return;
+            }
+            if let Err(progress) = self.scan_one(progress) {
+                drop(self.result_taken.wait(progress));
+            }
+        }
+    }
+
+    /// The result of the next file in order. Until it is there, this thread scans files too.
+    fn take_next(&self) -> Option<FileScanOutcome> {
+        loop {
+            let mut progress = self.lock();
+            let idx = progress.taken;
+            if idx >= self.objects.len() {
+                return None;
+            }
+            if let Some(result) = progress.results.remove(&idx) {
+                progress.taken += 1;
+                self.result_taken.notify_one();
+                return Some(result);
+            }
+            if let Err(progress) = self.scan_one(progress) {
+                drop(self.result_added.wait(progress));
+            }
+        }
+    }
+}
+
+/// Lets the helper threads end when the search does.
+struct StopScans(Arc<LocalScans>);
+
+impl Drop for StopScans {
+    fn drop(&mut self) {
+        self.0.lock().started = self.0.objects.len();
+        self.0.result_taken.notify_all();
+    }
 }
 
 async fn run_concurrent_search_over_objects(
@@ -6400,6 +6339,40 @@ async fn run_concurrent_search_over_objects(
     let max_in_flight = (ctx.max_concurrent_requests.max(cpu_threads * 2))
         .clamp(1, 256)
         .min(objects.len());
+
+    if outside_runtime() {
+        let scans = StopScans(Arc::new(LocalScans {
+            ctx: Arc::clone(&ctx),
+            objects,
+            ahead: max_in_flight,
+            progress: Mutex::default(),
+            result_added: Condvar::new(),
+            result_taken: Condvar::new(),
+        }));
+        for _ in 1..cpu_threads.min(max_in_flight) {
+            let scans = Arc::clone(&scans.0);
+            let helper = std::thread::Builder::new().name("hallow-search".to_owned());
+            if helper.spawn(move || scans.help()).is_err() {
+                break; // fewer threads do the same work
+            }
+        }
+        while let Some(outcome) = scans.0.take_next() {
+            fold_file_outcome(
+                &ctx,
+                outcome,
+                acc,
+                &mut deferred_files,
+                &mut sorted_candidates,
+                &mut sort_seq,
+            )
+            .await;
+        }
+        if let Some(sort) = acc.hit_sort.clone() {
+            resolve_sorted_candidates(&ctx, &mut deferred_files, sorted_candidates, &sort, acc)
+                .await;
+        }
+        return;
+    }
 
     let mut join_set: JoinSet<FileScanOutcome> = JoinSet::new();
     let mut ready: BTreeMap<usize, FileScanOutcome> = BTreeMap::new();
@@ -6461,7 +6434,18 @@ async fn execute_search_with_store_and_config(
     let mut acc = SearchAccumulator::new(&filter);
 
     let mut objects = if req.files.is_empty() {
-        list_candidate_objects_meta(&store, prefix, &filter, &mut acc.report.files_pruned).await
+        let listing =
+            list_candidate_objects_meta(&store, prefix, &filter, cfg.max_concurrent_requests).await;
+        acc.report.files_pruned += listing.pruned;
+        if listing.objects.is_empty()
+            && let Some((dir, err)) = listing.failed.first()
+        {
+            return Err(format!("{dir}: {err}"));
+        }
+        for (dir, err) in &listing.failed {
+            acc.record_file_error(dir, err);
+        }
+        listing.objects
     } else {
         req.files
             .iter()
@@ -6486,8 +6470,28 @@ async fn execute_search_with_store_and_config(
     Ok(acc.finish(filter.top_k, started))
 }
 
-#[allow(clippy::too_many_lines)]
 async fn execute_search_inner(
+    req: &SearchRequest,
+    cfg: &SearchConfig,
+    cache: Option<Arc<DiskRangeCache>>,
+) -> Result<SearchReport, String> {
+    if cache.is_some() || !req.source.trim().starts_with("file://") {
+        return search_source(req, cfg, cache).await;
+    }
+    // Local files are searched on threads outside the async runtime. To hand every read and every
+    // decode to its blocking threads and back takes longer than the work itself.
+    let (req, cfg) = (req.clone(), cfg.clone());
+    let (tx, rx) = tokio::sync::oneshot::channel();
+    std::thread::Builder::new()
+        .name("hallow-search".to_owned())
+        .spawn(move || tx.send(block_on(search_source(&req, &cfg, None))).ok())
+        .map_err(|e| format!("search thread did not start: {e}"))?;
+    rx.await
+        .map_err(|_| "search thread stopped early".to_owned())?
+}
+
+#[allow(clippy::too_many_lines)]
+async fn search_source(
     req: &SearchRequest,
     cfg: &SearchConfig,
     cache: Option<Arc<DiskRangeCache>>,
@@ -6600,7 +6604,9 @@ async fn execute_search_sequential_ref(req: &SearchRequest) -> Result<SearchRepo
 
     let (store, prefix) = open_search_store(req)?;
     let mut objects = if req.files.is_empty() {
-        list_candidate_objects_meta(&store, &prefix, &filter, &mut acc.report.files_pruned).await
+        let listing = list_candidate_objects_meta(&store, &prefix, &filter, 1).await;
+        acc.report.files_pruned += listing.pruned;
+        listing.objects
     } else {
         req.files
             .iter()
@@ -6660,57 +6666,146 @@ fn scan_raw_object_ref(
     }
 }
 
+/// The files a search has to look at.
+#[derive(Default)]
+struct Listing {
+    objects: Vec<CandidateObject>,
+    pruned: u64,
+    /// The folders that could not be listed, each with the reason.
+    failed: Vec<(String, String)>,
+}
+
+impl Listing {
+    fn skips(filter: &CompiledSearchFilter, path: &str) -> bool {
+        signal_dir_pruned(filter.signal, path)
+            || !partition_prefix_overlaps_range(path, filter.from_ns, filter.to_ns)
+    }
+
+    fn add(&mut self, filter: &CompiledSearchFilter, meta: ObjectMeta) {
+        let path = meta.location.as_ref();
+        if !is_searchable_extension(path) {
+            return;
+        }
+        if Self::skips(filter, path) {
+            self.pruned += 1;
+            return;
+        }
+        self.objects.push(CandidateObject {
+            location: meta.location,
+            size: Some(meta.size),
+            e_tag: meta.e_tag,
+            last_modified_ns: meta.last_modified.timestamp_nanos_opt().unwrap_or(0),
+        });
+    }
+
+    fn sorted(mut self) -> Self {
+        self.objects.sort_by(|a, b| a.location.cmp(&b.location));
+        self.failed.sort();
+        self
+    }
+}
+
 async fn list_candidate_objects_meta(
     store: &Arc<dyn ObjectStore>,
     prefix: &str,
     filter: &CompiledSearchFilter,
-    files_pruned: &mut u64,
-) -> Vec<CandidateObject> {
-    let mut stack: Vec<Option<ObjPath>> = vec![if prefix.is_empty() {
-        None
-    } else {
-        Some(ObjPath::from(prefix))
-    }];
-    let mut out = Vec::new();
+    at_once: usize,
+) -> Listing {
+    if outside_runtime() || at_once < 2 {
+        return list_by_folder(store, prefix, filter, at_once).await;
+    }
+    // One request lists a small archive. To go through the folders takes one after the other.
+    tokio::select! {
+        biased;
+        Some(all) = list_in_one_request(store, prefix, filter) => all,
+        listing = list_by_folder(store, prefix, filter, at_once - 1) => listing,
+    }
+}
 
-    while let Some(dir) = stack.pop() {
-        let Ok(listed) = store.list_with_delimiter(dir.as_ref()).await else {
-            continue;
-        };
-        for sub in listed.common_prefixes {
-            let sub_str = sub.as_ref();
-            if signal_dir_pruned(filter.signal, sub_str) {
-                *files_pruned += 1;
-                continue;
-            }
-            if !partition_prefix_overlaps_range(sub_str, filter.from_ns, filter.to_ns) {
-                *files_pruned += 1;
-                continue;
-            }
-            stack.push(Some(sub));
-        }
-        for meta in listed.objects {
-            let p = meta.location.as_ref();
-            if !is_searchable_extension(p) {
-                continue;
-            }
-            if signal_dir_pruned(filter.signal, p) {
-                *files_pruned += 1;
-                continue;
-            }
-            if !partition_prefix_overlaps_range(p, filter.from_ns, filter.to_ns) {
-                *files_pruned += 1;
-                continue;
-            }
-            out.push(CandidateObject {
-                location: meta.location,
-                size: Some(meta.size),
-                e_tag: meta.e_tag,
-                last_modified_ns: meta.last_modified.timestamp_nanos_opt().unwrap_or(0),
-            });
+/// `None` if there are too many files or if something went wrong.
+async fn list_in_one_request(
+    store: &Arc<dyn ObjectStore>,
+    prefix: &str,
+    filter: &CompiledSearchFilter,
+) -> Option<Listing> {
+    const MOST_FILES: usize = 1_000; // in one answer of S3
+    let prefix = (!prefix.is_empty()).then(|| ObjPath::from(prefix));
+    let mut files = store.list(prefix.as_ref());
+    let mut out = Listing::default();
+    let mut count = 0;
+    while let Some(meta) = files.next().await {
+        out.add(filter, meta.ok()?);
+        count += 1;
+        if count == MOST_FILES {
+            return None;
         }
     }
-    out.sort_by(|a, b| a.location.cmp(&b.location));
+    Some(out.sorted())
+}
+
+async fn list_by_folder(
+    store: &Arc<dyn ObjectStore>,
+    prefix: &str,
+    filter: &CompiledSearchFilter,
+    at_once: usize,
+) -> Listing {
+    let mut out = Listing::default();
+    let mut dirs = vec![(!prefix.is_empty()).then(|| ObjPath::from(prefix))];
+    while !dirs.is_empty() {
+        let next = dirs.split_off(dirs.len().saturating_sub(at_once.max(1)));
+        for (dir, listed) in list_dirs(store, next).await {
+            let listed = match listed {
+                Ok(listed) => listed,
+                Err(object_store::Error::NotFound { .. }) => continue,
+                Err(e) => {
+                    let dir = dir.map_or_else(|| "/".to_owned(), String::from);
+                    out.failed.push((dir, format!("folder not listed: {e}")));
+                    continue;
+                }
+            };
+            for sub in listed.common_prefixes {
+                if Listing::skips(filter, sub.as_ref()) {
+                    out.pruned += 1;
+                } else {
+                    dirs.push(Some(sub));
+                }
+            }
+            for meta in listed.objects {
+                out.add(filter, meta);
+            }
+        }
+    }
+    out.sorted()
+}
+
+/// List folders, all at the same time where every request has to wait for a network.
+async fn list_dirs(
+    store: &Arc<dyn ObjectStore>,
+    dirs: Vec<Option<ObjPath>>,
+) -> Vec<(Option<ObjPath>, object_store::Result<ListResult>)> {
+    let mut out = Vec::with_capacity(dirs.len());
+    if outside_runtime() {
+        for dir in dirs {
+            let listed = store.list_with_delimiter(dir.as_ref()).await;
+            out.push((dir, listed));
+        }
+        return out;
+    }
+    let mut lists = JoinSet::new();
+    for dir in dirs {
+        let store = Arc::clone(store);
+        lists.spawn(async move {
+            let listed = store.list_with_delimiter(dir.as_ref()).await;
+            (dir, listed)
+        });
+    }
+    while let Some(done) = lists.join_next().await {
+        out.push(done.unwrap_or_else(|e| {
+            let source = Box::new(e);
+            let store = "search";
+            (None, Err(object_store::Error::Generic { store, source }))
+        }));
+    }
     out
 }
 
@@ -6747,12 +6842,12 @@ enum ParquetSchemaKind {
     Metrics,
 }
 
-fn detect_parquet_schema_kind(schema: &Schema) -> ParquetSchemaKind {
-    if schema.index_of("raw_otlp_metric").is_ok() || schema.index_of("metric_name").is_ok() {
+fn detect_parquet_schema_kind(has_column: impl Fn(&str) -> bool) -> ParquetSchemaKind {
+    if has_column("raw_otlp_metric") || has_column("metric_name") {
         ParquetSchemaKind::Metrics
-    } else if schema.index_of("raw_otlp_span").is_ok()
-        || schema.index_of("start_time_unix_nano").is_ok()
-        || schema.index_of("span_name").is_ok()
+    } else if has_column("raw_otlp_span")
+        || has_column("start_time_unix_nano")
+        || has_column("span_name")
     {
         ParquetSchemaKind::Traces
     } else {
@@ -6774,7 +6869,8 @@ fn scan_parquet_file_ref(
             return;
         }
     };
-    let schema_kind = detect_parquet_schema_kind(builder.schema());
+    let schema = Arc::clone(builder.schema());
+    let schema_kind = detect_parquet_schema_kind(|name| schema.index_of(name).is_ok());
     let matches_signal = match schema_kind {
         ParquetSchemaKind::Logs => filter.signal.matches_logs(),
         ParquetSchemaKind::Traces => filter.signal.matches_traces(),
@@ -7159,7 +7255,7 @@ fn decompress_bounded<'a>(lower_path: &str, raw: &'a [u8]) -> Result<Cow<'a, [u8
     let ext = Path::new(lower_path).extension().and_then(|e| e.to_str());
     let limit = (MAX_DECOMPRESSED_BYTES as u64).saturating_add(1);
     if ext.is_some_and(|e| e.eq_ignore_ascii_case("gz")) {
-        let mut dec = GzDecoder::new(raw);
+        let mut dec = MultiGzDecoder::new(raw);
         let mut buf = Vec::with_capacity((raw.len().saturating_mul(3)).min(MAX_DECOMPRESSED_BYTES));
         dec.by_ref()
             .take(limit)
@@ -8451,7 +8547,7 @@ mod tests {
     #[tokio::test]
     #[allow(clippy::too_many_lines)]
     async fn column_variants_groupby_edge_cases_ndjson_signals_and_table_variants() {
-        use arrow_schema::{DataType, Field};
+        use arrow_schema::{DataType, Field, Schema};
 
         // 1. Plain Arrow column types (StringArray, UInt64Array, UInt8Array, null handling, missing columns)
         let schema = Arc::new(Schema::new(vec![
@@ -10459,7 +10555,8 @@ mod tests {
             "status",
             "metric",
         ];
-        for _ in 0..40 {
+        let word_choices = ["", "", "", "TIMEOUT", "code", "post", "time"];
+        for _ in 0..80 {
             let r1 = usize::try_from(next_u64() & 0xFFFF_FFFF).unwrap();
             let r2 = usize::try_from(next_u64() & 0xFFFF_FFFF).unwrap();
             let from_ns = match r1 % 4 {
@@ -10487,6 +10584,7 @@ mod tests {
                 trace_id_hex: tid_choices[(r1 >> 5) % tid_choices.len()].to_owned(),
                 min_severity: sev_choices[(r1 >> 8) % sev_choices.len()],
                 body_regex: re_choices[r2 % re_choices.len()].to_owned(),
+                word: word_choices[(r2 >> 13) % word_choices.len()].to_owned(),
                 group_by: gb_choices[(r2 >> 3) % gb_choices.len()].to_owned(),
                 limit: 1 + (r2 % 15),
                 offset: (r2 >> 6) % 8,
@@ -10515,16 +10613,155 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    #[allow(clippy::too_many_lines)]
+    async fn a_word_search_reads_only_the_pages_it_needs() {
+        let dir = std::env::temp_dir().join(format!("hallow-word-search-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let rows = CHUNK_ROWS * 3 + 100;
+        let base = 1_736_935_200_000_000_000u64;
+        let id = |file: usize, row: usize| {
+            let n = (file * 1_000_000 + row + 1) as u64;
+            n.wrapping_mul(0x9E37_79B9_7F4A_7C15).rotate_left(29)
+        };
+        let body = |file: usize, row: usize| {
+            let word = if row == CHUNK_ROWS {
+                "Kestrel_tripped"
+            } else {
+                "ok"
+            };
+            format!(
+                "req={:016x} user={row} {word} GET /api/v1/items/{} took {}ms",
+                id(file, row),
+                row * 7,
+                row % 900
+            )
+        };
+        let mut largest = 0;
+        for file in 0..3 {
+            let mut b = LogArrowBatcher::new(rows, 1 << 30, Duration::from_hours(1));
+            let services = ["payments-api", "auth-svc", "edge"];
+            for row in 0..rows {
+                let ts = base + (file * rows + row) as u64 * 1_000_000;
+                b.push_log(
+                    &crate::wire::LogRecordView {
+                        time_unix_nano: ts,
+                        observed_time_unix_nano: ts,
+                        severity_number: 9,
+                        severity_text: b"INFO",
+                        service_name: services[row % 3].as_bytes(),
+                        body: body(file, row).as_bytes(),
+                        trace_id: &u128::from(id(file, row)).to_be_bytes(),
+                        span_id: b"",
+                        raw_resource: b"",
+                        raw_scope: b"",
+                        raw_log_record: b"",
+                    },
+                    Instant::now(),
+                );
+            }
+            let batch = b.finish_batch(base).unwrap().unwrap().batch;
+            let bytes = crate::cold::encode_parquet_zstd(&batch, 3).unwrap();
+            largest = largest.max(bytes.len() as u64);
+            std::fs::create_dir_all(dir.join("logs")).unwrap();
+            std::fs::write(dir.join(format!("logs/{file}.parquet")), &bytes).unwrap();
+        }
+        let base_req = SearchRequest {
+            source: format!("file://{}", dir.display()),
+            ..Default::default()
+        };
+        let search = |change: fn(&mut SearchRequest, String), text: String| {
+            let mut req = base_req.clone();
+            change(&mut req, text);
+            async move { assert_parity_with_sequential_ref(&req).await.0 }
+        };
+        let by_word = |req: &mut SearchRequest, text| req.word = text;
+
+        // Rows at the edges of the chunks, and somewhere inside.
+        for (file, row) in [
+            (0, 0),
+            (1, CHUNK_ROWS - 1),
+            (2, CHUNK_ROWS),
+            (1, CHUNK_ROWS * 2 + 808),
+            (2, rows - 1),
+        ] {
+            let report = search(by_word, format!("{:016X}", id(file, row))).await;
+            assert_eq!(report.rows_matched, 1, "{file} {row}");
+            assert_eq!(report.hits[0].body, body(file, row));
+            assert!(
+                report.bytes_read < largest / 2,
+                "{} of {largest}",
+                report.bytes_read
+            );
+            assert!(report.rows_scanned <= 2 * CHUNK_ROWS as u64);
+            let by_trace = |req: &mut SearchRequest, text| req.trace_id_hex = text;
+            let report = search(by_trace, format!("{:032x}", id(file, row))).await;
+            assert_eq!(report.rows_matched, 1);
+            assert_eq!(report.hits[0].body, body(file, row));
+            let by_regex = |req: &mut SearchRequest, text| req.body_regex = text;
+            let report = search(by_regex, format!(r"\breq={:016x}\b", id(file, row))).await;
+            assert_eq!(report.rows_matched, 1);
+            assert!(report.bytes_read < largest / 2);
+        }
+        assert_eq!(
+            search(by_word, "kestrel_tripped".to_owned())
+                .await
+                .rows_matched,
+            3
+        );
+        assert_eq!(
+            search(by_word, "ok get".to_owned()).await.rows_matched,
+            3 * (rows as u64 - 1)
+        );
+        for absent in [
+            "kestrel",
+            "tripped",
+            "_tripped",
+            "notthere",
+            "kestrel_tripped ok",
+        ] {
+            let report = search(by_word, absent.to_owned()).await;
+            assert_eq!(report.rows_matched, 0, "{absent}");
+        }
+        for query in [
+            "word=7777 service=auth* | stats count(), max(body_bytes) by service",
+            "word=\"GET /api/v1/items/777\" | sort -timestamp_ns | limit 2",
+            "word=kestrel_tripped word=ok",
+            "word=user | stats count() by service",
+            "word=899ms | timechart span=10s count() by service",
+        ] {
+            search(|req, text| req.query = text, query.to_owned()).await;
+        }
+        let grouped = |req: &mut SearchRequest, text| {
+            req.word = text;
+            req.group_by = "service".to_owned();
+            req.from_ns = Some(1_736_935_204_096_000_000);
+        };
+        assert!(!search(grouped, "42ms".to_owned()).await.buckets.is_empty());
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
     #[derive(Debug)]
     struct InstrumentedDelayStore {
         inner: Arc<dyn ObjectStore>,
         in_flight: Arc<AtomicUsize>,
         peak_in_flight: Arc<AtomicUsize>,
         reverse_delay: bool,
+        /// The folder that cannot be listed.
+        broken_dir: &'static str,
+    }
+
+    /// Counts a request until it is done or given up.
+    struct InFlight(Arc<AtomicUsize>);
+
+    impl Drop for InFlight {
+        fn drop(&mut self) {
+            self.0.fetch_sub(1, Ordering::SeqCst);
+        }
     }
 
     impl InstrumentedDelayStore {
-        fn record_enter(&self) -> usize {
+        fn enter(&self) -> InFlight {
             let cur = self.in_flight.fetch_add(1, Ordering::SeqCst) + 1;
             let mut prev = self.peak_in_flight.load(Ordering::SeqCst);
             while cur > prev {
@@ -10538,7 +10775,7 @@ mod tests {
                     Err(actual) => prev = actual,
                 }
             }
-            cur
+            InFlight(Arc::clone(&self.in_flight))
         }
 
         fn delay_for_path(&self, path: &ObjPath) -> Duration {
@@ -10584,11 +10821,9 @@ mod tests {
             location: &ObjPath,
             options: object_store::GetOptions,
         ) -> object_store::Result<object_store::GetResult> {
-            let _ = self.record_enter();
+            let _in_flight = self.enter();
             tokio::time::sleep(self.delay_for_path(location)).await;
-            let res = self.inner.get_opts(location, options).await;
-            self.in_flight.fetch_sub(1, Ordering::SeqCst);
-            res
+            self.inner.get_opts(location, options).await
         }
 
         async fn get_ranges(
@@ -10596,11 +10831,9 @@ mod tests {
             location: &ObjPath,
             ranges: &[Range<u64>],
         ) -> object_store::Result<Vec<Bytes>> {
-            let _ = self.record_enter();
+            let _in_flight = self.enter();
             tokio::time::sleep(self.delay_for_path(location)).await;
-            let res = self.inner.get_ranges(location, ranges).await;
-            self.in_flight.fetch_sub(1, Ordering::SeqCst);
-            res
+            self.inner.get_ranges(location, ranges).await
         }
 
         fn delete_stream(
@@ -10615,13 +10848,28 @@ mod tests {
             prefix: Option<&ObjPath>,
         ) -> futures_util::stream::BoxStream<'static, object_store::Result<object_store::ObjectMeta>>
         {
-            self.inner.list(prefix)
+            if self.broken_dir == "-" {
+                return self.inner.list(prefix);
+            }
+            let denied = object_store::Error::Generic {
+                store: "test",
+                source: "access denied".into(),
+            };
+            Box::pin(futures_util::stream::iter([Err(denied)]))
         }
 
         async fn list_with_delimiter(
             &self,
             prefix: Option<&ObjPath>,
         ) -> object_store::Result<object_store::ListResult> {
+            let _in_flight = self.enter();
+            tokio::time::sleep(Duration::from_millis(2)).await;
+            if prefix.map_or("", |dir| dir.as_ref()) == self.broken_dir {
+                return Err(object_store::Error::Generic {
+                    store: "test",
+                    source: "access denied".into(),
+                });
+            }
             self.inner.list_with_delimiter(prefix).await
         }
 
@@ -10633,6 +10881,40 @@ mod tests {
         ) -> object_store::Result<()> {
             self.inner.copy_opts(from, to, options).await
         }
+    }
+
+    #[tokio::test]
+    async fn a_folder_that_cannot_be_listed_is_reported() {
+        let dir = fresh_temp_dir("broken-listing");
+        for name in ["a", "b/c", "b/d"] {
+            std::fs::create_dir_all(dir.join(name)).unwrap();
+            let log = b"{\"timestamp_ns\":5,\"service\":\"s\",\"body\":\"hello\"}\n";
+            std::fs::write(dir.join(name).join("x.ndjson"), log).unwrap();
+        }
+        let inner: Arc<dyn ObjectStore> = Arc::new(LocalFileSystem::new_with_prefix(&dir).unwrap());
+        let req = SearchRequest {
+            source: format!("file://{}", dir.display()),
+            ..Default::default()
+        };
+        let search = async |broken_dir| {
+            let store = Arc::new(InstrumentedDelayStore {
+                inner: Arc::clone(&inner),
+                in_flight: Arc::default(),
+                peak_in_flight: Arc::default(),
+                reverse_delay: false,
+                broken_dir,
+            });
+            let cfg = SearchConfig::default();
+            execute_search_with_store_and_config(&req, store, "", &cfg, None).await
+        };
+        let all = search("-").await.unwrap();
+        assert_eq!((all.rows_matched, all.file_errors), (3, 0));
+        let some = search("b/c").await.unwrap();
+        assert_eq!((some.rows_matched, some.file_errors), (2, 1));
+        assert!(some.errors[0].starts_with("b/c: folder not listed"));
+        let none = search("").await.unwrap_err();
+        assert!(none.contains("access denied"), "{none}");
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     #[tokio::test]
@@ -10761,6 +11043,7 @@ mod tests {
             in_flight: Arc::clone(&in_flight),
             peak_in_flight: Arc::clone(&peak),
             reverse_delay: true,
+            broken_dir: "-",
         });
         let cfg_capped = SearchConfig {
             max_concurrent_requests: 2,
@@ -10797,6 +11080,7 @@ mod tests {
             in_flight: Arc::new(AtomicUsize::new(0)),
             peak_in_flight: Arc::clone(&peak8),
             reverse_delay: true,
+            broken_dir: "-",
         });
         let cfg_tight = SearchConfig {
             max_concurrent_requests: 8,
@@ -10831,13 +11115,13 @@ mod tests {
 
     #[tokio::test]
     #[allow(clippy::too_many_lines)]
-    async fn bloom_filters_and_body_token_filter_skip_files_and_preserve_legacy_parity() {
+    async fn the_file_indexes_skip_files_and_files_without_them_are_still_searched() {
         let dir = fresh_temp_dir("step3-index-skip");
         let base_ns: u64 = 1_736_935_200_000_000_000;
 
         // 1. Write 12 indexed log files + 4 indexed trace files via real cold_tap writer.
         // Each file holds both "alpha-svc" and "zeta-svc" so min/max stats CANNOT prune "middle-svc"
-        // (proving the service_name Parquet bloom filter does the pruning!).
+        // (proving the word index does the pruning!).
         let tap_cfg = ColdTapConfig {
             enabled: true,
             destination: format!("file://{}", dir.display()),
@@ -10900,7 +11184,7 @@ mod tests {
         drop(handle);
         worker.await.unwrap();
 
-        // 2. Write 2 legacy Parquet files WITHOUT bloom filters and WITHOUT body token metadata.
+        // 2. Write 2 Parquet files without a word index and without body token metadata.
         let legacy_tid = [
             0x77, 0x88, 0x99, 0xAA, 0xFE, 0xED, 0xFA, 0xCE, 0x00, 0x01, 0x02, 0x03, 0x04, 0x05,
             0x06, 0x07,
@@ -10943,7 +11227,7 @@ mod tests {
 
         let source = format!("file://{}", dir.display());
 
-        // A. Exact rare trace_id in indexed file -> bloom filter skips the 11 other indexed files!
+        // A. An exact rare trace id in an indexed file: the word index skips the 11 other files.
         let (rep_tid, _) = assert_parity_with_sequential_ref(&SearchRequest {
             source: source.clone(),
             signal: "logs".to_owned(),
@@ -10954,11 +11238,11 @@ mod tests {
         assert_eq!(rep_tid.rows_matched, 1);
         assert!(
             rep_tid.files_pruned >= 10,
-            "expected trace_id bloom filter to prune >= 10 files, pruned={}",
+            "expected the trace id to prune >= 10 files, pruned={}",
             rep_tid.files_pruned
         );
 
-        // B. Exact trace_id in legacy file without bloom filter -> STILL found!
+        // B. An exact trace id in a file without an index is still found.
         let (rep_leg_tid, _) = assert_parity_with_sequential_ref(&SearchRequest {
             source: source.clone(),
             signal: "logs".to_owned(),
@@ -10968,7 +11252,7 @@ mod tests {
         .await;
         assert_eq!(rep_leg_tid.rows_matched, 1);
 
-        // C. Exact service_name inside [alpha-svc, zeta-svc] -> service bloom filter prunes >= 10 files!
+        // C. An exact service between alpha-svc and zeta-svc: the word index skips the other files.
         let (rep_svc, _) = assert_parity_with_sequential_ref(&SearchRequest {
             source: source.clone(),
             signal: "logs".to_owned(),
@@ -10979,7 +11263,7 @@ mod tests {
         assert_eq!(rep_svc.rows_matched, 1);
         assert!(
             rep_svc.files_pruned >= 10,
-            "expected service_name bloom filter to prune >= 10 files, pruned={}",
+            "expected the service to prune >= 10 files, pruned={}",
             rep_svc.files_pruned
         );
 
