@@ -3339,6 +3339,13 @@ fn process_log_shard_batch(
             ev_idx,
             Some((&tx_ctx.snap.pii, &mut tx_ctx.pii_cache)),
         );
+        tx_ctx.tape.set_off_tape(
+            log.severity_text.len()
+                + log.trace_id.len()
+                + log.span_id.len()
+                + log.raw_resource.len()
+                + log.raw_scope.len(),
+        );
         if tx_ctx.snap.pipelines.is_enabled() {
             let outcome = tx_ctx.snap.pipelines.execute_event_tallied(
                 &mut tx_ctx.tape,

@@ -1007,6 +1007,7 @@ impl PiiFirewall {
         // 1. Redact raw event body (zero-copy when clean).
         if let Some(ev) = tape.event(event_idx).copied()
             && !ev.body.is_empty()
+            && !ev.masks_body_late
         {
             tally.fields += 1;
             let outcome = {

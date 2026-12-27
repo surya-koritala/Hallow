@@ -1195,10 +1195,200 @@ pub struct PipelineEngine {
     avro_schemas: Vec<AvroSchema>,
     window_specs: Vec<WindowAggregateSpec>,
     correlate_specs: Vec<CorrelateSpec>,
+    uses: Uses,
     metrics: PipelineMetrics,
 }
 
+/// What the routes and their steps do with the text and the fields of a log. What they leave alone
+/// does not have to be on the tape.
+#[derive(Debug, Default)]
+struct Uses {
+    /// They may use any field.
+    all_fields: bool,
+    /// The names of the fields that they use.
+    fields: Vec<Vec<u8>>,
+    /// They can add fields with names that are not in `fields`.
+    adds_fields: bool,
+    /// One of the steps so far is `redact_pii`.
+    masks: bool,
+    body: BodyUse,
+}
+
+#[derive(Debug, Default, PartialEq, Eq, PartialOrd, Ord)]
+enum BodyUse {
+    #[default]
+    None,
+    /// Only what came in.
+    Read,
+    /// It is changed, or read after `redact_pii`.
+    Masked,
+}
+
+impl Uses {
+    fn of(engine: &PipelineEngine) -> Self {
+        let mut uses = Self::default();
+        // (a log takes some of these routes, in this order)
+        for route in &engine.routes {
+            uses.read_by(&route.filter);
+            for op in &engine.pipelines[route.pipeline_idx] {
+                uses.add(op, engine);
+            }
+        }
+        uses
+    }
+
+    fn field(&mut self, name: &[u8]) {
+        if !self.fields.iter().any(|known| known == name) {
+            self.fields.push(name.to_vec());
+        }
+    }
+
+    fn read(&mut self, name: &[u8]) {
+        if is_body_alias(name) {
+            self.use_body(if self.masks {
+                BodyUse::Masked
+            } else {
+                BodyUse::Read
+            });
+        } else {
+            self.field(name);
+        }
+    }
+
+    fn write(&mut self, name: &[u8]) {
+        if is_body_alias(name) {
+            self.use_body(BodyUse::Masked);
+        } else {
+            self.field(name);
+        }
+    }
+
+    fn use_body(&mut self, body: BodyUse) {
+        if body > self.body {
+            self.body = body;
+        }
+    }
+
+    fn parse(&mut self, source: &[u8]) {
+        self.read(source);
+        self.adds_fields = true;
+    }
+
+    fn read_by(&mut self, filter: &Expr) {
+        match filter {
+            Expr::Const(_) => {}
+            Expr::Exists(field) | Expr::Cmp { field, .. } | Expr::Regex { field, .. } => {
+                self.read(field);
+            }
+            Expr::Not(inner) => self.read_by(inner),
+            Expr::And(a, b) | Expr::Or(a, b) => {
+                self.read_by(a);
+                self.read_by(b);
+            }
+        }
+    }
+
+    fn add(&mut self, op: &CompiledOp, engine: &PipelineEngine) {
+        match op {
+            CompiledOp::DropEvent => {}
+            CompiledOp::RedactPii => self.masks = true,
+            CompiledOp::Filter { expr, .. } => self.read_by(expr),
+            CompiledOp::ParseJson { source }
+            | CompiledOp::ParseKv { source }
+            | CompiledOp::ParseCsv { source, .. }
+            | CompiledOp::ParseCef { source }
+            | CompiledOp::ParseLeef { source }
+            | CompiledOp::ParseXml { source }
+            | CompiledOp::ParseAvro { source, .. }
+            | CompiledOp::RegexExtract { source, .. } => self.parse(source),
+            CompiledOp::ParseSyslog { source } => {
+                self.parse(source);
+                self.write(b"body");
+            }
+            CompiledOp::AutoTimestamp { field }
+            | CompiledOp::Sample {
+                key_field: field, ..
+            } => self.read(field),
+            CompiledOp::Truncate { field, .. } => self.write(field),
+            CompiledOp::Set { field, value } => {
+                if let SetValueTemplate::FieldRef(from) = value {
+                    self.read(from);
+                }
+                self.write(field);
+            }
+            CompiledOp::CopyField { from, to } | CompiledOp::Rename { from, to } => {
+                self.read(from);
+                self.write(to);
+            }
+            CompiledOp::DropFields(fields) => fields.iter().for_each(|name| self.field(name)),
+            CompiledOp::Eval {
+                field, expr_slot, ..
+            } => {
+                engine.compiled_exprs[*expr_slot]
+                    .for_each_field(&mut |name| self.read(name.as_bytes()));
+                self.write(field);
+            }
+            CompiledOp::Unwind { field, target, .. } => {
+                self.read(field);
+                self.read(b"body");
+                self.write(target);
+            }
+            CompiledOp::EnrichCsv {
+                match_field: field, ..
+            }
+            | CompiledOp::EnrichGeoIp {
+                ip_field: field, ..
+            }
+            | CompiledOp::EnrichIoc { field, .. }
+            | CompiledOp::EnrichRedis {
+                key_field: field, ..
+            }
+            | CompiledOp::EnrichHttp {
+                key_field: field, ..
+            } => {
+                self.field(field);
+                self.adds_fields = true;
+            }
+            CompiledOp::EnrichCloudMeta { .. } => self.adds_fields = true,
+            CompiledOp::KeepFields(_)
+            | CompiledOp::Flatten { .. }
+            | CompiledOp::Unflatten { .. }
+            | CompiledOp::SerializeJson { .. }
+            | CompiledOp::SerializeKv { .. }
+            | CompiledOp::NormalizeSchema(_)
+            | CompiledOp::EnrichK8s { .. }
+            | CompiledOp::Suppress { .. }
+            | CompiledOp::AggregateMetric { .. }
+            | CompiledOp::WindowAggregate { .. }
+            | CompiledOp::Correlate { .. } => {
+                self.all_fields = true;
+                self.write(b"body");
+            }
+        }
+    }
+}
+
 impl PipelineEngine {
+    /// Whether no step uses the field `name`, so that it does not have to be on the tape.
+    pub(crate) fn leaves_alone(&self, name: &[u8]) -> bool {
+        !self.uses.all_fields && !self.uses.fields.iter().any(|used| used == name)
+    }
+
+    /// Whether steps can add fields whose names are not known before.
+    pub(crate) const fn adds_fields(&self) -> bool {
+        self.uses.adds_fields
+    }
+
+    /// Whether the text of a log has to be on the tape.
+    pub(crate) fn reads_body(&self) -> bool {
+        self.uses.body != BodyUse::None
+    }
+
+    /// Whether `redact_pii` can leave the text of a log to the one who writes it.
+    pub(crate) fn can_mask_body_late(&self) -> bool {
+        self.uses.body != BodyUse::Masked
+    }
+
     /// Compile declarative TOML routes and pipelines into flat bytecode.
     ///
     /// # Errors
@@ -1258,7 +1448,7 @@ impl PipelineEngine {
                 final_route: r.final_route,
             });
         }
-
+        engine.uses = Uses::of(&engine);
         Ok(engine)
     }
 
@@ -2056,6 +2246,9 @@ impl PipelineEngine {
                             let _ = fw.redact_event_tallied(tape, event_idx, pii_cache);
                         } else {
                             let _ = fw.redact_event(tape, event_idx, &mut state.scratch_a);
+                        }
+                        if let Some(ev) = tape.event_mut(event_idx) {
+                            ev.masked = true;
                         }
                     }
                 }

@@ -106,7 +106,7 @@ use crate::server::{RuntimeMetrics, append_otlp_attr_kv, load_otlp_log_attrs_int
 use crate::sources::syslog::MAX_SYSLOG_TEXTS;
 use crate::sources::{decompress_http_body, mini_json, unix_now_ns};
 use crate::stateful::encode_ch_string;
-use crate::tape::{EventKind, EventTape, FieldValue, parse_syslog_into};
+use crate::tape::{ByteRange, EventKind, EventTape, FieldValue, MAX_KEY_BYTES, parse_syslog_into};
 use crate::wire::{
     append_len_field, encode_varint, peek_first_resource_service_name, read_varint,
     scan_export_logs_request,
@@ -771,6 +771,8 @@ struct LogPipelines {
     /// log.)
     #[allow(clippy::vec_box)]
     idle: Mutex<Vec<Box<PipelineRun>>>,
+    /// The fields of a syslog header do not have to be on the tape.
+    leaves_syslog: bool,
 }
 
 #[derive(Debug)]
@@ -778,6 +780,87 @@ struct PipelineRun {
     tape: EventTape,
     vm: PipelineVmState,
     clock_ms: u64,
+    /// The last attributes that did not have to be on the tape.
+    left_alone: Vec<u8>,
+}
+
+impl PipelineRun {
+    /// Put a log on the tape, without what is `left`. Returns its place there and its text.
+    fn load(
+        &mut self,
+        engine: &PipelineEngine,
+        rec: &DirectLogRecord<'_>,
+        body: &[u8],
+        fields: &LogFields<'_>,
+        left: bool,
+        masking: (&PiiFirewall, &mut PiiCache),
+    ) -> (usize, Option<ByteRange>) {
+        let tape = &mut self.tape;
+        tape.clear();
+        let event = tape.push_event(
+            EventKind::Log,
+            rec.timestamp_ns,
+            rec.severity_number,
+            rec.service_name,
+            if engine.reads_body() { body } else { b"" },
+        );
+        let mut whole = None;
+        if let Some(event) = tape.event_mut(event) {
+            event.masks_body_late = engine.can_mask_body_late();
+            whole = Some(event.body);
+        }
+        if !left {
+            for (name, text) in fields.list {
+                let _ = tape.set_str(event, name, text);
+            }
+            if let Some(header) = fields.syslog {
+                header.for_each(|name, value| {
+                    let _ = tape.set_str(event, name, &value.text());
+                });
+            }
+            if !fields.record.is_empty() {
+                load_otlp_log_attrs_into_tape(fields.record, tape, event, Some(masking));
+            }
+        }
+        tape.set_off_tape(
+            body.len() + rec.severity_text.len() + fields.record.len() + fields.resource.len(),
+        );
+        (event, whole)
+    }
+
+    /// Whether the `fields` of a log can go past the pipelines: no step uses them, and they come out
+    /// as on the tape.
+    fn can_leave(&mut self, pipelines: &LogPipelines, fields: &LogFields<'_>) -> bool {
+        if fields.list.is_empty() {
+            if fields.record.is_empty() {
+                return fields.syslog.is_none() || pipelines.leaves_syslog;
+            }
+            if fields.syslog.is_none() && self.left_alone == fields.record {
+                return true;
+            }
+        }
+        let mut names: [&[u8]; 32] = [&[]; 32];
+        let (mut count, mut fits) = (0, true);
+        fields.for_each_of_source(|name, value| {
+            fits = fits
+                && count < names.len()
+                && name.len() <= MAX_KEY_BYTES
+                && !names[..count].iter().any(|other| same_name(other, name))
+                && value.is_simple()
+                && pipelines.engine.leaves_alone(name);
+            if fits {
+                names[count] = name;
+                count += 1;
+            }
+        });
+        if fits && fields.list.is_empty() && fields.syslog.is_none() {
+            self.left_alone.clear();
+            if fields.record.len() <= KeptFields::MAX_BYTES {
+                self.left_alone.extend_from_slice(fields.record);
+            }
+        }
+        fits
+    }
 }
 
 impl LogPipelines {
@@ -795,6 +878,7 @@ impl LogPipelines {
                 tape: EventTape::with_capacity(16 * 1024, 128, 4),
                 vm: PipelineVmState::new(&self.engine, Some(pii)),
                 clock_ms: 0,
+                left_alone: Vec::new(),
             })
         });
         run.clock_ms = unix_now_ns() / 1_000_000;
@@ -836,6 +920,9 @@ impl DirectLogState {
             destinations,
             plan,
             pipelines: pipelines.is_enabled().then(|| LogPipelines {
+                leaves_syslog: SyslogHeader::names()
+                    .iter()
+                    .all(|name| pipelines.leaves_alone(name)),
                 engine: pipelines,
                 lookups,
                 idle: Mutex::default(),
@@ -2009,6 +2096,7 @@ struct KeptFields {
     raw: Vec<u8>,
     text: FieldsText,
     kept: bool,
+    masked: bool,
 }
 
 impl KeptFields {
@@ -2017,11 +2105,12 @@ impl KeptFields {
 
     /// Whether `raw` has to be encoded.
     #[inline]
-    fn is_new(&mut self, raw: &[u8]) -> bool {
+    fn is_new(&mut self, raw: &[u8], masked: bool) -> bool {
         // (`==` is very slow for two empty slices on some processors)
-        if self.kept && same_name(&self.raw, raw) {
+        if self.kept && self.masked == masked && same_name(&self.raw, raw) {
             return false;
         }
+        self.masked = masked;
         self.text.clear();
         self.raw.clear();
         self.kept = raw.len() <= Self::MAX_BYTES;
@@ -2037,6 +2126,7 @@ impl KeptFields {
 struct KeptHeader {
     raw: Vec<u8>,
     numbers: Option<SyslogNumbers>,
+    masked: bool,
     text: FieldsText,
     /// What a row gets when it has no other fields.
     alone: Vec<u8>,
@@ -2083,7 +2173,9 @@ impl KeptHeaders {
         let first = hash & self.places.len().wrapping_sub(1);
         let found = [first, first ^ 1].into_iter().find(|&at| {
             self.places.get(at).is_some_and(|kept| {
-                same_name(&kept.raw, header.words) && kept.numbers == header.numbers
+                same_name(&kept.raw, header.words)
+                    && kept.numbers == header.numbers
+                    && kept.masked == masking.fields
             })
         });
         let at = found.unwrap_or_else(|| self.add(hash, form, header, masking));
@@ -2146,6 +2238,7 @@ impl KeptHeaders {
         form.write(&[&kept.text], &mut kept.alone);
         kept.raw.clear();
         kept.numbers = header.numbers;
+        kept.masked = masking.fields;
         if keep {
             kept.raw.extend_from_slice(header.words);
         }
@@ -2159,6 +2252,8 @@ struct RowFields {
     own: FieldsText,
     headers: KeptHeaders,
     record: KeptFields,
+    /// Those that pipelines made.
+    made: FieldsText,
     resource: KeptFields,
     /// Two of the fields in `record` and `resource` may have the same name.
     may_repeat: bool,
@@ -2188,12 +2283,13 @@ impl RowFields {
         out: &mut Vec<u8>,
     ) {
         self.own.clear();
-        let new_record = self.record.is_new(fields.record);
-        let new_resource = self.resource.is_new(fields.resource);
-        if new_record || new_resource || fields.tape.is_some() {
+        self.made.clear();
+        let new_record = self.record.is_new(fields.record, masking.fields);
+        let new_resource = self.resource.is_new(fields.resource, true);
+        if new_record || new_resource {
             self.may_repeat = fields.may_repeat();
         }
-        if self.may_repeat {
+        if self.may_repeat || fields.tape_may_repeat() {
             (self.record.kept, self.resource.kept) = (false, false);
             let resource = &masking.resource(fields.resource);
             LogFields {
@@ -2215,7 +2311,7 @@ impl RowFields {
             }
         }
         for (name, value) in fields.of_tape() {
-            form.add(&mut self.own, name, &value.text());
+            form.add(&mut self.made, name, &value.text());
         }
         let mut header = None;
         match fields.syslog {
@@ -2244,14 +2340,19 @@ impl RowFields {
                 form.add(&mut self.resource.text, name, &value_text(value));
             });
         }
-        let others = [&self.own, &self.record.text, &self.resource.text];
+        let others = [
+            &self.own,
+            &self.record.text,
+            &self.made,
+            &self.resource.text,
+        ];
         match header {
             Some(header) if others.iter().all(|text| text.is_empty()) => {
                 out.extend_from_slice(&header.alone);
             }
             Some(header) => {
-                let [own, record, resource] = others;
-                form.write(&[own, &header.text, record, resource], out);
+                let [own, record, made, resource] = others;
+                form.write(&[own, &header.text, record, made, resource], out);
             }
             None => form.write(&others, out),
         }
@@ -2663,6 +2764,16 @@ fn record_attributes<'a>(fields: &LogFields<'a>, masking: &mut Masking<'_>) -> C
         return Cow::Borrowed(fields.record);
     }
     let mut out = Vec::new();
+    for_each_attribute(fields.record, RECORD_ATTRIBUTES, |name, value| {
+        if let Some((tape, event)) = fields.tape
+            && tape.get_field(event, name).is_some()
+        {
+            return;
+        }
+        if let Some(text) = masking.field(name, Value::Any(value)) {
+            append_attribute(RECORD_ATTRIBUTES, name, &text, &mut out);
+        }
+    });
     if let Some((tape, event)) = fields.tape {
         let (mut any, mut pair) = (Vec::new(), Vec::new());
         for (name, value) in tape.iter_fields(event) {
@@ -2677,11 +2788,6 @@ fn record_attributes<'a>(fields: &LogFields<'a>, masking: &mut Masking<'_>) -> C
             );
         }
     }
-    for_each_attribute(fields.record, RECORD_ATTRIBUTES, |name, value| {
-        if let Some(text) = masking.field(name, Value::Any(value)) {
-            append_attribute(RECORD_ATTRIBUTES, name, &text, &mut out);
-        }
-    });
     Cow::Owned(out)
 }
 
@@ -3096,30 +3202,15 @@ impl DirectBatchSession {
             Some(run) => run,
             None => pipelines.start(pii),
         };
-        let PipelineRun { tape, vm, clock_ms } = &mut *run;
-        tape.clear();
-        let event = tape.push_event(
-            EventKind::Log,
-            rec.timestamp_ns,
-            rec.severity_number,
-            rec.service_name,
-            body.text,
-        );
-        let whole = tape.event(event).map(|event| event.body);
-        for (name, text) in fields.list {
-            let _ = tape.set_str(event, name, text);
-        }
-        if let Some(header) = fields.syslog {
-            header.for_each(|name, value| {
-                let _ = tape.set_str(event, name, &value.text());
-            });
-        }
-        if !fields.record.is_empty() {
-            let masking = Some((pii, &mut self.pii_cache));
-            load_otlp_log_attrs_into_tape(fields.record, tape, event, masking);
-        }
-
         let (engine, lookups) = (&pipelines.engine, Some(&*pipelines.lookups));
+        let left = run.can_leave(pipelines, fields);
+        let late = engine.can_mask_body_late();
+        let masking = (pii, &mut self.pii_cache);
+        let (event, whole) = run.load(engine, rec, body.text, fields, left, masking);
+        let PipelineRun {
+            tape, vm, clock_ms, ..
+        } = &mut *run;
+
         let outcome = engine.execute_event_tallied(tape, event, vm, Some(pii), lookups, *clock_ms);
         if outcome.dropped {
         } else if outcome.matched_any_route {
@@ -3127,31 +3218,40 @@ impl DirectBatchSession {
                 let Some(event) = tape.event(at).filter(|event| !event.dropped) else {
                     continue;
                 };
+                let same_body = late || Some(event.body) == whole;
                 let rec = DirectLogRecord {
                     timestamp_ns: event.timestamp_ns,
                     severity_number: event.severity,
                     severity_text: rec.severity_text,
                     service_name: tape.slice(event.service),
-                    body: tape.slice(event.body),
+                    body: if same_body {
+                        rec.body
+                    } else {
+                        tape.slice(event.body)
+                    },
                 };
-                let body = if Some(event.body) == whole {
+                let body = if same_body {
                     body
                 } else {
                     LogText::unmarked(rec.body)
                 };
-                let fields = LogFields {
-                    tape: Some((tape, at)),
-                    list: &[],
-                    syslog: None,
-                    record: &[],
+                let unmasked = Unmasked {
+                    body: late && event.masked,
+                    fields: left && event.masked,
+                };
+                let mut fields = LogFields {
+                    tape: (event.field_len > 0).then_some((&*tape, at)),
+                    tape_replaces: left && engine.adds_fields(),
                     ..*fields
                 };
-                let masked = Unmasked::default();
+                if !left {
+                    (fields.list, fields.syslog, fields.record) = (&[], None, &[]);
+                }
                 self.encode_log(
                     &rec,
                     body,
                     &fields,
-                    masked,
+                    unmasked,
                     state,
                     plan,
                     source_max_rows,
@@ -4953,7 +5053,22 @@ final_route = true
     #[test]
     #[allow(clippy::too_many_lines)]
     fn pipelines_give_the_same_logs_as_on_the_standard_path() {
-        const STEPS: [&str; 15] = [
+        const ROUTES: [&str; 5] = [
+            r#"{ name = "r", filter = "true", pipeline = "p" }"#,
+            r#"{ name = "r", filter = "false", pipeline = "p" }"#,
+            r#"{ name = "r", filter = "severity >= 17", pipeline = "p" }"#,
+            r#"{ name = "r", filter = "severity >= 17", pipeline = "p", final_route = false }, { name = "m", filter = "timestamp_ns > 3", pipeline = "mask" }"#,
+            r#"{ name = "m", filter = 'body contains "a"', pipeline = "mask", final_route = false }, { name = "r", filter = "severity < 17", pipeline = "p" }"#,
+        ];
+        const STEPS: [&str; 23] = [
+            r#"{ type = "filter", expr = 'body contains "example"' }, { type = "redact_pii" }, { type = "set", field = "team", value = "a" }"#,
+            r#"{ type = "redact_pii" }, { type = "eval", field = "words", expr = "lower(body)" }"#,
+            r#"{ type = "redact_pii" }, { type = "eval", field = "to", expr = "message.to" }"#,
+            r#"{ type = "copy_field", from = "body", to = "copy" }, { type = "redact_pii" }"#,
+            r#"{ type = "parse_json" }, { type = "eval", field = "where", expr = "upper(host)" }, { type = "redact_pii" }"#,
+            r#"{ type = "regex_extract", pattern = "([a-z]+)@([a-z.]+)", fields = ["user", "host"] }, { type = "redact_pii" }"#,
+            r#"{ type = "redact_pii" }, { type = "truncate", field = "body", max_bytes = 9 }"#,
+            r#"{ type = "sample", rate = 2, key_field = "host" }, { type = "parse_kv" }, { type = "redact_pii" }"#,
             r#"{ type = "redact_pii" }, { type = "eval", field = "is_err", expr = "severity >= 17" }"#,
             r#"{ type = "eval", field = "late", expr = "timestamp_ns > 1776000020500000000" }"#,
             r#"{ type = "filter", expr = 'body contains "example"', drop_on_false = true }, { type = "redact_pii" }"#,
@@ -4976,7 +5091,7 @@ final_route = true
             {"time":1776000023,"sourcetype":"st","event":"2026-04-12T11:00:00Z a=1 b=\"two e@example.com\"","fields":{}}"#;
         const LINES: [&[u8]; 7] = [
             b"<165>1 2026-04-12T10:00:00Z h@example.com app 77 ID1 [ex@1 user=\"b@example.com\" q=\"\\\"\"][event id=\"e-1\"] hi",
-            b"<163>1 2026-04-12T10:00:00Z h app 77 ID1 - {\"to\":\"c@example.com\",\"items\":[1,2]}",
+            b"<163>1 2026-04-12T10:00:00Z h app 77 ID1 - {\"to\":\"c@example.com\",\"proc_id\":null,\"host\":\"in@example.com\",\"items\":[1,2]}",
             b"<163>1 2026-04-12T10:00:00Z h app 77 ID1 - {\"to\":\"c@example.com\",\"items\":[1,2]}",
             b"<13>1 2026-04-12T10:00:00Z - - - - - -",
             b"<34>1 2026-04-12T10:00:00Z h2 su 1 - - failed \"for\" d@example.com \xff\xfe",
@@ -4994,11 +5109,14 @@ final_route = true
         ];
         let mut sent_by_all = 0;
         for steps in STEPS {
-            for filter in ["true", "false", "severity >= 17"] {
+            for routes in ROUTES {
                 let pipelines = format!(
                     "enabled = true
-                    routes = [{{ name = \"r\", filter = '{filter}', pipeline = \"p\" }}]
-                    pipelines = [{{ name = \"p\", steps = [{steps}] }}]"
+                    routes = [{routes}]
+                    pipelines = [
+                        {{ name = \"p\", steps = [{steps}] }},
+                        {{ name = \"mask\", steps = [{{ type = \"redact_pii\" }}] }}
+                    ]"
                 );
                 let pipelines: PipelinesConfig = toml::from_str(&pipelines).unwrap();
                 for (kind, format, fields, masks) in [
@@ -5034,7 +5152,8 @@ final_route = true
                     let state = state_for(&cfg, Arc::clone(&pii), router);
                     assert!(state.takes_files() && state.is_active() != files_only);
                     let mut session = DirectBatchSession::new(&state);
-                    let what = format!("{steps} if {filter}: {kind:?} {format} {fields:?} {masks}");
+                    let what =
+                        format!("{steps} for {routes}: {kind:?} {format} {fields:?} {masks}");
 
                     let mut check = |standard: Bytes, push: &dyn Fn(&mut _, &mut _)| {
                         let mut ready = Vec::new();
@@ -5064,8 +5183,9 @@ final_route = true
                         };
                         assert_eq!(text(&direct), text(&standard), "{what}");
                         assert_eq!(direct.body, standard.body, "{what}");
-                        let masked = steps.contains("redact_pii") || filter == "false";
-                        if masks && masked {
+                        let masked = steps.ends_with(r#"{ type = "redact_pii" }"#)
+                            && routes.matches("name").count() == 1;
+                        if masks && (masked || routes.contains(r#""false""#)) {
                             assert!(!text(&direct).contains("@example.com"), "{what}");
                         }
                     };

@@ -22,8 +22,10 @@ pub(crate) struct LogFields<'a> {
     pub syslog: Option<&'a SyslogHeader<'a>>,
     /// An OTLP `LogRecord`, or only its attributes.
     pub record: &'a [u8],
-    /// What a pipeline made of the above (without the ids). It is masked already.
+    /// What a pipeline made. It is masked already.
     pub tape: Option<(&'a EventTape, usize)>,
+    /// A field on the tape may stand for one of the above with the same name.
+    pub tape_replaces: bool,
     /// An OTLP `Resource`, which is masked as a whole.
     pub resource: &'a [u8],
     /// When the log was seen, for one without a time of its own.
@@ -56,6 +58,22 @@ impl<'a> Value<'a> {
                 FieldValue::Bool(false) => Cow::Borrowed(b"false"),
                 FieldValue::Null => Cow::Borrowed(&[]),
             },
+        }
+    }
+}
+
+impl Value<'_> {
+    /// Whether it is one text or number, and not a list, a map, bytes or nothing.
+    pub(crate) fn is_simple(self) -> bool {
+        let Self::Any(value) = self else {
+            return true;
+        };
+        let mut at = 0;
+        match read_tag(value, &mut at) {
+            Ok((1, 2)) => read_len_delimited(value, &mut at).is_ok(),
+            Ok((2 | 3, 0)) => read_varint(value, &mut at).is_ok(),
+            Ok((4, 1)) => read_fixed64(value, &mut at).is_ok(),
+            _ => false,
         }
     }
 }
@@ -100,6 +118,26 @@ pub(crate) struct SyslogHeader<'a> {
 }
 
 impl SyslogHeader<'_> {
+    /// The names of all fields that a header can have.
+    pub(crate) fn names() -> Vec<&'static [u8]> {
+        let mut names = Vec::new();
+        let numbers = SyslogNumbers {
+            priority: 0,
+            version: Some(1),
+        };
+        let text = Some(&b"x"[..]);
+        SyslogHeader {
+            numbers: Some(numbers),
+            host: text,
+            app: text,
+            process: text,
+            message: text,
+            ..Default::default()
+        }
+        .for_each(|name, _| names.push(name));
+        names
+    }
+
     pub(crate) fn for_each(&self, mut f: impl FnMut(&'static [u8], Value<'_>)) {
         for (name, text) in [
             (b"host".as_slice(), self.host),
@@ -136,19 +174,16 @@ impl<'a> LogFields<'a> {
     /// Call `f` with the name and the value of each field.
     pub(crate) fn for_each(&self, mut f: impl FnMut(&[u8], Value<'_>)) {
         self.for_each_id(|name, id| f(name, Value::Safe(id)));
-        for (name, text) in self.list {
-            f(name, Value::Text(text));
-        }
-        if let Some(header) = self.syslog {
-            header.for_each(&mut f);
-        }
-        for_each_attribute(self.record, RECORD_ATTRIBUTES, |name, value| {
-            if !self.has_id(name) {
-                f(name, Value::Any(value));
+        self.for_each_of_source(|name, value| {
+            if !self.has_id(name)
+                && let Some(value) = self.replaced(name, value)
+            {
+                f(name, value);
             }
         });
         for (name, value) in self.of_tape() {
-            if !self.has_id(name) {
+            let is_written = self.has_id(name) || (self.tape_replaces && self.source_has(name));
+            if !is_written {
                 f(name, value);
             }
         }
@@ -157,6 +192,42 @@ impl<'a> LogFields<'a> {
                 f(name, Value::Safe(&value_text(value)));
             }
         });
+    }
+
+    /// Call `f` with the fields that the source gave to this log.
+    pub(crate) fn for_each_of_source(&self, mut f: impl FnMut(&'a [u8], Value<'_>)) {
+        for (name, text) in self.list {
+            f(name, Value::Text(text));
+        }
+        if let Some(header) = self.syslog {
+            // (`&mut f` would need names that live as long as the header)
+            #[allow(clippy::redundant_closure)]
+            header.for_each(|name, value| f(name, value));
+        }
+        for_each_attribute(self.record, RECORD_ATTRIBUTES, |name, value| {
+            f(name, Value::Any(value));
+        });
+    }
+
+    fn source_has(&self, name: &[u8]) -> bool {
+        let mut found = false;
+        self.for_each_of_source(|n, _| found |= n == name);
+        found
+    }
+
+    /// The value of a field of the source, or what a pipeline put in its place.
+    fn replaced<'v>(&self, name: &[u8], value: Value<'v>) -> Option<Value<'v>>
+    where
+        'a: 'v,
+    {
+        match self.tape {
+            Some((tape, event)) if self.tape_replaces => match tape.get_field(event, name) {
+                Some(FieldValue::Null) => None,
+                Some(new) => Some(Value::Tape(tape, new)),
+                None => Some(value),
+            },
+            _ => Some(value),
+        }
     }
 
     /// The fields on the tape.
@@ -187,18 +258,23 @@ impl<'a> LogFields<'a> {
         let is_event_id = |name: &[u8], id: Value<'_>| {
             matches!(name, b"hallow_event_id" | b"event.id") && !id.text().trim_ascii().is_empty()
         };
-        let in_list = self.list.iter().map(|&(name, id)| (name, Value::Text(id)));
-        let mut found = in_list
-            .chain(self.of_tape())
-            .find(|&(name, id)| is_event_id(name, id));
+        let mut in_list = self.list.iter().filter_map(|&(name, id)| {
+            let id = self.replaced(name, Value::Text(id))?;
+            Some((name, id))
+        });
+        let mut found = in_list.find(|&(name, id)| is_event_id(name, id));
         if found.is_none() {
             for_each_attribute(self.record, RECORD_ATTRIBUTES, |name, value| {
-                if found.is_none() && is_event_id(name, Value::Any(value)) {
-                    found = Some((name, Value::Any(value)));
+                if found.is_none()
+                    && matches!(name, b"hallow_event_id" | b"event.id")
+                    && let Some(id) = self.replaced(name, Value::Any(value))
+                    && is_event_id(name, id)
+                {
+                    found = Some((name, id));
                 }
             });
         }
-        found
+        found.or_else(|| self.of_tape().find(|&(name, id)| is_event_id(name, id)))
     }
 
     fn has_id(&self, name: &[u8]) -> bool {
@@ -206,28 +282,32 @@ impl<'a> LogFields<'a> {
     }
 
     fn has_own(&self, name: &[u8]) -> bool {
-        let mut found =
-            self.list.iter().any(|(n, _)| *n == name) || self.of_tape().any(|(n, _)| n == name);
-        if let Some(header) = self.syslog {
-            header.for_each(|n, _| found |= n == name);
-        }
-        for_each_attribute(self.record, RECORD_ATTRIBUTES, |n, _| found |= n == name);
-        found
+        self.source_has(name) || self.of_tape().any(|(n, _)| n == name)
     }
 
-    /// Whether two fields may have the same name.
+    /// Whether two of the fields that are not on the tape may have the same name.
     pub(crate) fn may_repeat(&self) -> bool {
+        let is_id = |name: &[u8]| matches!(name, b"trace_id" | b"span_id");
         let mut repeats = false;
         for_each_attribute(self.record, RECORD_ATTRIBUTES, |name, _| {
-            repeats |= matches!(name, b"trace_id" | b"span_id");
+            repeats |= is_id(name);
         });
-        for (name, _) in self.of_tape() {
-            repeats |= matches!(name, b"trace_id" | b"span_id");
-        }
         for_each_resource_attribute(self.resource, |name, _| {
-            repeats |= matches!(name, b"trace_id" | b"span_id") || self.has_own(name);
+            repeats |= is_id(name) || self.source_has(name);
         });
         repeats
+    }
+
+    /// Whether a field on the tape may have the name of another field.
+    pub(crate) fn tape_may_repeat(&self) -> bool {
+        self.tape.is_some_and(|(tape, event)| {
+            tape.iter_fields(event).any(|(name, _)| {
+                let mut repeats = matches!(name, b"trace_id" | b"span_id")
+                    || (self.tape_replaces && self.source_has(name));
+                for_each_resource_attribute(self.resource, |other, _| repeats |= other == name);
+                repeats
+            })
+        })
     }
 }
 

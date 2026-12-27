@@ -76,6 +76,10 @@ pub struct TapeEvent {
     pub field_start: u32,
     pub field_len: u32,
     pub dropped: bool,
+    /// The text of the log gets masked where it is written, not by `redact_pii`.
+    pub masks_body_late: bool,
+    /// `redact_pii` has run.
+    pub masked: bool,
 }
 
 const MAX_KEPT_BYTES: usize = 4 * 1024 * 1024;
@@ -87,6 +91,8 @@ pub struct EventTape {
     bytes: Vec<u8>,
     fields: Vec<TapeField>,
     events: Vec<TapeEvent>,
+    /// Bytes that every event has besides those on the tape.
+    off_tape: usize,
 }
 
 impl Default for EventTape {
@@ -102,7 +108,13 @@ impl EventTape {
             bytes: Vec::with_capacity(bytes_cap),
             fields: Vec::with_capacity(fields_cap),
             events: Vec::with_capacity(events_cap),
+            off_tape: 0,
         }
+    }
+
+    /// Set how much text every event has besides what is on the tape.
+    pub(crate) const fn set_off_tape(&mut self, bytes: usize) {
+        self.off_tape = bytes;
     }
 
     /// Reset lengths to zero while retaining backing capacity for zero-alloc reuse. What one very
@@ -112,6 +124,7 @@ impl EventTape {
         self.bytes.clear();
         self.fields.clear();
         self.events.clear();
+        self.off_tape = 0;
         if self.bytes.capacity() > MAX_KEPT_BYTES || self.fields.capacity() > MAX_KEPT_FIELDS {
             self.bytes.shrink_to(MAX_KEPT_BYTES);
             self.fields.shrink_to(MAX_KEPT_FIELDS);
@@ -186,6 +199,8 @@ impl EventTape {
             field_start,
             field_len: 0,
             dropped: false,
+            masks_body_late: false,
+            masked: false,
         });
         idx
     }
@@ -214,7 +229,7 @@ impl EventTape {
         Some(self.events.len() - 1)
     }
 
-    /// Bytes of text in an event and its fields.
+    /// Bytes of text in an event and its fields, also those that are not on the tape.
     pub fn text_len(&self, event_idx: usize) -> usize {
         let Some(event) = self.events.get(event_idx) else {
             return 0;
@@ -226,7 +241,8 @@ impl EventTape {
             };
             key.len() + text
         });
-        self.slice(event.service).len() + self.slice(event.body).len() + fields.sum::<usize>()
+        let texts = self.slice(event.service).len() + self.slice(event.body).len();
+        self.off_tape + texts + fields.sum::<usize>()
     }
 
     /// The first event from `from` on that was not dropped.
