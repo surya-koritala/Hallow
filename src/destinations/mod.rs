@@ -7,16 +7,19 @@
 //! `Elasticsearch/OpenSearch`, `Grafana Loki`, `ClickHouse`, `Prometheus Remote Write`,
 //! `Kafka/Redpanda`, `Syslog`, `Snowflake/BigQuery/Sentinel/LogScale/SecOps/Slack/PagerDuty`).
 
+pub(crate) mod fields;
 pub mod http_sinks;
 pub mod router;
 pub mod wire_sinks;
 
+pub use fields::FieldsForm;
 pub use router::{DestinationRouter, DlqReplaySummary};
 
 use crate::config::{ByteSize, ClientTlsConfig};
 use crate::wire::{append_len_field, encode_varint, scan_export_logs_request};
 use bytes::{Bytes, BytesMut};
 use serde::Deserialize;
+use std::borrow::Cow;
 use std::collections::BTreeMap;
 use std::fmt::Write as _;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -387,6 +390,11 @@ pub struct DestinationConfig {
     pub compression: String,
     /// Optional wire payload format override (e.g. `"row_binary"`, `"arrow_stream"`, or `"json_each_row"` for `ClickHouse`).
     pub format: String,
+    /// Where the other fields of a log go (host, file, pod, `hallow.dedup.count`, trace, ...): the
+    /// name of a JSON member for `webhook` (`attributes` when not set), or of a
+    /// `Map(String, String)` column for `clickhouse` (not sent when not set, because the table must
+    /// have it). `splunk_hec` puts them in `fields` and `host`. Empty turns them off.
+    pub attributes_field: Option<String>,
     /// Target index (`Splunk` / `Elasticsearch`) or routing key (`PagerDuty`).
     pub index: String,
     /// Target SQL table (`ClickHouse` / `Snowflake` / `BigQuery`).
@@ -407,7 +415,7 @@ pub struct DestinationConfig {
     /// set `1` to disable post-routing combining and flush every incoming batch immediately).
     pub batch_max_rows: usize,
     /// Per-destination combined batch byte limit before sending (`0` uses the vendor-safe default
-    /// for `kind`; automatically clamped to `max_queue_bytes` so open batches never deadlock).
+    /// for `kind`; at most half of `max_queue_bytes`, so that the next batch has room).
     pub batch_max_bytes: usize,
     /// Maximum wait time in milliseconds before flushing a partial open batch (`0` uses the
     /// vendor-safe default for `kind`).
@@ -501,6 +509,7 @@ impl Default for DestinationConfig {
             aws_role_arn: String::new(),
             compression: "none".to_owned(),
             format: String::new(),
+            attributes_field: None,
             index: "hallow-logs".to_owned(),
             table: "hallow_logs".to_owned(),
             database: "default".to_owned(),
@@ -544,9 +553,43 @@ impl Default for DestinationConfig {
 }
 
 impl DestinationConfig {
+    /// The name under which the other fields of a log are sent, or nothing when they are not.
+    pub(crate) fn fields_name(&self) -> &str {
+        match (&self.attributes_field, self.kind) {
+            (Some(name), _) => name.trim(),
+            (None, DestinationKind::Webhook | DestinationKind::SplunkHec) => "attributes",
+            _ => "",
+        }
+    }
+
+    /// What is wrong with `attributes_field`, if anything.
+    pub(crate) fn check_attributes_field(&self) -> Result<(), String> {
+        let name = self.fields_name();
+        let known = matches!(
+            self.kind,
+            DestinationKind::Webhook | DestinationKind::SplunkHec | DestinationKind::Clickhouse
+        );
+        if !name.is_empty() && !known {
+            return Err(format!(
+                "destination '{}' has attributes_field, which only webhook, splunk_hec and clickhouse take",
+                self.name
+            ));
+        }
+        // (it is part of a SQL statement in a URL)
+        let plain = |b: u8| b.is_ascii_alphanumeric() || b == b'_';
+        if self.kind == DestinationKind::Clickhouse && !name.bytes().all(plain) {
+            return Err(format!(
+                "clickhouse destination '{}' has attributes_field '{name}', which may only have letters, digits and _",
+                self.name
+            ));
+        }
+        Ok(())
+    }
+
     /// Resolve effective per-destination batch limits, filling any `0` field from
-    /// [`DestinationKind::default_batch_limits`] and clamping `max_bytes` to `max_queue_bytes`
-    /// so memory held in open batches can never exceed the destination's byte budget.
+    /// [`DestinationKind::default_batch_limits`]. `max_bytes` is at most half of
+    /// `max_queue_bytes`: an open batch that keeps the whole queue leaves no room for the next
+    /// one, and would only be sent when its time is over.
     pub fn effective_batch_limits(&self) -> BatchLimits {
         let defaults = self.kind.default_batch_limits();
         let queue_cap = self.max_queue_bytes.clamp(64 * 1024, 512 * 1024 * 1024);
@@ -560,7 +603,7 @@ impl DestinationConfig {
         } else {
             self.batch_max_bytes.clamp(256, 256 * 1024 * 1024)
         };
-        let max_bytes = raw_bytes.min(queue_cap);
+        let max_bytes = raw_bytes.min(queue_cap / 2);
         let max_wait_ms = if self.batch_max_wait_ms == 0 {
             defaults.max_wait_ms
         } else {
@@ -642,6 +685,7 @@ impl DestinationConfig {
                 self.format
             ));
         }
+        self.check_attributes_field()?;
         if self
             .splunk_hec_channel
             .trim()
@@ -982,17 +1026,24 @@ fn render_single_dest_prometheus(out: &mut String, name: &str, k: &str, m: &Sing
 }
 
 /// Lightweight decoded log record extracted from an OTLP `ExportLogsServiceRequest` wire batch.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Default)]
 pub struct ExtractedLog {
     pub timestamp_ns: u64,
     pub severity_number: u8,
     pub severity_text: String,
     pub service_name: String,
     pub body: String,
+    /// The other fields, encoded for the destination ([`FieldsForm`]).
+    pub fields: Vec<u8>,
 }
 
 /// Extract all log records from an OTLP `ExportLogsServiceRequest` wire batch cleanly.
 pub fn extract_otlp_logs(otlp_wire: &[u8]) -> Vec<ExtractedLog> {
+    extract_otlp_logs_with(otlp_wire, &FieldsForm::None)
+}
+
+/// [`extract_otlp_logs`] with the other fields of each log in this `form`.
+pub fn extract_otlp_logs_with(otlp_wire: &[u8], form: &FieldsForm) -> Vec<ExtractedLog> {
     let mut out = Vec::new();
     let _ = scan_export_logs_request(otlp_wire, |rec| {
         let ts = if rec.time_unix_nano > 0 {
@@ -1003,22 +1054,30 @@ pub fn extract_otlp_logs(otlp_wire: &[u8]) -> Vec<ExtractedLog> {
         let sev_text = if rec.severity_text.is_empty() {
             severity_num_to_text(rec.severity_number).to_owned()
         } else {
-            String::from_utf8_lossy(rec.severity_text).into_owned()
+            utf8_lossy(rec.severity_text).into_owned()
         };
         let svc = if rec.service_name.is_empty() {
             "unknown".to_owned()
         } else {
-            String::from_utf8_lossy(rec.service_name).into_owned()
+            utf8_lossy(rec.service_name).into_owned()
         };
         out.push(ExtractedLog {
             timestamp_ns: ts,
             severity_number: rec.severity_number,
             severity_text: sev_text,
             service_name: svc,
-            body: String::from_utf8_lossy(rec.body).into_owned(),
+            body: utf8_lossy(rec.body).into_owned(),
+            fields: form.encode(&fields::LogFields::of(&rec)),
         });
     });
     out
+}
+
+/// Same result as `String::from_utf8_lossy`, but validates already-clean text (nearly every log)
+/// with the word-at-a-time `str::from_utf8` path instead of the byte-at-a-time lossy scanner.
+#[inline]
+pub(crate) fn utf8_lossy(raw: &[u8]) -> Cow<'_, str> {
+    std::str::from_utf8(raw).map_or_else(|_| String::from_utf8_lossy(raw), Cow::Borrowed)
 }
 
 /// Lightweight decoded metric datapoint extracted from an OTLP `ExportMetricsServiceRequest`.
@@ -1394,6 +1453,51 @@ pub(crate) fn extract_otlp_log_attributes(raw_log_record: &[u8]) -> Vec<(String,
     parse_otlp_kv_list(raw_log_record, 6)
 }
 
+/// First non-blank `hallow_event_id` / `event.id` attribute of a `LogRecord`, without copying
+/// the record's other attributes.
+pub(crate) fn find_otlp_log_event_id(raw_log_record: &[u8]) -> Option<String> {
+    let mut pos = 0usize;
+    while pos < raw_log_record.len() {
+        let (tag, n) = read_proto_varint(&raw_log_record[pos..])?;
+        pos += n;
+        let wt = (tag & 0x07) as u8;
+        if tag >> 3 == 6 && wt == 2 {
+            let (len, n) = read_proto_varint(&raw_log_record[pos..])?;
+            pos += n;
+            let end = pos.checked_add(usize::try_from(len).ok()?)?;
+            let kv = raw_log_record.get(pos..end)?;
+            pos = end;
+            if matches!(kv_key(kv), Some(b"hallow_event_id" | b"event.id"))
+                && let Some((_, val)) = parse_single_kv(kv)
+                && !val.trim().is_empty()
+            {
+                return Some(val);
+            }
+        } else {
+            pos = skip_proto(raw_log_record, pos, wt)?;
+        }
+    }
+    None
+}
+
+/// Borrow the key of an OTLP `KeyValue` message.
+fn kv_key(kv: &[u8]) -> Option<&[u8]> {
+    let mut key = None;
+    let mut pos = 0usize;
+    while pos < kv.len() {
+        let (tag, n) = read_proto_varint(&kv[pos..])?;
+        pos += n;
+        let wt = (tag & 0x07) as u8;
+        let next = skip_proto(kv, pos, wt)?;
+        if tag >> 3 == 1 && wt == 2 {
+            let (len, _) = read_proto_varint(&kv[pos..])?;
+            key = kv.get(next.checked_sub(usize::try_from(len).ok()?)?..next);
+        }
+        pos = next;
+    }
+    key
+}
+
 fn parse_otlp_kv_list(msg: &[u8], kv_field_num: u64) -> Vec<(String, String)> {
     let mut out = Vec::new();
     let mut pos = 0usize;
@@ -1445,7 +1549,7 @@ fn parse_single_kv(kv: &[u8]) -> Option<(String, String)> {
             let sub = kv.get(pos..pos.checked_add(len)?)?;
             pos += len;
             if fnum == 1 {
-                key = String::from_utf8_lossy(sub).into_owned();
+                key = utf8_lossy(sub).into_owned();
             } else {
                 val = parse_any_value_str(sub);
             }
@@ -1476,7 +1580,7 @@ fn parse_any_value_str(av: &[u8]) -> String {
                     if let Ok(len) = usize::try_from(len)
                         && let Some(s) = av.get(pos..pos.saturating_add(len))
                     {
-                        return String::from_utf8_lossy(s).into_owned();
+                        return utf8_lossy(s).into_owned();
                     }
                 }
                 break;
@@ -1556,23 +1660,48 @@ pub const fn severity_num_to_text(sev: u8) -> &'static str {
     }
 }
 
-/// Append a JSON-escaped quoted string literal to `out`.
+/// Append a JSON-escaped quoted string literal to `out`, copying each run of ordinary text in bulk.
 pub fn push_json_str(out: &mut String, s: &str) {
+    out.reserve(s.len() + 2);
     out.push('"');
-    for ch in s.chars() {
-        match ch {
-            '"' => out.push_str("\\\""),
-            '\\' => out.push_str("\\\\"),
-            '\n' => out.push_str("\\n"),
-            '\r' => out.push_str("\\r"),
-            '\t' => out.push_str("\\t"),
-            c if (c as u32) < 0x20 => {
-                let _ = write!(out, "\\u{:04x}", c as u32);
+    let mut rest = s;
+    while let Some(at) = find_json_escape(rest.as_bytes()) {
+        // Every escaped byte is ASCII, so `at` and `at + 1` are always char boundaries.
+        out.push_str(&rest[..at]);
+        match rest.as_bytes()[at] {
+            b'"' => out.push_str("\\\""),
+            b'\\' => out.push_str("\\\\"),
+            b'\n' => out.push_str("\\n"),
+            b'\r' => out.push_str("\\r"),
+            b'\t' => out.push_str("\\t"),
+            b => {
+                let _ = write!(out, "\\u{b:04x}");
             }
-            c => out.push(c),
         }
+        rest = &rest[at + 1..];
     }
+    out.push_str(rest);
     out.push('"');
+}
+
+/// Offset of the first byte JSON requires escaping. Checks 32 bytes at a time with branch-free
+/// arithmetic the compiler turns into SIMD on both x86-64 and ARM64.
+#[inline]
+fn find_json_escape(raw: &[u8]) -> Option<usize> {
+    let mut off = 0usize;
+    for chunk in raw.chunks_exact(32) {
+        let hits = chunk.iter().fold(0u8, |hits, &b| {
+            hits | u8::from(b < 0x20) | u8::from(b == b'"') | u8::from(b == b'\\')
+        });
+        if hits != 0 {
+            break;
+        }
+        off += 32;
+    }
+    raw[off..]
+        .iter()
+        .position(|&b| b < 0x20 || b == b'"' || b == b'\\')
+        .map(|p| off + p)
 }
 
 /// Pure-safe Snappy block encoder (spec-compliant literals + 4-byte hash-table LZ77 copies)
@@ -1639,6 +1768,99 @@ pub fn compress_outbound(mode: &str, raw: Bytes) -> (Bytes, Option<&'static str>
 mod tests {
     use super::*;
     use crate::sources::{OtlpLogBatchEncoder, OtlpMetricBatchEncoder};
+
+    /// The original one-character-at-a-time escaper, kept as the reference for bulk copying.
+    fn push_json_str_reference(out: &mut String, s: &str) {
+        out.push('"');
+        for ch in s.chars() {
+            match ch {
+                '"' => out.push_str("\\\""),
+                '\\' => out.push_str("\\\\"),
+                '\n' => out.push_str("\\n"),
+                '\r' => out.push_str("\\r"),
+                '\t' => out.push_str("\\t"),
+                c if (c as u32) < 0x20 => {
+                    let _ = write!(out, "\\u{:04x}", c as u32);
+                }
+                c => out.push(c),
+            }
+        }
+        out.push('"');
+    }
+
+    #[test]
+    fn bulk_json_escaping_matches_the_char_by_char_reference() {
+        let check = |s: &str| {
+            let (mut fast, mut slow) = (String::from("x"), String::from("x"));
+            push_json_str(&mut fast, s);
+            push_json_str_reference(&mut slow, s);
+            assert_eq!(fast, slow, "input {s:?}");
+        };
+        check("");
+        // Every ASCII byte plus multi-byte text, at every offset around the 32-byte block edge.
+        let specials: Vec<String> = (0u8..128)
+            .map(|b| char::from(b).to_string())
+            .chain(["é", "漢", "🦀", "\u{2028}", "\\\"\n"].map(str::to_owned))
+            .collect();
+        for special in &specials {
+            for before in [0usize, 1, 15, 30, 31, 32, 33, 63, 64, 65] {
+                for after in [0usize, 1, 31, 32, 40] {
+                    check(&format!(
+                        "{}{special}{}",
+                        "a".repeat(before),
+                        "é".repeat(after)
+                    ));
+                }
+            }
+        }
+        check(&"\"".repeat(100));
+        check(&"漢\n".repeat(100));
+    }
+
+    #[test]
+    fn utf8_lossy_and_event_id_lookup_match_the_general_paths() {
+        for raw in [
+            &b"plain"[..],
+            b"",
+            b"\xff\xfebad",
+            "h\u{e9}llo".as_bytes(),
+            b"cut \xe6\xbc",
+        ] {
+            assert_eq!(utf8_lossy(raw), String::from_utf8_lossy(raw));
+        }
+
+        let lookup = |attrs: &[(&[u8], &[u8])]| {
+            let mut enc = OtlpLogBatchEncoder::new("t");
+            enc.push_record(b"svc", 1, 9, b"INFO", b"body", attrs);
+            let (wire, _) = enc.finish().unwrap();
+            let mut found = None;
+            let _ = scan_export_logs_request(&wire, |rec| {
+                let general = extract_otlp_log_attributes(rec.raw_log_record)
+                    .into_iter()
+                    .find(|(k, v)| {
+                        (k == "hallow_event_id" || k == "event.id") && !v.trim().is_empty()
+                    })
+                    .map(|(_, v)| v);
+                found = find_otlp_log_event_id(rec.raw_log_record);
+                assert_eq!(found, general);
+            });
+            found
+        };
+        assert_eq!(lookup(&[]), None);
+        assert_eq!(lookup(&[(b"host", b"web-1")]), None);
+        assert_eq!(lookup(&[(b"event.id", b"  ")]), None);
+        assert_eq!(
+            lookup(&[
+                (b"host", b"w"),
+                (b"event.id", b" "),
+                (b"hallow_event_id", b"abc")
+            ]),
+            Some("abc".to_owned())
+        );
+        // Truncated or garbage records are ignored rather than misread.
+        assert_eq!(find_otlp_log_event_id(b"\x32\x7f\x0a"), None);
+        assert_eq!(find_otlp_log_event_id(b"\xff"), None);
+    }
 
     #[test]
     #[allow(clippy::too_many_lines)]
@@ -2230,7 +2452,7 @@ circuit_breaker_cooldown_ms = 2500
         let kafka = DestinationKind::Kafka.default_batch_limits();
         assert!(kafka.max_bytes < 1024 * 1024);
 
-        // Effective batch bytes must always clamp to max_queue_bytes so open batches never deadlock
+        // An open batch never keeps the whole queue
         let small_q = DestinationConfig {
             kind: DestinationKind::Clickhouse,
             max_queue_bytes: 256 * 1024,
@@ -2238,7 +2460,7 @@ circuit_breaker_cooldown_ms = 2500
         };
         let eff = small_q.effective_batch_limits();
         assert_eq!(eff.max_rows, 50_000);
-        assert_eq!(eff.max_bytes, 256 * 1024);
+        assert_eq!(eff.max_bytes, 128 * 1024);
         assert_eq!(eff.max_wait_ms, 1_000);
 
         // Explicit overrides honored

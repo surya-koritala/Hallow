@@ -8,13 +8,15 @@
 //! dropping cold archive batches.
 
 use crate::config::{ColdTapConfig, LogLevel};
+use crate::destinations::fields::next_field;
 use crate::destinations::push_json_str;
 use crate::obslog::RateLimitedLog;
 use crate::pii::{PiiCache, PiiFirewall};
 use crate::search_index::{BODY_TOKEN_FILTER_META_KEY, BodyTokenFilter, TrigramSet};
 use crate::wire::{
-    LogRecordView, SpanView, extract_resource_service_name, read_fixed64, read_len_delimited,
-    read_tag, read_varint, scan_export_logs_request, scan_export_trace_request, skip_field,
+    LogRecordView, SpanView, append_len_field, extract_resource_service_name, read_fixed64,
+    read_len_delimited, read_tag, read_varint, scan_export_logs_request, scan_export_trace_request,
+    skip_field,
 };
 use crate::word_index::{
     CHUNK_ROWS, WORD_INDEX_META_KEY, WordIndexBuilder, service_key, trace_id_key,
@@ -357,7 +359,22 @@ enum MetricDataKind {
     Summary,
 }
 
+/// A longer name, unit and description of a metric is archived with its first point only.
+const MAX_REPEATED_METRIC_HEAD: usize = 512;
+
 impl MetricDataKind {
+    /// What a field of an OTLP `Metric` has, if it is one with points.
+    const fn of(field: u32, wire: u8) -> Option<Self> {
+        match (field, wire) {
+            (5, WIRE_LEN) => Some(Self::Gauge),
+            (7, WIRE_LEN) => Some(Self::Sum),
+            (9, WIRE_LEN) => Some(Self::Histogram),
+            (10, WIRE_LEN) => Some(Self::ExpHistogram),
+            (11, WIRE_LEN) => Some(Self::Summary),
+            _ => None,
+        }
+    }
+
     const fn as_str(self) -> &'static str {
         match self {
             Self::Gauge => "gauge",
@@ -739,8 +756,11 @@ impl MetricArrowBatcher {
 
     fn push_metric_wire(&mut self, raw_metric: &[u8], service_name: &str, now: Instant) -> usize {
         let mut raw_name: &[u8] = &[];
+        // What the metric has besides its points.
+        let mut head = Vec::new();
         let mut pos = 0usize;
         while pos < raw_metric.len() {
+            let start = pos;
             let Ok((fnum, wt)) = read_tag(raw_metric, &mut pos) else {
                 return 0;
             };
@@ -751,6 +771,9 @@ impl MetricArrowBatcher {
                 raw_name = name_bytes;
             } else if skip_field(raw_metric, &mut pos, wt).is_err() {
                 return 0;
+            }
+            if MetricDataKind::of(fnum, wt).is_none() {
+                head.extend_from_slice(&raw_metric[start..pos]);
             }
         }
         let metric_name = std::str::from_utf8(raw_name)
@@ -764,24 +787,16 @@ impl MetricArrowBatcher {
             let Ok((fnum, wt)) = read_tag(raw_metric, &mut pos) else {
                 break;
             };
-            let kind = match (fnum, wt) {
-                (5, WIRE_LEN) => Some(MetricDataKind::Gauge),
-                (7, WIRE_LEN) => Some(MetricDataKind::Sum),
-                (9, WIRE_LEN) => Some(MetricDataKind::Histogram),
-                (10, WIRE_LEN) => Some(MetricDataKind::ExpHistogram),
-                (11, WIRE_LEN) => Some(MetricDataKind::Summary),
-                _ => None,
-            };
-            if let Some(data_kind) = kind {
+            if let Some(data_kind) = MetricDataKind::of(fnum, wt) {
                 let Ok(container) = read_len_delimited(raw_metric, &mut pos) else {
                     break;
                 };
                 pushed += self.push_metric_container(
                     container,
-                    data_kind,
+                    (fnum, data_kind),
                     service_name,
                     metric_name,
-                    raw_metric,
+                    &mut head,
                     now,
                 );
             } else if skip_field(raw_metric, &mut pos, wt).is_err() {
@@ -791,15 +806,30 @@ impl MetricArrowBatcher {
         pushed
     }
 
+    /// Append the points of a metric. The raw metric in each row has only the point of that row, since
+    /// a metric with many points would fill the memory with all of them in each. A long `head` is
+    /// only in the first row.
     fn push_metric_container(
         &mut self,
         container: &[u8],
-        kind: MetricDataKind,
+        (field, kind): (u32, MetricDataKind),
         service_name: &str,
         metric_name: &str,
-        raw_metric: &[u8],
+        head: &mut Vec<u8>,
         now: Instant,
     ) -> usize {
+        // What there is besides the points, such as whether a sum only grows.
+        let (mut about, mut raw, mut data) = (Vec::new(), Vec::new(), Vec::new());
+        let mut pos = 0usize;
+        loop {
+            let start = pos;
+            let Some((number, _)) = next_field(container, &mut pos) else {
+                break;
+            };
+            if number != 1 {
+                about.extend_from_slice(&container[start..pos]);
+            }
+        }
         let mut pushed = 0usize;
         let mut pos = 0usize;
         while pos < container.len() {
@@ -811,8 +841,18 @@ impl MetricArrowBatcher {
                     break;
                 };
                 if let Some(pt) = decode_metric_datapoint(dp_bytes, kind) {
-                    self.append_metric_point(service_name, metric_name, kind, &pt, raw_metric, now);
+                    raw.clear();
+                    raw.extend_from_slice(head);
+                    data.clear();
+                    data.extend_from_slice(&about);
+                    append_len_field(1, dp_bytes, &mut data);
+                    append_len_field(field, &data, &mut raw);
+                    self.append_metric_point(service_name, metric_name, kind, &pt, &raw, now);
                     pushed += 1;
+                    if head.len() + about.len() > MAX_REPEATED_METRIC_HEAD {
+                        head.clear();
+                        about.clear();
+                    }
                 }
             } else if skip_field(container, &mut pos, wt).is_err() {
                 break;
@@ -1666,7 +1706,10 @@ fn record_cold_drop(
 struct ColdBatchJob {
     kind: ColdSignalKind,
     wire_bytes: Bytes,
-    _permit: OwnedSemaphorePermit,
+    /// How many events it has, if that is known already.
+    count: Option<usize>,
+    is_masked: bool,
+    _permit: Option<OwnedSemaphorePermit>,
 }
 
 /// Cancel-safe two-phase reservation for atomic hot+cold admission.
@@ -1693,7 +1736,9 @@ impl ColdTapReservation {
         self.slot.send(ColdBatchJob {
             kind: self.kind,
             wire_bytes,
-            _permit: self.byte_permit,
+            count: None,
+            is_masked: false,
+            _permit: Some(self.byte_permit),
         });
     }
 }
@@ -1706,7 +1751,116 @@ pub struct ColdTapHandle {
     max_queue_bytes: usize,
     full_policy: ColdFullPolicy,
     spool_full: Arc<AtomicBool>,
+    archive_raw: bool,
     metrics: Arc<ColdTapMetrics>,
+}
+
+/// Where the direct path hands over logs for the archive. It does not keep the archive open.
+#[derive(Debug, Clone)]
+pub struct LogArchive {
+    tx: mpsc::WeakSender<ColdBatchJob>,
+    byte_budget: Arc<Semaphore>,
+    max_queue_bytes: usize,
+    full_policy: ColdFullPolicy,
+    spool_full: Arc<AtomicBool>,
+    archive_raw: bool,
+    metrics: Arc<ColdTapMetrics>,
+}
+
+impl LogArchive {
+    /// How often something that waits for room looks whether the archive has stopped.
+    const LOOK: Duration = Duration::from_millis(20);
+
+    /// Whether the archive wants logs that are not masked.
+    pub(crate) const fn is_raw(&self) -> bool {
+        self.archive_raw
+    }
+
+    fn cost(&self, bytes: usize) -> u32 {
+        u32::try_from(bytes.clamp(1, self.max_queue_bytes)).unwrap_or(u32::MAX)
+    }
+
+    /// Whether a request with `bytes` for the archive has to be refused.
+    pub(crate) fn would_refuse(&self, bytes: usize) -> bool {
+        self.full_policy == ColdFullPolicy::Block
+            && (self.spool_full.load(Ordering::Acquire)
+                || self.byte_budget.available_permits() < self.cost(bytes) as usize
+                || self.tx.upgrade().is_none_or(|tx| tx.capacity() == 0))
+    }
+
+    /// Hand over an OTLP batch of `count` logs. This waits for room, or counts them as dropped if
+    /// that is what `on_backpressure` says.
+    pub(crate) async fn send(&self, batch: Bytes, count: usize) {
+        let waits = self.full_policy == ColdFullPolicy::Block;
+        while self.spool_full.load(Ordering::Acquire) {
+            if !waits || self.tx.strong_count() == 0 {
+                return self.drop_logs(count, "spool_full");
+            }
+            tokio::time::sleep(Self::LOOK).await;
+        }
+        let budget = Arc::clone(&self.byte_budget);
+        let cost = self.cost(batch.len());
+        let permit = if waits {
+            let mut room = std::pin::pin!(budget.acquire_many_owned(cost));
+            loop {
+                match tokio::time::timeout(Self::LOOK, &mut room).await {
+                    Ok(permit) => break permit.ok(),
+                    Err(_) if self.tx.strong_count() == 0 => break None,
+                    Err(_) => {}
+                }
+            }
+        } else {
+            budget.try_acquire_many_owned(cost).ok()
+        };
+        if permit.is_none() {
+            return self.drop_logs(count, "queue_saturated");
+        }
+        let mut job = self.job(batch, count, permit);
+        while let Some(tx) = self.tx.upgrade() {
+            match tx.try_send(job) {
+                Ok(()) => return,
+                Err(mpsc::error::TrySendError::Full(back)) if waits => job = back,
+                Err(_) => break,
+            }
+            drop(tx);
+            tokio::time::sleep(Duration::from_millis(1)).await;
+        }
+        self.drop_logs(count, "queue_saturated");
+    }
+
+    /// Hand over a batch that cannot wait any longer, or count its logs as dropped.
+    pub(crate) fn send_now(&self, batch: Bytes, count: usize) {
+        let job = self.job(batch, count, None);
+        let sent = self.tx.upgrade().is_some_and(|tx| tx.try_send(job).is_ok());
+        if !sent {
+            self.drop_logs(count, "shutdown");
+        }
+    }
+
+    fn job(
+        &self,
+        batch: Bytes,
+        count: usize,
+        permit: Option<OwnedSemaphorePermit>,
+    ) -> ColdBatchJob {
+        ColdBatchJob {
+            kind: ColdSignalKind::Logs,
+            wire_bytes: batch,
+            count: Some(count),
+            is_masked: !self.archive_raw,
+            _permit: permit,
+        }
+    }
+
+    fn drop_logs(&self, count: usize, reason: &str) {
+        record_cold_drop(
+            &self.metrics,
+            ColdSignalKind::Logs,
+            count as u64,
+            true,
+            reason,
+        );
+    }
 }
 
 impl ColdTapHandle {
@@ -1798,6 +1952,19 @@ impl ColdTapHandle {
     pub fn metrics(&self) -> &Arc<ColdTapMetrics> {
         &self.metrics
     }
+
+    /// The part of the archive that takes logs from the direct path.
+    pub fn logs(&self) -> LogArchive {
+        LogArchive {
+            tx: self.tx.downgrade(),
+            byte_budget: Arc::clone(&self.byte_budget),
+            max_queue_bytes: self.max_queue_bytes,
+            full_policy: self.full_policy,
+            spool_full: Arc::clone(&self.spool_full),
+            archive_raw: self.archive_raw,
+            metrics: Arc::clone(&self.metrics),
+        }
+    }
 }
 
 /// Spawn the cold Arrow/Parquet archival worker backed by `object_store` (without PII watcher).
@@ -1820,33 +1987,6 @@ pub fn spawn_cold_tap_with_pii(
 ) -> Result<(ColdTapHandle, JoinHandle<()>), ColdTapError> {
     let (store, prefix) = build_object_store(&cfg)?;
     spawn_cold_tap_with_store_and_pii(cfg, store, prefix, pii_rx)
-}
-
-fn spawn_parquet_encoder_thread(
-    zstd_level: i32,
-) -> (
-    Option<mpsc::Sender<EncodeRequest>>,
-    Option<std::thread::JoinHandle<()>>,
-) {
-    let (enc_tx, mut enc_rx) = mpsc::channel::<EncodeRequest>(2);
-    let handle = std::thread::Builder::new()
-        .name("hallow-parquet-enc".to_owned())
-        .spawn(move || {
-            // Single dedicated encoder thread reuses one output buffer & allocator magazine,
-            // preventing multi-thread malloc arena fragmentation under sustained 24/7 flushes.
-            let mut scratch = Vec::with_capacity(4 * 1024 * 1024);
-            while let Some(req) = enc_rx.blocking_recv() {
-                let res = encode_parquet_zstd_into(&req.batch, zstd_level, &mut scratch)
-                    .map(|()| Bytes::copy_from_slice(&scratch));
-                drop(req.batch);
-                if scratch.capacity() > 16 * 1024 * 1024 {
-                    scratch.shrink_to(4 * 1024 * 1024);
-                }
-                let _ = req.reply.send(res);
-            }
-        })
-        .ok();
-    (handle.as_ref().map(|_| enc_tx), handle)
 }
 
 struct ColdPiiState {
@@ -1912,91 +2052,153 @@ impl ColdPiiState {
     }
 }
 
-struct ColdBatchers {
-    spans: SpanArrowBatcher,
-    logs: LogArrowBatcher,
-    metrics: MetricArrowBatcher,
+/// What makes Parquet files. Each one works on one file at a time.
+struct Encoder {
     pii: ColdPiiState,
+    zstd_level: i32,
+    scratch: Vec<u8>,
+}
+
+/// The events for one file.
+#[derive(Default)]
+struct Collected {
+    /// OTLP messages, and whether they are masked already.
+    parts: Vec<(Bytes, bool)>,
+    rows: usize,
+    /// About how large they are in memory as columns.
+    bytes: usize,
+    first_at: Option<Instant>,
+}
+
+struct EncodedFile {
+    parquet: Bytes,
+    rows: usize,
+    raw_bytes: u64,
+    partition_unix_ns: u64,
+}
+
+impl Encoder {
+    /// Make a file of the `collected` events, or nothing if there are none that can be read.
+    fn encode(
+        &mut self,
+        kind: ColdSignalKind,
+        collected: Collected,
+    ) -> Result<Option<EncodedFile>, ColdTapError> {
+        let Some(flushed) = self.build(kind, collected)? else {
+            return Ok(None);
+        };
+        encode_parquet_zstd_into(&flushed.batch, self.zstd_level, &mut self.scratch)?;
+        let parquet = Bytes::copy_from_slice(&self.scratch);
+        self.scratch.shrink_to(16 * 1024 * 1024);
+        Ok(Some(EncodedFile {
+            parquet,
+            rows: flushed.row_count,
+            raw_bytes: flushed.raw_wire_bytes,
+            partition_unix_ns: flushed.partition_unix_ns,
+        }))
+    }
+
+    fn build(
+        &mut self,
+        kind: ColdSignalKind,
+        collected: Collected,
+    ) -> Result<Option<FlushedSpanBatch>, ColdTapError> {
+        let (rows, bytes, now) = (collected.rows, collected.bytes, Instant::now());
+        // (each message is gone as soon as it is in the columns)
+        let each_part = |push: &mut dyn FnMut(&[u8])| {
+            for (wire, is_masked) in collected.parts {
+                if is_masked {
+                    push(&wire);
+                } else {
+                    push(&self.pii.mask_wire(kind, &wire));
+                }
+            }
+        };
+        match kind {
+            ColdSignalKind::Traces => {
+                let mut columns = SpanArrowBatcher::new(rows, bytes, Duration::ZERO);
+                each_part(&mut |wire| {
+                    let _ = scan_export_trace_request(wire, |span| {
+                        let _ = columns.push_span(&span, now);
+                    });
+                });
+                columns.finish_batch(unix_now_ns())
+            }
+            ColdSignalKind::Logs => {
+                let mut columns = LogArrowBatcher::new(rows, bytes, Duration::ZERO);
+                each_part(&mut |wire| {
+                    let _ = scan_export_logs_request(wire, |log| columns.push_log(&log, now));
+                });
+                columns.finish_batch(unix_now_ns())
+            }
+            ColdSignalKind::Metrics => {
+                let mut columns = MetricArrowBatcher::new(rows, bytes, Duration::ZERO);
+                each_part(&mut |wire| {
+                    columns.push_otlp_metrics_wire_at(wire, now);
+                });
+                columns.finish_batch(unix_now_ns())
+            }
+        }
+    }
+}
+
+/// Collects events until there are enough for a file.
+struct ColdBatchers {
+    signals: [(ColdSignalKind, Collected); 3],
+    max_rows: usize,
+    max_bytes: usize,
+    flush_interval: Duration,
 }
 
 impl ColdBatchers {
-    fn new(
-        max_rows: usize,
-        max_bytes: usize,
-        flush_dur: Duration,
-        archive_raw: bool,
-        pii_rx: Option<watch::Receiver<Arc<PiiFirewall>>>,
-    ) -> Self {
+    fn new(cfg: &ColdTapConfig) -> Self {
+        let kinds = [
+            ColdSignalKind::Traces,
+            ColdSignalKind::Logs,
+            ColdSignalKind::Metrics,
+        ];
         Self {
-            spans: SpanArrowBatcher::new(max_rows, max_bytes, flush_dur),
-            logs: LogArrowBatcher::new(max_rows, max_bytes, flush_dur),
-            metrics: MetricArrowBatcher::new(max_rows, max_bytes, flush_dur),
-            pii: ColdPiiState::new(archive_raw, pii_rx),
+            signals: kinds.map(|kind| (kind, Collected::default())),
+            max_rows: cfg.max_rows.max(1),
+            max_bytes: usize::try_from(cfg.max_bytes.as_u64()).unwrap_or(32 * 1024 * 1024),
+            flush_interval: cfg.flush_interval.as_duration(),
         }
     }
 
-    async fn ingest_job(&mut self, job: ColdBatchJob, ctx: &mut ColdFlushCtx, prefix: &str) {
-        let now = Instant::now();
-        let kind = job.kind;
-        let masked = self.pii.mask_wire(kind, &job.wire_bytes);
-        match kind {
-            ColdSignalKind::Traces => {
-                let _ = scan_export_trace_request(masked.as_ref(), |span| {
-                    let _ = self.spans.push_span(&span, now);
-                });
-                drop(masked);
-                drop(job);
-                if self.spans.should_flush(now)
-                    && let Ok(Some(flushed)) = self.spans.finish_batch(unix_now_ns())
-                {
-                    ctx.spawn_flush(flushed, ColdSignalKind::Traces, prefix)
-                        .await;
-                }
-            }
-            ColdSignalKind::Logs => {
-                let _ = scan_export_logs_request(masked.as_ref(), |log| {
-                    self.logs.push_log(&log, now);
-                });
-                drop(masked);
-                drop(job);
-                if self.logs.should_flush(now)
-                    && let Ok(Some(flushed)) = self.logs.finish_batch(unix_now_ns())
-                {
-                    ctx.spawn_flush(flushed, ColdSignalKind::Logs, prefix).await;
-                }
-            }
-            ColdSignalKind::Metrics => {
-                let _ = self.metrics.push_otlp_metrics_wire_at(masked.as_ref(), now);
-                drop(masked);
-                drop(job);
-                if self.metrics.should_flush(now)
-                    && let Ok(Some(flushed)) = self.metrics.finish_batch(unix_now_ns())
-                {
-                    ctx.spawn_flush(flushed, ColdSignalKind::Metrics, prefix)
-                        .await;
-                }
-            }
-        }
+    /// Take the events of a job. When there are enough for a file, they come back.
+    fn collect(&mut self, job: ColdBatchJob) -> Option<(ColdSignalKind, Collected)> {
+        let (_, collected) = self
+            .signals
+            .iter_mut()
+            .find(|(kind, _)| *kind == job.kind)?;
+        let count = || count_cold_wire_events(job.kind, &job.wire_bytes);
+        let rows = job
+            .count
+            .unwrap_or_else(|| usize::try_from(count()).unwrap_or(usize::MAX));
+        // (columns have the text of a log twice, once by itself and once in the whole log, and what
+        // the points of a metric have in common once for each)
+        let (row, copies) = match job.kind {
+            ColdSignalKind::Traces => (48, 1),
+            ColdSignalKind::Logs => (48, 2),
+            ColdSignalKind::Metrics => (48 + MAX_REPEATED_METRIC_HEAD / 2, 2),
+        };
+        collected.rows += rows;
+        collected.bytes += row * rows + copies * job.wire_bytes.len();
+        collected.first_at.get_or_insert_with(Instant::now);
+        collected.parts.push((job.wire_bytes, job.is_masked));
+        let is_full = collected.rows >= self.max_rows || collected.bytes >= self.max_bytes;
+        is_full.then(|| (job.kind, std::mem::take(collected)))
     }
 
-    async fn flush_due(&mut self, now: Instant, force: bool, ctx: &mut ColdFlushCtx, prefix: &str) {
-        if (force && self.spans.row_count() > 0 || self.spans.should_flush(now))
-            && let Ok(Some(flushed)) = self.spans.finish_batch(unix_now_ns())
-        {
-            ctx.spawn_flush(flushed, ColdSignalKind::Traces, prefix)
-                .await;
-        }
-        if (force && self.logs.row_count() > 0 || self.logs.should_flush(now))
-            && let Ok(Some(flushed)) = self.logs.finish_batch(unix_now_ns())
-        {
-            ctx.spawn_flush(flushed, ColdSignalKind::Logs, prefix).await;
-        }
-        if (force && !self.metrics.is_empty() || self.metrics.should_flush(now))
-            && let Ok(Some(flushed)) = self.metrics.finish_batch(unix_now_ns())
-        {
-            ctx.spawn_flush(flushed, ColdSignalKind::Metrics, prefix)
-                .await;
-        }
+    /// The events that have waited long enough, or `all` of them.
+    fn take_due(&mut self, all: bool) -> impl Iterator<Item = (ColdSignalKind, Collected)> {
+        let interval = self.flush_interval;
+        self.signals
+            .iter_mut()
+            .filter_map(move |(kind, collected)| {
+                let first_at = collected.first_at?;
+                (all || first_at.elapsed() >= interval).then(|| (*kind, std::mem::take(collected)))
+            })
     }
 }
 
@@ -2271,6 +2473,7 @@ pub fn spawn_cold_tap_with_store_and_pii(
     pii_rx: Option<watch::Receiver<Arc<PiiFirewall>>>,
 ) -> Result<(ColdTapHandle, JoinHandle<()>), ColdTapError> {
     let full_policy = ColdFullPolicy::from_str(&cfg.on_backpressure);
+    let archive_raw = cfg.archive_raw;
     let (tx, mut rx) = mpsc::channel::<ColdBatchJob>(cfg.queue_capacity.max(1));
     let max_queue_bytes = usize::try_from(cfg.max_queue_bytes.as_u64())
         .unwrap_or(32 * 1024 * 1024)
@@ -2298,30 +2501,37 @@ pub fn spawn_cold_tap_with_store_and_pii(
     };
 
     let handle = tokio::spawn(async move {
-        let max_bytes = usize::try_from(cfg.max_bytes.as_u64()).unwrap_or(32 * 1024 * 1024);
+        let mut batchers = ColdBatchers::new(&cfg);
         let flush_dur = cfg.flush_interval.as_duration();
-        let mut batchers =
-            ColdBatchers::new(cfg.max_rows, max_bytes, flush_dur, cfg.archive_raw, pii_rx);
         let mut tick = tokio::time::interval(
             (flush_dur / 4).clamp(Duration::from_millis(50), Duration::from_secs(1)),
         );
         tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
 
-        let (enc_tx, enc_thread) = spawn_parquet_encoder_thread(cfg.zstd_level);
+        let encoders = (0..std::thread::available_parallelism().map_or(1, usize::from))
+            .take(MAX_ENCODERS)
+            .map(|_| Encoder {
+                pii: ColdPiiState::new(cfg.archive_raw, pii_rx.clone()),
+                zstd_level: cfg.zstd_level,
+                scratch: Vec::new(),
+            });
+        let encoders: Vec<_> = encoders.collect();
         let (shutdown_tx, shutdown_rx) = watch::channel(false);
 
         let mut ctx = ColdFlushCtx {
             store: Arc::clone(&store),
             node_id: cfg.node_id,
-            zstd_level: cfg.zstd_level,
+            prefix,
             max_retries: cfg.max_retries,
             full_policy,
             seq: 0,
-            in_flight_sem: Arc::new(Semaphore::new(2)),
+            free_encoders: Arc::new(Semaphore::new(encoders.len())),
+            encoders: Arc::new(Mutex::new(encoders)),
+            uploads: Arc::new(Semaphore::new(MAX_UPLOADS)),
             in_flight_tasks: Vec::new(),
-            enc_tx,
             spool: spool.clone(),
             spool_full: Arc::clone(&task_spool_full),
+            shutdown_tx,
             shutdown_rx,
             metrics: task_metrics,
         };
@@ -2334,10 +2544,14 @@ pub fn spawn_cold_tap_with_store_and_pii(
             tokio::select! {
                 maybe_job = rx.recv() => {
                     let Some(job) = maybe_job else { break };
-                    batchers.ingest_job(job, &mut ctx, &prefix).await;
+                    if let Some((kind, collected)) = batchers.collect(job) {
+                        ctx.spawn_flush(kind, collected, &rx).await;
+                    }
                 }
                 _ = tick.tick() => {
-                    batchers.flush_due(Instant::now(), false, &mut ctx, &prefix).await;
+                    for (kind, collected) in batchers.take_due(false) {
+                        ctx.spawn_flush(kind, collected, &rx).await;
+                    }
                     if let Some(ref sp) = spool {
                         drain_spool_once(sp, &store, &ctx.metrics, &task_spool_full).await;
                     }
@@ -2347,19 +2561,15 @@ pub fn spawn_cold_tap_with_store_and_pii(
 
         // Ingress channel closed: notify persistent upload retries so graceful shutdown completes
         // cleanly after final retries / spooling rather than blocking forever.
-        let _ = shutdown_tx.send(true);
-        batchers
-            .flush_due(Instant::now(), true, &mut ctx, &prefix)
-            .await;
+        let _ = ctx.shutdown_tx.send(true);
+        for (kind, collected) in batchers.take_due(true) {
+            ctx.spawn_flush(kind, collected, &rx).await;
+        }
         for t in ctx.in_flight_tasks {
             let _ = t.await;
         }
         if let Some(ref sp) = spool {
             drain_spool_once(sp, &store, &ctx.metrics, &task_spool_full).await;
-        }
-        drop(ctx.enc_tx.take());
-        if let Some(th) = enc_thread {
-            let _ = th.join();
         }
     });
 
@@ -2370,90 +2580,110 @@ pub fn spawn_cold_tap_with_store_and_pii(
             max_queue_bytes,
             full_policy,
             spool_full,
+            archive_raw,
             metrics,
         },
         handle,
     ))
 }
 
-struct EncodeRequest {
-    batch: RecordBatch,
-    reply: tokio::sync::oneshot::Sender<Result<Bytes, ColdTapError>>,
-}
+/// At most this many files are made at the same time, and one for each core.
+const MAX_ENCODERS: usize = 8;
+/// At most this many files are uploaded at the same time.
+const MAX_UPLOADS: usize = 8;
 
 struct ColdFlushCtx {
     store: Arc<dyn ObjectStore>,
     node_id: String,
-    zstd_level: i32,
+    prefix: String,
     max_retries: u32,
     full_policy: ColdFullPolicy,
     seq: u64,
-    in_flight_sem: Arc<Semaphore>,
+    free_encoders: Arc<Semaphore>,
+    encoders: Arc<Mutex<Vec<Encoder>>>,
+    uploads: Arc<Semaphore>,
     in_flight_tasks: Vec<JoinHandle<()>>,
-    enc_tx: Option<mpsc::Sender<EncodeRequest>>,
     spool: Option<Arc<Mutex<ColdUploadSpool>>>,
     spool_full: Arc<AtomicBool>,
+    shutdown_tx: watch::Sender<bool>,
     shutdown_rx: watch::Receiver<bool>,
     metrics: Arc<ColdTapMetrics>,
 }
 
 impl ColdFlushCtx {
+    /// Wait until an encoder is free. They may all wait for uploads that fail until the archive
+    /// stops, so this also looks whether there can be more `jobs`.
+    async fn free_encoder(
+        &self,
+        jobs: &mpsc::Receiver<ColdBatchJob>,
+    ) -> Option<OwnedSemaphorePermit> {
+        let mut permit = std::pin::pin!(Arc::clone(&self.free_encoders).acquire_owned());
+        loop {
+            match tokio::time::timeout(Duration::from_millis(100), &mut permit).await {
+                Ok(permit) => return permit.ok(),
+                Err(_) if jobs.is_closed() => {
+                    let _ = self.shutdown_tx.send(true);
+                }
+                Err(_) => {}
+            }
+        }
+    }
+
+    /// Make a file of the `collected` events and store it, in a task of its own.
     #[allow(clippy::too_many_lines)]
-    async fn spawn_flush(&mut self, flushed: FlushedSpanBatch, kind: ColdSignalKind, prefix: &str) {
-        let now_unix_ns = unix_now_ns();
+    async fn spawn_flush(
+        &mut self,
+        kind: ColdSignalKind,
+        collected: Collected,
+        jobs: &mpsc::Receiver<ColdBatchJob>,
+    ) {
         self.in_flight_tasks.retain(|h| !h.is_finished());
-        let Ok(permit) = Arc::clone(&self.in_flight_sem).acquire_owned().await else {
+        let Some(permit) = self.free_encoder(jobs).await else {
             return;
         };
 
         self.seq = self.seq.saturating_add(1);
         let my_seq = self.seq;
         let signal_dir = kind.as_str();
-        let key = format_signal_partition_key(
-            prefix,
-            signal_dir,
-            &self.node_id,
-            flushed.partition_unix_ns,
-            now_unix_ns / 1_000_000,
-            my_seq,
-        );
+        let (prefix, node_id) = (self.prefix.clone(), self.node_id.clone());
         let store = Arc::clone(&self.store);
         let metrics = Arc::clone(&self.metrics);
-        let zstd_level = self.zstd_level;
         let max_retries = self.max_retries;
         let full_policy = self.full_policy;
-        let enc_tx = self.enc_tx.clone();
+        let (encoders, uploads) = (Arc::clone(&self.encoders), Arc::clone(&self.uploads));
         let spool = self.spool.clone();
         let spool_full = Arc::clone(&self.spool_full);
         let mut shutdown_rx = self.shutdown_rx.clone();
 
         self.in_flight_tasks.push(tokio::spawn(async move {
-            let _permit = permit;
-            let row_count = flushed.row_count;
-            let raw_wire_bytes = flushed.raw_wire_bytes;
-            let batch = flushed.batch;
-            let encoded_res = if let Some(tx) = enc_tx {
-                let (reply_tx, reply_rx) = tokio::sync::oneshot::channel();
-                if tx
-                    .send(EncodeRequest {
-                        batch,
-                        reply: reply_tx,
-                    })
-                    .await
-                    .is_ok()
-                {
-                    reply_rx.await.ok()
-                } else {
-                    None
+            let rows = collected.rows;
+            let encoded = tokio::task::spawn_blocking(move || {
+                let mut encoder = encoders.lock().ok()?.pop()?;
+                let made = encoder.encode(kind, collected);
+                encoders.lock().ok()?.push(encoder);
+                Some(made)
+            });
+            let file = match encoded.await {
+                Ok(Some(Ok(Some(file)))) => file,
+                Ok(Some(Ok(None))) => return,
+                _ => {
+                    metrics.failed_flushes.fetch_add(1, Ordering::Relaxed);
+                    record_cold_drop(&metrics, kind, rows as u64, false, "parquet_encode");
+                    return;
                 }
-            } else {
-                encode_parquet_zstd(&batch, zstd_level).ok().map(Ok)
             };
-            let Some(Ok(parquet_bytes)) = encoded_res else {
-                metrics.failed_flushes.fetch_add(1, Ordering::Relaxed);
-                record_cold_drop(&metrics, kind, row_count as u64, false, "parquet_encode");
-                return;
-            };
+            let _upload = uploads.acquire_owned().await;
+            drop(permit);
+            let (parquet_bytes, row_count, raw_wire_bytes) =
+                (file.parquet, file.rows, file.raw_bytes);
+            let key = format_signal_partition_key(
+                &prefix,
+                signal_dir,
+                &node_id,
+                file.partition_unix_ns,
+                unix_now_ns() / 1_000_000,
+                my_seq,
+            );
 
             let obj_path = ObjPath::from(key.clone());
             let pq_len = parquet_bytes.len() as u64;
@@ -2668,7 +2898,7 @@ fn unix_now_ns() -> u64 {
 mod tests {
     use super::*;
     use crate::config::{ByteSize, HumanDuration};
-    use crate::wire::{STATUS_ERROR, append_len_field, encode_varint};
+    use crate::wire::{STATUS_ERROR, encode_varint};
     use arrow_array::cast::AsArray;
     use arrow_array::{Array, BinaryArray, Float64Array, StringArray};
     use opentelemetry_proto::tonic::collector::metrics::v1::ExportMetricsServiceRequest;
@@ -3136,6 +3366,44 @@ mod tests {
         vals.value(key).to_owned()
     }
 
+    fn times<P>(points: &[P], time: impl Fn(&P) -> u64) -> Vec<u64> {
+        points.iter().map(time).collect()
+    }
+
+    /// Each row had the whole metric, so that a message of 1 MB took many GB.
+    #[test]
+    fn a_metric_with_many_points_stays_about_as_large_as_it_is() {
+        const POINTS: usize = 40_000;
+        for (description, max) in [(10, 100), (100_000, 60)] {
+            let mut points = Vec::new();
+            for time in 1..=POINTS as u64 {
+                let point = [&[3 << 3 | 1], &time.to_le_bytes()[..]].concat();
+                append_len_field(1, &point, &mut points);
+            }
+            let mut metric = Vec::new();
+            append_len_field(1, b"cpu", &mut metric);
+            append_len_field(2, "d".repeat(description).as_bytes(), &mut metric);
+            append_len_field(5, &points, &mut metric);
+            let mut request = metric;
+            for field in [2, 2, 1] {
+                let mut outer = Vec::new();
+                append_len_field(field, &request, &mut outer);
+                request = outer;
+            }
+            let mut batcher = MetricArrowBatcher::new(POINTS, 1024, Duration::from_secs(5));
+            assert_eq!(batcher.push_otlp_metrics_wire(&request), POINTS);
+            let (batch, _) = batcher.finish().unwrap().unwrap();
+            let raw = batch.column_by_name("raw_otlp_metric").unwrap();
+            let raw = raw.as_binary::<i32>();
+            let first = Metric::decode(raw.value(0)).unwrap();
+            assert_eq!(
+                (first.name.as_str(), first.description.len()),
+                ("cpu", description)
+            );
+            assert!(raw.value_data().len() < description + POINTS * max);
+        }
+    }
+
     #[test]
     #[allow(clippy::too_many_lines)]
     fn metric_arrow_batcher_all_types_labels_and_zstd_parquet_roundtrip() {
@@ -3219,6 +3487,21 @@ mod tests {
             // Encoded OTLP Metric protobuf bytes must decode cleanly back to original Metric!
             let decoded_metric = Metric::decode(raw_col.value(i)).unwrap();
             assert_eq!(decoded_metric.name, *mname);
+            // (with the point of this row only)
+            let points: Vec<u64> = match decoded_metric.data.unwrap() {
+                metric::Data::Gauge(data) => times(&data.data_points, |p| p.time_unix_nano),
+                metric::Data::Sum(data) => {
+                    assert_eq!(data.aggregation_temporality, 2);
+                    times(&data.data_points, |p| p.time_unix_nano)
+                }
+                metric::Data::Histogram(data) => times(&data.data_points, |p| p.time_unix_nano),
+                metric::Data::ExponentialHistogram(data) => {
+                    times(&data.data_points, |p| p.time_unix_nano)
+                }
+                metric::Data::Summary(data) => times(&data.data_points, |p| p.time_unix_nano),
+            };
+            // (a point may only have the time when it started)
+            assert!(points == [*exp_ts] || points == [0], "{points:?}");
         }
 
         // Verify JSON escaping & scalar AnyValue encoding in labels_json

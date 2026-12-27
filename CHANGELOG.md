@@ -3,6 +3,14 @@
 All notable changes to **Hallow** are documented in this file.
 
 ## [Unreleased]
+### Changed (License)
+- **New license terms (`LICENSE`):** Hallow now uses a modified Apache License 2.0. It stays free, including in production, for companies with yearly revenue of US $10M or less. Companies above that need a commercial license. Versions already published under Apache 2.0 (`v0.27.0` and earlier) stay under Apache 2.0.
+
+### Changed (Web Console)
+- **New design (`ui/`):** Every page is restyled, with light and dark themes and a phone layout. Wording is plainer, connections show each company's own logo (sources in `ui/src/logos/SOURCES.md`), and the fonts are built in, so the console makes no request to an outside server.
+- **New Overview page:** Received and sent totals, what was removed, a live chart, destinations and machines.
+- **Corrected savings numbers (`src/control/packs.rs`, `src/server.rs`):** "Removed before sending" now counts received minus sent events; the old number also counted folded lines and dropped traces and read too high. Pack savings now equal what each pack does to its own sample logs, and a test fails if they drift. The old pack figures were not measured.
+
 ### Performance (Archive Search)
 - **Search for a word (`word` in the API and in queries, `src/word_index.rs`):** Every new log archive file has a small index of the words, trace IDs and service names in it, about 4% of the file. A search for a word, an ID or a trace reads only the few places that can have it. Older files are still searched in full.
 - **Faster listing and reading from S3, GCS and Azure (`src/search.rs`):** A small archive is listed with one request, folders of a large one are listed at the same time, and connections stay open between searches. `search.max_concurrent_requests` is now 128 by default (was 16).
@@ -15,15 +23,81 @@ All notable changes to **Hallow** are documented in this file.
 ### Security & Durability (Release Note for `v0.27.0` and Earlier Cold Archives)
 > **Action Required for Existing Cold Archive Users:** Cold Parquet archives written by Hallow `v0.27.0` and earlier may contain **unmasked PII/raw data** even when `[pii] enabled = true` was configured, because `cold_tap` previously enqueued raw payloads before `[pii]` redaction ran. Operators who enabled `[cold_tap]` with `[pii]` on `v0.27.0` or earlier should **review or delete previously written Parquet archive files**.
 
+### Security (Steps After `unwind`)
+> **Action required if you use `unwind`:** In `v0.13.0` to `v0.27.0`, steps placed after an `unwind` step, and the routes after it, ran only on the first list item. The other items were sent without them, so fields meant to be removed and personal data meant to be masked could reach your destinations. Check what those destinations stored.
+
+- **Every item gets the remaining steps (`src/pipeline.rs`):** Each event made by `unwind` now runs the rest of its route and the routes after it, and is kept or dropped by itself. Stateful steps such as `window_aggregate` and `correlate` now count every item. One log can become at most 4,097 logs and about 64 MB, also with several `unwind` steps. What is over the size is dropped, never sent without its steps, counted and logged (`unwind_too_large`).
+
 ### Fixed (`cold_tap` Archive Masking, Backpressure & Upload Durability — Refs #35)
 - **Archive PII Masking by Default (`src/cold.rs`, `src/pii.rs`, `src/server.rs`, `src/config.rs`):** Cold archival now masks PII across logs, traces, and metrics (including `raw_otlp_*` columns) across every ingest path by default (`cold_tap.archive_raw = false`), tracking live `POST /-/reload` PII updates. Explicit opt-in `cold_tap.archive_raw = true` logs a `cold_tap_archive_raw_enabled` startup warning.
 - **Backpressure, Event-Level Drop Accounting & No Double-Archiving (`src/cold.rs`, `src/server.rs`):** Added `cold_tap.on_backpressure = "block" | "drop"` (default `"block"`). `"block"` uses atomic two-phase hot+cold reservation across traces, logs, and metrics so saturated cold queues push back (`429`/`RESOURCE_EXHAUSTED`) and hot-rejected retries (including metrics) are never archived twice, while clamping single-payload byte cost to `max_queue_bytes` so an oversized valid payload is never rejected forever. `"drop"` logs rate-limited `cold_tap_events_dropped` errors and counts exact lost events in `hallow_cold_tap_dropped_events_total`.
 - **Remote Upload Failure Durability (`src/cold.rs`, `src/config.rs`):** Added bounded local disk spooling (`cold_tap.spool_dir` / `cold_tap.spool_max_bytes`) that fails startup cleanly if `spool_dir` cannot be created/written, persists failed S3/GCS/Azure Parquet uploads, counts and logs unreadable spool files (`hallow_cold_tap_spool_read_errors_total` + `hallow_cold_tap_dropped_events_total`), and replays automatically on tick and restart. Documented that `"block"` mode without `spool_dir` means an S3/GCS/Azure outage pushes back on **all ingestion** until object storage recovers.
 
+### Fixed (Masking Speed on Crafted Logs)
+- **No more very slow masking (`src/pii.rs`):** A long log that repeated text such as `123-45-6789.` or `.eyJ` thousands of times could keep a CPU core busy for seconds. Each masking rule now remembers its own next match, so the time grows only with the length of the log. What gets masked is the same as before.
+
+### Fixed (Plain-Text Logs in Pipelines)
+- **Plain-text logs no longer become `{}` (`src/pipeline.rs`):** `parse_json` followed by `serialize_json` (or `parse_kv` and `serialize_kv`) replaced a log that was not JSON with an empty record. The text is now kept when no step could read any fields from it. It is not kept when it is broken JSON or XML, or when a later step removes or rewrites a field it may contain; those logs go out as before.
+
+### Changed (Which Logs Are Folded Together)
+- **Ids inside words (`src/logs.rs`):** Logs that differ only in a number or hex id inside a word, such as `/users/17` and `/users/18`, `req-7efd633da7` or `HTTP/1.1`, are now one kind. Near the start of a log each of them was a kind of its own, so such logs were not folded at all.
+- **JSON logs (`src/logs.rs`):** JSON logs with a message field (`msg`, `message`, `event`, `error`, `err`, `log`, `text`, `@m` or `@mt`) are one kind when the message, the level, the outcome (`status`, `status_code`, `code`, `outcome`, `result`, `action`) and the names of the fields are the same. The other values do not matter, except `true` and `false`. Before, logs with different messages could be folded into one when the message was not among the first three fields.
+- **New `hallow.template_id` values:** The ids of the kinds are different from those of older versions.
+
+### Fixed (Folding of Long Logs)
+- **The "repeated N times" record of a long log is valid again (`src/logs.rs`):** With log folding on, the sample kept for that record was cut at 2,048 bytes in the middle of its data, so destinations could refuse or misread the batch it was in. Now a long sample keeps the fields that fit and a shortened text.
+
 ### Fixed (Benchmark Reporting Corrections)
 - **Clarified `v0.15.0` Mixed-Pipeline Shootout Metrics (`benchmarks/results/v0.15-aws-mixed-shootout.md`, `README.md`, `docs-site/`):** Relabeled `2.53M ev/s` (and `3.2×` vs Vector / `13.3×` vs Cribl) as **ingest speed on a 1M-event burst (~160 B avg input)** rather than sustained end-to-end throughput (`T1` was recorded before sink delivery confirmation, and Hallow's run lasted `395 ms`). Removed calculated output rates (`5.06M`, `4.95M`, `1.57M`, `371k ev/s`) that were never timed. Documented that `max_queue_bytes` was `32 MiB` per destination in Workload A (`8 MiB` was Workload B), that `src/bench.rs` did not decode `RowBinary` rows, that Hallow sent `RowBinary` while Vector/Cribl sent JSON, and that Cribl only masked `_raw`. Corrected `$/TB` to use actual measured input bytes (`162.28 MB` = `162.28 B/event` instead of `175.3 MB` outgoing HEC JSON): **`$0.20/TB`** Hallow, **`$0.63/TB`** Vector, **`$2.67/TB`** Cribl (all labeled ingest-based pending new sustained delivered benchmarks).
 - **Clarified `v0.19.0` Ceiling B Test Receiver (`benchmarks/results/v0.19-scale-and-chaos-proof.md`, `docs-site/`):** Documented that the `2.23M ev/s` Ceiling B run sent ClickHouse `RowBinary` wire format to a multi-threaded C HTTP/1.1 test server (`fast_http_sink`) rather than a real ClickHouse database instance, and removed "zero mocks" from Section 1 (real ClickHouse `25.1` database verification remains in Section 3).
 - **Added Sizing Calculator Warning (`docs-site/src/pages/SizingCalculatorPage.tsx`):** Added an explicit warning that current vCPU and ingest-based `$/TB` sizing estimates derive from the `v0.15.0` 1M-event ingest burst (~160 B events) and will be updated to sustained `delivered_eps` after the new multi-size benchmark suite runs.
+
+### Fixed (Logs from Files and Kubernetes)
+- **Rotated and deleted files are read to their end (`src/sources/tail.rs`):** When a log file was rotated or deleted, lines that had not been read yet were lost, also when that happened while Hallow was stopped. A renamed file could be sent twice.
+- **A full queue no longer drops logs from files:** The reader now waits until there is room, and the logs stay in the file until then.
+- **Very long lines:** A line of more than 1 MB stopped its file for good. It is now sent in parts.
+- **Reload:** After a change to `[sources.files]`, some logs could be sent twice, and without a `checkpoint_path` all files were read again. The new settings now go on where the old ones stopped.
+
+### Fixed (Masking in JSON Logs)
+- **Values right after a JSON escape are masked (`src/pii.rs`):** In a JSON log, a card number, key or other value directly after `\n`, `\t` or an escape such as `\u003c` was not masked. An e-mail address there was masked together with the letter of the escape, which left JSON that cannot be read.
+- **Names and numbers inside lists and maps (`src/pii.rs`):** In OTLP resource attributes, only the text values inside a list or map were masked. Names and numbers there are now masked too.
+- **Severity text and scope of OpenTelemetry logs (`src/pii.rs`, `src/server.rs`):** The severity text, and the name, version and attributes of the scope, were not masked in logs. They are now.
+
+### Fixed (Speed With the Default `[hot_export]`)
+- **An endpoint where nothing runs no longer slows all logs down (`src/exporter.rs`):** `[hot_export]` is on by default and sends to `http://127.0.0.1:4319`. With nothing there, every log waited for its retries, also logs for your destinations. Now logs that also go to a destination do not wait for the default endpoint until something has answered there once, and a warning (`hot_export_no_answer`) says so. If you change any setting under `[hot_export]`, it works as before.
+
+### Fixed (Archive)
+- **Metrics with many points (`src/cold.rs`):** Each row of an archived metric had the whole metric with all its points, so one large message could fill the memory and stop Hallow. `raw_otlp_metric` now has the metric with the point of its row. A name, unit and description of more than 512 bytes together are only in the first row.
+- **Shutdown while uploads fail:** Without `spool_dir` and with `on_backpressure = "block"`, Hallow could hang at shutdown when the storage did not answer.
+
+### Fixed (Fields of a Log)
+- **Splunk, ClickHouse and webhooks now get all fields of a log:** Only time, severity, service and text were sent. The host, file, pod, trace ids, all other fields, and the count of folded logs (`hallow.dedup.count`) were lost without a warning.
+  - `splunk_hec`: in `fields`, and the host also in `host`.
+  - `webhook`: in a new JSON member, `attributes`.
+  - `clickhouse`: in a `Map(String, String)` column. Add it to your table and set `attributes_field` to its name. Until then nothing changes, and a warning (`dest_fields_not_sent`) is logged at startup.
+  - `attributes_field` changes the name for `webhook` and `clickhouse`. `attributes_field = ""` turns the fields off.
+- **Fields sent to Splunk HEC input are kept:** The `fields` of an event were ignored.
+- **Masking covers resource fields:** Fields that belong to the sender and not to one log (OTLP resource attributes, such as `host.name`) were not masked.
+- **Splitting a large batch keeps all fields:** When a batch was too large for a destination and was cut in two, the logs lost their fields.
+
+### Fixed (Compressed Input)
+- **Gzip input with several parts:** Only the first part of a gzip body or file was read when it had several, and the rest was lost without an error. All parts are now read.
+
+### Performance
+- **Fewer, larger inserts with `wal_mode = "always"`:** Batches that always go to disk first are now collected there up to `batch_max_rows`, `batch_max_bytes` or `batch_max_wait_ms`. They were sent every 150 ms before.
+- **Faster event ids for Splunk (`src/destinations/http_sinks.rs`):** `hallow_event_id` is now the id of the batch, the place in it and a check of the time, not a SHA-256 of each log. Retries and replays still give a log the same id, and what a log says cannot make two ids equal. A batch that an older version wrote to disk and this one sends gets new ids.
+- **Faster logs from files and Kubernetes (`src/sources/tail.rs`):** Files now use the direct log path too, with several threads for one large file.
+- **Direct log path (`src/direct_path.rs`, `src/byte_marks.rs`, `[logs] direct_path`):** Logs from syslog, OTLP and Splunk HEC are now read, masked and written in one pass when every active feature supports it. The output is byte for byte the same as before. It is on by default and used when pipelines have no `suppress`, `aggregate_metric`, `window_aggregate` or `correlate` step, and logs go to `[cold_tap]`, to `[hot_export]` or to `webhook`, `splunk_hec`, `otlp_http` or `clickhouse` (`json_each_row` or `row_binary`) destinations. Set `direct_path = false` to turn it off.
+- **OTLP output of the direct path:** Logs that came as OTLP keep everything they came with, also when they are masked: numbers, lists and maps stay what they are, and a missing time or severity stays missing. A route with `match_service` now decides for each log. On the standard path the first log of a batch decides for all of them.
+- **Faster archive (`src/cold.rs`):** Archive files are now made on all cores, and several are uploaded at the same time. Before, one thread did all of it and slowed down every log.
+- **Small batches are sent together:** Batches of the direct path that are smaller than 64 KB, and all batches for ClickHouse, are joined up to `batch_max_rows`, `batch_max_bytes` and `batch_max_wait_ms`, also when the disk buffer empties.
+- **A small `max_queue_bytes` no longer slows sending:** An open batch could fill the whole queue and then waited for `batch_max_wait_ms`. It now uses at most half of the queue.
+- **Batches kept on disk by the direct path** are stored already encoded, without the address of the destination. Older versions cannot read them, so let the disk buffer empty and replay the dead letter store before going back to an older version. Do the same before you change the `kind` of a destination.
+- **Faster masking (`src/pii.rs`):** All built-in detectors now look for candidates in one pass, and card numbers and e-mail addresses are checked before the regex runs. This speeds up every path, not only the direct one.
+- **Faster on many cores (`src/pii.rs`, `src/pipeline.rs`):** Masking and pipelines added to shared counters for every log, so the cores waited for each other. They now count per batch.
+- **Faster Splunk HEC input (`src/sources/mod.rs`):** Each event is read once instead of three times on the direct path, and text without escapes is not copied.
+- **Less memory (`Cargo.toml`):** The memory allocator no longer asks Linux for huge pages. Set `MIMALLOC_ALLOW_THP=1` to get them back.
+- **Faster JSON output (`src/destinations/mod.rs`, `src/destinations/http_sinks.rs`):** Ordinary text is copied in blocks instead of one character at a time when writing JSON. On the 2-core syslog test this delivers 978k logs/s at 160 B (was 869k), 600k at 1 KB (was 331k) and 286k at 3 KB (was 134k). Output bytes are unchanged.
 
 ## [0.27.0] - 2026-12-26
 ### Added

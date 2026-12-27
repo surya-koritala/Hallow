@@ -10681,6 +10681,7 @@ mod tests {
                         raw_resource: b"",
                         raw_scope: b"",
                         raw_log_record: b"",
+                        raw_attributes: b"",
                     },
                     Instant::now(),
                 );

@@ -13,6 +13,7 @@ import {
   type SearchReport,
   type SearchTimechartBucket,
 } from '../api';
+import { niceMax } from './OverviewView';
 import { CopyButton, JsonCodeView, StructuredTailSummary } from '../components/CodeView';
 
 const CONDITION_OP_SYMBOLS: Record<ColdAlertRule['condition_op'], string> = {
@@ -30,13 +31,13 @@ function alertStatusMeta(status: ColdAlertRule['last_status']): {
 } {
   switch (status) {
     case 'firing':
-      return { cls: 'tag tag-danger', label: 'FIRING', glyph: '●' };
+      return { cls: 'tag tag-danger', label: 'Alerting', glyph: '●' };
     case 'ok':
       return { cls: 'tag tag-ok', label: 'OK', glyph: '●' };
     case 'error':
-      return { cls: 'tag tag-warn', label: 'ERROR', glyph: '▲' };
+      return { cls: 'tag tag-warn', label: 'Error', glyph: '▲' };
     default:
-      return { cls: 'tag', label: 'PENDING', glyph: '○' };
+      return { cls: 'tag', label: 'Not run yet', glyph: '○' };
   }
 }
 
@@ -127,27 +128,27 @@ interface QueryPreset {
 const PIPE_PRESETS: readonly QueryPreset[] = [
   {
     id: 'stats_p95',
-    label: 'Stats + p95 by Service',
+    label: 'Slowest services',
     signal: 'traces',
     query:
       'signal=traces | stats count(), avg(duration_ms), p95(duration_ms) by service | sort -count | limit 20',
   },
   {
     id: 'timechart_1m',
-    label: 'Timechart 1m',
+    label: 'Logs per minute',
     signal: 'logs',
     query: '| timechart span=1m count() by service',
   },
   {
     id: 'error_spike',
-    label: 'Error Spike',
+    label: 'Errors by service',
     signal: 'logs',
     query:
       'severity>=ERROR | timechart span=1m count() by service | stats count() by service | sort -count | limit 20',
   },
   {
     id: 'metrics_avg',
-    label: 'Metrics Avg',
+    label: 'Metric averages',
     signal: 'metrics',
     query:
       'signal=metrics | stats count(), avg(metric_value), max(metric_value) by metric | sort -avg_metric_value | limit 20',
@@ -162,7 +163,6 @@ const SERIES_COLORS = [
   'var(--series-4)',
   'var(--series-5)',
   'var(--series-6)',
-  'var(--series-7)',
 ] as const;
 
 function fmtStatValue(v: number): string {
@@ -223,7 +223,7 @@ export default function SearchView(props: SearchViewProps) {
   let saveNameInputRef: HTMLInputElement | undefined;
   let saveTriggerBtnRef: HTMLButtonElement | undefined;
 
-  // Scheduled Cold-Lake Alerts state
+  // Alerts on stored logs state
   const [alertRules, setAlertRules] = createSignal<ColdAlertRule[]>([]);
   const [alertsLoading, setAlertsLoading] = createSignal(false);
   const [alertsLoadError, setAlertsLoadError] = createSignal<string | null>(null);
@@ -443,41 +443,41 @@ export default function SearchView(props: SearchViewProps) {
     };
 
     if (!alertName().trim()) {
-      record('name', 'Enter a descriptive alert rule name.', alertNameInputRef);
+      record('name', 'Enter a name for this alert.', alertNameInputRef);
     }
     if (!alertSource().trim()) {
       record(
         'source',
-        'Source URI is required (file://, s3://, gs://, or az://).',
+        'Enter where the logs are stored (file, s3, gs or az address).',
         alertSourceInputRef,
       );
     }
     if (!alertMetricField().trim()) {
       record(
         'metric_field',
-        'Specify a metric field (e.g. rows_matched, count, or an aggregate name).',
+        'Choose what to measure, for example rows_matched or count.',
         alertMetricInputRef,
       );
     }
 
     const threshRaw = alertThreshold().trim();
     if (!threshRaw || !Number.isFinite(Number(threshRaw))) {
-      record('threshold', 'Enter a valid numeric threshold.', alertThresholdInputRef);
+      record('threshold', 'Enter a number.', alertThresholdInputRef);
     }
 
     const intervalVal = Number(alertIntervalSecs().trim());
     if (!alertIntervalSecs().trim() || !Number.isFinite(intervalVal) || intervalVal < 1) {
-      record('interval_secs', 'Interval must be at least 1 second.', alertIntervalInputRef);
+      record('interval_secs', 'Use at least 1 second.', alertIntervalInputRef);
     }
 
     const lookbackVal = Number(alertLookbackSecs().trim());
     if (!alertLookbackSecs().trim() || !Number.isFinite(lookbackVal) || lookbackVal < 1) {
-      record('lookback_secs', 'Lookback must be at least 1 second.', alertLookbackInputRef);
+      record('lookback_secs', 'Use at least 1 second.', alertLookbackInputRef);
     }
 
     const cooldownVal = Number(alertCooldownSecs().trim());
     if (!alertCooldownSecs().trim() || !Number.isFinite(cooldownVal) || cooldownVal < 0) {
-      record('cooldown_secs', 'Cooldown must be 0 or greater.', alertCooldownInputRef);
+      record('cooldown_secs', 'Use 0 or more.', alertCooldownInputRef);
     }
 
     const urlRaw = alertNotifyUrl().trim();
@@ -485,10 +485,10 @@ export default function SearchView(props: SearchViewProps) {
       try {
         const parsed = new URL(urlRaw);
         if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') {
-          record('notify_url', 'Target URL must use http:// or https://.', alertNotifyUrlInputRef);
+          record('notify_url', 'The address must start with http:// or https://.', alertNotifyUrlInputRef);
         }
       } catch {
-        record('notify_url', 'Enter a valid HTTP(S) target URL.', alertNotifyUrlInputRef);
+        record('notify_url', 'Enter a full web address.', alertNotifyUrlInputRef);
       }
     }
 
@@ -500,7 +500,7 @@ export default function SearchView(props: SearchViewProps) {
     const check = validateAlertForm();
     if (!check.valid) {
       setAlertFieldErrors(check.errors);
-      setAlertFormError('Fix the highlighted fields before saving this alert rule.');
+      setAlertFormError('Fix the marked fields, then save again.');
       check.firstRef?.focus();
       return;
     }
@@ -549,7 +549,7 @@ export default function SearchView(props: SearchViewProps) {
       const savedName = res.alert?.name ?? alertName().trim();
       closeAlertForm();
       props.onNotify(
-        editId ? `Updated alert rule "${savedName}"` : `Created alert rule "${savedName}"`,
+        editId ? `Saved alert "${savedName}"` : `Created alert "${savedName}"`,
       );
     } catch (err) {
       const msg = err instanceof Error ? err.message : String(err);
@@ -577,7 +577,7 @@ export default function SearchView(props: SearchViewProps) {
 
       if (ev.status === 'error') {
         props.onNotify(
-          `Alert "${ev.rule_name}" ERROR: ${ev.error || 'evaluation failed'}`,
+          `Alert "${ev.rule_name}" failed: ${ev.error || 'evaluation failed'}`,
           true,
         );
       } else if (ev.status === 'firing') {
@@ -587,13 +587,13 @@ export default function SearchView(props: SearchViewProps) {
             ? 'cooldown suppressed (no notification)'
             : 'no notification dispatched';
         props.onNotify(
-          `Alert "${ev.rule_name}" FIRING — observed ${fmtStatValue(ev.observed_value)} (threshold ${fmtStatValue(ev.threshold)}, ${fmtNumber(ev.rows_matched)} matched) · ${notifyNote}`,
+          `Alert "${ev.rule_name}" is alerting: ${fmtStatValue(ev.observed_value)} (threshold ${fmtStatValue(ev.threshold)}, ${fmtNumber(ev.rows_matched)} matched) · ${notifyNote}`,
           true,
         );
       } else {
         const notifyNote = ev.notified ? 'notification dispatched' : 'no notification sent';
         props.onNotify(
-          `Alert "${ev.rule_name}" OK — observed ${fmtStatValue(ev.observed_value)} (threshold ${fmtStatValue(ev.threshold)}, ${fmtNumber(ev.rows_matched)} matched) · ${notifyNote}`,
+          `Alert "${ev.rule_name}" is fine: ${fmtStatValue(ev.observed_value)} (threshold ${fmtStatValue(ev.threshold)}, ${fmtNumber(ev.rows_matched)} matched) · ${notifyNote}`,
           false,
         );
       }
@@ -619,7 +619,7 @@ export default function SearchView(props: SearchViewProps) {
       if (lastEvaluation()?.rule_id === rule.id) {
         setLastEvaluation(null);
       }
-      props.onNotify(`Deleted alert rule "${rule.name}"`);
+      props.onNotify(`Deleted alert "${rule.name}"`);
     } catch (err) {
       const msg = err instanceof Error ? err.message : String(err);
       props.onNotify(msg, true);
@@ -748,7 +748,7 @@ export default function SearchView(props: SearchViewProps) {
   async function runSearch(nextOffset: number) {
     if (!source().trim()) {
       setSourceInvalid(true);
-      setError('Archive URI is required (file://, s3://, gs://, or az://).');
+      setError('Enter where the logs are stored (file, s3, gs or az address).');
       return;
     }
     setSourceInvalid(false);
@@ -797,7 +797,7 @@ export default function SearchView(props: SearchViewProps) {
         ? ` across ${res.workers_queried} worker${res.workers_queried === 1 ? '' : 's'}`
         : '';
       props.onNotify(
-        `Matched ${fmtNumber(res.rows_matched)} rows (${fmtNumber(res.files_scanned)} files${distNote}) in ${res.elapsed_ms} ms`,
+        `Found ${fmtNumber(res.rows_matched)} in ${fmtNumber(res.files_scanned)} files${distNote}, ${res.elapsed_ms} ms`,
       );
     } catch (err) {
       const msg = err instanceof Error ? err.message : String(err);
@@ -1012,7 +1012,7 @@ export default function SearchView(props: SearchViewProps) {
     const series = Array.from(seriesSet).sort();
     const seriesColor = (name: string) => {
       const idx = series.indexOf(name);
-      return SERIES_COLORS[(idx >= 0 ? idx : 0) % SERIES_COLORS.length];
+      return SERIES_COLORS[Math.max(0, idx)] ?? 'var(--noise)';
     };
 
     const mode = chartMode();
@@ -1033,7 +1033,7 @@ export default function SearchView(props: SearchViewProps) {
       }
     }
 
-    const niceMax = maxVal <= 0 ? 1 : maxVal <= 5 ? Math.ceil(maxVal) : Math.ceil(maxVal * 1.1);
+    const yMax = niceMax(maxVal);
     const x0 = 48;
     const x1 = 908;
     const y0 = 12;
@@ -1064,7 +1064,7 @@ export default function SearchView(props: SearchViewProps) {
           const b = cellMap.get(`${ts}\0${s}`);
           if (!b) continue;
           const v = Math.max(0, b.value);
-          const bh = v > 0 ? Math.max(2, (v / niceMax) * plotH) : 0;
+          const bh = v > 0 ? Math.max(2, (v / yMax) * plotH) : 0;
           if (bh <= 0) continue;
           const by = Math.max(y0, y1 - cumH - bh);
           bars.push({
@@ -1089,7 +1089,7 @@ export default function SearchView(props: SearchViewProps) {
           const b = cellMap.get(`${ts}\0${s}`);
           if (!b) return;
           const v = Math.max(0, b.value);
-          const bh = v > 0 ? Math.max(2, (v / niceMax) * plotH) : 0;
+          const bh = v > 0 ? Math.max(2, (v / yMax) * plotH) : 0;
           if (bh <= 0) return;
           bars.push({
             x: startX + si * (subW + subGap),
@@ -1124,8 +1124,8 @@ export default function SearchView(props: SearchViewProps) {
       y0,
       y1,
       yMid: (y0 + y1) / 2,
-      niceMax,
-      midVal: niceMax / 2,
+      yMax,
+      midVal: yMax / 2,
       timestamps,
       series,
       seriesColor,
@@ -1153,7 +1153,7 @@ export default function SearchView(props: SearchViewProps) {
       <div
         class="nav-tabs"
         role="tablist"
-        aria-label="Cold Lake Search views"
+        aria-label="Search views"
         onKeyDown={onSearchTabKeyDown}
       >
         <button
@@ -1170,7 +1170,7 @@ export default function SearchView(props: SearchViewProps) {
             e.currentTarget.scrollIntoView({ block: 'nearest', inline: 'nearest' });
           }}
         >
-          <span>Query Explorer</span>
+          <span>Search</span>
         </button>
         <button
           ref={alertsTabBtn}
@@ -1187,7 +1187,7 @@ export default function SearchView(props: SearchViewProps) {
             void refreshAlerts(true);
           }}
         >
-          <span>Scheduled Alerts</span>
+          <span>Alerts</span>
           <span class="nav-tab-badge">{alertRules().length}</span>
           <Show when={firingAlertCount() > 0}>
             <span class="nav-tab-badge nav-tab-badge-danger">
@@ -1209,10 +1209,10 @@ export default function SearchView(props: SearchViewProps) {
             <div class="panel-head">
               <div>
                 <h2 id="lake-search-heading" class="panel-title">
-                  Cold Lake Search-in-Place
+                  Search your stored logs
                 </h2>
                 <p class="muted" style="margin-block-start: 2px">
-                  Query Zstd Parquet &amp; NDJSON archives with Pipe Query Language, streaming aggregations, interactive timecharts, and distributed fleet fan-out.
+                  With full copies turned on, every log is kept in your own storage. Search it here without loading it anywhere else.
                 </p>
               </div>
               <Show when={report()}>
@@ -1220,17 +1220,17 @@ export default function SearchView(props: SearchViewProps) {
                   <div class="cluster" role="status" aria-live="polite">
                     <Show
                       when={r().distributed}
-                      fallback={<span class="tag">Local</span>}
+                      fallback={<span class="tag">This machine</span>}
                     >
                       <span class="tag tag-info">
-                        Distributed · {r().workers_queried}{' '}
-                        {r().workers_queried === 1 ? 'worker' : 'workers'}
+                        {r().workers_queried}{' '}
+                        {r().workers_queried === 1 ? 'machine' : 'machines'}
                       </span>
                     </Show>
                     <span class="tag tag-info">{fmtNumber(r().rows_matched)} matched</span>
                     <span class="tag">{fmtNumber(r().files_scanned)} files</span>
                     <Show when={r().files_pruned > 0}>
-                      <span class="tag tag-ok">{fmtNumber(r().files_pruned)} pruned</span>
+                      <span class="tag tag-ok">{fmtNumber(r().files_pruned)} skipped by the index</span>
                     </Show>
                     <span class="tag">{r().elapsed_ms} ms</span>
                   </div>
@@ -1252,15 +1252,12 @@ export default function SearchView(props: SearchViewProps) {
                   {/* Prominent Monospace Pipe Query Bar + Preset Chips */}
                   <div class="field">
                     <div class="between">
-                      <label for="ls-pipe-query">Pipe Query Language</label>
+                      <label for="ls-pipe-query">Query</label>
                       <span class="muted">
-                        Supports <code>service=…</code>, <code>severity&gt;=…</code>, <code>| stats</code>, <code>| timechart</code>, <code>| sort</code>, <code>| limit</code>
+                        You can use <code>service=</code> <code>severity&gt;=</code> <code>| stats</code> <code>| timechart</code> <code>| sort</code> <code>| limit</code>
                       </span>
                     </div>
                     <div class="pipe-bar" data-invalid={queryErrorHint() ? 'true' : undefined}>
-                      <span class="pipe-prompt" aria-hidden="true">
-                        |&gt;
-                      </span>
                       <input
                         id="ls-pipe-query"
                         name="query"
@@ -1280,21 +1277,21 @@ export default function SearchView(props: SearchViewProps) {
                         <button
                           ref={saveTriggerBtnRef}
                           type="button"
-                          class="btn btn-xs pipe-bar-save-btn"
+                          class="btn btn-xs"
                           aria-expanded={savePopoverOpen()}
                           aria-controls="ls-save-popover"
                           onClick={() =>
                             savePopoverOpen() ? closeSavePopover(false) : openSavePopover()
                           }
                         >
-                          Save Query
+                          Save
                         </button>
                         <button
                           type="button"
-                          class="btn btn-xs pipe-bar-save-btn"
+                          class="btn btn-xs"
                           onClick={openCreateAlertFromExplorer}
                         >
-                          Create Alert
+                          Create alert
                         </button>
                       </div>
                     </div>
@@ -1315,7 +1312,7 @@ export default function SearchView(props: SearchViewProps) {
                           type="text"
                           class="input save-query-input"
                           maxlength="120"
-                          placeholder="Query name (e.g. Checkout 5xx Spike)"
+                          placeholder="Name, for example Checkout errors"
                           aria-invalid={saveNameError() ? 'true' : undefined}
                           value={saveQueryName()}
                           onInput={(e) => {
@@ -1358,8 +1355,8 @@ export default function SearchView(props: SearchViewProps) {
                 </Show>
 
                 <div class="preset-chips" aria-label="Starter pipe query presets">
-                  <span class="muted" style="font-size: 11px">
-                    Presets:
+                  <span class="muted">
+                    Examples
                   </span>
                   <For each={PIPE_PRESETS}>
                     {(preset) => (
@@ -1379,7 +1376,7 @@ export default function SearchView(props: SearchViewProps) {
                       class="btn btn-ghost btn-xs"
                       onClick={() => setPipeQuery('')}
                     >
-                      Clear Query
+                      Clear
                     </button>
                   </Show>
                 </div>
@@ -1387,7 +1384,7 @@ export default function SearchView(props: SearchViewProps) {
                 <Show when={savedQueries().length > 0}>
                   <div class="saved-strip" aria-label="Saved lake queries">
                     <span class="muted" style="font-size: 11px">
-                      Saved Queries:
+                      Saved
                     </span>
                     <For each={savedQueries()}>
                       {(q) => (
@@ -1420,7 +1417,7 @@ export default function SearchView(props: SearchViewProps) {
               <div class="two-col">
                 <div class="field">
                   <label for="ls-source">
-                    Cold Lake URI <span aria-hidden="true">*</span>
+                    Where the logs are stored
                   </label>
                   <input
                     id="ls-source"
@@ -1443,7 +1440,7 @@ export default function SearchView(props: SearchViewProps) {
                   />
                 </div>
                 <div class="field">
-                  <label for="ls-regex">Body / Span Regex (linear-time)</label>
+                  <label for="ls-regex">Text to match (regex)</label>
                   <input
                     id="ls-regex"
                     name="body_regex"
@@ -1464,7 +1461,7 @@ export default function SearchView(props: SearchViewProps) {
                 style="display: grid; grid-template-columns: repeat(auto-fit, minmax(152px, 1fr)); gap: 10px"
               >
                 <div class="field">
-                  <label for="ls-signal">Signal</label>
+                  <label for="ls-signal">Type</label>
                   <select
                     id="ls-signal"
                     name="signal"
@@ -1477,11 +1474,11 @@ export default function SearchView(props: SearchViewProps) {
                     <option value="logs">Logs</option>
                     <option value="traces">Traces</option>
                     <option value="metrics">Metrics</option>
-                    <option value="all">All Signals</option>
+                    <option value="all">Everything</option>
                   </select>
                 </div>
                 <div class="field">
-                  <label for="ls-service">Service Filter</label>
+                  <label for="ls-service">Service</label>
                   <input
                     id="ls-service"
                     name="service"
@@ -1496,7 +1493,7 @@ export default function SearchView(props: SearchViewProps) {
                   />
                 </div>
                 <div class="field">
-                  <label for="ls-trace">Trace ID Prefix</label>
+                  <label for="ls-trace">Trace ID starts with</label>
                   <input
                     id="ls-trace"
                     name="trace_id_hex"
@@ -1511,7 +1508,7 @@ export default function SearchView(props: SearchViewProps) {
                   />
                 </div>
                 <div class="field">
-                  <label for="ls-sev">Min Severity (0–24)</label>
+                  <label for="ls-sev">Severity</label>
                   <select
                     id="ls-sev"
                     name="min_severity"
@@ -1519,15 +1516,15 @@ export default function SearchView(props: SearchViewProps) {
                     value={String(minSev())}
                     onChange={(e) => setMinSev(Number(e.currentTarget.value) || 0)}
                   >
-                    <option value="0">All (0+)</option>
-                    <option value="9">INFO (9+)</option>
-                    <option value="13">WARN (13+)</option>
-                    <option value="17">ERROR (17+)</option>
-                    <option value="21">FATAL (21+)</option>
+                    <option value="0">Any</option>
+                    <option value="9">Info and above</option>
+                    <option value="13">Warnings and errors</option>
+                    <option value="17">Errors only</option>
+                    <option value="21">Fatal only</option>
                   </select>
                 </div>
                 <div class="field">
-                  <label for="ls-group">Group By Bucket</label>
+                  <label for="ls-group">Count by</label>
                   <select
                     id="ls-group"
                     name="group_by"
@@ -1535,17 +1532,17 @@ export default function SearchView(props: SearchViewProps) {
                     value={groupBy()}
                     onChange={(e) => setGroupBy(e.currentTarget.value)}
                   >
-                    <option value="">None (Hits Only)</option>
+                    <option value="">Nothing</option>
                     <option value="service">Service</option>
                     <option value="severity">Severity</option>
-                    <option value="hour">UTC Hour</option>
-                    <option value="metric">Metric Name</option>
-                    <option value="span_name">Span Name</option>
-                    <option value="status">Trace Status</option>
+                    <option value="hour">Hour (UTC)</option>
+                    <option value="metric">Metric</option>
+                    <option value="span_name">Span</option>
+                    <option value="status">Trace status</option>
                   </select>
                 </div>
                 <div class="field">
-                  <label for="ls-limit">Page Limit</label>
+                  <label for="ls-limit">Show</label>
                   <select
                     id="ls-limit"
                     name="limit"
@@ -1563,11 +1560,11 @@ export default function SearchView(props: SearchViewProps) {
 
               <details>
                 <summary class="muted" style="cursor: pointer; font-size: 12px">
-                  Custom S3 / MinIO / RustFS Endpoint Options
+                  Storage options for S3, MinIO or RustFS
                 </summary>
                 <div class="two-col" style="margin-block-start: 10px">
                   <div class="field">
-                    <label for="ls-endpoint">Endpoint URL</label>
+                    <label for="ls-endpoint">Address</label>
                     <input
                       id="ls-endpoint"
                       name="endpoint"
@@ -1582,7 +1579,7 @@ export default function SearchView(props: SearchViewProps) {
                     />
                   </div>
                   <div class="field">
-                    <label for="ls-region">Cloud Region</label>
+                    <label for="ls-region">Region</label>
                     <input
                       id="ls-region"
                       name="region"
@@ -1606,7 +1603,7 @@ export default function SearchView(props: SearchViewProps) {
                     onChange={(e) => setAllowHttp(e.currentTarget.checked)}
                   />
                   <label for="ls-allow-http" style="font-size: 12px">
-                    Allow plaintext HTTP endpoint (MinIO / RustFS / local emulator)
+                    Allow a plain HTTP address (local storage only)
                   </label>
                 </div>
               </details>
@@ -1614,13 +1611,13 @@ export default function SearchView(props: SearchViewProps) {
               <div class="between">
                 <div class="cluster">
                   <button type="submit" class="btn btn-primary" disabled={busy()}>
-                    {busy() ? 'Scanning Cold Lake…' : 'Search Cold Lake'}
+                    {busy() ? 'Searching…' : 'Search'}
                   </button>
 
                   <label
                     class="toggle-pill"
                     for="ls-distributed"
-                    title="When running on Fleet Leader, partitions Parquet/NDJSON shards across all healthy workers and merges stats/timecharts"
+                    title="Splits the search over every healthy machine and joins the results"
                   >
                     <input
                       id="ls-distributed"
@@ -1629,9 +1626,9 @@ export default function SearchView(props: SearchViewProps) {
                       checked={distributed()}
                       onChange={(e) => setDistributed(e.currentTarget.checked)}
                     />
-                    <span>Distributed Fan-Out</span>
+                    <span>Use every machine</span>
                     <Show when={props.mode?.() === 'standalone' && distributed()}>
-                      <span class="tag">Leader only</span>
+                      <span class="tag">Needs a fleet leader</span>
                     </Show>
                   </label>
 
@@ -1677,7 +1674,7 @@ export default function SearchView(props: SearchViewProps) {
                         disabled={busy() || !r().truncated}
                         onClick={() => void runSearch(offset() + limit())}
                       >
-                        Next →
+                        Next
                       </button>
                     </div>
                   )}
@@ -1705,9 +1702,7 @@ export default function SearchView(props: SearchViewProps) {
             <div class="panel-head">
               <div class="row">
                 <h3 id="timechart-heading" class="panel-title">
-                  Timechart ({tc().timestamps.length}{' '}
-                  {tc().timestamps.length === 1 ? 'bucket' : 'buckets'} · {tc().series.length}{' '}
-                  {tc().series.length === 1 ? 'series' : 'series'})
+                  Over time
                 </h3>
                 <div class="chart-legend">
                   <For each={tc().series.slice(0, 8)}>
@@ -1777,7 +1772,7 @@ export default function SearchView(props: SearchViewProps) {
                 aria-labelledby="timechart-svg-title timechart-svg-desc"
               >
                 <title id="timechart-svg-title">
-                  Cold Lake Timechart across {tc().timestamps.length} time buckets
+                  Logs over time, in {tc().timestamps.length} time buckets
                 </title>
                 <desc id="timechart-svg-desc">
                   Interactive vertical bar chart displaying {tc().series.join(', ')} from{' '}
@@ -1819,7 +1814,7 @@ export default function SearchView(props: SearchViewProps) {
                   font-size="10"
                   font-family="var(--font-mono)"
                 >
-                  {fmtStatValue(tc().niceMax)}
+                  {fmtStatValue(tc().yMax)}
                 </text>
                 <text
                   x={tc().x0 - 8}
@@ -1926,7 +1921,7 @@ export default function SearchView(props: SearchViewProps) {
         <div class="panel-head">
           <div class="row" style="gap: 10px">
             <h3 id="search-results-heading" class="panel-title">
-              Search Results
+              Results
             </h3>
             <Show when={(report()?.stats_rows?.length ?? 0) > 0}>
               <div class="segmented" role="group" aria-label="Results view">
@@ -1979,7 +1974,7 @@ export default function SearchView(props: SearchViewProps) {
                 role="region"
                 aria-labelledby="lake-results-caption"
                 class="table-region"
-                style="max-block-size: min(560px, 68vh); border-inline-end: 1px solid var(--line)"
+                style="max-block-size: min(560px, 68vh)"
               >
                 <Show
                   when={(report()?.hits?.length ?? 0) > 0}
@@ -1989,8 +1984,7 @@ export default function SearchView(props: SearchViewProps) {
                         when={report()}
                         fallback={
                           <>
-                            Enter a Cold Lake archive URI (e.g. <code>file:///tmp/hallow-cold</code> or{' '}
-                            <code>s3://bucket/hallow</code>) and click <strong>Search Cold Lake</strong>.
+                            Enter where your logs are stored, for example <code>s3://bucket/hallow</code>, then press Search.
                           </>
                         }
                       >
@@ -1999,8 +1993,8 @@ export default function SearchView(props: SearchViewProps) {
                             Scanned {fmtNumber(r().rows_scanned)} rows across{' '}
                             {fmtNumber(r().files_scanned)} files with{' '}
                             {r().stats_rows.length > 0 || r().timeline.length > 0
-                              ? 'aggregated pipe results available in Stats / Timechart.'
-                              : '0 matching rows.'}
+                              ? 'the totals above.'
+                              : 'no match.'}
                           </>
                         )}
                       </Show>
@@ -2009,15 +2003,15 @@ export default function SearchView(props: SearchViewProps) {
                 >
                   <table>
                     <caption id="lake-results-caption" class="sr-only">
-                      Cold Lake Search Results
+                      Search results
                     </caption>
                     <thead>
                       <tr>
-                        <th scope="col">Timestamp (UTC)</th>
-                        <th scope="col">Signal</th>
+                        <th scope="col">Time (UTC)</th>
+                        <th scope="col">Type</th>
                         <th scope="col">Severity</th>
                         <th scope="col">Service</th>
-                        <th scope="col">Summary</th>
+                        <th scope="col">Log</th>
                       </tr>
                     </thead>
                     <tbody>
@@ -2085,12 +2079,12 @@ export default function SearchView(props: SearchViewProps) {
                 </Show>
               </div>
 
-              <aside class="inspector-pane" aria-label="Selected cold lake record">
+              <aside class="inspector-pane" aria-label="Selected log">
                 <Show
                   when={selectedHit()}
                   fallback={
                     <div class="empty">
-                      Select any search hit to inspect attributes, trace ID, and source Parquet file.
+                      Pick a result to see all of its fields.
                     </div>
                   }
                 >
@@ -2101,29 +2095,29 @@ export default function SearchView(props: SearchViewProps) {
                         <CopyButton text={() => hit().body || hit().span_name} label="Copy body" />
                       </div>
                       <div class="kv-grid">
-                        <span class="kv-k">timestamp</span>
+                        <span class="kv-k">Time</span>
                         <span class="kv-v">{fmtDateTimeNs(hit().timestamp_ns)}</span>
-                        <span class="kv-k">signal</span>
+                        <span class="kv-k">Type</span>
                         <span class="kv-v">{hit().signal}</span>
                         <Show when={hit().trace_id}>
-                          <span class="kv-k">trace_id</span>
+                          <span class="kv-k">Trace ID</span>
                           <span class="kv-v">{hit().trace_id}</span>
                         </Show>
                         <Show when={hit().span_id}>
-                          <span class="kv-k">span_id</span>
+                          <span class="kv-k">Span ID</span>
                           <span class="kv-v">{hit().span_id}</span>
                         </Show>
                         <Show when={hit().signal === 'traces'}>
-                          <span class="kv-k">duration</span>
+                          <span class="kv-k">Duration</span>
                           <span class="kv-v">{(hit().duration_ns / 1_000_000).toFixed(2)} ms</span>
                         </Show>
                         <Show when={hit().signal === 'metrics' && hit().metric_name}>
-                          <span class="kv-k">metric</span>
+                          <span class="kv-k">Metric</span>
                           <span class="kv-v">
                             {hit().metric_name} = {hit().metric_value ?? '—'}
                           </span>
                         </Show>
-                        <span class="kv-k">source_file</span>
+                        <span class="kv-k">File</span>
                         <span class="kv-v" style="word-break: break-all">
                           {hit().source_file}
                         </span>
@@ -2131,7 +2125,7 @@ export default function SearchView(props: SearchViewProps) {
                       <Show when={hit().body}>
                         <div>
                           <div class="muted" style="margin-block-end: 6px">
-                            Record Body
+                            Log
                           </div>
                           <JsonCodeView code={hit().body} copyable />
                         </div>
@@ -2226,7 +2220,7 @@ export default function SearchView(props: SearchViewProps) {
         </section>
       </Show>
 
-      {/* Tab Panel 2: Scheduled Cold-Lake Alerts */}
+      {/* Tab Panel 2: Alerts on stored logs */}
       <Show when={activeTab() === 'alerts'}>
         <section
           id="ls-panel-alerts"
@@ -2239,15 +2233,15 @@ export default function SearchView(props: SearchViewProps) {
             <div class="panel-head">
               <div>
                 <h2 id="scheduled-alerts-heading" class="panel-title">
-                  Scheduled Cold-Lake Alerts
+                  Alerts on stored logs
                 </h2>
                 <div class="cluster" style="margin-block-start: 3px" role="status" aria-live="polite">
                   <span class="muted num">
                     {alertRules().length}{' '}
-                    {alertRules().length === 1 ? 'rule' : 'rules'} · {firingAlertCount()} firing
+                    {alertRules().length === 1 ? 'alert' : 'alerts'}
                   </span>
                   <Show when={firingAlertCount() > 0}>
-                    <span class="tag tag-danger">● {firingAlertCount()} FIRING</span>
+                    <span class="tag tag-danger">{firingAlertCount()} alerting now</span>
                   </Show>
                 </div>
               </div>
@@ -2261,7 +2255,7 @@ export default function SearchView(props: SearchViewProps) {
                   onClick={toggleNewAlertForm}
                 >
                   {alertFormOpen() && editingAlertId() === null
-                    ? 'Close Form'
+                    ? 'Close'
                     : '+ New Alert Rule'}
                 </button>
                 <button
@@ -2285,7 +2279,7 @@ export default function SearchView(props: SearchViewProps) {
                 <div class="between">
                   <div class="cluster">
                     <h3 id="alert-form-heading" class="panel-title">
-                      {editingAlertId() ? 'Edit Alert Rule' : 'Create Alert Rule'}
+                      {editingAlertId() ? 'Edit alert' : 'New alert'}
                     </h3>
                     <Show when={editingAlertId()}>
                       {(id) => <span class="tag">{id()}</span>}
@@ -2318,7 +2312,7 @@ export default function SearchView(props: SearchViewProps) {
                         class="input"
                         required
                         maxlength="120"
-                        placeholder="Checkout 5xx Spike"
+                        placeholder="Checkout errors"
                         aria-invalid={alertFieldErrors().name ? 'true' : 'false'}
                         aria-describedby={alertFieldErrors().name ? 'ca-name-err' : undefined}
                         value={alertName()}
@@ -2337,7 +2331,7 @@ export default function SearchView(props: SearchViewProps) {
                     </div>
 
                     <div class="field">
-                      <label for="ca-signal">Signal</label>
+                      <label for="ca-signal">Type</label>
                       <select
                         id="ca-signal"
                         name="signal"
@@ -2347,9 +2341,9 @@ export default function SearchView(props: SearchViewProps) {
                           setAlertSignal(e.currentTarget.value as 'logs' | 'traces' | 'metrics')
                         }
                       >
-                        <option value="logs">logs</option>
-                        <option value="traces">traces</option>
-                        <option value="metrics">metrics</option>
+                        <option value="logs">Logs</option>
+                        <option value="traces">Traces</option>
+                        <option value="metrics">Metrics</option>
                       </select>
                     </div>
 
@@ -2387,7 +2381,7 @@ export default function SearchView(props: SearchViewProps) {
                   </div>
 
                   <div class="field">
-                    <label for="ca-query">Pipe Query</label>
+                    <label for="ca-query">Query</label>
                     <textarea
                       id="ca-query"
                       name="query"
@@ -2411,13 +2405,13 @@ export default function SearchView(props: SearchViewProps) {
                         checked={alertEnabled()}
                         onChange={(e) => setAlertEnabled(e.currentTarget.checked)}
                       />
-                      <span>Enabled (evaluate on schedule)</span>
+                      <span>On</span>
                     </label>
 
                     <label
                       class="alert-check-label"
                       for="ca-distributed"
-                      title="Fan out Parquet/NDJSON scan across healthy fleet workers when running on Leader"
+                      title="Splits the search over every healthy machine"
                     >
                       <input
                         id="ca-distributed"
@@ -2426,9 +2420,9 @@ export default function SearchView(props: SearchViewProps) {
                         checked={alertDistributed()}
                         onChange={(e) => setAlertDistributed(e.currentTarget.checked)}
                       />
-                      <span>Distributed fan-out</span>
+                      <span>Use every machine</span>
                       <Show when={props.mode?.() === 'standalone' && alertDistributed()}>
-                        <span class="tag">Leader only</span>
+                        <span class="tag">Needs a fleet leader</span>
                       </Show>
                     </label>
                   </div>
@@ -2449,7 +2443,7 @@ export default function SearchView(props: SearchViewProps) {
                         autocorrect="off"
                         autocapitalize="none"
                         spellcheck={false}
-                        placeholder="rows_matched, count, or aggregate name"
+                        placeholder="rows_matched or count"
                         aria-invalid={alertFieldErrors().metric_field ? 'true' : 'false'}
                         aria-describedby={
                           alertFieldErrors().metric_field
@@ -2471,7 +2465,7 @@ export default function SearchView(props: SearchViewProps) {
                         <option value="avg_metric_value" />
                       </datalist>
                       <span id="ca-metric-hint" class="muted" style="font-size: 11px">
-                        Use <code>rows_matched</code>, <code>count</code>, or a <code>| stats</code> column name.
+                        Use <code>rows_matched</code>, <code>count</code> or a column from <code>| stats</code>.
                       </span>
                       <Show when={alertFieldErrors().metric_field}>
                         {(msg) => (
@@ -2638,7 +2632,7 @@ export default function SearchView(props: SearchViewProps) {
 
                   <div class="alert-form-grid-3">
                     <div class="field">
-                      <label for="ca-notify-kind">Notification Channel</label>
+                      <label for="ca-notify-kind">Send the alert to</label>
                       <select
                         id="ca-notify-kind"
                         name="notify_kind"
@@ -2650,14 +2644,14 @@ export default function SearchView(props: SearchViewProps) {
                           )
                         }
                       >
-                        <option value="webhook">Webhook (HTTP POST)</option>
-                        <option value="slack">Slack Incoming Webhook</option>
-                        <option value="pagerduty">PagerDuty Events v2</option>
+                        <option value="webhook">Webhook</option>
+                        <option value="slack">Slack</option>
+                        <option value="pagerduty">PagerDuty</option>
                       </select>
                     </div>
 
                     <div class="field">
-                      <label for="ca-notify-url">Target URL</label>
+                      <label for="ca-notify-url">Address</label>
                       <input
                         ref={alertNotifyUrlInputRef}
                         id="ca-notify-url"
@@ -2696,8 +2690,8 @@ export default function SearchView(props: SearchViewProps) {
                     <div class="field">
                       <label for="ca-notify-token">
                         {alertNotifyKind() === 'pagerduty'
-                          ? 'PagerDuty Routing Key (optional)'
-                          : 'Bearer Token / Routing Key (optional)'}
+                          ? 'PagerDuty routing key (optional)'
+                          : 'Token (optional)'}
                       </label>
                       <div class="alert-token-row">
                         <input
@@ -2711,10 +2705,10 @@ export default function SearchView(props: SearchViewProps) {
                           spellcheck={false}
                           placeholder={
                             editingAlertId() && editingHasToken()
-                              ? 'Leave blank to keep existing token'
+                              ? 'Leave empty to keep the current token'
                               : alertNotifyKind() === 'pagerduty'
                                 ? 'PagerDuty routing key'
-                                : 'Optional secret token'
+                                : 'Token'
                           }
                           aria-describedby="ca-token-hint"
                           value={alertNotifyToken()}
@@ -2735,7 +2729,7 @@ export default function SearchView(props: SearchViewProps) {
                           when={editingAlertId() && editingHasToken()}
                           fallback="Stored write-only on the server and never returned in API responses."
                         >
-                          Secret configured — leave blank to preserve existing token on save.
+                          A token is saved. Leave this empty to keep it.
                         </Show>
                       </span>
                     </div>
@@ -2756,8 +2750,8 @@ export default function SearchView(props: SearchViewProps) {
                       {alertSaving()
                         ? 'Saving…'
                         : editingAlertId()
-                          ? 'Update Alert Rule'
-                          : 'Save Alert Rule'}
+                          ? 'Save alert'
+                          : 'Create alert'}
                     </button>
                     <button type="button" class="btn" onClick={closeAlertForm}>
                       Cancel
@@ -2816,7 +2810,7 @@ export default function SearchView(props: SearchViewProps) {
                   <button
                     type="button"
                     class="btn btn-ghost btn-xs"
-                    aria-label="Dismiss evaluation summary"
+                    aria-label="Dismiss"
                     onClick={() => setLastEvaluation(null)}
                   >
                     ×
@@ -2837,9 +2831,7 @@ export default function SearchView(props: SearchViewProps) {
                 fallback={
                   <div class="empty">
                     <div style="margin-block-end: 10px">
-                      No scheduled cold-lake alert rules configured yet. Run queries continuously
-                      against Parquet &amp; NDJSON archives and dispatch Webhook, Slack, or
-                      PagerDuty alerts.
+                      No alerts yet. An alert runs a search on a schedule and tells Slack, PagerDuty or a webhook when the result crosses a limit.
                     </div>
                     <button
                       type="button"
@@ -2850,7 +2842,7 @@ export default function SearchView(props: SearchViewProps) {
                         queueMicrotask(() => alertNameInputRef?.focus());
                       }}
                     >
-                      + Create First Alert Rule
+                      Create an alert
                     </button>
                   </div>
                 }
@@ -2865,8 +2857,8 @@ export default function SearchView(props: SearchViewProps) {
                       <th scope="col">Rule &amp; Query</th>
                       <th scope="col">Condition</th>
                       <th scope="col">Schedule</th>
-                      <th scope="col">Destination</th>
-                      <th scope="col">Last Run</th>
+                      <th scope="col">Sent to</th>
+                      <th scope="col">Last run</th>
                       <th scope="col">Actions</th>
                     </tr>
                   </thead>
@@ -2886,7 +2878,7 @@ export default function SearchView(props: SearchViewProps) {
                                   {st.label}
                                 </span>
                                 <Show when={!rule.enabled}>
-                                  <span class="tag">PAUSED</span>
+                                  <span class="tag">Off</span>
                                 </Show>
                               </div>
                             </td>
@@ -2897,7 +2889,7 @@ export default function SearchView(props: SearchViewProps) {
                                   <span class="alert-rule-title">{rule.name}</span>
                                   <span class="tag">{rule.signal}</span>
                                   <Show when={rule.distributed}>
-                                    <span class="tag tag-info">distributed</span>
+                                    <span class="tag tag-info">Every machine</span>
                                   </Show>
                                 </div>
                                 <div
@@ -2945,7 +2937,7 @@ export default function SearchView(props: SearchViewProps) {
                                 <div class="cluster" style="gap: 4px">
                                   <span class="tag">{rule.notify_kind}</span>
                                   <Show when={rule.has_token}>
-                                    <span class="tag tag-ok">token</span>
+                                    <span class="tag tag-ok">Has token</span>
                                   </Show>
                                 </div>
                                 <span class="alert-rule-meta" title={rule.notify_url || 'No URL'}>
@@ -2954,14 +2946,14 @@ export default function SearchView(props: SearchViewProps) {
                               </div>
                             </td>
 
-                            <td data-label="Last Run / Fires">
+                            <td data-label="Last run">
                               <div class="stack" style="gap: 2px">
                                 <span
                                   class="num muted alert-cell-compact"
                                   title={
                                     rule.last_run_ms > 0
                                       ? fmtDateTimeMs(rule.last_run_ms)
-                                      : 'Not yet evaluated'
+                                      : 'Not run yet'
                                   }
                                 >
                                   {fmtTimeMs(rule.last_run_ms)}
@@ -2970,7 +2962,7 @@ export default function SearchView(props: SearchViewProps) {
                                   class="num alert-cell-compact"
                                   title={
                                     rule.last_fired_ms > 0
-                                      ? `Last fired ${fmtDateTimeMs(rule.last_fired_ms)}`
+                                      ? `Last alert ${fmtDateTimeMs(rule.last_fired_ms)}`
                                       : undefined
                                   }
                                 >
@@ -2988,7 +2980,7 @@ export default function SearchView(props: SearchViewProps) {
                                   disabled={isEvaluating() || isDeleting()}
                                   onClick={() => void evaluateAlertNow(rule)}
                                 >
-                                  {isEvaluating() ? 'Evaluating…' : 'Evaluate Now'}
+                                  {isEvaluating() ? 'Running…' : 'Run now'}
                                 </button>
                                 <button
                                   type="button"

@@ -1,3 +1,42 @@
+                                 Hallow License
+
+Copyright 2026 Surya Koritala
+
+Hallow is licensed under a modified version of the Apache License 2.0, with
+the following additional conditions:
+
+1. Companies with more than US $10 million in revenue need a commercial
+   license.
+
+   You may use Hallow for free, including in production and for commercial
+   purposes, if you and your affiliates together had total gross revenue of
+   US $10,000,000 or less in your last completed fiscal year.
+
+   If you and your affiliates had more than that, the rights in the Apache
+   License 2.0 below are not granted to you. You must get a commercial license
+   from the copyright holder before you use, copy, modify, or distribute
+   Hallow or any part of it. To get one, contact suryakoritala1324@gmail.com.
+
+   "Affiliates" means every entity that controls you, is controlled by you, or
+   is under common control with you.
+
+2. These conditions stay with the software. Every copy, fork, or modified
+   version of Hallow, or of a substantial part of it, must include this whole
+   file, and these conditions apply to it.
+
+3. If you contribute to Hallow, you agree that the copyright holder may use,
+   change, license, and sell your contribution as part of Hallow, under this
+   license, a commercial license, or other terms.
+
+If these conditions conflict with the Apache License 2.0 text below, these
+conditions apply. All other rights and restrictions follow the Apache License
+2.0 text below.
+
+Versions of Hallow published under the unmodified Apache License 2.0 before
+this file was added stay under that license.
+
+-------------------------------------------------------------------------------
+
                                  Apache License
                            Version 2.0, January 2004
                         http://www.apache.org/licenses/

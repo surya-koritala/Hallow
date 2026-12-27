@@ -16,4 +16,4 @@ keywords:
   - rust
 annotations:
   org.opencontainers.image.source: https://github.com/surya-koritala/Hallow
-  org.opencontainers.image.licenses: Apache-2.0
+  org.opencontainers.image.licenses: LicenseRef-Hallow

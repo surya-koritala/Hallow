@@ -76,7 +76,14 @@ pub struct TapeEvent {
     pub field_start: u32,
     pub field_len: u32,
     pub dropped: bool,
+    /// The text of the log gets masked where it is written, not by `redact_pii`.
+    pub masks_body_late: bool,
+    /// `redact_pii` has run.
+    pub masked: bool,
 }
+
+const MAX_KEPT_BYTES: usize = 4 * 1024 * 1024;
+const MAX_KEPT_FIELDS: usize = 64 * 1024;
 
 /// Reusable struct-of-arrays flat event arena (zero heap allocations after warmup).
 #[derive(Debug, Clone)]
@@ -84,6 +91,8 @@ pub struct EventTape {
     bytes: Vec<u8>,
     fields: Vec<TapeField>,
     events: Vec<TapeEvent>,
+    /// Bytes that every event has besides those on the tape.
+    off_tape: usize,
 }
 
 impl Default for EventTape {
@@ -99,15 +108,27 @@ impl EventTape {
             bytes: Vec::with_capacity(bytes_cap),
             fields: Vec::with_capacity(fields_cap),
             events: Vec::with_capacity(events_cap),
+            off_tape: 0,
         }
     }
 
-    /// Reset lengths to zero while retaining all backing capacity for zero-alloc reuse.
+    /// Set how much text every event has besides what is on the tape.
+    pub(crate) const fn set_off_tape(&mut self, bytes: usize) {
+        self.off_tape = bytes;
+    }
+
+    /// Reset lengths to zero while retaining backing capacity for zero-alloc reuse. What one very
+    /// large event needed is given back.
     #[inline]
     pub fn clear(&mut self) {
         self.bytes.clear();
         self.fields.clear();
         self.events.clear();
+        self.off_tape = 0;
+        if self.bytes.capacity() > MAX_KEPT_BYTES || self.fields.capacity() > MAX_KEPT_FIELDS {
+            self.bytes.shrink_to(MAX_KEPT_BYTES);
+            self.fields.shrink_to(MAX_KEPT_FIELDS);
+        }
     }
 
     /// Number of events currently stored on the tape.
@@ -178,8 +199,55 @@ impl EventTape {
             field_start,
             field_len: 0,
             dropped: false,
+            masks_body_late: false,
+            masked: false,
         });
         idx
+    }
+
+    /// Append a copy of an event, which shares the texts of the first one.
+    pub fn push_copy(&mut self, event_idx: usize) -> Option<usize> {
+        let ev = *self.events.get(event_idx)?;
+        let field_start = u32::try_from(self.fields.len()).ok()?;
+        let start = ev.field_start as usize;
+        let end = start
+            .saturating_add(ev.field_len as usize)
+            .min(self.fields.len());
+        let mut field_len = 0;
+        for idx in start..end {
+            let field = self.fields[idx];
+            if field.active {
+                self.fields.push(field);
+                field_len += 1;
+            }
+        }
+        self.events.push(TapeEvent {
+            field_start,
+            field_len,
+            ..ev
+        });
+        Some(self.events.len() - 1)
+    }
+
+    /// Bytes of text in an event and its fields, also those that are not on the tape.
+    pub fn text_len(&self, event_idx: usize) -> usize {
+        let Some(event) = self.events.get(event_idx) else {
+            return 0;
+        };
+        let fields = self.iter_fields(event_idx).map(|(key, value)| {
+            let text = match value {
+                FieldValue::Str(text) => self.slice(text).len(),
+                _ => 0,
+            };
+            key.len() + text
+        });
+        let texts = self.slice(event.service).len() + self.slice(event.body).len();
+        self.off_tape + texts + fields.sum::<usize>()
+    }
+
+    /// The first event from `from` on that was not dropped.
+    pub fn first_kept(&self, from: usize) -> Option<usize> {
+        (from..self.events.len()).find(|&idx| !self.events[idx].dropped)
     }
 
     /// Immutable view of an event by index.
@@ -2034,7 +2102,7 @@ fn parse_clf_ns(s: &[u8]) -> Option<u64> {
     assemble_unix_ns(year, month, day, hour, min, sec, 0, tz_offset_secs)
 }
 
-fn parse_bsd_syslog_ts(s: &[u8], default_year: i32) -> Option<u64> {
+pub(crate) fn parse_bsd_syslog_ts(s: &[u8], default_year: i32) -> Option<u64> {
     if s.len() < 15 {
         return None;
     }

@@ -8,8 +8,10 @@
 //! execution performs **zero heap allocations**.
 
 use crate::avro::{AvroSchema, parse_confluent_wire_header};
+use crate::config::LogLevel;
 use crate::expr::{CompiledExpr, unwind_json_array};
 use crate::lookup::LookupRegistry;
+use crate::obslog::RateLimitedLog;
 use crate::pii::{PiiCache, PiiFirewall};
 use crate::red::DURATION_BOUNDS_MS;
 use crate::sources::cloud_streams::decode_base64;
@@ -50,6 +52,22 @@ pub struct PipelinesConfig {
     pub routes: Vec<RouteConfig>,
     /// Named transform pipelines referenced by routes.
     pub pipelines: Vec<PipelineDef>,
+}
+
+impl PipelinesConfig {
+    /// Whether a step remembers the logs that came before.
+    pub(crate) fn keeps_state(&self) -> bool {
+        let mut steps = self.pipelines.iter().flat_map(|pipeline| &pipeline.steps);
+        steps.any(|step| {
+            matches!(
+                step,
+                TransformStep::Suppress { .. }
+                    | TransformStep::AggregateMetric { .. }
+                    | TransformStep::WindowAggregate { .. }
+                    | TransformStep::Correlate { .. }
+            )
+        })
+    }
 }
 
 /// One conditional route binding a predicate expression to a named pipeline and output tag.
@@ -492,6 +510,7 @@ impl PipelineMetrics {
 /// Outcome of executing routes/pipelines on a single [`EventTape`] event.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ExecutionOutcome {
+    /// Nothing is left of the event, nor of any that `unwind` made of it.
     pub dropped: bool,
     pub matched_any_route: bool,
     pub output_idx: Option<usize>,
@@ -1126,6 +1145,7 @@ enum CompiledOp {
     Eval {
         field: Vec<u8>,
         expr_slot: usize,
+        reads_body: bool,
     },
     Unwind {
         field: Vec<u8>,
@@ -1175,10 +1195,200 @@ pub struct PipelineEngine {
     avro_schemas: Vec<AvroSchema>,
     window_specs: Vec<WindowAggregateSpec>,
     correlate_specs: Vec<CorrelateSpec>,
+    uses: Uses,
     metrics: PipelineMetrics,
 }
 
+/// What the routes and their steps do with the text and the fields of a log. What they leave alone
+/// does not have to be on the tape.
+#[derive(Debug, Default)]
+struct Uses {
+    /// They may use any field.
+    all_fields: bool,
+    /// The names of the fields that they use.
+    fields: Vec<Vec<u8>>,
+    /// They can add fields with names that are not in `fields`.
+    adds_fields: bool,
+    /// One of the steps so far is `redact_pii`.
+    masks: bool,
+    body: BodyUse,
+}
+
+#[derive(Debug, Default, PartialEq, Eq, PartialOrd, Ord)]
+enum BodyUse {
+    #[default]
+    None,
+    /// Only what came in.
+    Read,
+    /// It is changed, or read after `redact_pii`.
+    Masked,
+}
+
+impl Uses {
+    fn of(engine: &PipelineEngine) -> Self {
+        let mut uses = Self::default();
+        // (a log takes some of these routes, in this order)
+        for route in &engine.routes {
+            uses.read_by(&route.filter);
+            for op in &engine.pipelines[route.pipeline_idx] {
+                uses.add(op, engine);
+            }
+        }
+        uses
+    }
+
+    fn field(&mut self, name: &[u8]) {
+        if !self.fields.iter().any(|known| known == name) {
+            self.fields.push(name.to_vec());
+        }
+    }
+
+    fn read(&mut self, name: &[u8]) {
+        if is_body_alias(name) {
+            self.use_body(if self.masks {
+                BodyUse::Masked
+            } else {
+                BodyUse::Read
+            });
+        } else {
+            self.field(name);
+        }
+    }
+
+    fn write(&mut self, name: &[u8]) {
+        if is_body_alias(name) {
+            self.use_body(BodyUse::Masked);
+        } else {
+            self.field(name);
+        }
+    }
+
+    fn use_body(&mut self, body: BodyUse) {
+        if body > self.body {
+            self.body = body;
+        }
+    }
+
+    fn parse(&mut self, source: &[u8]) {
+        self.read(source);
+        self.adds_fields = true;
+    }
+
+    fn read_by(&mut self, filter: &Expr) {
+        match filter {
+            Expr::Const(_) => {}
+            Expr::Exists(field) | Expr::Cmp { field, .. } | Expr::Regex { field, .. } => {
+                self.read(field);
+            }
+            Expr::Not(inner) => self.read_by(inner),
+            Expr::And(a, b) | Expr::Or(a, b) => {
+                self.read_by(a);
+                self.read_by(b);
+            }
+        }
+    }
+
+    fn add(&mut self, op: &CompiledOp, engine: &PipelineEngine) {
+        match op {
+            CompiledOp::DropEvent => {}
+            CompiledOp::RedactPii => self.masks = true,
+            CompiledOp::Filter { expr, .. } => self.read_by(expr),
+            CompiledOp::ParseJson { source }
+            | CompiledOp::ParseKv { source }
+            | CompiledOp::ParseCsv { source, .. }
+            | CompiledOp::ParseCef { source }
+            | CompiledOp::ParseLeef { source }
+            | CompiledOp::ParseXml { source }
+            | CompiledOp::ParseAvro { source, .. }
+            | CompiledOp::RegexExtract { source, .. } => self.parse(source),
+            CompiledOp::ParseSyslog { source } => {
+                self.parse(source);
+                self.write(b"body");
+            }
+            CompiledOp::AutoTimestamp { field }
+            | CompiledOp::Sample {
+                key_field: field, ..
+            } => self.read(field),
+            CompiledOp::Truncate { field, .. } => self.write(field),
+            CompiledOp::Set { field, value } => {
+                if let SetValueTemplate::FieldRef(from) = value {
+                    self.read(from);
+                }
+                self.write(field);
+            }
+            CompiledOp::CopyField { from, to } | CompiledOp::Rename { from, to } => {
+                self.read(from);
+                self.write(to);
+            }
+            CompiledOp::DropFields(fields) => fields.iter().for_each(|name| self.field(name)),
+            CompiledOp::Eval {
+                field, expr_slot, ..
+            } => {
+                engine.compiled_exprs[*expr_slot]
+                    .for_each_field(&mut |name| self.read(name.as_bytes()));
+                self.write(field);
+            }
+            CompiledOp::Unwind { field, target, .. } => {
+                self.read(field);
+                self.read(b"body");
+                self.write(target);
+            }
+            CompiledOp::EnrichCsv {
+                match_field: field, ..
+            }
+            | CompiledOp::EnrichGeoIp {
+                ip_field: field, ..
+            }
+            | CompiledOp::EnrichIoc { field, .. }
+            | CompiledOp::EnrichRedis {
+                key_field: field, ..
+            }
+            | CompiledOp::EnrichHttp {
+                key_field: field, ..
+            } => {
+                self.field(field);
+                self.adds_fields = true;
+            }
+            CompiledOp::EnrichCloudMeta { .. } => self.adds_fields = true,
+            CompiledOp::KeepFields(_)
+            | CompiledOp::Flatten { .. }
+            | CompiledOp::Unflatten { .. }
+            | CompiledOp::SerializeJson { .. }
+            | CompiledOp::SerializeKv { .. }
+            | CompiledOp::NormalizeSchema(_)
+            | CompiledOp::EnrichK8s { .. }
+            | CompiledOp::Suppress { .. }
+            | CompiledOp::AggregateMetric { .. }
+            | CompiledOp::WindowAggregate { .. }
+            | CompiledOp::Correlate { .. } => {
+                self.all_fields = true;
+                self.write(b"body");
+            }
+        }
+    }
+}
+
 impl PipelineEngine {
+    /// Whether no step uses the field `name`, so that it does not have to be on the tape.
+    pub(crate) fn leaves_alone(&self, name: &[u8]) -> bool {
+        !self.uses.all_fields && !self.uses.fields.iter().any(|used| used == name)
+    }
+
+    /// Whether steps can add fields whose names are not known before.
+    pub(crate) const fn adds_fields(&self) -> bool {
+        self.uses.adds_fields
+    }
+
+    /// Whether the text of a log has to be on the tape.
+    pub(crate) fn reads_body(&self) -> bool {
+        self.uses.body != BodyUse::None
+    }
+
+    /// Whether `redact_pii` can leave the text of a log to the one who writes it.
+    pub(crate) fn can_mask_body_late(&self) -> bool {
+        self.uses.body != BodyUse::Masked
+    }
+
     /// Compile declarative TOML routes and pipelines into flat bytecode.
     ///
     /// # Errors
@@ -1238,7 +1448,7 @@ impl PipelineEngine {
                 final_route: r.final_route,
             });
         }
-
+        engine.uses = Uses::of(&engine);
         Ok(engine)
     }
 
@@ -1485,6 +1695,7 @@ impl PipelineEngine {
                 Ok(CompiledOp::Eval {
                     field: field.as_bytes().to_vec(),
                     expr_slot,
+                    reads_body: expr.contains("body") || expr.contains("_raw"),
                 })
             }
             TransformStep::Unwind {
@@ -1607,6 +1818,42 @@ impl PipelineEngine {
         lookups: Option<&LookupRegistry>,
         now_ms: u64,
     ) -> ExecutionOutcome {
+        let outcome = self.execute_event_tallied(tape, event_idx, state, pii, lookups, now_ms);
+        self.flush_tally(state, pii);
+        outcome
+    }
+
+    /// Add what `state` counted to the shared metrics. Every core writes to these, so doing it for
+    /// each event makes the cores wait for each other.
+    pub(crate) fn flush_tally(&self, state: &mut PipelineVmState, pii: Option<&PiiFirewall>) {
+        if let (Some(pii), Some(cache)) = (pii, &mut state.pii_cache) {
+            pii.flush_tally(cache);
+        }
+        let t = std::mem::take(&mut state.tally);
+        for (total, n) in [
+            (&self.metrics.events_in, t.events_in),
+            (&self.metrics.events_transformed, t.transformed),
+            (&self.metrics.events_dropped, t.dropped),
+            (&self.metrics.events_suppressed, t.suppressed),
+            (&self.metrics.routes_matched, t.routes_matched),
+            (&self.metrics.metric_points_recorded, t.metric_points),
+        ] {
+            if n > 0 {
+                total.fetch_add(n, Ordering::Relaxed);
+            }
+        }
+    }
+
+    /// [`Self::execute_event`], counting in `state` until [`Self::flush_tally`].
+    pub(crate) fn execute_event_tallied(
+        &self,
+        tape: &mut EventTape,
+        event_idx: usize,
+        state: &mut PipelineVmState,
+        pii: Option<&PiiFirewall>,
+        lookups: Option<&LookupRegistry>,
+        now_ms: u64,
+    ) -> ExecutionOutcome {
         if !self.enabled {
             return ExecutionOutcome {
                 dropped: false,
@@ -1614,50 +1861,110 @@ impl PipelineEngine {
                 output_idx: None,
             };
         }
-        self.metrics.events_in.fetch_add(1, Ordering::Relaxed);
-        let mut matched_any = false;
-        let mut selected_output = None;
+        state.tally.events_in += 1;
+        let start = Place::start_of(event_idx);
+        let tape_len = tape.bytes().len();
+        let output_idx = self.run_routes(tape, start, state, pii, lookups, now_ms);
+        if !state.unwound.is_empty() {
+            let max_len = tape_len + MAX_UNWOUND_BYTES;
+            self.run_unwound(tape, event_idx, max_len, state, pii, lookups, now_ms);
+        }
+        let is_dropped = |idx: usize| tape.event(idx).is_some_and(|event| event.dropped);
+        let dropped = is_dropped(event_idx)
+            && state
+                .unwound
+                .iter()
+                .all(|place| is_dropped(place.event_idx));
+        state.unwound.clear();
 
-        for route in &self.routes {
-            if !eval_expr(
-                &route.filter,
-                tape,
-                event_idx,
-                &self.regexes,
-                &mut state.regex_caches,
-            ) {
-                continue;
+        if dropped {
+            state.tally.dropped += 1;
+        } else if output_idx.is_some() {
+            state.tally.transformed += 1;
+        }
+        ExecutionOutcome {
+            dropped,
+            matched_any_route: output_idx.is_some(),
+            output_idx,
+        }
+    }
+
+    /// Runs the steps after `unwind` on the events it made of `event_idx`. Those that would take
+    /// the tape and what comes out of it over `max_len` bytes are dropped.
+    #[allow(clippy::too_many_arguments)]
+    #[cold]
+    fn run_unwound(
+        &self,
+        tape: &mut EventTape,
+        event_idx: usize,
+        max_len: usize,
+        state: &mut PipelineVmState,
+        pii: Option<&PiiFirewall>,
+        lookups: Option<&LookupRegistry>,
+        now_ms: u64,
+    ) {
+        let out_len = |tape: &EventTape, idx: usize| match tape.event(idx) {
+            Some(event) if !event.dropped => tape.text_len(idx),
+            _ => 0,
+        };
+        let mut len = out_len(tape, event_idx);
+        let mut too_many = 0;
+        let mut next = 0;
+        while let Some(&place) = state.unwound.get(next) {
+            next += 1;
+            if len + tape.bytes().len() <= max_len {
+                self.run_routes(tape, place, state, pii, lookups, now_ms);
+                len += out_len(tape, place.event_idx);
+            } else if let Some(event) = tape.event_mut(place.event_idx) {
+                event.dropped = true;
+                too_many += 1;
             }
-            matched_any = true;
-            selected_output = Some(route.output_idx);
-            self.metrics.routes_matched.fetch_add(1, Ordering::Relaxed);
+        }
+        if too_many > 0 {
+            state.tally.dropped += too_many;
+            UNWIND_LOG.emit(
+                LogLevel::Warn,
+                "unwind_too_large",
+                &[
+                    ("dropped_events", &too_many.to_string()),
+                    ("message", "one log became more than 64 MB and the rest was dropped; drop the list and the text it came from before or right after unwind"),
+                ],
+            );
+        }
+    }
 
+    /// Runs the routes that match an event, from `at` on, and gives the output of the last one.
+    fn run_routes(
+        &self,
+        tape: &mut EventTape,
+        mut at: Place,
+        state: &mut PipelineVmState,
+        pii: Option<&PiiFirewall>,
+        lookups: Option<&LookupRegistry>,
+        now_ms: u64,
+    ) -> Option<usize> {
+        let mut output_idx = None;
+        for (route_idx, route) in self.routes.iter().enumerate().skip(at.route_idx) {
+            // An event made by `unwind` is already past the filter.
+            if at.op_idx == 0 {
+                let caches = &mut state.regex_caches;
+                if !eval_expr(&route.filter, tape, at.event_idx, &self.regexes, caches) {
+                    continue;
+                }
+                state.tally.routes_matched += 1;
+            }
+            output_idx = Some(route.output_idx);
+            at.route_idx = route_idx;
             let ops = &self.pipelines[route.pipeline_idx];
-            self.run_ops(ops, tape, event_idx, state, pii, lookups, now_ms);
+            self.run_ops(ops, tape, &mut at, state, pii, lookups, now_ms);
+            at.op_idx = 0;
 
-            if tape.event(event_idx).is_some_and(|e| e.dropped) {
-                self.metrics.events_dropped.fetch_add(1, Ordering::Relaxed);
-                return ExecutionOutcome {
-                    dropped: true,
-                    matched_any_route: true,
-                    output_idx: selected_output,
-                };
-            }
-            if route.final_route {
+            let is_dropped = tape.event(at.event_idx).is_some_and(|e| e.dropped);
+            if is_dropped || route.final_route {
                 break;
             }
         }
-
-        if matched_any {
-            self.metrics
-                .events_transformed
-                .fetch_add(1, Ordering::Relaxed);
-        }
-        ExecutionOutcome {
-            dropped: false,
-            matched_any_route: matched_any,
-            output_idx: selected_output,
-        }
+        output_idx
     }
 
     #[allow(clippy::too_many_arguments, clippy::too_many_lines)]
@@ -1665,13 +1972,24 @@ impl PipelineEngine {
         &self,
         ops: &[CompiledOp],
         tape: &mut EventTape,
-        event_idx: usize,
+        at: &mut Place,
         state: &mut PipelineVmState,
         pii: Option<&PiiFirewall>,
         lookups: Option<&LookupRegistry>,
         now_ms: u64,
     ) {
-        for op in ops {
+        let Place {
+            event_idx,
+            route_idx,
+            op_idx: first_op,
+            ref mut body_text,
+        } = *at;
+        for (op_idx, op) in ops.iter().enumerate().skip(first_op) {
+            if *body_text != BodyText::Read
+                && let Some(ev) = tape.event(event_idx)
+            {
+                body_text.step(op, tape.slice(ev.body));
+            }
             match op {
                 CompiledOp::Filter {
                     expr,
@@ -1692,12 +2010,14 @@ impl PipelineEngine {
                 }
                 CompiledOp::ParseJson { source } => {
                     if copy_source_bytes(tape, event_idx, source, &mut state.scratch_a) {
-                        let _ = parse_json_into(tape, event_idx, &state.scratch_a);
+                        let read = parse_json_into(tape, event_idx, &state.scratch_a).is_ok();
+                        body_text.note(source, &state.scratch_a, read);
                     }
                 }
                 CompiledOp::ParseKv { source } => {
                     if copy_source_bytes(tape, event_idx, source, &mut state.scratch_a) {
-                        let _ = parse_kv_into(tape, event_idx, &state.scratch_a);
+                        let read = parse_kv_into(tape, event_idx, &state.scratch_a) > 0;
+                        body_text.note(source, &state.scratch_a, read);
                     }
                 }
                 CompiledOp::ParseCsv {
@@ -1711,38 +2031,55 @@ impl PipelineEngine {
                         for (dst, src) in hdr_refs[..hlen].iter_mut().zip(headers.iter()) {
                             *dst = src.as_str();
                         }
-                        let _ = parse_csv_into(
+                        let read = parse_csv_into(
                             tape,
                             event_idx,
                             &state.scratch_a,
                             &hdr_refs[..hlen],
                             *delimiter,
-                        );
+                        ) > 0;
+                        body_text.note_by_position(source, &state.scratch_a, read);
                     }
                 }
                 CompiledOp::ParseSyslog { source } => {
                     if copy_source_bytes(tape, event_idx, source, &mut state.scratch_a) {
-                        let _ = parse_syslog_into(
+                        let before = field_len(tape, event_idx);
+                        let read = parse_syslog_into(
                             tape,
                             event_idx,
                             &state.scratch_a,
                             DEFAULT_SYSLOG_YEAR,
-                        );
+                        )
+                        .is_ok_and(|n| n > 0)
+                            || field_len(tape, event_idx) > before;
+                        body_text.note_by_position(source, &state.scratch_a, read);
                     }
                 }
                 CompiledOp::ParseCef { source } => {
                     if copy_source_bytes(tape, event_idx, source, &mut state.scratch_a) {
-                        let _ = parse_cef_into(tape, event_idx, &state.scratch_a);
+                        let before = field_len(tape, event_idx);
+                        let read = parse_cef_into(tape, event_idx, &state.scratch_a)
+                            .is_ok_and(|n| n > 0)
+                            || field_len(tape, event_idx) > before;
+                        body_text.note_by_position(source, &state.scratch_a, read);
                     }
                 }
                 CompiledOp::ParseLeef { source } => {
                     if copy_source_bytes(tape, event_idx, source, &mut state.scratch_a) {
-                        let _ = parse_leef_into(tape, event_idx, &state.scratch_a);
+                        let before = field_len(tape, event_idx);
+                        let read = parse_leef_into(tape, event_idx, &state.scratch_a)
+                            .is_ok_and(|n| n > 0)
+                            || field_len(tape, event_idx) > before;
+                        body_text.note_by_position(source, &state.scratch_a, read);
                     }
                 }
                 CompiledOp::ParseXml { source } => {
                     if copy_source_bytes(tape, event_idx, source, &mut state.scratch_a) {
-                        let _ = parse_xml_into(tape, event_idx, &state.scratch_a);
+                        let before = field_len(tape, event_idx);
+                        let read = parse_xml_into(tape, event_idx, &state.scratch_a)
+                            .is_ok_and(|n| n > 0)
+                            || field_len(tape, event_idx) > before;
+                        body_text.note(source, &state.scratch_a, read);
                     }
                 }
                 CompiledOp::RegexExtract {
@@ -1759,6 +2096,7 @@ impl PipelineEngine {
                             &input,
                             caps,
                         );
+                        body_text.note_by_position(source, &state.scratch_a, caps.is_match());
                         if caps.is_match() {
                             for (idx, field_name) in fields.iter().enumerate() {
                                 if let Some(span) = caps.get_group(idx + 1) {
@@ -1843,11 +2181,17 @@ impl PipelineEngine {
                     }
                 }
                 CompiledOp::SerializeJson { target_field } => {
+                    if body_text.is_kept() && is_body_alias(target_field) {
+                        continue;
+                    }
                     state.scratch_a.clear();
                     tape.serialize_json_into(event_idx, &mut state.scratch_a);
                     set_event_or_field_str(tape, event_idx, target_field, &state.scratch_a);
                 }
                 CompiledOp::SerializeKv { target_field } => {
+                    if body_text.is_kept() && is_body_alias(target_field) {
+                        continue;
+                    }
                     state.scratch_a.clear();
                     tape.serialize_kv_into(event_idx, &mut state.scratch_a);
                     set_event_or_field_str(tape, event_idx, target_field, &state.scratch_a);
@@ -1889,9 +2233,7 @@ impl PipelineEngine {
                             *window_ms,
                         )
                     {
-                        self.metrics
-                            .events_suppressed
-                            .fetch_add(1, Ordering::Relaxed);
+                        state.tally.suppressed += 1;
                         if let Some(ev) = tape.event_mut(event_idx) {
                             ev.dropped = true;
                         }
@@ -1901,9 +2243,12 @@ impl PipelineEngine {
                 CompiledOp::RedactPii => {
                     if let Some(fw) = pii {
                         if let Some(ref mut pii_cache) = state.pii_cache {
-                            let _ = fw.redact_event_cached(tape, event_idx, pii_cache);
+                            let _ = fw.redact_event_tallied(tape, event_idx, pii_cache);
                         } else {
                             let _ = fw.redact_event(tape, event_idx, &mut state.scratch_a);
+                        }
+                        if let Some(ev) = tape.event_mut(event_idx) {
+                            ev.masked = true;
                         }
                     }
                 }
@@ -1987,14 +2332,14 @@ impl PipelineEngine {
                         val,
                         &mut state.scratch_b,
                     );
-                    self.metrics
-                        .metric_points_recorded
-                        .fetch_add(1, Ordering::Relaxed);
+                    state.tally.metric_points += 1;
                 }
                 CompiledOp::NormalizeSchema(schema) => {
                     apply_schema_preset(tape, event_idx, *schema);
                 }
-                CompiledOp::Eval { field, expr_slot } => {
+                CompiledOp::Eval {
+                    field, expr_slot, ..
+                } => {
                     let val = self.compiled_exprs[*expr_slot].eval(tape, event_idx);
                     if is_body_alias(field) || field == b"service" || field == b"service.name" {
                         set_event_or_field_str(tape, event_idx, field, val.as_str().as_bytes());
@@ -2007,15 +2352,25 @@ impl PipelineEngine {
                     target,
                     max_items,
                 } => {
+                    let first_new = tape.len();
+                    let max_items = (*max_items).min(1 + MAX_UNWOUND_EVENTS - state.unwound.len());
                     let has_direct_arr =
                         copy_source_bytes(tape, event_idx, field, &mut state.scratch_a)
                             && state.scratch_a.trim_ascii_start().starts_with(b"[");
                     if has_direct_arr {
-                        apply_unwind_step(tape, event_idx, &state.scratch_a, target, *max_items);
+                        apply_unwind_step(tape, event_idx, &state.scratch_a, target, max_items);
                     } else if let Some(arr_bytes) =
                         extract_json_array_from_body(tape, event_idx, field)
                     {
-                        apply_unwind_step(tape, event_idx, &arr_bytes, target, *max_items);
+                        apply_unwind_step(tape, event_idx, &arr_bytes, target, max_items);
+                    }
+                    for event_idx in first_new..tape.len() {
+                        state.unwound.push(Place {
+                            event_idx,
+                            route_idx,
+                            op_idx: op_idx + 1,
+                            body_text: *body_text,
+                        });
                     }
                 }
                 CompiledOp::ParseAvro {
@@ -2029,13 +2384,13 @@ impl PipelineEngine {
                             tape,
                             event_idx,
                         );
+                        // Binary and base64 bodies hide their contents from the text scan.
+                        body_text.note(source, &state.scratch_a, true);
                     }
                 }
                 CompiledOp::WindowAggregate { slot } => {
                     state.window_aggs[*slot].record_event(tape, event_idx, now_ms);
-                    self.metrics
-                        .metric_points_recorded
-                        .fetch_add(1, Ordering::Relaxed);
+                    state.tally.metric_points += 1;
                 }
                 CompiledOp::Correlate { slot } => {
                     if let Some(session) =
@@ -2077,34 +2432,14 @@ fn apply_unwind_step(
     max_items: usize,
 ) {
     let items = unwind_json_array(raw_array, max_items);
-    if items.is_empty() {
-        return;
-    }
-    set_event_or_field_str(tape, event_idx, target, &items[0]);
-    if items.len() == 1 {
-        return;
-    }
-    let Some(meta) = tape.event(event_idx).copied() else {
+    let Some((first, others)) = items.split_first() else {
         return;
     };
-    let svc_copy = tape.slice(meta.service).to_vec();
-    let body_copy = tape.slice(meta.body).to_vec();
-    let existing_fields: Vec<(Vec<u8>, FieldValue)> = tape
-        .iter_fields(event_idx)
-        .map(|(k, v)| (k.to_vec(), v))
-        .collect();
-    for item in &items[1..] {
-        let new_idx = tape.push_event(
-            meta.kind,
-            meta.timestamp_ns,
-            meta.severity,
-            &svc_copy,
-            &body_copy,
-        );
-        for (k, v) in &existing_fields {
-            let _ = tape.set_field(new_idx, k, *v);
+    set_event_or_field_str(tape, event_idx, target, first);
+    for item in others {
+        if let Some(new_idx) = tape.push_copy(event_idx) {
+            set_event_or_field_str(tape, new_idx, target, item);
         }
-        set_event_or_field_str(tape, new_idx, target, item);
     }
 }
 
@@ -2122,9 +2457,21 @@ fn apply_parse_avro_step(schema: &AvroSchema, raw: &[u8], tape: &mut EventTape, 
     }
 }
 
+/// Counts of one shard that are not in [`PipelineMetrics`] yet.
+#[derive(Debug, Default)]
+struct PipelineTally {
+    events_in: u64,
+    transformed: u64,
+    dropped: u64,
+    suppressed: u64,
+    routes_matched: u64,
+    metric_points: u64,
+}
+
 /// Reusable per-shard VM state eliminating all steady-state heap allocations.
 pub struct PipelineVmState {
     pii_cache: Option<PiiCache>,
+    tally: PipelineTally,
     regex_caches: Vec<MetaCache>,
     regex_captures: Vec<Captures>,
     scratch_a: Vec<u8>,
@@ -2133,6 +2480,8 @@ pub struct PipelineVmState {
     metric_aggs: Vec<LogMetricAggregator>,
     window_aggs: Vec<WindowAggregator>,
     correlators: Vec<SessionCorrelator>,
+    /// The events that `unwind` made of the current one.
+    unwound: Vec<Place>,
 }
 
 impl fmt::Debug for PipelineVmState {
@@ -2181,6 +2530,7 @@ impl PipelineVmState {
             .collect();
         Self {
             pii_cache: pii.map(PiiFirewall::new_cache),
+            tally: PipelineTally::default(),
             regex_caches,
             regex_captures,
             scratch_a: Vec::with_capacity(4096),
@@ -2189,6 +2539,7 @@ impl PipelineVmState {
             metric_aggs,
             window_aggs,
             correlators,
+            unwound: Vec::new(),
         }
     }
 
@@ -2594,6 +2945,163 @@ fn is_body_alias(field: &[u8]) -> bool {
     field.is_empty() || field == b"body" || field == b"_raw"
 }
 
+/// How many events `unwind` steps can make of one, which bounds one `unwind` after another.
+const MAX_UNWOUND_EVENTS: usize = 4096;
+/// How much memory the events made of one may take.
+const MAX_UNWOUND_BYTES: usize = 64 * 1024 * 1024;
+static UNWIND_LOG: RateLimitedLog = RateLimitedLog::new();
+
+/// Which step an event is at.
+#[derive(Clone, Copy)]
+struct Place {
+    event_idx: usize,
+    route_idx: usize,
+    op_idx: usize,
+    body_text: BodyText,
+}
+
+impl Place {
+    const fn start_of(event_idx: usize) -> Self {
+        Self {
+            event_idx,
+            route_idx: 0,
+            op_idx: 0,
+            body_text: BodyText::Untouched,
+        }
+    }
+}
+
+/// Whether the steps so far got any fields out of the body. While it is `Unread` or
+/// `Unnamed`, `serialize_*` leaves the text alone instead of replacing it with an empty record.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum BodyText {
+    Untouched,
+    /// Not parsed yet, and a step has copied the body into a field.
+    Copied,
+    Unread,
+    /// Unread, and a later step may use a field name that the text does not spell out.
+    Unnamed,
+    Read,
+}
+
+impl BodyText {
+    fn is_kept(self) -> bool {
+        matches!(self, Self::Unread | Self::Unnamed)
+    }
+
+    /// Stops keeping the text once a step writes the body, or removes or rewrites a field that
+    /// the text mentions.
+    fn step(&mut self, op: &CompiledOp, text: &[u8]) {
+        let unnamed = matches!(self, Self::Copied | Self::Unnamed);
+        let touches = |field: &[u8]| unnamed || (*self == Self::Unread && names_field(text, field));
+        let writes = |field: &[u8]| is_body_alias(field) || touches(field);
+        let (changed, unnamed) = match op {
+            CompiledOp::KeepFields(_) => (*self != Self::Untouched, false),
+            CompiledOp::DropFields(fields) => (fields.iter().any(|f| touches(f)), false),
+            CompiledOp::Truncate { field, .. } => (touches(field), false),
+            CompiledOp::Unwind { field, target, .. } => (
+                writes(target) || is_body_alias(field) || names_field(text, field),
+                false,
+            ),
+            CompiledOp::Set { field, value } => (
+                writes(field),
+                matches!(value, SetValueTemplate::FieldRef(from) if is_body_alias(from)),
+            ),
+            CompiledOp::CopyField { from, to } => (writes(to), is_body_alias(from)),
+            CompiledOp::Eval {
+                field, reads_body, ..
+            } => (writes(field), *reads_body),
+            CompiledOp::Rename { .. }
+            | CompiledOp::NormalizeSchema(_)
+            | CompiledOp::Flatten { .. }
+            | CompiledOp::Unflatten { .. } => (false, self.is_kept()),
+            _ => (false, false),
+        };
+        if changed {
+            *self = Self::Read;
+        } else if unnamed {
+            *self = match *self {
+                Self::Untouched | Self::Copied => Self::Copied,
+                Self::Read => Self::Read,
+                Self::Unread | Self::Unnamed => Self::Unnamed,
+            };
+        }
+    }
+
+    /// Broken JSON or XML counts as read: its fields may hold what a later step removes, and
+    /// its escapes can hide personal data from the text scan.
+    fn note(&mut self, source: &[u8], input: &[u8], got_fields: bool) {
+        let read = got_fields
+            || (is_body_alias(source)
+                && (input.trim_ascii().is_empty()
+                    || is_json_like(input)
+                    || is_xml_like(input)
+                    || has_escapes(input)));
+        if read {
+            *self = Self::Read;
+        } else if is_body_alias(source) {
+            *self = match *self {
+                Self::Untouched => Self::Unread,
+                Self::Copied => Self::Unnamed,
+                kept => kept,
+            };
+        }
+    }
+
+    /// For parsers whose field names come from the config or the format, not from the text.
+    fn note_by_position(&mut self, source: &[u8], input: &[u8], got_fields: bool) {
+        self.note(source, input, got_fields);
+        if *self == Self::Unread && is_body_alias(source) {
+            *self = Self::Unnamed;
+        }
+    }
+}
+
+/// A syslog priority such as `<34>` is not XML.
+fn is_xml_like(input: &[u8]) -> bool {
+    matches!(input.trim_ascii_start(), [b'<', c, ..] if c.is_ascii_alphabetic() || matches!(c, b'?' | b'!' | b'_'))
+}
+
+fn is_json_like(input: &[u8]) -> bool {
+    let text = input.trim_ascii_start();
+    let array = text
+        .strip_prefix(b"[")
+        .is_some_and(|rest| matches!(rest.trim_ascii_start().first(), Some(b'{' | b'[' | b'"')));
+    array || text.starts_with(b"{")
+}
+
+/// Characters written as `\u0040`, `\x40`, `&#64;` or `%40`. A path like `C:\users` has none.
+/// `%40` is the only link escape that counts: it hides the @ of an email address.
+fn has_escapes(text: &[u8]) -> bool {
+    let hex = |s: &[u8], n: usize| s.len() >= n && s[..n].iter().all(u8::is_ascii_hexdigit);
+    memchr::memchr3_iter(b'\\', b'&', b'%', text).any(|i| match &text[i..] {
+        [b'\\', b'u', b'{', ..] | [b'%', b'4', b'0', ..] => true,
+        [b'\\', b'u' | b'U', rest @ ..] => hex(rest, 4),
+        [b'\\', b'x' | b'X', rest @ ..] => hex(rest, 2),
+        [b'&', b'#', c, ..] => c.is_ascii_digit() || matches!(c, b'x' | b'X'),
+        rest => rest.starts_with(b"&commat;"),
+    })
+}
+
+fn field_len(tape: &EventTape, event_idx: usize) -> u32 {
+    tape.event(event_idx).map_or(0, |e| e.field_len)
+}
+
+/// Looks for the last part of the field's path that is a name, so `tokens.0` looks for `tokens`.
+fn names_field(text: &[u8], field: &[u8]) -> bool {
+    let name = field
+        .rsplit(|b| matches!(b, b'.' | b'[' | b']'))
+        .map(|part| part.strip_prefix(b"@").unwrap_or(part))
+        .find(|part| !part.iter().all(u8::is_ascii_digit));
+    let Some(name) = name else { return true };
+    let in_word = |b: Option<&u8>| b.is_some_and(u8::is_ascii_alphanumeric);
+    text.windows(name.len()).enumerate().any(|(i, w)| {
+        w.eq_ignore_ascii_case(name)
+            && !in_word(text[..i].last())
+            && !in_word(text.get(i + name.len()))
+    })
+}
+
 fn copy_source_bytes(tape: &EventTape, event_idx: usize, source: &[u8], dst: &mut Vec<u8>) -> bool {
     dst.clear();
     let slice = if is_body_alias(source) {
@@ -2672,8 +3180,11 @@ fn rekey_fields(
     }
 }
 
-fn utf8_floor_boundary(s: &[u8], max_bytes: usize) -> usize {
-    let mut cut = max_bytes.min(s.len());
+pub(crate) fn utf8_floor_boundary(s: &[u8], max_bytes: usize) -> usize {
+    if max_bytes >= s.len() {
+        return s.len();
+    }
+    let mut cut = max_bytes;
     while cut > 0 && (s[cut] & 0xC0) == 0x80 {
         cut -= 1;
     }
@@ -3304,9 +3815,10 @@ mod tests {
         tape.set_str(e2, b"sid", b"s-1");
         tape.set_str(e2, b"state", b"done");
         let _ = engine.execute_event(&mut tape, e2, &mut state, None, None, 1_500);
+        // Each of the 3 items of the first event counts.
         assert_eq!(
             tape.get_field(e2, b"correlation.event_count"),
-            Some(FieldValue::Int(2))
+            Some(FieldValue::Int(4))
         );
         assert_eq!(
             tape.get_field(e2, b"correlation.completed"),
@@ -3345,5 +3857,536 @@ mod tests {
                 "expected error for {bad_step}"
             );
         }
+    }
+
+    fn run_steps(steps: &str, body: &[u8]) -> Vec<u8> {
+        let cfg: PipelinesConfig = toml::from_str(&format!(
+            "enabled = true\n[[routes]]\nname = \"r\"\nfilter = \"true\"\npipeline = \"p\"\n\
+             [[pipelines]]\nname = \"p\"\nsteps = [{steps}]\n"
+        ))
+        .unwrap();
+        let pii = PiiFirewall::compile(&PiiConfig {
+            enabled: true,
+            default_action: PiiAction::Mask,
+            detect_email: true,
+            ..PiiConfig::default()
+        })
+        .unwrap();
+        let engine = PipelineEngine::compile(&cfg).unwrap();
+        let mut state = PipelineVmState::new(&engine, None);
+        let mut tape = EventTape::default();
+        let ev = tape.push_event(EventKind::Log, 0, 9, b"svc", body);
+        engine.execute_event(&mut tape, ev, &mut state, Some(&pii), None, 100);
+        tape.slice(tape.event(ev).unwrap().body).to_vec()
+    }
+
+    /// The bodies that come out of steps with routes, one line each.
+    fn run_routes(routes: &str, body: &[u8]) -> String {
+        let cfg: PipelinesConfig = toml::from_str(&format!("enabled = true\n{routes}")).unwrap();
+        let pii = PiiFirewall::compile(&PiiConfig {
+            enabled: true,
+            detect_email: true,
+            ..PiiConfig::default()
+        })
+        .unwrap();
+        let engine = PipelineEngine::compile(&cfg).unwrap();
+        let mut state = PipelineVmState::new(&engine, None);
+        let mut tape = EventTape::default();
+        let ev = tape.push_event(EventKind::Log, 0, 9, b"svc", body);
+        let outcome = engine.execute_event(&mut tape, ev, &mut state, Some(&pii), None, 100);
+        assert_eq!(outcome.dropped, tape.first_kept(0).is_none());
+        assert!(state.unwound.is_empty());
+        (0..tape.len())
+            .filter_map(|idx| tape.event(idx).filter(|event| !event.dropped))
+            .map(|event| String::from_utf8_lossy(tape.slice(event.body)).into_owned() + "\n")
+            .collect()
+    }
+
+    #[test]
+    fn steps_after_unwind_run_on_every_new_event() {
+        const JSON: &str = r#"{type="parse_json"}"#;
+        const SPLIT: &str = r#"{type="unwind",field="items",target="body"}"#;
+        let run = |steps: &str, body: &str| {
+            let route = "[[routes]]\nname = \"r\"\nfilter = \"true\"\npipeline = \"p\"\n";
+            let pipeline = format!("[[pipelines]]\nname = \"p\"\nsteps = [{steps}]\n");
+            run_routes(&format!("{route}{pipeline}"), body.as_bytes())
+        };
+        let mails = r#"{"items":["a jane@example.com","b bob@example.com","c"]}"#;
+        let out = run(&format!(r#"{JSON},{SPLIT},{{type="redact_pii"}}"#), mails);
+        assert_eq!(out.lines().count(), 3);
+        assert!(!out.contains("example.com"), "{out}");
+
+        let levels = r#"{"items":["drop me","keep 1","keep 2"]}"#;
+        let keep = r#"{type="filter",expr='body contains "keep"',drop_on_false=true}"#;
+        let out = run(&format!("{JSON},{SPLIT},{keep}"), levels);
+        assert_eq!(out, "keep 1\nkeep 2\n");
+        let none = r#"{type="filter",expr='body contains "other"',drop_on_false=true}"#;
+        assert_eq!(run(&format!("{JSON},{SPLIT},{none}"), levels), "");
+
+        // One list in another, and no more events than the limit.
+        let nested = r#"{"items":[[1,2],[3],4]}"#;
+        let again = r#"{type="unwind",field="body",target="body"}"#;
+        let out = run(&format!("{JSON},{SPLIT},{again}"), nested);
+        assert_eq!(out, "1\n3\n4\n2\n");
+        let long = format!("[{}1]", "1,".repeat(1000));
+        let split = r#"{type="unwind",field="body",target="n",max_items=1024}"#;
+        let out = run(&format!("{split},{split}"), &long);
+        assert_eq!(out.lines().count(), MAX_UNWOUND_EVENTS + 1);
+    }
+
+    #[test]
+    fn unwind_does_not_make_many_large_events() {
+        let routes = |after: &str| {
+            format!(
+                r#"[[routes]]
+                name = "r"
+                filter = "true"
+                pipeline = "p"
+                [[pipelines]]
+                name = "p"
+                steps = [
+                    {{type="parse_json"}},
+                    {{type="unwind",field="items",target="item",max_items=1024}},
+                    {after}
+                ]"#
+            )
+        };
+        let text = "x".repeat(1024 * 1024);
+        let body = format!(r#"{{"text":"{text}","items":[{}1]}}"#, "1,".repeat(1000));
+        for steps in ["", r#"{type="serialize_json"}"#] {
+            let out = run_routes(&routes(steps), body.as_bytes());
+            assert!(out.len() > MAX_UNWOUND_BYTES / 8, "{}", out.len());
+            assert!(
+                out.len() < MAX_UNWOUND_BYTES + 4 * body.len(),
+                "{}",
+                out.len()
+            );
+        }
+        // All of them fit once the large texts are gone.
+        let small = r#"{type="drop_fields",fields=["text","items"]},{type="set",field="body",value="small"}"#;
+        let out = run_routes(&routes(small), body.as_bytes());
+        assert_eq!(out, "small\n".repeat(1001));
+    }
+
+    #[test]
+    fn events_made_by_unwind_go_through_later_routes() {
+        let routes = r#"
+            [[routes]]
+            name = "split"
+            filter = 'body contains "items"'
+            pipeline = "split"
+            final_route = false
+            [[routes]]
+            name = "odd"
+            filter = 'body contains "odd"'
+            pipeline = "mask"
+            [[pipelines]]
+            name = "split"
+            steps = [{type="parse_json"},{type="unwind",field="items",target="body"}]
+            [[pipelines]]
+            name = "mask"
+            steps = [{type="set",field="body",value="was odd"}]
+        "#;
+        let out = run_routes(routes, br#"{"items":["odd 1","even 2","odd 3"]}"#);
+        assert_eq!(out, "was odd\neven 2\nwas odd\n");
+    }
+
+    #[test]
+    fn serialize_keeps_text_that_no_parser_could_read() {
+        const JSON: &str = r#"{type="parse_json"},{type="redact_pii"},{type="serialize_json"}"#;
+        const KV: &str = r#"{type="parse_kv"},{type="redact_pii"},{type="serialize_kv"}"#;
+
+        // Plain text keeps its words and still has personal data hidden.
+        for steps in [JSON, KV] {
+            let out = run_steps(steps, b"payment failed for jane.doe@example.com");
+            assert!(contains_subslice(&out, b"payment failed for "), "{steps}");
+            assert!(!contains_subslice(&out, b"jane.doe@example.com"), "{steps}");
+        }
+
+        // Dates in brackets are text, not a JSON array.
+        let dated = b"[2026-12-27 10:00] ERROR disk full";
+        assert_eq!(run_steps(JSON, dated), dated);
+
+        // Readable JSON is still rewritten from its fields.
+        let trimmed = run_steps(
+            r#"{type="parse_json"},{type="drop_fields",fields=["b"]},{type="serialize_json"}"#,
+            br#"{"a":"1","b":"2"}"#,
+        );
+        assert_eq!(trimmed, br#"{"a":"1"}"#);
+
+        // One parser that works is enough, whatever the order.
+        for steps in [
+            r#"{type="parse_json"},{type="parse_kv"},{type="serialize_json"}"#,
+            r#"{type="parse_kv"},{type="parse_json"},{type="serialize_json"}"#,
+        ] {
+            assert_eq!(run_steps(steps, b"a=x"), br#"{"a":"x"}"#, "{steps}");
+        }
+    }
+
+    #[test]
+    #[allow(clippy::too_many_lines)]
+    fn unread_text_never_carries_what_a_step_removes() {
+        const DROP: &str = r#"{type="drop_fields",fields=["user.password"]}"#;
+        const KEEP: &str = r#"{type="keep_fields",fields=["level"]}"#;
+        const SET: &str = r#"{type="set",field="password",value="x"}"#;
+        const JSON: &str = r#"{type="parse_json"}"#;
+        const OUT: &str = r#"{type="redact_pii"},{type="serialize_json"}"#;
+
+        // Broken JSON goes out as the fields that were read, whatever is left in the text.
+        for steps in [DROP, KEEP] {
+            for body in [
+                br#"{"level":"info","user":{"password":"hunter2"},"msg":"cut o"#.as_slice(),
+                br#"{password:"hunter2"}"#,
+                br#"[{"password":"hunter2"}]"#,
+            ] {
+                let out = run_steps(&format!("{JSON},{steps},{OUT}"), body);
+                assert!(out.starts_with(b"{"), "{steps} {out:?}");
+            }
+        }
+
+        // Plain text that spells out the field, or has fields not on the keep list.
+        for steps in [DROP, KEEP, SET] {
+            for body in [
+                b"login password=hunter2".as_slice(),
+                b"login Password : hunter2",
+                br#"login {"password": "hunter2"}"#,
+                br#"login {\"password\":\"hunter2\"}"#,
+                b"login <password>hunter2</password>",
+                b"login password hunter2",
+            ] {
+                let out = run_steps(&format!("{JSON},{steps},{OUT}"), body);
+                assert!(!contains_subslice(&out, b"hunter2"), "{steps} {out:?}");
+            }
+        }
+        let text = b"passwords rotated on db-01";
+        assert_eq!(run_steps(&format!("{JSON},{DROP},{OUT}"), text), text);
+
+        // Fields read from anywhere make the record, not the body text.
+        let out = run_steps(
+            r#"{type="parse_json"},{type="set",field="extra",value="b=2"},{type="parse_kv",source="extra"},{type="drop_fields",fields=["extra"]},{type="serialize_json"}"#,
+            b"plain words",
+        );
+        assert_eq!(out, br#"{"b":2}"#);
+
+        // Escaped personal data cannot be seen by the text scan.
+        for body in [
+            br#"{"user":"jane\u0040example.com"#.as_slice(),
+            br#"login "jane\u0040example.com""#,
+            br"login jane\x40example.com",
+            b"login jane&#64;example.com",
+            b"login jane&#x40;example.com",
+            b"login jane&commat;example.com",
+            br"login jane\u{40}example.com",
+            b"GET /reset?user=jane%40example.com 200",
+        ] {
+            let out = run_steps(&format!("{JSON},{OUT}"), body);
+            assert!(!contains_subslice(&out, b"example.com"), "{out:?}");
+        }
+
+        // Fields taken out by regex_extract or parse_avro are the record from then on.
+        let regex =
+            r#"{type="regex_extract",pattern="pin ([0-9]+) for ([a-z]+)",fields=["pin","user"]}"#;
+        let drop_pin = r#"{type="drop_fields",fields=["pin"]}"#;
+        let out = run_steps(
+            &format!("{JSON},{regex},{drop_pin},{OUT}"),
+            b"pin 9911 for jane",
+        );
+        assert_eq!(out, br#"{"user":"jane"}"#);
+        let avro = r#"{type="parse_avro",schema_json='{"type":"record","name":"r","fields":[{"name":"pin","type":"string"},{"name":"user","type":"string"}]}'}"#;
+        let out = run_steps(
+            &format!("{JSON},{avro},{drop_pin},{OUT}"),
+            b"\x089911\x08jane",
+        );
+        assert_eq!(out, br#"{"user":"jane"}"#);
+
+        // A record with a stray byte at the end is still not text.
+        let out = run_steps(
+            &format!("{JSON},{avro},{drop_pin},{OUT}"),
+            b"\x089911\x08jane!",
+        );
+        assert!(!contains_subslice(&out, b"9911"), "{out:?}");
+
+        // Cut-off XML goes out as its fields, and attribute names carry an @ in the config.
+        let attr = r#"{type="drop_fields",fields=["login.@password"]}"#;
+        for body in [
+            br#"<login password="hunter2" user="bob"#.as_slice(),
+            b"login password=hunter2",
+        ] {
+            let out = run_steps(&format!(r#"{{type="parse_xml"}},{attr},{OUT}"#), body);
+            assert!(!contains_subslice(&out, b"hunter2"), "{out:?}");
+        }
+
+        // Names given by position are never in the text, so a later drop or set ends it.
+        let set_pin = r#"{type="set",field="pin",value="x"}"#;
+        for step in [drop_pin, set_pin] {
+            let out = run_steps(&format!("{regex},{step},{OUT}"), b"code 9911 jane");
+            assert!(!contains_subslice(&out, b"9911"), "{step} {out:?}");
+        }
+        let text = b"disk full on db-01";
+        assert_eq!(run_steps(&format!("{regex},{OUT}"), text), text);
+
+        // A place in a list is dropped by the name of the list.
+        for field in ["tokens.0", "tokens[0]", "0"] {
+            let out = run_steps(
+                &format!(r#"{JSON},{{type="drop_fields",fields=["{field}"]}},{OUT}"#),
+                br#"app: {"tokens":["hunter2"]}"#,
+            );
+            assert!(!contains_subslice(&out, b"hunter2"), "{field} {out:?}");
+        }
+
+        // A copy of the body that is dropped again takes the body with it.
+        for copy in [
+            r#"{type="copy_field",from="body",to="tmp"}"#,
+            r#"{type="set",field="tmp",value="${body}"}"#,
+            r#"{type="eval",field="tmp",expr="body"}"#,
+        ] {
+            let out = run_steps(
+                &format!(r#"{JSON},{copy},{{type="drop_fields",fields=["tmp"]}},{OUT}"#),
+                b"pin 9911 for jane",
+            );
+            assert!(!contains_subslice(&out, b"9911"), "{copy} {out:?}");
+            for steps in [
+                format!(r#"{copy},{JSON},{{type="drop_fields",fields=["tmp"]}},{OUT}"#),
+                format!(r#"{copy},{{type="drop_fields",fields=["tmp"]}},{JSON},{OUT}"#),
+                format!("{copy},{KEEP},{JSON},{OUT}"),
+            ] {
+                let out = run_steps(&steps, b"pin 9911 for jane");
+                assert!(!contains_subslice(&out, b"9911"), "{steps} {out:?}");
+            }
+        }
+
+        // A list in the body that is split into a field is no longer text.
+        let unwind = r#"{type="unwind",field="body",target="tmp"}"#;
+        let drop_tmp = r#"{type="drop_fields",fields=["tmp"]}"#;
+        for steps in [
+            format!("{JSON},{unwind},{drop_tmp},{OUT}"),
+            format!("{unwind},{drop_tmp},{JSON},{OUT}"),
+            format!("{JSON},{unwind},{KEEP},{OUT}"),
+        ] {
+            let out = run_steps(&steps, b"[9911, 4242]");
+            assert!(!contains_subslice(&out, b"9911"), "{steps} {out:?}");
+        }
+
+        // Once a step writes the body, the record goes out as its fields.
+        for copy in [
+            r#"{type="copy_field",from="secret",to="body"}"#,
+            r#"{type="set",field="body",value="${secret}"}"#,
+            r#"{type="eval",field="body",expr="secret"}"#,
+            r#"{type="unwind",field="secret",target="body"}"#,
+        ] {
+            let drop = r#"{type="drop_fields",fields=["secret"]}"#;
+            for steps in [
+                format!(
+                    r#"{{type="set",field="secret",value="hunter2"}},{JSON},{copy},{drop},{OUT}"#
+                ),
+                format!(
+                    r#"{{type="set",field="secret",value="hunter2"}},{copy},{drop},{JSON},{OUT}"#
+                ),
+            ] {
+                let out = run_steps(&steps, b"plain words");
+                assert!(out.starts_with(b"{"), "{steps} {out:?}");
+            }
+        }
+
+        // Paths and links are not escapes.
+        for text in [
+            br"open C:\users\xampp failed".as_slice(),
+            b"GET /a%20b?c=1&d=2 200",
+        ] {
+            assert_eq!(run_steps(&format!("{JSON},{OUT}"), text), text);
+        }
+
+        // A dropped field may be spelled another way in the text once fields are renamed.
+        let out = run_steps(
+            &format!(
+                r#"{{type="parse_syslog"}},{{type="normalize_schema",schema="ecs"}},{{type="drop_fields",fields=["user.name"]}},{OUT}"#
+            ),
+            b"login user=bob",
+        );
+        assert!(!contains_subslice(&out, b"bob"), "{out:?}");
+        let out = run_steps(
+            &format!(
+                r#"{{type="parse_json"}},{{type="normalize_schema",schema="ecs"}},{{type="set",field="user.name",value="x"}},{OUT}"#
+            ),
+            b"login user=bob",
+        );
+        assert!(!contains_subslice(&out, b"bob"), "{out:?}");
+    }
+
+    #[test]
+    fn unread_text_is_remembered_across_routes() {
+        let cfg: PipelinesConfig = toml::from_str(
+            r#"
+            enabled = true
+            [[routes]]
+            name = "first"
+            filter = "true"
+            pipeline = "trim"
+            final_route = false
+            [[routes]]
+            name = "second"
+            filter = "true"
+            pipeline = "out"
+            [[pipelines]]
+            name = "trim"
+            steps = [{ type = "parse_json" }, { type = "drop_fields", fields = ["password"] }]
+            [[pipelines]]
+            name = "out"
+            steps = [{ type = "parse_cef" }, { type = "serialize_json" }]
+            "#,
+        )
+        .unwrap();
+        let engine = PipelineEngine::compile(&cfg).unwrap();
+        let mut state = PipelineVmState::new(&engine, None);
+        let mut tape = EventTape::default();
+        for body in [
+            br#"{"a":"1","password":"hunter2","#.as_slice(),
+            b"password=hunter2",
+        ] {
+            let ev = tape.push_event(EventKind::Log, 0, 9, b"svc", body);
+            engine.execute_event(&mut tape, ev, &mut state, None, None, 100);
+            let out = tape.slice(tape.event(ev).unwrap().body);
+            assert!(!contains_subslice(out, b"hunter2"), "{out:?}");
+        }
+    }
+
+    fn run_unwind(routes: &str, body: &[u8]) -> (ExecutionOutcome, Vec<(bool, String)>) {
+        let cfg: PipelinesConfig = toml::from_str(&format!("enabled = true\n{routes}")).unwrap();
+        let pii = PiiFirewall::compile(&PiiConfig {
+            enabled: true,
+            default_action: PiiAction::Mask,
+            detect_email: true,
+            ..PiiConfig::default()
+        })
+        .unwrap();
+        let engine = PipelineEngine::compile(&cfg).unwrap();
+        let mut state = PipelineVmState::new(&engine, None);
+        let mut tape = EventTape::default();
+        let ev = tape.push_event(EventKind::Log, 0, 9, b"svc", body);
+        let outcome = engine.execute_event(&mut tape, ev, &mut state, Some(&pii), None, 100);
+        let events = (0..tape.len())
+            .map(|i| {
+                let e = tape.event(i).unwrap();
+                let body = String::from_utf8_lossy(tape.slice(e.body)).into_owned();
+                (e.dropped, body)
+            })
+            .collect();
+        (outcome, events)
+    }
+
+    #[test]
+    fn steps_after_unwind_run_on_every_item() {
+        const BODY: &[u8] =
+            br#"{"secret":"hunter2","users":["a@example.com","b@example.com","c"]}"#;
+        const TAIL: &str =
+            r#"{type="keep_fields",fields=["user"]},{type="redact_pii"},{type="serialize_json"}"#;
+        let want = [
+            r#"{"user":"[REDACTED:EMAIL]"}"#,
+            r#"{"user":"[REDACTED:EMAIL]"}"#,
+            r#"{"user":"c"}"#,
+        ];
+
+        // In the same route.
+        let split = r#"{type="parse_json"},{type="unwind",field="users",target="user"}"#;
+        let (outcome, events) = run_unwind(
+            &format!(
+                "[[routes]]\nname=\"r\"\nfilter=\"true\"\npipeline=\"p\"\n\
+                 [[pipelines]]\nname=\"p\"\nsteps=[{split},{TAIL}]"
+            ),
+            BODY,
+        );
+        assert!(!outcome.dropped);
+        assert_eq!(events, want.map(|w| (false, w.to_owned())));
+
+        // In the next route.
+        let two_routes = |filter: &str| {
+            format!(
+                "[[routes]]\nname=\"a\"\nfilter=\"true\"\npipeline=\"split\"\nfinal_route=false\n\
+                 [[routes]]\nname=\"b\"\nfilter=\"true\"\npipeline=\"out\"\n\
+                 [[pipelines]]\nname=\"split\"\nsteps=[{split}]\n\
+                 [[pipelines]]\nname=\"out\"\nsteps=[{filter}{TAIL}]"
+            )
+        };
+        let (_, events) = run_unwind(&two_routes(""), BODY);
+        assert_eq!(events, want.map(|w| (false, w.to_owned())));
+
+        // Each item is kept or dropped by itself, and the log only counts as dropped with all of them.
+        let only = |expr: &str| format!("{{type=\"filter\",expr='{expr}',drop_on_false=true}},");
+        let (outcome, events) = run_unwind(&two_routes(&only(r#"user == "c""#)), BODY);
+        assert!(!outcome.dropped);
+        assert_eq!(
+            events.iter().map(|e| e.0).collect::<Vec<_>>(),
+            [true, true, false]
+        );
+        assert_eq!(events[2].1, want[2]);
+        let (outcome, events) = run_unwind(&two_routes(&only(r#"user == "z""#)), BODY);
+        assert!(outcome.dropped && events.iter().all(|e| e.0));
+    }
+
+    #[test]
+    fn several_unwind_steps_cannot_multiply_without_limit() {
+        let list = format!("[{}]", vec!["1"; 200].join(","));
+        let step =
+            |f: &str| format!(r#"{{type="unwind",field="{f}",target="{f}1",max_items=1024}}"#);
+        let (_, events) = run_unwind(
+            &format!(
+                "[[routes]]\nname=\"r\"\nfilter=\"true\"\npipeline=\"p\"\n\
+                 [[pipelines]]\nname=\"p\"\nsteps=[{},{},{}]",
+                step("a"),
+                step("b"),
+                step("c")
+            ),
+            format!(r#"{{"a":{list},"b":{list},"c":{list}}}"#).as_bytes(),
+        );
+        assert!(
+            events.len() > 200 && events.len() <= MAX_UNWOUND_EVENTS + 1,
+            "{}",
+            events.len()
+        );
+    }
+
+    #[test]
+    fn unwind_of_a_large_log_stays_within_the_byte_limit() {
+        let items = vec!["\"x@example.com\""; 300].join(",");
+        let body = format!(
+            r#"{{"pad":"{}","users":[{items}]}}"#,
+            "p".repeat(MAX_UNWOUND_BYTES / 100)
+        );
+        let run = |tail: &str| {
+            run_unwind(
+                &format!(
+                    "[[routes]]\nname=\"r\"\nfilter=\"true\"\npipeline=\"p\"\n\
+                     [[pipelines]]\nname=\"p\"\nsteps=[{{type=\"parse_json\"}},\
+                     {{type=\"unwind\",field=\"users\",target=\"user\",max_items=1024}},{tail}]"
+                ),
+                body.as_bytes(),
+            )
+            .1
+        };
+        // The items share the body, so all 300 fit.
+        let small = run(r#"{type="keep_fields",fields=["user"]},{type="serialize_json"}"#);
+        assert_eq!(small.iter().filter(|e| !e.0).count(), 300);
+
+        // Masking rewrites the body for every item: what does not fit is dropped, never sent raw.
+        let large = run(r#"{type="redact_pii"}"#);
+        let kept: Vec<_> = large.iter().filter(|e| !e.0).collect();
+        assert!(!kept.is_empty() && kept.len() < 300, "{}", kept.len());
+        assert!(kept.iter().all(|e| !e.1.contains("x@example.com")));
+    }
+
+    #[test]
+    fn unwound_items_remember_what_was_read_from_the_body() {
+        // The text spells out no field, so every item keeps it, in the same and in the next route.
+        let steps = r#"{type="set",field="ids",value="[1,2]"},{type="parse_json"},{type="unwind",field="ids",target="id"}"#;
+        let (_, events) = run_unwind(
+            &format!(
+                "[[routes]]\nname=\"a\"\nfilter=\"true\"\npipeline=\"split\"\nfinal_route=false\n\
+                 [[routes]]\nname=\"b\"\nfilter=\"true\"\npipeline=\"out\"\n\
+                 [[pipelines]]\nname=\"split\"\nsteps=[{steps}]\n\
+                 [[pipelines]]\nname=\"out\"\nsteps=[{{type=\"serialize_json\"}}]"
+            ),
+            b"disk full on db-01",
+        );
+        assert_eq!(events, vec![(false, "disk full on db-01".to_owned()); 2]);
     }
 }

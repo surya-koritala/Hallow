@@ -15,7 +15,7 @@
 # Key Rigor Properties:
 #   - Local NVMe SSD on SUT (/mnt/nvme/var/log/pods/...) so disk read never bottlenecks 60s CRI tailing.
 #   - Every agent runs >= 60s to full EOF + sink receipt (default per-agent corpus sizing:
-#     Hallow 60M lines ~10.5 GB, Vector 6.5M, OTel 4.6M, Fluent Bit 4.5M; or SAME_CORPUS_ALL=1).
+#     Hallow 260M lines ~42.7 GB, Vector 6.5M, OTel 4.6M, Fluent Bit 4.5M; or SAME_CORPUS_ALL=1).
 #   - Exact sink-receipt clock separation:
 #       startup_ms           = wall time from launch until SINK receives first batch (first_log_us)
 #       steady_window_s      = (last_log_us - first_log_us) / 1e6
@@ -86,7 +86,7 @@ fi
 
 # Per-agent physical CRI line counts (each MUST be divisible by 10: 8 'F' + 1 'P' + 1 'F' = 9 logical events).
 # Sized so EVERY agent sustains >= 60s to full EOF + sink receipt while keeping 4x5 repeats inside ~25 min.
-HALLOW_CRI_LINES="${HALLOW_CRI_LINES:-60000000}"
+HALLOW_CRI_LINES="${HALLOW_CRI_LINES:-260000000}"
 FLUENTBIT_CRI_LINES="${FLUENTBIT_CRI_LINES:-4500000}"
 VECTOR_CRI_LINES="${VECTOR_CRI_LINES:-6500000}"
 OTEL_CRI_LINES="${OTEL_CRI_LINES:-4600000}"
@@ -1375,7 +1375,7 @@ kind = "otlp_http"
 endpoint = "http://${SINK_PRIV}:19080/v1/logs"
 signals = ["logs"]
 compression = "none"
-concurrency = 4
+concurrency = 8
 queue_capacity = 256
 max_queue_bytes = 8388608
 on_backpressure = "block"

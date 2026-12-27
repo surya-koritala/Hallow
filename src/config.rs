@@ -747,6 +747,9 @@ pub struct LogsConfig {
     pub passthrough_severity_min: u8,
     /// Max hot log records packed into one outbound OTLP `ExportLogsServiceRequest` batch.
     pub batch_max_records: usize,
+    /// Enable the single-pass direct log path when every active feature is supported (`false`
+    /// forces today's OTLP / shard / tape path).
+    pub direct_path: bool,
 }
 
 impl Default for LogsConfig {
@@ -759,6 +762,7 @@ impl Default for LogsConfig {
             max_children_per_node: 64,
             passthrough_severity_min: 0,
             batch_max_records: 512,
+            direct_path: true,
         }
     }
 }
@@ -1779,6 +1783,9 @@ impl HallowConfig {
                     "destination '{name}' has invalid wal_sync_mode '{}' (expected relaxed or fsync)",
                     dest.wal_sync_mode
                 ));
+            }
+            if let Err(error) = dest.check_attributes_field() {
+                errors.push(error);
             }
             if dest.kind == crate::destinations::DestinationKind::Clickhouse
                 && !matches!(

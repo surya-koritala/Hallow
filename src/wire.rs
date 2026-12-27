@@ -123,6 +123,8 @@ pub struct LogRecordView<'a> {
     pub raw_resource: &'a [u8],
     pub raw_scope: &'a [u8],
     pub raw_log_record: &'a [u8],
+    /// The part of `raw_log_record` that has its attributes. Other fields may be in between.
+    pub raw_attributes: &'a [u8],
 }
 
 /// Summary counters returned by [`scan_export_logs_request`].
@@ -1144,9 +1146,11 @@ fn scan_log_record<'a>(
     let mut body: &'a [u8] = &[];
     let mut trace_id: &'a [u8] = &[];
     let mut span_id: &'a [u8] = &[];
+    let mut attributes = 0..0;
 
     let mut pos = 0;
     while pos < raw_log_record.len() {
+        let start = pos;
         let (field_num, wire_type) = read_tag(raw_log_record, &mut pos)?;
         match (field_num, wire_type) {
             (1, WIRE_I64) => time_unix_nano = read_fixed64(raw_log_record, &mut pos)?,
@@ -1161,6 +1165,13 @@ fn scan_log_record<'a>(
             (5, WIRE_LEN) => {
                 let any_bytes = read_len_delimited(raw_log_record, &mut pos)?;
                 body = scan_any_value_string(any_bytes, depth + 1)?.unwrap_or(any_bytes);
+            }
+            (6, WIRE_LEN) => {
+                skip_field(raw_log_record, &mut pos, wire_type)?;
+                if attributes.is_empty() {
+                    attributes.start = start;
+                }
+                attributes.end = pos;
             }
             (9, WIRE_LEN) => trace_id = read_len_delimited(raw_log_record, &mut pos)?,
             (10, WIRE_LEN) => span_id = read_len_delimited(raw_log_record, &mut pos)?,
@@ -1181,6 +1192,7 @@ fn scan_log_record<'a>(
         raw_resource,
         raw_scope,
         raw_log_record,
+        raw_attributes: &raw_log_record[attributes],
     })
 }
 

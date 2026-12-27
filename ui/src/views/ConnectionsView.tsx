@@ -134,7 +134,8 @@ export default function ConnectionsView(props: ConnectionsViewProps) {
       return (
         c.name.toLowerCase().includes(q) ||
         c.id.toLowerCase().includes(q) ||
-        c.protocol.toLowerCase().includes(q) ||
+        c.id.includes(q) ||
+            c.protocol.toLowerCase().includes(q) ||
         c.summary.toLowerCase().includes(q)
       );
     });
@@ -265,7 +266,7 @@ export default function ConnectionsView(props: ConnectionsViewProps) {
     const info = activeConnector();
     const ep = endpoint().trim();
     if (!ep) {
-      props.onNotify('Enter a SaaS collector endpoint URL first', true);
+      props.onNotify('Enter an address first', true);
       return;
     }
     setCollectorTesting(true);
@@ -317,7 +318,7 @@ export default function ConnectionsView(props: ConnectionsViewProps) {
     const info = activeConnector();
     const ep = endpoint().trim();
     if (!ep) {
-      props.onNotify('Enter an endpoint or broker address first', true);
+      props.onNotify('Enter an address first', true);
       return;
     }
     setModalTesting(true);
@@ -827,8 +828,8 @@ default_service = "${name}"
       settingsDialogRef?.close();
       props.onNotify(
         res.version
-          ? `Applied ${connName()} live across fleet (bundle v${res.version})`
-          : `Applied ${connName()} live with zero downtime`,
+          ? `${connName()} sent to the fleet as version ${res.version}`
+          : `${connName()} is on`,
       );
     } catch (err) {
       props.onNotify(err instanceof Error ? err.message : String(err), true);
@@ -850,16 +851,16 @@ default_service = "${name}"
 
   const endpointLabel = () => {
     const c = activeConnector();
-    if (c.isKafka) return 'Bootstrap Brokers (comma-separated)';
-    if (c.isColdLake) return 'Object Store URI (s3://, gs://, az://, file://)';
-    if (c.id === 'src_files') return 'File Paths / Globs (comma-separated)';
-    if (c.id === 'src_host_metrics') return 'Host Root Prefix (optional, e.g. /hostfs)';
-    if (c.id === 'src_journald') return 'Journal Directory (optional, e.g. /var/log/journal)';
-    if (c.id === 'src_unix_socket') return 'Unix Socket Path';
-    if (c.id === 'src_k8s_events') return 'Kubernetes API Server URL';
-    if (c.id === 'src_prometheus_scrape') return 'Scrape Target URL';
-    if (c.id === 'src_cloudwatch_logs') return 'Custom Endpoint URL (optional)';
-    return 'Endpoint URL or Host:Port';
+    if (c.isKafka) return 'Brokers, separated by commas';
+    if (c.isColdLake) return 'Storage address (s3, gs, az or file)';
+    if (c.id === 'src_files') return 'File paths, separated by commas';
+    if (c.id === 'src_host_metrics') return 'Host root folder (optional), for example /hostfs';
+    if (c.id === 'src_journald') return 'Journal folder (optional), for example /var/log/journal';
+    if (c.id === 'src_unix_socket') return 'Socket path';
+    if (c.id === 'src_k8s_events') return 'Kubernetes API address';
+    if (c.id === 'src_prometheus_scrape') return 'Address to read from';
+    if (c.id === 'src_cloudwatch_logs') return 'Custom address (optional)';
+    return 'Address';
   };
 
   const endpointRequired = () => {
@@ -911,21 +912,21 @@ default_service = "${name}"
     <>
       <div class="between">
         <span class="muted">
-          Manage external sources &amp; sinks, verify live connectivity, and replay DLQ or Parquet archives.
+          Where logs come from and where they go.
         </span>
         <div class="row">
           <button type="button" class="btn" onClick={() => props.onOpenDlq('', '')}>
-            Replay DLQ
+            Send saved logs again
           </button>
           <button type="button" class="btn" onClick={() => props.onOpenColdReplay()}>
-            Cold Parquet Replay
+            Send stored logs
           </button>
           <button
             type="button"
             class="btn btn-primary"
             onClick={() => openCatalogSettings(CONNECTOR_CATALOG[0])}
           >
-            + Add Connection
+            Add connection
           </button>
         </div>
       </div>
@@ -933,12 +934,9 @@ default_service = "${name}"
       {/* Active Connected Sinks */}
       <section class="panel">
         <div class="panel-head">
-          <div class="row">
-            <h2 id="active-conns-heading" class="panel-title">
-              Active Connections ({props.destinations().length})
-            </h2>
-            <span class="muted">Live telemetry delivery pools reported by workers</span>
-          </div>
+          <h2 id="active-conns-heading" class="panel-title">
+            Connected
+          </h2>
         </div>
         <div
           tabindex="0"
@@ -949,12 +947,12 @@ default_service = "${name}"
           <table>
             <thead>
               <tr>
-                <th scope="col">Connection</th>
-                <th scope="col">Endpoint &amp; Target</th>
-                <th scope="col">Worker</th>
-                <th scope="col">Delivered</th>
-                <th scope="col">Health &amp; DLQ</th>
-                <th scope="col">Actions</th>
+                <th scope="col">Name</th>
+                <th scope="col">Address</th>
+                <th scope="col">Machine</th>
+                <th scope="col">Sent</th>
+                <th scope="col">Status</th>
+                <th scope="col"><span class="sr-only">Actions</span></th>
               </tr>
             </thead>
             <tbody>
@@ -963,7 +961,7 @@ default_service = "${name}"
                 fallback={
                   <tr>
                     <td colspan="6" class="empty">
-                      No active destination connectors configured yet. Choose a connector from the catalog below to generate and test its configuration.
+                      Nothing is connected yet. Pick a tool below to set it up and test it.
                     </td>
                   </tr>
                 }
@@ -977,7 +975,7 @@ default_service = "${name}"
                       <tr>
                         <th scope="row">
                           <div class="conn-cell">
-                            <ConnectorIcon kind={d.kind} size={24} />
+                            <ConnectorIcon kind={d.kind} size={40} />
                             <div class="conn-cell-meta">
                               <span class="conn-cell-name">{d.name}</span>
                               <span class="conn-cell-sub">{info.name}</span>
@@ -986,7 +984,7 @@ default_service = "${name}"
                         </th>
                         <td>
                           <div class="conn-cell-meta">
-                            <span class="num" style="font-size: 11.5px">
+                            <span class="num">
                               {d.endpoint || info.defaultEndpoint}
                             </span>
                             <div class="row" style="gap: 5px; margin-block-start: 2px">
@@ -1001,7 +999,7 @@ default_service = "${name}"
                                   <span
                                     class={`tag ${pr().reachable ? 'tag-ok' : 'tag-danger'}`}
                                   >
-                                    {pr().reachable ? `● ${pr().latency_ms} ms` : '✕ Unreachable'}
+                                    {pr().reachable ? `Reached in ${pr().latency_ms} ms` : 'Could not reach it'}
                                   </span>
                                 )}
                               </Show>
@@ -1016,18 +1014,18 @@ default_service = "${name}"
                           {d.worker_id}
                         </td>
                         <td class="num">
-                          <div>{fmtNumber(d.events_sent)} ev</div>
-                          <div class="muted" style="font-size: 11px">
+                          <div>{fmtNumber(d.events_sent)}</div>
+                          <div class="muted">
                             {fmtBytes(d.bytes_sent)}
                           </div>
                         </td>
                         <td class="num">
                           <div class="row-nowrap">
                             <span class={d.failures > 0 ? 'tag tag-danger' : 'tag tag-ok'}>
-                              {d.failures === 0 ? 'Healthy' : `${d.failures} err`}
+                              {d.failures === 0 ? 'Working' : `${fmtNumber(d.failures)} failed`}
                             </span>
                             <Show when={d.dlq_written > 0}>
-                              <span class="tag tag-warn">DLQ {d.dlq_written}</span>
+                              <span class="tag tag-warn">{fmtNumber(d.dlq_written)} set aside</span>
                             </Show>
                           </div>
                         </td>
@@ -1058,7 +1056,7 @@ default_service = "${name}"
                                 )
                               }
                             >
-                              DLQ
+                              Send again
                             </button>
                           </div>
                         </td>
@@ -1074,11 +1072,9 @@ default_service = "${name}"
 
       {/* External Connectors Catalog (Sources & Destinations) */}
       <section class="panel">
-        <div class="panel-head" style="padding-block-end: 0; align-items: flex-end">
-          <div class="row" style="gap: 14px; align-items: flex-end">
-            <h2 class="panel-title" style="padding-block-end: 10px">
-              Connector Integrations
-            </h2>
+        <h2 class="panel-title">All tools</h2>
+        <div class="panel-head catalog-head">
+          <div>
             <div
               class="nav-tabs"
               role="tablist"
@@ -1117,16 +1113,16 @@ default_service = "${name}"
             </div>
           </div>
 
-          <search style="padding-block-end: 8px">
+          <search>
             <label for="conn-search" class="sr-only">
-              Search connectors
+              Search tools
             </label>
             <input
               id="conn-search"
               type="search"
               class="input"
               style="min-inline-size: 256px"
-              placeholder="Search connectors (OpenSearch, CloudWatch…)"
+              placeholder="Search tools"
               autocomplete="off"
               autocorrect="off"
               autocapitalize="none"
@@ -1147,7 +1143,7 @@ default_service = "${name}"
             when={filteredCatalog().length > 0}
             fallback={
               <div class="empty" style="grid-column: 1 / -1">
-                No connectors match "{search()}".
+                No tool matches "{search()}".
               </div>
             }
           >
@@ -1155,11 +1151,11 @@ default_service = "${name}"
               {(c) => (
                 <article class="conn-card">
                   <div class="conn-card-top">
-                    <div class="row" style="gap: 10px; min-inline-size: 0; flex-wrap: nowrap">
-                      <ConnectorIcon kind={c.id} size={28} />
+                    <div class="row" style="gap: 16px; min-inline-size: 0; flex-wrap: nowrap">
+                      <ConnectorIcon kind={c.id} size={44} />
                       <div class="conn-cell-meta">
                         <h3 class="conn-card-title">{c.name}</h3>
-                        <span class="conn-card-proto">{c.protocol}</span>
+                        <p class="conn-card-desc">{c.summary}</p>
                       </div>
                     </div>
                     <button
@@ -1167,10 +1163,9 @@ default_service = "${name}"
                       class="btn btn-xs"
                       onClick={() => openCatalogSettings(c)}
                     >
-                      Configure
+                      Set up
                     </button>
                   </div>
-                  <p class="conn-card-desc">{c.summary}</p>
                 </article>
               )}
             </For>
@@ -1187,12 +1182,12 @@ default_service = "${name}"
       >
         <div class="dlg-head between">
           <div class="row" style="gap: 10px">
-            <ConnectorIcon kind={activeConnector().id} size={28} />
+            <ConnectorIcon kind={activeConnector().id} size={40} />
             <div>
               <h1 id="dlg-conn-title" class="conn-dlg-title">
-                {activeConnector().name} Settings
+                {activeConnector().name}
               </h1>
-              <div class="muted">{activeConnector().protocol}</div>
+              <div class="muted">{activeConnector().protocol.replace(' · ', ', ')}</div>
             </div>
           </div>
           <button
@@ -1211,7 +1206,7 @@ default_service = "${name}"
             <div class="two-col">
               <div class="field">
                 <label for="cs-name">
-                  Connection Name <span aria-hidden="true">*</span>
+                  Name <span aria-hidden="true">*</span>
                 </label>
                 <input
                   id="cs-name"
@@ -1232,9 +1227,7 @@ default_service = "${name}"
                   <Show when={showPollInterval()}>
                     <div class="field">
                       <label for="cs-src-interval">
-                        {activeConnector().id === 'src_prometheus_scrape'
-                          ? 'Scrape Interval (ms)'
-                          : 'Poll / Scrape Interval (ms)'}
+                        Read every (ms)
                       </label>
                       <input
                         id="cs-src-interval"
@@ -1264,7 +1257,7 @@ default_service = "${name}"
                     <option value="none">None</option>
                     <option value="zstd">Zstd (recommended)</option>
                     <option value="gzip">Gzip</option>
-                    <option value="snappy">Snappy (PromRW)</option>
+                    <option value="snappy">Snappy</option>
                   </select>
                 </div>
               </Show>
@@ -1330,7 +1323,7 @@ default_service = "${name}"
             {/* Cloud Region (OpenSearch SigV4, CloudWatch Logs, Kinesis) */}
             <Show when={activeConnector().hasRegion}>
               <div class="field">
-                <label for="cs-region">AWS Region</label>
+                <label for="cs-region">AWS region</label>
                 <input
                   id="cs-region"
                   name="region"
@@ -1345,11 +1338,11 @@ default_service = "${name}"
               </div>
             </Show>
 
-            {/* ClickHouse Wire Payload Format (JSONEachRow / RowBinary / ArrowStream) */}
+            {/* ClickHouse Data format (JSONEachRow / RowBinary / ArrowStream) */}
             <Show when={activeConnector().hasWireFormat}>
               <fieldset class="field" style="border: 0; padding: 0; margin: 0">
                 <legend style="font-size: 11px; font-weight: 500; color: var(--text-secondary); margin-block-end: 6px">
-                  Wire Payload Format
+                  Data format
                 </legend>
                 <div class="row" style="gap: 12px">
                   <label class="row" for="cs-fmt-json" style="gap: 6px; cursor: pointer">
@@ -1389,11 +1382,11 @@ default_service = "${name}"
               </fieldset>
             </Show>
 
-            {/* Kafka / Redpanda SASL Mechanism (PLAIN / SCRAM / OAUTHBEARER / AWS_MSK_IAM) */}
+            {/* Kafka / Redpanda Sign-in method (PLAIN / SCRAM / OAUTHBEARER / AWS_MSK_IAM) */}
             <Show when={activeConnector().isKafka}>
               <div class="two-col">
                 <div class="field">
-                  <label for="cs-sasl-mech">SASL Mechanism</label>
+                  <label for="cs-sasl-mech">Sign-in method</label>
                   <select
                     id="cs-sasl-mech"
                     name="sasl_mechanism"
@@ -1401,7 +1394,7 @@ default_service = "${name}"
                     value={saslMechanism()}
                     onChange={(e) => setSaslMechanism(e.currentTarget.value as SaslMechanism)}
                   >
-                    <option value="">None / Default (PLAIN if creds set)</option>
+                    <option value="">Default</option>
                     <option value="PLAIN">PLAIN</option>
                     <option value="SCRAM-SHA-256">SCRAM-SHA-256</option>
                     <option value="SCRAM-SHA-512">SCRAM-SHA-512</option>
@@ -1416,7 +1409,7 @@ default_service = "${name}"
                   }
                 >
                   <div class="field">
-                    <label for="cs-sasl-user">SASL Username</label>
+                    <label for="cs-sasl-user">User name</label>
                     <input
                       id="cs-sasl-user"
                       name="sasl_username"
@@ -1433,7 +1426,7 @@ default_service = "${name}"
 
                 <Show when={saslMechanism() === 'AWS_MSK_IAM'}>
                   <div class="field">
-                    <label for="cs-msk-region">AWS Region</label>
+                    <label for="cs-msk-region">AWS region</label>
                     <input
                       id="cs-msk-region"
                       name="region"
@@ -1451,7 +1444,7 @@ default_service = "${name}"
 
               <Show when={saslMechanism() === 'OAUTHBEARER'}>
                 <div class="field">
-                  <label for="cs-kafka-oauth-url">OAuth2 Token URL</label>
+                  <label for="cs-kafka-oauth-url">OAuth token address</label>
                   <input
                     id="cs-kafka-oauth-url"
                     name="oauth_token_url"
@@ -1466,7 +1459,7 @@ default_service = "${name}"
                 </div>
                 <div class="two-col">
                   <div class="field">
-                    <label for="cs-kafka-oauth-cid">OAuth2 Client ID</label>
+                    <label for="cs-kafka-oauth-cid">OAuth client ID</label>
                     <input
                       id="cs-kafka-oauth-cid"
                       name="oauth_client_id"
@@ -1480,7 +1473,7 @@ default_service = "${name}"
                     />
                   </div>
                   <div class="field">
-                    <label for="cs-kafka-oauth-sec">OAuth2 Client Secret Env Var</label>
+                    <label for="cs-kafka-oauth-sec">Environment variable with the client secret</label>
                     <input
                       id="cs-kafka-oauth-sec"
                       name="oauth_client_secret_env"
@@ -1496,7 +1489,7 @@ default_service = "${name}"
                 </div>
                 <div class="two-col">
                   <div class="field">
-                    <label for="cs-kafka-oauth-scope">OAuth2 Scope (optional)</label>
+                    <label for="cs-kafka-oauth-scope">OAuth scope (optional)</label>
                     <input
                       id="cs-kafka-oauth-scope"
                       name="oauth_scope"
@@ -1510,7 +1503,7 @@ default_service = "${name}"
                     />
                   </div>
                   <div class="field">
-                    <label for="cs-kafka-oauth-tok">Static Bearer Token Env Var (optional)</label>
+                    <label for="cs-kafka-oauth-tok">Environment variable with a token (optional)</label>
                     <input
                       id="cs-kafka-oauth-tok"
                       name="oauth_token_env"
@@ -1528,7 +1521,7 @@ default_service = "${name}"
 
               <Show when={saslMechanism() === 'AWS_MSK_IAM'}>
                 <div class="field">
-                  <label for="cs-msk-role-arn">AWS IAM Role ARN (optional STS AssumeRole)</label>
+                  <label for="cs-msk-role-arn">AWS role to use (optional)</label>
                   <input
                     id="cs-msk-role-arn"
                     name="aws_role_arn"
@@ -1548,7 +1541,7 @@ default_service = "${name}"
             <Show when={activeConnector().id === 'src_files'}>
               <div class="two-col">
                 <div class="field">
-                  <label for="cs-files-fmt">Container Log Format</label>
+                  <label for="cs-files-fmt">Container log format</label>
                   <select
                     id="cs-files-fmt"
                     name="container_log_format"
@@ -1558,10 +1551,10 @@ default_service = "${name}"
                       setContainerLogFormat(e.currentTarget.value as ContainerLogFormat)
                     }
                   >
-                    <option value="auto">auto (Detect CRI / Docker / Raw)</option>
-                    <option value="cri">cri (containerd / CRI-O)</option>
-                    <option value="docker">docker (JSON-file envelope)</option>
-                    <option value="none">none (Raw plaintext lines)</option>
+                    <option value="auto">Detect automatically</option>
+                    <option value="cri">containerd or CRI-O</option>
+                    <option value="docker">Docker</option>
+                    <option value="none">Plain text</option>
                   </select>
                 </div>
                 <div class="field">
@@ -1593,7 +1586,7 @@ default_service = "${name}"
                   checked={promK8sSd()}
                   onChange={(e) => setPromK8sSd(e.currentTarget.checked)}
                 />
-                <span>Enable Kubernetes Pod Annotation SD (<code>prometheus.io/scrape</code>)</span>
+                <span>Find pods marked <code>prometheus.io/scrape</code></span>
               </label>
             </Show>
 
@@ -1601,7 +1594,7 @@ default_service = "${name}"
             <Show when={activeConnector().id === 'src_host_metrics'}>
               <fieldset class="field" style="border: 0; padding: 0; margin: 0">
                 <legend style="font-size: 11px; font-weight: 500; color: var(--text-secondary); margin-block-end: 6px">
-                  Host Subsystems
+                  What to measure
                 </legend>
                 <div class="row" style="gap: 10px">
                   <label class="vb-toggle" for="cs-hm-cpu">
@@ -1657,22 +1650,22 @@ default_service = "${name}"
             <Show when={activeConnector().id === 'src_journald'}>
               <div class="two-col">
                 <div class="field">
-                  <label for="cs-j-prio">Max Syslog Priority (0–7)</label>
+                  <label for="cs-j-prio">Severity</label>
                   <select
                     id="cs-j-prio"
                     class="select"
                     value={String(journaldMaxPriority())}
                     onChange={(e) => setJournaldMaxPriority(Number(e.currentTarget.value))}
                   >
-                    <option value="7">7 — DEBUG (All)</option>
-                    <option value="6">6 — INFO+</option>
-                    <option value="4">4 — WARN+</option>
-                    <option value="3">3 — ERR+</option>
-                    <option value="2">2 — CRIT+</option>
+                    <option value="7">Everything</option>
+                    <option value="6">Info and above</option>
+                    <option value="4">Warnings and errors</option>
+                    <option value="3">Errors only</option>
+                    <option value="2">Critical only</option>
                   </select>
                 </div>
                 <div class="field">
-                  <label for="cs-j-ckpt">Cursor Checkpoint Path</label>
+                  <label for="cs-j-ckpt">File that remembers the position</label>
                   <input
                     id="cs-j-ckpt"
                     class="input mono"
@@ -1684,10 +1677,10 @@ default_service = "${name}"
               </div>
             </Show>
 
-            {/* Unix Domain Socket Mode */}
+            {/* Unix Domain Socket type */}
             <Show when={activeConnector().id === 'src_unix_socket'}>
               <div class="field">
-                <label for="cs-unix-mode">Socket Mode</label>
+                <label for="cs-unix-mode">Socket type</label>
                 <select
                   id="cs-unix-mode"
                   class="select"
@@ -1696,16 +1689,16 @@ default_service = "${name}"
                     setUnixSocketMode(e.currentTarget.value === 'dgram' ? 'dgram' : 'stream')
                   }
                 >
-                  <option value="stream">stream (SOCK_STREAM, newline-delimited)</option>
+                  <option value="stream">Stream, one log per line</option>
                   <option value="dgram">dgram (SOCK_DGRAM, 1 datagram = 1 event)</option>
                 </select>
               </div>
             </Show>
 
-            {/* Syslog Transport Protocol */}
+            {/* Syslog Protocol */}
             <Show when={activeConnector().isSyslog}>
               <div class="field">
-                <label for="cs-syslog-proto">Transport Protocol</label>
+                <label for="cs-syslog-proto">Protocol</label>
                 <select
                   id="cs-syslog-proto"
                   class="select"
@@ -1714,8 +1707,8 @@ default_service = "${name}"
                     setSyslogProto(e.currentTarget.value === 'udp' ? 'udp' : 'tcp')
                   }
                 >
-                  <option value="tcp">TCP (RFC 6587 / TLS)</option>
-                  <option value="udp">UDP (Datagram)</option>
+                  <option value="tcp">TCP</option>
+                  <option value="udp">UDP</option>
                 </select>
               </div>
             </Show>
@@ -1726,7 +1719,7 @@ default_service = "${name}"
                 <label for="cs-src-tok">
                   {activeConnector().isKafka
                     ? 'SASL Password Env Variable'
-                    : 'Secret / Token Env Variable (optional)'}
+                    : 'Environment variable with the secret (optional)'}
                 </label>
                 <input
                   id="cs-src-tok"
@@ -1747,7 +1740,7 @@ default_service = "${name}"
               <div class="field">
                 <label for="cs-col-env">
                   {authMode() === 'oauth2_client_credentials'
-                    ? 'Client Secret Env Var'
+                    ? 'Environment variable with the client secret'
                     : 'API Token Env Var'}
                 </label>
                 <input
@@ -1765,7 +1758,7 @@ default_service = "${name}"
               <Show when={authMode() === 'oauth2_client_credentials'}>
                 <div class="two-col">
                   <div class="field">
-                    <label for="cs-oauth-url">OAuth2 Token URL</label>
+                    <label for="cs-oauth-url">OAuth token address</label>
                     <input
                       id="cs-oauth-url"
                       name="oauth_token_url"
@@ -1778,7 +1771,7 @@ default_service = "${name}"
                     />
                   </div>
                   <div class="field">
-                    <label for="cs-oauth-cid">OAuth2 Client ID</label>
+                    <label for="cs-oauth-cid">OAuth client ID</label>
                     <input
                       id="cs-oauth-cid"
                       name="oauth_client_id"
@@ -1796,7 +1789,7 @@ default_service = "${name}"
 
               <div class="field">
                 <label for="cs-col-dry-tok">
-                  Dry-Run Test Token / Secret (optional, never written to TOML)
+                  Token for this test only (never saved)
                 </label>
                 <input
                   id="cs-col-dry-tok"
@@ -1804,7 +1797,7 @@ default_service = "${name}"
                   class="input mono"
                   type="password"
                   autocomplete="off"
-                  placeholder="Optional ephemeral token for live dry-run preview"
+                  placeholder="Token"
                   value={dryRunToken()}
                   onInput={(e) => setDryRunToken(e.currentTarget.value)}
                 />
@@ -1812,14 +1805,14 @@ default_service = "${name}"
 
               <div class="probe-box">
                 <div class="between">
-                  <span class="panel-title">Live Collector Dry-Run (1 Page)</span>
+                  <span class="panel-title">Test</span>
                   <button
                     type="button"
                     class="btn btn-xs"
                     disabled={collectorTesting()}
                     onClick={() => void runCollectorDryRun()}
                   >
-                    {collectorTesting() ? 'Fetching…' : 'Test Collector'}
+                    {collectorTesting() ? 'Reading…' : 'Test'}
                   </button>
                 </div>
                 <div role="status" aria-live="polite" class="probe-status">
@@ -1827,7 +1820,7 @@ default_service = "${name}"
                     when={collectorReport()}
                     fallback={
                       <span class="muted">
-                        Fetches 1 live sample page via <code>POST /api/v1/collectors/test</code> without mutating checkpoints.
+                        Reads one page of real data. Your saved position does not change.
                       </span>
                     }
                   >
@@ -1844,7 +1837,7 @@ default_service = "${name}"
                               : rep().error || `HTTP ${rep().status_code}`}
                           </span>
                           <Show when={rep().next_cursor}>
-                            <span class="tag tag-info">cursor detected</span>
+                            <span class="tag tag-info">More pages found</span>
                           </Show>
                         </div>
                         <Show when={rep().samples.length > 0}>
@@ -1874,7 +1867,7 @@ default_service = "${name}"
               >
                 <div class="two-col">
                   <div class="field">
-                    <label for="cs-auth">Authentication Mode</label>
+                    <label for="cs-auth">Sign-in</label>
                     <select
                       id="cs-auth"
                       name="auth_mode"
@@ -1882,13 +1875,13 @@ default_service = "${name}"
                       value={authMode()}
                       onChange={(e) => setAuthMode(e.currentTarget.value)}
                     >
-                      <option value="none">None (VPC / Local)</option>
-                      <option value="auto">Auto (IAM / Managed Identity / Env)</option>
-                      <option value="bearer">Bearer Token / OAuth2</option>
-                      <option value="api_key">API Key Header</option>
-                      <option value="splunk">Splunk HEC Token</option>
-                      <option value="basic">HTTP Basic Auth</option>
-                      <option value="aws_sigv4">AWS SigV4 (OpenSearch / CloudWatch / Kinesis)</option>
+                      <option value="none">None</option>
+                      <option value="auto">Automatic (cloud role or environment)</option>
+                      <option value="bearer">Bearer token</option>
+                      <option value="api_key">API key</option>
+                      <option value="splunk">Splunk token</option>
+                      <option value="basic">User name and password</option>
+                      <option value="aws_sigv4">AWS signature</option>
                     </select>
                   </div>
 
@@ -1896,7 +1889,7 @@ default_service = "${name}"
                     <label for="cs-tok">
                       {activeConnector().isKafka && saslMechanism()
                         ? 'SASL Password Env Var'
-                        : 'Secret Env Variable'}
+                        : 'Environment variable with the secret'}
                     </label>
                     <input
                       id="cs-tok"
@@ -1914,7 +1907,7 @@ default_service = "${name}"
               </Show>
 
               <div class="field">
-                <label for="cs-dlq">Dead-Letter Queue URI (optional)</label>
+                <label for="cs-dlq">Where to keep logs that could not be sent (optional)</label>
                 <input
                   id="cs-dlq"
                   name="dlq_uri"
@@ -1933,7 +1926,7 @@ default_service = "${name}"
             <Show when={showTlsProxyField()}>
               <div class="field">
                 <label for="cs-tls-proxy">
-                  Corporate HTTP Proxy URL (<code>tls.proxy_url</code>, optional)
+                  Company proxy (optional)
                 </label>
                 <input
                   id="cs-tls-proxy"
@@ -1942,7 +1935,7 @@ default_service = "${name}"
                   autocorrect="off"
                   autocapitalize="none"
                   spellcheck={false}
-                  placeholder='http://proxy.corp:8080 (empty = HTTPS_PROXY env, "none" = bypass)'
+                  placeholder="http://proxy.example.com:8080"
                   value={tlsProxyUrl()}
                   onInput={(e) => setTlsProxyUrl(e.currentTarget.value)}
                 />
@@ -1953,14 +1946,14 @@ default_service = "${name}"
             <Show when={!activeConnector().isColdLake && activeConnector().category === 'destination'}>
               <div class="probe-box">
                 <div class="between">
-                  <span class="panel-title">Live Connectivity Probe</span>
+                  <span class="panel-title">Test</span>
                   <button
                     type="button"
                     class="btn btn-xs"
                     disabled={modalTesting()}
                     onClick={() => void runModalProbe()}
                   >
-                    {modalTesting() ? 'Probing…' : 'Test Connection'}
+                    {modalTesting() ? 'Testing…' : 'Test'}
                   </button>
                 </div>
                 <div role="status" aria-live="polite" class="probe-status">
@@ -1968,7 +1961,7 @@ default_service = "${name}"
                     when={modalProbe()}
                     fallback={
                       <span class="muted">
-                        Runs a live TCP/HTTP handshake from Hallow to verify reachability and latency.
+                        Checks that Hallow can reach this address.
                       </span>
                     }
                   >
@@ -1996,14 +1989,12 @@ default_service = "${name}"
           {/* Right: Live Syntax-Highlighted TOML Preview */}
           <div class="dlg-conn-preview">
             <div class="between">
-              <span class="panel-title">Generated hallow.toml</span>
+              <span class="panel-title">Config file</span>
               <span class="tag">{activeConnector().category}</span>
             </div>
             <TomlCodeView code={generatedToml()} copyable maxHeight="360px" />
             <div class="muted" style="line-height: 1.5">
-              Append this block to <code>hallow.toml</code> and run{' '}
-              <code>hallow run --config hallow.toml</code>, or hot-reload via{' '}
-              <code>POST /-/reload</code> with zero dropped events.
+              Add this to <code>hallow.toml</code>, or press Save and apply to turn it on now.
             </div>
           </div>
         </div>
@@ -2018,7 +2009,7 @@ default_service = "${name}"
             Close
           </button>
           <button type="button" class="btn" onClick={downloadToml}>
-            Download .toml
+            Download
           </button>
           <Show when={props.mode() === 'leader'}>
             <button
@@ -2032,7 +2023,7 @@ default_service = "${name}"
                 settingsDialogRef?.close();
               }}
             >
-              Stage Canary…
+              Try on some machines first
             </button>
           </Show>
           <Show when={canApplyLive()}>
@@ -2042,7 +2033,7 @@ default_service = "${name}"
               disabled={applyingLive()}
               onClick={() => void applyConnectionLive()}
             >
-              {applyingLive() ? 'Applying…' : 'Save & Apply Live'}
+              {applyingLive() ? 'Applying…' : 'Save and apply'}
             </button>
           </Show>
         </div>

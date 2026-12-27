@@ -1,5 +1,5 @@
-import { Match, Show, Switch } from 'solid-js';
-import { OFFICIAL_BRAND_ICONS, type OfficialBrandMark } from './officialBrandIcons';
+import { Show } from 'solid-js';
+import { logoFor } from './logos';
 
 export interface ConnectorInfo {
   id: string;
@@ -36,7 +36,7 @@ export const CONNECTOR_CATALOG: ConnectorInfo[] = [
     shortName: 'ClickHouse',
     category: 'destination',
     protocol: 'HTTP · JSONEachRow / RowBinary / ArrowStream',
-    summary: 'Columnar OLAP sink with JSONEachRow, LEB128 RowBinary, or Apache ArrowStream IPC and Zstd batches.',
+    summary: 'Fast analytics database for logs',
     defaultEndpoint: 'http://127.0.0.1:8123',
     defaultCompression: 'zstd',
     defaultAuthMode: 'basic',
@@ -54,7 +54,7 @@ export const CONNECTOR_CATALOG: ConnectorInfo[] = [
     shortName: 'Kafka',
     category: 'destination',
     protocol: 'Produce v3 · SCRAM · OAUTHBEARER · MSK IAM',
-    summary: 'Pure-Rust Kafka wire producer with RecordBatch v2, SASL PLAIN/SCRAM/OAUTHBEARER/AWS_MSK_IAM, and Zstd framing.',
+    summary: 'Send logs to a Kafka topic',
     defaultEndpoint: '127.0.0.1:9092',
     defaultCompression: 'zstd',
     defaultAuthMode: 'none',
@@ -70,7 +70,7 @@ export const CONNECTOR_CATALOG: ConnectorInfo[] = [
     shortName: 'Redpanda',
     category: 'destination',
     protocol: 'Kafka v3 · SCRAM · OAUTHBEARER · Zero-JVM',
-    summary: 'High-throughput Kafka-compatible streaming target with SCRAM/OAUTHBEARER/MSK IAM auth and native Zstd batches.',
+    summary: 'Send logs to a Redpanda topic',
     defaultEndpoint: '127.0.0.1:19092',
     defaultCompression: 'zstd',
     defaultAuthMode: 'none',
@@ -82,11 +82,11 @@ export const CONNECTOR_CATALOG: ConnectorInfo[] = [
   },
   {
     id: 'otlp_grpc',
-    name: 'OpenTelemetry OTLP gRPC',
+    name: 'OpenTelemetry (gRPC)',
     shortName: 'OTLP gRPC',
     category: 'destination',
     protocol: 'HTTP/2 · gRPC Protobuf',
-    summary: 'Zero-reallocation HTTP/2 gRPC OTLP forwarder for traces, logs, and metrics with gzip/zstd.',
+    summary: 'Logs, metrics and traces to any OpenTelemetry endpoint',
     defaultEndpoint: 'http://127.0.0.1:4317',
     defaultCompression: 'gzip',
     defaultAuthMode: 'bearer',
@@ -95,11 +95,11 @@ export const CONNECTOR_CATALOG: ConnectorInfo[] = [
   },
   {
     id: 'otlp_http',
-    name: 'OpenTelemetry OTLP HTTP',
+    name: 'OpenTelemetry (HTTP)',
     shortName: 'OTLP HTTP',
     category: 'destination',
     protocol: 'HTTP/2 · Protobuf',
-    summary: 'Zero-reallocation OTLP HTTP wire forwarder for traces, logs, and metrics.',
+    summary: 'Logs, metrics and traces to any OpenTelemetry endpoint',
     defaultEndpoint: 'http://127.0.0.1:4318',
     defaultCompression: 'gzip',
     defaultAuthMode: 'bearer',
@@ -108,11 +108,11 @@ export const CONNECTOR_CATALOG: ConnectorInfo[] = [
   },
   {
     id: 'opensearch',
-    name: 'OpenSearch (SigV4)',
+    name: 'OpenSearch',
     shortName: 'OpenSearch',
     category: 'destination',
     protocol: 'HTTPS · _bulk · AWS SigV4',
-    summary: 'Native OpenSearch NDJSON bulk sink with pure-Rust AWS SigV4 request signing for AOS & Serverless.',
+    summary: 'Search cluster, self-hosted or on AWS',
     defaultEndpoint: 'https://search-my-domain.us-east-1.es.amazonaws.com',
     defaultCompression: 'gzip',
     defaultAuthMode: 'aws_sigv4',
@@ -125,11 +125,11 @@ export const CONNECTOR_CATALOG: ConnectorInfo[] = [
   },
   {
     id: 'cloudwatch_logs',
-    name: 'AWS CloudWatch Logs',
+    name: 'Amazon CloudWatch Logs',
     shortName: 'CloudWatch Logs',
     category: 'destination',
     protocol: 'HTTPS · SigV4 PutLogEvents',
-    summary: 'Pure-Rust SigV4 CloudWatch PutLogEvents sink with dynamic ${service} stream routing and IAM IMDS/IRSA auth.',
+    summary: 'One log stream for each service',
     defaultEndpoint: 'https://logs.us-east-1.amazonaws.com/',
     defaultCompression: 'none',
     defaultAuthMode: 'aws_sigv4',
@@ -148,7 +148,7 @@ export const CONNECTOR_CATALOG: ConnectorInfo[] = [
     shortName: 'GCP Logging',
     category: 'destination',
     protocol: 'HTTPS · entries:write · OAuth2',
-    summary: 'Native Google Cloud Logging sink with GCE metadata / RS256 Service Account auto-auth and structured severity.',
+    summary: 'Logs with their severity kept',
     defaultEndpoint: 'https://logging.googleapis.com/v2/entries:write',
     defaultCompression: 'gzip',
     defaultAuthMode: 'bearer',
@@ -161,11 +161,11 @@ export const CONNECTOR_CATALOG: ConnectorInfo[] = [
   },
   {
     id: 'azure_monitor',
-    name: 'Azure Monitor DCR',
+    name: 'Azure Monitor',
     shortName: 'Azure Monitor',
     category: 'destination',
     protocol: 'HTTPS · Logs Ingestion API · Managed Identity',
-    summary: 'Native Azure Monitor Data Collection Rule (DCR) JSON sink with IMDS / Workload Identity auto-auth.',
+    summary: 'Logs through a data collection rule',
     defaultEndpoint: 'https://dce-prod.eastus-1.ingest.monitor.azure.com/dataCollectionRules/dcr-id/streams/Custom-Hallow_CL?api-version=2023-01-01',
     defaultCompression: 'gzip',
     defaultAuthMode: 'bearer',
@@ -178,7 +178,7 @@ export const CONNECTOR_CATALOG: ConnectorInfo[] = [
     shortName: 'Datadog',
     category: 'destination',
     protocol: 'HTTPS · Intake v2',
-    summary: 'Structured log intake with DD-API-KEY auth and gzip payload compression.',
+    summary: 'Only the logs worth paying for',
     defaultEndpoint: 'https://http-intake.logs.datadoghq.com/api/v2/logs',
     defaultCompression: 'gzip',
     defaultAuthMode: 'api_key',
@@ -191,7 +191,7 @@ export const CONNECTOR_CATALOG: ConnectorInfo[] = [
     shortName: 'Datadog Metrics',
     category: 'destination',
     protocol: 'HTTPS · Series v2',
-    summary: 'Low-cardinality metric series exporter after HLL firewall suppression.',
+    summary: 'Metrics with runaway labels held back',
     defaultEndpoint: 'https://api.datadoghq.com/api/v2/series',
     defaultCompression: 'gzip',
     defaultAuthMode: 'api_key',
@@ -200,11 +200,11 @@ export const CONNECTOR_CATALOG: ConnectorInfo[] = [
   },
   {
     id: 'splunk_hec',
-    name: 'Splunk HEC',
+    name: 'Splunk (HEC)',
     shortName: 'Splunk HEC',
     category: 'destination',
     protocol: 'HTTPS · Event Collector',
-    summary: 'Splunk HTTP Event Collector with per-event index and sourcetype routing.',
+    summary: 'Pick the index and source type for each log',
     defaultEndpoint: 'https://splunk.internal:8088/services/collector/event',
     defaultCompression: 'gzip',
     defaultAuthMode: 'splunk',
@@ -215,11 +215,11 @@ export const CONNECTOR_CATALOG: ConnectorInfo[] = [
   },
   {
     id: 'splunk_s2s',
-    name: 'Splunk S2S',
+    name: 'Splunk (S2S)',
     shortName: 'Splunk S2S',
     category: 'destination',
     protocol: 'TCP · S2S v3 Binary',
-    summary: 'Native Splunk-to-Splunk TCP indexer protocol with TLS support.',
+    summary: 'Straight to Splunk indexers',
     defaultEndpoint: 'splunk-idx.internal:9997',
     defaultCompression: 'none',
     defaultAuthMode: 'none',
@@ -232,7 +232,7 @@ export const CONNECTOR_CATALOG: ConnectorInfo[] = [
     shortName: 'Grafana Loki',
     category: 'destination',
     protocol: 'HTTP · Push API v1',
-    summary: 'Label-indexed stream push with multi-tenant headers and gzip compression.',
+    summary: 'Log streams with labels',
     defaultEndpoint: 'http://loki.internal:3100/loki/api/v1/push',
     defaultCompression: 'gzip',
     defaultAuthMode: 'bearer',
@@ -245,7 +245,7 @@ export const CONNECTOR_CATALOG: ConnectorInfo[] = [
     shortName: 'Elasticsearch',
     category: 'destination',
     protocol: 'HTTP · _bulk NDJSON',
-    summary: 'High-speed NDJSON bulk indexer for Elasticsearch clusters with API Key or Basic auth.',
+    summary: 'Bulk indexing into your cluster',
     defaultEndpoint: 'https://es.internal:9200/_bulk',
     defaultCompression: 'gzip',
     defaultAuthMode: 'api_key',
@@ -260,7 +260,7 @@ export const CONNECTOR_CATALOG: ConnectorInfo[] = [
     shortName: 'Prometheus',
     category: 'destination',
     protocol: 'HTTP · Snappy Protobuf',
-    summary: 'Snappy-framed Prometheus Remote Write for Mimir, Thanos, and VictoriaMetrics.',
+    summary: 'Metrics for Mimir, Thanos or VictoriaMetrics',
     defaultEndpoint: 'http://prometheus.internal:9090/api/v1/write',
     defaultCompression: 'snappy',
     defaultAuthMode: 'bearer',
@@ -273,7 +273,7 @@ export const CONNECTOR_CATALOG: ConnectorInfo[] = [
     shortName: 'Snowflake',
     category: 'destination',
     protocol: 'HTTPS · Snowpipe SQL',
-    summary: 'Direct analytical telemetry ingestion into Snowflake tables.',
+    summary: 'Logs straight into a table',
     defaultEndpoint: 'https://org-account.snowflakecomputing.com/api/v2/statements',
     defaultCompression: 'gzip',
     defaultAuthMode: 'bearer',
@@ -286,11 +286,11 @@ export const CONNECTOR_CATALOG: ConnectorInfo[] = [
   },
   {
     id: 'bigquery',
-    name: 'Google BigQuery',
+    name: 'BigQuery',
     shortName: 'BigQuery',
     category: 'destination',
     protocol: 'HTTPS · Streaming Insert',
-    summary: 'Stream OCSF or structured telemetry straight into BigQuery datasets.',
+    summary: 'Logs straight into a dataset',
     defaultEndpoint: 'https://bigquery.googleapis.com/bigquery/v2/projects/my-proj/datasets/otel/tables/logs/insertAll',
     defaultCompression: 'gzip',
     defaultAuthMode: 'bearer',
@@ -301,11 +301,11 @@ export const CONNECTOR_CATALOG: ConnectorInfo[] = [
   },
   {
     id: 's3_lake',
-    name: 'AWS S3 Cold Lake',
+    name: 'Amazon S3',
     shortName: 'AWS S3',
     category: 'destination',
     protocol: 'Apache Parquet · Zstd',
-    summary: '100% lossless columnar Parquet archive to S3, GCS, or Azure Blob for DuckDB replay.',
+    summary: 'The full copy, in Parquet files you own',
     defaultEndpoint: 's3://telemetry-archive-bucket/hallow',
     defaultCompression: 'zstd',
     defaultAuthMode: 'auto',
@@ -318,7 +318,7 @@ export const CONNECTOR_CATALOG: ConnectorInfo[] = [
     shortName: 'Sentinel',
     category: 'destination',
     protocol: 'HTTPS · Logs Ingestion API',
-    summary: 'Azure Monitor DCR-compatible SIEM delivery with OCSF normalization.',
+    summary: 'Security logs for your SIEM',
     defaultEndpoint: 'https://dce-prod.eastus-1.ingest.monitor.azure.com/dataCollectionRules/dcr-id/streams/Custom-Hallow',
     defaultCompression: 'gzip',
     defaultAuthMode: 'bearer',
@@ -327,11 +327,11 @@ export const CONNECTOR_CATALOG: ConnectorInfo[] = [
   },
   {
     id: 'logscale',
-    name: 'CrowdStrike LogScale',
+    name: 'CrowdStrike Falcon LogScale',
     shortName: 'LogScale',
     category: 'destination',
     protocol: 'HTTPS · Structured Ingest',
-    summary: 'High-volume security telemetry delivery into CrowdStrike Falcon LogScale.',
+    summary: 'Security logs for LogScale',
     defaultEndpoint: 'https://cloud.community.humio.com/api/v1/ingest/hec',
     defaultCompression: 'gzip',
     defaultAuthMode: 'bearer',
@@ -340,11 +340,11 @@ export const CONNECTOR_CATALOG: ConnectorInfo[] = [
   },
   {
     id: 'google_secops',
-    name: 'Google SecOps',
+    name: 'Google Security Operations',
     shortName: 'Google SecOps',
     category: 'destination',
     protocol: 'HTTPS · UDM / Chronicle',
-    summary: 'Structured security event forwarding for Google Security Operations SIEM.',
+    summary: 'Security logs for your SIEM',
     defaultEndpoint: 'https://malachiteingestion-pa.googleapis.com/v2/unstructuredlogentries:batchCreate',
     defaultCompression: 'gzip',
     defaultAuthMode: 'bearer',
@@ -353,11 +353,11 @@ export const CONNECTOR_CATALOG: ConnectorInfo[] = [
   },
   {
     id: 'syslog',
-    name: 'Syslog RFC 5424',
+    name: 'Syslog',
     shortName: 'Syslog',
     category: 'destination',
     protocol: 'TCP / UDP · RFC 6587',
-    summary: 'RFC 5424 structured syslog forwarder with optional octet-counting & TLS.',
+    summary: 'Any syslog server, over TCP, UDP or TLS',
     defaultEndpoint: 'syslog.internal:6514',
     defaultCompression: 'none',
     defaultAuthMode: 'none',
@@ -371,7 +371,7 @@ export const CONNECTOR_CATALOG: ConnectorInfo[] = [
     shortName: 'Slack',
     category: 'destination',
     protocol: 'HTTPS · Incoming Webhook',
-    summary: 'Real-time alert and critical error routing to Slack channels.',
+    summary: 'Messages for the errors that matter',
     defaultEndpoint: 'https://hooks.slack.com/services/T000/B000/XXX',
     defaultCompression: 'none',
     defaultAuthMode: 'none',
@@ -384,7 +384,7 @@ export const CONNECTOR_CATALOG: ConnectorInfo[] = [
     shortName: 'PagerDuty',
     category: 'destination',
     protocol: 'HTTPS · Events API v2',
-    summary: 'Deduplicated incident triggers for P1 telemetry anomalies and worker alerts.',
+    summary: 'Opens one incident, not hundreds',
     defaultEndpoint: 'https://events.pagerduty.com/v2/enqueue',
     defaultCompression: 'none',
     defaultAuthMode: 'api_key',
@@ -393,11 +393,11 @@ export const CONNECTOR_CATALOG: ConnectorInfo[] = [
   },
   {
     id: 'kinesis',
-    name: 'AWS Kinesis Data Streams',
+    name: 'Amazon Kinesis Data Streams',
     shortName: 'AWS Kinesis',
     category: 'destination',
     protocol: 'HTTPS · SigV4 PutRecords',
-    summary: 'Pure-Rust SigV4 Kinesis PutRecords sink with Base64 records and partition keys.',
+    summary: 'Logs into a stream',
     defaultEndpoint: 'https://kinesis.us-east-1.amazonaws.com',
     defaultCompression: 'none',
     defaultAuthMode: 'aws_sigv4',
@@ -410,11 +410,11 @@ export const CONNECTOR_CATALOG: ConnectorInfo[] = [
   },
   {
     id: 'pubsub',
-    name: 'Google Cloud Pub/Sub',
+    name: 'Pub/Sub',
     shortName: 'GCP Pub/Sub',
     category: 'destination',
     protocol: 'HTTPS · Publish API v1',
-    summary: 'Batch publish Base64-encoded telemetry messages straight to GCP Pub/Sub topics.',
+    summary: 'Logs into a Google Cloud topic',
     defaultEndpoint: 'https://pubsub.googleapis.com/v1/projects/my-proj/topics/hallow-logs:publish',
     defaultCompression: 'gzip',
     defaultAuthMode: 'bearer',
@@ -427,7 +427,7 @@ export const CONNECTOR_CATALOG: ConnectorInfo[] = [
     shortName: 'Event Hubs',
     category: 'destination',
     protocol: 'HTTPS · SAS Batch JSON',
-    summary: 'Pure-Rust HMAC-SHA256 SAS authenticated batch sink for Azure Event Hubs.',
+    summary: 'Logs into an event hub',
     defaultEndpoint: 'https://my-ns.servicebus.windows.net/hallow-events/messages',
     defaultCompression: 'gzip',
     defaultAuthMode: 'auto',
@@ -436,11 +436,11 @@ export const CONNECTOR_CATALOG: ConnectorInfo[] = [
   },
   {
     id: 'nats',
-    name: 'NATS / JetStream',
+    name: 'NATS',
     shortName: 'NATS',
     category: 'destination',
     protocol: 'TCP / TLS · Native PUB',
-    summary: 'Pure-Rust NATS publisher with dynamic ${service} subject routing and token auth.',
+    summary: 'One subject for each service',
     defaultEndpoint: '127.0.0.1:4222',
     defaultCompression: 'none',
     defaultAuthMode: 'bearer',
@@ -451,11 +451,11 @@ export const CONNECTOR_CATALOG: ConnectorInfo[] = [
   },
   {
     id: 'webhook',
-    name: 'Custom Webhook',
+    name: 'Webhook',
     shortName: 'Webhook',
     category: 'destination',
     protocol: 'HTTPS · JSON POST',
-    summary: 'Flexible authenticated JSON webhook with retries, failover, and DLQ.',
+    summary: 'JSON to any web address',
     defaultEndpoint: 'https://api.internal.example/v1/ingest',
     defaultCompression: 'gzip',
     defaultAuthMode: 'bearer',
@@ -466,11 +466,11 @@ export const CONNECTOR_CATALOG: ConnectorInfo[] = [
   // Sources
   {
     id: 'src_otlp',
-    name: 'OpenTelemetry OTLP',
+    name: 'OpenTelemetry',
     shortName: 'OTLP Intake',
     category: 'source',
     protocol: 'gRPC :4317 · HTTP :4318',
-    summary: 'Zero-copy OTLP protobuf receiver for traces, logs, and metrics.',
+    summary: 'Logs, metrics and traces from your apps',
     defaultEndpoint: '0.0.0.0:4317',
     defaultCompression: 'gzip',
     defaultAuthMode: 'none',
@@ -478,11 +478,11 @@ export const CONNECTOR_CATALOG: ConnectorInfo[] = [
   },
   {
     id: 'src_prometheus_scrape',
-    name: 'Prometheus Pull Scraper',
+    name: 'Prometheus',
     shortName: 'Prom Scrape',
     category: 'source',
     protocol: 'HTTP/S · OpenMetrics 1.0 · K8s SD',
-    summary: 'Pure-Rust Prometheus 0.0.4 & OpenMetrics scraper with Kubernetes pod annotation service discovery.',
+    summary: 'Reads metrics pages, finds pods by itself',
     defaultEndpoint: 'http://127.0.0.1:9090/metrics',
     defaultCompression: 'gzip',
     defaultAuthMode: 'bearer',
@@ -493,11 +493,11 @@ export const CONNECTOR_CATALOG: ConnectorInfo[] = [
   },
   {
     id: 'src_files',
-    name: 'Log Files & Container Logs',
+    name: 'Log files',
     shortName: 'File Tail',
     category: 'source',
     protocol: 'Disk Glob · CRI / Docker Auto-Unwrap',
-    summary: 'Parallel multi-worker file tailer with crash-safe inode checkpoints and CRI/Docker envelope unwrapping.',
+    summary: 'Files and containers, continues after a restart',
     defaultEndpoint: '/var/log/pods/*/*/*.log',
     defaultCompression: 'none',
     defaultAuthMode: 'none',
@@ -507,11 +507,11 @@ export const CONNECTOR_CATALOG: ConnectorInfo[] = [
   },
   {
     id: 'src_host_metrics',
-    name: 'OS /proc Host Metrics',
+    name: 'Host metrics',
     shortName: 'Host Metrics',
     category: 'source',
     protocol: 'Linux /proc · CPU / Mem / Disk / Net',
-    summary: 'Zero-dependency OS host metrics scraper with delta CPU utilization and Kubernetes /hostfs support.',
+    summary: 'CPU, memory, disk and network of a Linux host',
     defaultEndpoint: '/hostfs',
     defaultCompression: 'none',
     defaultAuthMode: 'none',
@@ -519,11 +519,11 @@ export const CONNECTOR_CATALOG: ConnectorInfo[] = [
   },
   {
     id: 'src_journald',
-    name: 'systemd-journald',
+    name: 'systemd journal',
     shortName: 'journald',
     category: 'source',
     protocol: 'Linux · journalctl JSON Stream',
-    summary: 'Streams systemd-journald entries with unit filters, priority floor, and crash-safe cursor checkpoints.',
+    summary: 'System logs from a Linux host',
     defaultEndpoint: '/var/log/journal',
     defaultCompression: 'none',
     defaultAuthMode: 'none',
@@ -533,11 +533,11 @@ export const CONNECTOR_CATALOG: ConnectorInfo[] = [
   },
   {
     id: 'src_k8s_events',
-    name: 'Kubernetes Events',
+    name: 'Kubernetes events',
     shortName: 'K8s Events',
     category: 'source',
     protocol: 'HTTPS · EventList · FIFO Dedup',
-    summary: 'Polls Kubernetes EventList API across cluster or namespace with bounded FIFO deduplication.',
+    summary: 'From one namespace or the whole cluster',
     defaultEndpoint: 'https://kubernetes.default.svc',
     defaultCompression: 'none',
     defaultAuthMode: 'bearer',
@@ -548,11 +548,11 @@ export const CONNECTOR_CATALOG: ConnectorInfo[] = [
   },
   {
     id: 'src_cloudwatch_logs',
-    name: 'AWS CloudWatch Logs Pull',
+    name: 'Amazon CloudWatch Logs',
     shortName: 'CloudWatch In',
     category: 'source',
     protocol: 'HTTPS · SigV4 FilterLogEvents',
-    summary: 'Pulls AWS CloudWatch Log Groups via SigV4 FilterLogEvents with eventId dedup and atomic checkpoints.',
+    summary: 'Reads log groups, no duplicates',
     defaultEndpoint: 'https://logs.us-east-1.amazonaws.com/',
     defaultCompression: 'none',
     defaultAuthMode: 'aws_sigv4',
@@ -565,11 +565,11 @@ export const CONNECTOR_CATALOG: ConnectorInfo[] = [
   },
   {
     id: 'src_unix_socket',
-    name: 'Unix Domain Socket',
+    name: 'Unix socket',
     shortName: 'Unix Socket',
     category: 'source',
     protocol: 'UNIX · SOCK_STREAM / SOCK_DGRAM',
-    summary: 'Local IPC Unix socket listener supporting newline-delimited streams and datagrams with JSON unwrap.',
+    summary: 'From programs on the same machine',
     defaultEndpoint: '/var/run/hallow.sock',
     defaultCompression: 'none',
     defaultAuthMode: 'none',
@@ -577,11 +577,11 @@ export const CONNECTOR_CATALOG: ConnectorInfo[] = [
   },
   {
     id: 'src_kafka',
-    name: 'Apache Kafka Consumer',
+    name: 'Apache Kafka',
     shortName: 'Kafka Source',
     category: 'source',
     protocol: 'Fetch v11 · SCRAM · OAUTHBEARER · MSK IAM',
-    summary: 'Native pure-Rust Kafka/Redpanda consumer with SASL PLAIN/SCRAM/OAUTHBEARER/AWS_MSK_IAM and Confluent Avro.',
+    summary: 'Reads topics from Kafka or Redpanda',
     defaultEndpoint: '127.0.0.1:9092',
     defaultCompression: 'zstd',
     defaultAuthMode: 'none',
@@ -593,11 +593,11 @@ export const CONNECTOR_CATALOG: ConnectorInfo[] = [
   },
   {
     id: 'src_syslog',
-    name: 'Syslog Receiver',
+    name: 'Syslog',
     shortName: 'Syslog In',
     category: 'source',
     protocol: 'TCP / UDP · RFC 3164/5424',
-    summary: 'Wire-speed network & firewall syslog intake with instant field extraction.',
+    summary: 'From firewalls, routers and servers',
     defaultEndpoint: '0.0.0.0:5514',
     defaultCompression: 'none',
     defaultAuthMode: 'none',
@@ -606,11 +606,11 @@ export const CONNECTOR_CATALOG: ConnectorInfo[] = [
   },
   {
     id: 'src_splunk_hec',
-    name: 'Splunk HEC Intake',
+    name: 'Splunk forwarders',
     shortName: 'Splunk HEC In',
     category: 'source',
     protocol: 'HTTP · /services/collector',
-    summary: 'Drop-in Splunk Universal Forwarder / HEC compatible HTTP receiver.',
+    summary: 'Point existing forwarders at Hallow',
     defaultEndpoint: '0.0.0.0:8088',
     defaultCompression: 'gzip',
     defaultAuthMode: 'splunk',
@@ -618,11 +618,11 @@ export const CONNECTOR_CATALOG: ConnectorInfo[] = [
   },
   {
     id: 'src_datadog',
-    name: 'Datadog Agent Intake',
+    name: 'Datadog Agent',
     shortName: 'Datadog In',
     category: 'source',
     protocol: 'HTTP · /api/v2/logs',
-    summary: 'Receive logs directly from existing Datadog Agents before billing.',
+    summary: 'Point existing agents at Hallow',
     defaultEndpoint: '0.0.0.0:8090',
     defaultCompression: 'gzip',
     defaultAuthMode: 'api_key',
@@ -630,11 +630,11 @@ export const CONNECTOR_CATALOG: ConnectorInfo[] = [
   },
   {
     id: 'src_fluent',
-    name: 'Fluent Forward',
+    name: 'Fluentd and Fluent Bit',
     shortName: 'Fluent Bit',
     category: 'source',
     protocol: 'TCP · MsgPack Forward v1',
-    summary: 'Native MessagePack receiver for Fluentd and Fluent Bit agents.',
+    summary: 'Point existing agents at Hallow',
     defaultEndpoint: '0.0.0.0:24224',
     defaultCompression: 'none',
     defaultAuthMode: 'none',
@@ -646,7 +646,7 @@ export const CONNECTOR_CATALOG: ConnectorInfo[] = [
     shortName: 'Elastic Beats',
     category: 'source',
     protocol: 'TCP / TLS · Lumberjack v2',
-    summary: 'Pure-Rust Filebeat, Metricbeat & Winlogbeat receiver with zlib & mandatory ACK.',
+    summary: 'Filebeat, Metricbeat and Winlogbeat',
     defaultEndpoint: '0.0.0.0:5044',
     defaultCompression: 'none',
     defaultAuthMode: 'none',
@@ -654,11 +654,11 @@ export const CONNECTOR_CATALOG: ConnectorInfo[] = [
   },
   {
     id: 'src_kinesis',
-    name: 'AWS Kinesis Consumer',
+    name: 'Amazon Kinesis Data Streams',
     shortName: 'Kinesis In',
     category: 'source',
     protocol: 'HTTPS · SigV4 GetRecords',
-    summary: 'Shard-aware AWS Kinesis Data Streams consumer with atomic sequence checkpoints.',
+    summary: 'Reads every shard of a stream',
     defaultEndpoint: 'https://kinesis.us-east-1.amazonaws.com',
     defaultCompression: 'none',
     defaultAuthMode: 'aws_sigv4',
@@ -671,11 +671,11 @@ export const CONNECTOR_CATALOG: ConnectorInfo[] = [
   },
   {
     id: 'src_pubsub',
-    name: 'Google Cloud Pub/Sub Pull',
+    name: 'Pub/Sub',
     shortName: 'Pub/Sub In',
     category: 'source',
     protocol: 'HTTPS · OAuth2 RS256 Pull',
-    summary: 'Pull-and-acknowledge GCP Pub/Sub consumer with native RS256 Service Account auth.',
+    summary: 'Reads a Google Cloud subscription',
     defaultEndpoint: 'https://pubsub.googleapis.com',
     defaultCompression: 'none',
     defaultAuthMode: 'bearer',
@@ -686,11 +686,11 @@ export const CONNECTOR_CATALOG: ConnectorInfo[] = [
   },
   {
     id: 'src_event_hubs',
-    name: 'Azure Event Hubs Consumer',
+    name: 'Azure Event Hubs',
     shortName: 'Event Hubs In',
     category: 'source',
     protocol: 'Kafka TLS · SASL/PLAIN',
-    summary: 'Consume Azure Event Hubs partitions over native TLS SASL/PLAIN Kafka wire.',
+    summary: 'Reads an event hub',
     defaultEndpoint: 'my-ns.servicebus.windows.net',
     defaultCompression: 'zstd',
     defaultAuthMode: 'auto',
@@ -701,11 +701,11 @@ export const CONNECTOR_CATALOG: ConnectorInfo[] = [
   },
   {
     id: 'src_nats',
-    name: 'NATS / JetStream Subscriber',
+    name: 'NATS',
     shortName: 'NATS In',
     category: 'source',
     protocol: 'TCP / TLS · SUB / HMSG',
-    summary: 'Native pure-Rust NATS subscriber with queue groups, headers, and reconnects.',
+    summary: 'Reads subjects, alone or in a group',
     defaultEndpoint: '127.0.0.1:4222',
     defaultCompression: 'none',
     defaultAuthMode: 'bearer',
@@ -716,11 +716,11 @@ export const CONNECTOR_CATALOG: ConnectorInfo[] = [
   },
   {
     id: 'src_metrics_line',
-    name: 'InfluxDB / Graphite Metrics',
+    name: 'InfluxDB and Graphite',
     shortName: 'Influx / Graphite',
     category: 'source',
     protocol: 'HTTP /write · TCP :2003',
-    summary: 'Ingest InfluxDB Line Protocol (/api/v2/write) and Graphite plaintext metrics.',
+    summary: 'Metrics in either line format',
     defaultEndpoint: '0.0.0.0:8086',
     defaultCompression: 'gzip',
     defaultAuthMode: 'none',
@@ -730,11 +730,11 @@ export const CONNECTOR_CATALOG: ConnectorInfo[] = [
   },
   {
     id: 'src_gelf',
-    name: 'GELF (Graylog)',
+    name: 'GELF',
     shortName: 'GELF In',
     category: 'source',
     protocol: 'UDP Chunked · TCP · HTTP',
-    summary: 'Graylog Extended Log Format receiver supporting gzip/zlib and chunk reassembly.',
+    summary: 'From anything that logs to Graylog',
     defaultEndpoint: '0.0.0.0:12201',
     defaultCompression: 'gzip',
     defaultAuthMode: 'none',
@@ -742,11 +742,11 @@ export const CONNECTOR_CATALOG: ConnectorInfo[] = [
   },
   {
     id: 'src_snmp',
-    name: 'SNMP Traps v1 / v2c',
+    name: 'SNMP traps',
     shortName: 'SNMP Traps',
     category: 'source',
     protocol: 'UDP · ASN.1 BER :1162',
-    summary: 'Pure-Rust ASN.1 BER decoder for network router, switch, and firewall SNMP traps.',
+    summary: 'From routers, switches and firewalls',
     defaultEndpoint: '0.0.0.0:1162',
     defaultCompression: 'none',
     defaultAuthMode: 'none',
@@ -754,11 +754,11 @@ export const CONNECTOR_CATALOG: ConnectorInfo[] = [
   },
   {
     id: 'src_wef',
-    name: 'Windows Event Forwarding',
+    name: 'Windows events',
     shortName: 'WEF / EVTX',
     category: 'source',
     protocol: 'HTTP · /wef & WinRM SOAP',
-    summary: 'Pure-Rust XML & WinRM SOAP Windows Event Log collector with entity-bomb defense.',
+    summary: 'Event logs from Windows machines',
     defaultEndpoint: '0.0.0.0:8088',
     defaultCompression: 'gzip',
     defaultAuthMode: 'bearer',
@@ -766,11 +766,11 @@ export const CONNECTOR_CATALOG: ConnectorInfo[] = [
   },
   {
     id: 'src_col_okta',
-    name: 'Okta System Log',
+    name: 'Okta',
     shortName: 'Okta Collector',
     category: 'source',
     protocol: 'SaaS · SSWS + Link Cursor',
-    summary: 'Turnkey scheduled collector for Okta System Log API with 429 Retry-After & checkpointing.',
+    summary: 'Sign-ins and admin changes',
     defaultEndpoint: 'https://your-org.okta.com/api/v1/logs',
     defaultCompression: 'none',
     defaultAuthMode: 'ssws',
@@ -783,7 +783,7 @@ export const CONNECTOR_CATALOG: ConnectorInfo[] = [
     shortName: 'Falcon Collector',
     category: 'source',
     protocol: 'SaaS · OAuth2 + Cursor',
-    summary: 'Scheduled CrowdStrike Falcon detection & audit collector with automatic OAuth2 token refresh.',
+    summary: 'Detections and audit events',
     defaultEndpoint: 'https://api.crowdstrike.com/detects/queries/detects/v1',
     defaultCompression: 'none',
     defaultAuthMode: 'oauth2_client_credentials',
@@ -793,11 +793,11 @@ export const CONNECTOR_CATALOG: ConnectorInfo[] = [
   },
   {
     id: 'src_col_m365',
-    name: 'Microsoft 365 / Entra ID',
+    name: 'Microsoft 365 and Entra ID',
     shortName: 'M365 Entra',
     category: 'source',
     protocol: 'SaaS · Graph OAuth2 + nextLink',
-    summary: 'Scheduled Microsoft Graph Entra sign-in & audit log collector with @odata.nextLink paging.',
+    summary: 'Sign-ins and directory changes',
     defaultEndpoint: 'https://graph.microsoft.com/v1.0/auditLogs/signIns',
     defaultCompression: 'none',
     defaultAuthMode: 'oauth2_client_credentials',
@@ -807,11 +807,11 @@ export const CONNECTOR_CATALOG: ConnectorInfo[] = [
   },
   {
     id: 'src_col_github',
-    name: 'GitHub Audit Log',
+    name: 'GitHub',
     shortName: 'GitHub Audit',
     category: 'source',
     protocol: 'SaaS · Bearer + Link Cursor',
-    summary: 'Scheduled GitHub Enterprise & Organization audit log collector with API version headers.',
+    summary: 'Audit log of an organization',
     defaultEndpoint: 'https://api.github.com/orgs/my-org/audit-log',
     defaultCompression: 'none',
     defaultAuthMode: 'bearer',
@@ -820,11 +820,11 @@ export const CONNECTOR_CATALOG: ConnectorInfo[] = [
   },
   {
     id: 'src_col_wiz',
-    name: 'Wiz Security',
+    name: 'Wiz',
     shortName: 'Wiz Collector',
     category: 'source',
     protocol: 'SaaS · OAuth2 + endCursor',
-    summary: 'Turnkey Wiz cloud security findings & audit collector with pageInfo.endCursor pagination.',
+    summary: 'Cloud security findings',
     defaultEndpoint: 'https://api.us1.app.wiz.io/v1/audit-logs',
     defaultCompression: 'none',
     defaultAuthMode: 'oauth2_client_credentials',
@@ -834,11 +834,11 @@ export const CONNECTOR_CATALOG: ConnectorInfo[] = [
   },
   {
     id: 'src_col_palo_alto',
-    name: 'Palo Alto Cortex',
+    name: 'Palo Alto Networks',
     shortName: 'Cortex XDR',
     category: 'source',
     protocol: 'SaaS · API Key + Cursor',
-    summary: 'Scheduled Palo Alto Cortex XDR & firewall alert collector with crash-safe cursors.',
+    summary: 'Cortex XDR and firewall alerts',
     defaultEndpoint: 'https://api.xdr.paloaltonetworks.com/public_api/v1/alerts/get_alerts',
     defaultCompression: 'none',
     defaultAuthMode: 'api_key',
@@ -847,11 +847,11 @@ export const CONNECTOR_CATALOG: ConnectorInfo[] = [
   },
   {
     id: 'src_col_salesforce',
-    name: 'Salesforce Event Log',
+    name: 'Salesforce',
     shortName: 'Salesforce',
     category: 'source',
     protocol: 'SaaS · OAuth2 + nextRecordsUrl',
-    summary: 'Scheduled Salesforce EventLogFile & Shield audit collector with relative cursor paging.',
+    summary: 'Event log files',
     defaultEndpoint: 'https://org.my.salesforce.com/services/data/v60.0/query?q=SELECT+Id+FROM+EventLogFile',
     defaultCompression: 'none',
     defaultAuthMode: 'oauth2_client_credentials',
@@ -861,11 +861,11 @@ export const CONNECTOR_CATALOG: ConnectorInfo[] = [
   },
   {
     id: 'src_col_workday',
-    name: 'Workday Audit',
+    name: 'Workday',
     shortName: 'Workday',
     category: 'source',
     protocol: 'SaaS · OAuth2 + Cursor',
-    summary: 'Scheduled Workday user activity & HR security audit collector with OAuth2 token refresh.',
+    summary: 'User activity',
     defaultEndpoint: 'https://wd2-impl-services1.workday.com/ccx/api/v1/tenant/auditLogs',
     defaultCompression: 'none',
     defaultAuthMode: 'oauth2_client_credentials',
@@ -875,11 +875,11 @@ export const CONNECTOR_CATALOG: ConnectorInfo[] = [
   },
   {
     id: 'src_col_cloudflare',
-    name: 'Cloudflare Enterprise',
+    name: 'Cloudflare',
     shortName: 'Cloudflare',
     category: 'source',
     protocol: 'SaaS · Bearer + Cursor',
-    summary: 'Scheduled Cloudflare Account Audit & Zero Trust log collector with result_info.cursor.',
+    summary: 'Account audit and Zero Trust logs',
     defaultEndpoint: 'https://api.cloudflare.com/client/v4/accounts/acct-id/audit_logs',
     defaultCompression: 'none',
     defaultAuthMode: 'bearer',
@@ -909,170 +909,46 @@ export function getConnectorInfo(kind: string): ConnectorInfo {
 
 interface ConnectorIconProps {
   kind: string;
+  /** Height in px. The box is wider than tall so that wordmarks stay readable. */
   size?: number;
 }
 
-function resolveOfficialBrandMark(kind: string): OfficialBrandMark | undefined {
-  const k = kind.toLowerCase().replace(/^src_/, '');
-  if (k.startsWith('datadog')) return OFFICIAL_BRAND_ICONS.datadog;
-  if (k.startsWith('splunk')) return OFFICIAL_BRAND_ICONS.splunk;
-  if (k === 'otlp_http' || k === 'otlp_grpc' || k === 'otlp') return OFFICIAL_BRAND_ICONS.otlp;
-  if (k === 'prometheus_scrape' || k === 'prom_remote_write') {
-    return OFFICIAL_BRAND_ICONS.prom_remote_write;
-  }
-  if (k === 's3_lake' || k === 's3') return OFFICIAL_BRAND_ICONS.s3;
-  if (k === 'logscale' || k === 'col_crowdstrike') return OFFICIAL_BRAND_ICONS.crowdstrike;
-  return OFFICIAL_BRAND_ICONS[k];
-}
+/** Plain icons for protocols and for brands whose logo file we do not have. */
+const GLYPHS: Record<string, string> = {
+  syslog: 'M5.5 7.5 10 12l-4.5 4.5M12.5 16.5h6',
+  snmp: 'M8.5 12.2a5 5 0 0 1 7 0M5.6 9.2a9 9 0 0 1 12.8 0M12 16.2v.1',
+  host_metrics:
+    'M7 7h10v10H7zM10 3.5V7M14 3.5V7M10 17v3.5M14 17v3.5M3.5 10H7M3.5 14H7M17 10h3.5M17 14h3.5',
+  journald: 'M5 5h14v14H5zM8.5 9h7M8.5 12h7M8.5 15h4',
+  unix_socket: 'M4 12h4M16 12h4M8 8h8v8H8z',
+  files: 'M7 4h7l4 4v12H7zM14 4v4h4M10 12h5M10 15.5h5',
+  gelf: 'M4 12h4l2-5 4 10 2-5h4',
+  col_okta: 'M12 12a3.5 3.5 0 1 0 0-7 3.5 3.5 0 0 0 0 7ZM5 20a7 7 0 0 1 14 0',
+  shield: 'M12 3.5 5 6.4v4.8c0 4.2 3 7.2 7 8.8 4-1.6 7-4.6 7-8.8V6.4z',
+  webhook:
+    'M9.5 14.5 14.5 9.5M8.2 11.4l-1.5 1.5a3 3 0 1 0 4.2 4.2l1.5-1.5M15.8 12.6l1.5-1.5a3 3 0 1 0-4.2-4.2l-1.5 1.5',
+};
 
 export function ConnectorIcon(props: ConnectorIconProps) {
-  const s = () => props.size ?? 20;
-  const k = () => props.kind.toLowerCase().replace(/^src_/, '');
-  const brand = () => resolveOfficialBrandMark(props.kind);
+  const h = () => props.size ?? 28;
+  const logo = () => logoFor(props.kind);
+  const box = () => ({ 'inline-size': `${Math.round(h() * 1.4)}px`, 'block-size': `${h()}px` });
 
   return (
     <Show
-      when={brand()}
+      when={logo()}
       fallback={
-        <span
-          class="conn-icon conn-icon--proto"
-          style={{ 'inline-size': `${s()}px`, 'block-size': `${s()}px` }}
-          aria-hidden="true"
-        >
-          <Switch
-            fallback={
-              /* Generic HTTP Webhook protocol icon */
-              <svg width={s()} height={s()} viewBox="0 0 24 24" fill="none">
-                <path
-                  d="M9.5 14.5 14.5 9.5M8.2 11.4l-1.5 1.5a3 3 0 1 0 4.2 4.2l1.5-1.5M15.8 12.6l1.5-1.5a3 3 0 1 0-4.2-4.2l-1.5 1.5"
-                  stroke="currentColor"
-                  stroke-width="1.8"
-                  stroke-linecap="round"
-                />
-              </svg>
-            }
-          >
-            {/* RFC 5424 / 3164 Syslog open-standard protocol icon */}
-            <Match when={k() === 'syslog'}>
-              <svg width={s()} height={s()} viewBox="0 0 24 24" fill="none">
-                <path
-                  d="M6.5 8.5 10.5 12l-4 3.5M12 15.5h5.5"
-                  stroke="currentColor"
-                  stroke-width="1.9"
-                  stroke-linecap="round"
-                  stroke-linejoin="round"
-                />
-              </svg>
-            </Match>
-
-            {/* RFC SNMP Traps open-standard protocol icon */}
-            <Match when={k() === 'snmp'}>
-              <svg width={s()} height={s()} viewBox="0 0 24 24" fill="none">
-                <circle cx="12" cy="14.8" r="2.2" fill="currentColor" />
-                <path
-                  d="M8.5 11.4a5 5 0 0 1 7 0M6 8.8a8.5 8.5 0 0 1 12 0"
-                  stroke="currentColor"
-                  stroke-width="1.8"
-                  stroke-linecap="round"
-                />
-              </svg>
-            </Match>
-
-            {/* Generic OS /proc Host Metrics technical glyph */}
-            <Match when={k() === 'host_metrics'}>
-              <svg width={s()} height={s()} viewBox="0 0 24 24" fill="none">
-                <rect
-                  x="6.5"
-                  y="6.5"
-                  width="11"
-                  height="11"
-                  rx="2"
-                  stroke="currentColor"
-                  stroke-width="1.7"
-                />
-                <path
-                  d="M9.5 12h1.5l1.2-2.5 1.6 5 1.2-2.5H15M9.5 3.5v3M14.5 3.5v3M9.5 17.5v3M14.5 17.5v3M3.5 9.5h3M3.5 14.5h3M17.5 9.5h3M17.5 14.5h3"
-                  stroke="currentColor"
-                  stroke-width="1.5"
-                  stroke-linecap="round"
-                  stroke-linejoin="round"
-                />
-              </svg>
-            </Match>
-
-            {/* Generic Linux systemd-journald technical glyph */}
-            <Match when={k() === 'journald'}>
-              <svg width={s()} height={s()} viewBox="0 0 24 24" fill="none">
-                <rect
-                  x="4.5"
-                  y="4.5"
-                  width="15"
-                  height="15"
-                  rx="2.2"
-                  stroke="currentColor"
-                  stroke-width="1.7"
-                />
-                <path
-                  d="M8 9h8M8 12.5h6M8 16h4"
-                  stroke="currentColor"
-                  stroke-width="1.7"
-                  stroke-linecap="round"
-                />
-              </svg>
-            </Match>
-
-            {/* Generic Unix Domain Socket technical glyph */}
-            <Match when={k() === 'unix_socket'}>
-              <svg width={s()} height={s()} viewBox="0 0 24 24" fill="none">
-                <circle cx="12" cy="12" r="7.5" stroke="currentColor" stroke-width="1.7" />
-                <circle cx="9.2" cy="10.5" r="1.2" fill="currentColor" />
-                <circle cx="14.8" cy="10.5" r="1.2" fill="currentColor" />
-                <path
-                  d="M9.5 15h5"
-                  stroke="currentColor"
-                  stroke-width="1.8"
-                  stroke-linecap="round"
-                />
-              </svg>
-            </Match>
-
-            {/* Generic Local Log Files / CRI Container Log Tailer glyph */}
-            <Match when={k() === 'files'}>
-              <svg width={s()} height={s()} viewBox="0 0 24 24" fill="none">
-                <path
-                  d="M7 4.5h6.8L17.5 8.2V19a1.5 1.5 0 0 1-1.5 1.5H7A1.5 1.5 0 0 1 5.5 19V6A1.5 1.5 0 0 1 7 4.5Z"
-                  stroke="currentColor"
-                  stroke-width="1.7"
-                  stroke-linejoin="round"
-                />
-                <path
-                  d="M13.5 4.5v4h4M8.5 12h7M8.5 15.5h5"
-                  stroke="currentColor"
-                  stroke-width="1.6"
-                  stroke-linecap="round"
-                  stroke-linejoin="round"
-                />
-              </svg>
-            </Match>
-          </Switch>
+        <span class="conn-icon" style={box()} aria-hidden="true">
+          <svg viewBox="0 0 24 24">
+            <path d={GLYPHS[props.kind.toLowerCase().replace(/^src_/, '')] ?? GLYPHS.webhook} />
+          </svg>
         </span>
       }
     >
-      {(mark) => (
-        <span
-          class={`conn-icon conn-icon--${mark().tone}`}
-          style={{ 'inline-size': `${s()}px`, 'block-size': `${s()}px` }}
-          aria-hidden="true"
-        >
-          <img
-            class="conn-icon-img"
-            src={mark().src}
-            alt=""
-            width={s()}
-            height={s()}
-            decoding="async"
-            draggable={false}
-          />
+      {(l) => (
+        <span class="conn-icon" classList={{ 'conn-icon--tile': l().tile }} style={box()}>
+          <img class="on-light" src={l().light} alt="" />
+          <img class="on-dark" src={l().dark} alt="" />
         </span>
       )}
     </Show>

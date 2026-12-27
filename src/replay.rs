@@ -26,7 +26,7 @@ use arrow_array::cast::AsArray;
 use arrow_array::types::Int32Type;
 use arrow_array::{Array, BinaryArray, FixedSizeBinaryArray, RecordBatch, StringArray, UInt8Array};
 use bytes::Bytes;
-use flate2::read::GzDecoder;
+use flate2::read::MultiGzDecoder;
 use object_store::path::Path as ObjPath;
 use object_store::{ObjectStore, ObjectStoreExt};
 use parquet::arrow::arrow_reader::ParquetRecordBatchReaderBuilder;
@@ -947,7 +947,7 @@ fn decompress_if_needed<'a>(lower_path: &str, raw: &'a [u8]) -> Option<std::borr
         .extension()
         .and_then(|e| e.to_str());
     if ext.is_some_and(|e| e.eq_ignore_ascii_case("gz")) {
-        let mut dec = GzDecoder::new(raw);
+        let mut dec = MultiGzDecoder::new(raw);
         let mut buf = Vec::with_capacity(raw.len() * 3);
         dec.read_to_end(&mut buf).ok()?;
         Some(std::borrow::Cow::Owned(buf))

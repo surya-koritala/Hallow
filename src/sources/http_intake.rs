@@ -8,6 +8,10 @@
 //! - **Generic HTTP Webhook:** `POST /webhook`, `POST /ingest`, `POST /ingest/{service}`
 
 use crate::config::ServerTlsConfig;
+use crate::direct_path::{
+    DirectLogContext, DirectLogState, HecDirectOutcome, HecEvent, HecRawFields,
+    dispatch_splunk_hec_direct, next_hec_event,
+};
 use crate::sources::mini_json;
 use crate::sources::{
     OtlpLogBatchEncoder, OtlpMetricBatchEncoder, SourceMetrics, SourceSink, bind_source_tcp,
@@ -90,6 +94,7 @@ impl HttpIntakeHandle {
 struct IntakeState {
     sink: Arc<dyn SourceSink>,
     metrics: Arc<SourceMetrics>,
+    direct_ctx: Option<DirectLogContext>,
     max_req: usize,
     max_decomp: usize,
     splunk_token: Option<Arc<str>>,
@@ -107,7 +112,23 @@ pub fn spawn_http_intake_source(
     cfg: &HttpIntakeConfig,
     sink: Arc<dyn SourceSink>,
     metrics: Arc<SourceMetrics>,
+    shutdown_rx: watch::Receiver<bool>,
+) -> std::io::Result<HttpIntakeHandle> {
+    spawn_http_intake_source_with_direct(cfg, sink, metrics, shutdown_rx, None)
+}
+
+/// Bind and spawn the Enterprise HTTP Intake listener with optional single-pass direct log path
+/// support for Splunk HEC endpoints (`/services/collector`, `/services/collector/event`,
+/// `/services/collector/raw`).
+///
+/// # Errors
+/// Returns `std::io::Error` on invalid bind address or TLS cert failure.
+pub fn spawn_http_intake_source_with_direct(
+    cfg: &HttpIntakeConfig,
+    sink: Arc<dyn SourceSink>,
+    metrics: Arc<SourceMetrics>,
     mut shutdown_rx: watch::Receiver<bool>,
+    direct_ctx: Option<DirectLogContext>,
 ) -> std::io::Result<HttpIntakeHandle> {
     if !cfg.enabled {
         return Ok(HttpIntakeHandle {
@@ -129,6 +150,7 @@ pub fn spawn_http_intake_source(
     let state = IntakeState {
         sink,
         metrics,
+        direct_ctx,
         max_req: cfg.max_request_bytes.max(1024),
         max_decomp: cfg
             .max_decompressed_bytes
@@ -204,6 +226,7 @@ pub fn spawn_http_intake_source(
     })
 }
 
+#[allow(clippy::too_many_lines)]
 async fn handle_intake_request(
     req: Request<Incoming>,
     state: &IntakeState,
@@ -272,7 +295,7 @@ async fn handle_intake_request(
     }
 
     let body = match decompress_http_body(&encoding, &raw_body, state.max_decomp) {
-        Ok(b) => b,
+        Ok(b) => Bytes::from(b),
         Err(msg) => {
             state
                 .metrics
@@ -281,6 +304,57 @@ async fn handle_intake_request(
             return json_resp_owned(StatusCode::BAD_REQUEST, format!(r#"{{"error":"{msg}"}}"#));
         }
     };
+
+    let is_hec_event = path == "/services/collector" || path == "/services/collector/event";
+    let is_hec_raw = path == "/services/collector/raw";
+    if (is_hec_event || is_hec_raw)
+        && let Some(ref dctx) = state.direct_ctx
+        && !dctx.capture.is_active()
+    {
+        let dstate = Arc::clone(&*dctx.state_rx.borrow());
+        if DirectLogState::is_active(&dstate) {
+            return match dispatch_splunk_hec_direct(
+                &body,
+                &query,
+                is_hec_raw,
+                &state.default_service,
+                &dstate,
+                dctx,
+            )
+            .await
+            {
+                HecDirectOutcome::Accepted(n) => {
+                    state
+                        .metrics
+                        .splunk_hec_events
+                        .fetch_add(n as u64, Ordering::Relaxed);
+                    json_resp(StatusCode::OK, r#"{"text":"Success","code":0}"#)
+                }
+                HecDirectOutcome::Invalid => {
+                    state
+                        .metrics
+                        .rejected_bad_payload
+                        .fetch_add(1, Ordering::Relaxed);
+                    let bad_body = if is_hec_raw {
+                        r#"{"text":"No data","code":5}"#
+                    } else {
+                        r#"{"text":"Invalid data format","code":6}"#
+                    };
+                    json_resp(StatusCode::BAD_REQUEST, bad_body)
+                }
+                HecDirectOutcome::Backpressure => {
+                    state
+                        .metrics
+                        .backpressure_drops
+                        .fetch_add(1, Ordering::Relaxed);
+                    json_resp(
+                        StatusCode::SERVICE_UNAVAILABLE,
+                        r#"{"text":"Server is busy","code":9}"#,
+                    )
+                }
+            };
+        }
+    }
 
     dispatch_intake_route(&path, &query, &body, state)
 }
@@ -544,57 +618,16 @@ pub fn decode_splunk_hec_events(body: &[u8], default_service: &str) -> Option<(B
     let mut enc = OtlpLogBatchEncoder::new("hallow.source.splunk_hec");
     let mut pos = 0usize;
     loop {
+        let mut event = HecEvent::default();
         mini_json::skip_ws(body, &mut pos);
-        if pos >= body.len() {
-            break;
+        let start = pos;
+        if !next_hec_event(body, &mut pos, |name, value| event.set(name, value))? {
+            return enc.finish();
         }
-        let (start, end) = mini_json::skip_value(body, &mut pos, 0)?;
-        let obj = &body[start..end];
-        if !obj.starts_with(b"{") {
-            return None;
-        }
-        let mut event_body: Option<String> = None;
-        let mut host = String::new();
-        let mut source = String::new();
-        let mut sourcetype = String::new();
-        let mut index = String::new();
-        let mut ts_ns = 0u64;
-
-        if !mini_json::for_each_object_field(obj, |k, v| match k {
-            "event" => event_body = Some(mini_json::value_as_string(v)),
-            "host" => host = mini_json::value_as_string(v),
-            "source" => source = mini_json::value_as_string(v),
-            "sourcetype" => sourcetype = mini_json::value_as_string(v),
-            "index" => index = mini_json::value_as_string(v),
-            "time" => ts_ns = parse_splunk_epoch_ns(v),
-            _ => {}
-        }) {
-            return None;
-        }
-        let ev_text = event_body.unwrap_or_else(|| String::from_utf8_lossy(obj).into_owned());
-        let svc = if !sourcetype.is_empty() {
-            sourcetype.as_bytes()
-        } else if !source.is_empty() {
-            source.as_bytes()
-        } else {
-            default_service.as_bytes()
-        };
-        let mut attrs: Vec<(&[u8], &[u8])> = Vec::with_capacity(4);
-        if !host.is_empty() {
-            attrs.push((b"host", host.as_bytes()));
-        }
-        if !source.is_empty() {
-            attrs.push((b"splunk.source", source.as_bytes()));
-        }
-        if !sourcetype.is_empty() {
-            attrs.push((b"splunk.sourcetype", sourcetype.as_bytes()));
-        }
-        if !index.is_empty() {
-            attrs.push((b"splunk.index", index.as_bytes()));
-        }
-        enc.push_record(svc, ts_ns, 9, b"INFO", ev_text.as_bytes(), &attrs);
+        event.push(&body[start..pos], default_service, |rec, fields| {
+            enc.push_direct(&rec, fields);
+        });
     }
-    enc.finish()
 }
 
 /// Decode Splunk HEC `/services/collector/raw` newline-delimited raw lines with query metadata.
@@ -603,46 +636,15 @@ pub fn decode_splunk_hec_raw(
     query: &str,
     default_service: &str,
 ) -> Option<(Bytes, usize)> {
-    let mut host = "";
-    let mut source = "";
-    let mut sourcetype = "";
-    let mut index = "";
-    for pair in query.split('&') {
-        if let Some((k, v)) = pair.split_once('=') {
-            match k {
-                "host" => host = v,
-                "source" => source = v,
-                "sourcetype" => sourcetype = v,
-                "index" => index = v,
-                _ => {}
-            }
-        }
-    }
-    let svc = if sourcetype.is_empty() {
-        default_service.as_bytes()
-    } else {
-        sourcetype.as_bytes()
-    };
-    let mut attrs: Vec<(&[u8], &[u8])> = Vec::with_capacity(4);
-    if !host.is_empty() {
-        attrs.push((b"host", host.as_bytes()));
-    }
-    if !source.is_empty() {
-        attrs.push((b"splunk.source", source.as_bytes()));
-    }
-    if !sourcetype.is_empty() {
-        attrs.push((b"splunk.sourcetype", sourcetype.as_bytes()));
-    }
-    if !index.is_empty() {
-        attrs.push((b"splunk.index", index.as_bytes()));
-    }
+    let common = HecRawFields::new(query, default_service);
+    let (list, len) = common.list();
     let mut enc = OtlpLogBatchEncoder::new("hallow.source.splunk_hec");
     for line in body.split(|&b| b == b'\n') {
-        let trimmed = line.strip_suffix(b"\r").unwrap_or(line);
-        if trimmed.is_empty() {
-            continue;
+        let line = line.strip_suffix(b"\r").unwrap_or(line);
+        if !line.is_empty() {
+            let service = common.service.as_bytes();
+            enc.push_record(service, 0, 9, b"INFO", line, &list[..len]);
         }
-        enc.push_record(svc, 0, 9, b"INFO", trimmed, &attrs);
     }
     enc.finish()
 }
@@ -927,20 +929,6 @@ pub fn decode_webhook_payload(body: &[u8], service: &str) -> Option<(Bytes, usiz
         }
     }
     enc.finish()
-}
-
-fn parse_splunk_epoch_ns(raw: &[u8]) -> u64 {
-    let s = mini_json::value_as_string(raw);
-    let Ok(secs) = s.trim().parse::<f64>() else {
-        return 0;
-    };
-    if !secs.is_finite() || secs <= 0.0 {
-        return 0;
-    }
-    #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
-    {
-        (secs * 1_000_000_000.0) as u64
-    }
 }
 
 fn is_splunk_path(path: &str) -> bool {

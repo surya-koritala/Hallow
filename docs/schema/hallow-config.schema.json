@@ -766,6 +766,11 @@
           "maximum": 16384,
           "default": 512,
           "description": "Maximum hot log records packed into one outbound OTLP ExportLogsServiceRequest batch."
+        },
+        "direct_path": {
+          "type": "boolean",
+          "default": true,
+          "description": "Read, mask and write each log once when every active feature supports it. The output is the same. It is used when pipelines have no suppress, aggregate_metric, window_aggregate or correlate step, and logs go to hot_export, cold_tap, or webhook, splunk_hec, otlp_http or clickhouse (json_each_row or row_binary) destinations without failover."
         }
       }
     },
@@ -3311,7 +3316,7 @@
           "type": "integer",
           "minimum": 1,
           "default": 256,
-          "description": "Maximum log lines packed per OTLP batch."
+          "description": "Most log lines in one OTLP batch. The direct path (logs.direct_path) sizes its batches itself."
         },
         "start_at_beginning": {
           "type": "boolean",
@@ -3340,7 +3345,7 @@
           "minimum": 0,
           "maximum": 16,
           "default": 0,
-          "description": "Concurrent file-reader workers (0 = auto single high-speed streaming reader, 1..=16 = parallel file readers)."
+          "description": "Threads that read files at the same time. 0 = automatic: one, or up to 8 (one per core) on the direct path (logs.direct_path). Logs of one file can arrive out of order with more than one."
         }
       }
     },
@@ -4271,6 +4276,10 @@
           "default": 33554432,
           "description": "Hard byte cap on queued and open-batch payloads for this destination."
         },
+        "attributes_field": {
+          "type": "string",
+          "description": "Where the other fields of a log go (host, file, pod, trace ids, hallow.dedup.count, ...). webhook: name of a JSON member (default attributes). clickhouse: name of a Map(String, String) column that the table must have (not sent by default). splunk_hec: sent in fields and host. An empty string turns them off."
+        },
         "batch_max_rows": {
           "type": "integer",
           "minimum": 0,
@@ -4283,7 +4292,7 @@
           "minimum": 0,
           "maximum": 268435456,
           "default": 0,
-          "description": "Post-routing per-destination batch byte limit before sending (0 uses vendor-safe defaults clamped to max_queue_bytes)."
+          "description": "Post-routing per-destination batch byte limit before sending (0 uses vendor-safe defaults). At most half of max_queue_bytes is used."
         },
         "batch_max_wait_ms": {
           "type": "integer",
