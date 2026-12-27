@@ -25,7 +25,7 @@ use crate::sources::{
 };
 use crate::tls::{ReloadableServerTls, build_client_config};
 use bytes::Bytes;
-use flate2::read::{GzDecoder, ZlibDecoder};
+use flate2::read::{MultiGzDecoder, ZlibDecoder};
 use http::header::{CONTENT_ENCODING, CONTENT_TYPE, HeaderValue};
 use http::{Method, Request, Response, StatusCode};
 use http_body_util::{BodyExt, Full};
@@ -1515,7 +1515,7 @@ fn decompress_gelf(raw: &[u8], max_decompressed: usize) -> Result<Vec<u8>, &'sta
         .unwrap_or(u64::MAX)
         .saturating_add(1);
     if raw.len() >= 2 && raw[0] == 0x1f && raw[1] == 0x8b {
-        let mut dec = GzDecoder::new(raw);
+        let mut dec = MultiGzDecoder::new(raw);
         let mut out = Vec::with_capacity(raw.len().saturating_mul(2).min(max_decompressed));
         dec.by_ref()
             .take(limit)

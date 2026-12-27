@@ -87,7 +87,7 @@ use crate::byte_marks::{AT_SIGN, ByteMarks, SEPARATOR, SPECIAL};
 use crate::config::HallowConfig;
 use crate::control::preview::LiveCaptureHub;
 use crate::destinations::http_sinks::{EncodedHttpBatch, append_path_if_missing, splunk_event_id};
-use crate::destinations::router::next_batch_uid;
+use crate::destinations::router::{SMALL_BATCH_BYTES, next_batch_uid};
 use crate::destinations::{
     DestSignal, DestinationConfig, DestinationKind, DestinationRouter, compress_outbound,
     find_otlp_log_event_id, severity_num_to_text, utf8_lossy,
@@ -2183,23 +2183,33 @@ impl DirectDestBuffer {
         let raw_encoded_bytes = self.buf.len();
         let needs_compression = target.compression.eq_ignore_ascii_case("gzip")
             || target.compression.eq_ignore_ascii_case("zstd");
-        let (body, content_encoding) =
-            if !needs_compression && let Some(ref pool) = self.output_pool {
-                // Zero-copy transfer of the pooled buffer into Bytes; recycled automatically on Drop.
-                let raw_vec = std::mem::take(&mut self.buf);
-                let tracked = std::mem::take(&mut self.tracked_cap);
-                let owner = PooledOutputBytes {
-                    buf: raw_vec,
-                    len: raw_encoded_bytes,
-                    tracked_cap: tracked,
-                    pool: Arc::clone(pool),
-                };
-                (Bytes::from_owner(owner), None)
-            } else {
-                let raw = Bytes::copy_from_slice(&self.buf);
-                self.buf.clear();
-                compress_outbound(&target.compression, raw)
+        let is_clickhouse = matches!(
+            target.format,
+            DirectDestFormat::ClickhouseJsonEachRow | DirectDestFormat::ClickhouseRowBinary
+        );
+        let is_small = raw_encoded_bytes < SMALL_BATCH_BYTES;
+        let (body, content_encoding) = if is_small && !(needs_compression && is_clickhouse) {
+            // It may wait for others, so it does not keep the large buffer. It is compressed
+            // together with them.
+            let raw = Bytes::copy_from_slice(&self.buf);
+            self.buf.clear();
+            (raw, None)
+        } else if !needs_compression && let Some(ref pool) = self.output_pool {
+            // Zero-copy transfer of the pooled buffer into Bytes; recycled automatically on Drop.
+            let raw_vec = std::mem::take(&mut self.buf);
+            let tracked = std::mem::take(&mut self.tracked_cap);
+            let owner = PooledOutputBytes {
+                buf: raw_vec,
+                len: raw_encoded_bytes,
+                tracked_cap: tracked,
+                pool: Arc::clone(pool),
             };
+            (Bytes::from_owner(owner), None)
+        } else {
+            let raw = Bytes::copy_from_slice(&self.buf);
+            self.buf.clear();
+            compress_outbound(&target.compression, raw)
+        };
         let content_type = match target.format {
             DirectDestFormat::WebhookJson | DirectDestFormat::SplunkHec => "application/json",
             DirectDestFormat::ClickhouseJsonEachRow => "application/x-ndjson",
@@ -2312,6 +2322,39 @@ fn end_of_rows(json: &[u8], rows: usize) -> Option<usize> {
         }
     }
     None
+}
+
+/// Several batches of the same form as one. JSON lines, `RowBinary` rows, OTLP requests and
+/// compressed bodies can simply follow each other.
+pub(crate) fn merge_encoded_batches(batches: &[&EncodedHttpBatch]) -> Option<EncodedHttpBatch> {
+    let (first, rest) = batches.split_first()?;
+    let mut merged = EncodedHttpBatch::clone(first);
+    if rest.is_empty() {
+        return Some(merged);
+    }
+    let is_list = is_json_list(first);
+    let mut body = Vec::with_capacity(batches.iter().map(|batch| batch.body.len()).sum());
+    body.extend_from_slice(&first.body);
+    for batch in rest {
+        let mut part = &batch.body[..];
+        if is_list && let Some(rows) = part.strip_prefix(b"[") {
+            body.pop();
+            body.push(b',');
+            part = rows;
+        }
+        body.extend_from_slice(part);
+        merged.raw_encoded_bytes += batch.raw_encoded_bytes - usize::from(is_list);
+        merged.event_count += batch.event_count;
+    }
+    merged.body = body.into();
+    Some(merged)
+}
+
+/// Whether the rows are a JSON list, not lines.
+pub(crate) fn is_json_list(batch: &EncodedHttpBatch) -> bool {
+    batch.content_encoding.is_none()
+        && batch.content_type == "application/json"
+        && batch.body.starts_with(b"[")
 }
 
 /// The two halves of a batch with at least two rows, each a complete batch.
@@ -3755,10 +3798,15 @@ final_route = true
                     &frames, b"syslog", fixed_ts, &pii, dest_cfg, 777,
                 )
                 .unwrap();
-                let dir_batch = encode_syslog_frames_direct_for_dest(
+                let mut dir_batch = encode_syslog_frames_direct_for_dest(
                     &frames, b"syslog", fixed_ts, &pii, dest_cfg, 777,
                 )
                 .unwrap();
+                if dir_batch.content_encoding.is_none() {
+                    // A small batch is compressed when it is sent.
+                    (dir_batch.body, dir_batch.content_encoding) =
+                        compress_outbound(&dest_cfg.compression, dir_batch.body);
+                }
                 assert_eq!(
                     dir_batch.uri, std_batch.uri,
                     "uri mismatch for {}",
@@ -4335,15 +4383,20 @@ final_route = true
                 let target =
                     DirectDestTarget::from_config(0, &cfg.destinations.destinations[0]).unwrap();
                 let mut buffer = DirectDestBuffer::new(1024, None);
-                let mut single = Vec::new();
+                let (mut single, mut parts) = (Vec::new(), Vec::new());
                 for (i, text) in TEXTS.iter().enumerate() {
                     let id = i.to_string();
                     let body = || RowBody::Text(LogText::unmarked(text.as_bytes()));
                     buffer.append_encoded(&target, 5, 9, b"INFO", b"a{b", body(), Some(&id), &[]);
                     let mut alone = DirectDestBuffer::new(1024, None);
                     alone.append_encoded(&target, 5, 9, b"INFO", b"a{b", body(), Some(&id), &[]);
-                    rows(&alone.finish(&target).unwrap().batch, &mut single);
+                    parts.push(alone.finish(&target).unwrap().batch);
+                    rows(&parts[i], &mut single);
                 }
+                let merged = merge_encoded_batches(&parts.iter().collect::<Vec<_>>()).unwrap();
+                let mut split = Vec::new();
+                rows(&merged, &mut split);
+                assert_eq!(split, single, "merged {kind:?} {format} {compression}");
                 let batch = buffer.finish(&target).unwrap().batch;
                 let mut split = Vec::new();
                 rows(&batch, &mut split);

@@ -408,7 +408,7 @@ pub struct DestinationConfig {
     /// set `1` to disable post-routing combining and flush every incoming batch immediately).
     pub batch_max_rows: usize,
     /// Per-destination combined batch byte limit before sending (`0` uses the vendor-safe default
-    /// for `kind`; automatically clamped to `max_queue_bytes` so open batches never deadlock).
+    /// for `kind`; at most half of `max_queue_bytes`, so that the next batch has room).
     pub batch_max_bytes: usize,
     /// Maximum wait time in milliseconds before flushing a partial open batch (`0` uses the
     /// vendor-safe default for `kind`).
@@ -546,8 +546,9 @@ impl Default for DestinationConfig {
 
 impl DestinationConfig {
     /// Resolve effective per-destination batch limits, filling any `0` field from
-    /// [`DestinationKind::default_batch_limits`] and clamping `max_bytes` to `max_queue_bytes`
-    /// so memory held in open batches can never exceed the destination's byte budget.
+    /// [`DestinationKind::default_batch_limits`]. `max_bytes` is at most half of
+    /// `max_queue_bytes`: an open batch that keeps the whole queue leaves no room for the next
+    /// one, and would only be sent when its time is over.
     pub fn effective_batch_limits(&self) -> BatchLimits {
         let defaults = self.kind.default_batch_limits();
         let queue_cap = self.max_queue_bytes.clamp(64 * 1024, 512 * 1024 * 1024);
@@ -561,7 +562,7 @@ impl DestinationConfig {
         } else {
             self.batch_max_bytes.clamp(256, 256 * 1024 * 1024)
         };
-        let max_bytes = raw_bytes.min(queue_cap);
+        let max_bytes = raw_bytes.min(queue_cap / 2);
         let max_wait_ms = if self.batch_max_wait_ms == 0 {
             defaults.max_wait_ms
         } else {
@@ -2401,7 +2402,7 @@ circuit_breaker_cooldown_ms = 2500
         let kafka = DestinationKind::Kafka.default_batch_limits();
         assert!(kafka.max_bytes < 1024 * 1024);
 
-        // Effective batch bytes must always clamp to max_queue_bytes so open batches never deadlock
+        // An open batch never keeps the whole queue
         let small_q = DestinationConfig {
             kind: DestinationKind::Clickhouse,
             max_queue_bytes: 256 * 1024,
@@ -2409,7 +2410,7 @@ circuit_breaker_cooldown_ms = 2500
         };
         let eff = small_q.effective_batch_limits();
         assert_eq!(eff.max_rows, 50_000);
-        assert_eq!(eff.max_bytes, 256 * 1024);
+        assert_eq!(eff.max_bytes, 128 * 1024);
         assert_eq!(eff.max_wait_ms, 1_000);
 
         // Explicit overrides honored

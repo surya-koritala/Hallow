@@ -22,7 +22,7 @@ pub mod wire_protocols;
 
 use crate::wire::{append_len_field, encode_varint};
 use bytes::Bytes;
-use flate2::read::GzDecoder;
+use flate2::read::MultiGzDecoder;
 use serde::Deserialize;
 use socket2::{Domain, Protocol, SockAddr, Socket, Type};
 use std::fmt::Write as _;
@@ -1578,7 +1578,8 @@ pub fn decompress_http_body(
         return Ok(raw.to_vec());
     }
     if encoding.eq_ignore_ascii_case("gzip") {
-        let mut dec = GzDecoder::new(raw);
+        // (a gzip body may have several parts)
+        let mut dec = MultiGzDecoder::new(raw);
         let mut out = Vec::with_capacity((raw.len().saturating_mul(3)).min(max_bytes));
         let mut limited = dec.by_ref().take((max_bytes as u64).saturating_add(1));
         limited
@@ -1967,6 +1968,9 @@ mod tests {
         gz.write_all(raw).unwrap();
         let gz_bytes = gz.finish().unwrap();
         assert_eq!(decompress_http_body("gzip", &gz_bytes, 1024).unwrap(), raw);
+        let two_parts = [&gz_bytes[..], &gz_bytes[..]].concat();
+        let both = decompress_http_body("gzip", &two_parts, 1024).unwrap();
+        assert_eq!(both, [&raw[..], &raw[..]].concat());
         assert!(decompress_http_body("gzip", &gz_bytes, 8).is_err());
         assert!(decompress_http_body("gzip", b"not-gzip", 1024).is_err());
 

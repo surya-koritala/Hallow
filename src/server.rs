@@ -39,7 +39,7 @@ use crate::wire::{
     scan_export_logs_request, scan_export_trace_request,
 };
 use bytes::{BufMut, Bytes, BytesMut};
-use flate2::read::GzDecoder;
+use flate2::read::MultiGzDecoder;
 use http::header::{AUTHORIZATION, CONTENT_ENCODING, CONTENT_TYPE, HeaderValue, WWW_AUTHENTICATE};
 use http::{HeaderMap, Method, Request, Response, StatusCode};
 use http_body_util::{BodyExt, Full};
@@ -4918,7 +4918,7 @@ fn decode_gzip_bounded(raw: &[u8], max_decompressed: usize) -> Result<Bytes, Dec
     };
     let limit = (max_decompressed as u64).saturating_add(1);
     let mut out = Vec::with_capacity(hint);
-    let mut limited = GzDecoder::new(raw).take(limit);
+    let mut limited = MultiGzDecoder::new(raw).take(limit);
     limited
         .read_to_end(&mut out)
         .map_err(|_| DecodeError::CorruptCompressedData)?;

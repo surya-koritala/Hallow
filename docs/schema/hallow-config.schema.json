@@ -4255,7 +4255,7 @@
           "minimum": 0,
           "maximum": 268435456,
           "default": 0,
-          "description": "Post-routing per-destination batch byte limit before sending (0 uses vendor-safe defaults clamped to max_queue_bytes)."
+          "description": "Post-routing per-destination batch byte limit before sending (0 uses vendor-safe defaults). At most half of max_queue_bytes is used."
         },
         "batch_max_wait_ms": {
           "type": "integer",

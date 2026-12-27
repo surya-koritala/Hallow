@@ -12,11 +12,11 @@ use crate::destinations::wire_sinks::{
     WireDeliverOutcome, send_kafka_batch, send_nats_batch, send_splunk_s2s_batch, send_syslog_batch,
 };
 use crate::destinations::{
-    DestSignal, DestinationConfig, DestinationKind, DestinationRouteConfig, DestinationsConfig,
-    DestinationsMetrics, SingleDestMetrics, combine_otlp_items, extract_otlp_metrics,
-    push_json_str,
+    BatchLimits, DestSignal, DestinationConfig, DestinationKind, DestinationRouteConfig,
+    DestinationsConfig, DestinationsMetrics, SingleDestMetrics, combine_otlp_items,
+    compress_outbound, extract_otlp_metrics, push_json_str,
 };
-use crate::direct_path::split_encoded_batch;
+use crate::direct_path::{is_json_list, merge_encoded_batches, split_encoded_batch};
 use crate::exporter::{ExportJob, ExportKind};
 use crate::obslog::{RateLimitedLog, log_event};
 use crate::sources::collectors::encode_base64;
@@ -277,6 +277,45 @@ impl BatchPayload {
         matches!(self, Self::PreEncoded(_))
     }
 
+    /// Whether it is worth waiting for more rows. `ClickHouse` wants few large inserts; the others
+    /// also take a batch of this size as it is.
+    fn waits_for_more(&self, kind: DestinationKind) -> bool {
+        match self {
+            Self::Otlp(_) => true,
+            Self::PreEncoded(batch) => {
+                kind == DestinationKind::Clickhouse || batch.body.len() < SMALL_BATCH_BYTES
+            }
+        }
+    }
+
+    /// Whether both can be sent in one request.
+    fn goes_with(&self, other: &Self, kind: DestinationKind) -> bool {
+        match (self, other) {
+            (Self::Otlp(_), Self::Otlp(_)) => true,
+            (Self::PreEncoded(a), Self::PreEncoded(b)) => {
+                a.uri == b.uri
+                    && a.content_type == b.content_type
+                    && a.content_encoding == b.content_encoding
+                    && a.extra_header == b.extra_header
+                    && is_json_list(a) == is_json_list(b)
+                    // (`ClickHouse` reads compressed parts that follow each other)
+                    && (a.content_encoding.is_none() || kind == DestinationKind::Clickhouse)
+            }
+            _ => false,
+        }
+    }
+
+    /// How many bytes of this form one request may have.
+    fn byte_limit(&self, limits: BatchLimits, kind: DestinationKind) -> usize {
+        let cap = kind.vendor_payload_cap().filter(|_| self.is_preencoded());
+        cap.map_or(limits.max_bytes, |cap| {
+            limits
+                .max_bytes
+                .min(cap.max_uncompressed_bytes)
+                .min(cap.max_wire_bytes)
+        })
+    }
+
     fn event_count(&self, signal: DestSignal) -> u64 {
         match self {
             Self::Otlp(b) => count_otlp_batch_events(signal, b),
@@ -407,6 +446,9 @@ struct BatchItem {
     payload: BatchPayload,
     batch_uid: u64,
 }
+
+/// Encoded batches below this size are sent together with others.
+pub(crate) const SMALL_BATCH_BYTES: usize = 64 * 1024;
 
 /// A destination that refuses a batch is not asked about ever smaller parts of it below this size,
 /// unless the batch is too large for it.
@@ -1792,8 +1834,12 @@ impl DestinationRouter {
         let Some(w) = self.workers.get(idx) else {
             return false;
         };
+        let payload = BatchPayload::PreEncoded(batch);
         // Only where the sender waits anyway: with a WAL or "drop", a full queue means something.
-        let slot = if w.rt.wal.is_none() && w.rt.cfg.on_backpressure.eq_ignore_ascii_case("block") {
+        let slot = if !payload.waits_for_more(w.rt.cfg.kind)
+            && w.rt.wal.is_none()
+            && w.rt.cfg.on_backpressure.eq_ignore_ascii_case("block")
+        {
             let mut stop = w.shutdown_rx.clone();
             tokio::select! {
                 slot = Arc::clone(&w.encoded_slots).acquire_owned() => slot.ok(),
@@ -1802,13 +1848,8 @@ impl DestinationRouter {
         } else {
             None
         };
-        w.enqueue_payload_backpressured(
-            DestSignal::Logs,
-            BatchPayload::PreEncoded(batch),
-            batch_uid,
-            slot,
-        )
-        .await
+        w.enqueue_payload_backpressured(DestSignal::Logs, payload, batch_uid, slot)
+            .await
     }
 
     /// Keep a batch that destination `idx` has no room for at shutdown: in its WAL or dead letter
@@ -1982,14 +2023,7 @@ fn spawn_delivery_task(
         let dest = &runtimes[idx];
         let signal = job.signal;
         let permits = job.permits;
-        // Encoded batches are sent one by one, so one that was sent is never sent again because
-        // of the next one.
-        let mut stack: Vec<Vec<BatchItem>> =
-            if job.items.iter().all(|item| item.payload.is_preencoded()) {
-                job.items.into_iter().rev().map(|item| vec![item]).collect()
-            } else {
-                vec![job.items]
-            };
+        let mut stack: Vec<Vec<BatchItem>> = vec![job.items];
 
         while let Some(mut chunk) = stack.pop() {
             let sent = deliver_batch_items(dest, signal, &chunk).await;
@@ -2378,34 +2412,31 @@ async fn drain_one_wal_segment(
             }
             continue;
         };
-        let mut group_rows =
-            usize::try_from(first_payload.event_count(signal)).unwrap_or(usize::MAX);
+        let rows_of = |payload: &BatchPayload| {
+            usize::try_from(payload.event_count(signal)).unwrap_or(usize::MAX)
+        };
+        let mut group_rows = rows_of(&first_payload);
         let mut group_bytes = first_payload.byte_len();
-        if limits.max_rows > 1 && !first_payload.is_preencoded() {
-            while group_end < frames.len() && frames[group_end].job.kind == first.kind {
-                let next_rows = usize::try_from(count_otlp_batch_events(
-                    signal,
-                    &frames[group_end].job.payload,
-                ))
-                .unwrap_or(usize::MAX);
-                let next_bytes = frames[group_end].job.payload.len();
-                if group_rows.saturating_add(next_rows) > limits.max_rows
-                    || group_bytes.saturating_add(next_bytes) > limits.max_bytes
-                {
-                    break;
-                }
-                group_rows = group_rows.saturating_add(next_rows);
-                group_bytes = group_bytes.saturating_add(next_bytes);
-                group_end += 1;
+        let max_bytes = first_payload.byte_limit(limits, dest.cfg.kind);
+        let mut group = vec![first_payload];
+        while limits.max_rows > 1
+            && let Some(next) = frames.get(group_end).map(|frame| &frame.job)
+            && next.kind == first.kind
+            && let Some(payload) =
+                BatchPayload::from_stored(next.kind, next.payload.clone(), &dest.cfg.endpoint)
+            && group[0].goes_with(&payload, dest.cfg.kind)
+        {
+            group_rows = group_rows.saturating_add(rows_of(&payload));
+            group_bytes = group_bytes.saturating_add(payload.byte_len());
+            if group_rows > limits.max_rows || group_bytes > max_bytes {
+                break;
             }
+            group.push(payload);
+            group_end += 1;
         }
 
-        // (an encoded batch is always alone, so the others are plain)
-        let more = frames[idx + 1..group_end]
-            .iter()
-            .map(|f| BatchPayload::Otlp(f.job.payload.clone()));
-        let group_items: Vec<(usize, BatchItem)> = std::iter::once(first_payload)
-            .chain(more)
+        let group_items: Vec<(usize, BatchItem)> = group
+            .into_iter()
             .zip(&frames[idx..group_end])
             .enumerate()
             .map(|(off, (payload, f))| {
@@ -2678,55 +2709,12 @@ async fn ingest_into_batcher(
     shutdown_rx: &mut watch::Receiver<bool>,
 ) -> bool {
     let dest = &runtimes[idx];
-    if job.items.iter().any(|it| it.payload.is_preencoded()) {
-        if !flush_open_batch(
-            idx,
-            open_batch,
-            sem,
-            in_flight,
-            pending_wal_spill,
-            runtimes,
-            name_to_idx,
-            dlq_seq,
-            pacer,
-            shutdown_rx,
-        )
-        .await
-        {
-            return false;
-        }
-        return dispatch_ready_job(
-            idx,
-            job,
-            sem,
-            in_flight,
-            pending_wal_spill,
-            runtimes,
-            name_to_idx,
-            dlq_seq,
-            pacer,
-            shutdown_rx,
-        )
-        .await;
-    }
-    if limits.max_rows <= 1 {
-        return dispatch_ready_job(
-            idx,
-            job,
-            sem,
-            in_flight,
-            pending_wal_spill,
-            runtimes,
-            name_to_idx,
-            dlq_seq,
-            pacer,
-            shutdown_rx,
-        )
-        .await;
-    }
+    let kind = dest.cfg.kind;
+    let alone = limits.max_rows <= 1 || job.items.iter().any(|it| !it.payload.waits_for_more(kind));
     // If WAL already has pending segments or circuit breaker is open, flush any buffered
     // open batch first and preserve strict FIFO spill ordering immediately.
-    if (dest.wal.is_some() && dest.wal_has_pending()) || !dest.circuit_breaker.is_closed() {
+    if alone || (dest.wal.is_some() && dest.wal_has_pending()) || !dest.circuit_breaker.is_closed()
+    {
         if !flush_open_batch(
             idx,
             open_batch,
@@ -2764,11 +2752,15 @@ async fn ingest_into_batcher(
         .map(|it| usize::try_from(it.payload.event_count(job.signal)).unwrap_or(usize::MAX))
         .fold(0usize, usize::saturating_add);
     let job_bytes = job.total_bytes();
+    let first = job.items.first().map(|item| &item.payload);
+    let max_bytes = first.map_or(limits.max_bytes, |first| first.byte_limit(limits, kind));
 
     let would_overflow = open_batch.as_ref().is_some_and(|b| {
+        let together = b.items.first().zip(first);
         b.signal != job.signal
+            || together.is_some_and(|(open, new)| !open.payload.goes_with(new, kind))
             || (b.rows > 0 && b.rows.saturating_add(job_rows) > limits.max_rows)
-            || (b.bytes > 0 && b.bytes.saturating_add(job_bytes) > limits.max_bytes)
+            || (b.bytes > 0 && b.bytes.saturating_add(job_bytes) > max_bytes)
     });
     if would_overflow
         && !flush_open_batch(
@@ -2798,7 +2790,7 @@ async fn ingest_into_batcher(
             u64::try_from(b.bytes).unwrap_or(u64::MAX),
             Ordering::Relaxed,
         );
-        b.rows >= limits.max_rows || b.bytes >= limits.max_bytes
+        b.rows >= limits.max_rows || b.bytes >= max_bytes
     });
     if should_flush_now {
         return flush_open_batch(
@@ -3092,20 +3084,21 @@ async fn deliver_batch_items(
         class: HttpFailureClass::Retryable,
         status_code: None,
     })?;
-    if items.iter().all(|i| i.payload.is_preencoded()) {
-        let mut total_events = 0usize;
-        let mut total_bytes = 0usize;
-        let mut sent_batches = 0usize;
-        for item in items {
-            if let BatchPayload::PreEncoded(ref batch) = item.payload {
-                let outcome = send_http_destination_batch(&dest.client, eff_cfg, batch).await;
-                let (ev, b) = record_http_deliver_outcome(dest, outcome)?;
-                total_events += ev;
-                total_bytes += b;
-                sent_batches += 1;
-            }
+    let encoded: Vec<&EncodedHttpBatch> = items
+        .iter()
+        .filter_map(|item| match &item.payload {
+            BatchPayload::PreEncoded(batch) => Some(batch),
+            BatchPayload::Otlp(_) => None,
+        })
+        .collect();
+    if let Some(mut batch) = merge_encoded_batches(&encoded) {
+        if batch.content_encoding.is_none() {
+            (batch.body, batch.content_encoding) =
+                compress_outbound(&eff_cfg.compression, batch.body);
         }
-        return Ok((total_events, total_bytes, sent_batches));
+        let outcome = send_http_destination_batch(&dest.client, eff_cfg, &batch).await;
+        let (events, bytes) = record_http_deliver_outcome(dest, outcome)?;
+        return Ok((events, bytes, 1));
     }
     let pairs: Vec<(u64, Bytes)> = items
         .iter()
@@ -4016,6 +4009,197 @@ mod tests {
 
         router.shutdown().await;
         http_srv.abort();
+    }
+
+    type SeenRequests = Arc<Mutex<Vec<(String, String, Bytes)>>>;
+
+    /// Keeps the path, encoding and body of each request it takes. Answers 503 while `down`.
+    async fn spawn_request_recorder() -> (
+        std::net::SocketAddr,
+        Arc<AtomicBool>,
+        SeenRequests,
+        JoinHandle<()>,
+    ) {
+        use http_body_util::BodyExt as _;
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let down = Arc::new(AtomicBool::new(false));
+        let seen = SeenRequests::default();
+        let state = (Arc::clone(&down), Arc::clone(&seen));
+        let task = tokio::spawn(async move {
+            while let Ok((stream, _)) = listener.accept().await {
+                let state = state.clone();
+                tokio::spawn(async move {
+                    let svc = service_fn(move |req: Request<Incoming>| {
+                        let (down, seen) = state.clone();
+                        async move {
+                            let path = req.uri().path().to_owned();
+                            let encoding = req.headers().get("content-encoding");
+                            let encoding = encoding.map_or("", |v| v.to_str().unwrap()).to_owned();
+                            let body = req.into_body().collect().await.unwrap().to_bytes();
+                            let mut answer = Response::new(Full::new(Bytes::new()));
+                            if down.load(Ordering::Relaxed) {
+                                *answer.status_mut() = StatusCode::SERVICE_UNAVAILABLE;
+                            } else {
+                                seen.lock().unwrap().push((path, encoding, body));
+                            }
+                            Ok::<_, Infallible>(answer)
+                        }
+                    });
+                    let _ = AutoServerBuilder::new(TokioExecutor::new())
+                        .serve_connection(TokioIo::new(stream), svc)
+                        .await;
+                });
+            }
+        });
+        (addr, down, seen, task)
+    }
+
+    fn one_row_batch(uri: String, content_type: &'static str, row: &str) -> EncodedHttpBatch {
+        EncodedHttpBatch {
+            uri,
+            content_type,
+            content_encoding: None,
+            extra_header: None,
+            body: Bytes::copy_from_slice(row.as_bytes()),
+            raw_encoded_bytes: row.len(),
+            event_count: 1,
+        }
+    }
+
+    #[tokio::test]
+    async fn small_encoded_batches_are_sent_together() {
+        const ROWS: usize = 40;
+        let (addr, _, seen, srv) = spawn_request_recorder().await;
+        let dest = |name: &str, kind, compression: &str| DestinationConfig {
+            name: name.to_owned(),
+            kind,
+            endpoint: format!("http://{addr}/{name}"),
+            compression: compression.to_owned(),
+            batch_max_rows: 15,
+            batch_max_wait_ms: 60_000,
+            concurrency: 1,
+            ..Default::default()
+        };
+        let lines = "application/x-ndjson";
+        let json = "application/json";
+        let kinds = [
+            ("ch", DestinationKind::Clickhouse, "none", lines),
+            ("hec", DestinationKind::SplunkHec, "zstd", json),
+            ("list", DestinationKind::Webhook, "gzip", json),
+        ];
+        let cfg = DestinationsConfig {
+            enabled: true,
+            destinations: kinds
+                .map(|(name, kind, comp, _)| dest(name, kind, comp))
+                .into(),
+            routes: Vec::new(),
+        };
+        let router = DestinationRouter::spawn(&cfg).unwrap();
+        for (idx, (name, .., content_type)) in kinds.into_iter().enumerate() {
+            for i in 0..ROWS {
+                let row = if name == "list" {
+                    format!("[{{\"n\":{i}}}]")
+                } else {
+                    format!("{{\"n\":{i}}}\n")
+                };
+                let batch = one_row_batch(format!("http://{addr}/{name}"), content_type, &row);
+                assert!(router.enqueue_preencoded_backpressured(idx, batch, 1).await);
+            }
+        }
+        // One for another address and a large one do not wait for others.
+        let other = one_row_batch(format!("http://{addr}/list/other"), json, "[1]");
+        assert!(router.enqueue_preencoded_backpressured(2, other, 1).await);
+        let large = format!("[\"{}\"]", "x".repeat(SMALL_BATCH_BYTES));
+        let large = one_row_batch(format!("http://{addr}/list/large"), json, &large);
+        assert!(router.enqueue_preencoded_backpressured(2, large, 1).await);
+        router.shutdown().await;
+        srv.abort();
+
+        let seen = seen.lock().unwrap();
+        for (name, _, compression, _) in kinds {
+            let path = format!("/{name}");
+            let sent: Vec<String> = seen
+                .iter()
+                .filter(|(p, ..)| *p == path)
+                .map(|(_, encoding, body)| {
+                    assert_eq!(encoding, compression.trim_start_matches("none"));
+                    let raw = crate::sources::decompress_http_body(encoding, body, 1 << 20);
+                    String::from_utf8(raw.unwrap()).unwrap()
+                })
+                .collect();
+            let row = |i: usize| format!("{{\"n\":{i}}}");
+            let expected: Vec<String> = [0..15, 15..30, 30..ROWS]
+                .map(|rows| {
+                    let rows: Vec<String> = rows.map(row).collect();
+                    if name == "list" {
+                        format!("[{}]", rows.join(","))
+                    } else {
+                        rows.join("\n") + "\n"
+                    }
+                })
+                .into();
+            assert_eq!(sent, expected, "{name}");
+        }
+        let paths: Vec<&str> = seen.iter().map(|(p, ..)| p.as_str()).collect();
+        assert_eq!(paths.iter().filter(|p| **p == "/list/other").count(), 1);
+        assert_eq!(paths.iter().filter(|p| **p == "/list/large").count(), 1);
+        assert_eq!(seen.len(), 11);
+    }
+
+    #[tokio::test]
+    async fn encoded_batches_on_disk_are_sent_together() {
+        const ROWS: usize = 60;
+        let (addr, down, seen, srv) = spawn_request_recorder().await;
+        let dir = std::env::temp_dir().join(format!("hallow-wal-merge-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let cfg = DestinationsConfig {
+            enabled: true,
+            destinations: vec![DestinationConfig {
+                name: "ch".to_owned(),
+                kind: DestinationKind::Clickhouse,
+                endpoint: format!("http://{addr}"),
+                max_retries: 0,
+                batch_max_rows: 20,
+                wal_mode: "always".to_owned(),
+                wal_dir: dir.to_string_lossy().into_owned(),
+                circuit_breaker_failures: 1,
+                circuit_breaker_cooldown_ms: 100,
+                ..Default::default()
+            }],
+            routes: Vec::new(),
+        };
+        let router = DestinationRouter::spawn(&cfg).unwrap();
+        down.store(true, Ordering::Relaxed);
+        for i in 0..ROWS {
+            let row = format!("{{\"n\":{i}}}\n");
+            let batch = one_row_batch(format!("http://{addr}/in"), "application/x-ndjson", &row);
+            assert!(router.enqueue_preencoded_backpressured(0, batch, 1).await);
+        }
+        let metrics = router.dest_metrics("ch").unwrap();
+        let spilled = || metrics.disk_buffer_spilled.load(Ordering::Relaxed);
+        let wait = Instant::now() + Duration::from_secs(5);
+        while spilled() < 1 && Instant::now() < wait {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        down.store(false, Ordering::Relaxed);
+        let rows = || {
+            let seen = seen.lock().unwrap();
+            let bodies: Vec<u8> = seen.iter().flat_map(|(.., body)| body.to_vec()).collect();
+            String::from_utf8(bodies).unwrap()
+        };
+        let wait = Instant::now() + Duration::from_secs(10);
+        while rows().lines().count() < ROWS && Instant::now() < wait {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        router.shutdown().await;
+        srv.abort();
+        let expected: Vec<String> = (0..ROWS).map(|i| format!("{{\"n\":{i}}}\n")).collect();
+        assert_eq!(rows(), expected.concat());
+        let requests = seen.lock().unwrap().len();
+        assert!(requests <= 12, "{requests} requests");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     async fn spawn_recording_http_server(
@@ -6008,18 +6192,19 @@ mod tests {
             enc.finish().unwrap().0
         };
 
-        let first = make_sized(50 * 1024);
-        let second = make_sized(30 * 1024);
+        // (an open batch takes at most half of the queue)
+        let first = make_sized(20 * 1024);
+        let second = make_sized(50 * 1024);
         router.dispatch(DestSignal::Logs, "svc", &first);
 
         let deadline = Instant::now() + Duration::from_secs(2);
         while Instant::now() < deadline {
-            if m.open_batch_bytes.load(Ordering::Relaxed) >= 50 * 1024 {
+            if m.open_batch_bytes.load(Ordering::Relaxed) >= 20 * 1024 {
                 break;
             }
             tokio::time::sleep(Duration::from_millis(10)).await;
         }
-        assert!(m.open_batch_bytes.load(Ordering::Relaxed) >= 50 * 1024);
+        assert!(m.open_batch_bytes.load(Ordering::Relaxed) >= 20 * 1024);
         assert_eq!(delivered_reqs.load(Ordering::Relaxed), 0);
 
         router.dispatch(DestSignal::Logs, "svc", &second);
@@ -6033,7 +6218,7 @@ mod tests {
         router.shutdown().await;
         assert!(shutdown_t0.elapsed() < Duration::from_secs(2));
         assert_eq!(delivered_reqs.load(Ordering::Relaxed), 1);
-        assert!(delivered_bytes.load(Ordering::Relaxed) >= 50 * 1024);
+        assert!(delivered_bytes.load(Ordering::Relaxed) >= 20 * 1024);
         assert_eq!(m.open_batch_bytes.load(Ordering::Relaxed), 0);
 
         srv.abort();
