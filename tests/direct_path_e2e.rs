@@ -19,7 +19,7 @@ use hyper_util::rt::{TokioExecutor, TokioIo};
 use hyper_util::server::conn::auto::Builder as AutoServerBuilder;
 use std::convert::Infallible;
 use std::net::SocketAddr;
-use std::sync::atomic::{AtomicU16, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU16, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use tokio::io::AsyncWriteExt;
@@ -34,8 +34,15 @@ struct MockHttpSink {
     status_code: Arc<AtomicU16>,
     fail_first_n: Arc<AtomicUsize>,
     disconnect_first_n: Arc<AtomicUsize>,
+    /// Larger requests get HTTP 413.
+    max_body: Arc<AtomicUsize>,
+    /// Requests wait while this is on.
+    stalled: Arc<AtomicBool>,
     task: JoinHandle<()>,
 }
+
+/// Requests with this text get HTTP 400.
+const POISON: &str = "poison";
 
 impl MockHttpSink {
     async fn start() -> Self {
@@ -45,11 +52,15 @@ impl MockHttpSink {
         let status_code = Arc::new(AtomicU16::new(200));
         let fail_first_n = Arc::new(AtomicUsize::new(0));
         let disconnect_first_n = Arc::new(AtomicUsize::new(0));
+        let max_body = Arc::new(AtomicUsize::new(usize::MAX));
+        let stalled = Arc::new(AtomicBool::new(false));
 
         let b_c = Arc::clone(&bodies);
         let s_c = Arc::clone(&status_code);
         let f_c = Arc::clone(&fail_first_n);
         let d_c = Arc::clone(&disconnect_first_n);
+        let m_c = Arc::clone(&max_body);
+        let w_c = Arc::clone(&stalled);
 
         let task = tokio::spawn(async move {
             loop {
@@ -66,11 +77,15 @@ impl MockHttpSink {
                 let b_i = Arc::clone(&b_c);
                 let s_i = Arc::clone(&s_c);
                 let f_i = Arc::clone(&f_c);
+                let m_i = Arc::clone(&m_c);
+                let w_i = Arc::clone(&w_c);
                 tokio::spawn(async move {
                     let svc = service_fn(move |req: Request<Incoming>| {
                         let b_r = Arc::clone(&b_i);
                         let s_r = Arc::clone(&s_i);
                         let f_r = Arc::clone(&f_i);
+                        let m_r = Arc::clone(&m_i);
+                        let w_r = Arc::clone(&w_i);
                         async move {
                             let uri = req.uri().to_string();
                             let bytes = req
@@ -79,7 +94,17 @@ impl MockHttpSink {
                                 .await
                                 .map(|c| c.to_bytes().to_vec())
                                 .unwrap_or_default();
-                            let code = if f_r
+                            while w_r.load(Ordering::Relaxed) {
+                                tokio::time::sleep(Duration::from_millis(5)).await;
+                            }
+                            let has_poison = bytes
+                                .windows(POISON.len())
+                                .any(|part| part == POISON.as_bytes());
+                            let code = if bytes.len() > m_r.load(Ordering::Relaxed) {
+                                413
+                            } else if has_poison {
+                                400
+                            } else if f_r
                                 .fetch_update(Ordering::AcqRel, Ordering::Acquire, |v| {
                                     v.checked_sub(1)
                                 })
@@ -114,6 +139,8 @@ impl MockHttpSink {
             status_code,
             fail_first_n,
             disconnect_first_n,
+            max_body,
+            stalled,
             task,
         }
     }
@@ -1123,4 +1150,387 @@ async fn live_splunk_hec_direct_and_standard_paths_produce_identical_output() {
     assert_eq!(dir_webhook, std_webhook);
     assert_eq!(dir_clickhouse, std_clickhouse);
     assert_eq!(dir_splunk, std_splunk);
+}
+
+async fn wait_until(what: &str, mut done: impl FnMut() -> bool) {
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(20);
+    while !done() {
+        assert!(tokio::time::Instant::now() < deadline, "timed out: {what}");
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+}
+
+fn one_webhook(sink: &MockHttpSink) -> DestinationConfig {
+    DestinationConfig {
+        name: "out".to_owned(),
+        kind: DestinationKind::Webhook,
+        endpoint: format!("http://{}/logs", sink.addr),
+        signals: vec!["logs".to_owned()],
+        max_retries: 0,
+        ..Default::default()
+    }
+}
+
+fn to_one(destination: DestinationConfig) -> DestinationsConfig {
+    DestinationsConfig {
+        enabled: true,
+        destinations: vec![destination],
+        routes: Vec::new(),
+    }
+}
+
+fn otlp_request(url: &str, texts: impl Iterator<Item = String>) -> Request<Full<Bytes>> {
+    let mut enc = OtlpLogBatchEncoder::new("test");
+    for text in texts {
+        enc.push_record(
+            b"app",
+            1_776_000_000_000_000_000,
+            9,
+            b"INFO",
+            text.as_bytes(),
+            &[],
+        );
+    }
+    Request::builder()
+        .method(Method::POST)
+        .uri(url)
+        .header("content-type", "application/x-protobuf")
+        .body(Full::new(enc.finish().unwrap().0))
+        .unwrap()
+}
+
+#[tokio::test]
+async fn a_refused_batch_is_split_so_the_other_logs_arrive() {
+    const LOGS: usize = 2000;
+    let root = std::env::temp_dir().join(format!("hallow-direct-split-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&root);
+    for (name, compression, wal_mode) in [
+        ("live", "none", "on_backpressure"),
+        ("live_gzip", "gzip", "on_backpressure"),
+        ("wal", "zstd", "always"),
+    ] {
+        for too_large in [false, true] {
+            let sink = MockHttpSink::start().await;
+            if too_large {
+                sink.max_body.store(100_000, Ordering::Relaxed);
+            }
+            let dir = root.join(format!("{name}-{too_large}"));
+            let mut out = one_webhook(&sink);
+            // (the sink reads plain text only, so the compressed cases look at the counters)
+            out.compression = compression.to_owned();
+            out.wal_mode = wal_mode.to_owned();
+            if wal_mode == "always" {
+                out.wal_dir = dir.join("wal").to_string_lossy().into_owned();
+            }
+            out.quarantine_dir = dir.join("quarantine").to_string_lossy().into_owned();
+            let mut cfg = base_server_config(true, to_one(out));
+            cfg.sources.syslog.enabled = false;
+            let running = server::start(cfg).await.unwrap();
+            let client: Client<HttpConnector, Full<Bytes>> =
+                Client::builder(TokioExecutor::new()).build(HttpConnector::new());
+            let url = format!("http://{}/v1/logs", running.http_addr);
+            let texts = (0..LOGS).map(|i| {
+                // Random-looking text, so that the compressed batches are too large as well.
+                let noise: Vec<usize> = (1..12)
+                    .map(|n| (i * 31 + n).wrapping_mul(0x9e37_79b9_7f4a_7c15))
+                    .collect();
+                let word = if i == 777 && !too_large {
+                    POISON
+                } else {
+                    "fine"
+                };
+                format!("{word} {{\"n\":{i}}},{{\"timestamp_ns\\\":{noise:?}\n")
+            });
+            let reply = client.request(otlp_request(&url, texts)).await.unwrap();
+            assert_eq!(reply.status(), StatusCode::OK);
+
+            let metrics = running.current_destination_metrics();
+            let out = &metrics.per_dest[0].2;
+            let count = |n: &std::sync::atomic::AtomicU64| {
+                usize::try_from(n.load(Ordering::Relaxed)).unwrap()
+            };
+            wait_until(name, || {
+                count(&out.events_sent) + count(&out.quarantined_events) >= LOGS
+            })
+            .await;
+            running.shutdown().await;
+            let (sent, refused) = (count(&out.events_sent), count(&out.quarantined_events));
+            assert_eq!(sent + refused, LOGS, "{name} {too_large}");
+            assert_eq!(count(&out.dropped_events), 0, "{name} {too_large}");
+            if too_large || compression != "none" {
+                assert_eq!(refused, 0, "{name} {too_large}");
+            } else {
+                assert!((1..=256).contains(&refused), "{name} {refused}");
+            }
+            if compression == "none" {
+                let arrived = sink.take_bodies();
+                for i in (0..LOGS).filter(|i| too_large || i.abs_diff(777) > 256) {
+                    let text = format!("fine {{\\\"n\\\":{i}}},");
+                    let times: usize = arrived
+                        .iter()
+                        .map(|(_, body)| std::str::from_utf8(body).unwrap().matches(&text).count())
+                        .sum();
+                    assert_eq!(times, 1, "{name} {too_large} log {i}");
+                }
+            }
+            sink.abort();
+        }
+    }
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+#[tokio::test]
+async fn logs_that_no_route_takes_are_counted_without_more_input() {
+    let sink = MockHttpSink::start().await;
+    let mut dests = to_one(one_webhook(&sink));
+    dests.routes = vec![DestinationRouteConfig {
+        name: "others".to_owned(),
+        match_signal: "logs".to_owned(),
+        match_service: "other".to_owned(),
+        targets: vec!["out".to_owned()],
+        pool_mode: "fanout".to_owned(),
+        final_route: true,
+    }];
+    let running = server::start(base_server_config(true, dests))
+        .await
+        .unwrap();
+    let mut client = TcpStream::connect(running.source_addrs.syslog_tcp.unwrap())
+        .await
+        .unwrap();
+    client
+        .write_all(b"<134>1 2026-04-12T10:00:00Z h1 app 1 - - nobody wants this\n")
+        .await
+        .unwrap();
+    let metrics = Arc::clone(&running.metrics);
+    wait_until("counted", || {
+        metrics.logs_ingested.load(Ordering::Relaxed) == 1
+    })
+    .await;
+    running.shutdown().await;
+    sink.abort();
+}
+
+#[tokio::test]
+async fn a_reload_to_other_destinations_loses_nothing() {
+    const PER_STEP: usize = 3000;
+    let sinks = [MockHttpSink::start().await, MockHttpSink::start().await];
+    // Without new input nothing is sent before the reload, because the flush interval is long.
+    for flush_interval_ms in [60_000, 5] {
+        for sink in &sinks {
+            sink.bodies.lock().unwrap().clear();
+        }
+        let config = |sink: &MockHttpSink| {
+            format!(
+                r#"
+ingress = {{ grpc_addr = "127.0.0.1:0", http_addr = "127.0.0.1:0", admin_addr = "127.0.0.1:0", engine_shards = 2, reuse_port = false, pin_shard_cores = false }}
+arena.enabled = false
+red_metrics.enabled = false
+hot_export.enabled = false
+cold_tap.enabled = false
+cardinality.enabled = false
+logs.enabled = false
+sources.syslog = {{ enabled = true, udp_addr = "", tcp_addr = "127.0.0.1:0", batch_max_records = 64, flush_interval_ms = {flush_interval_ms}, reuse_port = false }}
+
+[destinations]
+enabled = true
+
+[[destinations.destinations]]
+name = "out"
+kind = "webhook"
+endpoint = "http://{}/logs"
+signals = ["logs"]
+"#,
+                sink.addr
+            )
+        };
+        let first = HallowConfig::from_toml_str(&config(&sinks[0])).unwrap();
+        let running = server::start(first).await.unwrap();
+        assert_eq!(
+            running.metrics.direct_path_active.load(Ordering::Relaxed),
+            1
+        );
+        let mut client = TcpStream::connect(running.source_addrs.syslog_tcp.unwrap())
+            .await
+            .unwrap();
+        for step in 0..6 {
+            for i in 0..PER_STEP {
+                let line = format!("<134>1 2026-04-12T10:00:00Z h1 app 1 - - log-{step}-{i}-\n");
+                client.write_all(line.as_bytes()).await.unwrap();
+            }
+            if step == 0 {
+                // Let everything arrive, so that part of it is waiting in the connection.
+                tokio::time::sleep(Duration::from_millis(300)).await;
+            }
+            running
+                .reload_from_toml(&config(&sinks[(step + 1) % 2]))
+                .unwrap();
+        }
+        client.shutdown().await.unwrap();
+        let arrived = || -> Vec<String> {
+            sinks
+                .iter()
+                .flat_map(|sink| parse_webhook_records(&sink.take_bodies()))
+                .collect()
+        };
+        wait_until("all logs", || arrived().len() >= 6 * PER_STEP).await;
+        let received = running.source_metrics.syslog_events.load(Ordering::Relaxed);
+        running.shutdown().await;
+        let mut texts: Vec<String> = arrived();
+        texts.sort_unstable();
+        texts.dedup();
+        assert_eq!(texts.len(), 6 * PER_STEP);
+        assert_eq!(received, 6 * PER_STEP as u64);
+    }
+    for sink in sinks {
+        sink.abort();
+    }
+}
+
+#[tokio::test]
+async fn at_shutdown_every_log_is_sent_or_counted_as_dropped() {
+    let sink = MockHttpSink::start().await;
+    sink.stalled.store(true, Ordering::Relaxed);
+    let mut out = one_webhook(&sink);
+    out.concurrency = 1;
+    out.queue_capacity = 1;
+    out.max_queue_bytes = 256 * 1024;
+    let running = server::start(base_server_config(true, to_one(out)))
+        .await
+        .unwrap();
+    let addr = running.source_addrs.syslog_tcp.unwrap();
+    let clients: Vec<_> = (0..4)
+        .map(|_| {
+            tokio::spawn(async move {
+                let mut client = TcpStream::connect(addr).await.unwrap();
+                let line = format!(
+                    "<134>1 2026-04-12T10:00:00Z h1 app 1 - - {}\n",
+                    "x".repeat(1000)
+                );
+                while client.write_all(line.as_bytes()).await.is_ok() {}
+            })
+        })
+        .collect();
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    let metrics = running.current_destination_metrics();
+    let source = Arc::clone(&running.source_metrics);
+    let stalled = Arc::clone(&sink.stalled);
+    tokio::spawn(async move {
+        tokio::time::sleep(Duration::from_secs(2)).await;
+        stalled.store(false, Ordering::Relaxed);
+    });
+    running.shutdown().await;
+    for client in clients {
+        client.abort();
+    }
+    let out = &metrics.per_dest[0].2;
+    let received = source.syslog_events.load(Ordering::Relaxed);
+    let sent = out.events_sent.load(Ordering::Relaxed);
+    let dropped = out.dropped_events.load(Ordering::Relaxed);
+    assert!(dropped > 0, "nothing was waiting: {received} {sent}");
+    assert_eq!(received, sent + dropped);
+    assert_eq!(
+        sent,
+        parse_webhook_records(&sink.take_bodies()).len() as u64
+    );
+    sink.abort();
+}
+
+#[tokio::test]
+async fn a_stalled_destination_makes_requests_fail_early_and_accepted_logs_still_arrive() {
+    const LOGS: usize = 100;
+    let sink = MockHttpSink::start().await;
+    sink.stalled.store(true, Ordering::Relaxed);
+    let mut out = one_webhook(&sink);
+    out.concurrency = 1;
+    out.queue_capacity = 1;
+    out.max_queue_bytes = 64 * 1024;
+    let mut cfg = base_server_config(true, to_one(out));
+    cfg.sources.syslog.enabled = false;
+    cfg.sources.http = HttpIntakeConfig {
+        enabled: true,
+        addr: "127.0.0.1:0".to_owned(),
+        ..Default::default()
+    };
+    cfg.ingress.max_request_bytes = ByteSize::bytes(64 * 1024);
+    cfg.ingress.max_decompressed_bytes = ByteSize::bytes(64 * 1024);
+    cfg.ingress.max_ingest_queue_bytes = ByteSize::bytes(256 * 1024);
+    let running = server::start(cfg).await.unwrap();
+    let client: Client<HttpConnector, Full<Bytes>> =
+        Client::builder(TokioExecutor::new()).build(HttpConnector::new());
+    let otlp = format!("http://{}/v1/logs", running.http_addr);
+    let hec = format!(
+        "http://{}/services/collector/raw",
+        running.source_addrs.http_intake.unwrap()
+    );
+
+    let text =
+        |name: String| (0..LOGS).map(move |i| format!("log-{name}-{i}- {}", "y".repeat(200)));
+    // Fill the queue of the destination, so that the next requests have to wait.
+    let mut requests = Vec::new();
+    for i in 0..4 {
+        let client = client.clone();
+        let request = otlp_request(&otlp, text(format!("first-{i}")));
+        requests.push(tokio::spawn(async move {
+            client.request(request).await.unwrap().status()
+        }));
+    }
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    // A client that goes away while it waits for the answer.
+    let gone = client.request(otlp_request(&otlp, text("gone-0".to_owned())));
+    assert!(
+        tokio::time::timeout(Duration::from_millis(300), gone)
+            .await
+            .is_err()
+    );
+    let (mut accepted, mut refused) = (1, 0);
+    let started = tokio::time::Instant::now();
+    for i in 0..40 {
+        let client = client.clone();
+        let request = if i % 2 == 0 {
+            otlp_request(&otlp, text(format!("otlp-{i}")))
+        } else {
+            let lines: Vec<String> = text(format!("hec-{i}")).collect();
+            Request::post(&hec)
+                .body(Full::new(Bytes::from(lines.join("\n"))))
+                .unwrap()
+        };
+        requests.push(tokio::spawn(async move {
+            client.request(request).await.unwrap().status()
+        }));
+    }
+    for request in requests {
+        match request.await.unwrap() {
+            StatusCode::OK => accepted += 1,
+            StatusCode::TOO_MANY_REQUESTS | StatusCode::SERVICE_UNAVAILABLE => refused += 1,
+            other => panic!("{other}"),
+        }
+    }
+    assert!(started.elapsed() < Duration::from_secs(5));
+    assert!(accepted > 1 && refused > 1, "{accepted} {refused}");
+    let count = |n: &std::sync::atomic::AtomicU64| n.load(Ordering::Relaxed);
+    assert_eq!(count(&running.metrics.requests_accepted), accepted);
+    assert_eq!(
+        count(&running.metrics.requests_rejected_backpressure),
+        refused
+    );
+
+    sink.stalled.store(false, Ordering::Relaxed);
+    let all = usize::try_from(accepted).unwrap() * LOGS;
+    wait_until("accepted logs", || {
+        parse_webhook_records(&sink.take_bodies()).len() >= all
+    })
+    .await;
+    running.shutdown().await;
+    let mut arrived = parse_webhook_records(&sink.take_bodies());
+    arrived.sort_unstable();
+    arrived.dedup();
+    assert_eq!(arrived.len(), all);
+    assert_eq!(
+        arrived
+            .iter()
+            .filter(|log| log.contains("log-gone-0-"))
+            .count(),
+        LOGS
+    );
+    sink.abort();
 }

@@ -11,8 +11,8 @@ use crate::io_uring_transport::{
     UdpWorkerEvent, spawn_tcp_stream_ingress_backpressured, spawn_udp_per_worker_ingress,
 };
 use crate::sources::{
-    OtlpLogBatchEncoder, SourceMetrics, SourceSink, bind_source_tcp, bind_source_udp,
-    send_logs_blocking_until_shutdown,
+    OtlpLogBatchEncoder, SourceMetrics, SourceSink, TCP_SHUTDOWN_DRAIN_TIMEOUT, bind_source_tcp,
+    bind_source_udp, send_logs_blocking_until_shutdown,
 };
 use crate::tape::{EventKind, EventTape, FieldValue, parse_syslog_into};
 use crate::tls::ReloadableServerTls;
@@ -926,23 +926,27 @@ fn spawn_tcp_loop(
                 }
             }
         }
+        // Each connection gives up waiting for a destination soon after the shutdown began and then
+        // stores or counts what it still has, so this limit is only for one that hangs.
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
         for mut c in conns {
-            if tokio::time::timeout(Duration::from_millis(500), &mut c)
-                .await
-                .is_err()
-            {
+            if tokio::time::timeout_at(deadline, &mut c).await.is_err() {
                 c.abort();
             }
         }
     })
 }
 
+/// Count `input_records` and hand the batches to their destinations. When one has no room for them
+/// [`TCP_SHUTDOWN_DRAIN_TIMEOUT`] after a shutdown began, they go to its WAL or dead letter store,
+/// and without those they are counted as dropped.
 async fn deliver_direct_batches(
     ready: &mut Vec<ReadyDirectBatch>,
     input_records: u64,
     state: &DirectLogState,
     source_metrics: &Arc<SourceMetrics>,
     runtime_metrics: &Arc<crate::server::RuntimeMetrics>,
+    shutdown_rx: &watch::Receiver<bool>,
 ) {
     if input_records > 0 {
         source_metrics
@@ -955,12 +959,49 @@ async fn deliver_direct_batches(
             .logs_emitted_immediate
             .fetch_add(input_records, Ordering::Relaxed);
     }
-    for item in ready.drain(..) {
-        let _ = state
+    runtime_metrics
+        .requests_accepted
+        .fetch_add(ready.len() as u64, Ordering::Relaxed);
+    let mut shutdown_rx = shutdown_rx.clone();
+    let give_up = async {
+        let _ = shutdown_rx.wait_for(|stopping| *stopping).await;
+        tokio::time::sleep(TCP_SHUTDOWN_DRAIN_TIMEOUT).await;
+    };
+    tokio::pin!(give_up);
+    let mut waiting = true;
+    for ReadyDirectBatch {
+        dest_idx,
+        batch,
+        batch_uid,
+    } in ready.drain(..)
+    {
+        if waiting {
+            let sent = state.destinations.enqueue_preencoded_backpressured(
+                dest_idx,
+                batch.clone(),
+                batch_uid,
+            );
+            tokio::select! {
+                biased;
+                _ = sent => continue,
+                () = &mut give_up => waiting = false,
+            }
+        }
+        state
             .destinations
-            .enqueue_preencoded_backpressured(item.dest_idx, item.batch, item.batch_uid)
+            .persist_preencoded(dest_idx, batch, batch_uid)
             .await;
     }
+}
+
+/// Resolves when a reload has put another state in place.
+async fn state_replaced(ctx: Option<&mut DirectLogContext>) {
+    if let Some(ctx) = ctx
+        && ctx.state_rx.changed().await.is_ok()
+    {
+        return;
+    }
+    std::future::pending::<()>().await;
 }
 
 #[allow(clippy::too_many_arguments, clippy::too_many_lines)]
@@ -997,38 +1038,37 @@ async fn read_syslog_stream<S>(
     loop {
         tokio::select! {
             _ = shutdown_rx.changed() => break,
+            () = state_replaced(direct_ctx.as_mut()) => {
+                let Some(ctx) = direct_ctx.as_ref() else {
+                    continue;
+                };
+                if let (Some(old_state), Some(sess)) =
+                    (direct_state.as_deref(), direct_session.as_mut())
+                {
+                    let recs = sess.flush_all(old_state, &mut pending_direct);
+                    deliver_direct_batches(
+                        &mut pending_direct,
+                        recs,
+                        old_state,
+                        metrics,
+                        &ctx.runtime_metrics,
+                        shutdown_rx,
+                    )
+                    .await;
+                }
+                let next = Arc::clone(&*ctx.state_rx.borrow());
+                if let Some(sess) = direct_session.as_mut() {
+                    sess.reset_for_state(&next);
+                } else {
+                    direct_session =
+                        Some(DirectBatchSession::new_with_pool(&next, output_pool.clone()));
+                }
+                direct_state = Some(next);
+            }
             read_res = stream.read(reader.space()) => {
                 match read_res {
                     Ok(0) | Err(_) => break,
                     Ok(n) => {
-                        if let Some(ref mut ctx) = direct_ctx
-                            && ctx.state_rx.has_changed().unwrap_or(false)
-                        {
-                            if let (Some(old_state), Some(sess)) =
-                                (direct_state.as_deref(), direct_session.as_mut())
-                            {
-                                let recs = sess.flush_all(old_state, &mut pending_direct);
-                                deliver_direct_batches(
-                                    &mut pending_direct,
-                                    recs,
-                                    old_state,
-                                    metrics,
-                                    &ctx.runtime_metrics,
-                                )
-                                .await;
-                            }
-                            let next = Arc::clone(&*ctx.state_rx.borrow_and_update());
-                            if let Some(sess) = direct_session.as_mut() {
-                                sess.reset_for_state(&next);
-                            } else {
-                                direct_session = Some(DirectBatchSession::new_with_pool(
-                                    &next,
-                                    output_pool.clone(),
-                                ));
-                            }
-                            direct_state = Some(next);
-                        }
-
                         let use_direct = direct_ctx.as_ref().is_some_and(|ctx| {
                             !ctx.capture.is_active()
                                 && direct_state.as_deref().is_some_and(DirectLogState::is_active)
@@ -1064,6 +1104,7 @@ async fn read_syslog_stream<S>(
                                     dstate,
                                     metrics,
                                     &ctx.runtime_metrics,
+                                    shutdown_rx,
                                 )
                                 .await;
                             }
@@ -1081,6 +1122,7 @@ async fn read_syslog_stream<S>(
                                     dstate,
                                     metrics,
                                     &ctx.runtime_metrics,
+                                    shutdown_rx,
                                 )
                                 .await;
                             }
@@ -1118,6 +1160,7 @@ async fn read_syslog_stream<S>(
                         dstate,
                         metrics,
                         &ctx.runtime_metrics,
+                        shutdown_rx,
                     )
                     .await;
                 }
@@ -1159,6 +1202,7 @@ async fn read_syslog_stream<S>(
             dstate,
             metrics,
             &ctx.runtime_metrics,
+            shutdown_rx,
         )
         .await;
     } else {
@@ -1175,6 +1219,7 @@ async fn read_syslog_stream<S>(
                 dstate,
                 metrics,
                 &ctx.runtime_metrics,
+                shutdown_rx,
             )
             .await;
         }

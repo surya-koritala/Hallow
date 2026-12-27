@@ -318,8 +318,7 @@ async fn handle_intake_request(
                 is_hec_raw,
                 &state.default_service,
                 &dstate,
-                &dctx.pools,
-                &dctx.runtime_metrics,
+                dctx,
             )
             .await
             {

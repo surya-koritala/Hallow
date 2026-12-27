@@ -94,7 +94,7 @@ use crate::destinations::{
 };
 use crate::pii::{MaskOut, PiiCache, PiiFirewall, RedactOutcome};
 use crate::server::RuntimeMetrics;
-use crate::sources::{mini_json, unix_now_ns};
+use crate::sources::{decompress_http_body, mini_json, unix_now_ns};
 use crate::wire::{peek_first_resource_service_name, scan_export_logs_request};
 use bytes::Bytes;
 use memchr::{memchr, memchr2, memchr3};
@@ -103,7 +103,8 @@ use std::io::Write as _;
 use std::ops::Range;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
-use tokio::sync::watch;
+use std::time::Duration;
+use tokio::sync::{OwnedSemaphorePermit, Semaphore, watch};
 
 const DEFAULT_SYSLOG_YEAR: i32 = 2026;
 const MAX_DIRECT_BATCH_BYTES: usize = 512 * 1024;
@@ -757,6 +758,70 @@ pub struct DirectLogContext {
     pub runtime_metrics: Arc<RuntimeMetrics>,
     pub capture: Arc<LiveCaptureHub>,
     pub pools: Arc<DirectBufferPools>,
+    /// Limits the bytes of accepted requests that are not with their destinations yet
+    /// (`ingress.max_ingest_queue_bytes`), together with the standard path.
+    pub ingest_budget: Arc<Semaphore>,
+    pub max_ingest_bytes: usize,
+}
+
+/// How long a request waits for its logs to reach their destinations before it is answered.
+const MAX_REQUEST_WAIT: Duration = Duration::from_secs(1);
+
+impl DirectLogContext {
+    fn waiting_bytes(&self) -> usize {
+        self.max_ingest_bytes
+            .saturating_sub(self.ingest_budget.available_permits())
+    }
+
+    /// Room for a request of `bytes`, unless a destination it goes to is `full` or too much is
+    /// waiting already.
+    fn admit(&self, full: bool, bytes: usize) -> Option<OwnedSemaphorePermit> {
+        let cost = u32::try_from(bytes.max(1)).unwrap_or(u32::MAX);
+        let room = Arc::clone(&self.ingest_budget).try_acquire_many_owned(cost);
+        let room = room.ok().filter(|_| !full);
+        let requests = if room.is_some() {
+            &self.runtime_metrics.requests_accepted
+        } else {
+            &self.runtime_metrics.requests_rejected_backpressure
+        };
+        requests.fetch_add(1, Ordering::Relaxed);
+        room
+    }
+
+    /// Count `logs` and hand the batches to their destinations. That is a task of its own, so an
+    /// accepted request arrives even when the client goes away. Waiting for it slows down clients
+    /// that send faster than the destinations take, but only up to [`MAX_REQUEST_WAIT`]: a client
+    /// that gives up would send everything again.
+    async fn deliver(
+        &self,
+        state: &Arc<DirectLogState>,
+        ready: Vec<ReadyDirectBatch>,
+        logs: u64,
+        room: OwnedSemaphorePermit,
+    ) {
+        let metrics = &self.runtime_metrics;
+        metrics.logs_ingested.fetch_add(logs, Ordering::Relaxed);
+        metrics
+            .logs_emitted_immediate
+            .fetch_add(logs, Ordering::Relaxed);
+        let state = Arc::clone(state);
+        let delivery = tokio::spawn(async move {
+            for item in ready {
+                let _ = state
+                    .destinations
+                    .enqueue_preencoded_backpressured(item.dest_idx, item.batch, item.batch_uid)
+                    .await;
+            }
+            drop(room);
+        });
+        let _ = tokio::time::timeout(MAX_REQUEST_WAIT, delivery).await;
+    }
+
+    /// Resolves once every accepted request is with its destinations.
+    pub(crate) async fn all_delivered(&self) {
+        let all = u32::try_from(self.max_ingest_bytes).unwrap_or(u32::MAX);
+        let _ = self.ingest_budget.acquire_many(all).await;
+    }
 }
 
 // ============================================================================
@@ -1278,8 +1343,7 @@ fn parse_syslog_text<'a>(
     let mut pos = 0usize;
     let mut ts_ns = 0u64;
     if rest.len() >= 15
-        && rest[3] == b' '
-        && let Some(ns) = crate::tape::parse_timestamp_ns(&rest[..15], DEFAULT_SYSLOG_YEAR)
+        && let Some(ns) = crate::tape::parse_bsd_syslog_ts(&rest[..15], DEFAULT_SYSLOG_YEAR)
     {
         ts_ns = ns;
         pos = 15;
@@ -1862,6 +1926,71 @@ impl DirectDestBuffer {
     }
 }
 
+/// Where the first `rows` rows (at least one) of an encoded batch end.
+fn end_of_rows(json: &[u8], rows: usize) -> Option<usize> {
+    let (mut depth, mut in_text, mut escaped, mut seen) = (0usize, false, false, 0usize);
+    for (at, &b) in json.iter().enumerate() {
+        if in_text {
+            match b {
+                _ if escaped => escaped = false,
+                b'\\' => escaped = true,
+                b'"' => in_text = false,
+                _ => {}
+            }
+            continue;
+        }
+        match b {
+            b'"' => in_text = true,
+            b'{' => depth += 1,
+            b'}' => {
+                depth = depth.checked_sub(1)?;
+                seen += usize::from(depth == 0);
+                if seen == rows {
+                    return Some(at + 1);
+                }
+            }
+            _ => {}
+        }
+    }
+    None
+}
+
+/// The two halves of a batch with at least two rows, each a complete batch.
+pub(crate) fn split_encoded_batch(
+    batch: &EncodedHttpBatch,
+) -> Option<(EncodedHttpBatch, EncodedHttpBatch)> {
+    let first_rows = batch.event_count / 2;
+    if first_rows == 0 {
+        return None;
+    }
+    let encoding = batch.content_encoding.unwrap_or("");
+    let json = decompress_http_body(encoding, &batch.body, batch.raw_encoded_bytes).ok()?;
+    let (left, right) = json.split_at(end_of_rows(&json, first_rows)?);
+    // The rows are either a JSON list or lines.
+    let (left, right) = if json.starts_with(b"[") {
+        let right = right.strip_prefix(b",")?;
+        ([left, b"]"].concat(), [b"[", right].concat())
+    } else {
+        let right = right.strip_prefix(b"\n")?;
+        ([left, b"\n"].concat(), right.to_vec())
+    };
+    let half = |json: Vec<u8>, event_count| {
+        let raw_encoded_bytes = json.len();
+        let (body, content_encoding) = compress_outbound(encoding, json.into());
+        EncodedHttpBatch {
+            content_encoding,
+            body,
+            raw_encoded_bytes,
+            event_count,
+            ..batch.clone()
+        }
+    };
+    Some((
+        half(left, first_rows),
+        half(right, batch.event_count - first_rows),
+    ))
+}
+
 impl Drop for DirectDestBuffer {
     fn drop(&mut self) {
         if let Some(ref pool) = self.output_pool
@@ -2112,37 +2241,40 @@ impl DirectBatchSession {
         std::mem::take(&mut self.pending_input_records)
     }
 
-    /// Returns `true` if any destination buffer currently holds unflushed records.
+    /// Returns `true` if there are unflushed records or records that are not counted yet.
     pub fn has_buffered(&self) -> bool {
-        self.buffers.iter().any(|b| !b.is_empty())
+        self.pending_input_records > 0 || self.buffers.iter().any(|b| !b.is_empty())
     }
 }
 
 /// Scan an OTLP `ExportLogsServiceRequest` wire payload, mask PII, encode directly into pooled
 /// destination HTTP batches, and enqueue them to `state.destinations` in one pass.
 ///
-/// Returns `false` if a matching `on_backpressure = "block"` destination WAL is full (so callers
-/// can return HTTP `429` / gRPC `RESOURCE_EXHAUSTED` immediately without accepting new data).
+/// Returns `false` if a matching `on_backpressure = "block"` destination WAL is full or too much
+/// is waiting already (so callers can return HTTP `429` / gRPC `RESOURCE_EXHAUSTED` immediately
+/// without accepting new data).
 pub async fn dispatch_otlp_logs_direct(
     otlp_wire: &[u8],
-    state: &DirectLogState,
-    pools: &DirectBufferPools,
-    runtime_metrics: &RuntimeMetrics,
+    state: &Arc<DirectLogState>,
+    ctx: &DirectLogContext,
 ) -> bool {
     let first_svc = std::str::from_utf8(peek_first_resource_service_name(otlp_wire)).unwrap_or("");
-    if state
-        .destinations
-        .would_reject_wal_full(DestSignal::Logs, first_svc, otlp_wire.len(), 0)
-    {
+    let full = state.destinations.would_reject_wal_full(
+        DestSignal::Logs,
+        first_svc,
+        otlp_wire.len(),
+        ctx.waiting_bytes(),
+    );
+    let Some(room) = ctx.admit(full, otlp_wire.len()) else {
         return false;
-    }
+    };
 
     let check_event_id = state
         .plan
         .as_ref()
         .is_some_and(DirectRoutingPlan::has_splunk_hec);
     let mut session =
-        DirectBatchSession::new_with_pool(state, Some(Arc::clone(&pools.output_pool)));
+        DirectBatchSession::new_with_pool(state, Some(Arc::clone(&ctx.pools.output_pool)));
     let mut ready = Vec::with_capacity(4);
     let mut eid_pii_scratch = Vec::new();
 
@@ -2178,26 +2310,14 @@ pub async fn dispatch_otlp_logs_direct(
         session.push_record(&direct_rec, state, usize::MAX, &mut ready);
     });
     if scan_res.is_err() {
-        runtime_metrics
+        ctx.runtime_metrics
             .wire_scan_errors
             .fetch_add(1, Ordering::Relaxed);
     }
 
     let count = session.flush_all(state, &mut ready);
-    if count > 0 {
-        runtime_metrics
-            .logs_ingested
-            .fetch_add(count, Ordering::Relaxed);
-        runtime_metrics
-            .logs_emitted_immediate
-            .fetch_add(count, Ordering::Relaxed);
-    }
-    for item in ready {
-        let _ = state
-            .destinations
-            .enqueue_preencoded_backpressured(item.dest_idx, item.batch, item.batch_uid)
-            .await;
-    }
+    drop(session);
+    ctx.deliver(state, ready, count, room).await;
     true
 }
 
@@ -2350,12 +2470,11 @@ pub async fn dispatch_splunk_hec_direct(
     query: &str,
     is_raw: bool,
     default_service: &str,
-    state: &DirectLogState,
-    pools: &DirectBufferPools,
-    runtime_metrics: &RuntimeMetrics,
+    state: &Arc<DirectLogState>,
+    ctx: &DirectLogContext,
 ) -> HecDirectOutcome {
     let mut session =
-        DirectBatchSession::new_with_pool(state, Some(Arc::clone(&pools.output_pool)));
+        DirectBatchSession::new_with_pool(state, Some(Arc::clone(&ctx.pools.output_pool)));
     let mut ready = Vec::with_capacity(4);
     let parsed = if is_raw {
         encode_splunk_hec_raw_into_session(
@@ -2381,29 +2500,18 @@ pub async fn dispatch_splunk_hec_direct(
         return HecDirectOutcome::Invalid;
     };
     let _ = session.flush_all(state, &mut ready);
+    drop(session);
 
-    for item in &ready {
-        if state
+    let full = ready.iter().any(|item| {
+        state
             .destinations
             .is_wal_full_for_dest(item.dest_idx, item.batch.body.len())
-        {
-            return HecDirectOutcome::Backpressure;
-        }
-    }
-
-    let count_u64 = u64::try_from(count).unwrap_or(u64::MAX);
-    runtime_metrics
-        .logs_ingested
-        .fetch_add(count_u64, Ordering::Relaxed);
-    runtime_metrics
-        .logs_emitted_immediate
-        .fetch_add(count_u64, Ordering::Relaxed);
-    for item in ready {
-        let _ = state
-            .destinations
-            .enqueue_preencoded_backpressured(item.dest_idx, item.batch, item.batch_uid)
-            .await;
-    }
+    });
+    let Some(room) = ctx.admit(full, body.len()) else {
+        return HecDirectOutcome::Backpressure;
+    };
+    ctx.deliver(state, ready, u64::try_from(count).unwrap_or(u64::MAX), room)
+        .await;
     HecDirectOutcome::Accepted(count)
 }
 
@@ -3004,6 +3112,11 @@ final_route = true
             b"<134>May  1 12:00:11 app-01 api[99]: bsd format user=c@d.co",
             b"<134>May 12 12:00:11 app-01 plain: no pid \"quoted\" \\slash",
             b"<134>May 12 12:00:11 app-01 no colon here",
+            b"<134>May-12 12:00:11 app-01 odd: separators",
+            b"<134>May112 12.00.11 app-01 odd: separators",
+            b"<134>2026-04-12 10:00 app-01 not: a BSD time",
+            b"<134>2026 04 12T10:0 app-01 not: a BSD time",
+            b"<134>May 42 12:00:11 app-01 no: such day",
             &invalid_utf8_frame,
             &bom_frame,
             huge_body.as_bytes(),
@@ -3489,6 +3602,74 @@ final_route = true
                 }
             }
         }
+    }
+
+    #[test]
+    fn a_split_batch_has_the_same_rows() {
+        fn rows(batch: &EncodedHttpBatch, out: &mut Vec<String>) {
+            if let Some((left, right)) = split_encoded_batch(batch) {
+                assert_eq!(left.event_count, batch.event_count / 2);
+                assert_eq!(left.event_count + right.event_count, batch.event_count);
+                assert_eq!(left.uri, batch.uri);
+                rows(&left, out);
+                rows(&right, out);
+                return;
+            }
+            assert_eq!(batch.event_count, 1);
+            let encoding = batch.content_encoding.unwrap_or("");
+            let json = decompress_http_body(encoding, &batch.body, usize::MAX >> 1).unwrap();
+            assert_eq!(json.len(), batch.raw_encoded_bytes);
+            out.push(String::from_utf8(json).unwrap());
+        }
+
+        const TEXTS: [&str; 9] = [
+            "plain", "},{", "\"},{\"", "\\", "\\\"}", "{{{", "}}}\\\\", "[1,2]", "",
+        ];
+        for (kind, is_list) in [
+            (DestinationKind::Webhook, true),
+            (DestinationKind::Clickhouse, false),
+            (DestinationKind::SplunkHec, false),
+        ] {
+            for compression in ["none", "gzip", "zstd"] {
+                let mut cfg = minimal_eligible_config();
+                cfg.destinations.destinations = vec![DestinationConfig {
+                    name: "out".to_owned(),
+                    kind,
+                    endpoint: "http://127.0.0.1:1".to_owned(),
+                    compression: compression.to_owned(),
+                    ..Default::default()
+                }];
+                cfg.destinations.routes.clear();
+                let target =
+                    DirectDestTarget::from_config(0, &cfg.destinations.destinations[0]).unwrap();
+                let mut buffer = DirectDestBuffer::new(1024, None);
+                let mut single = Vec::new();
+                for (i, text) in TEXTS.iter().enumerate() {
+                    let id = i.to_string();
+                    let body = || RowBody::Text(LogText::unmarked(text.as_bytes()));
+                    buffer.append_encoded(&target, 5, 9, b"INFO", b"a{b", body(), Some(&id));
+                    let mut alone = DirectDestBuffer::new(1024, None);
+                    alone.append_encoded(&target, 5, 9, b"INFO", b"a{b", body(), Some(&id));
+                    rows(&alone.finish(&target).unwrap().batch, &mut single);
+                }
+                let batch = buffer.finish(&target).unwrap().batch;
+                let mut split = Vec::new();
+                rows(&batch, &mut split);
+                assert_eq!(split, single, "{kind:?} {compression}");
+                assert!(split.iter().all(|row| row.starts_with('[') == is_list));
+            }
+        }
+        // Text that is not what it says it is stays whole.
+        let broken = EncodedHttpBatch {
+            uri: String::new(),
+            content_type: "application/json",
+            content_encoding: None,
+            extra_header: None,
+            body: Bytes::from_static(b"[{\"a\":1}"),
+            raw_encoded_bytes: 8,
+            event_count: 5,
+        };
+        assert!(split_encoded_batch(&broken).is_none());
     }
 
     #[test]

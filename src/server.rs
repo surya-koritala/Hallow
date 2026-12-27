@@ -18,7 +18,9 @@ use crate::control::fleet::{
 use crate::control::preview::{LiveCaptureHub, PreviewEngine, parse_preview_request_json};
 use crate::control::{ControlBody, json_error, ui_assets};
 use crate::destinations::{DestinationRouter, DestinationsMetrics, push_json_str};
-use crate::direct_path::{DirectBufferPools, DirectLogContext, DirectLogState};
+use crate::direct_path::{
+    DirectBufferPools, DirectLogContext, DirectLogState, dispatch_otlp_logs_direct,
+};
 use crate::exporter::{
     ExportJob, ExportKind, ExporterMetrics, HotExporterHandle, try_spawn_hot_exporter,
 };
@@ -966,6 +968,8 @@ pub struct ConfigReloader {
     cold_pii_tx: watch::Sender<Arc<PiiFirewall>>,
     destinations_tx: watch::Sender<Arc<DestinationRouter>>,
     direct_tx: watch::Sender<Arc<DirectLogState>>,
+    /// Destinations that a reload replaced and that still have logs to send.
+    replaced_routers: std::sync::Mutex<Vec<JoinHandle<()>>>,
     sources: Arc<SourceSupervisor>,
     cardinality: Arc<CardinalityFirewall>,
     grpc_tls: ReloadableServerTls,
@@ -974,6 +978,10 @@ pub struct ConfigReloader {
     peer_mesh: Arc<PeerMesh>,
     metrics: Arc<RuntimeMetrics>,
 }
+
+/// How long shutdown and reload wait for logs that a destination has no room for, before the
+/// destination stops taking new ones and the rest goes to its WAL or dead letter store.
+const MAX_HANDOVER: Duration = Duration::from_secs(5);
 
 impl ConfigReloader {
     /// Parse, validate, and atomically apply a TOML configuration string live.
@@ -1348,16 +1356,9 @@ impl ConfigReloader {
         let next_pii_for_direct = Arc::clone(&next_transform.pii);
         let _ = self.transform_tx.send(next_transform);
         self.cardinality.reload(&next.cardinality);
-        let active_router = if let Some(new_router) = next_destinations_router {
-            let active = Arc::clone(&new_router);
-            let old_router = self.destinations_tx.send_replace(new_router);
-            tokio::spawn(async move {
-                old_router.shutdown().await;
-            });
-            active
-        } else {
-            Arc::clone(&*self.destinations_tx.borrow())
-        };
+        let replaced_router = next_destinations_router
+            .map(|new_router| self.destinations_tx.send_replace(new_router));
+        let active_router = Arc::clone(&*self.destinations_tx.borrow());
         let next_direct = Arc::new(DirectLogState::build(
             &next,
             next_pii_for_direct,
@@ -1381,7 +1382,23 @@ impl ConfigReloader {
                 ("reason", next_direct.decision.reason()),
             ],
         );
-        let _ = self.direct_tx.send(next_direct);
+        let replaced_direct = self.direct_tx.send_replace(next_direct);
+        if let Some(router) = replaced_router {
+            let task = tokio::spawn(async move {
+                // Connections first hand over the logs they have read for these destinations.
+                let handed_over = async {
+                    while Arc::strong_count(&replaced_direct) > 1 {
+                        tokio::time::sleep(Duration::from_millis(5)).await;
+                    }
+                };
+                let _ = tokio::time::timeout(MAX_HANDOVER, handed_over).await;
+                router.shutdown().await;
+            });
+            if let Ok(mut tasks) = self.replaced_routers.lock() {
+                tasks.retain(|task| !task.is_finished());
+                tasks.push(task);
+            }
+        }
         let log_level = next.logging.level.as_str();
         let tls_enabled = if next.ingress.tls.enabled {
             "true"
@@ -1640,6 +1657,7 @@ pub struct RunningServer {
     pub source_metrics: Arc<SourceMetrics>,
     pub destination_metrics: Arc<DestinationsMetrics>,
     pub direct_pools: Arc<DirectBufferPools>,
+    direct: DirectLogContext,
     pub capture: Arc<LiveCaptureHub>,
     pub worker_agent: Option<Arc<WorkerAgentState>>,
     destinations_rx: watch::Receiver<Arc<DestinationRouter>>,
@@ -1707,6 +1725,13 @@ impl RunningServer {
         if let Some(sources) = self.sources.take() {
             sources.shutdown().await;
         }
+        let replaced_routers = self.reloader.as_ref().and_then(|reloader| {
+            let mut tasks = reloader.replaced_routers.lock().ok()?;
+            Some(std::mem::take(&mut *tasks))
+        });
+        for task in replaced_routers.unwrap_or_default() {
+            let _ = task.await;
+        }
         // Release exporter & peer_mesh handles held by ConfigReloader so worker tasks drain cleanly.
         self.reloader = None;
         if let (Some(mesh), Some(mesh_tasks)) = (self.peer_mesh.take(), self.peer_mesh_tasks.take())
@@ -1731,8 +1756,12 @@ impl RunningServer {
         if let Some(exporter) = self.exporter_task.take() {
             let _ = exporter.await;
         }
+        // Accepted requests on the direct path: first normally, and what is stuck after the
+        // destinations have stopped goes to their WAL or dead letter store.
+        let _ = tokio::time::timeout(MAX_HANDOVER, self.direct.all_delivered()).await;
         let final_dests = Arc::clone(&*self.destinations_rx.borrow());
         final_dests.shutdown().await;
+        let _ = tokio::time::timeout(MAX_HANDOVER, self.direct.all_delivered()).await;
         if let Some(cold) = self.cold_task.take() {
             let _ = cold.await;
         }
@@ -2483,6 +2512,8 @@ async fn start_with_config_path_inner(
         runtime_metrics: Arc::clone(&metrics),
         capture: Arc::clone(&capture),
         pools: Arc::clone(&direct_pools),
+        ingest_budget: Arc::clone(&log_ingest_tx.byte_budget),
+        max_ingest_bytes: log_ingest_tx.max_ingest_bytes,
     };
     let sources = Arc::new(SourceSupervisor::spawn_with_direct(
         &cfg.sources,
@@ -2506,6 +2537,7 @@ async fn start_with_config_path_inner(
         cold_pii_tx,
         destinations_tx,
         direct_tx,
+        replaced_routers: std::sync::Mutex::default(),
         sources: Arc::clone(&sources),
         cardinality: Arc::clone(&cardinality),
         grpc_tls: grpc_tls.clone(),
@@ -2526,7 +2558,7 @@ async fn start_with_config_path_inner(
         Arc::clone(&peer_mesh),
         Arc::clone(&metrics),
         Arc::clone(&capture),
-        direct_ctx,
+        direct_ctx.clone(),
     );
 
     let (worker_agent, worker_agent_task) = if cfg.control_plane.enabled {
@@ -2601,6 +2633,7 @@ async fn start_with_config_path_inner(
         source_metrics,
         destination_metrics,
         direct_pools,
+        direct: direct_ctx,
         capture,
         worker_agent,
         destinations_rx,
@@ -3700,23 +3733,11 @@ async fn dispatch_otlp_payload(
             if !ctx.capture.is_active() {
                 let dstate = Arc::clone(&*ctx.direct.state_rx.borrow());
                 if dstate.is_active() {
-                    if crate::direct_path::dispatch_otlp_logs_direct(
-                        &payload,
-                        &dstate,
-                        &ctx.direct.pools,
-                        &ctx.metrics,
-                    )
-                    .await
-                    {
-                        ctx.metrics
-                            .requests_accepted
-                            .fetch_add(1, Ordering::Relaxed);
-                        return DispatchOutcome::Accepted;
-                    }
-                    ctx.metrics
-                        .requests_rejected_backpressure
-                        .fetch_add(1, Ordering::Relaxed);
-                    return DispatchOutcome::Backpressure("log_ingest_queue_saturated");
+                    return if dispatch_otlp_logs_direct(&payload, &dstate, &ctx.direct).await {
+                        DispatchOutcome::Accepted
+                    } else {
+                        DispatchOutcome::Backpressure("log_ingest_queue_saturated")
+                    };
                 }
             }
             if ctx.capture.is_active() {

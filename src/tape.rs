@@ -2034,7 +2034,7 @@ fn parse_clf_ns(s: &[u8]) -> Option<u64> {
     assemble_unix_ns(year, month, day, hour, min, sec, 0, tz_offset_secs)
 }
 
-fn parse_bsd_syslog_ts(s: &[u8], default_year: i32) -> Option<u64> {
+pub(crate) fn parse_bsd_syslog_ts(s: &[u8], default_year: i32) -> Option<u64> {
     if s.len() < 15 {
         return None;
     }

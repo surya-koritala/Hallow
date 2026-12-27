@@ -16,6 +16,7 @@ use crate::destinations::{
     DestinationsMetrics, SingleDestMetrics, combine_otlp_items, extract_otlp_metrics,
     push_json_str,
 };
+use crate::direct_path::split_encoded_batch;
 use crate::exporter::{ExportJob, ExportKind};
 use crate::obslog::{RateLimitedLog, log_event};
 use crate::sources::collectors::encode_base64;
@@ -405,6 +406,40 @@ fn decode_preencoded_wire(raw: &Bytes, endpoint: &str) -> Option<EncodedHttpBatc
 struct BatchItem {
     payload: BatchPayload,
     batch_uid: u64,
+}
+
+/// A destination that refuses a batch is not asked about ever smaller parts of it below this size,
+/// unless the batch is too large for it.
+const MIN_REFUSED_ROWS: usize = 256;
+const MIN_REFUSED_BYTES: usize = 64 * 1024;
+
+/// After HTTP 400 or 413, take the second half out of `chunk`, so that one bad event cannot keep
+/// the others from being delivered. Batches stay whole as long as there are several; an encoded
+/// batch is then split between two rows. `None` when there is nothing left to split.
+fn split_refused<T: Clone>(
+    chunk: &mut Vec<T>,
+    status_code: Option<u16>,
+    item: impl Fn(&mut T) -> &mut BatchItem,
+) -> Option<Vec<T>> {
+    let Some(400 | 413) = status_code else {
+        return None;
+    };
+    if chunk.len() > 1 {
+        return Some(chunk.split_off(chunk.len() / 2));
+    }
+    let only = chunk.first_mut()?;
+    let BatchPayload::PreEncoded(batch) = &item(only).payload else {
+        return None;
+    };
+    let too_large = status_code == Some(413) && batch.raw_encoded_bytes > MIN_REFUSED_BYTES;
+    if batch.event_count <= MIN_REFUSED_ROWS && !too_large {
+        return None;
+    }
+    let (left, right) = split_encoded_batch(batch)?;
+    let mut rest = only.clone();
+    item(&mut rest).payload = BatchPayload::PreEncoded(right);
+    item(only).payload = BatchPayload::PreEncoded(left);
+    Some(vec![rest])
 }
 
 #[derive(Debug)]
@@ -1777,6 +1812,16 @@ impl DestinationRouter {
         .await
     }
 
+    /// Keep a batch that destination `idx` has no room for at shutdown: in its WAL or dead letter
+    /// store if it has one, and otherwise count the events as dropped.
+    pub async fn persist_preencoded(&self, idx: usize, batch: EncodedHttpBatch, batch_uid: u64) {
+        if let Some(w) = self.workers.get(idx) {
+            let payload = BatchPayload::PreEncoded(batch);
+            persist_overflow_on_shutdown(&w.rt, DestSignal::Logs, batch_uid, &payload, &w.dlq_seq)
+                .await;
+        }
+    }
+
     /// Notify backpressured callers that external ingress has stopped and shutdown is draining,
     /// so batches waiting on a full WAL persist via shutdown overflow rather than blocking drain.
     pub fn begin_ingress_drain(&self) {
@@ -1938,10 +1983,25 @@ fn spawn_delivery_task(
         let dest = &runtimes[idx];
         let signal = job.signal;
         let permits = job.permits;
-        let mut stack: Vec<Vec<BatchItem>> = vec![job.items];
+        // Encoded batches are sent one by one, so one that was sent is never sent again because
+        // of the next one.
+        let mut stack: Vec<Vec<BatchItem>> =
+            if job.items.iter().all(|item| item.payload.is_preencoded()) {
+                job.items.into_iter().rev().map(|item| vec![item]).collect()
+            } else {
+                vec![job.items]
+            };
 
         while let Some(mut chunk) = stack.pop() {
-            match deliver_batch_items(dest, signal, &chunk).await {
+            let sent = deliver_batch_items(dest, signal, &chunk).await;
+            if let Err(err) = &sent
+                && let Some(right) = split_refused(&mut chunk, err.status_code, |item| item)
+            {
+                stack.push(right);
+                stack.push(chunk);
+                continue;
+            }
+            match sent {
                 Ok((events, bytes, sent_batches)) => {
                     dest.metrics
                         .events_sent
@@ -1952,15 +2012,6 @@ fn spawn_delivery_task(
                     dest.metrics
                         .bytes_sent
                         .fetch_add(bytes as u64, Ordering::Relaxed);
-                }
-                Err(err) if matches!(err.status_code, Some(400 | 413)) && chunk.len() > 1 => {
-                    // Combined batch rejected with HTTP 400 or 413: split in half and retry down
-                    // to the original batches so one bad event cannot reject healthy siblings,
-                    // keeping per-item batch_uid / hallow_event_id identical across splits.
-                    let mid = chunk.len() / 2;
-                    let right = chunk.split_off(mid);
-                    stack.push(right);
-                    stack.push(chunk);
                 }
                 Err(err) if err.class == HttpFailureClass::Permanent => {
                     dest.metrics.failures.fetch_add(1, Ordering::Relaxed);
@@ -2376,7 +2427,20 @@ async fn drain_one_wal_segment(
             let chunk_raw_bytes: usize = batch_items.iter().map(|b| b.payload.byte_len()).sum();
             let send_started = Instant::now();
 
-            match deliver_batch_items(dest, signal, &batch_items).await {
+            let sent = deliver_batch_items(dest, signal, &batch_items).await;
+            if let Err(err) = &sent
+                && let Some(right) = split_refused(&mut chunk, err.status_code, |(_, item)| item)
+            {
+                stack.push(right);
+                stack.push(chunk);
+                continue;
+            }
+            // Not when the other half of a split batch is still to come.
+            let frames_done = stack
+                .last()
+                .and_then(|next| next.first())
+                .is_none_or(|(next, _)| *next > last_abs_idx);
+            match sent {
                 Ok((events, bytes, sent_batches)) => {
                     dest.circuit_breaker.record_success(&dest.metrics);
                     dest.metrics
@@ -2388,26 +2452,20 @@ async fn drain_one_wal_segment(
                     dest.metrics
                         .bytes_sent
                         .fetch_add(bytes as u64, Ordering::Relaxed);
-                    dest.metrics.disk_buffer_replayed.fetch_add(
-                        u64::try_from(chunk.len()).unwrap_or(u64::MAX),
-                        Ordering::Relaxed,
-                    );
-                    if last_abs_idx + 1 < frames.len()
+                    if frames_done {
+                        dest.metrics.disk_buffer_replayed.fetch_add(
+                            u64::try_from(chunk.len()).unwrap_or(u64::MAX),
+                            Ordering::Relaxed,
+                        );
+                    }
+                    if frames_done
+                        && last_abs_idx + 1 < frames.len()
                         && let Ok(mut wal) = wal_mu.lock()
                     {
                         let _ = wal.checkpoint_segment_progress(seg_id, last_abs_idx + 1);
                     }
                     let paced_bytes = if bytes > 0 { bytes } else { chunk_raw_bytes };
                     pacer.record_sent(send_started, paced_bytes);
-                }
-                Err(err) if matches!(err.status_code, Some(400 | 413)) && chunk.len() > 1 => {
-                    // Combined WAL batch rejected with HTTP 400 or 413: binary-split in half
-                    // down to original frames so one bad batch cannot reject healthy siblings,
-                    // keeping each frame's batch_uid / hallow_event_id stable across splits.
-                    let mid = chunk.len() / 2;
-                    let right = chunk.split_off(mid);
-                    stack.push(right);
-                    stack.push(chunk);
                 }
                 Err(err) if err.class == HttpFailureClass::Permanent => {
                     // Permanent error (400/413/422): divert to DLQ or bounded on-disk quarantine
@@ -2425,7 +2483,8 @@ async fn drain_one_wal_segment(
                         )
                         .await;
                     }
-                    if last_abs_idx + 1 < frames.len()
+                    if frames_done
+                        && last_abs_idx + 1 < frames.len()
                         && let Ok(mut wal) = wal_mu.lock()
                     {
                         let _ = wal.checkpoint_segment_progress(seg_id, last_abs_idx + 1);
@@ -3192,6 +3251,8 @@ fn record_http_deliver_outcome(
     }
 }
 
+const ENCODED_LOGS_SIGNAL: &str = "encoded_logs";
+
 fn build_rejection_envelope_json(
     dest_name: &str,
     signal: DestSignal,
@@ -3207,12 +3268,14 @@ fn build_rejection_envelope_json(
     let _ = write!(
         body,
         ",\"signal\":\"{}\",\"batch_uid\":{batch_uid},\"failed_at_ns\":{ts},\"reason\":",
-        signal.as_str()
+        if stored.kind == ExportKind::EncodedLogs {
+            // (versions that cannot read such a batch refuse this name and keep the envelope)
+            ENCODED_LOGS_SIGNAL
+        } else {
+            signal.as_str()
+        }
     );
     push_json_str(&mut body, reason);
-    if stored.kind == ExportKind::EncodedLogs {
-        body.push_str(",\"encoded\":true");
-    }
     body.push_str(",\"payload_b64\":");
     push_json_str(&mut body, &b64);
     body.push('}');
@@ -3319,13 +3382,11 @@ async fn write_dlq_envelope(
 }
 
 fn decode_dlq_envelope(raw: &[u8]) -> Option<(ExportKind, u64, Bytes)> {
-    let mut encoded = false;
     let mut sig_s = String::new();
     let mut b64 = String::new();
     let mut batch_uid = 0u64;
     let _ = mini_json::for_each_object_field(raw, |k, v| match k {
         "signal" => sig_s = mini_json::value_as_string(v),
-        "encoded" => encoded = mini_json::value_as_string(v) == "true",
         "payload_b64" => b64 = mini_json::value_as_string(v),
         "batch_uid" => {
             if let Ok(n) = mini_json::value_as_string(v).trim().parse::<u64>() {
@@ -3334,11 +3395,11 @@ fn decode_dlq_envelope(raw: &[u8]) -> Option<(ExportKind, u64, Bytes)> {
         }
         _ => {}
     });
-    let kind = match (sig_s.as_str(), encoded) {
-        ("logs", true) => ExportKind::EncodedLogs,
-        ("logs", false) => ExportKind::Logs,
-        ("metrics", false) => ExportKind::Metrics,
-        ("traces", false) => ExportKind::Traces,
+    let kind = match sig_s.as_str() {
+        ENCODED_LOGS_SIGNAL => ExportKind::EncodedLogs,
+        "logs" => ExportKind::Logs,
+        "metrics" => ExportKind::Metrics,
+        "traces" => ExportKind::Traces,
         _ => return None,
     };
     let decoded = decode_base64(&b64)?;
