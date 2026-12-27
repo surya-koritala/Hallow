@@ -1356,7 +1356,8 @@ const MAX_KEPT_NAME_BYTES: usize = 128;
 
 #[derive(Debug)]
 struct DirectDestBuffer {
-    middles: [RowMiddle; ROW_MIDDLES],
+    /// The last one is for long names and is emptied after each row.
+    middles: [RowMiddle; ROW_MIDDLES + 1],
     buf: Vec<u8>,
     tracked_cap: usize,
     output_pool: Option<Arc<BufferPool>>,
@@ -1415,6 +1416,16 @@ impl DirectDestBuffer {
         sev_text: &[u8],
         svc: &[u8],
     ) -> usize {
+        if svc.len().max(sev_text.len()) > MAX_KEPT_NAME_BYTES {
+            Self::encode_middle(
+                &mut self.middles[ROW_MIDDLES],
+                target,
+                sev_num,
+                sev_text,
+                svc,
+            );
+            return ROW_MIDDLES;
+        }
         let edge = |b: Option<&u8>| usize::from(b.copied().unwrap_or(0));
         let slot = (svc.len() * 31 + edge(svc.first()) * 7 + edge(svc.last()) * 3)
             .wrapping_add(usize::from(sev_num))
@@ -1438,13 +1449,9 @@ impl DirectDestBuffer {
         sev_text: &[u8],
         svc: &[u8],
     ) {
-        let small = |v: &mut Vec<u8>| {
-            v.clear();
-            v.shrink_to(4 * MAX_KEPT_NAME_BYTES);
-        };
-        small(&mut m.json);
-        small(&mut m.service);
-        small(&mut m.severity_text);
+        m.json.clear();
+        m.service.clear();
+        m.severity_text.clear();
         m.service.extend_from_slice(svc);
         m.severity_text.extend_from_slice(sev_text);
         m.severity_number = sev_num;
@@ -1573,6 +1580,9 @@ impl DirectDestBuffer {
             DirectDestFormat::WebhookJson => b"\"}",
             DirectDestFormat::ClickhouseJsonEachRow | DirectDestFormat::SplunkHec => b"\"}\n",
         });
+        if middle == ROW_MIDDLES {
+            self.middles[middle] = RowMiddle::default();
+        }
         self.rows += 1;
     }
 
@@ -3083,6 +3093,34 @@ final_route = true
                 assert_eq!(mask >> bit & 1 == 1, is_sep, "{len} {bit}");
             }
         }
+    }
+
+    #[test]
+    fn long_service_names_are_written_but_not_kept() {
+        let cfg = minimal_eligible_config();
+        let target = DirectDestTarget::from_config(0, &cfg.destinations.destinations[0]).unwrap();
+        let mut d = DirectDestBuffer::new(4096, None);
+        for i in 0..64u8 {
+            let long = vec![b'a' + i % 26; 60_000 + usize::from(i)];
+            d.append_encoded(&target, 7, 9, b"INFO", &long, RowBody::Text(b"x"), None);
+            assert!(d.buf.len() > long.len());
+            d.buf.clear();
+            d.append_encoded(
+                &target,
+                7,
+                i % 24,
+                b"INFO",
+                b"svc",
+                RowBody::Text(b"x"),
+                None,
+            );
+        }
+        let kept: usize = d
+            .middles
+            .iter()
+            .map(|m| m.json.capacity() + m.service.capacity())
+            .sum();
+        assert!(kept < 16 * 1024, "{kept}");
     }
 
     /// Masking while the row is written must give the same bytes as masking first.
