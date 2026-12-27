@@ -19,7 +19,7 @@ LABEL org.opencontainers.image.title="Hallow" \
       org.opencontainers.image.description="Ultra-fast telemetry router that cuts observability & SIEM bills up to 95%." \
       org.opencontainers.image.source="https://github.com/surya-koritala/Hallow" \
       org.opencontainers.image.url="https://github.com/surya-koritala/Hallow" \
-      org.opencontainers.image.licenses="Apache-2.0"
+      org.opencontainers.image.licenses="LicenseRef-Hallow"
 
 COPY --from=builder /src/target/release/hallow /usr/local/bin/hallow
 COPY --from=builder --chown=65532:65532 /data/hallow-cold /data/hallow-cold
