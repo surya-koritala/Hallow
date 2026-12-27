@@ -1,10 +1,14 @@
 //! Embedded `SolidJS` + `TypeScript` Control Plane static web console assets
-//! (`#![forbid(unsafe_code)]`, zero `Node.js` runtime in production, ~28.8 KB gzipped total).
+//! (`#![forbid(unsafe_code)]`, zero `Node.js` runtime in production). Fonts and artwork are embedded too,
+//! so the console makes no request to any other site and works on closed networks.
 
 const INDEX_HTML: &[u8] = include_bytes!("../../ui/dist/index.html");
 const APP_JS: &[u8] = include_bytes!("../../ui/dist/assets/hallow-ui.js");
 const APP_CSS: &[u8] = include_bytes!("../../ui/dist/assets/hallow-ui.css");
 const LOGO_SVG: &[u8] = include_bytes!("../../docs/assets/hallow-mark.svg");
+const RING_WEBP: &[u8] = include_bytes!("../../ui/dist/assets/ring.webp");
+const SANS_WOFF2: &[u8] = include_bytes!("../../ui/dist/assets/mona-sans.woff2");
+const MONO_WOFF2: &[u8] = include_bytes!("../../ui/dist/assets/martian-mono.woff2");
 
 /// Resolve an embedded static asset path to `(content_type, bytes)`.
 pub fn serve_ui_asset(path: &str) -> Option<(&'static str, &'static [u8])> {
@@ -13,6 +17,9 @@ pub fn serve_ui_asset(path: &str) -> Option<(&'static str, &'static [u8])> {
         "/assets/hallow-ui.js" => Some(("text/javascript; charset=utf-8", APP_JS)),
         "/assets/hallow-ui.css" => Some(("text/css; charset=utf-8", APP_CSS)),
         "/assets/logo.svg" => Some(("image/svg+xml", LOGO_SVG)),
+        "/assets/ring.webp" => Some(("image/webp", RING_WEBP)),
+        "/assets/mona-sans.woff2" => Some(("font/woff2", SANS_WOFF2)),
+        "/assets/martian-mono.woff2" => Some(("font/woff2", MONO_WOFF2)),
         _ => None,
     }
 }
@@ -42,6 +49,22 @@ mod tests {
         let (ct_svg, svg) = serve_ui_asset("/assets/logo.svg").unwrap();
         assert_eq!(ct_svg, "image/svg+xml");
         assert!(std::str::from_utf8(svg).unwrap().contains("<svg"));
+
+        // Every file the page asks for is embedded, and nothing is loaded from another site.
+        for text in [html, js, css] {
+            let text = std::str::from_utf8(text).unwrap();
+            assert!(!text.contains("fonts.googleapis.com"));
+            for tail in text.split("/assets/").skip(1) {
+                let end = tail
+                    .find(|c: char| !(c.is_ascii_alphanumeric() || "-_.".contains(c)))
+                    .unwrap_or(tail.len());
+                let path = format!("/assets/{}", &tail[..end]);
+                assert!(serve_ui_asset(&path).is_some(), "not embedded: {path}");
+            }
+        }
+        for path in ["/assets/mona-sans.woff2", "/assets/martian-mono.woff2"] {
+            assert!(serve_ui_asset(path).unwrap().1.starts_with(b"wOF2"));
+        }
 
         assert!(serve_ui_asset("/nonexistent.bin").is_none());
     }

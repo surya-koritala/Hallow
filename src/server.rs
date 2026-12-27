@@ -11,7 +11,7 @@ use crate::config::{
     ArenaConfig, ByteSize, HallowConfig, LogLevel, LogsConfig, RedMetricsConfig, SamplingConfig,
 };
 use crate::control::fleet::{
-    WorkerAgentState, WorkerDestSnapshot, WorkerHeartbeat, WorkerTelemetrySource,
+    VolumeCut, WorkerAgentState, WorkerDestSnapshot, WorkerHeartbeat, WorkerTelemetrySource,
     handle_capture_control, handle_capture_snapshot, handle_capture_sse, json_resp,
     spawn_worker_agent, static_asset_resp,
 };
@@ -2234,6 +2234,12 @@ impl WorkerTelemetrySource for ServerWorkerTelemetry {
             logs_ingested: self.metrics.logs_ingested.load(Ordering::Relaxed),
             spans_ingested: self.metrics.spans_ingested.load(Ordering::Relaxed),
             logs_folded: self.metrics.logs_folded_suppressed.load(Ordering::Relaxed),
+            logs_summaries: self.metrics.logs_summaries_emitted.load(Ordering::Relaxed),
+            rules_dropped: snap
+                .pipelines
+                .metrics()
+                .events_dropped
+                .load(Ordering::Relaxed),
             traces_dropped: self.metrics.traces_dropped_healthy.load(Ordering::Relaxed),
             pii_redactions,
             dest_events_sent: total_sent,
@@ -4227,7 +4233,6 @@ fn check_admin_auth(req: &Request<Incoming>, state: &AdminState) -> Option<Respo
     None
 }
 
-#[allow(clippy::cast_precision_loss)]
 fn render_standalone_overview_json(state: &AdminState) -> String {
     let snap = Arc::clone(&state.transform_rx.borrow());
     let logs_in = state.metrics.logs_ingested.load(Ordering::Relaxed);
@@ -4242,15 +4247,21 @@ fn render_standalone_overview_json(state: &AdminState) -> String {
         dest_fail = dest_fail.saturating_add(m.failures.load(Ordering::Relaxed));
         dest_dlq = dest_dlq.saturating_add(m.dlq_written.load(Ordering::Relaxed));
     }
-    let total_in = logs_in.saturating_add(spans_in);
-    let total_cut = logs_folded.saturating_add(traces_dropped);
-    let hot_reduction_pct = if total_in == 0 {
-        0.0
-    } else {
-        (total_cut as f64 / total_in as f64) * 100.0
-    };
+    let cut = VolumeCut::of(&WorkerHeartbeat {
+        logs_ingested: logs_in,
+        spans_ingested: spans_in,
+        logs_folded,
+        logs_summaries: state.metrics.logs_summaries_emitted.load(Ordering::Relaxed),
+        rules_dropped: snap
+            .pipelines
+            .metrics()
+            .events_dropped
+            .load(Ordering::Relaxed),
+        traces_dropped,
+        ..Default::default()
+    });
     format!(
-        "{{\"mode\":\"standalone\",\"version\":\"{}\",\"workers_total\":1,\"workers_healthy\":1,\"workers_stale\":0,\"groups_total\":0,\"active_alerts\":0,\"logs_ingested\":{},\"spans_ingested\":{},\"logs_folded\":{},\"traces_dropped\":{},\"pii_redactions\":{},\"dest_events_sent\":{},\"dest_failures\":{},\"dest_dlq_written\":{},\"hot_reduction_pct\":{:.2}}}",
+        "{{\"mode\":\"standalone\",\"version\":\"{}\",\"workers_total\":1,\"workers_healthy\":1,\"workers_stale\":0,\"groups_total\":0,\"active_alerts\":0,\"logs_ingested\":{},\"spans_ingested\":{},\"logs_folded\":{},\"traces_dropped\":{},\"pii_redactions\":{},\"dest_events_sent\":{},\"dest_failures\":{},\"dest_dlq_written\":{},\"events_received\":{},\"events_removed\":{},\"hot_reduction_pct\":{:.2}}}",
         crate::VERSION,
         logs_in,
         spans_in,
@@ -4260,7 +4271,9 @@ fn render_standalone_overview_json(state: &AdminState) -> String {
         dest_sent,
         dest_fail,
         dest_dlq,
-        hot_reduction_pct
+        cut.received,
+        cut.removed,
+        cut.percent()
     )
 }
 

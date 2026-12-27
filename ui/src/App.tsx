@@ -12,7 +12,6 @@ import {
   apiFetch,
   fmtBytes,
   fmtDateTimeNs,
-  fmtNumber,
   fmtTimestampNs,
   getAuthToken,
   setAuthToken,
@@ -28,11 +27,11 @@ import {
   type WhoAmI,
   type WorkerRow,
 } from './api';
-import { ConnectorIcon, getConnectorInfo } from './components/ConnectorIcon';
 import { CopyButton, JsonCodeView, StructuredTailSummary } from './components/CodeView';
 import ConnectionsView from './views/ConnectionsView';
 import PacksView, { type TelemetryPack } from './views/PacksView';
 import PreviewView from './views/PreviewView';
+import OverviewView, { type RatePoint } from './views/OverviewView';
 import SearchView from './views/SearchView';
 import FleetView from './views/FleetView';
 
@@ -47,22 +46,27 @@ type PageId =
   | 'governance';
 type ThemeMode = 'system' | 'light' | 'dark';
 
-interface RatePoint {
-  ts: number;
-  inRate: number;
-  outRate: number;
-}
-
-const PAGE_META: Record<PageId, { title: string; section: string }> = {
-  topology: { title: 'Topology', section: 'Observe' },
-  tail: { title: 'Live Tail', section: 'Observe' },
-  search: { title: 'Lake Search', section: 'Observe' },
-  workbench: { title: 'Workbench', section: 'Transform' },
-  packs: { title: 'Solution Packs', section: 'Transform' },
-  destinations: { title: 'Connections', section: 'Delivery' },
-  fleet: { title: 'Fleet & Rollouts', section: 'Control' },
-  governance: { title: 'Audit & Access', section: 'Control' },
-};
+/** Page id, its address (`#/logs`), name and menu icon, in menu order. */
+const PAGES: { id: PageId; slug: string; title: string; icon: string }[][] = [
+  [
+    { id: 'topology', slug: 'overview', title: 'Overview', icon: 'M2.5 13.5v-4M6.2 13.5v-7M9.8 13.5V8.8M13.5 13.5v-11' },
+    { id: 'tail', slug: 'logs', title: 'Live logs', icon: 'M2 4h12M2 8h8.5M2 12h10.5' },
+    { id: 'search', slug: 'search', title: 'Search', icon: 'M11.2 7A4.2 4.2 0 1 1 2.8 7a4.2 4.2 0 0 1 8.4 0ZM10.2 10.2 13.8 13.8' },
+  ],
+  [
+    { id: 'workbench', slug: 'rules', title: 'Rules', icon: 'M2 4.5h6.2M12.4 4.5H14M2 11.5h1.6M7.8 11.5H14M12.4 4.5a2.1 2.1 0 1 1-4.2 0 2.1 2.1 0 0 1 4.2 0ZM7.8 11.5a2.1 2.1 0 1 1-4.2 0 2.1 2.1 0 0 1 4.2 0Z' },
+    { id: 'packs', slug: 'packs', title: 'Packs', icon: 'M8 2 2.5 5v6L8 14l5.5-3V5L8 2ZM2.5 5 8 8l5.5-3M8 8v6' },
+    { id: 'destinations', slug: 'connections', title: 'Connections', icon: 'M2 8h9m0 0L8 5m3 3-3 3M13.8 3v10' },
+  ],
+  [
+    { id: 'fleet', slug: 'fleet', title: 'Fleet', icon: 'M3 2.5h10a1 1 0 0 1 1 1v2a1 1 0 0 1-1 1H3a1 1 0 0 1-1-1v-2a1 1 0 0 1 1-1ZM3 9.5h10a1 1 0 0 1 1 1v2a1 1 0 0 1-1 1H3a1 1 0 0 1-1-1v-2a1 1 0 0 1 1-1Z' },
+    { id: 'governance', slug: 'audit', title: 'Audit', icon: 'M8 2 3 4.2v3.6c0 3 2.1 5.1 5 6.2 2.9-1.1 5-3.2 5-6.2V4.2L8 2Z' },
+  ],
+];
+const ALL_PAGES = PAGES.flat();
+const pageInfo = (id: PageId) => ALL_PAGES.find((p) => p.id === id) ?? ALL_PAGES[0];
+const pageFromUrl = (): PageId =>
+  ALL_PAGES.find((p) => `#/${p.slug}` === location.hash)?.id ?? 'topology';
 
 function applyColorScheme(mode: ThemeMode) {
   const meta = document.querySelector<HTMLMetaElement>('meta[name="color-scheme"]');
@@ -88,7 +92,13 @@ function readStoredTheme(): ThemeMode {
 }
 
 export default function App() {
-  const [page, setPage] = createSignal<PageId>('topology');
+  const [page, setPageSignal] = createSignal<PageId>(pageFromUrl());
+  const setPage = (next: PageId) => {
+    if (next === page()) return;
+    history.pushState(null, '', `#/${pageInfo(next).slug}`);
+    setPageSignal(next);
+    window.scrollTo(0, 0);
+  };
   const [theme, setTheme] = createSignal<ThemeMode>(readStoredTheme());
   const [toast, setToast] = createSignal<{ text: string; isError: boolean } | null>(null);
   let toastTimer: number | undefined;
@@ -159,7 +169,7 @@ export default function App() {
   }
 
   createEffect(() => {
-    document.title = `${PAGE_META[page()].title} · Hallow`;
+    document.title = `${pageInfo(page()).title} · Hallow`;
   });
 
   async function refreshCore() {
@@ -174,14 +184,13 @@ export default function App() {
       setDestinations(dst.destinations);
 
       const now = Date.now();
-      const totalIn = ov.logs_ingested + ov.spans_ingested;
-      const totalCut = ov.logs_folded + ov.traces_dropped;
-      const totalOut = Math.max(0, totalIn - totalCut);
+      const totalIn = ov.events_received;
+      const totalOut = Math.max(0, totalIn - ov.events_removed);
       if (prevSample && now > prevSample.ts) {
         const dt = (now - prevSample.ts) / 1000;
         const inRate = Math.max(0, (totalIn - prevSample.totalIn) / dt);
         const outRate = Math.max(0, (totalOut - prevSample.totalOut) / dt);
-        setRateSeries((prev) => [...prev.slice(-29), { ts: now, inRate, outRate }]);
+        setRateSeries((prev) => [...prev.slice(-89), { ts: now, inRate, outRate }]);
       }
       prevSample = { ts: now, totalIn, totalOut };
 
@@ -196,7 +205,7 @@ export default function App() {
     } catch (err) {
       const msg = err instanceof Error ? err.message : String(err);
       if (msg.toLowerCase().includes('unauthorized') || msg.toLowerCase().includes('missing')) {
-        notify('Authentication required — configure a Bearer token or JWT.', true);
+        notify('Sign in to see this. Add an access token from the menu.', true);
       }
     }
   }
@@ -276,7 +285,7 @@ export default function App() {
     setWorkbenchTomlSeed({ toml: pack.config_toml, label: pack.name });
     setWorkbenchSeed(pack.sample_events);
     setPage('workbench');
-    notify(`Loaded Pack "${pack.name}" into Workbench`);
+    notify(`Opened the ${pack.name} pack in Rules`);
   }
 
   function openInWorkbench(ev: CapturedEvent) {
@@ -289,7 +298,7 @@ export default function App() {
       },
     ]);
     setPage('workbench');
-    notify(`Loaded event #${ev.seq} (${ev.service}) into Workbench`);
+    notify(`Opened a ${ev.service} log in Rules`);
   }
 
   async function submitDlqReplay(e: SubmitEvent) {
@@ -304,7 +313,7 @@ export default function App() {
         { method: 'POST' },
       );
       dlqDialogRef?.close();
-      notify(`DLQ replay: ${res.replayed}/${res.scanned} restored (${res.failed} failed)`);
+      notify(`Sent ${res.replayed} of ${res.scanned} saved logs${res.failed ? `, ${res.failed} failed` : ''}`);
       await refreshCore();
     } catch (err) {
       notify(err instanceof Error ? err.message : String(err), true);
@@ -339,7 +348,7 @@ export default function App() {
       });
       replayDialogRef?.close();
       notify(
-        `Replayed ${res.rows_replayed}/${res.rows_scanned} rows in ${res.elapsed_ms} ms`,
+        `Sent ${res.rows_replayed} of ${res.rows_scanned} logs in ${res.elapsed_ms} ms`,
       );
     } catch (err) {
       notify(err instanceof Error ? err.message : String(err), true);
@@ -352,7 +361,7 @@ export default function App() {
     e.preventDefault();
     setAuthToken(tokenInput());
     authDialogRef?.close();
-    notify(tokenInput().trim() ? 'Session token updated' : 'Session token cleared');
+    notify(tokenInput().trim() ? 'Token saved' : 'Token cleared');
     void refreshCore();
     void refreshGovernance();
   }
@@ -419,6 +428,8 @@ export default function App() {
       }
     };
     window.addEventListener('storage', onStorage);
+    const onPop = () => setPageSignal(pageFromUrl());
+    window.addEventListener('popstate', onPop);
 
     if (!('closedBy' in HTMLDialogElement.prototype)) {
       for (const dlg of [authDialogRef, dlqDialogRef, replayDialogRef]) {
@@ -537,6 +548,7 @@ export default function App() {
       window.clearInterval(timer);
       window.clearTimeout(toastTimer);
       window.removeEventListener('storage', onStorage);
+      window.removeEventListener('popstate', onPop);
       drawerObserver?.disconnect();
       removeScrollFallback?.();
       removeDrawerListeners?.();
@@ -550,179 +562,46 @@ export default function App() {
     if (page() === 'tail' && !tailLive()) void loadTailSnapshot();
   });
 
-  // Derived real metrics for Topology
-  const totalIn = () => (overview()?.logs_ingested ?? 0) + (overview()?.spans_ingested ?? 0);
-  const totalCut = () => (overview()?.logs_folded ?? 0) + (overview()?.traces_dropped ?? 0);
-  const totalForwarded = () => Math.max(0, totalIn() - totalCut());
-  const latestRate = () => rateSeries()[rateSeries().length - 1] ?? { ts: 0, inRate: 0, outRate: 0 };
-  const piiPct = () => (totalIn() > 0 ? ((overview()?.pii_redactions ?? 0) / totalIn()) * 100 : 0);
-
-  // Dual-series SVG chart geometry (920 x 144 edge-to-edge with Y-axis ticks & time labels)
-  const chartModel = () => {
-    const pts = rateSeries();
-    const maxVal = Math.max(4, ...pts.map((p) => Math.max(p.inRate, p.outRate)));
-    const niceMax = Math.ceil(maxVal / 2) * 2;
-    const x0 = 36;
-    const x1 = 910;
-    const y0 = 10;
-    const y1 = 122;
-    const w = x1 - x0;
-    const h = y1 - y0;
-
-    const toCoords = (vals: number[]) => {
-      if (vals.length === 0) return '';
-      if (vals.length === 1) {
-        const y = y1 - (vals[0] / niceMax) * h;
-        return `${x0},${y.toFixed(1)} ${x1},${y.toFixed(1)}`;
-      }
-      const step = w / (vals.length - 1);
-      return vals
-        .map((v, i) => `${(x0 + i * step).toFixed(1)},${(y1 - (v / niceMax) * h).toFixed(1)}`)
-        .join(' ');
-    };
-
-    const inLine = toCoords(pts.map((p) => p.inRate));
-    const outLine = toCoords(pts.map((p) => p.outRate));
-    const outArea = outLine ? `${x0},${y1} ${outLine} ${x1},${y1}` : '';
-
-    return { niceMax, midVal: niceMax / 2, x0, x1, y0, y1, yMid: (y0 + y1) / 2, inLine, outLine, outArea };
+  const navCount = (id: PageId): string => {
+    if (id === 'destinations') return String(destinations().length || '');
+    if (id === 'fleet' && mode() === 'leader') return String(overview()?.workers_total || '');
+    return '';
   };
 
   const renderNavGroups = (onSelect: (id: PageId) => void) => (
-    <>
-      <div class="nav-group">
-        <span class="nav-group-label">Observe</span>
-        <button
-          type="button"
-          class="rail-item"
-          aria-current={page() === 'topology' ? 'page' : undefined}
-          onClick={() => onSelect('topology')}
-        >
-          <span class="rail-item-left">
-            <svg class="rail-icon" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.4" aria-hidden="true">
-              <rect x="1.5" y="5.5" width="3.5" height="5" rx="1" />
-              <rect x="6.25" y="2.5" width="3.5" height="11" rx="1" />
-              <rect x="11" y="5.5" width="3.5" height="5" rx="1" />
-            </svg>
-            Topology
-          </span>
-        </button>
-        <button
-          type="button"
-          class="rail-item"
-          aria-current={page() === 'tail' ? 'page' : undefined}
-          onClick={() => onSelect('tail')}
-        >
-          <span class="rail-item-left">
-            <svg class="rail-icon" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.4" aria-hidden="true">
-              <path d="M2 4h12M2 8h8M2 12h10" stroke-linecap="round" />
-            </svg>
-            Live Tail
-          </span>
-          <Show when={tailLive()}>
-            <span class="dot dot-ok" aria-label="Streaming live" />
-          </Show>
-        </button>
-        <button
-          type="button"
-          class="rail-item"
-          aria-current={page() === 'search' ? 'page' : undefined}
-          onClick={() => onSelect('search')}
-        >
-          <span class="rail-item-left">
-            <svg class="rail-icon" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.4" aria-hidden="true">
-              <circle cx="7" cy="7" r="4.5" />
-              <path d="M10.5 10.5 14 14" stroke-linecap="round" />
-            </svg>
-            Lake Search
-          </span>
-        </button>
-      </div>
-
-      <div class="nav-group">
-        <span class="nav-group-label">Transform</span>
-        <button
-          type="button"
-          class="rail-item"
-          aria-current={page() === 'workbench' ? 'page' : undefined}
-          onClick={() => onSelect('workbench')}
-        >
-          <span class="rail-item-left">
-            <svg class="rail-icon" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.4" aria-hidden="true">
-              <path d="M5.5 4.5 2 8l3.5 3.5M10.5 4.5 14 8l-3.5 3.5" stroke-linecap="round" stroke-linejoin="round" />
-            </svg>
-            Workbench
-          </span>
-        </button>
-        <button
-          type="button"
-          class="rail-item"
-          aria-current={page() === 'packs' ? 'page' : undefined}
-          onClick={() => onSelect('packs')}
-        >
-          <span class="rail-item-left">
-            <svg class="rail-icon" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.4" aria-hidden="true">
-              <path d="M8 2 2.5 5v6L8 14l5.5-3V5L8 2Z" stroke-linejoin="round" />
-              <path d="M2.5 5 8 8l5.5-3M8 8v6" stroke-linejoin="round" />
-            </svg>
-            Packs
-          </span>
-          <span class="rail-count">8</span>
-        </button>
-      </div>
-
-      <div class="nav-group">
-        <span class="nav-group-label">Delivery</span>
-        <button
-          type="button"
-          class="rail-item"
-          aria-current={page() === 'destinations' ? 'page' : undefined}
-          onClick={() => onSelect('destinations')}
-        >
-          <span class="rail-item-left">
-            <svg class="rail-icon" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.4" aria-hidden="true">
-              <path d="M2 8h9m0 0-3-3m3 3-3 3M13.5 3v10" stroke-linecap="round" stroke-linejoin="round" />
-            </svg>
-            Connections
-          </span>
-          <span class="rail-count">{destinations().length}</span>
-        </button>
-      </div>
-
-      <div class="nav-group">
-        <span class="nav-group-label">Control</span>
-        <button
-          type="button"
-          class="rail-item"
-          aria-current={page() === 'fleet' ? 'page' : undefined}
-          onClick={() => onSelect('fleet')}
-        >
-          <span class="rail-item-left">
-            <svg class="rail-icon" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.4" aria-hidden="true">
-              <rect x="2" y="2.5" width="12" height="4" rx="1" />
-              <rect x="2" y="9.5" width="12" height="4" rx="1" />
-            </svg>
-            Fleet
-          </span>
-          <span class="rail-count">
-            {overview()?.workers_healthy ?? 0}/{overview()?.workers_total ?? 0}
-          </span>
-        </button>
-        <button
-          type="button"
-          class="rail-item"
-          aria-current={page() === 'governance' ? 'page' : undefined}
-          onClick={() => onSelect('governance')}
-        >
-          <span class="rail-item-left">
-            <svg class="rail-icon" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.4" aria-hidden="true">
-              <path d="M8 2 3 4.2v3.6c0 3 2.1 5.1 5 6.2 2.9-1.1 5-3.2 5-6.2V4.2L8 2Z" stroke-linejoin="round" />
-            </svg>
-            Audit &amp; Access
-          </span>
-        </button>
-      </div>
-    </>
+    <For each={PAGES}>
+      {(group) => (
+        <div class="nav-group">
+          <For each={group}>
+            {(p) => (
+              <button
+                type="button"
+                class="rail-item"
+                aria-current={page() === p.id ? 'page' : undefined}
+                onClick={() => onSelect(p.id)}
+              >
+                <span class="rail-item-left">
+                  <svg
+                    class="rail-icon"
+                    viewBox="0 0 16 16"
+                    fill="none"
+                    stroke="currentColor"
+                    stroke-width="1.5"
+                    stroke-linecap="round"
+                    stroke-linejoin="round"
+                    aria-hidden="true"
+                  >
+                    <path d={p.icon} />
+                  </svg>
+                  {p.title}
+                </span>
+                <span class="rail-count">{navCount(p.id)}</span>
+              </button>
+            )}
+          </For>
+        </div>
+      )}
+    </For>
   );
 
   const renderThemeSwitch = () => (
@@ -878,377 +757,48 @@ export default function App() {
               <svg class="drawer-menu-icon" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" aria-hidden="true">
                 <path d="M2.5 4h11M2.5 8h11M2.5 12h11" stroke-linecap="round" />
               </svg>
-              <span class="drawer-menu-label">Menu</span>
             </button>
 
-            <div class="breadcrumb">
-              <span class="crumb-root">{PAGE_META[page()].section}</span>
-              <span class="crumb-sep">/</span>
-              <h1 id="main-view" class="crumb-current" tabindex="-1">
-                {PAGE_META[page()].title}
-              </h1>
-            </div>
+            <h1 id="main-view" class="page-title" tabindex="-1">
+              {pageInfo(page()).title}
+            </h1>
           </div>
 
-          <div class="context-meta">
-            <span class="context-status">
-              <span class="dot dot-ok" />
-              <span class="context-status-text">
-                {mode() === 'leader' ? 'Leader' : 'Standalone'}
-                <span class="context-status-health">
-                  {' '}· {overview()?.workers_healthy ?? 0}/{overview()?.workers_total ?? 0} healthy
+          <Show when={overview()}>
+            {(ov) => (
+              <div class="context-meta">
+                <span class="context-status">
+                  <span class={`dot ${ov().workers_stale > 0 ? 'dot-danger' : 'dot-ok'}`} />
+                  {ov().workers_total === 0
+                    ? 'No machines yet'
+                    : ov().workers_stale > 0
+                      ? `${ov().workers_stale} of ${ov().workers_total} machines not reporting`
+                      : ov().workers_total === 1
+                        ? 'Running'
+                        : `All ${ov().workers_total} machines running`}
                 </span>
-              </span>
-            </span>
-            <Show when={alerts().length > 0}>
-              <span class="tag tag-danger">{alerts().length} alerts</span>
-            </Show>
-            <Show when={page() === 'topology'}>
-              <button
-                type="button"
-                class="btn btn-primary btn-xs context-quick-cta"
-                onClick={() => setPage('workbench')}
-              >
-                Open Workbench
-              </button>
-            </Show>
-          </div>
+                <Show when={alerts().length > 0}>
+                  <span class="tag tag-danger">
+                    {alerts().length} {alerts().length === 1 ? 'alert' : 'alerts'}
+                  </span>
+                </Show>
+              </div>
+            )}
+          </Show>
         </header>
 
         <main class="view-body">
           <Switch>
-            {/* 1. TOPOLOGY: Live Data Pipeline Flow + Dual-Series Throughput + Fleet Summary */}
             <Match when={page() === 'topology'}>
-              <div class="metric-ribbon">
-                <div class="metric-cell">
-                  <span class="metric-k">Ingress Rate</span>
-                  <span class="metric-v">{latestRate().inRate.toFixed(1)} ev/s</span>
-                  <span class="metric-sub">
-                    {fmtNumber(totalIn())} total ({fmtNumber(overview()?.logs_ingested ?? 0)} logs ·{' '}
-                    {fmtNumber(overview()?.spans_ingested ?? 0)} spans)
-                  </span>
-                </div>
-
-                <div class="metric-cell">
-                  <span class="metric-k">Hot Volume Cut</span>
-                  <span class="metric-v" style="color: var(--ok)">
-                    {(overview()?.hot_reduction_pct ?? 0).toFixed(1)}%
-                  </span>
-                  <div class="ratio-track">
-                    <div
-                      class="ratio-fill"
-                      style={{
-                        'inline-size': `${Math.min(100, overview()?.hot_reduction_pct ?? 0)}%`,
-                      }}
-                    />
-                  </div>
-                  <span class="metric-sub">
-                    {fmtNumber(totalCut())} suppressed · {fmtNumber(totalForwarded())} forwarded
-                  </span>
-                </div>
-
-                <div class="metric-cell">
-                  <span class="metric-k">PII Redacted</span>
-                  <span class="metric-v">{fmtNumber(overview()?.pii_redactions ?? 0)}</span>
-                  <span class="metric-sub">
-                    {piiPct().toFixed(1)}% of ingested records
-                  </span>
-                </div>
-
-                <div class="metric-cell">
-                  <span class="metric-k">Delivery &amp; DLQ</span>
-                  <span class="metric-v">
-                    {fmtNumber(overview()?.dest_events_sent ?? 0)}
-                  </span>
-                  <span class="metric-sub">
-                    {overview()?.dest_dlq_written ?? 0} DLQ · {overview()?.dest_failures ?? 0} failed
-                  </span>
-                </div>
-              </div>
-
-              {/* Interactive Live Pipeline Strip */}
-              <section class="panel">
-                <div class="panel-head">
-                  <h2 class="panel-title">Live Telemetry Pipeline</h2>
-                  <span class="muted">Click any stage to inspect</span>
-                </div>
-                <div class="flow-strip">
-                  <button
-                    type="button"
-                    class="flow-node"
-                    onClick={() => setPage('tail')}
-                  >
-                    <div class="flow-node-head">
-                      <span>1 · Ingress</span>
-                      <span class="dot dot-ok" />
-                    </div>
-                    <div class="flow-node-stat">{fmtNumber(totalIn())} events</div>
-                    <div class="flow-node-meta">
-                      <span>Logs {fmtNumber(overview()?.logs_ingested ?? 0)}</span>
-                      <span>Spans {fmtNumber(overview()?.spans_ingested ?? 0)}</span>
-                    </div>
-                  </button>
-
-                  <div class="flow-arrow" aria-hidden="true">→</div>
-
-                  <button
-                    type="button"
-                    class="flow-node"
-                    onClick={() => setPage('workbench')}
-                  >
-                    <div class="flow-node-head">
-                      <span>2 · Hallow Firewall</span>
-                      <span class="tag tag-ok">
-                        -{(overview()?.hot_reduction_pct ?? 0).toFixed(1)}%
-                      </span>
-                    </div>
-                    <div class="flow-node-stat">{fmtNumber(totalCut())} cut</div>
-                    <div class="flow-node-meta">
-                      <span>Drain folded {fmtNumber(overview()?.logs_folded ?? 0)}</span>
-                      <span>Traces dropped {fmtNumber(overview()?.traces_dropped ?? 0)}</span>
-                      <span>PII {fmtNumber(overview()?.pii_redactions ?? 0)}</span>
-                    </div>
-                  </button>
-
-                  <div class="flow-arrow" aria-hidden="true">→</div>
-
-                  <button
-                    type="button"
-                    class="flow-node"
-                    onClick={() => setPage('destinations')}
-                  >
-                    <div class="flow-node-head">
-                      <span>3 · Egress &amp; Lake</span>
-                      <span
-                        class={`dot ${(overview()?.dest_failures ?? 0) > 0 ? 'dot-danger' : 'dot-ok'}`}
-                      />
-                    </div>
-                    <div class="flow-node-stat">{fmtNumber(totalForwarded())} hot</div>
-                    <div class="flow-node-meta">
-                      <span>Sinks {destinations().length}</span>
-                      <span>DLQ {overview()?.dest_dlq_written ?? 0}</span>
-                      <span>Errors {overview()?.dest_failures ?? 0}</span>
-                    </div>
-                  </button>
-                </div>
-              </section>
-
-              {/* Real Dual-Series Throughput Chart with Axes */}
-              <section class="panel">
-                <div class="panel-head">
-                  <h2 class="panel-title">Throughput: Ingested vs Forwarded to Hot (ev/s)</h2>
-                  <div class="chart-legend">
-                    <span>
-                      <span class="legend-dot" style="background: var(--text-primary)" />
-                      Ingested {latestRate().inRate.toFixed(1)}/s
-                    </span>
-                    <span>
-                      <span class="legend-dot" style="background: var(--ok)" />
-                      Forwarded {latestRate().outRate.toFixed(1)}/s
-                    </span>
-                  </div>
-                </div>
-                <div class="chart-frame">
-                  {(() => {
-                    const m = chartModel();
-                    return (
-                      <svg
-                        class="chart-svg"
-                        viewBox="0 0 920 144"
-                        role="img"
-                        aria-label="Ingested versus forwarded telemetry rate per second"
-                      >
-                        <line x1={m.x0} y1={m.y0} x2={m.x1} y2={m.y0} stroke="var(--line)" stroke-dasharray="2 3" />
-                        <line x1={m.x0} y1={m.yMid} x2={m.x1} y2={m.yMid} stroke="var(--line)" stroke-dasharray="2 3" />
-                        <line x1={m.x0} y1={m.y1} x2={m.x1} y2={m.y1} stroke="var(--line-strong)" />
-
-                        <text x="30" y={m.y0 + 4} text-anchor="end" fill="var(--text-muted)" font-size="10" font-family="var(--font-mono)">
-                          {m.niceMax}
-                        </text>
-                        <text x="30" y={m.yMid + 4} text-anchor="end" fill="var(--text-muted)" font-size="10" font-family="var(--font-mono)">
-                          {m.midVal}
-                        </text>
-                        <text x="30" y={m.y1 + 3} text-anchor="end" fill="var(--text-muted)" font-size="10" font-family="var(--font-mono)">
-                          0
-                        </text>
-
-                        <text x={m.x0} y="140" fill="var(--text-muted)" font-size="10" font-family="var(--font-mono)">
-                          -60s
-                        </text>
-                        <text x={(m.x0 + m.x1) / 2} y="140" text-anchor="middle" fill="var(--text-muted)" font-size="10" font-family="var(--font-mono)">
-                          -30s
-                        </text>
-                        <text x={m.x1} y="140" text-anchor="end" fill="var(--text-muted)" font-size="10" font-family="var(--font-mono)">
-                          now
-                        </text>
-
-                        <Show when={m.outArea}>
-                          <polygon points={m.outArea} fill="var(--ok-bg)" />
-                        </Show>
-                        <Show when={m.inLine}>
-                          <polyline
-                            fill="none"
-                            stroke="var(--text-primary)"
-                            stroke-width="1.75"
-                            stroke-linejoin="round"
-                            points={m.inLine}
-                          />
-                        </Show>
-                        <Show when={m.outLine}>
-                          <polyline
-                            fill="none"
-                            stroke="var(--ok)"
-                            stroke-width="1.75"
-                            stroke-linejoin="round"
-                            points={m.outLine}
-                          />
-                        </Show>
-                      </svg>
-                    );
-                  })()}
-                </div>
-              </section>
-
-              {/* Bottom Operational Split: Workers + Destinations/Alerts */}
-              <div class="two-col">
-                <section class="panel">
-                  <div class="panel-head">
-                    <h2 class="panel-title">Workers ({workers().length})</h2>
-                    <button
-                      type="button"
-                      class="btn btn-ghost btn-xs"
-                      onClick={() => setPage('fleet')}
-                    >
-                      Manage →
-                    </button>
-                  </div>
-                  <div class="table-wrap">
-                    <table>
-                      <thead>
-                        <tr>
-                          <th scope="col">Worker</th>
-                          <th scope="col">Group</th>
-                          <th scope="col">Bundle</th>
-                          <th scope="col">Events</th>
-                        </tr>
-                      </thead>
-                      <tbody>
-                        <Show
-                          when={workers().length > 0}
-                          fallback={
-                            <tr>
-                              <td colspan="4" class="empty">
-                                {mode() === 'standalone'
-                                  ? 'Running in standalone node mode'
-                                  : 'Waiting for worker heartbeats…'}
-                              </td>
-                            </tr>
-                          }
-                        >
-                          <For each={workers()}>
-                            {(w) => (
-                              <tr>
-                                <th scope="row" class="num">
-                                  <span class="row" style="gap: 6px">
-                                    <span
-                                      class={`dot ${w.status === 'healthy' ? 'dot-ok' : 'dot-danger'}`}
-                                    />
-                                    {w.worker_id}
-                                  </span>
-                                </th>
-                                <td>
-                                  <span class="tag">{w.group}</span>
-                                </td>
-                                <td class="num">
-                                  v{w.applied_version}
-                                  <Show when={w.canary_assigned}>
-                                    {' '}
-                                    <span class="tag tag-warn">canary</span>
-                                  </Show>
-                                </td>
-                                <td class="num">
-                                  {fmtNumber(w.logs_ingested + w.spans_ingested)}
-                                </td>
-                              </tr>
-                            )}
-                          </For>
-                        </Show>
-                      </tbody>
-                    </table>
-                  </div>
-                </section>
-
-                <section class="panel">
-                  <div class="panel-head">
-                    <h2 class="panel-title">Destinations &amp; Alerts</h2>
-                    <button
-                      type="button"
-                      class="btn btn-ghost btn-xs"
-                      onClick={() => setPage('destinations')}
-                    >
-                      Configure →
-                    </button>
-                  </div>
-                  <Show when={alerts().length > 0}>
-                    <div class="panel-body" style="border-block-end: 1px solid var(--line)">
-                      <For each={alerts()}>
-                        {(a) => (
-                          <div class="row" style="color: var(--danger); font-size: 12px">
-                            <span class="dot dot-danger" />
-                            <strong>{a.worker_id}</strong>
-                            <span>{a.message}</span>
-                          </div>
-                        )}
-                      </For>
-                    </div>
-                  </Show>
-                  <div class="table-wrap">
-                    <table>
-                      <thead>
-                        <tr>
-                          <th scope="col">Sink</th>
-                          <th scope="col">Connector</th>
-                          <th scope="col">Sent</th>
-                          <th scope="col">DLQ</th>
-                        </tr>
-                      </thead>
-                      <tbody>
-                        <Show
-                          when={destinations().length > 0}
-                          fallback={
-                            <tr>
-                              <td colspan="4" class="empty">
-                                No active destination connectors configured on workers.
-                              </td>
-                            </tr>
-                          }
-                        >
-                          <For each={destinations()}>
-                            {(d) => {
-                              const info = getConnectorInfo(d.kind);
-                              return (
-                                <tr>
-                                  <th scope="row">
-                                    <div class="conn-cell">
-                                      <ConnectorIcon kind={d.kind} size={20} />
-                                      <span>{d.name}</span>
-                                    </div>
-                                  </th>
-                                  <td>
-                                    <span class="tag">{info.shortName}</span>
-                                  </td>
-                                  <td class="num">{fmtNumber(d.events_sent)}</td>
-                                  <td class="num">{d.dlq_written}</td>
-                                </tr>
-                              );
-                            }}
-                          </For>
-                        </Show>
-                      </tbody>
-                    </table>
-                  </div>
-                </section>
-              </div>
+              <OverviewView
+                overview={overview()}
+                rates={rateSeries()}
+                destinations={destinations()}
+                workers={workers()}
+                alerts={alerts()}
+                standalone={mode() === 'standalone'}
+                onOpen={setPage}
+              />
             </Match>
 
             {/* 2. LIVE TAIL: Master-Detail Wire Tap + Structured Inspector */}
@@ -1264,9 +814,9 @@ export default function App() {
                     value={tailSignal()}
                     onChange={(e) => setTailSignal(e.currentTarget.value)}
                   >
-                    <option value="">All signals</option>
-                    <option value="logs">logs</option>
-                    <option value="traces">traces</option>
+                    <option value="">Logs and traces</option>
+                    <option value="logs">Logs</option>
+                    <option value="traces">Traces</option>
                   </select>
 
                   <label for="tail-svc" class="sr-only">
@@ -1275,8 +825,8 @@ export default function App() {
                   <input
                     id="tail-svc"
                     class="input mono"
-                    style="inline-size: 168px"
-                    placeholder="service (e.g. checkout*)"
+                    style="inline-size: 270px"
+                    placeholder="Service, for example checkout*"
                     value={tailService()}
                     onInput={(e) => setTailService(e.currentTarget.value)}
                   />
@@ -1290,10 +840,10 @@ export default function App() {
                     value={tailMinSev()}
                     onChange={(e) => setTailMinSev(Number(e.currentTarget.value))}
                   >
-                    <option value={0}>sev ≥ 0 (All)</option>
-                    <option value={9}>sev ≥ 9 (INFO)</option>
-                    <option value={13}>sev ≥ 13 (WARN)</option>
-                    <option value={17}>sev ≥ 17 (ERROR)</option>
+                    <option value={0}>Any severity</option>
+                    <option value={9}>Info and above</option>
+                    <option value={13}>Warnings and errors</option>
+                    <option value={17}>Errors only</option>
                   </select>
 
                   <label for="tail-re" class="sr-only">
@@ -1303,7 +853,7 @@ export default function App() {
                     id="tail-re"
                     class="input mono"
                     style="flex: 1 1 130px; min-inline-size: 120px"
-                    placeholder="/regex/ (linear-time)"
+                    placeholder="Match text (regex)"
                     value={tailRegex()}
                     onInput={(e) => setTailRegex(e.currentTarget.value)}
                   />
@@ -1316,16 +866,16 @@ export default function App() {
                         class="btn btn-primary"
                         onClick={startTail}
                       >
-                        Start Live Tail
+                        Start
                       </button>
                     }
                   >
                     <button
                       type="button"
-                      class="btn btn-danger"
+                      class="btn btn-primary"
                       onClick={stopTail}
                     >
-                      Stop Tail
+                      Stop
                     </button>
                   </Show>
                   <button
@@ -1346,7 +896,7 @@ export default function App() {
                       when={tailEvents().length > 0}
                       fallback={
                         <div class="empty">
-                          Wire tap is idle (zero hot-path overhead). Click <strong>Start Live Tail</strong> to stream incoming OTLP / Syslog / HEC events over SSE.
+                          Press Start to watch logs as they arrive. Nothing is captured while this is stopped.
                         </div>
                       }
                     >
@@ -1364,9 +914,9 @@ export default function App() {
                               class={`tail-row tail-row-${sev.tone}`}
                               onClick={() => setSelectedEvent(ev)}
                             >
-                              <span class="muted">{fmtTimestampNs(ev.timestamp_ns)}</span>
-                              <span class={`tag tag-${sev.tone}`}>{sev.label}</span>
-                              <span style="overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-weight: 500">
+                              <span class="tail-time">{fmtTimestampNs(ev.timestamp_ns)}</span>
+                              <span class={`tail-sev tail-chip-${sev.tone}`}>{sev.label}</span>
+                              <span class="tail-service">
                                 {ev.service}
                               </span>
                               <StructuredTailSummary body={ev.body} />
@@ -1381,36 +931,36 @@ export default function App() {
                     <Show
                       when={selectedEvent()}
                       fallback={
-                        <div class="empty">Select any event row to inspect structured fields and raw payload.</div>
+                        <div class="empty">Pick a log to see all of its fields.</div>
                       }
                     >
                       {(ev) => (
                         <>
                           <div class="between">
-                            <span class="panel-title">Event #{ev().seq}</span>
+                            <span class="panel-title">{ev().service}</span>
                             <button
                               type="button"
                               class="btn btn-primary btn-xs"
                               onClick={() => openInWorkbench(ev())}
                             >
-                              Open in Workbench →
+                              Use in Rules
                             </button>
                           </div>
 
                           <div class="kv-grid">
-                            <span class="kv-k">timestamp</span>
+                            <span class="kv-k">Time</span>
                             <span class="kv-v">{fmtDateTimeNs(ev().timestamp_ns)}</span>
-                            <span class="kv-k">signal</span>
+                            <span class="kv-k">Type</span>
                             <span class="kv-v">{ev().signal}</span>
-                            <span class="kv-k">service</span>
+                            <span class="kv-k">Service</span>
                             <span class="kv-v">{ev().service}</span>
-                            <span class="kv-k">severity</span>
+                            <span class="kv-k">Severity</span>
                             <span class="kv-v">
                               <span class={`tag tag-${severityLabel(ev().severity).tone}`}>
                                 {severityLabel(ev().severity).label} ({ev().severity})
                               </span>
                             </span>
-                            <span class="kv-k">raw_bytes</span>
+                            <span class="kv-k">Size</span>
                             <span class="kv-v">{fmtBytes(ev().raw_bytes)}</span>
                             <For each={Object.entries(ev().attributes)}>
                               {([k, v]) => (
@@ -1423,9 +973,6 @@ export default function App() {
                           </div>
 
                           <div>
-                            <div class="muted" style="margin-block-end: 6px">
-                              Structured Payload
-                            </div>
                             <JsonCodeView code={ev().body} copyable />
                           </div>
                         </>
@@ -1497,14 +1044,14 @@ export default function App() {
               <div class="two-col">
                 <section class="panel">
                   <div class="panel-head">
-                    <h2 class="panel-title">Cryptographic Audit Chain</h2>
+                    <h2 class="panel-title">Change log</h2>
                     <Show when={mode() === 'leader'}>
                       <button
                         type="button"
                         class="btn btn-xs"
                         onClick={() => void refreshGovernance()}
                       >
-                        Verify Chain
+                        Check again
                       </button>
                     </Show>
                   </div>
@@ -1513,7 +1060,7 @@ export default function App() {
                       when={auditVerify()}
                       fallback={
                         <span class="muted">
-                          Fleet audit ledger is available when connected to <code>hallow leader</code>.
+                          The change log is kept when machines are managed by <code>hallow leader</code>.
                         </span>
                       }
                     >
@@ -1523,12 +1070,12 @@ export default function App() {
                             <span class={`dot ${v().valid ? 'dot-ok' : 'dot-danger'}`} />
                             <strong style={{ color: v().valid ? 'var(--ok)' : 'var(--danger)' }}>
                               {v().valid
-                                ? `SHA-256 Chain Intact (${v().entries_checked} entries)`
-                                : `Tampering detected at seq #${v().broken_at_seq ?? '?'}`}
+                                ? `No tampering found in ${v().entries_checked} entries`
+                                : `Entry ${v().broken_at_seq ?? '?'} was changed after it was written`}
                             </strong>
                           </div>
                           <div class="kv-grid">
-                            <span class="kv-k">head_hash</span>
+                            <span class="kv-k">Last entry hash (SHA-256)</span>
                             <span class="kv-v row" style="gap: 8px">
                               <span style="word-break: break-all">{v().head_hash}</span>
                               <CopyButton text={() => v().head_hash} label="Copy head SHA-256 hash" />
@@ -1542,7 +1089,7 @@ export default function App() {
 
                 <section class="panel">
                   <div class="panel-head">
-                    <h2 class="panel-title">Access &amp; RBAC Identity</h2>
+                    <h2 class="panel-title">Your access</h2>
                     <div class="row" style="gap: 6px">
                       <Show when={mode() === 'leader'}>
                         <a
@@ -1552,7 +1099,7 @@ export default function App() {
                           class="btn btn-xs"
                           style="text-decoration: none"
                         >
-                          SAML Metadata
+                          SAML metadata
                         </a>
                       </Show>
                       <Show when={whoami()?.saml_enabled}>
@@ -1561,7 +1108,7 @@ export default function App() {
                           class="btn btn-xs btn-primary"
                           style="text-decoration: none"
                         >
-                          SAML SSO Login
+                          Sign in with SSO
                         </a>
                       </Show>
                       <button
@@ -1569,33 +1116,33 @@ export default function App() {
                         class="btn btn-xs"
                         onClick={() => authDialogRef?.showModal()}
                       >
-                        Configure Token
+                        Change token
                       </button>
                     </div>
                   </div>
                   <div class="panel-body">
                     <div class="kv-grid">
-                      <span class="kv-k">subject</span>
+                      <span class="kv-k">Signed in as</span>
                       <span class="kv-v">{whoami()?.subject ?? 'unauthenticated'}</span>
-                      <span class="kv-k">role</span>
+                      <span class="kv-k">Role</span>
                       <span class="kv-v">{whoami()?.role ?? 'none'}</span>
-                      <span class="kv-k">auth</span>
+                      <span class="kv-k">Method</span>
                       <span class="kv-v">{whoami()?.auth_method ?? '—'}</span>
-                      <span class="kv-k">groups</span>
+                      <span class="kv-k">Groups</span>
                       <span class="kv-v">{whoami()?.groups.join(', ') ?? '—'}</span>
-                      <span class="kv-k">providers</span>
+                      <span class="kv-k">Sign-in options</span>
                       <span class="kv-v row" style="gap: 5px; flex-wrap: wrap">
                         <span class={`tag ${whoami()?.saml_enabled ? 'tag-ok' : ''}`}>
-                          SAML 2.0 {whoami()?.saml_enabled ? 'On' : 'Off'}
+                          SAML {whoami()?.saml_enabled ? 'on' : 'off'}
                         </span>
                         <span class={`tag ${whoami()?.mtls_enabled ? 'tag-ok' : ''}`}>
-                          mTLS RBAC {whoami()?.mtls_enabled ? 'On' : 'Off'}
+                          mTLS {whoami()?.mtls_enabled ? 'on' : 'off'}
                         </span>
                         <span class={`tag ${whoami()?.jwt_enabled ? 'tag-ok' : ''}`}>
-                          OIDC/JWT {whoami()?.jwt_enabled ? 'On' : 'Off'}
+                          OIDC {whoami()?.jwt_enabled ? 'on' : 'off'}
                         </span>
                       </span>
-                      <span class="kv-k">crypto</span>
+                      <span class="kv-k">Encryption library</span>
                       <span class="kv-v">
                         <span class="tag tag-info">
                           {whoami()?.crypto_provider ?? 'ring'}
@@ -1615,8 +1162,8 @@ export default function App() {
                     <input
                       id="aud-actor"
                       class="input mono"
-                      style="min-inline-size: 200px"
-                      placeholder="actor (e.g. local-admin)"
+                      style="inline-size: 290px"
+                      placeholder="Person, for example local-admin"
                       value={auditActor()}
                       onInput={(e) => setAuditActor(e.currentTarget.value)}
                     />
@@ -1626,8 +1173,8 @@ export default function App() {
                     <input
                       id="aud-act"
                       class="input mono"
-                      style="min-inline-size: 220px"
-                      placeholder="action (e.g. bundle.deploy)"
+                      style="inline-size: 310px"
+                      placeholder="Action, for example bundle.deploy"
                       value={auditAction()}
                       onInput={(e) => setAuditAction(e.currentTarget.value)}
                     />
@@ -1643,14 +1190,14 @@ export default function App() {
                     <table>
                       <thead>
                         <tr>
-                          <th scope="col">Seq</th>
+                          <th scope="col">#</th>
                           <th scope="col">Time (UTC)</th>
-                          <th scope="col">Actor</th>
+                          <th scope="col">Person</th>
                           <th scope="col">Role</th>
                           <th scope="col">Action</th>
-                          <th scope="col">Resource</th>
+                          <th scope="col">On</th>
                           <th scope="col">Details</th>
-                          <th scope="col">SHA-256</th>
+                          <th scope="col">Hash</th>
                         </tr>
                       </thead>
                       <tbody>
@@ -1659,7 +1206,7 @@ export default function App() {
                           fallback={
                             <tr>
                               <td colspan="8" class="empty">
-                                No audit entries recorded yet.
+                                No changes recorded yet.
                               </td>
                             </tr>
                           }
@@ -1668,17 +1215,17 @@ export default function App() {
                             {(e) => (
                               <tr>
                                 <th scope="row" class="num">
-                                  #{e.seq}
+                                  {e.seq}
                                 </th>
                                 <td class="num muted" title={fmtDateTimeNs(e.timestamp_ns)}>
                                   {fmtTimestampNs(e.timestamp_ns)}
                                 </td>
                                 <td class="num">{e.actor}</td>
                                 <td>
-                                  <span class="tag">{e.role}</span>
+                                  {e.role}
                                 </td>
                                 <td>
-                                  <span class="tag tag-info">{e.action}</span>
+                                  {e.action}
                                 </td>
                                 <td class="num">{e.resource}</td>
                                 <td class="mono-trunc" style="max-inline-size: 180px">{e.details}</td>
@@ -1726,14 +1273,14 @@ export default function App() {
       >
         <form onSubmit={submitAuthToken}>
           <h1 id="dlg-auth-title" class="dlg-head">
-            API Token / OIDC JWT
+            Access token
           </h1>
           <div class="dlg-body">
             <p class="muted">
-              Enter a static Bearer token, OIDC JWT (<code>HS256</code> / <code>RS256</code>), or SAML 2.0 session JWT. Stored in sessionStorage only.
+              Paste a bearer token or a JWT. It stays in this browser tab and is cleared when you close it.
             </p>
             <div class="field">
-              <label for="auth-tok">Bearer Token</label>
+              <label for="auth-tok">Token</label>
               <input
                 id="auth-tok"
                 class="input mono"
@@ -1749,7 +1296,7 @@ export default function App() {
               Cancel
             </button>
             <button type="submit" class="btn btn-primary">
-              Apply Token
+              Save token
             </button>
           </div>
         </form>
@@ -1762,11 +1309,11 @@ export default function App() {
       >
         <form onSubmit={(e) => void submitDlqReplay(e)}>
           <h1 id="dlg-dlq-title" class="dlg-head">
-            Replay Dead-Letter Queue
+            Send saved logs again
           </h1>
           <div class="dlg-body">
             <div class="field">
-              <label for="dlq-d">Destination Name (optional)</label>
+              <label for="dlq-d">Destination (optional)</label>
               <input
                 id="dlq-d"
                 class="input mono"
@@ -1777,7 +1324,7 @@ export default function App() {
             </div>
             <Show when={mode() === 'leader'}>
               <div class="field">
-                <label for="dlq-w">Worker ID (optional)</label>
+                <label for="dlq-w">Machine (optional)</label>
                 <input
                   id="dlq-w"
                   class="input mono"
@@ -1793,7 +1340,7 @@ export default function App() {
               Cancel
             </button>
             <button type="submit" class="btn btn-primary" disabled={busy()}>
-              {busy() ? 'Replaying…' : 'Run DLQ Replay'}
+              {busy() ? 'Sending…' : 'Send again'}
             </button>
           </div>
         </form>
@@ -1806,11 +1353,11 @@ export default function App() {
       >
         <form onSubmit={(e) => void submitColdReplay(e)}>
           <h1 id="dlg-cold-title" class="dlg-head">
-            Cold Parquet / NDJSON Replay
+            Send stored logs to a tool
           </h1>
           <div class="dlg-body">
             <div class="field">
-              <label for="cr-src">Archive URI (file://, s3://, gs://, az://)</label>
+              <label for="cr-src">Where the logs are stored (file, s3, gs or az address)</label>
               <input
                 id="cr-src"
                 class="input mono"
@@ -1821,7 +1368,7 @@ export default function App() {
             </div>
             <div class="two-col">
               <div class="field">
-                <label for="cr-kind">Target Connector</label>
+                <label for="cr-kind">Send to</label>
                 <select
                   id="cr-kind"
                   class="select"
@@ -1842,7 +1389,7 @@ export default function App() {
                 </select>
               </div>
               <div class="field">
-                <label for="cr-ep">Endpoint URL</label>
+                <label for="cr-ep">Address</label>
                 <input
                   id="cr-ep"
                   class="input mono"
@@ -1854,7 +1401,7 @@ export default function App() {
             </div>
             <div class="two-col">
               <div class="field">
-                <label for="cr-svc">Service Filter</label>
+                <label for="cr-svc">Service (optional)</label>
                 <input
                   id="cr-svc"
                   class="input mono"
@@ -1864,7 +1411,7 @@ export default function App() {
                 />
               </div>
               <div class="field">
-                <label for="cr-sev">Min Severity (0–24)</label>
+                <label for="cr-sev">Lowest severity (0 to 24)</label>
                 <input
                   id="cr-sev"
                   class="input mono"
@@ -1882,7 +1429,7 @@ export default function App() {
               Cancel
             </button>
             <button type="submit" class="btn btn-primary" disabled={busy()}>
-              {busy() ? 'Replaying…' : 'Start Replay'}
+              {busy() ? 'Sending…' : 'Send'}
             </button>
           </div>
         </form>

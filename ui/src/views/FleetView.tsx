@@ -1,4 +1,4 @@
-import { For, Show, createEffect, createSignal, onCleanup, onMount } from 'solid-js';
+import { For, Show, createEffect, createSignal, onCleanup, onMount, untrack } from 'solid-js';
 import {
   apiFetch,
   fmtAgeMs,
@@ -65,13 +65,13 @@ function remoteConfigBadge(status: OpAmpAgentRow['remote_config_status']): {
 } {
   switch (status) {
     case 'applied':
-      return { cls: 'tag tag-ok', label: 'APPLIED' };
+      return { cls: 'tag tag-ok', label: 'Applied' };
     case 'applying':
-      return { cls: 'tag tag-warn', label: 'APPLYING' };
+      return { cls: 'tag tag-warn', label: 'Applying' };
     case 'failed':
-      return { cls: 'tag tag-danger', label: 'FAILED' };
+      return { cls: 'tag tag-danger', label: 'Failed' };
     default:
-      return { cls: 'tag', label: 'UNSET' };
+      return { cls: 'tag', label: 'Not set' };
   }
 }
 
@@ -89,7 +89,7 @@ export default function FleetView(props: FleetViewProps) {
 
   const [newGroupName, setNewGroupName] = createSignal('');
   const [newGroupDesc, setNewGroupDesc] = createSignal('');
-  const [bundleDesc, setBundleDesc] = createSignal('Enable PII mask + log fold');
+  const [bundleDesc, setBundleDesc] = createSignal('Hide personal data and fold repeats');
   const [bundleToml, setBundleToml] = createSignal(DEFAULT_BUNDLE_TOML);
 
   let groupDialogRef: HTMLDialogElement | undefined;
@@ -125,7 +125,7 @@ export default function FleetView(props: FleetViewProps) {
       if (cur) {
         setSelectedGroup(cur.name);
         const latest = cur.bundles[cur.bundles.length - 1]?.version ?? 0;
-        if (latest > 0) setDeployVer(latest);
+        if (latest > 0 && !cur.bundles.some((b) => b.version === deployVer())) setDeployVer(latest);
       }
     } catch (e) {
       props.onNotify(e instanceof Error ? e.message : String(e), true);
@@ -142,10 +142,14 @@ export default function FleetView(props: FleetViewProps) {
     }
   }
 
+  createEffect(() => {
+    if (props.mode() === 'leader') void untrack(refresh);
+  });
+
   onMount(() => {
-    void refresh();
     const timer = window.setInterval(() => {
-      void refreshOpAmpOnly();
+      if (fleetTab() === 'opamp') void refreshOpAmpOnly();
+      else void refresh();
     }, 5000);
     onCleanup(() => window.clearInterval(timer));
   });
@@ -193,7 +197,7 @@ export default function FleetView(props: FleetViewProps) {
       setSelectedGroup(name);
       setNewGroupName('');
       setNewGroupDesc('');
-      props.onNotify(`Created worker group "${name}"`);
+      props.onNotify(`Created group "${name}"`);
       await refresh();
     } catch (err) {
       props.onNotify(err instanceof Error ? err.message : String(err), true);
@@ -219,7 +223,7 @@ export default function FleetView(props: FleetViewProps) {
       );
       bundleDialogRef?.close();
       setDeployVer(res.version);
-      props.onNotify(`Signed ${g}@v${res.version} (${res.sha256.slice(0, 10)})`);
+      props.onNotify(`Saved ${g} version ${res.version}`);
       await refresh();
     } catch (err) {
       props.onNotify(err instanceof Error ? err.message : String(err), true);
@@ -239,8 +243,8 @@ export default function FleetView(props: FleetViewProps) {
       });
       props.onNotify(
         pct === 100
-          ? `Promoted ${g}@v${ver} to 100%`
-          : `Canary ${pct}% active for ${g}@v${ver}`,
+          ? `Version ${ver} is on every machine in ${g}`
+          : `Version ${ver} is on ${pct}% of ${g}`,
       );
       await refresh();
     } catch (err) {
@@ -295,8 +299,8 @@ export default function FleetView(props: FleetViewProps) {
       setGitops(res);
       props.onNotify(
         res.state === 'in_sync'
-          ? `GitOps in sync (${res.group}@v${res.active_version})`
-          : `GitOps state: ${res.state} (${res.remote_content_sha256.slice(0, 10)})`,
+          ? `Git matches version ${res.active_version} of ${res.group}`
+          : `Git status: ${res.state}`,
       );
       await refresh();
     } catch (err) {
@@ -320,7 +324,7 @@ export default function FleetView(props: FleetViewProps) {
       });
       setGitops(res);
       props.onNotify(
-        `Pushed ${res.group}@v${res.active_version} to ${res.provider}${res.repo ? ` (${res.repo})` : ''}`,
+        `Pushed ${res.group} version ${res.active_version} to ${res.provider}${res.repo ? ` (${res.repo})` : ''}`,
       );
       await refresh();
     } catch (err) {
@@ -331,11 +335,11 @@ export default function FleetView(props: FleetViewProps) {
   }
 
   function gitOpsBadge(st: GitOpsStatus): { cls: string; text: string } {
-    if (!st.enabled || st.state === 'disabled') return { cls: 'tag', text: '○ Disabled' };
-    if (st.state === 'in_sync') return { cls: 'tag tag-ok', text: '● In Sync' };
-    if (st.state === 'drifted') return { cls: 'tag tag-warn', text: '▲ Drifted' };
-    if (st.state === 'error') return { cls: 'tag tag-danger', text: '✕ Error' };
-    return { cls: 'tag tag-info', text: `○ ${st.state || 'Idle'}` };
+    if (!st.enabled || st.state === 'disabled') return { cls: 'tag', text: 'Off' };
+    if (st.state === 'in_sync') return { cls: 'tag tag-ok', text: 'Matches Git' };
+    if (st.state === 'drifted') return { cls: 'tag tag-warn', text: 'Different from Git' };
+    if (st.state === 'error') return { cls: 'tag tag-danger', text: 'Error' };
+    return { cls: 'tag tag-info', text: `${st.state || 'Idle'}` };
   }
 
   return (
@@ -345,7 +349,7 @@ export default function FleetView(props: FleetViewProps) {
         fallback={
           <div class="panel">
             <div class="empty">
-              Standalone worker mode. Run <code>hallow leader --bind 0.0.0.0:9095</code> to coordinate multi-node worker groups, OpenTelemetry OpAMP Collectors, HMAC-signed bundles, and progressive canary rollouts.
+              This machine runs on its own. To manage several machines from one place, start <code>hallow leader --bind 0.0.0.0:9095</code>.
             </div>
           </div>
         }
@@ -368,7 +372,7 @@ export default function FleetView(props: FleetViewProps) {
             tabindex={fleetTab() === 'workers' ? 0 : -1}
             onClick={() => setFleetTab('workers')}
           >
-            <span>Hallow Workers</span>
+            <span>Machines</span>
             <span class="nav-tab-badge">{workers().length}</span>
           </button>
           <button
@@ -385,7 +389,7 @@ export default function FleetView(props: FleetViewProps) {
               void refreshOpAmpOnly();
             }}
           >
-            <span>OpAMP Collectors</span>
+            <span>OpenTelemetry collectors</span>
             <span class="nav-tab-badge">{opampAgents().length}</span>
           </button>
         </div>
@@ -403,7 +407,7 @@ export default function FleetView(props: FleetViewProps) {
               <div class="panel-head">
                 <div class="row">
                   <label for="fleet-group-select" class="sr-only">
-                    Worker Group
+                    Group
                   </label>
                   <select
                     id="fleet-group-select"
@@ -412,12 +416,13 @@ export default function FleetView(props: FleetViewProps) {
                     onChange={(e) => {
                       setSelectedGroup(e.currentTarget.value);
                       setDiffText('');
+                      void refresh();
                     }}
                   >
                     <For each={groups()}>
                       {(g) => (
                         <option value={g.name}>
-                          {g.name} ({g.worker_count} workers)
+                          {g.name} ({g.worker_count} {g.worker_count === 1 ? 'machine' : 'machines'})
                         </option>
                       )}
                     </For>
@@ -426,14 +431,14 @@ export default function FleetView(props: FleetViewProps) {
                   <Show when={activeGroup()}>
                     {(grp) => (
                       <>
-                        <span class="tag tag-ok">Active v{grp().active_version}</span>
+                        <span class="tag">{grp().active_version > 0 ? `Version ${grp().active_version}` : 'No version sent yet'}</span>
                         <Show when={grp().canary_version > 0}>
-                          <span class="tag tag-warn">
-                            Canary v{grp().canary_version} · {grp().canary_pct}%
+                          <span class="tag">
+                            Version {grp().canary_version} on {grp().canary_pct}%
                           </span>
                         </Show>
                         <Show when={grp().previous_version > 0}>
-                          <span class="tag">Prev v{grp().previous_version}</span>
+                          <span class="tag">Before: version {grp().previous_version}</span>
                         </Show>
                       </>
                     )}
@@ -449,14 +454,14 @@ export default function FleetView(props: FleetViewProps) {
                     class="btn"
                     onClick={() => groupDialogRef?.showModal()}
                   >
-                    New Group
+                    New group
                   </button>
                   <button
                     type="button"
                     class="btn btn-primary"
                     onClick={() => bundleDialogRef?.showModal()}
                   >
-                    Upload Bundle
+                    New version
                   </button>
                 </div>
               </div>
@@ -467,7 +472,7 @@ export default function FleetView(props: FleetViewProps) {
                     <div class="between">
                       <div class="row">
                         <label for="target-bundle-select" class="muted">
-                          Target
+                          Version
                         </label>
                         <select
                           id="target-bundle-select"
@@ -477,21 +482,21 @@ export default function FleetView(props: FleetViewProps) {
                         >
                           <Show
                             when={grp().bundles.length > 0}
-                            fallback={<option value={0}>No bundles uploaded</option>}
+                            fallback={<option value={0}>No versions yet</option>}
                           >
                             <For each={grp().bundles}>
                               {(b) => (
                                 <option value={b.version}>
-                                  v{b.version} — {b.description || b.sha256.slice(0, 8)}
-                                  {b.signed ? ' [HMAC]' : ''}
+                                  Version {b.version}: {b.description || b.sha256.slice(0, 8)}
+                                  {b.signed ? ' (signed)' : ''}
                                 </option>
                               )}
                             </For>
                           </Show>
                         </select>
 
-                        <span class="muted">Rollout:</span>
-                        <div class="segmented" role="group" aria-label="Canary rollout percentage">
+                        <span class="muted">Send to</span>
+                        <div class="segmented" role="group" aria-label="Share of machines">
                           <For each={CANARY_STEPS}>
                             {(pct) => (
                               <button
@@ -503,7 +508,7 @@ export default function FleetView(props: FleetViewProps) {
                                 }
                                 onClick={() => void deployPct(pct)}
                               >
-                                {pct === 100 ? 'Promote 100%' : `${pct}%`}
+                                {pct === 100 ? 'All machines' : `${pct}%`}
                               </button>
                             )}
                           </For>
@@ -517,17 +522,17 @@ export default function FleetView(props: FleetViewProps) {
                           disabled={grp().bundles.length === 0}
                           onClick={() => void loadDiff()}
                         >
-                          Diff vs Active
+                          Compare
                         </button>
                         <button
                           type="button"
-                          class="btn btn-danger"
+                          class="btn"
                           disabled={
                             busy() || (grp().canary_version === 0 && grp().previous_version === 0)
                           }
                           onClick={() => void rollbackGroup()}
                         >
-                          Rollback
+                          Back to the last version
                         </button>
                       </div>
                     </div>
@@ -540,7 +545,7 @@ export default function FleetView(props: FleetViewProps) {
               </Show>
             </section>
 
-            {/* GitOps Bundle Sync Bar */}
+            {/* Git Bar */}
             <Show when={gitops()}>
               {(st) => {
                 const badge = () => gitOpsBadge(st());
@@ -548,7 +553,7 @@ export default function FleetView(props: FleetViewProps) {
                   <section class="panel">
                     <div class="panel-head">
                       <div class="row">
-                        <h2 class="panel-title">GitOps Bundle Sync</h2>
+                        <h2 class="panel-title">Git</h2>
                         <span class={badge().cls} role="status" aria-live="polite">
                           {badge().text}
                         </span>
@@ -556,23 +561,23 @@ export default function FleetView(props: FleetViewProps) {
                           when={st().enabled}
                           fallback={
                             <span class="muted">
-                              Configure <code>[gitops]</code> in <code>leader.toml</code> to sync policy bundles via GitHub, GitLab, or HTTPS.
+                              Add a <code>[gitops]</code> section to <code>leader.toml</code> to keep rules in GitHub or GitLab.
                             </span>
                           }
                         >
                           <span class="tag">{st().provider}</span>
                           <Show when={st().repo}>
                             <span class="num muted">
-                              {st().repo}@{st().branch}
+                              {st().repo}, branch {st().branch}
                             </span>
                           </Show>
                           <Show when={st().remote_blob_sha}>
                             <span class="tag mono" title={st().remote_blob_sha}>
-                              sha {st().remote_blob_sha.slice(0, 8)}
+                              {st().remote_blob_sha.slice(0, 8)}
                             </span>
                           </Show>
                           <Show when={st().last_sync_ns > 0}>
-                            <span class="muted" style="font-size: 11.5px">
+                            <span class="muted">
                               Last sync {fmtDateTimeNs(st().last_sync_ns)}
                             </span>
                           </Show>
@@ -586,7 +591,7 @@ export default function FleetView(props: FleetViewProps) {
                           disabled={!st().enabled || gitopsBusy()}
                           onClick={() => void runGitOpsSync(false)}
                         >
-                          {gitopsBusy() ? 'Syncing…' : 'Check Drift'}
+                          {gitopsBusy() ? 'Checking…' : 'Compare with Git'}
                         </button>
                         <button
                           type="button"
@@ -594,7 +599,7 @@ export default function FleetView(props: FleetViewProps) {
                           disabled={!st().enabled || gitopsBusy()}
                           onClick={() => void runGitOpsSync(true)}
                         >
-                          Sync &amp; Deploy
+                          Deploy from Git
                         </button>
                         <button
                           type="button"
@@ -606,7 +611,7 @@ export default function FleetView(props: FleetViewProps) {
                           }
                           onClick={() => void runGitOpsPush()}
                         >
-                          Push Bundle
+                          Push to Git
                         </button>
                       </div>
                     </div>
@@ -626,9 +631,8 @@ export default function FleetView(props: FleetViewProps) {
             <section class="panel">
               <div class="panel-head">
                 <h2 id="workers-table-heading" class="panel-title">
-                  Worker Fleet ({workers().length})
+                  Machines
                 </h2>
-                <span class="muted">Live heartbeats &amp; bundle convergence</span>
               </div>
               <div
                 tabindex="0"
@@ -639,14 +643,14 @@ export default function FleetView(props: FleetViewProps) {
                 <table>
                   <thead>
                     <tr>
-                      <th scope="col">Worker ID</th>
+                      <th scope="col">Name</th>
                       <th scope="col">Group</th>
-                      <th scope="col">State</th>
-                      <th scope="col">Bundle Convergence</th>
-                      <th scope="col">Ingested</th>
-                      <th scope="col">PII Masked</th>
-                      <th scope="col">Shards</th>
-                      <th scope="col">Heartbeat</th>
+                      <th scope="col">Status</th>
+                      <th scope="col">Rules version</th>
+                      <th scope="col">Received</th>
+                      <th scope="col">Values hidden</th>
+                      <th scope="col">Cores</th>
+                      <th scope="col">Last seen</th>
                     </tr>
                   </thead>
                   <tbody>
@@ -655,7 +659,7 @@ export default function FleetView(props: FleetViewProps) {
                       fallback={
                         <tr>
                           <td colspan="8" class="empty">
-                            No workers attached. Configure <code>[control_plane] enabled = true</code> on worker nodes.
+                            No machine has reported in yet. Add <code>[control_plane] enabled = true</code> to its config.
                           </td>
                         </tr>
                       }
@@ -669,22 +673,26 @@ export default function FleetView(props: FleetViewProps) {
                                 {w.worker_id}
                               </th>
                               <td>
-                                <span class="tag">{w.group}</span>
+                                {w.group}
                               </td>
                               <td>
                                 <span class="row-nowrap">
                                   <span
                                     class={`dot ${w.status === 'healthy' ? 'dot-ok' : 'dot-danger'}`}
                                   />
-                                  <span>{w.status}</span>
+                                  <span>{w.status === 'healthy' ? 'Healthy' : 'Not reporting'}</span>
                                 </span>
                               </td>
                               <td class="num">
-                                <span class={synced ? 'tag tag-ok' : 'tag tag-warn'}>
-                                  v{w.applied_version} → v{w.target_version}
+                                <span class="tag">
+                                  {w.target_version === 0
+                                    ? 'Local file'
+                                    : synced
+                                      ? `Version ${w.applied_version}`
+                                      : `Version ${w.applied_version}, moving to ${w.target_version}`}
                                 </span>{' '}
                                 <Show when={w.canary_assigned}>
-                                  <span class="tag tag-warn">canary</span>
+                                  <span class="tag">Trial</span>
                                 </Show>
                               </td>
                               <td class="num">
@@ -717,12 +725,11 @@ export default function FleetView(props: FleetViewProps) {
               <div class="panel-head">
                 <div class="row">
                   <h2 id="opamp-table-heading" class="panel-title">
-                    OpenTelemetry OpAMP Collectors ({opampAgents().length})
+                    OpenTelemetry collectors
                   </h2>
-                  <span class="tag tag-info">POST /v1/opamp</span>
                 </div>
                 <div class="row">
-                  <span class="muted">Auto-polled every 5s via GET /api/v1/opamp/agents</span>
+                  <span class="muted">Updated every 5 seconds</span>
                   <button
                     type="button"
                     class="btn btn-xs"
@@ -738,9 +745,9 @@ export default function FleetView(props: FleetViewProps) {
                 fallback={
                   <div class="opamp-empty">
                     <div>
-                      <strong>No OpenTelemetry Collectors connected via OpAMP yet</strong>
+                      <strong>No collectors connected yet</strong>
                       <p class="muted" style="margin-block-start: 4px">
-                        Point any OpenTelemetry Collector <code>opamp</code> extension or supervisor at this Leader HTTP endpoint to report health, effective config, and receive remote configuration pushes.
+                        Point the <code>opamp</code> extension of your OpenTelemetry Collector at this address to see its health and send it config from here.
                       </p>
                     </div>
                     <div class="opamp-endpoint-box">
@@ -774,13 +781,13 @@ export default function FleetView(props: FleetViewProps) {
                   <table>
                     <thead>
                       <tr>
-                        <th scope="col">Instance UID</th>
-                        <th scope="col">Agent Description</th>
+                        <th scope="col">ID</th>
+                        <th scope="col">Name</th>
                         <th scope="col">Health</th>
-                        <th scope="col">Remote Config</th>
-                        <th scope="col">Effective Config Hash</th>
-                        <th scope="col">Capabilities</th>
-                        <th scope="col">Last Seen</th>
+                        <th scope="col">Config</th>
+                        <th scope="col">Running config</th>
+                        <th scope="col">Can do</th>
+                        <th scope="col">Last seen</th>
                       </tr>
                     </thead>
                     <tbody>
@@ -819,7 +826,7 @@ export default function FleetView(props: FleetViewProps) {
                                   </div>
                                   <span class="conn-cell-sub num">
                                     {[agent.host_name, osArch()].filter(Boolean).join(' · ') ||
-                                      'Awaiting agent_description'}
+                                      'No name yet'}
                                   </span>
                                 </div>
                               </td>
@@ -930,11 +937,11 @@ export default function FleetView(props: FleetViewProps) {
       >
         <form onSubmit={(e) => void createGroup(e)}>
           <h1 id="dlg-group-title" class="dlg-head">
-            New Worker Group
+            New group
           </h1>
           <div class="dlg-body">
             <div class="field">
-              <label for="ng-name">Group Name</label>
+              <label for="ng-name">Name</label>
               <input
                 id="ng-name"
                 class="input mono"
@@ -949,7 +956,7 @@ export default function FleetView(props: FleetViewProps) {
               <input
                 id="ng-desc"
                 class="input"
-                placeholder="Production US-East telemetry tier"
+                placeholder="Production, Montreal"
                 value={newGroupDesc()}
                 onInput={(e) => setNewGroupDesc(e.currentTarget.value)}
               />
@@ -965,7 +972,7 @@ export default function FleetView(props: FleetViewProps) {
               Cancel
             </button>
             <button type="submit" class="btn btn-primary" disabled={busy()}>
-              Create Group
+              Create
             </button>
           </div>
         </form>
@@ -978,11 +985,11 @@ export default function FleetView(props: FleetViewProps) {
       >
         <form onSubmit={(e) => void uploadBundle(e)}>
           <h1 id="dlg-bundle-title" class="dlg-head">
-            Upload Signed Policy Bundle ({selectedGroup()})
+            New version for {selectedGroup()}
           </h1>
           <div class="dlg-body">
             <div class="field">
-              <label for="ub-desc">Release Note</label>
+              <label for="ub-desc">What changed</label>
               <input
                 id="ub-desc"
                 class="input"
@@ -992,7 +999,7 @@ export default function FleetView(props: FleetViewProps) {
               />
             </div>
             <div class="field">
-              <label for="ub-toml">Hallow Policy TOML</label>
+              <label for="ub-toml">Rules (TOML)</label>
               <textarea
                 id="ub-toml"
                 class="textarea mono"
@@ -1013,7 +1020,7 @@ export default function FleetView(props: FleetViewProps) {
               Cancel
             </button>
             <button type="submit" class="btn btn-primary" disabled={busy()}>
-              Validate &amp; Sign
+              Check and save
             </button>
           </div>
         </form>

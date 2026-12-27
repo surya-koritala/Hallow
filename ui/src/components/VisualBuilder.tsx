@@ -106,10 +106,10 @@ export interface VisualBuilderProps {
 // ============================================================================
 
 const PII_ACTIONS: ReadonlyArray<{ value: PiiAction; label: string }> = [
-  { value: 'mask', label: 'Mask' },
-  { value: 'sha256_hash', label: 'SHA-256 Hash' },
-  { value: 'ff1_encrypt', label: 'FF1 Encrypt' },
-  { value: 'drop_field', label: 'Drop Field' },
+  { value: 'mask', label: 'Black out' },
+  { value: 'sha256_hash', label: 'Replace with a hash' },
+  { value: 'ff1_encrypt', label: 'Encrypt' },
+  { value: 'drop_field', label: 'Remove the field' },
 ];
 
 type PiiDetectorKey =
@@ -122,10 +122,10 @@ type PiiDetectorKey =
 
 const PII_DETECTORS: ReadonlyArray<{ key: PiiDetectorKey; label: string }> = [
   { key: 'detect_email', label: 'Email' },
-  { key: 'detect_ssn', label: 'SSN' },
-  { key: 'detect_credit_card', label: 'Credit Card' },
-  { key: 'detect_jwt', label: 'JWT' },
-  { key: 'detect_ipv4', label: 'IPv4' },
+  { key: 'detect_ssn', label: 'US social security' },
+  { key: 'detect_credit_card', label: 'Credit card' },
+  { key: 'detect_jwt', label: 'Login token' },
+  { key: 'detect_ipv4', label: 'IP address' },
   { key: 'detect_phone', label: 'Phone' },
 ];
 
@@ -150,33 +150,33 @@ const CORE_STEP_TYPES: ReadonlyArray<{
   label: string;
   group: string;
 }> = [
-  { value: 'parse_json', label: 'parse_json — Parse JSON', group: 'Parse' },
-  { value: 'parse_kv', label: 'parse_kv — Parse logfmt / KV', group: 'Parse' },
-  { value: 'parse_syslog', label: 'parse_syslog — Parse Syslog', group: 'Parse' },
-  { value: 'parse_csv', label: 'parse_csv — Parse CSV', group: 'Parse' },
-  { value: 'filter', label: 'filter — Conditional Gate', group: 'Route & Drop' },
-  { value: 'sample', label: 'sample — 1-in-N Hash Sample', group: 'Route & Drop' },
-  { value: 'drop_event', label: 'drop_event — Drop Event', group: 'Route & Drop' },
-  { value: 'drop_fields', label: 'drop_fields — Drop Fields', group: 'Shape' },
-  { value: 'keep_fields', label: 'keep_fields — Keep Only Fields', group: 'Shape' },
-  { value: 'rename', label: 'rename — Rename Field', group: 'Shape' },
-  { value: 'copy_field', label: 'copy_field — Copy Field', group: 'Shape' },
-  { value: 'set', label: 'set — Set Field Value', group: 'Shape' },
-  { value: 'eval', label: 'eval — Hallow-QL Expression', group: 'Shape' },
-  { value: 'unwind', label: 'unwind — Unwind JSON Array', group: 'Shape' },
-  { value: 'window_aggregate', label: 'window_aggregate — Tumbling Rollup', group: 'Aggregate' },
-  { value: 'correlate', label: 'correlate — Session Correlator', group: 'Aggregate' },
-  { value: 'redact_pii', label: 'redact_pii — Run PII Firewall', group: 'Comply' },
-  { value: 'normalize_schema', label: 'normalize_schema — OCSF / ECS / CIM', group: 'Comply' },
-  { value: 'enrich_k8s', label: 'enrich_k8s — Kubernetes Pod Metadata', group: 'Enrich' },
-  { value: 'enrich_cloud_meta', label: 'enrich_cloud_meta — Cloud Instance Meta', group: 'Enrich' },
-  { value: 'enrich_redis', label: 'enrich_redis — Redis External Cache', group: 'Enrich' },
-  { value: 'enrich_http', label: 'enrich_http — HTTP JSON External Cache', group: 'Enrich' },
-  { value: 'serialize_json', label: 'serialize_json — Serialize JSON', group: 'Encode' },
-  { value: 'serialize_kv', label: 'serialize_kv — Serialize logfmt', group: 'Encode' },
+  { value: 'parse_json', label: 'Read JSON', group: 'Read' },
+  { value: 'parse_kv', label: 'Read key=value', group: 'Read' },
+  { value: 'parse_syslog', label: 'Read syslog', group: 'Read' },
+  { value: 'parse_csv', label: 'Read CSV', group: 'Read' },
+  { value: 'filter', label: 'Keep or drop by condition', group: 'Keep or drop' },
+  { value: 'sample', label: '1-in-N hash sample', group: 'Keep or drop' },
+  { value: 'drop_event', label: 'Drop the log', group: 'Keep or drop' },
+  { value: 'drop_fields', label: 'Drop fields', group: 'Change' },
+  { value: 'keep_fields', label: 'Keep only these fields', group: 'Change' },
+  { value: 'rename', label: 'Rename field', group: 'Change' },
+  { value: 'copy_field', label: 'Copy field', group: 'Change' },
+  { value: 'set', label: 'Set field value', group: 'Change' },
+  { value: 'eval', label: 'Compute a field', group: 'Change' },
+  { value: 'unwind', label: 'Split a JSON list', group: 'Change' },
+  { value: 'window_aggregate', label: 'Summarise over time', group: 'Combine' },
+  { value: 'correlate', label: 'Join related logs', group: 'Combine' },
+  { value: 'redact_pii', label: 'Hide personal data', group: 'Protect' },
+  { value: 'normalize_schema', label: 'Convert to a security format', group: 'Protect' },
+  { value: 'enrich_k8s', label: 'Add Kubernetes details', group: 'Add details' },
+  { value: 'enrich_cloud_meta', label: 'Add cloud details', group: 'Add details' },
+  { value: 'enrich_redis', label: 'Look up in Redis', group: 'Add details' },
+  { value: 'enrich_http', label: 'Look up over HTTP', group: 'Add details' },
+  { value: 'serialize_json', label: 'Write as JSON', group: 'Write' },
+  { value: 'serialize_kv', label: 'Write as key=value', group: 'Write' },
 ];
 
-const CORE_STEP_GROUPS = ['Parse', 'Route & Drop', 'Shape', 'Aggregate', 'Comply', 'Enrich', 'Encode'] as const;
+const CORE_STEP_GROUPS = ['Read', 'Keep or drop', 'Change', 'Combine', 'Protect', 'Add details', 'Write'] as const;
 const CORE_STEP_SET = new Set(CORE_STEP_TYPES.map((s) => s.value));
 
 const KNOWN_PII_KEYS = new Set([
@@ -1666,8 +1666,7 @@ export default function VisualBuilder(props: VisualBuilderProps) {
         {(err) => (
           <div class="vb-error" role="alert">
             <span>
-              Unable to parse current TOML: <strong>{err()}</strong>. Fix syntax in Policy TOML or
-              start from a clean builder state.
+              These rules have a mistake: <strong>{err()}</strong>. Fix it in the TOML tab, or start over.
             </span>
             <button
               type="button"
@@ -1688,7 +1687,7 @@ export default function VisualBuilder(props: VisualBuilderProps) {
                 })
               }
             >
-              Reset Builder
+              Start over
             </button>
           </div>
         )}
@@ -1699,16 +1698,15 @@ export default function VisualBuilder(props: VisualBuilderProps) {
         <div class="panel-head">
           <div class="row">
             <span class={`dot ${model().pii.enabled ? 'dot-ok' : 'dot-muted'}`} />
-            <span class="panel-title">Compliance &amp; Folding</span>
+            <span class="panel-title">Everywhere</span>
           </div>
           <div class="row">
-            <span class="muted">Live TOML sync</span>
             <button
               type="button"
               class="btn btn-xs btn-primary"
               onClick={() => props.onRunPreview()}
             >
-              Run Preview
+              Preview
             </button>
           </div>
         </div>
@@ -1723,11 +1721,11 @@ export default function VisualBuilder(props: VisualBuilderProps) {
                   checked={model().pii.enabled}
                   onChange={(e) => updatePii({ enabled: e.currentTarget.checked })}
                 />
-                <span>PII Firewall</span>
+                <span>Hide personal data</span>
               </label>
 
               <label for="vb-pii-action" class="sr-only">
-                Default PII action
+                How to hide it
               </label>
               <select
                 id="vb-pii-action"
@@ -1743,7 +1741,7 @@ export default function VisualBuilder(props: VisualBuilderProps) {
               </select>
             </div>
 
-            <div class="row" role="group" aria-label="PII detectors">
+            <div class="row" role="group" aria-label="What to hide">
               <For each={PII_DETECTORS}>
                 {(det) => (
                   <button
@@ -1768,11 +1766,11 @@ export default function VisualBuilder(props: VisualBuilderProps) {
                   checked={model().logs.enabled}
                   onChange={(e) => updateLogs({ enabled: e.currentTarget.checked })}
                 />
-                <span>Drain Log Folding</span>
+                <span>Fold repeats</span>
               </label>
 
               <label for="vb-fold-window" class="muted">
-                Window
+                every
               </label>
               <select
                 id="vb-fold-window"
@@ -1794,7 +1792,7 @@ export default function VisualBuilder(props: VisualBuilderProps) {
                   checked={model().pipelinesEnabled}
                   onChange={(e) => togglePipelinesEnabled(e.currentTarget.checked)}
                 />
-                <span>Pipelines Active</span>
+                <span>Use the rules below</span>
               </label>
             </div>
           </div>
@@ -1809,7 +1807,7 @@ export default function VisualBuilder(props: VisualBuilderProps) {
             <span class="tag">{model().routes.length}</span>
           </div>
           <button type="button" class="btn btn-xs" onClick={addRoute}>
-            + Add Route
+            Add route
           </button>
         </div>
 
@@ -1822,8 +1820,7 @@ export default function VisualBuilder(props: VisualBuilderProps) {
             when={model().routes.length > 0}
             fallback={
               <div class="empty">
-                No routes configured. Events pass directly to PII &amp; Drain folding unless a route
-                matches.
+                No routes yet. A route picks some logs and applies a rule set to them.
               </div>
             }
           >
@@ -1835,10 +1832,10 @@ export default function VisualBuilder(props: VisualBuilderProps) {
                   <div class="vb-card">
                     <div class="between">
                       <div class="row">
-                        <span class="vb-step-idx">#{idx() + 1}</span>
-                        <span class="tag tag-info">→ {route.output || 'default'}</span>
+                        <span class="vb-step-idx">{idx() + 1}</span>
+                        <span class="tag tag-info">{route.output === 'null' ? 'Drop' : `To ${route.output || 'every destination'}`}</span>
                         <Show when={isOrphan()}>
-                          <span class="tag tag-danger">Unknown pipeline</span>
+                          <span class="tag tag-danger">Missing rule set</span>
                         </Show>
                       </div>
                       <div class="vb-actions">
@@ -1873,7 +1870,7 @@ export default function VisualBuilder(props: VisualBuilderProps) {
 
                     <div class="vb-grid-2">
                       <div class="field">
-                        <label for={`vb-route-name-${route.id}`}>Route Name</label>
+                        <label for={`vb-route-name-${route.id}`}>Name</label>
                         <input
                           id={`vb-route-name-${route.id}`}
                           class="input mono"
@@ -1885,7 +1882,7 @@ export default function VisualBuilder(props: VisualBuilderProps) {
                         />
                       </div>
                       <div class="field">
-                        <label for={`vb-route-output-${route.id}`}>Output Destination</label>
+                        <label for={`vb-route-output-${route.id}`}>Send to</label>
                         <input
                           id={`vb-route-output-${route.id}`}
                           class="input mono"
@@ -1901,7 +1898,7 @@ export default function VisualBuilder(props: VisualBuilderProps) {
 
                     <div class="vb-grid-2">
                       <div class="field">
-                        <label for={`vb-route-filter-${route.id}`}>Filter Expression</label>
+                        <label for={`vb-route-filter-${route.id}`}>When</label>
                         <input
                           id={`vb-route-filter-${route.id}`}
                           class="input mono"
@@ -1913,7 +1910,7 @@ export default function VisualBuilder(props: VisualBuilderProps) {
                         />
                       </div>
                       <div class="field">
-                        <label for={`vb-route-pipe-${route.id}`}>Target Pipeline</label>
+                        <label for={`vb-route-pipe-${route.id}`}>Apply</label>
                         <select
                           id={`vb-route-pipe-${route.id}`}
                           class="select mono"
@@ -1926,7 +1923,7 @@ export default function VisualBuilder(props: VisualBuilderProps) {
                             <option value={route.pipeline}>{route.pipeline} (missing)</option>
                           </Show>
                           <Show when={model().pipelines.length === 0}>
-                            <option value="">No pipelines</option>
+                            <option value="">No rule sets</option>
                           </Show>
                           <For each={model().pipelines}>
                             {(p) => <option value={p.name}>{p.name}</option>}
@@ -1946,12 +1943,12 @@ export default function VisualBuilder(props: VisualBuilderProps) {
       <section class="panel vb-section" aria-label="Pipelines">
         <div class="panel-head">
           <div class="row">
-            <span class="panel-title">Pipelines</span>
+            <span class="panel-title">Rule sets</span>
             <span class="tag">{model().pipelines.length}</span>
           </div>
           <div class="row">
             <button type="button" class="btn btn-xs" onClick={addPipeline}>
-              + New Pipeline
+              New rule set
             </button>
             <Show when={activePipeline()}>
               {(ap) => (
@@ -1960,7 +1957,7 @@ export default function VisualBuilder(props: VisualBuilderProps) {
                   class="btn btn-xs btn-danger"
                   onClick={() => removePipeline(ap().id)}
                 >
-                  Remove Pipeline
+                  Remove
                 </button>
               )}
             </Show>
@@ -1972,8 +1969,7 @@ export default function VisualBuilder(props: VisualBuilderProps) {
             when={model().pipelines.length > 0}
             fallback={
               <div class="empty">
-                No pipelines defined. Click <strong>+ New Pipeline</strong> to build an ordered
-                transform chain.
+                No rule sets yet. A rule set is a list of steps that run in order.
               </div>
             }
           >
@@ -1998,7 +1994,7 @@ export default function VisualBuilder(props: VisualBuilderProps) {
                 <>
                   <div class="between">
                     <div class="field" style="flex: 1 1 180px">
-                      <label for={`vb-pipe-name-${pl().id}`}>Pipeline Name</label>
+                      <label for={`vb-pipe-name-${pl().id}`}>Name</label>
                       <input
                         id={`vb-pipe-name-${pl().id}`}
                         class="input mono"
@@ -2014,7 +2010,7 @@ export default function VisualBuilder(props: VisualBuilderProps) {
                       class="btn btn-xs"
                       onClick={() => addStep(pl().id)}
                     >
-                      + Add Step
+                      Add step
                     </button>
                   </div>
 
@@ -2022,7 +2018,7 @@ export default function VisualBuilder(props: VisualBuilderProps) {
                     when={pl().steps.length > 0}
                     fallback={
                       <div class="empty">
-                        Empty pipeline. Click <strong>+ Add Step</strong> to append a transform.
+                        No steps yet.
                       </div>
                     }
                   >
@@ -2058,7 +2054,7 @@ export default function VisualBuilder(props: VisualBuilderProps) {
                                   )}
                                 </For>
                                 <Show when={!CORE_STEP_SET.has(step.type)}>
-                                  <optgroup label="Advanced (preserved)">
+                                  <optgroup label="Advanced">
                                     <option value={step.type}>{step.type}</option>
                                   </optgroup>
                                 </Show>
@@ -2103,7 +2099,7 @@ export default function VisualBuilder(props: VisualBuilderProps) {
                             >
                               <div class="field">
                                 <label for={`vb-src-${step.id}`}>
-                                  Source Field (optional, defaults to body)
+                                  Field to read (optional)
                                 </label>
                                 <input
                                   id={`vb-src-${step.id}`}
@@ -2123,7 +2119,7 @@ export default function VisualBuilder(props: VisualBuilderProps) {
                               <div class="vb-grid-2">
                                 <div class="field">
                                   <label for={`vb-csv-hdr-${step.id}`}>
-                                    Headers (comma-separated)
+                                    Column names, separated by commas
                                   </label>
                                   <CommaListInput
                                     id={`vb-csv-hdr-${step.id}`}
@@ -2138,7 +2134,7 @@ export default function VisualBuilder(props: VisualBuilderProps) {
                                 </div>
                                 <div class="field">
                                   <label for={`vb-csv-delim-${step.id}`}>
-                                    Delimiter (1 char)
+                                    Separator
                                   </label>
                                   <input
                                     id={`vb-csv-delim-${step.id}`}
@@ -2161,7 +2157,7 @@ export default function VisualBuilder(props: VisualBuilderProps) {
                             <Show when={step.type === 'filter'}>
                               <div class="vb-grid-2">
                                 <div class="field">
-                                  <label for={`vb-flt-expr-${step.id}`}>Filter Expression</label>
+                                  <label for={`vb-flt-expr-${step.id}`}>When</label>
                                   <input
                                     id={`vb-flt-expr-${step.id}`}
                                     class="input mono"
@@ -2175,7 +2171,7 @@ export default function VisualBuilder(props: VisualBuilderProps) {
                                   />
                                 </div>
                                 <div class="field">
-                                  <span class="muted">When false</span>
+                                  <span class="muted">If not</span>
                                   <label class="vb-toggle" for={`vb-flt-drop-${step.id}`}>
                                     <input
                                       id={`vb-flt-drop-${step.id}`}
@@ -2188,7 +2184,7 @@ export default function VisualBuilder(props: VisualBuilderProps) {
                                       }
                                     />
                                     <span>
-                                      Drop event (<code>drop_on_false</code>)
+                                      Drop the log
                                     </span>
                                   </label>
                                 </div>
@@ -2200,7 +2196,7 @@ export default function VisualBuilder(props: VisualBuilderProps) {
                             >
                               <div class="field">
                                 <label for={`vb-flds-${step.id}`}>
-                                  Fields (comma-separated)
+                                  Fields, separated by commas
                                 </label>
                                 <CommaListInput
                                   id={`vb-flds-${step.id}`}
@@ -2216,7 +2212,7 @@ export default function VisualBuilder(props: VisualBuilderProps) {
                             <Show when={step.type === 'rename' || step.type === 'copy_field'}>
                               <div class="vb-grid-2">
                                 <div class="field">
-                                  <label for={`vb-from-${step.id}`}>From Field</label>
+                                  <label for={`vb-from-${step.id}`}>From</label>
                                   <input
                                     id={`vb-from-${step.id}`}
                                     class="input mono"
@@ -2230,7 +2226,7 @@ export default function VisualBuilder(props: VisualBuilderProps) {
                                   />
                                 </div>
                                 <div class="field">
-                                  <label for={`vb-to-${step.id}`}>To Field</label>
+                                  <label for={`vb-to-${step.id}`}>To</label>
                                   <input
                                     id={`vb-to-${step.id}`}
                                     class="input mono"
@@ -2284,7 +2280,7 @@ export default function VisualBuilder(props: VisualBuilderProps) {
                             <Show when={step.type === 'eval'}>
                               <div class="vb-grid-2">
                                 <div class="field">
-                                  <label for={`vb-eval-field-${step.id}`}>Target Field</label>
+                                  <label for={`vb-eval-field-${step.id}`}>Field</label>
                                   <input
                                     id={`vb-eval-field-${step.id}`}
                                     class="input mono"
@@ -2301,7 +2297,7 @@ export default function VisualBuilder(props: VisualBuilderProps) {
                                   />
                                 </div>
                                 <div class="field">
-                                  <label for={`vb-eval-expr-${step.id}`}>Hallow-QL Expression</label>
+                                  <label for={`vb-eval-expr-${step.id}`}>Expression</label>
                                   <input
                                     id={`vb-eval-expr-${step.id}`}
                                     class="input mono"
@@ -2323,7 +2319,7 @@ export default function VisualBuilder(props: VisualBuilderProps) {
                             <Show when={step.type === 'unwind'}>
                               <div class="vb-grid-2">
                                 <div class="field">
-                                  <label for={`vb-unw-field-${step.id}`}>Array Field</label>
+                                  <label for={`vb-unw-field-${step.id}`}>List field</label>
                                   <input
                                     id={`vb-unw-field-${step.id}`}
                                     class="input mono"
@@ -2340,7 +2336,7 @@ export default function VisualBuilder(props: VisualBuilderProps) {
                                   />
                                 </div>
                                 <div class="field">
-                                  <label for={`vb-unw-tgt-${step.id}`}>Item Target Field</label>
+                                  <label for={`vb-unw-tgt-${step.id}`}>Item Field</label>
                                   <input
                                     id={`vb-unw-tgt-${step.id}`}
                                     class="input mono"
@@ -2362,7 +2358,7 @@ export default function VisualBuilder(props: VisualBuilderProps) {
                             <Show when={step.type === 'window_aggregate'}>
                               <div class="vb-grid-2">
                                 <div class="field">
-                                  <label for={`vb-win-name-${step.id}`}>Metric Prefix</label>
+                                  <label for={`vb-win-name-${step.id}`}>Name</label>
                                   <input
                                     id={`vb-win-name-${step.id}`}
                                     class="input mono"
@@ -2379,7 +2375,7 @@ export default function VisualBuilder(props: VisualBuilderProps) {
                                   />
                                 </div>
                                 <div class="field">
-                                  <label for={`vb-win-val-${step.id}`}>Numeric Value Field</label>
+                                  <label for={`vb-win-val-${step.id}`}>Number to add up</label>
                                   <input
                                     id={`vb-win-val-${step.id}`}
                                     class="input mono"
@@ -2416,7 +2412,7 @@ export default function VisualBuilder(props: VisualBuilderProps) {
                                   />
                                 </div>
                                 <div class="field">
-                                  <label for={`vb-win-grp-${step.id}`}>Group By Fields</label>
+                                  <label for={`vb-win-grp-${step.id}`}>Group by</label>
                                   <CommaListInput
                                     id={`vb-win-grp-${step.id}`}
                                     label="Window group by fields"
@@ -2434,7 +2430,7 @@ export default function VisualBuilder(props: VisualBuilderProps) {
                             <Show when={step.type === 'correlate'}>
                               <div class="vb-grid-2">
                                 <div class="field">
-                                  <label for={`vb-cor-key-${step.id}`}>Session Key Field</label>
+                                  <label for={`vb-cor-key-${step.id}`}>Join on</label>
                                   <input
                                     id={`vb-cor-key-${step.id}`}
                                     class="input mono"
@@ -2453,7 +2449,7 @@ export default function VisualBuilder(props: VisualBuilderProps) {
                                   />
                                 </div>
                                 <div class="field">
-                                  <label for={`vb-cor-ms-${step.id}`}>Inactivity Window (ms)</label>
+                                  <label for={`vb-cor-ms-${step.id}`}>Stop waiting after (ms)</label>
                                   <input
                                     id={`vb-cor-ms-${step.id}`}
                                     class="input mono"
@@ -2471,7 +2467,7 @@ export default function VisualBuilder(props: VisualBuilderProps) {
                                   />
                                 </div>
                                 <div class="field">
-                                  <label for={`vb-cor-ef-${step.id}`}>End Marker Field</label>
+                                  <label for={`vb-cor-ef-${step.id}`}>Ends when field</label>
                                   <input
                                     id={`vb-cor-ef-${step.id}`}
                                     class="input mono"
@@ -2490,7 +2486,7 @@ export default function VisualBuilder(props: VisualBuilderProps) {
                                   />
                                 </div>
                                 <div class="field">
-                                  <label for={`vb-cor-ev-${step.id}`}>End Marker Value</label>
+                                  <label for={`vb-cor-ev-${step.id}`}>equals</label>
                                   <input
                                     id={`vb-cor-ev-${step.id}`}
                                     class="input mono"
@@ -2513,7 +2509,7 @@ export default function VisualBuilder(props: VisualBuilderProps) {
 
                             <Show when={step.type === 'normalize_schema'}>
                               <div class="field">
-                                <label for={`vb-schema-${step.id}`}>Target Schema</label>
+                                <label for={`vb-schema-${step.id}`}>Format</label>
                                 <select
                                   id={`vb-schema-${step.id}`}
                                   class="select mono"
@@ -2524,9 +2520,9 @@ export default function VisualBuilder(props: VisualBuilderProps) {
                                     })
                                   }
                                 >
-                                  <option value="ocsf">ocsf — Open Cybersecurity Schema</option>
-                                  <option value="ecs">ecs — Elastic Common Schema</option>
-                                  <option value="cim">cim — Splunk CIM</option>
+                                  <option value="ocsf">OCSF</option>
+                                  <option value="ecs">Elastic Common Schema</option>
+                                  <option value="cim">Splunk CIM</option>
                                 </select>
                               </div>
                             </Show>
@@ -2535,7 +2531,7 @@ export default function VisualBuilder(props: VisualBuilderProps) {
                               <div class="vb-grid-2">
                                 <div class="field">
                                   <label for={`vb-samp-rate-${step.id}`}>
-                                    Rate (keep 1 in N events)
+                                    Keep 1 in
                                   </label>
                                   <input
                                     id={`vb-samp-rate-${step.id}`}
@@ -2555,7 +2551,7 @@ export default function VisualBuilder(props: VisualBuilderProps) {
                                 </div>
                                 <div class="field">
                                   <label for={`vb-samp-key-${step.id}`}>
-                                    Key Field (optional)
+                                    Same choice for each (optional)
                                   </label>
                                   <input
                                     id={`vb-samp-key-${step.id}`}
@@ -2581,7 +2577,7 @@ export default function VisualBuilder(props: VisualBuilderProps) {
                             >
                               <div class="field">
                                 <label for={`vb-ser-tgt-${step.id}`}>
-                                  Target Field (optional, defaults to body)
+                                  Put the result in (optional)
                                 </label>
                                 <input
                                   id={`vb-ser-tgt-${step.id}`}
@@ -2602,7 +2598,7 @@ export default function VisualBuilder(props: VisualBuilderProps) {
                             <Show when={step.type === 'enrich_k8s'}>
                               <div class="vb-grid-2">
                                 <div class="field">
-                                  <label for={`vb-k8s-ip-${step.id}`}>Pod IP Field</label>
+                                  <label for={`vb-k8s-ip-${step.id}`}>Pod IP field</label>
                                   <input
                                     id={`vb-k8s-ip-${step.id}`}
                                     class="input mono"
@@ -2621,7 +2617,7 @@ export default function VisualBuilder(props: VisualBuilderProps) {
                                   />
                                 </div>
                                 <div class="field">
-                                  <label for={`vb-k8s-pod-${step.id}`}>Pod Name Field</label>
+                                  <label for={`vb-k8s-pod-${step.id}`}>Pod name field</label>
                                   <input
                                     id={`vb-k8s-pod-${step.id}`}
                                     class="input mono"
@@ -2640,7 +2636,7 @@ export default function VisualBuilder(props: VisualBuilderProps) {
                                   />
                                 </div>
                                 <div class="field">
-                                  <label for={`vb-k8s-ns-${step.id}`}>Namespace Field</label>
+                                  <label for={`vb-k8s-ns-${step.id}`}>Namespace field</label>
                                   <input
                                     id={`vb-k8s-ns-${step.id}`}
                                     class="input mono"
@@ -2659,7 +2655,7 @@ export default function VisualBuilder(props: VisualBuilderProps) {
                                   />
                                 </div>
                                 <div class="field">
-                                  <label for={`vb-k8s-pfx-${step.id}`}>Field Prefix</label>
+                                  <label for={`vb-k8s-pfx-${step.id}`}>Prefix</label>
                                   <input
                                     id={`vb-k8s-pfx-${step.id}`}
                                     class="input mono"
@@ -2697,7 +2693,7 @@ export default function VisualBuilder(props: VisualBuilderProps) {
 
                             <Show when={step.type === 'enrich_cloud_meta'}>
                               <div class="field">
-                                <label for={`vb-cloud-pfx-${step.id}`}>Field Prefix</label>
+                                <label for={`vb-cloud-pfx-${step.id}`}>Prefix</label>
                                 <input
                                   id={`vb-cloud-pfx-${step.id}`}
                                   class="input mono"
@@ -2724,7 +2720,7 @@ export default function VisualBuilder(props: VisualBuilderProps) {
                                 <div class="field">
                                   <label for={`vb-ae-conn-${step.id}`}>
                                     {step.type === 'enrich_redis'
-                                      ? 'Redis Connector Name'
+                                      ? 'Redis connection'
                                       : 'HTTP Connector Name'}
                                   </label>
                                   <input
@@ -2747,7 +2743,7 @@ export default function VisualBuilder(props: VisualBuilderProps) {
                                   />
                                 </div>
                                 <div class="field">
-                                  <label for={`vb-ae-key-${step.id}`}>Lookup Key Field</label>
+                                  <label for={`vb-ae-key-${step.id}`}>Look up by</label>
                                   <input
                                     id={`vb-ae-key-${step.id}`}
                                     class="input mono"
@@ -2770,7 +2766,7 @@ export default function VisualBuilder(props: VisualBuilderProps) {
                               </div>
                               <div class="field">
                                 <label for={`vb-ae-pfx-${step.id}`}>
-                                  Target Field Prefix (optional)
+                                  Prefix (optional)
                                 </label>
                                 <input
                                   id={`vb-ae-pfx-${step.id}`}
@@ -2793,14 +2789,13 @@ export default function VisualBuilder(props: VisualBuilderProps) {
 
                             <Show when={step.type === 'redact_pii'}>
                               <span class="muted">
-                                Runs Hallow&apos;s single-pass PII firewall using the{' '}
-                                <code>[pii]</code> rules above.
+                                Hides everything switched on under Everywhere.
                               </span>
                             </Show>
 
                             <Show when={step.type === 'drop_event'}>
                               <span class="muted">
-                                Marks matching events dropped and halts remaining steps.
+                                Drops the log and stops here.
                               </span>
                             </Show>
 

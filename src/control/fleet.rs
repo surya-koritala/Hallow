@@ -399,6 +399,10 @@ pub struct WorkerHeartbeat {
     pub logs_ingested: u64,
     pub spans_ingested: u64,
     pub logs_folded: u64,
+    /// Summary records sent in place of folded logs (`0` from workers older than v0.28).
+    pub logs_summaries: u64,
+    /// Logs dropped by pipeline rules before they reach the folder and `logs_ingested`.
+    pub rules_dropped: u64,
     pub traces_dropped: u64,
     pub pii_redactions: u64,
     pub dest_events_sent: u64,
@@ -406,6 +410,41 @@ pub struct WorkerHeartbeat {
     pub dest_dlq_written: u64,
     pub cpu_shards: u64,
     pub destinations: Vec<WorkerDestSnapshot>,
+}
+
+/// Records received and records removed (rules, folding net of the summaries sent instead, trace
+/// sampling), so a console can show the cut that destinations really see.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct VolumeCut {
+    pub received: u64,
+    pub removed: u64,
+}
+
+impl VolumeCut {
+    #[must_use]
+    pub fn of(hb: &WorkerHeartbeat) -> Self {
+        Self {
+            received: hb
+                .logs_ingested
+                .saturating_add(hb.spans_ingested)
+                .saturating_add(hb.rules_dropped),
+            removed: hb
+                .logs_folded
+                .saturating_sub(hb.logs_summaries)
+                .saturating_add(hb.traces_dropped)
+                .saturating_add(hb.rules_dropped),
+        }
+    }
+
+    #[must_use]
+    #[allow(clippy::cast_precision_loss)]
+    pub fn percent(self) -> f64 {
+        if self.received == 0 {
+            0.0
+        } else {
+            self.removed.min(self.received) as f64 / self.received as f64 * 100.0
+        }
+    }
 }
 
 impl WorkerHeartbeat {
@@ -430,10 +469,12 @@ impl WorkerHeartbeat {
         push_json_str(&mut out, &self.last_reload_error);
         let _ = write!(
             out,
-            ",\"logs_ingested\":{},\"spans_ingested\":{},\"logs_folded\":{},\"traces_dropped\":{},\"pii_redactions\":{},\"dest_events_sent\":{},\"dest_failures\":{},\"dest_dlq_written\":{},\"cpu_shards\":{},\"destinations\":[",
+            ",\"logs_ingested\":{},\"spans_ingested\":{},\"logs_folded\":{},\"logs_summaries\":{},\"rules_dropped\":{},\"traces_dropped\":{},\"pii_redactions\":{},\"dest_events_sent\":{},\"dest_failures\":{},\"dest_dlq_written\":{},\"cpu_shards\":{},\"destinations\":[",
             self.logs_ingested,
             self.spans_ingested,
             self.logs_folded,
+            self.logs_summaries,
+            self.rules_dropped,
             self.traces_dropped,
             self.pii_redactions,
             self.dest_events_sent,
@@ -486,6 +527,8 @@ impl WorkerHeartbeat {
             "logs_ingested" => hb.logs_ingested = parse_u64_slice(v),
             "spans_ingested" => hb.spans_ingested = parse_u64_slice(v),
             "logs_folded" => hb.logs_folded = parse_u64_slice(v),
+            "logs_summaries" => hb.logs_summaries = parse_u64_slice(v),
+            "rules_dropped" => hb.rules_dropped = parse_u64_slice(v),
             "traces_dropped" => hb.traces_dropped = parse_u64_slice(v),
             "pii_redactions" => hb.pii_redactions = parse_u64_slice(v),
             "dest_events_sent" => hb.dest_events_sent = parse_u64_slice(v),
@@ -1700,7 +1743,6 @@ impl FleetManager {
     }
 
     /// Return aggregated fleet overview JSON for `GET /api/v1/overview`.
-    #[allow(clippy::cast_precision_loss)]
     pub fn overview_json(&self) -> String {
         let now_ms = unix_now_ns() / 1_000_000;
         let Ok(guard) = self.inner.read() else {
@@ -1716,6 +1758,7 @@ impl FleetManager {
         let mut dest_sent = 0u64;
         let mut dest_failures = 0u64;
         let mut dest_dlq = 0u64;
+        let mut cut = VolumeCut::default();
 
         for rec in guard.workers.values() {
             let age_ms = now_ms.saturating_sub(rec.last_seen_ns / 1_000_000);
@@ -1724,6 +1767,9 @@ impl FleetManager {
             } else {
                 stale += 1;
             }
+            let c = VolumeCut::of(&rec.hb);
+            cut.received = cut.received.saturating_add(c.received);
+            cut.removed = cut.removed.saturating_add(c.removed);
             logs_in = logs_in.saturating_add(rec.hb.logs_ingested);
             spans_in = spans_in.saturating_add(rec.hb.spans_ingested);
             logs_folded = logs_folded.saturating_add(rec.hb.logs_folded);
@@ -1733,15 +1779,8 @@ impl FleetManager {
             dest_failures = dest_failures.saturating_add(rec.hb.dest_failures);
             dest_dlq = dest_dlq.saturating_add(rec.hb.dest_dlq_written);
         }
-        let total_in = logs_in.saturating_add(spans_in);
-        let total_cut = logs_folded.saturating_add(traces_dropped);
-        let hot_reduction_pct = if total_in == 0 {
-            0.0
-        } else {
-            (total_cut as f64 / total_in as f64) * 100.0
-        };
         format!(
-            "{{\"mode\":\"leader\",\"version\":\"{}\",\"workers_total\":{},\"workers_healthy\":{},\"workers_stale\":{},\"groups_total\":{},\"active_alerts\":{},\"logs_ingested\":{},\"spans_ingested\":{},\"logs_folded\":{},\"traces_dropped\":{},\"pii_redactions\":{},\"dest_events_sent\":{},\"dest_failures\":{},\"dest_dlq_written\":{},\"hot_reduction_pct\":{:.2}}}",
+            "{{\"mode\":\"leader\",\"version\":\"{}\",\"workers_total\":{},\"workers_healthy\":{},\"workers_stale\":{},\"groups_total\":{},\"active_alerts\":{},\"logs_ingested\":{},\"spans_ingested\":{},\"logs_folded\":{},\"traces_dropped\":{},\"pii_redactions\":{},\"dest_events_sent\":{},\"dest_failures\":{},\"dest_dlq_written\":{},\"events_received\":{},\"events_removed\":{},\"hot_reduction_pct\":{:.2}}}",
             crate::VERSION,
             guard.workers.len(),
             healthy,
@@ -1756,7 +1795,9 @@ impl FleetManager {
             dest_sent,
             dest_failures,
             dest_dlq,
-            hot_reduction_pct
+            cut.received,
+            cut.removed,
+            cut.percent()
         )
     }
 
@@ -4844,6 +4885,7 @@ mod tests {
         };
         fm.record_heartbeat(hb_a.clone());
         fm.record_heartbeat(hb_b.clone());
+        assert!(fm.overview_json().contains("\"hot_reduction_pct\":92.50"));
 
         // Deploy v1 to 100%
         fm.deploy_bundle(&admin, "prod-us", 1, 100).unwrap();
@@ -4881,6 +4923,25 @@ mod tests {
         );
 
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn volume_cut_counts_rule_drops_and_the_summaries_sent_for_folded_logs() {
+        let hb = WorkerHeartbeat {
+            worker_id: "w1".into(),
+            logs_ingested: 10_904,
+            logs_folded: 7_146,
+            logs_summaries: 2_680,
+            rules_dropped: 5_639,
+            ..Default::default()
+        };
+        let cut = VolumeCut::of(&hb);
+        assert_eq!(cut.received, 16_543);
+        assert_eq!(cut.received - cut.removed, 6_438);
+        assert!((cut.percent() - 61.08).abs() < 0.01);
+        assert!(VolumeCut::default().percent().abs() < f64::EPSILON);
+        let back = WorkerHeartbeat::from_json(hb.to_json().as_bytes());
+        assert!(back.is_ok_and(|b| b.logs_summaries == 2_680 && b.rules_dropped == 5_639));
     }
 
     #[tokio::test]
