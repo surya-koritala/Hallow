@@ -183,16 +183,16 @@ fn split_otlp_logs_payload_in_half(payload: &Bytes, batch_uid: u64) -> Option<(B
                 log.observed_time_unix_nano
             };
             let service = match log.service_name {
-                b"" => Cow::Borrowed("unknown"),
-                name => utf8_lossy(name),
+                b"" => b"unknown",
+                name => name,
             };
             let id = stable_splunk_event_id(
                 batch_uid,
                 seen,
                 ts_ns,
                 log.severity_number,
-                &service,
-                &utf8_lossy(log.body),
+                service,
+                log.body,
             );
             append_attribute(
                 RECORD_ATTRIBUTES,
@@ -1084,8 +1084,8 @@ pub fn stable_splunk_event_id(
     record_idx: usize,
     timestamp_ns: u64,
     severity_number: u8,
-    service_name: &str,
-    body: &str,
+    service_name: &[u8],
+    body: &[u8],
 ) -> String {
     let id = splunk_event_id(
         batch_uid,
@@ -1099,35 +1099,72 @@ pub fn stable_splunk_event_id(
 }
 
 /// [`stable_splunk_event_id`] as ASCII text.
+#[inline]
 pub(crate) fn splunk_event_id(
     batch_uid: u64,
     record_idx: usize,
     timestamp_ns: u64,
     severity_number: u8,
-    service_name: &str,
-    body: &str,
+    service_name: &[u8],
+    body: &[u8],
 ) -> [u8; 36] {
-    let mut head = *b"hallow-event-id-v1.................................";
-    head[18..26].copy_from_slice(&batch_uid.to_le_bytes());
-    head[26..34].copy_from_slice(&(record_idx as u64).to_le_bytes());
-    head[34..42].copy_from_slice(&timestamp_ns.to_le_bytes());
-    head[42] = severity_number;
-    head[43..].copy_from_slice(&(service_name.len() as u64).to_le_bytes());
-    let mut ctx = digest::Context::new(&digest::SHA256);
-    ctx.update(&head);
-    ctx.update(service_name.as_bytes());
-    ctx.update(&(body.len() as u64).to_le_bytes());
-    ctx.update(body.as_bytes());
-    let hash = ctx.finish();
     let mut id = [b'-'; 36];
     let mut at = 0;
-    for (i, byte) in hash.as_ref()[..16].iter().enumerate() {
+    let hash = event_hash(
+        [
+            batch_uid,
+            record_idx as u64,
+            timestamp_ns,
+            u64::from(severity_number),
+        ],
+        [service_name, body],
+    );
+    for (i, byte) in hash.as_flattened().iter().enumerate() {
         at += usize::from(matches!(i, 4 | 6 | 8 | 10));
         id[at] = HEX_LOWER[usize::from(byte >> 4)];
         id[at + 1] = HEX_LOWER[usize::from(byte & 0x0F)];
         at += 2;
     }
     id
+}
+
+/// 128 bits that differ from log to log. It is no secret and no signature, so it does not take a
+/// slow hash like SHA-256.
+fn event_hash([batch, place, time, severity]: [u64; 4], texts: [&[u8]; 2]) -> [[u8; 8]; 2] {
+    // (the fractions of the square roots of the first primes)
+    const KEYS: [u64; 4] = [
+        0x6A09_E667_F3BC_C908,
+        0xBB67_AE85_84CA_A73B,
+        0x3C6E_F372_FE94_F82B,
+        0xA54F_F53A_5F1D_36F1,
+    ];
+    /// Both halves of the product.
+    #[allow(clippy::cast_possible_truncation)]
+    const fn mix(a: u64, b: u64) -> u64 {
+        let product = (a as u128) * (b as u128);
+        product as u64 ^ (product >> 64) as u64
+    }
+
+    let mut lanes = KEYS;
+    for text in texts {
+        lanes[0] ^= text.len() as u64;
+        let (blocks, rest) = text.as_chunks::<64>();
+        let mut last = [0; 64];
+        last[..rest.len()].copy_from_slice(rest);
+        for block in blocks.iter().chain([&last]) {
+            let (words, _) = block.as_chunks::<8>();
+            for (i, lane) in lanes.iter_mut().enumerate() {
+                let [a, b] = [words[2 * i], words[2 * i + 1]].map(u64::from_le_bytes);
+                *lane = mix(a ^ KEYS[i], b ^ *lane);
+            }
+        }
+    }
+    let x = mix(lanes[0] ^ batch, lanes[1] ^ place);
+    let y = mix(lanes[2] ^ time, lanes[3] ^ place.rotate_left(32) ^ severity);
+    [
+        mix(x ^ KEYS[0], y ^ KEYS[1]).to_le_bytes(),
+        mix(y ^ KEYS[2], x ^ KEYS[3]).to_le_bytes(),
+    ]
 }
 
 const HEX_LOWER: &[u8; 16] = b"0123456789abcdef";
@@ -1296,7 +1333,18 @@ pub fn encode_splunk_hec_ndjson_from_items(
             };
             let body = utf8_lossy(rec.body);
             let event_id = find_otlp_log_event_id(rec.raw_log_record).unwrap_or_else(|| {
-                stable_splunk_event_id(*batch_uid, idx, ts_ns, rec.severity_number, &svc, &body)
+                let service = match rec.service_name {
+                    b"" => b"unknown",
+                    name => name,
+                };
+                stable_splunk_event_id(
+                    *batch_uid,
+                    idx,
+                    ts_ns,
+                    rec.severity_number,
+                    service,
+                    rec.body,
+                )
             });
 
             #[allow(clippy::cast_precision_loss)]
@@ -1354,8 +1402,8 @@ pub fn encode_splunk_hec_ndjson(logs: &[ExtractedLog], index: &str) -> String {
             idx,
             l.timestamp_ns,
             l.severity_number,
-            &l.service_name,
-            &l.body,
+            l.service_name.as_bytes(),
+            l.body.as_bytes(),
         );
         #[allow(clippy::cast_precision_loss)]
         let time_sec = (l.timestamp_ns as f64) / 1_000_000_000.0;
@@ -2783,11 +2831,44 @@ mod tests {
 
     #[test]
     fn stable_splunk_event_id_text_format_is_pinned() {
-        // Expected value computed independently: SHA-256 of the documented field order.
+        // (both computed with another program)
+        let id = |body| stable_splunk_event_id(7, 3, 1_700_000_000_000_000_000, 9, b"pay", body);
+        assert_eq!(id(b"hello"), "faa27186-74ef-4426-8b70-1db972dde344");
         assert_eq!(
-            stable_splunk_event_id(7, 3, 1_700_000_000_000_000_000, 9, "pay", "hello"),
-            "c0e96555-8b3d-83e1-b491-8f15263a2854"
+            id(&b"0123456789".repeat(13)),
+            "3687ac2d-bedd-00ef-5380-bbefe9dbcc9f"
         );
+    }
+
+    #[test]
+    fn splunk_event_ids_differ() {
+        let mut seen = std::collections::HashSet::new();
+        let mut logs = 0;
+        let mut add = |batch, place, time, severity, service: &[u8], body: &[u8]| {
+            logs += 1;
+            seen.insert(splunk_event_id(batch, place, time, severity, service, body));
+        };
+        for n in 0..1000 {
+            add(1, n, 5, 9, b"pay", b"hello");
+            add(2 + n as u64, 0, 5, 9, b"pay", b"hello");
+            add(1, 0, 6 + n as u64, 9, b"pay", b"hello");
+            // zeros count as well
+            add(1, 0, 5, 9, b"", &vec![0; n]);
+        }
+        for severity in 10..20 {
+            add(1, 0, 5, severity, b"pay", b"hello");
+        }
+        for len in 0..5 {
+            add(1, 0, 4, 9, &b"hello"[..len], &b"hello"[len..]);
+        }
+        for at in 0..200 {
+            for bit in 0..8 {
+                let mut body = [b'a'; 200];
+                body[at] ^= 1 << bit;
+                add(1, 0, 5, 9, b"pay", &body);
+            }
+        }
+        assert_eq!(seen.len(), logs);
     }
 
     #[derive(Default)]

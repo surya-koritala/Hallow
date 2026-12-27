@@ -1256,7 +1256,6 @@ fn usual_header_words<'a>(
 }
 
 /// Call `f` with all fields of the message `line`, which starts with `header`.
-#[inline]
 fn with_syslog_fields(
     line: &[u8],
     header: &SyslogHeader<'_>,
@@ -1953,7 +1952,8 @@ impl KeptFields {
     /// Whether `raw` has to be encoded.
     #[inline]
     fn is_new(&mut self, raw: &[u8]) -> bool {
-        if self.kept && self.raw == raw {
+        // (`==` is very slow for two empty slices on some processors)
+        if self.kept && same_name(&self.raw, raw) {
             return false;
         }
         self.text.clear();
@@ -1972,17 +1972,26 @@ struct KeptHeader {
     raw: Vec<u8>,
     numbers: Option<SyslogNumbers>,
     text: FieldsText,
+    /// What a row gets when it has no other fields.
+    alone: Vec<u8>,
 }
 
 /// The headers of logs that came before. Most logs have one that is among them.
 #[derive(Debug, Default)]
-struct KeptHeaders(Vec<KeptHeader>);
+struct KeptHeaders {
+    /// A header is in one of two places next to each other.
+    places: Vec<KeptHeader>,
+    /// How many had to go for another one since `places` became this long.
+    replaced: usize,
+}
 
 impl KeptHeaders {
-    const SLOTS: usize = 64;
+    const FEWEST: usize = 16;
+    const MOST: usize = 512;
 
     #[inline]
-    fn slot(raw: &[u8]) -> usize {
+    #[allow(clippy::cast_possible_truncation)]
+    fn hash(raw: &[u8]) -> usize {
         let (words, rest) = raw.as_chunks::<8>();
         let mut last = [0; 8];
         last[..rest.len()].copy_from_slice(rest);
@@ -1993,25 +2002,61 @@ impl KeptHeaders {
                 (hash.rotate_left(23) ^ u64::from_le_bytes(*word))
                     .wrapping_mul(0x9E37_79B9_7F4A_7C15)
             });
-        (hash >> 58) as usize
+        (hash >> 32) as usize
     }
 
-    /// What `header` is when encoded.
+    /// `header` with its fields encoded.
     #[inline]
-    fn text(
+    fn get(
         &mut self,
         form: &FieldsForm,
         header: &SyslogHeader<'_>,
         masking: &mut Masking<'_>,
-    ) -> &FieldsText {
-        if self.0.is_empty() {
-            self.0.resize_with(Self::SLOTS, KeptHeader::default);
+    ) -> &KeptHeader {
+        let hash = Self::hash(header.words);
+        let first = hash & self.places.len().wrapping_sub(1);
+        let found = [first, first ^ 1].into_iter().find(|&at| {
+            self.places.get(at).is_some_and(|kept| {
+                same_name(&kept.raw, header.words) && kept.numbers == header.numbers
+            })
+        });
+        let at = found.unwrap_or_else(|| self.add(hash, form, header, masking));
+        &self.places[at]
+    }
+
+    #[cold]
+    fn add(
+        &mut self,
+        hash: usize,
+        form: &FieldsForm,
+        header: &SyslogHeader<'_>,
+        masking: &mut Masking<'_>,
+    ) -> usize {
+        if self.places.is_empty() || self.replaced > self.places.len() {
+            self.replaced = 0;
+            if self.places.len() < Self::MOST {
+                let more = (self.places.len() * 2).max(Self::FEWEST);
+                let old = std::mem::take(&mut self.places);
+                self.places.resize_with(more, KeptHeader::default);
+                for kept in old {
+                    let at = self.place(Self::hash(&kept.raw));
+                    self.places[at] = kept;
+                }
+            }
         }
-        let kept = &mut self.0[Self::slot(header.words)];
-        if !same_name(&kept.raw, header.words) || kept.numbers != header.numbers {
-            Self::encode(kept, form, header, masking);
-        }
-        &kept.text
+        let at = self.place(hash);
+        self.replaced += usize::from(!self.places[at].raw.is_empty());
+        Self::encode(&mut self.places[at], form, header, masking);
+        at
+    }
+
+    /// Where a new header goes: to a free place if there is one.
+    fn place(&self, hash: usize) -> usize {
+        let first = hash & (self.places.len() - 1);
+        [first, first ^ 1]
+            .into_iter()
+            .find(|&at| self.places[at].raw.is_empty())
+            .unwrap_or(first ^ (self.replaced & 1))
     }
 
     #[cold]
@@ -2031,6 +2076,8 @@ impl KeptHeaders {
                 form.add(&mut kept.text, name, &text);
             }
         });
+        kept.alone.clear();
+        form.write(&[&kept.text], &mut kept.alone);
         kept.raw.clear();
         kept.numbers = header.numbers;
         if keep {
@@ -2052,6 +2099,7 @@ struct RowFields {
 }
 
 impl RowFields {
+    #[inline]
     fn write(
         &mut self,
         form: &FieldsForm,
@@ -2059,10 +2107,21 @@ impl RowFields {
         masking: &mut Masking<'_>,
         out: &mut Vec<u8>,
     ) {
-        self.own.clear();
-        if !form.is_on() {
-            return form.write(&[], out);
+        if form.is_on() {
+            self.write_all(form, fields, masking, out);
+        } else {
+            form.write(&[], out);
         }
+    }
+
+    fn write_all(
+        &mut self,
+        form: &FieldsForm,
+        fields: &LogFields<'_>,
+        masking: &mut Masking<'_>,
+        out: &mut Vec<u8>,
+    ) {
+        self.own.clear();
         let new_record = self.record.is_new(fields.record);
         let new_resource = self.resource.is_new(fields.resource);
         if new_record || new_resource {
@@ -2089,10 +2148,10 @@ impl RowFields {
                 form.add(&mut self.own, name, &text);
             }
         }
-        let mut header = &FieldsText::default();
+        let mut header = None;
         match fields.syslog {
             Some(syslog) if !syslog.words.is_empty() => {
-                header = self.headers.text(form, syslog, masking);
+                header = Some(self.headers.get(form, syslog, masking));
             }
             Some(syslog) => syslog.for_each(|name, value| {
                 if let Some(text) = masking.field(name, value) {
@@ -2116,8 +2175,17 @@ impl RowFields {
                 form.add(&mut self.resource.text, name, &value_text(value));
             });
         }
-        let parts = [&self.own, header, &self.record.text, &self.resource.text];
-        form.write(&parts, out);
+        let others = [&self.own, &self.record.text, &self.resource.text];
+        match header {
+            Some(header) if others.iter().all(|text| text.is_empty()) => {
+                out.extend_from_slice(&header.alone);
+            }
+            Some(header) => {
+                let [own, record, resource] = others;
+                form.write(&[own, &header.text, record, resource], out);
+            }
+            None => form.write(&others, out),
+        }
     }
 }
 
@@ -2413,8 +2481,8 @@ impl DirectDestBuffer {
                     row_id,
                     ts_ns,
                     sev_num,
-                    &utf8_lossy(svc),
-                    &utf8_lossy(body.text),
+                    svc,
+                    body.text,
                 ));
                 buf.push(b'"');
             }
@@ -2800,11 +2868,19 @@ impl DirectBatchSession {
             rec.timestamp_ns = unix_now_ns();
         }
         let body = raw.part(rec.body);
-        let mut tape = self.tape.take();
-        with_syslog_fields(raw.text, &header, &mut tape, |fields| {
-            self.push_with_body(&rec, body, fields, true, state, source_max_rows, ready);
-        });
-        self.tape = tape;
+        if header.has_data {
+            let mut tape = self.tape.take();
+            with_structured_data(raw.text, &header, &mut tape, |fields| {
+                self.push_with_body(&rec, body, fields, true, state, source_max_rows, ready);
+            });
+            self.tape = tape;
+        } else {
+            let fields = LogFields {
+                syslog: Some(&header),
+                ..Default::default()
+            };
+            self.push_with_body(&rec, body, &fields, true, state, source_max_rows, ready);
+        }
         true
     }
 

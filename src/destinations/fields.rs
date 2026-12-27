@@ -502,6 +502,11 @@ pub(crate) struct FieldsText {
 }
 
 impl FieldsText {
+    #[inline]
+    pub(crate) const fn is_empty(&self) -> bool {
+        self.members.is_empty() && self.host.is_empty()
+    }
+
     pub(crate) fn clear(&mut self) {
         self.members.clear();
         self.count = 0;

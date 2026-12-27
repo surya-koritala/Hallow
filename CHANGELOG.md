@@ -55,6 +55,7 @@ All notable changes to **Hallow** are documented in this file.
 
 ### Performance
 - **Fewer, larger inserts with `wal_mode = "always"`:** Batches that always go to disk first are now collected there up to `batch_max_rows`, `batch_max_bytes` or `batch_max_wait_ms`. They were sent every 150 ms before.
+- **Faster event ids for Splunk (`src/destinations/http_sinks.rs`):** `hallow_event_id` no longer takes a SHA-256 of each log. Retries and replays still give a log the same id. A batch that was written to disk by an older version and is sent by this one gets new ids.
 - **Faster logs from files and Kubernetes (`src/sources/tail.rs`):** Files now use the direct log path too, with several threads for one large file. This also works with `otlp_http` destinations.
 - **Direct log path (`src/direct_path.rs`, `src/byte_marks.rs`, `[logs] direct_path`):** Logs from syslog, OTLP and Splunk HEC are now read, masked and written in one pass when every active feature supports it. The output is byte for byte the same as before. It is on by default and used when log folding (`[logs] enabled`), `hot_export` and `cold_tap` are off, there are no pipelines or custom masking rules, and logs go to `webhook`, `splunk_hec` or `clickhouse` (`json_each_row` or `row_binary`) destinations. Set `direct_path = false` to turn it off.
 - **Small batches are sent together:** Batches of the direct path that are smaller than 64 KB, and all batches for ClickHouse, are joined up to `batch_max_rows`, `batch_max_bytes` and `batch_max_wait_ms`, also when the disk buffer empties.
