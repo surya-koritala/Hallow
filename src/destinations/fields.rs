@@ -163,6 +163,7 @@ impl SyslogHeader<'_> {
 
 /// The number of the attributes in a `LogRecord` and in a `Resource`.
 pub(crate) const RECORD_ATTRIBUTES: u32 = 6;
+pub(crate) const SCOPE_ATTRIBUTES: u32 = 3;
 pub(crate) const RESOURCE_ATTRIBUTES: u32 = 1;
 
 impl<'a> LogFields<'a> {
@@ -405,10 +406,7 @@ pub(crate) fn for_each_resource_field(resource: &[u8], mut f: impl FnMut(&[u8], 
     let mut at = 0;
     while at < resource.len() {
         let start = at;
-        let whole = read_tag(resource, &mut at)
-            .and_then(|(_, wire)| skip_field(resource, &mut at, wire))
-            .is_ok();
-        if !whole {
+        if next_field(resource, &mut at).is_none() {
             at = resource.len();
         }
         let field = &resource[start..at];
@@ -418,6 +416,14 @@ pub(crate) fn for_each_resource_field(resource: &[u8], mut f: impl FnMut(&[u8], 
         });
         f(field, is_service);
     }
+}
+
+/// Move `at` past the next field of a message. Its number and wire type, or `None` if it is not
+/// valid.
+pub(crate) fn next_field(message: &[u8], at: &mut usize) -> Option<(u32, u8)> {
+    let (number, wire) = read_tag(message, at).ok()?;
+    skip_field(message, at, wire).ok()?;
+    Some((number, wire))
 }
 
 /// Whether an `AnyValue` is a number or yes / no. Those start with what [`value_text`] reads.

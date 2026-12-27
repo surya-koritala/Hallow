@@ -3036,19 +3036,19 @@ fn sync_shard_metrics(
     );
 }
 
-/// The resource of the last log, masked. Logs that come together mostly have the same one.
+/// The resource or the scope of the last log, masked. Logs that come together mostly have the same.
 #[derive(Default)]
-struct MaskedResource {
+struct MaskedPart {
     raw: Vec<u8>,
     masked: Vec<u8>,
 }
 
-impl MaskedResource {
-    fn of(&mut self, raw: &[u8], pii: &PiiFirewall, cache: &mut PiiCache) -> &[u8] {
+impl MaskedPart {
+    fn of(&mut self, raw: &[u8], mask: impl FnOnce(&[u8]) -> Vec<u8>) -> &[u8] {
         if self.raw != raw {
             self.raw.clear();
             self.raw.extend_from_slice(raw);
-            self.masked = pii.redact_resource(raw, cache);
+            self.masked = mask(raw);
         }
         &self.masked
     }
@@ -3059,7 +3059,8 @@ struct LogShardTransformCtx {
     tape: EventTape,
     vm: PipelineVmState,
     pii_cache: PiiCache,
-    resource: MaskedResource,
+    resource: MaskedPart,
+    scope: MaskedPart,
     record_buf: Vec<u8>,
     resource_buf: Vec<u8>,
     tmp_any: Vec<u8>,
@@ -3075,7 +3076,8 @@ impl LogShardTransformCtx {
             tape: EventTape::with_capacity(64 * 1024, 512, 16),
             vm,
             pii_cache,
-            resource: MaskedResource::default(),
+            resource: MaskedPart::default(),
+            scope: MaskedPart::default(),
             record_buf: Vec::with_capacity(2048),
             resource_buf: Vec::with_capacity(256),
             tmp_any: Vec::with_capacity(256),
@@ -3093,7 +3095,8 @@ impl LogShardTransformCtx {
         }
         self.vm = PipelineVmState::new(&next.pipelines, Some(&next.pii));
         self.pii_cache = next.pii.new_cache();
-        self.resource = MaskedResource::default();
+        self.resource = MaskedPart::default();
+        self.scope = MaskedPart::default();
         self.snap = next;
     }
 
@@ -3383,11 +3386,19 @@ fn process_log_shard_batch(
             );
         }
 
-        let resource = if tx_ctx.snap.pii.is_enabled() {
-            let (pii, cache) = (&tx_ctx.snap.pii, &mut tx_ctx.pii_cache);
-            tx_ctx.resource.of(log.raw_resource, pii, cache)
+        let (pii, cache) = (&tx_ctx.snap.pii, &mut tx_ctx.pii_cache);
+        let severity_text = pii.mask_severity(log.severity_text, cache);
+        let log = LogRecordView {
+            severity_text: &severity_text,
+            ..log
+        };
+        let (resource, scope) = if pii.is_enabled() {
+            let resource = |raw: &[u8]| pii.redact_resource(raw, cache);
+            let resource = tx_ctx.resource.of(log.raw_resource, resource);
+            let scope = |raw: &[u8]| pii.redact_scope(raw, cache);
+            (resource, tx_ctx.scope.of(log.raw_scope, scope))
         } else {
-            log.raw_resource
+            (log.raw_resource, log.raw_scope)
         };
         let out_len = tx_ctx.tape.len();
         for out_idx in 0..out_len {
@@ -3425,7 +3436,7 @@ fn process_log_shard_batch(
                 } else {
                     resource
                 },
-                raw_scope: log.raw_scope,
+                raw_scope: scope,
                 raw_log_record: &tx_ctx.record_buf,
                 raw_attributes: &tx_ctx.record_buf,
             };

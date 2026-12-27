@@ -16,7 +16,8 @@
 
 use crate::byte_marks::{Wanted, find_starts};
 use crate::destinations::fields::{
-    RESOURCE_ATTRIBUTES, Value, for_each_attribute, for_each_resource_field, is_number, value_text,
+    RESOURCE_ATTRIBUTES, SCOPE_ATTRIBUTES, Value, for_each_attribute, for_each_resource_field,
+    is_number, next_field, value_text,
 };
 use crate::direct_path::is_plain_json_text;
 use crate::tape::{EventTape, FieldValue, MAX_KEY_BYTES};
@@ -1217,36 +1218,83 @@ impl PiiFirewall {
         let mut out = Vec::with_capacity(resource.len());
         for_each_resource_field(resource, |field, is_service| {
             if is_service || !self.enabled {
-                return out.extend_from_slice(field);
-            }
-            let start = out.len();
-            self.rewrite_proto_msg(field, cache, &mut out, ProtoSchema::Resource, 0);
-            // Lists and maps become text later, which also has names and numbers in it.
-            let mut masked = None;
-            for_each_attribute(&out[start..], RESOURCE_ATTRIBUTES, |name, value| {
-                if !is_number(value)
-                    && let Cow::Owned(text) = value_text(value)
-                {
-                    let text = self.mask_field(name, &text, cache);
-                    if !matches!(text, Some(Cow::Borrowed(_))) {
-                        masked = Some(text.map(|text| {
-                            let (mut value, mut pair) = (Vec::new(), Vec::new());
-                            append_len_field(1, &text, &mut value);
-                            append_len_field(1, name, &mut pair);
-                            append_len_field(2, &value, &mut pair);
-                            pair
-                        }));
-                    }
-                }
-            });
-            if let Some(pair) = masked {
-                out.truncate(start);
-                if let Some(pair) = pair {
-                    append_len_field(RESOURCE_ATTRIBUTES, &pair, &mut out);
-                }
+                out.extend_from_slice(field);
+            } else if next_field(field, &mut 0).is_some() {
+                let schema = ProtoSchema::Resource;
+                self.redact_part(field, schema, RESOURCE_ATTRIBUTES, cache, &mut out);
             }
         });
         out
+    }
+
+    /// An OTLP `InstrumentationScope` with everything personal masked.
+    pub(crate) fn redact_scope(&self, scope: &[u8], cache: &mut PiiCache) -> Vec<u8> {
+        if !self.enabled {
+            return scope.to_vec();
+        }
+        let mut out = Vec::with_capacity(scope.len());
+        let mut at = 0;
+        loop {
+            let start = at;
+            let Some(field) = next_field(scope, &mut at) else {
+                return out;
+            };
+            // (nothing says what is in fields that do not exist yet)
+            if matches!(field, (1..=3, 2) | (4, 0)) {
+                let schema = ProtoSchema::Scope;
+                self.redact_part(&scope[start..at], schema, SCOPE_ATTRIBUTES, cache, &mut out);
+            }
+        }
+    }
+
+    /// Append one field of an OTLP resource or scope, masked. Its attributes have the number
+    /// `attributes`.
+    fn redact_part(
+        &self,
+        field: &[u8],
+        schema: ProtoSchema,
+        attributes: u32,
+        cache: &mut PiiCache,
+        out: &mut Vec<u8>,
+    ) {
+        let start = out.len();
+        self.rewrite_proto_msg(field, cache, out, schema, 0);
+        // Lists and maps become text later, which also has names and numbers in it.
+        let mut masked = None;
+        for_each_attribute(&out[start..], attributes, |name, value| {
+            if !is_number(value)
+                && let Cow::Owned(text) = value_text(value)
+            {
+                let text = self.mask_field(name, &text, cache);
+                if !matches!(text, Some(Cow::Borrowed(_))) {
+                    masked = Some(text.map(|text| {
+                        let (mut value, mut pair) = (Vec::new(), Vec::new());
+                        append_len_field(1, &text, &mut value);
+                        append_len_field(1, name, &mut pair);
+                        append_len_field(2, &value, &mut pair);
+                        pair
+                    }));
+                }
+            }
+        });
+        if let Some(pair) = masked {
+            out.truncate(start);
+            if let Some(pair) = pair {
+                append_len_field(attributes, &pair, out);
+            }
+        }
+    }
+
+    /// The severity text of a log with everything personal masked.
+    #[inline]
+    pub(crate) fn mask_severity<'a>(&self, text: &'a [u8], cache: &mut PiiCache) -> Cow<'a, [u8]> {
+        // Only a custom rule finds something in a short word, and those have no trigger.
+        let is_word = text.len() <= 8 && text.iter().all(u8::is_ascii_alphabetic);
+        if !self.enabled || is_word && !self.finders.iter().any(|finder| finder.trigger == 0) {
+            return Cow::Borrowed(text);
+        }
+        self.mask_field(b"severity_text", text, cache)
+            .unwrap_or_default()
     }
 
     #[allow(clippy::too_many_lines)]

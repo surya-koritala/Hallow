@@ -101,7 +101,7 @@ use crate::destinations::{
 };
 use crate::exporter::LogExporter;
 use crate::fold::{Fate, LogFolders, SessionFolds};
-use crate::logs::{EmittedLog, LogBatchFramer, LogSample, MAX_SAMPLE_BYTES};
+use crate::logs::{EmittedLog, LogBatchFramer, LogSample, MAX_SAMPLE_BYTES, cut_sample};
 use crate::lookup::LookupRegistry;
 use crate::pii::{MaskOut, PiiCache, PiiFirewall, RedactOutcome};
 use crate::pipeline::{PipelineEngine, PipelineVmState, utf8_floor_boundary};
@@ -2182,6 +2182,13 @@ impl Masking<'_> {
             _ => Cow::Borrowed(resource),
         }
     }
+
+    fn scope<'a>(&mut self, scope: &'a [u8]) -> Cow<'a, [u8]> {
+        match &mut self.with {
+            Some((pii, cache)) => Cow::Owned(pii.redact_scope(scope, cache)),
+            _ => Cow::Borrowed(scope),
+        }
+    }
 }
 
 /// Fields that many logs have in common, as they are and encoded.
@@ -2503,30 +2510,55 @@ struct DirectDestBuffer {
     fields: RowFields,
 }
 
+/// A tag and a length take at most this many bytes.
+const MAX_LEN_BYTES: usize = 11;
+
 /// The logs of an OTLP batch that belong together. While the batch is made, its buffer only has the
 /// logs, in the order they came.
 #[derive(Debug, Default)]
 struct OtlpGroups {
-    /// These stay for the next batch, which often has the same ones.
+    /// These two stay for the next batch, which often has the same ones.
+    resources: Vec<OtlpResource>,
     groups: Vec<OtlpGroup>,
     runs: Vec<OtlpRun>,
     /// The group of the last log.
     last: usize,
+    /// Whether the logs are in one request that stays where it is.
+    in_request: bool,
+    /// Where the resource and the scope of the last log are in that request. Comparing long ones for
+    /// each log would take too long.
+    place: Option<[Range<usize>; 2]>,
+    /// Bytes of the resources and scopes in this batch.
+    around: usize,
+    /// Those of its first resource.
+    first_resource: usize,
 }
 
-/// The logs of one service with the same resource and scope.
+/// A resource, and the service that a pipeline may have given to its logs.
+#[derive(Debug)]
+struct OtlpResource {
+    service: Vec<u8>,
+    raw: Vec<u8>,
+    /// The start of its `ResourceLogs`, masked.
+    start: Vec<u8>,
+    /// Its groups in this batch.
+    first_group: usize,
+    last_group: usize,
+}
+
+/// The logs with the same resource and scope.
 #[derive(Debug)]
 struct OtlpGroup {
-    hash: usize,
-    service: Vec<u8>,
-    resource: Vec<u8>,
-    scope: Vec<u8>,
-    /// The start of its `ResourceLogs`.
+    resource: usize,
+    raw_scope: Vec<u8>,
+    /// The start of its `ScopeLogs`, masked.
     start: Vec<u8>,
     /// How long its logs in this batch are together.
     bytes: usize,
     first_run: usize,
     last_run: usize,
+    /// The next group of the resource in this batch.
+    next: usize,
 }
 
 /// Logs of one group next to each other. They start where the run before ends.
@@ -2537,113 +2569,194 @@ struct OtlpRun {
     next: usize,
 }
 
+impl OtlpGroup {
+    /// How long its `ScopeLogs` is, without the length itself.
+    const fn len(&self) -> usize {
+        self.start.len() + self.bytes
+    }
+}
+
 impl OtlpGroups {
     /// A new log is only compared with this many groups.
     const COMPARED: usize = 64;
-    const NO_RUN: usize = usize::MAX;
+    /// No run or no group.
+    const NONE: usize = usize::MAX;
 
     /// The group of a log.
     #[inline]
     fn find(&mut self, service: &[u8], fields: &LogFields<'_>, masking: &mut Masking<'_>) -> usize {
-        let is_it = |group: &OtlpGroup| {
-            same_name(&group.service, service)
-                && same_name(&group.scope, fields.scope)
-                && same_name(&group.resource, fields.resource)
-        };
-        if self.groups.get(self.last).is_some_and(is_it) {
-            return self.last;
+        if let Some(group) = self.groups.get(self.last) {
+            let resource = &self.resources[group.resource];
+            let is_there = || {
+                self.place == Some(Self::place_of(fields))
+                    || same_name(&group.raw_scope, fields.scope)
+                        && same_name(&resource.raw, fields.resource)
+            };
+            if same_name(&resource.service, service) && is_there() {
+                return self.last;
+            }
         }
-        let hash = KeptHeaders::hash(service) ^ fields.resource.len();
-        let first = self.groups.len().saturating_sub(Self::COMPARED);
-        let mut others = self.groups[first..].iter();
-        others
-            .rposition(|group| group.hash == hash && is_it(group))
-            .map_or_else(
-                || self.start(hash, service, fields, masking),
-                |at| first + at,
-            )
+        self.find_other(service, fields, masking)
+    }
+
+    fn place_of(fields: &LogFields<'_>) -> [Range<usize>; 2] {
+        [fields.resource, fields.scope].map(|part| {
+            let start = part.as_ptr().addr();
+            start..start + part.len()
+        })
+    }
+
+    fn set_in_request(&mut self, is_in: bool) {
+        (self.in_request, self.place) = (is_in, None);
     }
 
     #[cold]
-    fn start(
+    fn find_other(
         &mut self,
-        hash: usize,
         service: &[u8],
         fields: &LogFields<'_>,
         masking: &mut Masking<'_>,
     ) -> usize {
-        let (mut resource, mut start) = (Vec::new(), Vec::new());
-        append_resource(service, fields, masking, &mut resource);
-        if !resource.is_empty() {
-            append_len_field(1, &resource, &mut start);
-        }
-        self.groups.push(OtlpGroup {
-            hash,
-            service: service.to_vec(),
-            resource: fields.resource.to_vec(),
-            scope: fields.scope.to_vec(),
-            start,
-            bytes: 0,
-            first_run: Self::NO_RUN,
-            last_run: Self::NO_RUN,
+        let first = self.resources.len().saturating_sub(Self::COMPARED);
+        let resource = self.resources[first..]
+            .iter()
+            .rposition(|of| same_name(&of.service, service) && same_name(&of.raw, fields.resource))
+            .map(|at| first + at);
+        let resource = resource.unwrap_or_else(|| {
+            let (mut resource, mut start) = (Vec::new(), Vec::new());
+            append_resource(service, fields, masking, &mut resource);
+            if !resource.is_empty() {
+                append_len_field(1, &resource, &mut start);
+            }
+            self.resources.push(OtlpResource {
+                service: service.to_vec(),
+                raw: fields.resource.to_vec(),
+                start,
+                first_group: Self::NONE,
+                last_group: Self::NONE,
+            });
+            self.resources.len() - 1
         });
-        self.groups.len() - 1
+        let first = self.groups.len().saturating_sub(Self::COMPARED);
+        let group = self.groups[first..].iter().rposition(|group| {
+            group.resource == resource && same_name(&group.raw_scope, fields.scope)
+        });
+        let group = group.map(|at| first + at);
+        let group = group.unwrap_or_else(|| {
+            let mut start = Vec::new();
+            if !fields.scope.is_empty() {
+                append_len_field(1, &masking.scope(fields.scope), &mut start);
+            }
+            self.groups.push(OtlpGroup {
+                resource,
+                raw_scope: fields.scope.to_vec(),
+                start,
+                bytes: 0,
+                first_run: Self::NONE,
+                last_run: Self::NONE,
+                next: Self::NONE,
+            });
+            self.groups.len() - 1
+        });
+        self.place = self.in_request.then(|| Self::place_of(fields));
+        group
     }
 
     /// Add the log at `place` in the buffer to `group`.
     #[inline]
     fn add(&mut self, group: usize, place: Range<usize>) {
-        let before = self.groups[group].bytes;
-        self.groups[group].bytes += place.len();
         if group == self.last
             && let Some(run) = self.runs.last_mut()
         {
             run.end = place.end;
+            self.groups[group].bytes += place.len();
             return;
         }
+        self.start_run(group, &place);
+    }
+
+    #[cold]
+    fn start_run(&mut self, at: usize, place: &Range<usize>) {
         let run = self.runs.len();
         self.runs.push(OtlpRun {
             end: place.end,
-            next: Self::NO_RUN,
+            next: Self::NONE,
         });
-        let group_of = &mut self.groups[group];
-        if before == 0 {
-            group_of.first_run = run;
-        } else {
-            self.runs[group_of.last_run].next = run;
+        self.last = at;
+        let group = &mut self.groups[at];
+        group.bytes += place.len();
+        let before = std::mem::replace(&mut group.last_run, run);
+        if let Some(before) = self.runs.get_mut(before) {
+            before.next = run;
+            return;
         }
-        group_of.last_run = run;
-        self.last = group;
+        // The first log of this group in the batch.
+        group.first_run = run;
+        self.around += group.start.len() + 2 * MAX_LEN_BYTES;
+        let resource = &mut self.resources[group.resource];
+        let before = std::mem::replace(&mut resource.last_group, at);
+        if let Some(before) = self.groups.get_mut(before) {
+            before.next = at;
+            return;
+        }
+        resource.first_group = at;
+        self.around += resource.start.len();
+        if run == 0 {
+            self.first_resource = resource.start.len();
+        }
+    }
+
+    /// Bytes that count for the size of a batch besides its logs. The first resource does not, or
+    /// a very long one would be sent again for each log.
+    const fn extra(&self) -> usize {
+        self.around - self.first_resource
     }
 
     /// Append the batch that the `logs` in the buffer make, and start a new one.
     fn finish(&mut self, logs: &[u8], out: &mut Vec<u8>) {
-        for group in self.groups.iter_mut().filter(|group| group.bytes > 0) {
-            let mut scope = Vec::with_capacity(group.scope.len() + 4);
-            if !group.scope.is_empty() {
-                append_len_field(1, &group.scope, &mut scope);
+        for resource in &mut self.resources {
+            let first = std::mem::replace(&mut resource.first_group, Self::NONE);
+            resource.last_group = Self::NONE;
+            let groups = || {
+                std::iter::successors(self.groups.get(first), |group| self.groups.get(group.next))
+            };
+            let fields = groups().map(|group| 1 + varint_len(group.len()) + group.len());
+            let len = resource.start.len() + fields.sum::<usize>();
+            if groups().next().is_some() {
+                out.push(1 << 3 | WIRE_LEN);
+                encode_varint(len as u64, out);
+                out.extend_from_slice(&resource.start);
             }
-            let records = scope.len() + group.bytes;
-            let whole = group.start.len() + 1 + varint_len(records) + records;
-            out.push(1 << 3 | WIRE_LEN);
-            encode_varint(whole as u64, out);
-            out.extend_from_slice(&group.start);
-            out.push(2 << 3 | WIRE_LEN);
-            encode_varint(records as u64, out);
-            out.extend_from_slice(&scope);
-            let mut at = group.first_run;
-            while let Some(run) = self.runs.get(at) {
-                let start = at.checked_sub(1).map_or(0, |before| self.runs[before].end);
-                out.extend_from_slice(&logs[start..run.end]);
-                at = run.next;
+            for group in groups() {
+                out.push(2 << 3 | WIRE_LEN);
+                encode_varint(group.len() as u64, out);
+                out.extend_from_slice(&group.start);
+                let mut at = group.first_run;
+                while let Some(run) = self.runs.get(at) {
+                    let start = at.checked_sub(1).map_or(0, |before| self.runs[before].end);
+                    out.extend_from_slice(&logs[start..run.end]);
+                    at = run.next;
+                }
             }
-            group.bytes = 0;
         }
         self.runs.clear();
-        self.groups
-            .retain(|group| group.service.len() + group.resource.len() <= KeptFields::MAX_BYTES);
-        if self.groups.len() > Self::COMPARED {
+        (self.around, self.first_resource) = (0, 0);
+        let is_long = |text: &[&Vec<u8>]| {
+            text.iter().map(|part| part.len()).sum::<usize>() > KeptFields::MAX_BYTES
+        };
+        if self.groups.len() > Self::COMPARED
+            || self
+                .resources
+                .iter()
+                .any(|of| is_long(&[&of.service, &of.raw]))
+            || self.groups.iter().any(|group| is_long(&[&group.raw_scope]))
+        {
             self.groups.clear();
+            self.resources.clear();
+        }
+        for group in &mut self.groups {
+            group.bytes = 0;
+            (group.first_run, group.last_run, group.next) = (Self::NONE, Self::NONE, Self::NONE);
         }
     }
 }
@@ -2946,7 +3059,7 @@ impl DirectDestBuffer {
         if target.format == DirectDestFormat::OtlpHttp {
             let logs = std::mem::take(&mut self.buf);
             let tracked = std::mem::take(&mut self.tracked_cap);
-            self.ensure_buf(logs.len() + logs.len() / 8);
+            self.ensure_buf(logs.len() + self.otlp.around);
             self.buf.clear();
             self.otlp.finish(&logs, &mut self.buf);
             if let Some(pool) = self.output_pool.as_ref().filter(|_| tracked > 0) {
@@ -3111,8 +3224,14 @@ fn write_sample(
     mut masking: Masking<'_>,
     sample: &mut LogSample,
 ) {
-    append_resource(rec.service_name, fields, &mut masking, &mut sample.resource);
-    sample.scope.extend_from_slice(fields.scope);
+    // (what does not fit is cut before it is masked)
+    let (resource, scope) = (cut_sample(fields.resource), cut_sample(fields.scope));
+    let of = LogFields {
+        resource: &resource,
+        ..*fields
+    };
+    append_resource(rec.service_name, &of, &mut masking, &mut sample.resource);
+    sample.scope.extend_from_slice(&masking.scope(&scope));
 
     let out = &mut sample.record;
     let add_time = |number: u8, time: u64, out: &mut Vec<u8>| {
@@ -3223,6 +3342,12 @@ fn push_whole_record(out: &mut Vec<u8>, record: &[u8], text: &[u8], masking: &mu
                     append_any(name, &value, &mut masked);
                 }
             }),
+            (3, WIRE_LEN) => {
+                if let Some((pii, cache)) = &mut masking.with {
+                    let text = pii.mask_severity(inside(value), cache);
+                    append_len_field(3, &text, &mut masked);
+                }
+            }
             // The name of the event is text that the sender chose.
             (12, WIRE_LEN) => {
                 if let Some(name) = masking.field(b"event_name", Value::Text(inside(value))) {
@@ -3230,7 +3355,7 @@ fn push_whole_record(out: &mut Vec<u8>, record: &[u8], text: &[u8], masking: &mu
                 }
             }
             // (nothing says what is in fields that do not exist yet)
-            (1..=3 | 7..=11, _) => masked.extend_from_slice(field),
+            (1 | 2 | 7..=11, _) => masked.extend_from_slice(field),
             _ => {}
         }
     }
@@ -3894,7 +4019,8 @@ impl DirectBatchSession {
             }
 
             let row_cap = target.max_rows.min(source_max_rows.max(1));
-            if (dbuf.rows >= row_cap || dbuf.buf.len() >= target.max_bytes)
+            let len = dbuf.buf.len() + dbuf.otlp.extra();
+            if (dbuf.rows >= row_cap || len >= target.max_bytes)
                 && let Some(batch) = dbuf.finish(target)
             {
                 ready.push(batch);
@@ -3912,6 +4038,13 @@ impl DirectBatchSession {
     ) -> LogCounts {
         self.finish_batches(state, ready);
         self.take_counts(state)
+    }
+
+    /// Say whether the logs that follow are in one request that stays where it is.
+    fn set_in_request(&mut self, is_in: bool) {
+        for buffer in &mut self.buffers {
+            buffer.otlp.set_in_request(is_in);
+        }
     }
 
     /// Move every batch that is not empty into `ready`.
@@ -4102,16 +4235,20 @@ fn encode_otlp_logs_into_session(
     limit: &mut PartLimit,
 ) -> (usize, bool) {
     let (mut seen, mut done, mut full) = (0usize, skip, false);
+    session.set_in_request(true);
 
     let scanned = scan_export_logs_request(otlp_wire, |rec| {
         seen += 1;
         if full || seen <= skip {
             return;
         }
+        let severity_text = state
+            .pii
+            .mask_severity(rec.severity_text, &mut session.pii_cache);
         let direct_rec = DirectLogRecord {
             timestamp_ns: rec.time_unix_nano,
             severity_number: rec.severity_number,
-            severity_text: rec.severity_text,
+            severity_text: &severity_text,
             service_name: rec.service_name,
             body: rec.body,
         };
@@ -4119,6 +4256,7 @@ fn encode_otlp_logs_into_session(
         done = seen;
         full = limit.reached(ready);
     });
+    session.set_in_request(false);
     (done, scanned.is_err())
 }
 
@@ -4496,14 +4634,16 @@ pub fn encode_otlp_logs_direct_for_dest(
     batch_uid: u64,
 ) -> Option<EncodedHttpBatch> {
     let mut dest = OneDestination::new(dest_cfg, pii, batch_uid)?;
+    let mut cache = pii.new_cache();
     let _ = scan_export_logs_request(otlp_wire, |log| {
+        let severity = pii.mask_severity(log.severity_text, &mut cache);
         let rec = DirectLogRecord {
             timestamp_ns: match log.time_unix_nano {
                 0 => log.observed_time_unix_nano,
                 time => time,
             },
             severity_number: log.severity_number,
-            severity_text: match log.severity_text {
+            severity_text: match &*severity {
                 b"" => severity_num_to_text(log.severity_number).as_bytes(),
                 text => text,
             },
@@ -5401,6 +5541,13 @@ final_route = true
             pair(6, b"odd", &[any(2, b"x"), text("123-45-6789")].concat()),
         ]
         .concat();
+        let library = [
+            any(1, b"lib of yan@example.com"),
+            any(2, b"1.0"),
+            pair(3, b"owner", &text("zoe@example.com")),
+            pair(3, b"names", &names),
+        ]
+        .concat();
         let mut request = Vec::new();
         // The same name in two places, an id that the log has already, and nothing at all.
         for (resource, attributes, ids) in [
@@ -5423,14 +5570,20 @@ final_route = true
         ] {
             let mut record = number(1 << 3 | 1, &1_776_000_000_123_000_000u64.to_le_bytes());
             record.extend([2 << 3, 17]);
+            if ids {
+                append_len_field(3, b"bad for ida@example.com", &mut record);
+            }
             append_len_field(5, &text("paid by gus@example.com"), &mut record);
             record.extend_from_slice(&attributes);
             if ids {
                 append_len_field(9, &[0xA1; 16], &mut record);
                 append_len_field(10, &[0x0B; 8], &mut record);
             }
-            let scope = any(2, &any(2, &record));
-            append_len_field(1, &[any(1, resource), scope].concat(), &mut request);
+            let mut logs = any(2, &record);
+            if ids {
+                logs.splice(..0, any(1, &library));
+            }
+            append_len_field(1, &[any(1, resource), any(2, &logs)].concat(), &mut request);
         }
         request.into()
     }
@@ -5663,6 +5816,108 @@ final_route = true
             assert_eq!(sent, pushed);
             assert_eq!(order.len(), pushed.len());
         }
+    }
+
+    #[tokio::test]
+    async fn a_long_resource_does_not_make_otlp_batches_long() {
+        const LONG: usize = 200_000;
+        let mut cfg = minimal_eligible_config();
+        cfg.pii.enabled = true;
+        cfg.logs.enabled = false;
+        cfg.destinations.destinations[0].kind = DestinationKind::OtlpHttp;
+        let pii = Arc::new(PiiFirewall::compile(&cfg.pii).unwrap());
+        let router = Arc::new(DestinationRouter::spawn(&cfg.destinations).unwrap());
+        let state = state_for(&cfg, pii, router);
+        let resource = |letter: u8| {
+            let mut resource = Vec::new();
+            append_attribute(
+                RESOURCE_ATTRIBUTES,
+                b"a",
+                &vec![letter; LONG],
+                &mut resource,
+            );
+            resource
+        };
+        let read = |batch: &[u8]| {
+            let mut logs = Vec::new();
+            scan_export_logs_request(batch, |log| {
+                let letter = log.raw_resource.last().copied();
+                logs.push((letter, log.raw_scope.to_vec(), log.body.to_vec()));
+            })
+            .unwrap();
+            logs
+        };
+
+        // Many scopes of one resource, and two resources in turn.
+        let mut request = Vec::new();
+        for (letter, scopes) in [(b'x', 2000), (b'y', 3), (b'x', 3), (b'y', 3)] {
+            let mut of = Vec::new();
+            append_len_field(1, &resource(letter), &mut of);
+            for scope in 0..scopes {
+                let (mut name, mut logs) = (Vec::new(), Vec::new());
+                append_len_field(1, format!("scope {scope}").as_bytes(), &mut name);
+                append_len_field(1, &name, &mut logs);
+                for log in 0..3 {
+                    let (mut body, mut record) = (Vec::new(), Vec::new());
+                    append_len_field(1, format!("log {log}").as_bytes(), &mut body);
+                    append_len_field(5, &body, &mut record);
+                    append_len_field(2, &record, &mut logs);
+                }
+                append_len_field(2, &logs, &mut of);
+            }
+            append_len_field(1, &of, &mut request);
+        }
+        let mut logs = RequestLogs {
+            body: request.clone().into(),
+            format: RequestFormat::Otlp,
+            done: 0,
+            broken: false,
+        };
+        let mut session = DirectBatchSession::new(&state);
+        let mut ready = Vec::new();
+        while !logs
+            .encode_part(&state, &mut session, &mut ready)
+            .unwrap()
+            .1
+        {}
+        let sizes = ready.iter().map(|item| item.batch.body.len());
+        assert!(sizes.sum::<usize>() < request.len() * 11 / 10);
+        let mut sent: Vec<_> = ready
+            .drain(..)
+            .flat_map(|item| read(&item.batch.body))
+            .collect();
+        let mut pushed = read(&request);
+        sent.sort_unstable();
+        pushed.sort_unstable();
+        assert_eq!(sent, pushed);
+
+        // Pipelines can give each log its own service. Here the resource also changes in its place.
+        let mut long = resource(b'x');
+        let services: Vec<_> = (0..100).map(|at| format!("svc-{}", at / 2)).collect();
+        for (at, service) in services.iter().enumerate() {
+            *long.last_mut().unwrap() = b'a' + u8::from(at % 2 == 1);
+            let rec = DirectLogRecord {
+                timestamp_ns: 1,
+                severity_number: 9,
+                severity_text: b"INFO",
+                service_name: service.as_bytes(),
+                body: b"text",
+            };
+            let fields = LogFields {
+                resource: &long,
+                ..Default::default()
+            };
+            session.push_record(&rec, &fields, &state, &mut ready);
+        }
+        session.flush_all(&state, &mut ready);
+        let max = state.plan.as_ref().unwrap().target(0).unwrap().max_bytes;
+        let mut letters = Vec::new();
+        for item in &ready {
+            assert!(item.batch.body.len() < max + 2 * LONG + 10_000);
+            letters.extend(read(&item.batch.body).into_iter().map(|log| log.0));
+        }
+        letters.sort_unstable();
+        assert_eq!(letters, [[Some(b'a'); 50], [Some(b'b'); 50]].concat());
     }
 
     /// Both batches have the same logs with the same resources and scopes, and those of one resource

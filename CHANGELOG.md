@@ -50,6 +50,7 @@ All notable changes to **Hallow** are documented in this file.
 ### Fixed (Masking in JSON Logs)
 - **Values right after a JSON escape are masked (`src/pii.rs`):** In a JSON log, a card number, key or other value directly after `\n`, `\t` or an escape such as `\u003c` was not masked. An e-mail address there was masked together with the letter of the escape, which left JSON that cannot be read.
 - **Names and numbers inside lists and maps (`src/pii.rs`):** In OTLP resource attributes, only the text values inside a list or map were masked. Names and numbers there are now masked too.
+- **Severity text and scope of OpenTelemetry logs (`src/pii.rs`, `src/server.rs`):** The severity text, and the name, version and attributes of the scope, were not masked in logs. They are now.
 
 ### Fixed (Fields of a Log)
 - **Splunk, ClickHouse and webhooks now get all fields of a log:** Only time, severity, service and text were sent. The host, file, pod, trace ids, all other fields, and the count of folded logs (`hallow.dedup.count`) were lost without a warning.

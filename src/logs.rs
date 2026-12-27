@@ -16,6 +16,7 @@ use crate::wire::{
     LogRecordView, append_len_field, encode_varint, read_len_delimited, read_tag, skip_field,
 };
 use bytes::Bytes;
+use std::borrow::Cow;
 use std::collections::HashMap;
 use std::hash::{BuildHasher, Hasher};
 use wide::u8x64;
@@ -985,15 +986,16 @@ impl DrainLogFolder {
             self.fold_window_ns,
             &mut self.stats,
             |sample| {
+                write(scratch);
+                sample.store(&scratch.resource, &scratch.scope, &scratch.record);
                 for part in [
                     &mut scratch.resource,
                     &mut scratch.scope,
                     &mut scratch.record,
                 ] {
                     part.clear();
+                    part.shrink_to(4 * MAX_SAMPLE_BYTES);
                 }
-                write(scratch);
-                sample.store(&scratch.resource, &scratch.scope, &scratch.record);
             },
             &mut |log| closed.push(log.to_owned()),
         );
@@ -1224,6 +1226,16 @@ impl DrainLogFolder {
         self.unlink_lru(idx);
         self.push_lru_head(idx);
     }
+}
+
+/// A message without what does not fit in a sample.
+pub(crate) fn cut_sample(src: &[u8]) -> Cow<'_, [u8]> {
+    if src.len() <= MAX_SAMPLE_BYTES {
+        return Cow::Borrowed(src);
+    }
+    let mut cut = Vec::new();
+    store_sample(&mut cut, src, None);
+    Cow::Owned(cut)
 }
 
 /// Copy a message. Of a long one, only the fields that fit are kept, and the text (field `body`) is
