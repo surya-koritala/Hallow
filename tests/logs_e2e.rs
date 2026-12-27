@@ -453,7 +453,10 @@ fn single_core_tokenizer_and_drain_folder_throughput_benchmark() {
     );
 
     // Also measure full end-to-end wire scan + SIMD tokenize + DrainLogFolder storm collapse single-core!
-    let mut folder = hallow::logs::DrainLogFolder::new(&LogsConfig::default());
+    let mut folder = hallow::logs::DrainLogFolder::new(&LogsConfig {
+        enabled: true,
+        ..Default::default()
+    });
     let storm_lines: Vec<String> = (0..1_000)
         .map(|i| {
             format!(

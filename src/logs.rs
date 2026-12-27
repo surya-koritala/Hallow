@@ -1608,7 +1608,10 @@ mod tests {
             );
             crate::direct_path::append_attribute(1, b"zone", b"z1", &mut resource);
 
-            let mut folder = DrainLogFolder::new(&LogsConfig::default());
+            let mut folder = DrainLogFolder::new(&LogsConfig {
+                enabled: true,
+                ..Default::default()
+            });
             let mut framer = LogBatchFramer::new(100);
             for _ in 0..3 {
                 scan_export_logs_request(&batch, |log| {

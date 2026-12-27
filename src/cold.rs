@@ -851,6 +851,8 @@ impl MetricArrowBatcher {
                     pushed += 1;
                     if head.len() + about.len() > MAX_REPEATED_METRIC_HEAD {
                         head.clear();
+                    }
+                    if about.len() > MAX_REPEATED_METRIC_HEAD {
                         about.clear();
                     }
                 }
@@ -3380,10 +3382,11 @@ mod tests {
                 let point = [&[3 << 3 | 1], &time.to_le_bytes()[..]].concat();
                 append_len_field(1, &point, &mut points);
             }
+            points.extend_from_slice(&[2 << 3, 2, 3 << 3, 1]); // a sum that only grows
             let mut metric = Vec::new();
             append_len_field(1, b"cpu", &mut metric);
             append_len_field(2, "d".repeat(description).as_bytes(), &mut metric);
-            append_len_field(5, &points, &mut metric);
+            append_len_field(7, &points, &mut metric);
             let mut request = metric;
             for field in [2, 2, 1] {
                 let mut outer = Vec::new();
@@ -3400,6 +3403,11 @@ mod tests {
                 (first.name.as_str(), first.description.len()),
                 ("cpu", description)
             );
+            let last = Metric::decode(raw.value(POINTS - 1)).unwrap();
+            let Some(metric::Data::Sum(sum)) = last.data else {
+                panic!("not a sum");
+            };
+            assert!(sum.is_monotonic && sum.aggregation_temporality == 2);
             assert!(raw.value_data().len() < description + POINTS * max);
         }
     }

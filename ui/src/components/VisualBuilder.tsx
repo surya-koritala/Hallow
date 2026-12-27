@@ -215,7 +215,7 @@ function defaultPii(): PiiModel {
 
 function defaultLogs(): LogsModel {
   return {
-    enabled: true,
+    enabled: false,
     fold_window: '5s',
     extra: {},
   };

@@ -6288,9 +6288,8 @@ final_route = true
                             return;
                         };
                         same(Some(&direct), Some(&encode(&logs)));
-                        let masked = steps.ends_with(r#"{ type = "redact_pii" }"#)
-                            && routes.matches("name").count() == 1;
-                        if masks && (masked || routes.contains(r#""false""#)) {
+                        // (the name of a service is never masked)
+                        if masks && !steps.contains(r#"field = "service""#) {
                             assert!(!text(&direct).contains("@example.com"), "{what}");
                         }
                     };

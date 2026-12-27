@@ -1071,10 +1071,13 @@ echo "ERROR: ClickHouse did not recover after docker start" >&2
 exit 1
 START_CH
 
-  ssh $SSH_OPTS "ec2-user@${SINK_PUB}" python3 - "$SUT_PRIV" <<'PY_DRAIN'
+  # With wal_mode=always each batch is on disk until it is sent, so under live traffic a little always is.
+  local drained_bytes=0
+  if [ "$wal_mode" = "always" ] && [ "$pause_before_kill" -eq 0 ]; then drained_bytes=$((post_restart_wal / 20)); fi
+  ssh $SSH_OPTS "ec2-user@${SINK_PUB}" python3 - "$SUT_PRIV" "$drained_bytes" <<'PY_DRAIN'
 import sys, time, urllib.request
 
-ip = sys.argv[1]
+ip, drained_bytes = sys.argv[1], int(sys.argv[2])
 deadline = time.time() + 180.0
 last = None
 while time.time() < deadline:
@@ -1089,7 +1092,7 @@ while time.time() < deadline:
             elif line.startswith('hallow_dest_disk_buffer_replayed_total{dest="clickhouse_dur"'):
                 rep = int(float(line.split()[1]))
         last = (cb, wal, rep)
-        if cb == 0 and wal == 0 and rep > 0:
+        if cb == 0 and wal <= drained_bytes and rep > 0:
             sys.exit(0)
     except Exception as exc:
         last = str(exc)
@@ -1098,7 +1101,7 @@ raise SystemExit(f"ERROR: WAL failed to drain within 180s! Last state: {last}")
 PY_DRAIN
   local wal_drain_ms=$(( $(now_ms) - t_ch_start_ms ))
   scrape_sut_metrics "${case_out}/metrics_post_drain.txt"
-  log "    WAL drained cleanly to 0 bytes & circuit closed in ${wal_drain_ms} ms!"
+  log "    WAL drained to at most ${drained_bytes} bytes & circuit closed in ${wal_drain_ms} ms!"
 
   # 8. Brief post-recovery run, clean stop generator, graceful flush, and SQL reconciliation
   sleep "$POST_RECOVERY_SECS"
@@ -1196,14 +1199,15 @@ REMOTE_RECONCILE
   # Write per-case structured summary combining metrics + SQL reconciliation
   python3 - "$case_id" "$case_name" "$wal_mode" "$wal_sync" "$pause_before_kill" \
     "$outage_cb" "$outage_wal" "$pre_kill_wal" "$post_restart_wal" "$wal_drain_ms" \
-    "${case_out}/reconcile.json" "${case_out}/metrics_post_drain.txt" "${case_out}/case_summary.json" <<'PYCASE' | tee -a "$LOG_FILE"
+    "${case_out}/reconcile.json" "${case_out}/metrics_post_drain.txt" "${case_out}/metrics_final.txt" \
+    "${case_out}/case_summary.json" <<'PYCASE' | tee -a "$LOG_FILE"
 import json, sys
 
 (
     case_id, case_name, wal_mode, wal_sync, pause_s,
     outage_cb, outage_wal, pre_kill_wal, post_restart_wal, wal_drain_ms,
-    rec_path, post_drain_met_path, out_path,
-) = sys.argv[1:14]
+    rec_path, post_drain_met_path, final_met_path, out_path,
+) = sys.argv[1:15]
 
 rec = json.load(open(rec_path, encoding="utf-8"))
 replayed = 0
@@ -1214,6 +1218,12 @@ with open(post_drain_met_path, encoding="utf-8") as f:
             replayed = int(float(line.split()[1]))
         elif line.startswith('hallow_dest_disk_buffer_bytes{dest="clickhouse_dur"'):
             post_drain_wal = int(float(line.split()[1]))
+# With wal_mode = "always" the queue is empty only once the traffic has stopped.
+final_wal = -1
+with open(final_met_path, encoding="utf-8") as f:
+    for line in f:
+        if line.startswith('hallow_dest_disk_buffer_bytes{dest="clickhouse_dur"'):
+            final_wal = int(float(line.split()[1]))
 
 summary = {
     "case_id": case_id,
@@ -1226,6 +1236,7 @@ summary = {
     "pre_kill_wal_bytes": int(pre_kill_wal),
     "post_restart_wal_bytes": int(post_restart_wal),
     "post_drain_wal_bytes": post_drain_wal,
+    "final_wal_bytes": final_wal,
     "wal_replayed_batches": replayed,
     "wal_drain_ms": int(wal_drain_ms),
     **rec,
@@ -1381,8 +1392,8 @@ for cid in ("case_a", "case_b", "case_c"):
         failures.append(f"{cid}: pre_kill_wal_bytes <= 0")
     if c["post_restart_wal_bytes"] <= 0:
         failures.append(f"{cid}: post_restart_wal_bytes <= 0")
-    if c["post_drain_wal_bytes"] != 0:
-        failures.append(f"{cid}: post_drain_wal_bytes != 0 ({c['post_drain_wal_bytes']})")
+    if c["final_wal_bytes"] != 0:
+        failures.append(f"{cid}: final_wal_bytes != 0 ({c['final_wal_bytes']})")
     if c["pii_leaks"] != 0:
         failures.append(f"{cid}: pii_leaks == {c['pii_leaks']} (expected 0)")
 
