@@ -515,8 +515,9 @@ pub(crate) struct PrefixKey {
     p2: u64,
 }
 
-/// What the kind of a JSON log depends on: its message and level, and the names of its fields. The
-/// other values do not matter. There is none without a message.
+/// What the kind of a JSON log depends on: its message, level and outcome, and the names of its
+/// fields. The other values do not matter, except `true` and `false`. There is none without a
+/// message.
 fn json_kind(body: &[u8]) -> Option<[u64; 2]> {
     let (mut texts, mut names) = (0, 0);
     let (mut has_message, mut in_text) = (false, false);
@@ -527,26 +528,46 @@ fn json_kind(body: &[u8]) -> Option<[u64; 2]> {
         if body[after..].starts_with(b"\":") {
             let name = &word[..end];
             names = mix64(names ^ hash_bytes(name));
-            let mut short = [0; 8];
-            if let Some(start) = short.get_mut(..name.len()) {
-                start.copy_from_slice(name);
+            let last = memchr::memrchr(b'.', name).map_or(name, |dot| &name[dot + 1..]);
+            let mut short = [0; 12];
+            if let Some(start) = short.get_mut(..last.len()) {
+                start.copy_from_slice(last);
                 short.make_ascii_lowercase();
             }
+            let role = &short[..last.len().min(12)];
             let is_message = matches!(
-                &short,
-                b"msg\0\0\0\0\0"
-                    | b"message\0"
-                    | b"event\0\0\0"
-                    | b"error\0\0\0"
-                    | b"err\0\0\0\0\0"
-                    | b"log\0\0\0\0\0"
-                    | b"text\0\0\0\0"
-                    | b"@m\0\0\0\0\0\0"
-                    | b"@mt\0\0\0\0\0"
+                role,
+                b"msg"
+                    | b"message"
+                    | b"event"
+                    | b"error"
+                    | b"err"
+                    | b"log"
+                    | b"text"
+                    | b"@m"
+                    | b"@mt"
             );
+            let is_outcome = matches!(
+                role,
+                b"status"
+                    | b"status_code"
+                    | b"statuscode"
+                    | b"code"
+                    | b"outcome"
+                    | b"result"
+                    | b"action"
+            );
+            let value = trim_edge_punct(word.get(end + 2..).unwrap_or_default().trim_ascii());
             has_message |= is_message;
-            in_text =
-                is_message || matches!(&short, b"level\0\0\0" | b"lvl\0\0\0\0\0" | b"severity");
+            in_text = is_message
+                || is_outcome
+                || matches!(role, b"level" | b"lvl" | b"severity")
+                || matches!(value, b"true" | b"false");
+            if is_outcome && value.len() <= 3 {
+                // (404 is not the same as 200)
+                texts = mix64(texts ^ hash_bytes(value));
+                return true;
+            }
         }
         if in_text {
             texts = mix64(texts ^ classify_token(word, has_digit).hash);
@@ -1535,6 +1556,18 @@ mod tests {
             ("then", "and"),
             ("user", "admin"),
             (r#","tags":["a"]"#, ""),
+        ] {
+            assert_ne!(kind(log), kind(&log.replace(from, to)), "{from} {to}");
+        }
+        // How it ended counts too.
+        let log = r#"{"message":"login","http.status_code":200,"status": "200","event.outcome":"success","log.level":"info","ok":true,"n":1}"#;
+        assert_eq!(kind(log), kind(&log.replace(r#""n":1"#, r#""n":2"#)));
+        for (from, to) in [
+            (":200", ":500"),
+            (r#""200""#, r#""403""#),
+            ("success", "failure"),
+            ("info", "error"),
+            ("true", "false"),
         ] {
             assert_ne!(kind(log), kind(&log.replace(from, to)), "{from} {to}");
         }

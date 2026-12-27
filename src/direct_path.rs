@@ -2877,7 +2877,8 @@ fn write_sample(
         }
     };
     add_time(1, rec.timestamp_ns, out);
-    out.extend_from_slice(&[2 << 3, rec.severity_number]);
+    out.push(2 << 3);
+    encode_varint(u64::from(rec.severity_number), out);
     for (number, bytes) in [
         (3, rec.severity_text),
         (9, fields.trace_id),

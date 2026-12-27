@@ -30,7 +30,7 @@ All notable changes to **Hallow** are documented in this file.
 
 ### Changed (Which Logs Are Folded Together)
 - **Ids inside words (`src/logs.rs`):** Logs that differ only in a number or hex id inside a word, such as `/users/17` and `/users/18`, `req-7efd633da7` or `HTTP/1.1`, are now one kind. Near the start of a log each of them was a kind of its own, so such logs were not folded at all.
-- **JSON logs (`src/logs.rs`):** JSON logs with a message field (`msg`, `message`, `event`, `error`, `err`, `log`, `text`, `@m` or `@mt`) are one kind when the message, the level and the names of the fields are the same. The other values do not matter. Before, logs with different messages could be folded into one when the message was not among the first three fields.
+- **JSON logs (`src/logs.rs`):** JSON logs with a message field (`msg`, `message`, `event`, `error`, `err`, `log`, `text`, `@m` or `@mt`) are one kind when the message, the level, the outcome (`status`, `status_code`, `code`, `outcome`, `result`, `action`) and the names of the fields are the same. The other values do not matter, except `true` and `false`. Before, logs with different messages could be folded into one when the message was not among the first three fields.
 - **New `hallow.template_id` values:** The ids of the kinds are different from those of older versions.
 
 ### Fixed (Folding of Long Logs)
