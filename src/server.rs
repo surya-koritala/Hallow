@@ -3690,7 +3690,7 @@ async fn dispatch_otlp_payload(
             &ctx.exporter,
             &ctx.metrics,
         ),
-        ExportKind::Logs => {
+        ExportKind::Logs | ExportKind::EncodedLogs => {
             if !ctx.capture.is_active() {
                 let dstate = Arc::clone(&*ctx.direct.state_rx.borrow());
                 if dstate.is_active() {
@@ -3824,7 +3824,9 @@ async fn handle_http_otlp(
     let wire_payload = if is_json {
         let transcoded = match kind {
             ExportKind::Traces => crate::otlp_json::transcode_otlp_json_traces(&decoded),
-            ExportKind::Logs => crate::otlp_json::transcode_otlp_json_logs(&decoded),
+            ExportKind::Logs | ExportKind::EncodedLogs => {
+                crate::otlp_json::transcode_otlp_json_logs(&decoded)
+            }
             ExportKind::Metrics => crate::otlp_json::transcode_otlp_json_metrics(&decoded),
         };
         match transcoded {

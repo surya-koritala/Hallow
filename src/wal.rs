@@ -728,6 +728,7 @@ fn kind_to_u8(kind: ExportKind) -> u8 {
         ExportKind::Traces => 0,
         ExportKind::Metrics => 1,
         ExportKind::Logs => 2,
+        ExportKind::EncodedLogs => 3,
     }
 }
 
@@ -736,6 +737,7 @@ fn u8_to_kind(code: u8) -> Option<ExportKind> {
         0 => Some(ExportKind::Traces),
         1 => Some(ExportKind::Metrics),
         2 => Some(ExportKind::Logs),
+        3 => Some(ExportKind::EncodedLogs),
         _ => None,
     }
 }

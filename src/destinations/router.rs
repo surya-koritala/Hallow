@@ -227,7 +227,7 @@ const fn signal_to_export_kind(signal: DestSignal) -> ExportKind {
 
 const fn export_kind_to_signal(kind: ExportKind) -> DestSignal {
     match kind {
-        ExportKind::Logs => DestSignal::Logs,
+        ExportKind::Logs | ExportKind::EncodedLogs => DestSignal::Logs,
         ExportKind::Metrics => DestSignal::Metrics,
         ExportKind::Traces => DestSignal::Traces,
     }
@@ -284,20 +284,30 @@ impl BatchPayload {
     }
 
     /// The form kept on disk or in the dead letter store. `endpoint` is the configured address.
-    fn to_persisted_bytes(&self, endpoint: &str) -> Bytes {
-        match self {
-            Self::Otlp(b) => b.clone(),
-            Self::PreEncoded(enc) => encode_preencoded_wire(enc, endpoint),
+    fn to_stored(&self, signal: DestSignal, endpoint: &str) -> ExportJob {
+        let (kind, payload) = match self {
+            Self::Otlp(b) => (signal_to_export_kind(signal), b.clone()),
+            Self::PreEncoded(enc) => (
+                ExportKind::EncodedLogs,
+                encode_preencoded_wire(enc, endpoint),
+            ),
+        };
+        ExportJob {
+            kind,
+            payload,
+            item_count: usize::try_from(self.event_count(signal))
+                .unwrap_or(usize::MAX)
+                .max(1),
         }
     }
 
-    fn from_persisted_bytes(raw: Bytes, endpoint: &str) -> Self {
-        if raw.starts_with(PREENCODED_WIRE_MAGIC)
-            && let Some(enc) = decode_preencoded_wire(&raw, endpoint)
-        {
-            return Self::PreEncoded(enc);
+    /// `None` if this version cannot read it. The kind decides how to read `raw`, never `raw`
+    /// itself, because clients choose what is in there.
+    fn from_stored(kind: ExportKind, raw: Bytes, endpoint: &str) -> Option<Self> {
+        match kind {
+            ExportKind::EncodedLogs => decode_preencoded_wire(&raw, endpoint).map(Self::PreEncoded),
+            ExportKind::Logs | ExportKind::Metrics | ExportKind::Traces => Some(Self::Otlp(raw)),
         }
-        Self::Otlp(raw)
     }
 }
 
@@ -662,7 +672,10 @@ fn record_dropped_batch(
     payload: &BatchPayload,
     reason: &str,
 ) {
-    let events = payload.event_count(signal);
+    record_dropped_events(dest, signal, payload.event_count(signal), reason);
+}
+
+fn record_dropped_events(dest: &DestRuntime, signal: DestSignal, events: u64, reason: &str) {
     if events == 0 {
         return;
     }
@@ -731,14 +744,7 @@ impl DestRuntime {
         let Ok(mut wal) = wal_mu.lock() else {
             return SpillOutcome::Unavailable;
         };
-        let ev_count = usize::try_from(payload.event_count(signal))
-            .unwrap_or(usize::MAX)
-            .max(1);
-        let job = ExportJob {
-            kind: signal_to_export_kind(signal),
-            payload: payload.to_persisted_bytes(&self.cfg.endpoint),
-            item_count: ev_count,
-        };
+        let job = payload.to_stored(signal, &self.cfg.endpoint);
         match wal.append_with_policy(&job, batch_uid, self.wal_policy) {
             Ok(stats) => {
                 self.metrics
@@ -866,14 +872,7 @@ impl DestRuntime {
         let Ok(mut wal) = wal_mu.lock() else {
             return false;
         };
-        let ev_count = usize::try_from(payload.event_count(signal))
-            .unwrap_or(usize::MAX)
-            .max(1);
-        let job = ExportJob {
-            kind: signal_to_export_kind(signal),
-            payload: payload.to_persisted_bytes(&self.cfg.endpoint),
-            item_count: ev_count,
-        };
+        let job = payload.to_stored(signal, &self.cfg.endpoint);
         if wal
             .append_with_policy(&job, batch_uid, WalFullPolicy::AllowOverflow)
             .is_ok()
@@ -1672,12 +1671,18 @@ impl DestinationRouter {
                     summary.failed += 1;
                     continue;
                 };
-                let Some((sig, batch_uid, payload)) = decode_dlq_envelope(&raw) else {
+                let Some((kind, batch_uid, payload)) = decode_dlq_envelope(&raw) else {
                     summary.failed += 1;
                     continue;
                 };
-                match deliver_single_batch(rt, sig, &payload, batch_uid).await {
-                    Ok((events, bytes)) => {
+                let Some(payload) = BatchPayload::from_stored(kind, payload, &rt.cfg.endpoint)
+                else {
+                    summary.failed += 1;
+                    continue;
+                };
+                let item = BatchItem { payload, batch_uid };
+                match deliver_batch_items(rt, export_kind_to_signal(kind), &[item]).await {
+                    Ok((events, bytes, _)) => {
                         rt.metrics
                             .events_sent
                             .fetch_add(events as u64, Ordering::Relaxed);
@@ -2303,23 +2308,31 @@ async fn drain_one_wal_segment(
             all_ok = false;
             break;
         }
-        let signal = export_kind_to_signal(frames[idx].job.kind);
-        let first_payload =
-            BatchPayload::from_persisted_bytes(frames[idx].job.payload.clone(), &dest.cfg.endpoint);
-
+        let first = &frames[idx].job;
+        let signal = export_kind_to_signal(first.kind);
         let mut group_end = idx + 1;
+        let Some(first_payload) =
+            BatchPayload::from_stored(first.kind, first.payload.clone(), &dest.cfg.endpoint)
+        else {
+            record_dropped_events(
+                dest,
+                signal,
+                first.item_count as u64,
+                "stored_batch_unreadable",
+            );
+            idx = group_end;
+            if idx < frames.len()
+                && let Ok(mut wal) = wal_mu.lock()
+            {
+                let _ = wal.checkpoint_segment_progress(seg_id, idx);
+            }
+            continue;
+        };
         let mut group_rows =
             usize::try_from(first_payload.event_count(signal)).unwrap_or(usize::MAX);
         let mut group_bytes = first_payload.byte_len();
         if limits.max_rows > 1 && !first_payload.is_preencoded() {
-            while group_end < frames.len() && frames[group_end].job.kind == frames[idx].job.kind {
-                if frames[group_end]
-                    .job
-                    .payload
-                    .starts_with(PREENCODED_WIRE_MAGIC)
-                {
-                    break;
-                }
+            while group_end < frames.len() && frames[group_end].job.kind == first.kind {
                 let next_rows = usize::try_from(count_otlp_batch_events(
                     signal,
                     &frames[group_end].job.payload,
@@ -2337,20 +2350,17 @@ async fn drain_one_wal_segment(
             }
         }
 
-        let group_items: Vec<(usize, BatchItem)> = frames[idx..group_end]
+        // (an encoded batch is always alone, so the others are plain)
+        let more = frames[idx + 1..group_end]
             .iter()
+            .map(|f| BatchPayload::Otlp(f.job.payload.clone()));
+        let group_items: Vec<(usize, BatchItem)> = std::iter::once(first_payload)
+            .chain(more)
+            .zip(&frames[idx..group_end])
             .enumerate()
-            .map(|(off, f)| {
-                (
-                    idx + off,
-                    BatchItem {
-                        payload: BatchPayload::from_persisted_bytes(
-                            f.job.payload.clone(),
-                            &dest.cfg.endpoint,
-                        ),
-                        batch_uid: f.batch_uid,
-                    },
-                )
+            .map(|(off, (payload, f))| {
+                let batch_uid = f.batch_uid;
+                (idx + off, BatchItem { payload, batch_uid })
             })
             .collect();
 
@@ -3011,20 +3021,6 @@ async fn run_destination_worker(
     dest.seal_wal_if_nonempty();
 }
 
-async fn deliver_single_batch(
-    dest: &DestRuntime,
-    signal: DestSignal,
-    payload: &Bytes,
-    batch_uid: u64,
-) -> Result<(usize, usize), DeliverError> {
-    let item = [BatchItem {
-        payload: BatchPayload::from_persisted_bytes(payload.clone(), &dest.cfg.endpoint),
-        batch_uid,
-    }];
-    let (events, bytes, _) = deliver_batch_items(dest, signal, &item).await?;
-    Ok((events, bytes))
-}
-
 async fn deliver_batch_items(
     dest: &DestRuntime,
     signal: DestSignal,
@@ -3202,9 +3198,9 @@ fn build_rejection_envelope_json(
     batch_uid: u64,
     ts: u64,
     reason: &str,
-    payload: &Bytes,
+    stored: &ExportJob,
 ) -> String {
-    let b64 = encode_base64(payload);
+    let b64 = encode_base64(&stored.payload);
     let mut body = String::with_capacity(b64.len() + 160);
     body.push_str("{\"dest\":");
     push_json_str(&mut body, dest_name);
@@ -3214,6 +3210,9 @@ fn build_rejection_envelope_json(
         signal.as_str()
     );
     push_json_str(&mut body, reason);
+    if stored.kind == ExportKind::EncodedLogs {
+        body.push_str(",\"encoded\":true");
+    }
     body.push_str(",\"payload_b64\":");
     push_json_str(&mut body, &b64);
     body.push('}');
@@ -3231,8 +3230,9 @@ fn write_quarantine_envelope(
     let ts = unix_now_ns();
     let id = seq.fetch_add(1, Ordering::Relaxed);
     let file_name = format!("q-{ts:020}-{id:06}.json");
-    let wire = payload.to_persisted_bytes(&dest.cfg.endpoint);
-    let body = build_rejection_envelope_json(&dest.cfg.name, signal, batch_uid, ts, reason, &wire);
+    let stored = payload.to_stored(signal, &dest.cfg.endpoint);
+    let body =
+        build_rejection_envelope_json(&dest.cfg.name, signal, batch_uid, ts, reason, &stored);
     let events = payload.event_count(signal);
     let write_res = dest
         .quarantine
@@ -3298,8 +3298,9 @@ async fn write_dlq_envelope(
     } else {
         format!("{prefix}/{}/dlq-{ts}-{id:06}.json", dest.cfg.name)
     };
-    let wire = payload.to_persisted_bytes(&dest.cfg.endpoint);
-    let body = build_rejection_envelope_json(&dest.cfg.name, signal, batch_uid, ts, reason, &wire);
+    let stored = payload.to_stored(signal, &dest.cfg.endpoint);
+    let body =
+        build_rejection_envelope_json(&dest.cfg.name, signal, batch_uid, ts, reason, &stored);
     match ObjPath::parse(&key) {
         Ok(path) => match store.put(&path, PutPayload::from(Bytes::from(body))).await {
             Ok(_) => {
@@ -3317,12 +3318,14 @@ async fn write_dlq_envelope(
     }
 }
 
-fn decode_dlq_envelope(raw: &[u8]) -> Option<(DestSignal, u64, Bytes)> {
+fn decode_dlq_envelope(raw: &[u8]) -> Option<(ExportKind, u64, Bytes)> {
+    let mut encoded = false;
     let mut sig_s = String::new();
     let mut b64 = String::new();
     let mut batch_uid = 0u64;
     let _ = mini_json::for_each_object_field(raw, |k, v| match k {
         "signal" => sig_s = mini_json::value_as_string(v),
+        "encoded" => encoded = mini_json::value_as_string(v) == "true",
         "payload_b64" => b64 = mini_json::value_as_string(v),
         "batch_uid" => {
             if let Ok(n) = mini_json::value_as_string(v).trim().parse::<u64>() {
@@ -3331,14 +3334,15 @@ fn decode_dlq_envelope(raw: &[u8]) -> Option<(DestSignal, u64, Bytes)> {
         }
         _ => {}
     });
-    let sig = match sig_s.as_str() {
-        "logs" => DestSignal::Logs,
-        "metrics" => DestSignal::Metrics,
-        "traces" => DestSignal::Traces,
+    let kind = match (sig_s.as_str(), encoded) {
+        ("logs", true) => ExportKind::EncodedLogs,
+        ("logs", false) => ExportKind::Logs,
+        ("metrics", false) => ExportKind::Metrics,
+        ("traces", false) => ExportKind::Traces,
         _ => return None,
     };
     let decoded = decode_base64(&b64)?;
-    Some((sig, batch_uid, Bytes::from(decoded)))
+    Some((kind, batch_uid, Bytes::from(decoded)))
 }
 
 /// Pure-safe RFC 4648 Base64 decoder used for DLQ replay envelopes.
@@ -3405,14 +3409,25 @@ mod tests {
                 raw_encoded_bytes: 9,
                 event_count: 2,
             };
-            let stored = BatchPayload::PreEncoded(sent.clone()).to_persisted_bytes(old);
+            let logs = DestSignal::Logs;
+            let stored = BatchPayload::PreEncoded(sent.clone()).to_stored(logs, old);
             for hidden in ["old.example", "secret"] {
-                assert!(memchr::memmem::find(&stored, hidden.as_bytes()).is_none());
+                assert!(memchr::memmem::find(&stored.payload, hidden.as_bytes()).is_none());
             }
-            let BatchPayload::PreEncoded(read) = BatchPayload::from_persisted_bytes(stored, new)
+            let envelope = build_rejection_envelope_json("d", logs, 7, 1, "r", &stored);
+            let (kind, uid, payload) = decode_dlq_envelope(envelope.as_bytes()).unwrap();
+            assert_eq!((kind, uid), (ExportKind::EncodedLogs, 7));
+            assert_eq!(payload, stored.payload);
+            let Some(BatchPayload::PreEncoded(read)) =
+                BatchPayload::from_stored(kind, payload.clone(), new)
             else {
                 panic!("not read back");
             };
+            // The same bytes sent by a client as logs stay what they are.
+            let plain = BatchPayload::Otlp(payload).to_stored(logs, old);
+            assert_eq!(plain.kind, ExportKind::Logs);
+            let plain = BatchPayload::from_stored(plain.kind, plain.payload, new);
+            assert!(plain.is_some_and(|p| !p.is_preencoded()));
             assert_eq!(read.uri, address(new));
             assert_eq!(read.body, sent.body);
             assert_eq!(
@@ -3927,7 +3942,7 @@ mod tests {
         );
         assert_eq!(
             decode_dlq_envelope(env_m.as_bytes()).unwrap().0,
-            DestSignal::Metrics
+            ExportKind::Metrics
         );
         let env_t = format!(
             "{{\"signal\":\"traces\",\"payload_b64\":\"{}\"}}",
@@ -3935,7 +3950,7 @@ mod tests {
         );
         assert_eq!(
             decode_dlq_envelope(env_t.as_bytes()).unwrap().0,
-            DestSignal::Traces
+            ExportKind::Traces
         );
         assert!(decode_dlq_envelope(b"{\"signal\":\"bad\",\"payload_b64\":\"YQ==\"}").is_none());
 

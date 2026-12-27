@@ -63,6 +63,8 @@ pub enum ExportKind {
     Traces,
     Metrics,
     Logs,
+    /// Logs that are already encoded for one destination. Only its stored batches have this kind.
+    EncodedLogs,
 }
 
 /// Outbound pre-framed OTLP protobuf payload.
@@ -161,7 +163,7 @@ impl HotExporterHandle {
         let sig = match kind {
             ExportKind::Traces => DestSignal::Traces,
             ExportKind::Metrics => DestSignal::Metrics,
-            ExportKind::Logs => DestSignal::Logs,
+            ExportKind::Logs | ExportKind::EncodedLogs => DestSignal::Logs,
         };
         let svc = std::str::from_utf8(peek_first_resource_service_name(payload)).unwrap_or("");
         router.would_reject_wal_full(sig, svc, payload.len(), in_flight_ingress_bytes)
@@ -174,7 +176,7 @@ impl HotExporterHandle {
                 let sig = match job.kind {
                     ExportKind::Traces => DestSignal::Traces,
                     ExportKind::Metrics => DestSignal::Metrics,
-                    ExportKind::Logs => DestSignal::Logs,
+                    ExportKind::Logs | ExportKind::EncodedLogs => DestSignal::Logs,
                 };
                 let svc = std::str::from_utf8(peek_first_resource_service_name(&job.payload))
                     .unwrap_or("");
@@ -200,7 +202,7 @@ impl HotExporterHandle {
         let (tx, permit) = match job.kind {
             ExportKind::Traces => (&self.traces_tx, None),
             ExportKind::Metrics => (&self.metrics_tx, None),
-            ExportKind::Logs => {
+            ExportKind::Logs | ExportKind::EncodedLogs => {
                 let cost = u32::try_from(job.payload.len().clamp(1, OUTBOUND_LOG_BYTE_BUDGET))
                     .unwrap_or(u32::MAX);
                 let Ok(p) = Arc::clone(&self.log_byte_budget).try_acquire_many_owned(cost) else {
@@ -239,7 +241,7 @@ impl HotExporterHandle {
             let sig = match job.kind {
                 ExportKind::Traces => DestSignal::Traces,
                 ExportKind::Metrics => DestSignal::Metrics,
-                ExportKind::Logs => DestSignal::Logs,
+                ExportKind::Logs | ExportKind::EncodedLogs => DestSignal::Logs,
             };
             let svc =
                 std::str::from_utf8(peek_first_resource_service_name(&job.payload)).unwrap_or("");
@@ -258,7 +260,7 @@ impl HotExporterHandle {
         let (tx, permit) = match job.kind {
             ExportKind::Traces => (&self.traces_tx, None),
             ExportKind::Metrics => (&self.metrics_tx, None),
-            ExportKind::Logs => {
+            ExportKind::Logs | ExportKind::EncodedLogs => {
                 let cost = u32::try_from(job.payload.len().clamp(1, OUTBOUND_LOG_BYTE_BUDGET))
                     .unwrap_or(u32::MAX);
                 let Ok(p) = Arc::clone(&self.log_byte_budget)
@@ -449,7 +451,7 @@ fn record_sent(metrics: &ExporterMetrics, job: &ExportJob) {
         ExportKind::Metrics => {
             metrics.metric_batches_sent.fetch_add(1, Ordering::Relaxed);
         }
-        ExportKind::Logs => {
+        ExportKind::Logs | ExportKind::EncodedLogs => {
             metrics.log_batches_sent.fetch_add(1, Ordering::Relaxed);
             metrics
                 .log_records_sent
@@ -533,7 +535,7 @@ fn handle_export_outcome(
         let sig = match job.kind {
             ExportKind::Traces => "traces",
             ExportKind::Metrics => "metrics",
-            ExportKind::Logs => "logs",
+            ExportKind::Logs | ExportKind::EncodedLogs => "logs",
         };
         EXPORT_FAIL_LOG.emit(
             LogLevel::Warn,
@@ -777,7 +779,7 @@ fn target_uri(base_url: &str, protocol: ExportProtocol, kind: ExportKind) -> Str
         (ExportProtocol::Grpc, ExportKind::Metrics) => {
             format!("{base_url}/opentelemetry.proto.collector.metrics.v1.MetricsService/Export")
         }
-        (ExportProtocol::Grpc, ExportKind::Logs) => {
+        (ExportProtocol::Grpc, ExportKind::Logs | ExportKind::EncodedLogs) => {
             format!("{base_url}/opentelemetry.proto.collector.logs.v1.LogsService/Export")
         }
         (ExportProtocol::Http, ExportKind::Traces) => {
@@ -794,7 +796,7 @@ fn target_uri(base_url: &str, protocol: ExportProtocol, kind: ExportKind) -> Str
                 format!("{base_url}/v1/metrics")
             }
         }
-        (ExportProtocol::Http, ExportKind::Logs) => {
+        (ExportProtocol::Http, ExportKind::Logs | ExportKind::EncodedLogs) => {
             if base_url.ends_with("/v1/logs") {
                 base_url.to_owned()
             } else {
