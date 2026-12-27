@@ -1566,8 +1566,14 @@ fn match_short_email(input: &[u8], cursor: usize, at: usize) -> Option<(usize, u
         let domain = letter | from(b'0', 10, text) | dot | is(b'-');
         (letter, dot, domain, is(b'_') | is(b'%') | is(b'+'))
     };
-    let (_, _, domain, local) = classes(*input[..at].last_chunk::<16>()?);
-    let before = ((domain | local).to_bitmask() << 16).leading_ones() as usize;
+    // With less than 16 bytes on one side, the ones past the `@` are shifted out.
+    let near = &input[at.saturating_sub(16)..];
+    let (_, _, domain, local) = classes(*near.first_chunk::<16>()?);
+    let known = at.min(16);
+    if known == 0 {
+        return None;
+    }
+    let before = ((domain | local).to_bitmask() << (32 - known)).leading_ones() as usize;
     let start = at - before;
     // The byte before `start` is no address byte, so a word starts there if `start` is in one.
     if before == 16 || start < cursor || !is_ascii_word(input[start]) {
@@ -1575,18 +1581,23 @@ fn match_short_email(input: &[u8], cursor: usize, at: usize) -> Option<(usize, u
     }
 
     let after = &input[at + 1..];
-    let (letter, dot, domain, _) = classes(*after.first_chunk::<16>()?);
-    let len = domain.to_bitmask().trailing_ones();
-    let last_dot = (dot.to_bitmask() & ((1 << len) - 1)).checked_ilog2()?;
+    let (near, skip) = match after.first_chunk::<16>() {
+        Some(near) => (near, 0),
+        None => (input.last_chunk::<16>()?, 16 - after.len()),
+    };
+    let (letter, dot, domain, _) = classes(*near);
+    let [letter, dot, domain] = [letter, dot, domain].map(|c| c.to_bitmask() >> skip);
+    let len = domain.trailing_ones();
+    let last_dot = (dot & ((1 << len) - 1)).checked_ilog2()?;
     let ending = len - last_dot - 1;
-    let letters = (letter.to_bitmask() >> (last_dot + 1)).trailing_ones();
+    let letters = (letter >> (last_dot + 1)).trailing_ones();
     let end = len as usize;
     (len < 16
         && last_dot > 0
         && (2..=12).contains(&ending)
         && letters >= ending
-        && after[end] != b'_')
-        .then_some((start, at + 1 + end))
+        && after.get(end) != Some(&b'_'))
+    .then_some((start, at + 1 + end))
 }
 
 fn match_any_email(input: &[u8], cursor: usize, at: usize) -> Option<(usize, usize)> {

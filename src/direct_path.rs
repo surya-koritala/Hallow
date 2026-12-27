@@ -824,7 +824,8 @@ pub struct DayCache {
 }
 
 impl DayCache {
-    #[inline]
+    #[inline(always)]
+    #[allow(clippy::inline_always)]
     fn parse_rfc3339_fast(&mut self, s: &[u8]) -> Option<u64> {
         let (b'Z' | b'z') = *s.last()? else {
             return None;
@@ -853,6 +854,7 @@ impl DayCache {
     }
 
     /// Nanoseconds of `YYYY-MM-DDTHH:MM:SS`.
+    #[inline(never)]
     fn parse_second(&mut self, s: &[u8; 19]) -> Option<u64> {
         if s[4] != b'-' || s[7] != b'-' || s[10] != b'T' || s[13] != b':' || s[16] != b':' {
             return None;
@@ -1015,6 +1017,54 @@ fn next_ws_token<'a>(
     Some(&src[start..*pos])
 }
 
+/// The time, the application and the end of the message id in an RFC 5424 header, whose version
+/// is one digit.
+fn header_words<'a>(
+    rest: &'a [u8],
+    separators: Separators<'_>,
+) -> Option<(&'a [u8], &'a [u8], usize)> {
+    let mut pos = 0;
+    let _version = next_ws_token(rest, &mut pos, separators)?;
+    let ts = next_ws_token(rest, &mut pos, separators)?;
+    let _host = next_ws_token(rest, &mut pos, separators)?;
+    let app = next_ws_token(rest, &mut pos, separators)?;
+    let _procid = next_ws_token(rest, &mut pos, separators)?;
+    let _msgid = next_ws_token(rest, &mut pos, separators)?;
+    Some((ts, app, pos))
+}
+
+/// Same as [`header_words`] when the words are at most 64 bytes long together and have exactly one
+/// space between them, without a branch for each word. Otherwise `None`.
+#[inline(always)]
+#[allow(clippy::inline_always)]
+fn usual_header_words<'a>(
+    rest: &'a [u8],
+    marks: &ByteMarks,
+    at: usize,
+) -> Option<(&'a [u8], &'a [u8], usize)> {
+    const TS: usize = 2; // after the version and a space
+    let ends = marks.window::<SEPARATOR>(at + TS);
+    let mut left = ends;
+    let [ts, host, app, _procid, msgid] = [(); 5].map(|()| {
+        let end = left.trailing_zeros();
+        left &= left.wrapping_sub(1);
+        end as usize
+    });
+    if msgid >= 64 || TS + msgid >= rest.len() {
+        return None;
+    }
+    let empty = ends & ((ends << 1) | 1);
+    let not_space = ends & marks.window::<SPECIAL>(at + TS);
+    if (empty | not_space) << (63 - msgid) != 0 {
+        return None;
+    }
+    Some((
+        &rest[TS..TS + ts],
+        &rest[TS + host + 1..TS + app],
+        TS + msgid,
+    ))
+}
+
 fn skip_syslog_sd(src: &[u8], pos: &mut usize) {
     while *pos < src.len() && src[*pos] == b'[' {
         *pos += 1;
@@ -1169,63 +1219,55 @@ fn parse_syslog_text<'a>(
 
     // RFC 5424: "<PRI><digit> ..."
     if rest.len() >= 2 && rest[0].is_ascii_digit() && rest[1] == b' ' {
-        let mut pos = 0usize;
-        let parsed = (|| -> Option<(u64, &'a [u8], &'a [u8])> {
-            let _version = next_ws_token(rest, &mut pos, separators)?;
-            let ts = next_ws_token(rest, &mut pos, separators)?;
-            let _host = next_ws_token(rest, &mut pos, separators)?;
-            let app = next_ws_token(rest, &mut pos, separators)?;
-            let _procid = next_ws_token(rest, &mut pos, separators)?;
-            let _msgid = next_ws_token(rest, &mut pos, separators)?;
-
-            let ts_ns = if ts == b"-" {
-                0
-            } else {
-                day_cache
-                    .parse_rfc3339_fast(ts)
-                    .or_else(|| crate::tape::parse_timestamp_ns(ts, 1970))
-                    .unwrap_or(0)
-            };
-            let svc = if app == b"-" || app.is_empty() {
-                fallback_svc
-            } else {
-                app
-            };
-            while pos < rest.len() && rest[pos] == b' ' {
-                pos += 1;
-            }
-            if pos < rest.len() {
-                if rest[pos] == b'-' && (pos + 1 == rest.len() || rest[pos + 1] == b' ') {
-                    pos += 1;
-                } else {
-                    skip_syslog_sd(rest, &mut pos);
-                }
-            }
-            while pos < rest.len() && rest[pos] == b' ' {
-                pos += 1;
-            }
-            let msg = rest.get(pos..).unwrap_or(b"");
-            let body = msg.strip_prefix(&[0xEF, 0xBB, 0xBF]).unwrap_or(msg);
-            Some((ts_ns, svc, body))
-        })();
-
-        return Some(match parsed {
-            Some((ts_ns, svc, body)) => DirectLogRecord {
-                timestamp_ns: ts_ns,
-                severity_number: otlp_sev,
-                severity_text: sev_text,
-                service_name: svc,
-                body,
-                event_id: None,
-            },
-            None => DirectLogRecord {
+        let words = match separators {
+            Separators::Marked(marks, at) => usual_header_words(rest, marks, at),
+            Separators::Near(_) => None,
+        };
+        let Some((ts, app, mut pos)) = words.or_else(|| header_words(rest, separators)) else {
+            return Some(DirectLogRecord {
                 timestamp_ns: 0,
                 severity_number: otlp_sev,
                 severity_text: sev_text,
                 service_name: fallback_svc,
                 body: line,
                 event_id: None,
-            },
+            });
+        };
+        let ts_ns = if ts == b"-" {
+            0
+        } else {
+            day_cache
+                .parse_rfc3339_fast(ts)
+                .or_else(|| crate::tape::parse_timestamp_ns(ts, 1970))
+                .unwrap_or(0)
+        };
+        let svc = if app == b"-" || app.is_empty() {
+            fallback_svc
+        } else {
+            app
+        };
+        while pos < rest.len() && rest[pos] == b' ' {
+            pos += 1;
+        }
+        if pos < rest.len() {
+            if rest[pos] == b'-' && (pos + 1 == rest.len() || rest[pos + 1] == b' ') {
+                pos += 1;
+            } else {
+                skip_syslog_sd(rest, &mut pos);
+            }
+        }
+        while pos < rest.len() && rest[pos] == b' ' {
+            pos += 1;
+        }
+        let msg = rest.get(pos..).unwrap_or(b"");
+        let body = msg.strip_prefix(&[0xEF, 0xBB, 0xBF]).unwrap_or(msg);
+        return Some(DirectLogRecord {
+            timestamp_ns: ts_ns,
+            severity_number: otlp_sev,
+            severity_text: sev_text,
+            service_name: svc,
+            body,
+            event_id: None,
         });
     }
 

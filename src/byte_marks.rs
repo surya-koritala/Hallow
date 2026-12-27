@@ -68,6 +68,15 @@ impl ByteMarks {
         }
     }
 
+    /// The `KIND` marks of the 64 bytes that start at `from`, as far as they are known.
+    #[inline]
+    pub(crate) fn window<const KIND: usize>(&self, from: usize) -> u64 {
+        let word = |at: usize| self.blocks.get(at).map_or(0, |block| block[KIND]);
+        let skip = from % 64;
+        // (two shifts, because shifting by 64 is not allowed)
+        (word(from / 64) >> skip) | (word(from / 64 + 1) << 1 << (63 - skip))
+    }
+
     /// Position of the first `KIND` mark in `from..end`.
     #[inline]
     pub(crate) fn next<const KIND: usize>(&self, from: usize, end: usize) -> Option<usize> {
