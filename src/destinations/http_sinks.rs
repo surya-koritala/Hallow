@@ -18,8 +18,9 @@
 use crate::destinations::{
     DestSignal, DestinationConfig, DestinationKind, ExtractedLog, ExtractedMetric,
     combine_otlp_items, compress_outbound, encode_extracted_metrics_otlp,
-    extract_otlp_log_attributes, extract_otlp_logs, extract_otlp_metrics, push_json_str,
-    severity_num_to_text, snappy_compress, split_repeated_proto_field_in_half,
+    extract_otlp_log_attributes, extract_otlp_logs, extract_otlp_metrics, find_otlp_log_event_id,
+    push_json_str, severity_num_to_text, snappy_compress, split_repeated_proto_field_in_half,
+    utf8_lossy,
 };
 use crate::sources::OtlpLogBatchEncoder;
 use crate::sources::collectors::encode_base64;
@@ -34,6 +35,7 @@ use http::{HeaderName, Method, Request, StatusCode, Uri};
 use http_body_util::{BodyExt, Full};
 use ring::rand::{SecureRandom, SystemRandom};
 use ring::{digest, hmac};
+use std::borrow::Cow;
 use std::collections::BTreeMap;
 use std::fmt::Write as _;
 use std::sync::Arc;
@@ -1089,27 +1091,18 @@ pub fn stable_splunk_event_id(
     ctx.update(&(u64::try_from(body.len()).unwrap_or(u64::MAX)).to_le_bytes());
     ctx.update(body.as_bytes());
     let hash = ctx.finish();
-    let b = hash.as_ref();
-    format!(
-        "{:02x}{:02x}{:02x}{:02x}-{:02x}{:02x}-{:02x}{:02x}-{:02x}{:02x}-{:02x}{:02x}{:02x}{:02x}{:02x}{:02x}",
-        b[0],
-        b[1],
-        b[2],
-        b[3],
-        b[4],
-        b[5],
-        b[6],
-        b[7],
-        b[8],
-        b[9],
-        b[10],
-        b[11],
-        b[12],
-        b[13],
-        b[14],
-        b[15]
-    )
+    let mut id = String::with_capacity(36);
+    for (i, byte) in hash.as_ref().iter().take(16).enumerate() {
+        if matches!(i, 4 | 6 | 8 | 10) {
+            id.push('-');
+        }
+        id.push(char::from(HEX_LOWER[usize::from(byte >> 4)]));
+        id.push(char::from(HEX_LOWER[usize::from(byte & 0x0F)]));
+    }
+    id
 }
+
+const HEX_LOWER: &[u8; 16] = b"0123456789abcdef";
 
 /// Generate a random RFC 4122 `UUIDv4` string for Splunk HEC `X-Splunk-Request-Channel`.
 pub fn generate_splunk_hec_channel() -> String {
@@ -1260,21 +1253,17 @@ pub fn encode_splunk_hec_ndjson_from_items(items: &[(u64, Bytes)], index: &str) 
                 rec.observed_time_unix_nano
             };
             let svc = if rec.service_name.is_empty() {
-                "unknown".to_owned()
+                Cow::Borrowed("unknown")
             } else {
-                String::from_utf8_lossy(rec.service_name).into_owned()
+                utf8_lossy(rec.service_name)
             };
             let sev_text = if rec.severity_text.is_empty() {
-                severity_num_to_text(rec.severity_number).to_owned()
+                Cow::Borrowed(severity_num_to_text(rec.severity_number))
             } else {
-                String::from_utf8_lossy(rec.severity_text).into_owned()
+                utf8_lossy(rec.severity_text)
             };
-            let body = String::from_utf8_lossy(rec.body);
-            let explicit_id = extract_otlp_log_attributes(rec.raw_log_record)
-                .into_iter()
-                .find(|(k, v)| (k == "hallow_event_id" || k == "event.id") && !v.trim().is_empty())
-                .map(|(_, v)| v);
-            let event_id = explicit_id.unwrap_or_else(|| {
+            let body = utf8_lossy(rec.body);
+            let event_id = find_otlp_log_event_id(rec.raw_log_record).unwrap_or_else(|| {
                 stable_splunk_event_id(*batch_uid, idx, ts_ns, rec.severity_number, &svc, &body)
             });
 
@@ -1287,8 +1276,8 @@ pub fn encode_splunk_hec_ndjson_from_items(items: &[(u64, Bytes)], index: &str) 
                 let resolved = crate::expr::interpolate_template(
                     index,
                     |k| match k {
-                        "service" | "service.name" => Some(svc.as_str()),
-                        "severity" | "level" => Some(sev_text.as_str()),
+                        "service" | "service.name" => Some(&*svc),
+                        "severity" | "level" => Some(&*sev_text),
                         _ => None,
                     },
                     "hallow-logs",
@@ -2752,6 +2741,15 @@ mod tests {
     use std::sync::{Arc, Mutex};
     use tokio::net::TcpListener;
     use tokio::sync::watch;
+
+    #[test]
+    fn stable_splunk_event_id_text_format_is_pinned() {
+        // Expected value computed independently: SHA-256 of the documented field order.
+        assert_eq!(
+            stable_splunk_event_id(7, 3, 1_700_000_000_000_000_000, 9, "pay", "hello"),
+            "c0e96555-8b3d-83e1-b491-8f15263a2854"
+        );
+    }
 
     #[derive(Default)]
     struct SinkCapture {

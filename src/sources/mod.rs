@@ -1565,10 +1565,9 @@ pub(crate) mod mini_json {
                 _ => {
                     // Preserve raw UTF-8 slice cleanly.
                     let start = *pos - 1;
-                    while *pos < src.len() && src[*pos] != b'"' && src[*pos] != b'\\' {
-                        *pos += 1;
-                    }
-                    out.push_str(&String::from_utf8_lossy(&src[start..*pos]));
+                    *pos = memchr::memchr2(b'"', b'\\', &src[start..])
+                        .map_or(src.len(), |n| start + n);
+                    out.push_str(&crate::destinations::utf8_lossy(&src[start..*pos]));
                 }
             }
         }
