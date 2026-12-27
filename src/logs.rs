@@ -975,6 +975,11 @@ impl LogBatchFramer {
         self.has_group = false;
     }
 
+    /// Bytes of the logs that are waiting for the next batch.
+    pub fn pending_bytes(&self) -> usize {
+        self.buf.len() + self.cur_records.len()
+    }
+
     /// Push one emitted log record into the current outbound OTLP `ExportLogsServiceRequest`.
     pub fn push(&mut self, log: &EmittedLog<'_>) {
         if !self.has_group

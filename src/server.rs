@@ -3289,19 +3289,30 @@ pub(crate) fn load_otlp_log_attrs_into_tape(
     }
 }
 
+/// Finished logs that a worker may hold before it has to send them.
+const MAX_PENDING_LOG_BYTES: usize = 64 * 1024 * 1024;
+
+/// Transform and fold the logs of `batch` after the first `skip`. Stops when `unwind` made so much
+/// of them that it has to be sent first, and returns the number of logs that are done.
 #[allow(clippy::too_many_arguments, clippy::too_many_lines)]
 fn process_log_shard_batch(
     batch: &LogShardBatch,
+    skip: usize,
     now_ns: u64,
     folder: &mut DrainLogFolder,
     framer: &mut LogBatchFramer,
     tx_ctx: &mut LogShardTransformCtx,
     pending_out: &mut Vec<(Bytes, usize)>,
     metrics: &RuntimeMetrics,
-) {
+) -> Option<usize> {
     let active = tx_ctx.is_active();
     let clock_ms = crate::sources::unix_now_ns() / 1_000_000;
+    let (mut seen, mut stopped_at) = (0, None);
     let res = scan_export_logs_request(&batch.payload, |log| {
+        seen += 1;
+        if seen <= skip || stopped_at.is_some() {
+            return;
+        }
         if !active {
             folder.ingest_log(&log, now_ns, &mut |ev| {
                 framer.push(&ev);
@@ -3410,14 +3421,36 @@ fn process_log_shard_batch(
                 }
             });
         }
+        if out_len > 1 {
+            let finished = pending_out
+                .iter()
+                .map(|(logs, _)| logs.len())
+                .sum::<usize>();
+            if finished + framer.pending_bytes() > MAX_PENDING_LOG_BYTES {
+                stopped_at = Some(seen);
+            }
+        }
     });
     if active {
         let snap = &tx_ctx.snap;
         snap.pii.flush_tally(&mut tx_ctx.pii_cache);
         snap.pipelines.flush_tally(&mut tx_ctx.vm, Some(&snap.pii));
     }
-    if res.is_err() {
+    if res.is_err() && stopped_at.is_none() {
         metrics.wire_scan_errors.fetch_add(1, Ordering::Relaxed);
+    }
+    stopped_at
+}
+
+async fn send_logs(exporter: &HotExporterHandle, pending: &mut Vec<(Bytes, usize)>) {
+    for (payload, item_count) in pending.drain(..) {
+        let _ = exporter
+            .enqueue_backpressured(ExportJob {
+                kind: ExportKind::Logs,
+                payload,
+                item_count,
+            })
+            .await;
     }
 }
 
@@ -3439,8 +3472,9 @@ pub(crate) fn run_log_worker(
         payload,
         _permit: Arc::new(Semaphore::new(1)).try_acquire_owned().unwrap(),
     };
-    process_log_shard_batch(
+    let stopped_at = process_log_shard_batch(
         &batch,
+        0,
         unix_now_ns(),
         &mut DrainLogFolder::new(&cfg.logs),
         &mut framer,
@@ -3448,6 +3482,7 @@ pub(crate) fn run_log_worker(
         &mut out,
         &RuntimeMetrics::with_shards(1),
     );
+    assert_eq!(stopped_at, None);
     out.extend(framer.take_batch());
     assert!(out.len() < 2);
     out.pop().map_or_else(Bytes::new, |(logs, _)| logs)
@@ -3489,51 +3524,38 @@ fn spawn_log_worker(
                     tx_ctx.reload(next_snap, &exporter);
                 }
                 maybe_batch = log_rx.recv() => {
-                    let Some(batch) = maybe_batch else {
+                    let Some(first) = maybe_batch else {
                         break;
                     };
                     let now_ns = monotonic_ns(origin);
-                    process_log_shard_batch(
-                        &batch,
-                        now_ns,
-                        &mut folder,
-                        &mut framer,
-                        &mut tx_ctx,
-                        &mut pending_out,
-                        &metrics,
-                    );
-                    batches_since_sync += 1;
-                    for _ in 0..7 {
-                        if pending_out.len() >= 4 {
-                            break;
-                        }
-                        let Ok(next) = log_rx.try_recv() else {
+                    let mut next = Some(first);
+                    for _ in 0..8 {
+                        let Some(batch) = next.take().or_else(|| log_rx.try_recv().ok()) else {
                             break;
                         };
-                        process_log_shard_batch(
-                            &next,
+                        let mut done = 0;
+                        while let Some(stopped_at) = process_log_shard_batch(
+                            &batch,
+                            done,
                             now_ns,
                             &mut folder,
                             &mut framer,
                             &mut tx_ctx,
                             &mut pending_out,
                             &metrics,
-                        );
+                        ) {
+                            done = stopped_at;
+                            pending_out.extend(framer.take_batch());
+                            send_logs(&exporter, &mut pending_out).await;
+                        }
                         batches_since_sync += 1;
+                        if pending_out.len() >= 4 {
+                            break;
+                        }
                     }
                     // Flush immediate first-occurrence alerts without waiting on a timer (< 1ms alert latency)!
-                    if let Some(item) = framer.take_batch() {
-                        pending_out.push(item);
-                    }
-                    for (payload, count) in pending_out.drain(..) {
-                        let _ = exporter
-                            .enqueue_backpressured(ExportJob {
-                                kind: ExportKind::Logs,
-                                payload,
-                                item_count: count,
-                            })
-                            .await;
-                    }
+                    pending_out.extend(framer.take_batch());
+                    send_logs(&exporter, &mut pending_out).await;
                     if batches_since_sync >= 64 {
                         batches_since_sync = 0;
                         metrics.sync_log_shard(shard_idx, &mut prev_logs, &folder.stats());
@@ -3549,18 +3571,8 @@ fn spawn_log_worker(
                             pending_out.push(item);
                         }
                     });
-                    if let Some(item) = framer.take_batch() {
-                        pending_out.push(item);
-                    }
-                    for (payload, count) in pending_out.drain(..) {
-                        let _ = exporter
-                            .enqueue_backpressured(ExportJob {
-                                kind: ExportKind::Logs,
-                                payload,
-                                item_count: count,
-                            })
-                            .await;
-                    }
+                    pending_out.extend(framer.take_batch());
+                    send_logs(&exporter, &mut pending_out).await;
                     if let Some(metrics_payload) = tx_ctx.vm.flush_metrics_otlp(unix_now_ns()) {
                         let _ = exporter.try_enqueue(ExportJob {
                             kind: ExportKind::Metrics,
@@ -3611,18 +3623,8 @@ async fn drain_log_shard(
             pending.push(item);
         }
     });
-    if let Some(item) = framer.take_batch() {
-        pending.push(item);
-    }
-    for (payload, count) in pending {
-        let _ = exporter
-            .enqueue_backpressured(ExportJob {
-                kind: ExportKind::Logs,
-                payload,
-                item_count: count,
-            })
-            .await;
-    }
+    pending.extend(framer.take_batch());
+    send_logs(exporter, &mut pending).await;
     metrics.sync_log_shard(shard_idx, prev_logs, &folder.stats());
 }
 
@@ -5623,6 +5625,48 @@ name = "c1"
     }
 
     #[test]
+    fn a_log_worker_sends_split_logs_in_parts() {
+        let mut cfg = HallowConfig::default();
+        cfg.logs.enabled = false;
+        cfg.pipelines = toml::from_str(
+            r#"enabled = true
+            routes = [{ name = "r", filter = "true", pipeline = "p" }]
+            pipelines = [{ name = "p", steps = [{ type = "unwind", field = "body", target = "n" }] }]"#,
+        )
+        .unwrap();
+        let mut enc = crate::sources::OtlpLogBatchEncoder::new("test");
+        let body = format!(r#"[{}"{}"]"#, "1,".repeat(39), "x".repeat(1024 * 1024));
+        for _ in 0..4 {
+            enc.push_record(b"s", 1, 9, b"INFO", body.as_bytes(), &[]);
+        }
+        let batch = LogShardBatch {
+            payload: enc.finish().unwrap().0,
+            _permit: Arc::new(Semaphore::new(1)).try_acquire_owned().unwrap(),
+        };
+        let mut tx_ctx = LogShardTransformCtx::new(LiveTransformSnapshot::build(&cfg).unwrap());
+        let mut folder = DrainLogFolder::new(&cfg.logs);
+        let mut framer = LogBatchFramer::new(512);
+        let metrics = RuntimeMetrics::with_shards(1);
+        let (mut next, mut parts) = (Some(0), Vec::new());
+        while let Some(done) = next {
+            let mut out = Vec::new();
+            next = process_log_shard_batch(
+                &batch,
+                done,
+                1,
+                &mut folder,
+                &mut framer,
+                &mut tx_ctx,
+                &mut out,
+                &metrics,
+            );
+            out.extend(framer.take_batch());
+            parts.push(out.iter().map(|(_, logs)| logs).sum::<usize>());
+        }
+        assert_eq!(parts, [80, 80, 0]);
+    }
+
+    #[test]
     #[allow(clippy::too_many_lines)]
     fn process_log_shard_batch_preserves_and_redacts_incoming_otlp_attributes() {
         let mut enc = crate::sources::OtlpLogBatchEncoder::new("k8s-cri");
@@ -5717,6 +5761,7 @@ name = "c1"
                 payload,
                 _permit: permit,
             },
+            0,
             1_700_000_000_000_000_000,
             &mut folder,
             &mut framer,
