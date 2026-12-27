@@ -1251,7 +1251,10 @@ fn build_search_index(batch: &RecordBatch) -> (WordIndexBuilder, Option<BodyToke
             words.add_key(service_key(services[row]));
         }
         if let Some(texts) = &texts {
-            words.add_text(texts[row], &mut trigrams);
+            words.add_text(texts[row]);
+            if is_log {
+                trigrams.add_text(texts[row]);
+            }
         }
     }
     let filter = texts.filter(|_| is_log).map(|bodies| {
@@ -2716,6 +2719,27 @@ mod tests {
             raw_scope: b"scope",
             raw_span: b"raw-otlp-span-payload-0123456789abcdef0123456789abcdef",
         }
+    }
+
+    #[test]
+    fn a_trace_id_made_to_look_like_a_word_does_not_hide_it_from_a_regex() {
+        let word = b"kestrel_breaker";
+        // The trace id whose key is the key of the word.
+        let forged = word.iter().fold(0xcbf2_9ce4_8422_2325, |h: u64, &b| {
+            (h ^ u64::from(b)).wrapping_mul(0x0000_0100_0000_01b3)
+        });
+        let id = (u128::from(forged)).to_le_bytes();
+        let mut key = None;
+        crate::word_index::for_each_word(word, |k| key = Some(k));
+        assert_eq!(trace_id_key(&id), key);
+
+        let ids: arrow_array::ArrayRef = Arc::new(BinaryArray::from_vec(vec![&id[..]]));
+        let bodies: arrow_array::ArrayRef =
+            Arc::new(StringArray::from(vec!["the kestrel_breaker tripped"]));
+        let batch = RecordBatch::try_from_iter([("trace_id", ids), ("body", bodies)]).unwrap();
+        let filter = build_search_index(&batch).1.unwrap();
+        assert!(filter.might_contain_literal("kestrel_breaker"));
+        assert!(!filter.might_contain_literal("somewhere_else"));
     }
 
     #[test]

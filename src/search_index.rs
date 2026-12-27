@@ -5,7 +5,7 @@
 //! certain that no row in the file can match. Whenever a regex construct is ambiguous,
 //! unsupported, or metadata is absent/corrupt, callers fall back to scanning.
 
-use crate::word_index::{for_each_word, is_word_byte};
+use crate::word_index::{fold, for_each_word, is_word_byte};
 use regex_syntax::hir::{Class, Hir, HirKind, Look};
 use std::io::Write as _;
 
@@ -129,13 +129,15 @@ impl Default for TrigramSet {
 }
 
 impl TrigramSet {
-    /// Add every trigram of the word that ends at `end`.
-    pub fn add_word_before(&mut self, text: &[u8], end: usize) {
-        let mut id = 0u32;
-        let word = text[..end].iter().rev().take_while(|&&b| is_word_byte(b));
-        for (i, raw) in word.enumerate() {
-            id = ((id << 8) | u32::from(raw.to_ascii_lowercase())) & 0x00FF_FFFF;
-            if i >= 2 {
+    /// Add every trigram of the words in `text`. All of them, also of words seen before: whether a
+    /// word is new can only be told by a hash, and two words can be made to have the same one.
+    pub fn add_text(&mut self, text: &[u8]) {
+        let (mut id, mut len) = (0u32, 0usize);
+        for &raw in text {
+            let c = fold(raw);
+            len = if c == 0 { 0 } else { len + 1 };
+            id = (id >> 8) | (u32::from(c) << 16);
+            if len >= 3 {
                 self.0[(id >> 6) as usize] |= 1u64 << (id & 63);
             }
         }
@@ -394,9 +396,7 @@ mod tests {
             &b"upstream timeout kestrel_circuit_breaker_tripped shard=42"[..],
             b"fraud_alert code=402 declined card_bin=411111",
         ] {
-            for end in (0..=text.len()).filter(|&i| text.get(i).is_none_or(|&b| !is_word_byte(b))) {
-                seen.add_word_before(text, end);
-            }
+            seen.add_text(text);
         }
         f.insert_trigrams(&seen);
 

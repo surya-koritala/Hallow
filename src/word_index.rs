@@ -15,7 +15,6 @@
 //!
 //! The bytes sit between the row group and the footer. Other Parquet readers skip them.
 
-use crate::search_index::TrigramSet;
 use std::collections::HashSet;
 use std::hash::{BuildHasher, Hasher, RandomState};
 use std::ops::Range;
@@ -60,28 +59,28 @@ const fn finish_hash(mut h: u64) -> u64 {
     h ^ (h >> 29)
 }
 
-/// Call `f` with the hash and the end of every word in `text`.
+/// The lowercase byte when `b` is part of a word, else 0.
 #[inline]
-fn for_each_word_end(text: &[u8], mut f: impl FnMut(u64, usize)) {
-    let mut h = HASH_SEED;
-    for (i, &b) in text.iter().enumerate() {
-        let c = FOLD[usize::from(b)];
-        if c != 0 {
-            h = (h ^ u64::from(c)).wrapping_mul(HASH_PRIME);
-        } else if h != HASH_SEED {
-            f(finish_hash(h), i);
-            h = HASH_SEED;
-        }
-    }
-    if h != HASH_SEED {
-        f(finish_hash(h), text.len());
-    }
+pub fn fold(b: u8) -> u8 {
+    FOLD[usize::from(b)]
 }
 
 /// Call `f` with the key of every word in `text`.
 #[inline]
 pub fn for_each_word(text: &[u8], mut f: impl FnMut(u64)) {
-    for_each_word_end(text, |h, _| f(h));
+    let mut h = HASH_SEED;
+    for &b in text {
+        let c = fold(b);
+        if c != 0 {
+            h = (h ^ u64::from(c)).wrapping_mul(HASH_PRIME);
+        } else if h != HASH_SEED {
+            f(finish_hash(h));
+            h = HASH_SEED;
+        }
+    }
+    if h != HASH_SEED {
+        f(finish_hash(h));
+    }
 }
 
 /// The key of a trace id by its first 16 bytes. `None` when it is shorter.
@@ -172,15 +171,9 @@ impl WordIndexBuilder {
         }
     }
 
-    /// Add the words of a text to the current row, and the trigrams of the new ones to `trigrams`.
-    pub fn add_text(&mut self, text: &[u8], trigrams: &mut TrigramSet) {
-        if let Some(words) = self.chunks.last_mut() {
-            for_each_word_end(text, |h, end| {
-                if words.len() >= MOST_WORDS || words.insert(h) {
-                    trigrams.add_word_before(text, end);
-                }
-            });
-        }
+    /// Add the words of a text to the current row.
+    pub fn add_text(&mut self, text: &[u8]) {
+        for_each_word(text, |key| self.add_key(key));
     }
 
     /// Build the index bytes. `None` when the file has no words.
@@ -454,15 +447,11 @@ mod tests {
     #[test]
     fn index_finds_the_chunk_and_never_misses_a_word() {
         let mut b = WordIndexBuilder::default();
-        let mut trigrams = TrigramSet::default();
         let rows = CHUNK_ROWS * 3 + 7;
         for i in 0..rows {
             b.next_row();
             b.add_key(trace_id_key(&(i as u128).to_be_bytes()).unwrap());
-            b.add_text(
-                format!("req={i:08x} handled path=/v1/orders/{}", i * 7).as_bytes(),
-                &mut trigrams,
-            );
+            b.add_text(format!("req={i:08x} handled path=/v1/orders/{}", i * 7).as_bytes());
         }
         let (bytes, layout) = b.finish().unwrap();
         assert_eq!(layout.chunks, 4);
