@@ -28,6 +28,7 @@ bytes = "1"
 clap = { version = "4", features = ["derive"] }
 core_affinity = "0.8"
 flate2 = { version = "1", default-features = false, features = ["zlib-rs", "runtime_detection"] }
+futures-util = { version = "0.3", default-features = false }
 http = "1"
 http-body-util = "0.1"
 hyper = { version = "1", features = ["client", "http1", "http2", "server"] }
@@ -37,7 +38,8 @@ memchr = "2"
 mimalloc = { version = "3", default-features = false, features = ["no_thp"], optional = true }
 object_store = { version = "0.14", default-features = false, features = ["fs", "aws", "gcp", "azure"] }
 parquet = { version = "60", default-features = false, features = ["arrow", "zstd", "simdutf8"] }
-regex-automata = { version = "0.4", default-features = false, features = ["std", "syntax", "perf", "meta", "nfa", "dfa", "hybrid", "unicode-perl"] }
+regex-automata = { version = "0.4", default-features = false, features = ["std", "syntax", "perf", "meta", "nfa", "dfa", "hybrid", "unicode-perl", "unicode-word-boundary"] }
+regex-syntax = { version = "0.8", default-features = false, features = ["std"] }
 ring = "0.17"
 rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
 rustls-pki-types = { version = "1", features = ["std"] }
@@ -58,7 +60,6 @@ tokio-uring = { version = "0.5", optional = true }
 
 [dev-dependencies]
 async-trait = "0.1"
-futures-util = "0.3"
 opentelemetry-proto = { version = "0.33", default-features = false, features = ["gen-tonic-messages", "trace", "metrics", "logs"] }
 prost = "0.14"
 proptest = "1"

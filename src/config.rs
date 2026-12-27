@@ -246,6 +246,7 @@ pub struct HallowConfig {
     pub red_metrics: RedMetricsConfig,
     pub hot_export: HotExportConfig,
     pub cold_tap: ColdTapConfig,
+    pub search: SearchConfig,
     pub cardinality: CardinalityConfig,
     pub logs: LogsConfig,
     pub cluster: ClusterConfig,
@@ -654,6 +655,31 @@ impl Default for ColdTapConfig {
     }
 }
 
+/// Cold Lake search execution configuration (`[search]`).
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct SearchConfig {
+    /// Maximum concurrent object-store range/get requests (`1..=256`, default `128`).
+    pub max_concurrent_requests: usize,
+    /// Fixed memory budget shared across concurrent file reads and scan buffers (`64KiB..=16GiB`, default `128MiB`).
+    pub memory_budget: ByteSize,
+    /// Optional local disk directory for LRU-cached object byte ranges (empty = disabled by default).
+    pub cache_dir: String,
+    /// Maximum local disk usage for `cache_dir` (`64KiB..=1TiB`, default `1GiB`).
+    pub cache_max_bytes: ByteSize,
+}
+
+impl Default for SearchConfig {
+    fn default() -> Self {
+        Self {
+            max_concurrent_requests: 128,
+            memory_budget: ByteSize::bytes(128 * MIB),
+            cache_dir: String::new(),
+            cache_max_bytes: ByteSize::bytes(GIB),
+        }
+    }
+}
+
 /// Enforcement action when an OTLP metric label breaches its cardinality cap.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -932,6 +958,9 @@ impl HallowConfig {
         if self.cold_tap != next.cold_tap {
             diffs.push("cold_tap settings require a restart".to_owned());
         }
+        if self.search != next.search {
+            diffs.push("search settings require a restart".to_owned());
+        }
         if self.cardinality.max_cardinality_mem != next.cardinality.max_cardinality_mem {
             diffs.push(
                 "cardinality.max_cardinality_mem cannot be resized without a restart".to_owned(),
@@ -967,6 +996,7 @@ impl HallowConfig {
         self.validate_red_metrics(&mut errors);
         self.validate_hot_export(&mut errors);
         self.validate_cold_tap(&mut errors);
+        self.validate_search(&mut errors);
         self.validate_cardinality(&mut errors);
         self.validate_logs(&mut errors);
         self.validate_cluster(&mut errors);
@@ -1247,6 +1277,34 @@ impl HallowConfig {
         ] {
             if let Some(o) = ov {
                 validate_signal_override(name, o, errors);
+            }
+        }
+    }
+
+    fn validate_search(&self, errors: &mut Vec<String>) {
+        let s = &self.search;
+        if !(1..=256).contains(&s.max_concurrent_requests) {
+            errors.push(format!(
+                "search.max_concurrent_requests ({}) must be within 1..=256",
+                s.max_concurrent_requests
+            ));
+        }
+        let mem = s.memory_budget.as_u64();
+        if !(64 * KIB..=16 * GIB).contains(&mem) {
+            errors.push(format!(
+                "search.memory_budget ({mem}) must be within 64KiB..=16GiB"
+            ));
+        }
+        if !s.cache_dir.trim().is_empty() {
+            if s.cache_dir.contains('\0') {
+                errors.push("search.cache_dir must not contain NUL bytes".to_owned());
+            }
+            let cmax = s.cache_max_bytes.as_u64();
+            let one_tib = 1024 * GIB;
+            if !(64 * KIB..=one_tib).contains(&cmax) {
+                errors.push(format!(
+                    "search.cache_max_bytes ({cmax}) must be within 64KiB..=1TiB when search.cache_dir is set"
+                ));
             }
         }
     }
@@ -2653,6 +2711,45 @@ aws_role_arn = "arn:aws:iam::123:role/bad role"
             panic!("expected M27 validation errors");
         };
         assert!(m27_errs.len() >= 6, "m27_errs={m27_errs:?}");
+    }
+
+    #[test]
+    fn search_config_defaults_parsing_and_validation() {
+        let def = HallowConfig::default();
+        assert_eq!(def.search.max_concurrent_requests, 128);
+        assert_eq!(def.search.memory_budget.as_u64(), 128 * MIB);
+        assert!(def.search.cache_dir.is_empty());
+        assert_eq!(def.search.cache_max_bytes.as_u64(), GIB);
+        def.validate().unwrap();
+
+        let parsed = HallowConfig::from_toml_str(
+            r#"
+[search]
+max_concurrent_requests = 8
+memory_budget = "64MiB"
+cache_dir = "/tmp/hallow-search-cache"
+cache_max_bytes = "2GiB"
+"#,
+        )
+        .unwrap();
+        assert_eq!(parsed.search.max_concurrent_requests, 8);
+        assert_eq!(parsed.search.memory_budget.as_u64(), 64 * MIB);
+        assert_eq!(parsed.search.cache_dir, "/tmp/hallow-search-cache");
+        assert_eq!(parsed.search.cache_max_bytes.as_u64(), 2 * GIB);
+
+        let bad = HallowConfig::from_toml_str(
+            r#"
+[search]
+max_concurrent_requests = 0
+memory_budget = "1KiB"
+cache_dir = "/tmp/hallow-bad-cache"
+cache_max_bytes = "1KiB"
+"#,
+        );
+        let Err(ConfigError::Validation(errs)) = bad else {
+            panic!("expected search validation errors");
+        };
+        assert_eq!(errs.len(), 3, "errs={errs:?}");
     }
 
     impl HumanDuration {

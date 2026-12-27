@@ -35,6 +35,8 @@ pub mod pipeline_test;
 pub mod red;
 pub mod replay;
 pub mod search;
+pub mod search_cache;
+pub mod search_index;
 pub mod server;
 pub mod sources;
 pub mod stateful;
@@ -42,6 +44,7 @@ pub mod tape;
 pub mod tls;
 pub mod wal;
 pub mod wire;
+pub mod word_index;
 
 use clap::{Args, Parser, Subcommand};
 use config::HallowConfig;
@@ -235,6 +238,9 @@ struct SearchCliArgs {
     /// Optional linear-time regex matched against log `body` or trace `span_name`.
     #[arg(long, default_value = "")]
     regex: String,
+    /// Optional whole word or phrase in the same text, matched without case. Fast on log archives.
+    #[arg(long, default_value = "")]
+    word: String,
     /// Optional streaming aggregation dimension (`service`, `severity`, `hour`, `span_name`, `status`).
     #[arg(long, default_value = "")]
     group_by: String,
@@ -250,6 +256,18 @@ struct SearchCliArgs {
     /// Maximum aggregation buckets returned (`1..=1000`).
     #[arg(long, default_value_t = 20)]
     top_k: usize,
+    /// Maximum concurrent storage requests (`1..=256`, default `16`).
+    #[arg(long, default_value_t = 16)]
+    max_concurrent_requests: usize,
+    /// Fixed memory budget for concurrent file reads/scans (e.g. `128MiB`).
+    #[arg(long, default_value = "128MiB")]
+    memory_budget: String,
+    /// Optional local disk cache directory for cached object byte ranges (off when empty).
+    #[arg(long, default_value = "")]
+    cache_dir: String,
+    /// Maximum disk usage for `--cache-dir` (e.g. `1GiB`).
+    #[arg(long, default_value = "1GiB")]
+    cache_max_bytes: String,
     /// Emit machine-readable JSON instead of tabular text.
     #[arg(long)]
     json: bool,
@@ -600,12 +618,33 @@ fn run_search_cli<W: Write, E: Write>(
         trace_id_hex: args.trace_id,
         min_severity: args.min_severity,
         body_regex: args.regex,
+        word: args.word,
         limit: args.limit,
         offset: args.offset,
         group_by: args.group_by,
         query: args.query,
         top_k: args.top_k,
         ..Default::default()
+    };
+    let memory_budget = match config::ByteSize::parse(&args.memory_budget) {
+        Ok(b) => b,
+        Err(err) => {
+            let _ = writeln!(stderr, "invalid --memory-budget: {err}");
+            return ExitCode::from(2);
+        }
+    };
+    let cache_max_bytes = match config::ByteSize::parse(&args.cache_max_bytes) {
+        Ok(b) => b,
+        Err(err) => {
+            let _ = writeln!(stderr, "invalid --cache-max-bytes: {err}");
+            return ExitCode::from(2);
+        }
+    };
+    let search_cfg = config::SearchConfig {
+        max_concurrent_requests: args.max_concurrent_requests.clamp(1, 256),
+        memory_budget,
+        cache_dir: args.cache_dir,
+        cache_max_bytes,
     };
     let Ok(rt) = tokio::runtime::Builder::new_multi_thread()
         .enable_all()
@@ -614,7 +653,7 @@ fn run_search_cli<W: Write, E: Write>(
         let _ = writeln!(stderr, "failed to initialize async runtime");
         return ExitCode::FAILURE;
     };
-    match rt.block_on(search::execute_search(&req)) {
+    match rt.block_on(search::execute_search_with_config(&req, &search_cfg, None)) {
         Ok(report) => {
             let rendered = if args.json {
                 report.to_json()

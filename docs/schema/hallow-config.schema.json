@@ -34,6 +34,10 @@
       "$ref": "#/$defs/ColdTapConfig",
       "description": "Cold Zstd Parquet archival tap to local disk or S3/R2/GCS/Azure object storage (masks PII by default; on_backpressure='block' pushes back on TCP/HTTP/gRPC senders)."
     },
+    "search": {
+      "$ref": "#/$defs/SearchConfig",
+      "description": "Cold Lake archive search execution concurrency and memory budget configuration ([search])."
+    },
     "cardinality": {
       "$ref": "#/$defs/CardinalityConfig",
       "description": "Lock-free fixed-memory HyperLogLog OTLP metrics cardinality firewall."
@@ -622,6 +626,35 @@
           "maximum": 20,
           "default": 5,
           "description": "Maximum object-store upload retry attempts on transient errors."
+        }
+      }
+    },
+    "SearchConfig": {
+      "description": "Cold Lake archive search execution configuration ([search]).",
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "max_concurrent_requests": {
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 256,
+          "default": 128,
+          "description": "Maximum concurrent object-store range/get requests during archive search (1..=256)."
+        },
+        "memory_budget": {
+          "$ref": "#/$defs/ByteSize",
+          "default": "128MiB",
+          "description": "Fixed memory budget shared across concurrent file reads and scan buffers (64KiB..=16GiB)."
+        },
+        "cache_dir": {
+          "type": "string",
+          "default": "",
+          "description": "Optional local disk directory for LRU-cached archive byte ranges (0600 permissions; empty disables caching)."
+        },
+        "cache_max_bytes": {
+          "$ref": "#/$defs/ByteSize",
+          "default": "1GiB",
+          "description": "Maximum local disk bytes used by search.cache_dir (64KiB..=1TiB)."
         }
       }
     },
