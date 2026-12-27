@@ -2,6 +2,7 @@
 //! octet-counting (`<LEN> <MSG>`) and newline framing detection plus RFC 5424 / RFC 3164 parsing.
 
 use crate::config::ServerTlsConfig;
+use crate::direct_path::{DirectBatchSession, DirectLogContext, DirectLogState, ReadyDirectBatch};
 use crate::io_uring_transport::{
     IoUringConfig, IoUringMetrics, TcpChunkEvent, TcpStreamHandler, TransportBackend,
     UdpWorkerEvent, spawn_tcp_stream_ingress_backpressured, spawn_udp_per_worker_ingress,
@@ -347,6 +348,32 @@ pub fn spawn_syslog_source_with_transport(
     io_uring: Option<&IoUringConfig>,
     io_uring_metrics: Option<Arc<IoUringMetrics>>,
 ) -> std::io::Result<SyslogSourceHandle> {
+    spawn_syslog_source_with_direct(
+        cfg,
+        sink,
+        metrics,
+        shutdown_rx,
+        io_uring,
+        io_uring_metrics,
+        None,
+    )
+}
+
+/// Bind and spawn configured UDP and/or TCP/TLS Syslog listeners with optional single-pass
+/// direct log path support for TCP/TLS connections.
+///
+/// # Errors
+/// Returns `std::io::Error` if any configured bind address, transport config, or TLS cert fails.
+#[allow(clippy::too_many_lines)]
+pub fn spawn_syslog_source_with_direct(
+    cfg: &SyslogSourceConfig,
+    sink: Arc<dyn SourceSink>,
+    metrics: Arc<SourceMetrics>,
+    shutdown_rx: watch::Receiver<bool>,
+    io_uring: Option<&IoUringConfig>,
+    io_uring_metrics: Option<Arc<IoUringMetrics>>,
+    direct_ctx: Option<DirectLogContext>,
+) -> std::io::Result<SyslogSourceHandle> {
     if !cfg.enabled {
         return Ok(SyslogSourceHandle {
             udp_addr: None,
@@ -441,6 +468,7 @@ pub fn spawn_syslog_source_with_transport(
                 flush_dur,
                 sink,
                 metrics,
+                direct_ctx,
                 shutdown_rx,
             ));
         }
@@ -735,6 +763,7 @@ fn spawn_tcp_loop(
     flush_dur: Duration,
     sink: Arc<dyn SourceSink>,
     metrics: Arc<SourceMetrics>,
+    direct_ctx: Option<DirectLogContext>,
     mut shutdown_rx: watch::Receiver<bool>,
 ) -> JoinHandle<()> {
     tokio::spawn(async move {
@@ -749,6 +778,7 @@ fn spawn_tcp_loop(
                     let svc = Arc::clone(&default_service);
                     let sink_c = Arc::clone(&sink);
                     let metrics_c = Arc::clone(&metrics);
+                    let direct_c = direct_ctx.clone();
                     let mut conn_shutdown = shutdown_rx.clone();
                     conns.retain(|h| !h.is_finished());
                     conns.push(tokio::spawn(async move {
@@ -762,6 +792,7 @@ fn spawn_tcp_loop(
                                     flush_dur,
                                     &sink_c,
                                     &metrics_c,
+                                    direct_c,
                                     &mut conn_shutdown,
                                 )
                                 .await;
@@ -775,6 +806,7 @@ fn spawn_tcp_loop(
                                 flush_dur,
                                 &sink_c,
                                 &metrics_c,
+                                direct_c,
                                 &mut conn_shutdown,
                             )
                             .await;
@@ -794,7 +826,33 @@ fn spawn_tcp_loop(
     })
 }
 
-#[allow(clippy::too_many_arguments)]
+async fn deliver_direct_batches(
+    ready: &mut Vec<ReadyDirectBatch>,
+    input_records: u64,
+    state: &DirectLogState,
+    source_metrics: &Arc<SourceMetrics>,
+    runtime_metrics: &Arc<crate::server::RuntimeMetrics>,
+) {
+    if input_records > 0 {
+        source_metrics
+            .syslog_events
+            .fetch_add(input_records, Ordering::Relaxed);
+        runtime_metrics
+            .logs_ingested
+            .fetch_add(input_records, Ordering::Relaxed);
+        runtime_metrics
+            .logs_emitted_immediate
+            .fetch_add(input_records, Ordering::Relaxed);
+    }
+    for item in ready.drain(..) {
+        let _ = state
+            .destinations
+            .enqueue_preencoded_backpressured(item.dest_idx, item.batch, item.batch_uid)
+            .await;
+    }
+}
+
+#[allow(clippy::too_many_arguments, clippy::too_many_lines)]
 async fn read_syslog_stream<S>(
     mut stream: S,
     max_line_bytes: usize,
@@ -803,15 +861,22 @@ async fn read_syslog_stream<S>(
     flush_dur: Duration,
     sink: &Arc<dyn SourceSink>,
     metrics: &Arc<SourceMetrics>,
+    mut direct_ctx: Option<DirectLogContext>,
     shutdown_rx: &mut watch::Receiver<bool>,
 ) where
     S: tokio::io::AsyncRead + Unpin,
 {
     let mut read_buf = vec![0u8; 16 * 1024];
     let mut framer = SyslogStreamFramer::new(max_line_bytes);
-    let mut tape = EventTape::with_capacity(8 * 1024, 64, 4);
-    let mut enc = OtlpLogBatchEncoder::new("hallow.source.syslog");
+    let mut tape: Option<EventTape> = None;
+    let mut enc: Option<OtlpLogBatchEncoder> = None;
     let mut pending_batches: Vec<(bytes::Bytes, usize)> = Vec::with_capacity(8);
+    let mut direct_state: Option<Arc<DirectLogState>> = direct_ctx
+        .as_mut()
+        .map(|ctx| Arc::clone(&*ctx.state_rx.borrow_and_update()));
+    let mut direct_session: Option<DirectBatchSession> =
+        direct_state.as_deref().map(DirectBatchSession::new);
+    let mut pending_direct: Vec<ReadyDirectBatch> = Vec::with_capacity(8);
     let mut tick = tokio::time::interval(flush_dur);
     tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
 
@@ -822,31 +887,189 @@ async fn read_syslog_stream<S>(
                 match read_res {
                     Ok(0) | Err(_) => break,
                     Ok(n) => {
-                        framer.push_bytes(&read_buf[..n], |frame| {
-                            encode_syslog_frame(frame, default_service, &mut tape, &mut enc);
-                            if enc.len() >= batch_max
-                                && let Some(batch) = enc.finish()
+                        if let Some(ref mut ctx) = direct_ctx
+                            && ctx.state_rx.has_changed().unwrap_or(false)
+                        {
+                            if let (Some(old_state), Some(sess)) =
+                                (direct_state.as_deref(), direct_session.as_mut())
                             {
-                                pending_batches.push(batch);
+                                let recs = sess.flush_all(old_state, &mut pending_direct);
+                                deliver_direct_batches(
+                                    &mut pending_direct,
+                                    recs,
+                                    old_state,
+                                    metrics,
+                                    &ctx.runtime_metrics,
+                                )
+                                .await;
                             }
+                            let next = Arc::clone(&*ctx.state_rx.borrow_and_update());
+                            if let Some(sess) = direct_session.as_mut() {
+                                sess.reset_for_state(&next);
+                            } else {
+                                direct_session = Some(DirectBatchSession::new(&next));
+                            }
+                            direct_state = Some(next);
+                        }
+
+                        let use_direct = direct_ctx.as_ref().is_some_and(|ctx| {
+                            !ctx.capture.is_active()
+                                && direct_state.as_deref().is_some_and(DirectLogState::is_active)
                         });
-                        for (payload, count) in pending_batches.drain(..) {
-                            send_syslog_batch_tcp(payload, count, sink, metrics, shutdown_rx).await;
+
+                        if use_direct
+                            && let (Some(ctx), Some(dstate), Some(sess)) = (
+                                direct_ctx.as_ref(),
+                                direct_state.as_deref(),
+                                direct_session.as_mut(),
+                            )
+                        {
+                            if let Some(std_enc) = enc.as_mut()
+                                && let Some((payload, count)) = std_enc.finish()
+                            {
+                                send_syslog_batch_tcp(payload, count, sink, metrics, shutdown_rx)
+                                    .await;
+                            }
+                            framer.push_bytes(&read_buf[..n], |frame| {
+                                sess.push_syslog_frame(
+                                    frame,
+                                    default_service,
+                                    dstate,
+                                    batch_max,
+                                    &mut pending_direct,
+                                );
+                            });
+                            if !pending_direct.is_empty() {
+                                let recs = sess.take_input_records();
+                                deliver_direct_batches(
+                                    &mut pending_direct,
+                                    recs,
+                                    dstate,
+                                    metrics,
+                                    &ctx.runtime_metrics,
+                                )
+                                .await;
+                            }
+                        } else {
+                            if let (Some(ctx), Some(dstate), Some(sess)) = (
+                                direct_ctx.as_ref(),
+                                direct_state.as_deref(),
+                                direct_session.as_mut(),
+                            ) && sess.has_buffered()
+                            {
+                                let recs = sess.flush_all(dstate, &mut pending_direct);
+                                deliver_direct_batches(
+                                    &mut pending_direct,
+                                    recs,
+                                    dstate,
+                                    metrics,
+                                    &ctx.runtime_metrics,
+                                )
+                                .await;
+                            }
+                            let t = tape
+                                .get_or_insert_with(|| EventTape::with_capacity(8 * 1024, 64, 4));
+                            let e = enc
+                                .get_or_insert_with(|| OtlpLogBatchEncoder::new("hallow.source.syslog"));
+                            framer.push_bytes(&read_buf[..n], |frame| {
+                                encode_syslog_frame(frame, default_service, t, e);
+                                if e.len() >= batch_max
+                                    && let Some(batch) = e.finish()
+                                {
+                                    pending_batches.push(batch);
+                                }
+                            });
+                            for (payload, count) in pending_batches.drain(..) {
+                                send_syslog_batch_tcp(payload, count, sink, metrics, shutdown_rx)
+                                    .await;
+                            }
                         }
                     }
                 }
             }
             _ = tick.tick() => {
-                if let Some((payload, count)) = enc.finish() {
+                if let (Some(ctx), Some(dstate), Some(sess)) = (
+                    direct_ctx.as_ref(),
+                    direct_state.as_deref(),
+                    direct_session.as_mut(),
+                ) && sess.has_buffered()
+                {
+                    let recs = sess.flush_all(dstate, &mut pending_direct);
+                    deliver_direct_batches(
+                        &mut pending_direct,
+                        recs,
+                        dstate,
+                        metrics,
+                        &ctx.runtime_metrics,
+                    )
+                    .await;
+                }
+                if let Some(std_enc) = enc.as_mut()
+                    && let Some((payload, count)) = std_enc.finish()
+                {
                     send_syslog_batch_tcp(payload, count, sink, metrics, shutdown_rx).await;
                 }
             }
         }
     }
-    framer.finish(|frame| {
-        encode_syslog_frame(frame, default_service, &mut tape, &mut enc);
+
+    let use_direct = direct_ctx.as_ref().is_some_and(|ctx| {
+        !ctx.capture.is_active()
+            && direct_state
+                .as_deref()
+                .is_some_and(DirectLogState::is_active)
     });
-    if let Some((payload, count)) = enc.finish() {
+    if use_direct
+        && let (Some(ctx), Some(dstate), Some(sess)) = (
+            direct_ctx.as_ref(),
+            direct_state.as_deref(),
+            direct_session.as_mut(),
+        )
+    {
+        framer.finish(|frame| {
+            sess.push_syslog_frame(
+                frame,
+                default_service,
+                dstate,
+                batch_max,
+                &mut pending_direct,
+            );
+        });
+        let recs = sess.flush_all(dstate, &mut pending_direct);
+        deliver_direct_batches(
+            &mut pending_direct,
+            recs,
+            dstate,
+            metrics,
+            &ctx.runtime_metrics,
+        )
+        .await;
+    } else {
+        if let (Some(ctx), Some(dstate), Some(sess)) = (
+            direct_ctx.as_ref(),
+            direct_state.as_deref(),
+            direct_session.as_mut(),
+        ) && sess.has_buffered()
+        {
+            let recs = sess.flush_all(dstate, &mut pending_direct);
+            deliver_direct_batches(
+                &mut pending_direct,
+                recs,
+                dstate,
+                metrics,
+                &ctx.runtime_metrics,
+            )
+            .await;
+        }
+        let t = tape.get_or_insert_with(|| EventTape::with_capacity(8 * 1024, 64, 4));
+        let e = enc.get_or_insert_with(|| OtlpLogBatchEncoder::new("hallow.source.syslog"));
+        framer.finish(|frame| {
+            encode_syslog_frame(frame, default_service, t, e);
+        });
+    }
+    if let Some(std_enc) = enc.as_mut()
+        && let Some((payload, count)) = std_enc.finish()
+    {
         send_syslog_batch_tcp(payload, count, sink, metrics, shutdown_rx).await;
     }
 }

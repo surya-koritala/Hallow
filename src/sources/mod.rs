@@ -69,7 +69,8 @@ pub use streaming::{
     S3SqsSourceHandle, spawn_file_tail_source, spawn_kafka_source, spawn_s3_sqs_source,
 };
 pub use syslog::{
-    SyslogSourceConfig, SyslogSourceHandle, spawn_syslog_source, spawn_syslog_source_with_transport,
+    SyslogSourceConfig, SyslogSourceHandle, spawn_syslog_source, spawn_syslog_source_with_direct,
+    spawn_syslog_source_with_transport,
 };
 pub use wire_protocols::{
     FluentSourceConfig, FluentSourceHandle, NetflowSourceConfig, NetflowSourceHandle,
@@ -260,6 +261,7 @@ pub struct SourceSupervisor {
     io_uring: Option<crate::io_uring_transport::IoUringConfig>,
     io_uring_metrics: Option<std::sync::Arc<crate::io_uring_transport::IoUringMetrics>>,
     k8s_pods: Option<K8sPodSnapshotFn>,
+    direct_ctx: Option<crate::direct_path::DirectLogContext>,
     inner: std::sync::Mutex<SupervisorInner>,
 }
 
@@ -315,20 +317,48 @@ impl SourceSupervisor {
         io_uring_metrics: Option<std::sync::Arc<crate::io_uring_transport::IoUringMetrics>>,
         k8s_pods: Option<K8sPodSnapshotFn>,
     ) -> std::io::Result<Self> {
+        Self::spawn_with_direct(
+            cfg,
+            sink,
+            metrics,
+            io_uring,
+            io_uring_metrics,
+            k8s_pods,
+            None,
+        )
+    }
+
+    /// Spawn all enabled telemetry sources configured under `[sources]`, wiring optional Linux
+    /// `io_uring` transport, live Kubernetes pod discovery, and the single-pass direct log path.
+    ///
+    /// # Errors
+    /// Returns `std::io::Error` if any enabled source fails address validation, bind, or TLS setup.
+    #[allow(clippy::too_many_lines)]
+    pub fn spawn_with_direct(
+        cfg: &SourcesConfig,
+        sink: std::sync::Arc<dyn SourceSink>,
+        metrics: std::sync::Arc<SourceMetrics>,
+        io_uring: Option<&crate::io_uring_transport::IoUringConfig>,
+        io_uring_metrics: Option<std::sync::Arc<crate::io_uring_transport::IoUringMetrics>>,
+        k8s_pods: Option<K8sPodSnapshotFn>,
+        direct_ctx: Option<crate::direct_path::DirectLogContext>,
+    ) -> std::io::Result<Self> {
         let s = &sink;
         let m = &metrics;
         let u_metrics = &io_uring_metrics;
         let k8s_cb = &k8s_pods;
+        let d_ctx = &direct_ctx;
         let mut inner = SupervisorInner {
             addrs: SourceAddresses::default(),
             syslog: SourceSlot::spawn(&cfg.syslog, |c, rx| {
-                spawn_syslog_source_with_transport(
+                spawn_syslog_source_with_direct(
                     c,
                     std::sync::Arc::clone(s),
                     std::sync::Arc::clone(m),
                     rx,
                     io_uring,
                     u_metrics.clone(),
+                    d_ctx.clone(),
                 )
             })?,
             http: SourceSlot::spawn(&cfg.http, |c, rx| {
@@ -457,6 +487,7 @@ impl SourceSupervisor {
             io_uring: io_uring.cloned(),
             io_uring_metrics,
             k8s_pods,
+            direct_ctx,
             inner: std::sync::Mutex::new(inner),
         })
     }
@@ -484,16 +515,18 @@ impl SourceSupervisor {
         let u_cfg = self.io_uring.as_ref();
         let u_metrics = &self.io_uring_metrics;
         let k8s_cb = &self.k8s_pods;
+        let d_ctx = &self.direct_ctx;
         g.syslog.reload(
             &next.syslog,
             |c, rx| {
-                spawn_syslog_source_with_transport(
+                spawn_syslog_source_with_direct(
                     c,
                     std::sync::Arc::clone(s),
                     std::sync::Arc::clone(m),
                     rx,
                     u_cfg,
                     u_metrics.clone(),
+                    d_ctx.clone(),
                 )
             },
             SyslogSourceHandle::join,

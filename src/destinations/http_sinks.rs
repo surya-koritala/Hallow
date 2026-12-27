@@ -696,7 +696,7 @@ fn resolve_log_template(tmpl: &str, log: &ExtractedLog, fallback: &str) -> Strin
     )
 }
 
-fn append_path_if_missing(endpoint: &str, default_path: &str) -> String {
+pub(crate) fn append_path_if_missing(endpoint: &str, default_path: &str) -> String {
     let trimmed = endpoint.trim().trim_end_matches('/');
     if trimmed.ends_with(default_path) {
         return trimmed.to_owned();

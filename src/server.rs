@@ -18,6 +18,7 @@ use crate::control::fleet::{
 use crate::control::preview::{LiveCaptureHub, PreviewEngine, parse_preview_request_json};
 use crate::control::{ControlBody, json_error, ui_assets};
 use crate::destinations::{DestinationRouter, DestinationsMetrics, push_json_str};
+use crate::direct_path::{DirectLogContext, DirectLogState};
 use crate::exporter::{
     ExportJob, ExportKind, ExporterMetrics, HotExporterHandle, try_spawn_hot_exporter,
 };
@@ -581,6 +582,7 @@ pub struct RuntimeMetrics {
     pub logs_summaries_emitted: AtomicU64,
     pub logs_templates_active: AtomicU64,
     pub logs_templates_evicted: AtomicU64,
+    pub direct_path_active: AtomicU64,
     pub config_reloads: AtomicU64,
     pub config_reload_failures: AtomicU64,
     pub engine_shards: AtomicU64,
@@ -850,7 +852,7 @@ impl RuntimeMetrics {
         cold: &ColdTapMetrics,
         out: &mut String,
     ) {
-        let log_items: [(&str, &AtomicU64); 20] = [
+        let log_items: [(&str, &AtomicU64); 21] = [
             (
                 "hallow_hot_export_log_batches_total",
                 &exporter.log_batches_sent,
@@ -901,6 +903,7 @@ impl RuntimeMetrics {
                 "hallow_logs_templates_evicted_total",
                 &self.logs_templates_evicted,
             ),
+            ("hallow_logs_direct_path_active", &self.direct_path_active),
             ("hallow_config_reloads_total", &self.config_reloads),
             (
                 "hallow_config_reload_failures_total",
@@ -961,6 +964,7 @@ pub struct ConfigReloader {
     transform_tx: watch::Sender<Arc<LiveTransformSnapshot>>,
     cold_pii_tx: watch::Sender<Arc<PiiFirewall>>,
     destinations_tx: watch::Sender<Arc<DestinationRouter>>,
+    direct_tx: watch::Sender<Arc<DirectLogState>>,
     sources: Arc<SourceSupervisor>,
     cardinality: Arc<CardinalityFirewall>,
     grpc_tls: ReloadableServerTls,
@@ -1340,14 +1344,43 @@ impl ConfigReloader {
             .store(next.logs.enabled, Ordering::Relaxed);
         let _ = self.logs_tx.send(next.logs.clone());
         let _ = self.cold_pii_tx.send(Arc::clone(&next_transform.pii));
+        let next_pii_for_direct = Arc::clone(&next_transform.pii);
         let _ = self.transform_tx.send(next_transform);
         self.cardinality.reload(&next.cardinality);
-        if let Some(new_router) = next_destinations_router {
+        let active_router = if let Some(new_router) = next_destinations_router {
+            let active = Arc::clone(&new_router);
             let old_router = self.destinations_tx.send_replace(new_router);
             tokio::spawn(async move {
                 old_router.shutdown().await;
             });
-        }
+            active
+        } else {
+            Arc::clone(&*self.destinations_tx.borrow())
+        };
+        let next_direct = Arc::new(DirectLogState::build(
+            &next,
+            next_pii_for_direct,
+            active_router,
+        ));
+        self.metrics
+            .direct_path_active
+            .store(u64::from(next_direct.is_active()), Ordering::Relaxed);
+        obslog::log_event(
+            LogLevel::Info,
+            "log_path_selected",
+            &[
+                (
+                    "path",
+                    if next_direct.is_active() {
+                        "direct"
+                    } else {
+                        "standard"
+                    },
+                ),
+                ("reason", next_direct.decision.reason()),
+            ],
+        );
+        let _ = self.direct_tx.send(next_direct);
         let log_level = next.logging.level.as_str();
         let tls_enabled = if next.ingress.tls.enabled {
             "true"
@@ -2410,13 +2443,43 @@ async fn start_with_config_path_inner(
     let k8s_sd_rx = transform_rx.clone();
     let k8s_pods_cb: crate::sources::K8sPodSnapshotFn =
         Arc::new(move || k8s_sd_rx.borrow().lookups.k8s_pod_records());
-    let sources = Arc::new(SourceSupervisor::spawn_with_runtime(
+    let initial_direct = Arc::new(DirectLogState::build(
+        &cfg,
+        Arc::clone(&transform_rx.borrow().pii),
+        Arc::clone(&destinations),
+    ));
+    metrics
+        .direct_path_active
+        .store(u64::from(initial_direct.is_active()), Ordering::Relaxed);
+    obslog::log_event(
+        LogLevel::Info,
+        "log_path_selected",
+        &[
+            (
+                "path",
+                if initial_direct.is_active() {
+                    "direct"
+                } else {
+                    "standard"
+                },
+            ),
+            ("reason", initial_direct.decision.reason()),
+        ],
+    );
+    let (direct_tx, direct_rx) = watch::channel(initial_direct);
+    let direct_ctx = DirectLogContext {
+        state_rx: direct_rx,
+        runtime_metrics: Arc::clone(&metrics),
+        capture: Arc::clone(&capture),
+    };
+    let sources = Arc::new(SourceSupervisor::spawn_with_direct(
         &cfg.sources,
         source_sink,
         Arc::clone(&source_metrics),
         Some(&cfg.io_uring),
         Some(Arc::clone(&io_uring_metrics)),
         Some(k8s_pods_cb),
+        Some(direct_ctx),
     )?);
     let source_addrs = sources.addrs();
 
@@ -2430,6 +2493,7 @@ async fn start_with_config_path_inner(
         transform_tx,
         cold_pii_tx,
         destinations_tx,
+        direct_tx,
         sources: Arc::clone(&sources),
         cardinality: Arc::clone(&cardinality),
         grpc_tls: grpc_tls.clone(),
