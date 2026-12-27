@@ -1964,6 +1964,11 @@ impl PipelineEngine {
                 break;
             }
         }
+        // No step masked it. An event that no route took is masked by the caller.
+        let event = tape.event(at.event_idx);
+        if output_idx.is_some() && event.is_some_and(|event| !event.dropped && !event.masked) {
+            mask_event(tape, at.event_idx, state, pii);
+        }
         output_idx
     }
 
@@ -2240,18 +2245,7 @@ impl PipelineEngine {
                         return;
                     }
                 }
-                CompiledOp::RedactPii => {
-                    if let Some(fw) = pii {
-                        if let Some(ref mut pii_cache) = state.pii_cache {
-                            let _ = fw.redact_event_tallied(tape, event_idx, pii_cache);
-                        } else {
-                            let _ = fw.redact_event(tape, event_idx, &mut state.scratch_a);
-                        }
-                        if let Some(ev) = tape.event_mut(event_idx) {
-                            ev.masked = true;
-                        }
-                    }
-                }
+                CompiledOp::RedactPii => mask_event(tape, event_idx, state, pii),
                 CompiledOp::EnrichCsv {
                     table,
                     match_field,
@@ -2401,6 +2395,25 @@ impl PipelineEngine {
                 }
             }
         }
+    }
+}
+
+fn mask_event(
+    tape: &mut EventTape,
+    event_idx: usize,
+    state: &mut PipelineVmState,
+    pii: Option<&PiiFirewall>,
+) {
+    let Some(pii) = pii else {
+        return;
+    };
+    if let Some(cache) = &mut state.pii_cache {
+        let _ = pii.redact_event_tallied(tape, event_idx, cache);
+    } else {
+        let _ = pii.redact_event(tape, event_idx, &mut state.scratch_a);
+    }
+    if let Some(event) = tape.event_mut(event_idx) {
+        event.masked = true;
     }
 }
 
@@ -3878,6 +3891,59 @@ mod tests {
         let ev = tape.push_event(EventKind::Log, 0, 9, b"svc", body);
         engine.execute_event(&mut tape, ev, &mut state, Some(&pii), None, 100);
         tape.slice(tape.event(ev).unwrap().body).to_vec()
+    }
+
+    #[test]
+    fn a_log_that_a_route_takes_is_masked_once_also_without_a_step() {
+        let pii = PiiFirewall::compile(&PiiConfig {
+            enabled: true,
+            default_action: PiiAction::Ff1Encrypt,
+            ff1_key_hex: "2B7E151628AED2A6ABF7158809CF4F3C".to_owned(),
+            detect_credit_card: true,
+            ..PiiConfig::default()
+        })
+        .unwrap();
+        let run = |steps: [&str; 2], finals: bool| {
+            let cfg = format!(
+                r#"enabled = true
+                routes = [
+                    {{ name = "a", filter = "true", pipeline = "a", final_route = {finals} }},
+                    {{ name = "b", filter = "true", pipeline = "b" }},
+                ]
+                pipelines = [
+                    {{ name = "a", steps = [{}] }},
+                    {{ name = "b", steps = [{}] }},
+                ]"#,
+                steps[0], steps[1]
+            );
+            let engine = PipelineEngine::compile(&toml::from_str(&cfg).unwrap()).unwrap();
+            let mut state = PipelineVmState::new(&engine, Some(&pii));
+            let mut tape = EventTape::default();
+            let body = br#"{"card":"4111 1111 1111 1111"}"#;
+            let ev = tape.push_event(EventKind::Log, 0, 9, b"svc", body);
+            let _ = tape.set_str(ev, b"paid with", b"4111 1111 1111 1111");
+            engine.execute_event(&mut tape, ev, &mut state, Some(&pii), None, 100);
+            let text = |bytes: &[u8]| String::from_utf8_lossy(bytes).into_owned();
+            let body = text(tape.slice(tape.event(ev).unwrap().body));
+            (body, tape.get_str(ev, b"paid with").map(text))
+        };
+        let mask = r#"{ type = "redact_pii" }"#;
+        let masked = run([mask, ""], true);
+        assert!(!format!("{masked:?}").contains("4111 1111 1111 1111"));
+        for steps in [["", ""], [mask, ""], ["", mask]] {
+            for finals in [true, false] {
+                assert_eq!(run(steps, finals), masked, "{steps:?} {finals}");
+            }
+        }
+        let list = r#"{"items":["a jane@example.com","b bob@example.com","c"]}"#;
+        let split = r#"{type="parse_json"},{type="unwind",field="items",target="body"}"#;
+        let routes = format!(
+            "routes = [{{ name = 'r', filter = 'true', pipeline = 'p' }}]
+             pipelines = [{{ name = 'p', steps = [{split}] }}]"
+        );
+        let out = run_routes(&routes, list.as_bytes());
+        assert_eq!(out.lines().count(), 3);
+        assert!(!out.contains("example.com"), "{out}");
     }
 
     /// The bodies that come out of steps with routes, one line each.
