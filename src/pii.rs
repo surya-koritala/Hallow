@@ -13,6 +13,7 @@
 //!
 //! On clean telemetry (no PII matches), returns `Cow::Borrowed` with **zero heap allocations**.
 
+use crate::direct_path::is_plain_json_text;
 use crate::tape::{EventTape, FieldValue, MAX_KEY_BYTES};
 use crate::wire::{append_len_field, read_len_delimited, read_tag, skip_field};
 use aes::cipher::{Array, BlockCipherEncrypt, KeyInit};
@@ -223,6 +224,31 @@ struct CompiledRule {
     replacement: Vec<u8>,
     keep_last: usize,
     validator: PostValidator,
+    /// What replaces a match is always plain text that JSON does not have to escape.
+    plain: bool,
+}
+
+impl CompiledRule {
+    fn new(
+        name: &str,
+        action: PiiAction,
+        replacement: &[u8],
+        keep_last: usize,
+        validator: PostValidator,
+    ) -> Self {
+        Self {
+            name: name.to_owned(),
+            action,
+            replacement: replacement.to_vec(),
+            keep_last,
+            validator,
+            plain: match action {
+                PiiAction::Mask => keep_last == 0 && is_plain_json_text(replacement),
+                PiiAction::Sha256Hash => true,
+                PiiAction::Ff1Encrypt | PiiAction::DropField => false,
+            },
+        }
+    }
 }
 
 /// Per-shard reusable scratchpad & automaton cache for lock-free, zero-allocation scanning.
@@ -248,7 +274,8 @@ pub(crate) trait MaskOut {
     /// Called once, before the first kept or masked part.
     fn begin(&mut self);
     fn keep(&mut self, input: &[u8], part: Range<usize>);
-    fn mask(&mut self, write: impl FnOnce(&mut Vec<u8>));
+    /// `plain` says that `write` only adds text that JSON does not have to escape.
+    fn mask(&mut self, plain: bool, write: impl FnOnce(&mut Vec<u8>));
     /// Position of the first `@` in `input[from..]`.
     #[inline]
     fn find_at_sign(&self, input: &[u8], from: usize) -> Option<usize> {
@@ -263,7 +290,7 @@ impl MaskOut for Vec<u8> {
     fn keep(&mut self, input: &[u8], part: Range<usize>) {
         self.extend_from_slice(&input[part]);
     }
-    fn mask(&mut self, write: impl FnOnce(&mut Vec<u8>)) {
+    fn mask(&mut self, _plain: bool, write: impl FnOnce(&mut Vec<u8>)) {
         write(self);
     }
 }
@@ -471,13 +498,13 @@ impl PiiFirewall {
                     custom.replacement.as_bytes().to_vec()
                 };
                 patterns.push(custom.pattern.clone());
-                rules.push(CompiledRule {
-                    name: custom.name.clone(),
-                    action: custom.action,
-                    replacement: repl,
-                    keep_last: custom.keep_last,
-                    validator: PostValidator::None,
-                });
+                rules.push(CompiledRule::new(
+                    &custom.name,
+                    custom.action,
+                    &repl,
+                    custom.keep_last,
+                    PostValidator::None,
+                ));
             }
         }
 
@@ -695,7 +722,9 @@ impl PiiFirewall {
                     out.begin();
                 }
                 out.keep(input, last_copied..start);
-                out.mask(|o| self.emit_redacted(rule, &input[start..end], o));
+                out.mask(rule.plain, |o| {
+                    self.emit_redacted(rule, &input[start..end], o);
+                });
                 last_copied = end;
                 match_count += 1;
                 cursor = end;
@@ -753,7 +782,7 @@ impl PiiFirewall {
                         out.begin();
                     }
                     out.keep(input, last_copied..start);
-                    out.mask(|o| self.emit_redacted(rule, matched, o));
+                    out.mask(rule.plain, |o| self.emit_redacted(rule, matched, o));
                     last_copied = end;
                     match_count += 1;
                 }
@@ -812,7 +841,7 @@ impl PiiFirewall {
                     out.begin();
                 }
                 out.keep(input, last_copied..start);
-                out.mask(|o| self.emit_redacted(rule, matched, o));
+                out.mask(rule.plain, |o| self.emit_redacted(rule, matched, o));
                 last_copied = end;
                 match_count += 1;
             }
@@ -1488,13 +1517,13 @@ fn collect_builtin_pii_rules(
     for (on, name, pat, repl, validator) in builtins {
         if on {
             patterns.push(pat.to_owned());
-            rules.push(CompiledRule {
-                name: name.to_owned(),
-                action: cfg.default_action,
-                replacement: repl.as_bytes().to_vec(),
-                keep_last: cfg.mask_keep_last,
+            rules.push(CompiledRule::new(
+                name,
+                cfg.default_action,
+                repl.as_bytes(),
+                cfg.mask_keep_last,
                 validator,
-            });
+            ));
         }
     }
 }
@@ -1548,12 +1577,17 @@ const fn is_jwt_char(b: u8) -> bool {
 /// (ASCII / `unicode(false)` mode) anchored on `@` at `at` with search lower bound `cursor`.
 #[inline]
 fn match_email_at(input: &[u8], cursor: usize, at: usize) -> Option<(usize, usize)> {
-    match_short_email(input, cursor, at).or_else(|| match_any_email(input, cursor, at))
+    if let Some((start, end)) = match_short_email(input, cursor, at) {
+        return Some((start, end));
+    }
+    match_any_email(input, cursor, at)
 }
 
 /// The common case of [`match_any_email`], where each side of the `@` is shorter than 16 bytes,
 /// compared 16 bytes at once. `None` only means that a closer look is needed.
-#[inline]
+// (inlined, because handing the result over through memory costs as much as finding it)
+#[inline(always)]
+#[allow(clippy::inline_always)]
 fn match_short_email(input: &[u8], cursor: usize, at: usize) -> Option<(usize, usize)> {
     let classes = |text: [u8; 16]| {
         let text = u8x16::from(text);

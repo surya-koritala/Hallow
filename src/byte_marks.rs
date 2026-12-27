@@ -19,6 +19,7 @@ const STEP: usize = 4096;
 
 #[derive(Debug, Default)]
 pub(crate) struct ByteMarks {
+    /// Only the blocks of the first `covered` bytes mean anything. The rest is left over.
     blocks: Vec<Block>,
     /// Bytes of the text that are marked.
     covered: usize,
@@ -28,7 +29,6 @@ impl ByteMarks {
     /// Forget everything after the first `same` bytes, because the text is about to change there.
     pub(crate) fn keep(&mut self, same: usize) {
         self.covered = self.covered.min(same) / 64 * 64;
-        self.blocks.truncate(self.covered / 64);
     }
 
     /// Mark `data` at least up to `end`.
@@ -44,12 +44,15 @@ impl ByteMarks {
         self.covered = self.covered / 64 * 64;
         let end = (end.next_multiple_of(64) + STEP).min(data.len());
         let (whole, rest) = data[self.covered..end].as_chunks::<64>();
-        mark_blocks(whole, &mut self.blocks);
-        if !rest.is_empty() {
-            let mut last = [b'a'; 64];
-            last[..rest.len()].copy_from_slice(rest);
-            self.blocks.push(mark_block(&last));
+        let first = self.covered / 64;
+        let last = first + whole.len();
+        if self.blocks.len() <= last {
+            self.blocks.resize(last + 1, [0; 4]);
         }
+        mark_blocks(whole, &mut self.blocks[first..last]);
+        let mut text = [b'a'; 64];
+        text[..rest.len()].copy_from_slice(rest);
+        self.blocks[last] = mark_block(&text);
         self.covered = end;
     }
 
@@ -97,10 +100,7 @@ impl ByteMarks {
 }
 
 /// Mark whole blocks with the widest instructions this processor has.
-fn mark_blocks(text: &[[u8; 64]], marks: &mut Vec<Block>) {
-    let from = marks.len();
-    marks.resize(from + text.len(), [0; 4]);
-    let marks = &mut marks[from..];
+fn mark_blocks(text: &[[u8; 64]], marks: &mut [Block]) {
     #[cfg(target_arch = "x86_64")]
     {
         if let Some(simd) = pulp::x86::V4::try_new() {
@@ -244,7 +244,7 @@ mod tests {
                 block[at] = b;
                 let want = mark_block_simply(&block);
                 assert_eq!(mark_block(&block), want, "{b} at {at}");
-                let mut marks = Vec::new();
+                let mut marks = [[0; 4]];
                 mark_blocks(&[block], &mut marks);
                 assert_eq!(marks, [want], "{b} at {at}");
                 #[cfg(target_arch = "x86_64")]

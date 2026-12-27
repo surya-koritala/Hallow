@@ -1260,7 +1260,10 @@ fn parse_syslog_text<'a>(
             pos += 1;
         }
         let msg = rest.get(pos..).unwrap_or(b"");
-        let body = msg.strip_prefix(&[0xEF, 0xBB, 0xBF]).unwrap_or(msg);
+        let body = match msg {
+            [0xEF, 0xBB, 0xBF, body @ ..] => body,
+            _ => msg,
+        };
         return Some(DirectLogRecord {
             timestamp_ns: ts_ns,
             severity_number: otlp_sev,
@@ -1345,7 +1348,7 @@ fn find_json_escape(raw: &[u8]) -> Option<usize> {
 
 /// ASCII without anything JSON has to escape, so it can be copied as it is.
 #[inline]
-fn is_plain_json_text(raw: &[u8]) -> bool {
+pub(crate) fn is_plain_json_text(raw: &[u8]) -> bool {
     let plain = |chunk: &[u8; 32]| {
         chunk.iter().fold(0u8, |hits, &b| {
             hits | u8::from(b.wrapping_sub(0x20) >= 0x60)
@@ -1450,10 +1453,10 @@ impl MaskOut for JsonBody<'_> {
     fn keep(&mut self, _input: &[u8], part: Range<usize>) {
         push_json_part(self.out, self.body, part);
     }
-    fn mask(&mut self, write: impl FnOnce(&mut Vec<u8>)) {
+    fn mask(&mut self, plain: bool, write: impl FnOnce(&mut Vec<u8>)) {
         let start = self.out.len();
         write(self.out);
-        if !is_plain_json_text(&self.out[start..]) {
+        if !plain && !is_plain_json_text(&self.out[start..]) {
             let token = self.out.split_off(start);
             push_json_text(self.out, &token);
         }
@@ -1473,6 +1476,23 @@ impl MaskOut for JsonBody<'_> {
 enum RowBody<'a, 'c> {
     Text(LogText<'a>),
     Mask(LogText<'a>, &'c PiiFirewall, &'c mut PiiCache),
+}
+
+/// `a == b`, without a call for the short names that most logs have.
+#[inline]
+fn same_name(a: &[u8], b: &[u8]) -> bool {
+    if a.len() != b.len() || a.len() > 16 {
+        return a == b;
+    }
+    if let (Some(a0), Some(b0), Some(a1), Some(b1)) = (
+        a.first_chunk::<8>(),
+        b.first_chunk::<8>(),
+        a.last_chunk::<8>(),
+        b.last_chunk::<8>(),
+    ) {
+        return a0 == b0 && a1 == b1;
+    }
+    a.iter().zip(b).all(|(a, b)| a == b)
 }
 
 /// Eight decimal digits of `v`, which is below 10^8.
@@ -1640,8 +1660,8 @@ impl DirectDestBuffer {
         let m = &mut self.middles[slot];
         if m.json.is_empty()
             || m.severity_number != sev_num
-            || m.service != svc
-            || m.severity_text != sev_text
+            || !same_name(&m.service, svc)
+            || !same_name(&m.severity_text, sev_text)
         {
             Self::encode_middle(m, target, sev_num, sev_text, svc);
         }
@@ -3348,6 +3368,16 @@ final_route = true
             }
         }
         let text = b"a b\tc\nd  e!\"\x20\xa0\x00 \x1f\x21 \x89\x8a \x0b\x0a";
+        for len in 0..text.len() {
+            let name = &text[..len];
+            assert!(same_name(name, &text.to_vec()[..len]));
+            assert!(!same_name(name, &text[..=len]));
+            for at in 0..len {
+                let mut other = name.to_vec();
+                other[at] ^= 1;
+                assert!(!same_name(name, &other), "{len} {at}");
+            }
+        }
         for len in 0..100 {
             let src: Vec<u8> = text.iter().copied().cycle().take(len).collect();
             let mask = separator_mask(&src);
@@ -3398,10 +3428,26 @@ final_route = true
     #[test]
     fn masking_in_place_matches_masking_first() {
         let cfg = minimal_eligible_config();
-        for action in [PiiAction::Mask, PiiAction::Sha256Hash, PiiAction::DropField] {
+        // A replacement that JSON has to escape.
+        let quoted = CustomPiiRule {
+            name: "quoted".to_owned(),
+            pattern: "tail|text|h".to_owned(),
+            action: PiiAction::Mask,
+            replacement: "\"\u{e9}\"\n".to_owned(),
+            keep_last: 0,
+        };
+        for (action, mask_keep_last, custom_rules) in [
+            (PiiAction::Mask, 0, vec![]),
+            (PiiAction::Mask, 4, vec![]),
+            (PiiAction::Mask, 0, vec![quoted]),
+            (PiiAction::Sha256Hash, 0, vec![]),
+            (PiiAction::DropField, 0, vec![]),
+        ] {
             let pii = PiiFirewall::compile(&crate::pii::PiiConfig {
                 enabled: true,
                 default_action: action,
+                mask_keep_last,
+                custom_rules,
                 detect_ipv4: true,
                 detect_phone: true,
                 ..Default::default()
