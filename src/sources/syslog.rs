@@ -1036,7 +1036,9 @@ async fn read_syslog_stream<S>(
     tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
 
     loop {
+        // In this order, so that nothing read after a reload is masked with the old rules.
         tokio::select! {
+            biased;
             _ = shutdown_rx.changed() => break,
             () = state_replaced(direct_ctx.as_mut()) => {
                 let Some(ctx) = direct_ctx.as_ref() else {
@@ -1064,6 +1066,30 @@ async fn read_syslog_stream<S>(
                         Some(DirectBatchSession::new_with_pool(&next, output_pool.clone()));
                 }
                 direct_state = Some(next);
+            }
+            _ = tick.tick() => {
+                if let (Some(ctx), Some(dstate), Some(sess)) = (
+                    direct_ctx.as_ref(),
+                    direct_state.as_deref(),
+                    direct_session.as_mut(),
+                ) && sess.has_buffered()
+                {
+                    let recs = sess.flush_all(dstate, &mut pending_direct);
+                    deliver_direct_batches(
+                        &mut pending_direct,
+                        recs,
+                        dstate,
+                        metrics,
+                        &ctx.runtime_metrics,
+                        shutdown_rx,
+                    )
+                    .await;
+                }
+                if let Some(std_enc) = enc.as_mut()
+                    && let Some((payload, count)) = std_enc.finish()
+                {
+                    send_syslog_batch_tcp(payload, count, sink, metrics, shutdown_rx).await;
+                }
             }
             read_res = stream.read(reader.space()) => {
                 match read_res {
@@ -1144,30 +1170,6 @@ async fn read_syslog_stream<S>(
                             }
                         }
                     }
-                }
-            }
-            _ = tick.tick() => {
-                if let (Some(ctx), Some(dstate), Some(sess)) = (
-                    direct_ctx.as_ref(),
-                    direct_state.as_deref(),
-                    direct_session.as_mut(),
-                ) && sess.has_buffered()
-                {
-                    let recs = sess.flush_all(dstate, &mut pending_direct);
-                    deliver_direct_batches(
-                        &mut pending_direct,
-                        recs,
-                        dstate,
-                        metrics,
-                        &ctx.runtime_metrics,
-                        shutdown_rx,
-                    )
-                    .await;
-                }
-                if let Some(std_enc) = enc.as_mut()
-                    && let Some((payload, count)) = std_enc.finish()
-                {
-                    send_syslog_batch_tcp(payload, count, sink, metrics, shutdown_rx).await;
                 }
             }
         }

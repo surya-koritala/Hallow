@@ -294,7 +294,7 @@ async fn handle_intake_request(
     }
 
     let body = match decompress_http_body(&encoding, &raw_body, state.max_decomp) {
-        Ok(b) => b,
+        Ok(b) => Bytes::from(b),
         Err(msg) => {
             state
                 .metrics

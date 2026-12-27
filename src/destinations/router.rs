@@ -1717,6 +1717,8 @@ impl DestinationRouter {
                 };
                 let item = BatchItem { payload, batch_uid };
                 match deliver_batch_items(rt, export_kind_to_signal(kind), &[item]).await {
+                    // (nothing was sent, so what is stored may still be of use)
+                    Ok((0, ..)) | Err(_) => summary.failed += 1,
                     Ok((events, bytes, _)) => {
                         rt.metrics
                             .events_sent
@@ -1728,9 +1730,6 @@ impl DestinationRouter {
                         rt.metrics.dlq_replayed.fetch_add(1, Ordering::Relaxed);
                         let _ = store.delete(&meta.location).await;
                         summary.replayed += 1;
-                    }
-                    Err(_) => {
-                        summary.failed += 1;
                     }
                 }
             }

@@ -1534,3 +1534,62 @@ async fn a_stalled_destination_makes_requests_fail_early_and_accepted_logs_still
     );
     sink.abort();
 }
+
+#[tokio::test]
+async fn a_request_that_grows_a_lot_arrives_once_or_not_at_all() {
+    const LOGS: usize = 30_000;
+    let sink = MockHttpSink::start().await;
+    let mut cfg = base_server_config(true, to_one(one_webhook(&sink)));
+    cfg.sources.syslog.enabled = false;
+    cfg.sources.http = HttpIntakeConfig {
+        enabled: true,
+        addr: "127.0.0.1:0".to_owned(),
+        ..Default::default()
+    };
+    let running = server::start(cfg).await.unwrap();
+    let client: Client<HttpConnector, Full<Bytes>> =
+        Client::builder(TokioExecutor::new()).build(HttpConnector::new());
+    let hec = format!(
+        "http://{}/services/collector",
+        running.source_addrs.http_intake.unwrap()
+    );
+    let otlp = format!("http://{}/v1/logs", running.http_addr);
+
+    // Each log becomes a row several times its size.
+    let events: Vec<String> = (0..LOGS)
+        .map(|i| format!("{{\"event\":\"hec-{i}-\"}}"))
+        .collect();
+    let events = events.join("\n");
+    let send = |url: &str, body: String| {
+        let request = Request::post(url).body(Full::new(Bytes::from(body)));
+        client.request(request.unwrap())
+    };
+    let answer = send(&hec, format!("{events} {{\"event\":")).await.unwrap();
+    assert_eq!(answer.status(), StatusCode::BAD_REQUEST);
+    let answer = send(&hec, events).await.unwrap();
+    assert_eq!(answer.status(), StatusCode::OK);
+    let raw: Vec<String> = (0..LOGS).map(|i| format!("raw-{i}-")).collect();
+    let url = format!("{hec}/raw?sourcetype={}", "s".repeat(2000));
+    let answer = send(&url, raw.join("\n")).await.unwrap();
+    assert_eq!(answer.status(), StatusCode::OK);
+    let request = otlp_request(&otlp, (0..LOGS).map(|i| format!("otlp-{i}-")));
+    let answer = client.request(request).await.unwrap();
+    assert_eq!(answer.status(), StatusCode::OK);
+
+    wait_until("all logs", || {
+        parse_webhook_records(&sink.take_bodies()).len() >= 3 * LOGS
+    })
+    .await;
+    let ingested = running.metrics.logs_ingested.load(Ordering::Relaxed);
+    assert_eq!(ingested, 3 * LOGS as u64);
+    running.shutdown().await;
+    let mut arrived = parse_webhook_records(&sink.take_bodies());
+    assert_eq!(arrived.len(), 3 * LOGS);
+    for log in &mut arrived {
+        *log = log[log.find("\"body\"").unwrap()..].to_owned();
+    }
+    arrived.sort_unstable();
+    arrived.dedup();
+    assert_eq!(arrived.len(), 3 * LOGS);
+    sink.abort();
+}

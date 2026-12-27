@@ -773,48 +773,109 @@ impl DirectLogContext {
             .saturating_sub(self.ingest_budget.available_permits())
     }
 
-    /// Room for a request of `bytes`, unless a destination it goes to is `full` or too much is
-    /// waiting already.
-    fn admit(&self, full: bool, bytes: usize) -> Option<OwnedSemaphorePermit> {
-        let cost = u32::try_from(bytes.max(1)).unwrap_or(u32::MAX);
-        let room = Arc::clone(&self.ingest_budget).try_acquire_many_owned(cost);
-        let room = room.ok().filter(|_| !full);
-        let requests = if room.is_some() {
+    /// Room for `bytes` more, unless too much is waiting already.
+    fn room(&self, bytes: usize) -> Option<OwnedSemaphorePermit> {
+        let cost = u32::try_from(bytes.clamp(1, self.max_ingest_bytes.max(1))).unwrap_or(u32::MAX);
+        Arc::clone(&self.ingest_budget)
+            .try_acquire_many_owned(cost)
+            .ok()
+    }
+
+    fn count_request(&self, accepted: bool) {
+        let requests = if accepted {
             &self.runtime_metrics.requests_accepted
         } else {
             &self.runtime_metrics.requests_rejected_backpressure
         };
         requests.fetch_add(1, Ordering::Relaxed);
-        room
     }
 
-    /// Count `logs` and hand the batches to their destinations. That is a task of its own, so an
-    /// accepted request arrives even when the client goes away. Waiting for it slows down clients
-    /// that send faster than the destinations take, but only up to [`MAX_REQUEST_WAIT`]: a client
-    /// that gives up would send everything again.
-    async fn deliver(
+    /// Encode a request and hand its batches to their destinations. That is a task of its own, so
+    /// an accepted request arrives even when the client goes away. Waiting for it slows down
+    /// clients that send faster than the destinations take, but only up to [`MAX_REQUEST_WAIT`]:
+    /// a client that gives up would send everything again.
+    ///
+    /// Rows can be much larger than the logs they come from (each one names its service), so a
+    /// request that grows too much is encoded in parts, each one after the last is delivered.
+    async fn dispatch(
         &self,
+        mut request: RequestLogs,
         state: &Arc<DirectLogState>,
-        ready: Vec<ReadyDirectBatch>,
-        logs: u64,
-        room: OwnedSemaphorePermit,
-    ) {
-        let metrics = &self.runtime_metrics;
-        metrics.logs_ingested.fetch_add(logs, Ordering::Relaxed);
-        metrics
-            .logs_emitted_immediate
-            .fetch_add(logs, Ordering::Relaxed);
-        let state = Arc::clone(state);
-        let delivery = tokio::spawn(async move {
-            for item in ready {
-                let _ = state
+    ) -> HecDirectOutcome {
+        let size = request.body.len();
+        let Some(mut room) = self.room(size) else {
+            self.count_request(false);
+            return HecDirectOutcome::Backpressure;
+        };
+        let mut session =
+            DirectBatchSession::new_with_pool(state, Some(Arc::clone(&self.pools.output_pool)));
+        let mut ready = Vec::with_capacity(4);
+        let Some((mut count, finished)) = request.encode_part(state, &mut session, &mut ready)
+        else {
+            return HecDirectOutcome::Invalid;
+        };
+        if request.broken {
+            let errors = &self.runtime_metrics.wire_scan_errors;
+            errors.fetch_add(1, Ordering::Relaxed);
+        }
+        let mut total = count;
+        if !finished {
+            // Nothing is sent yet, so a request with an error further on can still be refused.
+            let Some(rest) = request.count_rest() else {
+                return HecDirectOutcome::Invalid;
+            };
+            total += rest;
+        }
+        let encoded: usize = ready.iter().map(|item| item.batch.body.len()).sum();
+        let more = encoded.min(self.max_ingest_bytes).saturating_sub(size);
+        let more = (more > 0).then(|| self.room(more));
+        let full = request.format != RequestFormat::Otlp
+            && ready.iter().any(|item| {
+                state
                     .destinations
-                    .enqueue_preencoded_backpressured(item.dest_idx, item.batch, item.batch_uid)
-                    .await;
+                    .is_wal_full_for_dest(item.dest_idx, item.batch.body.len())
+            });
+        if full || matches!(more, Some(None)) {
+            self.count_request(false);
+            return HecDirectOutcome::Backpressure;
+        }
+        if let Some(Some(more)) = more {
+            room.merge(more);
+        }
+        self.count_request(true);
+
+        let metrics = Arc::clone(&self.runtime_metrics);
+        let state = Arc::clone(state);
+        let mut rest = (!finished).then_some((request, session));
+        let delivery = tokio::spawn(async move {
+            loop {
+                let logs = u64::try_from(count).unwrap_or(u64::MAX);
+                metrics.logs_ingested.fetch_add(logs, Ordering::Relaxed);
+                metrics
+                    .logs_emitted_immediate
+                    .fetch_add(logs, Ordering::Relaxed);
+                for item in ready.drain(..) {
+                    let _ = state
+                        .destinations
+                        .enqueue_preencoded_backpressured(item.dest_idx, item.batch, item.batch_uid)
+                        .await;
+                }
+                let Some((request, session)) = rest.as_mut() else {
+                    break;
+                };
+                let Some((part, finished)) = request.encode_part(&state, session, &mut ready)
+                else {
+                    break;
+                };
+                count = part;
+                if finished {
+                    rest = None;
+                }
             }
             drop(room);
         });
         let _ = tokio::time::timeout(MAX_REQUEST_WAIT, delivery).await;
+        HecDirectOutcome::Accepted(total)
     }
 
     /// Resolves once every accepted request is with its destinations.
@@ -2254,7 +2315,7 @@ impl DirectBatchSession {
 /// is waiting already (so callers can return HTTP `429` / gRPC `RESOURCE_EXHAUSTED` immediately
 /// without accepting new data).
 pub async fn dispatch_otlp_logs_direct(
-    otlp_wire: &[u8],
+    otlp_wire: &Bytes,
     state: &Arc<DirectLogState>,
     ctx: &DirectLogContext,
 ) -> bool {
@@ -2265,20 +2326,159 @@ pub async fn dispatch_otlp_logs_direct(
         otlp_wire.len(),
         ctx.waiting_bytes(),
     );
-    let Some(room) = ctx.admit(full, otlp_wire.len()) else {
+    if full {
+        ctx.count_request(false);
         return false;
+    }
+    let request = RequestLogs {
+        body: otlp_wire.clone(),
+        format: RequestFormat::Otlp,
+        done: 0,
+        broken: false,
     };
+    ctx.dispatch(request, state).await != HecDirectOutcome::Backpressure
+}
 
+/// The logs of one request, which may be encoded in parts.
+struct RequestLogs {
+    body: Bytes,
+    format: RequestFormat,
+    /// What is encoded already: a number of logs for OTLP, or else bytes of `body`.
+    done: usize,
+    /// The OTLP message ends in something that is not valid. The logs before that count.
+    broken: bool,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+enum RequestFormat {
+    Otlp,
+    HecEvents { service: String },
+    HecRaw { service: String },
+}
+
+/// How much finished batches of a request may hold before they have to be delivered.
+struct PartLimit {
+    counted: usize,
+    left: usize,
+}
+
+impl PartLimit {
+    /// Small requests get this much, so that they stay in one part.
+    const MIN_BYTES: usize = 1024 * 1024;
+
+    fn new(request_bytes: usize) -> Self {
+        Self {
+            counted: 0,
+            left: request_bytes.max(Self::MIN_BYTES),
+        }
+    }
+
+    fn reached(&mut self, ready: &[ReadyDirectBatch]) -> bool {
+        for item in &ready[self.counted..] {
+            self.left = self.left.saturating_sub(item.batch.body.len());
+        }
+        self.counted = ready.len();
+        self.left == 0
+    }
+}
+
+impl RequestLogs {
+    /// Encode logs until the request ends or enough batches are `ready`. Returns the number of logs
+    /// and whether that was the last part, or `None` for a request without valid logs.
+    fn encode_part(
+        &mut self,
+        state: &DirectLogState,
+        session: &mut DirectBatchSession,
+        ready: &mut Vec<ReadyDirectBatch>,
+    ) -> Option<(usize, bool)> {
+        let mut limit = PartLimit::new(self.body.len());
+        let before = self.done;
+        let count = match &self.format {
+            RequestFormat::Otlp => {
+                (self.done, self.broken) = encode_otlp_logs_into_session(
+                    &self.body, before, state, session, ready, &mut limit,
+                );
+                self.done - before
+            }
+            RequestFormat::HecEvents { service } => encode_splunk_hec_events_into_session(
+                &self.body,
+                &mut self.done,
+                service,
+                state,
+                session,
+                ready,
+                &mut limit,
+            )?,
+            RequestFormat::HecRaw { service } => encode_splunk_hec_raw_into_session(
+                &self.body,
+                &mut self.done,
+                service.as_bytes(),
+                state,
+                session,
+                ready,
+                &mut limit,
+            ),
+        };
+        if count == 0 && before == 0 && self.format != RequestFormat::Otlp {
+            return None;
+        }
+        // (a part that ends exactly at the last log is followed by an empty one)
+        let finished = !limit.reached(ready);
+        if finished {
+            session.flush_all(state, ready);
+        }
+        Some((count, finished))
+    }
+
+    /// The number of logs that are not encoded yet, or `None` if they are not valid.
+    fn count_rest(&self) -> Option<usize> {
+        match self.format {
+            RequestFormat::Otlp => Some(0),
+            RequestFormat::HecEvents { .. } => {
+                let (mut pos, mut count) = (self.done, 0);
+                loop {
+                    let event = next_hec_event(&self.body, &mut pos)?;
+                    if event.is_empty() {
+                        return Some(count);
+                    }
+                    if !mini_json::for_each_object_field(event, |_, _| {}) {
+                        return None;
+                    }
+                    count += 1;
+                }
+            }
+            RequestFormat::HecRaw { .. } => Some(
+                self.body[self.done..]
+                    .split(|&b| b == b'\n')
+                    .filter(|line| !matches!(*line, b"" | b"\r"))
+                    .count(),
+            ),
+        }
+    }
+}
+
+/// Encode the logs after the first `skip` until the end or the `limit`. Returns how many logs are
+/// encoded by now, the skipped ones included, and whether the message is broken.
+fn encode_otlp_logs_into_session(
+    otlp_wire: &[u8],
+    skip: usize,
+    state: &DirectLogState,
+    session: &mut DirectBatchSession,
+    ready: &mut Vec<ReadyDirectBatch>,
+    limit: &mut PartLimit,
+) -> (usize, bool) {
     let check_event_id = state
         .plan
         .as_ref()
         .is_some_and(DirectRoutingPlan::has_splunk_hec);
-    let mut session =
-        DirectBatchSession::new_with_pool(state, Some(Arc::clone(&ctx.pools.output_pool)));
-    let mut ready = Vec::with_capacity(4);
     let mut eid_pii_scratch = Vec::new();
+    let (mut seen, mut done, mut full) = (0usize, skip, false);
 
-    let scan_res = scan_export_logs_request(otlp_wire, |rec| {
+    let scanned = scan_export_logs_request(otlp_wire, |rec| {
+        seen += 1;
+        if full || seen <= skip {
+            return;
+        }
         let ts_ns = if rec.time_unix_nano > 0 {
             rec.time_unix_nano
         } else {
@@ -2307,18 +2507,11 @@ pub async fn dispatch_otlp_logs_direct(
             body: rec.body,
             event_id: resolved_eid.as_deref(),
         };
-        session.push_record(&direct_rec, state, usize::MAX, &mut ready);
+        session.push_record(&direct_rec, state, usize::MAX, ready);
+        done = seen;
+        full = limit.reached(ready);
     });
-    if scan_res.is_err() {
-        ctx.runtime_metrics
-            .wire_scan_errors
-            .fetch_add(1, Ordering::Relaxed);
-    }
-
-    let count = session.flush_all(state, &mut ready);
-    drop(session);
-    ctx.deliver(state, ready, count, room).await;
-    true
+    (done, scanned.is_err())
 }
 
 fn resolve_otlp_event_id_with_pii(
@@ -2359,25 +2552,32 @@ fn parse_splunk_epoch_ns(raw: &[u8]) -> u64 {
     }
 }
 
+/// The next event at `pos`: empty at the end of the request, `None` if it is not a JSON object.
+fn next_hec_event<'a>(body: &'a [u8], pos: &mut usize) -> Option<&'a [u8]> {
+    mini_json::skip_ws(body, pos);
+    if *pos >= body.len() {
+        return Some(b"");
+    }
+    let (start, end) = mini_json::skip_value(body, pos, 0)?;
+    body[start..end]
+        .starts_with(b"{")
+        .then(|| &body[start..end])
+}
+
 fn encode_splunk_hec_events_into_session(
     body: &[u8],
+    pos: &mut usize,
     default_service: &str,
-    fallback_ts_ns: Option<u64>,
     state: &DirectLogState,
     session: &mut DirectBatchSession,
     ready: &mut Vec<ReadyDirectBatch>,
+    limit: &mut PartLimit,
 ) -> Option<usize> {
-    let mut pos = 0usize;
     let mut count = 0usize;
-    loop {
-        mini_json::skip_ws(body, &mut pos);
-        if pos >= body.len() {
+    while !limit.reached(ready) {
+        let obj = next_hec_event(body, pos)?;
+        if obj.is_empty() {
             break;
-        }
-        let (start, end) = mini_json::skip_value(body, &mut pos, 0)?;
-        let obj = &body[start..end];
-        if !obj.starts_with(b"{") {
-            return None;
         }
         let mut event_body: Option<String> = None;
         let mut source = String::new();
@@ -2394,7 +2594,7 @@ fn encode_splunk_hec_events_into_session(
             return None;
         }
         if ts_ns == 0 {
-            ts_ns = fallback_ts_ns.unwrap_or_else(unix_now_ns);
+            ts_ns = unix_now_ns();
         }
         let ev_text: Cow<'_, str> = match event_body {
             Some(s) => Cow::Owned(s),
@@ -2418,101 +2618,70 @@ fn encode_splunk_hec_events_into_session(
         session.push_record(&rec, state, usize::MAX, ready);
         count += 1;
     }
-    if count == 0 { None } else { Some(count) }
+    Some(count)
 }
 
 fn encode_splunk_hec_raw_into_session(
     body: &[u8],
-    query: &str,
-    default_service: &str,
-    fallback_ts_ns: Option<u64>,
+    pos: &mut usize,
+    service: &[u8],
     state: &DirectLogState,
     session: &mut DirectBatchSession,
     ready: &mut Vec<ReadyDirectBatch>,
-) -> Option<usize> {
-    let mut sourcetype = "";
-    for pair in query.split('&') {
-        if let Some(("sourcetype", v)) = pair.split_once('=') {
-            sourcetype = v;
-        }
-    }
-    let svc = if sourcetype.is_empty() {
-        default_service.as_bytes()
-    } else {
-        sourcetype.as_bytes()
-    };
+    limit: &mut PartLimit,
+) -> usize {
     let mut count = 0usize;
-    for line in body.split(|&b| b == b'\n') {
+    while *pos < body.len() && !limit.reached(ready) {
+        let rest = &body[*pos..];
+        let end = memchr(b'\n', rest).unwrap_or(rest.len());
+        let line = &rest[..end];
+        *pos = (*pos + end + 1).min(body.len());
         let trimmed = line.strip_suffix(b"\r").unwrap_or(line);
         if trimmed.is_empty() {
             continue;
         }
-        let ts_ns = fallback_ts_ns.unwrap_or_else(unix_now_ns);
         let rec = DirectLogRecord {
-            timestamp_ns: ts_ns,
+            timestamp_ns: unix_now_ns(),
             severity_number: 9,
             severity_text: b"INFO",
-            service_name: svc,
+            service_name: service,
             body: trimmed,
             event_id: None,
         };
         session.push_record(&rec, state, usize::MAX, ready);
         count += 1;
     }
-    if count == 0 { None } else { Some(count) }
+    count
 }
 
 /// Parse Splunk HEC (`/services/collector`, `/services/collector/event`, or
 /// `/services/collector/raw`), mask PII, encode directly into pooled destination HTTP batches,
 /// and enqueue them to `state.destinations` in one pass.
 pub async fn dispatch_splunk_hec_direct(
-    body: &[u8],
+    body: &Bytes,
     query: &str,
     is_raw: bool,
     default_service: &str,
     state: &Arc<DirectLogState>,
     ctx: &DirectLogContext,
 ) -> HecDirectOutcome {
-    let mut session =
-        DirectBatchSession::new_with_pool(state, Some(Arc::clone(&ctx.pools.output_pool)));
-    let mut ready = Vec::with_capacity(4);
-    let parsed = if is_raw {
-        encode_splunk_hec_raw_into_session(
-            body,
-            query,
-            default_service,
-            None,
-            state,
-            &mut session,
-            &mut ready,
-        )
-    } else {
-        encode_splunk_hec_events_into_session(
-            body,
-            default_service,
-            None,
-            state,
-            &mut session,
-            &mut ready,
-        )
+    let sourcetype = query
+        .split('&')
+        .filter_map(|pair| pair.strip_prefix("sourcetype="))
+        .next_back()
+        .filter(|sourcetype| is_raw && !sourcetype.is_empty());
+    let service = sourcetype.unwrap_or(default_service).to_owned();
+    let request = RequestLogs {
+        body: body.clone(),
+        format: if is_raw {
+            RequestFormat::HecRaw { service }
+        } else {
+            RequestFormat::HecEvents { service }
+        },
+        done: 0,
+        broken: false,
     };
-    let Some(count) = parsed else {
-        return HecDirectOutcome::Invalid;
-    };
-    let _ = session.flush_all(state, &mut ready);
-    drop(session);
-
-    let full = ready.iter().any(|item| {
-        state
-            .destinations
-            .is_wal_full_for_dest(item.dest_idx, item.batch.body.len())
-    });
-    let Some(room) = ctx.admit(full, body.len()) else {
-        return HecDirectOutcome::Backpressure;
-    };
-    ctx.deliver(state, ready, u64::try_from(count).unwrap_or(u64::MAX), room)
-        .await;
-    HecDirectOutcome::Accepted(count)
+    ctx.dispatch(request, state).await
 }
 
 /// Deterministic helper used by differential tests to encode a Splunk HEC `/services/collector/event`
@@ -3602,6 +3771,96 @@ final_route = true
                 }
             }
         }
+    }
+
+    #[tokio::test]
+    async fn a_request_that_grows_is_encoded_in_parts() {
+        const LOGS: usize = 1500;
+        const LONG: usize = 20_000;
+        let long = "s".repeat(LONG);
+        let cfg = minimal_eligible_config();
+        let router = Arc::new(DestinationRouter::spawn(&cfg.destinations).unwrap());
+        let pii = Arc::new(PiiFirewall::compile(&cfg.pii).unwrap());
+        let state = DirectLogState::build(&cfg, pii, router);
+        let batch_bytes = state.plan.as_ref().unwrap().target(0).unwrap().max_bytes;
+
+        let mut otlp = OtlpLogBatchEncoder::new("test");
+        let (mut raw, mut events) = (String::new(), String::new());
+        for i in 0..LOGS {
+            let text = format!("log-{i}-");
+            otlp.push_record(long.as_bytes(), 5, 9, b"INFO", text.as_bytes(), &[]);
+            raw.extend([&*text, "\r\n\n"]);
+            events.extend(["{\"event\":\"", &*text, "\"} "]);
+        }
+        let otlp = otlp.finish().unwrap().0;
+        for (body, format) in [
+            (otlp, RequestFormat::Otlp),
+            (
+                raw.into(),
+                RequestFormat::HecRaw {
+                    service: long.clone(),
+                },
+            ),
+            (
+                events.into(),
+                RequestFormat::HecEvents {
+                    service: long.clone(),
+                },
+            ),
+        ] {
+            let name = format!("{format:.8?}");
+            let mut request = RequestLogs {
+                body,
+                format,
+                done: 0,
+                broken: false,
+            };
+            let mut session = DirectBatchSession::new(&state);
+            let (mut texts, mut counted, mut parts) = (Vec::new(), 0, 0);
+            loop {
+                let mut ready = Vec::new();
+                let (count, finished) = request
+                    .encode_part(&state, &mut session, &mut ready)
+                    .unwrap();
+                counted += count;
+                parts += 1;
+                let held: usize = ready.iter().map(|item| item.batch.body.len()).sum();
+                let limit = request.body.len().max(PartLimit::MIN_BYTES);
+                assert!(
+                    held <= limit + 2 * (batch_bytes + 2 * LONG),
+                    "{name}: {held}"
+                );
+                for item in &ready {
+                    let rows = std::str::from_utf8(&item.batch.body).unwrap();
+                    let found = rows.split("\"log-").skip(1);
+                    texts.extend(found.map(|rest| rest.split('-').next().unwrap().to_owned()));
+                }
+                if finished {
+                    break;
+                }
+                if !matches!(request.format, RequestFormat::Otlp) {
+                    assert_eq!(request.count_rest(), Some(LOGS - counted), "{name}");
+                }
+            }
+            assert!(parts > 2, "{name}: {parts}");
+            assert_eq!(counted, LOGS, "{name}");
+            let expected: Vec<String> = (0..LOGS).map(|i| i.to_string()).collect();
+            assert_eq!(texts, expected, "{name}");
+            assert!(!session.has_buffered());
+        }
+
+        let mut bad = RequestLogs {
+            body: Bytes::from_static(b"{\"event\":\"a\"} {\"event\":"),
+            format: RequestFormat::HecEvents { service: long },
+            done: 0,
+            broken: false,
+        };
+        assert_eq!(bad.count_rest(), None);
+        let mut session = DirectBatchSession::new(&state);
+        assert!(
+            bad.encode_part(&state, &mut session, &mut Vec::new())
+                .is_none()
+        );
     }
 
     #[test]
