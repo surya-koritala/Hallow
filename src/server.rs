@@ -18,7 +18,7 @@ use crate::control::fleet::{
 use crate::control::preview::{LiveCaptureHub, PreviewEngine, parse_preview_request_json};
 use crate::control::{ControlBody, json_error, ui_assets};
 use crate::destinations::{DestinationRouter, DestinationsMetrics, push_json_str};
-use crate::direct_path::{DirectLogContext, DirectLogState};
+use crate::direct_path::{DirectBufferPools, DirectLogContext, DirectLogState};
 use crate::exporter::{
     ExportJob, ExportKind, ExporterMetrics, HotExporterHandle, try_spawn_hot_exporter,
 };
@@ -1638,6 +1638,7 @@ pub struct RunningServer {
     pub cluster_metrics: Arc<ClusterMetrics>,
     pub source_metrics: Arc<SourceMetrics>,
     pub destination_metrics: Arc<DestinationsMetrics>,
+    pub direct_pools: Arc<DirectBufferPools>,
     pub capture: Arc<LiveCaptureHub>,
     pub worker_agent: Option<Arc<WorkerAgentState>>,
     destinations_rx: watch::Receiver<Arc<DestinationRouter>>,
@@ -2467,10 +2468,12 @@ async fn start_with_config_path_inner(
         ],
     );
     let (direct_tx, direct_rx) = watch::channel(initial_direct);
+    let direct_pools = Arc::new(DirectBufferPools::default());
     let direct_ctx = DirectLogContext {
         state_rx: direct_rx,
         runtime_metrics: Arc::clone(&metrics),
         capture: Arc::clone(&capture),
+        pools: Arc::clone(&direct_pools),
     };
     let sources = Arc::new(SourceSupervisor::spawn_with_direct(
         &cfg.sources,
@@ -2587,6 +2590,7 @@ async fn start_with_config_path_inner(
         cluster_metrics,
         source_metrics,
         destination_metrics,
+        direct_pools,
         capture,
         worker_agent,
         destinations_rx,

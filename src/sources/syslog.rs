@@ -2,7 +2,9 @@
 //! octet-counting (`<LEN> <MSG>`) and newline framing detection plus RFC 5424 / RFC 3164 parsing.
 
 use crate::config::ServerTlsConfig;
-use crate::direct_path::{DirectBatchSession, DirectLogContext, DirectLogState, ReadyDirectBatch};
+use crate::direct_path::{
+    DirectBatchSession, DirectLogContext, DirectLogState, PooledReadBuf, ReadyDirectBatch,
+};
 use crate::io_uring_transport::{
     IoUringConfig, IoUringMetrics, TcpChunkEvent, TcpStreamHandler, TransportBackend,
     UdpWorkerEvent, spawn_tcp_stream_ingress_backpressured, spawn_udp_per_worker_ingress,
@@ -866,7 +868,14 @@ async fn read_syslog_stream<S>(
 ) where
     S: tokio::io::AsyncRead + Unpin,
 {
-    let mut read_buf = vec![0u8; 16 * 1024];
+    let mut pooled_read: Option<PooledReadBuf> = direct_ctx
+        .as_ref()
+        .map(|ctx| ctx.pools.checkout_read_buf(max_line_bytes));
+    let mut fallback_read: Vec<u8> = if pooled_read.is_some() {
+        Vec::new()
+    } else {
+        vec![0u8; 16 * 1024]
+    };
     let mut framer = SyslogStreamFramer::new(max_line_bytes);
     let mut tape: Option<EventTape> = None;
     let mut enc: Option<OtlpLogBatchEncoder> = None;
@@ -874,16 +883,23 @@ async fn read_syslog_stream<S>(
     let mut direct_state: Option<Arc<DirectLogState>> = direct_ctx
         .as_mut()
         .map(|ctx| Arc::clone(&*ctx.state_rx.borrow_and_update()));
-    let mut direct_session: Option<DirectBatchSession> =
-        direct_state.as_deref().map(DirectBatchSession::new);
+    let output_pool = direct_ctx
+        .as_ref()
+        .map(|ctx| Arc::clone(&ctx.pools.output_pool));
+    let mut direct_session: Option<DirectBatchSession> = direct_state
+        .as_deref()
+        .map(|st| DirectBatchSession::new_with_pool(st, output_pool.clone()));
     let mut pending_direct: Vec<ReadyDirectBatch> = Vec::with_capacity(8);
     let mut tick = tokio::time::interval(flush_dur);
     tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
 
     loop {
+        let read_slice = pooled_read
+            .as_mut()
+            .map_or_else(|| fallback_read.as_mut_slice(), PooledReadBuf::as_mut_slice);
         tokio::select! {
             _ = shutdown_rx.changed() => break,
-            read_res = stream.read(&mut read_buf) => {
+            read_res = stream.read(read_slice) => {
                 match read_res {
                     Ok(0) | Err(_) => break,
                     Ok(n) => {
@@ -907,7 +923,10 @@ async fn read_syslog_stream<S>(
                             if let Some(sess) = direct_session.as_mut() {
                                 sess.reset_for_state(&next);
                             } else {
-                                direct_session = Some(DirectBatchSession::new(&next));
+                                direct_session = Some(DirectBatchSession::new_with_pool(
+                                    &next,
+                                    output_pool.clone(),
+                                ));
                             }
                             direct_state = Some(next);
                         }
@@ -930,7 +949,7 @@ async fn read_syslog_stream<S>(
                                 send_syslog_batch_tcp(payload, count, sink, metrics, shutdown_rx)
                                     .await;
                             }
-                            framer.push_bytes(&read_buf[..n], |frame| {
+                            framer.push_bytes(&read_slice[..n], |frame| {
                                 sess.push_syslog_frame(
                                     frame,
                                     default_service,
@@ -971,7 +990,7 @@ async fn read_syslog_stream<S>(
                                 .get_or_insert_with(|| EventTape::with_capacity(8 * 1024, 64, 4));
                             let e = enc
                                 .get_or_insert_with(|| OtlpLogBatchEncoder::new("hallow.source.syslog"));
-                            framer.push_bytes(&read_buf[..n], |frame| {
+                            framer.push_bytes(&read_slice[..n], |frame| {
                                 encode_syslog_frame(frame, default_service, t, e);
                                 if e.len() >= batch_max
                                     && let Some(batch) = e.finish()

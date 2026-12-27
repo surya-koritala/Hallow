@@ -98,13 +98,224 @@ use bytes::Bytes;
 use memchr::{memchr, memchr2, memchr3};
 use std::borrow::Cow;
 use std::io::Write as _;
-use std::sync::Arc;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
 use tokio::sync::watch;
 
 const DEFAULT_SYSLOG_YEAR: i32 = 2026;
 const MAX_DIRECT_BATCH_BYTES: usize = 512 * 1024;
 const COMPRESSION_HEADROOM_BYTES: usize = 4096;
+const DEFAULT_READ_POOL_BUF_BYTES: usize = 64 * 1024;
+const DEFAULT_READ_POOL_MAX_BUFS: usize = 16;
+const DEFAULT_READ_POOL_MAX_RETAIN: usize = 256 * 1024;
+const DEFAULT_OUT_POOL_BUF_BYTES: usize = 256 * 1024;
+const DEFAULT_OUT_POOL_MAX_BUFS: usize = 32;
+const DEFAULT_OUT_POOL_MAX_RETAIN: usize = 1024 * 1024;
+
+// ============================================================================
+// Fixed-Capacity Reusable Read & Output Buffer Pools (Zero-Unsafe, Zero-Copy)
+// ============================================================================
+
+/// Snapshot of [`BufferPool`] reuse and peak memory statistics.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct BufferPoolStats {
+    pub allocated: u64,
+    pub reused: u64,
+    pub pooled: usize,
+    pub in_use: usize,
+    pub in_use_bytes: usize,
+    pub peak_in_use_bytes: usize,
+}
+
+/// Bounded lock-free-metered pool of reusable `Vec<u8>` buffers.
+///
+/// Checked-out output buffers transfer zero-copy into [`bytes::Bytes`] via `Bytes::from_owner`
+/// and recycle automatically on drop once HTTP delivery (or WAL spill) finishes. Oversized
+/// buffers grown for a huge single log are dropped instead of retained so steady-state RSS
+/// stays strictly bounded.
+#[derive(Debug)]
+pub struct BufferPool {
+    free: Mutex<Vec<Vec<u8>>>,
+    max_buffers: usize,
+    default_cap: usize,
+    max_retain_cap: usize,
+    allocated: AtomicU64,
+    reused: AtomicU64,
+    in_use: AtomicUsize,
+    in_use_bytes: AtomicUsize,
+    peak_in_use_bytes: AtomicUsize,
+}
+
+impl BufferPool {
+    /// Create a bounded buffer pool retaining up to `max_buffers` idle buffers of capacity up to
+    /// `max_retain_cap` (allocating `default_cap` on misses).
+    pub fn new(max_buffers: usize, default_cap: usize, max_retain_cap: usize) -> Self {
+        let cap = default_cap.max(1024);
+        Self {
+            free: Mutex::new(Vec::with_capacity(max_buffers)),
+            max_buffers,
+            default_cap: cap,
+            max_retain_cap: max_retain_cap.max(cap),
+            allocated: AtomicU64::new(0),
+            reused: AtomicU64::new(0),
+            in_use: AtomicUsize::new(0),
+            in_use_bytes: AtomicUsize::new(0),
+            peak_in_use_bytes: AtomicUsize::new(0),
+        }
+    }
+
+    /// Check out an empty reusable buffer (pre-sized to at least `min_cap`) and its tracked byte
+    /// accounting token.
+    pub fn checkout(&self, min_cap: usize) -> (Vec<u8>, usize) {
+        let mut buf = self
+            .free
+            .lock()
+            .ok()
+            .and_then(|mut guard| guard.pop())
+            .map_or_else(
+                || {
+                    self.allocated.fetch_add(1, Ordering::Relaxed);
+                    Vec::with_capacity(self.default_cap.max(min_cap))
+                },
+                |mut reused_buf| {
+                    self.reused.fetch_add(1, Ordering::Relaxed);
+                    reused_buf.clear();
+                    if reused_buf.capacity() < min_cap {
+                        reused_buf.reserve(min_cap - reused_buf.capacity());
+                    }
+                    reused_buf
+                },
+            );
+        buf.clear();
+        let tracked = buf.capacity();
+        self.in_use.fetch_add(1, Ordering::Relaxed);
+        let now_bytes = self
+            .in_use_bytes
+            .fetch_add(tracked, Ordering::Relaxed)
+            .saturating_add(tracked);
+        self.peak_in_use_bytes
+            .fetch_max(now_bytes, Ordering::Relaxed);
+        (buf, tracked)
+    }
+
+    /// Return a buffer to the pool, dropping it if the pool is full or the buffer grew beyond
+    /// `max_retain_cap`.
+    pub fn recycle(&self, mut buf: Vec<u8>, tracked_cap: usize) {
+        self.in_use.fetch_sub(1, Ordering::Relaxed);
+        self.in_use_bytes.fetch_sub(tracked_cap, Ordering::Relaxed);
+        buf.clear();
+        if buf.capacity() == 0 || buf.capacity() > self.max_retain_cap {
+            return;
+        }
+        if let Ok(mut guard) = self.free.lock()
+            && guard.len() < self.max_buffers
+        {
+            guard.push(buf);
+        }
+    }
+
+    /// Return a point-in-time snapshot of pool allocations, reuses, and peak bytes in use.
+    pub fn stats(&self) -> BufferPoolStats {
+        let pooled = self.free.lock().map_or(0, |g| g.len());
+        BufferPoolStats {
+            allocated: self.allocated.load(Ordering::Relaxed),
+            reused: self.reused.load(Ordering::Relaxed),
+            pooled,
+            in_use: self.in_use.load(Ordering::Relaxed),
+            in_use_bytes: self.in_use_bytes.load(Ordering::Relaxed),
+            peak_in_use_bytes: self.peak_in_use_bytes.load(Ordering::Relaxed),
+        }
+    }
+}
+
+/// RAII pooled connection read buffer returned to [`BufferPool`] on drop.
+#[derive(Debug)]
+pub struct PooledReadBuf {
+    buf: Vec<u8>,
+    tracked_cap: usize,
+    pool: Arc<BufferPool>,
+}
+
+impl PooledReadBuf {
+    /// Check out a zeroed read buffer of `len` bytes from `pool`.
+    pub fn checkout(pool: Arc<BufferPool>, len: usize) -> Self {
+        let (mut buf, tracked_cap) = pool.checkout(len);
+        buf.resize(len, 0);
+        Self {
+            buf,
+            tracked_cap,
+            pool,
+        }
+    }
+
+    /// Access the full readable byte slice.
+    #[inline]
+    pub fn as_mut_slice(&mut self) -> &mut [u8] {
+        &mut self.buf
+    }
+}
+
+impl Drop for PooledReadBuf {
+    fn drop(&mut self) {
+        let buf = std::mem::take(&mut self.buf);
+        self.pool.recycle(buf, self.tracked_cap);
+    }
+}
+
+/// Zero-copy `Bytes::from_owner` backing wrapper that recycles an output buffer when the last
+/// `Bytes` handle is dropped after HTTP delivery completes.
+struct PooledOutputBytes {
+    buf: Vec<u8>,
+    len: usize,
+    tracked_cap: usize,
+    pool: Arc<BufferPool>,
+}
+
+impl AsRef<[u8]> for PooledOutputBytes {
+    #[inline]
+    fn as_ref(&self) -> &[u8] {
+        &self.buf[..self.len]
+    }
+}
+
+impl Drop for PooledOutputBytes {
+    fn drop(&mut self) {
+        let buf = std::mem::take(&mut self.buf);
+        self.pool.recycle(buf, self.tracked_cap);
+    }
+}
+
+/// Paired fixed-capacity read and output buffer pools shared across direct-path sources.
+#[derive(Debug)]
+pub struct DirectBufferPools {
+    pub read_pool: Arc<BufferPool>,
+    pub output_pool: Arc<BufferPool>,
+}
+
+impl Default for DirectBufferPools {
+    fn default() -> Self {
+        Self {
+            read_pool: Arc::new(BufferPool::new(
+                DEFAULT_READ_POOL_MAX_BUFS,
+                DEFAULT_READ_POOL_BUF_BYTES,
+                DEFAULT_READ_POOL_MAX_RETAIN,
+            )),
+            output_pool: Arc::new(BufferPool::new(
+                DEFAULT_OUT_POOL_MAX_BUFS,
+                DEFAULT_OUT_POOL_BUF_BYTES,
+                DEFAULT_OUT_POOL_MAX_RETAIN,
+            )),
+        }
+    }
+}
+
+impl DirectBufferPools {
+    /// Check out a pooled TCP read buffer sized for `max_line_bytes`.
+    pub fn checkout_read_buf(&self, max_line_bytes: usize) -> PooledReadBuf {
+        let len = DEFAULT_READ_POOL_BUF_BYTES.min(max_line_bytes.max(16 * 1024));
+        PooledReadBuf::checkout(Arc::clone(&self.read_pool), len)
+    }
+}
 
 /// Result of evaluating whether a [`HallowConfig`] is eligible for the direct log path.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -580,6 +791,7 @@ pub struct DirectLogContext {
     pub state_rx: watch::Receiver<Arc<DirectLogState>>,
     pub runtime_metrics: Arc<RuntimeMetrics>,
     pub capture: Arc<LiveCaptureHub>,
+    pub pools: Arc<DirectBufferPools>,
 }
 
 // ============================================================================
@@ -1092,18 +1304,44 @@ pub struct ReadyDirectBatch {
 #[derive(Debug)]
 struct DirectDestBuffer {
     buf: Vec<u8>,
+    tracked_cap: usize,
+    output_pool: Option<Arc<BufferPool>>,
     rows: usize,
     batch_uid: u64,
     resolved_uri: Option<String>,
 }
 
 impl DirectDestBuffer {
-    fn new(cap: usize) -> Self {
-        Self {
-            buf: Vec::with_capacity(cap.min(64 * 1024)),
-            rows: 0,
-            batch_uid: 0,
-            resolved_uri: None,
+    fn new(cap: usize, output_pool: Option<Arc<BufferPool>>) -> Self {
+        if output_pool.is_some() {
+            // Lazy checkout on first record so idle destinations hold zero buffer memory.
+            Self {
+                buf: Vec::new(),
+                tracked_cap: 0,
+                output_pool,
+                rows: 0,
+                batch_uid: 0,
+                resolved_uri: None,
+            }
+        } else {
+            Self {
+                buf: Vec::with_capacity(cap.min(64 * 1024)),
+                tracked_cap: 0,
+                output_pool: None,
+                rows: 0,
+                batch_uid: 0,
+                resolved_uri: None,
+            }
+        }
+    }
+
+    fn ensure_buf(&mut self, min_cap: usize) {
+        if self.buf.capacity() == 0
+            && let Some(ref pool) = self.output_pool
+        {
+            let (b, tracked) = pool.checkout(min_cap);
+            self.buf = b;
+            self.tracked_cap = tracked;
         }
     }
 
@@ -1124,6 +1362,7 @@ impl DirectDestBuffer {
         explicit_event_id: Option<&str>,
     ) {
         if self.rows == 0 {
+            self.ensure_buf(target.max_bytes.min(DEFAULT_OUT_POOL_BUF_BYTES));
             self.buf.clear();
             if self.batch_uid == 0 {
                 self.batch_uid = next_batch_uid();
@@ -1225,9 +1464,25 @@ impl DirectDestBuffer {
             .take()
             .unwrap_or_else(|| target.static_uri.clone());
         let raw_encoded_bytes = self.buf.len();
-        let raw = Bytes::copy_from_slice(&self.buf);
-        self.buf.clear();
-        let (body, content_encoding) = compress_outbound(&target.compression, raw);
+        let needs_compression = target.compression.eq_ignore_ascii_case("gzip")
+            || target.compression.eq_ignore_ascii_case("zstd");
+        let (body, content_encoding) =
+            if !needs_compression && let Some(ref pool) = self.output_pool {
+                // Zero-copy transfer of the pooled buffer into Bytes; recycled automatically on Drop.
+                let raw_vec = std::mem::take(&mut self.buf);
+                let tracked = std::mem::take(&mut self.tracked_cap);
+                let owner = PooledOutputBytes {
+                    buf: raw_vec,
+                    len: raw_encoded_bytes,
+                    tracked_cap: tracked,
+                    pool: Arc::clone(pool),
+                };
+                (Bytes::from_owner(owner), None)
+            } else {
+                let raw = Bytes::copy_from_slice(&self.buf);
+                self.buf.clear();
+                compress_outbound(&target.compression, raw)
+            };
         let content_type = match target.format {
             DirectDestFormat::WebhookJson | DirectDestFormat::SplunkHec => "application/json",
             DirectDestFormat::ClickhouseJsonEachRow => "application/x-ndjson",
@@ -1248,10 +1503,23 @@ impl DirectDestBuffer {
     }
 }
 
+impl Drop for DirectDestBuffer {
+    fn drop(&mut self) {
+        if let Some(ref pool) = self.output_pool
+            && self.tracked_cap > 0
+        {
+            let buf = std::mem::take(&mut self.buf);
+            let tracked = std::mem::take(&mut self.tracked_cap);
+            pool.recycle(buf, tracked);
+        }
+    }
+}
+
 /// Reusable per-connection / per-request direct-path batch encoder session.
 #[derive(Debug)]
 pub struct DirectBatchSession {
     buffers: Vec<DirectDestBuffer>,
+    output_pool: Option<Arc<BufferPool>>,
     pii_cache: PiiCache,
     day_cache: DayCache,
     route_scratch: Vec<usize>,
@@ -1261,6 +1529,11 @@ pub struct DirectBatchSession {
 impl DirectBatchSession {
     /// Create a new reusable session sized for `state`.
     pub fn new(state: &DirectLogState) -> Self {
+        Self::new_with_pool(state, None)
+    }
+
+    /// Create a new reusable session backed by a shared fixed-capacity output [`BufferPool`].
+    pub fn new_with_pool(state: &DirectLogState, output_pool: Option<Arc<BufferPool>>) -> Self {
         let count = state.plan.as_ref().map_or(0, DirectRoutingPlan::dest_count);
         let buffers = (0..count)
             .map(|idx| {
@@ -1269,11 +1542,12 @@ impl DirectBatchSession {
                     .as_ref()
                     .and_then(|p| p.target(idx))
                     .map_or(16 * 1024, |t| t.max_bytes.min(64 * 1024));
-                DirectDestBuffer::new(cap)
+                DirectDestBuffer::new(cap, output_pool.clone())
             })
             .collect();
         Self {
             buffers,
+            output_pool,
             pii_cache: state.pii.new_cache(),
             day_cache: DayCache::default(),
             route_scratch: Vec::with_capacity(8),
@@ -1291,7 +1565,8 @@ impl DirectBatchSession {
                 .as_ref()
                 .and_then(|p| p.target(idx))
                 .map_or(16 * 1024, |t| t.max_bytes.min(64 * 1024));
-            self.buffers.push(DirectDestBuffer::new(cap));
+            self.buffers
+                .push(DirectDestBuffer::new(cap, self.output_pool.clone()));
         }
         self.pii_cache = state.pii.new_cache();
         self.pending_input_records = 0;
@@ -1469,7 +1744,7 @@ pub fn encode_syslog_frames_direct_for_dest(
     let target = DirectDestTarget::from_config(0, dest_cfg)?;
     let mut day_cache = DayCache::default();
     let mut pii_cache = pii.new_cache();
-    let mut dbuf = DirectDestBuffer::new(4096);
+    let mut dbuf = DirectDestBuffer::new(4096, None);
     dbuf.batch_uid = batch_uid;
     for raw in frames {
         let Some(mut rec) = parse_syslog_direct(raw, default_service, &mut day_cache) else {
@@ -2059,6 +2334,49 @@ final_route = true
             );
             router.shutdown().await;
         });
+    }
+
+    #[test]
+    fn buffer_pool_reuses_buffers_and_drops_oversized_allocations() {
+        let pool = Arc::new(BufferPool::new(2, 4096, 8192));
+        // Checkout 3 buffers -> 3 allocations, peak in_use = 3
+        let (b1, t1) = pool.checkout(4096);
+        let (b2, t2) = pool.checkout(4096);
+        let (mut b3, t3) = pool.checkout(4096);
+        assert_eq!(pool.stats().allocated, 3);
+        assert_eq!(pool.stats().in_use, 3);
+
+        // Recycle all 3 -> max_buffers=2 retains only 2
+        pool.recycle(b1, t1);
+        pool.recycle(b2, t2);
+        b3.resize(16_384, b'x'); // grows beyond max_retain_cap=8192 -> dropped
+        pool.recycle(b3, t3);
+        let st = pool.stats();
+        assert_eq!(st.in_use, 0);
+        assert_eq!(st.in_use_bytes, 0);
+        assert_eq!(st.pooled, 2);
+
+        // Next 2 checkouts reuse pooled buffers with zero new allocations!
+        let (r1, tr1) = pool.checkout(4096);
+        let (r2, tr2) = pool.checkout(4096);
+        assert_eq!(pool.stats().allocated, 3);
+        assert_eq!(pool.stats().reused, 2);
+
+        // Zero-copy Bytes::from_owner automatically recycles on Drop
+        let owner = PooledOutputBytes {
+            buf: r1,
+            len: 0,
+            tracked_cap: tr1,
+            pool: Arc::clone(&pool),
+        };
+        let bytes = Bytes::from_owner(owner);
+        assert_eq!(pool.stats().in_use, 2);
+        drop(bytes);
+        assert_eq!(pool.stats().in_use, 1);
+        assert_eq!(pool.stats().pooled, 1);
+        pool.recycle(r2, tr2);
+        assert_eq!(pool.stats().in_use, 0);
+        assert_eq!(pool.stats().pooled, 2);
     }
 
     proptest::proptest! {

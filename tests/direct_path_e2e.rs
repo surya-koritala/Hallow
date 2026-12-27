@@ -656,3 +656,147 @@ batch_max_rows = 1
     assert!(recs[1].contains("p2 [REDACTED:EMAIL] [REDACTED:SSN]"));
     assert!(recs[2].contains("p3 [REDACTED:EMAIL] [REDACTED:SSN]"));
 }
+
+#[tokio::test]
+async fn direct_path_eight_connections_3kb_logs_reuses_pools_under_60mb_budget() {
+    let sink = MockHttpSink::start().await;
+    let dests = DestinationsConfig {
+        enabled: true,
+        destinations: vec![DestinationConfig {
+            name: "wh_pool".to_owned(),
+            kind: DestinationKind::Webhook,
+            endpoint: format!("http://{}/logs", sink.addr),
+            signals: vec!["logs".to_owned()],
+            compression: "none".to_owned(),
+            concurrency: 8,
+            queue_capacity: 256,
+            max_queue_bytes: 32 * 1024 * 1024,
+            on_backpressure: "block".to_owned(),
+            max_retries: 2,
+            ..Default::default()
+        }],
+        routes: vec![DestinationRouteConfig {
+            name: "all".to_owned(),
+            match_signal: "logs".to_owned(),
+            match_service: "*".to_owned(),
+            targets: vec!["wh_pool".to_owned()],
+            pool_mode: "fanout".to_owned(),
+            final_route: true,
+        }],
+    };
+    let mut cfg = base_server_config(true, dests);
+    cfg.sources.syslog.batch_max_records = 128;
+    cfg.pii = PiiConfig {
+        enabled: true,
+        detect_email: true,
+        detect_ssn: false,
+        detect_credit_card: false,
+        detect_jwt: false,
+        detect_aws_key: false,
+        detect_gcp_key: false,
+        detect_github_token: false,
+        ..Default::default()
+    };
+
+    let running = server::start(cfg).await.unwrap();
+    let tcp_addr = running.source_addrs.syslog_tcp.unwrap();
+    let pools = Arc::clone(&running.direct_pools);
+
+    // Build a 3 KB syslog line with an email to mask.
+    let prefix = "<134>1 2026-04-12T10:00:00Z edge-01 checkout 42 - - user=alice@example.com ";
+    let mut line = prefix.as_bytes().to_vec();
+    while line.len() < 3071 {
+        line.push(b'a' + u8::try_from(line.len() % 26).unwrap());
+    }
+    line.push(b'\n');
+    let line = Arc::new(line);
+
+    // 8 concurrent connections x 200 3-KB logs = 1,600 logs (~4.9 MB raw), plus 2nd wave to
+    // verify read_pool recycling across connections.
+    let logs_per_conn = 200usize;
+    let mut clients = Vec::new();
+    for _ in 0..8 {
+        let l = Arc::clone(&line);
+        clients.push(tokio::spawn(async move {
+            let mut s = TcpStream::connect(tcp_addr).await.unwrap();
+            let mut chunk = Vec::with_capacity(l.len() * 16);
+            for i in 0..logs_per_conn {
+                chunk.extend_from_slice(&l);
+                if (i + 1) % 16 == 0 || i + 1 == logs_per_conn {
+                    s.write_all(&chunk).await.unwrap();
+                    chunk.clear();
+                }
+            }
+            s.shutdown().await.unwrap();
+        }));
+    }
+    for c in clients {
+        c.await.unwrap();
+    }
+
+    // Open a follow-up connection after the first wave finishes to exercise read_pool reuse.
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    let mut extra = TcpStream::connect(tcp_addr).await.unwrap();
+    extra.write_all(&line).await.unwrap();
+    extra.shutdown().await.unwrap();
+
+    let expected_total = (8 * logs_per_conn + 1) as u64;
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+    while running.current_destination_metrics().per_dest[0]
+        .2
+        .events_sent
+        .load(Ordering::Relaxed)
+        < expected_total
+        && tokio::time::Instant::now() < deadline
+    {
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+
+    let recv = running.source_metrics.syslog_events.load(Ordering::Relaxed);
+    let sent = running.current_destination_metrics().per_dest[0]
+        .2
+        .events_sent
+        .load(Ordering::Relaxed);
+    let dropped = running.current_destination_metrics().per_dest[0]
+        .2
+        .dropped_events
+        .load(Ordering::Relaxed);
+    running.shutdown().await;
+
+    let read_stats = pools.read_pool.stats();
+    let out_stats = pools.output_pool.stats();
+    let peak_pool_bytes = read_stats
+        .peak_in_use_bytes
+        .saturating_add(out_stats.peak_in_use_bytes);
+
+    assert_eq!(recv, expected_total);
+    assert_eq!(sent, expected_total);
+    assert_eq!(dropped, 0);
+    assert_eq!(
+        read_stats.in_use, 0,
+        "all read buffers must recycle on shutdown"
+    );
+    assert_eq!(
+        out_stats.in_use, 0,
+        "all output buffers must recycle on shutdown"
+    );
+    assert!(
+        out_stats.reused > 0,
+        "output_pool should reuse buffers across batches (stats={out_stats:?})"
+    );
+    assert!(
+        read_stats.reused > 0,
+        "read_pool should reuse buffers across connections (stats={read_stats:?})"
+    );
+    assert!(
+        peak_pool_bytes < 60 * 1024 * 1024,
+        "peak pooled buffer memory ({peak_pool_bytes} B) exceeded 60 MiB target"
+    );
+
+    // Spot-check that emails were masked in delivered JSON
+    let delivered = parse_webhook_records(&sink.take_bodies());
+    assert_eq!(delivered.len() as u64, expected_total);
+    assert!(delivered[0].contains("[REDACTED:EMAIL]"));
+    assert!(!delivered[0].contains("alice@example.com"));
+    sink.abort();
+}
