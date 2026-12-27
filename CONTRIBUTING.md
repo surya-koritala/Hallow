@@ -56,6 +56,8 @@ npm run build
 4. Open a Pull Request against `main` filling out the PR template checklist.
 5. Wait for all CI checks (`rust-check`, `ui-check`, `packaging-check`) to pass before merge.
 
+By contributing, you agree to the contribution terms in the [Hallow License](LICENSE).
+
 ## Reporting Issues
 
 - For bugs, use the **Bug Report** issue template and include your Hallow version (`hallow --version`), OS/arch, config snippet (redacted), and minimal reproduction steps.

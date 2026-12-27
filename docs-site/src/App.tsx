@@ -236,7 +236,7 @@ export function App() {
             <a href={SCHEMA_URL} target="_blank" rel="noreferrer" class="sidebar-meta-link">
               hallow-config.schema.json ↗
             </a>
-            <span class="sidebar-meta">Apache-2.0 · Rust 1.97+</span>
+            <span class="sidebar-meta">Free under $10M revenue · Rust 1.97+</span>
           </div>
         </aside>
 
@@ -310,7 +310,7 @@ export function App() {
                 Security
               </a>
               <a href={`${REPO_URL}/blob/main/LICENSE`} target="_blank" rel="noreferrer">
-                Apache-2.0
+                License
               </a>
             </div>
           </footer>
