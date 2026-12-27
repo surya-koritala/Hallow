@@ -1,8 +1,7 @@
 //! Direct single-pass log path: read bytes -> parse -> mask -> write destination wire format
 //! in one pass, handing finished encoded HTTP batches to `DestinationRouter`'s existing delivery,
 //! backpressure, retry, WAL, DLQ, quarantine, metrics, and shutdown machinery. Its sources are
-//! syslog, OTLP, Splunk HEC and files (`src/sources/tail.rs`). Only files can also go to
-//! `otlp_http` destinations this way, because the others have attributes that are not kept here.
+//! syslog, OTLP, Splunk HEC and files (`src/sources/tail.rs`).
 //! Repeated logs are folded before they are written (`src/fold.rs`).
 //!
 //! # Today's Standard Log Path (Step by Step)
@@ -100,6 +99,7 @@ use crate::destinations::{
     DestSignal, DestinationConfig, DestinationKind, DestinationRouter, FieldsForm,
     compress_outbound, severity_num_to_text, utf8_lossy,
 };
+use crate::exporter::LogExporter;
 use crate::fold::{Fate, LogFolders, SessionFolds};
 use crate::logs::{EmittedLog, LogBatchFramer, LogSample, MAX_SAMPLE_BYTES};
 use crate::lookup::LookupRegistry;
@@ -111,8 +111,8 @@ use crate::sources::{decompress_http_body, mini_json, unix_now_ns};
 use crate::stateful::encode_ch_string;
 use crate::tape::{ByteRange, EventKind, EventTape, FieldValue, MAX_KEY_BYTES, parse_syslog_into};
 use crate::wire::{
-    append_len_field, encode_varint, peek_first_resource_service_name, read_varint,
-    scan_export_logs_request,
+    append_len_field, encode_varint, peek_first_resource_service_name, read_len_delimited,
+    read_tag, read_varint, scan_export_logs_request, skip_field,
 };
 use bytes::Bytes;
 use memchr::{memchr, memchr2, memchr3};
@@ -295,9 +295,6 @@ impl Default for DirectBufferPools {
 pub enum DirectPathDecision {
     /// Every enabled log feature is supported by the direct path.
     Active,
-    /// Logs go to an `otlp_http` destination, which keeps attributes and trace ids. Of the sources
-    /// with a direct path only files have all of that at hand.
-    FilesOnly,
     /// One or more settings require the standard OTLP / shard / tape path.
     Fallback(&'static str),
 }
@@ -314,20 +311,19 @@ impl DirectPathDecision {
     pub const fn reason(self) -> &'static str {
         match self {
             Self::Active => "eligible",
-            Self::FilesOnly => "otlp_destination",
             Self::Fallback(reason) => reason,
         }
     }
 }
 
 /// Returns `true` when `d` is an HTTP log destination format supported natively by the direct path
-/// (Webhook JSON, `ClickHouse` `JSONEachRow`, or Splunk HEC).
+/// (Webhook JSON, `ClickHouse` `JSONEachRow` or `RowBinary`, Splunk HEC, or OTLP).
 pub fn is_supported_direct_destination(d: &DestinationConfig) -> bool {
     if !d.failover_to.trim().is_empty() {
         return false;
     }
     match d.kind {
-        DestinationKind::Webhook | DestinationKind::SplunkHec => true,
+        DestinationKind::Webhook | DestinationKind::SplunkHec | DestinationKind::OtlpHttp => true,
         DestinationKind::Clickhouse => {
             let fmt = d.format.trim();
             ["", "json_each_row", "row_binary"]
@@ -338,18 +334,11 @@ pub fn is_supported_direct_destination(d: &DestinationConfig) -> bool {
     }
 }
 
-fn takes_files_only(d: &DestinationConfig) -> bool {
-    d.kind == DestinationKind::OtlpHttp && d.failover_to.trim().is_empty()
-}
-
 /// Evaluate at startup or live reload whether the direct log path can handle `cfg` without
 /// changing output or bypassing any enabled feature.
 pub fn evaluate_direct_path_eligibility(cfg: &HallowConfig) -> DirectPathDecision {
     if !cfg.logs.direct_path {
         return DirectPathDecision::Fallback("disabled_by_config");
-    }
-    if cfg.hot_export.enabled {
-        return DirectPathDecision::Fallback("hot_export_enabled");
     }
     if cfg.cold_tap.enabled {
         return DirectPathDecision::Fallback("cold_tap_enabled");
@@ -360,8 +349,16 @@ pub fn evaluate_direct_path_eligibility(cfg: &HallowConfig) -> DirectPathDecisio
     if cfg.pii.enabled && !cfg.pii.custom_rules.is_empty() {
         return DirectPathDecision::Fallback("pii_custom_rules");
     }
+    // (`[hot_export]` gets all logs, whatever the destinations are)
+    let without_destinations = |reason| {
+        if cfg.hot_export.enabled {
+            DirectPathDecision::Active
+        } else {
+            DirectPathDecision::Fallback(reason)
+        }
+    };
     if !cfg.destinations.enabled {
-        return DirectPathDecision::Fallback("destinations_disabled");
+        return without_destinations("destinations_disabled");
     }
 
     let enabled_dests: Vec<&DestinationConfig> = cfg
@@ -371,20 +368,17 @@ pub fn evaluate_direct_path_eligibility(cfg: &HallowConfig) -> DirectPathDecisio
         .filter(|d| d.enabled)
         .collect();
     if enabled_dests.is_empty() {
-        return DirectPathDecision::Fallback("no_enabled_destinations");
+        return without_destinations("no_enabled_destinations");
     }
 
     let mut has_log_target = false;
-    let mut files_only = false;
     if cfg.destinations.routes.is_empty() {
         for d in &enabled_dests {
             if !d.accepts_signal(DestSignal::Logs) {
                 continue;
             }
             has_log_target = true;
-            if takes_files_only(d) {
-                files_only = true;
-            } else if !is_supported_direct_destination(d) {
+            if !is_supported_direct_destination(d) {
                 return DirectPathDecision::Fallback("unsupported_destination");
             }
         }
@@ -410,23 +404,17 @@ pub fn evaluate_direct_path_eligibility(cfg: &HallowConfig) -> DirectPathDecisio
                     continue;
                 }
                 has_log_target = true;
-                if takes_files_only(dest) {
-                    files_only = true;
-                } else if !is_supported_direct_destination(dest) {
+                if !is_supported_direct_destination(dest) {
                     return DirectPathDecision::Fallback("unsupported_destination");
                 }
             }
         }
     }
 
-    if !has_log_target {
-        return DirectPathDecision::Fallback("no_log_destinations");
-    }
-
-    if files_only {
-        DirectPathDecision::FilesOnly
-    } else {
+    if has_log_target {
         DirectPathDecision::Active
+    } else {
+        without_destinations("no_log_destinations")
     }
 }
 
@@ -576,6 +564,28 @@ impl DirectDestTarget {
         })
     }
 
+    /// What `[hot_export]` gets, as if it were destination `dest_idx`.
+    fn exporter(dest_idx: usize, batch_max_records: usize) -> Self {
+        let none = String::new;
+        Self {
+            dest_idx,
+            format: DirectDestFormat::OtlpHttp,
+            static_uri: none(),
+            endpoint_base: none(),
+            database: none(),
+            raw_table: none(),
+            table_has_template: false,
+            index: none(),
+            index_has_template: false,
+            compression: none(),
+            max_rows: batch_max_records.max(1),
+            max_bytes: MAX_DIRECT_BATCH_BYTES,
+            vendor_cap_bytes: None,
+            fields: FieldsForm::Otlp,
+            fields_name: none(),
+        }
+    }
+
     fn resolve_clickhouse_uri(&self, service: &str, severity_text: &str) -> String {
         if !self.table_has_template {
             return self.static_uri.clone();
@@ -625,15 +635,14 @@ pub struct DirectRoutingPlan {
     routes: Vec<DirectRoute>,
     static_targets: Vec<usize>,
     is_per_batch_static: bool,
+    /// The target for `[hot_export]`, which comes after those of the router and gets all logs.
+    exporter: Option<usize>,
 }
 
 impl DirectRoutingPlan {
-    fn compile(cfg: &HallowConfig, router: &DestinationRouter) -> Option<Self> {
+    fn compile(cfg: &HallowConfig, router: &DestinationRouter, exports: bool) -> Option<Self> {
         let dest_count = router.dest_count();
-        if dest_count == 0 {
-            return None;
-        }
-        let mut targets = Vec::with_capacity(dest_count);
+        let mut targets = Vec::with_capacity(dest_count + 1);
         for idx in 0..dest_count {
             let dcfg = router.dest_config(idx)?;
             if dcfg.accepts_signal(DestSignal::Logs) {
@@ -643,7 +652,13 @@ impl DirectRoutingPlan {
             }
         }
 
-        if cfg.destinations.routes.is_empty() {
+        let exporter = exports.then_some(dest_count);
+        if exporter.is_some() {
+            let batch_max = cfg.logs.batch_max_records;
+            targets.push(Some(DirectDestTarget::exporter(dest_count, batch_max)));
+        }
+
+        if cfg.destinations.routes.is_empty() || dest_count == 0 {
             let static_targets: Vec<usize> = targets
                 .iter()
                 .enumerate()
@@ -657,6 +672,7 @@ impl DirectRoutingPlan {
                 routes: Vec::new(),
                 static_targets,
                 is_per_batch_static: true,
+                exporter,
             });
         }
 
@@ -706,6 +722,7 @@ impl DirectRoutingPlan {
                     break;
                 }
             }
+            static_targets.extend(exporter);
         }
 
         Some(Self {
@@ -713,6 +730,7 @@ impl DirectRoutingPlan {
             routes: compiled_routes,
             static_targets,
             is_per_batch_static,
+            exporter,
         })
     }
 
@@ -749,6 +767,7 @@ impl DirectRoutingPlan {
                 break;
             }
         }
+        out.extend(self.exporter);
     }
 }
 
@@ -759,6 +778,7 @@ pub struct DirectLogState {
     pub pii: Arc<PiiFirewall>,
     pub destinations: Arc<DestinationRouter>,
     pub plan: Option<DirectRoutingPlan>,
+    exporter: Option<LogExporter>,
     pipelines: Option<LogPipelines>,
     folding: Option<LogFolding>,
 }
@@ -769,8 +789,6 @@ struct LogFolding {
     folders: Arc<LogFolders>,
     /// Logs with at least this severity are never folded. 0 = fold all.
     passthrough_severity_min: u8,
-    /// The OTLP scope of the logs.
-    scope: Vec<u8>,
 }
 
 impl LogFolding {
@@ -912,19 +930,20 @@ impl LogPipelines {
 
 impl DirectLogState {
     /// Build a live direct-path snapshot from a validated configuration, compiled PII firewall,
-    /// and live destination router.
+    /// live destination router, and the exporter for `[hot_export]`.
     pub fn build(
         cfg: &HallowConfig,
         pii: Arc<PiiFirewall>,
         pipelines: Arc<PipelineEngine>,
         lookups: Arc<LookupRegistry>,
         destinations: Arc<DestinationRouter>,
+        exporter: Option<LogExporter>,
         folders: &Arc<LogFolders>,
     ) -> Self {
         let decision = evaluate_direct_path_eligibility(cfg);
         let eligible = !matches!(decision, DirectPathDecision::Fallback(_));
         let plan = eligible
-            .then(|| DirectRoutingPlan::compile(cfg, &destinations))
+            .then(|| DirectRoutingPlan::compile(cfg, &destinations, exporter.is_some()))
             .flatten();
         let effective_decision = if eligible && plan.is_none() {
             DirectPathDecision::Fallback("no_active_log_plan")
@@ -936,6 +955,7 @@ impl DirectLogState {
             pii,
             destinations,
             plan,
+            exporter,
             pipelines: pipelines.is_enabled().then(|| LogPipelines {
                 leaves_syslog: SyslogHeader::names()
                     .iter()
@@ -944,16 +964,9 @@ impl DirectLogState {
                 lookups,
                 idle: Mutex::default(),
             }),
-            folding: cfg.logs.enabled.then(|| {
-                let mut scope = Vec::new();
-                if decision == DirectPathDecision::FilesOnly {
-                    append_len_field(1, OTLP_SCOPE.as_bytes(), &mut scope);
-                }
-                LogFolding {
-                    folders: Arc::clone(folders),
-                    passthrough_severity_min: cfg.logs.passthrough_severity_min,
-                    scope,
-                }
+            folding: cfg.logs.enabled.then(|| LogFolding {
+                folders: Arc::clone(folders),
+                passthrough_severity_min: cfg.logs.passthrough_severity_min,
             }),
         }
     }
@@ -969,26 +982,49 @@ impl DirectLogState {
         self.decision.is_active() && self.plan.is_some()
     }
 
-    /// Returns `true` when logs from files take the direct path.
-    #[inline]
-    pub const fn takes_files(&self) -> bool {
-        self.plan.is_some()
-    }
-
     /// Whether more than the time, severity, service and text of a log is of use.
     pub(crate) fn wants_fields(&self) -> bool {
         self.has_pipelines()
             || self.plan.as_ref().is_some_and(|plan| {
                 let mut targets = plan.targets.iter().flatten();
-                targets.any(|t| t.fields.is_on() || t.format == DirectDestFormat::OtlpHttp)
+                targets.any(|target| target.fields.is_on())
             })
+    }
+
+    /// The exporter, if `batch` is for it.
+    fn exporter_for(&self, batch: &ReadyDirectBatch) -> Option<&LogExporter> {
+        let is_for_it = self.plan.as_ref()?.exporter == Some(batch.dest_idx);
+        self.exporter.as_ref().filter(|_| is_for_it)
+    }
+
+    /// Hand `batch` to its destination as soon as that has room.
+    pub(crate) async fn deliver(&self, batch: ReadyDirectBatch) {
+        if let Some(exporter) = self.exporter_for(&batch) {
+            let count = batch.batch.event_count;
+            exporter.send(batch.batch.body, count).await;
+        } else {
+            self.destinations
+                .enqueue_preencoded_backpressured(batch.dest_idx, batch.batch, batch.batch_uid)
+                .await;
+        }
+    }
+
+    /// Keep a batch that was not handed over: in the WAL or dead letter store of its destination if
+    /// it has one, and otherwise count it as dropped.
+    pub(crate) async fn persist(&self, batch: ReadyDirectBatch) {
+        if let Some(exporter) = self.exporter_for(&batch) {
+            exporter.count_dropped();
+        } else {
+            self.destinations
+                .persist_preencoded(batch.dest_idx, batch.batch, batch.batch_uid)
+                .await;
+        }
     }
 
     /// The name of the path that logs take, for messages.
     pub(crate) const fn path_name(&self) -> &'static str {
         match self.decision {
             DirectPathDecision::Active => "direct",
-            DirectPathDecision::FilesOnly => "direct for files",
             DirectPathDecision::Fallback(_) => "standard",
         }
     }
@@ -1096,10 +1132,7 @@ impl DirectLogContext {
             loop {
                 metrics.count_direct_logs(counts);
                 for item in ready.drain(..) {
-                    let _ = state
-                        .destinations
-                        .enqueue_preencoded_backpressured(item.dest_idx, item.batch, item.batch_uid)
-                        .await;
+                    state.deliver(item).await;
                 }
                 let Some((request, session)) = rest.as_mut() else {
                     break;
@@ -1443,6 +1476,7 @@ fn with_syslog_fields(
     }
     f(&LogFields {
         syslog: Some(header),
+        scope: SYSLOG_SCOPE,
         ..Default::default()
     });
 }
@@ -1473,6 +1507,7 @@ fn with_structured_data(
             numbers: header.numbers,
             ..Default::default()
         }),
+        scope: SYSLOG_SCOPE,
         ..Default::default()
     });
 }
@@ -2070,7 +2105,7 @@ fn push_seconds(out: &mut Vec<u8>, ts_ns: u64) {
 // ============================================================================
 
 /// A finished, encoded HTTP batch ready to hand directly to `DestinationRouter`.
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 pub struct ReadyDirectBatch {
     pub dest_idx: usize,
     pub batch: EncodedHttpBatch,
@@ -2129,6 +2164,15 @@ impl Masking<'_> {
         match &mut self.with {
             Some((pii, cache)) if self.fields => pii.mask_value(name, value, cache),
             _ => Some(value.text()),
+        }
+    }
+
+    /// The same for an OTLP `AnyValue`, which stays one.
+    #[inline]
+    fn any<'a>(&mut self, name: &[u8], value: &'a [u8]) -> Option<Cow<'a, [u8]>> {
+        match &mut self.with {
+            Some((pii, cache)) if self.fields => pii.mask_any(name, value, cache),
+            _ => Some(Cow::Borrowed(value)),
         }
     }
 
@@ -2211,14 +2255,14 @@ impl KeptHeaders {
         (hash >> 32) as usize
     }
 
-    /// `header` with its fields encoded.
+    /// Where `header` is, with its fields encoded.
     #[inline]
-    fn get(
+    fn find(
         &mut self,
         form: &FieldsForm,
         header: &SyslogHeader<'_>,
         masking: &mut Masking<'_>,
-    ) -> &KeptHeader {
+    ) -> usize {
         let hash = Self::hash(header.words);
         let first = hash & self.places.len().wrapping_sub(1);
         let found = [first, first ^ 1].into_iter().find(|&at| {
@@ -2228,8 +2272,7 @@ impl KeptHeaders {
                     && kept.masked == masking.fields
             })
         });
-        let at = found.unwrap_or_else(|| self.add(hash, form, header, masking));
-        &self.places[at]
+        found.unwrap_or_else(|| self.add(hash, form, header, masking))
     }
 
     #[cold]
@@ -2355,26 +2398,11 @@ impl RowFields {
         }
 
         fields.for_each_id(|name, id| form.add(&mut self.own, name, id));
-        for (name, text) in fields.list {
-            if let Some(text) = masking.field(name, Value::Text(text)) {
-                form.add(&mut self.own, name, &text);
-            }
-        }
         for (name, value) in fields.of_tape() {
             form.add(&mut self.made, name, &value.text());
         }
-        let mut header = None;
-        match fields.syslog {
-            Some(syslog) if (1..=MAX_KEPT_NAME_BYTES).contains(&syslog.words.len()) => {
-                header = Some(self.headers.get(form, syslog, masking));
-            }
-            Some(syslog) => syslog.for_each(|name, value| {
-                if let Some(text) = masking.field(name, value) {
-                    form.add(&mut self.own, name, &text);
-                }
-            }),
-            None => {}
-        }
+        let header = self.add_own(form, fields, masking);
+        let header = header.map(|at| &self.headers.places[at]);
         if new_record {
             for_each_attribute(fields.record, RECORD_ATTRIBUTES, |name, value| {
                 let text = masking.field(name, Value::Any(value));
@@ -2407,6 +2435,58 @@ impl RowFields {
             None => form.write(&others, out),
         }
     }
+
+    /// Encode what the source has at hand. Returns where the syslog header is if that is kept.
+    #[inline]
+    fn add_own(
+        &mut self,
+        form: &FieldsForm,
+        fields: &LogFields<'_>,
+        masking: &mut Masking<'_>,
+    ) -> Option<usize> {
+        for (name, text) in fields.list {
+            if let Some(text) = masking.field(name, Value::Text(text)) {
+                form.add(&mut self.own, name, &text);
+            }
+        }
+        let syslog = fields.syslog?;
+        if (1..=MAX_KEPT_NAME_BYTES).contains(&syslog.words.len()) {
+            return Some(self.headers.find(form, syslog, masking));
+        }
+        syslog.for_each(|name, value| {
+            if let Some(text) = masking.field(name, value) {
+                form.add(&mut self.own, name, &text);
+            }
+        });
+        None
+    }
+
+    /// The attributes of an OTLP `LogRecord`, in parts because many logs have some in common.
+    #[inline]
+    fn attributes(&mut self, fields: &LogFields<'_>, masking: &mut Masking<'_>) -> [&[u8]; 3] {
+        self.own.clear();
+        if fields.tape.is_some() {
+            append_attributes(fields, masking, self.own.members_mut());
+            return [self.own.members(), &[], &[]];
+        }
+        let header = self.add_own(&FieldsForm::Otlp, fields, masking);
+        if self.record.is_new(fields.record, masking.fields) {
+            for_each_attribute(fields.record, RECORD_ATTRIBUTES, |name, value| {
+                let value = masking.any(name, value);
+                // (what was masked is masked and counted again for the next log)
+                self.record.kept &= matches!(value, Some(Cow::Borrowed(_)));
+                if let Some(value) = value {
+                    append_any(name, &value, self.record.text.members_mut());
+                }
+            });
+        }
+        let header = header.map(|at| self.headers.places[at].text.members());
+        [
+            self.own.members(),
+            header.unwrap_or_default(),
+            self.record.text.members(),
+        ]
+    }
 }
 
 #[derive(Debug)]
@@ -2419,73 +2499,180 @@ struct DirectDestBuffer {
     rows: usize,
     batch_uid: u64,
     resolved_uri: Option<String>,
-    otlp: OtlpGroup,
+    otlp: OtlpGroups,
     fields: RowFields,
 }
 
-/// The logs of one service in an OTLP batch. How long they are together is only known at the end,
-/// so there is room for that at the start.
+/// The logs of an OTLP batch that belong together. While the batch is made, its buffer only has the
+/// logs, in the order they came.
 #[derive(Debug, Default)]
-struct OtlpGroup {
-    service: Vec<u8>,
-    /// Where the length of the `ResourceLogs` and that of its `ScopeLogs` go.
-    lengths: Option<[usize; 2]>,
+struct OtlpGroups {
+    /// These stay for the next batch, which often has the same ones.
+    groups: Vec<OtlpGroup>,
+    runs: Vec<OtlpRun>,
+    /// The group of the last log.
+    last: usize,
 }
 
-impl OtlpGroup {
-    /// Enough for every length from 16 KB up to 2 MB.
-    const ROOM: [u8; 3] = [0; 3];
+/// The logs of one service with the same resource and scope.
+#[derive(Debug)]
+struct OtlpGroup {
+    hash: usize,
+    service: Vec<u8>,
+    resource: Vec<u8>,
+    scope: Vec<u8>,
+    /// The start of its `ResourceLogs`.
+    start: Vec<u8>,
+    /// How long its logs in this batch are together.
+    bytes: usize,
+    first_run: usize,
+    last_run: usize,
+}
 
-    /// Make the next record one of `service`.
+/// Logs of one group next to each other. They start where the run before ends.
+#[derive(Debug)]
+struct OtlpRun {
+    end: usize,
+    /// The next run of the same group.
+    next: usize,
+}
+
+impl OtlpGroups {
+    /// A new log is only compared with this many groups.
+    const COMPARED: usize = 64;
+    const NO_RUN: usize = usize::MAX;
+
+    /// The group of a log.
     #[inline]
-    fn open(&mut self, service: &[u8], out: &mut Vec<u8>) {
-        if self.lengths.is_none() || !same_name(&self.service, service) {
-            self.start(service, out);
+    fn find(&mut self, service: &[u8], fields: &LogFields<'_>, masking: &mut Masking<'_>) -> usize {
+        let is_it = |group: &OtlpGroup| {
+            same_name(&group.service, service)
+                && same_name(&group.scope, fields.scope)
+                && same_name(&group.resource, fields.resource)
+        };
+        if self.groups.get(self.last).is_some_and(is_it) {
+            return self.last;
         }
+        let hash = KeptHeaders::hash(service) ^ fields.resource.len();
+        let first = self.groups.len().saturating_sub(Self::COMPARED);
+        let mut others = self.groups[first..].iter();
+        others
+            .rposition(|group| group.hash == hash && is_it(group))
+            .map_or_else(
+                || self.start(hash, service, fields, masking),
+                |at| first + at,
+            )
     }
 
     #[cold]
-    fn start(&mut self, service: &[u8], out: &mut Vec<u8>) {
-        self.close(out);
-        self.service.clear();
-        self.service.extend_from_slice(service);
-        let mut resource = Vec::with_capacity(service.len() + 32);
-        append_attribute(1, b"service.name", service, &mut resource);
-        let mut scope = Vec::with_capacity(32);
-        append_len_field(1, OTLP_SCOPE.as_bytes(), &mut scope);
-        out.push(1 << 3 | WIRE_LEN);
-        let whole = out.len();
-        out.extend_from_slice(&Self::ROOM);
-        append_len_field(1, &resource, out);
-        out.push(2 << 3 | WIRE_LEN);
-        let records = out.len();
-        out.extend_from_slice(&Self::ROOM);
-        append_len_field(1, &scope, out);
-        self.lengths = Some([whole, records]);
+    fn start(
+        &mut self,
+        hash: usize,
+        service: &[u8],
+        fields: &LogFields<'_>,
+        masking: &mut Masking<'_>,
+    ) -> usize {
+        let (mut resource, mut start) = (Vec::new(), Vec::new());
+        append_resource(service, fields, masking, &mut resource);
+        if !resource.is_empty() {
+            append_len_field(1, &resource, &mut start);
+        }
+        self.groups.push(OtlpGroup {
+            hash,
+            service: service.to_vec(),
+            resource: fields.resource.to_vec(),
+            scope: fields.scope.to_vec(),
+            start,
+            bytes: 0,
+            first_run: Self::NO_RUN,
+            last_run: Self::NO_RUN,
+        });
+        self.groups.len() - 1
     }
 
-    /// Fill in the lengths.
-    fn close(&mut self, out: &mut Vec<u8>) {
-        for at in self.lengths.take().into_iter().flatten().rev() {
-            let text = at + Self::ROOM.len();
-            let mut len = Vec::with_capacity(10);
-            encode_varint((out.len() - text) as u64, &mut len);
-            out.splice(at..text, len);
+    /// Add the log at `place` in the buffer to `group`.
+    #[inline]
+    fn add(&mut self, group: usize, place: Range<usize>) {
+        let before = self.groups[group].bytes;
+        self.groups[group].bytes += place.len();
+        if group == self.last
+            && let Some(run) = self.runs.last_mut()
+        {
+            run.end = place.end;
+            return;
+        }
+        let run = self.runs.len();
+        self.runs.push(OtlpRun {
+            end: place.end,
+            next: Self::NO_RUN,
+        });
+        let group_of = &mut self.groups[group];
+        if before == 0 {
+            group_of.first_run = run;
+        } else {
+            self.runs[group_of.last_run].next = run;
+        }
+        group_of.last_run = run;
+        self.last = group;
+    }
+
+    /// Append the batch that the `logs` in the buffer make, and start a new one.
+    fn finish(&mut self, logs: &[u8], out: &mut Vec<u8>) {
+        for group in self.groups.iter_mut().filter(|group| group.bytes > 0) {
+            let mut scope = Vec::with_capacity(group.scope.len() + 4);
+            if !group.scope.is_empty() {
+                append_len_field(1, &group.scope, &mut scope);
+            }
+            let records = scope.len() + group.bytes;
+            let whole = group.start.len() + 1 + varint_len(records) + records;
+            out.push(1 << 3 | WIRE_LEN);
+            encode_varint(whole as u64, out);
+            out.extend_from_slice(&group.start);
+            out.push(2 << 3 | WIRE_LEN);
+            encode_varint(records as u64, out);
+            out.extend_from_slice(&scope);
+            let mut at = group.first_run;
+            while let Some(run) = self.runs.get(at) {
+                let start = at.checked_sub(1).map_or(0, |before| self.runs[before].end);
+                out.extend_from_slice(&logs[start..run.end]);
+                at = run.next;
+            }
+            group.bytes = 0;
+        }
+        self.runs.clear();
+        self.groups
+            .retain(|group| group.service.len() + group.resource.len() <= KeptFields::MAX_BYTES);
+        if self.groups.len() > Self::COMPARED {
+            self.groups.clear();
         }
     }
 }
 
-/// The scope that OTLP batches name. They only come from files.
-const OTLP_SCOPE: &str = "hallow.source.files";
+/// The OTLP scopes of the sources, encoded.
+pub(crate) const FILES_SCOPE: &[u8] = b"\x0a\x13hallow.source.files";
+pub(crate) const SYSLOG_SCOPE: &[u8] = b"\x0a\x14hallow.source.syslog";
+pub(crate) const HEC_SCOPE: &[u8] = b"\x0a\x18hallow.source.splunk_hec";
 
-/// Append an OTLP attribute with a text value as field `number`.
+/// Append an OTLP attribute with this text.
 pub(crate) fn append_attribute(number: u32, key: &[u8], value: &[u8], out: &mut Vec<u8>) {
-    let mut any = Vec::with_capacity(value.len() + 8);
-    append_len_field(1, value, &mut any);
-    let mut pair = Vec::with_capacity(key.len() + any.len() + 8);
-    append_len_field(1, key, &mut pair);
-    append_len_field(2, &any, &mut pair);
-    append_len_field(number, &pair, out);
+    let any = 1 + varint_len(value.len()) + value.len();
+    start_attribute(number, key, any, out);
+    append_len_field(1, value, out);
+}
+
+/// Append an attribute of a `LogRecord` with this `AnyValue`.
+fn append_any(key: &[u8], any: &[u8], out: &mut Vec<u8>) {
+    start_attribute(RECORD_ATTRIBUTES, key, any.len(), out);
+    out.extend_from_slice(any);
+}
+
+fn start_attribute(number: u32, key: &[u8], value_len: usize, out: &mut Vec<u8>) {
+    let pair = 2 + varint_len(key.len()) + key.len() + varint_len(value_len) + value_len;
+    encode_varint(u64::from(number) << 3 | u64::from(WIRE_LEN), out);
+    encode_varint(pair as u64, out);
+    append_len_field(1, key, out);
+    out.push(2 << 3 | WIRE_LEN);
+    encode_varint(value_len as u64, out);
 }
 
 /// Bytes that `len` takes as a varint.
@@ -2506,7 +2693,7 @@ impl DirectDestBuffer {
                 rows: 0,
                 batch_uid: 0,
                 resolved_uri: None,
-                otlp: OtlpGroup::default(),
+                otlp: OtlpGroups::default(),
                 fields: RowFields::default(),
             }
         } else {
@@ -2518,7 +2705,7 @@ impl DirectDestBuffer {
                 rows: 0,
                 batch_uid: 0,
                 resolved_uri: None,
-                otlp: OtlpGroup::default(),
+                otlp: OtlpGroups::default(),
                 fields: RowFields::default(),
             }
         }
@@ -2634,7 +2821,9 @@ impl DirectDestBuffer {
             DirectDestFormat::OtlpHttp => {
                 out.push(2 << 3);
                 encode_varint(u64::from(sev_num), out);
-                append_len_field(3, sev_text, out);
+                if !sev_text.is_empty() {
+                    append_len_field(3, sev_text, out);
+                }
             }
         }
         m.len = out.len();
@@ -2653,6 +2842,12 @@ impl DirectDestBuffer {
         fields: &LogFields<'_>,
         mut masking: Masking<'_>,
     ) {
+        let sev_text = match sev_text {
+            b"" if target.format != DirectDestFormat::OtlpHttp => {
+                severity_num_to_text(sev_num).as_bytes()
+            }
+            text => text,
+        };
         if self.rows == 0 {
             self.ensure_buf(target.max_bytes.min(DEFAULT_OUT_POOL_BUF_BYTES));
             self.buf.clear();
@@ -2679,9 +2874,16 @@ impl DirectDestBuffer {
                 push_seconds(buf, ts_ns);
             }
             DirectDestFormat::OtlpHttp => {
-                self.otlp.open(svc, buf);
-                let attributes = record_attributes(fields, &mut masking);
-                push_otlp_record(buf, ts_ns, &self.middles[middle], body.text, &attributes);
+                let group = self.otlp.find(svc, fields, &mut masking);
+                let start = buf.len();
+                if fields.whole.is_empty() || fields.is_changed {
+                    let attributes = self.fields.attributes(fields, &mut masking);
+                    let middle = &self.middles[middle];
+                    push_otlp_record(buf, ts_ns, middle, body.text, attributes, fields);
+                } else {
+                    push_whole_record(buf, fields.whole, body.text, &mut masking);
+                }
+                self.otlp.add(group, start..buf.len());
                 if middle == ROW_MIDDLES {
                     self.middles[middle] = RowMiddle::default();
                 }
@@ -2741,7 +2943,16 @@ impl DirectDestBuffer {
         if target.format == DirectDestFormat::WebhookJson {
             self.buf.push(b']');
         }
-        self.otlp.close(&mut self.buf);
+        if target.format == DirectDestFormat::OtlpHttp {
+            let logs = std::mem::take(&mut self.buf);
+            let tracked = std::mem::take(&mut self.tracked_cap);
+            self.ensure_buf(logs.len() + logs.len() / 8);
+            self.buf.clear();
+            self.otlp.finish(&logs, &mut self.buf);
+            if let Some(pool) = self.output_pool.as_ref().filter(|_| tracked > 0) {
+                pool.recycle(logs, tracked);
+            }
+        }
         let rows = self.rows;
         let batch_uid = self.batch_uid;
         self.rows = 0;
@@ -2807,25 +3018,70 @@ const BINARY: &str = "application/octet-stream";
 /// The content type of OTLP batches.
 const PROTOBUF: &str = "application/x-protobuf";
 
-/// The attributes of an OTLP `LogRecord`, as they may be sent.
-#[inline]
-fn record_attributes<'a>(fields: &LogFields<'a>, masking: &mut Masking<'_>) -> Cow<'a, [u8]> {
-    if fields.tape.is_none() && !(masking.fields && masking.with.is_some()) {
-        return Cow::Borrowed(fields.record);
-    }
-    let mut out = Vec::new();
-    for_each_attribute(fields.record, RECORD_ATTRIBUTES, |name, value| {
-        if let Some((tape, event)) = fields.tape
-            && tape.get_field(event, name).is_some()
-        {
-            return;
-        }
-        if let Some(text) = masking.field(name, Value::Any(value)) {
-            append_attribute(RECORD_ATTRIBUTES, name, &text, &mut out);
+/// Append the fields of a log as attributes of an OTLP `LogRecord`, which has other places for the
+/// ids and the resource.
+fn append_attributes(fields: &LogFields<'_>, masking: &mut Masking<'_>, out: &mut Vec<u8>) {
+    let of_source = LogFields {
+        trace_id: &[],
+        span_id: &[],
+        resource: &[],
+        tape: None,
+        ..*fields
+    };
+    let made = |name: &[u8]| {
+        let (tape, event) = fields.tape?;
+        tape.get_field(event, name)
+    };
+    of_source.for_each(|name, value| {
+        if made(name).is_some() {
+        } else if let Value::Any(value) = value {
+            if let Some(value) = masking.any(name, value) {
+                append_any(name, &value, out);
+            }
+        } else if let Some(text) = masking.field(name, value) {
+            let (name, text) = (utf8_lossy(name), utf8_lossy(&text));
+            append_attribute(RECORD_ATTRIBUTES, name.as_bytes(), text.as_bytes(), out);
         }
     });
-    append_tape_attributes(fields, &mut out);
-    Cow::Owned(out)
+    append_tape_attributes(fields, out);
+}
+
+/// Append the fields of the OTLP `Resource` for a log of `service`.
+fn append_resource(
+    service: &[u8],
+    fields: &LogFields<'_>,
+    masking: &mut Masking<'_>,
+    out: &mut Vec<u8>,
+) {
+    let resource = masking.resource(fields.resource);
+    let mut named = None;
+    for_each_attribute(&resource, RESOURCE_ATTRIBUTES, |name, value| {
+        if name == b"service.name" {
+            named = Some(value_text(value) == service);
+        }
+    });
+    // (an OTLP log may come without a service, which has a name in rows only)
+    let came_without = !fields.whole.is_empty() || !fields.resource.is_empty();
+    let as_it_came = named.unwrap_or(match service {
+        b"" => true,
+        b"unknown" => came_without,
+        _ => false,
+    });
+    if as_it_came {
+        return out.extend_from_slice(&resource);
+    }
+    let service = utf8_lossy(service);
+    append_attribute(
+        RESOURCE_ATTRIBUTES,
+        b"service.name",
+        service.as_bytes(),
+        out,
+    );
+    for_each_resource_field(&resource, |field, is_service| {
+        if !is_service {
+            out.extend_from_slice(field);
+        }
+    });
 }
 
 /// Append what pipelines made as attributes of an OTLP `LogRecord`.
@@ -2855,19 +3111,8 @@ fn write_sample(
     mut masking: Masking<'_>,
     sample: &mut LogSample,
 ) {
-    if !rec.service_name.is_empty() {
-        append_attribute(
-            RESOURCE_ATTRIBUTES,
-            b"service.name",
-            rec.service_name,
-            &mut sample.resource,
-        );
-    }
-    for_each_resource_field(&masking.resource(fields.resource), |field, is_service| {
-        if !is_service {
-            sample.resource.extend_from_slice(field);
-        }
-    });
+    append_resource(rec.service_name, fields, &mut masking, &mut sample.resource);
+    sample.scope.extend_from_slice(fields.scope);
 
     let out = &mut sample.record;
     let add_time = |number: u8, time: u64, out: &mut Vec<u8>| {
@@ -2879,44 +3124,20 @@ fn write_sample(
     add_time(1, rec.timestamp_ns, out);
     out.push(2 << 3);
     encode_varint(u64::from(rec.severity_number), out);
-    for (number, bytes) in [
-        (3, rec.severity_text),
-        (9, fields.trace_id),
-        (10, fields.span_id),
-    ] {
-        if !bytes.is_empty() {
-            append_len_field(number, bytes, out);
-        }
+    if !rec.severity_text.is_empty() {
+        append_len_field(3, rec.severity_text, out);
     }
     let text = utf8_lossy(&text[..utf8_floor_boundary(text, MAX_SAMPLE_BYTES)]);
     let mut value = Vec::with_capacity(text.len() + 8);
     append_len_field(1, text.as_bytes(), &mut value);
     append_len_field(5, &value, out);
-    // (the ids and the resource have places of their own)
-    let others = LogFields {
-        trace_id: &[],
-        span_id: &[],
-        resource: &[],
-        tape: None,
-        ..*fields
-    };
-    let made = |name: &[u8]| {
-        let (tape, event) = fields.tape?;
-        tape.get_field(event, name)
-    };
-    others.for_each(|name, value| {
-        if made(name).is_none()
-            && let Some(text) = masking.field(name, value)
-        {
-            append_attribute(RECORD_ATTRIBUTES, name, &text, out);
+    append_attributes(fields, &mut masking, out);
+    for (number, id) in [(9, fields.trace_id), (10, fields.span_id)] {
+        if !id.is_empty() {
+            append_len_field(number, id, out);
         }
-    });
-    append_tape_attributes(fields, out);
-    let observed = match fields.observed_ns {
-        0 => rec.timestamp_ns,
-        time => time,
-    };
-    add_time(11, observed, out);
+    }
+    add_time(11, fields.observed_ns_of(rec.timestamp_ns), out);
 }
 
 /// Append one OTLP `LogRecord`. Its text is finished, so that all lengths are known.
@@ -2926,11 +3147,24 @@ fn push_otlp_record(
     ts_ns: u64,
     middle: &RowMiddle,
     text: &[u8],
-    attributes: &[u8],
+    attributes: [&[u8]; 3],
+    fields: &LogFields<'_>,
 ) {
     let text = utf8_lossy(text);
     let value = 1 + varint_len(text.len()) + text.len();
-    let record = 9 + middle.len + 1 + varint_len(value) + value + attributes.len() + 9;
+    let observed = fields.observed_ns_of(ts_ns).to_le_bytes();
+    let has_observed = observed != [0; 8];
+    let mut record = 9 + middle.len + 1 + varint_len(value) + value;
+    record += if has_observed { 1 + observed.len() } else { 0 };
+    for part in attributes {
+        record += part.len();
+    }
+    let ids = [(9, fields.trace_id), (10, fields.span_id)].map(|(number, id)| {
+        if !id.is_empty() {
+            record += 1 + varint_len(id.len()) + id.len();
+        }
+        (number, id)
+    });
     out.push(2 << 3 | WIRE_LEN);
     encode_varint(record as u64, out);
     out.push(1 << 3 | WIRE_I64);
@@ -2938,12 +3172,69 @@ fn push_otlp_record(
     middle.write(out);
     out.push(5 << 3 | WIRE_LEN);
     encode_varint(value as u64, out);
-    out.push(1 << 3 | WIRE_LEN);
-    encode_varint(text.len() as u64, out);
-    out.extend_from_slice(text.as_bytes());
-    out.extend_from_slice(attributes);
-    out.push(11 << 3 | WIRE_I64);
-    out.extend_from_slice(&ts_ns.to_le_bytes());
+    append_len_field(1, text.as_bytes(), out);
+    for part in attributes {
+        out.extend_from_slice(part);
+    }
+    for (number, id) in ids {
+        if !id.is_empty() {
+            append_len_field(number, id, out);
+        }
+    }
+    if has_observed {
+        out.push(11 << 3 | WIRE_I64);
+        out.extend_from_slice(&observed);
+    }
+}
+
+/// Append an OTLP `LogRecord` as it came, but with its `text`, which is masked, and with its
+/// attributes masked.
+fn push_whole_record(out: &mut Vec<u8>, record: &[u8], text: &[u8], masking: &mut Masking<'_>) {
+    if masking.with.is_none() {
+        return append_len_field(2, record, out);
+    }
+    let mut masked = Vec::with_capacity(record.len() + 64);
+    let mut at = 0;
+    while at < record.len() {
+        let start = at;
+        let Ok((number, wire)) = read_tag(record, &mut at) else {
+            break;
+        };
+        let value = at;
+        if skip_field(record, &mut at, wire).is_err() {
+            break;
+        }
+        let field = &record[start..at];
+        let inside = |at: usize| read_len_delimited(record, &mut { at }).unwrap_or_default();
+        match (number, wire) {
+            (5, WIRE_LEN) => {
+                let body = inside(value);
+                if matches!(read_tag(body, &mut 0), Ok((1, WIRE_LEN))) {
+                    let len = 1 + varint_len(text.len()) + text.len();
+                    masked.push(5 << 3 | WIRE_LEN);
+                    encode_varint(len as u64, &mut masked);
+                    append_len_field(1, text, &mut masked);
+                } else if let Some(body) = masking.any(b"body", body) {
+                    append_len_field(5, &body, &mut masked);
+                }
+            }
+            (6, WIRE_LEN) => for_each_attribute(field, RECORD_ATTRIBUTES, |name, value| {
+                if let Some(value) = masking.any(name, value) {
+                    append_any(name, &value, &mut masked);
+                }
+            }),
+            // The name of the event is text that the sender chose.
+            (12, WIRE_LEN) => {
+                if let Some(name) = masking.field(b"event_name", Value::Text(inside(value))) {
+                    append_len_field(12, &name, &mut masked);
+                }
+            }
+            // (nothing says what is in fields that do not exist yet)
+            (1..=3 | 7..=11, _) => masked.extend_from_slice(field),
+            _ => {}
+        }
+    }
+    append_len_field(2, &masked, out);
 }
 
 /// The first `rows` logs of an OTLP batch, and the rest.
@@ -3237,6 +3528,7 @@ impl DirectBatchSession {
         } else {
             let fields = LogFields {
                 syslog: Some(&header),
+                scope: SYSLOG_SCOPE,
                 ..Default::default()
             };
             self.push_with_body(&rec, body, &fields, true, state, source_max_rows, ready);
@@ -3278,6 +3570,7 @@ impl DirectBatchSession {
         };
         let fields = LogFields {
             record: attributes,
+            scope: FILES_SCOPE,
             ..Default::default()
         };
         let mask_fields = state.has_pipelines();
@@ -3357,6 +3650,7 @@ impl DirectBatchSession {
         let outcome = engine.execute_event_tallied(tape, event, vm, Some(pii), lookups, *clock_ms);
         if outcome.dropped {
         } else if outcome.matched_any_route {
+            let observed_ns = fields.observed_ns_of(rec.timestamp_ns);
             for at in 0..tape.len() {
                 let Some(event) = tape.event(at).filter(|event| !event.dropped) else {
                     continue;
@@ -3385,6 +3679,8 @@ impl DirectBatchSession {
                 let mut fields = LogFields {
                     tape: (event.field_len > 0).then_some((&*tape, at)),
                     tape_replaces: left && engine.adds_fields(),
+                    is_changed: true,
+                    observed_ns,
                     ..*fields
                 };
                 if !left {
@@ -3475,7 +3771,6 @@ impl DirectBatchSession {
         let of = (rec.service_name, rec.severity_number, body.text);
         let (pii, cache) = (&*state.pii, &mut self.pii_cache);
         let fate = folds.fold(of, |sample| {
-            sample.scope.extend_from_slice(&folding.scope);
             cache.uncounted(|cache| {
                 let masking = Masking {
                     with: Some((pii, cache)).filter(|(pii, _)| pii.is_enabled()),
@@ -3519,11 +3814,6 @@ impl DirectBatchSession {
         } else {
             rec.service_name
         };
-        let sev_text = if rec.severity_text.is_empty() {
-            severity_num_to_text(rec.severity_number).as_bytes()
-        } else {
-            rec.severity_text
-        };
 
         let dests = if plan.is_per_batch_static {
             &plan.static_targets
@@ -3564,7 +3854,7 @@ impl DirectBatchSession {
                 target,
                 ts_ns,
                 rec.severity_number,
-                sev_text,
+                rec.severity_text,
                 svc,
                 body,
                 fields,
@@ -3590,7 +3880,7 @@ impl DirectBatchSession {
                     target,
                     ts_ns,
                     rec.severity_number,
-                    sev_text,
+                    rec.severity_text,
                     svc,
                     body,
                     fields,
@@ -3922,6 +4212,7 @@ impl<'a> HecEvent<'a> {
         let fields = LogFields {
             list: &list[..len],
             record: &self.fields,
+            scope: HEC_SCOPE,
             ..Default::default()
         };
         f(rec, &fields);
@@ -4039,6 +4330,7 @@ fn encode_splunk_hec_raw_into_session(
     let (list, len) = common.list();
     let fields = LogFields {
         list: &list[..len],
+        scope: HEC_SCOPE,
         ..Default::default()
     };
     let mut count = 0usize;
@@ -4130,7 +4422,7 @@ impl<'p> OneDestination<'p> {
             LogText::unmarked(&body),
             fields,
             Masking {
-                with: Some((self.pii, &mut self.cache)),
+                with: Some((self.pii, &mut self.cache)).filter(|(pii, _)| pii.is_enabled()),
                 body: false,
                 fields: true,
             },
@@ -4161,6 +4453,7 @@ pub fn encode_splunk_hec_direct_for_dest(
         let (list, len) = common.list();
         let fields = LogFields {
             list: &list[..len],
+            scope: HEC_SCOPE,
             ..Default::default()
         };
         for line in body.split(|&b| b == b'\n') {
@@ -4303,6 +4596,7 @@ mod tests {
     use crate::sources::http_intake::{decode_splunk_hec_events, decode_splunk_hec_raw};
     use crate::sources::syslog::encode_syslog_frame;
     use crate::wire::scan_export_logs_request;
+    use std::collections::HashMap;
 
     fn minimal_eligible_config() -> HallowConfig {
         let mut cfg = HallowConfig::default();
@@ -4329,7 +4623,7 @@ mod tests {
         let pipelines = Arc::new(PipelineEngine::compile(&cfg.pipelines).unwrap());
         let lookups = Arc::new(LookupRegistry::load(&cfg.lookups).unwrap());
         let folders = Arc::new(LogFolders::new(&cfg.logs, 1));
-        DirectLogState::build(cfg, pii, pipelines, lookups, router, &folders)
+        DirectLogState::build(cfg, pii, pipelines, lookups, router, None, &folders)
     }
 
     /// What the standard path sends for `payload`. Logs without a time, of which `has_time` tells,
@@ -4349,8 +4643,9 @@ mod tests {
         let (mut times, mut has_time) = (Vec::new(), has_time.iter());
         scan_export_logs_request(&logs, |log| {
             if has_time.next() == Some(&false) {
-                // The time comes first in a record, after one byte.
-                times.push(log.raw_log_record.as_ptr().addr() - start + 1);
+                // The time comes first in a record, after one byte, and when it was seen last.
+                let record = log.raw_log_record.as_ptr().addr() - start;
+                times.extend([record + 1, record + log.raw_log_record.len() - 8]);
             }
         })
         .unwrap();
@@ -4438,7 +4733,7 @@ mod tests {
     }
 
     #[test]
-    fn only_files_are_eligible_when_a_log_destination_is_otlp() {
+    fn eligibility_accepts_otlp_destinations_without_failover() {
         let mut cfg = minimal_eligible_config();
         cfg.destinations.destinations.push(DestinationConfig {
             name: "otlp_out".to_owned(),
@@ -4448,9 +4743,7 @@ mod tests {
             ..Default::default()
         });
         let decide = evaluate_direct_path_eligibility;
-        assert_eq!(decide(&cfg), DirectPathDecision::FilesOnly);
-        assert!(!decide(&cfg).is_active());
-        assert_eq!(decide(&cfg).reason(), "otlp_destination");
+        assert_eq!(decide(&cfg), DirectPathDecision::Active);
 
         let route = DestinationRouteConfig {
             name: "r1".to_owned(),
@@ -4461,8 +4754,6 @@ mod tests {
             final_route: true,
         };
         cfg.destinations.routes.push(route);
-        assert_eq!(decide(&cfg), DirectPathDecision::FilesOnly);
-        cfg.destinations.routes[0].targets = vec!["http_out".to_owned()];
         assert_eq!(decide(&cfg), DirectPathDecision::Active);
 
         cfg.destinations.routes[0].targets = vec!["otlp_out".to_owned()];
@@ -4518,13 +4809,6 @@ mod tests {
         assert_eq!(
             evaluate_direct_path_eligibility(&c),
             DirectPathDecision::Fallback("disabled_by_config")
-        );
-
-        let mut c = base.clone();
-        c.hot_export.enabled = true;
-        assert_eq!(
-            evaluate_direct_path_eligibility(&c),
-            DirectPathDecision::Fallback("hot_export_enabled")
         );
 
         let mut c = base.clone();
@@ -5152,6 +5436,7 @@ final_route = true
     }
 
     #[test]
+    #[allow(clippy::too_many_lines)]
     fn all_fields_match_the_standard_path() {
         const HEC: &[u8] = br#"{"time":1776000020,"host":"h@example.com","source":"/var/log/a","index":"main","event":"a","fields":{"user":"b@example.com","n":7,"x":{"y":[1,"c@example.com"]}}}
             {"time":1776000021,"fields":{"hallow_event_id":"id-1"},"event":{"k":"d@example.com"}}
@@ -5205,6 +5490,7 @@ final_route = true
                 (DestinationKind::Clickhouse, "", Some("fields")),
                 (DestinationKind::Clickhouse, "row_binary", None),
                 (DestinationKind::Clickhouse, "row_binary", Some("fields")),
+                (DestinationKind::OtlpHttp, "", None),
             ] {
                 let dest = DestinationConfig {
                     name: "out".to_owned(),
@@ -5221,10 +5507,15 @@ final_route = true
                     let text = |batch: &EncodedHttpBatch| {
                         String::from_utf8_lossy(&batch.body).into_owned()
                     };
-                    assert_eq!(text(&direct), text(&standard), "{what}");
-                    assert_eq!(direct.body, standard.body, "{what}");
                     assert_eq!(direct.uri, standard.uri, "{what}");
-                    let sent = text(&direct).replace("h@example.com", "");
+                    let sent = if kind == DestinationKind::OtlpHttp {
+                        assert_same_otlp_logs(&direct.body, &standard.body, &what)
+                    } else {
+                        assert_eq!(text(&direct), text(&standard), "{what}");
+                        assert_eq!(direct.body, standard.body, "{what}");
+                        text(&direct)
+                    };
+                    let sent = sent.replace("h@example.com", "");
                     assert_eq!(sent.contains("@example.com"), !pii_cfg.enabled, "{what}");
                     if pii_cfg.enabled {
                         // (as text and as hex digits)
@@ -5234,8 +5525,22 @@ final_route = true
                     }
                 };
 
+                let direct = encode_otlp_logs_direct_for_dest(&otlp, &pii, &dest, 5);
+                if kind == DestinationKind::OtlpHttp && !pii_cfg.enabled {
+                    // The records stay as they came, also with fields that do not exist yet.
+                    let records = |batch: &[u8]| {
+                        let mut records = Vec::new();
+                        scan_export_logs_request(batch, |log| {
+                            records.push(log.raw_log_record.to_vec());
+                        })
+                        .unwrap();
+                        records.sort_unstable();
+                        records
+                    };
+                    assert_eq!(records(&direct.as_ref().unwrap().body), records(&otlp));
+                }
                 check(
-                    encode_otlp_logs_direct_for_dest(&otlp, &pii, &dest, 5),
+                    direct,
                     encode_standard_path(otlp.clone(), &[], 0, &pii, &dest, 5),
                 );
                 check(
@@ -5290,6 +5595,117 @@ final_route = true
             let sent = session.flush_all(&state, &mut ready).sent;
             assert!((20..70).contains(&sent), "{sent}");
         }
+    }
+
+    #[test]
+    fn otlp_batches_have_each_group_of_logs_once() {
+        let mut cfg = minimal_eligible_config()
+            .destinations
+            .destinations
+            .remove(0);
+        cfg.kind = DestinationKind::OtlpHttp;
+        let target = DirectDestTarget::from_config(0, &cfg).unwrap();
+        let mut buffer = DirectDestBuffer::new(4096, None);
+        for (scope, name) in [
+            (FILES_SCOPE, "files"),
+            (SYSLOG_SCOPE, "syslog"),
+            (HEC_SCOPE, "splunk_hec"),
+        ] {
+            let mut encoded = Vec::new();
+            append_len_field(1, format!("hallow.source.{name}").as_bytes(), &mut encoded);
+            assert_eq!(scope, encoded);
+        }
+        let mut resources = [Vec::new(), Vec::new()];
+        append_attribute(RESOURCE_ATTRIBUTES, b"region", b"ca", &mut resources[1]);
+        let mut seed = 7u32;
+        for services in [1, 3, 40, 64, 5] {
+            let mut pushed = HashMap::<_, Vec<_>>::new();
+            for i in 0..2000 {
+                seed = seed.wrapping_mul(1_103_515_245).wrapping_add(12345);
+                let of = seed >> 16;
+                let service = format!("svc-{}", of % services / 2);
+                let resource = &resources[(of % services % 2) as usize];
+                let body = format!("log {i}{}", "x".repeat(i % 300));
+                let fields = LogFields {
+                    resource,
+                    scope: SYSLOG_SCOPE,
+                    ..Default::default()
+                };
+                buffer.append_encoded(
+                    &target,
+                    7,
+                    9,
+                    b"INFO",
+                    service.as_bytes(),
+                    LogText::unmarked(body.as_bytes()),
+                    &fields,
+                    Masking::default(),
+                );
+                let place = (service, !resource.is_empty());
+                pushed.entry(place).or_default().push(body);
+            }
+            let batch = buffer.finish(&target).unwrap().batch.body;
+            let (mut sent, mut order) = (HashMap::<_, Vec<_>>::new(), Vec::new());
+            scan_export_logs_request(&batch, |log| {
+                let text = |part: &[u8]| String::from_utf8(part.to_vec()).unwrap();
+                let mut has_region = false;
+                for_each_attribute(log.raw_resource, RESOURCE_ATTRIBUTES, |name, _| {
+                    has_region |= name == b"region";
+                });
+                assert_eq!(log.raw_scope, SYSLOG_SCOPE);
+                let place = (text(log.service_name), has_region);
+                if order.last() != Some(&place) {
+                    order.push(place.clone());
+                }
+                sent.entry(place).or_default().push(text(log.body));
+            })
+            .unwrap();
+            assert_eq!(sent, pushed);
+            assert_eq!(order.len(), pushed.len());
+        }
+    }
+
+    /// Both batches have the same logs with the same resources and scopes, and those of one resource
+    /// are in the same order. That of attributes may differ, and the standard path makes every
+    /// attribute a text when it masks. Returns all as text.
+    fn assert_same_otlp_logs(direct: &[u8], standard: &[u8], what: &str) -> String {
+        let logs = |batch: &[u8]| {
+            let mut logs = Vec::new();
+            scan_export_logs_request(batch, |log| {
+                let mut fields = Vec::new();
+                for (part, number) in [
+                    (log.raw_resource, RESOURCE_ATTRIBUTES),
+                    (log.raw_attributes, RECORD_ATTRIBUTES),
+                ] {
+                    for_each_attribute(part, number, |name, value| {
+                        let text = |part| String::from_utf8_lossy(part).into_owned();
+                        fields.push((number, text(name), text(&value_text(value))));
+                    });
+                }
+                fields.sort_by(|a, b| (a.0, &a.1).cmp(&(b.0, &b.1)));
+                let texts = [
+                    log.severity_text,
+                    log.service_name,
+                    log.body,
+                    log.trace_id,
+                    log.span_id,
+                    log.raw_scope,
+                ];
+                let texts = texts.map(|text| String::from_utf8_lossy(text).into_owned());
+                let times = (log.time_unix_nano, log.observed_time_unix_nano);
+                let of = (log.raw_resource.to_vec(), log.raw_scope.to_vec());
+                logs.push((of, (times, log.severity_number, texts, fields)));
+            })
+            .unwrap();
+            logs.sort_by(|a, b| a.0.cmp(&b.0));
+            logs
+        };
+        let (direct, standard) = (logs(direct), logs(standard));
+        for ((_, direct), (_, standard)) in direct.iter().zip(&standard) {
+            assert_eq!(direct, standard, "{what}");
+        }
+        assert_eq!(direct.len(), standard.len(), "{what}");
+        format!("{direct:?}")
     }
 
     #[test]
@@ -5380,7 +5796,7 @@ final_route = true
                     (DestinationKind::OtlpHttp, "", None, true, false),
                     (DestinationKind::OtlpHttp, "", None, true, true),
                 ] {
-                    let files_only = kind == DestinationKind::OtlpHttp;
+                    let is_otlp = kind == DestinationKind::OtlpHttp;
                     let dest = DestinationConfig {
                         name: "out".to_owned(),
                         kind,
@@ -5398,7 +5814,7 @@ final_route = true
                     let pii = Arc::new(PiiFirewall::compile(&cfg.pii).unwrap());
                     let router = Arc::new(DestinationRouter::spawn(&cfg.destinations).unwrap());
                     let state = state_for(&cfg, Arc::clone(&pii), router);
-                    assert!(state.takes_files() && state.is_active() != files_only);
+                    assert!(state.is_active());
                     let mut session = DirectBatchSession::new(&state);
                     let folder = LogFolders::new(&cfg.logs, 1);
                     let what = format!(
@@ -5416,8 +5832,21 @@ final_route = true
                         let mut folder = lock(folder);
                         folder.drain_all(&mut |log| framer.push(&log));
                         let batch = framer.take_batch();
-                        (batch.map(|(logs, _)| text(&encode(&logs))), folder.stats())
+                        (batch.map(|(logs, _)| encode(&logs)), folder.stats())
                     };
+
+                    let same =
+                        |direct: Option<&EncodedHttpBatch>, standard: Option<&EncodedHttpBatch>| {
+                            if let (true, Some(direct), Some(standard)) =
+                                (is_otlp, direct, standard)
+                            {
+                                assert_same_otlp_logs(&direct.body, &standard.body, &what);
+                            } else {
+                                assert_eq!(direct.map(text), standard.map(text), "{what}");
+                                let body = |batch: &EncodedHttpBatch| batch.body.clone();
+                                assert_eq!(direct.map(body), standard.map(body), "{what}");
+                            }
+                        };
 
                     let mut check = |standard: Bytes, push: &dyn Fn(&mut _, &mut _)| {
                         let mut ready = Vec::new();
@@ -5434,7 +5863,9 @@ final_route = true
                         let counts = session.flush_all(&state, &mut ready);
                         if let Some(folding) = &state.folding {
                             let direct = summaries(folding.folders.shard(0));
-                            assert_eq!(direct, summaries(folder.shard(0)), "{what}");
+                            let standard = summaries(folder.shard(0));
+                            assert_eq!(direct.1, standard.1, "{what}");
+                            same(direct.0.as_ref(), standard.0.as_ref());
                             folded_by_all += direct.1.logs_folded_suppressed;
                         }
                         let mut count = 0;
@@ -5445,9 +5876,7 @@ final_route = true
                         let Some(direct) = ready.pop().map(|item| item.batch) else {
                             return;
                         };
-                        let standard = encode(&logs);
-                        assert_eq!(text(&direct), text(&standard), "{what}");
-                        assert_eq!(direct.body, standard.body, "{what}");
+                        same(Some(&direct), Some(&encode(&logs)));
                         let masked = steps.ends_with(r#"{ type = "redact_pii" }"#)
                             && routes.matches("name").count() == 1;
                         if masks && (masked || routes.contains(r#""false""#)) {
@@ -5458,7 +5887,7 @@ final_route = true
                     // (OTLP texts are made valid UTF-8 only on the direct path, and there texts can be
                     // that before they get the id of a template)
                     let lines = LINES.map(|line| match line {
-                        line if (files_only || folds) && std::str::from_utf8(line).is_err() => b"",
+                        line if (is_otlp || folds) && std::str::from_utf8(line).is_err() => b"",
                         line => line,
                     });
                     let mut files = OtlpLogBatchEncoder::new("hallow.source.files");
@@ -5485,10 +5914,6 @@ final_route = true
                             }
                         },
                     );
-                    if files_only {
-                        continue;
-                    }
-
                     let mut syslog = OtlpLogBatchEncoder::new("hallow.source.syslog");
                     let mut tape = EventTape::default();
                     for line in lines.iter().filter(|line| !line.is_empty()) {

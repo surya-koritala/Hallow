@@ -765,6 +765,43 @@ impl PiiFirewall {
         }
     }
 
+    /// The masked OTLP `AnyValue` of a field, or nothing when it has to go. A list or map becomes one
+    /// text only when there is something to mask in its names and numbers.
+    pub(crate) fn mask_any<'a>(
+        &self,
+        key: &[u8],
+        value: &'a [u8],
+        cache: &mut PiiCache,
+    ) -> Option<Cow<'a, [u8]>> {
+        let mut end = 0;
+        let is_one = read_tag(value, &mut end)
+            .and_then(|(_, wire)| skip_field(value, &mut end, wire))
+            .is_ok()
+            && end == value.len();
+        if !is_one {
+            // More than one value, of which only the first one counts elsewhere.
+            let text = value_text(value);
+            let text = self.mask_field(key, &text, cache)?;
+            let mut first = Vec::with_capacity(text.len() + 8);
+            append_len_field(1, &text, &mut first);
+            return Some(Cow::Owned(first));
+        }
+        if is_number(value) {
+            return Some(Cow::Borrowed(value));
+        }
+        let inside = self.mask_inside(key, value, cache)?;
+        let masked = match self.mask_field(key, &value_text(&inside), cache)? {
+            Cow::Owned(text) => Some(text),
+            Cow::Borrowed(_) => None,
+        };
+        let Some(text) = masked else {
+            return Some(inside);
+        };
+        let mut value = Vec::with_capacity(text.len() + 8);
+        append_len_field(1, &text, &mut value);
+        Some(Cow::Owned(value))
+    }
+
     /// The masked text of a field, or nothing when it has to go.
     pub(crate) fn mask_value<'a>(
         &self,

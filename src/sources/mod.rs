@@ -999,31 +999,24 @@ pub(crate) async fn hand_over_direct_batches(
     tokio::pin!(give_up);
     let mut sent = 0;
     for item in ready.iter() {
-        let enqueue = state.destinations.enqueue_preencoded_backpressured(
-            item.dest_idx,
-            item.batch.clone(),
-            item.batch_uid,
-        );
         tokio::select! {
             biased;
-            _ = enqueue => sent += 1,
+            () = state.deliver(item.clone()) => sent += 1,
             () = &mut give_up => break,
         }
     }
     ready.drain(..sent);
 }
 
-/// Keep batches that were not handed over: in the WAL or dead letter store of their destination if
-/// it has one, and otherwise count them as dropped.
+/// Keep batches that were not handed over, see [`DirectLogState::persist`].
+///
+/// [`DirectLogState::persist`]: crate::direct_path::DirectLogState::persist
 pub(crate) async fn persist_direct_batches(
     ready: &mut Vec<crate::direct_path::ReadyDirectBatch>,
     state: &crate::direct_path::DirectLogState,
 ) {
     for item in ready.drain(..) {
-        state
-            .destinations
-            .persist_preencoded(item.dest_idx, item.batch, item.batch_uid)
-            .await;
+        state.persist(item).await;
     }
 }
 

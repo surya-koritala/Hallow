@@ -964,7 +964,7 @@ impl Shared {
             return None;
         }
         let state = Arc::clone(&ctx.state_rx.borrow());
-        state.takes_files().then_some(state)
+        state.is_active().then_some(state)
     }
 
     fn keeps_position(&self) -> bool {

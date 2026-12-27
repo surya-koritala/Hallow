@@ -1377,11 +1377,12 @@ impl ConfigReloader {
             Arc::clone(&next_transform.pipelines),
             Arc::clone(&next_transform.lookups),
             active_router,
+            self.exporter.logs(),
             &self.log_folders,
         ));
         self.metrics
             .direct_path_active
-            .store(u64::from(next_direct.takes_files()), Ordering::Relaxed);
+            .store(u64::from(next_direct.is_active()), Ordering::Relaxed);
         obslog::log_event(
             LogLevel::Info,
             "log_path_selected",
@@ -2500,11 +2501,12 @@ async fn start_with_config_path_inner(
         Arc::clone(&transform.pipelines),
         Arc::clone(&transform.lookups),
         Arc::clone(&destinations),
+        exporter_handle.logs(),
         &log_folders,
     ));
     metrics
         .direct_path_active
-        .store(u64::from(initial_direct.takes_files()), Ordering::Relaxed);
+        .store(u64::from(initial_direct.is_active()), Ordering::Relaxed);
     obslog::log_event(
         LogLevel::Info,
         "log_path_selected",

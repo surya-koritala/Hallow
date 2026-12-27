@@ -2,7 +2,7 @@
 #![allow(clippy::unwrap_used, clippy::too_many_lines)]
 
 use bytes::Bytes;
-use hallow::config::{ByteSize, HallowConfig};
+use hallow::config::{ByteSize, ExportProtocol, HallowConfig};
 use hallow::destinations::{
     DestinationConfig, DestinationKind, DestinationRouteConfig, DestinationsConfig,
 };
@@ -1489,6 +1489,96 @@ signals = ["logs"]
         }
         assert_eq!(metrics.logs_ingested.load(Ordering::Relaxed), received());
         sink.abort();
+    }
+}
+
+/// What `[hot_export]` sends of logs from two sources when the server stops right after the last
+/// one, as text, and last what a webhook for one of the services gets.
+async fn run_export_scenario(direct_path: bool, folds: bool, has_webhook: bool) -> Vec<String> {
+    const LOGS: usize = 600;
+    let collector = MockHttpSink::start().await;
+    let webhook = MockHttpSink::start().await;
+    let destinations = if has_webhook {
+        DestinationsConfig {
+            routes: vec![DestinationRouteConfig {
+                name: "one".to_owned(),
+                match_signal: "logs".to_owned(),
+                match_service: "svc-1".to_owned(),
+                targets: vec!["out".to_owned()],
+                pool_mode: "fanout".to_owned(),
+                final_route: true,
+            }],
+            ..to_one(one_webhook(&webhook))
+        }
+    } else {
+        DestinationsConfig::default()
+    };
+    let mut cfg = base_server_config(direct_path, destinations);
+    cfg.hot_export.enabled = true;
+    cfg.hot_export.endpoint = format!("http://{}", collector.addr);
+    cfg.hot_export.protocol = ExportProtocol::Http;
+    cfg.logs.enabled = folds;
+    let running = server::start(cfg).await.unwrap();
+    let metrics = Arc::clone(&running.metrics);
+    let is_direct = metrics.direct_path_active.load(Ordering::Relaxed) == 1;
+    assert_eq!(is_direct, direct_path);
+
+    let client: Client<HttpConnector, Full<Bytes>> =
+        Client::builder(TokioExecutor::new()).build(HttpConnector::new());
+    let url = format!("http://{}/v1/logs", running.http_addr);
+    let texts = (0..LOGS).map(|i| format!("order {i} by a{i}@example.com"));
+    let response = client.request(otlp_request(&url, texts)).await.unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    let addr = running.source_addrs.syslog_tcp.unwrap();
+    let mut syslog = TcpStream::connect(addr).await.unwrap();
+    for i in 0..LOGS {
+        let (service, id) = (i % 3, i % 7);
+        let line = format!(
+            "<134>1 2026-04-12T10:00:00Z h1 svc-{service} {id} - - job {i} of b{i}@example.com\n"
+        );
+        syslog.write_all(line.as_bytes()).await.unwrap();
+    }
+    let received = || running.source_metrics.syslog_events.load(Ordering::Relaxed);
+    wait_until("all syslog messages", || received() == LOGS as u64).await;
+    let stopped = tokio::time::timeout(Duration::from_secs(20), running.shutdown()).await;
+    assert!(stopped.is_ok(), "the exporter still waits for logs");
+    assert_eq!(
+        metrics.logs_ingested.load(Ordering::Relaxed),
+        2 * LOGS as u64
+    );
+
+    let mut exported = parse_otlp_records(&collector.take_bodies());
+    exported.sort();
+    let mut rows = parse_webhook_records(&webhook.take_bodies());
+    rows.sort();
+    collector.abort();
+    webhook.abort();
+    if !folds {
+        assert_eq!(exported.len(), 2 * LOGS);
+    }
+    if !folds && direct_path {
+        // (on the standard path the first log of a batch decides where all of them go)
+        assert_eq!(rows.len(), if has_webhook { LOGS / 3 } else { 0 });
+    }
+    exported.push(rows.concat());
+    exported
+}
+
+#[tokio::test]
+async fn hot_export_gets_the_same_logs_on_both_paths() {
+    for has_webhook in [false, true] {
+        for folds in [false, true] {
+            let mut direct = Box::pin(run_export_scenario(true, folds, has_webhook)).await;
+            assert!(!direct.concat().contains("@example.com"));
+            if folds {
+                assert!((2..200).contains(&direct.len()), "{direct:?}");
+                continue;
+            }
+            let mut standard = Box::pin(run_export_scenario(false, folds, has_webhook)).await;
+            direct.pop();
+            standard.pop();
+            assert_eq!(direct, standard);
+        }
     }
 }
 

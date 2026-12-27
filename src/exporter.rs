@@ -118,7 +118,67 @@ pub struct HotExporterHandle {
     destinations: Option<watch::Receiver<Arc<DestinationRouter>>>,
 }
 
+/// Hands logs to the exporter only, and does not keep it running.
+#[derive(Debug, Clone)]
+pub struct LogExporter {
+    queue: mpsc::WeakSender<QueuedExport>,
+    byte_budget: Arc<Semaphore>,
+    metrics: Arc<ExporterMetrics>,
+}
+
+impl LogExporter {
+    /// Queue an OTLP batch of `count` logs as soon as there is room. Returns `false` when the
+    /// exporter has stopped.
+    pub async fn send(&self, payload: Bytes, count: usize) -> bool {
+        let job = ExportJob {
+            kind: ExportKind::Logs,
+            payload,
+            item_count: count,
+        };
+        let queued = match self.queue.upgrade() {
+            Some(queue) => queue_logs(&queue, &self.byte_budget, job).await,
+            None => false,
+        };
+        if !queued {
+            self.count_dropped();
+        }
+        queued
+    }
+
+    /// Count a batch that could not be handed over.
+    pub fn count_dropped(&self) {
+        let dropped = &self.metrics.dropped_queue_full;
+        dropped.fetch_add(1, Ordering::Relaxed);
+    }
+}
+
+async fn queue_logs(
+    queue: &mpsc::Sender<QueuedExport>,
+    byte_budget: &Arc<Semaphore>,
+    job: ExportJob,
+) -> bool {
+    let cost = u32::try_from(job.payload.len().clamp(1, OUTBOUND_LOG_BYTE_BUDGET));
+    let room = Arc::clone(byte_budget).acquire_many_owned(cost.unwrap_or(u32::MAX));
+    let Ok(permit) = room.await else {
+        return false;
+    };
+    let job = QueuedExport {
+        job,
+        _permit: Some(permit),
+    };
+    queue.send(job).await.is_ok()
+}
+
 impl HotExporterHandle {
+    /// The part of the exporter that takes logs, if it is on.
+    pub fn logs(&self) -> Option<LogExporter> {
+        self.hot_enabled.then(|| LogExporter {
+            queue: self.logs_tx.downgrade(),
+            byte_budget: Arc::clone(&self.log_byte_budget),
+            metrics: Arc::clone(&self.metrics),
+        })
+    }
+
     /// Attach a static multi-destination isolated fan-out router.
     #[must_use]
     pub fn with_destinations(mut self, router: Arc<DestinationRouter>) -> Self {
@@ -257,36 +317,25 @@ impl HotExporterHandle {
         if !self.hot_enabled {
             return true;
         }
-        let (tx, permit) = match job.kind {
-            ExportKind::Traces => (&self.traces_tx, None),
-            ExportKind::Metrics => (&self.metrics_tx, None),
+        let queued = match job.kind {
             ExportKind::Logs | ExportKind::EncodedLogs => {
-                let cost = u32::try_from(job.payload.len().clamp(1, OUTBOUND_LOG_BYTE_BUDGET))
-                    .unwrap_or(u32::MAX);
-                let Ok(p) = Arc::clone(&self.log_byte_budget)
-                    .acquire_many_owned(cost)
-                    .await
-                else {
-                    return false;
+                queue_logs(&self.logs_tx, &self.log_byte_budget, job).await
+            }
+            ExportKind::Traces | ExportKind::Metrics => {
+                let tx = match job.kind {
+                    ExportKind::Traces => &self.traces_tx,
+                    _ => &self.metrics_tx,
                 };
-                (&self.logs_tx, Some(p))
+                let job = QueuedExport { job, _permit: None };
+                tx.send(job).await.is_ok()
             }
         };
-        if tx
-            .send(QueuedExport {
-                job,
-                _permit: permit,
-            })
-            .await
-            .is_ok()
-        {
-            true
-        } else {
+        if !queued {
             self.metrics
                 .dropped_queue_full
                 .fetch_add(1, Ordering::Relaxed);
-            false
         }
+        queued
     }
 
     /// Reference to shared atomic exporter metrics.

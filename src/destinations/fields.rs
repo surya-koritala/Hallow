@@ -2,7 +2,7 @@
 //! (host, file, pod, ...), what Hallow adds (`hallow.dedup.count`), and its trace.
 
 use super::{DestinationConfig, DestinationKind, utf8_lossy};
-use crate::direct_path::push_json_bytes_lossy;
+use crate::direct_path::{append_attribute, push_json_bytes_lossy};
 use crate::stateful::encode_ch_string;
 use crate::tape::{EventTape, FieldValue};
 use crate::wire::{
@@ -28,6 +28,12 @@ pub(crate) struct LogFields<'a> {
     pub tape_replaces: bool,
     /// An OTLP `Resource`, which is masked as a whole.
     pub resource: &'a [u8],
+    /// An OTLP `InstrumentationScope`, which only OTLP destinations get.
+    pub scope: &'a [u8],
+    /// The whole OTLP `LogRecord`, if the log came as one.
+    pub whole: &'a [u8],
+    /// A pipeline may have changed the log, so that `whole` is not what to send.
+    pub is_changed: bool,
     /// When the log was seen, for one without a time of its own.
     pub observed_ns: u64,
 }
@@ -166,8 +172,18 @@ impl<'a> LogFields<'a> {
             span_id: log.span_id,
             record: log.raw_attributes,
             resource: log.raw_resource,
+            scope: log.raw_scope,
+            whole: log.raw_log_record,
             observed_ns: log.observed_time_unix_nano,
             ..Default::default()
+        }
+    }
+
+    /// When the log was seen: at `time`, its own, unless it came as OTLP, which says so itself.
+    pub(crate) const fn observed_ns_of(&self, time: u64) -> u64 {
+        match self.observed_ns {
+            0 if self.whole.is_empty() => time,
+            seen => seen,
         }
     }
 
@@ -511,12 +527,15 @@ pub enum FieldsForm {
     Splunk { send: bool },
     /// A `Map(String, String)` at the end of a `RowBinary` row.
     Binary,
+    /// As the attributes of an OTLP `LogRecord`.
+    Otlp,
 }
 
 impl FieldsForm {
     pub fn of(cfg: &DestinationConfig) -> Self {
         let name = cfg.fields_name();
         match cfg.kind {
+            DestinationKind::OtlpHttp => Self::Otlp,
             DestinationKind::SplunkHec => Self::Splunk {
                 send: !name.is_empty(),
             },
@@ -565,6 +584,16 @@ impl FieldsForm {
                 encode_ch_string(&utf8_lossy(text), &mut to.members);
                 return;
             }
+            Self::Otlp => {
+                let (name, text) = (utf8_lossy(name), utf8_lossy(text));
+                append_attribute(
+                    RECORD_ATTRIBUTES,
+                    name.as_bytes(),
+                    text.as_bytes(),
+                    &mut to.members,
+                );
+                return;
+            }
         }
         to.members.push(b',');
         push_json_bytes_lossy(&mut to.members, name);
@@ -602,6 +631,7 @@ impl FieldsForm {
                 encode_varint(parts.iter().map(|part| part.count).sum(), out);
                 members(out);
             }
+            Self::Otlp => members(out),
         }
     }
 
@@ -629,6 +659,15 @@ impl FieldsText {
     #[inline]
     pub(crate) const fn is_empty(&self) -> bool {
         self.members.is_empty() && self.host.is_empty()
+    }
+
+    /// What is encoded so far.
+    pub(crate) fn members(&self) -> &[u8] {
+        &self.members
+    }
+
+    pub(crate) const fn members_mut(&mut self) -> &mut Vec<u8> {
+        &mut self.members
     }
 
     pub(crate) fn clear(&mut self) {
