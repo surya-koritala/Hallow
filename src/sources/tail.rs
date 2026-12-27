@@ -807,7 +807,7 @@ impl Reader {
 const STREAMS: [&str; 3] = ["", "stdout", "stderr"];
 
 /// The attributes of a file's logs as OTLP has them, for each of [`STREAMS`]. They are masked,
-/// unless there are pipelines: those want to see them as they are.
+/// unless something wants them as they are, such as pipelines.
 #[derive(Debug, Default)]
 struct EncodedAttributes {
     origin: Option<Arc<Origin>>,
@@ -819,7 +819,7 @@ impl EncodedAttributes {
         let mut cache = state.pii.new_cache();
         let mut out = Vec::with_capacity(384);
         for (key, value) in origin.attributes(stream) {
-            let value = if state.has_pipelines() {
+            let value = if state.takes_unmasked() {
                 Some(Cow::Borrowed(value))
             } else {
                 state.pii.mask_field(key, value, &mut cache)

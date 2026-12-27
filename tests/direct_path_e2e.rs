@@ -1,6 +1,7 @@
 #![forbid(unsafe_code)]
 #![allow(clippy::unwrap_used, clippy::too_many_lines)]
 
+use arrow_array::cast::AsArray;
 use bytes::Bytes;
 use hallow::config::{ByteSize, ExportProtocol, HallowConfig};
 use hallow::destinations::{
@@ -11,7 +12,8 @@ use hallow::server;
 use hallow::sources::{HttpIntakeConfig, OtlpLogBatchEncoder, SyslogSourceConfig};
 use hallow::stateful::decode_clickhouse_row_binary;
 use hallow::wire::{
-    read_len_delimited, read_tag, scan_export_logs_request, scan_kv_raw, skip_field,
+    append_len_field, read_len_delimited, read_tag, scan_export_logs_request, scan_kv_raw,
+    skip_field,
 };
 use http::{Method, Request, Response, StatusCode};
 use http_body_util::{BodyExt, Full};
@@ -21,6 +23,7 @@ use hyper_util::client::legacy::Client;
 use hyper_util::client::legacy::connect::HttpConnector;
 use hyper_util::rt::{TokioExecutor, TokioIo};
 use hyper_util::server::conn::auto::Builder as AutoServerBuilder;
+use parquet::arrow::arrow_reader::ParquetRecordBatchReaderBuilder;
 use std::convert::Infallible;
 use std::fmt::Write as _;
 use std::net::SocketAddr;
@@ -1579,6 +1582,122 @@ async fn hot_export_gets_the_same_logs_on_both_paths() {
             standard.pop();
             assert_eq!(direct, standard);
         }
+    }
+}
+
+fn parquet_files(dir: &Path, out: &mut Vec<PathBuf>) {
+    for entry in std::fs::read_dir(dir).unwrap() {
+        let path = entry.unwrap().path();
+        if path.is_dir() {
+            parquet_files(&path, out);
+        } else if path.extension().is_some_and(|end| end == "parquet") {
+            out.push(path);
+        }
+    }
+}
+
+/// The text column and the whole log of every row in the archive, as text.
+fn parse_archive(dir: &Path) -> Vec<String> {
+    let mut files = Vec::new();
+    parquet_files(dir, &mut files);
+    let mut out = Vec::new();
+    for file in files {
+        let file = std::fs::File::open(file).unwrap();
+        let reader = ParquetRecordBatchReaderBuilder::try_new(file).unwrap();
+        for batch in reader.build().unwrap() {
+            let batch = batch.unwrap();
+            let texts = batch.column_by_name("body").unwrap().as_string::<i32>();
+            let logs = batch.column_by_name("raw_otlp_log").unwrap();
+            for (text, log) in texts.iter().zip(logs.as_binary::<i32>()) {
+                let mut request = log.unwrap().to_vec();
+                for field in [2, 2, 1] {
+                    let mut outer = Vec::new();
+                    append_len_field(field, &request, &mut outer);
+                    request = outer;
+                }
+                let log = parse_otlp_records(&[("/v1/logs".to_owned(), request)]);
+                out.push(format!("{} in {}", text.unwrap(), log.concat()));
+            }
+        }
+    }
+    sorted_without_read_time(&out)
+}
+
+/// What the archive has of logs from three sources when the server stops right after the last one.
+/// With `drops`, a pipeline drops half of the others and the rest are folded.
+async fn run_archive_scenario(direct_path: bool, raw: bool, drops: bool) -> Vec<String> {
+    const LOGS: usize = 600;
+    let root = new_test_dir("direct-archive");
+    let paths = write_log_files(&root.join("logs"));
+    let sink = MockHttpSink::start().await;
+    let destinations = if drops {
+        to_one(one_webhook(&sink))
+    } else {
+        DestinationsConfig::default()
+    };
+    let mut cfg = files_config(direct_path, destinations, &paths);
+    cfg.cold_tap.enabled = true;
+    cfg.cold_tap.destination = format!("file://{}", root.join("archive").display());
+    cfg.cold_tap.archive_raw = raw;
+    cfg.cold_tap.max_rows = 250;
+    if drops {
+        cfg.logs.enabled = true;
+        cfg.pipelines = toml::from_str(
+            r#"enabled = true
+            routes = [{ name = "r", filter = 'body contains "order"', pipeline = "p" }]
+            pipelines = [{ name = "p", steps = [{ type = "drop_event" }] }]"#,
+        )
+        .unwrap();
+    }
+    let running = server::start(cfg).await.unwrap();
+    let metrics = Arc::clone(&running.metrics);
+    let is_direct = metrics.direct_path_active.load(Ordering::Relaxed) == 1;
+    assert_eq!(is_direct, direct_path);
+
+    let client: Client<HttpConnector, Full<Bytes>> =
+        Client::builder(TokioExecutor::new()).build(HttpConnector::new());
+    let url = format!("http://{}/v1/logs", running.http_addr);
+    let texts = (0..LOGS).map(|i| format!("order {i} by a{i}@example.com"));
+    let response = client.request(otlp_request(&url, texts)).await.unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    let addr = running.source_addrs.syslog_tcp.unwrap();
+    let mut syslog = TcpStream::connect(addr).await.unwrap();
+    for i in 0..LOGS {
+        let line = format!("<134>1 2026-04-12T10:00:00Z h1 app {i} - - job of b{i}@example.com\n");
+        syslog.write_all(line.as_bytes()).await.unwrap();
+    }
+    let received = || metrics.logs_ingested.load(Ordering::Relaxed);
+    let sources = Arc::clone(&running.source_metrics);
+    let events = || sources.syslog_events.load(Ordering::Relaxed);
+    wait_until("all syslog messages", || events() == LOGS as u64).await;
+    wait_until("the files", || {
+        running.cold_metrics.logs_written.load(Ordering::Relaxed) > 0 && received() > 0
+    })
+    .await;
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    let archive = Arc::clone(&running.cold_metrics);
+    running.shutdown().await;
+    let archived = parse_archive(&root.join("archive"));
+    let written = archive.logs_written.load(Ordering::Relaxed);
+    assert_eq!(written, archived.len() as u64);
+    assert_eq!(archive.dropped_events.load(Ordering::Relaxed), 0);
+    assert_eq!(archived.len(), 2 * LOGS + 20);
+    assert!(archive.log_files_written.load(Ordering::Relaxed) >= 3);
+    sink.abort();
+    let _ = std::fs::remove_dir_all(&root);
+    archived
+}
+
+#[tokio::test]
+async fn the_archive_has_the_same_logs_on_both_paths() {
+    for raw in [false, true] {
+        let direct = Box::pin(run_archive_scenario(true, raw, false)).await;
+        assert_eq!(direct.concat().contains("@example.com"), raw);
+        let standard = Box::pin(run_archive_scenario(false, raw, false)).await;
+        assert_eq!(direct, standard, "{raw}");
+        // Neither pipelines nor folding change what is in the archive.
+        let direct_too = Box::pin(run_archive_scenario(true, raw, true)).await;
+        assert_eq!(direct, direct_too, "{raw}");
     }
 }
 

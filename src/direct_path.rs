@@ -84,6 +84,7 @@
 //!   `splunk_hec_ack_*`, `auth_*`, `extra_headers`.
 
 use crate::byte_marks::{AT_SIGN, ByteMarks, SEPARATOR, SPECIAL};
+use crate::cold::LogArchive;
 use crate::config::HallowConfig;
 use crate::control::preview::LiveCaptureHub;
 use crate::destinations::fields::{
@@ -340,18 +341,15 @@ pub fn evaluate_direct_path_eligibility(cfg: &HallowConfig) -> DirectPathDecisio
     if !cfg.logs.direct_path {
         return DirectPathDecision::Fallback("disabled_by_config");
     }
-    if cfg.cold_tap.enabled {
-        return DirectPathDecision::Fallback("cold_tap_enabled");
-    }
     if cfg.pipelines.enabled && !cfg.pipelines.routes.is_empty() && cfg.pipelines.keeps_state() {
         return DirectPathDecision::Fallback("pipeline_keeps_state");
     }
     if cfg.pii.enabled && !cfg.pii.custom_rules.is_empty() {
         return DirectPathDecision::Fallback("pii_custom_rules");
     }
-    // (`[hot_export]` gets all logs, whatever the destinations are)
+    // (`[hot_export]` and the archive get all logs, whatever the destinations are)
     let without_destinations = |reason| {
-        if cfg.hot_export.enabled {
+        if cfg.hot_export.enabled || cfg.cold_tap.enabled {
             DirectPathDecision::Active
         } else {
             DirectPathDecision::Fallback(reason)
@@ -564,6 +562,11 @@ impl DirectDestTarget {
         })
     }
 
+    /// What the archive gets, as if it were destination `dest_idx`.
+    fn archive(dest_idx: usize) -> Self {
+        Self::exporter(dest_idx, usize::MAX)
+    }
+
     /// What `[hot_export]` gets, as if it were destination `dest_idx`.
     fn exporter(dest_idx: usize, batch_max_records: usize) -> Self {
         let none = String::new;
@@ -637,12 +640,14 @@ pub struct DirectRoutingPlan {
     is_per_batch_static: bool,
     /// The target for `[hot_export]`, which comes after those of the router and gets all logs.
     exporter: Option<usize>,
+    /// The target for the archive, which gets all logs before the pipelines and folding.
+    archive: Option<usize>,
 }
 
 impl DirectRoutingPlan {
-    fn compile(cfg: &HallowConfig, router: &DestinationRouter, exports: bool) -> Option<Self> {
+    fn compile(cfg: &HallowConfig, router: &DestinationRouter, taps: &LogTaps) -> Option<Self> {
         let dest_count = router.dest_count();
-        let mut targets = Vec::with_capacity(dest_count + 1);
+        let mut targets = Vec::with_capacity(dest_count + 2);
         for idx in 0..dest_count {
             let dcfg = router.dest_config(idx)?;
             if dcfg.accepts_signal(DestSignal::Logs) {
@@ -652,19 +657,20 @@ impl DirectRoutingPlan {
             }
         }
 
-        let exporter = exports.then_some(dest_count);
+        let exporter = taps.exporter.is_some().then_some(dest_count);
         if exporter.is_some() {
             let batch_max = cfg.logs.batch_max_records;
             targets.push(Some(DirectDestTarget::exporter(dest_count, batch_max)));
         }
+        let every_target: Vec<usize> = (0..targets.len())
+            .filter(|&idx| targets[idx].is_some())
+            .collect();
+        let archive = taps.archive.is_some().then_some(targets.len());
+        targets.extend(archive.map(|idx| Some(DirectDestTarget::archive(idx))));
 
         if cfg.destinations.routes.is_empty() || dest_count == 0 {
-            let static_targets: Vec<usize> = targets
-                .iter()
-                .enumerate()
-                .filter_map(|(idx, slot)| slot.as_ref().map(|_| idx))
-                .collect();
-            if static_targets.is_empty() {
+            let static_targets = every_target;
+            if static_targets.is_empty() && archive.is_none() {
                 return None;
             }
             return Some(Self {
@@ -673,6 +679,7 @@ impl DirectRoutingPlan {
                 static_targets,
                 is_per_batch_static: true,
                 exporter,
+                archive,
             });
         }
 
@@ -731,6 +738,7 @@ impl DirectRoutingPlan {
             static_targets,
             is_per_batch_static,
             exporter,
+            archive,
         })
     }
 
@@ -771,6 +779,15 @@ impl DirectRoutingPlan {
     }
 }
 
+/// What gets all logs, whatever the routes are.
+#[derive(Debug, Clone, Default)]
+pub struct LogTaps {
+    /// `[hot_export]`
+    pub exporter: Option<LogExporter>,
+    /// `[cold_tap]`
+    pub archive: Option<LogArchive>,
+}
+
 /// Immutable snapshot of direct-path runtime state swapped atomically on startup and live reload.
 #[derive(Debug)]
 pub struct DirectLogState {
@@ -778,7 +795,7 @@ pub struct DirectLogState {
     pub pii: Arc<PiiFirewall>,
     pub destinations: Arc<DestinationRouter>,
     pub plan: Option<DirectRoutingPlan>,
-    exporter: Option<LogExporter>,
+    taps: LogTaps,
     pipelines: Option<LogPipelines>,
     folding: Option<LogFolding>,
 }
@@ -930,20 +947,20 @@ impl LogPipelines {
 
 impl DirectLogState {
     /// Build a live direct-path snapshot from a validated configuration, compiled PII firewall,
-    /// live destination router, and the exporter for `[hot_export]`.
+    /// live destination router, and what else gets logs.
     pub fn build(
         cfg: &HallowConfig,
         pii: Arc<PiiFirewall>,
         pipelines: Arc<PipelineEngine>,
         lookups: Arc<LookupRegistry>,
         destinations: Arc<DestinationRouter>,
-        exporter: Option<LogExporter>,
+        taps: LogTaps,
         folders: &Arc<LogFolders>,
     ) -> Self {
         let decision = evaluate_direct_path_eligibility(cfg);
         let eligible = !matches!(decision, DirectPathDecision::Fallback(_));
         let plan = eligible
-            .then(|| DirectRoutingPlan::compile(cfg, &destinations, exporter.is_some()))
+            .then(|| DirectRoutingPlan::compile(cfg, &destinations, &taps))
             .flatten();
         let effective_decision = if eligible && plan.is_none() {
             DirectPathDecision::Fallback("no_active_log_plan")
@@ -955,7 +972,7 @@ impl DirectLogState {
             pii,
             destinations,
             plan,
-            exporter,
+            taps,
             pipelines: pipelines.is_enabled().then(|| LogPipelines {
                 leaves_syslog: SyslogHeader::names()
                     .iter()
@@ -971,9 +988,13 @@ impl DirectLogState {
         }
     }
 
-    /// Whether logs go through pipelines, which take logs that are not masked yet.
-    pub(crate) const fn has_pipelines(&self) -> bool {
-        self.pipelines.is_some()
+    /// Whether something takes logs that are not masked yet.
+    pub(crate) const fn takes_unmasked(&self) -> bool {
+        self.pipelines.is_some() || self.archives_raw()
+    }
+
+    const fn archives_raw(&self) -> bool {
+        matches!(&self.taps.archive, Some(archive) if archive.is_raw())
     }
 
     /// Returns `true` when the direct path is active and has a compiled routing plan.
@@ -984,7 +1005,7 @@ impl DirectLogState {
 
     /// Whether more than the time, severity, service and text of a log is of use.
     pub(crate) fn wants_fields(&self) -> bool {
-        self.has_pipelines()
+        self.pipelines.is_some()
             || self.plan.as_ref().is_some_and(|plan| {
                 let mut targets = plan.targets.iter().flatten();
                 targets.any(|target| target.fields.is_on())
@@ -994,14 +1015,22 @@ impl DirectLogState {
     /// The exporter, if `batch` is for it.
     fn exporter_for(&self, batch: &ReadyDirectBatch) -> Option<&LogExporter> {
         let is_for_it = self.plan.as_ref()?.exporter == Some(batch.dest_idx);
-        self.exporter.as_ref().filter(|_| is_for_it)
+        self.taps.exporter.as_ref().filter(|_| is_for_it)
+    }
+
+    /// The archive, if `batch` is for it.
+    fn archive_for(&self, batch: &ReadyDirectBatch) -> Option<&LogArchive> {
+        let is_for_it = self.plan.as_ref()?.archive == Some(batch.dest_idx);
+        self.taps.archive.as_ref().filter(|_| is_for_it)
     }
 
     /// Hand `batch` to its destination as soon as that has room.
     pub(crate) async fn deliver(&self, batch: ReadyDirectBatch) {
+        let count = batch.batch.event_count;
         if let Some(exporter) = self.exporter_for(&batch) {
-            let count = batch.batch.event_count;
             exporter.send(batch.batch.body, count).await;
+        } else if let Some(archive) = self.archive_for(&batch) {
+            archive.send(batch.batch.body, count).await;
         } else {
             self.destinations
                 .enqueue_preencoded_backpressured(batch.dest_idx, batch.batch, batch.batch_uid)
@@ -1014,6 +1043,8 @@ impl DirectLogState {
     pub(crate) async fn persist(&self, batch: ReadyDirectBatch) {
         if let Some(exporter) = self.exporter_for(&batch) {
             exporter.count_dropped();
+        } else if let Some(archive) = self.archive_for(&batch) {
+            archive.send_now(batch.batch.body, batch.batch.event_count);
         } else {
             self.destinations
                 .persist_preencoded(batch.dest_idx, batch.batch, batch.batch_uid)
@@ -1108,12 +1139,18 @@ impl DirectLogContext {
         let encoded: usize = ready.iter().map(|item| item.batch.body.len()).sum();
         let more = encoded.min(self.max_ingest_bytes).saturating_sub(size);
         let more = (more > 0).then(|| self.room(more));
-        let full = request.format != RequestFormat::Otlp
-            && ready.iter().any(|item| {
-                state
-                    .destinations
-                    .is_wal_full_for_dest(item.dest_idx, item.batch.body.len())
-            });
+        let full = ready.iter().any(|item| {
+            let bytes = item.batch.body.len();
+            match state.archive_for(item) {
+                Some(archive) => archive.would_refuse(bytes),
+                None => {
+                    request.format != RequestFormat::Otlp
+                        && state
+                            .destinations
+                            .is_wal_full_for_dest(item.dest_idx, bytes)
+                }
+            }
+        });
         if full || matches!(more, Some(None)) {
             self.count_request(false);
             return HecDirectOutcome::Backpressure;
@@ -3049,6 +3086,17 @@ impl DirectDestBuffer {
         self.rows += 1;
     }
 
+    #[inline]
+    fn finish_if_full(
+        &mut self,
+        target: &DirectDestTarget,
+        source_max_rows: usize,
+    ) -> Option<ReadyDirectBatch> {
+        let len = self.buf.len() + self.otlp.extra();
+        let is_full = self.rows >= target.max_rows.min(source_max_rows.max(1));
+        (is_full || len >= target.max_bytes).then(|| self.finish(target))?
+    }
+
     fn finish(&mut self, target: &DirectDestTarget) -> Option<ReadyDirectBatch> {
         if self.rows == 0 {
             return None;
@@ -3528,6 +3576,8 @@ pub struct DirectBatchSession {
     output_pool: Option<Arc<BufferPool>>,
     pii_cache: PiiCache,
     masked: Vec<u8>,
+    /// The text for the archive, if something in it was masked.
+    archived: Vec<u8>,
     /// Reads the structured data of syslog messages.
     tape: Option<EventTape>,
     day_cache: DayCache,
@@ -3573,6 +3623,7 @@ impl DirectBatchSession {
             output_pool,
             pii_cache: state.pii.new_cache(),
             masked: Vec::new(),
+            archived: Vec::new(),
             tape: None,
             day_cache: DayCache::default(),
             route_scratch: Vec::with_capacity(8),
@@ -3698,7 +3749,7 @@ impl DirectBatchSession {
             scope: FILES_SCOPE,
             ..Default::default()
         };
-        let mask_fields = state.has_pipelines();
+        let mask_fields = state.takes_unmasked();
         self.push_with_body(&rec, body, &fields, mask_fields, state, usize::MAX, ready);
     }
 
@@ -3720,10 +3771,28 @@ impl DirectBatchSession {
             return;
         };
         self.counts.received += 1;
-        let unmasked = Unmasked {
+        let mut unmasked = Unmasked {
             body: true,
             fields: mask_fields,
         };
+        let mut body = body;
+        let mut masked = Vec::new();
+        if let Some(archive) = plan.archive.and_then(|at| plan.target(at)) {
+            masked = std::mem::take(&mut self.archived);
+            let archived = self.archive(
+                rec,
+                body,
+                fields,
+                mask_fields,
+                state,
+                archive,
+                &mut masked,
+                ready,
+            );
+            if state.pipelines.is_none() && !state.archives_raw() {
+                (body, unmasked.body) = (archived, false);
+            }
+        }
         if let Some(pipelines) = &state.pipelines {
             let max = source_max_rows;
             self.push_through(
@@ -3741,6 +3810,56 @@ impl DirectBatchSession {
                 ready,
             );
         }
+        if plan.archive.is_some() {
+            self.archived = masked;
+        }
+    }
+
+    /// Encode a log for the archive as it came, and masked unless the archive wants it raw. Returns
+    /// the text it got, which is in `masked` if something in it was masked.
+    #[inline(never)]
+    #[allow(clippy::too_many_arguments)]
+    fn archive<'a>(
+        &mut self,
+        rec: &DirectLogRecord<'_>,
+        body: LogText<'a>,
+        fields: &LogFields<'_>,
+        mask_fields: bool,
+        state: &DirectLogState,
+        target: &DirectDestTarget,
+        masked: &'a mut Vec<u8>,
+        ready: &mut Vec<ReadyDirectBatch>,
+    ) -> LogText<'a> {
+        let pii = Some(&*state.pii).filter(|pii| pii.is_enabled() && !state.archives_raw());
+        let body = match pii {
+            Some(pii) => mask_first(body, pii, &mut self.pii_cache, masked),
+            None => body,
+        };
+        let Some(buffer) = self.buffers.get_mut(target.dest_idx) else {
+            return body;
+        };
+        self.pii_cache.uncounted(|cache| {
+            let masking = Masking {
+                with: pii.map(|pii| (pii, cache)),
+                body: false,
+                fields: mask_fields,
+            };
+            buffer.append_encoded(
+                target,
+                match rec.timestamp_ns {
+                    0 => fields.observed_ns,
+                    time => time,
+                },
+                rec.severity_number,
+                rec.severity_text,
+                rec.service_name,
+                body,
+                fields,
+                masking,
+            );
+        });
+        ready.extend(buffer.finish_if_full(target, usize::MAX));
+        body
     }
 
     /// Run the pipelines on a log and encode what comes out.
@@ -4018,13 +4137,7 @@ impl DirectBatchSession {
                 );
             }
 
-            let row_cap = target.max_rows.min(source_max_rows.max(1));
-            let len = dbuf.buf.len() + dbuf.otlp.extra();
-            if (dbuf.rows >= row_cap || len >= target.max_bytes)
-                && let Some(batch) = dbuf.finish(target)
-            {
-                ready.push(batch);
-            }
+            ready.extend(dbuf.finish_if_full(target, source_max_rows));
         }
         self.masked = masked;
     }
@@ -4763,7 +4876,8 @@ mod tests {
         let pipelines = Arc::new(PipelineEngine::compile(&cfg.pipelines).unwrap());
         let lookups = Arc::new(LookupRegistry::load(&cfg.lookups).unwrap());
         let folders = Arc::new(LogFolders::new(&cfg.logs, 1));
-        DirectLogState::build(cfg, pii, pipelines, lookups, router, None, &folders)
+        let taps = LogTaps::default();
+        DirectLogState::build(cfg, pii, pipelines, lookups, router, taps, &folders)
     }
 
     /// What the standard path sends for `payload`. Logs without a time, of which `has_time` tells,
@@ -4952,13 +5066,6 @@ mod tests {
         );
 
         let mut c = base.clone();
-        c.cold_tap.enabled = true;
-        assert_eq!(
-            evaluate_direct_path_eligibility(&c),
-            DirectPathDecision::Fallback("cold_tap_enabled")
-        );
-
-        let mut c = base.clone();
         c.pii.enabled = true;
         c.pii.custom_rules.push(CustomPiiRule {
             name: "secret".to_owned(),
@@ -4978,6 +5085,8 @@ mod tests {
             evaluate_direct_path_eligibility(&c),
             DirectPathDecision::Fallback("destinations_disabled")
         );
+        c.cold_tap.enabled = true;
+        assert!(evaluate_direct_path_eligibility(&c).is_active());
 
         let mut c = base.clone();
         c.destinations.destinations[0].kind = DestinationKind::Clickhouse;

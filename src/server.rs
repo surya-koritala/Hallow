@@ -5,7 +5,8 @@ use crate::arena::{ArenaStats, KeptSpan, TraceArena, hash_trace_id};
 use crate::cardinality::CardinalityFirewall;
 use crate::cluster::{ClusterMetrics, FORWARDED_HEADER, PeerMesh, PeerMeshTasks, RouteDecision};
 use crate::cold::{
-    ColdTapHandle, ColdTapMetrics, spawn_cold_tap_with_pii, spawn_cold_tap_with_store_and_pii,
+    ColdTapHandle, ColdTapMetrics, LogArchive, spawn_cold_tap_with_pii,
+    spawn_cold_tap_with_store_and_pii,
 };
 use crate::config::{
     ArenaConfig, ByteSize, HallowConfig, LogLevel, LogsConfig, RedMetricsConfig, SamplingConfig,
@@ -20,7 +21,7 @@ use crate::control::{ControlBody, json_error, ui_assets};
 use crate::destinations::fields::{for_each_resource_field, value_text};
 use crate::destinations::{DestinationRouter, DestinationsMetrics, push_json_str};
 use crate::direct_path::{
-    DirectBufferPools, DirectLogContext, DirectLogState, dispatch_otlp_logs_direct,
+    DirectBufferPools, DirectLogContext, DirectLogState, LogTaps, dispatch_otlp_logs_direct,
 };
 use crate::exporter::{
     ExportJob, ExportKind, ExporterMetrics, HotExporterHandle, try_spawn_hot_exporter,
@@ -988,6 +989,7 @@ pub struct ConfigReloader {
     grpc_tls: ReloadableServerTls,
     http_tls: ReloadableServerTls,
     exporter: HotExporterHandle,
+    archive: Option<LogArchive>,
     peer_mesh: Arc<PeerMesh>,
     metrics: Arc<RuntimeMetrics>,
 }
@@ -1377,7 +1379,10 @@ impl ConfigReloader {
             Arc::clone(&next_transform.pipelines),
             Arc::clone(&next_transform.lookups),
             active_router,
-            self.exporter.logs(),
+            LogTaps {
+                exporter: self.exporter.logs(),
+                archive: self.archive.clone(),
+            },
             &self.log_folders,
         ));
         self.metrics
@@ -1680,6 +1685,8 @@ pub struct RunningServer {
     engine_threads: Vec<std::thread::JoinHandle<()>>,
     log_tasks: Vec<JoinHandle<()>>,
     exporter_task: Option<JoinHandle<()>>,
+    /// Keeps the archive open until all logs are in it.
+    cold_tap: Option<ColdTapHandle>,
     cold_task: Option<JoinHandle<()>>,
 }
 
@@ -1772,6 +1779,7 @@ impl RunningServer {
         let final_dests = Arc::clone(&*self.destinations_rx.borrow());
         final_dests.shutdown().await;
         let _ = tokio::time::timeout(MAX_HANDOVER, self.direct.all_delivered()).await;
+        self.cold_tap = None;
         if let Some(cold) = self.cold_task.take() {
             let _ = cold.await;
         }
@@ -2501,7 +2509,10 @@ async fn start_with_config_path_inner(
         Arc::clone(&transform.pipelines),
         Arc::clone(&transform.lookups),
         Arc::clone(&destinations),
-        exporter_handle.logs(),
+        LogTaps {
+            exporter: exporter_handle.logs(),
+            archive: cold_handle.as_ref().map(ColdTapHandle::logs),
+        },
         &log_folders,
     ));
     metrics
@@ -2554,6 +2565,7 @@ async fn start_with_config_path_inner(
         grpc_tls: grpc_tls.clone(),
         http_tls: http_tls.clone(),
         exporter: exporter_handle.clone(),
+        archive: cold_handle.as_ref().map(ColdTapHandle::logs),
         peer_mesh: Arc::clone(&peer_mesh),
         metrics: Arc::clone(&metrics),
     });
@@ -2563,7 +2575,7 @@ async fn start_with_config_path_inner(
         ingest_tx,
         log_ingest_tx,
         exporter_handle.clone(),
-        cold_handle,
+        cold_handle.clone(),
         Arc::clone(&cardinality),
         transform_rx.clone(),
         Arc::clone(&peer_mesh),
@@ -2658,6 +2670,7 @@ async fn start_with_config_path_inner(
         engine_threads,
         log_tasks,
         exporter_task: Some(exporter_task),
+        cold_tap: cold_handle,
         cold_task,
     })
 }
