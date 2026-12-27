@@ -20,6 +20,8 @@ pub mod syslog;
 pub mod tail;
 pub mod wire_protocols;
 
+use crate::destinations::fields::LogFields;
+use crate::direct_path::DirectLogRecord;
 use crate::wire::{append_len_field, encode_varint};
 use bytes::Bytes;
 use flate2::read::MultiGzDecoder;
@@ -1288,6 +1290,29 @@ impl OtlpLogBatchEncoder {
         body: &[u8],
         attrs: &[(&[u8], &[u8])],
     ) {
+        let rec = DirectLogRecord {
+            timestamp_ns,
+            severity_number,
+            severity_text,
+            service_name: service,
+            body,
+        };
+        let fields = LogFields {
+            list: attrs,
+            ..Default::default()
+        };
+        self.push_direct(&rec, &fields);
+    }
+
+    /// Append a log with the `list` and the attributes in the `record` of its `fields`.
+    pub(crate) fn push_direct(&mut self, rec: &DirectLogRecord<'_>, fields: &LogFields<'_>) {
+        let &DirectLogRecord {
+            timestamp_ns,
+            severity_number,
+            severity_text,
+            service_name: service,
+            body,
+        } = rec;
         let svc = if service.is_empty() {
             b"unknown".as_slice()
         } else {
@@ -1316,7 +1341,7 @@ impl OtlpLogBatchEncoder {
         self.tmp_any.clear();
         append_len_field(1, body, &mut self.tmp_any);
         append_len_field(5, &self.tmp_any, &mut self.rec_buf);
-        for &(k, v) in attrs {
+        for &(k, v) in fields.list {
             if !k.is_empty() {
                 append_kv_str_buf(
                     6,
@@ -1328,6 +1353,7 @@ impl OtlpLogBatchEncoder {
                 );
             }
         }
+        self.rec_buf.extend_from_slice(fields.record);
         encode_varint((11u64 << 3) | u64::from(WIRE_I64), &mut self.rec_buf);
         self.rec_buf.extend_from_slice(&ts.to_le_bytes());
 

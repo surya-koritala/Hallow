@@ -1,0 +1,453 @@
+//! The fields of a log besides its time, severity, service and text: what its source knows about it
+//! (host, file, pod, ...), what Hallow adds (`hallow.dedup.count`), and its trace.
+
+use super::{DestinationConfig, DestinationKind, utf8_lossy};
+use crate::direct_path::push_json_bytes_lossy;
+use crate::stateful::encode_ch_string;
+use crate::wire::{
+    LogRecordView, encode_varint, read_fixed64, read_len_delimited, read_tag, read_varint,
+    skip_field,
+};
+use std::borrow::Cow;
+use std::io::Write as _;
+
+/// The fields of one log. Those that come first win over later ones with the same name.
+#[derive(Debug, Clone, Copy, Default)]
+pub(crate) struct LogFields<'a> {
+    pub trace_id: &'a [u8],
+    pub span_id: &'a [u8],
+    /// Names and texts that the source has at hand.
+    pub list: &'a [(&'a [u8], &'a [u8])],
+    pub syslog: Option<SyslogNumbers>,
+    /// An OTLP `LogRecord`, or only its attributes.
+    pub record: &'a [u8],
+    /// An OTLP `Resource`.
+    pub resource: &'a [u8],
+}
+
+/// The numbers in the header of a syslog message.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub(crate) struct SyslogNumbers {
+    pub priority: u8,
+    /// Only RFC 5424 has one.
+    pub version: Option<u8>,
+}
+
+impl SyslogNumbers {
+    pub(crate) fn for_each(self, mut f: impl FnMut(&'static [u8], &[u8])) {
+        let numbers = [
+            (b"syslog.priority".as_slice(), Some(self.priority)),
+            (b"syslog.facility", Some(self.priority >> 3)),
+            (b"syslog.severity", Some(self.priority & 7)),
+            (b"syslog.version", self.version),
+        ];
+        for (name, number) in numbers {
+            if let Some(number) = number {
+                f(name, number.to_string().as_bytes());
+            }
+        }
+    }
+}
+
+/// The number of the attributes in a `LogRecord` and in a `Resource`.
+pub(crate) const RECORD_ATTRIBUTES: u32 = 6;
+const RESOURCE_ATTRIBUTES: u32 = 1;
+
+impl<'a> LogFields<'a> {
+    pub(crate) fn of(log: &LogRecordView<'a>) -> Self {
+        Self {
+            trace_id: log.trace_id,
+            span_id: log.span_id,
+            record: log.raw_attributes,
+            resource: log.raw_resource,
+            ..Default::default()
+        }
+    }
+
+    /// Call `f` with the name and the text of each field, and whether it can hold anything personal.
+    pub(crate) fn for_each(&self, mut f: impl FnMut(&[u8], &[u8], bool)) {
+        self.for_each_id(|name, id| f(name, id, false));
+        for (name, text) in self.list {
+            f(name, text, true);
+        }
+        if let Some(numbers) = self.syslog {
+            numbers.for_each(|name, text| f(name, text, false));
+        }
+        for_each_attribute(self.record, RECORD_ATTRIBUTES, |name, value| {
+            if !self.has_id(name) {
+                f(name, &value_text(value), !is_number(value));
+            }
+        });
+        for_each_resource_attribute(self.resource, |name, value| {
+            if !self.has_id(name) && !self.has_own(name) {
+                f(name, &value_text(value), !is_number(value));
+            }
+        });
+    }
+
+    #[inline]
+    pub(crate) fn for_each_id(&self, mut f: impl FnMut(&'static [u8], &[u8])) {
+        for (name, id) in [
+            (b"trace_id".as_slice(), self.trace_id),
+            (b"span_id", self.span_id),
+        ] {
+            if is_id(id) {
+                f(name, &hex(id));
+            }
+        }
+    }
+
+    /// The id that the log has already, with the name of its field.
+    pub(crate) fn event_id(&self) -> Option<(&'a [u8], Cow<'a, [u8]>)> {
+        let is_event_id = |name: &[u8], id: &[u8]| {
+            matches!(name, b"hallow_event_id" | b"event.id") && !id.trim_ascii().is_empty()
+        };
+        let in_list = self.list.iter().find(|(name, id)| is_event_id(name, id));
+        if let Some((name, id)) = in_list {
+            return Some((name, Cow::Borrowed(id)));
+        }
+        let mut found = None;
+        for_each_attribute(self.record, RECORD_ATTRIBUTES, |name, value| {
+            if found.is_none() && name.ends_with(b"id") {
+                found = Some((name, value_text(value))).filter(|(name, id)| is_event_id(name, id));
+            }
+        });
+        found
+    }
+
+    fn has_id(&self, name: &[u8]) -> bool {
+        (name == b"trace_id" && is_id(self.trace_id)) || (name == b"span_id" && is_id(self.span_id))
+    }
+
+    fn has_own(&self, name: &[u8]) -> bool {
+        let mut found = self.list.iter().any(|(n, _)| *n == name);
+        for_each_attribute(self.record, RECORD_ATTRIBUTES, |n, _| found |= n == name);
+        found
+    }
+
+    /// Whether two fields may have the same name.
+    pub(crate) fn may_repeat(&self) -> bool {
+        let mut repeats = false;
+        for_each_attribute(self.record, RECORD_ATTRIBUTES, |name, _| {
+            repeats |= matches!(name, b"trace_id" | b"span_id");
+        });
+        for_each_resource_attribute(self.resource, |name, _| {
+            repeats |= matches!(name, b"trace_id" | b"span_id") || self.has_own(name);
+        });
+        repeats
+    }
+}
+
+/// [`for_each_attribute`] of a `Resource`, without the service: that has a place of its own in
+/// every row.
+pub(crate) fn for_each_resource_attribute<'a>(
+    resource: &'a [u8],
+    mut f: impl FnMut(&'a [u8], &'a [u8]),
+) {
+    for_each_attribute(resource, RESOURCE_ATTRIBUTES, |name, value| {
+        if name != b"service.name" {
+            f(name, value);
+        }
+    });
+}
+
+/// An id of only zeros means that there is none.
+fn is_id(id: &[u8]) -> bool {
+    id.iter().any(|&b| b != 0)
+}
+
+fn hex(raw: &[u8]) -> Vec<u8> {
+    const DIGITS: &[u8; 16] = b"0123456789abcdef";
+    raw.iter()
+        .flat_map(|&b| [b >> 4, b & 15].map(|digit| DIGITS[usize::from(digit)]))
+        .collect()
+}
+
+/// Call `f` with the name and the `AnyValue` of every attribute with this `number` in `message`, up
+/// to the first thing that is not valid.
+#[inline]
+pub(crate) fn for_each_attribute<'a>(
+    message: &'a [u8],
+    number: u32,
+    mut f: impl FnMut(&'a [u8], &'a [u8]),
+) {
+    let mut at = 0;
+    while let Ok((field, wire)) = read_tag(message, &mut at) {
+        if field != number || wire != 2 {
+            if skip_field(message, &mut at, wire).is_err() {
+                return;
+            }
+            continue;
+        }
+        let Ok(pair) = read_len_delimited(message, &mut at) else {
+            return;
+        };
+        let (mut name, mut value) = (&[][..], &[][..]);
+        let mut at = 0;
+        while let Ok((field, wire)) = read_tag(pair, &mut at) {
+            let part = match (field, wire) {
+                (1, 2) => &mut name,
+                (2, 2) => &mut value,
+                _ if skip_field(pair, &mut at, wire).is_ok() => continue,
+                _ => break,
+            };
+            let Ok(bytes) = read_len_delimited(pair, &mut at) else {
+                break;
+            };
+            *part = bytes;
+        }
+        if !name.is_empty() {
+            f(name, value);
+        }
+    }
+}
+
+/// Call `f` with every field of an OTLP `Resource`, tag included, and whether it is the name of the
+/// service. What is not valid comes last, as one field.
+pub(crate) fn for_each_resource_field(resource: &[u8], mut f: impl FnMut(&[u8], bool)) {
+    let mut at = 0;
+    while at < resource.len() {
+        let start = at;
+        let whole = read_tag(resource, &mut at)
+            .and_then(|(_, wire)| skip_field(resource, &mut at, wire))
+            .is_ok();
+        if !whole {
+            at = resource.len();
+        }
+        let field = &resource[start..at];
+        let mut is_service = false;
+        for_each_attribute(field, RESOURCE_ATTRIBUTES, |name, _| {
+            is_service = name == b"service.name";
+        });
+        f(field, is_service);
+    }
+}
+
+/// Whether an `AnyValue` is a number or yes / no.
+pub(crate) fn is_number(value: &[u8]) -> bool {
+    matches!(read_tag(value, &mut 0), Ok((2..=4, _)))
+}
+
+/// The text of an `AnyValue`. Lists and maps become JSON.
+pub(crate) fn value_text(value: &[u8]) -> Cow<'_, [u8]> {
+    let mut at = 0;
+    while let Ok((field, wire)) = read_tag(value, &mut at) {
+        match (field, wire) {
+            (1, 2) => {
+                return Cow::Borrowed(read_len_delimited(value, &mut at).unwrap_or_default());
+            }
+            (7, 2) => {
+                return Cow::Owned(hex(read_len_delimited(value, &mut at).unwrap_or_default()));
+            }
+            (2 | 3, 0) | (4, 1) | (5 | 6, 2) => {
+                let mut text = Vec::new();
+                push_json_value(&mut text, value, 0);
+                return Cow::Owned(text);
+            }
+            _ if skip_field(value, &mut at, wire).is_ok() => {}
+            _ => break,
+        }
+    }
+    Cow::Borrowed(&[])
+}
+
+/// Lists and maps inside each other are written up to this depth.
+const MAX_DEPTH: usize = 16;
+
+fn push_json_value(out: &mut Vec<u8>, value: &[u8], depth: usize) {
+    let mut at = 0;
+    while let Ok((field, wire)) = read_tag(value, &mut at) {
+        match (field, wire) {
+            (2, 0) => {
+                let yes = read_varint(value, &mut at).is_ok_and(|v| v != 0);
+                out.extend_from_slice(if yes { b"true" } else { b"false" });
+                return;
+            }
+            (3, 0) => {
+                let number = read_varint(value, &mut at).unwrap_or_default();
+                let _ = write!(out, "{}", number.cast_signed());
+                return;
+            }
+            (4, 1) => {
+                let number = f64::from_bits(read_fixed64(value, &mut at).unwrap_or_default());
+                // (inside JSON there is no number for these)
+                let quote = if number.is_finite() || depth == 0 {
+                    ""
+                } else {
+                    "\""
+                };
+                let _ = write!(out, "{quote}{number}{quote}");
+                return;
+            }
+            (1 | 7, 2) => return push_json_bytes_lossy(out, &value_text(value)),
+            (5 | 6, 2) if depth < MAX_DEPTH => {
+                let inner = read_len_delimited(value, &mut at).unwrap_or_default();
+                let start = out.len();
+                if field == 6 {
+                    for_each_attribute(inner, 1, |name, value| {
+                        out.push(b',');
+                        push_json_bytes_lossy(out, name);
+                        out.push(b':');
+                        push_json_value(out, value, depth + 1);
+                    });
+                    close(out, start, *b"{}");
+                } else {
+                    let mut at = 0;
+                    while let Ok((1, 2)) = read_tag(inner, &mut at)
+                        && let Ok(value) = read_len_delimited(inner, &mut at)
+                    {
+                        out.push(b',');
+                        push_json_value(out, value, depth + 1);
+                    }
+                    close(out, start, *b"[]");
+                }
+                return;
+            }
+            _ if skip_field(value, &mut at, wire).is_ok() => {}
+            _ => break,
+        }
+    }
+    out.extend_from_slice(b"null");
+}
+
+/// Put brackets around what follows `start`: a list with a comma in front of each item.
+fn close(out: &mut Vec<u8>, start: usize, brackets: [u8; 2]) {
+    match out.get_mut(start) {
+        Some(comma) => *comma = brackets[0],
+        None => out.push(brackets[0]),
+    }
+    out.push(brackets[1]);
+}
+
+/// How a destination takes the fields of its logs.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum FieldsForm {
+    /// Not at all.
+    None,
+    /// As the last member of a JSON object. This is what comes before the value: `,"name":`.
+    Json(Vec<u8>),
+    /// The rest of the `fields` of a Splunk HEC event, which has one already, and its `host`.
+    Splunk { send: bool },
+    /// A `Map(String, String)` at the end of a `RowBinary` row.
+    Binary,
+}
+
+impl FieldsForm {
+    pub fn of(cfg: &DestinationConfig) -> Self {
+        let name = cfg.fields_name();
+        match cfg.kind {
+            DestinationKind::SplunkHec => Self::Splunk {
+                send: !name.is_empty(),
+            },
+            _ if name.is_empty() => Self::None,
+            DestinationKind::Clickhouse
+                if !matches!(
+                    cfg.format.trim().to_ascii_lowercase().as_str(),
+                    "" | "json_each_row"
+                ) =>
+            {
+                Self::Binary
+            }
+            _ => {
+                let mut start = vec![b','];
+                push_json_bytes_lossy(&mut start, name.as_bytes());
+                start.push(b':');
+                Self::Json(start)
+            }
+        }
+    }
+
+    /// Whether a destination takes any fields.
+    pub(crate) const fn is_on(&self) -> bool {
+        !matches!(self, Self::None | Self::Splunk { send: false })
+    }
+
+    /// Encode one more field.
+    #[inline]
+    pub(crate) fn add(&self, to: &mut FieldsText, name: &[u8], text: &[u8]) {
+        match self {
+            Self::None | Self::Splunk { send: false } => return,
+            Self::Json(_) => {}
+            Self::Splunk { send: true } => {
+                let is_host = matches!(name, b"host" | b"host.name");
+                if is_host && to.host.is_empty() && !text.is_empty() {
+                    push_json_bytes_lossy(&mut to.host, text);
+                }
+                // (these two have a place of their own in the event)
+                if matches!(name, b"host" | b"hallow_event_id") {
+                    return;
+                }
+            }
+            Self::Binary => {
+                to.count += 1;
+                encode_ch_string(&utf8_lossy(name), &mut to.members);
+                encode_ch_string(&utf8_lossy(text), &mut to.members);
+                return;
+            }
+        }
+        to.members.push(b',');
+        push_json_bytes_lossy(&mut to.members, name);
+        to.members.push(b':');
+        push_json_bytes_lossy(&mut to.members, text);
+    }
+
+    /// Append encoded fields to a row.
+    #[inline]
+    pub(crate) fn write(&self, parts: &[&FieldsText], out: &mut Vec<u8>) {
+        let members = |out: &mut Vec<u8>| {
+            for part in parts {
+                out.extend_from_slice(&part.members);
+            }
+        };
+        match self {
+            Self::None => {}
+            Self::Json(start) => {
+                if parts.iter().any(|part| !part.members.is_empty()) {
+                    out.extend_from_slice(start);
+                    let first = out.len();
+                    members(out);
+                    close(out, first, *b"{}");
+                }
+            }
+            Self::Splunk { .. } => {
+                members(out);
+                out.push(b'}');
+                if let Some(part) = parts.iter().find(|part| !part.host.is_empty()) {
+                    out.extend_from_slice(b",\"host\":");
+                    out.extend_from_slice(&part.host);
+                }
+            }
+            Self::Binary => {
+                encode_varint(parts.iter().map(|part| part.count).sum(), out);
+                members(out);
+            }
+        }
+    }
+
+    /// What a row gets for these `fields`.
+    pub(crate) fn encode(&self, fields: &LogFields<'_>) -> Vec<u8> {
+        let (mut text, mut out) = (FieldsText::default(), Vec::new());
+        if self.is_on() {
+            fields.for_each(|name, value, _| self.add(&mut text, name, value));
+        }
+        self.write(&[&text], &mut out);
+        out
+    }
+}
+
+/// Encoded fields, to be put into a row together with others.
+#[derive(Debug, Default)]
+pub(crate) struct FieldsText {
+    members: Vec<u8>,
+    count: u64,
+    /// The JSON text for the `host` of a Splunk HEC event.
+    host: Vec<u8>,
+}
+
+impl FieldsText {
+    pub(crate) fn clear(&mut self) {
+        self.members.clear();
+        self.count = 0;
+        self.host.clear();
+    }
+}

@@ -2252,6 +2252,7 @@ mod tests {
             severity_text: "INFO".to_owned(),
             service_name: "k1".to_owned(),
             body: String::from_utf8_lossy(&valid_val).into_owned(),
+            ..Default::default()
         }];
         // Manually pack binary RecordBatch v2 with our exact raw Confluent payloads
         let mut recs = Vec::new();

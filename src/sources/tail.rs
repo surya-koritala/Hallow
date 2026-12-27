@@ -832,7 +832,7 @@ impl EncodedAttributes {
             .origin
             .as_ref()
             .is_some_and(|old| Arc::ptr_eq(old, origin));
-        if !same && state.wants_attributes() {
+        if !same && state.wants_fields() {
             self.encoded = STREAMS.map(|stream| Self::encode(origin, stream, state));
             self.origin = Some(Arc::clone(origin));
         }
@@ -1087,7 +1087,7 @@ impl Worker {
                         let other;
                         let attributes = match STREAMS.iter().position(|name| *name == stream) {
                             Some(at) => &attributes.encoded[at],
-                            None if state.wants_attributes() => {
+                            None if state.wants_fields() => {
                                 other = EncodedAttributes::encode(origin, stream, state);
                                 &other
                             }

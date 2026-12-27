@@ -780,7 +780,7 @@ fn merge_event_fields(merged: &mut BTreeMap<String, String>, tape: &EventTape, e
 pub fn encode_clickhouse_row_binary(logs: &[ExtractedLog]) -> Vec<u8> {
     let est_bytes: usize = logs
         .iter()
-        .map(|l| 12 + l.severity_text.len() + l.service_name.len() + l.body.len())
+        .map(|l| 12 + l.severity_text.len() + l.service_name.len() + l.body.len() + l.fields.len())
         .sum();
     let mut out = Vec::with_capacity(est_bytes);
     for log in logs {
@@ -789,6 +789,7 @@ pub fn encode_clickhouse_row_binary(logs: &[ExtractedLog]) -> Vec<u8> {
         encode_ch_string(&log.severity_text, &mut out);
         encode_ch_string(&log.service_name, &mut out);
         encode_ch_string(&log.body, &mut out);
+        out.extend_from_slice(&log.fields);
     }
     out
 }
@@ -828,9 +829,22 @@ pub fn decode_clickhouse_row_binary(raw: &[u8]) -> Result<Vec<ExtractedLog>, Str
             severity_text,
             service_name,
             body,
+            fields: Vec::new(),
         });
     }
     Ok(rows)
+}
+
+/// The names and texts of a `RowBinary` `Map(String, String)`.
+pub(crate) fn decode_ch_map(raw: &[u8]) -> Result<Vec<(String, String)>, String> {
+    let mut pos = 0;
+    let count = read_ch_leb128(raw, &mut pos, "map")?;
+    (0..count)
+        .map(|_| {
+            let name = decode_ch_string(raw, &mut pos, "map")?;
+            Ok((name, decode_ch_string(raw, &mut pos, "map")?))
+        })
+        .collect()
 }
 
 #[inline]
@@ -1470,6 +1484,7 @@ mod tests {
                 severity_text: "ERROR".to_owned(),
                 service_name: "billing".to_owned(),
                 body: long_ascii,
+                ..Default::default()
             },
             ExtractedLog {
                 timestamp_ns: 0,
@@ -1477,6 +1492,7 @@ mod tests {
                 severity_text: String::new(),
                 service_name: "edge-🌐".to_owned(),
                 body: very_long_unicode,
+                ..Default::default()
             },
         ];
 

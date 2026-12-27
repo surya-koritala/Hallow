@@ -7,10 +7,12 @@
 //! `Elasticsearch/OpenSearch`, `Grafana Loki`, `ClickHouse`, `Prometheus Remote Write`,
 //! `Kafka/Redpanda`, `Syslog`, `Snowflake/BigQuery/Sentinel/LogScale/SecOps/Slack/PagerDuty`).
 
+pub(crate) mod fields;
 pub mod http_sinks;
 pub mod router;
 pub mod wire_sinks;
 
+pub use fields::FieldsForm;
 pub use router::{DestinationRouter, DlqReplaySummary};
 
 use crate::config::{ByteSize, ClientTlsConfig};
@@ -388,6 +390,11 @@ pub struct DestinationConfig {
     pub compression: String,
     /// Optional wire payload format override (e.g. `"row_binary"`, `"arrow_stream"`, or `"json_each_row"` for `ClickHouse`).
     pub format: String,
+    /// Where the other fields of a log go (host, file, pod, `hallow.dedup.count`, trace, ...): the
+    /// name of a JSON member for `webhook` (`attributes` when not set), or of a
+    /// `Map(String, String)` column for `clickhouse` (not sent when not set, because the table must
+    /// have it). `splunk_hec` puts them in `fields` and `host`. Empty turns them off.
+    pub attributes_field: Option<String>,
     /// Target index (`Splunk` / `Elasticsearch`) or routing key (`PagerDuty`).
     pub index: String,
     /// Target SQL table (`ClickHouse` / `Snowflake` / `BigQuery`).
@@ -502,6 +509,7 @@ impl Default for DestinationConfig {
             aws_role_arn: String::new(),
             compression: "none".to_owned(),
             format: String::new(),
+            attributes_field: None,
             index: "hallow-logs".to_owned(),
             table: "hallow_logs".to_owned(),
             database: "default".to_owned(),
@@ -545,6 +553,39 @@ impl Default for DestinationConfig {
 }
 
 impl DestinationConfig {
+    /// The name under which the other fields of a log are sent, or nothing when they are not.
+    pub(crate) fn fields_name(&self) -> &str {
+        match (&self.attributes_field, self.kind) {
+            (Some(name), _) => name.trim(),
+            (None, DestinationKind::Webhook | DestinationKind::SplunkHec) => "attributes",
+            _ => "",
+        }
+    }
+
+    /// What is wrong with `attributes_field`, if anything.
+    pub(crate) fn check_attributes_field(&self) -> Result<(), String> {
+        let name = self.fields_name();
+        let known = matches!(
+            self.kind,
+            DestinationKind::Webhook | DestinationKind::SplunkHec | DestinationKind::Clickhouse
+        );
+        if !name.is_empty() && !known {
+            return Err(format!(
+                "destination '{}' has attributes_field, which only webhook, splunk_hec and clickhouse take",
+                self.name
+            ));
+        }
+        // (it is part of a SQL statement in a URL)
+        let plain = |b: u8| b.is_ascii_alphanumeric() || b == b'_';
+        if self.kind == DestinationKind::Clickhouse && !name.bytes().all(plain) {
+            return Err(format!(
+                "clickhouse destination '{}' has attributes_field '{name}', which may only have letters, digits and _",
+                self.name
+            ));
+        }
+        Ok(())
+    }
+
     /// Resolve effective per-destination batch limits, filling any `0` field from
     /// [`DestinationKind::default_batch_limits`]. `max_bytes` is at most half of
     /// `max_queue_bytes`: an open batch that keeps the whole queue leaves no room for the next
@@ -644,6 +685,7 @@ impl DestinationConfig {
                 self.format
             ));
         }
+        self.check_attributes_field()?;
         if self
             .splunk_hec_channel
             .trim()
@@ -984,17 +1026,24 @@ fn render_single_dest_prometheus(out: &mut String, name: &str, k: &str, m: &Sing
 }
 
 /// Lightweight decoded log record extracted from an OTLP `ExportLogsServiceRequest` wire batch.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Default)]
 pub struct ExtractedLog {
     pub timestamp_ns: u64,
     pub severity_number: u8,
     pub severity_text: String,
     pub service_name: String,
     pub body: String,
+    /// The other fields, encoded for the destination ([`FieldsForm`]).
+    pub fields: Vec<u8>,
 }
 
 /// Extract all log records from an OTLP `ExportLogsServiceRequest` wire batch cleanly.
 pub fn extract_otlp_logs(otlp_wire: &[u8]) -> Vec<ExtractedLog> {
+    extract_otlp_logs_with(otlp_wire, &FieldsForm::None)
+}
+
+/// [`extract_otlp_logs`] with the other fields of each log in this `form`.
+pub fn extract_otlp_logs_with(otlp_wire: &[u8], form: &FieldsForm) -> Vec<ExtractedLog> {
     let mut out = Vec::new();
     let _ = scan_export_logs_request(otlp_wire, |rec| {
         let ts = if rec.time_unix_nano > 0 {
@@ -1018,6 +1067,7 @@ pub fn extract_otlp_logs(otlp_wire: &[u8]) -> Vec<ExtractedLog> {
             severity_text: sev_text,
             service_name: svc,
             body: utf8_lossy(rec.body).into_owned(),
+            fields: form.encode(&fields::LogFields::of(&rec)),
         });
     });
     out

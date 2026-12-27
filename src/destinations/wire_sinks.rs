@@ -1224,6 +1224,7 @@ mod tests {
                 severity_text: "FATAL".to_owned(),
                 service_name: String::new(),
                 body: "a|b=c\\d\ne".to_owned(),
+                ..Default::default()
             },
             crate::destinations::ExtractedLog {
                 timestamp_ns: 0,
@@ -1231,6 +1232,7 @@ mod tests {
                 severity_text: "WARN".to_owned(),
                 service_name: "svc".to_owned(),
                 body: "warn".to_owned(),
+                ..Default::default()
             },
             crate::destinations::ExtractedLog {
                 timestamp_ns: 0,
@@ -1238,6 +1240,7 @@ mod tests {
                 severity_text: "DEBUG".to_owned(),
                 service_name: "svc".to_owned(),
                 body: "dbg".to_owned(),
+                ..Default::default()
             },
         ];
         let plain_sys = encode_syslog_rfc5424_frames(&sev_logs, false);

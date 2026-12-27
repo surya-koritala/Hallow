@@ -5303,6 +5303,7 @@ splunk_hec_token = "bench-tok"
                 severity_text: "INFO".to_owned(),
                 service_name: "checkout".to_owned(),
                 body: "user=[REDACTED:EMAIL] seq=000000000042 ok".to_owned(),
+                ..Default::default()
             },
             ExtractedLog {
                 timestamp_ns: 1_700_000_000_000_000_002,
@@ -5310,6 +5311,7 @@ splunk_hec_token = "bench-tok"
                 severity_text: "WARN".to_owned(),
                 service_name: "checkout".to_owned(),
                 body: "user=alice@example.com seq=7 leaked".to_owned(),
+                ..Default::default()
             },
             ExtractedLog {
                 timestamp_ns: 1_700_000_000_000_000_003,
@@ -5317,6 +5319,7 @@ splunk_hec_token = "bench-tok"
                 severity_text: "ERROR".to_owned(),
                 service_name: "payments".to_owned(),
                 body: "card=4111-1111-1111-1111 seq=999".to_owned(),
+                ..Default::default()
             },
         ];
         let encoded = encode_clickhouse_row_binary(&logs);
@@ -5444,6 +5447,7 @@ splunk_hec_token = "bench-tok"
                 severity_text: "INFO".to_owned(),
                 service_name: "svc".to_owned(),
                 body: "clean seq=000000000000".to_owned(),
+                ..Default::default()
             },
             ExtractedLog {
                 timestamp_ns: 2,
@@ -5451,6 +5455,7 @@ splunk_hec_token = "bench-tok"
                 severity_text: "INFO".to_owned(),
                 service_name: "svc".to_owned(),
                 body: "clean seq=000000000001".to_owned(),
+                ..Default::default()
             },
             ExtractedLog {
                 timestamp_ns: 3,
@@ -5458,6 +5463,7 @@ splunk_hec_token = "bench-tok"
                 severity_text: "INFO".to_owned(),
                 service_name: "svc".to_owned(),
                 body: "clean seq=000000000002".to_owned(),
+                ..Default::default()
             },
         ]);
         let r1 = cli
@@ -5484,6 +5490,7 @@ splunk_hec_token = "bench-tok"
                 severity_text: "WARN".to_owned(),
                 service_name: "svc".to_owned(),
                 body: "user=alice@corp.com seq=000000000003".to_owned(),
+                ..Default::default()
             },
             ExtractedLog {
                 timestamp_ns: 5,
@@ -5491,6 +5498,7 @@ splunk_hec_token = "bench-tok"
                 severity_text: "INFO".to_owned(),
                 service_name: "svc".to_owned(),
                 body: "dup seq=000000000001".to_owned(),
+                ..Default::default()
             },
         ]);
         let mut gz = GzEncoder::new(Vec::new(), Compression::fast());

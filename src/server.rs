@@ -17,6 +17,7 @@ use crate::control::fleet::{
 };
 use crate::control::preview::{LiveCaptureHub, PreviewEngine, parse_preview_request_json};
 use crate::control::{ControlBody, json_error, ui_assets};
+use crate::destinations::fields::{for_each_resource_field, value_text};
 use crate::destinations::{DestinationRouter, DestinationsMetrics, push_json_str};
 use crate::direct_path::{
     DirectBufferPools, DirectLogContext, DirectLogState, dispatch_otlp_logs_direct,
@@ -3011,11 +3012,30 @@ fn sync_shard_metrics(
     );
 }
 
+/// The resource of the last log, masked. Logs that come together mostly have the same one.
+#[derive(Default)]
+struct MaskedResource {
+    raw: Vec<u8>,
+    masked: Vec<u8>,
+}
+
+impl MaskedResource {
+    fn of(&mut self, raw: &[u8], pii: &PiiFirewall, cache: &mut PiiCache) -> &[u8] {
+        if self.raw != raw {
+            self.raw.clear();
+            self.raw.extend_from_slice(raw);
+            self.masked = pii.redact_resource(raw, cache);
+        }
+        &self.masked
+    }
+}
+
 struct LogShardTransformCtx {
     snap: Arc<LiveTransformSnapshot>,
     tape: EventTape,
     vm: PipelineVmState,
     pii_cache: PiiCache,
+    resource: MaskedResource,
     record_buf: Vec<u8>,
     resource_buf: Vec<u8>,
     tmp_any: Vec<u8>,
@@ -3031,6 +3051,7 @@ impl LogShardTransformCtx {
             tape: EventTape::with_capacity(64 * 1024, 512, 16),
             vm,
             pii_cache,
+            resource: MaskedResource::default(),
             record_buf: Vec::with_capacity(2048),
             resource_buf: Vec::with_capacity(256),
             tmp_any: Vec::with_capacity(256),
@@ -3048,6 +3069,7 @@ impl LogShardTransformCtx {
         }
         self.vm = PipelineVmState::new(&next.pipelines, Some(&next.pii));
         self.pii_cache = next.pii.new_cache();
+        self.resource = MaskedResource::default();
         self.snap = next;
     }
 
@@ -3195,10 +3217,15 @@ fn load_otlp_log_attrs_into_tape(raw_log_record: &[u8], tape: &mut EventTape, ev
                     break;
                 };
                 match (af, aw) {
-                    (1 | 7, 2) => {
+                    (1, 2) => {
                         if let Ok(s) = crate::wire::read_len_delimited(any_bytes, &mut a_pos) {
                             let _ = tape.set_str(ev_idx, key, s);
                         }
+                        break;
+                    }
+                    // (lists, maps and bytes)
+                    (5..=7, 2) => {
+                        let _ = tape.set_str(ev_idx, key, &value_text(any_bytes));
                         break;
                     }
                     (2, 0) => {
@@ -3297,6 +3324,12 @@ fn process_log_shard_batch(
             );
         }
 
+        let resource = if tx_ctx.snap.pii.is_enabled() {
+            let (pii, cache) = (&tx_ctx.snap.pii, &mut tx_ctx.pii_cache);
+            tx_ctx.resource.of(log.raw_resource, pii, cache)
+        } else {
+            log.raw_resource
+        };
         let out_len = tx_ctx.tape.len();
         for out_idx in 0..out_len {
             let Some(ev_meta) = tx_ctx.tape.event(out_idx).copied() else {
@@ -3324,12 +3357,18 @@ fn process_log_shard_batch(
                 trace_id: log.trace_id,
                 span_id: log.span_id,
                 raw_resource: if svc_changed {
+                    for_each_resource_field(resource, |field, is_service| {
+                        if !is_service {
+                            tx_ctx.resource_buf.extend_from_slice(field);
+                        }
+                    });
                     &tx_ctx.resource_buf
                 } else {
-                    log.raw_resource
+                    resource
                 },
                 raw_scope: log.raw_scope,
                 raw_log_record: &tx_ctx.record_buf,
+                raw_attributes: &tx_ctx.record_buf,
             };
             folder.ingest_log(&transformed, now_ns, &mut |ev| {
                 framer.push(&ev);
@@ -3349,6 +3388,33 @@ fn process_log_shard_batch(
     if res.is_err() {
         metrics.wire_scan_errors.fetch_add(1, Ordering::Relaxed);
     }
+}
+
+/// What a log worker makes of `payload` with nothing on but masking.
+#[cfg(test)]
+pub(crate) fn run_log_worker(payload: Bytes, pii: &Arc<PiiFirewall>) -> Bytes {
+    let mut cfg = HallowConfig::default();
+    cfg.logs.enabled = false;
+    let mut snap = LiveTransformSnapshot::build(&cfg).unwrap();
+    Arc::get_mut(&mut snap).unwrap().pii = Arc::clone(pii);
+    let mut framer = LogBatchFramer::new(usize::MAX);
+    let mut out = Vec::new();
+    let batch = LogShardBatch {
+        payload,
+        _permit: Arc::new(Semaphore::new(1)).try_acquire_owned().unwrap(),
+    };
+    process_log_shard_batch(
+        &batch,
+        unix_now_ns(),
+        &mut DrainLogFolder::new(&cfg.logs),
+        &mut framer,
+        &mut LogShardTransformCtx::new(snap),
+        &mut out,
+        &RuntimeMetrics::with_shards(1),
+    );
+    out.extend(framer.take_batch());
+    assert_eq!(out.len(), 1);
+    out.remove(0).0
 }
 
 #[allow(clippy::too_many_arguments, clippy::too_many_lines)]

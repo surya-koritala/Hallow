@@ -15,19 +15,22 @@
 //! - **Snowflake / `BigQuery` / Microsoft Sentinel / `CrowdStrike` `LogScale` / Google `SecOps` /
 //!   Slack / `PagerDuty` / Generic Webhook / OTLP HTTP**.
 
+use crate::destinations::fields::{LogFields, RECORD_ATTRIBUTES};
 use crate::destinations::{
-    DestSignal, DestinationConfig, DestinationKind, ExtractedLog, ExtractedMetric,
+    DestSignal, DestinationConfig, DestinationKind, ExtractedLog, ExtractedMetric, FieldsForm,
     combine_otlp_items, compress_outbound, encode_extracted_metrics_otlp,
-    extract_otlp_log_attributes, extract_otlp_logs, extract_otlp_metrics, find_otlp_log_event_id,
-    push_json_str, severity_num_to_text, snappy_compress, split_repeated_proto_field_in_half,
-    utf8_lossy,
+    extract_otlp_log_attributes, extract_otlp_logs, extract_otlp_logs_with, extract_otlp_metrics,
+    find_otlp_log_event_id, push_json_str, severity_num_to_text, snappy_compress,
+    split_repeated_proto_field_in_half, utf8_lossy,
 };
-use crate::sources::OtlpLogBatchEncoder;
+use crate::direct_path::append_attribute;
+use crate::logs::{EmittedLog, LogBatchFramer};
 use crate::sources::collectors::encode_base64;
 use crate::sources::{mini_json, resolve_secret};
 use crate::tls::HallowHttpClient;
 use crate::wire::{append_len_field, encode_varint, scan_export_logs_request};
-use arrow_array::{RecordBatch, StringArray, UInt8Array, UInt64Array};
+use arrow_array::builder::{MapBuilder, StringBuilder};
+use arrow_array::{Array as _, ArrayRef, RecordBatch, StringArray, UInt8Array, UInt64Array};
 use arrow_schema::{DataType, Field, Schema};
 use bytes::Bytes;
 use http::header::{AUTHORIZATION, CONTENT_ENCODING, CONTENT_TYPE, HOST, USER_AGENT};
@@ -161,83 +164,53 @@ pub fn split_otlp_payload_in_half(
 }
 
 fn split_otlp_logs_payload_in_half(payload: &Bytes, batch_uid: u64) -> Option<(Bytes, Bytes)> {
-    struct OwnedLogRec {
-        svc: String,
-        ts_ns: u64,
-        sev_num: u8,
-        sev_text: String,
-        body: Vec<u8>,
-        attrs: Vec<(String, String)>,
-    }
-
-    let mut recs: Vec<OwnedLogRec> = Vec::new();
-    let _ = scan_export_logs_request(payload, |rec| {
-        let local_idx = recs.len();
-        let ts_ns = if rec.time_unix_nano > 0 {
-            rec.time_unix_nano
-        } else {
-            rec.observed_time_unix_nano
-        };
-        let svc = if rec.service_name.is_empty() {
-            "unknown".to_owned()
-        } else {
-            String::from_utf8_lossy(rec.service_name).into_owned()
-        };
-        let sev_text = if rec.severity_text.is_empty() {
-            severity_num_to_text(rec.severity_number).to_owned()
-        } else {
-            String::from_utf8_lossy(rec.severity_text).into_owned()
-        };
-        let mut attrs = extract_otlp_log_attributes(rec.raw_log_record);
-        let has_id = attrs
-            .iter()
-            .any(|(k, v)| (k == "hallow_event_id" || k == "event.id") && !v.trim().is_empty());
-        if !has_id {
-            let body_s = String::from_utf8_lossy(rec.body);
-            let eid = stable_splunk_event_id(
-                batch_uid,
-                local_idx,
-                ts_ns,
-                rec.severity_number,
-                &svc,
-                &body_s,
-            );
-            attrs.push(("hallow_event_id".to_owned(), eid));
-        }
-        recs.push(OwnedLogRec {
-            svc,
-            ts_ns,
-            sev_num: rec.severity_number,
-            sev_text,
-            body: rec.body.to_vec(),
-            attrs,
-        });
-    });
-
-    if recs.len() < 2 {
+    let mut total = 0;
+    let _ = scan_export_logs_request(payload, |_| total += 1);
+    if total < 2 {
         return None;
     }
-    let mid = recs.len() / 2;
-    let encode_slice = |slice: &[OwnedLogRec]| -> Option<Bytes> {
-        let mut enc = OtlpLogBatchEncoder::new("split");
-        for r in slice {
-            let attr_refs: Vec<(&[u8], &[u8])> = r
-                .attrs
-                .iter()
-                .map(|(k, v)| (k.as_bytes(), v.as_bytes()))
-                .collect();
-            enc.push_record(
-                r.svc.as_bytes(),
-                r.ts_ns,
-                r.sev_num,
-                r.sev_text.as_bytes(),
-                &r.body,
-                &attr_refs,
+    let mut halves = [(); 2].map(|()| LogBatchFramer::new(usize::MAX));
+    let mut seen = 0;
+    let mut record = Vec::new();
+    let _ = scan_export_logs_request(payload, |log| {
+        record.clear();
+        record.extend_from_slice(log.raw_log_record);
+        // (the id depends on the place in the batch, which changes here)
+        if find_otlp_log_event_id(log.raw_log_record).is_none() {
+            let ts_ns = if log.time_unix_nano > 0 {
+                log.time_unix_nano
+            } else {
+                log.observed_time_unix_nano
+            };
+            let service = match log.service_name {
+                b"" => Cow::Borrowed("unknown"),
+                name => utf8_lossy(name),
+            };
+            let id = stable_splunk_event_id(
+                batch_uid,
+                seen,
+                ts_ns,
+                log.severity_number,
+                &service,
+                &utf8_lossy(log.body),
+            );
+            append_attribute(
+                RECORD_ATTRIBUTES,
+                b"hallow_event_id",
+                id.as_bytes(),
+                &mut record,
             );
         }
-        enc.finish().map(|(b, _)| b)
-    };
-    Some((encode_slice(&recs[..mid])?, encode_slice(&recs[mid..])?))
+        halves[usize::from(seen >= total / 2)].push(&EmittedLog {
+            raw_resource: log.raw_resource,
+            raw_scope: log.raw_scope,
+            raw_log_record: &record,
+            folded_summary: None,
+        });
+        seen += 1;
+    });
+    let [left, right] = halves.map(|mut half| half.take_batch());
+    Some((left?.0, right?.0))
 }
 
 /// Encode one or more `(batch_uid, otlp_payload)` items into one or more [`EncodedHttpBatch`]es,
@@ -292,7 +265,8 @@ pub fn encode_http_destination_batch_from_items(
         return None;
     }
     if cfg.kind == DestinationKind::SplunkHec {
-        let (raw, count) = encode_splunk_hec_ndjson_from_items(items, &cfg.index);
+        let (raw, count) =
+            encode_splunk_hec_ndjson_from_items(items, &cfg.index, &FieldsForm::of(cfg));
         if count == 0 {
             return None;
         }
@@ -450,14 +424,14 @@ pub fn encode_http_destination_batch_from_items(
             })
         }
         DestinationKind::Clickhouse => {
-            let logs = extract_otlp_logs(otlp_payload);
+            let logs = extract_otlp_logs_with(otlp_payload, &FieldsForm::of(cfg));
             if logs.is_empty() {
                 return None;
             }
             let fmt_trim = cfg.format.trim();
             let (raw_bytes, fmt_name, content_type) =
                 if fmt_trim.eq_ignore_ascii_case("arrow_stream") {
-                    let raw = encode_clickhouse_arrow_stream(&logs).ok()?;
+                    let raw = encode_clickhouse_arrow_stream(&logs, cfg.fields_name()).ok()?;
                     (raw, "ArrowStream", "application/octet-stream")
                 } else if fmt_trim.eq_ignore_ascii_case("row_binary") {
                     (
@@ -489,7 +463,7 @@ pub fn encode_http_destination_batch_from_items(
                     cfg.table.trim()
                 };
                 let tbl = resolve_log_template(raw_tbl, &logs[0], "hallow_logs");
-                format!("{base}/?database={db}&query=INSERT+INTO+{tbl}+FORMAT+{fmt_name}")
+                clickhouse_insert_uri(base, db, &tbl, cfg.fields_name(), fmt_name)
             };
             Some(EncodedHttpBatch {
                 uri,
@@ -657,7 +631,7 @@ pub fn encode_http_destination_batch_from_items(
         | DestinationKind::Slack
         | DestinationKind::Pagerduty
         | DestinationKind::Webhook => {
-            let logs = extract_otlp_logs(otlp_payload);
+            let logs = extract_otlp_logs_with(otlp_payload, &FieldsForm::of(cfg));
             if logs.is_empty() {
                 return None;
             }
@@ -679,6 +653,23 @@ pub fn encode_http_destination_batch_from_items(
         | DestinationKind::Syslog
         | DestinationKind::SplunkS2s => None,
     }
+}
+
+/// The URL that rows are sent to. The columns are named when there is one more than usual, so that
+/// it can be anywhere in the table.
+pub(crate) fn clickhouse_insert_uri(
+    base: &str,
+    database: &str,
+    table: &str,
+    fields_name: &str,
+    format: &str,
+) -> String {
+    let columns = if fields_name.is_empty() {
+        String::new()
+    } else {
+        format!("+(timestamp_ns,severity_num,severity,service,body,{fields_name})")
+    };
+    format!("{base}/?database={database}&query=INSERT+INTO+{table}{columns}+FORMAT+{format}")
 }
 
 fn resolve_log_template(tmpl: &str, log: &ExtractedLog, fallback: &str) -> String {
@@ -829,14 +820,17 @@ pub fn encode_opensearch_bulk_ndjson(otlp_payload: &[u8], index: &str) -> (Strin
 /// # Errors
 /// Returns a descriptive error string if Arrow `RecordBatch` construction or IPC stream
 /// serialization fails.
-pub fn encode_clickhouse_arrow_stream(logs: &[ExtractedLog]) -> Result<Vec<u8>, String> {
-    let schema = Arc::new(Schema::new(vec![
+pub fn encode_clickhouse_arrow_stream(
+    logs: &[ExtractedLog],
+    fields_name: &str,
+) -> Result<Vec<u8>, String> {
+    let mut schema = vec![
         Field::new("timestamp_ns", DataType::UInt64, false),
         Field::new("severity_num", DataType::UInt8, false),
         Field::new("severity", DataType::Utf8, false),
         Field::new("service", DataType::Utf8, false),
         Field::new("body", DataType::Utf8, false),
-    ]));
+    ];
 
     let ts = UInt64Array::from_iter_values(logs.iter().map(|l| l.timestamp_ns));
     let sev_num = UInt8Array::from_iter_values(logs.iter().map(|l| l.severity_number));
@@ -844,17 +838,30 @@ pub fn encode_clickhouse_arrow_stream(logs: &[ExtractedLog]) -> Result<Vec<u8>, 
     let svc = StringArray::from_iter_values(logs.iter().map(|l| l.service_name.as_str()));
     let body = StringArray::from_iter_values(logs.iter().map(|l| l.body.as_str()));
 
-    let batch = RecordBatch::try_new(
-        Arc::clone(&schema),
-        vec![
-            Arc::new(ts),
-            Arc::new(sev_num),
-            Arc::new(sev),
-            Arc::new(svc),
-            Arc::new(body),
-        ],
-    )
-    .map_err(|e| format!("arrow RecordBatch build failed: {e}"))?;
+    let mut columns: Vec<ArrayRef> = vec![
+        Arc::new(ts),
+        Arc::new(sev_num),
+        Arc::new(sev),
+        Arc::new(svc),
+        Arc::new(body),
+    ];
+    if !fields_name.is_empty() {
+        let mut maps = MapBuilder::new(None, StringBuilder::new(), StringBuilder::new());
+        for log in logs {
+            for (name, text) in crate::stateful::decode_ch_map(&log.fields)? {
+                maps.keys().append_value(name);
+                maps.values().append_value(text);
+            }
+            maps.append(true)
+                .map_err(|e| format!("arrow map build failed: {e}"))?;
+        }
+        let maps = maps.finish();
+        schema.push(Field::new(fields_name, maps.data_type().clone(), false));
+        columns.push(Arc::new(maps));
+    }
+    let schema = Arc::new(Schema::new(schema));
+    let batch = RecordBatch::try_new(Arc::clone(&schema), columns)
+        .map_err(|e| format!("arrow RecordBatch build failed: {e}"))?;
 
     let mut buf = Vec::with_capacity(logs.len().saturating_mul(128).saturating_add(512));
     let mut writer = arrow_ipc::writer::StreamWriter::try_new(&mut buf, &schema)
@@ -1256,7 +1263,11 @@ pub fn parse_splunk_ack_status(body: &[u8], ack_id: u64) -> Option<bool> {
 /// Encode one or more `(batch_uid, otlp_payload)` items as Splunk HEC NDJSON, hashing each
 /// item with its own `(batch_uid, local_record_idx)` so splitting a combined batch preserves
 /// bit-for-bit identical `fields.hallow_event_id` values for every event.
-pub fn encode_splunk_hec_ndjson_from_items(items: &[(u64, Bytes)], index: &str) -> (String, usize) {
+pub fn encode_splunk_hec_ndjson_from_items(
+    items: &[(u64, Bytes)],
+    index: &str,
+    fields: &FieldsForm,
+) -> (String, usize) {
     let dynamic_idx = crate::expr::has_template_vars(index);
     let total_in: usize = items.iter().map(|(_, p)| p.len()).sum();
     let mut out = String::with_capacity(total_in.saturating_mul(2).max(256));
@@ -1309,7 +1320,8 @@ pub fn encode_splunk_hec_ndjson_from_items(items: &[(u64, Bytes)], index: &str) 
             }
             out.push_str(",\"fields\":{\"hallow_event_id\":");
             push_json_str(&mut out, &event_id);
-            out.push_str("},\"event\":");
+            out.push_str(&utf8_lossy(&fields.encode(&LogFields::of(&rec))));
+            out.push_str(",\"event\":");
             push_json_str(&mut out, &body);
             out.push_str("}\n");
         });
@@ -1325,7 +1337,11 @@ pub fn encode_splunk_hec_ndjson_from_otlp(
     index: &str,
     batch_uid: u64,
 ) -> (String, usize) {
-    encode_splunk_hec_ndjson_from_items(&[(batch_uid, Bytes::copy_from_slice(otlp_payload))], index)
+    encode_splunk_hec_ndjson_from_items(
+        &[(batch_uid, Bytes::copy_from_slice(otlp_payload))],
+        index,
+        &FieldsForm::Splunk { send: true },
+    )
 }
 
 /// Encode logs as Splunk HEC NDJSON (`{"time":...,"source":...,"sourcetype":...,"index":...,"fields":{"hallow_event_id":...},"event":...}`).
@@ -1505,6 +1521,7 @@ pub fn encode_clickhouse_json_each_row(logs: &[ExtractedLog]) -> String {
         push_json_str(&mut out, &l.service_name);
         out.push_str(",\"body\":");
         push_json_str(&mut out, &l.body);
+        out.push_str(&utf8_lossy(&l.fields));
         out.push_str("}\n");
     }
     out
@@ -1669,6 +1686,7 @@ pub fn encode_cloud_or_alert_json(
                 push_json_str(&mut out, &l.severity_text);
                 out.push_str(",\"body\":");
                 push_json_str(&mut out, &l.body);
+                out.push_str(&utf8_lossy(&l.fields));
                 out.push('}');
             }
             out.push(']');
@@ -4226,6 +4244,33 @@ mod tests {
             assert_eq!(body_col.value(idx), expected.body);
         }
 
+        // The fields go into a map column when it has a name.
+        let mut enc = crate::sources::OtlpLogBatchEncoder::new("ch-arrow-test");
+        let attributes: [&[(&[u8], &[u8])]; 2] = [&[(b"host", b"h1"), (b"count", b"7")], &[]];
+        for attributes in attributes {
+            enc.push_record(b"checkout", 5, 9, b"INFO", b"x", attributes);
+        }
+        let with_map = DestinationConfig {
+            attributes_field: Some("attributes".to_owned()),
+            ..ch_arrow_cfg.clone()
+        };
+        let payload = enc.finish().unwrap().0;
+        let encoded = encode_http_destination_batch(&with_map, DestSignal::Logs, &payload).unwrap();
+        let mut reader =
+            arrow_ipc::reader::StreamReader::try_new(std::io::Cursor::new(&encoded.body), None)
+                .unwrap();
+        assert_eq!(reader.schema().field(5).name(), "attributes");
+        let rows = reader.next().unwrap().unwrap();
+        let maps = rows.column(5).as_map();
+        assert_eq!((maps.value_length(0), maps.value_length(1)), (2, 0));
+        let texts = |column: usize| {
+            let first = maps.value(0);
+            let texts = first.column(column).as_string::<i32>();
+            [texts.value(0).to_owned(), texts.value(1).to_owned()]
+        };
+        assert_eq!(texts(0), ["host", "count"]);
+        assert_eq!(texts(1), ["h1", "7"]);
+
         // Gzip & Zstd compressed ArrowStream round-trip cleanly
         for comp in ["gzip", "zstd"] {
             let mut ccfg = ch_arrow_cfg.clone();
@@ -4462,6 +4507,7 @@ mod tests {
                 severity_text: "INFO".to_owned(),
                 service_name: "svc".to_owned(),
                 body: "now-ts".to_owned(),
+                ..Default::default()
             }],
         );
         assert!(!zero_ts_json.contains("\"timestamp\":0"));
@@ -4534,6 +4580,7 @@ mod tests {
                 severity_text: "INFO".to_owned(),
                 service_name: String::new(),
                 body: "anon".to_owned(),
+                ..Default::default()
             }],
         );
         assert!(gcp_fallback_json.contains(r#""service":"hallow""#));

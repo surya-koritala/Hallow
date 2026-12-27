@@ -328,6 +328,9 @@ enabled = false
 # database = "default"
 # table = "hallow_logs" # supports dynamic ${service} / ${severity} templates
 # format = "json_each_row" # json_each_row | row_binary (native LEB128)
+# # Host, trace ids, other fields and the count of folded logs go into this column. Create it first:
+# #   ALTER TABLE hallow_logs ADD COLUMN attributes Map(String, String)
+# attributes_field = "attributes"
 # compression = "gzip"
 # # Post-routing per-destination batching (0 = vendor-safe defaults: ClickHouse 50k rows / 10MiB / 1000ms)
 # batch_max_rows = 50000

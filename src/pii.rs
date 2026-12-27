@@ -15,6 +15,7 @@
 //! On clean telemetry (no PII matches), returns `Cow::Borrowed` with **zero heap allocations**.
 
 use crate::byte_marks::{Wanted, find_starts};
+use crate::destinations::fields::for_each_resource_field;
 use crate::direct_path::is_plain_json_text;
 use crate::tape::{EventTape, FieldValue, MAX_KEY_BYTES};
 use crate::wire::{append_len_field, read_len_delimited, read_tag, skip_field};
@@ -258,6 +259,44 @@ pub struct PiiCache {
     pub scratch: Vec<u8>,
     scan: Scan,
     tally: PiiTally,
+    clean: CleanTexts,
+}
+
+/// Short texts that had nothing to mask. The same hosts and names come with most logs.
+#[derive(Default)]
+struct CleanTexts(Vec<[u8; Self::SLOT]>);
+
+impl CleanTexts {
+    /// A text and, at the end, its length.
+    const SLOT: usize = 32;
+    const SLOTS: usize = 256;
+
+    /// The place for a text, and the text as it would be there. `None` for long texts.
+    #[inline]
+    fn slot(text: &[u8]) -> Option<(usize, [u8; Self::SLOT])> {
+        let mut slot = [0; Self::SLOT];
+        slot.get_mut(..text.len())
+            .filter(|part| part.len() < Self::SLOT)?
+            .copy_from_slice(text);
+        slot[Self::SLOT - 1] = u8::try_from(text.len()).ok()?;
+        let (words, _) = slot.as_chunks::<8>();
+        let hash = words.iter().fold(0u64, |hash, word| {
+            (hash.rotate_left(23) ^ u64::from_le_bytes(*word)).wrapping_mul(0x9E37_79B9_7F4A_7C15)
+        });
+        Some(((hash >> 56) as usize, slot))
+    }
+
+    #[inline]
+    fn has(&self, text: &[u8]) -> bool {
+        Self::slot(text).is_some_and(|(at, slot)| self.0.get(at) == Some(&slot))
+    }
+
+    fn add(&mut self, text: &[u8]) {
+        if let Some((at, slot)) = Self::slot(text) {
+            self.0.resize(Self::SLOTS, [0; Self::SLOT]);
+            self.0[at] = slot;
+        }
+    }
 }
 
 /// What looking for matches in one text needs.
@@ -615,6 +654,7 @@ impl PiiFirewall {
                 next: Vec::with_capacity(self.finders.len()),
             },
             tally: PiiTally::default(),
+            clean: CleanTexts::default(),
         }
     }
 
@@ -660,12 +700,18 @@ impl PiiFirewall {
         if !self.enabled || self.skip_fields.iter().any(|skip| skip.as_slice() == key) {
             return Some(Cow::Borrowed(value));
         }
+        cache.tally.fields += 1;
+        if cache.clean.has(value) {
+            return Some(Cow::Borrowed(value));
+        }
         let mut masked = Vec::new();
         let res = self.redact_uncounted(value, &mut masked, &mut cache.scan);
-        cache.tally.fields += 1;
         cache.tally.count(&res);
         match res {
-            RedactOutcome::Clean(value) => Some(value),
+            RedactOutcome::Clean(text) => {
+                cache.clean.add(value);
+                Some(text)
+            }
             RedactOutcome::Redacted { .. } => Some(Cow::Owned(masked)),
             RedactOutcome::DropField => None,
         }
@@ -1056,6 +1102,20 @@ impl PiiFirewall {
         } else {
             Cow::Borrowed(wire)
         }
+    }
+
+    /// An OTLP `Resource` with everything personal masked but the service name, which routes and
+    /// tables go by.
+    pub(crate) fn redact_resource(&self, resource: &[u8], cache: &mut PiiCache) -> Vec<u8> {
+        let mut out = Vec::with_capacity(resource.len());
+        for_each_resource_field(resource, |field, is_service| {
+            if is_service || !self.enabled {
+                out.extend_from_slice(field);
+            } else {
+                self.rewrite_proto_msg(field, cache, &mut out, ProtoSchema::Resource, 0);
+            }
+        });
+        out
     }
 
     #[allow(clippy::too_many_lines)]

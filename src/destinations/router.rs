@@ -1447,6 +1447,23 @@ impl DestinationRouter {
                     ],
                 );
             }
+            if d.kind == DestinationKind::Clickhouse
+                && d.accepts_signal(DestSignal::Logs)
+                && d.fields_name().is_empty()
+            {
+                log_event(
+                    LogLevel::Warn,
+                    "dest_fields_not_sent",
+                    &[
+                        ("dest", d.name.trim()),
+                        ("kind", d.kind.as_str()),
+                        (
+                            "message",
+                            "only time, severity, service and text of each log are sent; add a Map(String, String) column and set attributes_field to its name to keep the host, trace ids, other fields and the count of folded logs",
+                        ),
+                    ],
+                );
+            }
 
             let mut rt_cfg = d.clone();
             if rt_cfg.kind == DestinationKind::SplunkHec

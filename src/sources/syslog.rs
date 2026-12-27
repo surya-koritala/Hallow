@@ -338,6 +338,9 @@ fn trim_crlf(mut s: &[u8]) -> &[u8] {
     s
 }
 
+/// A message keeps this many fields with text, and all of its numbers.
+pub(crate) const MAX_SYSLOG_TEXTS: usize = 24;
+
 /// Parse one raw Syslog message (RFC 5424 / RFC 3164 / raw fallback) via `EventTape`
 /// and push it into `encoder` with zero per-field heap allocations.
 pub fn encode_syslog_frame(
@@ -362,7 +365,7 @@ pub fn encode_syslog_frame(
         if s.is_empty() { default_service } else { s }
     };
     let body = tape.slice(ev.body);
-    let mut attr_refs: [(&[u8], &[u8]); 24] = [(&[], &[]); 24];
+    let mut attr_refs: [(&[u8], &[u8]); MAX_SYSLOG_TEXTS + 4] = [(&[], &[]); MAX_SYSLOG_TEXTS + 4];
     let mut attr_len = 0usize;
     let mut int_keys: [&[u8]; 4] = [&[]; 4];
     let mut int_bufs = [[0u8; 24]; 4];
@@ -370,7 +373,7 @@ pub fn encode_syslog_frame(
     let mut int_len = 0usize;
     for (k, v) in tape.iter_fields(ev_idx) {
         match v {
-            FieldValue::Str(r) if attr_len < attr_refs.len() => {
+            FieldValue::Str(r) if attr_len < MAX_SYSLOG_TEXTS => {
                 attr_refs[attr_len] = (k, tape.slice(r));
                 attr_len += 1;
             }
@@ -384,9 +387,6 @@ pub fn encode_syslog_frame(
         }
     }
     for i in 0..int_len {
-        if attr_len >= attr_refs.len() {
-            break;
-        }
         let (s, e) = int_spans[i];
         attr_refs[attr_len] = (int_keys[i], &int_bufs[i][s..e]);
         attr_len += 1;

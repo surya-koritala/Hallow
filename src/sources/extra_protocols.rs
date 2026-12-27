@@ -2918,6 +2918,7 @@ mod tests {
             severity_text: "ERROR".to_owned(),
             service_name: "api".to_owned(),
             body: "boom".to_owned(),
+            ..Default::default()
         }];
         let sent = nats_publish_batch(
             &broker_addr.to_string(),

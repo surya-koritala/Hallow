@@ -4243,6 +4243,10 @@
           "default": 33554432,
           "description": "Hard byte cap on queued and open-batch payloads for this destination."
         },
+        "attributes_field": {
+          "type": "string",
+          "description": "Where the other fields of a log go (host, file, pod, trace ids, hallow.dedup.count, ...). webhook: name of a JSON member (default attributes). clickhouse: name of a Map(String, String) column that the table must have (not sent by default). splunk_hec: sent in fields and host. An empty string turns them off."
+        },
         "batch_max_rows": {
           "type": "integer",
           "minimum": 0,

@@ -86,17 +86,25 @@
 use crate::byte_marks::{AT_SIGN, ByteMarks, SEPARATOR, SPECIAL};
 use crate::config::HallowConfig;
 use crate::control::preview::LiveCaptureHub;
-use crate::destinations::http_sinks::{EncodedHttpBatch, append_path_if_missing, splunk_event_id};
+use crate::destinations::fields::{
+    FieldsText, LogFields, RECORD_ATTRIBUTES, SyslogNumbers, for_each_attribute,
+    for_each_resource_attribute, is_number, value_text,
+};
+use crate::destinations::http_sinks::{
+    EncodedHttpBatch, append_path_if_missing, clickhouse_insert_uri, splunk_event_id,
+};
 use crate::destinations::router::{SMALL_BATCH_BYTES, next_batch_uid};
 use crate::destinations::{
-    DestSignal, DestinationConfig, DestinationKind, DestinationRouter, compress_outbound,
-    find_otlp_log_event_id, severity_num_to_text, utf8_lossy,
+    DestSignal, DestinationConfig, DestinationKind, DestinationRouter, FieldsForm,
+    compress_outbound, severity_num_to_text, utf8_lossy,
 };
 use crate::logs::{EmittedLog, LogBatchFramer};
 use crate::pii::{MaskOut, PiiCache, PiiFirewall, RedactOutcome};
 use crate::server::RuntimeMetrics;
+use crate::sources::syslog::MAX_SYSLOG_TEXTS;
 use crate::sources::{decompress_http_body, mini_json, unix_now_ns};
 use crate::stateful::encode_ch_string;
+use crate::tape::{EventKind, EventTape, FieldValue, parse_syslog_into};
 use crate::wire::{
     append_len_field, encode_varint, peek_first_resource_service_name, read_varint,
     scan_export_logs_request,
@@ -463,6 +471,8 @@ pub(crate) struct DirectDestTarget {
     pub(crate) max_rows: usize,
     pub(crate) max_bytes: usize,
     pub(crate) vendor_cap_bytes: Option<usize>,
+    fields: FieldsForm,
+    fields_name: String,
 }
 
 impl DirectDestTarget {
@@ -536,9 +546,8 @@ impl DirectDestTarget {
                     endpoint_base.clone()
                 } else {
                     let format = clickhouse_format_name(format);
-                    format!(
-                        "{endpoint_base}/?database={database}&query=INSERT+INTO+{raw_table}+FORMAT+{format}"
-                    )
+                    let fields = cfg.fields_name();
+                    clickhouse_insert_uri(&endpoint_base, &database, &raw_table, fields, format)
                 }
             }
         };
@@ -560,6 +569,8 @@ impl DirectDestTarget {
             max_rows,
             max_bytes,
             vendor_cap_bytes,
+            fields: FieldsForm::of(cfg),
+            fields_name: cfg.fields_name().to_owned(),
         })
     }
 
@@ -576,11 +587,12 @@ impl DirectDestTarget {
             },
             "hallow_logs",
         );
-        format!(
-            "{}/?database={}&query=INSERT+INTO+{tbl}+FORMAT+{}",
-            self.endpoint_base,
-            self.database,
-            clickhouse_format_name(self.format)
+        clickhouse_insert_uri(
+            &self.endpoint_base,
+            &self.database,
+            &tbl,
+            &self.fields_name,
+            clickhouse_format_name(self.format),
         )
     }
 }
@@ -611,7 +623,6 @@ pub struct DirectRoutingPlan {
     routes: Vec<DirectRoute>,
     static_targets: Vec<usize>,
     is_per_batch_static: bool,
-    has_splunk_hec: bool,
 }
 
 impl DirectRoutingPlan {
@@ -630,11 +641,6 @@ impl DirectRoutingPlan {
             }
         }
 
-        let has_splunk_hec = targets.iter().any(|slot| {
-            slot.as_ref()
-                .is_some_and(|t| t.format == DirectDestFormat::SplunkHec)
-        });
-
         if cfg.destinations.routes.is_empty() {
             let static_targets: Vec<usize> = targets
                 .iter()
@@ -649,7 +655,6 @@ impl DirectRoutingPlan {
                 routes: Vec::new(),
                 static_targets,
                 is_per_batch_static: true,
-                has_splunk_hec,
             });
         }
 
@@ -706,13 +711,7 @@ impl DirectRoutingPlan {
             routes: compiled_routes,
             static_targets,
             is_per_batch_static,
-            has_splunk_hec,
         })
-    }
-
-    #[inline]
-    pub(crate) const fn has_splunk_hec(&self) -> bool {
-        self.has_splunk_hec
     }
 
     #[inline]
@@ -798,9 +797,12 @@ impl DirectLogState {
         self.plan.is_some()
     }
 
-    /// Whether a destination wants the attributes of logs from files.
-    pub(crate) fn wants_attributes(&self) -> bool {
-        self.decision == DirectPathDecision::FilesOnly
+    /// Whether a destination takes more than the time, severity, service and text of a log.
+    pub(crate) fn wants_fields(&self) -> bool {
+        self.plan.as_ref().is_some_and(|plan| {
+            let mut targets = plan.targets.iter().flatten();
+            targets.any(|t| t.fields.is_on() || t.format == DirectDestFormat::OtlpHttp)
+        })
     }
 
     /// The name of the path that logs take, for messages.
@@ -959,7 +961,6 @@ pub struct DirectLogRecord<'a> {
     pub severity_text: &'a [u8],
     pub service_name: &'a [u8],
     pub body: &'a [u8],
-    pub event_id: Option<&'a str>,
 }
 
 /// Text together with the marks of the buffer it was received in, when that buffer has any.
@@ -1204,20 +1205,16 @@ fn next_ws_token<'a>(
     Some(&src[start..*pos])
 }
 
-/// The time, the application and the end of the message id in an RFC 5424 header, whose version
-/// is one digit.
-fn header_words<'a>(
-    rest: &'a [u8],
-    separators: Separators<'_>,
-) -> Option<(&'a [u8], &'a [u8], usize)> {
+/// The time, host, application, process and message id in an RFC 5424 header, whose version is one
+/// digit, and where they end.
+fn header_words<'a>(rest: &'a [u8], separators: Separators<'_>) -> Option<([&'a [u8]; 5], usize)> {
     let mut pos = 0;
     let _version = next_ws_token(rest, &mut pos, separators)?;
-    let ts = next_ws_token(rest, &mut pos, separators)?;
-    let _host = next_ws_token(rest, &mut pos, separators)?;
-    let app = next_ws_token(rest, &mut pos, separators)?;
-    let _procid = next_ws_token(rest, &mut pos, separators)?;
-    let _msgid = next_ws_token(rest, &mut pos, separators)?;
-    Some((ts, app, pos))
+    let mut words = [&[][..]; 5];
+    for word in &mut words {
+        *word = next_ws_token(rest, &mut pos, separators)?;
+    }
+    Some((words, pos))
 }
 
 /// Same as [`header_words`] when the words are at most 64 bytes long together and have exactly one
@@ -1228,11 +1225,11 @@ fn usual_header_words<'a>(
     rest: &'a [u8],
     marks: &ByteMarks,
     at: usize,
-) -> Option<(&'a [u8], &'a [u8], usize)> {
+) -> Option<([&'a [u8]; 5], usize)> {
     const TS: usize = 2; // after the version and a space
     let ends = marks.window::<SEPARATOR>(at + TS);
     let mut left = ends;
-    let [ts, host, app, _procid, msgid] = [(); 5].map(|()| {
+    let [ts, host, app, process, msgid] = [(); 5].map(|()| {
         let end = left.trailing_zeros();
         left &= left.wrapping_sub(1);
         end as usize
@@ -1245,11 +1242,92 @@ fn usual_header_words<'a>(
     if (empty | not_space) << (63 - msgid) != 0 {
         return None;
     }
+    let words = &rest[TS..TS + msgid];
     Some((
-        &rest[TS..TS + ts],
-        &rest[TS + host + 1..TS + app],
+        [
+            &words[..ts],
+            &words[ts + 1..host],
+            &words[host + 1..app],
+            &words[app + 1..process],
+            &words[process + 1..],
+        ],
         TS + msgid,
     ))
+}
+
+/// What the header of a syslog message has besides the time, severity and service. Texts that are
+/// not there are `None`.
+#[derive(Debug, Clone, Copy, Default)]
+struct SyslogHeader<'a> {
+    numbers: Option<SyslogNumbers>,
+    host: Option<&'a [u8]>,
+    app: Option<&'a [u8]>,
+    process: Option<&'a [u8]>,
+    message: Option<&'a [u8]>,
+    /// It has structured data (`[id name="value"]`).
+    has_data: bool,
+}
+
+impl SyslogHeader<'_> {
+    /// Call `f` with all fields of the message `line` that this is the header of.
+    #[inline]
+    fn with_all_fields(
+        &self,
+        line: &[u8],
+        tape: &mut Option<EventTape>,
+        f: impl FnOnce(&LogFields<'_>),
+    ) {
+        if self.has_data {
+            self.with_data(line, tape, f);
+        } else {
+            self.with_words(f);
+        }
+    }
+
+    #[inline]
+    fn with_words(&self, f: impl FnOnce(&LogFields<'_>)) {
+        let mut list = [(&[][..], &[][..]); 4];
+        let mut len = 0;
+        for (name, text) in [
+            (b"host".as_slice(), self.host),
+            (b"app_name", self.app),
+            (b"proc_id", self.process),
+            (b"msg_id", self.message),
+        ] {
+            if let Some(text) = text {
+                list[len] = (name, text);
+                len += 1;
+            }
+        }
+        f(&LogFields {
+            list: &list[..len],
+            syslog: self.numbers,
+            ..Default::default()
+        });
+    }
+
+    /// Same as [`Self::with_words`] for a message with structured data. That is rare, so it is
+    /// read like on the standard path.
+    #[cold]
+    fn with_data(&self, line: &[u8], tape: &mut Option<EventTape>, f: impl FnOnce(&LogFields<'_>)) {
+        let tape = tape.get_or_insert_with(|| EventTape::with_capacity(8 * 1024, 64, 4));
+        tape.clear();
+        let event = tape.push_event(EventKind::Log, 0, 9, b"", b"");
+        let _ = parse_syslog_into(tape, event, line, DEFAULT_SYSLOG_YEAR);
+        let list: Vec<_> = tape
+            .iter_fields(event)
+            .filter_map(|(name, value)| match value {
+                FieldValue::Str(text) => Some((name, tape.slice(text))),
+                _ => None,
+            })
+            .take(MAX_SYSLOG_TEXTS)
+            .collect();
+        f(&LogFields {
+            list: &list,
+            syslog: self.numbers,
+            ..Default::default()
+        });
+    }
 }
 
 fn skip_syslog_sd(src: &[u8], pos: &mut usize) {
@@ -1310,7 +1388,13 @@ pub fn parse_syslog_direct<'a>(
     default_service: &'a [u8],
     day_cache: &mut DayCache,
 ) -> Option<DirectLogRecord<'a>> {
-    parse_syslog_text(LogText::unmarked(raw), default_service, day_cache)
+    let mut header = SyslogHeader::default();
+    parse_syslog_text(
+        LogText::unmarked(raw),
+        default_service,
+        day_cache,
+        &mut header,
+    )
 }
 
 // Copying the parsed record between calls would cost more than parsing it.
@@ -1320,6 +1404,7 @@ fn parse_syslog_text<'a>(
     raw: LogText<'a>,
     default_service: &'a [u8],
     day_cache: &mut DayCache,
+    header: &mut SyslogHeader<'a>,
 ) -> Option<DirectLogRecord<'a>> {
     let line = trim_crlf(raw.text);
     if line.is_empty() {
@@ -1339,7 +1424,6 @@ fn parse_syslog_text<'a>(
             severity_text: b"INFO",
             service_name: fallback_svc,
             body: line,
-            event_id: None,
         });
     }
     // (a `>` further away than this is not the end of a priority)
@@ -1350,7 +1434,6 @@ fn parse_syslog_text<'a>(
             severity_text: b"INFO",
             service_name: fallback_svc,
             body: line,
-            event_id: None,
         });
     };
     let close = close_rel + 1;
@@ -1361,7 +1444,6 @@ fn parse_syslog_text<'a>(
             severity_text: b"INFO",
             service_name: fallback_svc,
             body: line,
-            event_id: None,
         });
     }
     // (as text, because "+13" also counts as a number on the standard path)
@@ -1372,31 +1454,23 @@ fn parse_syslog_text<'a>(
             severity_text: b"INFO",
             service_name: fallback_svc,
             body: line,
-            event_id: None,
         });
     };
-    let Ok(pri) = pri_str.parse::<u16>() else {
+    let Ok(priority @ ..=191) = pri_str.parse::<u8>() else {
         return Some(DirectLogRecord {
             timestamp_ns: 0,
             severity_number: 9,
             severity_text: b"INFO",
             service_name: fallback_svc,
             body: line,
-            event_id: None,
         });
     };
-    if pri > 191 {
-        return Some(DirectLogRecord {
-            timestamp_ns: 0,
-            severity_number: 9,
-            severity_text: b"INFO",
-            service_name: fallback_svc,
-            body: line,
-            event_id: None,
-        });
-    }
 
-    let otlp_sev = syslog_severity_to_otlp((pri & 0x07) as u8);
+    header.numbers = Some(SyslogNumbers {
+        priority,
+        version: None,
+    });
+    let otlp_sev = syslog_severity_to_otlp(priority & 0x07);
     let sev_text = syslog_otlp_sev_text(otlp_sev);
     let rest = &line[close + 1..];
     let separators = match raw.marks {
@@ -1410,14 +1484,15 @@ fn parse_syslog_text<'a>(
             Separators::Marked(marks, at) => usual_header_words(rest, marks, at),
             Separators::Near(_) => None,
         };
-        let Some((ts, app, mut pos)) = words.or_else(|| header_words(rest, separators)) else {
+        let Some(([ts, host, app, process, message], mut pos)) =
+            words.or_else(|| header_words(rest, separators))
+        else {
             return Some(DirectLogRecord {
                 timestamp_ns: 0,
                 severity_number: otlp_sev,
                 severity_text: sev_text,
                 service_name: fallback_svc,
                 body: line,
-                event_id: None,
             });
         };
         let ts_ns = if ts == b"-" {
@@ -1428,6 +1503,15 @@ fn parse_syslog_text<'a>(
                 .or_else(|| crate::tape::parse_timestamp_ns(ts, 1970))
                 .unwrap_or(0)
         };
+        let given = |word: &'a [u8]| Some(word).filter(|word| *word != b"-");
+        header.numbers = Some(SyslogNumbers {
+            priority,
+            version: Some(rest[0] - b'0'),
+        });
+        header.host = given(host);
+        header.app = given(app);
+        header.process = given(process);
+        header.message = given(message);
         let svc = if app == b"-" || app.is_empty() {
             fallback_svc
         } else {
@@ -1440,6 +1524,7 @@ fn parse_syslog_text<'a>(
             if rest[pos] == b'-' && (pos + 1 == rest.len() || rest[pos + 1] == b' ') {
                 pos += 1;
             } else {
+                header.has_data = rest[pos] == b'[';
                 skip_syslog_sd(rest, &mut pos);
             }
         }
@@ -1457,7 +1542,6 @@ fn parse_syslog_text<'a>(
             severity_text: sev_text,
             service_name: svc,
             body,
-            event_id: None,
         });
     }
 
@@ -1473,7 +1557,7 @@ fn parse_syslog_text<'a>(
             pos += 1;
         }
     }
-    let _host = next_ws_token(rest, &mut pos, separators);
+    header.host = next_ws_token(rest, &mut pos, separators);
     while pos < rest.len() && rest[pos] == b' ' {
         pos += 1;
     }
@@ -1487,10 +1571,12 @@ fn parse_syslog_text<'a>(
         let app = if let Some(lb) = memchr(b'[', tag)
             && tag.ends_with(b"]")
         {
+            header.process = Some(&tag[lb + 1..tag.len() - 1]);
             &tag[..lb]
         } else {
             tag
         };
+        header.app = Some(app);
         let svc = if app.is_empty() { fallback_svc } else { app };
         let msg = tail[colon + 1..]
             .strip_prefix(b" ")
@@ -1506,7 +1592,6 @@ fn parse_syslog_text<'a>(
         severity_text: sev_text,
         service_name: svc,
         body,
-        event_id: None,
     })
 }
 
@@ -1851,6 +1936,138 @@ const ROW_MIDDLES: usize = 16;
 /// Longer names are encoded every time, so that they do not hold on to memory.
 const MAX_KEPT_NAME_BYTES: usize = 128;
 
+/// What masks a row while it is written.
+#[derive(Default)]
+struct Masking<'c> {
+    with: Option<(&'c PiiFirewall, &'c mut PiiCache)>,
+    body: bool,
+    fields: bool,
+}
+
+impl Masking<'_> {
+    /// `text` as it may be sent, or nothing when the field has to go.
+    #[inline]
+    fn field<'a>(&mut self, name: &[u8], text: &'a [u8]) -> Option<Cow<'a, [u8]>> {
+        match &mut self.with {
+            Some((pii, cache)) if self.fields => pii.mask_field(name, text, cache),
+            _ => Some(Cow::Borrowed(text)),
+        }
+    }
+}
+
+/// Fields that many logs have in common, as they are and encoded.
+#[derive(Debug, Default)]
+struct KeptFields {
+    raw: Vec<u8>,
+    text: FieldsText,
+    kept: bool,
+}
+
+impl KeptFields {
+    /// More than this is encoded every time, so that it does not hold on to memory.
+    const MAX_BYTES: usize = 8192;
+
+    /// Whether `raw` has to be encoded.
+    #[inline]
+    fn is_new(&mut self, raw: &[u8]) -> bool {
+        if self.kept && self.raw == raw {
+            return false;
+        }
+        self.text.clear();
+        self.raw.clear();
+        self.kept = raw.len() <= Self::MAX_BYTES;
+        if self.kept {
+            self.raw.extend_from_slice(raw);
+        }
+        true
+    }
+}
+
+/// Encodes the fields of the rows of one destination.
+#[derive(Debug, Default)]
+struct RowFields {
+    /// Those that only this row has.
+    own: FieldsText,
+    /// The numbers in syslog headers, for each severity.
+    syslog: [(Option<SyslogNumbers>, FieldsText); 8],
+    record: KeptFields,
+    resource: KeptFields,
+    /// Two of the fields in `record` and `resource` may have the same name.
+    may_repeat: bool,
+}
+
+impl RowFields {
+    fn write(
+        &mut self,
+        form: &FieldsForm,
+        fields: &LogFields<'_>,
+        masking: &mut Masking<'_>,
+        out: &mut Vec<u8>,
+    ) {
+        self.own.clear();
+        if !form.is_on() {
+            return form.write(&[], out);
+        }
+        let new_record = self.record.is_new(fields.record);
+        let new_resource = self.resource.is_new(fields.resource);
+        if new_record || new_resource {
+            self.may_repeat = fields.may_repeat();
+        }
+        if self.may_repeat {
+            (self.record.kept, self.resource.kept) = (false, false);
+            fields.for_each(|name, text, is_text| {
+                if !is_text {
+                    form.add(&mut self.own, name, text);
+                } else if let Some(text) = masking.field(name, text) {
+                    form.add(&mut self.own, name, &text);
+                }
+            });
+            return form.write(&[&self.own], out);
+        }
+
+        fields.for_each_id(|name, id| form.add(&mut self.own, name, id));
+        for (name, text) in fields.list {
+            if let Some(text) = masking.field(name, text) {
+                form.add(&mut self.own, name, &text);
+            }
+        }
+        let syslog = &mut self.syslog[fields.syslog.map_or(0, |n| usize::from(n.priority & 7))];
+        if syslog.0 != fields.syslog {
+            syslog.0 = fields.syslog;
+            syslog.1.clear();
+            if let Some(numbers) = fields.syslog {
+                numbers.for_each(|name, number| form.add(&mut syslog.1, name, number));
+            }
+        }
+        if new_record {
+            for_each_attribute(fields.record, RECORD_ATTRIBUTES, |name, value| {
+                let text = value_text(value);
+                if is_number(value) {
+                    form.add(&mut self.record.text, name, &text);
+                } else if let Some(masked) = masking.field(name, &text) {
+                    self.record.kept &= matches!(masked, Cow::Borrowed(_));
+                    form.add(&mut self.record.text, name, &masked);
+                } else {
+                    self.record.kept = false;
+                }
+            });
+        }
+        if new_resource {
+            let masked = match &mut masking.with {
+                Some((pii, cache)) if masking.fields => {
+                    Cow::Owned(pii.redact_resource(fields.resource, cache))
+                }
+                _ => Cow::Borrowed(fields.resource),
+            };
+            for_each_resource_attribute(&masked, |name, value| {
+                form.add(&mut self.resource.text, name, &value_text(value));
+            });
+        }
+        let parts = [&self.own, &syslog.1, &self.record.text, &self.resource.text];
+        form.write(&parts, out);
+    }
+}
+
 #[derive(Debug)]
 struct DirectDestBuffer {
     /// The last one is for long names and is emptied after each row.
@@ -1862,6 +2079,7 @@ struct DirectDestBuffer {
     batch_uid: u64,
     resolved_uri: Option<String>,
     otlp: OtlpGroup,
+    fields: RowFields,
 }
 
 /// The logs of one service in an OTLP batch. How long they are together is only known at the end,
@@ -1948,6 +2166,7 @@ impl DirectDestBuffer {
                 batch_uid: 0,
                 resolved_uri: None,
                 otlp: OtlpGroup::default(),
+                fields: RowFields::default(),
             }
         } else {
             Self {
@@ -1959,6 +2178,7 @@ impl DirectDestBuffer {
                 batch_uid: 0,
                 resolved_uri: None,
                 otlp: OtlpGroup::default(),
+                fields: RowFields::default(),
             }
         }
     }
@@ -2088,9 +2308,9 @@ impl DirectDestBuffer {
         sev_num: u8,
         sev_text: &[u8],
         svc: &[u8],
-        body: RowBody<'_, '_>,
-        explicit_event_id: Option<&str>,
-        attributes: &[u8],
+        body: LogText<'_>,
+        fields: &LogFields<'_>,
+        mut masking: Masking<'_>,
     ) {
         if self.rows == 0 {
             self.ensure_buf(target.max_bytes.min(DEFAULT_OUT_POOL_BUF_BYTES));
@@ -2119,8 +2339,7 @@ impl DirectDestBuffer {
             }
             DirectDestFormat::OtlpHttp => {
                 self.otlp.open(svc, buf);
-                let (RowBody::Text(text) | RowBody::Mask(text, ..)) = &body;
-                push_otlp_record(buf, ts_ns, &self.middles[middle], text.text, attributes);
+                push_otlp_record(buf, ts_ns, &self.middles[middle], body.text, fields.record);
                 if middle == ROW_MIDDLES {
                     self.middles[middle] = RowMiddle::default();
                 }
@@ -2131,10 +2350,12 @@ impl DirectDestBuffer {
         self.middles[middle].write(buf);
         if target.format == DirectDestFormat::SplunkHec {
             // Always finished text here, so the id is made from what is sent.
-            if let Some(id) = explicit_event_id {
-                push_json_bytes_lossy(buf, id.as_bytes());
+            let id = fields.event_id();
+            if let Some(id) =
+                id.and_then(|(name, id)| masking.field(name, &id).map(Cow::into_owned))
+            {
+                push_json_bytes_lossy(buf, &id);
             } else {
-                let (RowBody::Text(text) | RowBody::Mask(text, ..)) = &body;
                 buf.push(b'"');
                 buf.extend_from_slice(&splunk_event_id(
                     self.batch_uid,
@@ -2142,21 +2363,30 @@ impl DirectDestBuffer {
                     ts_ns,
                     sev_num,
                     &utf8_lossy(svc),
-                    &utf8_lossy(text.text),
+                    &utf8_lossy(body.text),
                 ));
                 buf.push(b'"');
             }
-            buf.extend_from_slice(b"},\"event\":\"");
+            self.fields.write(&target.fields, fields, &mut masking, buf);
+            buf.extend_from_slice(b",\"event\":\"");
         }
+        let row_body = match &mut masking.with {
+            Some((pii, cache)) if masking.body => RowBody::Mask(body, pii, cache),
+            _ => RowBody::Text(body),
+        };
         if target.format == DirectDestFormat::ClickhouseRowBinary {
-            body.write_binary(buf);
+            row_body.write_binary(buf);
         } else {
-            body.write::<true>(buf);
-            buf.extend_from_slice(if target.format == DirectDestFormat::WebhookJson {
-                b"\"}"
-            } else {
-                b"\"}\n"
-            });
+            row_body.write::<true>(buf);
+            buf.push(b'"');
+        }
+        if target.format != DirectDestFormat::SplunkHec {
+            self.fields.write(&target.fields, fields, &mut masking, buf);
+        }
+        match target.format {
+            DirectDestFormat::WebhookJson => buf.push(b'}'),
+            DirectDestFormat::ClickhouseRowBinary => {}
+            _ => buf.extend_from_slice(b"}\n"),
         }
         if middle == ROW_MIDDLES {
             self.middles[middle] = RowMiddle::default();
@@ -2282,14 +2512,24 @@ fn split_otlp(raw: &[u8], rows: usize) -> Option<(Vec<u8>, Vec<u8>)> {
     Some((left?.0.to_vec(), right?.0.to_vec()))
 }
 
-/// Where the first `rows` rows of a `RowBinary` batch end.
-fn end_of_binary_rows(raw: &[u8], rows: usize) -> Option<usize> {
+/// Where the first `rows` rows of a `RowBinary` batch end. Rows may have a map of other fields.
+fn end_of_binary_rows(raw: &[u8], rows: usize, has_fields: bool) -> Option<usize> {
+    fn skip_text(raw: &[u8], at: &mut usize) -> Option<()> {
+        let len = read_varint(raw, at).ok()?;
+        *at = at.checked_add(usize::try_from(len).ok()?)?;
+        Some(())
+    }
     let mut at = 0usize;
     for _ in 0..rows {
         at += 9; // time and severity number
         for _ in 0..3 {
-            let len = read_varint(raw, &mut at).ok()?;
-            at = at.checked_add(usize::try_from(len).ok()?)?;
+            skip_text(raw, &mut at)?;
+        }
+        if has_fields {
+            for _ in 0..read_varint(raw, &mut at).ok()? {
+                skip_text(raw, &mut at)?;
+                skip_text(raw, &mut at)?;
+            }
         }
     }
     (at <= raw.len()).then_some(at)
@@ -2370,7 +2610,8 @@ pub(crate) fn split_encoded_batch(
     let (left, right) = if batch.content_type == PROTOBUF {
         split_otlp(&raw, first_rows)?
     } else if batch.content_type == BINARY {
-        let (left, right) = raw.split_at(end_of_binary_rows(&raw, first_rows)?);
+        let has_fields = end_of_binary_rows(&raw, batch.event_count, false) != Some(raw.len());
+        let (left, right) = raw.split_at(end_of_binary_rows(&raw, first_rows, has_fields)?);
         (left.to_vec(), right.to_vec())
     } else {
         let (left, right) = raw.split_at(end_of_rows(&raw, first_rows)?);
@@ -2419,6 +2660,8 @@ pub struct DirectBatchSession {
     output_pool: Option<Arc<BufferPool>>,
     pii_cache: PiiCache,
     masked: Vec<u8>,
+    /// Reads the structured data of syslog messages.
+    tape: Option<EventTape>,
     day_cache: DayCache,
     route_scratch: Vec<usize>,
     pending_input_records: u64,
@@ -2448,6 +2691,7 @@ impl DirectBatchSession {
             output_pool,
             pii_cache: state.pii.new_cache(),
             masked: Vec::new(),
+            tape: None,
             day_cache: DayCache::default(),
             route_scratch: Vec::with_capacity(8),
             pending_input_records: 0,
@@ -2495,28 +2739,35 @@ impl DirectBatchSession {
         source_max_rows: usize,
         ready: &mut Vec<ReadyDirectBatch>,
     ) -> bool {
-        let Some(mut rec) = parse_syslog_text(raw, default_service, &mut self.day_cache) else {
+        let mut header = SyslogHeader::default();
+        let Some(mut rec) =
+            parse_syslog_text(raw, default_service, &mut self.day_cache, &mut header)
+        else {
             return false;
         };
         if rec.timestamp_ns == 0 {
             rec.timestamp_ns = unix_now_ns();
         }
         let body = raw.part(rec.body);
-        self.push_with_body(&rec, body, &[], state, source_max_rows, ready);
+        let mut tape = self.tape.take();
+        header.with_all_fields(raw.text, &mut tape, |fields| {
+            self.push_with_body(&rec, body, fields, true, state, source_max_rows, ready);
+        });
+        self.tape = tape;
         true
     }
 
     /// Mask and encode one parsed [`DirectLogRecord`] directly into every matching destination
     /// buffer in `state`.
-    pub fn push_record(
+    fn push_record(
         &mut self,
         rec: &DirectLogRecord<'_>,
+        fields: &LogFields<'_>,
         state: &DirectLogState,
-        source_max_rows: usize,
         ready: &mut Vec<ReadyDirectBatch>,
     ) {
         let body = LogText::unmarked(rec.body);
-        self.push_with_body(rec, body, &[], state, source_max_rows, ready);
+        self.push_with_body(rec, body, fields, true, state, usize::MAX, ready);
     }
 
     /// Mask and encode one log from a file. `attributes` are those of the file, encoded and masked
@@ -2537,19 +2788,28 @@ impl DirectBatchSession {
             severity_text: b"INFO",
             service_name,
             body: body.text,
-            event_id: None,
         };
-        self.push_with_body(&rec, body, attributes, state, usize::MAX, ready);
+        let fields = LogFields {
+            record: attributes,
+            ..Default::default()
+        };
+        self.push_with_body(&rec, body, &fields, false, state, usize::MAX, ready);
     }
 
-    /// `body` is `rec.body`, with marks if it has any.
+    /// `body` is `rec.body`, with marks if it has any. With `mask_fields` the `fields` are not masked
+    /// yet.
     #[inline(always)]
-    #[allow(clippy::inline_always)]
+    #[allow(
+        clippy::inline_always,
+        clippy::too_many_arguments,
+        clippy::too_many_lines
+    )]
     fn push_with_body(
         &mut self,
         rec: &DirectLogRecord<'_>,
         body: LogText<'_>,
-        attributes: &[u8],
+        fields: &LogFields<'_>,
+        mask_fields: bool,
         state: &DirectLogState,
         source_max_rows: usize,
         ready: &mut Vec<ReadyDirectBatch>,
@@ -2607,6 +2867,7 @@ impl DirectBatchSession {
             }
         }
 
+        let masking = state.pii.is_enabled() && (mask_in_place || mask_fields);
         for &dest_idx in dests {
             let Some(target) = plan.target(dest_idx) else {
                 continue;
@@ -2622,13 +2883,13 @@ impl DirectBatchSession {
                 rec.severity_number,
                 sev_text,
                 svc,
-                if mask_in_place {
-                    RowBody::Mask(body, &state.pii, &mut self.pii_cache)
-                } else {
-                    RowBody::Text(body)
+                body,
+                fields,
+                Masking {
+                    with: masking.then_some((&*state.pii, &mut self.pii_cache)),
+                    body: mask_in_place,
+                    fields: mask_fields,
                 },
-                rec.event_id,
-                attributes,
             );
 
             // Enforce hard vendor payload cap (e.g. Splunk HEC 5 MiB) before emitting.
@@ -2647,9 +2908,13 @@ impl DirectBatchSession {
                     rec.severity_number,
                     sev_text,
                     svc,
-                    RowBody::Text(body),
-                    rec.event_id,
-                    attributes,
+                    body,
+                    fields,
+                    Masking {
+                        with: masking.then_some((&*state.pii, &mut self.pii_cache)),
+                        body: false,
+                        fields: mask_fields,
+                    },
                 );
             }
 
@@ -2746,7 +3011,7 @@ struct RequestLogs {
 enum RequestFormat {
     Otlp,
     HecEvents { service: String },
-    HecRaw { service: String },
+    HecRaw(HecRawFields),
 }
 
 /// How much finished batches of a request may hold before they have to be delivered.
@@ -2802,10 +3067,10 @@ impl RequestLogs {
                 ready,
                 &mut limit,
             )?,
-            RequestFormat::HecRaw { service } => encode_splunk_hec_raw_into_session(
+            RequestFormat::HecRaw(common) => encode_splunk_hec_raw_into_session(
                 &self.body,
                 &mut self.done,
-                service.as_bytes(),
+                common,
                 state,
                 session,
                 ready,
@@ -2834,7 +3099,7 @@ impl RequestLogs {
                 }
                 Some(count)
             }
-            RequestFormat::HecRaw { .. } => Some(
+            RequestFormat::HecRaw(_) => Some(
                 self.body[self.done..]
                     .split(|&b| b == b'\n')
                     .filter(|line| !matches!(*line, b"" | b"\r"))
@@ -2854,11 +3119,6 @@ fn encode_otlp_logs_into_session(
     ready: &mut Vec<ReadyDirectBatch>,
     limit: &mut PartLimit,
 ) -> (usize, bool) {
-    let check_event_id = state
-        .plan
-        .as_ref()
-        .is_some_and(DirectRoutingPlan::has_splunk_hec);
-    let mut eid_pii_scratch = Vec::new();
     let (mut seen, mut done, mut full) = (0usize, skip, false);
 
     let scanned = scan_export_logs_request(otlp_wire, |rec| {
@@ -2881,40 +3141,18 @@ fn encode_otlp_logs_into_session(
         } else {
             rec.severity_text
         };
-        let resolved_eid = if check_event_id {
-            resolve_otlp_event_id_with_pii(rec.raw_log_record, &state.pii, &mut eid_pii_scratch)
-        } else {
-            None
-        };
         let direct_rec = DirectLogRecord {
             timestamp_ns: ts_ns,
             severity_number: rec.severity_number,
             severity_text: sev_text,
             service_name: svc,
             body: rec.body,
-            event_id: resolved_eid.as_deref(),
         };
-        session.push_record(&direct_rec, state, usize::MAX, ready);
+        session.push_record(&direct_rec, &LogFields::of(&rec), state, ready);
         done = seen;
         full = limit.reached(ready);
     });
     (done, scanned.is_err())
-}
-
-fn resolve_otlp_event_id_with_pii(
-    raw_log_record: &[u8],
-    pii: &PiiFirewall,
-    scratch: &mut Vec<u8>,
-) -> Option<String> {
-    let eid = find_otlp_log_event_id(raw_log_record)?;
-    if !pii.is_enabled() {
-        return Some(eid);
-    }
-    match pii.redact_slice(eid.as_bytes(), scratch) {
-        RedactOutcome::Clean(_) => Some(eid),
-        RedactOutcome::Redacted { .. } => Some(String::from_utf8_lossy(scratch).into_owned()),
-        RedactOutcome::DropField => None,
-    }
 }
 
 /// Outcome of handling a Splunk HEC HTTP intake request on the direct path.
@@ -2941,7 +3179,7 @@ fn parse_splunk_epoch_ns(raw: &[u8]) -> u64 {
 
 /// Pass the fields of the next event to `field` and move `pos` past it. False at the end of the
 /// request, `None` if what follows is not a JSON object.
-fn next_hec_event<'a>(
+pub(crate) fn next_hec_event<'a>(
     body: &'a [u8],
     pos: &mut usize,
     field: impl FnMut(&str, &'a [u8]),
@@ -2952,6 +3190,136 @@ fn next_hec_event<'a>(
     }
     mini_json::object_fields(body, pos, 1, field)?;
     Some(true)
+}
+
+/// One event of a Splunk HEC request.
+#[derive(Debug, Default)]
+pub(crate) struct HecEvent<'a> {
+    text: Option<Cow<'a, str>>,
+    host: Cow<'a, str>,
+    source: Cow<'a, str>,
+    sourcetype: Cow<'a, str>,
+    index: Cow<'a, str>,
+    timestamp_ns: u64,
+    /// Its `fields`, as OTLP attributes.
+    fields: Vec<u8>,
+}
+
+impl<'a> HecEvent<'a> {
+    pub(crate) fn set(&mut self, name: &str, value: &'a [u8]) {
+        match name {
+            "event" => self.text = Some(mini_json::value_text(value)),
+            "host" => self.host = mini_json::value_text(value),
+            "source" => self.source = mini_json::value_text(value),
+            "sourcetype" => self.sourcetype = mini_json::value_text(value),
+            "index" => self.index = mini_json::value_text(value),
+            "time" => self.timestamp_ns = parse_splunk_epoch_ns(value),
+            "fields" => append_hec_fields(value, &mut self.fields),
+            _ => {}
+        }
+    }
+
+    /// Call `f` with the event, which is `raw` in the request.
+    pub(crate) fn push(
+        &self,
+        raw: &[u8],
+        default_service: &str,
+        f: impl FnOnce(DirectLogRecord<'_>, &LogFields<'_>),
+    ) {
+        let text = match &self.text {
+            Some(text) => Cow::Borrowed(&**text),
+            None => utf8_lossy(raw),
+        };
+        let service = [&*self.sourcetype, &*self.source]
+            .into_iter()
+            .find(|name| !name.is_empty())
+            .unwrap_or(default_service);
+        let rec = DirectLogRecord {
+            timestamp_ns: self.timestamp_ns,
+            severity_number: 9,
+            severity_text: b"INFO",
+            service_name: service.as_bytes(),
+            body: text.as_bytes(),
+        };
+        let (list, len) = hec_list([&self.host, &self.source, &self.sourcetype, &self.index]);
+        let fields = LogFields {
+            list: &list[..len],
+            record: &self.fields,
+            ..Default::default()
+        };
+        f(rec, &fields);
+    }
+}
+
+/// Names and texts, of which the first ones are in use.
+type HecList<'a> = ([(&'static [u8], &'a [u8]); 4], usize);
+
+/// The host, source, source type and index of a Splunk HEC event, as far as there are any, with the
+/// names that they get here.
+fn hec_list(values: [&str; 4]) -> HecList<'_> {
+    let mut list = [(&[][..], &[][..]); 4];
+    let mut len = 0;
+    for (name, value) in HEC_FIELDS.into_iter().zip(values) {
+        if !value.is_empty() {
+            list[len] = (name, value.as_bytes());
+            len += 1;
+        }
+    }
+    (list, len)
+}
+
+const HEC_FIELDS: [&[u8]; 4] = [
+    b"host",
+    b"splunk.source",
+    b"splunk.sourcetype",
+    b"splunk.index",
+];
+
+/// Append the `fields` object of a Splunk HEC event as OTLP attributes.
+fn append_hec_fields(object: &[u8], out: &mut Vec<u8>) {
+    mini_json::for_each_object_field(object, |name, value| {
+        if !name.is_empty() {
+            let text = mini_json::value_text(value);
+            append_attribute(RECORD_ATTRIBUTES, name.as_bytes(), text.as_bytes(), out);
+        }
+    });
+}
+
+/// The value of the last `name` in a URL query.
+fn query_value<'a>(query: &'a str, name: &str) -> &'a str {
+    query
+        .split('&')
+        .filter_map(|pair| pair.split_once('='))
+        .filter_map(|(key, value)| (key == name).then_some(value))
+        .next_back()
+        .unwrap_or("")
+}
+
+/// What all lines of a raw Splunk HEC request have in common.
+#[derive(Debug, Default, PartialEq, Eq)]
+pub(crate) struct HecRawFields {
+    pub(crate) service: String,
+    /// See [`HEC_FIELDS`].
+    values: [String; 4],
+}
+
+impl HecRawFields {
+    pub(crate) fn new(query: &str, default_service: &str) -> Self {
+        let values = ["host", "source", "sourcetype", "index"].map(|name| query_value(query, name));
+        let service = if values[2].is_empty() {
+            default_service
+        } else {
+            values[2]
+        };
+        Self {
+            service: service.to_owned(),
+            values: values.map(str::to_owned),
+        }
+    }
+
+    pub(crate) fn list(&self) -> HecList<'_> {
+        hec_list(self.values.each_ref().map(String::as_str))
+    }
 }
 
 fn encode_splunk_hec_events_into_session(
@@ -2965,42 +3333,18 @@ fn encode_splunk_hec_events_into_session(
 ) -> Option<usize> {
     let mut count = 0usize;
     while !limit.reached(ready) {
-        let mut event_body: Option<Cow<'_, str>> = None;
-        let mut source = Cow::Borrowed("");
-        let mut sourcetype = Cow::Borrowed("");
-        let mut ts_ns = 0u64;
-
+        let mut event = HecEvent::default();
         mini_json::skip_ws(body, pos);
         let start = *pos;
-        if !next_hec_event(body, pos, |k, v| match k {
-            "event" => event_body = Some(mini_json::value_text(v)),
-            "source" => source = mini_json::value_text(v),
-            "sourcetype" => sourcetype = mini_json::value_text(v),
-            "time" => ts_ns = parse_splunk_epoch_ns(v),
-            _ => {}
-        })? {
+        if !next_hec_event(body, pos, |name, value| event.set(name, value))? {
             break;
         }
-        if ts_ns == 0 {
-            ts_ns = unix_now_ns();
+        if event.timestamp_ns == 0 {
+            event.timestamp_ns = unix_now_ns();
         }
-        let ev_text = event_body.unwrap_or_else(|| utf8_lossy(&body[start..*pos]));
-        let svc = if !sourcetype.is_empty() {
-            sourcetype.as_bytes()
-        } else if !source.is_empty() {
-            source.as_bytes()
-        } else {
-            default_service.as_bytes()
-        };
-        let rec = DirectLogRecord {
-            timestamp_ns: ts_ns,
-            severity_number: 9,
-            severity_text: b"INFO",
-            service_name: svc,
-            body: ev_text.as_bytes(),
-            event_id: None,
-        };
-        session.push_record(&rec, state, usize::MAX, ready);
+        event.push(&body[start..*pos], default_service, |rec, fields| {
+            session.push_record(&rec, fields, state, ready);
+        });
         count += 1;
     }
     Some(count)
@@ -3009,12 +3353,17 @@ fn encode_splunk_hec_events_into_session(
 fn encode_splunk_hec_raw_into_session(
     body: &[u8],
     pos: &mut usize,
-    service: &[u8],
+    common: &HecRawFields,
     state: &DirectLogState,
     session: &mut DirectBatchSession,
     ready: &mut Vec<ReadyDirectBatch>,
     limit: &mut PartLimit,
 ) -> usize {
+    let (list, len) = common.list();
+    let fields = LogFields {
+        list: &list[..len],
+        ..Default::default()
+    };
     let mut count = 0usize;
     while *pos < body.len() && !limit.reached(ready) {
         let rest = &body[*pos..];
@@ -3029,11 +3378,10 @@ fn encode_splunk_hec_raw_into_session(
             timestamp_ns: unix_now_ns(),
             severity_number: 9,
             severity_text: b"INFO",
-            service_name: service,
+            service_name: common.service.as_bytes(),
             body: trimmed,
-            event_id: None,
         };
-        session.push_record(&rec, state, usize::MAX, ready);
+        session.push_record(&rec, &fields, state, ready);
         count += 1;
     }
     count
@@ -3050,18 +3398,14 @@ pub async fn dispatch_splunk_hec_direct(
     state: &Arc<DirectLogState>,
     ctx: &DirectLogContext,
 ) -> HecDirectOutcome {
-    let sourcetype = query
-        .split('&')
-        .filter_map(|pair| pair.strip_prefix("sourcetype="))
-        .next_back()
-        .filter(|sourcetype| is_raw && !sourcetype.is_empty());
-    let service = sourcetype.unwrap_or(default_service).to_owned();
     let request = RequestLogs {
         body: body.clone(),
         format: if is_raw {
-            RequestFormat::HecRaw { service }
+            RequestFormat::HecRaw(HecRawFields::new(query, default_service))
         } else {
-            RequestFormat::HecEvents { service }
+            RequestFormat::HecEvents {
+                service: default_service.to_owned(),
+            }
         },
         done: 0,
         broken: false,
@@ -3069,8 +3413,60 @@ pub async fn dispatch_splunk_hec_direct(
     ctx.dispatch(request, state).await
 }
 
-/// Deterministic helper used by differential tests to encode a Splunk HEC `/services/collector/event`
-/// or `/services/collector/raw` payload directly for one destination with an explicit `batch_uid`.
+/// Encodes logs for one destination with a batch id that is given, for tests that compare the
+/// direct path with the standard one.
+struct OneDestination<'p> {
+    target: DirectDestTarget,
+    buffer: DirectDestBuffer,
+    pii: &'p PiiFirewall,
+    cache: PiiCache,
+}
+
+impl<'p> OneDestination<'p> {
+    fn new(cfg: &DestinationConfig, pii: &'p PiiFirewall, batch_uid: u64) -> Option<Self> {
+        let mut buffer = DirectDestBuffer::new(4096, None);
+        buffer.batch_uid = batch_uid;
+        Some(Self {
+            target: DirectDestTarget::from_config(0, cfg)?,
+            buffer,
+            pii,
+            cache: pii.new_cache(),
+        })
+    }
+
+    fn push(&mut self, rec: &DirectLogRecord<'_>, fields: &LogFields<'_>) {
+        let body = match self.pii.redact_slice_cached(rec.body, &mut self.cache) {
+            RedactOutcome::Clean(_) => rec.body.to_vec(),
+            RedactOutcome::Redacted { .. } => self.cache.scratch.clone(),
+            RedactOutcome::DropField => Vec::new(),
+        };
+        let service = match rec.service_name {
+            b"" => b"unknown",
+            name => name,
+        };
+        self.buffer.append_encoded(
+            &self.target,
+            rec.timestamp_ns,
+            rec.severity_number,
+            rec.severity_text,
+            service,
+            LogText::unmarked(&body),
+            fields,
+            Masking {
+                with: Some((self.pii, &mut self.cache)),
+                body: false,
+                fields: true,
+            },
+        );
+    }
+
+    fn finish(mut self) -> Option<EncodedHttpBatch> {
+        self.buffer.finish(&self.target).map(|ready| ready.batch)
+    }
+}
+
+/// Encode a Splunk HEC `/services/collector/event` or `/services/collector/raw` payload directly
+/// for one destination, for tests. Events without a time get `fallback_ts_ns`.
 #[allow(clippy::too_many_arguments)]
 pub fn encode_splunk_hec_direct_for_dest(
     body: &[u8],
@@ -3082,158 +3478,75 @@ pub fn encode_splunk_hec_direct_for_dest(
     dest_cfg: &DestinationConfig,
     batch_uid: u64,
 ) -> Option<EncodedHttpBatch> {
-    let target = DirectDestTarget::from_config(0, dest_cfg)?;
-    let mut pii_cache = pii.new_cache();
-    let mut dbuf = DirectDestBuffer::new(4096, None);
-    dbuf.batch_uid = batch_uid;
-
-    let mut push_one = |ts_ns: u64, svc: &[u8], ev_body: &[u8]| {
-        let svc_eff = if svc.is_empty() { b"unknown" } else { svc };
-        let masked: &[u8] = if pii.is_enabled() && !ev_body.is_empty() {
-            match pii.redact_slice_cached(ev_body, &mut pii_cache) {
-                RedactOutcome::Clean(_) => ev_body,
-                RedactOutcome::Redacted { .. } => &pii_cache.scratch,
-                RedactOutcome::DropField => b"",
-            }
-        } else {
-            ev_body
-        };
-        dbuf.append_encoded(
-            &target,
-            ts_ns,
-            9,
-            b"INFO",
-            svc_eff,
-            RowBody::Text(LogText::unmarked(masked)),
-            None,
-            &[],
-        );
-    };
-
+    let mut dest = OneDestination::new(dest_cfg, pii, batch_uid)?;
     if is_raw {
-        let mut sourcetype = "";
-        for pair in query.split('&') {
-            if let Some(("sourcetype", v)) = pair.split_once('=') {
-                sourcetype = v;
-            }
-        }
-        let svc = if sourcetype.is_empty() {
-            default_service.as_bytes()
-        } else {
-            sourcetype.as_bytes()
+        let common = HecRawFields::new(query, default_service);
+        let (list, len) = common.list();
+        let fields = LogFields {
+            list: &list[..len],
+            ..Default::default()
         };
         for line in body.split(|&b| b == b'\n') {
-            let trimmed = line.strip_suffix(b"\r").unwrap_or(line);
-            if trimmed.is_empty() {
-                continue;
+            let line = line.strip_suffix(b"\r").unwrap_or(line);
+            if !line.is_empty() {
+                let rec = DirectLogRecord {
+                    timestamp_ns: fallback_ts_ns,
+                    severity_number: 9,
+                    severity_text: b"INFO",
+                    service_name: common.service.as_bytes(),
+                    body: line,
+                };
+                dest.push(&rec, &fields);
             }
-            push_one(fallback_ts_ns, svc, trimmed);
         }
-    } else {
-        let mut pos = 0usize;
-        loop {
-            mini_json::skip_ws(body, &mut pos);
-            if pos >= body.len() {
-                break;
-            }
-            let (start, end) = mini_json::skip_value(body, &mut pos, 0)?;
-            let obj = &body[start..end];
-            if !obj.starts_with(b"{") {
-                return None;
-            }
-            let mut event_body: Option<String> = None;
-            let mut source = String::new();
-            let mut sourcetype = String::new();
-            let mut ts_ns = 0u64;
-            if !mini_json::for_each_object_field(obj, |k, v| match k {
-                "event" => event_body = Some(mini_json::value_as_string(v)),
-                "source" => source = mini_json::value_as_string(v),
-                "sourcetype" => sourcetype = mini_json::value_as_string(v),
-                "time" => ts_ns = parse_splunk_epoch_ns(v),
-                _ => {}
-            }) {
-                return None;
-            }
-            if ts_ns == 0 {
-                ts_ns = fallback_ts_ns;
-            }
-            let ev_text: Cow<'_, str> = match event_body {
-                Some(s) => Cow::Owned(s),
-                None => utf8_lossy(obj),
-            };
-            let svc = if !sourcetype.is_empty() {
-                sourcetype.as_bytes()
-            } else if !source.is_empty() {
-                source.as_bytes()
-            } else {
-                default_service.as_bytes()
-            };
-            push_one(ts_ns, svc, ev_text.as_bytes());
-        }
+        return dest.finish();
     }
-    dbuf.finish(&target).map(|r| r.batch)
+    let mut pos = 0;
+    loop {
+        let mut event = HecEvent::default();
+        mini_json::skip_ws(body, &mut pos);
+        let start = pos;
+        if !next_hec_event(body, &mut pos, |name, value| event.set(name, value))? {
+            return dest.finish();
+        }
+        if event.timestamp_ns == 0 {
+            event.timestamp_ns = fallback_ts_ns;
+        }
+        event.push(&body[start..pos], default_service, |rec, fields| {
+            dest.push(&rec, fields);
+        });
+    }
 }
 
-/// Deterministic helper used by differential tests to encode an OTLP `ExportLogsServiceRequest`
-/// directly for one destination with an explicit `batch_uid`.
+/// Encode an OTLP `ExportLogsServiceRequest` directly for one destination, for tests.
 pub fn encode_otlp_logs_direct_for_dest(
     otlp_wire: &[u8],
     pii: &PiiFirewall,
     dest_cfg: &DestinationConfig,
     batch_uid: u64,
 ) -> Option<EncodedHttpBatch> {
-    let target = DirectDestTarget::from_config(0, dest_cfg)?;
-    let mut pii_cache = pii.new_cache();
-    let mut eid_scratch = Vec::new();
-    let mut dbuf = DirectDestBuffer::new(4096, None);
-    dbuf.batch_uid = batch_uid;
-    let check_event_id = target.format == DirectDestFormat::SplunkHec;
-    let _ = scan_export_logs_request(otlp_wire, |rec| {
-        let ts_ns = if rec.time_unix_nano > 0 {
-            rec.time_unix_nano
-        } else {
-            rec.observed_time_unix_nano
+    let mut dest = OneDestination::new(dest_cfg, pii, batch_uid)?;
+    let _ = scan_export_logs_request(otlp_wire, |log| {
+        let rec = DirectLogRecord {
+            timestamp_ns: match log.time_unix_nano {
+                0 => log.observed_time_unix_nano,
+                time => time,
+            },
+            severity_number: log.severity_number,
+            severity_text: match log.severity_text {
+                b"" => severity_num_to_text(log.severity_number).as_bytes(),
+                text => text,
+            },
+            service_name: log.service_name,
+            body: log.body,
         };
-        let svc = if rec.service_name.is_empty() {
-            b"unknown".as_slice()
-        } else {
-            rec.service_name
-        };
-        let sev_text = if rec.severity_text.is_empty() {
-            severity_num_to_text(rec.severity_number).as_bytes()
-        } else {
-            rec.severity_text
-        };
-        let body: &[u8] = if pii.is_enabled() && !rec.body.is_empty() {
-            match pii.redact_slice_cached(rec.body, &mut pii_cache) {
-                RedactOutcome::Clean(_) => rec.body,
-                RedactOutcome::Redacted { .. } => &pii_cache.scratch,
-                RedactOutcome::DropField => b"",
-            }
-        } else {
-            rec.body
-        };
-        let eid = if check_event_id {
-            resolve_otlp_event_id_with_pii(rec.raw_log_record, pii, &mut eid_scratch)
-        } else {
-            None
-        };
-        dbuf.append_encoded(
-            &target,
-            ts_ns,
-            rec.severity_number,
-            sev_text,
-            svc,
-            RowBody::Text(LogText::unmarked(body)),
-            eid.as_deref(),
-            &[],
-        );
+        dest.push(&rec, &LogFields::of(&log));
     });
-    dbuf.finish(&target).map(|r| r.batch)
+    dest.finish()
 }
 
-/// Deterministic helper used by differential parity tests to encode a slice of syslog frames
-/// directly for one destination using an explicit `batch_uid` and fallback timestamp.
+/// Encode syslog messages directly for one destination, for tests. Messages without a time get
+/// `fallback_ts_ns`.
 pub fn encode_syslog_frames_direct_for_dest(
     frames: &[&[u8]],
     default_service: &[u8],
@@ -3242,39 +3555,21 @@ pub fn encode_syslog_frames_direct_for_dest(
     dest_cfg: &DestinationConfig,
     batch_uid: u64,
 ) -> Option<EncodedHttpBatch> {
-    let target = DirectDestTarget::from_config(0, dest_cfg)?;
+    let mut dest = OneDestination::new(dest_cfg, pii, batch_uid)?;
     let mut day_cache = DayCache::default();
-    let mut pii_cache = pii.new_cache();
-    let mut dbuf = DirectDestBuffer::new(4096, None);
-    dbuf.batch_uid = batch_uid;
     for raw in frames {
-        let Some(mut rec) = parse_syslog_direct(raw, default_service, &mut day_cache) else {
+        let mut header = SyslogHeader::default();
+        let line = LogText::unmarked(raw);
+        let Some(mut rec) = parse_syslog_text(line, default_service, &mut day_cache, &mut header)
+        else {
             continue;
         };
         if rec.timestamp_ns == 0 {
             rec.timestamp_ns = fallback_ts_ns;
         }
-        let body: &[u8] = if pii.is_enabled() && !rec.body.is_empty() {
-            match pii.redact_slice_cached(rec.body, &mut pii_cache) {
-                RedactOutcome::Clean(_) => rec.body,
-                RedactOutcome::Redacted { .. } => &pii_cache.scratch,
-                RedactOutcome::DropField => b"",
-            }
-        } else {
-            rec.body
-        };
-        dbuf.append_encoded(
-            &target,
-            rec.timestamp_ns,
-            rec.severity_number,
-            rec.severity_text,
-            rec.service_name,
-            RowBody::Text(LogText::unmarked(body)),
-            rec.event_id,
-            &[],
-        );
+        header.with_all_fields(raw, &mut None, |fields| dest.push(&rec, fields));
     }
-    dbuf.finish(&target).map(|r| r.batch)
+    dest.finish()
 }
 
 /// Check that a message gives the same row with its marks as without them.
@@ -3292,19 +3587,26 @@ pub(crate) fn assert_marks_change_nothing(line: LogText<'_>, pii: &PiiFirewall) 
     )
     .unwrap();
     let mut rows = [line, LogText::unmarked(line.text)].map(|line| {
-        let rec = parse_syslog_text(line, b"syslog", &mut DayCache::default())?;
+        let mut header = SyslogHeader::default();
+        let rec = parse_syslog_text(line, b"syslog", &mut DayCache::default(), &mut header)?;
         let mut cache = pii.new_cache();
         let mut d = DirectDestBuffer::new(4096, None);
-        d.append_encoded(
-            &target,
-            rec.timestamp_ns,
-            rec.severity_number,
-            rec.severity_text,
-            rec.service_name,
-            RowBody::Mask(line.part(rec.body), pii, &mut cache),
-            None,
-            &[],
-        );
+        header.with_all_fields(line.text, &mut None, |fields| {
+            d.append_encoded(
+                &target,
+                rec.timestamp_ns,
+                rec.severity_number,
+                rec.severity_text,
+                rec.service_name,
+                line.part(rec.body),
+                fields,
+                Masking {
+                    with: Some((pii, &mut cache)),
+                    body: true,
+                    fields: true,
+                },
+            );
+        });
         Some(std::mem::take(&mut d.buf))
     });
     assert_eq!(rows[0].take(), rows[1].take());
@@ -3318,8 +3620,8 @@ mod tests {
     use crate::pii::{CustomPiiRule, PiiAction, PiiConfig};
     use crate::pipeline::{PipelineDef, RouteConfig};
     use crate::sources::OtlpLogBatchEncoder;
+    use crate::sources::http_intake::{decode_splunk_hec_events, decode_splunk_hec_raw};
     use crate::sources::syslog::encode_syslog_frame;
-    use crate::tape::{EventKind, EventTape};
     use crate::wire::scan_export_logs_request;
 
     fn minimal_eligible_config() -> HallowConfig {
@@ -3339,80 +3641,51 @@ mod tests {
         cfg
     }
 
-    /// Execute today's full standard pipeline (syslog -> `EventTape` -> OTLP -> `EventTape` -> PII
-    /// -> OTLP -> `encode_http_destination_batch_with_uid`) on `frames` for byte-for-byte comparison.
+    /// What the standard path sends for `payload`. Logs without a time, of which `has_time` tells,
+    /// get `fallback_ts_ns`.
+    fn encode_standard_path(
+        payload: Bytes,
+        has_time: &[bool],
+        fallback_ts_ns: u64,
+        pii: &Arc<PiiFirewall>,
+        dest_cfg: &DestinationConfig,
+        batch_uid: u64,
+    ) -> Option<EncodedHttpBatch> {
+        let mut logs = crate::server::run_log_worker(payload, pii).to_vec();
+        let start = logs.as_ptr().addr();
+        let (mut times, mut has_time) = (Vec::new(), has_time.iter());
+        scan_export_logs_request(&logs, |log| {
+            if has_time.next() == Some(&false) {
+                // The time comes first in a record, after one byte.
+                times.push(log.raw_log_record.as_ptr().addr() - start + 1);
+            }
+        })
+        .unwrap();
+        for at in times {
+            logs[at..at + 8].copy_from_slice(&fallback_ts_ns.to_le_bytes());
+        }
+        encode_http_destination_batch_with_uid(dest_cfg, DestSignal::Logs, &logs.into(), batch_uid)
+    }
+
     fn encode_syslog_frames_standard_path(
         frames: &[&[u8]],
         default_service: &[u8],
         fallback_ts_ns: u64,
-        pii: &PiiFirewall,
+        pii: &Arc<PiiFirewall>,
         dest_cfg: &DestinationConfig,
         batch_uid: u64,
     ) -> Option<EncodedHttpBatch> {
-        let mut src_tape = EventTape::with_capacity(8 * 1024, 64, 4);
-        let mut src_enc = OtlpLogBatchEncoder::new("hallow.source.syslog");
-        let mut had_zero_ts = Vec::with_capacity(frames.len());
+        let mut tape = EventTape::with_capacity(8 * 1024, 64, 4);
+        let mut enc = OtlpLogBatchEncoder::new("hallow.source.syslog");
+        let mut has_time = Vec::with_capacity(frames.len());
         for raw in frames {
-            let trimmed = trim_crlf(raw);
-            if trimmed.is_empty() {
-                continue;
+            if !trim_crlf(raw).is_empty() {
+                encode_syslog_frame(raw, default_service, &mut tape, &mut enc);
+                has_time.push(tape.event(0).is_some_and(|e| e.timestamp_ns != 0));
             }
-            src_tape.clear();
-            let ev_idx = src_tape.push_event(EventKind::Log, 0, 9, default_service, trimmed);
-            let _ =
-                crate::tape::parse_syslog_into(&mut src_tape, ev_idx, trimmed, DEFAULT_SYSLOG_YEAR);
-            let zero_ts = src_tape.event(ev_idx).is_none_or(|e| e.timestamp_ns == 0);
-            had_zero_ts.push(zero_ts);
-            encode_syslog_frame(raw, default_service, &mut src_tape, &mut src_enc);
         }
-        let (otlp_in, _) = src_enc.finish()?;
-
-        // Simulate shard processing with PII redaction + deterministic fallback_ts_ns
-        let mut shard_tape = EventTape::with_capacity(16 * 1024, 128, 8);
-        let mut pii_cache = pii.new_cache();
-        let mut shard_enc = OtlpLogBatchEncoder::new("hallow.source.syslog");
-        let mut rec_idx = 0usize;
-        scan_export_logs_request(&otlp_in, |log| {
-            let zero_ts = had_zero_ts.get(rec_idx).copied().unwrap_or(false);
-            rec_idx += 1;
-            let ts = if zero_ts || log.time_unix_nano == 0 {
-                fallback_ts_ns
-            } else {
-                log.time_unix_nano
-            };
-            if pii.is_enabled() {
-                shard_tape.clear();
-                let ev_idx = shard_tape.push_event(
-                    EventKind::Log,
-                    ts,
-                    log.severity_number,
-                    log.service_name,
-                    log.body,
-                );
-                let _ = pii.redact_event_cached(&mut shard_tape, ev_idx, &mut pii_cache);
-                let ev = shard_tape.event(ev_idx).copied().unwrap();
-                shard_enc.push_record(
-                    shard_tape.slice(ev.service),
-                    ev.timestamp_ns,
-                    ev.severity,
-                    log.severity_text,
-                    shard_tape.slice(ev.body),
-                    &[],
-                );
-            } else {
-                shard_enc.push_record(
-                    log.service_name,
-                    ts,
-                    log.severity_number,
-                    log.severity_text,
-                    log.body,
-                    &[],
-                );
-            }
-        })
-        .unwrap();
-        let (otlp_out, _) = shard_enc.finish()?;
-        encode_http_destination_batch_with_uid(dest_cfg, DestSignal::Logs, &otlp_out, batch_uid)
+        let (payload, _) = enc.finish()?;
+        encode_standard_path(payload, &has_time, fallback_ts_ns, pii, dest_cfg, batch_uid)
     }
 
     #[test]
@@ -3792,7 +4065,7 @@ final_route = true
 
         let fixed_ts = 1_776_000_000_000_000_000u64;
         for pii_cfg in &pii_cfgs {
-            let pii = PiiFirewall::compile(pii_cfg).unwrap();
+            let pii = Arc::new(PiiFirewall::compile(pii_cfg).unwrap());
             for dest_cfg in &dest_cfgs {
                 let std_batch = encode_syslog_frames_standard_path(
                     &frames, b"syslog", fixed_ts, &pii, dest_cfg, 777,
@@ -3939,23 +4212,24 @@ final_route = true
             "\n",
             r#"{"time":1776000022,"event":{"nested":"ok","email":"bob@corp.io"}}"#,
         );
-        let pii = PiiFirewall::compile(&PiiConfig {
-            enabled: true,
-            detect_email: true,
-            detect_ssn: true,
-            detect_credit_card: true,
-            detect_jwt: false,
-            detect_aws_key: false,
-            detect_gcp_key: false,
-            detect_github_token: false,
-            ..Default::default()
-        })
-        .unwrap();
+        let pii = Arc::new(
+            PiiFirewall::compile(&PiiConfig {
+                enabled: true,
+                detect_email: true,
+                detect_ssn: true,
+                detect_credit_card: true,
+                detect_jwt: false,
+                detect_aws_key: false,
+                detect_gcp_key: false,
+                detect_github_token: false,
+                ..Default::default()
+            })
+            .unwrap(),
+        );
 
         let (std_otlp, _) =
             crate::sources::http_intake::decode_splunk_hec_events(hec_events.as_bytes(), "hec-def")
                 .unwrap();
-        let std_redacted = Bytes::from(pii.redact_otlp_logs(&std_otlp).into_owned());
 
         let dests = [
             DestinationConfig {
@@ -3982,8 +4256,7 @@ final_route = true
 
         for dcfg in &dests {
             let std_batch =
-                encode_http_destination_batch_with_uid(dcfg, DestSignal::Logs, &std_redacted, 555)
-                    .unwrap();
+                encode_standard_path(std_otlp.clone(), &[], 0, &pii, dcfg, 555).unwrap();
             let dir_batch = encode_splunk_hec_direct_for_dest(
                 hec_events.as_bytes(),
                 "",
@@ -4031,21 +4304,20 @@ final_route = true
         enc.push_record(b"", 1_776_000_002_000_000_000, 5, b"DEBUG", b"", &[]);
         let (wire, _) = enc.finish().unwrap();
 
-        let pii = PiiFirewall::compile(&PiiConfig {
-            enabled: true,
-            detect_email: true,
-            detect_ssn: true,
-            detect_credit_card: true,
-            detect_jwt: false,
-            detect_aws_key: false,
-            detect_gcp_key: false,
-            detect_github_token: false,
-            ..Default::default()
-        })
-        .unwrap();
-
-        let std_redacted = pii.redact_otlp_logs(&wire);
-        let std_bytes = Bytes::from(std_redacted.into_owned());
+        let pii = Arc::new(
+            PiiFirewall::compile(&PiiConfig {
+                enabled: true,
+                detect_email: true,
+                detect_ssn: true,
+                detect_credit_card: true,
+                detect_jwt: false,
+                detect_aws_key: false,
+                detect_gcp_key: false,
+                detect_github_token: false,
+                ..Default::default()
+            })
+            .unwrap(),
+        );
 
         let dests = [
             DestinationConfig {
@@ -4071,14 +4343,189 @@ final_route = true
         ];
 
         for dcfg in &dests {
-            let std_batch =
-                encode_http_destination_batch_with_uid(dcfg, DestSignal::Logs, &std_bytes, 321)
-                    .unwrap();
+            let std_batch = encode_standard_path(wire.clone(), &[], 0, &pii, dcfg, 321).unwrap();
             let dir_batch = encode_otlp_logs_direct_for_dest(&wire, &pii, dcfg, 321).unwrap();
             assert_eq!(dir_batch.uri, std_batch.uri);
             assert_eq!(dir_batch.content_type, std_batch.content_type);
             assert_eq!(dir_batch.event_count, std_batch.event_count);
             assert_eq!(dir_batch.body, std_batch.body);
+        }
+    }
+
+    /// An OTLP request with every kind of field.
+    fn otlp_with_all_fields() -> Bytes {
+        fn any(field: u32, value: &[u8]) -> Vec<u8> {
+            let mut out = Vec::new();
+            append_len_field(field, value, &mut out);
+            out
+        }
+        fn pair(number: u32, name: &[u8], value: &[u8]) -> Vec<u8> {
+            let mut inner = any(1, name);
+            append_len_field(2, value, &mut inner);
+            any(number, &inner)
+        }
+        fn number(tag: u8, value: &[u8]) -> Vec<u8> {
+            [&[tag], value].concat()
+        }
+        let text = |text: &str| any(1, text.as_bytes());
+        let float = |v: f64| number(4 << 3 | 1, &v.to_le_bytes());
+        let list = [
+            any(1, &text("bob@example.com \"x\"")),
+            any(1, &number(3 << 3, &[7])),
+            any(1, &float(f64::NAN)),
+        ]
+        .concat();
+        let map = [
+            pair(1, b"to", &text("carl@example.com")),
+            pair(1, b"inner", &any(5, &list)),
+            pair(1, b"none", b""),
+        ]
+        .concat();
+        let resource = [
+            pair(1, b"host.name", &text("pc-of-dora@example.com")),
+            pair(1, b"service.name", &text("shop")),
+            pair(1, b"region", &text("ca")),
+        ]
+        .concat();
+        let attributes = [
+            pair(6, b"user \"\n\xff", &text("eve@example.com \\ \u{e9}")),
+            pair(6, b"code", &number(3 << 3, &[0xF6, 3])),
+            pair(6, b"ratio", &float(0.1)),
+            pair(6, b"ok", &number(2 << 3, &[1])),
+            pair(6, b"list", &any(5, &list)),
+            pair(6, b"map", &any(6, &map)),
+            pair(6, b"raw", &any(7, b"\x00\xab")),
+        ]
+        .concat();
+        let mut request = Vec::new();
+        // The same name in two places, an id that the log has already, and nothing at all.
+        for (resource, attributes, ids) in [
+            (&resource[..], attributes.clone(), true),
+            (&resource, attributes, false),
+            (&resource, pair(6, b"region", &text("eu")), true),
+            (&resource, pair(6, b"trace_id", &text("mine")), true),
+            (
+                &resource,
+                pair(6, b"event.id", &text("id of f@example.com")),
+                false,
+            ),
+            (
+                &resource,
+                pair(6, b"event.id", &number(3 << 3, &[5])),
+                false,
+            ),
+            (&resource, Vec::new(), false),
+            (&[], Vec::new(), false),
+        ] {
+            let mut record = number(1 << 3 | 1, &1_776_000_000_123_000_000u64.to_le_bytes());
+            record.extend([2 << 3, 17]);
+            append_len_field(5, &text("paid by gus@example.com"), &mut record);
+            record.extend_from_slice(&attributes);
+            if ids {
+                append_len_field(9, &[0xA1; 16], &mut record);
+                append_len_field(10, &[0x0B; 8], &mut record);
+            }
+            let scope = any(2, &any(2, &record));
+            append_len_field(1, &[any(1, resource), scope].concat(), &mut request);
+        }
+        request.into()
+    }
+
+    #[test]
+    fn all_fields_match_the_standard_path() {
+        const HEC: &[u8] = br#"{"time":1776000020,"host":"h@example.com","source":"/var/log/a","index":"main","event":"a","fields":{"user":"b@example.com","n":7,"x":{"y":[1,"c@example.com"]}}}
+            {"time":1776000021,"fields":{"hallow_event_id":"id-1"},"event":{"k":"d@example.com"}}
+            {"time":1776000022,"sourcetype":"st","event":"","fields":{}}"#;
+        const RAW: &[u8] = b"one a@example.com\r\n\ntwo";
+        const RAW_QUERY: &str = "host=h@example.com&index=main&sourcetype=st&source=";
+        let frames: [&[u8]; 6] = [
+            b"<165>1 2026-04-12T10:00:00Z h@example.com app 77 ID1 [ex@1 user=\"b@example.com\" q=\"\\\"\"][event id=\"e-1\"] hi",
+            b"<165>1 2026-04-12T10:00:00Z h app 77 ID1 - c@example.com",
+            b"<13>1 2026-04-12T10:00:00Z - - - - - -",
+            b"<34>Oct 11 22:14:15 h2 su[230]: failed for d@example.com",
+            b"<34>Oct 11 22:14:15 h2 no tag",
+            b"plain e@example.com",
+        ];
+        let masking = |default_action| PiiConfig {
+            enabled: true,
+            default_action,
+            ..Default::default()
+        };
+        let keep_host = PiiConfig {
+            skip_fields: vec!["host".to_owned()],
+            ..masking(PiiAction::Mask)
+        };
+        let otlp = otlp_with_all_fields();
+        let fixed_ts = 1_776_000_000_000_000_000;
+        for pii_cfg in [
+            PiiConfig {
+                enabled: false,
+                ..Default::default()
+            },
+            keep_host,
+            masking(PiiAction::Mask),
+            masking(PiiAction::Sha256Hash),
+            masking(PiiAction::DropField),
+        ] {
+            let pii = Arc::new(PiiFirewall::compile(&pii_cfg).unwrap());
+            for (kind, format, fields) in [
+                (DestinationKind::Webhook, "", None),
+                (DestinationKind::Webhook, "", Some("my \"fields\"")),
+                (DestinationKind::Webhook, "", Some("")),
+                (DestinationKind::SplunkHec, "", None),
+                (DestinationKind::SplunkHec, "", Some("")),
+                (DestinationKind::Clickhouse, "", None),
+                (DestinationKind::Clickhouse, "", Some("fields")),
+                (DestinationKind::Clickhouse, "row_binary", None),
+                (DestinationKind::Clickhouse, "row_binary", Some("fields")),
+            ] {
+                let dest = DestinationConfig {
+                    name: "out".to_owned(),
+                    kind,
+                    endpoint: "http://127.0.0.1:1".to_owned(),
+                    format: format.to_owned(),
+                    attributes_field: fields.map(str::to_owned),
+                    ..Default::default()
+                };
+                let what = format!("{kind:?} {format} {fields:?} {:?}", pii_cfg.default_action);
+                let check = |direct: Option<EncodedHttpBatch>,
+                             standard: Option<EncodedHttpBatch>| {
+                    let (direct, standard) = (direct.unwrap(), standard.unwrap());
+                    let text = |batch: &EncodedHttpBatch| {
+                        String::from_utf8_lossy(&batch.body).into_owned()
+                    };
+                    assert_eq!(text(&direct), text(&standard), "{what}");
+                    assert_eq!(direct.body, standard.body, "{what}");
+                    assert_eq!(direct.uri, standard.uri, "{what}");
+                    let personal = text(&direct).replace("h@example.com", "");
+                    assert_eq!(
+                        personal.contains("@example.com"),
+                        !pii_cfg.enabled,
+                        "{what}"
+                    );
+                };
+
+                check(
+                    encode_otlp_logs_direct_for_dest(&otlp, &pii, &dest, 5),
+                    encode_standard_path(otlp.clone(), &[], 0, &pii, &dest, 5),
+                );
+                check(
+                    encode_syslog_frames_direct_for_dest(&frames, b"s", fixed_ts, &pii, &dest, 5),
+                    encode_syslog_frames_standard_path(&frames, b"s", fixed_ts, &pii, &dest, 5),
+                );
+                let events = decode_splunk_hec_events(HEC, "s").unwrap().0;
+                check(
+                    encode_splunk_hec_direct_for_dest(HEC, "", false, "s", 0, &pii, &dest, 5),
+                    encode_standard_path(events, &[], 0, &pii, &dest, 5),
+                );
+                let (lines, count) = decode_splunk_hec_raw(RAW, RAW_QUERY, "s").unwrap();
+                check(
+                    encode_splunk_hec_direct_for_dest(
+                        RAW, RAW_QUERY, true, "s", fixed_ts, &pii, &dest, 5,
+                    ),
+                    encode_standard_path(lines, &vec![false; count], fixed_ts, &pii, &dest, 5),
+                );
+            }
         }
     }
 
@@ -4126,9 +4573,9 @@ final_route = true
                 9,
                 b"INFO",
                 &long,
-                RowBody::Text(LogText::unmarked(b"x")),
-                None,
-                &[],
+                LogText::unmarked(b"x"),
+                &LogFields::default(),
+                Masking::default(),
             );
             assert!(d.buf.len() > long.len());
             d.buf.clear();
@@ -4138,9 +4585,9 @@ final_route = true
                 i % 24,
                 b"INFO",
                 b"svc",
-                RowBody::Text(LogText::unmarked(b"x")),
-                None,
-                &[],
+                LogText::unmarked(b"x"),
+                &LogFields::default(),
+                Masking::default(),
             );
         }
         let kept: usize = d
@@ -4190,9 +4637,10 @@ final_route = true
                 b"\xe2\x82a@example.com\x82\xac \xff b@example.com \xf0\x9f\x98\x80",
                 "h\u{e9}llo 10.1.2.3 caf\u{e9} (555) 123-4567".as_bytes(),
             ] {
-                let row = |body: RowBody<'_, '_>| {
+                let row = |body: LogText<'_>, masking: Masking<'_>| {
                     let mut d = DirectDestBuffer::new(4096, None);
-                    d.append_encoded(&target, 7, 9, b"INFO", b"svc", body, None, &[]);
+                    let fields = LogFields::default();
+                    d.append_encoded(&target, 7, 9, b"INFO", b"svc", body, &fields, masking);
                     d.finish(&target).unwrap().batch.body
                 };
                 let mut cache = pii.new_cache();
@@ -4202,7 +4650,7 @@ final_route = true
                     RedactOutcome::Redacted { .. } => &first,
                     RedactOutcome::DropField => b"",
                 };
-                let want = row(RowBody::Text(LogText::unmarked(text)));
+                let want = row(LogText::unmarked(text), Masking::default());
                 let mut data = vec![b'@'; 61];
                 data.extend_from_slice(body);
                 data.extend_from_slice(b"\"@");
@@ -4212,7 +4660,12 @@ final_route = true
                     LogText::unmarked(body),
                     LogText::marked(&data, 61..61 + body.len(), &marks),
                 ] {
-                    assert_eq!(row(RowBody::Mask(body, &pii, &mut cache)), want);
+                    let masking = Masking {
+                        with: Some((&pii, &mut cache)),
+                        body: true,
+                        fields: false,
+                    };
+                    assert_eq!(row(body, masking), want);
                 }
             }
         }
@@ -4242,9 +4695,10 @@ final_route = true
             (otlp, RequestFormat::Otlp),
             (
                 raw.into(),
-                RequestFormat::HecRaw {
+                RequestFormat::HecRaw(HecRawFields {
                     service: long.clone(),
-                },
+                    ..Default::default()
+                }),
             ),
             (
                 events.into(),
@@ -4377,6 +4831,7 @@ final_route = true
                     format: format.to_owned(),
                     endpoint: "http://127.0.0.1:1".to_owned(),
                     compression: compression.to_owned(),
+                    attributes_field: Some("a".to_owned()),
                     ..Default::default()
                 }];
                 cfg.destinations.routes.clear();
@@ -4386,10 +4841,28 @@ final_route = true
                 let (mut single, mut parts) = (Vec::new(), Vec::new());
                 for (i, text) in TEXTS.iter().enumerate() {
                     let id = i.to_string();
-                    let body = || RowBody::Text(LogText::unmarked(text.as_bytes()));
-                    buffer.append_encoded(&target, 5, 9, b"INFO", b"a{b", body(), Some(&id), &[]);
+                    let list = [
+                        (b"hallow_event_id".as_slice(), id.as_bytes()),
+                        (b"}{\"", text.as_bytes()),
+                    ];
+                    // (one has no fields)
+                    let fields = LogFields {
+                        list: &list[..if i == 4 && first == 5 { 0 } else { 2 }],
+                        ..Default::default()
+                    };
                     let mut alone = DirectDestBuffer::new(1024, None);
-                    alone.append_encoded(&target, 5, 9, b"INFO", b"a{b", body(), Some(&id), &[]);
+                    for buffer in [&mut buffer, &mut alone] {
+                        buffer.append_encoded(
+                            &target,
+                            5,
+                            9,
+                            b"INFO",
+                            b"a{b",
+                            LogText::unmarked(text.as_bytes()),
+                            &fields,
+                            Masking::default(),
+                        );
+                    }
                     parts.push(alone.finish(&target).unwrap().batch);
                     rows(&parts[i], &mut single);
                 }
@@ -4452,12 +4925,14 @@ final_route = true
                 let frames: Vec<&[u8]> = frames.iter().map(Vec::as_slice).collect();
                 for default_action in [PiiAction::Mask, PiiAction::Sha256Hash, PiiAction::DropField]
                 {
-                    let pii = PiiFirewall::compile(&PiiConfig {
-                        enabled: true,
-                        default_action,
-                        ..Default::default()
-                    })
-                    .unwrap();
+                    let pii = Arc::new(
+                        PiiFirewall::compile(&PiiConfig {
+                            enabled: true,
+                            default_action,
+                            ..Default::default()
+                        })
+                        .unwrap(),
+                    );
                     let standard =
                         encode_syslog_frames_standard_path(&frames, b"syslog", 5, &pii, &dest, 7)
                             .unwrap();
@@ -4542,7 +5017,7 @@ final_route = true
             frames.push(synth.into_bytes());
             let refs: Vec<&[u8]> = frames.iter().map(Vec::as_slice).collect();
 
-            let pii = PiiFirewall::compile(&PiiConfig {
+            let pii = Arc::new(PiiFirewall::compile(&PiiConfig {
                 enabled: true,
                 detect_email: true,
                 detect_ssn: true,
@@ -4552,7 +5027,7 @@ final_route = true
                 detect_gcp_key: false,
                 detect_github_token: false,
                 ..Default::default()
-            }).unwrap();
+            }).unwrap());
 
             let dest_cfg = match kind_idx {
                 0 => DestinationConfig {
@@ -4563,6 +5038,7 @@ final_route = true
                 },
                 1 | 2 => DestinationConfig {
                     name: "ch".to_owned(),
+                    attributes_field: Some("fields".to_owned()),
                     kind: DestinationKind::Clickhouse,
                     endpoint: "http://127.0.0.1:8123".to_owned(),
                     format: ["json_each_row", "row_binary"][kind_idx - 1].to_owned(),

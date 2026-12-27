@@ -1726,6 +1726,9 @@ impl HallowConfig {
                     dest.wal_sync_mode
                 ));
             }
+            if let Err(error) = dest.check_attributes_field() {
+                errors.push(error);
+            }
             if dest.kind == crate::destinations::DestinationKind::Clickhouse
                 && !matches!(
                     dest.format.trim().to_ascii_lowercase().as_str(),

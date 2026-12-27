@@ -36,6 +36,16 @@ All notable changes to **Hallow** are documented in this file.
 - **Very long lines:** A line of more than 1 MB stopped its file for good. It is now sent in parts.
 - **Reload:** After a change to `[sources.files]`, some logs could be sent twice, and without a `checkpoint_path` all files were read again. The new settings now go on where the old ones stopped.
 
+### Fixed (Fields of a Log)
+- **Splunk, ClickHouse and webhooks now get all fields of a log:** Only time, severity, service and text were sent. The host, file, pod, trace ids, all other fields, and the count of folded logs (`hallow.dedup.count`) were lost without a warning.
+  - `splunk_hec`: in `fields`, and the host also in `host`.
+  - `webhook`: in a new JSON member, `attributes`.
+  - `clickhouse`: in a `Map(String, String)` column. Add it to your table and set `attributes_field` to its name. Until then nothing changes, and a warning (`dest_fields_not_sent`) is logged at startup.
+  - `attributes_field` changes the name for `webhook` and `clickhouse`. `attributes_field = ""` turns the fields off.
+- **Fields sent to Splunk HEC input are kept:** The `fields` of an event were ignored.
+- **Masking covers resource fields:** Fields that belong to the sender and not to one log (OTLP resource attributes, such as `host.name`) were not masked.
+- **Splitting a large batch keeps all fields:** When a batch was too large for a destination and was cut in two, the logs lost their fields.
+
 ### Fixed (Compressed Input)
 - **Gzip input with several parts:** Only the first part of a gzip body or file was read when it had several, and the rest was lost without an error. All parts are now read.
 
