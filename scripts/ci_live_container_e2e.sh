@@ -344,7 +344,7 @@ done
 }
 
 echo "==> Initializing ClickHouse tables, S3 bucket, and Redis seed key (t=$(elapsed_sec)s)..."
-ch_query "CREATE TABLE IF NOT EXISTS default.ci_logs (timestamp_ns UInt64, severity_num UInt8, severity String, service String, body String) ENGINE = MergeTree() ORDER BY (service, timestamp_ns)"
+ch_query "CREATE TABLE IF NOT EXISTS default.ci_logs (timestamp_ns UInt64, severity_num UInt8, severity String, service String, body String, attributes Map(String, String)) ENGINE = MergeTree() ORDER BY (service, timestamp_ns)"
 ch_query "CREATE TABLE IF NOT EXISTS default.ci_wal_logs (timestamp_ns UInt64, severity_num UInt8, severity String, service String, body String) ENGINE = MergeTree() ORDER BY (service, timestamp_ns)"
 ch_query "CREATE TABLE IF NOT EXISTS default.ci_replay_logs (timestamp_ns UInt64, severity_num UInt8, severity String, service String, body String) ENGINE = MergeTree() ORDER BY (service, timestamp_ns)"
 
@@ -437,6 +437,7 @@ endpoint = "http://127.0.0.1:${CH_PORT}"
 database = "default"
 table = "ci_logs"
 format = "row_binary"
+attributes_field = "attributes"
 compression = "gzip"
 max_retries = 2
 timeout_ms = 3000
@@ -548,6 +549,13 @@ done
 echo "    ClickHouse RowBinary (total, platinum_enriched, pii_leaks): ${CH_P1}"
 [[ "${CH_P1}" == $'2000\t2000\t0' ]] || {
   echo "FAIL [1/5]: ClickHouse expected 2000/2000/0, got '${CH_P1}'" >&2
+  exit 1
+}
+
+CH_HOSTS="$(ch_query "SELECT countIf(attributes['host'] = 'ci-node-01') FROM default.ci_logs")"
+echo "    ClickHouse logs with their host in the attributes column: ${CH_HOSTS}"
+[[ "${CH_HOSTS}" == "2000" ]] || {
+  echo "FAIL [1/5]: ClickHouse expected 2000 logs with a host, got '${CH_HOSTS}'" >&2
   exit 1
 }
 
