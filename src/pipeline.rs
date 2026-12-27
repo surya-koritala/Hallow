@@ -4249,4 +4249,144 @@ mod tests {
             assert!(!contains_subslice(out, b"hunter2"), "{out:?}");
         }
     }
+
+    fn run_unwind(routes: &str, body: &[u8]) -> (ExecutionOutcome, Vec<(bool, String)>) {
+        let cfg: PipelinesConfig = toml::from_str(&format!("enabled = true\n{routes}")).unwrap();
+        let pii = PiiFirewall::compile(&PiiConfig {
+            enabled: true,
+            default_action: PiiAction::Mask,
+            detect_email: true,
+            ..PiiConfig::default()
+        })
+        .unwrap();
+        let engine = PipelineEngine::compile(&cfg).unwrap();
+        let mut state = PipelineVmState::new(&engine, None);
+        let mut tape = EventTape::default();
+        let ev = tape.push_event(EventKind::Log, 0, 9, b"svc", body);
+        let outcome = engine.execute_event(&mut tape, ev, &mut state, Some(&pii), None, 100);
+        let events = (0..tape.len())
+            .map(|i| {
+                let e = tape.event(i).unwrap();
+                let body = String::from_utf8_lossy(tape.slice(e.body)).into_owned();
+                (e.dropped, body)
+            })
+            .collect();
+        (outcome, events)
+    }
+
+    #[test]
+    fn steps_after_unwind_run_on_every_item() {
+        const BODY: &[u8] =
+            br#"{"secret":"hunter2","users":["a@example.com","b@example.com","c"]}"#;
+        const TAIL: &str =
+            r#"{type="keep_fields",fields=["user"]},{type="redact_pii"},{type="serialize_json"}"#;
+        let want = [
+            r#"{"user":"[REDACTED:EMAIL]"}"#,
+            r#"{"user":"[REDACTED:EMAIL]"}"#,
+            r#"{"user":"c"}"#,
+        ];
+
+        // In the same route.
+        let split = r#"{type="parse_json"},{type="unwind",field="users",target="user"}"#;
+        let (outcome, events) = run_unwind(
+            &format!(
+                "[[routes]]\nname=\"r\"\nfilter=\"true\"\npipeline=\"p\"\n\
+                 [[pipelines]]\nname=\"p\"\nsteps=[{split},{TAIL}]"
+            ),
+            BODY,
+        );
+        assert!(!outcome.dropped);
+        assert_eq!(events, want.map(|w| (false, w.to_owned())));
+
+        // In the next route.
+        let two_routes = |filter: &str| {
+            format!(
+                "[[routes]]\nname=\"a\"\nfilter=\"true\"\npipeline=\"split\"\nfinal_route=false\n\
+                 [[routes]]\nname=\"b\"\nfilter=\"true\"\npipeline=\"out\"\n\
+                 [[pipelines]]\nname=\"split\"\nsteps=[{split}]\n\
+                 [[pipelines]]\nname=\"out\"\nsteps=[{filter}{TAIL}]"
+            )
+        };
+        let (_, events) = run_unwind(&two_routes(""), BODY);
+        assert_eq!(events, want.map(|w| (false, w.to_owned())));
+
+        // Each item is kept or dropped by itself, and the log only counts as dropped with all of them.
+        let only = |expr: &str| format!("{{type=\"filter\",expr='{expr}',drop_on_false=true}},");
+        let (outcome, events) = run_unwind(&two_routes(&only(r#"user == "c""#)), BODY);
+        assert!(!outcome.dropped);
+        assert_eq!(
+            events.iter().map(|e| e.0).collect::<Vec<_>>(),
+            [true, true, false]
+        );
+        assert_eq!(events[2].1, want[2]);
+        let (outcome, events) = run_unwind(&two_routes(&only(r#"user == "z""#)), BODY);
+        assert!(outcome.dropped && events.iter().all(|e| e.0));
+    }
+
+    #[test]
+    fn several_unwind_steps_cannot_multiply_without_limit() {
+        let list = format!("[{}]", vec!["1"; 200].join(","));
+        let step =
+            |f: &str| format!(r#"{{type="unwind",field="{f}",target="{f}1",max_items=1024}}"#);
+        let (_, events) = run_unwind(
+            &format!(
+                "[[routes]]\nname=\"r\"\nfilter=\"true\"\npipeline=\"p\"\n\
+                 [[pipelines]]\nname=\"p\"\nsteps=[{},{},{}]",
+                step("a"),
+                step("b"),
+                step("c")
+            ),
+            format!(r#"{{"a":{list},"b":{list},"c":{list}}}"#).as_bytes(),
+        );
+        assert!(
+            events.len() > 200 && events.len() <= MAX_UNWOUND_EVENTS + 1,
+            "{}",
+            events.len()
+        );
+    }
+
+    #[test]
+    fn unwind_of_a_large_log_stays_within_the_byte_limit() {
+        let items = vec!["\"x@example.com\""; 300].join(",");
+        let body = format!(
+            r#"{{"pad":"{}","users":[{items}]}}"#,
+            "p".repeat(MAX_UNWOUND_BYTES / 100)
+        );
+        let run = |tail: &str| {
+            run_unwind(
+                &format!(
+                    "[[routes]]\nname=\"r\"\nfilter=\"true\"\npipeline=\"p\"\n\
+                     [[pipelines]]\nname=\"p\"\nsteps=[{{type=\"parse_json\"}},\
+                     {{type=\"unwind\",field=\"users\",target=\"user\",max_items=1024}},{tail}]"
+                ),
+                body.as_bytes(),
+            )
+            .1
+        };
+        // The items share the body, so all 300 fit.
+        let small = run(r#"{type="keep_fields",fields=["user"]},{type="serialize_json"}"#);
+        assert_eq!(small.iter().filter(|e| !e.0).count(), 300);
+
+        // Masking rewrites the body for every item: what does not fit is dropped, never sent raw.
+        let large = run(r#"{type="redact_pii"}"#);
+        let kept: Vec<_> = large.iter().filter(|e| !e.0).collect();
+        assert!(!kept.is_empty() && kept.len() < 300, "{}", kept.len());
+        assert!(kept.iter().all(|e| !e.1.contains("x@example.com")));
+    }
+
+    #[test]
+    fn unwound_items_remember_what_was_read_from_the_body() {
+        // The text spells out no field, so every item keeps it, in the same and in the next route.
+        let steps = r#"{type="set",field="ids",value="[1,2]"},{type="parse_json"},{type="unwind",field="ids",target="id"}"#;
+        let (_, events) = run_unwind(
+            &format!(
+                "[[routes]]\nname=\"a\"\nfilter=\"true\"\npipeline=\"split\"\nfinal_route=false\n\
+                 [[routes]]\nname=\"b\"\nfilter=\"true\"\npipeline=\"out\"\n\
+                 [[pipelines]]\nname=\"split\"\nsteps=[{steps}]\n\
+                 [[pipelines]]\nname=\"out\"\nsteps=[{{type=\"serialize_json\"}}]"
+            ),
+            b"disk full on db-01",
+        );
+        assert_eq!(events, vec![(false, "disk full on db-01".to_owned()); 2]);
+    }
 }

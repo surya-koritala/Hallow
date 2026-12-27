@@ -14,6 +14,11 @@ All notable changes to **Hallow** are documented in this file.
 ### Security & Durability (Release Note for `v0.27.0` and Earlier Cold Archives)
 > **Action Required for Existing Cold Archive Users:** Cold Parquet archives written by Hallow `v0.27.0` and earlier may contain **unmasked PII/raw data** even when `[pii] enabled = true` was configured, because `cold_tap` previously enqueued raw payloads before `[pii]` redaction ran. Operators who enabled `[cold_tap]` with `[pii]` on `v0.27.0` or earlier should **review or delete previously written Parquet archive files**.
 
+### Security (Steps After `unwind`)
+> **Action required if you use `unwind`:** In `v0.13.0` to `v0.27.0`, steps placed after an `unwind` step, and the routes after it, ran only on the first list item. The other items were sent without them, so fields meant to be removed and personal data meant to be masked could reach your destinations. Check what those destinations stored.
+
+- **Every item gets the remaining steps (`src/pipeline.rs`):** Each event made by `unwind` now runs the rest of its route and the routes after it, and is kept or dropped by itself. Stateful steps such as `window_aggregate` and `correlate` now count every item. One log can become at most 4,097 logs and about 64 MB, also with several `unwind` steps. What is over the size is dropped, never sent without its steps, counted and logged (`unwind_too_large`).
+
 ### Fixed (`cold_tap` Archive Masking, Backpressure & Upload Durability — Refs #35)
 - **Archive PII Masking by Default (`src/cold.rs`, `src/pii.rs`, `src/server.rs`, `src/config.rs`):** Cold archival now masks PII across logs, traces, and metrics (including `raw_otlp_*` columns) across every ingest path by default (`cold_tap.archive_raw = false`), tracking live `POST /-/reload` PII updates. Explicit opt-in `cold_tap.archive_raw = true` logs a `cold_tap_archive_raw_enabled` startup warning.
 - **Backpressure, Event-Level Drop Accounting & No Double-Archiving (`src/cold.rs`, `src/server.rs`):** Added `cold_tap.on_backpressure = "block" | "drop"` (default `"block"`). `"block"` uses atomic two-phase hot+cold reservation across traces, logs, and metrics so saturated cold queues push back (`429`/`RESOURCE_EXHAUSTED`) and hot-rejected retries (including metrics) are never archived twice, while clamping single-payload byte cost to `max_queue_bytes` so an oversized valid payload is never rejected forever. `"drop"` logs rate-limited `cold_tap_events_dropped` errors and counts exact lost events in `hallow_cold_tap_dropped_events_total`.
@@ -24,9 +29,6 @@ All notable changes to **Hallow** are documented in this file.
 
 ### Fixed (Plain-Text Logs in Pipelines)
 - **Plain-text logs no longer become `{}` (`src/pipeline.rs`):** `parse_json` followed by `serialize_json` (or `parse_kv` and `serialize_kv`) replaced a log that was not JSON with an empty record. The text is now kept when no step could read any fields from it. It is not kept when it is broken JSON or XML, or when a later step removes or rewrites a field it may contain; those logs go out as before.
-
-### Fixed (Split Logs in Pipelines)
-- **Steps after `unwind` now run on every new log (`src/pipeline.rs`):** They ran only on the first one, so `redact_pii`, `filter`, `set` and later routes did nothing for the others. Put `redact_pii` after `unwind` and all of them are masked. One log can become at most 4,097 logs and about 64 MB, also with several `unwind` steps; what is over the size is counted as dropped and logged (`unwind_too_large`).
 
 ### Changed (Which Logs Are Folded Together)
 - **Ids inside words (`src/logs.rs`):** Logs that differ only in a number or hex id inside a word, such as `/users/17` and `/users/18`, `req-7efd633da7` or `HTTP/1.1`, are now one kind. Near the start of a log each of them was a kind of its own, so such logs were not folded at all.
