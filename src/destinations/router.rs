@@ -283,16 +283,17 @@ impl BatchPayload {
         }
     }
 
-    fn to_persisted_bytes(&self) -> Bytes {
+    /// The form kept on disk or in the dead letter store. `endpoint` is the configured address.
+    fn to_persisted_bytes(&self, endpoint: &str) -> Bytes {
         match self {
             Self::Otlp(b) => b.clone(),
-            Self::PreEncoded(enc) => encode_preencoded_wire(enc),
+            Self::PreEncoded(enc) => encode_preencoded_wire(enc, endpoint),
         }
     }
 
-    fn from_persisted_bytes(raw: Bytes) -> Self {
+    fn from_persisted_bytes(raw: Bytes, endpoint: &str) -> Self {
         if raw.starts_with(PREENCODED_WIRE_MAGIC)
-            && let Some(enc) = decode_preencoded_wire(&raw)
+            && let Some(enc) = decode_preencoded_wire(&raw, endpoint)
         {
             return Self::PreEncoded(enc);
         }
@@ -300,7 +301,9 @@ impl BatchPayload {
     }
 }
 
-fn encode_preencoded_wire(enc: &EncodedHttpBatch) -> Bytes {
+/// Only what follows `endpoint` in the address is stored: the endpoint may hold a token, and it may
+/// be another one by the time the batch is sent.
+fn encode_preencoded_wire(enc: &EncodedHttpBatch, endpoint: &str) -> Bytes {
     let media_tag: u8 = match enc.content_type {
         "application/x-ndjson" => 1,
         "application/x-protobuf" => 2,
@@ -313,7 +316,11 @@ fn encode_preencoded_wire(enc: &EncodedHttpBatch) -> Bytes {
         Some("snappy") => 3,
         None | Some(_) => 0,
     };
-    let uri_bytes = enc.uri.as_bytes();
+    let uri_bytes = enc
+        .uri
+        .strip_prefix(endpoint.trim_end_matches('/'))
+        .unwrap_or_default()
+        .as_bytes();
     let uri_len = u32::try_from(uri_bytes.len()).unwrap_or(u32::MAX);
     let mut buf = Vec::with_capacity(
         PREENCODED_WIRE_HEADER_LEN
@@ -339,7 +346,7 @@ fn encode_preencoded_wire(enc: &EncodedHttpBatch) -> Bytes {
     Bytes::from(buf)
 }
 
-fn decode_preencoded_wire(raw: &Bytes) -> Option<EncodedHttpBatch> {
+fn decode_preencoded_wire(raw: &Bytes, endpoint: &str) -> Option<EncodedHttpBatch> {
     if raw.len() < PREENCODED_WIRE_HEADER_LEN || &raw[..4] != PREENCODED_WIRE_MAGIC {
         return None;
     }
@@ -365,9 +372,12 @@ fn decode_preencoded_wire(raw: &Bytes) -> Option<EncodedHttpBatch> {
     if body_start > raw.len() {
         return None;
     }
-    let uri = std::str::from_utf8(&raw[PREENCODED_WIRE_HEADER_LEN..body_start])
-        .ok()?
-        .to_owned();
+    let path = std::str::from_utf8(&raw[PREENCODED_WIRE_HEADER_LEN..body_start]).ok()?;
+    // Anything else could turn the endpoint into another host.
+    if !path.is_empty() && !path.starts_with('/') {
+        return None;
+    }
+    let uri = format!("{}{path}", endpoint.trim_end_matches('/'));
     let body = raw.slice(body_start..);
     Some(EncodedHttpBatch {
         uri,
@@ -726,7 +736,7 @@ impl DestRuntime {
             .max(1);
         let job = ExportJob {
             kind: signal_to_export_kind(signal),
-            payload: payload.to_persisted_bytes(),
+            payload: payload.to_persisted_bytes(&self.cfg.endpoint),
             item_count: ev_count,
         };
         match wal.append_with_policy(&job, batch_uid, self.wal_policy) {
@@ -861,7 +871,7 @@ impl DestRuntime {
             .max(1);
         let job = ExportJob {
             kind: signal_to_export_kind(signal),
-            payload: payload.to_persisted_bytes(),
+            payload: payload.to_persisted_bytes(&self.cfg.endpoint),
             item_count: ev_count,
         };
         if wal
@@ -2294,7 +2304,8 @@ async fn drain_one_wal_segment(
             break;
         }
         let signal = export_kind_to_signal(frames[idx].job.kind);
-        let first_payload = BatchPayload::from_persisted_bytes(frames[idx].job.payload.clone());
+        let first_payload =
+            BatchPayload::from_persisted_bytes(frames[idx].job.payload.clone(), &dest.cfg.endpoint);
 
         let mut group_end = idx + 1;
         let mut group_rows =
@@ -2333,7 +2344,10 @@ async fn drain_one_wal_segment(
                 (
                     idx + off,
                     BatchItem {
-                        payload: BatchPayload::from_persisted_bytes(f.job.payload.clone()),
+                        payload: BatchPayload::from_persisted_bytes(
+                            f.job.payload.clone(),
+                            &dest.cfg.endpoint,
+                        ),
                         batch_uid: f.batch_uid,
                     },
                 )
@@ -3004,7 +3018,7 @@ async fn deliver_single_batch(
     batch_uid: u64,
 ) -> Result<(usize, usize), DeliverError> {
     let item = [BatchItem {
-        payload: BatchPayload::from_persisted_bytes(payload.clone()),
+        payload: BatchPayload::from_persisted_bytes(payload.clone(), &dest.cfg.endpoint),
         batch_uid,
     }];
     let (events, bytes, _) = deliver_batch_items(dest, signal, &item).await?;
@@ -3217,7 +3231,7 @@ fn write_quarantine_envelope(
     let ts = unix_now_ns();
     let id = seq.fetch_add(1, Ordering::Relaxed);
     let file_name = format!("q-{ts:020}-{id:06}.json");
-    let wire = payload.to_persisted_bytes();
+    let wire = payload.to_persisted_bytes(&dest.cfg.endpoint);
     let body = build_rejection_envelope_json(&dest.cfg.name, signal, batch_uid, ts, reason, &wire);
     let events = payload.event_count(signal);
     let write_res = dest
@@ -3284,7 +3298,7 @@ async fn write_dlq_envelope(
     } else {
         format!("{prefix}/{}/dlq-{ts}-{id:06}.json", dest.cfg.name)
     };
-    let wire = payload.to_persisted_bytes();
+    let wire = payload.to_persisted_bytes(&dest.cfg.endpoint);
     let body = build_rejection_envelope_json(&dest.cfg.name, signal, batch_uid, ts, reason, &wire);
     match ObjPath::parse(&key) {
         Ok(path) => match store.put(&path, PutPayload::from(Bytes::from(body))).await {
@@ -3375,6 +3389,49 @@ mod tests {
     use std::sync::atomic::AtomicBool;
     use std::time::Duration;
     use tokio::net::TcpListener;
+
+    #[test]
+    fn stored_encoded_batches_leave_out_the_endpoint() {
+        let old = "https://old.example/hook?token=secret-1/";
+        let new = "https://new.example/hook?token=secret-2/";
+        for path in ["", "/services/collector/event", "/?database=d&query=q"] {
+            let address = |endpoint: &str| format!("{}{path}", endpoint.trim_end_matches('/'));
+            let sent = EncodedHttpBatch {
+                uri: address(old),
+                content_type: "application/x-ndjson",
+                content_encoding: Some("zstd"),
+                extra_header: None,
+                body: Bytes::from_static(b"rows"),
+                raw_encoded_bytes: 9,
+                event_count: 2,
+            };
+            let stored = BatchPayload::PreEncoded(sent.clone()).to_persisted_bytes(old);
+            for hidden in ["old.example", "secret"] {
+                assert!(memchr::memmem::find(&stored, hidden.as_bytes()).is_none());
+            }
+            let BatchPayload::PreEncoded(read) = BatchPayload::from_persisted_bytes(stored, new)
+            else {
+                panic!("not read back");
+            };
+            assert_eq!(read.uri, address(new));
+            assert_eq!(read.body, sent.body);
+            assert_eq!(
+                (read.content_type, read.content_encoding),
+                (sent.content_type, sent.content_encoding)
+            );
+            assert_eq!(
+                (read.raw_encoded_bytes, read.event_count),
+                (sent.raw_encoded_bytes, sent.event_count)
+            );
+            // Stored bytes must not be able to choose another host.
+            let forged = EncodedHttpBatch {
+                uri: format!("{}.evil.example", old.trim_end_matches('/')),
+                ..sent
+            };
+            let stored = encode_preencoded_wire(&forged, old);
+            assert!(decode_preencoded_wire(&stored, new).is_none());
+        }
+    }
 
     async fn spawn_toggle_receiver() -> (
         std::net::SocketAddr,
