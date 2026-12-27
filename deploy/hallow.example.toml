@@ -123,6 +123,9 @@ similarity_threshold = 0.5
 max_children_per_node = 64
 passthrough_severity_min = 0
 batch_max_records = 512
+# Read, mask and write each log once when every active feature supports it (needs enabled = false
+# above, no pipelines, hot_export or cold_tap). The output is the same.
+direct_path = true
 
 [cluster]
 # Set enabled = true for single-tier multi-node horizontal tail-sampling (Maglev consistent hashing)
