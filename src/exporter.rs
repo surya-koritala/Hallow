@@ -27,7 +27,8 @@ const OUTBOUND_LOG_BYTE_BUDGET: usize = 32 * 1024 * 1024;
 #[derive(Debug)]
 struct QueuedExport {
     job: ExportJob,
-    _permit: Option<OwnedSemaphorePermit>,
+    /// The part of the byte budget that the batch takes.
+    permit: Option<OwnedSemaphorePermit>,
 }
 
 static EXPORT_FAIL_LOG: RateLimitedLog = RateLimitedLog::new();
@@ -237,7 +238,7 @@ async fn queue_logs(
     };
     let job = QueuedExport {
         job,
-        _permit: Some(permit),
+        permit: Some(permit),
     };
     queue.send(job).await.is_ok()
 }
@@ -350,13 +351,7 @@ impl HotExporterHandle {
                 (&self.logs_tx, Some(p))
             }
         };
-        if tx
-            .try_send(QueuedExport {
-                job,
-                _permit: permit,
-            })
-            .is_ok()
-        {
+        if tx.try_send(QueuedExport { job, permit }).is_ok() {
             true
         } else {
             self.metrics
@@ -402,7 +397,7 @@ impl HotExporterHandle {
                     ExportKind::Traces => &self.traces_tx,
                     _ => &self.metrics_tx,
                 };
-                let job = QueuedExport { job, _permit: None };
+                let job = QueuedExport { job, permit: None };
                 tx.send(job).await.is_ok()
             }
         };
@@ -705,7 +700,8 @@ fn spawn_signal_worker(
         let mut replay_jitter = jitter_state;
         let mut replay_tick = tokio::time::interval(replay_interval);
         replay_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
-        let mut in_flight: JoinSet<(QueuedExport, SendOutcome)> = JoinSet::new();
+        // With each batch, how often it was to be tried again.
+        let mut in_flight: JoinSet<(QueuedExport, SendOutcome, u32)> = JoinSet::new();
         let mut rx_closed = false;
         let is_given_up = || reach.as_ref().is_some_and(|reach| reach.is_given_up());
         // The batch that is tried again and again while nothing answers.
@@ -735,7 +731,7 @@ fn spawn_signal_worker(
                     &mut task_jitter,
                 )
                 .await;
-                (queued, outcome)
+                (queued, outcome, max_retries)
             }
         };
 
@@ -756,15 +752,23 @@ fn spawn_signal_worker(
                     in_flight.spawn(send(queued, target.max_retries));
                 }
                 Some(joined) = in_flight.join_next(), if !in_flight.is_empty() => {
-                    if let Ok((queued, outcome)) = joined {
+                    if let Ok((mut queued, outcome, max_retries)) = joined {
                         if let Some(reach) = &reach {
                             reach.note(outcome, &base_url);
                         }
                         if probe.is_none() && !rx_closed && is_given_up() {
+                            // It may wait forever, and a large batch needs the whole budget.
+                            queued.permit = None;
                             probe = Some(queued);
                             continue;
                         }
                         let ok = outcome == SendOutcome::Ok;
+                        let is_final = ok || outcome == SendOutcome::PermanentFail;
+                        if !is_final && max_retries < target.max_retries {
+                            // The endpoint is there now, so this batch gets all its tries.
+                            in_flight.spawn(send(queued, target.max_retries));
+                            continue;
+                        }
                         handle_export_outcome(&queued.job, ok, &mut wal, &base_url, &task_metrics);
                     }
                 }
@@ -1107,7 +1111,10 @@ mod tests {
 
     #[tokio::test]
     async fn a_batch_waits_for_the_first_answer_and_the_others_do_not() {
-        let port = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        // (other tests take any port, and then get one above 32767)
+        let port = (20_000..)
+            .find_map(|port| std::net::TcpListener::bind(("127.0.0.1", port)).ok())
+            .unwrap();
         let addr = port.local_addr().unwrap();
         drop(port);
         let cfg = HotExportConfig {
@@ -1141,36 +1148,42 @@ mod tests {
             Arc::clone(&metrics),
             7,
         );
-        let send = |item_count| {
-            queue.send(QueuedExport {
-                job: ExportJob {
-                    kind: ExportKind::Logs,
-                    payload: Bytes::from_static(b"logs"),
-                    item_count,
-                },
-                _permit: None,
-            })
+        let budget = Arc::new(Semaphore::new(4));
+        let send = async |item_count| {
+            let job = ExportJob {
+                kind: ExportKind::Logs,
+                payload: Bytes::from_static(b"logs"),
+                item_count,
+            };
+            queue_logs(&queue, &budget, job).await
         };
-        send(1).await.unwrap();
+        assert!(send(1).await);
         while !reach.is_nobody() {
             tokio::time::sleep(Duration::from_millis(5)).await;
         }
         let started = tokio::time::Instant::now();
         for _ in 0..1000 {
-            send(10).await.unwrap();
+            assert!(send(10).await, "each of them needs the whole budget");
         }
         assert!(started.elapsed() < Duration::from_millis(500));
 
         let server = tokio::net::TcpListener::bind(addr).await.unwrap();
         let answers = tokio::spawn(async move {
+            // It is not ready at first.
+            let answered = Arc::new(AtomicU64::new(0));
             loop {
                 let (mut stream, _) = server.accept().await.unwrap();
+                let answered = Arc::clone(&answered);
                 tokio::spawn(async move {
                     use tokio::io::{AsyncReadExt, AsyncWriteExt};
                     let mut request = [0; 4096];
                     while stream.read(&mut request).await.is_ok_and(|len| len > 0) {
-                        let ok = b"HTTP/1.1 200 OK\r\ncontent-length: 0\r\n\r\n";
-                        stream.write_all(ok).await.unwrap();
+                        let status = match answered.fetch_add(1, Ordering::Relaxed) {
+                            0 => "503 Service Unavailable",
+                            _ => "200 OK",
+                        };
+                        let answer = format!("HTTP/1.1 {status}\r\ncontent-length: 0\r\n\r\n");
+                        stream.write_all(answer.as_bytes()).await.unwrap();
                     }
                 });
             }
@@ -1178,7 +1191,7 @@ mod tests {
         while reach.is_nobody() {
             tokio::time::sleep(Duration::from_millis(5)).await;
         }
-        send(100).await.unwrap();
+        assert!(send(100).await);
         drop(queue);
         worker.await.unwrap();
         answers.abort();
