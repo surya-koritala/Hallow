@@ -1126,6 +1126,7 @@ enum CompiledOp {
     Eval {
         field: Vec<u8>,
         expr_slot: usize,
+        reads_body: bool,
     },
     Unwind {
         field: Vec<u8>,
@@ -1485,6 +1486,7 @@ impl PipelineEngine {
                 Ok(CompiledOp::Eval {
                     field: field.as_bytes().to_vec(),
                     expr_slot,
+                    reads_body: expr.contains("body") || expr.contains("_raw"),
                 })
             }
             TransformStep::Unwind {
@@ -2036,7 +2038,9 @@ impl PipelineEngine {
                 CompiledOp::NormalizeSchema(schema) => {
                     apply_schema_preset(tape, event_idx, *schema);
                 }
-                CompiledOp::Eval { field, expr_slot } => {
+                CompiledOp::Eval {
+                    field, expr_slot, ..
+                } => {
                     let val = self.compiled_exprs[*expr_slot].eval(tape, event_idx);
                     if is_body_alias(field) || field == b"service" || field == b"service.name" {
                         set_event_or_field_str(tape, event_idx, field, val.as_str().as_bytes());
@@ -2674,8 +2678,20 @@ impl BodyText {
             }
             _ => false,
         };
+        // A field copied out of the body holds its text under a name the text does not spell out.
+        let copies_body = match op {
+            CompiledOp::CopyField { from, .. }
+            | CompiledOp::Set {
+                value: SetValueTemplate::FieldRef(from),
+                ..
+            } => is_body_alias(from),
+            CompiledOp::Eval { reads_body, .. } => *reads_body,
+            _ => false,
+        };
         if changed {
             *self = Self::Read;
+        } else if copies_body {
+            *self = Self::Unnamed;
         }
     }
 
@@ -2684,7 +2700,10 @@ impl BodyText {
     fn note(&mut self, source: &[u8], input: &[u8], got_fields: bool) {
         let read = got_fields
             || (is_body_alias(source)
-                && (input.trim_ascii().is_empty() || is_json_like(input) || is_xml_like(input)));
+                && (input.trim_ascii().is_empty()
+                    || is_json_like(input)
+                    || is_xml_like(input)
+                    || has_escapes(input)));
         if read {
             *self = Self::Read;
         } else if is_body_alias(source) && *self == Self::Untouched {
@@ -2711,23 +2730,37 @@ fn is_json_like(input: &[u8]) -> bool {
     let array = text
         .strip_prefix(b"[")
         .is_some_and(|rest| matches!(rest.trim_ascii_start().first(), Some(b'{' | b'[' | b'"')));
-    array || text.starts_with(b"{") || contains_subslice(text, b"\\u00")
+    array || text.starts_with(b"{")
+}
+
+/// Characters written as `\u0040`, `\x40` or `&#64;`. A path like `C:\users` has none.
+fn has_escapes(text: &[u8]) -> bool {
+    let hex = |s: &[u8], n: usize| s.len() >= n && s[..n].iter().all(u8::is_ascii_hexdigit);
+    memchr::memchr2_iter(b'\\', b'&', text).any(|i| match &text[i..] {
+        [b'\\', b'u' | b'U', rest @ ..] => hex(rest, 4),
+        [b'\\', b'x' | b'X', rest @ ..] => hex(rest, 2),
+        [b'&', b'#', c, ..] => c.is_ascii_digit() || matches!(c, b'x' | b'X'),
+        rest => rest.starts_with(b"&commat;"),
+    })
 }
 
 fn field_len(tape: &EventTape, event_idx: usize) -> u32 {
     tape.event(event_idx).map_or(0, |e| e.field_len)
 }
 
+/// Looks for the last part of the field's path that is a name, so `tokens.0` looks for `tokens`.
 fn names_field(text: &[u8], field: &[u8]) -> bool {
-    let name = field.rsplit(|&b| b == b'.').next().unwrap_or(field);
-    let name = name.strip_prefix(b"@").unwrap_or(name);
+    let name = field
+        .rsplit(|b| matches!(b, b'.' | b'[' | b']'))
+        .map(|part| part.strip_prefix(b"@").unwrap_or(part))
+        .find(|part| !part.iter().all(u8::is_ascii_digit));
+    let Some(name) = name else { return true };
     let in_word = |b: Option<&u8>| b.is_some_and(u8::is_ascii_alphanumeric);
-    !name.is_empty()
-        && text.windows(name.len()).enumerate().any(|(i, w)| {
-            w.eq_ignore_ascii_case(name)
-                && !in_word(text[..i].last())
-                && !in_word(text.get(i + name.len()))
-        })
+    text.windows(name.len()).enumerate().any(|(i, w)| {
+        w.eq_ignore_ascii_case(name)
+            && !in_word(text[..i].last())
+            && !in_word(text.get(i + name.len()))
+    })
 }
 
 fn copy_source_bytes(tape: &EventTape, event_idx: usize, source: &[u8], dst: &mut Vec<u8>) -> bool {
@@ -3537,6 +3570,7 @@ mod tests {
     }
 
     #[test]
+    #[allow(clippy::too_many_lines)]
     fn unread_text_never_carries_what_a_step_removes() {
         const DROP: &str = r#"{type="drop_fields",fields=["user.password"]}"#;
         const KEEP: &str = r#"{type="keep_fields",fields=["level"]}"#;
@@ -3584,6 +3618,10 @@ mod tests {
         for body in [
             br#"{"user":"jane\u0040example.com"#.as_slice(),
             br#"login "jane\u0040example.com""#,
+            br"login jane\x40example.com",
+            b"login jane&#64;example.com",
+            b"login jane&#x40;example.com",
+            b"login jane&commat;example.com",
         ] {
             let out = run_steps(&format!("{JSON},{OUT}"), body);
             assert!(!contains_subslice(&out, b"example.com"), "{out:?}");
@@ -3630,6 +3668,36 @@ mod tests {
         }
         let text = b"disk full on db-01";
         assert_eq!(run_steps(&format!("{regex},{OUT}"), text), text);
+
+        // A place in a list is dropped by the name of the list.
+        for field in ["tokens.0", "tokens[0]", "0"] {
+            let out = run_steps(
+                &format!(r#"{JSON},{{type="drop_fields",fields=["{field}"]}},{OUT}"#),
+                br#"app: {"tokens":["hunter2"]}"#,
+            );
+            assert!(!contains_subslice(&out, b"hunter2"), "{field} {out:?}");
+        }
+
+        // A copy of the body that is dropped again takes the body with it.
+        for copy in [
+            r#"{type="copy_field",from="body",to="tmp"}"#,
+            r#"{type="set",field="tmp",value="${body}"}"#,
+            r#"{type="eval",field="tmp",expr="body"}"#,
+        ] {
+            let out = run_steps(
+                &format!(r#"{JSON},{copy},{{type="drop_fields",fields=["tmp"]}},{OUT}"#),
+                b"pin 9911 for jane",
+            );
+            assert!(!contains_subslice(&out, b"9911"), "{copy} {out:?}");
+        }
+
+        // Paths and links are not escapes.
+        for text in [
+            br"open C:\users\xampp failed".as_slice(),
+            b"GET /a?b=1&c=2 200",
+        ] {
+            assert_eq!(run_steps(&format!("{JSON},{OUT}"), text), text);
+        }
 
         // A dropped field may be spelled another way in the text once fields are renamed.
         let out = run_steps(
