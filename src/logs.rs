@@ -17,6 +17,8 @@ use crate::wire::{
 };
 use bytes::Bytes;
 use std::collections::HashMap;
+use std::hash::{BuildHasher, Hasher};
+use wide::u8x64;
 
 /// Maximum tokens extracted from a single log message (stack-allocated, zero heap).
 pub const MAX_LOG_TOKENS: usize = 64;
@@ -25,7 +27,7 @@ pub const MAX_LOG_TOKENS: usize = 64;
 pub const MAX_LOG_BODY_SCAN_BYTES: usize = 4_096;
 
 /// Hard per-template stored sample payload cap (bytes) for window-close summary records.
-const MAX_SAMPLE_BYTES: usize = 2_048;
+pub(crate) const MAX_SAMPLE_BYTES: usize = 2_048;
 /// The text of a log keeps this much, also when its other fields fill the sample.
 const MIN_SAMPLE_TEXT: usize = 256;
 /// The number of the text in a `LogRecord`.
@@ -40,7 +42,8 @@ const WIRE_VARINT: u8 = 0;
 /// Token classification produced by the branch-minimal SIMD tokenizer.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum TokenKind {
-    /// Static literal word (e.g. `"timeout"`, `"pool=primary"`).
+    /// Static literal word (e.g. `"timeout"`, `"pool=primary"`). Values inside it do not count (e.g.
+    /// `/users/17`).
     Static,
     /// Dynamic value wildcard (UUID, IP, number, hex hash, timestamp).
     Wildcard,
@@ -91,7 +94,55 @@ impl<'a> TokenizedLog<'a> {
     }
 }
 
-/// Tokenize a raw log body into a stack-allocated `[Token<'a>; 64]` using SIMD `memchr3`.
+/// Call `take` with each word of a log text, without the punctuation around it, and whether it has a
+/// digit, until that returns `false`. In JSON text that starts with `{` a word is a whole member.
+#[inline]
+fn each_word<'a>(body: &'a [u8], mut take: impl FnMut(&'a [u8], bool) -> bool) {
+    let text = &body[..body.len().min(MAX_LOG_BODY_SCAN_BYTES)];
+    let json = text.first() == Some(&b'{');
+    let (blocks, rest) = text.as_chunks::<64>();
+    let mut last = [b'a'; 64];
+    last[..rest.len()].copy_from_slice(rest);
+    let (mut start, mut digit_before) = (0, false);
+    for index in 0..=blocks.len() {
+        let block = blocks.get(index).unwrap_or(&last);
+        let (mut digits, mut ends) = word_marks(block, json);
+        if index == blocks.len() {
+            ends |= 1 << rest.len();
+        }
+        while ends != 0 {
+            let end = ends.trailing_zeros();
+            let inside = (1 << end) - 1;
+            let has_digit = digit_before || digits & inside != 0;
+            let mut word = &text[start..index * 64 + end as usize];
+            (start, digit_before) = (index * 64 + end as usize + 1, false);
+            (digits, ends) = (digits & !inside, ends & (ends - 1));
+            while let [b' ' | b'\t' | b'\r' | b'{', after @ ..] = word
+                && (json || word[0] != b'{')
+            {
+                word = after;
+            }
+            word = trim_edge_punct(word);
+            if !word.is_empty() && !take(word, has_digit) {
+                return;
+            }
+        }
+        digit_before |= digits != 0;
+    }
+}
+
+/// Where `block` has digits, and where it has bytes that end a word.
+#[inline]
+fn word_marks(block: &[u8; 64], json: bool) -> (u64, u64) {
+    let text = u8x64::from(*block);
+    let is = |b: u8| text.simd_eq(u8x64::splat(b));
+    let digits = (text - u8x64::splat(b'0')).simd_lt(u8x64::splat(10));
+    let [first, second] = if json { *b",}" } else { *b" \t" };
+    let ends = is(first) | is(second) | is(b'\n');
+    (digits.to_bitmask(), ends.to_bitmask())
+}
+
+/// Tokenize a raw log body into a stack-allocated `[Token<'a>; 64]`.
 ///
 /// Performs **zero heap allocations** and caps scanning at [`MAX_LOG_BODY_SCAN_BYTES`].
 #[inline]
@@ -100,56 +151,11 @@ pub fn tokenize_log_body(body: &[u8]) -> TokenizedLog<'_> {
         tokens: [Token::EMPTY; MAX_LOG_TOKENS],
         len: 0,
     };
-    let capped = if body.len() > MAX_LOG_BODY_SCAN_BYTES {
-        &body[..MAX_LOG_BODY_SCAN_BYTES]
-    } else {
-        body
-    };
-
-    let mut pos = 0usize;
-    let total = capped.len();
-    let is_json = capped.first() == Some(&b'{');
-
-    while pos < total && out.len < MAX_LOG_TOKENS {
-        // Fast skip leading delimiters.
-        if is_json {
-            while pos < total
-                && matches!(
-                    capped[pos],
-                    b' ' | b'\t' | b'\n' | b'\r' | b',' | b'{' | b'}'
-                )
-            {
-                pos += 1;
-            }
-        } else {
-            while pos < total && matches!(capped[pos], b' ' | b'\t' | b'\n' | b'\r') {
-                pos += 1;
-            }
-        }
-        if pos >= total {
-            break;
-        }
-
-        // SIMD scan for the next boundary.
-        let rest = &capped[pos..];
-        let rel_end = if is_json {
-            memchr::memchr3(b',', b'}', b'\n', rest).unwrap_or(rest.len())
-        } else {
-            memchr::memchr3(b' ', b'\t', b'\n', rest).unwrap_or(rest.len())
-        };
-        let raw_tok = &rest[..rel_end];
-        pos += rel_end;
-
-        let trimmed = trim_edge_punct(raw_tok);
-        if trimmed.is_empty() {
-            continue;
-        }
-
-        let token = classify_token(trimmed);
-        out.tokens[out.len] = token;
+    each_word(body, |word, has_digit| {
+        out.tokens[out.len] = classify_token(word, has_digit);
         out.len += 1;
-    }
-
+        out.len < MAX_LOG_TOKENS
+    });
     out
 }
 
@@ -184,7 +190,7 @@ pub fn log_affinity_hash(service_name: &[u8], body: &[u8]) -> u64 {
         if trimmed.is_empty() {
             continue;
         }
-        let tok = classify_token(trimmed);
+        let tok = classify_token(trimmed, trimmed.iter().any(u8::is_ascii_digit));
         if tok.kind != TokenKind::Wildcard {
             h = h.rotate_left(13) ^ tok.hash.wrapping_mul(0x9E37_79B9_7F4A_7C15);
             statics_found += 1;
@@ -197,6 +203,12 @@ pub fn log_affinity_hash(service_name: &[u8], body: &[u8]) -> u64 {
 
 #[inline]
 fn trim_edge_punct(mut s: &[u8]) -> &[u8] {
+    if let (Some(first), Some(last)) = (s.first(), s.last())
+        && first.is_ascii_alphanumeric()
+        && last.is_ascii_alphanumeric()
+    {
+        return s;
+    }
     while let Some(&b) = s.first() {
         if matches!(
             b,
@@ -220,8 +232,9 @@ fn trim_edge_punct(mut s: &[u8]) -> &[u8] {
     s
 }
 
+/// What kind of word this is, and how much of it is the name of a value.
 #[inline]
-fn classify_token(tok: &[u8]) -> Token<'_> {
+fn kind_of(tok: &[u8]) -> (TokenKind, usize) {
     // Check structured `key=value` or JSON `"key":value` tokens via SIMD memchr.
     if let Some(sep_idx) = memchr::memchr2(b'=', b':', tok)
         && sep_idx > 0
@@ -230,28 +243,67 @@ fn classify_token(tok: &[u8]) -> Token<'_> {
     {
         let rhs = trim_edge_punct(&tok[sep_idx + 1..]);
         if !rhs.is_empty() && is_dynamic_value(rhs) {
-            let prefix = &tok[..=sep_idx];
-            return Token {
-                bytes: prefix,
-                kind: TokenKind::KeyWildcard,
-                hash: hash_key_wildcard(prefix),
-            };
+            return (TokenKind::KeyWildcard, sep_idx + 1);
         }
     }
-
     if is_dynamic_value(tok) {
-        Token {
-            bytes: tok,
-            kind: TokenKind::Wildcard,
-            hash: WILDCARD_HASH,
-        }
+        (TokenKind::Wildcard, 0)
     } else {
-        Token {
+        (TokenKind::Static, 0)
+    }
+}
+
+/// All values have a digit.
+#[inline]
+fn classify_token(tok: &[u8], has_digit: bool) -> Token<'_> {
+    if !has_digit {
+        return Token {
             bytes: tok,
             kind: TokenKind::Static,
             hash: hash_bytes(tok),
-        }
+        };
     }
+    let (kind, key) = kind_of(tok);
+    let (bytes, hash) = match kind {
+        TokenKind::KeyWildcard => (&tok[..key], hash_key_wildcard(&tok[..key])),
+        TokenKind::Wildcard => (tok, WILDCARD_HASH),
+        TokenKind::Static => (tok, hash_without_values(tok)),
+    };
+    Token { bytes, kind, hash }
+}
+
+/// Hash a word that has values inside, like `/users/17` or `req-7efd633da7`, so that it is the same
+/// for all values. Those are numbers, and hex ids of at least 8 characters with a digit.
+fn hash_without_values(word: &[u8]) -> u64 {
+    let mut hasher = WORD_HASHER.build_hasher();
+    let hex = |at: &usize| word.get(*at).is_some_and(u8::is_ascii_hexdigit);
+    let (mut done, mut at) = (0, 0);
+    while let Some(digit) = word[at..].iter().position(u8::is_ascii_digit) {
+        let digit = at + digit;
+        let first = (done..digit).rev().take_while(hex).last().unwrap_or(digit);
+        let mut end = digit + (digit..word.len()).take_while(hex).count();
+        let is_id = end - first >= 8;
+        let start = if is_id { first } else { digit };
+        if is_id {
+            // The other parts of a UUID.
+            while word.get(end) == Some(&b'-') {
+                let part = (end + 1..word.len()).take_while(hex).count();
+                let after = end + 1 + part;
+                if part == 0 || word.get(after).is_some_and(u8::is_ascii_alphanumeric) {
+                    break;
+                }
+                end = after;
+            }
+        } else {
+            let digits = word[digit..].iter().take_while(|b| b.is_ascii_digit());
+            end = digit + digits.count();
+        }
+        hasher.write(&word[done..start]);
+        hasher.write_u8(u8::from(is_id));
+        (done, at) = (end, end);
+    }
+    hasher.write(&word[done..]);
+    mix64(hasher.finish())
 }
 
 /// Branch-minimal byte classifier for dynamic log parameters (zero regex).
@@ -260,13 +312,19 @@ fn classify_token(tok: &[u8]) -> Token<'_> {
 /// hex hashes/pointers (`0x...`, >=8 hex chars with a digit), IPv4/IPv6, and ISO timestamps.
 #[inline]
 pub fn is_dynamic_value(s: &[u8]) -> bool {
-    if s.is_empty() {
-        return false;
+    match s.first() {
+        Some(b'0'..=b'9') => {
+            is_number_or_unit(s)
+                || is_uuid(s)
+                || is_hex_id(s)
+                || is_ip_addr(s)
+                || is_iso_timestamp(s)
+        }
+        Some(b'+' | b'-') => is_number_or_unit(s),
+        Some(b'a'..=b'f' | b'A'..=b'F') => is_uuid(s) || is_hex_id(s) || is_ip_addr(s),
+        Some(b':' | b'.') => is_ip_addr(s),
+        _ => false,
     }
-    if is_uuid(s) || is_number_or_unit(s) || is_hex_id(s) || is_ip_addr(s) || is_iso_timestamp(s) {
-        return true;
-    }
-    false
 }
 
 #[inline]
@@ -331,9 +389,12 @@ fn is_uuid(s: &[u8]) -> bool {
     if s[8] != b'-' || s[13] != b'-' || s[18] != b'-' || s[23] != b'-' {
         return false;
     }
-    s.iter()
-        .enumerate()
-        .all(|(idx, &b)| matches!(idx, 8 | 13 | 18 | 23) || b.is_ascii_hexdigit())
+    // (without a branch for each byte, all are checked at once)
+    let others = s
+        .iter()
+        .filter(|b| !b.is_ascii_hexdigit())
+        .fold(0, |count, _| count + 1);
+    others == 4
 }
 
 #[inline]
@@ -420,26 +481,17 @@ fn is_iso_timestamp(s: &[u8]) -> bool {
         && s[6..8].iter().all(u8::is_ascii_digit)
 }
 
+/// Compares words. It is the same for all folders, but not for all versions of Hallow.
+const WORD_HASHER: ahash::RandomState = ahash::RandomState::with_seeds(1, 2, 3, 4);
+
 #[inline]
 fn hash_bytes(bytes: &[u8]) -> u64 {
-    let mut h: u64 = 0xCBF2_9CE4_8422_2325;
-    for &b in bytes {
-        h ^= u64::from(b);
-        h = h.wrapping_mul(0x0000_0100_0000_01B3);
-    }
-    mix64(h)
+    mix64(WORD_HASHER.hash_one(bytes))
 }
 
 #[inline]
 fn hash_key_wildcard(prefix: &[u8]) -> u64 {
-    let mut h: u64 = 0xCBF2_9CE4_8422_2325;
-    for &b in prefix {
-        h ^= u64::from(b);
-        h = h.wrapping_mul(0x0000_0100_0000_01B3);
-    }
-    h ^= 0x2A; // '*'
-    h = h.wrapping_mul(0x0000_0100_0000_01B3);
-    mix64(h)
+    mix64(WORD_HASHER.hash_one((prefix, TokenKind::KeyWildcard as u8)))
 }
 
 #[inline]
@@ -453,8 +505,8 @@ const fn mix64(mut x: u64) -> u64 {
 }
 
 /// Depth-4 Drain prefix bucket key: `(service_hash, severity, token_len, tok0, tok1, tok2)`.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-struct PrefixKey {
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash)]
+pub(crate) struct PrefixKey {
     service_hash: u64,
     severity: u8,
     token_len: u8,
@@ -463,21 +515,112 @@ struct PrefixKey {
     p2: u64,
 }
 
-impl PrefixKey {
-    #[inline]
-    fn from_tokens(service_hash: u64, severity: u8, tokens: &[Token<'_>]) -> Self {
-        let p0 = tokens.first().map_or(0, |t| t.hash);
-        let p1 = tokens.get(1).map_or(0, |t| t.hash);
-        let p2 = tokens.get(2).map_or(0, |t| t.hash);
-        #[allow(clippy::cast_possible_truncation)]
-        Self {
-            service_hash,
-            severity,
-            token_len: tokens.len().min(MAX_LOG_TOKENS) as u8,
-            p0,
-            p1,
-            p2,
+/// What the kind of a JSON log depends on: its message and level, and the names of its fields. The
+/// other values do not matter. There is none without a message.
+fn json_kind(body: &[u8]) -> Option<[u64; 2]> {
+    let (mut texts, mut names) = (0, 0);
+    let (mut has_message, mut in_text) = (false, false);
+    each_word(body, |word, has_digit| {
+        // (the first quote of a name is cut off, and a value with a comma is more than one word)
+        let end = memchr::memchr(b'"', word).unwrap_or(word.len());
+        let after = word.as_ptr().addr() - body.as_ptr().addr() + end;
+        if body[after..].starts_with(b"\":") {
+            let name = &word[..end];
+            names = mix64(names ^ hash_bytes(name));
+            let mut short = [0; 8];
+            if let Some(start) = short.get_mut(..name.len()) {
+                start.copy_from_slice(name);
+                short.make_ascii_lowercase();
+            }
+            let is_message = matches!(
+                &short,
+                b"msg\0\0\0\0\0"
+                    | b"message\0"
+                    | b"event\0\0\0"
+                    | b"error\0\0\0"
+                    | b"err\0\0\0\0\0"
+                    | b"log\0\0\0\0\0"
+                    | b"text\0\0\0\0"
+                    | b"@m\0\0\0\0\0\0"
+                    | b"@mt\0\0\0\0\0"
+            );
+            has_message |= is_message;
+            in_text =
+                is_message || matches!(&short, b"level\0\0\0" | b"lvl\0\0\0\0\0" | b"severity");
         }
+        if in_text {
+            texts = mix64(texts ^ classify_token(word, has_digit).hash);
+        }
+        true
+    });
+    has_message.then_some([texts, names])
+}
+
+/// What decides to which template a log belongs: the hashes of its words.
+#[derive(Debug, Clone)]
+pub(crate) struct LogKey {
+    prefix: PrefixKey,
+    words: [u64; MAX_LOG_TOKENS],
+}
+
+impl Default for LogKey {
+    fn default() -> Self {
+        Self {
+            prefix: PrefixKey::default(),
+            words: [0; MAX_LOG_TOKENS],
+        }
+    }
+}
+
+impl LogKey {
+    pub(crate) fn read(&mut self, service: &[u8], severity: u8, body: &[u8]) {
+        if body.first() == Some(&b'{')
+            && let Some([p0, p1]) = json_kind(body)
+        {
+            self.prefix = PrefixKey {
+                service_hash: hash_bytes(service),
+                severity,
+                token_len: 0,
+                p0,
+                p1,
+                p2: 0,
+            };
+            return;
+        }
+        let words = &mut self.words;
+        let mut len = 0;
+        each_word(body, |word, has_digit| {
+            words[len] = classify_token(word, has_digit).hash;
+            len += 1;
+            len < MAX_LOG_TOKENS
+        });
+        let word = |at: usize| if at < len { words[at] } else { 0 };
+        #[allow(clippy::cast_possible_truncation)]
+        let token_len = len as u8;
+        self.prefix = PrefixKey {
+            service_hash: hash_bytes(service),
+            severity,
+            token_len,
+            p0: word(0),
+            p1: word(1),
+            p2: word(2),
+        };
+    }
+
+    /// Logs with different ones never have the same template.
+    pub(crate) const fn prefix(&self) -> &PrefixKey {
+        &self.prefix
+    }
+
+    pub(crate) fn words(&self) -> &[u64] {
+        &self.words[..usize::from(self.prefix.token_len)]
+    }
+
+    /// The same for all logs that can have the same template.
+    pub(crate) const fn hash(&self) -> u64 {
+        let key = &self.prefix;
+        let head = mix64(key.service_hash ^ key.p0 ^ (key.severity as u64) << 8);
+        mix64(mix64(head ^ key.p1 ^ key.token_len as u64) ^ key.p2)
     }
 }
 
@@ -491,9 +634,12 @@ struct TemplateSlot {
     token_hashes: [u64; MAX_LOG_TOKENS],
     window_start_ns: u64,
     window_count: u64,
-    sample_resource: Vec<u8>,
-    sample_scope: Vec<u8>,
-    sample_record: Vec<u8>,
+    /// The window has logs, but none of them was sent.
+    unsent: bool,
+    /// Sessions of the direct path that still have logs to add. The slot stays with its template
+    /// until then.
+    holds: u32,
+    sample: LogSample,
     prev: u32,
     next: u32,
 }
@@ -503,23 +649,82 @@ impl TemplateSlot {
         Self {
             in_use: false,
             template_id: 0,
-            prefix_key: PrefixKey {
-                service_hash: 0,
-                severity: 0,
-                token_len: 0,
-                p0: 0,
-                p1: 0,
-                p2: 0,
-            },
+            prefix_key: PrefixKey::default(),
             token_len: 0,
             token_hashes: [0; MAX_LOG_TOKENS],
             window_start_ns: 0,
             window_count: 0,
-            sample_resource: Vec::new(),
-            sample_scope: Vec::new(),
-            sample_record: Vec::new(),
+            unsent: false,
+            holds: 0,
+            sample: LogSample::default(),
             prev: NONE_IDX,
             next: NONE_IDX,
+        }
+    }
+
+    /// Count one more log. Returns whether it has to be sent, as the first one of its window.
+    fn count<F>(
+        &mut self,
+        now_ns: u64,
+        fold_window_ns: u64,
+        stats: &mut LogFolderStats,
+        sample: impl FnOnce(&mut LogSample),
+        on_emit: &mut F,
+    ) -> bool
+    where
+        F: FnMut(EmittedLog<'_>),
+    {
+        if now_ns.saturating_sub(self.window_start_ns) >= fold_window_ns {
+            self.close(stats, on_emit);
+        }
+        let is_first = self.window_count == 0;
+        if is_first {
+            self.window_start_ns = now_ns;
+            sample(&mut self.sample);
+        }
+        self.window_count += 1;
+        std::mem::take(&mut self.unsent) || is_first
+    }
+
+    /// End the window, and send what is not sent yet.
+    fn close<F>(&mut self, stats: &mut LogFolderStats, on_emit: &mut F)
+    where
+        F: FnMut(EmittedLog<'_>),
+    {
+        let count = std::mem::take(&mut self.window_count);
+        let unsent = std::mem::take(&mut self.unsent);
+        if count > 1 || (unsent && count == 1) {
+            stats.logs_summaries_emitted += 1;
+            on_emit(
+                self.sample
+                    .emitted((count > 1).then_some((self.template_id, count))),
+            );
+        }
+    }
+}
+
+/// An OTLP log and what it belongs to.
+#[derive(Debug, Default, Clone)]
+pub(crate) struct LogSample {
+    pub resource: Vec<u8>,
+    pub scope: Vec<u8>,
+    pub record: Vec<u8>,
+}
+
+impl LogSample {
+    /// Keep a log, shortened if it is long.
+    fn store(&mut self, resource: &[u8], scope: &[u8], record: &[u8]) {
+        store_sample(&mut self.resource, resource, None);
+        store_sample(&mut self.scope, scope, None);
+        store_sample(&mut self.record, record, Some(RECORD_BODY));
+    }
+
+    fn emitted(&self, folded_summary: Option<(u64, u64)>) -> EmittedLog<'_> {
+        EmittedLog {
+            raw_resource: &self.resource,
+            raw_scope: &self.scope,
+            raw_log_record: &self.record,
+            folded_summary,
         }
     }
 }
@@ -533,6 +738,17 @@ pub struct EmittedLog<'a> {
     /// `None` for immediate first occurrence / passthrough; `Some((template_id, total_window_count))`
     /// for window-close folded summary records carrying `hallow.dedup.count` + `hallow.template_id`.
     pub folded_summary: Option<(u64, u64)>,
+}
+
+impl EmittedLog<'_> {
+    fn to_owned(self) -> (LogSample, Option<(u64, u64)>) {
+        let sample = LogSample {
+            resource: self.raw_resource.to_vec(),
+            scope: self.raw_scope.to_vec(),
+            record: self.raw_log_record.to_vec(),
+        };
+        (sample, self.folded_summary)
+    }
 }
 
 /// Aggregate counters published by [`DrainLogFolder`].
@@ -562,9 +778,25 @@ pub struct DrainLogFolder {
     lru_tail: u32,
     next_template_seq: u64,
     stats: LogFolderStats,
+    /// What ended while the direct path counted a log. [`Self::tick`] sends it.
+    closed: Vec<(LogSample, Option<(u64, u64)>)>,
+    scratch: LogSample,
+    key: LogKey,
+}
+
+/// A log that the direct path counted, and the place of its template.
+#[derive(Debug, Clone, Copy, Default)]
+pub(crate) struct HeldLog {
+    slot: u32,
+    window_start_ns: u64,
+    /// This log is the one that is sent for its window.
+    pub is_sent: bool,
 }
 
 impl DrainLogFolder {
+    /// More than this waits for [`Self::tick`] only when a destination is stuck.
+    const MAX_CLOSED: usize = 1024;
+
     /// Pre-allocate the bounded Drain template slab up front when enabled, or start with
     /// zero template slab memory when `cfg.enabled == false` (lazily allocated if hot-reloaded on).
     pub fn new(cfg: &LogsConfig) -> Self {
@@ -597,6 +829,9 @@ impl DrainLogFolder {
             lru_tail: NONE_IDX,
             next_template_seq: 1,
             stats: LogFolderStats::default(),
+            closed: Vec::new(),
+            scratch: LogSample::default(),
+            key: LogKey::default(),
         }
     }
 
@@ -634,62 +869,27 @@ impl DrainLogFolder {
         F: FnMut(EmittedLog<'_>),
     {
         self.stats.logs_ingested += 1;
-
-        if !self.enabled
+        let passes = !self.enabled
             || (self.passthrough_severity_min > 0
-                && log.severity_number >= self.passthrough_severity_min)
-        {
-            self.stats.logs_emitted_immediate += 1;
-            on_emit(EmittedLog {
-                raw_resource: log.raw_resource,
-                raw_scope: log.raw_scope,
-                raw_log_record: log.raw_log_record,
-                folded_summary: None,
-            });
-            return;
+                && log.severity_number >= self.passthrough_severity_min);
+        let mut slot = None;
+        if !passes {
+            let mut key = std::mem::take(&mut self.key);
+            key.read(log.service_name, log.severity_number, log.body);
+            slot = self.slot_of(&key, on_emit);
+            self.key = key;
         }
-
-        let tokenized = tokenize_log_body(log.body);
-        let tokens = tokenized.as_slice();
-        let svc_hash = hash_bytes(log.service_name);
-        let prefix = PrefixKey::from_tokens(svc_hash, log.severity_number, tokens);
-
-        let slot_idx = if let Some(found) = self.find_matching_slot(prefix, tokens) {
-            self.refine_template(found, tokens);
-            self.touch_lru(found);
-            found
-        } else {
-            self.allocate_template(prefix, tokens, now_ns, on_emit)
-        };
-
-        let slot = &mut self.slots[slot_idx as usize];
-        // If this template's fold window already elapsed, flush any pending summary first!
-        if slot.window_count > 0
-            && now_ns.saturating_sub(slot.window_start_ns) >= self.fold_window_ns
-        {
-            if slot.window_count > 1 {
-                self.stats.logs_summaries_emitted += 1;
-                on_emit(EmittedLog {
-                    raw_resource: &slot.sample_resource,
-                    raw_scope: &slot.sample_scope,
-                    raw_log_record: &slot.sample_record,
-                    folded_summary: Some((slot.template_id, slot.window_count)),
-                });
-            }
-            slot.window_count = 0;
-        }
-
-        if slot.window_count == 0 {
+        let is_sent = slot.is_none_or(|slot| {
+            self.slots[slot as usize].count(
+                now_ns,
+                self.fold_window_ns,
+                &mut self.stats,
+                |sample| sample.store(log.raw_resource, log.raw_scope, log.raw_log_record),
+                on_emit,
+            )
+        });
+        if is_sent {
             // Immediate first-occurrence emission -> < 1ms alert latency!
-            slot.window_start_ns = now_ns;
-            slot.window_count = 1;
-            store_sample(&mut slot.sample_resource, log.raw_resource, None);
-            store_sample(&mut slot.sample_scope, log.raw_scope, None);
-            store_sample(
-                &mut slot.sample_record,
-                log.raw_log_record,
-                Some(RECORD_BODY),
-            );
             self.stats.logs_emitted_immediate += 1;
             on_emit(EmittedLog {
                 raw_resource: log.raw_resource,
@@ -698,8 +898,116 @@ impl DrainLogFolder {
                 folded_summary: None,
             });
         } else {
-            slot.window_count += 1;
             self.stats.logs_folded_suppressed += 1;
+        }
+    }
+
+    /// The slot of the template that a log belongs to, or `None` when there is no room for a new
+    /// template.
+    fn slot_of<F>(&mut self, key: &LogKey, on_emit: &mut F) -> Option<u32>
+    where
+        F: FnMut(EmittedLog<'_>),
+    {
+        let Some(slot) = self.find_matching_slot(key) else {
+            return self.allocate_template(key, on_emit);
+        };
+        self.refine_template(slot, key.words());
+        self.touch_lru(slot);
+        Some(slot)
+    }
+
+    /// The id of the template for a log of the direct path. See [`Self::slot_of`].
+    pub(crate) fn find_template(&mut self, key: &LogKey) -> Option<u64> {
+        if !self.enabled || self.closed.len() >= Self::MAX_CLOSED {
+            return None;
+        }
+        let mut closed = std::mem::take(&mut self.closed);
+        let slot = self.slot_of(key, &mut |log| closed.push(log.to_owned()));
+        self.closed = closed;
+        slot.map(|slot| self.slots[slot as usize].template_id)
+    }
+
+    /// The slots, ids and words of all templates that logs with this prefix can have, in the order in
+    /// which they are tried.
+    pub(crate) fn templates(&self, prefix: &PrefixKey) -> impl Iterator<Item = (u32, u64, &[u64])> {
+        let slots = self.buckets.get(prefix).into_iter().flatten();
+        slots.map(|&at| {
+            let slot = &self.slots[at as usize];
+            let words = &slot.token_hashes[..usize::from(slot.token_len)];
+            (at, slot.template_id, words)
+        })
+    }
+
+    /// Whether `slot` still has this template.
+    pub(crate) fn has_template(&self, slot: u32, template_id: u64) -> bool {
+        self.enabled
+            && self.closed.len() < Self::MAX_CLOSED
+            && self
+                .slots
+                .get(slot as usize)
+                .is_some_and(|slot| slot.in_use && slot.template_id == template_id)
+    }
+
+    /// Count a log of the direct path. `write` makes a sample of it. [`Self::settle`] or
+    /// [`Self::undo`] has to follow.
+    pub(crate) fn hold(
+        &mut self,
+        slot: u32,
+        now_ns: u64,
+        write: impl FnOnce(&mut LogSample),
+    ) -> HeldLog {
+        self.touch_lru(slot);
+        let place = &mut self.slots[slot as usize];
+        let (closed, scratch) = (&mut self.closed, &mut self.scratch);
+        let is_sent = place.count(
+            now_ns,
+            self.fold_window_ns,
+            &mut self.stats,
+            |sample| {
+                for part in [
+                    &mut scratch.resource,
+                    &mut scratch.scope,
+                    &mut scratch.record,
+                ] {
+                    part.clear();
+                }
+                write(scratch);
+                sample.store(&scratch.resource, &scratch.scope, &scratch.record);
+            },
+            &mut |log| closed.push(log.to_owned()),
+        );
+        place.holds += 1;
+        HeldLog {
+            slot,
+            window_start_ns: place.window_start_ns,
+            is_sent,
+        }
+    }
+
+    /// Keep a log that was counted, and count `more` like it.
+    pub(crate) fn settle(&mut self, held: HeldLog, more: u64, now_ns: u64) {
+        let sent = u64::from(held.is_sent);
+        self.stats.logs_ingested += 1 + more;
+        self.stats.logs_emitted_immediate += sent;
+        self.stats.logs_folded_suppressed += 1 + more - sent;
+        let slot = &mut self.slots[held.slot as usize];
+        slot.holds -= 1;
+        if more > 0 {
+            if slot.window_count == 0 {
+                (slot.window_start_ns, slot.unsent) = (now_ns, true);
+            }
+            slot.window_count += more;
+            self.touch_lru(held.slot);
+        }
+    }
+
+    /// Take back a log that was counted, because its request was refused.
+    pub(crate) fn undo(&mut self, held: HeldLog) {
+        let slot = &mut self.slots[held.slot as usize];
+        slot.holds -= 1;
+        if slot.window_start_ns == held.window_start_ns && slot.window_count > 0 {
+            slot.window_count -= 1;
+            slot.unsent = slot.window_count > 0 && (slot.unsent || held.is_sent);
         }
     }
 
@@ -709,21 +1017,14 @@ impl DrainLogFolder {
     where
         F: FnMut(EmittedLog<'_>),
     {
+        for (sample, summary) in self.closed.drain(..) {
+            on_emit(sample.emitted(summary));
+        }
         for slot in &mut self.slots {
-            if !slot.in_use || slot.window_count == 0 {
-                continue;
-            }
-            if now_ns.saturating_sub(slot.window_start_ns) >= self.fold_window_ns {
-                if slot.window_count > 1 {
-                    self.stats.logs_summaries_emitted += 1;
-                    on_emit(EmittedLog {
-                        raw_resource: &slot.sample_resource,
-                        raw_scope: &slot.sample_scope,
-                        raw_log_record: &slot.sample_record,
-                        folded_summary: Some((slot.template_id, slot.window_count)),
-                    });
-                }
-                slot.window_count = 0;
+            if slot.window_count > 0
+                && now_ns.saturating_sub(slot.window_start_ns) >= self.fold_window_ns
+            {
+                slot.close(&mut self.stats, on_emit);
             }
         }
     }
@@ -733,23 +1034,27 @@ impl DrainLogFolder {
     where
         F: FnMut(EmittedLog<'_>),
     {
+        for (sample, summary) in self.closed.drain(..) {
+            on_emit(sample.emitted(summary));
+        }
         for slot in &mut self.slots {
-            if slot.in_use && slot.window_count > 1 {
-                self.stats.logs_summaries_emitted += 1;
-                on_emit(EmittedLog {
-                    raw_resource: &slot.sample_resource,
-                    raw_scope: &slot.sample_scope,
-                    raw_log_record: &slot.sample_record,
-                    folded_summary: Some((slot.template_id, slot.window_count)),
-                });
-                slot.window_count = 0;
-            }
+            slot.close(&mut self.stats, on_emit);
         }
     }
 
-    fn find_matching_slot(&self, prefix: PrefixKey, tokens: &[Token<'_>]) -> Option<u32> {
-        let candidates = self.buckets.get(&prefix)?;
-        let len = tokens.len();
+    /// Flush everything and fold no more logs.
+    pub(crate) fn stop<F>(&mut self, on_emit: &mut F)
+    where
+        F: FnMut(EmittedLog<'_>),
+    {
+        self.drain_all(on_emit);
+        self.enabled = false;
+    }
+
+    fn find_matching_slot(&self, key: &LogKey) -> Option<u32> {
+        let candidates = self.buckets.get(&key.prefix)?;
+        let words = key.words();
+        let len = words.len();
         if len == 0 {
             return candidates.first().copied();
         }
@@ -762,11 +1067,9 @@ impl DrainLogFolder {
                 continue;
             }
             let mut matched = 0usize;
-            for (pos, tok) in tokens.iter().enumerate() {
-                let tpl_h = slot.token_hashes[pos];
-                if tpl_h == WILDCARD_HASH || tok.kind == TokenKind::Wildcard || tpl_h == tok.hash {
-                    matched += 1;
-                }
+            for (&template, &word) in slot.token_hashes.iter().zip(words) {
+                let same = template == word || template == WILDCARD_HASH || word == WILDCARD_HASH;
+                matched += usize::from(same);
             }
             #[allow(clippy::cast_precision_loss)]
             let sim = matched as f64 / len as f64;
@@ -781,91 +1084,78 @@ impl DrainLogFolder {
         best_idx
     }
 
-    fn refine_template(&mut self, slot_idx: u32, tokens: &[Token<'_>]) {
+    fn refine_template(&mut self, slot_idx: u32, words: &[u64]) {
         let slot = &mut self.slots[slot_idx as usize];
-        for (pos, tok) in tokens.iter().enumerate() {
-            if slot.token_hashes[pos] != tok.hash {
-                slot.token_hashes[pos] = WILDCARD_HASH;
+        for (template, &word) in slot.token_hashes.iter_mut().zip(words) {
+            if *template != word {
+                *template = WILDCARD_HASH;
             }
         }
     }
 
-    fn allocate_template<F>(
-        &mut self,
-        prefix: PrefixKey,
-        tokens: &[Token<'_>],
-        now_ns: u64,
-        on_emit: &mut F,
-    ) -> u32
+    fn allocate_template<F>(&mut self, key: &LogKey, on_emit: &mut F) -> Option<u32>
     where
         F: FnMut(EmittedLog<'_>),
     {
+        let (prefix, words) = (key.prefix, key.words());
         // Enforce bounded bucket fan-out (Drain `max_children_per_node`).
         if let Some(bucket) = self.buckets.get(&prefix)
             && bucket.len() >= self.max_children_per_node
             && let Some(&fallback_idx) = bucket.last()
         {
-            self.refine_template(fallback_idx, tokens);
+            self.refine_template(fallback_idx, words);
             self.touch_lru(fallback_idx);
-            return fallback_idx;
+            return Some(fallback_idx);
         }
 
         let idx = if let Some(free_idx) = self.free_list.pop() {
             self.stats.templates_active += 1;
             free_idx
         } else {
-            self.evict_lru_tail(on_emit)
+            self.evict_lru_tail(on_emit)?
         };
 
-        let tpl_id = compute_template_id(prefix, tokens, self.next_template_seq);
+        let tpl_id = compute_template_id(prefix, words, self.next_template_seq);
         self.next_template_seq += 1;
 
         let slot = &mut self.slots[idx as usize];
         slot.in_use = true;
         slot.template_id = tpl_id;
         slot.prefix_key = prefix;
-        #[allow(clippy::cast_possible_truncation)]
-        {
-            slot.token_len = tokens.len().min(MAX_LOG_TOKENS) as u8;
-        }
-        for (pos, tok) in tokens.iter().enumerate() {
-            slot.token_hashes[pos] = tok.hash;
-        }
-        slot.window_start_ns = now_ns;
+        slot.token_len = prefix.token_len;
+        slot.token_hashes[..words.len()].copy_from_slice(words);
         slot.window_count = 0;
 
         self.buckets.entry(prefix).or_default().push(idx);
         self.push_lru_head(idx);
-        idx
+        Some(idx)
     }
 
-    fn evict_lru_tail<F>(&mut self, on_emit: &mut F) -> u32
+    /// Free the slot that was not used for the longest time. There is none while the direct path holds
+    /// them all.
+    fn evict_lru_tail<F>(&mut self, on_emit: &mut F) -> Option<u32>
     where
         F: FnMut(EmittedLog<'_>),
     {
-        let victim = self.lru_tail;
-        debug_assert_ne!(victim, NONE_IDX);
+        let mut victim = self.lru_tail;
+        while victim != NONE_IDX && self.slots[victim as usize].holds > 0 {
+            victim = self.slots[victim as usize].prev;
+        }
+        if victim == NONE_IDX {
+            return None;
+        }
         self.unlink_lru(victim);
 
         let old_prefix = {
             let slot = &mut self.slots[victim as usize];
-            if slot.window_count > 1 {
-                self.stats.logs_summaries_emitted += 1;
-                on_emit(EmittedLog {
-                    raw_resource: &slot.sample_resource,
-                    raw_scope: &slot.sample_scope,
-                    raw_log_record: &slot.sample_record,
-                    folded_summary: Some((slot.template_id, slot.window_count)),
-                });
-            }
-            slot.window_count = 0;
+            slot.close(&mut self.stats, on_emit);
             slot.in_use = false;
             slot.prefix_key
         };
 
         if let Some(vec) = self.buckets.get_mut(&old_prefix) {
             if let Some(pos) = vec.iter().position(|&x| x == victim) {
-                vec.swap_remove(pos);
+                vec.remove(pos);
             }
             if vec.is_empty() {
                 self.buckets.remove(&old_prefix);
@@ -874,7 +1164,7 @@ impl DrainLogFolder {
 
         self.stats.templates_evicted += 1;
         debug_assert!(self.stats.templates_active <= self.max_templates);
-        victim
+        Some(victim)
     }
 
     fn push_lru_head(&mut self, idx: u32) {
@@ -951,11 +1241,11 @@ fn store_sample(dst: &mut Vec<u8>, src: &[u8], body: Option<u32>) {
     }
 }
 
-fn compute_template_id(prefix: PrefixKey, tokens: &[Token<'_>], seq: u64) -> u64 {
+fn compute_template_id(prefix: PrefixKey, words: &[u64], seq: u64) -> u64 {
     let mut h =
         prefix.service_hash ^ (u64::from(prefix.severity) << 8) ^ u64::from(prefix.token_len);
-    for t in tokens {
-        h = mix64(h ^ t.hash);
+    for word in [prefix.p0, prefix.p1, prefix.p2].iter().chain(words) {
+        h = mix64(h ^ word);
     }
     mix64(h ^ seq)
 }
@@ -1194,6 +1484,66 @@ mod tests {
     }
 
     #[test]
+    fn values_inside_words_do_not_count() {
+        let word = |word: &'static str| classify_token(word.as_bytes(), true);
+        for (one, other) in [
+            ("/users/17", "/users/1899"),
+            ("/users/17/files/3", "/users/2/files/44"),
+            ("req-7efd633da7", "req-0123456789abcdef"),
+            (
+                "/jobs/550e8400-e29b-41d4-a716-446655440000/log",
+                "/jobs/deadbee1-ffff-41d4-aaaa-abcdefabcdef/log",
+            ),
+            ("alice7@example.com", "alice12@example.com"),
+            ("HTTP/1.1", "HTTP/2.0"),
+            (r#""msg":"item 17 failed"#, r#""msg":"item 4 failed"#),
+        ] {
+            assert_eq!(word(one).kind, TokenKind::Static);
+            assert_eq!(word(one).hash, word(other).hash, "{one} {other}");
+        }
+        for (one, other) in [
+            ("/users/17", "/orders/17"),
+            ("/users/17", "/users/17/files"),
+            ("/users/17", "/users/"),
+            ("HTTP/1.1", "HTTP/2"),
+            ("sha256-sum", "md5-sum"),
+            ("a1b2c3d4-east", "a1b2c3d4-west"),
+            ("req-7efd633da7", "job-7efd633da7"),
+        ] {
+            assert_ne!(word(one).hash, word(other).hash, "{one} {other}");
+        }
+    }
+
+    #[test]
+    fn json_logs_with_the_same_message_and_fields_are_the_same_kind() {
+        let kind = |body: &str| {
+            let mut key = LogKey::default();
+            key.read(b"s", 9, body.as_bytes());
+            (*key.prefix(), key.words().to_vec())
+        };
+        let log =
+            r#"{"ts":"10:00","level":"info","user":"ann","msg":"paid 5, then 6","tags":["a"]}"#;
+        for same in [
+            r#"{"ts":"10:01","level":"info","user":"bob","msg":"paid 7, then 81","tags":["b","c"]}"#,
+            r#"{ "ts": 1, "level":"info", "user": null, "msg":"paid 5, then 6", "tags":[]}"#,
+        ] {
+            assert_eq!(kind(log), kind(same), "{same}");
+        }
+        for (from, to) in [
+            ("info", "error"),
+            ("paid", "sent"),
+            ("then", "and"),
+            ("user", "admin"),
+            (r#","tags":["a"]"#, ""),
+        ] {
+            assert_ne!(kind(log), kind(&log.replace(from, to)), "{from} {to}");
+        }
+        // Without a message, all fields count.
+        assert_ne!(kind(r#"{"a":"b"}"#), kind(r#"{"a":"c"}"#));
+        assert_eq!(kind(r#"{"a":"b1"}"#), kind(r#"{"a":"b2"}"#));
+    }
+
+    #[test]
     fn a_summary_of_a_long_log_is_a_valid_log() {
         for (body_len, field_len, resource_len) in [(5000, 9, 9), (9, 5000, 9), (9, 9, 5000)] {
             let text = |len: usize| "é".repeat(len / 2);
@@ -1333,7 +1683,9 @@ mod tests {
 
         // Flood 300 completely distinct static templates -> strictly capped at 64 via LRU!
         for i in 0..300usize {
-            let body = format!("alpha{i} beta{i} gamma{i} delta{i}");
+            let word = |c: usize| ["ab", "cd", "ef", "gh", "ij", "kl", "mn"][c % 7];
+            let kind = [word(i / 49), word(i / 7), word(i)].concat();
+            let body = format!("alpha {kind} gamma delta");
             let wire = encode_synthetic_logs_batch(b"svc", 9, b"INFO", &[body.as_bytes()]);
             scan_export_logs_request(&wire, |v| {
                 folder.ingest_log(&v, 1_000_000_000 + (i as u64) * 1000, &mut |_| {

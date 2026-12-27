@@ -1419,6 +1419,80 @@ signals = ["logs"]
 }
 
 #[tokio::test]
+async fn folding_counts_every_log_around_reloads_and_at_shutdown() {
+    const PER_STEP: usize = 3000;
+    for window in ["60s", "100ms"] {
+        let sink = MockHttpSink::start().await;
+        let config = |folds: bool| {
+            format!(
+                r#"
+ingress = {{ grpc_addr = "127.0.0.1:0", http_addr = "127.0.0.1:0", admin_addr = "127.0.0.1:0", engine_shards = 2, reuse_port = false, pin_shard_cores = false }}
+arena.enabled = false
+red_metrics.enabled = false
+hot_export.enabled = false
+cold_tap.enabled = false
+cardinality.enabled = false
+logs = {{ enabled = {folds}, fold_window = "{window}" }}
+sources.syslog = {{ enabled = true, udp_addr = "", tcp_addr = "127.0.0.1:0", batch_max_records = 64, flush_interval_ms = 5, reuse_port = false }}
+
+[destinations]
+enabled = true
+
+[[destinations.destinations]]
+name = "out"
+kind = "webhook"
+endpoint = "http://{}/logs"
+signals = ["logs"]
+"#,
+                sink.addr
+            )
+        };
+        let first = HallowConfig::from_toml_str(&config(true)).unwrap();
+        let running = server::start(first).await.unwrap();
+        let metrics = Arc::clone(&running.metrics);
+        let is_direct = || metrics.direct_path_active.load(Ordering::Relaxed) == 1;
+        let addr = running.source_addrs.syslog_tcp.unwrap();
+        let mut clients = Vec::new();
+        for _ in 0..2 {
+            clients.push(TcpStream::connect(addr).await.unwrap());
+        }
+        for step in 0..6 {
+            assert!(is_direct());
+            for i in 0..PER_STEP {
+                let line = format!("<134>1 2026-04-12T10:00:00Z h1 app 1 - - job {i} ended\n");
+                clients[i % 2].write_all(line.as_bytes()).await.unwrap();
+            }
+            running.reload_from_toml(&config(step % 2 == 1)).unwrap();
+        }
+        let source = Arc::clone(&running.source_metrics);
+        let received = || source.syslog_events.load(Ordering::Relaxed);
+        wait_until("all logs", || received() == 6 * PER_STEP as u64).await;
+        running.shutdown().await;
+
+        let rows = parse_webhook_records(&sink.take_bodies());
+        let counts: Vec<usize> = rows
+            .iter()
+            .filter_map(|row| row.split_once(r#""hallow.dedup.count":""#))
+            .map(|(_, count)| count.split_once('"').unwrap().0.parse().unwrap())
+            .collect();
+        let alone = rows.len() - counts.len();
+        let all = alone + counts.iter().sum::<usize>();
+        // The first log of a window is also in its count.
+        let extra = all.checked_sub(6 * PER_STEP);
+        assert!(
+            extra.is_some_and(|extra| (1..=counts.len()).contains(&extra)),
+            "{window} {alone} {counts:?}"
+        );
+        assert!(alone < 5 * PER_STEP, "{window} {alone}");
+        if window == "60s" {
+            assert_eq!(counts.len(), 1);
+        }
+        assert_eq!(metrics.logs_ingested.load(Ordering::Relaxed), received());
+        sink.abort();
+    }
+}
+
+#[tokio::test]
 async fn at_shutdown_every_log_is_sent_or_counted_as_dropped() {
     let sink = MockHttpSink::start().await;
     sink.stalled.store(true, Ordering::Relaxed);

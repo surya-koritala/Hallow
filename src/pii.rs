@@ -264,6 +264,15 @@ pub struct PiiCache {
     clean: CleanTexts,
 }
 
+impl PiiCache {
+    /// Do something that masks without counting it, because the same is masked and counted again.
+    pub(crate) fn uncounted(&mut self, mask: impl FnOnce(&mut Self)) {
+        let tally = std::mem::take(&mut self.tally);
+        mask(self);
+        self.tally = tally;
+    }
+}
+
 /// Short texts that had nothing to mask. The same hosts and names come with most logs.
 #[derive(Default)]
 struct CleanTexts(Vec<[u8; Self::SLOT]>);

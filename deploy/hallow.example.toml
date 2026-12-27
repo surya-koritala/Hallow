@@ -123,8 +123,8 @@ similarity_threshold = 0.5
 max_children_per_node = 64
 passthrough_severity_min = 0
 batch_max_records = 512
-# Read, mask and write each log once when every active feature supports it (needs enabled = false
-# above, no hot_export or cold_tap, and no pipeline step that keeps state). The output is the same.
+# Read, mask and write each log once when every active feature supports it (needs no hot_export or
+# cold_tap, and no pipeline step that keeps state). The output is the same.
 direct_path = true
 
 [cluster]

@@ -18,6 +18,7 @@ pub mod direct_path;
 pub mod doctor;
 pub mod exporter;
 pub mod expr;
+mod fold;
 pub mod framer;
 pub mod io_uring_transport;
 pub mod k8s_enrich;

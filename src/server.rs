@@ -25,6 +25,7 @@ use crate::direct_path::{
 use crate::exporter::{
     ExportJob, ExportKind, ExporterMetrics, HotExporterHandle, try_spawn_hot_exporter,
 };
+use crate::fold::{LogFolders, lock};
 use crate::framer::TraceBatchFramer;
 use crate::logs::{DrainLogFolder, LogBatchFramer, LogFolderStats};
 use crate::lookup::LookupRegistry;
@@ -57,8 +58,8 @@ use std::io::Read;
 use std::net::SocketAddr;
 use std::path::PathBuf;
 use std::pin::Pin;
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
 use std::task::{Context, Poll};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use tokio::net::TcpListener;
@@ -970,17 +971,18 @@ impl LiveTransformSnapshot {
 #[derive(Debug)]
 pub struct ConfigReloader {
     startup_cfg: HallowConfig,
-    current_cfg: std::sync::Mutex<HallowConfig>,
+    current_cfg: Mutex<HallowConfig>,
     config_path: Option<PathBuf>,
     engine_tx: watch::Sender<LiveEnginePolicy>,
     logs_tx: watch::Sender<LogsConfig>,
     logs_folding_enabled: Arc<AtomicBool>,
+    log_folders: Arc<LogFolders>,
     transform_tx: watch::Sender<Arc<LiveTransformSnapshot>>,
     cold_pii_tx: watch::Sender<Arc<PiiFirewall>>,
     destinations_tx: watch::Sender<Arc<DestinationRouter>>,
     direct_tx: watch::Sender<Arc<DirectLogState>>,
     /// Destinations that a reload replaced and that still have logs to send.
-    replaced_routers: std::sync::Mutex<Vec<JoinHandle<()>>>,
+    replaced_routers: Mutex<Vec<JoinHandle<()>>>,
     sources: Arc<SourceSupervisor>,
     cardinality: Arc<CardinalityFirewall>,
     grpc_tls: ReloadableServerTls,
@@ -1375,6 +1377,7 @@ impl ConfigReloader {
             Arc::clone(&next_transform.pipelines),
             Arc::clone(&next_transform.lookups),
             active_router,
+            &self.log_folders,
         ));
         self.metrics
             .direct_path_active
@@ -1755,15 +1758,16 @@ impl RunningServer {
             })
             .await;
         }
+        // Accepted requests on the direct path: first normally, and what is stuck after the
+        // destinations have stopped goes to their WAL or dead letter store. The log workers come
+        // later, because they send what these requests folded.
+        let _ = tokio::time::timeout(MAX_HANDOVER, self.direct.all_delivered()).await;
         for logs in self.log_tasks.drain(..) {
             let _ = logs.await;
         }
         if let Some(exporter) = self.exporter_task.take() {
             let _ = exporter.await;
         }
-        // Accepted requests on the direct path: first normally, and what is stuck after the
-        // destinations have stopped goes to their WAL or dead letter store.
-        let _ = tokio::time::timeout(MAX_HANDOVER, self.direct.all_delivered()).await;
         let final_dests = Arc::clone(&*self.destinations_rx.borrow());
         final_dests.shutdown().await;
         let _ = tokio::time::timeout(MAX_HANDOVER, self.direct.all_delivered()).await;
@@ -2300,13 +2304,13 @@ fn spawn_all_shards(
     engine_policy_rx: &watch::Receiver<LiveEnginePolicy>,
     logs_cfg_rx: &watch::Receiver<LogsConfig>,
     transform_rx: &watch::Receiver<Arc<LiveTransformSnapshot>>,
+    log_folders: &Arc<LogFolders>,
     exporter_handle: &HotExporterHandle,
     metrics: &Arc<RuntimeMetrics>,
 ) -> std::io::Result<ShardHandles> {
     let sharded_arena_cfg = shard_arena_cfg(&cfg.arena, shard_count);
     let sharded_sampling_cfg = shard_sampling_cfg(&cfg.sampling, shard_count);
     let sharded_red_cfg = shard_red_cfg(&cfg.red_metrics, shard_count);
-    let sharded_logs_cfg = shard_logs_cfg(&cfg.logs, shard_count);
     let core_ids = if cfg.ingress.pin_shard_cores {
         core_affinity::get_core_ids().unwrap_or_default()
     } else {
@@ -2349,11 +2353,10 @@ fn spawn_all_shards(
         .into_iter()
         .enumerate()
         .map(|(shard_idx, log_rx)| {
-            let log_folder = DrainLogFolder::new(&sharded_logs_cfg);
             spawn_log_worker(
                 shard_idx,
                 shard_count,
-                log_folder,
+                Arc::clone(log_folders),
                 cfg,
                 log_rx,
                 logs_cfg_rx.clone(),
@@ -2456,6 +2459,8 @@ async fn start_with_config_path_inner(
 
     // Pre-allocate all N shared-nothing arenas, Drain log folders, & cardinality firewall BEFORE /readyz!
     let cardinality = Arc::new(CardinalityFirewall::new(&cfg.cardinality));
+    let shard_cfg = shard_logs_cfg(&cfg.logs, shard_count);
+    let log_folders = Arc::new(LogFolders::new(&shard_cfg, shard_count));
     let (engine_threads, log_tasks) = spawn_all_shards(
         &cfg,
         shard_count,
@@ -2464,6 +2469,7 @@ async fn start_with_config_path_inner(
         &engine_policy_rx,
         &logs_cfg_rx,
         &transform_rx,
+        &log_folders,
         &exporter_handle,
         &metrics,
     )?;
@@ -2494,6 +2500,7 @@ async fn start_with_config_path_inner(
         Arc::clone(&transform.pipelines),
         Arc::clone(&transform.lookups),
         Arc::clone(&destinations),
+        &log_folders,
     ));
     metrics
         .direct_path_active
@@ -2529,16 +2536,17 @@ async fn start_with_config_path_inner(
 
     let reloader = Arc::new(ConfigReloader {
         startup_cfg: cfg.clone(),
-        current_cfg: std::sync::Mutex::new(cfg.clone()),
+        current_cfg: Mutex::new(cfg.clone()),
         config_path,
         engine_tx,
         logs_tx,
         logs_folding_enabled: Arc::clone(&log_ingest_tx.folding_enabled),
+        log_folders,
         transform_tx,
         cold_pii_tx,
         destinations_tx,
         direct_tx,
-        replaced_routers: std::sync::Mutex::default(),
+        replaced_routers: Mutex::default(),
         sources: Arc::clone(&sources),
         cardinality: Arc::clone(&cardinality),
         grpc_tls: grpc_tls.clone(),
@@ -3299,7 +3307,7 @@ fn process_log_shard_batch(
     batch: &LogShardBatch,
     skip: usize,
     now_ns: u64,
-    folder: &mut DrainLogFolder,
+    folder: &Mutex<DrainLogFolder>,
     framer: &mut LogBatchFramer,
     tx_ctx: &mut LogShardTransformCtx,
     pending_out: &mut Vec<(Bytes, usize)>,
@@ -3314,7 +3322,7 @@ fn process_log_shard_batch(
             return;
         }
         if !active {
-            folder.ingest_log(&log, now_ns, &mut |ev| {
+            lock(folder).ingest_log(&log, now_ns, &mut |ev| {
                 framer.push(&ev);
                 if framer.should_flush()
                     && let Some(item) = framer.take_batch()
@@ -3419,7 +3427,7 @@ fn process_log_shard_batch(
                 raw_log_record: &tx_ctx.record_buf,
                 raw_attributes: &tx_ctx.record_buf,
             };
-            folder.ingest_log(&transformed, now_ns, &mut |ev| {
+            lock(folder).ingest_log(&transformed, now_ns, &mut |ev| {
                 framer.push(&ev);
                 if framer.should_flush()
                     && let Some(item) = framer.take_batch()
@@ -3461,16 +3469,18 @@ async fn send_logs(exporter: &HotExporterHandle, pending: &mut Vec<(Bytes, usize
     }
 }
 
-/// What a log worker makes of `payload` with nothing on but masking and pipelines.
+/// What a log worker makes of `payload` with nothing on but masking, pipelines and what `folder` does.
 #[cfg(test)]
 pub(crate) fn run_log_worker(
     payload: Bytes,
     pii: &Arc<PiiFirewall>,
     pipelines: crate::pipeline::PipelinesConfig,
+    folder: &Mutex<DrainLogFolder>,
 ) -> Bytes {
-    let mut cfg = HallowConfig::default();
-    cfg.logs.enabled = false;
-    cfg.pipelines = pipelines;
+    let cfg = HallowConfig {
+        pipelines,
+        ..Default::default()
+    };
     let mut snap = LiveTransformSnapshot::build(&cfg).unwrap();
     Arc::get_mut(&mut snap).unwrap().pii = Arc::clone(pii);
     let mut framer = LogBatchFramer::new(usize::MAX);
@@ -3483,7 +3493,7 @@ pub(crate) fn run_log_worker(
         &batch,
         0,
         unix_now_ns(),
-        &mut DrainLogFolder::new(&cfg.logs),
+        folder,
         &mut framer,
         &mut LogShardTransformCtx::new(snap),
         &mut out,
@@ -3499,7 +3509,7 @@ pub(crate) fn run_log_worker(
 fn spawn_log_worker(
     shard_idx: usize,
     shard_count: usize,
-    mut folder: DrainLogFolder,
+    folders: Arc<LogFolders>,
     cfg: &HallowConfig,
     mut log_rx: mpsc::Receiver<LogShardBatch>,
     mut logs_cfg_rx: watch::Receiver<LogsConfig>,
@@ -3511,7 +3521,7 @@ fn spawn_log_worker(
     let tick_dur = (cfg.logs.fold_window.as_duration() / 4)
         .clamp(Duration::from_millis(25), Duration::from_millis(50));
     tokio::spawn(async move {
-        let origin = Instant::now();
+        let folder = folders.shard(shard_idx);
         let mut framer = LogBatchFramer::new(batch_max);
         let mut tx_ctx = LogShardTransformCtx::new(Arc::clone(&transform_rx.borrow_and_update()));
         let mut pending_out: Vec<(Bytes, usize)> = Vec::with_capacity(16);
@@ -3524,7 +3534,7 @@ fn spawn_log_worker(
             tokio::select! {
                 Ok(()) = logs_cfg_rx.changed() => {
                     let next_cfg = shard_logs_cfg(&logs_cfg_rx.borrow_and_update(), shard_count);
-                    folder.update_config(&next_cfg);
+                    lock(folder).update_config(&next_cfg);
                 }
                 Ok(()) = transform_rx.changed() => {
                     let next_snap = Arc::clone(&transform_rx.borrow_and_update());
@@ -3534,7 +3544,7 @@ fn spawn_log_worker(
                     let Some(first) = maybe_batch else {
                         break;
                     };
-                    let now_ns = monotonic_ns(origin);
+                    let now_ns = folders.now_ns();
                     let mut next = Some(first);
                     for _ in 0..8 {
                         let Some(batch) = next.take().or_else(|| log_rx.try_recv().ok()) else {
@@ -3545,7 +3555,7 @@ fn spawn_log_worker(
                             &batch,
                             done,
                             now_ns,
-                            &mut folder,
+                            folder,
                             &mut framer,
                             &mut tx_ctx,
                             &mut pending_out,
@@ -3565,12 +3575,13 @@ fn spawn_log_worker(
                     send_logs(&exporter, &mut pending_out).await;
                     if batches_since_sync >= 64 {
                         batches_since_sync = 0;
-                        metrics.sync_log_shard(shard_idx, &mut prev_logs, &folder.stats());
+                        let stats = lock(folder).stats();
+                        metrics.sync_log_shard(shard_idx, &mut prev_logs, &stats);
                     }
                 }
                 _ = tick_interval.tick() => {
-                    let now_ns = monotonic_ns(origin);
-                    folder.tick(now_ns, &mut |ev| {
+                    let now_ns = folders.now_ns();
+                    lock(folder).tick(now_ns, &mut |ev| {
                         framer.push(&ev);
                         if framer.should_flush()
                             && let Some(item) = framer.take_batch()
@@ -3588,7 +3599,8 @@ fn spawn_log_worker(
                         });
                     }
                     batches_since_sync = 0;
-                    metrics.sync_log_shard(shard_idx, &mut prev_logs, &folder.stats());
+                    let stats = lock(folder).stats();
+                    metrics.sync_log_shard(shard_idx, &mut prev_logs, &stats);
                 }
             }
         }
@@ -3603,7 +3615,7 @@ fn spawn_log_worker(
         }
         drain_log_shard(
             shard_idx,
-            &mut folder,
+            folder,
             &mut framer,
             &exporter,
             &metrics,
@@ -3615,14 +3627,14 @@ fn spawn_log_worker(
 
 async fn drain_log_shard(
     shard_idx: usize,
-    folder: &mut DrainLogFolder,
+    folder: &Mutex<DrainLogFolder>,
     framer: &mut LogBatchFramer,
     exporter: &HotExporterHandle,
     metrics: &RuntimeMetrics,
     prev_logs: &mut LogFolderStats,
 ) {
     let mut pending = Vec::new();
-    folder.drain_all(&mut |ev| {
+    lock(folder).stop(&mut |ev| {
         framer.push(&ev);
         if framer.should_flush()
             && let Some(item) = framer.take_batch()
@@ -3632,7 +3644,8 @@ async fn drain_log_shard(
     });
     pending.extend(framer.take_batch());
     send_logs(exporter, &mut pending).await;
-    metrics.sync_log_shard(shard_idx, prev_logs, &folder.stats());
+    let stats = lock(folder).stats();
+    metrics.sync_log_shard(shard_idx, prev_logs, &stats);
 }
 
 async fn serve_auto_graceful<I, S, B>(
@@ -5651,7 +5664,7 @@ name = "c1"
             _permit: Arc::new(Semaphore::new(1)).try_acquire_owned().unwrap(),
         };
         let mut tx_ctx = LogShardTransformCtx::new(LiveTransformSnapshot::build(&cfg).unwrap());
-        let mut folder = DrainLogFolder::new(&cfg.logs);
+        let folder = Mutex::new(DrainLogFolder::new(&cfg.logs));
         let mut framer = LogBatchFramer::new(512);
         let metrics = RuntimeMetrics::with_shards(1);
         let (mut next, mut parts) = (Some(0), Vec::new());
@@ -5661,7 +5674,7 @@ name = "c1"
                 &batch,
                 done,
                 1,
-                &mut folder,
+                &folder,
                 &mut framer,
                 &mut tx_ctx,
                 &mut out,
@@ -5756,7 +5769,7 @@ name = "c1"
             metric_transforms,
         });
         let mut tx_ctx = LogShardTransformCtx::new(snap);
-        let mut folder = DrainLogFolder::new(&cfg.logs);
+        let folder = Mutex::new(DrainLogFolder::new(&cfg.logs));
         let mut framer = LogBatchFramer::new(1024);
         let mut out = Vec::new();
         let metrics = RuntimeMetrics::with_shards(1);
@@ -5770,7 +5783,7 @@ name = "c1"
             },
             0,
             1_700_000_000_000_000_000,
-            &mut folder,
+            &folder,
             &mut framer,
             &mut tx_ctx,
             &mut out,
@@ -5831,9 +5844,7 @@ name = "c1"
         let sink_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let sink_addr = sink_listener.local_addr().unwrap();
         let sink_up = Arc::new(AtomicBool::new(false));
-        let received_seqs = Arc::new(std::sync::Mutex::new(
-            std::collections::BTreeSet::<usize>::new(),
-        ));
+        let received_seqs = Arc::new(Mutex::new(std::collections::BTreeSet::<usize>::new()));
         let up_c = Arc::clone(&sink_up);
         let rec_c = Arc::clone(&received_seqs);
         let sink_task = tokio::spawn(async move {
@@ -6016,8 +6027,8 @@ name = "c1"
         use crate::destinations::{DestinationConfig, DestinationKind};
 
         let sink_up = Arc::new(AtomicBool::new(false));
-        let received_seqs: Arc<std::sync::Mutex<std::collections::BTreeSet<usize>>> =
-            Arc::new(std::sync::Mutex::new(std::collections::BTreeSet::new()));
+        let received_seqs: Arc<Mutex<std::collections::BTreeSet<usize>>> =
+            Arc::new(Mutex::new(std::collections::BTreeSet::new()));
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let sink_addr = listener.local_addr().unwrap();
         let up_s = Arc::clone(&sink_up);

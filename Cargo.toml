@@ -19,6 +19,7 @@ fips = ["rustls/fips", "tokio-rustls/fips", "hyper-rustls/fips"]
 io-uring = ["dep:tokio-uring"]
 
 [dependencies]
+ahash = { version = "0.8", default-features = false }
 aes = "0.9"
 arrow-array = { version = "60", default-features = false }
 arrow-ipc = { version = "60", default-features = false }
