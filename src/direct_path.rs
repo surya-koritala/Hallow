@@ -87,7 +87,7 @@ use crate::byte_marks::{AT_SIGN, ByteMarks, SEPARATOR, SPECIAL};
 use crate::config::HallowConfig;
 use crate::control::preview::LiveCaptureHub;
 use crate::destinations::fields::{
-    FieldsText, LogFields, RECORD_ATTRIBUTES, SyslogNumbers, for_each_attribute,
+    FieldsText, LogFields, RECORD_ATTRIBUTES, SyslogNumbers, Value, for_each_attribute,
     for_each_resource_attribute, is_number, value_text,
 };
 use crate::destinations::http_sinks::{
@@ -1945,12 +1945,19 @@ struct Masking<'c> {
 }
 
 impl Masking<'_> {
-    /// `text` as it may be sent, or nothing when the field has to go.
+    /// The text of a field as it may be sent, or nothing when it has to go.
     #[inline]
-    fn field<'a>(&mut self, name: &[u8], text: &'a [u8]) -> Option<Cow<'a, [u8]>> {
+    fn field<'a>(&mut self, name: &[u8], value: Value<'a>) -> Option<Cow<'a, [u8]>> {
         match &mut self.with {
-            Some((pii, cache)) if self.fields => pii.mask_field(name, text, cache),
-            _ => Some(Cow::Borrowed(text)),
+            Some((pii, cache)) if self.fields => pii.mask_value(name, value, cache),
+            _ => Some(value.text()),
+        }
+    }
+
+    fn resource<'a>(&mut self, resource: &'a [u8]) -> Cow<'a, [u8]> {
+        match &mut self.with {
+            Some((pii, cache)) if self.fields => Cow::Owned(pii.redact_resource(resource, cache)),
+            _ => Cow::Borrowed(resource),
         }
     }
 }
@@ -2015,10 +2022,13 @@ impl RowFields {
         }
         if self.may_repeat {
             (self.record.kept, self.resource.kept) = (false, false);
-            fields.for_each(|name, text, is_text| {
-                if !is_text {
-                    form.add(&mut self.own, name, text);
-                } else if let Some(text) = masking.field(name, text) {
+            let resource = &masking.resource(fields.resource);
+            LogFields {
+                resource,
+                ..*fields
+            }
+            .for_each(|name, value| {
+                if let Some(text) = masking.field(name, value) {
                     form.add(&mut self.own, name, &text);
                 }
             });
@@ -2027,7 +2037,7 @@ impl RowFields {
 
         fields.for_each_id(|name, id| form.add(&mut self.own, name, id));
         for (name, text) in fields.list {
-            if let Some(text) = masking.field(name, text) {
+            if let Some(text) = masking.field(name, Value::Text(text)) {
                 form.add(&mut self.own, name, &text);
             }
         }
@@ -2041,25 +2051,16 @@ impl RowFields {
         }
         if new_record {
             for_each_attribute(fields.record, RECORD_ATTRIBUTES, |name, value| {
-                let text = value_text(value);
-                if is_number(value) {
+                let text = masking.field(name, Value::Any(value));
+                // (what was masked is masked and counted again for the next log)
+                self.record.kept &= is_number(value) || matches!(text, Some(Cow::Borrowed(_)));
+                if let Some(text) = text {
                     form.add(&mut self.record.text, name, &text);
-                } else if let Some(masked) = masking.field(name, &text) {
-                    self.record.kept &= matches!(masked, Cow::Borrowed(_));
-                    form.add(&mut self.record.text, name, &masked);
-                } else {
-                    self.record.kept = false;
                 }
             });
         }
         if new_resource {
-            let masked = match &mut masking.with {
-                Some((pii, cache)) if masking.fields => {
-                    Cow::Owned(pii.redact_resource(fields.resource, cache))
-                }
-                _ => Cow::Borrowed(fields.resource),
-            };
-            for_each_resource_attribute(&masked, |name, value| {
+            for_each_resource_attribute(&masking.resource(fields.resource), |name, value| {
                 form.add(&mut self.resource.text, name, &value_text(value));
             });
         }
@@ -2351,9 +2352,7 @@ impl DirectDestBuffer {
         if target.format == DirectDestFormat::SplunkHec {
             // Always finished text here, so the id is made from what is sent.
             let id = fields.event_id();
-            if let Some(id) =
-                id.and_then(|(name, id)| masking.field(name, &id).map(Cow::into_owned))
-            {
+            if let Some(id) = id.and_then(|(name, id)| masking.field(name, id)) {
                 push_json_bytes_lossy(buf, &id);
             } else {
                 buf.push(b'"');
@@ -4379,6 +4378,7 @@ final_route = true
             pair(1, b"to", &text("carl@example.com")),
             pair(1, b"inner", &any(5, &list)),
             pair(1, b"none", b""),
+            pair(1, b"line", &text("\t123-45-6789\n123-45-6789")),
         ]
         .concat();
         let resource = [
@@ -4395,6 +4395,9 @@ final_route = true
             pair(6, b"list", &any(5, &list)),
             pair(6, b"map", &any(6, &map)),
             pair(6, b"raw", &any(7, b"\x00\xab")),
+            pair(6, b"raw text", &any(7, b"\x00 123-45-6789")),
+            // (what comes first is not a number, although it has the place of one)
+            pair(6, b"odd", &[any(2, b"x"), text("123-45-6789")].concat()),
         ]
         .concat();
         let mut request = Vec::new();
@@ -4497,12 +4500,13 @@ final_route = true
                     assert_eq!(text(&direct), text(&standard), "{what}");
                     assert_eq!(direct.body, standard.body, "{what}");
                     assert_eq!(direct.uri, standard.uri, "{what}");
-                    let personal = text(&direct).replace("h@example.com", "");
-                    assert_eq!(
-                        personal.contains("@example.com"),
-                        !pii_cfg.enabled,
-                        "{what}"
-                    );
+                    let sent = text(&direct).replace("h@example.com", "");
+                    assert_eq!(sent.contains("@example.com"), !pii_cfg.enabled, "{what}");
+                    if pii_cfg.enabled {
+                        // (as text and as hex digits)
+                        assert!(!sent.contains("123-45-6789"), "{what}");
+                        assert!(!sent.contains("3132332d34352d36373839"), "{what}");
+                    }
                 };
 
                 check(

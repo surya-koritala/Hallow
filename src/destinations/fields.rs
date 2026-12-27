@@ -21,8 +21,28 @@ pub(crate) struct LogFields<'a> {
     pub syslog: Option<SyslogNumbers>,
     /// An OTLP `LogRecord`, or only its attributes.
     pub record: &'a [u8],
-    /// An OTLP `Resource`.
+    /// An OTLP `Resource`, which is masked as a whole.
     pub resource: &'a [u8],
+}
+
+/// The value of a field.
+#[derive(Debug, Clone, Copy)]
+pub(crate) enum Value<'a> {
+    /// Text that needs no masking.
+    Safe(&'a [u8]),
+    Text(&'a [u8]),
+    /// An OTLP `AnyValue`.
+    Any(&'a [u8]),
+}
+
+impl<'a> Value<'a> {
+    #[inline]
+    pub(crate) fn text(self) -> Cow<'a, [u8]> {
+        match self {
+            Self::Safe(text) | Self::Text(text) => Cow::Borrowed(text),
+            Self::Any(value) => value_text(value),
+        }
+    }
 }
 
 /// The numbers in the header of a syslog message.
@@ -64,23 +84,23 @@ impl<'a> LogFields<'a> {
         }
     }
 
-    /// Call `f` with the name and the text of each field, and whether it can hold anything personal.
-    pub(crate) fn for_each(&self, mut f: impl FnMut(&[u8], &[u8], bool)) {
-        self.for_each_id(|name, id| f(name, id, false));
+    /// Call `f` with the name and the value of each field.
+    pub(crate) fn for_each(&self, mut f: impl FnMut(&[u8], Value<'_>)) {
+        self.for_each_id(|name, id| f(name, Value::Safe(id)));
         for (name, text) in self.list {
-            f(name, text, true);
+            f(name, Value::Text(text));
         }
         if let Some(numbers) = self.syslog {
-            numbers.for_each(|name, text| f(name, text, false));
+            numbers.for_each(|name, number| f(name, Value::Safe(number)));
         }
         for_each_attribute(self.record, RECORD_ATTRIBUTES, |name, value| {
             if !self.has_id(name) {
-                f(name, &value_text(value), !is_number(value));
+                f(name, Value::Any(value));
             }
         });
         for_each_resource_attribute(self.resource, |name, value| {
             if !self.has_id(name) && !self.has_own(name) {
-                f(name, &value_text(value), !is_number(value));
+                f(name, Value::Safe(&value_text(value)));
             }
         });
     }
@@ -98,20 +118,21 @@ impl<'a> LogFields<'a> {
     }
 
     /// The id that the log has already, with the name of its field.
-    pub(crate) fn event_id(&self) -> Option<(&'a [u8], Cow<'a, [u8]>)> {
-        let is_event_id = |name: &[u8], id: &[u8]| {
-            matches!(name, b"hallow_event_id" | b"event.id") && !id.trim_ascii().is_empty()
+    pub(crate) fn event_id(&self) -> Option<(&'a [u8], Value<'a>)> {
+        let is_event_id = |name: &[u8], id: Value<'_>| {
+            matches!(name, b"hallow_event_id" | b"event.id") && !id.text().trim_ascii().is_empty()
         };
-        let in_list = self.list.iter().find(|(name, id)| is_event_id(name, id));
-        if let Some((name, id)) = in_list {
-            return Some((name, Cow::Borrowed(id)));
+        let in_list = self.list.iter().map(|&(name, id)| (name, Value::Text(id)));
+        let mut found = in_list
+            .into_iter()
+            .find(|&(name, id)| is_event_id(name, id));
+        if found.is_none() {
+            for_each_attribute(self.record, RECORD_ATTRIBUTES, |name, value| {
+                if found.is_none() && is_event_id(name, Value::Any(value)) {
+                    found = Some((name, Value::Any(value)));
+                }
+            });
         }
-        let mut found = None;
-        for_each_attribute(self.record, RECORD_ATTRIBUTES, |name, value| {
-            if found.is_none() && name.ends_with(b"id") {
-                found = Some((name, value_text(value))).filter(|(name, id)| is_event_id(name, id));
-            }
-        });
         found
     }
 
@@ -223,9 +244,9 @@ pub(crate) fn for_each_resource_field(resource: &[u8], mut f: impl FnMut(&[u8], 
     }
 }
 
-/// Whether an `AnyValue` is a number or yes / no.
+/// Whether an `AnyValue` is a number or yes / no. Those start with what [`value_text`] reads.
 pub(crate) fn is_number(value: &[u8]) -> bool {
-    matches!(read_tag(value, &mut 0), Ok((2..=4, _)))
+    matches!(read_tag(value, &mut 0), Ok((2 | 3, 0) | (4, 1)))
 }
 
 /// The text of an `AnyValue`. Lists and maps become JSON.
@@ -428,7 +449,7 @@ impl FieldsForm {
     pub(crate) fn encode(&self, fields: &LogFields<'_>) -> Vec<u8> {
         let (mut text, mut out) = (FieldsText::default(), Vec::new());
         if self.is_on() {
-            fields.for_each(|name, value, _| self.add(&mut text, name, value));
+            fields.for_each(|name, value| self.add(&mut text, name, &value.text()));
         }
         self.write(&[&text], &mut out);
         out

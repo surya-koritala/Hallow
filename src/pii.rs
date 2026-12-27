@@ -15,7 +15,7 @@
 //! On clean telemetry (no PII matches), returns `Cow::Borrowed` with **zero heap allocations**.
 
 use crate::byte_marks::{Wanted, find_starts};
-use crate::destinations::fields::for_each_resource_field;
+use crate::destinations::fields::{Value, for_each_resource_field, is_number, value_text};
 use crate::direct_path::is_plain_json_text;
 use crate::tape::{EventTape, FieldValue, MAX_KEY_BYTES};
 use crate::wire::{append_len_field, read_len_delimited, read_tag, skip_field};
@@ -561,6 +561,10 @@ impl fmt::Debug for PiiFirewall {
     }
 }
 
+fn own(text: Option<Cow<'_, [u8]>>) -> Option<Cow<'static, [u8]>> {
+    text.map(|text| Cow::Owned(text.into_owned()))
+}
+
 impl PiiFirewall {
     /// Compile all enabled built-in and custom patterns.
     ///
@@ -714,6 +718,48 @@ impl PiiFirewall {
             }
             RedactOutcome::Redacted { .. } => Some(Cow::Owned(masked)),
             RedactOutcome::DropField => None,
+        }
+    }
+
+    /// An OTLP `AnyValue` with the texts inside a list or map and with bytes masked: they become
+    /// JSON and hex digits later, and the detectors do not see through escapes and hex digits.
+    /// Nothing when the field has to go.
+    pub(crate) fn mask_inside<'a>(
+        &self,
+        key: &[u8],
+        value: &'a [u8],
+        cache: &mut PiiCache,
+    ) -> Option<Cow<'a, [u8]>> {
+        let is_plain = is_number(value) || matches!(read_tag(value, &mut 0), Ok((1, 2)));
+        if !self.enabled || is_plain || self.skip_fields.iter().any(|skip| skip.as_slice() == key) {
+            return Some(Cow::Borrowed(value));
+        }
+        let mut masked = Vec::with_capacity(value.len());
+        match self.rewrite_any_value(value, cache, &mut masked, 0) {
+            KvRewrite::Clean => Some(Cow::Borrowed(value)),
+            KvRewrite::Redacted => Some(Cow::Owned(masked)),
+            KvRewrite::Drop => None,
+        }
+    }
+
+    /// The masked text of a field, or nothing when it has to go.
+    pub(crate) fn mask_value<'a>(
+        &self,
+        key: &[u8],
+        value: Value<'a>,
+        cache: &mut PiiCache,
+    ) -> Option<Cow<'a, [u8]>> {
+        match value {
+            Value::Safe(text) => Some(Cow::Borrowed(text)),
+            Value::Text(text) => self.mask_field(key, text, cache),
+            Value::Any(any) if is_number(any) => Some(value_text(any)),
+            Value::Any(any) => match self.mask_inside(key, any, cache)? {
+                Cow::Borrowed(any) => match value_text(any) {
+                    Cow::Borrowed(text) => self.mask_field(key, text, cache),
+                    Cow::Owned(text) => own(self.mask_field(key, &text, cache)),
+                },
+                Cow::Owned(any) => own(self.mask_field(key, &value_text(&any), cache)),
+            },
         }
     }
 

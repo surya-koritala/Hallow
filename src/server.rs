@@ -3171,7 +3171,13 @@ fn encode_transformed_log_record(
     false
 }
 
-fn load_otlp_log_attrs_into_tape(raw_log_record: &[u8], tape: &mut EventTape, ev_idx: usize) {
+/// With `masking`, what is inside a list, map or bytes is masked before it becomes one text.
+fn load_otlp_log_attrs_into_tape(
+    raw_log_record: &[u8],
+    tape: &mut EventTape,
+    ev_idx: usize,
+    mut masking: Option<(&PiiFirewall, &mut PiiCache)>,
+) {
     let mut pos = 0usize;
     while pos < raw_log_record.len() {
         let Ok((field_num, wire_type)) = crate::wire::read_tag(raw_log_record, &mut pos) else {
@@ -3225,7 +3231,13 @@ fn load_otlp_log_attrs_into_tape(raw_log_record: &[u8], tape: &mut EventTape, ev
                     }
                     // (lists, maps and bytes)
                     (5..=7, 2) => {
-                        let _ = tape.set_str(ev_idx, key, &value_text(any_bytes));
+                        let value = match &mut masking {
+                            Some((pii, cache)) => pii.mask_inside(key, any_bytes, cache),
+                            None => Some(Cow::Borrowed(any_bytes)),
+                        };
+                        if let Some(value) = value {
+                            let _ = tape.set_str(ev_idx, key, &value_text(&value));
+                        }
                         break;
                     }
                     (2, 0) => {
@@ -3296,7 +3308,12 @@ fn process_log_shard_batch(
             log.service_name,
             log.body,
         );
-        load_otlp_log_attrs_into_tape(log.raw_log_record, &mut tx_ctx.tape, ev_idx);
+        load_otlp_log_attrs_into_tape(
+            log.raw_log_record,
+            &mut tx_ctx.tape,
+            ev_idx,
+            Some((&tx_ctx.snap.pii, &mut tx_ctx.pii_cache)),
+        );
         if tx_ctx.snap.pipelines.is_enabled() {
             let outcome = tx_ctx.snap.pipelines.execute_event_tallied(
                 &mut tx_ctx.tape,
@@ -5638,7 +5655,7 @@ name = "c1"
         );
         let mut scalar_tape = EventTape::default();
         let s_idx = scalar_tape.push_event(EventKind::Log, 1, 9, b"svc", b"hi");
-        load_otlp_log_attrs_into_tape(&scalar_rec, &mut scalar_tape, s_idx);
+        load_otlp_log_attrs_into_tape(&scalar_rec, &mut scalar_tape, s_idx, None);
         assert_eq!(
             scalar_tape.get_field(s_idx, b"flag"),
             Some(FieldValue::Bool(true))
@@ -5700,7 +5717,7 @@ name = "c1"
         scan_export_logs_request(wire_out, |log| {
             let mut verify_tape = EventTape::default();
             let vi = verify_tape.push_event(EventKind::Log, 0, 0, b"", log.body);
-            load_otlp_log_attrs_into_tape(log.raw_log_record, &mut verify_tape, vi);
+            load_otlp_log_attrs_into_tape(log.raw_log_record, &mut verify_tape, vi, None);
             for (k, v) in verify_tape.iter_fields(vi) {
                 if let FieldValue::Str(r) = v {
                     let s = verify_tape.slice(r);
