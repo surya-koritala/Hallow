@@ -81,6 +81,7 @@
 //!   `on_backpressure`, `wal_mode`, `wal_dir`, `dlq_uri`, `quarantine_dir`, `max_retries`,
 //!   `splunk_hec_ack_*`, `auth_*`, `extra_headers`.
 
+use crate::byte_marks::{AT_SIGN, ByteMarks, SEPARATOR, SPECIAL};
 use crate::config::HallowConfig;
 use crate::control::preview::LiveCaptureHub;
 use crate::destinations::http_sinks::{
@@ -99,6 +100,7 @@ use bytes::Bytes;
 use memchr::{memchr, memchr2, memchr3};
 use std::borrow::Cow;
 use std::io::Write as _;
+use std::ops::Range;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use tokio::sync::watch;
@@ -772,9 +774,51 @@ pub struct DirectLogRecord<'a> {
     pub event_id: Option<&'a str>,
 }
 
+/// Text together with the marks of the buffer it was received in, when that buffer has any.
+#[derive(Clone, Copy)]
+pub(crate) struct LogText<'a> {
+    text: &'a [u8],
+    marks: Option<(&'a ByteMarks, usize)>,
+}
+
+impl<'a> LogText<'a> {
+    #[cfg(test)]
+    pub(crate) const fn text(self) -> &'a [u8] {
+        self.text
+    }
+
+    const fn unmarked(text: &'a [u8]) -> Self {
+        Self { text, marks: None }
+    }
+
+    /// `data[part]`, where `marks` belong to `data`.
+    pub(crate) fn marked(data: &'a [u8], part: Range<usize>, marks: &'a ByteMarks) -> Self {
+        Self {
+            marks: Some((marks, part.start)),
+            text: &data[part],
+        }
+    }
+
+    /// `text`, with the marks it has when it lies inside this one.
+    fn part(self, text: &'a [u8]) -> Self {
+        let skip = text.as_ptr().addr().wrapping_sub(self.text.as_ptr().addr());
+        let inside = skip <= self.text.len() && text.len() <= self.text.len() - skip;
+        Self {
+            text,
+            marks: self
+                .marks
+                .filter(|_| inside)
+                .map(|(marks, at)| (marks, at + skip)),
+        }
+    }
+}
+
 /// Per-connection UTC calendar day cache avoiding `days_from_civil` recomputation on RFC 3339 logs.
 #[derive(Debug, Default, Clone, Copy)]
 pub struct DayCache {
+    /// The last time seen, down to the second, and its value. Most logs share it.
+    second_txt: [u8; 19],
+    second_ns: u64,
     day_txt: [u8; 10],
     day_secs: u64,
 }
@@ -782,17 +826,35 @@ pub struct DayCache {
 impl DayCache {
     #[inline]
     fn parse_rfc3339_fast(&mut self, s: &[u8]) -> Option<u64> {
-        if s.len() < 20
-            || s[4] != b'-'
-            || s[7] != b'-'
-            || s[10] != b'T'
-            || s[13] != b':'
-            || s[16] != b':'
-        {
+        let (b'Z' | b'z') = *s.last()? else {
+            return None;
+        };
+        let (second, rest) = s.split_first_chunk::<19>()?;
+        if *second != self.second_txt || self.second_ns == 0 {
+            self.second_ns = self.parse_second(second)?;
+            self.second_txt = *second;
+        }
+        let mut nanos = 0u64;
+        if let [b'.', frac @ .., _] = rest {
+            let mut mult = 100_000_000u64;
+            for (i, &b) in frac.iter().enumerate() {
+                if !b.is_ascii_digit() {
+                    return None;
+                }
+                if i < 9 {
+                    nanos += u64::from(b - b'0') * mult;
+                    mult /= 10;
+                }
+            }
+        } else if rest.len() != 1 {
             return None;
         }
-        let last = *s.last()?;
-        if last != b'Z' && last != b'z' {
+        self.second_ns.checked_add(nanos)
+    }
+
+    /// Nanoseconds of `YYYY-MM-DDTHH:MM:SS`.
+    fn parse_second(&mut self, s: &[u8; 19]) -> Option<u64> {
+        if s[4] != b'-' || s[7] != b'-' || s[10] != b'T' || s[13] != b':' || s[16] != b':' {
             return None;
         }
         let day_secs = if s[..10] == self.day_txt && self.day_secs > 0 {
@@ -816,25 +878,9 @@ impl DayCache {
         if hour > 23 || min > 59 || sec > 60 {
             return None;
         }
-        let mut nanos = 0u64;
-        if s.len() > 20 {
-            if s[19] != b'.' {
-                return None;
-            }
-            let frac = &s[20..s.len() - 1];
-            let mut mult = 100_000_000u64;
-            for (i, &b) in frac.iter().enumerate() {
-                if !b.is_ascii_digit() {
-                    return None;
-                }
-                if i < 9 {
-                    nanos += u64::from(b - b'0') * mult;
-                    mult /= 10;
-                }
-            }
-        }
-        let total_secs = day_secs.checked_add(hour * 3600 + min * 60 + sec)?;
-        total_secs.checked_mul(1_000_000_000)?.checked_add(nanos)
+        day_secs
+            .checked_add(hour * 3600 + min * 60 + sec)?
+            .checked_mul(1_000_000_000)
     }
 }
 
@@ -925,7 +971,7 @@ fn separator_mask(src: &[u8]) -> u64 {
 }
 
 #[inline]
-fn next_ws_token<'a>(src: &'a [u8], pos: &mut usize, separators: u64) -> Option<&'a [u8]> {
+fn next_ws_token<'a>(src: &'a [u8], pos: &mut usize, separators: u128) -> Option<&'a [u8]> {
     while *pos < src.len() && src[*pos] == b' ' {
         *pos += 1;
     }
@@ -933,9 +979,10 @@ fn next_ws_token<'a>(src: &'a [u8], pos: &mut usize, separators: u64) -> Option<
         return None;
     }
     let start = *pos;
-    let near = if start < 64 { separators >> start } else { 0 };
+    let near = if start < 128 { separators >> start } else { 0 };
     let len = if near != 0 {
-        near.trailing_zeros() as usize
+        // (the marks go on after the end of the message)
+        (near.trailing_zeros() as usize).min(src.len() - start)
     } else {
         memchr3(b' ', b'\t', b'\n', &src[start..]).unwrap_or(src.len() - start)
     };
@@ -996,13 +1043,21 @@ fn skip_syslog_sd(src: &[u8], pos: &mut usize) {
 ///
 /// Returns `None` for empty/CRLF-only frames. When the frame lacks a timestamp, `timestamp_ns`
 /// is returned as `0` so callers can substitute `unix_now_ns()` (matching `OtlpLogBatchEncoder`).
-#[allow(clippy::too_many_lines)]
 pub fn parse_syslog_direct<'a>(
     raw: &'a [u8],
     default_service: &'a [u8],
     day_cache: &mut DayCache,
 ) -> Option<DirectLogRecord<'a>> {
-    let line = trim_crlf(raw);
+    parse_syslog_text(LogText::unmarked(raw), default_service, day_cache)
+}
+
+#[allow(clippy::too_many_lines)]
+fn parse_syslog_text<'a>(
+    raw: LogText<'a>,
+    default_service: &'a [u8],
+    day_cache: &mut DayCache,
+) -> Option<DirectLogRecord<'a>> {
+    let line = trim_crlf(raw.text);
     if line.is_empty() {
         return None;
     }
@@ -1023,7 +1078,8 @@ pub fn parse_syslog_direct<'a>(
             event_id: None,
         });
     }
-    let Some(close_rel) = memchr(b'>', &line[1..]) else {
+    // (a `>` further away than this is not the end of a priority)
+    let Some(close_rel) = line[1..].iter().take(4).position(|&b| b == b'>') else {
         return Some(DirectLogRecord {
             timestamp_ns: 0,
             severity_number: 9,
@@ -1079,7 +1135,11 @@ pub fn parse_syslog_direct<'a>(
     let otlp_sev = syslog_severity_to_otlp((pri & 0x07) as u8);
     let sev_text = syslog_otlp_sev_text(otlp_sev);
     let rest = &line[close + 1..];
-    let separators = separator_mask(rest);
+    // Bits past the ones known here are 0, and then the text itself is searched.
+    let separators = match raw.marks {
+        Some((marks, at)) => marks.window::<SEPARATOR>(at) >> (close + 1),
+        None => u128::from(separator_mask(rest)),
+    };
 
     // RFC 5424: "<PRI><digit> ..."
     if rest.len() >= 2 && rest[0].is_ascii_digit() && rest[1] == b' ' {
@@ -1231,28 +1291,34 @@ fn is_plain_json_text(raw: &[u8]) -> bool {
     chunks.iter().all(plain) && plain(&last)
 }
 
+/// Append one quote, backslash or control character as JSON writes it.
+#[inline]
+fn push_json_escape(out: &mut Vec<u8>, b: u8) {
+    const HEX: &[u8; 16] = b"0123456789abcdef";
+    match b {
+        b'"' => out.extend_from_slice(b"\\\""),
+        b'\\' => out.extend_from_slice(b"\\\\"),
+        b'\n' => out.extend_from_slice(b"\\n"),
+        b'\r' => out.extend_from_slice(b"\\r"),
+        b'\t' => out.extend_from_slice(b"\\t"),
+        b => {
+            out.extend_from_slice(&[
+                b'\\',
+                b'u',
+                b'0',
+                b'0',
+                HEX[usize::from(b >> 4)],
+                HEX[usize::from(b & 0x0F)],
+            ]);
+        }
+    }
+}
+
 #[inline]
 fn push_json_escaped_valid_utf8(out: &mut Vec<u8>, mut rest: &[u8]) {
-    const HEX: &[u8; 16] = b"0123456789abcdef";
     while let Some(at) = find_json_escape(rest) {
         out.extend_from_slice(&rest[..at]);
-        match rest[at] {
-            b'"' => out.extend_from_slice(b"\\\""),
-            b'\\' => out.extend_from_slice(b"\\\\"),
-            b'\n' => out.extend_from_slice(b"\\n"),
-            b'\r' => out.extend_from_slice(b"\\r"),
-            b'\t' => out.extend_from_slice(b"\\t"),
-            b => {
-                out.extend_from_slice(&[
-                    b'\\',
-                    b'u',
-                    b'0',
-                    b'0',
-                    HEX[usize::from(b >> 4)],
-                    HEX[usize::from(b & 0x0F)],
-                ]);
-            }
-        }
+        push_json_escape(out, rest[at]);
         rest = &rest[at + 1..];
     }
     out.extend_from_slice(rest);
@@ -1282,29 +1348,63 @@ pub fn push_json_bytes_lossy(out: &mut Vec<u8>, raw: &[u8]) {
     out.push(b'"');
 }
 
+/// Same as [`push_json_text`] for `body.text[part]`, going from mark to mark.
+#[inline]
+fn push_json_part(out: &mut Vec<u8>, body: LogText<'_>, part: Range<usize>) {
+    let Some((marks, at)) = body.marks else {
+        push_json_text(out, &body.text[part]);
+        return;
+    };
+    let mut from = part.start;
+    while let Some(hit) = marks.next::<SPECIAL>(at + from, at + part.end) {
+        let hit = hit - at;
+        let b = body.text[hit];
+        if !b.is_ascii() {
+            push_json_text(out, &body.text[from..part.end]);
+            return;
+        }
+        out.extend_from_slice(&body.text[from..hit]);
+        push_json_escape(out, b);
+        from = hit + 1;
+    }
+    out.extend_from_slice(&body.text[from..part.end]);
+}
+
 /// Writes masked text straight into an open JSON string. Everything masked is ASCII, so cutting
 /// the text there never splits a character.
 struct JsonBody<'a> {
     out: &'a mut Vec<u8>,
-    token: &'a mut Vec<u8>,
+    body: LogText<'a>,
 }
 
 impl MaskOut for JsonBody<'_> {
     fn begin(&mut self) {}
-    fn keep(&mut self, text: &[u8]) {
-        push_json_text(self.out, text);
+    fn keep(&mut self, _input: &[u8], part: Range<usize>) {
+        push_json_part(self.out, self.body, part);
     }
     fn mask(&mut self, write: impl FnOnce(&mut Vec<u8>)) {
-        self.token.clear();
-        write(self.token);
-        push_json_text(self.out, self.token);
+        let start = self.out.len();
+        write(self.out);
+        if !is_plain_json_text(&self.out[start..]) {
+            let token = self.out.split_off(start);
+            push_json_text(self.out, &token);
+        }
+    }
+    #[inline]
+    fn find_at_sign(&self, input: &[u8], from: usize) -> Option<usize> {
+        match self.body.marks {
+            Some((marks, at)) => marks
+                .next::<AT_SIGN>(at + from, at + input.len())
+                .map(|hit| hit - at),
+            None => memchr(b'@', &input[from..]).map(|hit| from + hit),
+        }
     }
 }
 
 /// The body of one row: finished text, or text to mask while it is written.
 enum RowBody<'a, 'c> {
-    Text(&'a [u8]),
-    Mask(&'a [u8], &'c PiiFirewall, &'c mut PiiCache),
+    Text(LogText<'a>),
+    Mask(LogText<'a>, &'c PiiFirewall, &'c mut PiiCache),
 }
 
 /// Eight decimal digits of `v`, which is below 10^8.
@@ -1328,6 +1428,29 @@ fn push_u64_ascii(out: &mut Vec<u8>, v: u64) {
     out.extend_from_slice(&digits[first..]);
 }
 
+/// Start a row with `{"timestamp_ns":` and the time, after `lead` if there is one.
+#[inline]
+fn push_row_start(out: &mut Vec<u8>, lead: Option<u8>, ts_ns: u64) {
+    const E8: u64 = 100_000_000;
+    let mut start = *b",{\"timestamp_ns\":0000000000000000000";
+    // Any time from 2001 to 2286 has 19 digits.
+    if (1_000_000_000_000_000_000..10_000_000_000_000_000_000).contains(&ts_ns) {
+        start[17..20].copy_from_slice(&eight_digits(ts_ns / E8 / E8)[5..]);
+        start[20..28].copy_from_slice(&eight_digits(ts_ns / E8 % E8));
+        start[28..].copy_from_slice(&eight_digits(ts_ns % E8));
+        if let Some(lead) = lead {
+            start[0] = lead;
+            out.extend_from_slice(&start);
+        } else {
+            out.extend_from_slice(&start[1..]);
+        }
+    } else {
+        out.extend(lead);
+        out.extend_from_slice(&start[1..17]);
+        push_u64_ascii(out, ts_ns);
+    }
+}
+
 // ============================================================================
 // Direct Per-Destination Batch Session
 // ============================================================================
@@ -1347,7 +1470,23 @@ struct RowMiddle {
     service: Vec<u8>,
     severity_text: Vec<u8>,
     severity_number: u8,
+    /// The encoded text, filled up to at least 64 bytes.
     json: Vec<u8>,
+    /// Bytes of `json` that belong to the row.
+    len: usize,
+}
+
+impl RowMiddle {
+    /// Append the encoded part. Short ones are copied as one block, which needs no call.
+    #[inline]
+    fn write(&self, out: &mut Vec<u8>) {
+        let end = out.len() + self.len;
+        match self.json.first_chunk::<64>() {
+            Some(block) if self.len <= 64 => out.extend_from_slice(block),
+            _ => out.extend_from_slice(&self.json),
+        }
+        out.truncate(end);
+    }
 }
 
 const ROW_MIDDLES: usize = 16;
@@ -1462,7 +1601,7 @@ impl DirectDestBuffer {
                 push_json_bytes_lossy(out, svc);
                 out.extend_from_slice(b",\"severity\":");
                 push_json_bytes_lossy(out, sev_text);
-                out.extend_from_slice(b",\"body\":");
+                out.extend_from_slice(b",\"body\":\"");
             }
             DirectDestFormat::ClickhouseJsonEachRow => {
                 out.extend_from_slice(b",\"severity_num\":");
@@ -1471,7 +1610,7 @@ impl DirectDestBuffer {
                 push_json_bytes_lossy(out, sev_text);
                 out.extend_from_slice(b",\"service\":");
                 push_json_bytes_lossy(out, svc);
-                out.extend_from_slice(b",\"body\":");
+                out.extend_from_slice(b",\"body\":\"");
             }
             DirectDestFormat::SplunkHec => {
                 out.extend_from_slice(b",\"source\":");
@@ -1495,6 +1634,8 @@ impl DirectDestBuffer {
                 out.extend_from_slice(b",\"fields\":{\"hallow_event_id\":");
             }
         }
+        m.len = out.len();
+        out.resize(m.len.max(64), 0);
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -1525,21 +1666,16 @@ impl DirectDestBuffer {
         let buf = &mut self.buf;
         match target.format {
             DirectDestFormat::WebhookJson => {
-                buf.push(if row_id == 0 { b'[' } else { b',' });
-                buf.extend_from_slice(b"{\"timestamp_ns\":");
-                push_u64_ascii(buf, ts_ns);
+                push_row_start(buf, Some(if row_id == 0 { b'[' } else { b',' }), ts_ns);
             }
-            DirectDestFormat::ClickhouseJsonEachRow => {
-                buf.extend_from_slice(b"{\"timestamp_ns\":");
-                push_u64_ascii(buf, ts_ns);
-            }
+            DirectDestFormat::ClickhouseJsonEachRow => push_row_start(buf, None, ts_ns),
             DirectDestFormat::SplunkHec => {
                 #[allow(clippy::cast_precision_loss)]
                 let time_sec = (ts_ns as f64) / 1_000_000_000.0;
                 let _ = write!(buf, "{{\"time\":{time_sec:.3}");
             }
         }
-        buf.extend_from_slice(&self.middles[middle].json);
+        self.middles[middle].write(buf);
         if target.format == DirectDestFormat::SplunkHec {
             // Always finished text here, so the id is made from what is sent.
             let event_id: Cow<'_, str> = match (explicit_event_id, &body) {
@@ -1551,29 +1687,26 @@ impl DirectDestBuffer {
                         ts_ns,
                         sev_num,
                         &utf8_lossy(svc),
-                        &utf8_lossy(text),
+                        &utf8_lossy(text.text),
                     ))
                 }
             };
             push_json_bytes_lossy(buf, event_id.as_bytes());
-            buf.extend_from_slice(b"},\"event\":");
+            buf.extend_from_slice(b"},\"event\":\"");
         }
-        buf.push(b'"');
         match body {
-            RowBody::Text(text) => push_json_text(buf, text),
-            RowBody::Mask(text, pii, cache) => {
+            RowBody::Text(body) => push_json_part(buf, body, 0..body.text.len()),
+            RowBody::Mask(body, pii, cache) => {
                 let start = buf.len();
-                let mut token = std::mem::take(&mut cache.scratch);
                 let mut out = JsonBody {
                     out: &mut *buf,
-                    token: &mut token,
+                    body,
                 };
-                match pii.mask_body(text, cache, &mut out) {
-                    RedactOutcome::Clean(_) => push_json_text(buf, text),
+                match pii.mask_body(body.text, cache, &mut out) {
+                    RedactOutcome::Clean(_) => push_json_part(buf, body, 0..body.text.len()),
                     RedactOutcome::Redacted { .. } => {}
                     RedactOutcome::DropField => buf.truncate(start),
                 }
-                cache.scratch = token;
             }
         }
         buf.extend_from_slice(match target.format {
@@ -1722,13 +1855,27 @@ impl DirectBatchSession {
         source_max_rows: usize,
         ready: &mut Vec<ReadyDirectBatch>,
     ) -> bool {
-        let Some(mut rec) = parse_syslog_direct(raw, default_service, &mut self.day_cache) else {
+        let raw = LogText::unmarked(raw);
+        self.push_syslog_text(raw, default_service, state, source_max_rows, ready)
+    }
+
+    /// Same as [`Self::push_syslog_frame`] for a message that may have marks.
+    #[inline]
+    pub(crate) fn push_syslog_text(
+        &mut self,
+        raw: LogText<'_>,
+        default_service: &[u8],
+        state: &DirectLogState,
+        source_max_rows: usize,
+        ready: &mut Vec<ReadyDirectBatch>,
+    ) -> bool {
+        let Some(mut rec) = parse_syslog_text(raw, default_service, &mut self.day_cache) else {
             return false;
         };
         if rec.timestamp_ns == 0 {
             rec.timestamp_ns = unix_now_ns();
         }
-        self.push_record(&rec, state, source_max_rows, ready);
+        self.push_with_body(&rec, raw.part(rec.body), state, source_max_rows, ready);
         true
     }
 
@@ -1737,6 +1884,19 @@ impl DirectBatchSession {
     pub fn push_record(
         &mut self,
         rec: &DirectLogRecord<'_>,
+        state: &DirectLogState,
+        source_max_rows: usize,
+        ready: &mut Vec<ReadyDirectBatch>,
+    ) {
+        let body = LogText::unmarked(rec.body);
+        self.push_with_body(rec, body, state, source_max_rows, ready);
+    }
+
+    /// `body` is `rec.body`, with marks if it has any.
+    fn push_with_body(
+        &mut self,
+        rec: &DirectLogRecord<'_>,
+        body: LogText<'_>,
         state: &DirectLogState,
         source_max_rows: usize,
         ready: &mut Vec<ReadyDirectBatch>,
@@ -1757,34 +1917,35 @@ impl DirectBatchSession {
             rec.severity_text
         };
 
-        if plan.is_per_batch_static {
-            self.route_scratch.clone_from(&plan.static_targets);
+        let dests = if plan.is_per_batch_static {
+            &plan.static_targets
         } else {
             plan.resolve_dests_into(&utf8_lossy(svc), &mut self.route_scratch);
-        }
+            &self.route_scratch
+        };
 
         // One destination is the common case: mask while writing the row. Splunk needs the masked
         // text first for its event id, and a payload cap may write the row a second time.
-        let mask_in_place = match self.route_scratch[..] {
+        let mask_in_place = match dests[..] {
             [only] => plan.target(only).is_some_and(|t| {
                 t.format != DirectDestFormat::SplunkHec && t.vendor_cap_bytes.is_none()
             }),
             _ => false,
         } && state.pii.is_enabled();
         let mut masked = std::mem::take(&mut self.masked);
-        let mut body = rec.body;
+        let mut body = body;
         if state.pii.is_enabled() && !mask_in_place {
             match state
                 .pii
                 .mask_body(rec.body, &mut self.pii_cache, &mut masked)
             {
                 RedactOutcome::Clean(_) => {}
-                RedactOutcome::Redacted { .. } => body = &masked,
-                RedactOutcome::DropField => body = b"",
+                RedactOutcome::Redacted { .. } => body = LogText::unmarked(&masked),
+                RedactOutcome::DropField => body = LogText::unmarked(b""),
             }
         }
 
-        for &dest_idx in &self.route_scratch {
+        for &dest_idx in dests {
             let Some(target) = plan.target(dest_idx) else {
                 continue;
             };
@@ -2191,7 +2352,7 @@ pub fn encode_splunk_hec_direct_for_dest(
             9,
             b"INFO",
             svc_eff,
-            RowBody::Text(masked),
+            RowBody::Text(LogText::unmarked(masked)),
             None,
         );
     };
@@ -2310,7 +2471,7 @@ pub fn encode_otlp_logs_direct_for_dest(
             rec.severity_number,
             sev_text,
             svc,
-            RowBody::Text(body),
+            RowBody::Text(LogText::unmarked(body)),
             eid.as_deref(),
         );
     });
@@ -2354,11 +2515,43 @@ pub fn encode_syslog_frames_direct_for_dest(
             rec.severity_number,
             rec.severity_text,
             rec.service_name,
-            RowBody::Text(body),
+            RowBody::Text(LogText::unmarked(body)),
             rec.event_id,
         );
     }
     dbuf.finish(&target).map(|r| r.batch)
+}
+
+/// Check that a message gives the same row with its marks as without them.
+#[cfg(test)]
+pub(crate) fn assert_marks_change_nothing(line: LogText<'_>, pii: &PiiFirewall) {
+    let target = DirectDestTarget::from_config(
+        0,
+        &DestinationConfig {
+            enabled: true,
+            kind: DestinationKind::Webhook,
+            endpoint: "http://127.0.0.1:1/logs".to_owned(),
+            signals: vec!["logs".to_owned()],
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    let mut rows = [line, LogText::unmarked(line.text)].map(|line| {
+        let rec = parse_syslog_text(line, b"syslog", &mut DayCache::default())?;
+        let mut cache = pii.new_cache();
+        let mut d = DirectDestBuffer::new(4096, None);
+        d.append_encoded(
+            &target,
+            rec.timestamp_ns,
+            rec.severity_number,
+            rec.severity_text,
+            rec.service_name,
+            RowBody::Mask(line.part(rec.body), pii, &mut cache),
+            None,
+        );
+        Some(std::mem::take(&mut d.buf))
+    });
+    assert_eq!(rows[0].take(), rows[1].take());
 }
 
 #[cfg(test)]
@@ -3102,7 +3295,15 @@ final_route = true
         let mut d = DirectDestBuffer::new(4096, None);
         for i in 0..64u8 {
             let long = vec![b'a' + i % 26; 60_000 + usize::from(i)];
-            d.append_encoded(&target, 7, 9, b"INFO", &long, RowBody::Text(b"x"), None);
+            d.append_encoded(
+                &target,
+                7,
+                9,
+                b"INFO",
+                &long,
+                RowBody::Text(LogText::unmarked(b"x")),
+                None,
+            );
             assert!(d.buf.len() > long.len());
             d.buf.clear();
             d.append_encoded(
@@ -3111,7 +3312,7 @@ final_route = true
                 i % 24,
                 b"INFO",
                 b"svc",
-                RowBody::Text(b"x"),
+                RowBody::Text(LogText::unmarked(b"x")),
                 None,
             );
         }
@@ -3158,10 +3359,18 @@ final_route = true
                     RedactOutcome::Redacted { .. } => &first,
                     RedactOutcome::DropField => b"",
                 };
-                assert_eq!(
-                    row(RowBody::Mask(body, &pii, &mut cache)),
-                    row(RowBody::Text(text))
-                );
+                let want = row(RowBody::Text(LogText::unmarked(text)));
+                let mut data = vec![b'@'; 61];
+                data.extend_from_slice(body);
+                data.extend_from_slice(b"\"@");
+                let mut marks = ByteMarks::default();
+                marks.update(&data, 0);
+                for body in [
+                    LogText::unmarked(body),
+                    LogText::marked(&data, 61..61 + body.len(), &marks),
+                ] {
+                    assert_eq!(row(RowBody::Mask(body, &pii, &mut cache)), want);
+                }
             }
         }
     }

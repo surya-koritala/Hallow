@@ -6,6 +6,7 @@ pub mod arena;
 pub mod async_enrich;
 pub mod avro;
 pub mod bench;
+mod byte_marks;
 pub mod cardinality;
 pub mod cloud_auth;
 pub mod cluster;

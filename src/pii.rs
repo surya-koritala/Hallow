@@ -25,6 +25,7 @@ use ring::digest;
 use serde::Deserialize;
 use std::borrow::Cow;
 use std::fmt::{self, Write as _};
+use std::ops::Range;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 /// Compliance action applied when a PII pattern matches.
@@ -245,16 +246,21 @@ struct PiiTally {
 pub(crate) trait MaskOut {
     /// Called once, before the first kept or masked part.
     fn begin(&mut self);
-    fn keep(&mut self, text: &[u8]);
+    fn keep(&mut self, input: &[u8], part: Range<usize>);
     fn mask(&mut self, write: impl FnOnce(&mut Vec<u8>));
+    /// Position of the first `@` in `input[from..]`.
+    #[inline]
+    fn find_at_sign(&self, input: &[u8], from: usize) -> Option<usize> {
+        memchr(b'@', &input[from..]).map(|at| from + at)
+    }
 }
 
 impl MaskOut for Vec<u8> {
     fn begin(&mut self) {
         self.clear();
     }
-    fn keep(&mut self, text: &[u8]) {
-        self.extend_from_slice(text);
+    fn keep(&mut self, input: &[u8], part: Range<usize>) {
+        self.extend_from_slice(&input[part]);
     }
     fn mask(&mut self, write: impl FnOnce(&mut Vec<u8>)) {
         write(self);
@@ -677,10 +683,9 @@ impl PiiFirewall {
         let mut match_count = 0usize;
 
         while cursor < input.len() {
-            let Some(rel_at) = memchr(b'@', &input[cursor..]) else {
+            let Some(at) = out.find_at_sign(input, cursor) else {
                 break;
             };
-            let at = cursor + rel_at;
             if let Some((start, end)) = match_email_at(input, cursor, at) {
                 if rule.action == PiiAction::DropField {
                     return RedactOutcome::DropField;
@@ -688,7 +693,7 @@ impl PiiFirewall {
                 if match_count == 0 {
                     out.begin();
                 }
-                out.keep(&input[last_copied..start]);
+                out.keep(input, last_copied..start);
                 out.mask(|o| self.emit_redacted(rule, &input[start..end], o));
                 last_copied = end;
                 match_count += 1;
@@ -701,7 +706,7 @@ impl PiiFirewall {
         if match_count == 0 {
             RedactOutcome::Clean(Cow::Borrowed(input))
         } else {
-            out.keep(&input[last_copied..]);
+            out.keep(input, last_copied..input.len());
             RedactOutcome::Redacted {
                 matches: match_count,
             }
@@ -746,7 +751,7 @@ impl PiiFirewall {
                     if match_count == 0 {
                         out.begin();
                     }
-                    out.keep(&input[last_copied..start]);
+                    out.keep(input, last_copied..start);
                     out.mask(|o| self.emit_redacted(rule, matched, o));
                     last_copied = end;
                     match_count += 1;
@@ -759,7 +764,7 @@ impl PiiFirewall {
         if match_count == 0 {
             RedactOutcome::Clean(Cow::Borrowed(input))
         } else {
-            out.keep(&input[last_copied..]);
+            out.keep(input, last_copied..input.len());
             RedactOutcome::Redacted {
                 matches: match_count,
             }
@@ -805,7 +810,7 @@ impl PiiFirewall {
                 if match_count == 0 {
                     out.begin();
                 }
-                out.keep(&input[last_copied..start]);
+                out.keep(input, last_copied..start);
                 out.mask(|o| self.emit_redacted(rule, matched, o));
                 last_copied = end;
                 match_count += 1;
@@ -816,7 +821,7 @@ impl PiiFirewall {
         if match_count == 0 {
             RedactOutcome::Clean(Cow::Borrowed(input))
         } else {
-            out.keep(&input[last_copied..]);
+            out.keep(input, last_copied..input.len());
             RedactOutcome::Redacted {
                 matches: match_count,
             }
@@ -1505,14 +1510,32 @@ fn is_ascii_word_boundary(input: &[u8], pos: usize) -> bool {
     left_w != right_w
 }
 
+const EMAIL_LOCAL: u8 = 1;
+const EMAIL_DOMAIN: u8 = 2;
+
+/// Which part of an e-mail address each byte can be in.
+const EMAIL_BYTES: [u8; 256] = {
+    let mut table = [0u8; 256];
+    let mut b = 0u8;
+    while b < 128 {
+        if b.is_ascii_alphanumeric() || matches!(b, b'.' | b'-') {
+            table[b as usize] = EMAIL_LOCAL | EMAIL_DOMAIN;
+        } else if matches!(b, b'_' | b'%' | b'+') {
+            table[b as usize] = EMAIL_LOCAL;
+        }
+        b += 1;
+    }
+    table
+};
+
 #[inline]
 const fn is_email_local(b: u8) -> bool {
-    b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'%' | b'+' | b'-')
+    EMAIL_BYTES[b as usize] & EMAIL_LOCAL != 0
 }
 
 #[inline]
 const fn is_email_domain(b: u8) -> bool {
-    b.is_ascii_alphanumeric() || matches!(b, b'.' | b'-')
+    EMAIL_BYTES[b as usize] & EMAIL_DOMAIN != 0
 }
 
 #[inline]

@@ -1,8 +1,11 @@
 //! Pure-safe Syslog source supporting UDP, TCP, and TLS/mTLS with automatic RFC 6587
 //! octet-counting (`<LEN> <MSG>`) and newline framing detection plus RFC 5424 / RFC 3164 parsing.
 
+use crate::byte_marks::{ByteMarks, NEWLINE};
 use crate::config::ServerTlsConfig;
-use crate::direct_path::{DirectBatchSession, DirectLogContext, DirectLogState, ReadyDirectBatch};
+use crate::direct_path::{
+    DirectBatchSession, DirectLogContext, DirectLogState, LogText, ReadyDirectBatch,
+};
 use crate::io_uring_transport::{
     IoUringConfig, IoUringMetrics, TcpChunkEvent, TcpStreamHandler, TransportBackend,
     UdpWorkerEvent, spawn_tcp_stream_ingress_backpressured, spawn_udp_per_worker_ingress,
@@ -16,6 +19,7 @@ use crate::tls::ReloadableServerTls;
 use memchr::memchr;
 use serde::Deserialize;
 use std::net::SocketAddr;
+use std::ops::Range;
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
 use std::time::Duration;
@@ -109,14 +113,14 @@ impl SyslogStreamFramer {
         F: FnMut(&[u8]),
     {
         if self.buf.is_empty() {
-            let consumed = Self::scan_frames(chunk, self.max_line_bytes, &mut on_frame);
+            let consumed = Self::scan_text(chunk, self.max_line_bytes, &mut on_frame);
             if consumed < chunk.len() {
                 self.buf.extend_from_slice(&chunk[consumed..]);
             }
             return;
         }
         self.buf.extend_from_slice(chunk);
-        let consumed = Self::scan_frames(&self.buf, self.max_line_bytes, &mut on_frame);
+        let consumed = Self::scan_text(&self.buf, self.max_line_bytes, &mut on_frame);
         if consumed >= self.buf.len() {
             self.buf.clear();
         } else if consumed > 0 {
@@ -124,61 +128,65 @@ impl SyslogStreamFramer {
         }
     }
 
-    fn scan_frames<F>(data: &[u8], max_line_bytes: usize, on_frame: &mut F) -> usize
-    where
-        F: FnMut(&[u8]),
-    {
+    /// [`Self::scan_frames`] for text without marks.
+    fn scan_text(data: &[u8], max_line_bytes: usize, on_frame: &mut impl FnMut(&[u8])) -> usize {
+        Self::scan_frames(
+            data,
+            max_line_bytes,
+            |from| memchr(b'\n', &data[from..]).map(|at| from + at),
+            |frame| on_frame(&data[frame]),
+        )
+    }
+
+    /// Find every complete message in `data` and return how many bytes are done.
+    /// `next_line_end` gives the first line end at or after a position.
+    #[inline]
+    fn scan_frames(
+        data: &[u8],
+        max_line_bytes: usize,
+        next_line_end: impl Fn(usize) -> Option<usize>,
+        mut on_frame: impl FnMut(Range<usize>),
+    ) -> usize {
         let mut pos = 0usize;
         while pos < data.len() {
-            while pos < data.len() && matches!(data[pos], b'\r' | b'\n') {
+            if matches!(data[pos], b'\r' | b'\n') {
                 pos += 1;
+                continue;
             }
-            if pos >= data.len() {
-                break;
-            }
-            let rest = &data[pos..];
 
             // RFC 6587 octet-counting detection: starts with ASCII digit followed by space `<len> <msg>`.
-            if rest[0].is_ascii_digit()
-                && let Some((hdr_end, msg_len)) = parse_octet_count_prefix(rest)
+            if data[pos].is_ascii_digit()
+                && let Some((hdr_end, msg_len)) = parse_octet_count_prefix(&data[pos..])
             {
                 if msg_len == 0 || msg_len > max_line_bytes {
                     // Reject absurd/hostile length prefix by falling back to next newline.
-                    if let Some(nl) = memchr(b'\n', rest) {
-                        pos += nl + 1;
+                    if let Some(line_end) = next_line_end(pos) {
+                        pos = line_end + 1;
                         continue;
                     }
                     return data.len();
                 }
-                let total = hdr_end.saturating_add(msg_len);
-                if rest.len() < total {
+                let start = pos + hdr_end;
+                let end = start.saturating_add(msg_len);
+                if data.len() < end {
                     break; // wait for more TCP bytes
                 }
-                let frame = &rest[hdr_end..total];
-                if !frame.is_empty() {
-                    on_frame(frame);
-                }
-                pos += total;
+                on_frame(start..end);
+                pos = end;
                 continue;
             }
 
             // Newline-delimited framing (`\n` or `\r\n`).
-            if let Some(nl) = memchr(b'\n', rest) {
-                let mut end = nl;
-                if end > 0 && rest[end - 1] == b'\r' {
-                    end -= 1;
-                }
-                if end > 0 {
-                    let capped = end.min(max_line_bytes);
-                    on_frame(&rest[..capped]);
-                }
-                pos += nl + 1;
+            if let Some(line_end) = next_line_end(pos) {
+                let end = line_end - usize::from(data[line_end - 1] == b'\r');
+                on_frame(pos..end.min(pos + max_line_bytes));
+                pos = line_end + 1;
                 continue;
             }
 
             // Guard against unbounded single line without newline.
-            if rest.len() > max_line_bytes {
-                on_frame(&rest[..max_line_bytes]);
+            if data.len() - pos > max_line_bytes {
+                on_frame(pos..pos + max_line_bytes);
                 return data.len();
             }
             break;
@@ -211,6 +219,9 @@ struct FrameReader {
     have: usize,
     read: usize,
     max_line_bytes: usize,
+    marks: ByteMarks,
+    /// Bytes of `buf` that `marks` are up to date for.
+    marked: usize,
 }
 
 impl FrameReader {
@@ -220,6 +231,8 @@ impl FrameReader {
             have: 0,
             read: MIN_READ_BYTES,
             max_line_bytes: max_line_bytes.max(256),
+            marks: ByteMarks::default(),
+            marked: 0,
         }
     }
 
@@ -234,12 +247,38 @@ impl FrameReader {
 
     /// Pass on every complete message after `n` more bytes were read into [`Self::space`].
     fn frames<F: FnMut(&[u8])>(&mut self, n: usize, mut on_frame: F) {
+        self.received(n);
+        let data = &self.buf[..self.have];
+        let used = SyslogStreamFramer::scan_text(data, self.max_line_bytes, &mut on_frame);
+        self.done(used);
+        self.marked = 0;
+    }
+
+    /// Same as [`Self::frames`], but marks the new bytes first and passes the marks on.
+    fn marked_frames<F: FnMut(LogText<'_>)>(&mut self, n: usize, mut on_frame: F) {
+        self.received(n);
+        let data = &self.buf[..self.have];
+        self.marks.update(data, self.marked);
+        let marks = &self.marks;
+        let used = SyslogStreamFramer::scan_frames(
+            data,
+            self.max_line_bytes,
+            |from| marks.next::<NEWLINE>(from, data.len()),
+            |frame| on_frame(LogText::marked(data, frame, marks)),
+        );
+        self.done(used);
+        self.marked = if used == 0 { self.have } else { 0 };
+    }
+
+    fn received(&mut self, n: usize) {
         if n == self.read {
             self.read = (2 * self.read).min(MAX_READ_BYTES);
         }
         self.have += n;
-        let data = &self.buf[..self.have];
-        let used = SyslogStreamFramer::scan_frames(data, self.max_line_bytes, &mut on_frame);
+    }
+
+    /// Drop the first `used` bytes.
+    fn done(&mut self, used: usize) {
         self.buf.copy_within(used..self.have, 0);
         self.have -= used;
     }
@@ -990,8 +1029,8 @@ async fn read_syslog_stream<S>(
                                 send_syslog_batch_tcp(payload, count, sink, metrics, shutdown_rx)
                                     .await;
                             }
-                            reader.frames(n, |frame| {
-                                sess.push_syslog_frame(
+                            reader.marked_frames(n, |frame| {
+                                sess.push_syslog_text(
                                     frame,
                                     default_service,
                                     dstate,
@@ -1142,6 +1181,80 @@ mod tests {
     use std::sync::Mutex;
     use tokio::io::AsyncWriteExt;
     use tokio::net::{TcpStream, UdpSocket};
+
+    /// Streams made of random pieces, received in random amounts.
+    #[test]
+    fn marked_frames_match_unmarked_frames() {
+        const PIECES: [&[u8]; 24] = [
+            b"<134>1 2026-04-12T10:00:00.123Z h1 api 1 - - ",
+            b"<13>1 2026-04-12T10:00:01Z - - - - [a b=\"c\\\"]\"] ",
+            b"<11>Oct 11 22:14:15 host sshd[4]: ",
+            b"<34>",
+            b"\n",
+            b"\r\n",
+            b" ",
+            b"\t",
+            b"@",
+            b"a.b+c@example.com",
+            b"x_@y-z.co.uk_",
+            b"123-45-6789",
+            b"4111 1111 1111 1111",
+            b"\"",
+            b"\\",
+            b"\xff",
+            b"\xe2\x82",
+            "caf\u{e9} \u{1f600}".as_bytes(),
+            b"\0",
+            b"\x7f",
+            b"12 ",
+            b"70 ",
+            b"abcdefghijklmnopqrstuvwxyz0123456789",
+            b"-",
+        ];
+        let mut seed = 0x9e37_79b9_7f4a_7c15_u64;
+        let mut random = move |below: usize| {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            usize::try_from(seed % below as u64).unwrap()
+        };
+        let firewall = |all: bool| {
+            crate::pii::PiiFirewall::compile(&crate::pii::PiiConfig {
+                enabled: true,
+                detect_credit_card: all,
+                detect_ssn: all,
+                detect_aws_key: all,
+                detect_gcp_key: all,
+                detect_github_token: all,
+                detect_jwt: all,
+                ..Default::default()
+            })
+            .unwrap()
+        };
+        let firewalls = [firewall(false), firewall(true)];
+        let mut messages = 0;
+        for round in 0..400 {
+            let stream: Vec<u8> = (0..200).flat_map(|_| PIECES[random(24)].to_vec()).collect();
+            let (mut plain, mut marked) = (FrameReader::new(256), FrameReader::new(256));
+            let mut rest = stream.as_slice();
+            while !rest.is_empty() {
+                let (chunk, later) = rest.split_at((1 + random(600)).min(rest.len()));
+                rest = later;
+                let mut want = Vec::new();
+                plain.space()[..chunk.len()].copy_from_slice(chunk);
+                plain.frames(chunk.len(), |frame| want.push(frame.to_vec()));
+                let mut got = Vec::new();
+                marked.space()[..chunk.len()].copy_from_slice(chunk);
+                marked.marked_frames(chunk.len(), |frame| {
+                    crate::direct_path::assert_marks_change_nothing(frame, &firewalls[round % 2]);
+                    got.push(frame.text().to_vec());
+                });
+                assert_eq!(got, want);
+                messages += got.len();
+            }
+        }
+        assert!(messages > 1000, "{messages}");
+    }
 
     #[test]
     fn syslog_stream_framer_handles_octet_counting_newline_partials_and_caps() {
