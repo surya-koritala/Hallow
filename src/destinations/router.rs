@@ -906,6 +906,9 @@ struct DestWorkerHandle {
     rt: DestRuntime,
     tx: mpsc::Sender<DestJob>,
     byte_budget: Arc<Semaphore>,
+    /// Encoded batches that may wait or be on their way at once. A deeper queue does not send
+    /// faster, it only costs memory and pushes the data out of the CPU caches.
+    encoded_slots: Arc<Semaphore>,
     draining: Arc<AtomicBool>,
     draining_notify: Arc<Notify>,
     dlq_seq: Arc<AtomicU64>,
@@ -984,8 +987,13 @@ impl DestWorkerHandle {
 
     async fn enqueue_backpressured(&self, signal: DestSignal, payload: &Bytes) -> bool {
         let batch_uid = next_batch_uid();
-        self.enqueue_payload_backpressured(signal, BatchPayload::Otlp(payload.clone()), batch_uid)
-            .await
+        self.enqueue_payload_backpressured(
+            signal,
+            BatchPayload::Otlp(payload.clone()),
+            batch_uid,
+            None,
+        )
+        .await
     }
 
     #[allow(clippy::too_many_lines)]
@@ -994,6 +1002,7 @@ impl DestWorkerHandle {
         signal: DestSignal,
         payload: BatchPayload,
         batch_uid: u64,
+        encoded_slot: Option<OwnedSemaphorePermit>,
     ) -> bool {
         if !self.rt.cfg.accepts_signal(signal) {
             return true;
@@ -1121,7 +1130,9 @@ impl DestWorkerHandle {
         tokio::select! {
             res = self.tx.reserve() => {
                 if let Ok(slot) = res {
-                    slot.send(DestJob::single(signal, payload, batch_uid, permit));
+                    let mut job = DestJob::single(signal, payload, batch_uid, permit);
+                    job.permits.extend(encoded_slot);
+                    slot.send(job);
                     true
                 } else {
                     drop(permit);
@@ -1354,6 +1365,7 @@ impl DestinationRouter {
                     mu.lock()
                         .is_ok_and(|w| w.total_bytes() >= w.max_disk_bytes())
                 });
+            let encoded_slots = 2 * rt_cfg.concurrency.clamp(1, 64);
             let rt = DestRuntime {
                 cfg: rt_cfg,
                 resolved_cfg: Arc::new(tokio::sync::OnceCell::new()),
@@ -1377,6 +1389,7 @@ impl DestinationRouter {
                 rt,
                 tx,
                 byte_budget: Arc::new(Semaphore::new(max_bytes)),
+                encoded_slots: Arc::new(Semaphore::new(encoded_slots)),
                 draining: Arc::clone(&draining),
                 draining_notify: Arc::clone(&draining_notify),
                 dlq_seq: Arc::clone(&seq),
@@ -1730,10 +1743,21 @@ impl DestinationRouter {
         let Some(w) = self.workers.get(idx) else {
             return false;
         };
+        // Only where the sender waits anyway: with a WAL or "drop", a full queue means something.
+        let slot = if w.rt.wal.is_none() && w.rt.cfg.on_backpressure.eq_ignore_ascii_case("block") {
+            let mut stop = w.shutdown_rx.clone();
+            tokio::select! {
+                slot = Arc::clone(&w.encoded_slots).acquire_owned() => slot.ok(),
+                _ = stop.wait_for(|stopping| *stopping) => None,
+            }
+        } else {
+            None
+        };
         w.enqueue_payload_backpressured(
             DestSignal::Logs,
             BatchPayload::PreEncoded(batch),
             batch_uid,
+            slot,
         )
         .await
     }

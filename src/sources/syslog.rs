@@ -2,9 +2,7 @@
 //! octet-counting (`<LEN> <MSG>`) and newline framing detection plus RFC 5424 / RFC 3164 parsing.
 
 use crate::config::ServerTlsConfig;
-use crate::direct_path::{
-    DirectBatchSession, DirectLogContext, DirectLogState, PooledReadBuf, ReadyDirectBatch,
-};
+use crate::direct_path::{DirectBatchSession, DirectLogContext, DirectLogState, ReadyDirectBatch};
 use crate::io_uring_transport::{
     IoUringConfig, IoUringMetrics, TcpChunkEvent, TcpStreamHandler, TransportBackend,
     UdpWorkerEvent, spawn_tcp_stream_ingress_backpressured, spawn_udp_per_worker_ingress,
@@ -199,6 +197,60 @@ impl SyslogStreamFramer {
             on_frame(&trimmed[..capped]);
         }
         self.buf.clear();
+    }
+}
+
+/// Most bytes taken from a connection in one read. Quiet connections stay at `MIN_READ_BYTES`.
+const MAX_READ_BYTES: usize = 128 * 1024;
+const MIN_READ_BYTES: usize = 16 * 1024;
+
+/// Reads a stream straight into the buffer that the frames are taken from, so that a message cut
+/// off at the end of one read costs a small move instead of a second copy of everything.
+struct FrameReader {
+    buf: Vec<u8>,
+    have: usize,
+    read: usize,
+    max_line_bytes: usize,
+}
+
+impl FrameReader {
+    fn new(max_line_bytes: usize) -> Self {
+        Self {
+            buf: vec![0; MIN_READ_BYTES],
+            have: 0,
+            read: MIN_READ_BYTES,
+            max_line_bytes: max_line_bytes.max(256),
+        }
+    }
+
+    /// Room for the next read.
+    fn space(&mut self) -> &mut [u8] {
+        let end = self.have + self.read;
+        if self.buf.len() < end {
+            self.buf.resize(end, 0);
+        }
+        &mut self.buf[self.have..end]
+    }
+
+    /// Pass on every complete message after `n` more bytes were read into [`Self::space`].
+    fn frames<F: FnMut(&[u8])>(&mut self, n: usize, mut on_frame: F) {
+        if n == self.read {
+            self.read = (2 * self.read).min(MAX_READ_BYTES);
+        }
+        self.have += n;
+        let data = &self.buf[..self.have];
+        let used = SyslogStreamFramer::scan_frames(data, self.max_line_bytes, &mut on_frame);
+        self.buf.copy_within(used..self.have, 0);
+        self.have -= used;
+    }
+
+    /// Pass on a last message that has no line end.
+    fn finish<F: FnMut(&[u8])>(&mut self, mut on_frame: F) {
+        let last = trim_crlf(&self.buf[..self.have]);
+        if !last.is_empty() {
+            on_frame(&last[..last.len().min(self.max_line_bytes)]);
+        }
+        self.have = 0;
     }
 }
 
@@ -868,15 +920,7 @@ async fn read_syslog_stream<S>(
 ) where
     S: tokio::io::AsyncRead + Unpin,
 {
-    let mut pooled_read: Option<PooledReadBuf> = direct_ctx
-        .as_ref()
-        .map(|ctx| ctx.pools.checkout_read_buf(max_line_bytes));
-    let mut fallback_read: Vec<u8> = if pooled_read.is_some() {
-        Vec::new()
-    } else {
-        vec![0u8; 16 * 1024]
-    };
-    let mut framer = SyslogStreamFramer::new(max_line_bytes);
+    let mut reader = FrameReader::new(max_line_bytes);
     let mut tape: Option<EventTape> = None;
     let mut enc: Option<OtlpLogBatchEncoder> = None;
     let mut pending_batches: Vec<(bytes::Bytes, usize)> = Vec::with_capacity(8);
@@ -894,12 +938,9 @@ async fn read_syslog_stream<S>(
     tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
 
     loop {
-        let read_slice = pooled_read
-            .as_mut()
-            .map_or_else(|| fallback_read.as_mut_slice(), PooledReadBuf::as_mut_slice);
         tokio::select! {
             _ = shutdown_rx.changed() => break,
-            read_res = stream.read(read_slice) => {
+            read_res = stream.read(reader.space()) => {
                 match read_res {
                     Ok(0) | Err(_) => break,
                     Ok(n) => {
@@ -949,7 +990,7 @@ async fn read_syslog_stream<S>(
                                 send_syslog_batch_tcp(payload, count, sink, metrics, shutdown_rx)
                                     .await;
                             }
-                            framer.push_bytes(&read_slice[..n], |frame| {
+                            reader.frames(n, |frame| {
                                 sess.push_syslog_frame(
                                     frame,
                                     default_service,
@@ -959,7 +1000,7 @@ async fn read_syslog_stream<S>(
                                 );
                             });
                             if !pending_direct.is_empty() {
-                                let recs = sess.take_input_records();
+                                let recs = sess.take_input_records(dstate);
                                 deliver_direct_batches(
                                     &mut pending_direct,
                                     recs,
@@ -990,7 +1031,7 @@ async fn read_syslog_stream<S>(
                                 .get_or_insert_with(|| EventTape::with_capacity(8 * 1024, 64, 4));
                             let e = enc
                                 .get_or_insert_with(|| OtlpLogBatchEncoder::new("hallow.source.syslog"));
-                            framer.push_bytes(&read_slice[..n], |frame| {
+                            reader.frames(n, |frame| {
                                 encode_syslog_frame(frame, default_service, t, e);
                                 if e.len() >= batch_max
                                     && let Some(batch) = e.finish()
@@ -1045,7 +1086,7 @@ async fn read_syslog_stream<S>(
             direct_session.as_mut(),
         )
     {
-        framer.finish(|frame| {
+        reader.finish(|frame| {
             sess.push_syslog_frame(
                 frame,
                 default_service,
@@ -1082,7 +1123,7 @@ async fn read_syslog_stream<S>(
         }
         let t = tape.get_or_insert_with(|| EventTape::with_capacity(8 * 1024, 64, 4));
         let e = enc.get_or_insert_with(|| OtlpLogBatchEncoder::new("hallow.source.syslog"));
-        framer.finish(|frame| {
+        reader.finish(|frame| {
             encode_syslog_frame(frame, default_service, t, e);
         });
     }

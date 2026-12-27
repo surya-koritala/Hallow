@@ -765,19 +765,12 @@ async fn direct_path_eight_connections_3kb_logs_reuses_pools_under_60mb_budget()
         .load(Ordering::Relaxed);
     running.shutdown().await;
 
-    let read_stats = pools.read_pool.stats();
     let out_stats = pools.output_pool.stats();
-    let peak_pool_bytes = read_stats
-        .peak_in_use_bytes
-        .saturating_add(out_stats.peak_in_use_bytes);
+    let peak_pool_bytes = out_stats.peak_in_use_bytes;
 
     assert_eq!(recv, expected_total);
     assert_eq!(sent, expected_total);
     assert_eq!(dropped, 0);
-    assert_eq!(
-        read_stats.in_use, 0,
-        "all read buffers must recycle on shutdown"
-    );
     assert_eq!(
         out_stats.in_use, 0,
         "all output buffers must recycle on shutdown"
@@ -785,10 +778,6 @@ async fn direct_path_eight_connections_3kb_logs_reuses_pools_under_60mb_budget()
     assert!(
         out_stats.reused > 0,
         "output_pool should reuse buffers across batches (stats={out_stats:?})"
-    );
-    assert!(
-        read_stats.reused > 0,
-        "read_pool should reuse buffers across connections (stats={read_stats:?})"
     );
     assert!(
         peak_pool_bytes < 60 * 1024 * 1024,

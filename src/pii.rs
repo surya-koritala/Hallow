@@ -228,6 +228,37 @@ pub struct PiiCache {
     meta: Option<MetaCache>,
     pub scratch: Vec<u8>,
     windows: Vec<(usize, usize)>,
+    tally: PiiTally,
+}
+
+/// Counts kept by one worker and added to [`PiiMetrics`] once per batch, because updating the
+/// shared counters for every log makes the cores wait for each other.
+#[derive(Debug, Default)]
+struct PiiTally {
+    events: u64,
+    fields: u64,
+    redactions: u64,
+    dropped: u64,
+}
+
+/// Where masked text is written: a plain buffer, or straight into the record being encoded.
+pub(crate) trait MaskOut {
+    /// Called once, before the first kept or masked part.
+    fn begin(&mut self);
+    fn keep(&mut self, text: &[u8]);
+    fn mask(&mut self, write: impl FnOnce(&mut Vec<u8>));
+}
+
+impl MaskOut for Vec<u8> {
+    fn begin(&mut self) {
+        self.clear();
+    }
+    fn keep(&mut self, text: &[u8]) {
+        self.extend_from_slice(text);
+    }
+    fn mask(&mut self, write: impl FnOnce(&mut Vec<u8>)) {
+        write(self);
+    }
 }
 
 impl fmt::Debug for PiiCache {
@@ -236,6 +267,7 @@ impl fmt::Debug for PiiCache {
             .field("has_meta_cache", &self.meta.is_some())
             .field("scratch_cap", &self.scratch.capacity())
             .field("windows_cap", &self.windows.capacity())
+            .field("tally", &self.tally)
             .finish()
     }
 }
@@ -505,6 +537,7 @@ impl PiiFirewall {
             meta: self.automaton.as_ref().map(MetaRegex::create_cache),
             scratch: Vec::with_capacity(512),
             windows: Vec::with_capacity(16),
+            tally: PiiTally::default(),
         }
     }
 
@@ -534,10 +567,83 @@ impl PiiFirewall {
         self.redact_prefiltered(input, out, &mut windows, |inp| regex.find(inp))
     }
 
+    /// Mask one log body into `out`, counting in `cache` until [`Self::flush_tally`].
+    /// With `DropField`, `out` may already hold part of the text and must be cut back.
+    pub(crate) fn mask_body<'a, O: MaskOut>(
+        &self,
+        input: &'a [u8],
+        cache: &mut PiiCache,
+        out: &mut O,
+    ) -> RedactOutcome<'a> {
+        cache.tally.events += 1;
+        let (Some(regex), Some(meta_cache), false) =
+            (&self.automaton, &mut cache.meta, input.is_empty())
+        else {
+            cache.tally.fields += u64::from(!input.is_empty());
+            return RedactOutcome::Clean(Cow::Borrowed(input));
+        };
+        cache.tally.fields += 1;
+        let res = self.redact_uncounted(input, out, &mut cache.windows, |inp| {
+            regex.search_with(meta_cache, &inp)
+        });
+        match res {
+            RedactOutcome::Clean(_) => {}
+            RedactOutcome::Redacted { matches } => cache.tally.redactions += matches as u64,
+            RedactOutcome::DropField => {
+                cache.tally.redactions += 1;
+                cache.tally.dropped += 1;
+            }
+        }
+        res
+    }
+
+    /// Add the counts of [`Self::mask_body`] to the shared metrics.
+    pub(crate) fn flush_tally(&self, cache: &mut PiiCache) {
+        let t = std::mem::take(&mut cache.tally);
+        for (total, n) in [
+            (&self.metrics.events_scanned, t.events),
+            (&self.metrics.fields_scanned, t.fields),
+            (&self.metrics.redactions_total, t.redactions),
+            (&self.metrics.fields_dropped, t.dropped),
+        ] {
+            if n > 0 {
+                total.fetch_add(n, Ordering::Relaxed);
+            }
+        }
+    }
+
     fn redact_prefiltered<'a, F>(
         &self,
         input: &'a [u8],
         out: &mut Vec<u8>,
+        windows: &mut Vec<(usize, usize)>,
+        finder: F,
+    ) -> RedactOutcome<'a>
+    where
+        F: FnMut(Input<'a>) -> Option<regex_automata::Match>,
+    {
+        let res = self.redact_uncounted(input, out, windows, finder);
+        match res {
+            RedactOutcome::Clean(_) => {}
+            RedactOutcome::Redacted { matches } => {
+                self.metrics
+                    .redactions_total
+                    .fetch_add(matches as u64, Ordering::Relaxed);
+            }
+            RedactOutcome::DropField => {
+                self.metrics
+                    .redactions_total
+                    .fetch_add(1, Ordering::Relaxed);
+                self.metrics.fields_dropped.fetch_add(1, Ordering::Relaxed);
+            }
+        }
+        res
+    }
+
+    fn redact_uncounted<'a, O: MaskOut, F>(
+        &self,
+        input: &'a [u8],
+        out: &mut O,
         windows: &mut Vec<(usize, usize)>,
         mut finder: F,
     ) -> RedactOutcome<'a>
@@ -564,7 +670,7 @@ impl PiiFirewall {
         }
     }
 
-    fn redact_email_only<'a>(&self, input: &'a [u8], out: &mut Vec<u8>) -> RedactOutcome<'a> {
+    fn redact_email_only<'a, O: MaskOut>(&self, input: &'a [u8], out: &mut O) -> RedactOutcome<'a> {
         let rule = &self.rules[0];
         let mut cursor = 0usize;
         let mut last_copied = 0usize;
@@ -577,17 +683,13 @@ impl PiiFirewall {
             let at = cursor + rel_at;
             if let Some((start, end)) = match_email_at(input, cursor, at) {
                 if rule.action == PiiAction::DropField {
-                    self.metrics
-                        .redactions_total
-                        .fetch_add(1, Ordering::Relaxed);
-                    self.metrics.fields_dropped.fetch_add(1, Ordering::Relaxed);
                     return RedactOutcome::DropField;
                 }
                 if match_count == 0 {
-                    out.clear();
+                    out.begin();
                 }
-                out.extend_from_slice(&input[last_copied..start]);
-                self.emit_redacted(rule, &input[start..end], out);
+                out.keep(&input[last_copied..start]);
+                out.mask(|o| self.emit_redacted(rule, &input[start..end], o));
                 last_copied = end;
                 match_count += 1;
                 cursor = end;
@@ -599,21 +701,18 @@ impl PiiFirewall {
         if match_count == 0 {
             RedactOutcome::Clean(Cow::Borrowed(input))
         } else {
-            out.extend_from_slice(&input[last_copied..]);
-            self.metrics
-                .redactions_total
-                .fetch_add(match_count as u64, Ordering::Relaxed);
+            out.keep(&input[last_copied..]);
             RedactOutcome::Redacted {
                 matches: match_count,
             }
         }
     }
 
-    fn redact_in_windows<'a, F>(
+    fn redact_in_windows<'a, O: MaskOut, F>(
         &self,
         input: &'a [u8],
         windows: &[(usize, usize)],
-        out: &mut Vec<u8>,
+        out: &mut O,
         finder: &mut F,
     ) -> RedactOutcome<'a>
     where
@@ -642,17 +741,13 @@ impl PiiFirewall {
 
                 if valid {
                     if rule.action == PiiAction::DropField {
-                        self.metrics
-                            .redactions_total
-                            .fetch_add(1, Ordering::Relaxed);
-                        self.metrics.fields_dropped.fetch_add(1, Ordering::Relaxed);
                         return RedactOutcome::DropField;
                     }
                     if match_count == 0 {
-                        out.clear();
+                        out.begin();
                     }
-                    out.extend_from_slice(&input[last_copied..start]);
-                    self.emit_redacted(rule, matched, out);
+                    out.keep(&input[last_copied..start]);
+                    out.mask(|o| self.emit_redacted(rule, matched, o));
                     last_copied = end;
                     match_count += 1;
                 }
@@ -664,20 +759,17 @@ impl PiiFirewall {
         if match_count == 0 {
             RedactOutcome::Clean(Cow::Borrowed(input))
         } else {
-            out.extend_from_slice(&input[last_copied..]);
-            self.metrics
-                .redactions_total
-                .fetch_add(match_count as u64, Ordering::Relaxed);
+            out.keep(&input[last_copied..]);
             RedactOutcome::Redacted {
                 matches: match_count,
             }
         }
     }
 
-    fn redact_with_finder_full<'a, F>(
+    fn redact_with_finder_full<'a, O: MaskOut, F>(
         &self,
         input: &'a [u8],
-        out: &mut Vec<u8>,
+        out: &mut O,
         mut finder: F,
     ) -> RedactOutcome<'a>
     where
@@ -708,17 +800,13 @@ impl PiiFirewall {
 
             if valid {
                 if rule.action == PiiAction::DropField {
-                    self.metrics
-                        .redactions_total
-                        .fetch_add(1, Ordering::Relaxed);
-                    self.metrics.fields_dropped.fetch_add(1, Ordering::Relaxed);
                     return RedactOutcome::DropField;
                 }
                 if match_count == 0 {
-                    out.clear();
+                    out.begin();
                 }
-                out.extend_from_slice(&input[last_copied..start]);
-                self.emit_redacted(rule, matched, out);
+                out.keep(&input[last_copied..start]);
+                out.mask(|o| self.emit_redacted(rule, matched, o));
                 last_copied = end;
                 match_count += 1;
             }
@@ -728,10 +816,7 @@ impl PiiFirewall {
         if match_count == 0 {
             RedactOutcome::Clean(Cow::Borrowed(input))
         } else {
-            out.extend_from_slice(&input[last_copied..]);
-            self.metrics
-                .redactions_total
-                .fetch_add(match_count as u64, Ordering::Relaxed);
+            out.keep(&input[last_copied..]);
             RedactOutcome::Redacted {
                 matches: match_count,
             }

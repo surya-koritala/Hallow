@@ -91,7 +91,7 @@ use crate::destinations::{
     DestSignal, DestinationConfig, DestinationKind, DestinationRouter, compress_outbound,
     find_otlp_log_event_id, severity_num_to_text, utf8_lossy,
 };
-use crate::pii::{PiiCache, PiiFirewall, RedactOutcome};
+use crate::pii::{MaskOut, PiiCache, PiiFirewall, RedactOutcome};
 use crate::server::RuntimeMetrics;
 use crate::sources::{mini_json, unix_now_ns};
 use crate::wire::{peek_first_resource_service_name, scan_export_logs_request};
@@ -106,15 +106,12 @@ use tokio::sync::watch;
 const DEFAULT_SYSLOG_YEAR: i32 = 2026;
 const MAX_DIRECT_BATCH_BYTES: usize = 512 * 1024;
 const COMPRESSION_HEADROOM_BYTES: usize = 4096;
-const DEFAULT_READ_POOL_BUF_BYTES: usize = 64 * 1024;
-const DEFAULT_READ_POOL_MAX_BUFS: usize = 16;
-const DEFAULT_READ_POOL_MAX_RETAIN: usize = 256 * 1024;
 const DEFAULT_OUT_POOL_BUF_BYTES: usize = 256 * 1024;
 const DEFAULT_OUT_POOL_MAX_BUFS: usize = 32;
 const DEFAULT_OUT_POOL_MAX_RETAIN: usize = 1024 * 1024;
 
 // ============================================================================
-// Fixed-Capacity Reusable Read & Output Buffer Pools (Zero-Unsafe, Zero-Copy)
+// Fixed-Capacity Reusable Output Buffer Pool (Zero-Unsafe, Zero-Copy)
 // ============================================================================
 
 /// Snapshot of [`BufferPool`] reuse and peak memory statistics.
@@ -229,40 +226,6 @@ impl BufferPool {
     }
 }
 
-/// RAII pooled connection read buffer returned to [`BufferPool`] on drop.
-#[derive(Debug)]
-pub struct PooledReadBuf {
-    buf: Vec<u8>,
-    tracked_cap: usize,
-    pool: Arc<BufferPool>,
-}
-
-impl PooledReadBuf {
-    /// Check out a zeroed read buffer of `len` bytes from `pool`.
-    pub fn checkout(pool: Arc<BufferPool>, len: usize) -> Self {
-        let (mut buf, tracked_cap) = pool.checkout(len);
-        buf.resize(len, 0);
-        Self {
-            buf,
-            tracked_cap,
-            pool,
-        }
-    }
-
-    /// Access the full readable byte slice.
-    #[inline]
-    pub fn as_mut_slice(&mut self) -> &mut [u8] {
-        &mut self.buf
-    }
-}
-
-impl Drop for PooledReadBuf {
-    fn drop(&mut self) {
-        let buf = std::mem::take(&mut self.buf);
-        self.pool.recycle(buf, self.tracked_cap);
-    }
-}
-
 /// Zero-copy `Bytes::from_owner` backing wrapper that recycles an output buffer when the last
 /// `Bytes` handle is dropped after HTTP delivery completes.
 struct PooledOutputBytes {
@@ -286,35 +249,21 @@ impl Drop for PooledOutputBytes {
     }
 }
 
-/// Paired fixed-capacity read and output buffer pools shared across direct-path sources.
+/// Fixed-capacity output buffer pool shared across direct-path sources.
 #[derive(Debug)]
 pub struct DirectBufferPools {
-    pub read_pool: Arc<BufferPool>,
     pub output_pool: Arc<BufferPool>,
 }
 
 impl Default for DirectBufferPools {
     fn default() -> Self {
         Self {
-            read_pool: Arc::new(BufferPool::new(
-                DEFAULT_READ_POOL_MAX_BUFS,
-                DEFAULT_READ_POOL_BUF_BYTES,
-                DEFAULT_READ_POOL_MAX_RETAIN,
-            )),
             output_pool: Arc::new(BufferPool::new(
                 DEFAULT_OUT_POOL_MAX_BUFS,
                 DEFAULT_OUT_POOL_BUF_BYTES,
                 DEFAULT_OUT_POOL_MAX_RETAIN,
             )),
         }
-    }
-}
-
-impl DirectBufferPools {
-    /// Check out a pooled TCP read buffer sized for `max_line_bytes`.
-    pub fn checkout_read_buf(&self, max_line_bytes: usize) -> PooledReadBuf {
-        let len = DEFAULT_READ_POOL_BUF_BYTES.min(max_line_bytes.max(16 * 1024));
-        PooledReadBuf::checkout(Arc::clone(&self.read_pool), len)
     }
 }
 
@@ -955,8 +904,28 @@ fn trim_crlf(mut s: &[u8]) -> &[u8] {
     s
 }
 
+/// One bit for each of the first 64 bytes that is a space, a tab or a newline.
 #[inline]
-fn next_ws_token<'a>(src: &'a [u8], pos: &mut usize) -> Option<&'a [u8]> {
+fn separator_mask(src: &[u8]) -> u64 {
+    let mut block = [0u8; 64];
+    let n = src.len().min(64);
+    block[..n].copy_from_slice(&src[..n]);
+    let (lanes, _) = block.as_chunks::<8>();
+    lanes.iter().enumerate().fold(0u64, |mask, (i, lane)| {
+        const LOW7: u64 = 0x7f7f_7f7f_7f7f_7f7f;
+        let word = u64::from_le_bytes(*lane);
+        let hit = b" \t\n".iter().fold(0u64, |hit, &sep| {
+            let x = word ^ (u64::from(sep) * 0x0101_0101_0101_0101);
+            hit | !(((x & LOW7) + LOW7) | x | LOW7)
+        });
+        // Gather the high bit of each byte into the low 8 bits.
+        let bits = (hit >> 7).wrapping_mul(0x0102_0408_1020_4080) >> 56;
+        mask | (bits << (i * 8))
+    })
+}
+
+#[inline]
+fn next_ws_token<'a>(src: &'a [u8], pos: &mut usize, separators: u64) -> Option<&'a [u8]> {
     while *pos < src.len() && src[*pos] == b' ' {
         *pos += 1;
     }
@@ -964,8 +933,13 @@ fn next_ws_token<'a>(src: &'a [u8], pos: &mut usize) -> Option<&'a [u8]> {
         return None;
     }
     let start = *pos;
-    let off = memchr3(b' ', b'\t', b'\n', &src[start..]).unwrap_or(src.len() - start);
-    *pos = start + off;
+    let near = if start < 64 { separators >> start } else { 0 };
+    let len = if near != 0 {
+        near.trailing_zeros() as usize
+    } else {
+        memchr3(b' ', b'\t', b'\n', &src[start..]).unwrap_or(src.len() - start)
+    };
+    *pos = start + len;
     Some(&src[start..*pos])
 }
 
@@ -1070,6 +1044,7 @@ pub fn parse_syslog_direct<'a>(
             event_id: None,
         });
     }
+    // (as text, because "+13" also counts as a number on the standard path)
     let Ok(pri_str) = std::str::from_utf8(&line[1..close]) else {
         return Some(DirectLogRecord {
             timestamp_ns: 0,
@@ -1104,17 +1079,18 @@ pub fn parse_syslog_direct<'a>(
     let otlp_sev = syslog_severity_to_otlp((pri & 0x07) as u8);
     let sev_text = syslog_otlp_sev_text(otlp_sev);
     let rest = &line[close + 1..];
+    let separators = separator_mask(rest);
 
     // RFC 5424: "<PRI><digit> ..."
     if rest.len() >= 2 && rest[0].is_ascii_digit() && rest[1] == b' ' {
         let mut pos = 0usize;
         let parsed = (|| -> Option<(u64, &'a [u8], &'a [u8])> {
-            let _version = next_ws_token(rest, &mut pos)?;
-            let ts = next_ws_token(rest, &mut pos)?;
-            let _host = next_ws_token(rest, &mut pos)?;
-            let app = next_ws_token(rest, &mut pos)?;
-            let _procid = next_ws_token(rest, &mut pos)?;
-            let _msgid = next_ws_token(rest, &mut pos)?;
+            let _version = next_ws_token(rest, &mut pos, separators)?;
+            let ts = next_ws_token(rest, &mut pos, separators)?;
+            let _host = next_ws_token(rest, &mut pos, separators)?;
+            let app = next_ws_token(rest, &mut pos, separators)?;
+            let _procid = next_ws_token(rest, &mut pos, separators)?;
+            let _msgid = next_ws_token(rest, &mut pos, separators)?;
 
             let ts_ns = if ts == b"-" {
                 0
@@ -1180,7 +1156,7 @@ pub fn parse_syslog_direct<'a>(
             pos += 1;
         }
     }
-    let _host = next_ws_token(rest, &mut pos);
+    let _host = next_ws_token(rest, &mut pos, separators);
     while pos < rest.len() && rest[pos] == b' ' {
         pos += 1;
     }
@@ -1239,6 +1215,22 @@ fn find_json_escape(raw: &[u8]) -> Option<usize> {
         .map(|p| off + p)
 }
 
+/// ASCII without anything JSON has to escape, so it can be copied as it is.
+#[inline]
+fn is_plain_json_text(raw: &[u8]) -> bool {
+    let plain = |chunk: &[u8; 32]| {
+        chunk.iter().fold(0u8, |hits, &b| {
+            hits | u8::from(b.wrapping_sub(0x20) >= 0x60)
+                | u8::from(b == b'"')
+                | u8::from(b == b'\\')
+        }) == 0
+    };
+    let (chunks, rest) = raw.as_chunks::<32>();
+    let mut last = [b' '; 32];
+    last[..rest.len()].copy_from_slice(rest);
+    chunks.iter().all(plain) && plain(&last)
+}
+
 #[inline]
 fn push_json_escaped_valid_utf8(out: &mut Vec<u8>, mut rest: &[u8]) {
     const HEX: &[u8; 16] = b"0123456789abcdef";
@@ -1266,41 +1258,74 @@ fn push_json_escaped_valid_utf8(out: &mut Vec<u8>, mut rest: &[u8]) {
     out.extend_from_slice(rest);
 }
 
+/// Append `raw` to an open JSON string in `out`, replacing invalid UTF-8.
+#[inline]
+fn push_json_text(out: &mut Vec<u8>, raw: &[u8]) {
+    if is_plain_json_text(raw) {
+        out.extend_from_slice(raw);
+        return;
+    }
+    for chunk in raw.utf8_chunks() {
+        push_json_escaped_valid_utf8(out, chunk.valid().as_bytes());
+        if !chunk.invalid().is_empty() {
+            out.extend_from_slice("\u{FFFD}".as_bytes());
+        }
+    }
+}
+
 /// Append a quoted JSON string literal to `out`, matching `push_json_str(&mut s, &utf8_lossy(raw))`
 /// byte-for-byte with zero intermediate heap allocations.
 #[inline]
 pub fn push_json_bytes_lossy(out: &mut Vec<u8>, raw: &[u8]) {
-    out.reserve(raw.len() + 2);
     out.push(b'"');
-    if std::str::from_utf8(raw).is_ok() {
-        push_json_escaped_valid_utf8(out, raw);
-    } else {
-        for chunk in raw.utf8_chunks() {
-            push_json_escaped_valid_utf8(out, chunk.valid().as_bytes());
-            if !chunk.invalid().is_empty() {
-                out.extend_from_slice("\u{FFFD}".as_bytes());
-            }
-        }
-    }
+    push_json_text(out, raw);
     out.push(b'"');
 }
 
-#[inline]
-fn push_u64_ascii(out: &mut Vec<u8>, mut v: u64) {
-    let mut tmp = [b'0'; 20];
-    let mut pos = tmp.len();
-    loop {
-        pos -= 1;
-        #[allow(clippy::cast_possible_truncation)]
-        {
-            tmp[pos] = b'0' + (v % 10) as u8;
-        }
-        v /= 10;
-        if v == 0 {
-            break;
-        }
+/// Writes masked text straight into an open JSON string. Everything masked is ASCII, so cutting
+/// the text there never splits a character.
+struct JsonBody<'a> {
+    out: &'a mut Vec<u8>,
+    token: &'a mut Vec<u8>,
+}
+
+impl MaskOut for JsonBody<'_> {
+    fn begin(&mut self) {}
+    fn keep(&mut self, text: &[u8]) {
+        push_json_text(self.out, text);
     }
-    out.extend_from_slice(&tmp[pos..]);
+    fn mask(&mut self, write: impl FnOnce(&mut Vec<u8>)) {
+        self.token.clear();
+        write(self.token);
+        push_json_text(self.out, self.token);
+    }
+}
+
+/// The body of one row: finished text, or text to mask while it is written.
+enum RowBody<'a, 'c> {
+    Text(&'a [u8]),
+    Mask(&'a [u8], &'c PiiFirewall, &'c mut PiiCache),
+}
+
+/// Eight decimal digits of `v`, which is below 10^8.
+#[inline]
+const fn eight_digits(v: u64) -> [u8; 8] {
+    let halves = (v / 10_000) | ((v % 10_000) << 32);
+    let top = ((halves * 10_486) >> 20) & 0x0000_007f_0000_007f;
+    let pairs = top + ((halves - top * 100) << 16);
+    let tens = ((pairs * 103) >> 10) & 0x000f_000f_000f_000f;
+    (tens + ((pairs - tens * 10) << 8) + 0x3030_3030_3030_3030).to_le_bytes()
+}
+
+#[inline]
+fn push_u64_ascii(out: &mut Vec<u8>, v: u64) {
+    const E8: u64 = 100_000_000;
+    let mut digits = [b'0'; 24];
+    digits[..8].copy_from_slice(&eight_digits(v / E8 / E8));
+    digits[8..16].copy_from_slice(&eight_digits(v / E8 % E8));
+    digits[16..].copy_from_slice(&eight_digits(v % E8));
+    let first = digits.iter().position(|&d| d != b'0').unwrap_or(23);
+    out.extend_from_slice(&digits[first..]);
 }
 
 // ============================================================================
@@ -1315,8 +1340,23 @@ pub struct ReadyDirectBatch {
     pub batch_uid: u64,
 }
 
+/// The encoded part of a row that depends only on the service and the severity. Logs repeat
+/// these all the time, so each destination keeps a few.
+#[derive(Debug, Default)]
+struct RowMiddle {
+    service: Vec<u8>,
+    severity_text: Vec<u8>,
+    severity_number: u8,
+    json: Vec<u8>,
+}
+
+const ROW_MIDDLES: usize = 16;
+/// Longer names are encoded every time, so that they do not hold on to memory.
+const MAX_KEPT_NAME_BYTES: usize = 128;
+
 #[derive(Debug)]
 struct DirectDestBuffer {
+    middles: [RowMiddle; ROW_MIDDLES],
     buf: Vec<u8>,
     tracked_cap: usize,
     output_pool: Option<Arc<BufferPool>>,
@@ -1330,6 +1370,7 @@ impl DirectDestBuffer {
         if output_pool.is_some() {
             // Lazy checkout on first record so idle destinations hold zero buffer memory.
             Self {
+                middles: Default::default(),
                 buf: Vec::new(),
                 tracked_cap: 0,
                 output_pool,
@@ -1339,6 +1380,7 @@ impl DirectDestBuffer {
             }
         } else {
             Self {
+                middles: Default::default(),
                 buf: Vec::with_capacity(cap.min(64 * 1024)),
                 tracked_cap: 0,
                 output_pool: None,
@@ -1364,6 +1406,90 @@ impl DirectDestBuffer {
         self.rows == 0
     }
 
+    /// Index of the encoded middle part for this service and severity.
+    #[inline]
+    fn middle(
+        &mut self,
+        target: &DirectDestTarget,
+        sev_num: u8,
+        sev_text: &[u8],
+        svc: &[u8],
+    ) -> usize {
+        let edge = |b: Option<&u8>| usize::from(b.copied().unwrap_or(0));
+        let slot = (svc.len() * 31 + edge(svc.first()) * 7 + edge(svc.last()) * 3)
+            .wrapping_add(usize::from(sev_num))
+            % ROW_MIDDLES;
+        let m = &mut self.middles[slot];
+        if m.json.is_empty()
+            || m.severity_number != sev_num
+            || m.service != svc
+            || m.severity_text != sev_text
+        {
+            Self::encode_middle(m, target, sev_num, sev_text, svc);
+        }
+        slot
+    }
+
+    #[cold]
+    fn encode_middle(
+        m: &mut RowMiddle,
+        target: &DirectDestTarget,
+        sev_num: u8,
+        sev_text: &[u8],
+        svc: &[u8],
+    ) {
+        let small = |v: &mut Vec<u8>| {
+            v.clear();
+            v.shrink_to(4 * MAX_KEPT_NAME_BYTES);
+        };
+        small(&mut m.json);
+        small(&mut m.service);
+        small(&mut m.severity_text);
+        m.service.extend_from_slice(svc);
+        m.severity_text.extend_from_slice(sev_text);
+        m.severity_number = sev_num;
+        let out = &mut m.json;
+        match target.format {
+            DirectDestFormat::WebhookJson => {
+                out.extend_from_slice(b",\"service\":");
+                push_json_bytes_lossy(out, svc);
+                out.extend_from_slice(b",\"severity\":");
+                push_json_bytes_lossy(out, sev_text);
+                out.extend_from_slice(b",\"body\":");
+            }
+            DirectDestFormat::ClickhouseJsonEachRow => {
+                out.extend_from_slice(b",\"severity_num\":");
+                push_u64_ascii(out, u64::from(sev_num));
+                out.extend_from_slice(b",\"severity\":");
+                push_json_bytes_lossy(out, sev_text);
+                out.extend_from_slice(b",\"service\":");
+                push_json_bytes_lossy(out, svc);
+                out.extend_from_slice(b",\"body\":");
+            }
+            DirectDestFormat::SplunkHec => {
+                out.extend_from_slice(b",\"source\":");
+                push_json_bytes_lossy(out, svc);
+                out.extend_from_slice(b",\"sourcetype\":\"hallow\",\"index\":");
+                if target.index_has_template {
+                    let (svc, sev) = (utf8_lossy(svc), utf8_lossy(sev_text));
+                    let index = crate::expr::interpolate_template(
+                        &target.index,
+                        |k| match k {
+                            "service" | "service.name" => Some(&*svc),
+                            "severity" | "level" => Some(&*sev),
+                            _ => None,
+                        },
+                        "hallow-logs",
+                    );
+                    push_json_bytes_lossy(out, index.as_bytes());
+                } else {
+                    push_json_bytes_lossy(out, target.index.as_bytes());
+                }
+                out.extend_from_slice(b",\"fields\":{\"hallow_event_id\":");
+            }
+        }
+    }
+
     #[allow(clippy::too_many_arguments)]
     fn append_encoded(
         &mut self,
@@ -1372,7 +1498,7 @@ impl DirectDestBuffer {
         sev_num: u8,
         sev_text: &[u8],
         svc: &[u8],
-        body: &[u8],
+        body: RowBody<'_, '_>,
         explicit_event_id: Option<&str>,
     ) {
         if self.rows == 0 {
@@ -1387,78 +1513,66 @@ impl DirectDestBuffer {
                 self.resolved_uri = Some(target.resolve_clickhouse_uri(&svc_s, &sev_s));
             }
         }
+        let middle = self.middle(target, sev_num, sev_text, svc);
+        let row_id = self.rows;
+        let buf = &mut self.buf;
         match target.format {
             DirectDestFormat::WebhookJson => {
-                self.buf.push(if self.rows == 0 { b'[' } else { b',' });
-                self.buf.extend_from_slice(b"{\"timestamp_ns\":");
-                push_u64_ascii(&mut self.buf, ts_ns);
-                self.buf.extend_from_slice(b",\"service\":");
-                push_json_bytes_lossy(&mut self.buf, svc);
-                self.buf.extend_from_slice(b",\"severity\":");
-                push_json_bytes_lossy(&mut self.buf, sev_text);
-                self.buf.extend_from_slice(b",\"body\":");
-                push_json_bytes_lossy(&mut self.buf, body);
-                self.buf.push(b'}');
+                buf.push(if row_id == 0 { b'[' } else { b',' });
+                buf.extend_from_slice(b"{\"timestamp_ns\":");
+                push_u64_ascii(buf, ts_ns);
             }
             DirectDestFormat::ClickhouseJsonEachRow => {
-                self.buf.extend_from_slice(b"{\"timestamp_ns\":");
-                push_u64_ascii(&mut self.buf, ts_ns);
-                self.buf.extend_from_slice(b",\"severity_num\":");
-                push_u64_ascii(&mut self.buf, u64::from(sev_num));
-                self.buf.extend_from_slice(b",\"severity\":");
-                push_json_bytes_lossy(&mut self.buf, sev_text);
-                self.buf.extend_from_slice(b",\"service\":");
-                push_json_bytes_lossy(&mut self.buf, svc);
-                self.buf.extend_from_slice(b",\"body\":");
-                push_json_bytes_lossy(&mut self.buf, body);
-                self.buf.extend_from_slice(b"}\n");
+                buf.extend_from_slice(b"{\"timestamp_ns\":");
+                push_u64_ascii(buf, ts_ns);
             }
             DirectDestFormat::SplunkHec => {
-                let svc_s = utf8_lossy(svc);
-                let event_id: Cow<'_, str> = if let Some(eid) = explicit_event_id {
-                    Cow::Borrowed(eid)
-                } else {
-                    let body_s = utf8_lossy(body);
-                    Cow::Owned(stable_splunk_event_id(
-                        self.batch_uid,
-                        self.rows,
-                        ts_ns,
-                        sev_num,
-                        &svc_s,
-                        &body_s,
-                    ))
-                };
                 #[allow(clippy::cast_precision_loss)]
                 let time_sec = (ts_ns as f64) / 1_000_000_000.0;
-                self.buf.extend_from_slice(b"{\"time\":");
-                let _ = write!(self.buf, "{time_sec:.3}");
-                self.buf.extend_from_slice(b",\"source\":");
-                push_json_bytes_lossy(&mut self.buf, svc);
-                self.buf
-                    .extend_from_slice(b",\"sourcetype\":\"hallow\",\"index\":");
-                if target.index_has_template {
-                    let sev_s = utf8_lossy(sev_text);
-                    let resolved = crate::expr::interpolate_template(
-                        &target.index,
-                        |k| match k {
-                            "service" | "service.name" => Some(&*svc_s),
-                            "severity" | "level" => Some(&*sev_s),
-                            _ => None,
-                        },
-                        "hallow-logs",
-                    );
-                    push_json_bytes_lossy(&mut self.buf, resolved.as_bytes());
-                } else {
-                    push_json_bytes_lossy(&mut self.buf, target.index.as_bytes());
-                }
-                self.buf
-                    .extend_from_slice(b",\"fields\":{\"hallow_event_id\":");
-                push_json_bytes_lossy(&mut self.buf, event_id.as_bytes());
-                self.buf.extend_from_slice(b"},\"event\":");
-                push_json_bytes_lossy(&mut self.buf, body);
-                self.buf.extend_from_slice(b"}\n");
+                let _ = write!(buf, "{{\"time\":{time_sec:.3}");
             }
         }
+        buf.extend_from_slice(&self.middles[middle].json);
+        if target.format == DirectDestFormat::SplunkHec {
+            // Always finished text here, so the id is made from what is sent.
+            let event_id: Cow<'_, str> = match (explicit_event_id, &body) {
+                (Some(id), _) => Cow::Borrowed(id),
+                (None, RowBody::Text(text) | RowBody::Mask(text, ..)) => {
+                    Cow::Owned(stable_splunk_event_id(
+                        self.batch_uid,
+                        row_id,
+                        ts_ns,
+                        sev_num,
+                        &utf8_lossy(svc),
+                        &utf8_lossy(text),
+                    ))
+                }
+            };
+            push_json_bytes_lossy(buf, event_id.as_bytes());
+            buf.extend_from_slice(b"},\"event\":");
+        }
+        buf.push(b'"');
+        match body {
+            RowBody::Text(text) => push_json_text(buf, text),
+            RowBody::Mask(text, pii, cache) => {
+                let start = buf.len();
+                let mut token = std::mem::take(&mut cache.scratch);
+                let mut out = JsonBody {
+                    out: &mut *buf,
+                    token: &mut token,
+                };
+                match pii.mask_body(text, cache, &mut out) {
+                    RedactOutcome::Clean(_) => push_json_text(buf, text),
+                    RedactOutcome::Redacted { .. } => {}
+                    RedactOutcome::DropField => buf.truncate(start),
+                }
+                cache.scratch = token;
+            }
+        }
+        buf.extend_from_slice(match target.format {
+            DirectDestFormat::WebhookJson => b"\"}",
+            DirectDestFormat::ClickhouseJsonEachRow | DirectDestFormat::SplunkHec => b"\"}\n",
+        });
         self.rows += 1;
     }
 
@@ -1535,6 +1649,7 @@ pub struct DirectBatchSession {
     buffers: Vec<DirectDestBuffer>,
     output_pool: Option<Arc<BufferPool>>,
     pii_cache: PiiCache,
+    masked: Vec<u8>,
     day_cache: DayCache,
     route_scratch: Vec<usize>,
     pending_input_records: u64,
@@ -1563,6 +1678,7 @@ impl DirectBatchSession {
             buffers,
             output_pool,
             pii_cache: state.pii.new_cache(),
+            masked: Vec::new(),
             day_cache: DayCache::default(),
             route_scratch: Vec::with_capacity(8),
             pending_input_records: 0,
@@ -1631,39 +1747,32 @@ impl DirectBatchSession {
             rec.severity_text
         };
 
-        // Route before masking if no route matches this service? Wait: PII metrics still count
-        // scanned events on today's path before destination routing, so mask first to match!
-        let body_masked_len: Option<usize> = if state.pii.is_enabled() {
-            state
-                .pii
-                .metrics()
-                .events_scanned
-                .fetch_add(1, Ordering::Relaxed);
-            if rec.body.is_empty() {
-                None
-            } else {
-                state
-                    .pii
-                    .metrics()
-                    .fields_scanned
-                    .fetch_add(1, Ordering::Relaxed);
-                match state.pii.redact_slice_cached(rec.body, &mut self.pii_cache) {
-                    RedactOutcome::Clean(_) => None,
-                    RedactOutcome::Redacted { .. } => Some(self.pii_cache.scratch.len()),
-                    RedactOutcome::DropField => Some(0),
-                }
-            }
+        if plan.is_per_batch_static {
+            self.route_scratch.clone_from(&plan.static_targets);
         } else {
-            None
-        };
-        let body_bytes: &[u8] = match body_masked_len {
-            None => rec.body,
-            Some(0) => b"",
-            Some(n) => &self.pii_cache.scratch[..n],
-        };
+            plan.resolve_dests_into(&utf8_lossy(svc), &mut self.route_scratch);
+        }
 
-        let svc_str = utf8_lossy(svc);
-        plan.resolve_dests_into(&svc_str, &mut self.route_scratch);
+        // One destination is the common case: mask while writing the row. Splunk needs the masked
+        // text first for its event id, and a payload cap may write the row a second time.
+        let mask_in_place = match self.route_scratch[..] {
+            [only] => plan.target(only).is_some_and(|t| {
+                t.format != DirectDestFormat::SplunkHec && t.vendor_cap_bytes.is_none()
+            }),
+            _ => false,
+        } && state.pii.is_enabled();
+        let mut masked = std::mem::take(&mut self.masked);
+        let mut body = rec.body;
+        if state.pii.is_enabled() && !mask_in_place {
+            match state
+                .pii
+                .mask_body(rec.body, &mut self.pii_cache, &mut masked)
+            {
+                RedactOutcome::Clean(_) => {}
+                RedactOutcome::Redacted { .. } => body = &masked,
+                RedactOutcome::DropField => body = b"",
+            }
+        }
 
         for &dest_idx in &self.route_scratch {
             let Some(target) = plan.target(dest_idx) else {
@@ -1680,7 +1789,11 @@ impl DirectBatchSession {
                 rec.severity_number,
                 sev_text,
                 svc,
-                body_bytes,
+                if mask_in_place {
+                    RowBody::Mask(body, &state.pii, &mut self.pii_cache)
+                } else {
+                    RowBody::Text(body)
+                },
                 rec.event_id,
             );
 
@@ -1700,7 +1813,7 @@ impl DirectBatchSession {
                     rec.severity_number,
                     sev_text,
                     svc,
-                    body_bytes,
+                    RowBody::Text(body),
                     rec.event_id,
                 );
             }
@@ -1712,6 +1825,7 @@ impl DirectBatchSession {
                 ready.push(batch);
             }
         }
+        self.masked = masked;
     }
 
     /// Flush every non-empty destination buffer into `ready` and return the count of incoming
@@ -1727,16 +1841,14 @@ impl DirectBatchSession {
                 }
             }
         }
-        let n = self.pending_input_records;
-        self.pending_input_records = 0;
-        n
+        self.take_input_records(state)
     }
 
-    /// Take the count of incoming log records accumulated so far (for accounting after ready flush).
-    pub fn take_input_records(&mut self) -> u64 {
-        let n = self.pending_input_records;
-        self.pending_input_records = 0;
-        n
+    /// Take the count of incoming log records accumulated so far (for accounting after ready flush)
+    /// and publish the masking counts.
+    pub fn take_input_records(&mut self, state: &DirectLogState) -> u64 {
+        state.pii.flush_tally(&mut self.pii_cache);
+        std::mem::take(&mut self.pending_input_records)
     }
 
     /// Returns `true` if any destination buffer currently holds unflushed records.
@@ -2063,7 +2175,15 @@ pub fn encode_splunk_hec_direct_for_dest(
         } else {
             ev_body
         };
-        dbuf.append_encoded(&target, ts_ns, 9, b"INFO", svc_eff, masked, None);
+        dbuf.append_encoded(
+            &target,
+            ts_ns,
+            9,
+            b"INFO",
+            svc_eff,
+            RowBody::Text(masked),
+            None,
+        );
     };
 
     if is_raw {
@@ -2180,7 +2300,7 @@ pub fn encode_otlp_logs_direct_for_dest(
             rec.severity_number,
             sev_text,
             svc,
-            body,
+            RowBody::Text(body),
             eid.as_deref(),
         );
     });
@@ -2224,7 +2344,7 @@ pub fn encode_syslog_frames_direct_for_dest(
             rec.severity_number,
             rec.severity_text,
             rec.service_name,
-            body,
+            RowBody::Text(body),
             rec.event_id,
         );
     }
@@ -2941,6 +3061,70 @@ final_route = true
             assert_eq!(dir_batch.content_type, std_batch.content_type);
             assert_eq!(dir_batch.event_count, std_batch.event_count);
             assert_eq!(dir_batch.body, std_batch.body);
+        }
+    }
+
+    #[test]
+    fn numbers_and_header_words_match_the_simple_way() {
+        let mut out = Vec::new();
+        for shift in 0..64 {
+            for v in [1u64 << shift, (1 << shift) - 1, u64::MAX >> shift] {
+                out.clear();
+                push_u64_ascii(&mut out, v);
+                assert_eq!(out, v.to_string().as_bytes());
+            }
+        }
+        let text = b"a b\tc\nd  e!\"\x20\xa0\x00 \x1f\x21 \x89\x8a \x0b\x0a";
+        for len in 0..100 {
+            let src: Vec<u8> = text.iter().copied().cycle().take(len).collect();
+            let mask = separator_mask(&src);
+            for bit in 0..64 {
+                let is_sep = src.get(bit).is_some_and(|b| b" \t\n".contains(b));
+                assert_eq!(mask >> bit & 1 == 1, is_sep, "{len} {bit}");
+            }
+        }
+    }
+
+    /// Masking while the row is written must give the same bytes as masking first.
+    #[test]
+    fn masking_in_place_matches_masking_first() {
+        let cfg = minimal_eligible_config();
+        for action in [PiiAction::Mask, PiiAction::Sha256Hash, PiiAction::DropField] {
+            let pii = PiiFirewall::compile(&crate::pii::PiiConfig {
+                enabled: true,
+                default_action: action,
+                detect_ipv4: true,
+                detect_phone: true,
+                ..Default::default()
+            })
+            .unwrap();
+            let target =
+                DirectDestTarget::from_config(0, &cfg.destinations.destinations[0]).unwrap();
+            for body in [
+                b"plain text".as_slice(),
+                b"",
+                b"a@example.com",
+                b"x \"a@example.com\" \\ 123-45-6789 \n tail",
+                b"\xe2\x82a@example.com\x82\xac \xff b@example.com \xf0\x9f\x98\x80",
+                "h\u{e9}llo 10.1.2.3 caf\u{e9} (555) 123-4567".as_bytes(),
+            ] {
+                let row = |body: RowBody<'_, '_>| {
+                    let mut d = DirectDestBuffer::new(4096, None);
+                    d.append_encoded(&target, 7, 9, b"INFO", b"svc", body, None);
+                    d.finish(&target).unwrap().batch.body
+                };
+                let mut cache = pii.new_cache();
+                let mut first = Vec::new();
+                let text = match pii.mask_body(body, &mut cache, &mut first) {
+                    RedactOutcome::Clean(_) => body,
+                    RedactOutcome::Redacted { .. } => &first,
+                    RedactOutcome::DropField => b"",
+                };
+                assert_eq!(
+                    row(RowBody::Mask(body, &pii, &mut cache)),
+                    row(RowBody::Text(text))
+                );
+            }
         }
     }
 
