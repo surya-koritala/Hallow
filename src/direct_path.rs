@@ -2067,7 +2067,7 @@ impl KeptHeaders {
         masking: &mut Masking<'_>,
     ) {
         kept.text.clear();
-        let mut keep = header.words.len() <= MAX_KEPT_NAME_BYTES;
+        let mut keep = true;
         header.for_each(|name, value| {
             let text = masking.field(name, value);
             // (what was masked is masked and counted again for the next log)
@@ -2150,7 +2150,7 @@ impl RowFields {
         }
         let mut header = None;
         match fields.syslog {
-            Some(syslog) if !syslog.words.is_empty() => {
+            Some(syslog) if (1..=MAX_KEPT_NAME_BYTES).contains(&syslog.words.len()) => {
                 header = Some(self.headers.get(form, syslog, masking));
             }
             Some(syslog) => syslog.for_each(|name, value| {
@@ -4749,6 +4749,45 @@ final_route = true
             .map(|m| m.encoded.capacity() + m.service.capacity())
             .sum();
         assert!(kept < 16 * 1024, "{kept}");
+    }
+
+    #[test]
+    fn long_syslog_headers_are_written_but_not_kept() {
+        let cfg = minimal_eligible_config();
+        let target = DirectDestTarget::from_config(0, &cfg.destinations.destinations[0]).unwrap();
+        let mut d = DirectDestBuffer::new(4096, None);
+        for i in 0..2000 {
+            for host in [format!("host-{i}"), format!("{i}-{}", "x".repeat(5000))] {
+                let line = format!("<134>1 2026-04-12T10:00:00Z {host} checkout 42 - - ok");
+                let mut header = SyslogHeader::default();
+                let line = LogText::unmarked(line.as_bytes());
+                let rec = parse_syslog_text(line, b"syslog", &mut DayCache::default(), &mut header)
+                    .unwrap();
+                d.buf.clear();
+                d.append_encoded(
+                    &target,
+                    7,
+                    9,
+                    b"INFO",
+                    rec.service_name,
+                    LogText::unmarked(rec.body),
+                    &LogFields {
+                        syslog: Some(&header),
+                        ..Default::default()
+                    },
+                    Masking::default(),
+                );
+                let row = String::from_utf8(d.buf.clone()).unwrap();
+                assert!(row.contains(&format!("\"host\":\"{host}\"")), "{row}");
+            }
+        }
+        let places = &d.fields.headers.places;
+        assert_eq!(places.len(), KeptHeaders::MOST);
+        let kept: usize = places
+            .iter()
+            .map(|header| header.raw.capacity() + header.alone.capacity())
+            .sum();
+        assert!(kept < 512 * 1024, "{kept}");
     }
 
     /// Masking while the row is written must give the same bytes as masking first.

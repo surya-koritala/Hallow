@@ -1077,8 +1077,8 @@ fn format_iso8601_utc_ms(ts_ns: u64) -> String {
     format!("{y:04}-{m:02}-{d:02}T{hh:02}:{mm:02}:{ss:02}.{millis:03}Z")
 }
 
-/// Compute a deterministic 128-bit UUID-formatted `hallow_event_id` so retries and WAL replays
-/// emit the exact same event identifier for counting and deduplication in Splunk.
+/// The `hallow_event_id` of a log, which looks like a UUID. Retries and WAL replays give a log the
+/// same id again, so that logs can be counted and duplicates found in Splunk.
 pub fn stable_splunk_event_id(
     batch_uid: u64,
     record_idx: usize,
@@ -1099,6 +1099,10 @@ pub fn stable_splunk_event_id(
 }
 
 /// [`stable_splunk_event_id`] as ASCII text.
+///
+/// It is the batch, the place in it and a check of the time. The text of a log does not count, so
+/// nobody can write logs that get the same id. Batches without an id of their own (from old WAL
+/// files) have ids made from all of the log.
 #[inline]
 pub(crate) fn splunk_event_id(
     batch_uid: u64,
@@ -1108,18 +1112,25 @@ pub(crate) fn splunk_event_id(
     service_name: &[u8],
     body: &[u8],
 ) -> [u8; 36] {
+    let place = u32::try_from(record_idx);
+    let raw = match place {
+        Ok(place) if batch_uid != 0 => {
+            let time = timestamp_ns.wrapping_mul(0x9E37_79B9_7F4A_7C15) >> 32;
+            let rest = (u64::from(place) << 32) | time;
+            (u128::from(batch_uid) << 64 | u128::from(rest)).to_be_bytes()
+        }
+        _ => hash_of_log(
+            batch_uid,
+            record_idx,
+            timestamp_ns,
+            severity_number,
+            service_name,
+            body,
+        ),
+    };
     let mut id = [b'-'; 36];
     let mut at = 0;
-    let hash = event_hash(
-        [
-            batch_uid,
-            record_idx as u64,
-            timestamp_ns,
-            u64::from(severity_number),
-        ],
-        [service_name, body],
-    );
-    for (i, byte) in hash.as_flattened().iter().enumerate() {
+    for (i, byte) in raw.iter().enumerate() {
         at += usize::from(matches!(i, 4 | 6 | 8 | 10));
         id[at] = HEX_LOWER[usize::from(byte >> 4)];
         id[at + 1] = HEX_LOWER[usize::from(byte & 0x0F)];
@@ -1128,43 +1139,28 @@ pub(crate) fn splunk_event_id(
     id
 }
 
-/// 128 bits that differ from log to log. It is no secret and no signature, so it does not take a
-/// slow hash like SHA-256.
-fn event_hash([batch, place, time, severity]: [u64; 4], texts: [&[u8]; 2]) -> [[u8; 8]; 2] {
-    // (the fractions of the square roots of the first primes)
-    const KEYS: [u64; 4] = [
-        0x6A09_E667_F3BC_C908,
-        0xBB67_AE85_84CA_A73B,
-        0x3C6E_F372_FE94_F82B,
-        0xA54F_F53A_5F1D_36F1,
-    ];
-    /// Both halves of the product.
-    #[allow(clippy::cast_possible_truncation)]
-    const fn mix(a: u64, b: u64) -> u64 {
-        let product = (a as u128) * (b as u128);
-        product as u64 ^ (product >> 64) as u64
-    }
-
-    let mut lanes = KEYS;
-    for text in texts {
-        lanes[0] ^= text.len() as u64;
-        let (blocks, rest) = text.as_chunks::<64>();
-        let mut last = [0; 64];
-        last[..rest.len()].copy_from_slice(rest);
-        for block in blocks.iter().chain([&last]) {
-            let (words, _) = block.as_chunks::<8>();
-            for (i, lane) in lanes.iter_mut().enumerate() {
-                let [a, b] = [words[2 * i], words[2 * i + 1]].map(u64::from_le_bytes);
-                *lane = mix(a ^ KEYS[i], b ^ *lane);
-            }
-        }
-    }
-    let x = mix(lanes[0] ^ batch, lanes[1] ^ place);
-    let y = mix(lanes[2] ^ time, lanes[3] ^ place.rotate_left(32) ^ severity);
-    [
-        mix(x ^ KEYS[0], y ^ KEYS[1]).to_le_bytes(),
-        mix(y ^ KEYS[2], x ^ KEYS[3]).to_le_bytes(),
-    ]
+#[cold]
+fn hash_of_log(
+    batch_uid: u64,
+    record_idx: usize,
+    timestamp_ns: u64,
+    severity_number: u8,
+    service_name: &[u8],
+    body: &[u8],
+) -> [u8; 16] {
+    let mut ctx = digest::Context::new(&digest::SHA256);
+    ctx.update(b"hallow-event-id-v1");
+    ctx.update(&batch_uid.to_le_bytes());
+    ctx.update(&(record_idx as u64).to_le_bytes());
+    ctx.update(&timestamp_ns.to_le_bytes());
+    ctx.update(&[severity_number]);
+    ctx.update(&(service_name.len() as u64).to_le_bytes());
+    ctx.update(service_name);
+    ctx.update(&(body.len() as u64).to_le_bytes());
+    ctx.update(body);
+    let mut id = [0; 16];
+    id.copy_from_slice(&ctx.finish().as_ref()[..16]);
+    id
 }
 
 const HEX_LOWER: &[u8; 16] = b"0123456789abcdef";
@@ -2831,44 +2827,33 @@ mod tests {
 
     #[test]
     fn stable_splunk_event_id_text_format_is_pinned() {
-        // (both computed with another program)
-        let id = |body| stable_splunk_event_id(7, 3, 1_700_000_000_000_000_000, 9, b"pay", body);
-        assert_eq!(id(b"hello"), "faa27186-74ef-4426-8b70-1db972dde344");
+        // (computed with another program)
+        let id = |batch| {
+            stable_splunk_event_id(batch, 3, 1_700_000_000_000_000_000, 9, b"pay", b"hello")
+        };
         assert_eq!(
-            id(&b"0123456789".repeat(13)),
-            "3687ac2d-bedd-00ef-5380-bbefe9dbcc9f"
+            id(0x1234_5678_90ab_cdef),
+            "12345678-90ab-cdef-0000-0003dc2f813a"
         );
+        // What versions up to 0.27 made of a batch without an id.
+        assert_eq!(id(0), "1842c76a-7343-e70c-c3a3-866f3954298d");
     }
 
     #[test]
-    fn splunk_event_ids_differ() {
+    fn splunk_event_ids_do_not_depend_on_the_text() {
         let mut seen = std::collections::HashSet::new();
-        let mut logs = 0;
-        let mut add = |batch, place, time, severity, service: &[u8], body: &[u8]| {
-            logs += 1;
-            seen.insert(splunk_event_id(batch, place, time, severity, service, body));
-        };
-        for n in 0..1000 {
-            add(1, n, 5, 9, b"pay", b"hello");
-            add(2 + n as u64, 0, 5, 9, b"pay", b"hello");
-            add(1, 0, 6 + n as u64, 9, b"pay", b"hello");
-            // zeros count as well
-            add(1, 0, 5, 9, b"", &vec![0; n]);
-        }
-        for severity in 10..20 {
-            add(1, 0, 5, severity, b"pay", b"hello");
-        }
-        for len in 0..5 {
-            add(1, 0, 4, 9, &b"hello"[..len], &b"hello"[len..]);
-        }
-        for at in 0..200 {
-            for bit in 0..8 {
-                let mut body = [b'a'; 200];
-                body[at] ^= 1 << bit;
-                add(1, 0, 5, 9, b"pay", &body);
+        for batch in 1..50 {
+            for place in 0..200 {
+                assert!(seen.insert(splunk_event_id(batch, place, 5, 9, b"pay", b"a")));
             }
         }
-        assert_eq!(seen.len(), logs);
+        let first = splunk_event_id(1, 0, 5, 9, b"pay", b"a");
+        assert_eq!(first, splunk_event_id(1, 0, 5, 9, b"pay", b"b"));
+        assert_ne!(first, splunk_event_id(1, 0, 6, 9, b"pay", b"a"));
+        // Without a batch id everything counts.
+        let old = splunk_event_id(0, 0, 5, 9, b"pay", b"a");
+        assert_ne!(old, splunk_event_id(0, 0, 5, 9, b"pay", b"b"));
+        assert_ne!(old, splunk_event_id(0, 0, 5, 9, b"paya", b""));
     }
 
     #[derive(Default)]
