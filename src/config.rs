@@ -663,6 +663,10 @@ pub struct SearchConfig {
     pub max_concurrent_requests: usize,
     /// Fixed memory budget shared across concurrent file reads and scan buffers (`64KiB..=16GiB`, default `128MiB`).
     pub memory_budget: ByteSize,
+    /// Optional local disk directory for LRU-cached object byte ranges (empty = disabled by default).
+    pub cache_dir: String,
+    /// Maximum local disk usage for `cache_dir` (`64KiB..=1TiB`, default `1GiB`).
+    pub cache_max_bytes: ByteSize,
 }
 
 impl Default for SearchConfig {
@@ -670,6 +674,8 @@ impl Default for SearchConfig {
         Self {
             max_concurrent_requests: 16,
             memory_budget: ByteSize::bytes(128 * MIB),
+            cache_dir: String::new(),
+            cache_max_bytes: ByteSize::bytes(GIB),
         }
     }
 }
@@ -1283,6 +1289,18 @@ impl HallowConfig {
             errors.push(format!(
                 "search.memory_budget ({mem}) must be within 64KiB..=16GiB"
             ));
+        }
+        if !s.cache_dir.trim().is_empty() {
+            if s.cache_dir.contains('\0') {
+                errors.push("search.cache_dir must not contain NUL bytes".to_owned());
+            }
+            let cmax = s.cache_max_bytes.as_u64();
+            let one_tib = 1024 * GIB;
+            if !(64 * KIB..=one_tib).contains(&cmax) {
+                errors.push(format!(
+                    "search.cache_max_bytes ({cmax}) must be within 64KiB..=1TiB when search.cache_dir is set"
+                ));
+            }
         }
     }
 
@@ -2692,6 +2710,8 @@ aws_role_arn = "arn:aws:iam::123:role/bad role"
         let def = HallowConfig::default();
         assert_eq!(def.search.max_concurrent_requests, 16);
         assert_eq!(def.search.memory_budget.as_u64(), 128 * MIB);
+        assert!(def.search.cache_dir.is_empty());
+        assert_eq!(def.search.cache_max_bytes.as_u64(), GIB);
         def.validate().unwrap();
 
         let parsed = HallowConfig::from_toml_str(
@@ -2699,23 +2719,29 @@ aws_role_arn = "arn:aws:iam::123:role/bad role"
 [search]
 max_concurrent_requests = 8
 memory_budget = "64MiB"
+cache_dir = "/tmp/hallow-search-cache"
+cache_max_bytes = "2GiB"
 "#,
         )
         .unwrap();
         assert_eq!(parsed.search.max_concurrent_requests, 8);
         assert_eq!(parsed.search.memory_budget.as_u64(), 64 * MIB);
+        assert_eq!(parsed.search.cache_dir, "/tmp/hallow-search-cache");
+        assert_eq!(parsed.search.cache_max_bytes.as_u64(), 2 * GIB);
 
         let bad = HallowConfig::from_toml_str(
             r#"
 [search]
 max_concurrent_requests = 0
 memory_budget = "1KiB"
+cache_dir = "/tmp/hallow-bad-cache"
+cache_max_bytes = "1KiB"
 "#,
         );
         let Err(ConfigError::Validation(errs)) = bad else {
             panic!("expected search validation errors");
         };
-        assert_eq!(errs.len(), 2, "errs={errs:?}");
+        assert_eq!(errs.len(), 3, "errs={errs:?}");
     }
 
     impl HumanDuration {

@@ -10,9 +10,10 @@
 use bytes::Bytes;
 use hallow::arena::KeptSpan;
 use hallow::cold::spawn_cold_tap;
-use hallow::config::{ByteSize, ColdTapConfig, HumanDuration};
+use hallow::config::{ByteSize, ColdTapConfig, HumanDuration, SearchConfig};
 use hallow::framer::TraceBatchFramer;
-use hallow::search::{SearchRequest, execute_search};
+use hallow::search::{SearchRequest, execute_search_with_config_and_cache};
+use hallow::search_cache::DiskRangeCache;
 use hallow::wire::{append_len_field, encode_varint};
 use std::fmt::Write as _;
 use std::fs;
@@ -366,9 +367,12 @@ async fn generate_archive(dir: &Path) -> Result<u64, String> {
     Ok(u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX))
 }
 
+#[allow(clippy::too_many_lines)]
 async fn run() -> Result<(), String> {
     let mut archive_dir = PathBuf::from("/tmp/hallow-search-bench-archive");
     let mut regenerate = false;
+    let mut cache_dir = String::new();
+    let mut cache_max_bytes = ByteSize::bytes(1024 * 1024 * 1024);
     let mut args = std::env::args().skip(1);
     while let Some(arg) = args.next() {
         match arg.as_str() {
@@ -379,6 +383,17 @@ async fn run() -> Result<(), String> {
                 archive_dir = PathBuf::from(p);
             }
             "--regenerate" => regenerate = true,
+            "--cache-dir" => {
+                cache_dir = args
+                    .next()
+                    .ok_or_else(|| "--cache-dir requires a path".to_owned())?;
+            }
+            "--cache-max-bytes" => {
+                let raw = args
+                    .next()
+                    .ok_or_else(|| "--cache-max-bytes requires a size".to_owned())?;
+                cache_max_bytes = ByteSize::parse(&raw)?;
+            }
             other => return Err(format!("unknown argument: {other}")),
         }
     }
@@ -445,9 +460,25 @@ async fn run() -> Result<(), String> {
     }
     out.push_str("\"queries\":[");
 
+    let search_cfg = SearchConfig {
+        cache_dir: cache_dir.clone(),
+        cache_max_bytes,
+        ..Default::default()
+    };
+    let shared_cache = if cache_dir.is_empty() {
+        None
+    } else {
+        Some(std::sync::Arc::new(DiskRangeCache::open(
+            &cache_dir,
+            cache_max_bytes.as_u64(),
+        )?))
+    };
+
     for (idx, (name, req)) in queries.iter().enumerate() {
         let t0 = Instant::now();
-        let rep = execute_search(req).await?;
+        let rep =
+            execute_search_with_config_and_cache(req, &search_cfg, shared_cache.clone(), None)
+                .await?;
         let wall_ms = u64::try_from(t0.elapsed().as_millis()).unwrap_or(u64::MAX);
         if idx > 0 {
             out.push(',');

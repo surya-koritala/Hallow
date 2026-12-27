@@ -12,6 +12,7 @@ use crate::cold::build_object_store;
 use crate::config::{ColdTapConfig, SearchConfig};
 use crate::destinations::{push_json_str, severity_num_to_text};
 use crate::replay::partition_prefix_overlaps_range;
+use crate::search_cache::DiskRangeCache;
 use crate::search_index::{
     BODY_TOKEN_FILTER_META_KEY, BodyTokenFilter, TRACE_ID_EXACT_LEN_META_KEY,
     extract_required_literals,
@@ -1150,7 +1151,29 @@ pub async fn execute_search_with_config(
     cfg: &SearchConfig,
     metrics: Option<&SearchMetrics>,
 ) -> Result<SearchReport, String> {
-    match execute_search_inner(req, cfg).await {
+    execute_search_with_config_and_cache(req, cfg, None, metrics).await
+}
+
+/// Execute a Cold Lake search-in-place query with explicit [`SearchConfig`], optional shared
+/// [`DiskRangeCache`] (reused across concurrent HTTP queries), and optional [`SearchMetrics`].
+///
+/// # Errors
+/// Returns a diagnostic error string on invalid request parameters or unreachable/invalid storage.
+pub async fn execute_search_with_config_and_cache(
+    req: &SearchRequest,
+    cfg: &SearchConfig,
+    shared_cache: Option<Arc<DiskRangeCache>>,
+    metrics: Option<&SearchMetrics>,
+) -> Result<SearchReport, String> {
+    let cache = match shared_cache {
+        Some(c) => Some(c),
+        None if !cfg.cache_dir.trim().is_empty() => Some(Arc::new(DiskRangeCache::open(
+            cfg.cache_dir.trim(),
+            cfg.cache_max_bytes.as_u64(),
+        )?)),
+        None => None,
+    };
+    match execute_search_inner(req, cfg, cache).await {
         Ok(report) => {
             if let Some(m) = metrics {
                 m.record_report(&report);
@@ -3174,10 +3197,19 @@ fn merge_stats_rows(rows: Vec<StatsRow>, pipe: &ParsedPipeQuery) -> Vec<StatsRow
 struct CandidateObject {
     location: ObjPath,
     size: Option<u64>,
-    #[allow(dead_code)]
     e_tag: Option<String>,
-    #[allow(dead_code)]
     last_modified_ns: i64,
+}
+
+impl CandidateObject {
+    fn etag_cache_key(&self, file_size: u64) -> String {
+        if let Some(ref et) = self.e_tag
+            && !et.is_empty()
+        {
+            return et.clone();
+        }
+        format!("lm:{}:sz:{file_size}", self.last_modified_ns)
+    }
 }
 
 #[derive(Clone)]
@@ -3331,6 +3363,7 @@ impl MemoryBudget {
 struct SearchExecCtx {
     store: Arc<dyn ObjectStore>,
     filter: Arc<CompiledSearchFilter>,
+    cache: Option<Arc<DiskRangeCache>>,
     req_sem: Arc<Semaphore>,
     max_concurrent_requests: usize,
     cpu_sem: Arc<Semaphore>,
@@ -3345,6 +3378,7 @@ impl SearchExecCtx {
         store: Arc<dyn ObjectStore>,
         filter: Arc<CompiledSearchFilter>,
         cfg: &SearchConfig,
+        cache: Option<Arc<DiskRangeCache>>,
     ) -> Self {
         let max_reqs = cfg.max_concurrent_requests.clamp(1, 256);
         let cpu_threads = std::thread::available_parallelism()
@@ -3356,6 +3390,7 @@ impl SearchExecCtx {
         Self {
             store,
             filter,
+            cache,
             req_sem: Arc::new(Semaphore::new(max_reqs)),
             max_concurrent_requests: max_reqs,
             cpu_sem: Arc::new(Semaphore::new(cpu_threads)),
@@ -3381,12 +3416,25 @@ impl SearchExecCtx {
     async fn get_object_bytes(
         &self,
         path: &ObjPath,
+        etag_key: Option<&str>,
         est_size: Option<u64>,
+        bytes_read: &mut u64,
         mem_permits: &mut Vec<OwnedSemaphorePermit>,
     ) -> Result<Bytes, String> {
         let pre_reserve = est_size.unwrap_or(64 * 1024);
         if let Some(p) = self.mem_budget.acquire(pre_reserve).await {
             mem_permits.push(p);
+        }
+        if let (Some(cache), Some(et)) = (&self.cache, etag_key) {
+            let c = Arc::clone(cache);
+            let p_str = path.as_ref().to_owned();
+            let et_owned = et.to_owned();
+            if let Ok(Some(hit)) = self
+                .run_cpu(move || c.get(&p_str, &et_owned, 0, u64::MAX))
+                .await
+            {
+                return Ok(hit);
+            }
         }
         let _permit = self
             .req_sem
@@ -3398,36 +3446,74 @@ impl SearchExecCtx {
             .get(path)
             .await
             .map_err(|e| format!("download failed: {e}"))?;
-        res.bytes()
+        let data = res
+            .bytes()
             .await
-            .map_err(|e| format!("read body failed: {e}"))
+            .map_err(|e| format!("read body failed: {e}"))?;
+        *bytes_read = bytes_read.saturating_add(data.len() as u64);
+        if let (Some(cache), Some(et)) = (&self.cache, etag_key) {
+            let c = Arc::clone(cache);
+            let p_str = path.as_ref().to_owned();
+            let et_owned = et.to_owned();
+            let payload = data.clone();
+            let _ = self
+                .run_cpu(move || c.put(&p_str, &et_owned, 0, u64::MAX, &payload))
+                .await;
+        }
+        Ok(data)
     }
 
     async fn get_range_bytes(
         &self,
         path: &ObjPath,
+        etag_key: &str,
         range: Range<u64>,
+        bytes_read: &mut u64,
         mem_permits: &mut Vec<OwnedSemaphorePermit>,
     ) -> Result<Bytes, String> {
         let len = range.end.saturating_sub(range.start);
         if let Some(p) = self.mem_budget.acquire(len).await {
             mem_permits.push(p);
         }
+        if let Some(ref cache) = self.cache {
+            let c = Arc::clone(cache);
+            let p_str = path.as_ref().to_owned();
+            let et = etag_key.to_owned();
+            let (s, e) = (range.start, range.end);
+            if let Ok(Some(hit)) = self.run_cpu(move || c.get(&p_str, &et, s, e)).await {
+                return Ok(hit);
+            }
+        }
         let _permit = self
             .req_sem
             .acquire()
             .await
             .map_err(|_| "request semaphore closed".to_owned())?;
-        self.store
-            .get_range(path, range)
+        let data = self
+            .store
+            .get_range(path, range.clone())
             .await
-            .map_err(|e| format!("range read failed: {e}"))
+            .map_err(|e| format!("range read failed: {e}"))?;
+        *bytes_read = bytes_read.saturating_add(data.len() as u64);
+        if let Some(ref cache) = self.cache {
+            let c = Arc::clone(cache);
+            let p_str = path.as_ref().to_owned();
+            let et = etag_key.to_owned();
+            let (s, e) = (range.start, range.end);
+            let payload = data.clone();
+            let _ = self
+                .run_cpu(move || c.put(&p_str, &et, s, e, &payload))
+                .await;
+        }
+        Ok(data)
     }
 
     async fn get_ranges_bytes(
         &self,
         path: &ObjPath,
+        etag_key: &str,
         ranges: &[Range<u64>],
+        bytes_read: &mut u64,
         mem_permits: &mut Vec<OwnedSemaphorePermit>,
     ) -> Result<Vec<Bytes>, String> {
         let total_len: u64 = ranges
@@ -3437,22 +3523,84 @@ impl SearchExecCtx {
         if let Some(p) = self.mem_budget.acquire(total_len).await {
             mem_permits.push(p);
         }
-        let mut all = Vec::with_capacity(ranges.len());
-        for chunk in ranges.chunks(self.max_concurrent_requests) {
-            let need = u32::try_from(chunk.len()).unwrap_or(1).max(1);
-            let _permit = self
-                .req_sem
-                .acquire_many(need)
-                .await
-                .map_err(|_| "request semaphore closed".to_owned())?;
-            let fetched = self
-                .store
-                .get_ranges(path, chunk)
-                .await
-                .map_err(|e| format!("range read failed: {e}"))?;
-            all.extend(fetched);
+        let mut results: Vec<Option<Bytes>> = vec![None; ranges.len()];
+        let mut missing_indices: Vec<usize> = Vec::new();
+        let mut missing_ranges: Vec<Range<u64>> = Vec::new();
+
+        if let Some(ref cache) = self.cache {
+            let c = Arc::clone(cache);
+            let p_str = path.as_ref().to_owned();
+            let et = etag_key.to_owned();
+            let req_ranges = ranges.to_vec();
+            let hits = self
+                .run_cpu(move || {
+                    req_ranges
+                        .into_iter()
+                        .map(|r| c.get(&p_str, &et, r.start, r.end))
+                        .collect::<Vec<_>>()
+                })
+                .await?;
+            for (idx, hit_opt) in hits.into_iter().enumerate() {
+                if let Some(b) = hit_opt {
+                    results[idx] = Some(b);
+                } else {
+                    missing_indices.push(idx);
+                    missing_ranges.push(ranges[idx].clone());
+                }
+            }
+        } else {
+            missing_indices.extend(0..ranges.len());
+            missing_ranges.extend(ranges.iter().cloned());
         }
-        Ok(all)
+
+        if !missing_ranges.is_empty() {
+            let mut fetched_all = Vec::with_capacity(missing_ranges.len());
+            for chunk in missing_ranges.chunks(self.max_concurrent_requests) {
+                let need = u32::try_from(chunk.len()).unwrap_or(1).max(1);
+                let _permit = self
+                    .req_sem
+                    .acquire_many(need)
+                    .await
+                    .map_err(|_| "request semaphore closed".to_owned())?;
+                let fetched = self
+                    .store
+                    .get_ranges(path, chunk)
+                    .await
+                    .map_err(|e| format!("range read failed: {e}"))?;
+                fetched_all.extend(fetched);
+            }
+            if fetched_all.len() != missing_indices.len() {
+                return Err("range read returned mismatched chunk count".to_owned());
+            }
+            let mut to_cache: Vec<(Range<u64>, Bytes)> = Vec::new();
+            for ((idx, range), data) in missing_indices
+                .into_iter()
+                .zip(missing_ranges)
+                .zip(fetched_all)
+            {
+                *bytes_read = bytes_read.saturating_add(data.len() as u64);
+                if self.cache.is_some() {
+                    to_cache.push((range, data.clone()));
+                }
+                results[idx] = Some(data);
+            }
+            if let Some(ref cache) = self.cache
+                && !to_cache.is_empty()
+            {
+                let c = Arc::clone(cache);
+                let p_str = path.as_ref().to_owned();
+                let et = etag_key.to_owned();
+                let _ = self
+                    .run_cpu(move || {
+                        for (r, d) in to_cache {
+                            c.put(&p_str, &et, r.start, r.end, &d);
+                        }
+                    })
+                    .await;
+            }
+        }
+
+        Ok(results.into_iter().flatten().collect())
     }
 
     async fn run_cpu<F, T>(&self, f: F) -> Result<T, String>
@@ -3474,6 +3622,7 @@ impl SearchExecCtx {
 async fn fetch_missing_ranges(
     ctx: &SearchExecCtx,
     path: &ObjPath,
+    etag_key: &str,
     requested: Vec<Range<u64>>,
     segments: &mut Vec<(u64, Bytes)>,
     bytes_read: &mut u64,
@@ -3487,7 +3636,9 @@ async fn fetch_missing_ranges(
         return Ok(());
     }
     let coalesced = coalesce_ranges(missing, RANGE_COALESCE_GAP_BYTES, segments);
-    let fetched = ctx.get_ranges_bytes(path, &coalesced, mem_permits).await?;
+    let fetched = ctx
+        .get_ranges_bytes(path, etag_key, &coalesced, bytes_read, mem_permits)
+        .await?;
     if fetched.len() != coalesced.len() {
         return Err("range read returned mismatched chunk count".to_owned());
     }
@@ -3499,7 +3650,6 @@ async fn fetch_missing_ranges(
                 data.len()
             ));
         }
-        *bytes_read = bytes_read.saturating_add(data.len() as u64);
         segments.push((range.start, data));
     }
     segments.sort_by_key(|(start, _)| *start);
@@ -3509,6 +3659,7 @@ async fn fetch_missing_ranges(
 async fn fetch_parquet_footer(
     ctx: &SearchExecCtx,
     path: &ObjPath,
+    etag_key: &str,
     file_size: u64,
     bytes_read: &mut u64,
     mem_permits: &mut Vec<OwnedSemaphorePermit>,
@@ -3519,10 +3670,15 @@ async fn fetch_parquet_footer(
     let suffix_len = file_size.min(PARQUET_FOOTER_PREFETCH_BYTES);
     let suffix_start = file_size - suffix_len;
     let tail = ctx
-        .get_range_bytes(path, suffix_start..file_size, mem_permits)
+        .get_range_bytes(
+            path,
+            etag_key,
+            suffix_start..file_size,
+            bytes_read,
+            mem_permits,
+        )
         .await
         .map_err(|e| format!("footer {e}"))?;
-    *bytes_read = bytes_read.saturating_add(tail.len() as u64);
     let expected_tail = usize::try_from(suffix_len).unwrap_or(usize::MAX);
     if tail.len() != expected_tail || tail.len() < 8 {
         return Err("truncated parquet footer suffix".to_owned());
@@ -3550,10 +3706,15 @@ async fn fetch_parquet_footer(
     } else {
         let footer_start = file_size - total_footer;
         let prefix = ctx
-            .get_range_bytes(path, footer_start..suffix_start, mem_permits)
+            .get_range_bytes(
+                path,
+                etag_key,
+                footer_start..suffix_start,
+                bytes_read,
+                mem_permits,
+            )
             .await
             .map_err(|e| format!("footer prefix {e}"))?;
-        *bytes_read = bytes_read.saturating_add(prefix.len() as u64);
         let expected_prefix = usize::try_from(suffix_start - footer_start).unwrap_or(usize::MAX);
         if prefix.len() != expected_prefix {
             return Err("truncated parquet footer prefix".to_owned());
@@ -3646,6 +3807,7 @@ fn bloom_filter_range(col: &ColumnChunkMetaData) -> Option<Range<u64>> {
 async fn filter_rgs_by_bloom_filters(
     ctx: &SearchExecCtx,
     path: &ObjPath,
+    etag_key: &str,
     file_size: u64,
     parquet_meta: &ParquetMetaData,
     schema_kind: ParquetSchemaKind,
@@ -3699,9 +3861,17 @@ async fn filter_rgs_by_bloom_filters(
     }
 
     // If fetching bloom filter bytes fails, fall back conservatively and keep all candidate row groups.
-    if fetch_missing_ranges(ctx, path, bf_ranges, segments, bytes_read, mem_permits)
-        .await
-        .is_err()
+    if fetch_missing_ranges(
+        ctx,
+        path,
+        etag_key,
+        bf_ranges,
+        segments,
+        bytes_read,
+        mem_permits,
+    )
+    .await
+    .is_err()
     {
         return candidate_rgs;
     }
@@ -4533,6 +4703,7 @@ struct SortedHitCandidate {
 
 struct DeferredParquetFile {
     path: ObjPath,
+    etag_key: String,
     source_file: String,
     file_size: u64,
     schema_kind: ParquetSchemaKind,
@@ -4574,6 +4745,7 @@ fn compact_candidates(
 async fn filter_rg_surviving_rows(
     ctx: &SearchExecCtx,
     path: &ObjPath,
+    etag_key: &str,
     file_size: u64,
     arrow_meta: &ArrowReaderMetadata,
     rg_idx: usize,
@@ -4593,7 +4765,16 @@ async fn filter_rg_surviving_rows(
         let (root_indices, ranges) =
             column_ranges_for_names(rg, arrow_schema, &["severity_number"]);
         if !ranges.is_empty() {
-            fetch_missing_ranges(ctx, path, ranges, segments, bytes_read, mem_permits).await?;
+            fetch_missing_ranges(
+                ctx,
+                path,
+                etag_key,
+                ranges,
+                segments,
+                bytes_read,
+                mem_permits,
+            )
+            .await?;
         }
         let meta = arrow_meta.clone();
         let segs = segments.clone();
@@ -4642,7 +4823,16 @@ async fn filter_rg_surviving_rows(
         };
         let (root_indices, ranges) = column_ranges_for_names(rg, arrow_schema, ts_cols);
         if !ranges.is_empty() {
-            fetch_missing_ranges(ctx, path, ranges, segments, bytes_read, mem_permits).await?;
+            fetch_missing_ranges(
+                ctx,
+                path,
+                etag_key,
+                ranges,
+                segments,
+                bytes_read,
+                mem_permits,
+            )
+            .await?;
         }
         let meta = arrow_meta.clone();
         let segs = segments.clone();
@@ -4701,7 +4891,16 @@ async fn filter_rg_surviving_rows(
     if has_service_filter(filter) {
         let (root_indices, ranges) = column_ranges_for_names(rg, arrow_schema, &["service_name"]);
         if !ranges.is_empty() {
-            fetch_missing_ranges(ctx, path, ranges, segments, bytes_read, mem_permits).await?;
+            fetch_missing_ranges(
+                ctx,
+                path,
+                etag_key,
+                ranges,
+                segments,
+                bytes_read,
+                mem_permits,
+            )
+            .await?;
         }
         let meta = arrow_meta.clone();
         let segs = segments.clone();
@@ -4757,7 +4956,16 @@ async fn filter_rg_surviving_rows(
     {
         let (root_indices, ranges) = column_ranges_for_names(rg, arrow_schema, &["trace_id"]);
         if !ranges.is_empty() {
-            fetch_missing_ranges(ctx, path, ranges, segments, bytes_read, mem_permits).await?;
+            fetch_missing_ranges(
+                ctx,
+                path,
+                etag_key,
+                ranges,
+                segments,
+                bytes_read,
+                mem_permits,
+            )
+            .await?;
         }
         let meta = arrow_meta.clone();
         let segs = segments.clone();
@@ -4803,7 +5011,16 @@ async fn filter_rg_surviving_rows(
         };
         let (root_indices, ranges) = column_ranges_for_names(rg, arrow_schema, text_cols);
         if !ranges.is_empty() {
-            fetch_missing_ranges(ctx, path, ranges, segments, bytes_read, mem_permits).await?;
+            fetch_missing_ranges(
+                ctx,
+                path,
+                etag_key,
+                ranges,
+                segments,
+                bytes_read,
+                mem_permits,
+            )
+            .await?;
         }
         let meta = arrow_meta.clone();
         let segs = segments.clone();
@@ -5137,10 +5354,19 @@ async fn scan_parquet_object_concurrent(
     let mut mem_permits: Vec<OwnedSemaphorePermit> = Vec::new();
     let mut bytes_read = 0u64;
 
-    let file_size = match obj.size {
-        Some(sz) => sz,
+    let (file_size, etag_key) = match obj.size {
+        Some(sz) => (sz, obj.etag_cache_key(sz)),
         None => match ctx.head_object(&obj.location).await {
-            Ok(meta) => meta.size,
+            Ok(meta) => {
+                let et = meta.e_tag.filter(|s| !s.is_empty()).unwrap_or_else(|| {
+                    format!(
+                        "lm:{}:sz:{}",
+                        meta.last_modified.timestamp_nanos_opt().unwrap_or(0),
+                        meta.size
+                    )
+                });
+                (meta.size, et)
+            }
             Err(e) => {
                 return FileScanOutcome {
                     file_idx,
@@ -5164,6 +5390,7 @@ async fn scan_parquet_object_concurrent(
     let (parquet_meta, mut segments) = match fetch_parquet_footer(
         &ctx,
         &obj.location,
+        &etag_key,
         file_size,
         &mut bytes_read,
         &mut mem_permits,
@@ -5251,6 +5478,7 @@ async fn scan_parquet_object_concurrent(
         selected_rgs = filter_rgs_by_bloom_filters(
             &ctx,
             &obj.location,
+            &etag_key,
             file_size,
             &parquet_meta,
             schema_kind,
@@ -5302,6 +5530,7 @@ async fn scan_parquet_object_concurrent(
         let surviving_opt = match filter_rg_surviving_rows(
             &ctx,
             &obj.location,
+            &etag_key,
             file_size,
             &arrow_meta,
             rg_idx,
@@ -5333,6 +5562,7 @@ async fn scan_parquet_object_concurrent(
                 && let Err(e) = fetch_missing_ranges(
                     &ctx,
                     &obj.location,
+                    &etag_key,
                     ranges,
                     &mut segments,
                     &mut bytes_read,
@@ -5494,6 +5724,7 @@ async fn scan_parquet_object_concurrent(
         };
         Some(DeferredParquetFile {
             path: obj.location,
+            etag_key,
             source_file: source_file.clone(),
             file_size,
             schema_kind,
@@ -5536,8 +5767,16 @@ async fn scan_ndjson_object_concurrent(
 ) -> FileScanOutcome {
     let source_file = obj.location.as_ref().to_owned();
     let mut mem_permits: Vec<OwnedSemaphorePermit> = Vec::new();
+    let mut bytes_read = 0u64;
+    let etag_opt = obj.size.map(|sz| obj.etag_cache_key(sz));
     let raw = match ctx
-        .get_object_bytes(&obj.location, obj.size, &mut mem_permits)
+        .get_object_bytes(
+            &obj.location,
+            etag_opt.as_deref(),
+            obj.size,
+            &mut bytes_read,
+            &mut mem_permits,
+        )
         .await
     {
         Ok(b) => b,
@@ -5547,7 +5786,7 @@ async fn scan_ndjson_object_concurrent(
                 source_file,
                 pruned: false,
                 scanned: false,
-                bytes_read: 0,
+                bytes_read,
                 rows_scanned: 0,
                 matched_count: 0,
                 errors: vec![e],
@@ -5556,7 +5795,6 @@ async fn scan_ndjson_object_concurrent(
             };
         }
     };
-    let bytes_read = raw.len() as u64;
     let f = Arc::clone(&ctx.filter);
     let sf = source_file.clone();
     let keep_hits = if ctx.hit_sort.is_none() && ctx.hits_satisfied.load(Ordering::Acquire) {
@@ -5844,6 +6082,7 @@ async fn materialize_parquet_rg_hits(
         && let Err(e) = fetch_missing_ranges(
             ctx,
             &df.path,
+            &df.etag_key,
             ranges,
             &mut df.segments,
             &mut read_bytes,
@@ -6089,6 +6328,7 @@ async fn resolve_sorted_candidates(
             && let Err(e) = fetch_missing_ranges(
                 ctx,
                 &df.path,
+                &df.etag_key,
                 ranges,
                 &mut df.segments,
                 &mut read_bytes,
@@ -6145,12 +6385,13 @@ async fn run_concurrent_search_over_objects(
     objects: Vec<CandidateObject>,
     filter: Arc<CompiledSearchFilter>,
     cfg: &SearchConfig,
+    cache: Option<Arc<DiskRangeCache>>,
     acc: &mut SearchAccumulator,
 ) {
     if objects.is_empty() {
         return;
     }
-    let ctx = Arc::new(SearchExecCtx::new(store, filter, cfg));
+    let ctx = Arc::new(SearchExecCtx::new(store, filter, cfg, cache));
     let mut deferred_files: Vec<DeferredParquetFile> = Vec::new();
     let mut sorted_candidates: Vec<SortedHitCandidate> = Vec::new();
     let mut sort_seq = 0u64;
@@ -6213,6 +6454,7 @@ async fn execute_search_with_store_and_config(
     store: Arc<dyn ObjectStore>,
     prefix: &str,
     cfg: &SearchConfig,
+    cache: Option<Arc<DiskRangeCache>>,
 ) -> Result<SearchReport, String> {
     let filter = Arc::new(CompiledSearchFilter::from_req(req)?);
     let started = Instant::now();
@@ -6239,7 +6481,8 @@ async fn execute_search_with_store_and_config(
         acc.report.truncated = true;
     }
 
-    run_concurrent_search_over_objects(store, objects, Arc::clone(&filter), cfg, &mut acc).await;
+    run_concurrent_search_over_objects(store, objects, Arc::clone(&filter), cfg, cache, &mut acc)
+        .await;
     Ok(acc.finish(filter.top_k, started))
 }
 
@@ -6247,6 +6490,7 @@ async fn execute_search_with_store_and_config(
 async fn execute_search_inner(
     req: &SearchRequest,
     cfg: &SearchConfig,
+    cache: Option<Arc<DiskRangeCache>>,
 ) -> Result<SearchReport, String> {
     let filter = Arc::new(CompiledSearchFilter::from_req(req)?);
     let started = Instant::now();
@@ -6295,6 +6539,7 @@ async fn execute_search_inner(
                     vec![obj],
                     Arc::clone(&filter),
                     cfg,
+                    cache,
                     &mut acc,
                 )
                 .await;
@@ -6312,7 +6557,7 @@ async fn execute_search_inner(
     }
 
     let (store, prefix) = open_search_store(req)?;
-    execute_search_with_store_and_config(req, store, &prefix, cfg).await
+    execute_search_with_store_and_config(req, store, &prefix, cfg, cache).await
 }
 
 #[cfg(test)]
@@ -10520,6 +10765,7 @@ mod tests {
         let cfg_capped = SearchConfig {
             max_concurrent_requests: 2,
             memory_budget: crate::config::ByteSize::bytes(64 * 1024), // 64 KiB tight budget!
+            ..Default::default()
         };
         for req in &queries {
             let conc = execute_search_with_store_and_config(
@@ -10527,6 +10773,7 @@ mod tests {
                 Arc::clone(&delay_store),
                 "",
                 &cfg_capped,
+                None,
             )
             .await
             .unwrap();
@@ -10554,12 +10801,18 @@ mod tests {
         let cfg_tight = SearchConfig {
             max_concurrent_requests: 8,
             memory_budget: crate::config::ByteSize::bytes(64 * 1024),
+            ..Default::default()
         };
         for req in &queries {
-            let conc =
-                execute_search_with_store_and_config(req, Arc::clone(&fast_store), "", &cfg_tight)
-                    .await
-                    .unwrap();
+            let conc = execute_search_with_store_and_config(
+                req,
+                Arc::clone(&fast_store),
+                "",
+                &cfg_tight,
+                None,
+            )
+            .await
+            .unwrap();
             let seq = execute_search_sequential_ref(req).await.unwrap();
             assert_eq!(
                 normalize_report_for_parity(conc).to_json(),
@@ -10781,5 +11034,146 @@ mod tests {
         }
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    #[allow(clippy::too_many_lines)]
+    async fn local_disk_cache_warm_hits_etag_invalidation_restart_and_concurrency() {
+        let dir = fresh_temp_dir("step4-cache-data");
+        let cache_dir = fresh_temp_dir("step4-cache-store");
+        let base_ns: u64 = 1_736_935_200_000_000_000;
+
+        let tap_cfg = ColdTapConfig {
+            enabled: true,
+            destination: format!("file://{}", dir.display()),
+            max_rows: 10,
+            node_id: "cnode".to_owned(),
+            ..Default::default()
+        };
+        let (handle, worker) = spawn_cold_tap(tap_cfg).unwrap();
+        for f in 0..4usize {
+            for r in 0..10usize {
+                let body = if f == 2 && r == 5 {
+                    "cached_rare_needle_v1"
+                } else {
+                    "routine log message"
+                };
+                assert!(handle.try_enqueue_logs(build_otlp_log_wire_with_trace(
+                    b"cache-svc",
+                    base_ns + (f * 100 + r) as u64 * 1_000_000,
+                    17,
+                    b"ERROR",
+                    body.as_bytes(),
+                    &[u8::try_from(f + 1).unwrap(); 16],
+                    &[1, 2, 3, 4, 5, 6, 7, 8],
+                    &[(b"ver", b"1")],
+                )));
+            }
+        }
+        drop(handle);
+        worker.await.unwrap();
+
+        let search_cfg = SearchConfig {
+            cache_dir: cache_dir.display().to_string(),
+            cache_max_bytes: crate::config::ByteSize::bytes(16 * 1024 * 1024),
+            ..Default::default()
+        };
+        let req = SearchRequest {
+            source: format!("file://{}", dir.display()),
+            signal: "logs".to_owned(),
+            body_regex: "cached_rare_needle_v1".to_owned(),
+            ..Default::default()
+        };
+
+        // 1. Cold cache run reads from backing store and populates NVMe disk cache.
+        let cold = execute_search_with_config(&req, &search_cfg, None)
+            .await
+            .unwrap();
+        let seq = execute_search_sequential_ref(&req).await.unwrap();
+        assert_eq!(cold.rows_matched, 1);
+        assert!(cold.bytes_read > 0);
+        assert_eq!(
+            normalize_report_for_parity(cold).to_json(),
+            normalize_report_for_parity(seq.clone()).to_json()
+        );
+
+        // 2. Warm cache run (fresh DiskRangeCache::open simulating restart!) reads 0 upstream bytes.
+        let warm = execute_search_with_config(&req, &search_cfg, None)
+            .await
+            .unwrap();
+        assert_eq!(warm.rows_matched, 1);
+        assert_eq!(warm.bytes_read, 0, "warm cache must serve 0 upstream bytes");
+        assert_eq!(
+            normalize_report_for_parity(warm).to_json(),
+            normalize_report_for_parity(seq.clone()).to_json()
+        );
+
+        // 3. Concurrent searches sharing the same cache_dir all succeed with identical results.
+        let mut tasks = Vec::new();
+        for _ in 0..6 {
+            let r = req.clone();
+            let c = search_cfg.clone();
+            tasks.push(tokio::spawn(async move {
+                execute_search_with_config(&r, &c, None).await.unwrap()
+            }));
+        }
+        for t in tasks {
+            let rep = t.await.unwrap();
+            assert_eq!(rep.rows_matched, 1);
+            assert_eq!(
+                normalize_report_for_parity(rep).to_json(),
+                normalize_report_for_parity(seq.clone()).to_json()
+            );
+        }
+
+        // 4. Overwriting a Parquet file changes its ETag/mtime/size -> cache MUST invalidate cleanly!
+        let mut target_pq = None;
+        let mut stack = vec![dir.clone()];
+        while let Some(cur) = stack.pop() {
+            for ent in std::fs::read_dir(cur).unwrap().flatten() {
+                let p = ent.path();
+                if p.is_dir() {
+                    stack.push(p);
+                } else if p.extension().and_then(|e| e.to_str()) == Some("parquet") {
+                    target_pq = Some(p);
+                    break;
+                }
+            }
+        }
+        let target_pq = target_pq.unwrap();
+        let mut batcher = LogArrowBatcher::new(8, 65_536, Duration::from_secs(10));
+        let now = Instant::now();
+        let wire = build_otlp_log_wire_with_trace(
+            b"cache-svc",
+            base_ns + 999_000_000,
+            17,
+            b"ERROR",
+            b"cached_rare_needle_v2_updated",
+            &[0x99; 16],
+            &[9; 8],
+            &[],
+        );
+        let _ = crate::wire::scan_export_logs_request(&wire, |l| batcher.push_log(&l, now));
+        let fb = batcher.finish_batch(base_ns).unwrap().unwrap();
+        let new_pq = crate::cold::encode_parquet_zstd(&fb.batch, 3).unwrap();
+        std::fs::write(&target_pq, &new_pq).unwrap();
+
+        let req_v2 = SearchRequest {
+            source: format!("file://{}", dir.display()),
+            signal: "logs".to_owned(),
+            body_regex: "cached_rare_needle_v2_updated".to_owned(),
+            ..Default::default()
+        };
+        let rep_v2 = execute_search_with_config(&req_v2, &search_cfg, None)
+            .await
+            .unwrap();
+        assert_eq!(rep_v2.rows_matched, 1);
+        assert!(
+            rep_v2.bytes_read > 0,
+            "updated ETag must bypass stale cache"
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
+        let _ = std::fs::remove_dir_all(&cache_dir);
     }
 }

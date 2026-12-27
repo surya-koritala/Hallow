@@ -645,6 +645,16 @@
           "$ref": "#/$defs/ByteSize",
           "default": "128MiB",
           "description": "Fixed memory budget shared across concurrent file reads and scan buffers (64KiB..=16GiB)."
+        },
+        "cache_dir": {
+          "type": "string",
+          "default": "",
+          "description": "Optional local disk directory for LRU-cached archive byte ranges (0600 permissions; empty disables caching)."
+        },
+        "cache_max_bytes": {
+          "$ref": "#/$defs/ByteSize",
+          "default": "1GiB",
+          "description": "Maximum local disk bytes used by search.cache_dir (64KiB..=1TiB)."
         }
       }
     },

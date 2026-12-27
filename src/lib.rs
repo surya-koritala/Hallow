@@ -32,6 +32,7 @@ pub mod pipeline_test;
 pub mod red;
 pub mod replay;
 pub mod search;
+pub mod search_cache;
 pub mod search_index;
 pub mod server;
 pub mod sources;
@@ -254,6 +255,12 @@ struct SearchCliArgs {
     /// Fixed memory budget for concurrent file reads/scans (e.g. `128MiB`).
     #[arg(long, default_value = "128MiB")]
     memory_budget: String,
+    /// Optional local disk cache directory for cached object byte ranges (off when empty).
+    #[arg(long, default_value = "")]
+    cache_dir: String,
+    /// Maximum disk usage for `--cache-dir` (e.g. `1GiB`).
+    #[arg(long, default_value = "1GiB")]
+    cache_max_bytes: String,
     /// Emit machine-readable JSON instead of tabular text.
     #[arg(long)]
     json: bool,
@@ -618,9 +625,18 @@ fn run_search_cli<W: Write, E: Write>(
             return ExitCode::from(2);
         }
     };
+    let cache_max_bytes = match config::ByteSize::parse(&args.cache_max_bytes) {
+        Ok(b) => b,
+        Err(err) => {
+            let _ = writeln!(stderr, "invalid --cache-max-bytes: {err}");
+            return ExitCode::from(2);
+        }
+    };
     let search_cfg = config::SearchConfig {
         max_concurrent_requests: args.max_concurrent_requests.clamp(1, 256),
         memory_budget,
+        cache_dir: args.cache_dir,
+        cache_max_bytes,
     };
     let Ok(rt) = tokio::runtime::Builder::new_multi_thread()
         .enable_all()
