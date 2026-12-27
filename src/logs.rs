@@ -1156,6 +1156,7 @@ mod tests {
             max_children_per_node: 16,
             passthrough_severity_min: 0,
             batch_max_records: 128,
+            ..Default::default()
         };
         let mut folder = DrainLogFolder::new(&cfg);
         let mut emitted_immediate = 0u64;
@@ -1220,6 +1221,7 @@ mod tests {
             max_children_per_node: 8,
             passthrough_severity_min: 21, // FATAL bypasses folding
             batch_max_records: 64,
+            ..Default::default()
         };
         let mut folder = DrainLogFolder::new(&cfg);
         let mut total_emitted = 0u64;
@@ -1286,6 +1288,7 @@ mod tests {
             max_children_per_node: 2,
             passthrough_severity_min: 0,
             batch_max_records: 1,
+            ..Default::default()
         };
         let mut folder = DrainLogFolder::new(&cfg);
         let mut summaries = 0u64;
@@ -1343,6 +1346,7 @@ mod tests {
             max_children_per_node: 2,
             passthrough_severity_min: 0,
             batch_max_records: 8,
+            ..Default::default()
         };
         let mut capped = DrainLogFolder::new(&high_sim_cfg);
         let mut evict_summaries = 0u64;

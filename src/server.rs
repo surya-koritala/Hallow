@@ -1035,6 +1035,7 @@ impl ConfigReloader {
         merged.logs.similarity_threshold = parsed.logs.similarity_threshold;
         merged.logs.max_children_per_node = parsed.logs.max_children_per_node;
         merged.logs.passthrough_severity_min = parsed.logs.passthrough_severity_min;
+        merged.logs.direct_path = parsed.logs.direct_path;
         merged.pii = parsed.pii;
         merged.lookups = parsed.lookups;
         merged.pipelines = parsed.pipelines;
@@ -1104,6 +1105,7 @@ impl ConfigReloader {
             merged.logs.similarity_threshold = parsed.logs.similarity_threshold;
             merged.logs.max_children_per_node = parsed.logs.max_children_per_node;
             merged.logs.passthrough_severity_min = parsed.logs.passthrough_severity_min;
+            merged.logs.direct_path = parsed.logs.direct_path;
         }
         if table.contains_key("pii") {
             merged.pii = parsed.pii;

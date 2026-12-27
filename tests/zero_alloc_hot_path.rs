@@ -198,6 +198,7 @@ fn phase_3_drain_log_folder_steady_state() {
         max_children_per_node: 16,
         passthrough_severity_min: 0,
         batch_max_records: 128,
+        ..Default::default()
     };
     let mut folder = DrainLogFolder::new(&cfg);
 

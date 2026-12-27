@@ -13,6 +13,7 @@ pub mod cold;
 pub mod config;
 pub mod control;
 pub mod destinations;
+pub mod direct_path;
 pub mod doctor;
 pub mod exporter;
 pub mod expr;

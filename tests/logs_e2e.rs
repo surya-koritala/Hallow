@@ -274,6 +274,7 @@ async fn live_dual_path_log_storm_folds_hot_99pct_and_archives_100pct_cold_parqu
             max_children_per_node: 32,
             passthrough_severity_min: 0,
             batch_max_records: 256,
+            ..Default::default()
         },
         ..Default::default()
     };
