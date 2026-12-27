@@ -737,7 +737,7 @@
         "direct_path": {
           "type": "boolean",
           "default": true,
-          "description": "Read, mask and write each log once when every active feature supports it. The output is the same. It is used when logs.enabled, hot_export and cold_tap are off, there are no pipelines or custom masking rules, and logs go to webhook, splunk_hec or clickhouse (json_each_row) destinations."
+          "description": "Read, mask and write each log once when every active feature supports it. The output is the same. It is used when logs.enabled, hot_export and cold_tap are off, there are no pipelines or custom masking rules, and logs go to webhook, splunk_hec or clickhouse (json_each_row or row_binary) destinations."
         }
       }
     },

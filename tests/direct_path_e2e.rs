@@ -9,6 +9,7 @@ use hallow::destinations::{
 use hallow::pii::PiiConfig;
 use hallow::server;
 use hallow::sources::{HttpIntakeConfig, OtlpLogBatchEncoder, SyslogSourceConfig};
+use hallow::stateful::decode_clickhouse_row_binary;
 use http::{Method, Request, Response, StatusCode};
 use http_body_util::{BodyExt, Full};
 use hyper::body::Incoming;
@@ -240,8 +241,22 @@ fn strip_splunk_event_id(line: &str) -> String {
     line.to_owned()
 }
 
+/// The rows that a `ClickHouse` destination sent, as text.
+fn parse_clickhouse_rows(batches: &[(String, Vec<u8>)], format: &str) -> Vec<String> {
+    if format != "row_binary" {
+        return parse_ndjson_lines(batches);
+    }
+    let rows = |(uri, raw): &(String, Vec<u8>)| {
+        assert!(uri.ends_with("FORMAT+RowBinary"), "{uri}");
+        decode_clickhouse_row_binary(raw).unwrap()
+    };
+    let rows = batches.iter().flat_map(rows);
+    rows.map(|row| format!("{row:?}")).collect()
+}
+
 async fn run_syslog_stream_scenario(
     direct_path: bool,
+    clickhouse_format: &str,
 ) -> (Vec<String>, Vec<String>, Vec<String>, u64) {
     let wh_sink = MockHttpSink::start().await;
     let ch_sink = MockHttpSink::start().await;
@@ -262,6 +277,7 @@ async fn run_syslog_stream_scenario(
                 name: "ch".to_owned(),
                 kind: DestinationKind::Clickhouse,
                 endpoint: format!("http://{}", ch_sink.addr),
+                format: clickhouse_format.to_owned(),
                 signals: vec!["logs".to_owned()],
                 batch_max_rows: 1,
                 ..Default::default()
@@ -324,7 +340,7 @@ async fn run_syslog_stream_scenario(
     let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
     while tokio::time::Instant::now() < deadline {
         let wh_n = parse_webhook_records(&wh_sink.take_bodies()).len();
-        let ch_n = parse_ndjson_lines(&ch_sink.take_bodies()).len();
+        let ch_n = parse_clickhouse_rows(&ch_sink.take_bodies(), clickhouse_format).len();
         let hec_n = parse_ndjson_lines(&hec_sink.take_bodies()).len();
         if wh_n >= 5 && ch_n >= 5 && hec_n >= 5 {
             break;
@@ -336,7 +352,7 @@ async fn run_syslog_stream_scenario(
     running.shutdown().await;
 
     let wh_recs = parse_webhook_records(&wh_sink.take_bodies());
-    let ch_recs = parse_ndjson_lines(&ch_sink.take_bodies());
+    let ch_recs = parse_clickhouse_rows(&ch_sink.take_bodies(), clickhouse_format);
     let hec_recs: Vec<String> = parse_ndjson_lines(&hec_sink.take_bodies())
         .into_iter()
         .map(|l| strip_splunk_event_id(&l))
@@ -349,26 +365,28 @@ async fn run_syslog_stream_scenario(
 
 #[tokio::test]
 async fn live_direct_and_standard_paths_produce_identical_output_across_sinks() {
-    let (mut dir_webhook, mut dir_clickhouse, mut dir_splunk, dir_recv) =
-        run_syslog_stream_scenario(true).await;
-    let (mut std_webhook, mut std_clickhouse, mut std_splunk, std_recv) =
-        run_syslog_stream_scenario(false).await;
+    for format in ["json_each_row", "row_binary"] {
+        let (mut dir_webhook, mut dir_clickhouse, mut dir_splunk, dir_recv) =
+            run_syslog_stream_scenario(true, format).await;
+        let (mut std_webhook, mut std_clickhouse, mut std_splunk, std_recv) =
+            run_syslog_stream_scenario(false, format).await;
 
-    assert_eq!(dir_recv, 5);
-    assert_eq!(std_recv, 5);
-    dir_webhook.sort();
-    std_webhook.sort();
-    dir_clickhouse.sort();
-    std_clickhouse.sort();
-    dir_splunk.sort();
-    std_splunk.sort();
+        assert_eq!(dir_recv, 5);
+        assert_eq!(std_recv, 5);
+        dir_webhook.sort();
+        std_webhook.sort();
+        dir_clickhouse.sort();
+        std_clickhouse.sort();
+        dir_splunk.sort();
+        std_splunk.sort();
 
-    assert_eq!(dir_webhook, std_webhook, "webhook JSON mismatch");
-    assert_eq!(
-        dir_clickhouse, std_clickhouse,
-        "clickhouse JSONEachRow mismatch"
-    );
-    assert_eq!(dir_splunk, std_splunk, "splunk HEC mismatch");
+        assert_eq!(dir_webhook, std_webhook, "webhook JSON mismatch");
+        assert_eq!(
+            dir_clickhouse, std_clickhouse,
+            "clickhouse {format} mismatch"
+        );
+        assert_eq!(dir_splunk, std_splunk, "splunk HEC mismatch");
+    }
 }
 
 #[tokio::test]

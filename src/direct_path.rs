@@ -75,7 +75,7 @@
 //! - **Destination routing & encoding**: `destinations.enabled`, `destinations.routes`
 //!   (`match_signal`, `match_service`, `targets`, `pool_mode`, `final_route`), and per-destination
 //!   `kind`, `enabled`, `endpoint`, `signals`, `compression`, `format` (`ClickHouse` `json_each_row`
-//!   vs `row_binary`/`arrow_stream`), `index` (Splunk HEC static or `${service}`/`${severity}`
+//!   or `row_binary` vs `arrow_stream`), `index` (Splunk HEC static or `${service}`/`${severity}`
 //!   template), `database`, `table` (`ClickHouse` static or template), `weight`, `failover_to`,
 //!   `batch_max_rows`, `batch_max_bytes`, `batch_max_wait_ms`, `max_queue_bytes`, `queue_capacity`,
 //!   `on_backpressure`, `wal_mode`, `wal_dir`, `dlq_uri`, `quarantine_dir`, `max_retries`,
@@ -84,9 +84,7 @@
 use crate::byte_marks::{AT_SIGN, ByteMarks, SEPARATOR, SPECIAL};
 use crate::config::HallowConfig;
 use crate::control::preview::LiveCaptureHub;
-use crate::destinations::http_sinks::{
-    EncodedHttpBatch, append_path_if_missing, stable_splunk_event_id,
-};
+use crate::destinations::http_sinks::{EncodedHttpBatch, append_path_if_missing, splunk_event_id};
 use crate::destinations::router::next_batch_uid;
 use crate::destinations::{
     DestSignal, DestinationConfig, DestinationKind, DestinationRouter, compress_outbound,
@@ -95,7 +93,10 @@ use crate::destinations::{
 use crate::pii::{MaskOut, PiiCache, PiiFirewall, RedactOutcome};
 use crate::server::RuntimeMetrics;
 use crate::sources::{decompress_http_body, mini_json, unix_now_ns};
-use crate::wire::{peek_first_resource_service_name, scan_export_logs_request};
+use crate::stateful::encode_ch_string;
+use crate::wire::{
+    encode_varint, peek_first_resource_service_name, read_varint, scan_export_logs_request,
+};
 use bytes::Bytes;
 use memchr::{memchr, memchr2, memchr3};
 use std::borrow::Cow;
@@ -306,7 +307,9 @@ pub fn is_supported_direct_destination(d: &DestinationConfig) -> bool {
         DestinationKind::Webhook | DestinationKind::SplunkHec => true,
         DestinationKind::Clickhouse => {
             let fmt = d.format.trim();
-            fmt.is_empty() || fmt.eq_ignore_ascii_case("json_each_row")
+            ["", "json_each_row", "row_binary"]
+                .iter()
+                .any(|known| fmt.eq_ignore_ascii_case(known))
         }
         _ => false,
     }
@@ -417,6 +420,7 @@ pub fn service_matches(pattern: &str, service: &str) -> bool {
 pub enum DirectDestFormat {
     WebhookJson,
     ClickhouseJsonEachRow,
+    ClickhouseRowBinary,
     SplunkHec,
 }
 
@@ -446,6 +450,8 @@ impl DirectDestTarget {
                 let fmt = cfg.format.trim();
                 if fmt.is_empty() || fmt.eq_ignore_ascii_case("json_each_row") {
                     DirectDestFormat::ClickhouseJsonEachRow
+                } else if fmt.eq_ignore_ascii_case("row_binary") {
+                    DirectDestFormat::ClickhouseRowBinary
                 } else {
                     return None;
                 }
@@ -491,7 +497,7 @@ impl DirectDestTarget {
             cfg.table.trim().to_owned()
         };
         let endpoint_has_query = endpoint_base.contains("query=");
-        let table_has_template = format == DirectDestFormat::ClickhouseJsonEachRow
+        let table_has_template = cfg.kind == DestinationKind::Clickhouse
             && !endpoint_has_query
             && crate::expr::has_template_vars(&raw_table);
         let static_uri = match format {
@@ -499,12 +505,13 @@ impl DirectDestTarget {
             DirectDestFormat::SplunkHec => {
                 append_path_if_missing(&cfg.endpoint, "/services/collector/event")
             }
-            DirectDestFormat::ClickhouseJsonEachRow => {
+            DirectDestFormat::ClickhouseJsonEachRow | DirectDestFormat::ClickhouseRowBinary => {
                 if endpoint_has_query {
                     endpoint_base.clone()
                 } else {
+                    let format = clickhouse_format_name(format);
                     format!(
-                        "{endpoint_base}/?database={database}&query=INSERT+INTO+{raw_table}+FORMAT+JSONEachRow"
+                        "{endpoint_base}/?database={database}&query=INSERT+INTO+{raw_table}+FORMAT+{format}"
                     )
                 }
             }
@@ -544,9 +551,19 @@ impl DirectDestTarget {
             "hallow_logs",
         );
         format!(
-            "{}/?database={}&query=INSERT+INTO+{tbl}+FORMAT+JSONEachRow",
-            self.endpoint_base, self.database
+            "{}/?database={}&query=INSERT+INTO+{tbl}+FORMAT+{}",
+            self.endpoint_base,
+            self.database,
+            clickhouse_format_name(self.format)
         )
+    }
+}
+
+fn clickhouse_format_name(format: DirectDestFormat) -> &'static str {
+    if format == DirectDestFormat::ClickhouseRowBinary {
+        "RowBinary"
+    } else {
+        "JSONEachRow"
     }
 }
 
@@ -1566,22 +1583,32 @@ fn push_json_part(out: &mut Vec<u8>, body: LogText<'_>, part: Range<usize>) {
     out.extend_from_slice(&body.text[from..part.end]);
 }
 
-/// Writes masked text straight into an open JSON string. Everything masked is ASCII, so cutting
-/// the text there never splits a character.
-struct JsonBody<'a> {
+/// Append `body.text[part]` to an open JSON string, or as it is.
+#[inline]
+fn push_part<const JSON: bool>(out: &mut Vec<u8>, body: LogText<'_>, part: Range<usize>) {
+    if JSON {
+        push_json_part(out, body, part);
+    } else {
+        out.extend_from_slice(utf8_lossy(&body.text[part]).as_bytes());
+    }
+}
+
+/// Writes masked text straight into the row, inside an open JSON string or as it is. Everything
+/// masked is ASCII, so cutting the text there never splits a character.
+struct MaskedBody<'a, const JSON: bool> {
     out: &'a mut Vec<u8>,
     body: LogText<'a>,
 }
 
-impl MaskOut for JsonBody<'_> {
+impl<const JSON: bool> MaskOut for MaskedBody<'_, JSON> {
     fn begin(&mut self) {}
     fn keep(&mut self, _input: &[u8], part: Range<usize>) {
-        push_json_part(self.out, self.body, part);
+        push_part::<JSON>(self.out, self.body, part);
     }
     fn mask(&mut self, plain: bool, write: impl FnOnce(&mut Vec<u8>)) {
         let start = self.out.len();
         write(self.out);
-        if !plain && !is_plain_json_text(&self.out[start..]) {
+        if JSON && !plain && !is_plain_json_text(&self.out[start..]) {
             let token = self.out.split_off(start);
             push_json_text(self.out, &token);
         }
@@ -1601,6 +1628,51 @@ impl MaskOut for JsonBody<'_> {
 enum RowBody<'a, 'c> {
     Text(LogText<'a>),
     Mask(LogText<'a>, &'c PiiFirewall, &'c mut PiiCache),
+}
+
+impl RowBody<'_, '_> {
+    #[inline]
+    fn write<const JSON: bool>(self, out: &mut Vec<u8>) {
+        let start = out.len();
+        let body = match self {
+            Self::Text(body) => body,
+            Self::Mask(body, pii, cache) => {
+                let mut masked = MaskedBody::<JSON> {
+                    out: &mut *out,
+                    body,
+                };
+                match pii.mask_body(body.text, cache, &mut masked) {
+                    RedactOutcome::Clean(_) => body,
+                    RedactOutcome::Redacted { .. } => return,
+                    RedactOutcome::DropField => return out.truncate(start),
+                }
+            }
+        };
+        push_part::<JSON>(out, body, 0..body.text.len());
+    }
+
+    /// Append the body as a `RowBinary` string: its length, then the text.
+    #[inline]
+    fn write_binary(self, out: &mut Vec<u8>) {
+        let (Self::Text(body) | Self::Mask(body, ..)) = &self;
+        let (start, likely) = (out.len(), body.text.len());
+        encode_varint(likely as u64, out);
+        let text = out.len();
+        self.write::<false>(out);
+        let end = out.len();
+        if end - text == likely {
+            return;
+        }
+        // Masking changed the length: put the right one in front.
+        encode_varint((end - text) as u64, out);
+        if out.len() - end == text - start {
+            out.copy_within(end.., start);
+            out.truncate(end);
+        } else {
+            let right = out.split_off(end);
+            out.splice(start..text, right);
+        }
+    }
 }
 
 /// `a == b`, without a call for the short names that most logs have.
@@ -1664,6 +1736,35 @@ fn push_row_start(out: &mut Vec<u8>, lead: Option<u8>, ts_ns: u64) {
     }
 }
 
+/// Append a time in seconds with three decimals: the text that `{:.3}` gives for it as `f64`.
+#[inline]
+fn push_seconds(out: &mut Vec<u8>, ts_ns: u64) {
+    #[allow(clippy::cast_precision_loss)]
+    let secs = (ts_ns as f64) / 1_000_000_000.0;
+    // With ten digits before the point, `secs` is `mantissa >> shift`.
+    if (1e9..9e9).contains(&secs) {
+        let bits = secs.to_bits();
+        let mantissa = (bits & (u64::MAX >> 12)) | (1 << 52);
+        let shift = 1075 - (bits >> 52);
+        let (thousandths, rest) = (
+            (mantissa * 1000) >> shift,
+            (mantissa * 1000) & !(u64::MAX << shift),
+        );
+        let half = 1 << (shift - 1);
+        if rest != half {
+            let rounded = thousandths + u64::from(rest > half);
+            let mut text = *b"0000000000.000";
+            let end = eight_digits(rounded % 100_000);
+            text[..8].copy_from_slice(&eight_digits(rounded / 100_000));
+            text[8..10].copy_from_slice(&end[3..5]);
+            text[11..].copy_from_slice(&end[5..]);
+            out.extend_from_slice(&text);
+            return;
+        }
+    }
+    let _ = write!(out, "{secs:.3}");
+}
+
 // ============================================================================
 // Direct Per-Destination Batch Session
 // ============================================================================
@@ -1683,9 +1784,9 @@ struct RowMiddle {
     service: Vec<u8>,
     severity_text: Vec<u8>,
     severity_number: u8,
-    /// The encoded text, filled up to at least 64 bytes.
-    json: Vec<u8>,
-    /// Bytes of `json` that belong to the row.
+    /// The encoded part, filled up to at least 64 bytes.
+    encoded: Vec<u8>,
+    /// Bytes of `encoded` that belong to the row.
     len: usize,
 }
 
@@ -1694,9 +1795,9 @@ impl RowMiddle {
     #[inline]
     fn write(&self, out: &mut Vec<u8>) {
         let end = out.len() + self.len;
-        match self.json.first_chunk::<64>() {
+        match self.encoded.first_chunk::<64>() {
             Some(block) if self.len <= 64 => out.extend_from_slice(block),
-            _ => out.extend_from_slice(&self.json),
+            _ => out.extend_from_slice(&self.encoded),
         }
         out.truncate(end);
     }
@@ -1783,7 +1884,7 @@ impl DirectDestBuffer {
             .wrapping_add(usize::from(sev_num))
             % ROW_MIDDLES;
         let m = &mut self.middles[slot];
-        if m.json.is_empty()
+        if m.encoded.is_empty()
             || m.severity_number != sev_num
             || !same_name(&m.service, svc)
             || !same_name(&m.severity_text, sev_text)
@@ -1801,13 +1902,13 @@ impl DirectDestBuffer {
         sev_text: &[u8],
         svc: &[u8],
     ) {
-        m.json.clear();
+        m.encoded.clear();
         m.service.clear();
         m.severity_text.clear();
         m.service.extend_from_slice(svc);
         m.severity_text.extend_from_slice(sev_text);
         m.severity_number = sev_num;
-        let out = &mut m.json;
+        let out = &mut m.encoded;
         match target.format {
             DirectDestFormat::WebhookJson => {
                 out.extend_from_slice(b",\"service\":");
@@ -1824,6 +1925,11 @@ impl DirectDestBuffer {
                 out.extend_from_slice(b",\"service\":");
                 push_json_bytes_lossy(out, svc);
                 out.extend_from_slice(b",\"body\":\"");
+            }
+            DirectDestFormat::ClickhouseRowBinary => {
+                out.push(sev_num);
+                encode_ch_string(&utf8_lossy(sev_text), out);
+                encode_ch_string(&utf8_lossy(svc), out);
             }
             DirectDestFormat::SplunkHec => {
                 out.extend_from_slice(b",\"source\":");
@@ -1882,50 +1988,42 @@ impl DirectDestBuffer {
                 push_row_start(buf, Some(if row_id == 0 { b'[' } else { b',' }), ts_ns);
             }
             DirectDestFormat::ClickhouseJsonEachRow => push_row_start(buf, None, ts_ns),
+            DirectDestFormat::ClickhouseRowBinary => buf.extend_from_slice(&ts_ns.to_le_bytes()),
             DirectDestFormat::SplunkHec => {
-                #[allow(clippy::cast_precision_loss)]
-                let time_sec = (ts_ns as f64) / 1_000_000_000.0;
-                let _ = write!(buf, "{{\"time\":{time_sec:.3}");
+                buf.extend_from_slice(b"{\"time\":");
+                push_seconds(buf, ts_ns);
             }
         }
         self.middles[middle].write(buf);
         if target.format == DirectDestFormat::SplunkHec {
             // Always finished text here, so the id is made from what is sent.
-            let event_id: Cow<'_, str> = match (explicit_event_id, &body) {
-                (Some(id), _) => Cow::Borrowed(id),
-                (None, RowBody::Text(text) | RowBody::Mask(text, ..)) => {
-                    Cow::Owned(stable_splunk_event_id(
-                        self.batch_uid,
-                        row_id,
-                        ts_ns,
-                        sev_num,
-                        &utf8_lossy(svc),
-                        &utf8_lossy(text.text),
-                    ))
-                }
-            };
-            push_json_bytes_lossy(buf, event_id.as_bytes());
+            if let Some(id) = explicit_event_id {
+                push_json_bytes_lossy(buf, id.as_bytes());
+            } else {
+                let (RowBody::Text(text) | RowBody::Mask(text, ..)) = &body;
+                buf.push(b'"');
+                buf.extend_from_slice(&splunk_event_id(
+                    self.batch_uid,
+                    row_id,
+                    ts_ns,
+                    sev_num,
+                    &utf8_lossy(svc),
+                    &utf8_lossy(text.text),
+                ));
+                buf.push(b'"');
+            }
             buf.extend_from_slice(b"},\"event\":\"");
         }
-        match body {
-            RowBody::Text(body) => push_json_part(buf, body, 0..body.text.len()),
-            RowBody::Mask(body, pii, cache) => {
-                let start = buf.len();
-                let mut out = JsonBody {
-                    out: &mut *buf,
-                    body,
-                };
-                match pii.mask_body(body.text, cache, &mut out) {
-                    RedactOutcome::Clean(_) => push_json_part(buf, body, 0..body.text.len()),
-                    RedactOutcome::Redacted { .. } => {}
-                    RedactOutcome::DropField => buf.truncate(start),
-                }
-            }
+        if target.format == DirectDestFormat::ClickhouseRowBinary {
+            body.write_binary(buf);
+        } else {
+            body.write::<true>(buf);
+            buf.extend_from_slice(if target.format == DirectDestFormat::WebhookJson {
+                b"\"}"
+            } else {
+                b"\"}\n"
+            });
         }
-        buf.extend_from_slice(match target.format {
-            DirectDestFormat::WebhookJson => b"\"}",
-            DirectDestFormat::ClickhouseJsonEachRow | DirectDestFormat::SplunkHec => b"\"}\n",
-        });
         if middle == ROW_MIDDLES {
             self.middles[middle] = RowMiddle::default();
         }
@@ -1970,6 +2068,7 @@ impl DirectDestBuffer {
         let content_type = match target.format {
             DirectDestFormat::WebhookJson | DirectDestFormat::SplunkHec => "application/json",
             DirectDestFormat::ClickhouseJsonEachRow => "application/x-ndjson",
+            DirectDestFormat::ClickhouseRowBinary => BINARY,
         };
         Some(ReadyDirectBatch {
             dest_idx: target.dest_idx,
@@ -1987,7 +2086,23 @@ impl DirectDestBuffer {
     }
 }
 
-/// Where the first `rows` rows (at least one) of an encoded batch end.
+/// The content type of `RowBinary` batches.
+const BINARY: &str = "application/octet-stream";
+
+/// Where the first `rows` rows of a `RowBinary` batch end.
+fn end_of_binary_rows(raw: &[u8], rows: usize) -> Option<usize> {
+    let mut at = 0usize;
+    for _ in 0..rows {
+        at += 9; // time and severity number
+        for _ in 0..3 {
+            let len = read_varint(raw, &mut at).ok()?;
+            at = at.checked_add(usize::try_from(len).ok()?)?;
+        }
+    }
+    (at <= raw.len()).then_some(at)
+}
+
+/// Where the first `rows` rows (at least one) of a JSON batch end.
 fn end_of_rows(json: &[u8], rows: usize) -> Option<usize> {
     let (mut depth, mut in_text, mut escaped, mut seen) = (0usize, false, false, 0usize);
     for (at, &b) in json.iter().enumerate() {
@@ -2025,19 +2140,27 @@ pub(crate) fn split_encoded_batch(
         return None;
     }
     let encoding = batch.content_encoding.unwrap_or("");
-    let json = decompress_http_body(encoding, &batch.body, batch.raw_encoded_bytes).ok()?;
-    let (left, right) = json.split_at(end_of_rows(&json, first_rows)?);
-    // The rows are either a JSON list or lines.
-    let (left, right) = if json.starts_with(b"[") {
+    let raw = decompress_http_body(encoding, &batch.body, batch.raw_encoded_bytes).ok()?;
+    let binary = batch.content_type == BINARY;
+    let end = if binary {
+        end_of_binary_rows(&raw, first_rows)?
+    } else {
+        end_of_rows(&raw, first_rows)?
+    };
+    let (left, right) = raw.split_at(end);
+    // The rows are binary, a JSON list or lines.
+    let (left, right) = if binary {
+        (left.to_vec(), right.to_vec())
+    } else if raw.starts_with(b"[") {
         let right = right.strip_prefix(b",")?;
         ([left, b"]"].concat(), [b"[", right].concat())
     } else {
         let right = right.strip_prefix(b"\n")?;
         ([left, b"\n"].concat(), right.to_vec())
     };
-    let half = |json: Vec<u8>, event_count| {
-        let raw_encoded_bytes = json.len();
-        let (body, content_encoding) = compress_outbound(encoding, json.into());
+    let half = |raw: Vec<u8>, event_count| {
+        let raw_encoded_bytes = raw.len();
+        let (body, content_encoding) = compress_outbound(encoding, raw.into());
         EncodedHttpBatch {
             content_encoding,
             body,
@@ -2436,16 +2559,10 @@ impl RequestLogs {
             RequestFormat::Otlp => Some(0),
             RequestFormat::HecEvents { .. } => {
                 let (mut pos, mut count) = (self.done, 0);
-                loop {
-                    let event = next_hec_event(&self.body, &mut pos)?;
-                    if event.is_empty() {
-                        return Some(count);
-                    }
-                    if !mini_json::for_each_object_field(event, |_, _| {}) {
-                        return None;
-                    }
+                while next_hec_event(&self.body, &mut pos, |_, _| {})? {
                     count += 1;
                 }
+                Some(count)
             }
             RequestFormat::HecRaw { .. } => Some(
                 self.body[self.done..]
@@ -2539,7 +2656,7 @@ pub enum HecDirectOutcome {
 }
 
 fn parse_splunk_epoch_ns(raw: &[u8]) -> u64 {
-    let s = mini_json::value_as_string(raw);
+    let s = mini_json::value_text(raw);
     let Ok(secs) = s.trim().parse::<f64>() else {
         return 0;
     };
@@ -2552,16 +2669,19 @@ fn parse_splunk_epoch_ns(raw: &[u8]) -> u64 {
     }
 }
 
-/// The next event at `pos`: empty at the end of the request, `None` if it is not a JSON object.
-fn next_hec_event<'a>(body: &'a [u8], pos: &mut usize) -> Option<&'a [u8]> {
+/// Pass the fields of the next event to `field` and move `pos` past it. False at the end of the
+/// request, `None` if what follows is not a JSON object.
+fn next_hec_event<'a>(
+    body: &'a [u8],
+    pos: &mut usize,
+    field: impl FnMut(&str, &'a [u8]),
+) -> Option<bool> {
     mini_json::skip_ws(body, pos);
     if *pos >= body.len() {
-        return Some(b"");
+        return Some(false);
     }
-    let (start, end) = mini_json::skip_value(body, pos, 0)?;
-    body[start..end]
-        .starts_with(b"{")
-        .then(|| &body[start..end])
+    mini_json::object_fields(body, pos, 1, field)?;
+    Some(true)
 }
 
 fn encode_splunk_hec_events_into_session(
@@ -2575,31 +2695,26 @@ fn encode_splunk_hec_events_into_session(
 ) -> Option<usize> {
     let mut count = 0usize;
     while !limit.reached(ready) {
-        let obj = next_hec_event(body, pos)?;
-        if obj.is_empty() {
-            break;
-        }
-        let mut event_body: Option<String> = None;
-        let mut source = String::new();
-        let mut sourcetype = String::new();
+        let mut event_body: Option<Cow<'_, str>> = None;
+        let mut source = Cow::Borrowed("");
+        let mut sourcetype = Cow::Borrowed("");
         let mut ts_ns = 0u64;
 
-        if !mini_json::for_each_object_field(obj, |k, v| match k {
-            "event" => event_body = Some(mini_json::value_as_string(v)),
-            "source" => source = mini_json::value_as_string(v),
-            "sourcetype" => sourcetype = mini_json::value_as_string(v),
+        mini_json::skip_ws(body, pos);
+        let start = *pos;
+        if !next_hec_event(body, pos, |k, v| match k {
+            "event" => event_body = Some(mini_json::value_text(v)),
+            "source" => source = mini_json::value_text(v),
+            "sourcetype" => sourcetype = mini_json::value_text(v),
             "time" => ts_ns = parse_splunk_epoch_ns(v),
             _ => {}
-        }) {
-            return None;
+        })? {
+            break;
         }
         if ts_ns == 0 {
             ts_ns = unix_now_ns();
         }
-        let ev_text: Cow<'_, str> = match event_body {
-            Some(s) => Cow::Owned(s),
-            None => utf8_lossy(obj),
-        };
+        let ev_text = event_body.unwrap_or_else(|| utf8_lossy(&body[start..*pos]));
         let svc = if !sourcetype.is_empty() {
             sourcetype.as_bytes()
         } else if !source.is_empty() {
@@ -3152,7 +3267,7 @@ mod tests {
 
         let mut c = base.clone();
         c.destinations.destinations[0].kind = DestinationKind::Clickhouse;
-        c.destinations.destinations[0].format = "row_binary".to_owned();
+        c.destinations.destinations[0].format = "arrow_stream".to_owned();
         assert_eq!(
             evaluate_direct_path_eligibility(&c),
             DirectPathDecision::Fallback("unsupported_destination")
@@ -3332,6 +3447,15 @@ final_route = true
                 endpoint: "http://127.0.0.1:8123".to_owned(),
                 database: "logs_db".to_owned(),
                 table: "logs_${service}".to_owned(),
+                compression: "none".to_owned(),
+                ..Default::default()
+            },
+            DestinationConfig {
+                name: "ch_binary".to_owned(),
+                kind: DestinationKind::Clickhouse,
+                endpoint: "http://127.0.0.1:8123".to_owned(),
+                table: "logs_${service}".to_owned(),
+                format: "Row_Binary".to_owned(),
                 compression: "none".to_owned(),
                 ..Default::default()
             },
@@ -3701,7 +3825,7 @@ final_route = true
         let kept: usize = d
             .middles
             .iter()
-            .map(|m| m.json.capacity() + m.service.capacity())
+            .map(|m| m.encoded.capacity() + m.service.capacity())
             .sum();
         assert!(kept < 16 * 1024, "{kept}");
     }
@@ -3864,8 +3988,42 @@ final_route = true
     }
 
     #[test]
+    fn push_seconds_matches_the_float_text() {
+        let check = |ts_ns: u64| {
+            let mut out = Vec::new();
+            push_seconds(&mut out, ts_ns);
+            #[allow(clippy::cast_precision_loss)]
+            let secs = (ts_ns as f64) / 1_000_000_000.0;
+            assert_eq!(String::from_utf8(out).unwrap(), format!("{secs:.3}"));
+        };
+        for ts_ns in [0, 5, 999_999_999, 1_000_000_000_000_000_000, u64::MAX] {
+            check(ts_ns);
+        }
+        // Exactly between two thousandths, close to it, and just below a whole second.
+        for secs in [
+            1_000_000_000u64,
+            1_776_000_000,
+            2_147_483_647,
+            8_999_999_999,
+        ] {
+            for sixteenth in 0..16 {
+                let ts_ns = secs * 1_000_000_000 + sixteenth * 62_500_000;
+                for near in [0, 1, 100, 200, 500, 499_999, 500_000, 500_001, 999_999] {
+                    check(ts_ns + near);
+                    check(ts_ns - near);
+                }
+            }
+        }
+        let mut ts_ns = 1_000_000_000_000_000_007u64;
+        for _ in 0..200_000 {
+            check(ts_ns);
+            ts_ns += 41_987_654_321_987;
+        }
+    }
+
+    #[test]
     fn a_split_batch_has_the_same_rows() {
-        fn rows(batch: &EncodedHttpBatch, out: &mut Vec<String>) {
+        fn rows(batch: &EncodedHttpBatch, out: &mut Vec<Vec<u8>>) {
             if let Some((left, right)) = split_encoded_batch(batch) {
                 assert_eq!(left.event_count, batch.event_count / 2);
                 assert_eq!(left.event_count + right.event_count, batch.event_count);
@@ -3876,24 +4034,26 @@ final_route = true
             }
             assert_eq!(batch.event_count, 1);
             let encoding = batch.content_encoding.unwrap_or("");
-            let json = decompress_http_body(encoding, &batch.body, usize::MAX >> 1).unwrap();
-            assert_eq!(json.len(), batch.raw_encoded_bytes);
-            out.push(String::from_utf8(json).unwrap());
+            let row = decompress_http_body(encoding, &batch.body, usize::MAX >> 1).unwrap();
+            assert_eq!(row.len(), batch.raw_encoded_bytes);
+            out.push(row);
         }
 
         const TEXTS: [&str; 9] = [
             "plain", "},{", "\"},{\"", "\\", "\\\"}", "{{{", "}}}\\\\", "[1,2]", "",
         ];
-        for (kind, is_list) in [
-            (DestinationKind::Webhook, true),
-            (DestinationKind::Clickhouse, false),
-            (DestinationKind::SplunkHec, false),
+        for (kind, format, first) in [
+            (DestinationKind::Webhook, "", b'['),
+            (DestinationKind::Clickhouse, "", b'{'),
+            (DestinationKind::Clickhouse, "row_binary", 5),
+            (DestinationKind::SplunkHec, "", b'{'),
         ] {
             for compression in ["none", "gzip", "zstd"] {
                 let mut cfg = minimal_eligible_config();
                 cfg.destinations.destinations = vec![DestinationConfig {
                     name: "out".to_owned(),
                     kind,
+                    format: format.to_owned(),
                     endpoint: "http://127.0.0.1:1".to_owned(),
                     compression: compression.to_owned(),
                     ..Default::default()
@@ -3914,21 +4074,76 @@ final_route = true
                 let batch = buffer.finish(&target).unwrap().batch;
                 let mut split = Vec::new();
                 rows(&batch, &mut split);
-                assert_eq!(split, single, "{kind:?} {compression}");
-                assert!(split.iter().all(|row| row.starts_with('[') == is_list));
+                assert_eq!(split, single, "{kind:?} {format} {compression}");
+                assert!(split.iter().all(|row| row[0] == first));
             }
         }
         // Text that is not what it says it is stays whole.
-        let broken = EncodedHttpBatch {
-            uri: String::new(),
-            content_type: "application/json",
-            content_encoding: None,
-            extra_header: None,
-            body: Bytes::from_static(b"[{\"a\":1}"),
-            raw_encoded_bytes: 8,
-            event_count: 5,
+        for (content_type, body) in [
+            ("application/json", &b"[{\"a\":1}"[..]),
+            (BINARY, b"\x05\0\0\0\0\0\0\0\x09\x01a\x01b\x7fshort"),
+            (
+                BINARY,
+                b"\x05\0\0\0\0\0\0\0\x09\xff\xff\xff\xff\xff\xff\xff\xff\xff\x01",
+            ),
+        ] {
+            let broken = EncodedHttpBatch {
+                uri: String::new(),
+                content_type,
+                content_encoding: None,
+                extra_header: None,
+                body: Bytes::from_static(body),
+                raw_encoded_bytes: body.len(),
+                event_count: 5,
+            };
+            assert!(split_encoded_batch(&broken).is_none());
+        }
+    }
+
+    #[test]
+    fn row_binary_lengths_are_right_when_masking_changes_them() {
+        let dest = DestinationConfig {
+            name: "ch".to_owned(),
+            kind: DestinationKind::Clickhouse,
+            endpoint: "http://127.0.0.1:8123".to_owned(),
+            format: "row_binary".to_owned(),
+            ..Default::default()
         };
-        assert!(split_encoded_batch(&broken).is_none());
+        // Around the sizes where the length takes one byte more.
+        for around in [128usize, 16_384] {
+            for size in around - 24..around + 24 {
+                let text = |tail: &[u8]| {
+                    let mut frame = b"<14>1 2026-04-12T10:00:00Z h app 1 - - ".to_vec();
+                    frame.resize(frame.len() + size - tail.len(), b'x');
+                    frame.extend_from_slice(tail);
+                    frame
+                };
+                let frames = [
+                    text(b" a.long.name@example.com"),
+                    text(b"\xff\xfe"),
+                    text(b""),
+                ];
+                let frames: Vec<&[u8]> = frames.iter().map(Vec::as_slice).collect();
+                for default_action in [PiiAction::Mask, PiiAction::Sha256Hash, PiiAction::DropField]
+                {
+                    let pii = PiiFirewall::compile(&PiiConfig {
+                        enabled: true,
+                        default_action,
+                        ..Default::default()
+                    })
+                    .unwrap();
+                    let standard =
+                        encode_syslog_frames_standard_path(&frames, b"syslog", 5, &pii, &dest, 7)
+                            .unwrap();
+                    let direct =
+                        encode_syslog_frames_direct_for_dest(&frames, b"syslog", 5, &pii, &dest, 7)
+                            .unwrap();
+                    assert_eq!(direct.body, standard.body, "{size} {default_action:?}");
+                    let rows = crate::stateful::decode_clickhouse_row_binary(&direct.body);
+                    assert_eq!(rows.unwrap().len(), 3);
+                }
+            }
+        }
     }
 
     #[test]
@@ -3985,7 +4200,7 @@ final_route = true
             ),
             pri in 0u16..200,
             use_5424 in proptest::prelude::any::<bool>(),
-            kind_idx in 0usize..3,
+            kind_idx in 0usize..4,
         ) {
             let mut frames: Vec<Vec<u8>> = Vec::with_capacity(raw_frames.len() + 1);
             for mut f in raw_frames {
@@ -4020,10 +4235,11 @@ final_route = true
                     endpoint: "http://127.0.0.1:19080/logs".to_owned(),
                     ..Default::default()
                 },
-                1 => DestinationConfig {
+                1 | 2 => DestinationConfig {
                     name: "ch".to_owned(),
                     kind: DestinationKind::Clickhouse,
                     endpoint: "http://127.0.0.1:8123".to_owned(),
+                    format: ["json_each_row", "row_binary"][kind_idx - 1].to_owned(),
                     ..Default::default()
                 },
                 _ => DestinationConfig {

@@ -834,7 +834,7 @@ pub fn decode_clickhouse_row_binary(raw: &[u8]) -> Result<Vec<ExtractedLog>, Str
 }
 
 #[inline]
-fn encode_ch_string(s: &str, out: &mut Vec<u8>) {
+pub(crate) fn encode_ch_string(s: &str, out: &mut Vec<u8>) {
     encode_varint(s.len() as u64, out);
     out.extend_from_slice(s.as_bytes());
 }

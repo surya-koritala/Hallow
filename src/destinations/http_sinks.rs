@@ -1080,24 +1080,45 @@ pub fn stable_splunk_event_id(
     service_name: &str,
     body: &str,
 ) -> String {
+    let id = splunk_event_id(
+        batch_uid,
+        record_idx,
+        timestamp_ns,
+        severity_number,
+        service_name,
+        body,
+    );
+    id.iter().copied().map(char::from).collect()
+}
+
+/// [`stable_splunk_event_id`] as ASCII text.
+pub(crate) fn splunk_event_id(
+    batch_uid: u64,
+    record_idx: usize,
+    timestamp_ns: u64,
+    severity_number: u8,
+    service_name: &str,
+    body: &str,
+) -> [u8; 36] {
+    let mut head = *b"hallow-event-id-v1.................................";
+    head[18..26].copy_from_slice(&batch_uid.to_le_bytes());
+    head[26..34].copy_from_slice(&(record_idx as u64).to_le_bytes());
+    head[34..42].copy_from_slice(&timestamp_ns.to_le_bytes());
+    head[42] = severity_number;
+    head[43..].copy_from_slice(&(service_name.len() as u64).to_le_bytes());
     let mut ctx = digest::Context::new(&digest::SHA256);
-    ctx.update(b"hallow-event-id-v1");
-    ctx.update(&batch_uid.to_le_bytes());
-    ctx.update(&(u64::try_from(record_idx).unwrap_or(u64::MAX)).to_le_bytes());
-    ctx.update(&timestamp_ns.to_le_bytes());
-    ctx.update(&[severity_number]);
-    ctx.update(&(u64::try_from(service_name.len()).unwrap_or(u64::MAX)).to_le_bytes());
+    ctx.update(&head);
     ctx.update(service_name.as_bytes());
-    ctx.update(&(u64::try_from(body.len()).unwrap_or(u64::MAX)).to_le_bytes());
+    ctx.update(&(body.len() as u64).to_le_bytes());
     ctx.update(body.as_bytes());
     let hash = ctx.finish();
-    let mut id = String::with_capacity(36);
-    for (i, byte) in hash.as_ref().iter().take(16).enumerate() {
-        if matches!(i, 4 | 6 | 8 | 10) {
-            id.push('-');
-        }
-        id.push(char::from(HEX_LOWER[usize::from(byte >> 4)]));
-        id.push(char::from(HEX_LOWER[usize::from(byte & 0x0F)]));
+    let mut id = [b'-'; 36];
+    let mut at = 0;
+    for (i, byte) in hash.as_ref()[..16].iter().enumerate() {
+        at += usize::from(matches!(i, 4 | 6 | 8 | 10));
+        id[at] = HEX_LOWER[usize::from(byte >> 4)];
+        id[at + 1] = HEX_LOWER[usize::from(byte & 0x0F)];
+        at += 2;
     }
     id
 }

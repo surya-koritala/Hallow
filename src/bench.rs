@@ -5653,8 +5653,10 @@ max_ingest_queue_bytes = "32MiB"
 [hot_export]
 enabled = false
 
+# The direct path would slow the senders down to the speed of the slow sink.
 [logs]
 enabled = false
+direct_path = false
 
 [pii]
 enabled = true

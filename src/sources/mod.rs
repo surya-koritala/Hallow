@@ -1566,10 +1566,42 @@ pub fn bind_source_udp(addr: SocketAddr, reuse_port: bool) -> std::io::Result<Ud
 
 /// Lightweight pure-Rust JSON value parser helpers (no `serde_json` dependency bloat).
 pub(crate) mod mini_json {
+    use std::borrow::Cow;
+
     #[inline]
     pub(crate) fn skip_ws(src: &[u8], pos: &mut usize) {
         while *pos < src.len() && src[*pos].is_ascii_whitespace() {
             *pos += 1;
+        }
+    }
+
+    /// Like [`parse_string`], without a copy when the string has no escapes and is valid UTF-8.
+    pub(crate) fn string_text<'a>(src: &'a [u8], pos: &mut usize) -> Option<Cow<'a, str>> {
+        let start = *pos + 1;
+        if src.get(*pos) == Some(&b'"')
+            && let Some(len) = memchr::memchr2(b'"', b'\\', &src[start..])
+            && src[start + len] == b'"'
+        {
+            *pos = start + len + 1;
+            return Some(crate::destinations::utf8_lossy(&src[start..start + len]));
+        }
+        parse_string(src, pos).map(Cow::Owned)
+    }
+
+    /// Move `*pos` past a JSON string literal. Accepts what [`parse_string`] accepts.
+    fn skip_string(src: &[u8], pos: &mut usize) -> Option<()> {
+        if src.get(*pos) != Some(&b'"') {
+            return None;
+        }
+        *pos += 1;
+        loop {
+            *pos += memchr::memchr2(b'"', b'\\', src.get(*pos..)?)? + 1;
+            if src[*pos - 1] == b'"' {
+                return Some(());
+            }
+            let hex = if *src.get(*pos)? == b'u' { 4 } else { 0 };
+            *pos += 1 + hex;
+            src.get(*pos - hex..*pos)?;
         }
     }
 
@@ -1632,7 +1664,7 @@ pub(crate) mod mini_json {
         let first = *src.get(*pos)?;
         match first {
             b'"' => {
-                let _ = parse_string(src, pos)?;
+                skip_string(src, pos)?;
                 Some((start, *pos))
             }
             b'{' => {
@@ -1644,7 +1676,7 @@ pub(crate) mod mini_json {
                 }
                 loop {
                     skip_ws(src, pos);
-                    let _ = parse_string(src, pos)?;
+                    skip_string(src, pos)?;
                     skip_ws(src, pos);
                     if src.get(*pos) != Some(&b':') {
                         return None;
@@ -1697,39 +1729,52 @@ pub(crate) mod mini_json {
     }
 
     /// Iterate top-level `(key, raw_value_slice)` pairs of a JSON object `{...}`.
-    pub(crate) fn for_each_object_field<'a, F>(obj: &'a [u8], mut f: F) -> bool
+    pub(crate) fn for_each_object_field<'a, F>(obj: &'a [u8], f: F) -> bool
     where
         F: FnMut(&str, &'a [u8]),
     {
-        let mut pos = 0;
-        skip_ws(obj, &mut pos);
-        if obj.get(pos) != Some(&b'{') {
-            return false;
+        object_fields(obj, &mut 0, 0, f).is_some()
+    }
+
+    /// [`for_each_object_field`] for the object at `*pos`, advancing `*pos` past it. `depth` is
+    /// that of its values.
+    pub(crate) fn object_fields<'a, F>(
+        src: &'a [u8],
+        pos: &mut usize,
+        depth: usize,
+        mut f: F,
+    ) -> Option<()>
+    where
+        F: FnMut(&str, &'a [u8]),
+    {
+        skip_ws(src, pos);
+        if src.get(*pos) != Some(&b'{') {
+            return None;
         }
-        pos += 1;
-        skip_ws(obj, &mut pos);
-        if obj.get(pos) == Some(&b'}') {
-            return true;
+        *pos += 1;
+        skip_ws(src, pos);
+        if src.get(*pos) == Some(&b'}') {
+            *pos += 1;
+            return Some(());
         }
         loop {
-            skip_ws(obj, &mut pos);
-            let Some(key) = parse_string(obj, &mut pos) else {
-                return false;
-            };
-            skip_ws(obj, &mut pos);
-            if obj.get(pos) != Some(&b':') {
-                return false;
+            skip_ws(src, pos);
+            let key = string_text(src, pos)?;
+            skip_ws(src, pos);
+            if src.get(*pos) != Some(&b':') {
+                return None;
             }
-            pos += 1;
-            let Some((vs, ve)) = skip_value(obj, &mut pos, 0) else {
-                return false;
-            };
-            f(&key, &obj[vs..ve]);
-            skip_ws(obj, &mut pos);
-            match obj.get(pos) {
-                Some(&b',') => pos += 1,
-                Some(&b'}') => return true,
-                _ => return false,
+            *pos += 1;
+            let (start, end) = skip_value(src, pos, depth)?;
+            f(&key, &src[start..end]);
+            skip_ws(src, pos);
+            match src.get(*pos) {
+                Some(&b',') => *pos += 1,
+                Some(&b'}') => {
+                    *pos += 1;
+                    return Some(());
+                }
+                _ => return None,
             }
         }
     }
@@ -1763,15 +1808,14 @@ pub(crate) mod mini_json {
         }
     }
 
-    /// Decode a JSON string literal slice into an unescaped `String`, or return raw UTF-8 text.
+    /// Decode a JSON string literal slice into unescaped text, or return raw UTF-8 text.
+    pub(crate) fn value_text(raw: &[u8]) -> Cow<'_, str> {
+        string_text(raw, &mut 0).unwrap_or_else(|| crate::destinations::utf8_lossy(raw))
+    }
+
+    /// [`value_text`] as a `String`.
     pub(crate) fn value_as_string(raw: &[u8]) -> String {
-        if raw.starts_with(b"\"") {
-            let mut p = 0;
-            if let Some(s) = parse_string(raw, &mut p) {
-                return s;
-            }
-        }
-        String::from_utf8_lossy(raw).into_owned()
+        value_text(raw).into_owned()
     }
 }
 
@@ -1898,6 +1942,26 @@ mod tests {
         assert!(!mini_json::for_each_array_item(b"not-arr", |_| {}));
         assert!(mini_json::skip_value(b"\"unterminated", &mut 0, 0).is_none());
         assert!(mini_json::skip_value(b"{}", &mut 0, 33).is_none());
+
+        // Moving past a string, or borrowing it, gives what decoding it gives.
+        let mut seed = 7u32;
+        for _ in 0..50_000 {
+            let mut text = vec![b'"'];
+            for _ in 0..12 {
+                seed = seed.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+                text.push(b"\"\\u0a9n/\xe9\xff "[(seed >> 16) as usize % 11]);
+            }
+            text.truncate(1 + (seed >> 8) as usize % 13);
+            let (mut decoded_to, mut skipped_to, mut borrowed_to) = (0, 0, 0);
+            let decoded = mini_json::parse_string(&text, &mut decoded_to);
+            let skipped = mini_json::skip_value(&text, &mut skipped_to, 0);
+            let borrowed = mini_json::string_text(&text, &mut borrowed_to);
+            assert_eq!(skipped.is_some(), decoded.is_some(), "{text:?}");
+            assert_eq!(borrowed.as_deref(), decoded.as_deref(), "{text:?}");
+            if decoded.is_some() {
+                assert_eq!((skipped_to, borrowed_to), (decoded_to, decoded_to));
+            }
+        }
     }
 
     #[tokio::test]
