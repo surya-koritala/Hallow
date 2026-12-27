@@ -1609,6 +1609,42 @@ impl PipelineEngine {
         lookups: Option<&LookupRegistry>,
         now_ms: u64,
     ) -> ExecutionOutcome {
+        let outcome = self.execute_event_tallied(tape, event_idx, state, pii, lookups, now_ms);
+        self.flush_tally(state, pii);
+        outcome
+    }
+
+    /// Add what `state` counted to the shared metrics. Every core writes to these, so doing it for
+    /// each event makes the cores wait for each other.
+    pub(crate) fn flush_tally(&self, state: &mut PipelineVmState, pii: Option<&PiiFirewall>) {
+        if let (Some(pii), Some(cache)) = (pii, &mut state.pii_cache) {
+            pii.flush_tally(cache);
+        }
+        let t = std::mem::take(&mut state.tally);
+        for (total, n) in [
+            (&self.metrics.events_in, t.events_in),
+            (&self.metrics.events_transformed, t.transformed),
+            (&self.metrics.events_dropped, t.dropped),
+            (&self.metrics.events_suppressed, t.suppressed),
+            (&self.metrics.routes_matched, t.routes_matched),
+            (&self.metrics.metric_points_recorded, t.metric_points),
+        ] {
+            if n > 0 {
+                total.fetch_add(n, Ordering::Relaxed);
+            }
+        }
+    }
+
+    /// [`Self::execute_event`], counting in `state` until [`Self::flush_tally`].
+    pub(crate) fn execute_event_tallied(
+        &self,
+        tape: &mut EventTape,
+        event_idx: usize,
+        state: &mut PipelineVmState,
+        pii: Option<&PiiFirewall>,
+        lookups: Option<&LookupRegistry>,
+        now_ms: u64,
+    ) -> ExecutionOutcome {
         if !self.enabled {
             return ExecutionOutcome {
                 dropped: false,
@@ -1616,7 +1652,7 @@ impl PipelineEngine {
                 output_idx: None,
             };
         }
-        self.metrics.events_in.fetch_add(1, Ordering::Relaxed);
+        state.tally.events_in += 1;
         let mut matched_any = false;
         let mut selected_output = None;
         let mut body_text = BodyText::Untouched;
@@ -1633,7 +1669,7 @@ impl PipelineEngine {
             }
             matched_any = true;
             selected_output = Some(route.output_idx);
-            self.metrics.routes_matched.fetch_add(1, Ordering::Relaxed);
+            state.tally.routes_matched += 1;
 
             let ops = &self.pipelines[route.pipeline_idx];
             self.run_ops(
@@ -1648,7 +1684,7 @@ impl PipelineEngine {
             );
 
             if tape.event(event_idx).is_some_and(|e| e.dropped) {
-                self.metrics.events_dropped.fetch_add(1, Ordering::Relaxed);
+                state.tally.dropped += 1;
                 return ExecutionOutcome {
                     dropped: true,
                     matched_any_route: true,
@@ -1661,9 +1697,7 @@ impl PipelineEngine {
         }
 
         if matched_any {
-            self.metrics
-                .events_transformed
-                .fetch_add(1, Ordering::Relaxed);
+            state.tally.transformed += 1;
         }
         ExecutionOutcome {
             dropped: false,
@@ -1933,9 +1967,7 @@ impl PipelineEngine {
                             *window_ms,
                         )
                     {
-                        self.metrics
-                            .events_suppressed
-                            .fetch_add(1, Ordering::Relaxed);
+                        state.tally.suppressed += 1;
                         if let Some(ev) = tape.event_mut(event_idx) {
                             ev.dropped = true;
                         }
@@ -1945,7 +1977,7 @@ impl PipelineEngine {
                 CompiledOp::RedactPii => {
                     if let Some(fw) = pii {
                         if let Some(ref mut pii_cache) = state.pii_cache {
-                            let _ = fw.redact_event_cached(tape, event_idx, pii_cache);
+                            let _ = fw.redact_event_tallied(tape, event_idx, pii_cache);
                         } else {
                             let _ = fw.redact_event(tape, event_idx, &mut state.scratch_a);
                         }
@@ -2031,9 +2063,7 @@ impl PipelineEngine {
                         val,
                         &mut state.scratch_b,
                     );
-                    self.metrics
-                        .metric_points_recorded
-                        .fetch_add(1, Ordering::Relaxed);
+                    state.tally.metric_points += 1;
                 }
                 CompiledOp::NormalizeSchema(schema) => {
                     apply_schema_preset(tape, event_idx, *schema);
@@ -2081,9 +2111,7 @@ impl PipelineEngine {
                 }
                 CompiledOp::WindowAggregate { slot } => {
                     state.window_aggs[*slot].record_event(tape, event_idx, now_ms);
-                    self.metrics
-                        .metric_points_recorded
-                        .fetch_add(1, Ordering::Relaxed);
+                    state.tally.metric_points += 1;
                 }
                 CompiledOp::Correlate { slot } => {
                     if let Some(session) =
@@ -2170,9 +2198,21 @@ fn apply_parse_avro_step(schema: &AvroSchema, raw: &[u8], tape: &mut EventTape, 
     }
 }
 
+/// Counts of one shard that are not in [`PipelineMetrics`] yet.
+#[derive(Debug, Default)]
+struct PipelineTally {
+    events_in: u64,
+    transformed: u64,
+    dropped: u64,
+    suppressed: u64,
+    routes_matched: u64,
+    metric_points: u64,
+}
+
 /// Reusable per-shard VM state eliminating all steady-state heap allocations.
 pub struct PipelineVmState {
     pii_cache: Option<PiiCache>,
+    tally: PipelineTally,
     regex_caches: Vec<MetaCache>,
     regex_captures: Vec<Captures>,
     scratch_a: Vec<u8>,
@@ -2229,6 +2269,7 @@ impl PipelineVmState {
             .collect();
         Self {
             pii_cache: pii.map(PiiFirewall::new_cache),
+            tally: PipelineTally::default(),
             regex_caches,
             regex_captures,
             scratch_a: Vec::with_capacity(4096),

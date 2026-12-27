@@ -281,12 +281,25 @@ struct Next {
 
 /// Counts kept by one worker and added to [`PiiMetrics`] once per batch, because updating the
 /// shared counters for every log makes the cores wait for each other.
-#[derive(Debug, Default)]
+#[derive(Debug, Clone, Copy, Default)]
 struct PiiTally {
     events: u64,
     fields: u64,
     redactions: u64,
     dropped: u64,
+}
+
+impl PiiTally {
+    fn count(&mut self, res: &RedactOutcome<'_>) {
+        match res {
+            RedactOutcome::Clean(_) => {}
+            RedactOutcome::Redacted { matches } => self.redactions += *matches as u64,
+            RedactOutcome::DropField => {
+                self.redactions += 1;
+                self.dropped += 1;
+            }
+        }
+    }
 }
 
 /// Where masked text is written: a plain buffer, or straight into the record being encoded.
@@ -633,20 +646,17 @@ impl PiiFirewall {
         cache.tally.events += 1;
         cache.tally.fields += u64::from(!input.is_empty());
         let res = self.redact_uncounted(input, out, &mut cache.scan);
-        match res {
-            RedactOutcome::Clean(_) => {}
-            RedactOutcome::Redacted { matches } => cache.tally.redactions += matches as u64,
-            RedactOutcome::DropField => {
-                cache.tally.redactions += 1;
-                cache.tally.dropped += 1;
-            }
-        }
+        cache.tally.count(&res);
         res
     }
 
-    /// Add the counts of [`Self::mask_body`] to the shared metrics.
+    /// Add what `cache` counted to the shared metrics. Every core writes to these, so doing it for
+    /// each log makes the cores wait for each other.
     pub(crate) fn flush_tally(&self, cache: &mut PiiCache) {
-        let t = std::mem::take(&mut cache.tally);
+        self.add_counts(std::mem::take(&mut cache.tally));
+    }
+
+    fn add_counts(&self, t: PiiTally) {
         for (total, n) in [
             (&self.metrics.events_scanned, t.events),
             (&self.metrics.fields_scanned, t.fields),
@@ -666,20 +676,9 @@ impl PiiFirewall {
         scan: &mut Scan,
     ) -> RedactOutcome<'a> {
         let res = self.redact_uncounted(input, out, scan);
-        match res {
-            RedactOutcome::Clean(_) => {}
-            RedactOutcome::Redacted { matches } => {
-                self.metrics
-                    .redactions_total
-                    .fetch_add(matches as u64, Ordering::Relaxed);
-            }
-            RedactOutcome::DropField => {
-                self.metrics
-                    .redactions_total
-                    .fetch_add(1, Ordering::Relaxed);
-                self.metrics.fields_dropped.fetch_add(1, Ordering::Relaxed);
-            }
-        }
+        let mut tally = PiiTally::default();
+        tally.count(&res);
+        self.add_counts(tally);
         res
     }
 
@@ -828,10 +827,25 @@ impl PiiFirewall {
         event_idx: usize,
         cache: &mut PiiCache,
     ) -> usize {
-        if !self.enabled {
-            return 0;
-        }
-        self.redact_event_inner(tape, event_idx, &mut cache.scratch, &mut cache.scan)
+        let total = self.redact_event_tallied(tape, event_idx, cache);
+        self.flush_tally(cache);
+        total
+    }
+
+    /// [`Self::redact_event_cached`], counting in `cache` until [`Self::flush_tally`].
+    pub(crate) fn redact_event_tallied(
+        &self,
+        tape: &mut EventTape,
+        event_idx: usize,
+        cache: &mut PiiCache,
+    ) -> usize {
+        self.redact_event_inner(
+            tape,
+            event_idx,
+            &mut cache.scratch,
+            &mut cache.scan,
+            &mut cache.tally,
+        )
     }
 
     /// Scan and redact an event's body and all active string fields directly on an [`EventTape`].
@@ -842,7 +856,11 @@ impl PiiFirewall {
         event_idx: usize,
         scratch: &mut Vec<u8>,
     ) -> usize {
-        self.redact_event_inner(tape, event_idx, scratch, &mut Scan::default())
+        let mut tally = PiiTally::default();
+        let total =
+            self.redact_event_inner(tape, event_idx, scratch, &mut Scan::default(), &mut tally);
+        self.add_counts(tally);
+        total
     }
 
     fn redact_event_inner(
@@ -851,21 +869,23 @@ impl PiiFirewall {
         event_idx: usize,
         scratch: &mut Vec<u8>,
         scan: &mut Scan,
+        tally: &mut PiiTally,
     ) -> usize {
         if !self.enabled {
             return 0;
         }
-        self.metrics.events_scanned.fetch_add(1, Ordering::Relaxed);
+        tally.events += 1;
         let mut total = 0usize;
 
         // 1. Redact raw event body (zero-copy when clean).
         if let Some(ev) = tape.event(event_idx).copied()
             && !ev.body.is_empty()
         {
-            self.metrics.fields_scanned.fetch_add(1, Ordering::Relaxed);
+            tally.fields += 1;
             let outcome = {
                 let body = tape.slice(ev.body);
-                let res = self.redact_prefiltered(body, scratch, scan);
+                let res = self.redact_uncounted(body, scratch, scan);
+                tally.count(&res);
                 match res {
                     RedactOutcome::Clean(_) => 0,
                     RedactOutcome::Redacted { matches } => matches,
@@ -904,10 +924,11 @@ impl PiiFirewall {
                     continue;
                 }
             }
-            self.metrics.fields_scanned.fetch_add(1, Ordering::Relaxed);
+            tally.fields += 1;
             let action = {
                 let val_bytes = tape.slice(val_range);
-                let res = self.redact_prefiltered(val_bytes, scratch, scan);
+                let res = self.redact_uncounted(val_bytes, scratch, scan);
+                tally.count(&res);
                 match res {
                     RedactOutcome::Clean(_) => 0,
                     RedactOutcome::Redacted { matches } => matches,

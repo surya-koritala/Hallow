@@ -3250,7 +3250,7 @@ fn load_otlp_log_attrs_into_tape(raw_log_record: &[u8], tape: &mut EventTape, ev
     }
 }
 
-#[allow(clippy::too_many_arguments)]
+#[allow(clippy::too_many_arguments, clippy::too_many_lines)]
 fn process_log_shard_batch(
     batch: &LogShardBatch,
     now_ns: u64,
@@ -3285,7 +3285,7 @@ fn process_log_shard_batch(
         );
         load_otlp_log_attrs_into_tape(log.raw_log_record, &mut tx_ctx.tape, ev_idx);
         if tx_ctx.snap.pipelines.is_enabled() {
-            let outcome = tx_ctx.snap.pipelines.execute_event(
+            let outcome = tx_ctx.snap.pipelines.execute_event_tallied(
                 &mut tx_ctx.tape,
                 ev_idx,
                 &mut tx_ctx.vm,
@@ -3297,14 +3297,14 @@ fn process_log_shard_batch(
                 return;
             }
             if !outcome.matched_any_route && tx_ctx.snap.pii.is_enabled() {
-                let _ = tx_ctx.snap.pii.redact_event_cached(
+                let _ = tx_ctx.snap.pii.redact_event_tallied(
                     &mut tx_ctx.tape,
                     ev_idx,
                     &mut tx_ctx.pii_cache,
                 );
             }
         } else if tx_ctx.snap.pii.is_enabled() {
-            let _ = tx_ctx.snap.pii.redact_event_cached(
+            let _ = tx_ctx.snap.pii.redact_event_tallied(
                 &mut tx_ctx.tape,
                 ev_idx,
                 &mut tx_ctx.pii_cache,
@@ -3355,6 +3355,11 @@ fn process_log_shard_batch(
             });
         }
     });
+    if active {
+        let snap = &tx_ctx.snap;
+        snap.pii.flush_tally(&mut tx_ctx.pii_cache);
+        snap.pipelines.flush_tally(&mut tx_ctx.vm, Some(&snap.pii));
+    }
     if res.is_err() {
         metrics.wire_scan_errors.fetch_add(1, Ordering::Relaxed);
     }
