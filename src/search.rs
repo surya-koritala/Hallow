@@ -23,15 +23,27 @@ use arrow_array::{
 use arrow_schema::Schema;
 use bytes::Bytes;
 use flate2::read::GzDecoder;
+use object_store::local::LocalFileSystem;
 use object_store::path::Path as ObjPath;
 use object_store::{ObjectStore, ObjectStoreExt};
-use parquet::arrow::arrow_reader::ParquetRecordBatchReaderBuilder;
+use parquet::arrow::ProjectionMask;
+use parquet::arrow::arrow_reader::{
+    ArrowReaderMetadata, ArrowReaderOptions, ParquetRecordBatchReaderBuilder, RowSelection,
+    RowSelector,
+};
+use parquet::basic::{LogicalType, Type as PhysicalType};
+use parquet::file::metadata::{
+    ColumnChunkMetaData, ParquetMetaData, ParquetMetaDataReader, RowGroupMetaData,
+};
+use parquet::file::reader::{ChunkReader, Length};
+use parquet::file::statistics::Statistics;
 use regex_automata::meta::Regex;
 use serde::Deserialize;
 use std::borrow::Cow;
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::fmt::Write as _;
 use std::io::Read as _;
+use std::ops::Range;
 use std::path::Path;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -48,6 +60,9 @@ const MAX_RESERVOIR_SAMPLES: usize = 4_096;
 const OVERFLOW_BUCKET_KEY: &str = "__overflow__";
 const MAX_DECOMPRESSED_BYTES: usize = 256 * 1024 * 1024;
 const DEFAULT_TIMECHART_SPAN_NS: u64 = 300_000_000_000;
+const PARQUET_FOOTER_PREFETCH_BYTES: u64 = 8 * 1024;
+const RANGE_COALESCE_GAP_BYTES: u64 = 4 * 1024;
+const MAX_REPORT_ERRORS: usize = 128;
 
 const WIRE_VARINT: u8 = 0;
 const WIRE_I64: u8 = 1;
@@ -270,15 +285,18 @@ pub struct TimechartBucket {
 pub struct SearchReport {
     pub files_scanned: u64,
     pub files_pruned: u64,
+    pub bytes_read: u64,
     pub rows_scanned: u64,
     pub rows_matched: u64,
     pub total_hits_returned: u64,
+    pub file_errors: u64,
     pub truncated: bool,
     pub elapsed_ms: u64,
     pub hits: Vec<SearchHit>,
     pub buckets: Vec<SearchBucket>,
     pub stats_rows: Vec<StatsRow>,
     pub timeline: Vec<TimechartBucket>,
+    pub errors: Vec<String>,
     pub distributed: bool,
     pub workers_queried: usize,
 }
@@ -286,20 +304,23 @@ pub struct SearchReport {
 impl SearchReport {
     /// Serialize the full search report as valid compact JSON (escaping all strings safely).
     pub fn to_json(&self) -> String {
-        let cap = 320
+        let cap = 360
             + self.hits.len() * 256
             + self.buckets.len() * 64
             + self.stats_rows.len() * 128
-            + self.timeline.len() * 80;
+            + self.timeline.len() * 80
+            + self.errors.len() * 64;
         let mut out = String::with_capacity(cap);
         let _ = write!(
             out,
-            "{{\"files_scanned\":{},\"files_pruned\":{},\"rows_scanned\":{},\"rows_matched\":{},\"total_hits_returned\":{},\"truncated\":{},\"elapsed_ms\":{},\"distributed\":{},\"workers_queried\":{},\"hits\":[",
+            "{{\"files_scanned\":{},\"files_pruned\":{},\"bytes_read\":{},\"rows_scanned\":{},\"rows_matched\":{},\"total_hits_returned\":{},\"file_errors\":{},\"truncated\":{},\"elapsed_ms\":{},\"distributed\":{},\"workers_queried\":{},\"hits\":[",
             self.files_scanned,
             self.files_pruned,
+            self.bytes_read,
             self.rows_scanned,
             self.rows_matched,
             self.total_hits_returned,
+            self.file_errors,
             self.truncated,
             self.elapsed_ms,
             self.distributed,
@@ -346,6 +367,13 @@ impl SearchReport {
             write_json_f64(&mut out, tb.value);
             out.push('}');
         }
+        out.push_str("],\"errors\":[");
+        for (i, e) in self.errors.iter().enumerate() {
+            if i > 0 {
+                out.push(',');
+            }
+            push_json_str(&mut out, e);
+        }
         out.push_str("]}");
         out
     }
@@ -371,11 +399,13 @@ impl SearchReport {
             match k {
                 "files_scanned" => report.files_scanned = parse_json_u64_val(k, v, &mut err),
                 "files_pruned" => report.files_pruned = parse_json_u64_val(k, v, &mut err),
+                "bytes_read" => report.bytes_read = parse_json_u64_val(k, v, &mut err),
                 "rows_scanned" => report.rows_scanned = parse_json_u64_val(k, v, &mut err),
                 "rows_matched" => report.rows_matched = parse_json_u64_val(k, v, &mut err),
                 "total_hits_returned" => {
                     report.total_hits_returned = parse_json_u64_val(k, v, &mut err);
                 }
+                "file_errors" => report.file_errors = parse_json_u64_val(k, v, &mut err),
                 "elapsed_ms" => report.elapsed_ms = parse_json_u64_val(k, v, &mut err),
                 "truncated" => parse_json_bool(k, v, &mut report.truncated, &mut err),
                 "distributed" => parse_json_bool(k, v, &mut report.distributed, &mut err),
@@ -384,6 +414,7 @@ impl SearchReport {
                 "buckets" => report.buckets = parse_report_buckets_json(v, &mut err),
                 "stats_rows" => report.stats_rows = parse_report_stats_json(v, &mut err),
                 "timeline" => report.timeline = parse_report_timeline_json(v, &mut err),
+                "errors" => parse_json_string_array(k, v, &mut report.errors, &mut err),
                 _ => {}
             }
         });
@@ -407,7 +438,8 @@ impl SearchReport {
             512 + self.hits.len() * 128
                 + self.buckets.len() * 64
                 + self.stats_rows.len() * 96
-                + self.timeline.len() * 64,
+                + self.timeline.len() * 64
+                + self.errors.len() * 64,
         );
         let trunc_tag = if self.truncated { " [truncated]" } else { "" };
         let dist_tag = if self.distributed {
@@ -415,14 +447,20 @@ impl SearchReport {
         } else {
             String::new()
         };
+        let err_tag = if self.file_errors > 0 {
+            format!(" file_errors={}", self.file_errors)
+        } else {
+            String::new()
+        };
         let _ = writeln!(
             out,
-            "Cold Lake Search: matched={} returned={} scanned_rows={} files={} (pruned={}) elapsed={}ms{dist_tag}{trunc_tag}",
+            "Cold Lake Search: matched={} returned={} scanned_rows={} files={} (pruned={}) bytes_read={}{err_tag} elapsed={}ms{dist_tag}{trunc_tag}",
             self.rows_matched,
             self.total_hits_returned,
             self.rows_scanned,
             self.files_scanned,
             self.files_pruned,
+            self.bytes_read,
             self.elapsed_ms,
         );
 
@@ -430,6 +468,12 @@ impl SearchReport {
         render_stats_table(&mut out, &self.stats_rows);
         render_timeline_table(&mut out, &self.timeline);
         render_hits_table(&mut out, &self.hits);
+        if !self.errors.is_empty() {
+            let _ = writeln!(out, "\nFile errors ({} total):", self.file_errors);
+            for e in &self.errors {
+                let _ = writeln!(out, "  - {}", sanitize_table_cell(e, 200));
+            }
+        }
         out
     }
 }
@@ -663,8 +707,10 @@ pub struct SearchMetrics {
     pub queries: AtomicU64,
     pub files_scanned: AtomicU64,
     pub files_pruned: AtomicU64,
+    pub bytes_read: AtomicU64,
     pub rows_scanned: AtomicU64,
     pub rows_matched: AtomicU64,
+    pub file_errors: AtomicU64,
     pub errors: AtomicU64,
 }
 
@@ -676,10 +722,14 @@ impl SearchMetrics {
             .fetch_add(report.files_scanned, Ordering::Relaxed);
         self.files_pruned
             .fetch_add(report.files_pruned, Ordering::Relaxed);
+        self.bytes_read
+            .fetch_add(report.bytes_read, Ordering::Relaxed);
         self.rows_scanned
             .fetch_add(report.rows_scanned, Ordering::Relaxed);
         self.rows_matched
             .fetch_add(report.rows_matched, Ordering::Relaxed);
+        self.file_errors
+            .fetch_add(report.file_errors, Ordering::Relaxed);
     }
 
     /// Record a failed search query.
@@ -689,12 +739,14 @@ impl SearchMetrics {
 
     /// Render Prometheus exposition lines for Cold Lake search metrics.
     pub fn render_prometheus(&self, out: &mut String) {
-        let items: [(&str, &AtomicU64); 6] = [
+        let items: [(&str, &AtomicU64); 8] = [
             ("hallow_search_queries_total", &self.queries),
             ("hallow_search_files_scanned_total", &self.files_scanned),
             ("hallow_search_files_pruned_total", &self.files_pruned),
+            ("hallow_search_bytes_read_total", &self.bytes_read),
             ("hallow_search_rows_scanned_total", &self.rows_scanned),
             ("hallow_search_rows_matched_total", &self.rows_matched),
+            ("hallow_search_file_errors_total", &self.file_errors),
             ("hallow_search_errors_total", &self.errors),
         ];
         for (name, atom) in items {
@@ -2607,6 +2659,13 @@ impl SearchAccumulator {
         }
     }
 
+    fn record_file_error(&mut self, source_file: &str, err: &str) {
+        self.report.file_errors += 1;
+        if self.report.errors.len() < MAX_REPORT_ERRORS {
+            self.report.errors.push(format!("{source_file}: {err}"));
+        }
+    }
+
     fn record_match(&mut self, row: &MatchedRowRef<'_>, group_key: Option<String>) -> bool {
         let idx = self.report.rows_matched;
         self.report.rows_matched += 1;
@@ -2714,11 +2773,15 @@ pub async fn list_matching_files(req: &SearchRequest) -> Result<(Vec<String>, u6
 
     let (store, prefix) = open_search_store(req)?;
     let mut files_pruned = 0u64;
-    let mut objects = list_candidate_objects(&store, &prefix, &filter, &mut files_pruned).await;
+    let mut objects =
+        list_candidate_objects_meta(&store, &prefix, &filter, &mut files_pruned).await;
     if objects.len() > filter.max_files {
         objects.truncate(filter.max_files);
     }
-    let paths = objects.into_iter().map(|p| p.as_ref().to_owned()).collect();
+    let paths = objects
+        .into_iter()
+        .map(|obj| obj.location.as_ref().to_owned())
+        .collect();
     Ok((paths, files_pruned))
 }
 
@@ -2747,8 +2810,15 @@ pub fn merge_search_reports(
     for rep in reports {
         merged.files_scanned = merged.files_scanned.saturating_add(rep.files_scanned);
         merged.files_pruned = merged.files_pruned.saturating_add(rep.files_pruned);
+        merged.bytes_read = merged.bytes_read.saturating_add(rep.bytes_read);
         merged.rows_scanned = merged.rows_scanned.saturating_add(rep.rows_scanned);
         merged.rows_matched = merged.rows_matched.saturating_add(rep.rows_matched);
+        merged.file_errors = merged.file_errors.saturating_add(rep.file_errors);
+        for err in rep.errors {
+            if merged.errors.len() < MAX_REPORT_ERRORS {
+                merged.errors.push(err);
+            }
+        }
         merged.elapsed_ms = merged.elapsed_ms.max(rep.elapsed_ms);
         any_truncated |= rep.truncated;
         all_hits.extend(rep.hits);
@@ -3048,7 +3118,2051 @@ fn merge_stats_rows(rows: Vec<StatsRow>, pipe: &ParsedPipeQuery) -> Vec<StatsRow
     out
 }
 
+#[derive(Clone)]
+struct CandidateObject {
+    location: ObjPath,
+    size: Option<u64>,
+    #[allow(dead_code)]
+    e_tag: Option<String>,
+    #[allow(dead_code)]
+    last_modified_ns: i64,
+}
+
+#[derive(Clone)]
+struct SparseRangeReader {
+    file_len: u64,
+    segments: Arc<Vec<(u64, Bytes)>>,
+}
+
+impl SparseRangeReader {
+    fn new(file_len: u64, segments: Vec<(u64, Bytes)>) -> Self {
+        Self {
+            file_len,
+            segments: Arc::new(segments),
+        }
+    }
+
+    fn find_slice(&self, start: u64, length: Option<usize>) -> parquet::errors::Result<Bytes> {
+        let upper = self
+            .segments
+            .partition_point(|(seg_start, _)| *seg_start <= start);
+        if let Some(len) = length {
+            let end_needed = start.checked_add(len as u64).ok_or_else(|| {
+                parquet::errors::ParquetError::EOF(format!("length overflow at {start}+{len}"))
+            })?;
+            for (seg_start, seg_bytes) in self.segments[..upper].iter().rev() {
+                let seg_end = seg_start.saturating_add(seg_bytes.len() as u64);
+                if end_needed <= seg_end {
+                    let rel = usize::try_from(start - *seg_start).map_err(|_| {
+                        parquet::errors::ParquetError::EOF(format!("offset overflow at {start}"))
+                    })?;
+                    return Ok(seg_bytes.slice(rel..rel + len));
+                }
+            }
+            Err(parquet::errors::ParquetError::EOF(format!(
+                "range {start}..{end_needed} not covered by fetched segments"
+            )))
+        } else {
+            let best = self.segments[..upper]
+                .iter()
+                .filter(|(seg_start, seg_bytes)| {
+                    start < seg_start.saturating_add(seg_bytes.len() as u64)
+                })
+                .max_by_key(|(seg_start, seg_bytes)| {
+                    seg_start.saturating_add(seg_bytes.len() as u64)
+                });
+            if let Some((seg_start, seg_bytes)) = best {
+                let rel = usize::try_from(start - *seg_start).map_err(|_| {
+                    parquet::errors::ParquetError::EOF(format!("offset overflow at {start}"))
+                })?;
+                return Ok(seg_bytes.slice(rel..));
+            }
+            Err(parquet::errors::ParquetError::EOF(format!(
+                "range starting at {start} not covered by fetched segments"
+            )))
+        }
+    }
+}
+
+impl Length for SparseRangeReader {
+    fn len(&self) -> u64 {
+        self.file_len
+    }
+}
+
+impl ChunkReader for SparseRangeReader {
+    type T = std::io::Cursor<Bytes>;
+
+    fn get_read(&self, start: u64) -> parquet::errors::Result<Self::T> {
+        let slice = self.find_slice(start, None)?;
+        Ok(std::io::Cursor::new(slice))
+    }
+
+    fn get_bytes(&self, start: u64, length: usize) -> parquet::errors::Result<Bytes> {
+        self.find_slice(start, Some(length))
+    }
+}
+
+fn segments_cover(segments: &[(u64, Bytes)], range: &Range<u64>) -> bool {
+    if range.start >= range.end {
+        return true;
+    }
+    let upper = segments.partition_point(|(seg_start, _)| *seg_start <= range.start);
+    for (seg_start, seg_bytes) in segments[..upper].iter().rev() {
+        let seg_end = seg_start.saturating_add(seg_bytes.len() as u64);
+        if range.end <= seg_end {
+            return true;
+        }
+    }
+    false
+}
+
+fn segments_overlap(segments: &[(u64, Bytes)], range: &Range<u64>) -> bool {
+    if range.start >= range.end {
+        return false;
+    }
+    segments.iter().any(|(seg_start, seg_bytes)| {
+        let seg_end = seg_start.saturating_add(seg_bytes.len() as u64);
+        *seg_start < range.end && range.start < seg_end
+    })
+}
+
+fn coalesce_ranges(
+    mut ranges: Vec<Range<u64>>,
+    max_gap: u64,
+    existing: &[(u64, Bytes)],
+) -> Vec<Range<u64>> {
+    ranges.retain(|r| r.start < r.end);
+    if ranges.is_empty() {
+        return ranges;
+    }
+    ranges.sort_by_key(|r| (r.start, r.end));
+    let mut merged: Vec<Range<u64>> = Vec::with_capacity(ranges.len());
+    for r in ranges {
+        if let Some(last) = merged.last_mut()
+            && r.start <= last.end.saturating_add(max_gap)
+            && !segments_overlap(existing, &(last.end..r.start))
+        {
+            if r.end > last.end {
+                last.end = r.end;
+            }
+            continue;
+        }
+        merged.push(r);
+    }
+    merged
+}
+
+async fn fetch_missing_ranges(
+    store: &Arc<dyn ObjectStore>,
+    path: &ObjPath,
+    requested: Vec<Range<u64>>,
+    segments: &mut Vec<(u64, Bytes)>,
+    bytes_read: &mut u64,
+) -> Result<(), String> {
+    let missing: Vec<Range<u64>> = requested
+        .into_iter()
+        .filter(|r| r.start < r.end && !segments_cover(segments, r))
+        .collect();
+    if missing.is_empty() {
+        return Ok(());
+    }
+    let coalesced = coalesce_ranges(missing, RANGE_COALESCE_GAP_BYTES, segments);
+    let fetched = store
+        .get_ranges(path, &coalesced)
+        .await
+        .map_err(|e| format!("range read failed: {e}"))?;
+    if fetched.len() != coalesced.len() {
+        return Err("range read returned mismatched chunk count".to_owned());
+    }
+    for (range, data) in coalesced.into_iter().zip(fetched) {
+        let expected = usize::try_from(range.end - range.start).unwrap_or(usize::MAX);
+        if data.len() != expected {
+            return Err(format!(
+                "truncated range read: expected {expected} bytes, got {}",
+                data.len()
+            ));
+        }
+        *bytes_read = bytes_read.saturating_add(data.len() as u64);
+        segments.push((range.start, data));
+    }
+    segments.sort_by_key(|(start, _)| *start);
+    Ok(())
+}
+
+async fn fetch_parquet_footer(
+    store: &Arc<dyn ObjectStore>,
+    path: &ObjPath,
+    file_size: u64,
+    bytes_read: &mut u64,
+) -> Result<(Arc<ParquetMetaData>, Vec<(u64, Bytes)>), String> {
+    if file_size < 12 {
+        return Err(format!("truncated parquet file ({file_size} bytes)"));
+    }
+    let suffix_len = file_size.min(PARQUET_FOOTER_PREFETCH_BYTES);
+    let suffix_start = file_size - suffix_len;
+    let tail = store
+        .get_range(path, suffix_start..file_size)
+        .await
+        .map_err(|e| format!("footer range read failed: {e}"))?;
+    *bytes_read = bytes_read.saturating_add(tail.len() as u64);
+    let expected_tail = usize::try_from(suffix_len).unwrap_or(usize::MAX);
+    if tail.len() != expected_tail || tail.len() < 8 {
+        return Err("truncated parquet footer suffix".to_owned());
+    }
+    if &tail[tail.len() - 4..] != b"PAR1" {
+        return Err("invalid parquet magic".to_owned());
+    }
+    let len_bytes: [u8; 4] = [
+        tail[tail.len() - 8],
+        tail[tail.len() - 7],
+        tail[tail.len() - 6],
+        tail[tail.len() - 5],
+    ];
+    let footer_len = u64::from(u32::from_le_bytes(len_bytes));
+    let total_footer = footer_len.saturating_add(8);
+    if footer_len == 0 || total_footer > file_size {
+        return Err(format!("invalid parquet footer length ({footer_len})"));
+    }
+    let mut initial_segments = vec![(suffix_start, tail.clone())];
+    let meta = if total_footer <= tail.len() as u64 {
+        let start = tail.len() - usize::try_from(total_footer).unwrap_or(tail.len());
+        let end = tail.len() - 8;
+        ParquetMetaDataReader::decode_metadata(&tail[start..end])
+            .map_err(|e| format!("corrupt parquet footer: {e}"))?
+    } else {
+        let footer_start = file_size - total_footer;
+        let prefix = store
+            .get_range(path, footer_start..suffix_start)
+            .await
+            .map_err(|e| format!("footer prefix read failed: {e}"))?;
+        *bytes_read = bytes_read.saturating_add(prefix.len() as u64);
+        let expected_prefix = usize::try_from(suffix_start - footer_start).unwrap_or(usize::MAX);
+        if prefix.len() != expected_prefix {
+            return Err("truncated parquet footer prefix".to_owned());
+        }
+        let mut combined = Vec::with_capacity(prefix.len() + tail.len() - 8);
+        combined.extend_from_slice(&prefix);
+        combined.extend_from_slice(&tail[..tail.len() - 8]);
+        initial_segments.insert(0, (footer_start, prefix));
+        ParquetMetaDataReader::decode_metadata(&combined)
+            .map_err(|e| format!("corrupt parquet footer: {e}"))?
+    };
+    Ok((Arc::new(meta), initial_segments))
+}
+
+fn find_leaf_col<'a>(rg: &'a RowGroupMetaData, name: &str) -> Option<&'a ColumnChunkMetaData> {
+    rg.columns().iter().find(|c| {
+        let parts = c.column_descr().path().parts();
+        parts.len() == 1 && parts[0] == name
+    })
+}
+
+fn next_prefix_bytes(prefix: &[u8]) -> Option<Vec<u8>> {
+    let mut out = prefix.to_vec();
+    while let Some(last) = out.last_mut() {
+        if *last < u8::MAX {
+            *last += 1;
+            return Some(out);
+        }
+        out.pop();
+    }
+    None
+}
+
+fn hex_nibble(b: u8) -> Option<u8> {
+    match b {
+        b'0'..=b'9' => Some(b - b'0'),
+        b'a'..=b'f' => Some(b - b'a' + 10),
+        b'A'..=b'F' => Some(b - b'A' + 10),
+        _ => None,
+    }
+}
+
+/// Convert a lowercase hex prefix into byte range bounds `[lo, hi_excl)` for raw binary `trace_id`.
+/// Returns `None` if `hex` contains any non-hex character (meaning raw binary hex encoding can never match).
+fn hex_prefix_byte_bounds(hex: &str) -> Option<(Vec<u8>, Option<Vec<u8>>)> {
+    let bytes = hex.as_bytes();
+    let mut lo = Vec::with_capacity(bytes.len().div_ceil(2));
+    let mut i = 0usize;
+    while i + 1 < bytes.len() {
+        let hi = hex_nibble(bytes[i])?;
+        let l = hex_nibble(bytes[i + 1])?;
+        lo.push((hi << 4) | l);
+        i += 2;
+    }
+    if i < bytes.len() {
+        let hi = hex_nibble(bytes[i])?;
+        let low_byte = hi << 4;
+        lo.push(low_byte);
+        let mut hi_excl = lo.clone();
+        if let Some(last) = hi_excl.last_mut() {
+            if *last <= 0xE0 {
+                *last += 0x10;
+                return Some((lo, Some(hi_excl)));
+            }
+            hi_excl.pop();
+            return Some((lo, next_prefix_bytes(&hi_excl)));
+        }
+        return Some((lo, None));
+    }
+    let hi_excl = next_prefix_bytes(&lo);
+    Some((lo, hi_excl))
+}
+
+#[allow(clippy::cast_sign_loss)]
+fn int64_col_stats(col: &ColumnChunkMetaData) -> Option<(i64, i64, Option<u64>)> {
+    if let Some(Statistics::Int64(s)) = col.statistics()
+        && let (Some(&min_v), Some(&max_v)) = (s.min_opt(), s.max_opt())
+    {
+        return Some((min_v, max_v, s.null_count_opt()));
+    }
+    None
+}
+
+fn col_all_null(col: &ColumnChunkMetaData, num_rows: u64) -> bool {
+    num_rows > 0
+        && col
+            .statistics()
+            .and_then(Statistics::null_count_opt)
+            .is_some_and(|n| n >= num_rows)
+}
+
+#[allow(clippy::cast_sign_loss)]
+fn row_group_pruned_by_time(
+    rg: &RowGroupMetaData,
+    schema_kind: ParquetSchemaKind,
+    filter: &CompiledSearchFilter,
+) -> bool {
+    if filter.from_ns.is_none() && filter.to_ns.is_none() {
+        return false;
+    }
+    let num_rows = u64::try_from(rg.num_rows()).unwrap_or(0);
+    if num_rows == 0 {
+        return true;
+    }
+    match schema_kind {
+        ParquetSchemaKind::Traces | ParquetSchemaKind::Metrics => {
+            let col_name = if schema_kind == ParquetSchemaKind::Traces {
+                "start_time_unix_nano"
+            } else {
+                "time_unix_nano"
+            };
+            let Some(col) = find_leaf_col(rg, col_name) else {
+                return !filter.matches_time(0);
+            };
+            if col_all_null(col, num_rows) {
+                return !filter.matches_time(0);
+            }
+            if let Some((min_v, max_v, nulls)) = int64_col_stats(col) {
+                let min_u = min_v.max(0) as u64;
+                let max_u = max_v.max(0) as u64;
+                if let Some(lo) = filter.from_ns
+                    && lo > 0
+                    && max_u < lo
+                {
+                    return true;
+                }
+                if let Some(hi) = filter.to_ns
+                    && nulls == Some(0)
+                    && min_u > hi
+                {
+                    return true;
+                }
+            }
+            false
+        }
+        ParquetSchemaKind::Logs => {
+            let t_col = find_leaf_col(rg, "time_unix_nano");
+            let o_col = find_leaf_col(rg, "observed_time_unix_nano");
+            let t_all_null = t_col.is_none_or(|c| col_all_null(c, num_rows));
+            let o_all_null = o_col.is_none_or(|c| col_all_null(c, num_rows));
+            if t_all_null && o_all_null {
+                return !filter.matches_time(0);
+            }
+            let t_stats = t_col.and_then(int64_col_stats);
+            let o_stats = o_col.and_then(int64_col_stats);
+
+            if let Some(lo) = filter.from_ns
+                && lo > 0
+            {
+                let t_below =
+                    t_all_null || t_stats.is_some_and(|(_, t_max, _)| (t_max.max(0) as u64) < lo);
+                let o_below =
+                    o_all_null || o_stats.is_some_and(|(_, o_max, _)| (o_max.max(0) as u64) < lo);
+                if t_below && o_below {
+                    return true;
+                }
+            }
+            if let Some(hi) = filter.to_ns {
+                if let Some((t_min, _, t_nulls)) = t_stats
+                    && t_nulls == Some(0)
+                    && t_min > 0
+                    && (t_min as u64) > hi
+                {
+                    return true;
+                }
+                let t_always_zero = t_all_null || t_stats.is_some_and(|(_, t_max, _)| t_max <= 0);
+                if t_always_zero
+                    && let Some((o_min, _, o_nulls)) = o_stats
+                    && o_nulls == Some(0)
+                    && (o_min.max(0) as u64) > hi
+                {
+                    return true;
+                }
+            }
+            false
+        }
+    }
+}
+
+fn row_group_pruned_by_stats(
+    rg: &RowGroupMetaData,
+    schema_kind: ParquetSchemaKind,
+    filter: &CompiledSearchFilter,
+) -> bool {
+    let num_rows = u64::try_from(rg.num_rows()).unwrap_or(0);
+    if num_rows == 0 {
+        return true;
+    }
+    if row_group_pruned_by_time(rg, schema_kind, filter) {
+        return true;
+    }
+
+    // Severity pruning applies to logs only.
+    if schema_kind == ParquetSchemaKind::Logs && filter.min_severity > 0 {
+        let Some(sev_col) = find_leaf_col(rg, "severity_number") else {
+            return true;
+        };
+        if col_all_null(sev_col, num_rows) {
+            return true;
+        }
+        if let Some(Statistics::Int32(s)) = sev_col.statistics()
+            && let Some(&max_sev) = s.max_opt()
+            && max_sev < i32::from(filter.min_severity)
+        {
+            return true;
+        }
+    }
+
+    // Service name statistics pruning (exact or literal prefix before wildcard).
+    if !filter.service.is_empty() && !filter.matches_service("") {
+        let Some(svc_col) = find_leaf_col(rg, "service_name") else {
+            return true;
+        };
+        if col_all_null(svc_col, num_rows) {
+            return true;
+        }
+        if let Some(Statistics::ByteArray(s)) = svc_col.statistics()
+            && let (Some(min_b), Some(max_b)) = (s.min_bytes_opt(), s.max_bytes_opt())
+        {
+            let wild_idx = filter.service.find(['*', '?']);
+            match wild_idx {
+                None => {
+                    let target = filter.service.as_bytes();
+                    if target < min_b || target > max_b {
+                        return true;
+                    }
+                }
+                Some(idx) if idx > 0 => {
+                    let prefix = &filter.service.as_bytes()[..idx];
+                    if max_b < prefix {
+                        return true;
+                    }
+                    if let Some(next_b) = next_prefix_bytes(prefix)
+                        && min_b >= next_b.as_slice()
+                    {
+                        return true;
+                    }
+                }
+                Some(_) => {}
+            }
+        }
+    }
+
+    // Binary trace_id prefix pruning for logs & traces.
+    if !filter.trace_id_hex.is_empty()
+        && matches!(
+            schema_kind,
+            ParquetSchemaKind::Logs | ParquetSchemaKind::Traces
+        )
+    {
+        let Some(tid_col) = find_leaf_col(rg, "trace_id") else {
+            return true;
+        };
+        if col_all_null(tid_col, num_rows) {
+            return true;
+        }
+        let is_binary = matches!(
+            tid_col.column_descr().physical_type(),
+            PhysicalType::BYTE_ARRAY | PhysicalType::FIXED_LEN_BYTE_ARRAY
+        ) && !matches!(
+            tid_col.column_descr().logical_type_ref(),
+            Some(LogicalType::String)
+        );
+        if is_binary {
+            let Some((lo, hi_excl)) = hex_prefix_byte_bounds(&filter.trace_id_hex) else {
+                return true;
+            };
+            let bounds = match tid_col.statistics() {
+                Some(Statistics::ByteArray(s)) => s.min_bytes_opt().zip(s.max_bytes_opt()),
+                Some(Statistics::FixedLenByteArray(s)) => s.min_bytes_opt().zip(s.max_bytes_opt()),
+                _ => None,
+            };
+            if let Some((min_b, max_b)) = bounds {
+                if max_b < lo.as_slice() {
+                    return true;
+                }
+                if let Some(ref hi) = hi_excl
+                    && min_b >= hi.as_slice()
+                {
+                    return true;
+                }
+            }
+        }
+    }
+
+    false
+}
+
+fn row_selection_from_indices(indices: &[usize], total_rows: usize) -> RowSelection {
+    let mut selectors = Vec::new();
+    let mut cursor = 0usize;
+    let mut i = 0usize;
+    while i < indices.len() {
+        let start = indices[i];
+        if start > cursor {
+            selectors.push(RowSelector::skip(start - cursor));
+        }
+        let mut end = start + 1;
+        i += 1;
+        while i < indices.len() && indices[i] == end {
+            end += 1;
+            i += 1;
+        }
+        selectors.push(RowSelector::select(end - start));
+        cursor = end;
+    }
+    if cursor < total_rows {
+        selectors.push(RowSelector::skip(total_rows - cursor));
+    }
+    RowSelection::from(selectors)
+}
+
+fn column_ranges_for_names(
+    rg: &RowGroupMetaData,
+    arrow_schema: &Schema,
+    col_names: &[&str],
+) -> (Vec<usize>, Vec<Range<u64>>) {
+    let mut root_indices = Vec::with_capacity(col_names.len());
+    let mut ranges = Vec::with_capacity(col_names.len());
+    for &name in col_names {
+        if let Ok(idx) = arrow_schema.index_of(name)
+            && !root_indices.contains(&idx)
+        {
+            root_indices.push(idx);
+            if let Some(col) = find_leaf_col(rg, name) {
+                let (offset, len) = col.byte_range();
+                if len > 0 {
+                    ranges.push(offset..offset.saturating_add(len));
+                }
+            }
+        }
+    }
+    root_indices.sort_unstable();
+    (root_indices, ranges)
+}
+
+fn read_rg_projected_batches(
+    arrow_meta: &ArrowReaderMetadata,
+    file_size: u64,
+    segments: &[(u64, Bytes)],
+    rg_idx: usize,
+    root_indices: &[usize],
+    selection: Option<RowSelection>,
+) -> Result<Vec<RecordBatch>, String> {
+    let reader = SparseRangeReader::new(file_size, segments.to_vec());
+    let mask = ProjectionMask::roots(arrow_meta.parquet_schema(), root_indices.iter().copied());
+    let mut builder =
+        ParquetRecordBatchReaderBuilder::new_with_metadata(reader, arrow_meta.clone())
+            .with_row_groups(vec![rg_idx])
+            .with_projection(mask)
+            .with_batch_size(4096);
+    if let Some(sel) = selection {
+        builder = builder.with_row_selection(sel);
+    }
+    let batch_reader = builder
+        .build()
+        .map_err(|e| format!("parquet reader build failed: {e}"))?;
+    let mut out = Vec::new();
+    for res in batch_reader {
+        let batch = res.map_err(|e| format!("parquet batch decode failed: {e}"))?;
+        if batch.num_rows() > 0 {
+            out.push(batch);
+        }
+    }
+    Ok(out)
+}
+
+fn has_text_filter(filter: &CompiledSearchFilter) -> bool {
+    filter.regex.is_some() || !filter.pipe_regexes.is_empty()
+}
+
+fn has_service_filter(filter: &CompiledSearchFilter) -> bool {
+    !filter.service.is_empty() && filter.service != "*"
+}
+
+fn service_batch_matches(batch: &RecordBatch, filter: &CompiledSearchFilter) -> Vec<bool> {
+    let rows = batch.num_rows();
+    let Some(col) = batch.column_by_name("service_name") else {
+        return vec![filter.matches_service(""); rows];
+    };
+    if let Some(dict) = col.as_dictionary_opt::<Int32Type>()
+        && let Some(vals) = dict.values().as_any().downcast_ref::<StringArray>()
+    {
+        let dict_match: Vec<bool> = (0..vals.len())
+            .map(|i| filter.matches_service(vals.value(i)))
+            .collect();
+        let empty_match = filter.matches_service("");
+        let keys = dict.keys();
+        let mut out = Vec::with_capacity(rows);
+        for row in 0..rows {
+            if dict.is_null(row) {
+                out.push(empty_match);
+            } else if let Ok(k) = usize::try_from(keys.value(row)) {
+                out.push(dict_match.get(k).copied().unwrap_or(empty_match));
+            } else {
+                out.push(empty_match);
+            }
+        }
+        return out;
+    }
+    if let Some(arr) = col.as_any().downcast_ref::<StringArray>() {
+        let empty_match = filter.matches_service("");
+        return (0..rows)
+            .map(|row| {
+                if arr.is_null(row) {
+                    empty_match
+                } else {
+                    filter.matches_service(arr.value(row))
+                }
+            })
+            .collect();
+    }
+    vec![filter.matches_service(""); rows]
+}
+
+#[allow(clippy::too_many_lines)]
+fn needed_agg_sort_cols(
+    schema_kind: ParquetSchemaKind,
+    filter: &CompiledSearchFilter,
+    hit_sort: Option<&SortStage>,
+) -> Vec<&'static str> {
+    let mut cols: Vec<&'static str> = Vec::new();
+    let mut push = |c: &'static str| {
+        if !cols.contains(&c) {
+            cols.push(c);
+        }
+    };
+
+    let needs_ts = filter.group_by != GroupBy::None
+        || filter.pipe.timechart.is_some()
+        || hit_sort.is_some()
+        || filter.pipe.stats.as_ref().is_some_and(|s| {
+            s.group_by.contains(&PipeDimension::Hour)
+                || s.aggs
+                    .iter()
+                    .any(|a| a.func.field() == Some(MetricField::TimestampNs))
+        });
+    let needs_service = filter.group_by == GroupBy::Service
+        || hit_sort.is_some()
+        || filter
+            .pipe
+            .stats
+            .as_ref()
+            .is_some_and(|s| s.group_by.contains(&PipeDimension::Service))
+        || filter
+            .pipe
+            .timechart
+            .as_ref()
+            .is_some_and(|t| t.group_by == Some(PipeDimension::Service));
+    let needs_severity = filter.group_by == GroupBy::Severity
+        || hit_sort.is_some_and(|s| matches!(s.field.as_str(), "severity" | "severity_number"))
+        || filter.pipe.stats.as_ref().is_some_and(|s| {
+            s.group_by.contains(&PipeDimension::Severity)
+                || s.aggs
+                    .iter()
+                    .any(|a| a.func.field() == Some(MetricField::SeverityNumber))
+        })
+        || filter.pipe.timechart.as_ref().is_some_and(|t| {
+            t.group_by == Some(PipeDimension::Severity)
+                || t.agg.func.field() == Some(MetricField::SeverityNumber)
+        });
+    let needs_body_bytes = hit_sort.is_some_and(|s| s.field == "body_bytes")
+        || filter.pipe.stats.as_ref().is_some_and(|s| {
+            s.aggs
+                .iter()
+                .any(|a| a.func.field() == Some(MetricField::BodyBytes))
+        })
+        || filter
+            .pipe
+            .timechart
+            .as_ref()
+            .is_some_and(|t| t.agg.func.field() == Some(MetricField::BodyBytes));
+    let needs_duration = hit_sort
+        .is_some_and(|s| matches!(s.field.as_str(), "duration_ms" | "duration_ns"))
+        || filter.pipe.stats.as_ref().is_some_and(|s| {
+            s.aggs.iter().any(|a| {
+                matches!(
+                    a.func.field(),
+                    Some(MetricField::DurationMs | MetricField::DurationNs)
+                )
+            })
+        })
+        || filter.pipe.timechart.as_ref().is_some_and(|t| {
+            matches!(
+                t.agg.func.field(),
+                Some(MetricField::DurationMs | MetricField::DurationNs)
+            )
+        });
+    let needs_span_name = filter.group_by == GroupBy::SpanName
+        || hit_sort.is_some_and(|s| s.field == "span_name")
+        || filter
+            .pipe
+            .stats
+            .as_ref()
+            .is_some_and(|s| s.group_by.contains(&PipeDimension::SpanName))
+        || filter
+            .pipe
+            .timechart
+            .as_ref()
+            .is_some_and(|t| t.group_by == Some(PipeDimension::SpanName));
+    let needs_status = filter.group_by == GroupBy::Status
+        || hit_sort.is_some_and(|s| matches!(s.field.as_str(), "status" | "status_code"))
+        || filter
+            .pipe
+            .stats
+            .as_ref()
+            .is_some_and(|s| s.group_by.contains(&PipeDimension::Status))
+        || filter
+            .pipe
+            .timechart
+            .as_ref()
+            .is_some_and(|t| t.group_by == Some(PipeDimension::Status));
+    let needs_metric_name = filter.group_by == GroupBy::Metric
+        || hit_sort.is_some_and(|s| matches!(s.field.as_str(), "metric" | "metric_name"))
+        || filter
+            .pipe
+            .stats
+            .as_ref()
+            .is_some_and(|s| s.group_by.contains(&PipeDimension::Metric))
+        || filter
+            .pipe
+            .timechart
+            .as_ref()
+            .is_some_and(|t| t.group_by == Some(PipeDimension::Metric));
+    let needs_metric_val = hit_sort.is_some_and(|s| s.field == "metric_value")
+        || filter.pipe.stats.as_ref().is_some_and(|s| {
+            s.aggs
+                .iter()
+                .any(|a| a.func.field() == Some(MetricField::MetricValue))
+        })
+        || filter
+            .pipe
+            .timechart
+            .as_ref()
+            .is_some_and(|t| t.agg.func.field() == Some(MetricField::MetricValue));
+
+    match schema_kind {
+        ParquetSchemaKind::Logs => {
+            if needs_ts {
+                push("time_unix_nano");
+                push("observed_time_unix_nano");
+            }
+            if needs_service {
+                push("service_name");
+            }
+            if needs_severity {
+                push("severity_number");
+                push("severity_text");
+            }
+            if needs_body_bytes {
+                push("body");
+            }
+        }
+        ParquetSchemaKind::Traces => {
+            if needs_ts {
+                push("start_time_unix_nano");
+            }
+            if needs_service {
+                push("service_name");
+            }
+            if needs_span_name || needs_body_bytes {
+                push("span_name");
+            }
+            if needs_duration {
+                push("duration_ns");
+            }
+            if needs_status {
+                push("status_code");
+            }
+        }
+        ParquetSchemaKind::Metrics => {
+            if needs_ts {
+                push("time_unix_nano");
+            }
+            if needs_service {
+                push("service_name");
+            }
+            if needs_metric_name || needs_body_bytes {
+                push("metric_name");
+            }
+            if needs_metric_val || needs_body_bytes {
+                push("value");
+            }
+            if needs_body_bytes {
+                push("labels_json");
+            }
+        }
+    }
+    cols
+}
+
+fn hit_payload_cols(schema_kind: ParquetSchemaKind) -> &'static [&'static str] {
+    match schema_kind {
+        ParquetSchemaKind::Logs => &[
+            "time_unix_nano",
+            "observed_time_unix_nano",
+            "severity_number",
+            "severity_text",
+            "service_name",
+            "trace_id",
+            "span_id",
+            "body",
+            "raw_otlp_log",
+        ],
+        ParquetSchemaKind::Traces => &[
+            "start_time_unix_nano",
+            "service_name",
+            "span_name",
+            "trace_id",
+            "span_id",
+            "duration_ns",
+            "status_code",
+            "raw_otlp_span",
+        ],
+        ParquetSchemaKind::Metrics => &[
+            "time_unix_nano",
+            "service_name",
+            "metric_name",
+            "metric_type",
+            "value",
+            "labels_json",
+        ],
+    }
+}
+
+#[allow(clippy::cast_sign_loss)]
+fn extract_log_ts_at(batch: &RecordBatch, row: usize) -> u64 {
+    let primary_ts = batch
+        .column_by_name("time_unix_nano")
+        .and_then(|c| c.as_primitive_opt::<TimestampNanosecondType>())
+        .filter(|c| !c.is_null(row))
+        .map_or(0, |c| c.value(row).max(0) as u64);
+    if primary_ts > 0 {
+        primary_ts
+    } else {
+        batch
+            .column_by_name("observed_time_unix_nano")
+            .and_then(|c| c.as_primitive_opt::<TimestampNanosecondType>())
+            .filter(|c| !c.is_null(row))
+            .map_or(0, |c| c.value(row).max(0) as u64)
+    }
+}
+
+#[allow(clippy::cast_sign_loss)]
+fn extract_single_ts_at(batch: &RecordBatch, col_name: &str, row: usize) -> u64 {
+    batch
+        .column_by_name(col_name)
+        .and_then(|c| c.as_primitive_opt::<TimestampNanosecondType>())
+        .filter(|c| !c.is_null(row))
+        .map_or(0, |c| c.value(row).max(0) as u64)
+}
+
+#[allow(clippy::too_many_lines)]
+fn build_hit_from_batch(
+    batch: &RecordBatch,
+    row: usize,
+    schema_kind: ParquetSchemaKind,
+    source_file: &str,
+) -> SearchHit {
+    match schema_kind {
+        ParquetSchemaKind::Logs => {
+            let ts_ns = extract_log_ts_at(batch, row);
+            let sev_num = batch
+                .column_by_name("severity_number")
+                .and_then(|c| c.as_any().downcast_ref::<UInt8Array>())
+                .filter(|c| !c.is_null(row))
+                .map_or(0, |c| c.value(row));
+            let raw_sev_text = str_col_at(batch, "severity_text", row).unwrap_or_default();
+            let sev_text = if raw_sev_text.is_empty() && sev_num > 0 {
+                severity_num_to_text(sev_num).to_owned()
+            } else {
+                raw_sev_text
+            };
+            let svc = str_col_at(batch, "service_name", row).unwrap_or_default();
+            let tid_hex = hex_id_col_at(batch, "trace_id", row);
+            let sid_hex = hex_id_col_at(batch, "span_id", row);
+            let body = str_col_at(batch, "body", row).unwrap_or_default();
+            let attrs = batch
+                .column_by_name("raw_otlp_log")
+                .and_then(|c| c.as_any().downcast_ref::<BinaryArray>())
+                .filter(|c| !c.is_null(row))
+                .map_or_else(
+                    || "{}".to_owned(),
+                    |c| extract_otlp_attrs_json(c.value(row), 6),
+                );
+            SearchHit {
+                signal: "logs".to_owned(),
+                timestamp_ns: ts_ns,
+                service_name: svc,
+                severity_number: sev_num,
+                severity_text: sev_text,
+                trace_id: tid_hex,
+                span_id: sid_hex,
+                span_name: String::new(),
+                duration_ns: 0,
+                status_code: 0,
+                body,
+                metric_name: String::new(),
+                metric_value: None,
+                attributes_json: attrs,
+                source_file: source_file.to_owned(),
+            }
+        }
+        ParquetSchemaKind::Traces => {
+            let ts_ns = extract_single_ts_at(batch, "start_time_unix_nano", row);
+            let svc = str_col_at(batch, "service_name", row).unwrap_or_default();
+            let span_name = str_col_at(batch, "span_name", row).unwrap_or_default();
+            let tid_hex = hex_id_col_at(batch, "trace_id", row);
+            let sid_hex = hex_id_col_at(batch, "span_id", row);
+            let duration_ns = duration_col_at(batch, "duration_ns", row);
+            let status_code = status_col_at(batch, "status_code", row);
+            let attrs = batch
+                .column_by_name("raw_otlp_span")
+                .and_then(|c| c.as_any().downcast_ref::<BinaryArray>())
+                .filter(|c| !c.is_null(row))
+                .map_or_else(
+                    || "{}".to_owned(),
+                    |c| extract_otlp_attrs_json(c.value(row), 9),
+                );
+            SearchHit {
+                signal: "traces".to_owned(),
+                timestamp_ns: ts_ns,
+                service_name: svc,
+                severity_number: 0,
+                severity_text: String::new(),
+                trace_id: tid_hex,
+                span_id: sid_hex,
+                span_name,
+                duration_ns,
+                status_code,
+                body: String::new(),
+                metric_name: String::new(),
+                metric_value: None,
+                attributes_json: attrs,
+                source_file: source_file.to_owned(),
+            }
+        }
+        ParquetSchemaKind::Metrics => {
+            let ts_ns = extract_single_ts_at(batch, "time_unix_nano", row);
+            let svc = str_col_at(batch, "service_name", row).unwrap_or_default();
+            let metric_name = str_col_at(batch, "metric_name", row).unwrap_or_default();
+            let metric_type = str_col_at(batch, "metric_type", row).unwrap_or_default();
+            let value = batch
+                .column_by_name("value")
+                .and_then(|c| c.as_any().downcast_ref::<Float64Array>())
+                .filter(|c| !c.is_null(row))
+                .map(|c| c.value(row));
+            let labels_json = str_col_at(batch, "labels_json", row)
+                .filter(|s| !s.is_empty())
+                .unwrap_or_else(|| "{}".to_owned());
+            let formatted = match value {
+                Some(v) => format!("{metric_name}={v} {labels_json}"),
+                None => format!("{metric_name} {labels_json}"),
+            };
+            SearchHit {
+                signal: "metrics".to_owned(),
+                timestamp_ns: ts_ns,
+                service_name: svc,
+                severity_number: 0,
+                severity_text: metric_type,
+                trace_id: String::new(),
+                span_id: String::new(),
+                span_name: String::new(),
+                duration_ns: 0,
+                status_code: 0,
+                body: formatted,
+                metric_name,
+                metric_value: value,
+                attributes_json: labels_json,
+                source_file: source_file.to_owned(),
+            }
+        }
+    }
+}
+
+#[derive(Clone)]
+enum SortKeyValue {
+    U64(u64),
+    F64(f64),
+    Str(String),
+    None,
+}
+
+impl SortKeyValue {
+    fn cmp_val(&self, other: &Self) -> std::cmp::Ordering {
+        match (self, other) {
+            (Self::U64(a), Self::U64(b)) => a.cmp(b),
+            (Self::F64(a), Self::F64(b)) => a.total_cmp(b),
+            (Self::Str(a), Self::Str(b)) => a.cmp(b),
+            _ => std::cmp::Ordering::Equal,
+        }
+    }
+}
+
+fn extract_sort_key(row: &MatchedRowRef<'_>, field: &str) -> SortKeyValue {
+    match field {
+        "timestamp" | "timestamp_ns" => SortKeyValue::U64(row.timestamp_ns),
+        "duration_ms" | "duration_ns" => SortKeyValue::U64(row.duration_ns),
+        "metric_value" => SortKeyValue::F64(row.metric_value.unwrap_or(f64::NEG_INFINITY)),
+        "service" | "service_name" => SortKeyValue::Str(row.service_name.to_owned()),
+        "severity" | "severity_number" => SortKeyValue::U64(u64::from(row.severity_number)),
+        "span_name" => SortKeyValue::Str(row.span_name.to_owned()),
+        "status" | "status_code" => SortKeyValue::U64(u64::from(row.status_code)),
+        "metric" | "metric_name" => SortKeyValue::Str(row.metric_name.to_owned()),
+        "signal" => SortKeyValue::Str(row.signal.to_owned()),
+        "body_bytes" => SortKeyValue::U64(row.body_bytes as u64),
+        _ => SortKeyValue::None,
+    }
+}
+
+enum PendingHitPayload {
+    Materialized(Box<SearchHit>),
+    ParquetRow {
+        file_id: usize,
+        rg_idx: usize,
+        row_in_rg: usize,
+    },
+}
+
+struct SortedHitCandidate {
+    sort_key: SortKeyValue,
+    timestamp_ns: u64,
+    source_file: String,
+    service_name: String,
+    seq: u64,
+    payload: PendingHitPayload,
+}
+
+struct DeferredParquetFile {
+    path: ObjPath,
+    source_file: String,
+    file_size: u64,
+    schema_kind: ParquetSchemaKind,
+    arrow_meta: ArrowReaderMetadata,
+    segments: Vec<(u64, Bytes)>,
+}
+
+fn sort_candidates(cands: &mut [SortedHitCandidate], sort: &SortStage) {
+    cands.sort_by(|a, b| {
+        let primary = a.sort_key.cmp_val(&b.sort_key);
+        let ordered = if sort.descending {
+            primary.reverse()
+        } else {
+            primary
+        };
+        ordered
+            .then_with(|| b.timestamp_ns.cmp(&a.timestamp_ns))
+            .then_with(|| a.source_file.cmp(&b.source_file))
+            .then_with(|| a.service_name.cmp(&b.service_name))
+            .then_with(|| a.seq.cmp(&b.seq))
+    });
+}
+
+fn compact_candidates(
+    cands: &mut Vec<SortedHitCandidate>,
+    sort: &SortStage,
+    offset: usize,
+    limit: usize,
+) {
+    let keep = offset.saturating_add(limit).min(MAX_LIMIT);
+    let compact_at = keep.saturating_mul(2).max(256);
+    if cands.len() >= compact_at {
+        sort_candidates(cands, sort);
+        cands.truncate(keep);
+    }
+}
+
+#[allow(clippy::too_many_lines, clippy::too_many_arguments)]
+async fn filter_rg_surviving_rows(
+    store: &Arc<dyn ObjectStore>,
+    path: &ObjPath,
+    file_size: u64,
+    arrow_meta: &ArrowReaderMetadata,
+    rg_idx: usize,
+    schema_kind: ParquetSchemaKind,
+    filter: &CompiledSearchFilter,
+    segments: &mut Vec<(u64, Bytes)>,
+    bytes_read: &mut u64,
+) -> Result<Option<Vec<usize>>, String> {
+    let rg = arrow_meta.metadata().row_group(rg_idx);
+    let rg_num_rows = usize::try_from(rg.num_rows()).unwrap_or(0);
+    let arrow_schema = arrow_meta.schema();
+    let mut surviving: Option<Vec<usize>> = None;
+
+    macro_rules! narrow_stage {
+        ($col_names:expr, |$batches:ident, $cur:ident, $next:ident| $body:block) => {{
+            let (root_indices, ranges) = column_ranges_for_names(rg, arrow_schema, $col_names);
+            if !ranges.is_empty() {
+                fetch_missing_ranges(store, path, ranges, segments, bytes_read).await?;
+            }
+            let sel = surviving
+                .as_ref()
+                .map(|rows| row_selection_from_indices(rows, rg_num_rows));
+            let $batches = if root_indices.is_empty() {
+                Vec::new()
+            } else {
+                read_rg_projected_batches(
+                    arrow_meta,
+                    file_size,
+                    segments,
+                    rg_idx,
+                    &root_indices,
+                    sel,
+                )?
+            };
+            let mut $next = Vec::new();
+            let $cur = surviving.as_deref();
+            $body
+            if $next.is_empty() {
+                return Ok(Some(Vec::new()));
+            }
+            surviving = Some($next);
+        }};
+    }
+
+    // Stage 1: severity_number (Logs only, 1 byte/row)
+    if schema_kind == ParquetSchemaKind::Logs && filter.min_severity > 0 {
+        narrow_stage!(&["severity_number"], |batches, cur, next| {
+            let mut pos = 0usize;
+            for batch in &batches {
+                let sev_col = batch
+                    .column_by_name("severity_number")
+                    .and_then(|c| c.as_any().downcast_ref::<UInt8Array>());
+                for r in 0..batch.num_rows() {
+                    let orig = cur.map_or(pos, |s| s[pos]);
+                    pos += 1;
+                    let sev = sev_col.filter(|c| !c.is_null(r)).map_or(0, |c| c.value(r));
+                    if sev >= filter.min_severity {
+                        next.push(orig);
+                    }
+                }
+            }
+        });
+    }
+
+    // Stage 2: timestamp filter
+    if filter.from_ns.is_some() || filter.to_ns.is_some() {
+        let ts_cols: &[&str] = match schema_kind {
+            ParquetSchemaKind::Logs => &["time_unix_nano", "observed_time_unix_nano"],
+            ParquetSchemaKind::Traces => &["start_time_unix_nano"],
+            ParquetSchemaKind::Metrics => &["time_unix_nano"],
+        };
+        narrow_stage!(ts_cols, |batches, cur, next| {
+            if batches.is_empty() {
+                if filter.matches_time(0) {
+                    if let Some(s) = cur {
+                        next.extend_from_slice(s);
+                    } else {
+                        next.extend(0..rg_num_rows);
+                    }
+                }
+            } else {
+                let mut pos = 0usize;
+                for batch in &batches {
+                    for r in 0..batch.num_rows() {
+                        let orig = cur.map_or(pos, |s| s[pos]);
+                        pos += 1;
+                        let ts_ns = match schema_kind {
+                            ParquetSchemaKind::Logs => extract_log_ts_at(batch, r),
+                            ParquetSchemaKind::Traces => {
+                                extract_single_ts_at(batch, "start_time_unix_nano", r)
+                            }
+                            ParquetSchemaKind::Metrics => {
+                                extract_single_ts_at(batch, "time_unix_nano", r)
+                            }
+                        };
+                        if filter.matches_time(ts_ns) {
+                            next.push(orig);
+                        }
+                    }
+                }
+            }
+        });
+    }
+
+    // Stage 3: service_name (dictionary-accelerated)
+    if has_service_filter(filter) {
+        narrow_stage!(&["service_name"], |batches, cur, next| {
+            if batches.is_empty() {
+                if filter.matches_service("") {
+                    if let Some(s) = cur {
+                        next.extend_from_slice(s);
+                    } else {
+                        next.extend(0..rg_num_rows);
+                    }
+                }
+            } else {
+                let mut pos = 0usize;
+                for batch in &batches {
+                    let flags = service_batch_matches(batch, filter);
+                    for matched in flags {
+                        let orig = cur.map_or(pos, |s| s[pos]);
+                        pos += 1;
+                        if matched {
+                            next.push(orig);
+                        }
+                    }
+                }
+            }
+        });
+    }
+
+    // Stage 4: trace_id filter (Logs & Traces)
+    if !filter.trace_id_hex.is_empty()
+        && matches!(
+            schema_kind,
+            ParquetSchemaKind::Logs | ParquetSchemaKind::Traces
+        )
+    {
+        narrow_stage!(&["trace_id"], |batches, cur, next| {
+            let mut pos = 0usize;
+            for batch in &batches {
+                for r in 0..batch.num_rows() {
+                    let orig = cur.map_or(pos, |s| s[pos]);
+                    pos += 1;
+                    let tid = hex_id_col_at(batch, "trace_id", r);
+                    if filter.matches_trace_id_hex(&tid) {
+                        next.push(orig);
+                    }
+                }
+            }
+        });
+    }
+
+    // Stage 5: text/regex filter (heaviest column: body / span_name / metric formatted text)
+    if has_text_filter(filter) {
+        let text_cols: &[&str] = match schema_kind {
+            ParquetSchemaKind::Logs => &["body"],
+            ParquetSchemaKind::Traces => &["span_name"],
+            ParquetSchemaKind::Metrics => &["metric_name", "value", "labels_json"],
+        };
+        narrow_stage!(text_cols, |batches, cur, next| {
+            if batches.is_empty() {
+                let fallback = if schema_kind == ParquetSchemaKind::Metrics {
+                    " {}"
+                } else {
+                    ""
+                };
+                if filter.matches_text("") || filter.matches_text(fallback) {
+                    if let Some(s) = cur {
+                        next.extend_from_slice(s);
+                    } else {
+                        next.extend(0..rg_num_rows);
+                    }
+                }
+            } else {
+                let mut pos = 0usize;
+                for batch in &batches {
+                    let val_col = batch
+                        .column_by_name("value")
+                        .and_then(|c| c.as_any().downcast_ref::<Float64Array>());
+                    for r in 0..batch.num_rows() {
+                        let orig = cur.map_or(pos, |s| s[pos]);
+                        pos += 1;
+                        let matched = match schema_kind {
+                            ParquetSchemaKind::Logs => {
+                                let body = str_col_at(batch, "body", r).unwrap_or_default();
+                                filter.matches_text(&body)
+                            }
+                            ParquetSchemaKind::Traces => {
+                                let sn = str_col_at(batch, "span_name", r).unwrap_or_default();
+                                filter.matches_text(&sn)
+                            }
+                            ParquetSchemaKind::Metrics => {
+                                let mn = str_col_at(batch, "metric_name", r).unwrap_or_default();
+                                let v = val_col.filter(|c| !c.is_null(r)).map(|c| c.value(r));
+                                let labels = str_col_at(batch, "labels_json", r)
+                                    .filter(|s| !s.is_empty())
+                                    .unwrap_or_else(|| "{}".to_owned());
+                                let formatted = match v {
+                                    Some(fv) => format!("{mn}={fv} {labels}"),
+                                    None => format!("{mn} {labels}"),
+                                };
+                                filter.matches_text(&mn) || filter.matches_text(&formatted)
+                            }
+                        };
+                        if matched {
+                            next.push(orig);
+                        }
+                    }
+                }
+            }
+        });
+    }
+
+    Ok(surviving)
+}
+
+#[allow(
+    clippy::too_many_arguments,
+    clippy::too_many_lines,
+    clippy::if_not_else
+)]
+async fn scan_parquet_object_range(
+    store: &Arc<dyn ObjectStore>,
+    obj: &CandidateObject,
+    source_file: &str,
+    filter: &CompiledSearchFilter,
+    acc: &mut SearchAccumulator,
+    deferred_files: &mut Vec<DeferredParquetFile>,
+    sorted_candidates: &mut Vec<SortedHitCandidate>,
+    sort_seq: &mut u64,
+) {
+    let file_size = match obj.size {
+        Some(sz) => sz,
+        None => match store.head(&obj.location).await {
+            Ok(meta) => meta.size,
+            Err(e) => {
+                acc.record_file_error(source_file, &format!("head failed: {e}"));
+                return;
+            }
+        },
+    };
+
+    let mut file_bytes_read = 0u64;
+    let (parquet_meta, mut segments) =
+        match fetch_parquet_footer(store, &obj.location, file_size, &mut file_bytes_read).await {
+            Ok(res) => res,
+            Err(e) => {
+                acc.report.bytes_read = acc.report.bytes_read.saturating_add(file_bytes_read);
+                acc.record_file_error(source_file, &e);
+                return;
+            }
+        };
+    let arrow_meta =
+        match ArrowReaderMetadata::try_new(Arc::clone(&parquet_meta), ArrowReaderOptions::new()) {
+            Ok(m) => m,
+            Err(e) => {
+                acc.report.bytes_read = acc.report.bytes_read.saturating_add(file_bytes_read);
+                acc.record_file_error(source_file, &format!("arrow schema error: {e}"));
+                return;
+            }
+        };
+
+    let schema_kind = detect_parquet_schema_kind(arrow_meta.schema());
+    let matches_signal = match schema_kind {
+        ParquetSchemaKind::Logs => filter.signal.matches_logs(),
+        ParquetSchemaKind::Traces => filter.signal.matches_traces(),
+        ParquetSchemaKind::Metrics => filter.signal.matches_metrics(),
+    };
+    if !matches_signal
+        || (schema_kind == ParquetSchemaKind::Metrics && !filter.trace_id_hex.is_empty())
+    {
+        acc.report.bytes_read = acc.report.bytes_read.saturating_add(file_bytes_read);
+        acc.report.files_pruned += 1;
+        return;
+    }
+
+    let num_rgs = parquet_meta.num_row_groups();
+    let mut selected_rgs = Vec::with_capacity(num_rgs);
+    for rg_idx in 0..num_rgs {
+        let rg = parquet_meta.row_group(rg_idx);
+        if !row_group_pruned_by_stats(rg, schema_kind, filter) {
+            selected_rgs.push(rg_idx);
+        }
+    }
+    if num_rgs > 0 && selected_rgs.is_empty() {
+        acc.report.bytes_read = acc.report.bytes_read.saturating_add(file_bytes_read);
+        acc.report.files_pruned += 1;
+        return;
+    }
+
+    acc.report.files_scanned += 1;
+    let mut deferred_file_id: Option<usize> = None;
+    let has_agg_or_sort = filter.group_by != GroupBy::None
+        || acc.stats.is_some()
+        || acc.timechart.is_some()
+        || acc.hit_sort.is_some();
+
+    for rg_idx in selected_rgs {
+        let rg = parquet_meta.row_group(rg_idx);
+        let rg_num_rows = usize::try_from(rg.num_rows()).unwrap_or(0);
+        acc.report.rows_scanned = acc.report.rows_scanned.saturating_add(rg_num_rows as u64);
+
+        let surviving_opt = match filter_rg_surviving_rows(
+            store,
+            &obj.location,
+            file_size,
+            &arrow_meta,
+            rg_idx,
+            schema_kind,
+            filter,
+            &mut segments,
+            &mut file_bytes_read,
+        )
+        .await
+        {
+            Ok(s) => s,
+            Err(e) => {
+                acc.record_file_error(source_file, &e);
+                break;
+            }
+        };
+
+        let surviving_count = match surviving_opt.as_ref() {
+            Some(rows) => rows.len(),
+            None => rg_num_rows,
+        };
+        if surviving_count == 0 {
+            continue;
+        }
+
+        let mut hit_rows_to_materialize: Vec<usize> = Vec::new();
+
+        if !has_agg_or_sort {
+            // Fast path: no group_by / stats / timechart / hit_sort.
+            // Count matched rows and identify ONLY those rows falling in [offset, offset + limit).
+            let start_idx = acc.report.rows_matched;
+            let end_idx = start_idx.saturating_add(surviving_count as u64);
+            acc.report.rows_matched = end_idx;
+            if end_idx > acc.end_u64 {
+                acc.report.truncated = true;
+            }
+            let win_lo = start_idx.max(acc.offset_u64);
+            let win_hi = end_idx.min(acc.end_u64);
+            if win_lo < win_hi {
+                let rel_lo = usize::try_from(win_lo - start_idx).unwrap_or(0);
+                let rel_hi = usize::try_from(win_hi - start_idx).unwrap_or(0);
+                match surviving_opt.as_ref() {
+                    Some(rows) => hit_rows_to_materialize.extend_from_slice(&rows[rel_lo..rel_hi]),
+                    None => hit_rows_to_materialize.extend(rel_lo..rel_hi),
+                }
+            }
+        } else {
+            // Read ONLY the columns needed for group_by / stats / timechart / hit_sort.
+            let agg_cols = needed_agg_sort_cols(schema_kind, filter, acc.hit_sort.as_ref());
+            let (root_indices, ranges) =
+                column_ranges_for_names(rg, arrow_meta.schema(), &agg_cols);
+            if !ranges.is_empty()
+                && let Err(e) = fetch_missing_ranges(
+                    store,
+                    &obj.location,
+                    ranges,
+                    &mut segments,
+                    &mut file_bytes_read,
+                )
+                .await
+            {
+                acc.record_file_error(source_file, &e);
+                break;
+            }
+            let sel = surviving_opt
+                .as_ref()
+                .map(|rows| row_selection_from_indices(rows, rg_num_rows));
+            let batches = if root_indices.is_empty() {
+                Vec::new()
+            } else {
+                match read_rg_projected_batches(
+                    &arrow_meta,
+                    file_size,
+                    &segments,
+                    rg_idx,
+                    &root_indices,
+                    sel,
+                ) {
+                    Ok(b) => b,
+                    Err(e) => {
+                        acc.record_file_error(source_file, &e);
+                        break;
+                    }
+                }
+            };
+
+            let needs_metric_body_bytes = acc
+                .hit_sort
+                .as_ref()
+                .is_some_and(|s| s.field == "body_bytes")
+                || filter.pipe.stats.as_ref().is_some_and(|s| {
+                    s.aggs
+                        .iter()
+                        .any(|a| a.func.field() == Some(MetricField::BodyBytes))
+                })
+                || filter
+                    .pipe
+                    .timechart
+                    .as_ref()
+                    .is_some_and(|t| t.agg.func.field() == Some(MetricField::BodyBytes));
+            let mut record_one = |orig_row: usize, batch: Option<&RecordBatch>, r: usize| {
+                let (
+                    ts_ns,
+                    svc,
+                    sev_num,
+                    sev_text,
+                    span_name,
+                    duration_ns,
+                    status_code,
+                    body_bytes,
+                    metric_name,
+                    metric_value,
+                    signal_str,
+                    group_key,
+                ) = match schema_kind {
+                    ParquetSchemaKind::Logs => {
+                        let ts = batch.map_or(0, |b| extract_log_ts_at(b, r));
+                        let sv = batch
+                            .and_then(|b| str_col_at(b, "service_name", r))
+                            .unwrap_or_default();
+                        let sn = batch
+                            .and_then(|b| b.column_by_name("severity_number"))
+                            .and_then(|c| c.as_any().downcast_ref::<UInt8Array>())
+                            .filter(|c| !c.is_null(r))
+                            .map_or(0, |c| c.value(r));
+                        let raw_st = batch
+                            .and_then(|b| str_col_at(b, "severity_text", r))
+                            .unwrap_or_default();
+                        let st = if raw_st.is_empty() && sn > 0 {
+                            severity_num_to_text(sn).to_owned()
+                        } else {
+                            raw_st
+                        };
+                        let b_len = batch
+                            .and_then(|b| str_col_at(b, "body", r))
+                            .map_or(0, |s| s.len());
+                        let gk = filter.group_by.key_for_log(ts, &sv, sn, &st);
+                        (
+                            ts,
+                            sv,
+                            sn,
+                            st,
+                            String::new(),
+                            0u64,
+                            0u8,
+                            b_len,
+                            String::new(),
+                            None,
+                            "logs",
+                            gk,
+                        )
+                    }
+                    ParquetSchemaKind::Traces => {
+                        let ts =
+                            batch.map_or(0, |b| extract_single_ts_at(b, "start_time_unix_nano", r));
+                        let sv = batch
+                            .and_then(|b| str_col_at(b, "service_name", r))
+                            .unwrap_or_default();
+                        let sp = batch
+                            .and_then(|b| str_col_at(b, "span_name", r))
+                            .unwrap_or_default();
+                        let dur = batch.map_or(0, |b| duration_col_at(b, "duration_ns", r));
+                        let sc = batch.map_or(0, |b| status_col_at(b, "status_code", r));
+                        let b_len = sp.len();
+                        let gk = filter.group_by.key_for_trace(ts, &sv, &sp, sc);
+                        (
+                            ts,
+                            sv,
+                            0u8,
+                            String::new(),
+                            sp,
+                            dur,
+                            sc,
+                            b_len,
+                            String::new(),
+                            None,
+                            "traces",
+                            gk,
+                        )
+                    }
+                    ParquetSchemaKind::Metrics => {
+                        let ts = batch.map_or(0, |b| extract_single_ts_at(b, "time_unix_nano", r));
+                        let sv = batch
+                            .and_then(|b| str_col_at(b, "service_name", r))
+                            .unwrap_or_default();
+                        let mn = batch
+                            .and_then(|b| str_col_at(b, "metric_name", r))
+                            .unwrap_or_default();
+                        let mv = batch
+                            .and_then(|b| b.column_by_name("value"))
+                            .and_then(|c| c.as_any().downcast_ref::<Float64Array>())
+                            .filter(|c| !c.is_null(r))
+                            .map(|c| c.value(r));
+                        let b_len = if needs_metric_body_bytes {
+                            let labels = batch
+                                .and_then(|b| str_col_at(b, "labels_json", r))
+                                .filter(|s| !s.is_empty())
+                                .unwrap_or_else(|| "{}".to_owned());
+                            match mv {
+                                Some(v) => format!("{mn}={v} {labels}").len(),
+                                None => format!("{mn} {labels}").len(),
+                            }
+                        } else {
+                            0
+                        };
+                        let gk = filter.group_by.key_for_metric(ts, &sv, &mn);
+                        (
+                            ts,
+                            sv,
+                            0u8,
+                            String::new(),
+                            String::new(),
+                            0u64,
+                            0u8,
+                            b_len,
+                            mn,
+                            mv,
+                            "metrics",
+                            gk,
+                        )
+                    }
+                };
+                let row_ref = MatchedRowRef {
+                    signal: signal_str,
+                    timestamp_ns: ts_ns,
+                    service_name: &svc,
+                    severity_number: sev_num,
+                    severity_text: &sev_text,
+                    span_name: &span_name,
+                    duration_ns,
+                    status_code,
+                    body_bytes,
+                    metric_name: &metric_name,
+                    metric_value,
+                };
+                if acc.record_match(&row_ref, group_key) {
+                    if let Some(ref sort) = acc.hit_sort {
+                        let fid = *deferred_file_id.get_or_insert_with(|| {
+                            let id = deferred_files.len();
+                            deferred_files.push(DeferredParquetFile {
+                                path: obj.location.clone(),
+                                source_file: source_file.to_owned(),
+                                file_size,
+                                schema_kind,
+                                arrow_meta: arrow_meta.clone(),
+                                segments: Vec::new(),
+                            });
+                            id
+                        });
+                        let seq = *sort_seq;
+                        *sort_seq = sort_seq.saturating_add(1);
+                        sorted_candidates.push(SortedHitCandidate {
+                            sort_key: extract_sort_key(&row_ref, &sort.field),
+                            timestamp_ns: ts_ns,
+                            source_file: source_file.to_owned(),
+                            service_name: svc,
+                            seq,
+                            payload: PendingHitPayload::ParquetRow {
+                                file_id: fid,
+                                rg_idx,
+                                row_in_rg: orig_row,
+                            },
+                        });
+                        compact_candidates(sorted_candidates, sort, acc.offset, acc.limit);
+                    } else {
+                        hit_rows_to_materialize.push(orig_row);
+                    }
+                }
+            };
+
+            if batches.is_empty() {
+                for pos in 0..surviving_count {
+                    let orig = surviving_opt.as_ref().map_or(pos, |s| s[pos]);
+                    record_one(orig, None, 0);
+                }
+            } else {
+                let mut pos = 0usize;
+                for batch in &batches {
+                    for r in 0..batch.num_rows() {
+                        let orig = surviving_opt.as_ref().map_or(pos, |s| s[pos]);
+                        pos += 1;
+                        record_one(orig, Some(batch), r);
+                    }
+                }
+            }
+        }
+
+        // Phase 2: materialize full SearchHits (including raw_otlp_log / raw_otlp_span) ONLY for
+        // rows that will actually be returned on this page.
+        if !hit_rows_to_materialize.is_empty() {
+            let payload_cols = hit_payload_cols(schema_kind);
+            let (root_indices, ranges) =
+                column_ranges_for_names(rg, arrow_meta.schema(), payload_cols);
+            if !ranges.is_empty()
+                && let Err(e) = fetch_missing_ranges(
+                    store,
+                    &obj.location,
+                    ranges,
+                    &mut segments,
+                    &mut file_bytes_read,
+                )
+                .await
+            {
+                acc.record_file_error(source_file, &e);
+                break;
+            }
+            let sel = row_selection_from_indices(&hit_rows_to_materialize, rg_num_rows);
+            let batches = match read_rg_projected_batches(
+                &arrow_meta,
+                file_size,
+                &segments,
+                rg_idx,
+                &root_indices,
+                Some(sel),
+            ) {
+                Ok(b) => b,
+                Err(e) => {
+                    acc.record_file_error(source_file, &e);
+                    break;
+                }
+            };
+            for batch in &batches {
+                for r in 0..batch.num_rows() {
+                    acc.push_hit(build_hit_from_batch(batch, r, schema_kind, source_file));
+                }
+            }
+        }
+    }
+
+    if let Some(fid) = deferred_file_id {
+        deferred_files[fid].segments = segments;
+    }
+    acc.report.bytes_read = acc.report.bytes_read.saturating_add(file_bytes_read);
+}
+
+#[allow(clippy::too_many_lines)]
+async fn resolve_sorted_candidates(
+    store: &Arc<dyn ObjectStore>,
+    deferred_files: &mut [DeferredParquetFile],
+    mut candidates: Vec<SortedHitCandidate>,
+    sort: &SortStage,
+    acc: &mut SearchAccumulator,
+) {
+    // Include any NDJSON hits already accumulated in acc.report.hits (with seq preserved via sort).
+    for hit in std::mem::take(&mut acc.report.hits) {
+        let row_ref = MatchedRowRef {
+            signal: &hit.signal,
+            timestamp_ns: hit.timestamp_ns,
+            service_name: &hit.service_name,
+            severity_number: hit.severity_number,
+            severity_text: &hit.severity_text,
+            span_name: &hit.span_name,
+            duration_ns: hit.duration_ns,
+            status_code: hit.status_code,
+            body_bytes: hit.body.len(),
+            metric_name: &hit.metric_name,
+            metric_value: hit.metric_value,
+        };
+        candidates.push(SortedHitCandidate {
+            sort_key: extract_sort_key(&row_ref, &sort.field),
+            timestamp_ns: hit.timestamp_ns,
+            source_file: hit.source_file.clone(),
+            service_name: hit.service_name.clone(),
+            seq: u64::MAX,
+            payload: PendingHitPayload::Materialized(Box::new(hit)),
+        });
+    }
+    sort_candidates(&mut candidates, sort);
+    let start = acc.offset.min(candidates.len());
+    let end = start.saturating_add(acc.limit).min(candidates.len());
+    let page: Vec<SortedHitCandidate> = candidates
+        .into_iter()
+        .skip(start)
+        .take(end - start)
+        .collect();
+
+    // Group winning Parquet rows by (file_id, rg_idx) so each file/rg is fetched at most once.
+    let mut grouped: BTreeMap<(usize, usize), Vec<(usize, usize)>> = BTreeMap::new();
+    for (slot, cand) in page.iter().enumerate() {
+        if let PendingHitPayload::ParquetRow {
+            file_id,
+            rg_idx,
+            row_in_rg,
+        } = cand.payload
+        {
+            grouped
+                .entry((file_id, rg_idx))
+                .or_default()
+                .push((row_in_rg, slot));
+        }
+    }
+
+    let mut resolved: Vec<Option<SearchHit>> = page
+        .into_iter()
+        .map(|c| match c.payload {
+            PendingHitPayload::Materialized(h) => Some(*h),
+            PendingHitPayload::ParquetRow { .. } => None,
+        })
+        .collect();
+
+    for ((file_id, rg_idx), mut row_slots) in grouped {
+        let df = &mut deferred_files[file_id];
+        row_slots.sort_by_key(|&(r, _)| r);
+        let row_indices: Vec<usize> = row_slots.iter().map(|&(r, _)| r).collect();
+        let rg = df.arrow_meta.metadata().row_group(rg_idx);
+        let rg_num_rows = usize::try_from(rg.num_rows()).unwrap_or(0);
+        let (root_indices, ranges) =
+            column_ranges_for_names(rg, df.arrow_meta.schema(), hit_payload_cols(df.schema_kind));
+        let mut read_bytes = 0u64;
+        if !ranges.is_empty()
+            && let Err(e) =
+                fetch_missing_ranges(store, &df.path, ranges, &mut df.segments, &mut read_bytes)
+                    .await
+        {
+            acc.report.bytes_read = acc.report.bytes_read.saturating_add(read_bytes);
+            acc.record_file_error(&df.source_file, &e);
+            continue;
+        }
+        acc.report.bytes_read = acc.report.bytes_read.saturating_add(read_bytes);
+        let sel = row_selection_from_indices(&row_indices, rg_num_rows);
+        let batches = match read_rg_projected_batches(
+            &df.arrow_meta,
+            df.file_size,
+            &df.segments,
+            rg_idx,
+            &root_indices,
+            Some(sel),
+        ) {
+            Ok(b) => b,
+            Err(e) => {
+                acc.record_file_error(&df.source_file, &e);
+                continue;
+            }
+        };
+        let mut pos = 0usize;
+        for batch in &batches {
+            for r in 0..batch.num_rows() {
+                if let Some(&(_, slot)) = row_slots.get(pos) {
+                    resolved[slot] = Some(build_hit_from_batch(
+                        batch,
+                        r,
+                        df.schema_kind,
+                        &df.source_file,
+                    ));
+                }
+                pos += 1;
+            }
+        }
+    }
+
+    acc.report.hits = resolved.into_iter().flatten().collect();
+    // Clear hit_sort so SearchAccumulator::finish does not re-slice an already-paginated page.
+    let returned = u64::try_from(acc.report.hits.len()).unwrap_or(u64::MAX);
+    if acc.offset_u64.saturating_add(returned) < acc.report.rows_matched {
+        acc.report.truncated = true;
+    }
+    acc.hit_sort = None;
+}
+
+#[allow(clippy::too_many_lines)]
 async fn execute_search_inner(req: &SearchRequest) -> Result<SearchReport, String> {
+    let filter = CompiledSearchFilter::from_req(req)?;
+    let started = Instant::now();
+    let mut acc = SearchAccumulator::new(&filter);
+    let mut deferred_files: Vec<DeferredParquetFile> = Vec::new();
+    let mut sorted_candidates: Vec<SortedHitCandidate> = Vec::new();
+    let mut sort_seq = 0u64;
+
+    let dest = req.source.trim();
+    if let Some(raw_path) = dest.strip_prefix("file://") {
+        let fs_path = Path::new(raw_path);
+        if !fs_path.exists() {
+            return Err(format!("search source path does not exist: {raw_path}"));
+        }
+        if fs_path.is_file() {
+            let source_name = fs_path
+                .file_name()
+                .and_then(|n| n.to_str())
+                .unwrap_or(raw_path)
+                .to_owned();
+            if !req.files.is_empty()
+                && !req.files.iter().any(|f| f == &source_name || f == raw_path)
+            {
+                return Ok(acc.finish(filter.top_k, started));
+            }
+            if !is_searchable_extension(&source_name) {
+                return Ok(acc.finish(filter.top_k, started));
+            }
+            if !partition_prefix_overlaps_range(raw_path, filter.from_ns, filter.to_ns) {
+                acc.report.files_pruned += 1;
+                return Ok(acc.finish(filter.top_k, started));
+            }
+            let lower = source_name.to_ascii_lowercase();
+            if lower.ends_with(".parquet") {
+                let parent = fs_path.parent().unwrap_or_else(|| Path::new("."));
+                let local_store: Arc<dyn ObjectStore> = Arc::new(
+                    LocalFileSystem::new_with_prefix(parent)
+                        .map_err(|e| format!("failed opening parent dir for '{raw_path}': {e}"))?,
+                );
+                let size = std::fs::metadata(fs_path).ok().map(|m| m.len());
+                let obj = CandidateObject {
+                    location: ObjPath::from(source_name.as_str()),
+                    size,
+                    e_tag: None,
+                    last_modified_ns: 0,
+                };
+                scan_parquet_object_range(
+                    &local_store,
+                    &obj,
+                    &source_name,
+                    &filter,
+                    &mut acc,
+                    &mut deferred_files,
+                    &mut sorted_candidates,
+                    &mut sort_seq,
+                )
+                .await;
+                if let Some(sort) = acc.hit_sort.clone() {
+                    resolve_sorted_candidates(
+                        &local_store,
+                        &mut deferred_files,
+                        sorted_candidates,
+                        &sort,
+                        &mut acc,
+                    )
+                    .await;
+                }
+            } else {
+                let raw = std::fs::read(fs_path)
+                    .map_err(|e| format!("failed reading search file '{raw_path}': {e}"))?;
+                acc.report.bytes_read = acc.report.bytes_read.saturating_add(raw.len() as u64);
+                match scan_ndjson_file(&lower, &raw, &source_name, &filter, &mut acc) {
+                    Ok(()) => acc.report.files_scanned += 1,
+                    Err(e) => acc.record_file_error(&source_name, &e),
+                }
+            }
+            return Ok(acc.finish(filter.top_k, started));
+        }
+    }
+
+    let (store, prefix) = open_search_store(req)?;
+
+    let mut objects = if req.files.is_empty() {
+        list_candidate_objects_meta(&store, &prefix, &filter, &mut acc.report.files_pruned).await
+    } else {
+        req.files
+            .iter()
+            .map(String::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(|p| CandidateObject {
+                location: ObjPath::from(p),
+                size: None,
+                e_tag: None,
+                last_modified_ns: 0,
+            })
+            .collect()
+    };
+    if objects.len() > filter.max_files {
+        objects.truncate(filter.max_files);
+        acc.report.truncated = true;
+    }
+
+    for obj in &objects {
+        let source_file = obj.location.as_ref();
+        let lower = source_file.to_ascii_lowercase();
+        if lower.ends_with(".parquet") {
+            scan_parquet_object_range(
+                &store,
+                obj,
+                source_file,
+                &filter,
+                &mut acc,
+                &mut deferred_files,
+                &mut sorted_candidates,
+                &mut sort_seq,
+            )
+            .await;
+        } else {
+            let raw = match store.get(&obj.location).await {
+                Ok(res) => match res.bytes().await {
+                    Ok(b) => b,
+                    Err(e) => {
+                        acc.record_file_error(source_file, &format!("read body failed: {e}"));
+                        continue;
+                    }
+                },
+                Err(e) => {
+                    acc.record_file_error(source_file, &format!("download failed: {e}"));
+                    continue;
+                }
+            };
+            acc.report.bytes_read = acc.report.bytes_read.saturating_add(raw.len() as u64);
+            let hits_before = acc.report.hits.len();
+            match scan_ndjson_file(&lower, &raw, source_file, &filter, &mut acc) {
+                Ok(()) => {
+                    acc.report.files_scanned += 1;
+                    if let Some(ref sort) = acc.hit_sort
+                        && acc.report.hits.len() > hits_before
+                    {
+                        for hit in acc.report.hits.drain(hits_before..) {
+                            let row_ref = MatchedRowRef {
+                                signal: &hit.signal,
+                                timestamp_ns: hit.timestamp_ns,
+                                service_name: &hit.service_name,
+                                severity_number: hit.severity_number,
+                                severity_text: &hit.severity_text,
+                                span_name: &hit.span_name,
+                                duration_ns: hit.duration_ns,
+                                status_code: hit.status_code,
+                                body_bytes: hit.body.len(),
+                                metric_name: &hit.metric_name,
+                                metric_value: hit.metric_value,
+                            };
+                            let seq = sort_seq;
+                            sort_seq = sort_seq.saturating_add(1);
+                            sorted_candidates.push(SortedHitCandidate {
+                                sort_key: extract_sort_key(&row_ref, &sort.field),
+                                timestamp_ns: hit.timestamp_ns,
+                                source_file: hit.source_file.clone(),
+                                service_name: hit.service_name.clone(),
+                                seq,
+                                payload: PendingHitPayload::Materialized(Box::new(hit)),
+                            });
+                            compact_candidates(&mut sorted_candidates, sort, acc.offset, acc.limit);
+                        }
+                    }
+                }
+                Err(e) => acc.record_file_error(source_file, &e),
+            }
+        }
+    }
+
+    if let Some(sort) = acc.hit_sort.clone() {
+        resolve_sorted_candidates(
+            &store,
+            &mut deferred_files,
+            sorted_candidates,
+            &sort,
+            &mut acc,
+        )
+        .await;
+    }
+
+    Ok(acc.finish(filter.top_k, started))
+}
+
+#[cfg(test)]
+async fn execute_search_sequential_ref(req: &SearchRequest) -> Result<SearchReport, String> {
     let filter = CompiledSearchFilter::from_req(req)?;
     let started = Instant::now();
     let mut acc = SearchAccumulator::new(&filter);
@@ -3079,23 +5193,27 @@ async fn execute_search_inner(req: &SearchRequest) -> Result<SearchReport, Strin
             }
             let raw = std::fs::read(fs_path)
                 .map_err(|e| format!("failed reading search file '{raw_path}': {e}"))?;
-            acc.report.files_scanned += 1;
-            scan_raw_object(Bytes::from(raw), &source_name, &filter, &mut acc);
+            acc.report.bytes_read = acc.report.bytes_read.saturating_add(raw.len() as u64);
+            scan_raw_object_ref(Bytes::from(raw), &source_name, &filter, &mut acc);
             return Ok(acc.finish(filter.top_k, started));
         }
     }
 
     let (store, prefix) = open_search_store(req)?;
-
     let mut objects = if req.files.is_empty() {
-        list_candidate_objects(&store, &prefix, &filter, &mut acc.report.files_pruned).await
+        list_candidate_objects_meta(&store, &prefix, &filter, &mut acc.report.files_pruned).await
     } else {
         req.files
             .iter()
             .map(String::as_str)
             .map(str::trim)
             .filter(|s| !s.is_empty())
-            .map(ObjPath::from)
+            .map(|p| CandidateObject {
+                location: ObjPath::from(p),
+                size: None,
+                e_tag: None,
+                last_modified_ns: 0,
+            })
             .collect()
     };
     if objects.len() > filter.max_files {
@@ -3103,21 +5221,30 @@ async fn execute_search_inner(req: &SearchRequest) -> Result<SearchReport, Strin
         acc.report.truncated = true;
     }
 
-    for path in objects {
-        let Ok(get_res) = store.get(&path).await else {
-            continue;
+    for obj in objects {
+        let source_file = obj.location.as_ref();
+        let raw = match store.get(&obj.location).await {
+            Ok(res) => match res.bytes().await {
+                Ok(b) => b,
+                Err(e) => {
+                    acc.record_file_error(source_file, &format!("read body failed: {e}"));
+                    continue;
+                }
+            },
+            Err(e) => {
+                acc.record_file_error(source_file, &format!("download failed: {e}"));
+                continue;
+            }
         };
-        let Ok(raw) = get_res.bytes().await else {
-            continue;
-        };
-        acc.report.files_scanned += 1;
-        scan_raw_object(raw, path.as_ref(), &filter, &mut acc);
+        acc.report.bytes_read = acc.report.bytes_read.saturating_add(raw.len() as u64);
+        scan_raw_object_ref(raw, source_file, &filter, &mut acc);
     }
 
     Ok(acc.finish(filter.top_k, started))
 }
 
-fn scan_raw_object(
+#[cfg(test)]
+fn scan_raw_object_ref(
     raw: Bytes,
     source_file: &str,
     filter: &CompiledSearchFilter,
@@ -3125,18 +5252,21 @@ fn scan_raw_object(
 ) {
     let lower = source_file.to_ascii_lowercase();
     if lower.ends_with(".parquet") {
-        scan_parquet_file(raw, source_file, filter, acc);
+        scan_parquet_file_ref(raw, source_file, filter, acc);
     } else {
-        scan_ndjson_file(&lower, &raw, source_file, filter, acc);
+        match scan_ndjson_file(&lower, &raw, source_file, filter, acc) {
+            Ok(()) => acc.report.files_scanned += 1,
+            Err(e) => acc.record_file_error(source_file, &e),
+        }
     }
 }
 
-async fn list_candidate_objects(
+async fn list_candidate_objects_meta(
     store: &Arc<dyn ObjectStore>,
     prefix: &str,
     filter: &CompiledSearchFilter,
     files_pruned: &mut u64,
-) -> Vec<ObjPath> {
+) -> Vec<CandidateObject> {
     let mut stack: Vec<Option<ObjPath>> = vec![if prefix.is_empty() {
         None
     } else {
@@ -3173,10 +5303,15 @@ async fn list_candidate_objects(
                 *files_pruned += 1;
                 continue;
             }
-            out.push(meta.location);
+            out.push(CandidateObject {
+                location: meta.location,
+                size: Some(meta.size),
+                e_tag: meta.e_tag,
+                last_modified_ns: meta.last_modified.timestamp_nanos_opt().unwrap_or(0),
+            });
         }
     }
-    out.sort();
+    out.sort_by(|a, b| a.location.cmp(&b.location));
     out
 }
 
@@ -3226,14 +5361,19 @@ fn detect_parquet_schema_kind(schema: &Schema) -> ParquetSchemaKind {
     }
 }
 
-fn scan_parquet_file(
+#[cfg(test)]
+fn scan_parquet_file_ref(
     raw: Bytes,
     source_file: &str,
     filter: &CompiledSearchFilter,
     acc: &mut SearchAccumulator,
 ) {
-    let Ok(builder) = ParquetRecordBatchReaderBuilder::try_new(raw) else {
-        return;
+    let builder = match ParquetRecordBatchReaderBuilder::try_new(raw) {
+        Ok(b) => b,
+        Err(e) => {
+            acc.record_file_error(source_file, &format!("corrupt parquet: {e}"));
+            return;
+        }
     };
     let schema_kind = detect_parquet_schema_kind(builder.schema());
     let matches_signal = match schema_kind {
@@ -3242,15 +5382,25 @@ fn scan_parquet_file(
         ParquetSchemaKind::Metrics => filter.signal.matches_metrics(),
     };
     if !matches_signal {
+        acc.report.files_pruned += 1;
         return;
     }
-    let Ok(reader) = builder.with_batch_size(4096).build() else {
-        return;
+    let reader = match builder.with_batch_size(4096).build() {
+        Ok(r) => r,
+        Err(e) => {
+            acc.record_file_error(source_file, &format!("parquet reader build failed: {e}"));
+            return;
+        }
     };
+    acc.report.files_scanned += 1;
 
     for batch_res in reader {
-        let Ok(batch) = batch_res else {
-            continue;
+        let batch = match batch_res {
+            Ok(b) => b,
+            Err(e) => {
+                acc.record_file_error(source_file, &format!("parquet batch decode failed: {e}"));
+                break;
+            }
         };
         match schema_kind {
             ParquetSchemaKind::Logs => scan_parquet_log_batch(&batch, source_file, filter, acc),
@@ -3262,6 +5412,7 @@ fn scan_parquet_file(
     }
 }
 
+#[cfg(test)]
 #[allow(clippy::cast_sign_loss)]
 fn scan_parquet_log_batch(
     batch: &RecordBatch,
@@ -3364,6 +5515,7 @@ fn scan_parquet_log_batch(
     }
 }
 
+#[cfg(test)]
 #[allow(clippy::cast_sign_loss)]
 fn scan_parquet_trace_batch(
     batch: &RecordBatch,
@@ -3444,6 +5596,7 @@ fn scan_parquet_trace_batch(
     }
 }
 
+#[cfg(test)]
 #[allow(clippy::cast_sign_loss)]
 fn scan_parquet_metric_batch(
     batch: &RecordBatch,
@@ -3603,27 +5756,34 @@ fn status_col_at(batch: &RecordBatch, col_name: &str, row: usize) -> u8 {
     0
 }
 
-fn decompress_bounded<'a>(lower_path: &str, raw: &'a [u8]) -> Option<Cow<'a, [u8]>> {
+fn decompress_bounded<'a>(lower_path: &str, raw: &'a [u8]) -> Result<Cow<'a, [u8]>, String> {
     let ext = Path::new(lower_path).extension().and_then(|e| e.to_str());
     let limit = (MAX_DECOMPRESSED_BYTES as u64).saturating_add(1);
     if ext.is_some_and(|e| e.eq_ignore_ascii_case("gz")) {
         let mut dec = GzDecoder::new(raw);
         let mut buf = Vec::with_capacity((raw.len().saturating_mul(3)).min(MAX_DECOMPRESSED_BYTES));
-        dec.by_ref().take(limit).read_to_end(&mut buf).ok()?;
+        dec.by_ref()
+            .take(limit)
+            .read_to_end(&mut buf)
+            .map_err(|e| format!("gzip decompression failed: {e}"))?;
         if buf.len() > MAX_DECOMPRESSED_BYTES {
-            return None;
+            return Err("gzip payload exceeds max decompressed size".to_owned());
         }
-        Some(Cow::Owned(buf))
+        Ok(Cow::Owned(buf))
     } else if ext.is_some_and(|e| e.eq_ignore_ascii_case("zst")) {
-        let mut dec = zstd::stream::read::Decoder::new(raw).ok()?;
+        let mut dec = zstd::stream::read::Decoder::new(raw)
+            .map_err(|e| format!("zstd decoder init failed: {e}"))?;
         let mut buf = Vec::with_capacity((raw.len().saturating_mul(3)).min(MAX_DECOMPRESSED_BYTES));
-        dec.by_ref().take(limit).read_to_end(&mut buf).ok()?;
+        dec.by_ref()
+            .take(limit)
+            .read_to_end(&mut buf)
+            .map_err(|e| format!("zstd decompression failed: {e}"))?;
         if buf.len() > MAX_DECOMPRESSED_BYTES {
-            return None;
+            return Err("zstd payload exceeds max decompressed size".to_owned());
         }
-        Some(Cow::Owned(buf))
+        Ok(Cow::Owned(buf))
     } else {
-        Some(Cow::Borrowed(raw))
+        Ok(Cow::Borrowed(raw))
     }
 }
 
@@ -3633,10 +5793,8 @@ fn scan_ndjson_file(
     source_file: &str,
     filter: &CompiledSearchFilter,
     acc: &mut SearchAccumulator,
-) {
-    let Some(data) = decompress_bounded(lower_path, raw) else {
-        return;
-    };
+) -> Result<(), String> {
+    let data = decompress_bounded(lower_path, raw)?;
     let path_is_traces = path_has_segment(source_file, "traces");
 
     for line in data.split(|&b| b == b'\n') {
@@ -3647,6 +5805,7 @@ fn scan_ndjson_file(
         acc.report.rows_scanned += 1;
         scan_ndjson_row(trimmed, path_is_traces, source_file, filter, acc);
     }
+    Ok(())
 }
 
 #[derive(Default)]
@@ -6483,5 +8642,477 @@ mod tests {
         assert!(compact_rep.truncated);
         assert_eq!(compact_rep.hits[0].timestamp_ns, 299);
         assert_eq!(compact_rep.hits[4].timestamp_ns, 295);
+    }
+
+    fn normalize_report_for_parity(mut rep: SearchReport) -> SearchReport {
+        rep.elapsed_ms = 0;
+        rep.bytes_read = 0;
+        rep.rows_scanned = 0;
+        rep.files_scanned = 0;
+        rep.files_pruned = 0;
+        // Normalize error messages to the offending source file prefix so minor
+        // wording differences between full-read and range-read parsers do not mask parity.
+        rep.errors = rep
+            .errors
+            .into_iter()
+            .map(|e| e.split(':').next().unwrap_or("").to_owned())
+            .collect();
+        rep
+    }
+
+    async fn assert_parity_with_sequential_ref(
+        req: &SearchRequest,
+    ) -> (SearchReport, SearchReport) {
+        let fast = execute_search(req).await.unwrap();
+        let seq = execute_search_sequential_ref(req).await.unwrap();
+        let fast_norm = normalize_report_for_parity(fast.clone());
+        let seq_norm = normalize_report_for_parity(seq.clone());
+        assert_eq!(
+            fast_norm.to_json(),
+            seq_norm.to_json(),
+            "JSON mismatch vs sequential reference for req={req:?}"
+        );
+        assert_eq!(fast.file_errors, seq.file_errors);
+        assert!(
+            fast.rows_scanned <= seq.rows_scanned,
+            "fast scanned more rows ({}) than seq ({})",
+            fast.rows_scanned,
+            seq.rows_scanned
+        );
+        assert_eq!(
+            fast.files_scanned + fast.files_pruned + fast.file_errors,
+            seq.files_scanned + seq.files_pruned + seq.file_errors,
+            "file accounting mismatch: fast=({},{},{}) seq=({},{},{})",
+            fast.files_scanned,
+            fast.files_pruned,
+            fast.file_errors,
+            seq.files_scanned,
+            seq.files_pruned,
+            seq.file_errors
+        );
+        (fast, seq)
+    }
+
+    #[tokio::test]
+    #[allow(clippy::too_many_lines)]
+    async fn randomized_differential_parity_range_reads_pruning_and_file_errors() {
+        use crate::cold::{MetricArrowBatcher, SpanArrowBatcher};
+        use parquet::file::properties::EnabledStatistics;
+
+        let dir = fresh_temp_dir("step1-diff-parity");
+        let base_ns: u64 = 1_736_935_200_000_000_000;
+        let hour_ns: u64 = 3_600_000_000_000;
+        let min_ns: u64 = 60_000_000_000;
+
+        let mut rng_state: u64 = 0x1234_5678_9ABC_DEF0;
+        let mut next_u64 = || -> u64 {
+            rng_state = rng_state.wrapping_add(0x9E37_79B9_7F4A_7C15);
+            let mut z = rng_state;
+            z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+            z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+            z ^ (z >> 31)
+        };
+
+        let services = [
+            "payments-api",
+            "payments-worker",
+            "auth-api",
+            "checkout-svc",
+            "ledger-core",
+            "edge-gw",
+        ];
+        let words = [
+            "timeout",
+            "declined",
+            "retrying",
+            "healthy",
+            "kestrel_rare_token",
+            "circuit_open",
+        ];
+
+        // 1. Write 4 multi-row-group log Parquet files (3 row groups each: distinct hours, services, severities)
+        for file_idx in 0..4usize {
+            let mut batches = Vec::new();
+            let file_ts = base_ns + (file_idx as u64 % 2) * hour_ns;
+            for rg_idx in 0..3usize {
+                let mut batcher = LogArrowBatcher::new(64, 1024 * 1024, Duration::from_secs(10));
+                let now = Instant::now();
+                let rg_svc = services[(file_idx * 2 + rg_idx) % services.len()];
+                let rg_sev: u8 = match rg_idx {
+                    0 => 9,
+                    1 => 13,
+                    _ => 17,
+                };
+                for row in 0..24usize {
+                    let r = next_u64();
+                    let ts = file_ts + (rg_idx as u64) * 10 * min_ns + (row as u64) * 1_000_000_000;
+                    let use_obs_only = file_idx == 3 && rg_idx == 0 && row % 5 == 0;
+                    let mut tid = [0u8; 16];
+                    if file_idx == 2 && rg_idx == 2 && row == 7 {
+                        tid = [
+                            0xDE, 0xAD, 0xBE, 0xEF, 0x01, 0x02, 0x03, 0x04, 0x05, 0x06, 0x07, 0x08,
+                            0x09, 0x0A, 0x0B, 0x0C,
+                        ];
+                    } else if row % 7 != 0 {
+                        tid[..8].copy_from_slice(&r.to_le_bytes());
+                        tid[8..].copy_from_slice(&next_u64().to_le_bytes());
+                    }
+                    let tid_slice: &[u8] = if row % 7 == 0 { &[] } else { &tid };
+                    let sid = r.to_le_bytes();
+                    let word = if file_idx == 1 && rg_idx == 2 && row == 5 {
+                        "kestrel_rare_token"
+                    } else {
+                        let widx = usize::try_from(r % ((words.len() - 2) as u64)).unwrap();
+                        words[widx]
+                    };
+                    let body = format!(
+                        " seq={} op={word} code={} detail={r:016x} ",
+                        row + 1,
+                        200 + (r % 300)
+                    );
+                    let pad = format!("{r:0128x}");
+                    let wire = build_otlp_log_wire_with_trace(
+                        rg_svc.as_bytes(),
+                        if use_obs_only { 0 } else { ts },
+                        rg_sev,
+                        if row % 4 == 0 {
+                            b""
+                        } else {
+                            severity_num_to_text(rg_sev).as_bytes()
+                        },
+                        body.as_bytes(),
+                        tid_slice,
+                        &sid,
+                        &[(b"pad", pad.as_bytes()), (b"env", b"prod")],
+                    );
+                    let _ = crate::wire::scan_export_logs_request(&wire, |mut l| {
+                        if use_obs_only {
+                            l.observed_time_unix_nano = ts;
+                        }
+                        batcher.push_log(&l, now);
+                    });
+                }
+                batches.push(batcher.finish_batch(file_ts).unwrap().unwrap().batch);
+            }
+            let mut buf = Vec::new();
+            // File 3 deliberately disables Parquet statistics (simulating old/external files without stats).
+            let props = WriterProperties::builder()
+                .set_compression(PqCompression::UNCOMPRESSED)
+                .set_statistics_enabled(if file_idx == 3 {
+                    EnabledStatistics::None
+                } else {
+                    EnabledStatistics::Page
+                })
+                .set_max_row_group_row_count(Some(24))
+                .build();
+            let mut writer =
+                ArrowWriter::try_new(&mut buf, batches[0].schema(), Some(props)).unwrap();
+            for b in &batches {
+                writer.write(b).unwrap();
+            }
+            writer.close().unwrap();
+            let key = format_signal_partition_key(
+                "",
+                "logs",
+                "diff",
+                file_ts,
+                100 + file_idx as u64,
+                file_idx as u64,
+            );
+            let full = dir.join(&key);
+            std::fs::create_dir_all(full.parent().unwrap()).unwrap();
+            std::fs::write(&full, &buf).unwrap();
+        }
+
+        // 2. Write 2 trace Parquet files + 2 metric Parquet files via real batchers
+        for file_idx in 0..2usize {
+            let file_ts = base_ns + (file_idx as u64) * hour_ns;
+            let mut sbatch = SpanArrowBatcher::new(64, 1024 * 1024, Duration::from_secs(10));
+            let now = Instant::now();
+            for row in 0..20usize {
+                let r = next_u64();
+                let svc = services[(file_idx * 3 + row) % services.len()];
+                let mut tid = [0u8; 16];
+                tid[..8].copy_from_slice(&r.to_le_bytes());
+                tid[8..].copy_from_slice(&next_u64().to_le_bytes());
+                if file_idx == 1 && row == 9 {
+                    tid[0] = 0xDE;
+                    tid[1] = 0xAD;
+                    tid[2] = 0xBE;
+                }
+                let sid = r.to_le_bytes();
+                let st = file_ts + (row as u64) * min_ns;
+                let dur = ((r % 500) + 1) * 1_000_000;
+                let span_wire = build_otlp_span_wire(
+                    svc.as_bytes(),
+                    tid,
+                    sid,
+                    if row % 2 == 0 {
+                        b"POST /v1/charge"
+                    } else {
+                        b"GET /v1/status"
+                    },
+                    st,
+                    st + dur,
+                    u8::try_from(row % 3).unwrap(),
+                    &[(b"region", b"us-east-1")],
+                );
+                let _ = crate::wire::scan_export_trace_request(&span_wire, |s| {
+                    sbatch.push_span(&s, now).unwrap();
+                });
+            }
+            let fb = sbatch.finish_batch(file_ts).unwrap().unwrap();
+            let pq = crate::cold::encode_parquet_zstd(&fb.batch, 1).unwrap();
+            let key = format_signal_partition_key(
+                "",
+                "traces",
+                "diff",
+                file_ts,
+                200 + file_idx as u64,
+                file_idx as u64,
+            );
+            let full = dir.join(&key);
+            std::fs::create_dir_all(full.parent().unwrap()).unwrap();
+            std::fs::write(&full, &pq).unwrap();
+
+            let mut mbatch = MetricArrowBatcher::new(64, 1024 * 1024, Duration::from_secs(10));
+            for row in 0..16usize {
+                let r = next_u64();
+                let svc = services[(file_idx + row) % services.len()];
+                let mname = if row % 2 == 0 {
+                    "req_latency"
+                } else {
+                    "cpu_pct"
+                };
+                let val = f64::from(u32::try_from(r % 1000).unwrap()) / 10.0;
+                let mw = make_test_metric_wire(svc, mname, file_ts + (row as u64) * min_ns, val);
+                mbatch.push_otlp_metrics_wire(&mw);
+            }
+            let (mb, _) = mbatch.finish().unwrap().unwrap();
+            let mpq = crate::cold::encode_parquet_zstd(&mb, 1).unwrap();
+            let mkey = format_signal_partition_key(
+                "",
+                "metrics",
+                "diff",
+                file_ts,
+                300 + file_idx as u64,
+                file_idx as u64,
+            );
+            let mfull = dir.join(&mkey);
+            std::fs::create_dir_all(mfull.parent().unwrap()).unwrap();
+            std::fs::write(&mfull, &mpq).unwrap();
+        }
+
+        // 3. Add NDJSON (.ndjson + .ndjson.gz) plus corrupt & truncated files
+        let nd_line = format!(
+            "{{\"timestamp_ns\":{},\"service\":\"payments-api\",\"severity\":17,\"body\":\"ndjson timeout\",\"trace_id\":\"deadbeef0000\"}}\n",
+            base_ns + 5_000
+        );
+        std::fs::write(dir.join("good.ndjson"), nd_line.as_bytes()).unwrap();
+        std::fs::write(dir.join("corrupt_short.parquet"), b"PAR1").unwrap();
+        std::fs::write(dir.join("corrupt_bad_magic.parquet"), b"0123456789ABCDEF").unwrap();
+        std::fs::write(dir.join("corrupt_bad.ndjson.gz"), b"not-gzip-data").unwrap();
+        std::fs::write(dir.join("corrupt_bad.ndjson.zst"), b"not-zstd-data").unwrap();
+
+        let source = format!("file://{}", dir.display());
+
+        // 4. Deterministic + randomized query matrix covering every feature
+        let fixed_queries = vec![
+            SearchRequest {
+                source: source.clone(),
+                signal: "logs".to_owned(),
+                trace_id_hex: "deadbeef0102030405060708090a0b0c".to_owned(),
+                ..Default::default()
+            },
+            SearchRequest {
+                source: source.clone(),
+                signal: "logs".to_owned(),
+                trace_id_hex: "DEADb".to_owned(),
+                ..Default::default()
+            },
+            SearchRequest {
+                source: source.clone(),
+                signal: "logs".to_owned(),
+                trace_id_hex: "zzzz_nonhex".to_owned(),
+                ..Default::default()
+            },
+            SearchRequest {
+                source: source.clone(),
+                signal: "logs".to_owned(),
+                body_regex: "kestrel_rare_token".to_owned(),
+                ..Default::default()
+            },
+            SearchRequest {
+                source: source.clone(),
+                signal: "logs".to_owned(),
+                body_regex: " seq=([1-9]|1[0-2]) ".to_owned(),
+                min_severity: 13,
+                service: "pay*".to_owned(),
+                ..Default::default()
+            },
+            SearchRequest {
+                source: source.clone(),
+                signal: "all".to_owned(),
+                group_by: "service".to_owned(),
+                limit: 10,
+                offset: 5,
+                ..Default::default()
+            },
+            SearchRequest {
+                source: source.clone(),
+                signal: "all".to_owned(),
+                query: "service=*api* | stats count(), avg(duration_ms), p50(duration_ms), p95(duration_ms), p99(duration_ms), sum(body_bytes), min(severity_number), max(timestamp_ns) by service, signal | sort -count | limit 8".to_owned(),
+                ..Default::default()
+            },
+            SearchRequest {
+                source: source.clone(),
+                signal: "all".to_owned(),
+                query: "| timechart span=5m avg(metric_value) by service".to_owned(),
+                ..Default::default()
+            },
+            SearchRequest {
+                source: source.clone(),
+                signal: "traces".to_owned(),
+                query: "| sort -duration_ms | limit 7".to_owned(),
+                offset: 2,
+                ..Default::default()
+            },
+            SearchRequest {
+                source: source.clone(),
+                signal: "logs".to_owned(),
+                query: "| sort +body_bytes | limit 5".to_owned(),
+                offset: 3,
+                ..Default::default()
+            },
+            SearchRequest {
+                source: source.clone(),
+                signal: "metrics".to_owned(),
+                body_regex: "req_latency=".to_owned(),
+                group_by: "metric".to_owned(),
+                ..Default::default()
+            },
+            SearchRequest {
+                source: source.clone(),
+                signal: "metrics".to_owned(),
+                trace_id_hex: "dead".to_owned(),
+                ..Default::default()
+            },
+            SearchRequest {
+                source: source.clone(),
+                signal: "all".to_owned(),
+                from_ns: Some(base_ns + 10 * min_ns),
+                to_ns: Some(base_ns + 25 * min_ns),
+                group_by: "hour".to_owned(),
+                ..Default::default()
+            },
+        ];
+
+        for req in &fixed_queries {
+            let (fast, seq) = assert_parity_with_sequential_ref(req).await;
+            // Verify corrupt/truncated files were counted and surfaced in errors.
+            assert_eq!(fast.file_errors, 4, "expected 4 corrupt file errors");
+            assert_eq!(fast.errors.len(), 4);
+            assert!(fast.bytes_read <= seq.bytes_read);
+        }
+
+        // Verify substantial byte reduction on selective & group_by queries!
+        let (fast_tid, seq_tid) = assert_parity_with_sequential_ref(&fixed_queries[0]).await;
+        assert!(
+            fast_tid.bytes_read < seq_tid.bytes_read / 2,
+            "expected range+projection bytes_read ({}) < half of sequential ({})",
+            fast_tid.bytes_read,
+            seq_tid.bytes_read
+        );
+        let (fast_gb, seq_gb) = assert_parity_with_sequential_ref(&fixed_queries[5]).await;
+        assert!(
+            fast_gb.bytes_read < seq_gb.bytes_read,
+            "expected group_by projection bytes_read ({}) < sequential ({})",
+            fast_gb.bytes_read,
+            seq_gb.bytes_read
+        );
+
+        // 5. 40 randomized queries across all signals, filters, group_by, pagination
+        let sig_choices = ["logs", "traces", "metrics", "all"];
+        let svc_choices = [
+            "",
+            "*",
+            "payments-api",
+            "pay*",
+            "*-api",
+            "auth-???",
+            "nonexistent",
+        ];
+        let tid_choices = ["", "dead", "deadb", "deadbeef", "00"];
+        let sev_choices = [0u8, 9, 13, 17, 21];
+        let re_choices = [
+            "",
+            "timeout",
+            "declined|retrying",
+            "code=[23][0-9]{2}",
+            "POST",
+        ];
+        let gb_choices = [
+            "",
+            "service",
+            "severity",
+            "hour",
+            "span_name",
+            "status",
+            "metric",
+        ];
+        for _ in 0..40 {
+            let r1 = usize::try_from(next_u64() & 0xFFFF_FFFF).unwrap();
+            let r2 = usize::try_from(next_u64() & 0xFFFF_FFFF).unwrap();
+            let from_ns = match r1 % 4 {
+                0 => None,
+                1 => Some(base_ns),
+                2 => Some(base_ns + 15 * min_ns),
+                _ => Some(base_ns + hour_ns),
+            };
+            let to_ns = match (r1 >> 3) % 4 {
+                0 => None,
+                1 => Some(base_ns + 20 * min_ns),
+                2 => Some(base_ns + hour_ns + 30 * min_ns),
+                _ => Some(base_ns + 2 * hour_ns),
+            };
+            let (from_ns, to_ns) = match (from_ns, to_ns) {
+                (Some(a), Some(b)) if a > b => (Some(b), Some(a)),
+                other => other,
+            };
+            let req = SearchRequest {
+                source: source.clone(),
+                signal: sig_choices[r1 % sig_choices.len()].to_owned(),
+                from_ns,
+                to_ns,
+                service: svc_choices[(r1 >> 2) % svc_choices.len()].to_owned(),
+                trace_id_hex: tid_choices[(r1 >> 5) % tid_choices.len()].to_owned(),
+                min_severity: sev_choices[(r1 >> 8) % sev_choices.len()],
+                body_regex: re_choices[r2 % re_choices.len()].to_owned(),
+                group_by: gb_choices[(r2 >> 3) % gb_choices.len()].to_owned(),
+                limit: 1 + (r2 % 15),
+                offset: (r2 >> 6) % 8,
+                top_k: 1 + ((r2 >> 9) % 10),
+                ..Default::default()
+            };
+            let _ = assert_parity_with_sequential_ref(&req).await;
+        }
+
+        // 6. Missing explicit file download error + SearchReport JSON/table round-trip of errors
+        let missing_req = SearchRequest {
+            source: source.clone(),
+            files: vec!["does_not_exist.parquet".to_owned()],
+            ..Default::default()
+        };
+        let (miss_fast, _) = assert_parity_with_sequential_ref(&missing_req).await;
+        assert_eq!(miss_fast.file_errors, 1);
+        assert_eq!(miss_fast.errors.len(), 1);
+        assert!(miss_fast.errors[0].contains("does_not_exist.parquet"));
+        let json_rt = SearchReport::from_json(miss_fast.to_json().as_bytes()).unwrap();
+        assert_eq!(json_rt, miss_fast);
+        let tbl = miss_fast.to_table();
+        assert!(tbl.contains("file_errors=1"));
+        assert!(tbl.contains("does_not_exist.parquet"));
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
