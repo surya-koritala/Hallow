@@ -6823,30 +6823,19 @@ async fn list_dirs(
     store: &Arc<dyn ObjectStore>,
     dirs: Vec<Option<ObjPath>>,
 ) -> Vec<(Option<ObjPath>, object_store::Result<ListResult>)> {
-    let mut out = Vec::with_capacity(dirs.len());
+    let list = async |dir: Option<ObjPath>| {
+        let listed = store.list_with_delimiter(dir.as_ref()).await;
+        (dir, listed)
+    };
     if outside_runtime() {
+        let mut out = Vec::with_capacity(dirs.len());
         for dir in dirs {
-            let listed = store.list_with_delimiter(dir.as_ref()).await;
-            out.push((dir, listed));
+            out.push(list(dir).await);
         }
         return out;
     }
-    let mut lists = JoinSet::new();
-    for dir in dirs {
-        let store = Arc::clone(store);
-        lists.spawn(async move {
-            let listed = store.list_with_delimiter(dir.as_ref()).await;
-            (dir, listed)
-        });
-    }
-    while let Some(done) = lists.join_next().await {
-        out.push(done.unwrap_or_else(|e| {
-            let source = Box::new(e);
-            let store = "search";
-            (None, Err(object_store::Error::Generic { store, source }))
-        }));
-    }
-    out
+    // (not as tasks: those would go on for a moment when the other way to list was faster)
+    futures_util::future::join_all(dirs.into_iter().map(list)).await
 }
 
 fn signal_dir_pruned(signal: SearchSignal, path: &str) -> bool {

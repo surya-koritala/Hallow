@@ -438,8 +438,9 @@ mod tests {
             let c = Arc::clone(&cache);
             handles.push(std::thread::spawn(move || {
                 for i in 0..40usize {
+                    // All threads write the same bytes to a shared path, as for a real file.
                     let path = format!("logs/shard_{}.parquet", i % 12);
-                    let payload = vec![u8::try_from((i % 200) + 1).unwrap(); 128];
+                    let payload = vec![u8::try_from(i % 12 + 1).unwrap(); 128];
                     c.put(&path, "e1", 0, 128, &payload);
                     if let Some(got) = c.get(&path, "e1", 0, 128) {
                         assert_eq!(got.as_ref(), payload.as_slice());
