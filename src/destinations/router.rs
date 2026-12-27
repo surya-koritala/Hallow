@@ -937,6 +937,28 @@ impl DestRuntime {
             .is_some_and(|mu| mu.lock().is_ok_and(|w| w.has_pending()))
     }
 
+    /// With `wal_mode = "always"` every batch goes through the WAL, so small ones are collected there.
+    fn collects_in_wal(&self) -> bool {
+        self.cfg.wal_mode.trim().eq_ignore_ascii_case("always")
+            && self.cfg.effective_batch_limits().max_rows > 1
+    }
+
+    fn wal_has_full_batch(&self) -> bool {
+        let limits = self.cfg.effective_batch_limits();
+        self.wal.as_ref().is_some_and(|mu| {
+            mu.lock().is_ok_and(|w| {
+                w.has_full_segment()
+                    || w.total_bytes() >= limits.max_bytes as u64
+                    || w.pending_events() >= limits.max_rows as u64
+            })
+        })
+    }
+
+    /// The oldest and the newest segment on disk.
+    fn wal_segment_ids(&self) -> Option<(u64, u64)> {
+        self.wal.as_ref()?.lock().ok()?.segment_ids()
+    }
+
     fn spill_to_wal_shutdown_overflow(
         &self,
         signal: DestSignal,
@@ -2573,8 +2595,20 @@ async fn drain_pending_wal_segments(
     dlq_seq: &AtomicU64,
     shutdown_rx: &mut watch::Receiver<bool>,
 ) {
+    let collect = dest.collects_in_wal();
+    if collect {
+        dest.seal_wal_if_nonempty();
+    }
+    let newest = dest.wal_segment_ids().map(|(_, newest)| newest);
     for _ in 0..MAX_WAL_SEGMENTS_PER_TICK {
         if is_shutdown(shutdown_rx) {
+            break;
+        }
+        // What came in since then waits for more, unless it is enough already.
+        if collect
+            && dest.wal_segment_ids().map(|(oldest, _)| oldest) > newest
+            && !dest.wal_has_full_batch()
+        {
             break;
         }
         match drain_one_wal_segment(dest, pacer, dlq_seq, shutdown_rx).await {
@@ -2920,6 +2954,9 @@ async fn run_destination_worker(
     let mut drain_tick = tokio::time::interval(Duration::from_millis(WAL_DRAIN_INTERVAL_MS));
     drain_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     let mut pacer = DrainPacer::new(dest.cfg.wal_drain_max_bps);
+    let collects_in_wal = dest.collects_in_wal();
+    // What an earlier run left is sent at once.
+    let mut send_wal_at = dest.wal_has_pending().then(Instant::now);
     let mut rx_closed = false;
     let mut shutting_down = is_shutdown(&shutdown_rx);
 
@@ -3034,10 +3071,22 @@ async fn run_destination_worker(
                 .await;
             }
             () = dest.wal_notify.notified(), if wait_wal_notify => {
-                drain_pending_wal_segments(dest, &mut pending_wal_spill, &mut pacer, &dlq_seq, &mut shutdown_rx).await;
+                if !collects_in_wal {
+                    drain_pending_wal_segments(dest, &mut pending_wal_spill, &mut pacer, &dlq_seq, &mut shutdown_rx).await;
+                }
             }
             _ = drain_tick.tick(), if can_drain_wal => {
-                drain_pending_wal_segments(dest, &mut pending_wal_spill, &mut pacer, &dlq_seq, &mut shutdown_rx).await;
+                let max_wait = Duration::from_millis(limits.max_wait_ms);
+                let send_at = *send_wal_at.get_or_insert_with(|| Instant::now() + max_wait);
+                if !collects_in_wal
+                    || Instant::now() >= send_at
+                    || dest.wal_has_full_batch()
+                {
+                    drain_pending_wal_segments(dest, &mut pending_wal_spill, &mut pacer, &dlq_seq, &mut shutdown_rx).await;
+                    if dest.circuit_breaker.is_closed() {
+                        send_wal_at = None;
+                    }
+                }
             }
         }
     }
@@ -4199,6 +4248,49 @@ mod tests {
         assert_eq!(rows(), expected.concat());
         let requests = seen.lock().unwrap().len();
         assert!(requests <= 12, "{requests} requests");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn batches_that_always_go_to_disk_wait_for_more() {
+        const ROWS: usize = 12;
+        let (addr, _down, seen, srv) = spawn_request_recorder().await;
+        let dir = std::env::temp_dir().join(format!("hallow-wal-collect-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let cfg = DestinationsConfig {
+            enabled: true,
+            destinations: vec![DestinationConfig {
+                name: "ch".to_owned(),
+                kind: DestinationKind::Clickhouse,
+                endpoint: format!("http://{addr}"),
+                batch_max_wait_ms: 1_500,
+                wal_mode: "always".to_owned(),
+                wal_dir: dir.to_string_lossy().into_owned(),
+                ..Default::default()
+            }],
+            routes: Vec::new(),
+        };
+        let router = DestinationRouter::spawn(&cfg).unwrap();
+        for i in 0..ROWS {
+            let row = format!("{{\"n\":{i}}}\n");
+            let batch = one_row_batch(format!("http://{addr}/in"), "application/x-ndjson", &row);
+            assert!(router.enqueue_preencoded_backpressured(0, batch, 1).await);
+            tokio::time::sleep(Duration::from_millis(60)).await;
+        }
+        let rows = || {
+            let seen = seen.lock().unwrap();
+            let bodies: Vec<u8> = seen.iter().flat_map(|(.., body)| body.to_vec()).collect();
+            String::from_utf8(bodies).unwrap().lines().count()
+        };
+        let wait = Instant::now() + Duration::from_secs(10);
+        while rows() < ROWS && Instant::now() < wait {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        router.shutdown().await;
+        srv.abort();
+        assert_eq!(rows(), ROWS);
+        let requests = seen.lock().unwrap().len();
+        assert!(requests <= 2, "{requests} requests");
         let _ = std::fs::remove_dir_all(&dir);
     }
 

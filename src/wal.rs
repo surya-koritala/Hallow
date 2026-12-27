@@ -251,6 +251,24 @@ impl DiskWal {
         self.total_bytes
     }
 
+    /// The oldest and the newest segment on disk.
+    pub fn segment_ids(&self) -> Option<(u64, u64)> {
+        let mut ids = self.segments.keys();
+        let oldest = *ids.next()?;
+        Some((oldest, ids.next_back().copied().unwrap_or(oldest)))
+    }
+
+    /// Events in all segments on disk.
+    pub fn pending_events(&self) -> u64 {
+        self.segment_events.values().sum()
+    }
+
+    /// Whether waiting for more bytes would not make the oldest segment any larger.
+    #[inline]
+    pub fn has_full_segment(&self) -> bool {
+        self.total_bytes >= self.segment_bytes.min(self.max_disk_bytes / 2)
+    }
+
     /// Configured maximum disk capacity in bytes.
     #[inline]
     pub const fn max_disk_bytes(&self) -> u64 {
