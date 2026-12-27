@@ -18,7 +18,7 @@ pub(crate) struct LogFields<'a> {
     pub span_id: &'a [u8],
     /// Names and texts that the source has at hand.
     pub list: &'a [(&'a [u8], &'a [u8])],
-    pub syslog: Option<SyslogNumbers>,
+    pub syslog: Option<&'a SyslogHeader<'a>>,
     /// An OTLP `LogRecord`, or only its attributes.
     pub record: &'a [u8],
     /// An OTLP `Resource`, which is masked as a whole.
@@ -69,6 +69,39 @@ impl SyslogNumbers {
     }
 }
 
+/// What the header of a syslog message has besides the time, severity and service. Texts that are
+/// not there are `None`.
+#[derive(Debug, Clone, Copy, Default)]
+pub(crate) struct SyslogHeader<'a> {
+    pub numbers: Option<SyslogNumbers>,
+    pub host: Option<&'a [u8]>,
+    pub app: Option<&'a [u8]>,
+    pub process: Option<&'a [u8]>,
+    pub message: Option<&'a [u8]>,
+    /// The part of the line that the texts are in. The same part means the same texts.
+    pub words: &'a [u8],
+    /// There is structured data (`[id name="value"]`) too.
+    pub has_data: bool,
+}
+
+impl SyslogHeader<'_> {
+    pub(crate) fn for_each(&self, mut f: impl FnMut(&'static [u8], Value<'_>)) {
+        for (name, text) in [
+            (b"host".as_slice(), self.host),
+            (b"app_name", self.app),
+            (b"proc_id", self.process),
+            (b"msg_id", self.message),
+        ] {
+            if let Some(text) = text {
+                f(name, Value::Text(text));
+            }
+        }
+        if let Some(numbers) = self.numbers {
+            numbers.for_each(|name, number| f(name, Value::Safe(number)));
+        }
+    }
+}
+
 /// The number of the attributes in a `LogRecord` and in a `Resource`.
 pub(crate) const RECORD_ATTRIBUTES: u32 = 6;
 pub(crate) const RESOURCE_ATTRIBUTES: u32 = 1;
@@ -90,8 +123,8 @@ impl<'a> LogFields<'a> {
         for (name, text) in self.list {
             f(name, Value::Text(text));
         }
-        if let Some(numbers) = self.syslog {
-            numbers.for_each(|name, number| f(name, Value::Safe(number)));
+        if let Some(header) = self.syslog {
+            header.for_each(&mut f);
         }
         for_each_attribute(self.record, RECORD_ATTRIBUTES, |name, value| {
             if !self.has_id(name) {
@@ -142,6 +175,9 @@ impl<'a> LogFields<'a> {
 
     fn has_own(&self, name: &[u8]) -> bool {
         let mut found = self.list.iter().any(|(n, _)| *n == name);
+        if let Some(header) = self.syslog {
+            header.for_each(|n, _| found |= n == name);
+        }
         for_each_attribute(self.record, RECORD_ATTRIBUTES, |n, _| found |= n == name);
         found
     }

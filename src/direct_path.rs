@@ -87,8 +87,8 @@ use crate::byte_marks::{AT_SIGN, ByteMarks, SEPARATOR, SPECIAL};
 use crate::config::HallowConfig;
 use crate::control::preview::LiveCaptureHub;
 use crate::destinations::fields::{
-    FieldsText, LogFields, RECORD_ATTRIBUTES, SyslogNumbers, Value, for_each_attribute,
-    for_each_resource_attribute, is_number, value_text,
+    FieldsText, LogFields, RECORD_ATTRIBUTES, SyslogHeader, SyslogNumbers, Value,
+    for_each_attribute, for_each_resource_attribute, is_number, value_text,
 };
 use crate::destinations::http_sinks::{
     EncodedHttpBatch, append_path_if_missing, clickhouse_insert_uri, splunk_event_id,
@@ -1255,79 +1255,51 @@ fn usual_header_words<'a>(
     ))
 }
 
-/// What the header of a syslog message has besides the time, severity and service. Texts that are
-/// not there are `None`.
-#[derive(Debug, Clone, Copy, Default)]
-struct SyslogHeader<'a> {
-    numbers: Option<SyslogNumbers>,
-    host: Option<&'a [u8]>,
-    app: Option<&'a [u8]>,
-    process: Option<&'a [u8]>,
-    message: Option<&'a [u8]>,
-    /// It has structured data (`[id name="value"]`).
-    has_data: bool,
+/// Call `f` with all fields of the message `line`, which starts with `header`.
+#[inline]
+fn with_syslog_fields(
+    line: &[u8],
+    header: &SyslogHeader<'_>,
+    tape: &mut Option<EventTape>,
+    f: impl FnOnce(&LogFields<'_>),
+) {
+    if header.has_data {
+        return with_structured_data(line, header, tape, f);
+    }
+    f(&LogFields {
+        syslog: Some(header),
+        ..Default::default()
+    });
 }
 
-impl SyslogHeader<'_> {
-    /// Call `f` with all fields of the message `line` that this is the header of.
-    #[inline]
-    fn with_all_fields(
-        &self,
-        line: &[u8],
-        tape: &mut Option<EventTape>,
-        f: impl FnOnce(&LogFields<'_>),
-    ) {
-        if self.has_data {
-            self.with_data(line, tape, f);
-        } else {
-            self.with_words(f);
-        }
-    }
-
-    #[inline]
-    fn with_words(&self, f: impl FnOnce(&LogFields<'_>)) {
-        let mut list = [(&[][..], &[][..]); 4];
-        let mut len = 0;
-        for (name, text) in [
-            (b"host".as_slice(), self.host),
-            (b"app_name", self.app),
-            (b"proc_id", self.process),
-            (b"msg_id", self.message),
-        ] {
-            if let Some(text) = text {
-                list[len] = (name, text);
-                len += 1;
-            }
-        }
-        f(&LogFields {
-            list: &list[..len],
-            syslog: self.numbers,
+/// Structured data is rare, so such a message is read like on the standard path.
+#[cold]
+fn with_structured_data(
+    line: &[u8],
+    header: &SyslogHeader<'_>,
+    tape: &mut Option<EventTape>,
+    f: impl FnOnce(&LogFields<'_>),
+) {
+    let tape = tape.get_or_insert_with(|| EventTape::with_capacity(8 * 1024, 64, 4));
+    tape.clear();
+    let event = tape.push_event(EventKind::Log, 0, 9, b"", b"");
+    let _ = parse_syslog_into(tape, event, line, DEFAULT_SYSLOG_YEAR);
+    let list: Vec<_> = tape
+        .iter_fields(event)
+        .filter_map(|(name, value)| match value {
+            FieldValue::Str(text) => Some((name, tape.slice(text))),
+            _ => None,
+        })
+        .take(MAX_SYSLOG_TEXTS)
+        .collect();
+    f(&LogFields {
+        list: &list,
+        syslog: Some(&SyslogHeader {
+            numbers: header.numbers,
             ..Default::default()
-        });
-    }
-
-    /// Same as [`Self::with_words`] for a message with structured data. That is rare, so it is
-    /// read like on the standard path.
-    #[cold]
-    fn with_data(&self, line: &[u8], tape: &mut Option<EventTape>, f: impl FnOnce(&LogFields<'_>)) {
-        let tape = tape.get_or_insert_with(|| EventTape::with_capacity(8 * 1024, 64, 4));
-        tape.clear();
-        let event = tape.push_event(EventKind::Log, 0, 9, b"", b"");
-        let _ = parse_syslog_into(tape, event, line, DEFAULT_SYSLOG_YEAR);
-        let list: Vec<_> = tape
-            .iter_fields(event)
-            .filter_map(|(name, value)| match value {
-                FieldValue::Str(text) => Some((name, tape.slice(text))),
-                _ => None,
-            })
-            .take(MAX_SYSLOG_TEXTS)
-            .collect();
-        f(&LogFields {
-            list: &list,
-            syslog: self.numbers,
-            ..Default::default()
-        });
-    }
+        }),
+        ..Default::default()
+    });
 }
 
 fn skip_syslog_sd(src: &[u8], pos: &mut usize) {
@@ -1512,6 +1484,7 @@ fn parse_syslog_text<'a>(
         header.app = given(app);
         header.process = given(process);
         header.message = given(message);
+        header.words = &rest[host.as_ptr().addr() - rest.as_ptr().addr()..pos];
         let svc = if app == b"-" || app.is_empty() {
             fallback_svc
         } else {
@@ -1558,6 +1531,8 @@ fn parse_syslog_text<'a>(
         }
     }
     header.host = next_ws_token(rest, &mut pos, separators);
+    let host_at = pos - header.host.map_or(0, <[u8]>::len);
+    header.words = &rest[host_at..pos];
     while pos < rest.len() && rest[pos] == b' ' {
         pos += 1;
     }
@@ -1577,6 +1552,7 @@ fn parse_syslog_text<'a>(
             tag
         };
         header.app = Some(app);
+        header.words = &rest[host_at..=pos + colon];
         let svc = if app.is_empty() { fallback_svc } else { app };
         let msg = tail[colon + 1..]
             .strip_prefix(b" ")
@@ -1990,13 +1966,85 @@ impl KeptFields {
     }
 }
 
+/// The fields in a syslog header, as they are and encoded.
+#[derive(Debug, Default)]
+struct KeptHeader {
+    raw: Vec<u8>,
+    numbers: Option<SyslogNumbers>,
+    text: FieldsText,
+}
+
+/// The headers of logs that came before. Most logs have one that is among them.
+#[derive(Debug, Default)]
+struct KeptHeaders(Vec<KeptHeader>);
+
+impl KeptHeaders {
+    const SLOTS: usize = 64;
+
+    #[inline]
+    fn slot(raw: &[u8]) -> usize {
+        let (words, rest) = raw.as_chunks::<8>();
+        let mut last = [0; 8];
+        last[..rest.len()].copy_from_slice(rest);
+        let hash = words
+            .iter()
+            .chain([&last])
+            .fold(raw.len() as u64, |hash, word| {
+                (hash.rotate_left(23) ^ u64::from_le_bytes(*word))
+                    .wrapping_mul(0x9E37_79B9_7F4A_7C15)
+            });
+        (hash >> 58) as usize
+    }
+
+    /// What `header` is when encoded.
+    #[inline]
+    fn text(
+        &mut self,
+        form: &FieldsForm,
+        header: &SyslogHeader<'_>,
+        masking: &mut Masking<'_>,
+    ) -> &FieldsText {
+        if self.0.is_empty() {
+            self.0.resize_with(Self::SLOTS, KeptHeader::default);
+        }
+        let kept = &mut self.0[Self::slot(header.words)];
+        if !same_name(&kept.raw, header.words) || kept.numbers != header.numbers {
+            Self::encode(kept, form, header, masking);
+        }
+        &kept.text
+    }
+
+    #[cold]
+    fn encode(
+        kept: &mut KeptHeader,
+        form: &FieldsForm,
+        header: &SyslogHeader<'_>,
+        masking: &mut Masking<'_>,
+    ) {
+        kept.text.clear();
+        let mut keep = header.words.len() <= MAX_KEPT_NAME_BYTES;
+        header.for_each(|name, value| {
+            let text = masking.field(name, value);
+            // (what was masked is masked and counted again for the next log)
+            keep &= matches!(text, Some(Cow::Borrowed(_)));
+            if let Some(text) = text {
+                form.add(&mut kept.text, name, &text);
+            }
+        });
+        kept.raw.clear();
+        kept.numbers = header.numbers;
+        if keep {
+            kept.raw.extend_from_slice(header.words);
+        }
+    }
+}
+
 /// Encodes the fields of the rows of one destination.
 #[derive(Debug, Default)]
 struct RowFields {
     /// Those that only this row has.
     own: FieldsText,
-    /// The numbers in syslog headers, for each severity.
-    syslog: [(Option<SyslogNumbers>, FieldsText); 8],
+    headers: KeptHeaders,
     record: KeptFields,
     resource: KeptFields,
     /// Two of the fields in `record` and `resource` may have the same name.
@@ -2041,13 +2089,17 @@ impl RowFields {
                 form.add(&mut self.own, name, &text);
             }
         }
-        let syslog = &mut self.syslog[fields.syslog.map_or(0, |n| usize::from(n.priority & 7))];
-        if syslog.0 != fields.syslog {
-            syslog.0 = fields.syslog;
-            syslog.1.clear();
-            if let Some(numbers) = fields.syslog {
-                numbers.for_each(|name, number| form.add(&mut syslog.1, name, number));
+        let mut header = &FieldsText::default();
+        match fields.syslog {
+            Some(syslog) if !syslog.words.is_empty() => {
+                header = self.headers.text(form, syslog, masking);
             }
+            Some(syslog) => syslog.for_each(|name, value| {
+                if let Some(text) = masking.field(name, value) {
+                    form.add(&mut self.own, name, &text);
+                }
+            }),
+            None => {}
         }
         if new_record {
             for_each_attribute(fields.record, RECORD_ATTRIBUTES, |name, value| {
@@ -2064,7 +2116,7 @@ impl RowFields {
                 form.add(&mut self.resource.text, name, &value_text(value));
             });
         }
-        let parts = [&self.own, &syslog.1, &self.record.text, &self.resource.text];
+        let parts = [&self.own, header, &self.record.text, &self.resource.text];
         form.write(&parts, out);
     }
 }
@@ -2749,7 +2801,7 @@ impl DirectBatchSession {
         }
         let body = raw.part(rec.body);
         let mut tape = self.tape.take();
-        header.with_all_fields(raw.text, &mut tape, |fields| {
+        with_syslog_fields(raw.text, &header, &mut tape, |fields| {
             self.push_with_body(&rec, body, fields, true, state, source_max_rows, ready);
         });
         self.tape = tape;
@@ -3566,7 +3618,7 @@ pub fn encode_syslog_frames_direct_for_dest(
         if rec.timestamp_ns == 0 {
             rec.timestamp_ns = fallback_ts_ns;
         }
-        header.with_all_fields(raw, &mut None, |fields| dest.push(&rec, fields));
+        with_syslog_fields(raw, &header, &mut None, |fields| dest.push(&rec, fields));
     }
     dest.finish()
 }
@@ -3590,7 +3642,7 @@ pub(crate) fn assert_marks_change_nothing(line: LogText<'_>, pii: &PiiFirewall) 
         let rec = parse_syslog_text(line, b"syslog", &mut DayCache::default(), &mut header)?;
         let mut cache = pii.new_cache();
         let mut d = DirectDestBuffer::new(4096, None);
-        header.with_all_fields(line.text, &mut None, |fields| {
+        with_syslog_fields(line.text, &header, &mut None, |fields| {
             d.append_encoded(
                 &target,
                 rec.timestamp_ns,
@@ -4351,6 +4403,13 @@ final_route = true
         }
     }
 
+    fn replaced(text: &[u8], from: &[u8], to: &[u8]) -> Vec<u8> {
+        match text.strip_prefix(from) {
+            Some(rest) => [to, rest].concat(),
+            None => text.to_vec(),
+        }
+    }
+
     /// An OTLP request with every kind of field.
     fn otlp_with_all_fields() -> Bytes {
         fn any(field: u32, value: &[u8]) -> Vec<u8> {
@@ -4455,6 +4514,13 @@ final_route = true
             b"<34>Oct 11 22:14:15 h2 no tag",
             b"plain e@example.com",
         ];
+        // (each header comes again, and once more with another priority)
+        let again: Vec<_> = frames
+            .iter()
+            .map(|frame| replaced(frame, b"<165>", b"<14>"))
+            .collect();
+        let again = again.iter().map(Vec::as_slice);
+        let frames: Vec<&[u8]> = frames.iter().chain(&frames).copied().chain(again).collect();
         let masking = |default_action| PiiConfig {
             enabled: true,
             default_action,

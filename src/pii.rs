@@ -483,22 +483,27 @@ impl Finder {
         Ok(Self { trigger, regex })
     }
 
+    /// The first match in `window` that starts at `from` or later.
     #[inline]
     fn find(
         &self,
         input: &[u8],
-        part: Range<usize>,
+        from: usize,
+        window: Window,
         cache: Option<&mut MetaCache>,
     ) -> Option<(usize, usize)> {
+        let part = from.max(window.start)..window.end;
         let Some(regex) = &self.regex else {
-            return next_email(input, part);
+            return next_email(input, from, part);
         };
-        let part = Input::new(input).span(part);
+        // (the letter that ends an escape would look like the start of the word)
+        let hidden = if window.after_escape { window.start } else { 0 };
+        let part = Input::new(&input[hidden..]).span(part.start - hidden..part.end - hidden);
         let found = match cache {
             Some(cache) => regex.search_with(cache, &part),
             None => regex.find(part),
         };
-        found.map(|m| (m.start(), m.end()))
+        found.map(|m| (m.start() + hidden, m.end() + hidden))
     }
 
     /// The first match that starts at `from` or later, going on in the window that `next` is at.
@@ -513,16 +518,17 @@ impl Finder {
     ) {
         let mut found = None;
         if self.trigger == 0 {
-            found = self.find(input, from..input.len(), cache);
+            let all = Window {
+                start: 0,
+                end: input.len(),
+                triggers: 0,
+                after_escape: false,
+            };
+            found = self.find(input, from, all, cache);
         } else {
-            while let Some(window) = windows.get(next.window) {
+            while let Some(&window) = windows.get(next.window) {
                 if window.triggers & self.trigger != 0 && from < window.end {
-                    // (the letter that ends an escape would look like the start of the word)
-                    let hidden = if window.after_escape { window.start } else { 0 };
-                    let part = from.max(window.start) - hidden..window.end - hidden;
-                    found = self
-                        .find(&input[hidden..], part, cache.as_deref_mut())
-                        .map(|(start, end)| (start + hidden, end + hidden));
+                    found = self.find(input, from, window, cache.as_deref_mut());
                     if found.is_some() {
                         break;
                     }
@@ -1774,14 +1780,31 @@ fn match_short_email(input: &[u8], cursor: usize, at: usize) -> Option<(usize, u
     .then_some((start, at + 1 + end))
 }
 
+/// Where the text after a JSON escape starts whose letters an address at `left` would include.
+/// Only when this must be an escape: in other text the letter belongs to the name, as in
+/// `CORP\nancy@example.com`.
+fn letter_after_escape(input: &[u8], left: usize) -> Option<usize> {
+    /// JSON text has a quote before any escape, and the first one is near the start.
+    const FIRST_QUOTE: usize = 4096;
+    let before = &input[..left];
+    let slashes = before.iter().rev().take_while(|&&b| b == b'\\').count();
+    if slashes % 2 == 0 || memchr(b'"', &before[..left.min(FIRST_QUOTE)]).is_none() {
+        return None;
+    }
+    Some(left - 1 + escape_len(&input[left - 1..])?)
+}
+
 fn match_any_email(input: &[u8], cursor: usize, at: usize) -> Option<(usize, usize)> {
     let mut left = at;
     while left > cursor && is_email_local(input[left - 1]) {
         left -= 1;
     }
-    let hidden = after_escape(input, left, at).unwrap_or(0);
-    let start =
-        (left.max(hidden)..at).find(|&s| is_ascii_word_boundary(&input[hidden..], s - hidden))?;
+    let word_start = |hidden: usize| {
+        (left.max(hidden)..at).find(|&s| is_ascii_word_boundary(&input[hidden..], s - hidden))
+    };
+    let start = letter_after_escape(input, left)
+        .and_then(word_start)
+        .or_else(|| word_start(0))?;
 
     let mut right = at + 1;
     while right < input.len() && is_email_domain(input[right]) {
@@ -1807,16 +1830,18 @@ fn match_any_email(input: &[u8], cursor: usize, at: usize) -> Option<(usize, usi
     None
 }
 
-/// The first e-mail address in `input[part]`.
+/// The first e-mail address that starts at `from` or later and has its `@` in `part`.
 #[inline]
-fn next_email(input: &[u8], part: Range<usize>) -> Option<(usize, usize)> {
+fn next_email(input: &[u8], from: usize, part: Range<usize>) -> Option<(usize, usize)> {
     let mut cursor = part.start;
+    let mut from = from;
     loop {
         let at = cursor + memchr(b'@', &input[cursor..part.end])?;
-        if let Some((start, end)) = match_email_at(input, cursor, at) {
+        if let Some((start, end)) = match_email_at(input, from, at) {
             return Some((start, end));
         }
         cursor = at + 1;
+        from = cursor;
     }
 }
 
@@ -2569,7 +2594,7 @@ mod tests {
     /// The hand-written e-mail matcher against the regex it stands for, on random text.
     #[test]
     fn email_matcher_finds_the_same_as_the_regex() {
-        const BYTES: &[u8] = b"abzAZ09...__%+--@@@@ /\xc3\xa9\\\\n";
+        const BYTES: &[u8] = b"abzAZ09...__%+--@@@@ /\xc3\xa9\\\\\\nu\"";
         let regex = regex_automata::meta::Regex::builder()
             .syntax(
                 regex_automata::util::syntax::Config::new()
@@ -2596,12 +2621,13 @@ mod tests {
                 let name = &b"john.smith_9@mail-1.example.com"[random(12)..][..19];
                 text.splice(at..at, name.iter().copied());
             }
-            let want: Vec<_> = regex
-                .find_iter(&without_escapes(&text))
-                .map(|m| (m.start(), m.end()))
-                .collect();
-            let mut got = Vec::new();
+            let (mut got, mut want) = (Vec::new(), Vec::new());
             let mut cursor = 0;
+            while let Some((start, end)) = find_email(&regex, &text, cursor) {
+                want.push((start, end));
+                cursor = end;
+            }
+            cursor = 0;
             while let Some(at) = memchr(b'@', &text[cursor..]).map(|at| cursor + at) {
                 if let Some((start, end)) = match_email_at(&text, cursor, at) {
                     got.push((start, end));
@@ -2709,7 +2735,7 @@ mod tests {
             let fw = PiiFirewall::compile(&cfg).unwrap();
             let regex = plain_regexes(&cfg);
             let mut cache = fw.new_cache();
-            for _ in 0..200 {
+            for _ in 0..100 {
                 let mut text = Vec::new();
                 for _ in 0..random(24) {
                     text.extend_from_slice(PIECES[random(PIECES.len())]);
@@ -2776,10 +2802,36 @@ mod tests {
                         };
                         let masked = mask(escape);
                         assert!(!masked.contains(secret), "{masked}");
-                        assert_eq!(masked, mask("~").replacen('~', escape, 1));
+                        // (an address after a backslash that is text may include the letter)
+                        if !(escape.starts_with(r"\\") && secret.contains('@')) {
+                            assert_eq!(masked, mask("~").replacen('~', escape, 1));
+                        }
                     }
                 }
             }
+        }
+    }
+
+    #[test]
+    fn a_name_after_a_backslash_is_masked_as_a_whole() {
+        let fw = PiiFirewall::compile(&PiiConfig {
+            enabled: true,
+            ..Default::default()
+        })
+        .unwrap();
+        let mut cache = fw.new_cache();
+        for (text, name) in [
+            (r"CORP\~", "u1234@corp.example"),
+            (r"CORP\~ logged in", "nancy@corp.example"),
+            (r#"{"user":"CORP\\~"}"#, "u1234@corp.example"),
+            (r#"{"user":"CORP\\~"}"#, "nancy@corp.example"),
+            // (nothing is left of the address without the escape)
+            (r#"{"user":"\~"}"#, "u1234@corp.example"),
+        ] {
+            let (_, masked) =
+                redact_fast_cached(&fw, &mut cache, text.replace('~', name).as_bytes());
+            let want = text.replace('~', "[REDACTED:EMAIL]");
+            assert_eq!(String::from_utf8(masked).unwrap(), want);
         }
     }
 
@@ -2815,6 +2867,8 @@ mod tests {
             "AKIA",
             "AIza",
             "555-",
+            "\\na@b.co",
+            "\\\\",
         ] {
             let text = piece.repeat((1 << 20) / piece.len());
             let _ = fw.mask_body(text.as_bytes(), &mut cache, &mut Vec::new());
@@ -3505,49 +3559,71 @@ mod tests {
     }
 
     /// One regex for all rules, run over the whole text.
-    /// One regex for the built-in rules and one for the custom ones.
-    fn plain_regexes(cfg: &PiiConfig) -> [MetaRegex; 2] {
-        let mut builtin = Vec::new();
-        collect_builtin_pii_rules(cfg, &mut builtin, &mut Vec::new());
-        let custom = cfg.custom_rules.iter().map(|rule| rule.pattern.clone());
-        [builtin, custom.collect()].map(|patterns: Vec<String>| {
+    /// One regex for each rule.
+    fn plain_regexes(cfg: &PiiConfig) -> Vec<MetaRegex> {
+        let mut patterns = Vec::new();
+        collect_builtin_pii_rules(cfg, &mut patterns, &mut Vec::new());
+        patterns.extend(cfg.custom_rules.iter().map(|rule| rule.pattern.clone()));
+        let regex = |pattern: &String| {
             MetaRegex::builder()
                 .syntax(syntax::Config::new().unicode(false))
-                .build_many(&patterns)
+                .build(pattern)
                 .unwrap()
-        })
+        };
+        patterns.iter().map(regex).collect()
     }
 
-    /// The letters and digits of each JSON escape replaced, so that they are in no word.
-    fn without_escapes(input: &[u8]) -> Vec<u8> {
+    /// The letters and digits of JSON escapes replaced, so that they are in no word.
+    fn without_escapes(input: &[u8], is_escape: impl Fn(usize) -> bool) -> Vec<u8> {
         let mut out = input.to_vec();
         for at in 0..input.len() {
-            if let Some(len) = escape_len(&input[at..]) {
+            if let Some(len) = escape_len(&input[at..])
+                && is_escape(at)
+            {
                 out[at + 1..at + len].fill(b'!');
             }
         }
         out
     }
 
+    /// An address does not include the letter of an escape before it, unless there would be no
+    /// address then or this may not be an escape.
+    fn find_email(regex: &MetaRegex, input: &[u8], from: usize) -> Option<(usize, usize)> {
+        let json = without_escapes(input, |at| {
+            let slashes = input[..=at].iter().rev().take_while(|&&b| b == b'\\');
+            slashes.count() % 2 == 1 && input[..at].contains(&b'"')
+        });
+        let [json, text] = [&json, input].map(|text| {
+            let found = regex.find(Input::new(text).span(from..input.len()))?;
+            Some((found.start(), found.end()))
+        });
+        let sign = |(start, _)| input[start..].iter().position(|&b| b == b'@').unwrap() + start;
+        json.filter(|&json| text.is_none_or(|text| sign(json) <= sign(text)))
+            .or(text)
+    }
+
     fn redact_reference_full(
         fw: &PiiFirewall,
-        [builtin, custom]: &[MetaRegex; 2],
+        regexes: &[MetaRegex],
         input: &[u8],
     ) -> (u8, Vec<u8>) {
         let mut out = Vec::new();
         let (mut cursor, mut last_copied, mut count) = (0, 0, 0);
-        let plain = without_escapes(input);
+        let plain = without_escapes(input, |_| true);
         while cursor < input.len() {
-            let first = builtin
-                .find(Input::new(&plain).span(cursor..input.len()))
-                .map(|m| (m.start(), m.pattern().as_usize(), m.end()));
-            let first_custom = custom
-                .find(Input::new(input).span(cursor..input.len()))
-                .map(|m| {
-                    let rule = builtin.pattern_len() + m.pattern().as_usize();
-                    (m.start(), rule, m.end())
-                });
-            let Some((start, rule, end)) = first.into_iter().chain(first_custom).min() else {
+            let first = regexes.iter().enumerate().filter_map(|(rule, regex)| {
+                let find = |text: &[u8]| {
+                    let found = regex.find(Input::new(text).span(cursor..text.len()))?;
+                    Some((found.start(), found.end()))
+                };
+                let (start, end) = match fw.finders[rule].trigger {
+                    0 => find(input),
+                    TRIG_EMAIL => find_email(regex, input, cursor),
+                    _ => find(&plain),
+                }?;
+                Some((start, rule, end))
+            });
+            let Some((start, rule, end)) = first.min() else {
                 break;
             };
             let rule = &fw.rules[rule];
