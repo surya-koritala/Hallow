@@ -3,6 +3,78 @@
 
 use wide::u8x64;
 
+/// Which kinds of personal data [`find_starts`] looks for. All bits set for yes, none for no.
+#[derive(Debug, Clone, Copy, Default)]
+pub(crate) struct Wanted {
+    pub(crate) card: u64,
+    pub(crate) ssn: u64,
+    pub(crate) github: u64,
+    pub(crate) ip: u64,
+    pub(crate) phone: u64,
+}
+
+/// Mark the bytes of `text` where personal data may be, one bit per byte. Marks too many rather
+/// than too few: what is next to a block of 64 bytes is not looked at.
+pub(crate) fn find_starts(text: &[[u8; 64]], wanted: &Wanted, starts: &mut [u64]) {
+    #[cfg(target_arch = "x86_64")]
+    {
+        if let Some(simd) = pulp::x86::V4::try_new() {
+            return simd.vectorize(wide_x86::Starts512 {
+                simd,
+                text,
+                wanted,
+                starts,
+            });
+        }
+        if let Some(simd) = pulp::x86::V3::try_new() {
+            return simd.vectorize(wide_x86::Starts256 {
+                simd,
+                text,
+                wanted,
+                starts,
+            });
+        }
+    }
+    for (block, starts) in text.iter().zip(starts) {
+        *starts = starts_in(byte_classes(block), wanted);
+    }
+}
+
+/// Digits, 3 to 6, dashes, letters that keys and e-mail addresses have, underscores, b and h, dots.
+type Classes = [u64; 7];
+
+#[inline(always)]
+#[allow(clippy::inline_always)]
+fn starts_in(classes: Classes, wanted: &Wanted) -> u64 {
+    let [digit, three_to_six, dash, letter, underscore, b_or_h, dot] = classes;
+    let next = |mark: u64, by: u32| (mark >> by) | !(u64::MAX >> by);
+    let prev = |mark: u64, by: u32| (mark << by) | !(u64::MAX << by);
+    let three_digits = next(digit, 1) & next(digit, 2);
+    letter
+        | (wanted.card & three_to_six & three_digits & next(digit, 3) & !(digit << 1))
+        | (wanted.ssn & dash & prev(digit, 1) & next(digit, 1) & next(dash, 3))
+        | (wanted.github & underscore & (prev(b_or_h, 1) | prev(b_or_h, 2)))
+        | (wanted.ip & dot & prev(digit, 1) & next(digit, 1))
+        | (wanted.phone & digit & three_digits & !(digit >> 3))
+}
+
+#[inline]
+fn byte_classes(block: &[u8; 64]) -> Classes {
+    let text = u8x64::from(*block);
+    let is = |b: u8| text.simd_eq(u8x64::splat(b));
+    let from = |first: u8, count: u8| (text - u8x64::splat(first)).simd_lt(u8x64::splat(count));
+    [
+        from(b'0', 10),
+        from(b'3', 4),
+        is(b'-'),
+        is(b'@') | is(b'A') | is(b'J') | is(b'z'),
+        is(b'_'),
+        is(b'b') | is(b'h'),
+        is(b'.'),
+    ]
+    .map(u8x64::to_bitmask)
+}
+
 /// Line ends.
 pub(crate) const NEWLINE: usize = 0;
 /// Spaces, tabs and line ends.
@@ -117,9 +189,111 @@ fn mark_blocks(text: &[[u8; 64]], marks: &mut [Block]) {
 
 #[cfg(target_arch = "x86_64")]
 mod wide_x86 {
-    use super::Block;
-    use core::arch::x86_64::{__m256i, __m512i};
+    use super::{Block, Wanted, starts_in};
+    use core::arch::x86_64::{__m128i, __m256i, __m512i};
     use pulp::x86::{V3, V4};
+
+    /// The bits a byte may have for its first and for its second half. A byte is in a class if
+    /// both halves have its bit.
+    const HALVES: [[u8; 16]; 2] = {
+        let classes: [(usize, &[u8]); 8] = [
+            (0x3, &[0, 1, 2, 3, 4, 5, 6, 7, 8, 9]),
+            (0x3, &[3, 4, 5, 6]),
+            (0x2, &[0xD]),
+            (0x4, &[0x0, 0x1, 0xA]),
+            (0x7, &[0xA]),
+            (0x5, &[0xF]),
+            (0x6, &[0x2, 0x8]),
+            (0x2, &[0xE]),
+        ];
+        let mut halves = [[0; 16]; 2];
+        let mut class = 0;
+        while class < 8 {
+            let (first, second) = classes[class];
+            halves[0][first] |= 1 << class;
+            let mut i = 0;
+            while i < second.len() {
+                halves[1][second[i] as usize] |= 1 << class;
+                i += 1;
+            }
+            class += 1;
+        }
+        halves
+    };
+    /// Bits of [`super::Classes`], in the same order.
+    const CLASS_BITS: [u8; 7] = [0x01, 0x02, 0x04, 0x18, 0x20, 0x40, 0x80];
+
+    /// 64 bytes at once.
+    pub(super) struct Starts512<'a> {
+        pub(super) simd: V4,
+        pub(super) text: &'a [[u8; 64]],
+        pub(super) wanted: &'a Wanted,
+        pub(super) starts: &'a mut [u64],
+    }
+
+    impl pulp::NullaryFnOnce for Starts512<'_> {
+        type Output = ();
+        #[inline(always)]
+        fn call(self) {
+            let (all, bytes) = (self.simd.avx512f, self.simd.avx512bw);
+            let [first, second] =
+                HALVES.map(|half| all._mm512_broadcast_i32x4(pulp::cast::<_, __m128i>(half)));
+            let low = all._mm512_set1_epi8(0x0F);
+            let class_bits = CLASS_BITS.map(|bits| all._mm512_set1_epi8(bits.cast_signed()));
+            for (block, starts) in self.text.iter().zip(self.starts) {
+                let text: __m512i = pulp::cast(*block);
+                let top = all._mm512_and_si512(bytes._mm512_srli_epi16::<4>(text), low);
+                // (bytes from 0x80 get no bits from the second one)
+                let found = all._mm512_and_si512(
+                    bytes._mm512_shuffle_epi8(first, top),
+                    bytes._mm512_shuffle_epi8(second, text),
+                );
+                let classes = class_bits.map(|bits| bytes._mm512_test_epi8_mask(found, bits));
+                *starts = starts_in(classes, self.wanted);
+            }
+        }
+    }
+
+    /// 32 bytes at once.
+    pub(super) struct Starts256<'a> {
+        pub(super) simd: V3,
+        pub(super) text: &'a [[u8; 64]],
+        pub(super) wanted: &'a Wanted,
+        pub(super) starts: &'a mut [u64],
+    }
+
+    impl pulp::NullaryFnOnce for Starts256<'_> {
+        type Output = ();
+        #[inline(always)]
+        fn call(self) {
+            let (avx, avx2) = (self.simd.avx, self.simd.avx2);
+            let [first, second] =
+                HALVES.map(|half| avx2._mm256_broadcastsi128_si256(pulp::cast::<_, __m128i>(half)));
+            let low = avx._mm256_set1_epi8(0x0F);
+            let class_bits = CLASS_BITS.map(|bits| avx._mm256_set1_epi8(bits.cast_signed()));
+            for (block, starts) in self.text.iter().zip(self.starts) {
+                let halves: [__m256i; 2] = pulp::cast(*block);
+                let found = halves.map(|text| {
+                    let top = avx2._mm256_and_si256(avx2._mm256_srli_epi16::<4>(text), low);
+                    avx2._mm256_and_si256(
+                        avx2._mm256_shuffle_epi8(first, top),
+                        avx2._mm256_shuffle_epi8(second, text),
+                    )
+                });
+                let classes = class_bits.map(|bits| {
+                    let [low, high] = found.map(|found| {
+                        let none = avx2._mm256_cmpeq_epi8(
+                            avx2._mm256_and_si256(found, bits),
+                            avx._mm256_setzero_si256(),
+                        );
+                        u64::from(!avx2._mm256_movemask_epi8(none).cast_unsigned())
+                    });
+                    low | (high << 32)
+                });
+                *starts = starts_in(classes, self.wanted);
+            }
+        }
+    }
 
     /// 64 bytes at once.
     pub(super) struct Avx512<'a> {
@@ -253,6 +427,84 @@ mod tests {
                     simd.vectorize(wide_x86::Avx2 { simd, text, marks });
                     assert_eq!(*marks, [want], "{b} at {at}");
                 }
+            }
+        }
+    }
+
+    /// Rules of [`starts_in`], byte by byte.
+    fn starts_simply(text: &[u8; 64], wanted: &Wanted) -> u64 {
+        let digit = |at: Option<usize>, unknown: bool| {
+            at.and_then(|at| text.get(at))
+                .map_or(unknown, u8::is_ascii_digit)
+        };
+        let is = |at: Option<usize>, any: &[u8]| {
+            at.and_then(|at| text.get(at))
+                .is_none_or(|b| any.contains(b))
+        };
+        let mut starts = 0;
+        for (i, &b) in text.iter().enumerate() {
+            let after = |n: usize| Some(i + n);
+            let before = |n: usize| i.checked_sub(n);
+            let digits = |n: usize| (1..=n).all(|n| digit(after(n), true));
+            let around = digit(before(1), true) && digit(after(1), true);
+            let start = match b {
+                b'@' | b'A' | b'J' | b'z' => true,
+                b'-' => wanted.ssn != 0 && around && is(after(3), b"-"),
+                b'.' => wanted.ip != 0 && around,
+                b'_' => wanted.github != 0 && (is(before(1), b"bh") || is(before(2), b"bh")),
+                b'0'..=b'9' => {
+                    (wanted.phone != 0 && digits(2) && !digit(after(3), false))
+                        || (wanted.card != 0
+                            && (b'3'..=b'6').contains(&b)
+                            && digits(3)
+                            && !digit(before(1), false))
+                }
+                _ => false,
+            };
+            starts |= u64::from(start) << i;
+        }
+        starts
+    }
+
+    #[test]
+    fn starts_are_the_same_with_every_instruction_set() {
+        const BYTES: &[u8] = b"0123456789345634--__@AJzbhh.. axIa/\x00\xb0\xad\xc1\xff\n";
+        let mut seed = 0x2545_f491_4f6c_dd1d_u64;
+        for round in 0..20_000usize {
+            let block: [u8; 64] = std::array::from_fn(|i| {
+                seed ^= seed << 13;
+                seed ^= seed >> 7;
+                seed ^= seed << 17;
+                if round < 256 && i % 8 == 0 {
+                    u8::try_from(round).unwrap()
+                } else {
+                    BYTES[usize::try_from(seed % BYTES.len() as u64).unwrap()]
+                }
+            });
+            let on = |bit: usize| if round >> bit & 1 == 1 { u64::MAX } else { 0 };
+            let wanted = &Wanted {
+                card: on(0),
+                ssn: on(1),
+                github: on(2),
+                ip: on(3),
+                phone: on(4),
+            };
+            let want = starts_simply(&block, wanted);
+            let shown = block.escape_ascii().to_string();
+            assert_eq!(starts_in(byte_classes(&block), wanted), want, "{shown}");
+            let mut starts = [0];
+            find_starts(&[block], wanted, &mut starts);
+            assert_eq!(starts, [want], "{shown}");
+            #[cfg(target_arch = "x86_64")]
+            if let Some(simd) = pulp::x86::V3::try_new() {
+                let (text, starts) = (&[block], &mut [0]);
+                simd.vectorize(wide_x86::Starts256 {
+                    simd,
+                    text,
+                    wanted,
+                    starts,
+                });
+                assert_eq!(*starts, [want], "{shown}");
             }
         }
     }

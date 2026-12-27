@@ -13,12 +13,13 @@
 //!
 //! On clean telemetry (no PII matches), returns `Cow::Borrowed` with **zero heap allocations**.
 
+use crate::byte_marks::{Wanted, find_starts};
 use crate::direct_path::is_plain_json_text;
 use crate::tape::{EventTape, FieldValue, MAX_KEY_BYTES};
 use crate::wire::{append_len_field, read_len_delimited, read_tag, skip_field};
 use aes::cipher::{Array, BlockCipherEncrypt, KeyInit};
 use aes::{Aes128, Aes256};
-use memchr::{memchr, memchr2, memchr3, memrchr};
+use memchr::{memchr, memrchr};
 use regex_automata::Input;
 use regex_automata::meta::{Cache as MetaCache, Regex as MetaRegex};
 use regex_automata::util::syntax;
@@ -255,7 +256,7 @@ impl CompiledRule {
 pub struct PiiCache {
     meta: Option<MetaCache>,
     pub scratch: Vec<u8>,
-    windows: Vec<(usize, usize)>,
+    windows: Vec<Window>,
     tally: PiiTally,
 }
 
@@ -306,6 +307,14 @@ impl fmt::Debug for PiiCache {
     }
 }
 
+/// A part of the input that may hold personal data, and which triggers were found in it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct Window {
+    start: usize,
+    end: usize,
+    triggers: u16,
+}
+
 const TRIG_SSN: u16 = 1 << 0;
 const TRIG_CC: u16 = 1 << 1;
 const TRIG_JWT: u16 = 1 << 2;
@@ -327,13 +336,13 @@ enum BuiltinPrefilter {
     /// and run `MetaRegex` only inside those windows.
     TriggerTable {
         byte_bits: Box<[u16; 256]>,
-        simd_bytes: [u8; 3],
-        simd_len: u8,
+        wanted: Wanted,
+        email_rule: Option<usize>,
     },
 }
 
 impl BuiltinPrefilter {
-    fn build(cfg: &PiiConfig) -> Self {
+    fn build(cfg: &PiiConfig, rules: &[CompiledRule]) -> Self {
         if !cfg.enabled || !cfg.custom_rules.is_empty() {
             return Self::None;
         }
@@ -405,33 +414,19 @@ impl BuiltinPrefilter {
             }
         }
 
-        // Collect distinct trigger bytes for SIMD memchr/memchr2/memchr3 when <= 3 bytes suffice.
-        let mut simd_bytes = [0u8; 3];
-        let mut simd_count = 0usize;
-        for (byte, &bits) in byte_bits.iter().enumerate() {
-            if bits != 0 {
-                if simd_count < 3 {
-                    #[allow(clippy::cast_possible_truncation)]
-                    {
-                        simd_bytes[simd_count] = byte as u8;
-                    }
-                }
-                simd_count += 1;
-            }
-        }
-        let simd_len = if simd_count <= 3 {
-            #[allow(clippy::cast_possible_truncation)]
-            {
-                simd_count as u8
-            }
-        } else {
-            0
+        let wanted = |trigger: u16| {
+            if mask & trigger == 0 { 0 } else { u64::MAX }
         };
-
         Self::TriggerTable {
             byte_bits,
-            simd_bytes,
-            simd_len,
+            wanted: Wanted {
+                card: wanted(TRIG_CC),
+                ssn: wanted(TRIG_SSN),
+                github: wanted(TRIG_GH),
+                ip: wanted(TRIG_IPV4),
+                phone: wanted(TRIG_PHONE),
+            },
+            email_rule: rules.iter().position(|rule| rule.name == "email"),
         }
     }
 }
@@ -534,7 +529,7 @@ impl PiiFirewall {
             )
         };
 
-        let prefilter = BuiltinPrefilter::build(cfg);
+        let prefilter = BuiltinPrefilter::build(cfg, &rules);
         Ok(Self {
             enabled: cfg.enabled && automaton.is_some(),
             automaton,
@@ -650,7 +645,7 @@ impl PiiFirewall {
         &self,
         input: &'a [u8],
         out: &mut Vec<u8>,
-        windows: &mut Vec<(usize, usize)>,
+        windows: &mut Vec<Window>,
         finder: F,
     ) -> RedactOutcome<'a>
     where
@@ -678,7 +673,7 @@ impl PiiFirewall {
         &self,
         input: &'a [u8],
         out: &mut O,
-        windows: &mut Vec<(usize, usize)>,
+        windows: &mut Vec<Window>,
         mut finder: F,
     ) -> RedactOutcome<'a>
     where
@@ -692,14 +687,21 @@ impl PiiFirewall {
             BuiltinPrefilter::EmailOnly => self.redact_email_only(input, out),
             BuiltinPrefilter::TriggerTable {
                 byte_bits,
-                simd_bytes,
-                simd_len,
+                wanted,
+                email_rule,
             } => {
-                collect_trigger_windows(input, byte_bits, *simd_bytes, *simd_len, windows);
+                collect_trigger_windows(input, byte_bits, wanted, windows);
                 if windows.is_empty() {
                     return RedactOutcome::Clean(Cow::Borrowed(input));
                 }
-                self.redact_in_windows(input, windows, out, &mut finder)
+                self.redact_in_windows(input, windows, out, |span, triggers| match email_rule {
+                    // Most matches are e-mail addresses, and those do not need the regex.
+                    Some(rule) if triggers == TRIG_EMAIL => {
+                        next_email(input, span).map(|(start, end)| (*rule, start..end))
+                    }
+                    _ => finder(Input::new(input).span(span))
+                        .map(|m| (m.pattern().as_usize(), m.range())),
+                })
             }
         }
     }
@@ -746,26 +748,26 @@ impl PiiFirewall {
     fn redact_in_windows<'a, O: MaskOut, F>(
         &self,
         input: &'a [u8],
-        windows: &[(usize, usize)],
+        windows: &[Window],
         out: &mut O,
-        finder: &mut F,
+        mut finder: F,
     ) -> RedactOutcome<'a>
     where
-        F: FnMut(Input<'a>) -> Option<regex_automata::Match>,
+        F: FnMut(Range<usize>, u16) -> Option<(usize, Range<usize>)>,
     {
         let mut last_copied = 0usize;
         let mut match_count = 0usize;
         let mut last_cursor = 0usize;
 
-        for &(win_start, win_end) in windows {
-            let mut cursor = win_start.max(last_cursor);
-            while cursor < win_end {
-                let Some(m) = finder(Input::new(input).span(cursor..win_end)) else {
+        for window in windows {
+            let mut cursor = window.start.max(last_cursor);
+            while cursor < window.end {
+                let Some((rule, Range { start, end })) =
+                    finder(cursor..window.end, window.triggers)
+                else {
                     break;
                 };
-                let start = m.start();
-                let end = m.end();
-                let rule = &self.rules[m.pattern().as_usize()];
+                let rule = &self.rules[rule];
                 let matched = &input[start..end];
 
                 let valid = match rule.validator {
@@ -901,7 +903,7 @@ impl PiiFirewall {
         event_idx: usize,
         mut meta_cache: Option<&mut MetaCache>,
         scratch: &mut Vec<u8>,
-        windows: &mut Vec<(usize, usize)>,
+        windows: &mut Vec<Window>,
     ) -> usize {
         if !self.enabled {
             return 0;
@@ -1665,23 +1667,51 @@ fn match_any_email(input: &[u8], cursor: usize, at: usize) -> Option<(usize, usi
     None
 }
 
+/// The first e-mail address in `input[part]`.
 #[inline]
-fn push_merged_window(windows: &mut Vec<(usize, usize)>, mut w_start: usize, mut w_end: usize) {
-    while let Some(&(ps, pe)) = windows.last() {
-        if w_start <= pe {
-            w_start = w_start.min(ps);
-            w_end = w_end.max(pe);
-            windows.pop();
-        } else {
-            break;
+fn next_email(input: &[u8], part: Range<usize>) -> Option<(usize, usize)> {
+    let mut cursor = part.start;
+    loop {
+        let at = cursor + memchr(b'@', &input[cursor..part.end])?;
+        if let Some((start, end)) = match_email_at(input, cursor, at) {
+            return Some((start, end));
         }
+        cursor = at + 1;
     }
-    windows.push((w_start, w_end));
+}
+
+#[inline]
+fn push_merged_window(windows: &mut Vec<Window>, trigger: u16, start: usize, end: usize) {
+    let mut new = Window {
+        start,
+        end,
+        triggers: trigger,
+    };
+    while let Some(last) = windows.pop_if(|last| new.start <= last.end) {
+        new.start = new.start.min(last.start);
+        new.end = new.end.max(last.end);
+        new.triggers |= last.triggers;
+    }
+    windows.push(new);
+}
+
+/// Every credit card rule starts with four digits, maybe a separator, and four more digits.
+#[inline]
+fn starts_like_card(text: &[u8]) -> bool {
+    let Some((first, rest)) = text.split_first_chunk::<4>() else {
+        return false;
+    };
+    let rest = match rest {
+        [b' ' | b'-', rest @ ..] => rest,
+        _ => rest,
+    };
+    let digits = |four: &[u8; 4]| four.iter().all(u8::is_ascii_digit);
+    digits(first) && rest.first_chunk::<4>().is_some_and(digits)
 }
 
 #[inline]
 #[allow(clippy::too_many_lines)]
-fn inspect_trigger_pos(input: &[u8], pos: usize, bits: u16, windows: &mut Vec<(usize, usize)>) {
+fn inspect_trigger_pos(input: &[u8], pos: usize, bits: u16, windows: &mut Vec<Window>) {
     let len = input.len();
     if (bits & TRIG_EMAIL) != 0
         && pos >= 1
@@ -1697,24 +1727,24 @@ fn inspect_trigger_pos(input: &[u8], pos: usize, bits: u16, windows: &mut Vec<(u
         while we < len && is_email_domain(input[we]) {
             we += 1;
         }
-        push_merged_window(windows, ws, we);
+        push_merged_window(windows, TRIG_EMAIL, ws, we);
     }
     if (bits & TRIG_SSN) != 0
         && pos >= 3
         && pos + 8 <= len
         && input[pos + 3] == b'-'
-        && input[pos - 1].is_ascii_digit()
-        && input[pos + 1].is_ascii_digit()
+        && [pos - 3..pos, pos + 1..pos + 3, pos + 4..pos + 8]
+            .into_iter()
+            .all(|part| input[part].iter().all(u8::is_ascii_digit))
     {
-        push_merged_window(windows, pos - 3, pos + 8);
+        push_merged_window(windows, TRIG_SSN, pos - 3, pos + 8);
     }
     if (bits & TRIG_CC) != 0
         && pos + 13 <= len
-        && input[pos + 1].is_ascii_digit()
-        && input[pos + 2].is_ascii_digit()
-        && input[pos + 3].is_ascii_digit()
+        && (pos == 0 || !is_ascii_word(input[pos - 1]))
+        && starts_like_card(&input[pos..])
     {
-        push_merged_window(windows, pos, (pos + 24).min(len));
+        push_merged_window(windows, TRIG_CC, pos, (pos + 24).min(len));
     }
     if (bits & TRIG_JWT) != 0 && pos >= 14 && pos + 18 <= len && &input[pos - 3..pos] == b".ey" {
         let mut ws = pos - 3;
@@ -1725,17 +1755,17 @@ fn inspect_trigger_pos(input: &[u8], pos: usize, bits: u16, windows: &mut Vec<(u
         while we < len && (is_jwt_char(input[we]) || input[we] == b'.') {
             we += 1;
         }
-        push_merged_window(windows, ws, we);
+        push_merged_window(windows, TRIG_JWT, ws, we);
     }
     if (bits & TRIG_AWS) != 0
         && pos + 20 <= len
         && matches!(&input[pos..pos + 4], b"AKIA" | b"ASIA" | b"ABIA" | b"ACCA")
     {
-        push_merged_window(windows, pos, pos + 20);
+        push_merged_window(windows, TRIG_AWS, pos, pos + 20);
     }
     if (bits & TRIG_GCP) != 0 && pos >= 2 && pos + 37 <= len && &input[pos - 2..pos + 2] == b"AIza"
     {
-        push_merged_window(windows, pos - 2, pos + 37);
+        push_merged_window(windows, TRIG_GCP, pos - 2, pos + 37);
     }
     if (bits & TRIG_GH) != 0 {
         if pos >= 3
@@ -1745,7 +1775,7 @@ fn inspect_trigger_pos(input: &[u8], pos: usize, bits: u16, windows: &mut Vec<(u
                 b"ghp" | b"gho" | b"ghu" | b"ghs" | b"ghr"
             )
         {
-            push_merged_window(windows, pos - 3, pos + 37);
+            push_merged_window(windows, TRIG_GH, pos - 3, pos + 37);
         } else if pos >= 6
             && pos + 27 <= len
             && &input[pos - 6..pos] == b"github"
@@ -1755,7 +1785,7 @@ fn inspect_trigger_pos(input: &[u8], pos: usize, bits: u16, windows: &mut Vec<(u
             while we < len && is_ascii_word(input[we]) {
                 we += 1;
             }
-            push_merged_window(windows, pos - 6, we);
+            push_merged_window(windows, TRIG_GH, pos - 6, we);
         }
     }
     if (bits & TRIG_IPV4) != 0
@@ -1774,7 +1804,7 @@ fn inspect_trigger_pos(input: &[u8], pos: usize, bits: u16, windows: &mut Vec<(u
         while we < max_we && (input[we].is_ascii_digit() || input[we] == b'.') {
             we += 1;
         }
-        push_merged_window(windows, ws, we);
+        push_merged_window(windows, TRIG_IPV4, ws, we);
     }
     if (bits & TRIG_PHONE) != 0
         && pos + 12 <= len
@@ -1785,7 +1815,12 @@ fn inspect_trigger_pos(input: &[u8], pos: usize, bits: u16, windows: &mut Vec<(u
             b'-' | b'.' | b' ' | b'\t' | b'\r' | b'\n' | 0x0b | 0x0c | b')'
         )
     {
-        push_merged_window(windows, pos.saturating_sub(4), (pos + 15).min(len));
+        push_merged_window(
+            windows,
+            TRIG_PHONE,
+            pos.saturating_sub(4),
+            (pos + 15).min(len),
+        );
     }
 }
 
@@ -1794,68 +1829,25 @@ fn inspect_trigger_pos(input: &[u8], pos: usize, bits: u16, windows: &mut Vec<(u
 fn collect_trigger_windows(
     input: &[u8],
     byte_bits: &[u16; 256],
-    simd_bytes: [u8; 3],
-    simd_len: u8,
-    windows: &mut Vec<(usize, usize)>,
+    wanted: &Wanted,
+    windows: &mut Vec<Window>,
 ) {
+    const BLOCKS: usize = 16;
     windows.clear();
-    match simd_len {
-        1 => {
-            let b0 = simd_bytes[0];
-            let bits = byte_bits[usize::from(b0)];
-            let mut off = 0usize;
-            while let Some(rel) = memchr(b0, &input[off..]) {
-                let pos = off + rel;
-                inspect_trigger_pos(input, pos, bits, windows);
-                off = pos + 1;
-            }
+    for (part, text) in input.chunks(BLOCKS * 64).enumerate() {
+        let mut starts = [0u64; BLOCKS];
+        let (whole, rest) = text.as_chunks::<64>();
+        find_starts(whole, wanted, &mut starts);
+        if !rest.is_empty() {
+            let mut last = [0u8; 64];
+            last[..rest.len()].copy_from_slice(rest);
+            find_starts(&[last], wanted, &mut starts[whole.len()..]);
         }
-        2 => {
-            let (b0, b1) = (simd_bytes[0], simd_bytes[1]);
-            let mut off = 0usize;
-            while let Some(rel) = memchr2(b0, b1, &input[off..]) {
-                let pos = off + rel;
+        for (block, mut starts) in starts.into_iter().enumerate() {
+            while starts != 0 {
+                let pos = (part * BLOCKS + block) * 64 + starts.trailing_zeros() as usize;
+                starts &= starts - 1;
                 inspect_trigger_pos(input, pos, byte_bits[usize::from(input[pos])], windows);
-                off = pos + 1;
-            }
-        }
-        3 => {
-            let (b0, b1, b2) = (simd_bytes[0], simd_bytes[1], simd_bytes[2]);
-            let mut off = 0usize;
-            while let Some(rel) = memchr3(b0, b1, b2, &input[off..]) {
-                let pos = off + rel;
-                inspect_trigger_pos(input, pos, byte_bits[usize::from(input[pos])], windows);
-                off = pos + 1;
-            }
-        }
-        _ => {
-            let mut i = 0usize;
-            let len = input.len();
-            while i + 8 <= len {
-                let m = byte_bits[usize::from(input[i])]
-                    | byte_bits[usize::from(input[i + 1])]
-                    | byte_bits[usize::from(input[i + 2])]
-                    | byte_bits[usize::from(input[i + 3])]
-                    | byte_bits[usize::from(input[i + 4])]
-                    | byte_bits[usize::from(input[i + 5])]
-                    | byte_bits[usize::from(input[i + 6])]
-                    | byte_bits[usize::from(input[i + 7])];
-                if m != 0 {
-                    for j in i..i + 8 {
-                        let bits = byte_bits[usize::from(input[j])];
-                        if bits != 0 {
-                            inspect_trigger_pos(input, j, bits, windows);
-                        }
-                    }
-                }
-                i += 8;
-            }
-            while i < len {
-                let bits = byte_bits[usize::from(input[i])];
-                if bits != 0 {
-                    inspect_trigger_pos(input, i, bits, windows);
-                }
-                i += 1;
             }
         }
     }
@@ -2431,6 +2423,102 @@ mod tests {
             assert_eq!(got, want, "{:?}", text.escape_ascii().to_string());
         }
         assert!(found > 10_000, "{found}");
+    }
+
+    #[test]
+    fn looking_only_near_triggers_finds_the_same_as_the_regex() {
+        const PIECES: [&[u8]; 40] = [
+            b"123-45-6789",
+            b"078-05-1120",
+            b"4111111111111111",
+            b"4111 1111 1111 1111",
+            b"5500-0000-0000-0004",
+            b"3782 822463 10005",
+            b"378282246310005",
+            b"6011000990139424",
+            b"4111",
+            b"3456",
+            b"55",
+            b"000001234567",
+            b"john.smith@example.com",
+            b"a@b.co",
+            b"@",
+            b"@example.org",
+            b"AKIAIOSFODNN7EXAMPLE",
+            b"ASIA",
+            b"AIzaSyA1234567890abcdefghijklmnopqrstuv",
+            b"AIza",
+            b"ghp_abcdefghijklmnopqrstuvwxyz0123456789",
+            b"github_pat_11ABCDEFG0abcdefghijklmnop",
+            b"gh",
+            b"_",
+            b"eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxMjM0In0.c2lnbmF0dXJl",
+            b".eyJ",
+            b"10.1.2.3",
+            b"255.255.255.255",
+            b"1.2.3",
+            b"(555) 123-4567",
+            b"1-555-123-4567",
+            b"555.123.4567",
+            b"-",
+            b" ",
+            b" ",
+            b".",
+            b"=",
+            b"status=200 path=/api/v1/x_y ",
+            b"\xc3\xa9",
+            b"\xff",
+        ];
+        let mut seed = 0x9e37_79b9_7f4a_7c15_u64;
+        let mut random = move |below: usize| {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            usize::try_from(seed % below as u64).unwrap()
+        };
+        let mut redacted = 0;
+        for on in 1..512u32 {
+            let on = |detector: u32| on >> detector & 1 == 1;
+            let cfg = PiiConfig {
+                enabled: true,
+                default_action: PiiAction::Mask,
+                detect_ssn: on(0),
+                detect_credit_card: on(1),
+                detect_jwt: on(2),
+                detect_aws_key: on(3),
+                detect_gcp_key: on(4),
+                detect_github_token: on(5),
+                detect_email: on(6),
+                detect_ipv4: on(7),
+                detect_phone: on(8),
+                ..Default::default()
+            };
+            let near = PiiFirewall::compile(&cfg).unwrap();
+            let mut all = PiiFirewall::compile(&cfg).unwrap();
+            all.prefilter = BuiltinPrefilter::None;
+            let (mut near_cache, mut all_cache) = (near.new_cache(), all.new_cache());
+            for _ in 0..200 {
+                let mut text = Vec::new();
+                for _ in 0..random(24) {
+                    text.extend_from_slice(PIECES[random(PIECES.len())]);
+                    if random(3) == 0 {
+                        text.push(b' ');
+                    }
+                }
+                let (mut near_out, mut all_out) = (Vec::new(), Vec::new());
+                let near_res = near.mask_body(&text, &mut near_cache, &mut near_out);
+                let all_res = all.mask_body(&text, &mut all_cache, &mut all_out);
+                let shown = text.escape_ascii().to_string();
+                assert_eq!(near_res, all_res, "{shown}");
+                assert_eq!(
+                    near_out.escape_ascii().to_string(),
+                    all_out.escape_ascii().to_string(),
+                    "{shown}"
+                );
+                redacted += usize::from(!near_out.is_empty());
+            }
+        }
+        assert!(redacted > 10_000, "{redacted}");
     }
 
     #[test]
