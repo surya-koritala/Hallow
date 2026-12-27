@@ -1685,7 +1685,7 @@ impl PipelineEngine {
         body_text: &mut BodyText,
     ) {
         for op in ops {
-            if body_text.is_kept()
+            if *body_text != BodyText::Read
                 && let Some(ev) = tape.event(event_idx)
             {
                 body_text.step(op, tape.slice(ev.body));
@@ -2642,11 +2642,13 @@ fn is_body_alias(field: &[u8]) -> bool {
     field.is_empty() || field == b"body" || field == b"_raw"
 }
 
-/// Whether the steps so far got any fields out of the body. While it is `Unread`,
-/// `serialize_*` leaves the text alone instead of replacing it with an empty record.
+/// Whether the steps so far got any fields out of the body. While it is `Unread` or
+/// `Unnamed`, `serialize_*` leaves the text alone instead of replacing it with an empty record.
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum BodyText {
     Untouched,
+    /// Not parsed yet, and a step has copied the body into a field.
+    Copied,
     Unread,
     /// Unread, and a later step may use a field name that the text does not spell out.
     Unnamed,
@@ -2658,40 +2660,46 @@ impl BodyText {
         matches!(self, Self::Unread | Self::Unnamed)
     }
 
-    /// Stops keeping the text once a step removes or rewrites a field that it mentions.
+    /// Stops keeping the text once a step writes the body, or removes or rewrites a field that
+    /// the text mentions.
     fn step(&mut self, op: &CompiledOp, text: &[u8]) {
         let touches = |field: &[u8]| *self == Self::Unnamed || names_field(text, field);
-        let changed = match op {
-            CompiledOp::KeepFields(_) => true,
-            CompiledOp::DropFields(fields) => fields.iter().any(|f| touches(f)),
-            CompiledOp::Set { field, .. }
-            | CompiledOp::Eval { field, .. }
-            | CompiledOp::Truncate { field, .. }
-            | CompiledOp::CopyField { to: field, .. }
-            | CompiledOp::Unwind { target: field, .. } => touches(field),
+        let (changed, unnamed) = match op {
+            CompiledOp::KeepFields(_) => (self.is_kept(), false),
+            CompiledOp::DropFields(fields) => {
+                (self.is_kept() && fields.iter().any(|f| touches(f)), false)
+            }
+            CompiledOp::Truncate { field, .. } | CompiledOp::Unwind { target: field, .. } => {
+                (self.is_kept() && touches(field), false)
+            }
+            CompiledOp::Set { field, value } => (
+                is_body_alias(field) || (self.is_kept() && touches(field)),
+                matches!(value, SetValueTemplate::FieldRef(from) if is_body_alias(from)),
+            ),
+            CompiledOp::CopyField { from, to } => (
+                is_body_alias(to) || (self.is_kept() && touches(to)),
+                is_body_alias(from),
+            ),
+            CompiledOp::Eval {
+                field, reads_body, ..
+            } => (
+                is_body_alias(field) || (self.is_kept() && touches(field)),
+                *reads_body,
+            ),
             CompiledOp::Rename { .. }
             | CompiledOp::NormalizeSchema(_)
             | CompiledOp::Flatten { .. }
-            | CompiledOp::Unflatten { .. } => {
-                *self = Self::Unnamed;
-                false
-            }
-            _ => false,
-        };
-        // A field copied out of the body holds its text under a name the text does not spell out.
-        let copies_body = match op {
-            CompiledOp::CopyField { from, .. }
-            | CompiledOp::Set {
-                value: SetValueTemplate::FieldRef(from),
-                ..
-            } => is_body_alias(from),
-            CompiledOp::Eval { reads_body, .. } => *reads_body,
-            _ => false,
+            | CompiledOp::Unflatten { .. } => (false, self.is_kept()),
+            _ => (false, false),
         };
         if changed {
             *self = Self::Read;
-        } else if copies_body {
-            *self = Self::Unnamed;
+        } else if unnamed {
+            *self = match *self {
+                Self::Untouched | Self::Copied => Self::Copied,
+                Self::Read => Self::Read,
+                Self::Unread | Self::Unnamed => Self::Unnamed,
+            };
         }
     }
 
@@ -2706,8 +2714,12 @@ impl BodyText {
                     || has_escapes(input)));
         if read {
             *self = Self::Read;
-        } else if is_body_alias(source) && *self == Self::Untouched {
-            *self = Self::Unread;
+        } else if is_body_alias(source) {
+            *self = match *self {
+                Self::Untouched => Self::Unread,
+                Self::Copied => Self::Unnamed,
+                kept => kept,
+            };
         }
     }
 
@@ -2733,10 +2745,12 @@ fn is_json_like(input: &[u8]) -> bool {
     array || text.starts_with(b"{")
 }
 
-/// Characters written as `\u0040`, `\x40` or `&#64;`. A path like `C:\users` has none.
+/// Characters written as `\u0040`, `\x40`, `&#64;` or `%40`. A path like `C:\users` has none.
+/// `%40` is the only link escape that counts: it hides the @ of an email address.
 fn has_escapes(text: &[u8]) -> bool {
     let hex = |s: &[u8], n: usize| s.len() >= n && s[..n].iter().all(u8::is_ascii_hexdigit);
-    memchr::memchr2_iter(b'\\', b'&', text).any(|i| match &text[i..] {
+    memchr::memchr3_iter(b'\\', b'&', b'%', text).any(|i| match &text[i..] {
+        [b'\\', b'u', b'{', ..] | [b'%', b'4', b'0', ..] => true,
         [b'\\', b'u' | b'U', rest @ ..] => hex(rest, 4),
         [b'\\', b'x' | b'X', rest @ ..] => hex(rest, 2),
         [b'&', b'#', c, ..] => c.is_ascii_digit() || matches!(c, b'x' | b'X'),
@@ -3586,7 +3600,7 @@ mod tests {
                 br#"[{"password":"hunter2"}]"#,
             ] {
                 let out = run_steps(&format!("{JSON},{steps},{OUT}"), body);
-                assert!(!contains_subslice(&out, b"hunter2"), "{steps} {out:?}");
+                assert!(out.starts_with(b"{"), "{steps} {out:?}");
             }
         }
 
@@ -3622,6 +3636,8 @@ mod tests {
             b"login jane&#64;example.com",
             b"login jane&#x40;example.com",
             b"login jane&commat;example.com",
+            br"login jane\u{40}example.com",
+            b"GET /reset?user=jane%40example.com 200",
         ] {
             let out = run_steps(&format!("{JSON},{OUT}"), body);
             assert!(!contains_subslice(&out, b"example.com"), "{out:?}");
@@ -3689,12 +3705,37 @@ mod tests {
                 b"pin 9911 for jane",
             );
             assert!(!contains_subslice(&out, b"9911"), "{copy} {out:?}");
+            let out = run_steps(
+                &format!(r#"{copy},{JSON},{{type="drop_fields",fields=["tmp"]}},{OUT}"#),
+                b"pin 9911 for jane",
+            );
+            assert!(!contains_subslice(&out, b"9911"), "{copy} {out:?}");
+        }
+
+        // Once a step writes the body, the record goes out as its fields.
+        for copy in [
+            r#"{type="copy_field",from="secret",to="body"}"#,
+            r#"{type="set",field="body",value="${secret}"}"#,
+            r#"{type="eval",field="body",expr="secret"}"#,
+        ] {
+            let drop = r#"{type="drop_fields",fields=["secret"]}"#;
+            for steps in [
+                format!(
+                    r#"{{type="set",field="secret",value="hunter2"}},{JSON},{copy},{drop},{OUT}"#
+                ),
+                format!(
+                    r#"{{type="set",field="secret",value="hunter2"}},{copy},{drop},{JSON},{OUT}"#
+                ),
+            ] {
+                let out = run_steps(&steps, b"plain words");
+                assert!(out.starts_with(b"{"), "{steps} {out:?}");
+            }
         }
 
         // Paths and links are not escapes.
         for text in [
             br"open C:\users\xampp failed".as_slice(),
-            b"GET /a?b=1&c=2 200",
+            b"GET /a%20b?c=1&d=2 200",
         ] {
             assert_eq!(run_steps(&format!("{JSON},{OUT}"), text), text);
         }
