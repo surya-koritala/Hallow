@@ -1505,12 +1505,13 @@ async fn cold_spool_uncreatable_dir_fails_startup_and_unreadable_file_is_counted
             fs::remove_file(entry.path()).unwrap();
         }
     }
-    fail_flag.store(false, Ordering::SeqCst);
 
+    // (uploads keep failing until then: one that read the file before it was deleted would work)
     let err_deadline = Instant::now() + Duration::from_secs(4);
     while Instant::now() < err_deadline && metrics.spool_read_errors.load(Ordering::Relaxed) < 1 {
         tokio::time::sleep(Duration::from_millis(25)).await;
     }
+    fail_flag.store(false, Ordering::SeqCst);
     drop(handle);
     worker.await.unwrap();
 
