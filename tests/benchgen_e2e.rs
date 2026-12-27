@@ -12,7 +12,20 @@ use hallow::config::{
 use hallow::server;
 use std::net::SocketAddr;
 use std::process::Command;
+use std::sync::atomic::{AtomicU16, Ordering};
 use std::time::Duration;
+
+/// An address that is free and stays free: servers that take any port get one above 32767.
+fn free_addr() -> SocketAddr {
+    static NEXT_PORT: AtomicU16 = AtomicU16::new(21_000);
+    loop {
+        let port = NEXT_PORT.fetch_add(1, Ordering::Relaxed);
+        let addr = SocketAddr::from(([127, 0, 0, 1], port));
+        if std::net::TcpListener::bind(addr).is_ok() {
+            return addr;
+        }
+    }
+}
 
 fn bench_hallow_config(sink_addr: SocketAddr, protocol: ExportProtocol) -> HallowConfig {
     HallowConfig {
@@ -122,10 +135,8 @@ fn benchgen_binary_cli_runs_against_live_hallow_end_to_end() {
         .build()
         .unwrap();
 
-    // Pick a free port for benchgen's built-in sink, start Hallow pointing at it!
-    let temp = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-    let sink_addr = temp.local_addr().unwrap();
-    drop(temp);
+    // benchgen's built-in sink gets this address, and Hallow sends to it.
+    let sink_addr = free_addr();
 
     let hallow = rt
         .block_on(server::start(bench_hallow_config(
@@ -179,9 +190,7 @@ fn benchgen_metrics_bomb_cli_proves_cardinality_quarantine_end_to_end() {
         ("http", ExportProtocol::Http),
         ("grpc", ExportProtocol::Grpc),
     ] {
-        let temp = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-        let sink_addr = temp.local_addr().unwrap();
-        drop(temp);
+        let sink_addr = free_addr();
 
         let mut cfg = bench_hallow_config(sink_addr, protocol);
         cfg.cardinality.default_max_label_cardinality = 50;
@@ -245,9 +254,7 @@ fn benchgen_tri_signal_cli_drives_traces_metrics_and_logs_simultaneously() {
         .build()
         .unwrap();
 
-    let temp = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-    let sink_addr = temp.local_addr().unwrap();
-    drop(temp);
+    let sink_addr = free_addr();
 
     let mut cfg = bench_hallow_config(sink_addr, ExportProtocol::Http);
     cfg.cardinality.default_max_label_cardinality = 50;
