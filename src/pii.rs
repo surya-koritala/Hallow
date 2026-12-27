@@ -17,6 +17,7 @@ use crate::tape::{EventTape, FieldValue, MAX_KEY_BYTES};
 use crate::wire::{append_len_field, read_len_delimited, read_tag, skip_field};
 use aes::cipher::{Array, BlockCipherEncrypt, KeyInit};
 use aes::{Aes128, Aes256};
+use memchr::{memchr, memchr2, memchr3, memrchr};
 use regex_automata::Input;
 use regex_automata::meta::{Cache as MetaCache, Regex as MetaRegex};
 use regex_automata::util::syntax;
@@ -226,6 +227,7 @@ struct CompiledRule {
 pub struct PiiCache {
     meta: Option<MetaCache>,
     pub scratch: Vec<u8>,
+    windows: Vec<(usize, usize)>,
 }
 
 impl fmt::Debug for PiiCache {
@@ -233,7 +235,138 @@ impl fmt::Debug for PiiCache {
         f.debug_struct("PiiCache")
             .field("has_meta_cache", &self.meta.is_some())
             .field("scratch_cap", &self.scratch.capacity())
+            .field("windows_cap", &self.windows.capacity())
             .finish()
+    }
+}
+
+const TRIG_SSN: u16 = 1 << 0;
+const TRIG_CC: u16 = 1 << 1;
+const TRIG_JWT: u16 = 1 << 2;
+const TRIG_AWS: u16 = 1 << 3;
+const TRIG_GCP: u16 = 1 << 4;
+const TRIG_GH: u16 = 1 << 5;
+const TRIG_EMAIL: u16 = 1 << 6;
+const TRIG_IPV4: u16 = 1 << 7;
+const TRIG_PHONE: u16 = 1 << 8;
+
+/// Single-pass byte-trigger prefilter compiled from enabled built-in detectors.
+#[derive(Debug, Clone)]
+enum BuiltinPrefilter {
+    /// Custom rules present or disabled: run `MetaRegex` over the whole input.
+    None,
+    /// Only the built-in email detector is enabled: SIMD `memchr(b'@')` + exact ASCII matcher.
+    EmailOnly,
+    /// One or more built-in detectors: scan once for trigger bytes, merge local hit windows,
+    /// and run `MetaRegex` only inside those windows.
+    TriggerTable {
+        byte_bits: Box<[u16; 256]>,
+        simd_bytes: [u8; 3],
+        simd_len: u8,
+    },
+}
+
+impl BuiltinPrefilter {
+    fn build(cfg: &PiiConfig) -> Self {
+        if !cfg.enabled || !cfg.custom_rules.is_empty() {
+            return Self::None;
+        }
+        let mut mask = 0u16;
+        if cfg.detect_ssn {
+            mask |= TRIG_SSN;
+        }
+        if cfg.detect_credit_card {
+            mask |= TRIG_CC;
+        }
+        if cfg.detect_jwt {
+            mask |= TRIG_JWT;
+        }
+        if cfg.detect_aws_key {
+            mask |= TRIG_AWS;
+        }
+        if cfg.detect_gcp_key {
+            mask |= TRIG_GCP;
+        }
+        if cfg.detect_github_token {
+            mask |= TRIG_GH;
+        }
+        if cfg.detect_email {
+            mask |= TRIG_EMAIL;
+        }
+        if cfg.detect_ipv4 {
+            mask |= TRIG_IPV4;
+        }
+        if cfg.detect_phone {
+            mask |= TRIG_PHONE;
+        }
+        if mask == 0 {
+            return Self::None;
+        }
+        if mask == TRIG_EMAIL {
+            return Self::EmailOnly;
+        }
+
+        let mut byte_bits = Box::new([0u16; 256]);
+        if (mask & TRIG_SSN) != 0 {
+            byte_bits[usize::from(b'-')] |= TRIG_SSN;
+        }
+        if (mask & TRIG_CC) != 0 {
+            for b in b'3'..=b'6' {
+                byte_bits[usize::from(b)] |= TRIG_CC;
+            }
+        }
+        if (mask & TRIG_JWT) != 0 {
+            byte_bits[usize::from(b'J')] |= TRIG_JWT;
+        }
+        if (mask & TRIG_AWS) != 0 {
+            byte_bits[usize::from(b'A')] |= TRIG_AWS;
+        }
+        if (mask & TRIG_GCP) != 0 {
+            byte_bits[usize::from(b'z')] |= TRIG_GCP;
+        }
+        if (mask & TRIG_GH) != 0 {
+            byte_bits[usize::from(b'_')] |= TRIG_GH;
+        }
+        if (mask & TRIG_EMAIL) != 0 {
+            byte_bits[usize::from(b'@')] |= TRIG_EMAIL;
+        }
+        if (mask & TRIG_IPV4) != 0 {
+            byte_bits[usize::from(b'.')] |= TRIG_IPV4;
+        }
+        if (mask & TRIG_PHONE) != 0 {
+            for b in b'0'..=b'9' {
+                byte_bits[usize::from(b)] |= TRIG_PHONE;
+            }
+        }
+
+        // Collect distinct trigger bytes for SIMD memchr/memchr2/memchr3 when <= 3 bytes suffice.
+        let mut simd_bytes = [0u8; 3];
+        let mut simd_count = 0usize;
+        for (byte, &bits) in byte_bits.iter().enumerate() {
+            if bits != 0 {
+                if simd_count < 3 {
+                    #[allow(clippy::cast_possible_truncation)]
+                    {
+                        simd_bytes[simd_count] = byte as u8;
+                    }
+                }
+                simd_count += 1;
+            }
+        }
+        let simd_len = if simd_count <= 3 {
+            #[allow(clippy::cast_possible_truncation)]
+            {
+                simd_count as u8
+            }
+        } else {
+            0
+        };
+
+        Self::TriggerTable {
+            byte_bits,
+            simd_bytes,
+            simd_len,
+        }
     }
 }
 
@@ -252,6 +385,7 @@ pub enum RedactOutcome<'a> {
 pub struct PiiFirewall {
     enabled: bool,
     automaton: Option<MetaRegex>,
+    prefilter: BuiltinPrefilter,
     rules: Vec<CompiledRule>,
     hash_salt: Vec<u8>,
     hash_hex_len: usize,
@@ -334,9 +468,11 @@ impl PiiFirewall {
             )
         };
 
+        let prefilter = BuiltinPrefilter::build(cfg);
         Ok(Self {
             enabled: cfg.enabled && automaton.is_some(),
             automaton,
+            prefilter,
             rules,
             hash_salt: cfg.resolve_hash_salt().into_bytes(),
             hash_hex_len: cfg.hash_hex_len.clamp(8, 64),
@@ -368,6 +504,7 @@ impl PiiFirewall {
         PiiCache {
             meta: self.automaton.as_ref().map(MetaRegex::create_cache),
             scratch: Vec::with_capacity(512),
+            windows: Vec::with_capacity(16),
         }
     }
 
@@ -380,7 +517,7 @@ impl PiiFirewall {
         let (Some(regex), Some(meta_cache)) = (&self.automaton, &mut cache.meta) else {
             return RedactOutcome::Clean(Cow::Borrowed(input));
         };
-        self.redact_with_finder(input, &mut cache.scratch, |inp| {
+        self.redact_prefiltered(input, &mut cache.scratch, &mut cache.windows, |inp| {
             regex.search_with(meta_cache, &inp)
         })
     }
@@ -393,10 +530,151 @@ impl PiiFirewall {
         let Some(ref regex) = self.automaton else {
             return RedactOutcome::Clean(Cow::Borrowed(input));
         };
-        self.redact_with_finder(input, out, |inp| regex.find(inp))
+        let mut windows = Vec::new();
+        self.redact_prefiltered(input, out, &mut windows, |inp| regex.find(inp))
     }
 
-    fn redact_with_finder<'a, F>(
+    fn redact_prefiltered<'a, F>(
+        &self,
+        input: &'a [u8],
+        out: &mut Vec<u8>,
+        windows: &mut Vec<(usize, usize)>,
+        mut finder: F,
+    ) -> RedactOutcome<'a>
+    where
+        F: FnMut(Input<'a>) -> Option<regex_automata::Match>,
+    {
+        if input.is_empty() {
+            return RedactOutcome::Clean(Cow::Borrowed(input));
+        }
+        match &self.prefilter {
+            BuiltinPrefilter::None => self.redact_with_finder_full(input, out, finder),
+            BuiltinPrefilter::EmailOnly => self.redact_email_only(input, out),
+            BuiltinPrefilter::TriggerTable {
+                byte_bits,
+                simd_bytes,
+                simd_len,
+            } => {
+                collect_trigger_windows(input, byte_bits, *simd_bytes, *simd_len, windows);
+                if windows.is_empty() {
+                    return RedactOutcome::Clean(Cow::Borrowed(input));
+                }
+                self.redact_in_windows(input, windows, out, &mut finder)
+            }
+        }
+    }
+
+    fn redact_email_only<'a>(&self, input: &'a [u8], out: &mut Vec<u8>) -> RedactOutcome<'a> {
+        let rule = &self.rules[0];
+        let mut cursor = 0usize;
+        let mut last_copied = 0usize;
+        let mut match_count = 0usize;
+
+        while cursor < input.len() {
+            let Some(rel_at) = memchr(b'@', &input[cursor..]) else {
+                break;
+            };
+            let at = cursor + rel_at;
+            if let Some((start, end)) = match_email_at(input, cursor, at) {
+                if rule.action == PiiAction::DropField {
+                    self.metrics
+                        .redactions_total
+                        .fetch_add(1, Ordering::Relaxed);
+                    self.metrics.fields_dropped.fetch_add(1, Ordering::Relaxed);
+                    return RedactOutcome::DropField;
+                }
+                if match_count == 0 {
+                    out.clear();
+                }
+                out.extend_from_slice(&input[last_copied..start]);
+                self.emit_redacted(rule, &input[start..end], out);
+                last_copied = end;
+                match_count += 1;
+                cursor = end;
+            } else {
+                cursor = at + 1;
+            }
+        }
+
+        if match_count == 0 {
+            RedactOutcome::Clean(Cow::Borrowed(input))
+        } else {
+            out.extend_from_slice(&input[last_copied..]);
+            self.metrics
+                .redactions_total
+                .fetch_add(match_count as u64, Ordering::Relaxed);
+            RedactOutcome::Redacted {
+                matches: match_count,
+            }
+        }
+    }
+
+    fn redact_in_windows<'a, F>(
+        &self,
+        input: &'a [u8],
+        windows: &[(usize, usize)],
+        out: &mut Vec<u8>,
+        finder: &mut F,
+    ) -> RedactOutcome<'a>
+    where
+        F: FnMut(Input<'a>) -> Option<regex_automata::Match>,
+    {
+        let mut last_copied = 0usize;
+        let mut match_count = 0usize;
+        let mut last_cursor = 0usize;
+
+        for &(win_start, win_end) in windows {
+            let mut cursor = win_start.max(last_cursor);
+            while cursor < win_end {
+                let Some(m) = finder(Input::new(input).span(cursor..win_end)) else {
+                    break;
+                };
+                let start = m.start();
+                let end = m.end();
+                let rule = &self.rules[m.pattern().as_usize()];
+                let matched = &input[start..end];
+
+                let valid = match rule.validator {
+                    PostValidator::None => true,
+                    PostValidator::Ssn => is_valid_us_ssn(matched),
+                    PostValidator::CreditCardLuhn => is_valid_luhn_pan(matched),
+                };
+
+                if valid {
+                    if rule.action == PiiAction::DropField {
+                        self.metrics
+                            .redactions_total
+                            .fetch_add(1, Ordering::Relaxed);
+                        self.metrics.fields_dropped.fetch_add(1, Ordering::Relaxed);
+                        return RedactOutcome::DropField;
+                    }
+                    if match_count == 0 {
+                        out.clear();
+                    }
+                    out.extend_from_slice(&input[last_copied..start]);
+                    self.emit_redacted(rule, matched, out);
+                    last_copied = end;
+                    match_count += 1;
+                }
+                cursor = if end > cursor { end } else { cursor + 1 };
+                last_cursor = cursor;
+            }
+        }
+
+        if match_count == 0 {
+            RedactOutcome::Clean(Cow::Borrowed(input))
+        } else {
+            out.extend_from_slice(&input[last_copied..]);
+            self.metrics
+                .redactions_total
+                .fetch_add(match_count as u64, Ordering::Relaxed);
+            RedactOutcome::Redacted {
+                matches: match_count,
+            }
+        }
+    }
+
+    fn redact_with_finder_full<'a, F>(
         &self,
         input: &'a [u8],
         out: &mut Vec<u8>,
@@ -472,8 +750,16 @@ impl PiiFirewall {
             return 0;
         }
         let mut scratch = std::mem::take(&mut cache.scratch);
-        let n = self.redact_event_inner(tape, event_idx, cache.meta.as_mut(), &mut scratch);
+        let mut windows = std::mem::take(&mut cache.windows);
+        let n = self.redact_event_inner(
+            tape,
+            event_idx,
+            cache.meta.as_mut(),
+            &mut scratch,
+            &mut windows,
+        );
         cache.scratch = scratch;
+        cache.windows = windows;
         n
     }
 
@@ -485,7 +771,8 @@ impl PiiFirewall {
         event_idx: usize,
         scratch: &mut Vec<u8>,
     ) -> usize {
-        self.redact_event_inner(tape, event_idx, None, scratch)
+        let mut windows = Vec::new();
+        self.redact_event_inner(tape, event_idx, None, scratch, &mut windows)
     }
 
     fn redact_event_inner(
@@ -494,6 +781,7 @@ impl PiiFirewall {
         event_idx: usize,
         mut meta_cache: Option<&mut MetaCache>,
         scratch: &mut Vec<u8>,
+        windows: &mut Vec<(usize, usize)>,
     ) -> usize {
         if !self.enabled {
             return 0;
@@ -510,7 +798,9 @@ impl PiiFirewall {
                 let body = tape.slice(ev.body);
                 let res = match (&self.automaton, meta_cache.as_deref_mut()) {
                     (Some(regex), Some(mc)) => {
-                        self.redact_with_finder(body, scratch, |inp| regex.search_with(mc, &inp))
+                        self.redact_prefiltered(body, scratch, windows, |inp| {
+                            regex.search_with(mc, &inp)
+                        })
                     }
                     _ => self.redact_slice(body, scratch),
                 };
@@ -556,8 +846,11 @@ impl PiiFirewall {
             let action = {
                 let val_bytes = tape.slice(val_range);
                 let res = match (&self.automaton, meta_cache.as_deref_mut()) {
-                    (Some(regex), Some(mc)) => self
-                        .redact_with_finder(val_bytes, scratch, |inp| regex.search_with(mc, &inp)),
+                    (Some(regex), Some(mc)) => {
+                        self.redact_prefiltered(val_bytes, scratch, windows, |inp| {
+                            regex.search_with(mc, &inp)
+                        })
+                    }
                     _ => self.redact_slice(val_bytes, scratch),
                 };
                 match res {
@@ -1111,6 +1404,263 @@ fn collect_builtin_pii_rules(
                 keep_last: cfg.mask_keep_last,
                 validator,
             });
+        }
+    }
+}
+
+#[inline]
+const fn is_ascii_word(b: u8) -> bool {
+    b.is_ascii_alphanumeric() || b == b'_'
+}
+
+#[inline]
+fn is_ascii_word_boundary(input: &[u8], pos: usize) -> bool {
+    let left_w = pos > 0 && is_ascii_word(input[pos - 1]);
+    let right_w = pos < input.len() && is_ascii_word(input[pos]);
+    left_w != right_w
+}
+
+#[inline]
+const fn is_email_local(b: u8) -> bool {
+    b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'%' | b'+' | b'-')
+}
+
+#[inline]
+const fn is_email_domain(b: u8) -> bool {
+    b.is_ascii_alphanumeric() || matches!(b, b'.' | b'-')
+}
+
+#[inline]
+const fn is_jwt_char(b: u8) -> bool {
+    b.is_ascii_alphanumeric() || b == b'_' || b == b'-'
+}
+
+/// Exact deterministic matcher for `\b[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,12}\b`
+/// (ASCII / `unicode(false)` mode) anchored on `@` at `at` with search lower bound `cursor`.
+#[inline]
+fn match_email_at(input: &[u8], cursor: usize, at: usize) -> Option<(usize, usize)> {
+    let mut left = at;
+    while left > cursor && is_email_local(input[left - 1]) {
+        left -= 1;
+    }
+    let start = (left..at).find(|&s| is_ascii_word_boundary(input, s))?;
+
+    let mut right = at + 1;
+    while right < input.len() && is_email_domain(input[right]) {
+        right += 1;
+    }
+    let mut q = right;
+    while q > at + 2 {
+        let domain = &input[at + 1..q];
+        let dot_rel = memrchr(b'.', domain)?;
+        let dot = at + 1 + dot_rel;
+        if dot > at + 1 {
+            let mut tld_end = dot + 1;
+            while tld_end < right && input[tld_end].is_ascii_alphabetic() {
+                tld_end += 1;
+            }
+            let tld_len = tld_end - (dot + 1);
+            if (2..=12).contains(&tld_len) && is_ascii_word_boundary(input, tld_end) {
+                return Some((start, tld_end));
+            }
+        }
+        q = dot;
+    }
+    None
+}
+
+#[inline]
+fn push_merged_window(windows: &mut Vec<(usize, usize)>, mut w_start: usize, mut w_end: usize) {
+    while let Some(&(ps, pe)) = windows.last() {
+        if w_start <= pe {
+            w_start = w_start.min(ps);
+            w_end = w_end.max(pe);
+            windows.pop();
+        } else {
+            break;
+        }
+    }
+    windows.push((w_start, w_end));
+}
+
+#[inline]
+#[allow(clippy::too_many_lines)]
+fn inspect_trigger_pos(input: &[u8], pos: usize, bits: u16, windows: &mut Vec<(usize, usize)>) {
+    let len = input.len();
+    if (bits & TRIG_EMAIL) != 0
+        && pos >= 1
+        && pos + 5 <= len
+        && is_email_local(input[pos - 1])
+        && is_email_domain(input[pos + 1])
+    {
+        let mut ws = pos - 1;
+        while ws > 0 && is_email_local(input[ws - 1]) {
+            ws -= 1;
+        }
+        let mut we = pos + 2;
+        while we < len && is_email_domain(input[we]) {
+            we += 1;
+        }
+        push_merged_window(windows, ws, we);
+    }
+    if (bits & TRIG_SSN) != 0
+        && pos >= 3
+        && pos + 8 <= len
+        && input[pos + 3] == b'-'
+        && input[pos - 1].is_ascii_digit()
+        && input[pos + 1].is_ascii_digit()
+    {
+        push_merged_window(windows, pos - 3, pos + 8);
+    }
+    if (bits & TRIG_CC) != 0
+        && pos + 13 <= len
+        && input[pos + 1].is_ascii_digit()
+        && input[pos + 2].is_ascii_digit()
+        && input[pos + 3].is_ascii_digit()
+    {
+        push_merged_window(windows, pos, (pos + 24).min(len));
+    }
+    if (bits & TRIG_JWT) != 0 && pos >= 14 && pos + 18 <= len && &input[pos - 3..pos] == b".ey" {
+        let mut ws = pos - 3;
+        while ws > 0 && is_jwt_char(input[ws - 1]) {
+            ws -= 1;
+        }
+        let mut we = pos + 1;
+        while we < len && (is_jwt_char(input[we]) || input[we] == b'.') {
+            we += 1;
+        }
+        push_merged_window(windows, ws, we);
+    }
+    if (bits & TRIG_AWS) != 0
+        && pos + 20 <= len
+        && matches!(&input[pos..pos + 4], b"AKIA" | b"ASIA" | b"ABIA" | b"ACCA")
+    {
+        push_merged_window(windows, pos, pos + 20);
+    }
+    if (bits & TRIG_GCP) != 0 && pos >= 2 && pos + 37 <= len && &input[pos - 2..pos + 2] == b"AIza"
+    {
+        push_merged_window(windows, pos - 2, pos + 37);
+    }
+    if (bits & TRIG_GH) != 0 {
+        if pos >= 3
+            && pos + 37 <= len
+            && matches!(
+                &input[pos - 3..pos],
+                b"ghp" | b"gho" | b"ghu" | b"ghs" | b"ghr"
+            )
+        {
+            push_merged_window(windows, pos - 3, pos + 37);
+        } else if pos >= 6
+            && pos + 27 <= len
+            && &input[pos - 6..pos] == b"github"
+            && input[pos + 1..].starts_with(b"pat_")
+        {
+            let mut we = pos + 5;
+            while we < len && is_ascii_word(input[we]) {
+                we += 1;
+            }
+            push_merged_window(windows, pos - 6, we);
+        }
+    }
+    if (bits & TRIG_IPV4) != 0
+        && pos >= 1
+        && pos + 6 <= len
+        && input[pos - 1].is_ascii_digit()
+        && input[pos + 1].is_ascii_digit()
+    {
+        let mut ws = pos - 1;
+        let min_ws = pos.saturating_sub(12);
+        while ws > min_ws && (input[ws - 1].is_ascii_digit() || input[ws - 1] == b'.') {
+            ws -= 1;
+        }
+        let mut we = pos + 2;
+        let max_we = (pos + 14).min(len);
+        while we < max_we && (input[we].is_ascii_digit() || input[we] == b'.') {
+            we += 1;
+        }
+        push_merged_window(windows, ws, we);
+    }
+    if (bits & TRIG_PHONE) != 0
+        && pos + 12 <= len
+        && input[pos + 1].is_ascii_digit()
+        && input[pos + 2].is_ascii_digit()
+        && matches!(
+            input[pos + 3],
+            b'-' | b'.' | b' ' | b'\t' | b'\r' | b'\n' | 0x0b | 0x0c | b')'
+        )
+    {
+        push_merged_window(windows, pos.saturating_sub(4), (pos + 15).min(len));
+    }
+}
+
+/// Scan `input` once for bytes needed by active built-in detectors, populating `windows` with
+/// sorted, disjoint byte ranges around confirmed candidate hits.
+fn collect_trigger_windows(
+    input: &[u8],
+    byte_bits: &[u16; 256],
+    simd_bytes: [u8; 3],
+    simd_len: u8,
+    windows: &mut Vec<(usize, usize)>,
+) {
+    windows.clear();
+    match simd_len {
+        1 => {
+            let b0 = simd_bytes[0];
+            let bits = byte_bits[usize::from(b0)];
+            let mut off = 0usize;
+            while let Some(rel) = memchr(b0, &input[off..]) {
+                let pos = off + rel;
+                inspect_trigger_pos(input, pos, bits, windows);
+                off = pos + 1;
+            }
+        }
+        2 => {
+            let (b0, b1) = (simd_bytes[0], simd_bytes[1]);
+            let mut off = 0usize;
+            while let Some(rel) = memchr2(b0, b1, &input[off..]) {
+                let pos = off + rel;
+                inspect_trigger_pos(input, pos, byte_bits[usize::from(input[pos])], windows);
+                off = pos + 1;
+            }
+        }
+        3 => {
+            let (b0, b1, b2) = (simd_bytes[0], simd_bytes[1], simd_bytes[2]);
+            let mut off = 0usize;
+            while let Some(rel) = memchr3(b0, b1, b2, &input[off..]) {
+                let pos = off + rel;
+                inspect_trigger_pos(input, pos, byte_bits[usize::from(input[pos])], windows);
+                off = pos + 1;
+            }
+        }
+        _ => {
+            let mut i = 0usize;
+            let len = input.len();
+            while i + 8 <= len {
+                let m = byte_bits[usize::from(input[i])]
+                    | byte_bits[usize::from(input[i + 1])]
+                    | byte_bits[usize::from(input[i + 2])]
+                    | byte_bits[usize::from(input[i + 3])]
+                    | byte_bits[usize::from(input[i + 4])]
+                    | byte_bits[usize::from(input[i + 5])]
+                    | byte_bits[usize::from(input[i + 6])]
+                    | byte_bits[usize::from(input[i + 7])];
+                if m != 0 {
+                    for j in i..i + 8 {
+                        let bits = byte_bits[usize::from(input[j])];
+                        if bits != 0 {
+                            inspect_trigger_pos(input, j, bits, windows);
+                        }
+                    }
+                }
+                i += 8;
+            }
+            while i < len {
+                let bits = byte_bits[usize::from(input[i])];
+                if bits != 0 {
+                    inspect_trigger_pos(input, i, bits, windows);
+                }
+                i += 1;
+            }
         }
     }
 }
@@ -2316,5 +2866,197 @@ mod tests {
         let mut prom = String::new();
         fw.metrics().render_prometheus(&mut prom);
         assert!(prom.contains("hallow_pii_depth_limit_redactions_total 1"));
+    }
+
+    fn redact_reference_full(fw: &PiiFirewall, input: &[u8]) -> (u8, Vec<u8>) {
+        let Some(ref regex) = fw.automaton else {
+            return (0, input.to_vec());
+        };
+        let mut out = Vec::new();
+        match fw.redact_with_finder_full(input, &mut out, |inp| regex.find(inp)) {
+            RedactOutcome::Clean(_) => (0, input.to_vec()),
+            RedactOutcome::Redacted { .. } => (1, out),
+            RedactOutcome::DropField => (2, Vec::new()),
+        }
+    }
+
+    fn redact_fast_cached(fw: &PiiFirewall, cache: &mut PiiCache, input: &[u8]) -> (u8, Vec<u8>) {
+        match fw.redact_slice_cached(input, cache) {
+            RedactOutcome::Clean(_) => (0, input.to_vec()),
+            RedactOutcome::Redacted { .. } => (1, cache.scratch.clone()),
+            RedactOutcome::DropField => (2, Vec::new()),
+        }
+    }
+
+    fn all_off_pii_config() -> PiiConfig {
+        PiiConfig {
+            enabled: true,
+            detect_ssn: false,
+            detect_credit_card: false,
+            detect_email: false,
+            detect_jwt: false,
+            detect_aws_key: false,
+            detect_gcp_key: false,
+            detect_github_token: false,
+            detect_ipv4: false,
+            detect_phone: false,
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    #[allow(clippy::too_many_lines)]
+    fn prefiltered_masking_matches_full_regex_byte_for_byte_across_all_detectors_and_actions() {
+        let jwt = "eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxMjM0NTY3ODkwIn0.SflKxwRJSMeKKF2QT4fwpMeJf36POk6yJV_adQssw5c";
+        let aws = "AKIAIOSFODNN7EXAMPLE";
+        let gcp = "AIzaSyD-9x0123456789abcdefGHIJKLMNOPQRS";
+        let gh1 = "ghp_0123456789abcdef0123456789abcdef0123";
+        let gh2 = "github_pat_0123456789abcdef0123456789_extra";
+        let corpus: Vec<Vec<u8>> = vec![
+            b"".to_vec(),
+            b"clean log with no sensitive data at all 12345".to_vec(),
+            b"user=alice@example.com status=200".to_vec(),
+            b"a@b.com.c@d.com".to_vec(),
+            b"...a@b.com ..@b.com a@.com a@b.co.uk1 a@b.abcdefghijklm a@b.com_foo a@b.com-foo"
+                .to_vec(),
+            b"foo@bar@baz.com x.y+z%1-2_3@sub.domain.co.uk".to_vec(),
+            b"ssn=123-45-6789 invalid=000-00-0000 invalid2=666-12-3456".to_vec(),
+            b"123-45-6789@example.com 000-00-0000@example.com".to_vec(),
+            b"cc=4111-1111-1111-1111 badcc=4111-1111-1111-1112 amex=378282246310005".to_vec(),
+            b"4111-1111-1111-1111@foo.com".to_vec(),
+            format!("auth=Bearer {jwt} done").into_bytes(),
+            format!("aws={aws} gcp={gcp}").into_bytes(),
+            format!("gh={gh1} pat={gh2}").into_bytes(),
+            b"ip=192.168.1.42 badip=999.1.2.3 ip2=10.0.0.1".to_vec(),
+            b"tel=415-555-0199 p2=+1-415-555-0199 p3=a+1-415-555-0199 p4=a(415) 555-0199"
+                .to_vec(),
+            format!("all: alice@example.com 123-45-6789 4111-1111-1111-1111 {jwt} {aws} {gcp} {gh1} {gh2} 10.1.2.3 415-555-0199")
+                .into_bytes(),
+            b"nonutf8 \xff\xfe alice@example.com \x00\x08 123-45-6789 \xff".to_vec(),
+        ];
+
+        // 1. Every detector alone, plus all 9 together
+        let mut configs = Vec::new();
+        for bit in 0u16..9 {
+            let mut c = all_off_pii_config();
+            c.detect_ssn = bit == 0;
+            c.detect_credit_card = bit == 1;
+            c.detect_email = bit == 2;
+            c.detect_jwt = bit == 3;
+            c.detect_aws_key = bit == 4;
+            c.detect_gcp_key = bit == 5;
+            c.detect_github_token = bit == 6;
+            c.detect_ipv4 = bit == 7;
+            c.detect_phone = bit == 8;
+            configs.push(c);
+        }
+        // Pairs & triples (SIMD 2/3 byte paths + table path)
+        for pair in [(2, 0), (2, 3), (2, 5), (0, 4), (2, 1), (7, 8)] {
+            let mut c = all_off_pii_config();
+            for b in [pair.0, pair.1] {
+                match b {
+                    0 => c.detect_ssn = true,
+                    1 => c.detect_credit_card = true,
+                    2 => c.detect_email = true,
+                    3 => c.detect_jwt = true,
+                    4 => c.detect_aws_key = true,
+                    5 => c.detect_gcp_key = true,
+                    6 => c.detect_github_token = true,
+                    7 => c.detect_ipv4 = true,
+                    _ => c.detect_phone = true,
+                }
+            }
+            configs.push(c);
+        }
+        // All 9 together across all 4 actions + mask_keep_last
+        for (action, keep_last) in [
+            (PiiAction::Mask, 0),
+            (PiiAction::Mask, 4),
+            (PiiAction::Sha256Hash, 0),
+            (PiiAction::Ff1Encrypt, 0),
+            (PiiAction::DropField, 0),
+        ] {
+            configs.push(PiiConfig {
+                enabled: true,
+                default_action: action,
+                mask_keep_last: keep_last,
+                hash_salt: "test-salt".to_owned(),
+                ff1_key_hex: "00112233445566778899aabbccddeeff".to_owned(),
+                detect_ssn: true,
+                detect_credit_card: true,
+                detect_email: true,
+                detect_jwt: true,
+                detect_aws_key: true,
+                detect_gcp_key: true,
+                detect_github_token: true,
+                detect_ipv4: true,
+                detect_phone: true,
+                ..Default::default()
+            });
+        }
+
+        for cfg in &configs {
+            let fw = PiiFirewall::compile(cfg).unwrap();
+            let mut cache = fw.new_cache();
+            for sample in &corpus {
+                let expected = redact_reference_full(&fw, sample);
+                let actual = redact_fast_cached(&fw, &mut cache, sample);
+                assert_eq!(
+                    actual,
+                    expected,
+                    "prefilter mismatch for cfg={cfg:?} input={:?}",
+                    String::from_utf8_lossy(sample)
+                );
+            }
+        }
+    }
+
+    proptest::proptest! {
+        #![proptest_config(proptest::prelude::ProptestConfig::with_cases(256))]
+
+        #[test]
+        fn proptest_prefiltered_masking_matches_full_regex(
+            mask_bits in 1u16..512,
+            parts in proptest::collection::vec(
+                proptest::prop_oneof![
+                    proptest::collection::vec(proptest::prelude::any::<u8>(), 0..24),
+                    proptest::prelude::Just(b"alice@example.com".to_vec()),
+                    proptest::prelude::Just(b".b@c.co".to_vec()),
+                    proptest::prelude::Just(b"123-45-6789".to_vec()),
+                    proptest::prelude::Just(b"000-00-0000".to_vec()),
+                    proptest::prelude::Just(b"4111-1111-1111-1111".to_vec()),
+                    proptest::prelude::Just(b"AKIAIOSFODNN7EXAMPLE".to_vec()),
+                    proptest::prelude::Just(b"AIzaSyD-9x0123456789abcdefGHIJKLMNOPQRS".to_vec()),
+                    proptest::prelude::Just(b"ghp_0123456789abcdef0123456789abcdef0123".to_vec()),
+                    proptest::prelude::Just(b"10.0.1.25".to_vec()),
+                    proptest::prelude::Just(b"+1-415-555-0199".to_vec()),
+                    proptest::prelude::Just(b"@.-_ ".to_vec()),
+                ],
+                1..8,
+            ),
+        ) {
+            let mut input = Vec::new();
+            for p in parts {
+                input.extend_from_slice(&p);
+            }
+            let cfg = PiiConfig {
+                enabled: true,
+                detect_ssn: (mask_bits & (1 << 0)) != 0,
+                detect_credit_card: (mask_bits & (1 << 1)) != 0,
+                detect_email: (mask_bits & (1 << 2)) != 0,
+                detect_jwt: (mask_bits & (1 << 3)) != 0,
+                detect_aws_key: (mask_bits & (1 << 4)) != 0,
+                detect_gcp_key: (mask_bits & (1 << 5)) != 0,
+                detect_github_token: (mask_bits & (1 << 6)) != 0,
+                detect_ipv4: (mask_bits & (1 << 7)) != 0,
+                detect_phone: (mask_bits & (1 << 8)) != 0,
+                ..Default::default()
+            };
+            let fw = PiiFirewall::compile(&cfg).unwrap();
+            let mut cache = fw.new_cache();
+            let expected = redact_reference_full(&fw, &input);
+            let actual = redact_fast_cached(&fw, &mut cache, &input);
+            proptest::prop_assert_eq!(actual, expected);
+        }
     }
 }
