@@ -21,6 +21,7 @@ use crate::destinations::{ExtractedLog, push_json_str};
 use crate::sources::{
     OtlpLogBatchEncoder, OtlpMetricBatchEncoder, SourceMetrics, SourceSink, bind_source_tcp,
     bind_source_udp, decompress_http_body, mini_json, resolve_secret,
+    send_logs_blocking_until_shutdown, send_metrics_blocking_until_shutdown,
 };
 use crate::tls::{ReloadableServerTls, build_client_config};
 use bytes::Bytes;
@@ -114,7 +115,7 @@ where
             }
         }
         for mut task in conns {
-            if tokio::time::timeout(Duration::from_millis(300), &mut task)
+            if tokio::time::timeout(Duration::from_millis(500), &mut task)
                 .await
                 .is_err()
             {
@@ -410,6 +411,51 @@ async fn nats_handshake(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
+async fn emit_nats_log_blocking(
+    sink: &Arc<dyn SourceSink>,
+    metrics: &Arc<SourceMetrics>,
+    default_service: &str,
+    subject: &str,
+    reply: Option<&str>,
+    headers: Option<&[u8]>,
+    payload: &[u8],
+    shutdown_rx: &watch::Receiver<bool>,
+) {
+    let mut enc = OtlpLogBatchEncoder::new("hallow.nats");
+    let mut attrs: Vec<(&[u8], &[u8])> = Vec::with_capacity(3);
+    attrs.push((b"nats.subject", subject.as_bytes()));
+    if let Some(r) = reply {
+        attrs.push((b"nats.reply", r.as_bytes()));
+    }
+    let trimmed_hdrs = headers.map(|h| {
+        let mut s = h;
+        while let Some(rest) = s.strip_suffix(b"\r\n") {
+            s = rest;
+        }
+        s
+    });
+    if let Some(h) = trimmed_hdrs
+        && !h.is_empty()
+    {
+        attrs.push((b"nats.headers", h));
+    }
+    enc.push_record(default_service.as_bytes(), 0, 9, b"INFO", payload, &attrs);
+    if let Some((batch, n)) = enc.finish() {
+        let _ = send_logs_blocking_until_shutdown(
+            batch,
+            n,
+            "nats_tcp",
+            sink,
+            metrics,
+            &metrics.nats_messages,
+            shutdown_rx,
+        )
+        .await;
+    }
+}
+
+#[cfg(test)]
 fn emit_nats_log(
     sink: &Arc<dyn SourceSink>,
     metrics: &Arc<SourceMetrics>,
@@ -444,9 +490,11 @@ fn emit_nats_log(
                 .nats_messages
                 .fetch_add(u64::try_from(n).unwrap_or(u64::MAX), Ordering::Relaxed);
         } else {
-            metrics
-                .backpressure_drops
-                .fetch_add(u64::try_from(n).unwrap_or(u64::MAX), Ordering::Relaxed);
+            metrics.record_backpressure_drop(
+                "nats_tcp",
+                u64::try_from(n).unwrap_or(u64::MAX),
+                "backpressure",
+            );
         }
     }
 }
@@ -531,7 +579,7 @@ async fn run_nats_session(
                 .read_payload_crlf(nbytes)
                 .await
                 .map_err(|e| e.to_string())?;
-            emit_nats_log(
+            emit_nats_log_blocking(
                 sink,
                 metrics,
                 &cfg.default_service,
@@ -539,7 +587,9 @@ async fn run_nats_session(
                 reply,
                 None,
                 &payload,
-            );
+                shutdown_rx,
+            )
+            .await;
         } else if line.starts_with("HMSG ") {
             let (topic, reply, hdr_bytes, total_bytes) =
                 parse_nats_hmsg_header(&line).map_err(str::to_owned)?;
@@ -547,7 +597,7 @@ async fn run_nats_session(
                 .read_payload_crlf(total_bytes)
                 .await
                 .map_err(|e| e.to_string())?;
-            emit_nats_log(
+            emit_nats_log_blocking(
                 sink,
                 metrics,
                 &cfg.default_service,
@@ -555,7 +605,9 @@ async fn run_nats_session(
                 reply,
                 Some(&raw[..hdr_bytes]),
                 &raw[hdr_bytes..],
-            );
+                shutdown_rx,
+            )
+            .await;
         } else if line.starts_with("-ERR") {
             return Err(format!("NATS server error: {line}"));
         } else if !line.starts_with("+OK")
@@ -1155,9 +1207,8 @@ async fn handle_influx_http(
                 .fetch_add(u64::try_from(count).unwrap_or(u64::MAX), Ordering::Relaxed);
             plain_resp(StatusCode::NO_CONTENT, "")
         } else {
-            metrics
-                .backpressure_drops
-                .fetch_add(u64::try_from(count).unwrap_or(u64::MAX), Ordering::Relaxed);
+            // HTTP returns 503 so the sender can retry (not a silent drop).
+            metrics.backpressure_drops.fetch_add(1, Ordering::Relaxed);
             plain_resp(StatusCode::SERVICE_UNAVAILABLE, "backpressure")
         }
     } else if bad_lines > 0 {
@@ -1189,7 +1240,14 @@ async fn run_graphite_conn<S>(
         };
         if read_n == 0 {
             if !dropping_line && !carry.is_empty() {
-                flush_graphite_bytes(&carry, &sink, &metrics, &default_service);
+                flush_graphite_bytes_blocking(
+                    &carry,
+                    &sink,
+                    &metrics,
+                    &default_service,
+                    &shutdown_rx,
+                )
+                .await;
             }
             break;
         }
@@ -1199,7 +1257,14 @@ async fn run_graphite_conn<S>(
                 dropping_line = false;
             } else if carry.len().saturating_add(pos) <= MAX_GRAPHITE_LINE_BYTES {
                 carry.extend_from_slice(&slice[..pos]);
-                flush_graphite_bytes(&carry, &sink, &metrics, &default_service);
+                flush_graphite_bytes_blocking(
+                    &carry,
+                    &sink,
+                    &metrics,
+                    &default_service,
+                    &shutdown_rx,
+                )
+                .await;
             } else {
                 metrics.rejected_bad_payload.fetch_add(1, Ordering::Relaxed);
             }
@@ -1218,6 +1283,35 @@ async fn run_graphite_conn<S>(
     }
 }
 
+async fn flush_graphite_bytes_blocking(
+    line: &[u8],
+    sink: &Arc<dyn SourceSink>,
+    metrics: &Arc<SourceMetrics>,
+    default_service: &str,
+    shutdown_rx: &watch::Receiver<bool>,
+) {
+    let (batch, bad_lines) = decode_graphite_plaintext(line, default_service);
+    if bad_lines > 0 {
+        metrics.rejected_bad_payload.fetch_add(
+            u64::try_from(bad_lines).unwrap_or(u64::MAX),
+            Ordering::Relaxed,
+        );
+    }
+    if let Some((wire, count)) = batch {
+        let _ = send_metrics_blocking_until_shutdown(
+            wire,
+            count,
+            "graphite_tcp",
+            sink,
+            metrics,
+            &metrics.influx_graphite_samples,
+            shutdown_rx,
+        )
+        .await;
+    }
+}
+
+#[cfg(test)]
 fn flush_graphite_bytes(
     line: &[u8],
     sink: &Arc<dyn SourceSink>,
@@ -1237,9 +1331,11 @@ fn flush_graphite_bytes(
                 .influx_graphite_samples
                 .fetch_add(u64::try_from(count).unwrap_or(u64::MAX), Ordering::Relaxed);
         } else {
-            metrics
-                .backpressure_drops
-                .fetch_add(u64::try_from(count).unwrap_or(u64::MAX), Ordering::Relaxed);
+            metrics.record_backpressure_drop(
+                "graphite_tcp",
+                u64::try_from(count).unwrap_or(u64::MAX),
+                "backpressure",
+            );
         }
     }
 }
@@ -1279,7 +1375,7 @@ fn spawn_graphite_tcp(
             }
         }
         for mut t in conns {
-            if tokio::time::timeout(Duration::from_millis(250), &mut t)
+            if tokio::time::timeout(Duration::from_millis(500), &mut t)
                 .await
                 .is_err()
             {
@@ -1639,6 +1735,8 @@ fn dispatch_gelf_bytes(
     raw: &[u8],
     max_bytes: usize,
     default_service: &str,
+    source: &str,
+    reason: &str,
     sink: &Arc<dyn SourceSink>,
     metrics: &Arc<SourceMetrics>,
 ) -> Result<(), &'static str> {
@@ -1649,11 +1747,31 @@ fn dispatch_gelf_bytes(
             .fetch_add(u64::try_from(count).unwrap_or(u64::MAX), Ordering::Relaxed);
         Ok(())
     } else {
-        metrics
-            .backpressure_drops
-            .fetch_add(u64::try_from(count).unwrap_or(u64::MAX), Ordering::Relaxed);
+        metrics.record_backpressure_drop(source, u64::try_from(count).unwrap_or(u64::MAX), reason);
         Err("backpressure")
     }
+}
+
+async fn dispatch_gelf_tcp_blocking(
+    raw: &[u8],
+    max_bytes: usize,
+    default_service: &str,
+    sink: &Arc<dyn SourceSink>,
+    metrics: &Arc<SourceMetrics>,
+    shutdown_rx: &watch::Receiver<bool>,
+) -> Result<(), &'static str> {
+    let (batch, count) = decode_gelf_payload(raw, max_bytes, default_service)?;
+    let _ = send_logs_blocking_until_shutdown(
+        batch,
+        count,
+        "gelf_tcp",
+        sink,
+        metrics,
+        &metrics.gelf_events,
+        shutdown_rx,
+    )
+    .await;
+    Ok(())
 }
 
 fn spawn_gelf_udp(
@@ -1688,9 +1806,15 @@ fn spawn_gelf_udp(
             } else {
                 pkt.to_vec()
             };
-            if let Err(err) =
-                dispatch_gelf_bytes(&payload, max_bytes, &default_service, &sink, &metrics)
-                && err != "backpressure"
+            if let Err(err) = dispatch_gelf_bytes(
+                &payload,
+                max_bytes,
+                &default_service,
+                "gelf_udp",
+                "udp_backpressure",
+                &sink,
+                &metrics,
+            ) && err != "backpressure"
             {
                 metrics.rejected_bad_payload.fetch_add(1, Ordering::Relaxed);
             }
@@ -1729,9 +1853,16 @@ async fn run_gelf_tcp_conn<S>(
             } else if frame.len().saturating_add(pos) <= max_bytes {
                 frame.extend_from_slice(&slice[..pos]);
                 if !frame.is_empty()
-                    && let Err(err) =
-                        dispatch_gelf_bytes(&frame, max_bytes, &default_service, &sink, &metrics)
-                    && err != "backpressure"
+                    && dispatch_gelf_tcp_blocking(
+                        &frame,
+                        max_bytes,
+                        &default_service,
+                        &sink,
+                        &metrics,
+                        &shutdown_rx,
+                    )
+                    .await
+                    .is_err()
                 {
                     metrics.rejected_bad_payload.fetch_add(1, Ordering::Relaxed);
                 }
@@ -1789,7 +1920,7 @@ fn spawn_gelf_tcp(
             }
         }
         for mut t in conns {
-            if tokio::time::timeout(Duration::from_millis(250), &mut t)
+            if tokio::time::timeout(Duration::from_millis(500), &mut t)
                 .await
                 .is_err()
             {
@@ -1835,13 +1966,20 @@ async fn handle_gelf_http(
     } else {
         raw
     };
-    match dispatch_gelf_bytes(&payload, max_bytes, &default_service, &sink, &metrics) {
-        Ok(()) => plain_resp(StatusCode::ACCEPTED, ""),
-        Err("backpressure") => plain_resp(StatusCode::SERVICE_UNAVAILABLE, "backpressure"),
-        Err(_) => {
-            metrics.rejected_bad_payload.fetch_add(1, Ordering::Relaxed);
-            plain_resp(StatusCode::BAD_REQUEST, "invalid gelf payload")
+    if let Ok((batch, count)) = decode_gelf_payload(&payload, max_bytes, &default_service) {
+        if sink.send_logs(batch) {
+            metrics
+                .gelf_events
+                .fetch_add(u64::try_from(count).unwrap_or(u64::MAX), Ordering::Relaxed);
+            plain_resp(StatusCode::ACCEPTED, "")
+        } else {
+            // HTTP returns 503 so the sender can retry (not a silent drop).
+            metrics.backpressure_drops.fetch_add(1, Ordering::Relaxed);
+            plain_resp(StatusCode::SERVICE_UNAVAILABLE, "backpressure")
         }
+    } else {
+        metrics.rejected_bad_payload.fetch_add(1, Ordering::Relaxed);
+        plain_resp(StatusCode::BAD_REQUEST, "invalid gelf payload")
     }
 }
 
@@ -2287,9 +2425,10 @@ pub fn spawn_snmp_trap_source(
                                 Ordering::Relaxed,
                             );
                         } else {
-                            metrics.backpressure_drops.fetch_add(
+                            metrics.record_backpressure_drop(
+                                "snmp_udp",
                                 u64::try_from(cnt).unwrap_or(u64::MAX),
-                                Ordering::Relaxed,
+                                "udp_backpressure",
                             );
                         }
                     }
@@ -3418,7 +3557,15 @@ mod tests {
         // GELF backpressure + bad UDP chunk + oversized TCP frame
         let gelf_ok = br#"{"version":"1.1","host":"h","short_message":"msg"}"#;
         assert_eq!(
-            dispatch_gelf_bytes(gelf_ok, 1024, "g", &sink, &metrics),
+            dispatch_gelf_bytes(
+                gelf_ok,
+                1024,
+                "g",
+                "gelf_udp",
+                "udp_backpressure",
+                &sink,
+                &metrics,
+            ),
             Err("backpressure")
         );
         let (tx, rx) = watch::channel(false);

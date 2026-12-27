@@ -10,7 +10,10 @@
 //!   `SourceSink::send_logs` succeeds.
 
 use crate::config::ServerTlsConfig;
-use crate::sources::{OtlpLogBatchEncoder, SourceMetrics, SourceSink, bind_source_tcp, mini_json};
+use crate::sources::{
+    OtlpLogBatchEncoder, SourceMetrics, SourceSink, bind_source_tcp, mini_json,
+    send_logs_blocking_until_shutdown,
+};
 use crate::tls::ReloadableServerTls;
 use flate2::read::ZlibDecoder;
 use serde::Deserialize;
@@ -578,7 +581,7 @@ pub fn spawn_beats_source(
             }
         }
         for mut c in conns {
-            if tokio::time::timeout(Duration::from_millis(200), &mut c)
+            if tokio::time::timeout(Duration::from_millis(500), &mut c)
                 .await
                 .is_err()
             {
@@ -636,11 +639,17 @@ async fn serve_beats_stream<S>(
                         if has_events
                             && let Some((wire, count)) = enc.finish()
                         {
-                            if sink.send_logs(wire) {
-                                let added = u64::try_from(count).unwrap_or(u64::MAX);
-                                metrics
-                                    .beats_events
-                                    .fetch_add(added, Ordering::Relaxed);
+                            if send_logs_blocking_until_shutdown(
+                                wire,
+                                count,
+                                "beats_tcp",
+                                sink,
+                                metrics,
+                                &metrics.beats_events,
+                                shutdown_rx,
+                            )
+                            .await
+                            {
                                 let ack = encode_ack(ack_seq);
                                 if stream.write_all(&ack).await.is_err()
                                     || stream.flush().await.is_err()
@@ -648,9 +657,7 @@ async fn serve_beats_stream<S>(
                                     break;
                                 }
                             } else {
-                                metrics
-                                    .backpressure_drops
-                                    .fetch_add(1, Ordering::Relaxed);
+                                break;
                             }
                         }
                     }
@@ -969,32 +976,60 @@ mod tests {
         }
         assert_eq!(acked_max, 13);
 
-        // Verify backpressure omits 2A ACK and increments counter
+        // Verify backpressure blocks socket reads and omits 2A ACK without dropping while stalled,
+        // then delivers and ACKs once downstream resumes (0 drops).
         sink.reject.store(true, Ordering::Relaxed);
-        cli.write_all(&frame_json(14, br#"{"message":"dropped"}"#))
+        cli.write_all(&frame_json(14, br#"{"message":"stalled-then-resumed"}"#))
             .await
             .unwrap();
-        let mut no_ack = [0u8; 6];
+        let mut ack_14 = [0u8; 6];
         let timeout_res =
-            tokio::time::timeout(Duration::from_millis(120), cli.read_exact(&mut no_ack)).await;
-        assert!(timeout_res.is_err());
-        assert_eq!(metrics.backpressure_drops.load(Ordering::Relaxed), 1);
+            tokio::time::timeout(Duration::from_millis(80), cli.read_exact(&mut ack_14)).await;
+        assert!(timeout_res.is_err(), "no ACK while downstream stalled");
+        assert_eq!(
+            metrics.backpressure_drops.load(Ordering::Relaxed),
+            0,
+            "TCP Beats source must never drop while running"
+        );
+        sink.reject.store(false, Ordering::Relaxed);
+        tokio::time::timeout(Duration::from_secs(2), cli.read_exact(&mut ack_14))
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(&ack_14[..2], b"2A");
+        assert_eq!(
+            u32::from_be_bytes([ack_14[2], ack_14[3], ack_14[4], ack_14[5]]),
+            14
+        );
 
         // Invalid frame closes connection and increments rejected_bad_payload
         cli.write_all(b"2X\x00\x00\x00\x01").await.unwrap();
         tokio::time::sleep(Duration::from_millis(40)).await;
         assert_eq!(metrics.rejected_bad_payload.load(Ordering::Relaxed), 1);
 
+        // Bounded shutdown while stalled counts and logs dropped event
+        let mut cli2 = TcpStream::connect(addr).await.unwrap();
+        sink.reject.store(true, Ordering::Relaxed);
+        cli2.write_all(&frame_json(15, br#"{"message":"shutdown-drop"}"#))
+            .await
+            .unwrap();
+        tokio::time::sleep(Duration::from_millis(30)).await;
+
         let _ = tx.send(true);
         handle.join().await;
 
-        assert_eq!(metrics.beats_events.load(Ordering::Relaxed), 4);
+        assert_eq!(metrics.backpressure_drops.load(Ordering::Relaxed), 1);
+        assert_eq!(
+            metrics.backpressure_dropped_events.load(Ordering::Relaxed),
+            1
+        );
+        assert_eq!(metrics.beats_events.load(Ordering::Relaxed), 5);
         let mut decoded_total = 0u64;
         for batch in sink.logs.lock().unwrap().iter() {
             let st = scan_export_logs_request(batch, |_| {}).unwrap();
             decoded_total += st.logs_scanned;
         }
-        assert_eq!(decoded_total, 4);
+        assert_eq!(decoded_total, 5);
 
         // Live TLS Lumberjack v2 test with ephemeral self-signed certificate
         let cert = rcgen::generate_simple_self_signed(vec!["localhost".to_owned()]).unwrap();
@@ -1050,7 +1085,7 @@ mod tests {
         let _ = tls_tx.send(true);
         tls_handle.join().await;
         let _ = std::fs::remove_dir_all(&dir);
-        assert_eq!(metrics.beats_events.load(Ordering::Relaxed), 5);
+        assert_eq!(metrics.beats_events.load(Ordering::Relaxed), 6);
 
         // Edge cases: JSON control char escaping, truncated data value, invalid UTF-8 value,
         // disabled no-op, invalid bind addr, and oversized frame rejection.

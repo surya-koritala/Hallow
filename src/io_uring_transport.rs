@@ -17,6 +17,7 @@ use std::io;
 use std::net::SocketAddr;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::Duration;
 use tokio::io::AsyncReadExt;
 use tokio::sync::watch;
 use tokio::task::JoinHandle;
@@ -462,6 +463,72 @@ where
 /// a `StatsD` line accumulator). The returned callback receives every [`TcpChunkEvent::Data`] slice
 /// followed by a guaranteed [`TcpChunkEvent::Eof`] flush on peer close or shutdown.
 ///
+/// Connection-scoped TCP stream handler supporting true transport-level backpressure across
+/// both Tokio and Linux `io_uring` backends.
+///
+/// While [`Self::has_pending`] returns `true`, the connection driver stops issuing `read` /
+/// `read_fixed` syscalls so the kernel TCP receive window fills and throttles the sender,
+/// retrying [`Self::flush_pending`] until clear or bounded shutdown timeout.
+pub trait TcpStreamHandler: Send + 'static {
+    /// Process incoming chunk bytes or peer EOF.
+    fn on_event(&mut self, ev: TcpChunkEvent<'_>);
+
+    /// Returns `true` when unsent batches are queued inside this connection handler.
+    fn has_pending(&self) -> bool {
+        false
+    }
+
+    /// Attempt to deliver pending batches; returns `true` once all pending batches are drained.
+    fn flush_pending(&mut self) -> bool {
+        true
+    }
+
+    /// Invoked once if bounded shutdown drain expires with undelivered batches remaining,
+    /// allowing the caller to record exact lost event counts and emit an error log.
+    fn on_shutdown_drop(&mut self) {}
+}
+
+struct FnTcpHandler<C>(C);
+
+impl<C: FnMut(TcpChunkEvent<'_>) + Send + 'static> TcpStreamHandler for FnTcpHandler<C> {
+    fn on_event(&mut self, ev: TcpChunkEvent<'_>) {
+        (self.0)(ev);
+    }
+}
+
+async fn drain_tcp_handler_pending<H: TcpStreamHandler>(
+    handler: &mut H,
+    shutdown_rx: &mut watch::Receiver<bool>,
+) {
+    if !handler.has_pending() {
+        return;
+    }
+    while handler.has_pending() && !*shutdown_rx.borrow() {
+        if handler.flush_pending() {
+            return;
+        }
+        tokio::select! {
+            biased;
+            () = wait_for_shutdown(shutdown_rx) => break,
+            () = tokio::time::sleep(Duration::from_millis(2)) => {}
+        }
+    }
+    if !handler.has_pending() {
+        return;
+    }
+    let deadline = tokio::time::Instant::now() + crate::sources::TCP_SHUTDOWN_DRAIN_TIMEOUT;
+    while handler.has_pending() {
+        if handler.flush_pending() {
+            return;
+        }
+        if tokio::time::Instant::now() >= deadline {
+            handler.on_shutdown_drop();
+            return;
+        }
+        tokio::time::sleep(Duration::from_millis(2)).await;
+    }
+}
+
 /// # Errors
 /// Returns an `io::Error` if configuration validation, socket binding, or runtime initialization fails.
 pub fn spawn_tcp_stream_ingress<F, C>(
@@ -475,6 +542,33 @@ pub fn spawn_tcp_stream_ingress<F, C>(
 where
     F: Fn(SocketAddr) -> C + Send + Sync + 'static,
     C: FnMut(TcpChunkEvent<'_>) + Send + 'static,
+{
+    spawn_tcp_stream_ingress_backpressured(
+        addr,
+        reuse_port,
+        cfg,
+        metrics,
+        shutdown_rx,
+        move |peer| FnTcpHandler(on_connection(peer)),
+    )
+}
+
+/// Start a TCP stream ingress loop (Tokio or Linux `io_uring`) with true socket-read
+/// backpressure via [`TcpStreamHandler`].
+///
+/// # Errors
+/// Returns an `io::Error` if configuration validation, socket binding, or runtime initialization fails.
+pub fn spawn_tcp_stream_ingress_backpressured<F, H>(
+    addr: SocketAddr,
+    reuse_port: bool,
+    cfg: &IoUringConfig,
+    metrics: Arc<IoUringMetrics>,
+    shutdown_rx: watch::Receiver<bool>,
+    on_connection: F,
+) -> io::Result<TransportHandle>
+where
+    F: Fn(SocketAddr) -> H + Send + Sync + 'static,
+    H: TcpStreamHandler,
 {
     #[cfg(all(target_os = "linux", feature = "io-uring"))]
     if cfg.effective_backend() == TransportBackend::IoUring {
@@ -825,7 +919,7 @@ where
     })
 }
 
-fn serve_tcp_stream_tokio<F, C>(
+fn serve_tcp_stream_tokio<F, H>(
     addr: SocketAddr,
     reuse_port: bool,
     cfg: &IoUringConfig,
@@ -834,8 +928,8 @@ fn serve_tcp_stream_tokio<F, C>(
     on_connection: F,
 ) -> io::Result<TransportHandle>
 where
-    F: Fn(SocketAddr) -> C + Send + Sync + 'static,
-    C: FnMut(TcpChunkEvent<'_>) + Send + 'static,
+    F: Fn(SocketAddr) -> H + Send + Sync + 'static,
+    H: TcpStreamHandler,
 {
     validate_config_io(cfg)?;
     let std_listener = bind_tcp_listener(addr, reuse_port, true)?;
@@ -876,7 +970,8 @@ where
                                                 u64::try_from(n).unwrap_or(u64::MAX),
                                                 Ordering::Relaxed,
                                             );
-                                            c_handler(TcpChunkEvent::Data(&buf[..n]));
+                                            c_handler.on_event(TcpChunkEvent::Data(&buf[..n]));
+                                            drain_tcp_handler_pending(&mut c_handler, &mut c_shutdown).await;
                                         }
                                     }
                                 }
@@ -885,7 +980,8 @@ where
                                 }
                             }
                         }
-                        c_handler(TcpChunkEvent::Eof);
+                        c_handler.on_event(TcpChunkEvent::Eof);
+                        drain_tcp_handler_pending(&mut c_handler, &mut c_shutdown).await;
                     }));
                 }
                 () = wait_for_shutdown(&mut shutdown_rx) => {
@@ -1403,7 +1499,7 @@ where
 }
 
 #[cfg(all(target_os = "linux", feature = "io-uring"))]
-fn serve_tcp_stream_io_uring<F, C>(
+fn serve_tcp_stream_io_uring<F, H>(
     addr: SocketAddr,
     reuse_port: bool,
     cfg: &IoUringConfig,
@@ -1412,8 +1508,8 @@ fn serve_tcp_stream_io_uring<F, C>(
     on_connection: F,
 ) -> io::Result<TransportHandle>
 where
-    F: Fn(SocketAddr) -> C + Send + Sync + 'static,
-    C: FnMut(TcpChunkEvent<'_>) + Send + 'static,
+    F: Fn(SocketAddr) -> H + Send + Sync + 'static,
+    H: TcpStreamHandler,
 {
     validate_config_io(cfg)?;
     let first_listener = bind_tcp_listener(addr, reuse_port, false)?;
@@ -1837,7 +1933,7 @@ struct TcpConnLimits {
 }
 
 #[cfg(all(target_os = "linux", feature = "io-uring"))]
-async fn drive_io_uring_tcp_stream<F, C>(
+async fn drive_io_uring_tcp_stream<F, H>(
     std_listener: std::net::TcpListener,
     cfg: &IoUringConfig,
     stats: Arc<IoUringMetrics>,
@@ -1846,8 +1942,8 @@ async fn drive_io_uring_tcp_stream<F, C>(
     start: WorkerStartSync,
 ) -> io::Result<()>
 where
-    F: Fn(SocketAddr) -> C + Send + Sync + 'static,
-    C: FnMut(TcpChunkEvent<'_>) + Send + 'static,
+    F: Fn(SocketAddr) -> H + Send + Sync + 'static,
+    H: TcpStreamHandler,
 {
     let listener = tokio_uring::net::TcpListener::from_std(std_listener);
     let registry = tokio_uring::buf::fixed::FixedBufRegistry::new(
@@ -1909,15 +2005,15 @@ where
 }
 
 #[cfg(all(target_os = "linux", feature = "io-uring"))]
-async fn drive_io_uring_tcp_stream_conn<C>(
+async fn drive_io_uring_tcp_stream_conn<H>(
     stream: tokio_uring::net::TcpStream,
     fixed_buf: Option<tokio_uring::buf::fixed::FixedBuf>,
     buf_bytes: usize,
     stats: Arc<IoUringMetrics>,
-    mut conn_handler: C,
+    mut conn_handler: H,
     mut shutdown_rx: watch::Receiver<bool>,
 ) where
-    C: FnMut(TcpChunkEvent<'_>) + Send + 'static,
+    H: TcpStreamHandler,
 {
     if let Some(mut fbuf) = fixed_buf {
         let mut fallback_to_owned = false;
@@ -1939,7 +2035,8 @@ async fn drive_io_uring_tcp_stream_conn<C>(
                                 u64::try_from(n).unwrap_or(u64::MAX),
                                 Ordering::Relaxed,
                             );
-                            conn_handler(TcpChunkEvent::Data(&fbuf[..n]));
+                            conn_handler.on_event(TcpChunkEvent::Data(&fbuf[..n]));
+                            drain_tcp_handler_pending(&mut conn_handler, &mut shutdown_rx).await;
                         }
                         Err(err) if matches!(
                             err.kind(),
@@ -1955,7 +2052,8 @@ async fn drive_io_uring_tcp_stream_conn<C>(
             }
         }
         if !fallback_to_owned {
-            conn_handler(TcpChunkEvent::Eof);
+            conn_handler.on_event(TcpChunkEvent::Eof);
+            drain_tcp_handler_pending(&mut conn_handler, &mut shutdown_rx).await;
             return;
         }
     }
@@ -1978,7 +2076,8 @@ async fn drive_io_uring_tcp_stream_conn<C>(
                             u64::try_from(n).unwrap_or(u64::MAX),
                             Ordering::Relaxed,
                         );
-                        conn_handler(TcpChunkEvent::Data(&buf[..n]));
+                        conn_handler.on_event(TcpChunkEvent::Data(&buf[..n]));
+                        drain_tcp_handler_pending(&mut conn_handler, &mut shutdown_rx).await;
                     }
                     Err(err) if err.kind() == io::ErrorKind::Interrupted => {}
                     Ok(_) | Err(_) => break,
@@ -1986,7 +2085,8 @@ async fn drive_io_uring_tcp_stream_conn<C>(
             }
         }
     }
-    conn_handler(TcpChunkEvent::Eof);
+    conn_handler.on_event(TcpChunkEvent::Eof);
+    drain_tcp_handler_pending(&mut conn_handler, &mut shutdown_rx).await;
 }
 
 #[cfg(all(target_os = "linux", feature = "io-uring"))]

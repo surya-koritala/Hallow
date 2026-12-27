@@ -72,12 +72,37 @@ pub struct CloudLogsSourceMetrics {
     pub unix_socket_events: AtomicU64,
     pub unix_socket_errors: AtomicU64,
     pub backpressure_drops: AtomicU64,
+    pub backpressure_dropped_events: AtomicU64,
 }
 
+static CLOUD_LOGS_DROP_LOG: crate::obslog::RateLimitedLog = crate::obslog::RateLimitedLog::new();
+
 impl CloudLogsSourceMetrics {
+    /// Record a drop in both batch and event counters and emit a rate-limited error log.
+    pub fn record_backpressure_drop(&self, source: &str, events: u64, reason: &str) {
+        let ev = events.max(1);
+        self.backpressure_drops.fetch_add(1, Ordering::Relaxed);
+        let prev = self
+            .backpressure_dropped_events
+            .fetch_add(ev, Ordering::Relaxed);
+        let total = prev.saturating_add(ev);
+        let ev_s = ev.to_string();
+        let total_s = total.to_string();
+        CLOUD_LOGS_DROP_LOG.emit(
+            crate::config::LogLevel::Error,
+            "source_events_dropped",
+            &[
+                ("source", source),
+                ("dropped_events", &ev_s),
+                ("total_dropped_events", &total_s),
+                ("reason", reason),
+            ],
+        );
+    }
+
     /// Append Prometheus exposition lines for `CloudWatch` Logs and Unix socket sources.
     pub fn render_prometheus(&self, out: &mut String) {
-        let items: [(&str, &AtomicU64); 6] = [
+        let items: [(&str, &AtomicU64); 7] = [
             (
                 "hallow_source_events_total{source=\"cloudwatch_logs\"}",
                 &self.cloudwatch_events,
@@ -101,6 +126,10 @@ impl CloudLogsSourceMetrics {
             (
                 "hallow_source_cloud_logs_backpressure_drops_total",
                 &self.backpressure_drops,
+            ),
+            (
+                "hallow_source_cloud_logs_backpressure_dropped_events_total",
+                &self.backpressure_dropped_events,
             ),
         ];
         for (name, atom) in items {
@@ -934,10 +963,77 @@ fn emit_unix_socket_event(
                 .unix_socket_events
                 .fetch_add(count as u64, Ordering::Relaxed);
         } else {
-            metrics
-                .backpressure_drops
-                .fetch_add(count as u64, Ordering::Relaxed);
+            metrics.record_backpressure_drop(
+                "unix_socket_dgram",
+                count as u64,
+                "dgram_backpressure",
+            );
         }
+    }
+}
+
+#[cfg(unix)]
+async fn emit_unix_stream_event_blocking(
+    raw: &[u8],
+    socket_path: &str,
+    default_service: &str,
+    sink: &Arc<dyn SourceSink>,
+    metrics: &Arc<CloudLogsSourceMetrics>,
+    shutdown_rx: &watch::Receiver<bool>,
+) {
+    let (service, sev_num, sev_text, body) = decode_unix_socket_payload(raw, default_service);
+    if body.is_empty() {
+        return;
+    }
+    let mut enc = OtlpLogBatchEncoder::new("hallow.source.unix_socket");
+    enc.push_record(
+        service.as_bytes(),
+        unix_now_ns(),
+        sev_num,
+        sev_text.as_bytes(),
+        body.as_bytes(),
+        &[
+            (b"unix.socket.path", socket_path.as_bytes()),
+            (b"unix.socket.mode", b"stream"),
+        ],
+    );
+    let Some((wire, count)) = enc.finish() else {
+        return;
+    };
+    let added = count as u64;
+    if sink.send_logs(wire.clone()) {
+        metrics
+            .unix_socket_events
+            .fetch_add(added, Ordering::Relaxed);
+        return;
+    }
+    let mut rx = shutdown_rx.clone();
+    while !*rx.borrow() {
+        tokio::select! {
+            biased;
+            _ = rx.changed() => {}
+            () = tokio::time::sleep(Duration::from_millis(2)) => {}
+        }
+        if sink.send_logs(wire.clone()) {
+            metrics
+                .unix_socket_events
+                .fetch_add(added, Ordering::Relaxed);
+            return;
+        }
+    }
+    let deadline = tokio::time::Instant::now() + crate::sources::TCP_SHUTDOWN_DRAIN_TIMEOUT;
+    loop {
+        if sink.send_logs(wire.clone()) {
+            metrics
+                .unix_socket_events
+                .fetch_add(added, Ordering::Relaxed);
+            return;
+        }
+        if tokio::time::Instant::now() >= deadline {
+            metrics.record_backpressure_drop("unix_socket_stream", added, "shutdown_timeout");
+            return;
+        }
+        tokio::time::sleep(Duration::from_millis(2)).await;
     }
 }
 
@@ -1001,14 +1097,15 @@ async fn handle_unix_stream_conn(
                     line_buf.pop();
                 }
                 if !line_buf.is_empty() {
-                    emit_unix_socket_event(
+                    emit_unix_stream_event_blocking(
                         &line_buf,
                         &socket_path,
-                        "stream",
                         &default_service,
                         &sink,
                         &metrics,
-                    );
+                        &shutdown_rx,
+                    )
+                    .await;
                 }
             }
             Err(_) => {
