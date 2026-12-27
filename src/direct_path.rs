@@ -822,9 +822,7 @@ impl PipelineRun {
                 load_otlp_log_attrs_into_tape(fields.record, tape, event, Some(masking));
             }
         }
-        tape.set_off_tape(
-            body.len() + rec.severity_text.len() + fields.record.len() + fields.resource.len(),
-        );
+        tape.set_off_tape(body.len() + rec.severity_text.len() + fields.text_len());
         (event, whole)
     }
 
@@ -5047,6 +5045,40 @@ final_route = true
                     encode_standard_path(lines, &vec![false; count], fixed_ts, &pii, &dest, 5),
                 );
             }
+        }
+    }
+
+    #[tokio::test]
+    async fn what_goes_past_the_pipelines_counts_for_the_limit_of_unwind() {
+        let mut cfg = minimal_eligible_config();
+        cfg.pipelines = toml::from_str(
+            r#"enabled = true
+            routes = [{ name = "r", filter = "true", pipeline = "p" }]
+            pipelines = [{ name = "p", steps = [{ type = "unwind", field = "body", target = "n", max_items = 1024 }] }]"#,
+        )
+        .unwrap();
+        let pii = Arc::new(PiiFirewall::compile(&cfg.pii).unwrap());
+        let router = Arc::new(DestinationRouter::spawn(&cfg.destinations).unwrap());
+        let state = state_for(&cfg, pii, router);
+        let large = "x".repeat(1024 * 1024);
+        let ones = "1,".repeat(1000);
+        for (host, last) in [(large.as_str(), "1"), ("h", large.as_str())] {
+            let body = format!(r#"{{"host":"{host}","event":[{ones}"{last}"]}}"#);
+            let mut request = RequestLogs {
+                body: body.into(),
+                format: RequestFormat::HecEvents {
+                    service: "s".to_owned(),
+                },
+                done: 0,
+                broken: false,
+            };
+            let mut session = DirectBatchSession::new(&state);
+            let mut ready = Vec::new();
+            request
+                .encode_part(&state, &mut session, &mut ready)
+                .unwrap();
+            let sent = session.flush_all(&state, &mut ready).sent;
+            assert!((20..70).contains(&sent), "{sent}");
         }
     }
 

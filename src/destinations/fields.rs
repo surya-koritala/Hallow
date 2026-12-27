@@ -209,6 +209,14 @@ impl<'a> LogFields<'a> {
         });
     }
 
+    /// Bytes of text in the fields that are not on the tape.
+    pub(crate) fn text_len(&self) -> usize {
+        let list = self.list.iter().map(|(name, text)| name.len() + text.len());
+        let header = self.syslog.map_or(0, |header| header.words.len());
+        let ids = self.trace_id.len() + self.span_id.len();
+        ids + list.sum::<usize>() + header + self.record.len() + self.resource.len()
+    }
+
     fn source_has(&self, name: &[u8]) -> bool {
         let mut found = false;
         self.for_each_of_source(|n, _| found |= n == name);
