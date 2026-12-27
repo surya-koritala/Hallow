@@ -2,7 +2,8 @@
 //!
 //! Compiles all enabled built-in compliance detectors (SSN, Luhn-verified credit cards,
 //! emails, JWTs, AWS/GCP/GitHub secrets, optional IPv4/phone) plus custom regex rules into
-//! ONE deterministic linear-time `regex-automata` meta-automaton (ReDoS-proof, SIMD prefiltered).
+//! deterministic linear-time `regex-automata` regexes, one per rule. Built-in rules only look at
+//! the parts of the text that can hold a match, which one SIMD pass over the text finds.
 //!
 //! Supported compliance actions:
 //! - `Mask`: static token or format-preserving last-N masking (e.g. `***-**-6789`)
@@ -42,8 +43,8 @@ pub enum PiiAction {
     DropField,
 }
 
-/// Custom user-defined regex redaction rule compiled into the same single-pass automaton.
-#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+/// Custom user-defined regex redaction rule.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct CustomPiiRule {
     pub name: String,
@@ -88,7 +89,7 @@ pub struct PiiConfig {
     pub ff1_tweak: String,
     /// Field keys skipped during event redaction (e.g. `trace_id`, `span_id`).
     pub skip_fields: Vec<String>,
-    /// Additional user-defined regex rules compiled into the same single-pass automaton.
+    /// Additional user-defined regex rules, which come after the built-in ones.
     pub custom_rules: Vec<CustomPiiRule>,
 }
 
@@ -252,12 +253,30 @@ impl CompiledRule {
     }
 }
 
-/// Per-shard reusable scratchpad & automaton cache for lock-free, zero-allocation scanning.
+/// Per-shard reusable scratchpad & regex caches for lock-free, zero-allocation scanning.
 pub struct PiiCache {
-    meta: Option<MetaCache>,
     pub scratch: Vec<u8>,
-    windows: Vec<Window>,
+    scan: Scan,
     tally: PiiTally,
+}
+
+/// What looking for matches in one text needs.
+#[derive(Default)]
+struct Scan {
+    /// One for each rule. When empty, each regex takes one from its own shared pool.
+    caches: Vec<Option<MetaCache>>,
+    windows: Vec<Window>,
+    /// The next match of each rule.
+    next: Vec<Next>,
+}
+
+#[derive(Debug, Clone, Copy)]
+struct Next {
+    /// `usize::MAX` when there is none.
+    start: usize,
+    end: usize,
+    /// Where in the list of windows the rule is.
+    window: usize,
 }
 
 /// Counts kept by one worker and added to [`PiiMetrics`] once per batch, because updating the
@@ -299,11 +318,10 @@ impl MaskOut for Vec<u8> {
 impl fmt::Debug for PiiCache {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("PiiCache")
-            .field("has_meta_cache", &self.meta.is_some())
             .field("scratch_cap", &self.scratch.capacity())
-            .field("windows_cap", &self.windows.capacity())
+            .field("windows_cap", &self.scan.windows.capacity())
             .field("tally", &self.tally)
-            .finish()
+            .finish_non_exhaustive()
     }
 }
 
@@ -315,6 +333,7 @@ struct Window {
     triggers: u16,
 }
 
+// In the order of the built-in rules.
 const TRIG_SSN: u16 = 1 << 0;
 const TRIG_CC: u16 = 1 << 1;
 const TRIG_JWT: u16 = 1 << 2;
@@ -325,99 +344,51 @@ const TRIG_EMAIL: u16 = 1 << 6;
 const TRIG_IPV4: u16 = 1 << 7;
 const TRIG_PHONE: u16 = 1 << 8;
 
-/// Single-pass byte-trigger prefilter compiled from enabled built-in detectors.
+/// The bytes that show where a match of a built-in rule can be.
 #[derive(Debug, Clone)]
-enum BuiltinPrefilter {
-    /// Custom rules present or disabled: run `MetaRegex` over the whole input.
-    None,
-    /// Only the built-in email detector is enabled: SIMD `memchr(b'@')` + exact ASCII matcher.
-    EmailOnly,
-    /// One or more built-in detectors: scan once for trigger bytes, merge local hit windows,
-    /// and run `MetaRegex` only inside those windows.
-    TriggerTable {
-        byte_bits: Box<[u16; 256]>,
-        wanted: Wanted,
-        email_rule: Option<usize>,
-    },
+struct Triggers {
+    /// Those of the rules that are on.
+    on: u16,
+    byte_bits: Box<[u16; 256]>,
+    wanted: Wanted,
 }
 
-impl BuiltinPrefilter {
-    fn build(cfg: &PiiConfig, rules: &[CompiledRule]) -> Self {
-        if !cfg.enabled || !cfg.custom_rules.is_empty() {
-            return Self::None;
-        }
-        let mut mask = 0u16;
-        if cfg.detect_ssn {
-            mask |= TRIG_SSN;
-        }
-        if cfg.detect_credit_card {
-            mask |= TRIG_CC;
-        }
-        if cfg.detect_jwt {
-            mask |= TRIG_JWT;
-        }
-        if cfg.detect_aws_key {
-            mask |= TRIG_AWS;
-        }
-        if cfg.detect_gcp_key {
-            mask |= TRIG_GCP;
-        }
-        if cfg.detect_github_token {
-            mask |= TRIG_GH;
-        }
-        if cfg.detect_email {
-            mask |= TRIG_EMAIL;
-        }
-        if cfg.detect_ipv4 {
-            mask |= TRIG_IPV4;
-        }
-        if cfg.detect_phone {
-            mask |= TRIG_PHONE;
-        }
-        if mask == 0 {
-            return Self::None;
-        }
-        if mask == TRIG_EMAIL {
-            return Self::EmailOnly;
-        }
+impl Triggers {
+    fn new(cfg: &PiiConfig) -> Self {
+        let on = [
+            (cfg.detect_ssn, TRIG_SSN),
+            (cfg.detect_credit_card, TRIG_CC),
+            (cfg.detect_jwt, TRIG_JWT),
+            (cfg.detect_aws_key, TRIG_AWS),
+            (cfg.detect_gcp_key, TRIG_GCP),
+            (cfg.detect_github_token, TRIG_GH),
+            (cfg.detect_email, TRIG_EMAIL),
+            (cfg.detect_ipv4, TRIG_IPV4),
+            (cfg.detect_phone, TRIG_PHONE),
+        ]
+        .iter()
+        .filter(|(on, _)| cfg.enabled && *on)
+        .fold(0, |all, (_, trigger)| all | trigger);
 
         let mut byte_bits = Box::new([0u16; 256]);
-        if (mask & TRIG_SSN) != 0 {
-            byte_bits[usize::from(b'-')] |= TRIG_SSN;
-        }
-        if (mask & TRIG_CC) != 0 {
-            for b in b'3'..=b'6' {
-                byte_bits[usize::from(b)] |= TRIG_CC;
+        for (trigger, bytes) in [
+            (TRIG_SSN, &b"-"[..]),
+            (TRIG_CC, b"3456"),
+            (TRIG_JWT, b"J"),
+            (TRIG_AWS, b"A"),
+            (TRIG_GCP, b"z"),
+            (TRIG_GH, b"_"),
+            (TRIG_EMAIL, b"@"),
+            (TRIG_IPV4, b"."),
+            (TRIG_PHONE, b"0123456789"),
+        ] {
+            for &byte in bytes {
+                byte_bits[usize::from(byte)] |= trigger & on;
             }
         }
-        if (mask & TRIG_JWT) != 0 {
-            byte_bits[usize::from(b'J')] |= TRIG_JWT;
-        }
-        if (mask & TRIG_AWS) != 0 {
-            byte_bits[usize::from(b'A')] |= TRIG_AWS;
-        }
-        if (mask & TRIG_GCP) != 0 {
-            byte_bits[usize::from(b'z')] |= TRIG_GCP;
-        }
-        if (mask & TRIG_GH) != 0 {
-            byte_bits[usize::from(b'_')] |= TRIG_GH;
-        }
-        if (mask & TRIG_EMAIL) != 0 {
-            byte_bits[usize::from(b'@')] |= TRIG_EMAIL;
-        }
-        if (mask & TRIG_IPV4) != 0 {
-            byte_bits[usize::from(b'.')] |= TRIG_IPV4;
-        }
-        if (mask & TRIG_PHONE) != 0 {
-            for b in b'0'..=b'9' {
-                byte_bits[usize::from(b)] |= TRIG_PHONE;
-            }
-        }
-
-        let wanted = |trigger: u16| {
-            if mask & trigger == 0 { 0 } else { u64::MAX }
-        };
-        Self::TriggerTable {
+        let wanted = |trigger: u16| if on & trigger == 0 { 0 } else { u64::MAX };
+        Self {
+            on,
             byte_bits,
             wanted: Wanted {
                 card: wanted(TRIG_CC),
@@ -426,8 +397,80 @@ impl BuiltinPrefilter {
                 ip: wanted(TRIG_IPV4),
                 phone: wanted(TRIG_PHONE),
             },
-            email_rule: rules.iter().position(|rule| rule.name == "email"),
         }
+    }
+}
+
+/// How to find the matches of one rule.
+#[derive(Debug, Clone)]
+struct Finder {
+    /// 0 for custom rules, whose matches can be anywhere in the text.
+    trigger: u16,
+    /// `None` for e-mail addresses, which [`next_email`] finds.
+    regex: Option<MetaRegex>,
+}
+
+impl Finder {
+    fn new(trigger: u16, pattern: &str, rule: &str) -> Result<Self, PiiError> {
+        let regex = if trigger == TRIG_EMAIL {
+            None
+        } else {
+            let regex = MetaRegex::builder()
+                .syntax(syntax::Config::new().unicode(false))
+                .build(pattern)
+                .map_err(|err| PiiError::InvalidRegex {
+                    rule: rule.to_owned(),
+                    message: err.to_string(),
+                })?;
+            Some(regex)
+        };
+        Ok(Self { trigger, regex })
+    }
+
+    #[inline]
+    fn find(
+        &self,
+        input: &[u8],
+        part: Range<usize>,
+        cache: Option<&mut MetaCache>,
+    ) -> Option<(usize, usize)> {
+        let Some(regex) = &self.regex else {
+            return next_email(input, part);
+        };
+        let part = Input::new(input).span(part);
+        let found = match cache {
+            Some(cache) => regex.search_with(cache, &part),
+            None => regex.find(part),
+        };
+        found.map(|m| (m.start(), m.end()))
+    }
+
+    /// The first match that starts at `from` or later, going on in the window that `next` is at.
+    #[inline]
+    fn find_next(
+        &self,
+        input: &[u8],
+        from: usize,
+        windows: &[Window],
+        next: &mut Next,
+        mut cache: Option<&mut MetaCache>,
+    ) {
+        let mut found = None;
+        if self.trigger == 0 {
+            found = self.find(input, from..input.len(), cache);
+        } else {
+            while let Some(window) = windows.get(next.window) {
+                if window.triggers & self.trigger != 0 && from < window.end {
+                    let part = from.max(window.start)..window.end;
+                    found = self.find(input, part, cache.as_deref_mut());
+                    if found.is_some() {
+                        break;
+                    }
+                }
+                next.window += 1;
+            }
+        }
+        (next.start, next.end) = found.unwrap_or((usize::MAX, usize::MAX));
     }
 }
 
@@ -445,9 +488,10 @@ pub enum RedactOutcome<'a> {
 /// Compiled single-pass multi-pattern PII redaction firewall.
 pub struct PiiFirewall {
     enabled: bool,
-    automaton: Option<MetaRegex>,
-    prefilter: BuiltinPrefilter,
+    triggers: Triggers,
     rules: Vec<CompiledRule>,
+    /// One for each rule.
+    finders: Vec<Finder>,
     hash_salt: Vec<u8>,
     hash_hex_len: usize,
     ff1: Option<Ff1Cipher>,
@@ -466,7 +510,7 @@ impl fmt::Debug for PiiFirewall {
 }
 
 impl PiiFirewall {
-    /// Compile all enabled built-in and custom patterns into one deterministic multi-pattern DFA.
+    /// Compile all enabled built-in and custom patterns.
     ///
     /// # Errors
     /// Returns [`PiiError`] if any regex fails to compile or FF1 encryption is configured
@@ -474,25 +518,24 @@ impl PiiFirewall {
     pub fn compile(cfg: &PiiConfig) -> Result<Self, PiiError> {
         let mut patterns: Vec<String> = Vec::new();
         let mut rules: Vec<CompiledRule> = Vec::new();
+        let mut finders: Vec<Finder> = Vec::new();
+        let triggers = Triggers::new(cfg);
 
         if cfg.enabled {
             collect_builtin_pii_rules(cfg, &mut patterns, &mut rules);
+            let on = (0..u16::BITS)
+                .map(|rule| 1 << rule)
+                .filter(|trigger| triggers.on & trigger != 0);
+            for ((trigger, pattern), rule) in on.zip(&patterns).zip(&rules) {
+                finders.push(Finder::new(trigger, pattern, &rule.name)?);
+            }
             for custom in &cfg.custom_rules {
-                if let Err(err) = MetaRegex::builder()
-                    .syntax(syntax::Config::new().unicode(false))
-                    .build(&custom.pattern)
-                {
-                    return Err(PiiError::InvalidRegex {
-                        rule: custom.name.clone(),
-                        message: err.to_string(),
-                    });
-                }
+                finders.push(Finder::new(0, &custom.pattern, &custom.name)?);
                 let repl = if custom.replacement.is_empty() {
                     format!("[REDACTED:{}]", custom.name.to_ascii_uppercase()).into_bytes()
                 } else {
                     custom.replacement.as_bytes().to_vec()
                 };
-                patterns.push(custom.pattern.clone());
                 rules.push(CompiledRule::new(
                     &custom.name,
                     custom.action,
@@ -515,25 +558,10 @@ impl PiiFirewall {
             None
         };
 
-        let automaton = if patterns.is_empty() {
-            None
-        } else {
-            Some(
-                MetaRegex::builder()
-                    .syntax(syntax::Config::new().unicode(false))
-                    .build_many(&patterns)
-                    .map_err(|err| PiiError::InvalidRegex {
-                        rule: "multi_pattern".to_owned(),
-                        message: err.to_string(),
-                    })?,
-            )
-        };
-
-        let prefilter = BuiltinPrefilter::build(cfg, &rules);
         Ok(Self {
-            enabled: cfg.enabled && automaton.is_some(),
-            automaton,
-            prefilter,
+            enabled: !rules.is_empty(),
+            triggers,
+            finders,
             rules,
             hash_salt: cfg.resolve_hash_salt().into_bytes(),
             hash_hex_len: cfg.hash_hex_len.clamp(8, 64),
@@ -563,9 +591,16 @@ impl PiiFirewall {
     /// never contend on internal regex cache pools or allocate heap memory.
     pub fn new_cache(&self) -> PiiCache {
         PiiCache {
-            meta: self.automaton.as_ref().map(MetaRegex::create_cache),
             scratch: Vec::with_capacity(512),
-            windows: Vec::with_capacity(16),
+            scan: Scan {
+                caches: self
+                    .finders
+                    .iter()
+                    .map(|finder| finder.regex.as_ref().map(MetaRegex::create_cache))
+                    .collect(),
+                windows: Vec::with_capacity(16),
+                next: Vec::with_capacity(self.finders.len()),
+            },
             tally: PiiTally::default(),
         }
     }
@@ -576,12 +611,7 @@ impl PiiFirewall {
         input: &'a [u8],
         cache: &mut PiiCache,
     ) -> RedactOutcome<'a> {
-        let (Some(regex), Some(meta_cache)) = (&self.automaton, &mut cache.meta) else {
-            return RedactOutcome::Clean(Cow::Borrowed(input));
-        };
-        self.redact_prefiltered(input, &mut cache.scratch, &mut cache.windows, |inp| {
-            regex.search_with(meta_cache, &inp)
-        })
+        self.redact_prefiltered(input, &mut cache.scratch, &mut cache.scan)
     }
 
     /// Single-pass scan & redaction of `input` into caller-supplied reusable `out` buffer.
@@ -589,11 +619,7 @@ impl PiiFirewall {
     /// On clean inputs (no validated PII matches), returns [`RedactOutcome::Clean`] without
     /// touching `out` or performing any heap allocation.
     pub fn redact_slice<'a>(&self, input: &'a [u8], out: &mut Vec<u8>) -> RedactOutcome<'a> {
-        let Some(ref regex) = self.automaton else {
-            return RedactOutcome::Clean(Cow::Borrowed(input));
-        };
-        let mut windows = Vec::new();
-        self.redact_prefiltered(input, out, &mut windows, |inp| regex.find(inp))
+        self.redact_prefiltered(input, out, &mut Scan::default())
     }
 
     /// Mask one log body into `out`, counting in `cache` until [`Self::flush_tally`].
@@ -605,16 +631,8 @@ impl PiiFirewall {
         out: &mut O,
     ) -> RedactOutcome<'a> {
         cache.tally.events += 1;
-        let (Some(regex), Some(meta_cache), false) =
-            (&self.automaton, &mut cache.meta, input.is_empty())
-        else {
-            cache.tally.fields += u64::from(!input.is_empty());
-            return RedactOutcome::Clean(Cow::Borrowed(input));
-        };
-        cache.tally.fields += 1;
-        let res = self.redact_uncounted(input, out, &mut cache.windows, |inp| {
-            regex.search_with(meta_cache, &inp)
-        });
+        cache.tally.fields += u64::from(!input.is_empty());
+        let res = self.redact_uncounted(input, out, &mut cache.scan);
         match res {
             RedactOutcome::Clean(_) => {}
             RedactOutcome::Redacted { matches } => cache.tally.redactions += matches as u64,
@@ -641,17 +659,13 @@ impl PiiFirewall {
         }
     }
 
-    fn redact_prefiltered<'a, F>(
+    fn redact_prefiltered<'a>(
         &self,
         input: &'a [u8],
         out: &mut Vec<u8>,
-        windows: &mut Vec<Window>,
-        finder: F,
-    ) -> RedactOutcome<'a>
-    where
-        F: FnMut(Input<'a>) -> Option<regex_automata::Match>,
-    {
-        let res = self.redact_uncounted(input, out, windows, finder);
+        scan: &mut Scan,
+    ) -> RedactOutcome<'a> {
+        let res = self.redact_uncounted(input, out, scan);
         match res {
             RedactOutcome::Clean(_) => {}
             RedactOutcome::Redacted { matches } => {
@@ -669,41 +683,24 @@ impl PiiFirewall {
         res
     }
 
-    fn redact_uncounted<'a, O: MaskOut, F>(
+    fn redact_uncounted<'a, O: MaskOut>(
         &self,
         input: &'a [u8],
         out: &mut O,
-        windows: &mut Vec<Window>,
-        mut finder: F,
-    ) -> RedactOutcome<'a>
-    where
-        F: FnMut(Input<'a>) -> Option<regex_automata::Match>,
-    {
-        if input.is_empty() {
+        scan: &mut Scan,
+    ) -> RedactOutcome<'a> {
+        if !self.enabled || input.is_empty() {
             return RedactOutcome::Clean(Cow::Borrowed(input));
         }
-        match &self.prefilter {
-            BuiltinPrefilter::None => self.redact_with_finder_full(input, out, finder),
-            BuiltinPrefilter::EmailOnly => self.redact_email_only(input, out),
-            BuiltinPrefilter::TriggerTable {
-                byte_bits,
-                wanted,
-                email_rule,
-            } => {
-                collect_trigger_windows(input, byte_bits, wanted, windows);
-                if windows.is_empty() {
-                    return RedactOutcome::Clean(Cow::Borrowed(input));
-                }
-                self.redact_in_windows(input, windows, out, |span, triggers| match email_rule {
-                    // Most matches are e-mail addresses, and those do not need the regex.
-                    Some(rule) if triggers == TRIG_EMAIL => {
-                        next_email(input, span).map(|(start, end)| (*rule, start..end))
-                    }
-                    _ => finder(Input::new(input).span(span))
-                        .map(|m| (m.pattern().as_usize(), m.range())),
-                })
-            }
+        let only_builtin = self.finders.last().is_some_and(|last| last.trigger != 0);
+        if only_builtin && self.triggers.on == TRIG_EMAIL {
+            return self.redact_email_only(input, out);
         }
+        collect_trigger_windows(input, &self.triggers, &mut scan.windows);
+        if only_builtin && scan.windows.is_empty() {
+            return RedactOutcome::Clean(Cow::Borrowed(input));
+        }
+        self.redact_matches(input, out, scan)
     }
 
     fn redact_email_only<'a, O: MaskOut>(&self, input: &'a [u8], out: &mut O) -> RedactOutcome<'a> {
@@ -745,88 +742,50 @@ impl PiiFirewall {
         }
     }
 
-    fn redact_in_windows<'a, O: MaskOut, F>(
-        &self,
-        input: &'a [u8],
-        windows: &[Window],
-        out: &mut O,
-        mut finder: F,
-    ) -> RedactOutcome<'a>
-    where
-        F: FnMut(Range<usize>, u16) -> Option<(usize, Range<usize>)>,
-    {
-        let mut last_copied = 0usize;
-        let mut match_count = 0usize;
-        let mut last_cursor = 0usize;
-
-        for window in windows {
-            let mut cursor = window.start.max(last_cursor);
-            while cursor < window.end {
-                let Some((rule, Range { start, end })) =
-                    finder(cursor..window.end, window.triggers)
-                else {
-                    break;
-                };
-                let rule = &self.rules[rule];
-                let matched = &input[start..end];
-
-                let valid = match rule.validator {
-                    PostValidator::None => true,
-                    PostValidator::Ssn => is_valid_us_ssn(matched),
-                    PostValidator::CreditCardLuhn => is_valid_luhn_pan(matched),
-                };
-
-                if valid {
-                    if rule.action == PiiAction::DropField {
-                        return RedactOutcome::DropField;
-                    }
-                    if match_count == 0 {
-                        out.begin();
-                    }
-                    out.keep(input, last_copied..start);
-                    out.mask(rule.plain, |o| self.emit_redacted(rule, matched, o));
-                    last_copied = end;
-                    match_count += 1;
-                }
-                cursor = if end > cursor { end } else { cursor + 1 };
-                last_cursor = cursor;
-            }
-        }
-
-        if match_count == 0 {
-            RedactOutcome::Clean(Cow::Borrowed(input))
-        } else {
-            out.keep(input, last_copied..input.len());
-            RedactOutcome::Redacted {
-                matches: match_count,
-            }
-        }
-    }
-
-    fn redact_with_finder_full<'a, O: MaskOut, F>(
+    /// Same matches as one regex for all rules: the one that starts first, and of those the one
+    /// whose rule comes first. But that regex may read on to the end of the text after each match,
+    /// for a longer match of another rule, so here every rule remembers its own next match.
+    fn redact_matches<'a, O: MaskOut>(
         &self,
         input: &'a [u8],
         out: &mut O,
-        mut finder: F,
-    ) -> RedactOutcome<'a>
-    where
-        F: FnMut(Input<'a>) -> Option<regex_automata::Match>,
-    {
-        if input.is_empty() {
-            return RedactOutcome::Clean(Cow::Borrowed(input));
-        }
-
+        scan: &mut Scan,
+    ) -> RedactOutcome<'a> {
+        let Scan {
+            caches,
+            windows,
+            next,
+        } = scan;
         let mut cursor = 0usize;
         let mut last_copied = 0usize;
         let mut match_count = 0usize;
 
-        while cursor < input.len() {
-            let Some(m) = finder(Input::new(input).span(cursor..input.len())) else {
-                break;
-            };
-            let start = m.start();
-            let end = m.end();
-            let rule = &self.rules[m.pattern().as_usize()];
+        next.clear();
+        next.resize(
+            self.finders.len(),
+            Next {
+                start: 0,
+                end: 0,
+                window: 0,
+            },
+        );
+        let mut find_next = |next: &mut [Next], cursor: usize, all: bool| {
+            for (rule, next) in next.iter_mut().enumerate() {
+                if all || next.start < cursor {
+                    let cache = caches.get_mut(rule).and_then(Option::as_mut);
+                    self.finders[rule].find_next(input, cursor, windows, next, cache);
+                }
+            }
+        };
+        find_next(next, 0, true);
+        while cursor < input.len()
+            && let Some((rule, &Next { start, end, .. })) = next
+                .iter()
+                .enumerate()
+                .min_by_key(|(_, next)| next.start)
+                .filter(|(_, next)| next.start != usize::MAX)
+        {
+            let rule = &self.rules[rule];
             let matched = &input[start..end];
 
             let valid = match rule.validator {
@@ -848,6 +807,7 @@ impl PiiFirewall {
                 match_count += 1;
             }
             cursor = if end > cursor { end } else { cursor + 1 };
+            find_next(next, cursor, false);
         }
 
         if match_count == 0 {
@@ -871,18 +831,7 @@ impl PiiFirewall {
         if !self.enabled {
             return 0;
         }
-        let mut scratch = std::mem::take(&mut cache.scratch);
-        let mut windows = std::mem::take(&mut cache.windows);
-        let n = self.redact_event_inner(
-            tape,
-            event_idx,
-            cache.meta.as_mut(),
-            &mut scratch,
-            &mut windows,
-        );
-        cache.scratch = scratch;
-        cache.windows = windows;
-        n
+        self.redact_event_inner(tape, event_idx, &mut cache.scratch, &mut cache.scan)
     }
 
     /// Scan and redact an event's body and all active string fields directly on an [`EventTape`].
@@ -893,17 +842,15 @@ impl PiiFirewall {
         event_idx: usize,
         scratch: &mut Vec<u8>,
     ) -> usize {
-        let mut windows = Vec::new();
-        self.redact_event_inner(tape, event_idx, None, scratch, &mut windows)
+        self.redact_event_inner(tape, event_idx, scratch, &mut Scan::default())
     }
 
     fn redact_event_inner(
         &self,
         tape: &mut EventTape,
         event_idx: usize,
-        mut meta_cache: Option<&mut MetaCache>,
         scratch: &mut Vec<u8>,
-        windows: &mut Vec<Window>,
+        scan: &mut Scan,
     ) -> usize {
         if !self.enabled {
             return 0;
@@ -918,14 +865,7 @@ impl PiiFirewall {
             self.metrics.fields_scanned.fetch_add(1, Ordering::Relaxed);
             let outcome = {
                 let body = tape.slice(ev.body);
-                let res = match (&self.automaton, meta_cache.as_deref_mut()) {
-                    (Some(regex), Some(mc)) => {
-                        self.redact_prefiltered(body, scratch, windows, |inp| {
-                            regex.search_with(mc, &inp)
-                        })
-                    }
-                    _ => self.redact_slice(body, scratch),
-                };
+                let res = self.redact_prefiltered(body, scratch, scan);
                 match res {
                     RedactOutcome::Clean(_) => 0,
                     RedactOutcome::Redacted { matches } => matches,
@@ -967,14 +907,7 @@ impl PiiFirewall {
             self.metrics.fields_scanned.fetch_add(1, Ordering::Relaxed);
             let action = {
                 let val_bytes = tape.slice(val_range);
-                let res = match (&self.automaton, meta_cache.as_deref_mut()) {
-                    (Some(regex), Some(mc)) => {
-                        self.redact_prefiltered(val_bytes, scratch, windows, |inp| {
-                            regex.search_with(mc, &inp)
-                        })
-                    }
-                    _ => self.redact_slice(val_bytes, scratch),
-                };
+                let res = self.redact_prefiltered(val_bytes, scratch, scan);
                 match res {
                     RedactOutcome::Clean(_) => 0,
                     RedactOutcome::Redacted { matches } => matches,
@@ -1713,6 +1646,9 @@ fn starts_like_card(text: &[u8]) -> bool {
 #[allow(clippy::too_many_lines)]
 fn inspect_trigger_pos(input: &[u8], pos: usize, bits: u16, windows: &mut Vec<Window>) {
     let len = input.len();
+    // Where to go on looking for the end of a long token. Starting at `pos` each time would read
+    // text that repeats the start of a token over and over.
+    let reached = windows.last().map_or(0, |last| last.end);
     if (bits & TRIG_EMAIL) != 0
         && pos >= 1
         && pos + 5 <= len
@@ -1755,7 +1691,7 @@ fn inspect_trigger_pos(input: &[u8], pos: usize, bits: u16, windows: &mut Vec<Wi
         while ws > 0 && is_jwt_char(input[ws - 1]) {
             ws -= 1;
         }
-        let mut we = pos + 1;
+        let mut we = reached.max(pos + 1);
         while we < len && (is_jwt_char(input[we]) || input[we] == b'.') {
             we += 1;
         }
@@ -1785,7 +1721,7 @@ fn inspect_trigger_pos(input: &[u8], pos: usize, bits: u16, windows: &mut Vec<Wi
             && &input[pos - 6..pos] == b"github"
             && input[pos + 1..].starts_with(b"pat_")
         {
-            let mut we = pos + 5;
+            let mut we = reached.max(pos + 5);
             while we < len && is_ascii_word(input[we]) {
                 we += 1;
             }
@@ -1830,31 +1766,45 @@ fn inspect_trigger_pos(input: &[u8], pos: usize, bits: u16, windows: &mut Vec<Wi
 
 /// Scan `input` once for bytes needed by active built-in detectors, populating `windows` with
 /// sorted, disjoint byte ranges around confirmed candidate hits.
-fn collect_trigger_windows(
-    input: &[u8],
-    byte_bits: &[u16; 256],
-    wanted: &Wanted,
-    windows: &mut Vec<Window>,
-) {
+fn collect_trigger_windows(input: &[u8], triggers: &Triggers, windows: &mut Vec<Window>) {
     const BLOCKS: usize = 16;
     windows.clear();
-    for (part, text) in input.chunks(BLOCKS * 64).enumerate() {
-        let mut starts = [0u64; BLOCKS];
-        let (whole, rest) = text.as_chunks::<64>();
-        find_starts(whole, wanted, &mut starts);
-        if !rest.is_empty() {
-            let mut last = [0u8; 64];
-            last[..rest.len()].copy_from_slice(rest);
-            find_starts(&[last], wanted, &mut starts[whole.len()..]);
+    let Triggers {
+        on,
+        byte_bits,
+        wanted,
+    } = triggers;
+    if *on == 0 {
+        return;
+    }
+    let mut inspect = |mut starts: u64, from: usize| {
+        while starts != 0 {
+            let pos = from + starts.trailing_zeros() as usize;
+            starts &= starts - 1;
+            inspect_trigger_pos(input, pos, byte_bits[usize::from(input[pos])], windows);
         }
-        for (block, mut starts) in starts.into_iter().enumerate() {
-            while starts != 0 {
-                let pos = (part * BLOCKS + block) * 64 + starts.trailing_zeros() as usize;
-                starts &= starts - 1;
-                inspect_trigger_pos(input, pos, byte_bits[usize::from(input[pos])], windows);
-            }
+    };
+    let mut starts = [0u64; BLOCKS];
+    let (whole, rest) = input.as_chunks::<64>();
+    for (part, text) in whole.chunks(BLOCKS).enumerate() {
+        find_starts(text, wanted, &mut starts);
+        for (block, &starts) in starts[..text.len()].iter().enumerate() {
+            inspect(starts, (part * BLOCKS + block) * 64);
         }
     }
+    if rest.is_empty() {
+        return;
+    }
+    // The last 64 bytes are read where they are, because reading a fresh copy has to wait for it.
+    let mut padded = [0u8; 64];
+    let (last, seen) = if let Some(last) = input.last_chunk::<64>() {
+        (last, 64 - rest.len())
+    } else {
+        padded[..rest.len()].copy_from_slice(rest);
+        (&padded, 0)
+    };
+    find_starts(std::slice::from_ref(last), wanted, &mut starts);
+    inspect(starts[0] >> seen, whole.len() * 64);
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -2430,6 +2380,7 @@ mod tests {
     }
 
     #[test]
+    #[allow(clippy::too_many_lines)]
     fn looking_only_near_triggers_finds_the_same_as_the_regex() {
         const PIECES: [&[u8]; 40] = [
             b"123-45-6789",
@@ -2473,6 +2424,12 @@ mod tests {
             b"\xc3\xa9",
             b"\xff",
         ];
+        const CUSTOM: [(&str, &str); 4] = [
+            ("path", r"/api/v\d+"),
+            ("digits", r"\d{3}[-.]\d+"),
+            ("anything_at", r"[a-z.]+@"),
+            ("maybe_nothing", r"(?:gh)?"),
+        ];
         let mut seed = 0x9e37_79b9_7f4a_7c15_u64;
         let mut random = move |below: usize| {
             seed ^= seed << 13;
@@ -2481,7 +2438,7 @@ mod tests {
             usize::try_from(seed % below as u64).unwrap()
         };
         let mut redacted = 0;
-        for on in 1..512u32 {
+        for on in 0..512u32 {
             let on = |detector: u32| on >> detector & 1 == 1;
             let cfg = PiiConfig {
                 enabled: true,
@@ -2495,12 +2452,19 @@ mod tests {
                 detect_email: on(6),
                 detect_ipv4: on(7),
                 detect_phone: on(8),
+                custom_rules: CUSTOM[..random(CUSTOM.len() + 1)]
+                    .iter()
+                    .map(|&(name, pattern)| CustomPiiRule {
+                        name: name.to_owned(),
+                        pattern: pattern.to_owned(),
+                        ..Default::default()
+                    })
+                    .collect(),
                 ..Default::default()
             };
-            let near = PiiFirewall::compile(&cfg).unwrap();
-            let mut all = PiiFirewall::compile(&cfg).unwrap();
-            all.prefilter = BuiltinPrefilter::None;
-            let (mut near_cache, mut all_cache) = (near.new_cache(), all.new_cache());
+            let fw = PiiFirewall::compile(&cfg).unwrap();
+            let regex = one_regex(&cfg);
+            let mut cache = fw.new_cache();
             for _ in 0..200 {
                 let mut text = Vec::new();
                 for _ in 0..random(24) {
@@ -2509,20 +2473,59 @@ mod tests {
                         text.push(b' ');
                     }
                 }
-                let (mut near_out, mut all_out) = (Vec::new(), Vec::new());
-                let near_res = near.mask_body(&text, &mut near_cache, &mut near_out);
-                let all_res = all.mask_body(&text, &mut all_cache, &mut all_out);
-                let shown = text.escape_ascii().to_string();
-                assert_eq!(near_res, all_res, "{shown}");
+                let expected = redact_reference_full(&fw, &regex, &text);
+                let actual = redact_fast_cached(&fw, &mut cache, &text);
+                let shown = |(kind, text): &(u8, Vec<u8>)| (*kind, text.escape_ascii().to_string());
                 assert_eq!(
-                    near_out.escape_ascii().to_string(),
-                    all_out.escape_ascii().to_string(),
-                    "{shown}"
+                    shown(&actual),
+                    shown(&expected),
+                    "{} {cfg:?}",
+                    text.escape_ascii()
                 );
-                redacted += usize::from(!near_out.is_empty());
+                redacted += usize::from(actual.0 == 1);
             }
         }
         assert!(redacted > 10_000, "{redacted}");
+    }
+
+    #[test]
+    fn repeated_starts_do_not_take_quadratic_time() {
+        let fw = PiiFirewall::compile(&PiiConfig {
+            enabled: true,
+            detect_ipv4: true,
+            detect_phone: true,
+            custom_rules: vec![CustomPiiRule {
+                name: "order".to_owned(),
+                pattern: r"order-\d+".to_owned(),
+                ..Default::default()
+            }],
+            ..Default::default()
+        })
+        .unwrap();
+        let mut cache = fw.new_cache();
+        let started = std::time::Instant::now();
+        for piece in [
+            ".eyJ",
+            "eyJ.",
+            "github_pat_",
+            "ghp_",
+            "a@",
+            "a@a.",
+            "a.",
+            "@",
+            "1.",
+            "123-45-",
+            "4111 ",
+            "4111",
+            "AKIA",
+            "AIza",
+            "555-",
+        ] {
+            let text = piece.repeat((1 << 20) / piece.len());
+            let _ = fw.mask_body(text.as_bytes(), &mut cache, &mut Vec::new());
+        }
+        // (less than a second; quadratic work would take many minutes)
+        assert!(started.elapsed().as_secs() < 60);
     }
 
     #[test]
@@ -3206,16 +3209,45 @@ mod tests {
         assert!(prom.contains("hallow_pii_depth_limit_redactions_total 1"));
     }
 
-    fn redact_reference_full(fw: &PiiFirewall, input: &[u8]) -> (u8, Vec<u8>) {
-        let Some(ref regex) = fw.automaton else {
-            return (0, input.to_vec());
-        };
+    /// One regex for all rules, run over the whole text.
+    fn one_regex(cfg: &PiiConfig) -> MetaRegex {
+        let mut patterns = Vec::new();
+        collect_builtin_pii_rules(cfg, &mut patterns, &mut Vec::new());
+        patterns.extend(cfg.custom_rules.iter().map(|rule| rule.pattern.clone()));
+        MetaRegex::builder()
+            .syntax(syntax::Config::new().unicode(false))
+            .build_many(&patterns)
+            .unwrap()
+    }
+
+    fn redact_reference_full(fw: &PiiFirewall, regex: &MetaRegex, input: &[u8]) -> (u8, Vec<u8>) {
         let mut out = Vec::new();
-        match fw.redact_with_finder_full(input, &mut out, |inp| regex.find(inp)) {
-            RedactOutcome::Clean(_) => (0, input.to_vec()),
-            RedactOutcome::Redacted { .. } => (1, out),
-            RedactOutcome::DropField => (2, Vec::new()),
+        let (mut cursor, mut last_copied, mut count) = (0, 0, 0);
+        while cursor < input.len() {
+            let Some(m) = regex.find(Input::new(input).span(cursor..input.len())) else {
+                break;
+            };
+            let (start, end) = (m.start(), m.end());
+            let rule = &fw.rules[m.pattern().as_usize()];
+            let matched = &input[start..end];
+            let valid = match rule.validator {
+                PostValidator::None => true,
+                PostValidator::Ssn => is_valid_us_ssn(matched),
+                PostValidator::CreditCardLuhn => is_valid_luhn_pan(matched),
+            };
+            if valid {
+                if rule.action == PiiAction::DropField {
+                    return (2, Vec::new());
+                }
+                out.extend_from_slice(&input[last_copied..start]);
+                fw.emit_redacted(rule, matched, &mut out);
+                last_copied = end;
+                count += 1;
+            }
+            cursor = if end > cursor { end } else { cursor + 1 };
         }
+        out.extend_from_slice(&input[last_copied..]);
+        (u8::from(count > 0), out)
     }
 
     fn redact_fast_cached(fw: &PiiFirewall, cache: &mut PiiCache, input: &[u8]) -> (u8, Vec<u8>) {
@@ -3335,9 +3367,10 @@ mod tests {
 
         for cfg in &configs {
             let fw = PiiFirewall::compile(cfg).unwrap();
+            let regex = one_regex(cfg);
             let mut cache = fw.new_cache();
             for sample in &corpus {
-                let expected = redact_reference_full(&fw, sample);
+                let expected = redact_reference_full(&fw, &regex, sample);
                 let actual = redact_fast_cached(&fw, &mut cache, sample);
                 assert_eq!(
                     actual,
@@ -3392,7 +3425,7 @@ mod tests {
             };
             let fw = PiiFirewall::compile(&cfg).unwrap();
             let mut cache = fw.new_cache();
-            let expected = redact_reference_full(&fw, &input);
+            let expected = redact_reference_full(&fw, &one_regex(&cfg), &input);
             let actual = redact_fast_cached(&fw, &mut cache, &input);
             proptest::prop_assert_eq!(actual, expected);
         }
