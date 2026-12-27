@@ -78,6 +78,9 @@ pub struct TapeEvent {
     pub dropped: bool,
 }
 
+const MAX_KEPT_BYTES: usize = 4 * 1024 * 1024;
+const MAX_KEPT_FIELDS: usize = 64 * 1024;
+
 /// Reusable struct-of-arrays flat event arena (zero heap allocations after warmup).
 #[derive(Debug, Clone)]
 pub struct EventTape {
@@ -102,12 +105,17 @@ impl EventTape {
         }
     }
 
-    /// Reset lengths to zero while retaining all backing capacity for zero-alloc reuse.
+    /// Reset lengths to zero while retaining backing capacity for zero-alloc reuse. What one very
+    /// large event needed is given back.
     #[inline]
     pub fn clear(&mut self) {
         self.bytes.clear();
         self.fields.clear();
         self.events.clear();
+        if self.bytes.capacity() > MAX_KEPT_BYTES || self.fields.capacity() > MAX_KEPT_FIELDS {
+            self.bytes.shrink_to(MAX_KEPT_BYTES);
+            self.fields.shrink_to(MAX_KEPT_FIELDS);
+        }
     }
 
     /// Number of events currently stored on the tape.
@@ -204,6 +212,21 @@ impl EventTape {
             ..ev
         });
         Some(self.events.len() - 1)
+    }
+
+    /// Bytes of text in an event and its fields.
+    pub fn text_len(&self, event_idx: usize) -> usize {
+        let Some(event) = self.events.get(event_idx) else {
+            return 0;
+        };
+        let fields = self.iter_fields(event_idx).map(|(key, value)| {
+            let text = match value {
+                FieldValue::Str(text) => self.slice(text).len(),
+                _ => 0,
+            };
+            key.len() + text
+        });
+        self.slice(event.service).len() + self.slice(event.body).len() + fields.sum::<usize>()
     }
 
     /// The first event from `from` on that was not dropped.

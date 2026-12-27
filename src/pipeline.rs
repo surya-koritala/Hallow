@@ -8,8 +8,10 @@
 //! execution performs **zero heap allocations**.
 
 use crate::avro::{AvroSchema, parse_confluent_wire_header};
+use crate::config::LogLevel;
 use crate::expr::{CompiledExpr, unwind_json_array};
 use crate::lookup::LookupRegistry;
+use crate::obslog::RateLimitedLog;
 use crate::pii::{PiiCache, PiiFirewall};
 use crate::red::DURATION_BOUNDS_MS;
 use crate::sources::cloud_streams::decode_base64;
@@ -1671,12 +1673,11 @@ impl PipelineEngine {
         }
         state.tally.events_in += 1;
         let start = Place::start_of(event_idx);
+        let tape_len = tape.bytes().len();
         let output_idx = self.run_routes(tape, start, state, pii, lookups, now_ms);
-        // Events made by `unwind` go through the steps after it too.
-        let mut next = 0;
-        while let Some(&place) = state.unwound.get(next) {
-            self.run_routes(tape, place, state, pii, lookups, now_ms);
-            next += 1;
+        if !state.unwound.is_empty() {
+            let max_len = tape_len + MAX_UNWOUND_BYTES;
+            self.run_unwound(tape, event_idx, max_len, state, pii, lookups, now_ms);
         }
         let is_dropped = |idx: usize| tape.event(idx).is_some_and(|event| event.dropped);
         let dropped = is_dropped(event_idx)
@@ -1695,6 +1696,50 @@ impl PipelineEngine {
             dropped,
             matched_any_route: output_idx.is_some(),
             output_idx,
+        }
+    }
+
+    /// Runs the steps after `unwind` on the events it made of `event_idx`. Those that would take
+    /// the tape and what comes out of it over `max_len` bytes are dropped.
+    #[allow(clippy::too_many_arguments)]
+    #[cold]
+    fn run_unwound(
+        &self,
+        tape: &mut EventTape,
+        event_idx: usize,
+        max_len: usize,
+        state: &mut PipelineVmState,
+        pii: Option<&PiiFirewall>,
+        lookups: Option<&LookupRegistry>,
+        now_ms: u64,
+    ) {
+        let out_len = |tape: &EventTape, idx: usize| match tape.event(idx) {
+            Some(event) if !event.dropped => tape.text_len(idx),
+            _ => 0,
+        };
+        let mut len = out_len(tape, event_idx);
+        let mut too_many = 0;
+        let mut next = 0;
+        while let Some(&place) = state.unwound.get(next) {
+            next += 1;
+            if len + tape.bytes().len() <= max_len {
+                self.run_routes(tape, place, state, pii, lookups, now_ms);
+                len += out_len(tape, place.event_idx);
+            } else if let Some(event) = tape.event_mut(place.event_idx) {
+                event.dropped = true;
+                too_many += 1;
+            }
+        }
+        if too_many > 0 {
+            state.tally.dropped += too_many;
+            UNWIND_LOG.emit(
+                LogLevel::Warn,
+                "unwind_too_large",
+                &[
+                    ("dropped_events", &too_many.to_string()),
+                    ("message", "one log became more than 64 MB and the rest was dropped; drop the list and the text it came from before or right after unwind"),
+                ],
+            );
         }
     }
 
@@ -2709,6 +2754,9 @@ fn is_body_alias(field: &[u8]) -> bool {
 
 /// How many events `unwind` steps can make of one, which bounds one `unwind` after another.
 const MAX_UNWOUND_EVENTS: usize = 4096;
+/// How much memory the events made of one may take.
+const MAX_UNWOUND_BYTES: usize = 64 * 1024 * 1024;
+static UNWIND_LOG: RateLimitedLog = RateLimitedLog::new();
 
 /// Which step an event is at.
 #[derive(Clone, Copy)]
@@ -3688,6 +3736,40 @@ mod tests {
         let split = r#"{type="unwind",field="body",target="n",max_items=1024}"#;
         let out = run(&format!("{split},{split}"), &long);
         assert_eq!(out.lines().count(), MAX_UNWOUND_EVENTS + 1);
+    }
+
+    #[test]
+    fn unwind_does_not_make_many_large_events() {
+        let routes = |after: &str| {
+            format!(
+                r#"[[routes]]
+                name = "r"
+                filter = "true"
+                pipeline = "p"
+                [[pipelines]]
+                name = "p"
+                steps = [
+                    {{type="parse_json"}},
+                    {{type="unwind",field="items",target="item",max_items=1024}},
+                    {after}
+                ]"#
+            )
+        };
+        let text = "x".repeat(1024 * 1024);
+        let body = format!(r#"{{"text":"{text}","items":[{}1]}}"#, "1,".repeat(1000));
+        for steps in ["", r#"{type="serialize_json"}"#] {
+            let out = run_routes(&routes(steps), body.as_bytes());
+            assert!(out.len() > MAX_UNWOUND_BYTES / 8, "{}", out.len());
+            assert!(
+                out.len() < MAX_UNWOUND_BYTES + 4 * body.len(),
+                "{}",
+                out.len()
+            );
+        }
+        // All of them fit once the large texts are gone.
+        let small = r#"{type="drop_fields",fields=["text","items"]},{type="set",field="body",value="small"}"#;
+        let out = run_routes(&routes(small), body.as_bytes());
+        assert_eq!(out, "small\n".repeat(1001));
     }
 
     #[test]
