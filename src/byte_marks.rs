@@ -40,17 +40,27 @@ pub(crate) fn find_starts(text: &[[u8; 64]], wanted: &Wanted, starts: &mut [u64]
     }
 }
 
-/// Digits, 3 to 6, dashes, letters that keys and e-mail addresses have, underscores, b and h, dots.
-type Classes = [u64; 7];
+/// Digits, 3 to 6, dashes, one of `@AJ`, z, underscores, b and h, dots.
+type Classes = [u64; 8];
 
 #[inline(always)]
 #[allow(clippy::inline_always)]
 fn starts_in(classes: Classes, wanted: &Wanted) -> u64 {
-    let [digit, three_to_six, dash, letter, underscore, b_or_h, dot] = classes;
+    let [
+        digit,
+        three_to_six,
+        dash,
+        letter,
+        z,
+        underscore,
+        b_or_h,
+        dot,
+    ] = classes;
     let next = |mark: u64, by: u32| (mark >> by) | !(u64::MAX >> by);
     let prev = |mark: u64, by: u32| (mark << by) | !(u64::MAX << by);
     let three_digits = next(digit, 1) & next(digit, 2);
     letter
+        | (z & prev(letter, 2))
         | (wanted.card & three_to_six & three_digits & next(digit, 3) & !(digit << 1))
         | (wanted.ssn & dash & prev(digit, 1) & next(digit, 1) & next(dash, 3))
         | (wanted.github & underscore & (prev(b_or_h, 1) | prev(b_or_h, 2)))
@@ -67,7 +77,8 @@ fn byte_classes(block: &[u8; 64]) -> Classes {
         from(b'0', 10),
         from(b'3', 4),
         is(b'-'),
-        is(b'@') | is(b'A') | is(b'J') | is(b'z'),
+        is(b'@') | is(b'A') | is(b'J'),
+        is(b'z'),
         is(b'_'),
         is(b'b') | is(b'h'),
         is(b'.'),
@@ -221,7 +232,7 @@ mod wide_x86 {
         halves
     };
     /// Bits of [`super::Classes`], in the same order.
-    const CLASS_BITS: [u8; 7] = [0x01, 0x02, 0x04, 0x18, 0x20, 0x40, 0x80];
+    const CLASS_BITS: [u8; 8] = [0x01, 0x02, 0x04, 0x08, 0x10, 0x20, 0x40, 0x80];
 
     /// 64 bytes at once.
     pub(super) struct Starts512<'a> {
@@ -448,7 +459,8 @@ mod tests {
             let digits = |n: usize| (1..=n).all(|n| digit(after(n), true));
             let around = digit(before(1), true) && digit(after(1), true);
             let start = match b {
-                b'@' | b'A' | b'J' | b'z' => true,
+                b'@' | b'A' | b'J' => true,
+                b'z' => is(before(2), b"@AJ"),
                 b'-' => wanted.ssn != 0 && around && is(after(3), b"-"),
                 b'.' => wanted.ip != 0 && around,
                 b'_' => wanted.github != 0 && (is(before(1), b"bh") || is(before(2), b"bh")),

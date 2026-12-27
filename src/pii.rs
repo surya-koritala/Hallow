@@ -1719,14 +1719,18 @@ fn inspect_trigger_pos(input: &[u8], pos: usize, bits: u16, windows: &mut Vec<Wi
         && is_email_local(input[pos - 1])
         && is_email_domain(input[pos + 1])
     {
-        let mut ws = pos - 1;
-        while ws > 0 && is_email_local(input[ws - 1]) {
-            ws -= 1;
-        }
-        let mut we = pos + 2;
-        while we < len && is_email_domain(input[we]) {
-            we += 1;
-        }
+        // A short address reaches as far as the loops below would go.
+        let (ws, we) = match_short_email(input, 0, pos).unwrap_or_else(|| {
+            let mut ws = pos - 1;
+            while ws > 0 && is_email_local(input[ws - 1]) {
+                ws -= 1;
+            }
+            let mut we = pos + 2;
+            while we < len && is_email_domain(input[we]) {
+                we += 1;
+            }
+            (ws, we)
+        });
         push_merged_window(windows, TRIG_EMAIL, ws, we);
     }
     if (bits & TRIG_SSN) != 0
