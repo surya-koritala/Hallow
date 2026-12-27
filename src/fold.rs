@@ -275,6 +275,13 @@ mod tests {
     use crate::wire::{LogRecordView, scan_export_logs_request};
     use proptest::prelude::*;
 
+    fn folding() -> LogsConfig {
+        LogsConfig {
+            enabled: true,
+            ..Default::default()
+        }
+    }
+
     const WORDS: [&str; 37] = [
         "\"msg\":\"at 5 pm\"",
         "\"level\":\"info\"",
@@ -384,7 +391,7 @@ mod tests {
         for wire in &wires {
             scan_export_logs_request(wire, |log| logs.push(log)).unwrap();
         }
-        let cfg = LogsConfig::default();
+        let cfg = folding();
 
         let mut standard = DrainLogFolder::new(&cfg);
         let mut expected = Sent::new();
@@ -459,7 +466,7 @@ mod tests {
     fn refused_logs_do_not_count() {
         let wire = encode_synthetic_logs_batch(b"s", 9, b"", &[b"disk 1 full", b"disk 2 full"]);
         let logs = logs(&wire);
-        let folders = Arc::new(LogFolders::new(&LogsConfig::default(), 4));
+        let folders = Arc::new(LogFolders::new(&folding(), 4));
         let push = |folds: &mut SessionFolds, log: &LogRecordView<'_>| {
             let of = (log.service_name, log.severity_number, log.body);
             folds.fold(of, |sample| {
@@ -513,7 +520,7 @@ mod tests {
     fn a_window_that_ends_while_logs_are_held_loses_none() {
         let wire = encode_synthetic_logs_batch(b"s", 9, b"", &[&b"disk 1 full"[..]; 6]);
         let logs = logs(&wire);
-        let folders = Arc::new(LogFolders::new(&LogsConfig::default(), 1));
+        let folders = Arc::new(LogFolders::new(&folding(), 1));
         let mut settled = [false, false, false, true].into_iter();
         assert_eq!(fold_all(&folders, &logs[..2], || false).len(), 1);
         let mut out = Sent::new();
@@ -542,7 +549,7 @@ mod tests {
     fn held_templates_keep_their_place() {
         let cfg = LogsConfig {
             max_templates: 2,
-            ..Default::default()
+            ..folding()
         };
         let folders = Arc::new(LogFolders::new(&cfg, 1));
         let of = |text: &'static [u8]| (&b"s"[..], 9, text);

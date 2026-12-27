@@ -224,6 +224,7 @@ export function SizingCalculatorPage() {
       'action = "rewrite_overflow"',
       '',
       '[logs]',
+      '# Sends only the first of similar logs and then how many there were. false sends every log.',
       `enabled = ${logsOn ? 'true' : 'false'}`,
       'max_templates = 4096',
       'fold_window = "5s"',

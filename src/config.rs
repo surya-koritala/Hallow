@@ -707,7 +707,8 @@ impl Default for CardinalityConfig {
 #[derive(Debug, Clone, PartialEq, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct LogsConfig {
-    /// Enable Drain log-template folding on `/v1/logs` and `LogsService/Export`.
+    /// Send only the first of similar logs in each `fold_window` and then how many there were.
+    /// Off by default, since the logs that are folded away can differ in ids, numbers and causes.
     pub enabled: bool,
     /// Hard template table cap (LRU evicts oldest template on saturation — OOM-proof).
     pub max_templates: usize,
@@ -729,7 +730,7 @@ pub struct LogsConfig {
 impl Default for LogsConfig {
     fn default() -> Self {
         Self {
-            enabled: true,
+            enabled: false,
             max_templates: 4_096,
             fold_window: HumanDuration::from_duration(Duration::from_secs(5)),
             similarity_threshold: 0.5,

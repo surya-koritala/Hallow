@@ -116,7 +116,9 @@ allowlist_keys = ["service.name", "env", "deployment.environment", "http.method"
 # "http.server.requests" = 500
 
 [logs]
-enabled = true
+# true: send only the first of similar logs in each fold_window and then how many there were. The logs
+# that are folded away can differ in ids, numbers and causes.
+enabled = false
 max_templates = 4096
 fold_window = "5s"
 similarity_threshold = 0.5

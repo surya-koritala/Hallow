@@ -691,8 +691,8 @@
       "properties": {
         "enabled": {
           "type": "boolean",
-          "default": true,
-          "description": "Enable Drain log-template folding on ingested OTLP logs."
+          "default": false,
+          "description": "Send only the first of similar logs in each fold_window and then how many there were."
         },
         "max_templates": {
           "type": "integer",

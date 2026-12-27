@@ -6,6 +6,16 @@ All notable changes to **Hallow** are documented in this file.
 ### Changed (License)
 - **New license terms (`LICENSE`):** Hallow now uses a modified Apache License 2.0. It stays free, including in production, for companies with yearly revenue of US $10M or less. Companies above that need a commercial license. Versions already published under Apache 2.0 (`v0.27.0` and earlier) stay under Apache 2.0.
 
+### Changed (Log Folding Is Off by Default)
+> **Action required if you use log folding:** Set `enabled = true` under `[logs]`. Folding was on by default, also without a `[logs]` section.
+
+- **Every log is sent unless you turn folding on (`src/config.rs`):** Folding sends the first of similar logs and then how many there were. The logs that are folded away can differ in ids, numbers and causes, so this is now your choice.
+
+### Security (Logs in Pipelines Without `redact_pii`)
+> **Action required if you use `[pii]` with `[pipelines]`:** Up to `v0.27.0`, a log that a route took was masked only if a `redact_pii` step ran on it. Without that step it was sent as it came, also with `[pii] enabled = true`. Check what your destinations stored.
+
+- **Every log is masked when `[pii]` is on (`src/pipeline.rs`):** A log that no step has masked is masked after its last step. `redact_pii` is now only needed to mask earlier, for example before a step that copies the text. Fields in `[pii] skip_fields` are still sent as they are. It is no longer possible to send some routes unmasked while `[pii]` is on.
+
 ### Changed (Web Console)
 - **New design (`ui/`):** Every page is restyled, with light and dark themes and a phone layout. Wording is plainer, connections show each company's own logo (sources in `ui/src/logos/SOURCES.md`), and the fonts are built in, so the console makes no request to an outside server.
 - **New Overview page:** Received and sent totals, what was removed, a live chart, destinations and machines.
