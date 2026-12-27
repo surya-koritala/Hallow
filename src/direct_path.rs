@@ -344,9 +344,6 @@ pub fn evaluate_direct_path_eligibility(cfg: &HallowConfig) -> DirectPathDecisio
     if cfg.pipelines.enabled && !cfg.pipelines.routes.is_empty() && cfg.pipelines.keeps_state() {
         return DirectPathDecision::Fallback("pipeline_keeps_state");
     }
-    if cfg.pii.enabled && !cfg.pii.custom_rules.is_empty() {
-        return DirectPathDecision::Fallback("pii_custom_rules");
-    }
     // (`[hot_export]` and the archive get all logs, whatever the destinations are)
     let without_destinations = |reason| {
         if cfg.hot_export.enabled || cfg.cold_tap.enabled {
@@ -3231,13 +3228,15 @@ fn append_resource(
     if as_it_came {
         return out.extend_from_slice(&resource);
     }
-    let service = utf8_lossy(service);
-    append_attribute(
-        RESOURCE_ATTRIBUTES,
-        b"service.name",
-        service.as_bytes(),
-        out,
-    );
+    if !service.is_empty() {
+        let service = utf8_lossy(service);
+        append_attribute(
+            RESOURCE_ATTRIBUTES,
+            b"service.name",
+            service.as_bytes(),
+            out,
+        );
+    }
     for_each_resource_field(&resource, |field, is_service| {
         if !is_service {
             out.extend_from_slice(field);
@@ -3589,6 +3588,8 @@ pub struct DirectBatchSession {
     folds: Option<SessionFolds>,
     /// The logs are those of a request that may still be refused.
     refusable: bool,
+    /// Some logs were not encoded for `[hot_export]`, since nothing answers there.
+    is_export_skipped: bool,
 }
 
 /// Logs since the counts were taken last.
@@ -3631,6 +3632,7 @@ impl DirectBatchSession {
             run: None,
             folds: None,
             refusable: false,
+            is_export_skipped: false,
         }
     }
 
@@ -3793,6 +3795,13 @@ impl DirectBatchSession {
                 (body, unmasked.body) = (archived, false);
             }
         }
+        let severity_text = state
+            .pii
+            .mask_severity(rec.severity_text, &mut self.pii_cache);
+        let rec = &DirectLogRecord {
+            severity_text: &severity_text,
+            ..*rec
+        };
         if let Some(pipelines) = &state.pipelines {
             let max = source_max_rows;
             self.push_through(
@@ -3839,6 +3848,15 @@ impl DirectBatchSession {
             return body;
         };
         self.pii_cache.uncounted(|cache| {
+            // (destinations get the service as it is, for routes and tables)
+            let (service, severity_text) = match pii {
+                Some(pii) => (
+                    pii.mask_field(b"service.name", rec.service_name, cache)
+                        .unwrap_or_default(),
+                    pii.mask_severity(rec.severity_text, cache),
+                ),
+                None => (rec.service_name.into(), rec.severity_text.into()),
+            };
             let masking = Masking {
                 with: pii.map(|pii| (pii, cache)),
                 body: false,
@@ -3851,8 +3869,8 @@ impl DirectBatchSession {
                     time => time,
                 },
                 rec.severity_number,
-                rec.severity_text,
-                rec.service_name,
+                &severity_text,
+                &service,
                 body,
                 fields,
                 masking,
@@ -4059,12 +4077,21 @@ impl DirectBatchSession {
             rec.service_name
         };
 
-        let dests = if plan.is_per_batch_static {
-            &plan.static_targets
+        let mut dests = if plan.is_per_batch_static {
+            &plan.static_targets[..]
         } else {
             plan.resolve_dests_into(&utf8_lossy(svc), &mut self.route_scratch);
             &self.route_scratch
         };
+        if let Some(exporter) = &state.taps.exporter
+            && exporter.has_no_answer()
+            && let [others @ .., _] = dests
+            && !others.is_empty()
+        {
+            // (it comes last)
+            dests = others;
+            self.is_export_skipped = true;
+        }
 
         // One destination is the common case: mask while writing the row. Splunk needs the masked
         // text first for its event id and OTLP for its lengths, and a payload cap may write the row
@@ -4166,6 +4193,11 @@ impl DirectBatchSession {
         state: &DirectLogState,
         ready: &mut Vec<ReadyDirectBatch>,
     ) {
+        if std::mem::take(&mut self.is_export_skipped)
+            && let Some(exporter) = &state.taps.exporter
+        {
+            exporter.count_dropped();
+        }
         if let Some(ref plan) = state.plan {
             for (idx, dbuf) in self.buffers.iter_mut().enumerate() {
                 if !dbuf.is_empty()
@@ -4355,13 +4387,10 @@ fn encode_otlp_logs_into_session(
         if full || seen <= skip {
             return;
         }
-        let severity_text = state
-            .pii
-            .mask_severity(rec.severity_text, &mut session.pii_cache);
         let direct_rec = DirectLogRecord {
             timestamp_ns: rec.time_unix_nano,
             severity_number: rec.severity_number,
-            severity_text: &severity_text,
+            severity_text: rec.severity_text,
             service_name: rec.service_name,
             body: rec.body,
         };
@@ -4664,11 +4693,12 @@ impl<'p> OneDestination<'p> {
             b"" => b"unknown",
             name => name,
         };
+        let severity_text = self.pii.mask_severity(rec.severity_text, &mut self.cache);
         self.buffer.append_encoded(
             &self.target,
             rec.timestamp_ns,
             rec.severity_number,
-            rec.severity_text,
+            &severity_text,
             service,
             LogText::unmarked(&body),
             fields,
@@ -4747,19 +4777,14 @@ pub fn encode_otlp_logs_direct_for_dest(
     batch_uid: u64,
 ) -> Option<EncodedHttpBatch> {
     let mut dest = OneDestination::new(dest_cfg, pii, batch_uid)?;
-    let mut cache = pii.new_cache();
     let _ = scan_export_logs_request(otlp_wire, |log| {
-        let severity = pii.mask_severity(log.severity_text, &mut cache);
         let rec = DirectLogRecord {
             timestamp_ns: match log.time_unix_nano {
                 0 => log.observed_time_unix_nano,
                 time => time,
             },
             severity_number: log.severity_number,
-            severity_text: match &*severity {
-                b"" => severity_num_to_text(log.severity_number).as_bytes(),
-                text => text,
-            },
+            severity_text: log.severity_text,
             service_name: log.service_name,
             body: log.body,
         };
@@ -5074,10 +5099,7 @@ mod tests {
             replacement: String::new(),
             keep_last: 0,
         });
-        assert_eq!(
-            evaluate_direct_path_eligibility(&c),
-            DirectPathDecision::Fallback("pii_custom_rules")
-        );
+        assert!(evaluate_direct_path_eligibility(&c).is_active());
 
         let mut c = base.clone();
         c.destinations.enabled = false;
@@ -5697,6 +5719,16 @@ final_route = true
         request.into()
     }
 
+    fn own_rules(patterns: &[&str], action: PiiAction) -> Vec<CustomPiiRule> {
+        let rule = |&pattern: &&str| CustomPiiRule {
+            name: "own".to_owned(),
+            pattern: pattern.to_owned(),
+            action,
+            ..Default::default()
+        };
+        patterns.iter().map(rule).collect()
+    }
+
     #[test]
     #[allow(clippy::too_many_lines)]
     fn all_fields_match_the_standard_path() {
@@ -5729,6 +5761,10 @@ final_route = true
             skip_fields: vec!["host".to_owned()],
             ..masking(PiiAction::Mask)
         };
+        let custom = |patterns: &[&str], action| PiiConfig {
+            custom_rules: own_rules(patterns, action),
+            ..masking(PiiAction::Mask)
+        };
         let otlp = otlp_with_all_fields();
         let fixed_ts = 1_776_000_000_000_000_000;
         for pii_cfg in [
@@ -5737,6 +5773,9 @@ final_route = true
                 ..Default::default()
             },
             keep_host,
+            custom(&["[a-z]+@", "1"], PiiAction::Mask),
+            custom(&["(?i)i[nd]"], PiiAction::Sha256Hash),
+            custom(&["2026|h2|\\\"", "7"], PiiAction::DropField),
             masking(PiiAction::Mask),
             masking(PiiAction::Sha256Hash),
             masking(PiiAction::DropField),
@@ -6143,6 +6182,8 @@ final_route = true
                 let pipelines: PipelinesConfig = toml::from_str(&pipelines).unwrap();
                 for (kind, format, fields, masks, folds) in [
                     (DestinationKind::Webhook, "", None, true, false),
+                    (DestinationKind::Webhook, "", Some("own rules"), true, false),
+                    (DestinationKind::OtlpHttp, "", Some("own rules"), true, true),
                     (DestinationKind::Webhook, "", None, false, false),
                     (DestinationKind::Webhook, "", Some(""), true, false),
                     (DestinationKind::Webhook, "", Some(""), true, true),
@@ -6172,6 +6213,12 @@ final_route = true
                     };
                     let mut cfg = minimal_eligible_config();
                     cfg.pii.enabled = masks;
+                    if fields == Some("own rules") {
+                        cfg.pii.custom_rules =
+                            own_rules(&["[a-z]+ 1|65", "(?i)i[nd]"], PiiAction::Mask);
+                        let drops = own_rules(&["su|two"], PiiAction::DropField);
+                        cfg.pii.custom_rules.extend(drops);
+                    }
                     cfg.logs.enabled = folds;
                     cfg.pipelines = pipelines.clone();
                     cfg.destinations.destinations = vec![dest.clone()];

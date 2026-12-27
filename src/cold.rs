@@ -8,12 +8,14 @@
 //! dropping cold archive batches.
 
 use crate::config::{ColdTapConfig, LogLevel};
+use crate::destinations::fields::next_field;
 use crate::destinations::push_json_str;
 use crate::obslog::RateLimitedLog;
 use crate::pii::{PiiCache, PiiFirewall};
 use crate::wire::{
-    LogRecordView, SpanView, extract_resource_service_name, read_fixed64, read_len_delimited,
-    read_tag, read_varint, scan_export_logs_request, scan_export_trace_request, skip_field,
+    LogRecordView, SpanView, append_len_field, extract_resource_service_name, read_fixed64,
+    read_len_delimited, read_tag, read_varint, scan_export_logs_request, scan_export_trace_request,
+    skip_field,
 };
 use arrow_array::RecordBatch;
 use arrow_array::builder::{
@@ -350,7 +352,22 @@ enum MetricDataKind {
     Summary,
 }
 
+/// A longer name, unit and description of a metric is archived with its first point only.
+const MAX_REPEATED_METRIC_HEAD: usize = 512;
+
 impl MetricDataKind {
+    /// What a field of an OTLP `Metric` has, if it is one with points.
+    const fn of(field: u32, wire: u8) -> Option<Self> {
+        match (field, wire) {
+            (5, WIRE_LEN) => Some(Self::Gauge),
+            (7, WIRE_LEN) => Some(Self::Sum),
+            (9, WIRE_LEN) => Some(Self::Histogram),
+            (10, WIRE_LEN) => Some(Self::ExpHistogram),
+            (11, WIRE_LEN) => Some(Self::Summary),
+            _ => None,
+        }
+    }
+
     const fn as_str(self) -> &'static str {
         match self {
             Self::Gauge => "gauge",
@@ -732,8 +749,11 @@ impl MetricArrowBatcher {
 
     fn push_metric_wire(&mut self, raw_metric: &[u8], service_name: &str, now: Instant) -> usize {
         let mut raw_name: &[u8] = &[];
+        // What the metric has besides its points.
+        let mut head = Vec::new();
         let mut pos = 0usize;
         while pos < raw_metric.len() {
+            let start = pos;
             let Ok((fnum, wt)) = read_tag(raw_metric, &mut pos) else {
                 return 0;
             };
@@ -744,6 +764,9 @@ impl MetricArrowBatcher {
                 raw_name = name_bytes;
             } else if skip_field(raw_metric, &mut pos, wt).is_err() {
                 return 0;
+            }
+            if MetricDataKind::of(fnum, wt).is_none() {
+                head.extend_from_slice(&raw_metric[start..pos]);
             }
         }
         let metric_name = std::str::from_utf8(raw_name)
@@ -757,24 +780,16 @@ impl MetricArrowBatcher {
             let Ok((fnum, wt)) = read_tag(raw_metric, &mut pos) else {
                 break;
             };
-            let kind = match (fnum, wt) {
-                (5, WIRE_LEN) => Some(MetricDataKind::Gauge),
-                (7, WIRE_LEN) => Some(MetricDataKind::Sum),
-                (9, WIRE_LEN) => Some(MetricDataKind::Histogram),
-                (10, WIRE_LEN) => Some(MetricDataKind::ExpHistogram),
-                (11, WIRE_LEN) => Some(MetricDataKind::Summary),
-                _ => None,
-            };
-            if let Some(data_kind) = kind {
+            if let Some(data_kind) = MetricDataKind::of(fnum, wt) {
                 let Ok(container) = read_len_delimited(raw_metric, &mut pos) else {
                     break;
                 };
                 pushed += self.push_metric_container(
                     container,
-                    data_kind,
+                    (fnum, data_kind),
                     service_name,
                     metric_name,
-                    raw_metric,
+                    &mut head,
                     now,
                 );
             } else if skip_field(raw_metric, &mut pos, wt).is_err() {
@@ -784,15 +799,30 @@ impl MetricArrowBatcher {
         pushed
     }
 
+    /// Append the points of a metric. The raw metric in each row has only the point of that row, since
+    /// a metric with many points would fill the memory with all of them in each. A long `head` is
+    /// only in the first row.
     fn push_metric_container(
         &mut self,
         container: &[u8],
-        kind: MetricDataKind,
+        (field, kind): (u32, MetricDataKind),
         service_name: &str,
         metric_name: &str,
-        raw_metric: &[u8],
+        head: &mut Vec<u8>,
         now: Instant,
     ) -> usize {
+        // What there is besides the points, such as whether a sum only grows.
+        let (mut about, mut raw, mut data) = (Vec::new(), Vec::new(), Vec::new());
+        let mut pos = 0usize;
+        loop {
+            let start = pos;
+            let Some((number, _)) = next_field(container, &mut pos) else {
+                break;
+            };
+            if number != 1 {
+                about.extend_from_slice(&container[start..pos]);
+            }
+        }
         let mut pushed = 0usize;
         let mut pos = 0usize;
         while pos < container.len() {
@@ -804,8 +834,18 @@ impl MetricArrowBatcher {
                     break;
                 };
                 if let Some(pt) = decode_metric_datapoint(dp_bytes, kind) {
-                    self.append_metric_point(service_name, metric_name, kind, &pt, raw_metric, now);
+                    raw.clear();
+                    raw.extend_from_slice(head);
+                    data.clear();
+                    data.extend_from_slice(&about);
+                    append_len_field(1, dp_bytes, &mut data);
+                    append_len_field(field, &data, &mut raw);
+                    self.append_metric_point(service_name, metric_name, kind, &pt, &raw, now);
                     pushed += 1;
+                    if head.len() + about.len() > MAX_REPEATED_METRIC_HEAD {
+                        head.clear();
+                        about.clear();
+                    }
                 }
             } else if skip_field(container, &mut pos, wt).is_err() {
                 break;
@@ -2025,14 +2065,15 @@ impl ColdBatchers {
         let rows = job
             .count
             .unwrap_or_else(|| usize::try_from(count()).unwrap_or(usize::MAX));
-        // (columns have the text of a log twice, once by itself and once in the whole log)
-        let copies = if job.kind == ColdSignalKind::Logs {
-            2
-        } else {
-            1
+        // (columns have the text of a log twice, once by itself and once in the whole log, and what
+        // the points of a metric have in common once for each)
+        let (row, copies) = match job.kind {
+            ColdSignalKind::Traces => (48, 1),
+            ColdSignalKind::Logs => (48, 2),
+            ColdSignalKind::Metrics => (48 + MAX_REPEATED_METRIC_HEAD / 2, 2),
         };
         collected.rows += rows;
-        collected.bytes += 48 * rows + copies * job.wire_bytes.len();
+        collected.bytes += row * rows + copies * job.wire_bytes.len();
         collected.first_at.get_or_insert_with(Instant::now);
         collected.parts.push((job.wire_bytes, job.is_masked));
         let is_full = collected.rows >= self.max_rows || collected.bytes >= self.max_bytes;
@@ -2747,7 +2788,7 @@ fn unix_now_ns() -> u64 {
 mod tests {
     use super::*;
     use crate::config::{ByteSize, HumanDuration};
-    use crate::wire::{STATUS_ERROR, append_len_field, encode_varint};
+    use crate::wire::{STATUS_ERROR, encode_varint};
     use arrow_array::cast::AsArray;
     use arrow_array::{Array, BinaryArray, Float64Array, StringArray};
     use opentelemetry_proto::tonic::collector::metrics::v1::ExportMetricsServiceRequest;
@@ -3194,6 +3235,44 @@ mod tests {
         vals.value(key).to_owned()
     }
 
+    fn times<P>(points: &[P], time: impl Fn(&P) -> u64) -> Vec<u64> {
+        points.iter().map(time).collect()
+    }
+
+    /// Each row had the whole metric, so that a message of 1 MB took many GB.
+    #[test]
+    fn a_metric_with_many_points_stays_about_as_large_as_it_is() {
+        const POINTS: usize = 40_000;
+        for (description, max) in [(10, 100), (100_000, 60)] {
+            let mut points = Vec::new();
+            for time in 1..=POINTS as u64 {
+                let point = [&[3 << 3 | 1], &time.to_le_bytes()[..]].concat();
+                append_len_field(1, &point, &mut points);
+            }
+            let mut metric = Vec::new();
+            append_len_field(1, b"cpu", &mut metric);
+            append_len_field(2, "d".repeat(description).as_bytes(), &mut metric);
+            append_len_field(5, &points, &mut metric);
+            let mut request = metric;
+            for field in [2, 2, 1] {
+                let mut outer = Vec::new();
+                append_len_field(field, &request, &mut outer);
+                request = outer;
+            }
+            let mut batcher = MetricArrowBatcher::new(POINTS, 1024, Duration::from_secs(5));
+            assert_eq!(batcher.push_otlp_metrics_wire(&request), POINTS);
+            let (batch, _) = batcher.finish().unwrap().unwrap();
+            let raw = batch.column_by_name("raw_otlp_metric").unwrap();
+            let raw = raw.as_binary::<i32>();
+            let first = Metric::decode(raw.value(0)).unwrap();
+            assert_eq!(
+                (first.name.as_str(), first.description.len()),
+                ("cpu", description)
+            );
+            assert!(raw.value_data().len() < description + POINTS * max);
+        }
+    }
+
     #[test]
     #[allow(clippy::too_many_lines)]
     fn metric_arrow_batcher_all_types_labels_and_zstd_parquet_roundtrip() {
@@ -3277,6 +3356,21 @@ mod tests {
             // Encoded OTLP Metric protobuf bytes must decode cleanly back to original Metric!
             let decoded_metric = Metric::decode(raw_col.value(i)).unwrap();
             assert_eq!(decoded_metric.name, *mname);
+            // (with the point of this row only)
+            let points: Vec<u64> = match decoded_metric.data.unwrap() {
+                metric::Data::Gauge(data) => times(&data.data_points, |p| p.time_unix_nano),
+                metric::Data::Sum(data) => {
+                    assert_eq!(data.aggregation_temporality, 2);
+                    times(&data.data_points, |p| p.time_unix_nano)
+                }
+                metric::Data::Histogram(data) => times(&data.data_points, |p| p.time_unix_nano),
+                metric::Data::ExponentialHistogram(data) => {
+                    times(&data.data_points, |p| p.time_unix_nano)
+                }
+                metric::Data::Summary(data) => times(&data.data_points, |p| p.time_unix_nano),
+            };
+            // (a point may only have the time when it started)
+            assert!(points == [*exp_ts] || points == [0], "{points:?}");
         }
 
         // Verify JSON escaping & scalar AnyValue encoding in labels_json

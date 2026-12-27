@@ -156,7 +156,7 @@ impl SyslogHeader<'_> {
             }
         }
         if let Some(numbers) = self.numbers {
-            numbers.for_each(|name, number| f(name, Value::Safe(number)));
+            numbers.for_each(|name, number| f(name, Value::Text(number)));
         }
     }
 }

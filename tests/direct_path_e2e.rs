@@ -1,7 +1,9 @@
 #![forbid(unsafe_code)]
 #![allow(clippy::unwrap_used, clippy::too_many_lines)]
 
+use arrow_array::StringArray;
 use arrow_array::cast::AsArray;
+use arrow_array::types::Int32Type;
 use bytes::Bytes;
 use hallow::config::{ByteSize, ExportProtocol, HallowConfig};
 use hallow::destinations::{
@@ -1608,7 +1610,11 @@ fn parse_archive(dir: &Path) -> Vec<String> {
             let batch = batch.unwrap();
             let texts = batch.column_by_name("body").unwrap().as_string::<i32>();
             let logs = batch.column_by_name("raw_otlp_log").unwrap();
-            for (text, log) in texts.iter().zip(logs.as_binary::<i32>()) {
+            let services = batch.column_by_name("service_name").unwrap();
+            let services = services.as_dictionary::<Int32Type>();
+            let services = services.downcast_dict::<StringArray>().unwrap();
+            let rows = texts.iter().zip(logs.as_binary::<i32>()).zip(services);
+            for ((text, log), service) in rows {
                 let mut request = log.unwrap().to_vec();
                 for field in [2, 2, 1] {
                     let mut outer = Vec::new();
@@ -1616,7 +1622,8 @@ fn parse_archive(dir: &Path) -> Vec<String> {
                     request = outer;
                 }
                 let log = parse_otlp_records(&[("/v1/logs".to_owned(), request)]);
-                out.push(format!("{} in {}", text.unwrap(), log.concat()));
+                let (service, text) = (service.unwrap(), text.unwrap());
+                out.push(format!("{service}: {text} in {}", log.concat()));
             }
         }
     }
@@ -1663,7 +1670,9 @@ async fn run_archive_scenario(direct_path: bool, raw: bool, drops: bool) -> Vec<
     let addr = running.source_addrs.syslog_tcp.unwrap();
     let mut syslog = TcpStream::connect(addr).await.unwrap();
     for i in 0..LOGS {
-        let line = format!("<134>1 2026-04-12T10:00:00Z h1 app {i} - - job of b{i}@example.com\n");
+        let app = ["app", "c@example.com"][i % 2];
+        let line =
+            format!("<134>1 2026-04-12T10:00:00Z h1 {app} {i} - - job of b{i}@example.com\n");
         syslog.write_all(line.as_bytes()).await.unwrap();
     }
     let received = || metrics.logs_ingested.load(Ordering::Relaxed);

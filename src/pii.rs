@@ -661,6 +661,12 @@ impl PiiFirewall {
         self.enabled
     }
 
+    /// Whether there are no custom rules, which come last.
+    #[inline]
+    fn has_only_builtin(&self) -> bool {
+        self.finders.last().is_some_and(|last| last.trigger != 0)
+    }
+
     /// Access lock-free runtime metrics.
     #[inline]
     pub const fn metrics(&self) -> &PiiMetrics {
@@ -865,7 +871,7 @@ impl PiiFirewall {
         if !self.enabled || input.is_empty() {
             return RedactOutcome::Clean(Cow::Borrowed(input));
         }
-        let only_builtin = self.finders.last().is_some_and(|last| last.trigger != 0);
+        let only_builtin = self.has_only_builtin();
         if only_builtin && self.triggers.on == TRIG_EMAIL {
             return self.redact_email_only(input, out);
         }
@@ -1289,8 +1295,8 @@ impl PiiFirewall {
     #[inline]
     pub(crate) fn mask_severity<'a>(&self, text: &'a [u8], cache: &mut PiiCache) -> Cow<'a, [u8]> {
         // Only a custom rule finds something in a short word, and those have no trigger.
-        let is_word = text.len() <= 8 && text.iter().all(u8::is_ascii_alphabetic);
-        if !self.enabled || is_word && !self.finders.iter().any(|finder| finder.trigger == 0) {
+        let is_word = || text.len() <= 8 && text.iter().all(u8::is_ascii_alphabetic);
+        if !self.enabled || self.has_only_builtin() && is_word() {
             return Cow::Borrowed(text);
         }
         self.mask_field(b"severity_text", text, cache)
