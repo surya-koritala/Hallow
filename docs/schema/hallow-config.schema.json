@@ -4373,7 +4373,7 @@
             "always"
           ],
           "default": "off",
-          "description": "Per-destination persistent disk WAL mode. Default is \"off\": without WAL, dlq_uri, or failover_to, batches that exhaust max_retries while a destination is down are permanently dropped (counted in hallow_dest_dropped_events_total and warned at startup)."
+          "description": "Per-destination persistent disk WAL mode. Default is \"off\": while a destination is down, batches wait in memory up to max_queue_bytes, then senders are slowed down. What waits in memory is lost if Hallow stops. With on_backpressure = \"drop\", batches that exhaust max_retries are dropped (counted in hallow_dest_dropped_events_total)."
         },
         "wal_dir": {
           "type": "string",
