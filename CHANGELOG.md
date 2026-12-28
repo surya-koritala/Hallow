@@ -97,6 +97,7 @@ All notable changes to **Hallow** are documented in this file.
 - **Gzip input with several parts:** Only the first part of a gzip body or file was read when it had several, and the rest was lost without an error. All parts are now read.
 
 ### Performance
+- **About 8 times faster than `v0.27.0` on the direct log path (below):** On 2 cores of an AWS `c7a.4xlarge`, with syslog in, e-mail masking on and a webhook out, this version delivers 7.7M logs/s at 160 bytes (`v0.27.0`: 929k), 2.8M at 1 KB (360k) and 1.1M at 3 KB (140k). It uses 34 to 36 MB of memory (`v0.27.0`: 142 to 320 MB) and also sends every field of a log, which `v0.27.0` did not. Middle of 3 runs, log folding off in both.
 - **Fewer, larger inserts with `wal_mode = "always"`:** Batches that always go to disk first are now collected there up to `batch_max_rows`, `batch_max_bytes` or `batch_max_wait_ms`. They were sent every 150 ms before.
 - **Faster event ids for Splunk (`src/destinations/http_sinks.rs`):** `hallow_event_id` is now the id of the batch, the place in it and a check of the time, not a SHA-256 of each log. Retries and replays still give a log the same id, and what a log says cannot make two ids equal. A batch that an older version wrote to disk and this one sends gets new ids.
 - **Faster logs from files and Kubernetes (`src/sources/tail.rs`):** Files now use the direct log path too, with several threads for one large file.
@@ -110,7 +111,10 @@ All notable changes to **Hallow** are documented in this file.
 - **Faster on many cores (`src/pii.rs`, `src/pipeline.rs`):** Masking and pipelines added to shared counters for every log, so the cores waited for each other. They now count per batch.
 - **Faster Splunk HEC input (`src/sources/mod.rs`):** Each event is read once instead of three times on the direct path, and text without escapes is not copied.
 - **Less memory (`Cargo.toml`):** The memory allocator no longer asks Linux for huge pages. Set `MIMALLOC_ALLOW_THP=1` to get them back.
-- **Faster JSON output (`src/destinations/mod.rs`, `src/destinations/http_sinks.rs`):** Ordinary text is copied in blocks instead of one character at a time when writing JSON. On the 2-core syslog test this delivers 978k logs/s at 160 B (was 869k), 600k at 1 KB (was 331k) and 286k at 3 KB (was 134k). Output bytes are unchanged.
+- **Faster JSON output (`src/destinations/mod.rs`, `src/destinations/http_sinks.rs`):** Ordinary text is copied in blocks instead of one character at a time when writing JSON. Output bytes are unchanged.
+
+### Fixed (Benchmark Logs)
+- **Long test logs are now normal text (`src/bench.rs`):** `hallow-benchgen` filled long logs up with one run of the same letter. Real logs do not look like that, and it makes some regex engines many times slower, so it was unfair to other tools at 512 bytes and more.
 
 ## [0.27.0] - 2026-12-26
 ### Added
