@@ -67,14 +67,6 @@ prost = "0.14"
 proptest = "1"
 rcgen = "0.14"
 
-[[test]]
-name = "control_plane_e2e"
-required-features = ["enterprise"]
-
-[[test]]
-name = "m15_enterprise_e2e"
-required-features = ["enterprise"]
-
 [profile.release]
 lto = "thin"
 codegen-units = 1

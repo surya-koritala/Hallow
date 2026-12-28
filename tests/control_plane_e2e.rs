@@ -6,6 +6,7 @@
 //! policy convergence, live 50% canary isolation, 1-click rollback, real SSE
 //! capture streaming, RBAC enforcement, and cryptographic audit integrity.
 
+#![cfg(feature = "enterprise")]
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
 use bytes::Bytes;

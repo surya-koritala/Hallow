@@ -1,6 +1,7 @@
 //! Live end-to-end integration tests for M15 Enterprise Security, `SaaS` Collector Dry-Run,
 //! and Async Redis/HTTP Enrichment (`#![forbid(unsafe_code)]`).
 
+#![cfg(feature = "enterprise")]
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
 use bytes::Bytes;
