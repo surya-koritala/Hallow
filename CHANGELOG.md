@@ -2,6 +2,10 @@
 
 All notable changes to **Hallow** are documented in this file.
 
+## [Unreleased]
+### Changed (License)
+- **Higher free limit (`LICENSE`):** Hallow is now free, including in production, for companies with yearly revenue of US $100M or less. The limit was US $10M. The new limit also applies to `v0.28.0`.
+
 ## [0.28.0] - 2026-12-28
 ### Changed (License)
 - **New license terms (`LICENSE`):** Hallow now uses a modified Apache License 2.0. It stays free, including in production, for companies with yearly revenue of US $10M or less. Companies above that need a commercial license. Versions already published under Apache 2.0 (`v0.27.0` and earlier) stay under Apache 2.0.
