@@ -29,6 +29,7 @@ use regex_automata::meta::{Cache as MetaCache, Regex as MetaRegex};
 use regex_automata::util::captures::Captures;
 use regex_automata::util::syntax;
 use serde::Deserialize;
+use std::borrow::Cow;
 use std::collections::HashMap;
 use std::fmt::{self, Write as _};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -2319,12 +2320,14 @@ impl PipelineEngine {
                             .and_then(resolved_as_f64)
                             .unwrap_or(1.0)
                     };
+                    let mut mask = GroupMask::of(tape, event_idx, pii, &mut state.pii_cache);
                     state.metric_aggs[*slot].record(
                         tape,
                         event_idx,
                         group_by,
                         val,
                         &mut state.scratch_b,
+                        &mut mask,
                     );
                     state.tally.metric_points += 1;
                 }
@@ -2383,7 +2386,13 @@ impl PipelineEngine {
                     }
                 }
                 CompiledOp::WindowAggregate { slot } => {
-                    state.window_aggs[*slot].record_event(tape, event_idx, now_ms);
+                    let mut mask = GroupMask::of(tape, event_idx, pii, &mut state.pii_cache);
+                    state.window_aggs[*slot].record_masked(
+                        tape,
+                        event_idx,
+                        now_ms,
+                        &mut |name, value| mask.text(name.as_bytes(), value.as_bytes()),
+                    );
                     state.tally.metric_points += 1;
                 }
                 CompiledOp::Correlate { slot } => {
@@ -2414,6 +2423,40 @@ fn mask_event(
     }
     if let Some(event) = tape.event_mut(event_idx) {
         event.masked = true;
+    }
+}
+
+/// Masks what metrics from logs are grouped by, unless the log is masked already. The log itself
+/// is masked after its last step.
+struct GroupMask<'a>(Option<(&'a PiiFirewall, &'a mut PiiCache)>);
+
+impl<'a> GroupMask<'a> {
+    fn of(
+        tape: &EventTape,
+        event_idx: usize,
+        pii: Option<&'a PiiFirewall>,
+        cache: &'a mut Option<PiiCache>,
+    ) -> Self {
+        let is_masked = tape.event(event_idx).is_some_and(|event| event.masked);
+        let pii = pii.filter(|pii| pii.is_enabled() && !is_masked);
+        Self(pii.map(|pii| (pii, cache.get_or_insert_with(|| pii.new_cache()))))
+    }
+
+    /// The value to group by, which is empty if the field has to go.
+    fn value<'v>(&mut self, name: &[u8], value: &'v [u8]) -> Cow<'v, [u8]> {
+        let mut masked = Some(Cow::Borrowed(value));
+        // (routes and tables go by the service name, so it is never masked)
+        if let Some((pii, cache)) = &mut self.0
+            && !matches!(name, b"service" | b"_service" | b"service.name")
+        {
+            // (it is counted when the log is masked)
+            cache.uncounted(|cache| masked = pii.mask_field(name, value, cache));
+        }
+        masked.unwrap_or_default()
+    }
+
+    fn text(&mut self, name: &[u8], value: &[u8]) -> String {
+        String::from_utf8_lossy(&self.value(name, value)).into_owned()
     }
 }
 
@@ -2715,11 +2758,12 @@ impl LogMetricAggregator {
         group_by: &[Vec<u8>],
         value: f64,
         key_scratch: &mut Vec<u8>,
+        mask: &mut GroupMask<'_>,
     ) {
         key_scratch.clear();
         for field in group_by {
             if let Some(ResolvedVal::Str(v)) = resolve_event_value(tape, event_idx, field) {
-                key_scratch.extend_from_slice(v);
+                key_scratch.extend_from_slice(&mask.value(field, v));
             }
             key_scratch.push(0x1F);
         }
@@ -2732,7 +2776,7 @@ impl LogMetricAggregator {
             let mut labels = Vec::with_capacity(self.spec.group_by.len());
             for (name, field) in self.spec.group_by.iter().zip(group_by.iter()) {
                 let val_str = match resolve_event_value(tape, event_idx, field) {
-                    Some(ResolvedVal::Str(s)) => String::from_utf8_lossy(s).into_owned(),
+                    Some(ResolvedVal::Str(s)) => mask.text(field, s),
                     Some(ResolvedVal::Int(i)) => i.to_string(),
                     Some(ResolvedVal::Float(f)) => f.to_string(),
                     Some(ResolvedVal::Bool(b)) => b.to_string(),
@@ -3891,6 +3935,50 @@ mod tests {
         let ev = tape.push_event(EventKind::Log, 0, 9, b"svc", body);
         engine.execute_event(&mut tape, ev, &mut state, Some(&pii), None, 100);
         tape.slice(tape.event(ev).unwrap().body).to_vec()
+    }
+
+    #[test]
+    fn metrics_from_logs_are_grouped_by_values_that_are_masked_once() {
+        const CARD: &str = "4111 1111 1111 1111";
+        let pii = PiiFirewall::compile(&PiiConfig {
+            enabled: true,
+            default_action: PiiAction::Ff1Encrypt,
+            ff1_key_hex: "2B7E151628AED2A6ABF7158809CF4F3C".to_owned(),
+            detect_credit_card: true,
+            ..PiiConfig::default()
+        })
+        .unwrap();
+        let run = |steps: &str| {
+            let cfg = format!(
+                r#"enabled = true
+                routes = [{{ name = "a", filter = "true", pipeline = "a" }}]
+                pipelines = [{{ name = "a", steps = [{steps}] }}]"#
+            );
+            let engine = PipelineEngine::compile(&toml::from_str(&cfg).unwrap()).unwrap();
+            let mut state = PipelineVmState::new(&engine, Some(&pii));
+            let mut tape = EventTape::default();
+            let ev = tape.push_event(EventKind::Log, 0, 9, b"svc", b"paid");
+            let _ = tape.set_str(ev, b"card", CARD.as_bytes());
+            let _ = tape.set_str(ev, b"ms", b"7");
+            engine.execute_event(&mut tape, ev, &mut state, Some(&pii), None, 100);
+            let masked = String::from_utf8(tape.get_str(ev, b"card").unwrap().to_vec()).unwrap();
+            let metrics = state.flush_metrics_otlp(60_000_000_000).unwrap();
+            (masked, String::from_utf8_lossy(&metrics).into_owned())
+        };
+        for count in [
+            r#"{ type = "aggregate_metric", metric_name = "paid", kind = "counter", group_by = ["card"] }"#,
+            r#"{ type = "window_aggregate", name = "paid", window_ms = 50, value_field = "ms", group_by = ["card"] }"#,
+        ] {
+            for steps in [
+                count.to_owned(),
+                format!(r#"{{ type = "redact_pii" }}, {count}"#),
+            ] {
+                let (masked, metrics) = run(&steps);
+                assert_ne!(masked, CARD);
+                assert!(metrics.contains(&masked), "{steps}: {metrics}");
+                assert!(!metrics.contains(CARD), "{steps}: {metrics}");
+            }
+        }
     }
 
     #[test]

@@ -225,6 +225,17 @@ impl WindowAggregator {
     /// When distinct groups in a window reach `max_groups`, excess groups roll into
     /// [`OVERFLOW_GROUP`] (`"__overflow__"`).
     pub fn record_event(&mut self, tape: &EventTape, event_idx: usize, now_ms: u64) {
+        self.record_masked(tape, event_idx, now_ms, &mut |_, value| value);
+    }
+
+    /// [`Self::record_event`], with `mask` for the name and value of each group.
+    pub(crate) fn record_masked(
+        &mut self,
+        tape: &EventTape,
+        event_idx: usize,
+        now_ms: u64,
+        mask: &mut dyn FnMut(&str, String) -> String,
+    ) {
         let Some(ev) = tape.event(event_idx) else {
             return;
         };
@@ -237,7 +248,7 @@ impl WindowAggregator {
 
         let window_start_ms = (now_ms / self.spec.window_ms) * self.spec.window_ms;
         let window_end_ms = window_start_ms.saturating_add(self.spec.window_ms);
-        let group_key = self.extract_group_key(tape, event_idx, ev.service, ev.severity);
+        let group_key = self.extract_group_key(tape, event_idx, ev.service, ev.severity, mask);
         let max_samples = self.spec.max_samples_per_group;
         let max_groups = self.spec.max_groups;
 
@@ -424,6 +435,7 @@ impl WindowAggregator {
         event_idx: usize,
         service: crate::tape::ByteRange,
         severity: u8,
+        mask: &mut dyn FnMut(&str, String) -> String,
     ) -> Vec<(String, String)> {
         self.spec
             .group_by
@@ -441,7 +453,7 @@ impl WindowAggregator {
                             String::new()
                         }
                     });
-                (dim.clone(), value)
+                (dim.clone(), mask(dim, value))
             })
             .collect()
     }

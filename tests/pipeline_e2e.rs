@@ -18,7 +18,13 @@ use hyper_util::rt::{TokioExecutor, TokioIo};
 use hyper_util::server::conn::auto::Builder as AutoServerBuilder;
 use opentelemetry_proto::tonic::collector::logs::v1::ExportLogsServiceRequest;
 use opentelemetry_proto::tonic::collector::metrics::v1::ExportMetricsServiceRequest;
+use opentelemetry_proto::tonic::collector::trace::v1::ExportTraceServiceRequest;
 use opentelemetry_proto::tonic::common::v1::any_value::Value;
+use opentelemetry_proto::tonic::common::v1::{AnyValue, KeyValue};
+use opentelemetry_proto::tonic::metrics::v1::{
+    Gauge, Metric, NumberDataPoint, ResourceMetrics, ScopeMetrics, metric, number_data_point,
+};
+use opentelemetry_proto::tonic::trace::v1::{ResourceSpans, ScopeSpans, Span, Status};
 use prost::Message;
 use std::collections::BTreeMap;
 use std::convert::Infallible;
@@ -29,9 +35,11 @@ use std::time::Duration;
 use tokio::net::TcpListener;
 
 #[derive(Default)]
+#[allow(clippy::struct_field_names)]
 struct OtlpSink {
     log_batches: Mutex<Vec<ExportLogsServiceRequest>>,
     metric_batches: Mutex<Vec<ExportMetricsServiceRequest>>,
+    trace_batches: Mutex<Vec<ExportTraceServiceRequest>>,
 }
 
 impl OtlpSink {
@@ -120,6 +128,10 @@ async fn spawn_mock_sink() -> (SocketAddr, Arc<OtlpSink>, tokio::task::JoinHandl
                             && let Ok(decoded) = ExportMetricsServiceRequest::decode(body.as_ref())
                         {
                             st.metric_batches.lock().unwrap().push(decoded);
+                        } else if path == "/v1/traces"
+                            && let Ok(decoded) = ExportTraceServiceRequest::decode(body.as_ref())
+                        {
+                            st.trace_batches.lock().unwrap().push(decoded);
                         }
                         Ok::<_, Infallible>(Response::new(Full::new(Bytes::new())))
                     }
@@ -138,9 +150,18 @@ async fn post_otlp_logs(
     addr: SocketAddr,
     payload: Vec<u8>,
 ) -> StatusCode {
+    post_otlp(client, addr, "logs", payload).await
+}
+
+async fn post_otlp(
+    client: &Client<HttpConnector, Full<Bytes>>,
+    addr: SocketAddr,
+    signal: &str,
+    payload: Vec<u8>,
+) -> StatusCode {
     let req = Request::builder()
         .method(Method::POST)
-        .uri(format!("http://{addr}/v1/logs"))
+        .uri(format!("http://{addr}/v1/{signal}"))
         .header(CONTENT_TYPE, "application/x-protobuf")
         .body(Full::new(Bytes::from(payload)))
         .unwrap();
@@ -461,5 +482,141 @@ default_action = "mask"
             !body.contains("123-45-6789"),
             "raw SSN leaked into exported log body: {body}"
         );
+    }
+}
+
+/// Traces, metrics, and the metrics that pipelines make of logs.
+#[tokio::test]
+async fn personal_data_in_traces_and_metrics_is_masked_before_it_is_sent() {
+    const EMAIL: &str = "jane.doe@example.com";
+    let kv = |key: &str, value: &str| KeyValue {
+        key: key.to_owned(),
+        value: Some(AnyValue {
+            value: Some(Value::StringValue(value.to_owned())),
+        }),
+        ..Default::default()
+    };
+    let traces = ExportTraceServiceRequest {
+        resource_spans: vec![ResourceSpans {
+            scope_spans: vec![ScopeSpans {
+                spans: (1..=8u8)
+                    .map(|id| Span {
+                        trace_id: vec![id; 16],
+                        span_id: vec![id; 8],
+                        name: format!("GET /users/{EMAIL}"),
+                        start_time_unix_nano: 1_736_935_200_000_000_000,
+                        end_time_unix_nano: 1_736_935_200_005_000_000,
+                        attributes: vec![kv("user", EMAIL)],
+                        status: Some(Status {
+                            code: 2,
+                            message: format!("no user {EMAIL}"),
+                        }),
+                        ..Default::default()
+                    })
+                    .collect(),
+                ..Default::default()
+            }],
+            ..Default::default()
+        }],
+    };
+    let metrics = ExportMetricsServiceRequest {
+        resource_metrics: vec![ResourceMetrics {
+            scope_metrics: vec![ScopeMetrics {
+                metrics: vec![Metric {
+                    name: "logins".to_owned(),
+                    data: Some(metric::Data::Gauge(Gauge {
+                        data_points: vec![NumberDataPoint {
+                            attributes: vec![kv("user", EMAIL)],
+                            value: Some(number_data_point::Value::AsInt(1)),
+                            ..Default::default()
+                        }],
+                    })),
+                    ..Default::default()
+                }],
+                ..Default::default()
+            }],
+            ..Default::default()
+        }],
+    };
+    let log = format!(r#"{{"user":"{EMAIL}","ms":7}}"#);
+    let logs = encode_synthetic_logs_batch(b"shop", 9, b"INFO", &[log.as_bytes()]);
+
+    for (shards, samples_traces) in [(1, true), (4, true), (1, false)] {
+        let (sink_addr, sink, sink_task) = spawn_mock_sink().await;
+        let cfg = HallowConfig::from_toml_str(&format!(
+            r#"
+[ingress]
+grpc_addr = "127.0.0.1:0"
+http_addr = "127.0.0.1:0"
+admin_addr = "127.0.0.1:0"
+engine_shards = {shards}
+
+[arena]
+enabled = {samples_traces}
+max_trace_mem = "16MiB"
+decision_wait = "100ms"
+
+[red_metrics]
+flush_interval = "1s"
+
+[hot_export]
+endpoint = "http://{sink_addr}"
+protocol = "http"
+flush_interval = "50ms"
+
+[pii]
+enabled = true
+
+[pipelines]
+enabled = true
+[[pipelines.routes]]
+name = "all"
+filter = "true"
+pipeline = "count"
+[[pipelines.pipelines]]
+name = "count"
+steps = [
+  {{ type = "parse_json" }},
+  {{ type = "aggregate_metric", metric_name = "log_count", kind = "counter", group_by = ["user"] }},
+  {{ type = "window_aggregate", name = "log_ms", window_ms = 50, value_field = "ms", group_by = ["user"] }},
+]
+"#
+        ))
+        .unwrap();
+        let srv = server::start(cfg).await.unwrap();
+        let client = Client::builder(TokioExecutor::new()).build_http();
+        for (signal, payload) in [
+            ("traces", traces.encode_to_vec()),
+            ("metrics", metrics.encode_to_vec()),
+            ("logs", logs.clone()),
+        ] {
+            let status = post_otlp(&client, srv.http_addr, signal, payload).await;
+            assert_eq!(status, StatusCode::OK, "{signal}");
+        }
+
+        let wanted = ["logins", "log_count", "log_ms"];
+        for _ in 0..200 {
+            let names = sink.metric_names();
+            let has = |wanted: &str| names.iter().any(|name| name.starts_with(wanted));
+            if wanted.into_iter().all(has) && !sink.trace_batches.lock().unwrap().is_empty() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        srv.shutdown().await;
+        sink_task.abort();
+
+        let what = format!("{shards} shards, sampling {samples_traces}");
+        let sent_traces = format!("{:?}", sink.trace_batches.lock().unwrap());
+        let sent_metrics = format!("{:?}", sink.metric_batches.lock().unwrap());
+        for sent in [&sent_traces, &sent_metrics] {
+            assert!(sent.contains("[REDACTED:EMAIL]"), "{what}: {sent}");
+            assert!(!sent.contains(EMAIL), "{what}: {sent}");
+        }
+        assert!(sent_traces.contains("GET /users/[REDACTED:EMAIL]"));
+        assert!(sent_traces.contains("no user [REDACTED:EMAIL]"));
+        for name in wanted {
+            assert!(sent_metrics.contains(name), "{what}: no {name}");
+        }
     }
 }

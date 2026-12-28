@@ -3,6 +3,12 @@
 All notable changes to **Hallow** are documented in this file.
 
 ## [Unreleased]
+### Security (Personal Data in Traces and Metrics)
+> **Action required if you use `[pii]` and send traces or metrics:** Up to `v0.28.0`, `[pii] enabled = true` masked logs and everything in the archive, but traces and metrics went to your destinations as they came. Check what your destinations stored.
+
+- **Traces and metrics are masked before they are sent (`src/server.rs`):** Span names, attributes, events and status messages, and metric labels, are masked for every destination and for the span metrics that Hallow makes. Fields in `[pii] skip_fields` are still sent as they are. Metrics that differ only in a value that is masked arrive with the same labels. If you need them apart, use `default_action = "sha256_hash"`.
+- **Metrics made from logs are masked (`src/pipeline.rs`):** `aggregate_metric` and `window_aggregate` grouped by the value as it came if no `redact_pii` step was before them. They now group by the masked value.
+
 ### Changed (License)
 - **Higher free limit (`LICENSE`):** Hallow is now free, including in production, for companies with yearly revenue of US $100M or less. The limit was US $10M. The new limit also applies to `v0.28.0`.
 - **Free trial for larger companies (`LICENSE`):** Companies above US $100M can use Hallow free for 90 days, including in production, before they need a commercial license. This also applies to `v0.28.0`.
