@@ -1701,16 +1701,13 @@ impl Drop for OpenStream {
     }
 }
 
-/// Memory limits up to this one get smaller network buffers.
-const SMALL_MEMORY_LIMIT: u64 = 2 * 1024 * 1024 * 1024;
 const MIN_NETWORK_BUFFER_BYTES: u64 = 64 * 1024;
 
 /// Linux counts the network buffers as memory of the program. While a destination is down, that of
 /// every connection fills up to 6 MB, and a program with a memory limit is killed for that. Give
 /// the connections of such a program smaller ones.
 pub(crate) fn limit_network_buffers(listener: &Socket) {
-    if let Some(limit) = crate::doctor::memory_limit().filter(|limit| *limit <= SMALL_MEMORY_LIMIT)
-    {
+    if let Some(limit) = crate::doctor::small_memory_limit() {
         let size = usize::try_from((limit / 4096).max(MIN_NETWORK_BUFFER_BYTES));
         let _ = listener.set_recv_buffer_size(size.unwrap_or(usize::MAX));
     }

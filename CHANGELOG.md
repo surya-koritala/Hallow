@@ -11,6 +11,7 @@ All notable changes to **Hallow** are documented in this file.
 - **Crash-safe disk queue about 200 times faster (`src/wal.rs`):** With `wal_mode = "always"` and `wal_sync_mode = "fsync"`, every batch waited for its own flush to the disk. Batches that come in at the same time now share one. A sender still gets its answer only after its data is on the disk. If the disk reports an error, the sender gets an error and sends again.
 - **Less memory with many connections:** 10,000 open syslog connections now take about 320 MB instead of 2.7 GB.
 - **Batches of all connections share 64 MB (`src/sources/mod.rs`):** Each connection collected up to 512 KB, no matter how many there were. With a memory limit the share is smaller.
+- **Freed memory goes back to the system at once with a memory limit of 2 GB or less (`src/main.rs`):** With large logs on hundreds of connections, a container with a limit of 512 MB could get killed when a destination came back after an outage. This costs about 2% of the top speed with large logs. To turn it off, set `MIMALLOC_PURGE_DELAY=1000`.
 - **Smaller network buffers with a memory limit of 2 GB or less (`src/sources/mod.rs`):** Linux counts them as memory of the container, which could get it killed while a destination was down.
 
 ## [0.28.3] - 2026-12-28

@@ -276,6 +276,12 @@ pub(crate) fn memory_limit() -> Option<u64> {
     })
 }
 
+/// [`memory_limit`] if it is so small that buffers have to be, too.
+pub fn small_memory_limit() -> Option<u64> {
+    const SMALL: u64 = 2 * 1024 * 1024 * 1024;
+    memory_limit().filter(|limit| *limit <= SMALL)
+}
+
 /// Parse Linux cgroup v2 (`memory.max`) or cgroup v1 (`memory.limit_in_bytes`) text.
 fn parse_cgroup_memory_limit(raw: &str) -> Option<u64> {
     let trimmed = raw.trim();
