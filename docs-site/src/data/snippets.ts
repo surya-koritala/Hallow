@@ -17,8 +17,8 @@ export const INSTALL_TABS: InstallTab[] = [
     label: 'Binary',
     lang: 'sh',
     filename: 'Linux (amd64/arm64) · macOS (arm64)',
-    note: 'Downloads the prebuilt single binary (~21 MiB), verifies its SHA-256 checksum, and installs into /usr/local/bin.',
-    code: `curl -fsSL https://raw.githubusercontent.com/surya-koritala/Hallow/main/scripts/install.sh | sh
+    note: 'Downloads the prebuilt single binary (a 13 MB download), verifies its SHA-256 checksum, and installs into /usr/local/bin.',
+    code: `curl -fsSL https://hallow.to/install.sh | sh
 
 # Verify installed binary, crypto provider, and transport backend
 hallow version`,
@@ -61,7 +61,7 @@ hallow version`,
     id: 'docker',
     label: 'Docker',
     lang: 'sh',
-    filename: 'Multi-arch ~57 MB OCI image (amd64 + arm64)',
+    filename: 'OCI image for amd64 and arm64',
     note: 'Zero shell, zero package manager, non-root Distroless container published to GHCR.',
     code: `docker run --rm \\
   -p 4317:4317 -p 4318:4318 -p 9090:9090 \\
@@ -90,7 +90,7 @@ hallow version`,
     label: 'Windows',
     lang: 'powershell',
     filename: 'Windows x86_64 (includes native binary .evtx tailer)',
-    note: 'Native x86_64 release archive with pure-Rust binary .evtx + WEF ingestion.',
+    note: 'Native x86_64 release archive that reads .evtx files and WEF.',
     code: `Invoke-WebRequest \`
   -Uri "https://github.com/surya-koritala/Hallow/releases/latest/download/hallow-windows-amd64.zip" \`
   -OutFile "hallow-windows-amd64.zip"

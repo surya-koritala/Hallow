@@ -154,7 +154,7 @@ export const SEARCH_INDEX: SearchEntry[] = [
     anchor: 'overview',
     category: 'Quickstart',
     title: '5-Second Overview & Architecture',
-    summary: '~21 MiB pure-Rust telemetry router (#![forbid(unsafe_code)], ~57 MB Distroless image) cutting SIEM bills up to 95%.',
+    summary: 'Telemetry router written in Rust (#![forbid(unsafe_code)], one binary, distroless image) cutting SIEM bills up to 95%.',
     keywords: 'rust telemetry router otlp siem parquet distroless unsafe_code binary overview',
   },
   {
@@ -190,8 +190,8 @@ export const SEARCH_INDEX: SearchEntry[] = [
     anchor: 'cribl-benchmarks',
     category: 'Cribl Migration',
     title: 'Cribl Stream vs Hallow AWS Graviton3 Benchmarks',
-    summary: '2.53M vs 186k ev/s ingest (1M-event burst, ~160 B; 13.3x faster ingest speed), 3.10s vs 74.06s CPU (23.6x less), $0.20/TB vs $2.67/TB ingest-based, ~334 MiB vs 3.52 GiB RAM.',
-    keywords: 'cribl benchmark graviton3 c7g throughput cpu ram memory cost per tb 13.3x 23.6x rowbinary',
+    summary: 'Short burst of 1M events of ~160 B, v0.15.0: 2.53M vs 186k ev/s ingest, 3.10s vs 74.06s CPU, $0.20/TB vs $2.67/TB ingest-based, ~334 MiB vs 3.52 GiB RAM.',
+    keywords: 'cribl benchmark graviton3 c7g throughput cpu ram memory cost per tb rowbinary',
   },
   {
     id: 'cribl-cfg',

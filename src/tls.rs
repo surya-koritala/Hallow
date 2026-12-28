@@ -27,6 +27,60 @@ use tokio_rustls::{TlsAcceptor, TlsConnector};
 
 const MAX_PROXY_HEADER_BYTES: usize = 16 * 1024;
 
+/// `url` for logs and the console: passwords, keys in the query and long tokens in the path, as
+/// webhooks have them, are replaced by `***`.
+pub(crate) fn without_secrets(url: &str) -> String {
+    const SECRET: [&str; 7] = ["key", "token", "secret", "sig", "pass", "auth", "code"];
+    let (scheme, rest) = url
+        .split_once("://")
+        .map_or(("", url), |(scheme, rest)| (scheme, rest));
+    let mut out = String::with_capacity(url.len());
+    if !scheme.is_empty() {
+        out.push_str(scheme);
+        out.push_str("://");
+    }
+    let (place, query) = rest
+        .split_once('?')
+        .map_or((rest, None), |(place, query)| (place, Some(query)));
+    for (i, part) in place.split('/').enumerate() {
+        if i > 0 {
+            out.push('/');
+        }
+        let has = |kind: fn(&char) -> bool| part.chars().any(|c| kind(&c));
+        if i == 0 {
+            if let Some((_, host)) = part.rsplit_once('@') {
+                out.push_str("***@");
+                out.push_str(host);
+            } else {
+                out.push_str(part);
+            }
+        } else if part.len() >= 24
+            && has(char::is_ascii_digit)
+            && has(char::is_ascii_lowercase)
+            && has(char::is_ascii_uppercase)
+        {
+            out.push_str("***");
+        } else {
+            out.push_str(part);
+        }
+    }
+    for (i, pair) in query.into_iter().flat_map(|q| q.split('&')).enumerate() {
+        out.push(if i == 0 { '?' } else { '&' });
+        match pair.split_once('=') {
+            Some((name, _))
+                if SECRET
+                    .iter()
+                    .any(|word| name.to_ascii_lowercase().contains(word)) =>
+            {
+                out.push_str(name);
+                out.push_str("=***");
+            }
+            _ => out.push_str(pair),
+        }
+    }
+    out
+}
+
 /// The body of `resp`, unless it is larger than `max` or takes longer than `wait`.
 pub(crate) async fn read_body(
     resp: Response<Incoming>,
@@ -70,7 +124,8 @@ impl fmt::Display for TlsError {
             Self::InvalidProxyUrl { url } => {
                 write!(
                     f,
-                    "invalid corporate proxy URL '{url}' (expected http://[user:pass@]host:port or \"none\")"
+                    "invalid corporate proxy URL '{}' (expected http://[user:pass@]host:port or \"none\")",
+                    without_secrets(url)
                 )
             }
         }
@@ -1291,6 +1346,35 @@ mod tests {
         rel_cli.commit(next_cli);
 
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn urls_are_shown_without_their_secrets() {
+        for (url, shown) in [
+            ("https://logs.example.com:8088/services/collector", ""),
+            ("http://ch:8123/?database=logs&query=x", ""),
+            ("nats-1:4222,nats-2:4222", ""),
+            (
+                "https://dcr.ingest.azure.com/dataCollectionRules/dcr-00000000000000000000000000000000/streams/Custom-ApplicationLogs_CL",
+                "",
+            ),
+            (
+                "https://me:pa@ss@es:9200/_bulk",
+                "https://***@es:9200/_bulk",
+            ),
+            ("me:pass@proxy:3128", "***@proxy:3128"),
+            (
+                "https://in.example.com/v1?dd-api-key=abc&host=a&X-Token=b",
+                "https://in.example.com/v1?dd-api-key=***&host=a&X-Token=***",
+            ),
+            (
+                "https://chat.example.com/services/T0/B0/aB3dE5gH7jK9mN1pQ3sT5vX7",
+                "https://chat.example.com/services/T0/B0/***",
+            ),
+        ] {
+            let want = if shown.is_empty() { url } else { shown };
+            assert_eq!(without_secrets(url), want);
+        }
     }
 
     #[test]

@@ -5,7 +5,7 @@ use crate::config::{ExportProtocol, HotExportConfig, LogLevel, ResolvedSignalExp
 use crate::destinations::{DestSignal, DestinationRouter};
 use crate::framer::encode_grpc_frame;
 use crate::obslog::{RateLimitedLog, log_event};
-use crate::tls::{HallowHttpClient, ReloadableHttpClient, TlsError};
+use crate::tls::{HallowHttpClient, ReloadableHttpClient, TlsError, without_secrets};
 use crate::wal::{DiskWal, WalMetrics};
 use crate::wire::peek_first_resource_service_name;
 use bytes::Bytes;
@@ -87,7 +87,7 @@ impl Reach {
                 LogLevel::Warn,
                 "hot_export_no_answer",
                 &[
-                    ("endpoint", endpoint),
+                    ("endpoint", &without_secrets(endpoint)),
                     (
                         "message",
                         "nothing answers at the default [hot_export] endpoint, so it gets no logs until something does; the destinations get all of them. Set enabled = false under [hot_export] if you do not use it",
@@ -652,7 +652,11 @@ fn handle_export_outcome(
         record_sent(task_metrics, job);
     } else if let Some(w) = wal.as_mut() {
         if w.append(job).is_ok() {
-            WAL_SPILL_LOG.emit(LogLevel::Warn, "wal_spilled", &[("endpoint", base_url)]);
+            WAL_SPILL_LOG.emit(
+                LogLevel::Warn,
+                "wal_spilled",
+                &[("endpoint", &without_secrets(base_url))],
+            );
         } else {
             task_metrics.failed_batches.fetch_add(1, Ordering::Relaxed);
         }
@@ -666,7 +670,7 @@ fn handle_export_outcome(
         EXPORT_FAIL_LOG.emit(
             LogLevel::Warn,
             "hot_export_failed",
-            &[("signal", sig), ("endpoint", base_url)],
+            &[("signal", sig), ("endpoint", &without_secrets(base_url))],
         );
     }
 }

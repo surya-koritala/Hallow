@@ -2635,11 +2635,11 @@ async fn send_http_destination_batch_with_auth(
             }
             Ok(Ok(resp)) => {
                 let status = resp.status();
-                let _ = read_body(resp, MAX_ANSWER_BYTES, timeout).await;
+                let answer = read_body(resp, MAX_ANSWER_BYTES, timeout).await;
                 let class = classify_http_failure_status(status);
                 if class != HttpFailureClass::Retryable || attempt >= max_retries {
                     return HttpDeliverOutcome::Failed {
-                        reason: format!("HTTP {status}"),
+                        reason: answers::refusal(status, answer.as_deref().unwrap_or_default()),
                         retries: attempt,
                         class,
                         ack_timeouts,

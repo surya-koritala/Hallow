@@ -2,7 +2,7 @@
   "$schema": "https://json-schema.org/draft/2020-12/schema",
   "$id": "https://surya-koritala.github.io/Hallow/schema/hallow-config.schema.json",
   "title": "Hallow Configuration",
-  "description": "Declarative TOML configuration schema for Hallow, the ultra-fast Rust telemetry router, tail-sampler, cardinality firewall, PII redaction engine, and lossless Zstd Parquet archiver.",
+  "description": "Declarative TOML configuration schema for Hallow, the ultra-fast Rust telemetry router, tail-sampler, cardinality firewall, PII redaction engine, and Zstd Parquet archiver.",
   "type": "object",
   "additionalProperties": false,
   "properties": {

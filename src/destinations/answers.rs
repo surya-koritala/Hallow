@@ -318,6 +318,19 @@ fn short(text: &str) -> String {
     text.trim().chars().take(MAX_REASON_CHARS).collect()
 }
 
+/// Why a server refused a request: the status and the start of its message.
+pub(crate) fn refusal(status: StatusCode, body: &[u8]) -> String {
+    // (a character has up to four bytes)
+    let start = &body[..body.len().min(4 * MAX_REASON_CHARS)];
+    let text = String::from_utf8_lossy(start);
+    let message = short(&text.split_whitespace().collect::<Vec<_>>().join(" "));
+    if message.is_empty() {
+        format!("HTTP {status}")
+    } else {
+        format!("HTTP {status}: {message}")
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -330,6 +343,17 @@ mod tests {
             ..
         } = not_taken(kind, body.as_bytes(), rows);
         (again, refused, unnamed)
+    }
+
+    #[test]
+    fn a_refusal_carries_the_message_of_the_server() {
+        let of = |body: &str| refusal(StatusCode::BAD_REQUEST, body.as_bytes());
+        assert_eq!(of(""), "HTTP 400 Bad Request");
+        assert_eq!(
+            of("{\n  \"error\": \"no such index\"\n}\n"),
+            r#"HTTP 400 Bad Request: { "error": "no such index" }"#
+        );
+        assert_eq!(of(&"é".repeat(5000)).chars().count(), 222);
     }
 
     #[test]

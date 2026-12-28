@@ -297,7 +297,7 @@ export function App() {
 
           <footer class="doc-footer">
             <div>
-              <strong>Hallow</strong> · Pure-Rust Telemetry Router (<code>#![forbid(unsafe_code)]</code>)
+              <strong>Hallow</strong> · Telemetry router written in Rust (<code>#![forbid(unsafe_code)]</code>)
             </div>
             <div class="footer-links">
               <a href={REPO_URL} target="_blank" rel="noreferrer">

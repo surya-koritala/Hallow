@@ -22,7 +22,7 @@ http_addr = "0.0.0.0:4318"
 `)}
 `}if(g.id==="src_k8s_events"){const _e=["# Kubernetes EventList API Collector (FIFO Dedup)","[sources.k8s_events]","enabled = true",`api_url = "${z}"`,`poll_interval_ms = ${Math.max(500,Math.round(p2()||5e3))}`,`service = "${Z}"`];return K().trim()&&_e.push(`namespace = "${K().trim()}"`),Me&&_e.push(`bearer_token_env = "${Me}"`),Ae&&_e.push("","[sources.k8s_events.tls]",`proxy_url = "${Ae}"`),`${_e.join(`
 `)}
-`}if(g.id==="src_cloudwatch_logs"){const _e=["# AWS CloudWatch Logs Pull Source (Pure-Rust SigV4 FilterLogEvents)","[sources.cloudwatch_logs]","enabled = true",`log_group_name = "${K().trim()||"/aws/lambda/checkout"}"`,`region = "${$2||"us-east-1"}"`,`poll_interval_ms = ${Math.max(50,Math.round(p2()||2e3))}`,`default_service = "${Z}"`];return Fe().trim()&&_e.push(`endpoint = "${Fe().trim()}"`),Me&&_e.push(`secret_access_key_env = "${Me}"`),Ae&&_e.push("","[sources.cloudwatch_logs.tls]",`proxy_url = "${Ae}"`),`${_e.join(`
+`}if(g.id==="src_cloudwatch_logs"){const _e=["# AWS CloudWatch Logs Pull Source (SigV4 FilterLogEvents)","[sources.cloudwatch_logs]","enabled = true",`log_group_name = "${K().trim()||"/aws/lambda/checkout"}"`,`region = "${$2||"us-east-1"}"`,`poll_interval_ms = ${Math.max(50,Math.round(p2()||2e3))}`,`default_service = "${Z}"`];return Fe().trim()&&_e.push(`endpoint = "${Fe().trim()}"`),Me&&_e.push(`secret_access_key_env = "${Me}"`),Ae&&_e.push("","[sources.cloudwatch_logs.tls]",`proxy_url = "${Ae}"`),`${_e.join(`
 `)}
 `}if(g.id==="src_unix_socket")return`# Local Unix Domain Socket Listener (${Pt().toUpperCase()})
 [sources.unix_socket]
@@ -53,7 +53,7 @@ datadog_api_key_env = "${Me}"`:""}
 enabled = true
 addr = "${z}"
 default_service = "${Z}"
-`;if(g.id==="src_kinesis"){const _e=["# AWS Kinesis Data Streams Consumer (Pure-Rust SigV4)","[sources.kinesis]","enabled = true",`stream_name = "${K().trim()||"app-telemetry"}"`,`region = "${$2||"us-east-1"}"`,`endpoint = "${z}"`,`default_service = "${Z}"`];return Me&&_e.push(`secret_access_key_env = "${Me}"`),Ae&&_e.push("","[sources.kinesis.tls]",`proxy_url = "${Ae}"`),`${_e.join(`
+`;if(g.id==="src_kinesis"){const _e=["# AWS Kinesis Data Streams Consumer (SigV4)","[sources.kinesis]","enabled = true",`stream_name = "${K().trim()||"app-telemetry"}"`,`region = "${$2||"us-east-1"}"`,`endpoint = "${z}"`,`default_service = "${Z}"`];return Me&&_e.push(`secret_access_key_env = "${Me}"`),Ae&&_e.push("","[sources.kinesis.tls]",`proxy_url = "${Ae}"`),`${_e.join(`
 `)}
 `}if(g.id==="src_pubsub"){const _e=["# Google Cloud Pub/Sub Pull Consumer","[sources.pubsub]","enabled = true",`subscription = "${K().trim()||"projects/my-proj/subscriptions/hallow-sub"}"`,`endpoint = "${z}"`,`default_service = "${Z}"`];return Me&&_e.push(`bearer_token_env = "${Me}"`),Ae&&_e.push("","[sources.pubsub.tls]",`proxy_url = "${Ae}"`),`${_e.join(`
 `)}

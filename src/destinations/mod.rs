@@ -854,10 +854,10 @@ impl DestinationConfig {
             _ => String::new(),
         };
         DestinationMeta {
-            endpoint,
+            endpoint: crate::tls::without_secrets(&endpoint),
             resource,
             compression: self.compression.clone(),
-            dlq_uri: self.dlq_uri.clone(),
+            dlq_uri: crate::tls::without_secrets(&self.dlq_uri),
             auth_mode: self.auth_mode.clone(),
         }
     }

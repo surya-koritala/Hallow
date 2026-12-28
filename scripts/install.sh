@@ -3,7 +3,7 @@ set -eu
 
 # Hallow prebuilt binary installer with SHA-256 verification.
 # Usage:
-#   curl -fsSL https://raw.githubusercontent.com/surya-koritala/Hallow/main/scripts/install.sh | sh
+#   curl -fsSL https://hallow.to/install.sh | sh
 #   VERSION=v0.11.0 INSTALL_DIR="$HOME/.local/bin" sh scripts/install.sh
 
 REPO="surya-koritala/Hallow"
