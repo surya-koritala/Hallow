@@ -5,8 +5,8 @@ use crate::arena::{ArenaStats, KeptSpan, TraceArena, hash_trace_id};
 use crate::cardinality::CardinalityFirewall;
 use crate::cluster::{ClusterMetrics, FORWARDED_HEADER, PeerMesh, PeerMeshTasks, RouteDecision};
 use crate::cold::{
-    ColdTapHandle, ColdTapMetrics, LogArchive, spawn_cold_tap_with_pii,
-    spawn_cold_tap_with_store_and_pii,
+    ColdTapHandle, ColdTapMetrics, ColdTapReservation, ColdWire, LogArchive,
+    spawn_cold_tap_with_pii, spawn_cold_tap_with_store_and_pii,
 };
 use crate::config::{
     ArenaConfig, ByteSize, HallowConfig, LogLevel, LogsConfig, RedMetricsConfig, SamplingConfig,
@@ -216,6 +216,32 @@ struct LogShardBatch {
 thread_local! {
     static TRACE_SHARD_SCRATCH: RefCell<Vec<(u8, IndexedSpan)>> =
         RefCell::new(Vec::with_capacity(512));
+    static OTLP_PII_CACHE: RefCell<Option<(Arc<PiiFirewall>, PiiCache)>> =
+        const { RefCell::new(None) };
+}
+
+/// OTLP traces or metrics with everything personal masked, if `[pii]` is on.
+fn mask_otlp(pii: &Arc<PiiFirewall>, kind: ExportKind, payload: Bytes) -> Bytes {
+    if !pii.is_enabled() {
+        return payload;
+    }
+    let masked = OTLP_PII_CACHE.with_borrow_mut(|held| {
+        let (_, cache) = match held {
+            Some(held) if Arc::ptr_eq(&held.0, pii) => held,
+            _ => held.insert((Arc::clone(pii), pii.new_cache())),
+        };
+        let masked = match kind {
+            ExportKind::Traces => pii.redact_otlp_traces_cached(&payload, cache),
+            ExportKind::Metrics => pii.redact_otlp_metrics_cached(&payload, cache),
+            // (logs are masked after the last step of their pipelines)
+            ExportKind::Logs | ExportKind::EncodedLogs => return None,
+        };
+        match masked {
+            Cow::Owned(masked) => Some(Bytes::from(masked)),
+            Cow::Borrowed(_) => None,
+        }
+    });
+    masked.unwrap_or(payload)
 }
 
 #[inline]
@@ -262,12 +288,44 @@ struct TraceIngestRouter {
     byte_budget: Arc<Semaphore>,
     exporter: HotExporterHandle,
     cold_tap: Option<ColdTapHandle>,
+    transform_rx: watch::Receiver<Arc<LiveTransformSnapshot>>,
     metrics: Arc<RuntimeMetrics>,
 }
 
 impl TraceIngestRouter {
-    #[allow(clippy::too_many_lines)]
+    /// The traces for everything but the archive, and those for the archive. They are masked once,
+    /// here, so no destination, sampling rule or span metric gets them as they came.
+    fn mask(&self, payload: Bytes) -> (Bytes, Option<ColdWire>) {
+        let pii = Arc::clone(&self.transform_rx.borrow().pii);
+        let masked = mask_otlp(&pii, ExportKind::Traces, payload.clone());
+        let archived = self.cold_tap.as_ref().map(|cold| {
+            if cold.is_raw() {
+                payload.into()
+            } else {
+                ColdWire {
+                    bytes: masked.clone(),
+                    is_masked: pii.is_enabled(),
+                }
+            }
+        });
+        (masked, archived)
+    }
+
     fn try_send(&self, payload: Bytes) -> bool {
+        // (nothing is masked in vain while there is no room, because senders try again)
+        let has_room = self.shards.is_empty()
+            || (self.byte_budget.available_permits() >= payload.len()
+                && self.shards.iter().any(|shard| shard.capacity() > 0));
+        if !has_room {
+            return false;
+        }
+        let (payload, archived) = self.mask(payload);
+        self.send(payload, archived)
+    }
+
+    #[allow(clippy::too_many_lines)]
+    fn send(&self, payload: Bytes, archived: Option<ColdWire>) -> bool {
+        let archived_len = archived.as_ref().map_or(0, |wire| wire.bytes.len());
         let n = self.shards.len();
         if n == 0 {
             // Edge / arena-disabled pass-through mode: reserve cold before hot commit in block mode
@@ -275,15 +333,10 @@ impl TraceIngestRouter {
             let cold_res = if let Some(ref cold) = self.cold_tap
                 && cold.is_blocking()
             {
-                let Some(res) = cold.try_reserve_traces(payload.len()) else {
+                let Some(res) = cold.try_reserve_traces(archived_len) else {
                     return false;
                 };
                 Some(res)
-            } else {
-                None
-            };
-            let cold_clone = if self.cold_tap.is_some() {
-                Some(payload.clone())
             } else {
                 None
             };
@@ -295,13 +348,7 @@ impl TraceIngestRouter {
                 drop(cold_res);
                 return false;
             }
-            if let Some(res) = cold_res {
-                if let Some(b) = cold_clone {
-                    res.commit(b);
-                }
-            } else if let (Some(cold), Some(b)) = (&self.cold_tap, cold_clone) {
-                let _ = cold.try_enqueue(b);
-            }
+            self.archive(cold_res, archived);
             return true;
         }
         let cost = u32::try_from(payload.len().max(1)).unwrap_or(u32::MAX);
@@ -315,18 +362,14 @@ impl TraceIngestRouter {
             let cold_res = if let Some(ref cold) = self.cold_tap
                 && cold.is_blocking()
             {
-                let Some(res) = cold.try_reserve_traces(payload.len()) else {
+                let Some(res) = cold.try_reserve_traces(archived_len) else {
                     return false;
                 };
                 Some(res)
             } else {
                 None
             };
-            if let Some(res) = cold_res {
-                res.commit(payload.clone());
-            } else if let Some(ref cold) = self.cold_tap {
-                let _ = cold.try_enqueue(payload.clone());
-            }
+            self.archive(cold_res, archived);
             slot.send(TraceShardBatch::Raw {
                 payload,
                 _permit: permit,
@@ -363,14 +406,15 @@ impl TraceIngestRouter {
                 if scan_res.is_ok()
                     && let Some(ref cold) = self.cold_tap
                 {
-                    if cold.is_blocking() {
-                        let Some(res) = cold.try_reserve_traces(payload.len()) else {
+                    let cold_res = if cold.is_blocking() {
+                        let Some(res) = cold.try_reserve_traces(archived_len) else {
                             return false;
                         };
-                        res.commit(payload);
+                        Some(res)
                     } else {
-                        let _ = cold.try_enqueue(payload);
-                    }
+                        None
+                    };
+                    self.archive(cold_res, archived);
                 }
                 return true;
             }
@@ -384,18 +428,14 @@ impl TraceIngestRouter {
                 let cold_res = if let Some(ref cold) = self.cold_tap
                     && cold.is_blocking()
                 {
-                    let Some(res) = cold.try_reserve_traces(payload.len()) else {
+                    let Some(res) = cold.try_reserve_traces(archived_len) else {
                         return false;
                     };
                     Some(res)
                 } else {
                     None
                 };
-                if let Some(res) = cold_res {
-                    res.commit(payload.clone());
-                } else if let Some(ref cold) = self.cold_tap {
-                    let _ = cold.try_enqueue(payload.clone());
-                }
+                self.archive(cold_res, archived);
                 slot.send(TraceShardBatch::Raw {
                     payload,
                     _permit: permit,
@@ -418,7 +458,7 @@ impl TraceIngestRouter {
             let cold_res = if let Some(ref cold) = self.cold_tap
                 && cold.is_blocking()
             {
-                let Some(res) = cold.try_reserve_traces(payload.len()) else {
+                let Some(res) = cold.try_reserve_traces(archived_len) else {
                     scratch.clear();
                     return false;
                 };
@@ -431,11 +471,7 @@ impl TraceIngestRouter {
             let (flat_arc, starts, cursors) = counting_sort_spans(&scratch, &counts, n);
             scratch.clear();
 
-            if let Some(res) = cold_res {
-                res.commit(payload.clone());
-            } else if let Some(ref cold) = self.cold_tap {
-                let _ = cold.try_enqueue(payload.clone());
-            }
+            self.archive(cold_res, archived);
             let shared_permit = Arc::new(permit);
             for (idx, slot) in reserved {
                 slot.send(TraceShardBatch::Indexed {
@@ -448,6 +484,17 @@ impl TraceIngestRouter {
             }
             true
         })
+    }
+
+    /// Hand `archived` to the archive, in the room that was reserved for it if there is any.
+    fn archive(&self, reserved: Option<ColdTapReservation>, archived: Option<ColdWire>) {
+        match (reserved, &self.cold_tap, archived) {
+            (Some(room), _, Some(wire)) => room.commit_wire(wire),
+            (None, Some(cold), Some(wire)) => {
+                let _ = cold.try_enqueue_wire(wire);
+            }
+            _ => {}
+        }
     }
 }
 
@@ -1574,8 +1621,8 @@ fn dispatch_metrics_with_cold(
     let epoch_ns = unix_now_ns();
     let now_ms = epoch_ns / 1_000_000;
     let now_secs = epoch_ns / 1_000_000_000;
+    let snap = Arc::clone(&transform_rx.borrow());
     let transformed = {
-        let snap = transform_rx.borrow();
         match snap
             .metric_transforms
             .process_otlp_metrics(&payload, now_ms)
@@ -1608,6 +1655,8 @@ fn dispatch_metrics_with_cold(
             }
         }
     };
+    // (the archive masks what came in by itself)
+    let transformed = mask_otlp(&snap.pii, ExportKind::Metrics, transformed);
     let forwarded = match cardinality.process_otlp_metrics(&transformed, now_secs) {
         Ok(Cow::Borrowed(_)) => transformed,
         Ok(Cow::Owned(rewritten)) => Bytes::from(rewritten),
@@ -1920,6 +1969,7 @@ fn init_ingest_routers(
     shard_count: usize,
     exporter: &HotExporterHandle,
     cold_tap: Option<ColdTapHandle>,
+    transform_rx: &watch::Receiver<Arc<LiveTransformSnapshot>>,
     metrics: &Arc<RuntimeMetrics>,
 ) -> (
     TraceIngestRouter,
@@ -1952,6 +2002,7 @@ fn init_ingest_routers(
         byte_budget: trace_budget,
         exporter: exporter.clone(),
         cold_tap: cold_tap.clone(),
+        transform_rx: transform_rx.clone(),
         metrics: Arc::clone(metrics),
     };
     let log_ingest_tx = LogIngestRouter {
@@ -2461,6 +2512,7 @@ async fn start_with_config_path_inner(
         shard_count,
         &exporter_handle,
         cold_handle.clone(),
+        &transform_rx,
         &metrics,
     );
     let (shutdown_tx, shutdown_rx) = watch::channel(false);
@@ -5320,6 +5372,10 @@ mod tests {
             byte_budget: Arc::new(Semaphore::new(1024)),
             exporter: exp_handle,
             cold_tap: None,
+            transform_rx: watch::channel(
+                LiveTransformSnapshot::build(&HallowConfig::default()).unwrap(),
+            )
+            .1,
             metrics: Arc::new(RuntimeMetrics::with_shards(1)),
         };
 

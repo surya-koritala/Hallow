@@ -15,7 +15,7 @@
   <a href="LICENSE"><img src="https://img.shields.io/badge/license-free_under_%24100M_revenue-blue.svg" alt="License: free under $100M revenue" /></a>
   <img src="https://img.shields.io/badge/rust-1.97%2B-orange.svg" alt="Rust 1.97+" />
   <img src="https://img.shields.io/badge/unsafe-forbidden-brightgreen.svg" alt="#![forbid(unsafe_code)]" />
-  <a href="https://github.com/surya-koritala/Hallow/releases"><img src="https://img.shields.io/badge/release-v0.28.0-111111.svg" alt="v0.28.0" /></a>
+  <a href="https://github.com/surya-koritala/Hallow/releases"><img src="https://img.shields.io/badge/release-v0.28.1-111111.svg" alt="v0.28.1" /></a>
 </p>
 
 ---
@@ -105,7 +105,7 @@ hallow leader --bind 0.0.0.0:9095 --ha-store-uri s3://your-bucket/hallow-ha
 ./scripts/demo_real_jaeger.sh
 
 # Helm umbrella stack (Workers + HA Leader + HPA + ServiceMonitor)
-helm install hallow oci://ghcr.io/surya-koritala/charts/hallow --version 0.28.0 \
+helm install hallow oci://ghcr.io/surya-koritala/charts/hallow --version 0.28.1 \
   --set config.hotExport.endpoint=http://tempo:4317 \
   --set config.coldTap.enabled=true \
   --set config.coldTap.destination=s3://your-bucket/hallow

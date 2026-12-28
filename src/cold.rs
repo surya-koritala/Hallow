@@ -1714,6 +1714,22 @@ struct ColdBatchJob {
     _permit: Option<OwnedSemaphorePermit>,
 }
 
+/// An OTLP message for the archive, and whether it is masked already.
+#[derive(Debug, Clone)]
+pub(crate) struct ColdWire {
+    pub(crate) bytes: Bytes,
+    pub(crate) is_masked: bool,
+}
+
+impl From<Bytes> for ColdWire {
+    fn from(bytes: Bytes) -> Self {
+        Self {
+            bytes,
+            is_masked: false,
+        }
+    }
+}
+
 /// Cancel-safe two-phase reservation for atomic hot+cold admission.
 ///
 /// Dropping a reservation without calling [`Self::commit`] releases both queue slot and byte
@@ -1735,11 +1751,16 @@ impl fmt::Debug for ColdTapReservation {
 impl ColdTapReservation {
     /// Commit `wire_bytes` into the reserved cold-tap queue slot (infallible).
     pub fn commit(self, wire_bytes: Bytes) {
+        self.commit_wire(wire_bytes.into());
+    }
+
+    /// [`Self::commit`] for a message that may be masked already.
+    pub(crate) fn commit_wire(self, wire: ColdWire) {
         self.slot.send(ColdBatchJob {
             kind: self.kind,
-            wire_bytes,
+            wire_bytes: wire.bytes,
             count: None,
-            is_masked: false,
+            is_masked: wire.is_masked,
             _permit: Some(self.byte_permit),
         });
     }
@@ -1878,6 +1899,11 @@ impl ColdTapHandle {
         self.full_policy
     }
 
+    /// Whether the archive wants telemetry that is not masked.
+    pub(crate) const fn is_raw(&self) -> bool {
+        self.archive_raw
+    }
+
     /// Reserve both channel slot and byte budget for an OTLP traces batch without counting a drop
     /// on saturation (used by ingress in `on_backpressure = "block"` mode to push back cleanly).
     pub fn try_reserve_traces(&self, payload_len: usize) -> Option<ColdTapReservation> {
@@ -1919,24 +1945,29 @@ impl ColdTapHandle {
     /// Non-blocking enqueue for OTLP traces archival; if saturated, counts both the dropped batch
     /// and exact dropped events and emits a rate-limited error log.
     pub fn try_enqueue(&self, wire_bytes: Bytes) -> bool {
-        self.try_enqueue_kind(ColdSignalKind::Traces, wire_bytes)
+        self.try_enqueue_kind(ColdSignalKind::Traces, wire_bytes.into())
+    }
+
+    /// [`Self::try_enqueue`] for traces that may be masked already.
+    pub(crate) fn try_enqueue_wire(&self, wire: ColdWire) -> bool {
+        self.try_enqueue_kind(ColdSignalKind::Traces, wire)
     }
 
     /// Non-blocking enqueue for OTLP logs archival; if saturated, counts both the dropped batch
     /// and exact dropped events and emits a rate-limited error log.
     pub fn try_enqueue_logs(&self, wire_bytes: Bytes) -> bool {
-        self.try_enqueue_kind(ColdSignalKind::Logs, wire_bytes)
+        self.try_enqueue_kind(ColdSignalKind::Logs, wire_bytes.into())
     }
 
     /// Non-blocking enqueue for OTLP metrics archival; if saturated, counts both the dropped batch
     /// and exact dropped events and emits a rate-limited error log.
     pub fn try_enqueue_metrics(&self, payload: Bytes) -> bool {
-        self.try_enqueue_kind(ColdSignalKind::Metrics, payload)
+        self.try_enqueue_kind(ColdSignalKind::Metrics, payload.into())
     }
 
-    fn try_enqueue_kind(&self, kind: ColdSignalKind, wire_bytes: Bytes) -> bool {
-        if let Some(res) = self.try_reserve_kind(kind, wire_bytes.len()) {
-            res.commit(wire_bytes);
+    fn try_enqueue_kind(&self, kind: ColdSignalKind, wire: ColdWire) -> bool {
+        if let Some(res) = self.try_reserve_kind(kind, wire.bytes.len()) {
+            res.commit_wire(wire);
             true
         } else {
             let reason = if self.spool_full.load(Ordering::Acquire) {
@@ -1944,7 +1975,7 @@ impl ColdTapHandle {
             } else {
                 "queue_saturated"
             };
-            let ev = count_cold_wire_events(kind, &wire_bytes);
+            let ev = count_cold_wire_events(kind, &wire.bytes);
             record_cold_drop(&self.metrics, kind, ev, true, reason);
             false
         }
