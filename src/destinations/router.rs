@@ -489,6 +489,19 @@ struct DestJob {
     signal: DestSignal,
     items: Vec<BatchItem>,
     permits: Vec<OwnedSemaphorePermit>,
+    refused: Refused,
+}
+
+/// How often a batch failed, see [`Waiting`].
+#[derive(Debug, Default, Clone, Copy)]
+struct Refused {
+    tries: u32,
+    /// Failures after which the destination took another batch, so the cause is the batch.
+    alone: u32,
+    /// [`Waiting::delivered`] at the last failure.
+    delivered: u64,
+    /// Not sent again before this.
+    until: Option<Instant>,
 }
 
 impl DestJob {
@@ -502,6 +515,7 @@ impl DestJob {
             signal,
             items: vec![BatchItem { payload, batch_uid }],
             permits: vec![permit],
+            refused: Refused::default(),
         }
     }
 
@@ -551,6 +565,7 @@ impl OpenBatch {
             signal: self.signal,
             items: self.items,
             permits: self.permits,
+            refused: Refused::default(),
         }
     }
 }
@@ -1655,8 +1670,9 @@ impl DestinationRouter {
                     )
                 }),
                 RoutePoolMode::Failover => {
-                    !route.targets.is_empty()
-                        && route.targets.iter().all(|&i| {
+                    let mut targets = self.accepting(&route.targets, signal).peekable();
+                    targets.peek().is_some()
+                        && targets.all(|i| {
                             self.workers[i].rt.would_reject_wal_full(
                                 signal,
                                 payload_bytes,
@@ -1675,12 +1691,38 @@ impl DestinationRouter {
         false
     }
 
-    /// The targets of a failover route in their order, without those that are down now. All of them
-    /// when every one is down.
-    fn failover_order<'a>(&'a self, route: &'a CompiledRoute) -> impl Iterator<Item = usize> + 'a {
+    /// Those of `targets` that take `signal`.
+    fn accepting<'a>(
+        &'a self,
+        targets: &'a [usize],
+        signal: DestSignal,
+    ) -> impl Iterator<Item = usize> + 'a {
+        targets
+            .iter()
+            .copied()
+            .filter(move |&idx| self.workers[idx].rt.cfg.accepts_signal(signal))
+    }
+
+    /// The next target of a weighted route. Targets that do not take `signal` get no turn.
+    fn weighted_target(&self, route: &CompiledRoute, signal: DestSignal) -> Option<usize> {
+        let turns = self.accepting(&route.weighted_ring, signal).count();
+        let turn = route
+            .cursor
+            .fetch_add(1, Ordering::Relaxed)
+            .checked_rem(turns)?;
+        self.accepting(&route.weighted_ring, signal).nth(turn)
+    }
+
+    /// The targets of a failover route that take `signal`, in their order, without those that are
+    /// down now. All of them when every one is down.
+    fn failover_order<'a>(
+        &'a self,
+        route: &'a CompiledRoute,
+        signal: DestSignal,
+    ) -> impl Iterator<Item = usize> + 'a {
         let is_up = |idx: usize| self.workers[idx].rt.circuit_breaker.can_attempt();
-        let any_up = route.targets.iter().any(|&idx| is_up(idx));
-        route.targets.iter().copied().filter(move |&idx| {
+        let any_up = self.accepting(&route.targets, signal).any(is_up);
+        self.accepting(&route.targets, signal).filter(move |&idx| {
             let up = !any_up || is_up(idx);
             if !up {
                 self.workers[idx]
@@ -1724,15 +1766,12 @@ impl DestinationRouter {
                     }
                 }
                 RoutePoolMode::Weighted => {
-                    if !route.weighted_ring.is_empty() {
-                        let slot = route.cursor.fetch_add(1, Ordering::Relaxed)
-                            % route.weighted_ring.len();
-                        let idx = route.weighted_ring[slot];
+                    if let Some(idx) = self.weighted_target(route, signal) {
                         let _ = self.workers[idx].try_enqueue(signal, payload);
                     }
                 }
                 RoutePoolMode::Failover => {
-                    for idx in self.failover_order(route) {
+                    for idx in self.failover_order(route, signal) {
                         if self.workers[idx].try_enqueue(signal, payload) {
                             break;
                         }
@@ -1791,17 +1830,14 @@ impl DestinationRouter {
                     }
                 }
                 RoutePoolMode::Weighted => {
-                    if !route.weighted_ring.is_empty() {
-                        let slot = route.cursor.fetch_add(1, Ordering::Relaxed)
-                            % route.weighted_ring.len();
-                        let idx = route.weighted_ring[slot];
+                    if let Some(idx) = self.weighted_target(route, signal) {
                         let _ = self.workers[idx]
                             .enqueue_backpressured(signal, payload)
                             .await;
                     }
                 }
                 RoutePoolMode::Failover => {
-                    for idx in self.failover_order(route) {
+                    for idx in self.failover_order(route, signal) {
                         if self.workers[idx]
                             .enqueue_backpressured(signal, payload)
                             .await
@@ -2084,6 +2120,8 @@ struct Waiting {
     /// Failed batches that are sent again when the destination is back, see
     /// [`DestRuntime::waits_in_memory`]. They keep their share of `max_queue_bytes`.
     again: VecDeque<DestJob>,
+    /// Batches that the destination took.
+    delivered: u64,
     /// A shutdown has begun: nothing is kept for later.
     stopping: bool,
 }
@@ -2110,6 +2148,34 @@ impl Waiting {
         self.again.push_back(job);
         Ok(())
     }
+
+    /// Count a failed try of `job`. If the destination took others since the last one, the next try
+    /// is 2 to 64 seconds later.
+    fn count_failure(&self, job: &mut DestJob) {
+        let refused = &mut job.refused;
+        if refused.tries > 0 && self.delivered != refused.delivered {
+            refused.alone += 1;
+            refused.until = Some(Instant::now() + Duration::from_secs(1 << refused.alone.min(6)));
+        }
+        refused.tries += 1;
+        refused.delivered = self.delivered;
+    }
+
+    /// Whether new batches are taken. When all that wait here failed twice, one new batch shows
+    /// whether the destination or a batch is the cause.
+    fn lets_more_in(&self, concurrency: usize) -> bool {
+        self.again.len() <= concurrency && self.again.iter().all(|job| job.refused.tries > 1)
+    }
+
+    /// The batch to send again now, the one with the fewest tries first. While others are on their
+    /// way (`busy`), only one that failed alone.
+    fn next_again(&self, busy: bool) -> Option<usize> {
+        let now = Instant::now();
+        let due = |r: &Refused| r.until.is_none_or(|t| t <= now) && (!busy || r.alone > 0);
+        (0..self.again.len())
+            .filter(|&i| self.stopping || due(&self.again[i].refused))
+            .min_by_key(|&i| self.again[i].refused.tries)
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -2130,6 +2196,7 @@ async fn try_failover_delivery(
     if !dest.cfg.failover_to.trim().is_empty()
         && let Some(&b_idx) = name_to_idx.get(dest.cfg.failover_to.trim())
         && b_idx != idx
+        && runtimes[b_idx].cfg.accepts_signal(signal)
     {
         dest.metrics.failovers.fetch_add(1, Ordering::Relaxed);
         let backup = &runtimes[b_idx];
@@ -2164,7 +2231,7 @@ fn spawn_delivery_task(
         let _c_permit = permit;
         let dest = &runtimes[idx];
         let signal = job.signal;
-        let permits = job.permits;
+        let (permits, refused) = (job.permits, job.refused);
         let mut stack: Vec<Vec<BatchItem>> = vec![job.items];
 
         while let Some(mut chunk) = stack.pop() {
@@ -2219,6 +2286,7 @@ fn spawn_delivery_task(
                             signal,
                             items: remaining,
                             permits,
+                            refused,
                         },
                         reason: err.reason,
                         class: err.class,
@@ -2376,13 +2444,17 @@ fn spill_items_or_defer(
 
 async fn handle_delivery_outcome(
     dest: &DestRuntime,
-    outcome: DeliveryOutcome,
+    mut outcome: DeliveryOutcome,
     waiting: &mut Waiting,
     dlq_seq: &AtomicU64,
 ) {
+    if let DeliveryOutcome::Failed { job, .. } = &mut outcome {
+        waiting.count_failure(job);
+    }
     match outcome {
         DeliveryOutcome::Delivered => {
             dest.circuit_breaker.record_success(&dest.metrics);
+            waiting.delivered += 1;
         }
         DeliveryOutcome::FailedOver => {
             dest.circuit_breaker.record_failure(&dest.metrics);
@@ -2838,13 +2910,14 @@ async fn send_again(
 ) {
     let circuit = &runtimes[idx].circuit_breaker;
     let conc = runtimes[idx].cfg.concurrency.clamp(1, 64);
-    while !waiting.again.is_empty()
+    let busy = !in_flight.is_empty();
+    while let Some(next) = waiting.next_again(busy)
         && (waiting.stopping || (in_flight.len() < conc && circuit.allow_request()))
     {
         let Ok(permit) = Arc::clone(sem).acquire_owned().await else {
             return;
         };
-        let Some(job) = waiting.again.pop_front() else {
+        let Some(job) = waiting.again.remove(next) else {
             return;
         };
         in_flight.push_back(spawn_delivery_task(
@@ -3138,9 +3211,22 @@ async fn run_destination_worker(
             && in_flight.len() < conc
             && !hold_rx_for_order
             && waiting.spill.is_empty()
-            && waiting.again.is_empty()
+            && waiting.lets_more_in(conc)
             && !dest.wal_full.load(Ordering::Acquire);
-        let can_send_again = !shutting_down && in_flight.is_empty() && !waiting.again.is_empty();
+        let can_send_again = !shutting_down && in_flight.len() < conc && !waiting.again.is_empty();
+        if can_send_again && waiting.next_again(true).is_some() {
+            // Under full load the timer below would never get to it.
+            send_again(
+                idx,
+                &mut waiting,
+                &sem,
+                &mut in_flight,
+                &runtimes,
+                &name_to_idx,
+                &dlq_seq,
+            )
+            .await;
+        }
         let can_drain_wal = !shutting_down
             && in_flight.is_empty()
             && open_batch.is_none()
@@ -3203,6 +3289,8 @@ async fn run_destination_worker(
                         &mut shutdown_rx,
                     )
                     .await;
+                    waiting.stopping = true;
+                    send_again(idx, &mut waiting, &sem, &mut in_flight, &runtimes, &name_to_idx, &dlq_seq).await;
                     rx_closed = true;
                     continue;
                 };
@@ -5420,6 +5508,182 @@ mod tests {
         server.abort();
         // The first batch had one more try at the shutdown.
         assert_eq!(first.dropped_events.load(Ordering::Relaxed), 1);
+    }
+
+    #[tokio::test]
+    async fn a_batch_never_goes_to_a_target_that_does_not_take_its_kind() {
+        // Traces: only the collector takes them.
+        for (pool_mode, targets, failover_to) in [
+            ("failover", &["collector", "logs_only"][..], ""),
+            ("failover", &["logs_only", "collector"], ""),
+            ("weighted", &["logs_only", "collector"], ""),
+            ("fanout", &["collector"], "logs_only"),
+        ] {
+            let case = format!("{pool_mode} {targets:?} failover_to={failover_to}");
+            let (addr, down, hits, server) = spawn_toggle_receiver().await;
+            let (logs_addr, _, logs_hits, logs_server) = spawn_toggle_receiver().await;
+            down.store(true, Ordering::Relaxed);
+            let dest = |name: &str, kind, addr: std::net::SocketAddr, failover_to: &str| {
+                DestinationConfig {
+                    name: name.to_owned(),
+                    kind,
+                    endpoint: format!("http://{addr}"),
+                    failover_to: failover_to.to_owned(),
+                    max_retries: 0,
+                    batch_max_rows: 1,
+                    circuit_breaker_failures: 1,
+                    circuit_breaker_cooldown_ms: 100,
+                    ..Default::default()
+                }
+            };
+            let router = DestinationRouter::spawn(&DestinationsConfig {
+                enabled: true,
+                destinations: vec![
+                    dest("collector", DestinationKind::OtlpHttp, addr, failover_to),
+                    dest("logs_only", DestinationKind::Webhook, logs_addr, ""),
+                ],
+                routes: vec![DestinationRouteConfig {
+                    name: "pool".to_owned(),
+                    targets: targets.iter().map(|t| (*t).to_owned()).collect(),
+                    pool_mode: pool_mode.to_owned(),
+                    ..Default::default()
+                }],
+            })
+            .unwrap();
+            let trace = Bytes::from_static(b"\x0a\x02t1");
+            for _ in 0..4 {
+                router
+                    .dispatch_backpressured(DestSignal::Traces, "svc", &trace)
+                    .await;
+                tokio::time::sleep(Duration::from_millis(30)).await;
+            }
+            assert_eq!(hits.load(Ordering::Relaxed), 0, "{case}");
+            down.store(false, Ordering::Relaxed);
+            for _ in 0..500 {
+                if hits.load(Ordering::Relaxed) == 4 {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+            assert_eq!(hits.load(Ordering::Relaxed), 4, "{case}");
+            assert_eq!(logs_hits.load(Ordering::Relaxed), 0, "{case}");
+            router.shutdown().await;
+            server.abort();
+            logs_server.abort();
+        }
+    }
+
+    /// Answers 500 to every request with `bad` in it while `refuses` is set, and keeps the numbers
+    /// of the logs that it took.
+    async fn spawn_picky_receiver() -> (
+        std::net::SocketAddr,
+        Arc<AtomicBool>,
+        Arc<Mutex<Vec<u64>>>,
+        JoinHandle<()>,
+    ) {
+        use http_body_util::BodyExt;
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let refuses = Arc::new(AtomicBool::new(true));
+        let got = Arc::new(Mutex::new(Vec::new()));
+        let (r, g) = (Arc::clone(&refuses), Arc::clone(&got));
+        let task = tokio::spawn(async move {
+            while let Ok((stream, _)) = listener.accept().await {
+                let (r, g) = (Arc::clone(&r), Arc::clone(&g));
+                tokio::spawn(async move {
+                    let svc = service_fn(move |req: Request<Incoming>| {
+                        let (r, g) = (Arc::clone(&r), Arc::clone(&g));
+                        async move {
+                            let body = req.into_body().collect().await.unwrap().to_bytes();
+                            let text = String::from_utf8_lossy(&body).into_owned();
+                            let mut resp = Response::new(Full::new(Bytes::new()));
+                            if r.load(Ordering::Relaxed) && text.contains("bad") {
+                                *resp.status_mut() = StatusCode::INTERNAL_SERVER_ERROR;
+                            } else {
+                                g.lock()
+                                    .unwrap()
+                                    .extend(text.split("log-").skip(1).filter_map(|rest| {
+                                        rest.split('.').next()?.parse::<u64>().ok()
+                                    }));
+                            }
+                            Ok::<_, Infallible>(resp)
+                        }
+                    });
+                    let _ = AutoServerBuilder::new(TokioExecutor::new())
+                        .serve_connection(TokioIo::new(stream), svc)
+                        .await;
+                });
+            }
+        });
+        (addr, refuses, got, task)
+    }
+
+    #[tokio::test]
+    async fn one_batch_that_is_always_refused_does_not_hold_up_the_others() {
+        for (concurrency, circuit_breaker_failures) in [(1, 1), (2, 5), (4, 0)] {
+            let case = format!("{concurrency} at once, {circuit_breaker_failures} failures");
+            let (addr, refuses, got, server) = spawn_picky_receiver().await;
+            let router = DestinationRouter::spawn(&DestinationsConfig {
+                enabled: true,
+                destinations: vec![DestinationConfig {
+                    name: "sink".to_owned(),
+                    kind: DestinationKind::Webhook,
+                    endpoint: format!("http://{addr}/logs"),
+                    max_retries: 0,
+                    concurrency,
+                    queue_capacity: 4,
+                    batch_max_rows: 1,
+                    circuit_breaker_failures,
+                    circuit_breaker_cooldown_ms: 100,
+                    ..Default::default()
+                }],
+                routes: Vec::new(),
+            })
+            .unwrap();
+            let metrics = router.dest_metrics("sink").unwrap();
+            let send_all = async {
+                for i in 0..60u64 {
+                    let text = if i == 0 {
+                        "bad log-0.".to_owned()
+                    } else {
+                        format!("log-{i}.")
+                    };
+                    let mut enc = OtlpLogBatchEncoder::new("svc");
+                    enc.push_record(b"svc", 1, 9, b"INFO", text.as_bytes(), &[]);
+                    let (batch, _) = enc.finish().unwrap();
+                    router
+                        .dispatch_backpressured(DestSignal::Logs, "svc", &batch)
+                        .await;
+                }
+            };
+            tokio::time::timeout(Duration::from_secs(20), send_all)
+                .await
+                .unwrap_or_else(|_| panic!("{case}: the sender is held up"));
+            let arrived = || got.lock().unwrap().len();
+            for _ in 0..500 {
+                if arrived() == 59 {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+            assert_eq!(arrived(), 59, "{case}");
+            assert_eq!(metrics.dropped_events.load(Ordering::Relaxed), 0, "{case}");
+
+            // It was kept, and arrives once the destination takes it.
+            refuses.store(false, Ordering::Relaxed);
+            for _ in 0..4000 {
+                if arrived() == 60 {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+            router.shutdown().await;
+            server.abort();
+            let mut got = got.lock().unwrap().clone();
+            got.sort_unstable();
+            assert_eq!(got, (0..60).collect::<Vec<_>>(), "{case}");
+            assert_eq!(metrics.dropped_events.load(Ordering::Relaxed), 0, "{case}");
+        }
     }
 
     #[tokio::test]
