@@ -20,7 +20,7 @@ pub const STATUS_ERROR: u8 = 2;
 
 const WIRE_VARINT: u8 = 0;
 const WIRE_I64: u8 = 1;
-const WIRE_LEN: u8 = 2;
+pub(crate) const WIRE_LEN: u8 = 2;
 const WIRE_I32: u8 = 5;
 
 /// Errors returned when scanning untrusted or malformed Protobuf wire frames.

@@ -2278,6 +2278,7 @@ fn bind_tcp_listener(
     #[cfg(not(unix))]
     let _ = reuse_port;
     let _ = sock.set_tcp_nodelay(true);
+    crate::sources::limit_network_buffers(&sock);
     sock.set_nonblocking(nonblocking)?;
     sock.bind(&addr.into())?;
     sock.listen(TCP_LISTEN_BACKLOG)?;

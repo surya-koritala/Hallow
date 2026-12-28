@@ -1257,7 +1257,7 @@ fn poll_evtx_once(
             let fp = path.to_string_lossy();
             for rec in &records {
                 encode_evtx_record(rec, &cfg.default_service, Some(&fp), enc);
-                if enc.len() >= batch_max {
+                if enc.is_full(batch_max) {
                     flush_evtx_encoder(enc, sink, metrics);
                 }
             }
@@ -1271,7 +1271,7 @@ fn poll_evtx_once(
             if rec.record_id > last_seen {
                 encode_evtx_record(rec, &cfg.default_service, Some(&fp), enc);
                 newest = newest.max(rec.record_id);
-                if enc.len() >= batch_max {
+                if enc.is_full(batch_max) {
                     flush_evtx_encoder(enc, sink, metrics);
                 }
             }

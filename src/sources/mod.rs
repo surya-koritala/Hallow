@@ -22,7 +22,7 @@ pub mod wire_protocols;
 
 use crate::destinations::fields::LogFields;
 use crate::direct_path::DirectLogRecord;
-use crate::wire::{append_len_field, encode_varint};
+use crate::wire::{WIRE_LEN, append_len_field, encode_varint};
 use bytes::Bytes;
 use flate2::read::MultiGzDecoder;
 use serde::Deserialize;
@@ -895,6 +895,7 @@ pub trait SourceSink: Send + Sync + 'static {
 #[derive(Debug, Default)]
 pub struct SourceMetrics {
     pub syslog_events: AtomicU64,
+    pub syslog_cut: AtomicU64,
     pub splunk_hec_events: AtomicU64,
     pub datadog_logs: AtomicU64,
     pub datadog_series: AtomicU64,
@@ -928,6 +929,7 @@ pub struct SourceMetrics {
 }
 
 static SOURCE_DROP_LOG: crate::obslog::RateLimitedLog = crate::obslog::RateLimitedLog::new();
+static SOURCE_CUT_LOG: crate::obslog::RateLimitedLog = crate::obslog::RateLimitedLog::new();
 
 /// How long the batches of a stream source may still wait for room after a shutdown began.
 pub(crate) const TCP_SHUTDOWN_DRAIN_TIMEOUT: Duration = Duration::from_millis(250);
@@ -1089,13 +1091,33 @@ impl SourceMetrics {
         );
     }
 
+    /// Count and report messages that were longer than the source allows, so that their end is lost.
+    pub(crate) fn record_cut(&self, source: &str, messages: u64) {
+        if messages == 0 {
+            return;
+        }
+        let total = messages + self.syslog_cut.fetch_add(messages, Ordering::Relaxed);
+        SOURCE_CUT_LOG.emit(
+            crate::config::LogLevel::Warn,
+            "source_messages_cut",
+            &[
+                ("source", source),
+                ("total_messages_cut", &total.to_string()),
+            ],
+        );
+    }
+
     /// Append Prometheus exposition lines for all source connectors.
     #[allow(clippy::too_many_lines)]
     pub fn render_prometheus(&self, out: &mut String) {
-        let items: [(&str, &AtomicU64); 28] = [
+        let items: [(&str, &AtomicU64); 29] = [
             (
                 "hallow_source_events_total{source=\"syslog\"}",
                 &self.syslog_events,
+            ),
+            (
+                "hallow_source_messages_cut_total{source=\"syslog\"}",
+                &self.syslog_cut,
             ),
             (
                 "hallow_source_events_total{source=\"splunk_hec\"}",
@@ -1219,6 +1241,11 @@ impl SourceMetrics {
 // Shared Compact OTLP Log & Metric Wire Encoders (Zero External Protobuf Deps)
 // ============================================================================
 
+/// A batch of logs goes on when it has this many bytes, however few logs these are.
+pub(crate) const MAX_BATCH_BYTES: usize = 1024 * 1024;
+/// An encoder keeps buffers up to this size for the next batch.
+const KEPT_BATCH_BYTES: usize = 256 * 1024;
+
 /// Reusable compact OTLP `ExportLogsServiceRequest` encoder grouping consecutive records
 /// by `service.name` into a single `ResourceLogs -> ScopeLogs` envelope.
 #[derive(Debug)]
@@ -1229,8 +1256,8 @@ pub struct OtlpLogBatchEncoder {
     has_group: bool,
     out: Vec<u8>,
     rec_buf: Vec<u8>,
-    sl_buf: Vec<u8>,
-    rl_buf: Vec<u8>,
+    resource: Vec<u8>,
+    head: Vec<u8>,
     tmp_any: Vec<u8>,
     tmp_kv: Vec<u8>,
     count: usize,
@@ -1246,8 +1273,8 @@ impl OtlpLogBatchEncoder {
             has_group: false,
             out: Vec::with_capacity(16 * 1024),
             rec_buf: Vec::with_capacity(1024),
-            sl_buf: Vec::with_capacity(16 * 1024),
-            rl_buf: Vec::with_capacity(16 * 1024),
+            resource: Vec::with_capacity(64),
+            head: Vec::with_capacity(128),
             tmp_any: Vec::with_capacity(256),
             tmp_kv: Vec::with_capacity(256),
             count: 0,
@@ -1347,34 +1374,46 @@ impl OtlpLogBatchEncoder {
         self.count += 1;
     }
 
+    /// Whether the batch has `max_records` logs or is large enough without them.
+    #[inline]
+    pub(crate) fn is_full(&self, max_records: usize) -> bool {
+        self.count >= max_records || self.out.len() + self.cur_records.len() >= MAX_BATCH_BYTES
+    }
+
+    /// Append the logs of one service to `out`.
     fn flush_group(&mut self) {
-        if !self.has_group || self.cur_records.is_empty() {
-            self.has_group = false;
-            self.cur_records.clear();
-            return;
+        let records = std::mem::take(&mut self.cur_records);
+        if self.has_group && !records.is_empty() {
+            self.tmp_any.clear();
+            append_len_field(1, self.scope_name.as_bytes(), &mut self.tmp_any);
+            self.tmp_kv.clear();
+            append_len_field(1, &self.tmp_any, &mut self.tmp_kv);
+            let scope_len = self.tmp_kv.len() + records.len();
+
+            self.resource.clear();
+            append_kv_str_buf(
+                1,
+                b"service.name",
+                &self.cur_service,
+                &mut self.rec_buf,
+                &mut self.head,
+                &mut self.resource,
+            );
+            self.head.clear();
+            append_len_field(1, &self.resource, &mut self.head);
+            encode_varint((2u64 << 3) | u64::from(WIRE_LEN), &mut self.head);
+            encode_varint(scope_len as u64, &mut self.head);
+
+            self.out.reserve(self.head.len() + scope_len + 16);
+            encode_varint((1u64 << 3) | u64::from(WIRE_LEN), &mut self.out);
+            encode_varint((self.head.len() + scope_len) as u64, &mut self.out);
+            self.out.extend_from_slice(&self.head);
+            self.out.extend_from_slice(&self.tmp_kv);
+            self.out.extend_from_slice(&records);
         }
-        self.sl_buf.clear();
-        self.tmp_any.clear();
-        append_len_field(1, self.scope_name.as_bytes(), &mut self.tmp_any);
-        append_len_field(1, &self.tmp_any, &mut self.sl_buf);
-        self.sl_buf.extend_from_slice(&self.cur_records);
-
-        self.rl_buf.clear();
-        self.tmp_any.clear();
-        append_kv_str_buf(
-            1,
-            b"service.name",
-            &self.cur_service,
-            &mut self.tmp_kv,
-            &mut self.rec_buf,
-            &mut self.tmp_any,
-        );
-        append_len_field(1, &self.tmp_any, &mut self.rl_buf);
-        append_len_field(2, &self.sl_buf, &mut self.rl_buf);
-        append_len_field(1, &self.rl_buf, &mut self.out);
-
-        self.cur_records.clear();
         self.has_group = false;
+        self.cur_records = records;
+        self.cur_records.clear();
     }
 
     /// Finalize exact-sized OTLP wire `Bytes` and reset encoder buffers for reuse.
@@ -1386,7 +1425,13 @@ impl OtlpLogBatchEncoder {
         let n = self.count;
         self.count = 0;
         let bytes = Bytes::copy_from_slice(&self.out);
-        self.out.clear();
+        for buf in [&mut self.out, &mut self.cur_records, &mut self.rec_buf] {
+            buf.clear();
+            // Thousands of connections have an encoder each.
+            if buf.capacity() > KEPT_BATCH_BYTES {
+                *buf = Vec::new();
+            }
+        }
         Some((bytes, n))
     }
 }
@@ -1617,6 +1662,21 @@ pub fn decompress_http_body(
     Err("unsupported Content-Encoding")
 }
 
+/// Memory limits up to this one get smaller network buffers.
+const SMALL_MEMORY_LIMIT: u64 = 2 * 1024 * 1024 * 1024;
+const MIN_NETWORK_BUFFER_BYTES: u64 = 64 * 1024;
+
+/// Linux counts the network buffers as memory of the program. While a destination is down, that of
+/// every connection fills up to 6 MB, and a program with a memory limit is killed for that. Give
+/// the connections of such a program smaller ones.
+pub(crate) fn limit_network_buffers(listener: &Socket) {
+    if let Some(limit) = crate::doctor::memory_limit().filter(|limit| *limit <= SMALL_MEMORY_LIMIT)
+    {
+        let size = usize::try_from((limit / 4096).max(MIN_NETWORK_BUFFER_BYTES));
+        let _ = listener.set_recv_buffer_size(size.unwrap_or(usize::MAX));
+    }
+}
+
 /// Bind a non-blocking TCP listener with optional `SO_REUSEPORT`.
 ///
 /// # Errors
@@ -1630,6 +1690,7 @@ pub fn bind_source_tcp(addr: SocketAddr, reuse_port: bool) -> std::io::Result<Tc
     }
     #[cfg(not(unix))]
     let _ = reuse_port;
+    limit_network_buffers(&sock);
     sock.set_nonblocking(true)?;
     sock.bind(&SockAddr::from(addr))?;
     sock.listen(LISTEN_BACKLOG)?;

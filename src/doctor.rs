@@ -14,6 +14,7 @@ use crate::tls::is_fips_enabled;
 use std::fmt::{self, Write as _};
 use std::fs::{self, OpenOptions};
 use std::path::{Path, PathBuf};
+use std::sync::OnceLock;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 const KIB: u64 = 1024;
@@ -255,6 +256,24 @@ impl HostEnvironment {
             fips_compiled: is_fips_enabled(),
         }
     }
+}
+
+/// The memory that the container or the service of this process may use, if that is limited.
+pub(crate) fn memory_limit() -> Option<u64> {
+    static LIMIT: OnceLock<Option<u64>> = OnceLock::new();
+    *LIMIT.get_or_init(|| {
+        let own = fs::read_to_string("/proc/self/cgroup").unwrap_or_default();
+        let group = own.lines().find_map(|line| line.strip_prefix("0::/"));
+        // A limit of an outer group counts as well.
+        let limits = Path::new("/sys/fs/cgroup")
+            .join(group.unwrap_or_default())
+            .ancestors()
+            .take_while(|dir| dir.starts_with("/sys/fs/cgroup"))
+            .filter_map(|dir| fs::read_to_string(dir.join("memory.max")).ok())
+            .filter_map(|text| parse_cgroup_memory_limit(&text))
+            .min();
+        limits.or_else(|| HostEnvironment::detect().cgroup_memory_max_bytes)
+    })
 }
 
 /// Parse Linux cgroup v2 (`memory.max`) or cgroup v1 (`memory.limit_in_bytes`) text.

@@ -940,7 +940,7 @@ fn push_otlp(
     let attributes = origin.attributes(stream);
     let body = &body[..body.len().min(MAX_LINE_BYTES)];
     encoder.push_record(service, ts_ns, 9, b"INFO", body, &attributes);
-    if encoder.len() >= batch_max.max(1) {
+    if encoder.is_full(batch_max.max(1)) {
         ready.extend(encoder.finish());
     }
 }

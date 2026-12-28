@@ -4,6 +4,7 @@
 //! `InstrumentationScope` wire envelopes without decoding or re-serializing `Span` structs.
 
 use crate::arena::KeptSpan;
+use crate::sources::MAX_BATCH_BYTES;
 use crate::wire::append_len_field;
 use bytes::Bytes;
 use std::collections::HashMap;
@@ -20,6 +21,7 @@ struct EnvelopeKey {
 pub struct TraceBatchFramer {
     max_spans: usize,
     buffered_spans: usize,
+    buffered_bytes: usize,
     groups: HashMap<EnvelopeKey, Vec<u8>>,
 }
 
@@ -29,6 +31,7 @@ impl TraceBatchFramer {
         Self {
             max_spans: max_spans.max(1),
             buffered_spans: 0,
+            buffered_bytes: 0,
             groups: HashMap::new(),
         }
     }
@@ -39,10 +42,10 @@ impl TraceBatchFramer {
         self.buffered_spans
     }
 
-    /// Returns `true` when the batch has reached `max_spans`.
+    /// Returns `true` when the batch has reached `max_spans` or is large enough without that.
     #[inline]
     pub const fn should_flush(&self) -> bool {
-        self.buffered_spans >= self.max_spans
+        self.buffered_spans >= self.max_spans || self.buffered_bytes >= MAX_BATCH_BYTES
     }
 
     /// Append a kept raw span directly into its grouped `ScopeSpans` wire buffer.
@@ -55,6 +58,7 @@ impl TraceBatchFramer {
         // ScopeSpans.spans = field 2 (LEN)
         append_len_field(2, span.raw_span, buf);
         self.buffered_spans += 1;
+        self.buffered_bytes += span.raw_span.len();
     }
 
     /// Encode all buffered groups into a single `ExportTraceServiceRequest` wire frame and reset.
@@ -65,6 +69,7 @@ impl TraceBatchFramer {
         }
         let span_count = self.buffered_spans;
         self.buffered_spans = 0;
+        self.buffered_bytes = 0;
 
         let mut req = Vec::with_capacity(span_count * 256);
         for (key, spans_field2_bytes) in self.groups.drain() {

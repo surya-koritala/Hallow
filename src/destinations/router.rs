@@ -1033,6 +1033,13 @@ impl std::fmt::Debug for DestWorkerHandle {
 }
 
 impl DestWorkerHandle {
+    /// What `payload` takes of the queue. One that is larger than the whole queue takes all of it,
+    /// so that it can still pass when the queue is empty.
+    fn cost(&self, payload: &BatchPayload) -> u32 {
+        let cost = payload.byte_len().clamp(1, queue_bytes(&self.rt.cfg));
+        u32::try_from(cost).unwrap_or(u32::MAX)
+    }
+
     fn try_enqueue(&self, signal: DestSignal, payload: &Bytes) -> bool {
         let batch_uid = next_batch_uid();
         self.try_enqueue_payload(signal, BatchPayload::Otlp(payload.clone()), batch_uid)
@@ -1054,7 +1061,7 @@ impl DestWorkerHandle {
                 SpillOutcome::Unavailable => {}
             }
         }
-        let cost = u32::try_from(payload.byte_len().max(1)).unwrap_or(u32::MAX);
+        let cost = self.cost(&payload);
         let Ok(permit) = Arc::clone(&self.byte_budget).try_acquire_many_owned(cost) else {
             match self.rt.spill_to_wal(signal, &payload, batch_uid) {
                 SpillOutcome::Spilled => return true,
@@ -1158,15 +1165,7 @@ impl DestWorkerHandle {
         if self.rt.cfg.on_backpressure.eq_ignore_ascii_case("drop") {
             return self.try_enqueue_payload(signal, payload, batch_uid);
         }
-        let max_bytes = self
-            .rt
-            .cfg
-            .max_queue_bytes
-            .clamp(64 * 1024, 512 * 1024 * 1024);
-        let cost = payload.byte_len().max(1);
-        if cost > max_bytes {
-            return self.try_enqueue_payload(signal, payload, batch_uid);
-        }
+        let cost = self.cost(&payload);
         let stopping = self.draining.load(Ordering::Acquire) || is_shutdown(&s_rx);
         if stopping && self.rt.wal.is_some() && self.rt.wal_full.load(Ordering::Acquire) {
             return persist_overflow_on_shutdown(
@@ -1180,7 +1179,7 @@ impl DestWorkerHandle {
         }
         let drain_notified = self.draining_notify.notified();
         let permit = tokio::select! {
-            res = Arc::clone(&self.byte_budget).acquire_many_owned(u32::try_from(cost).unwrap_or(u32::MAX)) => {
+            res = Arc::clone(&self.byte_budget).acquire_many_owned(cost) => {
                 match res {
                     Ok(p) => p,
                     Err(_) => {
@@ -1217,7 +1216,7 @@ impl DestWorkerHandle {
                     .await;
                 }
                 match Arc::clone(&self.byte_budget)
-                    .acquire_many_owned(u32::try_from(cost).unwrap_or(u32::MAX))
+                    .acquire_many_owned(cost)
                     .await
                 {
                     Ok(p) => p,
@@ -1278,6 +1277,10 @@ impl DestWorkerHandle {
             }
         }
     }
+}
+
+fn queue_bytes(cfg: &DestinationConfig) -> usize {
+    cfg.max_queue_bytes.clamp(64 * 1024, 512 * 1024 * 1024)
 }
 
 #[derive(Debug)]
@@ -1415,7 +1418,7 @@ impl DestinationRouter {
             };
 
             let cap = d.queue_capacity.clamp(16, 65_536);
-            let max_bytes = d.max_queue_bytes.clamp(64 * 1024, 512 * 1024 * 1024);
+            let max_bytes = queue_bytes(d);
             let (tx, rx) = mpsc::channel::<DestJob>(cap);
             let sm = Arc::new(SingleDestMetrics::default());
             if let Some(ref wal_mu) = wal
@@ -3841,12 +3844,14 @@ mod tests {
         router
             .dispatch_backpressured(DestSignal::Logs, "nomatch_svc", &wire)
             .await;
+        let silent = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let drop_router = DestinationRouter::spawn(&DestinationsConfig {
             enabled: true,
             destinations: vec![DestinationConfig {
                 name: "drop_only".to_owned(),
                 kind: DestinationKind::OtlpHttp,
-                endpoint: format!("http://{addr_a}"),
+                endpoint: format!("http://{}", silent.local_addr().unwrap()),
+                timeout_ms: 500,
                 on_backpressure: "drop".to_owned(),
                 max_queue_bytes: 64 * 1024,
                 ..Default::default()
@@ -3861,13 +3866,16 @@ mod tests {
             }],
         })
         .unwrap();
-        drop_router
-            .dispatch_backpressured(
-                DestSignal::Traces,
-                "svc",
-                &Bytes::from(vec![0u8; 70 * 1024]),
-            )
-            .await;
+        // The first is larger than the queue and takes all of it, so the others have no room.
+        for _ in 0..2 {
+            drop_router
+                .dispatch_backpressured(
+                    DestSignal::Traces,
+                    "svc",
+                    &Bytes::from(vec![0u8; 70 * 1024]),
+                )
+                .await;
+        }
         drop_router.dispatch(DestSignal::Logs, "svc", &wire);
         drop_router.dispatch(
             DestSignal::Traces,
@@ -4112,7 +4120,7 @@ mod tests {
         let (wire, _) = lenc.finish().unwrap();
         router.dispatch(DestSignal::Logs, "app", &wire);
 
-        // Trigger byte-budget backpressure drop by dispatching oversized batch (> 64 KiB)
+        // A batch that is larger than the whole queue (64 KiB) passes when the queue is empty.
         let huge = Bytes::from(vec![0u8; 70 * 1024]);
         router
             .dispatch_backpressured(DestSignal::Traces, "app", &huge)
@@ -4139,7 +4147,7 @@ mod tests {
                 .unwrap()
                 .backpressure_drops
                 .load(Ordering::Relaxed),
-            1
+            0
         );
         assert!(
             router

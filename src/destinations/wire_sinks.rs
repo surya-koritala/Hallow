@@ -21,8 +21,6 @@ use crate::destinations::{
 use crate::sources::resolve_secret;
 use crate::tls::HallowHttpClient;
 use bytes::Bytes;
-use flate2::Compression;
-use flate2::write::GzEncoder;
 use http::header::{AUTHORIZATION, CONTENT_TYPE, USER_AGENT};
 use http::{Method, Request};
 use http_body_util::{BodyExt, Full};
@@ -97,21 +95,10 @@ pub fn encode_kafka_record_batch_v2(logs: &[ExtractedLog], compression: &str) ->
         recs_raw.extend_from_slice(&rec);
     }
 
-    let (codec_bits, encoded_recs) = if compression.eq_ignore_ascii_case("gzip") {
-        let mut gz = GzEncoder::new(Vec::with_capacity(recs_raw.len() / 2), Compression::fast());
-        if gz.write_all(&recs_raw).is_ok()
-            && let Ok(done) = gz.finish()
-        {
-            (1i16, done)
-        } else {
-            (0i16, recs_raw)
-        }
-    } else if compression.eq_ignore_ascii_case("zstd")
-        && let Ok(done) = zstd::bulk::compress(&recs_raw, 1)
-    {
-        (4i16, done)
-    } else {
-        (0i16, recs_raw)
+    let (codec_bits, encoded_recs) = match compress_outbound(compression, Bytes::from(recs_raw)) {
+        (done, Some("gzip")) => (1i16, done),
+        (done, Some(_)) => (4i16, done),
+        (recs_raw, None) => (0i16, recs_raw),
     };
 
     // Everything from `attributes` onward is covered by CRC-32C (Kafka RecordBatch v2 spec).

@@ -286,6 +286,7 @@ fn counting_sort_spans(
 struct TraceIngestRouter {
     shards: Arc<[mpsc::Sender<TraceShardBatch>]>,
     byte_budget: Arc<Semaphore>,
+    max_ingest_bytes: usize,
     exporter: HotExporterHandle,
     cold_tap: Option<ColdTapHandle>,
     transform_rx: watch::Receiver<Arc<LiveTransformSnapshot>>,
@@ -351,7 +352,8 @@ impl TraceIngestRouter {
             self.archive(cold_res, archived);
             return true;
         }
-        let cost = u32::try_from(payload.len().max(1)).unwrap_or(u32::MAX);
+        let cost = payload.len().clamp(1, self.max_ingest_bytes);
+        let cost = u32::try_from(cost).unwrap_or(u32::MAX);
         let Ok(permit) = Arc::clone(&self.byte_budget).try_acquire_many_owned(cost) else {
             return false;
         };
@@ -533,7 +535,9 @@ impl LogIngestRouter {
                 }
             }
         }
-        let cost = u32::try_from(payload.len().max(1)).unwrap_or(u32::MAX);
+        // A payload that is larger than the whole queue may pass when the queue is empty.
+        let cost = payload.len().clamp(1, self.max_ingest_bytes);
+        let cost = u32::try_from(cost).unwrap_or(u32::MAX);
         let Ok(permit) = Arc::clone(&self.byte_budget).try_acquire_many_owned(cost) else {
             return false;
         };
@@ -1993,13 +1997,14 @@ fn init_ingest_routers(
         log_senders.push(ltx);
         log_receivers.push(lrx);
     }
-    let max_ingest_bytes =
-        usize::try_from(cfg.ingress.max_ingest_queue_bytes.as_u64()).unwrap_or(32 * 1024 * 1024);
+    let max_ingest_bytes = usize::try_from(cfg.ingress.max_ingest_queue_bytes.as_u64().max(1))
+        .unwrap_or(32 * 1024 * 1024);
     let trace_budget = Arc::new(Semaphore::new(max_ingest_bytes));
     let log_budget = Arc::new(Semaphore::new(max_ingest_bytes));
     let ingest_tx = TraceIngestRouter {
         shards: trace_senders.into(),
         byte_budget: trace_budget,
+        max_ingest_bytes,
         exporter: exporter.clone(),
         cold_tap: cold_tap.clone(),
         transform_rx: transform_rx.clone(),
@@ -2104,6 +2109,7 @@ fn bind_single_socket(
         ))
     )))]
     let _ = reuse_port;
+    crate::sources::limit_network_buffers(&sock);
     sock.set_nonblocking(true)?;
     sock.bind(&SockAddr::from(addr))?;
     sock.listen(LISTEN_BACKLOG)?;
@@ -5370,6 +5376,7 @@ mod tests {
         let router = TraceIngestRouter {
             shards: vec![tx].into(),
             byte_budget: Arc::new(Semaphore::new(1024)),
+            max_ingest_bytes: 1024,
             exporter: exp_handle,
             cold_tap: None,
             transform_rx: watch::channel(

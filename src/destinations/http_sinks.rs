@@ -708,21 +708,15 @@ pub fn encode_grpc_frame_with_compression(
     payload: &[u8],
     compression: &str,
 ) -> (Bytes, Option<&'static str>) {
-    if compression.trim().eq_ignore_ascii_case("gzip") {
-        let mut enc = flate2::write::GzEncoder::new(
-            Vec::with_capacity(payload.len() / 2),
-            flate2::Compression::fast(),
-        );
-        if std::io::Write::write_all(&mut enc, payload).is_ok()
-            && let Ok(compressed) = enc.finish()
-        {
-            let mut out = Vec::with_capacity(5 + compressed.len());
-            out.push(1u8);
-            let len = u32::try_from(compressed.len()).unwrap_or(u32::MAX);
-            out.extend_from_slice(&len.to_be_bytes());
-            out.extend_from_slice(&compressed);
-            return (Bytes::from(out), Some("gzip"));
-        }
+    if compression.trim().eq_ignore_ascii_case("gzip")
+        && let (compressed, Some(_)) = compress_outbound("gzip", Bytes::copy_from_slice(payload))
+    {
+        let mut out = Vec::with_capacity(5 + compressed.len());
+        out.push(1u8);
+        let len = u32::try_from(compressed.len()).unwrap_or(u32::MAX);
+        out.extend_from_slice(&len.to_be_bytes());
+        out.extend_from_slice(&compressed);
+        return (Bytes::from(out), Some("gzip"));
     }
     let mut out = Vec::with_capacity(5 + payload.len());
     out.push(0u8);

@@ -1630,7 +1630,7 @@ where
                                 }
                                 if cfg.matches_entry(&entry) {
                                     encode_journald_entry(&entry, &cfg.service, &mut enc);
-                                    if enc.len() >= batch_size {
+                                    if enc.is_full(batch_size) {
                                         flush_journald_batch(
                                             &mut enc,
                                             sink,
