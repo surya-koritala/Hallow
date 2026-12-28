@@ -7,12 +7,12 @@
 
 use crate::config::{ClientTlsConfig, ClusterConfig, LogLevel, PeerConfig};
 use crate::obslog::{self, RateLimitedLog};
-use crate::tls::{HallowHttpClient, ReloadableHttpClient, TlsError};
+use crate::tls::{HallowHttpClient, ReloadableHttpClient, TlsError, read_body};
 use crate::wire::{append_len_field, scan_export_trace_request};
 use bytes::Bytes;
 use http::header::{CONTENT_TYPE, HeaderValue};
 use http::{Method, Request};
-use http_body_util::{BodyExt, Full};
+use http_body_util::Full;
 use std::collections::{BTreeMap, HashMap};
 use std::fmt::Write as _;
 use std::sync::Arc;
@@ -21,6 +21,8 @@ use std::time::Duration;
 use tokio::sync::{RwLock, mpsc, watch};
 use tokio::task::JoinHandle;
 use tokio::time::timeout;
+
+const MAX_ANSWER_BYTES: usize = 1024 * 1024;
 
 /// Prime Maglev lookup table size (`4,099 * 2B = ~8 KiB`, fits entirely in L1 cache).
 pub const MAGLEV_TABLE_SIZE: usize = 4_099;
@@ -533,7 +535,7 @@ impl PeerMesh {
                     };
                     if let Ok(Ok(resp)) = timeout(req_timeout, client.request(req)).await {
                         let status = resp.status();
-                        let _ = resp.into_body().collect().await;
+                        let _ = read_body(resp, MAX_ANSWER_BYTES, req_timeout).await;
                         if status.is_success() {
                             sent = true;
                             break;
@@ -707,7 +709,7 @@ async fn probe_readyz(client: &HallowHttpClient, url: &str, probe_timeout: Durat
     match timeout(probe_timeout, client.request(req)).await {
         Ok(Ok(resp)) => {
             let ok = resp.status().is_success();
-            let _ = resp.into_body().collect().await;
+            let _ = read_body(resp, MAX_ANSWER_BYTES, probe_timeout).await;
             ok
         }
         _ => false,

@@ -467,7 +467,15 @@ async fn deliver_replay_batch(
                 return Ok((0, 0));
             };
             match send_http_destination_batch(client, cfg, &batch).await {
-                HttpDeliverOutcome::Delivered { events, bytes, .. } => Ok((events, bytes)),
+                HttpDeliverOutcome::Delivered {
+                    events,
+                    bytes,
+                    not_taken,
+                    ..
+                } => match not_taken.count() {
+                    0 => Ok((events, bytes)),
+                    n => Err(format!("{n} of {events} not taken: {}", not_taken.reason)),
+                },
                 HttpDeliverOutcome::Failed { reason, .. } => Err(reason),
             }
         }

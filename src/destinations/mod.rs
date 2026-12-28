@@ -7,6 +7,7 @@
 //! `Elasticsearch/OpenSearch`, `Grafana Loki`, `ClickHouse`, `Prometheus Remote Write`,
 //! `Kafka/Redpanda`, `Syslog`, `Snowflake/BigQuery/Sentinel/LogScale/SecOps/Slack/PagerDuty`).
 
+pub mod answers;
 pub(crate) mod fields;
 pub mod http_sinks;
 pub mod router;

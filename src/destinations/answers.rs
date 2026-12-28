@@ -1,0 +1,428 @@
+//! What a destination says about the rows of a request that it answered with success.
+//!
+//! Elasticsearch, `OpenSearch`, Kinesis, `CloudWatch`, `BigQuery` and OTLP answer 200 even if they
+//! did not take some of the rows, and say so only in the body of the answer.
+
+use crate::destinations::DestinationKind;
+use crate::destinations::http_sinks::{HttpFailureClass, classify_http_failure_status};
+use crate::sources::mini_json;
+use crate::wire::{read_len_delimited, read_tag, read_varint, skip_field};
+use http::StatusCode;
+
+const MAX_REASON_CHARS: usize = 200;
+
+/// The rows of an answered request that were not taken.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct NotTaken {
+    /// Rows to send again, by their place in the request.
+    pub again: Vec<usize>,
+    /// Rows the destination will never take.
+    pub refused: Vec<usize>,
+    /// How many it refused without saying which.
+    pub unnamed: usize,
+    /// What it said about the first of them.
+    pub reason: String,
+}
+
+impl NotTaken {
+    pub fn count(&self) -> usize {
+        self.again.len() + self.refused.len() + self.unnamed
+    }
+
+    /// All rows have to be sent again.
+    pub(crate) fn all(rows: usize, reason: &str) -> Self {
+        Self {
+            again: (0..rows).collect(),
+            reason: reason.to_owned(),
+            ..Self::default()
+        }
+    }
+
+    fn add(&mut self, row: usize, again: bool, reason: impl FnOnce() -> String) {
+        if self.reason.is_empty() {
+            self.reason = reason();
+        }
+        if again {
+            self.again.push(row);
+        } else {
+            self.refused.push(row);
+        }
+    }
+
+    /// The answer is about `seen` rows. If the request had another number, the places say nothing.
+    fn for_rows(mut self, seen: usize, rows: usize) -> Self {
+        if seen != rows {
+            self.unnamed = self.count().min(rows);
+            self.again.clear();
+            self.refused.clear();
+        }
+        self
+    }
+}
+
+/// Read the body of an answer with success to a request of `rows` rows.
+pub(crate) fn not_taken(kind: DestinationKind, body: &[u8], rows: usize) -> NotTaken {
+    match kind {
+        DestinationKind::ElasticBulk | DestinationKind::Opensearch => bulk(body, rows),
+        DestinationKind::Kinesis => kinesis(body, rows),
+        DestinationKind::CloudwatchLogs => cloudwatch(body, rows),
+        DestinationKind::Bigquery => bigquery(body, rows),
+        DestinationKind::OtlpHttp | DestinationKind::OtlpGrpc => otlp(body, rows),
+        // (an error after the first bytes of the answer cannot change its status any more)
+        DestinationKind::Clickhouse if body.starts_with(b"Code: ") => {
+            NotTaken::all(rows, &short(&String::from_utf8_lossy(body)))
+        }
+        _ => NotTaken::default(),
+    }
+}
+
+/// Whether the answers of `kind` say which rows were taken.
+pub(crate) const fn names_rows(kind: DestinationKind) -> bool {
+    matches!(
+        kind,
+        DestinationKind::ElasticBulk
+            | DestinationKind::Opensearch
+            | DestinationKind::Kinesis
+            | DestinationKind::CloudwatchLogs
+            | DestinationKind::Bigquery
+    )
+}
+
+/// `{"errors":true,"items":[{"index":{"status":400,"error":{"type":"…","reason":"…"}}}]}`
+fn bulk(body: &[u8], rows: usize) -> NotTaken {
+    let (mut errors, mut items) = (true, &b"[]"[..]);
+    let _ = mini_json::for_each_object_field(body, |key, value| match key {
+        "errors" => errors = value != b"false",
+        "items" => items = value,
+        _ => {}
+    });
+    let (mut out, mut row) = (NotTaken::default(), 0);
+    if !errors {
+        return out;
+    }
+    let _ = mini_json::for_each_array_item(items, |item| {
+        let _ = mini_json::for_each_object_field(item, |_action, result| {
+            let (mut status, mut error) = (200, &b""[..]);
+            let _ = mini_json::for_each_object_field(result, |key, value| match key {
+                "status" => status = number(value).unwrap_or(200),
+                "error" => error = value,
+                _ => {}
+            });
+            // (409: it is already there)
+            if status < 300 || status == 409 {
+                return;
+            }
+            let class = u16::try_from(status)
+                .ok()
+                .and_then(|status| StatusCode::from_u16(status).ok())
+                .map_or(HttpFailureClass::Retryable, classify_http_failure_status);
+            out.add(row, class != HttpFailureClass::Permanent, || {
+                format!("status {status} {}", error_text(error, "type", "reason"))
+            });
+        });
+        row += 1;
+    });
+    out.for_rows(row, rows)
+}
+
+/// `{"FailedRecordCount":1,"Records":[{"ErrorCode":"…","ErrorMessage":"…"}]}`
+fn kinesis(body: &[u8], rows: usize) -> NotTaken {
+    let (mut out, mut row) = (NotTaken::default(), 0);
+    let _ = mini_json::for_each_object_field(body, |key, records| {
+        if key != "Records" {
+            return;
+        }
+        let _ = mini_json::for_each_array_item(records, |record| {
+            let mut failed = false;
+            let _ = mini_json::for_each_object_field(record, |key, code| {
+                failed |= key == "ErrorCode" && code != b"null";
+            });
+            if failed {
+                out.add(row, true, || {
+                    error_text(record, "ErrorCode", "ErrorMessage")
+                });
+            }
+            row += 1;
+        });
+    });
+    if row == 0 {
+        return NotTaken::default();
+    }
+    out.for_rows(row, rows)
+}
+
+/// `{"rejectedLogEventsInfo":{"tooOldLogEventEndIndex":2,"tooNewLogEventStartIndex":9}}`. The rows
+/// of the request are in the order of their time.
+fn cloudwatch(body: &[u8], rows: usize) -> NotTaken {
+    let (mut old, mut expired, mut new) = (0, 0, rows);
+    let _ = mini_json::for_each_object_field(body, |key, info| {
+        if key != "rejectedLogEventsInfo" {
+            return;
+        }
+        let _ = mini_json::for_each_object_field(info, |key, value| {
+            let Some(at) = number(value) else {
+                return;
+            };
+            match key {
+                "tooOldLogEventEndIndex" => old = at.min(rows),
+                "expiredLogEventEndIndex" => expired = at.min(rows),
+                "tooNewLogEventStartIndex" => new = at.min(rows),
+                _ => {}
+            }
+        });
+    });
+    let mut out = NotTaken::default();
+    for row in 0..rows {
+        if row < old.max(expired) {
+            out.add(row, false, || "older than the log group keeps".to_owned());
+        } else if row >= new {
+            out.add(row, false, || {
+                "more than two hours in the future".to_owned()
+            });
+        }
+    }
+    out
+}
+
+/// `{"insertErrors":[{"index":0,"errors":[{"reason":"invalid","message":"…"}]}]}`
+fn bigquery(body: &[u8], rows: usize) -> NotTaken {
+    let mut out = NotTaken::default();
+    let _ = mini_json::for_each_object_field(body, |key, errors| {
+        if key != "insertErrors" {
+            return;
+        }
+        let _ = mini_json::for_each_array_item(errors, |row_errors| {
+            let (mut row, mut list) = (None, &b"[]"[..]);
+            let _ = mini_json::for_each_object_field(row_errors, |key, value| match key {
+                "index" => row = number(value),
+                "errors" => list = value,
+                _ => {}
+            });
+            let Some(row) = row.filter(|row| *row < rows) else {
+                return;
+            };
+            let (mut again, mut reason) = (true, String::new());
+            let _ = mini_json::for_each_array_item(list, |error| {
+                let mut code = String::new();
+                let _ = mini_json::for_each_object_field(error, |key, value| {
+                    if key == "reason" {
+                        code = mini_json::value_as_string(value);
+                    }
+                });
+                // (`stopped`: nothing is wrong with this row, only with another one)
+                again &= matches!(
+                    &code[..],
+                    "stopped"
+                        | "timeout"
+                        | "backendError"
+                        | "internalError"
+                        | "rateLimitExceeded"
+                        | "quotaExceeded"
+                );
+                if code != "stopped" && reason.is_empty() {
+                    reason = error_text(error, "reason", "message");
+                }
+            });
+            if out.reason.is_empty() {
+                out.reason.clone_from(&reason);
+            }
+            if again {
+                out.again.push(row);
+            } else {
+                out.refused.push(row);
+            }
+        });
+    });
+    out
+}
+
+/// `partial_success` is field 1 of the answer. It has the number of refused rows and a message, and
+/// says that they must not be sent again.
+fn otlp(body: &[u8], rows: usize) -> NotTaken {
+    let (mut refused, mut message) = (0, String::new());
+    if body.starts_with(b"{") {
+        let _ = mini_json::for_each_object_field(body, |key, partial| {
+            if !matches!(key, "partialSuccess" | "partial_success") {
+                return;
+            }
+            let _ = mini_json::for_each_object_field(partial, |key, value| {
+                if key.starts_with("rejected") {
+                    refused = number(value).unwrap_or(0);
+                } else if matches!(key, "errorMessage" | "error_message") {
+                    message = mini_json::value_as_string(value);
+                }
+            });
+        });
+    } else {
+        for_each_field(body, |field, partial| {
+            if let (1, Field::Bytes(partial)) = (field, partial) {
+                for_each_field(partial, |field, value| match (field, value) {
+                    (1, Field::Number(n)) => refused = usize::try_from(n).unwrap_or(0),
+                    (2, Field::Bytes(text)) => {
+                        message = String::from_utf8_lossy(text).into_owned();
+                    }
+                    _ => {}
+                });
+            }
+        });
+    }
+    NotTaken {
+        unnamed: refused.min(rows),
+        reason: short(&message),
+        ..NotTaken::default()
+    }
+}
+
+enum Field<'a> {
+    Number(u64),
+    Bytes(&'a [u8]),
+}
+
+fn for_each_field<'a>(message: &'a [u8], mut f: impl FnMut(u32, Field<'a>)) {
+    let mut at = 0;
+    while at < message.len() {
+        let Ok((field, wire_type)) = read_tag(message, &mut at) else {
+            return;
+        };
+        let read = match wire_type {
+            0 => read_varint(message, &mut at).map(|n| f(field, Field::Number(n))),
+            2 => read_len_delimited(message, &mut at).map(|b| f(field, Field::Bytes(b))),
+            _ => skip_field(message, &mut at, wire_type),
+        };
+        if read.is_err() {
+            return;
+        }
+    }
+}
+
+/// A number, also one that is written as text.
+fn number(raw: &[u8]) -> Option<usize> {
+    mini_json::value_text(raw).trim().parse().ok()
+}
+
+/// The two parts of an error, without the value of the log that Elasticsearch adds to it.
+fn error_text(error: &[u8], code: &str, message: &str) -> String {
+    let (mut what, mut why) = (String::new(), String::new());
+    let _ = mini_json::for_each_object_field(error, |key, value| {
+        if key == code {
+            what = mini_json::value_as_string(value);
+        } else if key == message {
+            why = mini_json::value_as_string(value);
+        }
+    });
+    let why = why.split("Preview of field").next().unwrap_or_default();
+    short(&format!("{what} {why}"))
+}
+
+fn short(text: &str) -> String {
+    text.trim().chars().take(MAX_REASON_CHARS).collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn read(kind: DestinationKind, body: &str, rows: usize) -> (Vec<usize>, Vec<usize>, usize) {
+        let NotTaken {
+            again,
+            refused,
+            unnamed,
+            ..
+        } = not_taken(kind, body.as_bytes(), rows);
+        (again, refused, unnamed)
+    }
+
+    #[test]
+    fn bulk_answers_name_the_rows_that_were_not_taken() {
+        let body = r#"{"took":3,"errors":true,"items":[
+            {"index":{"_index":"a","status":201}},
+            {"index":{"status":400,"error":{"type":"document_parsing_exception",
+                "reason":"failed to parse field [n]. Preview of field's value: 'secret'"}}},
+            {"index":{"status":429,"error":{"type":"es_rejected_execution_exception","reason":"x"}}},
+            {"create":{"status":409,"error":{"type":"version_conflict_engine_exception"}}},
+            {"index":{"status":503}}]}"#;
+        for kind in [DestinationKind::ElasticBulk, DestinationKind::Opensearch] {
+            assert_eq!(read(kind, body, 5), (vec![2, 4], vec![1], 0));
+            assert_eq!(read(kind, body, 9), (vec![], vec![], 3));
+        }
+        let answer = not_taken(DestinationKind::ElasticBulk, body.as_bytes(), 5);
+        assert_eq!(
+            answer.reason,
+            "status 400 document_parsing_exception failed to parse field [n]."
+        );
+        assert_eq!(answer.count(), 3);
+
+        for taken in [
+            r#"{"took":3,"errors":false,"items":[{"index":{"status":201}}]}"#,
+            r#"{"errors":true}"#,
+            "",
+            "ok",
+        ] {
+            assert_eq!(
+                not_taken(DestinationKind::ElasticBulk, taken.as_bytes(), 1).count(),
+                0
+            );
+        }
+    }
+
+    #[test]
+    fn kinesis_answers_name_the_records_to_send_again() {
+        let body = r#"{"FailedRecordCount":1,"Records":[
+            {"SequenceNumber":"1","ShardId":"s","ErrorCode":null},
+            {"ErrorCode":"ProvisionedThroughputExceededException","ErrorMessage":"Rate exceeded"}]}"#;
+        assert_eq!(
+            read(DestinationKind::Kinesis, body, 2),
+            (vec![1], vec![], 0)
+        );
+        assert_eq!(
+            not_taken(DestinationKind::Kinesis, body.as_bytes(), 2).reason,
+            "ProvisionedThroughputExceededException Rate exceeded"
+        );
+        assert_eq!(read(DestinationKind::Kinesis, "{}", 2), (vec![], vec![], 0));
+    }
+
+    #[test]
+    fn cloudwatch_answers_name_the_events_outside_the_allowed_time() {
+        let body = r#"{"nextSequenceToken":"1","rejectedLogEventsInfo":
+            {"tooOldLogEventEndIndex":1,"expiredLogEventEndIndex":2,"tooNewLogEventStartIndex":4}}"#;
+        let kind = DestinationKind::CloudwatchLogs;
+        assert_eq!(read(kind, body, 5), (vec![], vec![0, 1, 4], 0));
+        assert_eq!(
+            read(kind, r#"{"nextSequenceToken":"1"}"#, 5),
+            (vec![], vec![], 0)
+        );
+    }
+
+    #[test]
+    fn bigquery_answers_name_the_rows_with_an_error() {
+        let body = r#"{"kind":"x","insertErrors":[
+            {"index":0,"errors":[{"reason":"stopped","message":""}]},
+            {"index":2,"errors":[{"reason":"invalid","message":"no such field: a."}]}]}"#;
+        let answer = not_taken(DestinationKind::Bigquery, body.as_bytes(), 3);
+        assert_eq!((answer.again, answer.refused), (vec![0], vec![2]));
+        assert_eq!(answer.reason, "invalid no such field: a.");
+    }
+
+    #[test]
+    fn otlp_answers_have_the_number_of_refused_logs() {
+        let partial = b"\x0a\x07\x08\x03\x12\x03bad";
+        let answer = not_taken(DestinationKind::OtlpHttp, partial, 10);
+        assert_eq!((answer.unnamed, &answer.reason[..]), (3, "bad"));
+        let json = r#"{"partialSuccess":{"rejectedLogRecords":"12","errorMessage":"bad"}}"#;
+        assert_eq!(
+            read(DestinationKind::OtlpGrpc, json, 10),
+            (vec![], vec![], 10)
+        );
+        for taken in [&b""[..], b"\x0a\x00", b"{}", b"\xff\xff"] {
+            assert_eq!(not_taken(DestinationKind::OtlpHttp, taken, 10).count(), 0);
+        }
+    }
+
+    #[test]
+    fn clickhouse_can_fail_after_it_answered_200() {
+        let kind = DestinationKind::Clickhouse;
+        let body = "Code: 241. DB::Exception: Memory limit exceeded";
+        assert_eq!(read(kind, body, 2), (vec![0, 1], vec![], 0));
+        assert_eq!(read(kind, "", 2), (vec![], vec![], 0));
+    }
+}

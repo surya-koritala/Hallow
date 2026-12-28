@@ -14,11 +14,14 @@
 
 use crate::config::ClientTlsConfig;
 use crate::destinations::push_json_str;
-use crate::sources::{OtlpLogBatchEncoder, SourceMetrics, SourceSink, mini_json, resolve_secret};
+use crate::sources::{
+    API_TIMEOUT, OtlpLogBatchEncoder, SourceMetrics, SourceSink, mini_json, resolve_secret,
+};
+use crate::tls::read_body;
 use bytes::Bytes;
 use http::header::{AUTHORIZATION, CONTENT_TYPE, LINK, RETRY_AFTER, USER_AGENT};
 use http::{HeaderName, Method, Request, StatusCode};
-use http_body_util::{BodyExt, Full};
+use http_body_util::Full;
 use serde::Deserialize;
 use std::collections::HashMap;
 use std::fmt::Write as _;
@@ -27,6 +30,7 @@ use std::sync::atomic::Ordering;
 use std::time::{Duration, Instant};
 use tokio::sync::watch;
 use tokio::task::JoinHandle;
+use tokio::time::timeout;
 
 const MAX_COLLECTOR_RESPONSE_BYTES: usize = 32 * 1024 * 1024;
 const MAX_RETRY_AFTER_SECS: u64 = 60;
@@ -502,11 +506,11 @@ async fn acquire_oauth2_token(
         .header(USER_AGENT, "hallow-collector/0.8")
         .body(Full::new(Bytes::from(form)))
         .ok()?;
-    let resp = client.request(req).await.ok()?;
+    let resp = timeout(API_TIMEOUT, client.request(req)).await.ok()?.ok()?;
     if !resp.status().is_success() {
         return None;
     }
-    let bytes = resp.into_body().collect().await.ok()?.to_bytes();
+    let bytes = read_body(resp, MAX_COLLECTOR_RESPONSE_BYTES, API_TIMEOUT).await?;
     let mut access_token = String::new();
     let mut expires_in = 3600u64;
     let _ = mini_json::for_each_object_field(&bytes, |k, v| match k {
@@ -771,19 +775,12 @@ pub async fn dry_run_collector(
         .get(LINK)
         .and_then(|v| v.to_str().ok())
         .and_then(parse_link_header_next);
-    let Ok(collected) = resp.into_body().collect().await else {
+    let Some(body) = read_body(resp, MAX_COLLECTOR_RESPONSE_BYTES, API_TIMEOUT).await else {
         return mk_err(
             status_code,
-            "failed reading collector response body".to_owned(),
+            "collector response is larger than 32 MiB or did not end in time".to_owned(),
         );
     };
-    let body = collected.to_bytes();
-    if body.len() > MAX_COLLECTOR_RESPONSE_BYTES {
-        return mk_err(
-            status_code,
-            "collector response exceeded 32 MiB safety limit".to_owned(),
-        );
-    }
     let latency_ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
     if !status.is_success() {
         let snippet = String::from_utf8_lossy(&body[..body.len().min(200)]).into_owned();
@@ -880,7 +877,7 @@ async fn run_single_poll_cycle(
             }
             break;
         };
-        let Ok(resp) = client.request(req).await else {
+        let Ok(Ok(resp)) = timeout(API_TIMEOUT, client.request(req)).await else {
             break;
         };
 
@@ -919,14 +916,10 @@ async fn run_single_poll_cycle(
             .and_then(|v| v.to_str().ok())
             .and_then(parse_link_header_next);
 
-        let Ok(collected) = resp.into_body().collect().await else {
-            break;
-        };
-        let body = collected.to_bytes();
-        if body.len() > MAX_COLLECTOR_RESPONSE_BYTES {
+        let Some(body) = read_body(resp, MAX_COLLECTOR_RESPONSE_BYTES, API_TIMEOUT).await else {
             metrics.rejected_bad_payload.fetch_add(1, Ordering::Relaxed);
             break;
-        }
+        };
 
         let mut emitted = 0usize;
         if let Some((otlp, n)) =

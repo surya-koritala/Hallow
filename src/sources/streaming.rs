@@ -10,11 +10,13 @@
 
 use crate::config::ClientTlsConfig;
 use crate::sources::{
-    OtlpLogBatchEncoder, SourceMetrics, SourceSink, decompress_http_body, mini_json, resolve_secret,
+    API_TIMEOUT, OtlpLogBatchEncoder, SourceMetrics, SourceSink, decompress_http_body, mini_json,
+    resolve_secret,
 };
+use crate::tls::read_body;
 use bytes::Bytes;
 use http::{Method, Request};
-use http_body_util::{BodyExt, Full};
+use http_body_util::Full;
 use object_store::aws::AmazonS3Builder;
 use object_store::local::LocalFileSystem;
 use object_store::path::Path as ObjPath;
@@ -31,8 +33,10 @@ use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::net::TcpStream;
 use tokio::sync::watch;
 use tokio::task::JoinHandle;
+use tokio::time::timeout;
 
 const MAX_KAFKA_FRAME: usize = 32 * 1024 * 1024;
+const MAX_SQS_RESPONSE_BYTES: usize = 16 * 1024 * 1024;
 const MAX_S3_OBJECT_BYTES: usize = 64 * 1024 * 1024;
 
 // ============================================================================
@@ -1511,11 +1515,11 @@ async fn sqs_form_post_with_creds(
     let req = req_b
         .body(Full::new(Bytes::from(form_body.to_owned())))
         .ok()?;
-    let resp = client.request(req).await.ok()?;
+    let resp = timeout(API_TIMEOUT, client.request(req)).await.ok()?.ok()?;
     if !resp.status().is_success() {
         return None;
     }
-    let bytes = resp.into_body().collect().await.ok()?.to_bytes();
+    let bytes = read_body(resp, MAX_SQS_RESPONSE_BYTES, API_TIMEOUT).await?;
     Some(String::from_utf8_lossy(&bytes).into_owned())
 }
 
@@ -1620,6 +1624,7 @@ mod tests {
     use flate2::Compression;
     use flate2::write::GzEncoder;
     use http::{Response, StatusCode};
+    use http_body_util::BodyExt as _;
     use hyper::body::Incoming;
     use hyper::service::service_fn;
     use hyper_util::rt::{TokioExecutor, TokioIo};

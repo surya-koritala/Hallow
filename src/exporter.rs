@@ -890,7 +890,7 @@ async fn send_once(
     if status == 429 || status >= 500 {
         return SendOutcome::RetryableFail;
     }
-    if status >= 400 {
+    if status >= 300 {
         return SendOutcome::PermanentFail;
     }
 
@@ -915,6 +915,8 @@ async fn send_once(
         {
             return classify_grpc_status(gs);
         }
+        // Every answer has a status. Without it the request was cut off on its way.
+        return SendOutcome::RetryableFail;
     }
 
     SendOutcome::Ok

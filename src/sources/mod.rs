@@ -932,6 +932,8 @@ static SOURCE_DROP_LOG: crate::obslog::RateLimitedLog = crate::obslog::RateLimit
 static SOURCE_CUT_LOG: crate::obslog::RateLimitedLog = crate::obslog::RateLimitedLog::new();
 
 /// How long the batches of a stream source may still wait for room after a shutdown began.
+/// How long an API may take to answer. SQS and Pub/Sub wait for new messages themselves, up to 90 s.
+pub(crate) const API_TIMEOUT: Duration = Duration::from_secs(100);
 pub(crate) const TCP_SHUTDOWN_DRAIN_TIMEOUT: Duration = Duration::from_millis(250);
 
 /// The shutdown signal of one connection. Its batches share one [`TCP_SHUTDOWN_DRAIN_TIMEOUT`], so

@@ -8,7 +8,7 @@ use crate::sources::collectors::encode_base64;
 use bytes::Bytes;
 use http::header::{HOST, PROXY_AUTHORIZATION};
 use http::{HeaderValue, Request, Response, Uri};
-use http_body_util::Full;
+use http_body_util::{BodyExt as _, Full, Limited};
 use hyper::body::Incoming;
 use hyper_rustls::{HttpsConnector, HttpsConnectorBuilder};
 use hyper_util::client::legacy::{Client, connect::HttpConnector};
@@ -20,11 +20,23 @@ use rustls_pki_types::{CertificateDer, PrivateKeyDer, ServerName};
 use std::fmt;
 use std::future::Future;
 use std::sync::{Arc, RwLock};
+use std::time::Duration;
 use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
 use tokio::net::TcpStream;
 use tokio_rustls::{TlsAcceptor, TlsConnector};
 
 const MAX_PROXY_HEADER_BYTES: usize = 16 * 1024;
+
+/// The body of `resp`, unless it is larger than `max` or takes longer than `wait`.
+pub(crate) async fn read_body(
+    resp: Response<Incoming>,
+    max: usize,
+    wait: Duration,
+) -> Option<Bytes> {
+    let body = Limited::new(resp.into_body(), max).collect();
+    let body = tokio::time::timeout(wait, body).await.ok()?.ok()?;
+    Some(body.to_bytes())
+}
 
 /// Unified Hyper connector supporting both `http://` and `https://` (`rustls` + `HTTP/1.1` + `HTTP/2`).
 pub type HttpOrHttpsConnector = HttpsConnector<HttpConnector>;
@@ -1083,7 +1095,6 @@ impl ReloadableHttpClient {
 mod tests {
     use super::*;
     use http::{Method, StatusCode};
-    use http_body_util::BodyExt as _;
     use hyper::service::service_fn;
     use std::collections::HashMap;
     use std::error::Error as _;

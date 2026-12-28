@@ -19,11 +19,11 @@ use crate::destinations::{
     push_json_str,
 };
 use crate::sources::resolve_secret;
-use crate::tls::HallowHttpClient;
+use crate::tls::{HallowHttpClient, read_body};
 use bytes::Bytes;
 use http::header::{AUTHORIZATION, CONTENT_TYPE, USER_AGENT};
 use http::{Method, Request};
-use http_body_util::{BodyExt, Full};
+use http_body_util::Full;
 use std::fmt::Write as _;
 use std::io::Write as _;
 use std::sync::Arc;
@@ -846,7 +846,7 @@ pub async fn register_iceberg_files(
         .map_err(|e| e.to_string())?;
     let resp = client.request(req).await.map_err(|e| e.to_string())?;
     let status = resp.status();
-    let _ = resp.into_body().collect().await;
+    let _ = read_body(resp, 1024 * 1024, Duration::from_secs(10)).await;
     if status.is_success() {
         Ok(())
     } else {
@@ -863,6 +863,7 @@ mod tests {
         spawn_splunk_s2s_source, spawn_syslog_source,
     };
     use http::{Response, StatusCode};
+    use http_body_util::BodyExt as _;
     use hyper::body::Incoming;
     use hyper::service::service_fn;
     use hyper_util::rt::{TokioExecutor, TokioIo};
