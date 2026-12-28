@@ -154,7 +154,7 @@ export const SEARCH_INDEX: SearchEntry[] = [
     anchor: 'overview',
     category: 'Quickstart',
     title: '5-Second Overview & Architecture',
-    summary: '~21 MiB pure-Rust telemetry router (#![forbid(unsafe_code)], ~35 MB Distroless image) cutting SIEM bills up to 95%.',
+    summary: '~21 MiB pure-Rust telemetry router (#![forbid(unsafe_code)], ~57 MB Distroless image) cutting SIEM bills up to 95%.',
     keywords: 'rust telemetry router otlp siem parquet distroless unsafe_code binary overview',
   },
   {

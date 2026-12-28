@@ -309,9 +309,9 @@ impl<F: FnMut(LogText<'_>)> FrameScan for MarkedScan<'_, F> {
 }
 
 /// Most bytes taken from a connection in one read.
-const READ_BYTES: usize = 128 * 1024;
+const READ_BYTES: usize = 256 * 1024;
 /// Text of a connection between two reads. Usually it is the start of one message.
-const READ_BUF_BYTES: usize = 160 * 1024;
+const READ_BUF_BYTES: usize = 320 * 1024;
 const MIN_ROOM_BYTES: usize = 16 * 1024;
 /// A connection that waits keeps this much itself instead of a whole read buffer.
 const MAX_REST_BYTES: usize = 16 * 1024;

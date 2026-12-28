@@ -1,7 +1,10 @@
-# Multi-stage static musl build -> distroless/static:nonroot (~35 MB, zero shell, zero glibc).
-FROM rust:1.97-alpine AS builder
+# Multi-stage build -> distroless/cc:nonroot, which has no shell. With glibc and not with musl, which
+# copies memory so slowly that short logs only run at 86% of the speed.
+FROM rust:1.97-bookworm AS builder
 
-RUN apk add --no-cache musl-dev gcc g++ make cmake perl linux-headers
+RUN apt-get update \
+    && apt-get install -y --no-install-recommends cmake \
+    && rm -rf /var/lib/apt/lists/*
 
 WORKDIR /src
 COPY Cargo.toml Cargo.lock ./
@@ -13,7 +16,7 @@ RUN cargo build --release --bin hallow \
     && mkdir -p /data/hallow-cold /data/hallow-wal \
     && chown 65532:65532 /data/hallow-cold /data/hallow-wal
 
-FROM gcr.io/distroless/static-debian12:nonroot
+FROM gcr.io/distroless/cc-debian12:nonroot
 
 LABEL org.opencontainers.image.title="Hallow" \
       org.opencontainers.image.description="Ultra-fast telemetry router that cuts observability & SIEM bills up to 95%." \

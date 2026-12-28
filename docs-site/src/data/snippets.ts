@@ -61,7 +61,7 @@ hallow version`,
     id: 'docker',
     label: 'Docker',
     lang: 'sh',
-    filename: 'Multi-arch ~35 MB OCI image (amd64 + arm64)',
+    filename: 'Multi-arch ~57 MB OCI image (amd64 + arm64)',
     note: 'Zero shell, zero package manager, non-root Distroless container published to GHCR.',
     code: `docker run --rm \\
   -p 4317:4317 -p 4318:4318 -p 9090:9090 \\

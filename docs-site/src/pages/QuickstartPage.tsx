@@ -15,7 +15,7 @@ export function QuickstartPage(props: QuickstartPageProps) {
         <h1 class="page-title">Cut observability &amp; SIEM bills up to 95% without losing a single error.</h1>
         <p class="page-lead">
           <strong>Hallow</strong> is a single <code>~21 MiB</code> pure-Rust binary (
-          <code>#![forbid(unsafe_code)]</code>, <code>~35 MB</code> Distroless OCI image, zero C dependencies by
+          <code>#![forbid(unsafe_code)]</code>, <code>~57 MB</code> Distroless OCI image, zero C dependencies by
           default) that sits in front of any SIEM, observability backend, or data lake. It ingests logs, metrics, and
           traces from 25+ protocols, applies zero-allocation filtering, PII redaction, Drain folding, and tail sampling,
           and archives 100% of raw telemetry to Zstd Parquet on S3, GCS, or Azure.
