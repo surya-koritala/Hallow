@@ -156,6 +156,7 @@ paths = ["C:/Windows/System32/winevt/Logs/Security.evtx"]
 poll_interval_ms = 1000
 default_service = "windows-evtx"
 read_from_beginning = false
+checkpoint_path = "C:/ProgramData/Hallow/data/evtx.json"
 '@
     $utf8NoBom = New-Object System.Text.UTF8Encoding($false)
     [System.IO.File]::WriteAllText($Path, $starter, $utf8NoBom)

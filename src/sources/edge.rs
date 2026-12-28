@@ -17,7 +17,9 @@
 
 use crate::config::ClientTlsConfig;
 use crate::sources::{
-    OtlpLogBatchEncoder, OtlpMetricBatchEncoder, SourceSink, mini_json, resolve_secret, unix_now_ns,
+    OtlpLogBatchEncoder, OtlpMetricBatchEncoder, SOURCE_DROP_LOG, SourceSink, StreamStop,
+    cloud_streams::{load_string_map_checkpoint, save_string_map_checkpoint},
+    mini_json, resolve_secret, unix_now_ns,
 };
 use crate::tls::{HallowHttpClient, build_http_client};
 use bytes::Bytes;
@@ -1603,6 +1605,7 @@ where
     let mut line_buf = Vec::with_capacity(4096);
     let mut pending_cursor: Option<String> = None;
     let mut committed_cursor: Option<String> = None;
+    let mut stop = StreamStop::new(&shutdown_rx);
 
     loop {
         if *shutdown_rx.borrow() {
@@ -1638,7 +1641,9 @@ where
                                             cursor_store,
                                             &mut pending_cursor,
                                             &mut committed_cursor,
-                                        );
+                                            &mut stop,
+                                        )
+                                        .await;
                                     }
                                 } else {
                                     metrics.journald_filtered.fetch_add(1, Ordering::Relaxed);
@@ -1663,7 +1668,9 @@ where
                     cursor_store,
                     &mut pending_cursor,
                     &mut committed_cursor,
-                );
+                    &mut stop,
+                )
+                .await;
             }
         }
     }
@@ -1675,7 +1682,9 @@ where
         cursor_store,
         &mut pending_cursor,
         &mut committed_cursor,
-    );
+        &mut stop,
+    )
+    .await;
     committed_cursor
 }
 
@@ -1727,21 +1736,37 @@ fn encode_journald_entry(
     );
 }
 
-fn flush_journald_batch(
+/// Hand the batch over, waiting for room, and then save the cursor. While this waits, nothing is
+/// read, so `journalctl` waits too.
+async fn flush_journald_batch(
     enc: &mut OtlpLogBatchEncoder,
     sink: &Arc<dyn SourceSink>,
     metrics: &Arc<EdgeSourcesMetrics>,
     cursor_store: &JournaldCursorStore,
     pending_cursor: &mut Option<String>,
     committed_cursor: &mut Option<String>,
+    stop: &mut StreamStop,
 ) {
     if let Some((payload, n)) = enc.finish() {
-        if sink.send_logs(payload) {
+        if stop.retry(|| sink.send_logs(payload.clone())).await {
             metrics
                 .journald_records
                 .fetch_add(n as u64, Ordering::Relaxed);
         } else {
-            metrics.backpressure_drops.fetch_add(1, Ordering::Relaxed);
+            // With a saved cursor, the next start reads these logs again.
+            *pending_cursor = None;
+            if cursor_store.path().is_none() {
+                metrics.backpressure_drops.fetch_add(1, Ordering::Relaxed);
+                SOURCE_DROP_LOG.emit(
+                    crate::config::LogLevel::Error,
+                    "source_events_dropped",
+                    &[
+                        ("source", "journald"),
+                        ("dropped_events", &n.to_string()),
+                        ("reason", "shutdown_timeout"),
+                    ],
+                );
+            }
             return;
         }
     }
@@ -1879,8 +1904,11 @@ pub struct K8sEventsSourceConfig {
     pub bearer_token_env: String,
     /// Poll interval in milliseconds (`500..=300_000`, default `5_000`).
     pub poll_interval_ms: u64,
-    /// Bounded FIFO dedup table capacity (`64..=500_000`, default `16_384`).
+    /// Bounded FIFO dedup table capacity (`64..=500_000`, default `16_384`). It grows to the number
+    /// of events the API lists, so that listed events are not sent twice.
     pub max_dedup_entries: usize,
+    /// File that remembers which events were sent, so that a restart does not send them again.
+    pub checkpoint_path: String,
     /// `service.name` attached to emitted OTLP log batches (default `"k8s-events"`).
     pub service: String,
     /// Outbound TLS / mTLS configuration for the Kubernetes API server.
@@ -1898,6 +1926,7 @@ impl Default for K8sEventsSourceConfig {
             bearer_token_env: String::new(),
             poll_interval_ms: DEFAULT_K8S_POLL_INTERVAL_MS,
             max_dedup_entries: DEFAULT_K8S_MAX_DEDUP_ENTRIES,
+            checkpoint_path: String::new(),
             service: "k8s-events".to_owned(),
             tls: ClientTlsConfig::default(),
         }
@@ -2164,6 +2193,39 @@ impl K8sEventDeduper {
         true
     }
 
+    /// Raise the capacity to at least `entries`.
+    fn make_room_for(&mut self, entries: usize) {
+        self.max_entries = self.max_entries.max(entries);
+    }
+
+    /// Remember the events that an earlier run saved with [`Self::save`].
+    fn load(&mut self, path: &str) {
+        let saved = load_string_map_checkpoint(path);
+        self.make_room_for(saved.len());
+        for (key, count) in saved {
+            if let (Some((id, version)), Ok(count)) = (key.rsplit_once(' '), count.parse()) {
+                self.check_and_insert(&K8sEventRecord {
+                    uid: id.to_owned(),
+                    resource_version: version.to_owned(),
+                    count,
+                    ..Default::default()
+                });
+            }
+        }
+    }
+
+    fn save(&self, path: &str) {
+        if path.trim().is_empty() {
+            return;
+        }
+        let map = self
+            .order
+            .iter()
+            .map(|(id, version, count)| (format!("{id} {version}"), count.to_string()))
+            .collect();
+        save_string_map_checkpoint(path, &map);
+    }
+
     /// Current number of deduplication keys stored.
     #[inline]
     pub fn len(&self) -> usize {
@@ -2356,6 +2418,8 @@ pub fn spawn_k8s_events_source(
         let mut ticker = tokio::time::interval(Duration::from_millis(cfg.poll_interval_ms));
         ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
         let mut deduper = K8sEventDeduper::new(cfg.max_dedup_entries);
+        deduper.load(&cfg.checkpoint_path);
+        let mut stop = StreamStop::new(&shutdown_rx);
 
         loop {
             if *shutdown_rx.borrow() {
@@ -2370,6 +2434,7 @@ pub fn spawn_k8s_events_source(
                     match fetch_k8s_events_once(&client, &cfg).await {
                         Ok(events) => {
                             let mut fresh = Vec::new();
+                            deduper.make_room_for(events.len());
                             for ev in events {
                                 if deduper.check_and_insert(&ev) {
                                     fresh.push(ev);
@@ -2380,12 +2445,13 @@ pub fn spawn_k8s_events_source(
                             if let Some((payload, n)) =
                                 encode_k8s_events_to_otlp(&fresh, &cfg.service)
                             {
-                                if sink.send_logs(payload) {
+                                // Events not sent before a shutdown are not saved as sent, so the
+                                // next start reads them from the API again.
+                                if stop.retry(|| sink.send_logs(payload.clone())).await {
                                     metrics
                                         .k8s_events_emitted
                                         .fetch_add(n as u64, Ordering::Relaxed);
-                                } else {
-                                    metrics.backpressure_drops.fetch_add(1, Ordering::Relaxed);
+                                    deduper.save(&cfg.checkpoint_path);
                                 }
                             }
                         }
@@ -3771,13 +3837,17 @@ Inter-|   Receive                                                |  Transmit
         let bad_store = JournaldCursorStore::new(&dir.to_string_lossy());
         let bp_sink = CaptureSink::new(false);
         let bp_metrics = Arc::new(EdgeSourcesMetrics::default());
-        let (_t1, r1) = watch::channel(false);
+        let (t1, r1) = watch::channel(false);
+        tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(100)).await;
+            let _ = t1.send(true);
+        });
         let _ = ingest_journald_lines(
             BufReader::new(std::io::Cursor::new(big_line.as_slice())),
             &fallback_cfg,
             &(Arc::clone(&bp_sink) as Arc<dyn SourceSink>),
             &bp_metrics,
-            &bad_store,
+            &JournaldCursorStore::new(""),
             r1,
         )
         .await;
@@ -3865,6 +3935,48 @@ Inter-|   Receive                                                |  Transmit
             .is_err()
         );
 
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn journald_waits_for_room_and_saves_no_cursor_for_undelivered_logs() {
+        let dir = unique_temp_dir("journald-full");
+        let store = JournaldCursorStore::new(&dir.join("cursor").to_string_lossy());
+        let cfg = JournaldSourceConfig {
+            enabled: true,
+            batch_size: 1,
+            ..Default::default()
+        };
+        let lines: String = (1..=5)
+            .map(|i| format!("{{\"__CURSOR\":\"c{i}\",\"MESSAGE\":\"m{i}\"}}\n"))
+            .collect();
+        for (room_comes, delivered, cursor) in [(false, 0, None), (true, 5, Some("c5"))] {
+            let sink = CaptureSink::new(false);
+            let metrics = Arc::new(EdgeSourcesMetrics::default());
+            let (tx, rx) = watch::channel(false);
+            let later = Arc::clone(&sink);
+            tokio::spawn(async move {
+                tokio::time::sleep(Duration::from_millis(100)).await;
+                if room_comes {
+                    later.accept.store(true, Ordering::Relaxed);
+                    tokio::time::sleep(Duration::from_secs(2)).await;
+                }
+                let _ = tx.send(true);
+            });
+            let last = ingest_journald_lines(
+                BufReader::new(std::io::Cursor::new(lines.as_bytes())),
+                &cfg,
+                &(Arc::clone(&sink) as Arc<dyn SourceSink>),
+                &metrics,
+                &store,
+                rx,
+            )
+            .await;
+            assert_eq!(sink.logs.lock().unwrap().len(), delivered);
+            assert_eq!(last.as_deref(), cursor);
+            assert_eq!(store.load().as_deref(), cursor);
+            assert_eq!(metrics.backpressure_drops.load(Ordering::Relaxed), 0);
+        }
         let _ = fs::remove_dir_all(&dir);
     }
 
@@ -4345,13 +4457,45 @@ Inter-|   Receive                                                |  Transmit
             bp_rx,
         )
         .unwrap();
+        // The events wait until there is room.
         wait_until(
-            || bp_metrics.backpressure_drops.load(Ordering::Relaxed) >= 1,
+            || bp_metrics.k8s_events_polls.load(Ordering::Relaxed) >= 1,
+            Duration::from_secs(2),
+        )
+        .await;
+        tokio::time::sleep(Duration::from_millis(700)).await;
+        assert_eq!(bp_metrics.k8s_events_emitted.load(Ordering::Relaxed), 0);
+        bp_sink.accept.store(true, Ordering::Relaxed);
+        wait_until(
+            || bp_metrics.k8s_events_emitted.load(Ordering::Relaxed) == 2,
             Duration::from_secs(2),
         )
         .await;
         let _ = bp_tx.send(true);
         bp_handle.join().await;
+        assert_eq!(bp_metrics.backpressure_drops.load(Ordering::Relaxed), 0);
+
+        // With a checkpoint, a restart does not send the same events again. Events that found no
+        // room before the shutdown are not remembered.
+        let saved_cfg = K8sEventsSourceConfig {
+            checkpoint_path: tok_dir.join("events.json").to_string_lossy().into_owned(),
+            ..cfg.clone()
+        };
+        for (accept, sent) in [(false, 0), (true, 2), (true, 0)] {
+            let run_metrics = Arc::new(EdgeSourcesMetrics::default());
+            let (run_tx, run_rx) = watch::channel(false);
+            let run = spawn_k8s_events_source(
+                &saved_cfg,
+                CaptureSink::new(accept) as Arc<dyn SourceSink>,
+                Arc::clone(&run_metrics),
+                run_rx,
+            )
+            .unwrap();
+            tokio::time::sleep(Duration::from_millis(300)).await;
+            let _ = run_tx.send(true);
+            run.join().await;
+            assert_eq!(run_metrics.k8s_events_emitted.load(Ordering::Relaxed), sent);
+        }
 
         let err_metrics = Arc::new(EdgeSourcesMetrics::default());
         let (err_tx, err_rx) = watch::channel(false);

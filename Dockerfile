@@ -16,7 +16,7 @@ RUN cargo build --release --bin hallow \
     && mkdir -p /data/hallow-cold /data/hallow-wal \
     && chown 65532:65532 /data/hallow-cold /data/hallow-wal
 
-FROM gcr.io/distroless/cc-debian12:nonroot
+FROM gcr.io/distroless/cc-debian13:nonroot
 
 LABEL org.opencontainers.image.title="Hallow" \
       org.opencontainers.image.description="Ultra-fast telemetry router that cuts observability & SIEM bills up to 95%." \

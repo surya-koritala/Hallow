@@ -3395,6 +3395,11 @@
           "type": "boolean",
           "default": true,
           "description": "Emit existing records on first scan (true) or tail only newly appended records (false)."
+        },
+        "checkpoint_path": {
+          "type": "string",
+          "default": "",
+          "description": "File that remembers how far each .evtx file was read, so that a restart continues there."
         }
       }
     },
@@ -3728,6 +3733,11 @@
           "maximum": 500000,
           "default": 16384,
           "description": "Bounded FIFO deduplication table capacity."
+        },
+        "checkpoint_path": {
+          "type": "string",
+          "default": "",
+          "description": "File that remembers which events were sent, so that a restart does not send them again."
         },
         "service": {
           "type": "string",

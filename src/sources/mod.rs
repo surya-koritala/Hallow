@@ -952,7 +952,7 @@ impl StreamStop {
     }
 
     /// Repeat `send` until it succeeds. Returns false when the time after a shutdown is used up.
-    async fn retry(&mut self, send: impl Fn() -> bool) -> bool {
+    pub(super) async fn retry(&mut self, send: impl Fn() -> bool) -> bool {
         if send() {
             return true;
         }

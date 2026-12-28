@@ -215,7 +215,7 @@ fn truncate_utf8(s: &str, max_bytes: usize) -> &str {
     &s[..end]
 }
 
-fn load_string_map_checkpoint(path: &str) -> HashMap<String, String> {
+pub(super) fn load_string_map_checkpoint(path: &str) -> HashMap<String, String> {
     let mut map = HashMap::new();
     let trimmed = path.trim();
     if trimmed.is_empty() {
@@ -232,7 +232,9 @@ fn load_string_map_checkpoint(path: &str) -> HashMap<String, String> {
     map
 }
 
-fn save_string_map_checkpoint(path: &str, map: &HashMap<String, String>) {
+static CHECKPOINT_LOG: crate::obslog::RateLimitedLog = crate::obslog::RateLimitedLog::new();
+
+pub(super) fn save_string_map_checkpoint(path: &str, map: &HashMap<String, String>) {
     let trimmed = path.trim();
     if trimmed.is_empty() {
         return;
@@ -255,8 +257,14 @@ fn save_string_map_checkpoint(path: &str, map: &HashMap<String, String>) {
     }
     out.push('}');
     let tmp = format!("{trimmed}.tmp");
-    if std::fs::write(&tmp, out.as_bytes()).is_ok() {
-        let _ = std::fs::rename(&tmp, trimmed);
+    if let Err(e) =
+        std::fs::write(&tmp, out.as_bytes()).and_then(|()| std::fs::rename(&tmp, trimmed))
+    {
+        CHECKPOINT_LOG.emit(
+            crate::config::LogLevel::Error,
+            "checkpoint_not_saved",
+            &[("path", trimmed), ("error", &e.to_string())],
+        );
     }
 }
 

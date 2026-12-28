@@ -12,7 +12,7 @@ use http_body_util::{BodyExt as _, Full, Limited};
 use hyper::body::Incoming;
 use hyper_rustls::{HttpsConnector, HttpsConnectorBuilder};
 use hyper_util::client::legacy::{Client, connect::HttpConnector};
-use hyper_util::rt::{TokioExecutor, TokioIo};
+use hyper_util::rt::{TokioExecutor, TokioIo, TokioTimer};
 use rustls::server::WebPkiClientVerifier;
 use rustls::{ClientConfig, RootCertStore, ServerConfig};
 use rustls_pki_types::pem::PemObject;
@@ -916,6 +916,19 @@ pub fn build_client_config(cfg: &ClientTlsConfig) -> Result<ClientConfig, TlsErr
     Ok(client_cfg)
 }
 
+/// How long a connection attempt may take.
+const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
+/// Unused connections are closed before load balancers, which often wait 60 seconds, drop them.
+const POOL_IDLE: Duration = Duration::from_secs(50);
+/// Silence on a TCP connection before the system checks that the other side is still there.
+const TCP_KEEPALIVE: Duration = Duration::from_secs(60);
+const TCP_KEEPALIVE_EVERY: Duration = Duration::from_secs(10);
+const TCP_KEEPALIVE_TRIES: u32 = 3;
+/// Silence on an HTTP/2 connection with open requests before a ping is sent.
+const PING_AFTER: Duration = Duration::from_secs(20);
+/// How long the answer to that ping may take before the connection is given up.
+const PING_TIMEOUT: Duration = Duration::from_secs(10);
+
 /// Build a unified Hyper `http://` + `https://` client (with `HTTP/1.1`, `HTTP/2`, `mTLS`,
 /// and corporate HTTP/HTTPS forward proxy support).
 ///
@@ -924,6 +937,15 @@ pub fn build_client_config(cfg: &ClientTlsConfig) -> Result<ClientConfig, TlsErr
 pub fn build_http_client(
     cfg: &ClientTlsConfig,
     http2_only: bool,
+) -> Result<HallowHttpClient, TlsError> {
+    http_client_with_ping(cfg, http2_only, PING_AFTER, PING_TIMEOUT)
+}
+
+fn http_client_with_ping(
+    cfg: &ClientTlsConfig,
+    http2_only: bool,
+    ping_after: Duration,
+    ping_timeout: Duration,
 ) -> Result<HallowHttpClient, TlsError> {
     let proxy_trimmed = cfg.proxy_url.trim();
     if !proxy_trimmed.is_empty()
@@ -938,6 +960,10 @@ pub fn build_http_client(
     let mut connector = HttpConnector::new();
     connector.set_nodelay(true);
     connector.enforce_http(false);
+    connector.set_connect_timeout(Some(CONNECT_TIMEOUT));
+    connector.set_keepalive(Some(TCP_KEEPALIVE));
+    connector.set_keepalive_interval(Some(TCP_KEEPALIVE_EVERY));
+    connector.set_keepalive_retries(Some(TCP_KEEPALIVE_TRIES));
 
     let tls_cfg = build_client_config(cfg)?;
     let mut proxied_tls_cfg = tls_cfg.clone();
@@ -962,7 +988,15 @@ pub fn build_http_client(
             .wrap_connector(connector)
     };
 
+    // Without the ping, every request keeps using an HTTP/2 connection whose other side
+    // vanished, and times out, until the system gives the connection up many minutes later.
     let mut client_builder = Client::builder(TokioExecutor::new());
+    client_builder
+        .timer(TokioTimer::new())
+        .pool_timer(TokioTimer::new())
+        .pool_idle_timeout(POOL_IDLE)
+        .http2_keep_alive_interval(ping_after)
+        .http2_keep_alive_timeout(ping_timeout);
     if http2_only {
         client_builder.http2_only(true);
     }
@@ -1099,7 +1133,7 @@ mod tests {
     use std::collections::HashMap;
     use std::error::Error as _;
     use std::fs;
-    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
     use tokio::net::TcpListener;
 
     #[test]
@@ -1923,5 +1957,92 @@ mod tests {
         proxy_task.await.unwrap();
         origin_task.await.unwrap();
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// An HTTP/2 server behind a relay whose first connection goes silent without closing, as
+    /// when a load balancer or firewall forgets it.
+    async fn spawn_forgetful_relay(silent: Arc<AtomicBool>, opened: Arc<AtomicUsize>) -> u16 {
+        let origin = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let origin_addr = origin.local_addr().unwrap();
+        tokio::spawn(async move {
+            while let Ok((tcp, _)) = origin.accept().await {
+                tokio::spawn(
+                    hyper::server::conn::http2::Builder::new(TokioExecutor::new())
+                        .serve_connection(
+                            TokioIo::new(tcp),
+                            service_fn(|_| async {
+                                Ok::<_, std::convert::Infallible>(Response::new(Full::new(
+                                    Bytes::from_static(b"ok"),
+                                )))
+                            }),
+                        ),
+                );
+            }
+        });
+        let relay = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = relay.local_addr().unwrap().port();
+        tokio::spawn(async move {
+            while let Ok((mut near, _)) = relay.accept().await {
+                let first = opened.fetch_add(1, Ordering::SeqCst) == 0;
+                let silent = Arc::clone(&silent);
+                tokio::spawn(async move {
+                    let mut far = TcpStream::connect(origin_addr).await.unwrap();
+                    let (mut up, mut down) = ([0u8; 4096], [0u8; 4096]);
+                    loop {
+                        let (n, to_far) = tokio::select! {
+                            n = near.read(&mut up) => (n.unwrap_or(0), true),
+                            n = far.read(&mut down) => (n.unwrap_or(0), false),
+                        };
+                        if n == 0 {
+                            return;
+                        }
+                        if first && silent.load(Ordering::SeqCst) {
+                            continue;
+                        }
+                        if to_far {
+                            far.write_all(&up[..n]).await.unwrap();
+                        } else {
+                            near.write_all(&down[..n]).await.unwrap();
+                        }
+                    }
+                });
+            }
+        });
+        port
+    }
+
+    #[tokio::test]
+    async fn a_connection_that_went_silent_is_replaced() {
+        let silent = Arc::new(AtomicBool::new(false));
+        let opened = Arc::new(AtomicUsize::new(0));
+        let port = spawn_forgetful_relay(Arc::clone(&silent), Arc::clone(&opened)).await;
+        let uri: Uri = format!("http://127.0.0.1:{port}/").parse().unwrap();
+        let client = http_client_with_ping(
+            &ClientTlsConfig {
+                proxy_url: "none".to_owned(),
+                ..ClientTlsConfig::default()
+            },
+            true,
+            Duration::from_millis(200),
+            Duration::from_millis(200),
+        )
+        .unwrap();
+        assert_eq!(
+            client.get(uri.clone()).await.unwrap().status(),
+            StatusCode::OK
+        );
+        assert_eq!(opened.load(Ordering::SeqCst), 1);
+
+        silent.store(true, Ordering::SeqCst);
+        let mut answered = false;
+        for _ in 0..20 {
+            let call = tokio::time::timeout(Duration::from_millis(500), client.get(uri.clone()));
+            if matches!(call.await, Ok(Ok(resp)) if resp.status() == StatusCode::OK) {
+                answered = true;
+                break;
+            }
+        }
+        assert!(answered, "every request stayed on the silent connection");
+        assert_eq!(opened.load(Ordering::SeqCst), 2);
     }
 }

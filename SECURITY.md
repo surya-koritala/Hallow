@@ -28,5 +28,5 @@ We aim to acknowledge reports within **48 hours** and provide a remediation time
 
 - **Memory Safety:** `#![forbid(unsafe_code)]` across the core crate, eliminating buffer overflows and use-after-free bugs in untrusted network/wire parsers.
 - **Bounded Resources:** Strict `max_request_bytes`, `max_decompressed_bytes` (decompression-bomb protection), bounded arenas, bounded queue byte budgets, and linear-time regex execution (`regex-automata`) preventing ReDoS.
-- **Cryptography:** Pure-Rust TLS 1.3/mTLS (`rustls` + `ring`), HMAC-SHA256 signed Fleet bundles, constant-time token comparison, SHA-256 hash-chained audit logs, and NIST SP 800-38G FF1 format-preserving PII encryption.
-- **Minimal Container Surface:** Static `musl` binary packaged on `gcr.io/distroless/static-debian12:nonroot` (no shell, no package manager, non-root UID `65532`).
+- **Cryptography:** TLS 1.3/mTLS with `rustls` and `ring`, HMAC-SHA256 signed Fleet bundles, constant-time token comparison, SHA-256 hash-chained audit logs, and NIST SP 800-38G FF1 format-preserving PII encryption.
+- **Minimal Container Surface:** One binary on `gcr.io/distroless/cc-debian13:nonroot` (no shell, no package manager, non-root UID `65532`).
