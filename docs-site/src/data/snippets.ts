@@ -316,7 +316,7 @@ wal_mode = "on_backpressure"   # "off" | "on_backpressure" | "always"
 wal_dir = "/var/lib/hallow/wal-clickhouse" # NEVER use /tmp (tmpfs) in containers
 wal_max_bytes = "4GiB"         # hard disk cap (64KiB..=64GiB)
 wal_segment_bytes = "16MiB"
-wal_sync_mode = "fsync"        # "fsync" (sync_data per append) | "relaxed"
+wal_sync_mode = "fsync"        # "fsync" (survives a crash of the machine) | "relaxed"
 wal_drain_max_bps = 104857600  # 100 MiB/s paced backlog drain (0 = unlimited)
 
 # Lock-free Closed / Open / HalfOpen circuit breaker

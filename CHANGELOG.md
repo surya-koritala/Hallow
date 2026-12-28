@@ -2,6 +2,16 @@
 
 All notable changes to **Hallow** are documented in this file.
 
+## [Unreleased]
+### Fixed (Long Syslog Messages Were Cut)
+- **Messages up to 1 MB arrive whole (`src/sources/syslog.rs`):** The default of `max_line_bytes` was 64 KB, and a longer message arrived in pieces. It is now 1 MB. A message that is longer than the limit is cut at a word, and `hallow_source_messages_cut_total{source="syslog"}` counts it. If you set `max_line_bytes` yourself, nothing changes.
+- **Large batches are not refused (`src/destinations/router.rs`):** A batch larger than `max_queue_bytes` was dropped. It now goes through when the queue is empty.
+
+### Changed (Speed and Memory)
+- **Crash-safe disk queue about 200 times faster (`src/wal.rs`):** With `wal_mode = "always"` and `wal_sync_mode = "fsync"`, every batch waited for its own flush to the disk. Batches that come in at the same time now share one. A sender still gets its answer only after its data is on the disk. If the disk reports an error, the sender gets an error and sends again.
+- **Less memory with many connections:** 10,000 open syslog connections now take about 320 MB instead of 2.7 GB.
+- **Smaller network buffers with a memory limit of 2 GB or less (`src/sources/mod.rs`):** Linux counts them as memory of the container, which could get it killed while a destination was down.
+
 ## [0.28.3] - 2026-12-28
 ### Fixed (Wrong Year on Syslog Messages From January 1)
 - **Dates without a year get the right one (`src/tape.rs`):** Classic syslog dates such as `Jan  2 10:00:00` have no year. Every version up to `v0.28.2` puts them in 2026, so from January 1, 2027 these logs would be dated a year back. The year now comes from the clock: it is the last one in which the date is not in the future. This also applies to `parse_syslog` and `auto_timestamp` in pipelines.

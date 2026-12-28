@@ -208,7 +208,7 @@ self_id = "hallow-0"
 enabled = false
 udp_addr = "0.0.0.0:5140"
 tcp_addr = "0.0.0.0:6514"
-max_line_bytes = 65536
+max_line_bytes = 1048576
 default_service = "syslog"
 
 [sources.http]

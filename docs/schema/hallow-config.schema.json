@@ -2365,8 +2365,8 @@
         "max_line_bytes": {
           "type": "integer",
           "minimum": 256,
-          "default": 65536,
-          "description": "Maximum single Syslog frame length in bytes."
+          "default": 1048576,
+          "description": "Longest syslog message in bytes. A longer one is cut."
         },
         "default_service": {
           "type": "string",
