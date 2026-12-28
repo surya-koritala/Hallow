@@ -5,6 +5,7 @@ All notable changes to **Hallow** are documented in this file.
 ## [Unreleased]
 ### Changed (License)
 - **Higher free limit (`LICENSE`):** Hallow is now free, including in production, for companies with yearly revenue of US $100M or less. The limit was US $10M. The new limit also applies to `v0.28.0`.
+- **Free trial for larger companies (`LICENSE`):** Companies above US $100M can use Hallow free for 90 days, including in production, before they need a commercial license. This also applies to `v0.28.0`.
 
 ## [0.28.0] - 2026-12-28
 ### Changed (License)
