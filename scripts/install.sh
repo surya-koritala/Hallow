@@ -75,5 +75,8 @@ else
   sudo install -m 0755 "${TMP_DIR}/hallow" "${INSTALL_DIR}/hallow"
 fi
 
+if ! "${INSTALL_DIR}/hallow" --version; then
+  echo "${INSTALL_DIR}/hallow cannot start on this system. On Linux it needs glibc 2.28 or later." >&2
+  exit 1
+fi
 echo "Installed Hallow to ${INSTALL_DIR}/hallow"
-"${INSTALL_DIR}/hallow" --version

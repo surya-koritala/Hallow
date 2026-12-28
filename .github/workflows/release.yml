@@ -63,7 +63,24 @@ jobs:
       - uses: actions/checkout@v7
       - uses: dtolnay/rust-toolchain@1.97.1
       - name: Build release binary
+        if: runner.os != 'Linux'
         run: cargo build --release --bin hallow --target ${{ matrix.target }}
+      # A binary needs the glibc that it was built with or a newer one. This image has 2.28.
+      - name: Build release binary for glibc 2.28 and later (Linux)
+        if: runner.os == 'Linux'
+        run: |
+          docker run --rm -v "${PWD}:/src" -v "${HOME}/.rustup:/root/.rustup" -v "${HOME}/.cargo:/root/.cargo" -w /src \
+            -e PATH=/root/.cargo/bin:/opt/rh/gcc-toolset-14/root/usr/bin:/usr/local/bin:/usr/bin:/bin \
+            "quay.io/pypa/manylinux_2_28_$(uname -m):2026.12.26-1" \
+            cargo build --release --bin hallow --target ${{ matrix.target }}
+          sudo chown -R "$(id -u):$(id -g)" target "${HOME}/.cargo"
+      - name: Start it on older Linux versions
+        if: runner.os == 'Linux'
+        run: |
+          for image in rockylinux:8 amazonlinux:2023 debian:11 ubuntu:20.04 ubuntu:24.04; do
+            echo "${image}"
+            docker run --rm -v "${PWD}/target/${{ matrix.target }}/release/hallow:/hallow" "${image}" /hallow --version
+          done
       - name: Package tarball + SHA-256 (Unix)
         if: runner.os != 'Windows'
         run: |

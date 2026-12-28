@@ -12,7 +12,7 @@
 //!      `max_line_bytes.max(256)` cap and EOF flush via `finish`.
 //!    - `encode_syslog_frame` trims trailing `\r`/`\n` (dropping empty lines), pushes a base
 //!      event (`timestamp_ns = 0`, `severity = 9`, `service = default_service`, `body = line`)
-//!      onto `EventTape`, and runs `parse_syslog_into(..., DEFAULT_SYSLOG_YEAR = 2026)`:
+//!      onto `EventTape`, and runs `parse_syslog_into(..., YEAR_FROM_CLOCK)`:
 //!      - Parses `<PRI>` (`0..=191`), maps `pri & 7` to OTLP severity (`0->21`, `1->20`, `2->19`,
 //!        `3->17`, `4->13`, `5|6->9`, `7->5`) and text (`21..=24->FATAL`, `17..=20->ERROR`,
 //!        `13..=16->WARN`, `9..=12->INFO`, `_->DEBUG`).
@@ -110,7 +110,9 @@ use crate::server::{RuntimeMetrics, append_otlp_attr_kv, load_otlp_log_attrs_int
 use crate::sources::syslog::MAX_SYSLOG_TEXTS;
 use crate::sources::{decompress_http_body, mini_json, unix_now_ns};
 use crate::stateful::encode_ch_string;
-use crate::tape::{ByteRange, EventKind, EventTape, FieldValue, MAX_KEY_BYTES, parse_syslog_into};
+use crate::tape::{
+    ByteRange, EventKind, EventTape, FieldValue, MAX_KEY_BYTES, YEAR_FROM_CLOCK, parse_syslog_into,
+};
 use crate::wire::{
     append_len_field, encode_varint, peek_first_resource_service_name, read_len_delimited,
     read_tag, read_varint, scan_export_logs_request, skip_field,
@@ -127,7 +129,6 @@ use tokio::sync::{OwnedSemaphorePermit, Semaphore, watch};
 
 const WIRE_I64: u8 = 1;
 const WIRE_LEN: u8 = 2;
-const DEFAULT_SYSLOG_YEAR: i32 = 2026;
 const MAX_DIRECT_BATCH_BYTES: usize = 512 * 1024;
 const COMPRESSION_HEADROOM_BYTES: usize = 4096;
 const DEFAULT_OUT_POOL_BUF_BYTES: usize = 256 * 1024;
@@ -1526,7 +1527,7 @@ fn with_structured_data(
     let tape = tape.get_or_insert_with(|| EventTape::with_capacity(8 * 1024, 64, 4));
     tape.clear();
     let event = tape.push_event(EventKind::Log, 0, 9, b"", b"");
-    let _ = parse_syslog_into(tape, event, line, DEFAULT_SYSLOG_YEAR);
+    let _ = parse_syslog_into(tape, event, line, YEAR_FROM_CLOCK);
     let list: Vec<_> = tape
         .iter_fields(event)
         .filter_map(|(name, value)| match value {
@@ -1766,7 +1767,7 @@ fn parse_syslog_text<'a>(
     let mut pos = 0usize;
     let mut ts_ns = 0u64;
     if rest.len() >= 15
-        && let Some(ns) = crate::tape::parse_bsd_syslog_ts(&rest[..15], DEFAULT_SYSLOG_YEAR)
+        && let Some(ns) = crate::tape::parse_bsd_syslog_ts(&rest[..15], YEAR_FROM_CLOCK)
     {
         ts_ns = ns;
         pos = 15;
