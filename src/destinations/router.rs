@@ -11,7 +11,7 @@ use crate::destinations::http_sinks::{
     part_otlp_logs, send_http_destination_batch, split_otlp_payload_in_half,
 };
 use crate::destinations::wire_sinks::{
-    WireDeliverOutcome, send_kafka_batch, send_nats_batch, send_splunk_s2s_batch, send_syslog_batch,
+    KafkaSender, WireDeliverOutcome, send_nats, send_splunk_s2s_batch, send_syslog_batch,
 };
 use crate::destinations::{
     BatchLimits, DestSignal, DestinationConfig, DestinationKind, DestinationRouteConfig,
@@ -748,6 +748,7 @@ struct DestRuntime {
     resolved_cfg: Arc<tokio::sync::OnceCell<DestinationConfig>>,
     metrics: Arc<SingleDestMetrics>,
     client: HallowHttpClient,
+    kafka: Arc<KafkaSender>,
     dlq_store: Option<(Arc<dyn ObjectStore>, String)>,
     quarantine: Arc<Mutex<BoundedQuarantine>>,
     wal: Option<Arc<Mutex<DiskWal>>>,
@@ -1602,6 +1603,7 @@ impl DestinationRouter {
                 resolved_cfg: Arc::new(tokio::sync::OnceCell::new()),
                 metrics: sm,
                 client,
+                kafka: Arc::default(),
                 dlq_store,
                 quarantine,
                 wal_sync: wal.as_ref().and_then(|wal| wal.lock().ok()?.sync()),
@@ -3565,17 +3567,12 @@ async fn send_items(
         return Ok(());
     }
     let kind = cfg.kind;
-    if matches!(
-        kind,
-        DestinationKind::Kafka
-            | DestinationKind::Nats
-            | DestinationKind::Syslog
-            | DestinationKind::SplunkS2s
-    ) {
+    if matches!(kind, DestinationKind::Kafka | DestinationKind::Nats) {
+        return send_to_broker(dest, cfg, items, sent).await;
+    }
+    if matches!(kind, DestinationKind::Syslog | DestinationKind::SplunkS2s) {
         let payload = combine_otlp_items(&otlp_pairs(items));
         let outcome = match kind {
-            DestinationKind::Kafka => send_kafka_batch(cfg, &payload).await,
-            DestinationKind::Nats => send_nats_batch(cfg, &payload).await,
             DestinationKind::Syslog => send_syslog_batch(cfg, &payload).await,
             _ => send_splunk_s2s_batch(cfg, &payload).await,
         };
@@ -3590,6 +3587,46 @@ async fn send_items(
         };
     }
     send_requests(dest, cfg, signal, items, sent).await
+}
+
+async fn send_to_broker(
+    dest: &DestRuntime,
+    cfg: &DestinationConfig,
+    items: &[BatchItem],
+    sent: &mut Sent,
+) -> Result<(), DeliverError> {
+    let pairs = otlp_pairs(items);
+    let payload = combine_otlp_items(&pairs);
+    let took = if cfg.kind == DestinationKind::Kafka {
+        dest.kafka.send(cfg, &payload).await
+    } else {
+        send_nats(cfg, &payload).await
+    };
+    let not_taken = took.not_taken;
+    sent.events += took.events;
+    sent.bytes += took.bytes;
+    sent.batches += usize::from(took.events > 0);
+    if not_taken.count() == 0 {
+        return Ok(());
+    }
+    let error = DeliverError::retryable(not_taken.reason.clone());
+    if not_taken.again.len() == took.events + not_taken.count() {
+        return Err(error);
+    }
+    let mut rows = vec![Row::Taken; took.events + not_taken.count()];
+    mark_rows(cfg, &pairs, &mut rows, 0, &not_taken);
+    let [again, refused] = logs_to_keep(cfg, items, &rows);
+    if !refused.is_empty() {
+        sent.refused.extend(refused);
+        sent.reason = not_taken.reason;
+    }
+    if again.is_empty() {
+        return Ok(());
+    }
+    Err(DeliverError {
+        rest: Some(again),
+        ..error
+    })
 }
 
 fn otlp_pairs(items: &[BatchItem]) -> Vec<(u64, Bytes)> {

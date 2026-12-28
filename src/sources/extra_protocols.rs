@@ -1,7 +1,7 @@
 #![forbid(unsafe_code)]
 //! Pure-safe enterprise ingestion protocols for Hallow (`M14` / `v0.13.0`, zero new crates):
 //!
-//! 1. **NATS / `JetStream`** (`NatsSourceConfig`, `spawn_nats_source`, `nats_publish_batch`):
+//! 1. **NATS / `JetStream`** (`NatsSourceConfig`, `spawn_nats_source`, `NatsPublisher`):
 //!    native text-protocol client (`INFO`, `CONNECT`, `SUB`, `PING`/`PONG`, `MSG`, `HMSG`, `PUB`)
 //!    with optional `TLS`/`mTLS`, auth token, and username/password credentials.
 //! 2. **`InfluxDB` Line Protocol & `Graphite` Plaintext** (`MetricsLineSourceConfig`,
@@ -16,8 +16,9 @@
 //!    pure-Rust `XML` scanner handling standalone `<Event>`, `<Events>`, and `WinRM` `SOAP`
 //!    envelopes with entity-bomb rejection.
 
-use crate::config::{ClientTlsConfig, ServerTlsConfig};
-use crate::destinations::{ExtractedLog, push_json_str};
+use crate::config::{ClientTlsConfig, LogLevel, ServerTlsConfig};
+use crate::destinations::push_json_str;
+use crate::obslog::RateLimitedLog;
 use crate::sources::{
     OtlpLogBatchEncoder, OtlpMetricBatchEncoder, SourceMetrics, SourceSink, StreamStop,
     bind_source_tcp, bind_source_udp, decompress_http_body, mini_json, resolve_secret,
@@ -54,6 +55,12 @@ use tokio_rustls::TlsConnector;
 const MAX_NATS_LINE_BYTES: usize = 64 * 1024;
 const MAX_NATS_PAYLOAD_BYTES: usize = 16 * 1024 * 1024;
 const NATS_CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
+const NATS_INFO_TIMEOUT: Duration = Duration::from_secs(1);
+/// After this time without a word from the server we ask if it is still there.
+const NATS_SILENCE: Duration = Duration::from_mins(1);
+/// The largest message a server takes, if it does not say so.
+const NATS_MAX_PAYLOAD: usize = 1024 * 1024;
+static NATS_LOG: RateLimitedLog = RateLimitedLog::new();
 const DEFAULT_MAX_REQUEST_BYTES: usize = 16 * 1024 * 1024;
 const DEFAULT_MAX_GELF_BYTES: usize = 1_048_576;
 const MAX_GRAPHITE_LINE_BYTES: usize = 64 * 1024;
@@ -311,7 +318,7 @@ impl NatsConn {
     }
 }
 
-fn validate_nats_token(tok: &str, label: &str) -> Result<(), String> {
+pub(crate) fn validate_nats_token(tok: &str, label: &str) -> Result<(), String> {
     if tok.is_empty() || tok.bytes().any(|b| b <= b' ' || b == 0x7f) {
         return Err(format!("invalid NATS {label}"));
     }
@@ -332,27 +339,37 @@ async fn connect_nats(
     tls: &ClientTlsConfig,
     tls_enabled: bool,
 ) -> Result<NatsConn, String> {
-    let tcp = tokio::time::timeout(NATS_CONNECT_TIMEOUT, TcpStream::connect(addr))
+    let mut tcp = tokio::time::timeout(NATS_CONNECT_TIMEOUT, TcpStream::connect(addr))
         .await
         .map_err(|_| format!("NATS connect timed out for '{addr}'"))?
         .map_err(|e| format!("NATS TCP connect failed for '{addr}': {e}"))?;
     let _ = tcp.set_nodelay(true);
-    let stream: Box<dyn NatsIo> = if tls_enabled {
-        let cfg = build_client_config(tls).map_err(|e| e.to_string())?;
-        let sni = ServerName::try_from(extract_host(addr))
-            .map_err(|e| format!("invalid NATS TLS server name: {e}"))?;
-        let tls_stream = tokio::time::timeout(
-            NATS_CONNECT_TIMEOUT,
-            TlsConnector::from(Arc::new(cfg)).connect(sni, tcp),
-        )
-        .await
-        .map_err(|_| format!("NATS TLS handshake timed out for '{addr}'"))?
-        .map_err(|e| format!("NATS TLS handshake failed: {e}"))?;
-        Box::new(tls_stream)
-    } else {
-        Box::new(tcp)
-    };
-    Ok(NatsConn::new(stream))
+    if !tls_enabled {
+        return Ok(NatsConn::new(Box::new(tcp)));
+    }
+    // A server says INFO first and starts TLS after it, unless it is set to start with TLS.
+    let mut info = Vec::new();
+    let _ = tokio::time::timeout(NATS_INFO_TIMEOUT, async {
+        while !info.ends_with(b"\n") && info.len() < MAX_NATS_LINE_BYTES {
+            if !matches!(tcp.read_buf(&mut info).await, Ok(1..)) {
+                break;
+            }
+        }
+    })
+    .await;
+    let cfg = build_client_config(tls).map_err(|e| e.to_string())?;
+    let sni = ServerName::try_from(extract_host(addr))
+        .map_err(|e| format!("invalid NATS TLS server name: {e}"))?;
+    let tls_stream = tokio::time::timeout(
+        NATS_CONNECT_TIMEOUT,
+        TlsConnector::from(Arc::new(cfg)).connect(sni, tcp),
+    )
+    .await
+    .map_err(|_| format!("NATS TLS handshake timed out for '{addr}'"))?
+    .map_err(|e| format!("NATS TLS handshake failed: {e}"))?;
+    let mut conn = NatsConn::new(Box::new(tls_stream));
+    conn.buf = info;
+    Ok(conn)
 }
 
 fn build_nats_connect_cmd(token: Option<&str>, user: &str, pass: Option<&str>) -> String {
@@ -379,12 +396,13 @@ fn build_nats_connect_cmd(token: Option<&str>, user: &str, pass: Option<&str>) -
     cmd
 }
 
+/// Returns the size of the largest message that the server takes.
 async fn nats_handshake(
     conn: &mut NatsConn,
     token: Option<&str>,
     user: &str,
     pass: Option<&str>,
-) -> Result<(), String> {
+) -> Result<usize, String> {
     let deadline = tokio::time::Instant::now() + NATS_CONNECT_TIMEOUT;
     loop {
         let rem = deadline.saturating_duration_since(tokio::time::Instant::now());
@@ -401,7 +419,11 @@ async fn nats_handshake(
             conn.write_all_flush(connect_cmd.as_bytes())
                 .await
                 .map_err(|e| format!("NATS CONNECT write failed: {e}"))?;
-            return Ok(());
+            let max_payload = line.split_once("\"max_payload\":").map(|(_, rest)| rest);
+            let digits = max_payload.and_then(|rest| rest.split([',', '}']).next());
+            return Ok(digits
+                .and_then(|digits| digits.trim().parse().ok())
+                .unwrap_or(NATS_MAX_PAYLOAD));
         }
         if line == "PING" {
             conn.write_all_flush(b"PONG\r\n")
@@ -532,6 +554,18 @@ fn parse_nats_hmsg_header(line: &str) -> Result<(&str, Option<&str>, usize, usiz
     Ok((subj, reply, hdr_bytes, total_bytes))
 }
 
+async fn read_nats_payload(
+    conn: &mut NatsConn,
+    len: usize,
+    wait: Duration,
+) -> Result<Vec<u8>, String> {
+    tokio::time::timeout(wait, conn.read_payload_crlf(len))
+        .await
+        .map_err(|_| "NATS message without its end".to_owned())?
+        .map_err(|e| e.to_string())
+}
+
+#[allow(clippy::too_many_arguments)]
 async fn run_nats_session(
     cfg: &NatsSourceConfig,
     subjects: &[String],
@@ -540,6 +574,7 @@ async fn run_nats_session(
     sink: &Arc<dyn SourceSink>,
     metrics: &Arc<SourceMetrics>,
     shutdown_rx: &mut watch::Receiver<bool>,
+    silence: Duration,
 ) -> Result<(), String> {
     let mut conn = connect_nats(cfg.addr.trim(), &cfg.tls, cfg.tls_enabled).await?;
     nats_handshake(&mut conn, token, cfg.username.trim(), password).await?;
@@ -562,11 +597,23 @@ async fn run_nats_session(
         .map_err(|e| format!("NATS SUB write failed: {e}"))?;
 
     let mut stop = StreamStop::new(shutdown_rx);
+    let mut asked = false;
     loop {
         let maybe_line = tokio::select! {
             _ = shutdown_rx.changed() => return Ok(()),
             res = conn.read_line(MAX_NATS_LINE_BYTES) => res.map_err(|e| e.to_string())?,
+            () = tokio::time::sleep(silence) => {
+                if asked {
+                    return Err("NATS server does not answer".to_owned());
+                }
+                asked = true;
+                conn.write_all_flush(b"PING\r\n")
+                    .await
+                    .map_err(|e| e.to_string())?;
+                continue;
+            }
         };
+        asked = false;
         let Some(line) = maybe_line else {
             return Err("NATS connection closed by peer".to_owned());
         };
@@ -576,10 +623,7 @@ async fn run_nats_session(
                 .map_err(|e| e.to_string())?;
         } else if line.starts_with("MSG ") {
             let (topic, reply, nbytes) = parse_nats_msg_header(&line).map_err(str::to_owned)?;
-            let payload = conn
-                .read_payload_crlf(nbytes)
-                .await
-                .map_err(|e| e.to_string())?;
+            let payload = read_nats_payload(&mut conn, nbytes, silence).await?;
             emit_nats_log_blocking(
                 sink,
                 metrics,
@@ -594,10 +638,7 @@ async fn run_nats_session(
         } else if line.starts_with("HMSG ") {
             let (topic, reply, hdr_bytes, total_bytes) =
                 parse_nats_hmsg_header(&line).map_err(str::to_owned)?;
-            let raw = conn
-                .read_payload_crlf(total_bytes)
-                .await
-                .map_err(|e| e.to_string())?;
+            let raw = read_nats_payload(&mut conn, total_bytes, silence).await?;
             emit_nats_log_blocking(
                 sink,
                 metrics,
@@ -679,6 +720,7 @@ pub fn spawn_nats_source(
                 &sink,
                 &metrics,
                 &mut shutdown_rx,
+                NATS_SILENCE,
             )
             .await;
             if *shutdown_rx.borrow() {
@@ -687,7 +729,9 @@ pub fn spawn_nats_source(
             if start.elapsed() > Duration::from_secs(5) {
                 backoff = Duration::from_millis(100);
             }
-            if res.is_err() {
+            if let Err(reason) = res {
+                let fields = [("addr", cfg_owned.addr.trim()), ("message", &reason)];
+                NATS_LOG.emit(LogLevel::Warn, "nats_source_failed", &fields);
                 tokio::select! {
                     _ = shutdown_rx.changed() => break,
                     () = tokio::time::sleep(backoff) => {}
@@ -700,56 +744,60 @@ pub fn spawn_nats_source(
     Ok(NatsSourceHandle { task: Some(task) })
 }
 
-/// Publish a batch of extracted log records to a `NATS` subject via `PUB <subject> <#bytes>\r\n`.
-///
-/// # Errors
-/// Returns an error string if the subject is invalid, connection/handshake fails, or publishing
-/// exceeds `timeout`.
-pub async fn nats_publish_batch(
-    addr: &str,
-    subject: &str,
-    token: Option<&str>,
-    logs: &[ExtractedLog],
-    timeout: Duration,
-) -> Result<usize, String> {
-    let subj = subject.trim();
-    validate_nats_token(subj, "subject")?;
-    if addr.trim().is_empty() {
-        return Err("NATS address must not be empty".to_owned());
-    }
-    if logs.is_empty() {
-        return Ok(0);
+/// A connection to publish messages with.
+pub(crate) struct NatsPublisher {
+    conn: NatsConn,
+    /// The size of the largest message that the server takes.
+    pub(crate) max_payload: usize,
+}
+
+/// How to reach a `NATS` server, and who we are.
+#[derive(Debug, Default, Clone, Copy)]
+pub(crate) struct NatsServer<'a> {
+    pub(crate) addr: &'a str,
+    pub(crate) tls: Option<&'a ClientTlsConfig>,
+    pub(crate) token: Option<&'a str>,
+    pub(crate) user: &'a str,
+    pub(crate) password: Option<&'a str>,
+}
+
+impl NatsPublisher {
+    pub(crate) async fn connect(server: NatsServer<'_>) -> Result<Self, String> {
+        let no_tls = ClientTlsConfig::default();
+        let tls = server.tls.unwrap_or(&no_tls);
+        let mut conn = connect_nats(server.addr, tls, server.tls.is_some()).await?;
+        let max_payload =
+            nats_handshake(&mut conn, server.token, server.user, server.password).await?;
+        Ok(Self { conn, max_payload })
     }
 
-    let op = async {
-        let mut conn = connect_nats(addr.trim(), &ClientTlsConfig::default(), false).await?;
-        nats_handshake(&mut conn, token, "", None).await?;
-        let mut out = String::with_capacity(logs.len().saturating_mul(160));
-        let mut json = String::with_capacity(256);
-        for log in logs {
-            json.clear();
-            let _ = write!(
-                json,
-                "{{\"timestamp_ns\":{},\"severity_number\":{},\"severity_text\":",
-                log.timestamp_ns, log.severity_number
-            );
-            push_json_str(&mut json, &log.severity_text);
-            json.push_str(",\"service_name\":");
-            push_json_str(&mut json, &log.service_name);
-            json.push_str(",\"body\":");
-            push_json_str(&mut json, &log.body);
-            json.push('}');
-            let _ = write!(out, "PUB {subj} {}\r\n{json}\r\n", json.len());
-        }
-        conn.write_all_flush(out.as_bytes())
+    /// Send `PUB` commands, and wait until the server has handled them.
+    pub(crate) async fn publish(
+        &mut self,
+        commands: &[u8],
+        timeout: Duration,
+    ) -> Result<(), String> {
+        let done = async {
+            self.conn.write_all_flush(commands).await?;
+            // (its PONG comes after the errors of all that was sent before)
+            self.conn.write_all_flush(b"PING\r\n").await?;
+            while let Some(line) = self.conn.read_line(MAX_NATS_LINE_BYTES).await? {
+                match line.as_str() {
+                    "PONG" => return Ok(()),
+                    "PING" => self.conn.write_all_flush(b"PONG\r\n").await?,
+                    line if line.starts_with("-ERR") => {
+                        return Err(std::io::Error::other(line.to_owned()));
+                    }
+                    _ => {}
+                }
+            }
+            Err(std::io::ErrorKind::UnexpectedEof.into())
+        };
+        tokio::time::timeout(timeout, done)
             .await
-            .map_err(|e| format!("NATS PUB write failed: {e}"))?;
-        Ok::<usize, String>(logs.len())
-    };
-
-    tokio::time::timeout(timeout, op)
-        .await
-        .map_err(|_| format!("NATS publish timed out after {timeout:?}"))?
+            .map_err(|_| format!("NATS publish timed out after {timeout:?}"))?
+            .map_err(|e| format!("NATS publish failed: {e}"))
+    }
 }
 
 // ============================================================================
@@ -2853,10 +2901,10 @@ mod tests {
             let pong = c1.read_line(4096).await.unwrap().unwrap();
             assert_eq!(pong, "PONG");
 
-            // Connection 2: nats_publish_batch (keep c1 alive so subscriber doesn't reconnect)
+            // Connection 2: a publisher (keep c1 alive so subscriber doesn't reconnect)
             let (sock2, _) = listener.accept().await.unwrap();
             let mut c2 = NatsConn::new(Box::new(sock2));
-            c2.write_all_flush(b"INFO {\"server_id\":\"mock\"}\r\n")
+            c2.write_all_flush(b"INFO {\"server_id\":\"mock\",\"max_payload\":2048}\r\n")
                 .await
                 .unwrap();
             let p_conn = c2.read_line(4096).await.unwrap().unwrap();
@@ -2868,6 +2916,16 @@ mod tests {
                 .parse()
                 .unwrap();
             let p_body = c2.read_payload_crlf(nbytes).await.unwrap();
+            assert_eq!(c2.read_line(4096).await.unwrap().unwrap(), "PING");
+            c2.write_all_flush(b"+OK\r\nPING\r\nPONG\r\n")
+                .await
+                .unwrap();
+            assert_eq!(c2.read_line(4096).await.unwrap().unwrap(), "PONG");
+            // Another message is not allowed.
+            c2.read_line(4096).await.unwrap().unwrap();
+            c2.write_all_flush(b"-ERR 'Permissions Violation for Publish'\r\nPONG\r\n")
+                .await
+                .unwrap();
             obs_srv.lock().unwrap().push(p_conn);
             obs_srv.lock().unwrap().push(p_hdr);
             obs_srv
@@ -2903,24 +2961,21 @@ mod tests {
         .await
         .unwrap();
 
-        let logs = vec![ExtractedLog {
-            timestamp_ns: 123,
-            severity_number: 17,
-            severity_text: "ERROR".to_owned(),
-            service_name: "api".to_owned(),
-            body: "boom".to_owned(),
+        let addr = broker_addr.to_string();
+        let mut publisher = NatsPublisher::connect(NatsServer {
+            addr: &addr,
+            token: Some("pub-tok"),
             ..Default::default()
-        }];
-        let sent = nats_publish_batch(
-            &broker_addr.to_string(),
-            "out.logs",
-            Some("pub-tok"),
-            &logs,
-            Duration::from_secs(2),
-        )
+        })
         .await
         .unwrap();
-        assert_eq!(sent, 1);
+        assert_eq!(publisher.max_payload, 2048);
+        let wait = Duration::from_secs(2);
+        let body = "{\"body\":\"boom\"}";
+        let command = format!("PUB out.logs {}\r\n{body}\r\n", body.len());
+        publisher.publish(command.as_bytes(), wait).await.unwrap();
+        let refused = publisher.publish(command.as_bytes(), wait).await;
+        assert!(refused.unwrap_err().contains("Permissions Violation"));
 
         let _ = tx.send(true);
         handle.join().await;
@@ -3015,28 +3070,6 @@ mod tests {
                 rx2,
             )
             .is_err()
-        );
-        assert_eq!(
-            nats_publish_batch("127.0.0.1:4222", "ok", None, &[], Duration::from_secs(1))
-                .await
-                .unwrap(),
-            0
-        );
-        assert!(
-            nats_publish_batch(
-                "127.0.0.1:4222",
-                "bad\nsub",
-                None,
-                &logs,
-                Duration::from_secs(1)
-            )
-            .await
-            .is_err()
-        );
-        assert!(
-            nats_publish_batch("", "ok", None, &logs, Duration::from_secs(1))
-                .await
-                .is_err()
         );
         assert_eq!(extract_host("[::1]:4222"), "::1");
         assert_eq!(extract_host("nats.local:4222"), "nats.local");

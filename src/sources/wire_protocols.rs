@@ -145,6 +145,117 @@ fn snappy_copy(
     Ok(())
 }
 
+/// Decompress LZ4 frames, up to `max_out` bytes.
+///
+/// # Errors
+/// Returns a static error description on malformed data or when it is larger.
+pub fn lz4_decompress(mut src: &[u8], max_out: usize) -> Result<Vec<u8>, &'static str> {
+    fn take<'a>(src: &mut &'a [u8], n: usize) -> Result<&'a [u8], &'static str> {
+        let (head, rest) = src.split_at_checked(n).ok_or("truncated lz4 frame")?;
+        *src = rest;
+        Ok(head)
+    }
+    fn size(src: &mut &[u8]) -> Result<u32, &'static str> {
+        let bytes = take(src, 4)?.try_into();
+        bytes
+            .map(u32::from_le_bytes)
+            .map_err(|_| "truncated lz4 frame")
+    }
+
+    let mut out = Vec::new();
+    while !src.is_empty() {
+        match size(&mut src)? {
+            0x184D_2204 => {}
+            // (frames for other uses)
+            0x184D_2A50..=0x184D_2A5F => {
+                let len = size(&mut src)? as usize;
+                take(&mut src, len)?;
+                continue;
+            }
+            _ => return Err("not an lz4 frame"),
+        }
+        let flags = take(&mut src, 2)?[0];
+        if flags >> 6 != 1 {
+            return Err("unknown lz4 frame version");
+        }
+        let has = |bit: u8| usize::from(flags & bit != 0);
+        // (content size, dictionary id, header checksum)
+        take(&mut src, 8 * has(0x08) + 4 * has(0x01) + 1)?;
+        let start = out.len();
+        loop {
+            let len = size(&mut src)?;
+            if len == 0 {
+                break;
+            }
+            let block = take(&mut src, (len & 0x7FFF_FFFF) as usize)?;
+            if len >> 31 == 0 {
+                lz4_block(block, start, max_out, &mut out)?;
+            } else if out.len() + block.len() > max_out {
+                return Err("lz4 content exceeds limit");
+            } else {
+                out.extend_from_slice(block);
+            }
+            take(&mut src, 4 * has(0x10))?;
+        }
+        take(&mut src, 4 * has(0x04))?;
+    }
+    Ok(out)
+}
+
+/// Append an LZ4 block to `out`. Its copies may go back to `start`.
+fn lz4_block(
+    mut src: &[u8],
+    start: usize,
+    max_out: usize,
+    out: &mut Vec<u8>,
+) -> Result<(), &'static str> {
+    const CUT: &str = "truncated lz4 block";
+    /// The rest of a length that does not fit into its four bits.
+    fn length(bits: u8, src: &mut &[u8]) -> Result<usize, &'static str> {
+        let mut len = usize::from(bits);
+        let mut more = bits == 15;
+        while more {
+            let (&byte, rest) = src.split_first().ok_or(CUT)?;
+            *src = rest;
+            len += usize::from(byte);
+            more = byte == 255;
+        }
+        Ok(len)
+    }
+
+    loop {
+        let (&token, rest) = src.split_first().ok_or(CUT)?;
+        src = rest;
+        let len = length(token >> 4, &mut src)?;
+        let (literals, rest) = src.split_at_checked(len).ok_or(CUT)?;
+        if out.len() + len > max_out {
+            return Err("lz4 content exceeds limit");
+        }
+        out.extend_from_slice(literals);
+        // (the last sequence has no copy)
+        if rest.is_empty() {
+            return Ok(());
+        }
+        let (offset, rest) = rest.split_first_chunk().ok_or(CUT)?;
+        src = rest;
+        let offset = usize::from(u16::from_le_bytes(*offset));
+        let mut len = length(token & 15, &mut src)? + 4;
+        if offset == 0 || offset > out.len() - start {
+            return Err("invalid lz4 copy offset");
+        }
+        if out.len() + len > max_out {
+            return Err("lz4 content exceeds limit");
+        }
+        // (a copy may repeat what it wrote itself)
+        let from = out.len() - offset;
+        while len > 0 {
+            let part = len.min(out.len() - from);
+            out.extend_from_within(from..from + part);
+            len -= part;
+        }
+    }
+}
+
 /// Decode a Snappy-compressed (or raw protobuf) `prompb.WriteRequest` into an OTLP
 /// `ExportMetricsServiceRequest` wire batch plus total sample count.
 pub fn decode_prom_remote_write(
@@ -2458,6 +2569,30 @@ mod tests {
         }
         out.extend_from_slice(raw);
         out
+    }
+
+    #[test]
+    fn lz4_frames_are_decompressed_up_to_the_limit() {
+        let block = [b"\x3Babc\x03\x00".as_slice(), b"\x50XYZ12"].concat();
+        let mut frame = b"\x04\x22\x4D\x18\x60\x40\x82".to_vec();
+        frame.extend(u32::try_from(block.len()).unwrap().to_le_bytes());
+        frame.extend(&block);
+        // (a block that is stored as it is)
+        frame.extend((2u32 | 1 << 31).to_le_bytes());
+        frame.extend(b"ok\0\0\0\0");
+        let text = [b"abc".repeat(6).as_slice(), b"XYZ12ok"].concat();
+        assert_eq!(lz4_decompress(&frame, 25).unwrap(), text);
+        assert_eq!(
+            lz4_decompress(&frame.repeat(2), 50).unwrap(),
+            text.repeat(2)
+        );
+        assert!(lz4_decompress(&frame, 24).is_err());
+        for len in 1..frame.len() {
+            assert!(lz4_decompress(&frame[..len], 25).is_err(), "cut at {len}");
+        }
+        // A copy from before the start.
+        frame[15..17].copy_from_slice(&[4, 0]);
+        assert!(lz4_decompress(&frame, 25).is_err());
     }
 
     #[test]

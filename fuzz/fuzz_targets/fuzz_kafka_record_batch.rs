@@ -1,10 +1,8 @@
 #![no_main]
 
+use hallow::kafka::{parse_fetched, parse_metadata, parse_offsets};
 use hallow::sources::OtlpLogBatchEncoder;
-use hallow::sources::streaming::{
-    decode_kafka_record_batches, parse_kafka_fetch_response, parse_kafka_list_offset_response,
-    parse_kafka_metadata_response,
-};
+use hallow::sources::streaming::decode_kafka_record_batches;
 use libfuzzer_sys::fuzz_target;
 
 fuzz_target!(|data: &[u8]| {
@@ -16,25 +14,23 @@ fuzz_target!(|data: &[u8]| {
 
     match sel % 4 {
         0 => {
-            // Direct RecordBatch v2 decoder (uncompressed, gzip, zstd, zigzag varints).
+            // Direct RecordBatch v2 decoder (all codecs, zigzag varints).
             let res = decode_kafka_record_batches(payload, "fuzz-topic", 0, "kafka", &mut enc);
             std::hint::black_box(res);
         }
         1 => {
             // Kafka Metadata v1 wire response parser.
-            let topics = parse_kafka_metadata_response(payload);
-            std::hint::black_box(topics.len());
+            std::hint::black_box(parse_metadata(payload));
         }
         2 => {
             // Kafka ListOffsets v1 wire response parser.
-            let off = parse_kafka_list_offset_response(payload);
-            std::hint::black_box(off);
+            std::hint::black_box(parse_offsets(payload));
         }
         _ => {
             // Kafka Fetch v4 wire response parser chained into RecordBatch v2 decoding.
-            if let Some(records_slice) = parse_kafka_fetch_response(payload) {
-                let res =
-                    decode_kafka_record_batches(records_slice, "fuzz-topic", 1, "kafka", &mut enc);
+            for (partition, (_, records)) in parse_fetched(payload).unwrap_or_default() {
+                let (topic, id) = (&partition.0, partition.1);
+                let res = decode_kafka_record_batches(records, topic, id, "kafka", &mut enc);
                 std::hint::black_box(res);
             }
         }

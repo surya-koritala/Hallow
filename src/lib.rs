@@ -22,6 +22,7 @@ mod fold;
 pub mod framer;
 pub mod io_uring_transport;
 pub mod k8s_enrich;
+pub mod kafka;
 pub mod kafka_auth;
 pub mod logs;
 pub mod lookup;
