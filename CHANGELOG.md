@@ -2,7 +2,7 @@
 
 All notable changes to **Hallow** are documented in this file.
 
-## [Unreleased]
+## [0.28.1] - 2026-12-28
 ### Security (Personal Data in Traces and Metrics)
 > **Action required if you use `[pii]` and send traces or metrics:** Up to `v0.28.0`, `[pii] enabled = true` masked logs and everything in the archive, but traces and metrics went to your destinations as they came. Check what your destinations stored.
 
