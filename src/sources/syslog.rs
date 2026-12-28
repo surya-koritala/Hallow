@@ -14,7 +14,7 @@ use crate::sources::{
     OtlpLogBatchEncoder, SourceMetrics, SourceSink, StreamStop, bind_source_tcp, bind_source_udp,
     hand_over_direct_batches, persist_direct_batches, send_logs_blocking_until_shutdown,
 };
-use crate::tape::{EventKind, EventTape, FieldValue, parse_syslog_into};
+use crate::tape::{EventKind, EventTape, FieldValue, YEAR_FROM_CLOCK, parse_syslog_into};
 use crate::tls::ReloadableServerTls;
 use memchr::memchr;
 use serde::Deserialize;
@@ -27,7 +27,6 @@ use tokio::io::AsyncReadExt;
 use tokio::sync::watch;
 use tokio::task::JoinHandle;
 
-const DEFAULT_SYSLOG_YEAR: i32 = 2026;
 const MAX_UDP_DATAGRAM: usize = 65_535;
 
 /// Declarative `[sources.syslog]` configuration.
@@ -355,7 +354,7 @@ pub fn encode_syslog_frame(
     }
     tape.clear();
     let ev_idx = tape.push_event(EventKind::Log, 0, 9, default_service, line);
-    let _ = parse_syslog_into(tape, ev_idx, line, DEFAULT_SYSLOG_YEAR);
+    let _ = parse_syslog_into(tape, ev_idx, line, YEAR_FROM_CLOCK);
 
     let Some(ev) = tape.event(ev_idx).copied() else {
         return;

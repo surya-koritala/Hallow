@@ -7,6 +7,8 @@
 
 use memchr::{memchr, memchr2, memchr3};
 use std::fmt::Write as _;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::{SystemTime, UNIX_EPOCH};
 
 /// Hard adversarial safety caps preventing stack overflow or field-explosion OOMs.
 pub const MAX_NESTING_DEPTH: usize = 32;
@@ -1991,7 +1993,8 @@ fn push_xml_unescaped(tape: &mut EventTape, raw: &[u8]) -> ByteRange {
 /// Zero-alloc auto-timestamp parser returning nanoseconds since Unix epoch.
 ///
 /// Supports RFC 3339 / ISO-8601 (with fractional seconds & `Z`/`±HH:MM`), Unix epoch
-/// (s / ms / us / ns & fractional float seconds), Apache/Nginx CLF, and BSD Syslog.
+/// (s / ms / us / ns & fractional float seconds), Apache/Nginx CLF, and BSD Syslog, which has no year
+/// (see [`YEAR_FROM_CLOCK`]).
 pub fn parse_timestamp_ns(raw: &[u8], default_year: i32) -> Option<u64> {
     let s = trim_ascii(raw);
     if s.is_empty() {
@@ -2112,7 +2115,40 @@ pub(crate) fn parse_bsd_syslog_ts(s: &[u8], default_year: i32) -> Option<u64> {
     let hour = parse_u64_ascii(&s[7..9])?;
     let min = parse_u64_ascii(&s[10..12])?;
     let sec = parse_u64_ascii(&s[13..15])?;
-    assemble_unix_ns(default_year, month, day, hour, min, sec, 0, 0)
+    let in_year = |year| assemble_unix_ns(year, month, day, hour, min, sec, 0, 0);
+    if default_year != YEAR_FROM_CLOCK {
+        return in_year(default_year);
+    }
+    // Reading the clock costs more than the rest, so the last reading is used for dates close to it.
+    let seen = CLOCK_NS.load(Ordering::Relaxed);
+    if seen > 0
+        && let Some(ns) = in_latest_year(in_year, seen)
+        && ns.abs_diff(seen) < 2 * DAY_NS
+    {
+        return Some(ns);
+    }
+    let now = SystemTime::now().duration_since(UNIX_EPOCH).ok()?;
+    let now = u64::try_from(now.as_nanos()).ok()?;
+    CLOCK_NS.store(now, Ordering::Relaxed);
+    in_latest_year(in_year, now)
+}
+
+/// Stands for the year of a date that came without one. It is the last year in which the date is
+/// not in the future.
+pub const YEAR_FROM_CLOCK: i32 = 0;
+/// The last time that the clock was read for [`YEAR_FROM_CLOCK`].
+static CLOCK_NS: AtomicU64 = AtomicU64::new(0);
+const DAY_NS: u64 = 86_400 * 1_000_000_000;
+
+/// The date in the last year in which it is at most two days ahead of `now`. The clock or the time
+/// zone of a sender can be ahead.
+fn in_latest_year(in_year: impl Fn(i32) -> Option<u64>, now: u64) -> Option<u64> {
+    let newest = now + 2 * DAY_NS;
+    // It can be one too high, which the comparison sorts out.
+    let year = 1971 + i32::try_from(newest / (365 * DAY_NS)).ok()?;
+    (0..4)
+        .filter_map(|back| in_year(year - back))
+        .find(|ns| *ns <= newest)
 }
 
 fn parse_month_abbr(m: &[u8]) -> Option<u32> {
@@ -2748,6 +2784,54 @@ mod tests {
         );
 
         // Syslog 5424 with "-" SD, BOM, escaped SD quote; 3164 untagged & tag without PID
+    }
+
+    #[test]
+    fn a_date_without_a_year_gets_the_last_one_that_fits() {
+        let ns = |text: &str| parse_timestamp_ns(text.as_bytes(), 0).unwrap();
+        for (now, date, want) in [
+            ("2026-12-28T09:00:00Z", (12, 28), 2026),
+            ("2026-12-28T09:00:00Z", (1, 5), 2026),
+            ("2026-12-31T23:00:00Z", (1, 1), 2027),
+            ("2027-01-01T00:00:01Z", (1, 1), 2027),
+            ("2027-01-01T00:00:01Z", (12, 31), 2026),
+            ("2027-01-02T10:00:00Z", (1, 2), 2027),
+            ("2028-02-29T10:00:00Z", (2, 29), 2028),
+            ("2028-12-31T10:00:00Z", (2, 29), 2028),
+            ("2099-07-01T10:00:00Z", (7, 1), 2099),
+            ("2099-07-01T10:00:00Z", (7, 4), 2098),
+        ] {
+            let (month, day) = date;
+            let got = in_latest_year(
+                |year| assemble_unix_ns(year, month, day, 10, 0, 0, 0, 0),
+                ns(now),
+            );
+            let want = format!("{want}-{month:02}-{day:02}T10:00:00Z");
+            assert_eq!(got, Some(ns(&want)), "{date:?} at {now}");
+        }
+
+        // An old reading of the clock changes nothing.
+        let now = || {
+            let since = SystemTime::now().duration_since(UNIX_EPOCH).unwrap();
+            u64::try_from(since.as_nanos()).unwrap()
+        };
+        let months: [&[u8]; 12] = [
+            b"Jan", b"Feb", b"Mar", b"Apr", b"May", b"Jun", b"Jul", b"Aug", b"Sep", b"Oct", b"Nov",
+            b"Dec",
+        ];
+        for clock in [0, ns("2026-01-10T00:00:00Z"), now()] {
+            for month in months {
+                CLOCK_NS.store(clock, Ordering::Relaxed);
+                let text = [month, b" 15 10:00:00"].concat();
+                let got = parse_bsd_syslog_ts(&text, YEAR_FROM_CLOCK).unwrap();
+                let age = (now() + 2 * DAY_NS).checked_sub(got).unwrap();
+                assert!(age <= 366 * DAY_NS, "{age} with the clock at {clock}");
+            }
+        }
+        assert_eq!(
+            parse_bsd_syslog_ts(b"Xyz 15 10:00:00", YEAR_FROM_CLOCK),
+            None
+        );
     }
 
     #[test]

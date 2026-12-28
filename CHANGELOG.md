@@ -2,6 +2,14 @@
 
 All notable changes to **Hallow** are documented in this file.
 
+## [0.28.3] - 2026-12-28
+### Fixed (Wrong Year on Syslog Messages From January 1)
+- **Dates without a year get the right one (`src/tape.rs`):** Classic syslog dates such as `Jan  2 10:00:00` have no year. Every version up to `v0.28.2` puts them in 2026, so from January 1, 2027 these logs would be dated a year back. The year now comes from the clock: it is the last one in which the date is not in the future. This also applies to `parse_syslog` and `auto_timestamp` in pipelines.
+
+### Fixed (Linux Downloads Did Not Start on Many Systems)
+- **The Linux files run on glibc 2.28 and later (`.github/workflows/release.yml`):** The `.tar.gz`, `.deb` and `.rpm` files needed glibc 2.39 and did not start on Ubuntu 22.04, Debian 12, RHEL 9 or Amazon Linux 2023. They now also run on RHEL 8, Debian 11 and Ubuntu 20.04. Each release starts them on five systems before it is published. The container image was not affected.
+- **The installer says so if Hallow cannot start (`scripts/install.sh`).**
+
 ## [0.28.2] - 2026-12-28
 ### Fixed (Logs Lost During an Outage)
 > **Action required if one destination must never hold up the others:** Set `on_backpressure = "drop"` on it, or give it a disk queue (`wal_mode`).

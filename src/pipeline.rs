@@ -20,8 +20,9 @@ use crate::stateful::{
     SessionCorrelator, WindowAggregateSpec, WindowAggregator,
 };
 use crate::tape::{
-    EventTape, FieldValue, MAX_KEY_BYTES, parse_cef_into, parse_csv_into, parse_json_into,
-    parse_kv_into, parse_leef_into, parse_syslog_into, parse_timestamp_ns, parse_xml_into,
+    EventTape, FieldValue, MAX_KEY_BYTES, YEAR_FROM_CLOCK, parse_cef_into, parse_csv_into,
+    parse_json_into, parse_kv_into, parse_leef_into, parse_syslog_into, parse_timestamp_ns,
+    parse_xml_into,
 };
 use crate::wire::{append_len_field, encode_varint};
 use regex_automata::Input;
@@ -37,7 +38,6 @@ use std::sync::atomic::{AtomicU64, Ordering};
 const WIRE_VARINT: u8 = 0;
 const WIRE_I64: u8 = 1;
 const AGGREGATION_TEMPORALITY_DELTA: u64 = 1;
-const DEFAULT_SYSLOG_YEAR: i32 = 2026;
 
 // ============================================================================
 // 1. Declarative TOML Configuration
@@ -2050,14 +2050,10 @@ impl PipelineEngine {
                 CompiledOp::ParseSyslog { source } => {
                     if copy_source_bytes(tape, event_idx, source, &mut state.scratch_a) {
                         let before = field_len(tape, event_idx);
-                        let read = parse_syslog_into(
-                            tape,
-                            event_idx,
-                            &state.scratch_a,
-                            DEFAULT_SYSLOG_YEAR,
-                        )
-                        .is_ok_and(|n| n > 0)
-                            || field_len(tape, event_idx) > before;
+                        let read =
+                            parse_syslog_into(tape, event_idx, &state.scratch_a, YEAR_FROM_CLOCK)
+                                .is_ok_and(|n| n > 0)
+                                || field_len(tape, event_idx) > before;
                         body_text.note_by_position(source, &state.scratch_a, read);
                     }
                 }
@@ -2115,7 +2111,7 @@ impl PipelineEngine {
                 }
                 CompiledOp::AutoTimestamp { field } => {
                     if copy_source_bytes(tape, event_idx, field, &mut state.scratch_a)
-                        && let Some(ts) = parse_timestamp_ns(&state.scratch_a, DEFAULT_SYSLOG_YEAR)
+                        && let Some(ts) = parse_timestamp_ns(&state.scratch_a, YEAR_FROM_CLOCK)
                         && let Some(ev) = tape.event_mut(event_idx)
                     {
                         ev.timestamp_ns = ts;
