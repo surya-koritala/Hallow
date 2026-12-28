@@ -5277,9 +5277,11 @@ mod tests {
                 DestinationKind::Nats => {
                     let item = make_log_item(2, 200, 8 * 1024);
                     let logs = extract_otlp_logs(&item.1);
-                    let chunks = split_nats_logs_within_cap("hallow.events", &logs);
+                    let (chunks, too_large) =
+                        split_nats_logs_within_cap("hallow.events", &logs, 1024 * 1024);
+                    assert!(too_large.is_empty());
                     assert!(chunks.len() >= 2, "nats must split >1MiB batch");
-                    let total_ev: usize = chunks.iter().map(|(n, _)| *n).sum();
+                    let total_ev: usize = chunks.iter().map(|(places, _)| places.len()).sum();
                     assert_eq!(total_ev, logs.len());
                     for (_, wire) in &chunks {
                         assert!(wire.len() <= cap.max_wire_bytes, "nats chunk > 1MiB");

@@ -181,48 +181,54 @@ pub fn encode_kafka_batches_within_cap(
     out
 }
 
-/// Compute exact NATS `PUB <subject> <len>\r\n<json>\r\n` wire bytes for a slice of logs
-/// and split into chunks each strictly within NATS's 1 MiB `max_payload` cap.
-pub fn split_nats_logs_within_cap(subject: &str, logs: &[ExtractedLog]) -> Vec<(usize, Vec<u8>)> {
-    if logs.is_empty() {
-        return Vec::new();
-    }
+/// The places of logs in their batch, and the commands that send them.
+pub type PlacedChunk = (Vec<usize>, Vec<u8>);
+
+/// The NATS `PUB <subject> <len>\r\n<json>\r\n` commands for logs, in chunks of up to 1 MiB with
+/// the places of their logs, and the places of the logs larger than `max_payload`, which the server
+/// would answer by closing the connection.
+pub fn split_nats_logs_within_cap(
+    subject: &str,
+    logs: &[ExtractedLog],
+    max_payload: usize,
+) -> (Vec<PlacedChunk>, Vec<usize>) {
     let cap = DestinationKind::Nats
         .vendor_payload_cap()
         .map_or(1024 * 1024, |c| c.max_wire_bytes);
-    let encode_chunk = |slice: &[ExtractedLog]| -> Vec<u8> {
-        let mut out = String::with_capacity(slice.len().saturating_mul(160));
-        let mut json = String::with_capacity(256);
-        for log in slice {
-            json.clear();
-            let _ = write!(
-                json,
-                "{{\"timestamp_ns\":{},\"severity_number\":{},\"severity_text\":",
-                log.timestamp_ns, log.severity_number
-            );
-            push_json_str(&mut json, &log.severity_text);
-            json.push_str(",\"service_name\":");
-            push_json_str(&mut json, &log.service_name);
-            json.push_str(",\"body\":");
-            push_json_str(&mut json, &log.body);
-            json.push('}');
-            let _ = write!(out, "PUB {subject} {}\r\n{json}\r\n", json.len());
+    let (mut chunks, mut too_large) = (Vec::new(), Vec::new());
+    let (mut places, mut wire) = (Vec::new(), Vec::new());
+    let (mut json, mut head) = (String::with_capacity(256), String::new());
+    for (place, log) in logs.iter().enumerate() {
+        json.clear();
+        let _ = write!(
+            json,
+            "{{\"timestamp_ns\":{},\"severity_number\":{},\"severity_text\":",
+            log.timestamp_ns, log.severity_number
+        );
+        push_json_str(&mut json, &log.severity_text);
+        json.push_str(",\"service_name\":");
+        push_json_str(&mut json, &log.service_name);
+        json.push_str(",\"body\":");
+        push_json_str(&mut json, &log.body);
+        json.push('}');
+        if json.len() > max_payload {
+            too_large.push(place);
+            continue;
         }
-        out.into_bytes()
-    };
-    let mut out = Vec::new();
-    let mut stack: Vec<&[ExtractedLog]> = vec![logs];
-    while let Some(chunk) = stack.pop() {
-        let wire = encode_chunk(chunk);
-        if wire.len() <= cap || chunk.len() <= 1 {
-            out.push((chunk.len(), wire));
-        } else {
-            let mid = chunk.len() / 2;
-            stack.push(&chunk[mid..]);
-            stack.push(&chunk[..mid]);
+        head.clear();
+        let _ = write!(head, "PUB {subject} {}\r\n", json.len());
+        if !places.is_empty() && wire.len() + head.len() + json.len() + 2 > cap {
+            chunks.push((std::mem::take(&mut places), std::mem::take(&mut wire)));
+        }
+        places.push(place);
+        for part in [&head, &json, "\r\n"] {
+            wire.extend_from_slice(part.as_bytes());
         }
     }
-    out
+    if !places.is_empty() {
+        chunks.push((places, wire));
+    }
+    (chunks, too_large)
 }
 
 async fn connect_wire_tcp(cfg: &DestinationConfig, addr: &str) -> std::io::Result<Box<dyn WireIo>> {
@@ -449,22 +455,20 @@ pub(crate) async fn send_nats(cfg: &DestinationConfig, otlp_payload: &Bytes) -> 
             return sent;
         }
     };
-    let mut at = 0;
-    for (count, commands) in split_nats_logs_within_cap(&subject, &logs) {
-        let places = at..at + count;
-        at += count;
+    let max = publisher.max_payload;
+    let (chunks, too_large) = split_nats_logs_within_cap(&subject, &logs, max);
+    if !too_large.is_empty() {
+        sent.not_taken.reason = format!("larger than the {max} bytes NATS takes");
+        sent.not_taken.refused = too_large;
+    }
+    for (places, commands) in chunks {
         if !sent.not_taken.again.is_empty() {
             sent.not_taken.again.extend(places);
-        } else if count == 1 && commands.len() > publisher.max_payload {
-            // (the server would close the connection)
-            let max = publisher.max_payload;
-            sent.not_taken.reason = format!("larger than the {max} bytes NATS takes");
-            sent.not_taken.refused.extend(places);
         } else if let Err(reason) = publisher.publish(&commands, timeout).await {
             sent.not_taken.reason = reason;
             sent.not_taken.again.extend(places);
         } else {
-            sent.events += count;
+            sent.events += places.len();
             sent.bytes += commands.len();
         }
     }
@@ -1262,6 +1266,41 @@ mod tests {
             .await
             .is_err()
         );
+    }
+
+    #[tokio::test]
+    async fn nats_refuses_only_the_log_that_is_too_large() {
+        let mut enc = crate::sources::OtlpLogBatchEncoder::new("t");
+        let large = [b'x'; 600];
+        for body in [&b"first"[..], &large, b"last"] {
+            enc.push_record(b"app", 1, 9, b"INFO", body, &[]);
+        }
+        let (wire, _) = enc.finish().unwrap();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let cfg = DestinationConfig {
+            kind: crate::destinations::DestinationKind::Nats,
+            endpoint: listener.local_addr().unwrap().to_string(),
+            timeout_ms: 2_000,
+            ..Default::default()
+        };
+        let server = tokio::spawn(async move {
+            let (mut s, _) = listener.accept().await.unwrap();
+            s.write_all(b"INFO {\"server_id\":\"t\",\"max_payload\":512}\r\n")
+                .await
+                .unwrap();
+            let (mut buf, mut seen) = ([0u8; 2048], String::new());
+            while !seen.ends_with("PING\r\n") {
+                let n = s.read(&mut buf).await.unwrap();
+                seen.push_str(std::str::from_utf8(&buf[..n]).unwrap());
+            }
+            s.write_all(b"PONG\r\n").await.unwrap();
+            seen
+        });
+        let sent = send_nats(&cfg, &wire).await;
+        assert_eq!((sent.events, sent.not_taken.refused), (2, vec![1]));
+        assert!(sent.not_taken.again.is_empty());
+        let seen = server.await.unwrap();
+        assert!(seen.contains("first") && seen.contains("last") && !seen.contains("xxx"));
     }
 
     #[tokio::test]
