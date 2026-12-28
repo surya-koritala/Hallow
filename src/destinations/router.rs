@@ -22,7 +22,7 @@ use crate::obslog::{RateLimitedLog, log_event};
 use crate::sources::collectors::encode_base64;
 use crate::sources::{mini_json, unix_now_ns};
 use crate::tls::HallowHttpClient;
-use crate::wal::{DiskWal, WalAppendError, WalFullPolicy, WalMetrics};
+use crate::wal::{DiskWal, WalAppendError, WalFullPolicy, WalMetrics, WalSync};
 use crate::wire::{scan_export_logs_request, scan_export_trace_request};
 use bytes::Bytes;
 use object_store::path::Path as ObjPath;
@@ -669,7 +669,8 @@ fn sanitize_dest_name(name: &str) -> String {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum SpillOutcome {
-    Spilled,
+    /// With the number of the append, see [`WalSync::wait`].
+    Spilled(u64),
     DiskFull,
     Unavailable,
 }
@@ -683,6 +684,7 @@ struct DestRuntime {
     dlq_store: Option<(Arc<dyn ObjectStore>, String)>,
     quarantine: Arc<Mutex<BoundedQuarantine>>,
     wal: Option<Arc<Mutex<DiskWal>>>,
+    wal_sync: Option<Arc<WalSync>>,
     wal_policy: WalFullPolicy,
     wal_full: Arc<AtomicBool>,
     wal_notify: Arc<Notify>,
@@ -803,7 +805,25 @@ impl DestRuntime {
             .await
     }
 
+    /// Store a batch in the WAL. The thread waits until it is safely on the disk.
     fn spill_to_wal(
+        &self,
+        signal: DestSignal,
+        payload: &BatchPayload,
+        batch_uid: u64,
+    ) -> SpillOutcome {
+        match self.append_to_wal(signal, payload, batch_uid) {
+            SpillOutcome::Spilled(append) if !self.flush_wal(append) => SpillOutcome::Unavailable,
+            outcome => outcome,
+        }
+    }
+
+    /// Returns whether this append is safely on the disk, if that is asked for.
+    fn flush_wal(&self, append: u64) -> bool {
+        self.wal_sync.as_ref().is_none_or(|sync| sync.flush(append))
+    }
+
+    fn append_to_wal(
         &self,
         signal: DestSignal,
         payload: &BatchPayload,
@@ -857,7 +877,7 @@ impl DestRuntime {
                 }
                 drop(wal);
                 self.wal_notify.notify_one();
-                SpillOutcome::Spilled
+                SpillOutcome::Spilled(stats.append)
             }
             Err(WalAppendError::DiskFull) => {
                 self.metrics
@@ -891,14 +911,23 @@ impl DestRuntime {
         if self.wal.is_none() {
             return Err(());
         }
+        let mut left = Ok(Vec::new());
+        let mut first = None;
         for (i, item) in items.iter().enumerate() {
-            match self.spill_to_wal(signal, &item.payload, item.batch_uid) {
-                SpillOutcome::Spilled => {}
-                SpillOutcome::DiskFull => return Ok(items[i..].to_vec()),
-                SpillOutcome::Unavailable => return Err(()),
+            match self.append_to_wal(signal, &item.payload, item.batch_uid) {
+                SpillOutcome::Spilled(append) => {
+                    first.get_or_insert(append);
+                    continue;
+                }
+                SpillOutcome::DiskFull => left = Ok(items[i..].to_vec()),
+                SpillOutcome::Unavailable => left = Err(()),
             }
+            break;
         }
-        Ok(Vec::new())
+        if first.is_some_and(|append| !self.flush_wal(append)) {
+            return Err(());
+        }
+        left
     }
 
     fn would_reject_wal_full(
@@ -972,9 +1001,8 @@ impl DestRuntime {
             return false;
         };
         let job = payload.to_stored(signal, &self.cfg.endpoint);
-        if wal
-            .append_with_policy(&job, batch_uid, WalFullPolicy::AllowOverflow)
-            .is_ok()
+        if let Ok(stats) = wal.append_with_policy(&job, batch_uid, WalFullPolicy::AllowOverflow)
+            && self.flush_wal(stats.append)
         {
             wal.seal_if_nonempty();
             self.metrics
@@ -1056,7 +1084,7 @@ impl DestWorkerHandle {
         }
         if self.rt.cfg.wal_mode.trim().eq_ignore_ascii_case("always") {
             match self.rt.spill_to_wal(signal, &payload, batch_uid) {
-                SpillOutcome::Spilled => return true,
+                SpillOutcome::Spilled(_) => return true,
                 SpillOutcome::DiskFull => return false,
                 SpillOutcome::Unavailable => {}
             }
@@ -1064,7 +1092,7 @@ impl DestWorkerHandle {
         let cost = self.cost(&payload);
         let Ok(permit) = Arc::clone(&self.byte_budget).try_acquire_many_owned(cost) else {
             match self.rt.spill_to_wal(signal, &payload, batch_uid) {
-                SpillOutcome::Spilled => return true,
+                SpillOutcome::Spilled(_) => return true,
                 SpillOutcome::DiskFull => return false,
                 SpillOutcome::Unavailable => {}
             }
@@ -1086,7 +1114,7 @@ impl DestWorkerHandle {
                     return false;
                 };
                 match self.rt.spill_to_wal(signal, &item.payload, batch_uid) {
-                    SpillOutcome::Spilled => return true,
+                    SpillOutcome::Spilled(_) => return true,
                     SpillOutcome::DiskFull => return false,
                     SpillOutcome::Unavailable => {}
                 }
@@ -1127,8 +1155,12 @@ impl DestWorkerHandle {
             loop {
                 let space_notified = self.rt.wal_space_notify.notified();
                 let drain_notified = self.draining_notify.notified();
-                match self.rt.spill_to_wal(signal, &payload, batch_uid) {
-                    SpillOutcome::Spilled => return true,
+                match self.rt.append_to_wal(signal, &payload, batch_uid) {
+                    // Not safe if the flush failed: the sender has to send it again.
+                    SpillOutcome::Spilled(append) => match self.rt.wal_sync.clone() {
+                        Some(sync) => return sync.wait(append).await,
+                        None => return true,
+                    },
                     SpillOutcome::DiskFull => {
                         if self.draining.load(Ordering::Acquire) || is_shutdown(&s_rx) {
                             return persist_overflow_on_shutdown(
@@ -1505,6 +1537,7 @@ impl DestinationRouter {
                 client,
                 dlq_store,
                 quarantine,
+                wal_sync: wal.as_ref().and_then(|wal| wal.lock().ok()?.sync()),
                 wal,
                 wal_policy,
                 wal_full: Arc::new(AtomicBool::new(initial_wal_full)),
@@ -1546,8 +1579,16 @@ impl DestinationRouter {
             let n_map = Arc::clone(&shared_map);
             let dlq_seq = Arc::clone(&seq);
             let s_rx = shutdown_rx.clone();
+            // What an earlier run left is sent at once.
+            let send_wal_at = r_slice[idx].wal_has_pending().then(Instant::now);
             tasks.push(tokio::spawn(run_destination_worker(
-                idx, rx, r_slice, n_map, dlq_seq, s_rx,
+                idx,
+                rx,
+                r_slice,
+                n_map,
+                dlq_seq,
+                s_rx,
+                send_wal_at,
             )));
         }
 
@@ -2301,7 +2342,7 @@ async fn persist_overflow_on_shutdown(
 fn flush_pending_wal_spill(dest: &DestRuntime, waiting: &mut Waiting) {
     while let Some((sig, item)) = waiting.spill.front() {
         match dest.spill_to_wal(*sig, &item.payload, item.batch_uid) {
-            SpillOutcome::Spilled => {
+            SpillOutcome::Spilled(_) => {
                 waiting.spill.pop_front();
             }
             SpillOutcome::DiskFull | SpillOutcome::Unavailable => break,
@@ -3069,6 +3110,7 @@ async fn run_destination_worker(
     name_to_idx: Arc<HashMap<String, usize>>,
     dlq_seq: Arc<AtomicU64>,
     mut shutdown_rx: watch::Receiver<bool>,
+    mut send_wal_at: Option<Instant>,
 ) {
     let dest = &runtimes[idx];
     let conc = dest.cfg.concurrency.clamp(1, 64);
@@ -3081,8 +3123,6 @@ async fn run_destination_worker(
     drain_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     let mut pacer = DrainPacer::new(dest.cfg.wal_drain_max_bps);
     let collects_in_wal = dest.collects_in_wal();
-    // What an earlier run left is sent at once.
-    let mut send_wal_at = dest.wal_has_pending().then(Instant::now);
     let mut rx_closed = false;
     let mut shutting_down = is_shutdown(&shutdown_rx);
 

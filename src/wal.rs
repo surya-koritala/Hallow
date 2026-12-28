@@ -2,7 +2,9 @@
 //! so kept error traces, metrics, and log summaries survive downstream vendor outages
 //! and pod restarts without violating Hallow's OOM-proof or disk-bounded guarantees.
 
+use crate::config::LogLevel;
 use crate::exporter::{ExportJob, ExportKind};
+use crate::obslog::RateLimitedLog;
 use bytes::Bytes;
 use flate2::Crc;
 use std::collections::BTreeMap;
@@ -10,8 +12,9 @@ use std::fmt::Write as _;
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, Write as _};
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, PoisonError};
+use tokio::sync::watch;
 
 const WAL_MAGIC: [u8; 4] = *b"HWL1";
 const WAL_MAGIC_V2: [u8; 4] = *b"HWL2";
@@ -58,7 +61,7 @@ impl WalMetrics {
 #[derive(Debug)]
 struct ActiveWriter {
     seg_id: u64,
-    file: File,
+    file: Arc<File>,
     bytes: u64,
 }
 
@@ -81,6 +84,8 @@ pub enum WalFullPolicy {
 pub struct WalAppendStats {
     pub evicted_segments: u64,
     pub evicted_events: u64,
+    /// The number of this append, see [`WalSync::wait`].
+    pub append: u64,
 }
 
 /// Failure modes for [`DiskWal::append_with_policy`].
@@ -98,13 +103,124 @@ impl From<io::Error> for WalAppendError {
     }
 }
 
+static FLUSH_LOG: RateLimitedLog = RateLimitedLog::new();
+
+/// Brings what was appended safely to the disk. That takes milliseconds, so one flush serves all
+/// that wait for it, and nobody has to hold the lock of the queue meanwhile.
+#[derive(Debug)]
+pub struct WalSync {
+    pending: Mutex<PendingSync>,
+    /// Held by the one that flushes.
+    turn: Mutex<()>,
+    /// Appends that are safely on the disk.
+    synced: watch::Sender<u64>,
+}
+
+#[derive(Debug, Default)]
+struct PendingSync {
+    appended: u64,
+    /// The last append that a failed flush may have lost.
+    failed: u64,
+    /// Files with appends that are not flushed.
+    files: Vec<Arc<File>>,
+    /// The file of the last failed flush. What follows in it cannot be read after a crash.
+    broken: Option<Arc<File>>,
+    is_running: bool,
+}
+
+impl WalSync {
+    fn new() -> Self {
+        Self {
+            pending: Mutex::default(),
+            turn: Mutex::default(),
+            synced: watch::Sender::new(0),
+        }
+    }
+
+    fn pending(&self) -> std::sync::MutexGuard<'_, PendingSync> {
+        self.pending.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// Returns the number of the append.
+    fn appended(&self, file: &Arc<File>) -> u64 {
+        let mut pending = self.pending();
+        pending.appended += 1;
+        let is = |other: &Arc<File>| Arc::ptr_eq(other, file);
+        if pending.broken.as_ref().is_some_and(is) {
+            pending.failed = pending.appended;
+        } else if !pending.files.last().is_some_and(is) {
+            pending.files.push(Arc::clone(file));
+        }
+        pending.appended
+    }
+
+    fn is_broken(&self, file: &Arc<File>) -> bool {
+        let broken = &self.pending().broken;
+        broken.as_ref().is_some_and(|b| Arc::ptr_eq(b, file))
+    }
+
+    /// Flush what was appended so far. Returns whether this append is safely on the disk.
+    pub fn flush(&self, append: u64) -> bool {
+        self.flush_all();
+        append > self.pending().failed
+    }
+
+    fn flush_all(&self) {
+        let _turn = self.turn.lock().unwrap_or_else(PoisonError::into_inner);
+        let (appended, files) = {
+            let mut pending = self.pending();
+            (pending.appended, std::mem::take(&mut pending.files))
+        };
+        for file in files {
+            if let Err(err) = file.sync_data() {
+                let error = err.to_string();
+                FLUSH_LOG.emit(LogLevel::Error, "wal_flush_failed", &[("error", &error)]);
+                let mut pending = self.pending();
+                pending.failed = pending.appended;
+                pending.broken = Some(file);
+            }
+        }
+        self.synced.send_replace(appended);
+    }
+
+    /// Wait until this append is safely on the disk. Returns `false` if that failed.
+    pub async fn wait(self: Arc<Self>, append: u64) -> bool {
+        let mut synced = self.synced.subscribe();
+        let is_running = {
+            let mut pending = self.pending();
+            if append <= pending.failed || *synced.borrow() >= append {
+                return append > pending.failed;
+            }
+            std::mem::replace(&mut pending.is_running, true)
+        };
+        if !is_running {
+            let sync = Arc::clone(&self);
+            tokio::task::spawn_blocking(move || sync.run());
+        }
+        synced.wait_for(|synced| *synced >= append).await.is_ok() && append > self.pending().failed
+    }
+
+    /// Flush until nothing is left.
+    fn run(&self) {
+        loop {
+            self.flush_all();
+            let mut pending = self.pending();
+            if pending.files.is_empty() {
+                pending.is_running = false;
+                return;
+            }
+        }
+    }
+}
+
 /// Bounded CRC-32 segmented disk queue owned exclusively by one per-signal exporter worker.
 #[derive(Debug)]
 pub struct DiskWal {
     dir: PathBuf,
     max_disk_bytes: u64,
     segment_bytes: u64,
-    fsync_on_write: bool,
+    /// Set if what is appended has to survive a crash of the machine.
+    sync: Option<Arc<WalSync>>,
     full_policy: WalFullPolicy,
     next_seg_id: u64,
     /// All segments currently on disk (`seg_id -> size_bytes`), ordered oldest-first.
@@ -222,7 +338,7 @@ impl DiskWal {
             dir,
             max_disk_bytes: max_disk,
             segment_bytes: segment_bytes.clamp(4 * 1024, max_disk),
-            fsync_on_write,
+            sync: fsync_on_write.then(|| Arc::new(WalSync::new())),
             full_policy,
             next_seg_id: max_id.saturating_add(1),
             segments,
@@ -364,7 +480,8 @@ impl DiskWal {
         // Rotate active segment if adding this frame would exceed target segment_bytes.
         if let Some(ref act) = self.active
             && act.bytes > 0
-            && act.bytes.saturating_add(frame_len) > self.segment_bytes
+            && (act.bytes.saturating_add(frame_len) > self.segment_bytes
+                || self.sync.as_ref().is_some_and(|s| s.is_broken(&act.file)))
         {
             self.seal_active();
         }
@@ -377,23 +494,28 @@ impl DiskWal {
             self.segments.insert(seg_id, 0);
             self.active = Some(ActiveWriter {
                 seg_id,
-                file,
+                file: Arc::new(file),
                 bytes: 0,
             });
         }
 
+        let mut append = 0;
         if let Some(ref mut act) = self.active {
-            if batch_uid == 0 {
-                let header = encode_frame_header(job.kind, job.item_count, payload);
-                act.file.write_all(&header)?;
+            let mut file: &File = &act.file;
+            let written = if batch_uid == 0 {
+                file.write_all(&encode_frame_header(job.kind, job.item_count, payload))
             } else {
                 let header = encode_frame_header_v2(job.kind, job.item_count, batch_uid, payload);
-                act.file.write_all(&header)?;
+                file.write_all(&header)
+            };
+            if let Err(err) = written.and_then(|()| file.write_all(payload)) {
+                // Nothing after half a frame could be read.
+                let _ = file.set_len(act.bytes);
+                self.seal_active();
+                return Err(err.into());
             }
-            act.file.write_all(payload)?;
-            act.file.flush()?;
-            if self.fsync_on_write {
-                act.file.sync_data()?;
+            if let Some(sync) = &self.sync {
+                append = sync.appended(&act.file);
             }
             act.bytes = act.bytes.saturating_add(frame_len);
             if let Some(entry) = self.segments.get_mut(&act.seg_id) {
@@ -414,6 +536,7 @@ impl DiskWal {
         Ok(WalAppendStats {
             evicted_segments,
             evicted_events,
+            append,
         })
     }
 
@@ -517,11 +640,8 @@ impl DiskWal {
                 .write(true)
                 .truncate(true)
                 .open(&tmp_path)?;
+            // Without a flush. If a crash of the machine loses it, some logs are sent twice.
             f.write_all(&encoded)?;
-            f.flush()?;
-            if self.fsync_on_write {
-                f.sync_data()?;
-            }
         }
         fs::rename(&tmp_path, &final_path)?;
         self.segment_progress.insert(seg_id, completed_frames);
@@ -609,12 +729,12 @@ impl DiskWal {
     }
 
     fn seal_active(&mut self) {
-        if let Some(mut act) = self.active.take() {
-            let _ = act.file.flush();
-            if self.fsync_on_write {
-                let _ = act.file.sync_data();
-            }
-        }
+        self.active = None;
+    }
+
+    /// Brings what was appended safely to the disk, if that is asked for.
+    pub fn sync(&self) -> Option<Arc<WalSync>> {
+        self.sync.clone()
     }
 
     fn count_remaining_events_in_segment(&self, seg_id: u64) -> u64 {
@@ -1089,6 +1209,58 @@ mod tests {
         assert!(wal_reopen.peek_oldest_segment().unwrap().is_none());
 
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn one_flush_serves_all_that_wait() {
+        let dir = temp_wal_dir("sync");
+        let metrics = Arc::new(WalMetrics::default());
+        let wal = DiskWal::open_with_options(dir.clone(), 1 << 20, 8 * 1024, true, metrics);
+        let wal = Arc::new(Mutex::new(wal.unwrap()));
+        let sync = wal.lock().unwrap().sync().unwrap();
+        let mut writers = Vec::new();
+        for _ in 0..200 {
+            let (wal, sync) = (Arc::clone(&wal), Arc::clone(&sync));
+            writers.push(tokio::spawn(async move {
+                let job = ExportJob {
+                    kind: ExportKind::Logs,
+                    payload: Bytes::from(vec![1; 500]),
+                    item_count: 1,
+                };
+                let policy = WalFullPolicy::RejectWhenFull;
+                let stats = wal.lock().unwrap().append_with_policy(&job, 7, policy);
+                assert!(sync.wait(stats.unwrap().append).await);
+            }));
+        }
+        for writer in writers {
+            writer.await.unwrap();
+        }
+        assert_eq!(*sync.synced.borrow(), 200);
+        assert!(sync.pending().files.is_empty());
+        // Nothing to wait for.
+        assert!(sync.wait(200).await);
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[tokio::test]
+    async fn failed_flush_is_not_reported_as_safe() {
+        let sync = Arc::new(WalSync::new());
+        // Such a file cannot be flushed.
+        let bad = Arc::new(File::open("/dev/null").unwrap());
+        let first = sync.appended(&bad);
+        assert!(!Arc::clone(&sync).wait(first).await);
+        assert!(sync.is_broken(&bad));
+        let next = sync.appended(&bad);
+        assert!(!Arc::clone(&sync).wait(next).await);
+        assert!(!sync.flush(next));
+
+        let dir = temp_wal_dir("bad-flush");
+        fs::create_dir_all(&dir).unwrap();
+        let good = Arc::new(File::create(dir.join("good")).unwrap());
+        let after = sync.appended(&good);
+        assert!(Arc::clone(&sync).wait(after).await);
+        assert!(sync.flush(after));
+        let _ = fs::remove_dir_all(dir);
     }
 
     #[test]
