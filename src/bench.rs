@@ -3428,13 +3428,9 @@ impl FixedLineTemplate {
 }
 
 fn append_event_padding(buf: &mut Vec<u8>, extra: usize) {
-    if extra >= 6 {
-        buf.extend_from_slice(b" pad=");
-        buf.resize(buf.len() + (extra - 5), b'x');
-    } else if extra > 0 {
-        buf.push(b' ');
-        buf.resize(buf.len() + (extra - 1), b'x');
-    }
+    // Normal text: one long run of the same letter makes some regex engines hundreds of times slower.
+    const TEXT: &[u8] = b" pad=GET /api/v2/orders took 183 ms for customer 48213 in region eu-west (cache miss, retry 1), next step billing queue; worker 7 took over from worker 3 after 2.5 s, 14 items left, shard=12 zone=us-east-2b build=4f9c1e;";
+    buf.extend(TEXT.iter().copied().cycle().take(extra));
 }
 
 #[inline]

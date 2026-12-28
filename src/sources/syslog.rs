@@ -11,7 +11,7 @@ use crate::io_uring_transport::{
     UdpWorkerEvent, spawn_tcp_stream_ingress_backpressured, spawn_udp_per_worker_ingress,
 };
 use crate::sources::{
-    OtlpLogBatchEncoder, SourceMetrics, SourceSink, bind_source_tcp, bind_source_udp,
+    OtlpLogBatchEncoder, SourceMetrics, SourceSink, StreamStop, bind_source_tcp, bind_source_udp,
     hand_over_direct_batches, persist_direct_batches, send_logs_blocking_until_shutdown,
 };
 use crate::tape::{EventKind, EventTape, FieldValue, parse_syslog_into};
@@ -802,7 +802,7 @@ async fn send_syslog_batch_tcp(
     count: usize,
     sink: &Arc<dyn SourceSink>,
     metrics: &Arc<SourceMetrics>,
-    shutdown_rx: &watch::Receiver<bool>,
+    stop: &mut StreamStop,
 ) {
     let _ = send_logs_blocking_until_shutdown(
         payload,
@@ -811,7 +811,7 @@ async fn send_syslog_batch_tcp(
         sink,
         metrics,
         &metrics.syslog_events,
-        shutdown_rx,
+        stop,
     )
     .await;
 }
@@ -979,6 +979,7 @@ async fn read_syslog_stream<S>(
 ) where
     S: tokio::io::AsyncRead + Unpin,
 {
+    let mut stop = StreamStop::new(shutdown_rx);
     let mut reader = FrameReader::new(max_line_bytes);
     let mut tape: Option<EventTape> = None;
     let mut enc: Option<OtlpLogBatchEncoder> = None;
@@ -1049,7 +1050,7 @@ async fn read_syslog_stream<S>(
                 if let Some(std_enc) = enc.as_mut()
                     && let Some((payload, count)) = std_enc.finish()
                 {
-                    send_syslog_batch_tcp(payload, count, sink, metrics, shutdown_rx).await;
+                    send_syslog_batch_tcp(payload, count, sink, metrics, &mut stop).await;
                 }
             }
             read_res = stream.read(reader.space()) => {
@@ -1071,7 +1072,7 @@ async fn read_syslog_stream<S>(
                             if let Some(std_enc) = enc.as_mut()
                                 && let Some((payload, count)) = std_enc.finish()
                             {
-                                send_syslog_batch_tcp(payload, count, sink, metrics, shutdown_rx)
+                                send_syslog_batch_tcp(payload, count, sink, metrics, &mut stop)
                                     .await;
                             }
                             reader.marked_frames(n, |frame| {
@@ -1126,7 +1127,7 @@ async fn read_syslog_stream<S>(
                                 }
                             });
                             for (payload, count) in pending_batches.drain(..) {
-                                send_syslog_batch_tcp(payload, count, sink, metrics, shutdown_rx)
+                                send_syslog_batch_tcp(payload, count, sink, metrics, &mut stop)
                                     .await;
                             }
                         }
@@ -1195,7 +1196,7 @@ async fn read_syslog_stream<S>(
     if let Some(std_enc) = enc.as_mut()
         && let Some((payload, count)) = std_enc.finish()
     {
-        send_syslog_batch_tcp(payload, count, sink, metrics, shutdown_rx).await;
+        send_syslog_batch_tcp(payload, count, sink, metrics, &mut stop).await;
     }
 }
 
@@ -1530,7 +1531,7 @@ mod tests {
             1,
             &(Arc::clone(&sink) as Arc<dyn SourceSink>),
             &metrics,
-            &bp_rx,
+            &mut StreamStop::new(&bp_rx),
         )
         .await;
         assert_eq!(metrics.syslog_events.load(Ordering::Relaxed), 13);
@@ -1543,7 +1544,7 @@ mod tests {
             1,
             &(Arc::clone(&sink) as Arc<dyn SourceSink>),
             &metrics,
-            &bp_rx,
+            &mut StreamStop::new(&bp_rx),
         )
         .await;
         assert!(metrics.backpressure_drops.load(Ordering::Relaxed) >= 1);

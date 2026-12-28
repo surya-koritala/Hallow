@@ -11,7 +11,7 @@
 
 use crate::config::ServerTlsConfig;
 use crate::sources::{
-    OtlpLogBatchEncoder, SourceMetrics, SourceSink, bind_source_tcp, mini_json,
+    OtlpLogBatchEncoder, SourceMetrics, SourceSink, StreamStop, bind_source_tcp, mini_json,
     send_logs_blocking_until_shutdown,
 };
 use crate::tls::ReloadableServerTls;
@@ -607,6 +607,7 @@ async fn serve_beats_stream<S>(
 ) where
     S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin,
 {
+    let mut stop = StreamStop::new(shutdown_rx);
     let mut read_buf = vec![0u8; 16 * 1024];
     let max_acc = max_frame_bytes
         .saturating_mul(2)
@@ -646,7 +647,7 @@ async fn serve_beats_stream<S>(
                                 sink,
                                 metrics,
                                 &metrics.beats_events,
-                                shutdown_rx,
+                                &mut stop,
                             )
                             .await
                             {

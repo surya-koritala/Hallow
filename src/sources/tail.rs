@@ -16,8 +16,8 @@ use crate::sources::edge::{
 };
 use crate::sources::syslog::state_replaced;
 use crate::sources::{
-    OtlpLogBatchEncoder, SourceMetrics, SourceSink, hand_over_direct_batches, mini_json,
-    persist_direct_batches, send_logs_blocking_until_shutdown, unix_now_ns,
+    OtlpLogBatchEncoder, SourceMetrics, SourceSink, StreamStop, hand_over_direct_batches,
+    mini_json, persist_direct_batches, send_logs_blocking_until_shutdown, unix_now_ns,
 };
 use crate::tape::MultilineAssembler;
 use bytes::Bytes;
@@ -1158,7 +1158,7 @@ impl Worker {
                         &shared.sink,
                         &shared.metrics,
                         &shared.metrics.file_lines,
-                        &shared.shutdown_rx,
+                        &mut StreamStop::new(&shared.shutdown_rx),
                     )
                     .await;
                 }

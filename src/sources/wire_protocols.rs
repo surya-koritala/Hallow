@@ -17,8 +17,8 @@ use crate::io_uring_transport::{
     UdpWorkerEvent, spawn_tcp_stream_ingress_backpressured, spawn_udp_per_worker_ingress,
 };
 use crate::sources::{
-    OtlpLogBatchEncoder, OtlpMetricBatchEncoder, SourceMetrics, SourceSink, bind_source_tcp,
-    bind_source_udp, decompress_http_body, send_logs_blocking_until_shutdown,
+    OtlpLogBatchEncoder, OtlpMetricBatchEncoder, SourceMetrics, SourceSink, StreamStop,
+    bind_source_tcp, bind_source_udp, decompress_http_body, send_logs_blocking_until_shutdown,
     send_metrics_blocking_until_shutdown,
 };
 use crate::tls::ReloadableServerTls;
@@ -586,6 +586,7 @@ pub fn spawn_statsd_source_with_transport(
                                 let mut acc_buf = Vec::with_capacity(8192);
                                 let mut tick = tokio::time::interval(flush_dur);
                                 tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+                                let mut stop = StreamStop::new(&crx);
                                 loop {
                                     tokio::select! {
                                         _ = crx.changed() => break,
@@ -600,7 +601,7 @@ pub fn spawn_statsd_source_with_transport(
                                                         batch_max,
                                                         &sink_c,
                                                         &metrics_c,
-                                                        &crx,
+                                                        &mut stop,
                                                     )
                                                     .await;
                                                 }
@@ -613,7 +614,7 @@ pub fn spawn_statsd_source_with_transport(
                                                 &sink_c,
                                                 &metrics_c,
                                                 &metrics_c.statsd_metrics,
-                                                &crx,
+                                                &mut stop,
                                             )
                                             .await;
                                         }
@@ -628,7 +629,7 @@ pub fn spawn_statsd_source_with_transport(
                                     &sink_c,
                                     &metrics_c,
                                     &metrics_c.statsd_metrics,
-                                    &crx,
+                                    &mut stop,
                                 )
                                 .await;
                             }));
@@ -685,19 +686,12 @@ async fn flush_metric_enc_blocking(
     sink: &Arc<dyn SourceSink>,
     metrics: &Arc<SourceMetrics>,
     counter: &std::sync::atomic::AtomicU64,
-    shutdown_rx: &watch::Receiver<bool>,
+    stop: &mut StreamStop,
 ) {
     if let Some((payload, n)) = enc.finish() {
-        let _ = send_metrics_blocking_until_shutdown(
-            payload,
-            n,
-            source,
-            sink,
-            metrics,
-            counter,
-            shutdown_rx,
-        )
-        .await;
+        let _ =
+            send_metrics_blocking_until_shutdown(payload, n, source, sink, metrics, counter, stop)
+                .await;
     }
 }
 
@@ -708,7 +702,7 @@ async fn push_statsd_tcp_chunk_blocking(
     batch_max: usize,
     sink: &Arc<dyn SourceSink>,
     metrics: &Arc<SourceMetrics>,
-    shutdown_rx: &watch::Receiver<bool>,
+    stop: &mut StreamStop,
 ) {
     if acc_buf.is_empty() {
         let mut pos = 0usize;
@@ -723,7 +717,7 @@ async fn push_statsd_tcp_chunk_blocking(
                     sink,
                     metrics,
                     &metrics.statsd_metrics,
-                    shutdown_rx,
+                    stop,
                 )
                 .await;
             }
@@ -750,7 +744,7 @@ async fn push_statsd_tcp_chunk_blocking(
                 sink,
                 metrics,
                 &metrics.statsd_metrics,
-                shutdown_rx,
+                stop,
             )
             .await;
         }
@@ -1602,6 +1596,7 @@ async fn serve_fluent_stream<S>(
 {
     let mut read_buf = vec![0u8; 16 * 1024];
     let mut acc = Vec::with_capacity(16 * 1024);
+    let mut stop = StreamStop::new(shutdown_rx);
     loop {
         tokio::select! {
             _ = shutdown_rx.changed() => break,
@@ -1631,7 +1626,7 @@ async fn serve_fluent_stream<S>(
                                             sink,
                                             metrics,
                                             &metrics.fluent_events,
-                                            shutdown_rx,
+                                            &mut stop,
                                         )
                                         .await
                                             && let Some(chunk) = ack
@@ -1887,6 +1882,7 @@ async fn serve_s2s_stream<S>(
 {
     let mut read_buf = vec![0u8; 16 * 1024];
     let mut acc = Vec::with_capacity(16 * 1024);
+    let mut stop = StreamStop::new(shutdown_rx);
     let mut checked_sig = false;
     let mut enc = OtlpLogBatchEncoder::new("hallow.source.splunk_s2s");
 
@@ -1928,7 +1924,7 @@ async fn serve_s2s_stream<S>(
                                     sink,
                                     metrics,
                                     &metrics.splunk_s2s_events,
-                                    shutdown_rx,
+                                    &mut stop,
                                 )
                                 .await;
                             }
@@ -1939,7 +1935,7 @@ async fn serve_s2s_stream<S>(
                             sink,
                             metrics,
                             &metrics.splunk_s2s_events,
-                            shutdown_rx,
+                            &mut stop,
                         )
                         .await;
                     }
@@ -1953,7 +1949,7 @@ async fn serve_s2s_stream<S>(
         sink,
         metrics,
         &metrics.splunk_s2s_events,
-        shutdown_rx,
+        &mut stop,
     )
     .await;
 }
@@ -1964,19 +1960,11 @@ async fn flush_log_enc_blocking(
     sink: &Arc<dyn SourceSink>,
     metrics: &Arc<SourceMetrics>,
     counter: &std::sync::atomic::AtomicU64,
-    shutdown_rx: &watch::Receiver<bool>,
+    stop: &mut StreamStop,
 ) {
     if let Some((payload, n)) = enc.finish() {
-        let _ = send_logs_blocking_until_shutdown(
-            payload,
-            n,
-            source,
-            sink,
-            metrics,
-            counter,
-            shutdown_rx,
-        )
-        .await;
+        let _ = send_logs_blocking_until_shutdown(payload, n, source, sink, metrics, counter, stop)
+            .await;
     }
 }
 

@@ -929,15 +929,57 @@ pub struct SourceMetrics {
 
 static SOURCE_DROP_LOG: crate::obslog::RateLimitedLog = crate::obslog::RateLimitedLog::new();
 
-/// Maximum bounded wait for an in-flight TCP/stream source batch to drain after shutdown is signaled.
+/// How long the batches of a stream source may still wait for room after a shutdown began.
 pub(crate) const TCP_SHUTDOWN_DRAIN_TIMEOUT: Duration = Duration::from_millis(250);
+
+/// The shutdown signal of one connection. Its batches share one [`TCP_SHUTDOWN_DRAIN_TIMEOUT`], so
+/// that many waiting batches do not delay the shutdown more than one.
+pub(crate) struct StreamStop {
+    signal: watch::Receiver<bool>,
+    deadline: Option<tokio::time::Instant>,
+}
+
+impl StreamStop {
+    pub(crate) fn new(signal: &watch::Receiver<bool>) -> Self {
+        Self {
+            signal: signal.clone(),
+            deadline: None,
+        }
+    }
+
+    /// Repeat `send` until it succeeds. Returns false when the time after a shutdown is used up.
+    async fn retry(&mut self, send: impl Fn() -> bool) -> bool {
+        if send() {
+            return true;
+        }
+        while !*self.signal.borrow() {
+            tokio::select! {
+                biased;
+                _ = self.signal.changed() => {}
+                () = tokio::time::sleep(Duration::from_millis(2)) => {}
+            }
+            if send() {
+                return true;
+            }
+        }
+        let deadline = *self
+            .deadline
+            .get_or_insert_with(|| tokio::time::Instant::now() + TCP_SHUTDOWN_DRAIN_TIMEOUT);
+        while !send() {
+            if tokio::time::Instant::now() >= deadline {
+                return false;
+            }
+            tokio::time::sleep(Duration::from_millis(2)).await;
+        }
+        true
+    }
+}
 
 /// Deliver an OTLP log batch from a stream/TCP source without dropping while running.
 ///
-/// While `shutdown_rx` is `false`, this pauses the caller (halting socket reads so TCP flow
-/// control pushes back on the sender) until `sink.send_logs` succeeds. Once shutdown is
-/// signaled, retries are bounded by [`TCP_SHUTDOWN_DRAIN_TIMEOUT`]; if still undelivered,
-/// exact lost events are recorded and logged.
+/// Until a shutdown begins, this pauses the caller (halting socket reads so TCP flow control pushes
+/// back on the sender) until `sink.send_logs` succeeds. After that it waits as long as [`StreamStop`]
+/// allows; if still undelivered, exact lost events are recorded and logged.
 pub(crate) async fn send_logs_blocking_until_shutdown(
     payload: Bytes,
     count: usize,
@@ -945,37 +987,16 @@ pub(crate) async fn send_logs_blocking_until_shutdown(
     sink: &Arc<dyn SourceSink>,
     metrics: &Arc<SourceMetrics>,
     counter: &AtomicU64,
-    shutdown_rx: &watch::Receiver<bool>,
+    stop: &mut StreamStop,
 ) -> bool {
     let added = u64::try_from(count).unwrap_or(u64::MAX);
-    if sink.send_logs(payload.clone()) {
+    let sent = stop.retry(|| sink.send_logs(payload.clone())).await;
+    if sent {
         counter.fetch_add(added, Ordering::Relaxed);
-        return true;
+    } else {
+        metrics.record_backpressure_drop(source, added, "shutdown_timeout");
     }
-    let mut rx = shutdown_rx.clone();
-    while !*rx.borrow() {
-        tokio::select! {
-            biased;
-            _ = rx.changed() => {}
-            () = tokio::time::sleep(Duration::from_millis(2)) => {}
-        }
-        if sink.send_logs(payload.clone()) {
-            counter.fetch_add(added, Ordering::Relaxed);
-            return true;
-        }
-    }
-    let deadline = tokio::time::Instant::now() + TCP_SHUTDOWN_DRAIN_TIMEOUT;
-    loop {
-        if sink.send_logs(payload.clone()) {
-            counter.fetch_add(added, Ordering::Relaxed);
-            return true;
-        }
-        if tokio::time::Instant::now() >= deadline {
-            metrics.record_backpressure_drop(source, added, "shutdown_timeout");
-            return false;
-        }
-        tokio::time::sleep(Duration::from_millis(2)).await;
-    }
+    sent
 }
 
 /// Count the logs and hand the batches to their destinations. Those that find no room within
@@ -1031,37 +1052,16 @@ pub(crate) async fn send_metrics_blocking_until_shutdown(
     sink: &Arc<dyn SourceSink>,
     metrics: &Arc<SourceMetrics>,
     counter: &AtomicU64,
-    shutdown_rx: &watch::Receiver<bool>,
+    stop: &mut StreamStop,
 ) -> bool {
     let added = u64::try_from(count).unwrap_or(u64::MAX);
-    if sink.send_metrics(payload.clone()) {
+    let sent = stop.retry(|| sink.send_metrics(payload.clone())).await;
+    if sent {
         counter.fetch_add(added, Ordering::Relaxed);
-        return true;
+    } else {
+        metrics.record_backpressure_drop(source, added, "shutdown_timeout");
     }
-    let mut rx = shutdown_rx.clone();
-    while !*rx.borrow() {
-        tokio::select! {
-            biased;
-            _ = rx.changed() => {}
-            () = tokio::time::sleep(Duration::from_millis(2)) => {}
-        }
-        if sink.send_metrics(payload.clone()) {
-            counter.fetch_add(added, Ordering::Relaxed);
-            return true;
-        }
-    }
-    let deadline = tokio::time::Instant::now() + TCP_SHUTDOWN_DRAIN_TIMEOUT;
-    loop {
-        if sink.send_metrics(payload.clone()) {
-            counter.fetch_add(added, Ordering::Relaxed);
-            return true;
-        }
-        if tokio::time::Instant::now() >= deadline {
-            metrics.record_backpressure_drop(source, added, "shutdown_timeout");
-            return false;
-        }
-        tokio::time::sleep(Duration::from_millis(2)).await;
-    }
+    sent
 }
 
 impl SourceMetrics {
