@@ -13,9 +13,16 @@ the following additional conditions:
    US $100,000,000 or less in your last completed fiscal year.
 
    If you and your affiliates had more than that, the rights in the Apache
-   License 2.0 below are not granted to you. You must get a commercial license
-   from the copyright holder before you use, copy, modify, or distribute
-   Hallow or any part of it. To get one, contact suryakoritala1324@gmail.com.
+   License 2.0 below are not granted to you, except for this free trial: for
+   90 days you may use, copy, and modify Hallow inside your companies,
+   including in production, to decide if you want a commercial license. The
+   90 days start on the day you or any of your affiliates first uses Hallow.
+   You and your affiliates together get one trial, for all versions of Hallow.
+
+   After the trial, or to distribute Hallow or any part of it at any time, you
+   must get a commercial license from the copyright holder. Without one, stop
+   using Hallow when the 90 days end. To get one, contact
+   suryakoritala1324@gmail.com.
 
    "Affiliates" means every entity that controls you, is controlled by you, or
    is under common control with you.
@@ -32,8 +39,9 @@ If these conditions conflict with the Apache License 2.0 text below, these
 conditions apply. All other rights and restrictions follow the Apache License
 2.0 text below.
 
-Version 0.28.0 was published with a limit of US $10,000,000. The limit of
-US $100,000,000 above applies to that version too.
+Version 0.28.0 was published with a limit of US $10,000,000 and without a free
+trial. The limit of US $100,000,000 and the free trial above apply to that
+version too.
 
 Versions of Hallow published under the unmodified Apache License 2.0 before
 this file was added stay under that license.
