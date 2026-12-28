@@ -446,11 +446,12 @@ pub struct DestinationConfig {
     pub quarantine_max_bytes: ByteSize,
     /// Per-destination WAL mode: `off` (default), `backpressure`, `on_backpressure`, or `always`.
     ///
-    /// **Default durability behavior:** With the default `wal_mode = "off"` and no `dlq_uri` or
-    /// `failover_to` configured, a batch that exhausts `max_retries` while a destination is down
-    /// is permanently dropped (counted in `hallow_dest_dropped_events_total` and logged via a
-    /// rate-limited error). Configure `wal_mode = "on_backpressure"` (with `wal_dir`), `dlq_uri`,
-    /// or `failover_to` to retain failed batches during outages.
+    /// **Default durability behavior:** With the default `wal_mode = "off"`, batches wait in memory
+    /// while a destination is down, up to `max_queue_bytes`. Then senders are slowed down until it
+    /// is back. A crash or restart loses what waits. Configure `wal_mode = "on_backpressure"` (with
+    /// `wal_dir`) to keep it on disk. With `on_backpressure = "drop"` and no `dlq_uri` or
+    /// `failover_to`, a batch that exhausts `max_retries` is dropped (counted in
+    /// `hallow_dest_dropped_events_total` and logged via a rate-limited error).
     pub wal_mode: String,
     pub wal_dir: String,
     /// Maximum persistent disk buffer size for this destination (clamped `64 KiB ..= 64 GiB`).
