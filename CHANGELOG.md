@@ -2,11 +2,11 @@
 
 All notable changes to **Hallow** are documented in this file.
 
-## [Unreleased]
+## [0.28.2] - 2026-12-28
 ### Fixed (Logs Lost During an Outage)
 > **Action required if one destination must never hold up the others:** Set `on_backpressure = "drop"` on it, or give it a disk queue (`wal_mode`).
 
-- **Nothing is dropped while a destination is down (`src/destinations/router.rs`):** Without a disk queue, a batch was dropped after `max_retries`, also with the default `on_backpressure = "block"`. Batches now wait in memory, up to `max_queue_bytes`. Then senders are slowed down until the destination is back. A crash or restart still loses what waits in memory. `"drop"` and `dlq_uri` work as before.
+- **Nothing is dropped while a destination is down (`src/destinations/router.rs`):** Without a disk queue, a batch was dropped after `max_retries`, also with the default `on_backpressure = "block"`. Batches now wait in memory, up to `max_queue_bytes`. Then senders are slowed down until the destination is back. This also applies when it answers 401, 403 or 404, so a wrong token now holds up senders. A crash or restart still loses what waits in memory. `"drop"` and `dlq_uri` work as before.
 - **Failover routes skip a destination that is down:** A route with `pool_mode = "failover"` kept sending to its first target while that was down. It now uses the next one until the first is back.
 
 ## [0.28.1] - 2026-12-28
