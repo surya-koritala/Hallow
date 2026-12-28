@@ -19,8 +19,8 @@
 use crate::config::{ClientTlsConfig, ServerTlsConfig};
 use crate::destinations::{ExtractedLog, push_json_str};
 use crate::sources::{
-    OtlpLogBatchEncoder, OtlpMetricBatchEncoder, SourceMetrics, SourceSink, bind_source_tcp,
-    bind_source_udp, decompress_http_body, mini_json, resolve_secret,
+    OtlpLogBatchEncoder, OtlpMetricBatchEncoder, SourceMetrics, SourceSink, StreamStop,
+    bind_source_tcp, bind_source_udp, decompress_http_body, mini_json, resolve_secret,
     send_logs_blocking_until_shutdown, send_metrics_blocking_until_shutdown,
 };
 use crate::tls::{ReloadableServerTls, build_client_config};
@@ -420,7 +420,7 @@ async fn emit_nats_log_blocking(
     reply: Option<&str>,
     headers: Option<&[u8]>,
     payload: &[u8],
-    shutdown_rx: &watch::Receiver<bool>,
+    stop: &mut StreamStop,
 ) {
     let mut enc = OtlpLogBatchEncoder::new("hallow.nats");
     let mut attrs: Vec<(&[u8], &[u8])> = Vec::with_capacity(3);
@@ -449,7 +449,7 @@ async fn emit_nats_log_blocking(
             sink,
             metrics,
             &metrics.nats_messages,
-            shutdown_rx,
+            stop,
         )
         .await;
     }
@@ -561,6 +561,7 @@ async fn run_nats_session(
         .await
         .map_err(|e| format!("NATS SUB write failed: {e}"))?;
 
+    let mut stop = StreamStop::new(shutdown_rx);
     loop {
         let maybe_line = tokio::select! {
             _ = shutdown_rx.changed() => return Ok(()),
@@ -587,7 +588,7 @@ async fn run_nats_session(
                 reply,
                 None,
                 &payload,
-                shutdown_rx,
+                &mut stop,
             )
             .await;
         } else if line.starts_with("HMSG ") {
@@ -605,7 +606,7 @@ async fn run_nats_session(
                 reply,
                 Some(&raw[..hdr_bytes]),
                 &raw[hdr_bytes..],
-                shutdown_rx,
+                &mut stop,
             )
             .await;
         } else if line.starts_with("-ERR") {
@@ -1230,6 +1231,7 @@ async fn run_graphite_conn<S>(
     let mut carry = Vec::with_capacity(4096);
     let mut chunk = [0u8; 4096];
     let mut dropping_line = false;
+    let mut stop = StreamStop::new(&shutdown_rx);
     loop {
         let read_n = tokio::select! {
             _ = shutdown_rx.changed() => break,
@@ -1240,14 +1242,8 @@ async fn run_graphite_conn<S>(
         };
         if read_n == 0 {
             if !dropping_line && !carry.is_empty() {
-                flush_graphite_bytes_blocking(
-                    &carry,
-                    &sink,
-                    &metrics,
-                    &default_service,
-                    &shutdown_rx,
-                )
-                .await;
+                flush_graphite_bytes_blocking(&carry, &sink, &metrics, &default_service, &mut stop)
+                    .await;
             }
             break;
         }
@@ -1257,14 +1253,8 @@ async fn run_graphite_conn<S>(
                 dropping_line = false;
             } else if carry.len().saturating_add(pos) <= MAX_GRAPHITE_LINE_BYTES {
                 carry.extend_from_slice(&slice[..pos]);
-                flush_graphite_bytes_blocking(
-                    &carry,
-                    &sink,
-                    &metrics,
-                    &default_service,
-                    &shutdown_rx,
-                )
-                .await;
+                flush_graphite_bytes_blocking(&carry, &sink, &metrics, &default_service, &mut stop)
+                    .await;
             } else {
                 metrics.rejected_bad_payload.fetch_add(1, Ordering::Relaxed);
             }
@@ -1288,7 +1278,7 @@ async fn flush_graphite_bytes_blocking(
     sink: &Arc<dyn SourceSink>,
     metrics: &Arc<SourceMetrics>,
     default_service: &str,
-    shutdown_rx: &watch::Receiver<bool>,
+    stop: &mut StreamStop,
 ) {
     let (batch, bad_lines) = decode_graphite_plaintext(line, default_service);
     if bad_lines > 0 {
@@ -1305,7 +1295,7 @@ async fn flush_graphite_bytes_blocking(
             sink,
             metrics,
             &metrics.influx_graphite_samples,
-            shutdown_rx,
+            stop,
         )
         .await;
     }
@@ -1758,7 +1748,7 @@ async fn dispatch_gelf_tcp_blocking(
     default_service: &str,
     sink: &Arc<dyn SourceSink>,
     metrics: &Arc<SourceMetrics>,
-    shutdown_rx: &watch::Receiver<bool>,
+    stop: &mut StreamStop,
 ) -> Result<(), &'static str> {
     let (batch, count) = decode_gelf_payload(raw, max_bytes, default_service)?;
     let _ = send_logs_blocking_until_shutdown(
@@ -1768,7 +1758,7 @@ async fn dispatch_gelf_tcp_blocking(
         sink,
         metrics,
         &metrics.gelf_events,
-        shutdown_rx,
+        stop,
     )
     .await;
     Ok(())
@@ -1835,6 +1825,7 @@ async fn run_gelf_tcp_conn<S>(
     let mut frame = Vec::with_capacity(4096);
     let mut chunk = [0u8; 4096];
     let mut dropping = false;
+    let mut stop = StreamStop::new(&shutdown_rx);
     loop {
         let n = tokio::select! {
             _ = shutdown_rx.changed() => break,
@@ -1859,7 +1850,7 @@ async fn run_gelf_tcp_conn<S>(
                         &default_service,
                         &sink,
                         &metrics,
-                        &shutdown_rx,
+                        &mut stop,
                     )
                     .await
                     .is_err()
@@ -3527,6 +3518,43 @@ mod tests {
         assert_eq!(parse_rfc3339_utc_ns("invalid"), 0);
         assert_eq!(parse_rfc3339_utc_ns("2026-13-01T00:00:00Z"), 0);
         assert_eq!(parse_rfc3339_utc_ns("1960-01-01T00:00:00Z"), 0);
+    }
+
+    #[tokio::test]
+    async fn waiting_messages_share_one_time_limit_after_a_shutdown() {
+        struct FullSink;
+        impl SourceSink for FullSink {
+            fn send_logs(&self, _: Bytes) -> bool {
+                false
+            }
+            fn send_metrics(&self, _: Bytes) -> bool {
+                false
+            }
+        }
+        let sink: Arc<dyn SourceSink> = Arc::new(FullSink);
+        let metrics = Arc::new(SourceMetrics::default());
+        let (tx, rx) = watch::channel(false);
+        let (mut client, server) = tokio::io::duplex(4096);
+        let message = b"{\"version\":\"1.1\",\"host\":\"h\",\"short_message\":\"m\"}\0";
+        client.write_all(&message.repeat(20)).await.unwrap();
+        let conn = tokio::spawn(run_gelf_tcp_conn(
+            server,
+            sink,
+            Arc::clone(&metrics),
+            Arc::from("gelf"),
+            1024,
+            rx,
+        ));
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        let stopped = Instant::now();
+        tx.send(true).unwrap();
+        conn.await.unwrap();
+        // One limit for each message would be 5 seconds.
+        assert!(stopped.elapsed() < Duration::from_secs(2));
+        assert_eq!(
+            metrics.backpressure_dropped_events.load(Ordering::Relaxed),
+            20
+        );
     }
 
     #[tokio::test]

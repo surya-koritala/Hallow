@@ -363,10 +363,11 @@ async fn syslog_transport_backpressure_exceeds_old_256_slot_limit_and_shutdown_s
 
     // 3. Verify bounded shutdown while TCP connection is stalled counts and logs dropped events.
     let mut tcp2 = TcpStream::connect(tcp_addr).await.unwrap();
-    for i in 0..10u32 {
-        let msg = format!("<134>1 2026-04-12T10:00:00Z host app - - - shutdown_stalled_{i}\n");
-        tcp2.write_all(msg.as_bytes()).await.unwrap();
-    }
+    // In one write, so that all of them are waiting batches of one read.
+    let stalled: Vec<String> = (0..10u32)
+        .map(|i| format!("<134>1 2026-04-12T10:00:00Z host app - - - shutdown_stalled_{i}\n"))
+        .collect();
+    tcp2.write_all(stalled.concat().as_bytes()).await.unwrap();
     tokio::time::sleep(Duration::from_millis(40)).await;
     let shutdown_t0 = Instant::now();
     let _ = tx.send(true);
@@ -378,8 +379,9 @@ async fn syslog_transport_backpressure_exceeds_old_256_slot_limit_and_shutdown_s
     eprintln!(
         "[transport bp & bounded shutdown] transport_delivered=600 udp_dropped_events={udp_dropped} total_dropped_events_after_shutdown={after_shutdown_dropped} shutdown_ms={shutdown_ms}"
     );
-    assert!(
-        after_shutdown_dropped > udp_dropped,
+    assert_eq!(
+        after_shutdown_dropped - udp_dropped,
+        10,
         "undelivered TCP events on bounded shutdown must be counted and logged"
     );
     assert!(
