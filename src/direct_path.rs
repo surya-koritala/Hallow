@@ -3137,7 +3137,8 @@ impl DirectDestBuffer {
     ) -> Option<ReadyDirectBatch> {
         let len = self.buf.len() + self.otlp.extra();
         let is_full = self.rows >= target.max_rows.min(source_max_rows.max(1));
-        (is_full || len >= target.max_bytes).then(|| self.finish(target))?
+        let max_bytes = target.max_bytes.min(crate::sources::stream_batch_bytes());
+        (is_full || len >= max_bytes).then(|| self.finish(target))?
     }
 
     fn finish(&mut self, target: &DirectDestTarget) -> Option<ReadyDirectBatch> {

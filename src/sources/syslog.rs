@@ -11,8 +11,9 @@ use crate::io_uring_transport::{
     UdpWorkerEvent, spawn_tcp_stream_ingress_backpressured, spawn_udp_per_worker_ingress,
 };
 use crate::sources::{
-    OtlpLogBatchEncoder, SourceMetrics, SourceSink, StreamStop, bind_source_tcp, bind_source_udp,
-    hand_over_direct_batches, persist_direct_batches, send_logs_blocking_until_shutdown,
+    OpenStream, OtlpLogBatchEncoder, SourceMetrics, SourceSink, StreamStop, bind_source_tcp,
+    bind_source_udp, hand_over_direct_batches, persist_direct_batches,
+    send_logs_blocking_until_shutdown,
 };
 use crate::tape::{EventKind, EventTape, FieldValue, YEAR_FROM_CLOCK, parse_syslog_into};
 use crate::tls::ReloadableServerTls;
@@ -1182,6 +1183,7 @@ async fn read_syslog_stream<S>(
 ) where
     S: tokio::io::AsyncRead + Unpin,
 {
+    let _open = OpenStream::new();
     let mut stop = StreamStop::new(shutdown_rx);
     let mut reader = FrameReader::new(max_line_bytes);
     let mut tape: Option<EventTape> = None;

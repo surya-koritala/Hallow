@@ -31,7 +31,7 @@ use std::fmt::Write as _;
 use std::io::Read;
 use std::net::SocketAddr;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use tokio::net::{TcpListener, UdpSocket};
 use tokio::sync::watch;
@@ -1377,7 +1377,7 @@ impl OtlpLogBatchEncoder {
     /// Whether the batch has `max_records` logs or is large enough without them.
     #[inline]
     pub(crate) fn is_full(&self, max_records: usize) -> bool {
-        self.count >= max_records || self.out.len() + self.cur_records.len() >= MAX_BATCH_BYTES
+        self.count >= max_records || self.out.len() + self.cur_records.len() >= stream_batch_bytes()
     }
 
     /// Append the logs of one service to `out`.
@@ -1660,6 +1660,45 @@ pub fn decompress_http_body(
         return Ok(out);
     }
     Err("unsupported Content-Encoding")
+}
+
+/// What the batches that connections collect may take together.
+const ALL_STREAM_BATCH_BYTES: u64 = 64 * 1024 * 1024;
+const MIN_STREAM_BATCH_BYTES: usize = 64 * 1024;
+static OPEN_STREAMS: AtomicUsize = AtomicUsize::new(0);
+static STREAM_BATCH_BYTES: AtomicUsize = AtomicUsize::new(MAX_BATCH_BYTES);
+
+/// How large a batch one connection may collect: less when many are open.
+#[inline]
+pub(crate) fn stream_batch_bytes() -> usize {
+    STREAM_BATCH_BYTES.load(Ordering::Relaxed)
+}
+
+/// Counts an open connection for [`stream_batch_bytes`].
+pub(crate) struct OpenStream;
+
+impl OpenStream {
+    pub(crate) fn new() -> Self {
+        Self::share(OPEN_STREAMS.fetch_add(1, Ordering::Relaxed) + 1);
+        Self
+    }
+
+    fn share(streams: usize) {
+        let bytes = Self::share_of(streams, crate::doctor::memory_limit());
+        STREAM_BATCH_BYTES.store(bytes, Ordering::Relaxed);
+    }
+
+    fn share_of(streams: usize, memory_limit: Option<u64>) -> usize {
+        let limit = memory_limit.map_or(u64::MAX, |limit| limit / 8);
+        let all = usize::try_from(limit.min(ALL_STREAM_BATCH_BYTES)).unwrap_or(usize::MAX);
+        (all / streams.max(1)).clamp(MIN_STREAM_BATCH_BYTES, MAX_BATCH_BYTES)
+    }
+}
+
+impl Drop for OpenStream {
+    fn drop(&mut self) {
+        Self::share(OPEN_STREAMS.fetch_sub(1, Ordering::Relaxed) - 1);
+    }
 }
 
 /// Memory limits up to this one get smaller network buffers.
@@ -2000,6 +2039,16 @@ mod tests {
     use flate2::Compression;
     use flate2::write::GzEncoder;
     use std::io::Write;
+
+    #[test]
+    fn many_connections_collect_smaller_batches() {
+        const MB: u64 = 1024 * 1024;
+        assert_eq!(OpenStream::share_of(0, None), MAX_BATCH_BYTES);
+        assert_eq!(OpenStream::share_of(64, None), MAX_BATCH_BYTES);
+        assert_eq!(OpenStream::share_of(256, None), 256 * 1024);
+        assert_eq!(OpenStream::share_of(256, Some(256 * MB)), 128 * 1024);
+        assert_eq!(OpenStream::share_of(50_000, None), MIN_STREAM_BATCH_BYTES);
+    }
 
     #[test]
     fn otlp_log_and_metric_encoders_and_decompression_roundtrip() {
