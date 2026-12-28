@@ -3947,9 +3947,10 @@ Inter-|   Receive                                                |  Transmit
             batch_size: 1,
             ..Default::default()
         };
-        let lines: String = (1..=5)
-            .map(|i| format!("{{\"__CURSOR\":\"c{i}\",\"MESSAGE\":\"m{i}\"}}\n"))
-            .collect();
+        let mut lines = String::new();
+        for i in 1..=5 {
+            let _ = writeln!(lines, "{{\"__CURSOR\":\"c{i}\",\"MESSAGE\":\"m{i}\"}}");
+        }
         for (room_comes, delivered, cursor) in [(false, 0, None), (true, 5, Some("c5"))] {
             let sink = CaptureSink::new(false);
             let metrics = Arc::new(EdgeSourcesMetrics::default());

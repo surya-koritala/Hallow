@@ -148,6 +148,7 @@ impl Cluster {
     }
 }
 
+#[allow(clippy::too_many_lines)]
 async fn answer(
     state: &Mutex<State>,
     addresses: &[String],

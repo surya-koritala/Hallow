@@ -366,8 +366,11 @@ pub fn parse_offsets(answer: &[u8]) -> Option<Vec<(Partition, (i16, i64))>> {
     })
 }
 
-/// Read an answer to a Fetch v4 request: the error and the record batches of each partition.
-pub fn parse_fetched(answer: &[u8]) -> Option<Vec<(Partition, (i16, &[u8]))>> {
+/// The error and the record batches of a partition.
+pub type Fetched<'a> = (i16, &'a [u8]);
+
+/// Read an answer to a Fetch v4 request.
+pub fn parse_fetched(answer: &[u8]) -> Option<Vec<(Partition, Fetched<'_>)>> {
     let mut a = Answer(answer);
     let _throttle_ms = a.i32()?;
     a.partitions(|a| {
@@ -642,7 +645,7 @@ struct Leaders {
 }
 
 /// Leaders are looked up again after this time, to find new partitions.
-pub(crate) const REFRESH_EVERY: Duration = Duration::from_secs(300);
+pub(crate) const REFRESH_EVERY: Duration = Duration::from_mins(5);
 const MAX_KNOWN_TOPICS: usize = 1024;
 
 impl Producer {

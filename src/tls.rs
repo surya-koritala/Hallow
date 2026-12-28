@@ -564,7 +564,10 @@ impl HallowHttpClient {
         async move {
             match proxy {
                 None => direct.request(req).await.map_err(HttpClientError::Direct),
-                Some(endpoint) => send_via_proxy(tls_config, http2_only, endpoint, req).await,
+                // (boxed, so that requests without a proxy do not carry its state)
+                Some(endpoint) => {
+                    Box::pin(send_via_proxy(tls_config, http2_only, endpoint, req)).await
+                }
             }
         }
     }
@@ -976,7 +979,7 @@ const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
 /// Unused connections are closed before load balancers, which often wait 60 seconds, drop them.
 const POOL_IDLE: Duration = Duration::from_secs(50);
 /// Silence on a TCP connection before the system checks that the other side is still there.
-const TCP_KEEPALIVE: Duration = Duration::from_secs(60);
+const TCP_KEEPALIVE: Duration = Duration::from_mins(1);
 const TCP_KEEPALIVE_EVERY: Duration = Duration::from_secs(10);
 const TCP_KEEPALIVE_TRIES: u32 = 3;
 /// Silence on an HTTP/2 connection with open requests before a ping is sent.
