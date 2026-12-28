@@ -508,6 +508,7 @@ pub fn spawn_kafka_source(
         now: BTreeMap::new(),
         parts: BTreeMap::new(),
         turn: 0,
+        zstd: false,
     };
     Ok(KafkaSourceHandle {
         task: Some(tokio::spawn(reader.run(shutdown_rx))),
@@ -540,6 +541,8 @@ struct KafkaReader {
     now: BTreeMap<String, Vec<i32>>,
     parts: BTreeMap<Partition, Reading>,
     turn: u64,
+    /// The brokers give out some logs only to those who ask for zstd.
+    zstd: bool,
 }
 
 /// How far a partition was read.
@@ -566,6 +569,7 @@ struct ReadLogs {
 
 struct KafkaAnswer {
     broker: String,
+    zstd: bool,
     answer: std::io::Result<(Link, Vec<u8>)>,
 }
 
@@ -654,11 +658,11 @@ impl KafkaReader {
                 () = tokio::time::sleep(Duration::from_millis(2)), if !waiting.is_empty() => {}
                 Some(answered) = fetches.join_next(), if waiting.is_empty() => {
                     let answered = answered.map_err(std::io::Error::other)?;
-                    let KafkaAnswer { broker, answer } = answered;
+                    let KafkaAnswer { broker, zstd, answer } = answered;
                     asked.remove(&broker);
                     let healthy = match answer {
                         Ok((link, answer)) => {
-                            let healthy = self.take_answer(&answer, &mut enc, &mut waiting).await;
+                            let healthy = self.take_answer(&answer, zstd, &mut enc, &mut waiting).await;
                             if self.fetch(&mut fetches, &broker, Some(link)) {
                                 asked.insert(broker);
                             }
@@ -822,7 +826,8 @@ impl KafkaReader {
         let max_bytes = self.cfg.max_fetch_bytes.max(4096);
         let wait = self.poll;
         let total = max_bytes.max(KAFKA_ANSWER_BYTES);
-        let body = kafka::fetch_request(&wanted, wait, total, max_bytes);
+        let zstd = self.zstd;
+        let (api, body) = kafka::fetch_request(&wanted, wait, total, max_bytes, zstd);
         let access = self.client.access.clone();
         let broker = broker.to_owned();
         fetches.spawn(async move {
@@ -832,17 +837,21 @@ impl KafkaReader {
                     None => access.open(&broker).await?,
                 };
                 let began = Instant::now();
-                let answer = timeout(access.timeout + wait, link.call(kafka::FETCH, &body.0))
+                let answer = timeout(access.timeout + wait, link.call(api, &body.0))
                     .await
                     .unwrap_or_else(|_| Err(std::io::ErrorKind::TimedOut.into()))?;
-                if !kafka::has_records(&answer) {
+                if !kafka::has_records(&answer, zstd) {
                     // (the broker waits itself, unless it has something to say)
                     tokio::time::sleep_until(began + wait).await;
                 }
                 Ok((link, answer))
             };
             let answer = ask.await;
-            KafkaAnswer { broker, answer }
+            KafkaAnswer {
+                broker,
+                zstd,
+                answer,
+            }
         });
         true
     }
@@ -851,10 +860,11 @@ impl KafkaReader {
     async fn take_answer(
         &mut self,
         answer: &[u8],
+        zstd: bool,
         enc: &mut OtlpLogBatchEncoder,
         waiting: &mut VecDeque<ReadLogs>,
     ) -> bool {
-        let Some(answered) = kafka::parse_fetched(answer) else {
+        let Some(answered) = kafka::parse_fetched(answer, zstd) else {
             self.warn(&kafka::unreadable().into(), &[]);
             return false;
         };
@@ -863,7 +873,9 @@ impl KafkaReader {
             let Some(part) = self.parts.get_mut(&partition) else {
                 continue;
             };
-            if error != 0 {
+            if Code(error) == Code::COMPRESSION && !zstd {
+                self.zstd = true;
+            } else if error != 0 {
                 healthy &= self.answered_error(&partition, Code(error)).await;
             } else if !records.is_empty() {
                 self.turn += 1;

@@ -13,8 +13,12 @@ use tokio::net::TcpStream;
 
 const MAX_ANSWER_BYTES: usize = 100 * 1024 * 1024;
 
-pub(crate) const PRODUCE: Api = Api(0, 3);
-pub(crate) const FETCH: Api = Api(1, 4);
+const PRODUCE: Api = Api(0, 3);
+/// Brokers take zstd only in this version. (Those before Kafka 2.1 know neither.)
+const PRODUCE_ZSTD: Api = Api(0, 7);
+const FETCH: Api = Api(1, 4);
+/// Brokers may refuse to give out zstd in an older version.
+const FETCH_ZSTD: Api = Api(1, 10);
 const LIST_OFFSETS: Api = Api(2, 1);
 const METADATA: Api = Api(3, 1);
 const OFFSET_COMMIT: Api = Api(8, 2);
@@ -54,6 +58,7 @@ impl Code {
     const UNKNOWN_MEMBER: Self = Self(25);
     const REBALANCE: Self = Self(27);
     pub(crate) const GROUP_NOT_ALLOWED: Self = Self(30);
+    pub(crate) const COMPRESSION: Self = Self(76);
 
     fn check(code: i16) -> Result<(), Self> {
         if code == 0 { Ok(()) } else { Err(Self(code)) }
@@ -110,6 +115,7 @@ impl fmt::Display for Code {
             31 => "not allowed for this cluster",
             32 => "invalid timestamp",
             56 => "storage error",
+            76 => "compression not supported",
             87 => "invalid record",
             _ => return write!(f, "kafka error {}", self.0),
         };
@@ -369,21 +375,27 @@ pub fn parse_offsets(answer: &[u8]) -> Option<Vec<(Partition, (i16, i64))>> {
 /// The error and the record batches of a partition.
 pub type Fetched<'a> = (i16, &'a [u8]);
 
-/// Read an answer to a Fetch v4 request.
-pub fn parse_fetched(answer: &[u8]) -> Option<Vec<(Partition, Fetched<'_>)>> {
+/// Read an answer to a Fetch request, of v10 if it asked for `zstd` and else of v4.
+pub fn parse_fetched(answer: &[u8], zstd: bool) -> Option<Vec<(Partition, Fetched<'_>)>> {
     let mut a = Answer(answer);
     let _throttle_ms = a.i32()?;
+    if zstd {
+        let (_error, _session) = (a.i16()?, a.i32()?);
+    }
     a.partitions(|a| {
         let (id, error) = (a.i32()?, a.i16()?);
         let (_high_watermark, _last_stable) = (a.i64()?, a.i64()?);
+        if zstd {
+            let _first_offset = a.i64()?;
+        }
         let _aborted = a.list(|a| Some((a.i64()?, a.i64()?)))?;
         Some((id, (error, a.bytes()?)))
     })
 }
 
 /// Whether an answer to a Fetch request has an error or anything to read.
-pub(crate) fn has_records(answer: &[u8]) -> bool {
-    parse_fetched(answer).is_none_or(|partitions| {
+pub(crate) fn has_records(answer: &[u8], zstd: bool) -> bool {
+    parse_fetched(answer, zstd).is_none_or(|partitions| {
         let mut answers = partitions.iter().map(|(_, answer)| answer);
         answers.any(|(error, records)| *error != 0 || !records.is_empty())
     })
@@ -613,23 +625,33 @@ impl Client {
     }
 }
 
-/// The body of a Fetch request for `partitions`, each from its offset.
+/// A Fetch request for `partitions`, each from its offset.
 pub(crate) fn fetch_request(
     partitions: &[(&Partition, i64)],
     wait: Duration,
     max_bytes: i32,
     max_partition_bytes: i32,
-) -> Fields {
+    zstd: bool,
+) -> (Api, Fields) {
     let mut body = Fields::default();
     body.i32(-1) // (not a replica)
         .i32(i32::try_from(wait.as_millis()).unwrap_or(i32::MAX))
         .i32(1) // (answer as soon as there is anything)
         .i32(max_bytes)
         .i8(0); // (read uncommitted)
+    if !zstd {
+        push_partitions(&mut body, partitions, |body, from| {
+            body.i64(*from).i32(max_partition_bytes);
+        });
+        return (FETCH, body);
+    }
+    body.i32(0).i32(-1); // (no session)
     push_partitions(&mut body, partitions, |body, from| {
-        body.i64(*from).i32(max_partition_bytes);
+        // (any leader, not a replica)
+        body.i32(-1).i64(*from).i64(-1).i32(max_partition_bytes);
     });
-    body
+    body.count(0); // (nothing to forget)
+    (FETCH_ZSTD, body)
 }
 
 /// Sends record batches to the leaders of the partitions of a topic, in turn.
@@ -722,7 +744,12 @@ impl Producer {
         body.count(1).str(topic).count(1).i32(*partition);
         body.bytes(batch);
         let leader = leader.clone();
-        let result = match self.client.call(&leader, PRODUCE, &body).await {
+        let api = if is_zstd(batch) {
+            PRODUCE_ZSTD
+        } else {
+            PRODUCE
+        };
+        let result = match self.client.call(&leader, api, &body).await {
             Ok(answer) => produced(&answer),
             Err(e) => Err(e.into()),
         };
@@ -734,16 +761,19 @@ impl Producer {
     }
 }
 
-/// Read an answer to a Produce v3 request.
+/// The codec of a record batch is in the last bits of its attributes.
+fn is_zstd(batch: &[u8]) -> bool {
+    batch.get(22).is_some_and(|attributes| attributes & 7 == 4)
+}
+
+/// Read an answer to a Produce request for one partition.
 fn produced(answer: &[u8]) -> Result<(), Failure> {
-    let partitions = Answer(answer).partitions(|a| {
-        let (id, error) = (a.i32()?, a.i16()?);
-        let (_offset, _appended_at) = (a.i64()?, a.i64()?);
-        Some((id, error))
-    });
-    let partitions = partitions.ok_or_else(unreadable)?;
-    let (_, error) = partitions.first().ok_or_else(unreadable)?;
-    Ok(Code::check(*error)?)
+    let mut a = Answer(answer);
+    let mut error = || {
+        let (_topics, _name, _partitions, _id) = (a.i32()?, a.str()?, a.i32()?, a.i32()?);
+        a.i16()
+    };
+    Ok(Code::check(error().ok_or_else(unreadable)?)?)
 }
 
 /// Our place in a consumer group.

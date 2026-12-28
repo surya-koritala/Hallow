@@ -27,8 +27,9 @@ fuzz_target!(|data: &[u8]| {
             std::hint::black_box(parse_offsets(payload));
         }
         _ => {
-            // Kafka Fetch v4 wire response parser chained into RecordBatch v2 decoding.
-            for (partition, (_, records)) in parse_fetched(payload).unwrap_or_default() {
+            // Kafka Fetch v4 and v10 wire response parser chained into RecordBatch v2 decoding.
+            let zstd = payload.len() % 2 == 1;
+            for (partition, (_, records)) in parse_fetched(payload, zstd).unwrap_or_default() {
                 let (topic, id) = (&partition.0, partition.1);
                 let res = decode_kafka_record_batches(records, topic, id, "kafka", &mut enc);
                 std::hint::black_box(res);

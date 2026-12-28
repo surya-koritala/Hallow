@@ -58,6 +58,8 @@ struct State {
     /// The error of the next answer to a Produce or Fetch request.
     errors: VecDeque<i16>,
     max_batch_bytes: usize,
+    /// The topic is stored with zstd.
+    is_zstd: bool,
     connections: usize,
     fetched_from: BTreeSet<usize>,
 }
@@ -108,7 +110,7 @@ impl Cluster {
                             let mut request = vec![0; usize::try_from(len).unwrap()];
                             stream.read_exact(&mut request).await.unwrap();
                             let mut a = Answer(&request);
-                            let (api, _version) = (a.i16().unwrap(), a.i16().unwrap());
+                            let api = Api(a.i16().unwrap(), a.i16().unwrap());
                             let id = a.i32().unwrap();
                             a.str().unwrap();
                             let body = answer(&state, &addresses, me, api, a).await.0;
@@ -153,7 +155,7 @@ async fn answer(
     state: &Mutex<State>,
     addresses: &[String],
     me: usize,
-    api: i16,
+    Api(api, version): Api,
     mut a: Answer<'_>,
 ) -> Fields {
     let mut out = Fields::default();
@@ -197,6 +199,7 @@ async fn answer(
             if error == 0 {
                 error = match () {
                     () if partition.leader != me => 6,
+                    () if is_zstd(batch) && version < 7 => 76,
                     () if batch.len() > max_batch_bytes => 10,
                     () => 0,
                 };
@@ -205,14 +208,32 @@ async fn answer(
                 partition.append(batch.to_vec());
             }
             out.count(1).str(topic).count(1).i32(*id).i16(error);
-            out.i64(0).i64(-1).i32(0);
+            out.i64(0).i64(-1);
+            if version >= 5 {
+                out.i64(0);
+            }
+            out.i32(0);
         }
         1 => {
             let _replica = a.i32();
             let wait = Duration::from_millis(a.i32().unwrap().unsigned_abs().into());
             let (_min, _max, _isolation) = (a.i32(), a.i32(), a.i8());
-            let asked = a.partitions(|a| Some((a.i32()?, (a.i64()?, a.i32()?))));
+            if version >= 7 {
+                assert_eq!((a.i32(), a.i32()), (Some(0), Some(-1)));
+            }
+            let asked = a.partitions(|a| {
+                let id = a.i32()?;
+                if version >= 9 {
+                    assert_eq!(a.i32()?, -1);
+                }
+                let from = a.i64()?;
+                if version >= 5 {
+                    assert_eq!(a.i64()?, -1);
+                }
+                Some((id, (from, a.i32()?)))
+            });
             let asked = asked.unwrap();
+            assert_eq!(a.0.len(), if version >= 7 { 4 } else { 0 });
             let forced = state.lock().unwrap().errors.pop_front();
             let read = || {
                 let mut state = state.lock().unwrap();
@@ -222,6 +243,7 @@ async fn answer(
                     let error = match forced {
                         Some(error) => error,
                         None if partition.leader != me => 6,
+                        None if state.is_zstd && version < 10 => 76,
                         None if *from < partition.start || *from > partition.end => 1,
                         None => 0,
                     };
@@ -239,10 +261,18 @@ async fn answer(
                 tokio::time::sleep(wait).await;
                 found = read();
             }
-            out.i32(0).count(found.len());
+            out.i32(0);
+            if version >= 7 {
+                out.i16(0).i32(0);
+            }
+            out.count(found.len());
             for ((Partition(topic, id), _), (error, records)) in asked.iter().zip(found) {
                 out.str(topic).count(1).i32(*id).i16(error);
-                out.i64(0).i64(0).count(0).bytes(&records);
+                out.i64(0).i64(0);
+                if version >= 5 {
+                    out.i64(0);
+                }
+                out.count(0).bytes(&records);
             }
         }
         2 => {
@@ -670,6 +700,32 @@ async fn batches_go_to_all_partitions_over_connections_that_stay_open() {
     assert!(sent.not_taken.reason.contains("unknown topic"));
 }
 
+/// Brokers refuse zstd in the versions that all other codecs use.
+#[tokio::test]
+async fn zstd_is_sent_and_read_in_versions_that_know_it() {
+    let cluster = Cluster::start(2, 2).await;
+    cluster.state().is_zstd = true;
+    for compression in ["none", "gzip", "zstd"] {
+        let cfg = DestinationConfig {
+            kind: DestinationKind::Kafka,
+            brokers: cluster.brokers.clone(),
+            topic: TOPIC.to_owned(),
+            compression: compression.to_owned(),
+            ..DestinationConfig::default()
+        };
+        let sender = KafkaSender::default();
+        for _ in 0..2 {
+            let sent = sender.send(&cfg, &batch(&["a", "b"])).await;
+            assert_eq!((sent.events, sent.not_taken.reason.as_str()), (2, ""));
+        }
+    }
+    let source = Source::start(&cluster.brokers, |cfg| {
+        cfg.start_offset = "earliest".to_owned();
+    });
+    assert_eq!(source.sink.sorted(12).await.len(), 12);
+    source.stop().await;
+}
+
 #[tokio::test]
 async fn one_log_that_is_too_large_does_not_keep_the_others_back() {
     let cluster = Cluster::start(1, 1).await;
@@ -697,7 +753,8 @@ fn answers_with_wrong_lengths_end_at_once() {
     let mut fetched = Fields::default();
     fetched.i32(0).count(1).str("t").count(1).i32(0).i16(0);
     fetched.i64(0).i64(0).i32(i32::MAX);
-    assert_eq!(parse_fetched(&fetched.0), None);
+    assert_eq!(parse_fetched(&fetched.0, false), None);
+    assert_eq!(parse_fetched(&fetched.0, true), None);
     assert_eq!(parse_offsets(&[0, 0]), None);
 }
 

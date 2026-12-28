@@ -10,6 +10,7 @@ All notable changes to **Hallow** are documented in this file.
 - **A restart continues where it stopped:** Positions are saved in the consumer group after the logs were handed over. Several Hallows with the same group share the partitions, and when one stops, the others take over.
 - **Logs wait when the queue is full.** They were dropped.
 - **lz4 batches are read.** They were skipped.
+- **zstd works with Kafka:** Brokers refused logs that Hallow compressed with zstd, and did not give out logs of topics that are stored with zstd. Both need newer versions of the requests, which Hallow now uses.
 - **Kafka destination uses all brokers (`src/kafka.rs`):** It finds the leader of each partition, follows it when it changes, and waits until all in-sync copies have the logs. When one log is too large for the topic, only that log is refused and not its whole batch.
 - **NATS destination waits until the server has the logs (`src/destinations/wire_sinks.rs`):** Errors that the server reports later, such as a missing permission, are now seen. All servers in the list are tried, TLS and user names work, and logs above the server's `max_payload` are refused one by one.
 - **NATS source notices a dead connection** and connects again, also to servers that ask for TLS.
