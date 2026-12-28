@@ -2,7 +2,35 @@
 
 All notable changes to **Hallow** are documented in this file.
 
-## [Unreleased]
+## [0.28.4] - 2026-12-28
+### Fixed (Kafka and NATS Lost or Missed Logs)
+> **Action required if you read from Kafka or write to it:** `[sources.kafka]` now joins its `consumer_group` and saves its position there, so the user needs the right to read that group. Without it, Hallow reads all partitions itself and starts at `start_offset` after a restart, as before. The Kafka destination now writes to all partitions in turn. It wrote only to partition 0.
+
+- **Kafka source reads every partition from the right broker (`src/sources/streaming.rs`):** It asked only the first broker in the list, so partitions with another leader were not read, and nothing was read when that broker was down.
+- **A restart continues where it stopped:** Positions are saved in the consumer group after the logs were handed over. Several Hallows with the same group share the partitions, and when one stops, the others take over.
+- **Logs wait when the queue is full.** They were dropped.
+- **lz4 batches are read.** They were skipped.
+- **Kafka destination uses all brokers (`src/kafka.rs`):** It finds the leader of each partition, follows it when it changes, and waits until all in-sync copies have the logs. When one log is too large for the topic, only that log is refused and not its whole batch.
+- **NATS destination waits until the server has the logs (`src/destinations/wire_sinks.rs`):** Errors that the server reports later, such as a missing permission, are now seen. All servers in the list are tried, TLS and user names work, and logs above the server's `max_payload` are refused one by one.
+- **NATS source notices a dead connection** and connects again, also to servers that ask for TLS.
+
+### Fixed (Other Lost or Repeated Logs)
+- **Only the logs that were not taken are sent again (`src/destinations/router.rs`):** When Elasticsearch, OpenSearch, Kinesis, CloudWatch Logs, BigQuery or an OTLP collector takes a part of a batch, the rest is sent again or set aside. Refused logs were lost without a word.
+- **Failover routes keep traces and metrics:** They went to targets that do not take them and were lost.
+- **One batch that is always refused no longer holds up the others.**
+- **Windows events, journald and Kubernetes events wait when the queue is full (`src/sources/evtx.rs`, `src/sources/edge.rs`):** They were dropped, and the saved journald position moved on.
+- **Windows events continue after a restart:** Set `checkpoint_path` under `[sources.evtx]`. The Windows installer does this for new installations. Events are also read after a log was cleared.
+- **Kubernetes events are not sent twice after a restart:** Set `checkpoint_path` under `[sources.k8s_events]`.
+- **A connection that went silent is replaced (`src/tls.rs`):** When a load balancer or firewall forgot an HTTP/2 connection, every request on it timed out, for up to 15 minutes. It is now checked after 20 seconds without an answer.
+
+### Security
+- **Addresses are shown without their secrets (`src/tls.rs`):** Passwords, keys and webhook tokens in the address of a destination were visible in the console, its API and some log lines.
+- **Container image on Debian 13 (`Dockerfile`).** It was Debian 12.
+
+### Changed (Error Messages)
+- **The reason for a refused batch has the server's message.** It was only the HTTP status.
+- **Docs:** Corrected claims such as "zero C dependencies" and "100% lossless", and replaced old burst numbers with the current ones.
+
 ### Fixed (Long Syslog Messages Were Cut)
 - **Messages up to 1 MB arrive whole (`src/sources/syslog.rs`):** The default of `max_line_bytes` was 64 KB, and a longer message arrived in pieces. It is now 1 MB. A message that is longer than the limit is cut at a word, and `hallow_source_messages_cut_total{source="syslog"}` counts it. If you set `max_line_bytes` yourself, nothing changes.
 - **Large batches are not refused (`src/destinations/router.rs`):** A batch larger than `max_queue_bytes` was dropped. It now goes through when the queue is empty.
