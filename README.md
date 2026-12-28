@@ -20,13 +20,13 @@
 
 ---
 
-**Hallow** is a single **~21 MiB** pure-Rust telemetry router (`~35 MB` Distroless image, zero C dependencies by default) that sits in front of any SIEM, observability vendor, or data lake. It ingests logs, metrics, and traces from any source, cuts hot vendor spend up to **95%** without losing a single error, and archives **100%** of raw telemetry to Zstd Parquet on S3, GCS, or Azure.
+**Hallow** is a single **26 MiB** telemetry router written in Rust that sits in front of any SIEM, observability vendor, or data lake. It ingests logs, metrics, and traces from any source, cuts hot vendor spend up to **95%** without losing a single error, and archives **100%** of raw telemetry to Zstd Parquet on S3, GCS, or Azure.
 
 ### Why Hallow
 
 | Metric | Verified Result |
 | :--- | :--- |
-| **Throughput & Cloud Cost** | **14.97M spans/s** (`46.83 Gbps`, **$0.047/TB**) on `c7gn.4xlarge` (93.7% of 50G NIC); **1.11M ev/s** `syslog_udp` via 8-ring `io_uring` (`1.77×` faster / `-23.8 pp` fewer drops than Tokio); **2.53M ev/s** (ingest, 1M-event burst, ~160 B events) mixed Syslog+HEC+PII at **$0.20/TB** ingest-based (**3.2×** faster ingest speed than Vector, **13.3×** faster ingest speed / `23.6×` less CPU than Cribl Stream); **907.6k ev/s** delivered (0.25 s burst) Kubernetes CRI+PII edge tailing in **`26.7 MiB` cgroup RAM** via `--profile edge` (**15.1×** faster than Fluent Bit `v3.2.10` with lower RAM, **10.5×** faster / `8.5×` less RAM than Vector `v0.64.0`, **14.5×** faster / `6.0×` less RAM than OTel Collector `v0.167.0`, `0` OOMs at `128 MiB`). |
+| **Speed** | **3.51M logs/s** delivered from Kubernetes files on 8 cores, with personal data masked. Vector `0.64.0` delivers 112k, OTel Collector `0.167.0` 66k and Fluent Bit `3.2.10` 66k in the same test. [All results](https://hallow.to/benchmarks/). |
 | **Bounded Memory & Durability** | **0 B** steady-state hot-path allocations; **491M-event 1-hr soak** inside `512 MiB` RAM (`+0.68 MiB/hr` drift, `0` OOMs). Verified live on **k3s Kubernetes Helm** (`1.92 s` forced pod `SIGKILL` HA failover), **zero-downtime rolling upgrades** (`v0.25 → v0.26`: `100.0%` sequenced delivery, `153 ms` leader handoff, `0` drops), & 6-node AWS chaos soak (**`2.70M / 2.70M`** ClickHouse WAL durability). |
 | **Telemetry Volume Firewall** | **90–95%** trace cut with **100% error & slow recall** + exact RED metrics; **99.89%** metric cardinality quarantine; **99.99%** Drain log storm folding (off by default); single-pass PII redaction (Mask, SHA-256, NIST FF1 FPE). |
 | **Hardening & Safety** | `#![forbid(unsafe_code)]`, **160M ASan fuzz executions** across 16 untrusted parsers (`0` crashes), **95%+ line coverage**, optional Linux `--features io-uring` and `--features fips` (FIPS 140-3). |
@@ -58,16 +58,28 @@
 
 ## Benchmarks
 
-<p align="center">
-  <picture>
-    <source media="(prefers-color-scheme: dark)" srcset="docs/assets/benchmarks-dark.svg" />
-    <source media="(prefers-color-scheme: light)" srcset="docs/assets/benchmarks-light.svg" />
-    <img alt="Hallow AWS EC2 Benchmarks vs Vector, Cribl Stream & OpenTelemetry Collector" src="docs/assets/benchmarks-light.svg" width="100%" />
-  </picture>
-</p>
+Hallow `v0.28.0`, December 2026. Logs are counted where they arrive, and each number is the middle of three runs.
 
-Reproducible AWS EC2 & K8s reports & scripts:
-[**K8s CRD Operator & Cold-Lake Alerts (v0.27)**](benchmarks/results/v0.27-k8s-operator-and-cold-alerts-proof.md) · [**Kafka OAUTH/MSK IAM, Rolling Upgrade & Windows E2E (v0.26)**](benchmarks/results/v0.26-auth-upgrade-and-windows-proof.md) · [**K8s Helm Chaos, UDP `io_uring` & Console (v0.25)**](benchmarks/results/v0.25-k8s-and-udp-proof.md) · [**`Hallow-QL` v2, Dist Search & CloudWatch (v0.24)**](benchmarks/results/v0.24-hallowql-v2-dist-search-cloud-logs-proof.md) · [**Edge `--profile edge` & Auth Proof (v0.23)**](benchmarks/results/v0.23-edge-profile-and-enterprise-auth.md) · [**4-Agent Edge & Tri-Signal/OpAMP (v0.22)**](benchmarks/results/v0.22-edge-shootout-and-trisignal-proof.md) · [**Cold Search & Metrics (v0.21)**](benchmarks/results/v0.21-search-test-cribl-metrics-proof.md) · [**Edge & Multi-Ring `io_uring` (v0.20)**](benchmarks/results/v0.20-edge-agent-and-multiring-iouring.md) · [**46.8 Gbps Ceiling & 6-Node Chaos (v0.19)**](benchmarks/results/v0.19-scale-and-chaos-proof.md) · [**Mixed Pipeline & 1-Hr Soak (v0.15)**](benchmarks/results/v0.15-aws-mixed-shootout.md) · [**3-Way Fan-Out & Replay**](benchmarks/results/v0.9-destinations-shootout.md) · [**Multi-Protocol Sources**](benchmarks/results/v0.8-sources-shootout.md) · [**PII & Transforms**](benchmarks/results/v0.7-transform-shootout.md) · [**12M Spans/s Silicon**](benchmarks/results/v0.6-silicon-shootout.md) · [OOM Storm](benchmarks/results/v0.1-aws-shootout.md) · [Cardinality Bomb](benchmarks/results/v0.2-cardinality-firewall.md) · [3-Node Cluster](benchmarks/results/v0.3-aws-multinode.md)
+**Kubernetes log files**, one AWS `c7gd.2xlarge` (8 cores), 512 MB memory limit, personal data masked:
+
+| | Logs per second | Memory | CPU seconds per 1M logs |
+| :--- | ---: | ---: | ---: |
+| **Hallow 0.28.0** | **3,509,605** | 57 MB | 1.1 |
+| Vector 0.64.0 | 112,062 | 332 MB | 34.9 |
+| OpenTelemetry Collector 0.167.0 | 66,394 | 227 MB | 17.7 |
+| Fluent Bit 3.2.10 | 65,633 | 37 MB | 16.7 |
+
+**Syslog**, two cores of an AWS `c7a.4xlarge`, 60 seconds:
+
+| Message size | Hallow 0.28.0 | Vector 0.64.0 |
+| :--- | ---: | ---: |
+| 160 bytes | **7,763,128** | 788,830 |
+| 1 KB | **2,784,317** | 498,869 |
+| 3 KB | **1,106,335** | 272,892 |
+
+**Crash test** with the disk queue always on: the process was killed three times, and all 2,405,600 confirmed logs arrived.
+
+These numbers use the direct path, which is on by default. Steps that have to remember earlier logs take the normal path, which is slower: 693,000 logs per second at 160 bytes. The [benchmarks page](https://hallow.to/benchmarks/) shows both, along with a case where Vector is faster. Scripts are in [`benchmarks/aws`](benchmarks/aws), and reports for older versions in [`benchmarks/results`](benchmarks/results).
 
 ---
 
@@ -75,7 +87,7 @@ Reproducible AWS EC2 & K8s reports & scripts:
 
 ### Binary (Linux amd64/arm64, macOS arm64, Windows amd64)
 ```bash
-curl -fsSL https://raw.githubusercontent.com/surya-koritala/Hallow/main/scripts/install.sh | sh
+curl -fsSL https://hallow.to/install.sh | sh
 
 # Preflight check host limits, memory sizing & config
 hallow doctor -c deploy/hallow.example.toml
@@ -93,7 +105,7 @@ hallow leader --bind 0.0.0.0:9095 --ha-store-uri s3://your-bucket/hallow-ha
 ./scripts/demo_real_jaeger.sh
 
 # Helm umbrella stack (Workers + HA Leader + HPA + ServiceMonitor)
-helm install hallow deploy/helm/hallow/ \
+helm install hallow oci://ghcr.io/surya-koritala/charts/hallow --version 0.28.0 \
   --set config.hotExport.endpoint=http://tempo:4317 \
   --set config.coldTap.enabled=true \
   --set config.coldTap.destination=s3://your-bucket/hallow
@@ -110,7 +122,7 @@ GROUP BY 1, 2 ORDER BY spans DESC;
 
 ## Links & Docs
 
-- **Docs & Migration Site:** [Hallow Docs, Cribl/Vector Guides & Sizing Calculator](https://surya-koritala.github.io/Hallow/) · [JSON Schema](docs/schema/hallow-config.schema.json) · [Compatibility Policy](docs/COMPATIBILITY_POLICY.md)
+- **Docs:** [Quickstart](https://hallow.to/docs/quickstart/) · [All settings](https://hallow.to/docs/settings/) · [Move from Vector, Cribl, OTel or Fluent Bit](https://hallow.to/docs/migrate/) · [Sizing](https://hallow.to/docs/sizing/) · [Articles](https://hallow.to/articles/) · [JSON Schema](docs/schema/hallow-config.schema.json) · [Compatibility Policy](docs/COMPATIBILITY_POLICY.md)
 - **Configuration:** [`deploy/hallow.example.toml`](deploy/hallow.example.toml) · [RFC-0001: Slab Arena](docs/rfcs/0001-arena-and-wire-scanner.md) · [ADR-0002: Iceberg REST](docs/adr/0002-iceberg-rest-catalog.md)
 - **Live Verification:** `./scripts/check.sh` (`>=95%` coverage) · [`v0.17` Live Vendor & AWS E2E Report](benchmarks/results/v0.17-live-ecosystem-and-aws-e2e.md) · CI runs live ClickHouse, Loki, Redis & S3 HA containers on every PR
 - **Project:** [Changelog](CHANGELOG.md) · [Contributing](CONTRIBUTING.md) · [Security](SECURITY.md) · [License](LICENSE) (free under $100M yearly revenue, commercial license above that)
