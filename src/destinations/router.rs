@@ -858,8 +858,8 @@ impl DestRuntime {
         }
         self.resolved_cfg
             .get_or_try_init(|| async {
-                let resolver = crate::control::auth::SecretsResolver::new(
-                    crate::control::auth::SecretsConfig::default(),
+                let resolver = crate::control::secrets::SecretsResolver::new(
+                    crate::control::secrets::SecretsConfig::default(),
                 )?;
                 let mut out_cfg = self.cfg.clone();
                 if is_secret_uri(&out_cfg.token) {

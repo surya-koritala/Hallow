@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: LicenseRef-Hallow-Enterprise
 //! Pure-Rust SAML 2.0 Service Provider (SP) Authentication Module
 //! (`#![forbid(unsafe_code)]`, 0 new crates).
 //!
@@ -11,9 +12,9 @@
 
 #![forbid(unsafe_code)]
 
-use crate::control::auth::{Principal, Role, sign_hs256_jwt};
 use crate::control::percent_decode;
 use crate::destinations::push_json_str;
+use crate::enterprise::auth::{Principal, Role, sign_hs256_jwt};
 use crate::sources::cloud_streams::decode_base64;
 use crate::sources::collectors::encode_base64;
 use crate::sources::{constant_time_eq, resolve_secret};
@@ -1165,7 +1166,8 @@ pub fn parse_form_urlencoded_field(body: &[u8], key: &str) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::control::auth::{Action, base64url_decode};
+    use crate::control::base64url_decode;
+    use crate::enterprise::auth::Action;
     use flate2::read::DeflateDecoder;
     use ring::rand::SystemRandom;
     use ring::signature::{KeyPair, RsaKeyPair};

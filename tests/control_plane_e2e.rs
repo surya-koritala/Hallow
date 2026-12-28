@@ -10,8 +10,8 @@
 
 use bytes::Bytes;
 use hallow::config::{ClientTlsConfig, HallowConfig};
-use hallow::control::auth::{AuthConfig, Role, TokenRule};
-use hallow::control::fleet::{LeaderConfig, start_leader};
+use hallow::enterprise::auth::{AuthConfig, Role, TokenRule};
+use hallow::enterprise::fleet::{LeaderConfig, start_leader};
 use hallow::server;
 use hallow::sources::OtlpLogBatchEncoder;
 use hallow::tls::{HallowHttpClient, build_http_client};

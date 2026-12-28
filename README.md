@@ -12,7 +12,7 @@
 
 <p align="center">
   <a href="https://github.com/surya-koritala/Hallow/actions/workflows/ci.yml"><img src="https://github.com/surya-koritala/Hallow/actions/workflows/ci.yml/badge.svg" alt="CI" /></a>
-  <a href="LICENSE"><img src="https://img.shields.io/badge/license-free_under_%24100M_revenue-blue.svg" alt="License: free under $100M revenue" /></a>
+  <a href="LICENSING.md"><img src="https://img.shields.io/badge/license-Apache_2.0-blue.svg" alt="License: Apache 2.0" /></a>
   <img src="https://img.shields.io/badge/rust-1.97%2B-orange.svg" alt="Rust 1.97+" />
   <img src="https://img.shields.io/badge/unsafe-forbidden-brightgreen.svg" alt="#![forbid(unsafe_code)]" />
   <a href="https://github.com/surya-koritala/Hallow/releases"><img src="https://img.shields.io/badge/release-v0.28.4-111111.svg" alt="v0.28.4" /></a>
@@ -20,7 +20,7 @@
 
 ---
 
-**Hallow** is a single **26 MiB** telemetry router written in Rust that sits in front of any SIEM, observability vendor, or data lake. It ingests logs, metrics, and traces from any source, cuts hot vendor spend up to **95%** without losing a single error, and archives **100%** of raw telemetry to Zstd Parquet on S3, GCS, or Azure.
+**Hallow** is an open source telemetry router written in Rust. It is a single **26 MiB** program that sits in front of any SIEM, observability vendor, or data lake. It ingests logs, metrics, and traces from any source, cuts hot vendor spend up to **95%** without losing a single error, and archives **100%** of raw telemetry to Zstd Parquet on S3, GCS, or Azure.
 
 ### Why Hallow
 
@@ -125,4 +125,12 @@ GROUP BY 1, 2 ORDER BY spans DESC;
 - **Docs:** [Quickstart](https://hallow.to/docs/quickstart/) · [All settings](https://hallow.to/docs/settings/) · [Move from Vector, Cribl, OTel or Fluent Bit](https://hallow.to/docs/migrate/) · [Sizing](https://hallow.to/docs/sizing/) · [Articles](https://hallow.to/articles/) · [JSON Schema](docs/schema/hallow-config.schema.json) · [Compatibility Policy](docs/COMPATIBILITY_POLICY.md)
 - **Configuration:** [`deploy/hallow.example.toml`](deploy/hallow.example.toml) · [RFC-0001: Slab Arena](docs/rfcs/0001-arena-and-wire-scanner.md) · [ADR-0002: Iceberg REST](docs/adr/0002-iceberg-rest-catalog.md)
 - **Live Verification:** `./scripts/check.sh` (`>=95%` coverage) · [`v0.17` Live Vendor & AWS E2E Report](benchmarks/results/v0.17-live-ecosystem-and-aws-e2e.md) · CI runs live ClickHouse, Loki, Redis & S3 HA containers on every PR
-- **Project:** [Changelog](CHANGELOG.md) · [Contributing](CONTRIBUTING.md) · [Security](SECURITY.md) · [License](LICENSE) (free up to $100M yearly revenue; above that, a 90-day free trial, then a commercial license)
+- **Project:** [Changelog](CHANGELOG.md) · [Contributing](CONTRIBUTING.md) · [Security](SECURITY.md)
+
+---
+
+## License
+
+The router is open source under the [Apache License 2.0](LICENSE), for every company. That covers every source, destination and rule, search, the web console and the Kubernetes operator.
+
+The leader, which manages many machines, is in [`src/enterprise`](src/enterprise) and has [its own license](src/enterprise/LICENSE). It is free for companies up to US $100M in yearly revenue. Larger companies get a 90-day free trial and then need a commercial license. [Questions and answers](LICENSING.md)

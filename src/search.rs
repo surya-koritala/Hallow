@@ -1647,6 +1647,7 @@ pub fn parse_pipe_query(raw: &str) -> Result<ParsedPipeQuery, String> {
 
 /// Remove any `| limit <N>` stage from a pipe query when fanning out shard requests to workers so
 /// the Fleet Leader can apply the exact global limit after merging shard results.
+#[cfg_attr(not(feature = "enterprise"), allow(dead_code))]
 pub(crate) fn strip_pipe_limit_for_shard(query: &str) -> String {
     let Ok(stages) = split_pipe_stages(query) else {
         return query.to_owned();
@@ -1677,6 +1678,7 @@ pub(crate) fn strip_pipe_limit_for_shard(query: &str) -> String {
 }
 
 /// Return the effective hit pagination limit for `req`, accounting for any non-stats `| limit <N>`.
+#[cfg_attr(not(feature = "enterprise"), allow(dead_code))]
 pub(crate) fn effective_hit_limit(req: &SearchRequest) -> usize {
     if !req.query.trim().is_empty()
         && let Ok(pipe) = parse_pipe_query(&req.query)

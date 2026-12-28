@@ -2,6 +2,13 @@
 
 All notable changes to **Hallow** are documented in this file.
 
+## [Unreleased]
+### Changed (License)
+- **The router is open source (`LICENSE`):** Everything outside `src/enterprise` is now under the Apache License 2.0, with no revenue limit.
+- **The leader has its own license (`src/enterprise/LICENSE`):** It is free for companies with yearly revenue of US $100M or less. Larger companies have a 90-day free trial and then need a commercial license. See `LICENSING.md`.
+- **Build without the leader:** `cargo build --release --no-default-features --features hw-accel` contains only Apache 2.0 code. Published programs and images contain both.
+- **For people who use Hallow as a Rust library:** `control::{auth, fleet, saml, ha, gitops, opamp}` moved to `enterprise`. The secrets resolver is now `control::secrets`, and the worker agent `control::worker`.
+
 ## [0.28.4] - 2026-12-28
 ### Fixed (Kafka and NATS Lost or Missed Logs)
 > **Action required if you read from Kafka or write to it:** `[sources.kafka]` now joins its `consumer_group` and saves its position there, so the user needs the right to read that group. Without it, Hallow reads all partitions itself and starts at `start_offset` after a restart, as before. The Kafka destination now writes to all partitions in turn. It wrote only to partition 0.

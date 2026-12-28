@@ -6,9 +6,9 @@
 use bytes::Bytes;
 use hallow::async_enrich::{HttpEnrichConfig, RedisEnrichConfig};
 use hallow::config::{ClientTlsConfig, HallowConfig, ServerTlsConfig};
-use hallow::control::auth::{AuthConfig, MtlsRoleRule, Role, TokenRule};
-use hallow::control::fleet::{LeaderConfig, start_leader};
-use hallow::control::saml::SamlConfig;
+use hallow::enterprise::auth::{AuthConfig, MtlsRoleRule, Role, TokenRule};
+use hallow::enterprise::fleet::{LeaderConfig, start_leader};
+use hallow::enterprise::saml::SamlConfig;
 use hallow::lookup::{LookupRegistry, LookupsConfig};
 use hallow::pipeline::{
     PipelineDef, PipelineEngine, PipelineVmState, PipelinesConfig, RouteConfig, TransformStep,
