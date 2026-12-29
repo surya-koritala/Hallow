@@ -1452,7 +1452,7 @@
         "output": {
           "type": "string",
           "default": "default",
-          "description": "Logical destination tag emitted on match."
+          "description": "Logical destination tag emitted on match. \"null\" drops the logs."
         },
         "final_route": {
           "type": "boolean",
