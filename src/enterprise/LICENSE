@@ -1,0 +1,56 @@
+Hallow Enterprise License
+
+Copyright 2026 Surya Koritala
+
+This license covers the files in this folder (src/enterprise), called the
+"Enterprise Code" below: the leader, staged rollouts, roles, company sign-in,
+the audit log, Git sync and leader failover. The rest of Hallow is under the
+Apache License 2.0. See LICENSE in the main folder.
+
+1. Free up to US $100 million in revenue.
+
+   If you and your affiliates together had total gross revenue of
+   US $100,000,000 or less in your last completed fiscal year, you have the
+   same rights in the Enterprise Code that the Apache License 2.0 gives, for
+   free, including in production and for commercial purposes. The conditions
+   below apply to those rights.
+
+2. Companies above that need a commercial license.
+
+   If you and your affiliates had more than that, you may use, copy, and modify
+   the Enterprise Code inside your companies, including in production, for 90
+   days, to decide if you want a commercial license. The 90 days start on the
+   day you or any of your affiliates first uses the Enterprise Code. You and
+   your affiliates together get one trial, for all versions of Hallow.
+
+   After the trial, or to distribute the Enterprise Code at any time, you must
+   get a commercial license from the copyright holder. Without one, stop using
+   the Enterprise Code when the 90 days end. To get one, contact
+   suryakoritala1324@gmail.com.
+
+3. The router stays free for every company.
+
+   The published Hallow programs and container images contain the Enterprise
+   Code. Any company, of any size, may have, copy, share, and run them without a
+   commercial license, as long as it does not use the Enterprise Code. You use
+   the Enterprise Code when you run "hallow leader".
+
+   You can also build Hallow without the Enterprise Code:
+
+     cargo build --release --no-default-features --features hw-accel
+
+4. These conditions stay with the Enterprise Code. Every copy or modified
+   version of it, or of a substantial part of it, must include this whole file,
+   and these conditions apply to it.
+
+5. If you contribute to the Enterprise Code, you agree that the copyright holder
+   may use, change, license, and sell your contribution as part of Hallow, under
+   this license, a commercial license, or other terms.
+
+"Affiliates" means every entity that controls you, is controlled by you, or is
+under common control with you.
+
+The Enterprise Code is provided "as is", without warranties or conditions of any
+kind, and the limitation of liability in section 8 of the Apache License 2.0
+applies to it for everyone. If these conditions conflict with the Apache License
+2.0, these conditions apply to the Enterprise Code.

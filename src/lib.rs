@@ -16,6 +16,8 @@ pub mod control;
 pub mod destinations;
 pub mod direct_path;
 pub mod doctor;
+#[cfg(feature = "enterprise")]
+pub mod enterprise;
 pub mod exporter;
 pub mod expr;
 mod fold;
@@ -399,20 +401,34 @@ fn run_replay_cli<W: Write, E: Write>(
     }
 }
 
+#[cfg(not(feature = "enterprise"))]
+fn run_leader_cli<W: Write, E: Write>(
+    _args: LeaderCliArgs,
+    _stdout: &mut W,
+    stderr: &mut E,
+) -> ExitCode {
+    let _ = writeln!(
+        stderr,
+        "this build has no leader: build Hallow with --features enterprise"
+    );
+    ExitCode::from(2)
+}
+
+#[cfg(feature = "enterprise")]
 fn run_leader_cli<W: Write, E: Write>(
     args: LeaderCliArgs,
     stdout: &mut W,
     stderr: &mut E,
 ) -> ExitCode {
     let mut cfg = match args.config {
-        Some(ref path) => match control::fleet::LeaderConfig::from_file(path) {
+        Some(ref path) => match enterprise::fleet::LeaderConfig::from_file(path) {
             Ok(c) => c,
             Err(err) => {
                 let _ = writeln!(stderr, "{err}");
                 return ExitCode::from(2);
             }
         },
-        None => control::fleet::LeaderConfig::default(),
+        None => enterprise::fleet::LeaderConfig::default(),
     };
     if let Some(bind) = args.bind {
         cfg.bind_addr = bind;
@@ -424,10 +440,10 @@ fn run_leader_cli<W: Write, E: Write>(
         cfg.signing_secret = secret;
     }
     if let Some(tok) = args.admin_token {
-        cfg.auth.tokens.push(control::auth::TokenRule {
+        cfg.auth.tokens.push(enterprise::auth::TokenRule {
             subject: "bootstrap-admin".to_owned(),
             token: tok,
-            role: control::auth::Role::Admin,
+            role: enterprise::auth::Role::Admin,
             groups: vec!["*".to_owned()],
             ..Default::default()
         });
@@ -449,7 +465,7 @@ fn run_leader_cli<W: Write, E: Write>(
         let _ = writeln!(stderr, "failed to initialize async runtime");
         return ExitCode::FAILURE;
     };
-    match rt.block_on(control::fleet::run_leader_until_signal(cfg, stdout)) {
+    match rt.block_on(enterprise::fleet::run_leader_until_signal(cfg, stdout)) {
         Ok(()) => ExitCode::SUCCESS,
         Err(err) => {
             let _ = writeln!(stderr, "leader error: {err}");
@@ -1281,6 +1297,7 @@ mod tests {
         let _ = fs::remove_dir_all(&dir);
     }
 
+    #[cfg(feature = "enterprise")]
     #[test]
     fn leader_cli_rejects_missing_or_invalid_config() {
         let dir = std::env::temp_dir().join(format!("hallow-cli-leader-{}", std::process::id()));

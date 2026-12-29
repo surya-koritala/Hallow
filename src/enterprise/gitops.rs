@@ -1,13 +1,14 @@
+// SPDX-License-Identifier: LicenseRef-Hallow-Enterprise
 //! Pure-Rust HTTPS `GitOps` Bundle Sync (`GitHub`, `GitLab`, and Generic HTTP)
 //! for `hallow leader` (`#![forbid(unsafe_code)]`, 0 external crates, no `git` binary).
 
 #![forbid(unsafe_code)]
 
 use crate::config::{ClientTlsConfig, HallowConfig};
-use crate::control::auth::Principal;
-use crate::control::fleet::FleetManager;
 use crate::control::hex_encode;
 use crate::destinations::push_json_str;
+use crate::enterprise::auth::Principal;
+use crate::enterprise::fleet::FleetManager;
 use crate::sources::collectors::encode_base64;
 use crate::sources::{mini_json, resolve_secret, unix_now_ns};
 use crate::tls::{HallowHttpClient, build_http_client};
@@ -1126,8 +1127,8 @@ fn read_group_snapshot(fleet: &FleetManager, group: &str) -> Result<GroupSnapsho
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::control::auth::Role;
-    use crate::control::fleet::LeaderConfig;
+    use crate::enterprise::auth::Role;
+    use crate::enterprise::fleet::LeaderConfig;
     use hyper::service::service_fn;
     use hyper_util::rt::{TokioExecutor, TokioIo};
     use hyper_util::server::conn::auto::Builder as AutoServerBuilder;

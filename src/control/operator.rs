@@ -1321,10 +1321,11 @@ pub fn format_rfc3339_utc(unix_secs: u64) -> String {
 // ============================================================================
 
 #[cfg(test)]
+#[cfg(feature = "enterprise")]
 mod tests {
     use super::*;
-    use crate::control::auth::{Role, TokenRule};
-    use crate::control::fleet::{LeaderConfig, start_leader};
+    use crate::enterprise::auth::{Role, TokenRule};
+    use crate::enterprise::fleet::{LeaderConfig, start_leader};
     use hyper::body::Incoming;
     use hyper::service::service_fn;
     use hyper_util::rt::{TokioExecutor, TokioIo};

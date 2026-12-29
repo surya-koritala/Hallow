@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: LicenseRef-Hallow-Enterprise
 //! Active-Standby High-Availability Control Plane Leader Coordination
 //! backed by Object-Store Atomic Compare-and-Swap (`PutMode::Create` / `PutMode::Update`)
 //! Leases and Shared Group/Bundle State Replication (`#![forbid(unsafe_code)]`, 0 new crates).

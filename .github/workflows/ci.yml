@@ -28,6 +28,20 @@ jobs:
       - name: Validate example production config
         run: cargo run --bin hallow -- validate -c deploy/hallow.example.toml
 
+  open-source-build:
+    name: Apache-2.0 Build (No Enterprise Code)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: dtolnay/rust-toolchain@1.97.1
+        with:
+          components: clippy
+      - name: Remove the enterprise folder, then lint and test
+        run: |
+          rm -r src/enterprise
+          cargo clippy --all-targets --no-default-features --features hw-accel -- -D warnings
+          cargo test --lib --bins --no-default-features --features hw-accel
+
   ui-check:
     name: Embedded Web Console (TypeScript + Bundle Sync)
     runs-on: ubuntu-latest

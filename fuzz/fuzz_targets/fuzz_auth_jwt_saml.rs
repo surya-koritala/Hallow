@@ -1,11 +1,12 @@
 #![no_main]
 
 use hallow::async_enrich::parse_resp_frame;
-use hallow::control::auth::{
-    AuthConfig, AuthManager, JwtConfig, base64url_decode, base64url_encode, encode_rsa_pkcs1_der,
+use hallow::control::{base64url_decode, base64url_encode};
+use hallow::enterprise::auth::{
+    AuthConfig, AuthManager, JwtConfig, encode_rsa_pkcs1_der,
     extract_x509_client_identity, parse_jwks_json, sign_hs256_jwt,
 };
-use hallow::control::saml::{
+use hallow::enterprise::saml::{
     SamlConfig, extract_x509_spki_from_pem, parse_form_urlencoded_field, verify_saml_response,
 };
 use libfuzzer_sys::fuzz_target;
@@ -107,7 +108,7 @@ static AUTH_MANAGER: LazyLock<AuthManager> = LazyLock::new(|| {
     cfg.jwt = JwtConfig {
         enabled: true,
         hs256_secret: TEST_HS256_SECRET.to_owned(),
-        rs256_jwks: vec![hallow::control::auth::RsaJwk {
+        rs256_jwks: vec![hallow::enterprise::auth::RsaJwk {
             kid: "fuzz-k1".to_owned(),
             n: base64url_encode(&modulus),
             e: base64url_encode(&[0x01, 0x00, 0x01]),

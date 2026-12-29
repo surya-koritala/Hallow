@@ -1,37 +1,38 @@
-//! Fleet Leader, Worker Group Policy Bundles, Cryptographic HMAC Signing,
-//! Deterministic Canary Rollouts, 1-Click Rollback, Alerting Dispatcher,
-//! and Zero-Downtime Worker Agent (`#![forbid(unsafe_code)]`, 0 new crates).
+// SPDX-License-Identifier: LicenseRef-Hallow-Enterprise
+//! The leader: groups of machines, signed versions of their settings, staged
+//! rollouts, undo and alerts.
 
 use crate::config::{ClientTlsConfig, HallowConfig, ServerTlsConfig};
-use crate::control::auth::{Action, AuditLog, AuthConfig, AuthManager, Principal};
-use crate::control::gitops::{GitOpsConfig, GitOpsManager};
-use crate::control::ha::{HaCoordinator, HaStatusSnapshot, LeaderHaConfig};
-use crate::control::preview::{
-    CaptureFilter, LiveCaptureHub, PreviewEngine, parse_preview_request_json,
+use crate::control::api::{
+    MAX_API_BODY_BYTES, SavedQueryStore, extract_query_param, handle_capture_control,
+    handle_capture_snapshot, handle_capture_sse, handle_collector_test_body,
+    handle_connection_test_body, handle_pack_preview_body, json_resp, parse_pack_install_body,
+    read_body_bounded, sse_resp, static_asset_resp,
 };
-use crate::control::saml::{
+use crate::control::preview::{LiveCaptureHub, PreviewEngine, parse_preview_request_json};
+use crate::control::worker::{
+    HeartbeatReply, VolumeCut, WorkerHeartbeat, compute_bundle_sha256, parse_u64_slice,
+    sign_bundle_hmac,
+};
+use crate::control::{ControlBody, json_error, parse_query_params, ui_assets};
+use crate::destinations::push_json_str;
+use crate::enterprise::auth::{Action, AuditLog, AuthConfig, AuthManager, Principal};
+use crate::enterprise::gitops::{GitOpsConfig, GitOpsManager};
+use crate::enterprise::ha::{HaCoordinator, HaStatusSnapshot, LeaderHaConfig};
+use crate::enterprise::saml::{
     build_authn_request_redirect, parse_form_urlencoded_field, render_sp_metadata,
     verify_saml_response,
 };
-use crate::control::{
-    ControlBody, ControlPlaneConfig, hex_decode, hex_encode, json_error, parse_query_params,
-    ui_assets,
-};
-use crate::destinations::push_json_str;
-use crate::sources::collectors::{dry_run_collector, parse_collector_dry_run_request};
 use crate::sources::{mini_json, resolve_secret, unix_now_ns};
-use crate::tls::{HallowHttpClient, build_http_client, build_server_acceptor, read_body};
-use bytes::{BufMut, Bytes, BytesMut};
-use http::header::{
-    AUTHORIZATION, CACHE_CONTROL, CONTENT_TYPE, HeaderValue, LOCATION, WWW_AUTHENTICATE,
-};
+use crate::tls::{HallowHttpClient, build_http_client, build_server_acceptor};
+use bytes::Bytes;
+use http::header::{CONTENT_TYPE, HeaderValue, LOCATION, WWW_AUTHENTICATE};
 use http::{Method, Request, Response, StatusCode};
 use http_body_util::{BodyExt, Full};
 use hyper::body::Incoming;
 use hyper::service::service_fn;
 use hyper_util::rt::{TokioExecutor, TokioIo};
 use hyper_util::server::conn::auto::Builder as AutoServerBuilder;
-use ring::{digest, hmac};
 use serde::Deserialize;
 use std::collections::{BTreeMap, HashMap};
 use std::convert::Infallible;
@@ -39,17 +40,13 @@ use std::fmt::Write as _;
 use std::fs;
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, RwLock};
+use std::sync::{Arc, RwLock};
 use std::time::Duration;
 use tokio::net::TcpListener;
 use tokio::sync::{mpsc, watch};
 use tokio::task::JoinHandle;
 
-const MAX_API_BODY_BYTES: usize = 4 * 1024 * 1024;
 const MAX_DISTRIBUTED_SEARCH_RESPONSE_BYTES: usize = 32 * 1024 * 1024;
-const MAX_ANSWER_BYTES: usize = 32 * 1024 * 1024;
-const ANSWER_TIMEOUT: Duration = Duration::from_secs(15);
 const DISTRIBUTED_SEARCH_TIMEOUT: Duration = Duration::from_secs(30);
 
 // ============================================================================
@@ -150,55 +147,6 @@ impl LeaderConfig {
 // ============================================================================
 // 2. Cryptographic Bundle Signing & Unified Line Diff
 // ============================================================================
-
-/// Compute SHA-256 hex digest of a TOML policy bundle.
-pub fn compute_bundle_sha256(config_toml: &str) -> String {
-    hex_encode(digest::digest(&digest::SHA256, config_toml.as_bytes()).as_ref())
-}
-
-/// Compute canonical HMAC-SHA256 hex signature binding `(group, version, sha256, config_toml)`.
-pub fn sign_bundle_hmac(
-    secret: &[u8],
-    group: &str,
-    version: u64,
-    sha256: &str,
-    config_toml: &str,
-) -> String {
-    let key = hmac::Key::new(hmac::HMAC_SHA256, secret);
-    let mut ctx = hmac::Context::with_key(&key);
-    ctx.update(group.as_bytes());
-    ctx.update(b":");
-    ctx.update(version.to_string().as_bytes());
-    ctx.update(b":");
-    ctx.update(sha256.as_bytes());
-    ctx.update(b":");
-    ctx.update(config_toml.as_bytes());
-    hex_encode(ctx.sign().as_ref())
-}
-
-/// Verify an HMAC-SHA256 hex signature in constant time via `ring`.
-pub fn verify_bundle_hmac(
-    secret: &[u8],
-    group: &str,
-    version: u64,
-    sha256: &str,
-    config_toml: &str,
-    sig_hex: &str,
-) -> bool {
-    let Some(sig_bytes) = hex_decode(sig_hex) else {
-        return false;
-    };
-    let key = hmac::Key::new(hmac::HMAC_SHA256, secret);
-    let mut payload = Vec::with_capacity(group.len() + sha256.len() + config_toml.len() + 32);
-    payload.extend_from_slice(group.as_bytes());
-    payload.push(b':');
-    payload.extend_from_slice(version.to_string().as_bytes());
-    payload.push(b':');
-    payload.extend_from_slice(sha256.as_bytes());
-    payload.push(b':');
-    payload.extend_from_slice(config_toml.as_bytes());
-    hmac::verify(&key, &payload, &sig_bytes).is_ok()
-}
 
 /// Compute deterministic FNV-1a bucket (`0..100`) for Canary worker ordering.
 pub fn canary_bucket(group: &str, worker_id: &str) -> u8 {
@@ -370,209 +318,6 @@ pub struct WorkerGroupState {
     pub bundles: BTreeMap<u64, BundleVersion>,
 }
 
-/// Per-destination telemetry summary reported by a worker in its heartbeat.
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
-pub struct WorkerDestSnapshot {
-    pub name: String,
-    pub kind: String,
-    pub endpoint: String,
-    pub resource: String,
-    pub compression: String,
-    pub dlq_uri: String,
-    pub events_sent: u64,
-    pub batches_sent: u64,
-    pub bytes_sent: u64,
-    pub failures: u64,
-    pub dlq_written: u64,
-    pub dlq_replayed: u64,
-    pub failovers: u64,
-}
-
-/// Heartbeat payload sent periodically from a Worker Agent to the Leader.
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
-pub struct WorkerHeartbeat {
-    pub worker_id: String,
-    pub group: String,
-    pub hallow_version: String,
-    pub admin_url: String,
-    pub applied_version: u64,
-    pub applied_sha256: String,
-    pub last_reload_error: String,
-    pub logs_ingested: u64,
-    pub spans_ingested: u64,
-    pub logs_folded: u64,
-    /// Summary records sent in place of folded logs (`0` from workers older than v0.28).
-    pub logs_summaries: u64,
-    /// Logs dropped by pipeline rules before they reach the folder and `logs_ingested`.
-    pub rules_dropped: u64,
-    pub traces_dropped: u64,
-    pub pii_redactions: u64,
-    pub dest_events_sent: u64,
-    pub dest_failures: u64,
-    pub dest_dlq_written: u64,
-    pub cpu_shards: u64,
-    pub destinations: Vec<WorkerDestSnapshot>,
-}
-
-/// Records received and records removed (rules, folding net of the summaries sent instead, trace
-/// sampling), so a console can show the cut that destinations really see.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
-pub struct VolumeCut {
-    pub received: u64,
-    pub removed: u64,
-}
-
-impl VolumeCut {
-    #[must_use]
-    pub fn of(hb: &WorkerHeartbeat) -> Self {
-        Self {
-            received: hb
-                .logs_ingested
-                .saturating_add(hb.spans_ingested)
-                .saturating_add(hb.rules_dropped),
-            removed: hb
-                .logs_folded
-                .saturating_sub(hb.logs_summaries)
-                .saturating_add(hb.traces_dropped)
-                .saturating_add(hb.rules_dropped),
-        }
-    }
-
-    #[must_use]
-    #[allow(clippy::cast_precision_loss)]
-    pub fn percent(self) -> f64 {
-        if self.received == 0 {
-            0.0
-        } else {
-            self.removed.min(self.received) as f64 / self.received as f64 * 100.0
-        }
-    }
-}
-
-impl WorkerHeartbeat {
-    /// Serialize heartbeat to compact JSON.
-    pub fn to_json(&self) -> String {
-        let mut out = String::with_capacity(512);
-        out.push_str("{\"worker_id\":");
-        push_json_str(&mut out, &self.worker_id);
-        out.push_str(",\"group\":");
-        push_json_str(&mut out, &self.group);
-        out.push_str(",\"hallow_version\":");
-        push_json_str(&mut out, &self.hallow_version);
-        out.push_str(",\"admin_url\":");
-        push_json_str(&mut out, &self.admin_url);
-        let _ = write!(
-            out,
-            ",\"applied_version\":{},\"applied_sha256\":",
-            self.applied_version
-        );
-        push_json_str(&mut out, &self.applied_sha256);
-        out.push_str(",\"last_reload_error\":");
-        push_json_str(&mut out, &self.last_reload_error);
-        let _ = write!(
-            out,
-            ",\"logs_ingested\":{},\"spans_ingested\":{},\"logs_folded\":{},\"logs_summaries\":{},\"rules_dropped\":{},\"traces_dropped\":{},\"pii_redactions\":{},\"dest_events_sent\":{},\"dest_failures\":{},\"dest_dlq_written\":{},\"cpu_shards\":{},\"destinations\":[",
-            self.logs_ingested,
-            self.spans_ingested,
-            self.logs_folded,
-            self.logs_summaries,
-            self.rules_dropped,
-            self.traces_dropped,
-            self.pii_redactions,
-            self.dest_events_sent,
-            self.dest_failures,
-            self.dest_dlq_written,
-            self.cpu_shards
-        );
-        for (i, d) in self.destinations.iter().enumerate() {
-            if i > 0 {
-                out.push(',');
-            }
-            out.push_str("{\"name\":");
-            push_json_str(&mut out, &d.name);
-            out.push_str(",\"kind\":");
-            push_json_str(&mut out, &d.kind);
-            out.push_str(",\"endpoint\":");
-            push_json_str(&mut out, &d.endpoint);
-            out.push_str(",\"resource\":");
-            push_json_str(&mut out, &d.resource);
-            out.push_str(",\"compression\":");
-            push_json_str(&mut out, &d.compression);
-            out.push_str(",\"dlq_uri\":");
-            push_json_str(&mut out, &d.dlq_uri);
-            let _ = write!(
-                out,
-                ",\"events_sent\":{},\"batches_sent\":{},\"bytes_sent\":{},\"failures\":{},\"dlq_written\":{},\"dlq_replayed\":{},\"failovers\":{}}}",
-                d.events_sent,
-                d.batches_sent,
-                d.bytes_sent,
-                d.failures,
-                d.dlq_written,
-                d.dlq_replayed,
-                d.failovers
-            );
-        }
-        out.push_str("]}");
-        out
-    }
-
-    fn from_json(raw: &[u8]) -> Result<Self, String> {
-        let mut hb = Self::default();
-        let ok = mini_json::for_each_object_field(raw, |k, v| match k {
-            "worker_id" => hb.worker_id = mini_json::value_as_string(v),
-            "group" => hb.group = mini_json::value_as_string(v),
-            "hallow_version" => hb.hallow_version = mini_json::value_as_string(v),
-            "admin_url" => hb.admin_url = mini_json::value_as_string(v),
-            "applied_version" => hb.applied_version = parse_u64_slice(v),
-            "applied_sha256" => hb.applied_sha256 = mini_json::value_as_string(v),
-            "last_reload_error" => hb.last_reload_error = mini_json::value_as_string(v),
-            "logs_ingested" => hb.logs_ingested = parse_u64_slice(v),
-            "spans_ingested" => hb.spans_ingested = parse_u64_slice(v),
-            "logs_folded" => hb.logs_folded = parse_u64_slice(v),
-            "logs_summaries" => hb.logs_summaries = parse_u64_slice(v),
-            "rules_dropped" => hb.rules_dropped = parse_u64_slice(v),
-            "traces_dropped" => hb.traces_dropped = parse_u64_slice(v),
-            "pii_redactions" => hb.pii_redactions = parse_u64_slice(v),
-            "dest_events_sent" => hb.dest_events_sent = parse_u64_slice(v),
-            "dest_failures" => hb.dest_failures = parse_u64_slice(v),
-            "dest_dlq_written" => hb.dest_dlq_written = parse_u64_slice(v),
-            "cpu_shards" => hb.cpu_shards = parse_u64_slice(v),
-            "destinations" => {
-                let _ = mini_json::for_each_array_item(v, |item| {
-                    let mut d = WorkerDestSnapshot::default();
-                    let _ = mini_json::for_each_object_field(item, |dk, dv| match dk {
-                        "name" => d.name = mini_json::value_as_string(dv),
-                        "kind" => d.kind = mini_json::value_as_string(dv),
-                        "endpoint" => d.endpoint = mini_json::value_as_string(dv),
-                        "resource" => d.resource = mini_json::value_as_string(dv),
-                        "compression" => d.compression = mini_json::value_as_string(dv),
-                        "dlq_uri" => d.dlq_uri = mini_json::value_as_string(dv),
-                        "events_sent" => d.events_sent = parse_u64_slice(dv),
-                        "batches_sent" => d.batches_sent = parse_u64_slice(dv),
-                        "bytes_sent" => d.bytes_sent = parse_u64_slice(dv),
-                        "failures" => d.failures = parse_u64_slice(dv),
-                        "dlq_written" => d.dlq_written = parse_u64_slice(dv),
-                        "dlq_replayed" => d.dlq_replayed = parse_u64_slice(dv),
-                        "failovers" => d.failovers = parse_u64_slice(dv),
-                        _ => {}
-                    });
-                    if !d.name.is_empty() {
-                        hb.destinations.push(d);
-                    }
-                });
-            }
-            _ => {}
-        });
-        if !ok || hb.worker_id.trim().is_empty() {
-            return Err("heartbeat requires valid JSON with non-empty worker_id".to_owned());
-        }
-        if hb.group.trim().is_empty() {
-            "default".clone_into(&mut hb.group);
-        }
-        Ok(hb)
-    }
-}
-
 /// Live worker record maintained by the Leader.
 #[derive(Debug, Clone)]
 pub struct WorkerRecord {
@@ -580,44 +325,6 @@ pub struct WorkerRecord {
     pub last_seen_ns: u64,
     pub target_version: u64,
     pub canary_assigned: bool,
-}
-
-/// Leader's directive returned to a worker on every heartbeat.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct HeartbeatReply {
-    pub target_version: u64,
-    pub target_sha256: String,
-    pub canary_assigned: bool,
-}
-
-impl HeartbeatReply {
-    /// Serialize reply as compact JSON.
-    pub fn to_json(&self) -> String {
-        let mut out = String::with_capacity(128);
-        let _ = write!(
-            out,
-            "{{\"target_version\":{},\"target_sha256\":",
-            self.target_version
-        );
-        push_json_str(&mut out, &self.target_sha256);
-        let _ = write!(out, ",\"canary_assigned\":{}}}", self.canary_assigned);
-        out
-    }
-
-    fn from_json(raw: &[u8]) -> Option<Self> {
-        let mut out = Self {
-            target_version: 0,
-            target_sha256: String::new(),
-            canary_assigned: false,
-        };
-        let ok = mini_json::for_each_object_field(raw, |k, v| match k {
-            "target_version" => out.target_version = parse_u64_slice(v),
-            "target_sha256" => out.target_sha256 = mini_json::value_as_string(v),
-            "canary_assigned" => out.canary_assigned = v == b"true",
-            _ => {}
-        });
-        ok.then_some(out)
-    }
 }
 
 /// Live operational alert detected by the Leader health evaluator.
@@ -655,317 +362,6 @@ struct FleetInner {
     alert_last_sent_ms: HashMap<String, u64>,
 }
 
-const MAX_SAVED_QUERIES: usize = 200;
-
-/// Persisted cold-lake Pipe Query preset managed via `/api/v1/search/saved`.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct SavedLakeQuery {
-    pub id: String,
-    pub name: String,
-    pub query: String,
-    pub source: String,
-    pub signal: String,
-    pub distributed: bool,
-    pub created_at_ms: u64,
-}
-
-impl SavedLakeQuery {
-    fn write_json(&self, out: &mut String) {
-        out.push_str("{\"id\":");
-        push_json_str(out, &self.id);
-        out.push_str(",\"name\":");
-        push_json_str(out, &self.name);
-        out.push_str(",\"query\":");
-        push_json_str(out, &self.query);
-        out.push_str(",\"source\":");
-        push_json_str(out, &self.source);
-        out.push_str(",\"signal\":");
-        push_json_str(out, &self.signal);
-        let _ = write!(
-            out,
-            ",\"distributed\":{},\"created_at_ms\":{}}}",
-            self.distributed, self.created_at_ms
-        );
-    }
-}
-
-/// Thread-safe, bounded store for saved cold-lake search queries with optional atomic JSON persistence.
-#[derive(Debug)]
-pub struct SavedQueryStore {
-    persist_path: Option<PathBuf>,
-    items: RwLock<Vec<SavedLakeQuery>>,
-}
-
-impl Default for SavedQueryStore {
-    fn default() -> Self {
-        Self {
-            persist_path: None,
-            items: RwLock::new(Vec::new()),
-        }
-    }
-}
-
-impl SavedQueryStore {
-    /// Open a saved query store, reloading any persisted queries from `persist_path` when present.
-    ///
-    /// # Errors
-    /// Returns an error if an existing saved queries file cannot be read.
-    pub fn open(persist_path: Option<PathBuf>) -> Result<Self, String> {
-        let mut loaded = Vec::new();
-        if let Some(ref path) = persist_path
-            && path.exists()
-        {
-            let raw = fs::read_to_string(path)
-                .map_err(|e| format!("failed reading saved queries '{}': {e}", path.display()))?;
-            let _ = mini_json::for_each_object_field(raw.as_bytes(), |k, v| {
-                if k == "queries" {
-                    let _ = mini_json::for_each_array_item(v, |item| {
-                        if loaded.len() >= MAX_SAVED_QUERIES {
-                            return;
-                        }
-                        let mut q = SavedLakeQuery {
-                            id: String::new(),
-                            name: String::new(),
-                            query: String::new(),
-                            source: String::new(),
-                            signal: "logs".to_owned(),
-                            distributed: false,
-                            created_at_ms: 0,
-                        };
-                        let _ = mini_json::for_each_object_field(item, |fk, fv| match fk {
-                            "id" => q.id = mini_json::value_as_string(fv),
-                            "name" => q.name = mini_json::value_as_string(fv),
-                            "query" => q.query = mini_json::value_as_string(fv),
-                            "source" => q.source = mini_json::value_as_string(fv),
-                            "signal" => q.signal = mini_json::value_as_string(fv),
-                            "distributed" => q.distributed = fv == b"true",
-                            "created_at_ms" => q.created_at_ms = parse_u64_slice(fv),
-                            _ => {}
-                        });
-                        if !q.id.is_empty() && !q.name.is_empty() {
-                            loaded.push(q);
-                        }
-                    });
-                }
-            });
-        }
-        Ok(Self {
-            persist_path,
-            items: RwLock::new(loaded),
-        })
-    }
-
-    fn format_list_json(items: &[SavedLakeQuery]) -> String {
-        let mut out = String::with_capacity(64 + items.len() * 192);
-        out.push_str("{\"queries\":[");
-        for (i, q) in items.iter().enumerate() {
-            if i > 0 {
-                out.push(',');
-            }
-            q.write_json(&mut out);
-        }
-        out.push_str("]}");
-        out
-    }
-
-    fn persist_locked(&self, items: &[SavedLakeQuery]) -> Result<(), String> {
-        let Some(ref path) = self.persist_path else {
-            return Ok(());
-        };
-        if let Some(parent) = path.parent() {
-            fs::create_dir_all(parent).map_err(|e| {
-                format!(
-                    "failed creating saved queries dir '{}': {e}",
-                    parent.display()
-                )
-            })?;
-        }
-        let tmp = path.with_extension("json.tmp");
-        let json = Self::format_list_json(items);
-        fs::write(&tmp, json.as_bytes())
-            .map_err(|e| format!("failed writing saved queries '{}': {e}", tmp.display()))?;
-        fs::rename(&tmp, path)
-            .map_err(|e| format!("failed persisting saved queries '{}': {e}", path.display()))
-    }
-
-    /// Render all saved queries as `{"queries":[...]}`.
-    pub fn list_json(&self) -> String {
-        let guard = self
-            .items
-            .read()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        Self::format_list_json(&guard)
-    }
-
-    /// Create or update a saved lake query from a JSON request body.
-    ///
-    /// # Errors
-    /// Returns a validation or persistence error string.
-    pub fn upsert_from_json(&self, raw_json: &str) -> Result<(SavedLakeQuery, String), String> {
-        let trimmed = raw_json.trim();
-        if !trimmed.starts_with('{') || !trimmed.ends_with('}') {
-            return Err("saved query payload must be a JSON object".to_owned());
-        }
-        let mut id = String::new();
-        let mut name = String::new();
-        let mut query = String::new();
-        let mut source = String::new();
-        let mut signal = String::from("logs");
-        let mut distributed = false;
-        let ok = mini_json::for_each_object_field(trimmed.as_bytes(), |k, v| match k {
-            "id" => mini_json::value_as_string(v).trim().clone_into(&mut id),
-            "name" => mini_json::value_as_string(v).trim().clone_into(&mut name),
-            "query" => query = mini_json::value_as_string(v),
-            "source" => mini_json::value_as_string(v).trim().clone_into(&mut source),
-            "signal" => {
-                let s = mini_json::value_as_string(v).trim().to_ascii_lowercase();
-                if !s.is_empty() {
-                    signal = s;
-                }
-            }
-            "distributed" => distributed = v == b"true",
-            _ => {}
-        });
-        if !ok {
-            return Err("invalid JSON in saved query payload".to_owned());
-        }
-        if name.is_empty() || name.len() > 120 {
-            return Err("saved query 'name' must be 1..=120 characters".to_owned());
-        }
-        if !matches!(signal.as_str(), "logs" | "traces" | "metrics") {
-            return Err(format!(
-                "invalid signal '{signal}' (expected logs, traces, or metrics)"
-            ));
-        }
-        if query.len() > 4096 || source.len() > 2048 {
-            return Err("saved query or source exceeds maximum length".to_owned());
-        }
-
-        let now_ms = unix_now_ns() / 1_000_000;
-        let clean_id = if id.is_empty() {
-            let slug: String = name
-                .chars()
-                .map(|c| {
-                    if c.is_ascii_alphanumeric() {
-                        c.to_ascii_lowercase()
-                    } else {
-                        '-'
-                    }
-                })
-                .take(40)
-                .collect();
-            format!("{slug}-{now_ms}")
-        } else {
-            id
-        };
-
-        let saved = SavedLakeQuery {
-            id: clean_id,
-            name,
-            query,
-            source,
-            signal,
-            distributed,
-            created_at_ms: now_ms,
-        };
-
-        let mut guard = self
-            .items
-            .write()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        if let Some(slot) = guard.iter_mut().find(|existing| {
-            existing.id == saved.id || existing.name.eq_ignore_ascii_case(&saved.name)
-        }) {
-            *slot = saved.clone();
-        } else {
-            if guard.len() >= MAX_SAVED_QUERIES {
-                return Err(format!("saved queries limit reached ({MAX_SAVED_QUERIES})"));
-            }
-            guard.insert(0, saved.clone());
-        }
-        self.persist_locked(&guard)?;
-
-        let mut out = String::with_capacity(256 + guard.len() * 192);
-        out.push_str("{\"saved\":");
-        saved.write_json(&mut out);
-        out.push_str(",\"queries\":[");
-        for (i, q) in guard.iter().enumerate() {
-            if i > 0 {
-                out.push(',');
-            }
-            q.write_json(&mut out);
-        }
-        out.push_str("]}");
-        Ok((saved, out))
-    }
-
-    /// Delete a saved query by `id`, returning updated `{"queries":[...]}` JSON.
-    ///
-    /// # Errors
-    /// Returns an error if `id` is empty, not found, or persistence fails.
-    pub fn delete_by_id(&self, id: &str) -> Result<String, String> {
-        let needle = id.trim();
-        if needle.is_empty() {
-            return Err("missing 'id' query parameter".to_owned());
-        }
-        let mut guard = self
-            .items
-            .write()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let before = guard.len();
-        guard.retain(|q| q.id != needle);
-        if guard.len() == before {
-            return Err(format!("saved query '{needle}' not found"));
-        }
-        self.persist_locked(&guard)?;
-        Ok(Self::format_list_json(&guard))
-    }
-}
-
-/// Extract and percent-decode a query parameter value from a URL query string.
-pub fn extract_query_param(query: Option<&str>, key: &str) -> Option<String> {
-    let q = query?;
-    for pair in q.split('&') {
-        if let Some((k, v)) = pair.split_once('=')
-            && k == key
-        {
-            return Some(percent_decode_simple(v));
-        }
-    }
-    None
-}
-
-fn percent_decode_simple(raw: &str) -> String {
-    let bytes = raw.as_bytes();
-    let mut out = Vec::with_capacity(bytes.len());
-    let mut i = 0;
-    while i < bytes.len() {
-        match bytes[i] {
-            b'+' => {
-                out.push(b' ');
-                i += 1;
-            }
-            b'%' if i + 2 < bytes.len() => {
-                let hi = (bytes[i + 1] as char).to_digit(16);
-                let lo = (bytes[i + 2] as char).to_digit(16);
-                if let (Some(h), Some(l)) = (hi, lo) {
-                    #[allow(clippy::cast_possible_truncation)]
-                    out.push(((h << 4) | l) as u8);
-                    i += 3;
-                } else {
-                    out.push(bytes[i]);
-                    i += 1;
-                }
-            }
-            b => {
-                out.push(b);
-                i += 1;
-            }
-        }
-    }
-    String::from_utf8_lossy(&out).into_owned()
-}
-
 /// Thread-safe Fleet Control Plane engine managing worker groups, signed immutable bundles,
 /// canary rollouts, rollbacks, worker telemetry, alerting, RBAC, and audit logging.
 #[derive(Debug)]
@@ -980,7 +376,7 @@ pub struct FleetManager {
     pub capture: Arc<LiveCaptureHub>,
     pub gitops: Arc<GitOpsManager>,
     pub ha: Option<Arc<HaCoordinator>>,
-    pub opamp: Arc<crate::control::opamp::OpAmpRegistry>,
+    pub opamp: Arc<crate::enterprise::opamp::OpAmpRegistry>,
     pub saved_queries: Arc<SavedQueryStore>,
     pub cold_alerts: Arc<crate::control::cold_alerts::ColdAlertStore>,
     ha_node_id: String,
@@ -1041,7 +437,7 @@ impl FleetManager {
             capture,
             gitops,
             ha,
-            opamp: Arc::new(crate::control::opamp::OpAmpRegistry::default()),
+            opamp: Arc::new(crate::enterprise::opamp::OpAmpRegistry::default()),
             saved_queries,
             cold_alerts,
             ha_node_id,
@@ -3302,9 +2698,9 @@ async fn handle_leader_req(
                 return auth_err_resp(&e);
             }
             let Ok(body) = read_body_bounded(req.into_body(), MAX_API_BODY_BYTES).await else {
-                let err_wire = crate::control::opamp::encode_error_response(
+                let err_wire = crate::enterprise::opamp::encode_error_response(
                     &[],
-                    crate::control::opamp::SERVER_ERROR_BAD_REQUEST,
+                    crate::enterprise::opamp::SERVER_ERROR_BAD_REQUEST,
                     "opamp body too large",
                 );
                 let mut resp = Response::new(ControlBody::full(Bytes::from(err_wire)));
@@ -3339,9 +2735,9 @@ async fn handle_leader_req(
                     resp
                 }
                 Err(msg) => {
-                    let err_wire = crate::control::opamp::encode_error_response(
+                    let err_wire = crate::enterprise::opamp::encode_error_response(
                         &[],
-                        crate::control::opamp::SERVER_ERROR_BAD_REQUEST,
+                        crate::enterprise::opamp::SERVER_ERROR_BAD_REQUEST,
                         &msg,
                     );
                     let mut resp = Response::new(ControlBody::full(Bytes::from(err_wire)));
@@ -3767,421 +3163,6 @@ async fn handle_dynamic_leader_routes(
 // 6. Shared Capture Snapshot / Control / SSE Streaming Helpers (Leader & Node)
 // ============================================================================
 
-/// Serve `GET /api/v1/capture` filtered ring-buffer snapshot.
-pub fn handle_capture_snapshot(hub: &LiveCaptureHub, query: Option<&str>) -> Response<ControlBody> {
-    let q = parse_query_params(query);
-    let min_sev = q
-        .get("min_severity")
-        .and_then(|s| s.parse().ok())
-        .unwrap_or(0);
-    let max_ev = q
-        .get("max_events")
-        .and_then(|s| s.parse().ok())
-        .unwrap_or(100);
-    let filter = match CaptureFilter::parse(
-        q.get("signal").map(String::as_str),
-        q.get("service").map(String::as_str),
-        min_sev,
-        q.get("regex").map(String::as_str),
-        max_ev,
-    ) {
-        Ok(f) => f,
-        Err(msg) => return json_resp(StatusCode::BAD_REQUEST, json_error(&msg)),
-    };
-    json_resp(StatusCode::OK, hub.snapshot_json(&filter))
-}
-
-/// Handle `POST /api/v1/capture` (toggle retention or emit synthetic/test events into ring).
-pub async fn handle_capture_control(hub: &LiveCaptureHub, body: Incoming) -> Response<ControlBody> {
-    let Ok(bytes) = read_body_bounded(body, MAX_API_BODY_BYTES).await else {
-        return json_resp(
-            StatusCode::BAD_REQUEST,
-            json_error("capture body too large"),
-        );
-    };
-    if !bytes.is_empty() {
-        let _ = mini_json::for_each_object_field(&bytes, |k, v| match k {
-            "always_tap" => hub.set_always_tap(v == b"true"),
-            "emit" => {
-                let mut sig = "logs".to_owned();
-                let mut svc = "manual".to_owned();
-                let mut sev = 9u8;
-                let mut msg = String::new();
-                let _ = mini_json::for_each_object_field(v, |ek, ev| match ek {
-                    "signal" => sig = mini_json::value_as_string(ev),
-                    "service" => svc = mini_json::value_as_string(ev),
-                    "severity" => sev = u8::try_from(parse_u64_slice(ev)).unwrap_or(9),
-                    "body" => msg = mini_json::value_as_string(ev),
-                    _ => {}
-                });
-                hub.set_always_tap(true);
-                hub.record_event(&sig, unix_now_ns(), &svc, sev, &msg, msg.len(), vec![]);
-            }
-            _ => {}
-        });
-    }
-    json_resp(
-        StatusCode::OK,
-        hub.snapshot_json(&CaptureFilter {
-            max_events: 100,
-            ..Default::default()
-        }),
-    )
-}
-
-/// Live connectivity probe outcome returned by `POST /api/v1/connections/test`.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct ConnectionProbeResult {
-    pub reachable: bool,
-    pub latency_ms: u64,
-    pub protocol: String,
-    pub status_code: u16,
-    pub message: String,
-}
-
-impl ConnectionProbeResult {
-    /// Serialize probe result to compact JSON.
-    pub fn to_json(&self) -> String {
-        let mut out = format!(
-            "{{\"reachable\":{},\"latency_ms\":{},\"status_code\":{},\"protocol\":",
-            self.reachable, self.latency_ms, self.status_code
-        );
-        push_json_str(&mut out, &self.protocol);
-        out.push_str(",\"message\":");
-        push_json_str(&mut out, &self.message);
-        out.push('}');
-        out
-    }
-}
-
-fn parse_probe_target(
-    kind: &str,
-    raw_endpoint: &str,
-) -> Result<(&'static str, String, String), String> {
-    let first = raw_endpoint
-        .split(',')
-        .next()
-        .map(str::trim)
-        .unwrap_or_default();
-    if first.is_empty() {
-        return Err("endpoint must not be empty".to_owned());
-    }
-    let (scheme, rest) = if let Some(r) = first.strip_prefix("https://") {
-        ("https", r)
-    } else if let Some(r) = first.strip_prefix("http://") {
-        ("http", r)
-    } else if let Some(r) = first.strip_prefix("tcp://") {
-        ("tcp", r)
-    } else if let Some(r) = first.strip_prefix("udp://") {
-        ("tcp", r)
-    } else {
-        ("tcp", first)
-    };
-
-    let (authority, path) = match rest.find('/') {
-        Some(idx) => (&rest[..idx], &rest[idx..]),
-        None => (rest, "/"),
-    };
-    let host_port = authority
-        .rsplit_once('@')
-        .map_or(authority, |(_, hp)| hp)
-        .trim();
-    if host_port.is_empty() {
-        return Err("endpoint host must not be empty".to_owned());
-    }
-
-    let has_port = if host_port.starts_with('[') {
-        host_port.contains("]:")
-    } else {
-        host_port.contains(':')
-    };
-    let addr = if has_port {
-        host_port.to_owned()
-    } else {
-        let default_port = match (scheme, kind) {
-            ("https", _) => 443,
-            ("http", _) => 80,
-            (_, "kafka") => 9092,
-            (_, "syslog") => 514,
-            (_, "splunk_s2s") => 9997,
-            (_, "clickhouse") => 8123,
-            _ => 80,
-        };
-        format!("{host_port}:{default_port}")
-    };
-    Ok((scheme, addr, path.to_owned()))
-}
-
-/// Probe live TCP (and HTTP status line for `http://`) reachability within a strict 2.5s timeout.
-pub async fn probe_connection(kind: &str, endpoint: &str) -> ConnectionProbeResult {
-    let started = std::time::Instant::now();
-    let (scheme, addr, path) = match parse_probe_target(kind, endpoint) {
-        Ok(t) => t,
-        Err(msg) => {
-            return ConnectionProbeResult {
-                reachable: false,
-                latency_ms: 0,
-                protocol: "invalid".to_owned(),
-                status_code: 0,
-                message: msg,
-            };
-        }
-    };
-
-    let conn = tokio::time::timeout(
-        Duration::from_millis(2500),
-        tokio::net::TcpStream::connect(&addr),
-    )
-    .await;
-    let latency_ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
-
-    let mut stream = match conn {
-        Ok(Ok(s)) => s,
-        Ok(Err(err)) => {
-            return ConnectionProbeResult {
-                reachable: false,
-                latency_ms,
-                protocol: scheme.to_owned(),
-                status_code: 0,
-                message: format!("TCP connect to {addr} failed: {err}"),
-            };
-        }
-        Err(_) => {
-            return ConnectionProbeResult {
-                reachable: false,
-                latency_ms,
-                protocol: scheme.to_owned(),
-                status_code: 0,
-                message: format!("Connection to {addr} timed out after 2500 ms"),
-            };
-        }
-    };
-
-    if scheme == "http" {
-        use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
-        let host_hdr = addr.clone();
-        let req_bytes = format!(
-            "HEAD {path} HTTP/1.1\r\nHost: {host_hdr}\r\nUser-Agent: Hallow-Probe/{}\r\nConnection: close\r\n\r\n",
-            crate::VERSION
-        );
-        let mut status_code = 0u16;
-        if stream.write_all(req_bytes.as_bytes()).await.is_ok() {
-            let mut buf = [0u8; 256];
-            if let Ok(Ok(n)) =
-                tokio::time::timeout(Duration::from_millis(1200), stream.read(&mut buf)).await
-                && n > 0
-                && let Ok(line) = std::str::from_utf8(&buf[..n])
-            {
-                status_code = line
-                    .split_whitespace()
-                    .nth(1)
-                    .and_then(|s| s.parse::<u16>().ok())
-                    .unwrap_or(0);
-            }
-        }
-        let total_ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
-        let message = if status_code > 0 {
-            format!("HTTP {status_code} from {addr} ({total_ms} ms)")
-        } else {
-            format!("HTTP socket reachable on {addr} ({total_ms} ms)")
-        };
-        return ConnectionProbeResult {
-            reachable: true,
-            latency_ms: total_ms,
-            protocol: "http".to_owned(),
-            status_code,
-            message,
-        };
-    }
-
-    ConnectionProbeResult {
-        reachable: true,
-        latency_ms,
-        protocol: if scheme == "https" {
-            "https+tcp".to_owned()
-        } else {
-            "tcp".to_owned()
-        },
-        status_code: 0,
-        message: format!("Socket reachable on {addr} ({latency_ms} ms)"),
-    }
-}
-
-/// Parse `POST /api/v1/packs/preview` JSON body and run the Pack through `PreviewEngine`.
-pub fn handle_pack_preview_body(body: &[u8]) -> Response<ControlBody> {
-    let mut id = String::new();
-    let mut cost_per_gb = 2.50f64;
-    let mut daily_gb = 1000.0f64;
-    let _ = mini_json::for_each_object_field(body, |k, v| match k {
-        "id" => id = mini_json::value_as_string(v),
-        "cost_per_gb_usd" => {
-            if let Ok(s) = std::str::from_utf8(v)
-                && let Ok(n) = s.trim().parse::<f64>()
-                && n.is_finite()
-                && n >= 0.0
-            {
-                cost_per_gb = n;
-            }
-        }
-        "daily_gb" => {
-            if let Ok(s) = std::str::from_utf8(v)
-                && let Ok(n) = s.trim().parse::<f64>()
-                && n.is_finite()
-                && n >= 0.0
-            {
-                daily_gb = n;
-            }
-        }
-        _ => {}
-    });
-    match crate::control::packs::preview_pack_json(id.trim(), cost_per_gb, daily_gb) {
-        Ok(json) => json_resp(StatusCode::OK, json),
-        Err(msg) => json_resp(StatusCode::BAD_REQUEST, json_error(&msg)),
-    }
-}
-
-/// Parse `POST /api/v1/packs/install` JSON body into `(pack_id, group, canary_pct)`.
-pub fn parse_pack_install_body(body: &[u8]) -> (String, String, u8) {
-    let mut id = String::new();
-    let mut group = "default".to_owned();
-    let mut canary_pct = 100u8;
-    let _ = mini_json::for_each_object_field(body, |k, v| match k {
-        "id" => id = mini_json::value_as_string(v),
-        "group" => {
-            let g = mini_json::value_as_string(v);
-            if !g.trim().is_empty() {
-                group = g;
-            }
-        }
-        "canary_pct" => {
-            canary_pct = u8::try_from(parse_u64_slice(v)).unwrap_or(100);
-        }
-        _ => {}
-    });
-    (id.trim().to_owned(), group, canary_pct)
-}
-
-/// Handle `POST /api/v1/collectors/test` body for both Leader and Standalone Worker.
-pub async fn handle_collector_test_body(body: &[u8]) -> (Response<ControlBody>, String) {
-    let (cfg, max_records) = match parse_collector_dry_run_request(body) {
-        Ok(parsed) => parsed,
-        Err(msg) => {
-            return (
-                json_resp(StatusCode::BAD_REQUEST, json_error(&msg)),
-                format!("invalid collector dry-run request: {msg}"),
-            );
-        }
-    };
-    let report = dry_run_collector(&cfg, max_records).await;
-    let summary = format!(
-        "preset={} ok={} status={} records={}",
-        report.preset, report.ok, report.status_code, report.records_found
-    );
-    (json_resp(StatusCode::OK, report.to_json()), summary)
-}
-
-/// Handle `POST /api/v1/connections/test` body for both Leader and Standalone Worker.
-pub async fn handle_connection_test_body(body: &[u8]) -> (Response<ControlBody>, String) {
-    let mut kind = String::new();
-    let mut endpoint = String::new();
-    let _ = mini_json::for_each_object_field(body, |k, v| match k {
-        "kind" => kind = mini_json::value_as_string(v),
-        "endpoint" => endpoint = mini_json::value_as_string(v),
-        _ => {}
-    });
-    if endpoint.trim().is_empty() {
-        return (
-            json_resp(StatusCode::BAD_REQUEST, json_error("endpoint is required")),
-            "invalid empty endpoint".to_owned(),
-        );
-    }
-    let res = probe_connection(kind.trim(), endpoint.trim()).await;
-    let summary = format!(
-        "kind={} reachable={} latency_ms={}",
-        kind.trim(),
-        res.reachable,
-        res.latency_ms
-    );
-    (json_resp(StatusCode::OK, res.to_json()), summary)
-}
-
-/// Serve real `text/event-stream` SSE (`GET /api/v1/capture/stream`) tapping live traffic.
-pub fn handle_capture_sse(hub: Arc<LiveCaptureHub>, query: Option<&str>) -> Response<ControlBody> {
-    let q = parse_query_params(query);
-    let min_sev = q
-        .get("min_severity")
-        .and_then(|s| s.parse().ok())
-        .unwrap_or(0);
-    let max_ev = q
-        .get("max_events")
-        .and_then(|s| s.parse().ok())
-        .unwrap_or(200);
-    let filter = match CaptureFilter::parse(
-        q.get("signal").map(String::as_str),
-        q.get("service").map(String::as_str),
-        min_sev,
-        q.get("regex").map(String::as_str),
-        max_ev,
-    ) {
-        Ok(f) => f,
-        Err(msg) => return json_resp(StatusCode::BAD_REQUEST, json_error(&msg)),
-    };
-
-    let (tx, rx) = mpsc::channel::<Bytes>(64);
-    tokio::spawn(async move {
-        let (_guard, mut sub) = hub.subscribe();
-        let _ = tx
-            .send(Bytes::from_static(b": hallow live capture connected\n\n"))
-            .await;
-        // Flush any matching recent events from ring buffer first.
-        for ev in hub.snapshot(&filter) {
-            let frame = format!(
-                "id: {}\nevent: telemetry\ndata: {}\n\n",
-                ev.seq,
-                ev.to_json()
-            );
-            if tx.send(Bytes::from(frame)).await.is_err() {
-                return;
-            }
-        }
-        let mut keepalive = tokio::time::interval_at(
-            tokio::time::Instant::now() + Duration::from_secs(15),
-            Duration::from_secs(15),
-        );
-        keepalive.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
-        loop {
-            tokio::select! {
-                () = tx.closed() => break,
-                _ = keepalive.tick() => {
-                    if tx.send(Bytes::from_static(b": keepalive\n\n")).await.is_err() {
-                        break;
-                    }
-                }
-                recv = sub.recv() => {
-                    match recv {
-                        Ok(ev) => {
-                            if filter.matches(&ev) {
-                                let frame = format!(
-                                    "id: {}\nevent: telemetry\ndata: {}\n\n",
-                                    ev.seq,
-                                    ev.to_json()
-                                );
-                                if tx.send(Bytes::from(frame)).await.is_err() {
-                                    break;
-                                }
-                            }
-                        }
-                        Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => {}
-                        Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
-                    }
-                }
-            }
-        }
-    });
-
-    sse_resp(rx)
-}
-
 fn proxy_worker_sse(
     client: HallowHttpClient,
     worker_admin: String,
@@ -4243,403 +3224,9 @@ fn proxy_worker_sse(
 // 7. Worker Agent Loop (Heartbeat -> Signed Bundle Pull -> Zero-Downtime Reload)
 // ============================================================================
 
-/// Live telemetry snapshot provider injected into the Worker Agent by `RunningServer`.
-pub trait WorkerTelemetrySource: Send + Sync + 'static {
-    fn snapshot(&self, applied_version: u64, applied_sha: &str, last_err: &str) -> WorkerHeartbeat;
-    /// Apply a verified TOML policy bundle live without dropping active traffic.
-    ///
-    /// # Errors
-    /// Returns an error string if TOML validation or live reload fails.
-    fn apply_policy_bundle(&self, raw_toml: &str) -> Result<(), String>;
-}
-
-/// Type alias for Worker Agent configuration (`[control_plane]` with multi-leader HA failover).
-pub type WorkerAgentConfig = ControlPlaneConfig;
-
-/// Shared observable state of a running Worker Agent (useful for telemetry & testing).
-#[derive(Debug, Default)]
-pub struct WorkerAgentState {
-    pub applied_version: AtomicU64,
-    pub canary_assigned: AtomicBool,
-    pub reloads_succeeded: AtomicU64,
-    pub reloads_failed: AtomicU64,
-    pub last_sha256: Mutex<String>,
-    pub last_error: Mutex<String>,
-    pub active_leader_url: Mutex<String>,
-}
-
-/// Spawn the background Worker Agent inside a Hallow data-plane node.
-///
-/// Supports multi-leader HA failover (`leader_urls`) and automatic HTTP `307 Temporary Redirect`
-/// following (up to 2 hops) when a heartbeat hits a Standby leader.
-///
-/// # Errors
-/// Returns a diagnostic error string if the outbound HTTP/TLS client cannot be built.
-pub fn spawn_worker_agent(
-    cfg: &ControlPlaneConfig,
-    source: Arc<dyn WorkerTelemetrySource>,
-    mut shutdown_rx: watch::Receiver<bool>,
-) -> Result<(Arc<WorkerAgentState>, JoinHandle<()>), String> {
-    let client = build_http_client(&cfg.tls, false)
-        .map_err(|e| format!("failed building worker agent HTTP client: {e}"))?;
-    let state = Arc::new(WorkerAgentState::default());
-    let agent_state = Arc::clone(&state);
-    let auth_token = cfg.resolve_auth_token();
-    let signing_secret = cfg.resolve_signing_secret().map(String::into_bytes);
-    let interval_ms = cfg.heartbeat_interval_ms.clamp(100, 300_000);
-    let leader_candidates = cfg.candidate_leader_urls();
-    let group = cfg.worker_group.clone();
-
-    let task = tokio::spawn(async move {
-        let mut tick = tokio::time::interval(Duration::from_millis(interval_ms));
-        tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
-        loop {
-            tokio::select! {
-                _ = shutdown_rx.changed() => break,
-                _ = tick.tick() => {
-                    run_worker_sync_cycle_candidates(
-                        &client,
-                        &leader_candidates,
-                        &group,
-                        auth_token.as_deref(),
-                        signing_secret.as_deref(),
-                        &source,
-                        &agent_state,
-                    )
-                    .await;
-                }
-            }
-        }
-    });
-
-    Ok((state, task))
-}
-
-#[cfg(test)]
-async fn run_worker_sync_cycle(
-    client: &HallowHttpClient,
-    leader_base: &str,
-    group: &str,
-    auth_token: Option<&str>,
-    signing_secret: Option<&[u8]>,
-    source: &Arc<dyn WorkerTelemetrySource>,
-    state: &Arc<WorkerAgentState>,
-) {
-    let candidates = vec![leader_base.trim().trim_end_matches('/').to_owned()];
-    run_worker_sync_cycle_candidates(
-        client,
-        &candidates,
-        group,
-        auth_token,
-        signing_secret,
-        source,
-        state,
-    )
-    .await;
-}
-
-const MAX_WORKER_REDIRECT_HOPS: usize = 2;
-
-fn extract_url_origin(url: &str) -> Option<String> {
-    let scheme_end = url.find("://")?;
-    let rest = &url[scheme_end + 3..];
-    let authority_end = rest.find('/').unwrap_or(rest.len());
-    let authority = &rest[..authority_end];
-    if authority.is_empty() {
-        return None;
-    }
-    Some(format!("{}://{authority}", &url[..scheme_end]))
-}
-
-struct WorkerHttpReq<'a> {
-    method: Method,
-    candidates: &'a [String],
-    preferred_base: Option<&'a str>,
-    path: &'a str,
-    body: Bytes,
-    auth_token: Option<&'a str>,
-    timeout: Duration,
-}
-
-async fn worker_request_with_failover(
-    client: &HallowHttpClient,
-    spec: &WorkerHttpReq<'_>,
-) -> Option<(Response<Incoming>, String)> {
-    let mut bases: Vec<&str> = Vec::with_capacity(spec.candidates.len() + 1);
-    if let Some(pref) = spec.preferred_base {
-        let p = pref.trim().trim_end_matches('/');
-        if !p.is_empty() {
-            bases.push(p);
-        }
-    }
-    for cand in spec.candidates {
-        let c = cand.trim().trim_end_matches('/');
-        if !c.is_empty() && !bases.contains(&c) {
-            bases.push(c);
-        }
-    }
-
-    for base in bases {
-        let mut current_base = base.to_owned();
-        let mut current_url = format!("{current_base}{}", spec.path);
-        for hop in 0..=MAX_WORKER_REDIRECT_HOPS {
-            let mut req_b = Request::builder()
-                .method(spec.method.clone())
-                .uri(&current_url);
-            if spec.method == Method::POST {
-                req_b = req_b.header(CONTENT_TYPE, "application/json");
-            }
-            if let Some(tok) = spec.auth_token {
-                req_b = req_b.header(AUTHORIZATION, format!("Bearer {tok}"));
-            }
-            let Ok(req) = req_b.body(Full::new(spec.body.clone())) else {
-                break;
-            };
-            match tokio::time::timeout(spec.timeout, client.request(req)).await {
-                Ok(Ok(resp)) => {
-                    let status = resp.status();
-                    if status == StatusCode::TEMPORARY_REDIRECT {
-                        if hop >= MAX_WORKER_REDIRECT_HOPS {
-                            break;
-                        }
-                        let Some(loc) = resp
-                            .headers()
-                            .get(LOCATION)
-                            .and_then(|v| v.to_str().ok())
-                            .map(str::trim)
-                            .filter(|s| !s.is_empty())
-                        else {
-                            break;
-                        };
-                        if let Some(origin) = extract_url_origin(loc) {
-                            current_base = origin;
-                            loc.clone_into(&mut current_url);
-                        } else if loc.starts_with('/') {
-                            current_url = format!("{current_base}{loc}");
-                        } else {
-                            break;
-                        }
-                        continue;
-                    }
-                    if status == StatusCode::SERVICE_UNAVAILABLE
-                        || status == StatusCode::BAD_GATEWAY
-                    {
-                        break;
-                    }
-                    return Some((resp, current_base));
-                }
-                Ok(Err(_)) | Err(_) => break,
-            }
-        }
-    }
-    None
-}
-
-async fn worker_post_json(
-    client: &HallowHttpClient,
-    candidates: &[String],
-    preferred_base: Option<&str>,
-    path: &str,
-    json_body: String,
-    auth_token: Option<&str>,
-) -> Option<(Response<Incoming>, String)> {
-    worker_request_with_failover(
-        client,
-        &WorkerHttpReq {
-            method: Method::POST,
-            candidates,
-            preferred_base,
-            path,
-            body: Bytes::from(json_body),
-            auth_token,
-            timeout: Duration::from_secs(5),
-        },
-    )
-    .await
-}
-
-async fn worker_get(
-    client: &HallowHttpClient,
-    candidates: &[String],
-    preferred_base: Option<&str>,
-    path: &str,
-    auth_token: Option<&str>,
-) -> Option<(Response<Incoming>, String)> {
-    worker_request_with_failover(
-        client,
-        &WorkerHttpReq {
-            method: Method::GET,
-            candidates,
-            preferred_base,
-            path,
-            body: Bytes::new(),
-            auth_token,
-            timeout: Duration::from_secs(10),
-        },
-    )
-    .await
-}
-
-#[allow(clippy::too_many_lines)]
-async fn run_worker_sync_cycle_candidates(
-    client: &HallowHttpClient,
-    leader_candidates: &[String],
-    group: &str,
-    auth_token: Option<&str>,
-    signing_secret: Option<&[u8]>,
-    source: &Arc<dyn WorkerTelemetrySource>,
-    state: &Arc<WorkerAgentState>,
-) {
-    if leader_candidates.is_empty() {
-        return;
-    }
-    let cur_ver = state.applied_version.load(Ordering::Acquire);
-    let cur_sha = state
-        .last_sha256
-        .lock()
-        .map(|g| g.clone())
-        .unwrap_or_default();
-    let cur_err = state
-        .last_error
-        .lock()
-        .map(|g| g.clone())
-        .unwrap_or_default();
-    let preferred = state
-        .active_leader_url
-        .lock()
-        .map(|g| g.clone())
-        .unwrap_or_default();
-    let hb = source.snapshot(cur_ver, &cur_sha, &cur_err);
-
-    let Some((resp, resolved_base)) = worker_post_json(
-        client,
-        leader_candidates,
-        (!preferred.is_empty()).then_some(preferred.as_str()),
-        "/api/v1/workers/heartbeat",
-        hb.to_json(),
-        auth_token,
-    )
-    .await
-    else {
-        return;
-    };
-    if !resp.status().is_success() {
-        return;
-    }
-    if let Ok(mut g) = state.active_leader_url.lock() {
-        g.clone_from(&resolved_base);
-    }
-    let Some(body) = read_body(resp, MAX_ANSWER_BYTES, ANSWER_TIMEOUT).await else {
-        return;
-    };
-    let Some(reply) = HeartbeatReply::from_json(&body) else {
-        return;
-    };
-    state
-        .canary_assigned
-        .store(reply.canary_assigned, Ordering::Release);
-
-    if reply.target_version == 0 || reply.target_version == cur_ver {
-        return;
-    }
-
-    // Fetch, verify SHA-256 + HMAC-SHA256, and live-reload target bundle!
-    let bundle_path = format!("/api/v1/bundles/{group}/{}", reply.target_version);
-    let Some((resp, _)) = worker_get(
-        client,
-        leader_candidates,
-        Some(resolved_base.as_str()),
-        &bundle_path,
-        auth_token,
-    )
-    .await
-    else {
-        return;
-    };
-    if !resp.status().is_success() {
-        return;
-    }
-    let sig_hdr = resp
-        .headers()
-        .get("x-hallow-signature")
-        .and_then(|v| v.to_str().ok())
-        .unwrap_or("")
-        .to_owned();
-    let Some(raw_bytes) = read_body(resp, MAX_ANSWER_BYTES, ANSWER_TIMEOUT).await else {
-        return;
-    };
-    let Ok(toml_str) = std::str::from_utf8(&raw_bytes) else {
-        record_worker_error(state, "pulled bundle is not valid UTF-8");
-        return;
-    };
-
-    let actual_sha = compute_bundle_sha256(toml_str);
-    if !reply.target_sha256.is_empty() && actual_sha != reply.target_sha256 {
-        record_worker_error(state, "bundle SHA-256 checksum mismatch");
-        return;
-    }
-    if let Some(secret) = signing_secret
-        && !verify_bundle_hmac(
-            secret,
-            group,
-            reply.target_version,
-            &actual_sha,
-            toml_str,
-            &sig_hdr,
-        )
-    {
-        record_worker_error(state, "bundle HMAC-SHA256 signature verification failed");
-        return;
-    }
-
-    match source.apply_policy_bundle(toml_str) {
-        Ok(()) => {
-            state
-                .applied_version
-                .store(reply.target_version, Ordering::Release);
-            state.reloads_succeeded.fetch_add(1, Ordering::Relaxed);
-            if let Ok(mut g) = state.last_sha256.lock() {
-                *g = actual_sha;
-            }
-            if let Ok(mut g) = state.last_error.lock() {
-                g.clear();
-            }
-        }
-        Err(err) => record_worker_error(state, &err),
-    }
-}
-
-fn record_worker_error(state: &WorkerAgentState, msg: &str) {
-    state.reloads_failed.fetch_add(1, Ordering::Relaxed);
-    if let Ok(mut g) = state.last_error.lock() {
-        msg.clone_into(&mut g);
-    }
-}
-
 // ============================================================================
 // 8. HTTP Response & Proxy Helpers
 // ============================================================================
-
-fn parse_u64_slice(raw: &[u8]) -> u64 {
-    std::str::from_utf8(raw)
-        .ok()
-        .and_then(|s| s.trim().parse().ok())
-        .unwrap_or(0)
-}
-
-async fn read_body_bounded(mut body: Incoming, max: usize) -> Result<Bytes, ()> {
-    let mut buf = BytesMut::new();
-    while let Some(frame_res) = body.frame().await {
-        let frame = frame_res.map_err(|_| ())?;
-        if let Some(chunk) = frame.data_ref() {
-            if buf.len().saturating_add(chunk.len()) > max {
-                return Err(());
-            }
-            buf.put_slice(chunk);
-        }
-    }
-    Ok(buf.freeze())
-}
 
 fn text_resp(status: StatusCode, body: &'static str) -> Response<ControlBody> {
     let mut resp = Response::new(ControlBody::static_bytes(body.as_bytes()));
@@ -4685,50 +3272,11 @@ fn standby_redirect_or_unavailable(ha: &HaCoordinator, uri: &http::Uri) -> Respo
     )
 }
 
-/// Build a JSON `Response<ControlBody>`.
-pub fn json_resp(status: StatusCode, body: String) -> Response<ControlBody> {
-    let mut resp = Response::new(ControlBody::full(Bytes::from(body)));
-    *resp.status_mut() = status;
-    resp.headers_mut()
-        .insert(CONTENT_TYPE, HeaderValue::from_static("application/json"));
-    resp
-}
-
-fn auth_err_resp(err: &crate::control::auth::AuthError) -> Response<ControlBody> {
+fn auth_err_resp(err: &crate::enterprise::auth::AuthError) -> Response<ControlBody> {
     let mut resp = json_resp(err.status_code(), err.to_json());
     if err.status_code() == StatusCode::UNAUTHORIZED {
         resp.headers_mut()
             .insert(WWW_AUTHENTICATE, HeaderValue::from_static("Bearer"));
-    }
-    resp
-}
-
-fn sse_resp(rx: mpsc::Receiver<Bytes>) -> Response<ControlBody> {
-    let mut resp = Response::new(ControlBody::stream(rx));
-    *resp.status_mut() = StatusCode::OK;
-    resp.headers_mut()
-        .insert(CONTENT_TYPE, HeaderValue::from_static("text/event-stream"));
-    resp.headers_mut()
-        .insert(CACHE_CONTROL, HeaderValue::from_static("no-cache"));
-    resp
-}
-
-/// Build a static asset response for the embedded `SolidJS` UI.
-pub fn static_asset_resp(
-    content_type: &'static str,
-    bytes: &'static [u8],
-    _immutable: bool,
-) -> Response<ControlBody> {
-    let mut resp = Response::new(ControlBody::static_bytes(bytes));
-    *resp.status_mut() = StatusCode::OK;
-    resp.headers_mut()
-        .insert(CONTENT_TYPE, HeaderValue::from_static(content_type));
-    resp.headers_mut()
-        .insert(CACHE_CONTROL, HeaderValue::from_static("no-cache"));
-    if let Ok(etag) =
-        HeaderValue::from_str(&format!("\"hallow-{}-{}\"", crate::VERSION, bytes.len()))
-    {
-        resp.headers_mut().insert(http::header::ETAG, etag);
     }
     resp
 }
@@ -4781,7 +3329,17 @@ async fn proxy_post_json(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::control::auth::{Role, TokenRule};
+    use crate::control::api::{parse_probe_target, probe_connection};
+    use crate::control::worker::{
+        WorkerAgentConfig, WorkerAgentState, WorkerDestSnapshot, WorkerTelemetrySource,
+        run_worker_sync_cycle, run_worker_sync_cycle_candidates, spawn_worker_agent,
+        verify_bundle_hmac,
+    };
+    use crate::enterprise::auth::{Role, TokenRule};
+    use http::header::AUTHORIZATION;
+    use std::sync::Mutex;
+    use std::sync::atomic::AtomicU64;
+    use std::sync::atomic::Ordering;
 
     fn admin_principal() -> Principal {
         Principal {
@@ -5347,13 +3905,13 @@ mod tests {
             .0,
             StatusCode::OK
         );
-        let opamp_wire =
-            crate::control::opamp::encode_agent_to_server(&crate::control::opamp::AgentToServer {
+        let opamp_wire = crate::enterprise::opamp::encode_agent_to_server(
+            &crate::enterprise::opamp::AgentToServer {
                 instance_uid: b"otelcol-test-001".to_vec(),
                 sequence_num: 1,
-                capabilities: crate::control::opamp::AGENT_CAP_REPORTS_STATUS
-                    | crate::control::opamp::AGENT_CAP_ACCEPTS_REMOTE_CONFIG,
-                agent_description: Some(crate::control::opamp::AgentDescription {
+                capabilities: crate::enterprise::opamp::AGENT_CAP_REPORTS_STATUS
+                    | crate::enterprise::opamp::AGENT_CAP_ACCEPTS_REMOTE_CONFIG,
+                agent_description: Some(crate::enterprise::opamp::AgentDescription {
                     identifying_attributes: std::collections::BTreeMap::from([
                         ("service.name".to_owned(), "otelcol-contrib".to_owned()),
                         ("service.version".to_owned(), "0.120.0".to_owned()),
@@ -5363,13 +3921,14 @@ mod tests {
                         "linux".to_owned(),
                     )]),
                 }),
-                health: Some(crate::control::opamp::ComponentHealth {
+                health: Some(crate::enterprise::opamp::ComponentHealth {
                     healthy: true,
                     status: "StatusOK".to_owned(),
                     ..Default::default()
                 }),
                 ..Default::default()
-            });
+            },
+        );
         let opamp_req = Request::builder()
             .method(Method::POST)
             .uri(format!("{base}/v1/opamp"))
@@ -5379,7 +3938,7 @@ mod tests {
         let opamp_resp = client.request(opamp_req).await.unwrap();
         assert_eq!(opamp_resp.status(), StatusCode::OK);
         let opamp_bytes = opamp_resp.into_body().collect().await.unwrap().to_bytes();
-        let decoded_opamp = crate::control::opamp::decode_server_to_agent(&opamp_bytes).unwrap();
+        let decoded_opamp = crate::enterprise::opamp::decode_server_to_agent(&opamp_bytes).unwrap();
         assert_eq!(decoded_opamp.instance_uid, b"otelcol-test-001");
         assert!(decoded_opamp.remote_config.is_some());
         assert!(

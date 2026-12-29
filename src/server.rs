@@ -11,12 +11,15 @@ use crate::cold::{
 use crate::config::{
     ArenaConfig, ByteSize, HallowConfig, LogLevel, LogsConfig, RedMetricsConfig, SamplingConfig,
 };
-use crate::control::fleet::{
-    VolumeCut, WorkerAgentState, WorkerDestSnapshot, WorkerHeartbeat, WorkerTelemetrySource,
+use crate::control::api::{
     handle_capture_control, handle_capture_snapshot, handle_capture_sse, json_resp,
-    spawn_worker_agent, static_asset_resp,
+    static_asset_resp,
 };
 use crate::control::preview::{LiveCaptureHub, PreviewEngine, parse_preview_request_json};
+use crate::control::worker::{
+    VolumeCut, WorkerAgentState, WorkerDestSnapshot, WorkerHeartbeat, WorkerTelemetrySource,
+    spawn_worker_agent,
+};
 use crate::control::{ControlBody, json_error, ui_assets};
 use crate::destinations::fields::{for_each_resource_field, value_text};
 use crate::destinations::{DestinationRouter, DestinationsMetrics, push_json_str};
@@ -2696,7 +2699,7 @@ async fn start_with_config_path_inner(
             transform_rx: transform_rx.clone(),
             reloader: Arc::clone(&reloader),
             capture: Arc::clone(&capture),
-            saved_queries: Arc::new(crate::control::fleet::SavedQueryStore::default()),
+            saved_queries: Arc::new(crate::control::api::SavedQueryStore::default()),
             cold_alerts: Arc::new(crate::control::cold_alerts::ColdAlertStore::default()),
             ui_enabled: cfg.control_plane.ui_enabled,
             admin_token: cfg.ingress.resolve_admin_token().map(Arc::<str>::from),
@@ -4371,7 +4374,7 @@ struct AdminState {
     transform_rx: watch::Receiver<Arc<LiveTransformSnapshot>>,
     reloader: Arc<ConfigReloader>,
     capture: Arc<LiveCaptureHub>,
-    saved_queries: Arc<crate::control::fleet::SavedQueryStore>,
+    saved_queries: Arc<crate::control::api::SavedQueryStore>,
     cold_alerts: Arc<crate::control::cold_alerts::ColdAlertStore>,
     ui_enabled: bool,
     admin_token: Option<Arc<str>>,
@@ -4656,7 +4659,7 @@ async fn handle_admin(req: Request<Incoming>, state: &AdminState) -> Response<Co
                 }
             }
             Method::DELETE => {
-                let id = crate::control::fleet::extract_query_param(query.as_deref(), "id")
+                let id = crate::control::api::extract_query_param(query.as_deref(), "id")
                     .unwrap_or_default();
                 match state.saved_queries.delete_by_id(&id) {
                     Ok(json) => json_resp(StatusCode::OK, json),
@@ -4695,7 +4698,7 @@ async fn handle_admin(req: Request<Incoming>, state: &AdminState) -> Response<Co
                 }
             }
             Method::DELETE => {
-                let id = crate::control::fleet::extract_query_param(query.as_deref(), "id")
+                let id = crate::control::api::extract_query_param(query.as_deref(), "id")
                     .unwrap_or_default();
                 match state.cold_alerts.delete_by_id(&id) {
                     Ok(json) => json_resp(StatusCode::OK, json),
@@ -4716,7 +4719,7 @@ async fn handle_admin(req: Request<Incoming>, state: &AdminState) -> Response<Co
             return unauth;
         }
         let id =
-            crate::control::fleet::extract_query_param(query.as_deref(), "id").unwrap_or_default();
+            crate::control::api::extract_query_param(query.as_deref(), "id").unwrap_or_default();
         let Some(rule) = state.cold_alerts.get_rule(&id) else {
             return json_resp(
                 StatusCode::NOT_FOUND,
@@ -4834,7 +4837,7 @@ async fn handle_admin(req: Request<Incoming>, state: &AdminState) -> Response<Co
                 json_error("connection test body invalid or too large"),
             );
         };
-        return crate::control::fleet::handle_connection_test_body(&body)
+        return crate::control::api::handle_connection_test_body(&body)
             .await
             .0;
     }
@@ -4851,7 +4854,7 @@ async fn handle_admin(req: Request<Incoming>, state: &AdminState) -> Response<Co
                 json_error("collector test body invalid or too large"),
             );
         };
-        return crate::control::fleet::handle_collector_test_body(&body)
+        return crate::control::api::handle_collector_test_body(&body)
             .await
             .0;
     }
@@ -4868,7 +4871,7 @@ async fn handle_admin(req: Request<Incoming>, state: &AdminState) -> Response<Co
                 json_error("pack preview body invalid or too large"),
             );
         };
-        return crate::control::fleet::handle_pack_preview_body(&body);
+        return crate::control::api::handle_pack_preview_body(&body);
     }
     if path == "/api/v1/packs/install" {
         if req.method() != Method::POST {
@@ -4883,7 +4886,7 @@ async fn handle_admin(req: Request<Incoming>, state: &AdminState) -> Response<Co
                 json_error("pack install body invalid or too large"),
             );
         };
-        let (pack_id, _, _) = crate::control::fleet::parse_pack_install_body(&body);
+        let (pack_id, _, _) = crate::control::api::parse_pack_install_body(&body);
         let Some(pack) = crate::control::packs::find_pack(&pack_id) else {
             return json_resp(
                 StatusCode::NOT_FOUND,

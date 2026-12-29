@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: LicenseRef-Hallow-Enterprise
 //! Pure-Rust OpenTelemetry `OpAMP` (Open Agent Management Protocol) HTTP Server Bridge.
 //!
 //! Implements zero-dependency Protobuf wire decoding for `AgentToServer` and encoding

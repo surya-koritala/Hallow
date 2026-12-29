@@ -1,18 +1,14 @@
-//! Enterprise Control Plane, Live Data Capture, Pipeline Preview Profiler,
-//! RBAC/OIDC Auth, Hash-Chained Audit Log, Secrets Resolver, Fleet Manager,
-//! and Embedded `SolidJS` Web Console (`#![forbid(unsafe_code)]`, 0 heavy crates).
+//! The web console of one machine, and the parts it shares with the leader: live
+//! capture, previews, packs, secrets, the Kubernetes operator and the worker agent.
 
-pub mod auth;
+pub mod api;
 pub mod cold_alerts;
-pub mod fleet;
-pub mod gitops;
-pub mod ha;
-pub mod opamp;
 pub mod operator;
 pub mod packs;
 pub mod preview;
-pub mod saml;
+pub mod secrets;
 pub mod ui_assets;
+pub mod worker;
 
 use crate::config::ClientTlsConfig;
 use crate::destinations::push_json_str;
@@ -242,6 +238,68 @@ pub fn hex_decode(raw: &str) -> Option<Vec<u8>> {
         i += 2;
     }
     Some(out)
+}
+
+/// URL-safe Base64 encoding without padding (RFC 4648 §5).
+pub fn base64url_encode(input: &[u8]) -> String {
+    const TABLE: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_";
+    let mut out = String::with_capacity(input.len().div_ceil(3) * 4);
+    let mut i = 0;
+    while i < input.len() {
+        let b0 = input[i];
+        let b1 = if i + 1 < input.len() { input[i + 1] } else { 0 };
+        let b2 = if i + 2 < input.len() { input[i + 2] } else { 0 };
+        out.push(TABLE[(b0 >> 2) as usize] as char);
+        out.push(TABLE[(((b0 & 0x03) << 4) | (b1 >> 4)) as usize] as char);
+        if i + 1 < input.len() {
+            out.push(TABLE[(((b1 & 0x0F) << 2) | (b2 >> 6)) as usize] as char);
+        }
+        if i + 2 < input.len() {
+            out.push(TABLE[(b2 & 0x3F) as usize] as char);
+        }
+        i += 3;
+    }
+    out
+}
+
+/// URL-safe (or standard) Base64 decoding supporting optional `=` padding.
+pub fn base64url_decode(raw: &str) -> Option<Vec<u8>> {
+    let bytes: Vec<u8> = raw
+        .bytes()
+        .filter(|b| !b.is_ascii_whitespace() && *b != b'=')
+        .collect();
+    if bytes.len() % 4 == 1 {
+        return None;
+    }
+    let mut out = Vec::with_capacity((bytes.len() * 3) / 4);
+    let mut i = 0;
+    while i < bytes.len() {
+        let v0 = b64_val(bytes[i])?;
+        let v1 = b64_val(*bytes.get(i + 1)?)?;
+        out.push((v0 << 2) | (v1 >> 4));
+        if let Some(&b2) = bytes.get(i + 2) {
+            let v2 = b64_val(b2)?;
+            out.push((v1 << 4) | (v2 >> 2));
+            if let Some(&b3) = bytes.get(i + 3) {
+                let v3 = b64_val(b3)?;
+                out.push((v2 << 6) | v3);
+            }
+        }
+        i += 4;
+    }
+    Some(out)
+}
+
+#[inline]
+const fn b64_val(b: u8) -> Option<u8> {
+    match b {
+        b'A'..=b'Z' => Some(b - b'A'),
+        b'a'..=b'z' => Some(b - b'a' + 26),
+        b'0'..=b'9' => Some(b - b'0' + 52),
+        b'+' | b'-' => Some(62),
+        b'/' | b'_' => Some(63),
+        _ => None,
+    }
 }
 
 #[cfg(test)]

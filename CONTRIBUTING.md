@@ -56,7 +56,7 @@ npm run build
 4. Open a Pull Request against `main` filling out the PR template checklist.
 5. Wait for all CI checks (`rust-check`, `ui-check`, `packaging-check`) to pass before merge.
 
-By contributing, you agree to the contribution terms in the [Hallow License](LICENSE).
+Contributions are under the Apache License 2.0. Contributions to `src/enterprise` are under the terms in [its license](src/enterprise/LICENSE).
 
 ## Reporting Issues
 

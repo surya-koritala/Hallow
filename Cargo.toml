@@ -3,7 +3,7 @@ name = "hallow"
 version = "0.28.4"
 edition = "2024"
 rust-version = "1.97"
-license-file = "LICENSE"
+license-file = "LICENSING.md"
 description = "Ultra-fast telemetry router that cuts observability & SIEM bills up to 95%."
 repository = "https://github.com/surya-koritala/Hallow"
 homepage = "https://github.com/surya-koritala/Hallow"
@@ -13,7 +13,9 @@ categories = ["network-programming", "web-programming"]
 exclude = ["benchmarks/", "fuzz/", "examples/", "scripts/", "ui/node_modules/", "docs-site/", ".github/"]
 
 [features]
-default = ["hw-accel"]
+default = ["hw-accel", "enterprise"]
+# The leader in src/enterprise, under its own license. Without it, all code is Apache-2.0.
+enterprise = []
 hw-accel = ["dep:mimalloc"]
 fips = ["rustls/fips", "tokio-rustls/fips", "hyper-rustls/fips"]
 io-uring = ["dep:tokio-uring"]
