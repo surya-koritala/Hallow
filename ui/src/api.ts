@@ -428,6 +428,45 @@ export async function apiFetch<T>(
   return parsed as T;
 }
 
+async function errorText(res: Response): Promise<string> {
+  const text = await res.text();
+  try {
+    return (JSON.parse(text) as { error?: string }).error ?? text;
+  } catch {
+    return text || `HTTP ${res.status}`;
+  }
+}
+
+/** Reads a stream of server events until `signal` stops it. EventSource cannot send the token. */
+export async function openStream(
+  path: string,
+  signal: AbortSignal,
+  onEvent: (data: string) => void,
+): Promise<void> {
+  const tok = getAuthToken();
+  const res = await fetch(path, {
+    signal,
+    headers: tok ? { Authorization: `Bearer ${tok}` } : {},
+  });
+  if (!res.ok) throw new Error(await errorText(res));
+  if (!res.body) return;
+  const reader = res.body.pipeThrough(new TextDecoderStream()).getReader();
+  let rest = '';
+  for (;;) {
+    const { done, value } = await reader.read();
+    if (done) return;
+    const events = (rest + value).split('\n\n');
+    rest = events.pop() ?? '';
+    for (const event of events) {
+      const data = event
+        .split('\n')
+        .filter((line) => line.startsWith('data:'))
+        .map((line) => line.slice(5).trimStart());
+      if (data.length > 0) onEvent(data.join('\n'));
+    }
+  }
+}
+
 export function fmtNumber(n: number): string {
   if (!Number.isFinite(n)) return '0';
   if (n >= 1_000_000_000) return `${(n / 1_000_000_000).toFixed(2)}B`;

@@ -656,6 +656,24 @@ enabled = false
         .0,
         StatusCode::UNAUTHORIZED
     );
+    for path in [
+        "config",
+        "overview",
+        "destinations",
+        "capture",
+        "capture/stream",
+    ] {
+        let url = format!("{aw}/api/v1/{path}");
+        let refused = http_req(&client, Method::GET, &url, None, None).await;
+        assert_eq!(refused.0, StatusCode::UNAUTHORIZED, "{path}");
+    }
+    let url = format!("{aw}/api/v1/config");
+    let allowed = http_req(&client, Method::GET, &url, Some("adm-secret"), None).await;
+    assert_eq!(allowed.0, StatusCode::OK);
+    for path in ["healthz", "metrics"] {
+        let open = http_req(&client, Method::GET, &format!("{aw}/{path}"), None, None).await;
+        assert_eq!(open.0, StatusCode::OK, "{path}");
+    }
     auth_worker.shutdown().await;
     // Exercise Leader -> Worker live SSE proxy!
     let proxy_sse_req = Request::builder()

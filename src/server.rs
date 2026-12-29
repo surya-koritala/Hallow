@@ -4950,6 +4950,11 @@ async fn handle_admin(req: Request<Incoming>, state: &AdminState) -> Response<Co
     if req.method() != Method::GET && !is_head {
         return admin_text(StatusCode::METHOD_NOT_ALLOWED, "method not allowed");
     }
+    if path.starts_with("/api/")
+        && let Some(unauth) = check_admin_auth(&req, state)
+    {
+        return unauth;
+    }
     match path.as_str() {
         "/healthz" => admin_text(StatusCode::OK, if is_head { "" } else { "ok\n" }),
         "/readyz" => {
