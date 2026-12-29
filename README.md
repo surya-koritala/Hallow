@@ -1,5 +1,5 @@
 <p align="center">
-  <a href="https://hallow.to/benchmarks/"><img alt="One second of Kubernetes logs on one 8-core machine: Hallow delivers 3,509,605, Vector 112,062, the OpenTelemetry Collector 66,394 and Fluent Bit 65,633." src="docs/assets/one-second.svg" width="100%" /></a>
+  <a href="https://hallow.to/benchmarks/"><img alt="Hallow delivers 7,626,157 logs a second on two CPU cores. With the same job on the same cores, Fluent Bit delivers 874,573, Vector 783,860 and the OpenTelemetry Collector 308,641. On Kubernetes logs Hallow delivers 3,494,738 a second, 32 times the speed of Vector with 109,790. Fluent Bit delivers 74,868 and the OpenTelemetry Collector 66,027." src="docs/assets/speed.svg" width="100%" /></a>
 </p>
 
 <p align="center">
