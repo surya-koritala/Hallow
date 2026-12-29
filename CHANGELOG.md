@@ -24,6 +24,10 @@ All notable changes to **Hallow** are documented in this file.
 - **Kubernetes events are not sent twice after a restart:** Set `checkpoint_path` under `[sources.k8s_events]`.
 - **A connection that went silent is replaced (`src/tls.rs`):** When a load balancer or firewall forgot an HTTP/2 connection, every request on it timed out, for up to 15 minutes. It is now checked after 20 seconds without an answer.
 
+### Fixed (Patterns in Rules)
+- **Patterns with `.`, `[^ ]` or `\S` work (`src/pipeline.rs`, `src/pii.rs`):** Rules, `regex_extract`, your own `[pii]` patterns and the search in live logs refused them with "error parsing pattern 0".
+- **Rules find text with letters such as `é` or `ñ`.** They never matched it.
+
 ### Security
 > **Action required if you set an admin token and a script reads `/api/` without it:** Send the token as `Authorization: Bearer …`. `/healthz`, `/readyz` and `/metrics` stay open.
 

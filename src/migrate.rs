@@ -13,8 +13,7 @@
 
 use crate::config::HallowConfig;
 use crate::destinations::push_json_str;
-use regex_automata::meta::Regex as MetaRegex;
-use regex_automata::util::syntax;
+use crate::pipeline::text_regex;
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write as _;
 use std::net::SocketAddr;
@@ -3822,11 +3821,7 @@ fn migrate_cribl_mask(
         };
         let pattern = strip_js_regex_delimiters(&raw_re);
         let replace_expr = rule.get_str("replaceExpr").unwrap_or_default();
-        let compiles = MetaRegex::builder()
-            .syntax(syntax::Config::new().unicode(false))
-            .build(&pattern)
-            .is_ok();
-        if !compiles {
+        if text_regex(&pattern).is_err() {
             ir.warnings.push(format!(
                 "Cribl mask rule #{idx} regex '{raw_re}' in pipeline '{pipe_name}' uses unsupported syntax; review manually"
             ));
@@ -5014,10 +5009,7 @@ fn parse_cribl_regex(raw: &str) -> Option<(String, Vec<String>)> {
     if fields.is_empty() {
         return None;
     }
-    MetaRegex::builder()
-        .syntax(syntax::Config::new().unicode(false))
-        .build(&normalized)
-        .ok()?;
+    text_regex(&normalized).ok()?;
     Some((normalized, fields))
 }
 

@@ -581,24 +581,23 @@ enum Token {
 fn tokenize_quoted_str(input: &str, bytes: &[u8], i: &mut usize) -> Result<Token, PipelineError> {
     let quote = bytes[*i];
     *i += 1;
-    let mut s = String::new();
-    while *i < bytes.len() {
+    let mut text = Vec::new();
+    while *i < bytes.len() && bytes[*i] != quote {
         if bytes[*i] == b'\\' && *i + 1 < bytes.len() {
-            s.push(bytes[*i + 1] as char);
-            *i += 2;
-            continue;
-        }
-        if bytes[*i] == quote {
             *i += 1;
-            return Ok(Token::Str(s));
         }
-        s.push(bytes[*i] as char);
+        text.push(bytes[*i]);
         *i += 1;
     }
-    Err(PipelineError::InvalidExpr {
-        expr: input.to_owned(),
-        message: "unterminated string literal".to_owned(),
-    })
+    let is_open = *i >= bytes.len();
+    *i += 1;
+    // (it starts and ends at a quote, so no letter is cut in two)
+    let text = String::from_utf8(text).ok().filter(|_| !is_open);
+    text.map(Token::Str)
+        .ok_or_else(|| PipelineError::InvalidExpr {
+            expr: input.to_owned(),
+            message: "unterminated string literal".to_owned(),
+        })
 }
 
 fn tokenize_expr(input: &str) -> Result<Vec<Token>, PipelineError> {
@@ -817,7 +816,7 @@ impl<'a> ExprParser<'a> {
                     message: "~= requires a quoted regex pattern".to_owned(),
                 });
             };
-            let re = compile_ascii_regex(&pat)?;
+            let re = compile_regex(&pat)?;
             let slot = self.regexes.len();
             self.regexes.push(re);
             return Ok(Expr::Regex {
@@ -875,14 +874,27 @@ impl<'a> ExprParser<'a> {
     }
 }
 
-fn compile_ascii_regex(pattern: &str) -> Result<MetaRegex, PipelineError> {
-    MetaRegex::builder()
-        .syntax(syntax::Config::new().unicode(false))
-        .build(pattern)
-        .map_err(|err| PipelineError::InvalidRegex {
-            pattern: pattern.to_owned(),
-            message: err.to_string(),
-        })
+/// A regular expression for the text of logs.
+///
+/// `\d`, `\w` and `\s` mean the ASCII ones, which is faster. A pattern that also matches other
+/// letters, such as one with `.` or `[^ ]`, is read as Unicode, so that no letter is cut in two.
+pub(crate) fn text_regex(pattern: &str) -> Result<MetaRegex, String> {
+    let ascii = syntax::Config::new().unicode(false);
+    if let Ok(regex) = MetaRegex::builder().syntax(ascii).build(pattern) {
+        return Ok(regex);
+    }
+    MetaRegex::new(pattern).map_err(|err| match err.syntax_error() {
+        Some(regex_syntax::Error::Parse(why)) => why.kind().to_string(),
+        Some(regex_syntax::Error::Translate(why)) => why.kind().to_string(),
+        _ => err.to_string(),
+    })
+}
+
+fn compile_regex(pattern: &str) -> Result<MetaRegex, PipelineError> {
+    text_regex(pattern).map_err(|message| PipelineError::InvalidRegex {
+        pattern: pattern.to_owned(),
+        message,
+    })
 }
 
 fn eval_expr(
@@ -1500,7 +1512,7 @@ impl PipelineEngine {
                         "regex_extract requires at least one capture field".to_owned(),
                     ));
                 }
-                let re = compile_ascii_regex(pattern)?;
+                let re = compile_regex(pattern)?;
                 let regex_slot = self.regexes.len();
                 self.regexes.push(re);
                 let capture_slot = self.capture_regex_indices.len();
@@ -3931,6 +3943,30 @@ mod tests {
         let ev = tape.push_event(EventKind::Log, 0, 9, b"svc", body);
         engine.execute_event(&mut tape, ev, &mut state, Some(&pii), None, 100);
         tape.slice(tape.event(ev).unwrap().body).to_vec()
+    }
+
+    #[test]
+    fn patterns_can_match_any_character() {
+        // The way most patterns in the wild are written.
+        let extract = r#"{type="regex_extract",source="body",pattern="user=([^ ]+) .*from (\\S+)",fields=["user","ip"]},{type="serialize_json"}"#;
+        assert_eq!(
+            run_steps(extract, "user=Zoë logs in from 10.0.0.7".as_bytes()),
+            r#"{"user":"Zoë","ip":"10.0.0.7"}"#.as_bytes()
+        );
+        let keep = |pattern: &str| {
+            let steps = format!(
+                r#"{{type="filter",expr='body ~= "{pattern}"',drop_on_false=true}},{{type="set",field="body",value="kept"}}"#
+            );
+            run_steps(&steps, "café: paid".as_bytes()) == b"kept"
+        };
+        assert!(keep("^caf.: paid$"));
+        assert!(keep("^[^:]+: "));
+        assert!(!keep("^[^é]+: "));
+        let plain = r#"{type="eval",field="body",expr='replace(body, "é", "e")'},{type="filter",expr='!(body contains "é")',drop_on_false=true}"#;
+        assert_eq!(run_steps(plain, "café".as_bytes()), b"cafe");
+
+        assert!(text_regex(r"\d+").unwrap().is_match("a1"));
+        assert_eq!(text_regex("(a").unwrap_err(), "unclosed group");
     }
 
     #[test]

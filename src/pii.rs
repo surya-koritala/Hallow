@@ -20,6 +20,7 @@ use crate::destinations::fields::{
     is_number, next_field, value_text,
 };
 use crate::direct_path::is_plain_json_text;
+use crate::pipeline::text_regex;
 use crate::tape::{EventTape, FieldValue, MAX_KEY_BYTES};
 use crate::wire::{append_len_field, read_len_delimited, read_tag, skip_field};
 use aes::cipher::{Array, BlockCipherEncrypt, KeyInit};
@@ -27,7 +28,6 @@ use aes::{Aes128, Aes256};
 use memchr::{memchr, memrchr};
 use regex_automata::Input;
 use regex_automata::meta::{Cache as MetaCache, Regex as MetaRegex};
-use regex_automata::util::syntax;
 use ring::digest;
 use serde::Deserialize;
 use std::borrow::Cow;
@@ -481,13 +481,10 @@ impl Finder {
         let regex = if trigger == TRIG_EMAIL {
             None
         } else {
-            let regex = MetaRegex::builder()
-                .syntax(syntax::Config::new().unicode(false))
-                .build(pattern)
-                .map_err(|err| PiiError::InvalidRegex {
-                    rule: rule.to_owned(),
-                    message: err.to_string(),
-                })?;
+            let regex = text_regex(pattern).map_err(|message| PiiError::InvalidRegex {
+                rule: rule.to_owned(),
+                message,
+            })?;
             Some(regex)
         };
         Ok(Self { trigger, regex })
@@ -3665,12 +3662,7 @@ mod tests {
         let mut patterns = Vec::new();
         collect_builtin_pii_rules(cfg, &mut patterns, &mut Vec::new());
         patterns.extend(cfg.custom_rules.iter().map(|rule| rule.pattern.clone()));
-        let regex = |pattern: &String| {
-            MetaRegex::builder()
-                .syntax(syntax::Config::new().unicode(false))
-                .build(pattern)
-                .unwrap()
-        };
+        let regex = |pattern: &String| text_regex(pattern).unwrap();
         patterns.iter().map(regex).collect()
     }
 

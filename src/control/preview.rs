@@ -12,12 +12,11 @@
 use crate::destinations::push_json_str;
 use crate::lookup::LookupRegistry;
 use crate::pii::{PiiConfig, PiiFirewall};
-use crate::pipeline::{PipelineEngine, PipelineVmState, PipelinesConfig};
+use crate::pipeline::{PipelineEngine, PipelineVmState, PipelinesConfig, text_regex};
 use crate::sources::mini_json;
 use crate::tape::{EventKind, EventTape, FieldValue};
 use crate::wire::{scan_export_logs_request, scan_export_trace_request};
 use regex_automata::meta::Regex as MetaRegex;
-use regex_automata::util::syntax;
 use serde::Deserialize;
 use std::collections::VecDeque;
 use std::fmt::Write as _;
@@ -112,10 +111,7 @@ impl CaptureFilter {
     ) -> Result<Self, String> {
         let compiled_regex = match regex_pattern.map(str::trim).filter(|s| !s.is_empty()) {
             Some(pat) => Some(
-                MetaRegex::builder()
-                    .syntax(syntax::Config::new().unicode(false))
-                    .build(pat)
-                    .map_err(|e| format!("invalid capture regex '{pat}': {e}"))?,
+                text_regex(pat).map_err(|why| format!("invalid capture regex '{pat}': {why}"))?,
             ),
             None => None,
         };
