@@ -34,7 +34,7 @@ use std::convert::Infallible;
 use std::fs;
 use std::net::{IpAddr, Ipv4Addr, SocketAddr, TcpListener as StdTcpListener};
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU16, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use tokio::net::TcpListener;
@@ -367,13 +367,12 @@ async fn strict_mtls_ingress_grpc_and_https_hot_export_end_to_end() {
     assert!(sink_state.log_batches.load(Ordering::Relaxed) >= 1);
 }
 
+/// Ports that are free and stay free: connections of other tests get theirs above 32767.
 fn reserve_distinct_ports(count: usize) -> Vec<u16> {
-    let guards: Vec<StdTcpListener> = (0..count)
-        .map(|_| StdTcpListener::bind("127.0.0.1:0").unwrap())
-        .collect();
-    guards
-        .iter()
-        .map(|l| l.local_addr().unwrap().port())
+    static NEXT_PORT: AtomicU16 = AtomicU16::new(22_000);
+    std::iter::repeat_with(|| NEXT_PORT.fetch_add(1, Ordering::Relaxed))
+        .filter(|&port| StdTcpListener::bind(("127.0.0.1", port)).is_ok())
+        .take(count)
         .collect()
 }
 

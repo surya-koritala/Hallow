@@ -25,18 +25,23 @@ use hyper_util::client::legacy::{Client, connect::HttpConnector};
 use hyper_util::rt::TokioExecutor;
 use std::collections::HashMap;
 use std::net::{SocketAddr, TcpListener as StdTcpListener};
-use std::sync::atomic::Ordering;
+use std::sync::atomic::{AtomicU16, Ordering};
 use std::time::Duration;
 
 static START_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 
 fn build_3node_configs(sink_addr: SocketAddr) -> (Vec<HallowConfig>, Vec<StdTcpListener>) {
+    // (connections of other tests get theirs above 32767, so these stay free)
+    static NEXT_PORT: AtomicU16 = AtomicU16::new(23_000);
     let mut guards = Vec::with_capacity(9);
     let mut alloc = || {
-        let l = StdTcpListener::bind("127.0.0.1:0").unwrap();
-        let port = l.local_addr().unwrap().port();
-        guards.push(l);
-        port
+        loop {
+            let port = NEXT_PORT.fetch_add(1, Ordering::Relaxed);
+            if let Ok(l) = StdTcpListener::bind(("127.0.0.1", port)) {
+                guards.push(l);
+                return port;
+            }
+        }
     };
     let ports: Vec<(u16, u16, u16)> = (0..3).map(|_| (alloc(), alloc(), alloc())).collect();
 

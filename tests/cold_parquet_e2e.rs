@@ -647,11 +647,12 @@ async fn cold_archive_masks_emails_and_cards_across_logs_traces_metrics_and_raw_
         cfg
     };
 
-    let reserve_port = || async {
-        let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let p = l.local_addr().unwrap().port();
-        drop(l);
-        p
+    // (the system gives ports above these to whoever asks for any port)
+    let mut ports = 21_000 + u16::try_from(std::process::id() % 5_000).unwrap()..32_000;
+    let mut free_port = || {
+        ports
+            .find(|&port| std::net::TcpListener::bind(("127.0.0.1", port)).is_ok())
+            .unwrap()
     };
 
     let dir_masked = std::env::temp_dir().join(format!(
@@ -664,8 +665,8 @@ async fn cold_archive_masks_emails_and_cards_across_logs_traces_metrics_and_raw_
     let _ = fs::remove_dir_all(&dir_masked);
     fs::create_dir_all(&dir_masked).unwrap();
 
-    let hec_port = reserve_port().await;
-    let tcp_port = reserve_port().await;
+    let hec_port = free_port();
+    let tcp_port = free_port();
     let running = server::start(build_cfg(false, &dir_masked, hec_port, tcp_port))
         .await
         .unwrap();
@@ -876,8 +877,8 @@ async fn cold_archive_masks_emails_and_cards_across_logs_traces_metrics_and_raw_
     ));
     let _ = fs::remove_dir_all(&dir_raw);
     fs::create_dir_all(&dir_raw).unwrap();
-    let hec_port_2 = reserve_port().await;
-    let tcp_port_2 = reserve_port().await;
+    let hec_port_2 = free_port();
+    let tcp_port_2 = free_port();
     let running_raw = server::start(build_cfg(true, &dir_raw, hec_port_2, tcp_port_2))
         .await
         .unwrap();
