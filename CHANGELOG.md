@@ -40,6 +40,10 @@ All notable changes to **Hallow** are documented in this file.
 ### Security
 > **Action required if you set an admin token and a script reads `/api/` without it:** Send the token as `Authorization: Bearer …`. `/healthz`, `/readyz` and `/metrics` stay open.
 
+> **Action required if you use `[pii]`:** Up to `v0.28.3`, card numbers that a program sent as a number, and e-mail addresses with `%40` in them, went to your destinations as they came. Check what those stored.
+
+- **Card numbers that are numbers are masked (`src/pii.rs`):** In OpenTelemetry fields, and in JSON after a `parse_json` step, masking only looked at texts. Your own rules look at numbers too.
+- **E-mail addresses in web addresses are masked,** such as `/users?mail=alice%40example.com`.
 - **Reading the settings and live logs needs the admin token (`src/server.rs`):** With `admin_auth_token` set, changes were refused without it, but `GET /api/v1/config`, `/api/v1/capture` and the other pages of the API answered anyone who could reach the admin port. A leader has no token for its machines, so it cannot show the live logs of a machine that has one.
 - **Addresses are shown without their secrets (`src/tls.rs`):** Passwords, keys and webhook tokens in the address of a destination were visible in the console, its API and some log lines.
 - **Container image on Debian 13 (`Dockerfile`).** It was Debian 12.
