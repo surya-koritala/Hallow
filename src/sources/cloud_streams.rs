@@ -19,12 +19,14 @@ use crate::config::ClientTlsConfig;
 use crate::destinations::{ExtractedLog, push_json_str};
 use crate::sources::collectors::encode_base64;
 use crate::sources::streaming::KafkaSourceConfig;
-use crate::sources::{OtlpLogBatchEncoder, SourceMetrics, SourceSink, mini_json, resolve_secret};
-use crate::tls::{HallowHttpClient, build_http_client};
+use crate::sources::{
+    API_TIMEOUT, OtlpLogBatchEncoder, SourceMetrics, SourceSink, mini_json, resolve_secret,
+};
+use crate::tls::{HallowHttpClient, build_http_client, read_body};
 use bytes::Bytes;
 use http::header::{AUTHORIZATION, CONTENT_TYPE, HOST, USER_AGENT};
 use http::{Method, Request, StatusCode, Uri};
-use http_body_util::{BodyExt, Full};
+use http_body_util::Full;
 use ring::rand::SystemRandom;
 use ring::signature::{self, RsaKeyPair};
 use ring::{digest, hmac};
@@ -37,6 +39,7 @@ use std::sync::atomic::Ordering;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use tokio::sync::watch;
 use tokio::task::JoinHandle;
+use tokio::time::timeout;
 
 const MAX_CLOUD_RESPONSE_BYTES: usize = 32 * 1024 * 1024;
 const KINESIS_CONTENT_TYPE: &str = "application/x-amz-json-1.1";
@@ -212,7 +215,7 @@ fn truncate_utf8(s: &str, max_bytes: usize) -> &str {
     &s[..end]
 }
 
-fn load_string_map_checkpoint(path: &str) -> HashMap<String, String> {
+pub(super) fn load_string_map_checkpoint(path: &str) -> HashMap<String, String> {
     let mut map = HashMap::new();
     let trimmed = path.trim();
     if trimmed.is_empty() {
@@ -229,7 +232,9 @@ fn load_string_map_checkpoint(path: &str) -> HashMap<String, String> {
     map
 }
 
-fn save_string_map_checkpoint(path: &str, map: &HashMap<String, String>) {
+static CHECKPOINT_LOG: crate::obslog::RateLimitedLog = crate::obslog::RateLimitedLog::new();
+
+pub(super) fn save_string_map_checkpoint(path: &str, map: &HashMap<String, String>) {
     let trimmed = path.trim();
     if trimmed.is_empty() {
         return;
@@ -252,8 +257,14 @@ fn save_string_map_checkpoint(path: &str, map: &HashMap<String, String>) {
     }
     out.push('}');
     let tmp = format!("{trimmed}.tmp");
-    if std::fs::write(&tmp, out.as_bytes()).is_ok() {
-        let _ = std::fs::rename(&tmp, trimmed);
+    if let Err(e) =
+        std::fs::write(&tmp, out.as_bytes()).and_then(|()| std::fs::rename(&tmp, trimmed))
+    {
+        CHECKPOINT_LOG.emit(
+            crate::config::LogLevel::Error,
+            "checkpoint_not_saved",
+            &[("path", trimmed), ("error", &e.to_string())],
+        );
     }
 }
 
@@ -548,7 +559,7 @@ async fn kinesis_rpc_post(
     let Ok(req) = req_b.body(Full::new(Bytes::from(payload_bytes))) else {
         return RpcOutcome::Error;
     };
-    let Ok(resp) = client.request(req).await else {
+    let Ok(Ok(resp)) = timeout(API_TIMEOUT, client.request(req)).await else {
         return RpcOutcome::Error;
     };
     let status = resp.status();
@@ -558,14 +569,9 @@ async fn kinesis_rpc_post(
     if !status.is_success() {
         return RpcOutcome::Error;
     }
-    let Ok(collected) = resp.into_body().collect().await else {
-        return RpcOutcome::Error;
-    };
-    let bytes = collected.to_bytes();
-    if bytes.len() > MAX_CLOUD_RESPONSE_BYTES {
-        return RpcOutcome::Error;
-    }
-    RpcOutcome::Ok(bytes)
+    read_body(resp, MAX_CLOUD_RESPONSE_BYTES, API_TIMEOUT)
+        .await
+        .map_or(RpcOutcome::Error, RpcOutcome::Ok)
 }
 
 async fn kinesis_list_shards(
@@ -1193,14 +1199,14 @@ async fn resolve_pubsub_bearer_token(
         )
         .body(Full::new(Bytes::from(form)))
         .map_err(|_| ())?;
-    let resp = client.request(req).await.map_err(|_| ())?;
+    let answer = timeout(API_TIMEOUT, client.request(req)).await;
+    let resp = answer.map_err(|_| ())?.map_err(|_| ())?;
     if !resp.status().is_success() {
         return Err(());
     }
-    let bytes = resp.into_body().collect().await.map_err(|_| ())?.to_bytes();
-    if bytes.len() > MAX_CLOUD_RESPONSE_BYTES {
-        return Err(());
-    }
+    let bytes = read_body(resp, MAX_CLOUD_RESPONSE_BYTES, API_TIMEOUT)
+        .await
+        .ok_or(())?;
     let mut access_token = String::new();
     let mut expires_in = 3_600u64;
     let _ = mini_json::for_each_object_field(&bytes, |k, v| match k {
@@ -1311,7 +1317,7 @@ async fn pubsub_json_post(
     let Ok(req) = req_b.body(Full::new(Bytes::from(body))) else {
         return RpcOutcome::Error;
     };
-    let Ok(resp) = client.request(req).await else {
+    let Ok(Ok(resp)) = timeout(API_TIMEOUT, client.request(req)).await else {
         return RpcOutcome::Error;
     };
     let status = resp.status();
@@ -1321,14 +1327,9 @@ async fn pubsub_json_post(
     if !status.is_success() {
         return RpcOutcome::Error;
     }
-    let Ok(collected) = resp.into_body().collect().await else {
-        return RpcOutcome::Error;
-    };
-    let bytes = collected.to_bytes();
-    if bytes.len() > MAX_CLOUD_RESPONSE_BYTES {
-        return RpcOutcome::Error;
-    }
-    RpcOutcome::Ok(bytes)
+    read_body(resp, MAX_CLOUD_RESPONSE_BYTES, API_TIMEOUT)
+        .await
+        .map_or(RpcOutcome::Error, RpcOutcome::Ok)
 }
 
 fn encode_ack_ids_json(ack_ids: &[String]) -> String {
@@ -1682,6 +1683,7 @@ mod tests {
     use super::*;
     use crate::wire::scan_export_logs_request;
     use http::{HeaderName, HeaderValue, Response};
+    use http_body_util::BodyExt as _;
     use hyper::body::Incoming;
     use hyper::service::service_fn;
     use hyper_util::rt::{TokioExecutor, TokioIo};

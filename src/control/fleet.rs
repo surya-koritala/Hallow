@@ -20,7 +20,7 @@ use crate::control::{
 use crate::destinations::push_json_str;
 use crate::sources::collectors::{dry_run_collector, parse_collector_dry_run_request};
 use crate::sources::{mini_json, resolve_secret, unix_now_ns};
-use crate::tls::{HallowHttpClient, build_http_client, build_server_acceptor};
+use crate::tls::{HallowHttpClient, build_http_client, build_server_acceptor, read_body};
 use bytes::{BufMut, Bytes, BytesMut};
 use http::header::{
     AUTHORIZATION, CACHE_CONTROL, CONTENT_TYPE, HeaderValue, LOCATION, WWW_AUTHENTICATE,
@@ -48,6 +48,8 @@ use tokio::task::JoinHandle;
 
 const MAX_API_BODY_BYTES: usize = 4 * 1024 * 1024;
 const MAX_DISTRIBUTED_SEARCH_RESPONSE_BYTES: usize = 32 * 1024 * 1024;
+const MAX_ANSWER_BYTES: usize = 32 * 1024 * 1024;
+const ANSWER_TIMEOUT: Duration = Duration::from_secs(15);
 const DISTRIBUTED_SEARCH_TIMEOUT: Duration = Duration::from_secs(30);
 
 // ============================================================================
@@ -4527,10 +4529,10 @@ async fn run_worker_sync_cycle_candidates(
     if let Ok(mut g) = state.active_leader_url.lock() {
         g.clone_from(&resolved_base);
     }
-    let Ok(body) = resp.into_body().collect().await else {
+    let Some(body) = read_body(resp, MAX_ANSWER_BYTES, ANSWER_TIMEOUT).await else {
         return;
     };
-    let Some(reply) = HeartbeatReply::from_json(&body.to_bytes()) else {
+    let Some(reply) = HeartbeatReply::from_json(&body) else {
         return;
     };
     state
@@ -4563,10 +4565,9 @@ async fn run_worker_sync_cycle_candidates(
         .and_then(|v| v.to_str().ok())
         .unwrap_or("")
         .to_owned();
-    let Ok(bytes) = resp.into_body().collect().await else {
+    let Some(raw_bytes) = read_body(resp, MAX_ANSWER_BYTES, ANSWER_TIMEOUT).await else {
         return;
     };
-    let raw_bytes = bytes.to_bytes();
     let Ok(toml_str) = std::str::from_utf8(&raw_bytes) else {
         record_worker_error(state, "pulled bundle is not valid UTF-8");
         return;

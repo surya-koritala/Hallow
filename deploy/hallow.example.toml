@@ -20,7 +20,7 @@ reuse_port = true
 # Pin each dedicated OS trace-shard thread to a physical CPU core for L1/L2 cache locality
 pin_shard_cores = true
 shutdown_grace_period = "5s"
-# Optional Bearer token protecting POST /-/reload (prefer env var in Kubernetes)
+# Optional Bearer token for the console, /api/ and POST /-/reload (prefer env var in Kubernetes)
 # admin_auth_token_env = "HALLOW_ADMIN_TOKEN"
 # Optional Rust TLS / mutual TLS (mTLS) on :4317 gRPC & :4318 HTTP
 # [ingress.tls]
@@ -208,7 +208,7 @@ self_id = "hallow-0"
 enabled = false
 udp_addr = "0.0.0.0:5140"
 tcp_addr = "0.0.0.0:6514"
-max_line_bytes = 65536
+max_line_bytes = 1048576
 default_service = "syslog"
 
 [sources.http]

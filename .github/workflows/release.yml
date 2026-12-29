@@ -68,18 +68,26 @@ jobs:
       # A binary needs the glibc that it was built with or a newer one. This image has 2.28.
       - name: Build release binary for glibc 2.28 and later (Linux)
         if: runner.os == 'Linux'
+        env:
+          # quay.io/pypa/manylinux_2_28_*:2026.12.26-1
+          IMAGE: ${{ matrix.rpm_arch == 'x86_64' && 'quay.io/pypa/manylinux_2_28_x86_64@sha256:277f0f39fe27975b3e40beaab66f459089f574bd0429b84baa319052a9fada8a' || 'quay.io/pypa/manylinux_2_28_aarch64@sha256:26d6f1dc5123defd732bff3c3684b6b641176f73f1fedd14bf232193169de671' }}
         run: |
           docker run --rm -v "${PWD}:/src" -v "${HOME}/.rustup:/root/.rustup" -v "${HOME}/.cargo:/root/.cargo" -w /src \
             -e PATH=/root/.cargo/bin:/opt/rh/gcc-toolset-14/root/usr/bin:/usr/local/bin:/usr/bin:/bin \
-            "quay.io/pypa/manylinux_2_28_$(uname -m):2026.12.26-1" \
+            "${IMAGE}" \
             cargo build --release --bin hallow --target ${{ matrix.target }}
           sudo chown -R "$(id -u):$(id -g)" target "${HOME}/.cargo"
       - name: Start it on older Linux versions
         if: runner.os == 'Linux'
         run: |
-          for image in rockylinux:8 amazonlinux:2023 debian:11 ubuntu:20.04 ubuntu:24.04; do
+          for image in \
+            rockylinux:8@sha256:bb506c7fb739275cb4af329f8ff21c558af43b4398bf1bb3d93ae417dac92732 \
+            amazonlinux:2023@sha256:e07470f44106801bb05869f234fb902712e1aaf5dc6c55d57bfe0c098caab92c \
+            debian:11@sha256:6f519a81440354a85eb592c5f32109ab80605f6b892455983a6f618bf87fabe9 \
+            ubuntu:20.04@sha256:8feb4d8ca5354def3d8fce243717141ce31e2c428701f6682bd2fafe15388214 \
+            ubuntu:24.04@sha256:541f4bc68ba6724c7bbf055e3f8e9fd1be134f690a5521a22e7904249ed82f09; do
             echo "${image}"
-            docker run --rm -v "${PWD}/target/${{ matrix.target }}/release/hallow:/hallow" "${image}" /hallow --version
+            docker run --rm --network none -v "${PWD}/target/${{ matrix.target }}/release/hallow:/hallow:ro" "${image}" /hallow --version
           done
       - name: Package tarball + SHA-256 (Unix)
         if: runner.os != 'Windows'

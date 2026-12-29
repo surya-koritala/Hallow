@@ -8,11 +8,11 @@ use crate::sources::collectors::encode_base64;
 use bytes::Bytes;
 use http::header::{HOST, PROXY_AUTHORIZATION};
 use http::{HeaderValue, Request, Response, Uri};
-use http_body_util::Full;
+use http_body_util::{BodyExt as _, Full, Limited};
 use hyper::body::Incoming;
 use hyper_rustls::{HttpsConnector, HttpsConnectorBuilder};
 use hyper_util::client::legacy::{Client, connect::HttpConnector};
-use hyper_util::rt::{TokioExecutor, TokioIo};
+use hyper_util::rt::{TokioExecutor, TokioIo, TokioTimer};
 use rustls::server::WebPkiClientVerifier;
 use rustls::{ClientConfig, RootCertStore, ServerConfig};
 use rustls_pki_types::pem::PemObject;
@@ -20,11 +20,77 @@ use rustls_pki_types::{CertificateDer, PrivateKeyDer, ServerName};
 use std::fmt;
 use std::future::Future;
 use std::sync::{Arc, RwLock};
+use std::time::Duration;
 use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
 use tokio::net::TcpStream;
 use tokio_rustls::{TlsAcceptor, TlsConnector};
 
 const MAX_PROXY_HEADER_BYTES: usize = 16 * 1024;
+
+/// `url` for logs and the console: passwords, keys in the query and long tokens in the path, as
+/// webhooks have them, are replaced by `***`.
+pub(crate) fn without_secrets(url: &str) -> String {
+    const SECRET: [&str; 7] = ["key", "token", "secret", "sig", "pass", "auth", "code"];
+    let (scheme, rest) = url
+        .split_once("://")
+        .map_or(("", url), |(scheme, rest)| (scheme, rest));
+    let mut out = String::with_capacity(url.len());
+    if !scheme.is_empty() {
+        out.push_str(scheme);
+        out.push_str("://");
+    }
+    let (place, query) = rest
+        .split_once('?')
+        .map_or((rest, None), |(place, query)| (place, Some(query)));
+    for (i, part) in place.split('/').enumerate() {
+        if i > 0 {
+            out.push('/');
+        }
+        let has = |kind: fn(&char) -> bool| part.chars().any(|c| kind(&c));
+        if i == 0 {
+            if let Some((_, host)) = part.rsplit_once('@') {
+                out.push_str("***@");
+                out.push_str(host);
+            } else {
+                out.push_str(part);
+            }
+        } else if part.len() >= 24
+            && has(char::is_ascii_digit)
+            && has(char::is_ascii_lowercase)
+            && has(char::is_ascii_uppercase)
+        {
+            out.push_str("***");
+        } else {
+            out.push_str(part);
+        }
+    }
+    for (i, pair) in query.into_iter().flat_map(|q| q.split('&')).enumerate() {
+        out.push(if i == 0 { '?' } else { '&' });
+        match pair.split_once('=') {
+            Some((name, _))
+                if SECRET
+                    .iter()
+                    .any(|word| name.to_ascii_lowercase().contains(word)) =>
+            {
+                out.push_str(name);
+                out.push_str("=***");
+            }
+            _ => out.push_str(pair),
+        }
+    }
+    out
+}
+
+/// The body of `resp`, unless it is larger than `max` or takes longer than `wait`.
+pub(crate) async fn read_body(
+    resp: Response<Incoming>,
+    max: usize,
+    wait: Duration,
+) -> Option<Bytes> {
+    let body = Limited::new(resp.into_body(), max).collect();
+    let body = tokio::time::timeout(wait, body).await.ok()?.ok()?;
+    Some(body.to_bytes())
+}
 
 /// Unified Hyper connector supporting both `http://` and `https://` (`rustls` + `HTTP/1.1` + `HTTP/2`).
 pub type HttpOrHttpsConnector = HttpsConnector<HttpConnector>;
@@ -58,7 +124,8 @@ impl fmt::Display for TlsError {
             Self::InvalidProxyUrl { url } => {
                 write!(
                     f,
-                    "invalid corporate proxy URL '{url}' (expected http://[user:pass@]host:port or \"none\")"
+                    "invalid corporate proxy URL '{}' (expected http://[user:pass@]host:port or \"none\")",
+                    without_secrets(url)
                 )
             }
         }
@@ -497,7 +564,10 @@ impl HallowHttpClient {
         async move {
             match proxy {
                 None => direct.request(req).await.map_err(HttpClientError::Direct),
-                Some(endpoint) => send_via_proxy(tls_config, http2_only, endpoint, req).await,
+                // (boxed, so that requests without a proxy do not carry its state)
+                Some(endpoint) => {
+                    Box::pin(send_via_proxy(tls_config, http2_only, endpoint, req)).await
+                }
             }
         }
     }
@@ -904,6 +974,19 @@ pub fn build_client_config(cfg: &ClientTlsConfig) -> Result<ClientConfig, TlsErr
     Ok(client_cfg)
 }
 
+/// How long a connection attempt may take.
+const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
+/// Unused connections are closed before load balancers, which often wait 60 seconds, drop them.
+const POOL_IDLE: Duration = Duration::from_secs(50);
+/// Silence on a TCP connection before the system checks that the other side is still there.
+const TCP_KEEPALIVE: Duration = Duration::from_mins(1);
+const TCP_KEEPALIVE_EVERY: Duration = Duration::from_secs(10);
+const TCP_KEEPALIVE_TRIES: u32 = 3;
+/// Silence on an HTTP/2 connection with open requests before a ping is sent.
+const PING_AFTER: Duration = Duration::from_secs(20);
+/// How long the answer to that ping may take before the connection is given up.
+const PING_TIMEOUT: Duration = Duration::from_secs(10);
+
 /// Build a unified Hyper `http://` + `https://` client (with `HTTP/1.1`, `HTTP/2`, `mTLS`,
 /// and corporate HTTP/HTTPS forward proxy support).
 ///
@@ -912,6 +995,15 @@ pub fn build_client_config(cfg: &ClientTlsConfig) -> Result<ClientConfig, TlsErr
 pub fn build_http_client(
     cfg: &ClientTlsConfig,
     http2_only: bool,
+) -> Result<HallowHttpClient, TlsError> {
+    http_client_with_ping(cfg, http2_only, PING_AFTER, PING_TIMEOUT)
+}
+
+fn http_client_with_ping(
+    cfg: &ClientTlsConfig,
+    http2_only: bool,
+    ping_after: Duration,
+    ping_timeout: Duration,
 ) -> Result<HallowHttpClient, TlsError> {
     let proxy_trimmed = cfg.proxy_url.trim();
     if !proxy_trimmed.is_empty()
@@ -926,6 +1018,10 @@ pub fn build_http_client(
     let mut connector = HttpConnector::new();
     connector.set_nodelay(true);
     connector.enforce_http(false);
+    connector.set_connect_timeout(Some(CONNECT_TIMEOUT));
+    connector.set_keepalive(Some(TCP_KEEPALIVE));
+    connector.set_keepalive_interval(Some(TCP_KEEPALIVE_EVERY));
+    connector.set_keepalive_retries(Some(TCP_KEEPALIVE_TRIES));
 
     let tls_cfg = build_client_config(cfg)?;
     let mut proxied_tls_cfg = tls_cfg.clone();
@@ -950,7 +1046,15 @@ pub fn build_http_client(
             .wrap_connector(connector)
     };
 
+    // Without the ping, every request keeps using an HTTP/2 connection whose other side
+    // vanished, and times out, until the system gives the connection up many minutes later.
     let mut client_builder = Client::builder(TokioExecutor::new());
+    client_builder
+        .timer(TokioTimer::new())
+        .pool_timer(TokioTimer::new())
+        .pool_idle_timeout(POOL_IDLE)
+        .http2_keep_alive_interval(ping_after)
+        .http2_keep_alive_timeout(ping_timeout);
     if http2_only {
         client_builder.http2_only(true);
     }
@@ -1083,12 +1187,11 @@ impl ReloadableHttpClient {
 mod tests {
     use super::*;
     use http::{Method, StatusCode};
-    use http_body_util::BodyExt as _;
     use hyper::service::service_fn;
     use std::collections::HashMap;
     use std::error::Error as _;
     use std::fs;
-    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
     use tokio::net::TcpListener;
 
     #[test]
@@ -1246,6 +1349,35 @@ mod tests {
         rel_cli.commit(next_cli);
 
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn urls_are_shown_without_their_secrets() {
+        for (url, shown) in [
+            ("https://logs.example.com:8088/services/collector", ""),
+            ("http://ch:8123/?database=logs&query=x", ""),
+            ("nats-1:4222,nats-2:4222", ""),
+            (
+                "https://dcr.ingest.azure.com/dataCollectionRules/dcr-00000000000000000000000000000000/streams/Custom-ApplicationLogs_CL",
+                "",
+            ),
+            (
+                "https://me:pa@ss@es:9200/_bulk",
+                "https://***@es:9200/_bulk",
+            ),
+            ("me:pass@proxy:3128", "***@proxy:3128"),
+            (
+                "https://in.example.com/v1?dd-api-key=abc&host=a&X-Token=b",
+                "https://in.example.com/v1?dd-api-key=***&host=a&X-Token=***",
+            ),
+            (
+                "https://chat.example.com/services/T0/B0/aB3dE5gH7jK9mN1pQ3sT5vX7",
+                "https://chat.example.com/services/T0/B0/***",
+            ),
+        ] {
+            let want = if shown.is_empty() { url } else { shown };
+            assert_eq!(without_secrets(url), want);
+        }
     }
 
     #[test]
@@ -1912,5 +2044,92 @@ mod tests {
         proxy_task.await.unwrap();
         origin_task.await.unwrap();
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// An HTTP/2 server behind a relay whose first connection goes silent without closing, as
+    /// when a load balancer or firewall forgets it.
+    async fn spawn_forgetful_relay(silent: Arc<AtomicBool>, opened: Arc<AtomicUsize>) -> u16 {
+        let origin = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let origin_addr = origin.local_addr().unwrap();
+        tokio::spawn(async move {
+            while let Ok((tcp, _)) = origin.accept().await {
+                tokio::spawn(
+                    hyper::server::conn::http2::Builder::new(TokioExecutor::new())
+                        .serve_connection(
+                            TokioIo::new(tcp),
+                            service_fn(|_| async {
+                                Ok::<_, std::convert::Infallible>(Response::new(Full::new(
+                                    Bytes::from_static(b"ok"),
+                                )))
+                            }),
+                        ),
+                );
+            }
+        });
+        let relay = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = relay.local_addr().unwrap().port();
+        tokio::spawn(async move {
+            while let Ok((mut near, _)) = relay.accept().await {
+                let first = opened.fetch_add(1, Ordering::SeqCst) == 0;
+                let silent = Arc::clone(&silent);
+                tokio::spawn(async move {
+                    let mut far = TcpStream::connect(origin_addr).await.unwrap();
+                    let (mut up, mut down) = ([0u8; 4096], [0u8; 4096]);
+                    loop {
+                        let (n, to_far) = tokio::select! {
+                            n = near.read(&mut up) => (n.unwrap_or(0), true),
+                            n = far.read(&mut down) => (n.unwrap_or(0), false),
+                        };
+                        if n == 0 {
+                            return;
+                        }
+                        if first && silent.load(Ordering::SeqCst) {
+                            continue;
+                        }
+                        if to_far {
+                            far.write_all(&up[..n]).await.unwrap();
+                        } else {
+                            near.write_all(&down[..n]).await.unwrap();
+                        }
+                    }
+                });
+            }
+        });
+        port
+    }
+
+    #[tokio::test]
+    async fn a_connection_that_went_silent_is_replaced() {
+        let silent = Arc::new(AtomicBool::new(false));
+        let opened = Arc::new(AtomicUsize::new(0));
+        let port = spawn_forgetful_relay(Arc::clone(&silent), Arc::clone(&opened)).await;
+        let uri: Uri = format!("http://127.0.0.1:{port}/").parse().unwrap();
+        let client = http_client_with_ping(
+            &ClientTlsConfig {
+                proxy_url: "none".to_owned(),
+                ..ClientTlsConfig::default()
+            },
+            true,
+            Duration::from_millis(200),
+            Duration::from_millis(200),
+        )
+        .unwrap();
+        assert_eq!(
+            client.get(uri.clone()).await.unwrap().status(),
+            StatusCode::OK
+        );
+        assert_eq!(opened.load(Ordering::SeqCst), 1);
+
+        silent.store(true, Ordering::SeqCst);
+        let mut answered = false;
+        for _ in 0..20 {
+            let call = tokio::time::timeout(Duration::from_millis(500), client.get(uri.clone()));
+            if matches!(call.await, Ok(Ok(resp)) if resp.status() == StatusCode::OK) {
+                answered = true;
+                break;
+            }
+        }
+        assert!(answered, "every request stayed on the silent connection");
+        assert_eq!(opened.load(Ordering::SeqCst), 2);
     }
 }

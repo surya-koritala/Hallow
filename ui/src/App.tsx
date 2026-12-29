@@ -14,6 +14,7 @@ import {
   fmtDateTimeNs,
   fmtTimestampNs,
   getAuthToken,
+  openStream,
   setAuthToken,
   severityLabel,
   type AlertEvent,
@@ -120,7 +121,7 @@ export default function App() {
   const [tailRegex, setTailRegex] = createSignal('');
   const [tailEvents, setTailEvents] = createSignal<CapturedEvent[]>([]);
   const [selectedEvent, setSelectedEvent] = createSignal<CapturedEvent | null>(null);
-  let sseSource: EventSource | null = null;
+  let tailStop: AbortController | null = null;
 
   // Workbench seed & Fleet staged bundle
   const [workbenchSeed, setWorkbenchSeed] = createSignal<PreviewInputEvent[]>([]);
@@ -249,36 +250,47 @@ export default function App() {
   }
 
   function stopTail() {
-    if (sseSource) {
-      sseSource.close();
-      sseSource = null;
-    }
+    tailStop?.abort();
+    tailStop = null;
     setTailLive(false);
   }
 
-  function startTail() {
+  function addTailEvent(data: string) {
+    try {
+      const ev = JSON.parse(data) as CapturedEvent;
+      setTailEvents((prev) => {
+        if (prev.some((p) => p.seq === ev.seq && p.timestamp_ns === ev.timestamp_ns)) {
+          return prev;
+        }
+        const next = [ev, ...prev].slice(0, 200);
+        if (!selectedEvent()) setSelectedEvent(ev);
+        return next;
+      });
+    } catch {
+      // ignore
+    }
+  }
+
+  async function startTail() {
     stopTail();
-    const es = new EventSource(`/api/v1/capture/stream?${buildTailQuery()}`);
-    sseSource = es;
+    const stop = new AbortController();
+    tailStop = stop;
     setTailLive(true);
-    es.addEventListener('telemetry', (evt) => {
+    const path = `/api/v1/capture/stream?${buildTailQuery()}`;
+    while (!stop.signal.aborted) {
       try {
-        const ev = JSON.parse((evt as MessageEvent).data) as CapturedEvent;
-        setTailEvents((prev) => {
-          if (prev.some((p) => p.seq === ev.seq && p.timestamp_ns === ev.timestamp_ns)) {
-            return prev;
-          }
-          const next = [ev, ...prev].slice(0, 200);
-          if (!selectedEvent()) setSelectedEvent(ev);
-          return next;
-        });
-      } catch {
-        // ignore
+        await openStream(path, stop.signal, addTailEvent);
+      } catch (err) {
+        if (stop.signal.aborted) return;
+        // (a TypeError is a lost connection, everything else is Hallow's answer)
+        if (!(err instanceof TypeError)) {
+          stopTail();
+          notify(err instanceof Error ? err.message : String(err), true);
+          return;
+        }
       }
-    });
-    es.onerror = () => {
-      if (es.readyState === EventSource.CLOSED) setTailLive(false);
-    };
+      await new Promise((resolve) => window.setTimeout(resolve, 3000));
+    }
   }
 
   function loadPackIntoWorkbench(pack: TelemetryPack) {
@@ -663,7 +675,7 @@ export default function App() {
               </svg>
               <span>Hallow</span>
             </div>
-            <span class="brand-ver">v{overview()?.version ?? '0.28.3'}</span>
+            <span class="brand-ver">v{overview()?.version ?? '0.28.4'}</span>
           </div>
 
           <nav class="rail-nav" aria-label="Primary">
@@ -705,7 +717,7 @@ export default function App() {
                   />
                 </svg>
                 <span>Hallow</span>
-                <span class="brand-ver">v{overview()?.version ?? '0.28.3'}</span>
+                <span class="brand-ver">v{overview()?.version ?? '0.28.4'}</span>
               </div>
               <button
                 type="button"

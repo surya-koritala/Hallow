@@ -11,14 +11,13 @@ export function QuickstartPage(props: QuickstartPageProps) {
   return (
     <article class="doc-article">
       <header class="page-hero" id="overview">
-        <div class="eyebrow">Pure-Rust Telemetry Router · v0.22.0</div>
+        <div class="eyebrow">Telemetry router written in Rust</div>
         <h1 class="page-title">Cut observability &amp; SIEM bills up to 95% without losing a single error.</h1>
         <p class="page-lead">
-          <strong>Hallow</strong> is a single <code>~21 MiB</code> pure-Rust binary (
-          <code>#![forbid(unsafe_code)]</code>, <code>~35 MB</code> Distroless OCI image, zero C dependencies by
-          default) that sits in front of any SIEM, observability backend, or data lake. It ingests logs, metrics, and
+          <strong>Hallow</strong> is a single binary written in Rust (
+          <code>#![forbid(unsafe_code)]</code>, distroless OCI image) that sits in front of any SIEM, observability backend, or data lake. It ingests logs, metrics, and
           traces from 25+ protocols, applies zero-allocation filtering, PII redaction, Drain folding, and tail sampling,
-          and archives 100% of raw telemetry to Zstd Parquet on S3, GCS, or Azure.
+          and can archive the raw telemetry to Zstd Parquet on S3, GCS, or Azure.
         </p>
 
         <div class="hero-actions">
@@ -36,16 +35,16 @@ export function QuickstartPage(props: QuickstartPageProps) {
           </button>
         </div>
 
-        <dl class="kpi-grid" aria-label="Verified AWS Graviton3 and hardening metrics">
+        <dl class="kpi-grid" aria-label="Measured results">
           <div class="kpi-card">
-            <dt>Mixed Pipeline Ingest</dt>
-            <dd class="kpi-val">2.53M ev/s</dd>
-            <dd class="kpi-sub">ingest, 1M-event burst, ~160 B events · $0.20/TB ingest-based (c7g.2xlarge)</dd>
+            <dt>Syslog, 2 cores, 60 seconds</dt>
+            <dd class="kpi-val">7.76M logs/s</dd>
+            <dd class="kpi-sub">160-byte logs, counted where they arrive · Vector 789k</dd>
           </div>
           <div class="kpi-card">
-            <dt>vs Cribl Stream v4.21.2</dt>
-            <dd class="kpi-val">13.3× ingest speed</dd>
-            <dd class="kpi-sub">23.6× less CPU · 10.9× less RAM (3.2× ingest speed vs Vector)</dd>
+            <dt>Kubernetes log files, 8 cores</dt>
+            <dd class="kpi-val">3.51M logs/s</dd>
+            <dd class="kpi-sub">57 MB of memory · Vector 112k · OTel Collector 66k · Fluent Bit 66k</dd>
           </div>
           <div class="kpi-card">
             <dt>1-Hour 512 MiB Soak</dt>

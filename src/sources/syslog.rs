@@ -11,19 +11,23 @@ use crate::io_uring_transport::{
     UdpWorkerEvent, spawn_tcp_stream_ingress_backpressured, spawn_udp_per_worker_ingress,
 };
 use crate::sources::{
-    OtlpLogBatchEncoder, SourceMetrics, SourceSink, StreamStop, bind_source_tcp, bind_source_udp,
-    hand_over_direct_batches, persist_direct_batches, send_logs_blocking_until_shutdown,
+    OpenStream, OtlpLogBatchEncoder, SourceMetrics, SourceSink, StreamStop, bind_source_tcp,
+    bind_source_udp, hand_over_direct_batches, persist_direct_batches,
+    send_logs_blocking_until_shutdown,
 };
 use crate::tape::{EventKind, EventTape, FieldValue, YEAR_FROM_CLOCK, parse_syslog_into};
 use crate::tls::ReloadableServerTls;
 use memchr::memchr;
 use serde::Deserialize;
+use std::cell::RefCell;
+use std::future::poll_fn;
 use std::net::SocketAddr;
 use std::ops::Range;
+use std::pin::{Pin, pin};
 use std::sync::Arc;
-use std::sync::atomic::Ordering;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
-use tokio::io::AsyncReadExt;
+use tokio::io::{AsyncRead, ReadBuf};
 use tokio::sync::watch;
 use tokio::task::JoinHandle;
 
@@ -38,7 +42,7 @@ pub struct SyslogSourceConfig {
     pub udp_addr: String,
     /// Optional TCP/TLS bind address (e.g. `"0.0.0.0:6514"`). Empty disables TCP listener.
     pub tcp_addr: String,
-    /// Maximum single syslog frame length before truncation/drop (prevents OOM).
+    /// Longest TCP message. A longer one is cut, and the rest of it is dropped and counted.
     pub max_line_bytes: usize,
     /// Fallback `service.name` when the message lacks an RFC 5424/3164 APP-NAME.
     pub default_service: String,
@@ -58,7 +62,7 @@ impl Default for SyslogSourceConfig {
             enabled: false,
             udp_addr: "0.0.0.0:5140".to_owned(),
             tcp_addr: "0.0.0.0:6514".to_owned(),
-            max_line_bytes: 64 * 1024,
+            max_line_bytes: 1024 * 1024,
             default_service: "syslog".to_owned(),
             batch_max_records: 256,
             flush_interval_ms: 50,
@@ -90,16 +94,15 @@ impl SyslogSourceHandle {
 #[derive(Debug)]
 pub struct SyslogStreamFramer {
     buf: Vec<u8>,
-    max_line_bytes: usize,
+    framing: Framing,
 }
 
 impl SyslogStreamFramer {
     /// Create a new bounded stream framer.
     pub fn new(max_line_bytes: usize) -> Self {
-        let cap = max_line_bytes.max(256);
         Self {
-            buf: Vec::with_capacity(cap.min(64 * 1024)),
-            max_line_bytes: cap,
+            buf: Vec::new(),
+            framing: Framing::new(max_line_bytes),
         }
     }
 
@@ -112,83 +115,15 @@ impl SyslogStreamFramer {
         F: FnMut(&[u8]),
     {
         if self.buf.is_empty() {
-            let consumed = Self::scan_text(chunk, self.max_line_bytes, &mut on_frame);
-            if consumed < chunk.len() {
-                self.buf.extend_from_slice(&chunk[consumed..]);
-            }
+            let consumed = self.framing.scan_text(chunk, 0, usize::MAX, &mut on_frame);
+            self.buf.extend_from_slice(&chunk[consumed..]);
             return;
         }
         self.buf.extend_from_slice(chunk);
-        let consumed = Self::scan_text(&self.buf, self.max_line_bytes, &mut on_frame);
-        if consumed >= self.buf.len() {
-            self.buf.clear();
-        } else if consumed > 0 {
-            self.buf.drain(..consumed);
-        }
-    }
-
-    /// [`Self::scan_frames`] for text without marks.
-    fn scan_text(data: &[u8], max_line_bytes: usize, on_frame: &mut impl FnMut(&[u8])) -> usize {
-        struct Plain<'a, F>(&'a [u8], F);
-        impl<F: FnMut(&[u8])> FrameScan for Plain<'_, F> {
-            fn next_line_end(&mut self, from: usize) -> Option<usize> {
-                memchr(b'\n', &self.0[from..]).map(|at| from + at)
-            }
-            fn on_frame(&mut self, frame: Range<usize>) {
-                (self.1)(&self.0[frame]);
-            }
-        }
-        Self::scan_frames(data, max_line_bytes, &mut Plain(data, on_frame))
-    }
-
-    /// Find every complete message in `data` and return how many bytes are done.
-    #[inline]
-    fn scan_frames(data: &[u8], max_line_bytes: usize, scan: &mut impl FrameScan) -> usize {
-        let mut pos = 0usize;
-        while pos < data.len() {
-            if matches!(data[pos], b'\r' | b'\n') {
-                pos += 1;
-                continue;
-            }
-
-            // RFC 6587 octet-counting detection: starts with ASCII digit followed by space `<len> <msg>`.
-            if data[pos].is_ascii_digit()
-                && let Some((hdr_end, msg_len)) = parse_octet_count_prefix(&data[pos..])
-            {
-                if msg_len == 0 || msg_len > max_line_bytes {
-                    // Reject absurd/hostile length prefix by falling back to next newline.
-                    if let Some(line_end) = scan.next_line_end(pos) {
-                        pos = line_end + 1;
-                        continue;
-                    }
-                    return data.len();
-                }
-                let start = pos + hdr_end;
-                let end = start.saturating_add(msg_len);
-                if data.len() < end {
-                    break; // wait for more TCP bytes
-                }
-                scan.on_frame(start..end);
-                pos = end;
-                continue;
-            }
-
-            // Newline-delimited framing (`\n` or `\r\n`).
-            if let Some(line_end) = scan.next_line_end(pos) {
-                let end = line_end - usize::from(data[line_end - 1] == b'\r');
-                scan.on_frame(pos..end.min(pos + max_line_bytes));
-                pos = line_end + 1;
-                continue;
-            }
-
-            // Guard against unbounded single line without newline.
-            if data.len() - pos > max_line_bytes {
-                scan.on_frame(pos..pos + max_line_bytes);
-                return data.len();
-            }
-            break;
-        }
-        pos
+        let consumed = self
+            .framing
+            .scan_text(&self.buf, 0, usize::MAX, &mut on_frame);
+        self.buf.drain(..consumed);
     }
 
     /// Flush any trailing non-empty incomplete frame on EOF.
@@ -198,14 +133,156 @@ impl SyslogStreamFramer {
     {
         let trimmed = trim_crlf(&self.buf);
         if !trimmed.is_empty() {
-            let capped = trimmed.len().min(self.max_line_bytes);
-            on_frame(&trimmed[..capped]);
+            on_frame(trimmed);
         }
         self.buf.clear();
     }
+
+    /// Messages that were cut since the last call.
+    pub(crate) fn take_cut(&mut self) -> u64 {
+        std::mem::take(&mut self.framing.cut)
+    }
 }
 
-/// What [`SyslogStreamFramer::scan_frames`] needs from the text it scans.
+/// Counted messages longer than this are taken for lines that happen to start with a number.
+const MAX_COUNTED_BYTES: usize = 64 * 1024 * 1024;
+/// How far before the limit a long message may be cut to find the end of a word.
+const CUT_SEARCH_BYTES: usize = 256;
+
+/// The rest of a message that was cut.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Skip {
+    Nothing,
+    /// Up to the next line end.
+    Line,
+    Bytes(usize),
+}
+
+/// Finds the messages in a stream.
+#[derive(Debug)]
+struct Framing {
+    max_line_bytes: usize,
+    skip: Skip,
+    /// This many bytes at the start of the text were searched for a line end before.
+    searched: usize,
+    /// Messages that were cut.
+    cut: u64,
+}
+
+impl Framing {
+    fn new(max_line_bytes: usize) -> Self {
+        Self {
+            max_line_bytes: max_line_bytes.max(256),
+            skip: Skip::Nothing,
+            searched: 0,
+            cut: 0,
+        }
+    }
+
+    /// [`Self::scan`] for text without marks.
+    fn scan_text(
+        &mut self,
+        data: &[u8],
+        from: usize,
+        hold: usize,
+        on_frame: &mut impl FnMut(&[u8]),
+    ) -> usize {
+        struct Plain<'a, F>(&'a [u8], usize, F);
+        impl<F: FnMut(&[u8])> FrameScan for Plain<'_, F> {
+            fn next_line_end(&mut self, from: usize) -> Option<usize> {
+                let from = from.max(self.1);
+                memchr(b'\n', &self.0[from..]).map(|at| from + at)
+            }
+            fn on_frame(&mut self, frame: Range<usize>) {
+                (self.2)(&self.0[frame]);
+            }
+        }
+        let used = self.scan(data, from, hold, &mut Plain(data, self.searched, on_frame));
+        self.searched = if used == 0 { data.len() } else { 0 };
+        used
+    }
+
+    /// Find every complete message in `data[from..]` and return where the rest starts. A message
+    /// that is not complete yet is cut when it already has more than `hold` bytes, and the rest of
+    /// it is dropped.
+    #[inline]
+    fn scan(&mut self, data: &[u8], from: usize, hold: usize, scan: &mut impl FrameScan) -> usize {
+        let mut pos = match self.skip {
+            Skip::Nothing => from,
+            Skip::Line => match scan.next_line_end(from) {
+                Some(line_end) => line_end + 1,
+                None => return data.len(),
+            },
+            Skip::Bytes(rest) if rest > data.len() - from => {
+                self.skip = Skip::Bytes(rest - (data.len() - from));
+                return data.len();
+            }
+            Skip::Bytes(rest) => from + rest,
+        };
+        self.skip = Skip::Nothing;
+        let max = self.max_line_bytes;
+        let hold = hold.min(max);
+        while pos < data.len() {
+            if matches!(data[pos], b'\r' | b'\n') {
+                pos += 1;
+                continue;
+            }
+
+            // RFC 6587 octet counting: `<len> <msg>`.
+            if data[pos].is_ascii_digit()
+                && let Some((header, len)) = parse_octet_count_prefix(&data[pos..])
+            {
+                let start = pos + header;
+                let end = start + len;
+                if end <= data.len() {
+                    scan.on_frame(start..start + self.cut_end(&data[start..end], max));
+                    pos = end;
+                    continue;
+                }
+                if data.len() - start > hold {
+                    scan.on_frame(start..start + self.cut_end(&data[start..], hold));
+                    self.skip = Skip::Bytes(end - data.len());
+                    return data.len();
+                }
+                break; // wait for more TCP bytes
+            }
+
+            // Newline-delimited framing (`\n` or `\r\n`).
+            if let Some(line_end) = scan.next_line_end(pos) {
+                let end = line_end - usize::from(data[line_end - 1] == b'\r');
+                scan.on_frame(pos..pos + self.cut_end(&data[pos..end], max));
+                pos = line_end + 1;
+                continue;
+            }
+
+            if data.len() - pos > hold {
+                scan.on_frame(pos..pos + self.cut_end(&data[pos..], hold));
+                self.skip = Skip::Line;
+                return data.len();
+            }
+            break;
+        }
+        pos
+    }
+
+    /// Where `text` ends when it may have `max` bytes. A longer one is cut between two words if
+    /// possible, because nothing would recognize and mask the first half of an address or a number.
+    #[inline]
+    fn cut_end(&mut self, text: &[u8], max: usize) -> usize {
+        if text.len() <= max {
+            return text.len();
+        }
+        self.cut += 1;
+        (max - CUT_SEARCH_BYTES.min(max - 1)..max)
+            .rev()
+            .find(|&at| {
+                matches!(text[at], b' ' | b'\t' | b'"' | b',') && !text[at - 1].is_ascii_digit()
+            })
+            .unwrap_or(max)
+    }
+}
+
+/// What [`Framing::scan`] needs from the text it scans.
 trait FrameScan {
     /// The first line end at or after `from`.
     fn next_line_end(&mut self, from: usize) -> Option<usize>;
@@ -231,85 +308,212 @@ impl<F: FnMut(LogText<'_>)> FrameScan for MarkedScan<'_, F> {
     }
 }
 
-/// Most bytes taken from a connection in one read. Quiet connections stay at `MIN_READ_BYTES`.
-const MAX_READ_BYTES: usize = 128 * 1024;
-const MIN_READ_BYTES: usize = 16 * 1024;
+/// Most bytes taken from a connection in one read.
+const READ_BYTES: usize = 256 * 1024;
+/// Text of a connection between two reads. Usually it is the start of one message.
+const READ_BUF_BYTES: usize = 320 * 1024;
+const MIN_ROOM_BYTES: usize = 16 * 1024;
+/// A connection that waits keeps this much itself instead of a whole read buffer.
+const MAX_REST_BYTES: usize = 16 * 1024;
+/// Every connection may have a message of this size, no matter how many connections there are.
+const SMALL_LINE_BYTES: usize = 64 * 1024;
+/// What all connections together may use for longer messages.
+const SHARED_READ_BYTES: usize = 64 * 1024 * 1024;
+static SHARED_READ_BYTES_LEFT: AtomicUsize = AtomicUsize::new(SHARED_READ_BYTES);
+
+/// What one connection has of [`SHARED_READ_BYTES`].
+struct SharedBytes(usize);
+
+impl SharedBytes {
+    /// Whether a message may go on that has `len` bytes already. The buffer has `size` bytes.
+    fn allows(&mut self, len: usize, size: usize) -> bool {
+        len <= SMALL_LINE_BYTES || self.grow(size.max(2 * len))
+    }
+
+    /// Have `size` bytes in all. Returns false if too few are left.
+    fn grow(&mut self, size: usize) -> bool {
+        let more = size.saturating_sub(self.0);
+        let take = |left: usize| left.checked_sub(more);
+        if more > 0
+            && SHARED_READ_BYTES_LEFT
+                .fetch_update(Ordering::Relaxed, Ordering::Relaxed, take)
+                .is_err()
+        {
+            return false;
+        }
+        self.0 += more;
+        true
+    }
+
+    fn give_back(&mut self) {
+        if self.0 > 0 {
+            SHARED_READ_BYTES_LEFT.fetch_add(std::mem::take(&mut self.0), Ordering::Relaxed);
+        }
+    }
+}
+
+/// Text and its marks. Only a connection that is reading has one, because thousands may be open.
+#[derive(Debug, Default)]
+struct ReadBuffer {
+    text: Vec<u8>,
+    marks: ByteMarks,
+}
+
+const SPARE_READ_BUFFERS: usize = 4;
+thread_local! {
+    static READ_BUFFERS: RefCell<Vec<ReadBuffer>> = const { RefCell::new(Vec::new()) };
+}
 
 /// Reads a stream straight into the buffer that the frames are taken from, so that a message cut
 /// off at the end of one read costs a small move instead of a second copy of everything.
 struct FrameReader {
-    buf: Vec<u8>,
+    /// Empty while the connection waits.
+    buf: ReadBuffer,
+    /// Text in `buf`.
     have: usize,
-    read: usize,
-    max_line_bytes: usize,
-    marks: ByteMarks,
+    /// The text while there is no `buf`.
+    rest: Vec<u8>,
+    framing: Framing,
+    shared: SharedBytes,
 }
 
 impl FrameReader {
     fn new(max_line_bytes: usize) -> Self {
         Self {
-            buf: vec![0; MIN_READ_BYTES],
+            buf: ReadBuffer::default(),
             have: 0,
-            read: MIN_READ_BYTES,
-            max_line_bytes: max_line_bytes.max(256),
-            marks: ByteMarks::default(),
+            rest: Vec::new(),
+            framing: Framing::new(max_line_bytes),
+            shared: SharedBytes(0),
         }
     }
 
-    /// Room for the next read.
-    fn space(&mut self) -> &mut [u8] {
-        let end = self.have + self.read;
-        if self.buf.len() < end {
-            self.buf.resize(end, 0);
-        }
-        &mut self.buf[self.have..end]
+    /// Read more. Returns 0 at the end of the stream.
+    async fn read<S: AsyncRead + Unpin>(&mut self, stream: &mut S) -> std::io::Result<usize> {
+        let n = poll_fn(|cx| {
+            self.take_buffer();
+            let end = self.buf.text.len().min(self.have + READ_BYTES);
+            let mut room = ReadBuf::new(&mut self.buf.text[self.have..end]);
+            let done = Pin::new(&mut *stream).poll_read(cx, &mut room);
+            let n = room.filled().len();
+            if done.is_pending() {
+                self.park();
+            }
+            done.map_ok(|()| n)
+        })
+        .await?;
+        self.have += n;
+        Ok(n)
     }
 
-    /// Pass on every complete message after `n` more bytes were read into [`Self::space`].
-    fn frames<F: FnMut(&[u8])>(&mut self, n: usize, mut on_frame: F) {
-        self.received(n);
-        let data = &self.buf[..self.have];
-        let used = SyslogStreamFramer::scan_text(data, self.max_line_bytes, &mut on_frame);
+    /// Pass on every complete message.
+    fn frames<F: FnMut(&[u8])>(&mut self, mut on_frame: F) {
+        let data = &self.buf.text[..self.have];
+        let mut scan = |from, hold| self.framing.scan_text(data, from, hold, &mut on_frame);
+        let mut used = scan(0, usize::MAX);
+        if !self.shared.allows(data.len() - used, self.buf.text.len()) {
+            used = scan(used, SMALL_LINE_BYTES);
+        }
         self.done(used);
     }
 
     /// Same as [`Self::frames`], but marks the text and passes the marks on.
-    fn marked_frames<F: FnMut(LogText<'_>)>(&mut self, n: usize, on_frame: F) {
-        self.received(n);
-        let data = &self.buf[..self.have];
-        let mut scan = MarkedScan {
+    fn marked_frames<F: FnMut(LogText<'_>)>(&mut self, on_frame: F) {
+        let data = &self.buf.text[..self.have];
+        let mut marked = MarkedScan {
             data,
-            marks: &mut self.marks,
+            marks: &mut self.buf.marks,
             on_frame,
         };
-        let used = SyslogStreamFramer::scan_frames(data, self.max_line_bytes, &mut scan);
-        self.done(used);
-    }
-
-    fn received(&mut self, n: usize) {
-        if n == self.read {
-            self.read = (2 * self.read).min(MAX_READ_BYTES);
+        let mut scan = |from, hold| self.framing.scan(data, from, hold, &mut marked);
+        let mut used = scan(0, usize::MAX);
+        if !self.shared.allows(data.len() - used, self.buf.text.len()) {
+            used = scan(used, SMALL_LINE_BYTES);
         }
-        self.have += n;
+        self.done(used);
     }
 
     /// Drop the first `used` bytes.
     fn done(&mut self, used: usize) {
-        self.buf.copy_within(used..self.have, 0);
+        self.buf.text.copy_within(used..self.have, 0);
         self.have -= used;
-        self.marks.keep(if used == 0 { self.have } else { 0 });
+        self.buf.marks.keep(if used == 0 { self.have } else { 0 });
+        if used > 0 {
+            self.framing.searched = 0;
+        }
+        if self.have <= SMALL_LINE_BYTES {
+            self.shared.give_back();
+        }
+    }
+
+    /// Have a buffer with room for the next read.
+    fn take_buffer(&mut self) {
+        if self.buf.text.is_empty() {
+            self.buf = READ_BUFFERS
+                .with_borrow_mut(Vec::pop)
+                .unwrap_or_else(|| ReadBuffer {
+                    text: vec![0; READ_BUF_BYTES],
+                    marks: ByteMarks::default(),
+                });
+            self.buf.marks.keep(0);
+            self.have = self.rest.len();
+            self.buf.text[..self.have].copy_from_slice(&self.rest);
+            self.rest = Vec::new();
+        } else if self.buf.text.len() < self.have + MIN_ROOM_BYTES {
+            self.buf.text.resize(2 * self.have, 0);
+        }
+    }
+
+    /// Give the buffer back, because the connection may have to wait. One in the middle of a long
+    /// message keeps it if possible, since copying that again and again would take long.
+    fn park(&mut self) {
+        let size = self.buf.text.len();
+        if size == 0 || self.have > MAX_REST_BYTES && self.shared.grow(size) {
+            return;
+        }
+        self.rest = self.buf.text[..self.have].to_vec();
+        self.have = 0;
+        self.shared.give_back();
+        let mut buf = std::mem::take(&mut self.buf);
+        if size > READ_BUF_BYTES {
+            buf.text.truncate(READ_BUF_BYTES);
+            buf.text.shrink_to_fit();
+            buf.marks = ByteMarks::default();
+        }
+        // (There is no pool any more when the thread ends.)
+        let _ = READ_BUFFERS.try_with(|spare| {
+            let mut spare = spare.borrow_mut();
+            if spare.len() < SPARE_READ_BUFFERS {
+                spare.push(buf);
+            }
+        });
+    }
+
+    /// Messages that were cut since the last call.
+    fn take_cut(&mut self) -> u64 {
+        std::mem::take(&mut self.framing.cut)
     }
 
     /// Pass on a last message that has no line end.
     fn finish<F: FnMut(&[u8])>(&mut self, mut on_frame: F) {
-        let last = trim_crlf(&self.buf[..self.have]);
+        self.take_buffer();
+        let last = trim_crlf(&self.buf.text[..self.have]);
         if !last.is_empty() {
-            on_frame(&last[..last.len().min(self.max_line_bytes)]);
+            on_frame(last);
         }
         self.have = 0;
     }
 }
 
+impl Drop for FrameReader {
+    fn drop(&mut self) {
+        self.have = 0;
+        self.park();
+    }
+}
+
+/// Length of the header and of the message that it announces. A syslog message starts with `<`, and
+/// some senders count JSON. Without one of these the text is a line that starts with a number.
 fn parse_octet_count_prefix(buf: &[u8]) -> Option<(usize, usize)> {
     let mut i = 0usize;
     let mut len = 0usize;
@@ -319,11 +523,11 @@ fn parse_octet_count_prefix(buf: &[u8]) -> Option<(usize, usize)> {
             .checked_add(usize::from(buf[i] - b'0'))?;
         i += 1;
     }
-    if i > 0 && buf.get(i) == Some(&b' ') {
-        Some((i + 1, len))
-    } else {
-        None
-    }
+    let counted = i > 0
+        && (1..=MAX_COUNTED_BYTES).contains(&len)
+        && buf.get(i) == Some(&b' ')
+        && matches!(buf.get(i + 1), Some(b'<' | b'{'));
+    counted.then_some((i + 1, len))
 }
 
 fn trim_crlf(mut s: &[u8]) -> &[u8] {
@@ -647,7 +851,7 @@ fn spawn_syslog_udp_transport(
             move |ev: UdpWorkerEvent<'_>| match ev {
                 UdpWorkerEvent::Datagram(pkt) => {
                     encode_syslog_frame(pkt, &w_svc, &mut tape, &mut enc);
-                    if enc.len() >= batch_max {
+                    if enc.is_full(batch_max) {
                         flush_syslog_encoder(&mut enc, &w_sink, &w_metrics);
                     }
                 }
@@ -698,12 +902,13 @@ impl TcpStreamHandler for SyslogTcpStreamHandler {
                 let mut ready: Vec<(bytes::Bytes, usize)> = Vec::new();
                 self.framer.push_bytes(chunk, |frame| {
                     encode_syslog_frame(frame, &svc, &mut self.tape, &mut self.enc);
-                    if self.enc.len() >= batch_max
+                    if self.enc.is_full(batch_max)
                         && let Some(pair) = self.enc.finish()
                     {
                         ready.push(pair);
                     }
                 });
+                self.metrics.record_cut("syslog", self.framer.take_cut());
                 if let Some(pair) = self.enc.finish() {
                     ready.push(pair);
                 }
@@ -840,7 +1045,7 @@ fn spawn_udp_loop(
                     encode_syslog_frame(&buf[..n], &default_service, &mut tape, &mut enc);
                     // Opportunistically drain queued UDP datagrams without syscalls to timer.
                     for _ in 0..31 {
-                        if enc.len() >= batch_max {
+                        if enc.is_full(batch_max) {
                             break;
                         }
                         match sock.try_recv(&mut buf) {
@@ -850,7 +1055,7 @@ fn spawn_udp_loop(
                             _ => break,
                         }
                     }
-                    if enc.len() >= batch_max {
+                    if enc.is_full(batch_max) {
                         flush_syslog_encoder(&mut enc, &sink, &metrics);
                     }
                 }
@@ -978,6 +1183,7 @@ async fn read_syslog_stream<S>(
 ) where
     S: tokio::io::AsyncRead + Unpin,
 {
+    let _open = OpenStream::new();
     let mut stop = StreamStop::new(shutdown_rx);
     let mut reader = FrameReader::new(max_line_bytes);
     let mut tape: Option<EventTape> = None;
@@ -993,10 +1199,22 @@ async fn read_syslog_stream<S>(
         .as_deref()
         .map(|st| DirectBatchSession::new_with_pool(st, output_pool.clone()));
     let mut pending_direct: Vec<ReadyDirectBatch> = Vec::with_capacity(8);
-    let mut tick = tokio::time::interval(flush_dur);
-    tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+    // Runs only while something is buffered: with thousands of quiet connections, one timer for each
+    // would keep a core busy.
+    let mut is_due = pin!(tokio::time::sleep(flush_dur));
+    let mut waits = false;
 
     loop {
+        let buffered = direct_session
+            .as_ref()
+            .is_some_and(DirectBatchSession::has_buffered)
+            || enc.as_ref().is_some_and(|enc| !enc.is_empty());
+        if buffered && !waits {
+            is_due
+                .as_mut()
+                .reset(tokio::time::Instant::now() + flush_dur);
+            waits = true;
+        }
         // In this order, so that nothing read after a reload is masked with the old rules.
         tokio::select! {
             biased;
@@ -1028,7 +1246,8 @@ async fn read_syslog_stream<S>(
                 }
                 direct_state = Some(next);
             }
-            _ = tick.tick() => {
+            () = &mut is_due, if waits => {
+                waits = false;
                 if let (Some(ctx), Some(dstate), Some(sess)) = (
                     direct_ctx.as_ref(),
                     direct_state.as_deref(),
@@ -1052,10 +1271,10 @@ async fn read_syslog_stream<S>(
                     send_syslog_batch_tcp(payload, count, sink, metrics, &mut stop).await;
                 }
             }
-            read_res = stream.read(reader.space()) => {
+            read_res = reader.read(&mut stream) => {
                 match read_res {
                     Ok(0) | Err(_) => break,
-                    Ok(n) => {
+                    Ok(_) => {
                         let use_direct = direct_ctx.as_ref().is_some_and(|ctx| {
                             !ctx.capture.is_active()
                                 && direct_state.as_deref().is_some_and(DirectLogState::is_active)
@@ -1074,7 +1293,7 @@ async fn read_syslog_stream<S>(
                                 send_syslog_batch_tcp(payload, count, sink, metrics, &mut stop)
                                     .await;
                             }
-                            reader.marked_frames(n, |frame| {
+                            reader.marked_frames(|frame| {
                                 sess.push_syslog_text(
                                     frame,
                                     default_service,
@@ -1084,6 +1303,7 @@ async fn read_syslog_stream<S>(
                                 );
                             });
                             if !pending_direct.is_empty() {
+                                reader.park();
                                 let recs = sess.take_counts(dstate);
                                 deliver_direct_batches(
                                     &mut pending_direct,
@@ -1117,19 +1337,23 @@ async fn read_syslog_stream<S>(
                                 .get_or_insert_with(|| EventTape::with_capacity(8 * 1024, 64, 4));
                             let e = enc
                                 .get_or_insert_with(|| OtlpLogBatchEncoder::new("hallow.source.syslog"));
-                            reader.frames(n, |frame| {
+                            reader.frames(|frame| {
                                 encode_syslog_frame(frame, default_service, t, e);
-                                if e.len() >= batch_max
+                                if e.is_full(batch_max)
                                     && let Some(batch) = e.finish()
                                 {
                                     pending_batches.push(batch);
                                 }
                             });
+                            if !pending_batches.is_empty() {
+                                reader.park();
+                            }
                             for (payload, count) in pending_batches.drain(..) {
                                 send_syslog_batch_tcp(payload, count, sink, metrics, &mut stop)
                                     .await;
                             }
                         }
+                        metrics.record_cut("syslog", reader.take_cut());
                     }
                 }
             }
@@ -1204,6 +1428,7 @@ mod tests {
     use super::*;
     use crate::wire::scan_export_logs_request;
     use bytes::Bytes;
+    use futures_util::FutureExt as _;
     use std::sync::Mutex;
     use tokio::io::AsyncWriteExt;
     use tokio::net::{TcpStream, UdpSocket};
@@ -1262,16 +1487,21 @@ mod tests {
         for round in 0..400 {
             let stream: Vec<u8> = (0..200).flat_map(|_| PIECES[random(24)].to_vec()).collect();
             let (mut plain, mut marked) = (FrameReader::new(256), FrameReader::new(256));
+            let mut parks = false;
             let mut rest = stream.as_slice();
             while !rest.is_empty() {
                 let (chunk, later) = rest.split_at((1 + random(600)).min(rest.len()));
                 rest = later;
                 let mut want = Vec::new();
-                plain.space()[..chunk.len()].copy_from_slice(chunk);
-                plain.frames(chunk.len(), |frame| want.push(frame.to_vec()));
+                receive(&mut plain, chunk);
+                plain.frames(|frame| want.push(frame.to_vec()));
                 let mut got = Vec::new();
-                marked.space()[..chunk.len()].copy_from_slice(chunk);
-                marked.marked_frames(chunk.len(), |frame| {
+                if parks {
+                    marked.park();
+                }
+                parks = !parks;
+                receive(&mut marked, chunk);
+                marked.marked_frames(|frame| {
                     crate::direct_path::assert_marks_change_nothing(frame, &firewalls[round % 2]);
                     got.push(frame.text().to_vec());
                 });
@@ -1280,6 +1510,86 @@ mod tests {
             }
         }
         assert!(messages > 1000, "{messages}");
+    }
+
+    /// Every way of receiving a stream gives the same logs.
+    #[test]
+    fn long_messages_are_cut_once() {
+        let long = "word ".repeat(100);
+        let stream = [
+            "<1>first\n".to_owned(),
+            format!("<2>{long}ann@example.com\n"),
+            "200 is how this line starts\n".to_owned(),
+            format!("{} <3>{long}", long.len() + 3),
+            format!("<4>{}\r\n", "x".repeat(900)),
+            "8 <5>a\nb\nc".to_owned(),
+            "9 {\"a\":\"b\"}\n".to_owned(),
+            format!("<6>{}ann@example.com and more\n", "y".repeat(245)),
+            "<7>last\n".to_owned(),
+        ]
+        .concat();
+        for step in [1, 7, 255, 256, 257, stream.len()] {
+            let mut reader = FrameReader::new(256);
+            let mut framer = SyslogStreamFramer::new(256);
+            let (mut got, mut same) = (Vec::new(), Vec::new());
+            let mut cut = 0;
+            for chunk in stream.as_bytes().chunks(step) {
+                receive(&mut reader, chunk);
+                reader.marked_frames(|frame| {
+                    got.push(String::from_utf8_lossy(frame.text()).into_owned());
+                });
+                cut += reader.take_cut();
+                framer.push_bytes(chunk, |frame| {
+                    same.push(String::from_utf8_lossy(frame).into_owned());
+                });
+            }
+            assert_eq!(got, same, "{step}");
+            let short: Vec<&str> = got.iter().map(|log| &log[..3]).collect();
+            let want = [
+                "<1>", "<2>", "200", "<3>", "<4>", "<5>", "{\"a", "<6>", "<7>",
+            ];
+            assert_eq!(short, want, "{step}");
+            assert!(got.iter().all(|log| log.len() <= 256), "{step}");
+            assert_eq!(got[1], format!("<2>{}", "word ".repeat(50).trim_end()));
+            assert_eq!(got[4].len(), 256);
+            assert_eq!(got[5], "<5>a\nb\nc");
+            assert_eq!(cut, 4);
+        }
+    }
+
+    /// Read `chunk` from a connection.
+    fn receive(reader: &mut FrameReader, mut chunk: &[u8]) {
+        let size = chunk.len();
+        let read = reader.read(&mut chunk).now_or_never().unwrap().unwrap();
+        assert_eq!(read, size);
+    }
+
+    #[test]
+    fn readers_share_the_memory_for_long_messages() {
+        const LONG: usize = 5 << 20;
+        let line = [vec![b'z'; LONG], b"\n".to_vec()].concat();
+        let send = |reader: &mut FrameReader| {
+            let mut sizes = Vec::new();
+            for chunk in line.chunks(MIN_ROOM_BYTES) {
+                receive(reader, chunk);
+                reader.frames(|frame| sizes.push(frame.len()));
+                reader.park();
+            }
+            sizes
+        };
+        let mut reader = FrameReader::new(8 << 20);
+        assert_eq!(send(&mut reader), [LONG]);
+        assert_eq!(reader.shared.0, 0);
+        assert!(reader.buf.text.is_empty() && reader.rest.is_empty());
+
+        // Without shared memory a message may still have the size that everyone gets.
+        let left = SHARED_READ_BYTES_LEFT.load(Ordering::Relaxed);
+        let mut all = SharedBytes(0);
+        assert!(all.grow(left.saturating_sub(1024)));
+        let mut other = FrameReader::new(8 << 20);
+        assert_eq!(send(&mut other), [SMALL_LINE_BYTES]);
+        assert_eq!(other.take_cut(), 1);
+        all.give_back();
     }
 
     #[test]
@@ -1302,14 +1612,21 @@ mod tests {
                 out_msgs.push(f.to_vec());
             },
         );
-        assert_eq!(out_msgs.len(), 2);
+        assert_eq!(out_msgs.len(), 3);
         assert!(out_msgs[1].starts_with(b"<134>May"));
+        assert_eq!(out_msgs[2], b"999999999 bad");
+        out_msgs.truncate(2);
 
         // Unterminated oversized line gets bounded & flushed cleanly
         let giant = vec![b'x'; 400];
         framer.push_bytes(&giant, |f| out_msgs.push(f.to_vec()));
         assert_eq!(out_msgs.len(), 3);
         assert_eq!(out_msgs[2].len(), 256);
+        // Its rest is not a log of its own.
+        framer.push_bytes(b"xxxx", |f| out_msgs.push(f.to_vec()));
+        framer.push_bytes(b"xxxx\n", |f| out_msgs.push(f.to_vec()));
+        assert_eq!(out_msgs.len(), 3);
+        assert_eq!(framer.take_cut(), 1);
 
         // Trailing EOF fragment without newline
         framer.push_bytes(b"<13>trailing eof line", |f| out_msgs.push(f.to_vec()));

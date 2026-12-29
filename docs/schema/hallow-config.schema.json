@@ -2,7 +2,7 @@
   "$schema": "https://json-schema.org/draft/2020-12/schema",
   "$id": "https://surya-koritala.github.io/Hallow/schema/hallow-config.schema.json",
   "title": "Hallow Configuration",
-  "description": "Declarative TOML configuration schema for Hallow, the ultra-fast Rust telemetry router, tail-sampler, cardinality firewall, PII redaction engine, and lossless Zstd Parquet archiver.",
+  "description": "Declarative TOML configuration schema for Hallow, the ultra-fast Rust telemetry router, tail-sampler, cardinality firewall, PII redaction engine, and Zstd Parquet archiver.",
   "type": "object",
   "additionalProperties": false,
   "properties": {
@@ -1452,7 +1452,7 @@
         "output": {
           "type": "string",
           "default": "default",
-          "description": "Logical destination tag emitted on match."
+          "description": "Logical destination tag emitted on match. \"null\" drops the logs."
         },
         "final_route": {
           "type": "boolean",
@@ -2365,8 +2365,8 @@
         "max_line_bytes": {
           "type": "integer",
           "minimum": 256,
-          "default": 65536,
-          "description": "Maximum single Syslog frame length in bytes."
+          "default": 1048576,
+          "description": "Longest syslog message in bytes. A longer one is cut."
         },
         "default_service": {
           "type": "string",
@@ -3395,6 +3395,11 @@
           "type": "boolean",
           "default": true,
           "description": "Emit existing records on first scan (true) or tail only newly appended records (false)."
+        },
+        "checkpoint_path": {
+          "type": "string",
+          "default": "",
+          "description": "File that remembers how far each .evtx file was read, so that a restart continues there."
         }
       }
     },
@@ -3728,6 +3733,11 @@
           "maximum": 500000,
           "default": 16384,
           "description": "Bounded FIFO deduplication table capacity."
+        },
+        "checkpoint_path": {
+          "type": "string",
+          "default": "",
+          "description": "File that remembers which events were sent, so that a restart does not send them again."
         },
         "service": {
           "type": "string",

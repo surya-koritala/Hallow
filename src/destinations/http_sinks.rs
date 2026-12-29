@@ -15,6 +15,7 @@
 //! - **Snowflake / `BigQuery` / Microsoft Sentinel / `CrowdStrike` `LogScale` / Google `SecOps` /
 //!   Slack / `PagerDuty` / Generic Webhook / OTLP HTTP**.
 
+use crate::destinations::answers::{self, NotTaken};
 use crate::destinations::fields::{LogFields, RECORD_ATTRIBUTES};
 use crate::destinations::{
     DestSignal, DestinationConfig, DestinationKind, ExtractedLog, ExtractedMetric, FieldsForm,
@@ -27,7 +28,7 @@ use crate::direct_path::append_attribute;
 use crate::logs::{EmittedLog, LogBatchFramer};
 use crate::sources::collectors::encode_base64;
 use crate::sources::{mini_json, resolve_secret};
-use crate::tls::HallowHttpClient;
+use crate::tls::{HallowHttpClient, read_body};
 use crate::wire::{append_len_field, encode_varint, scan_export_logs_request};
 use arrow_array::builder::{MapBuilder, StringBuilder};
 use arrow_array::{Array as _, ArrayRef, RecordBatch, StringArray, UInt8Array, UInt64Array};
@@ -44,6 +45,9 @@ use std::fmt::Write as _;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+
+/// An answer about thousands of rows can have a long error for each.
+const MAX_ANSWER_BYTES: usize = 64 * 1024 * 1024;
 
 /// Encoded outbound HTTP request ready to transmit to a destination endpoint.
 #[derive(Debug, Clone)]
@@ -104,6 +108,8 @@ pub enum HttpDeliverOutcome {
         /// `true` when `splunk_hec_ack_enabled = true` but the HTTP 200 response omitted `ackId`
         /// (server accepted the data without indexer ack — treated as a config error, not resent).
         ack_config_error: bool,
+        /// Those of `events` that the destination did not take, although it answered with success.
+        not_taken: NotTaken,
     },
     Failed {
         reason: String,
@@ -169,14 +175,33 @@ fn split_otlp_logs_payload_in_half(payload: &Bytes, batch_uid: u64) -> Option<(B
     if total < 2 {
         return None;
     }
-    let mut halves = [(); 2].map(|()| LogBatchFramer::new(usize::MAX));
+    let half = |i| Some(usize::from(i >= total / 2));
+    let [left, right] = part_otlp_logs(payload, Some(batch_uid), half);
+    Some((left?, right?))
+}
+
+/// The logs of `payload` in `N` parts. `part` says which one a log goes to by its place, or that it
+/// is left out. With a `batch_uid` the logs keep the `hallow_event_id` they have in `payload`.
+pub(crate) fn part_otlp_logs<const N: usize>(
+    payload: &[u8],
+    batch_uid: Option<u64>,
+    mut part: impl FnMut(usize) -> Option<usize>,
+) -> [Option<Bytes>; N] {
+    let mut parts = [(); N].map(|()| LogBatchFramer::new(usize::MAX));
     let mut seen = 0;
     let mut record = Vec::new();
     let _ = scan_export_logs_request(payload, |log| {
+        let at = seen;
+        seen += 1;
+        let Some(to) = part(at) else {
+            return;
+        };
         record.clear();
         record.extend_from_slice(log.raw_log_record);
         // (the id depends on the place in the batch, which changes here)
-        if find_otlp_log_event_id(log.raw_log_record).is_none() {
+        if let Some(batch_uid) = batch_uid
+            && find_otlp_log_event_id(log.raw_log_record).is_none()
+        {
             let ts_ns = if log.time_unix_nano > 0 {
                 log.time_unix_nano
             } else {
@@ -188,7 +213,7 @@ fn split_otlp_logs_payload_in_half(payload: &Bytes, batch_uid: u64) -> Option<(B
             };
             let id = stable_splunk_event_id(
                 batch_uid,
-                seen,
+                at,
                 ts_ns,
                 log.severity_number,
                 service,
@@ -201,16 +226,77 @@ fn split_otlp_logs_payload_in_half(payload: &Bytes, batch_uid: u64) -> Option<(B
                 &mut record,
             );
         }
-        halves[usize::from(seen >= total / 2)].push(&EmittedLog {
+        parts[to].push(&EmittedLog {
             raw_resource: log.raw_resource,
             raw_scope: log.raw_scope,
             raw_log_record: &record,
             folded_summary: None,
         });
-        seen += 1;
     });
-    let [left, right] = halves.map(|mut half| half.take_batch());
-    Some((left?.0, right?.0))
+    parts.map(|mut part| part.take_batch().map(|(logs, _)| logs))
+}
+
+/// The settings of `cfg` that can differ from log to log, although one request has only one of each.
+fn names_per_request(cfg: &DestinationConfig) -> Vec<&str> {
+    let names = match cfg.kind {
+        DestinationKind::Kafka | DestinationKind::Nats | DestinationKind::Kinesis => {
+            vec![&cfg.topic]
+        }
+        DestinationKind::CloudwatchLogs => vec![&cfg.index, &cfg.topic],
+        DestinationKind::Clickhouse => vec![&cfg.table],
+        _ => Vec::new(),
+    };
+    names
+        .into_iter()
+        .map(|name| name.trim())
+        .filter(|name| crate::expr::has_template_vars(name))
+        .collect()
+}
+
+/// The logs of `payload` for each topic, stream, group or table they go to. `None` if all go to
+/// the same.
+pub(crate) fn logs_by_name(
+    cfg: &DestinationConfig,
+    payload: &Bytes,
+) -> Option<Vec<(String, Bytes)>> {
+    let templates = names_per_request(cfg);
+    if templates.is_empty() {
+        return None;
+    }
+    let mut names: Vec<String> = Vec::new();
+    let of_log: Vec<usize> = extract_otlp_logs(payload)
+        .iter()
+        .map(|log| {
+            let resolved = templates.iter().map(|t| resolve_log_template(t, log, ""));
+            let name = resolved.collect::<Vec<_>>().join("\n");
+            names.iter().position(|n| *n == name).unwrap_or_else(|| {
+                names.push(name);
+                names.len() - 1
+            })
+        })
+        .collect();
+    let logs_of = |at| {
+        let [logs] = part_otlp_logs(payload, None, |i| (of_log.get(i) == Some(&at)).then_some(0));
+        logs
+    };
+    let parts = names.into_iter().enumerate();
+    Some(
+        parts
+            .filter_map(|(at, name)| Some((name, logs_of(at)?)))
+            .collect(),
+    )
+}
+
+/// The time in milliseconds and the place of each log, in the order in which `CloudWatch` gets them.
+pub(crate) fn cloudwatch_order(logs: &[ExtractedLog]) -> Vec<(u64, usize)> {
+    let now_ms = crate::sources::unix_now_ns() / 1_000_000;
+    let time_of = |log: &ExtractedLog| match log.timestamp_ns {
+        0 => now_ms,
+        ns => ns / 1_000_000,
+    };
+    let mut order: Vec<_> = logs.iter().map(time_of).zip(0..).collect();
+    order.sort_unstable();
+    order
 }
 
 /// Encode one or more `(batch_uid, otlp_payload)` items into one or more [`EncodedHttpBatch`]es,
@@ -708,21 +794,15 @@ pub fn encode_grpc_frame_with_compression(
     payload: &[u8],
     compression: &str,
 ) -> (Bytes, Option<&'static str>) {
-    if compression.trim().eq_ignore_ascii_case("gzip") {
-        let mut enc = flate2::write::GzEncoder::new(
-            Vec::with_capacity(payload.len() / 2),
-            flate2::Compression::fast(),
-        );
-        if std::io::Write::write_all(&mut enc, payload).is_ok()
-            && let Ok(compressed) = enc.finish()
-        {
-            let mut out = Vec::with_capacity(5 + compressed.len());
-            out.push(1u8);
-            let len = u32::try_from(compressed.len()).unwrap_or(u32::MAX);
-            out.extend_from_slice(&len.to_be_bytes());
-            out.extend_from_slice(&compressed);
-            return (Bytes::from(out), Some("gzip"));
-        }
+    if compression.trim().eq_ignore_ascii_case("gzip")
+        && let (compressed, Some(_)) = compress_outbound("gzip", Bytes::copy_from_slice(payload))
+    {
+        let mut out = Vec::with_capacity(5 + compressed.len());
+        out.push(1u8);
+        let len = u32::try_from(compressed.len()).unwrap_or(u32::MAX);
+        out.extend_from_slice(&len.to_be_bytes());
+        out.extend_from_slice(&compressed);
+        return (Bytes::from(out), Some("gzip"));
     }
     let mut out = Vec::with_capacity(5 + payload.len());
     out.push(0u8);
@@ -1775,20 +1855,6 @@ pub fn encode_cloudwatch_put_log_events_json(
     log_stream: &str,
     logs: &[ExtractedLog],
 ) -> String {
-    let now_ms = crate::sources::unix_now_ns() / 1_000_000;
-    let mut items: Vec<(u64, &str)> = logs
-        .iter()
-        .map(|l| {
-            let ts_ms = if l.timestamp_ns > 0 {
-                l.timestamp_ns / 1_000_000
-            } else {
-                now_ms
-            };
-            (ts_ms, l.body.as_str())
-        })
-        .collect();
-    items.sort_by_key(|(ts, _)| *ts);
-
     let mut out = String::with_capacity(
         logs.len().saturating_mul(128) + log_group.len() + log_stream.len() + 64,
     );
@@ -1797,12 +1863,12 @@ pub fn encode_cloudwatch_put_log_events_json(
     out.push_str(",\"logStreamName\":");
     push_json_str(&mut out, log_stream);
     out.push_str(",\"logEvents\":[");
-    for (i, (ts_ms, msg)) in items.iter().enumerate() {
+    for (i, (ts_ms, at)) in cloudwatch_order(logs).into_iter().enumerate() {
         if i > 0 {
             out.push(',');
         }
         let _ = write!(out, "{{\"timestamp\":{ts_ms},\"message\":");
-        push_json_str(&mut out, msg);
+        push_json_str(&mut out, &logs[at].body);
         out.push('}');
     }
     out.push_str("]}");
@@ -2017,8 +2083,9 @@ enum GrpcCheckOutcome {
 }
 
 fn classify_grpc_status_header(raw: Option<&str>, msg: Option<&str>) -> GrpcCheckOutcome {
+    // Every answer has one. Without it the request was cut off on its way.
     let Some(val) = raw.map(str::trim).filter(|s| !s.is_empty()) else {
-        return GrpcCheckOutcome::Ok;
+        return GrpcCheckOutcome::Retryable("no gRPC status in the answer".to_owned());
     };
     let Ok(code) = val.parse::<u32>() else {
         return GrpcCheckOutcome::Permanent(format!("invalid gRPC status '{val}'"));
@@ -2127,7 +2194,7 @@ async fn poll_splunk_hec_ack(
             }
             Ok(Ok(resp)) => {
                 let status = resp.status();
-                let _ = resp.into_body().collect().await;
+                let _ = read_body(resp, MAX_ANSWER_BYTES, call_timeout).await;
                 if status == StatusCode::UNAUTHORIZED || status == StatusCode::FORBIDDEN {
                     return SplunkAckPollResult::AuthFailed(format!(
                         "Splunk HEC ack HTTP {status}"
@@ -2342,12 +2409,23 @@ async fn send_http_destination_batch_with_auth(
                             hdr_msg.as_deref().or(trl_msg),
                         ) {
                             GrpcCheckOutcome::Ok => {
+                                // (a byte that says whether it is compressed, and the length)
+                                let answer = collected.to_bytes();
+                                let message = match answer.first() {
+                                    Some(0) => answer.get(5..).unwrap_or_default(),
+                                    _ => &[],
+                                };
                                 return HttpDeliverOutcome::Delivered {
                                     events: batch.event_count,
                                     bytes: batch.body.len(),
                                     retries: attempt,
                                     ack_timeouts,
                                     ack_config_error: false,
+                                    not_taken: answers::not_taken(
+                                        cfg.kind,
+                                        message,
+                                        batch.event_count,
+                                    ),
                                 };
                             }
                             GrpcCheckOutcome::Permanent(reason) => {
@@ -2479,6 +2557,7 @@ async fn send_http_destination_batch_with_auth(
                                 retries: attempt,
                                 ack_timeouts,
                                 ack_config_error: true,
+                                not_taken: NotTaken::default(),
                             };
                         }
                         SplunkHec200Body::ErrorCode(code) => {
@@ -2510,6 +2589,7 @@ async fn send_http_destination_batch_with_auth(
                                 retries: attempt,
                                 ack_timeouts,
                                 ack_config_error: false,
+                                not_taken: NotTaken::default(),
                             };
                         }
                         SplunkAckPollResult::AuthFailed(reason) => {
@@ -2535,23 +2615,31 @@ async fn send_http_destination_batch_with_auth(
                         }
                     }
                 } else {
-                    let _ = resp.into_body().collect().await;
+                    let rows = batch.event_count;
+                    let not_taken = match read_body(resp, MAX_ANSWER_BYTES, timeout).await {
+                        Some(body) => answers::not_taken(cfg.kind, &body, rows),
+                        None if answers::names_rows(cfg.kind) => {
+                            NotTaken::all(rows, "the answer was cut off")
+                        }
+                        None => NotTaken::default(),
+                    };
                     return HttpDeliverOutcome::Delivered {
-                        events: batch.event_count,
+                        events: rows,
                         bytes: batch.body.len(),
                         retries: attempt,
                         ack_timeouts,
                         ack_config_error: false,
+                        not_taken,
                     };
                 }
             }
             Ok(Ok(resp)) => {
                 let status = resp.status();
-                let _ = resp.into_body().collect().await;
+                let answer = read_body(resp, MAX_ANSWER_BYTES, timeout).await;
                 let class = classify_http_failure_status(status);
                 if class != HttpFailureClass::Retryable || attempt >= max_retries {
                     return HttpDeliverOutcome::Failed {
-                        reason: format!("HTTP {status}"),
+                        reason: answers::refusal(status, answer.as_deref().unwrap_or_default()),
                         retries: attempt,
                         class,
                         ack_timeouts,
@@ -3636,6 +3724,7 @@ mod tests {
                     retries: 0,
                     ack_timeouts: 0,
                     ack_config_error: false,
+                    not_taken: NotTaken::default(),
                 }
             );
         }
@@ -3669,13 +3758,18 @@ mod tests {
             HttpDeliverOutcome::Delivered { retries: 0, .. }
         ));
 
-        // 3. Missing grpc-status treated as success
+        // 3. An answer without a grpc-status is not a success
+        gz_cfg.max_retries = 1;
         gz_cfg
             .extra_headers
             .insert("x-test-mode".to_owned(), "missing_status".to_owned());
         assert!(matches!(
             send_http_destination_batch(&h2_client, &gz_cfg, &gz_batch).await,
-            HttpDeliverOutcome::Delivered { retries: 0, .. }
+            HttpDeliverOutcome::Failed {
+                retries: 1,
+                class: HttpFailureClass::Retryable,
+                ..
+            }
         ));
 
         // 4. Transient grpc-status: 14 (Unavailable) retries and succeeds on retry #1
@@ -5078,6 +5172,7 @@ mod tests {
                 retries: 1,
                 ack_timeouts: 1,
                 ack_config_error: false,
+                not_taken: NotTaken::default(),
             }
         );
         assert_eq!(event_posts.load(Ordering::Relaxed), 2);
@@ -5182,9 +5277,11 @@ mod tests {
                 DestinationKind::Nats => {
                     let item = make_log_item(2, 200, 8 * 1024);
                     let logs = extract_otlp_logs(&item.1);
-                    let chunks = split_nats_logs_within_cap("hallow.events", &logs);
+                    let (chunks, too_large) =
+                        split_nats_logs_within_cap("hallow.events", &logs, 1024 * 1024);
+                    assert!(too_large.is_empty());
                     assert!(chunks.len() >= 2, "nats must split >1MiB batch");
-                    let total_ev: usize = chunks.iter().map(|(n, _)| *n).sum();
+                    let total_ev: usize = chunks.iter().map(|(places, _)| places.len()).sum();
                     assert_eq!(total_ev, logs.len());
                     for (_, wire) in &chunks {
                         assert!(wire.len() <= cap.max_wire_bytes, "nats chunk > 1MiB");

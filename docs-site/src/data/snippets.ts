@@ -17,8 +17,8 @@ export const INSTALL_TABS: InstallTab[] = [
     label: 'Binary',
     lang: 'sh',
     filename: 'Linux (amd64/arm64) · macOS (arm64)',
-    note: 'Downloads the prebuilt single binary (~21 MiB), verifies its SHA-256 checksum, and installs into /usr/local/bin.',
-    code: `curl -fsSL https://raw.githubusercontent.com/surya-koritala/Hallow/main/scripts/install.sh | sh
+    note: 'Downloads the prebuilt single binary (a 13 MB download), verifies its SHA-256 checksum, and installs into /usr/local/bin.',
+    code: `curl -fsSL https://hallow.to/install.sh | sh
 
 # Verify installed binary, crypto provider, and transport backend
 hallow version`,
@@ -30,7 +30,7 @@ hallow version`,
     filename: 'Ubuntu 22.04+ · Debian 12+ (amd64 / arm64)',
     note: 'Installs the signed .deb package with a hardened systemd unit and default /etc/hallow/hallow.toml.',
     code: `ARCH="$(dpkg --print-architecture)"
-VER="0.28.3"
+VER="0.28.4"
 curl -fsSLO "https://github.com/surya-koritala/Hallow/releases/download/v\${VER}/hallow_\${VER}_\${ARCH}.deb"
 sudo dpkg -i "hallow_\${VER}_\${ARCH}.deb"
 hallow version`,
@@ -42,7 +42,7 @@ hallow version`,
     filename: 'RHEL 9 · Rocky 9 · Amazon Linux 2023 (x86_64 / aarch64)',
     note: 'Installs the .rpm package with systemd unit (/usr/lib/systemd/system/hallow.service) and /etc/hallow/hallow.toml.',
     code: `ARCH="$(uname -m)"
-VER="0.28.3"
+VER="0.28.4"
 curl -fsSLO "https://github.com/surya-koritala/Hallow/releases/download/v\${VER}/hallow-\${VER}.\${ARCH}.rpm"
 sudo dnf install -y "./hallow-\${VER}.\${ARCH}.rpm"
 hallow version`,
@@ -61,7 +61,7 @@ hallow version`,
     id: 'docker',
     label: 'Docker',
     lang: 'sh',
-    filename: 'Multi-arch ~35 MB OCI image (amd64 + arm64)',
+    filename: 'OCI image for amd64 and arm64',
     note: 'Zero shell, zero package manager, non-root Distroless container published to GHCR.',
     code: `docker run --rm \\
   -p 4317:4317 -p 4318:4318 -p 9090:9090 \\
@@ -90,7 +90,7 @@ hallow version`,
     label: 'Windows',
     lang: 'powershell',
     filename: 'Windows x86_64 (includes native binary .evtx tailer)',
-    note: 'Native x86_64 release archive with pure-Rust binary .evtx + WEF ingestion.',
+    note: 'Native x86_64 release archive that reads .evtx files and WEF.',
     code: `Invoke-WebRequest \`
   -Uri "https://github.com/surya-koritala/Hallow/releases/latest/download/hallow-windows-amd64.zip" \`
   -OutFile "hallow-windows-amd64.zip"
@@ -305,7 +305,7 @@ database = "observability"
 table = "hallow_logs"
 format = "row_binary"          # "row_binary" (LEB128) or "json_each_row"
 compression = "gzip"           # "none" | "gzip" | "zstd" | "snappy"
-token_env = "CLICKHOUSE_TOKEN" # supports env://, file://, vault://, aws-sm://, aws-kms://, k8s-secret://
+token_env = "CLICKHOUSE_TOKEN" # supports env://, file://, aws-sm://, aws-kms://, k8s-secret://
 concurrency = 8
 queue_capacity = 1024
 max_queue_bytes = 33554432     # 32 MiB integer byte cap isolating slow sinks
@@ -316,7 +316,7 @@ wal_mode = "on_backpressure"   # "off" | "on_backpressure" | "always"
 wal_dir = "/var/lib/hallow/wal-clickhouse" # NEVER use /tmp (tmpfs) in containers
 wal_max_bytes = "4GiB"         # hard disk cap (64KiB..=64GiB)
 wal_segment_bytes = "16MiB"
-wal_sync_mode = "fsync"        # "fsync" (sync_data per append) | "relaxed"
+wal_sync_mode = "fsync"        # "fsync" (survives a crash of the machine) | "relaxed"
 wal_drain_max_bps = 104857600  # 100 MiB/s paced backlog drain (0 = unlimited)
 
 # Lock-free Closed / Open / HalfOpen circuit breaker

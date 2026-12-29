@@ -131,7 +131,7 @@ export const LIVE_E2E_ROWS: LiveE2eRow[] = [
   {
     category: 'Live AWS',
     stack: 'AWS Kinesis Data Streams (us-east-2)',
-    protocol: 'Pure-Rust SigV4 PutRecords sink → GetRecords source',
+    protocol: 'SigV4 PutRecords sink → GetRecords source',
     measured: '500 / 500 unique events round-tripped in 1,020 ms, 0 failures',
   },
   {

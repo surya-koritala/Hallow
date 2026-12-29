@@ -12,8 +12,10 @@
 use crate::config::LogsConfig;
 use crate::destinations::fields::value_text;
 use crate::pipeline::utf8_floor_boundary;
+use crate::sources::MAX_BATCH_BYTES;
 use crate::wire::{
-    LogRecordView, append_len_field, encode_varint, read_len_delimited, read_tag, skip_field,
+    LogRecordView, WIRE_LEN, append_len_field, encode_varint, read_len_delimited, read_tag,
+    skip_field,
 };
 use bytes::Bytes;
 use std::borrow::Cow;
@@ -1296,8 +1298,7 @@ pub struct LogBatchFramer {
     cur_records: Vec<u8>,
     has_group: bool,
     rec_scratch: Vec<u8>,
-    sl_scratch: Vec<u8>,
-    rl_scratch: Vec<u8>,
+    head: Vec<u8>,
 }
 
 impl LogBatchFramer {
@@ -1312,30 +1313,30 @@ impl LogBatchFramer {
             cur_records: Vec::with_capacity(64 * 1024),
             has_group: false,
             rec_scratch: Vec::with_capacity(1024),
-            sl_scratch: Vec::with_capacity(64 * 1024),
-            rl_scratch: Vec::with_capacity(64 * 1024),
+            head: Vec::with_capacity(256),
         }
     }
 
     fn flush_current_group(&mut self) {
-        if !self.has_group || self.cur_records.is_empty() {
-            self.has_group = false;
-            self.cur_records.clear();
-            return;
-        }
-        self.sl_scratch.clear();
-        if !self.cur_scope.is_empty() {
-            append_len_field(1, &self.cur_scope, &mut self.sl_scratch);
-        }
-        self.sl_scratch.extend_from_slice(&self.cur_records);
+        if self.has_group && !self.cur_records.is_empty() {
+            self.head.clear();
+            if !self.cur_resource.is_empty() {
+                append_len_field(1, &self.cur_resource, &mut self.head);
+            }
+            self.rec_scratch.clear();
+            if !self.cur_scope.is_empty() {
+                append_len_field(1, &self.cur_scope, &mut self.rec_scratch);
+            }
+            let scope_len = self.rec_scratch.len() + self.cur_records.len();
+            encode_varint((2u64 << 3) | u64::from(WIRE_LEN), &mut self.head);
+            encode_varint(scope_len as u64, &mut self.head);
 
-        self.rl_scratch.clear();
-        if !self.cur_resource.is_empty() {
-            append_len_field(1, &self.cur_resource, &mut self.rl_scratch);
+            encode_varint((1u64 << 3) | u64::from(WIRE_LEN), &mut self.buf);
+            encode_varint((self.head.len() + scope_len) as u64, &mut self.buf);
+            self.buf.extend_from_slice(&self.head);
+            self.buf.extend_from_slice(&self.rec_scratch);
+            self.buf.extend_from_slice(&self.cur_records);
         }
-        append_len_field(2, &self.sl_scratch, &mut self.rl_scratch);
-        append_len_field(1, &self.rl_scratch, &mut self.buf);
-
         self.cur_records.clear();
         self.has_group = false;
     }
@@ -1378,10 +1379,10 @@ impl LogBatchFramer {
         self.count += 1;
     }
 
-    /// Returns `true` when buffered records hit `max_records`.
+    /// Returns `true` when buffered records hit `max_records` or are large enough without that.
     #[inline]
-    pub const fn should_flush(&self) -> bool {
-        self.count >= self.max_records
+    pub fn should_flush(&self) -> bool {
+        self.count >= self.max_records || self.pending_bytes() >= MAX_BATCH_BYTES
     }
 
     /// Take the exact-sized encoded `ExportLogsServiceRequest` wire bytes while retaining

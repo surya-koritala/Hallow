@@ -133,6 +133,9 @@ const MAX_DIRECT_BATCH_BYTES: usize = 512 * 1024;
 const COMPRESSION_HEADROOM_BYTES: usize = 4096;
 const DEFAULT_OUT_POOL_BUF_BYTES: usize = 256 * 1024;
 const DEFAULT_OUT_POOL_MAX_BUFS: usize = 32;
+/// Batches up to this size are written to a buffer of their own.
+const MAX_OWN_BUF_BYTES: usize = 128 * 1024;
+const MIN_OWN_BUF_BYTES: usize = 4096;
 const DEFAULT_OUT_POOL_MAX_RETAIN: usize = 1024 * 1024;
 
 // ============================================================================
@@ -1118,6 +1121,7 @@ impl DirectLogContext {
         let mut session =
             DirectBatchSession::new_with_pool(state, Some(Arc::clone(&self.pools.output_pool)));
         session.refusable = true;
+        session.expect(size);
         let mut ready = Vec::with_capacity(4);
         let Some((count, finished)) = request.encode_part(state, &mut session, &mut ready) else {
             return HecDirectOutcome::Invalid;
@@ -2202,6 +2206,15 @@ impl Masking<'_> {
         }
     }
 
+    /// Whether an OTLP `AnyValue` is a number that needs no masking.
+    #[inline]
+    fn is_safe(&self, value: &[u8]) -> bool {
+        match &self.with {
+            Some((pii, _)) if self.fields => pii.is_safe_number(value),
+            _ => is_number(value),
+        }
+    }
+
     /// The same for an OTLP `AnyValue`, which stays one.
     #[inline]
     fn any<'a>(&mut self, name: &[u8], value: &'a [u8]) -> Option<Cow<'a, [u8]>> {
@@ -2449,7 +2462,8 @@ impl RowFields {
             for_each_attribute(fields.record, RECORD_ATTRIBUTES, |name, value| {
                 let text = masking.field(name, Value::Any(value));
                 // (what was masked is masked and counted again for the next log)
-                self.record.kept &= is_number(value) || matches!(text, Some(Cow::Borrowed(_)));
+                self.record.kept &=
+                    masking.is_safe(value) || matches!(text, Some(Cow::Borrowed(_)));
                 if let Some(text) = text {
                     form.add(&mut self.record.text, name, &text);
                 }
@@ -2536,8 +2550,11 @@ struct DirectDestBuffer {
     /// The last one is for long names and is emptied after each row.
     middles: [RowMiddle; ROW_MIDDLES + 1],
     buf: Vec<u8>,
+    /// Size of `buf` if it is from the pool.
     tracked_cap: usize,
     output_pool: Option<Arc<BufferPool>>,
+    /// Bytes that the next batch will likely take: those of the last one.
+    expected: usize,
     rows: usize,
     batch_uid: u64,
     resolved_uri: Option<String>,
@@ -2838,6 +2855,7 @@ impl DirectDestBuffer {
                 buf: Vec::new(),
                 tracked_cap: 0,
                 output_pool,
+                expected: 0,
                 rows: 0,
                 batch_uid: 0,
                 resolved_uri: None,
@@ -2850,6 +2868,7 @@ impl DirectDestBuffer {
                 buf: Vec::with_capacity(cap.min(64 * 1024)),
                 tracked_cap: 0,
                 output_pool: None,
+                expected: 0,
                 rows: 0,
                 batch_uid: 0,
                 resolved_uri: None,
@@ -2859,13 +2878,44 @@ impl DirectDestBuffer {
         }
     }
 
-    fn ensure_buf(&mut self, min_cap: usize) {
-        if self.buf.capacity() == 0
+    /// Room for `expected` bytes. Only a large batch gets a buffer from the pool: with thousands of
+    /// connections that send little, one for each would take gigabytes.
+    fn ensure_buf(&mut self, expected: usize) {
+        if self.buf.capacity() > 0 {
+            return;
+        }
+        if expected > MAX_OWN_BUF_BYTES
             && let Some(ref pool) = self.output_pool
         {
-            let (b, tracked) = pool.checkout(min_cap);
-            self.buf = b;
-            self.tracked_cap = tracked;
+            (self.buf, self.tracked_cap) = pool.checkout(expected);
+        } else {
+            self.buf.reserve_exact(expected);
+        }
+    }
+
+    /// The encoded batch. Its buffer goes back to the pool when it is delivered, or now if the
+    /// batch is small, because it may wait for others.
+    fn take_body(&mut self) -> Bytes {
+        let buf = std::mem::take(&mut self.buf);
+        let tracked_cap = std::mem::take(&mut self.tracked_cap);
+        let len = buf.len();
+        self.expected = len;
+        if let Some(pool) = self.output_pool.as_ref().filter(|_| tracked_cap > 0) {
+            if len >= SMALL_BATCH_BYTES {
+                return Bytes::from_owner(PooledOutputBytes {
+                    buf,
+                    len,
+                    tracked_cap,
+                    pool: Arc::clone(pool),
+                });
+            }
+            let body = Bytes::copy_from_slice(&buf);
+            pool.recycle(buf, tracked_cap);
+            body
+        } else if buf.capacity() > 2 * len {
+            Bytes::copy_from_slice(&buf)
+        } else {
+            Bytes::from(buf)
         }
     }
 
@@ -2997,7 +3047,12 @@ impl DirectDestBuffer {
             text => text,
         };
         if self.rows == 0 {
-            self.ensure_buf(target.max_bytes.min(DEFAULT_OUT_POOL_BUF_BYTES));
+            let expected = (self.expected + self.expected / 4).max(MIN_OWN_BUF_BYTES);
+            self.ensure_buf(
+                expected
+                    .min(target.max_bytes)
+                    .min(DEFAULT_OUT_POOL_BUF_BYTES),
+            );
             self.buf.clear();
             if self.batch_uid == 0 {
                 self.batch_uid = next_batch_uid();
@@ -3092,7 +3147,8 @@ impl DirectDestBuffer {
     ) -> Option<ReadyDirectBatch> {
         let len = self.buf.len() + self.otlp.extra();
         let is_full = self.rows >= target.max_rows.min(source_max_rows.max(1));
-        (is_full || len >= target.max_bytes).then(|| self.finish(target))?
+        let max_bytes = target.max_bytes.min(crate::sources::stream_batch_bytes());
+        (is_full || len >= max_bytes).then(|| self.finish(target))?
     }
 
     fn finish(&mut self, target: &DirectDestTarget) -> Option<ReadyDirectBatch> {
@@ -3128,26 +3184,11 @@ impl DirectDestBuffer {
             DirectDestFormat::ClickhouseJsonEachRow | DirectDestFormat::ClickhouseRowBinary
         );
         let is_small = raw_encoded_bytes < SMALL_BATCH_BYTES;
+        let raw = self.take_body();
         let (body, content_encoding) = if is_small && !(needs_compression && is_clickhouse) {
-            // It may wait for others, so it does not keep the large buffer. It is compressed
-            // together with them.
-            let raw = Bytes::copy_from_slice(&self.buf);
-            self.buf.clear();
+            // It is compressed together with the others that it is sent with.
             (raw, None)
-        } else if !needs_compression && let Some(ref pool) = self.output_pool {
-            // Zero-copy transfer of the pooled buffer into Bytes; recycled automatically on Drop.
-            let raw_vec = std::mem::take(&mut self.buf);
-            let tracked = std::mem::take(&mut self.tracked_cap);
-            let owner = PooledOutputBytes {
-                buf: raw_vec,
-                len: raw_encoded_bytes,
-                tracked_cap: tracked,
-                pool: Arc::clone(pool),
-            };
-            (Bytes::from_owner(owner), None)
         } else {
-            let raw = Bytes::copy_from_slice(&self.buf);
-            self.buf.clear();
             compress_outbound(&target.compression, raw)
         };
         let content_type = match target.format {
@@ -3634,6 +3675,13 @@ impl DirectBatchSession {
             folds: None,
             refusable: false,
             is_export_skipped: false,
+        }
+    }
+
+    /// About how many bytes the first batch of each destination will take.
+    fn expect(&mut self, bytes: usize) {
+        for buffer in &mut self.buffers {
+            buffer.expected = bytes;
         }
     }
 
@@ -5662,6 +5710,7 @@ final_route = true
         let attributes = [
             pair(6, b"user \"\n\xff", &text("eve@example.com \\ \u{e9}")),
             pair(6, b"code", &number(3 << 3, &[0xF6, 3])),
+            pair(6, b"card", &card),
             pair(6, b"ratio", &float(0.1)),
             pair(6, b"ok", &number(2 << 3, &[1])),
             pair(6, b"list", &any(5, &list)),

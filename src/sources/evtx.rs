@@ -6,7 +6,8 @@
 //! wire batches with zero `unsafe` code, zero external parser crates, strict bounds
 //! checks, `CRC-32` validation, recursion depth caps, and bounded output allocation.
 
-use crate::sources::{OtlpLogBatchEncoder, SourceMetrics, SourceSink};
+use crate::sources::cloud_streams::{load_string_map_checkpoint, save_string_map_checkpoint};
+use crate::sources::{OtlpLogBatchEncoder, SourceMetrics, SourceSink, StreamStop};
 use flate2::Crc;
 use serde::Deserialize;
 use std::collections::HashMap;
@@ -51,6 +52,8 @@ pub struct EvtxSourceConfig {
     pub max_file_bytes: usize,
     /// Emit existing records on first scan (`true`) or tail only new records (`false`).
     pub read_from_beginning: bool,
+    /// File that remembers how far each `.evtx` file was read, so that a restart continues there.
+    pub checkpoint_path: String,
 }
 
 impl Default for EvtxSourceConfig {
@@ -63,6 +66,7 @@ impl Default for EvtxSourceConfig {
             batch_max_records: 256,
             max_file_bytes: 128 * 1024 * 1024,
             read_from_beginning: true,
+            checkpoint_path: String::new(),
         }
     }
 }
@@ -1205,27 +1209,35 @@ fn discover_evtx_files(paths: &[String]) -> Vec<PathBuf> {
     out
 }
 
-fn flush_evtx_encoder(
+/// Hand the batch over, waiting for room. False when a shutdown came first.
+async fn flush_evtx_encoder(
     enc: &mut OtlpLogBatchEncoder,
+    cfg: &EvtxSourceConfig,
     sink: &Arc<dyn SourceSink>,
     metrics: &Arc<SourceMetrics>,
-) {
-    if let Some((batch, count)) = enc.finish() {
-        let n = u64::try_from(count).unwrap_or(u64::MAX);
-        if sink.send_logs(batch) {
-            metrics.wef_events.fetch_add(n, Ordering::Relaxed);
-        } else {
-            metrics.backpressure_drops.fetch_add(n, Ordering::Relaxed);
-        }
+    stop: &mut StreamStop,
+) -> bool {
+    let Some((batch, count)) = enc.finish() else {
+        return true;
+    };
+    let n = u64::try_from(count).unwrap_or(u64::MAX);
+    let sent = stop.retry(|| sink.send_logs(batch.clone())).await;
+    if sent {
+        metrics.wef_events.fetch_add(n, Ordering::Relaxed);
+    } else if cfg.checkpoint_path.trim().is_empty() {
+        metrics.record_backpressure_drop("evtx", n, "shutdown_timeout");
     }
+    sent
 }
 
-fn poll_evtx_once(
+/// Send what is new in every file. `sent` holds the highest record id sent of each file.
+async fn poll_evtx_once(
     cfg: &EvtxSourceConfig,
-    last_record_ids: &mut HashMap<PathBuf, u64>,
+    sent: &mut HashMap<String, String>,
     enc: &mut OtlpLogBatchEncoder,
     sink: &Arc<dyn SourceSink>,
     metrics: &Arc<SourceMetrics>,
+    stop: &mut StreamStop,
 ) {
     let batch_max = cfg.batch_max_records.max(1);
     let max_bytes =
@@ -1243,44 +1255,43 @@ fn poll_evtx_once(
         let Ok(raw) = std::fs::read(&path) else {
             continue;
         };
-        let Ok(records) = parse_evtx_file_bytes(&raw) else {
+        let Ok(mut records) = parse_evtx_file_bytes(&raw) else {
             metrics.rejected_bad_payload.fetch_add(1, Ordering::Relaxed);
             continue;
         };
+        // A full file is written from its start again, so its chunks are not in order.
+        records.sort_unstable_by_key(|r| r.record_id);
+        let newest = records.last().map(|r| r.record_id);
 
-        let Some(&last_seen) = last_record_ids.get(&path) else {
-            let max_id = records.iter().map(|r| r.record_id).max().unwrap_or(0);
-            if !cfg.read_from_beginning {
-                last_record_ids.insert(path, max_id);
-                continue;
-            }
-            let fp = path.to_string_lossy();
-            for rec in &records {
-                encode_evtx_record(rec, &cfg.default_service, Some(&fp), enc);
-                if enc.len() >= batch_max {
-                    flush_evtx_encoder(enc, sink, metrics);
-                }
-            }
-            last_record_ids.insert(path, max_id);
-            continue;
+        let file = path.to_string_lossy().into_owned();
+        let before = sent.get(&file).and_then(|id| id.parse::<u64>().ok());
+        let mut done = match before {
+            // Windows counts from 1 again after a log was cleared.
+            Some(id) if newest.is_some_and(|n| n < id) => 0,
+            Some(id) => id,
+            None if cfg.read_from_beginning => 0,
+            None => newest.unwrap_or(0),
         };
-
-        let fp = path.to_string_lossy();
-        let mut newest = last_seen;
-        for rec in &records {
-            if rec.record_id > last_seen {
-                encode_evtx_record(rec, &cfg.default_service, Some(&fp), enc);
-                newest = newest.max(rec.record_id);
-                if enc.len() >= batch_max {
-                    flush_evtx_encoder(enc, sink, metrics);
+        let start = records.partition_point(|r| r.record_id <= done);
+        let mut stopped = false;
+        for (i, rec) in records[start..].iter().enumerate() {
+            encode_evtx_record(rec, &cfg.default_service, Some(&file), enc);
+            if enc.is_full(batch_max) || start + i + 1 == records.len() {
+                if !flush_evtx_encoder(enc, cfg, sink, metrics, stop).await {
+                    stopped = true;
+                    break;
                 }
+                done = rec.record_id;
             }
         }
-        if newest > last_seen {
-            last_record_ids.insert(path, newest);
+        if before != Some(done) {
+            sent.insert(file, done.to_string());
+            save_string_map_checkpoint(&cfg.checkpoint_path, sent);
+        }
+        if stopped {
+            return;
         }
     }
-    flush_evtx_encoder(enc, sink, metrics);
 }
 
 /// Spawn the continuous binary Windows Event Log (`.evtx`) file and directory tailer.
@@ -1310,11 +1321,12 @@ pub fn spawn_evtx_source(
     let cfg_owned = cfg.clone();
     let task = tokio::spawn(async move {
         let poll_dur = Duration::from_millis(cfg_owned.poll_interval_ms.clamp(50, 60_000));
-        let mut last_record_ids: HashMap<PathBuf, u64> = HashMap::new();
+        let mut sent = load_string_map_checkpoint(&cfg_owned.checkpoint_path);
         let mut enc = OtlpLogBatchEncoder::new("hallow.evtx");
+        let mut stop = StreamStop::new(&shutdown_rx);
 
         while !*shutdown_rx.borrow() {
-            poll_evtx_once(&cfg_owned, &mut last_record_ids, &mut enc, &sink, &metrics);
+            poll_evtx_once(&cfg_owned, &mut sent, &mut enc, &sink, &metrics, &mut stop).await;
             tokio::select! {
                 _ = shutdown_rx.changed() => break,
                 () = tokio::time::sleep(poll_dur) => {}
@@ -2288,6 +2300,7 @@ mod tests {
             batch_max_records: 1,
             max_file_bytes: 16 * 1024 * 1024,
             read_from_beginning: true,
+            checkpoint_path: String::new(),
         };
         let handle = spawn_evtx_source(
             &cfg,
@@ -2335,7 +2348,7 @@ mod tests {
         }
         assert_eq!(metrics.wef_events.load(Ordering::Relaxed), 2);
 
-        // Verify backpressure drop & corrupt file rejection counters
+        // While the queue is full the record waits, and a corrupt file is counted
         sink.reject.store(true, Ordering::Relaxed);
         let mut c3 = ChunkBuilder::new();
         let _ = c3.add_templated_event(
@@ -2361,14 +2374,23 @@ mod tests {
         std::fs::write(&corrupt_path, vec![0xFFu8; EVTX_FILE_HEADER_SIZE]).unwrap();
 
         let deadline3 = tokio::time::Instant::now() + Duration::from_secs(3);
-        while (metrics.backpressure_drops.load(Ordering::Relaxed) < 1
-            || metrics.rejected_bad_payload.load(Ordering::Relaxed) < 1)
+        while metrics.rejected_bad_payload.load(Ordering::Relaxed) < 1
             && tokio::time::Instant::now() < deadline3
         {
             tokio::time::sleep(Duration::from_millis(20)).await;
         }
-        assert!(metrics.backpressure_drops.load(Ordering::Relaxed) >= 1);
         assert!(metrics.rejected_bad_payload.load(Ordering::Relaxed) >= 1);
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        assert_eq!(metrics.wef_events.load(Ordering::Relaxed), 2);
+        sink.reject.store(false, Ordering::Relaxed);
+        let deadline3 = tokio::time::Instant::now() + Duration::from_secs(3);
+        while metrics.wef_events.load(Ordering::Relaxed) < 3
+            && tokio::time::Instant::now() < deadline3
+        {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        assert_eq!(metrics.wef_events.load(Ordering::Relaxed), 3);
+        assert_eq!(metrics.backpressure_drops.load(Ordering::Relaxed), 0);
 
         let _ = tx.send(true);
         handle.join().await;
@@ -2425,6 +2447,97 @@ mod tests {
 
         let _ = tx2.send(true);
         h2.join().await;
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// One chunk per record id, in the given order.
+    fn security_log(ids: &[u64]) -> Vec<u8> {
+        let chunks: Vec<Vec<u8>> = ids
+            .iter()
+            .map(|&id| {
+                let mut chunk = ChunkBuilder::new();
+                let _ = chunk.add_templated_event(
+                    id,
+                    FILETIME_UNIX_EPOCH_TICKS + (1_736_944_496 + id) * 10_000_000,
+                    None,
+                    "WinEvent",
+                    None,
+                    4624,
+                    4,
+                    "Security",
+                    "WIN-01",
+                    None,
+                    &[("Number", &format!("n{id}n"))],
+                );
+                chunk.finish()
+            })
+            .collect();
+        build_test_evtx_bytes(&chunks)
+    }
+
+    /// Run the source until `done` holds, stop it, and return the record numbers it sent.
+    async fn evtx_run(
+        cfg: &EvtxSourceConfig,
+        reject: bool,
+        done: impl Fn(&CaptureSink) -> bool,
+    ) -> Vec<u64> {
+        let sink = CaptureSink::new();
+        sink.reject.store(reject, Ordering::Relaxed);
+        let (tx, rx) = watch::channel(false);
+        let source = spawn_evtx_source(
+            cfg,
+            Arc::clone(&sink) as Arc<dyn SourceSink>,
+            Arc::new(SourceMetrics::default()),
+            rx,
+        )
+        .unwrap();
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(3);
+        while !done(&sink) && tokio::time::Instant::now() < deadline {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        tokio::time::sleep(Duration::from_millis(150)).await;
+        let _ = tx.send(true);
+        source.join().await;
+        let mut ids = Vec::new();
+        for batch in sink.logs.lock().unwrap().iter() {
+            scan_export_logs_request(batch, |rec| {
+                let body = String::from_utf8_lossy(rec.body);
+                let number = body.split('n').find_map(|part| part.parse().ok());
+                ids.push(number.unwrap());
+            })
+            .unwrap();
+        }
+        ids
+    }
+
+    #[tokio::test]
+    async fn evtx_continues_after_a_restart_and_after_the_log_was_cleared() {
+        let dir = std::env::temp_dir().join(format!("hallow-evtx-restart-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let log = dir.join("Security.evtx");
+        let cfg = EvtxSourceConfig {
+            enabled: true,
+            paths: vec![log.to_string_lossy().into_owned()],
+            poll_interval_ms: 50,
+            batch_max_records: 1,
+            checkpoint_path: dir.join("evtx.json").to_string_lossy().into_owned(),
+            ..Default::default()
+        };
+        let has = |n: usize| move |sink: &CaptureSink| sink.logs.lock().unwrap().len() >= n;
+
+        // A full file continues at its start, so the oldest records can come last.
+        std::fs::write(&log, security_log(&[3, 4, 1, 2])).unwrap();
+        assert_eq!(evtx_run(&cfg, false, has(4)).await, [1, 2, 3, 4]);
+
+        // Not handed over before the shutdown, so it is read again.
+        std::fs::write(&log, security_log(&[3, 4, 5])).unwrap();
+        assert!(evtx_run(&cfg, true, |_| true).await.is_empty());
+        std::fs::write(&log, security_log(&[3, 4, 5, 6])).unwrap();
+        assert_eq!(evtx_run(&cfg, false, has(2)).await, [5, 6]);
+
+        std::fs::write(&log, security_log(&[1, 2])).unwrap();
+        assert_eq!(evtx_run(&cfg, false, has(2)).await, [1, 2]);
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

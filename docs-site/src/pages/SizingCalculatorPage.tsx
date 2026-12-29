@@ -568,7 +568,7 @@ export function SizingCalculatorPage() {
                   />
                   <div>
                     <span class="toggle-title">Cold Zstd Parquet Archival</span>
-                    <span class="toggle-desc">100% lossless archival to S3/GCS/Azure (~34.5× compression)</span>
+                    <span class="toggle-desc">Raw telemetry archived to S3/GCS/Azure (~34.5× compression)</span>
                   </div>
                 </label>
                 <label class="toggle-row">

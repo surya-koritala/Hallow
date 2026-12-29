@@ -1,38 +1,43 @@
 //! Pure-safe streaming pull sources (`#![forbid(unsafe_code)]`, 0 C deps, 0 new crates):
 //!
-//! 1. **Native Pure-Rust Kafka / Redpanda Consumer:** Direct Kafka TCP/TLS binary wire client
-//!    (`SaslHandshake`, `SaslAuthenticate` PLAIN, `Metadata`, `ListOffsets`, `Fetch v4`,
-//!    `OffsetCommit v2`) + `RecordBatch v2` decoder supporting uncompressed, `gzip`, and `zstd`
-//!    record batches with zigzag varints.
+//! 1. **Native Pure-Rust Kafka / Redpanda Consumer:** reads the partitions of its topics from their
+//!    leaders, as a member of a consumer group ([`crate::kafka`]) + `RecordBatch v2` decoder
+//!    supporting uncompressed, `gzip`, `snappy`, `lz4` and `zstd` record batches.
 //! 2. **AWS S3 + SQS Puller:** Pure-Rust AWS `SigV4` (`ring` HMAC-SHA256) SQS `ReceiveMessage` /
 //!    `DeleteMessage` + `object_store` (`s3://` or `file://`) fetch + bounded gzip decompression +
 //!    native **`CloudTrail` JSON**, **VPC Flow Logs**, **ALB / `GuardDuty`**, and **NDJSON** decoders.
 
-use crate::config::ClientTlsConfig;
+use crate::config::{ClientTlsConfig, LogLevel};
+use crate::kafka::{self, Code, EARLIEST, Failure, LATEST, Link, Partition, Seat, Topic};
+use crate::obslog::RateLimitedLog;
 use crate::sources::{
-    OtlpLogBatchEncoder, SourceMetrics, SourceSink, decompress_http_body, mini_json, resolve_secret,
+    API_TIMEOUT, OtlpLogBatchEncoder, SourceMetrics, SourceSink, decompress_http_body, mini_json,
+    resolve_secret, wire_protocols::lz4_decompress,
 };
+use crate::tls::read_body;
 use bytes::Bytes;
 use http::{Method, Request};
-use http_body_util::{BodyExt, Full};
+use http_body_util::Full;
 use object_store::aws::AmazonS3Builder;
 use object_store::local::LocalFileSystem;
 use object_store::path::Path as ObjPath;
 use object_store::{ObjectStore, ObjectStoreExt};
 use ring::{digest, hmac};
 use serde::Deserialize;
-use std::collections::{BTreeMap, HashMap};
+use std::borrow::Cow;
+use std::collections::{BTreeMap, HashSet, VecDeque};
 use std::fmt::Write as _;
 use std::path::Path;
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
-use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
-use tokio::net::TcpStream;
 use tokio::sync::watch;
-use tokio::task::JoinHandle;
+use tokio::task::{JoinHandle, JoinSet};
+use tokio::time::{Instant, MissedTickBehavior, timeout};
 
-const MAX_KAFKA_FRAME: usize = 32 * 1024 * 1024;
+/// The most that one record batch may take without its compression.
+const MAX_KAFKA_BATCH_BYTES: usize = 128 * 1024 * 1024;
+const MAX_SQS_RESPONSE_BYTES: usize = 16 * 1024 * 1024;
 const MAX_S3_OBJECT_BYTES: usize = 64 * 1024 * 1024;
 
 // ============================================================================
@@ -136,74 +141,6 @@ impl KafkaSourceHandle {
     }
 }
 
-trait KafkaIo: AsyncRead + AsyncWrite + Unpin + Send {}
-impl<T: AsyncRead + AsyncWrite + Unpin + Send> KafkaIo for T {}
-
-fn kafka_push_str(buf: &mut Vec<u8>, s: &str) {
-    let len = i16::try_from(s.len()).unwrap_or(i16::MAX);
-    buf.extend_from_slice(&len.to_be_bytes());
-    buf.extend_from_slice(s.as_bytes());
-}
-
-#[cfg(test)]
-fn kafka_push_bytes(buf: &mut Vec<u8>, b: &[u8]) {
-    let len = i32::try_from(b.len()).unwrap_or(i32::MAX);
-    buf.extend_from_slice(&len.to_be_bytes());
-    buf.extend_from_slice(b);
-}
-
-fn kafka_build_request(
-    api_key: i16,
-    api_version: i16,
-    corr_id: i32,
-    client_id: &str,
-    body: &[u8],
-) -> Vec<u8> {
-    let mut frame = Vec::with_capacity(14 + client_id.len() + body.len());
-    frame.extend_from_slice(&0i32.to_be_bytes()); // placeholder length
-    frame.extend_from_slice(&api_key.to_be_bytes());
-    frame.extend_from_slice(&api_version.to_be_bytes());
-    frame.extend_from_slice(&corr_id.to_be_bytes());
-    kafka_push_str(&mut frame, client_id);
-    frame.extend_from_slice(body);
-    let payload_len = i32::try_from(frame.len() - 4).unwrap_or(0);
-    frame[0..4].copy_from_slice(&payload_len.to_be_bytes());
-    frame
-}
-
-async fn kafka_rpc<S: KafkaIo + ?Sized>(
-    stream: &mut S,
-    api_key: i16,
-    api_version: i16,
-    corr_id: i32,
-    client_id: &str,
-    body: &[u8],
-) -> std::io::Result<Vec<u8>> {
-    let req = kafka_build_request(api_key, api_version, corr_id, client_id, body);
-    stream.write_all(&req).await?;
-    let mut len_buf = [0u8; 4];
-    stream.read_exact(&mut len_buf).await?;
-    let len = usize::try_from(i32::from_be_bytes(len_buf)).map_err(|_| {
-        std::io::Error::new(std::io::ErrorKind::InvalidData, "negative kafka frame len")
-    })?;
-    if !(4..=MAX_KAFKA_FRAME).contains(&len) {
-        return Err(std::io::Error::new(
-            std::io::ErrorKind::InvalidData,
-            "invalid kafka response size",
-        ));
-    }
-    let mut resp = vec![0u8; len];
-    stream.read_exact(&mut resp).await?;
-    let got_corr = i32::from_be_bytes([resp[0], resp[1], resp[2], resp[3]]);
-    if got_corr != corr_id {
-        return Err(std::io::Error::new(
-            std::io::ErrorKind::InvalidData,
-            "kafka correlation id mismatch",
-        ));
-    }
-    Ok(resp[4..].to_vec())
-}
-
 fn read_be_i16(buf: &[u8], pos: &mut usize) -> Option<i16> {
     let s = buf.get(*pos..pos.checked_add(2)?)?;
     *pos += 2;
@@ -224,17 +161,6 @@ fn read_be_i64(buf: &[u8], pos: &mut usize) -> Option<i64> {
     ]))
 }
 
-fn read_kafka_str<'a>(buf: &'a [u8], pos: &mut usize) -> Option<&'a str> {
-    let len = read_be_i16(buf, pos)?;
-    if len < 0 {
-        return Some("");
-    }
-    let n = usize::try_from(len).ok()?;
-    let s = buf.get(*pos..pos.checked_add(n)?)?;
-    *pos += n;
-    std::str::from_utf8(s).ok()
-}
-
 fn read_zigzag_varint(buf: &[u8], pos: &mut usize) -> Option<i64> {
     let mut raw = 0u64;
     let mut shift = 0u32;
@@ -251,11 +177,11 @@ fn read_zigzag_varint(buf: &[u8], pos: &mut usize) -> Option<i64> {
     None
 }
 
-struct RawKafkaRecord {
+struct KafkaRecord<'a> {
     offset: i64,
     ts_ns: u64,
-    key: Vec<u8>,
-    val: Vec<u8>,
+    key: &'a [u8],
+    val: &'a [u8],
 }
 
 const XERIAL_SNAPPY_MAGIC: &[u8; 8] = b"\x82SNAPPY\x00";
@@ -290,180 +216,153 @@ fn decompress_kafka_snappy(raw: &[u8], max_out: usize) -> Result<Vec<u8>, &'stat
     crate::sources::wire_protocols::snappy_decompress(raw, max_out)
 }
 
-#[allow(clippy::too_many_lines)]
-fn extract_kafka_batch_records(records_bytes: &[u8]) -> (Vec<RawKafkaRecord>, Option<i64>) {
-    let mut pos = 0usize;
-    let mut out = Vec::new();
-    let mut max_offset: Option<i64> = None;
+/// A record batch without what only matters to the brokers.
+struct KafkaBatch<'a> {
+    base_offset: i64,
+    /// The offset after the last record.
+    next_offset: i64,
+    codec: i16,
+    /// It marks the end of a transaction and has no logs.
+    is_control: bool,
+    base_ts_ms: i64,
+    count: i32,
+    records: &'a [u8],
+}
 
-    while pos + 61 <= records_bytes.len() {
-        let mut p = pos;
-        let Some(base_offset) = read_be_i64(records_bytes, &mut p) else {
-            break;
-        };
-        let Some(batch_len) = read_be_i32(records_bytes, &mut p) else {
-            break;
-        };
-        let Ok(batch_len_u) = usize::try_from(batch_len) else {
-            break;
-        };
-        let batch_end = pos.saturating_add(12).saturating_add(batch_len_u);
-        if batch_len_u < 49 || batch_end > records_bytes.len() {
-            break;
-        }
-        let _leader_epoch = read_be_i32(records_bytes, &mut p);
-        let magic = records_bytes[p];
-        p += 1;
-        if magic != 2 {
-            pos = batch_end;
-            continue;
-        }
-        let _crc = read_be_i32(records_bytes, &mut p);
-        let Some(attributes) = read_be_i16(records_bytes, &mut p) else {
-            break;
-        };
-        let Some(last_offset_delta) = read_be_i32(records_bytes, &mut p) else {
-            break;
-        };
-        let Some(base_ts_ms) = read_be_i64(records_bytes, &mut p) else {
-            break;
-        };
-        let _max_ts_ms = read_be_i64(records_bytes, &mut p);
-        let _prod_id = read_be_i64(records_bytes, &mut p);
-        let _prod_epoch = read_be_i16(records_bytes, &mut p);
-        let _base_seq = read_be_i32(records_bytes, &mut p);
-        let Some(rec_count) = read_be_i32(records_bytes, &mut p) else {
-            break;
-        };
+/// Take the first record batch from `batches`. (The last one of an answer may be cut off.)
+/// `Err` has the offset after a batch in a format from before Kafka 0.11.
+fn take_kafka_batch<'a>(batches: &mut &'a [u8]) -> Option<Result<KafkaBatch<'a>, i64>> {
+    let mut p = 0;
+    let base_offset = read_be_i64(batches, &mut p)?;
+    let len = usize::try_from(read_be_i32(batches, &mut p)?).ok()?;
+    let (whole, rest) = batches.split_at_checked(p.checked_add(len)?)?;
+    let _leader_epoch = read_be_i32(whole, &mut p)?;
+    let magic = *whole.get(p)?;
+    *batches = rest;
+    if magic != 2 {
+        return Some(Err(base_offset.saturating_add(1)));
+    }
+    p += 1;
+    let _crc = read_be_i32(whole, &mut p)?;
+    let attributes = read_be_i16(whole, &mut p)?;
+    let last_delta = read_be_i32(whole, &mut p)?;
+    let base_ts_ms = read_be_i64(whole, &mut p)?;
+    p += 8 + 8 + 2 + 4; // (last timestamp, producer id, its epoch, first sequence number)
+    let count = read_be_i32(whole, &mut p)?;
+    Some(Ok(KafkaBatch {
+        base_offset,
+        next_offset: base_offset
+            .saturating_add(i64::from(last_delta))
+            .saturating_add(1),
+        codec: attributes & 0x07,
+        is_control: attributes & 0x20 != 0,
+        base_ts_ms,
+        count,
+        records: &whole[p..],
+    }))
+}
 
-        let raw_recs = &records_bytes[p..batch_end];
-        pos = batch_end;
-
-        let decomp_buf;
-        let recs_slice = match attributes & 0x07 {
-            0 => raw_recs,
-            1 => match decompress_http_body("gzip", raw_recs, MAX_KAFKA_FRAME) {
-                Ok(b) => {
-                    decomp_buf = b;
-                    decomp_buf.as_slice()
-                }
-                Err(_) => continue,
-            },
-            2 => match decompress_kafka_snappy(raw_recs, MAX_KAFKA_FRAME) {
-                Ok(b) => {
-                    decomp_buf = b;
-                    decomp_buf.as_slice()
-                }
-                Err(_) => continue,
-            },
-            4 => match decompress_http_body("zstd", raw_recs, MAX_KAFKA_FRAME) {
-                Ok(b) => {
-                    decomp_buf = b;
-                    decomp_buf.as_slice()
-                }
-                Err(_) => continue,
-            },
-            _ => continue,
+impl KafkaBatch<'_> {
+    fn decompressed(&self) -> Option<Cow<'_, [u8]>> {
+        let max = MAX_KAFKA_BATCH_BYTES;
+        let records = match self.codec {
+            0 => return Some(Cow::Borrowed(self.records)),
+            1 => decompress_http_body("gzip", self.records, max).ok()?,
+            2 => decompress_kafka_snappy(self.records, max).ok()?,
+            3 => lz4_decompress(self.records, max).ok()?,
+            4 => decompress_http_body("zstd", self.records, max).ok()?,
+            _ => return None,
         };
+        Some(Cow::Owned(records))
+    }
 
-        let mut rp = 0usize;
-        let expected = usize::try_from(rec_count).unwrap_or(0);
-        for _ in 0..expected {
-            let Some(rec_len) = read_zigzag_varint(recs_slice, &mut rp) else {
-                break;
+    /// `None` when some of the records cannot be read.
+    fn visit(&self, visit: &mut impl FnMut(&KafkaRecord<'_>)) -> Option<()> {
+        let records = self.decompressed()?;
+        let mut p = 0;
+        for _ in 0..self.count {
+            let len = usize::try_from(read_zigzag_varint(&records, &mut p)?).ok()?;
+            let end = p.checked_add(len)?;
+            let record = records.get(p..end)?;
+            p = end;
+            let mut r = 1; // (no attributes are in use)
+            let ts_delta = read_zigzag_varint(record, &mut r)?;
+            let offset_delta = read_zigzag_varint(record, &mut r)?;
+            let mut bytes = || {
+                let len = usize::try_from(read_zigzag_varint(record, &mut r)?).unwrap_or(0);
+                let end = r.checked_add(len)?;
+                let bytes = record.get(r..end)?;
+                r = end;
+                Some(bytes)
             };
-            let Ok(rec_len_u) = usize::try_from(rec_len) else {
-                break;
-            };
-            let Some(rec_end) = rp.checked_add(rec_len_u).filter(|&e| e <= recs_slice.len()) else {
-                break;
-            };
-            let mut r = rp;
-            rp = rec_end;
-
-            if r >= rec_end {
-                continue;
-            }
-            r += 1; // record attributes byte
-            let Some(ts_delta) = read_zigzag_varint(recs_slice, &mut r) else {
-                continue;
-            };
-            let Some(off_delta) = read_zigzag_varint(recs_slice, &mut r) else {
-                continue;
-            };
-            let Some(key_len) = read_zigzag_varint(recs_slice, &mut r) else {
-                continue;
-            };
-            let key_bytes: &[u8] = if key_len >= 0 {
-                let kl = usize::try_from(key_len).unwrap_or(0);
-                let Some(kb) = recs_slice.get(r..r.saturating_add(kl)) else {
-                    continue;
-                };
-                r += kl;
-                kb
-            } else {
-                b""
-            };
-            let Some(val_len) = read_zigzag_varint(recs_slice, &mut r) else {
-                continue;
-            };
-            let val_bytes: &[u8] = if val_len >= 0 {
-                let vl = usize::try_from(val_len).unwrap_or(0);
-                let Some(vb) = recs_slice.get(r..r.saturating_add(vl)) else {
-                    continue;
-                };
-                vb
-            } else {
-                b""
-            };
-            let offset = base_offset.saturating_add(off_delta);
-            let ts_ns = u64::try_from(base_ts_ms.saturating_add(ts_delta))
-                .unwrap_or(0)
-                .saturating_mul(1_000_000);
-            out.push(RawKafkaRecord {
-                offset,
-                ts_ns,
-                key: key_bytes.to_vec(),
-                val: val_bytes.to_vec(),
+            let (key, val) = (bytes()?, bytes()?);
+            visit(&KafkaRecord {
+                offset: self.base_offset.saturating_add(offset_delta),
+                ts_ns: u64::try_from(self.base_ts_ms.saturating_add(ts_delta))
+                    .unwrap_or(0)
+                    .saturating_mul(1_000_000),
+                key,
+                val,
             });
-            let next_off = offset.saturating_add(1);
-            max_offset = Some(max_offset.map_or(next_off, |m| m.max(next_off)));
         }
-
-        let batch_next = base_offset
-            .saturating_add(i64::from(last_offset_delta))
-            .saturating_add(1);
-        max_offset = Some(max_offset.map_or(batch_next, |m| m.max(batch_next)));
+        Some(())
     }
-
-    (out, max_offset)
 }
 
-fn push_kafka_otlp_record(
-    svc: &str,
-    topic: &str,
-    part_str: &str,
-    rec: &RawKafkaRecord,
-    body: &[u8],
-    enc: &mut OtlpLogBatchEncoder,
-) {
-    let off_str = rec.offset.to_string();
-    let mut attrs: [(&[u8], &[u8]); 4] = [
-        (b"kafka.topic", topic.as_bytes()),
-        (b"kafka.partition", part_str.as_bytes()),
-        (b"kafka.offset", off_str.as_bytes()),
-        (b"", b""),
-    ];
-    let mut alen = 3usize;
-    if !rec.key.is_empty() {
-        attrs[3] = (b"kafka.key", &rec.key);
-        alen = 4;
+/// Show each record of `batches`. Returns the offset after them, and how many batches had records
+/// that cannot be read.
+fn scan_kafka_records(
+    mut batches: &[u8],
+    mut visit: impl FnMut(&KafkaRecord<'_>),
+) -> (Option<i64>, u64) {
+    let mut next = None;
+    let mut unreadable = 0;
+    while let Some(batch) = take_kafka_batch(&mut batches) {
+        let (after, read) = match batch {
+            Ok(batch) if batch.is_control => (batch.next_offset, Some(())),
+            Ok(batch) => (batch.next_offset, batch.visit(&mut visit)),
+            Err(after) => (after, None),
+        };
+        unreadable += u64::from(read.is_none());
+        next = next.max(Some(after));
     }
-    enc.push_record(svc.as_bytes(), rec.ts_ns, 9, b"INFO", body, &attrs[..alen]);
+    (next, unreadable)
 }
 
-/// Decode one or more Kafka `RecordBatch v2` frames from `records_bytes`, supporting
-/// uncompressed (`0`), `gzip` (`1`), and `zstd` (`4`) record compression.
+/// Where a log came from, as its attributes say it.
+struct KafkaOrigin<'a> {
+    service: &'a str,
+    topic: &'a str,
+    partition: String,
+}
+
+impl<'a> KafkaOrigin<'a> {
+    fn new(topic: &'a str, partition: i32, default_service: &'a str) -> Self {
+        Self {
+            service: if topic.is_empty() {
+                default_service
+            } else {
+                topic
+            },
+            topic,
+            partition: partition.to_string(),
+        }
+    }
+
+    fn push(&self, rec: &KafkaRecord<'_>, body: &[u8], enc: &mut OtlpLogBatchEncoder) {
+        let offset = rec.offset.to_string();
+        let attrs: [(&[u8], &[u8]); 4] = [
+            (b"kafka.topic", self.topic.as_bytes()),
+            (b"kafka.partition", self.partition.as_bytes()),
+            (b"kafka.offset", offset.as_bytes()),
+            (b"kafka.key", rec.key),
+        ];
+        let attrs = &attrs[..if rec.key.is_empty() { 3 } else { 4 }];
+        enc.push_record(self.service.as_bytes(), rec.ts_ns, 9, b"INFO", body, attrs);
+    }
+}
+
+/// Decode one or more Kafka `RecordBatch v2` frames from `records_bytes`.
 /// Returns `(records_decoded, next_offset)`.
 pub fn decode_kafka_record_batches(
     records_bytes: &[u8],
@@ -472,319 +371,30 @@ pub fn decode_kafka_record_batches(
     default_service: &str,
     enc: &mut OtlpLogBatchEncoder,
 ) -> (usize, Option<i64>) {
-    let svc = if topic.is_empty() {
-        default_service
-    } else {
-        topic
-    };
-    let part_str = partition.to_string();
-    let (records, max_offset) = extract_kafka_batch_records(records_bytes);
-    for rec in &records {
-        push_kafka_otlp_record(svc, topic, &part_str, rec, &rec.val, enc);
-    }
-    (records.len(), max_offset)
+    let origin = KafkaOrigin::new(topic, partition, default_service);
+    let mut count = 0;
+    let (next, _) = scan_kafka_records(records_bytes, |rec| {
+        origin.push(rec, rec.val, enc);
+        count += 1;
+    });
+    (count, next)
 }
 
-/// Decode one or more Kafka `RecordBatch v2` frames, additionally resolving Confluent
-/// Schema Registry Avro payloads (`0x00` + 4-byte schema ID) into JSON when `registry` is set.
-pub async fn decode_kafka_record_batches_with_registry(
-    records_bytes: &[u8],
-    topic: &str,
-    partition: i32,
-    default_service: &str,
-    registry: Option<&crate::avro::SchemaRegistryCache>,
-    metrics: Option<&SourceMetrics>,
-    enc: &mut OtlpLogBatchEncoder,
-) -> (usize, Option<i64>) {
-    let Some(reg) = registry else {
-        return decode_kafka_record_batches(records_bytes, topic, partition, default_service, enc);
-    };
-    let svc = if topic.is_empty() {
-        default_service
-    } else {
-        topic
-    };
-    let part_str = partition.to_string();
-    let (records, max_offset) = extract_kafka_batch_records(records_bytes);
-    for rec in &records {
-        let decoded_json: Option<String> = if let Some((schema_id, avro_body)) =
-            crate::avro::parse_confluent_wire_header(&rec.val)
-        {
-            if let Ok(schema) = reg.fetch_schema(schema_id).await {
-                if let Ok(json) = schema.decode_to_json(avro_body) {
-                    Some(json)
-                } else {
-                    if let Some(m) = metrics {
-                        m.rejected_bad_payload.fetch_add(1, Ordering::Relaxed);
-                    }
-                    None
-                }
-            } else {
-                if let Some(m) = metrics {
-                    m.rejected_bad_payload.fetch_add(1, Ordering::Relaxed);
-                }
-                None
-            }
-        } else {
-            None
-        };
-        let final_body = decoded_json
-            .as_deref()
-            .map_or(rec.val.as_slice(), str::as_bytes);
-        push_kafka_otlp_record(svc, topic, &part_str, rec, final_body, enc);
-    }
-    (records.len(), max_offset)
-}
-
-fn parse_kafka_metadata_partitions(resp: &[u8], p: &mut usize, topic_err: i16) -> Option<Vec<i32>> {
-    let parts_n = read_be_i32(resp, p)?;
-    if parts_n < 0 {
-        return None;
-    }
-    let mut parts = Vec::new();
-    for _ in 0..parts_n {
-        let perr = read_be_i16(resp, p)?;
-        let pid = read_be_i32(resp, p)?;
-        let _leader = read_be_i32(resp, p)?;
-        let rep_n = read_be_i32(resp, p)?;
-        if rep_n < 0 {
-            return None;
-        }
-        for _ in 0..rep_n {
-            let _ = read_be_i32(resp, p)?;
-        }
-        let isr_n = read_be_i32(resp, p)?;
-        if isr_n < 0 {
-            return None;
-        }
-        for _ in 0..isr_n {
-            let _ = read_be_i32(resp, p)?;
-        }
-        if topic_err == 0 && perr == 0 {
-            parts.push(pid);
-        }
-    }
-    Some(parts)
-}
-
-/// Parse a Kafka Metadata v1 response body (after the 4-byte correlation ID)
-/// into `(topic_name, healthy_partition_ids)` entries without unbounded loops.
-pub fn parse_kafka_metadata_response(resp: &[u8]) -> Vec<(String, Vec<i32>)> {
-    let mut p = 0usize;
-    let Some(brokers_n) = read_be_i32(resp, &mut p) else {
-        return Vec::new();
-    };
-    if brokers_n < 0 {
-        return Vec::new();
-    }
-    for _ in 0..brokers_n {
-        if read_be_i32(resp, &mut p).is_none()
-            || read_kafka_str(resp, &mut p).is_none()
-            || read_be_i32(resp, &mut p).is_none()
-            || read_kafka_str(resp, &mut p).is_none()
-        {
-            return Vec::new();
-        }
-    }
-    if read_be_i32(resp, &mut p).is_none() {
-        return Vec::new();
-    }
-    let Some(topics_n) = read_be_i32(resp, &mut p) else {
-        return Vec::new();
-    };
-    if topics_n < 0 {
-        return Vec::new();
-    }
-    let mut out = Vec::new();
-    for _ in 0..topics_n {
-        let Some(err) = read_be_i16(resp, &mut p) else {
-            break;
-        };
-        let Some(name_str) = read_kafka_str(resp, &mut p) else {
-            break;
-        };
-        let name = name_str.to_owned();
-        if resp.get(p).is_none() {
-            break;
-        }
-        p += 1; // is_internal
-        let Some(parts) = parse_kafka_metadata_partitions(resp, &mut p, err) else {
-            break;
-        };
-        if !parts.is_empty() {
-            out.push((name, parts));
-        }
-    }
-    out
-}
-
-/// Parse a Kafka `ListOffsets` v1 response body (after the 4-byte correlation ID)
-/// returning the resolved partition offset (or `0` on error/truncation).
-pub fn parse_kafka_list_offset_response(resp: &[u8]) -> i64 {
-    let mut p = 0usize;
-    let _topics_n = read_be_i32(resp, &mut p);
-    let _tname = read_kafka_str(resp, &mut p);
-    let _parts_n = read_be_i32(resp, &mut p);
-    let _pid = read_be_i32(resp, &mut p);
-    let err = read_be_i16(resp, &mut p).unwrap_or(-1);
-    let _ts = read_be_i64(resp, &mut p);
-    let off = read_be_i64(resp, &mut p).unwrap_or(0);
-    if err == 0 { off.max(0) } else { 0 }
-}
-
-/// Parse a Kafka Fetch v4 response body (after the 4-byte correlation ID)
-/// and return the raw `RecordBatch` bytes slice when error-free and non-empty.
-pub fn parse_kafka_fetch_response(resp: &[u8]) -> Option<&[u8]> {
-    let mut p = 0usize;
-    let _throttle = read_be_i32(resp, &mut p)?;
-    let _topics_n = read_be_i32(resp, &mut p)?;
-    let _tname = read_kafka_str(resp, &mut p)?;
-    let _parts_n = read_be_i32(resp, &mut p)?;
-    let _pid = read_be_i32(resp, &mut p)?;
-    let err = read_be_i16(resp, &mut p)?;
-    let _hwm = read_be_i64(resp, &mut p)?;
-    let _lso = read_be_i64(resp, &mut p)?;
-    let ab_n = read_be_i32(resp, &mut p)?;
-    if ab_n > 0 {
-        for _ in 0..ab_n {
-            let _ = read_be_i64(resp, &mut p)?;
-            let _ = read_be_i64(resp, &mut p)?;
-        }
-    }
-    let rec_len = read_be_i32(resp, &mut p)?;
-    if err != 0 || rec_len <= 0 {
-        return None;
-    }
-    let rlen = usize::try_from(rec_len).ok()?;
-    resp.get(p..p.checked_add(rlen)?)
-}
-
-async fn kafka_fetch_metadata<S: KafkaIo + ?Sized>(
-    stream: &mut S,
-    client_id: &str,
-    topics: &[String],
-    corr: &mut i32,
-) -> std::io::Result<Vec<(String, Vec<i32>)>> {
-    let mut body = Vec::new();
-    body.extend_from_slice(&i32::try_from(topics.len()).unwrap_or(0).to_be_bytes());
-    for t in topics {
-        kafka_push_str(&mut body, t);
-    }
-    *corr += 1;
-    let resp = kafka_rpc(stream, 3, 1, *corr, client_id, &body).await?;
-    Ok(parse_kafka_metadata_response(&resp))
-}
-
-async fn kafka_list_offset<S: KafkaIo + ?Sized>(
-    stream: &mut S,
-    client_id: &str,
-    topic: &str,
-    partition: i32,
-    timestamp_sentinel: i64,
-    corr: &mut i32,
-) -> std::io::Result<i64> {
-    let mut body = Vec::new();
-    body.extend_from_slice(&(-1i32).to_be_bytes()); // replica_id = -1
-    body.extend_from_slice(&1i32.to_be_bytes()); // 1 topic
-    kafka_push_str(&mut body, topic);
-    body.extend_from_slice(&1i32.to_be_bytes()); // 1 partition
-    body.extend_from_slice(&partition.to_be_bytes());
-    body.extend_from_slice(&timestamp_sentinel.to_be_bytes());
-    *corr += 1;
-    let resp = kafka_rpc(stream, 2, 1, *corr, client_id, &body).await?;
-    Ok(parse_kafka_list_offset_response(&resp))
-}
-
-#[allow(clippy::too_many_arguments)]
-async fn kafka_fetch_partition<S: KafkaIo + ?Sized>(
-    stream: &mut S,
-    client_id: &str,
-    topic: &str,
-    partition: i32,
-    fetch_offset: i64,
-    max_bytes: i32,
-    default_service: &str,
-    registry: Option<&crate::avro::SchemaRegistryCache>,
+/// Resolve a Confluent Schema Registry Avro payload (`0x00` + 4-byte schema ID) into JSON.
+async fn kafka_avro_json(
+    val: &[u8],
+    registry: &crate::avro::SchemaRegistryCache,
     metrics: &SourceMetrics,
-    corr: &mut i32,
-    enc: &mut OtlpLogBatchEncoder,
-) -> std::io::Result<(usize, Option<i64>)> {
-    let mut body = Vec::new();
-    body.extend_from_slice(&(-1i32).to_be_bytes()); // replica_id
-    body.extend_from_slice(&100i32.to_be_bytes()); // max_wait_ms
-    body.extend_from_slice(&1i32.to_be_bytes()); // min_bytes
-    body.extend_from_slice(&max_bytes.to_be_bytes()); // max_bytes
-    body.push(0); // isolation_level = READ_UNCOMMITTED
-    body.extend_from_slice(&1i32.to_be_bytes()); // 1 topic
-    kafka_push_str(&mut body, topic);
-    body.extend_from_slice(&1i32.to_be_bytes()); // 1 partition
-    body.extend_from_slice(&partition.to_be_bytes());
-    body.extend_from_slice(&fetch_offset.to_be_bytes());
-    body.extend_from_slice(&max_bytes.to_be_bytes());
-    *corr += 1;
-    let resp = kafka_rpc(stream, 1, 4, *corr, client_id, &body).await?;
-    let Some(records_slice) = parse_kafka_fetch_response(&resp) else {
-        return Ok((0, None));
+) -> Option<String> {
+    let (schema_id, avro_body) = crate::avro::parse_confluent_wire_header(val)?;
+    let json = match registry.fetch_schema(schema_id).await {
+        Ok(schema) => schema.decode_to_json(avro_body).ok(),
+        Err(_) => None,
     };
-    Ok(decode_kafka_record_batches_with_registry(
-        records_slice,
-        topic,
-        partition,
-        default_service,
-        registry,
-        Some(metrics),
-        enc,
-    )
-    .await)
-}
-
-async fn kafka_commit_offset<S: KafkaIo + ?Sized>(
-    stream: &mut S,
-    client_id: &str,
-    group_id: &str,
-    topic: &str,
-    partition: i32,
-    next_offset: i64,
-    corr: &mut i32,
-) -> std::io::Result<()> {
-    if group_id.is_empty() {
-        return Ok(());
+    if json.is_none() {
+        metrics.rejected_bad_payload.fetch_add(1, Ordering::Relaxed);
     }
-    let mut body = Vec::new();
-    kafka_push_str(&mut body, group_id);
-    body.extend_from_slice(&(-1i32).to_be_bytes()); // generation_id
-    kafka_push_str(&mut body, ""); // member_id
-    body.extend_from_slice(&(-1i64).to_be_bytes()); // retention_time_ms
-    body.extend_from_slice(&1i32.to_be_bytes()); // 1 topic
-    kafka_push_str(&mut body, topic);
-    body.extend_from_slice(&1i32.to_be_bytes()); // 1 partition
-    body.extend_from_slice(&partition.to_be_bytes());
-    body.extend_from_slice(&next_offset.to_be_bytes());
-    kafka_push_str(&mut body, ""); // metadata
-    *corr += 1;
-    let _ = kafka_rpc(stream, 8, 2, *corr, client_id, &body).await?;
-    Ok(())
-}
-
-async fn connect_kafka_stream(
-    cfg: &KafkaSourceConfig,
-    broker: &str,
-) -> std::io::Result<Box<dyn KafkaIo>> {
-    let tcp = TcpStream::connect(broker).await?;
-    let _ = tcp.set_nodelay(true);
-    if cfg.tls_enabled {
-        let tls_cfg = crate::tls::build_client_config(&cfg.tls)
-            .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidInput, e.to_string()))?;
-        let host = broker.split(':').next().unwrap_or("localhost").to_owned();
-        let sni = rustls_pki_types::ServerName::try_from(host)
-            .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidInput, e.to_string()))?;
-        let conn = tokio_rustls::TlsConnector::from(Arc::new(tls_cfg))
-            .connect(sni, tcp)
-            .await?;
-        Ok(Box::new(conn))
-    } else {
-        Ok(Box::new(tcp))
-    }
+    json
 }
 
 fn non_empty_trimmed(raw: &str) -> Option<String> {
@@ -798,7 +408,6 @@ fn non_empty_trimmed(raw: &str) -> Option<String> {
 
 fn build_source_sasl_config(
     cfg: &KafkaSourceConfig,
-    broker: &str,
 ) -> Result<Option<crate::kafka_auth::KafkaSaslConfig>, String> {
     let mech = crate::kafka_auth::SaslMechanism::parse(&cfg.sasl_mechanism)?;
     match mech {
@@ -813,7 +422,6 @@ fn build_source_sasl_config(
                 oauth_client_secret: resolve_secret(&cfg.oauth_client_secret_env, ""),
                 oauth_scope: non_empty_trimmed(&cfg.oauth_scope),
                 oauth_extensions: cfg.oauth_extensions.clone(),
-                broker_host: broker.to_owned(),
                 tls: cfg.tls.clone(),
                 ..Default::default()
             }))
@@ -821,7 +429,6 @@ fn build_source_sasl_config(
         crate::kafka_auth::SaslMechanism::AwsMskIam => {
             Ok(Some(crate::kafka_auth::KafkaSaslConfig {
                 mechanism: mech,
-                broker_host: broker.to_owned(),
                 aws_region: non_empty_trimmed(&cfg.aws_region),
                 aws_role_arn: non_empty_trimmed(&cfg.aws_role_arn),
                 tls: cfg.tls.clone(),
@@ -839,7 +446,6 @@ fn build_source_sasl_config(
                     mechanism: mech,
                     username: cfg.sasl_username.trim().to_owned(),
                     password: pw,
-                    broker_host: broker.to_owned(),
                     tls: cfg.tls.clone(),
                     ..Default::default()
                 }))
@@ -853,182 +459,603 @@ fn build_source_sasl_config(
 /// Spawn the pure-Rust native Kafka / Redpanda pull consumer.
 ///
 /// # Errors
-/// Returns `std::io::Error` if enabled with empty `brokers` or `topics`.
-#[allow(clippy::too_many_lines)]
+/// Returns `std::io::Error` if enabled with empty `brokers` or `topics`, or an unknown
+/// `sasl_mechanism`.
 pub fn spawn_kafka_source(
     cfg: &KafkaSourceConfig,
     sink: Arc<dyn SourceSink>,
     metrics: Arc<SourceMetrics>,
-    mut shutdown_rx: watch::Receiver<bool>,
+    shutdown_rx: watch::Receiver<bool>,
 ) -> std::io::Result<KafkaSourceHandle> {
     if !cfg.enabled {
         return Ok(KafkaSourceHandle { task: None });
     }
+    let invalid = |e: String| std::io::Error::new(std::io::ErrorKind::InvalidInput, e);
     if cfg.brokers.is_empty() || cfg.topics.is_empty() {
-        return Err(std::io::Error::new(
-            std::io::ErrorKind::InvalidInput,
-            "sources.kafka requires at least one broker and topic",
+        return Err(invalid(
+            "sources.kafka requires at least one broker and topic".to_owned(),
         ));
     }
-    let cfg = cfg.clone();
-    let task = tokio::spawn(async move {
-        let poll_dur = Duration::from_millis(cfg.poll_interval_ms.clamp(10, 10_000));
-        let start_sentinel = if cfg.start_offset.eq_ignore_ascii_case("earliest") {
-            -2i64
-        } else {
-            -1i64
-        };
-        let schema_registry = if cfg.value_format.trim().eq_ignore_ascii_case("avro")
-            && !cfg.schema_registry_url.trim().is_empty()
-        {
-            crate::tls::build_http_client(&cfg.tls, false)
-                .ok()
-                .map(|client| {
-                    let auth = resolve_secret(&cfg.schema_registry_auth_env, "");
-                    crate::avro::SchemaRegistryCache::new(
-                        &cfg.schema_registry_url,
-                        client,
-                        256,
-                        auth,
-                    )
-                })
-        } else {
-            None
-        };
-        let mut offsets: HashMap<(String, i32), i64> = HashMap::new();
-        let mut corr = 0i32;
-        let mut enc = OtlpLogBatchEncoder::new("hallow.source.kafka");
+    let access = kafka::Access {
+        brokers: cfg.brokers.clone(),
+        client_id: cfg.client_id.clone(),
+        tls: cfg.tls_enabled.then(|| cfg.tls.clone()),
+        sasl: build_source_sasl_config(cfg).map_err(invalid)?,
+        timeout: KAFKA_TIMEOUT,
+    };
+    let registry = if cfg.value_format.trim().eq_ignore_ascii_case("avro")
+        && !cfg.schema_registry_url.trim().is_empty()
+    {
+        crate::tls::build_http_client(&cfg.tls, false)
+            .ok()
+            .map(|client| {
+                let auth = resolve_secret(&cfg.schema_registry_auth_env, "");
+                crate::avro::SchemaRegistryCache::new(&cfg.schema_registry_url, client, 256, auth)
+            })
+    } else {
+        None
+    };
+    let group = cfg.consumer_group.trim();
+    let reader = KafkaReader {
+        seat: (!group.is_empty()).then(|| Seat::new(group)),
+        client: kafka::Client::new(access),
+        poll: Duration::from_millis(cfg.poll_interval_ms.clamp(10, 10_000)),
+        cfg: cfg.clone(),
+        registry,
+        sink,
+        metrics,
+        seen: BTreeMap::new(),
+        now: BTreeMap::new(),
+        parts: BTreeMap::new(),
+        turn: 0,
+        zstd: false,
+    };
+    Ok(KafkaSourceHandle {
+        task: Some(tokio::spawn(reader.run(shutdown_rx))),
+    })
+}
 
-        'outer: loop {
-            if *shutdown_rx.borrow() {
-                break;
-            }
-            let broker = &cfg.brokers[0];
-            let Ok(mut stream) = connect_kafka_stream(&cfg, broker).await else {
-                tokio::select! {
-                    _ = shutdown_rx.changed() => break 'outer,
-                    () = tokio::time::sleep(poll_dur) => continue,
-                }
+/// How long a connection to a broker, or its answer, may take.
+const KAFKA_TIMEOUT: Duration = Duration::from_secs(10);
+/// The pause before the brokers are asked again after something went wrong.
+const KAFKA_RETRY: Duration = Duration::from_millis(500);
+const KAFKA_COMMIT_EVERY: Duration = Duration::from_secs(1);
+/// The most that an answer has for all partitions together.
+const KAFKA_ANSWER_BYTES: i32 = 4 * 1024 * 1024;
+static KAFKA_LOG: RateLimitedLog = RateLimitedLog::new();
+
+/// Reads the topics of a `[sources.kafka]` until a shutdown.
+struct KafkaReader {
+    cfg: KafkaSourceConfig,
+    client: kafka::Client,
+    poll: Duration,
+    registry: Option<crate::avro::SchemaRegistryCache>,
+    sink: Arc<dyn SourceSink>,
+    metrics: Arc<SourceMetrics>,
+    /// Our place in the consumer group. Without a group we read all partitions.
+    seat: Option<Seat>,
+    /// The partitions that each topic had when it was seen first. Those that came later are read
+    /// from their start.
+    seen: BTreeMap<String, Vec<i32>>,
+    /// The partitions that each topic has now.
+    now: BTreeMap<String, Vec<i32>>,
+    parts: BTreeMap<Partition, Reading>,
+    turn: u64,
+    /// The brokers give out some logs only to those who ask for zstd.
+    zstd: bool,
+}
+
+/// How far a partition was read.
+#[derive(Debug)]
+struct Reading {
+    leader: Option<String>,
+    /// The offset to ask for next. [`EARLIEST`] and [`LATEST`] have to be looked up first.
+    next: i64,
+    /// All logs before this offset were handed over.
+    done: i64,
+    committed: i64,
+    /// When there was something to read last. The partitions of a broker share its answers, so the
+    /// one that waited longest comes first.
+    turn: u64,
+}
+
+/// Logs that were read and wait for room.
+struct ReadLogs {
+    partition: Partition,
+    logs: Option<(Bytes, usize)>,
+    /// The offset after them.
+    next: i64,
+}
+
+struct KafkaAnswer {
+    broker: String,
+    zstd: bool,
+    answer: std::io::Result<(Link, Vec<u8>)>,
+}
+
+impl KafkaReader {
+    async fn run(mut self, mut shutdown: watch::Receiver<bool>) {
+        loop {
+            let ended = tokio::select! {
+                biased;
+                () = stopped(&mut shutdown) => break,
+                ended = self.read() => ended,
             };
-            match build_source_sasl_config(&cfg, broker) {
-                Ok(Some(sasl_cfg)) => {
-                    if crate::kafka_auth::authenticate_kafka_sasl_with_config(
-                        stream.as_mut(),
-                        &cfg.client_id,
-                        &sasl_cfg,
-                        &mut corr,
-                    )
-                    .await
-                    .is_err()
-                    {
-                        metrics.rejected_auth.fetch_add(1, Ordering::Relaxed);
-                        tokio::select! {
-                            _ = shutdown_rx.changed() => break 'outer,
-                            () = tokio::time::sleep(poll_dur) => continue,
-                        }
-                    }
-                }
-                Ok(None) => {}
-                Err(_) => {
-                    metrics.rejected_auth.fetch_add(1, Ordering::Relaxed);
-                    tokio::select! {
-                        _ = shutdown_rx.changed() => break 'outer,
-                        () = tokio::time::sleep(poll_dur) => continue,
-                    }
-                }
-            }
-
-            let Ok(topic_parts) =
-                kafka_fetch_metadata(stream.as_mut(), &cfg.client_id, &cfg.topics, &mut corr).await
-            else {
+            if let Err(failure) = ended {
+                self.warn(&failure, &[]);
                 tokio::select! {
-                    _ = shutdown_rx.changed() => break 'outer,
-                    () = tokio::time::sleep(poll_dur) => continue,
-                }
-            };
-
-            for (t, parts) in &topic_parts {
-                for &pid in parts {
-                    let key = (t.clone(), pid);
-                    if let std::collections::hash_map::Entry::Vacant(e) = offsets.entry(key) {
-                        let off = kafka_list_offset(
-                            stream.as_mut(),
-                            &cfg.client_id,
-                            t,
-                            pid,
-                            start_sentinel,
-                            &mut corr,
-                        )
-                        .await
-                        .unwrap_or(0);
-                        e.insert(off);
-                    }
-                }
-            }
-
-            loop {
-                if *shutdown_rx.borrow() {
-                    break 'outer;
-                }
-                let mut got_any = false;
-                for (t, parts) in &topic_parts {
-                    for &pid in parts {
-                        let cur = *offsets.get(&(t.clone(), pid)).unwrap_or(&0);
-                        let res = kafka_fetch_partition(
-                            stream.as_mut(),
-                            &cfg.client_id,
-                            t,
-                            pid,
-                            cur,
-                            cfg.max_fetch_bytes.max(4096),
-                            &cfg.default_service,
-                            schema_registry.as_ref(),
-                            &metrics,
-                            &mut corr,
-                            &mut enc,
-                        )
-                        .await;
-                        let Ok((n, next_off)) = res else {
-                            continue 'outer;
-                        };
-                        if n > 0
-                            && let Some((wire, count)) = enc.finish()
-                        {
-                            if sink.send_logs(wire) {
-                                metrics
-                                    .kafka_records
-                                    .fetch_add(count as u64, Ordering::Relaxed);
-                                if let Some(no) = next_off {
-                                    offsets.insert((t.clone(), pid), no);
-                                    let _ = kafka_commit_offset(
-                                        stream.as_mut(),
-                                        &cfg.client_id,
-                                        &cfg.consumer_group,
-                                        t,
-                                        pid,
-                                        no,
-                                        &mut corr,
-                                    )
-                                    .await;
-                                }
-                                got_any = true;
-                            } else {
-                                metrics.backpressure_drops.fetch_add(1, Ordering::Relaxed);
-                            }
-                        }
-                    }
-                }
-                if !got_any {
-                    tokio::select! {
-                        _ = shutdown_rx.changed() => break 'outer,
-                        () = tokio::time::sleep(poll_dur) => {}
-                    }
+                    biased;
+                    () = stopped(&mut shutdown) => break,
+                    () = tokio::time::sleep(KAFKA_RETRY) => {}
                 }
             }
         }
-    });
+        let leave = async {
+            let _ = self.commit().await;
+            if let Some(seat) = &mut self.seat {
+                let _ = self.client.leave(seat).await;
+            }
+        };
+        let _ = timeout(Duration::from_secs(2), leave).await;
+    }
 
-    Ok(KafkaSourceHandle { task: Some(task) })
+    fn warn(&self, failure: &Failure, more: &[(&str, &str)]) {
+        if failure.is_not_allowed() {
+            self.metrics.rejected_auth.fetch_add(1, Ordering::Relaxed);
+        }
+        let message = failure.to_string();
+        let mut fields = vec![("message", message.as_str())];
+        fields.extend(more);
+        KAFKA_LOG.emit(LogLevel::Warn, "kafka_source_failed", &fields);
+    }
+
+    /// Read until the partitions have to be divided again.
+    async fn read(&mut self) -> Result<(), Failure> {
+        self.take_partitions().await?;
+        let mut enc = OtlpLogBatchEncoder::new("hallow.source.kafka");
+        let mut waiting = VecDeque::new();
+        let mut fetches = JoinSet::new();
+        let mut asked = HashSet::new();
+        let mut beat = tokio::time::interval(kafka::HEARTBEAT_EVERY);
+        beat.set_missed_tick_behavior(MissedTickBehavior::Delay);
+        let mut commit = tokio::time::interval(KAFKA_COMMIT_EVERY);
+        commit.set_missed_tick_behavior(MissedTickBehavior::Delay);
+        let mut refresh_at = Instant::now();
+        loop {
+            tokio::select! {
+                biased;
+                _ = beat.tick(), if self.seat.is_some() => {
+                    if !self.heartbeat().await? {
+                        return Ok(());
+                    }
+                }
+                _ = commit.tick(), if self.seat.is_some() => match self.commit().await {
+                    Err(Failure::Code(code)) if code.must_join_again() => return Ok(()),
+                    Err(failure) => self.warn(&failure, &[]),
+                    Ok(()) => {}
+                },
+                () = tokio::time::sleep_until(refresh_at) => {
+                    match self.refresh().await {
+                        Ok(true) => refresh_at = Instant::now() + kafka::REFRESH_EVERY,
+                        Ok(false) => {
+                            // (what was read since the last commit is not for others to read again)
+                            let _ = self.commit().await;
+                            return Ok(());
+                        }
+                        Err(failure) => {
+                            self.warn(&failure, &[]);
+                            refresh_at = Instant::now() + KAFKA_RETRY;
+                        }
+                    }
+                    let leaders: HashSet<_> =
+                        self.parts.values().filter_map(|part| part.leader.clone()).collect();
+                    for leader in leaders {
+                        if !asked.contains(&leader) && self.fetch(&mut fetches, &leader, None) {
+                            asked.insert(leader);
+                        }
+                    }
+                }
+                () = tokio::time::sleep(Duration::from_millis(2)), if !waiting.is_empty() => {}
+                Some(answered) = fetches.join_next(), if waiting.is_empty() => {
+                    let answered = answered.map_err(std::io::Error::other)?;
+                    let KafkaAnswer { broker, zstd, answer } = answered;
+                    asked.remove(&broker);
+                    let healthy = match answer {
+                        Ok((link, answer)) => {
+                            let healthy = self.take_answer(&answer, zstd, &mut enc, &mut waiting).await;
+                            if self.fetch(&mut fetches, &broker, Some(link)) {
+                                asked.insert(broker);
+                            }
+                            healthy
+                        }
+                        Err(e) => {
+                            self.warn(&e.into(), &[]);
+                            for part in self.parts.values_mut() {
+                                part.leader.take_if(|leader| *leader == broker);
+                            }
+                            false
+                        }
+                    };
+                    if !healthy {
+                        refresh_at = refresh_at.min(Instant::now() + KAFKA_RETRY);
+                    }
+                }
+            }
+            while waiting.pop_front_if(|logs| self.hand_over(logs)).is_some() {}
+        }
+    }
+
+    /// Find out which partitions are ours, and where to start with each.
+    async fn take_partitions(&mut self) -> Result<(), Failure> {
+        let names = self.cfg.topics.iter().map(String::as_str);
+        let topics = self.client.topics(names).await?;
+        self.now.clear();
+        self.note_topics(&topics);
+        if let Some(seat) = &mut self.seat {
+            match self.client.join(seat, &self.cfg.topics).await {
+                // (reading worked before without a permission for the group)
+                Err(failure @ Failure::Code(Code::GROUP_NOT_ALLOWED)) => {
+                    self.seat = None;
+                    self.warn(
+                        &failure,
+                        &[("result", "reading all partitions without the group")],
+                    );
+                }
+                joined => joined?,
+            }
+        }
+        let (ours, committed) = if let Some(seat) = &mut self.seat {
+            let ours = seat.partitions.clone();
+            // (another member may have read on)
+            self.parts.clear();
+            let committed = self.client.committed(seat, &ours).await?;
+            (ours, committed)
+        } else {
+            let all = self.now.iter().flat_map(|(topic, ids)| {
+                let topic: Arc<str> = topic.as_str().into();
+                ids.iter().map(move |id| Partition(Arc::clone(&topic), *id))
+            });
+            (all.collect(), BTreeMap::new())
+        };
+        let gone = |partition: &Partition| {
+            let ids = self.now.get(&*partition.0);
+            ids.is_some_and(|ids| !ids.contains(&partition.1))
+        };
+        self.parts.retain(|partition, _| !gone(partition));
+        for part in self.parts.values_mut() {
+            part.next = part.done;
+        }
+        let start = if self.cfg.start_offset.eq_ignore_ascii_case("earliest") {
+            EARLIEST
+        } else {
+            LATEST
+        };
+        for partition in ours {
+            let seen = self.seen.get(&*partition.0);
+            let is_new = seen.is_some_and(|ids| !ids.contains(&partition.1));
+            let from = match committed.get(&partition) {
+                Some(&offset) => offset,
+                None if is_new => EARLIEST,
+                None => start,
+            };
+            self.parts.entry(partition).or_insert(Reading {
+                leader: None,
+                next: from,
+                done: from,
+                committed: from,
+                turn: 0,
+            });
+        }
+        Ok(())
+    }
+
+    /// Note which partitions there are. Returns false if that changed.
+    fn note_topics(&mut self, topics: &[Topic]) -> bool {
+        let mut same = true;
+        for topic in topics {
+            let mut ids: Vec<i32> = topic.partitions.iter().map(|(id, _)| *id).collect();
+            ids.sort_unstable();
+            if let Err(code) = topic.check() {
+                self.warn(&code.into(), &[("topic", &topic.name)]);
+                if !topic.is_missing() {
+                    continue;
+                }
+            }
+            self.seen
+                .entry(topic.name.clone())
+                .or_insert_with(|| ids.clone());
+            let before = self.now.insert(topic.name.clone(), ids);
+            same &= before.as_ref() == self.now.get(&topic.name);
+        }
+        same
+    }
+
+    /// Look up the leaders, and the offsets that are still to be found. Returns false if there are
+    /// other partitions than before.
+    async fn refresh(&mut self) -> Result<bool, Failure> {
+        let names = self.cfg.topics.iter().map(String::as_str);
+        let topics = self.client.topics(names).await?;
+        if !self.note_topics(&topics) {
+            return Ok(false);
+        }
+        for topic in &topics {
+            for (id, leader) in &topic.partitions {
+                let partition = Partition(topic.name.as_str().into(), *id);
+                if let Some(part) = self.parts.get_mut(&partition) {
+                    part.leader.clone_from(leader);
+                }
+            }
+        }
+        let mut failed = None;
+        for (partition, part) in &mut self.parts {
+            let Some(leader) = &part.leader else {
+                failed = Some(Code::NO_LEADER.into());
+                continue;
+            };
+            if part.next >= 0 {
+                continue;
+            }
+            match self.client.end_of(leader, partition, part.next).await {
+                Ok(offset) => (part.next, part.done) = (offset, offset),
+                Err(failure) => {
+                    part.leader = None;
+                    failed = Some(failure);
+                }
+            }
+        }
+        failed.map_or(Ok(true), Err)
+    }
+
+    /// Ask `broker` for what comes next in the partitions it leads. Returns false without any.
+    fn fetch(
+        &mut self,
+        fetches: &mut JoinSet<KafkaAnswer>,
+        broker: &str,
+        link: Option<Link>,
+    ) -> bool {
+        let mut wanted: Vec<_> = self
+            .parts
+            .iter()
+            .filter(|(_, part)| part.next >= 0 && part.leader.as_deref() == Some(broker))
+            .collect();
+        if wanted.is_empty() {
+            return false;
+        }
+        wanted.sort_by_key(|(_, part)| part.turn);
+        let wanted: Vec<_> = wanted.iter().map(|(at, part)| (*at, part.next)).collect();
+        let max_bytes = self.cfg.max_fetch_bytes.max(4096);
+        let wait = self.poll;
+        let total = max_bytes.max(KAFKA_ANSWER_BYTES);
+        let zstd = self.zstd;
+        let (api, body) = kafka::fetch_request(&wanted, wait, total, max_bytes, zstd);
+        let access = self.client.access.clone();
+        let broker = broker.to_owned();
+        fetches.spawn(async move {
+            let ask = async {
+                let mut link = match link {
+                    Some(link) => link,
+                    None => access.open(&broker).await?,
+                };
+                let began = Instant::now();
+                let answer = timeout(access.timeout + wait, link.call(api, &body.0))
+                    .await
+                    .unwrap_or_else(|_| Err(std::io::ErrorKind::TimedOut.into()))?;
+                if !kafka::has_records(&answer, zstd) {
+                    // (the broker waits itself, unless it has something to say)
+                    tokio::time::sleep_until(began + wait).await;
+                }
+                Ok((link, answer))
+            };
+            let answer = ask.await;
+            KafkaAnswer {
+                broker,
+                zstd,
+                answer,
+            }
+        });
+        true
+    }
+
+    /// Put the logs of an answer into `waiting`. Returns false if the leaders have to be looked up.
+    async fn take_answer(
+        &mut self,
+        answer: &[u8],
+        zstd: bool,
+        enc: &mut OtlpLogBatchEncoder,
+        waiting: &mut VecDeque<ReadLogs>,
+    ) -> bool {
+        let Some(answered) = kafka::parse_fetched(answer, zstd) else {
+            self.warn(&kafka::unreadable().into(), &[]);
+            return false;
+        };
+        let mut healthy = true;
+        for (partition, (error, records)) in answered {
+            let Some(part) = self.parts.get_mut(&partition) else {
+                continue;
+            };
+            if Code(error) == Code::COMPRESSION && !zstd {
+                self.zstd = true;
+            } else if error != 0 {
+                healthy &= self.answered_error(&partition, Code(error)).await;
+            } else if !records.is_empty() {
+                self.turn += 1;
+                part.turn = self.turn;
+                let from = part.next;
+                let next = self.decode(&partition, records, from, enc, waiting).await;
+                if let Some(part) = self.parts.get_mut(&partition) {
+                    part.next = next;
+                }
+            }
+        }
+        healthy
+    }
+
+    /// Returns false if the leaders have to be looked up.
+    async fn answered_error(&mut self, partition: &Partition, code: Code) -> bool {
+        let Some(part) = self.parts.get_mut(partition) else {
+            return true;
+        };
+        let id = partition.1.to_string();
+        let mut about = vec![("topic", &*partition.0), ("partition", &id)];
+        let leader = part.leader.take();
+        if code == Code::OFFSET_OUT_OF_RANGE {
+            part.leader.clone_from(&leader);
+        }
+        let Some(leader) = leader.filter(|_| code == Code::OFFSET_OUT_OF_RANGE) else {
+            self.warn(&code.into(), &about);
+            return false;
+        };
+        // The broker deleted what we were to read next, or lost it with a leader.
+        let from = part.next;
+        let found = match self.client.end_of(&leader, partition, EARLIEST).await {
+            Ok(oldest) if from < oldest => Ok(oldest),
+            Ok(_) => self.client.end_of(&leader, partition, LATEST).await,
+            failed => failed,
+        };
+        match found {
+            Ok(offset) => {
+                let (old, new) = (from.to_string(), offset.to_string());
+                about.extend([("offset", old.as_str()), ("next_offset", new.as_str())]);
+                self.warn(&code.into(), &about);
+                if let Some(part) = self.parts.get_mut(partition) {
+                    (part.next, part.done) = (offset, offset);
+                }
+                true
+            }
+            Err(failure) => {
+                self.warn(&failure, &about);
+                false
+            }
+        }
+    }
+
+    /// Put the logs from offset `from` on into `waiting`. Returns the offset after them.
+    async fn decode(
+        &self,
+        partition: &Partition,
+        records: &[u8],
+        from: i64,
+        enc: &mut OtlpLogBatchEncoder,
+        waiting: &mut VecDeque<ReadLogs>,
+    ) -> i64 {
+        let origin = KafkaOrigin::new(&partition.0, partition.1, &self.cfg.default_service);
+        let mut push = |rec: &KafkaRecord<'_>, body: &[u8]| {
+            origin.push(rec, body, enc);
+            if enc.is_full(usize::MAX) {
+                waiting.push_back(ReadLogs {
+                    partition: partition.clone(),
+                    logs: enc.finish(),
+                    next: rec.offset.saturating_add(1),
+                });
+            }
+        };
+        // (a batch comes as a whole, also if we ask for an offset in the middle of it)
+        let (next, unreadable) = if let Some(registry) = &self.registry {
+            let mut owned = Vec::new();
+            let scanned = scan_kafka_records(records, |rec| {
+                if rec.offset >= from {
+                    owned.push((rec.offset, rec.ts_ns, rec.key.to_vec(), rec.val.to_vec()));
+                }
+            });
+            for (offset, ts_ns, key, val) in &owned {
+                let json = kafka_avro_json(val, registry, &self.metrics).await;
+                let rec = KafkaRecord {
+                    offset: *offset,
+                    ts_ns: *ts_ns,
+                    key,
+                    val,
+                };
+                push(&rec, json.as_deref().map_or(val, str::as_bytes));
+            }
+            scanned
+        } else {
+            scan_kafka_records(records, |rec| {
+                if rec.offset >= from {
+                    push(rec, rec.val);
+                }
+            })
+        };
+        if unreadable > 0 {
+            self.metrics
+                .rejected_bad_payload
+                .fetch_add(unreadable, Ordering::Relaxed);
+            let id = partition.1.to_string();
+            let about = [("topic", &*partition.0), ("partition", id.as_str())];
+            self.warn(&kafka::unreadable().into(), &about);
+        }
+        let next = next.map_or(from, |next| next.max(from));
+        waiting.push_back(ReadLogs {
+            partition: partition.clone(),
+            logs: enc.finish(),
+            next,
+        });
+        next
+    }
+
+    /// Returns false if there is no room now.
+    fn hand_over(&mut self, read: &ReadLogs) -> bool {
+        if let Some((logs, count)) = &read.logs {
+            if !self.sink.send_logs(logs.clone()) {
+                return false;
+            }
+            self.metrics
+                .kafka_records
+                .fetch_add(*count as u64, Ordering::Relaxed);
+        }
+        if let Some(part) = self.parts.get_mut(&read.partition) {
+            part.done = read.next;
+        }
+        true
+    }
+
+    /// Returns false if the group is divided again.
+    async fn heartbeat(&mut self) -> Result<bool, Failure> {
+        let Some(seat) = &mut self.seat else {
+            return Ok(true);
+        };
+        match self.client.heartbeat(seat).await {
+            Err(Failure::Code(code)) if code.must_join_again() => {
+                let _ = self.commit().await;
+                Ok(false)
+            }
+            Err(failure) if seat.is_lost() => Err(failure),
+            Err(failure) => {
+                self.warn(&failure, &[]);
+                Ok(true)
+            }
+            Ok(()) => Ok(true),
+        }
+    }
+
+    /// Store for the group up to where the logs were handed over.
+    async fn commit(&mut self) -> Result<(), Failure> {
+        let Some(seat) = &mut self.seat else {
+            return Ok(());
+        };
+        let changed: Vec<_> = self
+            .parts
+            .iter()
+            .filter(|(_, part)| part.done >= 0 && part.done != part.committed)
+            .map(|(partition, part)| (partition, part.done))
+            .collect();
+        if changed.is_empty() {
+            return Ok(());
+        }
+        self.client.commit(seat, &changed).await?;
+        for part in self.parts.values_mut() {
+            part.committed = part.done;
+        }
+        Ok(())
+    }
+}
+
+/// Wait for the shutdown signal.
+async fn stopped(shutdown: &mut watch::Receiver<bool>) {
+    while !*shutdown.borrow_and_update() {
+        if shutdown.changed().await.is_err() {
+            return;
+        }
+    }
 }
 
 // ============================================================================
@@ -1511,11 +1538,11 @@ async fn sqs_form_post_with_creds(
     let req = req_b
         .body(Full::new(Bytes::from(form_body.to_owned())))
         .ok()?;
-    let resp = client.request(req).await.ok()?;
+    let resp = timeout(API_TIMEOUT, client.request(req)).await.ok()?.ok()?;
     if !resp.status().is_success() {
         return None;
     }
-    let bytes = resp.into_body().collect().await.ok()?.to_bytes();
+    let bytes = read_body(resp, MAX_SQS_RESPONSE_BYTES, API_TIMEOUT).await?;
     Some(String::from_utf8_lossy(&bytes).into_owned())
 }
 
@@ -1616,10 +1643,10 @@ pub fn spawn_s3_sqs_source(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::wire::scan_export_logs_request;
     use flate2::Compression;
     use flate2::write::GzEncoder;
     use http::{Response, StatusCode};
+    use http_body_util::BodyExt as _;
     use hyper::body::Incoming;
     use hyper::service::service_fn;
     use hyper_util::rt::{TokioExecutor, TokioIo};
@@ -1628,7 +1655,8 @@ mod tests {
     use std::io::Write;
     use std::sync::Mutex;
     use std::sync::atomic::AtomicUsize;
-    use tokio::net::TcpListener;
+    use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+    use tokio::net::{TcpListener, TcpStream};
 
     #[derive(Default)]
     struct CaptureSink {
@@ -1709,188 +1737,32 @@ mod tests {
     }
 
     #[tokio::test]
-    #[allow(clippy::too_many_lines)]
-    async fn live_mock_kafka_broker_runs_sasl_metadata_offsets_fetch_gzip_zstd_and_commit() {
-        // Spawn an embedded mock Kafka wire broker speaking v1/v2/v4 framing
-        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let broker_addr = listener.local_addr().unwrap();
-        let commits = Arc::new(AtomicUsize::new(0));
-        let commits_c = Arc::clone(&commits);
-
-        let b0 = build_record_batch_v2(0, 0, &[(b"k1", b"plain-msg")]);
-        let b1 = build_record_batch_v2(1, 1, &[(b"", b"gzip-msg")]);
-        let b2 = build_record_batch_v2(2, 4, &[(b"k3", b"zstd-msg")]);
-        let mut all_batches = Vec::new();
-        all_batches.extend_from_slice(&b0);
-        all_batches.extend_from_slice(&b1);
-        all_batches.extend_from_slice(&b2);
-
-        let broker_task = tokio::spawn(async move {
-            let Ok((mut s, _)) = listener.accept().await else {
-                return;
-            };
-            let mut served_once = false;
-            loop {
-                let mut len_b = [0u8; 4];
-                if s.read_exact(&mut len_b).await.is_err() {
-                    break;
-                }
-                let n = usize::try_from(i32::from_be_bytes(len_b)).unwrap_or(0);
-                let mut req = vec![0u8; n];
-                if s.read_exact(&mut req).await.is_err() {
-                    break;
-                }
-                let api_key = i16::from_be_bytes([req[0], req[1]]);
-                let corr_id = i32::from_be_bytes([req[4], req[5], req[6], req[7]]);
-                let mut body = Vec::new();
-                body.extend_from_slice(&corr_id.to_be_bytes());
-                match api_key {
-                    17 => {
-                        // SaslHandshakeResponse: err=0, mechanisms=["PLAIN"]
-                        body.extend_from_slice(&0i16.to_be_bytes());
-                        body.extend_from_slice(&1i32.to_be_bytes());
-                        kafka_push_str(&mut body, "PLAIN");
-                    }
-                    36 => {
-                        // SaslAuthenticateResponse: err=0, err_msg=null, auth_bytes=empty
-                        body.extend_from_slice(&0i16.to_be_bytes());
-                        body.extend_from_slice(&(-1i16).to_be_bytes());
-                        body.extend_from_slice(&0i32.to_be_bytes());
-                    }
-                    3 => {
-                        // Metadata v1: 1 broker, controller=0, 1 topic "sec-logs" with partition 0
-                        body.extend_from_slice(&1i32.to_be_bytes());
-                        body.extend_from_slice(&0i32.to_be_bytes());
-                        kafka_push_str(&mut body, "127.0.0.1");
-                        body.extend_from_slice(&i32::from(broker_addr.port()).to_be_bytes());
-                        body.extend_from_slice(&(-1i16).to_be_bytes()); // rack null
-                        body.extend_from_slice(&0i32.to_be_bytes()); // controller
-                        body.extend_from_slice(&1i32.to_be_bytes()); // 1 topic
-                        body.extend_from_slice(&0i16.to_be_bytes()); // err=0
-                        kafka_push_str(&mut body, "sec-logs");
-                        body.push(0); // is_internal=false
-                        body.extend_from_slice(&1i32.to_be_bytes()); // 1 partition
-                        body.extend_from_slice(&0i16.to_be_bytes()); // perr=0
-                        body.extend_from_slice(&0i32.to_be_bytes()); // pid=0
-                        body.extend_from_slice(&0i32.to_be_bytes()); // leader=0
-                        body.extend_from_slice(&0i32.to_be_bytes()); // replicas
-                        body.extend_from_slice(&0i32.to_be_bytes()); // isr
-                    }
-                    2 => {
-                        // ListOffsets v1: offset=0
-                        body.extend_from_slice(&1i32.to_be_bytes());
-                        kafka_push_str(&mut body, "sec-logs");
-                        body.extend_from_slice(&1i32.to_be_bytes());
-                        body.extend_from_slice(&0i32.to_be_bytes());
-                        body.extend_from_slice(&0i16.to_be_bytes());
-                        body.extend_from_slice(&0i64.to_be_bytes());
-                        body.extend_from_slice(&0i64.to_be_bytes());
-                    }
-                    1 => {
-                        // Fetch v4: serve 3 batches once, then empty
-                        body.extend_from_slice(&0i32.to_be_bytes()); // throttle
-                        body.extend_from_slice(&1i32.to_be_bytes());
-                        kafka_push_str(&mut body, "sec-logs");
-                        body.extend_from_slice(&1i32.to_be_bytes());
-                        body.extend_from_slice(&0i32.to_be_bytes());
-                        body.extend_from_slice(&0i16.to_be_bytes());
-                        body.extend_from_slice(&3i64.to_be_bytes()); // hwm
-                        body.extend_from_slice(&3i64.to_be_bytes()); // lso
-                        body.extend_from_slice(&0i32.to_be_bytes()); // aborted txns
-                        if served_once {
-                            body.extend_from_slice(&0i32.to_be_bytes());
-                        } else {
-                            served_once = true;
-                            kafka_push_bytes(&mut body, &all_batches);
-                        }
-                    }
-                    8 => {
-                        // OffsetCommit v2
-                        commits_c.fetch_add(1, Ordering::Relaxed);
-                        body.extend_from_slice(&1i32.to_be_bytes());
-                        kafka_push_str(&mut body, "sec-logs");
-                        body.extend_from_slice(&1i32.to_be_bytes());
-                        body.extend_from_slice(&0i32.to_be_bytes());
-                        body.extend_from_slice(&0i16.to_be_bytes());
-                    }
-                    _ => break,
-                }
-                let mut framed = Vec::with_capacity(4 + body.len());
-                framed.extend_from_slice(&i32::try_from(body.len()).unwrap().to_be_bytes());
-                framed.extend_from_slice(&body);
-                if s.write_all(&framed).await.is_err() {
-                    break;
-                }
-            }
-        });
-
-        let sink = Arc::new(CaptureSink::default());
-        let metrics = Arc::new(SourceMetrics::default());
-        let (tx, rx) = watch::channel(false);
-
-        assert!(
-            spawn_kafka_source(
-                &KafkaSourceConfig::default(),
-                Arc::clone(&sink) as Arc<dyn SourceSink>,
-                Arc::clone(&metrics),
-                rx.clone(),
-            )
-            .unwrap()
-            .task
-            .is_none()
-        );
-        assert!(
-            spawn_kafka_source(
-                &KafkaSourceConfig {
-                    enabled: true,
-                    ..Default::default()
-                },
-                Arc::clone(&sink) as Arc<dyn SourceSink>,
-                Arc::clone(&metrics),
-                rx.clone(),
-            )
-            .is_err()
-        );
-
-        let handle = spawn_kafka_source(
-            &KafkaSourceConfig {
-                enabled: true,
-                brokers: vec![broker_addr.to_string()],
-                topics: vec!["sec-logs".to_owned()],
-                start_offset: "earliest".to_owned(),
-                poll_interval_ms: 25,
-                sasl_username: "demo-user".to_owned(),
-                sasl_password: "demo-password".to_owned(),
+    async fn a_kafka_source_that_is_off_has_no_task_and_one_without_brokers_is_an_error() {
+        let start = |enabled, sasl_mechanism: &str| {
+            let cfg = KafkaSourceConfig {
+                enabled,
+                sasl_mechanism: sasl_mechanism.to_owned(),
+                topics: vec!["t".to_owned()],
                 ..Default::default()
-            },
-            Arc::clone(&sink) as Arc<dyn SourceSink>,
-            Arc::clone(&metrics),
-            rx,
-        )
-        .unwrap();
+            };
+            let (_tx, rx) = watch::channel(false);
+            spawn_kafka_source(&cfg, Arc::new(CaptureSink::default()), Arc::default(), rx)
+        };
+        assert!(start(false, "").unwrap().task.is_none());
+        assert!(start(true, "").is_err());
+        assert!(start(true, "GSSAPI").is_err());
+    }
 
-        wait_until(
-            || {
-                metrics.kafka_records.load(Ordering::Relaxed) >= 3
-                    && commits.load(Ordering::Relaxed) >= 1
-            },
-            Duration::from_secs(3),
-        )
-        .await;
-        let _ = tx.send(true);
-        handle.join().await;
-        broker_task.abort();
-
-        assert_eq!(metrics.kafka_records.load(Ordering::Relaxed), 3);
-        assert!(commits.load(Ordering::Relaxed) >= 1);
-        let decoded: u64 = sink
-            .logs
-            .lock()
-            .unwrap()
-            .iter()
-            .map(|b| scan_export_logs_request(b, |_| {}).unwrap().logs_scanned)
-            .sum();
-        assert_eq!(decoded, 3);
+    #[test]
+    fn kafka_record_batch_v2_decodes_all_codecs() {
+        let batches = [
+            build_record_batch_v2(0, 0, &[(b"k1", b"plain-msg")]),
+            build_record_batch_v2(1, 1, &[(b"", b"gzip-msg")]),
+            build_record_batch_v2(2, 4, &[(b"k3", b"zstd-msg")]),
+        ];
+        let mut enc = OtlpLogBatchEncoder::new("t");
+        let decoded = decode_kafka_record_batches(&batches.concat(), "t", 0, "d", &mut enc);
+        assert_eq!(decoded, (3, Some(3)));
     }
 
     #[tokio::test]
@@ -2060,7 +1932,7 @@ mod tests {
             0
         );
         let mut bad_codec = build_record_batch_v2(0, 0, &[(b"k", b"v")]);
-        bad_codec[22] = 3; // unsupported lz4 codec skipped cleanly
+        bad_codec[22] = 7; // unknown codec skipped cleanly
         assert_eq!(
             decode_kafka_record_batches(&bad_codec, "t", 0, "d", &mut enc).0,
             0
@@ -2181,22 +2053,6 @@ mod tests {
             .is_err()
         );
         reject_srv.abort();
-
-        let bad_tls_cfg = KafkaSourceConfig {
-            tls_enabled: true,
-            tls: ClientTlsConfig {
-                ca_path: "/nonexistent/ca.pem".to_owned(),
-                ..Default::default()
-            },
-            ..Default::default()
-        };
-        let l2 = TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let a2 = l2.local_addr().unwrap();
-        assert!(
-            connect_kafka_stream(&bad_tls_cfg, &a2.to_string())
-                .await
-                .is_err()
-        );
     }
 
     #[tokio::test]
@@ -2295,32 +2151,20 @@ mod tests {
         let _ = logs;
 
         let metrics = SourceMetrics::default();
-        let mut enc = OtlpLogBatchEncoder::new("hallow.source.kafka");
-        let (cnt, next_off) = decode_kafka_record_batches_with_registry(
-            &batch,
-            "avro-topic",
-            0,
-            "kafka",
-            Some(&cache),
-            Some(&metrics),
-            &mut enc,
-        )
-        .await;
-        assert_eq!(cnt, 3);
-        assert_eq!(next_off, Some(3));
+        let mut vals = Vec::new();
+        let scanned = scan_kafka_records(&batch, |rec| vals.push(rec.val.to_vec()));
+        assert_eq!((vals.len(), scanned), (3, (Some(3), 0)));
+        let json = kafka_avro_json(&vals[0], &cache, &metrics).await;
+        assert_eq!(json.as_deref(), Some(r#"{"msg":"hi"}"#));
+        for val in &vals[1..] {
+            assert_eq!(kafka_avro_json(val, &cache, &metrics).await, None);
+        }
         assert_eq!(metrics.rejected_bad_payload.load(Ordering::Relaxed), 2);
-        let (wire, _) = enc.finish().unwrap();
-        let mut bodies = Vec::new();
-        let _ = crate::wire::scan_export_logs_request(&wire, |r| {
-            bodies.push(String::from_utf8_lossy(r.body).into_owned());
-        });
-        assert_eq!(bodies[0], r#"{"msg":"hi"}"#);
         reg_srv.abort();
     }
 
     #[test]
-    fn kafka_parsers_handle_max_offset_and_hostile_wire_counts_without_overflow_or_hang() {
-        // 1. RecordBatch v2 with base_offset = i64::MAX must saturate next_offset instead of overflowing.
+    fn the_offset_after_the_last_one_does_not_overflow() {
         let rec = [0u8, 0, 0, 1, 2, b'x', 0]; // attr=0, ts_delta=0, off_delta=0, key=-1, val="x", 0 hdrs
         let mut recs = Vec::new();
         recs.push(u8::try_from(rec.len() * 2).unwrap());
@@ -2345,23 +2189,6 @@ mod tests {
         let (cnt, next_off) = decode_kafka_record_batches(&batch, "t", 0, "kafka", &mut enc);
         assert_eq!(cnt, 1);
         assert_eq!(next_off, Some(i64::MAX));
-
-        // 2. Hostile Metadata response declaring i32::MAX brokers returns immediately.
-        assert!(parse_kafka_metadata_response(&i32::MAX.to_be_bytes()).is_empty());
-
-        // 3. Hostile Fetch response declaring i32::MAX aborted transactions returns None immediately.
-        let mut fetch = Vec::new();
-        fetch.extend_from_slice(&0i32.to_be_bytes()); // throttle
-        fetch.extend_from_slice(&1i32.to_be_bytes()); // topics_n
-        fetch.extend_from_slice(&1i16.to_be_bytes()); // tname len
-        fetch.push(b't');
-        fetch.extend_from_slice(&1i32.to_be_bytes()); // parts_n
-        fetch.extend_from_slice(&0i32.to_be_bytes()); // pid
-        fetch.extend_from_slice(&0i16.to_be_bytes()); // err
-        fetch.extend_from_slice(&0i64.to_be_bytes()); // hwm
-        fetch.extend_from_slice(&0i64.to_be_bytes()); // lso
-        fetch.extend_from_slice(&i32::MAX.to_be_bytes()); // hostile aborted_txns count
-        assert!(parse_kafka_fetch_response(&fetch).is_none());
     }
 
     #[test]
@@ -2406,11 +2233,12 @@ mod tests {
             batch.extend_from_slice(&1i32.to_be_bytes());
             batch.extend_from_slice(compressed);
 
-            let (parsed, next_off) = extract_kafka_batch_records(&batch);
-            assert_eq!(parsed.len(), 1);
-            assert_eq!(parsed[0].offset, 42);
-            assert_eq!(parsed[0].val, b"snappy");
-            assert_eq!(next_off, Some(43));
+            let mut parsed = Vec::new();
+            let scanned = scan_kafka_records(&batch, |rec| {
+                parsed.push((rec.offset, rec.val.to_vec()));
+            });
+            assert_eq!(parsed, [(42, b"snappy".to_vec())]);
+            assert_eq!(scanned, (Some(43), 0));
         }
 
         // Truncated/corrupt Xerial headers error cleanly without panicking.
@@ -2435,9 +2263,7 @@ mod tests {
             oauth_scope: "kafka:read".to_owned(),
             ..Default::default()
         };
-        let built_oauth = build_source_sasl_config(&oauth_cfg, "b-1:9093")
-            .unwrap()
-            .unwrap();
+        let built_oauth = build_source_sasl_config(&oauth_cfg).unwrap().unwrap();
         assert_eq!(
             built_oauth.mechanism,
             crate::kafka_auth::SaslMechanism::OAuthBearer
@@ -2456,16 +2282,10 @@ mod tests {
             aws_role_arn: "arn:aws:iam::123456789012:role/msk-reader".to_owned(),
             ..Default::default()
         };
-        let built_msk = build_source_sasl_config(&msk_cfg, "b-1.msk.us-west-2.amazonaws.com:9098")
-            .unwrap()
-            .unwrap();
+        let built_msk = build_source_sasl_config(&msk_cfg).unwrap().unwrap();
         assert_eq!(
             built_msk.mechanism,
             crate::kafka_auth::SaslMechanism::AwsMskIam
-        );
-        assert_eq!(
-            built_msk.broker_host,
-            "b-1.msk.us-west-2.amazonaws.com:9098"
         );
         assert_eq!(built_msk.aws_region.as_deref(), Some("us-west-2"));
         assert_eq!(
@@ -2474,10 +2294,6 @@ mod tests {
         );
 
         let plain_none = KafkaSourceConfig::default();
-        assert!(
-            build_source_sasl_config(&plain_none, "b-1:9092")
-                .unwrap()
-                .is_none()
-        );
+        assert!(build_source_sasl_config(&plain_none).unwrap().is_none());
     }
 }

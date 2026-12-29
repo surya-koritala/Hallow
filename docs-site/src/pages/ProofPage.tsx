@@ -31,7 +31,7 @@ export function ProofPage() {
           <div class="ledger-item">
             <span class="ledger-label">Memory Safety</span>
             <strong class="ledger-value"><code>#![forbid(unsafe_code)]</code></strong>
-            <p>Enforced at crate root (<code>src/main.rs</code> &amp; <code>src/lib.rs</code>) with zero C dependencies in default build.</p>
+            <p>Enforced at crate root (<code>src/main.rs</code> &amp; <code>src/lib.rs</code>). Hallow&apos;s own code has no unsafe blocks. Compression, the memory allocator and cryptography come from C and assembly libraries.</p>
           </div>
           <div class="ledger-item">
             <span class="ledger-label">Hot-Path Allocations</span>

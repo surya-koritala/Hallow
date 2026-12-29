@@ -1,7 +1,8 @@
 //! Pure-safe streaming & binary wire destinations + multi-format lake encoders &
 //! decoupled Iceberg REST catalog registration (`#![forbid(unsafe_code)]`, 0 C deps):
 //!
-//! 1. **Native Pure-Rust Kafka / Redpanda Producer:** Direct TCP/TLS + optional SASL
+//! 1. **Native Pure-Rust Kafka / Redpanda Producer:** batches go to the partitions of a topic in
+//!    turn and wait for all in-sync replicas, over TCP/TLS + optional SASL
 //!    (`PLAIN`, `SCRAM-SHA-256`, `SCRAM-SHA-512`, `OAUTHBEARER`, `AWS_MSK_IAM`) + `Produce v3`
 //!    carrying spec-compliant `RecordBatch v2` with RFC 3720 CRC-32C and `none` / `gzip` /
 //!    `zstd` batch compression.
@@ -14,23 +15,26 @@
 //! 5. **Decoupled Apache Iceberg REST Catalog Registration (per ADR-0002):** Lightweight HTTP
 //!    commit payload registering written lake files without embedding `iceberg-rust`.
 
+use crate::destinations::answers::NotTaken;
 use crate::destinations::{
     DestinationConfig, DestinationKind, ExtractedLog, compress_outbound, crc32c, extract_otlp_logs,
     push_json_str,
 };
+use crate::kafka::{Access, Failure, Producer};
+use crate::sources::extra_protocols::{NatsPublisher, NatsServer, validate_nats_token};
 use crate::sources::resolve_secret;
-use crate::tls::HallowHttpClient;
+use crate::tls::{HallowHttpClient, read_body};
 use bytes::Bytes;
-use flate2::Compression;
-use flate2::write::GzEncoder;
 use http::header::{AUTHORIZATION, CONTENT_TYPE, USER_AGENT};
 use http::{Method, Request};
-use http_body_util::{BodyExt, Full};
+use http_body_util::Full;
 use std::fmt::Write as _;
 use std::io::Write as _;
-use std::sync::Arc;
+use std::ops::Range;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
-use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
+use tokio::io::{AsyncRead, AsyncWrite, AsyncWriteExt};
 use tokio::net::{TcpStream, UdpSocket};
 
 const S2S_SIG_LEN: usize = 128;
@@ -40,6 +44,26 @@ const S2S_SIG_LEN: usize = 128;
 pub enum WireDeliverOutcome {
     Delivered { events: usize, bytes: usize },
     Failed(String),
+}
+
+/// What became of the logs of a batch.
+#[derive(Debug, Default)]
+pub(crate) struct WireSent {
+    pub(crate) events: usize,
+    pub(crate) bytes: usize,
+    pub(crate) not_taken: NotTaken,
+}
+
+impl From<WireSent> for WireDeliverOutcome {
+    fn from(sent: WireSent) -> Self {
+        if sent.not_taken.count() > 0 {
+            return Self::Failed(sent.not_taken.reason);
+        }
+        Self::Delivered {
+            events: sent.events,
+            bytes: sent.bytes,
+        }
+    }
 }
 
 // ============================================================================
@@ -58,12 +82,14 @@ fn write_zigzag_varint(val: i64, out: &mut Vec<u8>) {
     out.push(u8::try_from(zz).unwrap_or(0));
 }
 
+#[cfg(test)]
 fn push_kafka_str(buf: &mut Vec<u8>, s: &str) {
     let len = i16::try_from(s.len()).unwrap_or(i16::MAX);
     buf.extend_from_slice(&len.to_be_bytes());
     buf.extend_from_slice(s.as_bytes());
 }
 
+#[cfg(test)]
 fn push_kafka_bytes(buf: &mut Vec<u8>, b: &[u8]) {
     let len = i32::try_from(b.len()).unwrap_or(i32::MAX);
     buf.extend_from_slice(&len.to_be_bytes());
@@ -97,21 +123,10 @@ pub fn encode_kafka_record_batch_v2(logs: &[ExtractedLog], compression: &str) ->
         recs_raw.extend_from_slice(&rec);
     }
 
-    let (codec_bits, encoded_recs) = if compression.eq_ignore_ascii_case("gzip") {
-        let mut gz = GzEncoder::new(Vec::with_capacity(recs_raw.len() / 2), Compression::fast());
-        if gz.write_all(&recs_raw).is_ok()
-            && let Ok(done) = gz.finish()
-        {
-            (1i16, done)
-        } else {
-            (0i16, recs_raw)
-        }
-    } else if compression.eq_ignore_ascii_case("zstd")
-        && let Ok(done) = zstd::bulk::compress(&recs_raw, 1)
-    {
-        (4i16, done)
-    } else {
-        (0i16, recs_raw)
+    let (codec_bits, encoded_recs) = match compress_outbound(compression, Bytes::from(recs_raw)) {
+        (done, Some("gzip")) => (1i16, done),
+        (done, Some(_)) => (4i16, done),
+        (recs_raw, None) => (0i16, recs_raw),
     };
 
     // Everything from `attributes` onward is covered by CRC-32C (Kafka RecordBatch v2 spec).
@@ -166,92 +181,54 @@ pub fn encode_kafka_batches_within_cap(
     out
 }
 
-/// Compute exact NATS `PUB <subject> <len>\r\n<json>\r\n` wire bytes for a slice of logs
-/// and split into chunks each strictly within NATS's 1 MiB `max_payload` cap.
-pub fn split_nats_logs_within_cap(subject: &str, logs: &[ExtractedLog]) -> Vec<(usize, Vec<u8>)> {
-    if logs.is_empty() {
-        return Vec::new();
-    }
+/// The places of logs in their batch, and the commands that send them.
+pub type PlacedChunk = (Vec<usize>, Vec<u8>);
+
+/// The NATS `PUB <subject> <len>\r\n<json>\r\n` commands for logs, in chunks of up to 1 MiB with
+/// the places of their logs, and the places of the logs larger than `max_payload`, which the server
+/// would answer by closing the connection.
+pub fn split_nats_logs_within_cap(
+    subject: &str,
+    logs: &[ExtractedLog],
+    max_payload: usize,
+) -> (Vec<PlacedChunk>, Vec<usize>) {
     let cap = DestinationKind::Nats
         .vendor_payload_cap()
         .map_or(1024 * 1024, |c| c.max_wire_bytes);
-    let encode_chunk = |slice: &[ExtractedLog]| -> Vec<u8> {
-        let mut out = String::with_capacity(slice.len().saturating_mul(160));
-        let mut json = String::with_capacity(256);
-        for log in slice {
-            json.clear();
-            let _ = write!(
-                json,
-                "{{\"timestamp_ns\":{},\"severity_number\":{},\"severity_text\":",
-                log.timestamp_ns, log.severity_number
-            );
-            push_json_str(&mut json, &log.severity_text);
-            json.push_str(",\"service_name\":");
-            push_json_str(&mut json, &log.service_name);
-            json.push_str(",\"body\":");
-            push_json_str(&mut json, &log.body);
-            json.push('}');
-            let _ = write!(out, "PUB {subject} {}\r\n{json}\r\n", json.len());
+    let (mut chunks, mut too_large) = (Vec::new(), Vec::new());
+    let (mut places, mut wire) = (Vec::new(), Vec::new());
+    let (mut json, mut head) = (String::with_capacity(256), String::new());
+    for (place, log) in logs.iter().enumerate() {
+        json.clear();
+        let _ = write!(
+            json,
+            "{{\"timestamp_ns\":{},\"severity_number\":{},\"severity_text\":",
+            log.timestamp_ns, log.severity_number
+        );
+        push_json_str(&mut json, &log.severity_text);
+        json.push_str(",\"service_name\":");
+        push_json_str(&mut json, &log.service_name);
+        json.push_str(",\"body\":");
+        push_json_str(&mut json, &log.body);
+        json.push('}');
+        if json.len() > max_payload {
+            too_large.push(place);
+            continue;
         }
-        out.into_bytes()
-    };
-    let mut out = Vec::new();
-    let mut stack: Vec<&[ExtractedLog]> = vec![logs];
-    while let Some(chunk) = stack.pop() {
-        let wire = encode_chunk(chunk);
-        if wire.len() <= cap || chunk.len() <= 1 {
-            out.push((chunk.len(), wire));
-        } else {
-            let mid = chunk.len() / 2;
-            stack.push(&chunk[mid..]);
-            stack.push(&chunk[..mid]);
+        head.clear();
+        let _ = write!(head, "PUB {subject} {}\r\n", json.len());
+        if !places.is_empty() && wire.len() + head.len() + json.len() + 2 > cap {
+            chunks.push((std::mem::take(&mut places), std::mem::take(&mut wire)));
+        }
+        places.push(place);
+        for part in [&head, &json, "\r\n"] {
+            wire.extend_from_slice(part.as_bytes());
         }
     }
-    out
-}
-
-fn build_kafka_request_frame(
-    api_key: i16,
-    api_version: i16,
-    corr_id: i32,
-    client_id: &str,
-    body: &[u8],
-) -> Vec<u8> {
-    let mut frame = Vec::with_capacity(14 + client_id.len() + body.len());
-    frame.extend_from_slice(&0i32.to_be_bytes());
-    frame.extend_from_slice(&api_key.to_be_bytes());
-    frame.extend_from_slice(&api_version.to_be_bytes());
-    frame.extend_from_slice(&corr_id.to_be_bytes());
-    push_kafka_str(&mut frame, client_id);
-    frame.extend_from_slice(body);
-    let len = i32::try_from(frame.len() - 4).unwrap_or(0);
-    frame[0..4].copy_from_slice(&len.to_be_bytes());
-    frame
-}
-
-async fn kafka_wire_rpc<S: WireIo + ?Sized>(
-    stream: &mut S,
-    api_key: i16,
-    api_version: i16,
-    corr_id: i32,
-    body: &[u8],
-) -> std::io::Result<Vec<u8>> {
-    let frame = build_kafka_request_frame(api_key, api_version, corr_id, "hallow-prod", body);
-    stream.write_all(&frame).await?;
-    let mut lb = [0u8; 4];
-    stream.read_exact(&mut lb).await?;
-    let len = usize::try_from(i32::from_be_bytes(lb)).map_err(|_| {
-        std::io::Error::new(std::io::ErrorKind::InvalidData, "negative kafka response")
-    })?;
-    if !(4..=16 * 1024 * 1024).contains(&len) {
-        return Err(std::io::Error::new(
-            std::io::ErrorKind::InvalidData,
-            "invalid kafka response length",
-        ));
+    if !places.is_empty() {
+        chunks.push((places, wire));
     }
-    let mut resp = vec![0u8; len];
-    stream.read_exact(&mut resp).await?;
-    Ok(resp[4..].to_vec())
+    (chunks, too_large)
 }
 
 async fn connect_wire_tcp(cfg: &DestinationConfig, addr: &str) -> std::io::Result<Box<dyn WireIo>> {
@@ -283,7 +260,6 @@ fn non_empty_trimmed(raw: &str) -> Option<String> {
 
 fn build_dest_sasl_config(
     cfg: &DestinationConfig,
-    broker: &str,
 ) -> Result<Option<crate::kafka_auth::KafkaSaslConfig>, String> {
     let mech = crate::kafka_auth::SaslMechanism::parse(&cfg.sasl_mechanism)?;
     match mech {
@@ -299,7 +275,6 @@ fn build_dest_sasl_config(
                 oauth_client_secret: resolve_secret(&cfg.oauth_client_secret_env, ""),
                 oauth_scope: non_empty_trimmed(&cfg.oauth_scope),
                 oauth_extensions: cfg.oauth_extensions.clone(),
-                broker_host: broker.to_owned(),
                 tls: cfg.tls.clone(),
                 ..Default::default()
             }))
@@ -307,7 +282,6 @@ fn build_dest_sasl_config(
         crate::kafka_auth::SaslMechanism::AwsMskIam => {
             Ok(Some(crate::kafka_auth::KafkaSaslConfig {
                 mechanism: mech,
-                broker_host: broker.to_owned(),
                 aws_region: non_empty_trimmed(&cfg.region),
                 aws_role_arn: non_empty_trimmed(&cfg.aws_role_arn),
                 tls: cfg.tls.clone(),
@@ -326,7 +300,6 @@ fn build_dest_sasl_config(
                     mechanism: mech,
                     username: cfg.username.trim().to_owned(),
                     password: pw,
-                    broker_host: broker.to_owned(),
                     tls: cfg.tls.clone(),
                     ..Default::default()
                 }))
@@ -337,183 +310,204 @@ fn build_dest_sasl_config(
     }
 }
 
-/// Deliver an OTLP log batch directly to Kafka / Redpanda via `Produce v3` (`RecordBatch v2`).
-#[allow(clippy::too_many_lines)]
-pub async fn send_kafka_batch(cfg: &DestinationConfig, otlp_payload: &Bytes) -> WireDeliverOutcome {
-    let logs = extract_otlp_logs(otlp_payload);
-    if logs.is_empty() {
-        return WireDeliverOutcome::Delivered {
-            events: 0,
-            bytes: 0,
-        };
-    }
-    let broker = cfg
-        .brokers
-        .first()
-        .map(String::as_str)
-        .filter(|s| !s.is_empty())
-        .unwrap_or(cfg.endpoint.trim());
-    if broker.is_empty() {
-        return WireDeliverOutcome::Failed("missing kafka broker address".to_owned());
-    }
-    let raw_topic = if cfg.topic.trim().is_empty() {
-        "hallow-events"
-    } else {
-        cfg.topic.trim()
-    };
-    let topic_owned;
-    let topic = if crate::expr::has_template_vars(raw_topic) {
-        let first = &logs[0];
-        topic_owned = crate::expr::interpolate_template(
-            raw_topic,
-            |k| match k {
-                "service" | "service.name" => Some(first.service_name.as_str()),
-                "severity" | "level" => Some(first.severity_text.as_str()),
-                _ => None,
-            },
-            "hallow-events",
-        );
-        topic_owned.as_str()
-    } else {
-        raw_topic
-    };
-    let timeout = Duration::from_millis(cfg.timeout_ms.clamp(200, 60_000));
-    let capped_batches = encode_kafka_batches_within_cap(&logs, &cfg.compression);
+/// The clients of a Kafka destination. Their connections stay open.
+#[derive(Default)]
+pub(crate) struct KafkaSender {
+    idle: Mutex<Vec<Producer>>,
+}
 
-    // Optional SASL authentication (`PLAIN`, `SCRAM-SHA-256`, `SCRAM-SHA-512`, `OAUTHBEARER`, `AWS_MSK_IAM`)
-    let sasl_cfg = match build_dest_sasl_config(cfg, broker) {
-        Ok(c) => c,
-        Err(e) => return WireDeliverOutcome::Failed(e),
-    };
+/// So many refused requests in a row mean that it is not about single logs.
+const MAX_KAFKA_REFUSALS: usize = 32;
+/// Which partition is the next one, so that not all clients begin with the same.
+static KAFKA_TURN: AtomicUsize = AtomicUsize::new(0);
 
-    let fut = async {
-        let mut stream = connect_wire_tcp(cfg, broker)
-            .await
-            .map_err(|e| format!("kafka connect: {e}"))?;
-
-        let mut corr_id = 0i32;
-        if let Some(ref scfg) = sasl_cfg {
-            crate::kafka_auth::authenticate_kafka_sasl_with_config(
-                stream.as_mut(),
-                "hallow-prod",
-                scfg,
-                &mut corr_id,
-            )
-            .await
-            .map_err(|e| format!("kafka sasl auth: {e}"))?;
+impl KafkaSender {
+    fn producer(&self, cfg: &DestinationConfig) -> Result<Producer, String> {
+        if let Some(producer) = self.idle.lock().ok().and_then(|mut idle| idle.pop()) {
+            return Ok(producer);
         }
+        let access = Access {
+            brokers: addresses(cfg),
+            client_id: "hallow-prod".to_owned(),
+            tls: cfg.tls_enabled.then(|| cfg.tls.clone()),
+            sasl: build_dest_sasl_config(cfg)?,
+            timeout: Duration::from_millis(cfg.timeout_ms.clamp(200, 60_000)),
+        };
+        let turn = KAFKA_TURN.fetch_add(1, Ordering::Relaxed);
+        Ok(Producer::new(access, turn))
+    }
 
-        let mut total_events = 0usize;
-        let mut total_bytes = 0usize;
-        for (ev_count, record_batch) in &capped_batches {
-            corr_id += 1;
-            // Produce v3 request (API key=0, version=3): transactional_id=null, acks=1, timeout_ms=5000
-            let mut body = Vec::with_capacity(64 + topic.len() + record_batch.len());
-            body.extend_from_slice(&(-1i16).to_be_bytes()); // transactional_id = null
-            body.extend_from_slice(&1i16.to_be_bytes()); // acks = 1 (leader)
-            body.extend_from_slice(&5_000i32.to_be_bytes()); // timeout_ms
-            body.extend_from_slice(&1i32.to_be_bytes()); // 1 topic
-            push_kafka_str(&mut body, topic);
-            body.extend_from_slice(&1i32.to_be_bytes()); // 1 partition
-            body.extend_from_slice(&0i32.to_be_bytes()); // partition 0
-            push_kafka_bytes(&mut body, record_batch);
-
-            let resp = kafka_wire_rpc(stream.as_mut(), 0, 3, corr_id, &body)
-                .await
-                .map_err(|e| format!("kafka produce rpc: {e}"))?;
-            // Parse Produce v3 response error code: topics_count(4) + topic_str(2+n) + parts(4) + pid(4) + err(2)
-            if resp.len() >= 16 {
-                let tlen = usize::try_from(i16::from_be_bytes([resp[4], resp[5]])).unwrap_or(0);
-                let err_off = 6 + tlen + 4 + 4;
-                if let Some(eb) = resp.get(err_off..err_off + 2) {
-                    let code = i16::from_be_bytes([eb[0], eb[1]]);
-                    if code != 0 {
-                        return Err(format!("kafka broker error code {code}"));
+    /// Send the logs of a batch, which all go to one topic, via `Produce v3` (`RecordBatch v2`).
+    pub(crate) async fn send(&self, cfg: &DestinationConfig, otlp_payload: &Bytes) -> WireSent {
+        let logs = extract_otlp_logs(otlp_payload);
+        let mut sent = WireSent::default();
+        let Some(first) = logs.first() else {
+            return sent;
+        };
+        let topic = name_for_log(&cfg.topic, "hallow-events", first);
+        let mut producer = match self.producer(cfg) {
+            Ok(producer) => producer,
+            Err(reason) => {
+                sent.not_taken = NotTaken::all(logs.len(), &reason);
+                return sent;
+            }
+        };
+        let mut left = Vec::new();
+        push_kafka_batches(&mut left, &logs, 0, &cfg.compression);
+        let mut refusals = 0;
+        while let Some((at, batch)) = left.pop() {
+            match producer.send(&topic, &batch).await {
+                Ok(()) => {
+                    sent.events += at.len();
+                    sent.bytes += batch.len();
+                }
+                Err(Failure::Code(code)) if code.refuses_records() => {
+                    refusals += 1;
+                    sent.not_taken.reason = format!("kafka: {code}");
+                    if at.len() == 1 || (sent.events == 0 && refusals > MAX_KAFKA_REFUSALS) {
+                        sent.not_taken.refused.extend(at);
+                        continue;
+                    }
+                    // One bad log does not keep the others from being delivered.
+                    let half = at.start + at.len() / 2;
+                    for part in [half..at.end, at.start..half] {
+                        push_kafka_batches(
+                            &mut left,
+                            &logs[part.clone()],
+                            part.start,
+                            &cfg.compression,
+                        );
                     }
                 }
+                Err(failure) => {
+                    sent.not_taken.reason = format!("kafka: {failure}");
+                    let rest = left.drain(..).flat_map(|(at, _)| at);
+                    sent.not_taken.again.extend(at.chain(rest));
+                }
             }
-            total_events += *ev_count;
-            total_bytes += record_batch.len();
         }
-        Ok((total_events, total_bytes))
-    };
-
-    match tokio::time::timeout(timeout, fut).await {
-        Ok(Ok((events, bytes))) => WireDeliverOutcome::Delivered { events, bytes },
-        Ok(Err(e)) => WireDeliverOutcome::Failed(e),
-        Err(_) => WireDeliverOutcome::Failed("kafka produce timeout".to_owned()),
+        if let Ok(mut idle) = self.idle.lock() {
+            idle.push(producer);
+        }
+        sent
     }
+}
+
+/// Encode `logs`, the first of which is at `first`, and put them on `stack` with the first on top.
+fn push_kafka_batches(
+    stack: &mut Vec<(Range<usize>, Vec<u8>)>,
+    logs: &[ExtractedLog],
+    first: usize,
+    compression: &str,
+) {
+    let mut at = first;
+    let bottom = stack.len();
+    for (count, batch) in encode_kafka_batches_within_cap(logs, compression) {
+        stack.push((at..at + count, batch));
+        at += count;
+    }
+    stack[bottom..].reverse();
+}
+
+/// The topic or subject of `log`.
+fn name_for_log(template: &str, default: &str, log: &ExtractedLog) -> String {
+    let template = match template.trim() {
+        "" => default,
+        template => template,
+    };
+    if !crate::expr::has_template_vars(template) {
+        return template.to_owned();
+    }
+    crate::expr::interpolate_template(
+        template,
+        |k| match k {
+            "service" | "service.name" => Some(log.service_name.as_str()),
+            "severity" | "level" => Some(log.severity_text.as_str()),
+            _ => None,
+        },
+        default,
+    )
+}
+
+/// Deliver an OTLP log batch directly to Kafka / Redpanda.
+pub async fn send_kafka_batch(cfg: &DestinationConfig, otlp_payload: &Bytes) -> WireDeliverOutcome {
+    KafkaSender::default().send(cfg, otlp_payload).await.into()
 }
 
 /// Deliver an OTLP log batch directly to a `NATS` / `JetStream` broker (`PUB <subject>`),
 /// supporting dynamic `${service}` / `${severity}` subject interpolation.
 pub async fn send_nats_batch(cfg: &DestinationConfig, otlp_payload: &Bytes) -> WireDeliverOutcome {
+    send_nats(cfg, otlp_payload).await.into()
+}
+
+pub(crate) async fn send_nats(cfg: &DestinationConfig, otlp_payload: &Bytes) -> WireSent {
     let logs = extract_otlp_logs(otlp_payload);
-    if logs.is_empty() {
-        return WireDeliverOutcome::Delivered {
-            events: 0,
-            bytes: 0,
-        };
-    }
-    let addr = cfg
-        .brokers
-        .first()
-        .map(String::as_str)
-        .filter(|s| !s.is_empty())
-        .unwrap_or(cfg.endpoint.trim());
-    if addr.is_empty() {
-        return WireDeliverOutcome::Failed("missing NATS server address".to_owned());
-    }
-    let raw_subj = if cfg.topic.trim().is_empty() {
-        "hallow.events"
-    } else {
-        cfg.topic.trim()
+    let mut sent = WireSent::default();
+    let Some(first) = logs.first() else {
+        return sent;
     };
-    let subj_owned;
-    let subject = if crate::expr::has_template_vars(raw_subj) {
-        let first = &logs[0];
-        subj_owned = crate::expr::interpolate_template(
-            raw_subj,
-            |k| match k {
-                "service" | "service.name" => Some(first.service_name.as_str()),
-                "severity" | "level" => Some(first.severity_text.as_str()),
-                _ => None,
-            },
-            "hallow.events",
-        );
-        subj_owned.as_str()
-    } else {
-        raw_subj
-    };
-    let token = resolve_secret(&cfg.token_env, &cfg.token);
+    let subject = name_for_log(&cfg.topic, "hallow.events", first);
     let timeout = Duration::from_millis(cfg.timeout_ms.clamp(200, 60_000));
-    let chunks = split_nats_logs_within_cap(subject, &logs);
-    let mut offset = 0usize;
-    let mut total_events = 0usize;
-    let mut total_bytes = 0usize;
-    for (ev_count, wire) in chunks {
-        let slice = &logs[offset..offset + ev_count];
-        offset += ev_count;
-        match crate::sources::extra_protocols::nats_publish_batch(
-            addr,
-            subject,
-            token.as_deref(),
-            slice,
-            timeout,
-        )
-        .await
-        {
-            Ok(events) => {
-                total_events += events;
-                total_bytes += wire.len();
-            }
-            Err(reason) => return WireDeliverOutcome::Failed(reason),
+    let mut publisher = match connect_nats_publisher(cfg, &subject).await {
+        Ok(publisher) => publisher,
+        Err(reason) => {
+            sent.not_taken = NotTaken::all(logs.len(), &reason);
+            return sent;
+        }
+    };
+    let max = publisher.max_payload;
+    let (chunks, too_large) = split_nats_logs_within_cap(&subject, &logs, max);
+    if !too_large.is_empty() {
+        sent.not_taken.reason = format!("larger than the {max} bytes NATS takes");
+        sent.not_taken.refused = too_large;
+    }
+    for (places, commands) in chunks {
+        if !sent.not_taken.again.is_empty() {
+            sent.not_taken.again.extend(places);
+        } else if let Err(reason) = publisher.publish(&commands, timeout).await {
+            sent.not_taken.reason = reason;
+            sent.not_taken.again.extend(places);
+        } else {
+            sent.events += places.len();
+            sent.bytes += commands.len();
         }
     }
-    WireDeliverOutcome::Delivered {
-        events: total_events,
-        bytes: total_bytes,
+    sent
+}
+
+/// Connect to the first server that answers.
+async fn connect_nats_publisher(
+    cfg: &DestinationConfig,
+    subject: &str,
+) -> Result<NatsPublisher, String> {
+    validate_nats_token(subject, "subject")?;
+    let token = resolve_secret(&cfg.token_env, &cfg.token);
+    let password = resolve_secret(&cfg.password_env, &cfg.password);
+    let mut failed = "missing NATS server address".to_owned();
+    for addr in addresses(cfg) {
+        let server = NatsServer {
+            addr: &addr,
+            tls: cfg.tls_enabled.then_some(&cfg.tls),
+            token: token.as_deref(),
+            user: cfg.username.trim(),
+            password: password.as_deref(),
+        };
+        match NatsPublisher::connect(server).await {
+            Ok(publisher) => return Ok(publisher),
+            Err(reason) => failed = reason,
+        }
     }
+    Err(failed)
+}
+
+/// The `brokers` of `cfg`, or its `endpoint` without any.
+fn addresses(cfg: &DestinationConfig) -> Vec<String> {
+    let brokers = cfg.brokers.iter().map(String::as_str);
+    let mut addresses: Vec<_> = brokers.filter_map(non_empty_trimmed).collect();
+    if addresses.is_empty() {
+        addresses.extend(non_empty_trimmed(&cfg.endpoint));
+    }
+    addresses
 }
 
 // ============================================================================
@@ -859,7 +853,7 @@ pub async fn register_iceberg_files(
         .map_err(|e| e.to_string())?;
     let resp = client.request(req).await.map_err(|e| e.to_string())?;
     let status = resp.status();
-    let _ = resp.into_body().collect().await;
+    let _ = read_body(resp, 1024 * 1024, Duration::from_secs(10)).await;
     if status.is_success() {
         Ok(())
     } else {
@@ -870,12 +864,14 @@ pub async fn register_iceberg_files(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::kafka::tests::only_partition;
     use crate::sources::streaming::decode_kafka_record_batches;
     use crate::sources::{
         OtlpLogBatchEncoder, SourceMetrics, SourceSink, SplunkS2sSourceConfig, SyslogSourceConfig,
         spawn_splunk_s2s_source, spawn_syslog_source,
     };
     use http::{Response, StatusCode};
+    use http_body_util::BodyExt as _;
     use hyper::body::Incoming;
     use hyper::service::service_fn;
     use hyper_util::rt::{TokioExecutor, TokioIo};
@@ -883,6 +879,7 @@ mod tests {
     use std::convert::Infallible;
     use std::sync::Mutex;
     use std::sync::atomic::Ordering;
+    use tokio::io::AsyncReadExt as _;
     use tokio::net::TcpListener;
     use tokio::sync::watch;
 
@@ -950,6 +947,11 @@ mod tests {
                         let mut resp = Vec::new();
                         resp.extend_from_slice(&corr.to_be_bytes());
                         match api_key {
+                            3 => {
+                                let cid =
+                                    usize::try_from(i16::from_be_bytes([req[8], req[9]])).unwrap();
+                                resp.extend(only_partition(&req[10 + cid..]));
+                            }
                             17 => {
                                 resp.extend_from_slice(&0i16.to_be_bytes());
                                 resp.extend_from_slice(&1i32.to_be_bytes());
@@ -1267,6 +1269,41 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn nats_refuses_only_the_log_that_is_too_large() {
+        let mut enc = crate::sources::OtlpLogBatchEncoder::new("t");
+        let large = [b'x'; 600];
+        for body in [&b"first"[..], &large, b"last"] {
+            enc.push_record(b"app", 1, 9, b"INFO", body, &[]);
+        }
+        let (wire, _) = enc.finish().unwrap();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let cfg = DestinationConfig {
+            kind: crate::destinations::DestinationKind::Nats,
+            endpoint: listener.local_addr().unwrap().to_string(),
+            timeout_ms: 2_000,
+            ..Default::default()
+        };
+        let server = tokio::spawn(async move {
+            let (mut s, _) = listener.accept().await.unwrap();
+            s.write_all(b"INFO {\"server_id\":\"t\",\"max_payload\":512}\r\n")
+                .await
+                .unwrap();
+            let (mut buf, mut seen) = ([0u8; 2048], String::new());
+            while !seen.ends_with("PING\r\n") {
+                let n = s.read(&mut buf).await.unwrap();
+                seen.push_str(std::str::from_utf8(&buf[..n]).unwrap());
+            }
+            s.write_all(b"PONG\r\n").await.unwrap();
+            seen
+        });
+        let sent = send_nats(&cfg, &wire).await;
+        assert_eq!((sent.events, sent.not_taken.refused), (2, vec![1]));
+        assert!(sent.not_taken.again.is_empty());
+        let seen = server.await.unwrap();
+        assert!(seen.contains("first") && seen.contains("last") && !seen.contains("xxx"));
+    }
+
+    #[tokio::test]
     async fn nats_destination_live_publish_and_dynamic_subject_routing() {
         let mut enc = crate::sources::OtlpLogBatchEncoder::new("t");
         enc.push_record(
@@ -1304,7 +1341,8 @@ mod tests {
                         break;
                     }
                     total.push_str(&String::from_utf8_lossy(&buf[..n]));
-                    if total.contains("card fail") {
+                    if total.ends_with("PING\r\n") {
+                        s.write_all(b"PONG\r\n").await.unwrap();
                         break;
                     }
                 }
@@ -1424,6 +1462,11 @@ mod tests {
                     let mut resp = Vec::new();
                     resp.extend_from_slice(&corr.to_be_bytes());
                     match api_key {
+                        3 => {
+                            let cid =
+                                usize::try_from(i16::from_be_bytes([req[8], req[9]])).unwrap();
+                            resp.extend(only_partition(&req[10 + cid..]));
+                        }
                         17 => {
                             let mlen =
                                 usize::try_from(i16::from_be_bytes([body[0], body[1]])).unwrap();
@@ -1559,10 +1602,13 @@ mod tests {
             "expected Delivered, got {out:?}"
         );
 
-        // Verify exact 4-step sequence & correlation IDs: SaslHandshake(1) -> SaslAuth(2) -> SaslAuth(3) -> Produce(4)
+        // Verify exact sequence & correlation IDs: SaslHandshake -> 2 x SaslAuth -> Metadata -> Produce
         {
             let steps = seen_steps.lock().unwrap();
-            assert_eq!(steps.as_slice(), &[(17, 1), (36, 2), (36, 3), (0, 4)]);
+            assert_eq!(
+                steps.as_slice(),
+                &[(17, 1), (36, 2), (36, 3), (3, 4), (0, 5)]
+            );
             let batches = seen_batches.lock().unwrap();
             assert_eq!(batches.len(), 1);
             let b = &batches[0];
@@ -1634,6 +1680,10 @@ mod tests {
                 let mut resp = Vec::new();
                 resp.extend_from_slice(&corr.to_be_bytes());
                 match api_key {
+                    3 => {
+                        let cid = usize::try_from(i16::from_be_bytes([req[8], req[9]])).unwrap();
+                        resp.extend(only_partition(&req[10 + cid..]));
+                    }
                     17 => {
                         assert_eq!(api_ver, 1);
                         let mlen = usize::try_from(i16::from_be_bytes([body[0], body[1]])).unwrap();
@@ -1704,9 +1754,7 @@ mod tests {
             aws_role_arn: "arn:aws:iam::123456789012:role/msk-writer".to_owned(),
             ..Default::default()
         };
-        let built = build_dest_sasl_config(&msk_cfg, &msk_cfg.brokers[0])
-            .unwrap()
-            .unwrap();
+        let built = build_dest_sasl_config(&msk_cfg).unwrap().unwrap();
         assert_eq!(built.mechanism, crate::kafka_auth::SaslMechanism::AwsMskIam);
         assert_eq!(built.aws_region.as_deref(), Some("us-east-1"));
         assert_eq!(

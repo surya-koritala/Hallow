@@ -2,6 +2,61 @@
 
 All notable changes to **Hallow** are documented in this file.
 
+## [0.28.4] - 2026-12-28
+### Fixed (Kafka and NATS Lost or Missed Logs)
+> **Action required if you read from Kafka or write to it:** `[sources.kafka]` now joins its `consumer_group` and saves its position there, so the user needs the right to read that group. Without it, Hallow reads all partitions itself and starts at `start_offset` after a restart, as before. The Kafka destination now writes to all partitions in turn. It wrote only to partition 0.
+
+- **Kafka source reads every partition from the right broker (`src/sources/streaming.rs`):** It asked only the first broker in the list, so partitions with another leader were not read, and nothing was read when that broker was down.
+- **A restart continues where it stopped:** Positions are saved in the consumer group after the logs were handed over. Several Hallows with the same group share the partitions, and when one stops, the others take over.
+- **Logs wait when the queue is full.** They were dropped.
+- **lz4 batches are read.** They were skipped.
+- **zstd works with Kafka:** Brokers refused logs that Hallow compressed with zstd, and did not give out logs of topics that are stored with zstd. Both need newer versions of the requests, which Hallow now uses.
+- **Kafka destination uses all brokers (`src/kafka.rs`):** It finds the leader of each partition, follows it when it changes, and waits until all in-sync copies have the logs. When one log is too large for the topic, only that log is refused and not its whole batch.
+- **NATS destination waits until the server has the logs (`src/destinations/wire_sinks.rs`):** Errors that the server reports later, such as a missing permission, are now seen. All servers in the list are tried, TLS and user names work, and logs above the server's `max_payload` are refused one by one.
+- **NATS source notices a dead connection** and connects again, also to servers that ask for TLS.
+
+### Fixed (Other Lost or Repeated Logs)
+- **Only the logs that were not taken are sent again (`src/destinations/router.rs`):** When Elasticsearch, OpenSearch, Kinesis, CloudWatch Logs, BigQuery or an OTLP collector takes a part of a batch, the rest is sent again or set aside. Refused logs were lost without a word.
+- **Failover routes keep traces and metrics:** They went to targets that do not take them and were lost.
+- **One batch that is always refused no longer holds up the others.**
+- **Windows events, journald and Kubernetes events wait when the queue is full (`src/sources/evtx.rs`, `src/sources/edge.rs`):** They were dropped, and the saved journald position moved on.
+- **Windows events continue after a restart:** Set `checkpoint_path` under `[sources.evtx]`. The Windows installer does this for new installations. Events are also read after a log was cleared.
+- **Kubernetes events are not sent twice after a restart:** Set `checkpoint_path` under `[sources.k8s_events]`.
+- **A connection that went silent is replaced (`src/tls.rs`):** When a load balancer or firewall forgot an HTTP/2 connection, every request on it timed out, for up to 15 minutes. It is now checked after 20 seconds without an answer.
+
+### Fixed (Patterns in Rules)
+- **Patterns with `.`, `[^ ]` or `\S` work (`src/pipeline.rs`, `src/pii.rs`):** Rules, `regex_extract`, your own `[pii]` patterns and the search in live logs refused them with "error parsing pattern 0".
+- **Rules find text with letters such as `é` or `ñ`.** They never matched it.
+- **A route with the output `null` drops its logs.** The console said so, but they were still sent when no destination asked for an output by name.
+- **The rules editor keeps the cursor while you type.** It lost it after every letter. It also shows the right rule set of a route after you change a step.
+
+### Security
+> **Action required if you set an admin token and a script reads `/api/` without it:** Send the token as `Authorization: Bearer …`. `/healthz`, `/readyz` and `/metrics` stay open.
+
+> **Action required if you use `[pii]`:** Up to `v0.28.3`, card numbers that a program sent as a number, and e-mail addresses with `%40` in them, went to your destinations as they came. Check what those stored.
+
+- **Card numbers that are numbers are masked (`src/pii.rs`):** In OpenTelemetry fields, and in JSON after a `parse_json` step, masking only looked at texts. Your own rules look at numbers too.
+- **E-mail addresses in web addresses are masked,** such as `/users?mail=alice%40example.com`.
+- **Reading the settings and live logs needs the admin token (`src/server.rs`):** With `admin_auth_token` set, changes were refused without it, but `GET /api/v1/config`, `/api/v1/capture` and the other pages of the API answered anyone who could reach the admin port. A leader has no token for its machines, so it cannot show the live logs of a machine that has one.
+- **Addresses are shown without their secrets (`src/tls.rs`):** Passwords, keys and webhook tokens in the address of a destination were visible in the console, its API and some log lines.
+- **Container image on Debian 13 (`Dockerfile`).** It was Debian 12.
+
+### Changed (Error Messages)
+- **The reason for a refused batch has the server's message.** It was only the HTTP status.
+- **Docs:** Corrected claims such as "zero C dependencies" and "100% lossless", and replaced old burst numbers with the current ones.
+
+### Fixed (Long Syslog Messages Were Cut)
+- **Messages up to 1 MB arrive whole (`src/sources/syslog.rs`):** The default of `max_line_bytes` was 64 KB, and a longer message arrived in pieces. It is now 1 MB. A message that is longer than the limit is cut at a word, and `hallow_source_messages_cut_total{source="syslog"}` counts it. If you set `max_line_bytes` yourself, nothing changes.
+- **Large batches are not refused (`src/destinations/router.rs`):** A batch larger than `max_queue_bytes` was dropped. It now goes through when the queue is empty.
+
+### Changed (Speed and Memory)
+- **Crash-safe disk queue about 200 times faster (`src/wal.rs`):** With `wal_mode = "always"` and `wal_sync_mode = "fsync"`, every batch waited for its own flush to the disk. Batches that come in at the same time now share one. A sender still gets its answer only after its data is on the disk. If the disk reports an error, the sender gets an error and sends again.
+- **Faster container image (`Dockerfile`):** The image was built with musl, which copies memory slowly. It now uses glibc and is 62 MB instead of 36 MB. On 160-byte logs, the binary with glibc ran 17% faster than the one from the old image, and on 3 KB logs 3% faster.
+- **Less memory with many connections:** 10,000 open syslog connections now take about 320 MB instead of 2.7 GB.
+- **Batches of all connections share 64 MB (`src/sources/mod.rs`):** Each connection collected up to 512 KB, no matter how many there were. With a memory limit the share is smaller.
+- **Freed memory goes back to the system at once with a memory limit of 2 GB or less (`src/main.rs`):** With large logs on hundreds of connections, a container with a limit of 512 MB could get killed when a destination came back after an outage. This costs about 2% of the top speed with large logs. To turn it off, set `MIMALLOC_PURGE_DELAY=1000`.
+- **Smaller network buffers with a memory limit of 2 GB or less (`src/sources/mod.rs`):** Linux counts them as memory of the container, which could get it killed while a destination was down.
+
 ## [0.28.3] - 2026-12-28
 ### Fixed (Wrong Year on Syslog Messages From January 1)
 - **Dates without a year get the right one (`src/tape.rs`):** Classic syslog dates such as `Jan  2 10:00:00` have no year. Every version up to `v0.28.2` puts them in 2026, so from January 1, 2027 these logs would be dated a year back. The year now comes from the clock: it is the last one in which the date is not in the future. This also applies to `parse_syslog` and `auto_timestamp` in pipelines.

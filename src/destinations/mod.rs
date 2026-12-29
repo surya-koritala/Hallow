@@ -7,6 +7,7 @@
 //! `Elasticsearch/OpenSearch`, `Grafana Loki`, `ClickHouse`, `Prometheus Remote Write`,
 //! `Kafka/Redpanda`, `Syslog`, `Snowflake/BigQuery/Sentinel/LogScale/SecOps/Slack/PagerDuty`).
 
+pub mod answers;
 pub(crate) mod fields;
 pub mod http_sinks;
 pub mod router;
@@ -20,6 +21,7 @@ use crate::wire::{append_len_field, encode_varint, scan_export_logs_request};
 use bytes::{Bytes, BytesMut};
 use serde::Deserialize;
 use std::borrow::Cow;
+use std::cell::RefCell;
 use std::collections::BTreeMap;
 use std::fmt::Write as _;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -852,10 +854,10 @@ impl DestinationConfig {
             _ => String::new(),
         };
         DestinationMeta {
-            endpoint,
+            endpoint: crate::tls::without_secrets(&endpoint),
             resource,
             compression: self.compression.clone(),
-            dlq_uri: self.dlq_uri.clone(),
+            dlq_uri: crate::tls::without_secrets(&self.dlq_uri),
             auth_mode: self.auth_mode.clone(),
         }
     }
@@ -1747,22 +1749,80 @@ pub fn crc32c(bytes: &[u8]) -> u32 {
 
 /// Compress outbound HTTP payload (`gzip`, `zstd`, or passthrough `none`).
 pub fn compress_outbound(mode: &str, raw: Bytes) -> (Bytes, Option<&'static str>) {
-    if mode.eq_ignore_ascii_case("gzip") {
-        let mut enc = flate2::write::GzEncoder::new(
-            Vec::with_capacity(raw.len() / 2),
-            flate2::Compression::fast(),
-        );
-        if std::io::Write::write_all(&mut enc, &raw).is_ok()
-            && let Ok(done) = enc.finish()
-        {
-            return (Bytes::from(done), Some("gzip"));
+    let (compress, encoding): (fn(&mut Compressors, &[u8]) -> bool, _) =
+        if mode.eq_ignore_ascii_case("gzip") {
+            (Compressors::gzip, "gzip")
+        } else if mode.eq_ignore_ascii_case("zstd") {
+            (Compressors::zstd, "zstd")
+        } else {
+            return (raw, None);
+        };
+    let done = COMPRESSORS.with_borrow_mut(|with| {
+        let done = compress(with, &raw).then(|| Bytes::copy_from_slice(&with.out));
+        with.out.clear();
+        with.out.shrink_to(KEPT_COMPRESSED_BYTES);
+        done
+    });
+    done.map_or((raw, None), |done| (done, Some(encoding)))
+}
+
+/// A thread keeps this much room for what it compresses.
+const KEPT_COMPRESSED_BYTES: usize = 1024 * 1024;
+
+thread_local! {
+    static COMPRESSORS: RefCell<Compressors> = const {
+        RefCell::new(Compressors { gzip: None, zstd: None, out: Vec::new() })
+    };
+}
+
+/// The state of a compressor is hundreds of kilobytes, so each thread sets it up only once.
+struct Compressors {
+    gzip: Option<flate2::Compress>,
+    zstd: Option<zstd::bulk::Compressor<'static>>,
+    out: Vec<u8>,
+}
+
+impl Compressors {
+    /// Compress `raw` to `out`. Returns false if that fails.
+    fn zstd(&mut self, raw: &[u8]) -> bool {
+        if self.zstd.is_none() {
+            self.zstd = zstd::bulk::Compressor::new(1).ok();
         }
-    } else if mode.eq_ignore_ascii_case("zstd")
-        && let Ok(done) = zstd::bulk::compress(&raw, 1)
-    {
-        return (Bytes::from(done), Some("zstd"));
+        let Some(zstd) = &mut self.zstd else {
+            return false;
+        };
+        self.out.reserve(zstd::zstd_safe::compress_bound(raw.len()));
+        zstd.compress_to_buffer(raw, &mut self.out).is_ok()
     }
-    (raw, None)
+
+    /// Same as [`Self::zstd`] for gzip.
+    fn gzip(&mut self, raw: &[u8]) -> bool {
+        let level = flate2::Compression::fast();
+        let gzip = self
+            .gzip
+            .get_or_insert_with(|| flate2::Compress::new(level, false));
+        gzip.reset();
+        // No name and no time, fastest compression, unknown system.
+        let header = [0x1f, 0x8b, 8, 0, 0, 0, 0, 0, 4, 0xff];
+        self.out.extend_from_slice(&header);
+        self.out.reserve(raw.len() / 2 + 1024);
+        loop {
+            let done = usize::try_from(gzip.total_in()).unwrap_or(usize::MAX);
+            let Some(rest) = raw.get(done..) else {
+                return false;
+            };
+            match gzip.compress_vec(rest, &mut self.out, flate2::FlushCompress::Finish) {
+                Ok(flate2::Status::StreamEnd) => break,
+                Ok(_) => self.out.reserve(raw.len() / 2 + 1024),
+                Err(_) => return false,
+            }
+        }
+        let mut crc = flate2::Crc::new();
+        crc.update(raw);
+        self.out.extend_from_slice(&crc.sum().to_le_bytes());
+        self.out.extend_from_slice(&crc.amount().to_le_bytes());
+        true
+    }
 }
 
 #[cfg(test)]
@@ -1922,6 +1982,26 @@ mod tests {
         assert_eq!(zhdr, Some("zstd"));
         let (_, nhdr) = compress_outbound("none", Bytes::from_static(b"hello"));
         assert_eq!(nhdr, None);
+
+        // One compressor for all sizes, with text that shrinks and text that does not.
+        let mut noise = 1_u32;
+        for size in [0, 1, 5, 300, 70_000, 3_000_000, 20] {
+            let same = vec![b'a'; size];
+            let random = (0..size).map(|_| {
+                noise = noise.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+                noise.to_be_bytes()[0]
+            });
+            for raw in [same, random.collect()] {
+                let raw = Bytes::from(raw);
+                let (gz, _) = compress_outbound("gzip", raw.clone());
+                let mut back = Vec::new();
+                let mut decoder = flate2::read::GzDecoder::new(gz.as_ref());
+                std::io::Read::read_to_end(&mut decoder, &mut back).unwrap();
+                assert_eq!(back, raw);
+                let (zst, _) = compress_outbound("zstd", raw.clone());
+                assert_eq!(zstd::bulk::decompress(&zst, size + 1).unwrap(), raw);
+            }
+        }
 
         let mut escaped = String::new();
         push_json_str(&mut escaped, "a\"b\\c\n\r\t\x02");
