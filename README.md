@@ -1,5 +1,5 @@
 <p align="center">
-  <a href="https://hallow.to/benchmarks/"><img alt="Hallow delivers 7,626,157 logs a second on two CPU cores. With the same job on the same cores, Fluent Bit delivers 874,573, Vector 783,860 and the OpenTelemetry Collector 308,641. On Kubernetes logs Hallow delivers 3,494,738 a second, 32 times the speed of Vector with 109,790. Fluent Bit delivers 74,868 and the OpenTelemetry Collector 66,027." src="docs/assets/speed.svg" width="100%" /></a>
+  <a href="https://hallow.to/benchmarks/"><img alt="Hallow delivers 7,626,157 logs a second on two CPU cores. With the same job, Fluent Bit delivers 874,573, Vector 783,860 and the OpenTelemetry Collector 308,641. On Kubernetes logs Hallow delivers 3,494,738 a second, 32 times the speed of Vector. A million of these logs take 1.1 seconds of CPU time, against 14.2 for Fluent Bit, 17.8 for the OpenTelemetry Collector and 35.2 for Vector. At full speed Hallow uses 62 MB of memory, Vector 162, Fluent Bit 285 and the OpenTelemetry Collector 405. In one hour it moved 4.8 billion logs and lost none." src="docs/assets/speed.svg" width="100%" /></a>
 </p>
 
 <p align="center">
