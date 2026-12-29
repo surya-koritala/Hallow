@@ -1,9 +1,5 @@
 <p align="center">
-  <picture>
-    <source media="(prefers-color-scheme: dark)" srcset="docs/assets/hallow-banner-dark.svg" />
-    <source media="(prefers-color-scheme: light)" srcset="docs/assets/hallow-banner-light.svg" />
-    <img alt="Hallow" src="docs/assets/hallow-banner-light.svg" width="280" />
-  </picture>
+  <a href="https://hallow.to/benchmarks/"><img alt="One second of Kubernetes logs on one 8-core machine: Hallow delivers 3,509,605, Vector 112,062, the OpenTelemetry Collector 66,394 and Fluent Bit 65,633." src="docs/assets/one-second.svg" width="100%" /></a>
 </p>
 
 <p align="center">
@@ -17,6 +13,17 @@
   <img src="https://img.shields.io/badge/unsafe-forbidden-brightgreen.svg" alt="#![forbid(unsafe_code)]" />
   <a href="https://github.com/surya-koritala/Hallow/releases"><img src="https://img.shields.io/badge/release-v0.28.4-111111.svg" alt="v0.28.4" /></a>
 </p>
+
+<p align="center">
+  <a href="https://hallow.to/install/">Install</a> &nbsp;&nbsp;
+  <a href="https://hallow.to/docs/">Docs</a> &nbsp;&nbsp;
+  <a href="https://hallow.to/benchmarks/">Benchmarks</a> &nbsp;&nbsp;
+  <a href="https://hallow.to/">Website</a>
+</p>
+
+```bash
+curl -fsSL https://hallow.to/install.sh | sh
+```
 
 ---
 
