@@ -31,7 +31,14 @@ All notable changes to **Hallow** are documented in this file.
 - **Kubernetes events are not sent twice after a restart:** Set `checkpoint_path` under `[sources.k8s_events]`.
 - **A connection that went silent is replaced (`src/tls.rs`):** When a load balancer or firewall forgot an HTTP/2 connection, every request on it timed out, for up to 15 minutes. It is now checked after 20 seconds without an answer.
 
+### Fixed (Patterns in Rules)
+- **Patterns with `.`, `[^ ]` or `\S` work (`src/pipeline.rs`, `src/pii.rs`):** Rules, `regex_extract`, your own `[pii]` patterns and the search in live logs refused them with "error parsing pattern 0".
+- **Rules find text with letters such as `é` or `ñ`.** They never matched it.
+
 ### Security
+> **Action required if you set an admin token and a script reads `/api/` without it:** Send the token as `Authorization: Bearer …`. `/healthz`, `/readyz` and `/metrics` stay open.
+
+- **Reading the settings and live logs needs the admin token (`src/server.rs`):** With `admin_auth_token` set, changes were refused without it, but `GET /api/v1/config`, `/api/v1/capture` and the other pages of the API answered anyone who could reach the admin port. A leader has no token for its machines, so it cannot show the live logs of a machine that has one.
 - **Addresses are shown without their secrets (`src/tls.rs`):** Passwords, keys and webhook tokens in the address of a destination were visible in the console, its API and some log lines.
 - **Container image on Debian 13 (`Dockerfile`).** It was Debian 12.
 
