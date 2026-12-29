@@ -2206,6 +2206,15 @@ impl Masking<'_> {
         }
     }
 
+    /// Whether an OTLP `AnyValue` is a number that needs no masking.
+    #[inline]
+    fn is_safe(&self, value: &[u8]) -> bool {
+        match &self.with {
+            Some((pii, _)) if self.fields => pii.is_safe_number(value),
+            _ => is_number(value),
+        }
+    }
+
     /// The same for an OTLP `AnyValue`, which stays one.
     #[inline]
     fn any<'a>(&mut self, name: &[u8], value: &'a [u8]) -> Option<Cow<'a, [u8]>> {
@@ -2453,7 +2462,8 @@ impl RowFields {
             for_each_attribute(fields.record, RECORD_ATTRIBUTES, |name, value| {
                 let text = masking.field(name, Value::Any(value));
                 // (what was masked is masked and counted again for the next log)
-                self.record.kept &= is_number(value) || matches!(text, Some(Cow::Borrowed(_)));
+                self.record.kept &=
+                    masking.is_safe(value) || matches!(text, Some(Cow::Borrowed(_)));
                 if let Some(text) = text {
                     form.add(&mut self.record.text, name, &text);
                 }
@@ -5700,6 +5710,7 @@ final_route = true
         let attributes = [
             pair(6, b"user \"\n\xff", &text("eve@example.com \\ \u{e9}")),
             pair(6, b"code", &number(3 << 3, &[0xF6, 3])),
+            pair(6, b"card", &card),
             pair(6, b"ratio", &float(0.1)),
             pair(6, b"ok", &number(2 << 3, &[1])),
             pair(6, b"list", &any(5, &list)),

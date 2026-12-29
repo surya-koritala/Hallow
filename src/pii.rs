@@ -22,10 +22,10 @@ use crate::destinations::fields::{
 use crate::direct_path::is_plain_json_text;
 use crate::pipeline::text_regex;
 use crate::tape::{EventTape, FieldValue, MAX_KEY_BYTES};
-use crate::wire::{append_len_field, read_len_delimited, read_tag, skip_field};
+use crate::wire::{append_len_field, read_len_delimited, read_tag, read_varint, skip_field};
 use aes::cipher::{Array, BlockCipherEncrypt, KeyInit};
 use aes::{Aes128, Aes256};
-use memchr::{memchr, memrchr};
+use memchr::{memchr, memchr_iter, memrchr};
 use regex_automata::Input;
 use regex_automata::meta::{Cache as MetaCache, Regex as MetaRegex};
 use ring::digest;
@@ -409,6 +409,8 @@ const TRIG_GH: u16 = 1 << 5;
 const TRIG_EMAIL: u16 = 1 << 6;
 const TRIG_IPV4: u16 = 1 << 7;
 const TRIG_PHONE: u16 = 1 << 8;
+/// An e-mail address in a web address, where its `@` is `%40`.
+const TRIG_WEB_EMAIL: u16 = 1 << 9;
 
 /// The bytes that show where a match of a built-in rule can be.
 #[derive(Debug, Clone)]
@@ -431,6 +433,7 @@ impl Triggers {
             (cfg.detect_email, TRIG_EMAIL),
             (cfg.detect_ipv4, TRIG_IPV4),
             (cfg.detect_phone, TRIG_PHONE),
+            (cfg.detect_email, TRIG_WEB_EMAIL),
         ]
         .iter()
         .filter(|(on, _)| cfg.enabled && *on)
@@ -447,6 +450,7 @@ impl Triggers {
             (TRIG_EMAIL, b"@"),
             (TRIG_IPV4, b"."),
             (TRIG_PHONE, b"0123456789"),
+            (TRIG_WEB_EMAIL, b"%"),
         ] {
             for &byte in bytes {
                 byte_bits[usize::from(byte)] |= trigger & on;
@@ -580,6 +584,15 @@ impl fmt::Debug for PiiFirewall {
             .field("has_ff1", &self.ff1.is_some())
             .finish_non_exhaustive()
     }
+}
+
+/// The `int_value` of an OTLP `AnyValue`.
+#[inline]
+fn whole_number(value: &[u8]) -> Option<i64> {
+    let mut at = 0;
+    let is_whole = matches!(read_tag(value, &mut at), Ok((3, 0)));
+    let number = is_whole.then(|| read_varint(value, &mut at))?.ok()?;
+    Some(number.cast_signed())
 }
 
 fn own(text: Option<Cow<'_, [u8]>>) -> Option<Cow<'static, [u8]>> {
@@ -748,6 +761,31 @@ impl PiiFirewall {
         }
     }
 
+    /// Whether to look for personal data in the digits of a number. Only a card number is that long,
+    /// and custom rules can look for any number.
+    #[inline]
+    fn looks_into(&self, number: i64) -> bool {
+        number >= 1_000_000_000_000 || !self.has_only_builtin()
+    }
+
+    /// Whether an `AnyValue` is a number or yes / no with nothing personal in it.
+    pub(crate) fn is_safe_number(&self, value: &[u8]) -> bool {
+        is_number(value) && whole_number(value).is_none_or(|number| !self.looks_into(number))
+    }
+
+    /// Mask the personal data in the number of an `AnyValue`. What is left is in `cache.scratch`.
+    fn rewrite_number(&self, value: &[u8], cache: &mut PiiCache) -> KvRewrite {
+        let Some(number) = whole_number(value).filter(|number| self.looks_into(*number)) else {
+            return KvRewrite::Clean;
+        };
+        self.metrics.fields_scanned.fetch_add(1, Ordering::Relaxed);
+        match self.redact_slice_cached(number.to_string().as_bytes(), cache) {
+            RedactOutcome::Clean(_) => KvRewrite::Clean,
+            RedactOutcome::Redacted { .. } => KvRewrite::Redacted,
+            RedactOutcome::DropField => KvRewrite::Drop,
+        }
+    }
+
     /// An OTLP `AnyValue` with the texts inside a list or map and with bytes masked: they become
     /// JSON and hex digits later, and the detectors do not see through escapes and hex digits.
     /// Nothing when the field has to go.
@@ -757,7 +795,7 @@ impl PiiFirewall {
         value: &'a [u8],
         cache: &mut PiiCache,
     ) -> Option<Cow<'a, [u8]>> {
-        let is_plain = is_number(value) || matches!(read_tag(value, &mut 0), Ok((1, 2)));
+        let is_plain = self.is_safe_number(value) || matches!(read_tag(value, &mut 0), Ok((1, 2)));
         if !self.enabled || is_plain || self.skip_fields.iter().any(|skip| skip.as_slice() == key) {
             return Some(Cow::Borrowed(value));
         }
@@ -790,7 +828,7 @@ impl PiiFirewall {
             append_len_field(1, &text, &mut first);
             return Some(Cow::Owned(first));
         }
-        if is_number(value) {
+        if self.is_safe_number(value) {
             return Some(Cow::Borrowed(value));
         }
         let inside = self.mask_inside(key, value, cache)?;
@@ -816,7 +854,7 @@ impl PiiFirewall {
         match value {
             Value::Safe(_) | Value::Tape(..) => Some(value.text()),
             Value::Text(text) => self.mask_field(key, text, cache),
-            Value::Any(any) if is_number(any) => Some(value_text(any)),
+            Value::Any(any) if self.is_safe_number(any) => Some(value_text(any)),
             Value::Any(any) => match self.mask_inside(key, any, cache)? {
                 Cow::Borrowed(any) => match value_text(any) {
                     Cow::Borrowed(text) => self.mask_field(key, text, cache),
@@ -869,7 +907,8 @@ impl PiiFirewall {
             return RedactOutcome::Clean(Cow::Borrowed(input));
         }
         let only_builtin = self.has_only_builtin();
-        if only_builtin && self.triggers.on == TRIG_EMAIL {
+        let only_email = self.triggers.on == TRIG_EMAIL | TRIG_WEB_EMAIL;
+        if only_builtin && only_email && !has_web_email(input) {
             return self.redact_email_only(input, out);
         }
         collect_trigger_windows(input, &self.triggers, &mut scan.windows);
@@ -1079,7 +1118,7 @@ impl PiiFirewall {
             }
         }
 
-        // 2. Redact every active string field on the event (stack key copy -> 0 allocs).
+        // 2. Redact every active field on the event.
         let Some(ev) = tape.event(event_idx).copied() else {
             return total;
         };
@@ -1090,12 +1129,15 @@ impl PiiFirewall {
                 Some(f) if f.active => f,
                 _ => continue,
             };
-            let FieldValue::Str(val_range) = field.value else {
-                continue;
+            let digits;
+            let value = match field.value {
+                FieldValue::Str(text) if !text.is_empty() => tape.slice(text),
+                FieldValue::Int(number) if self.looks_into(number) => {
+                    digits = number.to_string();
+                    digits.as_bytes()
+                }
+                _ => continue,
             };
-            if val_range.is_empty() {
-                continue;
-            }
             if !self.skip_fields.is_empty() {
                 let key_bytes = tape.slice(field.key);
                 if self.skip_fields.iter().any(|sk| sk.as_slice() == key_bytes) {
@@ -1104,8 +1146,7 @@ impl PiiFirewall {
             }
             tally.fields += 1;
             let action = {
-                let val_bytes = tape.slice(val_range);
-                let res = self.redact_uncounted(val_bytes, scratch, scan);
+                let res = self.redact_uncounted(value, scratch, scan);
                 tally.count(&res);
                 match res {
                     RedactOutcome::Clean(_) => 0,
@@ -1336,7 +1377,16 @@ impl PiiFirewall {
                     out.extend_from_slice(&input[field_start..]);
                     return modified;
                 }
-                out.extend_from_slice(&input[field_start..pos]);
+                let field = &input[field_start..pos];
+                let is_value = matches!(schema, ProtoSchema::AnyValue);
+                match self.rewrite_number(field, cache) {
+                    KvRewrite::Redacted if is_value => {
+                        modified = true;
+                        append_len_field(1, &cache.scratch, out);
+                    }
+                    KvRewrite::Drop if is_value => modified = true,
+                    _ => out.extend_from_slice(field),
+                }
                 continue;
             }
             let Ok(payload) = read_len_delimited(input, &mut pos) else {
@@ -1456,20 +1506,12 @@ impl PiiFirewall {
             let field_start = pos;
             let Ok((fnum, wt)) = read_tag(kv_bytes, &mut pos) else {
                 out.extend_from_slice(&kv_bytes[field_start..]);
-                return if modified {
-                    KvRewrite::Redacted
-                } else {
-                    KvRewrite::Clean
-                };
+                return rewritten(modified);
             };
             if fnum == 2 && wt == 2 {
                 let Ok(any_bytes) = read_len_delimited(kv_bytes, &mut pos) else {
                     out.extend_from_slice(&kv_bytes[field_start..]);
-                    return if modified {
-                        KvRewrite::Redacted
-                    } else {
-                        KvRewrite::Clean
-                    };
+                    return rewritten(modified);
                 };
                 let mut child = Vec::with_capacity(any_bytes.len());
                 match self.rewrite_any_value(any_bytes, cache, &mut child, depth) {
@@ -1483,20 +1525,12 @@ impl PiiFirewall {
             } else {
                 if skip_field(kv_bytes, &mut pos, wt).is_err() {
                     out.extend_from_slice(&kv_bytes[field_start..]);
-                    return if modified {
-                        KvRewrite::Redacted
-                    } else {
-                        KvRewrite::Clean
-                    };
+                    return rewritten(modified);
                 }
                 out.extend_from_slice(&kv_bytes[field_start..pos]);
             }
         }
-        if modified {
-            KvRewrite::Redacted
-        } else {
-            KvRewrite::Clean
-        }
+        rewritten(modified)
     }
 
     fn rewrite_any_value(
@@ -1522,31 +1556,27 @@ impl PiiFirewall {
             let field_start = pos;
             let Ok((fnum, wt)) = read_tag(any_bytes, &mut pos) else {
                 out.extend_from_slice(&any_bytes[field_start..]);
-                return if modified {
-                    KvRewrite::Redacted
-                } else {
-                    KvRewrite::Clean
-                };
+                return rewritten(modified);
             };
             if wt != 2 {
                 if skip_field(any_bytes, &mut pos, wt).is_err() {
                     out.extend_from_slice(&any_bytes[field_start..]);
-                    return if modified {
-                        KvRewrite::Redacted
-                    } else {
-                        KvRewrite::Clean
-                    };
+                    return rewritten(modified);
                 }
-                out.extend_from_slice(&any_bytes[field_start..pos]);
+                let field = &any_bytes[field_start..pos];
+                match self.rewrite_number(field, cache) {
+                    KvRewrite::Clean => out.extend_from_slice(field),
+                    KvRewrite::Redacted => {
+                        modified = true;
+                        append_len_field(1, &cache.scratch, out);
+                    }
+                    KvRewrite::Drop => return KvRewrite::Drop,
+                }
                 continue;
             }
             let Ok(payload) = read_len_delimited(any_bytes, &mut pos) else {
                 out.extend_from_slice(&any_bytes[field_start..]);
-                return if modified {
-                    KvRewrite::Redacted
-                } else {
-                    KvRewrite::Clean
-                };
+                return rewritten(modified);
             };
             match fnum {
                 1 | 7 => {
@@ -1595,11 +1625,7 @@ impl PiiFirewall {
                 _ => out.extend_from_slice(&any_bytes[field_start..pos]),
             }
         }
-        if modified {
-            KvRewrite::Redacted
-        } else {
-            KvRewrite::Clean
-        }
+        rewritten(modified)
     }
 
     fn emit_redacted(&self, rule: &CompiledRule, matched: &[u8], out: &mut Vec<u8>) {
@@ -1667,7 +1693,7 @@ fn collect_builtin_pii_rules(
     patterns: &mut Vec<String>,
     rules: &mut Vec<CompiledRule>,
 ) {
-    let builtins: [(bool, &str, &str, &str, PostValidator); 9] = [
+    let builtins: [(bool, &str, &str, &str, PostValidator); 10] = [
         (
             cfg.detect_ssn,
             "ssn",
@@ -1729,6 +1755,13 @@ fn collect_builtin_pii_rules(
             "phone",
             r"\b(?:\+?1[-.\s])?\(?\d{3}\)?[-.\s]\d{3}[-.\s]\d{4}\b",
             "[REDACTED:PHONE]",
+            PostValidator::None,
+        ),
+        (
+            cfg.detect_email,
+            "email",
+            r"\b[A-Za-z0-9._%+-]+%40[A-Za-z0-9.-]+\.[A-Za-z]{2,12}\b",
+            "[REDACTED:EMAIL]",
             PostValidator::None,
         ),
     ];
@@ -1928,6 +1961,12 @@ fn match_any_email(input: &[u8], cursor: usize, at: usize) -> Option<(usize, usi
     None
 }
 
+/// Whether there may be an e-mail address with `%40` in place of its `@`.
+#[inline]
+fn has_web_email(input: &[u8]) -> bool {
+    memchr_iter(b'%', input).any(|at| input[at + 1..].starts_with(b"40"))
+}
+
 /// The first e-mail address that starts at `from` or later and has its `@` in `part`.
 #[inline]
 fn next_email(input: &[u8], from: usize, part: Range<usize>) -> Option<(usize, usize)> {
@@ -2020,6 +2059,14 @@ fn inspect_trigger_pos(input: &[u8], pos: usize, bits: u16, windows: &mut Vec<Wi
         });
         // (the matcher looks for an escape itself)
         push_merged_window(windows, TRIG_EMAIL, ws, we, None);
+    }
+    if (bits & TRIG_WEB_EMAIL) != 0 && input[pos..].starts_with(b"%40") {
+        let before = input[..pos].iter().rev();
+        let start = pos - before.take_while(|&&b| is_email_local(b)).count();
+        let after = input[pos + 3..].iter();
+        let end = pos + 3 + after.take_while(|&&b| is_email_domain(b)).count();
+        let escape = after_escape(input, start, pos);
+        push_merged_window(windows, TRIG_WEB_EMAIL, start, end, escape);
     }
     // A card right after an escape that ends in a digit, which hides where the number starts.
     if (bits & TRIG_CC) != 0
@@ -2144,6 +2191,13 @@ fn collect_trigger_windows(input: &[u8], triggers: &Triggers, windows: &mut Vec<
             inspect_trigger_pos(input, pos, byte_bits[usize::from(input[pos])], windows);
         }
     };
+    if on & TRIG_WEB_EMAIL != 0 && has_web_email(input) {
+        // (rare, and not what `find_starts` looks for)
+        for pos in 0..input.len() {
+            inspect(1, pos);
+        }
+        return;
+    }
     let mut starts = [0u64; BLOCKS];
     let (whole, rest) = input.as_chunks::<64>();
     for (part, text) in whole.chunks(BLOCKS).enumerate() {
@@ -2172,6 +2226,14 @@ enum KvRewrite {
     Clean,
     Redacted,
     Drop,
+}
+
+const fn rewritten(modified: bool) -> KvRewrite {
+    if modified {
+        KvRewrite::Redacted
+    } else {
+        KvRewrite::Clean
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -3252,6 +3314,87 @@ mod tests {
     }
 
     #[test]
+    fn card_numbers_that_are_numbers_are_masked() {
+        use opentelemetry_proto::tonic::common::v1::{
+            AnyValue, ArrayValue, any_value::Value as Any,
+        };
+        use prost::Message as _;
+        const CARD: i64 = 4_111_111_111_111_111;
+        const TIME: i64 = 1_776_000_020_123;
+
+        let whole = |n: i64| AnyValue {
+            value: Some(Any::IntValue(n)),
+        };
+        let firewall = |action, custom: &str| {
+            let rule = CustomPiiRule {
+                name: "customer".to_owned(),
+                pattern: custom.to_owned(),
+                action,
+                replacement: String::new(),
+                keep_last: 0,
+            };
+            PiiFirewall::compile(&PiiConfig {
+                enabled: true,
+                default_action: action,
+                skip_fields: vec!["order".to_owned()],
+                custom_rules: if custom.is_empty() {
+                    vec![]
+                } else {
+                    vec![rule]
+                },
+                ..Default::default()
+            })
+            .unwrap()
+        };
+        let fw = firewall(PiiAction::Mask, "");
+        let mut cache = fw.new_cache();
+        for (key, number, want) in [
+            ("card", CARD, "[REDACTED:CC]"),
+            ("order", CARD, "4111111111111111"),
+            ("card", CARD + 1, "4111111111111112"),
+            ("at", TIME, "1776000020123"),
+            ("n", 7, "7"),
+        ] {
+            let mut tape = EventTape::with_capacity(256, 8, 1);
+            let ev = tape.push_event(EventKind::Log, 1, 9, b"shop", b"paid");
+            tape.set_field(ev, key.as_bytes(), FieldValue::Int(number));
+            fw.redact_event(&mut tape, ev, &mut Vec::new());
+            let is_masked = want.starts_with('[');
+            let kept = tape.get_field(ev, key.as_bytes()) == Some(FieldValue::Int(number));
+            assert_eq!(kept, !is_masked, "{key} {number}");
+
+            let any = whole(number).encode_to_vec();
+            let text = fw.mask_value(key.as_bytes(), Value::Any(&any), &mut cache);
+            assert_eq!(text.unwrap(), want.as_bytes(), "{key} {number}");
+            let still = fw.mask_any(key.as_bytes(), &any, &mut cache).unwrap();
+            assert_eq!(value_text(&still), want.as_bytes(), "{key} {number}");
+            let list = AnyValue {
+                value: Some(Any::ArrayValue(ArrayValue {
+                    values: vec![whole(1), whole(number)],
+                })),
+            };
+            let list = list.encode_to_vec();
+            let masked = fw.mask_any(key.as_bytes(), &list, &mut cache).unwrap();
+            let text = String::from_utf8(value_text(&masked).into_owned()).unwrap();
+            assert_eq!(text.contains("REDACTED"), is_masked, "{key} {text}");
+            assert_eq!(
+                text.contains(&number.to_string()),
+                !is_masked,
+                "{key} {text}"
+            );
+        }
+
+        let card = whole(CARD).encode_to_vec();
+        let fw = firewall(PiiAction::DropField, "");
+        assert_eq!(fw.mask_any(b"card", &card, &mut fw.new_cache()), None);
+        // (a rule of your own can be for short numbers)
+        let fw = firewall(PiiAction::Mask, r"\b77\d{4}\b");
+        let customer = whole(771_234).encode_to_vec();
+        let text = fw.mask_value(b"id", Value::Any(&customer), &mut fw.new_cache());
+        assert_eq!(text.unwrap(), b"[REDACTED:CUSTOMER]".as_slice());
+    }
+
+    #[test]
     #[allow(clippy::too_many_lines)]
     fn redact_otlp_wire_masks_logs_traces_and_metrics_without_corrupting_protobuf() {
         use opentelemetry_proto::tonic::collector::logs::v1::ExportLogsServiceRequest;
@@ -3794,6 +3937,9 @@ mod tests {
             format!("all: alice@example.com 123-45-6789 4111-1111-1111-1111 {jwt} {aws} {gcp} {gh1} {gh2} 10.1.2.3 415-555-0199")
                 .into_bytes(),
             b"nonutf8 \xff\xfe alice@example.com \x00\x08 123-45-6789 \xff".to_vec(),
+            b"GET /users?mail=alice%40example.com&n=100%25 a@b.com %40 100% x%40y.z a%40b%40c.org"
+                .to_vec(),
+            b"{\"path\":\"\\nbob%2Btag%40example.com\"} 4111-1111-1111-1111%40foo.com".to_vec(),
         ];
 
         // 1. Every detector alone, plus all 9 together
@@ -3884,6 +4030,8 @@ mod tests {
                     proptest::collection::vec(proptest::prelude::any::<u8>(), 0..24),
                     proptest::prelude::Just(b"alice@example.com".to_vec()),
                     proptest::prelude::Just(b".b@c.co".to_vec()),
+                    proptest::prelude::Just(b"bob%2Bx%40example.com".to_vec()),
+                    proptest::prelude::Just(b"%40".to_vec()),
                     proptest::prelude::Just(b"123-45-6789".to_vec()),
                     proptest::prelude::Just(b"000-00-0000".to_vec()),
                     proptest::prelude::Just(b"4111-1111-1111-1111".to_vec()),
