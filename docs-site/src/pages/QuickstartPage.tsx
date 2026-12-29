@@ -38,13 +38,13 @@ export function QuickstartPage(props: QuickstartPageProps) {
         <dl class="kpi-grid" aria-label="Measured results">
           <div class="kpi-card">
             <dt>Syslog, 2 cores, 60 seconds</dt>
-            <dd class="kpi-val">7.76M logs/s</dd>
-            <dd class="kpi-sub">160-byte logs, counted where they arrive · Vector 789k</dd>
+            <dd class="kpi-val">7.62M logs/s</dd>
+            <dd class="kpi-sub">160-byte logs · Fluent Bit 878k · Vector 784k · OTel Collector 309k</dd>
           </div>
           <div class="kpi-card">
             <dt>Kubernetes log files, 8 cores</dt>
-            <dd class="kpi-val">3.51M logs/s</dd>
-            <dd class="kpi-sub">57 MB of memory · Vector 112k · OTel Collector 66k · Fluent Bit 66k</dd>
+            <dd class="kpi-val">3.49M logs/s</dd>
+            <dd class="kpi-sub">48 MB of memory · Vector 110k · Fluent Bit 75k · OTel Collector 66k</dd>
           </div>
           <div class="kpi-card">
             <dt>1-Hour 512 MiB Soak</dt>
