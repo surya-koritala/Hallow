@@ -1,0 +1,27 @@
+data_dir = "/tmp"
+
+[sources.tcp_in]
+type = "socket"
+address = "0.0.0.0:5514"
+mode = "tcp"
+
+[transforms.mask_email]
+type = "remap"
+inputs = ["tcp_in"]
+source = '''
+.message = replace(string!(.message), r'[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}', "[REDACTED:EMAIL]")
+'''
+
+[sinks.http_out]
+type = "http"
+inputs = ["mask_email"]
+uri = "http://127.0.0.1:19080/logs"
+healthcheck.enabled = false
+compression = "none"
+encoding.codec = "json"
+batch.max_bytes = 2097152
+batch.timeout_secs = 0.2
+request.concurrency = "adaptive"
+buffer.type = "memory"
+buffer.max_events = 65536
+buffer.when_full = "block"

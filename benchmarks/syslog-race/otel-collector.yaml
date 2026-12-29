@@ -1,0 +1,22 @@
+receivers:
+  tcplog:
+    listen_address: 0.0.0.0:5514
+processors:
+  transform:
+    error_mode: ignore
+    log_statements:
+      - context: log
+        statements:
+          - replace_pattern(log.body, "[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\\.[A-Za-z]{2,}", "[REDACTED:EMAIL]")
+  batch:
+    send_batch_size: 8192
+    timeout: 200ms
+exporters:
+  otlphttp:
+    logs_endpoint: http://127.0.0.1:19080/logs
+    compression: none
+    sending_queue: {enabled: true, num_consumers: 16, queue_size: 1000, block_on_overflow: true}
+service:
+  telemetry: {metrics: {level: none}, logs: {level: warn}}
+  pipelines:
+    logs: {receivers: [tcplog], processors: [transform, batch], exporters: [otlphttp]}

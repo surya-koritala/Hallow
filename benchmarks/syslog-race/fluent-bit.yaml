@@ -1,0 +1,49 @@
+service:
+  flush: 0.2
+  daemon: off
+  log_level: warn
+  http_server: off
+pipeline:
+  # Two inputs share the port, one for each core. One input alone is a third slower.
+  inputs:
+    - name: tcp
+      tag: t
+      listen: 0.0.0.0
+      port: 5514
+      format: none
+      net.share_port: on
+      threaded: on
+      thread.ring_buffer.capacity: 8192
+      mem_buf_limit: 1G
+      chunk_size: 1024
+      buffer_size: 8192
+      processors:
+        logs:
+          - name: lua
+            script: redact.lua
+            call: redact
+    - name: tcp
+      tag: t
+      listen: 0.0.0.0
+      port: 5514
+      format: none
+      net.share_port: on
+      threaded: on
+      thread.ring_buffer.capacity: 8192
+      mem_buf_limit: 1G
+      chunk_size: 1024
+      buffer_size: 8192
+      processors:
+        logs:
+          - name: lua
+            script: redact.lua
+            call: redact
+  outputs:
+    - name: http
+      match: "*"
+      host: 127.0.0.1
+      port: 19080
+      uri: /logs
+      format: json_lines
+      workers: 2
+      retry_limit: no_limits

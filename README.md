@@ -1,5 +1,5 @@
 <p align="center">
-  <a href="https://hallow.to/benchmarks/"><img alt="Hallow delivers 7,626,157 logs a second on two CPU cores. With the same job, Fluent Bit delivers 874,573, Vector 783,860 and the OpenTelemetry Collector 308,641. On Kubernetes logs Hallow delivers 3,494,738 a second, 32 times the speed of Vector. A million of these logs take 1.1 seconds of CPU time, against 14.2 for Fluent Bit, 17.8 for the OpenTelemetry Collector and 35.2 for Vector. At full speed Hallow uses 62 MB of memory, Vector 162, Fluent Bit 285 and the OpenTelemetry Collector 405. In one hour it moved 4.8 billion logs and lost none." src="docs/assets/speed.svg" width="100%" /></a>
+  <a href="https://hallow.to/benchmarks/"><img alt="Hallow delivers 7,624,305 logs a second on two CPU cores. With the same job, Fluent Bit delivers 878,014, Vector 784,399 and the OpenTelemetry Collector 309,069. On Kubernetes logs Hallow delivers 3,494,738 a second, 32 times the speed of Vector. A million of these logs take 1.1 seconds of CPU time, against 14.2 for Fluent Bit, 17.8 for the OpenTelemetry Collector and 35.2 for Vector. At full speed Hallow uses 61 MB of memory, Vector 162, Fluent Bit 260 and the OpenTelemetry Collector 366. In one hour it moved 4.8 billion logs and lost none." src="docs/assets/speed.svg" width="100%" /></a>
 </p>
 
 <p align="center">
@@ -33,7 +33,7 @@ curl -fsSL https://hallow.to/install.sh | sh
 
 | Metric | Verified Result |
 | :--- | :--- |
-| **Speed** | **3.51M logs/s** delivered from Kubernetes files on 8 cores, with personal data masked. Vector `0.64.0` delivers 112k, OTel Collector `0.167.0` 66k and Fluent Bit `3.2.10` 66k in the same test. [All results](https://hallow.to/benchmarks/). |
+| **Speed** | **7.6M syslog messages/s** on two cores: Fluent Bit `5.2.2` delivers 878k, Vector `0.64.0` 784k and OTel Collector `0.167.0` 309k with the same job. **3.49M logs/s** from Kubernetes files on 8 cores: Vector delivers 110k, Fluent Bit 75k and OTel Collector 66k. [All results](https://hallow.to/benchmarks/). |
 | **Bounded Memory & Durability** | **0 B** steady-state hot-path allocations; **491M-event 1-hr soak** inside `512 MiB` RAM (`+0.68 MiB/hr` drift, `0` OOMs). Verified live on **k3s Kubernetes Helm** (`1.92 s` forced pod `SIGKILL` HA failover), **zero-downtime rolling upgrades** (`v0.25 → v0.26`: `100.0%` sequenced delivery, `153 ms` leader handoff, `0` drops), & 6-node AWS chaos soak (**`2.70M / 2.70M`** ClickHouse WAL durability). |
 | **Telemetry Volume Firewall** | **90–95%** trace cut with **100% error & slow recall** + exact RED metrics; **99.89%** metric cardinality quarantine; **99.99%** Drain log storm folding (off by default); single-pass PII redaction (Mask, SHA-256, NIST FF1 FPE). |
 | **Hardening & Safety** | `#![forbid(unsafe_code)]`, **160M ASan fuzz executions** across 16 untrusted parsers (`0` crashes), **95%+ line coverage**, optional Linux `--features io-uring` and `--features fips` (FIPS 140-3). |
@@ -65,28 +65,30 @@ curl -fsSL https://hallow.to/install.sh | sh
 
 ## Benchmarks
 
-Hallow `v0.28.0`, December 2026. Logs are counted where they arrive, and each number is the middle of three runs.
+Hallow `v0.28.4`, December 2026. Logs are counted where they arrive, and each number is the middle of three runs.
 
 **Kubernetes log files**, one AWS `c7gd.2xlarge` (8 cores), 512 MB memory limit, personal data masked:
 
 | | Logs per second | Memory | CPU seconds per 1M logs |
 | :--- | ---: | ---: | ---: |
-| **Hallow 0.28.0** | **3,509,605** | 57 MB | 1.1 |
-| Vector 0.64.0 | 112,062 | 332 MB | 34.9 |
-| OpenTelemetry Collector 0.167.0 | 66,394 | 227 MB | 17.7 |
-| Fluent Bit 3.2.10 | 65,633 | 37 MB | 16.7 |
+| **Hallow 0.28.4** | **3,494,738** | 48 MB | 1.1 |
+| Vector 0.64.0 | 109,790 | 334 MB | 35.2 |
+| Fluent Bit 5.2.2 | 74,868 | 43 MB | 14.2 |
+| OpenTelemetry Collector 0.167.0 | 66,027 | 227 MB | 17.8 |
 
-**Syslog**, two cores of an AWS `c7a.4xlarge`, 60 seconds:
+**Syslog**, messages per second on two cores of an AWS `c7a.4xlarge`, email addresses masked, 60 seconds, no message lost:
 
-| Message size | Hallow 0.28.0 | Vector 0.64.0 |
-| :--- | ---: | ---: |
-| 160 bytes | **7,763,128** | 788,830 |
-| 1 KB | **2,784,317** | 498,869 |
-| 3 KB | **1,106,335** | 272,892 |
+| Message size | Hallow 0.28.4 | Fluent Bit 5.2.2 | Vector 0.64.0 | OpenTelemetry Collector 0.167.0 |
+| :--- | ---: | ---: | ---: | ---: |
+| 160 bytes | **7,624,305** | 878,014 | 784,399 | 309,069 |
+| 1 KB | **2,888,769** | – | 443,652 | 70,389 |
+| 3 KB | **1,146,668** | – | 254,246 | 25,224 |
 
-**Crash test** with the disk queue always on: the process was killed three times, and all 2,405,600 confirmed logs arrived.
+At 1 KB and 3 KB Fluent Bit did not deliver every message at full speed, so it has no number there. The script and all settings are in [`benchmarks/syslog-race`](benchmarks/syslog-race).
 
-These numbers use the direct path, which is on by default. Steps that have to remember earlier logs take the normal path, which is slower: 693,000 logs per second at 160 bytes. The [benchmarks page](https://hallow.to/benchmarks/) shows both, along with a case where Vector is faster. Scripts are in [`benchmarks/aws`](benchmarks/aws), and reports for older versions in [`benchmarks/results`](benchmarks/results).
+**Crash test** (`v0.28.0`) with the disk queue always on: the process was killed three times, and all 2,405,600 confirmed logs arrived.
+
+These numbers use the direct path, which is on by default. Steps that have to remember earlier logs take the normal path, which is slower: 693,000 logs per second at 160 bytes with `v0.28.0`. The [benchmarks page](https://hallow.to/benchmarks/) shows both, along with a case where Vector is faster. Scripts are in [`benchmarks/aws`](benchmarks/aws), and reports for older versions in [`benchmarks/results`](benchmarks/results).
 
 ---
 

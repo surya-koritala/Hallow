@@ -14,9 +14,9 @@ export function VectorMigrationPage() {
         <div class="eyebrow">Migration Guide · Vector → Hallow</div>
         <h1 class="page-title">Migrate from Vector to Hallow</h1>
         <p class="page-lead">
-          Keep a single Rust binary and move more logs with it: on two cores, <strong>7.76M</strong> 160-byte syslog
-          messages per second against Vector&apos;s <strong>789k</strong>, and <strong>2.78M</strong> against{' '}
-          <strong>499k</strong> at 1 KB. Tail sampling, log folding, cardinality limits, ClickHouse{' '}
+          Keep a single Rust binary and move more logs with it: on two cores, <strong>7.62M</strong> 160-byte syslog
+          messages per second against Vector&apos;s <strong>784k</strong>, and <strong>2.89M</strong> against{' '}
+          <strong>444k</strong> at 1 KB. Tail sampling, log folding, cardinality limits, ClickHouse{' '}
           <code>RowBinary</code> and a fleet control plane are built in.
         </p>
       </header>
