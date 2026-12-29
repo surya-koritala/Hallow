@@ -27,6 +27,8 @@ All notable changes to **Hallow** are documented in this file.
 ### Fixed (Patterns in Rules)
 - **Patterns with `.`, `[^ ]` or `\S` work (`src/pipeline.rs`, `src/pii.rs`):** Rules, `regex_extract`, your own `[pii]` patterns and the search in live logs refused them with "error parsing pattern 0".
 - **Rules find text with letters such as `é` or `ñ`.** They never matched it.
+- **A route with the output `null` drops its logs.** The console said so, but they were still sent when no destination asked for an output by name.
+- **The rules editor keeps the cursor while you type.** It lost it after every letter. It also shows the right rule set of a route after you change a step.
 
 ### Security
 > **Action required if you set an admin token and a script reads `/api/` without it:** Send the token as `Authorization: Bearer …`. `/healthz`, `/readyz` and `/metrics` stay open.

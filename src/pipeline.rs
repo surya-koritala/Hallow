@@ -81,7 +81,7 @@ pub struct RouteConfig {
     pub filter: String,
     /// Name of the pipeline in `[[pipelines.pipelines]]` to run.
     pub pipeline: String,
-    /// Logical destination tag emitted on match (default `"default"`).
+    /// Logical destination tag emitted on match (default `"default"`). `"null"` drops the logs.
     #[serde(default = "default_output_name")]
     pub output: String,
     /// Stop evaluating subsequent routes after this route matches (default `true`).
@@ -1182,6 +1182,8 @@ struct CompiledRoute {
     filter: Expr,
     pipeline_idx: usize,
     output_idx: usize,
+    /// Its output is `null`.
+    drops: bool,
     final_route: bool,
 }
 
@@ -1458,6 +1460,7 @@ impl PipelineEngine {
                 filter,
                 pipeline_idx,
                 output_idx,
+                drops: r.output.trim() == "null",
                 final_route: r.final_route,
             });
         }
@@ -1956,7 +1959,7 @@ impl PipelineEngine {
         lookups: Option<&LookupRegistry>,
         now_ms: u64,
     ) -> Option<usize> {
-        let mut output_idx = None;
+        let (mut output_idx, mut drops) = (None, false);
         for (route_idx, route) in self.routes.iter().enumerate().skip(at.route_idx) {
             // An event made by `unwind` is already past the filter.
             if at.op_idx == 0 {
@@ -1966,7 +1969,7 @@ impl PipelineEngine {
                 }
                 state.tally.routes_matched += 1;
             }
-            output_idx = Some(route.output_idx);
+            (output_idx, drops) = (Some(route.output_idx), route.drops);
             at.route_idx = route_idx;
             let ops = &self.pipelines[route.pipeline_idx];
             self.run_ops(ops, tape, &mut at, state, pii, lookups, now_ms);
@@ -1976,6 +1979,9 @@ impl PipelineEngine {
             if is_dropped || route.final_route {
                 break;
             }
+        }
+        if drops && let Some(event) = tape.event_mut(at.event_idx) {
+            event.dropped = true;
         }
         // No step masked it. An event that no route took is masked by the caller.
         let event = tape.event(at.event_idx);
@@ -3967,6 +3973,29 @@ mod tests {
 
         assert!(text_regex(r"\d+").unwrap().is_match("a1"));
         assert_eq!(text_regex("(a").unwrap_err(), "unclosed group");
+    }
+
+    #[test]
+    fn the_output_null_drops_logs() {
+        let cfg = r#"enabled = true
+            routes = [
+                { name = "noise", filter = 'body contains "/healthz"', pipeline = "p", output = "null" },
+                { name = "seen", filter = 'body contains "web"', pipeline = "p", output = "null", final_route = false },
+                { name = "errors", filter = "severity >= 17", pipeline = "p" },
+            ]
+            pipelines = [{ name = "p", steps = [] }]"#;
+        let engine = PipelineEngine::compile(&toml::from_str(cfg).unwrap()).unwrap();
+        let is_dropped = |severity: u8, body: &str| {
+            let mut state = PipelineVmState::new(&engine, None);
+            let mut tape = EventTape::default();
+            let ev = tape.push_event(EventKind::Log, 0, severity, b"svc", body.as_bytes());
+            let out = engine.execute_event(&mut tape, ev, &mut state, None, None, 0);
+            out.dropped
+        };
+        assert!(is_dropped(17, "GET /healthz"));
+        assert!(is_dropped(9, "web is up"));
+        assert!(!is_dropped(17, "web is down"));
+        assert!(!is_dropped(9, "paid"));
     }
 
     #[test]

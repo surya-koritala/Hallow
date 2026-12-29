@@ -1,4 +1,4 @@
-import { For, Show, createEffect, createSignal } from 'solid-js';
+import { For, Show, createEffect, createSignal, mergeProps, type JSX } from 'solid-js';
 
 // ============================================================================
 // Public Types & Props
@@ -1395,6 +1395,22 @@ function CommaListInput(props: {
   );
 }
 
+/** A list whose rows stay on the page, with the cursor, while what is in them changes. */
+function Rows<T extends { id: number }>(props: {
+  each: T[];
+  children: (row: T, index: () => number) => JSX.Element;
+}) {
+  return (
+    <For each={props.each.map((row) => row.id)}>
+      {(id, index) => {
+        let last = props.each.find((row) => row.id === id) as T;
+        const row = () => (last = props.each.find((one) => one.id === id) ?? last);
+        return props.children(mergeProps(row) as T, index);
+      }}
+    </For>
+  );
+}
+
 // ============================================================================
 // Main VisualBuilder Component
 // ============================================================================
@@ -1824,7 +1840,7 @@ export default function VisualBuilder(props: VisualBuilderProps) {
               </div>
             }
           >
-            <For each={model().routes}>
+            <Rows each={model().routes}>
               {(route, idx) => {
                 const isOrphan = () =>
                   route.pipeline.trim() === '' || !pipelineNames().includes(route.pipeline);
@@ -1925,8 +1941,12 @@ export default function VisualBuilder(props: VisualBuilderProps) {
                           <Show when={model().pipelines.length === 0}>
                             <option value="">No rule sets</option>
                           </Show>
-                          <For each={model().pipelines}>
-                            {(p) => <option value={p.name}>{p.name}</option>}
+                          <For each={pipelineNames()}>
+                            {(name) => (
+                              <option value={name} selected={name === route.pipeline}>
+                                {name}
+                              </option>
+                            )}
                           </For>
                         </select>
                       </div>
@@ -1934,7 +1954,7 @@ export default function VisualBuilder(props: VisualBuilderProps) {
                   </div>
                 );
               }}
-            </For>
+            </Rows>
           </Show>
         </div>
       </section>
@@ -2022,7 +2042,7 @@ export default function VisualBuilder(props: VisualBuilderProps) {
                       </div>
                     }
                   >
-                    <For each={pl().steps}>
+                    <Rows each={pl().steps}>
                       {(step, sIdx) => (
                         <>
                           <Show when={sIdx() > 0}>
@@ -2808,7 +2828,7 @@ export default function VisualBuilder(props: VisualBuilderProps) {
                           </div>
                         </>
                       )}
-                    </For>
+                    </Rows>
                   </Show>
                 </>
               )}
