@@ -165,6 +165,11 @@
           "type": "string",
           "default": "",
           "description": "Optional corporate HTTP/HTTPS forward proxy URL (http://[user:pass@]host:port). Empty honors HTTPS_PROXY/HTTP_PROXY/NO_PROXY; set to 'none' to bypass env proxies."
+        },
+        "trusted_cert_sha256": {
+          "type": "string",
+          "default": "",
+          "description": "SHA-256 of one certificate that is trusted as it is, for servers that made their own (hex, colons allowed). All others are checked as usual."
         }
       }
     },
@@ -3526,7 +3531,7 @@
         "start_at_beginning": {
           "type": "boolean",
           "default": true,
-          "description": "Read newly discovered files from byte 0 (true) or tail from EOF (false)."
+          "description": "Read what is in the files when Hallow sees them for the first time. Files that are made later are always read from the start."
         },
         "container_log_format": {
           "type": "string",

@@ -317,7 +317,8 @@ struct SearchCliArgs {
 enum Command {
     /// Start the Hallow OTLP firewall server.
     Run {
-        /// Path to TOML configuration file (uses safe defaults if omitted).
+        /// The settings file. Without it, the one that the console saves in the folder for the state
+        /// of Hallow (`/var/lib/hallow` or `~/.local/state/hallow`).
         #[arg(short, long)]
         config: Option<PathBuf>,
         /// Runtime resource profile (`default` or `edge` for ultra-low-RAM DaemonSet/agent mode).
@@ -1120,14 +1121,17 @@ fn run_server<W: Write>(
             return Err((error, ExitCode::from(2)));
         }
     };
-    let loaded = match config {
-        Some(ref path) => std::fs::read_to_string(path)
+    let is_own = config.is_none();
+    let config = config.unwrap_or_else(config::own_settings);
+    let loaded = match std::fs::read_to_string(&config) {
+        // Nobody has saved settings in the console yet.
+        Err(e) if is_own && e.kind() == std::io::ErrorKind::NotFound => Ok(HallowConfig::default()),
+        text => text
             .map_err(|e| config::ConfigError::Io {
-                path: path.display().to_string(),
+                path: config.display().to_string(),
                 message: e.to_string(),
             })
             .and_then(|raw| HallowConfig::with_secrets(&raw, &SecretsConfig::default())),
-        None => Ok(HallowConfig::default()),
     };
     let cfg = loaded
         .and_then(|mut cfg| {
@@ -1147,8 +1151,12 @@ fn run_server<W: Write>(
     let rt = rt_builder
         .build()
         .map_err(|e| failed("failed to initialize async runtime", e))?;
-    rt.block_on(server::run_until_signal_with_path(cfg, config, stdout))
-        .map_err(|e| failed("server error", e))
+    rt.block_on(server::run_until_signal_with_path(
+        cfg,
+        Some(config),
+        stdout,
+    ))
+    .map_err(|e| failed("server error", e))
 }
 
 #[cfg(test)]

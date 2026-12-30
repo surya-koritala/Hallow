@@ -160,6 +160,40 @@ async fn send_log(server: &RunningServer, text: &str) {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn the_first_settings_make_the_file() {
+    let dir = folder("first");
+    let file = dir.join("not/there/hallow.toml");
+    let cfg = HallowConfig::from_toml_str(BASE).unwrap();
+    let server = server::start_with_config_path(cfg, Some(file.clone()))
+        .await
+        .unwrap();
+    let api = Api::new(server.admin_addr, None);
+    let now = api.settings("").await;
+    assert_eq!(
+        (&now["config_toml"], &now["can_save"]),
+        (&json!(""), &json!(true))
+    );
+
+    for (step, level) in ["debug", "warn"].into_iter().enumerate() {
+        let settings = format!("[logging]\nlevel = \"{level}\"\n");
+        let change = json!({
+            "config_toml": settings, "mode": "replace", "based_on": step + 1, "save": true
+        });
+        let (status, done) = api.post("apply", change).await;
+        assert_eq!((status, &done["saved"]), (200, &json!(true)), "{done}");
+        assert_eq!(fs::read_to_string(&file).unwrap(), settings);
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+        let mode = fs::metadata(&file).unwrap().permissions().mode();
+        assert_eq!(mode & 0o777, 0o600);
+    }
+    server.shutdown().await;
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn one_machine_and_its_file() {
     let dir = folder("one");
     let file = dir.join("hallow.toml");

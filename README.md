@@ -1,5 +1,5 @@
 <p align="center">
-  <a href="https://hallow.to/benchmarks/"><img alt="Hallow delivers 16 million logs a second on two CPU cores over a 50 Gbps network, with its own network layer, and Vector 1.04 million. The normal download delivers 11,335,677 a second on one machine. With the same job, Fluent Bit delivers 878,014, Vector 784,399 and the OpenTelemetry Collector 309,069. On Kubernetes logs Hallow delivers 3,494,738 a second, 32 times the speed of Vector. A million of these logs take 1.1 seconds of CPU time, against 14.2 for Fluent Bit, 17.8 for the OpenTelemetry Collector and 35.2 for Vector. At full speed Hallow uses 63 MB of memory, Vector 162, Fluent Bit 260 and the OpenTelemetry Collector 366. In one hour it moved 4.8 billion logs and lost none." src="docs/assets/speed.svg" width="100%" /></a>
+  <a href="https://hallow.to/benchmarks/"><img alt="Hallow moves 425 TB of logs a day on two CPU cores, and Vector 125 TB with the same job. Hallow delivers 16 million logs a second on two CPU cores over a 50 Gbps network, with its own network layer, and Vector 1.04 million. The normal download delivers 11,335,677 a second on one machine. With the same job, Fluent Bit delivers 878,014, Vector 784,399 and the OpenTelemetry Collector 309,069. On Kubernetes logs Hallow delivers 3,494,738 a second, 32 times the speed of Vector. A million of these logs take 1.1 seconds of CPU time, against 14.2 for Fluent Bit, 17.8 for the OpenTelemetry Collector and 35.2 for Vector. At full speed Hallow uses 63 MB of memory, Vector 162, Fluent Bit 260 and the OpenTelemetry Collector 366. In one hour it moved 4.8 billion logs and lost none." src="docs/assets/speed.svg" width="100%" /></a>
 </p>
 
 <h1 align="center">Ultra-fast telemetry router that cuts observability &amp; SIEM bills up to 95%.</h1>
@@ -28,7 +28,7 @@ curl -fsSL https://hallow.to/install.sh | sh
 ```
 
 <p align="center">
-  <a href="https://hallow.to/benchmarks/"><img alt="Hallow takes in 100 TB of logs a day, loses none, uses 1.4 CPU cores and costs nothing per gigabyte." src="docs/assets/numbers.svg" width="100%" /></a>
+  <a href="https://hallow.to/benchmarks/"><img alt="Hallow moves 425 TB of logs a day on 2 CPU cores, loses none, and costs nothing per gigabyte." src="docs/assets/numbers.svg" width="100%" /></a>
 </p>
 
 ## What it does
@@ -56,6 +56,19 @@ curl -fsSL https://hallow.to/install.sh | sh
   <img alt="The Hallow web console: logs received, logs kept, share removed and personal values hidden" src="docs/assets/console.png" width="100%" />
 </p>
 
+## 425 TB of logs a day, on two CPU cores
+
+Same machine, same job: take logs in, hide email addresses, send them on. No log was lost.
+
+| Size of each log | Hallow | Vector |
+| :--- | ---: | ---: |
+| 1 KB | **334 TB a day** | 43 TB a day |
+| 8 KB | **396 TB a day** | 100 TB a day |
+| 16 KB | **404 TB a day** | 108 TB a day |
+| 64 KB | **425 TB a day** | 125 TB a day |
+
+You send 50 TB a day? That takes less than one core. [Run the test yourself](benchmarks/syslog-race).
+
 ## 8 to 32 times faster than Vector
 
 Same machine, same job: take logs in, hide email addresses, send them on. Logs per second:
@@ -80,6 +93,19 @@ Do not take our word for it. [The scripts are here](benchmarks), and [all result
 Cribl details are from its public pages, December 2026. Read more: [a Cribl alternative](https://hallow.to/cribl-alternative/) and [a Vector alternative](https://hallow.to/vector-alternative/).
 
 ## Start in two minutes
+
+```bash
+sudo hallow run
+```
+
+Open `http://127.0.0.1:9090`. Hallow shows the logs that it found on this machine. Choose which ones to read, and connect Splunk, Datadog, Elasticsearch or Loki with an address and a token.
+
+<p align="center">
+  <img alt="The first page of the Hallow console: it found the logs of containers, nginx, PostgreSQL and the system, and offers to send them to Splunk, Datadog, Elasticsearch or Grafana Loki" src="docs/assets/start.png" width="100%" />
+</p>
+
+<details>
+<summary><b>With a settings file</b></summary>
 
 Save this as `hallow.toml`:
 
@@ -114,6 +140,8 @@ Then start it and open the console at `http://127.0.0.1:9090`:
 ```bash
 hallow run --config hallow.toml
 ```
+
+</details>
 
 <details>
 <summary><b>Docker and Kubernetes</b></summary>
@@ -190,7 +218,16 @@ December 2026. Logs are counted where they arrive, and each number is the middle
 
 At 1 KB and 3 KB Fluent Bit did not deliver every message at full speed, so it has no number there. The script and all settings are in [`benchmarks/syslog-race`](benchmarks/syslog-race).
 
-**Terabytes a day.** Real logs of firewalls, network sensors and a web server ([Boss of the SOC v1](https://github.com/splunk/botsv1), 636 bytes on average) on two cores of an AWS `c7a.4xlarge`, email addresses masked. Each step ran for a minute, in three rounds, and every program did the same in all three. No log was lost. The table shows the CPU cores used:
+**Larger messages**, the same test and machine with `v0.30.0`:
+
+| Message size | Hallow 0.30.0 | | Vector 0.64.0 | |
+| :--- | ---: | ---: | ---: | ---: |
+| 1 KB | **3,779,616** a second | **334 TB** a day | 485,088 | 43 TB |
+| 8 KB | **559,982** | **396 TB** | 140,780 | 100 TB |
+| 16 KB | **285,505** | **404 TB** | 76,484 | 108 TB |
+| 64 KB | **75,055** | **425 TB** | 22,067 | 125 TB |
+
+**Terabytes a day with real logs.** Logs of firewalls, network sensors and a web server ([Boss of the SOC v1](https://github.com/splunk/botsv1), 636 bytes on average) on two cores of an AWS `c7a.4xlarge`, email addresses masked. Each step ran for a minute, in three rounds, and every program did the same in all three. No log was lost. The table shows the CPU cores used:
 
 | Logs a day | Hallow 0.29.0 | Vector 0.64.0 |
 | :--- | ---: | ---: |
@@ -203,7 +240,7 @@ At 1 KB and 3 KB Fluent Bit did not deliver every message at full speed, so it h
 
 Hallow also ran at 100 TB a day for an hour: 6.56 billion logs, none lost, 1.44 cores and at most 127 MB of memory. The script is [`benchmarks/syslog-race/volume.py`](benchmarks/syslog-race/volume.py).
 
-**Our own network layer (experiment).** Hallow can take packets straight from the network card, without the network code of Linux. Over a 50 Gbps network it delivered **16.0 million** logs of 160 bytes per second on two cores, and Vector delivered 1.04 million. It is in the Linux downloads and off by default. How to turn it on, its limits and all results: [`benchmarks/network-layer`](benchmarks/network-layer).
+**Our own network layer (experiment).** Hallow can take packets straight from the network card, without the network code of Linux. Over a 50 Gbps network it delivered **16.0 million** logs of 160 bytes per second on two cores, and Vector delivered 1.04 million. At 1 KB it was 4.55 million, or 402 TB a day, and that nearly fills the network card. It is in the Linux downloads and off by default. How to turn it on, its limits and all results: [`benchmarks/network-layer`](benchmarks/network-layer).
 
 **Crash test** (`v0.28.0`) with the disk queue always on: the process was killed three times, and all 2,405,600 confirmed logs arrived.
 

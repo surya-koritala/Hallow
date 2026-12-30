@@ -99,35 +99,10 @@ jobs:
         if: runner.os == 'Linux'
         run: |
           VER="${GITHUB_REF_NAME#v}"
-          NFPM_VER="2.41.2"
-          case "$(uname -m)" in
-            x86_64)
-              NFPM_ARCH="x86_64"
-              NFPM_SHA="e763ba82cc844c0084b66a386ccaff801b3e655a5bb20d222c3329880ff2e958"
-              ;;
-            aarch64)
-              NFPM_ARCH="arm64"
-              NFPM_SHA="985496acee0bc6d7fdb2a41f94208120a7cf025e37446286c4aaa0988a18f268"
-              ;;
-            *)
-              echo "Unsupported Linux architecture: $(uname -m)" >&2
-              exit 1
-              ;;
-          esac
-          NFPM_TGZ="nfpm_${NFPM_VER}_Linux_${NFPM_ARCH}.tar.gz"
-          curl -fsSL "https://github.com/goreleaser/nfpm/releases/download/v${NFPM_VER}/${NFPM_TGZ}" -o "/tmp/${NFPM_TGZ}"
-          echo "${NFPM_SHA}  /tmp/${NFPM_TGZ}" | sha256sum -c -
-          tar -xzf "/tmp/${NFPM_TGZ}" -C /tmp nfpm
-          chmod +x /tmp/nfpm
-
           DEB_FILE="hallow_${VER}_${{ matrix.deb_arch }}.deb"
           RPM_FILE="hallow-${VER}.${{ matrix.rpm_arch }}.rpm"
-          BIN_PATH="target/${{ matrix.target }}/release/hallow"
-
-          VERSION="${VER}" ARCH="${{ matrix.deb_arch }}" BIN_PATH="${BIN_PATH}" \
-            /tmp/nfpm package --config deploy/nfpm.yaml --packager deb --target "dist/${DEB_FILE}"
-          VERSION="${VER}" ARCH="${{ matrix.rpm_arch }}" BIN_PATH="${BIN_PATH}" \
-            /tmp/nfpm package --config deploy/nfpm.yaml --packager rpm --target "dist/${RPM_FILE}"
+          scripts/build_packages.sh "${VER}" "target/${{ matrix.target }}/release/hallow" dist
+          scripts/check_package.sh "dist/${DEB_FILE}"
 
           (cd dist && sha256sum "${DEB_FILE}" > "${DEB_FILE}.sha256")
           (cd dist && sha256sum "${RPM_FILE}" > "${RPM_FILE}.sha256")

@@ -105,4 +105,11 @@ export const sendChange = (
   },
 ): Promise<Done> => send('/api/v1/config/apply', change);
 
+/** What to tell someone when a change runs now and a restart would forget it. */
+export function notKept(now: Settings, done: Done): string {
+  if (onLeader() || done.saved) return '';
+  if (done.save_error) return `It runs now, but it was not saved: ${done.save_error}`;
+  return `It runs now. Hallow may not write to ${now.path ?? 'a settings file'}, so a restart forgets it.`;
+}
+
 export const machinesText = (n: number): string => `${n} ${n === 1 ? 'machine' : 'machines'}`;

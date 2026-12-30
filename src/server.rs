@@ -1136,7 +1136,13 @@ impl ConfigReloader {
         if let Some(ref path) = self.config_path {
             out.push_str(",\"path\":");
             push_json_str(&mut out, &path.display().to_string());
-            let can_save = std::fs::OpenOptions::new().write(true).open(path).is_ok();
+            let can_save = match std::fs::OpenOptions::new().write(true).open(path) {
+                Ok(_) => true,
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                    path.parent().is_some_and(crate::config::can_write_to)
+                }
+                Err(_) => false,
+            };
             let _ = write!(out, ",\"can_save\":{can_save}");
         }
         let cp = &self.startup_cfg.control_plane;
@@ -1566,7 +1572,12 @@ fn take_live(
 
 /// Write the settings file. The one before is kept next to it, with `.previous` at the end.
 fn save_settings(path: &Path, known: &str, text: &str) -> Result<(), String> {
-    let on_disk = std::fs::read_to_string(path).map_err(|e| e.to_string())?;
+    let on_disk = match std::fs::read_to_string(path) {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound && known.is_empty() => {
+            return first_settings(path, text).map_err(|e| e.to_string());
+        }
+        text => text.map_err(|e| e.to_string())?,
+    };
     if on_disk != known {
         return Err(format!(
             "{} was changed after Hallow read it. Reload it first.",
@@ -1587,6 +1598,20 @@ fn save_settings(path: &Path, known: &str, text: &str) -> Result<(), String> {
         std::fs::write(path, text).map_err(|e| e.to_string())?;
     }
     Ok(())
+}
+
+/// A settings file that only its owner can read, because it may have tokens in it.
+fn first_settings(path: &Path, text: &str) -> std::io::Result<()> {
+    if let Some(folder) = path.parent() {
+        std::fs::create_dir_all(folder)?;
+    }
+    let mut options = std::fs::OpenOptions::new();
+    options.write(true).create_new(true);
+    #[cfg(unix)]
+    std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
+    let mut file = options.open(path)?;
+    std::io::Write::write_all(&mut file, text.as_bytes())?;
+    file.sync_all()
 }
 
 /// Write a file with the owner and rights of another one.
@@ -3002,6 +3027,20 @@ pub async fn run_until_signal<W: std::io::Write>(
     Box::pin(run_until_signal_with_path(cfg, None, stdout)).await
 }
 
+/// The address of the console, and the file that it saves settings in.
+fn where_to_go(server: &RunningServer, settings: Option<&Path>) -> String {
+    let at = server.admin_addr;
+    let host = match at.ip() {
+        ip if ip.is_unspecified() => "127.0.0.1".to_owned(),
+        std::net::IpAddr::V6(ip) => format!("[{ip}]"),
+        std::net::IpAddr::V4(ip) => ip.to_string(),
+    };
+    let settings = settings.map_or_else(String::new, |file| {
+        format!("\nIt saves settings in {}", file.display())
+    });
+    format!("Console: http://{host}:{}{settings}", at.port())
+}
+
 /// Run Hallow until `SIGINT` / `SIGTERM`, reloading `config_path` live on Unix `SIGHUP`,
 /// then gracefully drain and exit.
 ///
@@ -3020,7 +3059,7 @@ pub async fn run_until_signal_with_path<W: std::io::Write>(
     #[cfg(unix)]
     let mut sighup = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::hangup()).ok();
 
-    let server = start_with_config_path(cfg, config_path).await?;
+    let server = start_with_config_path(cfg, config_path.clone()).await?;
     handover::close_the_rest();
     let mut ports = None;
     let _ = writeln!(
@@ -3031,6 +3070,7 @@ pub async fn run_until_signal_with_path<W: std::io::Write>(
         server.http_addr,
         server.admin_addr
     );
+    let _ = writeln!(stdout, "{}", where_to_go(&server, config_path.as_deref()));
     let _ = stdout.flush();
 
     #[cfg(unix)]
@@ -5342,6 +5382,17 @@ async fn handle_admin(req: Request<Incoming>, state: &AdminState) -> Response<Co
         return crate::control::api::handle_connection_test_body(&body, Some(&running))
             .await
             .0;
+    }
+    if path == "/api/v1/found" {
+        if req.method() != Method::POST {
+            return admin_text(StatusCode::METHOD_NOT_ALLOWED, "method not allowed");
+        }
+        if let Some(unauth) = check_admin_auth(&req, state) {
+            return unauth;
+        }
+        let running = state.reloader.current_config();
+        let found = crate::control::found::found_json(&running).await;
+        return json_resp(StatusCode::OK, found);
     }
     if path == "/api/v1/collectors/test" {
         if req.method() != Method::POST {

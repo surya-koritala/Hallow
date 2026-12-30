@@ -36,16 +36,20 @@ import OverviewView from './views/OverviewView';
 import AgentsView from './views/AgentsView';
 import AlertsView from './views/AlertsView';
 import SavingsView from './views/SavingsView';
+import StartView from './views/StartView';
 import SearchView from './views/SearchView';
 import FleetView from './views/FleetView';
 import LiveView from './views/LiveView';
 import PeopleView from './views/PeopleView';
 import { createLiveLogs } from './live';
+import type { Settings } from './changes';
 import { connectionsOf, type Connection } from './connections';
+import type { Tool } from './quick';
 import AddMachine from './components/AddMachine';
 import AskDialog from './components/AskDialog';
 import ChangeDialog from './components/ChangeDialog';
 import Logo from './components/Logo';
+import QuickConnect from './components/QuickConnect';
 import PasswordForm from './components/PasswordForm';
 import PlaceSelect, { askFor } from './components/PlaceSelect';
 import SendStored from './components/SendStored';
@@ -205,6 +209,16 @@ export default function App(props: { open: boolean; onAccountChange: () => void 
   // What another page opens in Rules
   const [workbenchSeed, setWorkbenchSeed] = createSignal<PreviewInputEvent[]>([]);
   const [workbenchPack, setWorkbenchPack] = createSignal<TelemetryPack | null>(null);
+
+  /** The tool that someone connects, and what else changes with it. */
+  const [quick, setQuick] = createSignal<{
+    tool: Tool;
+    also?: (now: Settings) => Settings;
+  } | null>(null);
+  /** Someone connected a tool. The machines report it a little later. */
+  const [hasSent, setHasSent] = createSignal(false);
+  /** The connection that the full form should open with. */
+  const [fullForm, setFullForm] = createSignal<{ id: string; address: string } | null>(null);
 
   // Governance state
   const [auditData, setAuditData] = createSignal<AuditQueryResponse | null>(null);
@@ -620,6 +634,9 @@ export default function App(props: { open: boolean; onAccountChange: () => void 
 
   /** Problems that nobody muted */
   const problems = () => alerts().filter((a) => !a.muted_until_ms);
+  /** Nothing goes anywhere yet, so there is nothing to save. */
+  const isConnected = () => connections.length > 0 || hasSent();
+  const isFirst = () => page() === 'savings' && overview() !== null && !isConnected();
   /** Known at once. An alert waits until a problem lasts. */
   const broken = () => connections.filter((c) => c.failing > 0);
 
@@ -820,7 +837,7 @@ export default function App(props: { open: boolean; onAccountChange: () => void 
             </button>
 
             <h1 id="main-view" class="page-title" tabindex="-1">
-              {pageInfo(page()).title}
+              {isFirst() ? 'Start' : pageInfo(page()).title}
             </h1>
           </div>
 
@@ -873,7 +890,25 @@ export default function App(props: { open: boolean; onAccountChange: () => void 
         <main class="view-body">
           <Switch>
             <Match when={page() === 'savings'}>
-              <SavingsView onLeader={mode() === 'leader'} onOpen={setPage} onNotify={notify} />
+              <Show
+                when={isFirst()}
+                fallback={
+                  <SavingsView
+                    onLeader={mode() === 'leader'}
+                    connected={isConnected()}
+                    onOpen={setPage}
+                    onNotify={notify}
+                  />
+                }
+              >
+                <StartView
+                  onLeader={mode() === 'leader'}
+                  machines={overview()?.workers_healthy ?? 0}
+                  onConnect={(tool, also) => setQuick({ tool, also })}
+                  onOpen={setPage}
+                  onNotify={notify}
+                />
+              </Show>
             </Match>
 
             <Match when={page() === 'topology'}>
@@ -956,6 +991,9 @@ export default function App(props: { open: boolean; onAccountChange: () => void 
                   dlqDialogRef?.showModal();
                 }}
                 onOpenStored={() => storedDialogRef?.showModal()}
+                onConnect={(tool) => setQuick({ tool })}
+                fullForm={fullForm()}
+                onFullFormOpen={() => setFullForm(null)}
               />
             </Match>
 
@@ -1144,6 +1182,20 @@ export default function App(props: { open: boolean; onAccountChange: () => void 
       {/* Native Modal Dialogs */}
       <AskDialog onNotify={notify} />
       <AddMachine />
+      <QuickConnect
+        tool={quick()?.tool ?? null}
+        also={quick()?.also}
+        onClose={() => setQuick(null)}
+        onAllSettings={(tool, address) => {
+          setFullForm({ id: tool.id, address });
+          setPage('destinations');
+        }}
+        onSent={() => {
+          setHasSent(true);
+          void refreshCore();
+        }}
+        onNotify={notify}
+      />
       <ChangeDialog mode={mode} onNotify={notify} onSent={() => void refreshCore()} />
 
       <dialog

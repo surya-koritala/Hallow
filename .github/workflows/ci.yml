@@ -37,6 +37,7 @@ jobs:
       - name: Validate example production config
         run: |
           cargo run --bin hallow -- validate -c deploy/hallow.example.toml
+          cargo run --bin hallow -- validate -c deploy/hallow.toml
           cargo run --bin hallow -- validate -c tests/data/patterns.toml
 
   open-source-build:
@@ -116,6 +117,10 @@ jobs:
       - name: Verify shell script syntax
         run: |
           sh -n scripts/install.sh
+          sh -n deploy/packages/preinstall.sh
+          sh -n deploy/packages/postinstall.sh
+          bash -n scripts/build_packages.sh
+          bash -n scripts/check_package.sh
           bash -n scripts/check.sh
           bash -n scripts/demo_real_jaeger.sh
           bash -n scripts/live_backends_e2e.sh
@@ -221,3 +226,7 @@ jobs:
         env:
           HALLOW_BIN: ./target/debug/hallow
         run: ./scripts/ci_live_container_e2e.sh
+      - name: Install the .deb package, start it and change a setting
+        run: |
+          ./scripts/build_packages.sh 0.0.1 target/debug/hallow dist
+          ./scripts/check_package.sh dist/hallow_0.0.1_amd64.deb

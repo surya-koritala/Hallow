@@ -5,6 +5,7 @@ pub mod api;
 pub mod change;
 pub mod channel;
 pub mod cold_alerts;
+pub(crate) mod found;
 pub mod handover;
 pub mod live;
 pub(crate) mod mcp;

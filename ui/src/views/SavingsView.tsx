@@ -27,6 +27,8 @@ import { can, needs } from '../session';
 
 interface Props {
   onLeader: boolean;
+  /** Whether logs go anywhere. The numbers come a little later. */
+  connected: boolean;
   onOpen: (page: 'destinations' | 'workbench' | 'tail') => void;
   onNotify: (text: string, isError?: boolean) => void;
 }
@@ -80,7 +82,7 @@ export default function SavingsView(props: Props) {
   };
   const headline = () => {
     if (groups() === null) return '';
-    if (places().length === 0) return 'Your logs go nowhere yet.';
+    if (places().length === 0 && !props.connected) return 'Your logs go nowhere yet.';
     if (!total().measured) return 'Waiting for logs.';
     if (total().priced) {
       return total().saved > 0 ? `saved every month. ${got()}` : `saved so far. ${got()}`;
@@ -205,7 +207,7 @@ export default function SavingsView(props: Props) {
         </div>
         <Show when={groups() !== null && !total().measured}>
           <Show
-            when={places().length === 0}
+            when={places().length === 0 && !props.connected}
             fallback={
               <p class="muted">This page fills up a few seconds after the first logs come in.</p>
             }

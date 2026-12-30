@@ -2256,7 +2256,8 @@ pub(super) async fn send_http_destination_parts(
     let needs_aws_chain = (aws_env.access_key.is_none() || aws_env.secret_key.is_none())
         && (mode_trim.eq_ignore_ascii_case("aws_sigv4")
             || (is_auto_or_sigv4
-                && (cfg.kind == DestinationKind::Opensearch
+                // (without a region, `OpenSearch` is not the one of AWS)
+                && (cfg.kind == DestinationKind::Opensearch && !cfg.region.trim().is_empty()
                     || aws_json_service(cfg.kind).is_some())))
         && cfg.username.trim().is_empty();
     if needs_aws_chain
@@ -2812,6 +2813,21 @@ fn apply_dest_auth_or_sigv4(
     apply_dest_auth(rb, cfg, token, password)
 }
 
+/// Where a service wants its API key, and what stands before it. The usual header, which goes out too,
+/// is for a gateway in front of it.
+fn own_key_header(cfg: &DestinationConfig) -> Option<(HeaderName, &'static str)> {
+    if !cfg.auth_header.eq_ignore_ascii_case("x-api-key") {
+        return None;
+    }
+    match cfg.kind {
+        DestinationKind::DatadogLogs | DestinationKind::DatadogSeries => {
+            Some((HeaderName::from_static("dd-api-key"), ""))
+        }
+        DestinationKind::ElasticBulk => Some((AUTHORIZATION, "ApiKey ")),
+        _ => None,
+    }
+}
+
 fn apply_dest_auth(
     mut rb: http::request::Builder,
     cfg: &DestinationConfig,
@@ -2877,10 +2893,13 @@ fn apply_dest_auth(
             }
         }
         "api_key" => {
-            if let Some(t) = token
-                && let Ok(name) = HeaderName::from_bytes(cfg.auth_header.trim().as_bytes())
-            {
-                rb = rb.header(name, t);
+            if let Some(t) = token {
+                if let Some((name, before)) = own_key_header(cfg) {
+                    rb = rb.header(name, format!("{before}{t}"));
+                }
+                if let Ok(name) = HeaderName::from_bytes(cfg.auth_header.trim().as_bytes()) {
+                    rb = rb.header(name, t);
+                }
             }
         }
         "basic" => {
@@ -3579,6 +3598,33 @@ mod tests {
             ..Default::default()
         };
         assert!(encode_http_destination_batch(&nats_cfg, DestSignal::Logs, &log_wire).is_none());
+    }
+
+    #[test]
+    fn an_api_key_goes_into_the_header_of_the_service() {
+        let sent = |kind, header: Option<&str>| {
+            let mut cfg = DestinationConfig {
+                kind,
+                auth_mode: "api_key".to_owned(),
+                ..Default::default()
+            };
+            if let Some(header) = header {
+                header.clone_into(&mut cfg.auth_header);
+            }
+            let req = Request::builder().uri("http://127.0.0.1/");
+            let req = apply_dest_auth(req, &cfg, Some("k1"), None);
+            let headers = req.body(()).unwrap().headers().clone();
+            move |name: &str| Some(headers.get(name)?.to_str().unwrap().to_owned())
+        };
+        let datadog = sent(DestinationKind::DatadogLogs, None);
+        assert_eq!(datadog("dd-api-key").as_deref(), Some("k1"));
+        let elastic = sent(DestinationKind::ElasticBulk, None);
+        assert_eq!(elastic("authorization").as_deref(), Some("ApiKey k1"));
+        let own = sent(DestinationKind::ElasticBulk, Some("authorization"));
+        assert_eq!(own("authorization").as_deref(), Some("k1"));
+        let other = sent(DestinationKind::Webhook, None);
+        assert_eq!(other("x-api-key").as_deref(), Some("k1"));
+        assert_eq!(other("authorization"), None);
     }
 
     #[test]

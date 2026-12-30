@@ -2814,6 +2814,23 @@ async fn answer_leader_req(
                 .record(&p, "connection.test", "connector", "ok", &summary);
             resp
         }
+        (Method::POST, "/api/v1/found") => {
+            let p = match authz(req.headers(), Action::Edit, None) {
+                Ok(p) => p,
+                Err(e) => return auth_err_resp(&e),
+            };
+            let Ok(body) = read_body_bounded(req.into_body(), MAX_API_BODY_BYTES).await else {
+                return json_resp(StatusCode::BAD_REQUEST, json_error("body too large"));
+            };
+            match fleet.tester(&p, Action::Edit, &body) {
+                Ok(Some(machine)) => fleet.test_at(&machine, &path, body).await.0,
+                Ok(None) => {
+                    let msg = "none of the machines of this group is running";
+                    json_resp(StatusCode::BAD_REQUEST, json_error(msg))
+                }
+                Err(e) => auth_err_resp(&e),
+            }
+        }
         (Method::POST, "/api/v1/collectors/test") => {
             // (it may name variables with secrets, as settings may)
             let p = match authz(req.headers(), Action::Edit, None) {
@@ -4731,6 +4748,7 @@ mod tests {
             (Method::GET, "/api/v1/capture/stream"),
             (Method::GET, "/api/v1/workers/connect"),
             (Method::POST, "/api/v1/collectors/test"),
+            (Method::POST, "/api/v1/found"),
             (Method::GET, "/api/v1/audit"),
             (Method::GET, "/api/v1/agents"),
             (Method::GET, "/api/v1/patterns"),

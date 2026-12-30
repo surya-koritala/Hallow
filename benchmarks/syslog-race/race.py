@@ -66,7 +66,8 @@ def main():
                     speeds[tool].append(speed)
                     print(f'{size:>6} B  {tool:15} {speed:>10,}/s  {memory} MB  missing {missing:,}  doubled {doubled:,}  unmasked {unmasked:,}', flush=True)
             for tool, v in speeds.items():
-                print(f'{size:>6} B  {tool:15} {statistics.median(v):>10,.0f}/s  middle of {len(v)}', flush=True)
+                middle = statistics.median(v)
+                print(f'{size:>6} B  {tool:15} {middle:>10,.0f}/s  {middle * size * 86400 / 1e12:>4,.0f} TB a day  middle of {len(v)}', flush=True)
     finally:
         receiver.kill()
 
