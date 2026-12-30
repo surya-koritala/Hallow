@@ -23,9 +23,12 @@ You need two Linux machines in one network, Rust, `ethtool`, and root on the fir
 On the first machine, with the address of the second one:
 
 ```bash
-cargo build --release --features own-net
-benchmarks/network-layer/hallow.sh enp39s0 SECOND_MACHINE
+curl -fsSL https://hallow.to/install.sh | sh
+git clone --depth 1 https://github.com/surya-koritala/Hallow && cd Hallow
+HALLOW=/usr/local/bin/hallow benchmarks/network-layer/hallow.sh enp39s0 SECOND_MACHINE
 ```
+
+Or build it yourself with `cargo build --release --features own-net` and leave `HALLOW` out.
 
 On the second machine, with the address of the first one and the size of a log:
 

@@ -85,6 +85,7 @@ pub(super) const BUILTIN: &[(&str, &str)] = from_assets! {
     "flink"
     "fluxcd"
     "fly_io"
+    "fortinet-fortigate"
     "foundationdb"
     "gearman"
     "gigamon"

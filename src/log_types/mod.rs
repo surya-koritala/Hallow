@@ -27,9 +27,10 @@ use crate::destinations::fields::LogFields;
 use crate::logs::{hash_bytes, mix64, tokenize_log_body};
 use crate::tape::{EventTape, FieldValue};
 pub use definition::*;
-use detect::{Detector, Found, Scratch};
+use detect::{Detector, Found, MAX_HITS, Scratch};
 pub use event::ParsedLogEvent;
 use kind::{LogType, Marks};
+use memchr::memmem;
 pub use report::LogTypesReport;
 pub(crate) use report::log_types_json;
 use serde::Deserialize;
@@ -44,6 +45,15 @@ use values::epoch_to_unix_ns;
 
 /// How many shapes of logs one worker remembers.
 const SHAPES: usize = 4_096;
+
+/// After so many logs in vain, only one of so many is tried with all types.
+const IN_VAIN: u32 = 64;
+
+/// How many recently matched types one worker remembers by their texts.
+const RECENT_TYPES: usize = 8;
+
+/// Largest reusable message buffer kept in [`LogShapeCache`].
+const MAX_KEPT_MSG_BYTES: usize = 64 * 1024;
 
 /// How many names one worker remembers, and how long they can be.
 const NAMES: usize = 256;
@@ -132,12 +142,27 @@ enum Known {
     Unclear,
 }
 
+/// A type remembered by the distinguishing texts of a log matched in `compare`.
+#[derive(Debug)]
+struct RecentType {
+    type_idx: usize,
+    service: Vec<u8>,
+    is_json: bool,
+    texts: [u32; MAX_HITS],
+    texts_len: u8,
+}
+
 /// What one worker remembers from log to log.
 #[derive(Debug)]
 pub struct LogShapeCache {
     cap: usize,
     entries: HashMap<u64, Known>,
     order: VecDeque<u64>,
+    recent: Vec<RecentType>,
+    /// Which texts logs had that are of no type or of more than one, and how many there were.
+    no_type: HashMap<u64, (Known, u32)>,
+    /// The last log was not tried with all types.
+    is_skipped: bool,
     /// The file of the last log, and the type that its name says.
     file: (Vec<u8>, Option<usize>),
     /// Names of services and programs, and whether each is also that of a type.
@@ -145,6 +170,12 @@ pub struct LogShapeCache {
     /// The attributes of the last log, and whether they name a type.
     record: (Vec<u8>, bool),
     scratch: Scratch,
+    /// Reusable event buffers for `read`, `compare`, and `apply_to_tape`.
+    event: ParsedLogEvent,
+    trial: ParsedLogEvent,
+    start: ParsedLogEvent,
+    /// Reusable dot-joined field path buffer for `apply_to_tape`.
+    path: String,
     counts: Counts,
 }
 
@@ -162,10 +193,17 @@ impl LogShapeCache {
             cap: cap.max(1),
             entries: HashMap::new(),
             order: VecDeque::new(),
+            recent: Vec::new(),
+            no_type: HashMap::new(),
+            is_skipped: false,
             file: (Vec::new(), None),
             names: vec![(Vec::new(), false); NAMES],
             record: (Vec::new(), false),
             scratch: Scratch::default(),
+            event: empty_event(),
+            trial: empty_event(),
+            start: empty_event(),
+            path: String::new(),
             counts: Counts::default(),
         }
     }
@@ -179,6 +217,48 @@ impl LogShapeCache {
             && let Some(oldest) = self.order.pop_front()
         {
             self.entries.remove(&oldest);
+        }
+    }
+
+    fn remember_recent(
+        &mut self,
+        type_idx: usize,
+        service: &[u8],
+        is_json: bool,
+        texts: [u32; MAX_HITS],
+        texts_len: u8,
+    ) {
+        if texts_len == 0 {
+            return;
+        }
+        let slice = &texts[..usize::from(texts_len)];
+        if let Some(pos) = self.recent.iter().position(|r| {
+            r.type_idx == type_idx
+                && r.is_json == is_json
+                && r.service.as_slice() == service
+                && &r.texts[..usize::from(r.texts_len)] == slice
+        }) {
+            self.recent[..=pos].rotate_right(1);
+            return;
+        }
+        if self.recent.len() < RECENT_TYPES {
+            self.recent.push(RecentType {
+                type_idx,
+                service: service.to_vec(),
+                is_json,
+                texts,
+                texts_len,
+            });
+            self.recent.rotate_right(1);
+        } else {
+            self.recent.rotate_right(1);
+            let slot = &mut self.recent[0];
+            slot.type_idx = type_idx;
+            slot.service.clear();
+            slot.service.extend_from_slice(service);
+            slot.is_json = is_json;
+            slot.texts = texts;
+            slot.texts_len = texts_len;
         }
     }
 
@@ -229,9 +309,9 @@ pub struct LogTypesStatsSnapshot {
 }
 
 /// One type whose steps fit a log, and how sure that is.
+#[derive(Clone, Copy)]
 struct Fit {
     found: Found,
-    event: ParsedLogEvent,
     /// A pattern for more than "any text" fits.
     structural: bool,
     sufficient: bool,
@@ -239,7 +319,8 @@ struct Fit {
 }
 
 impl Fit {
-    fn new(found: Found, event: ParsedLogEvent, track: &ExecTrack, is_json: bool) -> Self {
+    /// `least` is how many texts of the type the log must have.
+    fn new(found: Found, least: u32, track: &ExecTrack, is_json: bool) -> Self {
         let structural = track.matched_non_catchall_grok;
         let changes = track.specific_changes;
         let sufficient = if structural {
@@ -255,13 +336,12 @@ impl Fit {
                 || found.strong
                 || (is_json && found.json_key && changes >= 3);
             text && changes >= 1 && (is_json || track.grok_extracted_fields > 0)
-        };
+        } && found.texts >= least;
         let score = text_score(&found)
             .saturating_add(if structural { 300 } else { 0 })
             .saturating_add(changes.min(10) * 20);
         Self {
             found,
-            event,
             structural,
             sufficient,
             score,
@@ -508,17 +588,18 @@ impl LogTypeRegistry {
         self.by_name.get(name.as_ref()).copied()
     }
 
-    /// Reads a log as one of the type `number`. `None` when it is not one.
+    /// Reads a log as one of the type `number` into `event`. `None` when it is not one.
     fn read(
         &self,
         number: usize,
         text: &str,
         service: Option<&str>,
         received_ms: i64,
-    ) -> Option<(ParsedLogEvent, ExecTrack)> {
-        let mut event = ParsedLogEvent::new_at(text, received_ms);
-        let track = self.types[number].run(&mut event, service, received_ms)?;
-        event.matched.then_some((event, track))
+        event: &mut ParsedLogEvent,
+    ) -> Option<ExecTrack> {
+        let _ = reset_event(event, text, received_ms);
+        let track = self.types[number].run(event, service, received_ms)?;
+        event.matched.then_some(track)
     }
 
     /// Finds the type of a log and reads it. `hint` is what a field of the log says its type is.
@@ -533,7 +614,8 @@ impl LogTypeRegistry {
         let named = hint.and_then(|name| self.type_named(name));
         let found = self.detect(named, [None; 4], service, text, received_ms, cache);
         self.flush_counts(cache);
-        let (number, event) = found?;
+        let number = found?;
+        let event = std::mem::replace(&mut cache.event, empty_event());
         Some((self.types[number].id.as_str(), event))
     }
 
@@ -629,8 +711,8 @@ impl LogTypeRegistry {
         found
     }
 
-    /// Finds the type of a log. `named` is the one that a field says it has, and `written_by` are
-    /// those that what wrote it is named after.
+    /// Finds the type of a log, leaving the parsed result in `cache.event`. `named` is the one
+    /// that a field says it has, and `written_by` are those that what wrote it is named after.
     fn detect(
         &self,
         named: Option<usize>,
@@ -639,9 +721,9 @@ impl LogTypeRegistry {
         text: &str,
         received_ms: i64,
         cache: &mut LogShapeCache,
-    ) -> Option<(usize, ParsedLogEvent)> {
+    ) -> Option<usize> {
         let found = self.find(named, written_by, service, text, received_ms, cache);
-        if let Some((number, _)) = found {
+        if let Some(number) = found {
             cache.counts.seen.resize(self.seen.len(), 0);
             cache.counts.seen[number] += 1;
         }
@@ -656,24 +738,25 @@ impl LogTypeRegistry {
         text: &str,
         received_ms: i64,
         cache: &mut LogShapeCache,
-    ) -> Option<(usize, ParsedLogEvent)> {
+    ) -> Option<usize> {
         if let Some(number) = named {
-            let mut event = ParsedLogEvent::new_at(text, received_ms);
-            let is_json = !event.custom.is_empty();
-            let ran = self.types[number].run(&mut event, None, received_ms);
-            if ran.is_some() && (event.matched || is_json) {
+            let _ = reset_event(&mut cache.event, text, received_ms);
+            let is_json = !cache.event.custom.is_empty();
+            let ran = self.types[number].run(&mut cache.event, None, received_ms);
+            if ran.is_some() && (cache.event.matched || is_json) {
                 cache.counts.named += 1;
-                return Some((number, event));
+                return Some(number);
             }
         }
         let service_name = std::str::from_utf8(service).ok().filter(|s| !s.is_empty());
         let of_service = service_name.and_then(|name| self.type_named(name));
         for number in written_by.into_iter().chain([of_service]).flatten() {
-            if let Some((event, track)) = self.read(number, text, service_name, received_ms)
+            if let Some(track) =
+                self.read(number, text, service_name, received_ms, &mut cache.event)
                 && (track.matched_non_catchall_grok || track.specific_changes > 0)
             {
                 cache.counts.named += 1;
-                return Some((number, event));
+                return Some(number);
             }
         }
 
@@ -682,14 +765,17 @@ impl LogTypeRegistry {
             return None;
         }
         let shape = log_shape_id(service, text.as_bytes());
-        match cache.entries.get(&shape) {
-            Some(&Known::Type(number, marker)) => {
+        match cache.entries.get(&shape).copied() {
+            Some(Known::Type(number, marker)) => {
                 let marker = marker.and_then(|marker| self.detector.text(marker));
-                if marker.is_none_or(|marker| text.contains(marker))
-                    && let Some((event, _)) = self.read(number, text, None, received_ms)
+                if marker
+                    .is_none_or(|marker| memmem::find(text.as_bytes(), marker.as_bytes()).is_some())
+                    && self
+                        .read(number, text, None, received_ms, &mut cache.event)
+                        .is_some()
                 {
                     cache.counts.remembered += 1;
-                    return Some((number, event));
+                    return Some(number);
                 }
                 cache.counts.checked_again += 1;
             }
@@ -701,49 +787,160 @@ impl LogTypeRegistry {
                 cache.counts.unclear += 1;
                 return None;
             }
-            None => {}
+            None => {
+                let is_json = text.trim_start().starts_with('{');
+                if let Some((number, marker)) =
+                    self.try_recent(service, text, is_json, received_ms, cache)
+                {
+                    cache.insert(shape, Known::Type(number, Some(marker)));
+                    cache.counts.remembered += 1;
+                    return Some(number);
+                }
+            }
         }
-        let result = self.compare(text, received_ms, &mut cache.scratch);
+        let is_json = text.trim_start().starts_with('{');
+        let result = self.compare(text, is_json, received_ms, cache);
         let known = match &result {
-            Ok(fit) => Known::Type(fit.found.type_idx, fit.found.marker.map(|(_, text)| text)),
+            Ok(fit) => {
+                let has_form = fit.structural || self.types[fit.found.type_idx].json_hint;
+                if fit.found.unique_hits >= if has_form { 1 } else { 3 } {
+                    let (texts, texts_len) = fit.found.top_texts();
+                    cache.remember_recent(fit.found.type_idx, service, is_json, texts, texts_len);
+                }
+                Known::Type(fit.found.type_idx, fit.found.marker.map(|(_, text)| text))
+            }
             Err(known) => *known,
         };
-        cache.insert(shape, known);
+        if !std::mem::take(&mut cache.is_skipped) {
+            cache.insert(shape, known);
+        }
         match known {
             Known::Type(..) => {}
             Known::Unknown => cache.counts.unknown += 1,
             Known::Unclear => cache.counts.unclear += 1,
         }
-        result.ok().map(|fit| (fit.found.type_idx, fit.event))
+        result.ok().map(|fit| fit.found.type_idx)
+    }
+
+    /// Tries recently matched types whose distinguishing texts all appear in `text`.
+    /// On `Some((number, marker))`, `cache.event` holds the parsed event and the hit moves first.
+    fn try_recent(
+        &self,
+        service: &[u8],
+        text: &str,
+        is_json: bool,
+        received_ms: i64,
+        cache: &mut LogShapeCache,
+    ) -> Option<(usize, usize)> {
+        let mut hit = None;
+        for (idx, recent) in cache.recent.iter().enumerate() {
+            if recent.is_json != is_json || recent.service.as_slice() != service {
+                continue;
+            }
+            let texts = &recent.texts[..usize::from(recent.texts_len)];
+            if texts.is_empty()
+                || !texts.iter().all(|&id| {
+                    self.detector.text(id as usize).is_some_and(|needle| {
+                        memmem::find(text.as_bytes(), needle.as_bytes()).is_some()
+                    })
+                })
+            {
+                continue;
+            }
+            if let Some(track) =
+                self.read(recent.type_idx, text, None, received_ms, &mut cache.event)
+                && (track.matched_non_catchall_grok
+                    || track.grok_extracted_fields > 0
+                    || self.types[recent.type_idx].json_hint)
+            {
+                hit = Some((idx, recent.type_idx, recent.texts[0] as usize));
+                break;
+            }
+        }
+        let (idx, number, marker) = hit?;
+        cache.recent[..=idx].rotate_right(1);
+        Some((number, marker))
     }
 
     /// Runs the steps of the types whose text is in the log, and takes the one that fits best.
-    fn compare(&self, text: &str, received_ms: i64, scratch: &mut Scratch) -> Result<Fit, Known> {
-        let is_json = text.trim_start().starts_with('{');
-        self.detector.find(text, is_json, &self.types, scratch);
-        // A type never wins without text that few others have.
-        if scratch.found.iter().all(|found| found.specific == 0) {
+    /// On `Ok`, the winning parsed event is in `cache.event`.
+    fn compare(
+        &self,
+        text: &str,
+        is_json: bool,
+        received_ms: i64,
+        cache: &mut LogShapeCache,
+    ) -> Result<Fit, Known> {
+        self.detector
+            .find(text, is_json, &self.types, &mut cache.scratch);
+        // No steps can make up for text that is missing.
+        let may_be = |found: &Found| found.has_enough(is_json, self.types[found.type_idx].least);
+        if !cache.scratch.found.iter().any(may_be) {
             return Err(Known::Unknown);
         }
-        let start = ParsedLogEvent::new_at(text, received_ms);
+        // To try all types takes long. When it was in vain for many logs with the same texts, only
+        // one of many is tried.
+        let texts = cache.scratch.all_texts;
+        if let Some((known, count)) = cache.no_type.get_mut(&texts) {
+            *count = count.wrapping_add(1);
+            if *count > IN_VAIN && !count.is_multiple_of(IN_VAIN) {
+                cache.is_skipped = true;
+                return Err(*known);
+            }
+        }
+        let result = self.try_types(text, is_json, received_ms, cache);
+        match &result {
+            Ok(_) => {
+                cache.no_type.remove(&texts);
+            }
+            Err(known) => {
+                if cache.no_type.len() >= cache.cap {
+                    cache.no_type.clear();
+                }
+                cache.no_type.entry(texts).or_insert((*known, 1)).0 = *known;
+            }
+        }
+        result
+    }
+
+    /// Runs the steps of all types in `cache.scratch.found`.
+    fn try_types(
+        &self,
+        text: &str,
+        is_json: bool,
+        received_ms: i64,
+        cache: &mut LogShapeCache,
+    ) -> Result<Fit, Known> {
+        let has_json_obj = is_json && reset_event(&mut cache.start, text, received_ms);
         let mut best: Option<Fit> = None;
         let mut second: Option<Fit> = None;
-        for found in &scratch.found {
-            if best.as_ref().is_some_and(|b| b.beats_any_fit_of(found)) {
+        let total = cache.scratch.found.len();
+        for idx in 0..total {
+            let found = cache.scratch.found[idx];
+            if best.as_ref().is_some_and(|b| b.beats_any_fit_of(&found)) {
                 continue;
             }
-            let mut event = start.clone();
+            if has_json_obj {
+                if idx + 1 == total {
+                    std::mem::swap(&mut cache.trial, &mut cache.start);
+                } else {
+                    clone_event_from(&mut cache.trial, &cache.start);
+                }
+            } else {
+                reset_plain(&mut cache.trial, text);
+            }
             let kind = &self.types[found.type_idx];
-            let Some(track) = kind.run(&mut event, None, received_ms) else {
+            let Some(track) = kind.run(&mut cache.trial, None, received_ms) else {
                 continue;
             };
-            if !event.matched {
+            if !cache.trial.matched {
                 continue;
             }
-            let fit = Fit::new(*found, event, &track, is_json);
+            let fit = Fit::new(found, kind.least, &track, is_json);
             let rank = |fit: &Fit| (fit.sufficient, fit.score);
             if best.as_ref().is_none_or(|best| rank(&fit) > rank(best)) {
                 second = best.replace(fit);
+                std::mem::swap(&mut cache.event, &mut cache.trial);
             } else if second
                 .as_ref()
                 .is_none_or(|second| rank(&fit) > rank(second))
@@ -795,12 +992,11 @@ impl LogTypeRegistry {
         }
         let named = named.and_then(|name| self.type_named(name));
         let service = tape.slice(meta.service);
-        let Some((number, parsed)) =
-            self.detect(named, written_by, service, text, received_ms, cache)
-        else {
+        let Some(number) = self.detect(named, written_by, service, text, received_ms, cache) else {
             return false;
         };
 
+        let parsed = &cache.event;
         let new_text = self.replace_body && parsed.message != text;
         let new_service = parsed.service.as_ref().filter(|_| service.is_empty());
         if new_text {
@@ -830,36 +1026,189 @@ impl LogTypeRegistry {
             .filter_map(|(name, value)| Some((*name, value.as_deref()?)))
             .chain(tags)
         {
-            add_value(tape, event, name, &Value::from(value));
+            if !name.is_empty() && tape.get_field(event, name.as_bytes()).is_none() {
+                let range = tape.push_bytes(value.as_bytes());
+                let _ = tape.push_new_field(event, name.as_bytes(), FieldValue::Str(range));
+            }
         }
-        add_fields(tape, event, &mut String::new(), &parsed.custom);
+        let path = &mut cache.path;
+        path.clear();
+        if path.capacity() > 1024 {
+            path.shrink_to(1024);
+        }
+        let mut state = AddState {
+            prefix: tape.raw_fields(event).len(),
+            appended: false,
+            empty_root: false,
+            path,
+        };
+        add_fields(tape, event, &mut state, &parsed.custom, false);
         true
     }
 }
 
-/// Adds the fields of an object, each under its path with dots.
-fn add_fields(tape: &mut EventTape, event: usize, path: &mut String, fields: &Map<String, Value>) {
-    let length = path.len();
-    for (name, value) in fields {
-        if length > 0 {
-            path.push('.');
-        }
-        path.push_str(name);
-        if let Value::Object(inner) = value {
-            add_fields(tape, event, path, inner);
-        } else {
-            add_value(tape, event, path, value);
-        }
-        path.truncate(length);
+fn empty_event() -> ParsedLogEvent {
+    ParsedLogEvent {
+        message: String::new(),
+        timestamp_ms: None,
+        status: None,
+        service: None,
+        trace_id: None,
+        span_id: None,
+        tags: Vec::new(),
+        custom: Map::new(),
+        matched: false,
     }
 }
 
-/// Adds a field unless the log already has it.
-fn add_value(tape: &mut EventTape, event: usize, name: &str, value: &Value) {
-    if name.is_empty() || tape.get_field(event, name.as_bytes()).is_some() {
+fn clear_message(msg: &mut String) {
+    msg.clear();
+    if msg.capacity() > MAX_KEPT_MSG_BYTES {
+        msg.shrink_to(MAX_KEPT_MSG_BYTES);
+    }
+}
+
+fn reset_plain(ev: &mut ParsedLogEvent, text: &str) {
+    if ev.message != text {
+        clear_message(&mut ev.message);
+        ev.message.push_str(text);
+    }
+    ev.timestamp_ms = None;
+    ev.status = None;
+    ev.service = None;
+    ev.trace_id = None;
+    ev.span_id = None;
+    ev.tags.clear();
+    ev.custom.clear();
+    ev.matched = false;
+}
+
+/// Resets `ev` like `ParsedLogEvent::new_at`, reusing its buffers.
+/// Returns `true` when `raw_message` parsed as a JSON object.
+fn reset_event(ev: &mut ParsedLogEvent, raw_message: &str, received_ms: i64) -> bool {
+    ev.timestamp_ms = None;
+    ev.status = None;
+    ev.service = None;
+    ev.trace_id = None;
+    ev.span_id = None;
+    ev.tags.clear();
+    ev.custom.clear();
+    ev.matched = false;
+
+    let trimmed = raw_message.trim_start();
+    if trimmed.starts_with('{') {
+        let trimmed = trimmed.trim_end();
+        if trimmed.ends_with('}')
+            && let Ok(Value::Object(mut obj)) = serde_json::from_str::<Value>(trimmed)
+        {
+            clear_message(&mut ev.message);
+            if let Some(Value::String(m)) = obj.get("message") {
+                ev.message.push_str(m);
+                obj.remove("message");
+            } else {
+                ev.message.push_str(raw_message);
+            }
+            if let Some(Value::String(s)) = obj.get("status") {
+                ev.status = Some(values::normalize_status_str(s));
+            }
+            if let Some(Value::String(s)) = obj.get("service") {
+                ev.service = Some(s.clone());
+            }
+            if let Some(ts) = obj
+                .get("timestamp")
+                .and_then(|v| values::parse_value_to_epoch_ms(v, received_ms))
+            {
+                ev.timestamp_ms = Some(ts);
+            }
+            values::strip_json_nulls(&mut obj);
+            ev.custom = obj;
+            return true;
+        }
+    }
+    if ev.message != raw_message {
+        clear_message(&mut ev.message);
+        ev.message.push_str(raw_message);
+    }
+    false
+}
+
+fn clone_event_from(dst: &mut ParsedLogEvent, src: &ParsedLogEvent) {
+    dst.message.clone_from(&src.message);
+    dst.timestamp_ms = src.timestamp_ms;
+    dst.status.clone_from(&src.status);
+    dst.service.clone_from(&src.service);
+    dst.trace_id.clone_from(&src.trace_id);
+    dst.span_id.clone_from(&src.span_id);
+    dst.tags.clone_from(&src.tags);
+    dst.custom.clone_from(&src.custom);
+    dst.matched = src.matched;
+}
+
+struct AddState<'a> {
+    /// Raw field count on the event before `parsed.custom` starts.
+    prefix: usize,
+    /// Set after the first custom field is pushed (relocation can only happen then).
+    appended: bool,
+    /// Set if a top-level empty key was seen, which can collide with later dot-free paths.
+    empty_root: bool,
+    path: &'a mut String,
+}
+
+fn has_field_before(tape: &EventTape, event: usize, limit: usize, key: &[u8]) -> bool {
+    let bytes = tape.bytes();
+    let fields = tape.raw_fields(event);
+    let end = limit.min(fields.len());
+    fields[..end]
+        .iter()
+        .any(|f| f.active && f.key.as_slice(bytes) == key)
+}
+
+/// Adds the fields of an object, each under its path with dots.
+fn add_fields(
+    tape: &mut EventTape,
+    event: usize,
+    state: &mut AddState<'_>,
+    fields: &Map<String, Value>,
+    dotted: bool,
+) {
+    let length = state.path.len();
+    for (name, value) in fields {
+        if length == 0 && name.is_empty() {
+            state.empty_root = true;
+        }
+        // In BTreeMap order, `"a"` visits before `"a.b"`, so only a key with a dot
+        // (or empty key) can collide with an earlier path from `parsed.custom`.
+        let check_all = dotted || state.empty_root || name.is_empty() || name.contains('.');
+        if length > 0 {
+            state.path.push('.');
+        }
+        state.path.push_str(name);
+        if let Value::Object(inner) = value {
+            add_fields(tape, event, state, inner, check_all);
+        } else {
+            add_custom_value(tape, event, state, value, check_all);
+        }
+        state.path.truncate(length);
+    }
+}
+
+/// Adds a custom field unless an existing field already has its name.
+fn add_custom_value(
+    tape: &mut EventTape,
+    event: usize,
+    state: &mut AddState<'_>,
+    value: &Value,
+    check_all: bool,
+) {
+    let name = state.path.as_bytes();
+    if name.is_empty() {
         return;
     }
-    let value = match value {
+    let limit = if check_all { usize::MAX } else { state.prefix };
+    if has_field_before(tape, event, limit, name) {
+        return;
+    }
+    let field_val = match value {
         Value::Null | Value::Object(_) => return,
         Value::Bool(b) => FieldValue::Bool(*b),
         Value::String(s) => FieldValue::Str(tape.push_bytes(s.as_bytes())),
@@ -870,7 +1219,11 @@ fn add_value(tape: &mut EventTape, event: usize, name: &str, value: &Value) {
         },
         Value::Array(_) => FieldValue::Json(tape.push_bytes(value.to_string().as_bytes())),
     };
-    let _ = tape.set_field(event, name.as_bytes(), value);
+    if tape.push_new_field(event, name, field_val) && !state.appended {
+        state.appended = true;
+        // If pushing relocated an earlier event, tombstones in `prefix` were compacted away.
+        state.prefix = tape.raw_fields(event).len().saturating_sub(1);
+    }
 }
 
 /// Reads and checks all definitions in a folder.
@@ -934,6 +1287,161 @@ mod tests {
     }
 
     #[test]
+    fn browsers_systems_and_devices_are_known() {
+        let windows = "Mozilla/5.0 (Windows NT 6.1) AppleWebKit/537.36 Chrome/40.0 Safari/537.36";
+        for (agent, wanted) in [
+            (windows, "Chrome 40|Windows 7|Other"),
+            (
+                "Mozilla/5.0 (Windows NT 10.0) Edg/120.0",
+                "Edge 120|Windows 10|Other",
+            ),
+            (
+                "Mozilla/5.0 (Windows NT 6.0) Firefox/50.1",
+                "Firefox 50|Windows Vista|Other",
+            ),
+            (
+                "Mozilla/4.0 (compatible; MSIE 6.0; Windows 98)",
+                "IE 6|Windows 98|Other",
+            ),
+            (
+                "Mozilla/4.0 (compatible; MSIE 5.0; Windows 95)",
+                "IE 5|Windows 95|Other",
+            ),
+            (
+                "Mozilla/4.0 (compatible; MSIE 5.0; Windows 2000)",
+                "IE 5|Windows 2000|Other",
+            ),
+            (
+                "Mozilla/5.0 (iPhone; CPU iPhone OS 17_1) Version/17.1 Safari/604",
+                "Safari 17|iOS 17|iPhone",
+            ),
+            (
+                "Mozilla/5.0 (iPad; CPU OS 16_2) CriOS/119.0",
+                "Chrome Mobile iOS 119|iOS 16|iPad",
+            ),
+            (
+                "Mozilla/5.0 (Linux; Android 13; Pixel) Chrome/120.0 Mobile",
+                "Chrome 120|Android 13|",
+            ),
+            ("python-requests/2.31.0", "Python Requests 2||"),
+            ("Java/1.8.0_181", "Java 8||"),
+            ("Mediatoolkitbot (x)", "Mediatoolkitbot ||"),
+            ("x GoogleImageProxy", "GmailImageProxy ||"),
+        ] {
+            let found = parse_user_agent(agent);
+            let text = |part: &str, name: &str| {
+                let value = found.get(part).and_then(|part| part.get(name));
+                value.and_then(Value::as_str).unwrap_or_default().to_owned()
+            };
+            let wanted: Vec<&str> = wanted.split('|').collect();
+            let browser = format!("{} {}", text("browser", "family"), text("browser", "major"));
+            assert_eq!(browser, wanted[0], "{agent}");
+            if !wanted[1].is_empty() {
+                let system = format!("{} {}", text("os", "family"), text("os", "major"));
+                assert_eq!(system, wanted[1], "{agent}");
+            }
+            if !wanted[2].is_empty() {
+                assert_eq!(text("device", "family"), wanted[2], "{agent}");
+            }
+        }
+        let url = parse_datadog_url("http://[::1]:80/a%20b?x=1+2", false);
+        assert_eq!((&url["host"], &url["port"]), (&"[::1]".into(), &80.into()));
+    }
+
+    #[test]
+    fn every_form_of_a_query_works() {
+        let mut ev = ParsedLogEvent::new("one two");
+        ev.status = Some("error".to_owned());
+        ev.service = Some("web".to_owned());
+        ev.tags = vec!["env:prod".to_owned()];
+        for (path, value) in [
+            ("n", Value::from(5)),
+            ("text", Value::from("a \"b\"")),
+            ("on", Value::from(true)),
+            ("list", serde_json::json!(["x", "y"])),
+        ] {
+            set_nested_value(&mut ev.custom, path, value);
+        }
+        for (query, wanted) in [
+            ("*", true),
+            ("status:error", true),
+            ("service:(api OR web)", true),
+            ("env:prod", true),
+            ("env:test", false),
+            ("@n:>4 @n:>=5 @n:<6 @n:<=5", true),
+            ("@n:>5", false),
+            ("@n:[* TO 5]", true),
+            ("@n:{5 TO *}", false),
+            ("@n:5", true),
+            ("@n:x", false),
+            ("@on:true", true),
+            ("@list:y", true),
+            ("NOT @n:5", false),
+            ("(@n:1 OR @n:5) AND -status:info", true),
+            (r#"@text:"a \"b\"""#, true),
+            ("two", true),
+            ("three", false),
+        ] {
+            assert_eq!(eval_query(&parse_query(query), &ev), wanted, "{query}");
+        }
+    }
+
+    #[test]
+    fn logs_that_no_type_fits_are_not_tried_each_time() {
+        let mut def = crate::log_types::definition::LogTypeDef {
+            id: "own".to_owned(),
+            name: "Own".to_owned(),
+            upstream_repo: String::new(),
+            upstream_commit: String::new(),
+            upstream_path: String::new(),
+            license: String::new(),
+            sources: Vec::new(),
+            detect_literals: vec!["OWN_MARK_ONE".to_owned(), "OWN_MARK_TWO".to_owned()],
+            detect_least: 0,
+            json_hint: false,
+            processors: vec![ProcessorDef::GrokParser {
+                name: String::new(),
+                enabled: true,
+                source: "message".to_owned(),
+                support_rules: String::new(),
+                match_rules: "r OWN_MARK_ONE %{integer:n} %{data:rest}".to_owned(),
+            }],
+            unsupported_processors: Vec::new(),
+        };
+        let reg = LogTypeRegistry::from_defs(vec![def.clone()]).unwrap();
+        let mut cache = LogShapeCache::default();
+        let mut is_known = |text: &str| {
+            let found = reg.detect_and_parse(None, b"", text, 0, &mut cache);
+            found.is_some()
+        };
+        let words = ["alpha", "beta", "gamma", "delta", "omega"];
+        let word = |n: usize| format!("{} {}", words[n % 5], words[n / 5 % 5]);
+        for n in 0..25 {
+            assert!(!is_known(&format!("OWN_MARK_ONE wrong {}", word(n))));
+        }
+        // One that fits is found, and then the others are looked at again.
+        assert!(is_known("OWN_MARK_ONE 5 fits"));
+        for n in 0..200 {
+            let more = format!("{} {}", word(n), word(n / 25));
+            assert!(!is_known(&format!("OWN_MARK_ONE wrong {more}")));
+        }
+        let later = (0..130)
+            .filter(|n| is_known(&format!("OWN_MARK_ONE 5 {} x{}", word(*n), word(n / 25))));
+        assert!(later.count() >= 60);
+
+        // With too little of its text, a log is not taken for one of the type.
+        def.detect_least = 2;
+        let reg = LogTypeRegistry::from_defs(vec![def]).unwrap();
+        let mut cache = LogShapeCache::default();
+        let mut is_known = |text: &str| {
+            let found = reg.detect_and_parse(None, b"", text, 0, &mut cache);
+            found.is_some()
+        };
+        assert!(!is_known("OWN_MARK_ONE 5 x"));
+        assert!(is_known("OWN_MARK_ONE 5 OWN_MARK_TWO"));
+    }
+
+    #[test]
     fn query_evaluator_handles_ranges_or_wildcards_and_negation() {
         let mut ev = ParsedLogEvent::new("hello");
         set_nested_value(&mut ev.custom, "http.status_code", Value::from(404));
@@ -969,6 +1477,7 @@ mod tests {
             license: "BSD-3-Clause".to_owned(),
             sources: vec!["alpha".to_owned()],
             detect_literals: vec!["ALPHA_EVENT".to_owned()],
+            detect_least: 0,
             json_hint: false,
             processors: vec![ProcessorDef::GrokParser {
                 name: "parse".to_owned(),
@@ -1020,6 +1529,7 @@ mod tests {
             license: "BSD-3-Clause".to_owned(),
             sources: vec!["syslog_test".to_owned()],
             detect_literals: vec!["SYSLOG_TURN".to_owned()],
+            detect_least: 0,
             json_hint: false,
             processors: vec![
                 ProcessorDef::GrokParser {
@@ -1077,6 +1587,7 @@ mod tests {
             license: "BSD-3-Clause".to_owned(),
             sources: vec!["msgsvc_test".to_owned()],
             detect_literals: vec!["MSGSVC_TAG".to_owned()],
+            detect_least: 0,
             json_hint: false,
             processors: vec![
                 ProcessorDef::GrokParser {
@@ -1144,6 +1655,7 @@ mod tests {
             license: "BSD-3-Clause".to_owned(),
             sources: vec![id.to_owned()],
             detect_literals: vec!["HTTP/".to_owned()],
+            detect_least: 0,
             json_hint: false,
             processors: vec![ProcessorDef::GrokParser {
                 name: "access".to_owned(),
@@ -1166,6 +1678,7 @@ mod tests {
             license: "BSD-3-Clause".to_owned(),
             sources: vec!["generic_text".to_owned()],
             detect_literals: vec!["INFO".to_owned()],
+            detect_least: 0,
             json_hint: false,
             processors: vec![ProcessorDef::GrokParser {
                 name: "catchall".to_owned(),
@@ -1186,6 +1699,7 @@ mod tests {
             license: "BSD-3-Clause".to_owned(),
             sources: vec!["generic_json".to_owned()],
             detect_literals: vec!["\"timestamp\"".to_owned()],
+            detect_least: 0,
             json_hint: true,
             processors: vec![ProcessorDef::DateRemapper {
                 name: "date".to_owned(),
@@ -1270,6 +1784,7 @@ mod tests {
             license: "BSD-3-Clause".to_owned(),
             sources: vec!["eng_test".to_owned()],
             detect_literals: vec!["\"eng_marker\"".to_owned()],
+            detect_least: 0,
             json_hint: true,
             processors: vec![
                 ProcessorDef::DateRemapper {

@@ -75,7 +75,7 @@ jobs:
           docker run --rm -v "${PWD}:/src" -v "${HOME}/.rustup:/root/.rustup" -v "${HOME}/.cargo:/root/.cargo" -w /src \
             -e PATH=/root/.cargo/bin:/opt/rh/gcc-toolset-14/root/usr/bin:/usr/local/bin:/usr/bin:/bin \
             "${IMAGE}" \
-            cargo build --release --bin hallow --target ${{ matrix.target }}
+            cargo build --release --bin hallow --features own-net --target ${{ matrix.target }}
           sudo chown -R "$(id -u):$(id -g)" target "${HOME}/.cargo"
       - name: Start it on older Linux versions
         if: runner.os == 'Linux'

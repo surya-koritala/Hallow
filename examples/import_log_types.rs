@@ -156,7 +156,7 @@ fn run(cli: &Cli) -> Result<(), String> {
         };
 
         let mut unsupported_local = BTreeSet::new();
-        let def = match convert_datadog_pipeline(
+        let mut def = match convert_datadog_pipeline(
             &doc,
             &stem,
             &cli.upstream_repo,
@@ -177,11 +177,6 @@ fn run(cli: &Cli) -> Result<(), String> {
         }
 
         let safe_id = sanitize_filename(&def.id);
-        let out_path = cli.out_dir.join(format!("{safe_id}.json"));
-        let json = serde_json::to_string(&def)
-            .map_err(|e| format!("failed to serialize '{}': {e}", def.id))?;
-        std::fs::write(&out_path, json)
-            .map_err(|e| format!("failed to write '{}': {e}", out_path.display()))?;
         converted_count += 1;
 
         // Convert paired `<stem>_tests.yaml` if present.
@@ -205,6 +200,7 @@ fn run(cli: &Cli) -> Result<(), String> {
                         &cli.license,
                     );
                     test_count += test_file.tests.len();
+                    def.detect_least = least_texts(&def.detect_literals, &test_file.tests);
                     let test_out = cli.tests_dir.join(format!("{safe_id}_tests.json"));
                     let tjson = serde_json::to_string_pretty(&test_file)
                         .map_err(|e| format!("failed to serialize tests for '{}': {e}", def.id))?;
@@ -216,6 +212,12 @@ fn run(cli: &Cli) -> Result<(), String> {
                 }
             }
         }
+
+        let out_path = cli.out_dir.join(format!("{safe_id}.json"));
+        let json = serde_json::to_string(&def)
+            .map_err(|e| format!("failed to serialize '{}': {e}", def.id))?;
+        std::fs::write(&out_path, json)
+            .map_err(|e| format!("failed to write '{}': {e}", out_path.display()))?;
     }
 
     write_names(cli)?;
@@ -488,10 +490,28 @@ fn convert_datadog_pipeline(
         license: license.to_owned(),
         sources,
         detect_literals: ranked_literals,
+        detect_least: 0,
         json_hint,
         processors,
         unsupported_processors: unsupported.iter().cloned().collect(),
     })
+}
+
+/// How many of its texts a log of the type must have: 70% of what each of its samples has, or 0
+/// when a sample has less than four.
+fn least_texts(texts: &[String], samples: &[ConvertedTestCase]) -> u32 {
+    let texts: BTreeSet<_> = texts.iter().map(|text| text.trim()).collect();
+    let count = |sample: &ConvertedTestCase| {
+        let has = |text: &&&str| text.len() >= 3 && sample.sample.contains(**text);
+        texts.iter().filter(has).count()
+    };
+    let least = samples.iter().map(count).min().unwrap_or(0);
+    let wanted = if least < 4 {
+        0
+    } else {
+        (least * 7).div_ceil(10).max(4)
+    };
+    u32::try_from(wanted).unwrap_or(0)
 }
 
 fn is_generic_json_key(k: &str) -> bool {

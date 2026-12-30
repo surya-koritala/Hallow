@@ -16,6 +16,9 @@ pub struct LogTypeDef {
     /// Text that logs of this type have. Less than five bytes say nothing about the type.
     #[serde(default)]
     pub detect_literals: Vec<String>,
+    /// How many of them a log must have when nothing names its type.
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub detect_least: u32,
     #[serde(default)]
     pub json_hint: bool,
     #[serde(default)]
@@ -317,6 +320,11 @@ pub enum ArrayOp {
 
 const fn default_true() -> bool {
     true
+}
+
+#[allow(clippy::trivially_copy_pass_by_ref)]
+const fn is_zero(n: &u32) -> bool {
+    *n == 0
 }
 
 fn default_message() -> String {

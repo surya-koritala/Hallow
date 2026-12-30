@@ -19,6 +19,8 @@ pub(super) struct Marks {
     #[serde(default)]
     pub(super) detect_literals: Vec<String>,
     #[serde(default)]
+    detect_least: u32,
+    #[serde(default)]
     json_hint: bool,
 }
 
@@ -26,6 +28,8 @@ pub(super) struct Marks {
 pub(super) struct LogType {
     pub(super) id: String,
     pub(super) json_hint: bool,
+    /// How many of its texts a log must have when nothing names the type.
+    pub(super) least: u32,
     /// The length of all the text that logs of this type may have.
     pub(super) specificity: u32,
     /// The definition as JSON, for one that comes with Hallow.
@@ -51,6 +55,7 @@ impl LogType {
             id: def.id,
             sources: def.sources,
             detect_literals: def.detect_literals,
+            detect_least: def.detect_least,
             json_hint: def.json_hint,
         };
         Ok((Self::new(&marks, "", ocsf, steps), marks))
@@ -66,6 +71,7 @@ impl LogType {
         Self {
             id: marks.id.clone(),
             json_hint: marks.json_hint,
+            least: marks.detect_least,
             specificity: u32::try_from(length).unwrap_or(u32::MAX),
             builtin,
             ocsf,

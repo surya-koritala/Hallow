@@ -11,7 +11,7 @@
   <a href="LICENSING.md"><img src="https://img.shields.io/badge/license-Apache_2.0-blue.svg" alt="License: Apache 2.0" /></a>
   <img src="https://img.shields.io/badge/rust-1.97%2B-orange.svg" alt="Rust 1.97+" />
   <img src="https://img.shields.io/badge/unsafe-forbidden-brightgreen.svg" alt="#![forbid(unsafe_code)]" />
-  <a href="https://github.com/surya-koritala/Hallow/releases"><img src="https://img.shields.io/badge/release-v0.28.4-111111.svg" alt="v0.28.4" /></a>
+  <a href="https://github.com/surya-koritala/Hallow/releases"><img src="https://img.shields.io/badge/release-v0.29.0-111111.svg" alt="v0.29.0" /></a>
 </p>
 
 <p align="center">
@@ -65,7 +65,7 @@ curl -fsSL https://hallow.to/install.sh | sh
 
 ## Benchmarks
 
-Hallow `v0.28.4`, December 2026. Logs are counted where they arrive, and each number is the middle of three runs.
+December 2026, measured with Hallow `v0.28.4`. Logs are counted where they arrive, and each number is the middle of three runs.
 
 **Kubernetes log files**, one AWS `c7gd.2xlarge` (8 cores), 512 MB memory limit, personal data masked:
 
@@ -86,7 +86,7 @@ Hallow `v0.28.4`, December 2026. Logs are counted where they arrive, and each nu
 
 At 1 KB and 3 KB Fluent Bit did not deliver every message at full speed, so it has no number there. The script and all settings are in [`benchmarks/syslog-race`](benchmarks/syslog-race).
 
-**Coming next: our own network layer.** Hallow can take packets straight from the network card, without the network code of Linux. Over a 50 Gbps network it delivered **16.0 million** logs of 160 bytes per second on two cores, and Vector delivered 1.04 million. It is an experiment, off by default, and you build it yourself: [`benchmarks/network-layer`](benchmarks/network-layer).
+**Our own network layer (experiment).** Hallow can take packets straight from the network card, without the network code of Linux. Over a 50 Gbps network it delivered **16.0 million** logs of 160 bytes per second on two cores, and Vector delivered 1.04 million. It is in the Linux downloads and off by default. How to turn it on, its limits and all results: [`benchmarks/network-layer`](benchmarks/network-layer).
 
 **Crash test** (`v0.28.0`) with the disk queue always on: the process was killed three times, and all 2,405,600 confirmed logs arrived.
 
@@ -116,7 +116,7 @@ hallow leader --bind 0.0.0.0:9095 --ha-store-uri s3://your-bucket/hallow-ha
 ./scripts/demo_real_jaeger.sh
 
 # Helm umbrella stack (Workers + HA Leader + HPA + ServiceMonitor)
-helm install hallow oci://ghcr.io/surya-koritala/charts/hallow --version 0.28.4 \
+helm install hallow oci://ghcr.io/surya-koritala/charts/hallow --version 0.29.0 \
   --set config.hotExport.endpoint=http://tempo:4317 \
   --set config.coldTap.enabled=true \
   --set config.coldTap.destination=s3://your-bucket/hallow

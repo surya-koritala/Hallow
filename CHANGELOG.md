@@ -3,9 +3,11 @@
 All notable changes to **Hallow** are documented in this file.
 
 ## [Unreleased]
+
+## [0.29.0] - 2026-12-30
 ### Added (Own Network Layer, an Experiment)
-- **TCP straight from the network card (`crates/hnet`, `--features own-net`, `HALLOW_NET`):** Hallow can read syslog and send HTTP without the network code of Linux. On two cores and a 50 Gbps card of AWS it delivered 16.0 million logs of 160 bytes per second, and 9.5 million with the network code of Linux. At 1 KB it was 4.6 and 3.1 million. No log was lost.
-- **Off by default, and not in the downloads.** [`benchmarks/network-layer`](benchmarks/network-layer) has the scripts, all results and the limits.
+- **TCP straight from the network card (`crates/hnet`, `HALLOW_NET`):** Hallow can read syslog and send HTTP without the network code of Linux. On two cores and a 50 Gbps card of AWS it delivered 16.0 million logs of 160 bytes per second, and 9.5 million with the network code of Linux. At 1 KB it was 4.6 and 3.1 million. No log was lost.
+- **Off by default, and in the Linux downloads.** To build it yourself, use `--features own-net`. [`benchmarks/network-layer`](benchmarks/network-layer) has the scripts, all results and the limits.
 
 ### Added (Sign-In for the Leader)
 > **Action required if you run a leader:** It now asks people to sign in. The first start makes the account `admin` and prints its password (or takes it from `HALLOW_ADMIN_PASSWORD`). Machines that already report to a leader without a token keep working, and the console asks you to give them keys. Tokens in `[[auth.tokens]]` work as before. `--no-sign-in` brings back the old behavior for tests on one computer.
@@ -73,8 +75,8 @@ All notable changes to **Hallow** are documented in this file.
 - **`auto_timestamp` finds the time in a line** or in its JSON, such as the date in an access log. It worked only when the whole field was a time.
 
 ### Added (Log Types)
-- **Hallow knows 239 types of logs (`[log_types]`, `src/log_types/`):** Such as those of nginx, PostgreSQL, Kafka and many firewalls. It makes fields of their text before your rules, such as `http.status_code`. The text stays. It is off until you turn it on.
-- **It does not guess.** The sender, container, program or file can name the type. Without a name, the text must fit one type and no other. All other logs stay as they are.
+- **Hallow knows 240 types of logs (`[log_types]`, `src/log_types/`):** Such as those of nginx, PostgreSQL, Kafka and many firewalls, also from Fortinet. It makes fields of their text before your rules, such as `http.status_code`. The text stays. It is off until you turn it on.
+- **It does not guess.** The sender, container, program or file can name the type. Without a name, a log must have enough of the text that logs of a type have, and fit one type and no other. All other logs stay as they are. We checked this with real logs of Fortinet firewalls, Suricata, Windows and IIS.
 - **What it costs:** Two cores took 1.16 million logs of 1 KB per second with log types on, and 2.86 million with them off. These were logs of no known type. Reading an nginx log takes about 6 microseconds.
 - **In the console:** Connections shows which types come in and how many logs of each, and turns this on and off. Also at `GET /api/v1/log-types` and in `/metrics` (`hallow_log_types_logs_total`).
 - **Types of your own (`definitions_dir`),** and names of the Open Cybersecurity Schema Framework (`ocsf = true`).

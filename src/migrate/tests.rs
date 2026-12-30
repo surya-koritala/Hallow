@@ -6,7 +6,7 @@ use crate::pipeline::{PipelineEngine, PipelineVmState};
 use crate::tape::{EventKind, EventTape};
 
 /// The settings for Hallow, which it has to accept, and the warnings.
-fn migrated(source: MigrateSource, text: &str) -> (HallowConfig, Vec<String>) {
+pub(super) fn migrated(source: MigrateSource, text: &str) -> (HallowConfig, Vec<String>) {
     let report = migrate_config(source, text).unwrap();
     let cfg = HallowConfig::from_toml_str(&report.toml);
     (
@@ -15,14 +15,14 @@ fn migrated(source: MigrateSource, text: &str) -> (HallowConfig, Vec<String>) {
     )
 }
 
-fn dest<'a>(cfg: &'a HallowConfig, name: &str) -> &'a DestinationConfig {
+pub(super) fn dest<'a>(cfg: &'a HallowConfig, name: &str) -> &'a DestinationConfig {
     let mut all = cfg.destinations.destinations.iter();
     all.find(|dest| dest.name == name)
         .unwrap_or_else(|| panic!("no destination {name}"))
 }
 
 /// Which destinations get a log, and what. Its fields come first, and the text if it is not JSON.
-fn sent(cfg: &HallowConfig, fields: &[(&str, &str)], body: &str) -> Vec<String> {
+pub(super) fn sent(cfg: &HallowConfig, fields: &[(&str, &str)], body: &str) -> Vec<String> {
     let engine = PipelineEngine::compile(&cfg.pipelines).unwrap();
     let mut state = PipelineVmState::new(&engine, None);
     let mut tape = EventTape::default();
@@ -61,7 +61,7 @@ fn sent(cfg: &HallowConfig, fields: &[(&str, &str)], body: &str) -> Vec<String> 
 }
 
 /// Only the names.
-fn names(sent: &[String]) -> Vec<&str> {
+pub(super) fn names(sent: &[String]) -> Vec<&str> {
     let names = sent.iter().filter_map(|line| line.split(':').next());
     names.collect()
 }

@@ -1773,3 +1773,11 @@ fn escape_regex_literal(raw: &str) -> String {
 
 #[cfg(test)]
 mod tests;
+#[cfg(test)]
+mod tests_cribl;
+#[cfg(test)]
+mod tests_fluent;
+#[cfg(test)]
+mod tests_otel;
+#[cfg(test)]
+mod tests_vector;

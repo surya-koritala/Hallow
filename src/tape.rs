@@ -376,8 +376,41 @@ impl EventTape {
             }
         }
 
-        let active_count = self.fields[start..end].iter().filter(|f| f.active).count();
-        if active_count >= MAX_FIELDS_PER_EVENT {
+        self.append_field(event_idx, start, end, key, value)
+    }
+
+    /// Append a field whose key is known not to exist on `event_idx`.
+    /// Enforces `MAX_FIELDS_PER_EVENT` and `MAX_KEY_BYTES`.
+    pub fn push_new_field(&mut self, event_idx: usize, key: &[u8], value: FieldValue) -> bool {
+        if key.is_empty() {
+            return false;
+        }
+        if key.len() > MAX_KEY_BYTES {
+            say_field_is_left_out(key);
+            return false;
+        }
+        let Some(ev) = self.events.get(event_idx).copied() else {
+            return false;
+        };
+        let start = ev.field_start as usize;
+        let end = start
+            .saturating_add(ev.field_len as usize)
+            .min(self.fields.len());
+        self.append_field(event_idx, start, end, key, value)
+    }
+
+    fn append_field(
+        &mut self,
+        event_idx: usize,
+        start: usize,
+        end: usize,
+        key: &[u8],
+        value: FieldValue,
+    ) -> bool {
+        // Active fields cannot exceed the raw slot span, so only count once the span reaches the cap.
+        if end.saturating_sub(start) >= MAX_FIELDS_PER_EVENT
+            && self.fields[start..end].iter().filter(|f| f.active).count() >= MAX_FIELDS_PER_EVENT
+        {
             say_field_is_left_out(key);
             return false;
         }

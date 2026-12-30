@@ -223,7 +223,7 @@ export function ReferencePage() {
       <section class="doc-section" id="log-types">
         <h2>Log Types</h2>
         <p>
-          Hallow knows 239 types of logs, such as those of nginx, PostgreSQL, Kafka, Cisco ASA and Palo Alto firewalls.
+          Hallow knows 240 types of logs, such as those of nginx, PostgreSQL, Kafka, and Fortinet, Cisco and Palo Alto firewalls.
           With <code>[log_types]</code> turned on, it makes fields of their text before your rules, such as{' '}
           <code>http.status_code</code>. <code>hallow.log_type</code> says which type it found. The text stays as it came,
           and so do the fields that the log had.
@@ -236,7 +236,7 @@ export function ReferencePage() {
         <p>
           The console shows the types that come in under <strong>Connections</strong>, and turns this on and off.{' '}
           <code>hallow_log_types_logs_total</code> and <code>hallow_log_types_unknown_total</code> count them. The
-          definitions come from open source projects of Datadog. <code>hallow licenses</code> prints their license.
+          definitions, except the one for Fortinet, come from open source projects of Datadog. <code>hallow licenses</code> prints their license.
         </p>
         <CodeBlock code={REF_LOG_TYPES_TOML} lang="toml" label="Settings, all but the first are optional" />
       </section>

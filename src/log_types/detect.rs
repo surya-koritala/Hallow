@@ -2,11 +2,15 @@
 
 use super::gate::{Gate, MIN_TEXT};
 use super::kind::LogType;
+use crate::logs::mix64;
 use aho_corasick::AhoCorasick;
 use std::collections::BTreeMap;
 
 /// How many types one log is tried with at most.
 const MAX_FOUND: usize = 24;
+
+/// How many of the strongest texts hit in a log are kept per type.
+pub(super) const MAX_HITS: usize = 6;
 
 /// A piece of text that logs of some types have.
 #[derive(Debug)]
@@ -29,6 +33,8 @@ struct Text {
 #[derive(Debug, Clone, Copy, Default)]
 pub(super) struct Found {
     pub(super) type_idx: usize,
+    /// How many texts of the type the log has.
+    pub(super) texts: u32,
     /// All of it, with text that many types have.
     any: u32,
     /// Text that few types have.
@@ -41,6 +47,9 @@ pub(super) struct Found {
     pub(super) json_key: bool,
     /// The weight and number of the text that says most.
     pub(super) marker: Option<(u32, usize)>,
+    /// Strongest texts hit as `(weight, text number)`, highest weight first.
+    hits: [(u32, u32); MAX_HITS],
+    hits_len: u8,
 }
 
 /// Buffers that one worker uses again for each log.
@@ -52,6 +61,8 @@ pub(super) struct Scratch {
     /// The round in which a type was last seen, and its place in `found`.
     types: Vec<(u32, usize)>,
     pub(super) found: Vec<Found>,
+    /// The same for logs that have the same texts.
+    pub(super) all_texts: u64,
 }
 
 #[derive(Debug, Default)]
@@ -141,6 +152,7 @@ impl Detector {
     /// Puts the types that `log` may be of into `scratch.found`, the most likely first.
     pub(super) fn find(&self, log: &str, is_json: bool, types: &[LogType], scratch: &mut Scratch) {
         scratch.found.clear();
+        scratch.all_texts = u64::from(is_json);
         let Some(finder) = &self.finder else {
             return;
         };
@@ -161,6 +173,7 @@ impl Detector {
             if std::mem::replace(&mut scratch.texts[number], round) == round {
                 continue;
             }
+            scratch.all_texts = scratch.all_texts.wrapping_add(mix64(number as u64 + 1));
             for &type_idx in &text.types {
                 if !is_json && types[type_idx].json_hint {
                     continue;
@@ -185,11 +198,22 @@ impl Detector {
 }
 
 impl Found {
+    /// Whether a log with this text may be taken for one of the type, if its steps fit.
+    pub(super) const fn has_enough(&self, is_json: bool, least: u32) -> bool {
+        self.texts >= least
+            && self.specific > 0
+            && (!is_json || self.specific_hits >= 2 || self.strong || self.json_key)
+    }
+
     fn add(&mut self, text: &Text, number: usize) {
+        self.texts += 1;
         self.any = self.any.saturating_add(text.weight.max(1));
         if text.weight > 0 {
             self.specific = self.specific.saturating_add(text.weight);
             self.specific_hits += 1;
+            if let Ok(id) = u32::try_from(number) {
+                self.record_hit(text.weight, id);
+            }
         }
         if text.unique {
             self.unique = self.unique.saturating_add(text.weight);
@@ -200,6 +224,34 @@ impl Found {
                 self.marker = Some((text.weight, number));
             }
         }
+    }
+
+    fn record_hit(&mut self, weight: u32, number: u32) {
+        let len = usize::from(self.hits_len);
+        if len == MAX_HITS && weight <= self.hits[MAX_HITS - 1].0 {
+            return;
+        }
+        let mut pos = if len < MAX_HITS {
+            self.hits_len += 1;
+            len
+        } else {
+            MAX_HITS - 1
+        };
+        while pos > 0 && weight > self.hits[pos - 1].0 {
+            self.hits[pos] = self.hits[pos - 1];
+            pos -= 1;
+        }
+        self.hits[pos] = (weight, number);
+    }
+
+    /// Numbers for `Detector::text` of the strongest texts hit, highest weight first.
+    pub(super) fn top_texts(&self) -> ([u32; MAX_HITS], u8) {
+        let mut out = [0; MAX_HITS];
+        let len = usize::from(self.hits_len);
+        for (dst, &(_, number)) in out[..len].iter_mut().zip(&self.hits[..len]) {
+            *dst = number;
+        }
+        (out, self.hits_len)
     }
 }
 

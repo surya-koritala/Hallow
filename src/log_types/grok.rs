@@ -16,6 +16,7 @@ use regex_automata::util::captures::Captures;
 use regex_automata::util::syntax;
 use regex_automata::{Anchored, Input};
 use serde_json::{Map, Number, Value};
+use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};
 use std::fmt::{self, Write as _};
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -125,12 +126,7 @@ enum GrokFilter {
     Querystring,
     Xml,
     RubyHash,
-    KeyValue {
-        delim: String,
-        value_chars: String,
-        quote_chars: String,
-        pair_delim: String,
-    },
+    KeyValue(Box<KeyValue>),
     Array {
         open: Option<char>,
         close: Option<char>,
@@ -179,6 +175,58 @@ struct CompiledGrokRule {
     guards: Vec<ZeroWidthGuard>,
     literals: Vec<String>,
     is_catch_all: bool,
+    /// Its only group starts here and has all of the rest, so it takes no regex.
+    rest: Option<Rest>,
+}
+
+/// Where the text starts that a pattern for `key=value` pairs takes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Rest {
+    All,
+    /// After the last space before the first `=`, if there is one, so without that key.
+    AfterHeader,
+}
+
+impl Rest {
+    /// The two forms, as [`expand_datadog_pattern`] writes them.
+    fn of(pattern: &str) -> Option<Self> {
+        match pattern {
+            "((?s:.*?))" | "((?s:.*))" => Some(Self::All),
+            r"(?:[^=]*\s)?((?s:.*?))"
+            | r"(?:[^=]*\s)?((?s:.*))"
+            | r"(?:(?:[^=]*\s)?)((?s:.*?))"
+            | r"(?:(?:[^=]*\s)?)((?s:.*))" => Some(Self::AfterHeader),
+            _ => None,
+        }
+    }
+
+    fn start(self, text: &str) -> usize {
+        let Self::AfterHeader = self else {
+            return 0;
+        };
+        let bytes = text.as_bytes();
+        let end = memchr::memchr(b'=', bytes).unwrap_or(bytes.len());
+        let is_space = |b: &u8| matches!(b, b'\t'..=b'\r' | b' ');
+        bytes[..end]
+            .iter()
+            .rposition(is_space)
+            .map_or(0, |at| at + 1)
+    }
+}
+
+/// What the groups of a pattern took.
+enum Groups<'a> {
+    Regex(&'a Captures),
+    Rest(regex_automata::Span),
+}
+
+impl Groups<'_> {
+    fn get(&self, group: usize) -> Option<regex_automata::Span> {
+        match self {
+            Self::Regex(caps) => caps.get_group(group),
+            Self::Rest(span) => Some(*span),
+        }
+    }
 }
 
 /// Compiled linear-time Grok parser (Datadog or Logstash).
@@ -309,21 +357,24 @@ impl CompiledGrokParser {
     ) -> Option<GrokMatchInfo<'a>> {
         let trimmed = input.trim_end_matches([' ', '\t', '\r', '\n']);
         let search = Input::new(trimmed).anchored(Anchored::Yes);
+        let mut caps;
         for rule in &self.rules {
-            // Most rules do not fit, and to see that takes no captures.
-            if rule.regex.search_half(&search).is_none() {
-                continue;
-            }
-            let mut caps = rule.regex.create_captures();
-            rule.regex.captures(search.clone(), &mut caps);
-            if !caps.is_match() {
-                continue;
-            }
-            if !check_guards(trimmed, &caps, &rule.guards) {
-                continue;
-            }
+            let groups = if let Some(rest) = rule.rest {
+                Groups::Rest((rest.start(trimmed)..trimmed.len()).into())
+            } else {
+                // Most rules do not fit, and to see that takes no captures.
+                if rule.regex.search_half(&search).is_none() {
+                    continue;
+                }
+                caps = rule.regex.create_captures();
+                rule.regex.captures(search.clone(), &mut caps);
+                if !caps.is_match() || !check_guards(trimmed, &caps, &rule.guards) {
+                    continue;
+                }
+                Groups::Regex(&caps)
+            };
             let Some(extracted_fields) =
-                apply_bindings(trimmed, &caps, &rule.bindings, received_ms, out)
+                apply_bindings(trimmed, &groups, &rule.bindings, received_ms, out)
             else {
                 continue;
             };
@@ -357,7 +408,7 @@ fn check_guards(input: &str, caps: &Captures, guards: &[ZeroWidthGuard]) -> bool
 
 fn apply_bindings(
     input: &str,
-    caps: &Captures,
+    groups: &Groups<'_>,
     bindings: &[CaptureBinding],
     received_ms: i64,
     out: &mut Map<String, Value>,
@@ -367,17 +418,30 @@ fn apply_bindings(
     let mut staged = Map::new();
     let mut replace_paths: Vec<String> = Vec::new();
     for b in bindings {
-        let Some(span) = caps.get_group(b.group_idx) else {
+        let Some(span) = groups.get(b.group_idx) else {
             continue;
         };
         let raw = &input[span.start..span.end];
-        let typed = coerce_matcher_value(raw, &b.kind, received_ms)?;
+        // (these read the text itself)
+        let typed = match &b.filter {
+            Some(GrokFilter::KeyValue(_) | GrokFilter::Json)
+                if matches!(b.kind, MatcherKind::Str) =>
+            {
+                Value::Null
+            }
+            _ => coerce_matcher_value(raw, &b.kind, received_ms)?,
+        };
         let final_val = match &b.filter {
             Some(flt) => match apply_filter(typed, raw, flt) {
                 FilterOutcome::Value(v) => v,
                 FilterOutcome::Skip => continue,
                 FilterOutcome::Fail => return None,
                 FilterOutcome::MergeRoot(map) => {
+                    let to_root = b.dest.as_ref().is_none_or(String::is_empty);
+                    if to_root && staged.is_empty() {
+                        staged = map;
+                        continue;
+                    }
                     if let Some(dest) = &b.dest {
                         if dest.is_empty() {
                             merge_maps(&mut staged, map);
@@ -406,7 +470,11 @@ fn apply_bindings(
     for path in &replace_paths {
         clear_nested_path(out, path);
     }
-    merge_maps(out, staged);
+    if out.is_empty() {
+        *out = staged;
+    } else {
+        merge_maps(out, staged);
+    }
     Some(extracted_count)
 }
 
@@ -556,13 +624,8 @@ fn apply_filter(val: Value, raw: &str, filter: &GrokFilter) -> FilterOutcome {
                 FilterOutcome::MergeRoot(map)
             }
         }
-        GrokFilter::KeyValue {
-            delim,
-            value_chars,
-            quote_chars,
-            pair_delim,
-        } => {
-            let map = parse_keyvalue_map(raw, delim, value_chars, quote_chars, pair_delim);
+        GrokFilter::KeyValue(kv) => {
+            let map = kv.read(raw);
             if map.is_empty() {
                 FilterOutcome::Skip
             } else {
@@ -622,6 +685,10 @@ fn apply_filter(val: Value, raw: &str, filter: &GrokFilter) -> FilterOutcome {
 
 /// Set a dotted attribute path inside a nested JSON object, creating intermediate maps.
 pub fn set_nested_value(root: &mut Map<String, Value>, path: &str, value: Value) {
+    if !path.is_empty() && !path.contains('.') {
+        root.insert(path.to_owned(), value);
+        return;
+    }
     let mut parts = path.split('.').filter(|p| !p.is_empty()).peekable();
     let mut cur = root;
     while let Some(part) = parts.next() {
@@ -751,6 +818,8 @@ fn compile_datadog_rule(
         let anchored = format!("^(?:{expanded})$");
         let regex = compile_meta_regex(name, &anchored)?;
         let is_catch_all = probe_is_catch_all(&regex, &ctx.guards);
+        let is_simple = ctx.guards.is_empty() && ctx.bindings.len() == 1;
+        let rest = Rest::of(&expanded).filter(|_| is_simple);
         results.push(CompiledGrokRule {
             name: name.to_owned(),
             regex,
@@ -758,6 +827,7 @@ fn compile_datadog_rule(
             guards: ctx.guards,
             literals: ctx.literals,
             is_catch_all,
+            rest,
         });
     }
     Ok(results)
@@ -2059,7 +2129,8 @@ fn parse_datadog_filter(raw: &str, rule_name: &str) -> Result<GrokFilter, GrokEr
             })?;
             Ok(GrokFilter::Scale(factor))
         }
-        "keyvalue" => {
+        // (the second is our own: `logid=0000000013` stays text)
+        "keyvalue" | "keyvalueText" => {
             let args = match fargs {
                 Some(a) if !a.is_empty() => parse_arg_strings(a, rule_name)?,
                 _ => Vec::new(),
@@ -2080,12 +2151,9 @@ fn parse_datadog_filter(raw: &str, rule_name: &str) -> Result<GrokFilter, GrokEr
                 .filter(|x| !x.is_empty())
                 .cloned()
                 .unwrap_or_else(|| " ,;".to_owned());
-            Ok(GrokFilter::KeyValue {
-                delim,
-                value_chars,
-                quote_chars,
-                pair_delim,
-            })
+            let mut kv = KeyValue::new(&delim, &value_chars, &quote_chars, &pair_delim);
+            kv.keeps_zeros = fname == "keyvalueText";
+            Ok(GrokFilter::KeyValue(Box::new(kv)))
         }
         "array" => {
             let args = match fargs {
@@ -2203,107 +2271,201 @@ fn parse_arg_strings(args: &str, rule_name: &str) -> Result<Vec<String>, GrokErr
 // Filter Evaluators (keyvalue, csv, querystring, xml, rubyhash)
 // ============================================================================
 
-fn parse_keyvalue_map(
-    input: &str,
-    delim: &str,
-    value_chars: &str,
-    quote_chars: &str,
-    pair_delim: &str,
-) -> Map<String, Value> {
-    let mut out = Map::new();
-    let quote_pairs = parse_quote_pairs(quote_chars);
-    let mut rest = input;
+/// How to read `key=value` pairs.
+#[derive(Debug, Clone)]
+#[allow(clippy::struct_excessive_bools)]
+struct KeyValue {
+    delim: String,
+    finder: memchr::memmem::Finder<'static>,
+    pair_delim: String,
+    /// What opens and closes a value with quotes.
+    quotes: Vec<(char, char)>,
+    /// Characters that a value without quotes may have.
+    has_equals: bool,
+    has_brace: bool,
+    has_quote: bool,
+    has_comma: bool,
+    has_space: bool,
+    /// What stands between pairs.
+    splits_at_comma: bool,
+    splits_at_space: bool,
+    /// Bytes at which a value without quotes may end.
+    may_end: [bool; 256],
+    /// Numbers that start with a zero stay text.
+    keeps_zeros: bool,
+}
 
-    while !rest.is_empty() {
-        // Skip leading pair delimiters / whitespace.
-        rest = trim_leading_pair_delims(rest, pair_delim);
-        if rest.is_empty() {
-            break;
+impl KeyValue {
+    fn new(delim: &str, value_chars: &str, quote_chars: &str, pair_delim: &str) -> Self {
+        let mut may_end = [false; 256];
+        may_end[..0x20].fill(true);
+        may_end[usize::from(b' ')] = true;
+        may_end[usize::from(b',')] = pair_delim.contains(',');
+        if let &[only] = pair_delim.as_bytes() {
+            may_end[usize::from(only)] = true;
         }
-        let Some(d_pos) = rest.find(delim) else {
-            break;
-        };
-        let before_delim = rest[..d_pos].trim_end_matches([' ', '\t']);
-        let key = extract_kv_key(before_delim);
-        let after_delim = &rest[d_pos + delim.len()..];
-        let after_ws = after_delim.trim_start_matches(' ');
-
-        if key.is_empty() {
-            rest = after_delim;
-            continue;
+        Self {
+            delim: delim.to_owned(),
+            finder: memchr::memmem::Finder::new(delim).into_owned(),
+            pair_delim: pair_delim.to_owned(),
+            quotes: parse_quote_pairs(quote_chars),
+            has_equals: value_chars.contains('='),
+            has_brace: value_chars.contains('{'),
+            has_quote: value_chars.contains('"'),
+            has_comma: value_chars.contains(','),
+            has_space: value_chars.contains(' '),
+            splits_at_comma: pair_delim.contains(','),
+            splits_at_space: pair_delim.contains(' '),
+            may_end,
+            keeps_zeros: false,
         }
+    }
 
+    fn read(&self, input: &str) -> Map<String, Value> {
+        let mut out = Map::new();
+        let delim = self.delim.as_str();
+        let mut rest = input;
+
+        while !rest.is_empty() {
+            // Skip leading pair delimiters / whitespace.
+            rest = trim_leading_pair_delims(rest, &self.pair_delim);
+            if rest.is_empty() {
+                break;
+            }
+            let Some(d_pos) = self.finder.find(rest.as_bytes()) else {
+                break;
+            };
+            let before_delim = rest[..d_pos].trim_end_matches([' ', '\t']);
+            let key = extract_kv_key(before_delim);
+            let after_delim = &rest[d_pos + delim.len()..];
+            let after_ws = after_delim.trim_start_matches(' ');
+
+            if key.is_empty() {
+                rest = after_delim;
+                continue;
+            }
+
+            let (val_str, quoted, remaining) = self.value(after_delim, after_ws);
+            rest = remaining;
+            let trimmed_val = val_str.trim();
+            let invalid_unquoted_delim =
+                (!quoted && delim == "=" && !self.has_equals && trimmed_val.contains('='))
+                    || (!quoted && trimmed_val.starts_with('{') && !self.has_brace);
+            if !val_str.is_empty() && (quoted || !trimmed_val.is_empty()) && !invalid_unquoted_delim
+            {
+                let has_zero =
+                    || matches!(trimmed_val.as_bytes(), [b'0', next, ..] if next.is_ascii_digit());
+                let typed = if quoted || self.keeps_zeros && has_zero() {
+                    Value::String(trimmed_val.to_owned())
+                } else {
+                    auto_type_kv_scalar(trimmed_val)
+                };
+                set_nested_value(&mut out, key, typed);
+            }
+        }
+        out
+    }
+
+    /// The value at the start, whether it has quotes, and what comes after it.
+    fn value<'a>(&self, after_delim: &'a str, after_ws: &'a str) -> (Cow<'a, str>, bool, &'a str) {
         // Check for quoted value (unless doubled quotes followed by content like `""val""` when `"` is in `value_chars`).
         let is_doubled_quote_value = after_ws.starts_with("\"\"")
-            && value_chars.contains('"')
+            && self.has_quote
             && after_ws
                 .as_bytes()
                 .get(2)
                 .is_some_and(|&b| !matches!(b, b',' | b' ' | b'\t' | b'\r' | b'\n'));
-        let (val_str, quoted, remaining) = if !is_doubled_quote_value
+        if !is_doubled_quote_value
             && let Some(first_ch) = after_ws.chars().next()
-            && let Some(close_ch) = quote_pairs
-                .iter()
-                .find(|&&(o, _)| o == first_ch)
-                .map(|&(_, c)| c)
+            && let Some(&(_, close_ch)) = self.quotes.iter().find(|(open, _)| *open == first_ch)
         {
-            let inner = &after_ws[first_ch.len_utf8()..];
-            let mut val = String::new();
-            let mut idx = 0;
-            let bytes = inner.as_bytes();
-            let mut found_close = false;
-            while idx < bytes.len() {
-                if bytes[idx] == b'\\' && idx + 1 < bytes.len() {
-                    let next_b = bytes[idx + 1];
-                    if next_b == b'\\' || next_b == close_ch as u8 {
-                        val.push(next_b as char);
-                        idx += 2;
-                        continue;
-                    }
-                }
-                let ch = inner[idx..].chars().next().unwrap_or(' ');
-                if ch == close_ch {
-                    idx += ch.len_utf8();
-                    found_close = true;
-                    break;
-                }
-                val.push(ch);
-                idx += ch.len_utf8();
-            }
-            if found_close {
-                (val, true, &inner[idx..])
-            } else {
-                (val, true, "")
-            }
-        } else if (after_delim.starts_with(pair_delim) && pair_delim != " ")
-            || (after_delim.starts_with(',') && pair_delim.contains(','))
-            || ((after_delim.starts_with(' ') || after_delim.starts_with('\t'))
-                && looks_like_next_kv_pair(after_ws, delim))
+            return quoted_value(&after_ws[first_ch.len_utf8()..], close_ch);
+        }
+        let pair_delim = self.pair_delim.as_str();
+        if (after_delim.starts_with(pair_delim) && pair_delim != " ")
+            || (after_delim.starts_with(',') && self.splits_at_comma)
+            || (after_delim.starts_with([' ', '\t'])
+                && looks_like_next_kv_pair(after_ws, &self.delim))
         {
             // Empty value like `usr.id=,` or `xff= referer=,`
-            (String::new(), false, after_ws)
-        } else {
-            // Unquoted value: scan until pair_delim (or next `key<delim>` when value_chars allows spaces).
-            let end = scan_unquoted_kv_value(after_ws, delim, value_chars, pair_delim);
-            let raw_val = after_ws[..end].trim();
-            (raw_val.to_owned(), false, &after_ws[end..])
-        };
-
-        rest = remaining;
-        let trimmed_val = val_str.trim();
-        let invalid_unquoted_delim =
-            (!quoted && delim == "=" && !value_chars.contains('=') && trimmed_val.contains('='))
-                || (!quoted && trimmed_val.starts_with('{') && !value_chars.contains('{'));
-        if !val_str.is_empty() && (quoted || !trimmed_val.is_empty()) && !invalid_unquoted_delim {
-            let typed = if quoted {
-                Value::String(trimmed_val.to_owned())
-            } else {
-                auto_type_kv_scalar(trimmed_val)
-            };
-            set_nested_value(&mut out, key, typed);
+            return (Cow::Borrowed(""), false, after_ws);
         }
+        // Unquoted value: scan until pair_delim (or next `key<delim>` when value_chars allows spaces).
+        let end = self.end_of_value(after_ws);
+        (
+            Cow::Borrowed(after_ws[..end].trim()),
+            false,
+            &after_ws[end..],
+        )
     }
-    out
+
+    /// Where a value without quotes ends:
+    /// - If `pair_delim` contains `,` (and `,` isn't explicitly allowed in values), stop at `,`.
+    /// - Even when `,` is the primary delimiter, Datadog logs like PAN-OS occasionally omit a comma
+    ///   between two `k=v k2=v2` pairs (e.g. `natsport=24855 natdport=443`); detect ` <ident>=`!
+    fn end_of_value(&self, s: &str) -> usize {
+        let bytes = s.as_bytes();
+        let split = match self.pair_delim.as_bytes() {
+            &[only] if !matches!(only, b' ' | b',') => Some(only),
+            _ => None,
+        };
+        for (i, &b) in bytes.iter().enumerate() {
+            if !self.may_end[usize::from(b)] {
+                continue;
+            }
+            let is_space = b == b' ' || b == b'\t';
+            if b < 0x20 && b != b'\t' || Some(b) == split {
+                return i;
+            }
+            if b == b','
+                && self.splits_at_comma
+                && (!self.has_comma || looks_like_next_kv_pair(&s[i + 1..], &self.delim))
+            {
+                return i;
+            }
+            if is_space
+                && (self.splits_at_space && !self.has_space
+                    || looks_like_next_kv_pair(&s[i + 1..], &self.delim))
+            {
+                return i;
+            }
+        }
+        s.len()
+    }
+}
+
+/// The text up to the quote that ends it, and what comes after it.
+fn quoted_value(inner: &str, close_ch: char) -> (Cow<'_, str>, bool, &str) {
+    // (most have nothing that is escaped)
+    let end = inner.find([close_ch, '\\']);
+    match end {
+        None => return (Cow::Borrowed(inner), true, ""),
+        Some(end) if inner[end..].starts_with(close_ch) => {
+            let rest = &inner[end + close_ch.len_utf8()..];
+            return (Cow::Borrowed(&inner[..end]), true, rest);
+        }
+        Some(_) => {}
+    }
+    let mut val = String::new();
+    let mut idx = 0;
+    let bytes = inner.as_bytes();
+    while idx < bytes.len() {
+        if bytes[idx] == b'\\' && idx + 1 < bytes.len() {
+            let next_b = bytes[idx + 1];
+            if next_b == b'\\' || next_b == close_ch as u8 {
+                val.push(next_b as char);
+                idx += 2;
+                continue;
+            }
+        }
+        let ch = inner[idx..].chars().next().unwrap_or(' ');
+        idx += ch.len_utf8();
+        if ch == close_ch {
+            return (Cow::Owned(val), true, &inner[idx..]);
+        }
+        val.push(ch);
+    }
+    (Cow::Owned(val), true, "")
 }
 
 fn extract_kv_key(before_delim: &str) -> &str {
@@ -2365,61 +2527,11 @@ fn trim_leading_pair_delims<'a>(mut s: &'a str, pair_delim: &str) -> &'a str {
     }
 }
 
-fn scan_unquoted_kv_value(s: &str, delim: &str, value_chars: &str, pair_delim: &str) -> usize {
-    let allow_comma = value_chars.contains(',');
-    let allow_space = value_chars.contains(' ');
-    let sep_has_comma = pair_delim.contains(',');
-    let sep_has_space = pair_delim.contains(' ');
-
-    // Find the end of the current unquoted value:
-    // - If pair_delim contains `,` (and `,` isn't explicitly allowed in values), stop at `,`.
-    // - Even when `,` is the primary delimiter, Datadog logs like PAN-OS occasionally omit a comma
-    //   between two `k=v k2=v2` pairs (e.g. `natsport=24855 natdport=443`); detect ` <ident>=`!
-    let mut i = 0;
-    let bytes = s.as_bytes();
-    while i < bytes.len() {
-        let ch = s[i..].chars().next().unwrap_or(' ');
-        if (ch as u32) < 0x20 && ch != '\t' {
-            return i;
-        }
-        if sep_has_comma && !allow_comma && ch == ',' {
-            return i;
-        }
-        if sep_has_comma && ch == ',' && i + 1 < bytes.len() {
-            let after_comma = s[i + 1..].trim_start_matches([' ', '\t']);
-            if looks_like_next_kv_pair(after_comma, delim) {
-                return i;
-            }
-        }
-        if !allow_space && sep_has_space && (ch == ' ' || ch == '\t') {
-            return i;
-        }
-        if pair_delim.len() == 1
-            && !matches!(pair_delim, " " | ",")
-            && s[i..].starts_with(pair_delim)
-        {
-            return i;
-        }
-        // Space followed by `<word><delim>` starts the next key-value pair even if `,` was expected.
-        if (ch == ' ' || ch == '\t') && looks_like_next_kv_pair(&s[i + 1..], delim) {
-            return i;
-        }
-        i += ch.len_utf8();
-    }
-    s.len()
-}
-
 fn looks_like_next_kv_pair(after_space: &str, delim: &str) -> bool {
-    let trimmed = after_space.trim_start_matches([' ', '\t']);
-    let mut len = 0usize;
-    for ch in trimmed.chars() {
-        if ch.is_ascii_alphanumeric() || matches!(ch, '_' | '.' | '-') {
-            len += ch.len_utf8();
-        } else {
-            break;
-        }
-    }
-    len > 0 && trimmed[len..].starts_with(delim)
+    let trimmed = after_space.trim_start_matches([' ', '\t']).as_bytes();
+    let is_key = |b: &u8| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'.' | b'-');
+    let len = trimmed.iter().take_while(|b| is_key(b)).count();
+    len > 0 && trimmed[len..].starts_with(delim.as_bytes())
 }
 
 fn auto_type_kv_scalar(s: &str) -> Value {
@@ -3239,6 +3351,7 @@ fn compile_logstash_rule(
         guards: ctx.guards,
         literals: ctx.literals,
         is_catch_all,
+        rest: None,
     })
 }
 
@@ -3568,6 +3681,283 @@ _pg_body %{word:postgres.error_severity}:  (?:%{regex("(?!AUDIT: (?:SESSION|OBJE
         assert_eq!(
             time_fmt.parse_epoch_ms("00:00:05.000", recv_dec31_2026),
             Some(jan01_2027)
+        );
+    }
+
+    #[test]
+    fn simple_patterns_take_what_the_regex_takes() {
+        let rules = [
+            "a %{data::keyvalue}",
+            "b (?:[^=]*\\s)?%{data::keyvalue(\"=\", \":\")}",
+            "c %{greedyData::json}",
+        ];
+        let texts = [
+            "",
+            "=",
+            "a",
+            "a b",
+            " a=1",
+            "<14>May  4 host a=1 b=2",
+            "<14>May  4 no pairs",
+            "x\ty\x0bk=v",
+            "ä \u{a0}k=v ä=ö",
+            "k=v\nsecond line a=b",
+            "{\"a\":{\"b\":1}}",
+        ];
+        for rule in rules {
+            let simple = CompiledGrokParser::compile_datadog("", rule).unwrap();
+            assert!(simple.rules[0].rest.is_some(), "{rule}");
+            let mut slow = simple.clone();
+            slow.rules[0].rest = None;
+            for text in texts {
+                assert_eq!(simple.parse_at(text, 0), slow.parse_at(text, 0), "{text:?}");
+            }
+        }
+        let other = CompiledGrokParser::compile_datadog("", "d %{word:a} %{data::keyvalue}");
+        assert!(other.unwrap().rules[0].rest.is_none());
+    }
+
+    /// What a rule finds in a text.
+    fn found(rule: &str, text: &str) -> Value {
+        let rule = format!("r {rule}");
+        let parser = CompiledGrokParser::compile_datadog("", &rule).unwrap();
+        let map = parser.parse_at(text, 0);
+        map.map_or(Value::Null, |(_, map)| Value::Object(map))
+    }
+
+    #[test]
+    #[allow(clippy::too_many_lines)]
+    fn every_matcher_and_filter_works() {
+        let mut wrong = Vec::new();
+        for (rule, text, wanted) in [
+            (
+                r"%{notSpace:a}%{space}%{word:b}",
+                "x-1  y",
+                r#"{"a":"x-1","b":"y"}"#,
+            ),
+            (r"%{notEmpty:a}", "x y", r#"{"a":"x y"}"#),
+            (r"%{singleQuotedString:a}", "'x y'", r#"{"a":"'x y'"}"#),
+            (r"%{doubleQuotedString:a}", r#""x y""#, r#"{"a":"\"x y\""}"#),
+            (r"%{quotedString:a}", "'x'", r#"{"a":"'x'"}"#),
+            (
+                r"%{integer:a} %{integerStr:b}",
+                "-5 07",
+                r#"{"a":-5,"b":"07"}"#,
+            ),
+            (
+                r"%{integerExt:a} %{integerExt:b}",
+                "0x1F 2e3",
+                r#"{"a":31,"b":2000}"#,
+            ),
+            (
+                r"%{number:a} %{numberStr:b}",
+                "1.5 .5",
+                r#"{"a":1.5,"b":".5"}"#,
+            ),
+            (r"%{numberExt:a}", "1,234.5", r#"{"a":1234.5}"#),
+            (
+                r"%{ipv4:a} %{ipv6:b}",
+                "10.0.0.1 ::1",
+                r#"{"a":"10.0.0.1","b":"::1"}"#,
+            ),
+            (
+                r"%{ip:a} %{hostname:b}",
+                "10.0.0.1 a.b",
+                r#"{"a":"10.0.0.1","b":"a.b"}"#,
+            ),
+            (
+                r"%{ipOrHost:a}:%{port:b}",
+                "h.x:443",
+                r#"{"a":"h.x","b":"443"}"#,
+            ),
+            (
+                r"%{mac:a}",
+                "00:1b:44:11:3a:b7",
+                r#"{"a":"00:1b:44:11:3a:b7"}"#,
+            ),
+            (r"%{time:a}", "10:11:12,5", r#"{"a":"10:11:12,5"}"#),
+            (
+                r"%{boolean:a} %{boolean:b}",
+                "true FALSE",
+                r#"{"a":true,"b":false}"#,
+            ),
+            (r#"%{boolean("yes", "no"):a}"#, "no", r#"{"a":false}"#),
+            (r#"%{regex("[a-c]+"):a}%{data}"#, "abcd", r#"{"a":"abc"}"#),
+            (
+                r#"%{date("UNIX"):a}"#,
+                "1700000000",
+                r#"{"a":1700000000000}"#,
+            ),
+            (
+                r#"%{date("UNIX_MS"):a}"#,
+                "1700000000123",
+                r#"{"a":1700000000123}"#,
+            ),
+            (
+                r#"%{date("yyyy-MM-dd'T'HH:mm:ss''"):a}"#,
+                "2023-11-14T22:13:20'",
+                r#"{"a":1700000000000}"#,
+            ),
+            (
+                r#"%{word:a:nullIf("x")} %{word:b:nullIf("x")}"#,
+                "x y",
+                r#"{"b":"y"}"#,
+            ),
+            (
+                r"%{word:a:lowercase} %{word:b:uppercase}",
+                "Ab Cd",
+                r#"{"a":"ab","b":"CD"}"#,
+            ),
+            (
+                r"%{integer:a:lowercase} %{integer:b:uppercase}",
+                "1 2",
+                r#"{"a":1,"b":2}"#,
+            ),
+            (
+                r"%{data:a:integer} %{data:b:number}",
+                "12 1.5",
+                r#"{"a":12,"b":1.5}"#,
+            ),
+            (
+                r"%{word:a:boolean} %{word:b:boolean} %{word:c:boolean}",
+                "true 0 x",
+                r#"{"a":true,"b":false}"#,
+            ),
+            (
+                r"%{integer:a:scale(1000)} %{number:b:scale(0.5)}",
+                "2 3.0",
+                r#"{"a":2000,"b":1.5}"#,
+            ),
+            (r"%{word:a:scale(2)}", "4", r#"{"a":8.0}"#),
+            (
+                r"%{data:a:json}",
+                r#"{"b":1,"c":null,"d":[]}"#,
+                r#"{"a":{"b":1}}"#,
+            ),
+            (r"%{data:a:json}", "[1,2]", r#"{"a":[1,2]}"#),
+            (r"%{data:a:json}", "no json", "null"),
+            (
+                r"%{data:a:querystring}",
+                "?b=1&c=x",
+                r#"{"a":{"b":"1","c":"x"}}"#,
+            ),
+            (r"%{data::querystring}", "", "{}"),
+            (r"%{data:a:array}", "[1, 'b', ]", r#"{"a":["1","b"]}"#),
+            (r#"%{data:a:array("|")}"#, "x|y", r#"{"a":["x","y"]}"#),
+            (
+                r#"%{data:a:array("()", ";")}"#,
+                "(x;y)",
+                r#"{"a":["x","y"]}"#,
+            ),
+            (r"%{data:a:array}", "[]", "{}"),
+            (
+                r#"%{data::csv("a,b,c")}"#,
+                r#"1,"x ""y"", z",3"#,
+                r#"{"a":1,"b":"x \"y\", z","c":3}"#,
+            ),
+            (
+                r"%{data:a:rubyhash}",
+                r#"{"b" => "c"}"#,
+                r#"{"a":{"b":"c"}}"#,
+            ),
+            (
+                r"%{data:a:xml}",
+                "<b><c>1</c></b>",
+                r#"{"a":{"b":{"c":"1"}}}"#,
+            ),
+            (r"%{word:a}(?=!)!", "x!", r#"{"a":"x"}"#),
+            (r"%{word:a} (?!no)%{word:b}", "x no", "null"),
+            (r"\<%{word:a}\>\v?", "<x>", r#"{"a":"x"}"#),
+        ] {
+            let got = found(rule, text);
+            if got != serde_json::from_str::<Value>(wanted).unwrap() {
+                wrong.push(format!("{rule} of {text:?}: {got}, not {wanted}"));
+            }
+        }
+        assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+    }
+
+    #[test]
+    fn wrong_rules_say_what_is_wrong() {
+        for (rules, wanted) in [
+            ("name_only", "expected '<rule_name> <pattern>'"),
+            ("r %{no_such:a}", "no_such"),
+            ("r %{data:a:no_such}", "unsupported Datadog grok filter"),
+            ("r %{data:a:scale(x)}", "invalid numeric scale factor"),
+            ("r %{data:a:array(\"x)}", "r"),
+            ("r %{regex:a}", "regex matcher requires a pattern argument"),
+            ("r %{date:a}", "date matcher requires a format argument"),
+            ("r %{r}", "r"),
+            ("r [unclosed", "r"),
+        ] {
+            let said = CompiledGrokParser::compile_datadog("", rules).unwrap_err();
+            assert!(said.to_string().contains(wanted), "{rules}: {said}");
+        }
+    }
+
+    #[test]
+    fn logstash_types_and_errors() {
+        let rule = "%{WORD:a} %{INT:b:int} %{NUMBER:c:float} %{WORD:d:bool}";
+        let parser = CompiledGrokParser::compile_single_logstash(rule).unwrap();
+        assert_eq!(parser.rule_count(), 1);
+        let (_, map) = parser.parse("x 5 1.5 true").unwrap();
+        let wanted = serde_json::json!({"a": "x", "b": 5, "c": 1.5, "d": true});
+        assert_eq!(Value::Object(map), wanted);
+        for wrong in ["%{NO_SUCH:a}", "%{WORD:a:date}"] {
+            assert!(CompiledGrokParser::compile_single_logstash(wrong).is_err());
+        }
+        let own = [
+            ("A".to_owned(), "%{B}".to_owned()),
+            ("B".to_owned(), "%{A}".to_owned()),
+        ];
+        let rules = [("r".to_owned(), "%{A:x}".to_owned())];
+        assert!(CompiledGrokParser::compile_logstash(&own, &rules).is_err());
+    }
+
+    #[test]
+    fn keyvalue_reads_all_kinds_of_values() {
+        let same = |filter: &str, text: &str, wanted: &str| {
+            let rule = format!("r %{{data::{filter}}}");
+            let parser = CompiledGrokParser::compile_datadog("", &rule).unwrap();
+            let (_, map) = parser.parse_at(text, 0).unwrap();
+            let wanted: Value = serde_json::from_str(wanted).unwrap();
+            assert_eq!(Value::Object(map), wanted, "{filter} of {text:?}");
+        };
+        same("keyvalue", "a=1 b=x c=true", r#"{"a":1,"b":"x","c":true}"#);
+        same("keyvalue", "a=1,b=-2 c=0.5", r#"{"a":1,"b":-2,"c":0.5}"#);
+        same(
+            "keyvalue",
+            r#"a="x \"y\" z" b='q'"#,
+            r#"{"a":"x \"y\" z","b":"q"}"#,
+        );
+        same("keyvalue", r#"a="no end"#, r#"{"a":"no end"}"#);
+        same("keyvalue", "a= b=2", r#"{"b":2}"#);
+        same("keyvalue", "a.b=1 a.c=äö", r#"{"a":{"b":1,"c":"äö"}}"#);
+        same("keyvalue", "a=x=y b=1", r#"{"b":1}"#);
+        same(
+            "keyvalue(\"=\", \"=\")",
+            "a=x=y b=1",
+            r#"{"a":"x=y","b":1}"#,
+        );
+        same(
+            "keyvalue(\"=\", \" \")",
+            "a=x y b=1",
+            r#"{"a":"x y","b":1}"#,
+        );
+        same(
+            "keyvalue(\"=\", \"\", \"\", \"|\")",
+            "a=1|b=x y|c=",
+            r#"{"a":1,"b":"x y"}"#,
+        );
+        same(
+            "keyvalue",
+            "id=0013 z=0 f=0.5",
+            r#"{"id":13,"z":0,"f":0.5}"#,
+        );
+        same(
+            "keyvalueText",
+            "id=0013 z=0 f=0.5",
+            r#"{"id":"0013","z":0,"f":0.5}"#,
         );
     }
 

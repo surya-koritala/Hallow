@@ -1149,6 +1149,10 @@ fn translate_vrl_call(fn_name: &str, arg_str: &str, depth: usize) -> Option<Stri
     for arg in &raw_args {
         translated.push(translate_vrl_expr(arg, depth + 1)?);
     }
+    // (with a pattern from a field, a log without that field would fit neither way)
+    if mapped == "regex_match" && !translated.get(1)?.starts_with(['"', '\'']) {
+        return None;
+    }
     Some(format!("{mapped}({})", translated.join(", ")))
 }
 
