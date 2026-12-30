@@ -260,7 +260,7 @@ impl CompanyLogin {
 
     /// Text on the sign-in button.
     pub fn name(&self) -> &str {
-        &self.cfg.name
+        provider_label(&self.cfg.issuer, &self.cfg.name)
     }
 
     /// Settings and public keys are read fresh for each sign-in, so a new signing key just works.
@@ -414,6 +414,26 @@ fn merge_userinfo(claims: &mut Value, more: Value, subject: &str) -> Result<(), 
     Ok(())
 }
 
+/// Button label for known providers, or the configured name for all others.
+pub(super) fn provider_label<'a>(url: &str, fallback: &'a str) -> &'a str {
+    let trimmed = url.trim();
+    let rest = trimmed
+        .strip_prefix("https://")
+        .or_else(|| trimmed.strip_prefix("http://"))
+        .unwrap_or("");
+    let authority = rest.split(['/', '?', '#']).next().unwrap_or("");
+    let host = authority.split(':').next().unwrap_or("");
+    if host.eq_ignore_ascii_case("accounts.google.com") {
+        "Continue with Google"
+    } else if host.eq_ignore_ascii_case("login.microsoftonline.com")
+        || host.eq_ignore_ascii_case("sts.windows.net")
+    {
+        "Continue with Microsoft"
+    } else {
+        fallback
+    }
+}
+
 /// The text values of a claim: one text, or a list of texts.
 pub(super) fn values<'a>(claims: &'a Value, claim: &str) -> Vec<&'a str> {
     let found = claims.get(claim).or_else(|| {
@@ -543,5 +563,29 @@ mod tests {
             claims,
             json!({"sub": "42", "groups": ["a"], "email": "x@example.com"})
         );
+    }
+
+    #[test]
+    fn known_issuers_get_clear_button_labels() {
+        assert_eq!(
+            provider_label("https://accounts.google.com", "Company login"),
+            "Continue with Google"
+        );
+        assert_eq!(
+            provider_label(
+                "https://login.microsoftonline.com/common/v2.0",
+                "Company login"
+            ),
+            "Continue with Microsoft"
+        );
+        assert_eq!(
+            provider_label("https://sts.windows.net/tenant-id/", "Company login"),
+            "Continue with Microsoft"
+        );
+        assert_eq!(
+            provider_label("https://accounts.google.com.evil.com", "Okta"),
+            "Okta"
+        );
+        assert_eq!(provider_label("https://example.okta.com", "Okta"), "Okta");
     }
 }

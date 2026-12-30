@@ -59,6 +59,7 @@ import { readToml, isTable, tablesIn, type TomlTable, type TomlValue } from '../
 import { CopyButton, TomlCodeView } from '../components/CodeView';
 import LogTypesPanel from '../components/LogTypesPanel';
 import PatternsPanel from '../components/PatternsPanel';
+import { toolOf, type Tool } from '../quick';
 import { can, needs } from '../session';
 
 interface ConnectionsViewProps {
@@ -68,6 +69,10 @@ interface ConnectionsViewProps {
   onNotify: (msg: string, isError?: boolean) => void;
   onOpenDlq: (dest: string, group: string) => void;
   onOpenStored: () => void;
+  onConnect: (tool: Tool) => void;
+  /** The tool and address that the full form should open with, if someone comes from elsewhere. */
+  fullForm: { id: string; address: string } | null;
+  onFullFormOpen: () => void;
 }
 
 /** The setting for what the tool calls index, topic or table. */
@@ -297,6 +302,22 @@ export default function ConnectionsView(props: ConnectionsViewProps) {
       (from) => setOutputs(outputsIn(from)),
       () => setOutputs([]),
     );
+  }
+
+  onMount(() =>
+    createEffect(() => {
+      const wanted = props.fullForm;
+      if (!wanted) return;
+      openCatalogSettings(getConnectorInfo(wanted.id));
+      if (wanted.address) setEndpoint(wanted.address);
+      props.onFullFormOpen();
+    }),
+  );
+
+  function setUp(c: ConnectorInfo) {
+    const tool = toolOf(c.id);
+    if (tool) props.onConnect(tool);
+    else openCatalogSettings(c);
   }
 
   /** Errors are always sent, and what the form cannot show stays as it is. */
@@ -1556,7 +1577,7 @@ default_service = "${name}"
                     <button
                       type="button"
                       class="btn btn-xs"
-                      onClick={() => openCatalogSettings(c)}
+                      onClick={() => setUp(c)}
                     >
                       Set up
                     </button>

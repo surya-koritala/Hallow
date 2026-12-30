@@ -1,0 +1,13 @@
+# Checked with the program as it is published. Tests alone do not see a feature of the regex crate that
+# is missing there, because the crates that only tests use can turn it on.
+[pipelines]
+enabled = true
+
+[[pipelines.routes]]
+name = "any-case"
+filter = 'body ~= "(?i)error.*time(d )?out" || body ~= "(?i)straße [^ ]+" || body ~= "\\bid=\\w+\\s"'
+pipeline = "drop"
+
+[[pipelines.pipelines]]
+name = "drop"
+steps = [{ type = "drop_event" }]

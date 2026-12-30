@@ -3,8 +3,41 @@
 All notable changes to **Hallow** are documented in this file.
 
 ## [Unreleased]
+
+## [0.30.0] - 2026-12-30
+> **Action required if you keep a full copy (`[cold_tap]`) and replay it with an older version:** Older versions can search the new files, but when they replay them, the logs arrive without their text. Replay with this version. It reads the old files too.
+
 ### Changed (License)
 - **The router is under the GNU AGPL v3 (`LICENSE`):** It stays open source and free for every company. Run it as it is and nothing changes for you. If you change its code and others use your version, they can ask you for its source. `v0.29.0` stays under the Apache License 2.0, and the leader keeps its own license. Settings, Helm chart, examples and documentation are under the Apache License 2.0. [Questions and answers](LICENSING.md)
+
+### Added (Savings)
+- **The first page of the console says what Hallow saves:** How much of your logs each destination gets, and what that saves a month once you say what you pay there. It counts what is sent, and looks at a few logs every few seconds for their size.
+- **It proposes what else could go:** Health checks, requests for pictures and scripts, debug logs, and lines that repeat. Each has an example and its cost. One click makes the rule, after a look at the change. It never proposes to drop warnings or errors.
+- **`price_per_gb` and `price_per_million` for a destination.** A leader keeps the prices itself, so machines with older versions do not see them.
+
+### Added (Easier Sign-In)
+- **A start link:** The first start of a leader prints a link that signs you in. It works once, for 24 hours. New people get such a link for 7 days, and `hallow leader sign-in-link --name NAME` makes one for someone who is locked out.
+- **Passkeys:** Sign in with your fingerprint, face or screen lock. They need HTTPS or localhost.
+
+### Added (Easier Start)
+- **The first page of a new machine shows the logs that are there:** containers, nginx, Apache, PostgreSQL, MySQL, Redis and the system, and how much each one writes. Choose what to read and where it goes. If Hallow may not read something, it says so and shows the command that allows it.
+- **Connect Splunk, Datadog, Elasticsearch or Loki with an address and a token:** You can paste the address from your browser. Hallow sends a test log and says step by step what works, and what to do if something does not.
+- **Trust one certificate (`tls.trusted_cert_sha256`):** For servers that made their own, as Splunk does. The console shows the fingerprint, and all other certificates are checked as usual.
+- **`hallow run` needs no settings file:** What you change in the console is saved in `/var/lib/hallow/hallow.toml`, or in `~/.local/state/hallow` if you are not root. It prints the address of the console when it starts.
+- **Logs of Docker containers carry the name of the container,** and no longer its long ID.
+
+### Performance
+- **Datadog, Elasticsearch, OpenSearch and Loki get logs 6 to 10 times faster:** They are on the direct path now, as Splunk and webhooks are. On two cores, 1 KB logs per second: Datadog 3.2 million (0.35 before), Elasticsearch 3.7 (0.37), OpenSearch 3.7 (0.35) and Loki 3.5 (0.57).
+- **The full copy is written 35% faster and needs about half the space:** The text of a log is stored once.
+- **About 10% more logs of 1 KB and larger on the same cores:** Batches went through one more copy in memory before they were sent over HTTP. On two cores, Hallow now delivers 3.8 million logs of 1 KB per second (334 TB a day), 0.56 million of 8 KB (396 TB) and 75,000 of 64 KB (425 TB).
+- **OpenSearch without AWS credentials no longer waits for them:** Every request asked the metadata service of AWS for keys first, and all others waited for the answer. Hallow now asks again after 10 seconds, and only when you set a region.
+
+### Fixed
+- **The `.deb` and `.rpm` packages start:** Their settings stored logs in a folder that the service may not write to, so it stopped at once. They now come with a short settings file that works. The service has its own user `hallow`, which may read the logs of the system and save settings from the console. If you changed `/etc/hallow/hallow.toml`, it stays as it is. To save settings from the console, it has to belong to the new user: `sudo chown hallow:hallow /etc/hallow/hallow.toml`.
+- **API keys for Datadog and Elasticsearch from the console:** `auth_mode = "api_key"` sent them in a header that these two do not read. They now get `DD-API-KEY` and `Authorization: ApiKey`.
+- **`start_at_beginning = false` no longer skips the first lines of new files:** It only counts for files that are there when Hallow starts.
+- **Patterns with `(?i)` and `.` or `[^ ]` work:** `(?i)error.*timeout` was refused by the published program, and only by that one, so our tests did not see it.
+- **`sample` without `key_field` kept or dropped every copy of a line that never changes.** It now also looks at the time of a log, so 1 in N of them stay.
 
 ## [0.29.0] - 2026-12-30
 ### Added (Own Network Layer, an Experiment)

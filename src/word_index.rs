@@ -19,10 +19,31 @@ use std::collections::HashSet;
 use std::hash::{BuildHasher, Hasher, RandomState};
 use std::ops::Range;
 
-/// Parquet key/value metadata key that says where the index is and how it is laid out.
+/// Parquet key/value metadata key that says where the v1 index is and how it is laid out.
 pub const WORD_INDEX_META_KEY: &str = "hallow.word_index.v1";
+/// Parquet key/value metadata key for the v2 index (8-byte-at-a-time word hash).
+pub const WORD_INDEX_META_KEY_V2: &str = "hallow.word_index.v2";
 /// Rows per chunk, and the row limit of a Parquet page.
 pub const CHUNK_ROWS: usize = 2048;
+
+/// Word-hash version stored in a Parquet file's word index.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum WordIndexVersion {
+    /// Legacy byte-at-a-time FNV-1a word hash (`hallow.word_index.v1`).
+    V1,
+    /// 8-byte-at-a-time multiply-mix word hash (`hallow.word_index.v2`).
+    V2,
+}
+
+impl WordIndexVersion {
+    /// Parquet key/value metadata key for this index version.
+    pub const fn meta_key(self) -> &'static str {
+        match self {
+            Self::V1 => WORD_INDEX_META_KEY,
+            Self::V2 => WORD_INDEX_META_KEY_V2,
+        }
+    }
+}
 
 /// Slots a key can pick from, and slots per segment.
 const WINDOW: usize = u64::BITS as usize;
@@ -32,6 +53,10 @@ const COLUMNS: usize = 16;
 const SEGMENT_BYTES: usize = COLUMNS * 8;
 const HASH_SEED: u64 = 0xcbf2_9ce4_8422_2325;
 const HASH_PRIME: u64 = 0x0000_0100_0000_01b3;
+const V2_SEED: u64 = 0xA076_1D64_78BD_642F;
+const V2_SECRET1: u64 = 0xE703_7ED1_A0B4_28DB;
+const V2_SECRET2: u64 = 0x8EBC_6AF0_9C88_C6E3;
+const FOLD_MASK_U64: u64 = 0x2020_2020_2020_2020;
 /// Lowercase byte for a word byte, `0` for a separator.
 const FOLD: [u8; 256] = {
     let mut table = [0u8; 256];
@@ -65,21 +90,153 @@ pub fn fold(b: u8) -> u8 {
     FOLD[usize::from(b)]
 }
 
-/// Call `f` with the key of every word in `text`.
+/// Call `f` with the v1 key of every word in `text`.
 #[inline]
 pub fn for_each_word(text: &[u8], mut f: impl FnMut(u64)) {
+    for_each_word_slice(text, |word| f(hash_word_v1(word)));
+}
+
+/// Call `f` with the v2 key of every word in `text`.
+#[inline]
+pub fn for_each_word_v2(text: &[u8], mut f: impl FnMut(u64)) {
+    for_each_word_slice(text, |word| f(hash_word_v2(word)));
+}
+
+#[inline]
+fn hash_word_v1(word: &[u8]) -> u64 {
     let mut h = HASH_SEED;
-    for &b in text {
-        let c = fold(b);
-        if c != 0 {
-            h = (h ^ u64::from(c)).wrapping_mul(HASH_PRIME);
-        } else if h != HASH_SEED {
-            f(finish_hash(h));
-            h = HASH_SEED;
+    for &b in word {
+        h = (h ^ u64::from(fold(b))).wrapping_mul(HASH_PRIME);
+    }
+    finish_hash(h)
+}
+
+#[inline]
+fn mum(a: u64, b: u64) -> u64 {
+    let product = u128::from(a) * u128::from(b);
+    #[allow(clippy::cast_possible_truncation)]
+    let (low, high) = (product as u64, (product >> 64) as u64);
+    low ^ high
+}
+
+/// Pack a 1..=8-byte ASCII word into little-endian folded bytes (`b | 0x20`), zero-padded.
+/// For ASCII word bytes `[0-9A-Za-z_]`, `b | 0x20` is non-zero and injective (`0-9` -> `0x30..=0x39`,
+/// letters -> `0x61..=0x7A`, `_` -> `0x7F`), so this representation is lossless.
+#[inline]
+fn pack_short_word(word: &[u8]) -> u64 {
+    let len = word.len();
+    match len {
+        8 => {
+            u64::from_le_bytes([
+                word[0], word[1], word[2], word[3], word[4], word[5], word[6], word[7],
+            ]) | FOLD_MASK_U64
+        }
+        4..=7 => {
+            let lo = u32::from_le_bytes([word[0], word[1], word[2], word[3]]);
+            let hi =
+                u32::from_le_bytes([word[len - 4], word[len - 3], word[len - 2], word[len - 1]]);
+            let raw = u64::from(lo) | (u64::from(hi) << ((len - 4) * 8));
+            raw | (FOLD_MASK_U64 >> ((8 - len) * 8))
+        }
+        2..=3 => {
+            let lo = u16::from_le_bytes([word[0], word[1]]);
+            let hi = u64::from(word[len - 1]) << ((len - 1) * 8);
+            (u64::from(lo) | hi) | (FOLD_MASK_U64 >> ((8 - len) * 8))
+        }
+        1 => u64::from(word[0] | 0x20),
+        _ => 0,
+    }
+}
+
+#[inline]
+fn hash_short_v2(packed: u64) -> u64 {
+    mum(packed ^ V2_SEED, V2_SECRET1)
+}
+
+#[inline]
+fn hash_word_v2(word: &[u8]) -> u64 {
+    if word.len() <= 8 {
+        return hash_short_v2(pack_short_word(word));
+    }
+    let mut h = V2_SEED ^ (word.len() as u64).wrapping_mul(V2_SECRET2);
+    let (chunks, tail) = word.as_chunks::<8>();
+    for chunk in chunks {
+        let v = u64::from_le_bytes(*chunk) | FOLD_MASK_U64;
+        h = mum(h ^ v, V2_SECRET1);
+    }
+    if !tail.is_empty() {
+        h = mum(h ^ pack_short_word(tail), V2_SECRET2);
+    }
+    mum(h, V2_SEED ^ V2_SECRET1)
+}
+
+/// Split `text` into maximal ASCII word runs (`[0-9A-Za-z_]`) using SIMD bitmasks.
+#[inline]
+fn for_each_word_slice<'a>(text: &'a [u8], mut f: impl FnMut(&'a [u8])) {
+    if text.len() < 16 {
+        let mut start = None;
+        for (i, &b) in text.iter().enumerate() {
+            if is_word_byte(b) {
+                start.get_or_insert(i);
+            } else if let Some(s) = start.take() {
+                f(&text[s..i]);
+            }
+        }
+        if let Some(s) = start {
+            f(&text[s..]);
+        }
+        return;
+    }
+    let (blocks, rest) = text.as_chunks::<64>();
+    let mut masks = [0u64; 64];
+    let mut word_start: Option<usize> = None;
+    let mut base = 0usize;
+    for group in blocks.chunks(64) {
+        let group_masks = &mut masks[..group.len()];
+        crate::byte_marks::word_masks(group, group_masks);
+        for &mask in &*group_masks {
+            drain_word_mask(text, base, mask, &mut word_start, &mut f);
+            base += 64;
         }
     }
-    if h != HASH_SEED {
-        f(finish_hash(h));
+    if !rest.is_empty() {
+        let mut tail = [0u8; 64];
+        tail[..rest.len()].copy_from_slice(rest);
+        let mask = crate::byte_marks::word_mask_64(&tail);
+        drain_word_mask(text, base, mask, &mut word_start, &mut f);
+    }
+    if let Some(s) = word_start {
+        f(&text[s..]);
+    }
+}
+
+#[inline]
+fn drain_word_mask<'a>(
+    text: &'a [u8],
+    base: usize,
+    mut mask: u64,
+    word_start: &mut Option<usize>,
+    f: &mut impl FnMut(&'a [u8]),
+) {
+    if let Some(start) = *word_start {
+        if mask == u64::MAX {
+            return;
+        }
+        let end_in_block = (!mask).trailing_zeros() as usize;
+        f(&text[start..base + end_in_block]);
+        *word_start = None;
+        mask &= u64::MAX << end_in_block;
+    }
+    while mask != 0 {
+        let s = mask.trailing_zeros() as usize;
+        let ones = (mask >> s).trailing_ones() as usize;
+        let end = s + ones;
+        if end == 64 {
+            *word_start = Some(base + s);
+            return;
+        }
+        f(&text[base + s..base + end]);
+        mask &= u64::MAX << end;
     }
 }
 
@@ -126,65 +283,232 @@ type WordSet = HashSet<u64, Secret>;
 
 /// A chunk with this many different words is not indexed: every search looks into it.
 const MOST_WORDS: usize = 1 << 18;
+const SHORT_CACHE_SIZE: usize = 1024;
+const SHORT_CACHE_MASK: u64 = 1023;
+const RECENT_KEYS_SIZE: usize = 512;
+const RECENT_KEYS_MASK: u64 = 511;
 
 /// Collects the words of a file, row by row.
 pub struct WordIndexBuilder {
-    chunks: Vec<WordSet>,
+    version: WordIndexVersion,
+    all_keys: Vec<u64>,
+    chunk_starts: Vec<usize>,
+    active_set: WordSet,
+    /// Lossless cache of 1..=8-byte folded words seen in the current chunk (`0` = empty).
+    seen_short: Box<[u64; SHORT_CACHE_SIZE]>,
+    /// Direct-mapped cache of recent keys inserted into `active_set` (`0` = empty).
+    recent_keys: Box<[u64; RECENT_KEYS_SIZE]>,
+    /// Whether entries in `seen_short` have also been recorded in the caller's `TrigramSet`.
+    chunk_has_trigrams: bool,
     rows: usize,
     secret: Secret,
+    solve_rows: Vec<u64>,
 }
 
 impl Default for WordIndexBuilder {
     fn default() -> Self {
-        Self {
-            chunks: Vec::new(),
-            rows: 0,
-            secret: Secret(RandomState::new().hash_one(0)),
-        }
+        Self::with_version(WordIndexVersion::V1)
     }
 }
 
 impl std::fmt::Debug for WordIndexBuilder {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("WordIndexBuilder")
+            .field("version", &self.version)
             .field("rows", &self.rows)
             .finish_non_exhaustive()
     }
 }
 
 impl WordIndexBuilder {
+    /// Create a builder using the v2 8-byte word hash (`hallow.word_index.v2`).
+    pub fn v2() -> Self {
+        Self::with_version(WordIndexVersion::V2)
+    }
+
+    /// Create a builder for a specific word-index version.
+    pub fn with_version(version: WordIndexVersion) -> Self {
+        let secret = Secret(RandomState::new().hash_one(0));
+        Self {
+            version,
+            all_keys: Vec::new(),
+            chunk_starts: Vec::new(),
+            active_set: WordSet::with_hasher(secret.clone()),
+            seen_short: Box::new([0u64; SHORT_CACHE_SIZE]),
+            recent_keys: Box::new([0u64; RECENT_KEYS_SIZE]),
+            chunk_has_trigrams: false,
+            rows: 0,
+            secret,
+            solve_rows: Vec::new(),
+        }
+    }
+
+    /// Version of word hashes written by this builder.
+    pub const fn version(&self) -> WordIndexVersion {
+        self.version
+    }
+
+    /// Clear collected rows while retaining bounded internal buffers for reuse across files.
+    pub(crate) fn reset(&mut self) {
+        self.all_keys.clear();
+        if self.all_keys.capacity() > (1 << 20) {
+            self.all_keys.shrink_to(1 << 18);
+        }
+        self.chunk_starts.clear();
+        self.active_set.clear();
+        if self.active_set.capacity() > (1 << 17) {
+            self.active_set = WordSet::with_hasher(self.secret.clone());
+        }
+        self.seen_short.fill(0);
+        self.recent_keys.fill(0);
+        self.chunk_has_trigrams = false;
+        self.rows = 0;
+        if self.solve_rows.capacity() > (1 << 18) {
+            self.solve_rows.shrink_to(1 << 16);
+        }
+    }
+
+    fn flush_active_chunk(&mut self) {
+        self.chunk_starts.push(self.all_keys.len());
+        self.all_keys.extend(self.active_set.drain());
+        self.seen_short.fill(0);
+        self.recent_keys.fill(0);
+        self.chunk_has_trigrams = false;
+    }
+
+    #[inline]
+    fn chunk_slice(&self, chunk: usize) -> &[u64] {
+        let start = self.chunk_starts[chunk];
+        let end = self
+            .chunk_starts
+            .get(chunk + 1)
+            .copied()
+            .unwrap_or(self.all_keys.len());
+        &self.all_keys[start..end]
+    }
+
+    #[cfg(test)]
+    fn chunk_len(&self, chunk: usize) -> usize {
+        if chunk < self.chunk_starts.len() {
+            self.chunk_slice(chunk).len()
+        } else if chunk == self.chunk_starts.len() && self.rows > 0 {
+            self.active_set.len()
+        } else {
+            0
+        }
+    }
+
     /// Start the next row. Every row of the file has to be started, also an empty one.
     pub fn next_row(&mut self) {
-        if self.rows.is_multiple_of(CHUNK_ROWS) {
-            let words = WordSet::with_hasher(self.secret.clone());
-            self.chunks.push(words);
+        if self.rows > 0 && self.rows.is_multiple_of(CHUNK_ROWS) {
+            self.flush_active_chunk();
         }
         self.rows += 1;
     }
 
     /// Add a key to the current row.
+    #[inline]
     pub fn add_key(&mut self, key: u64) {
-        if let Some(words) = self.chunks.last_mut()
-            && words.len() < MOST_WORDS
-        {
-            words.insert(key);
+        if self.rows == 0 || self.active_set.len() >= MOST_WORDS {
+            return;
         }
+        if key != 0 {
+            let slot = usize::try_from(key & RECENT_KEYS_MASK).unwrap_or(0);
+            if self.recent_keys[slot] == key {
+                return;
+            }
+            self.recent_keys[slot] = key;
+        }
+        self.active_set.insert(key);
     }
 
     /// Add the words of a text to the current row.
     pub fn add_text(&mut self, text: &[u8]) {
-        for_each_word(text, |key| self.add_key(key));
+        self.add_text_with_trigrams(text, None);
+    }
+
+    /// Add the words of `text` to the current row, and when `trigrams` is `Some`, record every
+    /// word's 3-byte trigrams in the same SIMD pass.
+    pub(crate) fn add_text_with_trigrams(
+        &mut self,
+        text: &[u8],
+        mut trigrams: Option<&mut crate::search_index::TrigramSet>,
+    ) {
+        if self.rows == 0 {
+            if let Some(t) = trigrams {
+                t.add_text(text);
+            }
+            return;
+        }
+        if trigrams.is_some() && !self.chunk_has_trigrams {
+            self.seen_short.fill(0);
+            self.chunk_has_trigrams = true;
+        }
+        let version = self.version;
+        for_each_word_slice(text, |word| {
+            if word.len() <= 8 {
+                let packed = pack_short_word(word);
+                let slot = usize::try_from(
+                    (packed.wrapping_mul(0x9E37_79B9_7F4A_7C15) >> 54) & SHORT_CACHE_MASK,
+                )
+                .unwrap_or(0);
+                if self.seen_short[slot] == packed {
+                    return;
+                }
+                self.seen_short[slot] = packed;
+                if let Some(t) = trigrams.as_deref_mut() {
+                    t.add_short_folded(packed, word.len());
+                }
+                if self.active_set.len() < MOST_WORDS {
+                    let key = match version {
+                        WordIndexVersion::V2 => hash_short_v2(packed),
+                        WordIndexVersion::V1 => hash_word_v1(word),
+                    };
+                    self.active_set.insert(key);
+                }
+                return;
+            }
+            // Long words always update trigrams unconditionally so a colliding trace_id key
+            // in `recent_keys` can never hide a word from the file-level trigram bloom filter.
+            if let Some(t) = trigrams.as_deref_mut() {
+                t.add_word_bytes(word);
+            }
+            if self.active_set.len() < MOST_WORDS {
+                let key = match version {
+                    WordIndexVersion::V2 => hash_word_v2(word),
+                    WordIndexVersion::V1 => hash_word_v1(word),
+                };
+                self.add_key(key);
+            }
+        });
     }
 
     /// Build the index bytes. `None` when the file has no words.
-    pub fn finish(self) -> Option<(Vec<u8>, WordIndexLayout)> {
+    pub fn finish(mut self) -> Option<(Vec<u8>, WordIndexLayout)> {
+        let mut out = Vec::new();
+        let layout = self.finish_into(&mut out)?;
+        Some((out, layout))
+    }
+
+    /// Build the index bytes into `out`, reusing internal scratch buffers.
+    pub(crate) fn finish_into(&mut self, out: &mut Vec<u8>) -> Option<WordIndexLayout> {
+        if self.rows == 0 {
+            return None;
+        }
+        self.flush_active_chunk();
+        let num_chunks = self.chunk_starts.len();
         // Every chunk gets as much space as the largest one. So that a few large chunks cannot blow
         // up the index, those far above the average are not indexed.
-        let total: usize = self.chunks.iter().map(HashSet::len).sum();
-        let limit = (4 * total).max(1 << 20) / self.chunks.len().max(1);
+        let total = self.all_keys.len();
+        let limit = (4 * total).max(1 << 20) / num_chunks.max(1);
         let limit = limit.min(MOST_WORDS - 1);
-        let sizes = self.chunks.iter().map(HashSet::len);
-        let most = sizes.filter(|&n| n <= limit).max().unwrap_or(0);
+        let mut most = 0usize;
+        for chunk in 0..num_chunks {
+            let len = self.chunk_slice(chunk).len();
+            if len <= limit && len > most {
+                most = len;
+            }
+        }
         if most == 0 {
             return None;
         }
@@ -193,27 +517,40 @@ impl WordIndexBuilder {
         let layout = WordIndexLayout {
             offset: 0,
             segments: u32::try_from(slots.div_ceil(WINDOW)).ok()?,
-            chunks: u32::try_from(self.chunks.len()).ok()?,
+            chunks: u32::try_from(num_chunks).ok()?,
         };
-        let mut out = vec![0u8; layout.byte_len()?];
-        let mut rows = vec![0u64; layout.segments as usize * WINDOW];
-        for (chunk, words) in self.chunks.iter().enumerate() {
+        let byte_len = layout.byte_len()?;
+        out.clear();
+        out.resize(byte_len, 0);
+        let row_count = layout.segments as usize * WINDOW;
+        self.solve_rows.clear();
+        self.solve_rows.resize(row_count, 0);
+        let chunk_starts = &self.chunk_starts;
+        let all_keys = &self.all_keys;
+        let solve_rows = &mut self.solve_rows;
+        for chunk in 0..num_chunks {
+            let start = chunk_starts[chunk];
+            let end = chunk_starts
+                .get(chunk + 1)
+                .copied()
+                .unwrap_or(all_keys.len());
+            let words = &all_keys[start..end];
             if words.len() > limit {
                 continue; // (all zeros is a "maybe" for every word)
             }
-            rows.fill(0);
+            solve_rows.fill(0);
             for &key in words {
                 let (at, picks) = layout.slots_of(key);
-                add_equation(&mut rows, at, picks);
+                add_equation(solve_rows, at, picks);
             }
-            let row_of_segments = out.chunks_exact_mut(self.chunks.len() * SEGMENT_BYTES);
+            let row_of_segments = out.chunks_exact_mut(num_chunks * SEGMENT_BYTES);
             solve(
-                &rows,
+                solve_rows,
                 chunk as u64,
                 row_of_segments.map(|r| &mut r[chunk * SEGMENT_BYTES..]),
             );
         }
-        Some((out, layout))
+        Some(layout)
     }
 }
 
@@ -247,17 +584,14 @@ fn solve<'a>(
     let mut random = seed;
     for (rows, out) in rows.chunks_exact(WINDOW).zip(segments).rev() {
         for &row in rows.iter().rev() {
-            if row == 0 {
-                random = random.wrapping_add(HASH_SEED);
-                let bits = finish_hash(random);
-                for (i, column) in columns.iter_mut().enumerate() {
-                    *column = (*column << 1) | ((bits >> i) & 1);
-                }
-            } else {
-                for column in &mut columns {
-                    let next = *column << 1;
-                    *column = next | u64::from((next & row).count_ones() & 1);
-                }
+            random = random.wrapping_add(HASH_SEED);
+            // Branchless: when row == 0, (next & 0) is 0 so only rand_bits contributes;
+            // when row != 0, rand_bits is 0 so only the parity bit contributes.
+            let rand_bits = if row == 0 { finish_hash(random) } else { 0 };
+            for (i, column) in columns.iter_mut().enumerate() {
+                let next = *column << 1;
+                let bit = u64::from((next & row).count_ones() & 1) | ((rand_bits >> i) & 1);
+                *column = next | bit;
             }
         }
         for (bytes, column) in out.chunks_exact_mut(8).zip(columns) {
@@ -361,10 +695,19 @@ impl Phrase {
         (!text.is_empty()).then(|| Self(text.to_ascii_lowercase().into_bytes()))
     }
 
-    /// The words every matching log has to hold.
+    /// The v1 word keys every matching log has to hold.
     pub fn words(&self) -> Vec<u64> {
         let mut out = Vec::new();
         for_each_word(&self.0, |h| out.push(h));
+        out.sort_unstable();
+        out.dedup();
+        out
+    }
+
+    /// The v2 word keys every matching log has to hold.
+    pub fn words_v2(&self) -> Vec<u64> {
+        let mut out = Vec::new();
+        for_each_word_v2(&self.0, |h| out.push(h));
         out.sort_unstable();
         out.dedup();
         out
@@ -430,7 +773,7 @@ mod tests {
                 }
             }
         }
-        assert_eq!(b.chunks[7].len(), MOST_WORDS);
+        assert_eq!(b.chunk_len(7), MOST_WORDS);
         let (bytes, layout) = b.finish().unwrap();
         assert!(bytes.len() < 100 * CHUNK_ROWS * 3, "{}", bytes.len());
         for chunk in [0u64, 7, 99] {
@@ -567,5 +910,79 @@ mod tests {
         no("caf", "caf\u{e9}");
         no("card declined", "card  declined");
         assert!(Phrase::new("  ").is_none());
+    }
+
+    #[test]
+    fn v2_index_never_misses_words_across_block_edges_odd_utf8_and_reuse() {
+        let mut seed = 0xD1B5_4A32_D192_ED03_u64;
+        let mut next = || {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            seed
+        };
+        let alphabet: &[u8] =
+            b"abcXYZ019_ /:=.-,\n\t\x00\x7f\x80\xc0\xc3\xa9\xe2\x82\xac\xf0\x9f\x98\x80\xff";
+        let mut b = WordIndexBuilder::v2();
+        let mut out = Vec::new();
+
+        for pass in 0..2 {
+            b.reset();
+            let mut trigrams = crate::search_index::TrigramSet::default();
+            let mut expected_trigrams = crate::search_index::TrigramSet::default();
+            let mut texts = Vec::new();
+            for row in 0..(CHUNK_ROWS + 37) {
+                b.next_row();
+                let len = usize::try_from(next() % 260).unwrap();
+                let mut line = Vec::with_capacity(len + 32);
+                // Force words straddling 64-byte block boundaries and odd/broken UTF-8.
+                if row.is_multiple_of(17) {
+                    line.extend_from_slice(&[b'x'; 61]);
+                    line.extend_from_slice(b"BridgeWord_64");
+                    line.extend_from_slice(&[0xFF, 0xFE, 0xC3, 0x28]);
+                    line.extend_from_slice(b"caf\xc3\xa9_Tail9");
+                }
+                for _ in 0..len {
+                    line.push(alphabet[usize::try_from(next() % alphabet.len() as u64).unwrap()]);
+                }
+                b.add_text_with_trigrams(&line, Some(&mut trigrams));
+                expected_trigrams.add_text(&line);
+                texts.push(line);
+            }
+            let layout = b.finish_into(&mut out).unwrap();
+            assert_eq!(layout.chunks, 2);
+
+            let mut f_fast = crate::search_index::BodyTokenFilter::with_body_bytes_hint(65_536);
+            let mut f_ref = crate::search_index::BodyTokenFilter::with_body_bytes_hint(65_536);
+            f_fast.insert_trigrams(&trigrams);
+            f_ref.insert_trigrams(&expected_trigrams);
+            assert_eq!(f_fast, f_ref, "pass {pass}");
+
+            for (row, text) in texts.iter().enumerate() {
+                // Compare SIMD splitting with a byte-by-byte scalar reference.
+                let mut simd_words = Vec::new();
+                for_each_word_slice(text, |w| simd_words.push(w));
+                let scalar_words: Vec<&[u8]> = text
+                    .split(|&c| !is_word_byte(c))
+                    .filter(|w| !w.is_empty())
+                    .collect();
+                assert_eq!(simd_words, scalar_words, "pass {pass} row {row}");
+
+                let chunk = row / CHUNK_ROWS;
+                for w in scalar_words {
+                    let upper: Vec<u8> = w.iter().map(u8::to_ascii_uppercase).collect();
+                    let lower: Vec<u8> = w.iter().map(u8::to_ascii_lowercase).collect();
+                    let k = hash_word_v2(w);
+                    assert_eq!(k, hash_word_v2(&upper));
+                    assert_eq!(k, hash_word_v2(&lower));
+                    let range = layout.range(k);
+                    let a = usize::try_from(range.start - layout.offset).unwrap();
+                    let e = usize::try_from(range.end - layout.offset).unwrap();
+                    let mut keep = vec![true; layout.chunks as usize];
+                    layout.keep_chunks_with(k, &out[a..e], &mut keep);
+                    assert!(keep[chunk], "pass {pass} row {row} missed word {w:?}");
+                }
+            }
+        }
     }
 }

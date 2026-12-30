@@ -19,9 +19,9 @@ use std::fmt::Write as _;
 use std::ops::Range;
 
 /// The value of `attributes_field` for fields that stand next to the text.
-pub(super) const NEXT_TO_TEXT: &str = ".";
+pub(crate) const NEXT_TO_TEXT: &str = ".";
 /// The value of `attributes_field` for a Loki that keeps them with each line.
-pub(super) const LOKI_METADATA: &str = "structured_metadata";
+pub(crate) const LOKI_METADATA: &str = "structured_metadata";
 /// What a log from Splunk says about itself, which it keeps when it goes on to Splunk.
 pub(crate) const SPLUNK_SOURCE: &str = "splunk.source";
 pub(crate) const SPLUNK_SOURCETYPE: &str = "splunk.sourcetype";
@@ -37,7 +37,7 @@ fn is_blank(setting: &str) -> bool {
 }
 
 /// How `${date}` and `${time:%Y.%m.%d}` write the time of a log.
-fn time_form(name: &str) -> Option<&str> {
+pub(crate) fn time_form(name: &str) -> Option<&str> {
     match name {
         "date" => Some("%Y-%m-%d"),
         _ => name.strip_prefix("time:"),
@@ -45,11 +45,11 @@ fn time_form(name: &str) -> Option<&str> {
 }
 
 /// `${field:level}` is the field `level` of a log, and not its severity.
-fn field_in(name: &str) -> &str {
+pub(crate) fn field_in(name: &str) -> &str {
     name.strip_prefix("field:").unwrap_or(name)
 }
 
-fn is_service_or_severity(name: &str) -> bool {
+pub(crate) fn is_service_or_severity(name: &str) -> bool {
     matches!(name, "service" | "service.name" | "severity" | "level")
 }
 
@@ -59,11 +59,11 @@ pub(crate) fn needs_more_than_service(template: &str) -> bool {
 }
 
 /// Whether `template` has a time in it.
-pub(super) fn has_time(template: &str) -> bool {
+pub(crate) fn has_time(template: &str) -> bool {
     names_in(template).any(|name| time_form(name).is_some())
 }
 
-fn names_in(template: &str) -> impl Iterator<Item = &str> {
+pub(crate) fn names_in(template: &str) -> impl Iterator<Item = &str> {
     template_parts(template).filter_map(|part| match part {
         TemplatePart::Name(name) => Some(name),
         TemplatePart::Text(_) => None,
@@ -298,10 +298,10 @@ impl TimeForm {
 
 /// The members of a JSON object. No name is there twice.
 #[derive(Default)]
-struct Members {
+pub(crate) struct Members {
     /// A value that has others in it is a text, but for a list of simple ones.
     is_simple: bool,
-    text: Vec<u8>,
+    pub(crate) text: Vec<u8>,
     names: Vec<Range<usize>>,
     list: Option<List>,
 }
@@ -314,7 +314,7 @@ struct List {
 }
 
 /// The number at the start of a name, and what comes after the dot behind it.
-fn number_first(name: &[u8]) -> Option<(usize, &[u8])> {
+pub(crate) fn number_first(name: &[u8]) -> Option<(usize, &[u8])> {
     let end = memchr::memchr(b'.', name).unwrap_or(name.len());
     let number = std::str::from_utf8(&name[..end]).ok()?;
     let is_number = !number.is_empty() && number.bytes().all(|b| b.is_ascii_digit());
@@ -400,7 +400,7 @@ fn simple(json: Vec<u8>) -> Vec<u8> {
 
 impl Members {
     /// Add a member with the value that `write` appends. The items of a list become a list again.
-    fn add(&mut self, name: &[u8], write: impl FnOnce(&mut Vec<u8>)) {
+    pub(crate) fn add(&mut self, name: &[u8], write: impl FnOnce(&mut Vec<u8>)) {
         if let Some(list) = &mut self.list {
             let rest = name.strip_prefix(&*list.name);
             let rest = rest.and_then(|rest| rest.strip_prefix(b"."));
@@ -429,7 +429,7 @@ impl Members {
         write(self.begin(name));
     }
 
-    fn end_list(&mut self) {
+    pub(crate) fn end_list(&mut self) {
         let Some(List { name, items }) = self.list.take() else {
             return;
         };
@@ -446,7 +446,7 @@ impl Members {
     }
 
     /// Begin a member. If its name is taken, it goes on as `attributes.name`.
-    fn begin(&mut self, name: &[u8]) -> &mut Vec<u8> {
+    pub(crate) fn begin(&mut self, name: &[u8]) -> &mut Vec<u8> {
         let mut name = Cow::Borrowed(name);
         loop {
             let start = self.text.len();
@@ -464,13 +464,13 @@ impl Members {
         &mut self.text
     }
 
-    fn add_text(&mut self, name: &str, text: &str) {
+    pub(crate) fn add_text(&mut self, name: &str, text: &str) {
         push_json_bytes_lossy(self.begin(name.as_bytes()), text.as_bytes());
     }
 
     /// Add what a log says about itself, unless a field with the same name says it better. Something
     /// inside a name that is a value already, here or in `others`, goes next to it.
-    fn add_if_new(&mut self, name: &str, text: &str, others: &Self) {
+    pub(crate) fn add_if_new(&mut self, name: &str, text: &str, others: &Self) {
         let name = match name.split_once('.') {
             Some((outer, _)) if !self.has(outer) && !others.has(outer) => name,
             Some((_, "name")) => return,
@@ -482,7 +482,7 @@ impl Members {
         }
     }
 
-    const fn is_empty(&self) -> bool {
+    pub(crate) const fn is_empty(&self) -> bool {
         self.text.is_empty() && self.list.is_none()
     }
 
@@ -491,13 +491,13 @@ impl Members {
         self.names.iter().any(|at| self.text[at.clone()] == *name)
     }
 
-    fn has(&self, name: &str) -> bool {
+    pub(crate) fn has(&self, name: &str) -> bool {
         let mut json = Vec::with_capacity(name.len() + 2);
         push_json_bytes_lossy(&mut json, name.as_bytes());
         self.is_there(&json)
     }
 
-    fn into_object(mut self) -> Vec<u8> {
+    pub(crate) fn into_object(mut self) -> Vec<u8> {
         self.end_list();
         match self.text.first_mut() {
             Some(comma) => *comma = b'{',
@@ -816,7 +816,7 @@ impl<'c> Document<'c> {
 
 /// The names of the members of `text` that have a value, if it is a JSON object. Its time and its
 /// service have their own places in a log.
-fn members_of(text: &str) -> Vec<String> {
+pub(crate) fn members_of(text: &str) -> Vec<String> {
     let mut names = Vec::new();
     let is_object = mini_json::for_each_object_field(text.as_bytes(), |name, value| {
         let is_empty = matches!(value, b"null" | b"{}" | b"[]");
@@ -839,7 +839,7 @@ fn members_of(text: &str) -> Vec<String> {
 }
 
 /// Whether `field` is the member `name` or something inside it.
-fn is_part_of(field: &[u8], name: &[u8]) -> bool {
+pub(crate) fn is_part_of(field: &[u8], name: &[u8]) -> bool {
     let rest = field.strip_prefix(name);
     rest.is_some_and(|rest| matches!(rest.first(), None | Some(b'.')))
 }
@@ -859,7 +859,7 @@ pub(crate) fn time_in(text: &[u8]) -> Option<u64> {
 }
 
 /// Whether `text` is a JSON object that seems to have a member `name`.
-fn is_member(name: &str, text: &str) -> bool {
+pub(crate) fn is_member(name: &str, text: &str) -> bool {
     text.trim_start().starts_with('{') && text.contains(&format!("\"{name}\""))
 }
 

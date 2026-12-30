@@ -19,9 +19,23 @@ contents:
     dst: /usr/share/doc/hallow/THIRD_PARTY_NOTICES.md
     file_info:
       mode: 0644
-  - src: deploy/hallow.example.toml
+  # The console saves the settings, so the folder belongs to the user that Hallow runs as.
+  - dst: /etc/hallow
+    type: dir
+    file_info:
+      mode: 0755
+      owner: hallow
+      group: hallow
+  # (it may have tokens in it)
+  - src: deploy/hallow.toml
     dst: /etc/hallow/hallow.toml
     type: config|noreplace
+    file_info:
+      mode: 0640
+      owner: hallow
+      group: hallow
+  - src: deploy/hallow.example.toml
+    dst: /usr/share/doc/hallow/hallow.example.toml
     file_info:
       mode: 0644
   - src: deploy/leader.example.toml
@@ -37,3 +51,7 @@ contents:
     dst: /usr/lib/systemd/system/hallow-leader.service
     file_info:
       mode: 0644
+
+scripts:
+  preinstall: deploy/packages/preinstall.sh
+  postinstall: deploy/packages/postinstall.sh

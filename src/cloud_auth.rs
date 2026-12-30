@@ -12,6 +12,7 @@ use ring::{digest, hmac};
 use std::collections::HashMap;
 use std::fmt::Write as _;
 use std::sync::OnceLock;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use tokio::sync::RwLock;
 
@@ -37,6 +38,8 @@ const AWS_IMDS_TOKEN_TTL: &str = "21600";
 const MAX_AUTH_RESPONSE_BYTES: usize = 256 * 1024;
 const DEFAULT_REQUEST_TIMEOUT: Duration = Duration::from_secs(3);
 const DEFAULT_BEARER_TTL_SECS: u64 = 3600;
+/// When nobody has `AWS` credentials for us, ask again after this long.
+const ASK_AGAIN_SECS: u64 = 10;
 
 /// Resolved `AWS` temporary or static credentials.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -108,6 +111,8 @@ impl AwsAuthEndpoints {
 #[derive(Debug)]
 pub struct AwsCredentialProvider {
     cache: RwLock<Option<AwsCredentials>>,
+    /// When the last question gave nothing, or 0.
+    asked_in_vain: AtomicU64,
     endpoints: AwsAuthEndpoints,
     refresh_margin_secs: u64,
 }
@@ -128,6 +133,7 @@ impl AwsCredentialProvider {
     pub fn with_endpoints(endpoints: AwsAuthEndpoints) -> Self {
         Self {
             cache: RwLock::new(None),
+            asked_in_vain: AtomicU64::new(0),
             endpoints,
             refresh_margin_secs: DEFAULT_REFRESH_MARGIN_SECS,
         }
@@ -167,28 +173,36 @@ impl AwsCredentialProvider {
         now_epoch_secs: u64,
         snapshot: &AwsEnvSnapshot,
     ) -> Option<AwsCredentials> {
-        {
-            let guard = self.cache.read().await;
-            if let Some(ref creds) = *guard
-                && creds.is_fresh(now_epoch_secs, self.refresh_margin_secs)
-            {
-                return Some(creds.clone());
+        // What is known, unless it is time to ask.
+        let known = |cached: &Option<AwsCredentials>| {
+            let vain = self.asked_in_vain.load(Ordering::Relaxed);
+            let is_too_soon = vain != 0 && now_epoch_secs.abs_diff(vain) < ASK_AGAIN_SECS;
+            match cached {
+                Some(creds) if creds.is_fresh(now_epoch_secs, self.refresh_margin_secs) => {
+                    Some(Some(creds.clone()))
+                }
+                Some(creds) if is_too_soon && creds.is_unexpired(now_epoch_secs) => {
+                    Some(Some(creds.clone()))
+                }
+                _ => is_too_soon.then_some(None),
             }
+        };
+        if let Some(answer) = known(&*self.cache.read().await) {
+            return answer;
         }
-
         let mut guard = self.cache.write().await;
-        if let Some(ref creds) = *guard
-            && creds.is_fresh(now_epoch_secs, self.refresh_margin_secs)
-        {
-            return Some(creds.clone());
+        if let Some(answer) = known(&guard) {
+            return answer;
         }
 
         if let Some(fresh) =
             resolve_aws_credentials_from_snapshot(client, &self.endpoints, snapshot).await
         {
             *guard = Some(fresh.clone());
+            self.asked_in_vain.store(0, Ordering::Relaxed);
             return Some(fresh);
         }
+        self.asked_in_vain.store(now_epoch_secs, Ordering::Relaxed);
 
         // If refresh failed transiently while cached credentials are still strictly unexpired,
         // keep serving them; otherwise drop expired credentials.
@@ -204,6 +218,7 @@ impl AwsCredentialProvider {
     /// Evict any cached `AWS` credentials so the next lookup performs fresh resolution.
     pub async fn invalidate(&self) {
         *self.cache.write().await = None;
+        self.asked_in_vain.store(0, Ordering::Relaxed);
     }
 }
 
@@ -1224,7 +1239,7 @@ mod tests {
     use hyper::service::service_fn;
     use hyper_util::rt::TokioIo;
     use std::sync::Arc;
-    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::atomic::AtomicUsize;
     use tokio::net::TcpListener;
 
     fn test_http_client() -> HallowHttpClient {
@@ -1694,6 +1709,46 @@ mod tests {
             .unwrap();
         assert_eq!(c4.access_key_id, "ASIAIMDS4");
 
+        srv.abort();
+    }
+
+    #[tokio::test]
+    async fn a_machine_without_a_role_is_not_asked_for_every_request() {
+        let asked = Arc::new(AtomicUsize::new(0));
+        let count = Arc::clone(&asked);
+        let (imds_base_url, srv) = spawn_mock_http(move |req| {
+            let count = Arc::clone(&count);
+            async move {
+                if req.method() == Method::PUT {
+                    count.fetch_add(1, Ordering::SeqCst);
+                    return Response::new(Full::new(Bytes::from("token")));
+                }
+                let mut none = Response::new(Full::new(Bytes::new()));
+                *none.status_mut() = StatusCode::NOT_FOUND;
+                none
+            }
+        })
+        .await;
+        let client = test_http_client();
+        let provider = AwsCredentialProvider::with_endpoints(AwsAuthEndpoints {
+            imds_base_url,
+            ..AwsAuthEndpoints::default()
+        });
+        for (now, expected) in [(1_000, 1), (1_001, 1), (1_009, 1), (1_010, 2), (1_011, 2)] {
+            let found = provider
+                .get_credentials_with_env(&client, now, |_| None)
+                .await;
+            assert!(found.is_none());
+            assert_eq!(asked.load(Ordering::SeqCst), expected, "{now}");
+        }
+        provider.invalidate().await;
+        assert!(
+            provider
+                .get_credentials_with_env(&client, 1_012, |_| None)
+                .await
+                .is_none()
+        );
+        assert_eq!(asked.load(Ordering::SeqCst), 3);
         srv.abort();
     }
 

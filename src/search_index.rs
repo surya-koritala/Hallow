@@ -5,9 +5,9 @@
 //! certain that no row in the file can match. Whenever a regex construct is ambiguous,
 //! unsupported, or metadata is absent/corrupt, callers fall back to scanning.
 
-use crate::word_index::{fold, for_each_word, is_word_byte};
+use crate::word_index::{for_each_word, for_each_word_v2, is_word_byte};
 use regex_syntax::hir::{Class, Hir, HirKind, Look};
-use std::io::Write as _;
+use std::cell::RefCell;
 
 /// Parquet key/value metadata key storing the encoded body trigram bloom filter.
 pub const BODY_TOKEN_FILTER_META_KEY: &str = "hallow.body_token_filter.v1";
@@ -50,8 +50,14 @@ impl BodyTokenFilter {
             while left != 0 {
                 let id = word * 64 + left.trailing_zeros() as usize;
                 left &= left - 1;
-                let [b0, b1, b2, _] = u32::try_from(id).unwrap_or(0).to_le_bytes();
-                let (h1, h2) = hash_trigram(b0, b1, b2);
+                if id >= TRIGRAM_SPACE {
+                    continue;
+                }
+                let c2 = id % TRIGRAM_ALPHA;
+                let rest = id / TRIGRAM_ALPHA;
+                let c1 = rest % TRIGRAM_ALPHA;
+                let c0 = rest / TRIGRAM_ALPHA;
+                let (h1, h2) = hash_trigram(CODE_TO_BYTE[c0], CODE_TO_BYTE[c1], CODE_TO_BYTE[c2]);
                 for i in 0..u64::from(self.k) {
                     let idx = usize::try_from(h1.wrapping_add(i.wrapping_mul(h2))).unwrap_or(0)
                         & bit_mask;
@@ -118,28 +124,118 @@ impl BodyTokenFilter {
     }
 }
 
+/// Size of the ASCII-lowercased word alphabet (`0-9`, `a-z`, `_`).
+const TRIGRAM_ALPHA: usize = 37;
+const TRIGRAM_SPACE: usize = TRIGRAM_ALPHA * TRIGRAM_ALPHA * TRIGRAM_ALPHA;
+/// `ceil(37^3 / 64)` = 792 `u64` words (6.2 KiB, L1-cache resident).
+const TRIGRAM_WORDS: usize = TRIGRAM_SPACE.div_ceil(64);
+const NON_WORD_CODE: u8 = 37;
+
+const CODE_TO_BYTE: [u8; TRIGRAM_ALPHA] = *b"0123456789abcdefghijklmnopqrstuvwxyz_";
+
+const TRIGRAM_CODE: [u8; 256] = {
+    let mut t = [NON_WORD_CODE; 256];
+    let mut b = 0u8;
+    loop {
+        t[b as usize] = match b {
+            b'0'..=b'9' => b - b'0',
+            b'a'..=b'z' => b - b'a' + 10,
+            b'A'..=b'Z' => b - b'A' + 10,
+            b'_' => 36,
+            _ => NON_WORD_CODE,
+        };
+        if b == u8::MAX {
+            break;
+        }
+        b += 1;
+    }
+    t
+};
+
+/// Maps folded word bytes (`b | 0x20` for `[0-9A-Za-z_]`) to dense `0..37` codes.
+const FOLDED_TO_CODE: [u8; 128] = {
+    let mut t = [0u8; 128];
+    let mut b = 0u8;
+    while b < 128 {
+        t[b as usize] = match b {
+            b'0'..=b'9' => b - b'0',
+            b'a'..=b'z' => b - b'a' + 10,
+            0x7F => 36, // b'_' | 0x20
+            _ => 0,
+        };
+        b += 1;
+    }
+    t
+};
+
 /// The distinct ASCII-lowercased trigrams of the words of a file, one bit each.
 #[derive(Debug, Clone)]
 pub struct TrigramSet(Vec<u64>);
 
 impl Default for TrigramSet {
     fn default() -> Self {
-        Self(vec![0; 1 << 18])
+        Self(vec![0; TRIGRAM_WORDS])
     }
 }
 
 impl TrigramSet {
-    /// Add every trigram of the words in `text`. All of them, also of words seen before: whether a
-    /// word is new can only be told by a hash, and two words can be made to have the same one.
+    /// Reset all bits so the 6.2 KiB bitset can be reused for the next file.
+    pub(crate) fn clear(&mut self) {
+        self.0.fill(0);
+    }
+
+    /// Add every trigram of the words in `text`.
     pub fn add_text(&mut self, text: &[u8]) {
-        let (mut id, mut len) = (0u32, 0usize);
+        let (mut c0, mut c1, mut len) = (0usize, 0usize, 0usize);
         for &raw in text {
-            let c = fold(raw);
-            len = if c == 0 { 0 } else { len + 1 };
-            id = (id >> 8) | (u32::from(c) << 16);
-            if len >= 3 {
-                self.0[(id >> 6) as usize] |= 1u64 << (id & 63);
+            let c = usize::from(TRIGRAM_CODE[usize::from(raw)]);
+            if c >= TRIGRAM_ALPHA {
+                len = 0;
+                continue;
             }
+            len += 1;
+            if len >= 3 {
+                let id = (c0 * TRIGRAM_ALPHA + c1) * TRIGRAM_ALPHA + c;
+                self.0[id >> 6] |= 1u64 << (id & 63);
+            }
+            c0 = c1;
+            c1 = c;
+        }
+    }
+
+    /// Add all trigrams of an already-split ASCII word (`[0-9A-Za-z_]`).
+    #[inline]
+    pub(crate) fn add_word_bytes(&mut self, word: &[u8]) {
+        if word.len() < 3 {
+            return;
+        }
+        let mut c0 = usize::from(FOLDED_TO_CODE[usize::from((word[0] | 0x20) & 0x7F)]);
+        let mut c1 = usize::from(FOLDED_TO_CODE[usize::from((word[1] | 0x20) & 0x7F)]);
+        for &b in &word[2..] {
+            let c2 = usize::from(FOLDED_TO_CODE[usize::from((b | 0x20) & 0x7F)]);
+            let id = (c0 * TRIGRAM_ALPHA + c1) * TRIGRAM_ALPHA + c2;
+            self.0[id >> 6] |= 1u64 << (id & 63);
+            c0 = c1;
+            c1 = c2;
+        }
+    }
+
+    /// Add all trigrams of a 1..=8-byte word packed as little-endian folded bytes (`b | 0x20`).
+    #[inline]
+    pub(crate) fn add_short_folded(&mut self, packed: u64, len: usize) {
+        if len < 3 {
+            return;
+        }
+        let bytes = packed.to_le_bytes();
+        let limit = len.min(8);
+        let mut c0 = usize::from(FOLDED_TO_CODE[usize::from(bytes[0] & 0x7F)]);
+        let mut c1 = usize::from(FOLDED_TO_CODE[usize::from(bytes[1] & 0x7F)]);
+        for &b in &bytes[2..limit] {
+            let c2 = usize::from(FOLDED_TO_CODE[usize::from(b & 0x7F)]);
+            let id = (c0 * TRIGRAM_ALPHA + c1) * TRIGRAM_ALPHA + c2;
+            self.0[id >> 6] |= 1u64 << (id & 63);
+            c0 = c1;
+            c1 = c2;
         }
     }
 }
@@ -156,10 +252,19 @@ fn hash_trigram(b0: u8, b1: u8, b2: u8) -> (u64, u64) {
     (h1, h2)
 }
 
+thread_local! {
+    static FILTER_ZSTD: RefCell<Option<zstd::bulk::Compressor<'static>>> =
+        const { RefCell::new(None) };
+}
+
 fn zstd_compress_fast(raw: &[u8]) -> Option<Vec<u8>> {
-    let mut enc = zstd::stream::write::Encoder::new(Vec::with_capacity(raw.len()), 1).ok()?;
-    enc.write_all(raw).ok()?;
-    enc.finish().ok()
+    FILTER_ZSTD.with(|cell| {
+        let mut slot = cell.borrow_mut();
+        if slot.is_none() {
+            *slot = zstd::bulk::Compressor::new(1).ok();
+        }
+        slot.as_mut()?.compress(raw).ok()
+    })
 }
 
 fn zstd_decompress_bounded(raw: &[u8], max_bytes: usize) -> Option<Vec<u8>> {
@@ -265,14 +370,20 @@ impl RegexNeeds {
     /// Read the needs from the parsed regex. Anything that is not certain is left out, so an
     /// invalid or unusual pattern gives an empty result and the file is searched.
     pub fn of(pattern: &str) -> Self {
+        Self::of_with_v2(pattern).0
+    }
+
+    /// Like [`Self::of`], also returning v2 word-index keys for the required whole words.
+    pub(crate) fn of_with_v2(pattern: &str) -> (Self, Vec<u64>) {
         let Ok(hir) = regex_automata::util::syntax::parse(pattern) else {
-            return Self::default();
+            return (Self::default(), Vec::new());
         };
         let mut parts = Vec::new();
         if !push_parts(&hir, &mut parts) {
-            return Self::default();
+            return (Self::default(), Vec::new());
         }
         let mut out = Self::default();
+        let mut words_v2 = Vec::new();
         let mut run: Vec<u8> = Vec::new();
         let mut closed_left = false;
         for part in parts.into_iter().chain([Part::Unknown]) {
@@ -281,7 +392,7 @@ impl RegexNeeds {
                 continue;
             }
             let closed_right = matches!(part, Part::Boundary);
-            out.add_run(&run, closed_left, closed_right);
+            out.add_run(&run, closed_left, closed_right, &mut words_v2);
             run.clear();
             closed_left = closed_right;
         }
@@ -289,10 +400,18 @@ impl RegexNeeds {
         out.literals.dedup();
         out.words.sort_unstable();
         out.words.dedup();
-        out
+        words_v2.sort_unstable();
+        words_v2.dedup();
+        (out, words_v2)
     }
 
-    fn add_run(&mut self, run: &[u8], closed_left: bool, closed_right: bool) {
+    fn add_run(
+        &mut self,
+        run: &[u8],
+        closed_left: bool,
+        closed_right: bool,
+        words_v2: &mut Vec<u64>,
+    ) {
         if run.len() >= 3
             && let Ok(text) = std::str::from_utf8(run)
         {
@@ -309,6 +428,7 @@ impl RegexNeeds {
             words = &words[..words.len() - cut];
         }
         for_each_word(words, |h| self.words.push(h));
+        for_each_word_v2(words, |h| words_v2.push(h));
     }
 }
 
@@ -487,5 +607,45 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn dense_trigram_paths_and_v2_regex_needs_match() {
+        let sample = b"AZ_09 a1_Z9 kestrel_circuit_breaker_tripped 0123456789 _aB_";
+        let mut via_text = TrigramSet::default();
+        via_text.add_text(sample);
+
+        let mut via_words = TrigramSet::default();
+        for w in sample.split(|&b| !is_word_byte(b)) {
+            if w.len() <= 8 {
+                let mut buf = [0u8; 8];
+                for (dst, &src) in buf.iter_mut().zip(w) {
+                    *dst = src | 0x20;
+                }
+                via_words.add_short_folded(u64::from_le_bytes(buf), w.len());
+            } else {
+                via_words.add_word_bytes(w);
+            }
+        }
+        assert_eq!(via_text.0, via_words.0);
+
+        let mut f1 = BodyTokenFilter::with_body_bytes_hint(4096);
+        let mut f2 = BodyTokenFilter::with_body_bytes_hint(4096);
+        f1.insert_trigrams(&via_text);
+        f2.insert_trigrams(&via_words);
+        assert_eq!(f1, f2);
+        assert!(f1.might_contain_literal("_ab_"));
+        assert!(f1.might_contain_literal("az_09"));
+
+        via_words.clear();
+        assert!(via_words.0.iter().all(|&w| w == 0));
+
+        let (needs, v2) = RegexNeeds::of_with_v2(r"\bGET /api/v1/items\b");
+        assert_eq!(needs, RegexNeeds::of(r"\bGET /api/v1/items\b"));
+        let mut expected_v2 = Vec::new();
+        for_each_word_v2(b"get api v1 items", |h| expected_v2.push(h));
+        expected_v2.sort_unstable();
+        expected_v2.dedup();
+        assert_eq!(v2, expected_v2);
     }
 }

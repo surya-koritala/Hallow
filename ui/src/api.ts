@@ -1,15 +1,30 @@
 export type Role = 'machine' | 'viewer' | 'operator' | 'editor' | 'admin';
 
+export interface PasskeyInfo {
+  id: string;
+  name: string;
+  created_ns: number;
+  last_used_ns: number;
+}
+
 /** What the sign-in page knows before anyone signed in. */
 export interface AuthOptions {
   /** No sign-in: everyone is an admin. */
   open: boolean;
   /** People can sign in with a name and password. */
   password: boolean;
+  /** Whether at least one passkey exists in the system. */
+  passkeys?: boolean;
   /** One button for each company login. */
   company: { name: string; path: string }[];
   signed_in: string | null;
   must_change: boolean;
+  /** This session started from a one-time sign-in link. */
+  via_link?: boolean;
+  /** Whether the signed-in person already has a passkey. */
+  has_passkey?: boolean;
+  /** Whether the signed-in person currently has a password set. */
+  has_password?: boolean;
 }
 
 export interface Person {
@@ -21,6 +36,8 @@ export interface Person {
   must_change: boolean;
   created_ns: number;
   last_seen_ns: number;
+  has_password?: boolean;
+  passkeys?: PasskeyInfo[];
 }
 
 export interface AccessKey {

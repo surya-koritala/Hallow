@@ -260,7 +260,7 @@ async fn people_watch_the_machines_of_their_teams() {
     // When everybody left, the machines do no work for it.
     drop((all, team, not_theirs));
     until("nobody watches", || {
-        !web.capture.is_active() && !pay.capture.is_active()
+        web.capture.watcher_count() + pay.capture.watcher_count() == 0
     })
     .await;
 
@@ -271,7 +271,7 @@ async fn people_watch_the_machines_of_their_teams() {
     for _ in 0..100 {
         let mut live = Live::open(addr, "group=web", "key-boss").await;
         if live.next("machines").await["watched"] == 1 {
-            until("it is watched again", || web.capture.is_active()).await;
+            until("it is watched again", || web.capture.watcher_count() > 0).await;
             send_log(&web, "after the restart").await;
             let event = live.next("telemetry").await;
             assert_eq!(event["body"], "after the restart");

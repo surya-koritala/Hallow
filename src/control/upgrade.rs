@@ -521,7 +521,9 @@ impl Upgrader {
         if says != format!("hallow {version}") {
             return Err(format!("it says that it is {says}"));
         }
-        if let Some(ref file) = self.settings {
+        // (its own file is only there after someone saved settings)
+        let is_there = |file: &&PathBuf| file.exists() || **file != crate::config::own_settings();
+        if let Some(file) = self.settings.as_ref().filter(is_there) {
             ask(&program, &["validate".into(), "-c".into(), file.into()])
                 .map_err(|e| format!("it does not accept the settings of this machine: {e}"))?;
         }

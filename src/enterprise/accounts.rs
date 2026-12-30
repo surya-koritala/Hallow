@@ -4,8 +4,11 @@
 //! Passwords are stored as Argon2id hashes. Keys and sessions are stored as SHA-256 hashes, so
 //! the saved file lets nobody sign in.
 
-use crate::control::{base64url_encode, hex_encode};
+use crate::control::{base64url_decode, base64url_encode, hex_encode};
 use crate::enterprise::auth::{Principal, Role};
+use crate::enterprise::passkeys::{
+    MAX_PASSKEYS_PER_USER, Passkey, VerifiedRegistration, verify_counter,
+};
 use crate::sources::unix_now_ns;
 use argon2::Argon2;
 use argon2::password_hash::{PasswordHasher, PasswordVerifier, phc::PasswordHash};
@@ -23,11 +26,15 @@ use std::sync::{Mutex, OnceLock, RwLock};
 use tokio::sync::Semaphore;
 
 const SECOND_NS: u64 = 1_000_000_000;
+const HOUR_NS: u64 = 3_600 * SECOND_NS;
 const DAY_NS: u64 = 86_400 * SECOND_NS;
 const MIN_PASSWORD: usize = 12;
 const MAX_PASSWORD: usize = 1_024;
 const FREE_TRIES: u32 = 5;
 const MAX_WAIT_SECS: u64 = 60;
+const MAX_LINKS: usize = 1_024;
+/// Key in the wrong-try map for one-time sign-in links (cannot collide with any user name).
+const LINK_TRIES_KEY: &str = "\0link";
 /// Argon2 uses 19 MiB for each password it checks, so only a few run at once.
 const HASHES_AT_ONCE: usize = 4;
 const POISONED: &str = "accounts lock poisoned";
@@ -47,6 +54,9 @@ pub struct User {
     pub must_change: bool,
     pub created_ns: u64,
     pub last_seen_ns: u64,
+    /// `Base64url`-encoded opaque handle shared by all passkeys of this person.
+    passkey_handle: String,
+    passkeys: Vec<Passkey>,
 }
 
 /// A key for a machine or a script.
@@ -85,6 +95,25 @@ pub enum Who {
 struct Session {
     who: Who,
     until_ns: u64,
+    #[serde(default)]
+    method: String,
+    /// Until then a password can be set without the one before, because a link was opened.
+    #[serde(default)]
+    link_until_ns: u64,
+}
+
+/// Active session details looked up from a cookie.
+#[derive(Debug, Clone)]
+pub struct SessionInfo {
+    pub who: Who,
+    pub method: String,
+    pub via_link: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct SignInLink {
+    user: String,
+    until_ns: u64,
 }
 
 #[derive(Debug, Default, Serialize, Deserialize)]
@@ -95,6 +124,8 @@ struct State {
     keys: BTreeMap<String, Key>,
     /// By SHA-256 of the cookie.
     sessions: BTreeMap<String, Session>,
+    /// One-time sign-in links, by SHA-256 of the key.
+    links: BTreeMap<String, SignInLink>,
     /// Answers of the company login that were used, by SHA-256, until they are out of date.
     used: BTreeMap<String, u64>,
     /// Machines may connect without a key. Only on after an upgrade from a leader without sign-in.
@@ -266,6 +297,8 @@ impl User {
             "company": !self.company_id.is_empty(), "disabled": self.disabled,
             "must_change": self.must_change, "created_ns": self.created_ns,
             "last_seen_ns": self.last_seen_ns,
+            "has_password": !self.password.is_empty(),
+            "passkeys": self.passkeys.iter().map(Passkey::json).collect::<Vec<_>>(),
         })
     }
 }
@@ -290,6 +323,10 @@ impl State {
     fn drop_sessions_of(&mut self, name: &str) {
         self.sessions
             .retain(|_, s| !matches!(&s.who, Who::User(n) if n == name));
+    }
+
+    fn drop_links_of(&mut self, name: &str) {
+        self.links.retain(|_, link| link.user != name);
     }
 }
 
@@ -344,6 +381,7 @@ impl Accounts {
         let out = f(&mut state)?;
         let now = unix_now_ns();
         state.sessions.retain(|_, s| s.until_ns > now);
+        state.links.retain(|_, l| l.until_ns > now);
         state.used.retain(|_, until_ns| *until_ns > now);
         if let Some(ref path) = self.path {
             save(path, &state)?;
@@ -399,13 +437,18 @@ impl Accounts {
         let hash = hash_password(password.or(made.as_deref()).unwrap_or_default())?;
         self.change(|s| {
             s.drop_sessions_of("admin");
+            s.drop_links_of("admin");
             let user = s.users.entry("admin".to_owned()).or_default();
+            let passkey_handle = std::mem::take(&mut user.passkey_handle);
+            let passkeys = std::mem::take(&mut user.passkeys);
             *user = User {
                 role: Role::Admin,
                 groups: vec!["*".to_owned()],
                 password: hash,
                 must_change: made.is_some(),
                 created_ns: unix_now_ns(),
+                passkey_handle,
+                passkeys,
                 ..User::default()
             };
             Ok(())
@@ -492,13 +535,127 @@ impl Accounts {
         ok.map_or(Err(SignInError::Wrong), |u| Ok((name, u.must_change)))
     }
 
+    /// Make a one-time sign-in link key for `name`, valid for `hours`. Only its SHA-256 is stored.
+    ///
+    /// # Errors
+    /// Returns a message if the person does not exist, is turned off, or uses company login.
+    pub fn add_sign_in_link(&self, name: &str, hours: u64) -> Result<String, String> {
+        let name = clean_name(name)?;
+        let hours = hours.clamp(1, 24 * 30);
+        let key = new_secret()?;
+        let hash = sha256_hex(&key);
+        let now = unix_now_ns();
+        self.change(|s| {
+            s.links.retain(|_, l| l.until_ns > now);
+            if s.links.len() >= MAX_LINKS {
+                return Err("too many unused sign-in links exist right now".to_owned());
+            }
+            let user = s
+                .users
+                .get(&name)
+                .ok_or_else(|| format!("{name} has no account"))?;
+            if user.disabled {
+                return Err(format!("{name} is turned off"));
+            }
+            if !user.company_id.is_empty() {
+                return Err(format!(
+                    "{name} signs in with the company login and cannot use a sign-in link"
+                ));
+            }
+            s.links.insert(
+                hash,
+                SignInLink {
+                    user: name,
+                    until_ns: now.saturating_add(hours.saturating_mul(HOUR_NS)),
+                },
+            );
+            Ok(())
+        })?;
+        Ok(key)
+    }
+
+    /// Check and consume a one-time sign-in link key.
+    ///
+    /// Wrong keys count against the same rate limit as wrong passwords.
+    ///
+    /// # Errors
+    /// Returns [`SignInError::Wrong`] if invalid/expired/used, or [`SignInError::Wait`] when limited.
+    pub fn use_sign_in_link(&self, key: &str, from: IpAddr) -> Result<(String, bool), SignInError> {
+        let who = (LINK_TRIES_KEY.to_owned(), from);
+        let wait = self.seconds_to_wait(&who);
+        if wait > 0 {
+            return Err(SignInError::Wait(wait));
+        }
+        if key.is_empty() || key.len() > 256 {
+            self.count_try(who, false);
+            return Err(SignInError::Wrong);
+        }
+        let hash = sha256_hex(key);
+        let now = unix_now_ns();
+        let outcome = {
+            let mut state = self
+                .state
+                .write()
+                .map_err(|_| SignInError::Failed(POISONED.to_owned()))?;
+            let mut link = state.links.remove(&hash);
+            let mut dirty = link.is_some();
+            // Also check accounts.json on disk so `hallow leader sign-in-link` works without a restart.
+            if link.is_none()
+                && let Some(ref path) = self.path
+                && let Ok(raw) = fs::read_to_string(path)
+                && let Ok(mut disk) = serde_json::from_str::<State>(&raw)
+                && let Some(found) = disk.links.remove(&hash)
+            {
+                link = Some(found);
+                dirty = true;
+            }
+            let ok = link.and_then(|item| {
+                if item.until_ns <= now {
+                    return None;
+                }
+                let user = state.users.get(&item.user)?;
+                if user.disabled || !user.company_id.is_empty() {
+                    return None;
+                }
+                Some((item.user, user.must_change))
+            });
+            if dirty {
+                state.sessions.retain(|_, s| s.until_ns > now);
+                state.links.retain(|_, l| l.until_ns > now);
+                state.used.retain(|_, until_ns| *until_ns > now);
+                if let Some(ref path) = self.path {
+                    save(path, &state).map_err(SignInError::Failed)?;
+                }
+                self.times_changed.store(false, Ordering::Relaxed);
+            }
+            ok
+        };
+        self.count_try(who, outcome.is_some());
+        outcome.ok_or(SignInError::Wrong)
+    }
+
     /// Start a session. Returns the secret for the cookie.
     ///
     /// # Errors
     /// Returns a message if it cannot be saved.
     pub fn start_session(&self, who: Who, hours: u64) -> Result<String, String> {
+        self.start_session_with(who, hours, "", false)
+    }
+
+    /// Start a session recording how the person signed in. Returns the secret for the cookie.
+    ///
+    /// # Errors
+    /// Returns a message if it cannot be saved.
+    pub fn start_session_with(
+        &self,
+        who: Who,
+        hours: u64,
+        method: &str,
+        via_link: bool,
+    ) -> Result<String, String> {
         let secret = new_secret()?;
         let now = unix_now_ns();
+        let method = method.to_owned();
         self.change(|s| {
             if let Who::User(ref name) = who
                 && let Some(u) = s.users.get_mut(name)
@@ -509,12 +666,25 @@ impl Accounts {
                 sha256_hex(&secret),
                 Session {
                     who,
-                    until_ns: now + hours * 3_600 * SECOND_NS,
+                    until_ns: now.saturating_add(hours.saturating_mul(HOUR_NS)),
+                    method,
+                    link_until_ns: if via_link { now + HOUR_NS } else { 0 },
                 },
             );
             Ok(())
         })?;
         Ok(secret)
+    }
+
+    /// End every session belonging to `name`.
+    ///
+    /// # Errors
+    /// Returns a message if it cannot be saved.
+    pub fn end_all_sessions(&self, name: &str) -> Result<(), String> {
+        self.change(|s| {
+            s.drop_sessions_of(name);
+            Ok(())
+        })
     }
 
     /// Note that an answer of the company login was used, so a copy of it lets nobody in.
@@ -543,9 +713,238 @@ impl Accounts {
 
     /// Who a session belongs to, or `None` when it ended.
     pub fn session(&self, secret: &str) -> Option<Who> {
+        self.session_info(secret).map(|info| info.who)
+    }
+
+    /// Details of an active session, or `None` when it ended.
+    pub fn session_info(&self, secret: &str) -> Option<SessionInfo> {
         let state = self.state.read().ok()?;
         let session = state.sessions.get(&sha256_hex(secret))?;
-        (session.until_ns > unix_now_ns()).then(|| session.who.clone())
+        (session.until_ns > unix_now_ns()).then(|| SessionInfo {
+            who: session.who.clone(),
+            method: session.method.clone(),
+            via_link: session.link_until_ns > unix_now_ns(),
+        })
+    }
+
+    /// Whether `name` is an active local account (not a company login).
+    pub fn is_local_user(&self, name: &str) -> bool {
+        self.state.read().is_ok_and(|s| {
+            s.users
+                .get(name)
+                .is_some_and(|u| !u.disabled && u.company_id.is_empty())
+        })
+    }
+
+    /// Whether `name` currently has a password set.
+    pub fn has_password(&self, name: &str) -> bool {
+        self.state.read().is_ok_and(|s| {
+            s.users
+                .get(name)
+                .is_some_and(|u| !u.disabled && !u.password.is_empty())
+        })
+    }
+
+    /// Whether any active local account has at least one passkey.
+    pub fn has_passkeys(&self) -> bool {
+        self.state.read().is_ok_and(|s| {
+            s.users
+                .values()
+                .any(|u| !u.disabled && u.company_id.is_empty() && !u.passkeys.is_empty())
+        })
+    }
+
+    /// Whether `name` has at least one passkey.
+    pub fn user_has_passkey(&self, name: &str) -> bool {
+        self.state.read().is_ok_and(|s| {
+            s.users
+                .get(name)
+                .is_some_and(|u| !u.disabled && !u.passkeys.is_empty())
+        })
+    }
+
+    /// Ensure `name` has a `WebAuthn` user handle and return it with existing credential IDs.
+    ///
+    /// # Errors
+    /// Returns a message if the person cannot add another passkey.
+    pub fn ensure_user_handle(&self, name: &str) -> Result<(Vec<u8>, Vec<String>), String> {
+        let existing = {
+            let state = self.state.read().map_err(|_| POISONED.to_owned())?;
+            let user = state
+                .users
+                .get(name)
+                .ok_or_else(|| "this account is gone".to_owned())?;
+            if user.disabled {
+                return Err("this account is turned off".to_owned());
+            }
+            if !user.company_id.is_empty() {
+                return Err("accounts from a company login cannot add local passkeys".to_owned());
+            }
+            if user.passkeys.len() >= MAX_PASSKEYS_PER_USER {
+                return Err(format!(
+                    "you already have {MAX_PASSKEYS_PER_USER} passkeys. Remove one before adding \
+                     another."
+                ));
+            }
+            let ids: Vec<String> = user
+                .passkeys
+                .iter()
+                .map(|p| p.credential_id.clone())
+                .collect();
+            if user.passkey_handle.is_empty() {
+                None
+            } else {
+                base64url_decode(&user.passkey_handle).map(|h| (h, ids))
+            }
+        };
+        if let Some(ready) = existing {
+            return Ok(ready);
+        }
+        let raw = random_bytes::<32>()?;
+        let encoded = base64url_encode(&raw);
+        let ids = self.change(|s| {
+            let user = s.users.get_mut(name).ok_or("this account is gone")?;
+            if user.passkey_handle.is_empty() {
+                user.passkey_handle = encoded;
+            }
+            Ok(user
+                .passkeys
+                .iter()
+                .map(|p| p.credential_id.clone())
+                .collect())
+        })?;
+        let handle = self
+            .state
+            .read()
+            .map_err(|_| POISONED.to_owned())?
+            .users
+            .get(name)
+            .and_then(|u| base64url_decode(&u.passkey_handle))
+            .ok_or_else(|| "could not read user handle".to_owned())?;
+        Ok((handle, ids))
+    }
+
+    /// Store a verified passkey for `name`. Completes first-start setup if `must_change` was set.
+    ///
+    /// # Errors
+    /// Returns a message if the limit is reached, the credential exists, or saving fails.
+    pub fn add_passkey(&self, name: &str, reg: VerifiedRegistration) -> Result<Passkey, String> {
+        let id = random_id()?;
+        let now = unix_now_ns();
+        self.change(|s| {
+            let duplicate = s.users.values().any(|u| {
+                u.passkeys
+                    .iter()
+                    .any(|p| p.credential_id == reg.credential_id)
+            });
+            if duplicate {
+                return Err("this passkey is already registered".to_owned());
+            }
+            let user = s.users.get_mut(name).ok_or("this account is gone")?;
+            if user.disabled {
+                return Err("this account is turned off".to_owned());
+            }
+            if !user.company_id.is_empty() {
+                return Err("accounts from a company login cannot add local passkeys".to_owned());
+            }
+            if user.passkeys.len() >= MAX_PASSKEYS_PER_USER {
+                return Err(format!(
+                    "you already have {MAX_PASSKEYS_PER_USER} passkeys. Remove one before adding \
+                     another."
+                ));
+            }
+            let passkey = Passkey {
+                id,
+                name: reg.name,
+                credential_id: reg.credential_id,
+                alg: reg.alg,
+                public_key: reg.public_key,
+                sign_count: reg.sign_count,
+                created_ns: now,
+                last_used_ns: 0,
+            };
+            user.passkeys.push(passkey.clone());
+            if user.must_change {
+                user.must_change = false;
+                // Drop Hallow's generated one-time password once a passkey completes setup.
+                user.password.clear();
+                s.drop_links_of(name);
+            }
+            Ok(passkey)
+        })
+    }
+
+    /// Look up an active local user and passkey by `Base64url` credential ID.
+    pub fn find_passkey(&self, credential_id: &str) -> Option<(String, Vec<u8>, Passkey)> {
+        let state = self.state.read().ok()?;
+        for (name, user) in &state.users {
+            if user.disabled || !user.company_id.is_empty() {
+                continue;
+            }
+            if let Some(pk) = user
+                .passkeys
+                .iter()
+                .find(|p| p.credential_id == credential_id)
+            {
+                let handle = base64url_decode(&user.passkey_handle)?;
+                return Some((name.clone(), handle, pk.clone()));
+            }
+        }
+        None
+    }
+
+    /// Update a passkey's counter and last-used time after signature verification.
+    ///
+    /// # Errors
+    /// Returns a message if the counter went backwards or saving fails.
+    pub fn record_passkey_use(
+        &self,
+        name: &str,
+        credential_id: &str,
+        new_count: u32,
+    ) -> Result<(), String> {
+        let now = unix_now_ns();
+        self.change(|s| {
+            let user = s.users.get_mut(name).ok_or("this account is gone")?;
+            if user.disabled || !user.company_id.is_empty() {
+                return Err("this account cannot sign in".to_owned());
+            }
+            let pk = user
+                .passkeys
+                .iter_mut()
+                .find(|p| p.credential_id == credential_id)
+                .ok_or("this passkey is gone")?;
+            verify_counter(pk.sign_count, new_count)?;
+            pk.sign_count = new_count;
+            pk.last_used_ns = now;
+            user.last_seen_ns = now;
+            Ok(())
+        })
+    }
+
+    /// List passkeys for `name`, or `None` if no such user exists.
+    pub fn passkeys_of(&self, name: &str) -> Option<Vec<Passkey>> {
+        let state = self.state.read().ok()?;
+        state.users.get(name).map(|u| u.passkeys.clone())
+    }
+
+    /// Remove one passkey by its short ID. Returns the removed passkey's name.
+    ///
+    /// # Errors
+    /// Returns a message if the user or passkey does not exist or cannot be saved.
+    pub fn remove_passkey(&self, name: &str, passkey_id: &str) -> Result<String, String> {
+        self.change(|s| {
+            let user = s
+                .users
+                .get_mut(name)
+                .ok_or_else(|| format!("{name} has no account"))?;
+            let pos = user
+                .passkeys
+                .iter()
+                .position(|p| p.id == passkey_id)
+                .ok_or("there is no such passkey")?;
+            Ok(user.passkeys.remove(pos).name)
+        })
     }
 
     /// The person with this name and whether they need a new password first.
@@ -616,17 +1015,50 @@ impl Accounts {
         })
     }
 
-    /// Add a person. Returns the first password, shown once.
+    /// Set a password without the one before, for someone who opened a one-time link or only has a
+    /// passkey. Ends all their sessions and links.
+    ///
+    /// # Errors
+    /// Returns a message if the password does not fit the rules or the account is unavailable.
+    pub async fn set_first_password(&self, name: &str, new: &str) -> Result<(), String> {
+        check_password_rules(new)?;
+        let hash = self.hash(new.to_owned()).await?;
+        self.change(|s| {
+            let user = s.users.get_mut(name).ok_or("this account is gone")?;
+            if user.disabled {
+                return Err("this account is turned off".to_owned());
+            }
+            if !user.company_id.is_empty() {
+                return Err(format!(
+                    "{name} signs in with the company login, which decides the password"
+                ));
+            }
+            user.password = hash;
+            user.must_change = false;
+            s.drop_sessions_of(name);
+            s.drop_links_of(name);
+            Ok(())
+        })
+    }
+
+    /// Add a person. Returns `(name, first_password, invite_link_key)`, shown once.
     ///
     /// # Errors
     /// Returns a message if the name is taken or not allowed.
-    pub async fn add_user(&self, new: UserChange) -> Result<(String, String), String> {
+    pub async fn add_user(&self, new: UserChange) -> Result<(String, String, String), String> {
         let name = clean_name(&new.name)?;
         let password = new_password()?;
+        let link_key = new_secret()?;
+        let link_hash = sha256_hex(&link_key);
         let hash = self.hash(password.clone()).await?;
+        let now = unix_now_ns();
         self.change(|s| {
             if s.users.contains_key(&name) {
                 return Err(format!("{name} already has an account"));
+            }
+            s.links.retain(|_, l| l.until_ns > now);
+            if s.links.len() >= MAX_LINKS {
+                return Err("too many unused sign-in links exist right now".to_owned());
             }
             s.users.insert(
                 name.clone(),
@@ -635,13 +1067,20 @@ impl Accounts {
                     groups: clean_groups(new.groups.unwrap_or_default()),
                     password: hash,
                     must_change: true,
-                    created_ns: unix_now_ns(),
+                    created_ns: now,
                     ..User::default()
+                },
+            );
+            s.links.insert(
+                link_hash,
+                SignInLink {
+                    user: name.clone(),
+                    until_ns: now.saturating_add(7 * DAY_NS),
                 },
             );
             Ok(())
         })?;
-        Ok((name, password))
+        Ok((name, password, link_key))
     }
 
     /// Change a person. Returns a new password when one was asked for.
@@ -685,6 +1124,7 @@ impl Accounts {
             }
             if end_sessions {
                 s.drop_sessions_of(&name);
+                s.drop_links_of(&name);
             }
             Ok(())
         })?;
@@ -701,6 +1141,7 @@ impl Accounts {
                 .remove(name)
                 .ok_or_else(|| format!("{name} has no account"))?;
             s.drop_sessions_of(name);
+            s.drop_links_of(name);
             Ok(())
         })
     }
@@ -714,12 +1155,14 @@ impl Accounts {
             let had_admin = s.has_admin();
             let before = s.users.clone();
             let sessions = s.sessions.clone();
+            let links = s.links.clone();
             let done = f(s);
             if done.is_ok() && (!had_admin || s.has_admin()) {
                 return Ok(());
             }
             s.users = before;
             s.sessions = sessions;
+            s.links = links;
             done?;
             Err("someone has to stay admin: make another person admin first".to_owned())
         })
@@ -963,7 +1406,7 @@ mod tests {
     async fn people_can_be_changed_turned_off_and_removed() {
         let accounts = Accounts::open(None).unwrap();
         accounts.set_admin(Some("correct horse battery")).unwrap();
-        let (name, first) = accounts
+        let (name, first, invite_key) = accounts
             .add_user(new_user(
                 "Ana@Example.com",
                 Role::Editor,
@@ -972,6 +1415,7 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(name, "ana@example.com");
+        assert!(!invite_key.is_empty());
         assert!(
             accounts
                 .add_user(new_user("ana@example.com", Role::Viewer, &[]))
@@ -1132,5 +1576,242 @@ mod tests {
         assert!(Accounts::open(Some(path.clone())).is_err());
         assert_eq!(fs::read_to_string(&path).unwrap(), "{\"users\":");
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    #[allow(clippy::too_many_lines)]
+    async fn sign_in_links_work_once_expire_rate_limit_and_stop_when_removed() {
+        let dir = std::env::temp_dir().join(format!("hallow-links-{}", unix_now_ns()));
+        let path = dir.join("accounts.json");
+        let accounts = Accounts::open(Some(path.clone())).unwrap();
+        accounts.set_admin(None).unwrap();
+
+        let key = accounts.add_sign_in_link("admin", 24).unwrap();
+        let saved = fs::read_to_string(&path).unwrap();
+        assert!(!saved.contains(&key), "only the hash is saved");
+        assert!(saved.contains(&sha256_hex(&key)));
+
+        // Works once, fails on second use.
+        assert_eq!(
+            accounts.use_sign_in_link(&key, HERE),
+            Ok(("admin".to_owned(), true))
+        );
+        assert_eq!(
+            accounts.use_sign_in_link(&key, HERE),
+            Err(SignInError::Wrong)
+        );
+
+        // Too late (expired).
+        let late = accounts.add_sign_in_link("admin", 24).unwrap();
+        let late_hash = sha256_hex(&late);
+        if let Some(link) = accounts.state.write().unwrap().links.get_mut(&late_hash) {
+            link.until_ns = 1;
+        }
+        assert_eq!(
+            accounts.use_sign_in_link(&late, HERE),
+            Err(SignInError::Wrong)
+        );
+
+        // Wrong keys count against the same rate limit as wrong passwords.
+        let valid = accounts.add_sign_in_link("admin", 24).unwrap();
+        let guesser = IpAddr::V4(Ipv4Addr::new(10, 0, 0, 8));
+        for _ in 0..FREE_TRIES {
+            assert_eq!(
+                accounts.use_sign_in_link("not-a-valid-key", guesser),
+                Err(SignInError::Wrong)
+            );
+        }
+        assert!(matches!(
+            accounts.use_sign_in_link(&valid, guesser),
+            Err(SignInError::Wait(1..=2))
+        ));
+        let elsewhere = IpAddr::V4(Ipv4Addr::new(10, 0, 0, 9));
+        assert!(accounts.use_sign_in_link(&valid, elsewhere).is_ok());
+
+        // Person removed invalidates their invite link immediately.
+        let (ana, _, invite) = accounts
+            .add_user(new_user("ana@example.com", Role::Viewer, &["*"]))
+            .await
+            .unwrap();
+        accounts.remove_user(&ana).unwrap();
+        assert_eq!(
+            accounts.use_sign_in_link(&invite, elsewhere),
+            Err(SignInError::Wrong)
+        );
+
+        // Company accounts cannot receive local sign-in links.
+        accounts
+            .company_user("sam", "https://idp|1", Role::Viewer, vec!["*".to_owned()])
+            .unwrap();
+        assert!(accounts.add_sign_in_link("sam", 24).is_err());
+
+        // Link written directly to disk (by CLI) is picked up by a running leader and used once.
+        let cli_view = Accounts::open(Some(path)).unwrap();
+        let disk_key = cli_view.add_sign_in_link("admin", 24).unwrap();
+        assert_eq!(
+            accounts.use_sign_in_link(&disk_key, elsewhere),
+            Ok(("admin".to_owned(), true))
+        );
+        assert_eq!(
+            accounts.use_sign_in_link(&disk_key, elsewhere),
+            Err(SignInError::Wrong)
+        );
+
+        // Setting a password via link works without knowing the old password and ends sessions.
+        let sess = accounts
+            .start_session_with(Who::User("admin".to_owned()), 12, "link", true)
+            .unwrap();
+        assert!(accounts.session_info(&sess).unwrap().via_link);
+        accounts
+            .set_first_password("admin", "brand new admin password")
+            .await
+            .unwrap();
+        assert!(accounts.session(&sess).is_none());
+        assert!(
+            accounts
+                .check_password("admin", "brand new admin password", elsewhere)
+                .await
+                .is_ok()
+        );
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn old_accounts_file_stays_readable_and_supports_passkeys() {
+        let dir = std::env::temp_dir().join(format!("hallow-old-accounts-{}", unix_now_ns()));
+        fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("accounts.json");
+        let pw_hash = hash_password("old existing password").unwrap();
+        let cookie = "legacy-session-cookie-secret";
+        let cookie_hash = sha256_hex(cookie);
+        let far_future = unix_now_ns() + DAY_NS;
+        // Exact pre-passkey / pre-links JSON layout.
+        let legacy = json!({
+            "users": {
+                "admin": {
+                    "role": "admin",
+                    "groups": ["*"],
+                    "password": pw_hash,
+                    "company_id": "",
+                    "disabled": false,
+                    "must_change": false,
+                    "created_ns": 1000,
+                    "last_seen_ns": 2000
+                }
+            },
+            "keys": {},
+            "sessions": {
+                cookie_hash: {
+                    "who": { "user": "admin" },
+                    "until_ns": far_future
+                }
+            },
+            "used": {},
+            "open_machines": false
+        });
+        fs::write(&path, legacy.to_string()).unwrap();
+
+        let accounts = Accounts::open(Some(path)).unwrap();
+        assert!(accounts.has_people());
+        assert!(!accounts.has_passkeys());
+        let info = accounts.session_info(cookie).unwrap();
+        assert!(!info.via_link);
+        assert!(info.method.is_empty());
+        assert!(
+            accounts
+                .check_password("admin", "old existing password", HERE)
+                .await
+                .is_ok()
+        );
+        let (handle, existing) = accounts.ensure_user_handle("admin").unwrap();
+        assert_eq!(handle.len(), 32);
+        assert!(existing.is_empty());
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn passkeys_enforce_ten_per_user_uniqueness_counter_and_session_end() {
+        let accounts = Accounts::open(None).unwrap();
+        let first_pw = accounts.set_admin(None).unwrap().unwrap();
+        let (ana, _, _) = accounts
+            .add_user(new_user("ana", Role::Viewer, &["*"]))
+            .await
+            .unwrap();
+        let (handle, _) = accounts.ensure_user_handle("admin").unwrap();
+        assert_eq!(handle.len(), 32);
+
+        // First passkey completes must_change and invalidates the generated first password.
+        let mut ids = Vec::new();
+        for i in 0..MAX_PASSKEYS_PER_USER {
+            let pk = accounts
+                .add_passkey(
+                    "admin",
+                    VerifiedRegistration {
+                        name: format!("Key {i}"),
+                        credential_id: format!("cred-{i}"),
+                        alg: -8,
+                        public_key: base64url_encode(&[1u8; 32]),
+                        sign_count: 1,
+                    },
+                )
+                .unwrap();
+            ids.push(pk.id);
+        }
+        assert!(accounts.has_passkeys());
+        assert!(!accounts.person("admin").unwrap().1);
+        assert!(!accounts.has_password("admin"));
+        assert_eq!(
+            accounts.check_password("admin", &first_pw, HERE).await,
+            Err(SignInError::Wrong)
+        );
+        // 11th passkey is refused.
+        assert!(
+            accounts
+                .add_passkey(
+                    "admin",
+                    VerifiedRegistration {
+                        name: "Eleventh".to_owned(),
+                        credential_id: "cred-10".to_owned(),
+                        alg: -8,
+                        public_key: base64url_encode(&[2u8; 32]),
+                        sign_count: 0,
+                    },
+                )
+                .is_err()
+        );
+        // Duplicate credential ID on another user is refused.
+        accounts.ensure_user_handle(&ana).unwrap();
+        assert!(
+            accounts
+                .add_passkey(
+                    &ana,
+                    VerifiedRegistration {
+                        name: "Dup".to_owned(),
+                        credential_id: "cred-0".to_owned(),
+                        alg: -8,
+                        public_key: base64url_encode(&[1u8; 32]),
+                        sign_count: 0,
+                    },
+                )
+                .is_err()
+        );
+        // Lookup, counter increment, backwards refusal, removal, and sign out everywhere.
+        let (owner, found_handle, _) = accounts.find_passkey("cred-0").unwrap();
+        assert_eq!((owner.as_str(), found_handle), ("admin", handle));
+        accounts.record_passkey_use("admin", "cred-0", 2).unwrap();
+        assert!(accounts.record_passkey_use("admin", "cred-0", 2).is_err());
+        assert!(accounts.record_passkey_use("admin", "cred-0", 1).is_err());
+        assert_eq!(accounts.remove_passkey("admin", &ids[0]).unwrap(), "Key 0");
+        assert!(accounts.remove_passkey("admin", &ids[0]).is_err());
+
+        let s1 = accounts
+            .start_session_with(Who::User("admin".to_owned()), 12, "passkey", false)
+            .unwrap();
+        let s2 = accounts
+            .start_session_with(Who::User("admin".to_owned()), 12, "passkey", false)
+            .unwrap();
+        accounts.end_all_sessions("admin").unwrap();
+        assert!(accounts.session(&s1).is_none());
+        assert!(accounts.session(&s2).is_none());
     }
 }

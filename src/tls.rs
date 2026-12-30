@@ -18,10 +18,15 @@ use hyper_util::client::legacy::{
     connect::{Connected, Connection, HttpConnector},
 };
 use hyper_util::rt::{TokioExecutor, TokioIo, TokioTimer};
+use rustls::client::WebPkiServerVerifier;
+use rustls::client::danger::{HandshakeSignatureValid, ServerCertVerified, ServerCertVerifier};
 use rustls::server::WebPkiClientVerifier;
-use rustls::{AlertDescription, ClientConfig, RootCertStore, ServerConfig};
+use rustls::{
+    AlertDescription, ClientConfig, DigitallySignedStruct, OtherError, RootCertStore, ServerConfig,
+    SignatureScheme,
+};
 use rustls_pki_types::pem::PemObject;
-use rustls_pki_types::{CertificateDer, PrivateKeyDer};
+use rustls_pki_types::{CertificateDer, PrivateKeyDer, ServerName, UnixTime};
 use std::collections::VecDeque;
 use std::fmt;
 use std::future::Future;
@@ -760,6 +765,17 @@ impl hyper::rt::Write for ProxiedStream {
     ) -> Poll<Result<usize, std::io::Error>> {
         Pin::new(&mut self.io).poll_write(cx, buf)
     }
+    // Without these two, hyper copies every body next to its head before it sends it.
+    fn is_write_vectored(&self) -> bool {
+        self.io.is_write_vectored()
+    }
+    fn poll_write_vectored(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        bufs: &[std::io::IoSlice<'_>],
+    ) -> Poll<Result<usize, std::io::Error>> {
+        Pin::new(&mut self.io).poll_write_vectored(cx, bufs)
+    }
     fn poll_flush(
         mut self: Pin<&mut Self>,
         cx: &mut Context<'_>,
@@ -1278,6 +1294,100 @@ pub fn build_server_acceptor(
     Ok(Some(TlsAcceptor::from(Arc::new(server_cfg))))
 }
 
+/// Checks a certificate as usual, or takes exactly the one that someone chose to trust. The server
+/// still has to prove that it has the key.
+#[derive(Debug)]
+struct CertificateCheck {
+    usual: Arc<WebPkiServerVerifier>,
+    trusted: Option<[u8; 32]>,
+}
+
+/// Why a certificate was refused, and which one it was, so that someone can choose to trust it.
+#[derive(Debug)]
+struct RefusedCertificate {
+    why: rustls::Error,
+    sha256: [u8; 32],
+}
+
+impl fmt::Display for RefusedCertificate {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "{} (certificate SHA-256 ", self.why)?;
+        for byte in self.sha256 {
+            write!(f, "{byte:02x}")?;
+        }
+        f.write_str(")")
+    }
+}
+
+impl std::error::Error for RefusedCertificate {}
+
+fn sha256(data: &[u8]) -> [u8; 32] {
+    let mut out = [0; 32];
+    out.copy_from_slice(ring::digest::digest(&ring::digest::SHA256, data).as_ref());
+    out
+}
+
+/// Reads `AB:CD:...`, as openssl shows it, or the same without colons.
+fn parse_sha256(text: &str) -> Option<[u8; 32]> {
+    let digits: Vec<u8> = text
+        .bytes()
+        .filter(|b| *b != b':')
+        .map(|b| {
+            char::from(b)
+                .to_digit(16)
+                .and_then(|d| u8::try_from(d).ok())
+        })
+        .collect::<Option<_>>()?;
+    let bytes: Vec<u8> = digits
+        .chunks(2)
+        .map(|d| (d[0] << 4) | d[d.len() - 1])
+        .collect();
+    (digits.len() == 64).then(|| bytes.try_into().ok())?
+}
+
+impl ServerCertVerifier for CertificateCheck {
+    fn verify_server_cert(
+        &self,
+        end_entity: &CertificateDer<'_>,
+        intermediates: &[CertificateDer<'_>],
+        server_name: &ServerName<'_>,
+        ocsp_response: &[u8],
+        now: UnixTime,
+    ) -> Result<ServerCertVerified, rustls::Error> {
+        let sha256 = sha256(end_entity);
+        if self.trusted == Some(sha256) {
+            return Ok(ServerCertVerified::assertion());
+        }
+        self.usual
+            .verify_server_cert(end_entity, intermediates, server_name, ocsp_response, now)
+            .map_err(|why| {
+                rustls::Error::Other(OtherError(Arc::new(RefusedCertificate { why, sha256 })))
+            })
+    }
+
+    fn verify_tls12_signature(
+        &self,
+        message: &[u8],
+        cert: &CertificateDer<'_>,
+        dss: &DigitallySignedStruct,
+    ) -> Result<HandshakeSignatureValid, rustls::Error> {
+        self.usual.verify_tls12_signature(message, cert, dss)
+    }
+
+    fn verify_tls13_signature(
+        &self,
+        message: &[u8],
+        cert: &CertificateDer<'_>,
+        dss: &DigitallySignedStruct,
+    ) -> Result<HandshakeSignatureValid, rustls::Error> {
+        self.usual.verify_tls13_signature(message, cert, dss)
+    }
+
+    fn supported_verify_schemes(&self) -> Vec<SignatureScheme> {
+        self.usual.supported_verify_schemes()
+    }
+}
+
 /// Build an outbound `rustls::ClientConfig` trusting Mozilla `WebPKI` roots plus any custom CA,
 /// and optionally attaching a client certificate + key for outbound mutual TLS (`mTLS`).
 ///
@@ -1297,10 +1407,23 @@ pub fn build_client_config(cfg: &ClientTlsConfig) -> Result<ClientConfig, TlsErr
         }
     }
 
+    let usual =
+        WebPkiServerVerifier::builder_with_provider(Arc::new(root_store), Arc::clone(&provider))
+            .build()
+            .map_err(|e| TlsError::BuildConfig(e.to_string()))?;
+    let trusted = cfg.trusted_cert_sha256.trim();
+    let trusted = if trusted.is_empty() {
+        None
+    } else {
+        Some(parse_sha256(trusted).ok_or_else(|| {
+            TlsError::BuildConfig("trusted_cert_sha256 needs 64 hex digits".to_owned())
+        })?)
+    };
     let builder = ClientConfig::builder_with_provider(provider)
         .with_safe_default_protocol_versions()
         .map_err(|e| TlsError::BuildConfig(e.to_string()))?
-        .with_root_certificates(root_store);
+        .dangerous()
+        .with_custom_certificate_verifier(Arc::new(CertificateCheck { usual, trusted }));
 
     let client_cfg = if cfg.cert_path.trim().is_empty() {
         builder.with_no_client_auth()
@@ -1725,7 +1848,7 @@ mod tests {
             ca_path: c1.display().to_string(),
             cert_path: c1.display().to_string(),
             key_path: k1.display().to_string(),
-            proxy_url: String::new(),
+            ..ClientTlsConfig::default()
         };
         assert!(build_client_config(&ok_cli).is_ok());
 
@@ -1741,7 +1864,7 @@ mod tests {
             ca_path: c1.display().to_string(),
             cert_path: c1.display().to_string(),
             key_path: k2.display().to_string(),
-            proxy_url: String::new(),
+            ..ClientTlsConfig::default()
         };
         assert!(build_client_config(&bad_cli).is_err());
 
@@ -2082,7 +2205,7 @@ mod tests {
         ));
     }
 
-    async fn read_http_head(stream: &mut TcpStream) -> Vec<u8> {
+    async fn read_http_head(stream: &mut (impl tokio::io::AsyncRead + Unpin)) -> Vec<u8> {
         let mut buf = Vec::with_capacity(512);
         let mut b = [0u8; 1];
         while let Ok(n) = stream.read(&mut b).await {
@@ -2248,6 +2371,61 @@ mod tests {
             }
         });
         (proxy_addr, task)
+    }
+
+    #[tokio::test]
+    async fn one_certificate_can_be_trusted_and_no_other() {
+        // (the name does not fit either, as with servers that make their own)
+        let own_server = async |tag: &str| {
+            let name = vec!["ServerDefaultCert".to_owned()];
+            let (dir, _, acceptor) = write_test_self_signed(tag, name, &[b"http/1.1"]);
+            let _ = fs::remove_dir_all(dir);
+            let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let url = format!(
+                "https://127.0.0.1:{}/",
+                listener.local_addr().unwrap().port()
+            );
+            tokio::spawn(async move {
+                while let Ok((tcp, _)) = listener.accept().await {
+                    let Ok(mut tls) = acceptor.accept(tcp).await else {
+                        continue;
+                    };
+                    let _ = read_http_head(&mut tls).await;
+                    let answer = b"HTTP/1.1 200 OK\r\ncontent-length: 0\r\n\r\n";
+                    let _ = tls.write_all(answer).await;
+                }
+            });
+            url.parse::<Uri>().unwrap()
+        };
+        let get = async |url: &Uri, trusted: &str| {
+            let cfg = ClientTlsConfig {
+                proxy_url: "none".to_owned(),
+                trusted_cert_sha256: trusted.to_owned(),
+                ..ClientTlsConfig::default()
+            };
+            let client = build_http_client(&cfg, false).unwrap();
+            let answer = client.get(url.clone()).await;
+            answer.map(|r| r.status()).map_err(|e| full_error(&e))
+        };
+        let (mine, other) = (own_server("pin-a").await, own_server("pin-b").await);
+        let refused = get(&mine, "").await.unwrap_err();
+        assert!(refused.contains("invalid peer certificate"), "{refused}");
+        let sha256 = refused.split("certificate SHA-256 ").nth(1).unwrap();
+        let sha256 = sha256.trim_end_matches(')');
+        assert_eq!(get(&mine, sha256).await, Ok(StatusCode::OK));
+        assert!(get(&other, sha256).await.is_err());
+
+        // The way that openssl shows it
+        let bytes: Vec<&str> = (0..32).map(|i| &sha256[2 * i..2 * i + 2]).collect();
+        let shown = bytes.join(":").to_uppercase();
+        assert_eq!(get(&mine, &shown).await, Ok(StatusCode::OK));
+        for wrong in ["ab", "zz", &sha256[1..], &format!("{sha256}00")] {
+            let cfg = ClientTlsConfig {
+                trusted_cert_sha256: wrong.to_owned(),
+                ..ClientTlsConfig::default()
+            };
+            assert!(build_client_config(&cfg).is_err(), "{wrong}");
+        }
     }
 
     #[tokio::test]

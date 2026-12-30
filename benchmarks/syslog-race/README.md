@@ -12,7 +12,7 @@ python3 race.py hallow=/usr/local/bin/hallow vector=/usr/bin/vector fluent-bit=/
 - Hallow also parses each message into fields. The other three pass it on as text.
 - Fluent Bit masks with a small Lua script. It runs two inputs on one port, which was its fastest setup here.
 - At 1 KB and 3 KB Fluent Bit pauses its input when its buffer is full, and messages are lost. At 3 KB we also tried its input without threads, and buffers from 64 MB to 1 GB.
-- The numbers in the main README are the middle of three rounds of 60 seconds.
+- The numbers in the main README are the middle of three rounds of 60 seconds. Those of larger messages are from `python3 race.py hallow=PATH vector=PATH --sizes 1024,8192,16384,65536`. A day has 86,400 seconds and a terabyte 10^12 bytes.
 
 ## Terabytes a day
 

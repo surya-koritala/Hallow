@@ -15,8 +15,10 @@ pub mod history;
 pub(crate) mod machines;
 pub mod oidc;
 pub mod opamp;
+pub mod passkeys;
 pub(crate) mod prices;
 pub mod saml;
+mod savings;
 pub mod signin;
 pub mod upgrades;
 

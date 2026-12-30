@@ -2,11 +2,17 @@
 //! upgrade, two leaders with one failing, and a company login server.
 
 #![cfg(feature = "enterprise")]
-#![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
+#![allow(
+    clippy::decimal_bitwise_operands,
+    clippy::similar_names,
+    clippy::unwrap_used,
+    clippy::expect_used,
+    clippy::panic
+)]
 
 use bytes::Bytes;
 use hallow::config::ClientTlsConfig;
-use hallow::control::{base64url_encode, percent_decode};
+use hallow::control::{base64url_decode, base64url_encode, percent_decode};
 use hallow::enterprise::auth::{AuthConfig, Role, TokenRule};
 use hallow::enterprise::fleet::{LeaderConfig, RunningLeader, start_leader};
 use hallow::enterprise::ha::LeaderHaConfig;
@@ -22,7 +28,10 @@ use hyper_util::rt::{TokioExecutor, TokioIo};
 use hyper_util::server::conn::auto::Builder as AutoServerBuilder;
 use ring::digest;
 use ring::rand::SystemRandom;
-use ring::signature::{ECDSA_P256_SHA256_FIXED_SIGNING, EcdsaKeyPair, KeyPair};
+use ring::signature::{
+    ECDSA_P256_SHA256_ASN1_SIGNING, ECDSA_P256_SHA256_FIXED_SIGNING, EcdsaKeyPair, Ed25519KeyPair,
+    KeyPair,
+};
 use samael::prelude::*;
 use serde_json::{Value, json};
 use std::collections::HashMap;
@@ -1167,4 +1176,432 @@ async fn company_login_with_saml() {
         assert_eq!(who.status, StatusCode::UNAUTHORIZED);
     }
     leader.shutdown().await;
+}
+
+fn cbor_head(out: &mut Vec<u8>, major: u8, n: u64) {
+    let m = major << 5;
+    if n <= 23 {
+        out.push(m | u8::try_from(n).unwrap());
+    } else if n <= 0xff {
+        out.push(m | 24);
+        out.push(u8::try_from(n).unwrap());
+    } else {
+        out.push(m | 25);
+        out.extend_from_slice(&u16::try_from(n).unwrap().to_be_bytes());
+    }
+}
+
+fn cbor_int(out: &mut Vec<u8>, v: i64) {
+    if v >= 0 {
+        cbor_head(out, 0, u64::try_from(v).unwrap());
+    } else {
+        cbor_head(out, 1, u64::try_from(-1 - v).unwrap());
+    }
+}
+
+fn cbor_bytes(out: &mut Vec<u8>, b: &[u8]) {
+    cbor_head(out, 2, u64::try_from(b.len()).unwrap());
+    out.extend_from_slice(b);
+}
+
+fn cbor_text(out: &mut Vec<u8>, s: &str) {
+    cbor_head(out, 3, u64::try_from(s.len()).unwrap());
+    out.extend_from_slice(s.as_bytes());
+}
+
+fn make_attestation(rp_id: &str, cred_id: &[u8], cose_key: &[u8], sign_count: u32) -> Vec<u8> {
+    let mut auth = Vec::new();
+    auth.extend_from_slice(digest::digest(&digest::SHA256, rp_id.as_bytes()).as_ref());
+    auth.push(0x01 | 0x04 | 0x40); // UP | UV | AT
+    auth.extend_from_slice(&sign_count.to_be_bytes());
+    auth.extend_from_slice(&[0u8; 16]);
+    auth.extend_from_slice(&u16::try_from(cred_id.len()).unwrap().to_be_bytes());
+    auth.extend_from_slice(cred_id);
+    auth.extend_from_slice(cose_key);
+    let mut att = Vec::new();
+    cbor_head(&mut att, 5, 3);
+    cbor_text(&mut att, "fmt");
+    cbor_text(&mut att, "none");
+    cbor_text(&mut att, "attStmt");
+    cbor_head(&mut att, 5, 0);
+    cbor_text(&mut att, "authData");
+    cbor_bytes(&mut att, &auth);
+    att
+}
+
+fn cose_ec2_es256(point: &[u8]) -> Vec<u8> {
+    let mut out = Vec::new();
+    cbor_head(&mut out, 5, 5);
+    cbor_int(&mut out, 1);
+    cbor_int(&mut out, 2);
+    cbor_int(&mut out, 3);
+    cbor_int(&mut out, -7);
+    cbor_int(&mut out, -1);
+    cbor_int(&mut out, 1);
+    cbor_int(&mut out, -2);
+    cbor_bytes(&mut out, &point[1..33]);
+    cbor_int(&mut out, -3);
+    cbor_bytes(&mut out, &point[33..65]);
+    out
+}
+
+fn cose_okp_ed25519(pub_key: &[u8]) -> Vec<u8> {
+    let mut out = Vec::new();
+    cbor_head(&mut out, 5, 4);
+    cbor_int(&mut out, 1);
+    cbor_int(&mut out, 1);
+    cbor_int(&mut out, 3);
+    cbor_int(&mut out, -8);
+    cbor_int(&mut out, -1);
+    cbor_int(&mut out, 6);
+    cbor_int(&mut out, -2);
+    cbor_bytes(&mut out, pub_key);
+    out
+}
+
+fn first_link_key(leader: &RunningLeader) -> String {
+    let text = leader.first_admin.as_deref().unwrap();
+    text.split("/#/start/")
+        .nth(1)
+        .unwrap()
+        .split_whitespace()
+        .next()
+        .unwrap()
+        .to_owned()
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[allow(clippy::too_many_lines)]
+async fn one_time_links_invites_and_passkeys_end_to_end() {
+    let dir = temp_dir("passkeys");
+    let mut cfg = config(&dir);
+    cfg.auth.public_url = "https://hallow.example.com".to_owned();
+    let leader = start_leader(cfg).await.unwrap();
+
+    // First start prints a one-time link alongside the password.
+    let printed = leader.first_admin.as_deref().unwrap();
+    assert!(
+        printed.contains("Open https://hallow.example.com/#/start/")
+            && printed.contains("It works once, for 24 hours."),
+        "{printed}"
+    );
+    let link_key = first_link_key(&leader);
+    let printed_pw = first_password(&leader);
+
+    let mut admin = Caller::new(leader.addr);
+    let opts = admin.get("/api/v1/auth/options").await.body;
+    assert_eq!(opts["passkeys"], json!(false));
+
+    // Redeem the one-time link once; second attempt fails.
+    let used = admin
+        .post("/api/v1/auth/login", json!({"link": link_key}))
+        .await;
+    assert_eq!(used.status, StatusCode::OK, "{}", used.body);
+    assert_eq!(used.body["must_change"], json!(true));
+    assert_eq!(used.body["via_link"], json!(true));
+    let replay = Caller::new(leader.addr)
+        .post("/api/v1/auth/login", json!({"link": link_key}))
+        .await;
+    assert_eq!(replay.status, StatusCode::UNAUTHORIZED);
+
+    // Register a real ES256 passkey while must_change is true -> completes setup and clears the
+    // printed one-time password.
+    let rng = SystemRandom::new();
+    let ec_pkcs8 = EcdsaKeyPair::generate_pkcs8(&ECDSA_P256_SHA256_ASN1_SIGNING, &rng).unwrap();
+    let ec_pair =
+        EcdsaKeyPair::from_pkcs8(&ECDSA_P256_SHA256_ASN1_SIGNING, ec_pkcs8.as_ref(), &rng).unwrap();
+    let start_reg = admin
+        .post("/api/v1/auth/passkeys/register/start", Value::Null)
+        .await;
+    assert_eq!(start_reg.status, StatusCode::OK, "{}", start_reg.body);
+    let admin_handle = start_reg.body["user"]["id"].as_str().unwrap().to_owned();
+    let reg_ch = start_reg.body["challenge"].as_str().unwrap();
+    let admin_cred = b"admin-es256-cred";
+    let reg_cd = json!({
+        "type": "webauthn.create",
+        "challenge": reg_ch,
+        "origin": "https://hallow.example.com",
+        "crossOrigin": false,
+    })
+    .to_string();
+    let att = make_attestation(
+        "hallow.example.com",
+        admin_cred,
+        &cose_ec2_es256(ec_pair.public_key().as_ref()),
+        1,
+    );
+    let fin_reg = admin
+        .post(
+            "/api/v1/auth/passkeys/register/finish",
+            json!({
+                "name": "Admin Mac",
+                "id": base64url_encode(admin_cred),
+                "clientDataJSON": base64url_encode(reg_cd.as_bytes()),
+                "attestationObject": base64url_encode(&att),
+            }),
+        )
+        .await;
+    assert_eq!(fin_reg.status, StatusCode::CREATED, "{}", fin_reg.body);
+    let admin_pk_id = fin_reg.body["id"].as_str().unwrap().to_owned();
+    assert_eq!(admin.get("/api/v1/groups").await.status, StatusCode::OK);
+    // Printed one-time password no longer works after passkey setup.
+    let stale_pw = Caller::new(leader.addr).sign_in("admin", &printed_pw).await;
+    assert_eq!(stale_pw.status, StatusCode::UNAUTHORIZED);
+
+    // Sign in from a fresh browser without typing a name (discoverable credential).
+    let mut fresh = Caller::new(leader.addr);
+    assert_eq!(
+        fresh.get("/api/v1/auth/options").await.body["passkeys"],
+        json!(true)
+    );
+    let login_start = fresh
+        .post("/api/v1/auth/passkeys/login/start", Value::Null)
+        .await;
+    assert_eq!(login_start.status, StatusCode::OK, "{}", login_start.body);
+    assert_eq!(login_start.body["allowCredentials"], json!([]));
+    let login_ch = login_start.body["challenge"].as_str().unwrap();
+    let login_cd = json!({
+        "type": "webauthn.get",
+        "challenge": login_ch,
+        "origin": "https://hallow.example.com",
+        "crossOrigin": false,
+    })
+    .to_string();
+    let mut auth_data = Vec::new();
+    auth_data.extend_from_slice(digest::digest(&digest::SHA256, b"hallow.example.com").as_ref());
+    auth_data.push(0x01 | 0x04);
+    auth_data.extend_from_slice(&2u32.to_be_bytes());
+    let mut signed = auth_data.clone();
+    signed.extend_from_slice(digest::digest(&digest::SHA256, login_cd.as_bytes()).as_ref());
+    let sig = ec_pair.sign(&rng, &signed).unwrap();
+    let login_fin = fresh
+        .post(
+            "/api/v1/auth/passkeys/login/finish",
+            json!({
+                "id": base64url_encode(admin_cred),
+                "clientDataJSON": base64url_encode(login_cd.as_bytes()),
+                "authenticatorData": base64url_encode(&auth_data),
+                "signature": base64url_encode(sig.as_ref()),
+                "userHandle": admin_handle,
+            }),
+        )
+        .await;
+    assert_eq!(login_fin.status, StatusCode::OK, "{}", login_fin.body);
+    let who = fresh.get("/api/v1/whoami").await.body;
+    assert_eq!(who["subject"], json!("admin"));
+    assert_eq!(who["auth_method"], json!("passkey"));
+
+    // Invite a person: returns both a 7-day link and a password.
+    let invited = admin
+        .post(
+            "/api/v1/users",
+            json!({"name": "ana@example.com", "role": "viewer", "groups": ["*"]}),
+        )
+        .await;
+    assert_eq!(invited.status, StatusCode::CREATED, "{}", invited.body);
+    let invite_url = invited.body["link"].as_str().unwrap();
+    assert!(invite_url.starts_with("https://hallow.example.com/#/start/"));
+    let invite_key = invite_url.split("/#/start/").nth(1).unwrap();
+    assert!(invited.body["password"].as_str().is_some());
+
+    // Ana uses her invite link, sets a password without entering the old one, and adds an Ed25519
+    // passkey.
+    let mut ana = Caller::new(leader.addr);
+    let ana_in = ana
+        .post("/api/v1/auth/login", json!({"link": invite_key}))
+        .await;
+    assert_eq!(ana_in.status, StatusCode::OK);
+    let set_pw = ana
+        .post(
+            "/api/v1/auth/password",
+            json!({"new": "ana chosen strong password"}),
+        )
+        .await;
+    assert_eq!(set_pw.status, StatusCode::OK, "{}", set_pw.body);
+
+    let ed_pkcs8 = Ed25519KeyPair::generate_pkcs8(&rng).unwrap();
+    let ed_pair = Ed25519KeyPair::from_pkcs8(ed_pkcs8.as_ref()).unwrap();
+    let ana_reg_start = ana
+        .post("/api/v1/auth/passkeys/register/start", Value::Null)
+        .await;
+    assert_eq!(ana_reg_start.status, StatusCode::OK);
+    let ana_handle = ana_reg_start.body["user"]["id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    assert_eq!(base64url_decode(&ana_handle).unwrap().len(), 32);
+    let ana_cred = b"ana-ed25519-cred";
+    let ana_cd = json!({
+        "type": "webauthn.create",
+        "challenge": ana_reg_start.body["challenge"],
+        "origin": "https://hallow.example.com",
+        "crossOrigin": false,
+    })
+    .to_string();
+    let ana_att = make_attestation(
+        "hallow.example.com",
+        ana_cred,
+        &cose_okp_ed25519(ed_pair.public_key().as_ref()),
+        0,
+    );
+    let ana_reg_fin = ana
+        .post(
+            "/api/v1/auth/passkeys/register/finish",
+            json!({
+                "name": "Ana Phone",
+                "id": base64url_encode(ana_cred),
+                "clientDataJSON": base64url_encode(ana_cd.as_bytes()),
+                "attestationObject": base64url_encode(&ana_att),
+            }),
+        )
+        .await;
+    assert_eq!(ana_reg_fin.status, StatusCode::CREATED);
+    let ana_pk_id = ana_reg_fin.body["id"].as_str().unwrap().to_owned();
+
+    // Non-admin cannot remove admin's passkey, but admin can remove Ana's, and Ana can remove hers.
+    let forbid = ana
+        .ask(
+            Method::DELETE,
+            &format!("/api/v1/auth/passkeys?id={admin_pk_id}&name=admin"),
+            Value::Null,
+        )
+        .await;
+    assert_eq!(forbid.status, StatusCode::FORBIDDEN);
+    let ana_pks = ana.get("/api/v1/auth/passkeys").await.body;
+    assert_eq!(ana_pks["passkeys"].as_array().unwrap().len(), 1);
+
+    // Sign Ana in on a second browser, then "sign out everywhere" ends both sessions.
+    let mut ana2 = Caller::new(leader.addr);
+    let ana2_in = ana2
+        .sign_in("ana@example.com", "ana chosen strong password")
+        .await;
+    assert_eq!(ana2_in.status, StatusCode::OK);
+    let out_all = ana
+        .post("/api/v1/auth/logout?everywhere=1", Value::Null)
+        .await;
+    assert_eq!(out_all.status, StatusCode::OK);
+    assert_eq!(
+        ana2.get("/api/v1/whoami").await.status,
+        StatusCode::UNAUTHORIZED
+    );
+
+    // Admin makes a recovery link for Ana via POST /api/v1/users/link and removes Ana's passkey.
+    let recovery = admin
+        .post("/api/v1/users/link", json!({"name": "ana@example.com"}))
+        .await;
+    assert_eq!(recovery.status, StatusCode::CREATED, "{}", recovery.body);
+    let rec_key = recovery.body["link"]
+        .as_str()
+        .unwrap()
+        .split("/#/start/")
+        .nth(1)
+        .unwrap();
+    let rec_in = ana2
+        .post("/api/v1/auth/login", json!({"link": rec_key}))
+        .await;
+    assert_eq!(rec_in.status, StatusCode::OK);
+    let del_by_admin = admin
+        .ask(
+            Method::DELETE,
+            &format!("/api/v1/auth/passkeys?id={ana_pk_id}&name=ana%40example.com"),
+            Value::Null,
+        )
+        .await;
+    assert_eq!(del_by_admin.status, StatusCode::OK, "{}", del_by_admin.body);
+
+    // Removing Ana ends her active session.
+    let del_ana = admin
+        .ask(
+            Method::DELETE,
+            "/api/v1/users?name=ana%40example.com",
+            Value::Null,
+        )
+        .await;
+    assert_eq!(del_ana.status, StatusCode::OK);
+    assert_eq!(
+        ana2.get("/api/v1/whoami").await.status,
+        StatusCode::UNAUTHORIZED
+    );
+
+    // Setting a new password for admin ends the active passkey session (`fresh`).
+    let new_pw = admin
+        .post(
+            "/api/v1/auth/password",
+            json!({"new": "admin fresh long password"}),
+        )
+        .await;
+    assert_eq!(new_pw.status, StatusCode::OK, "{}", new_pw.body);
+    assert_eq!(
+        fresh.get("/api/v1/whoami").await.status,
+        StatusCode::UNAUTHORIZED
+    );
+
+    // Admin removes own passkey.
+    let del_own = admin
+        .ask(
+            Method::DELETE,
+            &format!("/api/v1/auth/passkeys?id={admin_pk_id}"),
+            Value::Null,
+        )
+        .await;
+    assert_eq!(del_own.status, StatusCode::OK, "{}", del_own.body);
+    assert_eq!(
+        admin.get("/api/v1/auth/options").await.body["passkeys"],
+        json!(false)
+    );
+
+    // Wrong keys hit the rate limit (429 Too Many Requests).
+    let mut guesser = Caller::new(leader.addr);
+    for _ in 0..5 {
+        let wrong = guesser
+            .post("/api/v1/auth/login", json!({"link": "wrong-key"}))
+            .await;
+        assert_eq!(wrong.status, StatusCode::UNAUTHORIZED);
+    }
+    let throttled = guesser
+        .post("/api/v1/auth/login", json!({"link": "wrong-key"}))
+        .await;
+    assert_eq!(throttled.status, StatusCode::TOO_MANY_REQUESTS);
+
+    leader.shutdown().await;
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn google_and_microsoft_issuers_show_standard_button_labels() {
+    for (issuer, expected) in [
+        ("https://accounts.google.com", "Continue with Google"),
+        (
+            "https://login.microsoftonline.com/common/v2.0",
+            "Continue with Microsoft",
+        ),
+        (
+            "https://sts.windows.net/00000000-0000-0000-0000-000000000000/",
+            "Continue with Microsoft",
+        ),
+    ] {
+        let mut cfg = LeaderConfig {
+            bind_addr: LOCAL,
+            ..LeaderConfig::default()
+        };
+        cfg.auth.public_url = "https://hallow.example.com".to_owned();
+        cfg.auth.oidc = OidcConfig {
+            issuer: issuer.to_owned(),
+            client_id: "hallow".to_owned(),
+            roles: vec![CompanyRole {
+                value: "*".to_owned(),
+                role: Role::Viewer,
+                ..CompanyRole::default()
+            }],
+            ..OidcConfig::default()
+        };
+        let leader = start_leader(cfg).await.unwrap();
+        let mut browser = Caller::new(leader.addr);
+        let options = browser.get("/api/v1/auth/options").await.body;
+        assert_eq!(
+            options["company"],
+            json!([{"name": expected, "path": "/api/v1/auth/oidc/login"}])
+        );
+        leader.shutdown().await;
+    }
 }

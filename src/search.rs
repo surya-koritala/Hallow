@@ -17,7 +17,8 @@ use crate::search_index::{BODY_TOKEN_FILTER_META_KEY, BodyTokenFilter, RegexNeed
 use crate::sources::mini_json;
 use crate::wire::{read_fixed64, read_len_delimited, read_tag, read_varint, skip_field};
 use crate::word_index::{
-    CHUNK_ROWS, Phrase, WORD_INDEX_META_KEY, WordIndexLayout, service_key, trace_id_key,
+    CHUNK_ROWS, Phrase, WORD_INDEX_META_KEY, WORD_INDEX_META_KEY_V2, WordIndexLayout,
+    WordIndexVersion, service_key, trace_id_key,
 };
 use arrow_array::cast::AsArray;
 use arrow_array::types::{Int32Type, TimestampNanosecondType};
@@ -2224,6 +2225,7 @@ struct CompiledSearchFilter {
     phrases: Vec<Phrase>,
     required_body_literals: Vec<String>,
     required_words: Vec<u64>,
+    required_words_v2: Vec<u64>,
     group_by: GroupBy,
     limit: usize,
     offset: usize,
@@ -2245,10 +2247,12 @@ impl CompiledSearchFilter {
         let group_by = GroupBy::parse(&req.group_by)?;
         let mut required_body_literals = Vec::new();
         let mut required_words = Vec::new();
+        let mut required_words_v2 = Vec::new();
         let mut need = |pattern: &str| {
-            let needs = RegexNeeds::of(pattern);
+            let (needs, words_v2) = RegexNeeds::of_with_v2(pattern);
             required_body_literals.extend(needs.literals);
             required_words.extend(needs.words);
+            required_words_v2.extend(words_v2);
         };
         let regex = if req.body_regex.is_empty() {
             None
@@ -2278,11 +2282,14 @@ impl CompiledSearchFilter {
         let phrases: Vec<Phrase> = words.filter_map(|w| Phrase::new(w)).collect();
         for phrase in &phrases {
             required_words.extend(phrase.words());
+            required_words_v2.extend(phrase.words_v2());
         }
         required_body_literals.sort();
         required_body_literals.dedup();
         required_words.sort_unstable();
         required_words.dedup();
+        required_words_v2.sort_unstable();
+        required_words_v2.dedup();
         let service = pipe
             .filter
             .service
@@ -2320,6 +2327,7 @@ impl CompiledSearchFilter {
             phrases,
             required_body_literals,
             required_words,
+            required_words_v2,
             group_by,
             limit,
             offset: req.offset,
@@ -4084,10 +4092,17 @@ fn file_pruned_by_body_token_filter(
 }
 
 /// The keys of the word index that every matching row has.
-fn needed_keys(filter: &CompiledSearchFilter, kind: ParquetSchemaKind) -> Vec<u64> {
+fn needed_keys(
+    filter: &CompiledSearchFilter,
+    kind: ParquetSchemaKind,
+    version: WordIndexVersion,
+) -> Vec<u64> {
     let mut keys = Vec::new();
     if kind != ParquetSchemaKind::Metrics {
-        keys.extend(&filter.required_words);
+        match version {
+            WordIndexVersion::V1 => keys.extend(&filter.required_words),
+            WordIndexVersion::V2 => keys.extend(&filter.required_words_v2),
+        }
         keys.extend(filter.exact_trace_id_bytes.and_then(|id| trace_id_key(&id)));
     }
     if !filter.service.is_empty() && !filter.service.contains(['*', '?']) {
@@ -4103,12 +4118,20 @@ async fn rows_by_word_index(
     file: &mut ParquetFile,
     schema_kind: ParquetSchemaKind,
 ) -> Option<Vec<usize>> {
-    let keys = needed_keys(&ctx.filter, schema_kind);
-    if keys.is_empty() || file.meta.num_row_groups() != 1 {
+    if file.meta.num_row_groups() != 1 {
+        return None;
+    }
+    let (version, raw) = if let Some(raw) = kv_meta_str(&file.meta, WORD_INDEX_META_KEY_V2) {
+        (WordIndexVersion::V2, raw)
+    } else {
+        let raw = kv_meta_str(&file.meta, WORD_INDEX_META_KEY)?;
+        (WordIndexVersion::V1, raw)
+    };
+    let keys = needed_keys(&ctx.filter, schema_kind, version);
+    if keys.is_empty() {
         return None;
     }
     let rows = file.row_group_rows(0);
-    let raw = kv_meta_str(&file.meta, WORD_INDEX_META_KEY)?;
     let index = WordIndexLayout::from_meta(raw, rows, file.size)?;
     let ranges: Vec<Range<u64>> = keys.iter().map(|&key| index.range(key)).collect();
     file.fetch(ctx, ranges.clone()).await.ok()?;
@@ -11634,5 +11657,113 @@ mod tests {
 
         let _ = std::fs::remove_dir_all(&dir);
         let _ = std::fs::remove_dir_all(&cache_dir);
+    }
+
+    #[tokio::test]
+    #[allow(clippy::too_many_lines)]
+    async fn v1_and_v2_word_indexed_files_return_identical_search_results_and_prune_pages() {
+        let dir = fresh_temp_dir("v1-v2-word-index-parity");
+        let base_ns: u64 = 1_736_935_200_000_000_000;
+        let rows = CHUNK_ROWS * 2 + 17;
+
+        let mut batcher = LogArrowBatcher::new(rows, 1 << 28, Duration::from_hours(1));
+        for row in 0..rows {
+            let body = if row == CHUNK_ROWS + 5 {
+                "firewall_alert Kestrel_V1V2_Marker caf\u{00e9} src=10.1.2.3"
+            } else {
+                "routine firewall traffic status=200"
+            };
+            batcher.push_log(
+                &crate::wire::LogRecordView {
+                    time_unix_nano: base_ns + row as u64 * 1_000_000,
+                    observed_time_unix_nano: base_ns + row as u64 * 1_000_000,
+                    severity_number: 9,
+                    severity_text: b"INFO",
+                    service_name: b"edge-fw",
+                    body: body.as_bytes(),
+                    trace_id: b"",
+                    span_id: b"",
+                    raw_resource: b"",
+                    raw_scope: b"",
+                    raw_log_record: b"",
+                    raw_attributes: b"",
+                },
+                Instant::now(),
+            );
+        }
+        let batch = batcher.finish_batch(base_ns).unwrap().unwrap().batch;
+
+        // Write a new v2-indexed file via encode_parquet_zstd.
+        let v2_bytes = crate::cold::encode_parquet_zstd(&batch, 1).unwrap();
+        let v2_dir = dir.join("v2/logs");
+        std::fs::create_dir_all(&v2_dir).unwrap();
+        std::fs::write(v2_dir.join("new.parquet"), &v2_bytes).unwrap();
+
+        // Write an old v1-indexed file using WordIndexBuilder::default() + WORD_INDEX_META_KEY.
+        let mut v1_words = crate::word_index::WordIndexBuilder::default();
+        let body_col = batch.column_by_name("body").unwrap().as_string::<i32>();
+        for r in 0..rows {
+            v1_words.next_row();
+            v1_words.add_key(service_key(b"edge-fw"));
+            v1_words.add_text(body_col.value(r).as_bytes());
+        }
+        let (v1_idx, mut v1_layout) = v1_words.finish().unwrap();
+        let mut v1_buf = Vec::new();
+        let props = WriterProperties::builder()
+            .set_compression(PqCompression::ZSTD(
+                parquet::basic::ZstdLevel::try_new(1).unwrap(),
+            ))
+            .set_statistics_enabled(parquet::file::properties::EnabledStatistics::Page)
+            .set_data_page_row_count_limit(CHUNK_ROWS)
+            .set_max_row_group_row_count(Some(rows))
+            .build();
+        let mut writer = ArrowWriter::try_new(&mut v1_buf, batch.schema(), Some(props)).unwrap();
+        writer.write(&batch).unwrap();
+        writer.flush().unwrap();
+        v1_layout.offset = writer.bytes_written() as u64;
+        writer.write_all(&v1_idx).unwrap();
+        writer.append_key_value_metadata(parquet::file::metadata::KeyValue::new(
+            WORD_INDEX_META_KEY.to_owned(),
+            v1_layout.to_meta(),
+        ));
+        writer.close().unwrap();
+        let v1_dir = dir.join("v1/logs");
+        std::fs::create_dir_all(&v1_dir).unwrap();
+        std::fs::write(v1_dir.join("old.parquet"), &v1_buf).unwrap();
+
+        for (label, sub) in [("v1", dir.join("v1")), ("v2", dir.join("v2"))] {
+            let src = format!("file://{}", sub.display());
+            for (word, regex) in [
+                ("kestrel_v1v2_marker", ""),
+                ("", r"\bKestrel_V1V2_Marker\b"),
+            ] {
+                let req = SearchRequest {
+                    source: src.clone(),
+                    signal: "logs".to_owned(),
+                    word: word.to_owned(),
+                    body_regex: regex.to_owned(),
+                    ..Default::default()
+                };
+                let (rep, _) = assert_parity_with_sequential_ref(&req).await;
+                assert_eq!(rep.rows_matched, 1, "{label} word={word} regex={regex}");
+                assert!(
+                    rep.rows_scanned <= CHUNK_ROWS as u64,
+                    "{label} scanned {} rows (expected <= {CHUNK_ROWS})",
+                    rep.rows_scanned
+                );
+            }
+            let absent = assert_parity_with_sequential_ref(&SearchRequest {
+                source: src,
+                signal: "logs".to_owned(),
+                word: "never_present_token".to_owned(),
+                ..Default::default()
+            })
+            .await
+            .0;
+            assert_eq!(absent.rows_matched, 0, "{label}");
+            assert_eq!(absent.rows_scanned, 0, "{label}");
+        }
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

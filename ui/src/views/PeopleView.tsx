@@ -4,6 +4,7 @@ import {
   fmtAgoNs,
   fmtDateTimeNs,
   type AccessKey,
+  type PasskeyInfo,
   type Person,
   type Role,
   type WorkerGroup,
@@ -16,7 +17,25 @@ import { ROLES, roleTitle, whoami } from '../session';
 const groupText = (groups: string[]) => (groups.includes('*') ? 'All groups' : groups.join(', '));
 
 type Editing = { kind: 'person'; person: Person | null } | { kind: 'key' };
-type Secret = { title: string; text: string; secret: string; settings?: string };
+type Secret = {
+  title: string;
+  text: string;
+  secretLabel?: string;
+  secret: string;
+  copyLabel?: string;
+  secondaryLabel?: string;
+  secondary?: string;
+  secondaryCopyLabel?: string;
+  settings?: string;
+};
+
+function signInSummary(p: Person): string {
+  if (p.company) return 'Company login';
+  const count = p.passkeys?.length ?? 0;
+  const pk = count === 1 ? '1 passkey' : count > 1 ? `${count} passkeys` : '';
+  const pw = p.has_password === false ? '' : 'Password';
+  return [pk, pw].filter(Boolean).join(', ') || 'No sign-in set';
+}
 
 /** Admins: who can sign in, and which machines and scripts may connect. */
 export default function PeopleView(props: {
@@ -28,6 +47,7 @@ export default function PeopleView(props: {
   const [groups, setGroups] = createSignal<string[]>([]);
   const [editing, setEditing] = createSignal<Editing | null>(null);
   const [secret, setSecret] = createSignal<Secret | null>(null);
+  const [managingPasskeys, setManagingPasskeys] = createSignal<Person | null>(null);
   const [busy, setBusy] = createSignal(false);
   const [error, setError] = createSignal('');
 
@@ -39,6 +59,7 @@ export default function PeopleView(props: {
 
   let editRef: HTMLDialogElement | undefined;
   let secretRef: HTMLDialogElement | undefined;
+  let passkeysRef: HTMLDialogElement | undefined;
 
   async function load(quietly = false) {
     try {
@@ -48,6 +69,10 @@ export default function PeopleView(props: {
         apiFetch<{ groups: WorkerGroup[] }>('/api/v1/groups'),
       ]);
       setPeople(p.users);
+      const shown = managingPasskeys();
+      if (shown) {
+        setManagingPasskeys(p.users.find((u) => u.name === shown.name) ?? null);
+      }
       setKeys(k.keys.sort((a, b) => a.name.localeCompare(b.name)));
       setKeyNeeded(k.machines_need_key);
       setGroups(g.groups.map((x) => x.name));
@@ -118,11 +143,14 @@ export default function PeopleView(props: {
         });
         props.onNotify(`Saved ${now.person.name}`);
       } else {
-        const made = await apiFetch<{ name: string; password: string }>('/api/v1/users', {
-          method: 'POST',
-          body: JSON.stringify({ name: name(), role: role(), groups: chosen }),
-        });
-        showPassword(made.name, made.password);
+        const made = await apiFetch<{ name: string; password: string; link: string }>(
+          '/api/v1/users',
+          {
+            method: 'POST',
+            body: JSON.stringify({ name: name(), role: role(), groups: chosen }),
+          },
+        );
+        showInvite(made.name, made.link, made.password);
       }
       editRef?.close();
       if (secret()) secretRef?.showModal();
@@ -134,12 +162,55 @@ export default function PeopleView(props: {
     }
   }
 
+  function showInvite(who: string, link: string, password: string) {
+    setSecret({
+      title: `Invite for ${who}`,
+      text: `Send this one-time link to ${who}. It works once, for 7 days. You can also give them the password below; both are shown only now.`,
+      secretLabel: 'One-time link (7 days)',
+      secret: link,
+      copyLabel: 'Copy link',
+      secondaryLabel: 'Password',
+      secondary: password,
+      secondaryCopyLabel: 'Copy password',
+    });
+  }
+
   function showPassword(who: string, password: string) {
     setSecret({
       title: `First password for ${who}`,
       text: `Give it to ${who}. It is shown only now, and they choose their own when they sign in.`,
       secret: password,
     });
+  }
+
+  async function makeSignInLink(p: Person) {
+    try {
+      const made = await apiFetch<{ name: string; link: string }>('/api/v1/users/link', {
+        method: 'POST',
+        body: JSON.stringify({ name: p.name }),
+      });
+      setSecret({
+        title: `Sign-in link for ${made.name}`,
+        text: `Send this link to ${made.name}. It works once, for 24 hours, and lets them add a passkey or choose a new password.`,
+        secretLabel: 'One-time link (24 hours)',
+        secret: made.link,
+        copyLabel: 'Copy link',
+      });
+      secretRef?.showModal();
+    } catch (err) {
+      props.onNotify(err instanceof Error ? err.message : String(err), true);
+    }
+  }
+
+  async function removeUserPasskey(user: string, pk: PasskeyInfo) {
+    try {
+      const qs = new URLSearchParams({ id: pk.id, name: user });
+      await apiFetch(`/api/v1/auth/passkeys?${qs.toString()}`, { method: 'DELETE' });
+      props.onNotify(`Removed passkey ${pk.name} for ${user}`);
+      await load();
+    } catch (err) {
+      props.onNotify(err instanceof Error ? err.message : String(err), true);
+    }
   }
 
   const change = (body: object) =>
@@ -282,7 +353,7 @@ export default function PeopleView(props: {
                       </th>
                       <td>{roleTitle(p.role)}</td>
                       <td>{groupText(p.groups)}</td>
-                      <td>{p.company ? 'Company login' : 'Password'}</td>
+                      <td>{signInSummary(p)}</td>
                       <td title={fmtDateTimeNs(p.last_seen_ns)}>{fmtAgoNs(p.last_seen_ns)}</td>
                       <td class="cell-end">
                         <span class="row-nowrap">
@@ -295,6 +366,28 @@ export default function PeopleView(props: {
                             >
                               Change
                             </button>
+                            <Show when={!p.disabled}>
+                              <button
+                                type="button"
+                                class="btn btn-xs"
+                                onClick={() => void makeSignInLink(p)}
+                              >
+                                Sign-in link
+                              </button>
+                            </Show>
+                            <Show when={(p.passkeys?.length ?? 0) > 0}>
+                              <button
+                                type="button"
+                                class="btn btn-xs"
+                                aria-label={`Manage passkeys for ${p.name}`}
+                                onClick={() => {
+                                  setManagingPasskeys(p);
+                                  passkeysRef?.showModal();
+                                }}
+                              >
+                                Passkeys ({p.passkeys?.length})
+                              </button>
+                            </Show>
                             <button type="button" class="btn btn-xs" onClick={() => askPassword(p)}>
                               New password
                             </button>
@@ -546,10 +639,31 @@ export default function PeopleView(props: {
         </h1>
         <div class="dlg-body">
           <p class="muted">{secret()?.text}</p>
-          <div class="secret">
-            <code>{secret()?.secret}</code>
-            <CopyButton text={() => secret()?.secret ?? ''} label="Copy" />
+          <div class="secret-group">
+            <Show when={secret()?.secretLabel}>
+              {(label) => <span class="secret-label">{label()}</span>}
+            </Show>
+            <div class="secret">
+              <code>{secret()?.secret}</code>
+              <CopyButton
+                text={() => secret()?.secret ?? ''}
+                label={secret()?.copyLabel ?? 'Copy'}
+              />
+            </div>
           </div>
+          <Show when={secret()?.secondary}>
+            {(sec) => (
+              <div class="secret-group">
+                <Show when={secret()?.secondaryLabel}>
+                  {(label) => <span class="secret-label">{label()}</span>}
+                </Show>
+                <div class="secret">
+                  <code>{sec()}</code>
+                  <CopyButton text={sec} label={secret()?.secondaryCopyLabel ?? 'Copy'} />
+                </div>
+              </div>
+            )}
+          </Show>
           <Show when={secret()?.settings}>
             {(settings) => (
               <div class="secret">
@@ -560,8 +674,56 @@ export default function PeopleView(props: {
           </Show>
         </div>
         <div class="dlg-foot">
-          <button type="button" class="btn btn-primary" onClick={() => secretRef?.close()}>
+          <button type="button" class="btn btn-primary" autofocus onClick={() => secretRef?.close()}>
             Done
+          </button>
+        </div>
+      </dialog>
+
+      <dialog
+        ref={passkeysRef}
+        aria-labelledby="dlg-user-passkeys-title"
+        onClose={() => setManagingPasskeys(null)}
+      >
+        <h1 id="dlg-user-passkeys-title" class="dlg-head">
+          Passkeys for {managingPasskeys()?.name}
+        </h1>
+        <div class="dlg-body">
+          <Show
+            when={(managingPasskeys()?.passkeys?.length ?? 0) > 0}
+            fallback={<p class="muted">No passkeys left for this account.</p>}
+          >
+            <ul class="passkey-list">
+              <For each={managingPasskeys()?.passkeys ?? []}>
+                {(pk) => (
+                  <li class="passkey-row">
+                    <div class="passkey-meta">
+                      <strong>{pk.name}</strong>
+                      <span class="muted">
+                        Last used:{' '}
+                        {pk.last_used_ns > 0 ? fmtAgoNs(pk.last_used_ns) : 'Never'}
+                      </span>
+                    </div>
+                    <button
+                      type="button"
+                      class="btn btn-xs btn-danger"
+                      aria-label={`Remove passkey ${pk.name}`}
+                      onClick={() => {
+                        const target = managingPasskeys()?.name;
+                        if (target) void removeUserPasskey(target, pk);
+                      }}
+                    >
+                      Remove
+                    </button>
+                  </li>
+                )}
+              </For>
+            </ul>
+          </Show>
+        </div>
+        <div class="dlg-foot">
+          <button type="button" class="btn btn-primary" autofocus onClick={() => passkeysRef?.close()}>
+            Close
           </button>
         </div>
       </dialog>

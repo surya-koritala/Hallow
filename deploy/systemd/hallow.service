@@ -6,9 +6,11 @@ Wants=network-online.target
 
 [Service]
 Type=simple
-DynamicUser=yes
+User=hallow
+Group=hallow
 StateDirectory=hallow
-ConfigurationDirectory=hallow
+# The console saves the settings here.
+ReadWritePaths=/etc/hallow
 # Secrets, such as HALLOW_LEADER_TOKEN=...
 EnvironmentFile=-/etc/hallow/hallow.env
 ExecStart=/usr/bin/hallow run -c /etc/hallow/hallow.toml
