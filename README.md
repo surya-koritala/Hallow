@@ -1,5 +1,5 @@
 <p align="center">
-  <a href="https://hallow.to/benchmarks/"><img alt="Hallow delivers 7,624,305 logs a second on two CPU cores. With the same job, Fluent Bit delivers 878,014, Vector 784,399 and the OpenTelemetry Collector 309,069. On Kubernetes logs Hallow delivers 3,494,738 a second, 32 times the speed of Vector. A million of these logs take 1.1 seconds of CPU time, against 14.2 for Fluent Bit, 17.8 for the OpenTelemetry Collector and 35.2 for Vector. At full speed Hallow uses 61 MB of memory, Vector 162, Fluent Bit 260 and the OpenTelemetry Collector 366. In one hour it moved 4.8 billion logs and lost none." src="docs/assets/speed.svg" width="100%" /></a>
+  <a href="https://hallow.to/benchmarks/"><img alt="Hallow delivers 16 million logs a second on two CPU cores over a 50 Gbps network, with its own network layer, and Vector 1.04 million. The normal download delivers 11,335,677 a second on one machine. With the same job, Fluent Bit delivers 878,014, Vector 784,399 and the OpenTelemetry Collector 309,069. On Kubernetes logs Hallow delivers 3,494,738 a second, 32 times the speed of Vector. A million of these logs take 1.1 seconds of CPU time, against 14.2 for Fluent Bit, 17.8 for the OpenTelemetry Collector and 35.2 for Vector. At full speed Hallow uses 63 MB of memory, Vector 162, Fluent Bit 260 and the OpenTelemetry Collector 366. In one hour it moved 4.8 billion logs and lost none." src="docs/assets/speed.svg" width="100%" /></a>
 </p>
 
 <p align="center">
@@ -27,13 +27,13 @@ curl -fsSL https://hallow.to/install.sh | sh
 
 ---
 
-**Hallow** is an open source telemetry router written in Rust. It is a single **26 MiB** program that sits in front of any SIEM, observability vendor, or data lake. It ingests logs, metrics, and traces from any source, cuts hot vendor spend up to **95%** without losing a single error, and archives **100%** of raw telemetry to Zstd Parquet on S3, GCS, or Azure.
+**Hallow** is an open source telemetry router written in Rust. It is a single **51 MiB** program that sits in front of any SIEM, observability vendor, or data lake. It ingests logs, metrics, and traces from any source, cuts hot vendor spend up to **95%** without losing a single error, and archives **100%** of raw telemetry to Zstd Parquet on S3, GCS, or Azure.
 
 ### Why Hallow
 
 | Metric | Verified Result |
 | :--- | :--- |
-| **Speed** | **7.6M syslog messages/s** on two cores: Fluent Bit `5.2.2` delivers 878k, Vector `0.64.0` 784k and OTel Collector `0.167.0` 309k with the same job. **3.49M logs/s** from Kubernetes files on 8 cores: Vector delivers 110k, Fluent Bit 75k and OTel Collector 66k. [All results](https://hallow.to/benchmarks/). |
+| **Speed** | **11.3M syslog messages/s** on two cores: Fluent Bit `5.2.2` delivers 878k, Vector `0.64.0` 784k and OTel Collector `0.167.0` 309k with the same job. **16.0M/s** with our own network layer, an experiment that is off by default. **3.49M logs/s** from Kubernetes files on 8 cores: Vector delivers 110k, Fluent Bit 75k and OTel Collector 66k. [All results](https://hallow.to/benchmarks/). |
 | **Bounded Memory & Durability** | **0 B** steady-state hot-path allocations; **491M-event 1-hr soak** inside `512 MiB` RAM (`+0.68 MiB/hr` drift, `0` OOMs). Verified live on **k3s Kubernetes Helm** (`1.92 s` forced pod `SIGKILL` HA failover), **zero-downtime rolling upgrades** (`v0.25 → v0.26`: `100.0%` sequenced delivery, `153 ms` leader handoff, `0` drops), & 6-node AWS chaos soak (**`2.70M / 2.70M`** ClickHouse WAL durability). |
 | **Telemetry Volume Firewall** | **90–95%** trace cut with **100% error & slow recall** + exact RED metrics; **99.89%** metric cardinality quarantine; only new logs for the tools that bill by volume, all of them in your archive (`only_new`); single-pass PII redaction (Mask, SHA-256, NIST FF1 FPE). |
 | **Hardening & Safety** | `#![forbid(unsafe_code)]`, **160M ASan fuzz executions** across 16 untrusted parsers (`0` crashes), **95%+ line coverage**, optional Linux `--features io-uring` and `--features fips` (FIPS 140-3). |
@@ -65,7 +65,7 @@ curl -fsSL https://hallow.to/install.sh | sh
 
 ## Benchmarks
 
-December 2026, measured with Hallow `v0.28.4`. Logs are counted where they arrive, and each number is the middle of three runs.
+December 2026. Logs are counted where they arrive, and each number is the middle of three runs.
 
 **Kubernetes log files**, one AWS `c7gd.2xlarge` (8 cores), 512 MB memory limit, personal data masked:
 
@@ -78,11 +78,11 @@ December 2026, measured with Hallow `v0.28.4`. Logs are counted where they arriv
 
 **Syslog**, messages per second on two cores of an AWS `c7a.4xlarge`, email addresses masked, 60 seconds, no message lost:
 
-| Message size | Hallow 0.28.4 | Fluent Bit 5.2.2 | Vector 0.64.0 | OpenTelemetry Collector 0.167.0 |
+| Message size | Hallow 0.29.0 | Fluent Bit 5.2.2 | Vector 0.64.0 | OpenTelemetry Collector 0.167.0 |
 | :--- | ---: | ---: | ---: | ---: |
-| 160 bytes | **7,624,305** | 878,014 | 784,399 | 309,069 |
-| 1 KB | **2,888,769** | – | 443,652 | 70,389 |
-| 3 KB | **1,146,668** | – | 254,246 | 25,224 |
+| 160 bytes | **11,335,677** | 878,014 | 784,399 | 309,069 |
+| 1 KB | **3,445,890** | – | 443,652 | 70,389 |
+| 3 KB | **1,266,952** | – | 254,246 | 25,224 |
 
 At 1 KB and 3 KB Fluent Bit did not deliver every message at full speed, so it has no number there. The script and all settings are in [`benchmarks/syslog-race`](benchmarks/syslog-race).
 

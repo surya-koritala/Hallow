@@ -9,6 +9,9 @@ All notable changes to **Hallow** are documented in this file.
 - **TCP straight from the network card (`crates/hnet`, `HALLOW_NET`):** Hallow can read syslog and send HTTP without the network code of Linux. On two cores and a 50 Gbps card of AWS it delivered 16.0 million logs of 160 bytes per second, and 9.5 million with the network code of Linux. At 1 KB it was 4.6 and 3.1 million. No log was lost.
 - **Off by default, and in the Linux downloads.** To build it yourself, use `--features own-net`. [`benchmarks/network-layer`](benchmarks/network-layer) has the scripts, all results and the limits.
 
+### Performance (Everything)
+- **Faster without any setting:** On two cores, Hallow delivers 11.3 million syslog messages of 160 bytes per second, 3.4 million of 1 KB and 1.3 million of 3 KB. `v0.28.4` delivered 7.6, 2.9 and 1.1 million in the same test ([`benchmarks/syslog-race`](benchmarks/syslog-race)).
+
 ### Added (Sign-In for the Leader)
 > **Action required if you run a leader:** It now asks people to sign in. The first start makes the account `admin` and prints its password (or takes it from `HALLOW_ADMIN_PASSWORD`). Machines that already report to a leader without a token keep working, and the console asks you to give them keys. Tokens in `[[auth.tokens]]` work as before. `--no-sign-in` brings back the old behavior for tests on one computer.
 
@@ -77,7 +80,7 @@ All notable changes to **Hallow** are documented in this file.
 ### Added (Log Types)
 - **Hallow knows 240 types of logs (`[log_types]`, `src/log_types/`):** Such as those of nginx, PostgreSQL, Kafka and many firewalls, also from Fortinet. It makes fields of their text before your rules, such as `http.status_code`. The text stays. It is off until you turn it on.
 - **It does not guess.** The sender, container, program or file can name the type. Without a name, a log must have enough of the text that logs of a type have, and fit one type and no other. All other logs stay as they are. We checked this with real logs of Fortinet firewalls, Suricata, Windows and IIS.
-- **What it costs:** Two cores took 1.16 million logs of 1 KB per second with log types on, and 2.86 million with them off. These were logs of no known type. Reading an nginx log takes about 6 microseconds.
+- **What it costs:** With log types on, two cores took 1.4 million logs of 1 KB per second of no known type, and 3.5 million with them off. Of real firewall logs, which it knows, they took 0.23 million, and 2.8 million with log types off.
 - **In the console:** Connections shows which types come in and how many logs of each, and turns this on and off. Also at `GET /api/v1/log-types` and in `/metrics` (`hallow_log_types_logs_total`).
 - **Types of your own (`definitions_dir`),** and names of the Open Cybersecurity Schema Framework (`ocsf = true`).
 - **Uses the open source log definitions of Datadog** (`integrations-core` and `integrations-extras`, BSD-3-Clause). `hallow licenses` prints their license.

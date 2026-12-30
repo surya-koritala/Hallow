@@ -38,7 +38,7 @@ export function QuickstartPage(props: QuickstartPageProps) {
         <dl class="kpi-grid" aria-label="Measured results">
           <div class="kpi-card">
             <dt>Syslog, 2 cores, 60 seconds</dt>
-            <dd class="kpi-val">7.62M logs/s</dd>
+            <dd class="kpi-val">11.3M logs/s</dd>
             <dd class="kpi-sub">160-byte logs · Fluent Bit 878k · Vector 784k · OTel Collector 309k</dd>
           </div>
           <div class="kpi-card">
