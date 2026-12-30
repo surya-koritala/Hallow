@@ -8,7 +8,7 @@ class Hallow < Formula
   desc "Ultra-fast telemetry router that cuts observability & SIEM bills up to 95%"
   homepage "https://github.com/surya-koritala/Hallow"
   version "0.22.0"
-  license all_of: ["Apache-2.0", :cannot_represent]
+  license all_of: ["AGPL-3.0-only", :cannot_represent]
 
   on_macos do
     if Hardware::CPU.arm?

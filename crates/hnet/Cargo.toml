@@ -2,7 +2,7 @@
 name = "hallow-net"
 version = "0.1.0"
 edition = "2024"
-license = "Apache-2.0"
+license = "AGPL-3.0-only"
 description = "TCP for Hallow straight from the network card (AF_XDP), without the network code of Linux"
 repository = "https://github.com/surya-koritala/Hallow"
 

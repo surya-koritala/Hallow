@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-# SPDX-License-Identifier: Apache-2.0
+# SPDX-License-Identifier: AGPL-3.0-only
 """Let the agents of others (in Docker) send the same log file to Hallow and look at what comes out.
 
     HALLOW_BIN=target/release/hallow DOCKER="sudo docker" python3 scripts/senders_e2e.py

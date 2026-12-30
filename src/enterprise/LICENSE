@@ -4,16 +4,17 @@ Copyright 2026 Surya Koritala
 
 This license covers the files in this folder (src/enterprise), called the
 "Enterprise Code" below: the leader, staged rollouts, roles, company sign-in,
-the audit log, Git sync and leader failover. The rest of Hallow is under the
-Apache License 2.0. See LICENSE in the main folder.
+the audit log, Git sync and leader failover. The rest of Hallow has another
+license. See LICENSING.md in the main folder.
 
 1. Free up to US $100 million in revenue.
 
    If you and your affiliates together had total gross revenue of
    US $100,000,000 or less in your last completed fiscal year, you have the
-   same rights in the Enterprise Code that the Apache License 2.0 gives, for
-   free, including in production and for commercial purposes. The conditions
-   below apply to those rights.
+   same rights in the Enterprise Code that the Apache License 2.0 gives (see
+   LICENSES/Apache-2.0.txt in the main folder), for free, including in
+   production and for commercial purposes. The conditions below apply to those
+   rights.
 
 2. Companies above that need a commercial license.
 

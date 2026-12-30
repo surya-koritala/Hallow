@@ -18,7 +18,7 @@ exclude = ["benchmarks/", "fuzz/", "examples/", "scripts/", "ui/node_modules/", 
 
 [features]
 default = ["hw-accel", "enterprise"]
-# The leader in src/enterprise, under its own license. Without it, all code is Apache-2.0.
+# The leader in src/enterprise, under its own license. Without it, all code is AGPL-3.0-only.
 enterprise = ["dep:argon2", "dep:openidconnect", "dep:redb", "dep:samael"]
 hw-accel = ["dep:mimalloc"]
 fips = ["rustls/fips", "tokio-rustls/fips", "hyper-rustls/fips"]

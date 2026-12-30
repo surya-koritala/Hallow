@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-# SPDX-License-Identifier: Apache-2.0
+# SPDX-License-Identifier: AGPL-3.0-only
 """Sign in to a leader through a real login server (Keycloak), with OpenID Connect and SAML.
 
 Needs Docker, openssl and a hallow binary:

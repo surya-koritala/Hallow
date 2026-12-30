@@ -3,6 +3,8 @@
 All notable changes to **Hallow** are documented in this file.
 
 ## [Unreleased]
+### Changed (License)
+- **The router is under the GNU AGPL v3 (`LICENSE`):** It stays open source and free for every company. Run it as it is and nothing changes for you. If you change its code and others use your version, they can ask you for its source. `v0.29.0` stays under the Apache License 2.0, and the leader keeps its own license. Settings, Helm chart, examples and documentation are under the Apache License 2.0. [Questions and answers](LICENSING.md)
 
 ## [0.29.0] - 2026-12-30
 ### Added (Own Network Layer, an Experiment)

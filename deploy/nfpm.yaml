@@ -7,7 +7,7 @@ priority: optional
 maintainer: "Hallow Maintainers"
 description: "Ultra-fast telemetry router that cuts observability & SIEM bills up to 95%."
 homepage: "https://github.com/surya-koritala/Hallow"
-license: "Apache-2.0 AND LicenseRef-Hallow-Enterprise"
+license: "AGPL-3.0-only AND LicenseRef-Hallow-Enterprise"
 
 contents:
   - src: "${BIN_PATH}"
