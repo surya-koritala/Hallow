@@ -1,0 +1,52 @@
+{
+  "id": "exchange-server",
+  "upstream_repo": "DataDog/integrations-core",
+  "upstream_commit": "2627b93a14969f0006156d0c58514ed9950f6bb8",
+  "upstream_path": "exchange_server/assets/logs/exchange-server_tests.yaml",
+  "license": "BSD-3-Clause",
+  "tests": [
+    {
+      "sample": "2020-09-14T13:19:20.093Z,,Transport,,*,service started; MaxConcurrentSubmissions=80; MaxConcurrentDeliveries=20; MaxSmtpOutConnections=1000",
+      "expected_custom": {
+        "direction": "*",
+        "source": "Transport",
+        "timestamp": 1600089560093
+      },
+      "expected_message": "service started; MaxConcurrentSubmissions=80; MaxConcurrentDeliveries=20; MaxSmtpOutConnections=1000",
+      "expected_status": null,
+      "expected_service": null,
+      "expected_timestamp": null,
+      "expected_tags": [
+        "source:LOGS_SOURCE"
+      ]
+    },
+    {
+      "sample": "2020-09-14T13:19:10.813Z,MailboxDeliveryService,S:Stage=StartService",
+      "expected_custom": {
+        "source": "MailboxDeliveryService",
+        "timestamp": 1600089550813
+      },
+      "expected_message": "S:Stage=StartService",
+      "expected_status": null,
+      "expected_service": null,
+      "expected_timestamp": null,
+      "expected_tags": [
+        "source:LOGS_SOURCE"
+      ]
+    },
+    {
+      "sample": "2020-09-14T13:19:16.946Z,START,,,,,,,,,Started MsExchangeThrottling service.",
+      "expected_custom": {
+        "event_id": "START",
+        "timestamp": 1600089556946
+      },
+      "expected_message": "Started MsExchangeThrottling service.",
+      "expected_status": null,
+      "expected_service": null,
+      "expected_timestamp": null,
+      "expected_tags": [
+        "source:LOGS_SOURCE"
+      ]
+    }
+  ]
+}

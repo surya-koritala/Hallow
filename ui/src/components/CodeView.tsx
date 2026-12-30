@@ -272,29 +272,33 @@ export function TomlCodeView(props: { code: string; copyable?: boolean; maxHeigh
 }
 
 export function DiffCodeView(props: { diff: string }) {
-  const lines = () => props.diff.replace(/\n$/, '').split('\n');
+  // Without the two lines that name the files
+  const lines = () =>
+    props.diff
+      .replace(/^--- .*\n\+\+\+ .*\n/, '')
+      .replace(/\n$/, '')
+      .split('\n');
+  const kind = (line: string) =>
+    line.startsWith('+') ? 'diff-add' : line.startsWith('-') ? 'diff-del' : '';
   return (
-    <pre class="code-box code-lines" tabindex="0">
+    <pre class="code-box code-lines diff" tabindex="0">
       <code>
         <For each={lines()}>
-          {(line, idx) => {
-            const cls =
-              line.startsWith('@@')
-                ? 'diff-hunk'
-                : line.startsWith('+') && !line.startsWith('+++')
-                  ? 'diff-add'
-                  : line.startsWith('-') && !line.startsWith('---')
-                    ? 'diff-del'
-                    : '';
-            return (
-              <div class={`code-line ${cls}`}>
-                <span class="code-ln" aria-hidden="true">
-                  {idx() + 1}
-                </span>
-                <span class="code-src">{line || ' '}</span>
-              </div>
-            );
-          }}
+          {(line, idx) => (
+            <Show
+              when={line.startsWith('@@')}
+              fallback={
+                <div class={`code-line ${kind(line)}`}>
+                  <span class="code-ln">{line[0]}</span>
+                  <span class="code-src">{line.slice(1) || ' '}</span>
+                </div>
+              }
+            >
+              <Show when={idx() > 0}>
+                <div class="diff-gap" aria-hidden="true" />
+              </Show>
+            </Show>
+          )}
         </For>
       </code>
     </pre>

@@ -480,7 +480,7 @@ if [ -n "${FUZZ_TARGETS_OVERRIDE}" ]; then
 else
   # Split the 16 targets evenly (8 on SUT, 8 on LOADGEN) balancing heaviest targets across both machines
   SUT_TARGETS="fuzz_trace_wire_scanner fuzz_metrics_wire_scanner fuzz_syslog_parser fuzz_splunk_s2s_decoder fuzz_netflow_ipfix fuzz_beats_lumberjack fuzz_event_tape_parsers fuzz_pii_and_expr"
-  LG_TARGETS="fuzz_logs_wire_and_tokenizer fuzz_http_intake_decoders fuzz_fluent_msgpack fuzz_prom_rw_snappy fuzz_kafka_record_batch fuzz_otlp_json_and_avro fuzz_snmp_and_wef fuzz_auth_jwt_saml"
+  LG_TARGETS="fuzz_logs_wire_and_tokenizer fuzz_http_intake_decoders fuzz_fluent_msgpack fuzz_prom_rw_snappy fuzz_kafka_record_batch fuzz_otlp_json_and_avro fuzz_snmp_and_wef fuzz_auth_jwt"
 
   ssh -n $SSH_OPTS "ec2-user@${SUT_PUB}" "tar -czf /tmp/lg-fuzz-bins.tar.gz -C /home/ec2-user/hallow-v015/fuzz/target/aarch64-unknown-linux-gnu/release ${LG_TARGETS}"
   scp $SSH_OPTS -q "ec2-user@${SUT_PUB}:/tmp/lg-fuzz-bins.tar.gz" "/tmp/hallow-v015-xfer-${RUN_ID}/lg-fuzz-bins.tar.gz"

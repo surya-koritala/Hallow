@@ -1,0 +1,89 @@
+{
+  "id": "karpenter",
+  "upstream_repo": "DataDog/integrations-core",
+  "upstream_commit": "2627b93a14969f0006156d0c58514ed9950f6bb8",
+  "upstream_path": "karpenter/assets/logs/karpenter_tests.yaml",
+  "license": "BSD-3-Clause",
+  "tests": [
+    {
+      "sample": "{\n  \"level\" : \"DEBUG\",\n  \"logger\" : \"controller\",\n  \"cluster-endpoint\" : \"https://D326AC16637B9DBA283767977E6F46D3.sk1.ca-central-1.eks.amazonaws.com\",\n  \"commit\" : \"3a61217\",\n  \"time\" : \"2023-11-28T16:49:41.858Z\",\n  \"message\" : \"discovered cluster endpoint\"\n}",
+      "expected_custom": {
+        "cluster-endpoint": "https://D326AC16637B9DBA283767977E6F46D3.sk1.ca-central-1.eks.amazonaws.com",
+        "commit": "3a61217",
+        "level": "DEBUG",
+        "logger": {
+          "name": "controller"
+        },
+        "time": "2023-11-28T16:49:41.858Z",
+        "timestamp": 1701190181858
+      },
+      "expected_message": "discovered cluster endpoint",
+      "expected_status": "debug",
+      "expected_service": null,
+      "expected_timestamp": 1701190181858,
+      "expected_tags": [
+        "source:LOGS_SOURCE"
+      ]
+    },
+    {
+      "sample": "{\n  \"level\" : \"DEBUG\",\n  \"logger\" : \"controller\",\n  \"commit\" : \"3a61217\",\n  \"time\" : \"2023-11-28T16:49:41.683Z\",\n  \"message\" : \"retrieving region from IMDS\"\n}",
+      "expected_custom": {
+        "commit": "3a61217",
+        "level": "DEBUG",
+        "logger": {
+          "name": "controller"
+        },
+        "time": "2023-11-28T16:49:41.683Z",
+        "timestamp": 1701190181683
+      },
+      "expected_message": "retrieving region from IMDS",
+      "expected_status": "debug",
+      "expected_service": null,
+      "expected_timestamp": 1701190181683,
+      "expected_tags": [
+        "source:LOGS_SOURCE"
+      ]
+    },
+    {
+      "sample": "{\n  \"controller\" : \"nodeclaim.tagging\",\n  \"level\" : \"INFO\",\n  \"logger\" : \"controller\",\n  \"commit\" : \"3a61217\",\n  \"controllerGroup\" : \"karpenter.sh\",\n  \"time\" : \"2023-11-28T17:42:02.908Z\",\n  \"message\" : \"Starting Controller\",\n  \"controllerKind\" : \"NodeClaim\"\n}",
+      "expected_custom": {
+        "commit": "3a61217",
+        "controller": "nodeclaim.tagging",
+        "controllerGroup": "karpenter.sh",
+        "controllerKind": "NodeClaim",
+        "level": "INFO",
+        "logger": {
+          "name": "controller"
+        },
+        "time": "2023-11-28T17:42:02.908Z",
+        "timestamp": 1701193322908
+      },
+      "expected_message": "Starting Controller",
+      "expected_status": "info",
+      "expected_service": null,
+      "expected_timestamp": 1701193322908,
+      "expected_tags": [
+        "source:LOGS_SOURCE"
+      ]
+    },
+    {
+      "sample": "{\n  \"level\" : \"ERROR\",\n  \"logger\" : \"controller.interruption\",\n  \"commit\" : \"3a61217\",\n  \"time\" : \"2023-11-28T17:42:02.908Z\",\n  \"message\" : \"getting messages from queue, discovering queue url, fetching queue url, AWS.SimpleQueueService.NonExistentQueue: The specified queue does not exist for this wsdl version.\\n\\tstatus code: 400, request id: ae70a985-8d67-5d68-8513-f441f2c7e8c7\"\n}",
+      "expected_custom": {
+        "commit": "3a61217",
+        "level": "ERROR",
+        "logger": {
+          "name": "controller.interruption"
+        },
+        "time": "2023-11-28T17:42:02.908Z",
+        "timestamp": 1701193322908
+      },
+      "expected_message": "getting messages from queue, discovering queue url, fetching queue url, AWS.SimpleQueueService.NonExistentQueue: The specified queue does not exist for this wsdl version.\n\tstatus code: 400, request id: ae70a985-8d67-5d68-8513-f441f2c7e8c7",
+      "expected_status": "error",
+      "expected_service": null,
+      "expected_timestamp": 1701193322908,
+      "expected_tags": [
+        "source:LOGS_SOURCE"
+      ]
+    }
+  ]
+}

@@ -2,27 +2,47 @@
 //! The leader: groups of machines, signed versions of their settings, staged
 //! rollouts, undo and alerts.
 
-use crate::config::{ClientTlsConfig, HallowConfig, ServerTlsConfig};
+use crate::config::{ClientTlsConfig, HallowConfig, LogLevel, ServerTlsConfig};
 use crate::control::api::{
-    MAX_API_BODY_BYTES, SavedQueryStore, extract_query_param, handle_capture_control,
-    handle_capture_snapshot, handle_capture_sse, handle_collector_test_body,
-    handle_connection_test_body, handle_pack_preview_body, json_resp, parse_pack_install_body,
-    read_body_bounded, sse_resp, static_asset_resp,
+    ConnectionTest, LiveQuery, SavedQueryStore, extract_query_param, handle_collector_test_body,
+    handle_connection_test_body, handle_pack_preview_body, json_resp, parse_u64_slice,
+    static_asset_resp,
 };
-use crate::control::preview::{LiveCaptureHub, PreviewEngine, parse_preview_request_json};
+use crate::control::change::{
+    ChangeError, ChangeRequest, change_resp, hide_secrets, line_diff, restore_secrets,
+};
+use crate::control::channel::CONNECT_PATH;
+use crate::control::preview::{LIVE_LOGS, PreviewEngine, parse_preview_request_json};
+use crate::control::secrets::{SecretsConfig, fill_in};
 use crate::control::worker::{
-    HeartbeatReply, VolumeCut, WorkerHeartbeat, compute_bundle_sha256, parse_u64_slice,
+    ArchivePlace, HeartbeatReply, VolumeCut, WorkerHeartbeat, compute_bundle_sha256,
     sign_bundle_hmac,
 };
-use crate::control::{ControlBody, json_error, parse_query_params, ui_assets};
-use crate::destinations::push_json_str;
-use crate::enterprise::auth::{Action, AuditLog, AuthConfig, AuthManager, Principal};
+use crate::control::{ControlBody, json_error, mcp, parse_query_params, ui_assets};
+use crate::destinations::{push_json_str, push_stopped};
+use crate::enterprise::accounts::Accounts;
+use crate::enterprise::alerts::{ALERTS_FILE, Alerts, Channel, ChannelKind, Timing};
+use crate::enterprise::archives::Archives;
+use crate::enterprise::auth::{
+    Action, AuditEntry, AuditLog, AuthConfig, AuthError, AuthManager, Principal, Role,
+    cookie_names_start_with,
+};
+use crate::enterprise::changes::{GroupNow, destinations_in, moved_on};
 use crate::enterprise::gitops::{GitOpsConfig, GitOpsManager};
 use crate::enterprise::ha::{HaCoordinator, HaStatusSnapshot, LeaderHaConfig};
-use crate::enterprise::saml::{
-    build_authn_request_redirect, parse_form_urlencoded_field, render_sp_metadata,
-    verify_saml_response,
-};
+use crate::enterprise::health::{self, Kept, Trouble, known_machines};
+use crate::enterprise::history::History;
+use crate::enterprise::machines::{Machine, Machines};
+use crate::enterprise::oidc::CompanyLogin;
+use crate::enterprise::prices::{PRICE_LIST, Prices, stored_prices};
+use crate::enterprise::saml::SamlLogin;
+use crate::enterprise::signin::{self, CONSOLE_HEADER, Conn};
+use crate::enterprise::upgrades::{Upgrades, UpgradesConfig};
+use crate::enterprise::{MAX_API_BODY_BYTES, read_body_bounded};
+use crate::expr::percent_encode;
+use crate::obslog::log_event;
+use crate::replay::SendStored;
+use crate::sources::collectors::parse_collector_dry_run_request;
 use crate::sources::{mini_json, resolve_secret, unix_now_ns};
 use crate::tls::{HallowHttpClient, build_http_client, build_server_acceptor};
 use bytes::Bytes;
@@ -34,20 +54,23 @@ use hyper::service::service_fn;
 use hyper_util::rt::{TokioExecutor, TokioIo};
 use hyper_util::server::conn::auto::Builder as AutoServerBuilder;
 use serde::Deserialize;
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, BTreeSet};
 use std::convert::Infallible;
 use std::fmt::Write as _;
 use std::fs;
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, RwLock};
-use std::time::Duration;
+use std::sync::{Arc, Mutex, PoisonError, RwLock};
+use std::time::{Duration, Instant};
 use tokio::net::TcpListener;
 use tokio::sync::{mpsc, watch};
 use tokio::task::JoinHandle;
 
-const MAX_DISTRIBUTED_SEARCH_RESPONSE_BYTES: usize = 32 * 1024 * 1024;
 const DISTRIBUTED_SEARCH_TIMEOUT: Duration = Duration::from_secs(30);
+/// How long a machine may take to send its saved logs again.
+const REPLAY_TIMEOUT: Duration = Duration::from_mins(1);
+/// How long a machine may take to test a connection.
+const TEST_TIMEOUT: Duration = Duration::from_secs(45);
 
 // ============================================================================
 // 1. Leader & Alerting Configuration
@@ -59,11 +82,13 @@ const DISTRIBUTED_SEARCH_TIMEOUT: Duration = Duration::from_secs(30);
 pub struct AlertingConfig {
     /// Mark a worker stale when no heartbeat arrives within this duration (ms, default `15_000`).
     pub stale_worker_after_ms: u64,
-    /// Fire an alert when a worker's cumulative DLQ writes reach or exceed this threshold (`0` = off).
+    /// How long something has to be wrong before anyone is told (ms, default `60_000`).
+    pub alert_after_ms: u64,
+    /// How many logs a destination has to refuse within 5 minutes (`0` = never tell).
     pub dlq_alert_threshold: u64,
-    /// Fire an alert when a worker's cumulative destination failures reach this threshold (`0` = off).
+    /// `0` = never tell that nothing gets through to a destination.
     pub failure_alert_threshold: u64,
-    /// Minimum cooldown between repeated notifications for the same alert key (ms, default `60_000`).
+    /// Tell again after this, as long as it is not fixed (ms, default 4 hours, `0` = never).
     pub cooldown_ms: u64,
     /// Optional generic JSON Webhook URL.
     pub webhook_url: String,
@@ -79,14 +104,47 @@ impl Default for AlertingConfig {
     fn default() -> Self {
         Self {
             stale_worker_after_ms: 15_000,
+            alert_after_ms: 60_000,
             dlq_alert_threshold: 1,
             failure_alert_threshold: 1,
-            cooldown_ms: 60_000,
+            cooldown_ms: 4 * 60 * 60 * 1_000,
             webhook_url: String::new(),
             slack_webhook_url: String::new(),
             pagerduty_routing_key: String::new(),
             pagerduty_url: "https://events.pagerduty.com/v2/enqueue".to_owned(),
         }
+    }
+}
+
+impl AlertingConfig {
+    /// Where the settings file sends alerts to.
+    fn channels(&self) -> Vec<Channel> {
+        let pagerduty = (&self.pagerduty_url, &self.pagerduty_routing_key);
+        let all = [
+            ("Webhook", ChannelKind::Webhook, &self.webhook_url, ""),
+            ("Slack", ChannelKind::Slack, &self.slack_webhook_url, ""),
+            (
+                "PagerDuty",
+                ChannelKind::PagerDuty,
+                pagerduty.0,
+                pagerduty.1.as_str(),
+            ),
+        ];
+        all.into_iter()
+            .filter(|(_, kind, url, key)| {
+                !url.trim().is_empty()
+                    && (*kind != ChannelKind::PagerDuty || !key.trim().is_empty())
+            })
+            .map(|(name, kind, url, key)| Channel {
+                id: format!("file-{}", name.to_lowercase()),
+                name: name.to_owned(),
+                kind,
+                url: url.trim().to_owned(),
+                key: key.trim().to_owned(),
+                groups: Vec::new(),
+                from_file: true,
+            })
+            .collect()
     }
 }
 
@@ -99,13 +157,21 @@ pub struct LeaderConfig {
     pub signing_secret: String,
     pub signing_secret_env: String,
     pub ui_enabled: bool,
+    /// Has no effect any more. The machines keep their live logs.
     pub capture_capacity: usize,
     pub auth: AuthConfig,
     pub alerts: AlertingConfig,
     pub gitops: GitOpsConfig,
     pub ha: LeaderHaConfig,
+    pub upgrades: UpgradesConfig,
+    /// Address or file of the list where the console looks up what a model costs.
+    pub model_prices: String,
     pub tls: ClientTlsConfig,
     pub server_tls: ServerTlsConfig,
+    pub secrets: SecretsConfig,
+    /// Give the account `admin` a new password at this start (`--reset-admin`).
+    #[serde(skip)]
+    pub reset_admin: bool,
 }
 
 impl Default for LeaderConfig {
@@ -121,21 +187,31 @@ impl Default for LeaderConfig {
             alerts: AlertingConfig::default(),
             gitops: GitOpsConfig::default(),
             ha: LeaderHaConfig::default(),
+            upgrades: UpgradesConfig::default(),
+            model_prices: PRICE_LIST.to_owned(),
             tls: ClientTlsConfig::default(),
             server_tls: ServerTlsConfig::default(),
+            secrets: SecretsConfig::default(),
+            reset_admin: false,
         }
     }
 }
 
 impl LeaderConfig {
-    /// Load a `LeaderConfig` TOML file from disk.
+    /// Load a `LeaderConfig` TOML file from disk and read the secrets it refers to.
     ///
     /// # Errors
-    /// Returns a diagnostic string on I/O or TOML parse error.
+    /// Returns a diagnostic string on I/O or TOML parse error, or when a secret cannot be read.
     pub fn from_file(path: &Path) -> Result<Self, String> {
         let raw = fs::read_to_string(path)
             .map_err(|e| format!("failed reading leader config '{}': {e}", path.display()))?;
-        toml::from_str(&raw).map_err(|e| format!("invalid leader config TOML: {e}"))
+        let wrong = |e| format!("invalid leader config TOML: {e}");
+        let cfg: Self = toml::from_str(&raw).map_err(wrong)?;
+        let mut table: toml::Table = toml::from_str(&raw).map_err(wrong)?;
+        if fill_in(&mut table, &cfg.secrets)? {
+            return table.try_into().map_err(wrong);
+        }
+        Ok(cfg)
     }
 
     /// Resolve HMAC-SHA256 bundle signing key (`signing_secret_env` overrides literal).
@@ -164,70 +240,6 @@ pub fn canary_bucket(group: &str, worker_id: &str) -> u8 {
     {
         (h % 100) as u8
     }
-}
-
-/// Pure-Rust unified line diff between two TOML policy versions using LCS.
-#[allow(clippy::many_single_char_names)]
-pub fn unified_line_diff(
-    from_label: &str,
-    from_text: &str,
-    to_label: &str,
-    to_text: &str,
-) -> String {
-    let a: Vec<&str> = from_text.lines().collect();
-    let b: Vec<&str> = to_text.lines().collect();
-    let (m, n) = (a.len(), b.len());
-
-    let mut out = String::with_capacity(from_text.len().max(to_text.len()) + 64);
-    let _ = writeln!(out, "--- {from_label}");
-    let _ = writeln!(out, "+++ {to_label}");
-
-    // Guard DP memory on pathological huge configs (> 2000 lines) with linear line diff fallback.
-    if m.saturating_mul(n) > 4_000_000 {
-        for line in &a {
-            let _ = writeln!(out, "-{line}");
-        }
-        for line in &b {
-            let _ = writeln!(out, "+{line}");
-        }
-        return out;
-    }
-
-    let stride = n + 1;
-    let mut dp = vec![0u32; (m + 1) * stride];
-    for i in (0..m).rev() {
-        for j in (0..n).rev() {
-            dp[i * stride + j] = if a[i] == b[j] {
-                dp[(i + 1) * stride + (j + 1)] + 1
-            } else {
-                dp[(i + 1) * stride + j].max(dp[i * stride + (j + 1)])
-            };
-        }
-    }
-
-    let (mut i, mut j) = (0usize, 0usize);
-    while i < m && j < n {
-        if a[i] == b[j] {
-            let _ = writeln!(out, " {}", a[i]);
-            i += 1;
-            j += 1;
-        } else if dp[(i + 1) * stride + j] >= dp[i * stride + (j + 1)] {
-            let _ = writeln!(out, "-{}", a[i]);
-            i += 1;
-        } else {
-            let _ = writeln!(out, "+{}", b[j]);
-            j += 1;
-        }
-    }
-    while i < m {
-        let _ = writeln!(out, "-{}", a[i]);
-        i += 1;
-    }
-    while j < n {
-        let _ = writeln!(out, "+{}", b[j]);
-        j += 1;
-    }
-    out
 }
 
 // ============================================================================
@@ -261,7 +273,7 @@ impl BundleVersion {
         let _ = write!(out, ",\"created_ns\":{}", self.created_ns);
         if include_toml {
             out.push_str(",\"config_toml\":");
-            push_json_str(out, &self.config_toml);
+            push_json_str(out, &hide_secrets(&self.config_toml));
         }
         out.push('}');
     }
@@ -325,63 +337,62 @@ pub struct WorkerRecord {
     pub last_seen_ns: u64,
     pub target_version: u64,
     pub canary_assigned: bool,
-}
-
-/// Live operational alert detected by the Leader health evaluator.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct AlertEvent {
-    pub key: String,
-    pub severity: String,
-    pub worker_id: String,
-    pub group: String,
-    pub message: String,
-    pub fired_ns: u64,
-}
-
-impl AlertEvent {
-    fn write_json(&self, out: &mut String) {
-        out.push_str("{\"key\":");
-        push_json_str(out, &self.key);
-        out.push_str(",\"severity\":");
-        push_json_str(out, &self.severity);
-        out.push_str(",\"worker_id\":");
-        push_json_str(out, &self.worker_id);
-        out.push_str(",\"group\":");
-        push_json_str(out, &self.group);
-        out.push_str(",\"message\":");
-        push_json_str(out, &self.message);
-        let _ = write!(out, ",\"fired_ns\":{}}}", self.fired_ns);
-    }
+    /// What it did since this leader or the one before heard from it first.
+    pub(super) trouble: Trouble,
 }
 
 #[derive(Debug, Default)]
-struct FleetInner {
+pub(super) struct FleetInner {
     groups: BTreeMap<String, WorkerGroupState>,
-    workers: BTreeMap<String, WorkerRecord>,
-    active_alerts: Vec<AlertEvent>,
-    alert_last_sent_ms: HashMap<String, u64>,
+    pub(super) workers: BTreeMap<String, WorkerRecord>,
 }
 
 /// Thread-safe Fleet Control Plane engine managing worker groups, signed immutable bundles,
 /// canary rollouts, rollbacks, worker telemetry, alerting, RBAC, and audit logging.
 #[derive(Debug)]
 pub struct FleetManager {
-    data_dir: Option<PathBuf>,
+    pub(super) data_dir: Option<PathBuf>,
     signing_secret: Option<Vec<u8>>,
-    alerts_cfg: AlertingConfig,
+    pub(super) alerts_cfg: AlertingConfig,
     http_client: HallowHttpClient,
-    inner: RwLock<FleetInner>,
+    pub(super) inner: RwLock<FleetInner>,
+    pub(super) alerts: Alerts,
+    pub(super) history: Arc<History>,
+    pub(super) kept: Kept,
+    pub(super) upgrades: Upgrades,
+    pub(super) prices: Prices,
     pub auth: Arc<AuthManager>,
     pub audit: Arc<AuditLog>,
-    pub capture: Arc<LiveCaptureHub>,
+    pub(crate) machines: Arc<Machines>,
     pub gitops: Arc<GitOpsManager>,
     pub ha: Option<Arc<HaCoordinator>>,
     pub opamp: Arc<crate::enterprise::opamp::OpAmpRegistry>,
     pub saved_queries: Arc<SavedQueryStore>,
     pub cold_alerts: Arc<crate::control::cold_alerts::ColdAlertStore>,
+    /// The company login, when it is set up.
+    pub company: Option<CompanyLogin>,
+    /// The same with SAML.
+    pub saml: Option<SamlLogin>,
+    /// Hours until people have to sign in again.
+    pub session_hours: u64,
+    /// The first admin is made here, because the settings let nobody in.
+    needs_admin: bool,
+    /// This leader ran before, without any sign-in.
+    ran_without_sign_in: bool,
     ha_node_id: String,
     ui_enabled: bool,
+    /// Which folders of stored logs the leader itself can read.
+    storage_access: Mutex<BTreeMap<String, Access>>,
 }
+
+/// When the storage was asked, and why it cannot be read.
+type Access = (Instant, Result<(), String>);
+
+/// How long the answer of a storage counts.
+const ACCESS_KNOWN: Duration = Duration::from_mins(5);
+
+/// Name of the shared file with people, keys and sessions.
+const ACCOUNTS_FILE: &str = "accounts.json";
 
 impl FleetManager {
     /// Initialize a [`FleetManager`], reloading any persisted worker groups & audit trail.
@@ -389,8 +400,14 @@ impl FleetManager {
     /// # Errors
     /// Returns a diagnostic string on invalid auth/TLS/HA config or disk state error.
     pub fn open(cfg: &LeaderConfig) -> Result<Self, String> {
-        let auth = Arc::new(AuthManager::from_config(&cfg.auth)?);
+        let accounts_path = cfg.data_dir.as_ref().map(|d| d.join(ACCOUNTS_FILE));
         let audit_path = cfg.data_dir.as_ref().map(|d| d.join("audit.jsonl"));
+        let ran_without_sign_in = audit_path.as_ref().is_some_and(|p| p.exists())
+            && accounts_path.as_ref().is_some_and(|p| !p.exists());
+        let accounts = Arc::new(Accounts::open(accounts_path)?);
+        let auth = Arc::new(AuthManager::with_accounts(&cfg.auth, accounts)?);
+        let company = CompanyLogin::new(&cfg.auth.oidc, &cfg.auth.public_url)?;
+        let saml = SamlLogin::new(&cfg.auth.saml, &cfg.auth.public_url)?;
         let audit = Arc::new(AuditLog::open(audit_path)?);
         let saved_queries_path = cfg.data_dir.as_ref().map(|d| d.join("saved_queries.json"));
         let saved_queries = Arc::new(SavedQueryStore::open(saved_queries_path)?);
@@ -398,7 +415,6 @@ impl FleetManager {
         let cold_alerts = Arc::new(crate::control::cold_alerts::ColdAlertStore::open(
             cold_alerts_path,
         )?);
-        let capture = Arc::new(LiveCaptureHub::new(cfg.capture_capacity));
         let gitops = Arc::new(GitOpsManager::new(cfg.gitops.clone())?);
         let ha = if cfg.ha.enabled {
             Some(Arc::new(HaCoordinator::new(&cfg.ha)?))
@@ -409,9 +425,20 @@ impl FleetManager {
         let http_client = build_http_client(&cfg.tls, false)
             .map_err(|e| format!("failed creating leader HTTP client: {e}"))?;
 
+        let alerts = Alerts::open(
+            cfg.data_dir.as_ref().map(|dir| dir.join(ALERTS_FILE)),
+            cfg.alerts.channels(),
+            Timing {
+                after_ms: cfg.alerts.alert_after_ms,
+                repeat_ms: cfg.alerts.cooldown_ms,
+            },
+            &cfg.auth.public_url,
+            http_client.clone(),
+        )?;
         let mut inner = FleetInner::default();
         if let Some(ref dir) = cfg.data_dir {
             load_groups_from_disk(dir, &mut inner.groups)?;
+            inner.workers = known_machines(dir);
         }
         inner
             .groups
@@ -426,23 +453,117 @@ impl FleetManager {
                 bundles: BTreeMap::new(),
             });
 
+        let history = History::open(cfg.data_dir.as_deref())?;
+        history.set_prices(stored_prices(cfg.data_dir.as_deref())?);
         Ok(Self {
             data_dir: cfg.data_dir.clone(),
             signing_secret: cfg.resolve_signing_secret().map(String::into_bytes),
             alerts_cfg: cfg.alerts.clone(),
+            machines: Arc::new(Machines::new(http_client.clone())),
+            upgrades: Upgrades::open(cfg.data_dir.as_deref(), &cfg.upgrades, http_client.clone())?,
+            prices: Prices::new(&cfg.model_prices, http_client.clone()),
             http_client,
             inner: RwLock::new(inner),
+            alerts,
+            history: Arc::new(history),
+            kept: Kept::new(cfg.data_dir.as_deref()),
             auth,
             audit,
-            capture,
             gitops,
             ha,
             opamp: Arc::new(crate::enterprise::opamp::OpAmpRegistry::default()),
             saved_queries,
             cold_alerts,
+            company,
+            saml,
+            session_hours: cfg.auth.session_hours.clamp(1, 24 * 30),
+            needs_admin: !cfg.auth.lets_people_in(),
+            ran_without_sign_in,
             ha_node_id,
             ui_enabled: cfg.ui_enabled,
+            storage_access: Mutex::default(),
         })
+    }
+
+    /// Save people, keys and sessions for the other leaders.
+    ///
+    /// # Errors
+    /// Returns a message if the shared storage cannot be written.
+    pub async fn share_accounts(&self) -> Result<(), String> {
+        let Some(ref ha) = self.ha else {
+            return Ok(());
+        };
+        ha.save_state(ACCOUNTS_FILE, self.auth.accounts.to_json()?)
+            .await
+    }
+
+    /// Make the first admin when nobody can sign in yet. Returns the text to print.
+    ///
+    /// # Errors
+    /// Returns a message if the account cannot be saved.
+    pub async fn first_start(&self, reset_admin: bool) -> Result<Option<String>, String> {
+        let accounts = &self.auth.accounts;
+        let first = self.needs_admin && !accounts.has_people();
+        let active = self.ha.as_ref().is_none_or(|ha| ha.is_active());
+        if !active || !(first || reset_admin) {
+            return Ok(None);
+        }
+        // For people who keep the password in a secret store.
+        let chosen = std::env::var("HALLOW_ADMIN_PASSWORD")
+            .ok()
+            .filter(|p| !p.is_empty());
+        let made = accounts.set_admin(chosen.as_deref())?;
+        // Machines that already report here keep doing so. The console asks to give them keys.
+        let had_machines = self.ran_without_sign_in
+            || self
+                .inner
+                .read()
+                .is_ok_and(|g| g.groups.values().any(|g| g.active_version > 0));
+        if first && had_machines {
+            accounts.set_open_machines(true)?;
+        }
+        self.share_accounts().await?;
+        let mut text = match made {
+            Some(password) => format!(
+                "Sign in to the console with the name admin and this password:\n\n    {password}\n\n\
+                 It is shown only now, and you choose your own at the first sign-in."
+            ),
+            None => "Sign in to the console with the name admin and the password from \
+                     HALLOW_ADMIN_PASSWORD."
+                .to_owned(),
+        };
+        if self.data_dir.is_none() && self.ha.is_none() {
+            text.push_str("\nThere is no --data-dir, so accounts are gone when the leader stops.");
+        }
+        Ok(Some(text))
+    }
+
+    /// Regular work: save "last used" times, and make the first admin when this leader only now
+    /// became the active one.
+    async fn keep_accounts(&self) {
+        if self.ha.as_ref().is_some_and(|ha| !ha.is_active()) {
+            return;
+        }
+        match self.first_start(false).await {
+            Ok(Some(text)) => eprintln!("{text}"),
+            Ok(None) => {}
+            Err(e) => eprintln!("cannot make the first admin: {e}"),
+        }
+        match self.auth.accounts.save_times() {
+            Ok(false) => {}
+            Ok(true) => {
+                if let Err(e) = self.share_accounts().await {
+                    eprintln!("cannot share the accounts: {e}");
+                }
+            }
+            Err(e) => eprintln!("cannot save the accounts: {e}"),
+        }
+    }
+
+    /// The group a machine reported before, if any.
+    pub(super) fn group_of(&self, worker_id: &str) -> Option<String> {
+        let guard = self.inner.read().ok()?;
+        guard.workers.get(worker_id).map(|w| w.hb.group.clone())
     }
 
     /// Return HA status JSON for `GET /api/v1/ha/status`.
@@ -455,9 +576,11 @@ impl FleetManager {
 
     /// Render Leader operational & HA metrics in Prometheus text exposition format.
     pub fn metrics_prometheus(&self) -> String {
-        let (workers, groups, alerts) = self.inner.read().map_or((0, 0, 0), |g| {
-            (g.workers.len(), g.groups.len(), g.active_alerts.len())
-        });
+        let alerts = self.alerts.count(None);
+        let (workers, groups) = self
+            .inner
+            .read()
+            .map_or((0, 0), |g| (g.workers.len(), g.groups.len()));
         let (ha_enabled, ha_active, ha_epoch) = self.ha.as_ref().map_or((0u8, 1u8, 0u64), |ha| {
             let snap = ha.snapshot();
             (1, u8::from(ha.is_active()), snap.epoch)
@@ -501,14 +624,25 @@ impl FleetManager {
             let Some(rule) = self.cold_alerts.get_rule(&rule_id) else {
                 continue;
             };
-            let req =
-                crate::control::cold_alerts::ColdAlertStore::build_search_request(&rule, eval_ns);
-            let report_res = self.execute_distributed_search(&req).await;
+            let report_res = self.search_for_alert(&rule, eval_ns).await;
             let _ = self
                 .cold_alerts
                 .evaluate_rule_with_report(&rule_id, report_res, &self.http_client, now_ms, false)
                 .await;
         }
+    }
+
+    /// Run the search of an alert. Whoever saved it was allowed to read this folder.
+    async fn search_for_alert(
+        &self,
+        rule: &crate::control::cold_alerts::ColdAlertRule,
+        now_ns: u64,
+    ) -> Result<crate::search::SearchReport, String> {
+        let mut req =
+            crate::control::cold_alerts::ColdAlertStore::build_search_request(rule, now_ns);
+        self.open_archive(&Principal::local_admin(), &mut req)
+            .map_err(|e| e.to_string())?;
+        self.execute_distributed_search(&req).await
     }
 
     /// Evaluate a single cold-lake alert rule on demand (bypassing cooldown) and return JSON.
@@ -524,8 +658,7 @@ impl FleetManager {
         };
         let eval_ns = unix_now_ns();
         let now_ms = eval_ns / 1_000_000;
-        let req = crate::control::cold_alerts::ColdAlertStore::build_search_request(&rule, eval_ns);
-        let report_res = self.execute_distributed_search(&req).await;
+        let report_res = self.search_for_alert(&rule, eval_ns).await;
         let eval = self
             .cold_alerts
             .evaluate_rule_with_report(rule_id, report_res, &self.http_client, now_ms, true)
@@ -540,6 +673,71 @@ impl FleetManager {
             eval.to_json()
         );
         Ok((eval, combined))
+    }
+
+    /// The folders with stored logs, from every version of the settings and from the machines.
+    pub fn archives(&self) -> Archives {
+        let mut all = Archives::default();
+        if let Ok(inner) = self.inner.read() {
+            for group in inner.groups.values() {
+                for bundle in group.bundles.values() {
+                    all.add_settings(&group.name, &bundle.config_toml);
+                }
+            }
+            for worker in inner.workers.values() {
+                if let Some(ref place) = worker.hb.archive {
+                    all.add(&worker.hb.group, place.clone());
+                }
+            }
+        }
+        all
+    }
+
+    /// Point a search at the stored logs it asks for, when `who` may read them.
+    fn open_archive(
+        &self,
+        who: &Principal,
+        req: &mut crate::search::SearchRequest,
+    ) -> Result<(), AuthError> {
+        let place = self.archives().open(
+            who,
+            &ArchivePlace {
+                source: req.source.clone(),
+                region: req.region.clone(),
+                endpoint: req.endpoint.clone(),
+                allow_http: req.allow_http,
+                ..ArchivePlace::default()
+            },
+        )?;
+        if who.role != Role::Admin {
+            req.files.clear();
+        }
+        req.source = place.source;
+        req.region = place.region;
+        req.endpoint = place.endpoint;
+        req.allow_http = place.allow_http;
+        Ok(())
+    }
+
+    /// Whether `who` may use a saved search or alert that reads `source`.
+    fn may_read(&self, who: &Principal, source: &str) -> Result<(), AuthError> {
+        let place = ArchivePlace {
+            source: source.to_owned(),
+            ..ArchivePlace::default()
+        };
+        self.archives().open(who, &place).map(drop)
+    }
+
+    /// Whether a machine of `who` already sends to `endpoint`.
+    fn sends_to(&self, who: &Principal, endpoint: &str) -> bool {
+        let same = |known: &str| known.trim_end_matches('/') == endpoint.trim_end_matches('/');
+        self.inner.read().is_ok_and(|inner| {
+            inner
+                .workers
+                .values()
+                .filter(|w| who.sees(&w.hb.group))
+                .any(|w| w.hb.destinations.iter().any(|d| same(&d.endpoint)))
+        })
     }
 
     /// Return the active bundle TOML for `group` (or `"default"`) if published, used to push
@@ -611,6 +809,17 @@ impl FleetManager {
         let Some(ref ha) = self.ha else {
             return Ok(0);
         };
+        match ha.load_state(ACCOUNTS_FILE).await? {
+            Some(accounts) => self.auth.accounts.replace(&accounts)?,
+            // This leader ran alone before: from now on its people are for all leaders.
+            None if self.auth.accounts.has_people() && ha.is_active() => {
+                self.share_accounts().await?;
+            }
+            None => {}
+        }
+        if let Err(error) = self.health_from_ha().await {
+            log_event(LogLevel::Warn, "alerts_not_shared", &[("error", &error)]);
+        }
         let remote = ha.load_remote_groups().await?;
         if remote.is_empty() {
             return Ok(0);
@@ -711,7 +920,10 @@ impl FleetManager {
     ) -> Result<String, String> {
         let clean = name.trim();
         if !is_safe_group_name(clean) {
-            return Err("group name must be 1..=64 ASCII [A-Za-z0-9._-] without '..'".to_owned());
+            return Err(
+                "The name of a group has 1 to 64 letters, digits, dots, dashes or underscores"
+                    .to_owned(),
+            );
         }
         let mut guard = self
             .inner
@@ -755,14 +967,16 @@ impl FleetManager {
         Ok(bundle)
     }
 
-    fn upload_bundle_local(
+    pub(super) fn upload_bundle_local(
         &self,
         principal: &Principal,
         group: &str,
         config_toml: &str,
         description: &str,
     ) -> Result<BundleVersion, String> {
-        // Strict full-schema validation BEFORE accepting the bundle!
+        if config_toml.trim().is_empty() {
+            return Err("there are no settings in it".to_owned());
+        }
         HallowConfig::from_toml_str(config_toml)
             .map_err(|e| format!("bundle validation failed: {e}"))?;
 
@@ -832,8 +1046,21 @@ impl FleetManager {
         version: u64,
         canary_pct: u8,
     ) -> Result<(u64, u64, u8), String> {
+        self.deploy_if_still(principal, group, version, canary_pct, None)
+            .map_err(|e| e.message().to_owned())
+    }
+
+    /// Like `deploy_bundle`. With `seen`, only while that version is still the active one.
+    pub(super) fn deploy_if_still(
+        &self,
+        principal: &Principal,
+        group: &str,
+        version: u64,
+        canary_pct: u8,
+        seen: Option<u64>,
+    ) -> Result<(u64, u64, u8), ChangeError> {
         if !(1..=100).contains(&canary_pct) {
-            return Err("canary_pct must be within 1..=100".to_owned());
+            return Err("canary_pct must be within 1..=100".to_owned().into());
         }
         let mut guard = self
             .inner
@@ -844,7 +1071,10 @@ impl FleetManager {
             .get_mut(group)
             .ok_or_else(|| format!("worker group '{group}' not found"))?;
         if !grp.bundles.contains_key(&version) {
-            return Err(format!("bundle v{version} not found in group '{group}'"));
+            return Err(format!("bundle v{version} not found in group '{group}'").into());
+        }
+        if seen.is_some_and(|seen| seen != grp.active_version) {
+            return Err(moved_on(group, grp.active_version));
         }
         if canary_pct == 100 {
             if grp.active_version != 0 && grp.active_version != version {
@@ -870,6 +1100,55 @@ impl FleetManager {
             &format!("canary_pct={canary_pct}"),
         );
         Ok(res)
+    }
+
+    /// The settings of a group, and the machines that have them.
+    pub(super) fn group_now(&self, group: &str) -> Result<GroupNow, ChangeError> {
+        let guard = self
+            .inner
+            .read()
+            .map_err(|_| "fleet lock poisoned".to_owned())?;
+        let grp = guard
+            .groups
+            .get(group)
+            .ok_or_else(|| ChangeError::Missing(format!("worker group '{group}' not found")))?;
+        let machines = || guard.workers.values().filter(|w| w.hb.group == group);
+        let sent: BTreeSet<String> = [grp.active_version, grp.canary_version]
+            .iter()
+            .filter_map(|version| grp.bundles.get(version))
+            .flat_map(|bundle| destinations_in(&bundle.config_toml).destinations)
+            .map(|d| d.name)
+            .collect();
+        Ok(GroupNow {
+            active: grp.active_version,
+            trial: (grp.canary_version > 0).then_some((grp.canary_version, grp.canary_pct)),
+            config_toml: grp
+                .bundles
+                .get(&grp.active_version)
+                .map(|b| b.config_toml.clone())
+                .unwrap_or_default(),
+            machines: machines().count(),
+            own: machines()
+                .flat_map(|w| w.hb.destinations.iter().map(|d| d.name.clone()))
+                .filter(|name| !sent.contains(name))
+                .collect(),
+            own_parts: machines().flat_map(|w| w.hb.own_parts.clone()).collect(),
+        })
+    }
+
+    /// The settings of one version.
+    pub(super) fn version_text(&self, group: &str, version: u64) -> Result<String, ChangeError> {
+        let guard = self
+            .inner
+            .read()
+            .map_err(|_| "fleet lock poisoned".to_owned())?;
+        let bundle = guard
+            .groups
+            .get(group)
+            .and_then(|g| g.bundles.get(&version));
+        bundle.map(|b| b.config_toml.clone()).ok_or_else(|| {
+            ChangeError::Missing(format!("the group '{group}' has no version {version}"))
+        })
     }
 
     /// One-click Rollback: aborts an active Canary immediately, or reverts `active_version`
@@ -945,11 +1224,11 @@ impl FleetManager {
             .get(&to_ver)
             .map(|b| b.config_toml.as_str())
             .ok_or_else(|| format!("bundle v{to_ver} not found"))?;
-        Ok(unified_line_diff(
+        Ok(line_diff(
             &format!("{group}@v{from_ver}"),
-            from_text,
+            &hide_secrets(from_text),
             &format!("{group}@v{to_ver}"),
-            to_text,
+            &hide_secrets(to_text),
         ))
     }
 
@@ -961,14 +1240,10 @@ impl FleetManager {
 
     /// Record a worker heartbeat and deterministically compute its target bundle version
     /// (honoring Canary rollout percentage monotonically across the group's registered workers).
-    pub fn record_heartbeat(&self, hb: WorkerHeartbeat) -> HeartbeatReply {
+    pub fn record_heartbeat(&self, mut hb: WorkerHeartbeat) -> HeartbeatReply {
         let now = unix_now_ns();
         let Ok(mut guard) = self.inner.write() else {
-            return HeartbeatReply {
-                target_version: 0,
-                target_sha256: String::new(),
-                canary_assigned: false,
-            };
+            return HeartbeatReply::default();
         };
 
         // Ensure group exists if a new worker auto-registers into a named group.
@@ -987,15 +1262,38 @@ impl FleetManager {
             });
 
         let wid = hb.worker_id.clone();
-        guard.workers.insert(
-            wid.clone(),
-            WorkerRecord {
+        let before = guard.workers.get_mut(&wid);
+        let was_busy = (before.as_ref()).is_some_and(|before| !before.hb.upgrade.to.is_empty());
+        let trouble = if let Some(before) = before {
+            let trouble = before.trouble.after(&before.hb, &mut hb, now / 1_000_000);
+            self.history.add(&before.hb, &hb, now / 1_000_000);
+            if hb.agents.is_none() {
+                hb.agents = before.hb.agents.take();
+            }
+            if hb.patterns.is_none() {
+                hb.patterns = before.hb.patterns.take();
+            }
+            if hb.log_types.is_none() {
+                hb.log_types = before.hb.log_types.take();
+            }
+            trouble
+        } else {
+            self.kept.later();
+            Trouble::default().after(&hb.clone(), &mut hb, now / 1_000_000)
+        };
+        if hb.stopping && hb.in_kubernetes {
+            // A new one with another name takes its place.
+            guard.workers.remove(&wid);
+        } else {
+            let record = WorkerRecord {
                 hb,
                 last_seen_ns: now,
                 target_version: 0,
                 canary_assigned: false,
-            },
-        );
+                trouble,
+            };
+            guard.workers.insert(wid.clone(), record);
+        }
 
         let (target_ver, canary_assigned, target_sha) =
             resolve_worker_assignment(&guard, &group_name, &wid);
@@ -1004,153 +1302,28 @@ impl FleetManager {
             rec.target_version = target_ver;
             rec.canary_assigned = canary_assigned;
         }
+        let upgrade_to = self
+            .upgrades
+            .next_for(&mut guard, &wid, was_busy, now / 1_000_000);
 
         HeartbeatReply {
             target_version: target_ver,
             target_sha256: target_sha,
             canary_assigned,
-        }
-    }
-
-    /// Evaluate worker health, DLQ growth, and failure thresholds; dispatch Webhook/Slack/PagerDuty alerts.
-    pub async fn evaluate_alerts(&self) -> Vec<AlertEvent> {
-        let now_ns = unix_now_ns();
-        let current_ms = now_ns / 1_000_000;
-        let mut to_notify = Vec::new();
-        let alerts = {
-            let Ok(mut guard) = self.inner.write() else {
-                return Vec::new();
-            };
-            let mut active = Vec::new();
-            for rec in guard.workers.values() {
-                let age_ms = current_ms.saturating_sub(rec.last_seen_ns / 1_000_000);
-                if age_ms > self.alerts_cfg.stale_worker_after_ms {
-                    active.push(AlertEvent {
-                        key: format!("stale:{}", rec.hb.worker_id),
-                        severity: "critical".to_owned(),
-                        worker_id: rec.hb.worker_id.clone(),
-                        group: rec.hb.group.clone(),
-                        message: format!(
-                            "worker '{}' heartbeat stale for {} ms",
-                            rec.hb.worker_id, age_ms
-                        ),
-                        fired_ns: now_ns,
-                    });
-                }
-                if self.alerts_cfg.dlq_alert_threshold > 0
-                    && rec.hb.dest_dlq_written >= self.alerts_cfg.dlq_alert_threshold
-                {
-                    active.push(AlertEvent {
-                        key: format!("dlq:{}", rec.hb.worker_id),
-                        severity: "warning".to_owned(),
-                        worker_id: rec.hb.worker_id.clone(),
-                        group: rec.hb.group.clone(),
-                        message: format!(
-                            "worker '{}' wrote {} batches to DLQ",
-                            rec.hb.worker_id, rec.hb.dest_dlq_written
-                        ),
-                        fired_ns: now_ns,
-                    });
-                }
-                if self.alerts_cfg.failure_alert_threshold > 0
-                    && rec.hb.dest_failures >= self.alerts_cfg.failure_alert_threshold
-                {
-                    active.push(AlertEvent {
-                        key: format!("failures:{}", rec.hb.worker_id),
-                        severity: "critical".to_owned(),
-                        worker_id: rec.hb.worker_id.clone(),
-                        group: rec.hb.group.clone(),
-                        message: format!(
-                            "worker '{}' recorded {} destination delivery failures",
-                            rec.hb.worker_id, rec.hb.dest_failures
-                        ),
-                        fired_ns: now_ns,
-                    });
-                }
-            }
-            for ev in &active {
-                let last_ms = guard.alert_last_sent_ms.get(&ev.key).copied().unwrap_or(0);
-                if last_ms == 0 || current_ms.saturating_sub(last_ms) >= self.alerts_cfg.cooldown_ms
-                {
-                    guard.alert_last_sent_ms.insert(ev.key.clone(), current_ms);
-                    to_notify.push(ev.clone());
-                }
-            }
-            guard.active_alerts.clone_from(&active);
-            active
-        };
-
-        for alert in &to_notify {
-            self.dispatch_alert_notifications(alert).await;
-        }
-        alerts
-    }
-
-    async fn dispatch_alert_notifications(&self, alert: &AlertEvent) {
-        if !self.alerts_cfg.webhook_url.trim().is_empty() {
-            let mut body = String::new();
-            alert.write_json(&mut body);
-            let _ = post_json_fire_and_forget(
-                &self.http_client,
-                self.alerts_cfg.webhook_url.trim(),
-                body,
-            )
-            .await;
-        }
-        if !self.alerts_cfg.slack_webhook_url.trim().is_empty() {
-            let mut body = String::from("{\"text\":");
-            push_json_str(
-                &mut body,
-                &format!(
-                    "[Hallow {}] {} (group={}): {}",
-                    alert.severity.to_uppercase(),
-                    alert.worker_id,
-                    alert.group,
-                    alert.message
-                ),
-            );
-            body.push('}');
-            let _ = post_json_fire_and_forget(
-                &self.http_client,
-                self.alerts_cfg.slack_webhook_url.trim(),
-                body,
-            )
-            .await;
-        }
-        if !self.alerts_cfg.pagerduty_routing_key.trim().is_empty()
-            && !self.alerts_cfg.pagerduty_url.trim().is_empty()
-        {
-            let mut body = String::from("{\"routing_key\":");
-            push_json_str(&mut body, self.alerts_cfg.pagerduty_routing_key.trim());
-            body.push_str(",\"event_action\":\"trigger\",\"dedup_key\":");
-            push_json_str(&mut body, &alert.key);
-            body.push_str(",\"payload\":{\"summary\":");
-            push_json_str(&mut body, &alert.message);
-            body.push_str(",\"source\":");
-            push_json_str(&mut body, &alert.worker_id);
-            body.push_str(",\"severity\":");
-            push_json_str(&mut body, &alert.severity);
-            body.push_str("}}");
-            let _ = post_json_fire_and_forget(
-                &self.http_client,
-                self.alerts_cfg.pagerduty_url.trim(),
-                body,
-            )
-            .await;
+            upgrade_to,
         }
     }
 
     /// Return aggregated fleet overview JSON for `GET /api/v1/overview`.
-    pub fn overview_json(&self) -> String {
+    pub fn overview_json(&self, who: &Principal) -> String {
         let now_ms = unix_now_ns() / 1_000_000;
         let Ok(guard) = self.inner.read() else {
             return "{}".to_owned();
         };
-        let mut healthy = 0usize;
-        let mut stale = 0usize;
+        let (mut healthy, mut stopped, mut stale) = (0usize, 0usize, 0usize);
         let mut logs_in = 0u64;
         let mut spans_in = 0u64;
-        let mut logs_folded = 0u64;
+        let mut logs_held_back = 0u64;
         let mut traces_dropped = 0u64;
         let mut pii_redactions = 0u64;
         let mut dest_sent = 0u64;
@@ -1158,19 +1331,18 @@ impl FleetManager {
         let mut dest_dlq = 0u64;
         let mut cut = VolumeCut::default();
 
-        for rec in guard.workers.values() {
-            let age_ms = now_ms.saturating_sub(rec.last_seen_ns / 1_000_000);
-            if age_ms <= self.alerts_cfg.stale_worker_after_ms {
-                healthy += 1;
-            } else {
-                stale += 1;
+        for rec in guard.workers.values().filter(|w| who.sees(&w.hb.group)) {
+            match self.state_of(rec, now_ms) {
+                "healthy" => healthy += 1,
+                "stopped" => stopped += 1,
+                _ => stale += 1,
             }
             let c = VolumeCut::of(&rec.hb);
             cut.received = cut.received.saturating_add(c.received);
             cut.removed = cut.removed.saturating_add(c.removed);
             logs_in = logs_in.saturating_add(rec.hb.logs_ingested);
             spans_in = spans_in.saturating_add(rec.hb.spans_ingested);
-            logs_folded = logs_folded.saturating_add(rec.hb.logs_folded);
+            logs_held_back = logs_held_back.saturating_add(rec.hb.logs_folded);
             traces_dropped = traces_dropped.saturating_add(rec.hb.traces_dropped);
             pii_redactions = pii_redactions.saturating_add(rec.hb.pii_redactions);
             dest_sent = dest_sent.saturating_add(rec.hb.dest_events_sent);
@@ -1178,16 +1350,16 @@ impl FleetManager {
             dest_dlq = dest_dlq.saturating_add(rec.hb.dest_dlq_written);
         }
         format!(
-            "{{\"mode\":\"leader\",\"version\":\"{}\",\"workers_total\":{},\"workers_healthy\":{},\"workers_stale\":{},\"groups_total\":{},\"active_alerts\":{},\"logs_ingested\":{},\"spans_ingested\":{},\"logs_folded\":{},\"traces_dropped\":{},\"pii_redactions\":{},\"dest_events_sent\":{},\"dest_failures\":{},\"dest_dlq_written\":{},\"events_received\":{},\"events_removed\":{},\"hot_reduction_pct\":{:.2}}}",
+            "{{\"mode\":\"leader\",\"version\":\"{}\",\"workers_total\":{},\"workers_healthy\":{},\"workers_stopped\":{},\"workers_stale\":{},\"groups_total\":{},\"active_alerts\":{},\"logs_ingested\":{},\"spans_ingested\":{},\"logs_held_back\":{logs_held_back},\"logs_folded\":{logs_held_back},\"traces_dropped\":{},\"pii_redactions\":{},\"dest_events_sent\":{},\"dest_failures\":{},\"dest_dlq_written\":{},\"events_received\":{},\"events_removed\":{},\"hot_reduction_pct\":{:.2}}}",
             crate::VERSION,
-            guard.workers.len(),
+            healthy + stopped + stale,
             healthy,
+            stopped,
             stale,
-            guard.groups.len(),
-            guard.active_alerts.len(),
+            guard.groups.keys().filter(|g| who.sees(g)).count(),
+            self.alerts.count(Some(who)),
             logs_in,
             spans_in,
-            logs_folded,
             traces_dropped,
             pii_redactions,
             dest_sent,
@@ -1200,12 +1372,13 @@ impl FleetManager {
     }
 
     /// Return all worker groups and bundle metadata as JSON.
-    pub fn groups_json(&self) -> String {
+    pub fn groups_json(&self, who: &Principal) -> String {
         let Ok(guard) = self.inner.read() else {
             return "{\"groups\":[]}".to_owned();
         };
         let mut out = String::from("{\"groups\":[");
-        for (idx, grp) in guard.groups.values().enumerate() {
+        let groups = guard.groups.values().filter(|g| who.sees(&g.name));
+        for (idx, grp) in groups.enumerate() {
             if idx > 0 {
                 out.push(',');
             }
@@ -1270,22 +1443,19 @@ impl FleetManager {
     }
 
     /// Return all registered workers and their live status/convergence as JSON.
-    pub fn workers_json(&self) -> String {
+    pub fn workers_json(&self, who: &Principal) -> String {
         let now_ms = unix_now_ns() / 1_000_000;
         let Ok(guard) = self.inner.read() else {
             return "{\"workers\":[]}".to_owned();
         };
         let mut out = String::from("{\"workers\":[");
-        for (i, rec) in guard.workers.values().enumerate() {
+        let workers = guard.workers.values().filter(|w| who.sees(&w.hb.group));
+        for (i, rec) in workers.enumerate() {
             if i > 0 {
                 out.push(',');
             }
             let age_ms = now_ms.saturating_sub(rec.last_seen_ns / 1_000_000);
-            let status = if age_ms <= self.alerts_cfg.stale_worker_after_ms {
-                "healthy"
-            } else {
-                "stale"
-            };
+            let status = self.state_of(rec, now_ms);
             let (target_ver, canary_assigned, _) =
                 resolve_worker_assignment(&guard, &rec.hb.group, &rec.hb.worker_id);
             out.push_str("{\"worker_id\":");
@@ -1314,20 +1484,20 @@ impl FleetManager {
                 rec.hb.cpu_shards
             );
             push_json_str(&mut out, &rec.hb.last_reload_error);
-            out.push('}');
+            let _ = write!(out, ",\"upgrade\":{}}}", self.upgrades.stand(rec));
         }
         out.push_str("]}");
         out
     }
 
     /// Return aggregated per-destination delivery & DLQ metrics across all workers.
-    pub fn destinations_json(&self) -> String {
+    pub fn destinations_json(&self, who: &Principal) -> String {
         let Ok(guard) = self.inner.read() else {
             return "{\"destinations\":[]}".to_owned();
         };
         let mut out = String::from("{\"destinations\":[");
         let mut first = true;
-        for rec in guard.workers.values() {
+        for rec in guard.workers.values().filter(|w| who.sees(&w.hb.group)) {
             for d in &rec.hb.destinations {
                 if !first {
                     out.push(',');
@@ -1335,6 +1505,8 @@ impl FleetManager {
                 first = false;
                 out.push_str("{\"worker_id\":");
                 push_json_str(&mut out, &rec.hb.worker_id);
+                out.push_str(",\"group\":");
+                push_json_str(&mut out, &rec.hb.group);
                 out.push_str(",\"admin_url\":");
                 push_json_str(&mut out, &rec.hb.admin_url);
                 out.push_str(",\"name\":");
@@ -1351,72 +1523,196 @@ impl FleetManager {
                 push_json_str(&mut out, &d.dlq_uri);
                 let _ = write!(
                     out,
-                    ",\"events_sent\":{},\"batches_sent\":{},\"bytes_sent\":{},\"failures\":{},\"dlq_written\":{},\"dlq_replayed\":{},\"failovers\":{}}}",
+                    ",\"events_sent\":{},\"batches_sent\":{},\"bytes_sent\":{},\"failures\":{},\"dlq_written\":{},\"dlq_replayed\":{},\"failovers\":{},\"failing_ms\":{},\"refused\":{},\"lost\":{},\"held_back\":{},\"problem\":",
                     d.events_sent,
                     d.batches_sent,
                     d.bytes_sent,
                     d.failures,
                     d.dlq_written,
                     d.dlq_replayed,
-                    d.failovers
+                    d.failovers,
+                    d.failing_ms,
+                    d.refused,
+                    d.dropped,
+                    d.held_back
+                );
+                push_json_str(&mut out, &d.problem);
+                out.push('}');
+            }
+        }
+        out.push_str("],\"stopped\":[");
+        for (name, group) in guard.groups.iter().filter(|(name, _)| who.sees(name)) {
+            if let Some(now) = group.bundles.get(&group.active_version) {
+                push_stopped(
+                    &mut out,
+                    name,
+                    &destinations_in(&now.config_toml).destinations,
                 );
             }
         }
-        out.push_str("]}");
+        out.push_str("],\"groups\":");
+        let groups: Vec<_> = (guard.groups.keys().filter(|name| who.sees(name)))
+            .map(|name| {
+                let machines = || guard.workers.values().filter(|w| w.hb.group == *name);
+                let keep_all = |w: &&WorkerRecord| {
+                    let archive = w.hb.archive.as_ref();
+                    archive.is_some_and(|archive| archive.keeps_all)
+                };
+                serde_json::json!({
+                    "name": name,
+                    "machines": machines().count(),
+                    "keep_all": machines().filter(keep_all).count(),
+                })
+            })
+            .collect();
+        let _ = write!(out, "{}}}", serde_json::json!(groups));
         out
     }
 
-    /// Return active alerts JSON.
-    pub fn alerts_json(&self) -> String {
-        let Ok(guard) = self.inner.read() else {
-            return "{\"alerts\":[]}".to_owned();
-        };
-        let mut out = String::from("{\"alerts\":[");
-        for (i, a) in guard.active_alerts.iter().enumerate() {
-            if i > 0 {
-                out.push(',');
-            }
-            a.write_json(&mut out);
-        }
-        out.push_str("]}");
-        out
-    }
-
-    fn first_healthy_worker_admin_url(&self, requested_worker: Option<&str>) -> Option<String> {
-        let guard = self.inner.read().ok()?;
-        if let Some(wid) = requested_worker
-            && let Some(rec) = guard.workers.get(wid)
-            && !rec.hb.admin_url.is_empty()
-        {
-            return Some(rec.hb.admin_url.clone());
-        }
-        guard
-            .workers
-            .values()
-            .find(|w| !w.hb.admin_url.is_empty())
-            .map(|w| w.hb.admin_url.clone())
-    }
-
-    fn healthy_searchable_workers(&self) -> Vec<(String, String)> {
+    /// The machines that are running and that `who` may do this with: all of them, or those of one
+    /// `group`, or one `worker`.
+    fn running(
+        &self,
+        who: &Principal,
+        action: Action,
+        group: Option<&str>,
+        worker: Option<&str>,
+    ) -> Vec<Machine> {
         let now_ms = unix_now_ns() / 1_000_000;
         let Ok(guard) = self.inner.read() else {
             return Vec::new();
         };
+        let is_wanted = |asked: Option<&str>, name: &str| {
+            asked.is_none_or(|asked| asked.is_empty() || asked == name)
+        };
         guard
             .workers
             .iter()
-            .filter_map(|(wid, rec)| {
-                let age_ms = now_ms.saturating_sub(rec.last_seen_ns / 1_000_000);
-                let url = rec.hb.admin_url.trim();
-                let valid_scheme = url.starts_with("http://") || url.starts_with("https://");
-                (age_ms <= self.alerts_cfg.stale_worker_after_ms && valid_scheme)
-                    .then(|| (wid.clone(), url.trim_end_matches('/').to_owned()))
+            .filter(|(id, rec)| {
+                self.reports(rec, now_ms)
+                    && is_wanted(group, &rec.hb.group)
+                    && is_wanted(worker, id)
+                    && who.allows(action, Some(&rec.hb.group))
             })
+            .map(|(id, rec)| Machine {
+                id: id.clone(),
+                group: rec.hb.group.clone(),
+                admin_url: rec.hb.admin_url.trim().to_owned(),
+            })
+            .filter(|machine| !machine.admin_url.is_empty() || self.machines.has_line(&machine.id))
             .collect()
+    }
+
+    /// Those of `machines` that store their logs and can send them to the destination `dest`.
+    fn with_stored_logs(
+        &self,
+        mut machines: Vec<Machine>,
+        dest: &str,
+    ) -> Result<Vec<Machine>, &'static str> {
+        let Ok(guard) = self.inner.read() else {
+            return Err("the machines are not known now");
+        };
+        let says = |machine: &Machine, test: fn(&WorkerHeartbeat, &str) -> bool| {
+            let known = guard.workers.get(&machine.id);
+            known.is_some_and(|rec| test(&rec.hb, dest))
+        };
+        machines.retain(|m| says(m, |hb, dest| hb.destinations.iter().any(|d| d.name == dest)));
+        if machines.is_empty() {
+            return Err("no machine that is connected now sends to this destination");
+        }
+        machines.retain(|m| says(m, |hb, _| hb.archive.is_some()));
+        if machines.is_empty() {
+            return Err("the machines that send to this destination do not store their logs");
+        }
+        Ok(machines)
+    }
+
+    /// The machine that does the test that `body` asks for: one of the group that it names, because
+    /// what counts is what those machines reach. Without one the leader does it.
+    fn tester(
+        &self,
+        who: &Principal,
+        action: Action,
+        body: &[u8],
+    ) -> Result<Option<Machine>, AuthError> {
+        let mut group = String::new();
+        let _ = mini_json::for_each_object_field(body, |key, value| {
+            if key == "group" {
+                group = mini_json::value_as_string(value);
+            }
+        });
+        if group.is_empty() {
+            return Ok(None);
+        }
+        if !who.allows(action, Some(&group)) {
+            let msg = format!("you cannot test connections for {group}");
+            return Err(AuthError::Forbidden(msg));
+        }
+        let machines = self.running(who, action, Some(&group), None);
+        Ok(machines.into_iter().next())
+    }
+
+    /// Let `machine` do a test. Its answer says which machine that was.
+    async fn test_at(
+        &self,
+        machine: &Machine,
+        path: &str,
+        body: Bytes,
+    ) -> (Response<ControlBody>, String) {
+        let asked = self
+            .machines
+            .fetch(machine, Method::POST, path, body, TEST_TIMEOUT);
+        let answer = asked.await.and_then(|(status, body)| {
+            let body: serde_json::Map<String, serde_json::Value> =
+                serde_json::from_slice(&body).map_err(|e| e.to_string())?;
+            Ok((status, body))
+        });
+        match answer {
+            Ok((status, mut body)) => {
+                let works = body.get("reachable").or_else(|| body.get("ok"));
+                let works = works.is_some_and(|works| works == true);
+                body.insert("tested_by".to_owned(), machine.id.as_str().into());
+                let body = serde_json::Value::Object(body).to_string();
+                let summary = format!("by={} works={works}", machine.id);
+                (json_resp(status, body), summary)
+            }
+            Err(e) => (
+                json_resp(StatusCode::BAD_GATEWAY, json_error(&e)),
+                format!("by={} failed: {e}", machine.id),
+            ),
+        }
+    }
+
+    /// The machines that may read this folder of stored logs: those of the groups that write to it.
+    /// Only admins read folders that no group writes to, and any machine may help them.
+    fn readers(&self, source: &str) -> Vec<Machine> {
+        let groups = self.archives().groups_of(source);
+        let mut machines = self.running(&Principal::local_admin(), Action::Read, None, None);
+        machines.retain(|machine| groups.is_empty() || groups.contains(&machine.group));
+        machines
+    }
+
+    /// Whether the leader itself can read the folder of `req`. It asks the storage again after
+    /// [`ACCESS_KNOWN`].
+    async fn storage_access(&self, req: &crate::search::SearchRequest) -> Result<(), String> {
+        let known = || {
+            let all = self.storage_access.lock();
+            let mut all = all.unwrap_or_else(PoisonError::into_inner);
+            all.retain(|_, (asked, _)| asked.elapsed() < ACCESS_KNOWN);
+            all
+        };
+        let before = known().get(&req.source).map(|(_, access)| access.clone());
+        if let Some(access) = before {
+            return access;
+        }
+        let access = crate::search::check_access(req).await;
+        known().insert(req.source.clone(), (Instant::now(), access.clone()));
+        access
     }
 
     /// Execute a Cold Lake search, optionally sharding matched files across healthy workers when
     /// `req.distributed` is `true` with automatic local failover for any unreachable shard.
+    /// Where only the machines can read the storage, one of them does the whole search.
     ///
     /// # Errors
     /// Returns a diagnostic error string on invalid search parameters or storage failure.
@@ -1424,11 +1720,15 @@ impl FleetManager {
         &self,
         req: &crate::search::SearchRequest,
     ) -> Result<crate::search::SearchReport, String> {
-        if !req.distributed {
-            return crate::search::execute_search(req).await;
+        let workers = self.readers(&req.source);
+        if !workers.is_empty()
+            && let Err(why) = self.storage_access(req).await
+        {
+            return search_on_one_machine(&self.machines, &workers, req)
+                .await
+                .map_err(|error| if error.is_empty() { why } else { error });
         }
-        let workers = self.healthy_searchable_workers();
-        if workers.is_empty() {
+        if !req.distributed || workers.is_empty() {
             return crate::search::execute_search(req).await;
         }
         let (matched_files, files_pruned) = crate::search::list_matching_files(req).await?;
@@ -1453,8 +1753,7 @@ impl FleetManager {
 
         let mut handles = Vec::with_capacity(active_workers);
         for (idx, shard_files) in shards.into_iter().enumerate() {
-            let admin_url = workers[idx].1.clone();
-            let client = self.http_client.clone();
+            let (machines, machine) = (Arc::clone(&self.machines), workers[idx].clone());
             let shard_req = crate::search::SearchRequest {
                 distributed: false,
                 offset: 0,
@@ -1464,7 +1763,7 @@ impl FleetManager {
                 ..req.clone()
             };
             handles.push(tokio::spawn(async move {
-                query_worker_shard_with_failover(client, admin_url, shard_req).await
+                query_worker_shard_with_failover(&machines, &machine, shard_req).await
             }));
         }
 
@@ -1489,45 +1788,68 @@ impl FleetManager {
     }
 }
 
+/// Let one of `readers` do the whole search. The error is what a machine said, or empty when none
+/// answered.
+async fn search_on_one_machine(
+    machines: &Machines,
+    readers: &[Machine],
+    req: &crate::search::SearchRequest,
+) -> Result<crate::search::SearchReport, String> {
+    let whole = crate::search::SearchRequest {
+        distributed: false,
+        ..req.clone()
+    };
+    let body = Bytes::from(whole.to_json());
+    let started = Instant::now();
+    let mut said = String::new();
+    for machine in readers {
+        let left = DISTRIBUTED_SEARCH_TIMEOUT.saturating_sub(started.elapsed());
+        if left.is_zero() {
+            break;
+        }
+        let answer = machines
+            .fetch(machine, Method::POST, "/api/v1/search", body.clone(), left)
+            .await;
+        let Ok((status, body)) = answer else {
+            continue;
+        };
+        if status == StatusCode::OK
+            && let Ok(report) = crate::search::SearchReport::from_json(&body)
+        {
+            return Ok(crate::search::SearchReport {
+                distributed: true,
+                workers_queried: 1,
+                ..report
+            });
+        }
+        let error = serde_json::from_slice::<serde_json::Value>(&body).ok();
+        if let Some(error) = error.as_ref().and_then(|e| e["error"].as_str()) {
+            said = format!("{}: {error}", machine.id);
+        }
+        if status == StatusCode::BAD_REQUEST {
+            break;
+        }
+    }
+    Err(said)
+}
+
 async fn query_worker_shard_with_failover(
-    client: HallowHttpClient,
-    admin_url: String,
+    machines: &Machines,
+    machine: &Machine,
     shard_req: crate::search::SearchRequest,
 ) -> Result<(crate::search::SearchReport, bool), String> {
-    if let Some(remote_rep) = query_worker_shard_http(&client, &admin_url, &shard_req).await {
-        return Ok((remote_rep, true));
+    let body = Bytes::from(shard_req.to_json());
+    let timeout = DISTRIBUTED_SEARCH_TIMEOUT;
+    let answer = machines
+        .fetch(machine, Method::POST, "/api/v1/search", body, timeout)
+        .await;
+    if let Ok((StatusCode::OK, body)) = answer
+        && let Ok(report) = crate::search::SearchReport::from_json(&body)
+    {
+        return Ok((report, true));
     }
     let local_rep = crate::search::execute_search(&shard_req).await?;
     Ok((local_rep, false))
-}
-
-async fn query_worker_shard_http(
-    client: &HallowHttpClient,
-    admin_url: &str,
-    shard_req: &crate::search::SearchRequest,
-) -> Option<crate::search::SearchReport> {
-    let url = format!("{admin_url}/api/v1/search");
-    let http_req = Request::builder()
-        .method(Method::POST)
-        .uri(&url)
-        .header(CONTENT_TYPE, "application/json")
-        .body(Full::new(Bytes::from(shard_req.to_json())))
-        .ok()?;
-    let resp = tokio::time::timeout(DISTRIBUTED_SEARCH_TIMEOUT, client.request(http_req))
-        .await
-        .ok()?
-        .ok()?;
-    if resp.status() != StatusCode::OK {
-        return None;
-    }
-    let bytes = tokio::time::timeout(
-        DISTRIBUTED_SEARCH_TIMEOUT,
-        read_body_bounded(resp.into_body(), MAX_DISTRIBUTED_SEARCH_RESPONSE_BYTES),
-    )
-    .await
-    .ok()?
-    .ok()?;
-    crate::search::SearchReport::from_json(&bytes).ok()
 }
 
 fn resolve_worker_assignment(
@@ -1743,6 +2065,8 @@ fn load_groups_from_disk(
 pub struct RunningLeader {
     pub addr: SocketAddr,
     pub fleet: Arc<FleetManager>,
+    /// How to sign in for the first time, when this start made the first admin.
+    pub first_admin: Option<String>,
     shutdown_tx: Option<watch::Sender<bool>>,
     server_task: Option<JoinHandle<()>>,
     alert_task: Option<JoinHandle<()>>,
@@ -1755,6 +2079,7 @@ impl RunningLeader {
         if let Some(tx) = self.shutdown_tx.take() {
             let _ = tx.send(true);
         }
+        self.fleet.machines.close();
         if let Some(t) = self.ha_task.take() {
             let _ = t.await;
         }
@@ -1775,6 +2100,7 @@ impl RunningLeader {
         if let Some(tx) = self.shutdown_tx.take() {
             let _ = tx.send(true);
         }
+        self.fleet.machines.close();
         if let Some(t) = self.ha_task.take() {
             t.abort();
             let _ = t.await;
@@ -1846,6 +2172,7 @@ pub async fn start_leader(mut cfg: LeaderConfig) -> Result<RunningLeader, String
     } else {
         None
     };
+    let first_admin = fleet.first_start(cfg.reset_admin).await?;
 
     let alert_fleet = Arc::clone(&fleet);
     let jwks_enabled = !cfg.auth.jwt.jwks_url.trim().is_empty();
@@ -1858,8 +2185,10 @@ pub async fn start_leader(mut cfg: LeaderConfig) -> Result<RunningLeader, String
             tokio::select! {
                 _ = alert_shutdown.changed() => break,
                 _ = tick.tick() => {
-                    let _ = alert_fleet.evaluate_alerts().await;
+                    alert_fleet.evaluate_alerts().await;
+                    alert_fleet.keep_health().await;
                     alert_fleet.evaluate_due_cold_alerts().await;
+                    alert_fleet.keep_accounts().await;
                     if jwks_enabled {
                         jwks_ticks = jwks_ticks.wrapping_add(1);
                         // Refresh JWKS every 5 minutes (60 * 5s) for live key rotation.
@@ -1883,12 +2212,13 @@ pub async fn start_leader(mut cfg: LeaderConfig) -> Result<RunningLeader, String
             tokio::select! {
                 _ = shutdown_rx.changed() => break,
                 accepted = listener.accept() => {
-                    let Ok((stream, _)) = accepted else { continue };
+                    let Ok((stream, peer)) = accepted else { continue };
                     let _ = stream.set_nodelay(true);
                     let f = Arc::clone(&srv_fleet);
                     let acc = tls_acceptor.clone();
                     let mut c_shut = shutdown_rx.clone();
                     let h = tokio::spawn(async move {
+                        let conn_info = Conn { ip: peer.ip(), tls: acc.is_some() };
                         if let Some(acceptor) = acc {
                             let Ok(Ok(tls_stream)) = tokio::time::timeout(
                                 Duration::from_secs(5),
@@ -1909,14 +2239,19 @@ pub async fn start_leader(mut cfg: LeaderConfig) -> Result<RunningLeader, String
                                 let pc = peer_cert.clone();
                                 async move {
                                     Ok::<_, Infallible>(
-                                        Box::pin(handle_leader_req(req, fleet, pc.as_deref()))
-                                            .await,
+                                        Box::pin(handle_leader_req(
+                                            req,
+                                            fleet,
+                                            pc.as_deref(),
+                                            conn_info,
+                                        ))
+                                        .await,
                                     )
                                 }
                             });
                             let builder = AutoServerBuilder::new(TokioExecutor::new());
                             let mut conn = std::pin::pin!(
-                                builder.serve_connection(TokioIo::new(tls_stream), svc)
+                                builder.serve_connection_with_upgrades(TokioIo::new(tls_stream), svc)
                             );
                             tokio::select! {
                                 _ = conn.as_mut() => {}
@@ -1930,13 +2265,14 @@ pub async fn start_leader(mut cfg: LeaderConfig) -> Result<RunningLeader, String
                                 let fleet = Arc::clone(&f);
                                 async move {
                                     Ok::<_, Infallible>(
-                                        Box::pin(handle_leader_req(req, fleet, None)).await,
+                                        Box::pin(handle_leader_req(req, fleet, None, conn_info))
+                                            .await,
                                     )
                                 }
                             });
                             let builder = AutoServerBuilder::new(TokioExecutor::new());
                             let mut conn = std::pin::pin!(
-                                builder.serve_connection(TokioIo::new(stream), svc)
+                                builder.serve_connection_with_upgrades(TokioIo::new(stream), svc)
                             );
                             tokio::select! {
                                 _ = conn.as_mut() => {}
@@ -1960,11 +2296,22 @@ pub async fn start_leader(mut cfg: LeaderConfig) -> Result<RunningLeader, String
     Ok(RunningLeader {
         addr,
         fleet,
+        first_admin,
         shutdown_tx: Some(shutdown_tx),
         server_task: Some(server_task),
         alert_task: Some(alert_task),
         ha_task,
     })
+}
+
+#[cfg(unix)]
+async fn wait_for(signal: &mut Option<tokio::signal::unix::Signal>) {
+    match signal {
+        Some(s) => {
+            let _ = s.recv().await;
+        }
+        None => std::future::pending().await,
+    }
 }
 
 /// Run the Leader server until `SIGINT`/`SIGTERM`, writing startup address to `stdout`.
@@ -1973,11 +2320,14 @@ pub async fn start_leader(mut cfg: LeaderConfig) -> Result<RunningLeader, String
 /// Returns an error string if startup fails.
 pub async fn run_leader_until_signal<W: std::io::Write>(
     cfg: LeaderConfig,
+    config_path: Option<&Path>,
     stdout: &mut W,
 ) -> Result<(), String> {
     #[cfg(unix)]
     let mut sigterm =
         tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate()).ok();
+    #[cfg(unix)]
+    let mut sighup = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::hangup()).ok();
     let leader = start_leader(cfg).await?;
     let _ = writeln!(
         stdout,
@@ -1985,18 +2335,31 @@ pub async fn run_leader_until_signal<W: std::io::Write>(
         crate::VERSION,
         leader.addr
     );
+    if let Some(ref text) = leader.first_admin {
+        let _ = writeln!(stdout, "\n{text}\n");
+    }
     let _ = stdout.flush();
 
     #[cfg(unix)]
-    tokio::select! {
-        _ = tokio::signal::ctrl_c() => {}
-        () = async {
-            if let Some(ref mut s) = sigterm {
-                let _ = s.recv().await;
-            } else {
-                std::future::pending::<()>().await;
+    loop {
+        tokio::select! {
+            _ = tokio::signal::ctrl_c() => break,
+            () = wait_for(&mut sigterm) => break,
+            () = wait_for(&mut sighup) => {
+                let text = match config_path.map(LeaderConfig::from_file) {
+                    None => "SIGHUP: there is no settings file to read again".to_owned(),
+                    Some(Ok(new)) => {
+                        leader.fleet.auth.reload(&new.auth);
+                        "SIGHUP: access tokens and certificate rules are read again. \
+                         Other settings need a restart."
+                            .to_owned()
+                    }
+                    Some(Err(e)) => format!("SIGHUP: nothing changed, {e}"),
+                };
+                let _ = writeln!(stdout, "{text}");
+                let _ = stdout.flush();
             }
-        } => {}
+        }
     }
     #[cfg(not(unix))]
     let _ = tokio::signal::ctrl_c().await;
@@ -2010,6 +2373,119 @@ async fn handle_leader_req(
     req: Request<Incoming>,
     fleet: Arc<FleetManager>,
     peer_cert_der: Option<&[u8]>,
+    conn: Conn,
+) -> Response<ControlBody> {
+    let asked = (!matches!(*req.method(), Method::GET | Method::HEAD)).then(|| {
+        (
+            req.headers().clone(),
+            format!("{} {}", req.method(), req.uri().path()),
+        )
+    });
+    let audit_fleet = Arc::clone(&fleet);
+    let resp = answer_leader_req(req, fleet, peer_cert_der, conn).await;
+    // Someone who is signed in tried to change something they may not.
+    if resp.status() == StatusCode::FORBIDDEN
+        && let Some((headers, what)) = asked
+        && let Ok(who) = audit_fleet
+            .auth
+            .authenticate_with_peer_cert(&headers, peer_cert_der)
+    {
+        audit_fleet
+            .audit
+            .record(&who, "refused", &what, "denied", "");
+    }
+    resp
+}
+
+/// Whether a request comes from a person's browser: from the console, or on the way back from the
+/// company login.
+fn from_browser(headers: &http::HeaderMap) -> bool {
+    headers.contains_key(CONSOLE_HEADER) || cookie_names_start_with(headers, "hallow_")
+}
+
+/// A standby leader passes what the console asks on to the active one, so people see the same
+/// whichever leader they reach.
+async fn pass_to_active(
+    fleet: &FleetManager,
+    leader_url: &str,
+    req: Request<Incoming>,
+) -> Response<ControlBody> {
+    let failed = |msg: &str| json_resp(StatusCode::BAD_GATEWAY, json_error(msg));
+    let (head, body) = req.into_parts();
+    let Ok(body) = read_body_bounded(body, MAX_API_BODY_BYTES).await else {
+        return json_resp(
+            StatusCode::BAD_REQUEST,
+            json_error("the request is too large"),
+        );
+    };
+    let path = head
+        .uri
+        .path_and_query()
+        .map_or("/", http::uri::PathAndQuery::as_str);
+    let mut builder = Request::builder()
+        .method(head.method)
+        .uri(format!("{}{path}", leader_url.trim_end_matches('/')))
+        .header(PASSED_ON, "1");
+    for (name, value) in &head.headers {
+        if !HOP_HEADERS.contains(&name.as_str()) {
+            builder = builder.header(name, value);
+        }
+    }
+    let Ok(out) = builder.body(Full::new(body)) else {
+        return failed("the active leader has a bad address");
+    };
+    let answer = tokio::time::timeout(Duration::from_mins(1), fleet.http_client.request(out)).await;
+    let Ok(Ok(answer)) = answer else {
+        return failed("the active leader does not answer");
+    };
+    let (mut head, mut body) = answer.into_parts();
+    for name in HOP_HEADERS {
+        head.headers.remove(*name);
+    }
+    let (tx, rx) = mpsc::channel::<Bytes>(64);
+    tokio::spawn(async move {
+        while let Some(Ok(frame)) = body.frame().await {
+            if let Ok(data) = frame.into_data()
+                && tx.send(data).await.is_err()
+            {
+                break;
+            }
+        }
+    });
+    Response::from_parts(head, ControlBody::stream(rx))
+}
+
+/// The HTTP API for an assistant that came over this connection.
+fn api_for_assistant(
+    fleet: &Arc<FleetManager>,
+    peer_cert_der: Option<&[u8]>,
+    conn: Conn,
+) -> mcp::Api {
+    let (fleet, cert) = (Arc::clone(fleet), peer_cert_der.map(Arc::<[u8]>::from));
+    Arc::new(move |req| {
+        let (fleet, cert) = (Arc::clone(&fleet), cert.clone());
+        Box::pin(async move { handle_leader_req(req, fleet, cert.as_deref(), conn).await })
+    })
+}
+
+/// Marks a request that a standby leader passed on, so it never goes in circles.
+const PASSED_ON: &str = "x-hallow-passed-on";
+/// Headers that belong to one connection and are not passed on.
+const HOP_HEADERS: &[&str] = &[
+    "connection",
+    "content-length",
+    "host",
+    "keep-alive",
+    "transfer-encoding",
+    "upgrade",
+];
+
+#[allow(clippy::too_many_lines)]
+async fn answer_leader_req(
+    req: Request<Incoming>,
+    fleet: Arc<FleetManager>,
+    peer_cert_der: Option<&[u8]>,
+    conn: Conn,
 ) -> Response<ControlBody> {
     let method = req.method().clone();
     let path = req.uri().path().to_owned();
@@ -2029,6 +2505,16 @@ async fn handle_leader_req(
         _ => {}
     }
 
+    if let Some(ref ha) = fleet.ha
+        && !ha.is_active()
+        && ((path.starts_with("/api/") && from_browser(req.headers())) || path == mcp::PATH)
+        && !req.headers().contains_key(PASSED_ON)
+        && let Some(url) = ha.active_leader_url()
+        && url != ha.advertise_url()
+    {
+        return pass_to_active(&fleet, &url, req).await;
+    }
+
     // Active-Standby HA write-fencing: redirect mutating requests to the Active leader (307)
     // or return 503 if no active leader is currently elected.
     if let Some(ref ha) = fleet.ha
@@ -2041,99 +2527,36 @@ async fn handle_leader_req(
         return standby_redirect_or_unavailable(ha, req.uri());
     }
 
+    if signin::owns(&path) {
+        return signin::handle(req, &fleet, peer_cert_der, conn).await;
+    }
+    if let Err(e) = signin::check_same_site(&method, req.headers()) {
+        return auth_err_resp(&e);
+    }
+    if health::is_ours(&method, &path) {
+        return health::handle(req, &fleet, peer_cert_der).await;
+    }
+
     let authz = |headers: &http::HeaderMap, action: Action, group: Option<&str>| {
         fleet
             .auth
             .authorize_with_peer_cert(headers, peer_cert_der, action, group)
     };
 
+    if path == mcp::PATH {
+        if let Err(e) = authz(req.headers(), Action::Read, None) {
+            return auth_err_resp(&e);
+        }
+        let api = api_for_assistant(&fleet, peer_cert_der, conn);
+        return mcp::answer(req, true, api).await;
+    }
+
     match (method.clone(), path.as_str()) {
-        (Method::GET, "/api/v1/auth/saml/metadata") => {
-            let xml = render_sp_metadata(fleet.auth.saml_config());
-            let mut resp = Response::new(ControlBody::full(Bytes::from(xml)));
-            *resp.status_mut() = StatusCode::OK;
-            resp.headers_mut().insert(
-                CONTENT_TYPE,
-                HeaderValue::from_static("application/samlmetadata+xml; charset=utf-8"),
-            );
-            resp
-        }
-        (Method::GET, "/api/v1/auth/saml/login") => {
-            let saml_cfg = fleet.auth.saml_config();
-            if !saml_cfg.enabled {
-                return json_resp(
-                    StatusCode::BAD_REQUEST,
-                    json_error("SAML 2.0 SSO is not enabled on this leader"),
-                );
-            }
-            let q = parse_query_params(query_str.as_deref());
-            let relay = q
-                .get("RelayState")
-                .or_else(|| q.get("relay_state"))
-                .map(String::as_str);
-            let now_secs = i64::try_from(unix_now_ns() / 1_000_000_000).unwrap_or(0);
-            match build_authn_request_redirect(saml_cfg, relay, now_secs) {
-                Ok(url) => {
-                    let mut resp = Response::new(ControlBody::static_bytes(b""));
-                    *resp.status_mut() = StatusCode::FOUND;
-                    if let Ok(loc) = HeaderValue::from_str(&url) {
-                        resp.headers_mut().insert(LOCATION, loc);
-                    }
-                    resp
-                }
-                Err(msg) => json_resp(StatusCode::BAD_REQUEST, json_error(&msg)),
-            }
-        }
-        (Method::POST, "/api/v1/auth/saml/acs") => {
-            let saml_cfg = fleet.auth.saml_config();
-            if !saml_cfg.enabled {
-                return json_resp(
-                    StatusCode::BAD_REQUEST,
-                    json_error("SAML 2.0 SSO is not enabled on this leader"),
-                );
-            }
-            let Ok(body) = read_body_bounded(req.into_body(), MAX_API_BODY_BYTES).await else {
-                return json_resp(
-                    StatusCode::BAD_REQUEST,
-                    json_error("SAML ACS body too large"),
-                );
-            };
-            let saml_b64 = parse_form_urlencoded_field(&body, "SAMLResponse").or_else(|| {
-                let mut found = None;
-                let _ = mini_json::for_each_object_field(&body, |k, v| {
-                    if k == "SAMLResponse" {
-                        found = Some(mini_json::value_as_string(v));
-                    }
-                });
-                found
-            });
-            let Some(b64) = saml_b64 else {
-                return json_resp(
-                    StatusCode::BAD_REQUEST,
-                    json_error("missing SAMLResponse form parameter"),
-                );
-            };
-            let now_secs = i64::try_from(unix_now_ns() / 1_000_000_000).unwrap_or(0);
-            match verify_saml_response(saml_cfg, &b64, now_secs) {
-                Ok(assertion) => {
-                    let principal = assertion.to_principal();
-                    fleet.audit.record(
-                        &principal,
-                        "saml.login",
-                        &assertion.issuer,
-                        "ok",
-                        &format!("role={}", assertion.role.as_str()),
-                    );
-                    json_resp(StatusCode::OK, assertion.to_json())
-                }
-                Err(msg) => json_resp(StatusCode::UNAUTHORIZED, json_error(&msg)),
-            }
-        }
         (Method::GET, "/api/v1/config" | "/api/v1/groups") => {
-            if let Err(e) = authz(req.headers(), Action::Read, None) {
-                return auth_err_resp(&e);
+            match authz(req.headers(), Action::Read, None) {
+                Ok(who) => json_resp(StatusCode::OK, fleet.groups_json(&who)),
+                Err(e) => auth_err_resp(&e),
             }
-            json_resp(StatusCode::OK, fleet.groups_json())
         }
         (Method::GET, "/api/v1/gitops/status") => {
             if let Err(e) = authz(req.headers(), Action::Read, None) {
@@ -2247,122 +2670,50 @@ async fn handle_leader_req(
             };
             handle_pack_preview_body(&body)
         }
-        (Method::POST, "/api/v1/packs/install") => {
-            let headers = req.headers().clone();
-            if let Err(e) = authz(&headers, Action::Edit, None) {
+        (Method::GET, "/api/v1/config/settings") => {
+            let q = parse_query_params(query_str.as_deref());
+            let group = q.get("group").map_or("default", |g| g.trim()).to_owned();
+            if let Err(e) = authz(req.headers(), Action::Read, Some(&group)) {
                 return auth_err_resp(&e);
             }
-            let Ok(body) = read_body_bounded(req.into_body(), MAX_API_BODY_BYTES).await else {
-                return json_resp(
-                    StatusCode::BAD_REQUEST,
-                    json_error("pack install body too large"),
-                );
-            };
-            let (pack_id, group, canary_pct) = parse_pack_install_body(&body);
-            let p = match authz(&headers, Action::Edit, Some(&group)) {
-                Ok(p) => p,
-                Err(e) => return auth_err_resp(&e),
-            };
-            let Some(pack) = crate::control::packs::find_pack(&pack_id) else {
-                return json_resp(
-                    StatusCode::NOT_FOUND,
-                    json_error(&format!("unknown pack '{pack_id}'")),
-                );
-            };
-            let desc = format!("Install Pack: {}", pack.name);
-            let bundle = match fleet.upload_bundle_local(&p, &group, pack.config_toml, &desc) {
-                Ok(b) => b,
-                Err(msg) => return json_resp(StatusCode::BAD_REQUEST, json_error(&msg)),
-            };
-            match fleet.deploy_bundle_local(&p, &group, bundle.version, canary_pct) {
-                Ok((active, canary, pct)) => {
-                    if let Err(msg) = fleet
-                        .replicate_group_to_ha(&group, Some(bundle.version))
-                        .await
-                    {
-                        return json_resp(StatusCode::SERVICE_UNAVAILABLE, json_error(&msg));
-                    }
-                    let mut out =
-                        String::from("{\"installed\":true,\"mode\":\"leader\",\"pack_id\":");
-                    push_json_str(&mut out, pack.id);
-                    out.push_str(",\"group\":");
-                    push_json_str(&mut out, &group);
-                    let _ = write!(
-                        out,
-                        ",\"version\":{},\"active_version\":{active},\"canary_version\":{canary},\"canary_pct\":{pct}}}",
-                        bundle.version
-                    );
-                    json_resp(StatusCode::OK, out)
-                }
-                Err(msg) => json_resp(StatusCode::BAD_REQUEST, json_error(&msg)),
-            }
+            change_resp(fleet.settings_json(&group))
         }
-        (Method::POST, "/api/v1/config/apply") => {
+        (Method::POST, "/api/v1/config/plan") => {
+            let headers = req.headers().clone();
+            if let Err(e) = authz(&headers, Action::Read, None) {
+                return auth_err_resp(&e);
+            }
+            let change = match read_change(req).await {
+                Ok(change) => change,
+                Err(resp) => return resp,
+            };
+            if let Err(e) = authz(&headers, Action::Read, Some(change.group())) {
+                return auth_err_resp(&e);
+            }
+            change_resp(fleet.plan_json(&change))
+        }
+        (Method::POST, "/api/v1/config/apply" | "/api/v1/packs/install") => {
             let headers = req.headers().clone();
             if let Err(e) = authz(&headers, Action::Edit, None) {
                 return auth_err_resp(&e);
             }
-            let Ok(body) = read_body_bounded(req.into_body(), MAX_API_BODY_BYTES).await else {
-                return json_resp(
-                    StatusCode::BAD_REQUEST,
-                    json_error("config apply body too large"),
-                );
+            let change = match read_change(req).await {
+                Ok(change) => change,
+                Err(resp) => return resp,
             };
-            let mut group = "default".to_owned();
-            let mut config_toml = String::new();
-            let mut desc = "Live Console Apply".to_owned();
-            let mut canary_pct = 100u8;
-            if body.first().copied() == Some(b'{') {
-                let _ = mini_json::for_each_object_field(&body, |k, v| match k {
-                    "group" => {
-                        let g = mini_json::value_as_string(v);
-                        if !g.trim().is_empty() {
-                            group = g;
-                        }
-                    }
-                    "config_toml" => config_toml = mini_json::value_as_string(v),
-                    "description" => {
-                        let d = mini_json::value_as_string(v);
-                        if !d.trim().is_empty() {
-                            desc = d;
-                        }
-                    }
-                    "canary_pct" => {
-                        canary_pct = u8::try_from(parse_u64_slice(v)).unwrap_or(100);
-                    }
-                    _ => {}
-                });
-            } else if let Ok(raw) = std::str::from_utf8(&body) {
-                raw.clone_into(&mut config_toml);
-            }
-            let p = match authz(&headers, Action::Edit, Some(&group)) {
+            let p = match authz(&headers, Action::Edit, Some(change.group())) {
                 Ok(p) => p,
                 Err(e) => return auth_err_resp(&e),
             };
-            let bundle = match fleet.upload_bundle_local(&p, &group, &config_toml, &desc) {
-                Ok(b) => b,
-                Err(msg) => return json_resp(StatusCode::BAD_REQUEST, json_error(&msg)),
-            };
-            match fleet.deploy_bundle_local(&p, &group, bundle.version, canary_pct) {
-                Ok((active, canary, pct)) => {
-                    if let Err(msg) = fleet
-                        .replicate_group_to_ha(&group, Some(bundle.version))
-                        .await
-                    {
-                        return json_resp(StatusCode::SERVICE_UNAVAILABLE, json_error(&msg));
-                    }
-                    let mut out = String::from("{\"applied\":true,\"mode\":\"leader\",\"group\":");
-                    push_json_str(&mut out, &group);
-                    let _ = write!(out, ",\"version\":{},\"sha256\":", bundle.version);
-                    push_json_str(&mut out, &bundle.sha256);
-                    let _ = write!(
-                        out,
-                        ",\"active_version\":{active},\"canary_version\":{canary},\"canary_pct\":{pct}}}"
-                    );
-                    json_resp(StatusCode::OK, out)
-                }
-                Err(msg) => json_resp(StatusCode::BAD_REQUEST, json_error(&msg)),
+            let done = fleet.apply_change(&p, &change);
+            if let Ok((version @ 1.., _)) = done
+                && let Err(msg) = fleet
+                    .replicate_group_to_ha(change.group(), Some(version))
+                    .await
+            {
+                return json_resp(StatusCode::SERVICE_UNAVAILABLE, json_error(&msg));
             }
+            change_resp(done.map(|(_, json)| json))
         }
         (Method::GET, "/api/v1/whoami") => match authz(req.headers(), Action::Read, None) {
             Ok(p) => {
@@ -2371,7 +2722,7 @@ async fn handle_leader_req(
                 let _ = write!(
                     body,
                     ",\"mode\":\"leader\",\"saml_enabled\":{},\"mtls_enabled\":{},\"jwt_enabled\":{},\"crypto_provider\":\"{}\"}}",
-                    fleet.auth.saml_config().enabled,
+                    fleet.saml.is_some(),
                     fleet.auth.mtls_enabled(),
                     fleet.auth.jwt_enabled(),
                     crate::tls::crypto_provider_name()
@@ -2380,18 +2731,14 @@ async fn handle_leader_req(
             }
             Err(e) => auth_err_resp(&e),
         },
-        (Method::GET, "/api/v1/overview") => {
-            if let Err(e) = authz(req.headers(), Action::Read, None) {
-                return auth_err_resp(&e);
-            }
-            json_resp(StatusCode::OK, fleet.overview_json())
-        }
-        (Method::GET, "/api/v1/destinations") => {
-            if let Err(e) = authz(req.headers(), Action::Read, None) {
-                return auth_err_resp(&e);
-            }
-            json_resp(StatusCode::OK, fleet.destinations_json())
-        }
+        (Method::GET, "/api/v1/overview") => match authz(req.headers(), Action::Read, None) {
+            Ok(who) => json_resp(StatusCode::OK, fleet.overview_json(&who)),
+            Err(e) => auth_err_resp(&e),
+        },
+        (Method::GET, "/api/v1/destinations") => match authz(req.headers(), Action::Read, None) {
+            Ok(who) => json_resp(StatusCode::OK, fleet.destinations_json(&who)),
+            Err(e) => auth_err_resp(&e),
+        },
         (Method::POST, "/api/v1/connections/test") => {
             let p = match authz(req.headers(), Action::Operate, None) {
                 Ok(p) => p,
@@ -2403,14 +2750,26 @@ async fn handle_leader_req(
                     json_error("connection test body too large"),
                 );
             };
-            let (resp, summary) = handle_connection_test_body(&body).await;
+            // (new settings may name variables with secrets)
+            let asked = ConnectionTest::parse(&body);
+            let action = if asked.settings.is_empty() {
+                Action::Operate
+            } else {
+                Action::Edit
+            };
+            let (resp, summary) = match fleet.tester(&p, action, &body) {
+                Ok(Some(machine)) => fleet.test_at(&machine, &path, body).await,
+                Ok(None) => handle_connection_test_body(&body, None).await,
+                Err(e) => return auth_err_resp(&e),
+            };
             fleet
                 .audit
                 .record(&p, "connection.test", "connector", "ok", &summary);
             resp
         }
         (Method::POST, "/api/v1/collectors/test") => {
-            let p = match authz(req.headers(), Action::Operate, None) {
+            // (it may name variables with secrets, as settings may)
+            let p = match authz(req.headers(), Action::Edit, None) {
                 Ok(p) => p,
                 Err(e) => return auth_err_resp(&e),
             };
@@ -2420,22 +2779,30 @@ async fn handle_leader_req(
                     json_error("collector test body too large"),
                 );
             };
-            let (resp, summary) = handle_collector_test_body(&body).await;
+            let (resp, summary) = match fleet.tester(&p, Action::Edit, &body) {
+                Ok(Some(machine)) => fleet.test_at(&machine, &path, body).await,
+                Ok(None) if names_a_variable(&body) => {
+                    let msg = "the variable is on your machines, and none of this group is running. \
+                               Enter a key for this test instead";
+                    return json_resp(StatusCode::BAD_REQUEST, json_error(msg));
+                }
+                Ok(None) => handle_collector_test_body(&body).await,
+                Err(e) => return auth_err_resp(&e),
+            };
             fleet
                 .audit
                 .record(&p, "collector.test", "collector", "ok", &summary);
             resp
         }
-        (Method::GET, "/api/v1/workers") => {
-            if let Err(e) = authz(req.headers(), Action::Read, None) {
-                return auth_err_resp(&e);
-            }
-            json_resp(StatusCode::OK, fleet.workers_json())
-        }
+        (Method::GET, "/api/v1/workers") => match authz(req.headers(), Action::Read, None) {
+            Ok(who) => json_resp(StatusCode::OK, fleet.workers_json(&who)),
+            Err(e) => auth_err_resp(&e),
+        },
         (Method::POST, "/api/v1/workers/heartbeat") => {
-            if let Err(e) = authz(req.headers(), Action::Operate, None) {
-                return auth_err_resp(&e);
-            }
+            let who = match authz(req.headers(), Action::Work, None) {
+                Ok(who) => who,
+                Err(e) => return auth_err_resp(&e),
+            };
             let Ok(body) = read_body_bounded(req.into_body(), MAX_API_BODY_BYTES).await else {
                 return json_resp(
                     StatusCode::BAD_REQUEST,
@@ -2443,8 +2810,44 @@ async fn handle_leader_req(
                 );
             };
             match WorkerHeartbeat::from_json(&body) {
-                Ok(hb) => json_resp(StatusCode::OK, fleet.record_heartbeat(hb).to_json()),
+                Ok(hb) => {
+                    let before = fleet.group_of(&hb.worker_id);
+                    for group in [Some(&hb.group), before.as_ref()].into_iter().flatten() {
+                        if !who.allows(Action::Work, Some(group)) {
+                            let msg = format!("this key is not for the group {group}");
+                            return json_resp(StatusCode::FORBIDDEN, json_error(&msg));
+                        }
+                    }
+                    let reply = serde_json::to_string(&fleet.record_heartbeat(hb));
+                    json_resp(StatusCode::OK, reply.unwrap_or_default())
+                }
                 Err(msg) => json_resp(StatusCode::BAD_REQUEST, json_error(&msg)),
+            }
+        }
+        (Method::GET, CONNECT_PATH) => {
+            let who = match authz(req.headers(), Action::Work, None) {
+                Ok(who) => who,
+                Err(e) => return auth_err_resp(&e),
+            };
+            let mut asked = parse_query_params(query_str.as_deref());
+            let (worker, group) = (asked.remove("worker"), asked.remove("group"));
+            let (Some(worker), Some(group)) = (worker, group) else {
+                let msg = "say which machine and group this is";
+                return json_resp(StatusCode::BAD_REQUEST, json_error(msg));
+            };
+            // Only for machines that report, under the same rules as their reports.
+            match fleet.group_of(&worker) {
+                Some(known) if known == group && who.allows(Action::Work, Some(&group)) => {
+                    fleet.machines.accept(req, worker)
+                }
+                Some(_) => {
+                    let msg = format!("this key is not for {worker} in the group {group}");
+                    json_resp(StatusCode::FORBIDDEN, json_error(&msg))
+                }
+                None => {
+                    let msg = format!("{worker} did not report yet");
+                    json_resp(StatusCode::CONFLICT, json_error(&msg))
+                }
             }
         }
         (Method::POST, "/api/v1/groups") => {
@@ -2470,7 +2873,7 @@ async fn handle_leader_req(
                     if let Err(msg) = fleet.replicate_group_to_ha(&clean, None).await {
                         return json_resp(StatusCode::SERVICE_UNAVAILABLE, json_error(&msg));
                     }
-                    json_resp(StatusCode::CREATED, fleet.groups_json())
+                    json_resp(StatusCode::CREATED, fleet.groups_json(&p))
                 }
                 Err(msg) => json_resp(StatusCode::BAD_REQUEST, json_error(&msg)),
             }
@@ -2492,11 +2895,22 @@ async fn handle_leader_req(
                     json_error("preview body must be UTF-8"),
                 );
             };
-            let parsed = match parse_preview_request_json(raw) {
+            let mut parsed = match parse_preview_request_json(raw) {
                 Ok(r) => r,
                 Err(msg) => return json_resp(StatusCode::BAD_REQUEST, json_error(&msg)),
             };
-            match PreviewEngine::run(&parsed, Some(&fleet.capture)) {
+            if parsed.wants_live_logs() {
+                let group = parsed.group.as_deref();
+                let machines = fleet.running(&p, Action::Preview, group, None);
+                let wanted = match LiveQuery::parse(Some(LIVE_LOGS)) {
+                    Ok(wanted) => wanted,
+                    Err(resp) => return resp,
+                };
+                let events = fleet.machines.live_events(machines, LIVE_LOGS, &wanted);
+                let answer = serde_json::json!({ "events": events.await });
+                parsed.add_events(&answer.to_string());
+            }
+            match PreviewEngine::run(&parsed) {
                 Ok(rep) => {
                     fleet.audit.record(
                         &p,
@@ -2528,8 +2942,24 @@ async fn handle_leader_req(
                 Ok(r) => r,
                 Err(msg) => return json_resp(StatusCode::BAD_REQUEST, json_error(&msg)),
             };
+            if let Some(ref toml) = parsed.config_toml
+                && p.role != Role::Admin
+                && HallowConfig::from_toml_str(toml)
+                    .is_ok_and(|cfg| cfg.lookups != crate::lookup::LookupsConfig::default())
+            {
+                let e = AuthError::Forbidden(
+                    "only an admin can test rules with lookup files, because they are read from \
+                     the leader's disk"
+                        .to_owned(),
+                );
+                return auth_err_resp(&e);
+            }
             let fallback_cfg = if parsed.config_toml.is_none() {
                 let grp = parsed.group.as_deref().unwrap_or("default");
+                if !p.sees(grp) {
+                    let e = AuthError::Forbidden(format!("you cannot see the group {grp}"));
+                    return auth_err_resp(&e);
+                }
                 match fleet.active_bundle_toml(grp) {
                     Some(toml_str) => match HallowConfig::from_toml_str(&toml_str) {
                         Ok(cfg) => Some(cfg),
@@ -2559,40 +2989,46 @@ async fn handle_leader_req(
                 Err(msg) => json_resp(StatusCode::BAD_REQUEST, json_error(&msg)),
             }
         }
-        (Method::GET, "/api/v1/capture") => {
-            if let Err(e) = authz(req.headers(), Action::Preview, None) {
-                return auth_err_resp(&e);
+        (Method::GET, "/api/v1/capture" | "/api/v1/capture/stream") => {
+            let who = match authz(req.headers(), Action::Preview, None) {
+                Ok(who) => who,
+                Err(e) => return auth_err_resp(&e),
+            };
+            let query = query_str.unwrap_or_default();
+            let wanted = match LiveQuery::parse(Some(&query)) {
+                Ok(wanted) => wanted,
+                Err(resp) => return resp,
+            };
+            let params = parse_query_params(Some(&query));
+            let asked = |name: &str| params.get(name).map(String::as_str);
+            let machines = fleet.running(&who, Action::Preview, asked("group"), asked("worker"));
+            if path == "/api/v1/capture" {
+                let events = fleet.machines.live_events(machines, &query, &wanted).await;
+                let body = serde_json::json!({ "events": events });
+                return json_resp(StatusCode::OK, body.to_string());
             }
-            handle_capture_snapshot(&fleet.capture, query_str.as_deref())
-        }
-        (Method::POST, "/api/v1/capture") => {
-            if let Err(e) = authz(req.headers(), Action::Preview, None) {
-                return auth_err_resp(&e);
-            }
-            handle_capture_control(&fleet.capture, req.into_body()).await
-        }
-        (Method::GET, "/api/v1/capture/stream") => {
-            if let Err(e) = authz(req.headers(), Action::Preview, None) {
-                return auth_err_resp(&e);
-            }
-            let params = parse_query_params(query_str.as_deref());
-            // If a healthy worker with admin_url is attached and local hub has no events, proxy worker SSE!
-            if let Some(worker_admin) =
-                fleet.first_healthy_worker_admin_url(params.get("worker").map(String::as_str))
-            {
-                return proxy_worker_sse(
-                    fleet.http_client.clone(),
-                    worker_admin,
-                    query_str.unwrap_or_default(),
-                    Arc::clone(&fleet.capture),
-                );
-            }
-            handle_capture_sse(Arc::clone(&fleet.capture), query_str.as_deref())
+            let place = [asked("worker"), asked("group")]
+                .into_iter()
+                .flatten()
+                .find(|name| !name.is_empty())
+                .unwrap_or("*");
+            let detail = format!("machines={}", machines.len());
+            fleet.audit.record(&who, "logs.watch", place, "ok", &detail);
+            fleet.machines.watch(machines, &query, &wanted)
         }
         (Method::GET, "/api/v1/audit") => {
-            if let Err(e) = authz(req.headers(), Action::Read, None) {
-                return auth_err_resp(&e);
-            }
+            let who = match authz(req.headers(), Action::Read, None) {
+                Ok(who) => who,
+                Err(e) => return auth_err_resp(&e),
+            };
+            let visible = |e: &AuditEntry| {
+                who.sees_all()
+                    || e.actor == who.subject
+                    || who
+                        .groups
+                        .iter()
+                        .any(|g| e.resource.split(':').next() == Some(g))
+            };
             let q = parse_query_params(query_str.as_deref());
             let limit = q.get("limit").and_then(|s| s.parse().ok()).unwrap_or(100);
             json_resp(
@@ -2603,6 +3039,7 @@ async fn handle_leader_req(
                         .filter(|s| !s.is_empty())
                         .map(String::as_str),
                     limit,
+                    visible,
                 ),
             )
         }
@@ -2612,54 +3049,109 @@ async fn handle_leader_req(
             }
             json_resp(StatusCode::OK, fleet.audit.verify_chain().to_json())
         }
-        (Method::GET, "/api/v1/alerts") => {
-            if let Err(e) = authz(req.headers(), Action::Read, None) {
-                return auth_err_resp(&e);
-            }
-            json_resp(StatusCode::OK, fleet.alerts_json())
-        }
-        (Method::POST, "/api/v1/alerts/evaluate") => {
-            let p = match authz(req.headers(), Action::Operate, None) {
-                Ok(p) => p,
-                Err(e) => return auth_err_resp(&e),
-            };
-            let alerts = fleet.evaluate_alerts().await;
-            fleet.audit.record(
-                &p,
-                "alerts.evaluate",
-                "fleet",
-                "ok",
-                &format!("active={}", alerts.len()),
-            );
-            json_resp(StatusCode::OK, fleet.alerts_json())
-        }
         (Method::POST, "/api/v1/dlq/replay") => {
             let p = match authz(req.headers(), Action::Operate, None) {
                 Ok(p) => p,
                 Err(e) => return auth_err_resp(&e),
             };
             let q = parse_query_params(query_str.as_deref());
-            let dest = q.get("dest").map_or("", String::as_str);
-            let Some(admin_url) =
-                fleet.first_healthy_worker_admin_url(q.get("worker").map(String::as_str))
-            else {
-                return json_resp(
-                    StatusCode::BAD_REQUEST,
-                    json_error("no connected worker with admin_url for DLQ replay"),
-                );
+            let asked = |name: &str| q.get(name).map(String::as_str);
+            let dest = asked("dest").unwrap_or_default();
+            let machines = fleet.running(&p, Action::Operate, asked("group"), asked("worker"));
+            if machines.is_empty() {
+                let msg = "none of these machines is connected";
+                return json_resp(StatusCode::BAD_REQUEST, json_error(msg));
+            }
+            let count = machines.len();
+            let path = format!("/api/v1/dlq/replay?dest={}", percent_encode(dest));
+            let answers = fleet
+                .machines
+                .fetch_all(machines, &Method::POST, &path, REPLAY_TIMEOUT)
+                .await;
+            let total = |name: &str| -> u64 {
+                let counts = answers.iter().filter_map(|(_, body)| body[name].as_u64());
+                counts.sum()
             };
-            let target_url = if dest.is_empty() {
-                format!("{}/-/dlq/replay", admin_url.trim_end_matches('/'))
-            } else {
-                format!(
-                    "{}/-/dlq/replay?dest={dest}",
-                    admin_url.trim_end_matches('/')
-                )
+            let done = serde_json::json!({
+                "scanned": total("scanned"),
+                "replayed": total("replayed"),
+                "failed": total("failed"),
+                "machines": count,
+                "answered": answers.len(),
+            })
+            .to_string();
+            let result = match answers.len() {
+                0 => "failed",
+                n if n < count => "partial",
+                _ => "ok",
             };
+            fleet.audit.record(&p, "dlq.replay", dest, result, &done);
+            if answers.is_empty() {
+                let msg = "none of these machines answered";
+                return json_resp(StatusCode::BAD_GATEWAY, json_error(msg));
+            }
+            json_resp(StatusCode::OK, done)
+        }
+        (Method::POST, "/api/v1/stored/send") => {
+            let p = match authz(req.headers(), Action::Operate, None) {
+                Ok(p) => p,
+                Err(e) => return auth_err_resp(&e),
+            };
+            let mut q = parse_query_params(query_str.as_deref());
+            let (group, worker) = (q.remove("group"), q.remove("worker"));
+            let bad = |msg: &str| json_resp(StatusCode::BAD_REQUEST, json_error(msg));
+            let mut ask = match SendStored::parse(q) {
+                Ok(ask) => ask,
+                Err(msg) => return bad(&msg),
+            };
+            let machines = fleet.running(&p, Action::Operate, group.as_deref(), worker.as_deref());
+            let machines = match fleet.with_stored_logs(machines, &ask.destination) {
+                Ok(machines) => machines,
+                Err(msg) => return bad(msg),
+            };
+            let count = machines.len();
+            ask.limit = ask.limit.div_ceil(count as u64);
+            let path = format!("/api/v1/stored/send?{}", ask.query());
+            let answers = fleet
+                .machines
+                .fetch_all(machines, &Method::POST, &path, REPLAY_TIMEOUT)
+                .await;
+            let total = |name: &str| -> u64 {
+                let counts = answers.iter().filter_map(|(_, body)| body[name].as_u64());
+                counts.sum()
+            };
+            let say = |name: &str| {
+                answers
+                    .iter()
+                    .filter(|(_, body)| body[name] == true)
+                    .count()
+            };
+            let (failed, running) = (total("failed") + total("unreadable"), say("running"));
+            let done = serde_json::json!({
+                "sent": total("sent"),
+                "already_sent": total("already_sent"),
+                "failed": total("failed"),
+                "unreadable": total("unreadable"),
+                "limit_reached": say("limit_reached") > 0,
+                "machines": count,
+                "answered": answers.len(),
+                "running": running,
+            })
+            .to_string();
+            let result = match answers.len() {
+                0 => "failed",
+                n if n < count || failed > 0 => "partial",
+                _ => "ok",
+            };
+            let what = format!("{done} {}", ask.query());
             fleet
                 .audit
-                .record(&p, "dlq.replay", dest, "ok", &target_url);
-            proxy_post_json(&fleet.http_client, &target_url, Bytes::new()).await
+                .record(&p, "stored.send", &ask.destination, result, &what);
+            if answers.is_empty() {
+                let msg = "none of these machines answered";
+                return json_resp(StatusCode::BAD_GATEWAY, json_error(msg));
+            }
+            json_resp(StatusCode::OK, done)
         }
         (Method::POST, "/api/v1/replay") => {
             let p = match authz(req.headers(), Action::Operate, None) {
@@ -2675,10 +3167,36 @@ async fn handle_leader_req(
                     json_error("replay body must be UTF-8"),
                 );
             };
-            let parsed = match crate::replay::parse_replay_request(raw) {
+            let mut parsed = match crate::replay::parse_replay_request(raw) {
                 Ok(r) => r,
                 Err(msg) => return json_resp(StatusCode::BAD_REQUEST, json_error(&msg)),
             };
+            let asked = ArchivePlace {
+                source: parsed.source.clone(),
+                region: parsed.region.clone(),
+                endpoint: parsed.endpoint.clone(),
+                allow_http: parsed.allow_http,
+                ..ArchivePlace::default()
+            };
+            let place = fleet.archives().open(&p, &asked).and_then(|place| {
+                if p.role == Role::Admin || fleet.sends_to(&p, &parsed.target.endpoint) {
+                    return Ok(place);
+                }
+                Err(AuthError::Forbidden(
+                    "your groups do not send logs to this address. Only an admin can send stored \
+                     logs to a new place"
+                        .to_owned(),
+                ))
+            });
+            match place {
+                Ok(place) => {
+                    parsed.source = place.source;
+                    parsed.region = place.region;
+                    parsed.endpoint = place.endpoint;
+                    parsed.allow_http = place.allow_http;
+                }
+                Err(e) => return auth_err_resp(&e),
+            }
             match crate::replay::execute_replay(&parsed).await {
                 Ok(rep) => {
                     fleet.audit.record(
@@ -2694,7 +3212,10 @@ async fn handle_leader_req(
             }
         }
         (Method::POST, "/v1/opamp") => {
-            if let Err(e) = authz(req.headers(), Action::Operate, None) {
+            let group_name = extract_query_param(query_str.as_deref(), "group")
+                .filter(|g| !g.is_empty())
+                .unwrap_or_else(|| "default".to_owned());
+            if let Err(e) = authz(req.headers(), Action::Work, Some(&group_name)) {
                 return auth_err_resp(&e);
             }
             let Ok(body) = read_body_bounded(req.into_body(), MAX_API_BODY_BYTES).await else {
@@ -2711,15 +3232,6 @@ async fn handle_leader_req(
                 );
                 return resp;
             };
-            let group_name = query_str
-                .as_deref()
-                .and_then(|q| {
-                    q.split('&')
-                        .find_map(|p| p.strip_prefix("group="))
-                        .filter(|s| !s.is_empty())
-                        .map(str::to_owned)
-                })
-                .unwrap_or_else(|| "default".to_owned());
             let active_toml = fleet.active_bundle_toml(&group_name);
             let desired = active_toml
                 .as_deref()
@@ -2750,15 +3262,14 @@ async fn handle_leader_req(
                 }
             }
         }
-        (Method::GET, "/api/v1/opamp/agents") => {
-            if let Err(e) = authz(req.headers(), Action::Read, None) {
-                return auth_err_resp(&e);
-            }
-            json_resp(
+        (Method::GET, "/api/v1/opamp/agents") => match authz(req.headers(), Action::Read, None) {
+            Ok(who) if who.sees_all() => json_resp(
                 StatusCode::OK,
                 fleet.opamp.list_agents_json(unix_now_ns(), 30_000),
-            )
-        }
+            ),
+            Ok(_) => json_resp(StatusCode::OK, "{\"agents\":[]}".to_owned()),
+            Err(e) => auth_err_resp(&e),
+        },
         (Method::POST, "/api/v1/search") => {
             let p = match authz(req.headers(), Action::Read, None) {
                 Ok(p) => p,
@@ -2773,10 +3284,13 @@ async fn handle_leader_req(
                     json_error("search body must be UTF-8"),
                 );
             };
-            let parsed = match crate::search::parse_search_request(raw) {
+            let mut parsed = match crate::search::parse_search_request(raw) {
                 Ok(r) => r,
                 Err(msg) => return json_resp(StatusCode::BAD_REQUEST, json_error(&msg)),
             };
+            if let Err(e) = fleet.open_archive(&p, &mut parsed) {
+                return auth_err_resp(&e);
+            }
             match fleet.execute_distributed_search(&parsed).await {
                 Ok(rep) => {
                     fleet.audit.record(
@@ -2794,12 +3308,19 @@ async fn handle_leader_req(
                 Err(msg) => json_resp(StatusCode::BAD_REQUEST, json_error(&msg)),
             }
         }
-        (Method::GET, "/api/v1/search/saved") => {
-            if let Err(e) = authz(req.headers(), Action::Read, None) {
-                return auth_err_resp(&e);
-            }
-            json_resp(StatusCode::OK, fleet.saved_queries.list_json())
-        }
+        (Method::GET, "/api/v1/archives") => match authz(req.headers(), Action::Read, None) {
+            Ok(p) => json_resp(StatusCode::OK, fleet.archives().json(&p).to_string()),
+            Err(e) => auth_err_resp(&e),
+        },
+        (Method::GET, "/api/v1/search/saved") => match authz(req.headers(), Action::Read, None) {
+            Ok(p) => json_resp(
+                StatusCode::OK,
+                fleet
+                    .archives()
+                    .only_readable(&p, fleet.saved_queries.list_json()),
+            ),
+            Err(e) => auth_err_resp(&e),
+        },
         (Method::POST, "/api/v1/search/saved") => {
             let p = match authz(req.headers(), Action::Edit, None) {
                 Ok(p) => p,
@@ -2817,8 +3338,12 @@ async fn handle_leader_req(
                     json_error("saved query body must be UTF-8"),
                 );
             };
+            if let Err(e) = may_save(&fleet, &p, raw, |id| fleet.saved_queries.source_of(id)) {
+                return auth_err_resp(&e);
+            }
             match fleet.saved_queries.upsert_from_json(raw) {
                 Ok((saved, json)) => {
+                    let json = fleet.archives().only_readable(&p, json);
                     fleet.audit.record(
                         &p,
                         "cold.search.save",
@@ -2837,8 +3362,13 @@ async fn handle_leader_req(
                 Err(e) => return auth_err_resp(&e),
             };
             let id = extract_query_param(query_str.as_deref(), "id").unwrap_or_default();
+            let source = fleet.saved_queries.source_of(&id);
+            if let Some(Err(e)) = source.map(|s| fleet.may_read(&p, &s)) {
+                return auth_err_resp(&e);
+            }
             match fleet.saved_queries.delete_by_id(&id) {
                 Ok(json) => {
+                    let json = fleet.archives().only_readable(&p, json);
                     fleet
                         .audit
                         .record(&p, "cold.search.delete", &id, "ok", "deleted");
@@ -2850,12 +3380,15 @@ async fn handle_leader_req(
                 Err(msg) => json_resp(StatusCode::BAD_REQUEST, json_error(&msg)),
             }
         }
-        (Method::GET, "/api/v1/search/alerts") => {
-            if let Err(e) = authz(req.headers(), Action::Read, None) {
-                return auth_err_resp(&e);
-            }
-            json_resp(StatusCode::OK, fleet.cold_alerts.list_json())
-        }
+        (Method::GET, "/api/v1/search/alerts") => match authz(req.headers(), Action::Read, None) {
+            Ok(p) => json_resp(
+                StatusCode::OK,
+                fleet
+                    .archives()
+                    .only_readable(&p, fleet.cold_alerts.list_json()),
+            ),
+            Err(e) => auth_err_resp(&e),
+        },
         (Method::POST, "/api/v1/search/alerts") => {
             let p = match authz(req.headers(), Action::Edit, None) {
                 Ok(p) => p,
@@ -2873,8 +3406,13 @@ async fn handle_leader_req(
                     json_error("cold alert body must be UTF-8"),
                 );
             };
+            let source_of = |id: &str| fleet.cold_alerts.get_rule(id).map(|r| r.source);
+            if let Err(e) = may_save(&fleet, &p, raw, source_of) {
+                return auth_err_resp(&e);
+            }
             match fleet.cold_alerts.upsert_from_json(raw) {
                 Ok((rule, json)) => {
+                    let json = fleet.archives().only_readable(&p, json);
                     fleet.audit.record(
                         &p,
                         "cold.alerts.save",
@@ -2893,8 +3431,13 @@ async fn handle_leader_req(
                 Err(e) => return auth_err_resp(&e),
             };
             let id = extract_query_param(query_str.as_deref(), "id").unwrap_or_default();
+            let source = fleet.cold_alerts.get_rule(&id).map(|r| r.source);
+            if let Some(Err(e)) = source.map(|s| fleet.may_read(&p, &s)) {
+                return auth_err_resp(&e);
+            }
             match fleet.cold_alerts.delete_by_id(&id) {
                 Ok(json) => {
+                    let json = fleet.archives().only_readable(&p, json);
                     fleet
                         .audit
                         .record(&p, "cold.alerts.delete", &id, "ok", "deleted");
@@ -2918,8 +3461,13 @@ async fn handle_leader_req(
                     json_error("missing 'id' query parameter"),
                 );
             }
+            let source = fleet.cold_alerts.get_rule(&id).map(|r| r.source);
+            if let Some(Err(e)) = source.map(|s| fleet.may_read(&p, &s)) {
+                return auth_err_resp(&e);
+            }
             match fleet.evaluate_cold_alert_now(&id).await {
                 Ok((eval, json)) => {
+                    let json = fleet.archives().only_readable(&p, json);
                     fleet.audit.record(
                         &p,
                         "cold.alerts.evaluate",
@@ -2950,6 +3498,14 @@ async fn handle_leader_req(
             .await
         }
     }
+}
+
+async fn read_change(req: Request<Incoming>) -> Result<ChangeRequest, Response<ControlBody>> {
+    let wrong = |msg: &str| json_resp(StatusCode::BAD_REQUEST, json_error(msg));
+    let body = read_body_bounded(req.into_body(), MAX_API_BODY_BYTES)
+        .await
+        .map_err(|()| wrong("the settings are too large"))?;
+    ChangeRequest::parse(&body).map_err(|msg| wrong(&msg))
 }
 
 #[allow(clippy::too_many_lines)]
@@ -2990,18 +3546,14 @@ async fn handle_dynamic_leader_routes(
                     else {
                         return json_resp(StatusCode::BAD_REQUEST, json_error("bundle too large"));
                     };
-                    let mut config_toml = String::new();
-                    let mut desc = String::new();
-                    if body.first().copied() == Some(b'{') {
-                        let _ = mini_json::for_each_object_field(&body, |k, v| match k {
-                            "config_toml" => config_toml = mini_json::value_as_string(v),
-                            "description" => desc = mini_json::value_as_string(v),
-                            _ => {}
-                        });
-                    } else if let Ok(raw) = std::str::from_utf8(&body) {
-                        raw.clone_into(&mut config_toml);
-                    }
-                    return match fleet.upload_bundle_local(&p, group, &config_toml, &desc) {
+                    let upload = ChangeRequest::parse(&body).map_err(ChangeError::from);
+                    let made = upload.and_then(|upload| {
+                        let now = fleet.group_now(group)?;
+                        let text = restore_secrets(&upload.config_toml, &now.config_toml)?;
+                        let title = upload.description.as_str();
+                        Ok(fleet.upload_bundle_local(&p, group, &text, title)?)
+                    });
+                    return match made {
                         Ok(b) => {
                             if let Err(msg) =
                                 fleet.replicate_group_to_ha(group, Some(b.version)).await
@@ -3015,7 +3567,7 @@ async fn handle_dynamic_leader_routes(
                             b.write_json(&mut out, false);
                             json_resp(StatusCode::CREATED, out)
                         }
-                        Err(m) => json_resp(StatusCode::BAD_REQUEST, json_error(&m)),
+                        Err(e) => change_resp(Err(e)),
                     };
                 }
                 (Method::GET, "diff") => {
@@ -3049,13 +3601,18 @@ async fn handle_dynamic_leader_routes(
                     };
                     let mut version = 0u64;
                     let mut canary_pct = 100u8;
+                    let mut unknown = None;
                     let _ = mini_json::for_each_object_field(&body, |k, v| match k {
                         "version" => version = parse_u64_slice(v),
+                        // 0 is refused below. A typo must not mean "all machines".
                         "canary_pct" => {
-                            canary_pct = u8::try_from(parse_u64_slice(v)).unwrap_or(100);
+                            canary_pct = u8::try_from(parse_u64_slice(v)).unwrap_or(0);
                         }
-                        _ => {}
+                        _ => unknown = Some(format!("unknown field '{k}'")),
                     });
+                    if let Some(msg) = unknown {
+                        return json_resp(StatusCode::BAD_REQUEST, json_error(&msg));
+                    }
                     return match fleet.deploy_bundle_local(&p, group, version, canary_pct) {
                         Ok((active, canary, pct)) => {
                             if let Err(msg) = fleet.replicate_group_to_ha(group, None).await {
@@ -3109,12 +3666,24 @@ async fn handle_dynamic_leader_routes(
         let parts: Vec<&str> = rest.split('/').collect();
         if parts.len() == 2 {
             let group = parts[0];
-            if let Err(e) = authz(req.headers(), Action::Read, Some(group)) {
+            let for_machine = authz(req.headers(), Action::Work, Some(group)).is_ok();
+            if !for_machine && let Err(e) = authz(req.headers(), Action::Read, Some(group)) {
                 return auth_err_resp(&e);
             }
             if let Ok(ver) = parts[1].parse::<u64>()
-                && let Some(bundle) = fleet.get_bundle(group, ver)
+                && let Some(mut bundle) = fleet.get_bundle(group, ver)
             {
+                if !for_machine {
+                    bundle.config_toml = hide_secrets(&bundle.config_toml);
+                }
+                // Signed now, so settings from before the secret was set or changed work too.
+                let signature = match fleet.signing_secret {
+                    Some(ref secret) => {
+                        let (sha, text) = (&bundle.sha256, &bundle.config_toml);
+                        sign_bundle_hmac(secret, group, ver, sha, text)
+                    }
+                    None => String::new(),
+                };
                 let mut resp = Response::new(ControlBody::full(Bytes::from(bundle.config_toml)));
                 *resp.status_mut() = StatusCode::OK;
                 resp.headers_mut().insert(
@@ -3124,8 +3693,8 @@ async fn handle_dynamic_leader_routes(
                 if let Ok(v) = HeaderValue::from_str(&bundle.sha256) {
                     resp.headers_mut().insert("x-hallow-sha256", v);
                 }
-                if !bundle.signature_hmac.is_empty()
-                    && let Ok(v) = HeaderValue::from_str(&bundle.signature_hmac)
+                if !signature.is_empty()
+                    && let Ok(v) = HeaderValue::from_str(&signature)
                 {
                     resp.headers_mut().insert("x-hallow-signature", v);
                 }
@@ -3158,71 +3727,6 @@ async fn handle_dynamic_leader_routes(
 
     json_resp(StatusCode::NOT_FOUND, json_error("not found"))
 }
-
-// ============================================================================
-// 6. Shared Capture Snapshot / Control / SSE Streaming Helpers (Leader & Node)
-// ============================================================================
-
-fn proxy_worker_sse(
-    client: HallowHttpClient,
-    worker_admin: String,
-    query: String,
-    local_fallback: Arc<LiveCaptureHub>,
-) -> Response<ControlBody> {
-    let (tx, rx) = mpsc::channel::<Bytes>(64);
-    tokio::spawn(async move {
-        let base = worker_admin.trim_end_matches('/');
-        let url = if query.is_empty() {
-            format!("{base}/api/v1/capture/stream")
-        } else {
-            format!("{base}/api/v1/capture/stream?{query}")
-        };
-        let Ok(req) = Request::builder()
-            .method(Method::GET)
-            .uri(&url)
-            .body(Full::new(Bytes::new()))
-        else {
-            return;
-        };
-        match tokio::time::timeout(Duration::from_secs(5), client.request(req)).await {
-            Ok(Ok(mut resp)) if resp.status().is_success() => {
-                while let Some(frame_res) = resp.body_mut().frame().await {
-                    if tx.is_closed() {
-                        break;
-                    }
-                    if let Ok(frame) = frame_res
-                        && let Some(data) = frame.data_ref()
-                        && tx.send(data.clone()).await.is_err()
-                    {
-                        break;
-                    }
-                }
-            }
-            _ => {
-                // Fallback to leader's own hub if worker unreachable
-                let (_g, mut sub) = local_fallback.subscribe();
-                let _ = tx
-                    .send(Bytes::from_static(b": local fallback stream\n\n"))
-                    .await;
-                while let Ok(ev) = sub.recv().await {
-                    let frame = format!(
-                        "id: {}\nevent: telemetry\ndata: {}\n\n",
-                        ev.seq,
-                        ev.to_json()
-                    );
-                    if tx.send(Bytes::from(frame)).await.is_err() {
-                        break;
-                    }
-                }
-            }
-        }
-    });
-    sse_resp(rx)
-}
-
-// ============================================================================
-// 7. Worker Agent Loop (Heartbeat -> Signed Bundle Pull -> Zero-Downtime Reload)
-// ============================================================================
 
 // ============================================================================
 // 8. HTTP Response & Proxy Helpers
@@ -3272,58 +3776,38 @@ fn standby_redirect_or_unavailable(ha: &HaCoordinator, uri: &http::Uri) -> Respo
     )
 }
 
-fn auth_err_resp(err: &crate::enterprise::auth::AuthError) -> Response<ControlBody> {
+/// Whether `who` may save this search or alert: they must be allowed to read the folder it names,
+/// and the folder of the one it replaces.
+fn may_save(
+    fleet: &FleetManager,
+    who: &Principal,
+    raw: &str,
+    source_of: impl Fn(&str) -> Option<String>,
+) -> Result<(), AuthError> {
+    let mut id = String::new();
+    let mut source = String::new();
+    let _ = mini_json::for_each_object_field(raw.trim().as_bytes(), |k, v| match k {
+        "id" => mini_json::value_as_string(v).trim().clone_into(&mut id),
+        "source" => source = mini_json::value_as_string(v),
+        _ => {}
+    });
+    fleet.may_read(who, &source)?;
+    source_of(&id).map_or(Ok(()), |old| fleet.may_read(who, &old))
+}
+
+/// Whether a collector test takes a key from a variable of the machine that does it.
+fn names_a_variable(body: &[u8]) -> bool {
+    parse_collector_dry_run_request(body)
+        .is_ok_and(|(cfg, _)| !cfg.token_env.is_empty() || !cfg.oauth_client_secret_env.is_empty())
+}
+
+pub(super) fn auth_err_resp(err: &crate::enterprise::auth::AuthError) -> Response<ControlBody> {
     let mut resp = json_resp(err.status_code(), err.to_json());
     if err.status_code() == StatusCode::UNAUTHORIZED {
         resp.headers_mut()
             .insert(WWW_AUTHENTICATE, HeaderValue::from_static("Bearer"));
     }
     resp
-}
-
-async fn post_json_fire_and_forget(client: &HallowHttpClient, url: &str, body: String) -> bool {
-    let Ok(req) = Request::builder()
-        .method(Method::POST)
-        .uri(url)
-        .header(CONTENT_TYPE, "application/json")
-        .body(Full::new(Bytes::from(body)))
-    else {
-        return false;
-    };
-    matches!(
-        tokio::time::timeout(Duration::from_secs(5), client.request(req)).await,
-        Ok(Ok(r)) if r.status().is_success()
-    )
-}
-
-async fn proxy_post_json(
-    client: &HallowHttpClient,
-    url: &str,
-    body: Bytes,
-) -> Response<ControlBody> {
-    let Ok(req) = Request::builder()
-        .method(Method::POST)
-        .uri(url)
-        .header(CONTENT_TYPE, "application/json")
-        .body(Full::new(body))
-    else {
-        return json_resp(StatusCode::BAD_GATEWAY, json_error("invalid proxy URL"));
-    };
-    match tokio::time::timeout(Duration::from_secs(15), client.request(req)).await {
-        Ok(Ok(resp)) => {
-            let status = resp.status();
-            let bytes = resp
-                .into_body()
-                .collect()
-                .await
-                .map_or_else(|_| Bytes::new(), http_body_util::Collected::to_bytes);
-            json_resp(status, String::from_utf8_lossy(&bytes).into_owned())
-        }
-        _ => json_resp(
-            StatusCode::BAD_GATEWAY,
-            json_error("worker proxy request failed"),
-        ),
-    }
 }
 
 #[cfg(test)]
@@ -3337,7 +3821,6 @@ mod tests {
     };
     use crate::enterprise::auth::{Role, TokenRule};
     use http::header::AUTHORIZATION;
-    use std::sync::Mutex;
     use std::sync::atomic::AtomicU64;
     use std::sync::atomic::Ordering;
 
@@ -3368,10 +3851,12 @@ mod tests {
     }
 
     #[test]
+    #[allow(clippy::too_many_lines)]
     fn bundle_signing_unified_diff_canary_and_rollback_persist_cleanly() {
         let dir = std::env::temp_dir().join(format!("hallow-fleet-test-{}", std::process::id()));
         let _ = fs::remove_dir_all(&dir);
         let cfg = LeaderConfig {
+            auth: AuthConfig::no_sign_in(),
             data_dir: Some(dir.clone()),
             signing_secret: "fleet-hmac-secret".to_owned(),
             ..Default::default()
@@ -3444,7 +3929,10 @@ mod tests {
         };
         fm.record_heartbeat(hb_a.clone());
         fm.record_heartbeat(hb_b.clone());
-        assert!(fm.overview_json().contains("\"hot_reduction_pct\":92.50"));
+        assert!(
+            fm.overview_json(&admin_principal())
+                .contains("\"hot_reduction_pct\":92.50")
+        );
 
         // Deploy v1 to 100%
         fm.deploy_bundle(&admin, "prod-us", 1, 100).unwrap();
@@ -3472,8 +3960,16 @@ mod tests {
         // Reopen persisted FleetManager from disk -> groups & bundles preserved!
         let reopened = FleetManager::open(&cfg).unwrap();
         assert!(reopened.get_bundle("prod-us", 2).is_some());
-        assert!(reopened.overview_json().contains("\"mode\":\"leader\""));
-        assert!(reopened.groups_json().contains("\"prod-us\""));
+        assert!(
+            reopened
+                .overview_json(&admin_principal())
+                .contains("\"mode\":\"leader\"")
+        );
+        assert!(
+            reopened
+                .groups_json(&admin_principal())
+                .contains("\"prod-us\"")
+        );
         assert!(
             reopened
                 .group_bundles_json("prod-us")
@@ -3503,37 +3999,32 @@ mod tests {
         assert!(back.is_ok_and(|b| b.logs_summaries == 2_680 && b.rules_dropped == 5_639));
     }
 
-    #[tokio::test]
-    async fn leader_server_and_alerting_webhooks_work_end_to_end() {
-        // Local mock alert receiver (Webhook + Slack + PagerDuty)
-        let alert_hits = Arc::new(AtomicU64::new(0));
-        let hits_clone = Arc::clone(&alert_hits);
-        let alert_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let alert_addr = alert_listener.local_addr().unwrap();
-        let alert_srv = tokio::spawn(async move {
-            loop {
-                let Ok((stream, _)) = alert_listener.accept().await else {
-                    break;
-                };
-                let hc = Arc::clone(&hits_clone);
+    /// A server that says yes to everything and counts how often it was asked.
+    async fn count_requests() -> (SocketAddr, Arc<AtomicU64>, tokio::task::JoinHandle<()>) {
+        let hits = Arc::new(AtomicU64::new(0));
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let counted = Arc::clone(&hits);
+        let server = tokio::spawn(async move {
+            while let Ok((stream, _)) = listener.accept().await {
+                let hits = Arc::clone(&counted);
                 tokio::spawn(async move {
-                    let svc = service_fn(move |_req| {
-                        hc.fetch_add(1, Ordering::Relaxed);
-                        async move {
-                            Ok::<_, Infallible>(
-                                Response::builder()
-                                    .status(StatusCode::OK)
-                                    .body(Full::new(Bytes::new()))
-                                    .unwrap(),
-                            )
-                        }
+                    let service = service_fn(move |_req| {
+                        hits.fetch_add(1, Ordering::Relaxed);
+                        async { Ok::<_, Infallible>(Response::new(Full::new(Bytes::new()))) }
                     });
                     let _ = AutoServerBuilder::new(TokioExecutor::new())
-                        .serve_connection(TokioIo::new(stream), svc)
+                        .serve_connection(TokioIo::new(stream), service)
                         .await;
                 });
             }
         });
+        (addr, hits, server)
+    }
+
+    #[tokio::test]
+    async fn leader_server_and_alerting_webhooks_work_end_to_end() {
+        let (alert_addr, alert_hits, alert_srv) = count_requests().await;
 
         let cfg = LeaderConfig {
             bind_addr: SocketAddr::from(([127, 0, 0, 1], 0)),
@@ -3548,8 +4039,7 @@ mod tests {
                 ..Default::default()
             },
             alerts: AlertingConfig {
-                dlq_alert_threshold: 1,
-                failure_alert_threshold: 1,
+                alert_after_ms: 0,
                 webhook_url: format!("http://{alert_addr}/hook"),
                 slack_webhook_url: format!("http://{alert_addr}/slack"),
                 pagerduty_routing_key: "pd-key-test".to_owned(),
@@ -3560,17 +4050,27 @@ mod tests {
         };
         let leader = start_leader(cfg).await.unwrap();
 
-        // Trigger a worker heartbeat with DLQ & failure counts -> fires Webhook + Slack + PagerDuty!
-        leader.fleet.record_heartbeat(WorkerHeartbeat {
+        // One destination is down and refused logs before: 2 alerts for 3 channels.
+        let mut report = WorkerHeartbeat {
             worker_id: "w-alert".to_owned(),
             group: "default".to_owned(),
-            dest_dlq_written: 3,
-            dest_failures: 2,
+            destinations: vec![WorkerDestSnapshot {
+                name: "splunk".to_owned(),
+                ..Default::default()
+            }],
             ..Default::default()
-        });
-        let alerts = leader.fleet.evaluate_alerts().await;
-        assert_eq!(alerts.len(), 2);
-        // 2 alerts x 3 channels (webhook + slack + pagerduty) = 6 HTTP deliveries!
+        };
+        leader.fleet.record_heartbeat(report.clone());
+        report.destinations[0].refused = 3;
+        report.destinations[0].failing_ms = 5;
+        leader.fleet.record_heartbeat(report);
+        assert_eq!(leader.fleet.evaluate_alerts().await, 2);
+        for _ in 0..100 {
+            if alert_hits.load(Ordering::Relaxed) == 6 {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
         assert_eq!(alert_hits.load(Ordering::Relaxed), 6);
 
         // Verify live HTTP endpoints (401 without token, 200 with Bearer token)
@@ -3627,21 +4127,15 @@ mod tests {
         let cfg_path = dir.join("leader.toml");
         fs::write(
             &cfg_path,
-            "bind_addr = \"127.0.0.1:0\"\nui_enabled = true\n",
+            "bind_addr = \"127.0.0.1:0\"\nui_enabled = true\n[auth]\nopen = true\n",
         )
         .unwrap();
         let mut cfg = LeaderConfig::from_file(&cfg_path).unwrap();
         cfg.data_dir = Some(dir.join("state"));
         cfg.signing_secret = "sig-test".to_owned();
         cfg.alerts.stale_worker_after_ms = 0; // force stale worker detection cleanly
+        cfg.alerts.alert_after_ms = 0;
         assert!(LeaderConfig::from_file(&dir.join("missing.toml")).is_err());
-
-        // Unified line diff edge cases (deletions + huge fallback)
-        let del_diff = unified_line_diff("a", "line1\nline2\nline3\n", "b", "line1\nline3\n");
-        assert!(del_diff.contains("-line2"));
-        let huge = "x\n".repeat(2100);
-        let huge_diff = unified_line_diff("a", &huge, "b", "y\n".repeat(2100).as_str());
-        assert!(huge_diff.contains("-x") && huge_diff.contains("+y"));
 
         let leader = start_leader(cfg).await.unwrap();
         let base = format!("http://{}", leader.addr);
@@ -3768,6 +4262,7 @@ mod tests {
                 dlq_written: 0,
                 dlq_replayed: 0,
                 failovers: 0,
+                ..Default::default()
             }],
             ..Default::default()
         };
@@ -3813,19 +4308,40 @@ mod tests {
                 .contains("entries")
         );
 
-        // Capture control (emit + snapshot + local SSE stream)
-        let emit_body = r#"{"always_tap":true,"emit":{"signal":"logs","service":"pay","severity":17,"body":"captured-via-post"}}"#;
+        // No machine counts what agents do.
+        let agents = call(Method::GET, "/api/v1/agents?range=7d", None).await.1;
         assert!(
-            call(Method::POST, "/api/v1/capture", Some(emit_body))
-                .await
-                .1
-                .contains("captured-via-post")
+            agents.contains(r#""machines":1,"machines_on":0"#),
+            "{agents}"
         );
-        assert!(
+        assert_eq!(
+            call(Method::GET, "/api/v1/agents?range=2y", None).await.0,
+            StatusCode::BAD_REQUEST
+        );
+
+        // Prices of models are kept as they were sent.
+        let path = "/api/v1/agents/prices";
+        let price = r#"{"cached_input":null,"input":0.3,"model":"small*","output":1.2}"#;
+        let prices = format!("[{price}]");
+        assert_eq!(
+            call(Method::PUT, path, Some(&prices)).await.0,
+            StatusCode::OK
+        );
+        let bad = call(Method::PUT, path, Some(r#"[{"model":"a","input":-1}]"#)).await;
+        assert_eq!(bad.0, StatusCode::BAD_REQUEST);
+        assert_eq!(
+            call(Method::DELETE, path, None).await.0,
+            StatusCode::NOT_FOUND
+        );
+        let kept = call(Method::GET, path, None).await.1;
+        assert_eq!(kept, format!("{{\"prices\":{prices}}}"));
+
+        // Live logs, without a machine that has any
+        assert_eq!(
             call(Method::GET, "/api/v1/capture?service=pay", None)
                 .await
-                .1
-                .contains("captured-via-post")
+                .1,
+            r#"{"events":[]}"#
         );
         assert_eq!(
             call(Method::GET, "/api/v1/capture?regex=[bad", None)
@@ -3833,29 +4349,6 @@ mod tests {
                 .0,
             StatusCode::BAD_REQUEST
         );
-        let sse_req = Request::builder()
-            .method(Method::GET)
-            .uri(format!("{base}/api/v1/capture/stream?service=pay"))
-            .body(Full::new(Bytes::new()))
-            .unwrap();
-        let mut sse_resp = client.request(sse_req).await.unwrap();
-        assert_eq!(sse_resp.status(), StatusCode::OK);
-        let f1 = sse_resp.body_mut().frame().await.unwrap().unwrap();
-        assert!(String::from_utf8_lossy(f1.data_ref().unwrap()).contains("connected"));
-        let f2 = sse_resp.body_mut().frame().await.unwrap().unwrap();
-        assert!(String::from_utf8_lossy(f2.data_ref().unwrap()).contains("captured-via-post"));
-        // Emit a real-time event AFTER subscription so live broadcast arm of handle_capture_sse executes!
-        leader
-            .fleet
-            .capture
-            .record_event("logs", 2, "pay", 17, "live-broadcast-frame", 20, vec![]);
-        let f3 = tokio::time::timeout(Duration::from_secs(3), sse_resp.body_mut().frame())
-            .await
-            .unwrap()
-            .unwrap()
-            .unwrap();
-        assert!(String::from_utf8_lossy(f3.data_ref().unwrap()).contains("live-broadcast-frame"));
-        drop(sse_resp);
         assert_eq!(
             call(Method::GET, "/api/v1/capture/stream?regex=[bad", None)
                 .await
@@ -3961,19 +4454,6 @@ mod tests {
             .0,
             StatusCode::BAD_REQUEST
         );
-        // Proxy DLQ replay to unreachable worker returns 502 Bad Gateway cleanly
-        leader.fleet.record_heartbeat(WorkerHeartbeat {
-            worker_id: "w-dead-dlq".to_owned(),
-            group: "default".to_owned(),
-            admin_url: "http://127.0.0.1:1".to_owned(),
-            ..Default::default()
-        });
-        assert_eq!(
-            call(Method::POST, "/api/v1/dlq/replay?worker=w-dead-dlq", None)
-                .await
-                .0,
-            StatusCode::BAD_GATEWAY
-        );
         // Worker sync cycle against auth-enforced leader without token handles 401 cleanly
         let st_unauth = Arc::new(WorkerAgentState::default());
         let src_u: Arc<dyn WorkerTelemetrySource> = Arc::new(FailingSource);
@@ -4014,7 +4494,7 @@ mod tests {
             StatusCode::BAD_REQUEST
         );
 
-        // Exercise proxy_worker_sse fallback when worker admin_url is unreachable
+        // A machine in a group that nobody made
         leader.fleet.record_heartbeat(WorkerHeartbeat {
             worker_id: "w-dead-admin".to_owned(),
             group: "auto-created-group".to_owned(),
@@ -4023,8 +4503,18 @@ mod tests {
             logs_folded: 150,
             ..Default::default()
         });
-        assert!(leader.fleet.overview_json().contains("\"workers_stale\":"));
-        assert!(leader.fleet.workers_json().contains("\"stale\""));
+        assert!(
+            leader
+                .fleet
+                .overview_json(&admin_principal())
+                .contains("\"workers_stale\":")
+        );
+        assert!(
+            leader
+                .fleet
+                .workers_json(&admin_principal())
+                .contains("\"stale\"")
+        );
         assert!(!verify_bundle_hmac(
             b"sig",
             "default",
@@ -4092,31 +4582,6 @@ mod tests {
             .0,
             StatusCode::BAD_REQUEST
         );
-
-        let fb_req = Request::builder()
-            .method(Method::GET)
-            .uri(format!("{base}/api/v1/capture/stream?worker=w-dead-admin"))
-            .body(Full::new(Bytes::new()))
-            .unwrap();
-        let mut fb_resp = client.request(fb_req).await.unwrap();
-        assert_eq!(fb_resp.status(), StatusCode::OK);
-        let fb_frame = tokio::time::timeout(Duration::from_secs(3), fb_resp.body_mut().frame())
-            .await
-            .unwrap()
-            .unwrap()
-            .unwrap();
-        assert!(String::from_utf8_lossy(fb_frame.data_ref().unwrap()).contains("fallback"));
-        leader
-            .fleet
-            .capture
-            .record_event("logs", 1, "fb-svc", 9, "fallback-event", 14, vec![]);
-        let fb_ev = tokio::time::timeout(Duration::from_secs(3), fb_resp.body_mut().frame())
-            .await
-            .unwrap()
-            .unwrap()
-            .unwrap();
-        assert!(String::from_utf8_lossy(fb_ev.data_ref().unwrap()).contains("fallback-event"));
-        drop(fb_resp);
 
         // Exercise worker agent against unreachable leader (graceful no-op)
         let unreachable_src: Arc<dyn WorkerTelemetrySource> = Arc::new(FailingSource);
@@ -4203,12 +4668,20 @@ mod tests {
             (Method::POST, "/api/v1/workers/heartbeat"),
             (Method::POST, "/api/v1/preview"),
             (Method::GET, "/api/v1/capture"),
-            (Method::POST, "/api/v1/capture"),
             (Method::GET, "/api/v1/capture/stream"),
+            (Method::GET, "/api/v1/workers/connect"),
+            (Method::POST, "/api/v1/collectors/test"),
             (Method::GET, "/api/v1/audit"),
+            (Method::GET, "/api/v1/agents"),
+            (Method::GET, "/api/v1/patterns"),
+            (Method::GET, "/api/v1/log-types"),
+            (Method::GET, "/api/v1/agents/prices"),
+            (Method::GET, "/api/v1/agents/prices/listed?models=a"),
+            (Method::PUT, "/api/v1/agents/prices"),
             (Method::GET, "/api/v1/alerts"),
             (Method::POST, "/api/v1/alerts/evaluate"),
             (Method::POST, "/api/v1/dlq/replay"),
+            (Method::POST, "/api/v1/stored/send"),
             (Method::POST, "/api/v1/replay"),
             (Method::GET, "/api/v1/groups/default/bundles"),
             (Method::GET, "/api/v1/groups/default/diff?from=0&to=1"),
@@ -4453,6 +4926,7 @@ mod tests {
             }
         });
         let go_leader = start_leader(LeaderConfig {
+            auth: AuthConfig::no_sign_in(),
             bind_addr: SocketAddr::from(([127, 0, 0, 1], 0)),
             gitops: GitOpsConfig {
                 enabled: true,
@@ -4507,9 +4981,11 @@ mod tests {
         assert!(
             run_leader_until_signal(
                 LeaderConfig {
+                    auth: AuthConfig::no_sign_in(),
                     bind_addr: authed_leader.addr,
                     ..Default::default()
                 },
+                None,
                 &mut sink_out
             )
             .await
@@ -4565,6 +5041,7 @@ mod tests {
         };
 
         let cfg1 = LeaderConfig {
+            auth: AuthConfig::no_sign_in(),
             bind_addr: SocketAddr::from(([127, 0, 0, 1], 0)),
             data_dir: Some(dir.join("leader-1")),
             signing_secret: "ha-shared-hmac".to_owned(),
@@ -4575,6 +5052,7 @@ mod tests {
             ..Default::default()
         };
         let cfg2 = LeaderConfig {
+            auth: AuthConfig::no_sign_in(),
             bind_addr: SocketAddr::from(([127, 0, 0, 1], 0)),
             data_dir: Some(dir.join("leader-2")),
             signing_secret: "ha-shared-hmac".to_owned(),
@@ -4851,6 +5329,7 @@ mod tests {
         };
 
         let l1 = start_leader(LeaderConfig {
+            auth: AuthConfig::no_sign_in(),
             bind_addr: SocketAddr::from(([127, 0, 0, 1], 0)),
             ha: LeaderHaConfig {
                 node_id: "crash-leader-1".to_owned(),
@@ -4861,6 +5340,7 @@ mod tests {
         .await
         .unwrap();
         let l2 = start_leader(LeaderConfig {
+            auth: AuthConfig::no_sign_in(),
             bind_addr: SocketAddr::from(([127, 0, 0, 1], 0)),
             ha: LeaderHaConfig {
                 node_id: "crash-leader-2".to_owned(),
@@ -4974,6 +5454,7 @@ renew_interval_ms = 1000
 
         // Verify disabled HA leader still serves /api/v1/ha/status and /metrics cleanly
         let solo = start_leader(LeaderConfig {
+            auth: AuthConfig::no_sign_in(),
             bind_addr: SocketAddr::from(([127, 0, 0, 1], 0)),
             ..Default::default()
         })
@@ -5162,6 +5643,7 @@ renew_interval_ms = 1000
         let (w2_addr, w2_shut, w2_task) = spawn_mock_search_worker(Arc::clone(&w2_hits)).await;
 
         let leader = start_leader(LeaderConfig {
+            auth: AuthConfig::no_sign_in(),
             bind_addr: SocketAddr::from(([127, 0, 0, 1], 0)),
             ..Default::default()
         })
@@ -5350,9 +5832,107 @@ renew_interval_ms = 1000
         let _ = fs::remove_dir_all(&dir);
     }
 
+    /// A machine that answers every search with `status` and `answer`.
+    async fn spawn_answering_machine(
+        status: StatusCode,
+        answer: String,
+    ) -> (SocketAddr, JoinHandle<()>) {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let task = tokio::spawn(async move {
+            while let Ok((stream, _)) = listener.accept().await {
+                let answer = answer.clone();
+                tokio::spawn(async move {
+                    let svc = service_fn(move |req: Request<Incoming>| {
+                        assert_eq!(req.uri().path(), "/api/v1/search");
+                        let resp = json_resp(status, answer.clone());
+                        async { Ok::<_, Infallible>(resp) }
+                    });
+                    let _ = AutoServerBuilder::new(TokioExecutor::new())
+                        .serve_connection(TokioIo::new(stream), svc)
+                        .await;
+                });
+            }
+        });
+        (addr, task)
+    }
+
+    #[tokio::test]
+    async fn a_machine_searches_where_the_leader_cannot_read_the_storage() {
+        let report = crate::search::SearchReport {
+            rows_matched: 7,
+            files_scanned: 2,
+            ..Default::default()
+        };
+        let bad_query = json_error("unknown pipe command");
+        let (good, good_task) = spawn_answering_machine(StatusCode::OK, report.to_json()).await;
+        let (strict, strict_task) =
+            spawn_answering_machine(StatusCode::BAD_REQUEST, bad_query).await;
+        let leader = start_leader(LeaderConfig {
+            auth: AuthConfig::no_sign_in(),
+            bind_addr: SocketAddr::from(([127, 0, 0, 1], 0)),
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+        let client = build_http_client(&ClientTlsConfig::default(), false).unwrap();
+        let ask = async |path: &str, body: String| {
+            let req = Request::builder()
+                .method(Method::POST)
+                .uri(format!("http://{}{path}", leader.addr))
+                .body(Full::new(Bytes::from(body)))
+                .unwrap();
+            let resp = client.request(req).await.unwrap();
+            let status = resp.status();
+            let body = resp.into_body().collect().await.unwrap().to_bytes();
+            (status, String::from_utf8(body.to_vec()).unwrap())
+        };
+        // Nothing listens at the address of the storage.
+        let search = crate::search::SearchRequest {
+            source: "s3://company-logs/web".to_owned(),
+            endpoint: "http://127.0.0.1:9".to_owned(),
+            allow_http: true,
+            ..Default::default()
+        }
+        .to_json();
+
+        let (status, body) = ask("/api/v1/search", search.clone()).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+
+        let join = async |id: &str, addr: SocketAddr| {
+            let hb = WorkerHeartbeat {
+                worker_id: id.to_owned(),
+                group: "default".to_owned(),
+                hallow_version: crate::VERSION.to_owned(),
+                admin_url: format!("http://{addr}"),
+                ..Default::default()
+            };
+            let (status, body) = ask("/api/v1/workers/heartbeat", hb.to_json()).await;
+            assert_eq!(status, StatusCode::OK, "{body}");
+        };
+        join("web-2", good).await;
+        for _ in 0..2 {
+            let (status, body) = ask("/api/v1/search", search.clone()).await;
+            assert_eq!(status, StatusCode::OK, "{body}");
+            let found = crate::search::SearchReport::from_json(body.as_bytes()).unwrap();
+            assert_eq!((found.rows_matched, found.workers_queried), (7, 1));
+        }
+
+        // What the machine says about the search is shown.
+        join("web-1", strict).await;
+        let (status, body) = ask("/api/v1/search", search).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+        assert!(body.contains("web-1: unknown pipe command"), "{body}");
+
+        good_task.abort();
+        strict_task.abort();
+        leader.shutdown().await;
+    }
+
     #[tokio::test]
     async fn leader_pipeline_test_api_runs_inline_and_active_bundle_suites() {
         let leader = start_leader(LeaderConfig {
+            auth: AuthConfig::no_sign_in(),
             bind_addr: SocketAddr::from(([127, 0, 0, 1], 0)),
             ..Default::default()
         })
@@ -5440,6 +6020,7 @@ renew_interval_ms = 1000
                 .as_nanos()
         ));
         let leader = start_leader(LeaderConfig {
+            auth: AuthConfig::no_sign_in(),
             bind_addr: SocketAddr::from(([127, 0, 0, 1], 0)),
             data_dir: Some(dir.clone()),
             ..Default::default()
@@ -5642,6 +6223,7 @@ renew_interval_ms = 1000
         });
 
         let cfg = LeaderConfig {
+            auth: AuthConfig::no_sign_in(),
             bind_addr: "127.0.0.1:0".parse().unwrap(),
             data_dir: Some(dir.clone()),
             signing_secret: "secret".to_owned(),

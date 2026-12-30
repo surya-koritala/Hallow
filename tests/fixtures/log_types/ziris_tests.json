@@ -1,0 +1,153 @@
+{
+  "id": "ziris",
+  "upstream_repo": "DataDog/integrations-extras",
+  "upstream_commit": "567afe854d24e7e1b79396ea1e57af3170fa5645",
+  "upstream_path": "watchtower_ziris/assets/logs/ziris_tests.yaml",
+  "license": "BSD-3-Clause",
+  "tests": [
+    {
+      "sample": "{\n  \"resourceLogs\" : [ {\n    \"resource\" : {\n      \"attributes\" : [ {\n        \"value\" : {\n          \"stringValue\" : \"s390x\"\n        },\n        \"key\" : \"host.arch\"\n      }, {\n        \"value\" : {\n          \"stringValue\" : \"LPAR\"\n        },\n        \"key\" : \"host.name\"\n      }, {\n        \"value\" : {\n          \"stringValue\" : \"z_os\"\n        },\n        \"key\" : \"os.type\"\n      }, {\n        \"value\" : {\n          \"stringValue\" : \"CICSREG\"\n        },\n        \"key\" : \"service.name\"\n      }, {\n        \"value\" : {\n          \"stringValue\" : \"CICSREG\"\n        },\n        \"key\" : \"zos.cics.region_name\"\n      }, {\n        \"value\" : {\n          \"stringValue\" : \"CICS\"\n        },\n        \"key\" : \"zos.subsystem_name\"\n      }, {\n        \"value\" : {\n          \"stringValue\" : \"CICSAPPL\"\n        },\n        \"key\" : \"zos.vtam.application.id\"\n      } ]\n    },\n    \"scopeLogs\" : [ {\n      \"scope\" : {\n        \"name\" : \"com.broadcom.ziris.irontap\",\n        \"version\" : \"unit-test-version\"\n      },\n      \"logRecords\" : [ {\n        \"severityText\" : \"ERROR\",\n        \"observedTimeUnixNano\" : \"1693915217590000000\",\n        \"timeUnixNano\" : \"1776162451356400146\",\n        \"flags\" : 1,\n        \"attributes\" : [ {\n          \"value\" : {\n            \"intValue\" : \"1\"\n          },\n          \"key\" : \"zos.cics.exception.number\"\n        }, {\n          \"value\" : {\n            \"stringValue\" : \"DF007505\"\n          },\n          \"key\" : \"zos.cics.exception.resource_id\"\n        }, {\n          \"value\" : {\n            \"stringValue\" : \"TEMPSTOR\"\n          },\n          \"key\" : \"zos.cics.exception.resource_type\"\n        }, {\n          \"value\" : {\n            \"stringValue\" : \"BUFFER_WAIT\"\n          },\n          \"key\" : \"zos.cics.exception.type\"\n        }, {\n          \"value\" : {\n            \"stringValue\" : \"TRAN\"\n          },\n          \"key\" : \"zos.cics.transaction.id\"\n        }, {\n          \"value\" : {\n            \"intValue\" : \"41436\"\n          },\n          \"key\" : \"zos.cics.transaction.number\"\n        }, {\n          \"value\" : {\n            \"stringValue\" : \"000000FA\"\n          },\n          \"key\" : \"zos.cics.transaction.priority\"\n        }, {\n          \"value\" : {\n            \"stringValue\" : \"PGMNAME\"\n          },\n          \"key\" : \"zos.cics.transaction.program.name\"\n        }, {\n          \"value\" : {\n            \"stringValue\" : \"SD\"\n          },\n          \"key\" : \"zos.cics.transaction.start_type\"\n        }, {\n          \"value\" : {\n            \"stringValue\" : \"USER01\"\n          },\n          \"key\" : \"zos.cics.transaction.user_id\"\n        } ],\n        \"severityNumber\" : \"SEVERITY_NUMBER_ERROR\",\n        \"body\" : {\n          \"stringValue\" : \"Exception Type: BUFFER_WAIT\\nException Resource Type: TEMPSTOR\\nException Resource Id: DF007505\\nMeaning: Wait for buffer associated with DFHTEMP\\n\"\n        }\n      } ]\n    } ]\n  } ]\n}",
+      "expected_custom": {
+        "resourceLogs": [
+          {
+            "resource": {
+              "attributes": [
+                {
+                  "key": "host.arch",
+                  "value": {
+                    "stringValue": "s390x"
+                  }
+                },
+                {
+                  "key": "host.name",
+                  "value": {
+                    "stringValue": "LPAR"
+                  }
+                },
+                {
+                  "key": "os.type",
+                  "value": {
+                    "stringValue": "z_os"
+                  }
+                },
+                {
+                  "key": "service.name",
+                  "value": {
+                    "stringValue": "CICSREG"
+                  }
+                },
+                {
+                  "key": "zos.cics.region_name",
+                  "value": {
+                    "stringValue": "CICSREG"
+                  }
+                },
+                {
+                  "key": "zos.subsystem_name",
+                  "value": {
+                    "stringValue": "CICS"
+                  }
+                },
+                {
+                  "key": "zos.vtam.application.id",
+                  "value": {
+                    "stringValue": "CICSAPPL"
+                  }
+                }
+              ]
+            },
+            "scopeLogs": [
+              {
+                "logRecords": [
+                  {
+                    "attributes": [
+                      {
+                        "key": "zos.cics.exception.number",
+                        "value": {
+                          "intValue": "1"
+                        }
+                      },
+                      {
+                        "key": "zos.cics.exception.resource_id",
+                        "value": {
+                          "stringValue": "DF007505"
+                        }
+                      },
+                      {
+                        "key": "zos.cics.exception.resource_type",
+                        "value": {
+                          "stringValue": "TEMPSTOR"
+                        }
+                      },
+                      {
+                        "key": "zos.cics.exception.type",
+                        "value": {
+                          "stringValue": "BUFFER_WAIT"
+                        }
+                      },
+                      {
+                        "key": "zos.cics.transaction.id",
+                        "value": {
+                          "stringValue": "TRAN"
+                        }
+                      },
+                      {
+                        "key": "zos.cics.transaction.number",
+                        "value": {
+                          "intValue": "41436"
+                        }
+                      },
+                      {
+                        "key": "zos.cics.transaction.priority",
+                        "value": {
+                          "stringValue": "000000FA"
+                        }
+                      },
+                      {
+                        "key": "zos.cics.transaction.program.name",
+                        "value": {
+                          "stringValue": "PGMNAME"
+                        }
+                      },
+                      {
+                        "key": "zos.cics.transaction.start_type",
+                        "value": {
+                          "stringValue": "SD"
+                        }
+                      },
+                      {
+                        "key": "zos.cics.transaction.user_id",
+                        "value": {
+                          "stringValue": "USER01"
+                        }
+                      }
+                    ],
+                    "body": {
+                      "stringValue": "Exception Type: BUFFER_WAIT\nException Resource Type: TEMPSTOR\nException Resource Id: DF007505\nMeaning: Wait for buffer associated with DFHTEMP\n"
+                    },
+                    "flags": 1,
+                    "observedTimeUnixNano": "1693915217590000000",
+                    "severityNumber": "SEVERITY_NUMBER_ERROR",
+                    "severityText": "ERROR",
+                    "timeUnixNano": "1776162451356400146"
+                  }
+                ],
+                "scope": {
+                  "name": "com.broadcom.ziris.irontap",
+                  "version": "unit-test-version"
+                }
+              }
+            ]
+          }
+        ]
+      },
+      "expected_message": "{\n  \"resourceLogs\" : [ {\n    \"resource\" : {\n      \"attributes\" : [ {\n        \"value\" : {\n          \"stringValue\" : \"s390x\"\n        },\n        \"key\" : \"host.arch\"\n      }, {\n        \"value\" : {\n          \"stringValue\" : \"LPAR\"\n        },\n        \"key\" : \"host.name\"\n      }, {\n        \"value\" : {\n          \"stringValue\" : \"z_os\"\n        },\n        \"key\" : \"os.type\"\n      }, {\n        \"value\" : {\n          \"stringValue\" : \"CICSREG\"\n        },\n        \"key\" : \"service.name\"\n      }, {\n        \"value\" : {\n          \"stringValue\" : \"CICSREG\"\n        },\n        \"key\" : \"zos.cics.region_name\"\n      }, {\n        \"value\" : {\n          \"stringValue\" : \"CICS\"\n        },\n        \"key\" : \"zos.subsystem_name\"\n      }, {\n        \"value\" : {\n          \"stringValue\" : \"CICSAPPL\"\n        },\n        \"key\" : \"zos.vtam.application.id\"\n      } ]\n    },\n    \"scopeLogs\" : [ {\n      \"scope\" : {\n        \"name\" : \"com.broadcom.ziris.irontap\",\n        \"version\" : \"unit-test-version\"\n      },\n      \"logRecords\" : [ {\n        \"severityText\" : \"ERROR\",\n        \"observedTimeUnixNano\" : \"1693915217590000000\",\n        \"timeUnixNano\" : \"1776162451356400146\",\n        \"flags\" : 1,\n        \"attributes\" : [ {\n          \"value\" : {\n            \"intValue\" : \"1\"\n          },\n          \"key\" : \"zos.cics.exception.number\"\n        }, {\n          \"value\" : {\n            \"stringValue\" : \"DF007505\"\n          },\n          \"key\" : \"zos.cics.exception.resource_id\"\n        }, {\n          \"value\" : {\n            \"stringValue\" : \"TEMPSTOR\"\n          },\n          \"key\" : \"zos.cics.exception.resource_type\"\n        }, {\n          \"value\" : {\n            \"stringValue\" : \"BUFFER_WAIT\"\n          },\n          \"key\" : \"zos.cics.exception.type\"\n        }, {\n          \"value\" : {\n            \"stringValue\" : \"TRAN\"\n          },\n          \"key\" : \"zos.cics.transaction.id\"\n        }, {\n          \"value\" : {\n            \"intValue\" : \"41436\"\n          },\n          \"key\" : \"zos.cics.transaction.number\"\n        }, {\n          \"value\" : {\n            \"stringValue\" : \"000000FA\"\n          },\n          \"key\" : \"zos.cics.transaction.priority\"\n        }, {\n          \"value\" : {\n            \"stringValue\" : \"PGMNAME\"\n          },\n          \"key\" : \"zos.cics.transaction.program.name\"\n        }, {\n          \"value\" : {\n            \"stringValue\" : \"SD\"\n          },\n          \"key\" : \"zos.cics.transaction.start_type\"\n        }, {\n          \"value\" : {\n            \"stringValue\" : \"USER01\"\n          },\n          \"key\" : \"zos.cics.transaction.user_id\"\n        } ],\n        \"severityNumber\" : \"SEVERITY_NUMBER_ERROR\",\n        \"body\" : {\n          \"stringValue\" : \"Exception Type: BUFFER_WAIT\\nException Resource Type: TEMPSTOR\\nException Resource Id: DF007505\\nMeaning: Wait for buffer associated with DFHTEMP\\n\"\n        }\n      } ]\n    } ]\n  } ]\n}",
+      "expected_status": null,
+      "expected_service": null,
+      "expected_timestamp": 1,
+      "expected_tags": [
+        "source:LOGS_SOURCE"
+      ]
+    }
+  ]
+}

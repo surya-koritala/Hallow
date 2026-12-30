@@ -1,0 +1,71 @@
+{
+  "id": "lighttpd",
+  "upstream_repo": "DataDog/integrations-core",
+  "upstream_commit": "2627b93a14969f0006156d0c58514ed9950f6bb8",
+  "upstream_path": "lighttpd/assets/logs/lighttpd_tests.yaml",
+  "license": "BSD-3-Clause",
+  "tests": [
+    {
+      "sample": "172.26.0.1 localhost:9449 - [18/Sep/2020:14:25:39 +0000] \"GET /server-status HTTP/1.1\" 200 5695 \"-\" \"Datadog Agent/7.23.0\"",
+      "expected_custom": {
+        "http": {
+          "ident": "localhost:9449",
+          "method": "GET",
+          "referer": "-",
+          "status_category": "OK",
+          "status_code": 200,
+          "url": "/server-status",
+          "url_details": {
+            "path": "/server-status"
+          },
+          "useragent": "Datadog Agent/7.23.0",
+          "useragent_details": {
+            "browser": {
+              "family": "Other"
+            },
+            "device": {
+              "category": "Other",
+              "family": "Other"
+            },
+            "os": {
+              "family": "Other"
+            }
+          },
+          "version": "1.1"
+        },
+        "network": {
+          "bytes_written": 5695,
+          "client": {
+            "ip": "172.26.0.1"
+          }
+        },
+        "timestamp": 1600439139000
+      },
+      "expected_message": "172.26.0.1 localhost:9449 - [18/Sep/2020:14:25:39 +0000] \"GET /server-status HTTP/1.1\" 200 5695 \"-\" \"Datadog Agent/7.23.0\"",
+      "expected_status": "ok",
+      "expected_service": null,
+      "expected_timestamp": null,
+      "expected_tags": [
+        "source:LOGS_SOURCE"
+      ]
+    },
+    {
+      "sample": "2020-09-18 14:25:35: (response.c.450) URI-authority   :  localhost:9449",
+      "expected_custom": {
+        "_timestamp": 1600439135000,
+        "lighttpd": {
+          "file_name": "response.c",
+          "line_number": 450.0
+        },
+        "message": "URI-authority   :  localhost:9449"
+      },
+      "expected_message": "2020-09-18 14:25:35: (response.c.450) URI-authority   :  localhost:9449",
+      "expected_status": null,
+      "expected_service": null,
+      "expected_timestamp": null,
+      "expected_tags": [
+        "source:LOGS_SOURCE"
+      ]
+    }
+  ]
+}

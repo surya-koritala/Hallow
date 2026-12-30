@@ -1,0 +1,831 @@
+{
+  "id": "bitdefender",
+  "upstream_repo": "DataDog/integrations-core",
+  "upstream_commit": "2627b93a14969f0006156d0c58514ed9950f6bb8",
+  "upstream_path": "bitdefender/assets/logs/bitdefender_tests.yaml",
+  "license": "BSD-3-Clause",
+  "tests": [
+    {
+      "sample": "{\n  \"method\" : \"addEvents\",\n  \"id\" : 1731566555000,\n  \"jsonrpc\" : \"2.0\",\n  \"params\" : {\n    \"events\" : [ {\n      \"computer_id\" : \"aaaaaaaa1111111112222222sssssss\",\n      \"parent_process_id\" : 22222,\n      \"date\" : \"2019-01-24T11:13:04.000Z\",\n      \"computer_name\" : \"ABC\",\n      \"file_path\" : \"aaaa22222sssssss222.bender\",\n      \"malware_name\" : \"\",\n      \"process_info_command_line\" : \"c:\\\\\\\\aaa.exe-test\",\n      \"attack_type\" : \"suspiciousfilesandnetworktraffic\",\n      \"module\" : \"hd\",\n      \"detection_level\" : \"normal\",\n      \"command_line_parameters\" : \"abc\",\n      \"computer_fqdn\" : \"abc\",\n      \"is_fileless_attack\" : 1,\n      \"companyId\" : \"1111aaaaasssss222s\",\n      \"computer_ip\" : \"10.10.10.10\",\n      \"final_status\" : \"quarantined\",\n      \"product_installed\" : \"XYZ\",\n      \"process_info_path\" : \"C:\\\\\\\\aa.exe\",\n      \"hwid\" : \"00000000-0000-0000-0000-111111****\",\n      \"user\" : {\n        \"name\" : \"admin\",\n        \"sid\" : \"AA222AA11-55FF-41E1-BF8F-1111AAAA\"\n      },\n      \"malware_type\" : \"file\",\n      \"parent_process_path\" : \"C:\\\\\\\\AVAA\\\\\\\\BBBB\\\\\\\\cmd.exe\",\n      \"hash\" : \"hash_3\"\n    }, {\n      \"computer_id\" : \"1111aaaaaaa222bbbb\",\n      \"parent_process_id\" : 2222,\n      \"date\" : \"2019-01-24T11:13:04.000Z\",\n      \"computer_name\" : \"Knight\",\n      \"file_path\" : \"aaaaaaa111111sssssss2dddd.bender\",\n      \"malware_name\" : \"\",\n      \"process_info_command_line\" : \"c:\\\\\\\\aaa.exe-test\",\n      \"attack_type\" : \"attack1\",\n      \"module\" : \"hd\",\n      \"detection_level\" : \"aggressive\",\n      \"command_line_parameters\" : \"abc\",\n      \"computer_fqdn\" : \"knight\",\n      \"is_fileless_attack\" : 1,\n      \"companyId\" : \"111111f***\",\n      \"computer_ip\" : \"100.10.0.100\",\n      \"final_status\" : \"quarantined\",\n      \"product_installed\" : \"ABC\",\n      \"process_info_path\" : \"C:\\\\\\\\a.exe\",\n      \"hwid\" : \"00000000-0000-0000-0000-406186b5****\",\n      \"user\" : {\n        \"name\" : \"admin2\",\n        \"sid\" : \"AAA2222-222AA-1A1S-BF8F-55AABB55AA55\"\n      },\n      \"malware_type\" : \"file\",\n      \"parent_process_path\" : \"C:\\\\\\\\AAA\\\\\\\\SFGB\\\\\\\\cmd.exe\",\n      \"hash\" : \"hash_3\"\n    } ]\n  }\n}",
+      "expected_custom": {
+        "computer_ip_extracted": "10.10.10.10,100.10.0.100",
+        "id": 1731566555000,
+        "jsonrpc": "2.0",
+        "method": "addEvents",
+        "module_extracted": "hd,hd",
+        "network": {
+          "client": {
+            "ip": [
+              "10.10.10.10",
+              "100.10.0.100"
+            ]
+          }
+        },
+        "params": {
+          "events": [
+            {
+              "attack_type": "suspiciousfilesandnetworktraffic",
+              "command_line_parameters": "abc",
+              "companyId": "1111aaaaasssss222s",
+              "computer_fqdn": "abc",
+              "computer_id": "aaaaaaaa1111111112222222sssssss",
+              "computer_ip": "10.10.10.10",
+              "computer_name": "ABC",
+              "date": "2019-01-24T11:13:04.000Z",
+              "detection_level": "normal",
+              "file_path": "aaaa22222sssssss222.bender",
+              "final_status": "quarantined",
+              "hash": "hash_3",
+              "hwid": "00000000-0000-0000-0000-111111****",
+              "is_fileless_attack": 1,
+              "malware_name": "",
+              "malware_type": "file",
+              "module": "hd",
+              "parent_process_id": 22222,
+              "parent_process_path": "C:\\\\AVAA\\\\BBBB\\\\cmd.exe",
+              "process_info_command_line": "c:\\\\aaa.exe-test",
+              "process_info_path": "C:\\\\aa.exe",
+              "product_installed": "XYZ",
+              "user": {
+                "name": "admin",
+                "sid": "AA222AA11-55FF-41E1-BF8F-1111AAAA"
+              }
+            },
+            {
+              "attack_type": "attack1",
+              "command_line_parameters": "abc",
+              "companyId": "111111f***",
+              "computer_fqdn": "knight",
+              "computer_id": "1111aaaaaaa222bbbb",
+              "computer_ip": "100.10.0.100",
+              "computer_name": "Knight",
+              "date": "2019-01-24T11:13:04.000Z",
+              "detection_level": "aggressive",
+              "file_path": "aaaaaaa111111sssssss2dddd.bender",
+              "final_status": "quarantined",
+              "hash": "hash_3",
+              "hwid": "00000000-0000-0000-0000-406186b5****",
+              "is_fileless_attack": 1,
+              "malware_name": "",
+              "malware_type": "file",
+              "module": "hd",
+              "parent_process_id": 2222,
+              "parent_process_path": "C:\\\\AAA\\\\SFGB\\\\cmd.exe",
+              "process_info_command_line": "c:\\\\aaa.exe-test",
+              "process_info_path": "C:\\\\a.exe",
+              "product_installed": "ABC",
+              "user": {
+                "name": "admin2",
+                "sid": "AAA2222-222AA-1A1S-BF8F-55AABB55AA55"
+              }
+            }
+          ]
+        },
+        "service": "hyper-detect-event"
+      },
+      "expected_message": "{\n  \"method\" : \"addEvents\",\n  \"id\" : 1731566555000,\n  \"jsonrpc\" : \"2.0\",\n  \"params\" : {\n    \"events\" : [ {\n      \"computer_id\" : \"aaaaaaaa1111111112222222sssssss\",\n      \"parent_process_id\" : 22222,\n      \"date\" : \"2019-01-24T11:13:04.000Z\",\n      \"computer_name\" : \"ABC\",\n      \"file_path\" : \"aaaa22222sssssss222.bender\",\n      \"malware_name\" : \"\",\n      \"process_info_command_line\" : \"c:\\\\\\\\aaa.exe-test\",\n      \"attack_type\" : \"suspiciousfilesandnetworktraffic\",\n      \"module\" : \"hd\",\n      \"detection_level\" : \"normal\",\n      \"command_line_parameters\" : \"abc\",\n      \"computer_fqdn\" : \"abc\",\n      \"is_fileless_attack\" : 1,\n      \"companyId\" : \"1111aaaaasssss222s\",\n      \"computer_ip\" : \"10.10.10.10\",\n      \"final_status\" : \"quarantined\",\n      \"product_installed\" : \"XYZ\",\n      \"process_info_path\" : \"C:\\\\\\\\aa.exe\",\n      \"hwid\" : \"00000000-0000-0000-0000-111111****\",\n      \"user\" : {\n        \"name\" : \"admin\",\n        \"sid\" : \"AA222AA11-55FF-41E1-BF8F-1111AAAA\"\n      },\n      \"malware_type\" : \"file\",\n      \"parent_process_path\" : \"C:\\\\\\\\AVAA\\\\\\\\BBBB\\\\\\\\cmd.exe\",\n      \"hash\" : \"hash_3\"\n    }, {\n      \"computer_id\" : \"1111aaaaaaa222bbbb\",\n      \"parent_process_id\" : 2222,\n      \"date\" : \"2019-01-24T11:13:04.000Z\",\n      \"computer_name\" : \"Knight\",\n      \"file_path\" : \"aaaaaaa111111sssssss2dddd.bender\",\n      \"malware_name\" : \"\",\n      \"process_info_command_line\" : \"c:\\\\\\\\aaa.exe-test\",\n      \"attack_type\" : \"attack1\",\n      \"module\" : \"hd\",\n      \"detection_level\" : \"aggressive\",\n      \"command_line_parameters\" : \"abc\",\n      \"computer_fqdn\" : \"knight\",\n      \"is_fileless_attack\" : 1,\n      \"companyId\" : \"111111f***\",\n      \"computer_ip\" : \"100.10.0.100\",\n      \"final_status\" : \"quarantined\",\n      \"product_installed\" : \"ABC\",\n      \"process_info_path\" : \"C:\\\\\\\\a.exe\",\n      \"hwid\" : \"00000000-0000-0000-0000-406186b5****\",\n      \"user\" : {\n        \"name\" : \"admin2\",\n        \"sid\" : \"AAA2222-222AA-1A1S-BF8F-55AABB55AA55\"\n      },\n      \"malware_type\" : \"file\",\n      \"parent_process_path\" : \"C:\\\\\\\\AAA\\\\\\\\SFGB\\\\\\\\cmd.exe\",\n      \"hash\" : \"hash_3\"\n    } ]\n  }\n}",
+      "expected_status": null,
+      "expected_service": "hyper-detect-event",
+      "expected_timestamp": 1731566555000,
+      "expected_tags": [
+        "source:LOGS_SOURCE"
+      ]
+    },
+    {
+      "sample": "{\n  \"method\" : \"addEvents\",\n  \"id\" : 1731500406000,\n  \"jsonrpc\" : \"2.0\",\n  \"params\" : {\n    \"events\" : [ {\n      \"computer_id\" : \"1111a1aaa111aa3a1465b7e4\",\n      \"computer_name\" : \"AA-XYZ-01\",\n      \"last_blocked\" : \"2017-09-14T08:49:43.000Z\",\n      \"module\" : \"aph\",\n      \"count\" : 1,\n      \"url\" : \"http://example.com/\",\n      \"computer_fqdn\" : \"aa-xyz-01.ab.abc\",\n      \"companyId\" : \"11111aa1a11aaa1110da972\",\n      \"computer_ip\" : \"10.10.1.0\",\n      \"aph_type\" : \"phishing\",\n      \"product_installed\" : \"BEST\",\n      \"_testEvent_\" : true,\n      \"status\" : \"aph_blocked\"\n    }, {\n      \"computer_id\" : \"1111a1aaa111aa3a1465b7e4\",\n      \"computer_name\" : \"AA-XYZ-01\",\n      \"last_blocked\" : \"2017-09-14T08:49:43.000Z\",\n      \"module\" : \"aph\",\n      \"count\" : 1,\n      \"url\" : \"http://example.com/\",\n      \"computer_fqdn\" : \"aa-xyz-01.ab.abc\",\n      \"companyId\" : \"11111aa1a11aaa1110da972\",\n      \"computer_ip\" : \"10.10.0.0\",\n      \"aph_type\" : \"phishing\",\n      \"product_installed\" : \"BEST\",\n      \"_testEvent_\" : true,\n      \"status\" : \"aph_blocked\"\n    } ]\n  }\n}",
+      "expected_custom": {
+        "computer_ip_extracted": "10.10.1.0,10.10.0.0",
+        "id": 1731500406000,
+        "jsonrpc": "2.0",
+        "method": "addEvents",
+        "module_extracted": "aph,aph",
+        "network": {
+          "client": {
+            "ip": [
+              "10.10.1.0",
+              "10.10.0.0"
+            ]
+          }
+        },
+        "params": {
+          "events": [
+            {
+              "_testEvent_": true,
+              "aph_type": "phishing",
+              "companyId": "11111aa1a11aaa1110da972",
+              "computer_fqdn": "aa-xyz-01.ab.abc",
+              "computer_id": "1111a1aaa111aa3a1465b7e4",
+              "computer_ip": "10.10.1.0",
+              "computer_name": "AA-XYZ-01",
+              "count": 1,
+              "last_blocked": "2017-09-14T08:49:43.000Z",
+              "module": "aph",
+              "product_installed": "BEST",
+              "status": "aph_blocked",
+              "url": "http://example.com/"
+            },
+            {
+              "_testEvent_": true,
+              "aph_type": "phishing",
+              "companyId": "11111aa1a11aaa1110da972",
+              "computer_fqdn": "aa-xyz-01.ab.abc",
+              "computer_id": "1111a1aaa111aa3a1465b7e4",
+              "computer_ip": "10.10.0.0",
+              "computer_name": "AA-XYZ-01",
+              "count": 1,
+              "last_blocked": "2017-09-14T08:49:43.000Z",
+              "module": "aph",
+              "product_installed": "BEST",
+              "status": "aph_blocked",
+              "url": "http://example.com/"
+            }
+          ]
+        },
+        "service": "antiphishing"
+      },
+      "expected_message": "{\n  \"method\" : \"addEvents\",\n  \"id\" : 1731500406000,\n  \"jsonrpc\" : \"2.0\",\n  \"params\" : {\n    \"events\" : [ {\n      \"computer_id\" : \"1111a1aaa111aa3a1465b7e4\",\n      \"computer_name\" : \"AA-XYZ-01\",\n      \"last_blocked\" : \"2017-09-14T08:49:43.000Z\",\n      \"module\" : \"aph\",\n      \"count\" : 1,\n      \"url\" : \"http://example.com/\",\n      \"computer_fqdn\" : \"aa-xyz-01.ab.abc\",\n      \"companyId\" : \"11111aa1a11aaa1110da972\",\n      \"computer_ip\" : \"10.10.1.0\",\n      \"aph_type\" : \"phishing\",\n      \"product_installed\" : \"BEST\",\n      \"_testEvent_\" : true,\n      \"status\" : \"aph_blocked\"\n    }, {\n      \"computer_id\" : \"1111a1aaa111aa3a1465b7e4\",\n      \"computer_name\" : \"AA-XYZ-01\",\n      \"last_blocked\" : \"2017-09-14T08:49:43.000Z\",\n      \"module\" : \"aph\",\n      \"count\" : 1,\n      \"url\" : \"http://example.com/\",\n      \"computer_fqdn\" : \"aa-xyz-01.ab.abc\",\n      \"companyId\" : \"11111aa1a11aaa1110da972\",\n      \"computer_ip\" : \"10.10.0.0\",\n      \"aph_type\" : \"phishing\",\n      \"product_installed\" : \"BEST\",\n      \"_testEvent_\" : true,\n      \"status\" : \"aph_blocked\"\n    } ]\n  }\n}",
+      "expected_status": null,
+      "expected_service": "antiphishing",
+      "expected_timestamp": 1731500406000,
+      "expected_tags": [
+        "source:LOGS_SOURCE"
+      ]
+    },
+    {
+      "sample": "{\n  \"method\" : \"addEvents\",\n  \"id\" : 1731567708000,\n  \"jsonrpc\" : \"2.0\",\n  \"params\" : {\n    \"events\" : [ {\n      \"computer_id\" : \"11111ghtyef1111111\",\n      \"computer_name\" : \"ABCD-HRS\",\n      \"file_path\" : \"C:\\\\\\\\ASC\\\\\\\\ADFF\\\\\\\\SD\\\\\\\\ASFDF\\\\\\\\SFD\\\\\\\\sff87-c5ab-4888sdfd-sd2255-aaaaaa111111.Rfdfx.zip.3d6\\\\\\\\ASFgsfd\",\n      \"ignored\" : 0,\n      \"malware_name\" : \"Gen:Variant.Trojan.Linux.DDos.1\",\n      \"module\" : \"av\",\n      \"quarantined\" : 0,\n      \"signaturesNumber\" : \"7.97668\",\n      \"scanEngineType\" : 3,\n      \"companyId\" : \"48498sfdgf848gh\",\n      \"computer_fqdn\" : \"abcd-hrs\",\n      \"deleted\" : 0,\n      \"computer_ip\" : \"10.10.10.10\",\n      \"blocked\" : 1,\n      \"final_status\" : \"blocked\",\n      \"product_installed\" : \"BEST\",\n      \"cleaned\" : 0,\n      \"present\" : 0,\n      \"user\" : {\n        \"name\" : \"Crest\",\n        \"id\" : \"S-1-1-11-111111-222222222-333333333-1000\"\n      },\n      \"malware_type\" : \"file\",\n      \"hash\" : \"fg878878dfsdgd888sf888\",\n      \"timestamp\" : \"2024-10-16T10:08:26.000Z\"\n    }, {\n      \"computer_id\" : \"5454fefef555\",\n      \"computer_name\" : \"ABCDS-AFE\",\n      \"file_path\" : \"C:\\\\\\\\AFDF\\\\\\\\SFDg\\\\\\\\SFG\\\\\\\\SGDFD\\\\\\\\SDGF\\\\\\\\fg4444-753b-4256-8c1a-2222fdfgr.sdfdf(1).zip.sds4\\\\\\\\dsfdgf587887878.bin\",\n      \"ignored\" : 0,\n      \"malware_name\" : \"Trojan.Ransom.MBRlock.B\",\n      \"module\" : \"av\",\n      \"quarantined\" : 0,\n      \"signaturesNumber\" : \"7.97668\",\n      \"scanEngineType\" : 3,\n      \"companyId\" : \"54878gdde78844\",\n      \"computer_fqdn\" : \"abcds-afe\",\n      \"deleted\" : 1,\n      \"computer_ip\" : \"10.100.100.100\",\n      \"blocked\" : 0,\n      \"final_status\" : \"deleted\",\n      \"product_installed\" : \"BEST\",\n      \"cleaned\" : 0,\n      \"present\" : 0,\n      \"user\" : {\n        \"name\" : \"Crest\",\n        \"id\" : \"S-1-1-11-11111-22222222-33333-1000\"\n      },\n      \"malware_type\" : \"file\",\n      \"hash\" : \"65484fgeree1111fdgd222222\",\n      \"timestamp\" : \"2024-10-16T10:08:54.000Z\"\n    } ]\n  }\n}",
+      "expected_custom": {
+        "computer_ip_extracted": "10.10.10.10,10.100.100.100",
+        "id": 1731567708000,
+        "jsonrpc": "2.0",
+        "method": "addEvents",
+        "module_extracted": "av,av",
+        "network": {
+          "client": {
+            "ip": [
+              "10.10.10.10",
+              "10.100.100.100"
+            ]
+          }
+        },
+        "params": {
+          "events": [
+            {
+              "blocked": 1,
+              "cleaned": 0,
+              "companyId": "48498sfdgf848gh",
+              "computer_fqdn": "abcd-hrs",
+              "computer_id": "11111ghtyef1111111",
+              "computer_ip": "10.10.10.10",
+              "computer_name": "ABCD-HRS",
+              "deleted": 0,
+              "file_path": "C:\\\\ASC\\\\ADFF\\\\SD\\\\ASFDF\\\\SFD\\\\sff87-c5ab-4888sdfd-sd2255-aaaaaa111111.Rfdfx.zip.3d6\\\\ASFgsfd",
+              "final_status": "blocked",
+              "hash": "fg878878dfsdgd888sf888",
+              "ignored": 0,
+              "malware_name": "Gen:Variant.Trojan.Linux.DDos.1",
+              "malware_type": "file",
+              "module": "av",
+              "present": 0,
+              "product_installed": "BEST",
+              "quarantined": 0,
+              "scanEngineType": 3,
+              "signaturesNumber": "7.97668",
+              "timestamp": "2024-10-16T10:08:26.000Z",
+              "user": {
+                "id": "S-1-1-11-111111-222222222-333333333-1000",
+                "name": "Crest"
+              }
+            },
+            {
+              "blocked": 0,
+              "cleaned": 0,
+              "companyId": "54878gdde78844",
+              "computer_fqdn": "abcds-afe",
+              "computer_id": "5454fefef555",
+              "computer_ip": "10.100.100.100",
+              "computer_name": "ABCDS-AFE",
+              "deleted": 1,
+              "file_path": "C:\\\\AFDF\\\\SFDg\\\\SFG\\\\SGDFD\\\\SDGF\\\\fg4444-753b-4256-8c1a-2222fdfgr.sdfdf(1).zip.sds4\\\\dsfdgf587887878.bin",
+              "final_status": "deleted",
+              "hash": "65484fgeree1111fdgd222222",
+              "ignored": 0,
+              "malware_name": "Trojan.Ransom.MBRlock.B",
+              "malware_type": "file",
+              "module": "av",
+              "present": 0,
+              "product_installed": "BEST",
+              "quarantined": 0,
+              "scanEngineType": 3,
+              "signaturesNumber": "7.97668",
+              "timestamp": "2024-10-16T10:08:54.000Z",
+              "user": {
+                "id": "S-1-1-11-11111-22222222-33333-1000",
+                "name": "Crest"
+              }
+            }
+          ]
+        },
+        "service": "antimalware"
+      },
+      "expected_message": "{\n  \"method\" : \"addEvents\",\n  \"id\" : 1731567708000,\n  \"jsonrpc\" : \"2.0\",\n  \"params\" : {\n    \"events\" : [ {\n      \"computer_id\" : \"11111ghtyef1111111\",\n      \"computer_name\" : \"ABCD-HRS\",\n      \"file_path\" : \"C:\\\\\\\\ASC\\\\\\\\ADFF\\\\\\\\SD\\\\\\\\ASFDF\\\\\\\\SFD\\\\\\\\sff87-c5ab-4888sdfd-sd2255-aaaaaa111111.Rfdfx.zip.3d6\\\\\\\\ASFgsfd\",\n      \"ignored\" : 0,\n      \"malware_name\" : \"Gen:Variant.Trojan.Linux.DDos.1\",\n      \"module\" : \"av\",\n      \"quarantined\" : 0,\n      \"signaturesNumber\" : \"7.97668\",\n      \"scanEngineType\" : 3,\n      \"companyId\" : \"48498sfdgf848gh\",\n      \"computer_fqdn\" : \"abcd-hrs\",\n      \"deleted\" : 0,\n      \"computer_ip\" : \"10.10.10.10\",\n      \"blocked\" : 1,\n      \"final_status\" : \"blocked\",\n      \"product_installed\" : \"BEST\",\n      \"cleaned\" : 0,\n      \"present\" : 0,\n      \"user\" : {\n        \"name\" : \"Crest\",\n        \"id\" : \"S-1-1-11-111111-222222222-333333333-1000\"\n      },\n      \"malware_type\" : \"file\",\n      \"hash\" : \"fg878878dfsdgd888sf888\",\n      \"timestamp\" : \"2024-10-16T10:08:26.000Z\"\n    }, {\n      \"computer_id\" : \"5454fefef555\",\n      \"computer_name\" : \"ABCDS-AFE\",\n      \"file_path\" : \"C:\\\\\\\\AFDF\\\\\\\\SFDg\\\\\\\\SFG\\\\\\\\SGDFD\\\\\\\\SDGF\\\\\\\\fg4444-753b-4256-8c1a-2222fdfgr.sdfdf(1).zip.sds4\\\\\\\\dsfdgf587887878.bin\",\n      \"ignored\" : 0,\n      \"malware_name\" : \"Trojan.Ransom.MBRlock.B\",\n      \"module\" : \"av\",\n      \"quarantined\" : 0,\n      \"signaturesNumber\" : \"7.97668\",\n      \"scanEngineType\" : 3,\n      \"companyId\" : \"54878gdde78844\",\n      \"computer_fqdn\" : \"abcds-afe\",\n      \"deleted\" : 1,\n      \"computer_ip\" : \"10.100.100.100\",\n      \"blocked\" : 0,\n      \"final_status\" : \"deleted\",\n      \"product_installed\" : \"BEST\",\n      \"cleaned\" : 0,\n      \"present\" : 0,\n      \"user\" : {\n        \"name\" : \"Crest\",\n        \"id\" : \"S-1-1-11-11111-22222222-33333-1000\"\n      },\n      \"malware_type\" : \"file\",\n      \"hash\" : \"65484fgeree1111fdgd222222\",\n      \"timestamp\" : \"2024-10-16T10:08:54.000Z\"\n    } ]\n  }\n}",
+      "expected_status": null,
+      "expected_service": "antimalware",
+      "expected_timestamp": 1731567708000,
+      "expected_tags": [
+        "source:LOGS_SOURCE"
+      ]
+    },
+    {
+      "sample": "{\n  \"method\" : \"addEvents\",\n  \"id\" : 1731562021000,\n  \"jsonrpc\" : \"2.0\",\n  \"params\" : {\n    \"events\" : [ {\n      \"computer_id\" : \"1111a1aaa111aa3a111\",\n      \"computer_name\" : \"AB-WIN7-X64-11\",\n      \"last_blocked\" : \"2017-09-14T07:56:33.000Z\",\n      \"exploit_path\" : \"C:\\\\\\\\Users\\\\\\\\admin\\\\\\\\Desktop\\\\\\\\Tools\\\\\\\\avcsim\\\\\\\\win32\\\\\\\\avcsim32.exe\",\n      \"module\" : \"avc\",\n      \"count\" : 1,\n      \"exploit_type\" : \"AVCBlockedExploit\",\n      \"computer_fqdn\" : \"fc-win7-x64-01\",\n      \"companyId\" : \"670630bd6e50cec1220da972\",\n      \"computer_ip\" : \"100.100.0.1\",\n      \"product_installed\" : \"BEST\",\n      \"_testEvent_\" : true,\n      \"status\" : \"avc_blocked\"\n    } ]\n  }\n}",
+      "expected_custom": {
+        "computer_ip_extracted": "100.100.0.1",
+        "id": 1731562021000,
+        "jsonrpc": "2.0",
+        "method": "addEvents",
+        "module_extracted": "avc",
+        "network": {
+          "client": {
+            "ip": [
+              "100.100.0.1"
+            ]
+          }
+        },
+        "params": {
+          "events": [
+            {
+              "_testEvent_": true,
+              "companyId": "670630bd6e50cec1220da972",
+              "computer_fqdn": "fc-win7-x64-01",
+              "computer_id": "1111a1aaa111aa3a111",
+              "computer_ip": "100.100.0.1",
+              "computer_name": "AB-WIN7-X64-11",
+              "count": 1,
+              "exploit_path": "C:\\\\Users\\\\admin\\\\Desktop\\\\Tools\\\\avcsim\\\\win32\\\\avcsim32.exe",
+              "exploit_type": "AVCBlockedExploit",
+              "last_blocked": "2017-09-14T07:56:33.000Z",
+              "module": "avc",
+              "product_installed": "BEST",
+              "status": "avc_blocked"
+            }
+          ]
+        },
+        "service": "advanced-threat-control"
+      },
+      "expected_message": "{\n  \"method\" : \"addEvents\",\n  \"id\" : 1731562021000,\n  \"jsonrpc\" : \"2.0\",\n  \"params\" : {\n    \"events\" : [ {\n      \"computer_id\" : \"1111a1aaa111aa3a111\",\n      \"computer_name\" : \"AB-WIN7-X64-11\",\n      \"last_blocked\" : \"2017-09-14T07:56:33.000Z\",\n      \"exploit_path\" : \"C:\\\\\\\\Users\\\\\\\\admin\\\\\\\\Desktop\\\\\\\\Tools\\\\\\\\avcsim\\\\\\\\win32\\\\\\\\avcsim32.exe\",\n      \"module\" : \"avc\",\n      \"count\" : 1,\n      \"exploit_type\" : \"AVCBlockedExploit\",\n      \"computer_fqdn\" : \"fc-win7-x64-01\",\n      \"companyId\" : \"670630bd6e50cec1220da972\",\n      \"computer_ip\" : \"100.100.0.1\",\n      \"product_installed\" : \"BEST\",\n      \"_testEvent_\" : true,\n      \"status\" : \"avc_blocked\"\n    } ]\n  }\n}",
+      "expected_status": null,
+      "expected_service": "advanced-threat-control",
+      "expected_timestamp": 1731562021000,
+      "expected_tags": [
+        "source:LOGS_SOURCE"
+      ]
+    },
+    {
+      "sample": "{\n  \"method\" : \"addEvents\",\n  \"id\" : 1731562021000,\n  \"jsonrpc\" : \"2.0\",\n  \"params\" : {\n    \"events\" : [ {\n      \"computer_id\" : \"11111aa1a11aaa1aaa11\",\n      \"computer_name\" : \"CD-WIN7-X64-11\",\n      \"last_blocked\" : \"2017-09-11T10:23:43.000Z\",\n      \"module\" : \"dp\",\n      \"target_type\" : \"http\",\n      \"count\" : 1,\n      \"url\" : \"http://example.com/\",\n      \"companyId\" : \"aaaaaaaa11111aaa1111aa\",\n      \"computer_fqdn\" : \"cd-win7-x64-11\",\n      \"computer_ip\" : \"100.100.10.10\",\n      \"blocking_rule_name\" : \"dv\",\n      \"product_installed\" : \"BEST\",\n      \"status\" : \"data_protection_blocked\"\n    } ]\n  }\n}",
+      "expected_custom": {
+        "computer_ip_extracted": "100.100.10.10",
+        "id": 1731562021000,
+        "jsonrpc": "2.0",
+        "method": "addEvents",
+        "module_extracted": "dp",
+        "network": {
+          "client": {
+            "ip": [
+              "100.100.10.10"
+            ]
+          }
+        },
+        "params": {
+          "events": [
+            {
+              "blocking_rule_name": "dv",
+              "companyId": "aaaaaaaa11111aaa1111aa",
+              "computer_fqdn": "cd-win7-x64-11",
+              "computer_id": "11111aa1a11aaa1aaa11",
+              "computer_ip": "100.100.10.10",
+              "computer_name": "CD-WIN7-X64-11",
+              "count": 1,
+              "last_blocked": "2017-09-11T10:23:43.000Z",
+              "module": "dp",
+              "product_installed": "BEST",
+              "status": "data_protection_blocked",
+              "target_type": "http",
+              "url": "http://example.com/"
+            }
+          ]
+        },
+        "service": "data-protection"
+      },
+      "expected_message": "{\n  \"method\" : \"addEvents\",\n  \"id\" : 1731562021000,\n  \"jsonrpc\" : \"2.0\",\n  \"params\" : {\n    \"events\" : [ {\n      \"computer_id\" : \"11111aa1a11aaa1aaa11\",\n      \"computer_name\" : \"CD-WIN7-X64-11\",\n      \"last_blocked\" : \"2017-09-11T10:23:43.000Z\",\n      \"module\" : \"dp\",\n      \"target_type\" : \"http\",\n      \"count\" : 1,\n      \"url\" : \"http://example.com/\",\n      \"companyId\" : \"aaaaaaaa11111aaa1111aa\",\n      \"computer_fqdn\" : \"cd-win7-x64-11\",\n      \"computer_ip\" : \"100.100.10.10\",\n      \"blocking_rule_name\" : \"dv\",\n      \"product_installed\" : \"BEST\",\n      \"status\" : \"data_protection_blocked\"\n    } ]\n  }\n}",
+      "expected_status": null,
+      "expected_service": "data-protection",
+      "expected_timestamp": 1731562021000,
+      "expected_tags": [
+        "source:LOGS_SOURCE"
+      ]
+    },
+    {
+      "sample": "{\n  \"method\" : \"addEvents\",\n  \"id\" : 1731562221000,\n  \"jsonrpc\" : \"2.0\",\n  \"params\" : {\n    \"events\" : [ {\n      \"computer_id\" : \"11111aa1a11aaa1110bb222\",\n      \"computer_name\" : \"AAAA-CID\",\n      \"last_blocked\" : \"2024-10-15T10:20:09.000Z\",\n      \"local_port\" : \"57265\",\n      \"module\" : \"fw\",\n      \"count\" : 1,\n      \"protocol_id\" : \"17\",\n      \"companyId\" : \"11111111aaaaaaaaabbbbbb22\",\n      \"computer_fqdn\" : \"AAAAAA-ccccccc11\",\n      \"computer_ip\" : \"10.10.10.10\",\n      \"product_installed\" : \"BEST\",\n      \"user\" : {\n        \"name\" : \"itadori\",\n        \"id\" : \"A-1-5-22-111222-1111-1111-1000\"\n      },\n      \"application_path\" : \"C:\\\\\\\\ProgramFiles\\\\\\\\AAA\\\\\\\\BBBB\\\\\\\\CCC\\\\\\\\dddd.exe\",\n      \"status\" : \"traffic_blocked\"\n    }, {\n      \"computer_id\" : \"11111aa1a11aaa1110bb222\",\n      \"computer_name\" : \"AAAA-CID\",\n      \"last_blocked\" : \"2024-10-15T10:20:09.000Z\",\n      \"local_port\" : \"57265\",\n      \"module\" : \"fw\",\n      \"count\" : 1,\n      \"protocol_id\" : \"17\",\n      \"companyId\" : \"11111111aaaaaaaaabbbbbb22\",\n      \"computer_fqdn\" : \"AAAAAA-ccccccc11\",\n      \"computer_ip\" : \"10.10.10.11\",\n      \"product_installed\" : \"BEST\",\n      \"user\" : {\n        \"name\" : \"itadori\",\n        \"id\" : \"A-1-5-22-111222-1111-1111-1000\"\n      },\n      \"application_path\" : \"C:\\\\\\\\ProgramFiles\\\\\\\\AAA\\\\\\\\BBBB\\\\\\\\CCC\\\\\\\\dddd.exe\",\n      \"status\" : \"traffic_blocked\"\n    } ]\n  }\n}",
+      "expected_custom": {
+        "computer_ip_extracted": "10.10.10.10,10.10.10.11",
+        "id": 1731562221000,
+        "jsonrpc": "2.0",
+        "local_port_extracted": "57265,57265",
+        "method": "addEvents",
+        "module_extracted": "fw,fw",
+        "network": {
+          "client": {
+            "ip": [
+              "10.10.10.10",
+              "10.10.10.11"
+            ],
+            "port": [
+              "57265",
+              "57265"
+            ]
+          }
+        },
+        "params": {
+          "events": [
+            {
+              "application_path": "C:\\\\ProgramFiles\\\\AAA\\\\BBBB\\\\CCC\\\\dddd.exe",
+              "companyId": "11111111aaaaaaaaabbbbbb22",
+              "computer_fqdn": "AAAAAA-ccccccc11",
+              "computer_id": "11111aa1a11aaa1110bb222",
+              "computer_ip": "10.10.10.10",
+              "computer_name": "AAAA-CID",
+              "count": 1,
+              "last_blocked": "2024-10-15T10:20:09.000Z",
+              "local_port": "57265",
+              "module": "fw",
+              "product_installed": "BEST",
+              "protocol_id": "17",
+              "status": "traffic_blocked",
+              "user": {
+                "id": "A-1-5-22-111222-1111-1111-1000",
+                "name": "itadori"
+              }
+            },
+            {
+              "application_path": "C:\\\\ProgramFiles\\\\AAA\\\\BBBB\\\\CCC\\\\dddd.exe",
+              "companyId": "11111111aaaaaaaaabbbbbb22",
+              "computer_fqdn": "AAAAAA-ccccccc11",
+              "computer_id": "11111aa1a11aaa1110bb222",
+              "computer_ip": "10.10.10.11",
+              "computer_name": "AAAA-CID",
+              "count": 1,
+              "last_blocked": "2024-10-15T10:20:09.000Z",
+              "local_port": "57265",
+              "module": "fw",
+              "product_installed": "BEST",
+              "protocol_id": "17",
+              "status": "traffic_blocked",
+              "user": {
+                "id": "A-1-5-22-111222-1111-1111-1000",
+                "name": "itadori"
+              }
+            }
+          ]
+        },
+        "service": "firewall"
+      },
+      "expected_message": "{\n  \"method\" : \"addEvents\",\n  \"id\" : 1731562221000,\n  \"jsonrpc\" : \"2.0\",\n  \"params\" : {\n    \"events\" : [ {\n      \"computer_id\" : \"11111aa1a11aaa1110bb222\",\n      \"computer_name\" : \"AAAA-CID\",\n      \"last_blocked\" : \"2024-10-15T10:20:09.000Z\",\n      \"local_port\" : \"57265\",\n      \"module\" : \"fw\",\n      \"count\" : 1,\n      \"protocol_id\" : \"17\",\n      \"companyId\" : \"11111111aaaaaaaaabbbbbb22\",\n      \"computer_fqdn\" : \"AAAAAA-ccccccc11\",\n      \"computer_ip\" : \"10.10.10.10\",\n      \"product_installed\" : \"BEST\",\n      \"user\" : {\n        \"name\" : \"itadori\",\n        \"id\" : \"A-1-5-22-111222-1111-1111-1000\"\n      },\n      \"application_path\" : \"C:\\\\\\\\ProgramFiles\\\\\\\\AAA\\\\\\\\BBBB\\\\\\\\CCC\\\\\\\\dddd.exe\",\n      \"status\" : \"traffic_blocked\"\n    }, {\n      \"computer_id\" : \"11111aa1a11aaa1110bb222\",\n      \"computer_name\" : \"AAAA-CID\",\n      \"last_blocked\" : \"2024-10-15T10:20:09.000Z\",\n      \"local_port\" : \"57265\",\n      \"module\" : \"fw\",\n      \"count\" : 1,\n      \"protocol_id\" : \"17\",\n      \"companyId\" : \"11111111aaaaaaaaabbbbbb22\",\n      \"computer_fqdn\" : \"AAAAAA-ccccccc11\",\n      \"computer_ip\" : \"10.10.10.11\",\n      \"product_installed\" : \"BEST\",\n      \"user\" : {\n        \"name\" : \"itadori\",\n        \"id\" : \"A-1-5-22-111222-1111-1111-1000\"\n      },\n      \"application_path\" : \"C:\\\\\\\\ProgramFiles\\\\\\\\AAA\\\\\\\\BBBB\\\\\\\\CCC\\\\\\\\dddd.exe\",\n      \"status\" : \"traffic_blocked\"\n    } ]\n  }\n}",
+      "expected_status": null,
+      "expected_service": "firewall",
+      "expected_timestamp": 1731562221000,
+      "expected_tags": [
+        "source:LOGS_SOURCE"
+      ]
+    },
+    {
+      "sample": "{\n  \"method\" : \"addEvents\",\n  \"id\" : 1731567708000,\n  \"jsonrpc\" : \"2.0\",\n  \"params\" : {\n    \"events\" : [ {\n      \"companyId\" : \"sdfg215155sdff\",\n      \"computerIp\" : \"100.100.11.10\",\n      \"threatType\" : \"RANSOMWARE\",\n      \"computerName\" : \"VVV-WIN7-X64-11\",\n      \"endpointId\" : \"1sfdgfb585585f\",\n      \"remediationActions\" : [ \"1\", \"\", \"1\" ],\n      \"module\" : \"network-sandboxing\",\n      \"fileSizes\" : [ \"2614\", \"2615\", \"2616\" ],\n      \"filePaths\" : [ \"C:\\\\\\\\Users\\\\\\\\ABC\\\\\\\\CDG\\\\\\\\SADF.xml\", \"D:\\\\\\\\avs\\\\\\\\sfg\\\\\\\\sdg.xml\", \"D:\\\\\\\\fdf\\\\\\\\asdg\\\\\\\\asgf\\\\\\\\app\\\\\\\\asd\\\\\\\\afsgf\\\\\\\\as\\\\\\\\sdgf\\\\\\\\afsgdf\\\\\\\\sdf.xml\" ],\n      \"detectionTime\" : 1505386969\n    }, {\n      \"companyId\" : \"sdfg215155sdff\",\n      \"computerIp\" : \"100.100.10.10\",\n      \"threatType\" : \"RANSOMWARE\",\n      \"computerName\" : \"VVV-WIN7-X64-11\",\n      \"endpointId\" : \"1sfdgfb585585f\",\n      \"remediationActions\" : [ \"1\", \"\", \"1\" ],\n      \"module\" : \"network-sandboxing\",\n      \"fileSizes\" : [ \"2614\", \"2615\", \"2616\" ],\n      \"filePaths\" : [ \"C:\\\\\\\\Users\\\\\\\\ABC\\\\\\\\CDG\\\\\\\\SADF.xml\", \"D:\\\\\\\\avs\\\\\\\\sfg\\\\\\\\sdg.xml\", \"D:\\\\\\\\fdf\\\\\\\\asdg\\\\\\\\asgf\\\\\\\\app\\\\\\\\asd\\\\\\\\afsgf\\\\\\\\as\\\\\\\\sdgf\\\\\\\\afsgdf\\\\\\\\sdf.xml\" ],\n      \"detectionTime\" : 1505386969\n    } ]\n  }\n}",
+      "expected_custom": {
+        "computerIp_extracted": "100.100.11.10,100.100.10.10",
+        "id": 1731567708000,
+        "jsonrpc": "2.0",
+        "method": "addEvents",
+        "module_extracted": "network-sandboxing,network-sandboxing",
+        "network": {
+          "client": {
+            "ip": [
+              "100.100.11.10",
+              "100.100.10.10"
+            ]
+          }
+        },
+        "params": {
+          "events": [
+            {
+              "companyId": "sdfg215155sdff",
+              "computerIp": "100.100.11.10",
+              "computerName": "VVV-WIN7-X64-11",
+              "detectionTime": 1505386969,
+              "endpointId": "1sfdgfb585585f",
+              "filePaths": [
+                "C:\\\\Users\\\\ABC\\\\CDG\\\\SADF.xml",
+                "D:\\\\avs\\\\sfg\\\\sdg.xml",
+                "D:\\\\fdf\\\\asdg\\\\asgf\\\\app\\\\asd\\\\afsgf\\\\as\\\\sdgf\\\\afsgdf\\\\sdf.xml"
+              ],
+              "fileSizes": [
+                "2614",
+                "2615",
+                "2616"
+              ],
+              "module": "network-sandboxing",
+              "remediationActions": [
+                "1",
+                "",
+                "1"
+              ],
+              "threatType": "RANSOMWARE"
+            },
+            {
+              "companyId": "sdfg215155sdff",
+              "computerIp": "100.100.10.10",
+              "computerName": "VVV-WIN7-X64-11",
+              "detectionTime": 1505386969,
+              "endpointId": "1sfdgfb585585f",
+              "filePaths": [
+                "C:\\\\Users\\\\ABC\\\\CDG\\\\SADF.xml",
+                "D:\\\\avs\\\\sfg\\\\sdg.xml",
+                "D:\\\\fdf\\\\asdg\\\\asgf\\\\app\\\\asd\\\\afsgf\\\\as\\\\sdgf\\\\afsgdf\\\\sdf.xml"
+              ],
+              "fileSizes": [
+                "2614",
+                "2615",
+                "2616"
+              ],
+              "module": "network-sandboxing",
+              "remediationActions": [
+                "1",
+                "",
+                "1"
+              ],
+              "threatType": "RANSOMWARE"
+            }
+          ]
+        },
+        "service": "sandbox-analyzer-detection"
+      },
+      "expected_message": "{\n  \"method\" : \"addEvents\",\n  \"id\" : 1731567708000,\n  \"jsonrpc\" : \"2.0\",\n  \"params\" : {\n    \"events\" : [ {\n      \"companyId\" : \"sdfg215155sdff\",\n      \"computerIp\" : \"100.100.11.10\",\n      \"threatType\" : \"RANSOMWARE\",\n      \"computerName\" : \"VVV-WIN7-X64-11\",\n      \"endpointId\" : \"1sfdgfb585585f\",\n      \"remediationActions\" : [ \"1\", \"\", \"1\" ],\n      \"module\" : \"network-sandboxing\",\n      \"fileSizes\" : [ \"2614\", \"2615\", \"2616\" ],\n      \"filePaths\" : [ \"C:\\\\\\\\Users\\\\\\\\ABC\\\\\\\\CDG\\\\\\\\SADF.xml\", \"D:\\\\\\\\avs\\\\\\\\sfg\\\\\\\\sdg.xml\", \"D:\\\\\\\\fdf\\\\\\\\asdg\\\\\\\\asgf\\\\\\\\app\\\\\\\\asd\\\\\\\\afsgf\\\\\\\\as\\\\\\\\sdgf\\\\\\\\afsgdf\\\\\\\\sdf.xml\" ],\n      \"detectionTime\" : 1505386969\n    }, {\n      \"companyId\" : \"sdfg215155sdff\",\n      \"computerIp\" : \"100.100.10.10\",\n      \"threatType\" : \"RANSOMWARE\",\n      \"computerName\" : \"VVV-WIN7-X64-11\",\n      \"endpointId\" : \"1sfdgfb585585f\",\n      \"remediationActions\" : [ \"1\", \"\", \"1\" ],\n      \"module\" : \"network-sandboxing\",\n      \"fileSizes\" : [ \"2614\", \"2615\", \"2616\" ],\n      \"filePaths\" : [ \"C:\\\\\\\\Users\\\\\\\\ABC\\\\\\\\CDG\\\\\\\\SADF.xml\", \"D:\\\\\\\\avs\\\\\\\\sfg\\\\\\\\sdg.xml\", \"D:\\\\\\\\fdf\\\\\\\\asdg\\\\\\\\asgf\\\\\\\\app\\\\\\\\asd\\\\\\\\afsgf\\\\\\\\as\\\\\\\\sdgf\\\\\\\\afsgdf\\\\\\\\sdf.xml\" ],\n      \"detectionTime\" : 1505386969\n    } ]\n  }\n}",
+      "expected_status": null,
+      "expected_service": "sandbox-analyzer-detection",
+      "expected_timestamp": 1731567708000,
+      "expected_tags": [
+        "source:LOGS_SOURCE"
+      ]
+    },
+    {
+      "sample": "{\n  \"method\" : \"addEvents\",\n  \"id\" : 1731567708000,\n  \"jsonrpc\" : \"2.0\",\n  \"params\" : {\n    \"events\" : [ {\n      \"computer_id\" : \"585ghjergt555v1\",\n      \"severity\" : \"medium\",\n      \"computer_name\" : \"Light-EID\",\n      \"file_path\" : \"c:\\\\\\\\as\\\\\\\\sdf\\\\\\\\sdfg\\\\\\\\sfdgrf\\\\\\\\dsdfg\\\\\\\\c80f6454-43fe-4d57-dfgf813e-9e7e287c27b7_ransomware.sdfgf.zip.7b7\\\\\\\\1001a8c7f33185217e6e1bdbb8dba9780d475da944684fb4bf1fc04809525887\",\n      \"file_hash_sha256\" : \"1001a8c7f33185217e6e1bdbb8dba9780d475da944684fb4bf1fc04809525887\",\n      \"created\" : \"2024-10-16T09:37:38.955Z\",\n      \"file_name\" : \"1001a8c7f33185217e6e1bdbb8dba9780d475da944684fb4bf1fc04809525887\",\n      \"endpointId\" : \"670caed7094af2a4ff995d64\",\n      \"module\" : \"new-incident\",\n      \"detection_name\" : \"Trojan.Ransom.Autoit.A\",\n      \"attack_types\" : [ \"Malware\", \"Ransomware\", \"Other\" ],\n      \"attack_entry\" : 1237238051,\n      \"computer_fqdn\" : \"assettag-1234\",\n      \"companyId\" : \"611111bd6sfdgfe50cec12fdg588972\",\n      \"incident_id\" : \"defrgh7777f4445455\",\n      \"computer_ip\" : \"100.0.100.100,100.1.10.1\",\n      \"file_hash_md5\" : \"fdre5gt74wergth4egrt\",\n      \"main_action\" : \"blocked\",\n      \"process_path\" : \"c:\\\\\\\\sfg\\\\\\\\ergft.exe\",\n      \"att_ck_id\" : [ \"T1189\", \"T1204\", \"T1553\", \"T1083\", \"T1106\", \"T1497\", \"T1559\", \"T1047\", \"T1082\", \"T1016\", \"T1105\", \"T1132\", \"T1090\", \"T1071\", \"T1102\", \"T1213\", \"T1571\", \"T1129\", \"T1574\", \"T1005\", \"T1564\", \"T1548\", \"T1095\", \"T1070\", \"T1486\", \"T1485\", \"T1059\", \"T1074\" ],\n      \"severity_score\" : 67\n    } ]\n  }\n}",
+      "expected_custom": {
+        "computer_ip_extracted": "100.0.100.100,100.1.10.1",
+        "id": 1731567708000,
+        "jsonrpc": "2.0",
+        "method": "addEvents",
+        "module_extracted": "new-incident",
+        "network": {
+          "client": {
+            "ip": [
+              "100.0.100.100",
+              "100.1.10.1"
+            ]
+          }
+        },
+        "params": {
+          "events": [
+            {
+              "att_ck_id": [
+                "T1189",
+                "T1204",
+                "T1553",
+                "T1083",
+                "T1106",
+                "T1497",
+                "T1559",
+                "T1047",
+                "T1082",
+                "T1016",
+                "T1105",
+                "T1132",
+                "T1090",
+                "T1071",
+                "T1102",
+                "T1213",
+                "T1571",
+                "T1129",
+                "T1574",
+                "T1005",
+                "T1564",
+                "T1548",
+                "T1095",
+                "T1070",
+                "T1486",
+                "T1485",
+                "T1059",
+                "T1074"
+              ],
+              "attack_entry": 1237238051,
+              "attack_types": [
+                "Malware",
+                "Ransomware",
+                "Other"
+              ],
+              "companyId": "611111bd6sfdgfe50cec12fdg588972",
+              "computer_fqdn": "assettag-1234",
+              "computer_id": "585ghjergt555v1",
+              "computer_ip": "100.0.100.100,100.1.10.1",
+              "computer_name": "Light-EID",
+              "created": "2024-10-16T09:37:38.955Z",
+              "detection_name": "Trojan.Ransom.Autoit.A",
+              "endpointId": "670caed7094af2a4ff995d64",
+              "file_hash_md5": "fdre5gt74wergth4egrt",
+              "file_hash_sha256": "1001a8c7f33185217e6e1bdbb8dba9780d475da944684fb4bf1fc04809525887",
+              "file_name": "1001a8c7f33185217e6e1bdbb8dba9780d475da944684fb4bf1fc04809525887",
+              "file_path": "c:\\\\as\\\\sdf\\\\sdfg\\\\sfdgrf\\\\dsdfg\\\\c80f6454-43fe-4d57-dfgf813e-9e7e287c27b7_ransomware.sdfgf.zip.7b7\\\\1001a8c7f33185217e6e1bdbb8dba9780d475da944684fb4bf1fc04809525887",
+              "incident_id": "defrgh7777f4445455",
+              "main_action": "blocked",
+              "module": "new-incident",
+              "process_path": "c:\\\\sfg\\\\ergft.exe",
+              "severity": "medium",
+              "severity_score": 67
+            }
+          ]
+        },
+        "service": "new-incident",
+        "user_sid_extracted": "",
+        "username_extracted": ""
+      },
+      "expected_message": "{\n  \"method\" : \"addEvents\",\n  \"id\" : 1731567708000,\n  \"jsonrpc\" : \"2.0\",\n  \"params\" : {\n    \"events\" : [ {\n      \"computer_id\" : \"585ghjergt555v1\",\n      \"severity\" : \"medium\",\n      \"computer_name\" : \"Light-EID\",\n      \"file_path\" : \"c:\\\\\\\\as\\\\\\\\sdf\\\\\\\\sdfg\\\\\\\\sfdgrf\\\\\\\\dsdfg\\\\\\\\c80f6454-43fe-4d57-dfgf813e-9e7e287c27b7_ransomware.sdfgf.zip.7b7\\\\\\\\1001a8c7f33185217e6e1bdbb8dba9780d475da944684fb4bf1fc04809525887\",\n      \"file_hash_sha256\" : \"1001a8c7f33185217e6e1bdbb8dba9780d475da944684fb4bf1fc04809525887\",\n      \"created\" : \"2024-10-16T09:37:38.955Z\",\n      \"file_name\" : \"1001a8c7f33185217e6e1bdbb8dba9780d475da944684fb4bf1fc04809525887\",\n      \"endpointId\" : \"670caed7094af2a4ff995d64\",\n      \"module\" : \"new-incident\",\n      \"detection_name\" : \"Trojan.Ransom.Autoit.A\",\n      \"attack_types\" : [ \"Malware\", \"Ransomware\", \"Other\" ],\n      \"attack_entry\" : 1237238051,\n      \"computer_fqdn\" : \"assettag-1234\",\n      \"companyId\" : \"611111bd6sfdgfe50cec12fdg588972\",\n      \"incident_id\" : \"defrgh7777f4445455\",\n      \"computer_ip\" : \"100.0.100.100,100.1.10.1\",\n      \"file_hash_md5\" : \"fdre5gt74wergth4egrt\",\n      \"main_action\" : \"blocked\",\n      \"process_path\" : \"c:\\\\\\\\sfg\\\\\\\\ergft.exe\",\n      \"att_ck_id\" : [ \"T1189\", \"T1204\", \"T1553\", \"T1083\", \"T1106\", \"T1497\", \"T1559\", \"T1047\", \"T1082\", \"T1016\", \"T1105\", \"T1132\", \"T1090\", \"T1071\", \"T1102\", \"T1213\", \"T1571\", \"T1129\", \"T1574\", \"T1005\", \"T1564\", \"T1548\", \"T1095\", \"T1070\", \"T1486\", \"T1485\", \"T1059\", \"T1074\" ],\n      \"severity_score\" : 67\n    } ]\n  }\n}",
+      "expected_status": null,
+      "expected_service": "new-incident",
+      "expected_timestamp": 1731567708000,
+      "expected_tags": [
+        "source:LOGS_SOURCE"
+      ]
+    },
+    {
+      "sample": "{\n  \"method\" : \"addEvents\",\n  \"id\" : 1731567708000,\n  \"jsonrpc\" : \"2.0\",\n  \"params\" : {\n    \"events\" : [ {\n      \"computer_id\" : \"11111aa1a11aaa1110da11aa1\",\n      \"computer_name\" : \"AA-YUNO-11\",\n      \"malware\" : [ {\n        \"actionTaken\" : \"quarantine\",\n        \"malwareType\" : \"virus\",\n        \"malwareName\" : \"Trojan.Generic.KD.874127\",\n        \"infectedObject\" : \"WL-caaaa111119aa111119f9-0\"\n      } ],\n      \"endpointId\" : \"1111aaaaaaaa22bbbbbbbbbb\",\n      \"subject\" : \"EmailingSending..WL-0\",\n      \"module\" : \"exchange-malware\",\n      \"serverName\" : \"BB-YUNO-11\",\n      \"companyId\" : \"aaa1111111bbbb222\",\n      \"computer_fqdn\" : \"aa-yuno-01.aa.cdc\",\n      \"computer_ip\" : \"100.100.10.10\",\n      \"sender\" : \"aa_test01@aa.dom\",\n      \"recipients\" : [ \"aa_bbbb01@aa.acc\" ],\n      \"product_installed\" : \"BEST\",\n      \"detectionTime\" : \"2017-09-13T14:20:37.000Z\"\n    } ]\n  }\n}",
+      "expected_custom": {
+        "computer_ip_extracted": "100.100.10.10",
+        "id": 1731567708000,
+        "jsonrpc": "2.0",
+        "method": "addEvents",
+        "module_extracted": "exchange-malware",
+        "network": {
+          "client": {
+            "ip": [
+              "100.100.10.10"
+            ]
+          }
+        },
+        "params": {
+          "events": [
+            {
+              "companyId": "aaa1111111bbbb222",
+              "computer_fqdn": "aa-yuno-01.aa.cdc",
+              "computer_id": "11111aa1a11aaa1110da11aa1",
+              "computer_ip": "100.100.10.10",
+              "computer_name": "AA-YUNO-11",
+              "detectionTime": "2017-09-13T14:20:37.000Z",
+              "endpointId": "1111aaaaaaaa22bbbbbbbbbb",
+              "malware": [
+                {
+                  "actionTaken": "quarantine",
+                  "infectedObject": "WL-caaaa111119aa111119f9-0",
+                  "malwareName": "Trojan.Generic.KD.874127",
+                  "malwareType": "virus"
+                }
+              ],
+              "module": "exchange-malware",
+              "product_installed": "BEST",
+              "recipients": [
+                "aa_bbbb01@aa.acc"
+              ],
+              "sender": "aa_test01@aa.dom",
+              "serverName": "BB-YUNO-11",
+              "subject": "EmailingSending..WL-0"
+            }
+          ]
+        },
+        "sender_extracted": "aa_test01@aa.dom",
+        "service": "exchange-malware-detection",
+        "usr": {
+          "email": [
+            "aa_test01@aa.dom"
+          ]
+        }
+      },
+      "expected_message": "{\n  \"method\" : \"addEvents\",\n  \"id\" : 1731567708000,\n  \"jsonrpc\" : \"2.0\",\n  \"params\" : {\n    \"events\" : [ {\n      \"computer_id\" : \"11111aa1a11aaa1110da11aa1\",\n      \"computer_name\" : \"AA-YUNO-11\",\n      \"malware\" : [ {\n        \"actionTaken\" : \"quarantine\",\n        \"malwareType\" : \"virus\",\n        \"malwareName\" : \"Trojan.Generic.KD.874127\",\n        \"infectedObject\" : \"WL-caaaa111119aa111119f9-0\"\n      } ],\n      \"endpointId\" : \"1111aaaaaaaa22bbbbbbbbbb\",\n      \"subject\" : \"EmailingSending..WL-0\",\n      \"module\" : \"exchange-malware\",\n      \"serverName\" : \"BB-YUNO-11\",\n      \"companyId\" : \"aaa1111111bbbb222\",\n      \"computer_fqdn\" : \"aa-yuno-01.aa.cdc\",\n      \"computer_ip\" : \"100.100.10.10\",\n      \"sender\" : \"aa_test01@aa.dom\",\n      \"recipients\" : [ \"aa_bbbb01@aa.acc\" ],\n      \"product_installed\" : \"BEST\",\n      \"detectionTime\" : \"2017-09-13T14:20:37.000Z\"\n    } ]\n  }\n}",
+      "expected_status": null,
+      "expected_service": "exchange-malware-detection",
+      "expected_timestamp": 1731567708000,
+      "expected_tags": [
+        "source:LOGS_SOURCE"
+      ]
+    },
+    {
+      "sample": "{\n  \"method\" : \"addEvents\",\n  \"id\" : 1731567808000,\n  \"jsonrpc\" : \"2.0\",\n  \"params\" : {\n    \"events\" : [ {\n      \"computer_id\" : \"adfrgh968574fgthyj\",\n      \"computer_name\" : \"TEST_ENDPOINT\",\n      \"victim_ip\" : \"100.10.1.1\",\n      \"local_port\" : \"80\",\n      \"module\" : \"network-monitor\",\n      \"detection_name\" : \"PrivacyThreat.PasswordStealer.HTTP\",\n      \"source_ip\" : \"10.10.100.0\",\n      \"computer_fqdn\" : \"test-endpoint.dsd.ro\",\n      \"actionTaken\" : \"reportOnly\",\n      \"computer_ip\" : \"10.10.10.10\",\n      \"product_installed\" : \"BEST\",\n      \"detection_attackTechnique\" : \"discovery\",\n      \"user\" : {\n        \"userSid\" : \"S-1-2-3-4\",\n        \"userName\" : \"user1@domain.com\"\n      },\n      \"timestamp\" : \"2019-01-24T11:13:04.000Z\"\n    } ]\n  }\n}",
+      "expected_custom": {
+        "id": 1731567808000,
+        "jsonrpc": "2.0",
+        "local_port_extracted": "80",
+        "method": "addEvents",
+        "module_extracted": "network-monitor",
+        "network": {
+          "client": {
+            "ip": [
+              "10.10.100.0"
+            ],
+            "port": [
+              "80"
+            ]
+          },
+          "destination": {
+            "ip": [
+              "100.10.1.1"
+            ]
+          }
+        },
+        "params": {
+          "events": [
+            {
+              "actionTaken": "reportOnly",
+              "computer_fqdn": "test-endpoint.dsd.ro",
+              "computer_id": "adfrgh968574fgthyj",
+              "computer_ip": "10.10.10.10",
+              "computer_name": "TEST_ENDPOINT",
+              "detection_attackTechnique": "discovery",
+              "detection_name": "PrivacyThreat.PasswordStealer.HTTP",
+              "local_port": "80",
+              "module": "network-monitor",
+              "product_installed": "BEST",
+              "source_ip": "10.10.100.0",
+              "timestamp": "2019-01-24T11:13:04.000Z",
+              "user": {
+                "userName": "user1@domain.com",
+                "userSid": "S-1-2-3-4"
+              },
+              "victim_ip": "100.10.1.1"
+            }
+          ]
+        },
+        "service": "network-attack-defense-monitor",
+        "source_ip_extracted": "10.10.100.0",
+        "victim_ip_extracted": "100.10.1.1"
+      },
+      "expected_message": "{\n  \"method\" : \"addEvents\",\n  \"id\" : 1731567808000,\n  \"jsonrpc\" : \"2.0\",\n  \"params\" : {\n    \"events\" : [ {\n      \"computer_id\" : \"adfrgh968574fgthyj\",\n      \"computer_name\" : \"TEST_ENDPOINT\",\n      \"victim_ip\" : \"100.10.1.1\",\n      \"local_port\" : \"80\",\n      \"module\" : \"network-monitor\",\n      \"detection_name\" : \"PrivacyThreat.PasswordStealer.HTTP\",\n      \"source_ip\" : \"10.10.100.0\",\n      \"computer_fqdn\" : \"test-endpoint.dsd.ro\",\n      \"actionTaken\" : \"reportOnly\",\n      \"computer_ip\" : \"10.10.10.10\",\n      \"product_installed\" : \"BEST\",\n      \"detection_attackTechnique\" : \"discovery\",\n      \"user\" : {\n        \"userSid\" : \"S-1-2-3-4\",\n        \"userName\" : \"user1@domain.com\"\n      },\n      \"timestamp\" : \"2019-01-24T11:13:04.000Z\"\n    } ]\n  }\n}",
+      "expected_status": null,
+      "expected_service": "network-attack-defense-monitor",
+      "expected_timestamp": 1731567808000,
+      "expected_tags": [
+        "source:LOGS_SOURCE"
+      ]
+    },
+    {
+      "sample": "{\n  \"method\" : \"addEvents\",\n  \"id\" : 1731567808000,\n  \"jsonrpc\" : \"2.0\",\n  \"params\" : {\n    \"events\" : [ {\n      \"computer_id\" : \"5ed4d2fef23f7325715dbb22\",\n      \"item_count\" : \"23\",\n      \"computer_name\" : \"DC-FEWEFRG\",\n      \"attack_type\" : \"remote\",\n      \"module\" : \"ransomware-mitigation\",\n      \"companyId\" : \"wefgr5efgr5wef5gr8\",\n      \"computer_fqdn\" : \"dc-weffdsd.local\",\n      \"computer_ip\" : \"100.10.100.1\",\n      \"product_installed\" : \"FFWDEF\",\n      \"company_name\" : \"Bitdefender\",\n      \"attack_source\" : \"10.10.10.110\",\n      \"user\" : {\n        \"name\" : \"user\",\n        \"sid\" : \"S-11-22-33\"\n      },\n      \"detected_on\" : 1591007594\n    } ]\n  }\n}",
+      "expected_custom": {
+        "attack_source_extracted": "10.10.10.110",
+        "id": 1731567808000,
+        "jsonrpc": "2.0",
+        "method": "addEvents",
+        "module_extracted": "ransomware-mitigation",
+        "network": {
+          "client": {
+            "ip": [
+              "10.10.10.110"
+            ]
+          }
+        },
+        "params": {
+          "events": [
+            {
+              "attack_source": "10.10.10.110",
+              "attack_type": "remote",
+              "companyId": "wefgr5efgr5wef5gr8",
+              "company_name": "Bitdefender",
+              "computer_fqdn": "dc-weffdsd.local",
+              "computer_id": "5ed4d2fef23f7325715dbb22",
+              "computer_ip": "100.10.100.1",
+              "computer_name": "DC-FEWEFRG",
+              "detected_on": 1591007594,
+              "item_count": "23",
+              "module": "ransomware-mitigation",
+              "product_installed": "FFWDEF",
+              "user": {
+                "name": "user",
+                "sid": "S-11-22-33"
+              }
+            }
+          ]
+        },
+        "service": "ransomware-activity-detection"
+      },
+      "expected_message": "{\n  \"method\" : \"addEvents\",\n  \"id\" : 1731567808000,\n  \"jsonrpc\" : \"2.0\",\n  \"params\" : {\n    \"events\" : [ {\n      \"computer_id\" : \"5ed4d2fef23f7325715dbb22\",\n      \"item_count\" : \"23\",\n      \"computer_name\" : \"DC-FEWEFRG\",\n      \"attack_type\" : \"remote\",\n      \"module\" : \"ransomware-mitigation\",\n      \"companyId\" : \"wefgr5efgr5wef5gr8\",\n      \"computer_fqdn\" : \"dc-weffdsd.local\",\n      \"computer_ip\" : \"100.10.100.1\",\n      \"product_installed\" : \"FFWDEF\",\n      \"company_name\" : \"Bitdefender\",\n      \"attack_source\" : \"10.10.10.110\",\n      \"user\" : {\n        \"name\" : \"user\",\n        \"sid\" : \"S-11-22-33\"\n      },\n      \"detected_on\" : 1591007594\n    } ]\n  }\n}",
+      "expected_status": null,
+      "expected_service": "ransomware-activity-detection",
+      "expected_timestamp": 1731567808000,
+      "expected_tags": [
+        "source:LOGS_SOURCE"
+      ]
+    },
+    {
+      "sample": "{\n  \"method\" : \"addEvents\",\n  \"id\" : 1731567808000,\n  \"jsonrpc\" : \"2.0\",\n  \"params\" : {\n    \"events\" : [ {\n      \"computer_id\" : \"efrgtfhg585hg6561\",\n      \"computer_name\" : \"AA-WIN7-X64-33\",\n      \"last_blocked\" : \"2017-09-08T12:46:30.000Z\",\n      \"block_type\" : \"http_timelimiter\",\n      \"module\" : \"uc\",\n      \"count\" : 1,\n      \"url\" : \"http://100.10.10.1:2000/sdsf/fdgg.dll\",\n      \"uc_type\" : \"http\",\n      \"companyId\" : \"sfdg6985rgt98rg\",\n      \"computer_fqdn\" : \"aa-win7-x64-33\",\n      \"computer_ip\" : \"100.100.100.100\",\n      \"product_installed\" : \"BEST\",\n      \"categories\" : \"\",\n      \"application_path\" : \"C:\\\\\\\\AAA\\\\\\\\SEFGRF\\\\\\\\cfgf.exe\",\n      \"status\" : \"uc_site_blocked\"\n    } ]\n  }\n}",
+      "expected_custom": {
+        "computer_ip_extracted": "100.100.100.100",
+        "id": 1731567808000,
+        "jsonrpc": "2.0",
+        "method": "addEvents",
+        "module_extracted": "uc",
+        "network": {
+          "client": {
+            "ip": [
+              "100.100.100.100"
+            ]
+          }
+        },
+        "params": {
+          "events": [
+            {
+              "application_path": "C:\\\\AAA\\\\SEFGRF\\\\cfgf.exe",
+              "block_type": "http_timelimiter",
+              "categories": "",
+              "companyId": "sfdg6985rgt98rg",
+              "computer_fqdn": "aa-win7-x64-33",
+              "computer_id": "efrgtfhg585hg6561",
+              "computer_ip": "100.100.100.100",
+              "computer_name": "AA-WIN7-X64-33",
+              "count": 1,
+              "last_blocked": "2017-09-08T12:46:30.000Z",
+              "module": "uc",
+              "product_installed": "BEST",
+              "status": "uc_site_blocked",
+              "uc_type": "http",
+              "url": "http://100.10.10.1:2000/sdsf/fdgg.dll"
+            }
+          ]
+        },
+        "service": "user-control"
+      },
+      "expected_message": "{\n  \"method\" : \"addEvents\",\n  \"id\" : 1731567808000,\n  \"jsonrpc\" : \"2.0\",\n  \"params\" : {\n    \"events\" : [ {\n      \"computer_id\" : \"efrgtfhg585hg6561\",\n      \"computer_name\" : \"AA-WIN7-X64-33\",\n      \"last_blocked\" : \"2017-09-08T12:46:30.000Z\",\n      \"block_type\" : \"http_timelimiter\",\n      \"module\" : \"uc\",\n      \"count\" : 1,\n      \"url\" : \"http://100.10.10.1:2000/sdsf/fdgg.dll\",\n      \"uc_type\" : \"http\",\n      \"companyId\" : \"sfdg6985rgt98rg\",\n      \"computer_fqdn\" : \"aa-win7-x64-33\",\n      \"computer_ip\" : \"100.100.100.100\",\n      \"product_installed\" : \"BEST\",\n      \"categories\" : \"\",\n      \"application_path\" : \"C:\\\\\\\\AAA\\\\\\\\SEFGRF\\\\\\\\cfgf.exe\",\n      \"status\" : \"uc_site_blocked\"\n    } ]\n  }\n}",
+      "expected_status": null,
+      "expected_service": "user-control",
+      "expected_timestamp": 1731567808000,
+      "expected_tags": [
+        "source:LOGS_SOURCE"
+      ]
+    },
+    {
+      "sample": "{\n  \"method\" : \"addEvents\",\n  \"id\" : 1731562021000,\n  \"jsonrpc\" : \"2.0\",\n  \"params\" : {\n    \"events\" : [ {\n      \"computer_id\" : \"sfdg544444444444\",\n      \"detection_pid\" : \"2000\",\n      \"computer_name\" : \"TEST_ENDPOINT\",\n      \"detection_username\" : \"user@domain.com\",\n      \"detection_threatName\" : \"EICAR-Test-File(notavirus)\",\n      \"endpointId\" : \"5cf51ba5e8ee8c5b1852a9d6\",\n      \"module\" : \"antiexploit\",\n      \"detection_exploitTechnique\" : \"Flash/Generic\",\n      \"detection_time\" : \"2019-06-03T13:58:30.000Z\",\n      \"detection_action\" : \"kill\",\n      \"detection_parentPid\" : \"4000\",\n      \"detection_parentPath\" : \"C:\\\\\\\\file25c8ba8b90ea1de127962f464.exe\",\n      \"companyId\" : \"5cf10c8af23f73097377c924\",\n      \"computer_fqdn\" : \"test-endpoint.dsd.ro\",\n      \"computer_ip\" : \"10.10.10.110\",\n      \"detection_path\" : \"C:\\\\\\\\file15c8ba8b90ea1de127962f464.exe\",\n      \"product_installed\" : \"BEST\"\n    } ]\n  }\n}",
+      "expected_custom": {
+        "computer_ip_extracted": "10.10.10.110",
+        "detection_username_extracted": "user@domain.com",
+        "id": 1731562021000,
+        "jsonrpc": "2.0",
+        "method": "addEvents",
+        "module_extracted": "antiexploit",
+        "network": {
+          "client": {
+            "ip": [
+              "10.10.10.110"
+            ]
+          }
+        },
+        "params": {
+          "events": [
+            {
+              "companyId": "5cf10c8af23f73097377c924",
+              "computer_fqdn": "test-endpoint.dsd.ro",
+              "computer_id": "sfdg544444444444",
+              "computer_ip": "10.10.10.110",
+              "computer_name": "TEST_ENDPOINT",
+              "detection_action": "kill",
+              "detection_exploitTechnique": "Flash/Generic",
+              "detection_parentPath": "C:\\\\file25c8ba8b90ea1de127962f464.exe",
+              "detection_parentPid": "4000",
+              "detection_path": "C:\\\\file15c8ba8b90ea1de127962f464.exe",
+              "detection_pid": "2000",
+              "detection_threatName": "EICAR-Test-File(notavirus)",
+              "detection_time": "2019-06-03T13:58:30.000Z",
+              "detection_username": "user@domain.com",
+              "endpointId": "5cf51ba5e8ee8c5b1852a9d6",
+              "module": "antiexploit",
+              "product_installed": "BEST"
+            }
+          ]
+        },
+        "service": "antiexploit",
+        "usr": {
+          "name": [
+            "user@domain.com"
+          ]
+        }
+      },
+      "expected_message": "{\n  \"method\" : \"addEvents\",\n  \"id\" : 1731562021000,\n  \"jsonrpc\" : \"2.0\",\n  \"params\" : {\n    \"events\" : [ {\n      \"computer_id\" : \"sfdg544444444444\",\n      \"detection_pid\" : \"2000\",\n      \"computer_name\" : \"TEST_ENDPOINT\",\n      \"detection_username\" : \"user@domain.com\",\n      \"detection_threatName\" : \"EICAR-Test-File(notavirus)\",\n      \"endpointId\" : \"5cf51ba5e8ee8c5b1852a9d6\",\n      \"module\" : \"antiexploit\",\n      \"detection_exploitTechnique\" : \"Flash/Generic\",\n      \"detection_time\" : \"2019-06-03T13:58:30.000Z\",\n      \"detection_action\" : \"kill\",\n      \"detection_parentPid\" : \"4000\",\n      \"detection_parentPath\" : \"C:\\\\\\\\file25c8ba8b90ea1de127962f464.exe\",\n      \"companyId\" : \"5cf10c8af23f73097377c924\",\n      \"computer_fqdn\" : \"test-endpoint.dsd.ro\",\n      \"computer_ip\" : \"10.10.10.110\",\n      \"detection_path\" : \"C:\\\\\\\\file15c8ba8b90ea1de127962f464.exe\",\n      \"product_installed\" : \"BEST\"\n    } ]\n  }\n}",
+      "expected_status": null,
+      "expected_service": "antiexploit",
+      "expected_timestamp": 1731562021000,
+      "expected_tags": [
+        "source:LOGS_SOURCE"
+      ]
+    }
+  ]
+}

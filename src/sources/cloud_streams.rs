@@ -16,7 +16,7 @@
 //!    `SharedAccessSignature` token generation and Event Hubs batch JSON encoding.
 
 use crate::config::ClientTlsConfig;
-use crate::destinations::{ExtractedLog, push_json_str};
+use crate::destinations::{ExtractedLog, push_json_str, utf8_lossy};
 use crate::sources::collectors::encode_base64;
 use crate::sources::streaming::KafkaSourceConfig;
 use crate::sources::{
@@ -46,7 +46,6 @@ const KINESIS_CONTENT_TYPE: &str = "application/x-amz-json-1.1";
 const KINESIS_LIST_SHARDS_TARGET: &str = "Kinesis_20131202.ListShards";
 const KINESIS_GET_ITERATOR_TARGET: &str = "Kinesis_20131202.GetShardIterator";
 const KINESIS_GET_RECORDS_TARGET: &str = "Kinesis_20131202.GetRecords";
-const KINESIS_PUT_RECORDS_TARGET: &str = "Kinesis_20131202.PutRecords";
 const DEFAULT_PUBSUB_ENDPOINT: &str = "https://pubsub.googleapis.com";
 const DEFAULT_GCP_TOKEN_URI: &str = "https://oauth2.googleapis.com/token";
 const PUBSUB_OAUTH_SCOPE: &str = "https://www.googleapis.com/auth/pubsub";
@@ -193,6 +192,9 @@ fn civil_from_days(z: i64) -> (i64, u32, u32) {
 }
 
 fn format_log_record_json(log: &ExtractedLog) -> String {
+    if !log.document.is_empty() {
+        return log.document.clone();
+    }
     let mut out = String::with_capacity(log.body.len() + log.service_name.len() + 96);
     let _ = write!(out, "{{\"timestamp_ns\":{},\"severity\":", log.timestamp_ns);
     push_json_str(&mut out, &log.severity_text);
@@ -200,6 +202,7 @@ fn format_log_record_json(log: &ExtractedLog) -> String {
     push_json_str(&mut out, &log.service_name);
     out.push_str(",\"body\":");
     push_json_str(&mut out, &log.body);
+    out.push_str(&utf8_lossy(&log.fields));
     out.push('}');
     out
 }
@@ -435,47 +438,6 @@ pub fn encode_kinesis_put_records_json(stream_name: &str, logs: &[ExtractedLog])
     }
     out.push_str("]}");
     out
-}
-
-/// Compute signed HTTP headers for an AWS Kinesis `PutRecords` JSON-RPC request.
-pub fn sign_kinesis_put_headers(
-    endpoint: &str,
-    region: &str,
-    payload: &[u8],
-    access_key: &str,
-    secret_key: &str,
-    session_token: Option<&str>,
-) -> Vec<(String, String)> {
-    let (host, path) = extract_host_and_path(endpoint);
-    let amz_date = format_amz_date_now();
-    let tok = session_token.map(str::trim).filter(|t| !t.is_empty());
-    let auth = sign_aws_json_rpc(
-        &host,
-        &path,
-        region,
-        "kinesis",
-        &amz_date,
-        KINESIS_PUT_RECORDS_TARGET,
-        KINESIS_CONTENT_TYPE,
-        payload,
-        access_key,
-        secret_key,
-        tok,
-    );
-    let mut headers = vec![
-        ("content-type".to_owned(), KINESIS_CONTENT_TYPE.to_owned()),
-        ("host".to_owned(), host),
-        ("x-amz-date".to_owned(), amz_date),
-        (
-            "x-amz-target".to_owned(),
-            KINESIS_PUT_RECORDS_TARGET.to_owned(),
-        ),
-    ];
-    if let Some(security_tok) = tok {
-        headers.push(("x-amz-security-token".to_owned(), security_tok.to_owned()));
-    }
-    headers.push(("authorization".to_owned(), auth));
-    headers
 }
 
 struct AwsCreds {
@@ -1682,7 +1644,7 @@ pub fn encode_event_hubs_batch_json(logs: &[ExtractedLog]) -> String {
 mod tests {
     use super::*;
     use crate::wire::scan_export_logs_request;
-    use http::{HeaderName, HeaderValue, Response};
+    use http::Response;
     use http_body_util::BodyExt as _;
     use hyper::body::Incoming;
     use hyper::service::service_fn;
@@ -1694,12 +1656,6 @@ mod tests {
     use std::sync::Mutex;
     use std::sync::atomic::AtomicUsize;
     use tokio::net::TcpListener;
-
-    fn parse_header_pair(name: &str, value: &str) -> Option<(HeaderName, HeaderValue)> {
-        let hn = HeaderName::from_bytes(name.as_bytes()).ok()?;
-        let hv = HeaderValue::from_str(value).ok()?;
-        Some((hn, hv))
-    }
 
     #[derive(Default)]
     struct CaptureSink {
@@ -1784,7 +1740,7 @@ mod tests {
             "us-east-1",
             "kinesis",
             "20261224T120000Z",
-            KINESIS_PUT_RECORDS_TARGET,
+            "Kinesis_20131202.PutRecords",
             KINESIS_CONTENT_TYPE,
             br#"{"StreamName":"s","Records":[]}"#,
             "test-access-key",
@@ -1801,7 +1757,7 @@ mod tests {
             "us-east-1",
             "kinesis",
             "20261224T120000Z",
-            KINESIS_PUT_RECORDS_TARGET,
+            "Kinesis_20131202.PutRecords",
             KINESIS_CONTENT_TYPE,
             br#"{"StreamName":"s","Records":[]}"#,
             "test-access-key",
@@ -1813,26 +1769,6 @@ mod tests {
 
         let logs = sample_logs();
         let kin_json = encode_kinesis_put_records_json("audit-stream", &logs);
-        let kin_hdrs = sign_kinesis_put_headers(
-            "https://kinesis.us-west-2.amazonaws.com",
-            "us-west-2",
-            kin_json.as_bytes(),
-            "test-access-key",
-            "test-secret-key",
-            Some("test-session-token"),
-        );
-        assert!(
-            kin_hdrs
-                .iter()
-                .all(|(k, v)| parse_header_pair(k, v).is_some())
-        );
-        assert!(kin_hdrs.iter().any(|(k, _)| k == "x-amz-security-token"));
-        assert!(
-            kin_hdrs
-                .iter()
-                .any(|(k, v)| { k == "x-amz-target" && v == "Kinesis_20131202.PutRecords" })
-        );
-
         let mut kin_count = 0usize;
         mini_json::for_each_object_field(kin_json.as_bytes(), |k, v| {
             if k == "StreamName" {

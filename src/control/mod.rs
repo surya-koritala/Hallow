@@ -2,12 +2,18 @@
 //! capture, previews, packs, secrets, the Kubernetes operator and the worker agent.
 
 pub mod api;
+pub mod change;
+pub mod channel;
 pub mod cold_alerts;
+pub mod handover;
+pub mod live;
+pub(crate) mod mcp;
 pub mod operator;
 pub mod packs;
 pub mod preview;
 pub mod secrets;
 pub mod ui_assets;
+pub mod upgrade;
 pub mod worker;
 
 use crate::config::ClientTlsConfig;
@@ -34,7 +40,7 @@ pub struct ControlPlaneConfig {
     pub leader_urls: Vec<String>,
     /// Logical Worker Group name (e.g. `"prod-us-east"`, `"default"`).
     pub worker_group: String,
-    /// Stable unique Worker identifier (defaults to `"worker-0"`).
+    /// Name of this machine at the leader. Empty = `HALLOW_WORKER_ID`, or the name of the host.
     pub worker_id: String,
     /// Bearer token for authenticating with the Leader API.
     pub auth_token: String,
@@ -61,7 +67,7 @@ impl Default for ControlPlaneConfig {
             leader_url: String::new(),
             leader_urls: Vec::new(),
             worker_group: "default".to_owned(),
-            worker_id: "worker-0".to_owned(),
+            worker_id: String::new(),
             auth_token: String::new(),
             auth_token_env: String::new(),
             signing_secret: String::new(),
@@ -75,6 +81,24 @@ impl Default for ControlPlaneConfig {
 }
 
 impl ControlPlaneConfig {
+    /// The name of this machine at the leader.
+    pub fn worker_name(&self) -> String {
+        let name = match self.worker_id.trim() {
+            "" => std::env::var("HALLOW_WORKER_ID")
+                .ok()
+                .filter(|name| !name.trim().is_empty())
+                .unwrap_or_else(|| gethostname::gethostname().to_string_lossy().into_owned()),
+            id => id.to_owned(),
+        };
+        let safe = |c: char| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-');
+        let name: String = name.trim().chars().filter(|c| safe(*c)).take(64).collect();
+        if name.is_empty() {
+            "worker".to_owned()
+        } else {
+            name
+        }
+    }
+
     /// Resolve Leader Bearer token (`auth_token_env` overrides literal `auth_token`).
     pub fn resolve_auth_token(&self) -> Option<String> {
         crate::sources::resolve_secret(&self.auth_token_env, &self.auth_token)
@@ -328,6 +352,13 @@ mod tests {
             Some("sig-456")
         );
 
+        let named = |id: &str| ControlPlaneConfig {
+            worker_id: id.to_owned(),
+            ..Default::default()
+        };
+        assert_eq!(named("web-1").worker_name(), "web-1");
+        assert!(!named("").worker_name().is_empty(), "the name of the host");
+
         // Validate config validation boundaries for [control_plane]
         let ok_toml = r#"
 [control_plane]
@@ -353,7 +384,7 @@ capture_capacity = 256
 enabled = true
 leader_url = "ftp://bad"
 worker_group = "../escape"
-worker_id = ""
+worker_id = "no spaces"
 heartbeat_interval_ms = 5
 capture_capacity = 2
 "#;

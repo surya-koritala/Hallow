@@ -1470,7 +1470,7 @@ mod tests {
         assert!(
             fleet
                 .audit
-                .query_json(None, Some("gitops.push"), 5)
+                .query_json(None, Some("gitops.push"), 5, |_| true)
                 .contains("gitops.push")
         );
 

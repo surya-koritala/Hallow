@@ -4,7 +4,9 @@
 //! did not take some of the rows, and say so only in the body of the answer.
 
 use crate::destinations::DestinationKind;
-use crate::destinations::http_sinks::{HttpFailureClass, classify_http_failure_status};
+use crate::destinations::http_sinks::{
+    HttpFailureClass, aws_json_service, classify_http_failure_status,
+};
 use crate::sources::mini_json;
 use crate::wire::{read_len_delimited, read_tag, read_varint, skip_field};
 use http::StatusCode;
@@ -22,6 +24,8 @@ pub struct NotTaken {
     pub unnamed: usize,
     /// What it said about the first of them.
     pub reason: String,
+    /// It has a data stream there, so these rows have to be sent as new documents.
+    pub is_data_stream: bool,
 }
 
 impl NotTaken {
@@ -64,7 +68,9 @@ impl NotTaken {
 pub(crate) fn not_taken(kind: DestinationKind, body: &[u8], rows: usize) -> NotTaken {
     match kind {
         DestinationKind::ElasticBulk | DestinationKind::Opensearch => bulk(body, rows),
-        DestinationKind::Kinesis => kinesis(body, rows),
+        DestinationKind::Kinesis => put_records(body, "Records", rows),
+        DestinationKind::Firehose => put_records(body, "RequestResponses", rows),
+        DestinationKind::Sqs => sqs(body, rows),
         DestinationKind::CloudwatchLogs => cloudwatch(body, rows),
         DestinationKind::Bigquery => bigquery(body, rows),
         DestinationKind::OtlpHttp | DestinationKind::OtlpGrpc => otlp(body, rows),
@@ -83,6 +89,8 @@ pub(crate) const fn names_rows(kind: DestinationKind) -> bool {
         DestinationKind::ElasticBulk
             | DestinationKind::Opensearch
             | DestinationKind::Kinesis
+            | DestinationKind::Firehose
+            | DestinationKind::Sqs
             | DestinationKind::CloudwatchLogs
             | DestinationKind::Bigquery
     )
@@ -116,20 +124,27 @@ fn bulk(body: &[u8], rows: usize) -> NotTaken {
                 .ok()
                 .and_then(|status| StatusCode::from_u16(status).ok())
                 .map_or(HttpFailureClass::Retryable, classify_http_failure_status);
-            out.add(row, class != HttpFailureClass::Permanent, || {
-                format!("status {status} {}", error_text(error, "type", "reason"))
-            });
+            // "only write ops with an op_type of create are allowed in data streams"
+            let is_stream =
+                status == 400 && memchr::memmem::find(error, b"op_type of create").is_some();
+            out.is_data_stream |= is_stream;
+            out.add(
+                row,
+                is_stream || class != HttpFailureClass::Permanent,
+                || format!("status {status} {}", error_text(error, "type", "reason")),
+            );
         });
         row += 1;
     });
     out.for_rows(row, rows)
 }
 
-/// `{"FailedRecordCount":1,"Records":[{"ErrorCode":"…","ErrorMessage":"…"}]}`
-fn kinesis(body: &[u8], rows: usize) -> NotTaken {
+/// `{"FailedRecordCount":1,"Records":[{"ErrorCode":"…","ErrorMessage":"…"}]}` of Kinesis, and the
+/// same of Firehose, where the list has another `name`.
+fn put_records(body: &[u8], name: &str, rows: usize) -> NotTaken {
     let (mut out, mut row) = (NotTaken::default(), 0);
     let _ = mini_json::for_each_object_field(body, |key, records| {
-        if key != "Records" {
+        if key != name {
             return;
         }
         let _ = mini_json::for_each_array_item(records, |record| {
@@ -149,6 +164,82 @@ fn kinesis(body: &[u8], rows: usize) -> NotTaken {
         return NotTaken::default();
     }
     out.for_rows(row, rows)
+}
+
+/// `{"Successful":[…],"Failed":[{"Id":"3","SenderFault":true,"Code":"…","Message":"…"}]}`
+fn sqs(body: &[u8], rows: usize) -> NotTaken {
+    let mut out = NotTaken::default();
+    let _ = mini_json::for_each_object_field(body, |key, failed| {
+        if key != "Failed" {
+            return;
+        }
+        let _ = mini_json::for_each_array_item(failed, |entry| {
+            let (mut row, mut our_fault, mut code) = (None, false, String::new());
+            let _ = mini_json::for_each_object_field(entry, |key, value| match key {
+                "Id" => row = mini_json::value_as_string(value).parse().ok(),
+                "SenderFault" => our_fault = value == b"true",
+                "Code" => code = mini_json::value_as_string(value),
+                _ => {}
+            });
+            match row.filter(|row| *row < rows) {
+                Some(row) => out.add(row, !our_fault || is_throttled(&code), || {
+                    error_text(entry, "Code", "Message")
+                }),
+                None => out.unnamed += 1,
+            }
+        });
+    });
+    out
+}
+
+fn is_throttled(code: &str) -> bool {
+    [
+        "Throttl",
+        "ThroughputExceeded",
+        "LimitExceeded",
+        "Unavailable",
+    ]
+    .iter()
+    .any(|part| code.contains(part))
+}
+
+/// What to do after `status`. The JSON APIs of AWS answer 400 to nearly everything, also when they
+/// only want the caller to slow down, and say what it was in the body:
+/// `{"__type":"com.amazonaws.sqs#QueueDoesNotExist","message":"…"}`
+pub(crate) fn class_of(
+    kind: DestinationKind,
+    status: StatusCode,
+    body: Option<&[u8]>,
+) -> HttpFailureClass {
+    let class = classify_http_failure_status(status);
+    if status != StatusCode::BAD_REQUEST || aws_json_service(kind).is_none() {
+        return class;
+    }
+    let mut code = String::new();
+    let _ = mini_json::for_each_object_field(body.unwrap_or_default(), |key, value| {
+        if key == "__type" {
+            code = mini_json::value_as_string(value);
+        }
+    });
+    let has = |parts: &[&str]| parts.iter().any(|part| code.contains(part));
+    if is_throttled(&code) {
+        HttpFailureClass::Retryable
+    } else if has(&["NotFound", "DoesNotExist", "NonExistent"]) {
+        HttpFailureClass::NotFound
+    } else if has(&[
+        "AccessDenied",
+        "UnrecognizedClient",
+        "Expired",
+        "Signature",
+        "AuthenticationToken",
+        "ClientToken",
+        "OptInRequired",
+        "NotAuthorized",
+    ]) {
+        HttpFailureClass::Auth
+    } else {
+        class
+    }
 }
 
 /// `{"rejectedLogEventsInfo":{"tooOldLogEventEndIndex":2,"tooNewLogEventStartIndex":9}}`. The rows
@@ -357,6 +448,55 @@ mod tests {
     }
 
     #[test]
+    fn a_400_of_aws_is_read_by_its_type() {
+        use HttpFailureClass::{Auth, NotFound, Permanent, Retryable};
+        let of = |kind, code: &str| {
+            let body = format!(r#"{{"__type":"{code}","message":"m"}}"#);
+            class_of(kind, StatusCode::BAD_REQUEST, Some(body.as_bytes()))
+        };
+        for (code, class) in [
+            ("ThrottlingException", Retryable),
+            ("com.amazonaws.sqs#RequestThrottled", Retryable),
+            ("ProvisionedThroughputExceededException", Retryable),
+            ("LimitExceededException", Retryable),
+            ("com.amazonaws.sqs#QueueDoesNotExist", NotFound),
+            ("ResourceNotFoundException", NotFound),
+            ("ExpiredTokenException", Auth),
+            ("UnrecognizedClientException", Auth),
+            ("InvalidSignatureException", Auth),
+            ("AccessDeniedException", Auth),
+            ("InvalidArgumentException", Permanent),
+            ("", Permanent),
+        ] {
+            assert_eq!(of(DestinationKind::Sqs, code), class, "{code}");
+            assert_eq!(of(DestinationKind::Webhook, code), Permanent, "{code}");
+        }
+        let cut_off = class_of(DestinationKind::Kinesis, StatusCode::BAD_REQUEST, None);
+        assert_eq!(cut_off, Permanent);
+        let busy = class_of(
+            DestinationKind::Firehose,
+            StatusCode::SERVICE_UNAVAILABLE,
+            Some(b"{}"),
+        );
+        assert_eq!(busy, Retryable);
+    }
+
+    #[test]
+    fn sqs_names_the_messages_it_did_not_take() {
+        let body = r#"{"Successful":[{"Id":"1","MessageId":"m"}],"Failed":[
+            {"Id":"0","SenderFault":true,"Code":"InvalidMessageContents","Message":"bad"},
+            {"Id":"2","SenderFault":false,"Code":"InternalError"},
+            {"Id":"3","SenderFault":true,"Code":"RequestThrottled"}]}"#;
+        let kind = DestinationKind::Sqs;
+        assert_eq!(read(kind, body, 4), (vec![2, 3], vec![0], 0));
+        let answer = not_taken(kind, body.as_bytes(), 4);
+        assert_eq!(answer.reason, "InvalidMessageContents bad");
+        assert_eq!(read(kind, body, 2), (vec![], vec![0], 2));
+        let all_taken = r#"{"Successful":[{"Id":"0"}]}"#;
+        assert_eq!(read(kind, all_taken, 1), (vec![], vec![], 0));
+    }
+
+    #[test]
     fn bulk_answers_name_the_rows_that_were_not_taken() {
         let body = r#"{"took":3,"errors":true,"items":[
             {"index":{"_index":"a","status":201}},
@@ -390,6 +530,18 @@ mod tests {
     }
 
     #[test]
+    fn a_data_stream_wants_the_rows_again_as_new_documents() {
+        let refusal = r#"{"index":{"_index":"logs-shop-prod","status":400,"error":{"type":"illegal_argument_exception","reason":"only write ops with an op_type of create are allowed in data streams"}}}"#;
+        let wrong = r#"{"index":{"status":400,"error":{"type":"document_parsing_exception","reason":"no date"}}}"#;
+        let body = format!(r#"{{"errors":true,"items":[{refusal},{wrong}]}}"#);
+        let answer = not_taken(DestinationKind::ElasticBulk, body.as_bytes(), 2);
+        assert!(answer.is_data_stream);
+        assert_eq!((answer.again, answer.refused), (vec![0], vec![1]));
+        let body = format!(r#"{{"errors":true,"items":[{wrong}]}}"#);
+        assert!(!not_taken(DestinationKind::Opensearch, body.as_bytes(), 1).is_data_stream);
+    }
+
+    #[test]
     fn kinesis_answers_name_the_records_to_send_again() {
         let body = r#"{"FailedRecordCount":1,"Records":[
             {"SequenceNumber":"1","ShardId":"s","ErrorCode":null},
@@ -403,6 +555,15 @@ mod tests {
             "ProvisionedThroughputExceededException Rate exceeded"
         );
         assert_eq!(read(DestinationKind::Kinesis, "{}", 2), (vec![], vec![], 0));
+        let body = body.replace("\"Records\"", "\"RequestResponses\"");
+        assert_eq!(
+            read(DestinationKind::Firehose, &body, 2),
+            read(
+                DestinationKind::Kinesis,
+                &body.replace("RequestResponses", "Records"),
+                2
+            )
+        );
     }
 
     #[test]

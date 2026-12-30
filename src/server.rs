@@ -1,6 +1,9 @@
 //! Live Hallow OTLP gRPC (`:4317`) + HTTP (`:4318`) ingress, single-owner
 //! fixed-arena + RED worker engine, and `/healthz` + `/readyz` + `/metrics` admin server.
 
+use crate::agents::{
+    AgentMetrics, AgentReducer, AgentsReport, Signal, has_agent_logs, is_agent_log,
+};
 use crate::arena::{ArenaStats, KeptSpan, TraceArena, hash_trace_id};
 use crate::cardinality::CardinalityFirewall;
 use crate::cluster::{ClusterMetrics, FORWARDED_HEADER, PeerMesh, PeerMeshTasks, RouteDecision};
@@ -9,40 +12,50 @@ use crate::cold::{
     spawn_cold_tap_with_pii, spawn_cold_tap_with_store_and_pii,
 };
 use crate::config::{
-    ArenaConfig, ByteSize, HallowConfig, LogLevel, LogsConfig, RedMetricsConfig, SamplingConfig,
+    ArenaConfig, ByteSize, CardinalityConfig, HallowConfig, LogLevel, LogsConfig, RedMetricsConfig,
+    SamplingConfig,
 };
 use crate::control::api::{
-    handle_capture_control, handle_capture_snapshot, handle_capture_sse, json_resp,
-    static_asset_resp,
+    handle_capture_snapshot, handle_capture_sse, json_resp, static_asset_resp,
 };
-use crate::control::preview::{LiveCaptureHub, PreviewEngine, parse_preview_request_json};
+use crate::control::change::{ChangeError, ChangeRequest, Mode, Plan, change_resp, hide_secrets};
+use crate::control::channel::spawn_channel;
+use crate::control::handover::{self, Ports};
+use crate::control::live::LiveCaptureHub;
+use crate::control::preview::{PreviewEngine, parse_preview_request_json};
+use crate::control::secrets::SecretsConfig;
+use crate::control::upgrade::{self, Upgrader};
 use crate::control::worker::{
-    VolumeCut, WorkerAgentState, WorkerDestSnapshot, WorkerHeartbeat, WorkerTelemetrySource,
-    spawn_worker_agent,
+    ArchivePlace, VolumeCut, WorkerAgentState, WorkerDestSnapshot, WorkerHeartbeat,
+    WorkerTelemetrySource, spawn_worker_agent,
 };
-use crate::control::{ControlBody, json_error, ui_assets};
-use crate::destinations::fields::{for_each_resource_field, value_text};
-use crate::destinations::{DestinationRouter, DestinationsMetrics, push_json_str};
+use crate::control::{ControlBody, json_error, mcp, parse_query_params, ui_assets};
+use crate::destinations::fields::LogFields;
+use crate::destinations::fields::{for_each_resource_field, next_field, value_text};
+use crate::destinations::{DestinationRouter, DestinationsMetrics, REPEATS, push_json_str};
 use crate::direct_path::{
     DirectBufferPools, DirectLogContext, DirectLogState, LogTaps, dispatch_otlp_logs_direct,
 };
 use crate::exporter::{
     ExportJob, ExportKind, ExporterMetrics, HotExporterHandle, try_spawn_hot_exporter,
 };
-use crate::fold::{LogFolders, lock};
 use crate::framer::TraceBatchFramer;
-use crate::logs::{DrainLogFolder, LogBatchFramer, LogFolderStats};
+use crate::log_types::{LogTypeRegistry, LogTypesReport, log_types_json};
+use crate::logs::{EmittedLog, LogBatchFramer};
 use crate::lookup::LookupRegistry;
 use crate::obslog::{self, RateLimitedLog};
+use crate::patterns::{LogOf, Patterns, PatternsReport, Seen, Session, patterns_json};
 use crate::pii::{PiiCache, PiiFirewall};
-use crate::pipeline::{PipelineEngine, PipelineVmState};
+use crate::pipeline::{MAX_OUTPUTS, PipelineEngine, PipelineVmState};
 use crate::red::{RedAggregator, RedStats};
-use crate::sources::{SourceAddresses, SourceMetrics, SourceSink, SourceSupervisor};
+use crate::replay::{RuledLogs, SendStored, StoredSender};
+use crate::sources::records::append_json_as_any;
+use crate::sources::{SourceAddresses, SourceMetrics, SourceSink, SourceSupervisor, source_of};
 use crate::tape::{EventKind, EventTape, FieldValue};
 use crate::tls::ReloadableServerTls;
 use crate::wire::{
-    LogRecordView, SpanView, append_len_field, encode_varint, peek_first_resource_service_name,
-    scan_export_logs_request, scan_export_trace_request,
+    LogRecordView, SpanView, append_len_field, encode_varint, scan_export_logs_request,
+    scan_export_trace_request,
 };
 use bytes::{BufMut, Bytes, BytesMut};
 use flate2::read::MultiGzDecoder;
@@ -53,17 +66,16 @@ use hyper::body::{Body, Frame, Incoming};
 use hyper::service::service_fn;
 use hyper_util::rt::{TokioExecutor, TokioIo};
 use hyper_util::server::conn::auto::Builder as AutoServerBuilder;
-use socket2::{Domain, Protocol, SockAddr, Socket, Type};
 use std::borrow::Cow;
 use std::cell::RefCell;
 use std::convert::Infallible;
 use std::fmt::Write as _;
 use std::io::Read;
 use std::net::SocketAddr;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::pin::Pin;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::task::{Context, Poll};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use tokio::net::TcpListener;
@@ -247,18 +259,6 @@ fn mask_otlp(pii: &Arc<PiiFirewall>, kind: ExportKind, payload: Bytes) -> Bytes 
     masked.unwrap_or(payload)
 }
 
-#[inline]
-fn hash_service_name(svc: &[u8]) -> u64 {
-    let mut h: u64 = 0xCBF2_9CE4_8422_2325;
-    for &b in svc {
-        h ^= u64::from(b);
-        h = h.wrapping_mul(0x0000_0100_0000_01B3);
-    }
-    h ^= h >> 30;
-    h = h.wrapping_mul(0xBF58_476D_1CE4_E5B9);
-    h ^ (h >> 31)
-}
-
 fn counting_sort_spans(
     scratch: &[(u8, IndexedSpan)],
     counts: &[u32; 64],
@@ -324,7 +324,16 @@ impl TraceIngestRouter {
             return false;
         }
         let (payload, archived) = self.mask(payload);
-        self.send(payload, archived)
+        let agents = self.transform_rx.borrow().agents.clone();
+        let Some(agents) = agents else {
+            return self.send(payload, archived);
+        };
+        let reduced = agents.reduce(Signal::Traces, &[], payload);
+        let is_sent = self.send(reduced.payload, archived);
+        if is_sent {
+            agents.commit(reduced.rest, &self.metrics.agents);
+        }
+        is_sent
     }
 
     #[allow(clippy::too_many_lines)]
@@ -503,15 +512,11 @@ impl TraceIngestRouter {
     }
 }
 
-/// Shared-nothing log shard router dispatching batches by `service.name` peek (~15 ns, 0 allocs)
-/// with automatic load-aware spillover when a single hot service saturates its preferred shard,
-/// preserving Drain dedup under normal load while scaling across all cores under single-service floods.
+/// Hands the batches of logs to the shards in turn.
 #[derive(Debug, Clone)]
 struct LogIngestRouter {
     shards: Arc<[mpsc::Sender<LogShardBatch>]>,
-    per_shard_cap: usize,
-    folding_enabled: Arc<AtomicBool>,
-    spill_cursor: Arc<AtomicU64>,
+    next_shard: Arc<AtomicU64>,
     byte_budget: Arc<Semaphore>,
     max_ingest_bytes: usize,
     destinations: Option<watch::Receiver<Arc<DestinationRouter>>>,
@@ -523,17 +528,11 @@ impl LogIngestRouter {
         if let Some(ref dest_rx) = self.destinations {
             let router = dest_rx.borrow();
             if router.is_enabled() {
-                let svc =
-                    std::str::from_utf8(peek_first_resource_service_name(&payload)).unwrap_or("");
                 let in_flight = self
                     .max_ingest_bytes
                     .saturating_sub(self.byte_budget.available_permits());
-                if router.would_reject_wal_full(
-                    crate::destinations::DestSignal::Logs,
-                    svc,
-                    payload.len(),
-                    in_flight,
-                ) {
+                let logs = crate::destinations::DestSignal::Logs;
+                if router.would_reject_batch(logs, &payload, in_flight) {
                     return false;
                 }
             }
@@ -544,40 +543,11 @@ impl LogIngestRouter {
         let Ok(permit) = Arc::clone(&self.byte_budget).try_acquire_many_owned(cost) else {
             return false;
         };
-        let n = self.shards.len();
-        let idx = if n <= 1 {
-            0
-        } else if !self.folding_enabled.load(Ordering::Relaxed) {
-            // Passthrough / transform-only mode: uniform round-robin across all N shards!
-            #[allow(clippy::cast_possible_truncation)]
-            {
-                (self.spill_cursor.fetch_add(1, Ordering::Relaxed) as usize) % n
-            }
-        } else {
-            let svc = peek_first_resource_service_name(&payload);
-            #[allow(clippy::cast_possible_truncation)]
-            let preferred = (hash_service_name(svc) as usize) % n;
-            // Stick to preferred shard while < 50% full (100% optimal Drain template dedup);
-            // spill to least-loaded shard once saturated so single-service storms scale to N cores!
-            if self.shards[preferred].capacity().saturating_mul(2) >= self.per_shard_cap {
-                preferred
-            } else {
-                #[allow(clippy::cast_possible_truncation)]
-                let start = (self.spill_cursor.fetch_add(1, Ordering::Relaxed) as usize) % n;
-                let mut best = preferred;
-                let mut best_cap = self.shards[preferred].capacity();
-                for off in 0..n {
-                    let cand = (start + off) % n;
-                    let cap = self.shards[cand].capacity();
-                    if cap > best_cap {
-                        best_cap = cap;
-                        best = cand;
-                    }
-                }
-                best
-            }
-        };
-        let Ok(slot) = self.shards[idx].try_reserve() else {
+        #[allow(clippy::cast_possible_truncation)]
+        let turn = self.next_shard.fetch_add(1, Ordering::Relaxed) as usize;
+        let (before, after) = self.shards.split_at(turn % self.shards.len().max(1));
+        let mut shards = after.iter().chain(before);
+        let Some(slot) = shards.find_map(|shard| shard.try_reserve().ok()) else {
             return false;
         };
         let cold_res = if let Some(ref cold) = self.cold_tap
@@ -610,7 +580,6 @@ struct ShardGaugeSlot {
     healthy_occ_bps: AtomicU64,
     priority_occ_bps: AtomicU64,
     red_active_series: AtomicU64,
-    logs_templates_active: AtomicU64,
 }
 
 /// Lock-free runtime counters published by `/metrics`.
@@ -624,6 +593,8 @@ pub struct RuntimeMetrics {
     pub spans_ingested: AtomicU64,
     pub traces_kept_error: AtomicU64,
     pub traces_kept_slow: AtomicU64,
+    pub traces_kept_agent: AtomicU64,
+    pub agents: AgentMetrics,
     pub traces_kept_probabilistic: AtomicU64,
     pub traces_dropped_healthy: AtomicU64,
     pub traces_early_evicted_healthy: AtomicU64,
@@ -637,11 +608,13 @@ pub struct RuntimeMetrics {
     pub healthy_occupancy_bps: AtomicU64,
     pub priority_occupancy_bps: AtomicU64,
     pub logs_ingested: AtomicU64,
-    pub logs_emitted_immediate: AtomicU64,
-    pub logs_folded_suppressed: AtomicU64,
-    pub logs_summaries_emitted: AtomicU64,
-    pub logs_templates_active: AtomicU64,
-    pub logs_templates_evicted: AtomicU64,
+    /// Logs of the direct path that some destination did not get, because it only gets new ones.
+    pub logs_held_back: AtomicU64,
+    /// The patterns of logs that are known now, and those that had to make room for others.
+    pub log_patterns: AtomicU64,
+    pub log_patterns_evicted: AtomicU64,
+    /// Logs of the direct path that no destination takes, because of the routes.
+    pub logs_unrouted: AtomicU64,
     pub direct_path_active: AtomicU64,
     pub config_reloads: AtomicU64,
     pub config_reload_failures: AtomicU64,
@@ -662,54 +635,28 @@ impl RuntimeMetrics {
     /// Count logs that took the direct path. Like on the standard path, those that a pipeline
     /// dropped only count in its own metrics.
     pub(crate) fn count_direct_logs(&self, logs: crate::direct_path::LogCounts) {
-        if logs.sent > 0 {
-            for total in [&self.logs_ingested, &self.logs_emitted_immediate] {
-                total.fetch_add(logs.sent, Ordering::Relaxed);
+        for (total, count) in [
+            (&self.logs_ingested, logs.sent),
+            (&self.logs_held_back, logs.held_back),
+            (&self.logs_unrouted, logs.unrouted),
+        ] {
+            if count > 0 {
+                total.fetch_add(count, Ordering::Relaxed);
             }
         }
     }
 
-    fn sync_log_shard(&self, shard_idx: usize, prev: &mut LogFolderStats, cur: &LogFolderStats) {
-        let add = |atom: &AtomicU64, c: u64, p: u64| {
-            let d = c.saturating_sub(p);
-            if d > 0 {
-                atom.fetch_add(d, Ordering::Relaxed);
-            }
-        };
-        add(&self.logs_ingested, cur.logs_ingested, prev.logs_ingested);
-        add(
-            &self.logs_emitted_immediate,
-            cur.logs_emitted_immediate,
-            prev.logs_emitted_immediate,
-        );
-        add(
-            &self.logs_folded_suppressed,
-            cur.logs_folded_suppressed,
-            prev.logs_folded_suppressed,
-        );
-        add(
-            &self.logs_summaries_emitted,
-            cur.logs_summaries_emitted,
-            prev.logs_summaries_emitted,
-        );
-        add(
-            &self.logs_templates_evicted,
-            cur.templates_evicted,
-            prev.templates_evicted,
-        );
-        *prev = *cur;
+    /// Logs that went to no destination, because all that they are for only get new ones. The archive
+    /// has them.
+    pub fn held_back(&self, exporter: &ExporterMetrics) -> u64 {
+        let logs = self.logs_held_back.load(Ordering::Relaxed);
+        logs.saturating_add(exporter.held_back.load(Ordering::Relaxed))
+    }
 
-        if let Some(slot) = self.shard_gauges.get(shard_idx) {
-            slot.logs_templates_active
-                .store(cur.templates_active as u64, Ordering::Relaxed);
-            let total_tpl: u64 = self
-                .shard_gauges
-                .iter()
-                .map(|s| s.logs_templates_active.load(Ordering::Relaxed))
-                .sum();
-            self.logs_templates_active
-                .store(total_tpl, Ordering::Relaxed);
-        }
+    /// Logs and spans that no destination takes, because of the routes.
+    fn unrouted(&self, exporter: &ExporterMetrics) -> u64 {
+        let logs = self.logs_unrouted.load(Ordering::Relaxed);
+        logs.saturating_add(exporter.unrouted.load(Ordering::Relaxed))
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -744,6 +691,11 @@ impl RuntimeMetrics {
             &self.traces_kept_slow,
             cur_arena.traces_kept_slow,
             prev_arena.traces_kept_slow,
+        );
+        add(
+            &self.traces_kept_agent,
+            cur_arena.traces_kept_agent,
+            prev_arena.traces_kept_agent,
         );
         add(
             &self.traces_kept_probabilistic,
@@ -823,7 +775,7 @@ impl RuntimeMetrics {
         cluster: &ClusterMetrics,
     ) -> String {
         let mut out = String::with_capacity(2048);
-        let items: [(&str, &AtomicU64); 33] = [
+        let items: [(&str, &AtomicU64); 34] = [
             ("hallow_requests_accepted_total", &self.requests_accepted),
             (
                 "hallow_requests_rejected_total{reason=\"backpressure\"}",
@@ -847,6 +799,10 @@ impl RuntimeMetrics {
             (
                 "hallow_traces_decided_total{reason=\"slow\"}",
                 &self.traces_kept_slow,
+            ),
+            (
+                "hallow_traces_decided_total{reason=\"agent\"}",
+                &self.traces_kept_agent,
             ),
             (
                 "hallow_traces_decided_total{reason=\"probabilistic\"}",
@@ -910,6 +866,7 @@ impl RuntimeMetrics {
             let _ = writeln!(out, "{name} {}", atom.load(Ordering::Relaxed));
         }
         self.render_log_prometheus(exporter, cold, &mut out);
+        self.agents.render_prometheus(&mut out);
         exporter.wal.render_prometheus(&mut out);
         cardinality.render_prometheus(&mut out);
         cluster.render_prometheus(&mut out);
@@ -922,7 +879,7 @@ impl RuntimeMetrics {
         cold: &ColdTapMetrics,
         out: &mut String,
     ) {
-        let log_items: [(&str, &AtomicU64); 21] = [
+        let log_items: [(&str, &AtomicU64); 20] = [
             (
                 "hallow_hot_export_log_batches_total",
                 &exporter.log_batches_sent,
@@ -956,22 +913,16 @@ impl RuntimeMetrics {
                 &cold.spool_read_errors,
             ),
             ("hallow_logs_ingested_total", &self.logs_ingested),
+            ("hallow_log_patterns", &self.log_patterns),
             (
-                "hallow_logs_emitted_immediate_total",
-                &self.logs_emitted_immediate,
+                "hallow_log_patterns_evicted_total",
+                &self.log_patterns_evicted,
             ),
-            (
-                "hallow_logs_folded_suppressed_total",
-                &self.logs_folded_suppressed,
-            ),
-            (
-                "hallow_logs_summaries_emitted_total",
-                &self.logs_summaries_emitted,
-            ),
-            ("hallow_logs_templates_active", &self.logs_templates_active),
+            // (the names before 0.29, until 0.31)
+            ("hallow_logs_templates_active", &self.log_patterns),
             (
                 "hallow_logs_templates_evicted_total",
-                &self.logs_templates_evicted,
+                &self.log_patterns_evicted,
             ),
             ("hallow_logs_direct_path_active", &self.direct_path_active),
             ("hallow_config_reloads_total", &self.config_reloads),
@@ -984,6 +935,29 @@ impl RuntimeMetrics {
         for (name, atom) in log_items {
             let _ = writeln!(out, "{name} {}", atom.load(Ordering::Relaxed));
         }
+        let _ = writeln!(out, "hallow_unrouted_total {}", self.unrouted(exporter));
+        let held_back = self.held_back(exporter);
+        let sent = self.logs_ingested.load(Ordering::Relaxed);
+        for (name, value) in [
+            ("hallow_logs_held_back_total", held_back),
+            // (the names before 0.29, until 0.31)
+            ("hallow_logs_folded_suppressed_total", held_back),
+            ("hallow_logs_summaries_emitted_total", 0),
+            (
+                "hallow_logs_emitted_immediate_total",
+                sent.saturating_sub(held_back),
+            ),
+        ] {
+            let _ = writeln!(out, "{name} {value}");
+        }
+    }
+}
+
+impl RuntimeMetrics {
+    fn agents_report(&self, now: &LiveTransformSnapshot) -> AgentsReport {
+        let sends_once = now.agents.as_ref().map(|agents| agents.sends_once());
+        self.agents
+            .report(sends_once.is_some(), sends_once.unwrap_or_default())
     }
 }
 
@@ -992,6 +966,7 @@ struct LiveEnginePolicy {
     arena: ArenaConfig,
     sampling: SamplingConfig,
     red_enabled: bool,
+    keep_agents: bool,
 }
 
 #[derive(Debug)]
@@ -1000,24 +975,45 @@ struct LiveTransformSnapshot {
     lookups: Arc<LookupRegistry>,
     pipelines: Arc<PipelineEngine>,
     metric_transforms: Arc<crate::metric_transforms::MetricTransformEngine>,
+    /// The names of the pipeline outputs, and those that some destination asks for as bits.
+    outputs: Vec<Arc<str>>,
+    asked_outputs: u64,
+    /// Some destination only gets new logs. Those with at least this severity always are, if it is
+    /// not 0.
+    only_new_from: Option<u8>,
+    agents: Option<Arc<AgentReducer>>,
 }
 
 impl LiveTransformSnapshot {
-    fn build(cfg: &HallowConfig) -> Result<Arc<Self>, String> {
+    /// The log types of `before` stay when their settings are the same.
+    fn build(cfg: &HallowConfig, before: Option<&PipelineEngine>) -> Result<Arc<Self>, String> {
         let pii = PiiFirewall::compile(&cfg.pii).map_err(|e| format!("pii compile failed: {e}"))?;
         let lookups =
             LookupRegistry::load(&cfg.lookups).map_err(|e| format!("lookups load failed: {e}"))?;
-        let pipelines = PipelineEngine::compile(&cfg.pipelines)
-            .map_err(|e| format!("pipelines compile failed: {e}"))?;
+        let pipelines = PipelineEngine::for_config(cfg, before)?;
         let metric_transforms =
             crate::metric_transforms::MetricTransformEngine::compile(&cfg.metric_transforms)
                 .map_err(|e| format!("metric_transforms compile failed: {e}"))?;
+        let names = (0..).map_while(|idx| pipelines.output_name(idx));
+        let outputs = names.map(Into::into).collect();
+        let asked = cfg.destinations.asked_outputs();
+        let asked_outputs = asked.fold(0, |all, of| all | pipelines.outputs_like(of));
         Ok(Arc::new(Self {
+            outputs,
+            asked_outputs,
+            only_new_from: cfg.only_new_from(),
             pii: Arc::new(pii),
             lookups: Arc::new(lookups),
             pipelines: Arc::new(pipelines),
             metric_transforms: Arc::new(metric_transforms),
+            // (after a reload everything is sent in full again)
+            agents: (cfg.agents.enabled).then(|| Arc::new(AgentReducer::new(&cfg.agents))),
         }))
+    }
+
+    fn log_types_report(&self) -> LogTypesReport {
+        let types = self.pipelines.log_types();
+        types.map(LogTypeRegistry::report).unwrap_or_default()
     }
 }
 
@@ -1028,10 +1024,9 @@ pub struct ConfigReloader {
     startup_cfg: HallowConfig,
     current_cfg: Mutex<HallowConfig>,
     config_path: Option<PathBuf>,
+    settings: Mutex<Settings>,
     engine_tx: watch::Sender<LiveEnginePolicy>,
-    logs_tx: watch::Sender<LogsConfig>,
-    logs_folding_enabled: Arc<AtomicBool>,
-    log_folders: Arc<LogFolders>,
+    patterns: Arc<Patterns>,
     transform_tx: watch::Sender<Arc<LiveTransformSnapshot>>,
     cold_pii_tx: watch::Sender<Arc<PiiFirewall>>,
     destinations_tx: watch::Sender<Arc<DestinationRouter>>,
@@ -1046,6 +1041,24 @@ pub struct ConfigReloader {
     archive: Option<LogArchive>,
     peer_mesh: Arc<PeerMesh>,
     metrics: Arc<RuntimeMetrics>,
+    capture: Arc<LiveCaptureHub>,
+}
+
+/// The settings as text, for looking at them and changing them in the console.
+#[derive(Debug, Default)]
+struct Settings {
+    text: String,
+    /// Counts the changes since the start.
+    version: u64,
+    /// The file as Hallow last read or wrote it.
+    file: String,
+}
+
+impl Settings {
+    fn set(&mut self, text: &str) {
+        text.clone_into(&mut self.text);
+        self.version += 1;
+    }
 }
 
 /// How long shutdown and reload wait for logs that a destination has no room for, before the
@@ -1059,190 +1072,171 @@ impl ConfigReloader {
     /// Returns a human-readable diagnostic string on syntax, validation, or immutability errors
     /// while leaving the running policy untouched.
     pub fn reload_from_toml(&self, raw_toml: &str) -> Result<(), String> {
-        let next = match HallowConfig::from_toml_str(raw_toml) {
-            Ok(cfg) => cfg,
-            Err(err) => {
-                self.metrics
-                    .config_reload_failures
-                    .fetch_add(1, Ordering::Relaxed);
-                let msg = err.to_string();
-                obslog::log_event(
-                    LogLevel::Warn,
-                    "config_reload_failed",
-                    &[("source", "toml_body"), ("error", &msg)],
-                );
-                return Err(msg);
-            }
-        };
-        self.apply_validated(next)
+        let next = self.parse(raw_toml, &self.startup_cfg.secrets, "toml_body")?;
+        self.apply_validated(next)?;
+        self.settings().set(raw_toml);
+        Ok(())
     }
 
-    /// Parse, validate, and atomically apply a Fleet Policy Bundle TOML string live,
-    /// preserving this node's startup-bound sockets, arena sizes, and control-plane attachment.
-    /// When the bundle explicitly defines `[destinations]`, destination pools are hot-swapped
-    /// with zero downtime; policy-only bundles preserve the node's startup destinations.
+    /// The parts of the settings that this machine's own file has.
+    fn own_parts(&self) -> Vec<String> {
+        let file = toml::from_str::<toml::Table>(&self.settings().file).unwrap_or_default();
+        file.into_iter().map(|(part, _)| part).collect()
+    }
+
+    fn settings(&self) -> MutexGuard<'_, Settings> {
+        self.settings.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// Parse settings and read the secrets they refer to. A failure is counted and logged.
+    fn parse(
+        &self,
+        raw_toml: &str,
+        secrets: &SecretsConfig,
+        source: &str,
+    ) -> Result<HallowConfig, String> {
+        HallowConfig::with_secrets(raw_toml, secrets)
+            .and_then(|cfg| cfg.validate().map(|()| cfg))
+            .map_err(|err| self.reload_failed(source, err.to_string()))
+    }
+
+    fn reload_failed(&self, source: &str, msg: String) -> String {
+        self.metrics
+            .config_reload_failures
+            .fetch_add(1, Ordering::Relaxed);
+        obslog::log_event(
+            LogLevel::Warn,
+            "config_reload_failed",
+            &[("source", source), ("error", &msg)],
+        );
+        msg
+    }
+
+    /// Use the settings that a leader sends. Parts that they do not mention stay as in the file of
+    /// this machine, and so do its own destinations.
     ///
     /// # Errors
     /// Returns a diagnostic error string while leaving the active policy untouched.
     pub fn reload_policy_bundle(&self, raw_toml: &str) -> Result<(), String> {
-        let parsed = match HallowConfig::from_toml_str(raw_toml) {
-            Ok(cfg) => cfg,
-            Err(err) => {
-                self.metrics
-                    .config_reload_failures
-                    .fetch_add(1, Ordering::Relaxed);
-                return Err(err.to_string());
-            }
-        };
-        let has_destinations =
-            toml::from_str::<toml::Table>(raw_toml).is_ok_and(|t| t.contains_key("destinations"));
-        let has_sources =
-            toml::from_str::<toml::Table>(raw_toml).is_ok_and(|t| t.contains_key("sources"));
-        let mut merged = self.startup_cfg.clone();
-        merged.logging = parsed.logging;
-        merged.sampling = parsed.sampling;
-        merged.red_metrics.enabled = parsed.red_metrics.enabled;
-        merged.arena.decision_wait = parsed.arena.decision_wait;
-        merged.arena.evict_watermark = parsed.arena.evict_watermark;
-        merged.arena.target_watermark = parsed.arena.target_watermark;
-        merged.cardinality.enabled = parsed.cardinality.enabled;
-        merged.cardinality.default_max_label_cardinality =
-            parsed.cardinality.default_max_label_cardinality;
-        merged.cardinality.window_interval = parsed.cardinality.window_interval;
-        merged.cardinality.action = parsed.cardinality.action;
-        merged.cardinality.allowlist_keys = parsed.cardinality.allowlist_keys;
-        merged.cardinality.metric_overrides = parsed.cardinality.metric_overrides;
-        merged.logs.enabled = parsed.logs.enabled;
-        merged.logs.fold_window = parsed.logs.fold_window;
-        merged.logs.similarity_threshold = parsed.logs.similarity_threshold;
-        merged.logs.max_children_per_node = parsed.logs.max_children_per_node;
-        merged.logs.passthrough_severity_min = parsed.logs.passthrough_severity_min;
-        merged.logs.direct_path = parsed.logs.direct_path;
-        merged.pii = parsed.pii;
-        merged.lookups = parsed.lookups;
-        merged.pipelines = parsed.pipelines;
-        merged.metric_transforms = parsed.metric_transforms;
-        if has_destinations {
-            merged.destinations = parsed.destinations;
-        }
-        if has_sources {
-            merged.sources = parsed.sources;
-        }
-        self.apply_validated(merged)
+        let parsed = self.parse(raw_toml, &self.startup_cfg.secrets, "leader")?;
+        let mut next = self.startup_cfg.clone();
+        let table = toml::from_str(raw_toml).unwrap_or_default();
+        take_live(&mut next, parsed, &toml::Table::new(), &table, true);
+        self.apply_validated(next)
     }
 
-    /// Overlay a partial policy or connector TOML snippet onto the currently active configuration
-    /// and apply it live with zero downtime (used by `POST /api/v1/config/apply` and Packs install).
-    ///
-    /// When `merge_destinations` is `true`, incoming destinations are upserted by `name` onto
-    /// existing active destinations instead of replacing them.
+    /// The settings of this machine, without tokens and passwords.
+    pub fn settings_json(&self) -> String {
+        let mut out = String::from("{\"mode\":\"standalone\",\"machines\":1");
+        let now = self.settings();
+        let _ = write!(out, ",\"version\":{},\"config_toml\":", now.version);
+        push_json_str(&mut out, &hide_secrets(&now.text));
+        drop(now);
+        if let Some(ref path) = self.config_path {
+            out.push_str(",\"path\":");
+            push_json_str(&mut out, &path.display().to_string());
+            let can_save = std::fs::OpenOptions::new().write(true).open(path).is_ok();
+            let _ = write!(out, ",\"can_save\":{can_save}");
+        }
+        let cp = &self.startup_cfg.control_plane;
+        if cp.enabled {
+            out.push_str(",\"leader_url\":");
+            push_json_str(&mut out, cp.leader_url.trim());
+        }
+        out.push('}');
+        out
+    }
+
+    /// What a change would do, without doing it.
     ///
     /// # Errors
-    /// Returns a diagnostic error string while leaving the active configuration untouched.
-    pub fn apply_live_snippet(
-        &self,
-        raw_toml: &str,
-        merge_destinations: bool,
-    ) -> Result<(), String> {
-        let table = toml::from_str::<toml::Table>(raw_toml).map_err(|e| {
-            self.metrics
-                .config_reload_failures
-                .fetch_add(1, Ordering::Relaxed);
-            format!("invalid config TOML: {e}")
-        })?;
-        let parsed = match HallowConfig::from_toml_str(raw_toml) {
-            Ok(cfg) => cfg,
-            Err(err) => {
-                self.metrics
-                    .config_reload_failures
-                    .fetch_add(1, Ordering::Relaxed);
-                return Err(err.to_string());
-            }
-        };
-        let mut merged = self
-            .current_cfg
-            .lock()
-            .map_or_else(|e| e.into_inner().clone(), |g| g.clone());
-        if table.contains_key("logging") {
-            merged.logging = parsed.logging;
+    /// Returns a [`ChangeError`] if the settings would not work or are not the ones looked at.
+    pub fn plan_json(&self, req: &ChangeRequest) -> Result<String, ChangeError> {
+        let now = self.settings();
+        let plan = self.plan_change(req, &now)?;
+        let version = now.version;
+        drop(now);
+        let mut out = format!("{{\"mode\":\"standalone\",\"machines\":1,\"based_on\":{version},");
+        plan.write_json(&mut out);
+        out.push('}');
+        Ok(out)
+    }
+
+    fn plan_change(&self, req: &ChangeRequest, now: &Settings) -> Result<Plan, ChangeError> {
+        if req.based_on.is_some_and(|seen| seen != now.version) {
+            return Err(ChangeError::Conflict(
+                "the settings changed in the meantime. Look at them, then make your change again."
+                    .to_owned(),
+            ));
         }
-        if table.contains_key("sampling") {
-            merged.sampling = parsed.sampling;
+        if req.version.is_some() {
+            return Err(ChangeError::Wrong(
+                "only a leader keeps versions".to_owned(),
+            ));
         }
-        if table.contains_key("red_metrics") {
-            merged.red_metrics.enabled = parsed.red_metrics.enabled;
+        let mut plan = req.plan(&now.text, Mode::Add)?;
+        let read = |text: &str| HallowConfig::from_toml_str(text).map_err(|e| e.to_string());
+        if let Err(later) = read(&now.text)?.check_reload_compatibility(&read(&plan.after)?) {
+            plan.warnings.push(format!(
+                "Some of this only works after saving it and restarting Hallow: {}.",
+                later.join("; ")
+            ));
         }
-        if table.contains_key("cardinality") {
-            merged.cardinality.enabled = parsed.cardinality.enabled;
-            merged.cardinality.default_max_label_cardinality =
-                parsed.cardinality.default_max_label_cardinality;
-            merged.cardinality.window_interval = parsed.cardinality.window_interval;
-            merged.cardinality.action = parsed.cardinality.action;
-            merged.cardinality.allowlist_keys = parsed.cardinality.allowlist_keys;
-            merged.cardinality.metric_overrides = parsed.cardinality.metric_overrides;
+        if self.startup_cfg.control_plane.enabled {
+            plan.warnings.push(
+                "This machine gets its settings from a leader. Its next change takes the place of \
+                 this one, so change it there."
+                    .to_owned(),
+            );
         }
-        if table.contains_key("logs") {
-            merged.logs.enabled = parsed.logs.enabled;
-            merged.logs.fold_window = parsed.logs.fold_window;
-            merged.logs.similarity_threshold = parsed.logs.similarity_threshold;
-            merged.logs.max_children_per_node = parsed.logs.max_children_per_node;
-            merged.logs.passthrough_severity_min = parsed.logs.passthrough_severity_min;
-            merged.logs.direct_path = parsed.logs.direct_path;
+        Ok(plan)
+    }
+
+    /// Make a change on this machine without a restart, and save it if asked.
+    ///
+    /// # Errors
+    /// Returns a [`ChangeError`] while leaving the active configuration untouched.
+    pub fn apply_change(&self, req: &ChangeRequest) -> Result<String, ChangeError> {
+        req.check_can_send()?;
+        let mut now = self.settings();
+        let plan = self.plan_change(req, &now)?;
+        let table = |text: &str| toml::from_str::<toml::Table>(text).unwrap_or_default();
+        let mut next = self.current_config();
+        let parsed = self.parse(&plan.after, &next.secrets, "console")?;
+        let keep = req.merge_destinations != Some(false);
+        let (old, new) = (table(&plan.before), table(&plan.after));
+        take_live(&mut next, parsed, &old, &new, keep);
+        next.validate().map_err(|e| e.to_string())?;
+        self.apply_validated(next)?;
+        now.set(&plan.after);
+
+        let mut out = String::from("{\"applied\":true,\"mode\":\"standalone\"");
+        if !req.pack.is_empty() {
+            out.push_str(",\"installed\":true,\"pack_id\":");
+            push_json_str(&mut out, &req.pack);
         }
-        if table.contains_key("pii") {
-            merged.pii = parsed.pii;
-        }
-        if table.contains_key("lookups") {
-            merged.lookups = parsed.lookups;
-        }
-        if table.contains_key("pipelines") {
-            merged.pipelines = parsed.pipelines;
-        }
-        if table.contains_key("metric_transforms") {
-            merged.metric_transforms = parsed.metric_transforms;
-        }
-        if let Some(src_val) = table.get("sources").and_then(toml::Value::as_table) {
-            merge_sources_partial(&mut merged.sources, &parsed.sources, src_val);
-        }
-        if table.contains_key("destinations") {
-            if merge_destinations {
-                for incoming in parsed.destinations.destinations {
-                    if let Some(slot) = merged
-                        .destinations
-                        .destinations
-                        .iter_mut()
-                        .find(|d| d.name == incoming.name)
-                    {
-                        *slot = incoming;
-                    } else {
-                        merged.destinations.destinations.push(incoming);
-                    }
+        if req.save {
+            let saved = self.config_path.as_deref().map_or_else(
+                || Err("Hallow runs without a settings file".to_owned()),
+                |path| save_settings(path, &now.file, &plan.after),
+            );
+            let _ = write!(out, ",\"saved\":{}", saved.is_ok());
+            match saved {
+                Ok(()) => now.file.clone_from(&plan.after),
+                Err(why) => {
+                    out.push_str(",\"save_error\":");
+                    push_json_str(&mut out, &why);
                 }
-                for route in parsed.destinations.routes {
-                    if let Some(slot) = merged
-                        .destinations
-                        .routes
-                        .iter_mut()
-                        .find(|r| r.name == route.name)
-                    {
-                        *slot = route;
-                    } else {
-                        merged.destinations.routes.push(route);
-                    }
-                }
-                merged.destinations.enabled = parsed.destinations.enabled
-                    || merged.destinations.destinations.iter().any(|d| d.enabled);
-            } else {
-                merged.destinations = parsed.destinations;
             }
         }
-        if let Err(err) = merged.validate() {
-            self.metrics
-                .config_reload_failures
-                .fetch_add(1, Ordering::Relaxed);
-            return Err(err.to_string());
-        }
-        self.apply_validated(merged)
+        let version = now.version;
+        drop(now);
+        let _ = write!(
+            out,
+            ",\"settings_version\":{version},\"config\":{}}}",
+            self.active_config_json()
+        );
+        Ok(out)
     }
 
     /// Clone and return the currently active validated [`HallowConfig`].
@@ -1259,9 +1253,9 @@ impl ConfigReloader {
             .lock()
             .map_or_else(|e| e.into_inner().clone(), |g| g.clone());
         format!(
-            "{{\"mode\":\"standalone\",\"pii_enabled\":{},\"logs_folding_enabled\":{},\"pipelines_enabled\":{},\"routes_count\":{},\"pipelines_count\":{},\"destinations_enabled\":{},\"destinations_count\":{},\"config_reloads\":{}}}",
+            "{{\"mode\":\"standalone\",\"pii_enabled\":{},\"logs_folding_enabled\":false,\"only_new_logs\":{},\"pipelines_enabled\":{},\"routes_count\":{},\"pipelines_count\":{},\"destinations_enabled\":{},\"destinations_count\":{},\"config_reloads\":{}}}",
             cfg.pii.enabled,
-            cfg.logs.enabled,
+            cfg.destinations.sends_only_new(),
             cfg.pipelines.enabled,
             cfg.pipelines.routes.len(),
             cfg.pipelines.pipelines.len(),
@@ -1286,22 +1280,16 @@ impl ConfigReloader {
                     .to_owned(),
             );
         };
-        let next = match HallowConfig::from_file(path) {
-            Ok(cfg) => cfg,
-            Err(err) => {
-                self.metrics
-                    .config_reload_failures
-                    .fetch_add(1, Ordering::Relaxed);
-                let msg = err.to_string();
-                obslog::log_event(
-                    LogLevel::Warn,
-                    "config_reload_failed",
-                    &[("source", "file"), ("error", &msg)],
-                );
-                return Err(msg);
-            }
-        };
-        self.apply_validated(next)
+        let raw = std::fs::read_to_string(path).map_err(|e| {
+            let msg = format!("failed to read config '{}': {e}", path.display());
+            self.reload_failed("file", msg)
+        })?;
+        let next = self.parse(&raw, &SecretsConfig::default(), "file")?;
+        self.apply_validated(next)?;
+        let mut now = self.settings();
+        now.set(&raw);
+        now.file = raw;
+        Ok(())
     }
 
     fn reload_tls(&self, next: &HallowConfig) -> Result<(), String> {
@@ -1344,7 +1332,8 @@ impl ConfigReloader {
             return Err(msg);
         }
 
-        let next_transform = match LiveTransformSnapshot::build(&next) {
+        let before = Arc::clone(&self.transform_tx.borrow());
+        let next_transform = match LiveTransformSnapshot::build(&next, Some(&before.pipelines)) {
             Ok(snap) => snap,
             Err(msg) => {
                 self.metrics
@@ -1389,14 +1378,15 @@ impl ConfigReloader {
             return Err(msg);
         }
 
-        let prev_destinations = self.current_cfg.lock().map_or_else(
-            |e| e.into_inner().destinations.clone(),
-            |g| g.destinations.clone(),
-        );
-        let next_destinations_router = if next.destinations == prev_destinations {
+        let prev = self.current_config();
+        let next_destinations_router = if next.destinations == prev.destinations
+            && next.secrets == prev.secrets
+        {
             None
         } else {
-            match DestinationRouter::spawn(&next.destinations) {
+            let before = Arc::clone(self.destinations_tx.borrow().metrics());
+            match DestinationRouter::with_secrets(&next.destinations, &next.secrets, Some(&before))
+            {
                 Ok(r) => Some(Arc::new(r)),
                 Err(msg) => {
                     self.metrics
@@ -1417,10 +1407,14 @@ impl ConfigReloader {
             arena: next.arena.clone(),
             sampling: next.sampling.clone(),
             red_enabled: next.red_metrics.enabled,
+            keep_agents: next.agents.enabled,
         });
-        self.logs_folding_enabled
-            .store(next.logs.enabled, Ordering::Relaxed);
-        let _ = self.logs_tx.send(next.logs.clone());
+        log_warnings(&next, &prev.warnings());
+        self.patterns
+            .configure(&next.logs, next.only_new_from().is_some());
+        if let Some(archive) = &self.archive {
+            archive.proof().logs_go_to(next.destinations.log_arrivals());
+        }
         let _ = self.cold_pii_tx.send(Arc::clone(&next_transform.pii));
         let _ = self.transform_tx.send(Arc::clone(&next_transform));
         self.cardinality.reload(&next.cardinality);
@@ -1436,8 +1430,9 @@ impl ConfigReloader {
             LogTaps {
                 exporter: self.exporter.logs(),
                 archive: self.archive.clone(),
+                live: Some(Arc::clone(&self.capture)),
             },
-            &self.log_folders,
+            &self.patterns,
         ));
         self.metrics
             .direct_path_active
@@ -1484,6 +1479,131 @@ impl ConfigReloader {
         );
         Ok(())
     }
+}
+
+/// Take the settings from `new` that can change without a restart, for the parts that are in one of
+/// the texts. A part that is only in the old text goes back to its defaults. With `keep`,
+/// destinations that are in neither text stay.
+fn take_live(
+    into: &mut HallowConfig,
+    new: HallowConfig,
+    old_text: &toml::Table,
+    new_text: &toml::Table,
+    keep: bool,
+) {
+    let has = |part: &str| old_text.contains_key(part) || new_text.contains_key(part);
+    into.secrets = new.secrets;
+    if has("agents") {
+        into.agents = new.agents;
+    }
+    if has("logging") {
+        into.logging = new.logging;
+    }
+    if has("log_types") {
+        into.log_types = new.log_types;
+    }
+    if has("sampling") {
+        into.sampling = new.sampling;
+    }
+    if has("red_metrics") {
+        into.red_metrics.enabled = new.red_metrics.enabled;
+    }
+    if has("arena") {
+        into.arena.decision_wait = new.arena.decision_wait;
+        into.arena.evict_watermark = new.arena.evict_watermark;
+        into.arena.target_watermark = new.arena.target_watermark;
+    }
+    if has("cardinality") {
+        into.cardinality = CardinalityConfig {
+            max_cardinality_mem: into.cardinality.max_cardinality_mem,
+            ..new.cardinality
+        };
+    }
+    if has("logs") {
+        into.logs = LogsConfig {
+            max_templates: into.logs.max_templates,
+            batch_max_records: into.logs.batch_max_records,
+            ..new.logs
+        };
+    }
+    if has("pii") {
+        into.pii = new.pii;
+    }
+    if has("lookups") {
+        into.lookups = new.lookups;
+    }
+    if has("pipelines") {
+        into.pipelines = new.pipelines;
+    }
+    if has("metric_transforms") {
+        into.metric_transforms = new.metric_transforms;
+    }
+    let mut sources = toml::Table::new();
+    for text in [old_text, new_text] {
+        let table = text.get("sources").and_then(toml::Value::as_table);
+        sources.extend(table.cloned().into_iter().flatten());
+    }
+    merge_sources_partial(&mut into.sources, &new.sources, &sources);
+    if has("destinations") {
+        let before = std::mem::replace(&mut into.destinations, new.destinations);
+        if keep {
+            let named = |list: &str| -> Vec<String> {
+                let list = old_text.get("destinations").and_then(|d| d.get(list));
+                let list = list.and_then(toml::Value::as_array).into_iter().flatten();
+                let name = |d: &toml::Value| d.get("name")?.as_str().map(str::to_owned);
+                list.map(|d| name(d).unwrap_or_default()).collect()
+            };
+            let mut own = before;
+            let known = named("destinations");
+            own.destinations.retain(|d| !known.contains(&d.name));
+            let known = named("routes");
+            own.routes.retain(|r| !known.contains(&r.name));
+            into.destinations.keep_next_to(own);
+        }
+    }
+}
+
+/// Write the settings file. The one before is kept next to it, with `.previous` at the end.
+fn save_settings(path: &Path, known: &str, text: &str) -> Result<(), String> {
+    let on_disk = std::fs::read_to_string(path).map_err(|e| e.to_string())?;
+    if on_disk != known {
+        return Err(format!(
+            "{} was changed after Hallow read it. Reload it first.",
+            path.display()
+        ));
+    }
+    let beside = |end: &str| {
+        let mut name = path.as_os_str().to_owned();
+        name.push(end);
+        PathBuf::from(name)
+    };
+    let _ = std::fs::copy(path, beside(".previous"));
+    let fresh = beside(".new");
+    let swapped = write_like(path, &fresh, text).and_then(|()| std::fs::rename(&fresh, path));
+    if swapped.is_err() {
+        // No new files in this folder, or the file is mounted on its own.
+        let _ = std::fs::remove_file(&fresh);
+        std::fs::write(path, text).map_err(|e| e.to_string())?;
+    }
+    Ok(())
+}
+
+/// Write a file with the owner and rights of another one.
+fn write_like(model: &Path, path: &Path, text: &str) -> std::io::Result<()> {
+    let like = std::fs::metadata(model)?;
+    let mut options = std::fs::OpenOptions::new();
+    options.write(true).create(true).truncate(true);
+    #[cfg(unix)]
+    std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
+    let mut file = options.open(path)?;
+    std::io::Write::write_all(&mut file, text.as_bytes())?;
+    file.sync_all()?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt as _;
+        std::os::unix::fs::fchown(&file, Some(like.uid()), Some(like.gid()))?;
+    }
+    file.set_permissions(like.permissions())
 }
 
 fn merge_sources_partial(
@@ -1582,7 +1702,8 @@ struct ServerSourceSink {
 impl SourceSink for ServerSourceSink {
     fn send_logs(&self, otlp_payload: Bytes) -> bool {
         if self.capture.is_active() {
-            self.capture.tap_otlp_logs(&otlp_payload);
+            let pii = Arc::clone(&self.transform_rx.borrow().pii);
+            self.capture.tap_otlp_logs(&otlp_payload, &pii);
         }
         if self.log_ingest_tx.try_send(otlp_payload) {
             self.metrics
@@ -1730,6 +1851,7 @@ pub struct RunningServer {
     direct: DirectLogContext,
     pub capture: Arc<LiveCaptureHub>,
     pub worker_agent: Option<Arc<WorkerAgentState>>,
+    upgrader: Arc<Upgrader>,
     destinations_rx: watch::Receiver<Arc<DestinationRouter>>,
     reloader: Option<Arc<ConfigReloader>>,
     shutdown_tx: Option<watch::Sender<bool>>,
@@ -1849,6 +1971,15 @@ type ColdTapParts = (
     Option<JoinHandle<()>>,
 );
 
+/// Say which settings do less than they seem to, but not what is `known` already.
+fn log_warnings(cfg: &HallowConfig, known: &[String]) {
+    for warning in cfg.warnings() {
+        if !known.contains(&warning) {
+            obslog::log_event(LogLevel::Warn, "config_warning", &[("message", &warning)]);
+        }
+    }
+}
+
 fn init_cold_tap(
     cfg: &HallowConfig,
     pii_rx: Option<watch::Receiver<Arc<PiiFirewall>>>,
@@ -1911,10 +2042,10 @@ fn init_cold_tap(
             );
         }
         let (handle, task) = if let Some((store, prefix)) = injected_store {
-            spawn_cold_tap_with_store_and_pii(cfg.cold_tap.clone(), store, prefix, pii_rx)
+            spawn_cold_tap_with_store_and_pii(cfg.archive(), store, prefix, pii_rx)
                 .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidInput, e.to_string()))?
         } else {
-            spawn_cold_tap_with_pii(cfg.cold_tap.clone(), pii_rx)
+            spawn_cold_tap_with_pii(cfg.archive(), pii_rx)
                 .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidInput, e.to_string()))?
         };
         let cm = Arc::clone(handle.metrics());
@@ -2015,9 +2146,7 @@ fn init_ingest_routers(
     };
     let log_ingest_tx = LogIngestRouter {
         shards: log_senders.into(),
-        per_shard_cap,
-        folding_enabled: Arc::new(AtomicBool::new(cfg.logs.enabled)),
-        spill_cursor: Arc::new(AtomicU64::new(0)),
+        next_shard: Arc::default(),
         byte_budget: log_budget,
         max_ingest_bytes,
         destinations: exporter.destinations_rx(),
@@ -2048,30 +2177,19 @@ fn shard_red_cfg(cfg: &RedMetricsConfig, shard_count: usize) -> RedMetricsConfig
     out
 }
 
-fn shard_logs_cfg(cfg: &LogsConfig, shard_count: usize) -> LogsConfig {
-    let mut out = cfg.clone();
-    out.max_templates = (cfg.max_templates / shard_count).max(64);
-    out
-}
-
 fn build_policy_channels(
     cfg: &HallowConfig,
 ) -> (
     watch::Sender<LiveEnginePolicy>,
     watch::Receiver<LiveEnginePolicy>,
-    watch::Sender<LogsConfig>,
-    watch::Receiver<LogsConfig>,
 ) {
-    let (engine_tx, engine_rx) = watch::channel(LiveEnginePolicy {
+    watch::channel(LiveEnginePolicy {
         arena: cfg.arena.clone(),
         sampling: cfg.sampling.clone(),
         red_enabled: cfg.red_metrics.enabled,
-    });
-    let (logs_tx, logs_rx) = watch::channel(cfg.logs.clone());
-    (engine_tx, engine_rx, logs_tx, logs_rx)
+        keep_agents: cfg.agents.enabled,
+    })
 }
-
-const LISTEN_BACKLOG: i32 = 4096;
 
 struct BoundListeners {
     grpc: Vec<TcpListener>,
@@ -2080,43 +2198,6 @@ struct BoundListeners {
     grpc_addr: SocketAddr,
     http_addr: SocketAddr,
     admin_addr: SocketAddr,
-}
-
-fn bind_single_socket(
-    addr: SocketAddr,
-    reuse_port: bool,
-) -> std::io::Result<std::net::TcpListener> {
-    let sock = Socket::new(Domain::for_address(addr), Type::STREAM, Some(Protocol::TCP))?;
-    sock.set_reuse_address(true)?;
-    #[cfg(all(
-        unix,
-        not(any(
-            target_os = "solaris",
-            target_os = "illumos",
-            target_os = "cygwin",
-            target_os = "nuttx",
-            target_os = "wasi"
-        ))
-    ))]
-    if reuse_port {
-        sock.set_reuse_port(true)?;
-    }
-    #[cfg(not(all(
-        unix,
-        not(any(
-            target_os = "solaris",
-            target_os = "illumos",
-            target_os = "cygwin",
-            target_os = "nuttx",
-            target_os = "wasi"
-        ))
-    )))]
-    let _ = reuse_port;
-    crate::sources::limit_network_buffers(&sock);
-    sock.set_nonblocking(true)?;
-    sock.bind(&SockAddr::from(addr))?;
-    sock.listen(LISTEN_BACKLOG)?;
-    Ok(sock.into())
 }
 
 fn bind_multi_listeners(
@@ -2139,12 +2220,12 @@ fn bind_multi_listeners(
     } else {
         1
     };
-    let first_std = bind_single_socket(addr, reuse_port)?;
+    let first_std = crate::sources::open_tcp_port(addr, reuse_port)?;
     let bound_addr = first_std.local_addr()?;
     let mut listeners = Vec::with_capacity(effective);
     listeners.push(TcpListener::from_std(first_std)?);
     for _ in 1..effective {
-        let std_l = bind_single_socket(bound_addr, true)?;
+        let std_l = crate::sources::open_tcp_port(bound_addr, true)?;
         listeners.push(TcpListener::from_std(std_l)?);
     }
     Ok((bound_addr, listeners))
@@ -2166,7 +2247,7 @@ fn bind_listeners(cfg: &HallowConfig, shard_count: usize) -> std::io::Result<Bou
         listener_count,
         cfg.ingress.reuse_port,
     )?;
-    let admin_std = bind_single_socket(cfg.ingress.admin_addr, false)?;
+    let admin_std = crate::sources::open_tcp_port(cfg.ingress.admin_addr, false)?;
     let admin_addr = admin_std.local_addr()?;
     let admin = TcpListener::from_std(admin_std)?;
     Ok(BoundListeners {
@@ -2296,6 +2377,11 @@ struct ServerWorkerTelemetry {
     destinations_rx: watch::Receiver<Arc<DestinationRouter>>,
     transform_rx: watch::Receiver<Arc<LiveTransformSnapshot>>,
     reloader: Arc<ConfigReloader>,
+    archive: Option<ArchivePlace>,
+    own_parts: Vec<String>,
+    exporter_metrics: Arc<ExporterMetrics>,
+    patterns: Arc<Patterns>,
+    upgrader: Arc<Upgrader>,
 }
 
 impl WorkerTelemetrySource for ServerWorkerTelemetry {
@@ -2328,6 +2414,11 @@ impl WorkerTelemetrySource for ServerWorkerTelemetry {
                 dlq_written: dlq,
                 dlq_replayed: m.dlq_replayed.load(Ordering::Relaxed),
                 failovers: m.failovers.load(Ordering::Relaxed),
+                failing_ms: m.failing_ms(),
+                problem: m.last_problem(),
+                refused: m.refused_events.load(Ordering::Relaxed),
+                dropped: m.dropped_events.load(Ordering::Relaxed),
+                held_back: m.held_back_events.load(Ordering::Relaxed),
             });
         }
         WorkerHeartbeat {
@@ -2340,13 +2431,14 @@ impl WorkerTelemetrySource for ServerWorkerTelemetry {
             last_reload_error: last_err.to_owned(),
             logs_ingested: self.metrics.logs_ingested.load(Ordering::Relaxed),
             spans_ingested: self.metrics.spans_ingested.load(Ordering::Relaxed),
-            logs_folded: self.metrics.logs_folded_suppressed.load(Ordering::Relaxed),
-            logs_summaries: self.metrics.logs_summaries_emitted.load(Ordering::Relaxed),
+            logs_folded: self.metrics.held_back(&self.exporter_metrics),
+            logs_summaries: 0,
             rules_dropped: snap
                 .pipelines
                 .metrics()
                 .events_dropped
                 .load(Ordering::Relaxed),
+            unrouted: self.metrics.unrouted(&self.exporter_metrics),
             traces_dropped: self.metrics.traces_dropped_healthy.load(Ordering::Relaxed),
             pii_redactions,
             dest_events_sent: total_sent,
@@ -2354,7 +2446,33 @@ impl WorkerTelemetrySource for ServerWorkerTelemetry {
             dest_dlq_written: total_dlq,
             cpu_shards: self.metrics.engine_shards.load(Ordering::Relaxed),
             destinations: dests,
+            archive: self.archive.clone(),
+            own_parts: self.own_parts.clone(),
+            stopping: false,
+            is_old: false,
+            in_kubernetes: std::env::var_os("KUBERNETES_SERVICE_HOST").is_some(),
+            upgrade: self.upgrader.report(),
+            agents: None,
+            patterns: None,
+            log_types: None,
         }
+    }
+
+    fn agents(&self) -> Option<AgentsReport> {
+        Some(self.metrics.agents_report(&self.transform_rx.borrow()))
+    }
+
+    fn patterns(&self) -> Option<PatternsReport> {
+        let on = self.transform_rx.borrow().only_new_from.is_some();
+        Some(self.patterns.report(on))
+    }
+
+    fn log_types(&self) -> Option<LogTypesReport> {
+        Some(self.transform_rx.borrow().log_types_report())
+    }
+
+    fn upgrader(&self) -> Option<&Arc<Upgrader>> {
+        Some(&self.upgrader)
     }
 
     fn apply_policy_bundle(&self, raw_toml: &str) -> Result<(), String> {
@@ -2371,9 +2489,8 @@ fn spawn_all_shards(
     trace_rxs: Vec<mpsc::Receiver<TraceShardBatch>>,
     log_rxs: Vec<mpsc::Receiver<LogShardBatch>>,
     engine_policy_rx: &watch::Receiver<LiveEnginePolicy>,
-    logs_cfg_rx: &watch::Receiver<LogsConfig>,
     transform_rx: &watch::Receiver<Arc<LiveTransformSnapshot>>,
-    log_folders: &Arc<LogFolders>,
+    patterns: &Arc<Patterns>,
     exporter_handle: &HotExporterHandle,
     metrics: &Arc<RuntimeMetrics>,
 ) -> std::io::Result<ShardHandles> {
@@ -2424,11 +2541,9 @@ fn spawn_all_shards(
         .map(|(shard_idx, log_rx)| {
             spawn_log_worker(
                 shard_idx,
-                shard_count,
-                Arc::clone(log_folders),
+                Arc::clone(patterns),
                 cfg,
                 log_rx,
-                logs_cfg_rx.clone(),
                 transform_rx.clone(),
                 exporter_handle.clone(),
                 Arc::clone(metrics),
@@ -2494,17 +2609,18 @@ async fn start_with_config_path_inner(
     let (exporter_handle, exporter_task) = try_spawn_hot_exporter(&cfg.hot_export)
         .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidInput, e.to_string()))?;
     let destinations = Arc::new(
-        DestinationRouter::spawn(&cfg.destinations)
+        DestinationRouter::with_secrets(&cfg.destinations, &cfg.secrets, None)
             .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidInput, e))?,
     );
     let destination_metrics = Arc::clone(destinations.metrics());
     let (destinations_tx, destinations_rx) = watch::channel(Arc::clone(&destinations));
     let exporter_handle = exporter_handle.with_reloadable_destinations(destinations_rx.clone());
     let exporter_metrics = Arc::clone(exporter_handle.metrics());
-    let initial_transform = LiveTransformSnapshot::build(&cfg)
+    let initial_transform = LiveTransformSnapshot::build(&cfg, None)
         .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidInput, e))?;
     let (cold_pii_tx, cold_pii_rx) = watch::channel(Arc::clone(&initial_transform.pii));
     let (transform_tx, transform_rx) = watch::channel(initial_transform);
+    log_warnings(&cfg, &[]);
     let (cold_handle, cold_metrics, cold_task) =
         init_cold_tap(&cfg, Some(cold_pii_rx), injected_cold_store)?;
     let shard_count = cfg.resolved_shards();
@@ -2525,21 +2641,24 @@ async fn start_with_config_path_inner(
         &metrics,
     );
     let (shutdown_tx, shutdown_rx) = watch::channel(false);
-    let (engine_tx, engine_policy_rx, logs_tx, logs_cfg_rx) = build_policy_channels(&cfg);
+    let (engine_tx, engine_policy_rx) = build_policy_channels(&cfg);
 
-    // Pre-allocate all N shared-nothing arenas, Drain log folders, & cardinality firewall BEFORE /readyz!
+    // Pre-allocate all N shared-nothing arenas & cardinality firewall BEFORE /readyz!
     let cardinality = Arc::new(CardinalityFirewall::new(&cfg.cardinality));
-    let shard_cfg = shard_logs_cfg(&cfg.logs, shard_count);
-    let log_folders = Arc::new(LogFolders::new(&shard_cfg, shard_count));
+    let proof = cold_handle.as_ref().map(ColdTapHandle::proof);
+    if let Some(proof) = proof {
+        proof.logs_go_to(cfg.destinations.log_arrivals());
+    }
+    let proof = proof.filter(|_| cfg.cold_tap.keeps_all()).cloned();
+    let patterns = Arc::new(Patterns::new(&cfg.logs, shard_count, proof));
     let (engine_threads, log_tasks) = spawn_all_shards(
         &cfg,
         shard_count,
         trace_rxs,
         log_rxs,
         &engine_policy_rx,
-        &logs_cfg_rx,
         &transform_rx,
-        &log_folders,
+        &patterns,
         &exporter_handle,
         &metrics,
     )?;
@@ -2573,8 +2692,9 @@ async fn start_with_config_path_inner(
         LogTaps {
             exporter: exporter_handle.logs(),
             archive: cold_handle.as_ref().map(ColdTapHandle::logs),
+            live: Some(Arc::clone(&capture)),
         },
-        &log_folders,
+        &patterns,
     ));
     metrics
         .direct_path_active
@@ -2592,7 +2712,6 @@ async fn start_with_config_path_inner(
     let direct_ctx = DirectLogContext {
         state_rx: direct_rx,
         runtime_metrics: Arc::clone(&metrics),
-        capture: Arc::clone(&capture),
         pools: Arc::clone(&direct_pools),
         ingest_budget: Arc::clone(&log_ingest_tx.byte_budget),
         max_ingest_bytes: log_ingest_tx.max_ingest_bytes,
@@ -2611,11 +2730,20 @@ async fn start_with_config_path_inner(
     let reloader = Arc::new(ConfigReloader {
         startup_cfg: cfg.clone(),
         current_cfg: Mutex::new(cfg.clone()),
+        settings: Mutex::new({
+            let file = config_path
+                .as_deref()
+                .and_then(|path| std::fs::read_to_string(path).ok())
+                .unwrap_or_default();
+            Settings {
+                text: file.clone(),
+                version: 1,
+                file,
+            }
+        }),
         config_path,
         engine_tx,
-        logs_tx,
-        logs_folding_enabled: Arc::clone(&log_ingest_tx.folding_enabled),
-        log_folders,
+        patterns: Arc::clone(&patterns),
         transform_tx,
         cold_pii_tx,
         destinations_tx,
@@ -2629,6 +2757,7 @@ async fn start_with_config_path_inner(
         archive: cold_handle.as_ref().map(ColdTapHandle::logs),
         peer_mesh: Arc::clone(&peer_mesh),
         metrics: Arc::clone(&metrics),
+        capture: Arc::clone(&capture),
     });
 
     let ingress_ctx = build_ingress_context(
@@ -2645,20 +2774,28 @@ async fn start_with_config_path_inner(
         direct_ctx.clone(),
     );
 
+    let upgrader = Arc::new(Upgrader::new(reloader.config_path.clone()));
     let (worker_agent, worker_agent_task) = if cfg.control_plane.enabled {
-        let admin_host = if admin_addr.ip().is_unspecified() {
-            format!("http://127.0.0.1:{}", admin_addr.port())
+        // (an address that means another machine elsewhere is of no use to the leader)
+        let ip = admin_addr.ip();
+        let admin_host = if ip.is_unspecified() || ip.is_loopback() {
+            String::new()
         } else {
             format!("http://{admin_addr}")
         };
         let telemetry: Arc<dyn WorkerTelemetrySource> = Arc::new(ServerWorkerTelemetry {
-            worker_id: cfg.control_plane.worker_id.clone(),
+            worker_id: cfg.control_plane.worker_name(),
             group: cfg.control_plane.worker_group.clone(),
             admin_url: admin_host,
             metrics: Arc::clone(&metrics),
             destinations_rx: destinations_rx.clone(),
             transform_rx: transform_rx.clone(),
             reloader: Arc::clone(&reloader),
+            archive: ArchivePlace::of(&cfg.cold_tap),
+            own_parts: reloader.own_parts(),
+            exporter_metrics: Arc::clone(&exporter_metrics),
+            patterns: Arc::clone(&patterns),
+            upgrader: Arc::clone(&upgrader),
         });
         let (st, task) = spawn_worker_agent(&cfg.control_plane, telemetry, shutdown_rx.clone())
             .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidInput, e))?;
@@ -2679,34 +2816,59 @@ async fn start_with_config_path_inner(
             .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidInput, e))?,
         ))
     };
+    let admin = AdminState {
+        metrics: Arc::clone(&metrics),
+        patterns,
+        exporter_metrics: Arc::clone(&exporter_metrics),
+        cold_metrics: Arc::clone(&cold_metrics),
+        cardinality: Arc::clone(&cardinality),
+        cluster_metrics: Arc::clone(&cluster_metrics),
+        source_metrics: Arc::clone(&source_metrics),
+        search_metrics,
+        search_config: cfg.search.clone(),
+        search_cache,
+        io_uring_metrics: Arc::clone(&io_uring_metrics),
+        io_uring_backend,
+        destinations_rx: destinations_rx.clone(),
+        transform_rx: transform_rx.clone(),
+        reloader: Arc::clone(&reloader),
+        capture: Arc::clone(&capture),
+        saved_queries: Arc::new(crate::control::api::SavedQueryStore::default()),
+        cold_alerts: Arc::new(crate::control::cold_alerts::ColdAlertStore::default()),
+        ui_enabled: cfg.control_plane.ui_enabled,
+        stored: Arc::default(),
+        access: AdminAccess::of(&cfg),
+    };
+    let line_task = worker_agent
+        .as_ref()
+        .map(|agent| {
+            // The leader proved who it is, so it needs no admin token.
+            let state = AdminState {
+                access: AdminAccess::Anyone,
+                ..admin.clone()
+            };
+            let answer = move |req| {
+                let state = state.clone();
+                async move { Box::pin(handle_admin(req, &state)).await }
+            };
+            spawn_channel(
+                &cfg.control_plane,
+                Arc::clone(agent),
+                answer,
+                shutdown_rx.clone(),
+            )
+        })
+        .transpose()
+        .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidInput, e))?;
     let mut tasks = spawn_listeners(
         listeners,
         &(grpc_tls, http_tls),
         &ingress_ctx,
-        AdminState {
-            metrics: Arc::clone(&metrics),
-            exporter_metrics: Arc::clone(&exporter_metrics),
-            cold_metrics: Arc::clone(&cold_metrics),
-            cardinality: Arc::clone(&cardinality),
-            cluster_metrics: Arc::clone(&cluster_metrics),
-            source_metrics: Arc::clone(&source_metrics),
-            search_metrics,
-            search_config: cfg.search.clone(),
-            search_cache,
-            io_uring_metrics: Arc::clone(&io_uring_metrics),
-            io_uring_backend,
-            destinations_rx: destinations_rx.clone(),
-            transform_rx: transform_rx.clone(),
-            reloader: Arc::clone(&reloader),
-            capture: Arc::clone(&capture),
-            saved_queries: Arc::new(crate::control::api::SavedQueryStore::default()),
-            cold_alerts: Arc::new(crate::control::cold_alerts::ColdAlertStore::default()),
-            ui_enabled: cfg.control_plane.ui_enabled,
-            admin_token: cfg.ingress.resolve_admin_token().map(Arc::<str>::from),
-        },
+        admin,
         cfg.ingress.shutdown_grace_period.as_duration(),
         &shutdown_rx,
     );
+    tasks.extend(line_task);
     tasks.push(spawn_metric_downsample_flusher(
         transform_rx,
         Arc::clone(&cardinality),
@@ -2733,6 +2895,7 @@ async fn start_with_config_path_inner(
         direct: direct_ctx,
         capture,
         worker_agent,
+        upgrader,
         destinations_rx,
         reloader: Some(reloader),
         shutdown_tx: Some(shutdown_tx),
@@ -2779,6 +2942,8 @@ pub async fn run_until_signal_with_path<W: std::io::Write>(
     let mut sighup = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::hangup()).ok();
 
     let server = start_with_config_path(cfg, config_path).await?;
+    handover::close_the_rest();
+    let mut ports = None;
     let _ = writeln!(
         stdout,
         "hallow {} listening (grpc={}, http={}, admin={})",
@@ -2817,6 +2982,10 @@ pub async fn run_until_signal_with_path<W: std::io::Write>(
                 }
                 let _ = stdout.flush();
             }
+            () = server.upgrader.ready() => {
+                ports = Some(Ports::hold());
+                break;
+            }
         }
     }
     #[cfg(not(unix))]
@@ -2825,7 +2994,7 @@ pub async fn run_until_signal_with_path<W: std::io::Write>(
     }
 
     server.shutdown().await;
-    Ok(())
+    ports.map_or(Ok(()), |ports: Ports| Err(upgrade::switch(&ports)))
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -2891,7 +3060,7 @@ fn spawn_engine_worker(
     Ok((handle, ready_rx))
 }
 
-#[allow(clippy::too_many_arguments)]
+#[allow(clippy::too_many_arguments, clippy::too_many_lines)]
 async fn run_engine_worker(
     shard_idx: usize,
     shard_count: usize,
@@ -2911,6 +3080,7 @@ async fn run_engine_worker(
     let mut prev_red = RedStats::default();
     let mut batches_since_sync = 0u32;
 
+    arena.keep_agents(policy_rx.borrow().keep_agents);
     let mut tick_interval = tokio::time::interval(Duration::from_millis(50));
     tick_interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
 
@@ -2927,6 +3097,7 @@ async fn run_engine_worker(
                 let pol = policy_rx.borrow_and_update().clone();
                 let sharded_sampling = shard_sampling_cfg(&pol.sampling, shard_count);
                 arena.update_policy(&pol.arena, &sharded_sampling);
+                arena.keep_agents(pol.keep_agents);
                 red.update_policy(
                     pol.red_enabled,
                     sharded_sampling.keep_errors,
@@ -3191,6 +3362,10 @@ impl LogShardTransformCtx {
     fn is_active(&self) -> bool {
         self.snap.pipelines.is_enabled() || self.snap.pii.is_enabled()
     }
+
+    fn agents(&self) -> Option<&AgentReducer> {
+        self.snap.agents.as_deref()
+    }
 }
 
 pub(crate) fn append_otlp_attr_kv(
@@ -3205,6 +3380,7 @@ pub(crate) fn append_otlp_attr_kv(
     tmp_any.clear();
     match val {
         FieldValue::Str(r) => append_len_field(1, tape.slice(r), tmp_any),
+        FieldValue::Json(r) => append_json_as_any(tape.slice(r), tmp_any),
         FieldValue::Bool(b) => {
             encode_varint(2u64 << 3, tmp_any);
             encode_varint(u64::from(b), tmp_any);
@@ -3225,11 +3401,52 @@ pub(crate) fn append_otlp_attr_kv(
     append_len_field(field_num, tmp_kv, out);
 }
 
+/// What an event on the tape has no place for.
+#[derive(Default)]
+struct LogExtras<'a> {
+    /// The `AnyValue` of a body that is not text.
+    body: Option<&'a [u8]>,
+    event_name: &'a [u8],
+    /// The number of dropped attributes and the flags, as they came.
+    counts: [&'a [u8]; 2],
+}
+
+impl<'a> LogExtras<'a> {
+    fn of(record: &'a [u8]) -> Self {
+        let mut extras = Self::default();
+        let mut end = 0;
+        loop {
+            let start = end;
+            let Some(kind) = next_field(record, &mut end) else {
+                return extras;
+            };
+            let field = &record[start..end];
+            let inside = || {
+                let mut at = 0;
+                let _ = crate::wire::read_tag(field, &mut at);
+                crate::wire::read_len_delimited(field, &mut at).unwrap_or_default()
+            };
+            match kind {
+                (5, 2) => {
+                    let body = inside();
+                    let is_text = matches!(crate::wire::read_tag(body, &mut 0), Ok((1, 2)));
+                    extras.body = (!is_text).then_some(body);
+                }
+                (7, 0) => extras.counts[0] = field,
+                (8, 5) => extras.counts[1] = field,
+                (12, 2) => extras.event_name = inside(),
+                _ => {}
+            }
+        }
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn encode_transformed_log_record(
     tape: &EventTape,
     ev_idx: usize,
     orig: &LogRecordView<'_>,
+    extras: &LogExtras<'_>,
     record_buf: &mut Vec<u8>,
     resource_buf: &mut Vec<u8>,
     tmp_any: &mut Vec<u8>,
@@ -3246,8 +3463,9 @@ fn encode_transformed_log_record(
     encode_varint(2u64 << 3, record_buf);
     encode_varint(u64::from(ev.severity), record_buf);
     // field 3: severity_text
-    if !orig.severity_text.is_empty() {
-        append_len_field(3, orig.severity_text, record_buf);
+    let severity_text = tape.severity_text(ev, orig.severity_number, orig.severity_text);
+    if !severity_text.is_empty() {
+        append_len_field(3, severity_text, record_buf);
     }
     // field 5: body AnyValue { string_value (1) }
     tmp_any.clear();
@@ -3267,6 +3485,10 @@ fn encode_transformed_log_record(
         encode_varint((11u64 << 3) | 1, record_buf);
         record_buf.extend_from_slice(&orig.observed_time_unix_nano.to_le_bytes());
     }
+    record_buf.extend_from_slice(&extras.counts.concat());
+    if !extras.event_name.is_empty() {
+        append_len_field(12, extras.event_name, record_buf);
+    }
 
     let new_svc = tape.slice(ev.service);
     if new_svc != orig.service_name {
@@ -3285,7 +3507,19 @@ fn encode_transformed_log_record(
     false
 }
 
-/// With `masking`, what is inside a list, map or bytes is masked before it becomes one text.
+/// Put a list, map or bytes on the tape.
+fn set_whole(tape: &mut EventTape, event: usize, name: &[u8], value: &[u8]) {
+    let text = tape.push_bytes(&value_text(value));
+    let is_json = matches!(crate::wire::read_tag(value, &mut 0), Ok((5 | 6, 2)));
+    let value = if is_json {
+        FieldValue::Json(text)
+    } else {
+        FieldValue::Str(text)
+    };
+    let _ = tape.set_field(event, name, value);
+}
+
+/// With `masking`, what is inside a list, map or bytes is masked before it is written as one text.
 pub(crate) fn load_otlp_log_attrs_into_tape(
     raw_log_record: &[u8],
     tape: &mut EventTape,
@@ -3350,7 +3584,7 @@ pub(crate) fn load_otlp_log_attrs_into_tape(
                             None => Some(Cow::Borrowed(any_bytes)),
                         };
                         if let Some(value) = value {
-                            let _ = tape.set_str(ev_idx, key, &value_text(&value));
+                            set_whole(tape, ev_idx, key, &value);
                         }
                         break;
                     }
@@ -3389,50 +3623,168 @@ pub(crate) fn load_otlp_log_attrs_into_tape(
     }
 }
 
+/// Packs the logs of a worker into batches. Destinations can ask for logs of some outputs of the
+/// pipelines, or for new ones, so other logs are in other batches.
+struct LogBatches {
+    max_records: usize,
+    open: Vec<OpenBatch>,
+    ready: Vec<ReadyLogs>,
+}
+
+struct OpenBatch {
+    /// The outputs, as bits and by name.
+    of: u64,
+    /// The logs are like others before them. That is an output too, with the name [`REPEATS`].
+    is_repeat: bool,
+    outputs: Arc<[Arc<str>]>,
+    framer: LogBatchFramer,
+}
+
+struct ReadyLogs {
+    logs: Bytes,
+    count: usize,
+    outputs: Arc<[Arc<str>]>,
+}
+
+impl OpenBatch {
+    fn finish(&mut self, ready: &mut Vec<ReadyLogs>) {
+        if let Some((logs, count)) = self.framer.take_batch() {
+            let outputs = Arc::clone(&self.outputs);
+            ready.push(ReadyLogs {
+                logs,
+                count,
+                outputs,
+            });
+        }
+    }
+}
+
+impl LogBatches {
+    fn new(max_records: usize) -> Self {
+        Self {
+            max_records,
+            open: vec![OpenBatch {
+                of: 0,
+                is_repeat: false,
+                outputs: Arc::new([]),
+                framer: LogBatchFramer::new(max_records),
+            }],
+            ready: Vec::with_capacity(16),
+        }
+    }
+
+    /// Add a log with the outputs `of`, whose names are in `names`.
+    fn push(&mut self, of: u64, names: &[Arc<str>], is_repeat: bool, log: &EmittedLog<'_>) {
+        let is_same = |batch: &OpenBatch| batch.of == of && batch.is_repeat == is_repeat;
+        let open = self.open.iter().position(is_same);
+        let at = open.unwrap_or_else(|| {
+            let names = names.iter().enumerate().take(MAX_OUTPUTS);
+            let outputs = names.filter(|(idx, _)| of >> idx & 1 == 1);
+            let outputs = outputs.map(|(_, name)| Arc::clone(name));
+            self.open.push(OpenBatch {
+                of,
+                is_repeat,
+                outputs: outputs.chain(is_repeat.then(|| REPEATS.into())).collect(),
+                framer: LogBatchFramer::new(self.max_records),
+            });
+            self.open.len() - 1
+        });
+        let batch = &mut self.open[at];
+        batch.framer.push(log);
+        if batch.framer.should_flush() {
+            batch.finish(&mut self.ready);
+        }
+    }
+
+    /// All logs so far are ready to be sent.
+    fn finish(&mut self) {
+        for batch in &mut self.open {
+            batch.finish(&mut self.ready);
+        }
+    }
+
+    /// Finish, before the outputs get other names.
+    fn forget_outputs(&mut self) {
+        self.finish();
+        self.open.truncate(1);
+    }
+
+    fn bytes(&self) -> usize {
+        let ready: usize = self.ready.iter().map(|batch| batch.logs.len()).sum();
+        let open = self.open.iter().map(|batch| batch.framer.pending_bytes());
+        ready + open.sum::<usize>()
+    }
+}
+
 /// Finished logs that a worker may hold before it has to send them.
 const MAX_PENDING_LOG_BYTES: usize = 64 * 1024 * 1024;
 
-/// Transform and fold the logs of `batch` after the first `skip`. Stops when `unwind` made so much
-/// of them that it has to be sent first, and returns the number of logs that are done.
+/// Transform the `logs` after the first `skip`, and look for those that are new if there is
+/// `news`. Stops when `unwind` made so much of them that it has to be sent first, and returns the number
+/// of logs that are done.
 #[allow(clippy::too_many_arguments, clippy::too_many_lines)]
 fn process_log_shard_batch(
-    batch: &LogShardBatch,
+    logs: &[u8],
     skip: usize,
-    now_ns: u64,
-    folder: &Mutex<DrainLogFolder>,
-    framer: &mut LogBatchFramer,
+    news: &mut Option<Session>,
+    batches: &mut LogBatches,
     tx_ctx: &mut LogShardTransformCtx,
-    pending_out: &mut Vec<(Bytes, usize)>,
     metrics: &RuntimeMetrics,
 ) -> Option<usize> {
     let active = tx_ctx.is_active();
+    let keeps_agents = tx_ctx.snap.agents.is_some();
     let clock_ms = crate::sources::unix_now_ns() / 1_000_000;
-    let (mut seen, mut stopped_at) = (0, None);
-    let res = scan_export_logs_request(&batch.payload, |log| {
+    let (mut seen, mut stopped_at, mut count) = (0, None, 0);
+    let mut send = |log: &LogRecordView<'_>, batches: &mut LogBatches, of: u64, names: &[_]| {
+        count += 1;
+        let is_new = match news {
+            Some(news) if !(keeps_agents && is_agent_log(log.raw_log_record)) => news.see(&LogOf {
+                service: log.service_name,
+                severity: log.severity_number,
+                text: log.body,
+                fields: &LogFields::of(log),
+                outputs: of,
+            }),
+            _ => Seen::New,
+        };
+        let log = EmittedLog {
+            raw_resource: log.raw_resource,
+            raw_scope: log.raw_scope,
+            raw_log_record: log.raw_log_record,
+            again: match is_new {
+                Seen::Again(again) => Some(again),
+                Seen::New | Seen::Repeat => None,
+            },
+        };
+        batches.push(of, names, is_new == Seen::Repeat, &log);
+    };
+    let res = scan_export_logs_request(logs, |log| {
         seen += 1;
         if seen <= skip || stopped_at.is_some() {
             return;
         }
         if !active {
-            lock(folder).ingest_log(&log, now_ns, &mut |ev| {
-                framer.push(&ev);
-                if framer.should_flush()
-                    && let Some(item) = framer.take_batch()
-                {
-                    pending_out.push(item);
-                }
-            });
+            send(&log, batches, 0, &[]);
             return;
         }
 
+        let (pii, cache) = (&tx_ctx.snap.pii, &mut tx_ctx.pii_cache);
+        let mut extras = LogExtras::of(log.raw_log_record);
+        let body = extras.body.map_or(Cow::Borrowed(log.body), |body| {
+            let body = pii.mask_inside(b"body", body, cache).unwrap_or_default();
+            Cow::Owned(value_text(&body).into_owned())
+        });
         tx_ctx.tape.clear();
         let ev_idx = tx_ctx.tape.push_event(
             EventKind::Log,
             log.time_unix_nano,
             log.severity_number,
             log.service_name,
-            log.body,
+            &body,
         );
+        if tx_ctx.snap.pipelines.reads_source() {
+            tx_ctx.tape.set_source(ev_idx, source_of(log.raw_scope));
+        }
         load_otlp_log_attrs_into_tape(
             log.raw_log_record,
             &mut tx_ctx.tape,
@@ -3458,7 +3810,7 @@ fn process_log_shard_batch(
             if outcome.dropped {
                 return;
             }
-            if !outcome.matched_any_route && tx_ctx.snap.pii.is_enabled() {
+            if !outcome.changed && tx_ctx.snap.pii.is_enabled() {
                 let _ = tx_ctx.snap.pii.redact_event_tallied(
                     &mut tx_ctx.tape,
                     ev_idx,
@@ -3479,6 +3831,9 @@ fn process_log_shard_batch(
             severity_text: &severity_text,
             ..log
         };
+        let event_name = pii.mask_field(b"event_name", extras.event_name, cache);
+        let event_name = event_name.unwrap_or_default();
+        extras.event_name = &event_name;
         let (resource, scope) = if pii.is_enabled() {
             let resource = |raw: &[u8]| pii.redact_resource(raw, cache);
             let resource = tx_ctx.resource.of(log.raw_resource, resource);
@@ -3499,6 +3854,7 @@ fn process_log_shard_batch(
                 &tx_ctx.tape,
                 out_idx,
                 &log,
+                &extras,
                 &mut tx_ctx.record_buf,
                 &mut tx_ctx.resource_buf,
                 &mut tx_ctx.tmp_any,
@@ -3508,7 +3864,11 @@ fn process_log_shard_batch(
                 time_unix_nano: ev_meta.timestamp_ns,
                 observed_time_unix_nano: log.observed_time_unix_nano,
                 severity_number: ev_meta.severity,
-                severity_text: log.severity_text,
+                severity_text: tx_ctx.tape.severity_text(
+                    &ev_meta,
+                    log.severity_number,
+                    log.severity_text,
+                ),
                 service_name: tx_ctx.tape.slice(ev_meta.service),
                 body: tx_ctx.tape.slice(ev_meta.body),
                 trace_id: log.trace_id,
@@ -3527,25 +3887,14 @@ fn process_log_shard_batch(
                 raw_log_record: &tx_ctx.record_buf,
                 raw_attributes: &tx_ctx.record_buf,
             };
-            lock(folder).ingest_log(&transformed, now_ns, &mut |ev| {
-                framer.push(&ev);
-                if framer.should_flush()
-                    && let Some(item) = framer.take_batch()
-                {
-                    pending_out.push(item);
-                }
-            });
+            let outputs = ev_meta.outputs & tx_ctx.snap.asked_outputs;
+            send(&transformed, batches, outputs, &tx_ctx.snap.outputs);
         }
-        if out_len > 1 {
-            let finished = pending_out
-                .iter()
-                .map(|(logs, _)| logs.len())
-                .sum::<usize>();
-            if finished + framer.pending_bytes() > MAX_PENDING_LOG_BYTES {
-                stopped_at = Some(seen);
-            }
+        if out_len > 1 && batches.bytes() > MAX_PENDING_LOG_BYTES {
+            stopped_at = Some(seen);
         }
     });
+    metrics.logs_ingested.fetch_add(count, Ordering::Relaxed);
     if active {
         let snap = &tx_ctx.snap;
         snap.pii.flush_tally(&mut tx_ctx.pii_cache);
@@ -3557,94 +3906,143 @@ fn process_log_shard_batch(
     stopped_at
 }
 
-async fn send_logs(exporter: &HotExporterHandle, pending: &mut Vec<(Bytes, usize)>) {
-    for (payload, item_count) in pending.drain(..) {
-        let _ = exporter
-            .enqueue_backpressured(ExportJob {
-                kind: ExportKind::Logs,
-                payload,
-                item_count,
-            })
+async fn send_logs(
+    exporter: &HotExporterHandle,
+    agents: Option<&AgentReducer>,
+    metrics: &RuntimeMetrics,
+    batches: &mut LogBatches,
+) {
+    batches.finish();
+    for batch in batches.ready.drain(..) {
+        let mut payload = batch.logs;
+        let mut rest = None;
+        if let Some(agents) = agents {
+            let reduced = agents.reduce(Signal::Logs, &batch.outputs, payload);
+            payload = reduced.payload;
+            rest = Some((agents, reduced.rest));
+        }
+        let job = ExportJob {
+            kind: ExportKind::Logs,
+            payload,
+            item_count: batch.count,
+        };
+        let is_sent = exporter
+            .enqueue_outputs_backpressured(job, &batch.outputs)
             .await;
+        if let Some((agents, rest)) = rest
+            && is_sent
+        {
+            agents.commit(rest, &metrics.agents);
+        }
     }
 }
 
-/// What a log worker makes of `payload` with nothing on but masking, pipelines and what `folder` does.
+/// What a log worker makes of `payload` with nothing on but masking, pipelines and `news`: the logs, and
+/// those that are like others before them.
 #[cfg(test)]
 pub(crate) fn run_log_worker(
-    payload: Bytes,
+    payload: &[u8],
     pii: &Arc<PiiFirewall>,
-    pipelines: crate::pipeline::PipelinesConfig,
-    folder: &Mutex<DrainLogFolder>,
-) -> Bytes {
-    let cfg = HallowConfig {
-        pipelines,
-        ..Default::default()
-    };
-    let mut snap = LiveTransformSnapshot::build(&cfg).unwrap();
+    rules: &HallowConfig,
+    before: Option<&PipelineEngine>,
+    news: &mut Option<Session>,
+) -> [Bytes; 2] {
+    let mut snap = LiveTransformSnapshot::build(rules, before).unwrap();
     Arc::get_mut(&mut snap).unwrap().pii = Arc::clone(pii);
-    let mut framer = LogBatchFramer::new(usize::MAX);
-    let mut out = Vec::new();
-    let batch = LogShardBatch {
-        payload,
-        _permit: Arc::new(Semaphore::new(1)).try_acquire_owned().unwrap(),
-    };
+    let mut batches = LogBatches::new(usize::MAX);
     let stopped_at = process_log_shard_batch(
-        &batch,
+        payload,
         0,
-        unix_now_ns(),
-        folder,
-        &mut framer,
+        news,
+        &mut batches,
         &mut LogShardTransformCtx::new(snap),
-        &mut out,
         &RuntimeMetrics::with_shards(1),
     );
     assert_eq!(stopped_at, None);
-    out.extend(framer.take_batch());
-    assert!(out.len() < 2);
-    out.pop().map_or_else(Bytes::new, |(logs, _)| logs)
+    batches.finish();
+    let mut made = [Bytes::new(), Bytes::new()];
+    for batch in batches.ready {
+        let to = &mut made[usize::from(!batch.outputs.is_empty())];
+        assert!(to.is_empty());
+        *to = batch.logs;
+    }
+    made
 }
 
-#[allow(clippy::too_many_arguments, clippy::too_many_lines)]
+/// Makes of logs from the archive what the rules make of logs that come in now.
+struct StoredRules {
+    ctx: LogShardTransformCtx,
+    batches: LogBatches,
+    metrics: RuntimeMetrics,
+}
+
+impl StoredRules {
+    /// The rules of `cfg`, with counts of their own: these logs are counted already.
+    fn new(cfg: &HallowConfig) -> Result<Self, String> {
+        Ok(Self {
+            ctx: LogShardTransformCtx::new(LiveTransformSnapshot::build(cfg, None)?),
+            batches: LogBatches::new(cfg.logs.batch_max_records),
+            metrics: RuntimeMetrics::with_shards(1),
+        })
+    }
+
+    fn apply(&mut self, logs: &[u8]) -> Vec<RuledLogs> {
+        let mut next = Some(0);
+        while let Some(done) = next {
+            next = process_log_shard_batch(
+                logs,
+                done,
+                &mut None,
+                &mut self.batches,
+                &mut self.ctx,
+                &self.metrics,
+            );
+        }
+        self.batches.finish();
+        let made = self.batches.ready.drain(..);
+        made.map(|ReadyLogs { logs, outputs, .. }| RuledLogs { logs, outputs })
+            .collect()
+    }
+}
+
 fn spawn_log_worker(
     shard_idx: usize,
-    shard_count: usize,
-    folders: Arc<LogFolders>,
+    patterns: Arc<Patterns>,
     cfg: &HallowConfig,
     mut log_rx: mpsc::Receiver<LogShardBatch>,
-    mut logs_cfg_rx: watch::Receiver<LogsConfig>,
     mut transform_rx: watch::Receiver<Arc<LiveTransformSnapshot>>,
     exporter: HotExporterHandle,
     metrics: Arc<RuntimeMetrics>,
 ) -> JoinHandle<()> {
     let batch_max = cfg.logs.batch_max_records;
-    let tick_dur = (cfg.logs.fold_window.as_duration() / 4)
-        .clamp(Duration::from_millis(25), Duration::from_millis(50));
     tokio::spawn(async move {
-        let folder = folders.shard(shard_idx);
-        let mut framer = LogBatchFramer::new(batch_max);
+        let mut batches = LogBatches::new(batch_max);
         let mut tx_ctx = LogShardTransformCtx::new(Arc::clone(&transform_rx.borrow_and_update()));
-        let mut pending_out: Vec<(Bytes, usize)> = Vec::with_capacity(16);
-        let mut prev_logs = LogFolderStats::default();
-        let mut batches_since_sync = 0u32;
-        let mut tick_interval = tokio::time::interval(tick_dur);
+        let mut tick_interval = tokio::time::interval(Duration::from_millis(50));
         tick_interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+        let send_metrics = |tx_ctx: &mut LogShardTransformCtx| {
+            if let Some(metrics_payload) = tx_ctx.vm.flush_metrics_otlp(unix_now_ns()) {
+                let _ = exporter.try_enqueue(ExportJob {
+                    kind: ExportKind::Metrics,
+                    payload: Bytes::from(metrics_payload),
+                    item_count: 1,
+                });
+            }
+        };
 
         loop {
             tokio::select! {
-                Ok(()) = logs_cfg_rx.changed() => {
-                    let next_cfg = shard_logs_cfg(&logs_cfg_rx.borrow_and_update(), shard_count);
-                    lock(folder).update_config(&next_cfg);
-                }
                 Ok(()) = transform_rx.changed() => {
                     let next_snap = Arc::clone(&transform_rx.borrow_and_update());
                     tx_ctx.reload(next_snap, &exporter);
+                    batches.forget_outputs();
                 }
                 maybe_batch = log_rx.recv() => {
                     let Some(first) = maybe_batch else {
                         break;
                     };
-                    let now_ns = folders.now_ns();
+                    let always_from = tx_ctx.snap.only_new_from;
+                    let mut news = always_from.map(|from| Session::new(&patterns, from, false));
                     let mut next = Some(first);
                     for _ in 0..8 {
                         let Some(batch) = next.take().or_else(|| log_rx.try_recv().ok()) else {
@@ -3652,100 +4050,36 @@ fn spawn_log_worker(
                         };
                         let mut done = 0;
                         while let Some(stopped_at) = process_log_shard_batch(
-                            &batch,
+                            &batch.payload,
                             done,
-                            now_ns,
-                            folder,
-                            &mut framer,
+                            &mut news,
+                            &mut batches,
                             &mut tx_ctx,
-                            &mut pending_out,
                             &metrics,
                         ) {
                             done = stopped_at;
-                            pending_out.extend(framer.take_batch());
-                            send_logs(&exporter, &mut pending_out).await;
+                            send_logs(&exporter, tx_ctx.agents(), &metrics, &mut batches).await;
                         }
-                        batches_since_sync += 1;
-                        if pending_out.len() >= 4 {
+                        if batches.ready.len() >= 4 {
                             break;
                         }
                     }
-                    // Flush immediate first-occurrence alerts without waiting on a timer (< 1ms alert latency)!
-                    pending_out.extend(framer.take_batch());
-                    send_logs(&exporter, &mut pending_out).await;
-                    if batches_since_sync >= 64 {
-                        batches_since_sync = 0;
-                        let stats = lock(folder).stats();
-                        metrics.sync_log_shard(shard_idx, &mut prev_logs, &stats);
-                    }
+                    drop(news);
+                    send_logs(&exporter, tx_ctx.agents(), &metrics, &mut batches).await;
                 }
                 _ = tick_interval.tick() => {
-                    let now_ns = folders.now_ns();
-                    lock(folder).tick(now_ns, &mut |ev| {
-                        framer.push(&ev);
-                        if framer.should_flush()
-                            && let Some(item) = framer.take_batch()
-                        {
-                            pending_out.push(item);
-                        }
-                    });
-                    pending_out.extend(framer.take_batch());
-                    send_logs(&exporter, &mut pending_out).await;
-                    if let Some(metrics_payload) = tx_ctx.vm.flush_metrics_otlp(unix_now_ns()) {
-                        let _ = exporter.try_enqueue(ExportJob {
-                            kind: ExportKind::Metrics,
-                            payload: Bytes::from(metrics_payload),
-                            item_count: 1,
-                        });
+                    send_metrics(&mut tx_ctx);
+                    if shard_idx == 0 {
+                        let (known, evicted) = patterns.counts();
+                        metrics.log_patterns.store(known as u64, Ordering::Relaxed);
+                        metrics.log_patterns_evicted.store(evicted, Ordering::Relaxed);
                     }
-                    batches_since_sync = 0;
-                    let stats = lock(folder).stats();
-                    metrics.sync_log_shard(shard_idx, &mut prev_logs, &stats);
                 }
             }
         }
-
-        // Graceful shutdown drain: flush all pending folded summaries & log-derived metrics!
-        if let Some(metrics_payload) = tx_ctx.vm.flush_metrics_otlp(unix_now_ns()) {
-            let _ = exporter.try_enqueue(ExportJob {
-                kind: ExportKind::Metrics,
-                payload: Bytes::from(metrics_payload),
-                item_count: 1,
-            });
-        }
-        drain_log_shard(
-            shard_idx,
-            folder,
-            &mut framer,
-            &exporter,
-            &metrics,
-            &mut prev_logs,
-        )
-        .await;
+        send_metrics(&mut tx_ctx);
+        send_logs(&exporter, tx_ctx.agents(), &metrics, &mut batches).await;
     })
-}
-
-async fn drain_log_shard(
-    shard_idx: usize,
-    folder: &Mutex<DrainLogFolder>,
-    framer: &mut LogBatchFramer,
-    exporter: &HotExporterHandle,
-    metrics: &RuntimeMetrics,
-    prev_logs: &mut LogFolderStats,
-) {
-    let mut pending = Vec::new();
-    lock(folder).stop(&mut |ev| {
-        framer.push(&ev);
-        if framer.should_flush()
-            && let Some(item) = framer.take_batch()
-        {
-            pending.push(item);
-        }
-    });
-    pending.extend(framer.take_batch());
-    send_logs(exporter, &mut pending).await;
-    let stats = lock(folder).stats();
-    metrics.sync_log_shard(shard_idx, prev_logs, &stats);
 }
 
 async fn serve_auto_graceful<I, S, B>(
@@ -3922,7 +4256,8 @@ async fn dispatch_otlp_payload(
             };
 
             if ctx.capture.is_active() {
-                ctx.capture.tap_otlp_traces(&bytes);
+                let pii = Arc::clone(&ctx.transform_rx.borrow().pii);
+                ctx.capture.tap_otlp_traces(&bytes, &pii);
             }
             if ctx.ingest_tx.try_send(bytes) {
                 ctx.metrics
@@ -3945,18 +4280,18 @@ async fn dispatch_otlp_payload(
             &ctx.metrics,
         ),
         ExportKind::Logs | ExportKind::EncodedLogs => {
-            if !ctx.capture.is_active() {
-                let dstate = Arc::clone(&*ctx.direct.state_rx.borrow());
-                if dstate.is_active() {
-                    return if dispatch_otlp_logs_direct(&payload, &dstate, &ctx.direct).await {
-                        DispatchOutcome::Accepted
-                    } else {
-                        DispatchOutcome::Backpressure("log_ingest_queue_saturated")
-                    };
-                }
+            let dstate = Arc::clone(&*ctx.direct.state_rx.borrow());
+            let is_of_agent =
+                ctx.transform_rx.borrow().agents.is_some() && has_agent_logs(&payload);
+            if dstate.is_active() && !is_of_agent {
+                return if dispatch_otlp_logs_direct(&payload, &dstate, &ctx.direct).await {
+                    DispatchOutcome::Accepted
+                } else {
+                    DispatchOutcome::Backpressure("log_ingest_queue_saturated")
+                };
             }
             if ctx.capture.is_active() {
-                ctx.capture.tap_otlp_logs(&payload);
+                ctx.capture.tap_otlp_logs(&payload, &dstate.pii);
             }
             if ctx.log_ingest_tx.try_send(payload) {
                 ctx.metrics
@@ -4360,6 +4695,7 @@ async fn handle_grpc_otlp(
 #[derive(Clone)]
 struct AdminState {
     metrics: Arc<RuntimeMetrics>,
+    patterns: Arc<Patterns>,
     exporter_metrics: Arc<ExporterMetrics>,
     cold_metrics: Arc<ColdTapMetrics>,
     cardinality: Arc<CardinalityFirewall>,
@@ -4376,8 +4712,46 @@ struct AdminState {
     capture: Arc<LiveCaptureHub>,
     saved_queries: Arc<crate::control::api::SavedQueryStore>,
     cold_alerts: Arc<crate::control::cold_alerts::ColdAlertStore>,
+    stored: Arc<StoredSender>,
     ui_enabled: bool,
-    admin_token: Option<Arc<str>>,
+    access: AdminAccess,
+}
+
+/// Who may read the logs and change the settings here over the network.
+#[derive(Clone)]
+enum AdminAccess {
+    /// Whoever gets here.
+    Anyone,
+    Token(Arc<str>),
+    /// Only programs on this computer, and why.
+    OnlyHere(&'static str),
+    /// Somebody else, where only programs on this computer may.
+    Refused(&'static str),
+}
+
+impl AdminAccess {
+    fn of(cfg: &HallowConfig) -> Self {
+        let ingress = &cfg.ingress;
+        if let Some(token) = ingress.resolve_admin_token() {
+            Self::Token(token.into())
+        } else if !ingress.admin_auth_token_env.trim().is_empty() {
+            Self::OnlyHere("the variable that ingress.admin_auth_token_env names is not set here\n")
+        } else if cfg.control_plane.enabled {
+            Self::OnlyHere(
+                "this machine has a leader, so use the console there. To use the one here, set \
+                 ingress.admin_auth_token_env\n",
+            )
+        } else {
+            Self::Anyone
+        }
+    }
+
+    fn for_peer(self, peer: std::net::IpAddr) -> Self {
+        match self {
+            Self::OnlyHere(why) if !peer.to_canonical().is_loopback() => Self::Refused(why),
+            access => access,
+        }
+    }
 }
 
 fn spawn_admin_server(
@@ -4392,8 +4766,9 @@ fn spawn_admin_server(
             tokio::select! {
                 _ = shutdown_rx.changed() => break,
                 accepted = listener.accept() => {
-                    let Ok((stream, _)) = accepted else { continue };
-                    let st = state.clone();
+                    let Ok((stream, peer)) = accepted else { continue };
+                    let mut st = state.clone();
+                    st.access = st.access.for_peer(peer.ip());
                     let conn_shutdown = shutdown_rx.clone();
                     let handle = tokio::spawn(async move {
                         let svc = service_fn(move |req| {
@@ -4460,22 +4835,23 @@ fn admin_owned_text(status: StatusCode, body: String) -> Response<ControlBody> {
 }
 
 fn check_admin_auth(req: &Request<Incoming>, state: &AdminState) -> Option<Response<ControlBody>> {
-    if let Some(ref expected) = state.admin_token
-        && !is_bearer_authorized(req.headers(), expected)
-    {
-        let mut resp = admin_text(StatusCode::UNAUTHORIZED, "unauthorized\n");
-        resp.headers_mut()
-            .insert(WWW_AUTHENTICATE, HeaderValue::from_static("Bearer"));
-        return Some(resp);
+    match &state.access {
+        AdminAccess::Token(expected) if !is_bearer_authorized(req.headers(), expected) => {
+            let mut resp = admin_text(StatusCode::UNAUTHORIZED, "unauthorized\n");
+            resp.headers_mut()
+                .insert(WWW_AUTHENTICATE, HeaderValue::from_static("Bearer"));
+            Some(resp)
+        }
+        AdminAccess::Refused(why) => Some(admin_text(StatusCode::FORBIDDEN, why)),
+        _ => None,
     }
-    None
 }
 
 fn render_standalone_overview_json(state: &AdminState) -> String {
     let snap = Arc::clone(&state.transform_rx.borrow());
     let logs_in = state.metrics.logs_ingested.load(Ordering::Relaxed);
     let spans_in = state.metrics.spans_ingested.load(Ordering::Relaxed);
-    let logs_folded = state.metrics.logs_folded_suppressed.load(Ordering::Relaxed);
+    let logs_held_back = state.metrics.held_back(&state.exporter_metrics);
     let traces_dropped = state.metrics.traces_dropped_healthy.load(Ordering::Relaxed);
     let pii_redactions = snap.pii.metrics().redactions_total.load(Ordering::Relaxed);
     let (mut dest_sent, mut dest_fail, mut dest_dlq) = (0u64, 0u64, 0u64);
@@ -4488,22 +4864,22 @@ fn render_standalone_overview_json(state: &AdminState) -> String {
     let cut = VolumeCut::of(&WorkerHeartbeat {
         logs_ingested: logs_in,
         spans_ingested: spans_in,
-        logs_folded,
-        logs_summaries: state.metrics.logs_summaries_emitted.load(Ordering::Relaxed),
+        logs_folded: logs_held_back,
+        logs_summaries: 0,
         rules_dropped: snap
             .pipelines
             .metrics()
             .events_dropped
             .load(Ordering::Relaxed),
+        unrouted: state.metrics.unrouted(&state.exporter_metrics),
         traces_dropped,
         ..Default::default()
     });
     format!(
-        "{{\"mode\":\"standalone\",\"version\":\"{}\",\"workers_total\":1,\"workers_healthy\":1,\"workers_stale\":0,\"groups_total\":0,\"active_alerts\":0,\"logs_ingested\":{},\"spans_ingested\":{},\"logs_folded\":{},\"traces_dropped\":{},\"pii_redactions\":{},\"dest_events_sent\":{},\"dest_failures\":{},\"dest_dlq_written\":{},\"events_received\":{},\"events_removed\":{},\"hot_reduction_pct\":{:.2}}}",
+        "{{\"mode\":\"standalone\",\"version\":\"{}\",\"workers_total\":1,\"workers_healthy\":1,\"workers_stale\":0,\"groups_total\":0,\"active_alerts\":0,\"logs_ingested\":{},\"spans_ingested\":{},\"logs_held_back\":{logs_held_back},\"logs_folded\":{logs_held_back},\"traces_dropped\":{},\"pii_redactions\":{},\"dest_events_sent\":{},\"dest_failures\":{},\"dest_dlq_written\":{},\"events_received\":{},\"events_removed\":{},\"hot_reduction_pct\":{:.2}}}",
         crate::VERSION,
         logs_in,
         spans_in,
-        logs_folded,
         traces_dropped,
         pii_redactions,
         dest_sent,
@@ -4513,6 +4889,19 @@ fn render_standalone_overview_json(state: &AdminState) -> String {
         cut.removed,
         cut.percent()
     )
+}
+
+/// The folder this machine stores logs in, for the console's search.
+fn archives_json(cfg: &HallowConfig) -> String {
+    let Some(place) = ArchivePlace::of(&cfg.cold_tap) else {
+        return "{\"archives\":[]}".to_owned();
+    };
+    let mut out = String::from("{\"archives\":[{\"group\":");
+    push_json_str(&mut out, &cfg.control_plane.worker_group);
+    out.push(',');
+    place.write_json_fields(&mut out);
+    out.push_str("}]}");
+    out
 }
 
 fn render_standalone_destinations_json(state: &AdminState) -> String {
@@ -4538,18 +4927,40 @@ fn render_standalone_destinations_json(state: &AdminState) -> String {
         push_json_str(&mut out, &meta.dlq_uri);
         let _ = write!(
             out,
-            ",\"events_sent\":{},\"batches_sent\":{},\"bytes_sent\":{},\"failures\":{},\"dlq_written\":{},\"dlq_replayed\":{},\"failovers\":{}}}",
+            ",\"events_sent\":{},\"batches_sent\":{},\"bytes_sent\":{},\"failures\":{},\"dlq_written\":{},\"dlq_replayed\":{},\"failovers\":{},\"failing_ms\":{},\"refused\":{},\"lost\":{},\"held_back\":{},\"problem\":",
             m.events_sent.load(Ordering::Relaxed),
             m.batches_sent.load(Ordering::Relaxed),
             m.bytes_sent.load(Ordering::Relaxed),
             m.failures.load(Ordering::Relaxed),
             m.dlq_written.load(Ordering::Relaxed),
             m.dlq_replayed.load(Ordering::Relaxed),
-            m.failovers.load(Ordering::Relaxed)
+            m.failovers.load(Ordering::Relaxed),
+            m.failing_ms(),
+            m.refused_events.load(Ordering::Relaxed),
+            m.dropped_events.load(Ordering::Relaxed),
+            m.held_back_events.load(Ordering::Relaxed)
         );
+        push_json_str(&mut out, &m.last_problem());
+        out.push('}');
     }
-    out.push_str("]}");
+    out.push_str("],\"stopped\":[");
+    let cfg = state.reloader.current_config();
+    crate::destinations::push_stopped(&mut out, "", &cfg.destinations.destinations);
+    let keep_all = u8::from(cfg.cold_tap.keeps_all());
+    let _ = write!(
+        out,
+        "],\"groups\":[{{\"name\":\"\",\"machines\":1,\"keep_all\":{keep_all}}}]}}"
+    );
     out
+}
+
+/// The HTTP API, with the access of whoever asked.
+fn api_for_assistant(state: &AdminState) -> mcp::Api {
+    let state = state.clone();
+    Arc::new(move |req| {
+        let state = state.clone();
+        Box::pin(async move { handle_admin(req, &state).await })
+    })
 }
 
 #[allow(clippy::too_many_lines)]
@@ -4589,8 +5000,17 @@ async fn handle_admin(req: Request<Incoming>, state: &AdminState) -> Response<Co
         };
     }
 
+    if path == mcp::PATH {
+        if let Some(unauth) = check_admin_auth(&req, state) {
+            return unauth;
+        }
+        return mcp::answer(req, false, api_for_assistant(state)).await;
+    }
     if path == "/-/dlq/replay" || path == "/api/v1/dlq/replay" {
         return handle_admin_dlq_replay(req, state).await;
+    }
+    if path == "/api/v1/stored/send" {
+        return handle_send_stored(&req, state).await;
     }
     if path == "/-/replay" || path == "/api/v1/replay" {
         return Box::pin(handle_admin_cold_replay(req, state)).await;
@@ -4786,11 +5206,12 @@ async fn handle_admin(req: Request<Incoming>, state: &AdminState) -> Response<Co
                 json_error("preview body must be UTF-8"),
             );
         };
-        let parsed = match parse_preview_request_json(raw) {
+        let mut parsed = match parse_preview_request_json(raw) {
             Ok(r) => r,
             Err(msg) => return json_resp(StatusCode::BAD_REQUEST, json_error(&msg)),
         };
-        return match PreviewEngine::run(&parsed, Some(&state.capture)) {
+        parsed.add_live_logs(&state.capture).await;
+        return match PreviewEngine::run(&parsed) {
             Ok(rep) => json_resp(StatusCode::OK, rep.to_json()),
             Err(msg) => json_resp(StatusCode::BAD_REQUEST, json_error(&msg)),
         };
@@ -4837,7 +5258,8 @@ async fn handle_admin(req: Request<Incoming>, state: &AdminState) -> Response<Co
                 json_error("connection test body invalid or too large"),
             );
         };
-        return crate::control::api::handle_connection_test_body(&body)
+        let running = state.reloader.current_config();
+        return crate::control::api::handle_connection_test_body(&body, Some(&running))
             .await
             .0;
     }
@@ -4873,7 +5295,20 @@ async fn handle_admin(req: Request<Incoming>, state: &AdminState) -> Response<Co
         };
         return crate::control::api::handle_pack_preview_body(&body);
     }
-    if path == "/api/v1/packs/install" {
+    if path == "/api/v1/config/settings" {
+        return match (req.method(), check_admin_auth(&req, state)) {
+            (_, Some(unauth)) => unauth,
+            (&Method::GET, None) => json_resp(StatusCode::OK, state.reloader.settings_json()),
+            _ => admin_text(StatusCode::METHOD_NOT_ALLOWED, "method not allowed"),
+        };
+    }
+    if [
+        "/api/v1/config/plan",
+        "/api/v1/config/apply",
+        "/api/v1/packs/install",
+    ]
+    .contains(&path.as_str())
+    {
         if req.method() != Method::POST {
             return admin_text(StatusCode::METHOD_NOT_ALLOWED, "method not allowed");
         }
@@ -4883,70 +5318,17 @@ async fn handle_admin(req: Request<Incoming>, state: &AdminState) -> Response<Co
         let Ok(body) = read_bounded_body(req.into_body(), MAX_RELOAD_BODY_BYTES).await else {
             return json_resp(
                 StatusCode::BAD_REQUEST,
-                json_error("pack install body invalid or too large"),
+                json_error("the settings are too large"),
             );
         };
-        let (pack_id, _, _) = crate::control::api::parse_pack_install_body(&body);
-        let Some(pack) = crate::control::packs::find_pack(&pack_id) else {
-            return json_resp(
-                StatusCode::NOT_FOUND,
-                json_error(&format!("unknown pack '{pack_id}'")),
-            );
-        };
-        return match state.reloader.apply_live_snippet(pack.config_toml, true) {
-            Ok(()) => {
-                let mut out =
-                    String::from("{\"installed\":true,\"mode\":\"standalone\",\"pack_id\":");
-                push_json_str(&mut out, pack.id);
-                let _ = write!(out, ",\"config\":{}}}", state.reloader.active_config_json());
-                json_resp(StatusCode::OK, out)
+        let change = ChangeRequest::parse(&body).map_err(ChangeError::from);
+        return change_resp(change.and_then(|change| {
+            if path.ends_with("/plan") {
+                state.reloader.plan_json(&change)
+            } else {
+                state.reloader.apply_change(&change)
             }
-            Err(msg) => json_resp(StatusCode::BAD_REQUEST, json_error(&msg)),
-        };
-    }
-    if path == "/api/v1/config/apply" {
-        if req.method() != Method::POST {
-            return admin_text(StatusCode::METHOD_NOT_ALLOWED, "method not allowed");
-        }
-        if let Some(unauth) = check_admin_auth(&req, state) {
-            return unauth;
-        }
-        let Ok(body) = read_bounded_body(req.into_body(), MAX_RELOAD_BODY_BYTES).await else {
-            return json_resp(
-                StatusCode::BAD_REQUEST,
-                json_error("config apply body invalid or too large"),
-            );
-        };
-        let mut config_toml = String::new();
-        let mut merge_destinations = true;
-        if body.first().copied() == Some(b'{') {
-            let _ = crate::sources::mini_json::for_each_object_field(&body, |k, v| match k {
-                "config_toml" => config_toml = crate::sources::mini_json::value_as_string(v),
-                "merge_destinations" => merge_destinations = v != b"false",
-                _ => {}
-            });
-        } else if let Ok(raw) = std::str::from_utf8(&body) {
-            raw.clone_into(&mut config_toml);
-        }
-        return match state
-            .reloader
-            .apply_live_snippet(&config_toml, merge_destinations)
-        {
-            Ok(()) => json_resp(
-                StatusCode::OK,
-                format!(
-                    "{{\"applied\":true,\"config\":{}}}",
-                    state.reloader.active_config_json()
-                ),
-            ),
-            Err(msg) => json_resp(StatusCode::BAD_REQUEST, json_error(&msg)),
-        };
-    }
-    if path == "/api/v1/capture" && req.method() == Method::POST {
-        if let Some(unauth) = check_admin_auth(&req, state) {
-            return unauth;
-        }
-        return handle_capture_control(&state.capture, req.into_body()).await;
+        }));
     }
 
     let is_head = req.method() == Method::HEAD;
@@ -4981,6 +5363,9 @@ async fn handle_admin(req: Request<Incoming>, state: &AdminState) -> Response<Co
             snap.pii.metrics().render_prometheus(&mut body);
             snap.lookups.render_prometheus(&mut body);
             snap.pipelines.metrics().render_prometheus(&mut body);
+            if let Some(types) = snap.pipelines.log_types() {
+                types.render_prometheus(&mut body);
+            }
             snap.metric_transforms
                 .metrics()
                 .render_prometheus(&mut body);
@@ -5006,16 +5391,30 @@ async fn handle_admin(req: Request<Incoming>, state: &AdminState) -> Response<Co
                 crate::tls::crypto_provider_name()
             ),
         ),
+        "/api/v1/archives" => json_resp(
+            StatusCode::OK,
+            archives_json(&state.reloader.current_config()),
+        ),
         "/api/v1/config" => json_resp(StatusCode::OK, state.reloader.active_config_json()),
         "/api/v1/packs" => json_resp(StatusCode::OK, crate::control::packs::packs_catalog_json()),
         "/api/v1/overview" => json_resp(StatusCode::OK, render_standalone_overview_json(state)),
         "/api/v1/destinations" => {
             json_resp(StatusCode::OK, render_standalone_destinations_json(state))
         }
-        "/api/v1/capture" => handle_capture_snapshot(&state.capture, query.as_deref()),
-        "/api/v1/capture/stream" => {
-            handle_capture_sse(Arc::clone(&state.capture), query.as_deref())
+        "/api/v1/agents" => {
+            let report = state.metrics.agents_report(&state.transform_rx.borrow());
+            json_resp(StatusCode::OK, report.json().to_string())
         }
+        "/api/v1/patterns" => {
+            let on = state.transform_rx.borrow().only_new_from.is_some();
+            json_resp(StatusCode::OK, patterns_json(&[state.patterns.report(on)]))
+        }
+        "/api/v1/log-types" => {
+            let report = state.transform_rx.borrow().log_types_report();
+            json_resp(StatusCode::OK, log_types_json(&[report]))
+        }
+        "/api/v1/capture" => handle_capture_snapshot(&state.capture, query.as_deref()).await,
+        "/api/v1/capture/stream" => handle_capture_sse(&state.capture, query.as_deref()),
         _ => {
             if state.ui_enabled
                 && !path.starts_with("/api/")
@@ -5051,6 +5450,64 @@ async fn handle_admin_dlq_replay(
     let dest_router = Arc::clone(&*state.destinations_rx.borrow());
     let summary = dest_router.replay_dlq(dest_filter.as_deref()).await;
     json_resp(StatusCode::OK, format!("{}\n", summary.to_json()))
+}
+
+/// How long an answer waits for the end. Tools with alerts do not wait much longer.
+const STORED_ANSWER: Duration = Duration::from_secs(8);
+
+/// Send logs of the archive to a destination, like an alert may ask for. That goes on after the answer
+/// if it takes longer.
+async fn handle_send_stored(req: &Request<Incoming>, state: &AdminState) -> Response<ControlBody> {
+    if req.method() != Method::POST {
+        return admin_text(StatusCode::METHOD_NOT_ALLOWED, "method not allowed");
+    }
+    if let Some(unauth) = check_admin_auth(req, state) {
+        return unauth;
+    }
+    let bad = |msg: &str| json_resp(StatusCode::BAD_REQUEST, json_error(msg));
+    let ask = match SendStored::parse(parse_query_params(req.uri().query())) {
+        Ok(ask) => ask,
+        Err(msg) => return bad(&msg),
+    };
+    let Some(archive) = state.reloader.archive.clone() else {
+        return bad("this machine does not store its logs: [cold_tap] is off");
+    };
+    let cfg = state.reloader.current_config();
+    let mut rules = match StoredRules::new(&cfg) {
+        Ok(rules) => rules,
+        Err(msg) => return bad(&msg),
+    };
+    let tap = state.reloader.startup_cfg.archive();
+    let router = Arc::clone(&*state.destinations_rx.borrow());
+    let sender = Arc::clone(&state.stored);
+    // (reading files is work for a thread of its own)
+    let job = tokio::task::spawn_blocking(move || {
+        tokio::runtime::Handle::current().block_on(async move {
+            archive.store_now(STORED_ANSWER / 2).await;
+            let always_from = cfg.logs.always_send_severity;
+            let apply = |logs: &Bytes| rules.apply(logs);
+            let done = sender.send(&ask, &tap, &router, always_from, apply).await;
+            let (level, result) = match &done {
+                Ok(report) if report.failed + report.unreadable == 0 => {
+                    (LogLevel::Info, report.to_json())
+                }
+                Ok(report) => (LogLevel::Warn, report.to_json()),
+                Err(msg) => (LogLevel::Warn, msg.clone()),
+            };
+            let about = [("dest", ask.destination.as_str()), ("result", &result)];
+            obslog::log_event(level, "stored_logs_sent", &about);
+            done
+        })
+    });
+    match tokio::time::timeout(STORED_ANSWER, job).await {
+        Ok(Ok(Ok(report))) => json_resp(StatusCode::OK, report.to_json()),
+        Ok(Ok(Err(msg))) => bad(&msg),
+        Ok(Err(_)) => json_resp(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            json_error("sending stopped because of an error"),
+        ),
+        Err(_) => json_resp(StatusCode::ACCEPTED, "{\"running\":true}".to_owned()),
+    }
 }
 
 async fn handle_admin_cold_replay(
@@ -5388,7 +5845,7 @@ mod tests {
             exporter: exp_handle,
             cold_tap: None,
             transform_rx: watch::channel(
-                LiveTransformSnapshot::build(&HallowConfig::default()).unwrap(),
+                LiveTransformSnapshot::build(&HallowConfig::default(), None).unwrap(),
             )
             .1,
             metrics: Arc::new(RuntimeMetrics::with_shards(1)),
@@ -5429,6 +5886,41 @@ mod tests {
         // Non-reuseport socket must block reuseport bind on the same port (EADDRINUSE).
         let conflict = bind_multi_listeners(single_addr, 2, true);
         assert!(conflict.is_err());
+    }
+
+    /// The console offers these parts, so a machine must not leave one of them out.
+    #[test]
+    fn every_part_that_a_leader_sends_is_taken() {
+        let parts = [
+            ("agents", "enabled = true"),
+            ("arena", "decision_wait = \"7s\""),
+            ("cardinality", "enabled = false"),
+            ("destinations", "enabled = true"),
+            ("log_types", "enabled = true"),
+            ("logging", "level = \"error\""),
+            ("logs", "enabled = true"),
+            ("lookups", "geoip_city_mmdb = \"/city.mmdb\""),
+            ("metric_transforms", "enabled = true"),
+            ("pii", "enabled = true"),
+            ("pipelines", "enabled = true"),
+            ("red_metrics", "enabled = false"),
+            ("sampling", "keep_errors = false"),
+            ("secrets", "vault_addr = \"http://vault\""),
+            ("sources", "syslog = { enabled = true }"),
+        ];
+        assert_eq!(
+            parts.map(|(part, _)| part),
+            crate::control::change::FROM_LEADER
+        );
+        for (part, setting) in parts {
+            let text = format!("[{part}]\n{setting}\n");
+            let sent: HallowConfig = toml::from_str(&text).unwrap();
+            let mut now = HallowConfig::default();
+            assert!(sent != now, "{part}: the setting is the default");
+            let table: toml::Table = toml::from_str(&text).unwrap();
+            take_live(&mut now, sent.clone(), &toml::Table::new(), &table, false);
+            assert!(now == sent, "{part} is left out");
+        }
     }
 
     #[test]
@@ -5483,30 +5975,32 @@ name = "c1"
         assert_eq!(dst.nats.default_service, "s12");
         assert_eq!(dst.files.default_service, "s17");
         assert_eq!(dst.collectors.len(), 1);
+    }
 
-        // LogIngestRouter: sticky routing, spillover when preferred shard >=50% full, passthrough RR, & backpressure
+    #[test]
+    fn logs_go_to_the_next_worker_that_has_room() {
         let (tx0, mut rx0) = mpsc::channel(2);
         let (tx1, mut rx1) = mpsc::channel(2);
         let router = LogIngestRouter {
             shards: Arc::from([tx0, tx1]),
-            per_shard_cap: 2,
-            folding_enabled: Arc::new(AtomicBool::new(true)),
-            spill_cursor: Arc::new(AtomicU64::new(0)),
+            next_shard: Arc::default(),
             byte_budget: Arc::new(Semaphore::new(1024)),
             max_ingest_bytes: 1024,
             destinations: None,
             cold_tap: None,
         };
-        assert!(router.try_send(Bytes::from_static(b"msg1")));
-        assert!(router.try_send(Bytes::from_static(b"msg2"))); // triggers spillover!
-        assert!(router.try_send(Bytes::from_static(b"msg3")));
-        assert!(router.try_send(Bytes::from_static(b"msg4")));
-        assert!(!router.try_send(Bytes::from_static(b"msg5"))); // full -> backpressure!
-        let _ = rx0.try_recv();
-        let _ = rx1.try_recv();
-        router.folding_enabled.store(false, Ordering::Relaxed);
-        assert!(router.try_send(Bytes::from_static(b"rr1")));
-        assert!(router.try_send(Bytes::from_static(b"rr2")));
+        let send = |log: &'static [u8]| router.try_send(Bytes::from_static(log));
+        assert!([b"1", b"2", b"3", b"4"].into_iter().all(|log| send(log)));
+        assert!(!send(b"5"));
+        for (rx, expected) in [(&mut rx0, [b"1", b"3"]), (&mut rx1, [b"2", b"4"])] {
+            for log in expected {
+                assert_eq!(rx.try_recv().unwrap().payload.as_ref(), log);
+            }
+        }
+        // One that is stuck does not stop the others.
+        assert!(send(b"6") && send(b"7"));
+        while rx1.try_recv().is_ok() {}
+        assert!(send(b"8") && send(b"9") && send(b"a") && !send(b"b"));
     }
 
     #[tokio::test]
@@ -5764,10 +6258,9 @@ name = "c1"
 
     #[test]
     fn a_log_worker_sends_split_logs_in_parts() {
-        let mut cfg = HallowConfig::default();
-        cfg.logs.enabled = false;
-        cfg.pipelines = toml::from_str(
-            r#"enabled = true
+        let cfg = HallowConfig::from_toml_str(
+            r#"[pipelines]
+            enabled = true
             routes = [{ name = "r", filter = "true", pipeline = "p" }]
             pipelines = [{ name = "p", steps = [{ type = "unwind", field = "body", target = "n" }] }]"#,
         )
@@ -5777,31 +6270,103 @@ name = "c1"
         for _ in 0..4 {
             enc.push_record(b"s", 1, 9, b"INFO", body.as_bytes(), &[]);
         }
-        let batch = LogShardBatch {
-            payload: enc.finish().unwrap().0,
-            _permit: Arc::new(Semaphore::new(1)).try_acquire_owned().unwrap(),
-        };
-        let mut tx_ctx = LogShardTransformCtx::new(LiveTransformSnapshot::build(&cfg).unwrap());
-        let folder = Mutex::new(DrainLogFolder::new(&cfg.logs));
-        let mut framer = LogBatchFramer::new(512);
+        let logs = enc.finish().unwrap().0;
+        let mut tx_ctx =
+            LogShardTransformCtx::new(LiveTransformSnapshot::build(&cfg, None).unwrap());
+        let mut batches = LogBatches::new(512);
         let metrics = RuntimeMetrics::with_shards(1);
         let (mut next, mut parts) = (Some(0), Vec::new());
         while let Some(done) = next {
-            let mut out = Vec::new();
             next = process_log_shard_batch(
-                &batch,
+                &logs,
                 done,
-                1,
-                &folder,
-                &mut framer,
+                &mut None,
+                &mut batches,
                 &mut tx_ctx,
-                &mut out,
                 &metrics,
             );
-            out.extend(framer.take_batch());
-            parts.push(out.iter().map(|(_, logs)| logs).sum::<usize>());
+            batches.finish();
+            parts.push(batches.ready.drain(..).map(|b| b.count).sum::<usize>());
         }
         assert_eq!(parts, [80, 80, 0]);
+    }
+
+    #[test]
+    fn rules_look_into_an_object_and_leave_it_as_it_is() {
+        let cfg = HallowConfig::from_toml_str(
+            r#"[pii]
+            enabled = true
+            [pipelines]
+            enabled = true
+            routes = [
+                { name = "ann", filter = 'user.name == "ann" && user.ids.first >= 7', pipeline = "p" },
+            ]
+            pipelines = [{ name = "p", steps = [{ type = "set", field = "seen", value = "yes" }] }]"#,
+        )
+        .unwrap();
+        let sent = |user: &str| {
+            let mut record = Vec::new();
+            let (mut pair, mut any) = (Vec::new(), Vec::new());
+            append_len_field(1, b"user", &mut pair);
+            append_json_as_any(user.as_bytes(), &mut any);
+            append_len_field(2, &any, &mut pair);
+            append_len_field(6, &pair, &mut record);
+            record
+        };
+        let users = [
+            r#"{"name":"ann","ids":{"first":7},"tags":["a","b"],"ratio":0.5,"new":false}"#,
+            r#"{"name":"bob","ids":{"first":7}}"#,
+            r#"{"name":"ann","mail":"ann@example.com","ids":{"first":8}}"#,
+        ];
+        let mut enc = crate::sources::OtlpLogBatchEncoder::new("test");
+        for user in users {
+            enc.push_direct(
+                &crate::direct_path::DirectLogRecord {
+                    timestamp_ns: 1,
+                    severity_number: 9,
+                    severity_text: b"INFO",
+                    service_name: b"shop",
+                    body: b"paid",
+                },
+                &LogFields {
+                    record: &sent(user),
+                    ..LogFields::default()
+                },
+            );
+        }
+        let logs = enc.finish().unwrap().0;
+        let mut tx_ctx =
+            LogShardTransformCtx::new(LiveTransformSnapshot::build(&cfg, None).unwrap());
+        let mut batches = LogBatches::new(512);
+        let metrics = RuntimeMetrics::with_shards(1);
+        process_log_shard_batch(&logs, 0, &mut None, &mut batches, &mut tx_ctx, &metrics);
+        batches.finish();
+        let mut got = Vec::new();
+        scan_export_logs_request(&batches.ready[0].logs, |log| {
+            let mut fields = String::new();
+            LogFields::of(&log).for_each_of_source(|name, value| {
+                let mut json = Vec::new();
+                value.push_json(&mut json);
+                let (name, json) = (
+                    String::from_utf8_lossy(name),
+                    String::from_utf8_lossy(&json),
+                );
+                let _ = write!(fields, "{name}={json} ");
+            });
+            got.push(fields);
+        })
+        .unwrap();
+        assert_eq!(
+            got,
+            [
+                format!("user={} seen=\"yes\" ", users[0]),
+                format!("user={} ", users[1]),
+                format!(
+                    "user={} seen=\"yes\" ",
+                    users[2].replace("ann@example.com", "[REDACTED:EMAIL]")
+                ),
+            ]
+        );
     }
 
     #[test]
@@ -5872,46 +6437,14 @@ name = "c1"
 
         let mut cfg = HallowConfig::default();
         cfg.pii.enabled = true;
-        cfg.logs.enabled = false;
-        let pii = Arc::new(crate::pii::PiiFirewall::compile(&cfg.pii).unwrap());
-        let lookups = Arc::new(crate::lookup::LookupRegistry::default());
-        let pipelines = Arc::new(crate::pipeline::PipelineEngine::compile(&cfg.pipelines).unwrap());
-        let metric_transforms = Arc::new(
-            crate::metric_transforms::MetricTransformEngine::compile(&cfg.metric_transforms)
-                .unwrap(),
-        );
-        let snap = Arc::new(LiveTransformSnapshot {
-            pii,
-            lookups,
-            pipelines,
-            metric_transforms,
-        });
+        let snap = LiveTransformSnapshot::build(&cfg, None).unwrap();
         let mut tx_ctx = LogShardTransformCtx::new(snap);
-        let folder = Mutex::new(DrainLogFolder::new(&cfg.logs));
-        let mut framer = LogBatchFramer::new(1024);
-        let mut out = Vec::new();
+        let mut batches = LogBatches::new(1024);
         let metrics = RuntimeMetrics::with_shards(1);
-        let sem = Arc::new(Semaphore::new(1024));
-        let permit = sem.try_acquire_owned().unwrap();
-
-        process_log_shard_batch(
-            &LogShardBatch {
-                payload,
-                _permit: permit,
-            },
-            0,
-            1_700_000_000_000_000_000,
-            &folder,
-            &mut framer,
-            &mut tx_ctx,
-            &mut out,
-            &metrics,
-        );
-        if let Some(rem) = framer.take_batch() {
-            out.push(rem);
-        }
-        assert_eq!(out.len(), 1);
-        let wire_out = &out[0].0;
+        process_log_shard_batch(&payload, 0, &mut None, &mut batches, &mut tx_ctx, &metrics);
+        batches.finish();
+        assert_eq!(batches.ready.len(), 1);
+        let wire_out = &batches.ready[0].logs;
         let mut found_pod = false;
         let mut found_ns = false;
         let mut saw_raw_email = false;
@@ -6016,11 +6549,6 @@ name = "c1"
             }
         });
 
-        // Reserve a free ephemeral port for Hallow's Splunk HEC HTTP source.
-        let hec_probe = TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let hec_port = hec_probe.local_addr().unwrap().port();
-        drop(hec_probe);
-
         let dir = std::env::temp_dir().join(format!(
             "hallow-srv-wal-block-{}",
             crate::sources::unix_now_ns()
@@ -6031,10 +6559,9 @@ name = "c1"
         cfg.ingress.grpc_addr = "127.0.0.1:0".parse().unwrap();
         cfg.ingress.http_addr = "127.0.0.1:0".parse().unwrap();
         cfg.ingress.admin_addr = "127.0.0.1:0".parse().unwrap();
-        cfg.logs.enabled = false;
         cfg.hot_export.enabled = false;
         cfg.sources.http.enabled = true;
-        cfg.sources.http.addr = format!("127.0.0.1:{hec_port}");
+        cfg.sources.http.addr = "127.0.0.1:0".to_owned();
         cfg.sources.http.splunk_hec_token = "tok".to_owned();
         cfg.destinations.enabled = true;
         cfg.destinations.destinations.push(DestinationConfig {
@@ -6058,14 +6585,16 @@ name = "c1"
 
         let server = start(cfg).await.unwrap();
         let http_addr = server.http_addr;
+        let hec_port = server.source_addrs.http_intake.unwrap().port();
         let client =
             crate::tls::build_http_client(&crate::config::ClientTlsConfig::default(), false)
                 .unwrap();
 
         let mut accepted_seqs = std::collections::BTreeSet::new();
         let mut got_503 = 0usize;
-        let pad = "Z".repeat(7_500);
+        let pad = crate::destinations::noise(0, 7_500);
         for seq in 1..=20usize {
+            let pad = crate::destinations::noise(seq, 7_500);
             let body = format!("{{\"event\":\"seq_id={seq} {pad}\",\"sourcetype\":\"test\"}}");
             let req = Request::builder()
                 .method(Method::POST)
@@ -6212,15 +6741,14 @@ name = "c1"
         let _ = std::fs::remove_dir_all(&dir);
         let wal_dir = dir.join("wal").display().to_string();
 
-        let make_cfg = |hec_port: u16| {
+        let make_cfg = || {
             let mut cfg = HallowConfig::default();
             cfg.ingress.grpc_addr = "127.0.0.1:0".parse().unwrap();
             cfg.ingress.http_addr = "127.0.0.1:0".parse().unwrap();
             cfg.ingress.admin_addr = "127.0.0.1:0".parse().unwrap();
-            cfg.logs.enabled = false;
             cfg.hot_export.enabled = false;
             cfg.sources.http.enabled = true;
-            cfg.sources.http.addr = format!("127.0.0.1:{hec_port}");
+            cfg.sources.http.addr = "127.0.0.1:0".to_owned();
             cfg.sources.http.splunk_hec_token = "tok".to_owned();
             cfg.destinations.enabled = true;
             cfg.destinations.destinations.push(DestinationConfig {
@@ -6244,11 +6772,8 @@ name = "c1"
             cfg
         };
 
-        let hec_probe = TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let hec_port = hec_probe.local_addr().unwrap().port();
-        drop(hec_probe);
-
-        let server1 = start(make_cfg(hec_port)).await.unwrap();
+        let server1 = start(make_cfg()).await.unwrap();
+        let hec_port = server1.source_addrs.http_intake.unwrap().port();
         let client =
             crate::tls::build_http_client(&crate::config::ClientTlsConfig::default(), false)
                 .unwrap();
@@ -6258,8 +6783,8 @@ name = "c1"
         // still in flight in log_tasks / rx / pending_wal_spill when WAL hits 64 KiB!
         let mut accepted_seqs = std::collections::BTreeSet::new();
         let mut got_503 = 0usize;
-        let pad = "R".repeat(7_500);
         for seq in 1..=25usize {
+            let pad = crate::destinations::noise(seq, 7_500);
             let body = format!("{{\"event\":\"seq_id={seq} {pad}\",\"sourcetype\":\"test\"}}");
             let req = Request::builder()
                 .method(Method::POST)
@@ -6293,10 +6818,7 @@ name = "c1"
             .expect("graceful shutdown with full WAL must not deadlock");
 
         // Restart a brand-new RunningServer on the same wal_dir, then bring sink back UP!
-        let hec_probe2 = TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let hec_port2 = hec_probe2.local_addr().unwrap().port();
-        drop(hec_probe2);
-        let server2 = start(make_cfg(hec_port2)).await.unwrap();
+        let server2 = start(make_cfg()).await.unwrap();
 
         sink_up.store(true, Ordering::Relaxed);
         let deadline = Instant::now() + Duration::from_secs(6);

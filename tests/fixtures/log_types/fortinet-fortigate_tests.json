@@ -1,0 +1,230 @@
+{
+  "id": "fortinet-fortigate",
+  "upstream_repo": "surya-koritala/Hallow",
+  "upstream_commit": "",
+  "upstream_path": "",
+  "license": "Apache-2.0",
+  "tests": [
+    {
+      "expected_custom": {
+        "action": "close",
+        "app": "Microsoft.Portal",
+        "appact": "detected",
+        "appcat": "Collaboration",
+        "appid": 41469,
+        "applist": "default",
+        "apprisk": "elevated",
+        "countapp": 1,
+        "date": "2016-08-18",
+        "devid": "FGT60D4614044725",
+        "devname": "branch-fw",
+        "dstcountry": "United States",
+        "dstintf": "wan1",
+        "duration": 61,
+        "level": "notice",
+        "logid": "0000000013",
+        "network": {
+          "client": {
+            "ip": "192.0.2.160",
+            "port": 58436
+          },
+          "destination": {
+            "ip": "198.51.100.254",
+            "port": 443
+          }
+        },
+        "policyid": 10,
+        "poluuid": "52cb59e8-a672-51e4-caa9-bab04c998d3a",
+        "proto": 6,
+        "rcvdbyte": 4632,
+        "rcvdpkt": 9,
+        "sentbyte": 2190,
+        "sentpkt": 10,
+        "service": "HTTPS",
+        "sessionid": 713111,
+        "srccountry": "Reserved",
+        "srcintf": "internal3",
+        "subtype": "forward",
+        "time": "12:15:35",
+        "trandisp": "snat",
+        "transip": "203.0.113.126",
+        "transport": 50806,
+        "type": "traffic",
+        "utmaction": "allow",
+        "vd": "root"
+      },
+      "expected_message": "Aug 18 12:15:35 192.0.2.1 date=2016-08-18 time=12:15:35 devname=branch-fw devid=FGT60D4614044725 logid=0000000013 type=traffic subtype=forward level=notice vd=root srcip=192.0.2.160 srcport=58436 srcintf=\"internal3\" dstip=198.51.100.254 dstport=443 dstintf=\"wan1\" poluuid=52cb59e8-a672-51e4-caa9-bab04c998d3a sessionid=713111 proto=6 action=close policyid=10 dstcountry=\"United States\" srccountry=\"Reserved\" trandisp=snat transip=203.0.113.126 transport=50806 service=\"HTTPS\" appid=41469 app=\"Microsoft.Portal\" appcat=\"Collaboration\" apprisk=elevated applist=\"default\" appact=detected duration=61 sentbyte=2190 rcvdbyte=4632 sentpkt=10 rcvdpkt=9 utmaction=allow countapp=1",
+      "expected_status": "notice",
+      "expected_timestamp": 1,
+      "sample": "Aug 18 12:15:35 192.0.2.1 date=2016-08-18 time=12:15:35 devname=branch-fw devid=FGT60D4614044725 logid=0000000013 type=traffic subtype=forward level=notice vd=root srcip=192.0.2.160 srcport=58436 srcintf=\"internal3\" dstip=198.51.100.254 dstport=443 dstintf=\"wan1\" poluuid=52cb59e8-a672-51e4-caa9-bab04c998d3a sessionid=713111 proto=6 action=close policyid=10 dstcountry=\"United States\" srccountry=\"Reserved\" trandisp=snat transip=203.0.113.126 transport=50806 service=\"HTTPS\" appid=41469 app=\"Microsoft.Portal\" appcat=\"Collaboration\" apprisk=elevated applist=\"default\" appact=detected duration=61 sentbyte=2190 rcvdbyte=4632 sentpkt=10 rcvdpkt=9 utmaction=allow countapp=1"
+    },
+    {
+      "expected_custom": {
+        "action": "close",
+        "app": "HTTP.BROWSER_Firefox",
+        "appcat": "Web.Client",
+        "appid": 34050,
+        "apprisk": "elevated",
+        "date": "2025-05-10",
+        "devid": "FG100ETK18001234",
+        "devname": "hq-fw1",
+        "dstcountry": "Canada",
+        "dstintf": "port11",
+        "dstintfrole": "undefined",
+        "duration": 116,
+        "eventtime": 1746873467369913239,
+        "level": "notice",
+        "logid": "0000000013",
+        "network": {
+          "client": {
+            "ip": "192.0.2.11",
+            "port": 58012
+          },
+          "destination": {
+            "ip": "203.0.113.55",
+            "port": 80
+          }
+        },
+        "policyid": 1,
+        "policytype": "policy",
+        "proto": 6,
+        "rcvdbyte": 1224,
+        "rcvdpkt": 16,
+        "sentbyte": 1188,
+        "sentpkt": 17,
+        "service": "HTTP",
+        "sessionid": 105048,
+        "srccountry": "Reserved",
+        "srcintf": "port12",
+        "srcintfrole": "undefined",
+        "srcname": "pc12",
+        "srcuuid": "48420c8a-5c88-51e9-0424-a37f9e74621e",
+        "subtype": "forward",
+        "time": "11:37:47",
+        "trandisp": "snat",
+        "type": "traffic",
+        "tz": "-0700",
+        "usr": {
+          "name": "alice"
+        },
+        "utmaction": "allow",
+        "vd": "vdom1"
+      },
+      "expected_message": "date=2025-05-10 time=11:37:47 devname=\"hq-fw1\" devid=\"FG100ETK18001234\" eventtime=1746873467369913239 tz=\"-0700\" logid=\"0000000013\" type=\"traffic\" subtype=\"forward\" level=\"notice\" vd=\"vdom1\" srcip=192.0.2.11 srcname=\"pc12\" srcport=58012 srcintf=\"port12\" srcintfrole=\"undefined\" dstip=203.0.113.55 dstport=80 dstintf=\"port11\" dstintfrole=\"undefined\" srcuuid=\"48420c8a-5c88-51e9-0424-a37f9e74621e\" sessionid=105048 proto=6 action=\"close\" policyid=1 policytype=\"policy\" service=\"HTTP\" dstcountry=\"Canada\" srccountry=\"Reserved\" trandisp=\"snat\" user=\"alice\" appid=34050 app=\"HTTP.BROWSER_Firefox\" appcat=\"Web.Client\" apprisk=\"elevated\" duration=116 sentbyte=1188 rcvdbyte=1224 sentpkt=17 rcvdpkt=16 utmaction=\"allow\"",
+      "expected_status": "notice",
+      "expected_timestamp": 1746873467369913239,
+      "sample": "date=2025-05-10 time=11:37:47 devname=\"hq-fw1\" devid=\"FG100ETK18001234\" eventtime=1746873467369913239 tz=\"-0700\" logid=\"0000000013\" type=\"traffic\" subtype=\"forward\" level=\"notice\" vd=\"vdom1\" srcip=192.0.2.11 srcname=\"pc12\" srcport=58012 srcintf=\"port12\" srcintfrole=\"undefined\" dstip=203.0.113.55 dstport=80 dstintf=\"port11\" dstintfrole=\"undefined\" srcuuid=\"48420c8a-5c88-51e9-0424-a37f9e74621e\" sessionid=105048 proto=6 action=\"close\" policyid=1 policytype=\"policy\" service=\"HTTP\" dstcountry=\"Canada\" srccountry=\"Reserved\" trandisp=\"snat\" user=\"alice\" appid=34050 app=\"HTTP.BROWSER_Firefox\" appcat=\"Web.Client\" apprisk=\"elevated\" duration=116 sentbyte=1188 rcvdbyte=1224 sentpkt=17 rcvdpkt=16 utmaction=\"allow\""
+    },
+    {
+      "expected_custom": {
+        "action": "reset",
+        "attack": "Eicar.Virus.Test.File",
+        "attackid": 29844,
+        "date": "2025-05-10",
+        "devid": "FG100ETK18001234",
+        "devname": "hq-fw1",
+        "direction": "incoming",
+        "dstintf": "port11",
+        "dstintfrole": "undefined",
+        "eventtime": 1746873856183806579,
+        "eventtype": "signature",
+        "hostname": "example.com",
+        "incidentserialno": 877326946,
+        "level": "alert",
+        "logid": "0419016384",
+        "msg": "file_transfer: Eicar.Virus.Test.File,",
+        "network": {
+          "client": {
+            "ip": "192.0.2.11",
+            "port": 44362
+          },
+          "destination": {
+            "ip": "203.0.113.55",
+            "port": 80
+          }
+        },
+        "policyid": 1,
+        "profile": "block-critical-ips",
+        "proto": 6,
+        "ref": "http://www.fortinet.com/ids/VID29844",
+        "service": "HTTP",
+        "sessionid": 901,
+        "severity": "info",
+        "srccountry": "Reserved",
+        "srcintf": "port12",
+        "srcintfrole": "undefined",
+        "subtype": "ips",
+        "time": "11:44:16",
+        "type": "utm",
+        "tz": "-0700",
+        "url": "/virus/eicar.com",
+        "vd": "vdom1"
+      },
+      "expected_message": "date=2025-05-10 time=11:44:16 devname=\"hq-fw1\" devid=\"FG100ETK18001234\" eventtime=1746873856183806579 tz=\"-0700\" logid=\"0419016384\" type=\"utm\" subtype=\"ips\" eventtype=\"signature\" level=\"alert\" vd=\"vdom1\" severity=\"info\" srcip=192.0.2.11 srccountry=\"Reserved\" dstip=203.0.113.55 srcintf=\"port12\" srcintfrole=\"undefined\" dstintf=\"port11\" dstintfrole=\"undefined\" sessionid=901 action=\"reset\" proto=6 service=\"HTTP\" policyid=1 attack=\"Eicar.Virus.Test.File\" srcport=44362 dstport=80 hostname=\"example.com\" url=\"/virus/eicar.com\" direction=\"incoming\" attackid=29844 profile=\"block-critical-ips\" ref=\"http://www.fortinet.com/ids/VID29844\" incidentserialno=877326946 msg=\"file_transfer: Eicar.Virus.Test.File,\"",
+      "expected_status": "alert",
+      "expected_timestamp": 1746873856183806579,
+      "sample": "date=2025-05-10 time=11:44:16 devname=\"hq-fw1\" devid=\"FG100ETK18001234\" eventtime=1746873856183806579 tz=\"-0700\" logid=\"0419016384\" type=\"utm\" subtype=\"ips\" eventtype=\"signature\" level=\"alert\" vd=\"vdom1\" severity=\"info\" srcip=192.0.2.11 srccountry=\"Reserved\" dstip=203.0.113.55 srcintf=\"port12\" srcintfrole=\"undefined\" dstintf=\"port11\" dstintfrole=\"undefined\" sessionid=901 action=\"reset\" proto=6 service=\"HTTP\" policyid=1 attack=\"Eicar.Virus.Test.File\" srcport=44362 dstport=80 hostname=\"example.com\" url=\"/virus/eicar.com\" direction=\"incoming\" attackid=29844 profile=\"block-critical-ips\" ref=\"http://www.fortinet.com/ids/VID29844\" incidentserialno=877326946 msg=\"file_transfer: Eicar.Virus.Test.File,\""
+    },
+    {
+      "expected_custom": {
+        "date": "2016-08-28",
+        "devid": "FGT60D4614044725",
+        "devname": "branch-fw",
+        "interface": "internal5",
+        "level": "information",
+        "logdesc": "DHCP statistics",
+        "logid": "0100026003",
+        "msg": "DHCP statistics",
+        "subtype": "system",
+        "time": "23:58:20",
+        "total": 6,
+        "type": "event",
+        "used": 0,
+        "vd": "root"
+      },
+      "expected_message": "Aug 28 23:58:20 192.0.2.1 date=2016-08-28 time=23:58:20 devname=branch-fw devid=FGT60D4614044725 logid=0100026003 type=event subtype=system level=information vd=\"root\" logdesc=\"DHCP statistics\" interface=\"internal5\" total=6 used=0 msg=\"DHCP statistics\"",
+      "expected_status": "info",
+      "expected_timestamp": 1,
+      "sample": "Aug 28 23:58:20 192.0.2.1 date=2016-08-28 time=23:58:20 devname=branch-fw devid=FGT60D4614044725 logid=0100026003 type=event subtype=system level=information vd=\"root\" logdesc=\"DHCP statistics\" interface=\"internal5\" total=6 used=0 msg=\"DHCP statistics\""
+    },
+    {
+      "expected_custom": {
+        "action": "login",
+        "date": "2025-05-11",
+        "devid": "FG100ETK18001234",
+        "devname": "hq-fw1",
+        "eventtime": 1746975737,
+        "level": "information",
+        "logdesc": "Admin login successful",
+        "logid": "0100032001",
+        "method": "https",
+        "msg": "Administrator admin logged in successfully from https(192.0.2.50)",
+        "network": {
+          "client": {
+            "ip": "192.0.2.50"
+          },
+          "destination": {
+            "ip": "192.0.2.1"
+          }
+        },
+        "profile": "super_admin",
+        "reason": "none",
+        "sn": "1746975737",
+        "status": "success",
+        "subtype": "system",
+        "time": "08:02:17",
+        "type": "event",
+        "tz": "+0000",
+        "ui": "https(192.0.2.50)",
+        "usr": {
+          "name": "admin"
+        },
+        "vd": "root"
+      },
+      "expected_message": "<189>date=2025-05-11 time=08:02:17 devname=\"hq-fw1\" devid=\"FG100ETK18001234\" eventtime=1746975737 tz=\"+0000\" logid=\"0100032001\" type=\"event\" subtype=\"system\" level=\"information\" vd=\"root\" logdesc=\"Admin login successful\" sn=\"1746975737\" user=\"admin\" ui=\"https(192.0.2.50)\" method=\"https\" srcip=192.0.2.50 dstip=192.0.2.1 action=\"login\" status=\"success\" reason=\"none\" profile=\"super_admin\" msg=\"Administrator admin logged in successfully from https(192.0.2.50)\"",
+      "expected_status": "info",
+      "expected_timestamp": 1746975737,
+      "sample": "<189>date=2025-05-11 time=08:02:17 devname=\"hq-fw1\" devid=\"FG100ETK18001234\" eventtime=1746975737 tz=\"+0000\" logid=\"0100032001\" type=\"event\" subtype=\"system\" level=\"information\" vd=\"root\" logdesc=\"Admin login successful\" sn=\"1746975737\" user=\"admin\" ui=\"https(192.0.2.50)\" method=\"https\" srcip=192.0.2.50 dstip=192.0.2.1 action=\"login\" status=\"success\" reason=\"none\" profile=\"super_admin\" msg=\"Administrator admin logged in successfully from https(192.0.2.50)\""
+    }
+  ]
+}

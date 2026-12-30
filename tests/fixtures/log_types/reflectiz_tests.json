@@ -1,0 +1,25 @@
+{
+  "id": "reflectiz",
+  "upstream_repo": "DataDog/integrations-extras",
+  "upstream_commit": "567afe854d24e7e1b79396ea1e57af3170fa5645",
+  "upstream_path": "reflectiz/assets/logs/reflectiz_tests.yaml",
+  "license": "BSD-3-Clause",
+  "tests": [
+    {
+      "sample": "{\n    \"ddsource\":\"reflectiz\",\n    \"ddtags\":\"reflectiz.site:test,reflectiz.scan:test,reflectiz.scan.number:1\",\n    \"message\":\"Scan Data Sent to Datadog\",\n    \"service\":\"reflectiz.v1.scan\",\n    \"timestamp\": 1737876493000\n}",
+      "expected_custom": {
+        "ddsource": "reflectiz",
+        "ddtags": "reflectiz.site:test,reflectiz.scan:test,reflectiz.scan.number:1",
+        "service": "reflectiz.v1.scan",
+        "timestamp": 1737876493000
+      },
+      "expected_message": "Scan Data Sent to Datadog",
+      "expected_status": null,
+      "expected_service": null,
+      "expected_timestamp": null,
+      "expected_tags": [
+        "source:LOGS_SOURCE"
+      ]
+    }
+  ]
+}

@@ -10,6 +10,7 @@
 //! concurrent fixed-buffer receive tasks per core. On macOS and default Linux builds,
 //! identical framing and telemetry semantics execute on standard Tokio sockets.
 
+use crate::control::handover;
 use serde::Deserialize;
 use socket2::{Domain, Protocol, Socket, Type};
 use std::fmt::{self, Write as _};
@@ -2246,6 +2247,10 @@ fn bind_udp_socket(
     reuse_port: bool,
     nonblocking: bool,
 ) -> io::Result<std::net::UdpSocket> {
+    if let Some(open) = handover::port(addr, Type::DGRAM) {
+        open.set_nonblocking(nonblocking)?;
+        return Ok(open.into());
+    }
     let sock = Socket::new(Domain::for_address(addr), Type::DGRAM, Some(Protocol::UDP))?;
     sock.set_reuse_address(true)?;
     #[cfg(unix)]
@@ -2269,6 +2274,10 @@ fn bind_tcp_listener(
     reuse_port: bool,
     nonblocking: bool,
 ) -> io::Result<std::net::TcpListener> {
+    if let Some(open) = handover::port(addr, Type::STREAM) {
+        open.set_nonblocking(nonblocking)?;
+        return Ok(open.into());
+    }
     let sock = Socket::new(Domain::for_address(addr), Type::STREAM, Some(Protocol::TCP))?;
     sock.set_reuse_address(true)?;
     #[cfg(unix)]

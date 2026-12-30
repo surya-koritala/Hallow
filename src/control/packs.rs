@@ -2,7 +2,7 @@
 //!
 //! Provides 8 curated, production-grade Hallow configuration packs covering cloud audit,
 //! network flow, HTTP access, Kubernetes, identity/OCSF, firewall, PCI/HIPAA/SOC2 PII
-//! compliance, and OpenTelemetry noise folding. Each pack ships validated TOML policy
+//! compliance, and OpenTelemetry noise. Each pack ships validated TOML policy
 //! alongside RFC-safe sample events so operators can preview exact drop, byte-reduction,
 //! `PII`-masking, and annual cost-savings metrics before deploying to a worker group.
 
@@ -18,22 +18,15 @@ const DEFAULT_DAILY_GB: f64 = 1000.0;
 const AWS_CLOUDTRAIL_TOML: &str = r#"[pii]
 enabled = true
 default_action = "mask"
-detect_ssn = false
-detect_credit_card = false
 detect_email = true
-detect_jwt = false
 detect_aws_key = true
-detect_gcp_key = false
-detect_github_token = false
-detect_ipv4 = false
-detect_phone = false
 
 [pipelines]
 enabled = true
 
 [[pipelines.routes]]
 name = "cloudtrail-security-trim"
-filter = "true"
+filter = 'body contains "eventSource" && body contains "eventName"'
 pipeline = "cloudtrail_optimize"
 output = "siem_ocsf"
 
@@ -56,7 +49,7 @@ enabled = true
 
 [[pipelines.routes]]
 name = "vpc-flow-optimize"
-filter = "true"
+filter = 'body contains "srcaddr=" && body contains "dstaddr="'
 pipeline = "vpc_flow_trim"
 output = "network_lake"
 
@@ -76,24 +69,32 @@ steps = [
 const NGINX_ENVOY_ACCESS_TOML: &str = r#"[pii]
 enabled = true
 default_action = "mask"
-detect_ssn = false
-detect_credit_card = false
 detect_email = true
 detect_jwt = true
-detect_aws_key = false
-detect_gcp_key = false
-detect_github_token = false
 detect_ipv4 = true
-detect_phone = false
 
 [pipelines]
 enabled = true
 
 [[pipelines.routes]]
+name = "http-access-text"
+filter = 'body contains " HTTP/" && !(body starts_with "{")'
+pipeline = "access_text"
+output = "observability_hot"
+
+[[pipelines.routes]]
 name = "http-access-trim"
-filter = "true"
+filter = 'body contains "path" && body contains "status"'
 pipeline = "access_optimize"
 output = "observability_hot"
+
+[[pipelines.pipelines]]
+name = "access_text"
+steps = [
+  { type = "regex_extract", pattern = '^\S+ \S+ \S+ \[[^\]]*\] "(\S+) ([^ "]+)[^"]*" (\d{3})', fields = ["method", "path", "status"] },
+  { type = "filter", expr = '!(path == "/healthz" || path == "/readyz" || path == "/metrics" || path == "/nginx_status" || ((status == "200" || status == "304") && (path starts_with "/static/" || path starts_with "/assets/")))', drop_on_false = true },
+  { type = "redact_pii" }
+]
 
 [[pipelines.pipelines]]
 name = "access_optimize"
@@ -110,13 +111,8 @@ const K8S_CONTAINER_LOGS_TOML: &str = r#"[pii]
 enabled = true
 default_action = "mask"
 detect_ssn = true
-detect_credit_card = false
 detect_email = true
 detect_jwt = true
-detect_aws_key = false
-detect_gcp_key = false
-detect_github_token = false
-detect_ipv4 = false
 detect_phone = true
 
 [pipelines]
@@ -124,7 +120,7 @@ enabled = true
 
 [[pipelines.routes]]
 name = "k8s-pod-logs-trim"
-filter = "true"
+filter = 'body contains "kubernetes"'
 pipeline = "k8s_optimize"
 output = "logs_hot"
 
@@ -142,22 +138,15 @@ steps = [
 const OKTA_OCSF_AUDIT_TOML: &str = r#"[pii]
 enabled = true
 default_action = "mask"
-detect_ssn = false
-detect_credit_card = false
 detect_email = true
 detect_jwt = true
-detect_aws_key = false
-detect_gcp_key = false
-detect_github_token = false
-detect_ipv4 = false
-detect_phone = false
 
 [pipelines]
 enabled = true
 
 [[pipelines.routes]]
 name = "okta-audit-to-ocsf"
-filter = "true"
+filter = 'body contains "eventType" && body contains "actor"'
 pipeline = "okta_ocsf"
 output = "siem_ocsf"
 
@@ -178,14 +167,7 @@ steps = [
 const PALO_ALTO_FIREWALL_TOML: &str = r#"[pii]
 enabled = true
 default_action = "mask"
-detect_ssn = false
-detect_credit_card = false
 detect_email = true
-detect_jwt = false
-detect_aws_key = false
-detect_gcp_key = false
-detect_github_token = false
-detect_ipv4 = false
 detect_phone = true
 
 [pipelines]
@@ -193,7 +175,7 @@ enabled = true
 
 [[pipelines.routes]]
 name = "panos-firewall-trim"
-filter = "true"
+filter = 'body contains ",TRAFFIC," || body contains ",THREAT,"'
 pipeline = "panos_optimize"
 output = "security_siem"
 
@@ -238,11 +220,8 @@ steps = [
 "#;
 
 const OTEL_NOISE_CUT_TOML: &str = r#"[logs]
-enabled = true
-max_templates = 4096
-fold_window = "5s"
-similarity_threshold = 0.5
-passthrough_severity_min = 13
+always_send_severity = 13
+quiet_after = "10m"
 
 [pii]
 enabled = true
@@ -251,11 +230,6 @@ detect_ssn = true
 detect_credit_card = true
 detect_email = true
 detect_jwt = true
-detect_aws_key = false
-detect_gcp_key = false
-detect_github_token = false
-detect_ipv4 = false
-detect_phone = false
 
 [pipelines]
 enabled = true
@@ -268,9 +242,9 @@ output = "hot_alerts"
 
 [[pipelines.routes]]
 name = "trim-debug-chatter"
-filter = "true"
+filter = 'severity < 13'
 pipeline = "trim_chatter"
-output = "folded_logs"
+output = "routine_logs"
 
 [[pipelines.pipelines]]
 name = "preserve_alerts"
@@ -281,7 +255,7 @@ steps = [
 [[pipelines.pipelines]]
 name = "trim_chatter"
 steps = [
-  { type = "filter", expr = 'severity >= 9 && !(body contains "heartbeat" || body contains "healthcheck" || body contains "DEBUG")', drop_on_false = true },
+  { type = "filter", expr = '(severity == 0 || severity >= 9) && !(body contains "heartbeat" || body contains "healthcheck" || body contains "DEBUG")', drop_on_false = true },
   { type = "drop_fields", fields = ["thread.id", "code.lineno", "process.pid", "telemetry.sdk.version"] },
   { type = "redact_pii" }
 ]
@@ -294,7 +268,7 @@ const K8S_CONTAINER_TAGS: &[&str] = &["kubernetes", "k8s", "pods", "containers",
 const OKTA_OCSF_TAGS: &[&str] = &["okta", "identity", "ocsf", "mfa", "siem"];
 const PALO_ALTO_TAGS: &[&str] = &["palo-alto", "firewall", "pan-os", "syslog", "siem"];
 const PCI_HIPAA_TAGS: &[&str] = &["pci", "hipaa", "soc2", "pii", "compliance"];
-const OTEL_NOISE_TAGS: &[&str] = &["otel", "otlp", "drain", "folding", "noise-cut"];
+const OTEL_NOISE_TAGS: &[&str] = &["otel", "otlp", "noise-cut"];
 
 /// Embedded telemetry solution pack bundling declarative policy `TOML` and sample events.
 #[derive(Debug, Clone)]
@@ -307,6 +281,8 @@ pub struct TelemetryPack {
     /// Size cut measured on this pack's own `sample_events`; a test keeps it true.
     pub est_volume_cut_pct: u8,
     pub tags: &'static [&'static str],
+    /// The rules run on every log, and not only on the ones they recognize.
+    pub for_all_logs: bool,
     pub config_toml: &'static str,
     pub sample_events: Vec<PreviewInputEvent>,
 }
@@ -363,13 +339,14 @@ pub fn preview_pack_json(id: &str, cost_per_gb: f64, daily_gb: f64) -> Result<St
     };
     let req = PreviewRequest {
         config_toml: pack.config_toml.to_owned(),
+        group: None,
         events: pack.sample_events,
         use_captured: false,
         cost_per_gb_usd,
         daily_gb: daily_volume_gb,
         iterations: 1,
     };
-    PreviewEngine::run(&req, None).map(|report| report.to_json())
+    PreviewEngine::run(&req).map(|report| report.to_json())
 }
 
 fn write_pack_json(out: &mut String, pack: &TelemetryPack) {
@@ -394,7 +371,11 @@ fn write_pack_json(out: &mut String, pack: &TelemetryPack) {
         }
         push_json_str(out, tag);
     }
-    out.push_str("],\"config_toml\":");
+    let _ = write!(
+        out,
+        "],\"for_all_logs\":{},\"config_toml\":",
+        pack.for_all_logs
+    );
     push_json_str(out, pack.config_toml);
     out.push_str(",\"sample_events\":[");
     for (i, ev) in pack.sample_events.iter().enumerate() {
@@ -455,6 +436,7 @@ fn aws_cloudtrail_pack() -> TelemetryPack {
         summary: "Removes read-only Describe, List and Get calls. Keeps sign-ins and changes, in the OCSF format. Hides emails and AWS keys.",
         est_volume_cut_pct: 64,
         tags: AWS_CLOUDTRAIL_TAGS,
+        for_all_logs: false,
         config_toml: AWS_CLOUDTRAIL_TOML,
         sample_events: vec![
             sample_ev(
@@ -498,6 +480,7 @@ fn aws_vpc_flow_pack() -> TelemetryPack {
         summary: "Removes small accepted connections inside your network. Keeps rejected connections and large transfers.",
         est_volume_cut_pct: 34,
         tags: AWS_VPC_FLOW_TAGS,
+        for_all_logs: false,
         config_toml: AWS_VPC_FLOW_TOML,
         sample_events: vec![
             sample_ev(
@@ -539,8 +522,9 @@ fn nginx_envoy_access_pack() -> TelemetryPack {
         category: "network",
         icon: "nginx",
         summary: "Removes health checks, metrics calls and fast static files. Keeps errors and slow requests. Hides emails, IP addresses and login tokens.",
-        est_volume_cut_pct: 62,
+        est_volume_cut_pct: 59,
         tags: NGINX_ENVOY_TAGS,
+        for_all_logs: false,
         config_toml: NGINX_ENVOY_ACCESS_TOML,
         sample_events: vec![
             sample_ev(
@@ -551,10 +535,10 @@ fn nginx_envoy_access_pack() -> TelemetryPack {
                 &[],
             ),
             sample_ev(
-                "envoy-edge",
+                "nginx",
                 9,
                 1,
-                r#"{"method":"GET","path":"/metrics","status":200,"duration_ms":14,"user_agent":"Prometheus/2.52","upstream_cluster":"metrics_admin"}"#,
+                r#"10.0.4.7 - - [29/Dec/2026:14:02:11 +0000] "GET /metrics HTTP/1.1" 200 5120 "-" "Prometheus/2.52""#,
                 &[],
             ),
             sample_ev(
@@ -584,6 +568,7 @@ fn k8s_container_logs_pack() -> TelemetryPack {
         summary: "Removes health probes and TRACE lines, and trims container IDs and hashes. Hides emails, phone numbers and US Social Security numbers.",
         est_volume_cut_pct: 60,
         tags: K8S_CONTAINER_TAGS,
+        for_all_logs: false,
         config_toml: K8S_CONTAINER_LOGS_TOML,
         sample_events: vec![
             sample_ev(
@@ -627,6 +612,7 @@ fn okta_ocsf_audit_pack() -> TelemetryPack {
         summary: "Removes session refreshes and token checks. Keeps sign-ins, MFA and admin changes, in the OCSF format. Hides emails.",
         est_volume_cut_pct: 26,
         tags: OKTA_OCSF_TAGS,
+        for_all_logs: false,
         config_toml: OKTA_OCSF_AUDIT_TOML,
         sample_events: vec![
             sample_ev(
@@ -670,6 +656,7 @@ fn palo_alto_firewall_pack() -> TelemetryPack {
         summary: "Removes allowed traffic. Keeps threats and blocked connections, in the OCSF format. Hides emails and phone numbers.",
         est_volume_cut_pct: 16,
         tags: PALO_ALTO_TAGS,
+        for_all_logs: false,
         config_toml: PALO_ALTO_FIREWALL_TOML,
         sample_events: vec![
             sample_ev(
@@ -713,6 +700,7 @@ fn pci_hipaa_pii_pack() -> TelemetryPack {
         summary: "Hides emails, card numbers, US Social Security numbers, phone numbers, IP addresses, login tokens and cloud keys. Removes no logs.",
         est_volume_cut_pct: 10,
         tags: PCI_HIPAA_TAGS,
+        for_all_logs: true,
         config_toml: PCI_HIPAA_PII_TOML,
         sample_events: vec![
             sample_ev(
@@ -753,9 +741,10 @@ fn otel_noise_cut_pack() -> TelemetryPack {
         name: "OpenTelemetry logs",
         category: "observability",
         icon: "otlp",
-        summary: "Removes DEBUG lines and heartbeats, and groups repeated logs. Keeps every warning and error. Hides emails, card numbers and login tokens.",
+        summary: "Removes DEBUG lines and heartbeats. Keeps every warning and error. Hides emails, card numbers and login tokens.",
         est_volume_cut_pct: 50,
         tags: OTEL_NOISE_TAGS,
+        for_all_logs: true,
         config_toml: OTEL_NOISE_CUT_TOML,
         sample_events: vec![
             sample_ev(
@@ -956,6 +945,37 @@ mod tests {
         let nginx = preview_pack_json("nginx-envoy-access", 2.50, 1000.0).unwrap();
         assert_eq!(json_u64_field(&nginx, "events_dropped"), 3);
         assert!(json_u64_field(&nginx, "pii_redactions_total") >= 2);
+        // The text that NGINX and Apache write by default.
+        let line = |path: &str, status| PreviewInputEvent {
+            body: format!(
+                r#"198.51.100.42 - ann [29/Dec/2026:14:02:11 +0000] "GET {path} HTTP/2.0" {status} 512 "-" "Mozilla/5.0""#
+            ),
+            ..Default::default()
+        };
+        let access = PreviewEngine::run(&PreviewRequest {
+            config_toml: NGINX_ENVOY_ACCESS_TOML.to_owned(),
+            events: vec![
+                line("/healthz", 200),
+                line("/static/app.js", 200),
+                line("/static/app.js", 404),
+                line("/cart?path=1&status=2", 502),
+            ],
+            ..Default::default()
+        })
+        .unwrap();
+        let dropped: Vec<bool> = access.diffs.iter().map(|log| log.dropped).collect();
+        assert_eq!(dropped, [true, true, false, false]);
+        let cart = &access.diffs[3];
+        assert!(
+            cart.after_body.starts_with("[REDACTED:IP] - ann ["),
+            "{}",
+            cart.after_body
+        );
+        assert!(cart.after_body.ends_with(" 502 512 \"-\" \"Mozilla/5.0\""));
+        assert!(
+            cart.after_fields
+                .contains(&("status".to_owned(), "502".to_owned()))
+        );
 
         let k8s = preview_pack_json("k8s-container-logs", 2.50, 1000.0).unwrap();
         assert_eq!(json_u64_field(&k8s, "events_dropped"), 2);

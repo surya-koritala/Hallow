@@ -1,0 +1,39 @@
+{
+  "id": "oke",
+  "upstream_repo": "DataDog/integrations-core",
+  "upstream_commit": "2627b93a14969f0006156d0c58514ed9950f6bb8",
+  "upstream_path": "oke/assets/logs/oke_tests.yaml",
+  "license": "BSD-3-Clause",
+  "tests": [
+    {
+      "sample": "{\n  \"oracle\" : {\n    \"compartmentid\" : \"ocid1.tenancy.oc1..aaaaaaaakyknye4jnwyh6rbcugpp4kh6iqzi7ir7pmguufdn5h7n5mnwlcoq\",\n    \"ingestedtime\" : \"2025-01-15T20:15:18.722Z\",\n    \"loggroupid\" : \"ocid1.loggroup.oc1.iad.amaaaaaaehwejaiaht4xndklpulceh344esjzb7mgggagfzxoe3plkn3wl3q\",\n    \"tenantid\" : \"ocid1.tenancy.oc1..aaaaaaaakyknye4jnwyh6rbcugpp4kh6iqzi7ir7pmguufdn5h7n5mnwlcoq\",\n    \"logid\" : \"ocid1.log.oc1.iad.amaaaaaaehwejaiattclycqwek5jxzh7dcrt453nxmu2wunyq6c3xvttszya\"\n  },\n  \"data\" : {\n    \"msg\" : \"Update 3 nodes status took 1.361817186s.\",\n    \"level\" : \"info\",\n    \"source\" : \"node_controller.go:271\"\n  },\n  \"service\" : \"oci\",\n  \"source\" : \"cloud-controller-manager\",\n  \"type\" : \"com.oraclecloud.kubernetes.cluster.controlplane\",\n  \"ddsource\" : \"oci.kubernetes\",\n  \"timestamp\" : \"2025-01-15T20:14:15.482Z\"\n}",
+      "expected_custom": {
+        "data": {
+          "level": "info",
+          "source": "node_controller.go:271"
+        },
+        "ddsource": "oci.kubernetes",
+        "oci": {
+          "compartment_ocid": "ocid1.tenancy.oc1..aaaaaaaakyknye4jnwyh6rbcugpp4kh6iqzi7ir7pmguufdn5h7n5mnwlcoq",
+          "log_group_id": "ocid1.loggroup.oc1.iad.amaaaaaaehwejaiaht4xndklpulceh344esjzb7mgggagfzxoe3plkn3wl3q",
+          "log_id": "ocid1.log.oc1.iad.amaaaaaaehwejaiattclycqwek5jxzh7dcrt453nxmu2wunyq6c3xvttszya",
+          "tenancy_ocid": "ocid1.tenancy.oc1..aaaaaaaakyknye4jnwyh6rbcugpp4kh6iqzi7ir7pmguufdn5h7n5mnwlcoq"
+        },
+        "oracle": {
+          "ingestedtime": "2025-01-15T20:15:18.722Z"
+        },
+        "service": "oci",
+        "source": "cloud-controller-manager",
+        "timestamp": "2025-01-15T20:14:15.482Z",
+        "type": "com.oraclecloud.kubernetes.cluster.controlplane"
+      },
+      "expected_message": "Update 3 nodes status took 1.361817186s.",
+      "expected_status": "info",
+      "expected_service": "oci",
+      "expected_timestamp": 1736972055482,
+      "expected_tags": [
+        "source:LOGS_SOURCE"
+      ]
+    }
+  ]
+}

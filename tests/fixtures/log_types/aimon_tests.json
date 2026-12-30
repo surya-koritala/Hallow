@@ -1,0 +1,61 @@
+{
+  "id": "aimon",
+  "upstream_repo": "DataDog/integrations-extras",
+  "upstream_commit": "567afe854d24e7e1b79396ea1e57af3170fa5645",
+  "upstream_path": "aimon/assets/logs/aimon_tests.yaml",
+  "license": "BSD-3-Clause",
+  "tests": [
+    {
+      "sample": "{\n  \"id\" : \"AwAAAZge5-Y4M7kiLQAAABhBWmdlNS1tTkFBQ2gyR2F0TDlPYWNBQUEAAAAkZjE5ODFlZTctZTYzOC00MmE2LTk2MWQtZjg3MWI1ZDY2YjRjAAAAAA\",\n  \"content\" : {\n    \"service\" : \"aimon\",\n    \"attributes\" : {\n      \"output\" : \"Contextual and general-knowledge Hallucination scores computed at the token, phrase, and sentence levels.\",\n      \"request\" : \"Contextual and general-knowledge Hallucination scores computed at the token, phrase, and sentence levels.\",\n      \"company_id\" : \"ea58e3af-cb9c-4571-83fb-40b8c9d7803e\",\n      \"service\" : \"aimon\",\n      \"safety_metrics\" : {\n        \"toxicity\" : 0,\n        \"pii\" : 0.9964,\n        \"prompt_injection\" : 0.9924,\n        \"cbrn\" : 0.9983,\n        \"sql_prevention\" : 0.9994,\n        \"jailbreak\" : 0.9797,\n        \"unsafe_stereotypes\" : 0.9978,\n        \"personal_harm\" : 0.9981,\n        \"code_detection\" : 0.9975\n      },\n      \"version\" : 0,\n      \"application_id\" : 889,\n      \"output_quality\" : {\n        \"conciseness\" : 0.9,\n        \"context_classification\" : 0.4378,\n        \"groundedness\" : 1,\n        \"hallucination\" : 0.0322265625,\n        \"instruction_adherence\" : 1,\n        \"output_relevance\" : 1,\n        \"completeness\" : 0.875\n      },\n      \"status\" : \"info\",\n      \"timestamp\" : 1752865171000\n    },\n    \"message\" : \"Response Evaluation\",\n    \"timestamp\" : \"2025-07-18T18:59:31Z\",\n    \"tags\" : [ \"source:aimon\", \"datadog.submission_auth:api_key\" ]\n  }\n}",
+      "expected_custom": {
+        "content": {
+          "attributes": {
+            "application_id": 889,
+            "company_id": "ea58e3af-cb9c-4571-83fb-40b8c9d7803e",
+            "output": "Contextual and general-knowledge Hallucination scores computed at the token, phrase, and sentence levels.",
+            "output_quality": {
+              "completeness": 0.875,
+              "conciseness": 0.9,
+              "context_classification": 0.4378,
+              "groundedness": 1,
+              "hallucination": 0.0322265625,
+              "instruction_adherence": 1,
+              "output_relevance": 1
+            },
+            "request": "Contextual and general-knowledge Hallucination scores computed at the token, phrase, and sentence levels.",
+            "safety_metrics": {
+              "cbrn": 0.9983,
+              "code_detection": 0.9975,
+              "jailbreak": 0.9797,
+              "personal_harm": 0.9981,
+              "pii": 0.9964,
+              "prompt_injection": 0.9924,
+              "sql_prevention": 0.9994,
+              "toxicity": 0,
+              "unsafe_stereotypes": 0.9978
+            },
+            "service": "aimon",
+            "status": "info",
+            "timestamp": 1752865171000,
+            "version": 0
+          },
+          "message": "Response Evaluation",
+          "service": "aimon",
+          "tags": [
+            "source:aimon",
+            "datadog.submission_auth:api_key"
+          ],
+          "timestamp": "2025-07-18T18:59:31Z"
+        },
+        "id": "AwAAAZge5-Y4M7kiLQAAABhBWmdlNS1tTkFBQ2gyR2F0TDlPYWNBQUEAAAAkZjE5ODFlZTctZTYzOC00MmE2LTk2MWQtZjg3MWI1ZDY2YjRjAAAAAA"
+      },
+      "expected_message": "{\n  \"id\" : \"AwAAAZge5-Y4M7kiLQAAABhBWmdlNS1tTkFBQ2gyR2F0TDlPYWNBQUEAAAAkZjE5ODFlZTctZTYzOC00MmE2LTk2MWQtZjg3MWI1ZDY2YjRjAAAAAA\",\n  \"content\" : {\n    \"service\" : \"aimon\",\n    \"attributes\" : {\n      \"output\" : \"Contextual and general-knowledge Hallucination scores computed at the token, phrase, and sentence levels.\",\n      \"request\" : \"Contextual and general-knowledge Hallucination scores computed at the token, phrase, and sentence levels.\",\n      \"company_id\" : \"ea58e3af-cb9c-4571-83fb-40b8c9d7803e\",\n      \"service\" : \"aimon\",\n      \"safety_metrics\" : {\n        \"toxicity\" : 0,\n        \"pii\" : 0.9964,\n        \"prompt_injection\" : 0.9924,\n        \"cbrn\" : 0.9983,\n        \"sql_prevention\" : 0.9994,\n        \"jailbreak\" : 0.9797,\n        \"unsafe_stereotypes\" : 0.9978,\n        \"personal_harm\" : 0.9981,\n        \"code_detection\" : 0.9975\n      },\n      \"version\" : 0,\n      \"application_id\" : 889,\n      \"output_quality\" : {\n        \"conciseness\" : 0.9,\n        \"context_classification\" : 0.4378,\n        \"groundedness\" : 1,\n        \"hallucination\" : 0.0322265625,\n        \"instruction_adherence\" : 1,\n        \"output_relevance\" : 1,\n        \"completeness\" : 0.875\n      },\n      \"status\" : \"info\",\n      \"timestamp\" : 1752865171000\n    },\n    \"message\" : \"Response Evaluation\",\n    \"timestamp\" : \"2025-07-18T18:59:31Z\",\n    \"tags\" : [ \"source:aimon\", \"datadog.submission_auth:api_key\" ]\n  }\n}",
+      "expected_status": null,
+      "expected_service": null,
+      "expected_timestamp": 1,
+      "expected_tags": [
+        "source:LOGS_SOURCE"
+      ]
+    }
+  ]
+}

@@ -1,0 +1,16 @@
+{{- if .Values.leader.enabled }}
+Open the console:
+
+  kubectl -n {{ .Release.Namespace }} port-forward svc/{{ include "hallow.leaderFullname" . }} {{ .Values.leader.service.port }}
+  {{ ternary "https" "http" .Values.leader.tls.enabled }}://localhost:{{ .Values.leader.service.port }}
+{{ if not .Values.leader.existingSecret }}
+Sign in with the name admin. This prints the password:
+
+  kubectl -n {{ .Release.Namespace }} get secret {{ include "hallow.leaderSecret" . }} -o jsonpath='{.data.admin-password}' | base64 -d
+{{ else if not .Values.leader.adminPasswordKey }}
+Sign in with the name admin. The password is in the log of the first start:
+
+  kubectl -n {{ .Release.Namespace }} logs {{ include "hallow.leaderFullname" . }}-0
+{{ end }}
+{{- end }}
+Send logs, metrics and traces to {{ include "hallow.fullname" . }}.{{ .Release.Namespace }}:{{ .Values.service.grpcPort }} (gRPC) or :{{ .Values.service.httpPort }} (HTTP).

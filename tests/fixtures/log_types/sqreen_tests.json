@@ -1,0 +1,106 @@
+{
+  "id": "sqreen",
+  "upstream_repo": "DataDog/integrations-extras",
+  "upstream_commit": "567afe854d24e7e1b79396ea1e57af3170fa5645",
+  "upstream_path": "sqreen/assets/logs/sqreen_tests.yaml",
+  "license": "BSD-3-Clause",
+  "tests": [
+    {
+      "sample": "{\n  \"sqreen\" : {\n    \"event_version\" : \"1.0.0\",\n    \"detected_at\" : \"2021-05-03T18:31:26.143450Z\",\n    \"payload\" : {\n      \"sdk_event_name\" : \"security.invalid_app_token\"\n    },\n    \"context\" : {\n      \"actor\" : {\n        \"ip\" : {\n          \"geo\" : {\n            \"country_code\" : \"IRL\",\n            \"city\" : \"Dublin\",\n            \"latitude\" : 53.3382,\n            \"longitude\" : -6.2591\n          },\n          \"metadata\" : {\n            \"proxy\" : false,\n            \"private\" : false,\n            \"unspecified\" : false,\n            \"reserved\" : false,\n            \"vpn\" : false,\n            \"tor\" : false,\n            \"global\" : true,\n            \"datacenter\" : {\n              \"name\" : \"Amazon AWS\",\n              \"url\" : \"https://aws.amazon.com/\"\n            },\n            \"network_type\" : \"public\",\n            \"version\" : 4,\n            \"multicast\" : false,\n            \"loopback\" : false\n          },\n          \"address\" : \"108.128.146.105\"\n        }\n      },\n      \"service\" : {\n        \"sqreen_id\" : \"574571ad63b3d20014eddbfe\",\n        \"name\" : \"BackEnd for agents\",\n        \"env\" : \"production\"\n      },\n      \"http\" : {\n        \"request\" : {\n          \"path\" : \"/sqreen/v1/app-login\",\n          \"remote_ip\" : \"127.0.0.1\",\n          \"scheme\" : \"https\",\n          \"port\" : 5000,\n          \"host\" : \"back.sqreen.com\",\n          \"verb\" : \"POST\",\n          \"remote_port\" : 43572,\n          \"user_agent\" : \"sqreen-ruby/1.20.3\"\n        },\n        \"response\" : {\n          \"blocked\" : false,\n          \"status\" : 401\n        }\n      }\n    },\n    \"event_name\" : \"sq.dd0.custom_event\",\n    \"signal_id\" : \"sig_bbd37971192d532714542452f30d9438\"\n  },\n  \"evt\" : {\n    \"name\" : \"sq.dd0.custom_event\"\n  },\n  \"hostname\" : \"back.sqreen.com\",\n  \"service\" : \"BackEnd for agents\",\n  \"http\" : {\n    \"status_code\" : 401,\n    \"method\" : \"POST\",\n    \"useragent\" : \"sqreen-ruby/1.20.3\",\n    \"url\" : \"https://back.sqreen.com:5000/sqreen/v1/app-login\"\n  },\n  \"env\" : \"production\",\n  \"network\" : {\n    \"client\" : {\n      \"port\" : \"5000\",\n      \"ip\" : \"108.128.146.105\"\n    }\n  }\n}",
+      "expected_custom": {
+        "env": "production",
+        "evt": {
+          "name": "sq.dd0.custom_event"
+        },
+        "hostname": "back.sqreen.com",
+        "http": {
+          "method": "POST",
+          "status_code": 401,
+          "url": "https://back.sqreen.com:5000/sqreen/v1/app-login",
+          "url_details": {
+            "host": "back.sqreen.com",
+            "path": "/sqreen/v1/app-login",
+            "port": 5000,
+            "scheme": "https"
+          },
+          "useragent": "sqreen-ruby/1.20.3"
+        },
+        "network": {
+          "client": {
+            "geoip": {},
+            "ip": "108.128.146.105",
+            "port": "5000"
+          }
+        },
+        "service": "BackEnd for agents",
+        "sqreen": {
+          "context": {
+            "actor": {
+              "ip": {
+                "address": "108.128.146.105",
+                "geo": {
+                  "city": "Dublin",
+                  "country_code": "IRL",
+                  "latitude": 53.3382,
+                  "longitude": -6.2591
+                },
+                "metadata": {
+                  "datacenter": {
+                    "name": "Amazon AWS",
+                    "url": "https://aws.amazon.com/"
+                  },
+                  "global": true,
+                  "loopback": false,
+                  "multicast": false,
+                  "network_type": "public",
+                  "private": false,
+                  "proxy": false,
+                  "reserved": false,
+                  "tor": false,
+                  "unspecified": false,
+                  "version": 4,
+                  "vpn": false
+                }
+              }
+            },
+            "http": {
+              "request": {
+                "host": "back.sqreen.com",
+                "path": "/sqreen/v1/app-login",
+                "port": 5000,
+                "remote_ip": "127.0.0.1",
+                "remote_port": 43572,
+                "scheme": "https",
+                "user_agent": "sqreen-ruby/1.20.3",
+                "verb": "POST"
+              },
+              "response": {
+                "blocked": false,
+                "status": 401
+              }
+            },
+            "service": {
+              "env": "production",
+              "name": "BackEnd for agents",
+              "sqreen_id": "574571ad63b3d20014eddbfe"
+            }
+          },
+          "detected_at": "2021-05-03T18:31:26.143450Z",
+          "event_name": "sq.dd0.custom_event",
+          "event_version": "1.0.0",
+          "payload": {
+            "sdk_event_name": "security.invalid_app_token"
+          },
+          "signal_id": "sig_bbd37971192d532714542452f30d9438"
+        }
+      },
+      "expected_message": "{\n  \"sqreen\" : {\n    \"event_version\" : \"1.0.0\",\n    \"detected_at\" : \"2021-05-03T18:31:26.143450Z\",\n    \"payload\" : {\n      \"sdk_event_name\" : \"security.invalid_app_token\"\n    },\n    \"context\" : {\n      \"actor\" : {\n        \"ip\" : {\n          \"geo\" : {\n            \"country_code\" : \"IRL\",\n            \"city\" : \"Dublin\",\n            \"latitude\" : 53.3382,\n            \"longitude\" : -6.2591\n          },\n          \"metadata\" : {\n            \"proxy\" : false,\n            \"private\" : false,\n            \"unspecified\" : false,\n            \"reserved\" : false,\n            \"vpn\" : false,\n            \"tor\" : false,\n            \"global\" : true,\n            \"datacenter\" : {\n              \"name\" : \"Amazon AWS\",\n              \"url\" : \"https://aws.amazon.com/\"\n            },\n            \"network_type\" : \"public\",\n            \"version\" : 4,\n            \"multicast\" : false,\n            \"loopback\" : false\n          },\n          \"address\" : \"108.128.146.105\"\n        }\n      },\n      \"service\" : {\n        \"sqreen_id\" : \"574571ad63b3d20014eddbfe\",\n        \"name\" : \"BackEnd for agents\",\n        \"env\" : \"production\"\n      },\n      \"http\" : {\n        \"request\" : {\n          \"path\" : \"/sqreen/v1/app-login\",\n          \"remote_ip\" : \"127.0.0.1\",\n          \"scheme\" : \"https\",\n          \"port\" : 5000,\n          \"host\" : \"back.sqreen.com\",\n          \"verb\" : \"POST\",\n          \"remote_port\" : 43572,\n          \"user_agent\" : \"sqreen-ruby/1.20.3\"\n        },\n        \"response\" : {\n          \"blocked\" : false,\n          \"status\" : 401\n        }\n      }\n    },\n    \"event_name\" : \"sq.dd0.custom_event\",\n    \"signal_id\" : \"sig_bbd37971192d532714542452f30d9438\"\n  },\n  \"evt\" : {\n    \"name\" : \"sq.dd0.custom_event\"\n  },\n  \"hostname\" : \"back.sqreen.com\",\n  \"service\" : \"BackEnd for agents\",\n  \"http\" : {\n    \"status_code\" : 401,\n    \"method\" : \"POST\",\n    \"useragent\" : \"sqreen-ruby/1.20.3\",\n    \"url\" : \"https://back.sqreen.com:5000/sqreen/v1/app-login\"\n  },\n  \"env\" : \"production\",\n  \"network\" : {\n    \"client\" : {\n      \"port\" : \"5000\",\n      \"ip\" : \"108.128.146.105\"\n    }\n  }\n}",
+      "expected_status": null,
+      "expected_service": null,
+      "expected_timestamp": null,
+      "expected_tags": [
+        "source:LOGS_SOURCE"
+      ]
+    }
+  ]
+}

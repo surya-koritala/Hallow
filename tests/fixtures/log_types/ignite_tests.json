@@ -1,0 +1,28 @@
+{
+  "id": "ignite",
+  "upstream_repo": "DataDog/integrations-core",
+  "upstream_commit": "2627b93a14969f0006156d0c58514ed9950f6bb8",
+  "upstream_path": "ignite/assets/logs/ignite_tests.yaml",
+  "license": "BSD-3-Clause",
+  "tests": [
+    {
+      "sample": "[2020-04-03 07:01:55,248][INFO ][exchange-worker-#43][FileWriteAheadLogManager] Started write-ahead log manager [mode=LOG_ONLY]",
+      "expected_custom": {
+        "date": 1585897315248,
+        "level": "INFO",
+        "logger": {
+          "name": "FileWriteAheadLogManager",
+          "thread_id": 43,
+          "thread_name": "exchange-worker"
+        }
+      },
+      "expected_message": "[2020-04-03 07:01:55,248][INFO ][exchange-worker-#43][FileWriteAheadLogManager] Started write-ahead log manager [mode=LOG_ONLY]",
+      "expected_status": null,
+      "expected_service": null,
+      "expected_timestamp": null,
+      "expected_tags": [
+        "source:LOGS_SOURCE"
+      ]
+    }
+  ]
+}

@@ -104,10 +104,6 @@ async fn syslog_tcp_30s_destination_stall_resumes_with_zero_drops() {
     )
     .await;
 
-    let probe = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-    let tcp_addr = probe.local_addr().unwrap();
-    drop(probe);
-
     let mut cfg = HallowConfig::default();
     cfg.ingress.grpc_addr = "127.0.0.1:0".parse().unwrap();
     cfg.ingress.http_addr = "127.0.0.1:0".parse().unwrap();
@@ -118,11 +114,10 @@ async fn syslog_tcp_30s_destination_stall_resumes_with_zero_drops() {
     cfg.arena.enabled = false;
     cfg.hot_export.enabled = false;
     cfg.cold_tap.enabled = false;
-    cfg.logs.enabled = false;
     cfg.sources.syslog = SyslogSourceConfig {
         enabled: true,
         udp_addr: String::new(),
-        tcp_addr: tcp_addr.to_string(),
+        tcp_addr: "127.0.0.1:0".to_owned(),
         batch_max_records: 8,
         flush_interval_ms: 20,
         ..Default::default()
@@ -154,6 +149,7 @@ async fn syslog_tcp_30s_destination_stall_resumes_with_zero_drops() {
     };
 
     let srv = server::start(cfg).await.unwrap();
+    let tcp_addr = srv.source_addrs.syslog_tcp.unwrap();
     let source_metrics = Arc::clone(&srv.source_metrics);
 
     // Wait for TCP listener readiness.

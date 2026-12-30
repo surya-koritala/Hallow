@@ -24,9 +24,33 @@ pub fn serve_ui_asset(path: &str) -> Option<(&'static str, &'static [u8])> {
     }
 }
 
+/// The scripts written inside the page, as sources for its content security policy.
+pub fn inline_script_hashes() -> String {
+    let page = String::from_utf8_lossy(INDEX_HTML);
+    let mut out = String::new();
+    for rest in page.split("<script>").skip(1) {
+        if let Some((script, _)) = rest.split_once("</script>") {
+            let hash = ring::digest::digest(&ring::digest::SHA256, script.as_bytes());
+            out.push_str(" 'sha256-");
+            out.push_str(&crate::kafka_auth::base64_encode(hash.as_ref()));
+            out.push('\'');
+        }
+    }
+    out
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_page_may_run_only_its_own_scripts() {
+        let page = std::str::from_utf8(INDEX_HTML).unwrap();
+        let inline = page.matches("<script>").count();
+        assert_eq!(inline_script_hashes().matches("'sha256-").count(), inline);
+        assert_eq!(page.matches("<script").count(), inline + 1);
+        assert!(!page.contains("onclick") && !page.contains("javascript:"));
+    }
 
     #[test]
     fn ui_assets_serves_embedded_solidjs_bundle_and_rejects_unknown() {

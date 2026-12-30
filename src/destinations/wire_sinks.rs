@@ -16,9 +16,12 @@
 //!    commit payload registering written lake files without embedding `iceberg-rust`.
 
 use crate::destinations::answers::NotTaken;
+use crate::destinations::http_sinks::resolve_log_template;
+use crate::destinations::shape::{SPLUNK_SOURCE, SPLUNK_SOURCETYPE, logs_for};
+use crate::destinations::stores::Stores;
 use crate::destinations::{
-    DestinationConfig, DestinationKind, ExtractedLog, compress_outbound, crc32c, extract_otlp_logs,
-    push_json_str,
+    DestinationConfig, DestinationKind, ExtractedLog, compress_outbound, crc32c, extract_messages,
+    extract_otlp_logs, push_json_str,
 };
 use crate::kafka::{Access, Failure, Producer};
 use crate::sources::extra_protocols::{NatsPublisher, NatsServer, validate_nats_token};
@@ -54,23 +57,11 @@ pub(crate) struct WireSent {
     pub(crate) not_taken: NotTaken,
 }
 
-impl From<WireSent> for WireDeliverOutcome {
-    fn from(sent: WireSent) -> Self {
-        if sent.not_taken.count() > 0 {
-            return Self::Failed(sent.not_taken.reason);
-        }
-        Self::Delivered {
-            events: sent.events,
-            bytes: sent.bytes,
-        }
-    }
-}
-
 // ============================================================================
 // 1. Native Pure-Rust Kafka / Redpanda Producer (RecordBatch v2 + CRC-32C)
 // ============================================================================
 
-trait WireIo: AsyncRead + AsyncWrite + Unpin + Send {}
+pub(super) trait WireIo: AsyncRead + AsyncWrite + Unpin + Send {}
 impl<T: AsyncRead + AsyncWrite + Unpin + Send> WireIo for T {}
 
 fn write_zigzag_varint(val: i64, out: &mut Vec<u8>) {
@@ -231,9 +222,13 @@ pub fn split_nats_logs_within_cap(
     (chunks, too_large)
 }
 
-async fn connect_wire_tcp(cfg: &DestinationConfig, addr: &str) -> std::io::Result<Box<dyn WireIo>> {
+pub(super) async fn connect_wire_tcp(
+    cfg: &DestinationConfig,
+    addr: &str,
+) -> std::io::Result<Box<dyn WireIo>> {
     let tcp = TcpStream::connect(addr).await?;
     let _ = tcp.set_nodelay(true);
+    crate::tls::set_tcp_congestion(&tcp, &cfg.tcp_congestion);
     if cfg.tls_enabled {
         let tls_cfg = crate::tls::build_client_config(&cfg.tls)
             .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidInput, e.to_string()))?;
@@ -339,7 +334,7 @@ impl KafkaSender {
 
     /// Send the logs of a batch, which all go to one topic, via `Produce v3` (`RecordBatch v2`).
     pub(crate) async fn send(&self, cfg: &DestinationConfig, otlp_payload: &Bytes) -> WireSent {
-        let logs = extract_otlp_logs(otlp_payload);
+        let logs = extract_messages(cfg, otlp_payload);
         let mut sent = WireSent::default();
         let Some(first) = logs.first() else {
             return sent;
@@ -410,7 +405,7 @@ fn push_kafka_batches(
 }
 
 /// The topic or subject of `log`.
-fn name_for_log(template: &str, default: &str, log: &ExtractedLog) -> String {
+pub(super) fn name_for_log(template: &str, default: &str, log: &ExtractedLog) -> String {
     let template = match template.trim() {
         "" => default,
         template => template,
@@ -418,30 +413,55 @@ fn name_for_log(template: &str, default: &str, log: &ExtractedLog) -> String {
     if !crate::expr::has_template_vars(template) {
         return template.to_owned();
     }
-    crate::expr::interpolate_template(
-        template,
-        |k| match k {
-            "service" | "service.name" => Some(log.service_name.as_str()),
-            "severity" | "level" => Some(log.severity_text.as_str()),
-            _ => None,
-        },
-        default,
-    )
+    crate::expr::interpolate_template(template, |name| log.value_of(name), default)
 }
 
-/// Deliver an OTLP log batch directly to Kafka / Redpanda.
-pub async fn send_kafka_batch(cfg: &DestinationConfig, otlp_payload: &Bytes) -> WireDeliverOutcome {
-    KafkaSender::default().send(cfg, otlp_payload).await.into()
+/// The connections of a destination that is not reached with HTTP requests.
+#[derive(Default)]
+pub(crate) struct Wires {
+    kafka: KafkaSender,
+    stores: Stores,
 }
 
-/// Deliver an OTLP log batch directly to a `NATS` / `JetStream` broker (`PUB <subject>`),
-/// supporting dynamic `${service}` / `${severity}` subject interpolation.
-pub async fn send_nats_batch(cfg: &DestinationConfig, otlp_payload: &Bytes) -> WireDeliverOutcome {
-    send_nats(cfg, otlp_payload).await.into()
+impl Wires {
+    /// Send the logs of a `batch`, which all go to one topic, table or folder.
+    pub(crate) async fn send(
+        &self,
+        cfg: &DestinationConfig,
+        batch: u64,
+        otlp_payload: &Bytes,
+    ) -> WireSent {
+        let outcome = match cfg.kind {
+            DestinationKind::Kafka => return self.kafka.send(cfg, otlp_payload).await,
+            DestinationKind::Nats => return send_nats(cfg, otlp_payload).await,
+            DestinationKind::Syslog => send_syslog_batch(cfg, otlp_payload).await,
+            DestinationKind::SplunkS2s => send_splunk_s2s_batch(cfg, otlp_payload).await,
+            _ => {
+                let logs = extract_messages(cfg, otlp_payload);
+                if logs.is_empty() {
+                    return WireSent::default();
+                }
+                return self.stores.send(cfg, batch, &logs).await;
+            }
+        };
+        match outcome {
+            WireDeliverOutcome::Delivered { events, bytes } => WireSent {
+                events,
+                bytes,
+                ..WireSent::default()
+            },
+            WireDeliverOutcome::Failed(reason) => WireSent {
+                not_taken: NotTaken::all(extract_otlp_logs(otlp_payload).len(), &reason),
+                ..WireSent::default()
+            },
+        }
+    }
 }
 
-pub(crate) async fn send_nats(cfg: &DestinationConfig, otlp_payload: &Bytes) -> WireSent {
-    let logs = extract_otlp_logs(otlp_payload);
+/// Deliver logs to a `NATS` / `JetStream` broker (`PUB <subject>`), with `${service}` and
+/// `${severity}` in the subject.
+async fn send_nats(cfg: &DestinationConfig, otlp_payload: &Bytes) -> WireSent {
+    let logs = extract_messages(cfg, otlp_payload);
     let mut sent = WireSent::default();
     let Some(first) = logs.first() else {
         return sent;
@@ -501,7 +521,7 @@ async fn connect_nats_publisher(
 }
 
 /// The `brokers` of `cfg`, or its `endpoint` without any.
-fn addresses(cfg: &DestinationConfig) -> Vec<String> {
+pub(super) fn addresses(cfg: &DestinationConfig) -> Vec<String> {
     let brokers = cfg.brokers.iter().map(String::as_str);
     let mut addresses: Vec<_> = brokers.filter_map(non_empty_trimmed).collect();
     if addresses.is_empty() {
@@ -622,17 +642,30 @@ pub fn encode_splunk_s2s_stream(logs: &[ExtractedLog], index: &str) -> Vec<u8> {
     };
     for l in logs {
         let mut frame = Vec::with_capacity(160 + l.body.len());
-        frame.extend_from_slice(&5u32.to_be_bytes()); // 5 KV pairs
         #[allow(clippy::cast_precision_loss)]
         let time_s = format!("{:.3}", (l.timestamp_ns as f64) / 1_000_000_000.0);
-        let src = format!("source::{}", l.service_name);
-        for (k, v) in [
-            ("MetaData:Host", "host::hallow"),
-            ("MetaData:Source", src.as_str()),
-            ("_MetaData:Index", idx),
-            ("_time", time_s.as_str()),
-            ("_raw", l.body.as_str()),
-        ] {
+        let one_of = |names: &[&str]| {
+            let mut values = names.iter().filter_map(|name| l.value_of(name));
+            values.find(|value| !value.is_empty())
+        };
+        let host = one_of(&["host", "host.name"]);
+        let host = format!("host::{}", host.as_deref().unwrap_or("hallow"));
+        let src = one_of(&[SPLUNK_SOURCE]);
+        let src = format!("source::{}", src.as_deref().unwrap_or(&l.service_name));
+        let sourcetype = one_of(&[SPLUNK_SOURCETYPE]).map(|name| format!("sourcetype::{name}"));
+        let idx = resolve_log_template(idx, l, "main");
+        let sourcetype = sourcetype.as_deref();
+        let pairs = [
+            Some(("MetaData:Host", host.as_str())),
+            Some(("MetaData:Source", src.as_str())),
+            sourcetype.map(|name| ("MetaData:Sourcetype", name)),
+            Some(("_MetaData:Index", idx.as_str())),
+            Some(("_time", time_s.as_str())),
+            Some(("_raw", l.body.as_str())),
+        ];
+        let count = 5 + u32::from(sourcetype.is_some());
+        frame.extend_from_slice(&count.to_be_bytes());
+        for (k, v) in pairs.into_iter().flatten() {
             push_s2s_cstr(&mut frame, k);
             push_s2s_cstr(&mut frame, v);
         }
@@ -654,7 +687,7 @@ pub async fn send_splunk_s2s_batch(
     cfg: &DestinationConfig,
     otlp_payload: &Bytes,
 ) -> WireDeliverOutcome {
-    let logs = extract_otlp_logs(otlp_payload);
+    let logs = logs_for(cfg, otlp_payload);
     if logs.is_empty() {
         return WireDeliverOutcome::Delivered {
             events: 0,
@@ -882,6 +915,24 @@ mod tests {
     use tokio::io::AsyncReadExt as _;
     use tokio::net::TcpListener;
     use tokio::sync::watch;
+
+    fn outcome(sent: WireSent) -> WireDeliverOutcome {
+        if sent.not_taken.count() > 0 {
+            return WireDeliverOutcome::Failed(sent.not_taken.reason);
+        }
+        WireDeliverOutcome::Delivered {
+            events: sent.events,
+            bytes: sent.bytes,
+        }
+    }
+
+    async fn send_kafka_batch(cfg: &DestinationConfig, logs: &Bytes) -> WireDeliverOutcome {
+        outcome(KafkaSender::default().send(cfg, logs).await)
+    }
+
+    async fn send_nats_batch(cfg: &DestinationConfig, logs: &Bytes) -> WireDeliverOutcome {
+        outcome(send_nats(cfg, logs).await)
+    }
 
     #[derive(Default)]
     struct CaptureSink {

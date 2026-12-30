@@ -44,7 +44,7 @@
     },
     "logs": {
       "$ref": "#/$defs/LogsConfig",
-      "description": "Fixed-memory SIMD Drain log-template folding engine for log-storm suppression."
+      "description": "Which logs are new, for routes with only_new = true, and how logs are written."
     },
     "cluster": {
       "$ref": "#/$defs/ClusterConfig",
@@ -53,6 +53,14 @@
     "pii": {
       "$ref": "#/$defs/PiiConfig",
       "description": "Single-pass multi-pattern PII & compliance firewall supporting masking, salted SHA-256 hashing, NIST SP 800-38G FF1 format-preserving encryption, and field dropping (live-reloadable)."
+    },
+    "agents": {
+      "$ref": "#/$defs/AgentsConfig",
+      "description": "AI agent traces: send repeated prompts, messages and tool definitions once and keep every span (live-reloadable)."
+    },
+    "log_types": {
+      "$ref": "#/$defs/LogTypesConfig",
+      "description": "Find out what type of log each one is, such as nginx or PostgreSQL, and make fields of its text (live-reloadable)."
     },
     "lookups": {
       "$ref": "#/$defs/LookupsConfig",
@@ -78,6 +86,10 @@
       "$ref": "#/$defs/IoUringConfig",
       "description": "Optional Linux io_uring registered-buffer network transport settings (requires Linux builds compiled with --features io-uring)."
     },
+    "secrets": {
+      "$ref": "#/$defs/SecretsConfig",
+      "description": "Where references such as vault://secret/data/app#password are read."
+    },
     "metric_transforms": {
       "$ref": "#/$defs/MetricTransformsConfig",
       "description": "Compiled OTLP metric pipeline transforms, relabeling, and bounded tumbling-window downsampling."
@@ -98,9 +110,9 @@
       ]
     },
     "HumanDuration": {
-      "description": "Human-readable duration string with unit suffix ms, s, m, or h (e.g. \"500ms\", \"10s\", \"5m\", \"1h\").",
+      "description": "Human-readable duration string with unit suffix ms, s, m, h, or d (e.g. \"500ms\", \"10s\", \"5m\", \"1h\", \"7d\").",
       "type": "string",
-      "pattern": "^\\s*[0-9]+\\s*(ms|s|m|h)\\s*$"
+      "pattern": "^\\s*[0-9]+\\s*(ms|s|m|h|d)\\s*$"
     },
     "ServerTlsConfig": {
       "description": "Inbound TLS and optional mutual TLS (mTLS) listener settings.",
@@ -544,9 +556,9 @@
         },
         "node_id": {
           "type": "string",
-          "default": "hallow-0",
-          "pattern": "^[A-Za-z0-9._-]{1,64}$",
-          "description": "Unique node identifier embedded in Parquet filenames to prevent multi-node overwrites."
+          "default": "",
+          "pattern": "^[A-Za-z0-9._-]{0,64}$",
+          "description": "What the names of its files start with. Empty is the name of this machine. Another one has to be different on each machine."
         },
         "region": {
           "type": "string",
@@ -577,12 +589,18 @@
         "spool_dir": {
           "type": "string",
           "default": "",
-          "description": "Optional local disk spool directory for failed remote object-store (S3/GCS/Azure) Parquet uploads; replayed automatically on recovery and restart. Fails startup if it cannot be created or written. Recommended with on_backpressure='block' so object-store outages do not push back on all ingestion."
+          "description": "Optional local folder in which everything waits until the storage has it, so that a crash or an outage loses nothing. What is left there is stored after a restart. Fails startup if it cannot be created or written. Recommended with on_backpressure='block', so that an outage of the storage does not push back on all ingestion. Routes with only_new = true hold logs back only with this folder."
         },
         "spool_max_bytes": {
           "$ref": "#/$defs/ByteSize",
           "default": "1GiB",
-          "description": "Maximum local disk bytes for cold_tap.spool_dir (64KiB..=256GiB)."
+          "description": "Maximum local disk bytes for cold_tap.spool_dir (64KiB..=256GiB), and as much again for what waits there to be stored."
+        },
+        "spool_sync_mode": {
+          "type": "string",
+          "enum": ["relaxed", "fsync"],
+          "default": "relaxed",
+          "description": "With a spool_dir, what comes in is written there first. 'relaxed': nothing of it is lost if Hallow crashes. 'fsync': also if the machine does."
         },
         "zstd_level": {
           "type": "integer",
@@ -718,47 +736,59 @@
       }
     },
     "LogsConfig": {
-      "description": "Fixed-memory SIMD Drain log-storm folder configuration ([logs]).",
+      "description": "Which logs are new, for routes with only_new = true, and how logs are written ([logs]).",
       "type": "object",
       "additionalProperties": false,
       "properties": {
         "enabled": {
           "type": "boolean",
           "default": false,
-          "description": "Send only the first of similar logs in each fold_window and then how many there were."
+          "description": "Does nothing since 0.29: all logs are sent. Set only_new = true on a route instead."
+        },
+        "always_send_severity": {
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 24,
+          "default": 13,
+          "description": "Logs with at least this OTLP severity are always new (13 = warnings and errors, 17 = errors). 0 = the level does not matter."
+        },
+        "quiet_after": {
+          "$ref": "#/$defs/HumanDuration",
+          "default": "10m",
+          "description": "Logs are new again after none like them came for so long (1s..=24h)."
         },
         "max_templates": {
           "type": "integer",
           "minimum": 64,
           "maximum": 65536,
           "default": 4096,
-          "description": "Hard LRU-bounded template table cap preventing OOM under unbounded log noise."
+          "description": "So many patterns of logs are known at once. The one that did not come for the longest time makes room for the next."
         },
         "fold_window": {
           "$ref": "#/$defs/HumanDuration",
           "default": "5s",
-          "description": "Tumbling fold window duration before emitting hallow.dedup.count summaries (100ms..=300s)."
+          "description": "Does nothing since 0.29."
         },
         "similarity_threshold": {
           "type": "number",
           "minimum": 0.1,
           "maximum": 1.0,
           "default": 0.5,
-          "description": "Drain token similarity threshold for clustering messages into the same template."
+          "description": "This part of the words of two logs has to be the same before they can share a pattern."
         },
         "max_children_per_node": {
           "type": "integer",
           "minimum": 4,
           "maximum": 256,
           "default": 64,
-          "description": "Maximum leaf templates per depth-4 prefix tree bucket."
+          "description": "So many patterns may start with the same words."
         },
         "passthrough_severity_min": {
           "type": "integer",
           "minimum": 0,
           "maximum": 24,
           "default": 0,
-          "description": "Minimum OTLP severity number forwarded immediately without folding (0 folds all after 1st occurrence; 13=WARN, 17=ERROR)."
+          "description": "Does nothing since 0.29. Use always_send_severity."
         },
         "batch_max_records": {
           "type": "integer",
@@ -1044,6 +1074,123 @@
           },
           "default": [],
           "description": "Additional custom regex redaction rules compiled into the same single-pass automaton."
+        }
+      }
+    },
+    "LogTypesConfig": {
+      "description": "Log types ([log_types], live-reloadable). Logs of over 230 known types get their time, severity and fields from their text, before the rules. A log of no known type stays as it is, and so do fields that a log came with.",
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "enabled": {
+          "type": "boolean",
+          "default": false,
+          "description": "Find the type of each log and make fields of its text."
+        },
+        "allow": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          },
+          "description": "The names of the only types to look for. Empty means all."
+        },
+        "definitions_dir": {
+          "type": "string",
+          "default": "",
+          "description": "A folder on the machine with definitions of your own, one JSON file for each. One with the name of a type that comes with Hallow is used in its place."
+        },
+        "replace_body": {
+          "type": "boolean",
+          "default": false,
+          "description": "Put the message that was found in a log in place of its whole text."
+        },
+        "ocsf": {
+          "type": "boolean",
+          "default": false,
+          "description": "Also write a copy of the fields under the names of the Open Cybersecurity Schema Framework, for the types that have them."
+        }
+      }
+    },
+    "AgentsConfig": {
+      "description": "AI agent traces and logs ([agents], live-reloadable). Every call of an agent to a model has the whole conversation so far. What a service has sent before is replaced by a note with the span or log that has it. The archive gets everything.",
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "enabled": {
+          "type": "boolean",
+          "default": false,
+          "description": "Count what agents do, and send repeated prompts, messages and tool definitions once. Traces with a span of an agent or a model are then always kept, whatever [sampling] says, and logs of an agent are never folded."
+        },
+        "send_once": {
+          "type": "boolean",
+          "default": true,
+          "description": "When this is off, repeated text is only counted, and everything is sent as it came."
+        },
+        "min_bytes": {
+          "type": "integer",
+          "minimum": 128,
+          "maximum": 1048576,
+          "default": 256,
+          "description": "Anything shorter is always sent."
+        },
+        "resend_after": {
+          "$ref": "#/$defs/HumanDuration",
+          "default": "1h",
+          "description": "How long after it was sent in full something is sent in full again. Keep it shorter than your log tool keeps data."
+        },
+        "max_entries": {
+          "type": "integer",
+          "minimum": 1024,
+          "maximum": 16777216,
+          "default": 65536,
+          "description": "How many texts and message lists are remembered."
+        },
+        "loop_calls": {
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 4294967295,
+          "not": {
+            "const": 1
+          },
+          "default": 10,
+          "description": "An agent that calls a tool this often with the same input in one run is stuck, and the leader raises an alert. 0 is never."
+        },
+        "prices": {
+          "type": "array",
+          "description": "What models cost, in US dollars. The first entry that fits a model counts. A cost that is already in a span is used as it is.",
+          "items": {
+            "$ref": "#/$defs/ModelPrice"
+          }
+        }
+      }
+    },
+    "ModelPrice": {
+      "description": "What a model costs in US dollars per million tokens ([[agents.prices]]).",
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "model",
+        "input",
+        "output"
+      ],
+      "properties": {
+        "model": {
+          "type": "string",
+          "minLength": 1,
+          "description": "Name of the model as it is in the spans. * stands for any text."
+        },
+        "input": {
+          "type": "number",
+          "minimum": 0
+        },
+        "cached_input": {
+          "type": "number",
+          "minimum": 0,
+          "description": "Tokens that the provider read from its cache. Without this they cost as much as other input."
+        },
+        "output": {
+          "type": "number",
+          "minimum": 0
         }
       }
     },
@@ -1458,6 +1605,11 @@
           "type": "boolean",
           "default": true,
           "description": "Stop evaluating subsequent routes after this route matches."
+        },
+        "copy": {
+          "type": "boolean",
+          "default": false,
+          "description": "Work on a copy of the log: later routes get it as it came, also when the steps of this one change or drop it."
         }
       }
     },
@@ -1490,6 +1642,39 @@
           "type": "object",
           "additionalProperties": false,
           "required": [
+            "type",
+            "expr"
+          ],
+          "properties": {
+            "type": {
+              "const": "when"
+            },
+            "expr": {
+              "type": "string",
+              "description": "Which logs it is about. Functions work here too, such as ends_with(path, \".js\")."
+            },
+            "steps": {
+              "type": "array",
+              "items": {
+                "$ref": "#/$defs/TransformStep"
+              },
+              "default": [],
+              "description": "Steps for these logs. After them, the steps that follow this one run."
+            },
+            "otherwise": {
+              "type": "array",
+              "items": {
+                "$ref": "#/$defs/TransformStep"
+              },
+              "default": [],
+              "description": "Steps for the other logs."
+            }
+          }
+        },
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "required": [
             "type"
           ],
           "properties": {
@@ -1500,6 +1685,26 @@
               "type": "string",
               "default": "",
               "description": "Source field to parse (empty = log body)."
+            },
+            "as_log": {
+              "type": "boolean",
+              "default": false,
+              "description": "The JSON is the log: its message becomes the text, and its level, time and service those of the log."
+            },
+            "text": {
+              "type": "string",
+              "default": "",
+              "description": "With as_log: the member that is the text, if that is not the first of message, log, MESSAGE, msg and body. All others stay fields then, also @timestamp."
+            },
+            "keep_text": {
+              "type": "boolean",
+              "default": true,
+              "description": "With as_log: whether a log keeps its line as the text if the JSON has no message."
+            },
+            "into": {
+              "type": "string",
+              "default": "",
+              "description": "The fields get this name and a dot before their own, such as parsed.user for user."
             }
           }
         },
@@ -3346,6 +3551,10 @@
           "maximum": 16,
           "default": 0,
           "description": "Threads that read files at the same time. 0 = automatic: one, or up to 8 (one per core) on the direct path (logs.direct_path). Logs of one file can arrive out of order with more than one."
+        },
+        "host": {
+          "type": "string",
+          "description": "What host.name says in each log. The name of this machine if not set, and no such field if empty. Logs of pods say k8s.node.name instead, from the variable NODE_NAME."
         }
       }
     },
@@ -4074,7 +4283,12 @@
         "opensearch",
         "cloudwatch_logs",
         "gcp_logging",
-        "azure_monitor"
+        "azure_monitor",
+        "object_storage",
+        "postgres",
+        "redis",
+        "firehose",
+        "sqs"
       ],
       "default": "otlp_http",
       "description": "Native enterprise destination wire connector kind."
@@ -4100,7 +4314,7 @@
         "endpoint": {
           "type": "string",
           "default": "",
-          "description": "Target HTTP/HTTPS URL or host:port (for Kafka/NATS/Syslog/Splunk S2S)."
+          "description": "Target HTTP/HTTPS URL or host:port (for Kafka/NATS/Syslog/Splunk S2S). object_storage: s3://, gs://, az:// or file:// with a folder, which may have ${service}. postgres: postgres://user@host:5432/database. redis: redis://host:6379/0. sqs: URL of the queue."
         },
         "signals": {
           "type": "array",
@@ -4227,20 +4441,57 @@
             "",
             "json_each_row",
             "row_binary",
-            "arrow_stream"
+            "arrow_stream",
+            "json",
+            "text"
           ],
           "default": "",
-          "description": "Optional wire format override (e.g. json_each_row or native LEB128 row_binary for ClickHouse)."
+          "description": "clickhouse: json_each_row, row_binary or arrow_stream. kafka, nats, redis, sqs, firehose, object_storage, splunk_hec, loki, cloudwatch_logs: json sends all of a log, text only its text (the default of kafka, nats, splunk_hec, loki and cloudwatch_logs)."
         },
         "index": {
           "type": "string",
           "default": "hallow-logs",
-          "description": "Target index (Splunk/Elasticsearch) or routing key (PagerDuty)."
+          "description": "Target index (Splunk/Elasticsearch/OpenSearch) or routing key (PagerDuty). It can have ${service}, ${severity}, ${any.field}, ${date} and ${time:%Y.%m.%d}."
+        },
+        "source": {
+          "type": "string",
+          "description": "splunk_hec: the source of each event, its service if not set. An empty text leaves it to the token. It can have ${service}, ${severity}, ${any.field}, ${date} and ${time:%Y.%m.%d}."
+        },
+        "sourcetype": {
+          "type": "string",
+          "description": "splunk_hec: the source type of each event, hallow if not set. An empty text leaves it to the token. It can have ${service}, ${severity}, ${any.field}, ${date} and ${time:%Y.%m.%d}."
+        },
+        "names": {
+          "type": "object",
+          "additionalProperties": {
+            "type": "string"
+          },
+          "default": {},
+          "description": "For destinations that get JSON: other names for time, service, severity, severity_number, text and for any field, such as { text = \"message\", \"host.name\" = \"host\" }. An empty name leaves it out. Also for the indexed fields of splunk_hec."
+        },
+        "time_format": {
+          "type": "string",
+          "enum": [
+            "",
+            "iso",
+            "seconds",
+            "milliseconds"
+          ],
+          "default": "",
+          "description": "For destinations that get JSON: how the time is written. iso is a text like 2026-12-01T08:00:00Z. seconds and milliseconds are numbers since 1970."
+        },
+        "labels": {
+          "type": "object",
+          "additionalProperties": {
+            "type": "string"
+          },
+          "default": {},
+          "description": "loki: the labels of a log instead of service and level. A value can have ${service}, ${severity} and ${any.field}. Each different value is a stream of its own, so keep them few."
         },
         "table": {
           "type": "string",
           "default": "hallow_logs",
-          "description": "Target SQL table (ClickHouse/Snowflake/BigQuery; supports ${service}/${severity} templates)."
+          "description": "Target SQL table (ClickHouse/Postgres/Snowflake/BigQuery; supports ${service}/${severity} templates)."
         },
         "database": {
           "type": "string",
@@ -4250,7 +4501,23 @@
         "topic": {
           "type": "string",
           "default": "hallow-events",
-          "description": "Target Kafka topic, NATS subject, Kinesis stream, Pub/Sub topic, or Event Hub."
+          "description": "Target Kafka topic, NATS subject, Kinesis or Firehose stream, Redis key, Pub/Sub topic, or Event Hub."
+        },
+        "redis_type": {
+          "type": "string",
+          "enum": [
+            "",
+            "list",
+            "channel",
+            "stream"
+          ],
+          "default": "",
+          "description": "redis: what the key in topic is. list (default) adds logs at its end, channel publishes them to who listens now, stream adds an entry with the field log."
+        },
+        "storage_endpoint": {
+          "type": "string",
+          "default": "",
+          "description": "object_storage: address of a storage that speaks S3 (MinIO, R2, Ceph). Empty for AWS, Google Cloud and Azure."
         },
         "brokers": {
           "type": "array",
@@ -4282,13 +4549,23 @@
         },
         "max_queue_bytes": {
           "type": "integer",
-          "minimum": 1024,
-          "default": 33554432,
-          "description": "Hard byte cap on queued and open-batch payloads for this destination."
+          "minimum": 0,
+          "default": 0,
+          "description": "Hard byte cap on queued and open-batch payloads for this destination. 0 uses 1/64 of the memory that Hallow may use, from 32 MiB to 128 MiB."
+        },
+        "tcp_congestion": {
+          "type": "string",
+          "default": "auto",
+          "description": "How Linux spaces out what is sent. auto uses BBR when the system allows it, which keeps its speed after a lost packet. system changes nothing. Any other value is the name of an algorithm, e.g. cubic."
         },
         "attributes_field": {
           "type": "string",
-          "description": "Where the other fields of a log go (host, file, pod, trace ids, hallow.dedup.count, ...). webhook: name of a JSON member (default attributes). clickhouse: name of a Map(String, String) column that the table must have (not sent by default). splunk_hec: sent in fields and host. An empty string turns them off."
+          "description": "Where the other fields of a log go (host, file, pod, trace ids, hallow.dedup.count, ...): the name of a JSON member with all of them, or . to have them next to the text. An empty string leaves them out. webhook, elastic_bulk, opensearch and JSON messages: attributes if not set. datadog_logs, gcp_logging and splunk_hec, loki, cloudwatch_logs with format json: . if not set. splunk_hec: sent in fields and host. loki: structured_metadata keeps them with each line. clickhouse: name of a Map(String, String) column that the table must have (not sent if not set), or . if the table has a column for each field. azure_monitor, sentinel, snowflake, bigquery: name of a column that the table must have (not sent if not set). postgres: the column attributes."
+        },
+        "resource_field": {
+          "type": "string",
+          "default": "",
+          "description": "For destinations that get JSON: the name of a second object, for the fields that say where a log is from (its service, machine, container and pod, and what else the Resource of OpenTelemetry has), such as ResourceAttributes in a ClickHouse table of the OpenTelemetry Collector. With the others if not set."
         },
         "batch_max_rows": {
           "type": "integer",
@@ -4322,9 +4599,9 @@
         },
         "concurrency": {
           "type": "integer",
-          "minimum": 1,
-          "default": 8,
-          "description": "Concurrent outbound worker tasks per destination."
+          "minimum": 0,
+          "default": 0,
+          "description": "How many requests go out at a time. 0 starts with 8 and allows up to 512, as far as an eighth of the memory allows, while the destination answers slowly and keeps up. 1 keeps the order."
         },
         "max_retries": {
           "type": "integer",
@@ -4500,7 +4777,12 @@
         "match_service": {
           "type": "string",
           "default": "",
-          "description": "Optional exact or prefix (\"pay*\") service.name match."
+          "description": "Optional service.name match, with * for any text (\"pay*\"). Empty matches all services."
+        },
+        "match_output": {
+          "type": "string",
+          "default": "",
+          "description": "Only logs that a rule sends to this output (of [[pipelines.routes]]), with * for any text. Empty matches all logs."
         },
         "targets": {
           "type": "array",
@@ -4519,6 +4801,11 @@
           ],
           "default": "fanout",
           "description": "Target dispatch strategy: fanout, weighted round-robin, or ordered failover."
+        },
+        "only_new": {
+          "type": "boolean",
+          "default": false,
+          "description": "Send only logs that are new: the first of a pattern, the 10th, the 100th and so on, and all warnings and errors. All others stay in the archive. Needs [cold_tap] with a spool_dir and on_backpressure = 'block'; without it, and while the archive does not work, all logs are sent. See [logs]."
         },
         "final_route": {
           "type": "boolean",
@@ -4586,9 +4873,9 @@
         },
         "worker_id": {
           "type": "string",
-          "default": "worker-0",
-          "pattern": "^[A-Za-z0-9._-]{1,64}$",
-          "description": "Stable unique Worker identifier."
+          "default": "",
+          "pattern": "^[A-Za-z0-9._-]{0,64}$",
+          "description": "Name of this machine at the leader. Empty = HALLOW_WORKER_ID, or the name of the host."
         },
         "auth_token": {
           "type": "string",
@@ -4632,6 +4919,137 @@
         "tls": {
           "$ref": "#/$defs/ClientTlsConfig",
           "description": "Outbound TLS/mTLS credentials for Leader communication."
+        }
+      }
+    },
+    "SecretsConfig": {
+      "description": "Where secrets are read that other settings refer to ([secrets]): vault://path#key, aws-sm://name#key, aws-kms://ciphertext, k8s-secret://namespace/name/key.",
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "vault_addr": {
+          "type": "string",
+          "default": "",
+          "description": "Address of Vault or OpenBao, such as https://vault.example.com:8200. Empty = VAULT_ADDR."
+        },
+        "vault_namespace": {
+          "type": "string",
+          "default": "",
+          "description": "Vault namespace. Empty = VAULT_NAMESPACE."
+        },
+        "vault_token": {
+          "type": "string",
+          "default": "",
+          "description": "A fixed Vault token (prefer vault_token_path or a role). Without any of them VAULT_TOKEN counts."
+        },
+        "vault_token_env": {
+          "type": "string",
+          "default": "",
+          "description": "Environment variable with the Vault token."
+        },
+        "vault_token_path": {
+          "type": "string",
+          "default": "",
+          "description": "File with a Vault token that something else keeps fresh, such as the Vault agent."
+        },
+        "vault_role": {
+          "type": "string",
+          "default": "",
+          "description": "Sign in to Vault as this role with the Kubernetes service account of this pod."
+        },
+        "vault_role_id": {
+          "type": "string",
+          "default": "",
+          "description": "Sign in to Vault with an app role."
+        },
+        "vault_secret_id": {
+          "type": "string",
+          "default": "",
+          "description": "Secret ID of the app role (prefer vault_secret_id_env)."
+        },
+        "vault_secret_id_env": {
+          "type": "string",
+          "default": "",
+          "description": "Environment variable with the secret ID of the app role."
+        },
+        "vault_auth_mount": {
+          "type": "string",
+          "default": "",
+          "description": "Where the role is set up in Vault. Empty = kubernetes or approle."
+        },
+        "aws_region": {
+          "type": "string",
+          "default": "",
+          "description": "Region of AWS Secrets Manager and KMS. Empty = AWS_REGION."
+        },
+        "aws_endpoint": {
+          "type": "string",
+          "default": "",
+          "description": "Another address for AWS Secrets Manager, such as a VPC endpoint."
+        },
+        "aws_kms_endpoint": {
+          "type": "string",
+          "default": "",
+          "description": "Another address for AWS KMS, such as a VPC endpoint."
+        },
+        "aws_access_key_id": {
+          "type": "string",
+          "default": "",
+          "description": "AWS access key ID. Empty = the usual AWS places."
+        },
+        "aws_access_key_id_env": {
+          "type": "string",
+          "default": "",
+          "description": "Environment variable with the AWS access key ID."
+        },
+        "aws_secret_access_key": {
+          "type": "string",
+          "default": "",
+          "description": "AWS secret access key (prefer aws_secret_access_key_env)."
+        },
+        "aws_secret_access_key_env": {
+          "type": "string",
+          "default": "",
+          "description": "Environment variable with the AWS secret access key."
+        },
+        "aws_session_token": {
+          "type": "string",
+          "default": "",
+          "description": "AWS session token."
+        },
+        "aws_session_token_env": {
+          "type": "string",
+          "default": "",
+          "description": "Environment variable with the AWS session token."
+        },
+        "k8s_api_url": {
+          "type": "string",
+          "default": "",
+          "description": "Kubernetes API address for k8s-secret://. Empty = https://kubernetes.default.svc."
+        },
+        "k8s_token": {
+          "type": "string",
+          "default": "",
+          "description": "Kubernetes token (prefer k8s_token_path)."
+        },
+        "k8s_token_env": {
+          "type": "string",
+          "default": "",
+          "description": "Environment variable with the Kubernetes token."
+        },
+        "k8s_token_path": {
+          "type": "string",
+          "default": "",
+          "description": "File with the token of the Kubernetes service account."
+        },
+        "k8s_secret_mount_dir": {
+          "type": "string",
+          "default": "",
+          "description": "Folder with mounted Kubernetes Secrets, as folder/namespace/name/key."
+        },
+        "tls": {
+          "$ref": "#/$defs/ClientTlsConfig",
+          "description": "TLS settings for the connection to Vault, AWS or Kubernetes."
         }
       }
     },

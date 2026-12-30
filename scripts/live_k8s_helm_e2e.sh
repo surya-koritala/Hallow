@@ -695,7 +695,6 @@ worker:
   mode: "daemonset"
   controlPlane:
     workerGroup: "default"
-    workerId: "k8s-edge-ds-0"
     heartbeatIntervalMs: 500
   daemonset:
     mountHostLogs: true
@@ -848,11 +847,13 @@ podDisruptionBudget:
 
 worker:
   mode: "deployment"
+  # The leader's release made this Secret.
+  authTokenSecret: "hallow-hallow-leader"
+  authTokenKey: "machine-key"
   controlPlane:
     enabled: true
     leaderUrl: "http://hallow-hallow-leader.${K8S_NS}.svc.cluster.local:9095"
     workerGroup: "default"
-    workerId: "k8s-gw-1"
     heartbeatIntervalMs: 500
 
 resources:
@@ -1004,15 +1005,26 @@ echo "==> [7/7] Running Live HA Leader SIGKILL Chaos Failover test..."
 HEADLESS_SVC="hallow-hallow-leader-headless.${K8S_NS}.svc.cluster.local"
 LEADER0_URL="http://hallow-hallow-leader-0.${HEADLESS_SVC}:9095"
 LEADER1_URL="http://hallow-hallow-leader-1.${HEADLESS_SVC}:9095"
+# The chart made the keys. Nobody gets in without one.
+LEADER_TOKEN="$(kubectl -n "${K8S_NS}" get secret hallow-hallow-leader -o jsonpath='{.data.admin-token}' | base64 -d)"
+NO_KEY="$(kubectl -n "${K8S_NS}" exec deploy/sink -- python3 -c "
+import urllib.request, urllib.error
+try:
+    print(urllib.request.urlopen('${LEADER0_URL}/api/v1/workers', timeout=5).status)
+except urllib.error.HTTPError as e:
+    print(e.code)")"
+[[ "${NO_KEY}" == "401" ]] || { echo "FAIL: the leader answered ${NO_KEY} to a request without a key" >&2; dump_diagnostics; exit 1; }
+echo "    A request without a key is refused (401)"
 
 # Wait for 1 Active + 1 Standby and 2/2 connected fleet workers before chaos
-PRE_CHAOS_INFO="$(kubectl -n "${K8S_NS}" exec -i deploy/sink -- python3 - "${LEADER0_URL}" "${LEADER1_URL}" <<'PY'
+PRE_CHAOS_INFO="$(kubectl -n "${K8S_NS}" exec -i deploy/sink -- python3 - "${LEADER0_URL}" "${LEADER1_URL}" "${LEADER_TOKEN}" <<'PY'
 import json, sys, time, urllib.request
 
-u0, u1 = sys.argv[1], sys.argv[2]
+u0, u1, token = sys.argv[1:4]
 
 def get_json(url):
-    with urllib.request.urlopen(url, timeout=3) as r:
+    req = urllib.request.Request(url, headers={"Authorization": f"Bearer {token}"})
+    with urllib.request.urlopen(req, timeout=3) as r:
         return json.loads(r.read().decode("utf-8"))
 
 last_err = ""
@@ -1073,10 +1085,11 @@ PRE_WORKERS="$(python3 -c 'import json,sys; print(",".join(json.loads(sys.argv[1
 echo "    Pre-chaos HA state: active=${ACTIVE_POD} (epoch=${PRE_EPOCH}), standby=${STANDBY_POD}, workers=[${PRE_WORKERS}]"
 echo "    Executing SIGKILL chaos: kubectl -n ${K8S_NS} delete pod ${ACTIVE_POD} --force --grace-period=0"
 
-CHAOS_RESULT="$(python3 - "${K8S_NS}" "${ACTIVE_POD}" "${STANDBY_URL}" "${PRE_EPOCH}" <<'PY'
+CHAOS_RESULT="$(python3 - "${K8S_NS}" "${ACTIVE_POD}" "${STANDBY_URL}" "${PRE_EPOCH}" "${LEADER_TOKEN}" <<'PY'
 import json, subprocess, sys, time
 
 ns, active_pod, standby_url, pre_epoch = sys.argv[1], sys.argv[2], sys.argv[3], int(sys.argv[4])
+token = sys.argv[5]
 
 # Start in-cluster watcher FIRST so kubectl exec startup latency is excluded,
 # then fire SIGKILL delete and measure true end-to-end wall-clock ms from delete -> promotion!
@@ -1105,7 +1118,8 @@ else:
 wids = []
 while time.monotonic() - t_start < 25.0:
     try:
-        with urllib.request.urlopen(url + "/api/v1/workers", timeout=1) as r:
+        req = urllib.request.Request(url + "/api/v1/workers", headers={{"Authorization": "Bearer {token}"}})
+        with urllib.request.urlopen(req, timeout=1) as r:
             wr = json.loads(r.read().decode("utf-8"))
         ws = wr if isinstance(wr, list) else wr.get("workers", [])
         wids = sorted({{w.get("worker_id", "") for w in ws if w.get("worker_id")}})

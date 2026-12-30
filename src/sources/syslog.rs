@@ -20,7 +20,7 @@ use crate::tls::ReloadableServerTls;
 use memchr::memchr;
 use serde::Deserialize;
 use std::cell::RefCell;
-use std::future::poll_fn;
+use std::future::{Future, poll_fn};
 use std::net::SocketAddr;
 use std::ops::Range;
 use std::pin::{Pin, pin};
@@ -309,9 +309,9 @@ impl<F: FnMut(LogText<'_>)> FrameScan for MarkedScan<'_, F> {
 }
 
 /// Most bytes taken from a connection in one read.
-const READ_BYTES: usize = 256 * 1024;
+const READ_BYTES: usize = 128 * 1024;
 /// Text of a connection between two reads. Usually it is the start of one message.
-const READ_BUF_BYTES: usize = 320 * 1024;
+const READ_BUF_BYTES: usize = 160 * 1024;
 const MIN_ROOM_BYTES: usize = 16 * 1024;
 /// A connection that waits keeps this much itself instead of a whole read buffer.
 const MAX_REST_BYTES: usize = 16 * 1024;
@@ -362,6 +362,366 @@ struct ReadBuffer {
 const SPARE_READ_BUFFERS: usize = 4;
 thread_local! {
     static READ_BUFFERS: RefCell<Vec<ReadBuffer>> = const { RefCell::new(Vec::new()) };
+}
+
+/// Says that a request has its answer, or that its time is over.
+#[cfg(all(feature = "own-net", target_os = "linux"))]
+#[derive(Default)]
+struct Woken(std::sync::atomic::AtomicBool);
+
+#[cfg(all(feature = "own-net", target_os = "linux"))]
+impl std::task::Wake for Woken {
+    fn wake(self: Arc<Self>) {
+        self.0.store(true, Ordering::Release);
+    }
+}
+
+#[cfg(all(feature = "own-net", target_os = "linux"))]
+type Sending = Pin<Box<dyn Future<Output = ()> + Send>>;
+
+/// The syslog source of one thread of our own network layer, until everything is sent after a
+/// shutdown began. The threads go on, because destinations send over them until the end, but the
+/// program waits for all else to be let go.
+#[cfg(all(feature = "own-net", target_os = "linux"))]
+struct NetSource(Option<NetSyslog>);
+
+#[cfg(all(feature = "own-net", target_os = "linux"))]
+impl hnet::Handler for NetSource {
+    type Conn = FrameReader;
+
+    fn open(&mut self, from: std::net::SocketAddrV4) -> FrameReader {
+        let on = self.0.as_mut();
+        on.map_or_else(|| FrameReader::new(256), |on| on.open(from))
+    }
+
+    fn data(&mut self, conn: &mut FrameReader, data: &[u8]) {
+        if let Some(on) = &mut self.0 {
+            on.data(conn, data);
+        }
+    }
+
+    fn round(&mut self, conn: &mut FrameReader) {
+        if let Some(on) = &mut self.0 {
+            on.round(conn);
+        }
+    }
+
+    fn close(&mut self, conn: FrameReader) {
+        if let Some(on) = &mut self.0 {
+            on.close(conn);
+        }
+    }
+
+    fn stopping(&mut self) -> bool {
+        self.0.as_mut().is_none_or(NetSyslog::stopping)
+    }
+
+    fn takes_more(&mut self) -> bool {
+        let Some(on) = &mut self.0 else {
+            return false;
+        };
+        let takes_more = on.takes_more();
+        if on.is_drained {
+            let drained = Arc::clone(&on.drained);
+            self.0 = None;
+            drained.fetch_add(1, Ordering::Release);
+        }
+        takes_more
+    }
+}
+
+/// The syslog source on our own network layer. All connections of a thread share one session.
+#[cfg(all(feature = "own-net", target_os = "linux"))]
+struct NetSyslog {
+    ctx: DirectLogContext,
+    state: Arc<DirectLogState>,
+    session: Box<DirectBatchSession>,
+    ready: Vec<ReadyDirectBatch>,
+    marks: ByteMarks,
+    default_service: Arc<[u8]>,
+    max_line_bytes: usize,
+    batch_max: usize,
+    flush_dur: Duration,
+    metrics: Arc<SourceMetrics>,
+    shutdown_rx: watch::Receiver<bool>,
+    runtime: tokio::runtime::Handle,
+    /// Deliveries that wait for room at a destination.
+    waiting: Arc<AtomicUsize>,
+    /// Requests of this thread that have no answer yet.
+    sending: Vec<(Arc<Woken>, Sending)>,
+    sink: Arc<dyn SourceSink>,
+    /// For settings that the direct path cannot do.
+    standard: Option<Box<(EventTape, OtlpLogBatchEncoder)>>,
+    /// Everything is sent after a shutdown began, and how many threads are that far.
+    is_drained: bool,
+    drained: Arc<AtomicUsize>,
+    since: std::time::Instant,
+    calls: u32,
+}
+
+#[cfg(all(feature = "own-net", target_os = "linux"))]
+impl NetSyslog {
+    /// Keep text whose log is not complete.
+    fn append(&mut self, conn: &mut FrameReader, mut data: &[u8]) {
+        while !data.is_empty() {
+            conn.take_buffer();
+            let room = conn.buf.text.len() - conn.have;
+            let (now, later) = data.split_at(room.min(data.len()));
+            conn.buf.text[conn.have..conn.have + now.len()].copy_from_slice(now);
+            conn.have += now.len();
+            data = later;
+            if !data.is_empty() {
+                self.frames(conn);
+            }
+        }
+    }
+
+    /// Hand over what the standard path has, if it is `full` or in any case.
+    fn standard_batch(&mut self, only_full: bool) {
+        let Some(standard) = &mut self.standard else {
+            return;
+        };
+        if only_full && !standard.1.is_full(self.batch_max) {
+            return;
+        }
+        let Some((payload, count)) = standard.1.finish() else {
+            return;
+        };
+        let (sink, metrics) = (Arc::clone(&self.sink), Arc::clone(&self.metrics));
+        let (shutdown_rx, waiting) = (self.shutdown_rx.clone(), Arc::clone(&self.waiting));
+        waiting.fetch_add(1, Ordering::Relaxed);
+        self.runtime.spawn(async move {
+            let mut stop = StreamStop::new(&shutdown_rx);
+            send_syslog_batch_tcp(payload, count, &sink, &metrics, &mut stop).await;
+            waiting.fetch_sub(1, Ordering::Relaxed);
+        });
+    }
+
+    /// Encode the complete logs in `data`. Returns how much of it they are.
+    fn frames_in(&mut self, conn: &mut FrameReader, data: &[u8]) -> usize {
+        if !self.state.is_active() {
+            return 0;
+        }
+        let mut now_ns = 0;
+        let (session, state, ready) = (&mut self.session, &self.state, &mut self.ready);
+        let framing = &conn.framing;
+        let mut fast = 0;
+        if framing.skip == Skip::Nothing && framing.searched == 0 && session.can_fast_syslog(state)
+        {
+            fast = session.push_syslog_chunk_fast(
+                data,
+                framing.max_line_bytes,
+                &self.default_service,
+                state,
+                self.batch_max,
+                ready,
+            );
+        }
+        let data = &data[fast..];
+        let is_digit = data.first().is_some_and(u8::is_ascii_digit);
+        if fast > 0 && !is_digit && memchr(b'\n', data).is_none() {
+            if !self.ready.is_empty() {
+                let logs = self.session.take_counts(&self.state);
+                self.deliver(logs);
+            }
+            return fast;
+        }
+        self.marks.keep(0);
+        let mut marked = MarkedScan {
+            data,
+            marks: &mut self.marks,
+            on_frame: |frame: LogText<'_>| {
+                session.push_syslog_text_at(
+                    frame,
+                    &self.default_service,
+                    state,
+                    self.batch_max,
+                    &mut now_ns,
+                    ready,
+                );
+            },
+        };
+        let used = conn.framing.scan(data, 0, usize::MAX, &mut marked);
+        conn.framing.searched = 0;
+        if !self.ready.is_empty() {
+            let logs = self.session.take_counts(&self.state);
+            self.deliver(logs);
+        }
+        fast + used
+    }
+
+    fn frames(&mut self, conn: &mut FrameReader) {
+        if !self.state.is_active() {
+            let mut standard = self.standard.take().unwrap_or_else(|| {
+                let tape = EventTape::with_capacity(8 * 1024, 64, 4);
+                Box::new((tape, OtlpLogBatchEncoder::new("hallow.source.syslog")))
+            });
+            conn.frames(|frame| {
+                encode_syslog_frame(
+                    frame,
+                    &self.default_service,
+                    &mut standard.0,
+                    &mut standard.1,
+                );
+            });
+            self.standard = Some(standard);
+            return self.standard_batch(true);
+        }
+        conn.push_direct(
+            &mut self.session,
+            &self.default_service,
+            &self.state,
+            self.batch_max,
+            &mut self.ready,
+        );
+        if !self.ready.is_empty() {
+            let logs = self.session.take_counts(&self.state);
+            self.deliver(logs);
+        }
+    }
+
+    fn deliver(&mut self, logs: LogCounts) {
+        self.since = std::time::Instant::now();
+        let _runtime = self.runtime.enter();
+        let mut ready = Vec::new();
+        for batch in self.ready.drain(..) {
+            match self.state.send_at_once(batch) {
+                Ok(sending) => {
+                    let mut sending: Sending = Box::pin(sending);
+                    let woken = Arc::new(Woken::default());
+                    if poll_with(&woken, &mut sending) {
+                        self.sending.push((woken, sending));
+                    }
+                }
+                Err(batch) => ready.push(*batch),
+            }
+        }
+        let through_queue = !ready.is_empty();
+        let (state, metrics) = (Arc::clone(&self.state), Arc::clone(&self.metrics));
+        let runtime_metrics = Arc::clone(&self.ctx.runtime_metrics);
+        let (shutdown_rx, waiting) = (self.shutdown_rx.clone(), Arc::clone(&self.waiting));
+        waiting.fetch_add(1, Ordering::Relaxed);
+        let mut delivery = Box::pin(async move {
+            deliver_direct_batches(
+                &mut ready,
+                logs,
+                &state,
+                &metrics,
+                &runtime_metrics,
+                &shutdown_rx,
+            )
+            .await;
+            waiting.fetch_sub(1, Ordering::Relaxed);
+        });
+        let first_try = delivery
+            .as_mut()
+            .poll(&mut std::task::Context::from_waker(std::task::Waker::noop()));
+        if first_try.is_pending() {
+            self.runtime.spawn(delivery);
+        }
+        if through_queue {
+            // The batch goes out while it is still in the cache, if its task runs now.
+            std::thread::yield_now();
+        }
+    }
+
+    fn flush(&mut self) {
+        self.standard_batch(false);
+        if self.session.has_buffered() {
+            let logs = self.session.flush_all(&self.state, &mut self.ready);
+            self.deliver(logs);
+        }
+    }
+}
+
+/// Whether `sending` is still not over.
+#[cfg(all(feature = "own-net", target_os = "linux"))]
+fn poll_with(woken: &Arc<Woken>, sending: &mut Sending) -> bool {
+    let waker = std::task::Waker::from(Arc::clone(woken));
+    let mut cx = std::task::Context::from_waker(&waker);
+    sending.as_mut().poll(&mut cx).is_pending()
+}
+
+#[cfg(all(feature = "own-net", target_os = "linux"))]
+impl NetSyslog {
+    fn open(&mut self, _: std::net::SocketAddrV4) -> FrameReader {
+        FrameReader::new(self.max_line_bytes)
+    }
+
+    fn data(&mut self, conn: &mut FrameReader, mut data: &[u8]) {
+        if conn.have > 0 || !conn.rest.is_empty() {
+            // First the rest of a log that began in the last packet.
+            let end = memchr(b'\n', data).map_or(data.len(), |end| end + 1);
+            self.append(conn, &data[..end]);
+            self.frames(conn);
+            data = &data[end..];
+            if conn.have > 0 {
+                self.append(conn, data);
+                return self.frames(conn);
+            }
+        }
+        // The others straight from the packet.
+        let used = self.frames_in(conn, data);
+        self.append(conn, &data[used..]);
+        if !self.state.is_active() && conn.have > 0 {
+            self.frames(conn);
+        }
+    }
+
+    fn round(&mut self, conn: &mut FrameReader) {
+        self.metrics.record_cut("syslog", conn.take_cut());
+    }
+
+    fn close(&mut self, mut conn: FrameReader) {
+        if conn.have > 0 {
+            self.frames(&mut conn);
+        }
+        let mut last = Vec::new();
+        conn.finish(|frame| last.extend_from_slice(frame));
+        if !last.is_empty() {
+            last.push(b'\n');
+            self.append(&mut conn, &last);
+            self.frames(&mut conn);
+        }
+        self.flush();
+    }
+
+    fn stopping(&mut self) -> bool {
+        self.flush();
+        self.takes_more();
+        self.sending.is_empty() && self.waiting.load(Ordering::Relaxed) == 0
+    }
+
+    fn takes_more(&mut self) -> bool {
+        self.calls = self.calls.wrapping_add(1);
+        if self
+            .sending
+            .iter()
+            .any(|(woken, _)| woken.0.load(Ordering::Acquire))
+        {
+            let _runtime = self.runtime.enter();
+            self.sending.retain_mut(|(woken, sending)| {
+                !woken.0.swap(false, Ordering::AcqRel) || poll_with(woken, sending)
+            });
+        }
+        // (at once, so that nothing read after a reload is masked with the old rules)
+        if self.ctx.state_rx.has_changed().unwrap_or(false) {
+            self.flush();
+            self.state = Arc::clone(&*self.ctx.state_rx.borrow_and_update());
+            let pool = Arc::clone(&self.ctx.pools.output_pool);
+            self.session = self.state.take_session(Some(pool));
+        }
+        if self.calls.is_multiple_of(256) && self.since.elapsed() >= self.flush_dur {
+            self.since = std::time::Instant::now();
+            self.flush();
+        }
+        if *self.shutdown_rx.borrow() {
+            self.flush();
+            self.is_drained = self.sending.is_empty() && self.waiting.load(Ordering::Relaxed) == 0;
+            return false;
+        }
+        self.waiting.load(Ordering::Relaxed) == 0
+    }
 }
 
 /// Reads a stream straight into the buffer that the frames are taken from, so that a message cut
@@ -431,6 +791,57 @@ impl FrameReader {
             used = scan(used, SMALL_LINE_BYTES);
         }
         self.done(used);
+    }
+
+    /// Direct-path ingestion using the fused batch loop when eligible, with tail fallback.
+    fn push_direct(
+        &mut self,
+        sess: &mut DirectBatchSession,
+        default_service: &[u8],
+        state: &DirectLogState,
+        batch_max: usize,
+        ready: &mut Vec<ReadyDirectBatch>,
+    ) {
+        let mut now_ns = 0;
+        let data = &self.buf.text[..self.have];
+        if self.framing.skip == Skip::Nothing
+            && self.framing.searched == 0
+            && !data.first().is_some_and(u8::is_ascii_digit)
+            && sess.can_fast_syslog(state)
+        {
+            let mut used = sess.push_syslog_chunk_fast(
+                data,
+                self.framing.max_line_bytes,
+                default_service,
+                state,
+                batch_max,
+                ready,
+            );
+            if used < data.len() {
+                let tail = &data[used..];
+                let mut on_frame = |frame: &[u8]| {
+                    sess.push_syslog_text_at(
+                        LogText::unmarked(frame),
+                        default_service,
+                        state,
+                        batch_max,
+                        &mut now_ns,
+                        ready,
+                    );
+                };
+                let mut t = self.framing.scan_text(tail, 0, usize::MAX, &mut on_frame);
+                if !self.shared.allows(tail.len() - t, self.buf.text.len()) {
+                    t = self
+                        .framing
+                        .scan_text(tail, t, SMALL_LINE_BYTES, &mut on_frame);
+                }
+                used += t;
+            }
+            return self.done(used);
+        }
+        self.marked_frames(|frame| {
+            sess.push_syslog_text_at(frame, default_service, state, batch_max, &mut now_ns, ready);
+        });
     }
 
     /// Drop the first `used` bytes.
@@ -576,7 +987,7 @@ pub fn encode_syslog_frame(
     let mut int_len = 0usize;
     for (k, v) in tape.iter_fields(ev_idx) {
         match v {
-            FieldValue::Str(r) if attr_len < MAX_SYSLOG_TEXTS => {
+            FieldValue::Str(r) | FieldValue::Json(r) if attr_len < MAX_SYSLOG_TEXTS => {
                 attr_refs[attr_len] = (k, tape.slice(r));
                 attr_len += 1;
             }
@@ -1068,7 +1479,7 @@ fn spawn_udp_loop(
     })
 }
 
-#[allow(clippy::too_many_arguments)]
+#[allow(clippy::too_many_arguments, clippy::too_many_lines)]
 fn spawn_tcp_loop(
     listener: tokio::net::TcpListener,
     tls: ReloadableServerTls,
@@ -1081,6 +1492,60 @@ fn spawn_tcp_loop(
     direct_ctx: Option<DirectLogContext>,
     mut shutdown_rx: watch::Receiver<bool>,
 ) -> JoinHandle<()> {
+    // Our own layer has no TLS, and does not open what is only for this machine.
+    #[cfg(all(feature = "own-net", target_os = "linux"))]
+    let drained: Arc<AtomicUsize> = Arc::default();
+    #[cfg(all(feature = "own-net", target_os = "linux"))]
+    let mut threads = 0;
+    #[cfg(all(feature = "own-net", target_os = "linux"))]
+    if let (Some((interface, cores)), Some(ctx), Ok(SocketAddr::V4(address))) =
+        (crate::own_net::wanted(), &direct_ctx, listener.local_addr())
+        && tls.load().is_none()
+        && !address.ip().is_loopback()
+    {
+        let count = cores.len();
+        let config = hnet::Config {
+            interface,
+            listen: address.port(),
+            bind: (!address.ip().is_unspecified()).then(|| *address.ip()),
+            cores,
+            ports: (61000, 65000),
+            most_out: 256,
+        };
+        let started = hnet::Net::start(config, |_, _| {
+            let state = Arc::clone(&*ctx.state_rx.borrow());
+            NetSource(Some(NetSyslog {
+                session: state.take_session(Some(Arc::clone(&ctx.pools.output_pool))),
+                state,
+                ctx: ctx.clone(),
+                ready: Vec::new(),
+                marks: ByteMarks::default(),
+                default_service: Arc::clone(&default_service),
+                max_line_bytes,
+                batch_max,
+                flush_dur,
+                metrics: Arc::clone(&metrics),
+                shutdown_rx: shutdown_rx.clone(),
+                runtime: tokio::runtime::Handle::current(),
+                waiting: Arc::default(),
+                sending: Vec::new(),
+                sink: Arc::clone(&sink),
+                standard: None,
+                is_drained: false,
+                drained: Arc::clone(&drained),
+                since: std::time::Instant::now(),
+                calls: 0,
+            }))
+        });
+        match started {
+            Ok(net) => {
+                println!("own network layer on, zero copy: {}", net.is_zero_copy);
+                threads = count;
+                crate::own_net::keep(net);
+            }
+            Err(e) => println!("own network layer off: {e}"),
+        }
+    }
     tokio::spawn(async move {
         let mut conns: Vec<JoinHandle<()>> = Vec::new();
         loop {
@@ -1133,6 +1598,10 @@ fn spawn_tcp_loop(
         // Each connection gives up waiting for a destination soon after the shutdown began and then
         // stores or counts what it still has, so this limit is only for one that hangs.
         let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+        #[cfg(all(feature = "own-net", target_os = "linux"))]
+        while drained.load(Ordering::Acquire) < threads && tokio::time::Instant::now() < deadline {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
         for mut c in conns {
             if tokio::time::timeout_at(deadline, &mut c).await.is_err() {
                 c.abort();
@@ -1157,6 +1626,34 @@ async fn deliver_direct_batches(
         .fetch_add(logs.received, Ordering::Relaxed);
     hand_over_direct_batches(ready, logs, state, runtime_metrics, shutdown_rx).await;
     persist_direct_batches(ready, state).await;
+}
+
+/// Deliver batches, parking `reader`'s buffer only if delivery actually yields on backpressure.
+async fn deliver_direct_batches_or_park(
+    reader: &mut FrameReader,
+    ready: &mut Vec<ReadyDirectBatch>,
+    logs: LogCounts,
+    state: &DirectLogState,
+    source_metrics: &Arc<SourceMetrics>,
+    runtime_metrics: &Arc<crate::server::RuntimeMetrics>,
+    shutdown_rx: &watch::Receiver<bool>,
+) {
+    let mut fut = pin!(deliver_direct_batches(
+        ready,
+        logs,
+        state,
+        source_metrics,
+        runtime_metrics,
+        shutdown_rx,
+    ));
+    poll_fn(|cx| {
+        let done = fut.as_mut().poll(cx);
+        if done.is_pending() {
+            reader.park();
+        }
+        done
+    })
+    .await;
 }
 
 /// Resolves when a reload has put another state in place.
@@ -1195,9 +1692,9 @@ async fn read_syslog_stream<S>(
     let output_pool = direct_ctx
         .as_ref()
         .map(|ctx| Arc::clone(&ctx.pools.output_pool));
-    let mut direct_session: Option<DirectBatchSession> = direct_state
+    let mut direct_session: Option<Box<DirectBatchSession>> = direct_state
         .as_deref()
-        .map(|st| DirectBatchSession::new_with_pool(st, output_pool.clone()));
+        .map(|st| st.take_session(output_pool.clone()));
     let mut pending_direct: Vec<ReadyDirectBatch> = Vec::with_capacity(8);
     // Runs only while something is buffered: with thousands of quiet connections, one timer for each
     // would keep a core busy.
@@ -1206,7 +1703,7 @@ async fn read_syslog_stream<S>(
 
     loop {
         let buffered = direct_session
-            .as_ref()
+            .as_deref()
             .is_some_and(DirectBatchSession::has_buffered)
             || enc.as_ref().is_some_and(|enc| !enc.is_empty());
         if buffered && !waits {
@@ -1224,7 +1721,7 @@ async fn read_syslog_stream<S>(
                     continue;
                 };
                 if let (Some(old_state), Some(sess)) =
-                    (direct_state.as_deref(), direct_session.as_mut())
+                    (direct_state.as_deref(), direct_session.as_deref_mut())
                 {
                     let recs = sess.flush_all(old_state, &mut pending_direct);
                     deliver_direct_batches(
@@ -1238,12 +1735,7 @@ async fn read_syslog_stream<S>(
                     .await;
                 }
                 let next = Arc::clone(&*ctx.state_rx.borrow());
-                if let Some(sess) = direct_session.as_mut() {
-                    sess.reset_for_state(&next);
-                } else {
-                    direct_session =
-                        Some(DirectBatchSession::new_with_pool(&next, output_pool.clone()));
-                }
+                direct_session = Some(next.take_session(output_pool.clone()));
                 direct_state = Some(next);
             }
             () = &mut is_due, if waits => {
@@ -1251,7 +1743,7 @@ async fn read_syslog_stream<S>(
                 if let (Some(ctx), Some(dstate), Some(sess)) = (
                     direct_ctx.as_ref(),
                     direct_state.as_deref(),
-                    direct_session.as_mut(),
+                    direct_session.as_deref_mut(),
                 ) && sess.has_buffered()
                 {
                     let recs = sess.flush_all(dstate, &mut pending_direct);
@@ -1275,16 +1767,15 @@ async fn read_syslog_stream<S>(
                 match read_res {
                     Ok(0) | Err(_) => break,
                     Ok(_) => {
-                        let use_direct = direct_ctx.as_ref().is_some_and(|ctx| {
-                            !ctx.capture.is_active()
-                                && direct_state.as_deref().is_some_and(DirectLogState::is_active)
-                        });
+                        let use_direct = direct_state
+                            .as_deref()
+                            .is_some_and(DirectLogState::is_active);
 
                         if use_direct
                             && let (Some(ctx), Some(dstate), Some(sess)) = (
                                 direct_ctx.as_ref(),
                                 direct_state.as_deref(),
-                                direct_session.as_mut(),
+                                direct_session.as_deref_mut(),
                             )
                         {
                             if let Some(std_enc) = enc.as_mut()
@@ -1293,19 +1784,11 @@ async fn read_syslog_stream<S>(
                                 send_syslog_batch_tcp(payload, count, sink, metrics, &mut stop)
                                     .await;
                             }
-                            reader.marked_frames(|frame| {
-                                sess.push_syslog_text(
-                                    frame,
-                                    default_service,
-                                    dstate,
-                                    batch_max,
-                                    &mut pending_direct,
-                                );
-                            });
+                            reader.push_direct(sess, default_service, dstate, batch_max, &mut pending_direct);
                             if !pending_direct.is_empty() {
-                                reader.park();
                                 let recs = sess.take_counts(dstate);
-                                deliver_direct_batches(
+                                deliver_direct_batches_or_park(
+                                    &mut reader,
                                     &mut pending_direct,
                                     recs,
                                     dstate,
@@ -1319,7 +1802,7 @@ async fn read_syslog_stream<S>(
                             if let (Some(ctx), Some(dstate), Some(sess)) = (
                                 direct_ctx.as_ref(),
                                 direct_state.as_deref(),
-                                direct_session.as_mut(),
+                                direct_session.as_deref_mut(),
                             ) && sess.has_buffered()
                             {
                                 let recs = sess.flush_all(dstate, &mut pending_direct);
@@ -1360,17 +1843,14 @@ async fn read_syslog_stream<S>(
         }
     }
 
-    let use_direct = direct_ctx.as_ref().is_some_and(|ctx| {
-        !ctx.capture.is_active()
-            && direct_state
-                .as_deref()
-                .is_some_and(DirectLogState::is_active)
-    });
+    let use_direct = direct_state
+        .as_deref()
+        .is_some_and(DirectLogState::is_active);
     if use_direct
         && let (Some(ctx), Some(dstate), Some(sess)) = (
             direct_ctx.as_ref(),
             direct_state.as_deref(),
-            direct_session.as_mut(),
+            direct_session.as_deref_mut(),
         )
     {
         reader.finish(|frame| {
@@ -1396,7 +1876,7 @@ async fn read_syslog_stream<S>(
         if let (Some(ctx), Some(dstate), Some(sess)) = (
             direct_ctx.as_ref(),
             direct_state.as_deref(),
-            direct_session.as_mut(),
+            direct_session.as_deref_mut(),
         ) && sess.has_buffered()
         {
             let recs = sess.flush_all(dstate, &mut pending_direct);
@@ -1415,6 +1895,9 @@ async fn read_syslog_stream<S>(
         reader.finish(|frame| {
             encode_syslog_frame(frame, default_service, t, e);
         });
+    }
+    if let (Some(dstate), Some(sess)) = (direct_state.as_deref(), direct_session.take()) {
+        dstate.return_session(sess);
     }
     if let Some(std_enc) = enc.as_mut()
         && let Some((payload, count)) = std_enc.finish()
@@ -1436,7 +1919,7 @@ mod tests {
     /// Streams made of random pieces, received in random amounts.
     #[test]
     fn marked_frames_match_unmarked_frames() {
-        const PIECES: [&[u8]; 24] = [
+        const PIECES: [&[u8]; 27] = [
             b"<134>1 2026-04-12T10:00:00.123Z h1 api 1 - - ",
             b"<13>1 2026-04-12T10:00:01Z - - - - [a b=\"c\\\"]\"] ",
             b"<11>Oct 11 22:14:15 host sshd[4]: ",
@@ -1446,7 +1929,10 @@ mod tests {
             b" ",
             b"\t",
             b"@",
+            b"%",
             b"a.b+c@example.com",
+            b"a%20b@example.com",
+            b"bob%40example.org",
             b"x_@y-z.co.uk_",
             b"123-45-6789",
             b"4111 1111 1111 1111",
@@ -1485,7 +1971,9 @@ mod tests {
         let firewalls = [firewall(false), firewall(true)];
         let mut messages = 0;
         for round in 0..400 {
-            let stream: Vec<u8> = (0..200).flat_map(|_| PIECES[random(24)].to_vec()).collect();
+            let stream: Vec<u8> = (0..200)
+                .flat_map(|_| PIECES[random(PIECES.len())].to_vec())
+                .collect();
             let (mut plain, mut marked) = (FrameReader::new(256), FrameReader::new(256));
             let mut parks = false;
             let mut rest = stream.as_slice();
@@ -2026,5 +2514,136 @@ mod tests {
             decoded_total += st.logs_scanned;
         }
         assert_eq!(decoded_total, 327);
+    }
+
+    #[tokio::test]
+    #[allow(clippy::too_many_lines)]
+    async fn frame_reader_push_direct_matches_marked_frames_and_cuts() {
+        let mut cfg = crate::config::HallowConfig::default();
+        cfg.hot_export.enabled = false;
+        cfg.cold_tap.enabled = false;
+        cfg.logs.direct_path = true;
+        cfg.destinations.enabled = true;
+        cfg.destinations
+            .destinations
+            .push(crate::destinations::DestinationConfig {
+                name: "wh".to_owned(),
+                kind: crate::destinations::DestinationKind::Webhook,
+                endpoint: "http://127.0.0.1:19080/logs".to_owned(),
+                signals: vec!["logs".to_owned()],
+                ..Default::default()
+            });
+        let pii_cfg = crate::pii::PiiConfig {
+            enabled: true,
+            detect_email: true,
+            detect_ssn: false,
+            detect_credit_card: false,
+            detect_jwt: false,
+            detect_aws_key: false,
+            detect_gcp_key: false,
+            detect_github_token: false,
+            ..Default::default()
+        };
+        cfg.pii = pii_cfg.clone();
+
+        let h = "<134>1 2026-04-12T10:00:00Z h1 api 42 - - ";
+        let octet = format!("{h}octet user=a@b.co");
+        let stream = [
+            format!("{h}first user=alice@example.com\n"),
+            format!("{h}{} second\r\n", "a".repeat(300)),
+            format!(
+                "{h}{} oversized line that must be cut at word\n",
+                "word ".repeat(140)
+            ),
+            format!("{} {octet}", octet.len()),
+            format!("{h}after octet \"quote\" bob%40example.org\r\r\n"),
+            format!("{h}caf\u{e9} end\n"),
+            format!("{h}trailing eof without newline"),
+        ]
+        .concat();
+
+        for step in [1usize, 13, 64, 257, 1024, stream.len()] {
+            let make_state = || {
+                let pii = Arc::new(crate::pii::PiiFirewall::compile(&pii_cfg).unwrap());
+                let pipelines =
+                    Arc::new(crate::pipeline::PipelineEngine::for_config(&cfg, None).unwrap());
+                let lookups = Arc::new(crate::lookup::LookupRegistry::load(&cfg.lookups).unwrap());
+                let router = Arc::new(
+                    crate::destinations::DestinationRouter::spawn(&cfg.destinations).unwrap(),
+                );
+                let patterns = Arc::new(crate::patterns::Patterns::new(&cfg.logs, 1, None));
+                let state = DirectLogState::build(
+                    &cfg,
+                    Arc::clone(&pii),
+                    pipelines,
+                    lookups,
+                    router,
+                    crate::direct_path::LogTaps::default(),
+                    &patterns,
+                );
+                (pii, state)
+            };
+            let (pii_fast, state_fast) = make_state();
+            let (pii_slow, state_slow) = make_state();
+            let (mut sess_fast, mut sess_slow) = (
+                DirectBatchSession::new(&state_fast),
+                DirectBatchSession::new(&state_slow),
+            );
+            let (mut r_fast, mut r_slow) = (FrameReader::new(512), FrameReader::new(512));
+            let (mut out_fast, mut out_slow) = (Vec::new(), Vec::new());
+            let (mut cut_fast, mut cut_slow) = (0u64, 0u64);
+
+            for chunk in stream.as_bytes().chunks(step) {
+                receive(&mut r_fast, chunk);
+                r_fast.push_direct(&mut sess_fast, b"syslog", &state_fast, 256, &mut out_fast);
+                cut_fast += r_fast.take_cut();
+
+                receive(&mut r_slow, chunk);
+                let mut now_ns = 0;
+                r_slow.marked_frames(|frame| {
+                    sess_slow.push_syslog_text_at(
+                        frame,
+                        b"syslog",
+                        &state_slow,
+                        256,
+                        &mut now_ns,
+                        &mut out_slow,
+                    );
+                });
+                cut_slow += r_slow.take_cut();
+            }
+            r_fast.finish(|frame| {
+                sess_fast.push_syslog_frame(frame, b"syslog", &state_fast, 256, &mut out_fast);
+            });
+            r_slow.finish(|frame| {
+                sess_slow.push_syslog_frame(frame, b"syslog", &state_slow, 256, &mut out_slow);
+            });
+            let c_fast = sess_fast.flush_all(&state_fast, &mut out_fast);
+            let c_slow = sess_slow.flush_all(&state_slow, &mut out_slow);
+
+            assert_eq!(cut_fast, cut_slow, "step={step}");
+            assert_eq!(cut_fast, 1, "step={step}");
+            assert_eq!(c_fast, c_slow, "step={step}");
+            assert_eq!(out_fast.len(), out_slow.len(), "step={step}");
+            for (f, s) in out_fast.iter().zip(&out_slow) {
+                assert_eq!(f.batch.body, s.batch.body, "step={step}");
+                assert_eq!(f.batch.event_count, s.batch.event_count, "step={step}");
+            }
+            assert_eq!(
+                pii_fast.metrics().events_scanned.load(Ordering::Relaxed),
+                pii_slow.metrics().events_scanned.load(Ordering::Relaxed),
+                "step={step}"
+            );
+            assert_eq!(
+                pii_fast.metrics().fields_scanned.load(Ordering::Relaxed),
+                pii_slow.metrics().fields_scanned.load(Ordering::Relaxed),
+                "step={step}"
+            );
+            assert_eq!(
+                pii_fast.metrics().redactions_total.load(Ordering::Relaxed),
+                pii_slow.metrics().redactions_total.load(Ordering::Relaxed),
+                "step={step}"
+            );
+        }
     }
 }

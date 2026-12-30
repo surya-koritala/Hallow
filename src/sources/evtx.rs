@@ -1322,7 +1322,7 @@ pub fn spawn_evtx_source(
     let task = tokio::spawn(async move {
         let poll_dur = Duration::from_millis(cfg_owned.poll_interval_ms.clamp(50, 60_000));
         let mut sent = load_string_map_checkpoint(&cfg_owned.checkpoint_path);
-        let mut enc = OtlpLogBatchEncoder::new("hallow.evtx");
+        let mut enc = OtlpLogBatchEncoder::new("hallow.source.evtx");
         let mut stop = StreamStop::new(&shutdown_rx);
 
         while !*shutdown_rx.borrow() {
@@ -1790,7 +1790,7 @@ mod tests {
         );
 
         // Verify OTLP wire encoding roundtrip
-        let mut enc = OtlpLogBatchEncoder::new("hallow.evtx");
+        let mut enc = OtlpLogBatchEncoder::new("hallow.source.evtx");
         encode_evtx_record(r1, "", Some("/var/log/sec.evtx"), &mut enc);
         encode_evtx_record(r2, "custom-win", None, &mut enc);
         let (wire, count) = enc.finish().unwrap();
@@ -2101,7 +2101,7 @@ mod tests {
 
         // Fallback service name `"windows-evtx"` when both default_service and channel are empty
         let empty_rec = build_evtx_record(1, 0, "<Event/>".to_owned());
-        let mut enc = OtlpLogBatchEncoder::new("hallow.evtx");
+        let mut enc = OtlpLogBatchEncoder::new("hallow.source.evtx");
         encode_evtx_record(&empty_rec, "", None, &mut enc);
         let (wire, n) = enc.finish().unwrap();
         assert_eq!(n, 1);

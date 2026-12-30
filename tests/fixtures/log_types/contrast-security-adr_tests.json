@@ -1,0 +1,287 @@
+{
+  "id": "contrast-security-adr",
+  "upstream_repo": "DataDog/integrations-extras",
+  "upstream_commit": "567afe854d24e7e1b79396ea1e57af3170fa5645",
+  "upstream_path": "contrast_security_adr/assets/logs/contrast-security-adr_tests.yaml",
+  "license": "BSD-3-Clause",
+  "tests": [
+    {
+      "sample": "{\n  \"severity\" : \"critical\",\n  \"detectedTime\" : \"1765979488\",\n  \"server\" : {\n    \"name\" : \"Petclinic-thib\",\n    \"id\" : \"27958\"\n  },\n  \"request\" : {\n    \"headers\" : {\n      \"Cookie\" : [ \"JSESSIONID=EB2C548D2789AEFB92E843E958D2410E\" ],\n      \"sec-fetch-mode\" : [ \"navigate\" ],\n      \"referer\" : [ \"http://localhost:8080/customers/find\" ],\n      \"sec-fetch-site\" : [ \"same-origin\" ],\n      \"accept-language\" : [ \"en-GB,en-US;q=0.9,en;q=0.8\" ],\n      \"sec-fetch-user\" : [ \"?1\" ],\n      \"accept\" : [ \"text/html,application/xhtml+xml,application/xml;q=0.9,image/avif,image/webp,image/apng,*/*;q=0.8,application/signed-exchange;v=b3;q=0.7\" ],\n      \"sec-ch-ua\" : [ \"\\\"Chromium\\\";v=\\\"136\\\", \\\"Google Chrome\\\";v=\\\"136\\\", \\\"Not.A/Brand\\\";v=\\\"99\\\"\" ],\n      \"sec-ch-ua-mobile\" : [ \"?0\" ],\n      \"sec-ch-ua-platform\" : [ \"\\\"macOS\\\"\" ],\n      \"host\" : [ \"localhost:8080\" ],\n      \"upgrade-insecure-requests\" : [ \"1\" ],\n      \"connection\" : [ \"keep-alive\" ],\n      \"accept-encoding\" : [ \"gzip, deflate, br, zstd\" ],\n      \"sec-fetch-dest\" : [ \"document\" ],\n      \"user-agent\" : [ \"Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/136.0.0.0 Safari/537.36\" ]\n    },\n    \"protocol\" : \"http\",\n    \"method\" : \"GET\",\n    \"protocolVersion\" : \"1.1\",\n    \"queryString\" : \"lastName=contrast-redacted-name\",\n    \"parameters\" : {\n      \"lastName\" : [ \"contrast-redacted-name\" ]\n    }\n  },\n  \"vectorAnalysis\" : {\n    \"vectorFields\" : {\n      \"ruleUuid\" : \"sql-injection\",\n      \"query\" : \"SELECT DISTINCT * FROM customers WHERE customers.last_name LIKE '%' or 1=1; # antwerp%'\"\n    },\n    \"callLocation\" : \"org.springframework.samples.petclinic.customer.CustomerRepository.findByLastName(CustomerRepository.java:31)\"\n  },\n  \"attackPayload\" : {\n    \"attackerInput\" : {\n      \"confirmedAttack\" : false,\n      \"documentType\" : \"NORMAL\",\n      \"effectiveAttack\" : false,\n      \"name\" : \"lastName\",\n      \"applicableAttack\" : false,\n      \"inputType\" : \"PARAMETER_VALUE\",\n      \"patternsMatched\" : [ \"PIDS-SQLI-42A,PIDS-SQLI-44C,TRUING_STRING_INJ,PIDS-SQLI-4001\" ],\n      \"documentPath\" : \"/abc\"\n    },\n    \"value\" : \"' or 1=1; # antwerp\",\n    \"url\" : \"/owner\"\n  },\n  \"rule\" : \"sql-injection\",\n  \"eventUuid\" : \"1678918a-103f-4030-a416-3b8766e47e19\",\n  \"productName\" : \"ContrastADR\",\n  \"url\" : \"/customers\",\n  \"result\" : \"BLOCKED\",\n  \"environment\" : \"production\",\n  \"organizationUuid\" : \"203ae021-7e10-4356-ad6e-0c4b94d8511g\",\n  \"incident_id\" : \"INC-2025-c13\",\n  \"apiUri\" : \"/api/v4/organizations/203ae021-7e10-4356-ad6e-0c4b94d8511e/applications/08f46d44-b7da-4978-b903-fcce249f457a/attack-events/1678918a-103f-4030-a416-3b8766e47e19\",\n  \"mitreTactics\" : [ {\n    \"id\" : \"TA0001\",\n    \"url\" : \"https://attack.mitre.org/tactics/TA0001/\"\n  }, {\n    \"id\" : \"TA0002\",\n    \"url\" : \"https://attack.mitre.org/tactics/TA0002/\"\n  }, {\n    \"id\" : \"TA0003\",\n    \"url\" : \"https://attack.mitre.org/tactics/TA0003/\"\n  }, {\n    \"id\" : \"TA0004\",\n    \"url\" : \"https://attack.mitre.org/tactics/TA0004/\"\n  }, {\n    \"id\" : \"TA0005\",\n    \"url\" : \"https://attack.mitre.org/tactics/TA0005/\"\n  }, {\n    \"id\" : \"TA0006\",\n    \"url\" : \"https://attack.mitre.org/tactics/TA0006/\"\n  }, {\n    \"id\" : \"TA0007\",\n    \"url\" : \"https://attack.mitre.org/tactics/TA0007/\"\n  }, {\n    \"id\" : \"TA0009\",\n    \"url\" : \"https://attack.mitre.org/tactics/TA0009/\"\n  }, {\n    \"id\" : \"TA0010\",\n    \"url\" : \"https://attack.mitre.org/tactics/TA0010/\"\n  } ],\n  \"application\" : {\n    \"name\" : \"Web-Application-thib\",\n    \"agentLanguage\" : \"java\",\n    \"id\" : \"08f46d44-b7da-4978-b903-fcce249f457a\"\n  },\n  \"sourceIp\" : \"7.7.7.7.7.10\",\n  \"codeLocation\" : {\n    \"stack\" : [ {\n      \"fileName\" : \"ObservationFilterChainDecorator.java\",\n      \"shortSummary\" : \"wrapFilter() @ ObservationFilterChainDecorator.java:240\",\n      \"description\" : \"org.springframework.security.web.ObservationFilterChainDecorator$ObservationFilter.wrapFilter(ObservationFilterChainDecorator.java:240)\",\n      \"methodName\" : \"wrapFilter\",\n      \"className\" : \"org.springframework.security.web.ObservationFilterChainDecorator$ObservationFilter\",\n      \"type\" : \"frameCommon\",\n      \"lineNumber\" : 240\n    }, {\n      \"fileName\" : \"ObservationFilterChainDecorator.java\",\n      \"shortSummary\" : \"doFilter() @ ObservationFilterChainDecorator.java:227\",\n      \"description\" : \"org.springframework.security.web.ObservationFilterChainDecorator$ObservationFilter.doFilter(ObservationFilterChainDecorator.java:227)\",\n      \"methodName\" : \"doFilter\",\n      \"className\" : \"org.springframework.security.web.ObservationFilterChainDecorator$ObservationFilter\",\n      \"type\" : \"frameCommon\",\n      \"lineNumber\" : 227\n    } ],\n    \"file\" : \"HikariProxyStatement.java\",\n    \"method\" : \"executeQuery()\"\n  },\n  \"ruleUuid\" : \"ssjs-injection\",\n  \"cloudProvider\" : \"UNKNOWN\",\n  \"host\" : {\n    \"runtimeVersion\" : \"OpenJDK Runtime Environment 17.0.14+7\",\n    \"hostname\" : \"bb8989bc\",\n    \"runtimePath\" : \"/opt/java/openjdk/bin/java\",\n    \"isDocker\" : true,\n    \"operatingSystem\" : \"Linux 6.10.14-linuxkit aarch64\"\n  },\n  \"agentVersion\" : \"6.14.0\",\n  \"uiUrl\" : \"https://teamserver-scantest.contsec.com/Contrast/static/ng/index.html#/203ae021-7e10-4356-ad6e-0c4b94d8511e/attack-events/1678918a-103f-4030-a416-3b8766e47e19?groupBy=&dateRange-type=CUSTOM_DATE_RANGE&dateRange-startDate=1747217573585&dateRange-endDate=1747217693585&applicationId=08f46d44-b7da-4978-b903-fcce249f457a\"\n}",
+      "expected_custom": {
+        "agentVersion": "6.14.0",
+        "apiUri": "/api/v4/organizations/203ae021-7e10-4356-ad6e-0c4b94d8511e/applications/08f46d44-b7da-4978-b903-fcce249f457a/attack-events/1678918a-103f-4030-a416-3b8766e47e19",
+        "application": {
+          "agentLanguage": "java",
+          "id": "08f46d44-b7da-4978-b903-fcce249f457a",
+          "name": "Web-Application-thib"
+        },
+        "attackPayload": {
+          "attackerInput": {
+            "applicableAttack": false,
+            "confirmedAttack": false,
+            "documentPath": "/abc",
+            "documentType": "NORMAL",
+            "effectiveAttack": false,
+            "inputType": "PARAMETER_VALUE",
+            "name": "lastName",
+            "patternsMatched": [
+              "PIDS-SQLI-42A,PIDS-SQLI-44C,TRUING_STRING_INJ,PIDS-SQLI-4001"
+            ]
+          },
+          "url": "/owner",
+          "value": "' or 1=1; # antwerp"
+        },
+        "cloudProvider": "UNKNOWN",
+        "codeLocation": {
+          "file": "HikariProxyStatement.java",
+          "method": "executeQuery()",
+          "stack": [
+            {
+              "className": "org.springframework.security.web.ObservationFilterChainDecorator$ObservationFilter",
+              "description": "org.springframework.security.web.ObservationFilterChainDecorator$ObservationFilter.wrapFilter(ObservationFilterChainDecorator.java:240)",
+              "fileName": "ObservationFilterChainDecorator.java",
+              "lineNumber": 240,
+              "methodName": "wrapFilter",
+              "shortSummary": "wrapFilter() @ ObservationFilterChainDecorator.java:240",
+              "type": "frameCommon"
+            },
+            {
+              "className": "org.springframework.security.web.ObservationFilterChainDecorator$ObservationFilter",
+              "description": "org.springframework.security.web.ObservationFilterChainDecorator$ObservationFilter.doFilter(ObservationFilterChainDecorator.java:227)",
+              "fileName": "ObservationFilterChainDecorator.java",
+              "lineNumber": 227,
+              "methodName": "doFilter",
+              "shortSummary": "doFilter() @ ObservationFilterChainDecorator.java:227",
+              "type": "frameCommon"
+            }
+          ]
+        },
+        "detectedTime": "1765979488",
+        "environment": "production",
+        "eventUuid": "1678918a-103f-4030-a416-3b8766e47e19",
+        "evt": {
+          "name": "sql-injection",
+          "outcome": "BLOCKED"
+        },
+        "host": {
+          "hostname": "bb8989bc",
+          "isDocker": true,
+          "operatingSystem": "Linux 6.10.14-linuxkit aarch64",
+          "runtimePath": "/opt/java/openjdk/bin/java",
+          "runtimeVersion": "OpenJDK Runtime Environment 17.0.14+7"
+        },
+        "http": {
+          "method": "GET",
+          "referer": [
+            "http://localhost:8080/customers/find"
+          ],
+          "request": {
+            "headers": {
+              "Cookie": [
+                "JSESSIONID=EB2C548D2789AEFB92E843E958D2410E"
+              ],
+              "accept": [
+                "text/html,application/xhtml+xml,application/xml;q=0.9,image/avif,image/webp,image/apng,*/*;q=0.8,application/signed-exchange;v=b3;q=0.7"
+              ],
+              "accept-encoding": [
+                "gzip, deflate, br, zstd"
+              ],
+              "accept-language": [
+                "en-GB,en-US;q=0.9,en;q=0.8"
+              ],
+              "connection": [
+                "keep-alive"
+              ],
+              "host": [
+                "localhost:8080"
+              ],
+              "referer": [
+                "http://localhost:8080/customers/find"
+              ],
+              "sec-ch-ua": [
+                "\"Chromium\";v=\"136\", \"Google Chrome\";v=\"136\", \"Not.A/Brand\";v=\"99\""
+              ],
+              "sec-ch-ua-mobile": [
+                "?0"
+              ],
+              "sec-ch-ua-platform": [
+                "\"macOS\""
+              ],
+              "sec-fetch-dest": [
+                "document"
+              ],
+              "sec-fetch-mode": [
+                "navigate"
+              ],
+              "sec-fetch-site": [
+                "same-origin"
+              ],
+              "sec-fetch-user": [
+                "?1"
+              ],
+              "upgrade-insecure-requests": [
+                "1"
+              ],
+              "user-agent": [
+                "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/136.0.0.0 Safari/537.36"
+              ]
+            }
+          },
+          "url_details": {
+            "host": [
+              "localhost:8080"
+            ],
+            "path": {
+              "path": "/api/v4/organizations/203ae021-7e10-4356-ad6e-0c4b94d8511e/applications/08f46d44-b7da-4978-b903-fcce249f457a/attack-events/1678918a-103f-4030-a416-3b8766e47e19"
+            },
+            "queryString": "lastName=contrast-redacted-name",
+            "scheme": "http"
+          },
+          "user-agent": [
+            "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/136.0.0.0 Safari/537.36"
+          ],
+          "useragent_details": {
+            "os": {
+              "family": "Linux 6.10.14-linuxkit aarch64"
+            }
+          },
+          "version": "1.1"
+        },
+        "incident_id": "INC-2025-c13",
+        "mitreTactics": [
+          {
+            "id": "TA0001",
+            "url": "https://attack.mitre.org/tactics/TA0001/"
+          },
+          {
+            "id": "TA0002",
+            "url": "https://attack.mitre.org/tactics/TA0002/"
+          },
+          {
+            "id": "TA0003",
+            "url": "https://attack.mitre.org/tactics/TA0003/"
+          },
+          {
+            "id": "TA0004",
+            "url": "https://attack.mitre.org/tactics/TA0004/"
+          },
+          {
+            "id": "TA0005",
+            "url": "https://attack.mitre.org/tactics/TA0005/"
+          },
+          {
+            "id": "TA0006",
+            "url": "https://attack.mitre.org/tactics/TA0006/"
+          },
+          {
+            "id": "TA0007",
+            "url": "https://attack.mitre.org/tactics/TA0007/"
+          },
+          {
+            "id": "TA0009",
+            "url": "https://attack.mitre.org/tactics/TA0009/"
+          },
+          {
+            "id": "TA0010",
+            "url": "https://attack.mitre.org/tactics/TA0010/"
+          }
+        ],
+        "network": {
+          "host": {
+            "ip": "7.7.7.7.7.10",
+            "name": "bb8989bc"
+          }
+        },
+        "organizationUuid": "203ae021-7e10-4356-ad6e-0c4b94d8511g",
+        "productName": "ContrastADR",
+        "request": {
+          "headers": {
+            "Cookie": [
+              "JSESSIONID=EB2C548D2789AEFB92E843E958D2410E"
+            ],
+            "accept": [
+              "text/html,application/xhtml+xml,application/xml;q=0.9,image/avif,image/webp,image/apng,*/*;q=0.8,application/signed-exchange;v=b3;q=0.7"
+            ],
+            "accept-encoding": [
+              "gzip, deflate, br, zstd"
+            ],
+            "accept-language": [
+              "en-GB,en-US;q=0.9,en;q=0.8"
+            ],
+            "connection": [
+              "keep-alive"
+            ],
+            "host": [
+              "localhost:8080"
+            ],
+            "referer": [
+              "http://localhost:8080/customers/find"
+            ],
+            "sec-ch-ua": [
+              "\"Chromium\";v=\"136\", \"Google Chrome\";v=\"136\", \"Not.A/Brand\";v=\"99\""
+            ],
+            "sec-ch-ua-mobile": [
+              "?0"
+            ],
+            "sec-ch-ua-platform": [
+              "\"macOS\""
+            ],
+            "sec-fetch-dest": [
+              "document"
+            ],
+            "sec-fetch-mode": [
+              "navigate"
+            ],
+            "sec-fetch-site": [
+              "same-origin"
+            ],
+            "sec-fetch-user": [
+              "?1"
+            ],
+            "upgrade-insecure-requests": [
+              "1"
+            ],
+            "user-agent": [
+              "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/136.0.0.0 Safari/537.36"
+            ]
+          },
+          "method": "GET",
+          "parameters": {
+            "lastName": [
+              "contrast-redacted-name"
+            ]
+          },
+          "protocol": "http",
+          "protocolVersion": "1.1",
+          "queryString": "lastName=contrast-redacted-name"
+        },
+        "result": "BLOCKED",
+        "rule": "sql-injection",
+        "ruleUuid": "ssjs-injection",
+        "server": {
+          "id": "27958",
+          "name": "Petclinic-thib"
+        },
+        "severity": "critical",
+        "sourceIp": "7.7.7.7.7.10",
+        "uiUrl": "https://teamserver-scantest.contsec.com/Contrast/static/ng/index.html#/203ae021-7e10-4356-ad6e-0c4b94d8511e/attack-events/1678918a-103f-4030-a416-3b8766e47e19?groupBy=&dateRange-type=CUSTOM_DATE_RANGE&dateRange-startDate=1747217573585&dateRange-endDate=1747217693585&applicationId=08f46d44-b7da-4978-b903-fcce249f457a",
+        "url": "/customers",
+        "vectorAnalysis": {
+          "callLocation": "org.springframework.samples.petclinic.customer.CustomerRepository.findByLastName(CustomerRepository.java:31)",
+          "vectorFields": {
+            "query": "SELECT DISTINCT * FROM customers WHERE customers.last_name LIKE '%' or 1=1; # antwerp%'",
+            "ruleUuid": "sql-injection"
+          }
+        },
+        "version": "6.14.0"
+      },
+      "expected_message": "{\n  \"severity\" : \"critical\",\n  \"detectedTime\" : \"1765979488\",\n  \"server\" : {\n    \"name\" : \"Petclinic-thib\",\n    \"id\" : \"27958\"\n  },\n  \"request\" : {\n    \"headers\" : {\n      \"Cookie\" : [ \"JSESSIONID=EB2C548D2789AEFB92E843E958D2410E\" ],\n      \"sec-fetch-mode\" : [ \"navigate\" ],\n      \"referer\" : [ \"http://localhost:8080/customers/find\" ],\n      \"sec-fetch-site\" : [ \"same-origin\" ],\n      \"accept-language\" : [ \"en-GB,en-US;q=0.9,en;q=0.8\" ],\n      \"sec-fetch-user\" : [ \"?1\" ],\n      \"accept\" : [ \"text/html,application/xhtml+xml,application/xml;q=0.9,image/avif,image/webp,image/apng,*/*;q=0.8,application/signed-exchange;v=b3;q=0.7\" ],\n      \"sec-ch-ua\" : [ \"\\\"Chromium\\\";v=\\\"136\\\", \\\"Google Chrome\\\";v=\\\"136\\\", \\\"Not.A/Brand\\\";v=\\\"99\\\"\" ],\n      \"sec-ch-ua-mobile\" : [ \"?0\" ],\n      \"sec-ch-ua-platform\" : [ \"\\\"macOS\\\"\" ],\n      \"host\" : [ \"localhost:8080\" ],\n      \"upgrade-insecure-requests\" : [ \"1\" ],\n      \"connection\" : [ \"keep-alive\" ],\n      \"accept-encoding\" : [ \"gzip, deflate, br, zstd\" ],\n      \"sec-fetch-dest\" : [ \"document\" ],\n      \"user-agent\" : [ \"Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/136.0.0.0 Safari/537.36\" ]\n    },\n    \"protocol\" : \"http\",\n    \"method\" : \"GET\",\n    \"protocolVersion\" : \"1.1\",\n    \"queryString\" : \"lastName=contrast-redacted-name\",\n    \"parameters\" : {\n      \"lastName\" : [ \"contrast-redacted-name\" ]\n    }\n  },\n  \"vectorAnalysis\" : {\n    \"vectorFields\" : {\n      \"ruleUuid\" : \"sql-injection\",\n      \"query\" : \"SELECT DISTINCT * FROM customers WHERE customers.last_name LIKE '%' or 1=1; # antwerp%'\"\n    },\n    \"callLocation\" : \"org.springframework.samples.petclinic.customer.CustomerRepository.findByLastName(CustomerRepository.java:31)\"\n  },\n  \"attackPayload\" : {\n    \"attackerInput\" : {\n      \"confirmedAttack\" : false,\n      \"documentType\" : \"NORMAL\",\n      \"effectiveAttack\" : false,\n      \"name\" : \"lastName\",\n      \"applicableAttack\" : false,\n      \"inputType\" : \"PARAMETER_VALUE\",\n      \"patternsMatched\" : [ \"PIDS-SQLI-42A,PIDS-SQLI-44C,TRUING_STRING_INJ,PIDS-SQLI-4001\" ],\n      \"documentPath\" : \"/abc\"\n    },\n    \"value\" : \"' or 1=1; # antwerp\",\n    \"url\" : \"/owner\"\n  },\n  \"rule\" : \"sql-injection\",\n  \"eventUuid\" : \"1678918a-103f-4030-a416-3b8766e47e19\",\n  \"productName\" : \"ContrastADR\",\n  \"url\" : \"/customers\",\n  \"result\" : \"BLOCKED\",\n  \"environment\" : \"production\",\n  \"organizationUuid\" : \"203ae021-7e10-4356-ad6e-0c4b94d8511g\",\n  \"incident_id\" : \"INC-2025-c13\",\n  \"apiUri\" : \"/api/v4/organizations/203ae021-7e10-4356-ad6e-0c4b94d8511e/applications/08f46d44-b7da-4978-b903-fcce249f457a/attack-events/1678918a-103f-4030-a416-3b8766e47e19\",\n  \"mitreTactics\" : [ {\n    \"id\" : \"TA0001\",\n    \"url\" : \"https://attack.mitre.org/tactics/TA0001/\"\n  }, {\n    \"id\" : \"TA0002\",\n    \"url\" : \"https://attack.mitre.org/tactics/TA0002/\"\n  }, {\n    \"id\" : \"TA0003\",\n    \"url\" : \"https://attack.mitre.org/tactics/TA0003/\"\n  }, {\n    \"id\" : \"TA0004\",\n    \"url\" : \"https://attack.mitre.org/tactics/TA0004/\"\n  }, {\n    \"id\" : \"TA0005\",\n    \"url\" : \"https://attack.mitre.org/tactics/TA0005/\"\n  }, {\n    \"id\" : \"TA0006\",\n    \"url\" : \"https://attack.mitre.org/tactics/TA0006/\"\n  }, {\n    \"id\" : \"TA0007\",\n    \"url\" : \"https://attack.mitre.org/tactics/TA0007/\"\n  }, {\n    \"id\" : \"TA0009\",\n    \"url\" : \"https://attack.mitre.org/tactics/TA0009/\"\n  }, {\n    \"id\" : \"TA0010\",\n    \"url\" : \"https://attack.mitre.org/tactics/TA0010/\"\n  } ],\n  \"application\" : {\n    \"name\" : \"Web-Application-thib\",\n    \"agentLanguage\" : \"java\",\n    \"id\" : \"08f46d44-b7da-4978-b903-fcce249f457a\"\n  },\n  \"sourceIp\" : \"7.7.7.7.7.10\",\n  \"codeLocation\" : {\n    \"stack\" : [ {\n      \"fileName\" : \"ObservationFilterChainDecorator.java\",\n      \"shortSummary\" : \"wrapFilter() @ ObservationFilterChainDecorator.java:240\",\n      \"description\" : \"org.springframework.security.web.ObservationFilterChainDecorator$ObservationFilter.wrapFilter(ObservationFilterChainDecorator.java:240)\",\n      \"methodName\" : \"wrapFilter\",\n      \"className\" : \"org.springframework.security.web.ObservationFilterChainDecorator$ObservationFilter\",\n      \"type\" : \"frameCommon\",\n      \"lineNumber\" : 240\n    }, {\n      \"fileName\" : \"ObservationFilterChainDecorator.java\",\n      \"shortSummary\" : \"doFilter() @ ObservationFilterChainDecorator.java:227\",\n      \"description\" : \"org.springframework.security.web.ObservationFilterChainDecorator$ObservationFilter.doFilter(ObservationFilterChainDecorator.java:227)\",\n      \"methodName\" : \"doFilter\",\n      \"className\" : \"org.springframework.security.web.ObservationFilterChainDecorator$ObservationFilter\",\n      \"type\" : \"frameCommon\",\n      \"lineNumber\" : 227\n    } ],\n    \"file\" : \"HikariProxyStatement.java\",\n    \"method\" : \"executeQuery()\"\n  },\n  \"ruleUuid\" : \"ssjs-injection\",\n  \"cloudProvider\" : \"UNKNOWN\",\n  \"host\" : {\n    \"runtimeVersion\" : \"OpenJDK Runtime Environment 17.0.14+7\",\n    \"hostname\" : \"bb8989bc\",\n    \"runtimePath\" : \"/opt/java/openjdk/bin/java\",\n    \"isDocker\" : true,\n    \"operatingSystem\" : \"Linux 6.10.14-linuxkit aarch64\"\n  },\n  \"agentVersion\" : \"6.14.0\",\n  \"uiUrl\" : \"https://teamserver-scantest.contsec.com/Contrast/static/ng/index.html#/203ae021-7e10-4356-ad6e-0c4b94d8511e/attack-events/1678918a-103f-4030-a416-3b8766e47e19?groupBy=&dateRange-type=CUSTOM_DATE_RANGE&dateRange-startDate=1747217573585&dateRange-endDate=1747217693585&applicationId=08f46d44-b7da-4978-b903-fcce249f457a\"\n}",
+      "expected_status": "critical",
+      "expected_service": null,
+      "expected_timestamp": 1765979488,
+      "expected_tags": [
+        "source:LOGS_SOURCE"
+      ]
+    }
+  ]
+}

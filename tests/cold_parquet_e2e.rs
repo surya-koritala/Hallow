@@ -625,7 +625,6 @@ async fn cold_archive_masks_emails_and_cards_across_logs_traces_metrics_and_raw_
         cfg.ingress.http_addr = "127.0.0.1:0".parse().unwrap();
         cfg.ingress.admin_addr = "127.0.0.1:0".parse().unwrap();
         cfg.hot_export.enabled = false;
-        cfg.logs.enabled = false;
         cfg.pii.enabled = true;
         cfg.pii.detect_email = true;
         cfg.pii.detect_credit_card = true;
@@ -1173,7 +1172,6 @@ async fn cold_archive_sustained_60s_slow_target_block_and_drop_accounting() {
         cfg.ingress.http_addr = "127.0.0.1:0".parse().unwrap();
         cfg.ingress.admin_addr = "127.0.0.1:0".parse().unwrap();
         cfg.hot_export.enabled = false;
-        cfg.logs.enabled = false;
         cfg.cold_tap = ColdTapConfig {
             enabled: true,
             on_backpressure: on_backpressure.to_owned(),
@@ -1549,7 +1547,6 @@ async fn cold_archive_single_payload_larger_than_max_queue_bytes_succeeds_in_blo
     cfg.ingress.max_request_bytes = ByteSize::bytes(4 * 1024 * 1024);
     cfg.ingress.max_ingest_queue_bytes = ByteSize::bytes(4 * 1024 * 1024);
     cfg.hot_export.enabled = false;
-    cfg.logs.enabled = false;
     cfg.cold_tap.enabled = true;
     cfg.cold_tap.destination = format!("file://{}", out_dir.display());
     cfg.cold_tap.on_backpressure = "block".to_owned();

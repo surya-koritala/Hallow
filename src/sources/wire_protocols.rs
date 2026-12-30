@@ -16,6 +16,7 @@ use crate::io_uring_transport::{
     IoUringConfig, IoUringMetrics, TcpChunkEvent, TcpStreamHandler, TransportBackend,
     UdpWorkerEvent, spawn_tcp_stream_ingress_backpressured, spawn_udp_per_worker_ingress,
 };
+use crate::sources::records::{Around, Records};
 use crate::sources::{
     OtlpLogBatchEncoder, OtlpMetricBatchEncoder, SourceMetrics, SourceSink, StreamStop,
     bind_source_tcp, bind_source_udp, decompress_http_body, send_logs_blocking_until_shutdown,
@@ -1130,11 +1131,10 @@ pub enum MsgPackVal {
     Ext(i8, Vec<u8>),
 }
 
-const MAX_FLUENT_JSON_BYTES: usize = 256 * 1024;
 const MAX_MSGPACK_NODES: usize = 16_384;
 
 impl MsgPackVal {
-    fn as_str(&self) -> Option<&str> {
+    pub(super) fn as_str(&self) -> Option<&str> {
         match self {
             Self::Str(s) => Some(s.as_str()),
             _ => None,
@@ -1154,9 +1154,10 @@ impl MsgPackVal {
         }
     }
 
-    fn to_json_string(&self) -> String {
+    pub(super) fn to_json_string(&self) -> String {
         let mut out = String::new();
-        self.write_json(&mut out, MAX_FLUENT_JSON_BYTES);
+        // (a frame is not larger, and what is cut is not JSON)
+        self.write_json(&mut out, 8 * MAX_FLUENT_FRAME);
         out
     }
 
@@ -1462,8 +1463,12 @@ fn decode_mp_inner(
 }
 
 fn decode_mp_str(src: &[u8], pos: &mut usize, n: usize) -> Result<MsgPackVal, bool> {
-    let bytes = mp_take(src, pos, n)?;
-    Ok(MsgPackVal::Str(String::from_utf8_lossy(bytes).into_owned()))
+    let bytes = mp_take(src, pos, n)?.to_vec();
+    // (Fluentd sends its packed entries as a string, and those are no text)
+    Ok(match String::from_utf8(bytes) {
+        Ok(text) => MsgPackVal::Str(text),
+        Err(other) => MsgPackVal::Bin(other.into_bytes()),
+    })
 }
 
 fn decode_mp_array(
@@ -1559,6 +1564,23 @@ pub fn decode_fluent_frame(
     }
 
     let mut enc = OtlpLogBatchEncoder::new("hallow.source.fluent");
+    let mut push = {
+        let (enc, mut records) = (&mut enc, Records::default());
+        move |time: &MsgPackVal, record: &MsgPackVal| {
+            // (Fluent Bit can have the time in a list with what it knows besides the record)
+            let time = match time {
+                MsgPackVal::Array(items) => items.first().unwrap_or(&MsgPackVal::Nil),
+                time => time,
+            };
+            let around = Around {
+                service: svc,
+                time_ns: time.as_timestamp_ns(),
+                attributes: &[(b"fluent.tag", tag.as_bytes())],
+                ..Around::default()
+            };
+            records.push_fluent(enc, record, &around);
+        }
+    };
     match &arr[1] {
         // Forward mode: [tag, [[time, record], ...], option?]
         MsgPackVal::Array(entries) => {
@@ -1566,7 +1588,7 @@ pub fn decode_fluent_frame(
                 if let MsgPackVal::Array(pair) = entry
                     && pair.len() >= 2
                 {
-                    push_fluent_entry(&mut enc, svc, tag, pair[0].as_timestamp_ns(), &pair[1]);
+                    push(&pair[0], &pair[1]);
                 }
             }
         }
@@ -1577,7 +1599,7 @@ pub fn decode_fluent_frame(
             } else {
                 raw.clone()
             };
-            decode_fluent_packed_entries(&unpacked, svc, tag, &mut enc);
+            decode_fluent_packed_entries(&unpacked, &mut push);
         }
         MsgPackVal::Str(raw) if arr.len() <= 3 => {
             let unpacked = if compressed_gzip {
@@ -1585,11 +1607,11 @@ pub fn decode_fluent_frame(
             } else {
                 raw.as_bytes().to_vec()
             };
-            decode_fluent_packed_entries(&unpacked, svc, tag, &mut enc);
+            decode_fluent_packed_entries(&unpacked, &mut push);
         }
         // Message mode: [tag, time, record, option?]
         time_val if arr.len() >= 3 => {
-            push_fluent_entry(&mut enc, svc, tag, time_val.as_timestamp_ns(), &arr[2]);
+            push(time_val, &arr[2]);
         }
         _ => return None,
     }
@@ -1598,35 +1620,17 @@ pub fn decode_fluent_frame(
     Some((wire, n, chunk_ack))
 }
 
-fn decode_fluent_packed_entries(raw: &[u8], svc: &str, tag: &str, enc: &mut OtlpLogBatchEncoder) {
+fn decode_fluent_packed_entries(raw: &[u8], push: &mut impl FnMut(&MsgPackVal, &MsgPackVal)) {
     let mut off = 0usize;
     while off < raw.len() {
         match decode_msgpack(&raw[off..]) {
             MsgPackDecode::Ok(MsgPackVal::Array(pair), consumed) if pair.len() >= 2 => {
-                push_fluent_entry(enc, svc, tag, pair[0].as_timestamp_ns(), &pair[1]);
+                push(&pair[0], &pair[1]);
                 off += consumed;
             }
             _ => break,
         }
     }
-}
-
-fn push_fluent_entry(
-    enc: &mut OtlpLogBatchEncoder,
-    svc: &str,
-    tag: &str,
-    ts_ns: u64,
-    record: &MsgPackVal,
-) {
-    let body = record.to_json_string();
-    enc.push_record(
-        svc.as_bytes(),
-        ts_ns,
-        9,
-        b"INFO",
-        body.as_bytes(),
-        &[(b"fluent.tag", tag.as_bytes())],
-    );
 }
 
 /// Bind and spawn the `Fluentd` / `Fluent Bit` Forward TCP/TLS listener.

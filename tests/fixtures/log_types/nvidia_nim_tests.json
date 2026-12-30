@@ -1,0 +1,74 @@
+{
+  "id": "nvidia_nim",
+  "upstream_repo": "DataDog/integrations-core",
+  "upstream_commit": "2627b93a14969f0006156d0c58514ed9950f6bb8",
+  "upstream_path": "nvidia_nim/assets/logs/nvidia_nim_tests.yaml",
+  "license": "BSD-3-Clause",
+  "tests": [
+    {
+      "sample": "2024-10-30 21:56:25,295 [INFO] PyTorch version 2.3.1 available.",
+      "expected_custom": {
+        "level": "INFO",
+        "timestamp": 1730325385295
+      },
+      "expected_message": "PyTorch version 2.3.1 available.",
+      "expected_status": "info",
+      "expected_service": null,
+      "expected_timestamp": 1730325385295,
+      "expected_tags": [
+        "source:LOGS_SOURCE"
+      ]
+    },
+    {
+      "sample": "2024-10-30 21:58:26,914 [WARNING] [TRT-LLM] [W] Logger level already set from environment. Discard new verbosity: error",
+      "expected_custom": {
+        "component_name": "TRT-LLM",
+        "level": "WARNING",
+        "timestamp": 1730325506914
+      },
+      "expected_message": "Logger level already set from environment. Discard new verbosity: error",
+      "expected_status": "warn",
+      "expected_service": null,
+      "expected_timestamp": 1730325506914,
+      "expected_tags": [
+        "source:LOGS_SOURCE"
+      ]
+    },
+    {
+      "sample": "INFO 2024-10-30 21:56:28.831 ngc_injector.py:152] Valid profile: e45b4b991bbc51d0df3ce53e87060fc3a7f76555406ed534a8479c6faa706987 (tensorrt_llm-a10g-bf16-tp4-latency) on GPUs [0, 1, 2, 3]",
+      "expected_custom": {
+        "level": "INFO",
+        "logger": {
+          "line": "152",
+          "name": "ngc_injector.py"
+        },
+        "timestamp": 1730325388831
+      },
+      "expected_message": "Valid profile: e45b4b991bbc51d0df3ce53e87060fc3a7f76555406ed534a8479c6faa706987 (tensorrt_llm-a10g-bf16-tp4-latency) on GPUs [0, 1, 2, 3]",
+      "expected_status": "info",
+      "expected_service": null,
+      "expected_timestamp": 1730325388831,
+      "expected_tags": [
+        "source:LOGS_SOURCE"
+      ]
+    },
+    {
+      "sample": "WARNING 2024-10-30 21:58:27.670 arg_utils.py:775] Chunked prefill is enabled by default for models with max_model_len > 32K. Currently, chunked prefill might not work with some features or models. If you encounter any issues, please disable chunked prefill by setting --enable-chunked-prefill=False.",
+      "expected_custom": {
+        "level": "WARNING",
+        "logger": {
+          "line": "775",
+          "name": "arg_utils.py"
+        },
+        "timestamp": 1730325507670
+      },
+      "expected_message": "Chunked prefill is enabled by default for models with max_model_len > 32K. Currently, chunked prefill might not work with some features or models. If you encounter any issues, please disable chunked prefill by setting --enable-chunked-prefill=False.",
+      "expected_status": "warn",
+      "expected_service": null,
+      "expected_timestamp": 1730325507670,
+      "expected_tags": [
+        "source:LOGS_SOURCE"
+      ]
+    }
+  ]
+}

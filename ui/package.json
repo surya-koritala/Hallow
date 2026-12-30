@@ -6,9 +6,11 @@
   "scripts": {
     "dev": "vite",
     "typecheck": "tsc --noEmit",
+    "test": "node --test test/*.test.ts",
     "build": "vite build"
   },
   "dependencies": {
+    "@decimalturn/toml-patch": "3.3.6",
     "solid-js": "^1.9.5"
   },
   "devDependencies": {

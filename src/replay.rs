@@ -11,16 +11,13 @@
 use crate::arena::KeptSpan;
 use crate::cold::build_object_store;
 use crate::config::ColdTapConfig;
-use crate::destinations::http_sinks::{
-    HttpDeliverOutcome, encode_http_destination_batch, send_http_destination_batch,
-};
-use crate::destinations::wire_sinks::{
-    WireDeliverOutcome, send_kafka_batch, send_nats_batch, send_splunk_s2s_batch, send_syslog_batch,
-};
+use crate::destinations::tryout::send_once;
+use crate::destinations::wire_sinks::Wires;
 use crate::destinations::{DestSignal, DestinationConfig, DestinationKind};
 use crate::framer::TraceBatchFramer;
+use crate::logs::{EmittedLog, LogBatchFramer};
 use crate::sources::{OtlpLogBatchEncoder, mini_json};
-use crate::tls::{HallowHttpClient, build_http_client};
+use crate::tls::build_http_client;
 use crate::wire::append_len_field;
 use arrow_array::cast::AsArray;
 use arrow_array::types::Int32Type;
@@ -32,9 +29,13 @@ use object_store::{ObjectStore, ObjectStoreExt};
 use parquet::arrow::arrow_reader::ParquetRecordBatchReaderBuilder;
 use regex_automata::meta::Regex;
 use serde::Deserialize;
-use std::collections::HashMap;
 use std::io::Read as _;
 use std::time::{Duration, Instant};
+
+mod stored;
+
+pub(crate) use self::stored::RuledLogs;
+pub use self::stored::{SendStored, StoredReport, StoredSender};
 
 /// Declarative cold-to-hot replay job accepted by `hallow replay` CLI and `POST /-/replay`.
 #[derive(Debug, Clone, Deserialize)]
@@ -256,6 +257,11 @@ pub fn parse_destination_kind(raw: &str) -> Option<DestinationKind> {
         "gcp_logging" | "cloud_logging" => Some(DestinationKind::GcpLogging),
         "azure_monitor" => Some(DestinationKind::AzureMonitor),
         "webhook" => Some(DestinationKind::Webhook),
+        "object_storage" | "s3" => Some(DestinationKind::ObjectStorage),
+        "postgres" | "postgresql" => Some(DestinationKind::Postgres),
+        "redis" | "valkey" => Some(DestinationKind::Redis),
+        "firehose" => Some(DestinationKind::Firehose),
+        "sqs" => Some(DestinationKind::Sqs),
         _ => None,
     }
 }
@@ -386,12 +392,13 @@ pub async fn execute_replay(req: &ReplayRequest) -> Result<ReplayReport, String>
         req.target.kind == DestinationKind::OtlpGrpc,
     )
     .map_err(|e| format!("replay target TLS error: {e}"))?;
+    let wires = Wires::default();
 
     let started = Instant::now();
     let batch_size = req.batch_size.clamp(1, 8_192);
     let mut report = ReplayReport::default();
 
-    let objects = list_candidate_objects(&store, &prefix, &filter, &mut report.files_pruned).await;
+    let objects = list_candidate_objects(&store, &prefix, &filter, &mut report).await;
     let mut pacer = RatePacer::new(req.max_events_per_sec);
 
     for path in objects {
@@ -422,7 +429,7 @@ pub async fn execute_replay(req: &ReplayRequest) -> Result<ReplayReport, String>
 
         for (payload, count) in batches {
             pacer.pace(count as u64).await;
-            match deliver_replay_batch(&client, &req.target, filter.signal, &payload).await {
+            match send_once(&client, &wires, &req.target, filter.signal, &payload).await {
                 Ok((_, bytes)) => {
                     report.rows_replayed += count as u64;
                     report.batches_sent += 1;
@@ -437,49 +444,6 @@ pub async fn execute_replay(req: &ReplayRequest) -> Result<ReplayReport, String>
 
     report.elapsed_ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
     Ok(report)
-}
-
-async fn deliver_replay_batch(
-    client: &HallowHttpClient,
-    cfg: &DestinationConfig,
-    signal: DestSignal,
-    payload: &Bytes,
-) -> Result<(usize, usize), String> {
-    match cfg.kind {
-        DestinationKind::Kafka => match send_kafka_batch(cfg, payload).await {
-            WireDeliverOutcome::Delivered { events, bytes } => Ok((events, bytes)),
-            WireDeliverOutcome::Failed(r) => Err(r),
-        },
-        DestinationKind::Nats => match send_nats_batch(cfg, payload).await {
-            WireDeliverOutcome::Delivered { events, bytes } => Ok((events, bytes)),
-            WireDeliverOutcome::Failed(r) => Err(r),
-        },
-        DestinationKind::Syslog => match send_syslog_batch(cfg, payload).await {
-            WireDeliverOutcome::Delivered { events, bytes } => Ok((events, bytes)),
-            WireDeliverOutcome::Failed(r) => Err(r),
-        },
-        DestinationKind::SplunkS2s => match send_splunk_s2s_batch(cfg, payload).await {
-            WireDeliverOutcome::Delivered { events, bytes } => Ok((events, bytes)),
-            WireDeliverOutcome::Failed(r) => Err(r),
-        },
-        _ => {
-            let Some(batch) = encode_http_destination_batch(cfg, signal, payload) else {
-                return Ok((0, 0));
-            };
-            match send_http_destination_batch(client, cfg, &batch).await {
-                HttpDeliverOutcome::Delivered {
-                    events,
-                    bytes,
-                    not_taken,
-                    ..
-                } => match not_taken.count() {
-                    0 => Ok((events, bytes)),
-                    n => Err(format!("{n} of {events} not taken: {}", not_taken.reason)),
-                },
-                HttpDeliverOutcome::Failed { reason, .. } => Err(reason),
-            }
-        }
-    }
 }
 
 struct RatePacer {
@@ -522,7 +486,7 @@ async fn list_candidate_objects(
     store: &std::sync::Arc<dyn ObjectStore>,
     prefix: &str,
     filter: &CompiledFilter,
-    files_pruned: &mut u64,
+    report: &mut ReplayReport,
 ) -> Vec<ObjPath> {
     let mut stack: Vec<Option<ObjPath>> = vec![if prefix.is_empty() {
         None
@@ -538,6 +502,7 @@ async fn list_candidate_objects(
 
     while let Some(dir) = stack.pop() {
         let Ok(listed) = store.list_with_delimiter(dir.as_ref()).await else {
+            report.failures += 1;
             continue;
         };
         for sub in listed.common_prefixes {
@@ -548,11 +513,11 @@ async fn list_candidate_objects(
                     .split('/')
                     .any(|seg| seg.eq_ignore_ascii_case(other_signal_dir))
             {
-                *files_pruned += 1;
+                report.files_pruned += 1;
                 continue;
             }
             if !partition_prefix_overlaps_range(sub_str, filter.from_ns, filter.to_ns) {
-                *files_pruned += 1;
+                report.files_pruned += 1;
                 continue;
             }
             stack.push(Some(sub));
@@ -563,7 +528,7 @@ async fn list_candidate_objects(
                 continue;
             }
             if !partition_prefix_overlaps_range(p, filter.from_ns, filter.to_ns) {
-                *files_pruned += 1;
+                report.files_pruned += 1;
                 continue;
             }
             out.push(meta.location);
@@ -584,6 +549,17 @@ fn is_replayable_extension(path: &str) -> bool {
         || low.ends_with(".jsonl.gz")
         || low.ends_with(".ndjson.zst")
         || low.ends_with(".jsonl.zst")
+}
+
+/// Before 0.29 a file could have events that are this much later than the hour in its path, because it
+/// was filed under the hour of the first one.
+const LATER_NS: u64 = 600 * 1_000_000_000;
+
+/// When an archive file was written, in ns. Its name ends with that and a number.
+fn written_ns(path: &str) -> Option<u64> {
+    let name = path.rsplit('/').next()?.strip_suffix(".parquet")?;
+    let ms: u64 = name.rsplit('-').nth(1)?.parse().ok()?;
+    ms.checked_mul(1_000_000)
 }
 
 /// Checks whether a Hive UTC partition prefix (`year=YYYY/month=MM/day=DD/hour=HH`) overlaps `[from_ns, to_ns]`.
@@ -637,7 +613,10 @@ pub fn partition_prefix_overlaps_range(
     if let Some(lo) = from_ns
         && end_ns < lo
     {
-        return false;
+        let is_older = written_ns(path).is_some_and(|written| written < lo);
+        if is_older || end_ns.saturating_add(LATER_NS) < lo {
+            return false;
+        }
     }
     if let Some(hi) = to_ns
         && start_ns > hi
@@ -670,57 +649,16 @@ fn utc_ymdh_to_unix_secs(year: i64, month: u32, day: u32, hour: u32) -> u64 {
     (days as u64) * 86_400 + h * 3_600
 }
 
-struct RawLogBatchPacker {
-    max_records: usize,
-    buffered: usize,
-    by_service: HashMap<String, Vec<u8>>,
-}
-
-impl RawLogBatchPacker {
-    fn new(max_records: usize) -> Self {
-        Self {
-            max_records: max_records.max(1),
-            buffered: 0,
-            by_service: HashMap::new(),
-        }
-    }
-
-    fn push(&mut self, service: &str, raw_otlp_log: &[u8]) {
-        let buf = self.by_service.entry(service.to_owned()).or_default();
-        // ScopeLogs.log_records = field 2 (LEN)
-        append_len_field(2, raw_otlp_log, buf);
-        self.buffered += 1;
-    }
-
-    fn should_flush(&self) -> bool {
-        self.buffered >= self.max_records
-    }
-
-    fn take_batch(&mut self) -> Option<(Bytes, usize)> {
-        if self.buffered == 0 {
-            return None;
-        }
-        let count = self.buffered;
-        self.buffered = 0;
-        let mut req = Vec::with_capacity(count * 192);
-        for (svc, records_buf) in self.by_service.drain() {
-            // Resource { attributes (1): KeyValue { key="service.name", value=AnyValue{string_value=svc} } }
-            let mut any = Vec::with_capacity(svc.len() + 8);
-            append_len_field(1, svc.as_bytes(), &mut any);
-            let mut kv = Vec::with_capacity(any.len() + 20);
-            append_len_field(1, b"service.name", &mut kv);
-            append_len_field(2, &any, &mut kv);
-            let mut res = Vec::with_capacity(kv.len() + 8);
-            append_len_field(1, &kv, &mut res);
-
-            // ResourceLogs { resource (1), scope_logs (2): ScopeLogs { log_records (2)... } }
-            let mut rl = Vec::with_capacity(res.len() + records_buf.len() + 16);
-            append_len_field(1, &res, &mut rl);
-            append_len_field(2, &records_buf, &mut rl);
-            append_len_field(1, &rl, &mut req);
-        }
-        Some((Bytes::from(req), count))
-    }
+/// A resource with nothing but the name of the service, for files that do not have the whole one.
+fn resource_of(service: &str) -> Vec<u8> {
+    let mut any = Vec::with_capacity(service.len() + 8);
+    append_len_field(1, service.as_bytes(), &mut any);
+    let mut kv = Vec::with_capacity(any.len() + 20);
+    append_len_field(1, b"service.name", &mut kv);
+    append_len_field(2, &any, &mut kv);
+    let mut resource = Vec::with_capacity(kv.len() + 8);
+    append_len_field(1, &kv, &mut resource);
+    resource
 }
 
 fn dict_str_at(batch: &RecordBatch, col_name: &str, row: usize) -> Option<String> {
@@ -782,7 +720,7 @@ fn extract_parquet_log_batches(
     };
 
     let mut out = Vec::new();
-    let mut packer = RawLogBatchPacker::new(batch_size);
+    let mut packer = LogBatchFramer::new(batch_size);
 
     for batch_res in reader {
         let Ok(batch) = batch_res else {
@@ -844,7 +782,19 @@ fn extract_parquet_log_batches(
                 continue;
             }
             report.rows_matched += 1;
-            packer.push(&svc, raw_col.value(row));
+            let of_service;
+            packer.push(&EmittedLog {
+                raw_resource: match dict_bytes_at(&batch, "raw_resource", row) {
+                    [] => {
+                        of_service = resource_of(&svc);
+                        &of_service
+                    }
+                    resource => resource,
+                },
+                raw_scope: dict_bytes_at(&batch, "raw_scope", row),
+                raw_log_record: raw_col.value(row),
+                again: None,
+            });
             if packer.should_flush()
                 && let Some(b) = packer.take_batch()
             {
@@ -1317,6 +1267,58 @@ mod tests {
     }
 
     #[test]
+    fn a_stored_log_keeps_what_it_belongs_to() {
+        let filter = CompiledFilter::from_req(&ReplayRequest::default()).unwrap();
+        let mut resource = resource_of("shop");
+        let host = b"\x0a\x0d\x0a\x04host\x12\x05\x0a\x03web";
+        resource.extend_from_slice(host);
+        let mut framer = LogBatchFramer::new(10);
+        framer.push(&EmittedLog {
+            raw_resource: &resource,
+            raw_scope: b"\x0a\x03lib",
+            raw_log_record: b"\x2a\x04\x0a\x02hi",
+            again: None,
+        });
+        let (logs, _) = framer.take_batch().unwrap();
+        let mut columns = LogArrowBatcher::new(10, 1024, Duration::ZERO);
+        let _ = scan_export_logs_request(&logs, |log| columns.push_log(&log, Instant::now()));
+        let stored = columns.finish_batch(1).unwrap().unwrap().batch;
+        let read = |batch: &RecordBatch| {
+            let file = encode_parquet_zstd(batch, 3).unwrap();
+            let mut report = ReplayReport::default();
+            let batches = extract_parquet_log_batches(file, &filter, 10, &mut report);
+            assert_eq!((batches.len(), report.failures), (1, 0));
+            batches[0].0.clone()
+        };
+        assert_eq!(read(&stored), logs);
+        // A file from before 0.29 only has the service.
+        let old: Vec<usize> = (0..9).collect();
+        let mut found = Vec::new();
+        let _ = scan_export_logs_request(&read(&stored.project(&old).unwrap()), |log| {
+            found.push((log.service_name.to_vec(), log.body.to_vec()));
+        });
+        assert_eq!(found, [(b"shop".to_vec(), b"hi".to_vec())]);
+    }
+
+    #[test]
+    fn files_that_reach_into_the_next_hour_are_read() {
+        let eleven = utc_ymdh_to_unix_secs(2025, 1, 15, 11) * 1_000_000_000;
+        let at = |minute: u64| Some(eleven + minute * 60_000_000_000);
+        let ms = |from: Option<u64>| from.unwrap() / 1_000_000;
+        let hour = "logs/year=2025/month=01/day=15/hour=10";
+        let reads = |path: &str, minute| partition_prefix_overlaps_range(path, at(minute), None);
+        assert!(reads(hour, 0) && reads(hour, 9) && !reads(hour, 11));
+        assert!(reads("logs/year=2025/month=01/day=15", 0));
+        let file = |minute| format!("{hour}/web-1.0a1b2c-{}-000007.parquet", ms(at(minute)));
+        assert!(reads(&file(5), 5) && !reads(&file(4), 5) && !reads(&file(30), 20));
+        assert!(!partition_prefix_overlaps_range(
+            "logs/year=2024",
+            at(0),
+            None
+        ));
+    }
+
+    #[test]
     #[allow(clippy::too_many_lines)]
     fn parser_partition_pruning_and_validation_edge_cases() {
         // JSON & TOML parsers
@@ -1540,7 +1542,7 @@ mod tests {
             ..Default::default()
         };
         assert!(
-            deliver_replay_batch(&client, &dead_k, DestSignal::Logs, &wire)
+            send_once(&client, &Wires::default(), &dead_k, DestSignal::Logs, &wire)
                 .await
                 .is_err()
         );
@@ -1551,7 +1553,7 @@ mod tests {
             ..Default::default()
         };
         assert!(
-            deliver_replay_batch(&client, &dead_s, DestSignal::Logs, &wire)
+            send_once(&client, &Wires::default(), &dead_s, DestSignal::Logs, &wire)
                 .await
                 .is_err()
         );

@@ -1,0 +1,36 @@
+{
+  "id": "ibm_ace",
+  "upstream_repo": "DataDog/integrations-core",
+  "upstream_commit": "2627b93a14969f0006156d0c58514ed9950f6bb8",
+  "upstream_path": "ibm_ace/assets/logs/ibm_ace_tests.yaml",
+  "license": "BSD-3-Clause",
+  "tests": [
+    {
+      "sample": "{\n  \"ibm_processId\" : \"184\",\n  \"ibm_processName\" : \"\",\n  \"module\" : \"integration_server.ACESERVER\",\n  \"ibm_recordtype\" : \"log\",\n  \"ibm_sequence\" : \"1647035715112_0000000000001\",\n  \"type\" : \"ace_message\",\n  \"message\" : \"1990I: Integration server 'ACESERVER' starting initialization; version '12.0.3.0' (64-bit) \",\n  \"ibm_product\" : \"IBM App Connect Enterprise\",\n  \"ibm_message_detail\" : \"1990I: Integration server 'ACESERVER' starting initialization; version '12.0.3.0' (64-bit) \\nThe integration server is starting. \\nNo user action required. \",\n  \"ibm_serverName\" : \"ACESERVER\",\n  \"loglevel\" : \"INFO\",\n  \"host\" : \"9bbd4e2ff0e3\",\n  \"ibm_threadId\" : \"184\",\n  \"ibm_datetime\" : \"2022-03-11T21:55:15.112922\",\n  \"ibm_messageId\" : \"1990I\"\n}",
+      "expected_custom": {
+        "ibm_datetime": "2022-03-11T21:55:15.112922",
+        "ibm_host": "9bbd4e2ff0e3",
+        "ibm_processId": "184",
+        "ibm_processName": "",
+        "ibm_product": "IBM App Connect Enterprise",
+        "ibm_recordtype": "log",
+        "ibm_sequence": "1647035715112_0000000000001",
+        "ibm_serverName": "ACESERVER",
+        "ibm_threadId": "184",
+        "logger": {
+          "name": "1990I"
+        },
+        "loglevel": "INFO",
+        "module": "integration_server.ACESERVER",
+        "type": "ace_message"
+      },
+      "expected_message": "1990I: Integration server 'ACESERVER' starting initialization; version '12.0.3.0' (64-bit) \nThe integration server is starting. \nNo user action required. ",
+      "expected_status": "info",
+      "expected_service": null,
+      "expected_timestamp": 1647035715112,
+      "expected_tags": [
+        "source:LOGS_SOURCE"
+      ]
+    }
+  ]
+}

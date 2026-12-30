@@ -79,6 +79,9 @@ pub struct FileTailConfig {
     /// Threads that read files at the same time. `0` is one thread on the standard path, and as
     /// many as there is work for (up to 8, one per core) on the direct path.
     pub tail_workers: usize,
+    /// What `host.name` says in each log. The name of this machine when not set, and no such field
+    /// when empty. Logs of pods say `k8s.node.name` instead, from the variable `NODE_NAME`.
+    pub host: Option<String>,
 }
 
 impl Default for FileTailConfig {
@@ -96,8 +99,29 @@ impl Default for FileTailConfig {
             container_log_format: ContainerLogFormat::Auto,
             cri_max_partial_bytes: 256 * 1024,
             tail_workers: 0,
+            host: None,
         }
     }
+}
+
+impl FileTailConfig {
+    /// The machine that the files are on.
+    fn machine(&self) -> Machine {
+        let own = || gethostname::gethostname().to_string_lossy().into_owned();
+        let host = self.host.as_ref().map(|name| name.trim().to_owned());
+        let node = std::env::var("NODE_NAME").unwrap_or_default();
+        Machine {
+            host: host.unwrap_or_else(own).into(),
+            node: node.trim().into(),
+        }
+    }
+}
+
+/// The names of the machine that the files are on, or nothing.
+#[derive(Debug, Clone, Default)]
+struct Machine {
+    host: Arc<str>,
+    node: Arc<str>,
 }
 
 /// The files, and how far they were read, that a file source leaves for the one that replaces it when
@@ -155,59 +179,35 @@ pub fn glob_matches(pattern: &str, text: &str) -> bool {
     pi == p.len()
 }
 
-fn walk_recursive_glob(dir: &Path, name_pat: &str, depth: usize, out: &mut Vec<PathBuf>) {
-    if depth > 16 {
-        return;
-    }
-    let Ok(entries) = std::fs::read_dir(dir) else {
-        return;
-    };
-    for entry in entries.flatten() {
-        let ep = entry.path();
-        if ep.is_dir() {
-            walk_recursive_glob(&ep, name_pat, depth + 1, out);
-        } else if ep.is_file()
-            && let Some(fname) = ep.file_name().and_then(|s| s.to_str())
-            && glob_matches(name_pat, fname)
-        {
-            out.push(ep);
-        }
-    }
+/// `*` and `?` stay in one folder, and `**` is any number of folders.
+const PATTERN_RULES: glob::MatchOptions = glob::MatchOptions {
+    case_sensitive: true,
+    require_literal_separator: true,
+    require_literal_leading_dot: false,
+};
+
+/// `**` at the end finds the files too, not only the folders.
+fn file_pattern(raw: &str) -> String {
+    let inner = if raw.ends_with("**") { "/*" } else { "" };
+    format!("{raw}{inner}")
+}
+
+/// Why a pattern in `paths` cannot be used.
+pub(crate) fn pattern_error(raw: &str) -> Option<String> {
+    let err = glob::Pattern::new(&file_pattern(raw)).err()?;
+    Some(format!("sources.files.paths has '{raw}': {}", err.msg))
 }
 
 fn expand_watch_paths(patterns: &[String]) -> Vec<PathBuf> {
     let mut out = Vec::new();
     for raw in patterns {
-        if let Some((prefix, rest)) = raw.split_once("**") {
-            let root = if prefix.trim().is_empty() {
-                Path::new(".")
-            } else {
-                Path::new(prefix.trim_end_matches('/'))
-            };
-            let name_pat = Path::new(rest.trim_start_matches('/'))
-                .file_name()
-                .and_then(|s| s.to_str())
-                .unwrap_or("*");
-            walk_recursive_glob(root, name_pat, 0, &mut out);
-            continue;
-        }
-        let p = Path::new(raw);
-        if raw.contains('*') || raw.contains('?') {
-            let dir = p.parent().unwrap_or_else(|| Path::new("."));
-            let name_pat = p.file_name().and_then(|s| s.to_str()).unwrap_or("*");
-            if let Ok(entries) = std::fs::read_dir(dir) {
-                for entry in entries.flatten() {
-                    let ep = entry.path();
-                    if ep.is_file()
-                        && let Some(fname) = ep.file_name().and_then(|s| s.to_str())
-                        && glob_matches(name_pat, fname)
-                    {
-                        out.push(ep);
-                    }
-                }
-            }
-        } else if p.is_file() {
-            out.push(p.to_path_buf());
+        let path = Path::new(raw);
+        if path.is_file() {
+            out.push(path.to_path_buf());
+        } else if raw.contains(['*', '?', '['])
+            && let Ok(found) = glob::glob_with(&file_pattern(raw), PATTERN_RULES)
+        {
+            out.extend(found.flatten().filter(|path| path.is_file()));
         }
     }
     out.sort();
@@ -274,10 +274,11 @@ struct Origin {
     path: String,
     service: String,
     pod: Option<K8sPodLogMeta>,
+    machine: Machine,
 }
 
 impl Origin {
-    fn new(path: &Path, default_service: &str) -> Self {
+    fn new(path: &Path, default_service: &str, machine: Machine) -> Self {
         let key = path.to_string_lossy().into_owned();
         let pod = parse_k8s_pod_log_path(&key);
         let service = match &pod {
@@ -292,12 +293,13 @@ impl Origin {
             path: key,
             service,
             pod,
+            machine,
         }
     }
 
     /// The attributes of its logs from `stream`. Those without a key are not there.
-    fn attributes<'a>(&'a self, stream: &'a str) -> [(&'static [u8], &'a [u8]); 6] {
-        let mut all: [(&[u8], &[u8]); 6] = [(b"", b""); 6];
+    fn attributes<'a>(&'a self, stream: &'a str) -> [(&'static [u8], &'a [u8]); 7] {
+        let mut all: [(&[u8], &[u8]); 7] = [(b"", b""); 7];
         all[0] = (b"log.file.path", self.path.as_bytes());
         if !stream.is_empty() {
             all[1] = (b"log.iostream", stream.as_bytes());
@@ -307,6 +309,13 @@ impl Origin {
             all[3] = (b"k8s.pod.name", pod.pod.as_bytes());
             all[4] = (b"k8s.pod.uid", pod.uid.as_bytes());
             all[5] = (b"k8s.container.name", pod.container.as_bytes());
+        }
+        let (name, machine) = match &self.pod {
+            Some(_) => (&b"k8s.node.name"[..], &self.machine.node),
+            None => (&b"host.name"[..], &self.machine.host),
+        };
+        if !machine.is_empty() {
+            all[6] = (name, machine.as_bytes());
         }
         all
     }
@@ -400,9 +409,10 @@ struct Watched {
 }
 
 impl Watched {
-    fn new(path: PathBuf, id: FileId, offset: u64, default_service: &str) -> Self {
+    fn new(path: PathBuf, id: FileId, offset: u64, cfg: &FileTailConfig, on: &Machine) -> Self {
+        let origin = Origin::new(&path, &cfg.default_service, on.clone());
         Self {
-            origin: Arc::new(Origin::new(&path, default_service)),
+            origin: Arc::new(origin),
             path,
             id,
             offset,
@@ -640,20 +650,23 @@ struct Reader {
     next: usize,
     /// Only give out more of a file when its last chunk is done, to keep its logs in order.
     in_order: bool,
+    machine: Machine,
 }
 
 impl Reader {
     fn new(cfg: &FileTailConfig) -> Self {
+        let machine = cfg.machine();
         let saved = load_checkpoints(&cfg.checkpoint_path).into_iter();
         let files = saved.map(|(path, cursor)| {
             let id = FileId {
                 device: None,
                 inode: cursor.inode,
             };
-            Watched::new(path.into(), id, cursor.offset, &cfg.default_service)
+            Watched::new(path.into(), id, cursor.offset, cfg, &machine)
         });
         Self {
             files: files.collect(),
+            machine: machine.clone(),
             ..Self::default()
         }
     }
@@ -716,7 +729,7 @@ impl Reader {
                 files.extend(old.file.is_some().then_some(old));
             }
             let offset = if from_start { 0 } else { len };
-            let mut file = Watched::new(path, id, offset, &cfg.default_service);
+            let mut file = Watched::new(path, id, offset, cfg, &self.machine);
             file.set_len(len, now);
             files.push(file);
         }
@@ -960,7 +973,7 @@ impl Shared {
     /// The state of the direct path, when logs from files can take it now.
     fn direct_state(&self) -> Option<Arc<DirectLogState>> {
         let ctx = self.direct.as_ref()?;
-        if self.cfg.multiline || ctx.capture.is_active() {
+        if self.cfg.multiline {
             return None;
         }
         let state = Arc::clone(&ctx.state_rx.borrow());
@@ -1524,6 +1537,38 @@ mod tests {
     }
 
     #[test]
+    fn logs_say_which_machine_they_are_from() {
+        let machine_of = |host: Option<&str>| {
+            let cfg = FileTailConfig {
+                host: host.map(str::to_owned),
+                ..FileTailConfig::default()
+            };
+            cfg.machine().host.to_string()
+        };
+        assert!(!machine_of(None).is_empty());
+        assert_eq!(machine_of(Some(" web-1 ")), "web-1");
+        assert_eq!(machine_of(Some("")), "");
+
+        let said = |path: &str, host: &str, node: &str| {
+            let machine = Machine {
+                host: host.into(),
+                node: node.into(),
+            };
+            let origin = Origin::new(Path::new(path), "files", machine);
+            let [.., (name, value)] = origin.attributes("");
+            [name, value].map(|text| String::from_utf8_lossy(text).into_owned())
+        };
+        let pod = "/var/log/pods/shop_api-7d4_0f9c2f6e-1b1a-4c58-9d5e-5b8f3f1c2a77/api/0.log";
+        assert_eq!(
+            said("/var/log/app.log", "web-1", "node-1"),
+            ["host.name", "web-1"]
+        );
+        assert_eq!(said("/var/log/app.log", "", "node-1"), ["", ""]);
+        assert_eq!(said(pod, "web-1", "node-1"), ["k8s.node.name", "node-1"]);
+        assert_eq!(said(pod, "web-1", ""), ["", ""]);
+    }
+
+    #[test]
     fn a_rotated_file_is_read_to_its_end_and_not_again() {
         let dir = Dir::new("tail-rotate");
         // The pattern also matches the new name of the old file.
@@ -1816,6 +1861,40 @@ mod tests {
         assert!(glob_matches("app-*.log", "app-01.log"));
         assert!(glob_matches("a?c", "abc"));
         assert!(!glob_matches("*.txt", "app.log"));
+
+        let root = std::env::temp_dir().join(format!("hallow-patterns-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        for name in [
+            "a/1/x.log",
+            "a/2/y.log",
+            "a/2/deep/z.log",
+            "a/2/y.txt",
+            "b/x.log",
+        ] {
+            let path = root.join(name);
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(path, "").unwrap();
+        }
+        let found = |pattern: &str| {
+            let paths = expand_watch_paths(&[format!("{}/{pattern}", root.display())]);
+            let names = paths.iter().map(|path| path.strip_prefix(&root).unwrap());
+            names
+                .map(|name| name.display().to_string())
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(found("a/*/*.log"), ["a/1/x.log", "a/2/y.log"]);
+        assert_eq!(found("*/2/y.*"), ["a/2/y.log", "a/2/y.txt"]);
+        assert_eq!(
+            found("a/**/*.log"),
+            ["a/1/x.log", "a/2/deep/z.log", "a/2/y.log"]
+        );
+        assert_eq!(found("**/2/**/*.log"), ["a/2/deep/z.log", "a/2/y.log"]);
+        assert_eq!(found("a/2/**").len(), 3);
+        assert_eq!(found("b/x.log"), ["b/x.log"]);
+        assert!(found("c/*.log").is_empty());
+        assert!(pattern_error("/var/log/a**/x").is_some());
+        assert_eq!(pattern_error("/var/log/**/*.log"), None);
+        std::fs::remove_dir_all(&root).unwrap();
     }
 
     #[tokio::test]

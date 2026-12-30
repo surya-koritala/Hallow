@@ -1,0 +1,138 @@
+# Settings of Cribl Stream with names, dates, labels, and pipelines of inputs and outputs.
+inputs:
+  app:
+    type: file
+    path: /logs
+    filenames: ["*/app*.log", "!*/app-old*.log"]
+    pipeline: pre
+    metadata:
+      - {name: team, value: "'core'"}
+  web:
+    type: file
+    path: /logs
+    filenames: ["*/web*.log"]
+  sys:
+    type: syslog
+    host: 0.0.0.0
+    tcpPort: 5140
+pipelines:
+  pre:
+    conf:
+      functions:
+        - id: eval
+          filter: "true"
+          conf:
+            add:
+              - {name: size, value: "_raw.length"}
+              - {name: __at, value: "'pre'"}
+  post:
+    conf:
+      functions:
+        - id: eval
+          filter: "__at=='pre'"
+          conf:
+            add: [{name: out, value: "'http'"}]
+            remove: [source]
+  inner:
+    conf:
+      functions:
+        - id: eval
+          filter: "true"
+          conf:
+            add: [{name: inside, value: "'yes'"}]
+  files_only:
+    conf:
+      functions:
+        - id: chain
+          filter: "__inputId.startsWith('file:')"
+          conf: {processor: inner}
+  parsed:
+    conf:
+      functions:
+        - id: serde
+          filter: "true"
+          conf: {mode: extract, type: json, srcField: _raw}
+        - id: eval
+          filter: "true"
+          conf:
+            add: [{name: note, value: "`${level} from ${user.name}`"}]
+            remove: ["t*", ok]
+            keep: [team]
+        - id: eval
+          filter: "level=='error'"
+          final: true
+          conf:
+            add: [{name: page, value: "'yes'"}]
+        - id: eval
+          filter: "true"
+          conf:
+            add: [{name: calm, value: "'yes'"}]
+  web:
+    conf:
+      functions:
+        - id: regex_extract
+          filter: "true"
+          conf:
+            source: _raw
+            regex: "/^(?<client>\\S+) (?<level>\\w+)/"
+        - id: regex_filter
+          filter: "true"
+          conf: {field: _raw, regex: "/^10\\.0\\.0\\.1\\d /"}
+        - id: eval
+          filter: "true"
+          conf:
+            remove: ["*"]
+            keep: [_raw, "lev*", host, source]
+routes:
+  routes:
+    - {id: es, filter: "__inputId=='file:app'", pipeline: parsed, output: es, final: false}
+    - {id: ch, filter: "__inputId=='file:app'", pipeline: parsed, output: ch, final: false}
+    - {id: lake, filter: "true", pipeline: files_only, output: lake, final: false}
+    - {id: http, filter: "true", pipeline: passthru, output: http, final: false}
+    - {id: sys, filter: "__inputId.startsWith('syslog:')", pipeline: passthru, output: stream}
+    - {id: web, filter: "__inputId=='file:web'", pipeline: web, output: loki, final: false}
+    - {id: dd, filter: "__inputId=='file:web'", pipeline: web, output: dd, final: true}
+outputs:
+  es:
+    type: elastic
+    url: http://es:9200/_bulk
+    index: "`app-${C.Time.strftime(_time, '%Y.%m.%d')}`"
+  stream:
+    type: elastic
+    url: http://es:9200/_bulk
+    index: "'net-' + appname"
+  loki:
+    type: loki
+    url: http://loki:3100/loki/api/v1/push
+    message: _raw
+    labels:
+      - {name: job, value: "'web'"}
+      - {name: level, value: level}
+  dd:
+    type: datadog
+    site: eu
+    apiKey: "${DD_KEY}"
+    message: _raw
+    service: shop
+    tags: ["env:prod"]
+  http:
+    type: webhook
+    url: http://hook:8080/in
+    format: json_array
+    pipeline: post
+  lake:
+    type: s3
+    bucket: "'lake'"
+    region: us-east-1
+    destPath: "'raw'"
+    partitionExpr: "C.Time.strftime(_time ? _time : Date.now()/1000, '%Y/%m/%d')"
+  ch:
+    type: click_house
+    url: http://ch:8123
+    database: default
+    tableName: logs
+    mappingType: custom
+    columnMappings:
+      - {columnName: at, columnValueExpression: _time}
+      - {columnName: machine, columnValueExpression: host}
+      - {columnName: env, columnValueExpression: "'prod'"}

@@ -1,9 +1,14 @@
 //! Worker side of a fleet: heartbeats to the leader, signed policy bundles and
 //! hot reload, with failover between leaders.
 
+use crate::agents::AgentsReport;
+use crate::config::{ColdTapConfig, LogLevel};
+use crate::control::upgrade::{SIGNATURE_FILE, UpgradeReport, Upgrader, archive_file};
 use crate::control::{ControlPlaneConfig, hex_decode, hex_encode};
 use crate::destinations::push_json_str;
-use crate::sources::mini_json;
+use crate::log_types::LogTypesReport;
+use crate::obslog::log_event;
+use crate::patterns::PatternsReport;
 use crate::tls::{HallowHttpClient, build_http_client, read_body};
 use bytes::Bytes;
 use http::header::{AUTHORIZATION, CONTENT_TYPE, LOCATION};
@@ -11,6 +16,7 @@ use http::{Method, Request, Response, StatusCode};
 use http_body_util::Full;
 use hyper::body::Incoming;
 use ring::{digest, hmac};
+use serde::{Deserialize, Serialize};
 use std::fmt::Write as _;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
@@ -18,8 +24,12 @@ use std::time::Duration;
 use tokio::sync::watch;
 use tokio::task::JoinHandle;
 
+/// How often the leader hears what agents did and which logs come most.
+const DETAILS_EVERY_MS: u64 = 10_000;
 const MAX_ANSWER_BYTES: usize = 32 * 1024 * 1024;
 const ANSWER_TIMEOUT: Duration = Duration::from_secs(15);
+const MAX_RELEASE_BYTES: usize = 256 * 1024 * 1024;
+const RELEASE_TIMEOUT: Duration = Duration::from_mins(10);
 
 /// Compute SHA-256 hex digest of a TOML policy bundle.
 pub fn compute_bundle_sha256(config_toml: &str) -> String {
@@ -71,7 +81,8 @@ pub fn verify_bundle_hmac(
 }
 
 /// Per-destination telemetry summary reported by a worker in its heartbeat.
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
 pub struct WorkerDestSnapshot {
     pub name: String,
     pub kind: String,
@@ -86,10 +97,21 @@ pub struct WorkerDestSnapshot {
     pub dlq_written: u64,
     pub dlq_replayed: u64,
     pub failovers: u64,
+    /// How long nothing has got through, in ms. `0` while it works.
+    pub failing_ms: u64,
+    /// What went wrong last.
+    pub problem: String,
+    /// Logs and spans that it refused for good.
+    pub refused: u64,
+    /// Logs and spans that were lost on the way.
+    pub dropped: u64,
+    /// Logs that it did not get, because they are like others before them.
+    pub held_back: u64,
 }
 
 /// Heartbeat payload sent periodically from a Worker Agent to the Leader.
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
 pub struct WorkerHeartbeat {
     pub worker_id: String,
     pub group: String,
@@ -100,11 +122,14 @@ pub struct WorkerHeartbeat {
     pub last_reload_error: String,
     pub logs_ingested: u64,
     pub spans_ingested: u64,
+    /// Logs that went to the archive alone, because they are like others before them.
     pub logs_folded: u64,
     /// Summary records sent in place of folded logs (`0` from workers older than v0.28).
     pub logs_summaries: u64,
     /// Logs dropped by pipeline rules before they reach the folder and `logs_ingested`.
     pub rules_dropped: u64,
+    /// Logs and spans that no route takes to a destination.
+    pub unrouted: u64,
     pub traces_dropped: u64,
     pub pii_redactions: u64,
     pub dest_events_sent: u64,
@@ -112,10 +137,71 @@ pub struct WorkerHeartbeat {
     pub dest_dlq_written: u64,
     pub cpu_shards: u64,
     pub destinations: Vec<WorkerDestSnapshot>,
+    /// Where this machine stores full copies of its logs, for searching from the leader.
+    pub archive: Option<ArchivePlace>,
+    /// Parts of the settings that this machine's own file has, such as `pii`.
+    pub own_parts: Vec<String>,
+    /// It is being stopped, so its silence after this is no surprise.
+    pub stopping: bool,
+    /// It runs in Kubernetes, where a new one with another name takes its place.
+    pub in_kubernetes: bool,
+    /// From a machine older than v0.29, which does not say what is wrong.
+    #[serde(default = "yes")]
+    pub is_old: bool,
+    pub upgrade: UpgradeReport,
+    /// What agents did since the start. Not in every report.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub agents: Option<AgentsReport>,
+    /// The kinds of logs that come most. Not in every report.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub patterns: Option<PatternsReport>,
+    /// The types of logs that were found. Not in every report.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub log_types: Option<LogTypesReport>,
 }
 
-/// Records received and records removed (rules, folding net of the summaries sent instead, trace
-/// sampling), so a console can show the cut that destinations really see.
+const fn yes() -> bool {
+    true
+}
+
+/// A folder with stored logs, and how to reach it.
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(default)]
+pub struct ArchivePlace {
+    /// `file://`, `s3://`, `gs://` or `az://` address.
+    pub source: String,
+    pub region: String,
+    pub endpoint: String,
+    pub allow_http: bool,
+    /// Everything that comes in is stored, also after a crash or an outage.
+    pub keeps_all: bool,
+}
+
+impl ArchivePlace {
+    /// The folder that `[cold_tap]` writes to, when it is on.
+    pub fn of(tap: &ColdTapConfig) -> Option<Self> {
+        tap.enabled.then(|| Self {
+            source: tap.destination.clone(),
+            region: tap.region.clone(),
+            endpoint: tap.endpoint.clone(),
+            allow_http: tap.allow_http,
+            keeps_all: tap.keeps_all(),
+        })
+    }
+
+    /// Append the fields as JSON, without braces.
+    pub fn write_json_fields(&self, out: &mut String) {
+        out.push_str("\"source\":");
+        push_json_str(out, &self.source);
+        out.push_str(",\"region\":");
+        push_json_str(out, &self.region);
+        out.push_str(",\"endpoint\":");
+        push_json_str(out, &self.endpoint);
+        let _ = write!(out, ",\"allow_http\":{}", self.allow_http);
+    }
+}
+
+/// Records received and records removed (rules, routes, only new logs, trace sampling), so a console can show the cut that destinations really see.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct VolumeCut {
     pub received: u64,
@@ -134,7 +220,8 @@ impl VolumeCut {
                 .logs_folded
                 .saturating_sub(hb.logs_summaries)
                 .saturating_add(hb.traces_dropped)
-                .saturating_add(hb.rules_dropped),
+                .saturating_add(hb.rules_dropped)
+                .saturating_add(hb.unrouted),
         }
     }
 
@@ -150,166 +237,34 @@ impl VolumeCut {
 }
 
 impl WorkerHeartbeat {
-    /// Serialize heartbeat to compact JSON.
     pub fn to_json(&self) -> String {
-        let mut out = String::with_capacity(512);
-        out.push_str("{\"worker_id\":");
-        push_json_str(&mut out, &self.worker_id);
-        out.push_str(",\"group\":");
-        push_json_str(&mut out, &self.group);
-        out.push_str(",\"hallow_version\":");
-        push_json_str(&mut out, &self.hallow_version);
-        out.push_str(",\"admin_url\":");
-        push_json_str(&mut out, &self.admin_url);
-        let _ = write!(
-            out,
-            ",\"applied_version\":{},\"applied_sha256\":",
-            self.applied_version
-        );
-        push_json_str(&mut out, &self.applied_sha256);
-        out.push_str(",\"last_reload_error\":");
-        push_json_str(&mut out, &self.last_reload_error);
-        let _ = write!(
-            out,
-            ",\"logs_ingested\":{},\"spans_ingested\":{},\"logs_folded\":{},\"logs_summaries\":{},\"rules_dropped\":{},\"traces_dropped\":{},\"pii_redactions\":{},\"dest_events_sent\":{},\"dest_failures\":{},\"dest_dlq_written\":{},\"cpu_shards\":{},\"destinations\":[",
-            self.logs_ingested,
-            self.spans_ingested,
-            self.logs_folded,
-            self.logs_summaries,
-            self.rules_dropped,
-            self.traces_dropped,
-            self.pii_redactions,
-            self.dest_events_sent,
-            self.dest_failures,
-            self.dest_dlq_written,
-            self.cpu_shards
-        );
-        for (i, d) in self.destinations.iter().enumerate() {
-            if i > 0 {
-                out.push(',');
-            }
-            out.push_str("{\"name\":");
-            push_json_str(&mut out, &d.name);
-            out.push_str(",\"kind\":");
-            push_json_str(&mut out, &d.kind);
-            out.push_str(",\"endpoint\":");
-            push_json_str(&mut out, &d.endpoint);
-            out.push_str(",\"resource\":");
-            push_json_str(&mut out, &d.resource);
-            out.push_str(",\"compression\":");
-            push_json_str(&mut out, &d.compression);
-            out.push_str(",\"dlq_uri\":");
-            push_json_str(&mut out, &d.dlq_uri);
-            let _ = write!(
-                out,
-                ",\"events_sent\":{},\"batches_sent\":{},\"bytes_sent\":{},\"failures\":{},\"dlq_written\":{},\"dlq_replayed\":{},\"failovers\":{}}}",
-                d.events_sent,
-                d.batches_sent,
-                d.bytes_sent,
-                d.failures,
-                d.dlq_written,
-                d.dlq_replayed,
-                d.failovers
-            );
-        }
-        out.push_str("]}");
-        out
+        serde_json::to_string(self).unwrap_or_default()
     }
 
     #[cfg(feature = "enterprise")]
     pub(crate) fn from_json(raw: &[u8]) -> Result<Self, String> {
-        let mut hb = Self::default();
-        let ok = mini_json::for_each_object_field(raw, |k, v| match k {
-            "worker_id" => hb.worker_id = mini_json::value_as_string(v),
-            "group" => hb.group = mini_json::value_as_string(v),
-            "hallow_version" => hb.hallow_version = mini_json::value_as_string(v),
-            "admin_url" => hb.admin_url = mini_json::value_as_string(v),
-            "applied_version" => hb.applied_version = parse_u64_slice(v),
-            "applied_sha256" => hb.applied_sha256 = mini_json::value_as_string(v),
-            "last_reload_error" => hb.last_reload_error = mini_json::value_as_string(v),
-            "logs_ingested" => hb.logs_ingested = parse_u64_slice(v),
-            "spans_ingested" => hb.spans_ingested = parse_u64_slice(v),
-            "logs_folded" => hb.logs_folded = parse_u64_slice(v),
-            "logs_summaries" => hb.logs_summaries = parse_u64_slice(v),
-            "rules_dropped" => hb.rules_dropped = parse_u64_slice(v),
-            "traces_dropped" => hb.traces_dropped = parse_u64_slice(v),
-            "pii_redactions" => hb.pii_redactions = parse_u64_slice(v),
-            "dest_events_sent" => hb.dest_events_sent = parse_u64_slice(v),
-            "dest_failures" => hb.dest_failures = parse_u64_slice(v),
-            "dest_dlq_written" => hb.dest_dlq_written = parse_u64_slice(v),
-            "cpu_shards" => hb.cpu_shards = parse_u64_slice(v),
-            "destinations" => {
-                let _ = mini_json::for_each_array_item(v, |item| {
-                    let mut d = WorkerDestSnapshot::default();
-                    let _ = mini_json::for_each_object_field(item, |dk, dv| match dk {
-                        "name" => d.name = mini_json::value_as_string(dv),
-                        "kind" => d.kind = mini_json::value_as_string(dv),
-                        "endpoint" => d.endpoint = mini_json::value_as_string(dv),
-                        "resource" => d.resource = mini_json::value_as_string(dv),
-                        "compression" => d.compression = mini_json::value_as_string(dv),
-                        "dlq_uri" => d.dlq_uri = mini_json::value_as_string(dv),
-                        "events_sent" => d.events_sent = parse_u64_slice(dv),
-                        "batches_sent" => d.batches_sent = parse_u64_slice(dv),
-                        "bytes_sent" => d.bytes_sent = parse_u64_slice(dv),
-                        "failures" => d.failures = parse_u64_slice(dv),
-                        "dlq_written" => d.dlq_written = parse_u64_slice(dv),
-                        "dlq_replayed" => d.dlq_replayed = parse_u64_slice(dv),
-                        "failovers" => d.failovers = parse_u64_slice(dv),
-                        _ => {}
-                    });
-                    if !d.name.is_empty() {
-                        hb.destinations.push(d);
-                    }
-                });
-            }
-            _ => {}
-        });
-        if !ok || hb.worker_id.trim().is_empty() {
-            return Err("heartbeat requires valid JSON with non-empty worker_id".to_owned());
+        let mut hb: Self =
+            serde_json::from_slice(raw).map_err(|e| format!("this is not a heartbeat: {e}"))?;
+        if hb.worker_id.trim().is_empty() {
+            return Err("a heartbeat needs a worker_id".to_owned());
         }
         if hb.group.trim().is_empty() {
             "default".clone_into(&mut hb.group);
         }
+        hb.destinations.retain(|dest| !dest.name.is_empty());
         Ok(hb)
     }
 }
 
 /// Leader's directive returned to a worker on every heartbeat.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
 pub struct HeartbeatReply {
     pub target_version: u64,
     pub target_sha256: String,
     pub canary_assigned: bool,
-}
-
-impl HeartbeatReply {
-    /// Serialize reply as compact JSON.
-    pub fn to_json(&self) -> String {
-        let mut out = String::with_capacity(128);
-        let _ = write!(
-            out,
-            "{{\"target_version\":{},\"target_sha256\":",
-            self.target_version
-        );
-        push_json_str(&mut out, &self.target_sha256);
-        let _ = write!(out, ",\"canary_assigned\":{}}}", self.canary_assigned);
-        out
-    }
-
-    pub(crate) fn from_json(raw: &[u8]) -> Option<Self> {
-        let mut out = Self {
-            target_version: 0,
-            target_sha256: String::new(),
-            canary_assigned: false,
-        };
-        let ok = mini_json::for_each_object_field(raw, |k, v| match k {
-            "target_version" => out.target_version = parse_u64_slice(v),
-            "target_sha256" => out.target_sha256 = mini_json::value_as_string(v),
-            "canary_assigned" => out.canary_assigned = v == b"true",
-            _ => {}
-        });
-        ok.then_some(out)
-    }
+    /// The version of Hallow to change to now, or nothing.
+    pub upgrade_to: String,
 }
 
 /// Live telemetry snapshot provider injected into the Worker Agent by `RunningServer`.
@@ -320,6 +275,22 @@ pub trait WorkerTelemetrySource: Send + Sync + 'static {
     /// # Errors
     /// Returns an error string if TOML validation or live reload fails.
     fn apply_policy_bundle(&self, raw_toml: &str) -> Result<(), String>;
+    /// What agents did since the start.
+    fn agents(&self) -> Option<AgentsReport> {
+        None
+    }
+    /// The kinds of logs that come most.
+    fn patterns(&self) -> Option<PatternsReport> {
+        None
+    }
+    /// The types of logs that were found.
+    fn log_types(&self) -> Option<LogTypesReport> {
+        None
+    }
+    /// Changes the version of this machine when the leader says so.
+    fn upgrader(&self) -> Option<&Arc<Upgrader>> {
+        None
+    }
 }
 
 /// Type alias for Worker Agent configuration (`[control_plane]` with multi-leader HA failover).
@@ -335,6 +306,49 @@ pub struct WorkerAgentState {
     pub last_sha256: Mutex<String>,
     pub last_error: Mutex<String>,
     pub active_leader_url: Mutex<String>,
+    /// When the leader last heard what is not in every report.
+    details_told_ms: AtomicU64,
+    /// What went wrong when this machine last talked to the leader. `None` before the first try.
+    contact: Mutex<Option<String>>,
+}
+
+impl WorkerAgentState {
+    /// The leader that answered last, or nothing before the first answer.
+    pub(crate) fn leader(&self) -> String {
+        self.active_leader_url
+            .lock()
+            .map(|url| url.clone())
+            .unwrap_or_default()
+    }
+
+    /// Resolves when another leader than this one answers.
+    pub(crate) async fn leaves(&self, leader: &str) {
+        while self.leader() == leader {
+            tokio::time::sleep(Duration::from_secs(1)).await;
+        }
+    }
+
+    /// Log when the leader starts or stops answering. An empty text means that it answers.
+    fn note_contact(&self, leader: &str, problem: &str) {
+        let Ok(mut contact) = self.contact.lock() else {
+            return;
+        };
+        if contact.as_deref() == Some(problem) {
+            return;
+        }
+        *contact = Some(problem.to_owned());
+        drop(contact);
+        let leader = ("leader", leader);
+        if problem.is_empty() {
+            log_event(LogLevel::Info, "leader_connected", &[leader]);
+        } else {
+            log_event(
+                LogLevel::Warn,
+                "leader_failed",
+                &[leader, ("error", problem)],
+            );
+        }
+    }
 }
 
 /// Spawn the background Worker Agent inside a Hallow data-plane node.
@@ -379,6 +393,21 @@ pub fn spawn_worker_agent(
                 }
             }
         }
+        let mut last = source.snapshot(agent_state.applied_version.load(Ordering::Acquire), "", "");
+        last.stopping = true;
+        last.agents = source.agents();
+        last.patterns = source.patterns();
+        last.log_types = source.log_types();
+        let leader = agent_state.leader();
+        let goodbye = worker_post_json(
+            &client,
+            &leader_candidates,
+            (!leader.is_empty()).then_some(leader.as_str()),
+            "/api/v1/workers/heartbeat",
+            last.to_json(),
+            auth_token.as_deref(),
+        );
+        let _ = tokio::time::timeout(GOODBYE_TIMEOUT, goodbye).await;
     });
 
     Ok((state, task))
@@ -408,6 +437,8 @@ pub(crate) async fn run_worker_sync_cycle(
 }
 
 const MAX_WORKER_REDIRECT_HOPS: usize = 2;
+/// How long a machine that stops waits for the leader to hear so.
+const GOODBYE_TIMEOUT: Duration = Duration::from_secs(1);
 
 fn extract_url_origin(url: &str) -> Option<String> {
     let scheme_end = url.find("://")?;
@@ -578,9 +609,18 @@ pub(crate) async fn run_worker_sync_cycle_candidates(
         .lock()
         .map(|g| g.clone())
         .unwrap_or_default();
-    let hb = source.snapshot(cur_ver, &cur_sha, &cur_err);
+    let mut hb = source.snapshot(cur_ver, &cur_sha, &cur_err);
+    // This can be long, so it is not in every report.
+    let now_ms = crate::sources::unix_now_ns() / 1_000_000;
+    let told_ms = state.details_told_ms.load(Ordering::Relaxed);
+    let has_details = now_ms.abs_diff(told_ms) >= DETAILS_EVERY_MS;
+    if has_details {
+        hb.agents = source.agents();
+        hb.patterns = source.patterns();
+        hb.log_types = source.log_types();
+    }
 
-    let Some((resp, resolved_base)) = worker_post_json(
+    let answer = worker_post_json(
         client,
         leader_candidates,
         (!preferred.is_empty()).then_some(preferred.as_str()),
@@ -588,12 +628,31 @@ pub(crate) async fn run_worker_sync_cycle_candidates(
         hb.to_json(),
         auth_token,
     )
-    .await
-    else {
+    .await;
+    if let Some(upgrader) = source.upgrader() {
+        let accepted = |(resp, _): &(Response<Incoming>, String)| resp.status().is_success();
+        upgrader.note_leader(answer.as_ref().is_some_and(accepted));
+    }
+    let Some((resp, resolved_base)) = answer else {
+        state.note_contact(&leader_candidates.join(", "), "no answer");
         return;
     };
-    if !resp.status().is_success() {
+    let status = resp.status();
+    if !status.is_success() {
+        let problem = if matches!(status.as_u16(), 401 | 403) {
+            format!(
+                "it refuses the key of this machine ({status}). Make a machine key in the console \
+                 of the leader and set it as control_plane.auth_token"
+            )
+        } else {
+            format!("it answered {status}")
+        };
+        state.note_contact(&resolved_base, &problem);
         return;
+    }
+    state.note_contact(&resolved_base, "");
+    if has_details {
+        state.details_told_ms.store(now_ms, Ordering::Relaxed);
     }
     if let Ok(mut g) = state.active_leader_url.lock() {
         g.clone_from(&resolved_base);
@@ -601,12 +660,27 @@ pub(crate) async fn run_worker_sync_cycle_candidates(
     let Some(body) = read_body(resp, MAX_ANSWER_BYTES, ANSWER_TIMEOUT).await else {
         return;
     };
-    let Some(reply) = HeartbeatReply::from_json(&body) else {
+    let Ok(reply) = serde_json::from_slice::<HeartbeatReply>(&body) else {
         return;
     };
     state
         .canary_assigned
         .store(reply.canary_assigned, Ordering::Release);
+    if let Some(upgrader) = source.upgrader()
+        && upgrader.begin(&reply.upgrade_to)
+    {
+        let (client, upgrader) = (client.clone(), Arc::clone(upgrader));
+        let leaders = leader_candidates.to_vec();
+        let (leader, token) = (resolved_base.clone(), auth_token.map(str::to_owned));
+        tokio::spawn(async move {
+            let version = &reply.upgrade_to;
+            let from = (leaders.as_slice(), leader.as_str(), token.as_deref());
+            upgrader
+                .take(get_release(&client, from, version).await)
+                .await;
+        });
+        return;
+    }
 
     if reply.target_version == 0 || reply.target_version == cur_ver {
         return;
@@ -678,16 +752,38 @@ pub(crate) async fn run_worker_sync_cycle_candidates(
     }
 }
 
-fn record_worker_error(state: &WorkerAgentState, msg: &str) {
-    state.reloads_failed.fetch_add(1, Ordering::Relaxed);
-    if let Ok(mut g) = state.last_error.lock() {
-        msg.clone_into(&mut g);
-    }
+/// Get the release `version` for this machine and its signature from the leader.
+async fn get_release(
+    client: &HallowHttpClient,
+    (leaders, leader, token): (&[String], &str, Option<&str>),
+    version: &str,
+) -> Result<(Bytes, Bytes), String> {
+    let platform = UpgradeReport::platform_here();
+    let get = async |name: &str| {
+        let path = format!("/api/v1/releases/{version}/{name}");
+        let failed = |why: &str| format!("{name} did not come from the leader: {why}");
+        let (resp, _) = worker_get(client, leaders, Some(leader), &path, token)
+            .await
+            .ok_or_else(|| failed("no answer"))?;
+        if !resp.status().is_success() {
+            return Err(failed(&format!("it answered {}", resp.status())));
+        }
+        read_body(resp, MAX_RELEASE_BYTES, RELEASE_TIMEOUT)
+            .await
+            .ok_or_else(|| failed("the connection broke"))
+    };
+    Ok((
+        get(&archive_file(platform)).await?,
+        get(SIGNATURE_FILE).await?,
+    ))
 }
 
-pub(crate) fn parse_u64_slice(raw: &[u8]) -> u64 {
-    std::str::from_utf8(raw)
-        .ok()
-        .and_then(|s| s.trim().parse().ok())
-        .unwrap_or(0)
+fn record_worker_error(state: &WorkerAgentState, msg: &str) {
+    state.reloads_failed.fetch_add(1, Ordering::Relaxed);
+    if let Ok(mut g) = state.last_error.lock()
+        && *g != msg
+    {
+        msg.clone_into(&mut g);
+        log_event(LogLevel::Warn, "leader_settings_failed", &[("error", msg)]);
+    }
 }

@@ -1,0 +1,200 @@
+{
+  "id": "tailscale",
+  "upstream_repo": "DataDog/integrations-extras",
+  "upstream_commit": "567afe854d24e7e1b79396ea1e57af3170fa5645",
+  "upstream_path": "tailscale/assets/logs/tailscale_tests.yaml",
+  "license": "BSD-3-Clause",
+  "tests": [
+    {
+      "sample": "{\n  \"actor\" : {\n    \"displayName\" : \"Alice Architect\",\n    \"loginName\" : \"alice@example.com\",\n    \"id\" : \"123456CNTRL\",\n    \"type\" : \"USER\"\n  },\n  \"eventGroupID\" : \"12345\",\n  \"new\" : \"2023-01-14T20:13:30.134350003Z\",\n  \"old\" : \"0001-01-01T00:00:00Z\",\n  \"origin\" : \"NODE\",\n  \"eventTime\" : \"2022-07-20T20:13:30.136022207Z\",\n  \"action\" : \"UPDATE\",\n  \"deferredAt\" : \"0001-01-01T00:00:00Z\",\n  \"target\" : {\n    \"name\" : \"node1.yak-bebop.ts.net\",\n    \"property\" : \"KEY_EXPIRY_TIME\",\n    \"id\" : \"654321CNTRL\",\n    \"type\" : \"NODE\"\n  }\n}",
+      "expected_custom": {
+        "deferredAt": "0001-01-01T00:00:00Z",
+        "eventGroupID": "12345",
+        "eventTime": "2022-07-20T20:13:30.136022207Z",
+        "evt": {
+          "name": "UPDATE"
+        },
+        "new": "2023-01-14T20:13:30.134350003Z",
+        "old": "0001-01-01T00:00:00Z",
+        "origin": "NODE",
+        "target": {
+          "id": "654321CNTRL",
+          "name": "node1.yak-bebop.ts.net",
+          "property": "KEY_EXPIRY_TIME",
+          "type": "NODE"
+        },
+        "usr": {
+          "email": "alice@example.com",
+          "id": "123456CNTRL",
+          "name": "Alice Architect",
+          "type": "USER"
+        }
+      },
+      "expected_message": "{\n  \"actor\" : {\n    \"displayName\" : \"Alice Architect\",\n    \"loginName\" : \"alice@example.com\",\n    \"id\" : \"123456CNTRL\",\n    \"type\" : \"USER\"\n  },\n  \"eventGroupID\" : \"12345\",\n  \"new\" : \"2023-01-14T20:13:30.134350003Z\",\n  \"old\" : \"0001-01-01T00:00:00Z\",\n  \"origin\" : \"NODE\",\n  \"eventTime\" : \"2022-07-20T20:13:30.136022207Z\",\n  \"action\" : \"UPDATE\",\n  \"deferredAt\" : \"0001-01-01T00:00:00Z\",\n  \"target\" : {\n    \"name\" : \"node1.yak-bebop.ts.net\",\n    \"property\" : \"KEY_EXPIRY_TIME\",\n    \"id\" : \"654321CNTRL\",\n    \"type\" : \"NODE\"\n  }\n}",
+      "expected_status": null,
+      "expected_service": null,
+      "expected_timestamp": null,
+      "expected_tags": [
+        "source:LOGS_SOURCE"
+      ]
+    },
+    {
+      "sample": "{\n  \"actor\" : {\n    \"displayName\" : \"Alice Architect\",\n    \"loginName\" : \"alice@example.com\",\n    \"id\" : \"123456CNTRL\",\n    \"type\" : \"USER\"\n  },\n  \"eventGroupID\" : \"23456\",\n  \"new\" : {\n    \"expires\" : \"2022-10-18 18:40:58.653877012 +0000 UTC\",\n    \"capabilities\" : [ \"CONTROL_API_SCOPE_ALL_READ\", \"CONTROL_API_SCOPE_ALL\" ]\n  },\n  \"origin\" : \"ADMIN_UI\",\n  \"eventTime\" : \"2022-07-20T18:40:58.838529518Z\",\n  \"action\" : \"CREATE\",\n  \"deferredAt\" : \"0001-01-01T00:00:00Z\",\n  \"target\" : {\n    \"name\" : \"Control API key\",\n    \"id\" : \"789123CNTRL\",\n    \"type\" : \"API_KEY\"\n  }\n}",
+      "expected_custom": {
+        "deferredAt": "0001-01-01T00:00:00Z",
+        "eventGroupID": "23456",
+        "eventTime": "2022-07-20T18:40:58.838529518Z",
+        "evt": {
+          "name": "CREATE"
+        },
+        "new": {
+          "capabilities": [
+            "CONTROL_API_SCOPE_ALL_READ",
+            "CONTROL_API_SCOPE_ALL"
+          ],
+          "expires": "2022-10-18 18:40:58.653877012 +0000 UTC"
+        },
+        "origin": "ADMIN_UI",
+        "target": {
+          "id": "789123CNTRL",
+          "name": "Control API key",
+          "type": "API_KEY"
+        },
+        "usr": {
+          "email": "alice@example.com",
+          "id": "123456CNTRL",
+          "name": "Alice Architect",
+          "type": "USER"
+        }
+      },
+      "expected_message": "{\n  \"actor\" : {\n    \"displayName\" : \"Alice Architect\",\n    \"loginName\" : \"alice@example.com\",\n    \"id\" : \"123456CNTRL\",\n    \"type\" : \"USER\"\n  },\n  \"eventGroupID\" : \"23456\",\n  \"new\" : {\n    \"expires\" : \"2022-10-18 18:40:58.653877012 +0000 UTC\",\n    \"capabilities\" : [ \"CONTROL_API_SCOPE_ALL_READ\", \"CONTROL_API_SCOPE_ALL\" ]\n  },\n  \"origin\" : \"ADMIN_UI\",\n  \"eventTime\" : \"2022-07-20T18:40:58.838529518Z\",\n  \"action\" : \"CREATE\",\n  \"deferredAt\" : \"0001-01-01T00:00:00Z\",\n  \"target\" : {\n    \"name\" : \"Control API key\",\n    \"id\" : \"789123CNTRL\",\n    \"type\" : \"API_KEY\"\n  }\n}",
+      "expected_status": null,
+      "expected_service": null,
+      "expected_timestamp": null,
+      "expected_tags": [
+        "source:LOGS_SOURCE"
+      ]
+    },
+    {
+      "sample": "{\n  \"actor\" : {\n    \"displayName\" : \"Bob Builder\",\n    \"loginName\" : \"bob@example.com\",\n    \"id\" : \"987654CNTRL\",\n    \"type\" : \"USER\"\n  },\n  \"eventGroupID\" : \"34567\",\n  \"new\" : [ \"...\", \"...\", \"10.0.0.0/24\", \"10.0.1.0/24\" ],\n  \"old\" : [ \"...\", \"...\" ],\n  \"origin\" : \"ADMIN_UI\",\n  \"eventTime\" : \"2022-07-20T22:35:19.590021877Z\",\n  \"action\" : \"UPDATE\",\n  \"deferredAt\" : \"0001-01-01T00:00:00Z\",\n  \"target\" : {\n    \"name\" : \"bob-workstation.yak-bebop.ts.net\",\n    \"property\" : \"ALLOWED_IPS\",\n    \"id\" : \"876543CNTRL\",\n    \"type\" : \"NODE\"\n  }\n}",
+      "expected_custom": {
+        "deferredAt": "0001-01-01T00:00:00Z",
+        "eventGroupID": "34567",
+        "eventTime": "2022-07-20T22:35:19.590021877Z",
+        "evt": {
+          "name": "UPDATE"
+        },
+        "new": [
+          "...",
+          "...",
+          "10.0.0.0/24",
+          "10.0.1.0/24"
+        ],
+        "old": [
+          "...",
+          "..."
+        ],
+        "origin": "ADMIN_UI",
+        "target": {
+          "id": "876543CNTRL",
+          "name": "bob-workstation.yak-bebop.ts.net",
+          "property": "ALLOWED_IPS",
+          "type": "NODE"
+        },
+        "usr": {
+          "email": "bob@example.com",
+          "id": "987654CNTRL",
+          "name": "Bob Builder",
+          "type": "USER"
+        }
+      },
+      "expected_message": "{\n  \"actor\" : {\n    \"displayName\" : \"Bob Builder\",\n    \"loginName\" : \"bob@example.com\",\n    \"id\" : \"987654CNTRL\",\n    \"type\" : \"USER\"\n  },\n  \"eventGroupID\" : \"34567\",\n  \"new\" : [ \"...\", \"...\", \"10.0.0.0/24\", \"10.0.1.0/24\" ],\n  \"old\" : [ \"...\", \"...\" ],\n  \"origin\" : \"ADMIN_UI\",\n  \"eventTime\" : \"2022-07-20T22:35:19.590021877Z\",\n  \"action\" : \"UPDATE\",\n  \"deferredAt\" : \"0001-01-01T00:00:00Z\",\n  \"target\" : {\n    \"name\" : \"bob-workstation.yak-bebop.ts.net\",\n    \"property\" : \"ALLOWED_IPS\",\n    \"id\" : \"876543CNTRL\",\n    \"type\" : \"NODE\"\n  }\n}",
+      "expected_status": null,
+      "expected_service": null,
+      "expected_timestamp": null,
+      "expected_tags": [
+        "source:LOGS_SOURCE"
+      ]
+    },
+    {
+      "sample": "{\n  \"logged\" : \"2022-10-28T22:40:00.290605382Z\",\n  \"start\" : \"2022-10-28T22:39:51.890385065Z\",\n  \"physicalTraffic\" : [ {\n    \"rxBytes\" : 384,\n    \"dst\" : \"192.555.66.77:41641\",\n    \"txBytes\" : 384,\n    \"src\" : \"100.111.44.55:0\",\n    \"rxPkts\" : 4,\n    \"txPkts\" : 4\n  }, {\n    \"rxBytes\" : 848,\n    \"dst\" : \"192.168.0.101:41641\",\n    \"txBytes\" : 1136,\n    \"src\" : \"100.44.55.66:0\",\n    \"rxPkts\" : 3,\n    \"txPkts\" : 6\n  }, {\n    \"rxBytes\" : 512,\n    \"dst\" : \"143.110.111.222:41641\",\n    \"txBytes\" : 752,\n    \"src\" : \"100.99.888.77:0\",\n    \"rxPkts\" : 2,\n    \"txPkts\" : 4\n  } ],\n  \"end\" : \"2022-10-28T22:39:56.886545512Z\",\n  \"nodeId\" : \"aBcdef1CNTRL\",\n  \"virtualTraffic\" : [ {\n    \"rxBytes\" : 112,\n    \"dst\" : \"100.111.44.55:63281\",\n    \"txBytes\" : 108,\n    \"src\" : \"100.111.22.33:21291\",\n    \"proto\" : 6,\n    \"rxPkts\" : 2,\n    \"txPkts\" : 2\n  }, {\n    \"rxBytes\" : 728,\n    \"dst\" : \"100.44.55.66:2049\",\n    \"txBytes\" : 900,\n    \"src\" : \"100.111.22.33:864\",\n    \"proto\" : 6,\n    \"rxPkts\" : 3,\n    \"txPkts\" : 6\n  }, {\n    \"rxBytes\" : 432,\n    \"dst\" : \"100.99.888.77:2049\",\n    \"txBytes\" : 596,\n    \"src\" : \"100.111.22.33:723\",\n    \"proto\" : 6,\n    \"rxPkts\" : 2,\n    \"txPkts\" : 4\n  }, {\n    \"rxBytes\" : 112,\n    \"dst\" : \"100.111.44.55:63280\",\n    \"txBytes\" : 108,\n    \"src\" : \"100.111.22.33:21291\",\n    \"proto\" : 6,\n    \"rxPkts\" : 2,\n    \"txPkts\" : 2\n  } ]\n}",
+      "expected_custom": {
+        "end": "2022-10-28T22:39:56.886545512Z",
+        "host": "aBcdef1CNTRL",
+        "logged": "2022-10-28T22:40:00.290605382Z",
+        "physicalTraffic": [
+          {
+            "dst": "192.555.66.77:41641",
+            "rxBytes": 384,
+            "rxPkts": 4,
+            "src": "100.111.44.55:0",
+            "txBytes": 384,
+            "txPkts": 4
+          },
+          {
+            "dst": "192.168.0.101:41641",
+            "rxBytes": 848,
+            "rxPkts": 3,
+            "src": "100.44.55.66:0",
+            "txBytes": 1136,
+            "txPkts": 6
+          },
+          {
+            "dst": "143.110.111.222:41641",
+            "rxBytes": 512,
+            "rxPkts": 2,
+            "src": "100.99.888.77:0",
+            "txBytes": 752,
+            "txPkts": 4
+          }
+        ],
+        "start": "2022-10-28T22:39:51.890385065Z",
+        "virtualTraffic": [
+          {
+            "dst": "100.111.44.55:63281",
+            "proto": 6,
+            "rxBytes": 112,
+            "rxPkts": 2,
+            "src": "100.111.22.33:21291",
+            "txBytes": 108,
+            "txPkts": 2
+          },
+          {
+            "dst": "100.44.55.66:2049",
+            "proto": 6,
+            "rxBytes": 728,
+            "rxPkts": 3,
+            "src": "100.111.22.33:864",
+            "txBytes": 900,
+            "txPkts": 6
+          },
+          {
+            "dst": "100.99.888.77:2049",
+            "proto": 6,
+            "rxBytes": 432,
+            "rxPkts": 2,
+            "src": "100.111.22.33:723",
+            "txBytes": 596,
+            "txPkts": 4
+          },
+          {
+            "dst": "100.111.44.55:63280",
+            "proto": 6,
+            "rxBytes": 112,
+            "rxPkts": 2,
+            "src": "100.111.22.33:21291",
+            "txBytes": 108,
+            "txPkts": 2
+          }
+        ]
+      },
+      "expected_message": "{\n  \"logged\" : \"2022-10-28T22:40:00.290605382Z\",\n  \"start\" : \"2022-10-28T22:39:51.890385065Z\",\n  \"physicalTraffic\" : [ {\n    \"rxBytes\" : 384,\n    \"dst\" : \"192.555.66.77:41641\",\n    \"txBytes\" : 384,\n    \"src\" : \"100.111.44.55:0\",\n    \"rxPkts\" : 4,\n    \"txPkts\" : 4\n  }, {\n    \"rxBytes\" : 848,\n    \"dst\" : \"192.168.0.101:41641\",\n    \"txBytes\" : 1136,\n    \"src\" : \"100.44.55.66:0\",\n    \"rxPkts\" : 3,\n    \"txPkts\" : 6\n  }, {\n    \"rxBytes\" : 512,\n    \"dst\" : \"143.110.111.222:41641\",\n    \"txBytes\" : 752,\n    \"src\" : \"100.99.888.77:0\",\n    \"rxPkts\" : 2,\n    \"txPkts\" : 4\n  } ],\n  \"end\" : \"2022-10-28T22:39:56.886545512Z\",\n  \"nodeId\" : \"aBcdef1CNTRL\",\n  \"virtualTraffic\" : [ {\n    \"rxBytes\" : 112,\n    \"dst\" : \"100.111.44.55:63281\",\n    \"txBytes\" : 108,\n    \"src\" : \"100.111.22.33:21291\",\n    \"proto\" : 6,\n    \"rxPkts\" : 2,\n    \"txPkts\" : 2\n  }, {\n    \"rxBytes\" : 728,\n    \"dst\" : \"100.44.55.66:2049\",\n    \"txBytes\" : 900,\n    \"src\" : \"100.111.22.33:864\",\n    \"proto\" : 6,\n    \"rxPkts\" : 3,\n    \"txPkts\" : 6\n  }, {\n    \"rxBytes\" : 432,\n    \"dst\" : \"100.99.888.77:2049\",\n    \"txBytes\" : 596,\n    \"src\" : \"100.111.22.33:723\",\n    \"proto\" : 6,\n    \"rxPkts\" : 2,\n    \"txPkts\" : 4\n  }, {\n    \"rxBytes\" : 112,\n    \"dst\" : \"100.111.44.55:63280\",\n    \"txBytes\" : 108,\n    \"src\" : \"100.111.22.33:21291\",\n    \"proto\" : 6,\n    \"rxPkts\" : 2,\n    \"txPkts\" : 2\n  } ]\n}",
+      "expected_status": null,
+      "expected_service": null,
+      "expected_timestamp": null,
+      "expected_tags": [
+        "source:LOGS_SOURCE"
+      ]
+    }
+  ]
+}

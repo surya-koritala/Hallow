@@ -347,10 +347,6 @@ flush_interval = "50ms"
 
 [sampling]
 probabilistic_rate = 1.0
-
-[logs]
-enabled = false
-fold_window = "100ms"
 "#
     );
     let cfg = HallowConfig::from_toml_str(&toml_cfg).unwrap();

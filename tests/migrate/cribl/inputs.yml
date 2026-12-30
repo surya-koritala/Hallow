@@ -1,0 +1,30 @@
+inputs:
+  in_syslog:
+    type: syslog
+    host: 0.0.0.0
+    udpPort: 5140
+    sendToRoutes: true
+  in_hec:
+    type: splunk_hec
+    host: 0.0.0.0
+    port: 8088
+    sendToRoutes: true
+  in_statsd:
+    type: metrics
+    host: 0.0.0.0
+    udpPort: 8125
+    disabled: true
+  in_beats:
+    type: tcp
+    port: 5044
+    disabled: true
+  in_kafka:
+    type: kafka
+    brokers: [kafka:9092]
+    topics: [orders]
+    groupId: cribl
+    sendToRoutes: false
+    connections:
+      - output: lake
+      - pipeline: web
+        output: splunk

@@ -1,0 +1,72 @@
+{
+  "id": "perimeterx",
+  "upstream_repo": "DataDog/integrations-extras",
+  "upstream_commit": "567afe854d24e7e1b79396ea1e57af3170fa5645",
+  "upstream_path": "perimeterx/assets/logs/perimeterx_tests.yaml",
+  "license": "BSD-3-Clause",
+  "tests": [
+    {
+      "sample": "{\n  \"country\" : \"US\",\n  \"px_app_id\" : \"PXiCF5izAO\",\n  \"true_ip\" : \"45.79.17.102\",\n  \"full_url\" : \"http://vps272189.better-than.tv/\",\n  \"city\" : \"Dallas\",\n  \"risk_score\" : 20,\n  \"true_ip_asn_name\" : \"Linode, LLC\",\n  \"true_ip_classification\" : [ {\n    \"name\" : \"Shared IPs\",\n    \"class\" : \"SharedIPs\"\n  } ],\n  \"event_type\" : \"legitimate\",\n  \"client_ip\" : \"45.79.17.102\",\n  \"px_vid\" : \"169fd2d1-cad1-11ea-8241-b3a37884a018\",\n  \"px_client_uuid\" : \"169fd2d0-cad1-11ea-8241-b3a37884a018\",\n  \"user_agent\" : \"Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/41.0.2228.0 Safari/537.36\",\n  \"timestamp\" : \"2020-07-20T21:36:37Z\"\n}",
+      "expected_custom": {
+        "city": "Dallas",
+        "client_ip": "45.79.17.102",
+        "country": "US",
+        "evt": {
+          "name": "legitimate"
+        },
+        "full_url": "http://vps272189.better-than.tv/",
+        "http": {
+          "url_details": {
+            "host": "vps272189.better-than.tv",
+            "path": "/",
+            "scheme": "http"
+          },
+          "useragent_details": {
+            "browser": {
+              "family": "Chrome",
+              "major": "41",
+              "minor": "0",
+              "patch": "2228",
+              "patch_minor": "0"
+            },
+            "device": {
+              "category": "Desktop",
+              "family": "Other"
+            },
+            "os": {
+              "family": "Windows",
+              "major": "10"
+            }
+          }
+        },
+        "network": {
+          "client": {
+            "asn": "Linode, LLC",
+            "geoip": {},
+            "ip": "45.79.17.102"
+          }
+        },
+        "px_app_id": "PXiCF5izAO",
+        "px_client_uuid": "169fd2d0-cad1-11ea-8241-b3a37884a018",
+        "px_vid": "169fd2d1-cad1-11ea-8241-b3a37884a018",
+        "risk_score": 20,
+        "timestamp": "2020-07-20T21:36:37Z",
+        "title": "legitimate Request From 45.79.17.102",
+        "true_ip_classification": [
+          {
+            "class": "SharedIPs",
+            "name": "Shared IPs"
+          }
+        ],
+        "user_agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/41.0.2228.0 Safari/537.36"
+      },
+      "expected_message": "{\n  \"country\" : \"US\",\n  \"px_app_id\" : \"PXiCF5izAO\",\n  \"true_ip\" : \"45.79.17.102\",\n  \"full_url\" : \"http://vps272189.better-than.tv/\",\n  \"city\" : \"Dallas\",\n  \"risk_score\" : 20,\n  \"true_ip_asn_name\" : \"Linode, LLC\",\n  \"true_ip_classification\" : [ {\n    \"name\" : \"Shared IPs\",\n    \"class\" : \"SharedIPs\"\n  } ],\n  \"event_type\" : \"legitimate\",\n  \"client_ip\" : \"45.79.17.102\",\n  \"px_vid\" : \"169fd2d1-cad1-11ea-8241-b3a37884a018\",\n  \"px_client_uuid\" : \"169fd2d0-cad1-11ea-8241-b3a37884a018\",\n  \"user_agent\" : \"Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/41.0.2228.0 Safari/537.36\",\n  \"timestamp\" : \"2020-07-20T21:36:37Z\"\n}",
+      "expected_status": null,
+      "expected_service": null,
+      "expected_timestamp": null,
+      "expected_tags": [
+        "source:LOGS_SOURCE"
+      ]
+    }
+  ]
+}

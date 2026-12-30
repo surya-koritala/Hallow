@@ -1,4 +1,4 @@
-import { For, Show, createEffect, createSignal, onMount } from 'solid-js';
+import { For, Show, createEffect, createSignal, on, onCleanup, onMount } from 'solid-js';
 import {
   apiFetch,
   fmtBytes,
@@ -6,85 +6,26 @@ import {
   fmtUsd,
   severityLabel,
   type PipelineTestSuiteReport,
+  type CapturedEvent,
   type PreviewInputEvent,
   type PreviewReport,
 } from '../api';
+import {
+  askChange,
+  draft,
+  group,
+  groups,
+  isEdited,
+  loadGroups,
+  loadSettings,
+  machinesText,
+  planChange,
+  setDraft,
+  setGroup,
+} from '../changes';
 import { JsonCodeView, TomlCodeView } from '../components/CodeView';
 import VisualBuilder from '../components/VisualBuilder';
-
-const PRESETS: Record<string, { label: string; toml: string }> = {
-  pii_drop: {
-    label: 'Hide personal data, drop health checks',
-    toml: `[pii]
-enabled = true
-default_action = "mask"
-detect_email = true
-detect_ssn = true
-detect_credit_card = true
-
-[pipelines]
-enabled = true
-
-[[pipelines.routes]]
-name = "drop-healthchecks"
-filter = 'body contains "/healthz" || body contains "healthcheck"'
-pipeline = "drop_noise"
-output = "null"
-
-[[pipelines.routes]]
-name = "parse-and-redact"
-filter = 'true'
-pipeline = "clean_siem"
-output = "siem"
-
-[[pipelines.pipelines]]
-name = "drop_noise"
-steps = [
-  { type = "filter", expr = "false", drop_on_false = true }
-]
-
-[[pipelines.pipelines]]
-name = "clean_siem"
-steps = [
-  { type = "parse_json" },
-  { type = "drop_fields", fields = ["debug_blob", "raw_headers"] },
-  { type = "redact_pii" },
-  { type = "serialize_json" }
-]
-`,
-  },
-  ocsf: {
-    label: 'Convert to the OCSF security format',
-    toml: `[pipelines]
-enabled = true
-
-[[pipelines.routes]]
-name = "ocsf-security"
-filter = 'true'
-pipeline = "to_ocsf"
-output = "secops"
-
-[[pipelines.pipelines]]
-name = "to_ocsf"
-steps = [
-  { type = "parse_json" },
-  { type = "normalize_schema", schema = "ocsf" },
-  { type = "serialize_json" }
-]
-`,
-  },
-  pii_only: {
-    label: 'Only hide personal data',
-    toml: `[pii]
-enabled = true
-default_action = "mask"
-detect_email = true
-detect_ssn = true
-detect_credit_card = true
-detect_jwt = true
-`,
-  },
-};
+import { can, needs } from '../session';
 
 const DEFAULT_SAMPLE_EVENTS: PreviewInputEvent[] = [
   {
@@ -114,88 +55,67 @@ const DEFAULT_SAMPLE_EVENTS: PreviewInputEvent[] = [
   },
 ];
 
-const STARTER_TEST_SUITE_TOML = `# Declarative Pipeline Test Suite (hallow test)
-# Runs against your real compiled [pii], [lookups], [pipelines], and [destinations] rules.
+/** How long to wait after a change before the preview runs again. */
+const PREVIEW_AFTER_MS = 500;
+
+const EXAMPLE_TESTS = `# Each test is one log and what should happen to it.
+# They run on the rules that are open in "Edit and preview".
 
 [[tests]]
-name = "drop-healthcheck-probe"
-signal = "logs"
-[tests.input]
-service = "edge-gateway"
-severity = "INFO"
-body = "GET /healthz 200 OK latency_ms=1"
-[tests.expect]
-dropped = true
-
-[[tests]]
-name = "mask-pii-and-extract-checkout-fields"
+name = "errors-are-kept"
 signal = "logs"
 [tests.input]
 service = "checkout-api"
 severity = "ERROR"
-body = '{"event":"payment_failed","user":"alice@example.com","order_id":"ord_91827","debug_blob":"stack-trace-dump"}'
+body = '{"event":"payment_failed","order_id":"ord_91827"}'
 [tests.expect]
 dropped = false
-service = "checkout-api"
-min_severity = 17
-route_output = "siem"
-pii_redactions_min = 1
 body_contains = ["payment_failed", "ord_91827"]
-body_not_contains = ["alice@example.com", "debug_blob"]
-absent_fields = ["debug_blob"]
-[tests.expect.fields]
-event = "payment_failed"
-order_id = "ord_91827"
 
 [[tests]]
-name = "mask-auth-email-and-strip-raw-headers"
+name = "email-addresses-are-hidden"
 signal = "logs"
 [tests.input]
 service = "auth-service"
 severity = "WARN"
-body = '{"event":"mfa_retry","user":"bob@example.com","src_ip":"198.51.100.14","raw_headers":"x-internal-trace-dump"}'
+body = '{"event":"mfa_retry","user":"bob@example.com"}'
 [tests.expect]
 dropped = false
-route_output = "siem"
-pii_redactions_min = 1
-body_not_contains = ["bob@example.com", "raw_headers"]
-absent_fields = ["raw_headers"]
-[tests.expect.fields]
-event = "mfa_retry"
-src_ip = "198.51.100.14"
+body_not_contains = ["bob@example.com"]
 `;
 
 interface PreviewViewProps {
   mode: () => 'leader' | 'standalone';
   seededEvents: () => PreviewInputEvent[];
-  seededToml?: () => { toml: string; label?: string } | null;
-  onClearSeededToml?: () => void;
+  /** A pack to add to the rules that are open. */
+  seededPack: () => { id: string; name: string } | null;
+  onSeeded: () => void;
+  onAddPack: () => void;
   onNotify: (msg: string, isError?: boolean) => void;
-  onApplied?: () => void;
 }
 
 export default function PreviewView(props: PreviewViewProps) {
   const [workbenchMode, setWorkbenchMode] = createSignal<'preview' | 'tests'>('preview');
-  const [presetKey, setPresetKey] = createSignal('pii_drop');
   const [editorTab, setEditorTab] = createSignal<'visual' | 'toml' | 'events'>('visual');
   const [viewMode, setViewMode] = createSignal<'edit' | 'formatted'>('edit');
   const [diffFilter, setDiffFilter] = createSignal<'all' | 'kept' | 'dropped' | 'redacted'>('all');
 
-  const [configToml, setConfigToml] = createSignal(PRESETS.pii_drop.toml);
+  const configToml = () => draft()?.text ?? '';
+  const setConfigToml = (text: string) => setDraft((d) => d && { ...d, text });
   const [eventsJson, setEventsJson] = createSignal(
     JSON.stringify(DEFAULT_SAMPLE_EVENTS, null, 2),
   );
+  /** Where the logs of the preview are from. */
+  const [logsFrom, setLogsFrom] = createSignal<'live' | 'samples' | 'own'>('samples');
   const [costPerGb, setCostPerGb] = createSignal(2.5);
   const [dailyGb, setDailyGb] = createSignal(1000);
   const [loading, setLoading] = createSignal(false);
-  const [applying, setApplying] = createSignal(false);
   const [report, setReport] = createSignal<PreviewReport | null>(null);
   const [error, setError] = createSignal<string | null>(null);
 
   // In-browser `hallow test` state
-  const [testsToml, setTestsToml] = createSignal(STARTER_TEST_SUITE_TOML);
+  const [testsToml, setTestsToml] = createSignal(EXAMPLE_TESTS);
   const [testEditorMode, setTestEditorMode] = createSignal<'edit' | 'formatted'>('edit');
-  const [testConfigSource, setTestConfigSource] = createSignal<'workbench' | 'active'>('workbench');
   const [testRunning, setTestRunning] = createSignal(false);
   const [testError, setTestError] = createSignal<string | null>(null);
   const [testReport, setTestReport] = createSignal<PipelineTestSuiteReport | null>(null);
@@ -205,24 +125,84 @@ export default function PreviewView(props: PreviewViewProps) {
   let previewTabBtn: HTMLButtonElement | undefined;
   let testsTabBtn: HTMLButtonElement | undefined;
 
-  createEffect(() => {
-    const incomingToml = props.seededToml?.();
-    const incomingEvents = props.seededEvents();
-    if (incomingToml) {
-      setConfigToml(incomingToml.toml);
-    }
-    if (incomingEvents.length > 0) {
-      setEventsJson(JSON.stringify(incomingEvents, null, 2));
-      void runPreview(incomingEvents, incomingToml?.toml);
-    } else if (incomingToml) {
-      void runPreview(undefined, incomingToml.toml);
-    }
-  });
+  const say = (err: unknown) =>
+    props.onNotify(err instanceof Error ? err.message : String(err), true);
 
-  onMount(() => {
-    if (!report()) {
-      void runPreview();
+  /** Open the settings that run now. */
+  async function reload() {
+    const from = await loadSettings();
+    setDraft({ from, text: from.config_toml });
+  }
+
+  async function addPack(pack: { id: string; name: string }) {
+    const plan = await planChange({ pack: pack.id, mode: 'add', onto: configToml() });
+    setConfigToml(plan.config_toml);
+    props.onNotify(`Added ${pack.name}. Nothing is sent yet.`);
+  }
+
+  function useLogs(events: PreviewInputEvent[], from: 'live' | 'samples' | 'own') {
+    setEventsJson(JSON.stringify(events, null, 2));
+    setLogsFrom(from);
+  }
+
+  /** Try the rules on the next logs that come in, if there are any. */
+  async function takeLiveLogs(): Promise<boolean> {
+    setLoading(true);
+    setError(null);
+    const query = new URLSearchParams({ signal: 'logs', max_events: '50', wait_ms: '2000' });
+    if (props.mode() === 'leader') query.set('group', group());
+    try {
+      const { events } = await apiFetch<{ events: CapturedEvent[] }>(`/api/v1/capture?${query}`);
+      if (events.length === 0) return false;
+      const logs = events.map(({ service, severity, body, attributes }) => ({
+        service,
+        severity,
+        body,
+        fields: attributes,
+      }));
+      useLogs(logs, 'live');
+      return true;
+    } catch (err) {
+      setError(err instanceof Error ? err.message : String(err));
+      return false;
+    } finally {
+      setLoading(false);
     }
+  }
+
+  async function previewLiveLogs() {
+    if (await takeLiveLogs()) await runPreview();
+    else if (!error()) props.onNotify('No logs came in. Try again when the machines get some.', true);
+  }
+
+  // Not at each key.
+  let soon: number | undefined;
+  createEffect(
+    on(
+      configToml,
+      () => {
+        window.clearTimeout(soon);
+        soon = window.setTimeout(() => void runPreview(true), PREVIEW_AFTER_MS);
+      },
+      { defer: true },
+    ),
+  );
+  onCleanup(() => window.clearTimeout(soon));
+
+  onMount(async () => {
+    const pack = props.seededPack();
+    const events = props.seededEvents();
+    if (events.length > 0) useLogs(events, 'own');
+    try {
+      await loadGroups();
+      if (!isEdited()) await reload();
+      if (pack) await addPack(pack);
+    } catch (err) {
+      say(err);
+    }
+    props.onSeeded();
+    if (events.length === 0) await takeLiveLogs();
+    if (draft()) void runPreview();
   });
 
   function onWorkbenchTabKeyDown(e: KeyboardEvent) {
@@ -242,20 +222,23 @@ export default function PreviewView(props: PreviewViewProps) {
     }
   }
 
-  async function runPreview(explicitEvents?: PreviewInputEvent[], explicitToml?: string) {
+  /** With `isQuiet` an error is only shown on the page, because someone is still typing. */
+  async function runPreview(isQuiet = false) {
+    window.clearTimeout(soon);
     setLoading(true);
     setError(null);
     try {
-      const parsed = explicitEvents ?? (JSON.parse(eventsJson()) as PreviewInputEvent[]);
+      const parsed = JSON.parse(eventsJson()) as PreviewInputEvent[];
       if (!Array.isArray(parsed)) {
         throw new Error('Sample events must be a JSON array');
       }
       const res = await apiFetch<PreviewReport>('/api/v1/preview', {
         method: 'POST',
         body: JSON.stringify({
-          config_toml: explicitToml ?? configToml(),
+          config_toml: configToml(),
           events: parsed,
           use_captured: parsed.length === 0,
+          group: group(),
           cost_per_gb_usd: costPerGb(),
           daily_gb: dailyGb(),
           iterations: 20,
@@ -265,7 +248,7 @@ export default function PreviewView(props: PreviewViewProps) {
     } catch (e) {
       const msg = e instanceof Error ? e.message : String(e);
       setError(msg);
-      props.onNotify(msg, true);
+      if (!isQuiet) props.onNotify(msg, true);
     } finally {
       setLoading(false);
     }
@@ -282,7 +265,7 @@ export default function PreviewView(props: PreviewViewProps) {
       const res = await apiFetch<PipelineTestSuiteReport>('/api/v1/test', {
         method: 'POST',
         body: JSON.stringify({
-          config_toml: testConfigSource() === 'workbench' ? configToml() : '',
+          config_toml: configToml(),
           tests_toml: testsToml(),
         }),
       });
@@ -307,45 +290,15 @@ export default function PreviewView(props: PreviewViewProps) {
     }
   }
 
-  async function applyLivePolicy() {
-    setApplying(true);
-    setError(null);
-    try {
-      const res = await apiFetch<{ applied: boolean; version?: number }>(
-        '/api/v1/config/apply',
-        {
-          method: 'POST',
-          body: JSON.stringify({
-            config_toml: configToml(),
-            merge_destinations: true,
-            group: 'default',
-            description: 'Applied from Rules',
-            canary_pct: 100,
-          }),
-        },
-      );
-      props.onNotify(
-        res.version
-          ? `Rules sent to the fleet as version ${res.version}`
-          : 'Rules applied',
-      );
-      props.onApplied?.();
-    } catch (e) {
-      const msg = e instanceof Error ? e.message : String(e);
-      setError(msg);
-      props.onNotify(msg, true);
-    } finally {
-      setApplying(false);
-    }
-  }
-
-  function applyPreset(key: string) {
-    setPresetKey(key);
-    const p = PRESETS[key];
-    if (p) {
-      setConfigToml(p.toml);
-      void runPreview();
-    }
+  function review() {
+    const d = draft();
+    if (!d) return;
+    askChange({
+      title: props.mode() === 'leader' ? 'Send these rules?' : 'Apply these rules?',
+      change: { config_toml: d.text, mode: 'replace' },
+      seen: d.from.version,
+      onSent: () => void reload().catch(say),
+    });
   }
 
   const filteredDiffs = () => {
@@ -431,29 +384,104 @@ export default function PreviewView(props: PreviewViewProps) {
         >
           <div class="between">
             <div class="row">
-              <label for="preset-select" class="sr-only">
-                Starting point
-              </label>
-              <select
-                id="preset-select"
-                class="select"
-                value={presetKey()}
-                onChange={(e) => applyPreset(e.currentTarget.value)}
+              <Show when={props.mode() === 'leader'}>
+                <label for="wb-group" class="sr-only">
+                  Group
+                </label>
+                <select
+                  id="wb-group"
+                  class="select"
+                  disabled={isEdited()}
+                  title={isEdited() ? 'Send or discard your changes first' : undefined}
+                  onChange={(e) => {
+                    setGroup(e.currentTarget.value);
+                    void reload().then(async () => {
+                      await takeLiveLogs();
+                      await runPreview();
+                    }, say);
+                  }}
+                >
+                  <For each={groups()}>
+                    {(g) => (
+                      <option value={g.name} selected={g.name === group()}>
+                        {g.name} ({machinesText(g.worker_count)})
+                      </option>
+                    )}
+                  </For>
+                </select>
+              </Show>
+              <Show when={draft()}>
+                {(d) => (
+                  <span class="muted">
+                    {props.mode() !== 'leader'
+                      ? 'The settings of this machine'
+                      : d().from.version > 0
+                        ? `Version ${d().from.version}`
+                        : 'Nothing sent yet'}
+                  </span>
+                )}
+              </Show>
+              <Show when={isEdited()}>
+                <span class="tag tag-ink">Changed, not sent</span>
+              </Show>
+            </div>
+
+            <div class="row">
+              <button type="button" class="btn" onClick={() => props.onAddPack()}>
+                Add a pack
+              </button>
+              <Show when={isEdited()}>
+                <button
+                  type="button"
+                  class="btn"
+                  onClick={() => void reload().then(() => runPreview(), say)}
+                >
+                  Discard changes
+                </button>
+              </Show>
+              <button
+                type="button"
+                class="btn btn-primary"
+                disabled={!can('editor') || !isEdited()}
+                title={needs('editor')}
+                onClick={review}
               >
-                <For each={Object.entries(PRESETS)}>
-                  {([k, v]) => <option value={k}>{v.label}</option>}
-                </For>
-              </select>
+                {props.mode() === 'leader' ? 'Review and send' : 'Review and apply'}
+              </button>
+            </div>
+          </div>
+
+          <div class="between">
+            <div class="row">
               <button
                 type="button"
                 class="btn"
-                onClick={() => {
-                  setEventsJson(JSON.stringify(DEFAULT_SAMPLE_EVENTS, null, 2));
-                  void runPreview(DEFAULT_SAMPLE_EVENTS);
-                }}
+                disabled={loading()}
+                onClick={() => void previewLiveLogs()}
               >
-                Reset samples
+                Take live logs
               </button>
+              <Show when={logsFrom() !== 'samples'}>
+                <button
+                  type="button"
+                  class="btn"
+                  onClick={() => {
+                    useLogs(DEFAULT_SAMPLE_EVENTS, 'samples');
+                    void runPreview();
+                  }}
+                >
+                  Use samples
+                </button>
+              </Show>
+              <span class="muted">
+                {
+                  {
+                    live: 'Tried on logs that just came in.',
+                    samples: 'Tried on three made-up logs.',
+                    own: 'Tried on the logs that you chose.',
+                  }[logsFrom()]
+                }
+              </span>
             </div>
 
             <div class="row">
@@ -488,18 +516,6 @@ export default function PreviewView(props: PreviewViewProps) {
                 onClick={() => void runPreview()}
               >
                 {loading() ? 'Running…' : 'Preview'}
-              </button>
-              <button
-                type="button"
-                class="btn btn-primary"
-                disabled={applying()}
-                onClick={() => void applyLivePolicy()}
-              >
-                {applying()
-                  ? 'Applying…'
-                  : props.mode() === 'leader'
-                    ? 'Apply to fleet'
-                    : 'Apply'}
               </button>
             </div>
           </div>
@@ -639,7 +655,10 @@ export default function PreviewView(props: PreviewViewProps) {
                         class="ide-editor"
                         spellcheck={false}
                         value={eventsJson()}
-                        onInput={(e) => setEventsJson(e.currentTarget.value)}
+                        onInput={(e) => {
+                          setEventsJson(e.currentTarget.value);
+                          setLogsFrom('own');
+                        }}
                         onKeyDown={(e) => {
                           if ((e.metaKey || e.ctrlKey) && e.key === 'Enter') {
                             e.preventDefault();
@@ -791,27 +810,11 @@ export default function PreviewView(props: PreviewViewProps) {
         >
           <div class="between">
             <div class="row">
-              <label for="wb-test-cfg-src" class="muted">
-                Rules to test
-              </label>
-              <select
-                id="wb-test-cfg-src"
-                class="select"
-                value={testConfigSource()}
-                onChange={(e) =>
-                  setTestConfigSource(
-                    e.currentTarget.value === 'active' ? 'active' : 'workbench',
-                  )
-                }
-              >
-                <option value="workbench">The rules open here</option>
-                <option value="active">The rules running now</option>
-              </select>
               <button
                 type="button"
                 class="btn"
                 onClick={() => {
-                  setTestsToml(STARTER_TEST_SUITE_TOML);
+                  setTestsToml(EXAMPLE_TESTS);
                   setTestError(null);
                   props.onNotify('Loaded the example tests');
                 }}

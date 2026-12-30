@@ -8,51 +8,69 @@ import {
   onCleanup,
   onMount,
 } from 'solid-js';
+import { createStore, reconcile } from 'solid-js/store';
 import {
+  ApiError,
   apiFetch,
-  fmtBytes,
   fmtDateTimeNs,
-  fmtTimestampNs,
-  getAuthToken,
-  openStream,
   setAuthToken,
-  severityLabel,
   type AlertEvent,
+  type ArchiveUse,
   type AuditQueryResponse,
   type AuditVerifyReport,
-  type CaptureSnapshot,
   type CapturedEvent,
-  type DestinationRow,
+  type Destinations,
   type OverviewStats,
   type PreviewInputEvent,
+  type Role,
   type WhoAmI,
   type WorkerRow,
 } from './api';
-import { CopyButton, JsonCodeView, StructuredTailSummary } from './components/CodeView';
+import { CopyButton } from './components/CodeView';
 import ConnectionsView from './views/ConnectionsView';
 import PacksView, { type TelemetryPack } from './views/PacksView';
 import PreviewView from './views/PreviewView';
-import OverviewView, { type RatePoint } from './views/OverviewView';
+import OverviewView from './views/OverviewView';
+import AgentsView from './views/AgentsView';
+import AlertsView from './views/AlertsView';
 import SearchView from './views/SearchView';
 import FleetView from './views/FleetView';
+import LiveView from './views/LiveView';
+import PeopleView from './views/PeopleView';
+import { createLiveLogs } from './live';
+import { connectionsOf, type Connection } from './connections';
+import AddMachine from './components/AddMachine';
+import AskDialog from './components/AskDialog';
+import ChangeDialog from './components/ChangeDialog';
+import Logo from './components/Logo';
+import PasswordForm from './components/PasswordForm';
+import PlaceSelect, { askFor } from './components/PlaceSelect';
+import SendStored from './components/SendStored';
+import type { RatePoint } from './components/RateChart';
+import { can, roleTitle, setWhoami, whoami } from './session';
 
 type PageId =
   | 'topology'
+  | 'alerts'
   | 'tail'
   | 'search'
+  | 'agents'
   | 'workbench'
   | 'packs'
   | 'destinations'
   | 'fleet'
-  | 'governance';
+  | 'governance'
+  | 'people';
 type ThemeMode = 'system' | 'light' | 'dark';
 
 /** Page id, its address (`#/logs`), name and menu icon, in menu order. */
 const PAGES: { id: PageId; slug: string; title: string; icon: string }[][] = [
   [
     { id: 'topology', slug: 'overview', title: 'Overview', icon: 'M2.5 13.5v-4M6.2 13.5v-7M9.8 13.5V8.8M13.5 13.5v-11' },
+    { id: 'alerts', slug: 'alerts', title: 'Alerts', icon: 'M3 11.5h10c-1-1-1.4-2-1.4-4.6A3.6 3.6 0 0 0 8 3.2a3.6 3.6 0 0 0-3.6 3.7C4.4 9.5 4 10.5 3 11.5ZM6.7 13.7a1.5 1.5 0 0 0 2.6 0' },
     { id: 'tail', slug: 'logs', title: 'Live logs', icon: 'M2 4h12M2 8h8.5M2 12h10.5' },
     { id: 'search', slug: 'search', title: 'Search', icon: 'M11.2 7A4.2 4.2 0 1 1 2.8 7a4.2 4.2 0 0 1 8.4 0ZM10.2 10.2 13.8 13.8' },
+    { id: 'agents', slug: 'agents', title: 'AI agents', icon: 'M8 1.8v2.7M4 4.5h8A1.5 1.5 0 0 1 13.5 6v6a1.5 1.5 0 0 1-1.5 1.5H4A1.5 1.5 0 0 1 2.5 12V6A1.5 1.5 0 0 1 4 4.5ZM6 8.2v1.6M10 8.2v1.6' },
   ],
   [
     { id: 'workbench', slug: 'rules', title: 'Rules', icon: 'M2 4.5h6.2M12.4 4.5H14M2 11.5h1.6M7.8 11.5H14M12.4 4.5a2.1 2.1 0 1 1-4.2 0 2.1 2.1 0 0 1 4.2 0ZM7.8 11.5a2.1 2.1 0 1 1-4.2 0 2.1 2.1 0 0 1 4.2 0Z' },
@@ -62,6 +80,7 @@ const PAGES: { id: PageId; slug: string; title: string; icon: string }[][] = [
   [
     { id: 'fleet', slug: 'fleet', title: 'Fleet', icon: 'M3 2.5h10a1 1 0 0 1 1 1v2a1 1 0 0 1-1 1H3a1 1 0 0 1-1-1v-2a1 1 0 0 1 1-1ZM3 9.5h10a1 1 0 0 1 1 1v2a1 1 0 0 1-1 1H3a1 1 0 0 1-1-1v-2a1 1 0 0 1 1-1Z' },
     { id: 'governance', slug: 'audit', title: 'Audit', icon: 'M8 2 3 4.2v3.6c0 3 2.1 5.1 5 6.2 2.9-1.1 5-3.2 5-6.2V4.2L8 2Z' },
+    { id: 'people', slug: 'people', title: 'People and keys', icon: 'M6 7.5a2.5 2.5 0 1 0 0-5 2.5 2.5 0 0 0 0 5ZM1.5 13.5c0-2.5 2-4 4.5-4s4.5 1.5 4.5 4M11 7.3a2.2 2.2 0 0 0 0-4.4M12.2 9.8c1.4.5 2.3 1.8 2.3 3.7' },
   ],
 ];
 const ALL_PAGES = PAGES.flat();
@@ -92,7 +111,58 @@ function readStoredTheme(): ThemeMode {
   return 'system';
 }
 
-export default function App() {
+const SIGNED_IN_WITH: Record<string, string> = {
+  password: 'Name and password',
+  company: 'Company login',
+  token: 'Access token',
+  key: 'Key',
+  mtls: 'Certificate',
+  standalone: 'Access token',
+};
+
+/** What the change log calls an action. */
+const ACTIONS: Record<string, string> = {
+  'auth.sign_in': 'Signed in',
+  'auth.sign_out': 'Signed out',
+  'auth.password': 'Changed their password',
+  'user.add': 'Added a person',
+  'user.change': 'Changed a person',
+  'user.remove': 'Removed a person',
+  'key.add': 'Added a key',
+  'key.remove': 'Removed a key',
+  'machines.access': 'Changed who may connect',
+  'group.create': 'Made a group',
+  'bundle.upload': 'Saved a version',
+  'bundle.deploy': 'Sent a version',
+  'bundle.rollback': 'Went back a version',
+  'gitops.pull': 'Pulled from Git',
+  'gitops.push': 'Pushed to Git',
+  'connection.test': 'Tested a connection',
+  'collector.test': 'Tested a source',
+  'pipeline.preview': 'Tried rules',
+  'pipeline.test': 'Tested rules',
+  'logs.watch': 'Watched live logs',
+  'dlq.replay': 'Sent saved logs again',
+  'cold.replay': 'Sent archived logs again',
+  'cold.search': 'Searched',
+  'cold.search.save': 'Saved a search',
+  'cold.search.delete': 'Removed a search',
+  'cold.alerts.save': 'Saved an alert',
+  'cold.alerts.delete': 'Removed an alert',
+  'cold.alerts.evaluate': 'Checked an alert',
+  'agents.prices': 'Changed the prices of models',
+  'alerts.evaluate': 'Checked the alerts',
+  'alerts.mute': 'Muted a problem',
+  'alerts.channel.save': 'Saved an alert channel',
+  'alerts.channel.remove': 'Removed an alert channel',
+  'alerts.channel.test': 'Tested an alert channel',
+  'machine.remove': 'Removed a machine',
+  'upgrade.start': 'Upgraded machines',
+  'upgrade.stop': 'Stopped an upgrade',
+  refused: 'Tried something not allowed',
+};
+
+export default function App(props: { open: boolean; onAccountChange: () => void }) {
   const [page, setPageSignal] = createSignal<PageId>(pageFromUrl());
   const setPage = (next: PageId) => {
     if (next === page()) return;
@@ -105,31 +175,19 @@ export default function App() {
   let toastTimer: number | undefined;
 
   // Live telemetry state
-  const [whoami, setWhoami] = createSignal<WhoAmI | null>(null);
   const [overview, setOverview] = createSignal<OverviewStats | null>(null);
   const [workers, setWorkers] = createSignal<WorkerRow[]>([]);
   const [alerts, setAlerts] = createSignal<AlertEvent[]>([]);
-  const [destinations, setDestinations] = createSignal<DestinationRow[]>([]);
+  const [connections, setConnections] = createStore<Connection[]>([]);
+  const [archiveUse, setArchiveUse] = createStore<ArchiveUse[]>([]);
   const [rateSeries, setRateSeries] = createSignal<RatePoint[]>([]);
   let prevSample: { ts: number; totalIn: number; totalOut: number } | null = null;
 
-  // Live Tail SSE state
-  const [tailLive, setTailLive] = createSignal(false);
-  const [tailSignal, setTailSignal] = createSignal('');
-  const [tailService, setTailService] = createSignal('');
-  const [tailMinSev, setTailMinSev] = createSignal(0);
-  const [tailRegex, setTailRegex] = createSignal('');
-  const [tailEvents, setTailEvents] = createSignal<CapturedEvent[]>([]);
-  const [selectedEvent, setSelectedEvent] = createSignal<CapturedEvent | null>(null);
-  let tailStop: AbortController | null = null;
+  const live = createLiveLogs();
 
-  // Workbench seed & Fleet staged bundle
+  // What another page opens in Rules
   const [workbenchSeed, setWorkbenchSeed] = createSignal<PreviewInputEvent[]>([]);
-  const [workbenchTomlSeed, setWorkbenchTomlSeed] = createSignal<{
-    toml: string;
-    label?: string;
-  } | null>(null);
-  const [stagedBundle, setStagedBundle] = createSignal<{ toml: string; desc: string } | null>(null);
+  const [workbenchPack, setWorkbenchPack] = createSignal<TelemetryPack | null>(null);
 
   // Governance state
   const [auditData, setAuditData] = createSignal<AuditQueryResponse | null>(null);
@@ -138,23 +196,19 @@ export default function App() {
   const [auditAction, setAuditAction] = createSignal('');
 
   // Dialog refs & forms
-  let authDialogRef: HTMLDialogElement | undefined;
+  let accountDialogRef: HTMLDialogElement | undefined;
   let dlqDialogRef: HTMLDialogElement | undefined;
-  let replayDialogRef: HTMLDialogElement | undefined;
+  let storedDialogRef: HTMLDialogElement | undefined;
   let mobileDrawerRef: HTMLDialogElement | undefined;
   let drawerScrollerRef: HTMLDivElement | undefined;
   let drawerSheetRef: HTMLDivElement | undefined;
   const [drawerOpen, setDrawerOpen] = createSignal(false);
   let drawerEnteredViewport = false;
-  const [tokenInput, setTokenInput] = createSignal(getAuthToken());
+  const [newPassword, setNewPassword] = createSignal(false);
   const [dlqDest, setDlqDest] = createSignal('');
-  const [dlqWorker, setDlqWorker] = createSignal('');
-  const [replaySource, setReplaySource] = createSignal('file:///tmp/hallow-cold');
-  const [replayKind, setReplayKind] = createSignal('clickhouse');
-  const [replayEndpoint, setReplayEndpoint] = createSignal('http://127.0.0.1:8123');
-  const [replayService, setReplayService] = createSignal('');
-  const [replayMinSev, setReplayMinSev] = createSignal(0);
+  const [dlqPlace, setDlqPlace] = createSignal('');
   const [busy, setBusy] = createSignal(false);
+  const [lost, setLost] = createSignal(false);
 
   const mode = () => whoami()?.mode ?? overview()?.mode ?? 'standalone';
 
@@ -178,11 +232,12 @@ export default function App() {
       const [me, ov, dst] = await Promise.all([
         apiFetch<WhoAmI>('/api/v1/whoami'),
         apiFetch<OverviewStats>('/api/v1/overview'),
-        apiFetch<{ destinations: DestinationRow[] }>('/api/v1/destinations'),
+        apiFetch<Destinations>('/api/v1/destinations'),
       ]);
       setWhoami(me);
       setOverview(ov);
-      setDestinations(dst.destinations);
+      setConnections(reconcile(connectionsOf(dst.destinations, dst.stopped)));
+      setArchiveUse(reconcile(dst.groups, { key: 'name' }));
 
       const now = Date.now();
       const totalIn = ov.events_received;
@@ -203,11 +258,10 @@ export default function App() {
         setAlerts(al.alerts);
         setWorkers(wk.workers);
       }
+      setLost(false);
     } catch (err) {
-      const msg = err instanceof Error ? err.message : String(err);
-      if (msg.toLowerCase().includes('unauthorized') || msg.toLowerCase().includes('missing')) {
-        notify('Sign in to see this. Add an access token from the menu.', true);
-      }
+      // Someone who was signed out goes to the sign-in page; everything else means no answer.
+      if (!(err instanceof ApiError)) setLost(true);
     }
   }
 
@@ -228,76 +282,10 @@ export default function App() {
     }
   }
 
-  function buildTailQuery(): string {
-    const qs = new URLSearchParams({ max_events: '120' });
-    if (tailSignal().trim()) qs.set('signal', tailSignal().trim());
-    if (tailService().trim()) qs.set('service', tailService().trim());
-    if (tailMinSev() > 0) qs.set('min_severity', String(tailMinSev()));
-    if (tailRegex().trim()) qs.set('regex', tailRegex().trim());
-    return qs.toString();
-  }
-
-  async function loadTailSnapshot() {
-    try {
-      const snap = await apiFetch<CaptureSnapshot>(`/api/v1/capture?${buildTailQuery()}`);
-      setTailEvents(snap.events);
-      if (!selectedEvent() && snap.events.length > 0) {
-        setSelectedEvent(snap.events[0]);
-      }
-    } catch (err) {
-      notify(err instanceof Error ? err.message : String(err), true);
-    }
-  }
-
-  function stopTail() {
-    tailStop?.abort();
-    tailStop = null;
-    setTailLive(false);
-  }
-
-  function addTailEvent(data: string) {
-    try {
-      const ev = JSON.parse(data) as CapturedEvent;
-      setTailEvents((prev) => {
-        if (prev.some((p) => p.seq === ev.seq && p.timestamp_ns === ev.timestamp_ns)) {
-          return prev;
-        }
-        const next = [ev, ...prev].slice(0, 200);
-        if (!selectedEvent()) setSelectedEvent(ev);
-        return next;
-      });
-    } catch {
-      // ignore
-    }
-  }
-
-  async function startTail() {
-    stopTail();
-    const stop = new AbortController();
-    tailStop = stop;
-    setTailLive(true);
-    const path = `/api/v1/capture/stream?${buildTailQuery()}`;
-    while (!stop.signal.aborted) {
-      try {
-        await openStream(path, stop.signal, addTailEvent);
-      } catch (err) {
-        if (stop.signal.aborted) return;
-        // (a TypeError is a lost connection, everything else is Hallow's answer)
-        if (!(err instanceof TypeError)) {
-          stopTail();
-          notify(err instanceof Error ? err.message : String(err), true);
-          return;
-        }
-      }
-      await new Promise((resolve) => window.setTimeout(resolve, 3000));
-    }
-  }
-
   function loadPackIntoWorkbench(pack: TelemetryPack) {
-    setWorkbenchTomlSeed({ toml: pack.config_toml, label: pack.name });
+    setWorkbenchPack(pack);
     setWorkbenchSeed(pack.sample_events);
     setPage('workbench');
-    notify(`Opened the ${pack.name} pack in Rules`);
   }
 
   function openInWorkbench(ev: CapturedEvent) {
@@ -319,13 +307,22 @@ export default function App() {
     try {
       const qs = new URLSearchParams();
       if (dlqDest().trim()) qs.set('dest', dlqDest().trim());
-      if (dlqWorker().trim()) qs.set('worker', dlqWorker().trim());
-      const res = await apiFetch<{ scanned: number; replayed: number; failed: number }>(
-        `/api/v1/dlq/replay?${qs.toString()}`,
-        { method: 'POST' },
-      );
+      askFor(qs, dlqPlace());
+      const res = await apiFetch<{
+        scanned: number;
+        replayed: number;
+        failed: number;
+        machines?: number;
+        answered?: number;
+      }>(`/api/v1/dlq/replay?${qs.toString()}`, { method: 'POST' });
       dlqDialogRef?.close();
-      notify(`Sent ${res.replayed} of ${res.scanned} saved logs${res.failed ? `, ${res.failed} failed` : ''}`);
+      const { machines = 0, answered = 0 } = res;
+      const text = [
+        `Sent ${res.replayed} of ${res.scanned} saved logs`,
+        res.failed > 0 && `${res.failed} failed`,
+        answered < machines && `${machines - answered} of ${machines} machines did not answer`,
+      ];
+      notify(text.filter(Boolean).join(', '), answered < machines || res.failed > 0);
       await refreshCore();
     } catch (err) {
       notify(err instanceof Error ? err.message : String(err), true);
@@ -334,48 +331,17 @@ export default function App() {
     }
   }
 
-  async function submitColdReplay(e: SubmitEvent) {
-    e.preventDefault();
-    setBusy(true);
-    try {
-      const res = await apiFetch<{
-        rows_replayed: number;
-        rows_scanned: number;
-        elapsed_ms: number;
-        failures: number;
-      }>('/api/v1/replay', {
-        method: 'POST',
-        body: JSON.stringify({
-          source: replaySource(),
-          allow_http: true,
-          signal: 'logs',
-          service: replayService(),
-          min_severity: replayMinSev(),
-          target: {
-            name: 'console_replay',
-            kind: replayKind(),
-            endpoint: replayEndpoint(),
-          },
-        }),
-      });
-      replayDialogRef?.close();
-      notify(
-        `Sent ${res.rows_replayed} of ${res.rows_scanned} logs in ${res.elapsed_ms} ms`,
-      );
-    } catch (err) {
-      notify(err instanceof Error ? err.message : String(err), true);
-    } finally {
-      setBusy(false);
-    }
+  async function signOut() {
+    setAuthToken('');
+    accountDialogRef?.close();
+    if (mode() === 'leader') await apiFetch('/api/v1/auth/logout', { method: 'POST' });
+    setWhoami(null);
+    props.onAccountChange();
   }
 
-  function submitAuthToken(e: SubmitEvent) {
-    e.preventDefault();
-    setAuthToken(tokenInput());
-    authDialogRef?.close();
-    notify(tokenInput().trim() ? 'Token saved' : 'Token cleared');
-    void refreshCore();
-    void refreshGovernance();
+  function openAccount() {
+    setNewPassword(false);
+    accountDialogRef?.showModal();
   }
 
   async function openDrawer() {
@@ -426,7 +392,7 @@ export default function App() {
     }
     drawerEnteredViewport = false;
     setDrawerOpen(false);
-    authDialogRef?.showModal();
+    openAccount();
   }
 
   onMount(() => {
@@ -444,7 +410,7 @@ export default function App() {
     window.addEventListener('popstate', onPop);
 
     if (!('closedBy' in HTMLDialogElement.prototype)) {
-      for (const dlg of [authDialogRef, dlqDialogRef, replayDialogRef]) {
+      for (const dlg of [accountDialogRef, dlqDialogRef, storedDialogRef]) {
         if (!dlg) continue;
         let downOutside = false;
         const outside = (e: PointerEvent) => {
@@ -565,17 +531,26 @@ export default function App() {
       removeScrollFallback?.();
       removeDrawerListeners?.();
       removeDesktopMediaListener?.();
-      stopTail();
+      live.stop();
     });
   });
 
   createEffect(() => {
     if (page() === 'governance') void refreshGovernance();
-    if (page() === 'tail' && !tailLive()) void loadTailSnapshot();
   });
 
+  /** Problems that nobody muted */
+  const problems = () => alerts().filter((a) => !a.muted_until_ms);
+  /** Known at once. An alert waits until a problem lasts. */
+  const broken = () => connections.filter((c) => c.failing > 0);
+
+  /** Pages that only make sense on a leader, and people only for admins. */
+  const isShown = (id: PageId) =>
+    mode() === 'leader' ? id !== 'people' || can('admin') : id !== 'people' && id !== 'alerts';
+
   const navCount = (id: PageId): string => {
-    if (id === 'destinations') return String(destinations().length || '');
+    if (id === 'destinations') return String(connections.length || '');
+    if (id === 'alerts') return String(problems().length || '');
     if (id === 'fleet' && mode() === 'leader') return String(overview()?.workers_total || '');
     return '';
   };
@@ -584,7 +559,7 @@ export default function App() {
     <For each={PAGES}>
       {(group) => (
         <div class="nav-group">
-          <For each={group}>
+          <For each={group.filter((p) => isShown(p.id))}>
             {(p) => (
               <button
                 type="button"
@@ -607,7 +582,9 @@ export default function App() {
                   </svg>
                   {p.title}
                 </span>
-                <span class="rail-count">{navCount(p.id)}</span>
+                <span class="rail-count" classList={{ bad: p.id === 'alerts' }}>
+                  {navCount(p.id)}
+                </span>
               </button>
             )}
           </For>
@@ -666,16 +643,8 @@ export default function App() {
       <aside class="rail">
         <div class="rail-top">
           <div class="rail-brand">
-            <div class="brand-lockup">
-              <svg class="brand-mark" viewBox="0 0 128 128" aria-hidden="true">
-                <path
-                  fill="currentColor"
-                  d="M 95.20 24.93 A 50.0 50.0 0 1 0 111.98 49.92 A 15.5 15.5 0 0 1 104.86 54.37 A 34.5 34.5 0 1 1 89.43 28.65 A 15.5 15.5 0 0 1 95.20 24.93 Z"
-                />
-              </svg>
-              <span>Hallow</span>
-            </div>
-            <span class="brand-ver">v{overview()?.version ?? '0.28.4'}</span>
+            <Logo />
+            <span class="brand-ver">v{overview()?.version ?? '0.29.0'}</span>
           </div>
 
           <nav class="rail-nav" aria-label="Primary">
@@ -687,7 +656,7 @@ export default function App() {
           <button
             type="button"
             class="identity-btn"
-            onClick={() => authDialogRef?.showModal()}
+            onClick={openAccount}
           >
             <span class={`dot ${whoami() ? 'dot-ok' : 'dot-warn'}`} />
             <span class="identity-name">
@@ -717,7 +686,7 @@ export default function App() {
                   />
                 </svg>
                 <span>Hallow</span>
-                <span class="brand-ver">v{overview()?.version ?? '0.28.4'}</span>
+                <span class="brand-ver">v{overview()?.version ?? '0.29.0'}</span>
               </div>
               <button
                 type="button"
@@ -780,19 +749,42 @@ export default function App() {
             {(ov) => (
               <div class="context-meta">
                 <span class="context-status">
-                  <span class={`dot ${ov().workers_stale > 0 ? 'dot-danger' : 'dot-ok'}`} />
+                  <span
+                    class={`dot ${
+                      ov().workers_stale > 0
+                        ? 'dot-danger'
+                        : broken().length + problems().length > 0
+                          ? 'dot-warn'
+                          : 'dot-ok'
+                    }`}
+                  />
                   {ov().workers_total === 0
                     ? 'No machines yet'
                     : ov().workers_stale > 0
                       ? `${ov().workers_stale} of ${ov().workers_total} machines not reporting`
-                      : ov().workers_total === 1
-                        ? 'Running'
-                        : `All ${ov().workers_total} machines running`}
+                      : ov().workers_stopped
+                        ? `${ov().workers_healthy} of ${ov().workers_total} machines running`
+                        : ov().workers_total === 1
+                          ? 'Running'
+                          : `All ${ov().workers_total} machines running`}
                 </span>
-                <Show when={alerts().length > 0}>
-                  <span class="tag tag-danger">
-                    {alerts().length} {alerts().length === 1 ? 'alert' : 'alerts'}
-                  </span>
+                <Show when={props.open && mode() === 'leader'}>
+                  <span class="tag tag-warn">No sign-in: everyone here is an admin</span>
+                </Show>
+                <Show when={lost()}>
+                  <span class="tag tag-danger">Hallow does not answer</span>
+                </Show>
+                <Show when={problems().length === 0 && broken().length > 0}>
+                  <button type="button" class="tag tag-warn" onClick={() => setPage('destinations')}>
+                    {broken().length === 1
+                      ? `${broken()[0].name} gets no logs`
+                      : `${broken().length} connections get no logs`}
+                  </button>
+                </Show>
+                <Show when={problems().length > 0 && page() !== 'alerts'}>
+                  <button type="button" class="tag tag-danger" onClick={() => setPage('alerts')}>
+                    {problems().length === 1 ? '1 problem' : `${problems().length} problems`}
+                  </button>
                 </Show>
               </div>
             )}
@@ -805,194 +797,30 @@ export default function App() {
               <OverviewView
                 overview={overview()}
                 rates={rateSeries()}
-                destinations={destinations()}
+                connections={connections}
                 workers={workers()}
-                alerts={alerts()}
+                alerts={problems()}
                 standalone={mode() === 'standalone'}
                 onOpen={setPage}
               />
             </Match>
 
-            {/* 2. LIVE TAIL: Master-Detail Wire Tap + Structured Inspector */}
+            <Match when={page() === 'alerts'}>
+              <AlertsView
+                onLeader={mode() === 'leader'}
+                open={alerts()}
+                onChanged={() => void refreshCore()}
+                onNotify={notify}
+              />
+            </Match>
+
             <Match when={page() === 'tail'}>
-              <section class="panel">
-                <div class="filter-bar">
-                  <label for="tail-sig" class="sr-only">
-                    Signal
-                  </label>
-                  <select
-                    id="tail-sig"
-                    class="select"
-                    value={tailSignal()}
-                    onChange={(e) => setTailSignal(e.currentTarget.value)}
-                  >
-                    <option value="">Logs and traces</option>
-                    <option value="logs">Logs</option>
-                    <option value="traces">Traces</option>
-                  </select>
-
-                  <label for="tail-svc" class="sr-only">
-                    Service filter
-                  </label>
-                  <input
-                    id="tail-svc"
-                    class="input mono"
-                    style="inline-size: 270px"
-                    placeholder="Service, for example checkout*"
-                    value={tailService()}
-                    onInput={(e) => setTailService(e.currentTarget.value)}
-                  />
-
-                  <label for="tail-sev" class="sr-only">
-                    Minimum severity
-                  </label>
-                  <select
-                    id="tail-sev"
-                    class="select"
-                    value={tailMinSev()}
-                    onChange={(e) => setTailMinSev(Number(e.currentTarget.value))}
-                  >
-                    <option value={0}>Any severity</option>
-                    <option value={9}>Info and above</option>
-                    <option value={13}>Warnings and errors</option>
-                    <option value={17}>Errors only</option>
-                  </select>
-
-                  <label for="tail-re" class="sr-only">
-                    Regex filter
-                  </label>
-                  <input
-                    id="tail-re"
-                    class="input mono"
-                    style="flex: 1 1 130px; min-inline-size: 120px"
-                    placeholder="Match text (regex)"
-                    value={tailRegex()}
-                    onInput={(e) => setTailRegex(e.currentTarget.value)}
-                  />
-
-                  <Show
-                    when={tailLive()}
-                    fallback={
-                      <button
-                        type="button"
-                        class="btn btn-primary"
-                        onClick={startTail}
-                      >
-                        Start
-                      </button>
-                    }
-                  >
-                    <button
-                      type="button"
-                      class="btn btn-primary"
-                      onClick={stopTail}
-                    >
-                      Stop
-                    </button>
-                  </Show>
-                  <button
-                    type="button"
-                    class="btn"
-                    onClick={() => {
-                      setTailEvents([]);
-                      setSelectedEvent(null);
-                    }}
-                  >
-                    Clear
-                  </button>
-                </div>
-
-                <div class="tail-split">
-                  <div class="tail-list" role="listbox" aria-label="Captured live events">
-                    <Show
-                      when={tailEvents().length > 0}
-                      fallback={
-                        <div class="empty">
-                          Press Start to watch logs as they arrive. Nothing is captured while this is stopped.
-                        </div>
-                      }
-                    >
-                      <For each={tailEvents()}>
-                        {(ev) => {
-                          const sev = severityLabel(ev.severity);
-                          const isSel = () =>
-                            selectedEvent()?.seq === ev.seq &&
-                            selectedEvent()?.timestamp_ns === ev.timestamp_ns;
-                          return (
-                            <button
-                              type="button"
-                              role="option"
-                              aria-selected={isSel()}
-                              class={`tail-row tail-row-${sev.tone}`}
-                              onClick={() => setSelectedEvent(ev)}
-                            >
-                              <span class="tail-time">{fmtTimestampNs(ev.timestamp_ns)}</span>
-                              <span class={`tail-sev tail-chip-${sev.tone}`}>{sev.label}</span>
-                              <span class="tail-service">
-                                {ev.service}
-                              </span>
-                              <StructuredTailSummary body={ev.body} />
-                            </button>
-                          );
-                        }}
-                      </For>
-                    </Show>
-                  </div>
-
-                  <aside class="inspector-pane" aria-label="Selected event inspector">
-                    <Show
-                      when={selectedEvent()}
-                      fallback={
-                        <div class="empty">Pick a log to see all of its fields.</div>
-                      }
-                    >
-                      {(ev) => (
-                        <>
-                          <div class="between">
-                            <span class="panel-title">{ev().service}</span>
-                            <button
-                              type="button"
-                              class="btn btn-primary btn-xs"
-                              onClick={() => openInWorkbench(ev())}
-                            >
-                              Use in Rules
-                            </button>
-                          </div>
-
-                          <div class="kv-grid">
-                            <span class="kv-k">Time</span>
-                            <span class="kv-v">{fmtDateTimeNs(ev().timestamp_ns)}</span>
-                            <span class="kv-k">Type</span>
-                            <span class="kv-v">{ev().signal}</span>
-                            <span class="kv-k">Service</span>
-                            <span class="kv-v">{ev().service}</span>
-                            <span class="kv-k">Severity</span>
-                            <span class="kv-v">
-                              <span class={`tag tag-${severityLabel(ev().severity).tone}`}>
-                                {severityLabel(ev().severity).label} ({ev().severity})
-                              </span>
-                            </span>
-                            <span class="kv-k">Size</span>
-                            <span class="kv-v">{fmtBytes(ev().raw_bytes)}</span>
-                            <For each={Object.entries(ev().attributes)}>
-                              {([k, v]) => (
-                                <>
-                                  <span class="kv-k">{k}</span>
-                                  <span class="kv-v">{v}</span>
-                                </>
-                              )}
-                            </For>
-                          </div>
-
-                          <div>
-                            <JsonCodeView code={ev().body} copyable />
-                          </div>
-                        </>
-                      )}
-                    </Show>
-                  </aside>
-                </div>
-              </section>
+              <LiveView
+                live={live}
+                onLeader={() => mode() === 'leader'}
+                workers={workers}
+                onUse={openInWorkbench}
+              />
             </Match>
 
             {/* 2b. LAKE SEARCH: Cold Lake Search-in-Place */}
@@ -1000,15 +828,26 @@ export default function App() {
               <SearchView mode={mode} onNotify={notify} />
             </Match>
 
+            <Match when={page() === 'agents'}>
+              <AgentsView
+                onLeader={mode() === 'leader'}
+                alerts={problems()}
+                onNotify={notify}
+              />
+            </Match>
+
             {/* 3. WORKBENCH: Visual Pipeline Builder + TOML IDE + Cost Simulator */}
             <Match when={page() === 'workbench'}>
               <PreviewView
                 mode={mode}
                 seededEvents={workbenchSeed}
-                seededToml={workbenchTomlSeed}
-                onClearSeededToml={() => setWorkbenchTomlSeed(null)}
+                seededPack={workbenchPack}
+                onSeeded={() => {
+                  setWorkbenchPack(null);
+                  setWorkbenchSeed([]);
+                }}
+                onAddPack={() => setPage('packs')}
                 onNotify={notify}
-                onApplied={() => void refreshCore()}
               />
             </Match>
 
@@ -1018,7 +857,6 @@ export default function App() {
                 mode={mode}
                 onNotify={notify}
                 onLoadIntoWorkbench={loadPackIntoWorkbench}
-                onInstalled={() => void refreshCore()}
               />
             </Match>
 
@@ -1026,18 +864,15 @@ export default function App() {
             <Match when={page() === 'destinations'}>
               <ConnectionsView
                 mode={mode}
-                destinations={destinations}
+                connections={() => connections}
+                archives={() => archiveUse}
                 onNotify={notify}
-                onOpenDlq={(dest, worker) => {
+                onOpenDlq={(dest, group) => {
                   setDlqDest(dest);
-                  setDlqWorker(worker);
+                  setDlqPlace(group ? `group=${group}` : '');
                   dlqDialogRef?.showModal();
                 }}
-                onOpenColdReplay={() => replayDialogRef?.showModal()}
-                onApplyToFleet={(toml, desc) => {
-                  setStagedBundle({ toml, desc });
-                  setPage('fleet');
-                }}
+                onOpenStored={() => storedDialogRef?.showModal()}
               />
             </Match>
 
@@ -1045,15 +880,13 @@ export default function App() {
             <Match when={page() === 'fleet'}>
               <FleetView
                 mode={mode}
-                stagedBundle={stagedBundle}
-                onClearStaged={() => setStagedBundle(null)}
+                onChangeSettings={() => setPage('workbench')}
                 onNotify={notify}
               />
             </Match>
 
             {/* 6. GOVERNANCE & CRYPTOGRAPHIC AUDIT LEDGER */}
             <Match when={page() === 'governance'}>
-              <div class="two-col">
                 <section class="panel">
                   <div class="panel-head">
                     <h2 class="panel-title">Change log</h2>
@@ -1099,72 +932,6 @@ export default function App() {
                   </div>
                 </section>
 
-                <section class="panel">
-                  <div class="panel-head">
-                    <h2 class="panel-title">Your access</h2>
-                    <div class="row" style="gap: 6px">
-                      <Show when={mode() === 'leader'}>
-                        <a
-                          href="/api/v1/auth/saml/metadata"
-                          target="_blank"
-                          rel="noopener noreferrer"
-                          class="btn btn-xs"
-                          style="text-decoration: none"
-                        >
-                          SAML metadata
-                        </a>
-                      </Show>
-                      <Show when={whoami()?.saml_enabled}>
-                        <a
-                          href="/api/v1/auth/saml/login"
-                          class="btn btn-xs btn-primary"
-                          style="text-decoration: none"
-                        >
-                          Sign in with SSO
-                        </a>
-                      </Show>
-                      <button
-                        type="button"
-                        class="btn btn-xs"
-                        onClick={() => authDialogRef?.showModal()}
-                      >
-                        Change token
-                      </button>
-                    </div>
-                  </div>
-                  <div class="panel-body">
-                    <div class="kv-grid">
-                      <span class="kv-k">Signed in as</span>
-                      <span class="kv-v">{whoami()?.subject ?? 'unauthenticated'}</span>
-                      <span class="kv-k">Role</span>
-                      <span class="kv-v">{whoami()?.role ?? 'none'}</span>
-                      <span class="kv-k">Method</span>
-                      <span class="kv-v">{whoami()?.auth_method ?? '—'}</span>
-                      <span class="kv-k">Groups</span>
-                      <span class="kv-v">{whoami()?.groups.join(', ') ?? '—'}</span>
-                      <span class="kv-k">Sign-in options</span>
-                      <span class="kv-v row" style="gap: 5px; flex-wrap: wrap">
-                        <span class={`tag ${whoami()?.saml_enabled ? 'tag-ok' : ''}`}>
-                          SAML {whoami()?.saml_enabled ? 'on' : 'off'}
-                        </span>
-                        <span class={`tag ${whoami()?.mtls_enabled ? 'tag-ok' : ''}`}>
-                          mTLS {whoami()?.mtls_enabled ? 'on' : 'off'}
-                        </span>
-                        <span class={`tag ${whoami()?.jwt_enabled ? 'tag-ok' : ''}`}>
-                          OIDC {whoami()?.jwt_enabled ? 'on' : 'off'}
-                        </span>
-                      </span>
-                      <span class="kv-k">Encryption library</span>
-                      <span class="kv-v">
-                        <span class="tag tag-info">
-                          {whoami()?.crypto_provider ?? 'ring'}
-                        </span>
-                      </span>
-                    </div>
-                  </div>
-                </section>
-              </div>
-
               <Show when={mode() === 'leader'}>
                 <section class="panel">
                   <div class="filter-bar">
@@ -1173,30 +940,31 @@ export default function App() {
                     </label>
                     <input
                       id="aud-actor"
-                      class="input mono"
+                      type="search"
+                      class="input"
                       style="inline-size: 290px"
-                      placeholder="Person, for example local-admin"
+                      placeholder="Person or key"
                       value={auditActor()}
                       onInput={(e) => setAuditActor(e.currentTarget.value)}
+                      onChange={() => void refreshGovernance()}
                     />
                     <label for="aud-act" class="sr-only">
                       Action
                     </label>
-                    <input
+                    <select
                       id="aud-act"
-                      class="input mono"
-                      style="inline-size: 310px"
-                      placeholder="Action, for example bundle.deploy"
+                      class="select"
                       value={auditAction()}
-                      onInput={(e) => setAuditAction(e.currentTarget.value)}
-                    />
-                    <button
-                      type="button"
-                      class="btn"
-                      onClick={() => void refreshGovernance()}
+                      onChange={(e) => {
+                        setAuditAction(e.currentTarget.value);
+                        void refreshGovernance();
+                      }}
                     >
-                      Filter
-                    </button>
+                      <option value="">All actions</option>
+                      <For each={Object.entries(ACTIONS)}>
+                        {([id, title]) => <option value={id}>{title}</option>}
+                      </For>
+                    </select>
                   </div>
                   <div class="table-wrap">
                     <table>
@@ -1223,24 +991,33 @@ export default function App() {
                             </tr>
                           }
                         >
-                          <For each={auditData()?.entries ?? []}>
+                          <For each={[...(auditData()?.entries ?? [])].reverse()}>
                             {(e) => (
                               <tr>
                                 <th scope="row" class="num">
                                   {e.seq}
                                 </th>
-                                <td class="num muted" title={fmtDateTimeNs(e.timestamp_ns)}>
-                                  {fmtTimestampNs(e.timestamp_ns)}
+                                <td class="num muted">
+                                  {fmtDateTimeNs(e.timestamp_ns).replace('Z', '')}
                                 </td>
                                 <td class="num">{e.actor}</td>
                                 <td>
-                                  {e.role}
+                                  {e.action === 'auth.sign_in' && e.outcome === 'denied'
+                                    ? '—'
+                                    : roleTitle(e.role as Role)}
                                 </td>
-                                <td>
-                                  {e.action}
+                                <td title={e.action}>
+                                  <span class="row-nowrap">
+                                    {ACTIONS[e.action] ?? e.action}
+                                    <Show when={e.outcome === 'denied'}>
+                                      <span class="tag tag-warn">Refused</span>
+                                    </Show>
+                                  </span>
                                 </td>
                                 <td class="num">{e.resource}</td>
-                                <td class="mono-trunc" style="max-inline-size: 180px">{e.details}</td>
+                                <td class="mono-trunc" style="max-inline-size: 180px" title={e.details}>
+                                  {e.details}
+                                </td>
                                 <td class="num muted">{e.entry_hash.slice(0, 12)}…</td>
                               </tr>
                             )}
@@ -1251,6 +1028,10 @@ export default function App() {
                   </div>
                 </section>
               </Show>
+            </Match>
+
+            <Match when={page() === 'people' && can('admin')}>
+              <PeopleView onNotify={notify} />
             </Match>
           </Switch>
         </main>
@@ -1278,40 +1059,70 @@ export default function App() {
       </Show>
 
       {/* Native Modal Dialogs */}
+      <AskDialog onNotify={notify} />
+      <AddMachine />
+      <ChangeDialog mode={mode} onNotify={notify} onSent={() => void refreshCore()} />
+
       <dialog
-        ref={authDialogRef}
-        aria-labelledby="dlg-auth-title"
+        ref={accountDialogRef}
+        aria-labelledby="dlg-account-title"
         {...({ closedby: 'any' } as Record<string, string>)}
       >
-        <form onSubmit={submitAuthToken}>
-          <h1 id="dlg-auth-title" class="dlg-head">
-            Access token
-          </h1>
-          <div class="dlg-body">
-            <p class="muted">
-              Paste a bearer token or a JWT. It stays in this browser tab and is cleared when you close it.
-            </p>
-            <div class="field">
-              <label for="auth-tok">Token</label>
-              <input
-                id="auth-tok"
-                class="input mono"
-                type="password"
-                autocomplete="off"
-                value={tokenInput()}
-                onInput={(e) => setTokenInput(e.currentTarget.value)}
-              />
-            </div>
-          </div>
+        <h1 id="dlg-account-title" class="dlg-head">
+          {newPassword() ? 'Change your password' : (whoami()?.subject ?? 'Your account')}
+        </h1>
+        <div class="dlg-body">
+          <Show
+            when={newPassword()}
+            fallback={
+              <div class="kv-grid">
+                <span class="kv-k">Role</span>
+                <span class="kv-v">{roleTitle(whoami()?.role ?? 'viewer')}</span>
+                <span class="kv-k">Groups</span>
+                <span class="kv-v">
+                  {whoami()?.groups.includes('*') ? 'All groups' : whoami()?.groups.join(', ')}
+                </span>
+                <span class="kv-k">Signed in with</span>
+                <span class="kv-v">
+                  {props.open
+                    ? 'No sign-in is needed here'
+                    : (SIGNED_IN_WITH[whoami()?.auth_method ?? ''] ?? whoami()?.auth_method)}
+                </span>
+              </div>
+            }
+          >
+            <PasswordForm
+              currentLabel="Current password"
+              onCancel={() => setNewPassword(false)}
+              onDone={() => {
+                accountDialogRef?.close();
+                notify('Your password is changed. Other browsers are signed out.');
+              }}
+            />
+          </Show>
+        </div>
+        <Show when={!newPassword()}>
           <div class="dlg-foot">
-            <button type="button" class="btn" autofocus onClick={() => authDialogRef?.close()}>
-              Cancel
-            </button>
-            <button type="submit" class="btn btn-primary">
-              Save token
+            <Show when={whoami()?.auth_method === 'password'}>
+              <button type="button" class="btn" onClick={() => setNewPassword(true)}>
+                Change password
+              </button>
+            </Show>
+            <Show when={!props.open || mode() === 'standalone'}>
+              <button type="button" class="btn" onClick={() => void signOut()}>
+                Sign out
+              </button>
+            </Show>
+            <button
+              type="button"
+              class="btn btn-primary"
+              autofocus
+              onClick={() => accountDialogRef?.close()}
+            >
+              Close
             </button>
           </div>
-        </form>
+        </Show>
       </dialog>
 
       <dialog
@@ -1336,13 +1147,12 @@ export default function App() {
             </div>
             <Show when={mode() === 'leader'}>
               <div class="field">
-                <label for="dlq-w">Machine (optional)</label>
-                <input
+                <label for="dlq-w">From</label>
+                <PlaceSelect
                   id="dlq-w"
-                  class="input mono"
-                  placeholder="worker-01"
-                  value={dlqWorker()}
-                  onInput={(e) => setDlqWorker(e.currentTarget.value)}
+                  value={dlqPlace()}
+                  workers={workers()}
+                  onPick={setDlqPlace}
                 />
               </div>
             </Show>
@@ -1358,94 +1168,12 @@ export default function App() {
         </form>
       </dialog>
 
-      <dialog
-        ref={replayDialogRef}
-        aria-labelledby="dlg-cold-title"
-        {...({ closedby: 'any' } as Record<string, string>)}
-      >
-        <form onSubmit={(e) => void submitColdReplay(e)}>
-          <h1 id="dlg-cold-title" class="dlg-head">
-            Send stored logs to a tool
-          </h1>
-          <div class="dlg-body">
-            <div class="field">
-              <label for="cr-src">Where the logs are stored (file, s3, gs or az address)</label>
-              <input
-                id="cr-src"
-                class="input mono"
-                required
-                value={replaySource()}
-                onInput={(e) => setReplaySource(e.currentTarget.value)}
-              />
-            </div>
-            <div class="two-col">
-              <div class="field">
-                <label for="cr-kind">Send to</label>
-                <select
-                  id="cr-kind"
-                  class="select"
-                  value={replayKind()}
-                  onChange={(e) => setReplayKind(e.currentTarget.value)}
-                >
-                  <option value="clickhouse">clickhouse</option>
-                  <option value="splunk_hec">splunk_hec</option>
-                  <option value="datadog_logs">datadog_logs</option>
-                  <option value="loki">loki</option>
-                  <option value="elastic_bulk">elastic_bulk</option>
-                  <option value="opensearch">opensearch</option>
-                  <option value="cloudwatch_logs">cloudwatch_logs</option>
-                  <option value="gcp_logging">gcp_logging</option>
-                  <option value="azure_monitor">azure_monitor</option>
-                  <option value="otlp_http">otlp_http</option>
-                  <option value="otlp_grpc">otlp_grpc</option>
-                </select>
-              </div>
-              <div class="field">
-                <label for="cr-ep">Address</label>
-                <input
-                  id="cr-ep"
-                  class="input mono"
-                  required
-                  value={replayEndpoint()}
-                  onInput={(e) => setReplayEndpoint(e.currentTarget.value)}
-                />
-              </div>
-            </div>
-            <div class="two-col">
-              <div class="field">
-                <label for="cr-svc">Service (optional)</label>
-                <input
-                  id="cr-svc"
-                  class="input mono"
-                  placeholder="checkout*"
-                  value={replayService()}
-                  onInput={(e) => setReplayService(e.currentTarget.value)}
-                />
-              </div>
-              <div class="field">
-                <label for="cr-sev">Lowest severity (0 to 24)</label>
-                <input
-                  id="cr-sev"
-                  class="input mono"
-                  type="number"
-                  min="0"
-                  max="24"
-                  value={replayMinSev()}
-                  onInput={(e) => setReplayMinSev(Number(e.currentTarget.value) || 0)}
-                />
-              </div>
-            </div>
-          </div>
-          <div class="dlg-foot">
-            <button type="button" class="btn" autofocus onClick={() => replayDialogRef?.close()}>
-              Cancel
-            </button>
-            <button type="submit" class="btn btn-primary" disabled={busy()}>
-              {busy() ? 'Sending…' : 'Send'}
-            </button>
-          </div>
-        </form>
-      </dialog>
+      <SendStored
+        connections={connections}
+        leader={mode() === 'leader'}
+        dialogRef={(el) => (storedDialogRef = el)}
+        onNotify={notify}
+      />
     </div>
   );
 }

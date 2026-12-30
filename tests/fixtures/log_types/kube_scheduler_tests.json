@@ -1,0 +1,66 @@
+{
+  "id": "kube_scheduler",
+  "upstream_repo": "DataDog/integrations-core",
+  "upstream_commit": "2627b93a14969f0006156d0c58514ed9950f6bb8",
+  "upstream_path": "kube_scheduler/assets/logs/kube_scheduler_tests.yaml",
+  "license": "BSD-3-Clause",
+  "tests": [
+    {
+      "sample": "W0424 11:47:41.605188       1 authorization.go:47] Authorization is disabled",
+      "expected_custom": {
+        "level": "W",
+        "lineno": 47.0,
+        "logger": {
+          "name": "authorization.go",
+          "thread_id": 1.0
+        },
+        "timestamp": 41341661605
+      },
+      "expected_message": "Authorization is disabled",
+      "expected_status": "warn",
+      "expected_service": null,
+      "expected_timestamp": 41341661605,
+      "expected_tags": [
+        "source:LOGS_SOURCE"
+      ]
+    },
+    {
+      "sample": "I0424 11:47:41.605254       1 deprecated_insecure_serving.go:49] Serving healthz insecurely on 127.0.0.1:10251",
+      "expected_custom": {
+        "level": "I",
+        "lineno": 49.0,
+        "logger": {
+          "name": "deprecated_insecure_serving.go",
+          "thread_id": 1.0
+        },
+        "timestamp": 41341661605
+      },
+      "expected_message": "Serving healthz insecurely on 127.0.0.1:10251",
+      "expected_status": "info",
+      "expected_service": null,
+      "expected_timestamp": 41341661605,
+      "expected_tags": [
+        "source:LOGS_SOURCE"
+      ]
+    },
+    {
+      "sample": "E0424 11:47:46.923664       1 reflector.go:134] k8s.io/client-go/informers/factory.go:132: Failed to list *v1.PersistentVolumeClaim: persistentvolumeclaims is forbidden: User \"system:kube-scheduler\" cannot list resource \"persistentvolumeclaims\" in API group \"\" at the cluster scope",
+      "expected_custom": {
+        "level": "E",
+        "lineno": 134.0,
+        "logger": {
+          "name": "reflector.go",
+          "thread_id": 1.0
+        },
+        "timestamp": 41341666923
+      },
+      "expected_message": "k8s.io/client-go/informers/factory.go:132: Failed to list *v1.PersistentVolumeClaim: persistentvolumeclaims is forbidden: User \"system:kube-scheduler\" cannot list resource \"persistentvolumeclaims\" in API group \"\" at the cluster scope",
+      "expected_status": "error",
+      "expected_service": null,
+      "expected_timestamp": 41341666923,
+      "expected_tags": [
+        "source:LOGS_SOURCE"
+      ]
+    }
+  ]
+}

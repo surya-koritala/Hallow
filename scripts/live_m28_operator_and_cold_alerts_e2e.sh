@@ -407,8 +407,7 @@ spec:
     detect_email = true
     detect_ssn = true
     [logs]
-    enabled = true
-    passthrough_severity_min = 17
+    always_send_severity = 17
 ---
 apiVersion: hallow.io/v1alpha1
 kind: HallowDestination
@@ -552,8 +551,7 @@ spec:
     detect_ssn = true
     detect_credit_card = true
     [logs]
-    enabled = true
-    passthrough_severity_min = 17
+    always_send_severity = 17
 EOF
 V2_START_MS="$(python3 -c 'import time; print(int(time.time()*1000))')"
 kubectl apply -f "${WORK_DIR}/crds-v2.yaml"

@@ -1,0 +1,188 @@
+{
+  "id": "contentful",
+  "upstream_repo": "DataDog/integrations-core",
+  "upstream_commit": "2627b93a14969f0006156d0c58514ed9950f6bb8",
+  "upstream_path": "contentful/assets/logs/contentful_tests.yaml",
+  "license": "BSD-3-Clause",
+  "tests": [
+    {
+      "sample": "{\n  \"event\": \"ContentManagement.ScheduledAction.execute\",\n  \"user\": \"773OuToU7i9wGp14IHNTBl\",\n  \"details\": {\n    \"sys\": {\n      \"id\": \"3ygH6YUWJquS38QvhtUWnQ\",\n      \"type\": \"ScheduledAction\",\n      \"space\": {\n        \"sys\": {\n          \"type\": \"Link\",\n          \"linkType\": \"Space\",\n          \"id\": \"p2ebbgsjhykl\"\n        }\n      },\n      \"environment\": {\n        \"sys\": {\n          \"type\": \"Link\",\n          \"linkType\": \"Environment\",\n          \"id\": \"master\"\n        }\n      },\n      \"status\": \"failed\",\n      \"version\": 4,\n      \"createdAt\": \"2024-07-17T05:54:34.584Z\",\n      \"createdBy\": {\n        \"sys\": {\n          \"type\": \"Link\",\n          \"linkType\": \"User\",\n          \"id\": \"773OuToU7i9wGp14IHNTBl\"\n        }\n      },\n      \"updatedAt\": \"2024-07-17T05:57:01.863Z\",\n      \"updatedBy\": {\n        \"sys\": {\n          \"type\": \"Link\",\n          \"linkType\": \"User\",\n          \"id\": \"773OuToU7i9wGp14IHNTBl\"\n        }\n      }\n    },\n    \"entity\": {\n      \"sys\": {\n        \"type\": \"Link\",\n        \"linkType\": \"Entry\",\n        \"id\": \"5OcqKZsw7gRsXj2QNLiodg\"\n      }\n    },\n    \"environment\": {\n      \"sys\": {\n        \"type\": \"Link\",\n        \"linkType\": \"Environment\",\n        \"id\": \"master\"\n      }\n    },\n    \"scheduledFor\": {\n      \"datetime\": \"2024-07-17T11:27:00.000+05:30\",\n      \"timezone\": \"Asia/Calcutta\"\n    },\n    \"action\": \"publish\",\n    \"error\": {\n      \"sys\": {\n        \"type\": \"Error\",\n        \"id\": \"BadRequest\"\n      },\n      \"message\": \"Cannot publish archived\",\n      \"requestId\": \"b9ddd147-069f-4642-bd51-a951499c08fe\"\n    }\n  }\n}",
+      "expected_custom": {
+        "details": {
+          "action": "publish",
+          "entity": {
+            "sys": {
+              "id": "5OcqKZsw7gRsXj2QNLiodg",
+              "linkType": "Entry",
+              "type": "Link"
+            }
+          },
+          "environment": {
+            "sys": {
+              "id": "master",
+              "linkType": "Environment",
+              "type": "Link"
+            }
+          },
+          "error": {
+            "message": "Cannot publish archived",
+            "requestId": "b9ddd147-069f-4642-bd51-a951499c08fe",
+            "sys": {
+              "id": "BadRequest",
+              "type": "Error"
+            }
+          },
+          "scheduledFor": {
+            "datetime": "2024-07-17T11:27:00.000+05:30",
+            "timezone": "Asia/Calcutta"
+          },
+          "sys": {
+            "createdAt": "2024-07-17T05:54:34.584Z",
+            "createdBy": {
+              "sys": {
+                "id": "773OuToU7i9wGp14IHNTBl",
+                "linkType": "User",
+                "type": "Link"
+              }
+            },
+            "environment": {
+              "sys": {
+                "id": "master",
+                "linkType": "Environment",
+                "type": "Link"
+              }
+            },
+            "id": "3ygH6YUWJquS38QvhtUWnQ",
+            "space": {
+              "sys": {
+                "id": "p2ebbgsjhykl",
+                "linkType": "Space",
+                "type": "Link"
+              }
+            },
+            "status": "failed",
+            "type": "ScheduledAction",
+            "updatedAt": "2024-07-17T05:57:01.863Z",
+            "updatedBy": {
+              "sys": {
+                "id": "773OuToU7i9wGp14IHNTBl",
+                "linkType": "User",
+                "type": "Link"
+              }
+            },
+            "version": 4
+          }
+        },
+        "evt": {
+          "name": "ContentManagement.ScheduledAction.execute"
+        },
+        "usr": {
+          "id": "773OuToU7i9wGp14IHNTBl"
+        }
+      },
+      "expected_message": "{\n  \"details\" : {\n    \"environment\" : {\n      \"sys\" : {\n        \"linkType\" : \"Environment\",\n        \"id\" : \"master\",\n        \"type\" : \"Link\"\n      }\n    },\n    \"scheduledFor\" : {\n      \"datetime\" : \"2024-07-17T11:27:00.000+05:30\",\n      \"timezone\" : \"Asia/Calcutta\"\n    },\n    \"action\" : \"publish\",\n    \"sys\" : {\n      \"createdAt\" : \"2024-07-17T05:54:34.584Z\",\n      \"environment\" : {\n        \"sys\" : {\n          \"linkType\" : \"Environment\",\n          \"id\" : \"master\",\n          \"type\" : \"Link\"\n        }\n      },\n      \"updatedBy\" : {\n        \"sys\" : {\n          \"linkType\" : \"User\",\n          \"id\" : \"773OuToU7i9wGp14IHNTBl\",\n          \"type\" : \"Link\"\n        }\n      },\n      \"createdBy\" : {\n        \"sys\" : {\n          \"linkType\" : \"User\",\n          \"id\" : \"773OuToU7i9wGp14IHNTBl\",\n          \"type\" : \"Link\"\n        }\n      },\n      \"id\" : \"3ygH6YUWJquS38QvhtUWnQ\",\n      \"type\" : \"ScheduledAction\",\n      \"version\" : 4,\n      \"space\" : {\n        \"sys\" : {\n          \"linkType\" : \"Space\",\n          \"id\" : \"p2ebbgsjhykl\",\n          \"type\" : \"Link\"\n        }\n      },\n      \"status\" : \"failed\",\n      \"updatedAt\" : \"2024-07-17T05:57:01.863Z\"\n    },\n    \"error\" : {\n      \"requestId\" : \"b9ddd147-069f-4642-bd51-a951499c08fe\",\n      \"sys\" : {\n        \"id\" : \"BadRequest\",\n        \"type\" : \"Error\"\n      },\n      \"message\" : \"Cannot publish archived\"\n    },\n    \"entity\" : {\n      \"sys\" : {\n        \"linkType\" : \"Entry\",\n        \"id\" : \"5OcqKZsw7gRsXj2QNLiodg\",\n        \"type\" : \"Link\"\n      }\n    }\n  },\n  \"event\" : \"ContentManagement.ScheduledAction.execute\",\n  \"user\" : \"773OuToU7i9wGp14IHNTBl\"\n}",
+      "expected_status": null,
+      "expected_service": null,
+      "expected_timestamp": null,
+      "expected_tags": [
+        "source:LOGS_SOURCE"
+      ]
+    },
+    {
+      "sample": "{\n  \"event\": \"ContentManagement.Comment.create\",\n  \"details\": {\n    \"sys\": {\n      \"user\": {\n        \"sys\": {\n          \"type\": \"Link\",\n          \"linkType\": \"User\",\n          \"id\": \"773OuToU7i9wGp14IHNTBl\"\n        }\n      },\n      \"environment\": {\n        \"sys\": {\n          \"linkType\": \"Environment\",\n          \"type\": \"Link\",\n          \"id\": \"master\"\n        }\n      },\n      \"organization\": {\n        \"sys\": {\n          \"linkType\": \"Organization\",\n          \"type\": \"Link\",\n          \"id\": \"779vUcjRzKxebPT0ul79NR\"\n        }\n      },\n      \"space\": {\n        \"sys\": {\n          \"linkType\": \"Space\",\n          \"type\": \"Link\",\n          \"id\": \"p2ebbgsjhykl\"\n        }\n      },\n      \"newComment\": {\n        \"body\": \"This is test comment\",\n        \"status\": \"active\",\n        \"sys\": {\n          \"id\": \"xCd3WHibme0GZ1t2N4Lg3\",\n          \"type\": \"Comment\",\n          \"space\": {\n            \"sys\": {\n              \"type\": \"Link\",\n              \"linkType\": \"Space\",\n              \"id\": \"p2ebbgsjhykl\"\n            }\n          },\n          \"environment\": {\n            \"sys\": {\n              \"type\": \"Link\",\n              \"linkType\": \"Environment\",\n              \"id\": \"master\"\n            }\n          },\n          \"parentEntity\": {\n            \"sys\": {\n              \"type\": \"Link\",\n              \"linkType\": \"Entry\",\n              \"id\": \"2fh7DboJhjWwcRmWfZnC5R\"\n            }\n          },\n          \"createdBy\": {\n            \"sys\": {\n              \"type\": \"Link\",\n              \"linkType\": \"User\",\n              \"id\": \"773OuToU7i9wGp14IHNTBl\"\n            }\n          },\n          \"createdAt\": \"2024-07-23T06:11:37.489Z\",\n          \"updatedBy\": {\n            \"sys\": {\n              \"type\": \"Link\",\n              \"linkType\": \"User\",\n              \"id\": \"773OuToU7i9wGp14IHNTBl\"\n            }\n          },\n          \"updatedAt\": \"2024-07-23T06:11:37.489Z\",\n          \"parent\": null,\n          \"version\": 1\n        }\n      }\n    },\n    \"userAgent\": \"app contentful.web-app; platform browser; sha c5e686e3167a0cd71437c4566dc95f642872c50e\"\n  }\n}",
+      "expected_custom": {
+        "details": {
+          "sys": {
+            "environment": {
+              "sys": {
+                "id": "master",
+                "linkType": "Environment",
+                "type": "Link"
+              }
+            },
+            "newComment": {
+              "body": "This is test comment",
+              "status": "active",
+              "sys": {
+                "createdAt": "2024-07-23T06:11:37.489Z",
+                "createdBy": {
+                  "sys": {
+                    "id": "773OuToU7i9wGp14IHNTBl",
+                    "linkType": "User",
+                    "type": "Link"
+                  }
+                },
+                "environment": {
+                  "sys": {
+                    "id": "master",
+                    "linkType": "Environment",
+                    "type": "Link"
+                  }
+                },
+                "id": "xCd3WHibme0GZ1t2N4Lg3",
+                "parentEntity": {
+                  "sys": {
+                    "id": "2fh7DboJhjWwcRmWfZnC5R",
+                    "linkType": "Entry",
+                    "type": "Link"
+                  }
+                },
+                "space": {
+                  "sys": {
+                    "id": "p2ebbgsjhykl",
+                    "linkType": "Space",
+                    "type": "Link"
+                  }
+                },
+                "type": "Comment",
+                "updatedAt": "2024-07-23T06:11:37.489Z",
+                "updatedBy": {
+                  "sys": {
+                    "id": "773OuToU7i9wGp14IHNTBl",
+                    "linkType": "User",
+                    "type": "Link"
+                  }
+                },
+                "version": 1
+              }
+            },
+            "organization": {
+              "sys": {
+                "id": "779vUcjRzKxebPT0ul79NR",
+                "linkType": "Organization",
+                "type": "Link"
+              }
+            },
+            "space": {
+              "sys": {
+                "id": "p2ebbgsjhykl",
+                "linkType": "Space",
+                "type": "Link"
+              }
+            },
+            "user": {
+              "sys": {
+                "id": "773OuToU7i9wGp14IHNTBl",
+                "linkType": "User",
+                "type": "Link"
+              }
+            }
+          }
+        },
+        "evt": {
+          "name": "ContentManagement.Comment.create"
+        },
+        "http": {
+          "useragent": "app contentful.web-app; platform browser; sha c5e686e3167a0cd71437c4566dc95f642872c50e"
+        }
+      },
+      "expected_message": "{\n  \"details\" : {\n    \"userAgent\" : \"app contentful.web-app; platform browser; sha c5e686e3167a0cd71437c4566dc95f642872c50e\",\n    \"sys\" : {\n      \"environment\" : {\n        \"sys\" : {\n          \"linkType\" : \"Environment\",\n          \"id\" : \"master\",\n          \"type\" : \"Link\"\n        }\n      },\n      \"organization\" : {\n        \"sys\" : {\n          \"linkType\" : \"Organization\",\n          \"id\" : \"779vUcjRzKxebPT0ul79NR\",\n          \"type\" : \"Link\"\n        }\n      },\n      \"newComment\" : {\n        \"body\" : \"This is test comment\",\n        \"sys\" : {\n          \"createdAt\" : \"2024-07-23T06:11:37.489Z\",\n          \"environment\" : {\n            \"sys\" : {\n              \"linkType\" : \"Environment\",\n              \"id\" : \"master\",\n              \"type\" : \"Link\"\n            }\n          },\n          \"updatedBy\" : {\n            \"sys\" : {\n              \"linkType\" : \"User\",\n              \"id\" : \"773OuToU7i9wGp14IHNTBl\",\n              \"type\" : \"Link\"\n            }\n          },\n          \"createdBy\" : {\n            \"sys\" : {\n              \"linkType\" : \"User\",\n              \"id\" : \"773OuToU7i9wGp14IHNTBl\",\n              \"type\" : \"Link\"\n            }\n          },\n          \"parentEntity\" : {\n            \"sys\" : {\n              \"linkType\" : \"Entry\",\n              \"id\" : \"2fh7DboJhjWwcRmWfZnC5R\",\n              \"type\" : \"Link\"\n            }\n          },\n          \"id\" : \"xCd3WHibme0GZ1t2N4Lg3\",\n          \"type\" : \"Comment\",\n          \"version\" : 1,\n          \"space\" : {\n            \"sys\" : {\n              \"linkType\" : \"Space\",\n              \"id\" : \"p2ebbgsjhykl\",\n              \"type\" : \"Link\"\n            }\n          },\n          \"updatedAt\" : \"2024-07-23T06:11:37.489Z\"\n        },\n        \"status\" : \"active\"\n      },\n      \"user\" : {\n        \"sys\" : {\n          \"linkType\" : \"User\",\n          \"id\" : \"773OuToU7i9wGp14IHNTBl\",\n          \"type\" : \"Link\"\n        }\n      },\n      \"space\" : {\n        \"sys\" : {\n          \"linkType\" : \"Space\",\n          \"id\" : \"p2ebbgsjhykl\",\n          \"type\" : \"Link\"\n        }\n      }\n    }\n  },\n  \"event\" : \"ContentManagement.Comment.create\"\n}",
+      "expected_status": null,
+      "expected_service": null,
+      "expected_timestamp": null,
+      "expected_tags": [
+        "source:LOGS_SOURCE"
+      ]
+    }
+  ]
+}

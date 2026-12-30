@@ -1,0 +1,60 @@
+{
+  "id": "teamcity",
+  "upstream_repo": "DataDog/integrations-core",
+  "upstream_commit": "2627b93a14969f0006156d0c58514ed9950f6bb8",
+  "upstream_path": "teamcity/assets/logs/teamcity_tests.yaml",
+  "license": "BSD-3-Clause",
+  "tests": [
+    {
+      "sample": "[2020-09-10 21:21:37,331]   INFO -   jetbrains.buildServer.SERVER - Initializing DiskUsage cache",
+      "expected_custom": {
+        "level": "INFO",
+        "logger": {
+          "name": "jetbrains.buildServer.SERVER"
+        },
+        "timestamp": 1599772897331
+      },
+      "expected_message": "Initializing DiskUsage cache",
+      "expected_status": "info",
+      "expected_service": null,
+      "expected_timestamp": 1599772897331,
+      "expected_tags": [
+        "source:LOGS_SOURCE"
+      ]
+    },
+    {
+      "sample": "[2020-09-10 21:21:37,486]   INFO -  jetbrains.buildServer.STARTUP - Current stage: System is ready",
+      "expected_custom": {
+        "level": "INFO",
+        "logger": {
+          "name": "jetbrains.buildServer.STARTUP"
+        },
+        "timestamp": 1599772897486
+      },
+      "expected_message": "Current stage: System is ready",
+      "expected_status": "info",
+      "expected_service": null,
+      "expected_timestamp": 1599772897486,
+      "expected_tags": [
+        "source:LOGS_SOURCE"
+      ]
+    },
+    {
+      "sample": "[2020-09-10 21:41:37,939]   WARN -     jetbrains.buildServer.AUTH - HTTP login failed with message: \"Guest user login is disabled\"",
+      "expected_custom": {
+        "level": "WARN",
+        "logger": {
+          "name": "jetbrains.buildServer.AUTH"
+        },
+        "timestamp": 1599774097939
+      },
+      "expected_message": "HTTP login failed with message: \"Guest user login is disabled\"",
+      "expected_status": "warn",
+      "expected_service": null,
+      "expected_timestamp": 1599774097939,
+      "expected_tags": [
+        "source:LOGS_SOURCE"
+      ]
+    }
+  ]
+}

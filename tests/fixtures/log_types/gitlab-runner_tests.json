@@ -1,0 +1,103 @@
+{
+  "id": "gitlab-runner",
+  "upstream_repo": "DataDog/integrations-core",
+  "upstream_commit": "2627b93a14969f0006156d0c58514ed9950f6bb8",
+  "upstream_path": "gitlab_runner/assets/logs/gitlab-runner_tests.yaml",
+  "license": "BSD-3-Clause",
+  "tests": [
+    {
+      "sample": "Aug 19 09:11:49 vagrant gitlab-runner[5219]: Running in system-mode.",
+      "expected_custom": {
+        "date": 19905109000,
+        "syslog": {
+          "appname": "gitlab-runner",
+          "hostname": "vagrant"
+        }
+      },
+      "expected_message": "Running in system-mode.",
+      "expected_status": null,
+      "expected_service": null,
+      "expected_timestamp": 19905109000,
+      "expected_tags": [
+        "source:LOGS_SOURCE"
+      ]
+    },
+    {
+      "sample": "Aug 19 09:14:31 vagrant gitlab-runner[5219]: {\"StopSignal\":15,\"builds\":0,\"level\":\"warning\",\"msg\":\"Starting forceful shutdown\",\"time\":\"2020-08-19T09:14:31Z\"}",
+      "expected_custom": {
+        "date": 19905271000,
+        "properties": {
+          "StopSignal": 15,
+          "builds": 0,
+          "level": "warning",
+          "msg": "Starting forceful shutdown",
+          "time": "2020-08-19T09:14:31Z"
+        },
+        "syslog": {
+          "appname": "gitlab-runner",
+          "hostname": "vagrant"
+        }
+      },
+      "expected_message": "{\"StopSignal\":15,\"builds\":0,\"level\":\"warning\",\"msg\":\"Starting forceful shutdown\",\"time\":\"2020-08-19T09:14:31Z\"}",
+      "expected_status": null,
+      "expected_service": null,
+      "expected_timestamp": 19905271000,
+      "expected_tags": [
+        "source:LOGS_SOURCE"
+      ]
+    },
+    {
+      "sample": "Job succeeded                  \u001b[0;m  duration\u001b[0;m=24.383583446s job\u001b[0;m=2154106 project\u001b[0;m=141 runner\u001b[0;m=cxxE2HUr",
+      "expected_custom": {
+        "job": {
+          "duration": 24.383583446,
+          "id": 2154106,
+          "outcome": "succeeded",
+          "runner": "cxxE2HUr"
+        },
+        "project": {
+          "id": 141
+        }
+      },
+      "expected_message": "Job succeeded                  \u001b[0;m  duration\u001b[0;m=24.383583446s job\u001b[0;m=2154106 project\u001b[0;m=141 runner\u001b[0;m=cxxE2HUr",
+      "expected_status": null,
+      "expected_service": null,
+      "expected_timestamp": 1,
+      "expected_tags": [
+        "source:LOGS_SOURCE"
+      ]
+    },
+    {
+      "sample": "Checking for jobs... received                     \u001b[0;m  job\u001b[0;m=2154106 repo_url\u001b[0;m=https://this-is-an-url/repo.git runner\u001b[0;m=cxxE2HUr",
+      "expected_custom": {
+        "job": {
+          "id": 2154106,
+          "outcome": "received",
+          "runner": "cxxE2HUr"
+        },
+        "url": "https://this-is-an-url/repo.git"
+      },
+      "expected_message": "Checking for jobs... received                     \u001b[0;m  job\u001b[0;m=2154106 repo_url\u001b[0;m=https://this-is-an-url/repo.git runner\u001b[0;m=cxxE2HUr",
+      "expected_status": null,
+      "expected_service": null,
+      "expected_timestamp": 1,
+      "expected_tags": [
+        "source:LOGS_SOURCE"
+      ]
+    },
+    {
+      "sample": "ERROR: Failed to load config Near line 3 (last key parsed 'log_format'): expected value but found 'json' instead  builds=0",
+      "expected_custom": {
+        "level": "ERROR",
+        "message": "Failed to load config Near line 3 (last key parsed 'log_format'): expected value but found 'json' instead  builds=0"
+      },
+      "expected_message": "ERROR: Failed to load config Near line 3 (last key parsed 'log_format'): expected value but found 'json' instead  builds=0",
+      "expected_status": "error",
+      "expected_service": null,
+      "expected_timestamp": 1,
+      "expected_tags": [
+        "source:LOGS_SOURCE"
+      ]
+    }
+  ]
+}

@@ -1,0 +1,33 @@
+{
+  "id": "mapr",
+  "upstream_repo": "DataDog/integrations-core",
+  "upstream_commit": "2627b93a14969f0006156d0c58514ed9950f6bb8",
+  "upstream_path": "mapr/assets/logs/mapr_tests.yaml",
+  "license": "BSD-3-Clause",
+  "tests": [
+    {
+      "sample": "{\n  \"hostname\" : \"mapr-lab-2-dhk4.c.datadog-integrations-lab.internal\",\n  \"@timestamp\" : \"2019-09-13T23:56:30.634Z\",\n  \"fqdn\" : \"mapr-lab-2-dhk4\",\n  \"level\" : \"INFO\",\n  \"service\" : \"mapr-demo\",\n  \"clusterId\" : 7616098736519857000,\n  \"tag\" : \"mfs_maprdb\",\n  \"thread\" : \"NIOServerCxn.Factory:0.0.0.0/0.0.0.0:5181:NIOServerCnxn\",\n  \"message\" : \"db/partition.cc:7566 Scheduled flush of 5 idle partition(s), poolSz 0 pendingDrainSz 0 waiters 0\",\n  \"class\" : \"DB\",\n  \"event_time\" : \"2019-09-13T23:56:30.634Z\"\n}",
+      "expected_custom": {
+        "@timestamp": "2019-09-13T23:56:30.634Z",
+        "clusterId": 7616098736519857000,
+        "event_time": "2019-09-13T23:56:30.634Z",
+        "fluentd_tag": "mfs_maprdb",
+        "fqdn": "mapr-lab-2-dhk4",
+        "hostname": "mapr-lab-2-dhk4.c.datadog-integrations-lab.internal",
+        "level": "INFO",
+        "logger": {
+          "name": "DB",
+          "thread_name": "NIOServerCxn.Factory:0.0.0.0/0.0.0.0:5181:NIOServerCnxn"
+        },
+        "service": "mapr-demo"
+      },
+      "expected_message": "db/partition.cc:7566 Scheduled flush of 5 idle partition(s), poolSz 0 pendingDrainSz 0 waiters 0",
+      "expected_status": null,
+      "expected_service": null,
+      "expected_timestamp": 1568418990634,
+      "expected_tags": [
+        "source:LOGS_SOURCE"
+      ]
+    }
+  ]
+}

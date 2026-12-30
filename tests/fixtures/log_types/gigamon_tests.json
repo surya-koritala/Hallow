@@ -1,0 +1,218 @@
+{
+  "id": "gigamon",
+  "upstream_repo": "DataDog/integrations-extras",
+  "upstream_commit": "567afe854d24e7e1b79396ea1e57af3170fa5645",
+  "upstream_path": "gigamon/assets/logs/gigamon_tests.yaml",
+  "license": "BSD-3-Clause",
+  "tests": [
+    {
+      "sample": "{\n  \"ssl_common_name\" : \"10.203.41.158\",\n  \"generator\" : \"gs_apps_appInst9_423330e5-4a3d-f203-14cb-b6642e5054e9\",\n  \"src_packets\" : \"13\",\n  \"seq_num\" : \"18045114\",\n  \"dst_ip\" : \"10.203.41.158\",\n  \"device_inbound_interface\" : \"0\",\n  \"src_ip\" : \"10.203.41.4\",\n  \"ssl_validity_not_after\" : \"2029-05-2613:01:03\",\n  \"intf_name\" : \"0\",\n  \"protocol\" : \"6\",\n  \"ip_version\" : \"4\",\n  \"vendor\" : \"Gigamon\",\n  \"src_bytes\" : \"2728\",\n  \"id\" : \"3844000378249019393\",\n  \"app_id\" : \"4962\",\n  \"dst_bytes\" : \"5045\",\n  \"src_mac\" : \"00:0c:29:3d:5c:e6\",\n  \"sys_up_time_first\" : \"36697\",\n  \"ssl_cipher_suite_id\" : \"49200\",\n  \"end_reason\" : \"3\",\n  \"ssl_validity_not_before\" : \"2024-05-26 13:01:03\",\n  \"end_time\" : \"2024:08:29 10:49:40.735\",\n  \"version\" : \"6.6.00\",\n  \"dst_mac\" : \"ec:2a:72:22:8a:fa\",\n  \"ssl_issuer\" : \"CA\",\n  \"ddsource\" : \"gigamon\",\n  \"src_port\" : \"55861\",\n  \"start_time\" : \"2024:08:29 10:49:40.710\",\n  \"app_name\" : \"Unknown ssl\",\n  \"egress_intf_id\" : \"0\",\n  \"dst_port\" : \"9080\",\n  \"dst_packets\" : \"11\",\n  \"sys_up_time_last\" : \"36722\",\n  \"ts\" : \"Thu Aug 29 10:49:40 2024\"\n}",
+      "expected_custom": {
+        "ddsource": "gigamon",
+        "device_inbound_interface": "0",
+        "dst_bytes": "5045",
+        "egress_intf_id": "0",
+        "end_reason": "3",
+        "end_time": "2024:08:29 10:49:40.735",
+        "generator": "gs_apps_appInst9_423330e5-4a3d-f203-14cb-b6642e5054e9",
+        "gigamon": {
+          "app_id": "4962",
+          "app_name": "Unknown ssl",
+          "dst_mac": "ec:2a:72:22:8a:fa",
+          "dst_packets": "11",
+          "ip_version": "4",
+          "src_mac": "00:0c:29:3d:5c:e6",
+          "src_packets": "13",
+          "ssl_cipher_suite_id": "49200",
+          "ssl_common_name": "10.203.41.158",
+          "ssl_issuer": "CA",
+          "ssl_validity_not_after": "2029-05-2613:01:03",
+          "ssl_validity_not_before": "2024-05-26 13:01:03"
+        },
+        "id": "3844000378249019393",
+        "intf_name": "0",
+        "network": {
+          "client": {
+            "ip": "10.203.41.4",
+            "port": "55861"
+          },
+          "destination": {
+            "ip": "10.203.41.158",
+            "port": "9080"
+          }
+        },
+        "protocol": "6",
+        "seq_num": "18045114",
+        "src_bytes": "2728",
+        "start_time": "2024:08:29 10:49:40.710",
+        "sys_up_time_first": "36697",
+        "sys_up_time_last": "36722",
+        "ts": 1724928580000,
+        "vendor": "Gigamon",
+        "version": "6.6.00"
+      },
+      "expected_message": "{\n  \"ssl_common_name\" : \"10.203.41.158\",\n  \"generator\" : \"gs_apps_appInst9_423330e5-4a3d-f203-14cb-b6642e5054e9\",\n  \"src_packets\" : \"13\",\n  \"seq_num\" : \"18045114\",\n  \"dst_ip\" : \"10.203.41.158\",\n  \"device_inbound_interface\" : \"0\",\n  \"src_ip\" : \"10.203.41.4\",\n  \"ssl_validity_not_after\" : \"2029-05-2613:01:03\",\n  \"intf_name\" : \"0\",\n  \"protocol\" : \"6\",\n  \"ip_version\" : \"4\",\n  \"vendor\" : \"Gigamon\",\n  \"src_bytes\" : \"2728\",\n  \"id\" : \"3844000378249019393\",\n  \"app_id\" : \"4962\",\n  \"dst_bytes\" : \"5045\",\n  \"src_mac\" : \"00:0c:29:3d:5c:e6\",\n  \"sys_up_time_first\" : \"36697\",\n  \"ssl_cipher_suite_id\" : \"49200\",\n  \"end_reason\" : \"3\",\n  \"ssl_validity_not_before\" : \"2024-05-26 13:01:03\",\n  \"end_time\" : \"2024:08:29 10:49:40.735\",\n  \"version\" : \"6.6.00\",\n  \"dst_mac\" : \"ec:2a:72:22:8a:fa\",\n  \"ssl_issuer\" : \"CA\",\n  \"ddsource\" : \"gigamon\",\n  \"src_port\" : \"55861\",\n  \"start_time\" : \"2024:08:29 10:49:40.710\",\n  \"app_name\" : \"Unknown ssl\",\n  \"egress_intf_id\" : \"0\",\n  \"dst_port\" : \"9080\",\n  \"dst_packets\" : \"11\",\n  \"sys_up_time_last\" : \"36722\",\n  \"ts\" : \"Thu Aug 29 10:49:40 2024\"\n}",
+      "expected_status": null,
+      "expected_service": null,
+      "expected_timestamp": 1724928580000,
+      "expected_tags": [
+        "source:LOGS_SOURCE"
+      ]
+    },
+    {
+      "sample": "{\n  \"dns_host_raw\" : \"766373612e766d776172652e636f6d2e63646e2e636c6f7564666c6172652e6e6574\",\n  \"dns_query\" : \"vcsa.vmware.com\",\n  \"generator\" : \"gs_apps_appInst9_423330e5-4a3d-f203-14cb-b6642e5054e9\",\n  \"dns_class\" : \"1\",\n  \"seq_num\" : \"18085532\",\n  \"dst_ip\" : \"10.200.50.11\",\n  \"device_inbound_interface\" : \"0\",\n  \"src_ip\" : \"10.203.41.3\",\n  \"intf_name\" : \"0\",\n  \"protocol\" : \"17\",\n  \"ip_version\" : \"4\",\n  \"dns_opcode\" : \"0\",\n  \"vendor\" : \"Gigamon\",\n  \"src_bytes\" : \"86\",\n  \"dns_qdcount\" : \"1\",\n  \"dns_transaction_id\" : \"18011\",\n  \"dns_host_type\" : \"OPT\",\n  \"id\" : \"3844000450554626049\",\n  \"app_id\" : \"32\",\n  \"dst_bytes\" : \"166\",\n  \"src_mac\" : \"00:0c:29:fc:7c:fc\",\n  \"sys_up_time_first\" : \"354805\",\n  \"dns_flags\" : \"256\",\n  \"end_reason\" : \"2\",\n  \"dns_host_addr\" : \"162.159.140.167\",\n  \"end_time\" : \"2024:08:29 12:14:38.862\",\n  \"version\" : \"6.6.00\",\n  \"dns_response_time\" : \"0.000561\",\n  \"dst_mac\" : \"00:00:0c:9f:f7:f8\",\n  \"dns_host_class\" : \"1\",\n  \"ddsource\" : \"gigamon\",\n  \"dns_name\" : \"vcsa.vmware.com.cdn.cloudflare.net\",\n  \"dns_reply_code\" : \"0\",\n  \"src_port\" : \"33975\",\n  \"start_time\" : \"2024:08:29 2:14:38.861\",\n  \"app_name\" : \"dns\",\n  \"dns_query_type\" : \"1\",\n  \"dns_ttl\" : \"81\",\n  \"dns_host\" : \"vcsa.vmware.com.cdn.cloudflare.net\",\n  \"dns_arcount\" : \"2\",\n  \"egress_intf_id\" : \"0\",\n  \"dst_port\" : \"53\",\n  \"dst_packets\" : \"1\",\n  \"sys_up_time_last\" : \"354806\",\n  \"ts\" : \"Thu Aug 29 12:15:39 2024\"\n}",
+      "expected_custom": {
+        "ddsource": "gigamon",
+        "device_inbound_interface": "0",
+        "dns": {
+          "answer": {
+            "type": "OPT"
+          },
+          "question": {
+            "name": "vcsa.vmware.com"
+          }
+        },
+        "dns_arcount": "2",
+        "dns_class": "1",
+        "dns_flags": "256",
+        "dns_host": "vcsa.vmware.com.cdn.cloudflare.net",
+        "dns_host_addr": "162.159.140.167",
+        "dns_host_class": "1",
+        "dns_host_raw": "766373612e766d776172652e636f6d2e63646e2e636c6f7564666c6172652e6e6574",
+        "dns_name": "vcsa.vmware.com.cdn.cloudflare.net",
+        "dns_opcode": "0",
+        "dns_qdcount": "1",
+        "dns_query_type": "1",
+        "dns_reply_code": "0",
+        "dns_response_time": "0.000561",
+        "dns_transaction_id": "18011",
+        "dst_bytes": "166",
+        "egress_intf_id": "0",
+        "end_reason": "2",
+        "end_time": "2024:08:29 12:14:38.862",
+        "generator": "gs_apps_appInst9_423330e5-4a3d-f203-14cb-b6642e5054e9",
+        "gigamon": {
+          "app_id": "32",
+          "app_name": "dns",
+          "dns_ttl": "81",
+          "dst_mac": "00:00:0c:9f:f7:f8",
+          "dst_packets": "1",
+          "ip_version": "4",
+          "src_mac": "00:0c:29:fc:7c:fc"
+        },
+        "id": "3844000450554626049",
+        "intf_name": "0",
+        "network": {
+          "client": {
+            "ip": "10.203.41.3",
+            "port": "33975"
+          },
+          "destination": {
+            "ip": "10.200.50.11",
+            "port": "53"
+          }
+        },
+        "protocol": "17",
+        "seq_num": "18085532",
+        "src_bytes": "86",
+        "start_time": "2024:08:29 2:14:38.861",
+        "sys_up_time_first": "354805",
+        "sys_up_time_last": "354806",
+        "ts": 1724933739000,
+        "vendor": "Gigamon",
+        "version": "6.6.00"
+      },
+      "expected_message": "{\n  \"dns_host_raw\" : \"766373612e766d776172652e636f6d2e63646e2e636c6f7564666c6172652e6e6574\",\n  \"dns_query\" : \"vcsa.vmware.com\",\n  \"generator\" : \"gs_apps_appInst9_423330e5-4a3d-f203-14cb-b6642e5054e9\",\n  \"dns_class\" : \"1\",\n  \"seq_num\" : \"18085532\",\n  \"dst_ip\" : \"10.200.50.11\",\n  \"device_inbound_interface\" : \"0\",\n  \"src_ip\" : \"10.203.41.3\",\n  \"intf_name\" : \"0\",\n  \"protocol\" : \"17\",\n  \"ip_version\" : \"4\",\n  \"dns_opcode\" : \"0\",\n  \"vendor\" : \"Gigamon\",\n  \"src_bytes\" : \"86\",\n  \"dns_qdcount\" : \"1\",\n  \"dns_transaction_id\" : \"18011\",\n  \"dns_host_type\" : \"OPT\",\n  \"id\" : \"3844000450554626049\",\n  \"app_id\" : \"32\",\n  \"dst_bytes\" : \"166\",\n  \"src_mac\" : \"00:0c:29:fc:7c:fc\",\n  \"sys_up_time_first\" : \"354805\",\n  \"dns_flags\" : \"256\",\n  \"end_reason\" : \"2\",\n  \"dns_host_addr\" : \"162.159.140.167\",\n  \"end_time\" : \"2024:08:29 12:14:38.862\",\n  \"version\" : \"6.6.00\",\n  \"dns_response_time\" : \"0.000561\",\n  \"dst_mac\" : \"00:00:0c:9f:f7:f8\",\n  \"dns_host_class\" : \"1\",\n  \"ddsource\" : \"gigamon\",\n  \"dns_name\" : \"vcsa.vmware.com.cdn.cloudflare.net\",\n  \"dns_reply_code\" : \"0\",\n  \"src_port\" : \"33975\",\n  \"start_time\" : \"2024:08:29 2:14:38.861\",\n  \"app_name\" : \"dns\",\n  \"dns_query_type\" : \"1\",\n  \"dns_ttl\" : \"81\",\n  \"dns_host\" : \"vcsa.vmware.com.cdn.cloudflare.net\",\n  \"dns_arcount\" : \"2\",\n  \"egress_intf_id\" : \"0\",\n  \"dst_port\" : \"53\",\n  \"dst_packets\" : \"1\",\n  \"sys_up_time_last\" : \"354806\",\n  \"ts\" : \"Thu Aug 29 12:15:39 2024\"\n}",
+      "expected_status": null,
+      "expected_service": null,
+      "expected_timestamp": 1724933739000,
+      "expected_tags": [
+        "source:LOGS_SOURCE"
+      ]
+    },
+    {
+      "sample": "{\n  \"http_uri_path\" : \"\\\\/\",\n  \"generator\" : \"gs_apps_appInst9_423330e5-4a3d-f203-14cb-b6642e5054e9\",\n  \"src_packets\" : \"6\",\n  \"http_host\" : \"connectivity-check.ubuntu.com\",\n  \"seq_num\" : \"18085527\",\n  \"dst_ip\" : \"91.189.91.49\",\n  \"device_inbound_interface\" : \"0\",\n  \"http_user_agent\" : \"Mozilla\\\\/5.0 (Windows; U; Windows NT 6.1; en-US) AppleWebKit\\\\/534. 10 (KHTML, like Gecko) Chrome\\\\/8.0.552.237 Safari\\\\/534.10\",\n  \"src_ip\" : \"10.203.43.1\",\n  \"intf_name\" : \"0\",\n  \"protocol\" : \"6\",\n  \"http_uri_path_decoded\" : \"\\\\/\",\n  \"http_method\" : \"GET\",\n  \"http_request_size\" : \"87\",\n  \"ip_version\" : \"4\",\n  \"vendor\" : \"Gigamon\",\n  \"http_server_agent\" : \"nginx\\\\/1.14.0 (Ubuntu)\",\n  \"src_bytes\" : \"491\",\n  \"http_uri_raw\" : \"\\\\/\",\n  \"http_uri_decoded\" : \"\\\\/\",\n  \"id\" : \"3844000451458498561\",\n  \"app_id\" : \"3006\",\n  \"dst_bytes\" : \"461\",\n  \"src_mac\" : \"00:50:56:b3:a4:e1\",\n  \"sys_up_time_first\" : \"412146\",\n  \"http_uri\" : \"\\\\/\",\n  \"end_reason\" : \"3\",\n  \"end_time\" : \"2024:08:29 12:15:36.997\",\n  \"http_version\" : \"1.1\",\n  \"version\" : \"6.6.00\",\n  \"dst_mac\" : \"00:00:0c:9f:f7:f8\",\n  \"ddsource\" : \"gigamon\",\n  \"src_port\" : \"55856\",\n  \"http_uri_full\" : \"\\\\/\",\n  \"start_time\" : \"2024:08:29 12:15:36.202\",\n  \"app_name\" : \"ubuntu\",\n  \"http_code\" : \"204\",\n  \"egress_intf_id\" : \"0\",\n  \"dst_port\" : \"80\",\n  \"dst_packets\" : \"4\",\n  \"http_server\" : \"connectivity-check.ubuntu.com\",\n  \"sys_up_time_last\" : \"412941\",\n  \"ts\" : \"Thu Aug 29 12:15:37 2024\"\n}",
+      "expected_custom": {
+        "ddsource": "gigamon",
+        "device_inbound_interface": "0",
+        "dst_bytes": "461",
+        "egress_intf_id": "0",
+        "end_reason": "3",
+        "end_time": "2024:08:29 12:15:36.997",
+        "generator": "gs_apps_appInst9_423330e5-4a3d-f203-14cb-b6642e5054e9",
+        "gigamon": {
+          "app_id": "3006",
+          "app_name": "ubuntu",
+          "dst_mac": "00:00:0c:9f:f7:f8",
+          "dst_packets": "4",
+          "ip_version": "4",
+          "src_mac": "00:50:56:b3:a4:e1",
+          "src_packets": "6"
+        },
+        "http": {
+          "method": "GET",
+          "url_details": {
+            "host": "connectivity-check.ubuntu.com",
+            "path": "\\/"
+          },
+          "useragent_details": {
+            "os": {
+              "family": {
+                "browser": {
+                  "family": "Other"
+                },
+                "device": {
+                  "category": "Desktop",
+                  "family": "Other"
+                },
+                "os": {
+                  "family": "Windows",
+                  "major": "7"
+                }
+              }
+            }
+          },
+          "version": "1.1"
+        },
+        "http_code": "204",
+        "http_request_size": "87",
+        "http_server": "connectivity-check.ubuntu.com",
+        "http_server_agent": "nginx\\/1.14.0 (Ubuntu)",
+        "http_uri": "\\/",
+        "http_uri_decoded": "\\/",
+        "http_uri_path": "\\/",
+        "http_uri_path_decoded": "\\/",
+        "http_uri_raw": "\\/",
+        "http_user_agent": "Mozilla\\/5.0 (Windows; U; Windows NT 6.1; en-US) AppleWebKit\\/534. 10 (KHTML, like Gecko) Chrome\\/8.0.552.237 Safari\\/534.10",
+        "id": "3844000451458498561",
+        "intf_name": "0",
+        "network": {
+          "client": {
+            "ip": "10.203.43.1",
+            "port": "55856"
+          },
+          "destination": {
+            "ip": "91.189.91.49",
+            "port": "80"
+          }
+        },
+        "protocol": "6",
+        "seq_num": "18085527",
+        "src_bytes": "491",
+        "start_time": "2024:08:29 12:15:36.202",
+        "sys_up_time_first": "412146",
+        "sys_up_time_last": "412941",
+        "ts": 1724933737000,
+        "vendor": "Gigamon",
+        "version": "6.6.00"
+      },
+      "expected_message": "{\n  \"http_uri_path\" : \"\\\\/\",\n  \"generator\" : \"gs_apps_appInst9_423330e5-4a3d-f203-14cb-b6642e5054e9\",\n  \"src_packets\" : \"6\",\n  \"http_host\" : \"connectivity-check.ubuntu.com\",\n  \"seq_num\" : \"18085527\",\n  \"dst_ip\" : \"91.189.91.49\",\n  \"device_inbound_interface\" : \"0\",\n  \"http_user_agent\" : \"Mozilla\\\\/5.0 (Windows; U; Windows NT 6.1; en-US) AppleWebKit\\\\/534. 10 (KHTML, like Gecko) Chrome\\\\/8.0.552.237 Safari\\\\/534.10\",\n  \"src_ip\" : \"10.203.43.1\",\n  \"intf_name\" : \"0\",\n  \"protocol\" : \"6\",\n  \"http_uri_path_decoded\" : \"\\\\/\",\n  \"http_method\" : \"GET\",\n  \"http_request_size\" : \"87\",\n  \"ip_version\" : \"4\",\n  \"vendor\" : \"Gigamon\",\n  \"http_server_agent\" : \"nginx\\\\/1.14.0 (Ubuntu)\",\n  \"src_bytes\" : \"491\",\n  \"http_uri_raw\" : \"\\\\/\",\n  \"http_uri_decoded\" : \"\\\\/\",\n  \"id\" : \"3844000451458498561\",\n  \"app_id\" : \"3006\",\n  \"dst_bytes\" : \"461\",\n  \"src_mac\" : \"00:50:56:b3:a4:e1\",\n  \"sys_up_time_first\" : \"412146\",\n  \"http_uri\" : \"\\\\/\",\n  \"end_reason\" : \"3\",\n  \"end_time\" : \"2024:08:29 12:15:36.997\",\n  \"http_version\" : \"1.1\",\n  \"version\" : \"6.6.00\",\n  \"dst_mac\" : \"00:00:0c:9f:f7:f8\",\n  \"ddsource\" : \"gigamon\",\n  \"src_port\" : \"55856\",\n  \"http_uri_full\" : \"\\\\/\",\n  \"start_time\" : \"2024:08:29 12:15:36.202\",\n  \"app_name\" : \"ubuntu\",\n  \"http_code\" : \"204\",\n  \"egress_intf_id\" : \"0\",\n  \"dst_port\" : \"80\",\n  \"dst_packets\" : \"4\",\n  \"http_server\" : \"connectivity-check.ubuntu.com\",\n  \"sys_up_time_last\" : \"412941\",\n  \"ts\" : \"Thu Aug 29 12:15:37 2024\"\n}",
+      "expected_status": null,
+      "expected_service": null,
+      "expected_timestamp": 1724933737000,
+      "expected_tags": [
+        "source:LOGS_SOURCE"
+      ]
+    }
+  ]
+}

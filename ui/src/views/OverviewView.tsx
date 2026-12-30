@@ -1,156 +1,99 @@
-import { For, Show, createSignal } from 'solid-js';
+import { For, Show } from 'solid-js';
 import {
   fmtBytes,
   fmtNumber,
   type AlertEvent,
-  type DestinationRow,
   type OverviewStats,
   type WorkerRow,
 } from '../api';
-import { ConnectorIcon, getConnectorInfo } from '../components/ConnectorIcon';
+import { addMachine } from '../components/AddMachine';
+import AlertLine from '../components/AlertLine';
+import { ConnectorIcon, getConnectorInfo, iconOf } from '../components/ConnectorIcon';
+import { fmtRate, type RatePoint } from '../components/RateChart';
+import RatePanel from '../components/RatePanel';
+import { healthText, type Connection } from '../connections';
 import ringUrl from '../img/ring.webp';
-
-export interface RatePoint {
-  ts: number;
-  inRate: number;
-  outRate: number;
-}
+import { machineState } from '../machines';
+import { can, needs } from '../session';
 
 interface Props {
   overview: OverviewStats | null;
   rates: RatePoint[];
-  destinations: DestinationRow[];
+  connections: Connection[];
   workers: WorkerRow[];
+  /** Problems that nobody muted */
   alerts: AlertEvent[];
   standalone: boolean;
-  onOpen: (page: 'tail' | 'destinations' | 'fleet') => void;
+  onOpen: (page: 'tail' | 'destinations' | 'fleet' | 'alerts') => void;
 }
 
-const W = 1000;
-const H = 200;
-
-/** Round a chart maximum up so that it and its half are easy to read. */
-export function niceMax(v: number): number {
-  if (v <= 4) return 4;
-  const mag = 10 ** Math.floor(Math.log10(v));
-  const step = [1, 2, 2.5, 5, 10].find((s) => s * mag >= v) ?? 10;
-  return step * mag;
-}
-
-const rate = (v: number) => (v >= 100 ? fmtNumber(Math.round(v)) : v.toFixed(v >= 10 ? 0 : 1));
-
-function RateChart(props: { points: RatePoint[] }) {
-  const [hover, setHover] = createSignal<number | null>(null);
-  const max = () => niceMax(Math.max(0, ...props.points.map((p) => p.inRate)));
-  const x = (i: number) => (props.points.length < 2 ? 0 : (i / (props.points.length - 1)) * W);
-  const y = (v: number) => H - (v / max()) * H;
-  const area = (pick: (p: RatePoint) => number) =>
-    props.points.length < 2
-      ? ''
-      : `M0,${H} ${props.points.map((p, i) => `L${x(i).toFixed(1)},${y(pick(p)).toFixed(1)}`).join(' ')} L${W},${H} Z`;
-  const last = () => props.points[props.points.length - 1];
-  const seconds = () =>
-    props.points.length < 2 ? 0 : Math.round((last().ts - props.points[0].ts) / 1000);
-
-  function move(e: PointerEvent) {
-    const r = (e.currentTarget as Element).getBoundingClientRect();
-    const n = props.points.length;
-    if (n < 2 || r.width <= 0) return;
-    const f = Math.min(1, Math.max(0, (e.clientX - r.left) / r.width));
-    setHover(Math.round(f * (n - 1)));
-  }
-
-  return (
-    <div class="rate-chart">
-      <div class="rate-scale" aria-hidden="true">
-        <span>{rate(max())}</span>
-        <span>{rate(max() / 2)}</span>
-        <span>0</span>
-      </div>
-      <div class="rate-plot" onPointerMove={move} onPointerLeave={() => setHover(null)}>
-        <svg
-          viewBox={`0 0 ${W} ${H}`}
-          preserveAspectRatio="none"
-          role="img"
-          aria-label={`Logs per second: ${rate(last()?.inRate ?? 0)} received, ${rate(last()?.outRate ?? 0)} sent`}
-        >
-          <For each={[0, H / 2]}>{(g) => <line x1="0" x2={W} y1={g} y2={g} class="rate-grid" />}</For>
-          <path d={area((p) => p.inRate)} class="rate-in" />
-          <path d={area((p) => p.outRate)} class="rate-out" />
-          <line x1="0" x2={W} y1={H} y2={H} class="rate-base" />
-          <Show when={hover() !== null && props.points[hover()!]}>
-            <line x1={x(hover()!)} x2={x(hover()!)} y1="0" y2={H} class="rate-cursor" />
-          </Show>
-        </svg>
-        <Show when={props.points.length < 2}>
-          <p class="rate-wait">Measuring. The first points appear in a few seconds.</p>
-        </Show>
-        <Show when={hover() !== null && props.points[hover()!]}>
-          {(p) => (
-            <div
-              class="chart-tip"
-              style={{
-                left: `${(x(hover()!) / W) * 100}%`,
-                translate: hover()! > props.points.length / 2 ? 'calc(-100% - 12px) 0' : '12px 0',
-              }}
-            >
-              <div>{new Date(p().ts).toLocaleTimeString()}</div>
-              <div>
-                <strong>{rate(p().inRate)}</strong> received per second
-              </div>
-              <div>
-                <strong>{rate(p().outRate)}</strong> sent per second
-              </div>
-            </div>
-          )}
-        </Show>
-      </div>
-      <div class="rate-time" aria-hidden="true">
-        <span>{seconds() > 0 ? `${seconds()} seconds ago` : ''}</span>
-        <span>Now</span>
-      </div>
-    </div>
-  );
-}
+/** Problems shown here. The rest is on their own page. */
+const SHOWN = 3;
 
 export default function OverviewView(props: Props) {
   const ov = () => props.overview;
   const received = () => ov()?.events_received ?? 0;
   const removed = () => Math.min(received(), ov()?.events_removed ?? 0);
   const now = () => props.rates[props.rates.length - 1];
-  const failed = () => ov()?.dest_failures ?? 0;
-  const setAside = () =>
-    props.destinations.reduce((n, d) => n + Math.max(0, d.dlq_written - d.dlq_replayed), 0);
+  const lost = () => props.connections.reduce((n, c) => n + c.lost, 0);
+  const setAside = () => props.connections.reduce((n, c) => n + c.waiting, 0);
   const unit = () => ((ov()?.spans_ingested ?? 0) > 0 ? 'logs and spans' : 'logs');
 
   return (
     <>
       <Show when={props.alerts.length > 0}>
-        <div class="alert-inline" role="alert">
-          <For each={props.alerts}>
-            {(a) => (
-              <div>
-                <strong>{a.worker_id}</strong> {a.message}
-              </div>
-            )}
-          </For>
-        </div>
+        <section class="panel" aria-label="Problems">
+          <div class="panel-head">
+            <h2 class="panel-title">
+              {props.alerts.length === 1 ? '1 problem' : `${props.alerts.length} problems`}
+            </h2>
+            <button type="button" class="btn btn-xs" onClick={() => props.onOpen('alerts')}>
+              Open alerts
+            </button>
+          </div>
+          <ul class="alert-list">
+            <For each={props.alerts.slice(0, SHOWN)}>{(a) => <AlertLine alert={a} />}</For>
+          </ul>
+        </section>
       </Show>
 
-      <section class="through" aria-label="Received and sent">
+      <Show when={!props.standalone && ov()?.workers_total === 0}>
+        <section class="panel">
+          <div class="panel-head">
+            <div>
+              <h2 class="panel-title">No machine sends logs here yet</h2>
+              <p class="muted">
+                Add the first one. Its logs show up on this page, and you choose in Connections where
+                they go.
+              </p>
+            </div>
+            <button
+              type="button"
+              class="btn btn-primary"
+              disabled={!can('admin')}
+              title={needs('admin')}
+              onClick={addMachine}
+            >
+              Add a machine
+            </button>
+          </div>
+        </section>
+      </Show>
+
+      <section class="through" aria-label="Received and kept">
         <div class="through-side through-in">
           <span>Received</span>
           <span class="through-num">{fmtNumber(received())}</span>
           <span>
-            {rate(now()?.inRate ?? 0)} {unit()} per second
+            {fmtRate(now()?.inRate ?? 0)} {unit()} per second
           </span>
         </div>
         <img class="through-ring" src={ringUrl} alt="" width="350" height="400" />
         <div class="through-side">
-          <span>Sent</span>
+          <span>Kept</span>
           <span class="through-num">{fmtNumber(received() - removed())}</span>
           <span>
-            {rate(now()?.outRate ?? 0)} {unit()} per second
+            {fmtRate(now()?.outRate ?? 0)} {unit()} per second
           </span>
         </div>
       </section>
@@ -165,10 +108,10 @@ export default function OverviewView(props: Props) {
           <span class="metric-sub">personal values hidden</span>
         </div>
         <div class="metric-cell">
-          <span class="metric-v" classList={{ bad: failed() > 0 }}>
-            {fmtNumber(failed())}
+          <span class="metric-v" classList={{ bad: lost() > 0 }}>
+            {fmtNumber(lost())}
           </span>
-          <span class="metric-sub">failed deliveries</span>
+          <span class="metric-sub">lost on the way</span>
         </div>
         <div class="metric-cell">
           <span class="metric-v" classList={{ bad: setAside() > 0 }}>
@@ -178,22 +121,12 @@ export default function OverviewView(props: Props) {
         </div>
       </div>
 
-      <section class="panel">
-        <div class="panel-head">
-          <h2 class="panel-title">Per second</h2>
-          <div class="chart-legend">
-            <span>
-              <span class="legend-dot" style="background: var(--noise)" />
-              Received
-            </span>
-            <span>
-              <span class="legend-dot" style="background: var(--text-primary)" />
-              Sent
-            </span>
-          </div>
-        </div>
-        <RateChart points={props.rates} />
-      </section>
+      <RatePanel
+        live={props.rates}
+        hasPast={!props.standalone}
+        workers={props.workers}
+        destinations={[...new Set(props.connections.map((c) => c.name))].sort()}
+      />
 
       <div class="two-col">
         <section class="panel">
@@ -208,14 +141,16 @@ export default function OverviewView(props: Props) {
               <thead>
                 <tr>
                   <th scope="col">Name</th>
+                  <Show when={!props.standalone}>
+                    <th scope="col">Group</th>
+                  </Show>
                   <th scope="col">Sent</th>
-                  <th scope="col">Size</th>
-                  <th scope="col">Failed</th>
+                  <th scope="col">Status</th>
                 </tr>
               </thead>
               <tbody>
                 <For
-                  each={props.destinations}
+                  each={props.connections}
                   fallback={
                     <tr>
                       <td colspan="4" class="empty">
@@ -224,21 +159,26 @@ export default function OverviewView(props: Props) {
                     </tr>
                   }
                 >
-                  {(d) => (
+                  {(c) => (
                     <tr>
                       <th scope="row">
                         <div class="conn-cell">
-                          <ConnectorIcon kind={d.kind} size={36} />
+                          <ConnectorIcon kind={iconOf(c.kind, c.endpoint)} size={36} />
                           <div class="conn-cell-meta">
-                            <span class="conn-cell-name">{d.name}</span>
-                            <span class="conn-cell-sub">{getConnectorInfo(d.kind).name}</span>
+                            <span class="conn-cell-name">{c.name}</span>
+                            <span class="conn-cell-sub">{getConnectorInfo(c.kind, c.endpoint).name}</span>
                           </div>
                         </div>
                       </th>
-                      <td class="num">{fmtNumber(d.events_sent)}</td>
-                      <td class="num">{fmtBytes(d.bytes_sent)}</td>
-                      <td class="num" classList={{ bad: d.failures > 0 }}>
-                        {fmtNumber(d.failures)}
+                      <Show when={!props.standalone}>
+                        <td>{c.group}</td>
+                      </Show>
+                      <td class="num">
+                        <div>{fmtNumber(c.events)}</div>
+                        <div class="muted">{fmtBytes(c.bytes)}</div>
+                      </td>
+                      <td classList={{ bad: c.failing > 0 }}>
+                        {c.machines.length > 0 ? healthText(c) : 'Stopped'}
                       </td>
                     </tr>
                   )}
@@ -283,8 +223,8 @@ export default function OverviewView(props: Props) {
                       <th scope="row">
                         <div class="conn-cell-meta">
                           <span class="conn-cell-name">{w.worker_id}</span>
-                          <span class="conn-cell-sub" classList={{ bad: w.status !== 'healthy' }}>
-                            {w.status === 'healthy' ? 'Healthy' : 'Not reporting'}
+                          <span class="conn-cell-sub" classList={{ bad: w.status === 'stale' }}>
+                            {machineState(w).text}
                           </span>
                         </div>
                       </th>

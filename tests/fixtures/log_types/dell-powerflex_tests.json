@@ -1,0 +1,109 @@
+{
+  "id": "dell-powerflex",
+  "upstream_repo": "DataDog/integrations-core",
+  "upstream_commit": "2627b93a14969f0006156d0c58514ed9950f6bb8",
+  "upstream_path": "dell_powerflex/assets/logs/dell-powerflex_tests.yaml",
+  "license": "BSD-3-Clause",
+  "tests": [
+    {
+      "sample": "2026-05-07 18:07:29,512 | INFO  | Connector openwire started | org.apache.activemq.broker.TransportConnector | main\n",
+      "expected_custom": {
+        "level": "INFO",
+        "logger": {
+          "name": "org.apache.activemq.broker.TransportConnector",
+          "thread_name": "main"
+        },
+        "timestamp": 1778177249512
+      },
+      "expected_message": "Connector openwire started",
+      "expected_status": "info",
+      "expected_service": null,
+      "expected_timestamp": 1778177249512,
+      "expected_tags": [
+        "source:LOGS_SOURCE"
+      ]
+    },
+    {
+      "sample": "2026-05-07 18:25:24,885 INFO  Starting EventLogger at INFO level\n",
+      "expected_custom": {
+        "level": "INFO",
+        "timestamp": 1778178324885
+      },
+      "expected_message": "Starting EventLogger at INFO level",
+      "expected_status": "info",
+      "expected_service": null,
+      "expected_timestamp": 1778178324885,
+      "expected_tags": [
+        "source:LOGS_SOURCE"
+      ]
+    },
+    {
+      "sample": "2026/05/18 11:34:09.597437 LOW:71d0000073a6:ndctl_GetNdctlInfo:00887: NDCTL lib not initialized\n",
+      "expected_custom": {
+        "level": "LOW",
+        "powerflex": {
+          "function": "ndctl_GetNdctlInfo",
+          "line_number": "00887",
+          "normalized_level": "info",
+          "object_id": "71d0000073a6"
+        },
+        "timestamp": 1779104049000
+      },
+      "expected_message": "NDCTL lib not initialized",
+      "expected_status": "info",
+      "expected_service": null,
+      "expected_timestamp": 1779104049000,
+      "expected_tags": [
+        "source:LOGS_SOURCE"
+      ]
+    },
+    {
+      "sample": "2026-05-07 18:25:24,890 INFO  Final Parameters to use = {'conf_file': 'eventloggerconf.txt', 'conf_dir': '/opt/emc/scaleio/mdm/bin/../logs/../cfg/', 'log_dir': '/opt/emc/scaleio/mdm/bin/../logs/', 'db_dir': '/opt/emc/scaleio/mdm/bin/../logs/', 'debug_mode': False, 'timeout': '600', 'max_db_line_to_rotate': '100000', 'event_db_file_name': 'eventlog.db', 'overwrite_conf_file': False, 'force_full_rotating': False}\n",
+      "expected_custom": {
+        "level": "INFO",
+        "timestamp": 1778178324890
+      },
+      "expected_message": "Final Parameters to use = {'conf_file': 'eventloggerconf.txt', 'conf_dir': '/opt/emc/scaleio/mdm/bin/../logs/../cfg/', 'log_dir': '/opt/emc/scaleio/mdm/bin/../logs/', 'db_dir': '/opt/emc/scaleio/mdm/bin/../logs/', 'debug_mode': False, 'timeout': '600', 'max_db_line_to_rotate': '100000', 'event_db_file_name': 'eventlog.db', 'overwrite_conf_file': False, 'force_full_rotating': False}",
+      "expected_status": "info",
+      "expected_service": null,
+      "expected_timestamp": 1778178324890,
+      "expected_tags": [
+        "source:LOGS_SOURCE"
+      ]
+    },
+    {
+      "sample": "2026-05-08 10:01:48,113 INFO  Waking up - Try to rotate-DB\n",
+      "expected_custom": {
+        "level": "INFO",
+        "timestamp": 1778234508113
+      },
+      "expected_message": "Waking up - Try to rotate-DB",
+      "expected_status": "info",
+      "expected_service": null,
+      "expected_timestamp": 1778234508113,
+      "expected_tags": [
+        "source:LOGS_SOURCE"
+      ]
+    },
+    {
+      "sample": "2026/05/07 18:07:50.783317 LOW:000000000000:mosTrcLayer_Create:00210: ---------- Process started. Version PowerFlex R5Release, CodeBase , Feb 20 2025. PID 4522 ----------\n",
+      "expected_custom": {
+        "level": "LOW",
+        "powerflex": {
+          "function": "mosTrcLayer_Create",
+          "line_number": "00210",
+          "normalized_level": "info",
+          "object_id": "000000000000"
+        },
+        "timestamp": 1778177270000
+      },
+      "expected_message": "---------- Process started. Version PowerFlex R5Release, CodeBase , Feb 20 2025. PID 4522 ----------",
+      "expected_status": "info",
+      "expected_service": null,
+      "expected_timestamp": 1778177270000,
+      "expected_tags": [
+        "source:LOGS_SOURCE"
+      ]
+    }
+  ]
+}

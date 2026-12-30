@@ -19,6 +19,7 @@ static GROK_ENGINE: LazyLock<PipelineEngine> = LazyLock::new(|| {
             pipeline: "grok_pipe".to_owned(),
             output: "default".to_owned(),
             final_route: true,
+            copy: false,
         }],
         pipelines: vec![PipelineDef {
             name: "grok_pipe".to_owned(),

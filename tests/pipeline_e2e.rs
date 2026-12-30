@@ -20,7 +20,8 @@ use opentelemetry_proto::tonic::collector::logs::v1::ExportLogsServiceRequest;
 use opentelemetry_proto::tonic::collector::metrics::v1::ExportMetricsServiceRequest;
 use opentelemetry_proto::tonic::collector::trace::v1::ExportTraceServiceRequest;
 use opentelemetry_proto::tonic::common::v1::any_value::Value;
-use opentelemetry_proto::tonic::common::v1::{AnyValue, KeyValue};
+use opentelemetry_proto::tonic::common::v1::{AnyValue, ArrayValue, KeyValue, KeyValueList};
+use opentelemetry_proto::tonic::logs::v1::{LogRecord, ResourceLogs, ScopeLogs};
 use opentelemetry_proto::tonic::metrics::v1::{
     Gauge, Metric, NumberDataPoint, ResourceMetrics, ScopeMetrics, metric, number_data_point,
 };
@@ -200,9 +201,7 @@ batch_max_spans = 64
 flush_interval = "50ms"
 
 [logs]
-enabled = false
 batch_max_records = 16
-fold_window = "100ms"
 
 [pii]
 enabled = true
@@ -427,11 +426,6 @@ endpoint = "http://{sink_addr}"
 protocol = "http"
 flush_interval = "50ms"
 
-[logs]
-enabled = true
-max_templates = 1024
-fold_window = "150ms"
-
 [pii]
 enabled = true
 default_action = "mask"
@@ -441,8 +435,7 @@ default_action = "mask"
     let srv = server::start(cfg).await.unwrap();
     let client = Client::builder(TokioExecutor::new()).build_http();
 
-    // Blast 32 concurrent single-service batches containing an SSN -> triggers spillover across 4 shards
-    // AND redacts SSN before Drain folding!
+    // Blast 32 concurrent single-service batches containing an SSN: all 4 shards take some.
     let mut handles = Vec::new();
     for i in 0..32u32 {
         let c = client.clone();
@@ -463,20 +456,12 @@ default_action = "mask"
         .metrics
         .logs_ingested
         .load(std::sync::atomic::Ordering::Relaxed);
-    let folded = srv
-        .metrics
-        .logs_folded_suppressed
-        .load(std::sync::atomic::Ordering::Relaxed);
     srv.shutdown().await;
     sink_task.abort();
 
     assert_eq!(ingested, 320);
-    assert!(
-        folded >= 300,
-        "expected >= 300 folded storm logs, got {folded}"
-    );
     let logs = sink.decoded_logs();
-    assert!(!logs.is_empty());
+    assert_eq!(logs.len(), 320);
     for (_, body, _) in &logs {
         assert!(
             !body.contains("123-45-6789"),
@@ -618,5 +603,447 @@ steps = [
         for name in wanted {
             assert!(sent_metrics.contains(name), "{what}: no {name}");
         }
+    }
+}
+
+/// An agent that calls a model ten times, each time with the whole conversation so far.
+#[tokio::test]
+async fn what_an_agent_has_sent_before_is_sent_once_and_archived_in_full() {
+    const EMAIL: &str = "jane.doe@example.com";
+    let archive = std::env::temp_dir().join(format!("hallow-agents-{}", std::process::id()));
+    let _ = fs::remove_dir_all(&archive);
+    let (sink_addr, sink, sink_task) = spawn_mock_sink().await;
+    let cfg = HallowConfig::from_toml_str(&format!(
+        r#"
+[ingress]
+grpc_addr = "127.0.0.1:0"
+http_addr = "127.0.0.1:0"
+admin_addr = "127.0.0.1:0"
+engine_shards = 4
+
+[arena]
+max_trace_mem = "16MiB"
+decision_wait = "200ms"
+
+[sampling]
+probabilistic_rate = 0.0
+
+[hot_export]
+endpoint = "http://{sink_addr}"
+protocol = "http"
+flush_interval = "50ms"
+
+[cold_tap]
+enabled = true
+destination = "file://{}"
+flush_interval = "100ms"
+
+[pii]
+enabled = true
+
+[agents]
+enabled = true
+"#,
+        archive.display()
+    ))
+    .unwrap();
+    let srv = server::start(cfg).await.unwrap();
+    let client = Client::builder(TokioExecutor::new()).build_http();
+    let kv = |key: &str, value: Value| KeyValue {
+        key: key.to_owned(),
+        value: Some(AnyValue { value: Some(value) }),
+        ..Default::default()
+    };
+    let request = |trace: u8, id: u8, name: &str, attributes: Vec<KeyValue>| {
+        let span = Span {
+            trace_id: vec![trace; 16],
+            span_id: vec![id; 8],
+            name: name.to_owned(),
+            start_time_unix_nano: 1_736_935_200_000_000_000,
+            end_time_unix_nano: 1_736_935_200_005_000_000,
+            attributes,
+            ..Default::default()
+        };
+        ExportTraceServiceRequest {
+            resource_spans: vec![ResourceSpans {
+                scope_spans: vec![ScopeSpans {
+                    spans: vec![span],
+                    ..Default::default()
+                }],
+                ..Default::default()
+            }],
+        }
+        .encode_to_vec()
+    };
+    let post = |payload: Vec<u8>| post_otlp(&client, srv.http_addr, "traces", payload);
+
+    // A request that has nothing to do with the agent, and one that the agent belongs to.
+    assert_eq!(post(request(9, 1, "other", vec![])).await, StatusCode::OK);
+    assert_eq!(post(request(1, 99, "tool", vec![])).await, StatusCode::OK);
+    let mut messages = vec![format!(
+        r#"{{"role":"system","content":"{}"}}"#,
+        "You help customers. ".repeat(100)
+    )];
+    let mut received = 0;
+    for call in 1..=10u8 {
+        messages.push(format!(
+            r#"{{"role":"user","content":"{EMAIL} asks {call}: {}"}}"#,
+            "where is it? ".repeat(30)
+        ));
+        let payload = request(
+            1,
+            call,
+            "chat",
+            vec![
+                kv(
+                    "gen_ai.request.model",
+                    Value::StringValue("small".to_owned()),
+                ),
+                kv("gen_ai.usage.input_tokens", Value::IntValue(100)),
+                kv(
+                    "gen_ai.input.messages",
+                    Value::StringValue(format!("[{}]", messages.join(","))),
+                ),
+            ],
+        );
+        received += payload.len();
+        assert_eq!(post(payload).await, StatusCode::OK);
+    }
+
+    let spans = || -> Vec<Span> {
+        let batches = sink.trace_batches.lock().unwrap();
+        let resources = batches.iter().flat_map(|batch| &batch.resource_spans);
+        let scopes = resources.flat_map(|resource| &resource.scope_spans);
+        scopes.flat_map(|scope| scope.spans.clone()).collect()
+    };
+    for _ in 0..200 {
+        if spans().len() >= 11 {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    let get = async |path: &str| {
+        let req = Request::builder()
+            .uri(format!("http://{}{path}", srv.admin_addr))
+            .body(Full::new(Bytes::new()))
+            .unwrap();
+        let body = client.request(req).await.unwrap().into_body();
+        let body = body.collect().await.unwrap().to_bytes();
+        String::from_utf8_lossy(&body).into_owned()
+    };
+    let metrics = get("/metrics").await;
+    let agents = get("/api/v1/agents").await;
+    let cold_metrics = Arc::clone(&srv.cold_metrics);
+    srv.shutdown().await;
+    sink_task.abort();
+
+    let spans = spans();
+    let mut names: Vec<&str> = spans.iter().map(|span| span.name.as_str()).collect();
+    names.sort_unstable();
+    assert_eq!(names, [&["chat"; 10][..], &["tool"]].concat());
+    let sent: usize = spans.iter().map(Message::encoded_len).sum();
+    assert!(sent * 3 < received, "{sent} of {received} bytes");
+    let text = format!("{spans:?}");
+    assert!(!text.contains(EMAIL), "{text}");
+    for call in 1..=10 {
+        let asks = format!("[REDACTED:EMAIL] asks {call}:");
+        assert_eq!(text.matches(&asks).count(), 1, "{asks}");
+    }
+    for line in [
+        "hallow_agent_spans_total 10",
+        r#"hallow_agent_calls_total{service="",model="small"} 10"#,
+        r#"hallow_agent_tokens_total{service="",model="small",kind="input"} 1000"#,
+        r#"hallow_traces_decided_total{reason="agent"} 1"#,
+    ] {
+        assert!(metrics.lines().any(|found| found == line), "no {line}");
+    }
+
+    let agents: serde_json::Value = serde_json::from_str(&agents).unwrap();
+    assert_eq!(
+        (&agents["machines_on"], &agents["send_once"]),
+        (&1.into(), &true.into())
+    );
+    let small = &agents["uses"][0];
+    assert_eq!(
+        (&small["name"], &small["calls"]),
+        (&"small".into(), &10.into())
+    );
+
+    let archived = |name: &std::sync::atomic::AtomicU64| {
+        usize::try_from(name.load(std::sync::atomic::Ordering::Relaxed)).unwrap()
+    };
+    assert_eq!(archived(&cold_metrics.spans_written), 12);
+    assert!(archived(&cold_metrics.raw_bytes) > sent * 3);
+    let _ = fs::remove_dir_all(&archive);
+}
+
+/// The same for the logs of an agent, which may have its messages as lists. Other logs stay as they
+/// are, and none of an agent is held back.
+#[tokio::test]
+async fn what_an_agent_has_logged_before_is_sent_once() {
+    const EMAIL: &str = "jane.doe@example.com";
+    let any = |value: Value| AnyValue { value: Some(value) };
+    let text = |text: &str| any(Value::StringValue(text.to_owned()));
+    let kv = |key: &str, value: AnyValue| KeyValue {
+        key: key.to_owned(),
+        value: Some(value),
+        ..Default::default()
+    };
+    let map = |values: Vec<KeyValue>| any(Value::KvlistValue(KeyValueList { values }));
+    let list = |values: Vec<AnyValue>| any(Value::ArrayValue(ArrayValue { values }));
+    let request = |log: LogRecord| ExportLogsServiceRequest {
+        resource_logs: vec![ResourceLogs {
+            scope_logs: vec![ScopeLogs {
+                log_records: vec![log],
+                ..Default::default()
+            }],
+            ..Default::default()
+        }],
+    };
+    for masks in [false, true] {
+        let (sink_addr, sink, sink_task) = spawn_mock_sink().await;
+        let cfg = HallowConfig::from_toml_str(&format!(
+            r#"
+[ingress]
+grpc_addr = "127.0.0.1:0"
+http_addr = "127.0.0.1:0"
+admin_addr = "127.0.0.1:0"
+
+[hot_export]
+endpoint = "http://{sink_addr}"
+protocol = "http"
+flush_interval = "50ms"
+
+[logs]
+enabled = true
+
+[pii]
+enabled = {masks}
+
+[agents]
+enabled = true
+"#
+        ))
+        .unwrap();
+        let srv = server::start(cfg).await.unwrap();
+        let client = Client::builder(TokioExecutor::new()).build_http();
+        let post = |log: LogRecord| {
+            let payload = request(log).encode_to_vec();
+            post_otlp(&client, srv.http_addr, "logs", payload)
+        };
+        let page = LogRecord {
+            time_unix_nano: 99,
+            severity_number: 9,
+            body: Some(text(&"a page ".repeat(100))),
+            ..Default::default()
+        };
+        assert_eq!(post(page.clone()).await, StatusCode::OK);
+
+        let say =
+            |role: &str, what: &str| map(vec![kv("role", text(role)), kv("content", text(what))]);
+        let mut messages = vec![say("system", &"You help customers. ".repeat(100))];
+        let mut received = 0;
+        for call in 1..=10u8 {
+            messages.push(say("user", &format!("{EMAIL} asks {call}: where is it?")));
+            let messages = list(messages.clone());
+            let log = LogRecord {
+                time_unix_nano: call.into(),
+                severity_number: 9,
+                event_name: "gen_ai.client.inference.operation.details".to_owned(),
+                body: Some(map(vec![
+                    kv("user", text(EMAIL)),
+                    kv("ok", any(Value::BoolValue(true))),
+                ])),
+                attributes: vec![kv("gen_ai.input.messages", messages)],
+                flags: 1,
+                trace_id: vec![1; 16],
+                span_id: vec![call; 8],
+                ..Default::default()
+            };
+            received += log.encoded_len();
+            assert_eq!(post(log).await, StatusCode::OK);
+            // (one after the other, as a model is called)
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+
+        let logs = || -> Vec<LogRecord> {
+            let batches = sink.log_batches.lock().unwrap();
+            let resources = batches.iter().flat_map(|batch| &batch.resource_logs);
+            let scopes = resources.flat_map(|resource| &resource.scope_logs);
+            scopes.flat_map(|scope| scope.log_records.clone()).collect()
+        };
+        for _ in 0..200 {
+            if logs().len() >= 11 {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        srv.shutdown().await;
+        sink_task.abort();
+
+        let mut logs = logs();
+        logs.sort_by_key(|log| log.time_unix_nano);
+        assert_eq!(logs.len(), 11, "{logs:?}");
+        let other = logs.pop().unwrap();
+        assert_eq!(other.body, page.body);
+        let sent: usize = logs.iter().map(Message::encoded_len).sum();
+        assert!(sent * 2 < received, "{sent} of {received} bytes");
+        let all = format!("{logs:?}");
+        assert_eq!(all.contains(EMAIL), !masks, "{all}");
+        for call in 1..=10 {
+            assert_eq!(
+                all.matches(&format!("asks {call}:")).count(),
+                1,
+                "{call}: {all}"
+            );
+        }
+        for log in &logs {
+            assert_eq!(log.event_name, "gen_ai.client.inference.operation.details");
+            assert_eq!((log.flags, log.trace_id.len()), (1, 16));
+        }
+        let body = logs[0].body.clone().unwrap();
+        if masks {
+            assert_eq!(body, text(r#"{"user":"[REDACTED:EMAIL]","ok":true}"#));
+        }
+        assert!(format!("{:?}", logs[1]).contains("The first 2 messages are in the log at 1."));
+    }
+}
+
+/// With the direct path and without, with rules and without.
+#[tokio::test]
+async fn logs_of_known_types_get_fields_from_their_text() {
+    const ACCESS: &str = r#"10.0.0.1 - - [13/Jul/2026:10:55:36 +0000] "GET /pay?mail=bob%40example.com&n=4111111111111111 HTTP/1.1" 404 512 "-" "curl/8.5.0" "-""#;
+    const HEALTH: &str = r#"10.0.0.1 - - [13/Jul/2026:10:55:37 +0000] "GET /healthz HTTP/1.1" 200 2 "-" "kube-probe/1.31""#;
+    const DATABASE: &str =
+        "2026-07-13 10:55:38.120 UTC [123] ERROR:  relation \"duration\" does not exist";
+    const RULES: &str = r#"
+[pipelines]
+enabled = true
+
+[[pipelines.pipelines]]
+name = "less"
+steps = [
+    { type = "filter", expr = "http.status_code != 200", drop_on_false = true },
+    { type = "set", field = "by_rule", value = "yes" },
+]
+
+[[pipelines.routes]]
+name = "web"
+filter = "http.status_code > 0"
+pipeline = "less"
+output = "web"
+"#;
+    for (direct_path, rules) in [(true, ""), (false, ""), (true, RULES), (false, RULES)] {
+        let (sink_addr, sink, sink_task) = spawn_mock_sink().await;
+        let settings = |rules: &str| {
+            format!(
+                r#"
+[ingress]
+grpc_addr = "127.0.0.1:0"
+http_addr = "127.0.0.1:0"
+admin_addr = "127.0.0.1:0"
+
+[hot_export]
+endpoint = "http://{sink_addr}"
+protocol = "http"
+flush_interval = "50ms"
+
+[logs]
+direct_path = {direct_path}
+
+[pii]
+enabled = true
+
+[log_types]
+enabled = true
+{rules}"#
+            )
+        };
+        let cfg = HallowConfig::from_toml_str(&settings(rules)).unwrap();
+        let srv = server::start(cfg).await.unwrap();
+        let client = Client::builder(TokioExecutor::new()).build_http();
+        for (service, body) in [
+            ("shop", ACCESS),
+            ("shop", HEALTH),
+            ("postgres", DATABASE),
+            ("shop", "nothing that is known"),
+        ] {
+            let wire =
+                encode_synthetic_logs_batch(service.as_bytes(), 9, b"INFO", &[body.as_bytes()]);
+            let status = post_otlp_logs(&client, srv.http_addr, wire).await;
+            assert_eq!(status, StatusCode::OK);
+        }
+        tokio::time::sleep(Duration::from_millis(400)).await;
+        // The counts stay when only other settings change.
+        let other_rules = if rules.is_empty() { RULES } else { "" };
+        let reload = Request::post(format!("http://{}/-/reload", srv.admin_addr))
+            .body(Full::new(Bytes::from(settings(other_rules))))
+            .unwrap();
+        let reloaded = client.request(reload).await.unwrap();
+        assert_eq!(reloaded.status(), StatusCode::OK);
+        let get = async |path: &str| {
+            let req = Request::get(format!("http://{}{path}", srv.admin_addr));
+            let resp = client.request(req.body(Full::default()).unwrap()).await;
+            let body = resp.unwrap().into_body().collect().await.unwrap();
+            String::from_utf8(body.to_bytes().to_vec()).unwrap()
+        };
+        let metrics = get("/metrics").await;
+        let seen: serde_json::Value =
+            serde_json::from_str(&get("/api/v1/log-types").await).unwrap();
+        srv.shutdown().await;
+        sink_task.abort();
+
+        let case = format!("direct {direct_path}, rules {}", !rules.is_empty());
+        let logs = sink.decoded_logs();
+        let has = |text: &str| logs.iter().find(|(_, body, _)| body.contains(text));
+        assert_eq!(logs.len(), if rules.is_empty() { 4 } else { 3 }, "{case}");
+        assert_eq!(has("/healthz").is_some(), rules.is_empty(), "{case}");
+
+        let (_, body, fields) = has("/pay").unwrap();
+        assert!(body.starts_with("10.0.0.1 - - ["), "{case}: {body}");
+        for (name, value) in [
+            ("hallow.log_type", "web-access"),
+            ("http.method", "GET"),
+            ("http.status_code", "404"),
+            ("http.url_details.path", "/pay"),
+            ("network.client.ip", "10.0.0.1"),
+            ("status", "warn"),
+        ] {
+            assert_eq!(fields.get(name).unwrap(), value, "{case}: {fields:?}");
+        }
+        assert_eq!(
+            fields.contains_key("by_rule"),
+            !rules.is_empty(),
+            "{case}: {fields:?}"
+        );
+        let all = format!("{logs:?}");
+        for hidden in ["bob", "4111111111111111"] {
+            assert!(!all.contains(hidden), "{case}: {all}");
+        }
+
+        let (_, _, fields) = has("duration").unwrap();
+        assert_eq!(fields["hallow.log_type"], "postgresql", "{case}");
+        assert_eq!(fields["postgres.pid"], "123", "{case}: {fields:?}");
+        assert_eq!(fields["status"], "error", "{case}: {fields:?}");
+        let (_, _, fields) = has("nothing").unwrap();
+        assert!(!fields.contains_key("hallow.log_type"), "{case}");
+
+        for line in [
+            "hallow_log_types_logs_total{type=\"web-access\"} 2\n",
+            "hallow_log_types_logs_total{type=\"postgresql\"} 1\n",
+            "hallow_log_types_unknown_total 1\n",
+        ] {
+            assert!(metrics.contains(line), "{case}: no {line}");
+        }
+        let types = serde_json::json!([
+            { "name": "web-access", "logs": 2, "machines": 1 },
+            { "name": "postgresql", "logs": 1, "machines": 1 },
+        ]);
+        assert_eq!(seen["types"], types, "{case}");
+        assert_eq!(
+            (&seen["unknown"], &seen["machines_on"]),
+            (&1.into(), &1.into())
+        );
     }
 }

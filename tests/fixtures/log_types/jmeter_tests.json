@@ -1,0 +1,58 @@
+{
+  "id": "jmeter",
+  "upstream_repo": "DataDog/integrations-core",
+  "upstream_commit": "2627b93a14969f0006156d0c58514ed9950f6bb8",
+  "upstream_path": "jmeter/assets/logs/jmeter_tests.yaml",
+  "license": "BSD-3-Clause",
+  "tests": [
+    {
+      "sample": "{\n  \"sample_start_time\" : 1617786558198,\n  \"response_code\" : 429,\n  \"headers_size\" : 475,\n  \"sample_label\" : \"Github request\",\n  \"group_threads\" : 9,\n  \"latency\" : 64,\n  \"idle_time\" : 0,\n  \"error_count\" : 1,\n  \"url\" : \"https://github.com/test\",\n  \"sent_bytes\" : 110,\n  \"thread_group\" : \"Thread Group\",\n  \"body_size\" : 1474,\n  \"http_method\" : \"GET\",\n  \"content_type\" : \"text/html; charset=utf-8\",\n  \"load_time\" : 64,\n  \"bytes\" : 1949,\n  \"sample_end_time\" : 1617786558262,\n  \"thread_name\" : \"Thread Group 1-94\",\n  \"connect_time\" : 48,\n  \"data_type\" : \"text\",\n  \"sample_count\" : 1,\n  \"all_threads\" : 9,\n  \"data_encoding\" : \"utf-8\"\n}",
+      "expected_custom": {
+        "http": {
+          "method": "GET"
+        },
+        "network": {
+          "body_size": 1474,
+          "bytes_received": 1949,
+          "bytes_written": 110,
+          "connect_time": 48,
+          "headers_size": 475,
+          "idle_time": 0,
+          "latency": 64,
+          "load_time": 64
+        },
+        "sampler": {
+          "content_type": "text/html; charset=utf-8",
+          "data_encoding": "utf-8",
+          "data_type": "text",
+          "error_count": 1,
+          "response_code": 429,
+          "sample_count": 1,
+          "sample_end_time": 1617786558262,
+          "sample_label": "Github request",
+          "sample_start_time": 1617786558198,
+          "status_category": "warning",
+          "url": "https://github.com/test",
+          "url_details": {
+            "host": "github.com",
+            "path": "/test",
+            "scheme": "https"
+          }
+        },
+        "threads": {
+          "all_threads": 9,
+          "group_threads": 9,
+          "thread_group": "Thread Group",
+          "thread_name": "Thread Group 1-94"
+        }
+      },
+      "expected_message": "{\n  \"sample_start_time\" : 1617786558198,\n  \"response_code\" : 429,\n  \"headers_size\" : 475,\n  \"sample_label\" : \"Github request\",\n  \"group_threads\" : 9,\n  \"latency\" : 64,\n  \"idle_time\" : 0,\n  \"error_count\" : 1,\n  \"url\" : \"https://github.com/test\",\n  \"sent_bytes\" : 110,\n  \"thread_group\" : \"Thread Group\",\n  \"body_size\" : 1474,\n  \"http_method\" : \"GET\",\n  \"content_type\" : \"text/html; charset=utf-8\",\n  \"load_time\" : 64,\n  \"bytes\" : 1949,\n  \"sample_end_time\" : 1617786558262,\n  \"thread_name\" : \"Thread Group 1-94\",\n  \"connect_time\" : 48,\n  \"data_type\" : \"text\",\n  \"sample_count\" : 1,\n  \"all_threads\" : 9,\n  \"data_encoding\" : \"utf-8\"\n}",
+      "expected_status": "warn",
+      "expected_service": null,
+      "expected_timestamp": null,
+      "expected_tags": [
+        "source:LOGS_SOURCE"
+      ]
+    }
+  ]
+}

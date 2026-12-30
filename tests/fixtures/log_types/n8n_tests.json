@@ -1,0 +1,378 @@
+{
+  "id": "n8n",
+  "upstream_repo": "DataDog/integrations-core",
+  "upstream_commit": "2627b93a14969f0006156d0c58514ed9950f6bb8",
+  "upstream_path": "n8n/assets/logs/n8n_tests.yaml",
+  "license": "BSD-3-Clause",
+  "tests": [
+    {
+      "sample": "2026-01-12T09:15:03.214Z | info  | n8n ready on 0.0.0.0, port 5678",
+      "expected_custom": {
+        "level": "info",
+        "timestamp": 1768209303214
+      },
+      "expected_message": "n8n ready on 0.0.0.0, port 5678",
+      "expected_status": "info",
+      "expected_service": null,
+      "expected_timestamp": 1768209303214,
+      "expected_tags": [
+        "source:LOGS_SOURCE"
+      ]
+    },
+    {
+      "sample": "2026-01-12T09:15:03.219Z | info  | Version: 1.25.2",
+      "expected_custom": {
+        "level": "info",
+        "timestamp": 1768209303219
+      },
+      "expected_message": "Version: 1.25.2",
+      "expected_status": "info",
+      "expected_service": null,
+      "expected_timestamp": 1768209303219,
+      "expected_tags": [
+        "source:LOGS_SOURCE"
+      ]
+    },
+    {
+      "sample": "2026-01-12T09:15:03.225Z | info  | Database: PostgreSQL",
+      "expected_custom": {
+        "level": "info",
+        "timestamp": 1768209303225
+      },
+      "expected_message": "Database: PostgreSQL",
+      "expected_status": "info",
+      "expected_service": null,
+      "expected_timestamp": 1768209303225,
+      "expected_tags": [
+        "source:LOGS_SOURCE"
+      ]
+    },
+    {
+      "sample": "2026-01-12T09:16:11.402Z | debug | Executing workflow \"Order Webhook\"",
+      "expected_custom": {
+        "level": "debug",
+        "timestamp": 1768209371402
+      },
+      "expected_message": "Executing workflow \"Order Webhook\"",
+      "expected_status": "debug",
+      "expected_service": null,
+      "expected_timestamp": 1768209371402,
+      "expected_tags": [
+        "source:LOGS_SOURCE"
+      ]
+    },
+    {
+      "sample": "2026-01-12T09:18:22.981Z | info  | Webhook call received",
+      "expected_custom": {
+        "level": "info",
+        "timestamp": 1768209502981
+      },
+      "expected_message": "Webhook call received",
+      "expected_status": "info",
+      "expected_service": null,
+      "expected_timestamp": 1768209502981,
+      "expected_tags": [
+        "source:LOGS_SOURCE"
+      ]
+    },
+    {
+      "sample": "2026-01-12T09:20:44.112Z | error | Node \"HTTP Request\" failed Error: Request failed with status code 401",
+      "expected_custom": {
+        "level": "error",
+        "timestamp": 1768209644112
+      },
+      "expected_message": "Node \"HTTP Request\" failed Error: Request failed with status code 401",
+      "expected_status": "error",
+      "expected_service": null,
+      "expected_timestamp": 1768209644112,
+      "expected_tags": [
+        "source:LOGS_SOURCE"
+      ]
+    },
+    {
+      "sample": "{\n  \"metadata\" : {\n    \"file\" : \"instance-settings.js\",\n    \"function\" : \"ensureSettingsFilePermissions\",\n    \"timestamp\" : \"2026-01-12T14:54:21.727Z\"\n  },\n  \"level\" : \"warn\",\n  \"message\" : \"Permissions 0755 for n8n settings file /home/node/.n8n/config are too wide. This is ignored for now, but in the future n8n will attempt to change the permissions automatically. To automatically enforce correct permissions now set N8N_ENFORCE_SETTINGS_FILE_PERMISSIONS=true (recommended), or turn this check off set N8N_ENFORCE_SETTINGS_FILE_PERMISSIONS=false.\"\n}",
+      "expected_custom": {
+        "level": "warn",
+        "metadata": {
+          "timestamp": "2026-01-12T14:54:21.727Z"
+        },
+        "n8n": {
+          "file": "instance-settings.js",
+          "function": "ensureSettingsFilePermissions"
+        }
+      },
+      "expected_message": "Permissions 0755 for n8n settings file /home/node/.n8n/config are too wide. This is ignored for now, but in the future n8n will attempt to change the permissions automatically. To automatically enforce correct permissions now set N8N_ENFORCE_SETTINGS_FILE_PERMISSIONS=true (recommended), or turn this check off set N8N_ENFORCE_SETTINGS_FILE_PERMISSIONS=false.",
+      "expected_status": "warn",
+      "expected_service": null,
+      "expected_timestamp": 1768229661727,
+      "expected_tags": [
+        "source:LOGS_SOURCE"
+      ]
+    },
+    {
+      "sample": "{\n  \"metadata\" : {\n    \"file\" : \"instance-settings.js\",\n    \"function\" : \"loadOrCreate\",\n    \"timestamp\" : \"2026-01-12T14:54:21.730Z\"\n  },\n  \"level\" : \"debug\",\n  \"message\" : \"User settings loaded from: /home/node/.n8n/config\"\n}",
+      "expected_custom": {
+        "level": "debug",
+        "metadata": {
+          "timestamp": "2026-01-12T14:54:21.730Z"
+        },
+        "n8n": {
+          "file": "instance-settings.js",
+          "function": "loadOrCreate"
+        }
+      },
+      "expected_message": "User settings loaded from: /home/node/.n8n/config",
+      "expected_status": "debug",
+      "expected_service": null,
+      "expected_timestamp": 1768229661730,
+      "expected_tags": [
+        "source:LOGS_SOURCE"
+      ]
+    },
+    {
+      "sample": "{\n  \"metadata\" : {\n    \"file\" : \"abstract-server.js\",\n    \"function\" : \"init\",\n    \"timestamp\" : \"2026-01-12T14:54:22.248Z\"\n  },\n  \"level\" : \"info\",\n  \"message\" : \"n8n ready on ::, port 5678\"\n}",
+      "expected_custom": {
+        "level": "info",
+        "metadata": {
+          "timestamp": "2026-01-12T14:54:22.248Z"
+        },
+        "n8n": {
+          "file": "abstract-server.js",
+          "function": "init"
+        }
+      },
+      "expected_message": "n8n ready on ::, port 5678",
+      "expected_status": "info",
+      "expected_service": null,
+      "expected_timestamp": 1768229662248,
+      "expected_tags": [
+        "source:LOGS_SOURCE"
+      ]
+    },
+    {
+      "sample": "{\n  \"metadata\" : {\n    \"file\" : \"abstract-server.js\",\n    \"function\" : \"start\",\n    \"timestamp\" : \"2026-01-12T14:54:24.563Z\"\n  },\n  \"level\" : \"info\",\n  \"message\" : \"Version: 1.117.2\"\n}",
+      "expected_custom": {
+        "level": "info",
+        "metadata": {
+          "timestamp": "2026-01-12T14:54:24.563Z"
+        },
+        "n8n": {
+          "file": "abstract-server.js",
+          "function": "start"
+        }
+      },
+      "expected_message": "Version: 1.117.2",
+      "expected_status": "info",
+      "expected_service": null,
+      "expected_timestamp": 1768229664563,
+      "expected_tags": [
+        "source:LOGS_SOURCE"
+      ]
+    },
+    {
+      "sample": "{\n  \"metadata\" : {\n    \"file\" : \"LicenseManager.js\",\n    \"function\" : \"log\",\n    \"scopes\" : [\"license\"],\n    \"timestamp\" : \"2026-01-12T14:54:22.323Z\"\n  },\n  \"level\" : \"debug\",\n  \"message\" : \"[license SDK] initializing for deviceFingerprint 6e244bf5e4a2b9c616a2ef0a0948fa148ae41c4b726ae747fde112d71ae03b1b\"\n}",
+      "expected_custom": {
+        "level": "debug",
+        "metadata": {
+          "timestamp": "2026-01-12T14:54:22.323Z"
+        },
+        "n8n": {
+          "file": "LicenseManager.js",
+          "function": "log",
+          "scopes": [
+            "license"
+          ]
+        }
+      },
+      "expected_message": "[license SDK] initializing for deviceFingerprint 6e244bf5e4a2b9c616a2ef0a0948fa148ae41c4b726ae747fde112d71ae03b1b",
+      "expected_status": "debug",
+      "expected_service": null,
+      "expected_timestamp": 1768229662323,
+      "expected_tags": [
+        "source:LOGS_SOURCE"
+      ]
+    },
+    {
+      "sample": "{\n  \"metadata\" : {\n    \"file\" : \"base-command.js\",\n    \"function\" : \"log\",\n    \"timestamp\" : \"2026-01-12T14:54:24.570Z\"\n  },\n  \"level\" : \"info\",\n  \"message\" : \"\\nEditor is now accessible via:\\nhttp://0.0.0.0:5678\"\n}",
+      "expected_custom": {
+        "level": "info",
+        "metadata": {
+          "timestamp": "2026-01-12T14:54:24.570Z"
+        },
+        "n8n": {
+          "file": "base-command.js",
+          "function": "log"
+        }
+      },
+      "expected_message": "\nEditor is now accessible via:\nhttp://0.0.0.0:5678",
+      "expected_status": "info",
+      "expected_service": null,
+      "expected_timestamp": 1768229664570,
+      "expected_tags": [
+        "source:LOGS_SOURCE"
+      ]
+    },
+    {
+      "sample": "{\n  \"payload\" : {\n    \"reason\" : \"wrong credentials\",\n    \"authenticationMethod\" : \"email\",\n    \"userEmail\" : \"user@example.com\"\n  },\n  \"__type\" : \"$$EventMessageAudit\",\n  \"eventName\" : \"n8n.audit.user.login.failed\",\n  \"id\" : \"5fc5a070-c466-464d-bb74-aea49d1cc188\",\n  \"message\" : \"n8n.audit.user.login.failed\",\n  \"ts\" : \"2026-02-10T13:52:09.642+00:00\"\n}",
+      "expected_custom": {
+        "id": "5fc5a070-c466-464d-bb74-aea49d1cc188",
+        "n8n": {
+          "event_name": "n8n.audit.user.login.failed",
+          "event_type": "$$EventMessageAudit"
+        },
+        "payload": {
+          "authenticationMethod": "email",
+          "reason": "wrong credentials"
+        },
+        "status": "error",
+        "ts": "2026-02-10T13:52:09.642+00:00",
+        "usr": {
+          "email": "user@example.com"
+        }
+      },
+      "expected_message": "n8n.audit.user.login.failed",
+      "expected_status": "error",
+      "expected_service": null,
+      "expected_timestamp": 1770731529642,
+      "expected_tags": [
+        "source:LOGS_SOURCE"
+      ]
+    },
+    {
+      "sample": "{\n  \"payload\" : {\n    \"executionId\" : \"1\",\n    \"workflowId\" : \"LabFlaky\",\n    \"isManual\" : false,\n    \"workflowName\" : \"My workflow\"\n  },\n  \"__type\" : \"$$EventMessageWorkflow\",\n  \"eventName\" : \"n8n.workflow.started\",\n  \"id\" : \"78c6f458-a6da-48cb-97c7-c1423e929ff9\",\n  \"message\" : \"n8n.workflow.started\",\n  \"ts\" : \"2026-02-10T13:56:48.856+00:00\"\n}",
+      "expected_custom": {
+        "id": "78c6f458-a6da-48cb-97c7-c1423e929ff9",
+        "n8n": {
+          "event_name": "n8n.workflow.started",
+          "event_type": "$$EventMessageWorkflow",
+          "execution_id": "1",
+          "is_manual": false,
+          "workflow_id": "LabFlaky",
+          "workflow_id_lower": "labflaky",
+          "workflow_name": "My workflow"
+        },
+        "status": "info",
+        "ts": "2026-02-10T13:56:48.856+00:00"
+      },
+      "expected_message": "n8n.workflow.started",
+      "expected_status": "info",
+      "expected_service": null,
+      "expected_timestamp": 1770731808856,
+      "expected_tags": [
+        "source:LOGS_SOURCE"
+      ]
+    },
+    {
+      "sample": "{\n  \"payload\" : {\n    \"lastNodeExecuted\" : \"Code in Python\",\n    \"executionId\" : \"3\",\n    \"success\" : false,\n    \"isManual\" : true,\n    \"errorMessage\" : \"Python runner unavailable: Python 3 is missing from this system\",\n    \"workflowName\" : \"My workflow\",\n    \"userId\" : \"2418b79a-bbc5-4c77-9af4-2cbd1da13bce\",\n    \"workflowId\" : \"LabFlaky\"\n  },\n  \"__type\" : \"$$EventMessageWorkflow\",\n  \"eventName\" : \"n8n.workflow.failed\",\n  \"id\" : \"b8e362ed-0866-49b9-aaaf-765d1d26b08c\",\n  \"message\" : \"n8n.workflow.failed\",\n  \"ts\" : \"2026-02-10T14:04:09.052+00:00\"\n}",
+      "expected_custom": {
+        "error": {
+          "message": "Python runner unavailable: Python 3 is missing from this system"
+        },
+        "id": "b8e362ed-0866-49b9-aaaf-765d1d26b08c",
+        "n8n": {
+          "event_name": "n8n.workflow.failed",
+          "event_type": "$$EventMessageWorkflow",
+          "execution_id": "3",
+          "is_manual": true,
+          "success": false,
+          "workflow_id": "LabFlaky",
+          "workflow_id_lower": "labflaky",
+          "workflow_name": "My workflow"
+        },
+        "payload": {
+          "lastNodeExecuted": "Code in Python"
+        },
+        "status": "error",
+        "ts": "2026-02-10T14:04:09.052+00:00",
+        "usr": {
+          "id": "2418b79a-bbc5-4c77-9af4-2cbd1da13bce"
+        }
+      },
+      "expected_message": "n8n.workflow.failed",
+      "expected_status": "error",
+      "expected_service": null,
+      "expected_timestamp": 1770732249052,
+      "expected_tags": [
+        "source:LOGS_SOURCE"
+      ]
+    },
+    {
+      "sample": "{\n  \"payload\" : {\n    \"workflowId\" : \"LabFlaky\",\n    \"workflowName\" : \"My workflow\",\n    \"executionId\" : \"1\",\n    \"nodeType\" : \"n8n-nodes-base.manualTrigger\",\n    \"nodeName\" : \"When clicking Execute workflow\",\n    \"nodeId\" : \"d1dc7423-e925-4d74-8e7d-a94f15383156\"\n  },\n  \"__type\" : \"$$EventMessageNode\",\n  \"eventName\" : \"n8n.node.started\",\n  \"id\" : \"bd2e741a-b34b-4321-955c-0db2a8441c7b\",\n  \"message\" : \"n8n.node.started\",\n  \"ts\" : \"2026-02-10T13:56:48.858+00:00\"\n}",
+      "expected_custom": {
+        "id": "bd2e741a-b34b-4321-955c-0db2a8441c7b",
+        "n8n": {
+          "event_name": "n8n.node.started",
+          "event_type": "$$EventMessageNode",
+          "execution_id": "1",
+          "node_id": "d1dc7423-e925-4d74-8e7d-a94f15383156",
+          "node_name": "When clicking Execute workflow",
+          "node_type": "n8n-nodes-base.manualTrigger",
+          "workflow_id": "LabFlaky",
+          "workflow_id_lower": "labflaky",
+          "workflow_name": "My workflow"
+        },
+        "status": "info",
+        "ts": "2026-02-10T13:56:48.858+00:00"
+      },
+      "expected_message": "n8n.node.started",
+      "expected_status": "info",
+      "expected_service": null,
+      "expected_timestamp": 1770731808858,
+      "expected_tags": [
+        "source:LOGS_SOURCE"
+      ]
+    },
+    {
+      "sample": "{\n  \"payload\" : {\n    \"userId\" : \"2418b79a-bbc5-4c77-9af4-2cbd1da13bce\",\n    \"executionId\" : \"1\",\n    \"success\" : true,\n    \"isManual\" : true,\n    \"workflowId\" : \"LabFlaky\",\n    \"workflowName\" : \"My workflow\"\n  },\n  \"__type\" : \"$$EventMessageWorkflow\",\n  \"eventName\" : \"n8n.workflow.success\",\n  \"id\" : \"580403cd-7218-4aea-abbb-7fa71b5843d8\",\n  \"message\" : \"n8n.workflow.success\",\n  \"ts\" : \"2026-02-10T13:56:48.861+00:00\"\n}",
+      "expected_custom": {
+        "id": "580403cd-7218-4aea-abbb-7fa71b5843d8",
+        "n8n": {
+          "event_name": "n8n.workflow.success",
+          "event_type": "$$EventMessageWorkflow",
+          "execution_id": "1",
+          "is_manual": true,
+          "success": true,
+          "workflow_id": "LabFlaky",
+          "workflow_id_lower": "labflaky",
+          "workflow_name": "My workflow"
+        },
+        "status": "info",
+        "ts": "2026-02-10T13:56:48.861+00:00",
+        "usr": {
+          "id": "2418b79a-bbc5-4c77-9af4-2cbd1da13bce"
+        }
+      },
+      "expected_message": "n8n.workflow.success",
+      "expected_status": "info",
+      "expected_service": null,
+      "expected_timestamp": 1770731808861,
+      "expected_tags": [
+        "source:LOGS_SOURCE"
+      ]
+    },
+    {
+      "sample": "{\n  \"payload\" : {\n    \"taskId\" : \"a6y1eLnD\",\n    \"nodeId\" : \"ece1a8d5-ed64-434d-9f4b-e026482d2f3f\",\n    \"workflowId\" : \"LabFlaky\",\n    \"executionId\" : \"4\"\n  },\n  \"__type\" : \"$$EventMessageRunner\",\n  \"eventName\" : \"n8n.runner.task.requested\",\n  \"id\" : \"4ce6b554-5c71-4eae-b354-6bd07add38d8\",\n  \"message\" : \"n8n.runner.task.requested\",\n  \"ts\" : \"2026-02-10T14:04:15.806+00:00\"\n}",
+      "expected_custom": {
+        "id": "4ce6b554-5c71-4eae-b354-6bd07add38d8",
+        "n8n": {
+          "event_name": "n8n.runner.task.requested",
+          "event_type": "$$EventMessageRunner",
+          "execution_id": "4",
+          "node_id": "ece1a8d5-ed64-434d-9f4b-e026482d2f3f",
+          "task_id": "a6y1eLnD",
+          "workflow_id": "LabFlaky",
+          "workflow_id_lower": "labflaky"
+        },
+        "status": "info",
+        "ts": "2026-02-10T14:04:15.806+00:00"
+      },
+      "expected_message": "n8n.runner.task.requested",
+      "expected_status": "info",
+      "expected_service": null,
+      "expected_timestamp": 1770732255806,
+      "expected_tags": [
+        "source:LOGS_SOURCE"
+      ]
+    }
+  ]
+}

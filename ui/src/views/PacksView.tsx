@@ -1,7 +1,9 @@
 import { For, Show, createMemo, createSignal, onCleanup, onMount } from 'solid-js';
 import { apiFetch, severityLabel, type PreviewInputEvent } from '../api';
+import { askChange } from '../changes';
 import { ConnectorIcon } from '../components/ConnectorIcon';
 import { TomlCodeView } from '../components/CodeView';
+import { can, needs } from '../session';
 
 export interface TelemetryPack {
   id: string;
@@ -19,15 +21,6 @@ export interface PacksViewProps {
   mode: () => 'leader' | 'standalone';
   onNotify: (msg: string, isError?: boolean) => void;
   onLoadIntoWorkbench: (pack: TelemetryPack) => void;
-  onInstalled: () => void;
-}
-
-interface InstallPackResponse {
-  ok?: boolean;
-  version?: number;
-  bundle_version?: number;
-  group?: string;
-  message?: string;
 }
 
 const CATEGORIES = [
@@ -48,7 +41,6 @@ export default function PacksView(props: PacksViewProps) {
   const [loadError, setLoadError] = createSignal<string | null>(null);
   const [category, setCategory] = createSignal<CategoryFilter>('All');
   const [search, setSearch] = createSignal('');
-  const [installingId, setInstallingId] = createSignal<string | null>(null);
   const [installedVersions, setInstalledVersions] = createSignal<Record<string, number | null>>({});
 
   // Details Modal state
@@ -117,41 +109,21 @@ export default function PacksView(props: PacksViewProps) {
     inspectDialogRef?.showModal();
   }
 
-  async function installPack(pack: TelemetryPack) {
-    setInstallingId(pack.id);
-    try {
-      const res = await apiFetch<InstallPackResponse>('/api/v1/packs/install', {
-        method: 'POST',
-        body: JSON.stringify({
-          id: pack.id,
-          group: 'default',
-          canary_pct: 100,
-        }),
-      });
-      const ver =
-        typeof res?.bundle_version === 'number' && res.bundle_version > 0
-          ? res.bundle_version
-          : typeof res?.version === 'number' && res.version > 0
-            ? res.version
-            : null;
-      setInstalledVersions((prev) => ({ ...prev, [pack.id]: ver }));
-      if (props.mode() === 'leader' && ver !== null) {
-        props.onNotify(`Installed ${pack.name} as version ${ver}`);
-      } else {
-        props.onNotify(`Installed ${pack.name}`);
-      }
-      props.onInstalled();
-    } catch (err) {
-      props.onNotify(err instanceof Error ? err.message : String(err), true);
-    } finally {
-      setInstallingId(null);
-    }
+  function reviewPack(pack: TelemetryPack) {
+    inspectDialogRef?.close();
+    askChange({
+      title: `Add ${pack.name}?`,
+      change: { pack: pack.id, mode: 'add' },
+      description: `Added the pack ${pack.name}`,
+      onSent: (done) =>
+        setInstalledVersions((was) => ({ ...was, [pack.id]: done.version ?? null })),
+    });
   }
 
   return (
     <>
       <p class="muted">
-        Ready-made rules for common log types. Preview one on sample logs, then install it.
+        Ready-made rules for common log types. Your own rules stay. The pack runs first, on the logs it is made for.
       </p>
 
       <section class="panel">
@@ -225,7 +197,6 @@ export default function PacksView(props: PacksViewProps) {
                 <For each={filteredPacks()}>
                   {(pack) => {
                     const installedVer = () => installedVersions()[pack.id];
-                    const busy = () => installingId() === pack.id;
                     return (
                       <article class="conn-card pack-card">
                         <div class="conn-card-top">
@@ -248,8 +219,8 @@ export default function PacksView(props: PacksViewProps) {
                             <span class="tag tag-ok">
                               <span class="dot dot-ok" aria-hidden="true" />
                               {installedVer() !== null
-                                ? `Installed, version ${installedVer()}`
-                                : 'Installed'}
+                                ? `Added in version ${installedVer()}`
+                                : 'Added'}
                             </span>
                           </Show>
                         </div>
@@ -268,14 +239,9 @@ export default function PacksView(props: PacksViewProps) {
                             <button
                               type="button"
                               class={`btn btn-xs ${isInstalled(pack.id) ? '' : 'btn-primary'}`}
-                              disabled={busy()}
                               onClick={() => openInspector(pack)}
                             >
-                              {busy()
-                                ? 'Installing…'
-                                : isInstalled(pack.id)
-                                  ? 'Review and install again'
-                                  : 'Review and install'}
+                              {isInstalled(pack.id) ? 'Look again' : 'Look inside'}
                             </button>
                           </div>
                         </div>
@@ -299,30 +265,23 @@ export default function PacksView(props: PacksViewProps) {
         <Show when={inspectedPack()}>
           {(p) => {
             const installedVer = () => installedVersions()[p().id];
-            const busy = () => installingId() === p().id;
             const samples = () => p().sample_events ?? [];
             return (
               <>
-                <div class="dlg-head between">
-                  <div class="row" style="gap: 10px">
-                    <ConnectorIcon kind={p().icon} size={40} />
-                    <div>
-                      <h1 id="dlg-pack-title" class="conn-dlg-title">
-                        {p().name}
-                      </h1>
-                      <div class="row" style="gap: 5px; margin-block-start: 2px">
-                                                <span class="tag">
-                          {p().est_volume_cut_pct}% smaller on its samples
+                <div class="dlg-head dlg-head-tool">
+                  <ConnectorIcon kind={p().icon} size={40} />
+                  <div>
+                    <h1 id="dlg-pack-title" class="conn-dlg-title">
+                      {p().name}
+                    </h1>
+                    <div class="row" style="gap: 5px; margin-block-start: 2px">
+                      <span class="tag">{p().est_volume_cut_pct}% smaller on its samples</span>
+                      <Show when={isInstalled(p().id)}>
+                        <span class="tag tag-ok">
+                          <span class="dot dot-ok" aria-hidden="true" />
+                          {installedVer() !== null ? `Added in version ${installedVer()}` : 'Added'}
                         </span>
-                        <Show when={isInstalled(p().id)}>
-                          <span class="tag tag-ok">
-                            <span class="dot dot-ok" aria-hidden="true" />
-                            {installedVer() !== null
-                              ? `Installed, version ${installedVer()}`
-                              : 'Installed'}
-                          </span>
-                        </Show>
-                      </div>
+                      </Show>
                     </div>
                   </div>
                   <button
@@ -347,9 +306,7 @@ export default function PacksView(props: PacksViewProps) {
                   <div class="between">
                     <span class="panel-title">Rules</span>
                     <span class="muted">
-                      {props.mode() === 'leader'
-                        ? 'Installs on every machine in the default group'
-                        : 'Replaces the running rules'}
+                      You see what changes before anything is sent
                     </span>
                   </div>
                   <TomlCodeView code={p().config_toml} copyable maxHeight="280px" />
@@ -427,14 +384,11 @@ export default function PacksView(props: PacksViewProps) {
                   <button
                     type="button"
                     class="btn btn-primary"
-                    disabled={busy()}
-                    onClick={() => void installPack(p())}
+                    disabled={!can('editor')}
+                    title={needs('editor')}
+                    onClick={() => reviewPack(p())}
                   >
-                    {busy()
-                      ? 'Installing…'
-                      : isInstalled(p().id)
-                        ? 'Install again'
-                        : 'Install'}
+                    {isInstalled(p().id) ? 'Add again' : 'Add'}
                   </button>
                 </div>
               </>

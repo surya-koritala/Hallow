@@ -1,0 +1,69 @@
+{
+  "id": "argo_rollouts",
+  "upstream_repo": "DataDog/integrations-core",
+  "upstream_commit": "2627b93a14969f0006156d0c58514ed9950f6bb8",
+  "upstream_path": "argo_rollouts/assets/logs/argo_rollouts_tests.yaml",
+  "license": "BSD-3-Clause",
+  "tests": [
+    {
+      "sample": "time=\"2024-02-20T20:49:32Z\" level=info msg=\"Start processing\" resource=default/rollouts-demo",
+      "expected_custom": {
+        "argo_rollouts": {
+          "resource": {
+            "name": "default/rollouts-demo"
+          }
+        },
+        "level": "info",
+        "timestamp": 1708462172000
+      },
+      "expected_message": "Start processing",
+      "expected_status": "info",
+      "expected_service": null,
+      "expected_timestamp": 1708462172000,
+      "expected_tags": [
+        "source:LOGS_SOURCE"
+      ]
+    },
+    {
+      "sample": "time=\"2024-02-20T20:49:32Z\" level=info msg=\"Processing completed\" resource=default/rollouts-demo",
+      "expected_custom": {
+        "argo_rollouts": {
+          "resource": {
+            "name": "default/rollouts-demo"
+          }
+        },
+        "level": "info",
+        "timestamp": 1708462172000
+      },
+      "expected_message": "Processing completed",
+      "expected_status": "info",
+      "expected_service": null,
+      "expected_timestamp": 1708462172000,
+      "expected_tags": [
+        "source:LOGS_SOURCE"
+      ]
+    },
+    {
+      "sample": "time=\"2024-02-20T20:49:32Z\" level=info msg=\"Started syncing rollout\" generation=4 namespace=default resourceVersion=24435167 rollout=rollouts-demo",
+      "expected_custom": {
+        "argo_rollouts": {
+          "name": "rollouts-demo",
+          "namespace": "default",
+          "resource": {
+            "version": 24435167
+          }
+        },
+        "generation": 4,
+        "level": "info",
+        "timestamp": 1708462172000
+      },
+      "expected_message": "Started syncing rollout",
+      "expected_status": "info",
+      "expected_service": null,
+      "expected_timestamp": 1708462172000,
+      "expected_tags": [
+        "source:LOGS_SOURCE"
+      ]
+    }
+  ]
+}

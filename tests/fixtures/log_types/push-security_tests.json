@@ -1,0 +1,628 @@
+{
+  "id": "push-security",
+  "upstream_repo": "DataDog/integrations-core",
+  "upstream_commit": "2627b93a14969f0006156d0c58514ed9950f6bb8",
+  "upstream_path": "push_security/assets/logs/push-security_tests.yaml",
+  "license": "BSD-3-Clause",
+  "tests": [
+    {
+      "sample": "{\n  \"new\" : {\n    \"os\" : \"MACOS\",\n    \"loginType\" : \"PASSWORD_LOGIN\",\n    \"sourceIpAddress\" : \"10.10.10.10\",\n    \"employeeId\" : \"emp1\",\n    \"userAgent\" : \"Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/17.6 Safari/605.1.15\",\n    \"passwordManuallyTyped\" : true,\n    \"accountId\" : \"acc1\",\n    \"weakPassword\" : false,\n    \"passwordId\" : \"pass1\",\n    \"appType\" : \"EXAMPLE_APP\",\n    \"loginUrl\" : \"https://example.com/authorize\",\n    \"appId\" : \"app1\",\n    \"browser\" : \"SAFARI\",\n    \"workApp\" : true,\n    \"loginTimestamp\" : 1757326157,\n    \"email\" : \"test.user@example.com\",\n    \"leakedPassword\" : false\n  },\n  \"description\" : \"test.user@example.com logged into https://example.com/authorize using a password\",\n  \"id\" : \"123\",\n  \"category\" : \"ACTIVITY\",\n  \"version\" : \"1\",\n  \"friendlyName\" : \"Login\",\n  \"timestamp\" : 1757326162,\n  \"object\" : \"LOGIN\"\n}",
+      "expected_custom": {
+        "category": "ACTIVITY",
+        "evt": {
+          "name": "Login"
+        },
+        "http": {
+          "url": "https://example.com/authorize",
+          "useragent": "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/17.6 Safari/605.1.15",
+          "useragent_details": {
+            "browser": {
+              "family": "Safari",
+              "major": "17",
+              "minor": "6"
+            },
+            "device": {
+              "brand": "Apple",
+              "category": "Desktop",
+              "family": "Mac",
+              "model": "Mac"
+            },
+            "os": {
+              "family": "Mac OS X",
+              "major": "10",
+              "minor": "15",
+              "patch": "7"
+            }
+          }
+        },
+        "id": "123",
+        "network": {
+          "client": {
+            "geoip": {},
+            "ip": "10.10.10.10"
+          }
+        },
+        "new": {
+          "accountId": "acc1",
+          "appId": "app1",
+          "appType": "EXAMPLE_APP",
+          "browser": "SAFARI",
+          "email": "test.user@example.com",
+          "leakedPassword": false,
+          "loginTimestamp": 1757326157,
+          "loginType": "PASSWORD_LOGIN",
+          "os": "MACOS",
+          "passwordId": "pass1",
+          "passwordManuallyTyped": true,
+          "weakPassword": false,
+          "workApp": true
+        },
+        "object": "LOGIN",
+        "timestamp": 1757326162000.0,
+        "usr": {
+          "id": "emp1"
+        },
+        "version": "1"
+      },
+      "expected_message": "test.user@example.com logged into https://example.com/authorize using a password",
+      "expected_status": null,
+      "expected_service": "ACTIVITY",
+      "expected_timestamp": 1757326162000,
+      "expected_tags": [
+        "source:LOGS_SOURCE"
+      ]
+    },
+    {
+      "sample": "{\n  \"new\" : {\n    \"indicator\" : \"TEST_IND\",\n    \"mode\" : \"WARN\",\n    \"os\" : \"WINDOWS\",\n    \"browser\" : \"CHROME\",\n    \"sourceIpAddress\" : \"10.10.10.10\",\n    \"action\" : \"DISPLAYED\",\n    \"userAgent\" : \"Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/140.0.0.0 Safari/537.36\",\n    \"employee\" : {\n      \"firstName\" : \"test\",\n      \"lastName\" : \"user\",\n      \"licensed\" : true,\n      \"creationTimestamp\" : 1754473323,\n      \"id\" : \"emp1\",\n      \"department\" : \"/\",\n      \"email\" : \"test.user@example.com\",\n      \"chatopsEnabled\" : false\n    },\n    \"url\" : \"https://example.dev/\"\n  },\n  \"description\" : \"test.user@example.com was blocked from visiting https://example.dev/\",\n  \"id\" : \"123\",\n  \"category\" : \"CONTROL\",\n  \"version\" : \"1\",\n  \"friendlyName\" : \"Phishing tool detected\",\n  \"timestamp\" : 1757404789,\n  \"object\" : \"PHISHING_TOOL_DETECTED\"\n}",
+      "expected_custom": {
+        "category": "CONTROL",
+        "evt": {
+          "name": "Phishing tool detected",
+          "outcome": "DISPLAYED"
+        },
+        "http": {
+          "url": "https://example.dev/",
+          "useragent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/140.0.0.0 Safari/537.36",
+          "useragent_details": {
+            "browser": {
+              "family": "Chrome",
+              "major": "140",
+              "minor": "0",
+              "patch": "0",
+              "patch_minor": "0"
+            },
+            "device": {
+              "category": "Desktop",
+              "family": "Other"
+            },
+            "os": {
+              "family": "Windows",
+              "major": "10"
+            }
+          }
+        },
+        "id": "123",
+        "network": {
+          "client": {
+            "geoip": {},
+            "ip": "10.10.10.10"
+          }
+        },
+        "new": {
+          "browser": "CHROME",
+          "employee": {
+            "chatopsEnabled": false,
+            "creationTimestamp": 1754473323,
+            "department": "/",
+            "firstName": "test",
+            "lastName": "user",
+            "licensed": true
+          },
+          "indicator": "TEST_IND",
+          "mode": "WARN",
+          "os": "WINDOWS"
+        },
+        "object": "PHISHING_TOOL_DETECTED",
+        "timestamp": 1757404789000.0,
+        "usr": {
+          "email": "test.user@example.com",
+          "id": "emp1",
+          "name": "test user"
+        },
+        "version": "1"
+      },
+      "expected_message": "test.user@example.com was blocked from visiting https://example.dev/",
+      "expected_status": null,
+      "expected_service": "CONTROL",
+      "expected_timestamp": 1757404789000,
+      "expected_tags": [
+        "source:LOGS_SOURCE"
+      ]
+    },
+    {
+      "sample": "{\n  \"new\" : {\n    \"severity\" : \"MEDIUM\",\n    \"lastActivityTimestamp\" : 1757404789,\n    \"archived\" : false,\n    \"browserId\" : \"browser1\",\n    \"detectionType\" : \"PHISHING\",\n    \"detectionLink\" : \"https://pushsecurity.com/app/detections?id=test_id1\",\n    \"response\" : \"EMPLOYEE_WARNED\",\n    \"creationTimestamp\" : 1757404789,\n    \"employeeId\" : \"emp1\",\n    \"id\" : \"abc\",\n    \"employee\" : {\n      \"firstName\" : \"test\",\n      \"lastName\" : \"user\",\n      \"licensed\" : true,\n      \"creationTimestamp\" : 1754473323,\n      \"id\" : \"emp1\",\n      \"department\" : \"/\",\n      \"email\" : \"test.user@example.com\",\n      \"chatopsEnabled\" : false\n    }\n  },\n  \"description\" : \"test.user@example.com triggered a new phishing detection\",\n  \"id\" : \"123\",\n  \"category\" : \"DETECTION\",\n  \"type\" : \"CREATE\",\n  \"version\" : \"1\",\n  \"friendlyName\" : \"Phishing attack\",\n  \"timestamp\" : 1757404789,\n  \"object\" : \"PHISHING\"\n}",
+      "expected_custom": {
+        "category": "DETECTION",
+        "evt": {
+          "name": "Phishing attack",
+          "outcome": "EMPLOYEE_WARNED"
+        },
+        "id": "123",
+        "new": {
+          "archived": false,
+          "browserId": "browser1",
+          "creationTimestamp": 1757404789,
+          "detectionLink": "https://pushsecurity.com/app/detections?id=test_id1",
+          "detectionType": "PHISHING",
+          "employee": {
+            "chatopsEnabled": false,
+            "creationTimestamp": 1754473323,
+            "department": "/",
+            "firstName": "test",
+            "lastName": "user",
+            "licensed": true
+          },
+          "employeeId": "emp1",
+          "id": "abc",
+          "lastActivityTimestamp": 1757404789,
+          "severity": "MEDIUM"
+        },
+        "object": "PHISHING",
+        "severity": "notice",
+        "timestamp": 1757404789000.0,
+        "type": "CREATE",
+        "usr": {
+          "email": "test.user@example.com",
+          "id": "emp1",
+          "name": "test user"
+        },
+        "version": "1"
+      },
+      "expected_message": "test.user@example.com triggered a new phishing detection",
+      "expected_status": "notice",
+      "expected_service": "DETECTION",
+      "expected_timestamp": 1757404789000,
+      "expected_tags": [
+        "source:LOGS_SOURCE"
+      ]
+    },
+    {
+      "sample": "{\n  \"new\" : {\n    \"severity\" : \"HIGH\",\n    \"lastActivityTimestamp\" : 1757334485,\n    \"archived\" : false,\n    \"browserId\" : \"browser_1\",\n    \"detectionType\" : \"PHISHING\",\n    \"detectionLink\" : \"https://pushsecurity.com/app/detections?id=test_id1\",\n    \"response\" : \"EMPLOYEE_IGNORED_WARNING\",\n    \"creationTimestamp\" : 1757334476,\n    \"employeeId\" : \"emp1\",\n    \"id\" : \"test_id1\",\n    \"employee\" : {\n      \"firstName\" : \"test\",\n      \"lastName\" : \"user\",\n      \"licensed\" : true,\n      \"creationTimestamp\" : 1752659761,\n      \"id\" : \"emp1\",\n      \"email\" : \"test.user@example.com\",\n      \"chatopsEnabled\" : false\n    }\n  },\n  \"old\" : {\n    \"severity\" : \"MEDIUM\",\n    \"lastActivityTimestamp\" : 1757334476,\n    \"archived\" : false,\n    \"browserId\" : \"browser_1\",\n    \"detectionType\" : \"PHISHING\",\n    \"detectionLink\" : \"https://pushsecurity.com/app/detections?id=test_id1\",\n    \"response\" : \"EMPLOYEE_WARNED\",\n    \"creationTimestamp\" : 1757334476,\n    \"employeeId\" : \"emp1\",\n    \"id\" : \"test_id1\",\n    \"employee\" : {\n      \"firstName\" : \"test\",\n      \"lastName\" : \"user\",\n      \"licensed\" : true,\n      \"creationTimestamp\" : 1752659761,\n      \"id\" : \"emp1\",\n      \"email\" : \"test.user@example.com\",\n      \"chatopsEnabled\" : false\n    }\n  },\n  \"description\" : \"Phishing detection for test.user@example.com updated\",\n  \"id\" : \"123\",\n  \"category\" : \"DETECTION\",\n  \"type\" : \"UPDATE\",\n  \"version\" : \"1\",\n  \"friendlyName\" : \"Phishing attack\",\n  \"timestamp\" : 1757334485,\n  \"object\" : \"PHISHING\"\n}",
+      "expected_custom": {
+        "category": "DETECTION",
+        "evt": {
+          "name": "Phishing attack",
+          "outcome": "EMPLOYEE_IGNORED_WARNING"
+        },
+        "id": "123",
+        "new": {
+          "archived": false,
+          "browserId": "browser_1",
+          "creationTimestamp": 1757334476,
+          "detectionLink": "https://pushsecurity.com/app/detections?id=test_id1",
+          "detectionType": "PHISHING",
+          "employee": {
+            "chatopsEnabled": false,
+            "creationTimestamp": 1752659761,
+            "firstName": "test",
+            "lastName": "user",
+            "licensed": true
+          },
+          "employeeId": "emp1",
+          "id": "test_id1",
+          "lastActivityTimestamp": 1757334485,
+          "severity": "HIGH"
+        },
+        "object": "PHISHING",
+        "old": {
+          "archived": false,
+          "browserId": "browser_1",
+          "creationTimestamp": 1757334476,
+          "detectionLink": "https://pushsecurity.com/app/detections?id=test_id1",
+          "detectionType": "PHISHING",
+          "employee": {
+            "chatopsEnabled": false,
+            "creationTimestamp": 1752659761,
+            "email": "test.user@example.com",
+            "firstName": "test",
+            "id": "emp1",
+            "lastName": "user",
+            "licensed": true
+          },
+          "employeeId": "emp1",
+          "id": "test_id1",
+          "lastActivityTimestamp": 1757334476,
+          "response": "EMPLOYEE_WARNED",
+          "severity": "MEDIUM"
+        },
+        "severity": "warning",
+        "timestamp": 1757334485000.0,
+        "type": "UPDATE",
+        "usr": {
+          "email": "test.user@example.com",
+          "id": "emp1",
+          "name": "test user"
+        },
+        "version": "1"
+      },
+      "expected_message": "Phishing detection for test.user@example.com updated",
+      "expected_status": "warn",
+      "expected_service": "DETECTION",
+      "expected_timestamp": 1757334485000,
+      "expected_tags": [
+        "source:LOGS_SOURCE"
+      ]
+    },
+    {
+      "sample": "{\n  \"actor\" : {\n    \"role\" : \"FULL_ACCESS\",\n    \"sourceIpAddress\" : \"10.10.10.10\",\n    \"userAgent\" : \"Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/140.0.0.0 Safari/537.36\",\n    \"source\" : \"UI\",\n    \"email\" : \"test.user@example.com\"\n  },\n  \"new\" : {\n    \"query\" : \"events\",\n    \"arguments\" : {\n      \"sortDirection\" : \"DESC\",\n      \"category\" : \"AUDIT\",\n      \"first\" : 50\n    }\n  },\n  \"description\" : \"test.user@example.com listed events from event log\",\n  \"id\" : \"123\",\n  \"category\" : \"AUDIT\",\n  \"version\" : \"1\",\n  \"friendlyName\" : \"Admin loaded data\",\n  \"timestamp\" : 1757488503,\n  \"object\" : \"ADMIN_LOADED_DATA\"\n}",
+      "expected_custom": {
+        "actor": {
+          "role": "FULL_ACCESS",
+          "source": "UI"
+        },
+        "category": "AUDIT",
+        "evt": {
+          "name": "Admin loaded data"
+        },
+        "http": {
+          "useragent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/140.0.0.0 Safari/537.36",
+          "useragent_details": {
+            "browser": {
+              "family": "Chrome",
+              "major": "140",
+              "minor": "0",
+              "patch": "0",
+              "patch_minor": "0"
+            },
+            "device": {
+              "category": "Desktop",
+              "family": "Other"
+            },
+            "os": {
+              "family": "Windows",
+              "major": "10"
+            }
+          }
+        },
+        "id": "123",
+        "network": {
+          "client": {
+            "geoip": {},
+            "ip": "10.10.10.10"
+          }
+        },
+        "new": {
+          "arguments": {
+            "category": "AUDIT",
+            "first": 50,
+            "sortDirection": "DESC"
+          },
+          "query": "events"
+        },
+        "object": "ADMIN_LOADED_DATA",
+        "timestamp": 1757488503000.0,
+        "usr": {
+          "email": "test.user@example.com"
+        },
+        "version": "1"
+      },
+      "expected_message": "test.user@example.com listed events from event log",
+      "expected_status": null,
+      "expected_service": "AUDIT",
+      "expected_timestamp": 1757488503000,
+      "expected_tags": [
+        "source:LOGS_SOURCE"
+      ]
+    },
+    {
+      "sample": "{\n  \"actor\" : {\n    \"apiKeyCreatedBy\" : \"adm1\",\n    \"sourceIpAddress\" : \"10.10.10.10\",\n    \"apiKeyName\" : \"key-1\",\n    \"userAgent\" : \"Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/140.0.0.0 Safari/537.36\",\n    \"source\" : \"API\"\n  },\n  \"new\" : {\n    \"query\" : \"events\",\n    \"arguments\" : {\n      \"sortDirection\" : \"DESC\",\n      \"category\" : \"AUDIT\",\n      \"first\" : 50\n    }\n  },\n  \"description\" : \"test.user@example.com listed events from event log\",\n  \"id\" : \"123\",\n  \"category\" : \"AUDIT\",\n  \"version\" : \"1\",\n  \"friendlyName\" : \"Admin loaded data\",\n  \"timestamp\" : 1757488503,\n  \"object\" : \"ADMIN_LOADED_DATA\"\n}",
+      "expected_custom": {
+        "actor": {
+          "apiKeyName": "key-1",
+          "source": "API"
+        },
+        "category": "AUDIT",
+        "evt": {
+          "name": "Admin loaded data"
+        },
+        "http": {
+          "useragent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/140.0.0.0 Safari/537.36",
+          "useragent_details": {
+            "browser": {
+              "family": "Chrome",
+              "major": "140",
+              "minor": "0",
+              "patch": "0",
+              "patch_minor": "0"
+            },
+            "device": {
+              "category": "Desktop",
+              "family": "Other"
+            },
+            "os": {
+              "family": "Windows",
+              "major": "10"
+            }
+          }
+        },
+        "id": "123",
+        "network": {
+          "client": {
+            "geoip": {},
+            "ip": "10.10.10.10"
+          }
+        },
+        "new": {
+          "arguments": {
+            "category": "AUDIT",
+            "first": 50,
+            "sortDirection": "DESC"
+          },
+          "query": "events"
+        },
+        "object": "ADMIN_LOADED_DATA",
+        "timestamp": 1757488503000.0,
+        "usr": {
+          "email": "adm1"
+        },
+        "version": "1"
+      },
+      "expected_message": "test.user@example.com listed events from event log",
+      "expected_status": null,
+      "expected_service": "AUDIT",
+      "expected_timestamp": 1757488503000,
+      "expected_tags": [
+        "source:LOGS_SOURCE"
+      ]
+    },
+    {
+      "sample": "{\n  \"new\" : {\n    \"lastOnlineTimestamp\" : 1757404720,\n    \"os\" : \"WINDOWS\",\n    \"profileSyncEnabled\" : true,\n    \"employeeId\" : \"emp_1\",\n    \"language\" : \"en-GB\",\n    \"isActive\" : true,\n    \"version\" : \"140.0.0.0\",\n    \"profileEmail\" : \"test.user@example.com\",\n    \"browser\" : \"CHROME\",\n    \"creationTimestamp\" : 1757337192,\n    \"extensionVersion\" : \"2.0.0\",\n    \"id\" : \"abc\",\n    \"tokenType\" : \"INDIVIDUAL\",\n    \"email\" : \"test.user@example.com\"\n  },\n  \"old\" : {\n    \"lastOnlineTimestamp\" : 1757404720,\n    \"os\" : \"WINDOWS\",\n    \"profileSyncEnabled\" : true,\n    \"employeeId\" : \"emp_1\",\n    \"language\" : \"en-GB\",\n    \"isActive\" : true,\n    \"version\" : \"140.0.0.0\",\n    \"profileEmail\" : \"test.user@example.com\",\n    \"browser\" : \"CHROME\",\n    \"creationTimestamp\" : 1757337192,\n    \"extensionVersion\" : \"1.96.19\",\n    \"id\" : \"abc\",\n    \"tokenType\" : \"INDIVIDUAL\",\n    \"email\" : \"test.user@example.com\"\n  },\n  \"description\" : \"Browser for test.user@example.com updated\",\n  \"id\" : \"123\",\n  \"category\" : \"ENTITY\",\n  \"type\" : \"UPDATE\",\n  \"version\" : \"1\",\n  \"friendlyName\" : \"Browser\",\n  \"timestamp\" : 1757404720,\n  \"object\" : \"BROWSER\"\n}",
+      "expected_custom": {
+        "category": "ENTITY",
+        "evt": {
+          "name": "Browser"
+        },
+        "id": "123",
+        "new": {
+          "browser": "CHROME",
+          "creationTimestamp": 1757337192,
+          "extensionVersion": "2.0.0",
+          "id": "abc",
+          "isActive": true,
+          "language": "en-GB",
+          "lastOnlineTimestamp": 1757404720,
+          "os": "WINDOWS",
+          "profileEmail": "test.user@example.com",
+          "profileSyncEnabled": true,
+          "tokenType": "INDIVIDUAL",
+          "version": "140.0.0.0"
+        },
+        "object": "BROWSER",
+        "old": {
+          "browser": "CHROME",
+          "creationTimestamp": 1757337192,
+          "email": "test.user@example.com",
+          "employeeId": "emp_1",
+          "extensionVersion": "1.96.19",
+          "id": "abc",
+          "isActive": true,
+          "language": "en-GB",
+          "lastOnlineTimestamp": 1757404720,
+          "os": "WINDOWS",
+          "profileEmail": "test.user@example.com",
+          "profileSyncEnabled": true,
+          "tokenType": "INDIVIDUAL",
+          "version": "140.0.0.0"
+        },
+        "timestamp": 1757404720000.0,
+        "type": "UPDATE",
+        "usr": {
+          "email": "test.user@example.com",
+          "id": "emp_1"
+        },
+        "version": "1"
+      },
+      "expected_message": "Browser for test.user@example.com updated",
+      "expected_status": null,
+      "expected_service": "ENTITY",
+      "expected_timestamp": 1757404720000,
+      "expected_tags": [
+        "source:LOGS_SOURCE"
+      ]
+    },
+    {
+      "sample": "{\n  \"old\" : {\n    \"requestSupportStatus\" : \"DISCOVERED\",\n    \"hidden\" : false,\n    \"domain\" : \"www.example.com\",\n    \"creationTimestamp\" : 1754559431,\n    \"id\" : \"abc\"\n  },\n  \"description\" : \"www.example.com removed\",\n  \"id\" : \"123\",\n  \"category\" : \"ENTITY\",\n  \"type\" : \"DELETE\",\n  \"version\" : \"1\",\n  \"friendlyName\" : \"App (Other)\",\n  \"timestamp\" : 1757390436,\n  \"object\" : \"APP_OTHER\"\n}",
+      "expected_custom": {
+        "category": "ENTITY",
+        "evt": {
+          "name": "App (Other)"
+        },
+        "id": "123",
+        "object": "APP_OTHER",
+        "old": {
+          "creationTimestamp": 1754559431,
+          "domain": "www.example.com",
+          "hidden": false,
+          "id": "abc",
+          "requestSupportStatus": "DISCOVERED"
+        },
+        "timestamp": 1757390436000.0,
+        "type": "DELETE",
+        "version": "1"
+      },
+      "expected_message": "www.example.com removed",
+      "expected_status": null,
+      "expected_service": "ENTITY",
+      "expected_timestamp": 1757390436000,
+      "expected_tags": [
+        "source:LOGS_SOURCE"
+      ]
+    },
+    {
+      "sample": "{\n  \"new\" : {\n    \"accountId\" : \"acc_1\",\n    \"appType\" : \"PUSH_SECURITY\",\n    \"appId\" : \"app_1\",\n    \"creationTimestamp\" : 1757333626,\n    \"employeeId\" : \"emp_1\",\n    \"id\" : \"abc\",\n    \"state\" : \"OPEN\",\n    \"type\" : \"SHARED_ACCOUNT\",\n    \"employee\" : {\n      \"firstName\" : \"test\",\n      \"lastName\" : \"user\",\n      \"licensed\" : true,\n      \"creationTimestamp\" : 1754480521,\n      \"id\" : \"emp_1\",\n      \"department\" : \"/\",\n      \"email\" : \"test.user@example.com\",\n      \"chatopsEnabled\" : false\n    }\n  },\n  \"description\" : \"Shared account finding observed for test.user@example.com on Push Security\",\n  \"id\" : \"123\",\n  \"category\" : \"ENTITY\",\n  \"type\" : \"CREATE\",\n  \"version\" : \"1\",\n  \"friendlyName\" : \"Finding\",\n  \"timestamp\" : 1757333626,\n  \"object\" : \"FINDING\"\n}",
+      "expected_custom": {
+        "category": "ENTITY",
+        "evt": {
+          "name": "Finding"
+        },
+        "id": "123",
+        "new": {
+          "accountId": "acc_1",
+          "appId": "app_1",
+          "appType": "PUSH_SECURITY",
+          "creationTimestamp": 1757333626,
+          "employee": {
+            "chatopsEnabled": false,
+            "creationTimestamp": 1754480521,
+            "department": "/",
+            "firstName": "test",
+            "id": "emp_1",
+            "lastName": "user",
+            "licensed": true
+          },
+          "employeeId": "emp_1",
+          "id": "abc",
+          "state": "OPEN",
+          "type": "SHARED_ACCOUNT"
+        },
+        "object": "FINDING",
+        "timestamp": 1757333626000.0,
+        "type": "CREATE",
+        "usr": {
+          "email": "test.user@example.com",
+          "name": "test user"
+        },
+        "version": "1"
+      },
+      "expected_message": "Shared account finding observed for test.user@example.com on Push Security",
+      "expected_status": null,
+      "expected_service": "ENTITY",
+      "expected_timestamp": 1757333626000,
+      "expected_tags": [
+        "source:LOGS_SOURCE"
+      ]
+    },
+    {
+      "sample": "{\n  \"new\" : {\n    \"firstName\" : \"test\",\n    \"lastName\" : \"user\",\n    \"licensed\" : true,\n    \"creationTimestamp\" : 1754480521,\n    \"id\" : \"abc\",\n    \"department\" : \"/\",\n    \"email\" : \"test.user@example.com\",\n    \"chatopsEnabled\" : false\n  },\n  \"old\" : {\n    \"firstName\" : \"test\",\n    \"lastName\" : \"user\",\n    \"licensed\" : false,\n    \"creationTimestamp\" : 1754480521,\n    \"id\" : \"abc\",\n    \"department\" : \"/\",\n    \"email\" : \"test.user@example.com\",\n    \"chatopsEnabled\" : false\n  },\n  \"description\" : \"test.user@example.com updated\",\n  \"id\" : \"123\",\n  \"category\" : \"ENTITY\",\n  \"type\" : \"UPDATE\",\n  \"version\" : \"1\",\n  \"friendlyName\" : \"Employee\",\n  \"timestamp\" : 1757327806,\n  \"object\" : \"EMPLOYEE\"\n}",
+      "expected_custom": {
+        "category": "ENTITY",
+        "evt": {
+          "name": "Employee"
+        },
+        "id": "123",
+        "new": {
+          "chatopsEnabled": false,
+          "creationTimestamp": 1754480521,
+          "department": "/",
+          "email": "test.user@example.com",
+          "firstName": "test",
+          "lastName": "user",
+          "licensed": true
+        },
+        "object": "EMPLOYEE",
+        "old": {
+          "chatopsEnabled": false,
+          "creationTimestamp": 1754480521,
+          "department": "/",
+          "email": "test.user@example.com",
+          "firstName": "test",
+          "id": "abc",
+          "lastName": "user",
+          "licensed": false
+        },
+        "timestamp": 1757327806000.0,
+        "type": "UPDATE",
+        "usr": {
+          "id": "abc",
+          "name": "test user"
+        },
+        "version": "1"
+      },
+      "expected_message": "test.user@example.com updated",
+      "expected_status": null,
+      "expected_service": "ENTITY",
+      "expected_timestamp": 1757327806000,
+      "expected_tags": [
+        "source:LOGS_SOURCE"
+      ]
+    },
+    {
+      "sample": "{\n  \"old\" : {\n    \"accountId\" : \"acc_1\",\n    \"appType\" : \"PUSH_SECURITY\",\n    \"appId\" : \"app_1\",\n    \"creationTimestamp\" : 1757333626,\n    \"employeeId\" : \"emp_1\",\n    \"id\" : \"abc\",\n    \"state\" : \"OPEN\",\n    \"type\" : \"SHARED_ACCOUNT\",\n    \"employee\" : {\n      \"firstName\" : \"test\",\n      \"lastName\" : \"user\",\n      \"licensed\" : true,\n      \"creationTimestamp\" : 1754480521,\n      \"id\" : \"emp_1\",\n      \"department\" : \"/\",\n      \"email\" : \"test.user@example.com\",\n      \"chatopsEnabled\" : false\n    }\n  },\n  \"description\" : \"Shared account finding observed for test.user@example.com on Push Security\",\n  \"id\" : \"123\",\n  \"category\" : \"ENTITY\",\n  \"type\" : \"CREATE\",\n  \"version\" : \"1\",\n  \"friendlyName\" : \"Finding\",\n  \"timestamp\" : 1757333626,\n  \"object\" : \"FINDING\"\n}",
+      "expected_custom": {
+        "category": "ENTITY",
+        "evt": {
+          "name": "Finding"
+        },
+        "id": "123",
+        "object": "FINDING",
+        "old": {
+          "accountId": "acc_1",
+          "appId": "app_1",
+          "appType": "PUSH_SECURITY",
+          "creationTimestamp": 1757333626,
+          "employee": {
+            "chatopsEnabled": false,
+            "creationTimestamp": 1754480521,
+            "department": "/",
+            "email": "test.user@example.com",
+            "firstName": "test",
+            "id": "emp_1",
+            "lastName": "user",
+            "licensed": true
+          },
+          "employeeId": "emp_1",
+          "id": "abc",
+          "state": "OPEN",
+          "type": "SHARED_ACCOUNT"
+        },
+        "timestamp": 1757333626000.0,
+        "type": "CREATE",
+        "usr": {
+          "name": " "
+        },
+        "version": "1"
+      },
+      "expected_message": "Shared account finding observed for test.user@example.com on Push Security",
+      "expected_status": null,
+      "expected_service": "ENTITY",
+      "expected_timestamp": 1757333626000,
+      "expected_tags": [
+        "source:LOGS_SOURCE"
+      ]
+    },
+    {
+      "sample": "{\n  \"old\" : {\n    \"firstName\" : \"test\",\n    \"lastName\" : \"user\",\n    \"licensed\" : false,\n    \"creationTimestamp\" : 1754480521,\n    \"id\" : \"abc\",\n    \"department\" : \"/\",\n    \"email\" : \"test.user@example.com\",\n    \"chatopsEnabled\" : false\n  },\n  \"description\" : \"test.user@example.com updated\",\n  \"id\" : \"123\",\n  \"category\" : \"ENTITY\",\n  \"type\" : \"DELETE\",\n  \"version\" : \"1\",\n  \"friendlyName\" : \"Employee\",\n  \"timestamp\" : 1757327806,\n  \"object\" : \"EMPLOYEE\"\n}",
+      "expected_custom": {
+        "category": "ENTITY",
+        "evt": {
+          "name": "Employee"
+        },
+        "id": "123",
+        "object": "EMPLOYEE",
+        "old": {
+          "chatopsEnabled": false,
+          "creationTimestamp": 1754480521,
+          "department": "/",
+          "email": "test.user@example.com",
+          "firstName": "test",
+          "lastName": "user",
+          "licensed": false
+        },
+        "timestamp": 1757327806000.0,
+        "type": "DELETE",
+        "usr": {
+          "id": "abc",
+          "name": "test user"
+        },
+        "version": "1"
+      },
+      "expected_message": "test.user@example.com updated",
+      "expected_status": null,
+      "expected_service": "ENTITY",
+      "expected_timestamp": 1757327806000,
+      "expected_tags": [
+        "source:LOGS_SOURCE"
+      ]
+    }
+  ]
+}

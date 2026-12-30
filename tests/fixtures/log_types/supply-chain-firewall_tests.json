@@ -1,0 +1,78 @@
+{
+  "id": "supply-chain-firewall",
+  "upstream_repo": "DataDog/integrations-core",
+  "upstream_commit": "2627b93a14969f0006156d0c58514ed9950f6bb8",
+  "upstream_path": "supply_chain_firewall/assets/logs/supply-chain-firewall_tests.yaml",
+  "license": "BSD-3-Clause",
+  "tests": [
+    {
+      "sample": "{\n  \"msg\" : \"Command 'pip install urllib3==2.0.2' was allowed\",\n  \"ecosystem\" : \"PyPI\",\n  \"created\" : 1755017456.590666,\n  \"source\" : \"scfw\",\n  \"env\" : \"dev\",\n  \"version\" : \"3.0.0\",\n  \"log_version\" : 1,\n  \"install_targets\" : [ { \"ecosystem\" : \"PyPI\", \"name\" : \"urllib3\", \"version\" : \"2.0.2\" } ],\n  \"executable\" : \"/home/devuser/.venv/bin/python\",\n  \"hostname\" : \"test10-10-1-10\",\n  \"package_manager\" : \"pip\",\n  \"service\" : \"scfw\",\n  \"warning\" : true,\n  \"verified\" : true,\n  \"action\" : \"ALLOW\",\n  \"username\" : \"root\",\n  \"cwd\" : \"/home/devuser/project\"\n}",
+      "expected_custom": {
+        "created": 1755017456590.666,
+        "cwd": "/home/devuser/project",
+        "ecosystem": "PyPI",
+        "env": "dev",
+        "evt": {
+          "outcome": "ALLOW"
+        },
+        "executable": "/home/devuser/.venv/bin/python",
+        "hostname": "test10-10-1-10",
+        "install_targets": [
+          {
+            "ecosystem": "PyPI",
+            "name": "urllib3",
+            "version": "2.0.2"
+          }
+        ],
+        "log_version": 1,
+        "package_manager": "pip",
+        "service": "scfw",
+        "source": "scfw",
+        "usr": {
+          "name": "root"
+        },
+        "verified": true,
+        "version": "3.0.0",
+        "warning": true
+      },
+      "expected_message": "Command 'pip install urllib3==2.0.2' was allowed",
+      "expected_status": null,
+      "expected_service": null,
+      "expected_timestamp": 1755017456590,
+      "expected_tags": [
+        "source:LOGS_SOURCE"
+      ]
+    },
+    {
+      "sample": "{\n  \"msg\" : \"Command 'pip install urllib3==2.0.2' was allowed\",\n  \"ecosystem\" : \"PyPI\",\n  \"created\" : 1755017456.590666,\n  \"source\" : \"scfw\",\n  \"env\" : \"dev\",\n  \"version\" : \"2.1.0\",\n  \"targets\" : [ \"urllib3-2.0.2\" ],\n  \"executable\" : \"/home/devuser/.venv/bin/python\",\n  \"hostname\" : \"test10-10-1-10\",\n  \"package_manager\" : \"pip\",\n  \"service\" : \"scfw\",\n  \"warned\" : true,\n  \"action\" : \"ALLOW\",\n  \"username\" : \"root\"\n}",
+      "expected_custom": {
+        "created": 1755017456590.666,
+        "ecosystem": "PyPI",
+        "env": "dev",
+        "evt": {
+          "outcome": "ALLOW"
+        },
+        "executable": "/home/devuser/.venv/bin/python",
+        "hostname": "test10-10-1-10",
+        "package_manager": "pip",
+        "service": "scfw",
+        "source": "scfw",
+        "targets": [
+          "urllib3-2.0.2"
+        ],
+        "usr": {
+          "name": "root"
+        },
+        "version": "2.1.0",
+        "warning": true
+      },
+      "expected_message": "Command 'pip install urllib3==2.0.2' was allowed",
+      "expected_status": null,
+      "expected_service": null,
+      "expected_timestamp": 1755017456590,
+      "expected_tags": [
+        "source:LOGS_SOURCE"
+      ]
+    }
+  ]
+}

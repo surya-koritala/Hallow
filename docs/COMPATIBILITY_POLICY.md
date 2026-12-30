@@ -59,6 +59,7 @@ Cold archives written by `[cold_tap]` represent long-term compliance and replay 
   - `span_id` (`Binary`, nullable)
   - `body` (`Utf8`, non-null)
   - `raw_otlp_log` (`Binary`, non-null — exact lossless OTLP protobuf bytes)
+  - `raw_resource` and `raw_scope` (`Dictionary<Int32, Binary>`, nullable, since 0.29 — OTLP protobuf bytes of the resource and the scope of the log)
 - **Canonical Traces/Spans Parquet columns** (immutable names and Arrow types):
   - `trace_id` (`FixedSizeBinary(16)`, non-null)
   - `span_id` (`FixedSizeBinary(8)`, non-null)

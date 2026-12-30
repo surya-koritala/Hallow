@@ -1,11 +1,13 @@
 //! Typed TOML configuration schema and strict trust-boundary validation.
 
+use crate::control::secrets::{SecretsConfig, fill_in};
 use serde::{Deserialize, Deserializer, de};
 use std::collections::BTreeMap;
 use std::fmt;
 use std::fs;
 use std::net::SocketAddr;
-use std::path::Path;
+use std::path::{Path, PathBuf};
+use std::sync::OnceLock;
 use std::time::Duration;
 
 const KIB: u64 = 1024;
@@ -22,6 +24,50 @@ const MAX_TRACE_MEM: u64 = 64 * GIB;
 const MIN_SINGLE_SPAN_BYTES: u64 = 4 * KIB;
 const MAX_SINGLE_SPAN_BYTES: u64 = 4 * MIB;
 
+/// Where this machine keeps what has to survive a restart, if the settings do not name a folder.
+pub(crate) fn state_dir() -> PathBuf {
+    static DIR: OnceLock<PathBuf> = OnceLock::new();
+    let env = |name: &str| std::env::var(name).unwrap_or_default();
+    DIR.get_or_init(|| find_state_dir(env, Path::new("/var/lib/hallow")))
+        .clone()
+}
+
+/// systemd gives a service its own folder and says where. Who may not write to the `usual` one, like
+/// a user who tries Hallow, gets one at home.
+fn find_state_dir(env: impl Fn(&str) -> String, usual: &Path) -> PathBuf {
+    let given = env("STATE_DIRECTORY");
+    if let Some(dir) = given.split(':').next().filter(|dir| !dir.is_empty()) {
+        return PathBuf::from(dir);
+    }
+    if can_write_to(usual) {
+        return usual.to_owned();
+    }
+    let (state, home) = (env("XDG_STATE_HOME"), env("HOME"));
+    let own = if state.is_empty() {
+        Path::new(&home).join(".local/state/hallow")
+    } else {
+        Path::new(&state).join("hallow")
+    };
+    if own.is_absolute() && can_write_to(&own) {
+        own
+    } else {
+        usual.to_owned()
+    }
+}
+
+/// Whether `dir` is a folder with write access, or can be made.
+#[cfg(unix)]
+fn can_write_to(dir: &Path) -> bool {
+    use rustix::fs::{Access, access};
+    let there = dir.ancestors().find(|dir| dir.exists());
+    there.is_some_and(|dir| access(dir, Access::WRITE_OK | Access::EXEC_OK).is_ok())
+}
+
+#[cfg(not(unix))]
+const fn can_write_to(_dir: &Path) -> bool {
+    true
+}
+
 /// Structured configuration loading and validation errors.
 #[derive(Debug, PartialEq, Eq)]
 pub enum ConfigError {
@@ -29,6 +75,8 @@ pub enum ConfigError {
     Io { path: String, message: String },
     /// Failed parsing TOML syntax or schema (including unknown fields).
     Parse(String),
+    /// A secret that the settings refer to cannot be read.
+    Secret(String),
     /// One or more semantic/safety invariants failed validation.
     Validation(Vec<String>),
 }
@@ -38,6 +86,7 @@ impl fmt::Display for ConfigError {
         match self {
             Self::Io { path, message } => write!(f, "failed to read config '{path}': {message}"),
             Self::Parse(msg) => write!(f, "invalid config TOML: {msg}"),
+            Self::Secret(msg) => f.write_str(msg),
             Self::Validation(errs) => {
                 writeln!(
                     f,
@@ -144,7 +193,7 @@ impl HumanDuration {
         self.0
     }
 
-    /// Parse human-readable duration strings (`ms`, `s`, `m`, `h`).
+    /// Parse human-readable duration strings (`ms`, `s`, `m`, `h`, `d`).
     ///
     /// # Errors
     /// Returns an error string if the input is empty, has an unknown unit, or overflows `u64`.
@@ -174,9 +223,14 @@ impl HumanDuration {
                     .checked_mul(3600)
                     .ok_or_else(|| format!("duration '{raw}' overflows u64"))?,
             ),
+            "d" => Duration::from_secs(
+                value
+                    .checked_mul(86_400)
+                    .ok_or_else(|| format!("duration '{raw}' overflows u64"))?,
+            ),
             other => {
                 return Err(format!(
-                    "invalid duration unit '{other}' in '{raw}' (expected ms, s, m, or h)"
+                    "invalid duration unit '{other}' in '{raw}' (expected ms, s, m, h, or d)"
                 ));
             }
         };
@@ -249,8 +303,10 @@ pub struct HallowConfig {
     pub search: SearchConfig,
     pub cardinality: CardinalityConfig,
     pub logs: LogsConfig,
+    pub log_types: crate::log_types::LogTypesConfig,
     pub cluster: ClusterConfig,
     pub pii: crate::pii::PiiConfig,
+    pub agents: crate::agents::AgentsConfig,
     pub lookups: crate::lookup::LookupsConfig,
     pub pipelines: crate::pipeline::PipelinesConfig,
     pub metric_transforms: crate::metric_transforms::MetricTransformsConfig,
@@ -258,6 +314,7 @@ pub struct HallowConfig {
     pub destinations: crate::destinations::DestinationsConfig,
     pub control_plane: crate::control::ControlPlaneConfig,
     pub io_uring: crate::io_uring_transport::IoUringConfig,
+    pub secrets: SecretsConfig,
 }
 
 /// Inbound server TLS / mutual TLS (mTLS) configuration (`[ingress.tls]`).
@@ -592,7 +649,8 @@ pub struct ColdTapConfig {
     pub enabled: bool,
     /// Destination URI: `file:///abs/path`, `s3://bucket[/prefix]`, `gs://bucket[/prefix]`, or `az://container[/prefix]`.
     pub destination: String,
-    /// Safe node identifier embedded in Parquet filenames to prevent multi-node collisions.
+    /// What the names of its files start with. Empty is the name of this machine, and another one has
+    /// to be different on each.
     pub node_id: String,
     /// Optional AWS region override for `s3://` destinations.
     pub region: String,
@@ -613,8 +671,12 @@ pub struct ColdTapConfig {
     /// retried automatically across outages and restarts. Strongly recommended when using
     /// `on_backpressure = "block"` with S3/GCS/Azure so outages do not stall all ingestion.
     pub spool_dir: String,
-    /// Disk cap for `spool_dir` (`64KiB..=256GiB`, default `1GiB`).
+    /// Disk cap for `spool_dir` (`64KiB..=256GiB`, default `1GiB`), and as much again for what waits
+    /// there to be stored.
     pub spool_max_bytes: ByteSize,
+    /// With a `spool_dir`, what comes in is written there first, so that a crash loses none of it:
+    /// `"relaxed"` (default; safe if Hallow crashes) or `"fsync"` (also if the machine does).
+    pub spool_sync_mode: String,
     /// Zstd compression level (`1..=22`, default `3`).
     pub zstd_level: i32,
     /// Maximum span rows buffered before flushing a Parquet file.
@@ -636,7 +698,7 @@ impl Default for ColdTapConfig {
         Self {
             enabled: false,
             destination: "file:///tmp/hallow-cold".to_owned(),
-            node_id: "hallow-0".to_owned(),
+            node_id: String::new(),
             region: String::new(),
             endpoint: String::new(),
             allow_http: false,
@@ -644,6 +706,7 @@ impl Default for ColdTapConfig {
             on_backpressure: "block".to_owned(),
             spool_dir: String::new(),
             spool_max_bytes: ByteSize::bytes(GIB),
+            spool_sync_mode: "relaxed".to_owned(),
             zstd_level: 3,
             max_rows: 65_536,
             max_bytes: ByteSize::bytes(32 * MIB),
@@ -652,6 +715,43 @@ impl Default for ColdTapConfig {
             max_queue_bytes: ByteSize::bytes(64 * MIB),
             max_retries: 5,
         }
+    }
+}
+
+impl ColdTapConfig {
+    /// Whether everything that comes in is stored, also after a crash or an outage.
+    pub fn keeps_all(&self) -> bool {
+        let drops = self.on_backpressure.trim().eq_ignore_ascii_case("drop");
+        self.enabled && !drops && !self.spool_dir.trim().is_empty()
+    }
+
+    /// Whether the archive file `name` is from this machine.
+    pub(crate) fn wrote(&self, name: &str) -> bool {
+        // (<node>.<run>-<ms>-<number>.parquet, without the run before 0.29)
+        let node = name.rsplitn(3, '-').nth(2).unwrap_or_default();
+        node.strip_prefix(self.node_id.trim())
+            .is_some_and(|run| run.is_empty() || (run.len() == 7 && run.starts_with('.')))
+    }
+}
+
+impl LogsConfig {
+    /// Settings that no longer do anything, in sentences.
+    pub(crate) fn warnings(&self) -> Vec<String> {
+        let mut out = Vec::new();
+        if self.enabled {
+            out.push(
+                "[logs] enabled = true does nothing since 0.29: all logs are sent. Set only_new = \
+                 true on a route in [[destinations.routes]] to send only new logs there."
+                    .to_owned(),
+            );
+        }
+        if self.passthrough_severity_min > 0 {
+            out.push(
+                "[logs] passthrough_severity_min does nothing since 0.29. Use always_send_severity."
+                    .to_owned(),
+            );
+        }
+        out
     }
 }
 
@@ -729,22 +829,28 @@ impl Default for CardinalityConfig {
     }
 }
 
-/// Fixed-memory SIMD Drain log-storm folder configuration (`[logs]`).
+/// How logs are sent, and which of them are new for a route with `only_new = true` (`[logs]`).
 #[derive(Debug, Clone, PartialEq, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct LogsConfig {
-    /// Send only the first of similar logs in each `fold_window` and then how many there were.
-    /// Off by default, since the logs that are folded away can differ in ids, numbers and causes.
+    /// Does nothing since 0.29. Set `only_new = true` on a route instead.
     pub enabled: bool,
-    /// Hard template table cap (LRU evicts oldest template on saturation — OOM-proof).
+    /// Logs with at least this OTLP severity are always new (`1..=24`, default `13`, which is
+    /// warnings and errors). `0` = the level does not matter.
+    pub always_send_severity: u8,
+    /// Logs are new again after none like them came for so long (`1s..=24h`, default `10m`).
+    pub quiet_after: HumanDuration,
+    /// So many patterns of logs are known at once. The one that did not come for the longest time
+    /// makes room for the next.
     pub max_templates: usize,
-    /// Sliding/tumbling fold window duration before emitting `hallow.dedup.count` summary.
+    /// Does nothing since 0.29.
     pub fold_window: HumanDuration,
-    /// Drain token similarity threshold (`0.1..=1.0`, default `0.5`).
+    /// This part of the words of two logs has to be the same before they can share a pattern
+    /// (`0.1..=1.0`, default `0.5`).
     pub similarity_threshold: f64,
-    /// Hard cap on template leaves per depth-4 prefix bucket (`4..=256`).
+    /// So many patterns may start with the same words (`4..=256`).
     pub max_children_per_node: usize,
-    /// Optional OTLP severity floor (`1..=24`, `0` = fold all while still forwarding 1st occurrence immediately).
+    /// Does nothing since 0.29. `always_send_severity` is for routes with `only_new = true`.
     pub passthrough_severity_min: u8,
     /// Max hot log records packed into one outbound OTLP `ExportLogsServiceRequest` batch.
     pub batch_max_records: usize,
@@ -757,6 +863,8 @@ impl Default for LogsConfig {
     fn default() -> Self {
         Self {
             enabled: false,
+            always_send_severity: 13,
+            quiet_after: HumanDuration::from_duration(Duration::from_mins(10)),
             max_templates: 4_096,
             fold_window: HumanDuration::from_duration(Duration::from_secs(5)),
             similarity_threshold: 0.5,
@@ -852,6 +960,27 @@ impl HallowConfig {
     pub fn from_toml_str(raw: &str) -> Result<Self, ConfigError> {
         let cfg: Self = toml::from_str(raw).map_err(|err| ConfigError::Parse(err.to_string()))?;
         cfg.validate()?;
+        Ok(cfg)
+    }
+
+    /// Parse the settings of this machine and read the secrets they refer to. `secrets` says where,
+    /// unless the settings have their own `[secrets]`. Nothing is validated yet.
+    ///
+    /// # Errors
+    /// Returns [`ConfigError`] on TOML syntax/schema, or when a secret cannot be read.
+    pub fn with_secrets(raw: &str, secrets: &SecretsConfig) -> Result<Self, ConfigError> {
+        let wrong = |e: toml::de::Error| ConfigError::Parse(e.to_string());
+        let mut cfg: Self = toml::from_str(raw).map_err(wrong)?;
+        let mut table: toml::Table = toml::from_str(raw).map_err(wrong)?;
+        let secrets = if table.contains_key("secrets") {
+            cfg.secrets.clone()
+        } else {
+            secrets.clone()
+        };
+        if fill_in(&mut table, &secrets).map_err(ConfigError::Secret)? {
+            cfg = table.try_into().map_err(wrong)?;
+        }
+        cfg.secrets = secrets;
         Ok(cfg)
     }
 
@@ -1281,6 +1410,47 @@ impl HallowConfig {
         }
     }
 
+    /// `[cold_tap]` with the name of this machine, if it has no other one.
+    pub(crate) fn archive(&self) -> ColdTapConfig {
+        let mut tap = self.cold_tap.clone();
+        if tap.node_id.trim().is_empty() {
+            tap.node_id = self.control_plane.worker_name();
+        }
+        tap
+    }
+
+    /// The severity from which logs are always new, if some destination only gets new ones.
+    pub(crate) fn only_new_from(&self) -> Option<u8> {
+        let asks = self.destinations.sends_only_new();
+        asks.then_some(self.logs.always_send_severity)
+    }
+
+    /// Settings that are fine but do less than they say, in sentences.
+    pub fn warnings(&self) -> Vec<String> {
+        let mut out = self.logs.warnings();
+        let ingress = &self.ingress;
+        let has_token = !ingress.admin_auth_token_env.trim().is_empty()
+            || !ingress.admin_auth_token.trim().is_empty();
+        // (a machine with a leader only answers to the leader then)
+        if !has_token && !self.control_plane.enabled && !ingress.admin_addr.ip().is_loopback() {
+            out.push(format!(
+                "Whoever reaches {} can read logs and change the settings. Set \
+                 ingress.admin_auth_token_env, or ingress.admin_addr = \"127.0.0.1:{}\".",
+                ingress.admin_addr,
+                ingress.admin_addr.port()
+            ));
+        }
+        if self.destinations.sends_only_new() && !self.cold_tap.keeps_all() {
+            out.push(
+                "A route has only_new = true, but all logs are sent there. Nothing is held back \
+                 until [cold_tap] keeps everything: with enabled = true, on_backpressure = \
+                 \"block\" and a spool_dir."
+                    .to_owned(),
+            );
+        }
+        out
+    }
+
     fn validate_search(&self, errors: &mut Vec<String>) {
         let s = &self.search;
         if !(1..=256).contains(&s.max_concurrent_requests) {
@@ -1317,7 +1487,7 @@ impl HallowConfig {
                 c.destination
             ));
         }
-        if !is_safe_node_id(&c.node_id) {
+        if !c.node_id.is_empty() && !is_safe_node_id(&c.node_id) {
             errors.push(format!(
                 "cold_tap.node_id ('{}') must be 1..=64 safe ASCII chars [A-Za-z0-9._-] without '..'",
                 c.node_id
@@ -1372,6 +1542,15 @@ impl HallowConfig {
             errors.push(format!(
                 "cold_tap.on_backpressure ('{}') must be 'block' or 'drop'",
                 c.on_backpressure
+            ));
+        }
+        if !matches!(
+            c.spool_sync_mode.trim().to_ascii_lowercase().as_str(),
+            "" | "relaxed" | "fsync"
+        ) {
+            errors.push(format!(
+                "cold_tap.spool_sync_mode ('{}') must be 'relaxed' or 'fsync'",
+                c.spool_sync_mode
             ));
         }
         let spool_b = c.spool_max_bytes.as_u64();
@@ -1441,6 +1620,18 @@ impl HallowConfig {
             errors.push(format!(
                 "logs.max_children_per_node ({}) must be within 4..=256",
                 l.max_children_per_node
+            ));
+        }
+        if l.always_send_severity > 24 {
+            errors.push(format!(
+                "logs.always_send_severity ({}) must be within 0..=24",
+                l.always_send_severity
+            ));
+        }
+        let quiet = l.quiet_after.as_duration();
+        if quiet < Duration::from_secs(1) || quiet > Duration::from_hours(24) {
+            errors.push(format!(
+                "logs.quiet_after ({quiet:?}) must be within 1s..=24h"
             ));
         }
         if l.passthrough_severity_min > 24 {
@@ -1530,12 +1721,18 @@ impl HallowConfig {
         {
             errors.push(format!("pii: {err}"));
         }
+        if let Err(err) = self.agents.check() {
+            errors.push(format!("agents.{err}"));
+        }
         if (self.pipelines.enabled
             || !self.pipelines.routes.is_empty()
             || !self.pipelines.pipelines.is_empty())
             && let Err(err) = crate::pipeline::PipelineEngine::compile(&self.pipelines)
         {
             errors.push(format!("pipelines: {err}"));
+        }
+        if let Err(err) = self.log_types.check() {
+            errors.push(format!("log_types.allow: {err}"));
         }
         if (self.metric_transforms.enabled || !self.metric_transforms.rules.is_empty())
             && let Err(err) = self.metric_transforms.validate()
@@ -1699,6 +1896,8 @@ impl HallowConfig {
         if s.files.enabled && s.files.paths.is_empty() {
             errors.push("sources.files.paths must be non-empty when enabled".to_owned());
         }
+        let paths = s.files.paths.iter().filter(|_| s.files.enabled);
+        errors.extend(paths.filter_map(|path| crate::sources::tail::pattern_error(path)));
         if let Err(err) = s.prometheus_scrape.validate() {
             errors.push(err);
         }
@@ -1745,12 +1944,7 @@ impl HallowConfig {
             if !names.insert(name.to_owned()) {
                 errors.push(format!("duplicate destination name '{name}'"));
             }
-            let allows_default_endpoint = matches!(
-                dest.kind,
-                crate::destinations::DestinationKind::CloudwatchLogs
-                    | crate::destinations::DestinationKind::GcpLogging
-            );
-            if !allows_default_endpoint
+            if !dest.kind.has_default_endpoint()
                 && dest.endpoint.trim().is_empty()
                 && dest.brokers.is_empty()
             {
@@ -1785,8 +1979,8 @@ impl HallowConfig {
                     dest.wal_sync_mode
                 ));
             }
-            if let Err(error) = dest.check_attributes_field() {
-                errors.push(error);
+            for checked in [dest.check_shape(), dest.check_tcp_congestion()] {
+                errors.extend(checked.err());
             }
             if dest.kind == crate::destinations::DestinationKind::Clickhouse
                 && !matches!(
@@ -1866,6 +2060,22 @@ impl HallowConfig {
                 Ok(_) => {}
             }
         }
+        let outputs: std::collections::HashSet<&str> = self
+            .pipelines
+            .routes
+            .iter()
+            .map(|r| r.output.trim())
+            .collect();
+        if d.asks_for_outputs() && outputs.len() > crate::pipeline::MAX_OUTPUTS {
+            errors.push(format!(
+                "destinations.routes with match_output work with up to {} different outputs of \
+                 [[pipelines.routes]], but there are {}",
+                crate::pipeline::MAX_OUTPUTS,
+                outputs.len()
+            ));
+        }
+        let off = d.destinations.iter().filter(|dest| !dest.enabled);
+        let off: std::collections::HashSet<&str> = off.map(|dest| dest.name.trim()).collect();
         for r in &d.routes {
             if !matches!(
                 r.match_signal.trim().to_ascii_lowercase().as_str(),
@@ -1886,7 +2096,7 @@ impl HallowConfig {
                 ));
             }
             for t in &r.targets {
-                if !names.contains(t.trim()) {
+                if !names.contains(t.trim()) && !off.contains(t.trim()) {
                     errors.push(format!(
                         "destinations.routes['{}'] references unknown destination '{t}'",
                         r.name
@@ -1931,7 +2141,7 @@ impl HallowConfig {
                     cp.worker_group
                 ));
             }
-            if !is_safe_node_id(&cp.worker_id) {
+            if !cp.worker_id.is_empty() && !is_safe_node_id(&cp.worker_id) {
                 errors.push(format!(
                     "control_plane.worker_id ('{}') must be 1..=64 safe ASCII chars [A-Za-z0-9._-]",
                     cp.worker_id
@@ -2104,6 +2314,63 @@ mod tests {
     use super::*;
     use std::path::PathBuf;
 
+    #[cfg(unix)]
+    #[test]
+    fn state_is_kept_where_this_user_may_write() {
+        let dir = std::env::temp_dir().join(format!("hallow-state-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        // Nobody, not even root, can make a folder inside a file.
+        std::fs::write(dir.join("file"), "").unwrap();
+        let (free, closed) = (dir.join("lib/hallow"), dir.join("file/hallow"));
+        let home = dir.join("home");
+        let found = |vars: &[(&str, &Path)], usual: &Path| {
+            let var = |name: &str| vars.iter().find(|(key, _)| *key == name);
+            let env =
+                |name: &str| var(name).map_or_else(String::new, |v| v.1.display().to_string());
+            find_state_dir(env, usual)
+        };
+        let systemd = Path::new("/run/a:/run/b");
+        let at_home = home.join(".local/state/hallow");
+        for (vars, usual, expected) in [
+            (
+                vec![("STATE_DIRECTORY", systemd)],
+                &free,
+                Path::new("/run/a"),
+            ),
+            (vec![("HOME", home.as_path())], &free, free.as_path()),
+            (vec![("HOME", home.as_path())], &closed, at_home.as_path()),
+            (
+                vec![("XDG_STATE_HOME", home.as_path())],
+                &closed,
+                &home.join("hallow"),
+            ),
+            (vec![("HOME", closed.as_path())], &closed, closed.as_path()),
+            (vec![], &closed, closed.as_path()),
+        ] {
+            assert_eq!(found(&vars, usual), expected, "{vars:?}");
+        }
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn a_machine_knows_its_own_archive_files() {
+        let mut cfg = HallowConfig::default();
+        cfg.control_plane.worker_id = "web-1".to_owned();
+        let tap = cfg.archive();
+        for (name, is_own) in [
+            ("web-1.0a1b2c-1798516877697-000001.parquet", true),
+            ("web-1-1798516877697-000001.parquet", true),
+            ("web-10.0a1b2c-1798516877697-000001.parquet", false),
+            ("web-1.example-1798516877697-000001.parquet", false),
+            ("old-web-1.0a1b2c-1798516877697-000001.parquet", false),
+            ("logs.parquet", false),
+        ] {
+            assert_eq!(tap.wrote(name), is_own, "{name}");
+        }
+        cfg.cold_tap.node_id = "edge".to_owned();
+        assert!(cfg.archive().wrote("edge.0a1b2c-1-000001.parquet"));
+    }
+
     #[test]
     fn default_config_is_valid() {
         let cfg = HallowConfig::default();
@@ -2161,7 +2428,12 @@ mod tests {
 
         assert!(HumanDuration::parse("").is_err());
         assert!(HumanDuration::parse("s").is_err());
-        assert!(HumanDuration::parse("10d").is_err());
+        assert_eq!(
+            HumanDuration::parse("7d").unwrap().as_duration(),
+            Duration::from_hours(7 * 24)
+        );
+        assert!(HumanDuration::parse("2w").is_err());
+        assert!(HumanDuration::parse("18446744073709551615d").is_err());
         assert!(HumanDuration::parse("999999999999999999999999s").is_err());
         assert!(HumanDuration::parse("18446744073709551615m").is_err());
         assert!(HumanDuration::parse("18446744073709551615h").is_err());

@@ -1,0 +1,275 @@
+{
+  "id": "eset-protect",
+  "upstream_repo": "DataDog/integrations-core",
+  "upstream_commit": "2627b93a14969f0006156d0c58514ed9950f6bb8",
+  "upstream_path": "eset_protect/assets/logs/eset-protect_tests.yaml",
+  "license": "BSD-3-Clause",
+  "tests": [
+    {
+      "sample": "{\n    \"severity\": \"Information\",\n    \"occured\": \"13-May-2025 09:51:12\",\n    \"source_uuid\": \"3144d5db-1bb7-4b4b-9393-b1eb601ec052\",\n    \"target\": \"Administrator\",\n    \"result\": \"Success\",\n    \"hostname\": \"win-eset\",\n    \"event_type\": \"Audit_Event\",\n    \"ipv4\": \"10.10.10.10\",\n    \"domain\": \"Native user\",\n    \"action\": \"Login attempt\",\n    \"detail\": \"Authenticating native user 'administrator'.\",\n    \"user\": \"\"\n  }",
+      "expected_custom": {
+        "action": "Login attempt",
+        "detail": "Authenticating native user 'administrator'.",
+        "domain": "Native user",
+        "event_type": "Audit_Event",
+        "hostname": "win-eset",
+        "ipv4": "10.10.10.10",
+        "occured": 1747129872000,
+        "result": "Success",
+        "severity": "Information",
+        "source_uuid": "3144d5db-1bb7-4b4b-9393-b1eb601ec052",
+        "status": "info",
+        "user": "",
+        "usr": {
+          "name": "Administrator"
+        }
+      },
+      "expected_message": "{\n  \"severity\" : \"Information\",\n  \"result\" : \"Success\",\n  \"hostname\" : \"win-eset\",\n  \"event_type\" : \"Audit_Event\",\n  \"ipv4\" : \"10.10.10.10\",\n  \"occured\" : \"13-May-2025 09:51:12\",\n  \"domain\" : \"Native user\",\n  \"action\" : \"Login attempt\",\n  \"source_uuid\" : \"3144d5db-1bb7-4b4b-9393-b1eb601ec052\",\n  \"detail\" : \"Authenticating native user 'administrator'.\",\n  \"user\" : \"\",\n  \"target\" : \"Administrator\"\n}",
+      "expected_status": "info",
+      "expected_service": "Audit_Event",
+      "expected_timestamp": 1747129872000,
+      "expected_tags": [
+        "source:LOGS_SOURCE"
+      ]
+    },
+    {
+      "sample": "{\n    \"severity\": \"Information\",\n    \"occured\": \"08-May-2025 11:30:20\",\n    \"source_uuid\": \"3144d5db-1bb7-4b4b-9393-b1eb601ec052\",\n    \"target\": \"488b9f4c-b100-4cc8-88d0-5a291da69b72\",\n    \"result\": \"Success\",\n    \"hostname\": \"win-eset\",\n    \"event_type\": \"Audit_Event\",\n    \"ipv4\": \"10.10.10.10\",\n    \"domain\": \"License\",\n    \"action\": \"Deactivate\",\n    \"detail\": \"Deactivating all active units for license '3BB-VD8-EKH' on computer 'desktop-20gupv6'.\",\n    \"user\": \"Administrator\"\n  }",
+      "expected_custom": {
+        "action": "Deactivate",
+        "computer_name": "desktop-20gupv6",
+        "detail": "Deactivating all active units for license '3BB-VD8-EKH' on computer 'desktop-20gupv6'.",
+        "domain": "License",
+        "event_type": "Audit_Event",
+        "hostname": "win-eset",
+        "ipv4": "10.10.10.10",
+        "license_name": "3BB-VD8-EKH",
+        "occured": 1746703820000,
+        "result": "Success",
+        "severity": "Information",
+        "source_uuid": "3144d5db-1bb7-4b4b-9393-b1eb601ec052",
+        "status": "info",
+        "target": "488b9f4c-b100-4cc8-88d0-5a291da69b72",
+        "usr": {
+          "name": "Administrator"
+        }
+      },
+      "expected_message": "{\n  \"severity\" : \"Information\",\n  \"result\" : \"Success\",\n  \"hostname\" : \"win-eset\",\n  \"event_type\" : \"Audit_Event\",\n  \"ipv4\" : \"10.10.10.10\",\n  \"occured\" : \"08-May-2025 11:30:20\",\n  \"domain\" : \"License\",\n  \"action\" : \"Deactivate\",\n  \"source_uuid\" : \"3144d5db-1bb7-4b4b-9393-b1eb601ec052\",\n  \"detail\" : \"Deactivating all active units for license '3BB-VD8-EKH' on computer 'desktop-20gupv6'.\",\n  \"user\" : \"Administrator\",\n  \"target\" : \"488b9f4c-b100-4cc8-88d0-5a291da69b72\"\n}",
+      "expected_status": "info",
+      "expected_service": "Audit_Event",
+      "expected_timestamp": 1746703820000,
+      "expected_tags": [
+        "source:LOGS_SOURCE"
+      ]
+    },
+    {
+      "sample": "{\n    \"severity\": \"Information\",\n    \"occured\": \"29-Apr-2025 09:14:13\",\n    \"source_uuid\": \"3144d5db-1bb7-4b4b-9393-b1eb601ec052\",\n    \"target\": \"24a76737-26e1-497d-beeb-e5d54668ac36\",\n    \"result\": \"Success\",\n    \"hostname\": \"win-eset\",\n    \"event_type\": \"Audit_Event\",\n    \"ipv4\": \"10.10.10.10\",\n    \"domain\": \"User group\",\n    \"action\": \"Delete\",\n    \"detail\": \"Removing user group 'Test G2' in group 'All groups\\\\Test G11'.\",\n    \"user\": \"Administrator\"\n  }",
+      "expected_custom": {
+        "action": "Delete",
+        "detail": "Removing user group 'Test G2' in group 'All groups\\Test G11'.",
+        "domain": "User group",
+        "event_type": "Audit_Event",
+        "hostname": "win-eset",
+        "ipv4": "10.10.10.10",
+        "object_name": "Test G2",
+        "occured": 1745918053000,
+        "result": "Success",
+        "severity": "Information",
+        "source_uuid": "3144d5db-1bb7-4b4b-9393-b1eb601ec052",
+        "status": "info",
+        "target": "24a76737-26e1-497d-beeb-e5d54668ac36",
+        "usr": {
+          "name": "Administrator"
+        }
+      },
+      "expected_message": "{\n  \"severity\" : \"Information\",\n  \"result\" : \"Success\",\n  \"hostname\" : \"win-eset\",\n  \"event_type\" : \"Audit_Event\",\n  \"ipv4\" : \"10.10.10.10\",\n  \"occured\" : \"29-Apr-2025 09:14:13\",\n  \"domain\" : \"User group\",\n  \"action\" : \"Delete\",\n  \"source_uuid\" : \"3144d5db-1bb7-4b4b-9393-b1eb601ec052\",\n  \"detail\" : \"Removing user group 'Test G2' in group 'All groups\\\\Test G11'.\",\n  \"user\" : \"Administrator\",\n  \"target\" : \"24a76737-26e1-497d-beeb-e5d54668ac36\"\n}",
+      "expected_status": "info",
+      "expected_service": "Audit_Event",
+      "expected_timestamp": 1745918053000,
+      "expected_tags": [
+        "source:LOGS_SOURCE"
+      ]
+    },
+    {
+      "sample": "{\n    \"severity\": \"Information\",\n    \"occured\": \"07-May-2025 07:40:59\",\n    \"source_uuid\": \"3144d5db-1bb7-4b4b-9393-b1eb601ec052\",\n    \"target\": \"Datadog\",\n    \"result\": \"Success\",\n    \"hostname\": \"win-eset\",\n    \"event_type\": \"Audit_Event\",\n    \"ipv4\": \"10.10.10.10\",\n    \"domain\": \"Native user\",\n    \"action\": \"Create\",\n    \"detail\": \"Creating native user 'Datadog'.\",\n    \"user\": \"Administrator\"\n  }",
+      "expected_custom": {
+        "action": "Create",
+        "detail": "Creating native user 'Datadog'.",
+        "domain": "Native user",
+        "event_type": "Audit_Event",
+        "hostname": "win-eset",
+        "ipv4": "10.10.10.10",
+        "object_name": "Datadog",
+        "occured": 1746603659000,
+        "result": "Success",
+        "severity": "Information",
+        "source_uuid": "3144d5db-1bb7-4b4b-9393-b1eb601ec052",
+        "status": "info",
+        "target": "Datadog",
+        "usr": {
+          "name": "Administrator"
+        }
+      },
+      "expected_message": "{\n  \"severity\" : \"Information\",\n  \"result\" : \"Success\",\n  \"hostname\" : \"win-eset\",\n  \"event_type\" : \"Audit_Event\",\n  \"ipv4\" : \"10.10.10.10\",\n  \"occured\" : \"07-May-2025 07:40:59\",\n  \"domain\" : \"Native user\",\n  \"action\" : \"Create\",\n  \"source_uuid\" : \"3144d5db-1bb7-4b4b-9393-b1eb601ec052\",\n  \"detail\" : \"Creating native user 'Datadog'.\",\n  \"user\" : \"Administrator\",\n  \"target\" : \"Datadog\"\n}",
+      "expected_status": "info",
+      "expected_service": "Audit_Event",
+      "expected_timestamp": 1746603659000,
+      "expected_tags": [
+        "source:LOGS_SOURCE"
+      ]
+    },
+    {
+      "sample": "{\n    \"severity\": \"Warning\",\n    \"target_address\": \"10.10.10.10\",\n    \"group_name\": \"All/Lost & found\",\n    \"inbound\": true,\n    \"occured\": \"13-May-2025 11:58:27\",\n    \"aggregate_count\": 6,\n    \"group_desription\": \"Lost & found static group\",\n    \"source_uuid\": \"a0e906b8-4214-41ab-8d41-4c52dc4ade8f\",\n    \"hostname\": \"win-eset\",\n    \"protocol\": \"ARP\",\n    \"event_type\": \"FirewallAggregated_Event\",\n    \"target_address_type\": \"IPv4\",\n    \"threat_name\": \"ARP/CachePoisoningAttack\",\n    \"ipv4\": \"10.10.10.10\",\n    \"source_address_type\": \"IPv4\",\n    \"source_address\": \"10.10.10.10\",\n    \"handled\": true,\n    \"os_name\": \"Microsoft Windows Server 2022 Standard Evaluation\",\n    \"action\": \"Blocked\",\n    \"event\": \"ARP Cache Poisoning attack\"\n  }",
+      "expected_custom": {
+        "action": "Blocked",
+        "aggregate_count": 6,
+        "event_type": "FirewallAggregated_Event",
+        "evt": {
+          "name": "ARP Cache Poisoning attack"
+        },
+        "group_desription": "Lost & found static group",
+        "group_name": "All/Lost & found",
+        "handled": true,
+        "hostname": "win-eset",
+        "inbound": true,
+        "ipv4": "10.10.10.10",
+        "network": {
+          "client": {
+            "geoip": {},
+            "ip": "10.10.10.10"
+          },
+          "destination": {
+            "geoip": {},
+            "ip": "10.10.10.10"
+          }
+        },
+        "occured": 1747137507000,
+        "os": {
+          "name": "Microsoft Windows Server 2022 Standard Evaluation"
+        },
+        "protocol": "ARP",
+        "severity": "Warning",
+        "source_address_type": "IPv4",
+        "source_uuid": "a0e906b8-4214-41ab-8d41-4c52dc4ade8f",
+        "status": "warning",
+        "target_address_type": "IPv4",
+        "threat_name": "ARP/CachePoisoningAttack"
+      },
+      "expected_message": "{\n  \"severity\" : \"Warning\",\n  \"target_address\" : \"10.10.10.10\",\n  \"group_name\" : \"All/Lost & found\",\n  \"inbound\" : true,\n  \"occured\" : \"13-May-2025 11:58:27\",\n  \"aggregate_count\" : 6,\n  \"group_desription\" : \"Lost & found static group\",\n  \"source_uuid\" : \"a0e906b8-4214-41ab-8d41-4c52dc4ade8f\",\n  \"hostname\" : \"win-eset\",\n  \"protocol\" : \"ARP\",\n  \"event_type\" : \"FirewallAggregated_Event\",\n  \"target_address_type\" : \"IPv4\",\n  \"threat_name\" : \"ARP/CachePoisoningAttack\",\n  \"ipv4\" : \"10.10.10.10\",\n  \"source_address_type\" : \"IPv4\",\n  \"source_address\" : \"10.10.10.10\",\n  \"handled\" : true,\n  \"os_name\" : \"Microsoft Windows Server 2022 Standard Evaluation\",\n  \"action\" : \"Blocked\",\n  \"event\" : \"ARP Cache Poisoning attack\"\n}",
+      "expected_status": "warn",
+      "expected_service": "FirewallAggregated_Event",
+      "expected_timestamp": 1747137507000,
+      "expected_tags": [
+        "source:LOGS_SOURCE"
+      ]
+    },
+    {
+      "sample": "{\n    \"severity\": \"Warning\",\n    \"target_address\": \"10.10.10.10\",\n    \"group_name\": \"All/Companies/Test/Test New Static Group\",\n    \"occured\": \"12-May-2025 06:18:57\",\n    \"processname\": \"C:\\\\Program Files (x86)\\\\Microsoft\\\\Edge\\\\Application\\\\msedge.exe\",\n    \"group_desription\": \"Test New Static Group\",\n    \"action_taken\": \"Blocked URL\",\n    \"source_uuid\": \"f1641561-3aa1-46bd-8292-e490c90badca\",\n    \"rule_id\": \"Blocked by Anti-Phishing blacklist\",\n    \"scanner_id\": \"HTTP filter\",\n    \"hostname\": \"assettag-eid\",\n    \"event_type\": \"FilteredWebsites_Event\",\n    \"target_address_type\": \"IPv4\",\n    \"ipv4\": \"10.10.10.10\",\n    \"handled\": true,\n    \"object_uri\": \"https://www.atc-secure.com\",\n    \"os_name\": \"Microsoft Windows 11 Pro\",\n    \"event\": \"An attempt to connect to URL\",\n    \"hash\": \"F3B15DBF7DABB37266B13CB67EC36EA819EBD0AD\",\n    \"username\": \"CLW-933-WIN\\\\Test\"\n  }",
+      "expected_custom": {
+        "action_taken": "Blocked URL",
+        "event_type": "FilteredWebsites_Event",
+        "evt": {
+          "name": "An attempt to connect to URL"
+        },
+        "group_desription": "Test New Static Group",
+        "group_name": "All/Companies/Test/Test New Static Group",
+        "handled": true,
+        "hash": "F3B15DBF7DABB37266B13CB67EC36EA819EBD0AD",
+        "hostname": "assettag-eid",
+        "ipv4": "10.10.10.10",
+        "network": {
+          "destination": {
+            "geoip": {},
+            "ip": "10.10.10.10"
+          }
+        },
+        "object_uri": "https://www.atc-secure.com",
+        "occured": 1747030737000,
+        "os": {
+          "name": "Microsoft Windows 11 Pro"
+        },
+        "processname": "C:\\Program Files (x86)\\Microsoft\\Edge\\Application\\msedge.exe",
+        "rule_id": "Blocked by Anti-Phishing blacklist",
+        "scanner_id": "HTTP filter",
+        "severity": "Warning",
+        "source_uuid": "f1641561-3aa1-46bd-8292-e490c90badca",
+        "status": "warning",
+        "target_address_type": "IPv4",
+        "usr": {
+          "name": "CLW-933-WIN\\Test"
+        }
+      },
+      "expected_message": "{\n  \"severity\" : \"Warning\",\n  \"target_address\" : \"10.10.10.10\",\n  \"group_name\" : \"All/Companies/Test/Test New Static Group\",\n  \"occured\" : \"12-May-2025 06:18:57\",\n  \"processname\" : \"C:\\\\Program Files (x86)\\\\Microsoft\\\\Edge\\\\Application\\\\msedge.exe\",\n  \"group_desription\" : \"Test New Static Group\",\n  \"action_taken\" : \"Blocked URL\",\n  \"source_uuid\" : \"f1641561-3aa1-46bd-8292-e490c90badca\",\n  \"rule_id\" : \"Blocked by Anti-Phishing blacklist\",\n  \"scanner_id\" : \"HTTP filter\",\n  \"hostname\" : \"assettag-eid\",\n  \"event_type\" : \"FilteredWebsites_Event\",\n  \"target_address_type\" : \"IPv4\",\n  \"ipv4\" : \"10.10.10.10\",\n  \"handled\" : true,\n  \"object_uri\" : \"https://www.atc-secure.com\",\n  \"os_name\" : \"Microsoft Windows 11 Pro\",\n  \"event\" : \"An attempt to connect to URL\",\n  \"hash\" : \"F3B15DBF7DABB37266B13CB67EC36EA819EBD0AD\",\n  \"username\" : \"CLW-933-WIN\\\\Test\"\n}",
+      "expected_status": "warn",
+      "expected_service": "FilteredWebsites_Event",
+      "expected_timestamp": 1747030737000,
+      "expected_tags": [
+        "source:LOGS_SOURCE"
+      ]
+    },
+    {
+      "sample": "{\n    \"firstseen\": \"23-Dec-2023 22:19:54\",\n    \"scanner_id\": \"Real-time file system protection\",\n    \"hostname\": \"assettag-eid\",\n    \"event_type\": \"Threat_Event\",\n    \"ipv4\": \"10.10.10.10\",\n    \"threat_handled\": false,\n    \"need_restart\": false,\n    \"threat_type\": \"Potentially unsafe application\",\n    \"severity\": \"Critical\",\n    \"circumstances\": \"Event occurred during an attempt to access the file.\",\n    \"group_name\": \"All/Companies/Test/Test New Static Group\",\n    \"object_type\": \"File\",\n    \"occured\": \"12-May-2025 07:26:20\",\n    \"processname\": \"C:\\\\Windows\\\\System32\\\\SearchProtocolHost.exe\",\n    \"group_desription\": \"Test New Static Group\",\n    \"action_taken\": \"Retained\",\n    \"source_uuid\": \"f1641561-3aa1-46bd-8292-e490c90badca\",\n    \"threat_name\": \"MSIL/BadJoke.Agent.AP\",\n    \"object_uri\": \"file:///C:/Users/Test/Downloads/The-MALWARE-Repo-master/The-MALWARE-Repo-master/Joke/YouAreAnIdiot/EXEVersion/YouAreAnIdiot.exe\",\n    \"os_name\": \"Microsoft Windows 11 Pro\",\n    \"scan_id\": \"virlog.dat\",\n    \"engine_version\": \"31164 (20250508)\",\n    \"hash\": \"E7DCD6C23C72209EE5AA0890372DE1CE52045815\",\n    \"username\": \"NT AUTHORITY\\\\SYSTEM\"\n  }",
+      "expected_custom": {
+        "action_taken": "Retained",
+        "circumstances": "Event occurred during an attempt to access the file.",
+        "engine_version": "31164 (20250508)",
+        "event_type": "Threat_Event",
+        "firstseen": "23-Dec-2023 22:19:54",
+        "group_desription": "Test New Static Group",
+        "group_name": "All/Companies/Test/Test New Static Group",
+        "hash": "E7DCD6C23C72209EE5AA0890372DE1CE52045815",
+        "hostname": "assettag-eid",
+        "ipv4": "10.10.10.10",
+        "need_restart": false,
+        "object_type": "File",
+        "object_uri": "file:///C:/Users/Test/Downloads/The-MALWARE-Repo-master/The-MALWARE-Repo-master/Joke/YouAreAnIdiot/EXEVersion/YouAreAnIdiot.exe",
+        "occured": 1747034780000,
+        "os": {
+          "name": "Microsoft Windows 11 Pro"
+        },
+        "processname": "C:\\Windows\\System32\\SearchProtocolHost.exe",
+        "scan_id": "virlog.dat",
+        "scanner_id": "Real-time file system protection",
+        "severity": "Critical",
+        "source_uuid": "f1641561-3aa1-46bd-8292-e490c90badca",
+        "status": "critical",
+        "threat_handled": false,
+        "threat_name": "MSIL/BadJoke.Agent.AP",
+        "threat_type": "Potentially unsafe application",
+        "usr": {
+          "name": "NT AUTHORITY\\SYSTEM"
+        }
+      },
+      "expected_message": "{\n  \"severity\" : \"Critical\",\n  \"circumstances\" : \"Event occurred during an attempt to access the file.\",\n  \"group_name\" : \"All/Companies/Test/Test New Static Group\",\n  \"object_type\" : \"File\",\n  \"occured\" : \"12-May-2025 07:26:20\",\n  \"processname\" : \"C:\\\\Windows\\\\System32\\\\SearchProtocolHost.exe\",\n  \"group_desription\" : \"Test New Static Group\",\n  \"action_taken\" : \"Retained\",\n  \"source_uuid\" : \"f1641561-3aa1-46bd-8292-e490c90badca\",\n  \"firstseen\" : \"23-Dec-2023 22:19:54\",\n  \"scanner_id\" : \"Real-time file system protection\",\n  \"hostname\" : \"assettag-eid\",\n  \"event_type\" : \"Threat_Event\",\n  \"threat_name\" : \"MSIL/BadJoke.Agent.AP\",\n  \"ipv4\" : \"10.10.10.10\",\n  \"threat_handled\" : false,\n  \"object_uri\" : \"file:///C:/Users/Test/Downloads/The-MALWARE-Repo-master/The-MALWARE-Repo-master/Joke/YouAreAnIdiot/EXEVersion/YouAreAnIdiot.exe\",\n  \"need_restart\" : false,\n  \"threat_type\" : \"Potentially unsafe application\",\n  \"os_name\" : \"Microsoft Windows 11 Pro\",\n  \"scan_id\" : \"virlog.dat\",\n  \"engine_version\" : \"31164 (20250508)\",\n  \"hash\" : \"E7DCD6C23C72209EE5AA0890372DE1CE52045815\",\n  \"username\" : \"NT AUTHORITY\\\\SYSTEM\"\n}",
+      "expected_status": "critical",
+      "expected_service": "Threat_Event",
+      "expected_timestamp": 1747034780000,
+      "expected_tags": [
+        "source:LOGS_SOURCE"
+      ]
+    },
+    {
+      "sample": "{\n  \"severity\": \"Error\",\n  \"result\": \"Access denied\",\n  \"hostname\": \"win-eset\",\n  \"event_type\": \"Audit_Event\",\n  \"ipv4\": \"10.10.10.10\",\n  \"occured\": \"21-May-2025 12:19:42\",\n  \"domain\": \"Native user\",\n  \"action\": \"Login attempt\",\n  \"source_uuid\": \"3144d5db-1bb7-4b4b-9393-b1eb601ec052\",\n  \"detail\": \"Authenticating native user 'test-user'.\",\n  \"user\": \"\"\n}",
+      "expected_custom": {
+        "action": "Login attempt",
+        "detail": "Authenticating native user 'test-user'.",
+        "domain": "Native user",
+        "event_type": "Audit_Event",
+        "hostname": "win-eset",
+        "ipv4": "10.10.10.10",
+        "occured": 1747829982000,
+        "result": "Access denied",
+        "severity": "Error",
+        "source_uuid": "3144d5db-1bb7-4b4b-9393-b1eb601ec052",
+        "status": "error",
+        "user": ""
+      },
+      "expected_message": "{\n  \"severity\" : \"Error\",\n  \"result\" : \"Access denied\",\n  \"hostname\" : \"win-eset\",\n  \"event_type\" : \"Audit_Event\",\n  \"ipv4\" : \"10.10.10.10\",\n  \"occured\" : \"21-May-2025 12:19:42\",\n  \"domain\" : \"Native user\",\n  \"action\" : \"Login attempt\",\n  \"source_uuid\" : \"3144d5db-1bb7-4b4b-9393-b1eb601ec052\",\n  \"detail\" : \"Authenticating native user 'test-user'.\",\n  \"user\" : \"\"\n}",
+      "expected_status": "error",
+      "expected_service": "Audit_Event",
+      "expected_timestamp": 1747829982000,
+      "expected_tags": [
+        "source:LOGS_SOURCE"
+      ]
+    }
+  ]
+}

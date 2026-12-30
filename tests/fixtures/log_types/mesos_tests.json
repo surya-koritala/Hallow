@@ -1,0 +1,79 @@
+{
+  "id": "mesos",
+  "upstream_repo": "DataDog/integrations-core",
+  "upstream_commit": "2627b93a14969f0006156d0c58514ed9950f6bb8",
+  "upstream_path": "mesos_slave/assets/logs/mesos_tests.yaml",
+  "license": "BSD-3-Clause",
+  "tests": [
+    {
+      "sample": "I0301 14:47:46.959683 89194 group.cpp:831] Syncing group operations: queue size (joins, cancels, datas) = (0, 0, 0)",
+      "expected_custom": {
+        "level": "I",
+        "line": 831,
+        "logger": {
+          "name": "group.cpp"
+        },
+        "pid": 89194,
+        "timestamp": 36686866959
+      },
+      "expected_message": "Syncing group operations: queue size (joins, cancels, datas) = (0, 0, 0)",
+      "expected_status": "info",
+      "expected_service": null,
+      "expected_timestamp": 36686866959,
+      "expected_tags": [
+        "source:LOGS_SOURCE"
+      ]
+    },
+    {
+      "sample": "I0301 09:51:43.015770    16 detector.cpp:152] Detected a new leader: (id='0')",
+      "expected_custom": {
+        "level": "I",
+        "line": 152,
+        "logger": {
+          "name": "detector.cpp"
+        },
+        "pid": 16,
+        "timestamp": 36669103015
+      },
+      "expected_message": "Detected a new leader: (id='0')",
+      "expected_status": "info",
+      "expected_service": null,
+      "expected_timestamp": 36669103015,
+      "expected_tags": [
+        "source:LOGS_SOURCE"
+      ]
+    },
+    {
+      "sample": "I0301 09:55:21.503362    15 http.cpp:391] HTTP GET for /master/roles.json from 172.28.0.1:59406 with User-Agent='Datadog Agent/7.27.0'",
+      "expected_custom": {
+        "http": {
+          "method": "GET",
+          "url": "/master/roles.json",
+          "url_details": {
+            "path": "/master/roles.json"
+          }
+        },
+        "level": "I",
+        "line": 391,
+        "logger": {
+          "name": "http.cpp"
+        },
+        "network": {
+          "client": {
+            "ip": "172.28.0.1",
+            "port": 59406
+          }
+        },
+        "pid": 15,
+        "timestamp": 36669321503
+      },
+      "expected_message": "I0301 09:55:21.503362    15 http.cpp:391] HTTP GET for /master/roles.json from 172.28.0.1:59406 with User-Agent='Datadog Agent/7.27.0'",
+      "expected_status": "info",
+      "expected_service": null,
+      "expected_timestamp": 36669321503,
+      "expected_tags": [
+        "source:LOGS_SOURCE"
+      ]
+    }
+  ]
+}

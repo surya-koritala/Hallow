@@ -1,0 +1,907 @@
+{
+  "id": "bluecat-integrity",
+  "upstream_repo": "DataDog/integrations-core",
+  "upstream_commit": "2627b93a14969f0006156d0c58514ed9950f6bb8",
+  "upstream_path": "bluecat_integrity/assets/logs/bluecat-integrity_tests.yaml",
+  "license": "BSD-3-Clause",
+  "tests": [
+    {
+      "sample": "{\n  \"sourceId\" : \"4201fad9-b30e-1dc5-0833-123456789123\",\n  \"sourcePort\" : 57895,\n  \"schemaVersion\" : \"1.0\",\n  \"sourceAddress\" : \"10.10.10.10\",\n  \"responsePort\" : 53,\n  \"socketFamily\" : \"INET\",\n  \"source_type\" : \"dnstap\",\n  \"serverId\" : \"bdds2\",\n  \"socketProtocol\" : \"UDP\",\n  \"messageType\" : \"ClientQuery\",\n  \"payloadType\" : \"dnstap\",\n  \"responseAddress\" : \"10.1.1.1\",\n  \"messageTypeId\" : 5,\n  \"requestData\" : {\n    \"rcodeName\" : \"NoError\",\n    \"question\" : [ {\n      \"domainName\" : \"C-Lab-24.contoso.local.\",\n      \"questionTypeId\" : 6,\n      \"class\" : \"IN\",\n      \"questionType\" : \"SOA\"\n    } ],\n    \"header\" : {\n      \"aa\" : false,\n      \"cd\" : false,\n      \"qr\" : 0,\n      \"ad\" : false,\n      \"nsCount\" : 0,\n      \"rcode\" : 0,\n      \"opcode\" : 0,\n      \"ra\" : false,\n      \"tc\" : false,\n      \"rd\" : true,\n      \"qdCount\" : 1,\n      \"anCount\" : 0,\n      \"arCount\" : 0,\n      \"id\" : 19267\n    },\n    \"time\" : 1772082903782342100,\n    \"fullRcode\" : 0\n  },\n  \"key\" : \"3f87546e-54ad-4022-9dbc-123456789123\",\n  \"timestamp\" : \"2026-02-26T05:15:04.884701163Z\"\n}",
+      "expected_custom": {
+        "dns": {
+          "flags": {
+            "rcode": "NoError"
+          }
+        },
+        "key": "3f87546e-54ad-4022-9dbc-123456789123",
+        "messageType": "ClientQuery",
+        "messageTypeId": 5,
+        "network": {
+          "client": {
+            "geoip": {},
+            "ip": "10.10.10.10",
+            "port": 57895
+          },
+          "destination": {
+            "geoip": {},
+            "ip": "10.1.1.1",
+            "port": 53
+          }
+        },
+        "ocsf": {
+          "activity_id": 1,
+          "activity_name": "Query",
+          "category_name": "Network Activity",
+          "category_uid": 4,
+          "class_name": "DNS Activity",
+          "class_uid": 4003,
+          "dst_endpoint": {
+            "ip": "10.1.1.1",
+            "name": "bdds2",
+            "port": 53,
+            "uid": "4201fad9-b30e-1dc5-0833-123456789123"
+          },
+          "metadata": {
+            "event_code": "ClientQuery",
+            "log_name": "dnstap",
+            "log_version": "1.0",
+            "original_time": "2026-02-26T05:15:04.884701163Z",
+            "product": {
+              "name": "BlueCat Integrity",
+              "vendor_name": "BlueCat"
+            },
+            "uid": "3f87546e-54ad-4022-9dbc-123456789123",
+            "version": "1.5.0"
+          },
+          "query": {
+            "class": "IN",
+            "hostname": "C-Lab-24.contoso.local.",
+            "opcode": "Query",
+            "opcode_id": 0,
+            "type": "SOA"
+          },
+          "rcode": "NoError",
+          "rcode_id": 0,
+          "severity": "Informational",
+          "severity_id": 1,
+          "src_endpoint": {
+            "ip": "10.10.10.10",
+            "port": 57895,
+            "uid": "10.10.10.10"
+          },
+          "time": 1772082904884
+        },
+        "payloadType": "dnstap",
+        "requestData": {
+          "fullRcode": 0,
+          "header": {
+            "aa": false,
+            "ad": false,
+            "anCount": 0,
+            "arCount": 0,
+            "cd": false,
+            "id": 19267,
+            "nsCount": 0,
+            "opcode": 0,
+            "qdCount": 1,
+            "qr": 0,
+            "ra": false,
+            "rcode": 0,
+            "rd": true,
+            "tc": false
+          },
+          "question": [
+            {
+              "class": "IN",
+              "domainName": "C-Lab-24.contoso.local.",
+              "questionType": "SOA",
+              "questionTypeId": 6
+            }
+          ],
+          "rcodeName": "NoError",
+          "time": 1772082903782342100
+        },
+        "request_op_code_value": "Query",
+        "responseAddress": "10.1.1.1",
+        "responsePort": 53,
+        "schemaVersion": "1.0",
+        "serverId": "bdds2",
+        "socketFamily": "INET",
+        "socketProtocol": "UDP",
+        "sourceAddress": "10.10.10.10",
+        "sourceId": "4201fad9-b30e-1dc5-0833-123456789123",
+        "sourcePort": 57895,
+        "source_type": "dnstap",
+        "timestamp": "2026-02-26T05:15:04.884701163Z"
+      },
+      "expected_message": "{\n  \"sourceId\" : \"4201fad9-b30e-1dc5-0833-123456789123\",\n  \"sourcePort\" : 57895,\n  \"schemaVersion\" : \"1.0\",\n  \"sourceAddress\" : \"10.10.10.10\",\n  \"responsePort\" : 53,\n  \"socketFamily\" : \"INET\",\n  \"source_type\" : \"dnstap\",\n  \"serverId\" : \"bdds2\",\n  \"socketProtocol\" : \"UDP\",\n  \"messageType\" : \"ClientQuery\",\n  \"payloadType\" : \"dnstap\",\n  \"responseAddress\" : \"10.1.1.1\",\n  \"messageTypeId\" : 5,\n  \"requestData\" : {\n    \"rcodeName\" : \"NoError\",\n    \"question\" : [ {\n      \"domainName\" : \"C-Lab-24.contoso.local.\",\n      \"questionTypeId\" : 6,\n      \"class\" : \"IN\",\n      \"questionType\" : \"SOA\"\n    } ],\n    \"header\" : {\n      \"aa\" : false,\n      \"cd\" : false,\n      \"qr\" : 0,\n      \"ad\" : false,\n      \"nsCount\" : 0,\n      \"rcode\" : 0,\n      \"opcode\" : 0,\n      \"ra\" : false,\n      \"tc\" : false,\n      \"rd\" : true,\n      \"qdCount\" : 1,\n      \"anCount\" : 0,\n      \"arCount\" : 0,\n      \"id\" : 19267\n    },\n    \"time\" : 1772082903782342100,\n    \"fullRcode\" : 0\n  },\n  \"key\" : \"3f87546e-54ad-4022-9dbc-123456789123\",\n  \"timestamp\" : \"2026-02-26T05:15:04.884701163Z\"\n}",
+      "expected_status": null,
+      "expected_service": null,
+      "expected_timestamp": 1772082904884,
+      "expected_tags": [
+        "source:LOGS_SOURCE"
+      ]
+    },
+    {
+      "sample": "{\n  \"sourceId\" : \"42014a36-eed1-b7bd-5786-123456789123\",\n  \"sourcePort\" : 39927,\n  \"schemaVersion\" : \"1.0\",\n  \"sourceAddress\" : \"10.10.10.10\",\n  \"responsePort\" : 53,\n  \"socketFamily\" : \"INET\",\n  \"responseData\" : {\n    \"rcodeName\" : \"Refused\",\n    \"question\" : [ {\n      \"domainName\" : \"google.com\",\n      \"questionTypeId\" : 1,\n      \"class\" : \"IN\",\n      \"questionType\" : \"A\"\n    } ],\n    \"header\" : {\n      \"aa\" : false,\n      \"cd\" : false,\n      \"qr\" : 1,\n      \"ad\" : false,\n      \"nsCount\" : 0,\n      \"rcode\" : 5,\n      \"opcode\" : 0,\n      \"ra\" : false,\n      \"tc\" : false,\n      \"rd\" : true,\n      \"qdCount\" : 1,\n      \"anCount\" : 0,\n      \"arCount\" : 0,\n      \"id\" : 45402\n    },\n    \"time\" : 1771522139229097200,\n    \"fullRcode\" : 5\n  },\n  \"source_type\" : \"dnstap\",\n  \"serverId\" : \"bdds1\",\n  \"socketProtocol\" : \"UDP\",\n  \"messageType\" : \"ClientResponse\",\n  \"payloadType\" : \"dnstap\",\n  \"responseAddress\" : \"10.1.1.1\",\n  \"messageTypeId\" : 6,\n  \"key\" : \"2683dd13-0065-4985-b1a0-123456789123\",\n  \"timestamp\" : \"2026-02-19T17:29:00.526674843Z\"\n}",
+      "expected_custom": {
+        "dns": {
+          "flags": {
+            "rcode": "Refused"
+          }
+        },
+        "key": "2683dd13-0065-4985-b1a0-123456789123",
+        "messageType": "ClientResponse",
+        "messageTypeId": 6,
+        "network": {
+          "client": {
+            "geoip": {},
+            "ip": "10.10.10.10",
+            "port": 39927
+          },
+          "destination": {
+            "geoip": {},
+            "ip": "10.1.1.1",
+            "port": 53
+          }
+        },
+        "ocsf": {
+          "activity_id": 2,
+          "activity_name": "Response",
+          "category_name": "Network Activity",
+          "category_uid": 4,
+          "class_name": "DNS Activity",
+          "class_uid": 4003,
+          "dst_endpoint": {
+            "ip": "10.1.1.1",
+            "name": "bdds1",
+            "port": 53,
+            "uid": "42014a36-eed1-b7bd-5786-123456789123"
+          },
+          "metadata": {
+            "event_code": "ClientResponse",
+            "log_name": "dnstap",
+            "log_version": "1.0",
+            "original_time": "2026-02-19T17:29:00.526674843Z",
+            "product": {
+              "name": "BlueCat Integrity",
+              "vendor_name": "BlueCat"
+            },
+            "uid": "2683dd13-0065-4985-b1a0-123456789123",
+            "version": "1.5.0"
+          },
+          "query": {
+            "class": "IN",
+            "hostname": "google.com",
+            "opcode": "Query",
+            "opcode_id": 0,
+            "type": "A"
+          },
+          "rcode": "Refused",
+          "rcode_id": 5,
+          "severity": "Informational",
+          "severity_id": 1,
+          "src_endpoint": {
+            "ip": "10.10.10.10",
+            "port": 39927,
+            "uid": "10.10.10.10"
+          },
+          "time": 1771522140526
+        },
+        "payloadType": "dnstap",
+        "responseAddress": "10.1.1.1",
+        "responseData": {
+          "fullRcode": 5,
+          "header": {
+            "aa": false,
+            "ad": false,
+            "anCount": 0,
+            "arCount": 0,
+            "cd": false,
+            "id": 45402,
+            "nsCount": 0,
+            "opcode": 0,
+            "qdCount": 1,
+            "qr": 1,
+            "ra": false,
+            "rcode": 5,
+            "rd": true,
+            "tc": false
+          },
+          "question": [
+            {
+              "class": "IN",
+              "domainName": "google.com",
+              "questionType": "A",
+              "questionTypeId": 1
+            }
+          ],
+          "rcodeName": "Refused",
+          "time": 1771522139229097200
+        },
+        "responsePort": 53,
+        "response_op_code_value": "Query",
+        "schemaVersion": "1.0",
+        "serverId": "bdds1",
+        "socketFamily": "INET",
+        "socketProtocol": "UDP",
+        "sourceAddress": "10.10.10.10",
+        "sourceId": "42014a36-eed1-b7bd-5786-123456789123",
+        "sourcePort": 39927,
+        "source_type": "dnstap",
+        "timestamp": "2026-02-19T17:29:00.526674843Z"
+      },
+      "expected_message": "{\n  \"sourceId\" : \"42014a36-eed1-b7bd-5786-123456789123\",\n  \"sourcePort\" : 39927,\n  \"schemaVersion\" : \"1.0\",\n  \"sourceAddress\" : \"10.10.10.10\",\n  \"responsePort\" : 53,\n  \"socketFamily\" : \"INET\",\n  \"responseData\" : {\n    \"rcodeName\" : \"Refused\",\n    \"question\" : [ {\n      \"domainName\" : \"google.com\",\n      \"questionTypeId\" : 1,\n      \"class\" : \"IN\",\n      \"questionType\" : \"A\"\n    } ],\n    \"header\" : {\n      \"aa\" : false,\n      \"cd\" : false,\n      \"qr\" : 1,\n      \"ad\" : false,\n      \"nsCount\" : 0,\n      \"rcode\" : 5,\n      \"opcode\" : 0,\n      \"ra\" : false,\n      \"tc\" : false,\n      \"rd\" : true,\n      \"qdCount\" : 1,\n      \"anCount\" : 0,\n      \"arCount\" : 0,\n      \"id\" : 45402\n    },\n    \"time\" : 1771522139229097200,\n    \"fullRcode\" : 5\n  },\n  \"source_type\" : \"dnstap\",\n  \"serverId\" : \"bdds1\",\n  \"socketProtocol\" : \"UDP\",\n  \"messageType\" : \"ClientResponse\",\n  \"payloadType\" : \"dnstap\",\n  \"responseAddress\" : \"10.1.1.1\",\n  \"messageTypeId\" : 6,\n  \"key\" : \"2683dd13-0065-4985-b1a0-123456789123\",\n  \"timestamp\" : \"2026-02-19T17:29:00.526674843Z\"\n}",
+      "expected_status": null,
+      "expected_service": null,
+      "expected_timestamp": 1771522140526,
+      "expected_tags": [
+        "source:LOGS_SOURCE"
+      ]
+    },
+    {
+      "sample": "{\n  \"sourceId\" : \"42014a36-eed1-b7bd-5786-869e412e536f\",\n  \"sourcePort\" : 18456,\n  \"schemaVersion\" : \"1.0\",\n  \"sourceAddress\" : \"10.10.10.10\",\n  \"queryZone\" : \"google.local.\",\n  \"responsePort\" : 53,\n  \"socketFamily\" : \"INET\",\n  \"responseData\" : {\n    \"rcodeName\" : \"NoError\",\n    \"opt\" : {\n      \"ednsVersion\" : 0,\n      \"udpPayloadSize\" : 1232,\n      \"options\" : [ {\n        \"optName\" : \"Expire\",\n        \"optCode\" : 9,\n        \"optValue\" : \"ACeNAA==\"\n      } ],\n      \"do\" : false,\n      \"extendedRcode\" : 0\n    },\n    \"question\" : [ {\n      \"domainName\" : \"google.local.\",\n      \"questionTypeId\" : 6,\n      \"class\" : \"IN\",\n      \"questionType\" : \"SOA\"\n    } ],\n    \"additional\" : [ {\n      \"recordTypeId\" : 1,\n      \"recordType\" : \"A\",\n      \"domainName\" : \"bdds1.google.local.\",\n      \"rData\" : \"10.10.10.10\",\n      \"class\" : \"IN\",\n      \"ttl\" : 3600\n    }, {\n      \"recordTypeId\" : 1,\n      \"recordType\" : \"A\",\n      \"domainName\" : \"bdds2.google.local.\",\n      \"rData\" : \"10.10.10.10\",\n      \"class\" : \"IN\",\n      \"ttl\" : 3600\n    }, {\n      \"recordTypeId\" : 28,\n      \"recordType\" : \"AAAA\",\n      \"domainName\" : \"bdds1.google.local.\",\n      \"rData\" : \"::1\",\n      \"class\" : \"IN\",\n      \"ttl\" : 86400\n    } ],\n    \"authority\" : [ {\n      \"recordTypeId\" : 2,\n      \"recordType\" : \"NS\",\n      \"domainName\" : \"google.local.\",\n      \"rData\" : \"bdds1.google.local.\",\n      \"class\" : \"IN\",\n      \"ttl\" : 86400\n    }, {\n      \"recordTypeId\" : 2,\n      \"recordType\" : \"NS\",\n      \"domainName\" : \"google.local.\",\n      \"rData\" : \"bdds2.google.local.\",\n      \"class\" : \"IN\",\n      \"ttl\" : 86400\n    } ],\n    \"answers\" : [ {\n      \"recordTypeId\" : 6,\n      \"recordType\" : \"SOA\",\n      \"domainName\" : \"google.local.\",\n      \"rData\" : \"bdds1.google.local.postmaster.no.email.please.783096803360060025920003600\",\n      \"class\" : \"IN\",\n      \"ttl\" : 3600\n    } ],\n    \"header\" : {\n      \"aa\" : true,\n      \"cd\" : false,\n      \"qr\" : 1,\n      \"ad\" : false,\n      \"nsCount\" : 2,\n      \"rcode\" : 0,\n      \"opcode\" : 0,\n      \"ra\" : false,\n      \"tc\" : false,\n      \"rd\" : false,\n      \"qdCount\" : 1,\n      \"anCount\" : 1,\n      \"arCount\" : 5,\n      \"id\" : 45925\n    },\n    \"time\" : 1772001593205088500,\n    \"fullRcode\" : 0\n  },\n  \"source_type\" : \"dnstap\",\n  \"serverId\" : \"bdds1\",\n  \"socketProtocol\" : \"UDP\",\n  \"messageType\" : \"AuthResponse\",\n  \"payloadType\" : \"dnstap\",\n  \"responseAddress\" : \"10.1.1.1\",\n  \"messageTypeId\" : 2,\n  \"key\" : \"8ccd65b4-28f4-4681-a11e-ea12c4f42b25\",\n  \"timestamp\" : \"2026-02-25T06:39:54.423618065Z\"\n}",
+      "expected_custom": {
+        "dns": {
+          "flags": {
+            "rcode": "NoError"
+          }
+        },
+        "key": "8ccd65b4-28f4-4681-a11e-ea12c4f42b25",
+        "messageType": "AuthResponse",
+        "messageTypeId": 2,
+        "network": {
+          "client": {
+            "geoip": {},
+            "ip": "10.10.10.10",
+            "port": 18456
+          },
+          "destination": {
+            "geoip": {},
+            "ip": "10.1.1.1",
+            "port": 53
+          }
+        },
+        "ocsf": {
+          "activity_id": 2,
+          "activity_name": "Response",
+          "answers": [
+            {
+              "class": "IN",
+              "rdata": "bdds1.google.local.postmaster.no.email.please.783096803360060025920003600",
+              "ttl": 3600,
+              "type": "SOA"
+            }
+          ],
+          "category_name": "Network Activity",
+          "category_uid": 4,
+          "class_name": "DNS Activity",
+          "class_uid": 4003,
+          "dst_endpoint": {
+            "ip": "10.1.1.1",
+            "name": "bdds1",
+            "port": 53,
+            "uid": "42014a36-eed1-b7bd-5786-869e412e536f"
+          },
+          "metadata": {
+            "event_code": "AuthResponse",
+            "log_name": "dnstap",
+            "log_version": "1.0",
+            "original_time": "2026-02-25T06:39:54.423618065Z",
+            "product": {
+              "name": "BlueCat Integrity",
+              "vendor_name": "BlueCat"
+            },
+            "uid": "8ccd65b4-28f4-4681-a11e-ea12c4f42b25",
+            "version": "1.5.0"
+          },
+          "query": {
+            "class": "IN",
+            "hostname": "google.local.",
+            "opcode": "Query",
+            "opcode_id": 0,
+            "type": "SOA"
+          },
+          "rcode": "NoError",
+          "rcode_id": 0,
+          "severity": "Informational",
+          "severity_id": 1,
+          "src_endpoint": {
+            "ip": "10.10.10.10",
+            "port": 18456,
+            "uid": "10.10.10.10"
+          },
+          "time": 1772001594423
+        },
+        "payloadType": "dnstap",
+        "queryZone": "google.local.",
+        "responseAddress": "10.1.1.1",
+        "responseData": {
+          "additional": [
+            {
+              "class": "IN",
+              "domainName": "bdds1.google.local.",
+              "rData": "10.10.10.10",
+              "recordType": "A",
+              "recordTypeId": 1,
+              "ttl": 3600
+            },
+            {
+              "class": "IN",
+              "domainName": "bdds2.google.local.",
+              "rData": "10.10.10.10",
+              "recordType": "A",
+              "recordTypeId": 1,
+              "ttl": 3600
+            },
+            {
+              "class": "IN",
+              "domainName": "bdds1.google.local.",
+              "rData": "::1",
+              "recordType": "AAAA",
+              "recordTypeId": 28,
+              "ttl": 86400
+            }
+          ],
+          "answers": [
+            {
+              "class": "IN",
+              "domainName": "google.local.",
+              "rData": "bdds1.google.local.postmaster.no.email.please.783096803360060025920003600",
+              "recordType": "SOA",
+              "recordTypeId": 6,
+              "ttl": 3600
+            }
+          ],
+          "authority": [
+            {
+              "class": "IN",
+              "domainName": "google.local.",
+              "rData": "bdds1.google.local.",
+              "recordType": "NS",
+              "recordTypeId": 2,
+              "ttl": 86400
+            },
+            {
+              "class": "IN",
+              "domainName": "google.local.",
+              "rData": "bdds2.google.local.",
+              "recordType": "NS",
+              "recordTypeId": 2,
+              "ttl": 86400
+            }
+          ],
+          "fullRcode": 0,
+          "header": {
+            "aa": true,
+            "ad": false,
+            "anCount": 1,
+            "arCount": 5,
+            "cd": false,
+            "id": 45925,
+            "nsCount": 2,
+            "opcode": 0,
+            "qdCount": 1,
+            "qr": 1,
+            "ra": false,
+            "rcode": 0,
+            "rd": false,
+            "tc": false
+          },
+          "opt": {
+            "do": false,
+            "ednsVersion": 0,
+            "extendedRcode": 0,
+            "options": [
+              {
+                "optCode": 9,
+                "optName": "Expire",
+                "optValue": "ACeNAA=="
+              }
+            ],
+            "udpPayloadSize": 1232
+          },
+          "question": [
+            {
+              "class": "IN",
+              "domainName": "google.local.",
+              "questionType": "SOA",
+              "questionTypeId": 6
+            }
+          ],
+          "rcodeName": "NoError",
+          "time": 1772001593205088500
+        },
+        "responsePort": 53,
+        "response_op_code_value": "Query",
+        "schemaVersion": "1.0",
+        "serverId": "bdds1",
+        "socketFamily": "INET",
+        "socketProtocol": "UDP",
+        "sourceAddress": "10.10.10.10",
+        "sourceId": "42014a36-eed1-b7bd-5786-869e412e536f",
+        "sourcePort": 18456,
+        "source_type": "dnstap",
+        "timestamp": "2026-02-25T06:39:54.423618065Z"
+      },
+      "expected_message": "{\n  \"sourceId\" : \"42014a36-eed1-b7bd-5786-869e412e536f\",\n  \"sourcePort\" : 18456,\n  \"schemaVersion\" : \"1.0\",\n  \"sourceAddress\" : \"10.10.10.10\",\n  \"queryZone\" : \"google.local.\",\n  \"responsePort\" : 53,\n  \"socketFamily\" : \"INET\",\n  \"responseData\" : {\n    \"rcodeName\" : \"NoError\",\n    \"opt\" : {\n      \"ednsVersion\" : 0,\n      \"udpPayloadSize\" : 1232,\n      \"options\" : [ {\n        \"optName\" : \"Expire\",\n        \"optCode\" : 9,\n        \"optValue\" : \"ACeNAA==\"\n      } ],\n      \"do\" : false,\n      \"extendedRcode\" : 0\n    },\n    \"question\" : [ {\n      \"domainName\" : \"google.local.\",\n      \"questionTypeId\" : 6,\n      \"class\" : \"IN\",\n      \"questionType\" : \"SOA\"\n    } ],\n    \"additional\" : [ {\n      \"recordTypeId\" : 1,\n      \"recordType\" : \"A\",\n      \"domainName\" : \"bdds1.google.local.\",\n      \"rData\" : \"10.10.10.10\",\n      \"class\" : \"IN\",\n      \"ttl\" : 3600\n    }, {\n      \"recordTypeId\" : 1,\n      \"recordType\" : \"A\",\n      \"domainName\" : \"bdds2.google.local.\",\n      \"rData\" : \"10.10.10.10\",\n      \"class\" : \"IN\",\n      \"ttl\" : 3600\n    }, {\n      \"recordTypeId\" : 28,\n      \"recordType\" : \"AAAA\",\n      \"domainName\" : \"bdds1.google.local.\",\n      \"rData\" : \"::1\",\n      \"class\" : \"IN\",\n      \"ttl\" : 86400\n    } ],\n    \"authority\" : [ {\n      \"recordTypeId\" : 2,\n      \"recordType\" : \"NS\",\n      \"domainName\" : \"google.local.\",\n      \"rData\" : \"bdds1.google.local.\",\n      \"class\" : \"IN\",\n      \"ttl\" : 86400\n    }, {\n      \"recordTypeId\" : 2,\n      \"recordType\" : \"NS\",\n      \"domainName\" : \"google.local.\",\n      \"rData\" : \"bdds2.google.local.\",\n      \"class\" : \"IN\",\n      \"ttl\" : 86400\n    } ],\n    \"answers\" : [ {\n      \"recordTypeId\" : 6,\n      \"recordType\" : \"SOA\",\n      \"domainName\" : \"google.local.\",\n      \"rData\" : \"bdds1.google.local.postmaster.no.email.please.783096803360060025920003600\",\n      \"class\" : \"IN\",\n      \"ttl\" : 3600\n    } ],\n    \"header\" : {\n      \"aa\" : true,\n      \"cd\" : false,\n      \"qr\" : 1,\n      \"ad\" : false,\n      \"nsCount\" : 2,\n      \"rcode\" : 0,\n      \"opcode\" : 0,\n      \"ra\" : false,\n      \"tc\" : false,\n      \"rd\" : false,\n      \"qdCount\" : 1,\n      \"anCount\" : 1,\n      \"arCount\" : 5,\n      \"id\" : 45925\n    },\n    \"time\" : 1772001593205088500,\n    \"fullRcode\" : 0\n  },\n  \"source_type\" : \"dnstap\",\n  \"serverId\" : \"bdds1\",\n  \"socketProtocol\" : \"UDP\",\n  \"messageType\" : \"AuthResponse\",\n  \"payloadType\" : \"dnstap\",\n  \"responseAddress\" : \"10.1.1.1\",\n  \"messageTypeId\" : 2,\n  \"key\" : \"8ccd65b4-28f4-4681-a11e-ea12c4f42b25\",\n  \"timestamp\" : \"2026-02-25T06:39:54.423618065Z\"\n}",
+      "expected_status": null,
+      "expected_service": null,
+      "expected_timestamp": 1772001594423,
+      "expected_tags": [
+        "source:LOGS_SOURCE"
+      ]
+    },
+    {
+      "sample": "{\n  \"sourceId\" : \"42014a36-eed1-b7bd-5786-123456789123\",\n  \"sourcePort\" : 39927,\n  \"schemaVersion\" : \"1.0\",\n  \"sourceAddress\" : \"10.10.10.10\",\n  \"responsePort\" : 53,\n  \"socketFamily\" : \"INET\",\n  \"source_type\" : \"dnstap\",\n  \"serverId\" : \"bdds1\",\n  \"socketProtocol\" : \"UDP\",\n  \"messageType\" : \"AuthQuery\",\n  \"payloadType\" : \"dnstap\",\n  \"responseAddress\" : \"10.1.1.1\",\n  \"messageTypeId\" : 1,\n  \"requestData\" : {\n    \"rcodeName\" : \"NoError\",\n    \"question\" : [ {\n      \"domainName\" : \"google.com\",\n      \"questionTypeId\" : 1,\n      \"class\" : \"IN\",\n      \"questionType\" : \"A\"\n    } ],\n    \"header\" : {\n      \"aa\" : false,\n      \"cd\" : false,\n      \"qr\" : 0,\n      \"ad\" : false,\n      \"nsCount\" : 0,\n      \"rcode\" : 0,\n      \"opcode\" : 0,\n      \"ra\" : false,\n      \"tc\" : false,\n      \"rd\" : true,\n      \"qdCount\" : 1,\n      \"anCount\" : 0,\n      \"arCount\" : 0,\n      \"id\" : 45402\n    },\n    \"time\" : 1771522139229097200,\n    \"fullRcode\" : 0\n  },\n  \"key\" : \"3d047532-8644-474d-a58b-123456789123\",\n  \"timestamp\" : \"2026-02-19T17:29:00.526703911Z\"\n}",
+      "expected_custom": {
+        "dns": {
+          "flags": {
+            "rcode": "NoError"
+          }
+        },
+        "key": "3d047532-8644-474d-a58b-123456789123",
+        "messageType": "AuthQuery",
+        "messageTypeId": 1,
+        "network": {
+          "client": {
+            "geoip": {},
+            "ip": "10.10.10.10",
+            "port": 39927
+          },
+          "destination": {
+            "geoip": {},
+            "ip": "10.1.1.1",
+            "port": 53
+          }
+        },
+        "ocsf": {
+          "activity_id": 1,
+          "activity_name": "Query",
+          "category_name": "Network Activity",
+          "category_uid": 4,
+          "class_name": "DNS Activity",
+          "class_uid": 4003,
+          "dst_endpoint": {
+            "ip": "10.1.1.1",
+            "name": "bdds1",
+            "port": 53,
+            "uid": "42014a36-eed1-b7bd-5786-123456789123"
+          },
+          "metadata": {
+            "event_code": "AuthQuery",
+            "log_name": "dnstap",
+            "log_version": "1.0",
+            "original_time": "2026-02-19T17:29:00.526703911Z",
+            "product": {
+              "name": "BlueCat Integrity",
+              "vendor_name": "BlueCat"
+            },
+            "uid": "3d047532-8644-474d-a58b-123456789123",
+            "version": "1.5.0"
+          },
+          "query": {
+            "class": "IN",
+            "hostname": "google.com",
+            "opcode": "Query",
+            "opcode_id": 0,
+            "type": "A"
+          },
+          "rcode": "NoError",
+          "rcode_id": 0,
+          "severity": "Informational",
+          "severity_id": 1,
+          "src_endpoint": {
+            "ip": "10.10.10.10",
+            "port": 39927,
+            "uid": "10.10.10.10"
+          },
+          "time": 1771522140526
+        },
+        "payloadType": "dnstap",
+        "requestData": {
+          "fullRcode": 0,
+          "header": {
+            "aa": false,
+            "ad": false,
+            "anCount": 0,
+            "arCount": 0,
+            "cd": false,
+            "id": 45402,
+            "nsCount": 0,
+            "opcode": 0,
+            "qdCount": 1,
+            "qr": 0,
+            "ra": false,
+            "rcode": 0,
+            "rd": true,
+            "tc": false
+          },
+          "question": [
+            {
+              "class": "IN",
+              "domainName": "google.com",
+              "questionType": "A",
+              "questionTypeId": 1
+            }
+          ],
+          "rcodeName": "NoError",
+          "time": 1771522139229097200
+        },
+        "request_op_code_value": "Query",
+        "responseAddress": "10.1.1.1",
+        "responsePort": 53,
+        "schemaVersion": "1.0",
+        "serverId": "bdds1",
+        "socketFamily": "INET",
+        "socketProtocol": "UDP",
+        "sourceAddress": "10.10.10.10",
+        "sourceId": "42014a36-eed1-b7bd-5786-123456789123",
+        "sourcePort": 39927,
+        "source_type": "dnstap",
+        "timestamp": "2026-02-19T17:29:00.526703911Z"
+      },
+      "expected_message": "{\n  \"sourceId\" : \"42014a36-eed1-b7bd-5786-123456789123\",\n  \"sourcePort\" : 39927,\n  \"schemaVersion\" : \"1.0\",\n  \"sourceAddress\" : \"10.10.10.10\",\n  \"responsePort\" : 53,\n  \"socketFamily\" : \"INET\",\n  \"source_type\" : \"dnstap\",\n  \"serverId\" : \"bdds1\",\n  \"socketProtocol\" : \"UDP\",\n  \"messageType\" : \"AuthQuery\",\n  \"payloadType\" : \"dnstap\",\n  \"responseAddress\" : \"10.1.1.1\",\n  \"messageTypeId\" : 1,\n  \"requestData\" : {\n    \"rcodeName\" : \"NoError\",\n    \"question\" : [ {\n      \"domainName\" : \"google.com\",\n      \"questionTypeId\" : 1,\n      \"class\" : \"IN\",\n      \"questionType\" : \"A\"\n    } ],\n    \"header\" : {\n      \"aa\" : false,\n      \"cd\" : false,\n      \"qr\" : 0,\n      \"ad\" : false,\n      \"nsCount\" : 0,\n      \"rcode\" : 0,\n      \"opcode\" : 0,\n      \"ra\" : false,\n      \"tc\" : false,\n      \"rd\" : true,\n      \"qdCount\" : 1,\n      \"anCount\" : 0,\n      \"arCount\" : 0,\n      \"id\" : 45402\n    },\n    \"time\" : 1771522139229097200,\n    \"fullRcode\" : 0\n  },\n  \"key\" : \"3d047532-8644-474d-a58b-123456789123\",\n  \"timestamp\" : \"2026-02-19T17:29:00.526703911Z\"\n}",
+      "expected_status": null,
+      "expected_service": null,
+      "expected_timestamp": 1771522140526,
+      "expected_tags": [
+        "source:LOGS_SOURCE"
+      ]
+    },
+    {
+      "sample": "{\n  \"sourceId\" : \"4201fad9-b30e-1dc5-0833-123456789123\",\n  \"timePrecision\" : \"s\",\n  \"schemaVersion\" : \"1.0.0\",\n  \"data\" : {\n    \"dhcpv4Message\" : {\n      \"chaddr\" : \"::1\",\n      \"op\" : 1,\n      \"hType\" : 1,\n      \"flags\" : \"0x0000\",\n      \"giaddr\" : \"10.10.10.10\",\n      \"yiaddr\" : \"10.10.10.10\",\n      \"ciaddr\" : \"10.10.10.10\",\n      \"xId\" : \"0xcef7266d\",\n      \"hLength\" : 6,\n      \"siaddr\" : \"10.10.10.10\",\n      \"secs\" : 0,\n      \"options\" : [ {\n        \"messageType\" : \"DHCP Discover\",\n        \"messageTypeId\" : 1,\n        \"optionId\" : 53\n      }, {\n        \"clientId\" : \"00 50 56 81 89 9a\",\n        \"optionId\" : 61,\n        \"type\" : 1\n      }, {\n        \"hostName\" : \"C-Lab-18\",\n        \"optionId\" : 12\n      }, {\n        \"optionData\" : \"4d 53 46 54 20 35 2e 30\",\n        \"optionId\" : 60\n      }, {\n        \"parameterRequest\" : [ 1 ],\n        \"optionId\" : 55\n      } ],\n      \"hops\" : 0\n    }\n  },\n  \"payloadType\" : \"dhcpv4-packet\",\n  \"time\" : 1771457402,\n  \"serverId\" : \"bdds2\",\n  \"key\" : \"9644c2bc-2391-4176-a964-123456789123\",\n  \"timestamp\" : \"2026-02-18T23:30:02.663295550Z\"\n}",
+      "expected_custom": {
+        "data": {
+          "dhcpv4Message": {
+            "chaddr": "::1",
+            "ciaddr": "10.10.10.10",
+            "flags": "0x0000",
+            "giaddr": "10.10.10.10",
+            "hLength": 6,
+            "hType": 1,
+            "hops": 0,
+            "op": 1,
+            "options": [
+              {
+                "messageType": "DHCP Discover",
+                "messageTypeId": 1,
+                "optionId": 53
+              },
+              {
+                "clientId": "00 50 56 81 89 9a",
+                "optionId": 61,
+                "type": 1
+              },
+              {
+                "hostName": "C-Lab-18",
+                "optionId": 12
+              },
+              {
+                "optionData": "4d 53 46 54 20 35 2e 30",
+                "optionId": 60
+              },
+              {
+                "optionId": 55,
+                "parameterRequest": [
+                  1
+                ]
+              }
+            ],
+            "secs": 0,
+            "siaddr": "10.10.10.10",
+            "xId": "0xcef7266d",
+            "yiaddr": "10.10.10.10"
+          }
+        },
+        "key": "9644c2bc-2391-4176-a964-123456789123",
+        "message_direction_value": "BOOTREQUEST",
+        "ocsf": {
+          "activity_id": 1,
+          "activity_name": "Discover",
+          "category_name": "Network Activity",
+          "category_uid": 4,
+          "class_name": "DHCP Activity",
+          "class_uid": 4004,
+          "connection_info": {
+            "direction": "Outbound",
+            "direction_id": 2
+          },
+          "dst_endpoint": {
+            "name": "bdds2",
+            "uid": "4201fad9-b30e-1dc5-0833-123456789123"
+          },
+          "metadata": {
+            "event_code": "DHCP Discover",
+            "log_name": "dhcpv4-packet",
+            "log_version": "1.0.0",
+            "original_time": "2026-02-18T23:30:02.663295550Z",
+            "product": {
+              "name": "BlueCat Integrity",
+              "vendor_name": "BlueCat"
+            },
+            "uid": "9644c2bc-2391-4176-a964-123456789123",
+            "version": "1.5.0"
+          },
+          "severity": "Informational",
+          "severity_id": 1,
+          "time": 1771457402663
+        },
+        "payloadType": "dhcpv4-packet",
+        "schemaVersion": "1.0.0",
+        "serverId": "bdds2",
+        "sourceId": "4201fad9-b30e-1dc5-0833-123456789123",
+        "time": 1771457402,
+        "timePrecision": "s",
+        "timestamp": "2026-02-18T23:30:02.663295550Z"
+      },
+      "expected_message": "{\n  \"sourceId\" : \"4201fad9-b30e-1dc5-0833-123456789123\",\n  \"timePrecision\" : \"s\",\n  \"schemaVersion\" : \"1.0.0\",\n  \"data\" : {\n    \"dhcpv4Message\" : {\n      \"chaddr\" : \"::1\",\n      \"op\" : 1,\n      \"hType\" : 1,\n      \"flags\" : \"0x0000\",\n      \"giaddr\" : \"10.10.10.10\",\n      \"yiaddr\" : \"10.10.10.10\",\n      \"ciaddr\" : \"10.10.10.10\",\n      \"xId\" : \"0xcef7266d\",\n      \"hLength\" : 6,\n      \"siaddr\" : \"10.10.10.10\",\n      \"secs\" : 0,\n      \"options\" : [ {\n        \"messageType\" : \"DHCP Discover\",\n        \"messageTypeId\" : 1,\n        \"optionId\" : 53\n      }, {\n        \"clientId\" : \"00 50 56 81 89 9a\",\n        \"optionId\" : 61,\n        \"type\" : 1\n      }, {\n        \"hostName\" : \"C-Lab-18\",\n        \"optionId\" : 12\n      }, {\n        \"optionData\" : \"4d 53 46 54 20 35 2e 30\",\n        \"optionId\" : 60\n      }, {\n        \"parameterRequest\" : [ 1 ],\n        \"optionId\" : 55\n      } ],\n      \"hops\" : 0\n    }\n  },\n  \"payloadType\" : \"dhcpv4-packet\",\n  \"time\" : 1771457402,\n  \"serverId\" : \"bdds2\",\n  \"key\" : \"9644c2bc-2391-4176-a964-123456789123\",\n  \"timestamp\" : \"2026-02-18T23:30:02.663295550Z\"\n}",
+      "expected_status": null,
+      "expected_service": null,
+      "expected_timestamp": 1771457402663,
+      "expected_tags": [
+        "source:LOGS_SOURCE"
+      ]
+    },
+    {
+      "sample": "{\n  \"sourceId\" : \"42014a36-eed1-b7bd-5786-123456789123\",\n  \"timePrecision\" : \"s\",\n  \"schemaVersion\" : \"1.0.0\",\n  \"data\" : {\n    \"dhcpv4Message\" : {\n      \"chaddr\" : \"::1\",\n      \"op\" : 2,\n      \"hType\" : 1,\n      \"flags\" : \"0x0000\",\n      \"giaddr\" : \"10.10.10.10\",\n      \"yiaddr\" : \"10.10.10.10\",\n      \"ciaddr\" : \"10.10.10.10\",\n      \"xId\" : \"0xbc7964fc\",\n      \"hLength\" : 6,\n      \"siaddr\" : \"10.10.10.10\",\n      \"secs\" : 7168,\n      \"options\" : [ {\n        \"messageType\" : \"DHCP Ack\",\n        \"messageTypeId\" : 5,\n        \"optionId\" : 53\n      }, {\n        \"optionId\" : 54,\n        \"serverId\" : \"10.10.10.10\"\n      }, {\n        \"leaseTime\" : 53801,\n        \"optionId\" : 51\n      }, {\n        \"optionId\" : 1,\n        \"subnetMask\" : \"10.10.10.10\"\n      }, {\n        \"router\" : [ \"10.10.10.10\" ],\n        \"optionId\" : 3\n      }, {\n        \"domainNameSever\" : [ \"10.10.10.10\", \"10.10.10.10\" ],\n        \"optionId\" : 6\n      } ],\n      \"hops\" : 0\n    }\n  },\n  \"payloadType\" : \"dhcpv4-packet\",\n  \"time\" : 1771461166,\n  \"serverId\" : \"bdds1\",\n  \"key\" : \"61f167bc-e954-4399-8ee2-123456789123\",\n  \"timestamp\" : \"2026-02-19T00:32:46.977179413Z\"\n}",
+      "expected_custom": {
+        "data": {
+          "dhcpv4Message": {
+            "chaddr": "::1",
+            "ciaddr": "10.10.10.10",
+            "flags": "0x0000",
+            "giaddr": "10.10.10.10",
+            "hLength": 6,
+            "hType": 1,
+            "hops": 0,
+            "op": 2,
+            "options": [
+              {
+                "messageType": "DHCP Ack",
+                "messageTypeId": 5,
+                "optionId": 53
+              },
+              {
+                "optionId": 54,
+                "serverId": "10.10.10.10"
+              },
+              {
+                "leaseTime": 53801,
+                "optionId": 51
+              },
+              {
+                "optionId": 1,
+                "subnetMask": "10.10.10.10"
+              },
+              {
+                "optionId": 3,
+                "router": [
+                  "10.10.10.10"
+                ]
+              },
+              {
+                "domainNameSever": [
+                  "10.10.10.10",
+                  "10.10.10.10"
+                ],
+                "optionId": 6
+              }
+            ],
+            "secs": 7168,
+            "siaddr": "10.10.10.10",
+            "xId": "0xbc7964fc",
+            "yiaddr": "10.10.10.10"
+          }
+        },
+        "key": "61f167bc-e954-4399-8ee2-123456789123",
+        "message_direction_value": "BOOTREPLY",
+        "ocsf": {
+          "activity_id": 5,
+          "activity_name": "Ack",
+          "category_name": "Network Activity",
+          "category_uid": 4,
+          "class_name": "DHCP Activity",
+          "class_uid": 4004,
+          "connection_info": {
+            "direction": "Inbound",
+            "direction_id": 1
+          },
+          "dst_endpoint": {
+            "name": "bdds1",
+            "uid": "42014a36-eed1-b7bd-5786-123456789123"
+          },
+          "metadata": {
+            "event_code": "DHCP Ack",
+            "log_name": "dhcpv4-packet",
+            "log_version": "1.0.0",
+            "original_time": "2026-02-19T00:32:46.977179413Z",
+            "product": {
+              "name": "BlueCat Integrity",
+              "vendor_name": "BlueCat"
+            },
+            "uid": "61f167bc-e954-4399-8ee2-123456789123",
+            "version": "1.5.0"
+          },
+          "severity": "Informational",
+          "severity_id": 1,
+          "time": 1771461166977
+        },
+        "payloadType": "dhcpv4-packet",
+        "schemaVersion": "1.0.0",
+        "serverId": "bdds1",
+        "sourceId": "42014a36-eed1-b7bd-5786-123456789123",
+        "time": 1771461166,
+        "timePrecision": "s",
+        "timestamp": "2026-02-19T00:32:46.977179413Z"
+      },
+      "expected_message": "{\n  \"sourceId\" : \"42014a36-eed1-b7bd-5786-123456789123\",\n  \"timePrecision\" : \"s\",\n  \"schemaVersion\" : \"1.0.0\",\n  \"data\" : {\n    \"dhcpv4Message\" : {\n      \"chaddr\" : \"::1\",\n      \"op\" : 2,\n      \"hType\" : 1,\n      \"flags\" : \"0x0000\",\n      \"giaddr\" : \"10.10.10.10\",\n      \"yiaddr\" : \"10.10.10.10\",\n      \"ciaddr\" : \"10.10.10.10\",\n      \"xId\" : \"0xbc7964fc\",\n      \"hLength\" : 6,\n      \"siaddr\" : \"10.10.10.10\",\n      \"secs\" : 7168,\n      \"options\" : [ {\n        \"messageType\" : \"DHCP Ack\",\n        \"messageTypeId\" : 5,\n        \"optionId\" : 53\n      }, {\n        \"optionId\" : 54,\n        \"serverId\" : \"10.10.10.10\"\n      }, {\n        \"leaseTime\" : 53801,\n        \"optionId\" : 51\n      }, {\n        \"optionId\" : 1,\n        \"subnetMask\" : \"10.10.10.10\"\n      }, {\n        \"router\" : [ \"10.10.10.10\" ],\n        \"optionId\" : 3\n      }, {\n        \"domainNameSever\" : [ \"10.10.10.10\", \"10.10.10.10\" ],\n        \"optionId\" : 6\n      } ],\n      \"hops\" : 0\n    }\n  },\n  \"payloadType\" : \"dhcpv4-packet\",\n  \"time\" : 1771461166,\n  \"serverId\" : \"bdds1\",\n  \"key\" : \"61f167bc-e954-4399-8ee2-123456789123\",\n  \"timestamp\" : \"2026-02-19T00:32:46.977179413Z\"\n}",
+      "expected_status": null,
+      "expected_service": null,
+      "expected_timestamp": 1771461166977,
+      "expected_tags": [
+        "source:LOGS_SOURCE"
+      ]
+    },
+    {
+      "sample": "{\n  \"sourceId\" : \"42014a36-eed1-b7bd-5786-123456789123\",\n  \"timePrecision\" : \"s\",\n  \"schemaVersion\" : \"1.0.0\",\n  \"data\" : {\n    \"dhcpv6Message\" : {\n      \"messageType\" : \"REPLY\",\n      \"messageTypeId\" : 7,\n      \"options\" : [ {\n        \"iaid\" : \"14005056\",\n        \"optionId\" : 3,\n        \"t1\" : 0,\n        \"t2\" : 0,\n        \"iaNaOptions\" : [ {\n          \"preferredLifetime\" : 54000,\n          \"ipv6Addr\" : \"::1\",\n          \"validLifetime\" : 86400,\n          \"optionId\" : 5\n        } ]\n      }, {\n        \"duid\" : \"000100013125ebe8005056831e56\",\n        \"optionId\" : 1\n      }, {\n        \"duid\" : \"0001000131301668005056815d9e\",\n        \"optionId\" : 2\n      } ],\n      \"transactionId\" : \"0x353d6d\"\n    }\n  },\n  \"payloadType\" : \"dhcpv6-packet\",\n  \"time\" : 1771461166,\n  \"serverId\" : \"bdds1\",\n  \"key\" : \"d24f3877-7ae8-4794-aed2-123456789123\",\n  \"timestamp\" : \"2026-02-19T00:32:46.977179413Z\"\n}",
+      "expected_custom": {
+        "data": {
+          "dhcpv6Message": {
+            "messageType": "REPLY",
+            "messageTypeId": 7,
+            "options": [
+              {
+                "iaNaOptions": [
+                  {
+                    "ipv6Addr": "::1",
+                    "optionId": 5,
+                    "preferredLifetime": 54000,
+                    "validLifetime": 86400
+                  }
+                ],
+                "iaid": "14005056",
+                "optionId": 3,
+                "t1": 0,
+                "t2": 0
+              },
+              {
+                "duid": "000100013125ebe8005056831e56",
+                "optionId": 1
+              },
+              {
+                "duid": "0001000131301668005056815d9e",
+                "optionId": 2
+              }
+            ],
+            "transactionId": "0x353d6d"
+          }
+        },
+        "key": "d24f3877-7ae8-4794-aed2-123456789123",
+        "ocsf": {
+          "activity_id": 99,
+          "activity_name": "REPLY",
+          "category_name": "Network Activity",
+          "category_uid": 4,
+          "class_name": "DHCP Activity",
+          "class_uid": 4004,
+          "dst_endpoint": {
+            "name": "bdds1",
+            "uid": "42014a36-eed1-b7bd-5786-123456789123"
+          },
+          "is_renewal": false,
+          "metadata": {
+            "event_code": "REPLY",
+            "log_name": "dhcpv6-packet",
+            "log_version": "1.0.0",
+            "original_time": "2026-02-19T00:32:46.977179413Z",
+            "product": {
+              "name": "BlueCat Integrity",
+              "vendor_name": "BlueCat"
+            },
+            "uid": "d24f3877-7ae8-4794-aed2-123456789123",
+            "version": "1.5.0"
+          },
+          "severity": "Informational",
+          "severity_id": 1,
+          "time": 1771461166977,
+          "transaction_uid": "0x353d6d"
+        },
+        "payloadType": "dhcpv6-packet",
+        "schemaVersion": "1.0.0",
+        "serverId": "bdds1",
+        "sourceId": "42014a36-eed1-b7bd-5786-123456789123",
+        "time": 1771461166,
+        "timePrecision": "s",
+        "timestamp": "2026-02-19T00:32:46.977179413Z"
+      },
+      "expected_message": "{\n  \"sourceId\" : \"42014a36-eed1-b7bd-5786-123456789123\",\n  \"timePrecision\" : \"s\",\n  \"schemaVersion\" : \"1.0.0\",\n  \"data\" : {\n    \"dhcpv6Message\" : {\n      \"messageType\" : \"REPLY\",\n      \"messageTypeId\" : 7,\n      \"options\" : [ {\n        \"iaid\" : \"14005056\",\n        \"optionId\" : 3,\n        \"t1\" : 0,\n        \"t2\" : 0,\n        \"iaNaOptions\" : [ {\n          \"preferredLifetime\" : 54000,\n          \"ipv6Addr\" : \"::1\",\n          \"validLifetime\" : 86400,\n          \"optionId\" : 5\n        } ]\n      }, {\n        \"duid\" : \"000100013125ebe8005056831e56\",\n        \"optionId\" : 1\n      }, {\n        \"duid\" : \"0001000131301668005056815d9e\",\n        \"optionId\" : 2\n      } ],\n      \"transactionId\" : \"0x353d6d\"\n    }\n  },\n  \"payloadType\" : \"dhcpv6-packet\",\n  \"time\" : 1771461166,\n  \"serverId\" : \"bdds1\",\n  \"key\" : \"d24f3877-7ae8-4794-aed2-123456789123\",\n  \"timestamp\" : \"2026-02-19T00:32:46.977179413Z\"\n}",
+      "expected_status": null,
+      "expected_service": null,
+      "expected_timestamp": 1771461166977,
+      "expected_tags": [
+        "source:LOGS_SOURCE"
+      ]
+    },
+    {
+      "sample": "{\n  \"sourceId\" : \"42014a36-eed1-b7bd-5786-123456789123\",\n  \"timePrecision\" : \"s\",\n  \"schemaVersion\" : \"1.0.0\",\n  \"data\" : {\n    \"dhcpv6Message\" : {\n      \"messageType\" : \"ADVERTISE\",\n      \"messageTypeId\" : 2,\n      \"options\" : [ {\n        \"iaid\" : \"14005056\",\n        \"optionId\" : 3,\n        \"t1\" : 0,\n        \"t2\" : 0,\n        \"iaNaOptions\" : [ {\n          \"preferredLifetime\" : 54000,\n          \"ipv6Addr\" : \"::1\",\n          \"validLifetime\" : 86400,\n          \"optionId\" : 5\n        } ]\n      }, {\n        \"duid\" : \"000100013125ebe8005056831e56\",\n        \"optionId\" : 1\n      }, {\n        \"duid\" : \"0001000131301668005056815d9e\",\n        \"optionId\" : 2\n      } ],\n      \"transactionId\" : \"0x433b40\"\n    }\n  },\n  \"payloadType\" : \"dhcpv6-packet\",\n  \"time\" : 1771461166,\n  \"serverId\" : \"bdds1\",\n  \"key\" : \"f8ede4f0-1ac7-4d0e-acc2-123456789123\",\n  \"timestamp\" : \"2026-02-19T00:32:46.977179413Z\"\n}",
+      "expected_custom": {
+        "data": {
+          "dhcpv6Message": {
+            "messageType": "ADVERTISE",
+            "messageTypeId": 2,
+            "options": [
+              {
+                "iaNaOptions": [
+                  {
+                    "ipv6Addr": "::1",
+                    "optionId": 5,
+                    "preferredLifetime": 54000,
+                    "validLifetime": 86400
+                  }
+                ],
+                "iaid": "14005056",
+                "optionId": 3,
+                "t1": 0,
+                "t2": 0
+              },
+              {
+                "duid": "000100013125ebe8005056831e56",
+                "optionId": 1
+              },
+              {
+                "duid": "0001000131301668005056815d9e",
+                "optionId": 2
+              }
+            ],
+            "transactionId": "0x433b40"
+          }
+        },
+        "key": "f8ede4f0-1ac7-4d0e-acc2-123456789123",
+        "ocsf": {
+          "activity_id": 2,
+          "activity_name": "Offer",
+          "category_name": "Network Activity",
+          "category_uid": 4,
+          "class_name": "DHCP Activity",
+          "class_uid": 4004,
+          "dst_endpoint": {
+            "name": "bdds1",
+            "uid": "42014a36-eed1-b7bd-5786-123456789123"
+          },
+          "is_renewal": false,
+          "metadata": {
+            "event_code": "ADVERTISE",
+            "log_name": "dhcpv6-packet",
+            "log_version": "1.0.0",
+            "original_time": "2026-02-19T00:32:46.977179413Z",
+            "product": {
+              "name": "BlueCat Integrity",
+              "vendor_name": "BlueCat"
+            },
+            "uid": "f8ede4f0-1ac7-4d0e-acc2-123456789123",
+            "version": "1.5.0"
+          },
+          "severity": "Informational",
+          "severity_id": 1,
+          "time": 1771461166977,
+          "transaction_uid": "0x433b40"
+        },
+        "payloadType": "dhcpv6-packet",
+        "schemaVersion": "1.0.0",
+        "serverId": "bdds1",
+        "sourceId": "42014a36-eed1-b7bd-5786-123456789123",
+        "time": 1771461166,
+        "timePrecision": "s",
+        "timestamp": "2026-02-19T00:32:46.977179413Z"
+      },
+      "expected_message": "{\n  \"sourceId\" : \"42014a36-eed1-b7bd-5786-123456789123\",\n  \"timePrecision\" : \"s\",\n  \"schemaVersion\" : \"1.0.0\",\n  \"data\" : {\n    \"dhcpv6Message\" : {\n      \"messageType\" : \"ADVERTISE\",\n      \"messageTypeId\" : 2,\n      \"options\" : [ {\n        \"iaid\" : \"14005056\",\n        \"optionId\" : 3,\n        \"t1\" : 0,\n        \"t2\" : 0,\n        \"iaNaOptions\" : [ {\n          \"preferredLifetime\" : 54000,\n          \"ipv6Addr\" : \"::1\",\n          \"validLifetime\" : 86400,\n          \"optionId\" : 5\n        } ]\n      }, {\n        \"duid\" : \"000100013125ebe8005056831e56\",\n        \"optionId\" : 1\n      }, {\n        \"duid\" : \"0001000131301668005056815d9e\",\n        \"optionId\" : 2\n      } ],\n      \"transactionId\" : \"0x433b40\"\n    }\n  },\n  \"payloadType\" : \"dhcpv6-packet\",\n  \"time\" : 1771461166,\n  \"serverId\" : \"bdds1\",\n  \"key\" : \"f8ede4f0-1ac7-4d0e-acc2-123456789123\",\n  \"timestamp\" : \"2026-02-19T00:32:46.977179413Z\"\n}",
+      "expected_status": null,
+      "expected_service": null,
+      "expected_timestamp": 1771461166977,
+      "expected_tags": [
+        "source:LOGS_SOURCE"
+      ]
+    }
+  ]
+}

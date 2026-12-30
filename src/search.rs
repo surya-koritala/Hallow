@@ -2939,6 +2939,9 @@ type OpenStore = (Arc<dyn ObjectStore>, String);
 /// connections save the next search one or two round trips per request.
 static CLOUD_STORES: Mutex<VecDeque<([String; 3], OpenStore)>> = Mutex::new(VecDeque::new());
 const MAX_CLOUD_STORES: usize = 8;
+/// How long the storage may take to show a folder, when it is asked whether it can be read.
+#[cfg(feature = "enterprise")]
+const ACCESS_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5);
 
 fn open_search_store(req: &SearchRequest) -> Result<OpenStore, String> {
     let [dest, region, endpoint] =
@@ -6784,6 +6787,43 @@ async fn list_in_one_request(
     Some(out.sorted())
 }
 
+/// What the storage said, without the page of HTML or XML around it.
+fn plain_storage_error(error: &str) -> String {
+    let Some((before, page)) = error.split_once('<') else {
+        return error.to_owned();
+    };
+    let within = |tag: &str| {
+        let (_, rest) = page.split_once(&format!("<{tag}>"))?;
+        let (text, _) = rest.split_once('<')?;
+        Some(text.trim()).filter(|text| !text.is_empty())
+    };
+    let before = before.trim_end_matches([' ', ':']);
+    match within("Message").or_else(|| within("title")) {
+        Some(said) => format!("{before}: {said}"),
+        None => before.to_owned(),
+    }
+}
+
+/// Look whether this program can read the folder that `req` searches.
+///
+/// # Errors
+/// Returns why it cannot.
+#[cfg(feature = "enterprise")]
+pub(crate) async fn check_access(req: &SearchRequest) -> Result<(), String> {
+    if req.source.trim().starts_with("file://") {
+        return Ok(());
+    }
+    let (store, prefix) = open_search_store(req)?;
+    let dir = (!prefix.is_empty()).then(|| ObjPath::from(prefix));
+    let listed = store.list_with_delimiter(dir.as_ref());
+    let why = match tokio::time::timeout(ACCESS_TIMEOUT, listed).await {
+        Ok(Ok(_) | Err(object_store::Error::NotFound { .. })) => return Ok(()),
+        Ok(Err(e)) => plain_storage_error(&e.to_string()),
+        Err(_) => format!("no answer within {} seconds", ACCESS_TIMEOUT.as_secs()),
+    };
+    Err(format!("{}: folder not listed: {why}", req.source.trim()))
+}
+
 async fn list_by_folder(
     store: &Arc<dyn ObjectStore>,
     prefix: &str,
@@ -6801,7 +6841,8 @@ async fn list_by_folder(
                 Err(object_store::Error::NotFound { .. }) => continue,
                 Err(e) => {
                     let dir = dir.map_or_else(|| "/".to_owned(), String::from);
-                    out.failed.push((dir, format!("folder not listed: {e}")));
+                    let why = plain_storage_error(&e.to_string());
+                    out.failed.push((dir, format!("folder not listed: {why}")));
                     continue;
                 }
             };
@@ -11000,6 +11041,21 @@ mod tests {
             }),
             7
         );
+    }
+
+    #[test]
+    fn a_storage_error_is_shown_without_its_page() {
+        let s3 = "Server returned non-2xx status code: 403 Forbidden: <?xml version=\"1.0\"?>\
+                  <Error><Code>AccessDenied</Code><Message>Access Denied.</Message></Error>";
+        let plain = "Server returned non-2xx status code: 403 Forbidden";
+        assert_eq!(plain_storage_error(s3), format!("{plain}: Access Denied."));
+        let page = format!("{plain}: <html><head><title>403 Forbidden</title></head></html>");
+        assert_eq!(
+            plain_storage_error(&page),
+            format!("{plain}: 403 Forbidden")
+        );
+        assert_eq!(plain_storage_error(&format!("{plain}: <br>")), plain);
+        assert_eq!(plain_storage_error("timed out"), "timed out");
     }
 
     #[tokio::test]

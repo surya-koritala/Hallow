@@ -1,0 +1,90 @@
+{
+  "id": "ibm_spectrum_lsf",
+  "upstream_repo": "DataDog/integrations-core",
+  "upstream_commit": "2627b93a14969f0006156d0c58514ed9950f6bb8",
+  "upstream_path": "ibm_spectrum_lsf/assets/logs/ibm_spectrum_lsf_tests.yaml",
+  "license": "BSD-3-Clause",
+  "tests": [
+    {
+      "sample": "Jan 15 21:46:34 2025 30196:30196 3 10.1 mbdReConf: start\n",
+      "input_tags": [
+        "log_type:system"
+      ],
+      "expected_custom": {
+        "level": 3.0,
+        "pid": 30196,
+        "tid": 30196,
+        "timestamp": 1736977594000,
+        "version": "10.1"
+      },
+      "expected_message": "mbdReConf: start",
+      "expected_status": "error",
+      "expected_service": null,
+      "expected_timestamp": 1736977594000,
+      "expected_tags": [
+        "source:LOGS_SOURCE",
+        "log_type:system"
+      ]
+    },
+    {
+      "sample": "Jan 15 19:18:46 2026 30170 3 10.1 successExitJob: Job <2566[10]> exit with error code <42>",
+      "input_tags": [
+        "log_type:system"
+      ],
+      "expected_custom": {
+        "level": 3,
+        "pid": 30170,
+        "timestamp": 1768504726000,
+        "version": "10.1"
+      },
+      "expected_message": "successExitJob: Job <2566[10]> exit with error code <42>",
+      "expected_status": "error",
+      "expected_service": null,
+      "expected_timestamp": 1768504726000,
+      "expected_tags": [
+        "source:LOGS_SOURCE",
+        "log_type:system"
+      ]
+    },
+    {
+      "sample": "Jan  4 02:32:17 2026 30133 4 3.4.0 collectGpuInfo: GPU collection thread stopped responding. GPU information not updated.",
+      "input_tags": [
+        "log_type:system"
+      ],
+      "expected_custom": {
+        "level": 4,
+        "pid": 30133,
+        "timestamp": 1767493937000,
+        "version": "3.4.0"
+      },
+      "expected_message": "collectGpuInfo: GPU collection thread stopped responding. GPU information not updated.",
+      "expected_status": "warn",
+      "expected_service": null,
+      "expected_timestamp": 1767493937000,
+      "expected_tags": [
+        "source:LOGS_SOURCE",
+        "log_type:system"
+      ]
+    },
+    {
+      "sample": "Feb 15 22:02:12 2025 7288 4 10.1 write_jobinfo_report(): Cannot open your job file: /home/test-user/.lsbatch/8322342.23.10",
+      "input_tags": [
+        "log_type:system"
+      ],
+      "expected_custom": {
+        "level": 4,
+        "pid": 7288,
+        "timestamp": 1739656932000,
+        "version": "10.1"
+      },
+      "expected_message": "write_jobinfo_report(): Cannot open your job file: /home/test-user/.lsbatch/8322342.23.10",
+      "expected_status": "warn",
+      "expected_service": null,
+      "expected_timestamp": 1739656932000,
+      "expected_tags": [
+        "source:LOGS_SOURCE",
+        "log_type:system"
+      ]
+    }
+  ]
+}

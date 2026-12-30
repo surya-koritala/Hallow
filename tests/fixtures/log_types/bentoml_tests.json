@@ -1,0 +1,56 @@
+{
+  "id": "bentoml",
+  "upstream_repo": "DataDog/integrations-core",
+  "upstream_commit": "2627b93a14969f0006156d0c58514ed9950f6bb8",
+  "upstream_path": "bentoml/assets/logs/bentoml_tests.yaml",
+  "license": "BSD-3-Clause",
+  "tests": [
+    {
+      "sample": "2025-10-22T15:49:41-0400 [INFO] [entry_service:Summarization:1] 127.0.0.1:50870 (scheme=http,method=POST,path=/summarize,type=application/json,length=227) (status=200,type=text/plain; charset=utf-8,length=407) 5890.581ms (trace=ab27d3de318c77adc1a75e34786fb557,span=29583fecc118996f,sampled=0,service.name=Summarization)",
+      "expected_custom": {
+        "bentoml": {
+          "client": {
+            "ip": "127.0.0.1",
+            "port": 50870.0
+          },
+          "component_name": "entry_service",
+          "request": {
+            "latency_ms": 5890.581,
+            "length": 227,
+            "method": "POST",
+            "path": "/summarize",
+            "scheme": "http",
+            "type": "application/json"
+          },
+          "response": {
+            "charset": "utf-8",
+            "code": 200.0,
+            "length": 407.0,
+            "type": "text/plain;"
+          },
+          "service": {
+            "instance": 1.0,
+            "name": "Summarization"
+          }
+        },
+        "level": "INFO",
+        "timestamp": 1761162581000,
+        "tracing": {
+          "sampled": 0,
+          "service": {
+            "name": "Summarization"
+          },
+          "span_id": "29583fecc118996f",
+          "trace_id": "ab27d3de318c77adc1a75e34786fb557"
+        }
+      },
+      "expected_message": "2025-10-22T15:49:41-0400 [INFO] [entry_service:Summarization:1] 127.0.0.1:50870 (scheme=http,method=POST,path=/summarize,type=application/json,length=227) (status=200,type=text/plain; charset=utf-8,length=407) 5890.581ms (trace=ab27d3de318c77adc1a75e34786fb557,span=29583fecc118996f,sampled=0,service.name=Summarization)",
+      "expected_status": "info",
+      "expected_service": "Summarization",
+      "expected_timestamp": 1761162581000,
+      "expected_tags": [
+        "source:LOGS_SOURCE"
+      ]
+    }
+  ]
+}

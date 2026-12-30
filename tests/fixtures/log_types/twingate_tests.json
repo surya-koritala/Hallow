@@ -1,0 +1,126 @@
+{
+  "id": "twingate",
+  "upstream_repo": "DataDog/integrations-extras",
+  "upstream_commit": "567afe854d24e7e1b79396ea1e57af3170fa5645",
+  "upstream_path": "twingate/assets/logs/twingate_tests.yaml",
+  "license": "BSD-3-Clause",
+  "tests": [
+    {
+      "sample": "{\n  \"event_type\" : \"established_connection\",\n  \"connector\" : {\n    \"name\" : \"fine-jackal\",\n    \"id\" : \"41731\"\n  },\n  \"resource\" : {\n    \"address\" : \"www.twingate.com\",\n    \"id\" : \"504252\",\n    \"applied_rule\" : \"www.twingate.com\"\n  },\n  \"relays\" : [ {\n    \"port\" : 30000,\n    \"ip\" : \"35.188.149.148\",\n    \"name\" : \"relaybalancer+https://relays.stg.opstg.com\"\n  }, {\n    \"port\" : 30001,\n    \"ip\" : \"35.188.149.148\",\n    \"name\" : \"relaybalancer+https://relays.stg.opstg.com\"\n  }, {\n    \"port\" : 30002,\n    \"ip\" : \"35.188.149.148\",\n    \"name\" : \"relaybalancer+https://relays.stg.opstg.com\"\n  } ],\n  \"connection\" : {\n    \"protocol\" : \"tcp\",\n    \"resource_port\" : 443,\n    \"client_geo\" : {\n      \"continent\" : {\n        \"code\" : \"EU\",\n        \"name\" : \"Europe\"\n      },\n      \"country\" : {\n        \"name\" : \"United Kingdom\",\n        \"iso_code\" : \"GB\"\n      },\n      \"subdivision\" : {\n        \"name\" : \"England\"\n      },\n      \"as\" : {\n        \"number\" : \"AS56478\",\n        \"route\" : \"137.220.72.0/21\",\n        \"domain\" : \"hyperoptic.com\",\n        \"name\" : \"Hyperoptic Ltd\",\n        \"type\" : \"isp\"\n      },\n      \"city\" : {\n        \"name\" : \"London\"\n      },\n      \"timezone\" : \"Europe/London\",\n      \"ipAddress\" : \"137.220.73.91\",\n      \"location\" : {\n        \"latitude\" : 51.5085,\n        \"longitude\" : -0.1257\n      }\n    },\n    \"client_ip\" : \"137.220.73.91\",\n    \"cbct_freshness\" : 176,\n    \"id\" : \"ba8d113d-6226187c-a-5000100-634fd731-7dcd8\",\n    \"resource_ip\" : \"52.56.244.77\"\n  },\n  \"journald\" : {\n    \"_PID\" : \"369075\",\n    \"_SYSTEMD_INVOCATION_ID\" : \"79fe4f1561d24c7e97ef10981e97a85d\",\n    \"_CAP_EFFECTIVE\" : \"0\",\n    \"PRIORITY\" : \"6\",\n    \"_SYSTEMD_CGROUP\" : \"/system.slice/twingate-connector.service\",\n    \"_GID\" : \"65326\",\n    \"_SELINUX_CONTEXT\" : \"unconfined\\n\",\n    \"_MACHINE_ID\" : \"5a282c8a612e4ce89d37357ab9799753\",\n    \"_COMM\" : \"twingate-connec\",\n    \"_STREAM_ID\" : \"ac0d02dbe26046508ed18e06ba50b941\",\n    \"_BOOT_ID\" : \"22d374d78ac34ffb86b955ebf0524bb1\",\n    \"_SYSTEMD_UNIT\" : \"twingate-connector.service\",\n    \"_TRANSPORT\" : \"stdout\",\n    \"_CMDLINE\" : \"/usr/bin/twingate-connector --systemd-watchdog\",\n    \"SYSLOG_IDENTIFIER\" : \"twingate-connector\",\n    \"_SYSTEMD_SLICE\" : \"system.slice\",\n    \"SYSLOG_FACILITY\" : \"3\",\n    \"_UID\" : \"65326\",\n    \"_HOSTNAME\" : \"ip-172-30-2-209\",\n    \"_EXE\" : \"/usr/bin/twingate-connector\"\n  },\n  \"user\" : {\n    \"id\" : \"13610\",\n    \"email\" : \"chen@twingate.com\"\n  },\n  \"device\" : {\n    \"id\" : \"86813\"\n  },\n  \"remote_network\" : {\n    \"name\" : \"datadog partner\",\n    \"id\" : \"90490\"\n  },\n  \"timestamp\" : 1666176817571\n}",
+      "expected_custom": {
+        "connection": {
+          "cbct_freshness": 176,
+          "client_geo": {
+            "as": {
+              "domain": "hyperoptic.com",
+              "name": "Hyperoptic Ltd",
+              "number": "AS56478",
+              "route": "137.220.72.0/21",
+              "type": "isp"
+            },
+            "city": {
+              "name": "London"
+            },
+            "continent": {
+              "code": "EU",
+              "name": "Europe"
+            },
+            "country": {
+              "iso_code": "GB",
+              "name": "United Kingdom"
+            },
+            "ipAddress": "137.220.73.91",
+            "location": {
+              "latitude": 51.5085,
+              "longitude": -0.1257
+            },
+            "subdivision": {
+              "name": "England"
+            },
+            "timezone": "Europe/London"
+          },
+          "id": "ba8d113d-6226187c-a-5000100-634fd731-7dcd8",
+          "resource_ip": "52.56.244.77",
+          "resource_port": 443
+        },
+        "connector": {
+          "id": "41731",
+          "name": "fine-jackal"
+        },
+        "device": {
+          "id": "86813"
+        },
+        "evt": {
+          "name": "established_connection"
+        },
+        "journald": {
+          "PRIORITY": "6",
+          "SYSLOG_FACILITY": "3",
+          "SYSLOG_IDENTIFIER": "twingate-connector",
+          "_BOOT_ID": "22d374d78ac34ffb86b955ebf0524bb1",
+          "_CAP_EFFECTIVE": "0",
+          "_CMDLINE": "/usr/bin/twingate-connector --systemd-watchdog",
+          "_COMM": "twingate-connec",
+          "_EXE": "/usr/bin/twingate-connector",
+          "_GID": "65326",
+          "_HOSTNAME": "ip-172-30-2-209",
+          "_MACHINE_ID": "5a282c8a612e4ce89d37357ab9799753",
+          "_PID": "369075",
+          "_SELINUX_CONTEXT": "unconfined\n",
+          "_STREAM_ID": "ac0d02dbe26046508ed18e06ba50b941",
+          "_SYSTEMD_CGROUP": "/system.slice/twingate-connector.service",
+          "_SYSTEMD_INVOCATION_ID": "79fe4f1561d24c7e97ef10981e97a85d",
+          "_SYSTEMD_SLICE": "system.slice",
+          "_SYSTEMD_UNIT": "twingate-connector.service",
+          "_TRANSPORT": "stdout",
+          "_UID": "65326"
+        },
+        "network": {
+          "client": {
+            "geoip": {},
+            "ip": "137.220.73.91"
+          },
+          "transport": "tcp"
+        },
+        "relays": [
+          {
+            "ip": "35.188.149.148",
+            "name": "relaybalancer+https://relays.stg.opstg.com",
+            "port": 30000
+          },
+          {
+            "ip": "35.188.149.148",
+            "name": "relaybalancer+https://relays.stg.opstg.com",
+            "port": 30001
+          },
+          {
+            "ip": "35.188.149.148",
+            "name": "relaybalancer+https://relays.stg.opstg.com",
+            "port": 30002
+          }
+        ],
+        "remote_network": {
+          "id": "90490",
+          "name": "datadog partner"
+        },
+        "resource": {
+          "address": "www.twingate.com",
+          "applied_rule": "www.twingate.com",
+          "id": "504252"
+        },
+        "timestamp": 1666176817571,
+        "usr": {
+          "email": "chen@twingate.com",
+          "id": "13610"
+        }
+      },
+      "expected_message": "{\n  \"event_type\" : \"established_connection\",\n  \"connector\" : {\n    \"name\" : \"fine-jackal\",\n    \"id\" : \"41731\"\n  },\n  \"resource\" : {\n    \"address\" : \"www.twingate.com\",\n    \"id\" : \"504252\",\n    \"applied_rule\" : \"www.twingate.com\"\n  },\n  \"relays\" : [ {\n    \"port\" : 30000,\n    \"ip\" : \"35.188.149.148\",\n    \"name\" : \"relaybalancer+https://relays.stg.opstg.com\"\n  }, {\n    \"port\" : 30001,\n    \"ip\" : \"35.188.149.148\",\n    \"name\" : \"relaybalancer+https://relays.stg.opstg.com\"\n  }, {\n    \"port\" : 30002,\n    \"ip\" : \"35.188.149.148\",\n    \"name\" : \"relaybalancer+https://relays.stg.opstg.com\"\n  } ],\n  \"connection\" : {\n    \"protocol\" : \"tcp\",\n    \"resource_port\" : 443,\n    \"client_geo\" : {\n      \"continent\" : {\n        \"code\" : \"EU\",\n        \"name\" : \"Europe\"\n      },\n      \"country\" : {\n        \"name\" : \"United Kingdom\",\n        \"iso_code\" : \"GB\"\n      },\n      \"subdivision\" : {\n        \"name\" : \"England\"\n      },\n      \"as\" : {\n        \"number\" : \"AS56478\",\n        \"route\" : \"137.220.72.0/21\",\n        \"domain\" : \"hyperoptic.com\",\n        \"name\" : \"Hyperoptic Ltd\",\n        \"type\" : \"isp\"\n      },\n      \"city\" : {\n        \"name\" : \"London\"\n      },\n      \"timezone\" : \"Europe/London\",\n      \"ipAddress\" : \"137.220.73.91\",\n      \"location\" : {\n        \"latitude\" : 51.5085,\n        \"longitude\" : -0.1257\n      }\n    },\n    \"client_ip\" : \"137.220.73.91\",\n    \"cbct_freshness\" : 176,\n    \"id\" : \"ba8d113d-6226187c-a-5000100-634fd731-7dcd8\",\n    \"resource_ip\" : \"52.56.244.77\"\n  },\n  \"journald\" : {\n    \"_PID\" : \"369075\",\n    \"_SYSTEMD_INVOCATION_ID\" : \"79fe4f1561d24c7e97ef10981e97a85d\",\n    \"_CAP_EFFECTIVE\" : \"0\",\n    \"PRIORITY\" : \"6\",\n    \"_SYSTEMD_CGROUP\" : \"/system.slice/twingate-connector.service\",\n    \"_GID\" : \"65326\",\n    \"_SELINUX_CONTEXT\" : \"unconfined\\n\",\n    \"_MACHINE_ID\" : \"5a282c8a612e4ce89d37357ab9799753\",\n    \"_COMM\" : \"twingate-connec\",\n    \"_STREAM_ID\" : \"ac0d02dbe26046508ed18e06ba50b941\",\n    \"_BOOT_ID\" : \"22d374d78ac34ffb86b955ebf0524bb1\",\n    \"_SYSTEMD_UNIT\" : \"twingate-connector.service\",\n    \"_TRANSPORT\" : \"stdout\",\n    \"_CMDLINE\" : \"/usr/bin/twingate-connector --systemd-watchdog\",\n    \"SYSLOG_IDENTIFIER\" : \"twingate-connector\",\n    \"_SYSTEMD_SLICE\" : \"system.slice\",\n    \"SYSLOG_FACILITY\" : \"3\",\n    \"_UID\" : \"65326\",\n    \"_HOSTNAME\" : \"ip-172-30-2-209\",\n    \"_EXE\" : \"/usr/bin/twingate-connector\"\n  },\n  \"user\" : {\n    \"id\" : \"13610\",\n    \"email\" : \"chen@twingate.com\"\n  },\n  \"device\" : {\n    \"id\" : \"86813\"\n  },\n  \"remote_network\" : {\n    \"name\" : \"datadog partner\",\n    \"id\" : \"90490\"\n  },\n  \"timestamp\" : 1666176817571\n}",
+      "expected_status": null,
+      "expected_service": null,
+      "expected_timestamp": null,
+      "expected_tags": [
+        "source:LOGS_SOURCE"
+      ]
+    }
+  ]
+}

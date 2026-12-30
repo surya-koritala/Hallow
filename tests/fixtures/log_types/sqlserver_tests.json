@@ -1,0 +1,75 @@
+{
+  "id": "sqlserver",
+  "upstream_repo": "DataDog/integrations-core",
+  "upstream_commit": "2627b93a14969f0006156d0c58514ed9950f6bb8",
+  "upstream_path": "sqlserver/assets/logs/sqlserver_tests.yaml",
+  "license": "BSD-3-Clause",
+  "tests": [
+    {
+      "sample": "2020-05-12 12:10:54.49 spid51      Using 'dbghelp.dll' version '4.0.5'",
+      "expected_custom": {
+        "logger": {
+          "thread_name": "spid51"
+        },
+        "timestamp": 1589285454490
+      },
+      "expected_message": "Using 'dbghelp.dll' version '4.0.5'",
+      "expected_status": null,
+      "expected_service": null,
+      "expected_timestamp": 1589285454490,
+      "expected_tags": [
+        "source:LOGS_SOURCE"
+      ]
+    },
+    {
+      "sample": "2020-05-12 12:12:37.01 spid51      Warning: The join order has been enforced because a local join hint is used.",
+      "expected_custom": {
+        "level": "Warning",
+        "logger": {
+          "thread_name": "spid51"
+        },
+        "timestamp": 1589285557010
+      },
+      "expected_message": "The join order has been enforced because a local join hint is used.",
+      "expected_status": "warn",
+      "expected_service": null,
+      "expected_timestamp": 1589285557010,
+      "expected_tags": [
+        "source:LOGS_SOURCE"
+      ]
+    },
+    {
+      "sample": "2018-05-16 10:38:27.86 spid52      Error: 5105, Severity: 16, State: 2.",
+      "expected_custom": {
+        "level": "Error",
+        "logger": {
+          "thread_name": "spid52"
+        },
+        "timestamp": 1526467107860
+      },
+      "expected_message": "5105, Severity: 16, State: 2.",
+      "expected_status": "error",
+      "expected_service": null,
+      "expected_timestamp": 1526467107860,
+      "expected_tags": [
+        "source:LOGS_SOURCE"
+      ]
+    },
+    {
+      "sample": "2020-05-12 12:05:52.12 Server      Microsoft SQL Server 2017 (RTM-CU20) (KB4541283) - 14.0.3294.2 (X64)\n    Mar 13 2020 14:53:45\n    Copyright (C) 2017 Microsoft Corporation\n    Developer Edition (64-bit) on Linux (Ubuntu 16.04.6 LTS)",
+      "expected_custom": {
+        "logger": {
+          "thread_name": "Server"
+        },
+        "timestamp": 1589285152120
+      },
+      "expected_message": "Microsoft SQL Server 2017 (RTM-CU20) (KB4541283) - 14.0.3294.2 (X64)\n    Mar 13 2020 14:53:45\n    Copyright (C) 2017 Microsoft Corporation\n    Developer Edition (64-bit) on Linux (Ubuntu 16.04.6 LTS)",
+      "expected_status": null,
+      "expected_service": null,
+      "expected_timestamp": 1589285152120,
+      "expected_tags": [
+        "source:LOGS_SOURCE"
+      ]
+    }
+  ]
+}

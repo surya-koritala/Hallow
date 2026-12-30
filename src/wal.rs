@@ -3,11 +3,12 @@
 //! and pod restarts without violating Hallow's OOM-proof or disk-bounded guarantees.
 
 use crate::config::LogLevel;
+use crate::destinations::compress_outbound;
 use crate::exporter::{ExportJob, ExportKind};
 use crate::obslog::RateLimitedLog;
 use bytes::Bytes;
 use flate2::Crc;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write as _;
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, Write as _};
@@ -18,9 +19,14 @@ use tokio::sync::watch;
 
 const WAL_MAGIC: [u8; 4] = *b"HWL1";
 const WAL_MAGIC_V2: [u8; 4] = *b"HWL2";
+/// Versions before 0.29 cannot read these.
+const WAL_MAGIC_V3: [u8; 4] = *b"HWL3";
 const PROGRESS_MAGIC: [u8; 4] = *b"HWP1";
 const FRAME_HEADER_LEN: usize = 20;
 const FRAME_HEADER_LEN_V2: usize = 28;
+const FRAME_HEADER_LEN_V3: usize = 32;
+/// How the payload of an `HWL3` frame is compressed.
+const CODEC_ZSTD: u8 = 1;
 const PROGRESS_FILE_LEN: usize = 16;
 const MAX_FRAME_PAYLOAD_BYTES: usize = 64 * 1024 * 1024;
 
@@ -30,6 +36,64 @@ const MAX_FRAME_PAYLOAD_BYTES: usize = 64 * 1024 * 1024;
 pub struct WalFrame {
     pub job: ExportJob,
     pub batch_uid: u64,
+}
+
+impl WalFrame {
+    /// The frames in the bytes of a segment, up to the first that is damaged.
+    pub(crate) fn all_of(segment: &[u8]) -> Vec<Self> {
+        decode_frames(&Bytes::copy_from_slice(segment)).0
+    }
+}
+
+/// An [`ExportJob`] in the form that goes to the disk.
+#[derive(Debug)]
+pub(crate) struct Frame {
+    header: Vec<u8>,
+    payload: Bytes,
+    /// Its size on the disk if it were not compressed.
+    raw_bytes: usize,
+    item_count: usize,
+}
+
+impl Frame {
+    /// Every version can read it.
+    pub(crate) fn plain(job: &ExportJob, batch_uid: u64) -> Self {
+        let (kind, items, payload) = (job.kind, job.item_count, &job.payload);
+        let header = if batch_uid == 0 {
+            encode_frame_header(kind, items, payload).to_vec()
+        } else {
+            encode_frame_header_v2(kind, items, batch_uid, payload).to_vec()
+        };
+        Self {
+            raw_bytes: header.len() + payload.len(),
+            header,
+            payload: payload.clone(),
+            item_count: items,
+        }
+    }
+
+    /// Takes several times less room for text.
+    pub(crate) fn compressed(job: &ExportJob, batch_uid: u64) -> Self {
+        let raw = &job.payload;
+        if raw.len() > MAX_FRAME_PAYLOAD_BYTES {
+            return Self::plain(job, batch_uid);
+        }
+        let (packed, codec) = compress_outbound("zstd", raw.clone());
+        if codec.is_none() || packed.len() >= raw.len() {
+            return Self::plain(job, batch_uid);
+        }
+        let header = encode_frame_header_v3(job, batch_uid, &packed);
+        Self {
+            header: header.to_vec(),
+            payload: packed,
+            raw_bytes: FRAME_HEADER_LEN_V3 + raw.len(),
+            item_count: job.item_count,
+        }
+    }
+
+    const fn len(&self) -> usize {
+        self.header.len() + self.payload.len()
+    }
 }
 
 /// Lock-free WAL counters published on `/metrics`.
@@ -63,6 +127,63 @@ struct ActiveWriter {
     seg_id: u64,
     file: Arc<File>,
     bytes: u64,
+    /// The same without compression, so that a segment read back into memory has the usual size.
+    raw_bytes: u64,
+}
+
+/// What is known of a segment on the disk.
+#[derive(Debug, Default)]
+struct Segment {
+    bytes: u64,
+    raw_bytes: u64,
+    /// `0` for one of an earlier run that was not read yet. The same goes for `events`.
+    frames: u64,
+    events: u64,
+    /// So many of its first frames have arrived, and are not sent again after a restart either.
+    progress: usize,
+    /// Others that have arrived.
+    arrived: BTreeSet<usize>,
+    /// Somebody sends it, see [`DiskWal::take_oldest`].
+    is_taken: bool,
+}
+
+/// A segment for one sender alone, until it is given back or deleted.
+#[derive(Debug)]
+pub(crate) struct TakenSegment {
+    pub(crate) id: u64,
+    pub(crate) progress: usize,
+    pub(crate) arrived: BTreeSet<usize>,
+    path: PathBuf,
+}
+
+/// What is in a segment.
+#[derive(Debug)]
+pub(crate) struct SegmentFrames {
+    /// Those that still have to be sent, with their place in the segment.
+    pub(crate) left: Vec<(usize, WalFrame)>,
+    pub(crate) total: usize,
+    corrupt: u64,
+}
+
+impl TakenSegment {
+    /// Reads megabytes, so nobody should wait for this with the queue locked. `None` if the file is
+    /// gone.
+    pub(crate) fn read(&self) -> io::Result<Option<SegmentFrames>> {
+        let raw = match fs::read(&self.path) {
+            Ok(raw) => Bytes::from(raw),
+            Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(None),
+            Err(err) => return Err(err),
+        };
+        let (frames, corrupt) = decode_frames(&raw);
+        let total = frames.len();
+        let is_left = |i: usize| i >= self.progress && !self.arrived.contains(&i);
+        let left = frames.into_iter().enumerate().filter(|(i, _)| is_left(*i));
+        Ok(Some(SegmentFrames {
+            left: left.collect(),
+            total,
+            corrupt,
+        }))
+    }
 }
 
 /// Policy governing what [`DiskWal`] does when appending a frame would exceed `max_disk_bytes`.
@@ -223,15 +344,8 @@ pub struct DiskWal {
     sync: Option<Arc<WalSync>>,
     full_policy: WalFullPolicy,
     next_seg_id: u64,
-    /// All segments currently on disk (`seg_id -> size_bytes`), ordered oldest-first.
-    segments: BTreeMap<u64, u64>,
-    /// Tracked frame count per segment (`seg_id -> frame_count`) for accurate replay accounting.
-    segment_frames: BTreeMap<u64, u64>,
-    /// Tracked total event count per segment (`seg_id -> event_count`) for exact eviction drop metrics.
-    segment_events: BTreeMap<u64, u64>,
-    /// Persisted replay progress per segment (`seg_id -> completed_frames`) so a failure
-    /// mid-segment resumes from the failing frame rather than resending already-acked frames.
-    segment_progress: BTreeMap<u64, usize>,
+    /// All segments on the disk, the oldest first.
+    segments: BTreeMap<u64, Segment>,
     total_bytes: u64,
     active: Option<ActiveWriter>,
     metrics: Arc<WalMetrics>,
@@ -291,7 +405,7 @@ impl DiskWal {
     ) -> io::Result<Self> {
         fs::create_dir_all(&dir)?;
 
-        let mut segments = BTreeMap::new();
+        let mut segments: BTreeMap<u64, Segment> = BTreeMap::new();
         let mut raw_progress: Vec<(u64, PathBuf)> = Vec::new();
         let mut total_bytes = 0u64;
         let mut max_id = 0u64;
@@ -305,7 +419,12 @@ impl DiskWal {
                     let _ = fs::remove_file(&path);
                     continue;
                 }
-                segments.insert(seg_id, len);
+                let segment = Segment {
+                    bytes: len,
+                    raw_bytes: len,
+                    ..Segment::default()
+                };
+                segments.insert(seg_id, segment);
                 total_bytes = total_bytes.saturating_add(len);
                 max_id = max_id.max(seg_id);
             } else if let Some(seg_id) = parse_progress_segment_id(&path) {
@@ -315,16 +434,15 @@ impl DiskWal {
             }
         }
 
-        let mut segment_progress = BTreeMap::new();
         for (seg_id, path) in raw_progress {
-            if !segments.contains_key(&seg_id) {
+            let Some(segment) = segments.get_mut(&seg_id) else {
                 let _ = fs::remove_file(&path);
                 continue;
-            }
+            };
             if let Ok(bytes) = fs::read(&path)
                 && let Some(completed) = decode_progress_file(&bytes)
             {
-                segment_progress.insert(seg_id, completed);
+                segment.progress = completed;
             } else {
                 // Corrupt progress sidecar: discard and fall back to frame 0 (at-least-once).
                 let _ = fs::remove_file(&path);
@@ -342,9 +460,6 @@ impl DiskWal {
             full_policy,
             next_seg_id: max_id.saturating_add(1),
             segments,
-            segment_frames: BTreeMap::new(),
-            segment_events: BTreeMap::new(),
-            segment_progress,
             total_bytes,
             active: None,
             metrics,
@@ -374,21 +489,50 @@ impl DiskWal {
         Some((oldest, ids.next_back().copied().unwrap_or(oldest)))
     }
 
-    /// Events in all segments on disk.
-    pub fn pending_events(&self) -> u64 {
-        self.segment_events.values().sum()
+    /// All segments on disk, the oldest first.
+    pub(crate) fn segments(&self) -> impl Iterator<Item = u64> {
+        self.segments.keys().copied()
     }
 
-    /// Whether waiting for more bytes would not make the oldest segment any larger.
-    #[inline]
-    pub fn has_full_segment(&self) -> bool {
-        self.total_bytes >= self.segment_bytes.min(self.max_disk_bytes / 2)
+    /// Change the limits, and whether what is appended has to survive a crash of the machine.
+    pub(crate) fn set_limits(&mut self, max_disk_bytes: u64, segment_bytes: u64, flushes: bool) {
+        self.max_disk_bytes = max_disk_bytes.max(64 * 1024);
+        self.segment_bytes = segment_bytes.clamp(4 * 1024, self.max_disk_bytes);
+        if flushes != self.sync.is_some() {
+            self.seal_active();
+            self.sync = flushes.then(|| Arc::new(WalSync::new()));
+        }
+    }
+
+    /// The oldest segment that nobody sends.
+    pub(crate) fn oldest_waiting(&self) -> Option<u64> {
+        let mut segments = self.segments.iter();
+        Some(*segments.find(|(_, segment)| !segment.is_taken)?.0)
+    }
+
+    /// Whether what nobody sends yet has at least so many bytes or events, or fills a segment.
+    pub(crate) fn has_batch(&self, bytes: u64, events: u64) -> bool {
+        let bytes = bytes.min(self.segment_bytes).min(self.max_disk_bytes / 2);
+        let (mut has_bytes, mut has_events) = (0, 0);
+        self.segments.values().any(|segment| {
+            if !segment.is_taken {
+                has_bytes += segment.raw_bytes;
+                has_events += segment.events;
+            }
+            has_bytes >= bytes || has_events >= events
+        })
     }
 
     /// Configured maximum disk capacity in bytes.
     #[inline]
     pub const fn max_disk_bytes(&self) -> u64 {
         self.max_disk_bytes
+    }
+
+    /// Whether there is no room at all.
+    #[inline]
+    pub(crate) const fn is_full(&self) -> bool {
+        self.total_bytes >= self.max_disk_bytes
     }
 
     /// Returns `true` if appending `incoming_bytes` would exceed `max_disk_bytes`.
@@ -436,20 +580,23 @@ impl DiskWal {
         batch_uid: u64,
         policy: WalFullPolicy,
     ) -> Result<WalAppendStats, WalAppendError> {
-        let payload = job.payload.as_ref();
-        if payload.len() > MAX_FRAME_PAYLOAD_BYTES {
+        self.append_frame(&Frame::plain(job, batch_uid), policy)
+    }
+
+    /// The same for a frame that was made without the lock.
+    pub(crate) fn append_frame(
+        &mut self,
+        frame: &Frame,
+        policy: WalFullPolicy,
+    ) -> Result<WalAppendStats, WalAppendError> {
+        if frame.payload.len() > MAX_FRAME_PAYLOAD_BYTES {
             return Err(WalAppendError::Io(io::Error::new(
                 io::ErrorKind::InvalidInput,
                 "WAL payload exceeds 64MiB frame limit",
             )));
         }
-
-        let header_len = if batch_uid == 0 {
-            FRAME_HEADER_LEN
-        } else {
-            FRAME_HEADER_LEN_V2
-        };
-        let frame_len = (header_len + payload.len()) as u64;
+        let frame_len = frame.len() as u64;
+        let raw_len = frame.raw_bytes as u64;
         if policy != WalFullPolicy::AllowOverflow && frame_len > self.max_disk_bytes {
             return Err(WalAppendError::Io(io::Error::new(
                 io::ErrorKind::InvalidInput,
@@ -469,7 +616,7 @@ impl DiskWal {
                 // Rotate active segment before evicting so active segment isn't partially truncated.
                 if let Some(ref act) = self.active
                     && act.bytes > 0
-                    && act.bytes.saturating_add(frame_len) > self.segment_bytes
+                    && act.raw_bytes.saturating_add(raw_len) > self.segment_bytes
                 {
                     self.seal_active();
                 }
@@ -480,7 +627,7 @@ impl DiskWal {
         // Rotate active segment if adding this frame would exceed target segment_bytes.
         if let Some(ref act) = self.active
             && act.bytes > 0
-            && (act.bytes.saturating_add(frame_len) > self.segment_bytes
+            && (act.raw_bytes.saturating_add(raw_len) > self.segment_bytes
                 || self.sync.as_ref().is_some_and(|s| s.is_broken(&act.file)))
         {
             self.seal_active();
@@ -491,24 +638,20 @@ impl DiskWal {
             self.next_seg_id = self.next_seg_id.saturating_add(1);
             let path = self.segment_path(seg_id);
             let file = OpenOptions::new().create(true).append(true).open(path)?;
-            self.segments.insert(seg_id, 0);
+            self.segments.insert(seg_id, Segment::default());
             self.active = Some(ActiveWriter {
                 seg_id,
                 file: Arc::new(file),
                 bytes: 0,
+                raw_bytes: 0,
             });
         }
 
         let mut append = 0;
         if let Some(ref mut act) = self.active {
             let mut file: &File = &act.file;
-            let written = if batch_uid == 0 {
-                file.write_all(&encode_frame_header(job.kind, job.item_count, payload))
-            } else {
-                let header = encode_frame_header_v2(job.kind, job.item_count, batch_uid, payload);
-                file.write_all(&header)
-            };
-            if let Err(err) = written.and_then(|()| file.write_all(payload)) {
+            let written = file.write_all(&frame.header);
+            if let Err(err) = written.and_then(|()| file.write_all(&frame.payload)) {
                 // Nothing after half a frame could be read.
                 let _ = file.set_len(act.bytes);
                 self.seal_active();
@@ -518,14 +661,13 @@ impl DiskWal {
                 append = sync.appended(&act.file);
             }
             act.bytes = act.bytes.saturating_add(frame_len);
-            if let Some(entry) = self.segments.get_mut(&act.seg_id) {
-                *entry = act.bytes;
+            act.raw_bytes = act.raw_bytes.saturating_add(raw_len);
+            if let Some(segment) = self.segments.get_mut(&act.seg_id) {
+                segment.bytes = act.bytes;
+                segment.raw_bytes = act.raw_bytes;
+                segment.frames += 1;
+                segment.events += frame.item_count.max(1) as u64;
             }
-            let frames = self.segment_frames.entry(act.seg_id).or_insert(0);
-            *frames = frames.saturating_add(1);
-            let ev_add = u64::try_from(job.item_count.max(1)).unwrap_or(u64::MAX);
-            let evs = self.segment_events.entry(act.seg_id).or_insert(0);
-            *evs = evs.saturating_add(ev_add);
             self.total_bytes = self.total_bytes.saturating_add(frame_len);
             self.metrics
                 .disk_bytes
@@ -548,68 +690,43 @@ impl DiskWal {
         }
     }
 
-    /// Inspect the oldest pending segment without deleting it, verifying every CRC-32 frame.
-    ///
-    /// If a segment contains zero valid frames (empty or wholly corrupt), it is deleted
-    /// immediately and scanning advances to the next oldest segment.
-    ///
-    /// # Errors
-    /// Returns `io::Error` if reading a segment file fails.
-    pub fn peek_oldest_segment(&mut self) -> io::Result<Option<(u64, Vec<ExportJob>)>> {
-        let Some((seg_id, start_idx, frames)) = self.peek_oldest_segment_with_progress()? else {
-            return Ok(None);
-        };
-        let remaining = frames.into_iter().skip(start_idx).map(|f| f.job).collect();
-        Ok(Some((seg_id, remaining)))
+    /// Give the oldest segment that nobody sends to one sender. It has to be read then, see
+    /// [`TakenSegment::read`], and given back or deleted in the end.
+    pub(crate) fn take_oldest(&mut self) -> Option<TakenSegment> {
+        let id = self.oldest_waiting()?;
+        if self
+            .active
+            .as_ref()
+            .is_some_and(|active| active.seg_id == id)
+        {
+            self.seal_active();
+        }
+        let path = self.segment_path(id);
+        let segment = self.segments.get_mut(&id)?;
+        segment.is_taken = true;
+        Some(TakenSegment {
+            id,
+            progress: segment.progress,
+            arrived: segment.arrived.clone(),
+            path,
+        })
     }
 
-    /// Inspect the oldest pending segment together with its persisted frame-level replay
-    /// progress (`completed_frames`) and each frame's `batch_uid`.
-    ///
-    /// If a segment contains zero valid frames or its persisted progress already covers all
-    /// frames (e.g., crash occurred after checkpointing the final frame before segment delete),
-    /// the segment and its `.progress` sidecar are cleaned up and scanning advances cleanly.
-    ///
-    /// # Errors
-    /// Returns `io::Error` if reading a segment file fails.
-    pub fn peek_oldest_segment_with_progress(
-        &mut self,
-    ) -> io::Result<Option<(u64, usize, Vec<WalFrame>)>> {
-        loop {
-            let Some(&oldest_id) = self.segments.keys().next() else {
-                return Ok(None);
-            };
-            if self.active.as_ref().is_some_and(|a| a.seg_id == oldest_id) {
-                self.seal_active();
-            }
+    /// What was found in a segment that was taken.
+    pub(crate) fn note_frames(&mut self, seg_id: u64, frames: &SegmentFrames) {
+        self.metrics
+            .corrupt_records
+            .fetch_add(frames.corrupt, Ordering::Relaxed);
+        if let Some(segment) = self.segments.get_mut(&seg_id) {
+            segment.frames = frames.total as u64;
+        }
+    }
 
-            let path = self.segment_path(oldest_id);
-            let raw = match fs::read(&path) {
-                Ok(b) => b,
-                Err(err) if err.kind() == io::ErrorKind::NotFound => {
-                    self.remove_progress_files(oldest_id);
-                    self.remove_segment_bookkeeping(oldest_id);
-                    continue;
-                }
-                Err(err) => return Err(err),
-            };
-
-            let (frames, corrupt) = decode_segment_frames_v2(&raw);
-            if corrupt > 0 {
-                self.metrics
-                    .corrupt_records
-                    .fetch_add(corrupt, Ordering::Relaxed);
-            }
-            let completed = self.segment_progress.get(&oldest_id).copied().unwrap_or(0);
-            if frames.is_empty() || completed >= frames.len() {
-                let _ = fs::remove_file(&path);
-                self.remove_progress_files(oldest_id);
-                self.remove_segment_bookkeeping(oldest_id);
-                continue;
-            }
-            self.segment_frames
-                .insert(oldest_id, u64::try_from(frames.len()).unwrap_or(u64::MAX));
-            return Ok(Some((oldest_id, completed, frames)));
+    /// Others may take the segment again. The `arrived` frames are not sent again.
+    pub(crate) fn give_back(&mut self, seg_id: u64, arrived: BTreeSet<usize>) {
+        if let Some(segment) = self.segments.get_mut(&seg_id) {
+            segment.is_taken = false;
+            segment.arrived = arrived;
         }
     }
 
@@ -624,10 +741,9 @@ impl DiskWal {
         seg_id: u64,
         completed_frames: usize,
     ) -> io::Result<()> {
-        if !self.segments.contains_key(&seg_id) {
+        let Some(prev) = self.segments.get(&seg_id).map(|s| s.progress) else {
             return Ok(());
-        }
-        let prev = self.segment_progress.get(&seg_id).copied().unwrap_or(0);
+        };
         if completed_frames <= prev {
             return Ok(());
         }
@@ -644,7 +760,9 @@ impl DiskWal {
             f.write_all(&encoded)?;
         }
         fs::rename(&tmp_path, &final_path)?;
-        self.segment_progress.insert(seg_id, completed_frames);
+        if let Some(segment) = self.segments.get_mut(&seg_id) {
+            segment.progress = completed_frames;
+        }
         let delta = u64::try_from(completed_frames.saturating_sub(prev)).unwrap_or(u64::MAX);
         self.metrics
             .replayed_batches
@@ -668,17 +786,16 @@ impl DiskWal {
             Err(err) => return Err(err),
         }
         self.remove_progress_files(seg_id);
-        let existed = self.segments.contains_key(&seg_id);
-        let already_checkpointed =
-            u64::try_from(self.segment_progress.remove(&seg_id).unwrap_or(0)).unwrap_or(u64::MAX);
-        let total_frames = self.segment_frames.remove(&seg_id).unwrap_or(1);
-        let remaining_replayed = total_frames.saturating_sub(already_checkpointed);
+        let remaining = self.segments.get(&seg_id).map_or(0, |segment| {
+            segment
+                .frames
+                .max(1)
+                .saturating_sub(segment.progress as u64)
+        });
         self.remove_segment_bookkeeping(seg_id);
-        if existed && remaining_replayed > 0 {
-            self.metrics
-                .replayed_batches
-                .fetch_add(remaining_replayed, Ordering::Relaxed);
-        }
+        self.metrics
+            .replayed_batches
+            .fetch_add(remaining, Ordering::Relaxed);
         Ok(())
     }
 
@@ -738,22 +855,22 @@ impl DiskWal {
     }
 
     fn count_remaining_events_in_segment(&self, seg_id: u64) -> u64 {
-        let completed = self.segment_progress.get(&seg_id).copied().unwrap_or(0);
-        if completed == 0
-            && let Some(&cached) = self.segment_events.get(&seg_id)
-            && cached > 0
-        {
-            return cached;
+        let Some(segment) = self.segments.get(&seg_id) else {
+            return 1;
+        };
+        let completed = segment.progress;
+        if completed == 0 && segment.arrived.is_empty() && segment.events > 0 {
+            return segment.events;
         }
-        let path = self.segment_path(seg_id);
-        let Ok(raw) = fs::read(&path) else {
-            return self.segment_events.get(&seg_id).copied().unwrap_or(1);
+        let Ok(raw) = fs::read(self.segment_path(seg_id)) else {
+            return segment.events.max(1);
         };
         let (frames, _) = decode_segment_frames(&raw);
         let sum: u64 = frames
             .into_iter()
-            .skip(completed)
-            .map(|f| u64::try_from(f.item_count.max(1)).unwrap_or(u64::MAX))
+            .enumerate()
+            .filter(|(i, _)| *i >= completed && !segment.arrived.contains(i))
+            .map(|(_, f)| u64::try_from(f.item_count.max(1)).unwrap_or(u64::MAX))
             .fold(0u64, u64::saturating_add);
         sum.max(1)
     }
@@ -762,7 +879,9 @@ impl DiskWal {
         let mut evicted_segments = 0u64;
         let mut evicted_events = 0u64;
         while self.total_bytes.saturating_add(incoming_bytes) > self.max_disk_bytes {
-            let Some(&oldest_id) = self.segments.keys().next() else {
+            // One that is on its way may well arrive.
+            let oldest = || self.segments.keys().next().copied();
+            let Some(oldest_id) = self.oldest_waiting().or_else(oldest) else {
                 break;
             };
             if self.active.as_ref().is_some_and(|a| a.seg_id == oldest_id) {
@@ -783,10 +902,7 @@ impl DiskWal {
     }
 
     fn remove_segment_bookkeeping(&mut self, seg_id: u64) {
-        self.segment_frames.remove(&seg_id);
-        self.segment_events.remove(&seg_id);
-        self.segment_progress.remove(&seg_id);
-        if let Some(sz) = self.segments.remove(&seg_id) {
+        if let Some(Segment { bytes: sz, .. }) = self.segments.remove(&seg_id) {
             self.total_bytes = self.total_bytes.saturating_sub(sz);
             // Saturating atomic subtraction on global disk_bytes gauge.
             let _ =
@@ -798,7 +914,7 @@ impl DiskWal {
         }
     }
 
-    fn segment_path(&self, seg_id: u64) -> PathBuf {
+    pub(crate) fn segment_path(&self, seg_id: u64) -> PathBuf {
         self.dir.join(format!("seg-{seg_id:016}.wal"))
     }
 
@@ -922,92 +1038,175 @@ fn encode_frame_header_v2(
     hdr
 }
 
+/// With the size before compression after the fields of `HWL2`.
+fn encode_frame_header_v3(
+    job: &ExportJob,
+    batch_uid: u64,
+    packed: &[u8],
+) -> [u8; FRAME_HEADER_LEN_V3] {
+    let size = |n: usize| u32::try_from(n).unwrap_or(u32::MAX).to_le_bytes();
+    let mut hdr = [0u8; FRAME_HEADER_LEN_V3];
+    hdr[0..4].copy_from_slice(&WAL_MAGIC_V3);
+    hdr[4] = kind_to_u8(job.kind);
+    hdr[5] = CODEC_ZSTD;
+    hdr[8..12].copy_from_slice(&size(job.item_count));
+    hdr[12..16].copy_from_slice(&size(packed.len()));
+    hdr[16..24].copy_from_slice(&batch_uid.to_le_bytes());
+    hdr[24..28].copy_from_slice(&size(job.payload.len()));
+    let mut crc = Crc::new();
+    crc.update(&hdr[4..28]);
+    crc.update(packed);
+    hdr[28..32].copy_from_slice(&crc.sum().to_le_bytes());
+    hdr
+}
+
 fn decode_segment_frames(raw: &[u8]) -> (Vec<ExportJob>, u64) {
-    let (frames, corrupt) = decode_segment_frames_v2(raw);
+    let (frames, corrupt) = decode_frames(&Bytes::copy_from_slice(raw));
     (frames.into_iter().map(|f| f.job).collect(), corrupt)
 }
 
-fn decode_segment_frames_v2(raw: &[u8]) -> (Vec<WalFrame>, u64) {
+/// The frames of a segment, and how many places in it cannot be read. Nothing after such a place
+/// can be found.
+fn decode_frames(raw: &Bytes) -> (Vec<WalFrame>, u64) {
     let mut frames = Vec::new();
-    let mut pos = 0usize;
-    let mut corrupt = 0u64;
-
-    while pos < raw.len() {
-        if pos + 4 > raw.len() {
-            corrupt += 1;
-            break;
-        }
-        let magic = &raw[pos..pos + 4];
-        let is_v2 = if magic == WAL_MAGIC_V2 {
-            true
-        } else if magic == WAL_MAGIC {
-            false
-        } else {
-            corrupt += 1;
-            break;
+    let mut rest = raw.clone();
+    while !rest.is_empty() {
+        let Some((frame, len)) = decode_frame(&rest) else {
+            return (frames, 1);
         };
-        let hdr_len = if is_v2 {
-            FRAME_HEADER_LEN_V2
-        } else {
-            FRAME_HEADER_LEN
-        };
-        if pos + hdr_len > raw.len() {
-            corrupt += 1;
-            break;
-        }
-        let hdr = &raw[pos..pos + hdr_len];
-        let Some(kind) = u8_to_kind(hdr[4]) else {
-            corrupt += 1;
-            break;
-        };
-        let item_count = u32::from_le_bytes([hdr[8], hdr[9], hdr[10], hdr[11]]) as usize;
-        let payload_len = u32::from_le_bytes([hdr[12], hdr[13], hdr[14], hdr[15]]) as usize;
-        let (batch_uid, crc_hdr_end, expected_crc) = if is_v2 {
-            let uid = u64::from_le_bytes([
-                hdr[16], hdr[17], hdr[18], hdr[19], hdr[20], hdr[21], hdr[22], hdr[23],
-            ]);
-            let crc_val = u32::from_le_bytes([hdr[24], hdr[25], hdr[26], hdr[27]]);
-            (uid, 24usize, crc_val)
-        } else {
-            let crc_val = u32::from_le_bytes([hdr[16], hdr[17], hdr[18], hdr[19]]);
-            (0u64, 16usize, crc_val)
-        };
-
-        let payload_start = pos + hdr_len;
-        let Some(payload_end) = payload_start.checked_add(payload_len) else {
-            corrupt += 1;
-            break;
-        };
-        if payload_len > MAX_FRAME_PAYLOAD_BYTES || payload_end > raw.len() {
-            corrupt += 1;
-            break;
-        }
-        let payload = &raw[payload_start..payload_end];
-        let mut crc = Crc::new();
-        crc.update(&hdr[4..crc_hdr_end]);
-        crc.update(payload);
-        if crc.sum() != expected_crc {
-            corrupt += 1;
-            break;
-        }
-
-        frames.push(WalFrame {
-            job: ExportJob {
-                kind,
-                payload: Bytes::copy_from_slice(payload),
-                item_count,
-            },
-            batch_uid,
-        });
-        pos = payload_end;
+        frames.push(frame);
+        rest = rest.slice(len..);
     }
+    (frames, 0)
+}
 
-    (frames, corrupt)
+/// The first frame in `raw`, and its size.
+fn decode_frame(raw: &Bytes) -> Option<(WalFrame, usize)> {
+    let header_len = match *raw.first_chunk::<4>()? {
+        WAL_MAGIC => FRAME_HEADER_LEN,
+        WAL_MAGIC_V2 => FRAME_HEADER_LEN_V2,
+        WAL_MAGIC_V3 => FRAME_HEADER_LEN_V3,
+        _ => return None,
+    };
+    let header = raw.get(..header_len)?;
+    let number = |at: usize| Some(u32::from_le_bytes(*header.get(at..)?.first_chunk()?));
+    let payload_len = number(12)? as usize;
+    if payload_len > MAX_FRAME_PAYLOAD_BYTES || raw.len() - header_len < payload_len {
+        return None;
+    }
+    let len = header_len + payload_len;
+    let mut payload = raw.slice(header_len..len);
+    let mut crc = Crc::new();
+    crc.update(&header[4..header_len - 4]);
+    crc.update(&payload);
+    if crc.sum() != number(header_len - 4)? {
+        return None;
+    }
+    if header_len == FRAME_HEADER_LEN_V3 {
+        let raw_len = number(24)? as usize;
+        if header[5] != CODEC_ZSTD || raw_len > MAX_FRAME_PAYLOAD_BYTES {
+            return None;
+        }
+        payload = zstd::bulk::decompress(&payload, raw_len).ok()?.into();
+    }
+    let batch_uid = if header_len == FRAME_HEADER_LEN {
+        0
+    } else {
+        u64::from_le_bytes(*header[16..].first_chunk()?)
+    };
+    let job = ExportJob {
+        kind: u8_to_kind(header[4])?,
+        payload,
+        item_count: number(8)? as usize,
+    };
+    Some((WalFrame { job, batch_uid }, len))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    impl DiskWal {
+        /// The oldest segment as the next sender gets it: how many of its frames have arrived, and
+        /// all of them.
+        fn peek_oldest_segment_with_progress(
+            &mut self,
+        ) -> io::Result<Option<(u64, usize, Vec<WalFrame>)>> {
+            while let Some(taken) = self.take_oldest() {
+                let found = taken.read()?.unwrap();
+                self.note_frames(taken.id, &found);
+                if found.left.is_empty() {
+                    self.commit_segment(taken.id);
+                    continue;
+                }
+                let all = WalFrame::all_of(&fs::read(&taken.path)?);
+                self.give_back(taken.id, taken.arrived);
+                return Ok(Some((taken.id, taken.progress, all)));
+            }
+            Ok(None)
+        }
+
+        fn peek_oldest_segment(&mut self) -> io::Result<Option<(u64, Vec<ExportJob>)>> {
+            let found = self.peek_oldest_segment_with_progress()?;
+            Ok(found.map(|(id, done, frames)| {
+                (id, frames.into_iter().skip(done).map(|f| f.job).collect())
+            }))
+        }
+    }
+
+    #[test]
+    fn taken_segments_belong_to_one_sender_and_what_arrived_is_not_sent_again() {
+        let dir = temp_wal_dir("taken");
+        let open = || DiskWal::open(dir.clone(), 1 << 20, 64 * 1024, Arc::default()).unwrap();
+        let mut wal = open();
+        let text = |i: usize| Bytes::from(format!("log {i} ").repeat(3_000));
+        for i in 0..8 {
+            let job = ExportJob {
+                kind: ExportKind::Logs,
+                payload: text(i),
+                item_count: 10,
+            };
+            let frame = Frame::compressed(&job, 100 + i as u64);
+            assert!(frame.len() * 10 < frame.raw_bytes);
+            wal.append_frame(&frame, WalFullPolicy::RejectWhenFull)
+                .unwrap();
+        }
+        // The size before compression counts: 64 KB have room for 3 of them.
+        assert_eq!(wal.segment_ids(), Some((1, 3)));
+
+        let first = wal.take_oldest().unwrap();
+        let second = wal.take_oldest().unwrap();
+        // Only what nobody sends counts.
+        assert!(wal.has_batch(1 << 30, 20));
+        assert!(!wal.has_batch(1 << 30, 21));
+        assert_eq!((first.id, second.id, wal.oldest_waiting()), (1, 2, Some(3)));
+        let found = first.read().unwrap().unwrap();
+        assert_eq!((found.left.len(), found.total), (3, 3));
+        assert_eq!(found.left[1].1.job.payload, text(1));
+        assert_eq!(found.left[1].1.batch_uid, 101);
+        // The first and the last arrived.
+        wal.checkpoint_segment_progress(1, 1).unwrap();
+        wal.give_back(1, BTreeSet::from([2]));
+        let again = wal.take_oldest().unwrap();
+        let left = again.read().unwrap().unwrap().left;
+        assert_eq!(left.iter().map(|(i, _)| *i).collect::<Vec<_>>(), [1]);
+        assert_eq!(wal.count_remaining_events_in_segment(1), 10);
+        // Only the one that nobody sends is deleted to make room.
+        assert_eq!(wal.oldest_waiting(), Some(3));
+        wal.max_disk_bytes = wal.total_bytes() - 1;
+        assert_eq!(wal.enforce_disk_budget(0), (1, 20));
+        assert_eq!(wal.segment_ids(), Some((1, 2)));
+        wal.ack_segment(2).unwrap();
+        drop(wal);
+        // After a restart nobody has it, and only the first frame is known to have arrived.
+        let mut wal = open();
+        let after = wal.take_oldest().unwrap();
+        assert_eq!(
+            (after.id, after.read().unwrap().unwrap().left.len()),
+            (1, 2)
+        );
+        let _ = fs::remove_dir_all(&dir);
+    }
 
     fn temp_wal_dir(tag: &str) -> PathBuf {
         let dir = std::env::temp_dir().join(format!("hallow-wal-{tag}-{}", std::process::id()));

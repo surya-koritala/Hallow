@@ -3,6 +3,308 @@
 All notable changes to **Hallow** are documented in this file.
 
 ## [Unreleased]
+
+## [0.29.0] - 2026-12-30
+### Added (Own Network Layer, an Experiment)
+- **TCP straight from the network card (`crates/hnet`, `HALLOW_NET`):** Hallow can read syslog and send HTTP without the network code of Linux. On two cores and a 50 Gbps card of AWS it delivered 16.0 million logs of 160 bytes per second, and 9.5 million with the network code of Linux. At 1 KB it was 4.6 and 3.1 million. No log was lost.
+- **Off by default, and in the Linux downloads.** To build it yourself, use `--features own-net`. [`benchmarks/network-layer`](benchmarks/network-layer) has the scripts, all results and the limits.
+
+### Added (Sign-In for the Leader)
+> **Action required if you run a leader:** It now asks people to sign in. The first start makes the account `admin` and prints its password (or takes it from `HALLOW_ADMIN_PASSWORD`). Machines that already report to a leader without a token keep working, and the console asks you to give them keys. Tokens in `[[auth.tokens]]` work as before. `--no-sign-in` brings back the old behavior for tests on one computer.
+
+- **People and teams:** Admins add people in the console and give each one a role and the worker groups they see. Others cannot see those machines, settings, logs or stored logs. A change of role counts at once, and someone who is removed is out at once.
+- **Keys for machines and scripts:** A machine key can report in and fetch settings, and nothing else. Until now every machine held an admin token.
+- **Company login with OpenID Connect and SAML (`[auth.oidc]`, `[auth.saml]`):** Tested with Keycloak. Rules say who gets which role, and nobody else gets in.
+- **The change log has dates and shows refused attempts** and sign-ins.
+- **SAML has new settings:** The old ones (`idp_sso_url`, `group_role_map`, `session_secret` and others under `[auth.saml]`) are gone. The old SAML refused valid signed answers of common login servers and accepted a copied answer twice.
+- **Uses `openidconnect`, `samael` and `argon2`** instead of our own code for these.
+
+### Added (Secrets From Vault)
+- **`[secrets]` says where secrets are (`src/control/secrets.rs`):** The address of Vault or OpenBao could not be set, so `vault://` never worked. Hallow signs in with a Kubernetes service account, an app role or a token.
+- **Any setting can refer to a secret,** also in `leader.toml`. Before, only the token and password of a destination could. If one cannot be read, Hallow does not start or reload, and says why.
+- **A new password works without a restart:** Tokens and passwords of destinations are read again every five minutes and when the destination refuses them. No logs are lost meanwhile. When Vault is away, the last known ones are used.
+- **`hallow doctor` checks that they can be read.**
+
+### Added (Easier Setup of a Leader)
+- **The Helm chart makes the keys (`leader.enabled=true`):** the password of `admin`, the machine key and the signing secret, kept on upgrades. Without `leader.existingSecret` the leader was open to everyone in the cluster.
+- **Machines report under the name of their host.** The default `worker_id` was `worker-0` for all of them, so they overwrote each other. In a DaemonSet it is the name of the node.
+- **The `.deb` and `.rpm` packages have a service for the leader:** `systemctl enable --now hallow-leader`, with its settings in `/etc/hallow/leader.toml`.
+- **Keys from the environment:** `HALLOW_MACHINE_KEY`, `HALLOW_LEADER_ADMIN_TOKEN` and `HALLOW_BUNDLE_SIGNING_SECRET`, so they do not show in the list of processes.
+
+### Added (Change Settings Safely)
+> **Action required if a leader sends destinations to its machines:** They now stand next to the destinations in the machines' own files instead of replacing them. To stop one from a machine's own file, press **Stop** in the console, or send a destination with the same name and `enabled = false`.
+
+- **See what will change before you send it:** Every change in the console first shows what is new, changed, gone and kept, line by line, with warnings such as "No longer hidden in logs: card numbers" or "No destination is left". You choose which machines get it first and write down why.
+- **The Rules page shows the real settings** of a group or a machine. It showed a sample.
+- **Packs add to your settings.** They replaced all settings of the group. A pack never switches off hiding of personal data that is on.
+- **Two people at once:** When someone else changed the settings in the meantime, your change is put on top of theirs.
+- **Connections page:** One row for each connection with its group and number of machines, not one row for each machine. You can stop one, start it again and change its settings.
+- **A single machine can save a change to its file.** Your comments stay, and the file from before is kept as `hallow.toml.previous`.
+- **API:** `POST /api/v1/config/plan` says what a change would do. Settings with unknown names and empty versions are refused.
+- **Uses `toml_edit`, `similar` and `@decimalturn/toml-patch`** instead of our own code for these.
+
+### Added (Which Logs Go Where)
+- **Send only some logs to a destination (`match_output`):** A route under `[[destinations.routes]]` can ask for the `output` of a rule, for example only errors to Splunk and everything to ClickHouse. The `output` had no effect before.
+- **Which logs, in the console:** A connection gets all logs, only errors, some services, or the output of a rule. The console writes the routes and the rule.
+- **`hallow doctor` and the console say when nothing reaches a destination.** The console also says so before you send a change that leaves some logs without a destination, or that takes the place of rules in the machines' own files.
+- **Logs that no route takes are counted (`hallow_unrouted_total`).** The overview showed them as sent.
+
+### Added (Moving From Vector, OpenTelemetry, Fluent Bit and Cribl)
+- **Each destination gets the logs that it got before (`src/migrate/`):** `hallow migrate` follows the inputs, tags and routes of your old settings. Before, every destination got everything, and steps for one of them ran for all.
+- **Give it a folder:** `hallow migrate --from cribl DIR` reads all settings in it. You can also name several files.
+- **Conditions come along:** `if` and `else` in VRL, `where` in OpenTelemetry, `Condition` in Fluent Bit and the filter of each function in Cribl.
+- **Secrets stay out of the new file:** `${NAME}` becomes `env://NAME`.
+- **It says what it could not translate,** with the name of the part and what to do.
+- **Your searches and dashboards go on:** Index names with dates, data streams, folders, labels, source types and the names of fields stay what they were. We sent the same logs through the real Vector 0.64, Fluent Bit 5.2 and Collector 0.167, and then through Hallow with the migrated settings, to 20 destinations in all. Each log arrived once, in the same index or folder, with the same fields. The few differences, such as `ERROR` for `err`, are listed in `scripts/migrate_e2e.py`.
+- **Cribl does what it did:** Fields and pipelines of inputs, pipelines of outputs, `final` functions, `chain`, `regex_filter`, `keep` and `remove` with `*`, and rules that ask which input a log came from (`__inputId`). Two file inputs can go two ways. `_raw` of a syslog message is its text, without what stands before it.
+- **Files that Fluent Bit settings name are read too:** `Parsers_File`, `@INCLUDE` and `includes`.
+- **The Collector's new names are known,** such as `file_log`, `host_metrics` and `k8s_attributes`.
+- **Metrics go only to destinations that take them.** Splunk or S3 got them too.
+- **Uses `yaml-rust2`** to read YAML. Our own reader did not know all of it.
+
+### Added (Rules)
+- **Steps for some logs only (`when`):** `{ type = "when", expr = '...', steps = [...], otherwise = [...] }`. Before, this needed one more route and rule set for each case.
+- **Functions in conditions:** `ends_with(path, ".js")`, `lower(host) == "web"` and all others work in routes, `filter` and `when`. They worked only in `eval`.
+- **A route can take a copy (`copy = true`):** The routes after it get the log as it came, also when its steps change or drop it.
+- **Where a log came in (`hallow.source`):** Rules can ask for it, such as `hallow.source == "syslog"`. It is not sent.
+- **File patterns:** `*` works in the folders of `[sources.files] paths` too, such as `/var/log/pods/*/*/*.log`, and `**` anywhere. This uses the crate `glob`.
+- **The rules editor has all steps.** It had a form for 24 of them.
+- **The preview uses your logs:** It takes the next ones that come in and runs again after each change. It showed three made-up logs.
+- **The pack for NGINX also reads the usual text format,** not only JSON.
+- **`*` in the names of `drop_fields` and `keep_fields`:** `debug_*` drops all fields that start with `debug_`.
+- **`auto_timestamp` finds the time in a line** or in its JSON, such as the date in an access log. It worked only when the whole field was a time.
+
+### Added (Log Types)
+- **Hallow knows 240 types of logs (`[log_types]`, `src/log_types/`):** Such as those of nginx, PostgreSQL, Kafka and many firewalls, also from Fortinet. It makes fields of their text before your rules, such as `http.status_code`. The text stays. It is off until you turn it on.
+- **It does not guess.** The sender, container, program or file can name the type. Without a name, a log must have enough of the text that logs of a type have, and fit one type and no other. All other logs stay as they are. We checked this with real logs of Fortinet firewalls, Suricata, Windows and IIS.
+- **What it costs:** Two cores took 1.16 million logs of 1 KB per second with log types on, and 2.86 million with them off. These were logs of no known type. Reading an nginx log takes about 6 microseconds.
+- **In the console:** Connections shows which types come in and how many logs of each, and turns this on and off. Also at `GET /api/v1/log-types` and in `/metrics` (`hallow_log_types_logs_total`).
+- **Types of your own (`definitions_dir`),** and names of the Open Cybersecurity Schema Framework (`ocsf = true`).
+- **Uses the open source log definitions of Datadog** (`integrations-core` and `integrations-extras`, BSD-3-Clause). `hallow licenses` prints their license.
+
+### Added (Live Logs From Every Machine)
+- **Watch all machines on one page:** The console of a leader shows live logs of all machines, one group or one machine, and says which machine each is from. It showed nothing before. People see only the machines of their groups, and the change log says who watched.
+- **Personal data is hidden before anyone sees it,** and nobody can find it with a search.
+- **Watching does not slow a machine down.** It switched the fast path off. A machine now sends at most what a person can read, and the page says how much comes in and whether more of it matches.
+- **Machines need no open port for this:** Each machine opens one connection to the leader, and the leader asks over it for live logs, searches, tests and saved logs to send again. It can ask for nothing else. Before, the leader needed a way in to every machine.
+- **Tests run on the machines:** **Test** in the console now says whether a machine of the group reaches the address. Before, the leader tried it. Testing a collector needs the role `editor`, it was `operator`.
+- **Saved logs of all machines:** Send them again for a group at once, not for one machine at a time.
+- **Rules can be tried on the live logs of the group** that they are for.
+- **API:** `POST /api/v1/capture` is gone. `GET /api/v1/capture` can wait for new logs (`wait_ms`), and the stream takes `per_second`, `group` and `worker`.
+
+### Added (Alerts and 30 Days of Charts)
+> **Action required if a program reads the alerts of a leader:** The messages to a webhook have other fields now (`title`, `detail`, `status`, `machines`, `destination`, `since_ms`, `ended_ms`). `key`, `worker_id`, `message` and `fired_ns` are still there. A problem is told after it lasted a minute (`alert_after_ms`), and again after 4 hours (`cooldown_ms`, it was a minute).
+
+- **An alert says what is wrong and where:** "Nothing gets through to splunk", with the reason, the group and the machines. It named a machine and a number before.
+- **An alert ends.** The same people hear when it is fixed. Alerts stayed until the leader was started again.
+- **One message for all machines** that have the same problem, as Prometheus Alertmanager does it. Mute a problem for an hour, a day or a week.
+- **Alerts page in the console:** What is wrong now, who hears about it, and the problems of the last 30 days. Add Slack, Microsoft Teams, PagerDuty, Prometheus Alertmanager or a webhook, choose the groups, and send a test.
+- **Charts of the last hour, day, week or 30 days,** for all machines, a group, one machine or one destination. The leader keeps them in its data folder, and a standby leader has them too.
+- **A leader remembers its machines after a restart.** A machine that went away while the leader was off was forgotten without an alert.
+- **A machine says when someone stops it,** so that is not an alert unless it stays away for 10 minutes. Remove machines that are gone in **Fleet**.
+- **Connections show what is wrong now** and the last answer of the destination. They showed every failed try since the start.
+- **Uses `redb`** to store the numbers.
+
+### Added (Upgrades From the Console)
+- **Upgrade the machines of a group in Fleet:** One machine goes first. When it has worked for a minute, the others follow, a quarter at a time. The upgrade stops when a machine fails, stays away, or when a destination fails only on upgraded machines.
+- **A machine that does not work goes back by itself** to the version from before, also when the new version cannot start or does not reach the leader.
+- **No open port closes:** The new version takes over the ports of the old one, in the same process. In our test with 69,436 UDP and 13,484 HTTP logs sent to one machine during an upgrade, none was lost. Open TCP connections close, and 1 of 69,385 logs was lost there. This needs Linux 5.6 or newer. On older Linux and macOS the ports open again.
+- **Only signed releases:** A machine checks that a file was built by the release workflow of this project from the tag of that version, before it uses it and at every start.
+- **Machines need no way to the internet.** The leader gets the files from GitHub, from a copy in your network (`[upgrades] source`) or from its data folder.
+- **Kubernetes, containers and Windows:** The console shows their version and says how to upgrade them.
+- **The first upgrade to 0.29 is by hand,** as before. Later ones can come from the console.
+- **API:** `/api/v1/upgrades`.
+- **Uses `sigstore-verify` and `listenfd`** instead of our own code for these.
+
+### Added (AI Agents)
+- **Page "AI agents" in the console:** Model calls, tokens, cost, tools and runs of every agent, for the last hour, day, week or 30 days, by service. It reads the traces and logs that agents send already, with the names of OpenTelemetry, OpenInference, OpenLLMetry, Langfuse and the Vercel AI SDK.
+- **An alert when an agent is stuck:** It calls the same tool with the same input 10 times in one run (`loop_calls`).
+- **Prices of models:** Type them in, or look them up in the open price list of LiteLLM. The leader gets the list from GitHub only when someone presses the button, or from `model_prices` in its settings. A cost that is already in a span is used as it is.
+- **Only count (`send_once = false`):** Everything is sent as it came, and the page shows how much could be saved.
+- **API:** `/api/v1/agents`, also on a machine without a leader. New counters in `/metrics`: failed calls, seconds, runs, tools, loops, cached tokens and cost (`hallow_agent_*`).
+- **An agent's conversation is sent once (`[agents]`, `src/agents.rs`):** Every call of an agent to a model has the whole conversation so far in its span or log, so your log tool gets the first message again with each call. With `[agents] enabled = true`, a short note takes the place of everything the same service has sent before: messages, system prompts, tool definitions and long texts. The note says which span or log has it. The archive gets all of it. It is off by default.
+  - Works on spans and logs with `gen_ai.`, `llm.`, `ai.`, `openinference.`, `traceloop.`, `langfuse.` or `mcp.` attributes, with text and JSON.
+  - A trace with such a span is always kept, whatever `[sampling]` says, also when the span is larger than `arena.max_single_span_bytes`.
+  - A log of an agent is always sent, also on a route with `only_new = true`. It can also be known by its event name, such as `gen_ai.client.inference.operation.details`.
+  - After `resend_after` (1 hour by default), and after a restart or reload, everything is sent in full again.
+
+### Added (Keep Everything, Send What Is New)
+> **Action required if you set `[logs] enabled = true`:** Log folding is gone. The setting does nothing now, so all logs are sent. To send fewer again, set `only_new = true` on a route. `hallow validate`, `hallow doctor` and the log of Hallow tell you when this is about you.
+
+- **Send only what is new (`only_new` on a route):** The destination gets the 1st, 10th, 100th and 1,000th log of a kind, and all warnings and errors. The archive (`[cold_tap]`) gets every log. In the console it is a box in the settings of a connection.
+- **What is new:** Another word, status, level, service or field, a kind that comes back after ten quiet minutes (`quiet_after`), and a kind that suddenly comes ten times as often. Numbers, ids, addresses and times do not count. If you have to see each value, as in a SIEM, send all logs there.
+- **Nothing is held back that is not stored:** This needs an archive with a `spool_dir` and `on_backpressure = "block"`. Without it, after a start until the first file is stored, and while the storage does not work, all logs are sent.
+- **Only real logs are sent, as soon as they come.** No summaries and no waiting. The 10th log of a kind says so (`hallow.count`, `hallow.pattern`), and `hallow.jump` says how many times more than usual come.
+- **The most common logs in the console:** Which kinds of logs come most, how many were sent and how many are only stored, for all machines. Also at `GET /api/v1/patterns`.
+- **Get the others when you need them:** **Send stored logs** in the console sends logs from the archive to one of your connections, by time, service, severity and text. Your alert tool can do it too: let it call `POST /api/v1/stored/send?destination=NAME&last=15m` with a key of the role `operator` when an alert fires. Logs that the destination has already are left out, and an alert that fires again sends nothing twice. A connection that you add later can get the logs from before it, too. On a leader this asks all machines of the group. Each machine sends what it stored itself.
+- **Why folding is gone:** It took "payment accepted" and "payment declined" for the same log, and the logs that it folded away could not be found anywhere without an archive.
+- **The archive loses nothing in a crash:** With a `spool_dir`, logs are written there before the sender gets an answer. Before, a crash lost what came since the last file, up to 30 seconds. `spool_sync_mode = "fsync"` also covers a crash of the machine. After a crash, a batch can be stored twice.
+- **A batch of logs goes to the next worker that has room.** It was refused when one worker was busy.
+- **Metrics:** `hallow_logs_held_back_total`, `hallow_dest_held_back_events_total`, `hallow_log_patterns` and `hallow_log_patterns_evicted_total`. The names with `folded` and `templates` stay until 0.31.
+
+### Added (New Destinations)
+- **Files (`object_storage`):** Logs as JSON or text files in Amazon S3, Google Cloud Storage, Azure Blob Storage, MinIO, R2 or a folder, one folder for each hour, with `${service}` in the path if you like. The archive (`[cold_tap]`) still writes Parquet, which Hallow can search. This is for other tools that read files.
+- **Postgres (`postgres`):** Logs go into a table that you make. Hallow fills the columns it knows and leaves out the others. When the table refuses a log, the others still get in.
+- **Redis and Valkey (`redis`):** Into a list, a channel or a stream.
+- **Amazon SQS (`sqs`) and Data Firehose (`firehose`):** Standard and FIFO queues. The logs of a service keep their order in a FIFO queue. Only the messages that AWS did not take are sent again.
+- **Set up in the console:** All of these, and New Relic, Grafana Cloud, Dynatrace, Honeycomb, Axiom, Better Stack, Coralogix, SigNoz and Elastic Cloud with the right address and key header filled in.
+- **TLS for Kafka, NATS, syslog and Splunk S2S in the console:** Before, only the settings file could turn it on.
+- **An AWS region is enough for Kinesis:** `endpoint` can stay empty, as for CloudWatch Logs.
+- **Kafka and NATS can send all of a log (`format = "json"`):** Time, service, severity and all fields. They sent only the text, which stays the default.
+- **Kinesis, Pub/Sub and Event Hubs can send the other fields of a log:** Set `attributes_field`.
+- **Uses `object_store` and `tokio-postgres`** instead of our own code for these.
+
+### Added (Agents That You Have Already)
+> **Action required if Filebeat, Logstash, Fluent Bit, Fluentd or another client of Elasticsearch sends to Hallow:** The text of such a log is its message now, and everything else is a field, such as `user.name` or `tags.0`. Before, the text was the whole record as JSON. Rules that look into that JSON can use the fields. A log that does not name its service gets the name of its container, or of its index without the date.
+
+- **Point your agents at Hallow (`src/sources/records.rs`):** Text, level, time, service and fields arrive as they are. Tested with 22 ways of sending from the current versions of Filebeat, Logstash, Fluent Bit, Fluentd, Vector, the OpenTelemetry Collector and Grafana Alloy (`scripts/senders_e2e.py`).
+- **Their output for Elasticsearch works:** Hallow answers what they ask an Elasticsearch server at the start. Filebeat and Logstash stopped there before.
+- **Their output for Loki works too:** Hallow reads the Protobuf format of Alloy and Promtail, and structured metadata.
+- **Sign in as they do it:** The token of `[sources.http]` can be a password or an API key too, not only a bearer token.
+
+### Added (JSON Logs)
+- **A JSON line can be the log (`as_log = true` in the step `parse_json`):** Its message becomes the text, and its level, time and service become those of the log. In the console it is a box that is on for new rules. The level can be a number, as pino writes it.
+- **More ways to read JSON:** `text` says which member is the message, `into = "app"` puts the fields under a name, and with `keep_text = false` a log has no text when its JSON has no message.
+- **Rules can set the severity:** `{ type = "set", field = "severity", value = "error" }`. It became a field with the same name before.
+- **Rules can ask for a severity by its name:** `severity == "error"` and `severity >= "warn"`. These were never true before, only numbers worked.
+- **`copy_field` and `rename` can write the text, the service and the severity.** They made fields called `body`, `service` and `severity`.
+- **Rules can look into an object:** `user.name == "ann"` works when an OpenTelemetry log has an object `user`.
+
+### Fixed (Fields)
+> **Action required if you use `drop_fields`, `keep_fields` or `rename` with the name of an object:** The step now also takes what is inside, such as `user.email` for `user`. Before, `drop_fields = ["user"]` left `user.email` in the log and it was sent.
+
+- **`exists(user)` is true when there is something inside `user`.**
+- **A renamed field does not hide another one:** When a log has a field with the new name already, that one stays.
+- **Lists and objects stay what they are (`src/tape.rs`):** When a rule or masking had an OpenTelemetry log, a list or an object in it became one text, which Elasticsearch can refuse.
+- **`keep_fields` keeps more than 64 fields.** It dropped the others.
+- **Rules and masking take 1,024 fields of a log,** it was 512, and Hallow says so when it has to leave some out.
+- **`${name}` in a value works for numbers.** Nothing was set.
+- **An OpenTelemetry log with a level that is only a text** gets the severity for it. Rules such as `severity >= 17` did not see it.
+
+### Fixed (Fluentd)
+- **Fluentd can deliver (`src/sources/wire_protocols.rs`):** Hallow could not read its batches and closed the connection.
+
+### Fixed (Splunk HEC)
+- **Times are exact.** A time such as `1776000020.25` was off by some nanoseconds.
+- **`fields` keep numbers and yes / no,** and `service.name` and the level in them count.
+
+### Added (Names, Labels and Dates)
+- **All fields of a log get to where you look at them (`src/destinations/shape.rs`):** Elasticsearch, OpenSearch, Datadog, Google Cloud Logging and LogScale now get the host, file, pod and all other fields. They got only time, service, severity and text. Set `attributes_field = "."` to have the fields next to the text, or `attributes_field = ""` to leave them out.
+- **Your own names (`names`):** `names = { "host.name" = "host", severity = "level" }` gives parts and fields of a log the names that your dashboards know. An empty name leaves one out.
+- **An index or folder for each day:** `index`, `table`, `topic` and the folder of files can have `${date}`, `${time:%Y.%m.%d}` and the name of any field in them, not only `${service}` and `${severity}`.
+- **`${field:level}` is the field `level`,** and not the severity of the log.
+- **The time as a number (`time_format`):** `seconds` or `milliseconds` since 1970.
+- **Loki: your own labels (`labels`),** and the other fields as structured metadata (`attributes_field = "structured_metadata"`).
+- **Splunk: `source` and `sourcetype`** can be set. An empty text leaves them to the token.
+- **Splunk: names for indexed fields.** With `names`, the service and the severity can be indexed fields too, and a list becomes one field with many values.
+- **The number of the severity** can have a name too (`severity_number`).
+- **A place for where a log is from (`resource_field`):** The service, machine, container and pod go into an object or a column of their own, such as `ResourceAttributes` in a ClickHouse table of the OpenTelemetry Collector.
+- **Tested with the real servers (`scripts/search_e2e.py`):** Elasticsearch 9.6, OpenSearch, Loki and ClickHouse, in 15 forms. In each, no log is missing and searches by level, number, time and word find what they should, also after all four were away for a while.
+- **Elasticsearch data streams with your own names** get `data_stream.type`, `dataset` and `namespace`, by which Kibana finds logs.
+- **JSON for Splunk, Loki and CloudWatch Logs (`format = "json"`):** All of a log in the event or line, not only its text.
+- **ClickHouse: a table with your own columns.** With `attributes_field = "."`, each field goes into the column with its name.
+- **All of this is in the console** too, in the settings of a connection.
+- **Uses `chrono`** to write dates.
+
+### Changed (Names, Labels and Dates)
+> **Action required if you read logs from Elasticsearch, OpenSearch, Datadog, Google Cloud Logging or LogScale:** They have more fields now, which can cost more there. Set `attributes_field = ""` to get what you had. `@timestamp` is a date such as `2026-12-29T08:12:34.443Z`. A name for an index with `${…}` in it is written in small letters, because Elasticsearch refuses others.
+
+- **Logs from files say which machine they are from (`host.name`).** Set `host` under `[sources.files]` for another name, or `host = ""` for none. In Kubernetes the logs of pods have the name of the node (`k8s.node.name`).
+
+### Fixed (Elasticsearch Data Streams)
+- **Data streams take our logs.** Elasticsearch makes one for every index with a name like `logs-shop-prod` and refused all logs for it. Hallow notices this at the first answer and sends them as new documents (`create`).
+
+### Fixed (One Bad Log)
+- **When a destination refuses a batch because of one log, only that log is set aside (`src/destinations/router.rs`).** It took up to 255 good logs with it, for example when a field is a word in one log and a number in the others.
+
+### Fixed (Addresses With a Path)
+> **Action required if the address of an OTLP destination has a path that does not end in `/v1/logs`, `/v1/metrics` or `/v1/traces`:** Hallow now adds that part, as other OpenTelemetry tools do. It used such an address as it is.
+
+- **`https://otlp.example.com/otlp` works,** as Loki and Grafana Cloud give it. Hallow sent to that address itself and got 404.
+- **Elasticsearch, OpenSearch and Loki can be behind a path** such as `https://logs.example.com/search`.
+
+### Fixed (Logs From Datadog to Datadog)
+- **Logs of a Datadog agent keep their source and tags (`ddsource`, `ddtags`)** on the way to Datadog, which chooses the pipeline for a log by its source. The source became `hallow`.
+
+### Fixed (Logs From Splunk to Splunk)
+- **Events keep their source and source type** when they come from a Splunk forwarder or HEC and go on to Splunk. The source type became `hallow`, and the source the name of the service.
+- **With `index = ""`, or when a log does not have the field that `index` names,** the event goes to the default index of the token.
+- **Splunk S2S output sends the host, the source and the source type.**
+- **Events that are only text keep their host** (`attributes_field = ""`).
+
+### Fixed (Syslog)
+- **Alert, critical and notice have the numbers that OpenTelemetry gives them:** 19, 18 and 10. They were 20, 19 and 9. The names stay `ERROR` and `INFO`.
+
+### Performance (Destinations That Are Slow or Down)
+> **Action required before you go back to an older version:** Let the disk buffer (`wal_mode`) empty first. It is compressed now, and versions before 0.29 cannot read it.
+
+- **The disk buffer empties while new logs come in (`src/destinations/buffer.rs`):** It uses `concurrency` requests at once, so old and new logs can arrive mixed. With `concurrency = 1` they stay in order. Before, one request at a time went out and all others waited.
+- **A slow destination does not hold up the others:** With a disk buffer, a batch that waits longer than 250 ms goes to the disk. Before, this began only when the memory queue was full.
+- **The disk buffer needs less room.** Its files are compressed.
+- **Batches that wait for a slow destination are sent together,** up to `batch_max_rows` and `batch_max_bytes`.
+- **More requests at a time when a destination is slow or far away (`src/destinations/requests.rs`):** It starts with 8 and allows up to 512 while the answers do not take longer. All of them together use at most an eighth of the memory. When the destination says it is too much, the number goes down. It was always 8. When answers take 50 ms, 2 cores send 2.8 million logs of 1 KB a second. A number in `concurrency` stays as you set it. `hallow_dest_requests_at_once` shows the present number. Brokers, Postgres and Redis keep 8.
+- **A webhook takes up to 5,000 logs or 1 MB in a request,** it was 100 logs. When it answers 413, the batch is split.
+- **`wal_dir` is optional:** The default is `/var/lib/hallow/buffer`, or `~/.local/state/hallow/buffer` for a user who may not write there. Two destinations with the same `wal_dir` no longer share their files.
+- **New connections in the console have a disk buffer,** with 5 GiB on each machine. You can choose another size, or none.
+- **Kubernetes:** The Helm chart gives each pod a volume for it. `worker.state.hostPath` keeps it on the node.
+- **Changing the settings does not set the counters of a destination back to 0.**
+
+### Changed (Testing a Connection)
+- **The Test button sends a log:** It used to look only if anything answers at the address, so a wrong token or a missing table passed. Now one of your machines sends a test log with all of the settings, and you see what the other side said. PagerDuty gets a test that calls nobody.
+- **Also at `POST /api/v1/connections/test`:** With `name`, a machine sends a test log to a destination that it has (role `operator`). With `settings`, it goes to a destination that you want to add (role `editor`). With `kind` and `endpoint` it still only looks for an answer.
+- **Clearer reasons:** When a destination cannot be reached, you see why, such as "connection refused" or a wrong certificate.
+
+### Fixed (Settings That the Console Did Not Show)
+- **Changing a connection in the console keeps the rest of its `tls` settings:** When you emptied the proxy, the certificates went away with it.
+
+### Fixed (Emoji in JSON Logs)
+- **Emoji and other rare characters arrive whole (`src/sources/mod.rs`):** When a program wrote them as two escapes in its JSON, as Python does, they became two question marks.
+
+### Fixed (Logs That AWS Did Not Take)
+- **Kinesis and CloudWatch Logs: a busy or locked out AWS no longer costs logs (`src/destinations/answers.rs`):** AWS answers 400 when a stream is too busy, when a key has expired and when a stream does not exist. Hallow read that as "these logs are wrong" and set them aside or dropped them. Now it waits and sends them again.
+
+### Added (AI Assistants)
+- **An assistant can use Hallow (`/mcp`):** Every leader and every machine is an MCP server now. An assistant can see what is wrong, search stored logs, watch live ones, find what costs most, try rules, and plan and make a change. It uses a key from **People and keys** and can do what the role of the key can. What it does is in the change log.
+- **You decide what it may change:** With a key of the role `viewer` it can only look. Tools that change something say so, so your assistant asks first.
+- **Durations can be in days** (`7d`) in all settings.
+
+### Fixed (Archive)
+> **Action required if several machines store logs in one place and you set `cold_tap.node_id`:** Give each machine another name, or take the setting out. It is the name of the machine now. The Helm chart gave all pods the same one.
+
+- **Files of two machines no longer replace each other (`src/cold.rs`):** With the same `node_id`, a file could get the name of one that was there already. Names now have a random part too.
+- **A search by time finds all logs:** A file has the logs of one hour now. Before, a file went under the hour of its first log, so a search could miss what came just after the full hour. Searches also find those logs in older files.
+- **Stored logs keep where they are from:** Host, pod, namespace and other fields of the sender are stored in the new columns `raw_resource` and `raw_scope`, and come back when logs are sent again. Before, only the service stayed. Older files are read as before.
+- **Files that cannot be listed count as failed** when stored logs are sent again. Nothing said so before.
+- **Helm: `config.coldTap.spool`** keeps logs on a volume until they are stored. It is on when the archive is on, with up to 2 GiB.
+
+### Security (Admin Port of a Machine)
+> **Action required if your own programs read `/api/` or `/-/` of a machine that has a leader, from another computer:** Set `ingress.admin_auth_token_env` on the machine, or ask the leader.
+
+- **A machine with a leader no longer answers strangers:** Without a token, anyone who could reach its admin port could read its logs and change its settings. Now only programs on the same computer and the leader can. `/healthz`, `/readyz` and `/metrics` answer everyone, as before.
+- **A missing token closes the port:** When the variable that `ingress.admin_auth_token_env` names was not set, the port was open to everyone. Now it is open to the same computer only.
+- **Hallow says so at start** when a machine on its own listens on the network without a token.
+
+### Fixed (Masking and Pipelines Lost Parts of OTLP Logs)
+- **The event name, the flags and the number of dropped attributes stay (`src/server.rs`):** They were lost when `[pii]` or `[pipelines]` was on and the logs could not take the direct path. The event name is masked like any other field.
+- **A body that is a list or a map becomes JSON (`src/server.rs`):** In the same case it arrived as unreadable bytes. What is inside is masked first.
+
+### Performance (Sending over a Busy Network)
+- **BBR for destinations (`src/tls.rs`):** Connections to destinations now use the BBR algorithm of Linux when the system allows it. It keeps its speed after a lost packet. New setting `tcp_congestion` (`auto`, `system` or a name). Without root, the `tcp_bbr` module has to be loaded on the host first (`modprobe tcp_bbr`).
+- **Queue sized by memory (`src/destinations/mod.rs`):** `max_queue_bytes` of a destination is now 1/64 of the memory that Hallow may use, from 32 MiB to 128 MiB. It was always 32 MiB. A value that is set stays as it is.
+
+### Fixed (Datadog Agents)
+- **The empty log with which an agent tests its key is not stored.**
+- **Logs keep their own fields:** Fields that an application adds to its logs were dropped when they came in as Datadog logs.
+
+### Fixed (Logs That Went to the Wrong Place)
+- **Batches with logs of several services (`src/destinations/router.rs`):** With `match_service`, the whole batch went where its first log goes. Now each log goes where its own service says. Traces and metrics had the same problem. Webhook, Splunk, ClickHouse and OTLP destinations were not affected for logs, unless a setting switched the fast path off.
+- **A destination gets a log once,** also when two routes lead there. It got it once for each route.
+
+### Fixed (Leader)
+- **A new or changed signing secret works at once.** Machines refused settings that were saved before it.
+- **SIGHUP reads the settings again.** It stopped the leader.
+- **The token of an alert does not go to another address** when someone changes the address without entering the token again.
+
 ### Changed (License)
 - **The router is open source (`LICENSE`):** Everything outside `src/enterprise` is now under the Apache License 2.0, with no revenue limit.
 - **The leader has its own license (`src/enterprise/LICENSE`):** It is free for companies with yearly revenue of US $100M or less. Larger companies have a 90-day free trial and then need a commercial license. See `LICENSING.md`.

@@ -8,21 +8,27 @@
 //! execution performs **zero heap allocations**.
 
 use crate::avro::{AvroSchema, parse_confluent_wire_header};
-use crate::config::LogLevel;
-use crate::expr::{CompiledExpr, unwind_json_array};
+use crate::config::{HallowConfig, LogLevel};
+use crate::destinations::fields::LogFields;
+use crate::destinations::severity_num_to_text;
+use crate::destinations::shape::time_in;
+use crate::expr::{CompiledExpr, resolve_json_raw, unwind_json_array};
+use crate::log_types::{LogShapeCache, LogTypeRegistry};
 use crate::lookup::LookupRegistry;
 use crate::obslog::RateLimitedLog;
 use crate::pii::{PiiCache, PiiFirewall};
 use crate::red::DURATION_BOUNDS_MS;
 use crate::sources::cloud_streams::decode_base64;
+use crate::sources::records::{SEVERITIES, TEXTS};
+use crate::sources::{severity_named, severity_of_level};
 use crate::stateful::{
     CorrelateSpec, CorrelatedSession, DEFAULT_MAX_GROUPS, DEFAULT_MAX_SAMPLES_PER_GROUP,
     SessionCorrelator, WindowAggregateSpec, WindowAggregator,
 };
 use crate::tape::{
-    EventTape, FieldValue, MAX_KEY_BYTES, YEAR_FROM_CLOCK, parse_cef_into, parse_csv_into,
-    parse_json_into, parse_kv_into, parse_leef_into, parse_syslog_into, parse_timestamp_ns,
-    parse_xml_into,
+    ByteRange, EventKind, EventTape, FieldValue, MAX_KEY_BYTES, TapeEvent, YEAR_FROM_CLOCK,
+    find_timestamp_ns, is_inside, parse_cef_into, parse_csv_into, parse_json_under, parse_kv_into,
+    parse_leef_into, parse_syslog_into, parse_xml_into,
 };
 use crate::wire::{append_len_field, encode_varint};
 use regex_automata::Input;
@@ -33,6 +39,7 @@ use serde::Deserialize;
 use std::borrow::Cow;
 use std::collections::HashMap;
 use std::fmt::{self, Write as _};
+use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 const WIRE_VARINT: u8 = 0;
@@ -59,15 +66,7 @@ impl PipelinesConfig {
     /// Whether a step remembers the logs that came before.
     pub(crate) fn keeps_state(&self) -> bool {
         let mut steps = self.pipelines.iter().flat_map(|pipeline| &pipeline.steps);
-        steps.any(|step| {
-            matches!(
-                step,
-                TransformStep::Suppress { .. }
-                    | TransformStep::AggregateMetric { .. }
-                    | TransformStep::WindowAggregate { .. }
-                    | TransformStep::Correlate { .. }
-            )
-        })
+        steps.any(TransformStep::keeps_state)
     }
 }
 
@@ -81,12 +80,18 @@ pub struct RouteConfig {
     pub filter: String,
     /// Name of the pipeline in `[[pipelines.pipelines]]` to run.
     pub pipeline: String,
-    /// Logical destination tag emitted on match (default `"default"`). `"null"` drops the logs.
+    /// Logical destination tag emitted on match (default `"default"`). `"null"` is nowhere: a log
+    /// that only such routes take is dropped.
     #[serde(default = "default_output_name")]
     pub output: String,
     /// Stop evaluating subsequent routes after this route matches (default `true`).
     #[serde(default = "default_true_bool")]
     pub final_route: bool,
+    /// Work on a copy of the log. The routes after this one get the log as it came, also when the
+    /// steps of this one change or drop it, and `final_route` does not count. A log that only such
+    /// routes take is sent as the copies they made.
+    #[serde(default)]
+    pub copy: bool,
 }
 
 fn default_true_expr() -> String {
@@ -139,9 +144,31 @@ pub enum TransformStep {
         #[serde(default)]
         drop_on_false: bool,
     },
+    /// Run `steps` only for logs for which `expr` is true, and `otherwise` for the others.
+    When {
+        expr: String,
+        #[serde(default)]
+        steps: Vec<Self>,
+        #[serde(default)]
+        otherwise: Vec<Self>,
+    },
     ParseJson {
         #[serde(default)]
         source: String,
+        /// The JSON is the log: its message becomes the text, and its level, time and service those
+        /// of the log.
+        #[serde(default)]
+        as_log: bool,
+        /// The member that is the text, if that is not the first of `message`, `log`, `MESSAGE`,
+        /// `msg` and `body`. All others stay fields then, also `@timestamp`.
+        #[serde(default)]
+        text: String,
+        /// Whether a log keeps its line as the text if the JSON has no message.
+        #[serde(default = "default_true_bool")]
+        keep_text: bool,
+        /// The fields get this name and a dot before their own.
+        #[serde(default)]
+        into: String,
     },
     ParseKv {
         #[serde(default)]
@@ -178,7 +205,8 @@ pub enum TransformStep {
         pattern: String,
         fields: Vec<String>,
     },
-    /// Parse RFC 3339 / Unix epoch / CLF / Syslog timestamp from `field` (or body) into `timestamp_ns`.
+    /// When a log happened, as `field` or the start of its text says: a time as in RFC 3339, an
+    /// access log or syslog, or the `time`, `timestamp`, … of a JSON object.
     AutoTimestamp {
         #[serde(default)]
         field: String,
@@ -189,9 +217,9 @@ pub enum TransformStep {
     CopyField { from: String, to: String },
     /// Rename field key in-place.
     Rename { from: String, to: String },
-    /// Tombstone-drop one or more fields.
+    /// Tombstone-drop one or more fields. `*` in a name is any text, such as `debug_*`.
     DropFields { fields: Vec<String> },
-    /// Tombstone-drop every field NOT listed in `fields`.
+    /// Tombstone-drop every field NOT listed in `fields`. `*` in a name is any text.
     KeepFields { fields: Vec<String> },
     /// Flatten keys starting with `prefix` by replacing `.` with `delimiter` (e.g. `_`).
     Flatten {
@@ -340,6 +368,21 @@ pub enum TransformStep {
         #[serde(default)]
         end_value: String,
     },
+}
+
+impl TransformStep {
+    fn keeps_state(&self) -> bool {
+        match self {
+            Self::When {
+                steps, otherwise, ..
+            } => steps.iter().chain(otherwise).any(Self::keeps_state),
+            Self::Suppress { .. }
+            | Self::AggregateMetric { .. }
+            | Self::WindowAggregate { .. }
+            | Self::Correlate { .. } => true,
+            _ => false,
+        }
+    }
 }
 
 const fn default_unwind_max_items() -> usize {
@@ -508,12 +551,21 @@ impl PipelineMetrics {
     }
 }
 
+/// So many outputs can be told apart by destinations.
+pub const MAX_OUTPUTS: usize = 64;
+
+const fn output_bit(idx: usize) -> u64 {
+    if idx < MAX_OUTPUTS { 1 << idx } else { 0 }
+}
+
 /// Outcome of executing routes/pipelines on a single [`EventTape`] event.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ExecutionOutcome {
     /// Nothing is left of the event, nor of any that `unwind` made of it.
     pub dropped: bool,
     pub matched_any_route: bool,
+    /// The event on the tape is the one to send, and it is masked. Otherwise nothing was done.
+    pub changed: bool,
     pub output_idx: Option<usize>,
 }
 
@@ -554,6 +606,8 @@ enum Expr {
         field: Vec<u8>,
         regex_slot: usize,
     },
+    /// What only the language of `eval` can say.
+    Computed(Box<CompiledExpr>),
     Not(Box<Self>),
     And(Box<Self>, Box<Self>),
     Or(Box<Self>, Box<Self>),
@@ -576,6 +630,8 @@ enum Token {
     Ident(String),
     Str(String),
     Number(String),
+    /// One of those that only `eval` knows.
+    Other(u8),
 }
 
 fn tokenize_quoted_str(input: &str, bytes: &[u8], i: &mut usize) -> Result<Token, PipelineError> {
@@ -600,16 +656,18 @@ fn tokenize_quoted_str(input: &str, bytes: &[u8], i: &mut usize) -> Result<Token
         })
 }
 
-fn tokenize_expr(input: &str) -> Result<Vec<Token>, PipelineError> {
+/// The words of a condition, and where each one starts.
+fn tokenize_expr(input: &str) -> Result<(Vec<Token>, Vec<usize>), PipelineError> {
     let bytes = input.as_bytes();
     let mut i = 0usize;
-    let mut out = Vec::new();
+    let (mut out, mut starts) = (Vec::new(), Vec::new());
     while i < bytes.len() {
         let b = bytes[i];
         if b.is_ascii_whitespace() {
             i += 1;
             continue;
         }
+        starts.push(i);
         match b {
             b'(' => {
                 out.push(Token::LParen);
@@ -676,6 +734,10 @@ fn tokenize_expr(input: &str) -> Result<Vec<Token>, PipelineError> {
                 }
                 out.push(Token::Ident(input[start..i].to_owned()));
             }
+            b',' | b'+' | b'*' | b'/' | b'%' | b'[' | b']' => {
+                out.push(Token::Other(b));
+                i += 1;
+            }
             _ => {
                 return Err(PipelineError::InvalidExpr {
                     expr: input.to_owned(),
@@ -684,7 +746,12 @@ fn tokenize_expr(input: &str) -> Result<Vec<Token>, PipelineError> {
             }
         }
     }
-    Ok(out)
+    Ok((out, starts))
+}
+
+/// Whether routes and the steps `filter` and `when` understand this condition.
+pub(crate) fn is_condition(text: &str) -> bool {
+    ExprParser::parse(text, &mut Vec::new()).is_ok()
 }
 
 const fn is_ident_start(b: u8) -> bool {
@@ -698,6 +765,8 @@ const fn is_ident_cont(b: u8) -> bool {
 struct ExprParser<'a> {
     raw: &'a str,
     tokens: Vec<Token>,
+    /// Where each token starts in `raw`.
+    starts: Vec<usize>,
     pos: usize,
     regexes: &'a mut Vec<MetaRegex>,
 }
@@ -708,10 +777,11 @@ impl<'a> ExprParser<'a> {
         if trimmed.is_empty() {
             return Ok(Expr::Const(true));
         }
-        let tokens = tokenize_expr(trimmed)?;
+        let (tokens, starts) = tokenize_expr(trimmed)?;
         let mut parser = Self {
             raw: trimmed,
             tokens,
+            starts,
             pos: 0,
             regexes,
         };
@@ -772,7 +842,40 @@ impl<'a> ExprParser<'a> {
             }
             return Ok(inner);
         }
-        self.parse_atom()
+        let start = self.pos;
+        let atom = self.parse_atom();
+        let is_all = matches!(
+            self.peek(),
+            None | Some(Token::And | Token::Or | Token::RParen)
+        );
+        if atom.is_ok() && is_all {
+            return atom;
+        }
+        self.parse_computed(start).map_or(atom, Ok)
+    }
+
+    /// A condition with functions or sums, such as `lower(host) == "web"`.
+    fn parse_computed(&mut self, start: usize) -> Option<Expr> {
+        let mut depth = 0usize;
+        let len = self.tokens[start..].iter().position(|token| match token {
+            Token::LParen => {
+                depth += 1;
+                false
+            }
+            Token::RParen if depth > 0 => {
+                depth -= 1;
+                false
+            }
+            Token::RParen => true,
+            Token::And | Token::Or => depth == 0,
+            _ => false,
+        });
+        let end = len.map_or(self.tokens.len(), |len| start + len);
+        let text_end = self.starts.get(end).copied().unwrap_or(self.raw.len());
+        let expr = CompiledExpr::compile(self.raw[*self.starts.get(start)?..text_end].trim());
+        let expr = expr.ok().filter(CompiledExpr::is_condition)?;
+        self.pos = end;
+        Some(Expr::Computed(Box::new(expr)))
     }
 
     fn parse_atom(&mut self) -> Result<Expr, PipelineError> {
@@ -866,12 +969,39 @@ impl<'a> ExprParser<'a> {
             }
         };
 
+        if ident == "severity"
+            && let LiteralVal::Str(name) = &rhs
+            && let Some(expr) = compare_severity(op, &String::from_utf8_lossy(name))
+        {
+            return Ok(expr);
+        }
         Ok(Expr::Cmp {
             field: ident.into_bytes(),
             op,
             rhs,
         })
     }
+}
+
+/// `severity == "error"` and `severity >= "warn"`: each name stands for four numbers.
+fn compare_severity(op: CmpOp, name: &str) -> Option<Expr> {
+    let first = i64::from(severity_named(name)?);
+    let is = |op, number| Expr::Cmp {
+        field: b"severity".to_vec(),
+        op,
+        rhs: LiteralVal::Int(number),
+    };
+    let is_it = || {
+        let ends = (is(CmpOp::Gte, first), is(CmpOp::Lte, first + 3));
+        Expr::And(Box::new(ends.0), Box::new(ends.1))
+    };
+    Some(match op {
+        CmpOp::Eq => is_it(),
+        CmpOp::Neq => Expr::Not(Box::new(is_it())),
+        CmpOp::Gte | CmpOp::Lt => is(op, first),
+        CmpOp::Gt | CmpOp::Lte => is(op, first + 3),
+        _ => return None,
+    })
 }
 
 /// A regular expression for the text of logs.
@@ -906,7 +1036,11 @@ fn eval_expr(
 ) -> bool {
     match expr {
         Expr::Const(b) => *b,
-        Expr::Exists(field) => resolve_event_value(tape, event_idx, field).is_some(),
+        Expr::Exists(field) => {
+            resolve_event_value(tape, event_idx, field).is_some()
+                || tape.has_inside(event_idx, field)
+        }
+        Expr::Computed(expr) => expr.eval_bool(tape, event_idx),
         Expr::Not(inner) => !eval_expr(inner, tape, event_idx, regexes, regex_caches),
         Expr::And(a, b) => {
             eval_expr(a, tape, event_idx, regexes, regex_caches)
@@ -952,18 +1086,49 @@ fn resolve_event_value<'a>(
     match field {
         b"service" | b"_service" => Some(ResolvedVal::Str(tape.slice(ev.service))),
         b"body" | b"_raw" => Some(ResolvedVal::Str(tape.slice(ev.body))),
+        SOURCE_FIELD if !ev.source.is_empty() => Some(ResolvedVal::Str(tape.slice(ev.source))),
         b"severity" => Some(ResolvedVal::Int(i64::from(ev.severity))),
         b"timestamp_ns" => Some(ResolvedVal::Int(
             i64::try_from(ev.timestamp_ns).unwrap_or(i64::MAX),
         )),
-        _ => match tape.get_field(event_idx, field)? {
-            FieldValue::Str(r) => Some(ResolvedVal::Str(tape.slice(r))),
-            FieldValue::Int(v) => Some(ResolvedVal::Int(v)),
-            FieldValue::Float(v) => Some(ResolvedVal::Float(v)),
-            FieldValue::Bool(v) => Some(ResolvedVal::Bool(v)),
-            FieldValue::Null => Some(ResolvedVal::Null),
+        _ => match tape.get_field(event_idx, field) {
+            Some(FieldValue::Str(r) | FieldValue::Json(r)) => Some(ResolvedVal::Str(tape.slice(r))),
+            Some(FieldValue::Int(v)) => Some(ResolvedVal::Int(v)),
+            Some(FieldValue::Float(v)) => Some(ResolvedVal::Float(v)),
+            Some(FieldValue::Bool(v)) => Some(ResolvedVal::Bool(v)),
+            Some(FieldValue::Null) => Some(ResolvedVal::Null),
+            None => value_inside(tape, event_idx, field),
         },
     }
+}
+
+/// What `user.name` is in a field `user` that is an object.
+fn value_inside<'a>(
+    tape: &'a EventTape,
+    event_idx: usize,
+    field: &[u8],
+) -> Option<ResolvedVal<'a>> {
+    let (at, json) = tape.iter_fields(event_idx).find_map(|(name, value)| {
+        let FieldValue::Json(json) = value else {
+            return None;
+        };
+        let is_in = field.starts_with(name) && field.get(name.len()) == Some(&b'.');
+        is_in.then(|| (name.len() + 1, tape.slice(json)))
+    })?;
+    let value = resolve_json_raw(json, std::str::from_utf8(&field[at..]).ok()?)?;
+    let text = std::str::from_utf8(value).ok()?;
+    Some(match value.first()? {
+        // (quotes and new lines inside stay as JSON has them)
+        b'"' => ResolvedVal::Str(value.strip_prefix(b"\"")?.strip_suffix(b"\"")?),
+        b't' => ResolvedVal::Bool(true),
+        b'f' => ResolvedVal::Bool(false),
+        b'n' => ResolvedVal::Null,
+        b'{' | b'[' => ResolvedVal::Str(value),
+        _ => match text.parse() {
+            Ok(number) => ResolvedVal::Int(number),
+            Err(_) => ResolvedVal::Float(text.parse().ok()?),
+        },
+    })
 }
 
 fn compare_values(lhs: ResolvedVal<'_>, op: CmpOp, rhs: &LiteralVal) -> bool {
@@ -1041,8 +1206,19 @@ enum CompiledOp {
         expr: Expr,
         drop_on_false: bool,
     },
+    /// Leave out the next `count` steps unless `expr` is true.
+    SkipUnless {
+        expr: Expr,
+        count: usize,
+    },
+    /// Leave out so many steps.
+    Skip(usize),
     ParseJson {
         source: Vec<u8>,
+        into: Vec<u8>,
+        /// The JSON is the log, and this member is its text. Empty for one with a usual name.
+        text: Option<Vec<u8>>,
+        keeps_text: bool,
     },
     ParseKv {
         source: Vec<u8>,
@@ -1185,6 +1361,7 @@ struct CompiledRoute {
     /// Its output is `null`.
     drops: bool,
     final_route: bool,
+    copy: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -1210,14 +1387,19 @@ pub struct PipelineEngine {
     avro_schemas: Vec<AvroSchema>,
     window_specs: Vec<WindowAggregateSpec>,
     correlate_specs: Vec<CorrelateSpec>,
+    /// What the routes do.
     uses: Uses,
+    /// What finding the type of a log does, when it is on.
+    uses_for_types: Uses,
     metrics: PipelineMetrics,
+    /// Makes fields of the text of logs of known types, before the routes.
+    log_types: Option<Arc<LogTypeRegistry>>,
 }
 
 /// What the routes and their steps do with the text and the fields of a log. What they leave alone
 /// does not have to be on the tape.
 #[derive(Debug, Default)]
-struct Uses {
+pub(crate) struct Uses {
     /// They may use any field.
     all_fields: bool,
     /// The names of the fields that they use.
@@ -1240,6 +1422,42 @@ enum BodyUse {
 }
 
 impl Uses {
+    /// Those of the search for the type of a log: it needs the whole text and may add any field.
+    fn everything() -> Self {
+        Self {
+            all_fields: true,
+            adds_fields: true,
+            body: BodyUse::Masked,
+            ..Self::default()
+        }
+    }
+
+    /// Whether any field may be used.
+    pub(crate) const fn all_fields(&self) -> bool {
+        self.all_fields
+    }
+
+    /// Whether no step uses the field `name`, so that it does not have to be on the tape.
+    pub(crate) fn leaves_alone(&self, name: &[u8]) -> bool {
+        let uses = |used: &Vec<u8>| used == name || is_inside(name, used) || is_inside(used, name);
+        !self.all_fields && !self.fields.iter().any(uses)
+    }
+
+    /// Whether steps can add fields whose names are not known before.
+    pub(crate) const fn adds_fields(&self) -> bool {
+        self.adds_fields
+    }
+
+    /// Whether the text of a log has to be on the tape.
+    pub(crate) fn reads_body(&self) -> bool {
+        self.body != BodyUse::None
+    }
+
+    /// Whether `redact_pii` can leave the text of a log to the one who writes it.
+    pub(crate) fn can_mask_body_late(&self) -> bool {
+        self.body != BodyUse::Masked
+    }
+
     fn of(engine: &PipelineEngine) -> Self {
         let mut uses = Self::default();
         // (a log takes some of these routes, in this order)
@@ -1295,6 +1513,7 @@ impl Uses {
             Expr::Exists(field) | Expr::Cmp { field, .. } | Expr::Regex { field, .. } => {
                 self.read(field);
             }
+            Expr::Computed(expr) => expr.for_each_field(&mut |name| self.read(name.as_bytes())),
             Expr::Not(inner) => self.read_by(inner),
             Expr::And(a, b) | Expr::Or(a, b) => {
                 self.read_by(a);
@@ -1305,11 +1524,18 @@ impl Uses {
 
     fn add(&mut self, op: &CompiledOp, engine: &PipelineEngine) {
         match op {
-            CompiledOp::DropEvent => {}
+            CompiledOp::DropEvent | CompiledOp::Skip(_) => {}
             CompiledOp::RedactPii => self.masks = true,
-            CompiledOp::Filter { expr, .. } => self.read_by(expr),
-            CompiledOp::ParseJson { source }
-            | CompiledOp::ParseKv { source }
+            CompiledOp::Filter { expr, .. } | CompiledOp::SkipUnless { expr, .. } => {
+                self.read_by(expr);
+            }
+            CompiledOp::ParseJson { source, text, .. } => {
+                self.parse(source);
+                if text.is_some() {
+                    self.write(b"body");
+                }
+            }
+            CompiledOp::ParseKv { source }
             | CompiledOp::ParseCsv { source, .. }
             | CompiledOp::ParseCef { source }
             | CompiledOp::ParseLeef { source }
@@ -1335,7 +1561,12 @@ impl Uses {
                 self.read(from);
                 self.write(to);
             }
-            CompiledOp::DropFields(fields) => fields.iter().for_each(|name| self.field(name)),
+            CompiledOp::DropFields(fields) => {
+                for name in fields {
+                    self.field(name);
+                    self.all_fields |= name.contains(&b'*');
+                }
+            }
             CompiledOp::Eval {
                 field, expr_slot, ..
             } => {
@@ -1384,24 +1615,75 @@ impl Uses {
 }
 
 impl PipelineEngine {
-    /// Whether no step uses the field `name`, so that it does not have to be on the tape.
-    pub(crate) fn leaves_alone(&self, name: &[u8]) -> bool {
-        !self.uses.all_fields && !self.uses.fields.iter().any(|used| used == name)
+    /// Compiles `[pipelines]` and `[log_types]`. The log types of `before` stay, with their
+    /// counts, when their settings are the same.
+    ///
+    /// # Errors
+    /// Returns what is wrong, and in which of the two parts.
+    pub fn for_config(cfg: &HallowConfig, before: Option<&Self>) -> Result<Self, String> {
+        let engine = Self::compile(&cfg.pipelines).map_err(|e| format!("pipelines: {e}"))?;
+        let same = before
+            .and_then(|before| before.log_types.as_ref())
+            .filter(|types| types.is_made_from(&cfg.log_types));
+        let types = if let Some(types) = same {
+            Arc::clone(types)
+        } else {
+            let types = LogTypeRegistry::compile(&cfg.log_types);
+            Arc::new(types.map_err(|e| format!("log_types: {e}"))?)
+        };
+        Ok(engine.with_log_types(types))
     }
 
-    /// Whether steps can add fields whose names are not known before.
-    pub(crate) const fn adds_fields(&self) -> bool {
-        self.uses.adds_fields
+    /// Finds the type of each log before the first route.
+    #[must_use]
+    pub fn with_log_types(mut self, types: Arc<LogTypeRegistry>) -> Self {
+        if types.is_enabled() {
+            self.enabled = true;
+            self.uses_for_types = Uses::everything();
+            self.log_types = Some(types);
+        }
+        self
     }
 
-    /// Whether the text of a log has to be on the tape.
-    pub(crate) fn reads_body(&self) -> bool {
-        self.uses.body != BodyUse::None
+    /// The log types, when they are on.
+    pub fn log_types(&self) -> Option<&LogTypeRegistry> {
+        self.log_types.as_deref()
     }
 
-    /// Whether `redact_pii` can leave the text of a log to the one who writes it.
-    pub(crate) fn can_mask_body_late(&self) -> bool {
-        self.uses.body != BodyUse::Masked
+    /// What happens to a log. With `typed` it may be of a known type.
+    pub(crate) const fn uses(&self, typed: bool) -> &Uses {
+        if typed && self.log_types.is_some() {
+            &self.uses_for_types
+        } else {
+            &self.uses
+        }
+    }
+
+    /// Whether there are no routes, so that only logs of a known type change.
+    pub(crate) const fn has_only_types(&self) -> bool {
+        self.routes.is_empty()
+    }
+
+    /// Whether the type of a log has to be looked for. If not, it is of no known type.
+    #[inline]
+    pub(crate) fn may_know_type(
+        &self,
+        service: &[u8],
+        fields: &LogFields<'_>,
+        text: &[u8],
+        state: &mut PipelineVmState,
+    ) -> bool {
+        let Some(types) = &self.log_types else {
+            return false;
+        };
+        let may = types.may_know(service, fields, text, &mut state.log_shapes);
+        state.is_untyped = !may;
+        may
+    }
+
+    /// Whether a rule asks where a log came from.
+    pub(crate) fn reads_source(&self) -> bool {
+        self.uses.fields.iter().any(|used| used == SOURCE_FIELD)
     }
 
     /// Compile declarative TOML routes and pipelines into flat bytecode.
@@ -1426,9 +1708,7 @@ impl PipelineEngine {
                 return Err(PipelineError::DuplicatePipeline(p.name.clone()));
             }
             let mut ops = Vec::with_capacity(p.steps.len());
-            for step in &p.steps {
-                ops.push(engine.compile_step(step)?);
-            }
+            engine.compile_steps(&p.steps, &mut ops)?;
             let idx = engine.pipelines.len();
             engine.pipelines.push(ops);
             name_to_idx.insert(p.name.as_str(), idx);
@@ -1462,15 +1742,51 @@ impl PipelineEngine {
                 output_idx,
                 drops: r.output.trim() == "null",
                 final_route: r.final_route,
+                copy: r.copy,
             });
         }
         engine.uses = Uses::of(&engine);
         Ok(engine)
     }
 
+    fn compile_steps(
+        &mut self,
+        steps: &[TransformStep],
+        ops: &mut Vec<CompiledOp>,
+    ) -> Result<(), PipelineError> {
+        for step in steps {
+            let op = self.compile_step(step)?;
+            let TransformStep::When {
+                steps, otherwise, ..
+            } = step
+            else {
+                ops.push(op);
+                continue;
+            };
+            let (mut inside, mut others) = (Vec::new(), Vec::new());
+            self.compile_steps(steps, &mut inside)?;
+            self.compile_steps(otherwise, &mut others)?;
+            if !others.is_empty() {
+                inside.push(CompiledOp::Skip(others.len()));
+            }
+            if let CompiledOp::SkipUnless { expr, .. } = op {
+                let count = inside.len();
+                ops.push(CompiledOp::SkipUnless { expr, count });
+            }
+            ops.append(&mut inside);
+            ops.append(&mut others);
+        }
+        Ok(())
+    }
+
     #[allow(clippy::too_many_lines)]
     fn compile_step(&mut self, step: &TransformStep) -> Result<CompiledOp, PipelineError> {
         match step {
+            // (what is in it comes after it)
+            TransformStep::When { expr, .. } => Ok(CompiledOp::SkipUnless {
+                expr: ExprParser::parse(expr, &mut self.regexes)?,
+                count: 0,
+            }),
             TransformStep::Filter {
                 expr,
                 drop_on_false,
@@ -1478,9 +1794,44 @@ impl PipelineEngine {
                 expr: ExprParser::parse(expr, &mut self.regexes)?,
                 drop_on_false: *drop_on_false,
             }),
-            TransformStep::ParseJson { source } => Ok(CompiledOp::ParseJson {
-                source: source.as_bytes().to_vec(),
-            }),
+            TransformStep::ParseJson {
+                source,
+                as_log,
+                text,
+                keep_text,
+                into,
+            } => {
+                let (text, into) = (text.trim(), into.trim());
+                if !text.is_empty() && !as_log {
+                    return Err(PipelineError::InvalidStep(
+                        "parse_json: text needs as_log = true".to_owned(),
+                    ));
+                }
+                let is_own_line = *as_log && source.trim().is_empty();
+                if !(*keep_text || is_own_line) {
+                    return Err(PipelineError::InvalidStep(
+                        "parse_json: keep_text = false needs as_log = true and no source"
+                            .to_owned(),
+                    ));
+                }
+                if !into.is_empty() && *as_log {
+                    return Err(PipelineError::InvalidStep(
+                        "parse_json: into is for fields and as_log for the log itself, so they do not go together".to_owned(),
+                    ));
+                }
+                if into.len() >= MAX_KEY_BYTES {
+                    return Err(PipelineError::InvalidStep(format!(
+                        "parse_json: into can have up to {} bytes",
+                        MAX_KEY_BYTES - 1
+                    )));
+                }
+                Ok(CompiledOp::ParseJson {
+                    source: source.as_bytes().to_vec(),
+                    into: into.as_bytes().to_vec(),
+                    text: as_log.then(|| text.as_bytes().to_vec()),
+                    keeps_text: *keep_text,
+                })
+            }
             TransformStep::ParseKv { source } => Ok(CompiledOp::ParseKv {
                 source: source.as_bytes().to_vec(),
             }),
@@ -1817,6 +2168,21 @@ impl PipelineEngine {
         self.outputs.get(idx).map(String::as_str)
     }
 
+    /// The names of the outputs in `bits`, as in [`TapeEvent::outputs`](crate::tape::TapeEvent).
+    pub(crate) fn outputs_in(&self, bits: u64) -> impl Iterator<Item = &str> {
+        let outputs = self.outputs.iter().enumerate();
+        let outputs = outputs.filter(move |(idx, _)| bits & output_bit(*idx) != 0);
+        outputs.map(|(_, name)| name.as_str())
+    }
+
+    /// The outputs that fit the `match_output` of a destination route, one bit for each as in
+    /// [`TapeEvent::outputs`](crate::tape::TapeEvent).
+    pub fn outputs_like(&self, pattern: &str) -> u64 {
+        let outputs = self.outputs.iter().enumerate();
+        let like = outputs.filter(|(_, name)| crate::destinations::name_matches(pattern, name));
+        like.fold(0, |bits, (idx, _)| bits | output_bit(idx))
+    }
+
     /// Access lock-free pipeline metrics.
     #[inline]
     pub const fn metrics(&self) -> &PipelineMetrics {
@@ -1844,6 +2210,9 @@ impl PipelineEngine {
     pub(crate) fn flush_tally(&self, state: &mut PipelineVmState, pii: Option<&PiiFirewall>) {
         if let (Some(pii), Some(cache)) = (pii, &mut state.pii_cache) {
             pii.flush_tally(cache);
+        }
+        if let Some(types) = &self.log_types {
+            types.flush_counts(&mut state.log_shapes);
         }
         let t = std::mem::take(&mut state.tally);
         for (total, n) in [
@@ -1874,16 +2243,19 @@ impl PipelineEngine {
             return ExecutionOutcome {
                 dropped: false,
                 matched_any_route: false,
+                changed: false,
                 output_idx: None,
             };
         }
         state.tally.events_in += 1;
+        let is_typed = self.find_log_type(tape, event_idx, state, now_ms);
         let start = Place::start_of(event_idx);
         let tape_len = tape.bytes().len();
-        let output_idx = self.run_routes(tape, start, state, pii, lookups, now_ms);
+        let mut output_idx = self.run_routes(tape, start, state, pii, lookups, now_ms);
         if !state.unwound.is_empty() {
             let max_len = tape_len + MAX_UNWOUND_BYTES;
-            self.run_unwound(tape, event_idx, max_len, state, pii, lookups, now_ms);
+            let first = self.run_unwound(tape, event_idx, max_len, state, pii, lookups, now_ms);
+            output_idx = output_idx.or(first);
         }
         let is_dropped = |idx: usize| tape.event(idx).is_some_and(|event| event.dropped);
         let dropped = is_dropped(event_idx)
@@ -1897,16 +2269,40 @@ impl PipelineEngine {
             state.tally.dropped += 1;
         } else if output_idx.is_some() {
             state.tally.transformed += 1;
+        } else if is_typed {
+            mask_event(tape, event_idx, state, pii);
         }
         ExecutionOutcome {
             dropped,
             matched_any_route: output_idx.is_some(),
+            changed: output_idx.is_some() || is_typed,
             output_idx,
         }
     }
 
-    /// Runs the steps after `unwind` on the events it made of `event_idx`. Those that would take
-    /// the tape and what comes out of it over `max_len` bytes are dropped.
+    /// Adds the fields that the text of a log of a known type has.
+    fn find_log_type(
+        &self,
+        tape: &mut EventTape,
+        event_idx: usize,
+        state: &mut PipelineVmState,
+        now_ms: u64,
+    ) -> bool {
+        let Some(types) = &self.log_types else {
+            return false;
+        };
+        if std::mem::take(&mut state.is_untyped) {
+            return false;
+        }
+        let is_log = |event: &TapeEvent| event.kind == EventKind::Log;
+        let now_ms = i64::try_from(now_ms).unwrap_or(i64::MAX);
+        tape.event(event_idx).is_some_and(is_log)
+            && types.apply_to_tape(tape, event_idx, now_ms, &mut state.log_shapes)
+    }
+
+    /// Runs the steps after `unwind` on the events it made of `event_idx`, and the routes with
+    /// `copy` on their copies. Those that would take the tape and what comes out of it over
+    /// `max_len` bytes are dropped. Gives the output of the first one.
     #[allow(clippy::too_many_arguments)]
     #[cold]
     fn run_unwound(
@@ -1918,18 +2314,19 @@ impl PipelineEngine {
         pii: Option<&PiiFirewall>,
         lookups: Option<&LookupRegistry>,
         now_ms: u64,
-    ) {
+    ) -> Option<usize> {
         let out_len = |tape: &EventTape, idx: usize| match tape.event(idx) {
             Some(event) if !event.dropped => tape.text_len(idx),
             _ => 0,
         };
         let mut len = out_len(tape, event_idx);
-        let mut too_many = 0;
+        let (mut too_many, mut output_idx) = (0, None);
         let mut next = 0;
         while let Some(&place) = state.unwound.get(next) {
             next += 1;
             if len + tape.bytes().len() <= max_len {
-                self.run_routes(tape, place, state, pii, lookups, now_ms);
+                let output = self.run_routes(tape, place, state, pii, lookups, now_ms);
+                output_idx = output_idx.or(output);
                 len += out_len(tape, place.event_idx);
             } else if let Some(event) = tape.event_mut(place.event_idx) {
                 event.dropped = true;
@@ -1947,6 +2344,7 @@ impl PipelineEngine {
                 ],
             );
         }
+        output_idx
     }
 
     /// Runs the routes that match an event, from `at` on, and gives the output of the last one.
@@ -1959,28 +2357,44 @@ impl PipelineEngine {
         lookups: Option<&LookupRegistry>,
         now_ms: u64,
     ) -> Option<usize> {
-        let (mut output_idx, mut drops) = (None, false);
+        let (mut output_idx, mut was_copied) = (None, false);
+        let mut is_wanted = tape.event(at.event_idx).is_some_and(|e| e.outputs != 0);
         for (route_idx, route) in self.routes.iter().enumerate().skip(at.route_idx) {
-            // An event made by `unwind` is already past the filter.
-            if at.op_idx == 0 {
+            // An event made by `unwind` is already past the filter, and so is a copy.
+            if at.op_idx == 0 && !at.is_copy {
                 let caches = &mut state.regex_caches;
                 if !eval_expr(&route.filter, tape, at.event_idx, &self.regexes, caches) {
                     continue;
                 }
                 state.tally.routes_matched += 1;
             }
-            (output_idx, drops) = (Some(route.output_idx), route.drops);
+            if route.copy && !at.is_copy {
+                was_copied = true;
+                at.route_idx = route_idx;
+                copy_for_route(tape, at, state);
+                continue;
+            }
+            output_idx = Some(route.output_idx);
+            if !route.drops
+                && let Some(event) = tape.event_mut(at.event_idx)
+            {
+                event.outputs |= output_bit(route.output_idx);
+                is_wanted = true;
+            }
             at.route_idx = route_idx;
             let ops = &self.pipelines[route.pipeline_idx];
             self.run_ops(ops, tape, &mut at, state, pii, lookups, now_ms);
             at.op_idx = 0;
 
             let is_dropped = tape.event(at.event_idx).is_some_and(|e| e.dropped);
-            if is_dropped || route.final_route {
+            if is_dropped || route.final_route || at.is_copy {
                 break;
             }
         }
-        if drops && let Some(event) = tape.event_mut(at.event_idx) {
+        if (was_copied || output_idx.is_some())
+            && !is_wanted
+            && let Some(event) = tape.event_mut(at.event_idx)
+        {
             event.dropped = true;
         }
         // No step masked it. An event that no route took is masked by the caller.
@@ -2005,10 +2419,12 @@ impl PipelineEngine {
         let Place {
             event_idx,
             route_idx,
-            op_idx: first_op,
+            mut op_idx,
+            is_copy,
             ref mut body_text,
         } = *at;
-        for (op_idx, op) in ops.iter().enumerate().skip(first_op) {
+        while let Some(op) = ops.get(op_idx) {
+            op_idx += 1;
             if *body_text != BodyText::Read
                 && let Some(ev) = tape.event(event_idx)
             {
@@ -2032,10 +2448,26 @@ impl PipelineEngine {
                         return;
                     }
                 }
-                CompiledOp::ParseJson { source } => {
+                CompiledOp::SkipUnless { expr, count } => {
+                    let caches = &mut state.regex_caches;
+                    if !eval_expr(expr, tape, event_idx, &self.regexes, caches) {
+                        op_idx += count;
+                    }
+                }
+                CompiledOp::Skip(count) => op_idx += count,
+                CompiledOp::ParseJson {
+                    source,
+                    into,
+                    text,
+                    keeps_text,
+                } => {
                     if copy_source_bytes(tape, event_idx, source, &mut state.scratch_a) {
-                        let read = parse_json_into(tape, event_idx, &state.scratch_a).is_ok();
+                        let read =
+                            parse_json_under(tape, event_idx, into, &state.scratch_a).is_ok();
                         body_text.note(source, &state.scratch_a, read);
+                        if let Some(text) = text.as_ref().filter(|_| read) {
+                            use_as_log(tape, event_idx, text, *keeps_text, &mut state.scratch_a);
+                        }
                     }
                 }
                 CompiledOp::ParseKv { source } => {
@@ -2129,7 +2561,7 @@ impl PipelineEngine {
                 }
                 CompiledOp::AutoTimestamp { field } => {
                     if copy_source_bytes(tape, event_idx, field, &mut state.scratch_a)
-                        && let Some(ts) = parse_timestamp_ns(&state.scratch_a, YEAR_FROM_CLOCK)
+                        && let Some(ts) = time_of_text(&state.scratch_a)
                         && let Some(ev) = tape.event_mut(event_idx)
                     {
                         ev.timestamp_ns = ts;
@@ -2146,14 +2578,19 @@ impl PipelineEngine {
                     }
                 },
                 CompiledOp::CopyField { from, to } => {
-                    if let Some(val) = tape.get_field(event_idx, from) {
+                    if copy_to_event(tape, event_idx, from, to, &mut state.scratch_a) {
+                    } else if let Some(val) = tape.get_field(event_idx, from) {
                         let _ = tape.set_field(event_idx, to, val);
                     } else if copy_source_bytes(tape, event_idx, from, &mut state.scratch_a) {
                         set_event_or_field_str(tape, event_idx, to, &state.scratch_a);
                     }
                 }
                 CompiledOp::Rename { from, to } => {
-                    let _ = tape.rename_field(event_idx, from, to);
+                    if copy_to_event(tape, event_idx, from, to, &mut state.scratch_a) {
+                        tape.drop_field(event_idx, from);
+                    } else {
+                        tape.rename_field(event_idx, from, to);
+                    }
                 }
                 CompiledOp::DropFields(fields) => {
                     for f in fields {
@@ -2161,12 +2598,7 @@ impl PipelineEngine {
                     }
                 }
                 CompiledOp::KeepFields(fields) => {
-                    let mut refs: [&[u8]; 64] = [&[]; 64];
-                    let len = fields.len().min(refs.len());
-                    for (dst, src) in refs[..len].iter_mut().zip(fields.iter()) {
-                        *dst = src.as_slice();
-                    }
-                    tape.keep_only_fields(event_idx, &refs[..len]);
+                    tape.keep_only_fields(event_idx, fields);
                 }
                 CompiledOp::Flatten { prefix, delimiter } => {
                     rekey_fields(
@@ -2352,7 +2784,7 @@ impl PipelineEngine {
                     field, expr_slot, ..
                 } => {
                     let val = self.compiled_exprs[*expr_slot].eval(tape, event_idx);
-                    if is_body_alias(field) || field == b"service" || field == b"service.name" {
+                    if is_of_event(field) || field == b"service.name" {
                         set_event_or_field_str(tape, event_idx, field, val.as_str().as_bytes());
                     } else {
                         val.to_field_value(tape, event_idx, field);
@@ -2379,7 +2811,8 @@ impl PipelineEngine {
                         state.unwound.push(Place {
                             event_idx,
                             route_idx,
-                            op_idx: op_idx + 1,
+                            op_idx,
+                            is_copy,
                             body_text: *body_text,
                         });
                     }
@@ -2541,6 +2974,9 @@ struct PipelineTally {
 /// Reusable per-shard VM state eliminating all steady-state heap allocations.
 pub struct PipelineVmState {
     pii_cache: Option<PiiCache>,
+    log_shapes: LogShapeCache,
+    /// The next log is of no known type.
+    is_untyped: bool,
     tally: PipelineTally,
     regex_caches: Vec<MetaCache>,
     regex_captures: Vec<Captures>,
@@ -2600,6 +3036,8 @@ impl PipelineVmState {
             .collect();
         Self {
             pii_cache: pii.map(PiiFirewall::new_cache),
+            log_shapes: LogShapeCache::default(),
+            is_untyped: false,
             tally: PipelineTally::default(),
             regex_caches,
             regex_captures,
@@ -2611,6 +3049,12 @@ impl PipelineVmState {
             correlators,
             unwound: Vec::new(),
         }
+    }
+
+    /// Count a log that no route and no type changes.
+    pub(crate) const fn pass(&mut self) {
+        self.is_untyped = false;
+        self.tally.events_in += 1;
     }
 
     /// Flush all accumulated log-derived metrics and completed tumbling windows across this shard
@@ -3016,7 +3460,16 @@ fn is_body_alias(field: &[u8]) -> bool {
     field.is_empty() || field == b"body" || field == b"_raw"
 }
 
-/// How many events `unwind` steps can make of one, which bounds one `unwind` after another.
+/// Whether it is something that every log has, and not a field.
+fn is_of_event(name: &[u8]) -> bool {
+    is_body_alias(name) || matches!(name, b"service" | b"_service" | b"severity")
+}
+
+/// The field that tells where a log came from, such as `syslog`.
+pub(crate) const SOURCE_FIELD: &[u8] = b"hallow.source";
+
+/// How many events `unwind` steps and routes with `copy` can make of one, which bounds one after
+/// another.
 const MAX_UNWOUND_EVENTS: usize = 4096;
 /// How much memory the events made of one may take.
 const MAX_UNWOUND_BYTES: usize = 64 * 1024 * 1024;
@@ -3028,6 +3481,8 @@ struct Place {
     event_idx: usize,
     route_idx: usize,
     op_idx: usize,
+    /// It is a copy for this route, and no route after it takes it.
+    is_copy: bool,
     body_text: BodyText,
 }
 
@@ -3037,9 +3492,38 @@ impl Place {
             event_idx,
             route_idx: 0,
             op_idx: 0,
+            is_copy: false,
             body_text: BodyText::Untouched,
         }
     }
+}
+
+/// Copy an event for the route it is at, which takes the copy when the other routes are done.
+#[cold]
+fn copy_for_route(tape: &mut EventTape, at: Place, state: &mut PipelineVmState) {
+    if state.unwound.len() < MAX_UNWOUND_EVENTS
+        && let Some(event_idx) = tape.push_copy(at.event_idx)
+    {
+        // (the log itself goes to the outputs of the routes before)
+        if let Some(copy) = tape.event_mut(event_idx) {
+            copy.outputs = 0;
+        }
+        state.unwound.push(Place {
+            event_idx,
+            is_copy: true,
+            ..at
+        });
+        return;
+    }
+    state.tally.dropped += 1;
+    UNWIND_LOG.emit(
+        LogLevel::Warn,
+        "too_many_copies",
+        &[(
+            "message",
+            "one log became more than 4,096, and routes with copy = true did not get the rest",
+        )],
+    );
 }
 
 /// Whether the steps so far got any fields out of the body. While it is `Unread` or
@@ -3082,6 +3566,7 @@ impl BodyText {
             CompiledOp::Eval {
                 field, reads_body, ..
             } => (writes(field), *reads_body),
+            CompiledOp::Rename { to, .. } if is_body_alias(to) => (true, false),
             CompiledOp::Rename { .. }
             | CompiledOp::NormalizeSchema(_)
             | CompiledOp::Flatten { .. }
@@ -3160,6 +3645,9 @@ fn field_len(tape: &EventTape, event_idx: usize) -> u32 {
 
 /// Looks for the last part of the field's path that is a name, so `tokens.0` looks for `tokens`.
 fn names_field(text: &[u8], field: &[u8]) -> bool {
+    if field.contains(&b'*') {
+        return true;
+    }
     let name = field
         .rsplit(|b| matches!(b, b'.' | b'[' | b']'))
         .map(|part| part.strip_prefix(b"@").unwrap_or(part))
@@ -3180,24 +3668,148 @@ fn copy_source_bytes(tape: &EventTape, event_idx: usize, source: &[u8], dst: &mu
     } else if source == b"service" || source == b"_service" {
         tape.event(event_idx).map(|e| tape.slice(e.service))
     } else {
-        tape.get_str(event_idx, source)
-    };
-    match slice {
-        Some(b) if !b.is_empty() => {
-            dst.extend_from_slice(b);
-            true
+        let came_from = tape.event(event_idx).map(|e| tape.slice(e.source));
+        match came_from.filter(|name| source == SOURCE_FIELD && !name.is_empty()) {
+            None => tape.get_str(event_idx, source),
+            name => name,
         }
-        _ => false,
+    };
+    if let Some(text) = slice {
+        dst.extend_from_slice(text);
+    } else {
+        let text = match tape.get_field(event_idx, source) {
+            Some(FieldValue::Int(number)) => number.to_string(),
+            Some(FieldValue::Float(number)) => number.to_string(),
+            Some(FieldValue::Bool(yes)) => yes.to_string(),
+            None if source == b"severity" => {
+                let event = tape.event(event_idx).copied().unwrap_or_default();
+                let usual = severity_num_to_text(event.severity).as_bytes();
+                let text = tape.severity_text(&event, event.severity, usual);
+                String::from_utf8_lossy(text).into_owned()
+            }
+            _ => String::new(),
+        };
+        dst.extend_from_slice(text.as_bytes());
     }
+    !dst.is_empty()
 }
 
 fn set_event_or_field_str(tape: &mut EventTape, event_idx: usize, field: &[u8], val: &[u8]) {
-    if is_body_alias(field) {
-        tape.set_body(event_idx, val);
-    } else if field == b"service" || field == b"_service" {
-        tape.set_service(event_idx, val);
-    } else {
+    if !set_of_event(tape, event_idx, field, val) {
         let _ = tape.set_str(event_idx, field, val);
+    }
+}
+
+/// Set the text, the service or the severity of a log, if `name` is one of them.
+fn set_of_event(tape: &mut EventTape, event_idx: usize, name: &[u8], value: &[u8]) -> bool {
+    match name {
+        b"service" | b"_service" => tape.set_service(event_idx, value),
+        b"severity" => {
+            let Some(severity) = severity_in(value) else {
+                return false;
+            };
+            let text = if value[0].is_ascii_digit() {
+                b""
+            } else {
+                value
+            };
+            tape.set_severity(event_idx, severity, text);
+        }
+        _ if is_body_alias(name) => tape.set_body(event_idx, value),
+        _ => return false,
+    }
+    true
+}
+
+/// `warn` or an OTLP number such as `13`.
+fn severity_in(value: &[u8]) -> Option<u8> {
+    let text = std::str::from_utf8(value).ok()?;
+    let number = text.parse().ok().filter(|number| (1..=24).contains(number));
+    number.or_else(|| severity_named(text))
+}
+
+/// Copy a field to the text, the service or the severity of its log, if `to` is one of them.
+fn copy_to_event(
+    tape: &mut EventTape,
+    event_idx: usize,
+    from: &[u8],
+    to: &[u8],
+    scratch: &mut Vec<u8>,
+) -> bool {
+    !to.is_empty()
+        && is_of_event(to)
+        && copy_source_bytes(tape, event_idx, from, scratch)
+        && set_of_event(tape, event_idx, to, scratch)
+}
+
+/// The names that programs give the time of a log.
+const TIMES: [&str; 5] = ["@timestamp", "timestamp", "time", "date", "ts"];
+
+/// When a log happened, as its text says: a time, a line with one, or a JSON object.
+fn time_of_text(text: &[u8]) -> Option<u64> {
+    let mut names = TIMES.iter().filter(|_| text.starts_with(b"{"));
+    let of_json = names.find_map(|name| {
+        let value = resolve_json_raw(text, name)?;
+        let value = value.strip_prefix(b"\"").unwrap_or(value);
+        time_in(value.strip_suffix(b"\"").unwrap_or(value))
+    });
+    of_json.or_else(|| find_timestamp_ns(text, YEAR_FROM_CLOCK))
+}
+
+/// Take the text, the severity, the time and the service of a log from its fields, by the names that
+/// programs give them. The text and `@timestamp` are no fields any more. With the name of the text, all
+/// the others stay as they are.
+fn use_as_log(
+    tape: &mut EventTape,
+    event_idx: usize,
+    text_name: &[u8],
+    keeps_text: bool,
+    scratch: &mut Vec<u8>,
+) {
+    const SERVICES: [&str; 3] = ["service.name", "service", "service_name"];
+    let value_of = |tape: &EventTape, name: &[u8]| tape.get_field(event_idx, name);
+    let text_of = |tape: &EventTape, name: &[u8]| match value_of(tape, name)? {
+        FieldValue::Str(text) if !text.is_empty() => Some(text),
+        _ => None,
+    };
+    let has_usual_name = text_name.is_empty();
+    let text = if has_usual_name {
+        let mut texts = TEXTS.iter().map(|name| name.as_bytes());
+        texts.find_map(|name| Some((name, text_of(tape, name)?)))
+    } else {
+        text_of(tape, text_name).map(|text| (text_name, text))
+    };
+    let service = SERVICES
+        .iter()
+        .find_map(|name| text_of(tape, name.as_bytes()));
+    let severity = SEVERITIES
+        .iter()
+        .find_map(|name| match value_of(tape, name.as_bytes())? {
+            FieldValue::Str(text) => Some((severity_named(tape.str_slice(text)?)?, text)),
+            FieldValue::Int(level) => Some((severity_of_level(level)?, ByteRange::EMPTY)),
+            _ => None,
+        });
+    let time = TIMES.iter().find_map(|name| {
+        copy_source_bytes(tape, event_idx, name.as_bytes(), scratch);
+        time_in(scratch)
+    });
+    if let Some(event) = tape.event_mut(event_idx) {
+        let otherwise = if keeps_text {
+            event.body
+        } else {
+            ByteRange::EMPTY
+        };
+        event.body = text.map_or(otherwise, |(_, text)| text);
+        event.service = service.unwrap_or(event.service);
+        (event.severity, event.severity_text) =
+            severity.unwrap_or((event.severity, event.severity_text));
+        event.timestamp_ns = time.unwrap_or(event.timestamp_ns);
+    }
+    if let Some((name, _)) = text {
+        tape.drop_field(event_idx, name);
+    }
+    if time.is_some() && has_usual_name {
+        tape.drop_field(event_idx, b"@timestamp");
     }
 }
 
@@ -3951,6 +4563,216 @@ mod tests {
         tape.slice(tape.event(ev).unwrap().body).to_vec()
     }
 
+    /// The severity, the service, the seconds of the time and the text of a log, and its fields.
+    fn log_after(steps: &str, body: &str) -> String {
+        let cfg: PipelinesConfig = toml::from_str(&format!(
+            "enabled = true\nroutes = [{{name='r',filter='true',pipeline='p'}}]\n\
+             pipelines = [{{name='p',steps=[{steps}]}}]"
+        ))
+        .unwrap();
+        let engine = PipelineEngine::compile(&cfg).unwrap();
+        let mut state = PipelineVmState::new(&engine, None);
+        let mut tape = EventTape::default();
+        let at = tape.push_event(EventKind::Log, 5_000_000_000, 9, b"svc", body.as_bytes());
+        engine.execute_event(&mut tape, at, &mut state, None, None, 100);
+        let event = *tape.event(at).unwrap();
+        let mut fields = Vec::new();
+        tape.serialize_json_into(at, &mut fields);
+        format!(
+            "{} {} {} {} {}",
+            event.severity,
+            tape.str_slice(event.service).unwrap(),
+            event.timestamp_ns / 1_000_000_000,
+            tape.str_slice(event.body).unwrap(),
+            String::from_utf8(fields).unwrap()
+        )
+    }
+
+    #[test]
+    fn a_log_happened_when_its_text_says() {
+        let step = r#"{type="auto_timestamp"}"#;
+        for text in [
+            "2026-12-01T08:00:00.250Z ERROR no",
+            r#"10.0.0.1 - - [01/Dec/2026:08:00:00 +0000] "GET / HTTP/1.1" 200"#,
+            r#"{"at":"2026-11-01T08:00:00Z","time":1796112000250,"level":"info"}"#,
+            r#"{"msg":"no","@timestamp":"2026-12-01T08:00:00Z"}"#,
+            r#"{"msg":"no","when":"2026-12-01 08:00:00"}"#,
+        ] {
+            let got = log_after(step, text);
+            assert!(got.starts_with("9 svc 1796112000 "), "{text}: {got}");
+        }
+        for text in ["", "no time", r#"{"time":"soon"}"#, r#"{"time":7}"#] {
+            let got = log_after(step, text);
+            assert!(got.starts_with("9 svc 5"), "{text}: {got}");
+        }
+    }
+
+    #[test]
+    fn json_can_be_the_log() {
+        for (rule, is_true) in [
+            ("severity == 'error'", false),
+            ("severity == 'info'", true),
+            ("severity != 'info'", false),
+            ("severity >= 'info'", true),
+            ("severity > 'info'", false),
+            ("severity < 'warn'", true),
+            ("severity <= 'debug'", false),
+        ] {
+            let step = format!(
+                r#"{{type="when",expr="{rule}",steps=[{{type="set",field="is",value="so"}}]}}"#
+            );
+            assert_eq!(log_after(&step, "x").contains("so"), is_true, "{rule}");
+        }
+        let own = r#"{type="parse_json",as_log=true,text="message"}"#;
+        assert_eq!(
+            log_after(
+                own,
+                r#"{"message":"paid","msg":"m","level":"warn","@timestamp":"2026-12-01T00:00:00Z"}"#
+            ),
+            r#"13 svc 1796083200 paid {"msg":"m","level":"warn","@timestamp":"2026-12-01T00:00:00Z"}"#
+        );
+        assert_eq!(
+            log_after(own, r#"{"msg":"m"}"#),
+            r#"9 svc 5 {"msg":"m"} {"msg":"m"}"#
+        );
+        let whole = r#"{type="parse_json",as_log=true,keep_text=false}"#;
+        for (body, want) in [
+            (r#"{"a":1}"#, r#"9 svc 5  {"a":1}"#),
+            (r#"{"a":1,"msg":"m"}"#, r#"9 svc 5 m {"a":1}"#),
+            ("plain", "9 svc 5 plain {}"),
+        ] {
+            assert_eq!(log_after(whole, body), want);
+        }
+        let into = r#"{type="parse_json",into="in"}"#;
+        assert_eq!(
+            log_after(into, r#"{"a":{"b":1},"c":[2]}"#),
+            r#"9 svc 5 {"a":{"b":1},"c":[2]} {"in.a.b":1,"in.c.0":2}"#
+        );
+        let inside = |step: &str| {
+            let steps = format!(r#"{{type="parse_json"}},{{{step}}}"#);
+            log_after(&steps, r#"{"user":{"name":"ann","tags":["a"]},"users":1}"#)
+        };
+        for (step, fields) in [
+            (r#"type="drop_fields",fields=["user"]"#, r#"{"users":1}"#),
+            (
+                r#"type="keep_fields",fields=["user"]"#,
+                r#"{"user.name":"ann","user.tags.0":"a"}"#,
+            ),
+            (
+                r#"type="rename",from="user",to="by""#,
+                r#"{"users":1,"by.name":"ann","by.tags.0":"a"}"#,
+            ),
+            (
+                r#"type="filter",expr="exists(user)",drop_on_false=true"#,
+                r#"{"user.name":"ann","user.tags.0":"a","users":1}"#,
+            ),
+        ] {
+            let log = inside(step);
+            assert!(log.ends_with(&format!(" {fields}")), "{step}: {log}");
+        }
+        let read = |body: &str| log_after(r#"{type="parse_json",as_log=true}"#, body);
+        for (body, want) in [
+            (
+                r#"{"@timestamp":"2026-12-01T08:00:00Z","level":"error","message":"no","service":"shop","ms":5}"#,
+                r#"17 shop 1796112000 no {"level":"error","service":"shop","ms":5}"#,
+            ),
+            // pino
+            (
+                r#"{"level":40,"time":1796112000250,"msg":"slow","user":{"id":7}}"#,
+                r#"13 svc 1796112000 slow {"level":40,"time":1796112000250,"user.id":7}"#,
+            ),
+            // What is not there stays as it was.
+            (
+                r#"{"level":"high","ms":5}"#,
+                r#"9 svc 5 {"level":"high","ms":5} {"level":"high","ms":5}"#,
+            ),
+            (r#"{"message":"","log":"x"}"#, r#"9 svc 5 x {"message":""}"#),
+            ("plain", "9 svc 5 plain {}"),
+            (r#"{"message":"cut"#, r#"9 svc 5 {"message":"cut {}"#),
+        ] {
+            assert_eq!(read(body), want);
+        }
+        assert_eq!(
+            log_after(
+                r#"{type="parse_json"}"#,
+                r#"{"level":"error","message":"no"}"#
+            ),
+            r#"9 svc 5 {"level":"error","message":"no"} {"level":"error","message":"no"}"#
+        );
+    }
+
+    #[test]
+    fn steps_can_set_the_text_the_severity_and_the_service() {
+        const BODY: &str = r#"{"a":"warning","b":"shop","c":"text","n":17,"yes":true}"#;
+        for (step, want) in [
+            (
+                r#"{type="set",field="severity",value="error"}"#,
+                "17 svc BODY abcny",
+            ),
+            (
+                r#"{type="set",field="severity",value="${a}"}"#,
+                "13 svc BODY abcny",
+            ),
+            (
+                r#"{type="set",field="severity",value="${n}"}"#,
+                "17 svc BODY abcny",
+            ),
+            (
+                r#"{type="eval",field="severity",expr="5 + 0"}"#,
+                "5 svc BODY abcny",
+            ),
+            (
+                r#"{type="copy_field",from="a",to="severity"}"#,
+                "13 svc BODY abcny",
+            ),
+            (
+                r#"{type="rename",from="a",to="severity"}"#,
+                "13 svc BODY bcny",
+            ),
+            (
+                r#"{type="rename",from="b",to="service"}"#,
+                "9 shop BODY acny",
+            ),
+            (r#"{type="rename",from="c",to="body"}"#, "9 svc text abny"),
+            (
+                r#"{type="copy_field",from="n",to="body"}"#,
+                "9 svc 17 abcny",
+            ),
+            // It is not a severity, so it is a field.
+            (
+                r#"{type="rename",from="c",to="severity"}"#,
+                "9 svc BODY abnys",
+            ),
+            (
+                r#"{type="set",field="severity",value="99"}"#,
+                "9 svc BODY abcnys",
+            ),
+        ] {
+            let got = log_after(&format!(r#"{{type="parse_json"}},{step}"#), BODY);
+            let (log, fields) = got.rsplit_once(" {").unwrap();
+            let names: String = fields
+                .split("\",\"")
+                .flat_map(|part| part.split(",\""))
+                .filter_map(|part| part.trim_start_matches('"').chars().next())
+                .collect();
+            let log = log.replace(" 5 ", " ").replace(BODY, "BODY");
+            assert_eq!(format!("{log} {names}"), want, "{step}");
+        }
+        let steps = r#"{type="set",field="severity",value="fatal"},{type="set",field="was",value="${severity}"}"#;
+        assert_eq!(log_after(steps, "x"), r#"21 svc 5 x {"was":"fatal"}"#);
+        let steps = r#"{type="set",field="severity",value="17"},{type="set",field="was",value="${severity}"}"#;
+        assert_eq!(log_after(steps, "x"), r#"17 svc 5 x {"was":"ERROR"}"#);
+        // Any number of fields can stay.
+        let fields: Vec<_> = (0..100).map(|n| format!("\"f{n}\":1")).collect();
+        let names: Vec<_> = (0..100).map(|n| format!("\"f{n}\"")).collect();
+        let body = format!("{{{}}}", fields.join(","));
+        let steps = format!(
+            r#"{{type="parse_json"}},{{type="keep_fields",fields=[{}]}}"#,
+            names.join(",")
+        );
+        assert_eq!(log_after(&steps, &body), format!("9 svc 5 {body} {body}"));
+    }
+
     #[test]
     fn patterns_can_match_any_character() {
         // The way most patterns in the wild are written.
@@ -3976,12 +4798,97 @@ mod tests {
     }
 
     #[test]
+    fn conditions_can_use_functions() {
+        let holds = |expr: &str, body: &str| {
+            let steps = format!(
+                "{{type='parse_json'}},{{type='when',expr='''{expr}''',steps=[{{type='set',field='body',value='yes'}}],otherwise=[{{type='set',field='body',value='no'}}]}}"
+            );
+            run_steps(&steps, body.as_bytes()) == b"yes"
+        };
+        let log = r#"{"path":"/a/app.js","host":"WEB","ip":"10.1.2.3","ms":40}"#;
+        for expr in [
+            r#"ends_with(path, ".js")"#,
+            r#"lower(host) == "web""#,
+            r#"host == "WEB" && (cidr_match(ip, "10.0.0.0/8") || ms > 90)"#,
+            r#"!(ends_with(path, ".css")) && ms * 2 >= 80"#,
+            r#"path contains "app" && !is_empty(host) && ms - 1 < 40"#,
+        ] {
+            assert!(holds(expr, log), "{expr}");
+            assert!(!holds(&format!("!({expr})"), log), "{expr}");
+        }
+        // (a value alone is no condition, so a word written by mistake is an error)
+        for bad in [
+            "error",
+            "lower(host)",
+            "ms + 1",
+            "ends_with(path",
+            "path, host",
+            r#"host == "WEB" ends_with(path, ".js")"#,
+        ] {
+            assert!(!is_condition(bad), "{bad}");
+        }
+    }
+
+    #[test]
+    fn steps_in_when_run_for_the_logs_it_is_about() {
+        let run = |steps: &str, body: &str| {
+            let routes = format!(
+                "routes = [{{ name = 'r', filter = 'true', pipeline = 'p' }}]
+                 pipelines = [{{ name = 'p', steps = [{steps}] }}]"
+            );
+            run_routes(&routes, body.as_bytes())
+        };
+        let set = |value: &str| format!("{{type='set',field='body',value='{value}'}}");
+        let when = |expr: &str, steps: &str, otherwise: &str| {
+            format!("{{type='when',expr='{expr}',steps=[{steps}],otherwise=[{otherwise}]}}")
+        };
+        let is = |text: &str| format!(r#"body contains "{text}""#);
+
+        let inner = when(&is("b"), &set("both"), &set("only a"));
+        let steps = when(&is("a"), &inner, &when(&is("b"), &set("only b"), ""));
+        for (body, want) in [("ab", "both"), ("a", "only a"), ("b", "only b"), ("c", "c")] {
+            assert_eq!(run(&steps, body), format!("{want}\n"));
+            let after = r#"{type='eval',field='body',expr='concat(body,"!")'}"#;
+            assert_eq!(run(&format!("{steps},{after}"), body), format!("{want}!\n"));
+        }
+        let drops = when(&is("a"), "{type='drop_event'}", "");
+        assert_eq!(run(&drops, "a"), "");
+        assert_eq!(run(&drops, "b"), "b\n");
+
+        // Every log that a list becomes goes on after the list.
+        let split = "{type='parse_json'},{type='unwind',field='items',target='body'}";
+        let steps = format!(
+            "{},{}",
+            when(&is("items"), &format!("{split},{inner}"), &set("no list")),
+            when(&is("only"), &set("one"), "")
+        );
+        assert_eq!(
+            run(&steps, r#"{"items":["ab","a","b"]}"#),
+            "both\none\nboth\n"
+        );
+        assert_eq!(run(&steps, "ab"), "no list\n");
+
+        let cfg = |steps: &str| {
+            let text = format!("pipelines = [{{ name = 'p', steps = [{steps}] }}]");
+            toml::from_str::<PipelinesConfig>(&text).unwrap()
+        };
+        let suppress = "{type='suppress',key_field='body',window_ms=9}";
+        assert!(cfg(&when("true", "", &when("true", suppress, ""))).keeps_state());
+        assert!(!cfg(&steps).keeps_state());
+        assert!(PipelineEngine::compile(&cfg(&when("a b", "", ""))).is_err());
+        assert!(PipelineEngine::compile(&cfg(&when("true", &when("a b", "", ""), ""))).is_err());
+    }
+
+    #[test]
     fn the_output_null_drops_logs() {
         let cfg = r#"enabled = true
             routes = [
                 { name = "noise", filter = 'body contains "/healthz"', pipeline = "p", output = "null" },
                 { name = "seen", filter = 'body contains "web"', pipeline = "p", output = "null", final_route = false },
+                { name = "kept", filter = 'body contains "audit"', pipeline = "p", output = "lake", final_route = false },
+                { name = "secret", filter = 'body contains "key"', pipeline = "p", output = "null", copy = true },
                 { name = "errors", filter = "severity >= 17", pipeline = "p" },
+                { name = "rest", filter = 'body contains "audit"', pipeline = "p", output = "null" },
             ]
             pipelines = [{ name = "p", steps = [] }]"#;
         let engine = PipelineEngine::compile(&toml::from_str(cfg).unwrap()).unwrap();
@@ -3996,6 +4903,8 @@ mod tests {
         assert!(is_dropped(9, "web is up"));
         assert!(!is_dropped(17, "web is down"));
         assert!(!is_dropped(9, "paid"));
+        assert!(!is_dropped(9, "audit"));
+        assert!(is_dropped(9, "key"));
     }
 
     #[test]
@@ -4204,6 +5113,83 @@ mod tests {
         "#;
         let out = run_routes(routes, br#"{"items":["odd 1","even 2","odd 3"]}"#);
         assert_eq!(out, "was odd\neven 2\nwas odd\n");
+    }
+
+    #[test]
+    fn routes_with_copy_leave_the_log_as_it_came() {
+        const PIPELINES: &str = r#"
+            [[pipelines]]
+            name = "errors"
+            steps = [{type="filter",expr='body contains "error"',drop_on_false=true},{type="set",field="body",value="page someone"}]
+            [[pipelines]]
+            name = "split"
+            steps = [{type="parse_json"},{type="unwind",field="items",target="body"},{type="filter",expr='body != "b"',drop_on_false=true}]
+            [[pipelines]]
+            name = "mark"
+            steps = [{type="set",field="body",value="marked"}]
+            [[pipelines]]
+            name = "as it is"
+        "#;
+        let route = |filter: &str, pipeline: &str, more: &str| {
+            format!(
+                "[[routes]]\nname = \"r\"\nfilter = '{filter}'\npipeline = \"{pipeline}\"\n{more}\n"
+            )
+        };
+        let run = |routes: &[String], body: &str| {
+            run_routes(&(routes.concat() + PIPELINES), body.as_bytes())
+        };
+        let errors = route("true", "errors", "copy = true");
+        let rest = route("true", "as it is", "");
+
+        // What a copy goes through does not change the log, or drop it.
+        let both = [errors.clone(), rest.clone()];
+        assert_eq!(run(&both, "an error"), "an error\npage someone\n");
+        assert_eq!(run(&both, "all good"), "all good\n");
+
+        // The routes after it see what it was, and the ones before it what they made of it.
+        let marked = route("true", "mark", "final_route = false");
+        let seen = route(r#"body == "marked""#, "as it is", "copy = true");
+        let order = [marked.clone(), seen.clone(), rest.clone()];
+        assert_eq!(run(&order, "x"), "marked\nmarked\n");
+        assert_eq!(run(&[seen, marked, rest.clone()], "x"), "marked\n");
+
+        // Only the copies are sent when no other route takes the log.
+        let quiet = route(r#"body contains "quiet""#, "as it is", "");
+        let only = [errors.clone(), errors.clone(), quiet];
+        assert_eq!(run(&only, "an error"), "page someone\npage someone\n");
+        assert_eq!(run(&only, "all good"), "");
+
+        // A copy can become many logs, and each of many logs can be copied.
+        let split = |more: &str| route("true", "split", more);
+        let items = r#"{"items":["a","b","c"]}"#;
+        assert_eq!(
+            run(&[split("copy = true"), rest.clone()], items),
+            format!("{items}\na\nc\n")
+        );
+        let each = [
+            split("final_route = false"),
+            route("true", "mark", "copy = true"),
+            rest,
+        ];
+        assert_eq!(run(&each, items), "a\nc\nmarked\nmarked\n");
+
+        // Personal data is hidden in a copy too.
+        let out = run(
+            &[route("true", "as it is", "copy = true")],
+            "hi bob@example.com",
+        );
+        assert!(out.starts_with("hi ") && !out.contains("bob@"), "{out}");
+
+        // One log does not become more than the limit.
+        let list = format!("[{}1]", "1,".repeat(1000));
+        let unwind = r#"
+            [[pipelines]]
+            name = "list"
+            steps = [{type="unwind",field="body",target="body",max_items=1024}]"#;
+        let mut many = vec![route("true", "list", "final_route = false")];
+        many.extend(vec![route("true", "as it is", "copy = true"); 9]);
+        let out = run_routes(&(many.concat() + PIPELINES + unwind), list.as_bytes());
+        assert_eq!(out.lines().count(), MAX_UNWOUND_EVENTS + 1);
     }
 
     #[test]

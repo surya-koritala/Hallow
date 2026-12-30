@@ -1,0 +1,215 @@
+{
+  "id": "intersystems-iris",
+  "upstream_repo": "DataDog/integrations-core",
+  "upstream_commit": "2627b93a14969f0006156d0c58514ed9950f6bb8",
+  "upstream_path": "intersystems_iris/assets/logs/intersystems-iris_tests.yaml",
+  "license": "BSD-3-Clause",
+  "tests": [
+    {
+      "sample": "08/06/26-13:55:02:627 (103291) 1 [Generic.Event] ECP: connection from 'PRIMARY:IP-10-1-57-213:IRISAPP' dropped (127.0.0.1:60308)",
+      "expected_custom": {
+        "iris": {
+          "facility": "Generic.Event",
+          "pid": 103291,
+          "severity": 1,
+          "status": "warning",
+          "timestamp": 1786024502627
+        }
+      },
+      "expected_message": "ECP: connection from 'PRIMARY:IP-10-1-57-213:IRISAPP' dropped (127.0.0.1:60308)",
+      "expected_status": "warn",
+      "expected_service": null,
+      "expected_timestamp": 1786024502627,
+      "expected_tags": [
+        "source:LOGS_SOURCE"
+      ]
+    },
+    {
+      "sample": "08/06/26-14:02:11:004 (44210) 2 [Utility.Event] License limit exceeded.",
+      "expected_custom": {
+        "iris": {
+          "facility": "Utility.Event",
+          "pid": 44210,
+          "severity": 2,
+          "status": "error",
+          "timestamp": 1786024931004
+        }
+      },
+      "expected_message": "License limit exceeded.",
+      "expected_status": "error",
+      "expected_service": null,
+      "expected_timestamp": 1786024931004,
+      "expected_tags": [
+        "source:LOGS_SOURCE"
+      ]
+    },
+    {
+      "sample": "08/06/26-14:02:11:050 (44210) 3 [Utility.Event] LMF Error: No valid license key found.",
+      "expected_custom": {
+        "iris": {
+          "facility": "Utility.Event",
+          "pid": 44210,
+          "severity": 3,
+          "status": "critical",
+          "timestamp": 1786024931050
+        }
+      },
+      "expected_message": "LMF Error: No valid license key found.",
+      "expected_status": "critical",
+      "expected_service": null,
+      "expected_timestamp": 1786024931050,
+      "expected_tags": [
+        "source:LOGS_SOURCE"
+      ]
+    },
+    {
+      "sample": "08/07/26-00:30:00:075 (141266) 0 [Utility.Event] [MIRRORING] DELETE: /usr/irissys/mgr/journal/MIRROR-IRISLAB-20260804.001",
+      "expected_custom": {
+        "iris": {
+          "facility": "Utility.Event",
+          "pid": 141266,
+          "severity": 0,
+          "status": "info",
+          "timestamp": 1786062600075
+        }
+      },
+      "expected_message": "[MIRRORING] DELETE: /usr/irissys/mgr/journal/MIRROR-IRISLAB-20260804.001",
+      "expected_status": "info",
+      "expected_service": null,
+      "expected_timestamp": 1786062600075,
+      "expected_tags": [
+        "source:LOGS_SOURCE"
+      ]
+    },
+    {
+      "sample": "08/05/26-14:38:42:383 (23153) 0 [Database.StartExpansion] Starting Expansion for database /usr/irissys/mgr/iristemp/. 10 MB requested.",
+      "expected_custom": {
+        "iris": {
+          "facility": "Database.StartExpansion",
+          "pid": 23153,
+          "severity": 0,
+          "status": "info",
+          "timestamp": 1785940722383
+        }
+      },
+      "expected_message": "Starting Expansion for database /usr/irissys/mgr/iristemp/. 10 MB requested.",
+      "expected_status": "info",
+      "expected_service": null,
+      "expected_timestamp": 1785940722383,
+      "expected_tags": [
+        "source:LOGS_SOURCE"
+      ]
+    },
+    {
+      "sample": "{\n  \"level\" : \"SEVERE\",\n  \"pid\" : \"8540\",\n  \"text\" : \"Previous system shutdown was abnormal, system forced down or crashed\",\n  \"event\" : \"Utility.Event\",\n  \"when\" : \"2019-08-07 14:11:04.904\"\n}",
+      "expected_custom": {
+        "iris": {
+          "facility": "Utility.Event",
+          "level": "SEVERE",
+          "pid": 8540,
+          "status": "error",
+          "timestamp": 1565187064904
+        },
+        "pid": "8540",
+        "when": "2019-08-07 14:11:04.904"
+      },
+      "expected_message": "Previous system shutdown was abnormal, system forced down or crashed",
+      "expected_status": "error",
+      "expected_service": null,
+      "expected_timestamp": 1565187064904,
+      "expected_tags": [
+        "source:LOGS_SOURCE"
+      ]
+    },
+    {
+      "sample": "{\n  \"level\" : \"WARNING\",\n  \"pid\" : \"10816\",\n  \"text\" : \"CPUusage Warning: CPUusage = 84 ( Warnvalue is 75).\",\n  \"event\" : \"System.Monitor\",\n  \"when\" : \"2019-08-07 14:16:13.843\"\n}",
+      "expected_custom": {
+        "iris": {
+          "facility": "System.Monitor",
+          "level": "WARNING",
+          "pid": 10816,
+          "status": "warning",
+          "timestamp": 1565187373843
+        },
+        "pid": "10816",
+        "when": "2019-08-07 14:16:13.843"
+      },
+      "expected_message": "CPUusage Warning: CPUusage = 84 ( Warnvalue is 75).",
+      "expected_status": "warn",
+      "expected_service": null,
+      "expected_timestamp": 1565187373843,
+      "expected_tags": [
+        "source:LOGS_SOURCE"
+      ]
+    },
+    {
+      "sample": "{\n  \"level\" : \"INFO\",\n  \"namespace\" : \"USER\",\n  \"pid\" : \"9001\",\n  \"text\" : \"Login failure for user SYSTEM\",\n  \"source\" : \"%System\",\n  \"event\" : \"Audit.LoginFailure\",\n  \"type\" : \"Login\",\n  \"when\" : \"2019-08-07 14:20:01.100\",\n  \"group\" : \"%System/%Login\"\n}",
+      "expected_custom": {
+        "group": "%System/%Login",
+        "iris": {
+          "audit_source": "%System",
+          "facility": "Audit.LoginFailure",
+          "level": "INFO",
+          "namespace": "USER",
+          "pid": 9001,
+          "status": "info",
+          "timestamp": 1565187601100
+        },
+        "pid": "9001",
+        "type": "Login",
+        "when": "2019-08-07 14:20:01.100"
+      },
+      "expected_message": "Login failure for user SYSTEM",
+      "expected_status": "info",
+      "expected_service": null,
+      "expected_timestamp": 1565187601100,
+      "expected_tags": [
+        "source:LOGS_SOURCE"
+      ]
+    },
+    {
+      "sample": "{\n  \"instance\" : \"IRIS\",\n  \"level\" : \"FATAL\",\n  \"host\" : \"iris-prod-1\",\n  \"pid\" : \"9100\",\n  \"text\" : \"System has stopped running\",\n  \"event\" : \"Generic.Event\",\n  \"when\" : \"2019-08-07 14:25:44.007\"\n}",
+      "expected_custom": {
+        "host": "iris-prod-1",
+        "iris": {
+          "facility": "Generic.Event",
+          "instance": "IRIS",
+          "level": "FATAL",
+          "pid": 9100,
+          "status": "critical",
+          "timestamp": 1565187944007
+        },
+        "pid": "9100",
+        "when": "2019-08-07 14:25:44.007"
+      },
+      "expected_message": "System has stopped running",
+      "expected_status": "critical",
+      "expected_service": null,
+      "expected_timestamp": 1565187944007,
+      "expected_tags": [
+        "source:LOGS_SOURCE"
+      ]
+    },
+    {
+      "sample": "{\n  \"level\" : \"DEBUG\",\n  \"pid\" : \"9200\",\n  \"text\" : \"Detailed debug trace\",\n  \"event\" : \"Generic.Event\",\n  \"when\" : \"2019-08-07 14:30:12.500\"\n}",
+      "expected_custom": {
+        "iris": {
+          "facility": "Generic.Event",
+          "level": "DEBUG",
+          "pid": 9200,
+          "status": "debug",
+          "timestamp": 1565188212500
+        },
+        "pid": "9200",
+        "when": "2019-08-07 14:30:12.500"
+      },
+      "expected_message": "Detailed debug trace",
+      "expected_status": "debug",
+      "expected_service": null,
+      "expected_timestamp": 1565188212500,
+      "expected_tags": [
+        "source:LOGS_SOURCE"
+      ]
+    }
+  ]
+}

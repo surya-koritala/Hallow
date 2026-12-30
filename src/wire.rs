@@ -6,6 +6,7 @@
 //!
 //! Hot-path guarantee: `scan_export_trace_request` performs **zero heap allocations**.
 
+use crate::sources::severity_named;
 use std::fmt;
 
 /// Maximum nested Protobuf message depth accepted by the wire scanner.
@@ -109,7 +110,7 @@ pub struct MetricScanStats {
 }
 
 /// Zero-copy borrowed view of a single OTLP `LogRecord` extracted directly from wire bytes.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct LogRecordView<'a> {
     pub time_unix_nano: u64,
     pub observed_time_unix_nano: u64,
@@ -976,27 +977,28 @@ pub fn peek_first_resource_service_name(buf: &[u8]) -> &[u8] {
             let Ok(res_container) = read_len_delimited(buf, &mut pos) else {
                 return &[];
             };
-            let mut rpos = 0;
-            while rpos < res_container.len() {
-                let Ok((rf, rwt)) = read_tag(res_container, &mut rpos) else {
-                    return &[];
-                };
-                if rf == 1 && rwt == WIRE_LEN {
-                    let Ok(res_bytes) = read_len_delimited(res_container, &mut rpos) else {
-                        return &[];
-                    };
-                    return scan_resource_service_name(res_bytes, 2)
-                        .ok()
-                        .flatten()
-                        .unwrap_or(&[]);
-                }
-                if skip_field(res_container, &mut rpos, rwt).is_err() {
-                    return &[];
-                }
-            }
-            return &[];
+            return entry_service_name(res_container);
         }
         if skip_field(buf, &mut pos, wire_type).is_err() {
+            return &[];
+        }
+    }
+    &[]
+}
+
+/// The `service.name` of one `ResourceSpans`, `ResourceLogs` or `ResourceMetrics`.
+pub(crate) fn entry_service_name(entry: &[u8]) -> &[u8] {
+    let mut pos = 0;
+    while pos < entry.len() {
+        let Ok((field_num, wire_type)) = read_tag(entry, &mut pos) else {
+            return &[];
+        };
+        if field_num == 1 && wire_type == WIRE_LEN {
+            let resource = read_len_delimited(entry, &mut pos).unwrap_or_default();
+            let name = scan_resource_service_name(resource, 2);
+            return name.ok().flatten().unwrap_or_default();
+        }
+        if skip_field(entry, &mut pos, wire_type).is_err() {
             return &[];
         }
     }
@@ -1178,6 +1180,10 @@ fn scan_log_record<'a>(
             (11, WIRE_I64) => observed_time_unix_nano = read_fixed64(raw_log_record, &mut pos)?,
             _ => skip_field(raw_log_record, &mut pos, wire_type)?,
         }
+    }
+    if severity_number == 0 && !severity_text.is_empty() {
+        let text = std::str::from_utf8(severity_text).unwrap_or_default();
+        severity_number = severity_named(text).unwrap_or(0);
     }
 
     Ok(LogRecordView {

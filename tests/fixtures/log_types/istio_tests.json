@@ -1,0 +1,71 @@
+{
+  "id": "istio",
+  "upstream_repo": "DataDog/integrations-core",
+  "upstream_commit": "2627b93a14969f0006156d0c58514ed9950f6bb8",
+  "upstream_path": "istio/assets/logs/istio_tests.yaml",
+  "license": "BSD-3-Clause",
+  "tests": [
+    {
+      "sample": "{\n  \"instance\" : \"newlog.xxxxx.istio-system\",\n  \"level\" : \"warn\",\n  \"latency\" : \"968.030256ms\",\n  \"destination\" : \"productpage\",\n  \"responseSize\" : 4415,\n  \"time\" : \"2018-09-15T20:46:35.982761Z\",\n  \"source\" : \"istio-ingressgateway\",\n  \"user\" : \"unknown\",\n  \"responseCode\" : 200\n}",
+      "expected_custom": {
+        "duration": 968030256.0,
+        "http": {
+          "status_category": "OK",
+          "status_code": 200
+        },
+        "instance": "newlog.xxxxx.istio-system",
+        "istio": {
+          "destination": "productpage",
+          "source": "istio-ingressgateway"
+        },
+        "latency": "968.030256ms",
+        "level": "warn",
+        "network": {
+          "bytes_written": 4415
+        },
+        "time": "2018-09-15T20:46:35.982761Z",
+        "usr": {
+          "name": "unknown"
+        }
+      },
+      "expected_message": "{\n  \"instance\" : \"newlog.xxxxx.istio-system\",\n  \"level\" : \"warn\",\n  \"latency\" : \"968.030256ms\",\n  \"destination\" : \"productpage\",\n  \"responseSize\" : 4415,\n  \"time\" : \"2018-09-15T20:46:35.982761Z\",\n  \"source\" : \"istio-ingressgateway\",\n  \"user\" : \"unknown\",\n  \"responseCode\" : 200\n}",
+      "expected_status": "ok",
+      "expected_service": null,
+      "expected_timestamp": 1537044395982,
+      "expected_tags": [
+        "source:LOGS_SOURCE"
+      ]
+    },
+    {
+      "sample": "{\n  \"instance\" : \"newlog.xxxxx.istio-system\",\n  \"level\" : \"warn\",\n  \"latency\" : \"13.601485ms\",\n  \"destination\" : \"details\",\n  \"responseSize\" : 178,\n  \"time\" : \"2018-09-15T20:46:36.009801Z\",\n  \"source\" : \"productpage\",\n  \"user\" : \"unknown\",\n  \"responseCode\" : 200\n}",
+      "expected_custom": {
+        "duration": 13601485.0,
+        "http": {
+          "status_category": "OK",
+          "status_code": 200
+        },
+        "instance": "newlog.xxxxx.istio-system",
+        "istio": {
+          "destination": "details",
+          "source": "productpage"
+        },
+        "latency": "13.601485ms",
+        "level": "warn",
+        "network": {
+          "bytes_written": 178
+        },
+        "time": "2018-09-15T20:46:36.009801Z",
+        "usr": {
+          "name": "unknown"
+        }
+      },
+      "expected_message": "{\n  \"instance\" : \"newlog.xxxxx.istio-system\",\n  \"level\" : \"warn\",\n  \"latency\" : \"13.601485ms\",\n  \"destination\" : \"details\",\n  \"responseSize\" : 178,\n  \"time\" : \"2018-09-15T20:46:36.009801Z\",\n  \"source\" : \"productpage\",\n  \"user\" : \"unknown\",\n  \"responseCode\" : 200\n}",
+      "expected_status": "ok",
+      "expected_service": null,
+      "expected_timestamp": 1537044396009,
+      "expected_tags": [
+        "source:LOGS_SOURCE"
+      ]
+    }
+  ]
+}

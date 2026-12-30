@@ -1,0 +1,43 @@
+{
+  "id": "gearman",
+  "upstream_repo": "DataDog/integrations-core",
+  "upstream_commit": "2627b93a14969f0006156d0c58514ed9950f6bb8",
+  "upstream_path": "gearmand/assets/logs/gearman_tests.yaml",
+  "license": "BSD-3-Clause",
+  "tests": [
+    {
+      "sample": "   INFO 2020-09-17 08:42:47.694222 [  main ] Initializing Gear on port 4730 with SSL: false",
+      "expected_custom": {
+        "date": 1600332167694,
+        "level": "INFO",
+        "thread": {
+          "name": "main"
+        }
+      },
+      "expected_message": "Initializing Gear on port 4730 with SSL: false",
+      "expected_status": "info",
+      "expected_service": null,
+      "expected_timestamp": 1600332167694,
+      "expected_tags": [
+        "source:LOGS_SOURCE"
+      ]
+    },
+    {
+      "sample": "   ERROR 2020-09-17 09:37:50.000000 [  main ] Timeout occurred when calling bind() for 0.0.0.0:4730 -> libgearman-server/gearmand.cc:688",
+      "expected_custom": {
+        "date": 1600335470000,
+        "level": "ERROR",
+        "thread": {
+          "name": "main"
+        }
+      },
+      "expected_message": "Timeout occurred when calling bind() for 0.0.0.0:4730 -> libgearman-server/gearmand.cc:688",
+      "expected_status": "error",
+      "expected_service": null,
+      "expected_timestamp": 1600335470000,
+      "expected_tags": [
+        "source:LOGS_SOURCE"
+      ]
+    }
+  ]
+}

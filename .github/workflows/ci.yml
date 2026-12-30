@@ -17,6 +17,13 @@ jobs:
   rust-check:
     name: Rust Check & Coverage (>=95%)
     runs-on: ubuntu-latest
+    services:
+      postgres:
+        image: postgres:18
+        env:
+          POSTGRES_HOST_AUTH_METHOD: trust
+        ports: ["5432:5432"]
+        options: --health-cmd pg_isready --health-interval 2s --health-timeout 5s --health-retries 15
     steps:
       - uses: actions/checkout@v7
       - uses: dtolnay/rust-toolchain@1.97.1
@@ -24,6 +31,8 @@ jobs:
           components: rustfmt, clippy, llvm-tools-preview
       - uses: taiki-e/install-action@cargo-llvm-cov
       - name: Run full check & coverage gate
+        env:
+          HALLOW_TEST_POSTGRES: postgres://postgres@127.0.0.1:5432/postgres
         run: ./scripts/check.sh
       - name: Validate example production config
         run: cargo run --bin hallow -- validate -c deploy/hallow.example.toml
@@ -52,11 +61,12 @@ jobs:
           node-version: "22"
           cache: npm
           cache-dependency-path: ui/package-lock.json
-      - name: Typecheck & build embedded console
+      - name: Typecheck, test & build embedded console
         working-directory: ui
         run: |
           npm ci
           npm run typecheck
+          npm test
           npm run build
       - name: Verify ui/dist is up to date
         run: git diff --exit-code ui/dist
@@ -91,14 +101,16 @@ jobs:
       - name: Validate Grafana overview dashboard JSON
         run: python3 -m json.tool deploy/grafana/hallow-overview-dashboard.json >/dev/null
       - name: Verify crates.io package dry-run
-        run: cargo package --locked --allow-dirty --no-verify
+        run: cargo package --workspace --locked --allow-dirty --no-verify
       - name: Validate nfpm YAML, Homebrew formula, and systemd unit
         run: |
           ruby -ryaml -e 'YAML.safe_load(File.read("deploy/nfpm.yaml"))'
           ruby -c deploy/homebrew/hallow.rb
-          grep -q '^\[Unit\]$' deploy/systemd/hallow.service
-          grep -q '^\[Service\]$' deploy/systemd/hallow.service
-          grep -q '^\[Install\]$' deploy/systemd/hallow.service
+          for unit in deploy/systemd/*.service; do
+            grep -q '^\[Unit\]$' "$unit"
+            grep -q '^\[Service\]$' "$unit"
+            grep -q '^\[Install\]$' "$unit"
+          done
       - name: Verify shell script syntax
         run: |
           sh -n scripts/install.sh
@@ -142,6 +154,21 @@ jobs:
       - uses: dtolnay/rust-toolchain@1.97.1
       - name: Build and differentially test --features io-uring on Linux
         run: cargo test --lib --features io-uring io_uring_transport
+
+  network-layer-check:
+    name: Own Network Layer (Experiment)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: dtolnay/rust-toolchain@1.97.1
+        with:
+          components: clippy
+      - name: Lint and test the network layer and Hallow with it
+        run: |
+          cargo clippy -p hallow-net --all-targets -- -D warnings
+          cargo test -p hallow-net
+          cargo clippy --lib --bins --features own-net -- -D warnings
+          cargo test --lib --features own-net
 
   fips-check:
     name: Optional FIPS 140-3 Crypto Profile

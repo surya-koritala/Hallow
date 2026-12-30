@@ -1,0 +1,65 @@
+{
+  "id": "nvidia_triton",
+  "upstream_repo": "DataDog/integrations-core",
+  "upstream_commit": "2627b93a14969f0006156d0c58514ed9950f6bb8",
+  "upstream_path": "nvidia_triton/assets/logs/nvidia_triton_tests.yaml",
+  "license": "BSD-3-Clause",
+  "tests": [
+    {
+      "sample": "I1011 13:21:57.174321 1 cache_manager.cc:174] Creating TritonCache with name: 'local', libpath: '/opt/tritonserver/caches/local/libtritoncache_local.so', cache_config: '{\"size\":\"1048576\"}'",
+      "expected_custom": {
+        "level": "I",
+        "logger": {
+          "lineno": 174,
+          "name": "cache_manager.cc"
+        },
+        "pid": 1,
+        "timestamp": 24499317174
+      },
+      "expected_message": "Creating TritonCache with name: 'local', libpath: '/opt/tritonserver/caches/local/libtritoncache_local.so', cache_config: '{\"size\":\"1048576\"}'",
+      "expected_status": "info",
+      "expected_service": null,
+      "expected_timestamp": 24499317174,
+      "expected_tags": [
+        "source:LOGS_SOURCE"
+      ]
+    },
+    {
+      "sample": "2023-10-1113:21:57 I 1 cache_manager.cc:174] Creating TritonCache with name: 'local', libpath: '/opt/tritonserver/caches/local/libtritoncache_local.so', cache_config: '{\"size\":\"1048576\"}'",
+      "expected_custom": {
+        "level": "I",
+        "logger": {
+          "lineno": 174,
+          "name": "cache_manager.cc"
+        },
+        "pid": 1,
+        "timestamp": 1697030517000
+      },
+      "expected_message": "Creating TritonCache with name: 'local', libpath: '/opt/tritonserver/caches/local/libtritoncache_local.so', cache_config: '{\"size\":\"1048576\"}'",
+      "expected_status": "info",
+      "expected_service": null,
+      "expected_timestamp": 1697030517000,
+      "expected_tags": [
+        "source:LOGS_SOURCE"
+      ]
+    },
+    {
+      "sample": "2023-10-11 13:21:57.768609: I tensorflow/core/util/port.cc:110] oneDNN custom operations are on. You may see slightly different numerical results due to floating-point round-off errors from different computation orders. To turn them off, set the environment variable `TF_ENABLE_ONEDNN_OPTS=0`.",
+      "expected_custom": {
+        "level": "I",
+        "logger": {
+          "lineno": 110,
+          "name": "tensorflow/core/util/port.cc"
+        },
+        "timestamp": 1697030517768
+      },
+      "expected_message": "oneDNN custom operations are on. You may see slightly different numerical results due to floating-point round-off errors from different computation orders. To turn them off, set the environment variable `TF_ENABLE_ONEDNN_OPTS=0`.",
+      "expected_status": "info",
+      "expected_service": null,
+      "expected_timestamp": 1697030517768,
+      "expected_tags": [
+        "source:LOGS_SOURCE"
+      ]
+    }
+  ]
+}

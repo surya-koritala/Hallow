@@ -1,0 +1,23 @@
+output: default
+functions:
+  - id: serde
+    filter: "true"
+    conf:
+      mode: extract
+      type: json
+      srcField: _raw
+  - id: eval
+    filter: "status >= 500"
+    conf:
+      add:
+        - name: level
+          value: "'error'"
+      remove: [debug]
+  - id: eval
+    filter: "path.endsWith('.js') || path.endsWith('.css')"
+    conf:
+      add:
+        - name: kind
+          value: "'asset'"
+  - id: drop
+    filter: "level=='debug'"

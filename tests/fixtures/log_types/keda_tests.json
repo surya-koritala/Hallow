@@ -1,0 +1,107 @@
+{
+  "id": "keda",
+  "upstream_repo": "DataDog/integrations-core",
+  "upstream_commit": "2627b93a14969f0006156d0c58514ed9950f6bb8",
+  "upstream_path": "keda/assets/logs/keda_tests.yaml",
+  "license": "BSD-3-Clause",
+  "tests": [
+    {
+      "sample": "I1216 14:53:06.261024       1 main.go:112] \"msg\"=\"Connecting Metrics Service gRPC client to the server\" \"address\"=\"keda-operator.keda.svc.cluster.local:9666\" \"logger\"=\"keda_metrics_adapter\"",
+      "expected_custom": {
+        "address": "keda-operator.keda.svc.cluster.local:9666",
+        "level": "I",
+        "logger": "keda_metrics_adapter",
+        "process": {
+          "id": 1
+        },
+        "timestamp": 31503186261
+      },
+      "expected_message": "\"Connecting Metrics Service gRPC client to the server\"",
+      "expected_status": "info",
+      "expected_service": null,
+      "expected_timestamp": 31503186261,
+      "expected_tags": [
+        "source:LOGS_SOURCE"
+      ]
+    },
+    {
+      "sample": "I1216 14:53:06.680302       1 tlsconfig.go:243] \"Starting DynamicServingCertificateController\"",
+      "expected_custom": {
+        "level": "I",
+        "logger": {
+          "file": "tlsconfig.go",
+          "line": 243.0
+        },
+        "process": {
+          "id": 1.0
+        },
+        "timestamp": 31503186680
+      },
+      "expected_message": "\"Starting DynamicServingCertificateController\"",
+      "expected_status": "info",
+      "expected_service": null,
+      "expected_timestamp": 31503186680,
+      "expected_tags": [
+        "source:LOGS_SOURCE"
+      ]
+    },
+    {
+      "sample": "2024-12-23T14:21:51Z\tERROR\tscale_handler\terror resolving auth params\t{\"type\": \"ScaledJob\", \"namespace\": \"default\", \"name\": \"csv-processor\", \"triggerIndex\": 0, \"error\": \"connection to redis failed: dial tcp 10.244.0.6:6379: connect: no route to host\"}",
+      "expected_custom": {
+        "error": "connection to redis failed: dial tcp 10.244.0.6:6379: connect: no route to host",
+        "level": "ERROR",
+        "logger": {
+          "name": "scale_handler"
+        },
+        "name": "csv-processor",
+        "namespace": "default",
+        "timestamp": 1734963711000,
+        "triggerIndex": 0,
+        "type": "ScaledJob"
+      },
+      "expected_message": "error resolving auth params",
+      "expected_status": "error",
+      "expected_service": null,
+      "expected_timestamp": 1734963711000,
+      "expected_tags": [
+        "source:LOGS_SOURCE"
+      ]
+    },
+    {
+      "sample": "2024-12-23T14:21:38Z\tINFO\tKubeAPIWarningLogger\tunknown field \"status.authenticationsTypes\"",
+      "expected_custom": {
+        "level": "INFO",
+        "logger": {
+          "name": "KubeAPIWarningLogger"
+        },
+        "timestamp": 1734963698000
+      },
+      "expected_message": "unknown field \"status.authenticationsTypes\"",
+      "expected_status": "info",
+      "expected_service": null,
+      "expected_timestamp": 1734963698000,
+      "expected_tags": [
+        "source:LOGS_SOURCE"
+      ]
+    },
+    {
+      "sample": "2024-12-16T14:53:12Z\tINFO\tcontroller-runtime.builder\tRegistering a validating webhook\t{\"GVK\": \"keda.sh/v1alpha1, Kind=ScaledObject\", \"path\": \"/validate-keda-sh-v1alpha1-scaledobject\"}",
+      "expected_custom": {
+        "GVK": "keda.sh/v1alpha1, Kind=ScaledObject",
+        "level": "INFO",
+        "logger": {
+          "name": "controller-runtime.builder"
+        },
+        "path": "/validate-keda-sh-v1alpha1-scaledobject",
+        "timestamp": 1734360792000
+      },
+      "expected_message": "Registering a validating webhook",
+      "expected_status": "info",
+      "expected_service": null,
+      "expected_timestamp": 1734360792000,
+      "expected_tags": [
+        "source:LOGS_SOURCE"
+      ]
+    }
+  ]
+}

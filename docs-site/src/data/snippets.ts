@@ -30,7 +30,7 @@ hallow version`,
     filename: 'Ubuntu 22.04+ · Debian 12+ (amd64 / arm64)',
     note: 'Installs the signed .deb package with a hardened systemd unit and default /etc/hallow/hallow.toml.',
     code: `ARCH="$(dpkg --print-architecture)"
-VER="0.28.4"
+VER="0.29.0"
 curl -fsSLO "https://github.com/surya-koritala/Hallow/releases/download/v\${VER}/hallow_\${VER}_\${ARCH}.deb"
 sudo dpkg -i "hallow_\${VER}_\${ARCH}.deb"
 hallow version`,
@@ -42,7 +42,7 @@ hallow version`,
     filename: 'RHEL 9 · Rocky 9 · Amazon Linux 2023 (x86_64 / aarch64)',
     note: 'Installs the .rpm package with systemd unit (/usr/lib/systemd/system/hallow.service) and /etc/hallow/hallow.toml.',
     code: `ARCH="$(uname -m)"
-VER="0.28.4"
+VER="0.29.0"
 curl -fsSLO "https://github.com/surya-koritala/Hallow/releases/download/v\${VER}/hallow-\${VER}.\${ARCH}.rpm"
 sudo dnf install -y "./hallow-\${VER}.\${ARCH}.rpm"
 hallow version`,
@@ -177,6 +177,10 @@ steps = [
   { type = "serialize_json" }
 ]`;
 
+export const CRIBL_MIGRATE_CMD = `# The settings of a worker group: inputs.yml, outputs.yml, pipelines/
+hallow migrate --from cribl /opt/cribl/groups/default/local/cribl -o hallow.toml
+hallow validate -c hallow.toml`;
+
 export const VECTOR_MIGRATE_CMD = `# 1. Automatically convert vector.toml sources, VRL remaps, buffers, and sinks
 hallow migrate --from vector vector.toml -o hallow.toml
 
@@ -221,7 +225,7 @@ buffer.type = "disk"
 buffer.max_size = 4294967296`;
 
 export const VECTOR_AFTER_TOML = `#:schema https://surya-koritala.github.io/Hallow/schema/hallow-config.schema.json
-# Hallow — single-pass PII DFA + native ClickHouse RowBinary + SIGKILL-safe FIFO WAL
+# Hallow — single-pass PII DFA + native ClickHouse RowBinary + crash-safe disk buffer
 
 [pii]
 enabled = true
@@ -306,14 +310,14 @@ table = "hallow_logs"
 format = "row_binary"          # "row_binary" (LEB128) or "json_each_row"
 compression = "gzip"           # "none" | "gzip" | "zstd" | "snappy"
 token_env = "CLICKHOUSE_TOKEN" # supports env://, file://, aws-sm://, aws-kms://, k8s-secret://
-concurrency = 8
+concurrency = 0                # requests at a time; 0 adapts to the destination, 1 keeps the order
 queue_capacity = 1024
 max_queue_bytes = 33554432     # 32 MiB integer byte cap isolating slow sinks
 on_backpressure = "block"      # "block" (lossless) | "drop"
 
-# Per-destination persistent CRC-32 FIFO disk buffer (survives vendor outages & SIGKILL)
+# Disk buffer of this destination (survives its outages and a crash of Hallow)
 wal_mode = "on_backpressure"   # "off" | "on_backpressure" | "always"
-wal_dir = "/var/lib/hallow/wal-clickhouse" # NEVER use /tmp (tmpfs) in containers
+wal_dir = "/var/lib/hallow/wal-clickhouse" # optional; never /tmp (tmpfs) in containers
 wal_max_bytes = "4GiB"         # hard disk cap (64KiB..=64GiB)
 wal_segment_bytes = "16MiB"
 wal_sync_mode = "fsync"        # "fsync" (survives a crash of the machine) | "relaxed"
@@ -361,6 +365,234 @@ renew_interval_ms = 1000                          # 200..=lease_ttl_ms/2
 # auth_token_env = "HALLOW_LEADER_TOKEN"
 # signing_secret_env = "HALLOW_BUNDLE_SIGNING_SECRET"
 # heartbeat_interval_ms = 2000`;
+
+export const REF_SIGN_IN_TOML = `# leader.toml: people sign in with the company login
+[auth]
+public_url = "https://hallow.example.com" # the address people open
+
+[auth.oidc]                               # Okta, Entra ID, Google, Keycloak and others
+name = "Okta"                             # text on the button
+issuer = "https://example.okta.com"
+client_id = "hallow"
+client_secret = "vault://secret/data/hallow#oidc" # or client_secret_env
+scopes = ["email", "profile", "groups"]
+
+[[auth.oidc.roles]]                       # the first rule that fits counts, nobody else gets in
+claim = "groups"
+value = "platform-team"
+role = "admin"
+
+[[auth.oidc.roles]]
+claim = "groups"
+value = "payments"
+role = "editor"                           # viewer | operator | editor | admin
+groups = ["payments"]                     # they see only these worker groups
+
+# With SAML instead:
+# [auth.saml]
+# metadata = "https://login.example.com/app/hallow/metadata" # or a file
+# [[auth.saml.roles]]
+# claim = "groups"
+# value = "platform-team"
+# role = "admin"`;
+
+export const REF_ROUTES_TOML = `# A rule gives errors an output of their own.
+[pipelines]
+enabled = true
+
+[[pipelines.routes]]
+name = "errors"
+filter = "severity >= 17"
+pipeline = "as_it_is"
+output = "errors"
+final_route = false            # the rules after this one see them too
+
+[[pipelines.pipelines]]
+name = "as_it_is"
+
+# Splunk gets the errors, ClickHouse gets everything.
+[[destinations.routes]]
+name = "errors_to_splunk"
+match_output = "errors"
+targets = ["splunk"]
+
+# The lawyers' archive gets all logs of the payment services.
+[[destinations.routes]]
+name = "payments"
+match_service = "pay*"
+targets = ["s3_audit"]
+
+[[destinations.routes]]
+name = "everything"
+targets = ["clickhouse"]`;
+
+export const REF_LOG_TYPES_TOML = `[log_types]
+enabled = true
+
+# Only look for these. Without it, for all.
+allow = ["nginx", "postgresql", "cisco-asa"]
+
+# Your own types, one JSON file for each
+definitions_dir = "/etc/hallow/log-types"
+
+# Also write the fields with their OCSF names, for the types that have them
+ocsf = false`;
+
+export const REF_RULES_TOML = `[pipelines]
+enabled = true
+
+# Health checks go nowhere.
+[[pipelines.routes]]
+name = "health"
+filter = 'body contains "/healthz"'
+pipeline = "as_it_is"
+output = "null"
+
+# The lake gets a copy of every log, as it came.
+[[pipelines.routes]]
+name = "lake"
+filter = "true"
+pipeline = "as_it_is"
+output = "lake"
+copy = true
+
+[[pipelines.routes]]
+name = "web"
+filter = 'hallow.source == "syslog" && !ends_with(host, ".test")'
+pipeline = "web"
+
+[[pipelines.pipelines]]
+name = "as_it_is"
+
+[[pipelines.pipelines]]
+name = "web"
+steps = [
+  { type = "parse_json" },
+  { type = "when", expr = "status >= 500", steps = [{ type = "set", field = "level", value = "error" }], otherwise = [{ type = "drop_fields", fields = ["headers"] }] },
+]`;
+
+export const REF_SAFE_CHANGES_TOML = `# settings of a worker group: they add to the file on each machine
+[[destinations.destinations]]
+name = "clickhouse"                       # a new name: machines send here too
+kind = "clickhouse"
+endpoint = "https://clickhouse.example.com:8443"
+
+[[destinations.destinations]]
+name = "splunk"                           # a name from the machine's own file: this one counts
+enabled = false                           # and stops it
+kind = "splunk_hec"
+endpoint = "https://splunk.example.com:8088"`;
+
+export const REF_JSON_LOGS_TOML = `[pipelines]
+enabled = true
+
+[[pipelines.routes]]
+name = "json"
+filter = 'body starts_with "{"'
+pipeline = "json"
+
+[[pipelines.pipelines]]
+name = "json"
+steps = [
+  { type = "parse_json", as_log = true },        # message, level, time and service are those of the log
+  # as_log = true, text = "event"                 # the message has another name
+  # into = "app"                                  # or put the fields under app, such as app.user
+]`;
+
+export const REF_SHAPE_TOML = `[[destinations.destinations]]
+name = "elastic"
+kind = "elastic_bulk"
+endpoint = "https://elastic.example.com:9200"
+index = "logs-\${service}-\${time:%Y.%m.%d}"        # an index for each service and day
+attributes_field = "."                          # all fields next to the text
+names = { "host.name" = "host", severity = "level", "log.iostream" = "" }
+
+[[destinations.destinations]]
+name = "loki"
+kind = "loki"
+endpoint = "http://loki:3100"
+labels = { app = "\${service}", namespace = "\${k8s.namespace.name}" }
+attributes_field = "structured_metadata"        # needs Loki 3
+
+[[destinations.destinations]]
+name = "splunk"
+kind = "splunk_hec"
+endpoint = "https://splunk.example.com:8088"
+token_env = "SPLUNK_HEC_TOKEN"
+index = "main"
+sourcetype = "nginx:access"                     # logs from Splunk keep theirs if you leave this out
+source = "\${log.file.path}"
+`;
+
+export const REF_STORES_TOML = `[[destinations.destinations]]
+name = "files"
+kind = "object_storage"                       # one file for each batch: .../hour=05/<id>.json.gz
+endpoint = "s3://my-logs/raw/\${service}"      # or gs://, az://, file:///var/log/out
+region = "us-east-1"
+compression = "gzip"
+# storage_endpoint = "https://minio.example.com" # for MinIO, R2 and others that speak S3
+
+[[destinations.destinations]]
+name = "postgres"
+kind = "postgres"
+endpoint = "postgres://hallow@db.example.com:5432/logs"
+password_env = "PGPASSWORD"
+tls_enabled = true
+table = "hallow_logs"
+
+[[destinations.destinations]]
+name = "redis"
+kind = "redis"
+endpoint = "redis://redis.example.com:6379/0" # rediss:// for TLS
+password_env = "REDIS_PASSWORD"
+topic = "logs:\${service}"
+redis_type = "list"                           # or channel, stream
+
+[[destinations.destinations]]
+name = "queue"
+kind = "sqs"
+endpoint = "https://sqs.us-east-1.amazonaws.com/123456789012/logs"
+
+[[destinations.destinations]]
+name = "stream"
+kind = "firehose"
+region = "us-east-1"
+topic = "logs-to-s3"                          # name of the Firehose stream`;
+
+export const REF_POSTGRES_SQL = `CREATE TABLE hallow_logs (
+  timestamp       timestamptz NOT NULL,
+  service         text,
+  severity        text,
+  severity_number smallint,
+  body            text,
+  attributes      jsonb
+);
+CREATE INDEX ON hallow_logs (timestamp);`;
+
+export const REF_ASSISTANT_JSON = `{
+  "mcpServers": {
+    "hallow": {
+      "type": "http",
+      "url": "https://hallow.example.com/mcp",
+      "headers": { "Authorization": "Bearer YOUR_KEY" }
+    }
+  }
+}`;
+
+export const REF_SECRETS_TOML = `# hallow.toml or leader.toml
+[secrets]
+vault_addr = "https://vault.example.com:8200" # or the variable VAULT_ADDR
+vault_role = "hallow"                         # signs in with the Kubernetes service account
+# Outside Kubernetes, an app role or a token:
+# vault_role_id = "..."
+# vault_secret_id_env = "HALLOW_VAULT_SECRET_ID"
+# vault_token_path = "/run/vault/token"
+
+[[destinations.destinations]]
+name = "splunk"
+kind = "splunk_hec"
+endpoint = "https://splunk.example.com:8088"
+token = "vault://secret/data/hallow#splunk"`;
 
 export const REF_IO_URING_TOML = `# Optional Linux io_uring registered-buffer transport
 # Requires Linux build compiled with: cargo build --release --features io-uring

@@ -1,0 +1,1497 @@
+{
+  "id": "zscaler",
+  "upstream_repo": "DataDog/integrations-extras",
+  "upstream_commit": "567afe854d24e7e1b79396ea1e57af3170fa5645",
+  "upstream_path": "zscaler/assets/logs/zscaler_tests.yaml",
+  "license": "BSD-3-Clause",
+  "tests": [
+    {
+      "sample": "{\n  \"sourcetype\" : \"zscalernss-web\",\n  \"event\" : {\n    \"reason\" : \"Dropped due to failed client SSL handshake\",\n    \"serversslsessreuse\" : \"UNKNOWN\",\n    \"requestmethod\" : \"NA\",\n    \"devicehostname\" : \" \",\n    \"is_sslexpiredca\" : \"YES\",\n    \"sha256\" : \"81ec78bc8298568bb5ea66d3c2972b670d0f7459b6cdbbcaacce90ab417ab15c\",\n    \"threatclass\" : \"Sandbox\",\n    \"uaclass\" : \"Firefox\",\n    \"urlclass\" : \"Business Use\",\n    \"upload_filename\" : \"nssfeed.exe\",\n    \"apprulelabel\" : \"File_Sharing_1\",\n    \"srvcertvalidationtype\" : \"EV\",\n    \"clt_sport\" : \"0\",\n    \"trafficredirectmethod\" : \"ZscalerClientConnector\",\n    \"devicetype\" : \"Zscaler Client Connector\",\n    \"respversion\" : \"1.0\",\n    \"nsssvcip\" : \"10.10.10.10\",\n    \"srvtlsversion\" : \"SSL2\",\n    \"upload_fileclass\" : \"Archive Files\",\n    \"clientsslcipher\" : \"SSL3_CK_RSA_NULL_MD5\",\n    \"hostname\" : \"dns.google\",\n    \"responsesize\" : \"0\",\n    \"threatseverity\" : \"critical\",\n    \"refererhost\" : \"www.example.com\",\n    \"action\" : \"Blocked\",\n    \"srvocspresult\" : \"Revoked\",\n    \"srvcertchainvalpass\" : \"UNKNOWN\",\n    \"clientsslsessreuse\" : \"UNKNOWN\",\n    \"dlpengine\" : \"HIPAA\",\n    \"dlpidentifier\" : \"0\",\n    \"appclass\" : \"DoH Services\",\n    \"bwthrottle\" : \"YES\",\n    \"srvwildcardcert\" : \"UNKNOWN\",\n    \"bypassed_traffic\" : \"0\",\n    \"upload_filesubtype\" : \"exe\",\n    \"cpubip\" : \"10.10.10.10\",\n    \"filename\" : \"nssfeed.txt\",\n    \"cltsslfailreason\" : \"Close Notify or Client TCP Reset\",\n    \"flow_type\" : \"ZIA\",\n    \"eedone\" : \"No\",\n    \"is_ssluntrustedca\" : \"No\",\n    \"dlpdictionaries\" : \"Credit Cards|Gambling|MRN Numbers\",\n    \"other_dlprulenames\" : \"DLP_Rule_4\",\n    \"ztunnelversion\" : \"ZTUNNEL_1_0\",\n    \"status\" : \"400\",\n    \"inst_level2_id\" : \"project_max1\",\n    \"fwd_gw_name\" : \"FWD_1\",\n    \"urlfilterrulelabel\" : \"URL_Filtering_1\",\n    \"pcapid\" : \"43139974/web/663ba8fd30b50001.pcap\",\n    \"inst_level2_name\" : \"genai_pr\",\n    \"activity\" : \"Download\",\n    \"useragent\" : \"Windows Microsoft Windows 11 Pro ZTunnel/1.0\",\n    \"dlpdicthitcount\" : \"4|5|1|2\",\n    \"bamd5\" : \"196a3d797bfee07fe4596b69f4ce1141\",\n    \"urlcatmethod\" : \"Database A\",\n    \"df_hostname\" : \"THINKPADSMITH\",\n    \"externalspr\" : \"FAILED_HANDSHAKE\",\n    \"dstip_country\" : \"Portugal\",\n    \"keyprotectiontype\" : \"N/A\",\n    \"clienttlsversion\" : \"SSL2\",\n    \"app_status\" : \"Sanctioned\",\n    \"vendor\" : \"Zscaler\",\n    \"inst_level3_name\" : \"genai_pr\",\n    \"throttlerespsize\" : \"4\",\n    \"zpa_app_seg_name\" : \"ZPA_test_app_segment\",\n    \"reqhdrsize\" : \"0\",\n    \"dlpmd5\" : \"154f149b1443fbfa8c121d13e5c019a1\",\n    \"inst_level3_id\" : \"Vertex AI\",\n    \"ua_token\" : \"Ztunnel Windows\",\n    \"alpnprotocol\" : \"N/A\",\n    \"devicemodel\" : \"20U1S05S00\",\n    \"product\" : \"NSS\",\n    \"bypassed_etime\" : \"Thu Jan 1 00:00:00 1970\",\n    \"srv_dport\" : \"0\",\n    \"bwclassname\" : \"Entertainment\",\n    \"unscannabletype\" : \"Encrypted File\",\n    \"servertranstime\" : \"0\",\n    \"url\" : \"dns.google\",\n    \"srvsslcipher\" : \"SSL3_CK_RSA_NULL_SHA\",\n    \"event_id\" : \"7534023050404691969\",\n    \"reqversion\" : \"1.1\",\n    \"deviceosversion\" : \"Microsoft Windows 11 Pro;64 bit;amd64\",\n    \"urlcategory\" : \"DoH Services\",\n    \"devicename\" : \"PG02734T:C3CAEBAA7BBD1CE15CE0BCD5ACE0D40777D6E782\",\n    \"srcip_country\" : \"Afghanistan\",\n    \"external_devid\" : \"\",\n    \"rdr_rulename\" : \"FWD_Rule_1\",\n    \"ft_rulename\" : \"File_Type_1\",\n    \"filetype\" : \"RAR Files\",\n    \"rulelabel\" : \"URL_Filtering_1\",\n    \"clienttranstime\" : \"0\",\n    \"transactionsize\" : \"0\",\n    \"requestsize\" : \"0\",\n    \"refererURL\" : \"www.google.com\",\n    \"respdatasize\" : \"0\",\n    \"upload_doctypename\" : \"Legal\",\n    \"protocol\" : \"SSL\",\n    \"datetime\" : \"2025-08-02 16:09:29\",\n    \"appname\" : \"Google DNS\",\n    \"fwd_gw_ip\" : \"10.1.1.1\",\n    \"fwd_type\" : \"Proxy Chaining\",\n    \"cltsslfailcount\" : \"3\",\n    \"serverip\" : \"10.10.10.10\",\n    \"pagerisk\" : \"0\",\n    \"inst_level1_type\" : \"N.A\",\n    \"resphdrsize\" : \"0\",\n    \"deviceostype\" : \"Windows OS\",\n    \"inst_level1_id\" : \"12324321232\",\n    \"dlprulename\" : \"DLP_Rule_1\",\n    \"upload_filetype\" : \"Windows Executables\",\n    \"bwrulename\" : \"Office 365\",\n    \"ruletype\" : \"File Type Control\",\n    \"inst_level3_type\" : \"N.A\",\n    \"ClientIP\" : \"10.10.10.10\",\n    \"userlocationname\" : \"Unknown\",\n    \"prompt_req\" : \"NA\",\n    \"df_hosthead\" : \"None\",\n    \"app_risk_score\" : \"3\",\n    \"fileclass\" : \"Active Web Contents\",\n    \"deviceappversion\" : \"4.7.0.61\",\n    \"productversion\" : \"6.2r.2505_prod.78.438956_114\",\n    \"datacentercity\" : \"Mu\",\n    \"clientpublicIP\" : \"10.10.10.10\",\n    \"mobappcat\" : \"Education\",\n    \"company\" : \"Zscaler\",\n    \"is_sslselfsigned\" : \"YES\",\n    \"department\" : \"Service Admin\",\n    \"filesubtype\" : \"rar\",\n    \"all_dlprulenames\" : \"DLP_Rule_1\",\n    \"throttlereqsize\" : \"12\",\n    \"cloudname\" : \"zscalertwo.net\",\n    \"ssldecrypted\" : \"No\",\n    \"inst_level1_name\" : \"org_12324321232\",\n    \"datacenter\" : \"BOM6\",\n    \"urlsupercategory\" : \"Information Technology\",\n    \"is_src_cntry_risky\" : \"No\",\n    \"mobdevtype\" : \"Apple iPhone\",\n    \"threatname\" : \"EICAR Test File\",\n    \"contenttype\" : \"Other\",\n    \"threatcategory\" : \"Adware\",\n    \"deviceowner\" : \"Zscaler\",\n    \"mobappname\" : \"Adobe Reader\",\n    \"srvcertvalidityperiod\" : \"Medium\",\n    \"trig_dlprulename\" : \"DLP_Rule_1\",\n    \"inst_level2_type\" : \"N.A\",\n    \"datacentercountry\" : \"IN\",\n    \"location\" : \"Road Warrior\",\n    \"is_dst_cntry_risky\" : \"No\",\n    \"user\" : \"johndoe@yahoo.com\",\n    \"reqdatasize\" : \"0\"\n  }\n}",
+      "expected_custom": {
+        "date": 1754150969000,
+        "evt": {
+          "outcome": "Blocked"
+        },
+        "http": {
+          "method": "NA",
+          "referer": "www.google.com",
+          "status_code": "400",
+          "url": "SSL://dns.google",
+          "url_details": {
+            "host": "dns.google",
+            "path": "",
+            "scheme": "SSL"
+          },
+          "useragent": "Windows Microsoft Windows 11 Pro ZTunnel/1.0",
+          "useragent_details": {
+            "browser": {
+              "family": "Other"
+            },
+            "device": {
+              "category": "Desktop",
+              "family": "Other"
+            },
+            "os": {
+              "family": "Windows"
+            }
+          },
+          "version": "1.1"
+        },
+        "network": {
+          "client": {
+            "geoip": {},
+            "ip": "10.10.10.10",
+            "port": "0"
+          },
+          "destination": {
+            "geoip": {},
+            "ip": "10.10.10.10",
+            "port": "0"
+          }
+        },
+        "ocsf": {
+          "activity_id": 99,
+          "activity_name": "NA",
+          "category_name": "Network Activity",
+          "category_uid": 4,
+          "class_name": "HTTP Activity",
+          "class_uid": 4002,
+          "connection_info": {
+            "direction": "Unknown",
+            "direction_id": 0,
+            "protocol_name": "SSL"
+          },
+          "dst_endpoint": {
+            "hostname": "dns.google",
+            "ip": "10.10.10.10",
+            "location": {
+              "country": "Portugal"
+            }
+          },
+          "http_request": {
+            "length": 0,
+            "referrer": "www.google.com",
+            "url": {
+              "hostname": "dns.google",
+              "url_string": "dns.google"
+            },
+            "user_agent": "Windows Microsoft Windows 11 Pro ZTunnel/1.0"
+          },
+          "http_response": {
+            "code": 400,
+            "content_type": "Other",
+            "length": 0,
+            "status": "400"
+          },
+          "message": "Dropped due to failed client SSL handshake",
+          "metadata": {
+            "log_name": "zscalernss-web",
+            "original_time": "2025-08-02 16:09:29",
+            "product": {
+              "feature": {
+                "name": "web"
+              },
+              "name": "ZIA",
+              "vendor_name": "Zscaler"
+            },
+            "uid": "7534023050404691969",
+            "version": "1.5.0"
+          },
+          "severity": "Critical",
+          "severity_id": 5,
+          "src_endpoint": {
+            "ip": "10.10.10.10",
+            "location": {
+              "country": "Afghanistan"
+            }
+          },
+          "status": "Failure",
+          "status_code": "400",
+          "status_id": 2,
+          "time": 1754150969000,
+          "traffic": {
+            "bytes": 0
+          }
+        },
+        "sourcetype": "zscalernss-web",
+        "status": "critical",
+        "usr": {
+          "id": "johndoe@yahoo.com"
+        },
+        "zscaler": {
+          "ClientIP": "10.10.10.10",
+          "action": "Blocked",
+          "activity": "Download",
+          "all_dlprulenames": "DLP_Rule_1",
+          "alpnprotocol": "N/A",
+          "app_risk_score": "3",
+          "app_status": "Sanctioned",
+          "appclass": "DoH Services",
+          "appname": "Google DNS",
+          "apprulelabel": "File_Sharing_1",
+          "bamd5": "196a3d797bfee07fe4596b69f4ce1141",
+          "bwclassname": "Entertainment",
+          "bwrulename": "Office 365",
+          "bwthrottle": "YES",
+          "bypassed_etime": "Thu Jan 1 00:00:00 1970",
+          "bypassed_traffic": "0",
+          "clientpublicIP": "10.10.10.10",
+          "clientsslcipher": "SSL3_CK_RSA_NULL_MD5",
+          "clientsslsessreuse": "UNKNOWN",
+          "clienttlsversion": "SSL2",
+          "clienttranstime": "0",
+          "cloudname": "zscalertwo.net",
+          "cltsslfailcount": "3",
+          "cltsslfailreason": "Close Notify or Client TCP Reset",
+          "company": "Zscaler",
+          "contenttype": "Other",
+          "cpubip": "10.10.10.10",
+          "datacenter": "BOM6",
+          "datacentercity": "Mu",
+          "datacentercountry": "IN",
+          "datetime": "2025-08-02 16:09:29",
+          "department": "Service Admin",
+          "deviceappversion": "4.7.0.61",
+          "devicehostname": " ",
+          "devicemodel": "20U1S05S00",
+          "devicename": "PG02734T:C3CAEBAA7BBD1CE15CE0BCD5ACE0D40777D6E782",
+          "deviceostype": "Windows OS",
+          "deviceosversion": "Microsoft Windows 11 Pro;64 bit;amd64",
+          "deviceowner": "Zscaler",
+          "devicetype": "Zscaler Client Connector",
+          "df_hosthead": "None",
+          "df_hostname": "THINKPADSMITH",
+          "dlpdicthitcount": [
+            "4",
+            "5",
+            "1",
+            "2"
+          ],
+          "dlpdictionaries": [
+            "Credit Cards",
+            "Gambling",
+            "MRN Numbers"
+          ],
+          "dlpengine": [
+            "HIPAA"
+          ],
+          "dlpidentifier": "0",
+          "dlpmd5": "154f149b1443fbfa8c121d13e5c019a1",
+          "dlprulename": "DLP_Rule_1",
+          "dstip_country": "Portugal",
+          "eedone": "No",
+          "event_id": "7534023050404691969",
+          "external_devid": "",
+          "externalspr": "FAILED_HANDSHAKE",
+          "fileclass": "Active Web Contents",
+          "filename": "nssfeed.txt",
+          "filesubtype": "rar",
+          "filetype": "RAR Files",
+          "flow_type": "ZIA",
+          "ft_rulename": "File_Type_1",
+          "fwd_gw_ip": "10.1.1.1",
+          "fwd_gw_name": "FWD_1",
+          "fwd_type": "Proxy Chaining",
+          "hostname": "dns.google",
+          "inst_level1_id": "12324321232",
+          "inst_level1_name": "org_12324321232",
+          "inst_level1_type": "N.A",
+          "inst_level2_id": "project_max1",
+          "inst_level2_name": "genai_pr",
+          "inst_level2_type": "N.A",
+          "inst_level3_id": "Vertex AI",
+          "inst_level3_name": "genai_pr",
+          "inst_level3_type": "N.A",
+          "is_dst_cntry_risky": "No",
+          "is_src_cntry_risky": "No",
+          "is_sslexpiredca": "YES",
+          "is_sslselfsigned": "YES",
+          "is_ssluntrustedca": "No",
+          "keyprotectiontype": "N/A",
+          "location": "Road Warrior",
+          "mobappcat": "Education",
+          "mobappname": "Adobe Reader",
+          "mobdevtype": "Apple iPhone",
+          "nsssvcip": "10.10.10.10",
+          "other_dlprulenames": "DLP_Rule_4",
+          "pagerisk": "0",
+          "pcapid": "43139974/web/663ba8fd30b50001.pcap",
+          "product": "NSS",
+          "productversion": "6.2r.2505_prod.78.438956_114",
+          "prompt_req": "NA",
+          "protocol": "SSL",
+          "rdr_rulename": "FWD_Rule_1",
+          "reason": "Dropped due to failed client SSL handshake",
+          "refererURL": "www.google.com",
+          "refererhost": "www.example.com",
+          "reqdatasize": "0",
+          "reqhdrsize": "0",
+          "requestmethod": "NA",
+          "requestsize": "0",
+          "respdatasize": "0",
+          "resphdrsize": "0",
+          "responsesize": "0",
+          "respversion": "1.0",
+          "rulelabel": "URL_Filtering_1",
+          "ruletype": "File Type Control",
+          "serverip": "10.10.10.10",
+          "serversslsessreuse": "UNKNOWN",
+          "servertranstime": "0",
+          "sha256": "81ec78bc8298568bb5ea66d3c2972b670d0f7459b6cdbbcaacce90ab417ab15c",
+          "srcip_country": "Afghanistan",
+          "srv_dport": "0",
+          "srvcertchainvalpass": "UNKNOWN",
+          "srvcertvalidationtype": "EV",
+          "srvcertvalidityperiod": "Medium",
+          "srvocspresult": "Revoked",
+          "srvsslcipher": "SSL3_CK_RSA_NULL_SHA",
+          "srvtlsversion": "SSL2",
+          "srvwildcardcert": "UNKNOWN",
+          "ssldecrypted": "No",
+          "status": "400",
+          "threatcategory": "Adware",
+          "threatclass": "Sandbox",
+          "threatname": "EICAR Test File",
+          "threatseverity": "critical",
+          "throttlereqsize": "12",
+          "throttlerespsize": "4",
+          "trafficredirectmethod": "ZscalerClientConnector",
+          "transactionsize": "0",
+          "trig_dlprulename": "DLP_Rule_1",
+          "ua_token": "Ztunnel Windows",
+          "uaclass": "Firefox",
+          "unscannabletype": "Encrypted File",
+          "upload_doctypename": "Legal",
+          "upload_fileclass": "Archive Files",
+          "upload_filename": "nssfeed.exe",
+          "upload_filesubtype": "exe",
+          "upload_filetype": "Windows Executables",
+          "url": "dns.google",
+          "urlcategory": "DoH Services",
+          "urlcatmethod": "Database A",
+          "urlclass": "Business Use",
+          "urlfilterrulelabel": "URL_Filtering_1",
+          "urlsupercategory": "Information Technology",
+          "user": "johndoe@yahoo.com",
+          "useragent": "Windows Microsoft Windows 11 Pro ZTunnel/1.0",
+          "userlocationname": "Unknown",
+          "vendor": "Zscaler",
+          "zpa_app_seg_name": "ZPA_test_app_segment",
+          "ztunnelversion": "ZTUNNEL_1_0"
+        }
+      },
+      "expected_message": "{\n  \"sourcetype\" : \"zscalernss-web\",\n  \"event\" : {\n    \"reason\" : \"Dropped due to failed client SSL handshake\",\n    \"serversslsessreuse\" : \"UNKNOWN\",\n    \"requestmethod\" : \"NA\",\n    \"devicehostname\" : \" \",\n    \"is_sslexpiredca\" : \"YES\",\n    \"sha256\" : \"81ec78bc8298568bb5ea66d3c2972b670d0f7459b6cdbbcaacce90ab417ab15c\",\n    \"threatclass\" : \"Sandbox\",\n    \"uaclass\" : \"Firefox\",\n    \"urlclass\" : \"Business Use\",\n    \"upload_filename\" : \"nssfeed.exe\",\n    \"apprulelabel\" : \"File_Sharing_1\",\n    \"srvcertvalidationtype\" : \"EV\",\n    \"clt_sport\" : \"0\",\n    \"trafficredirectmethod\" : \"ZscalerClientConnector\",\n    \"devicetype\" : \"Zscaler Client Connector\",\n    \"respversion\" : \"1.0\",\n    \"nsssvcip\" : \"10.10.10.10\",\n    \"srvtlsversion\" : \"SSL2\",\n    \"upload_fileclass\" : \"Archive Files\",\n    \"clientsslcipher\" : \"SSL3_CK_RSA_NULL_MD5\",\n    \"hostname\" : \"dns.google\",\n    \"responsesize\" : \"0\",\n    \"threatseverity\" : \"critical\",\n    \"refererhost\" : \"www.example.com\",\n    \"action\" : \"Blocked\",\n    \"srvocspresult\" : \"Revoked\",\n    \"srvcertchainvalpass\" : \"UNKNOWN\",\n    \"clientsslsessreuse\" : \"UNKNOWN\",\n    \"dlpengine\" : \"HIPAA\",\n    \"dlpidentifier\" : \"0\",\n    \"appclass\" : \"DoH Services\",\n    \"bwthrottle\" : \"YES\",\n    \"srvwildcardcert\" : \"UNKNOWN\",\n    \"bypassed_traffic\" : \"0\",\n    \"upload_filesubtype\" : \"exe\",\n    \"cpubip\" : \"10.10.10.10\",\n    \"filename\" : \"nssfeed.txt\",\n    \"cltsslfailreason\" : \"Close Notify or Client TCP Reset\",\n    \"flow_type\" : \"ZIA\",\n    \"eedone\" : \"No\",\n    \"is_ssluntrustedca\" : \"No\",\n    \"dlpdictionaries\" : \"Credit Cards|Gambling|MRN Numbers\",\n    \"other_dlprulenames\" : \"DLP_Rule_4\",\n    \"ztunnelversion\" : \"ZTUNNEL_1_0\",\n    \"status\" : \"400\",\n    \"inst_level2_id\" : \"project_max1\",\n    \"fwd_gw_name\" : \"FWD_1\",\n    \"urlfilterrulelabel\" : \"URL_Filtering_1\",\n    \"pcapid\" : \"43139974/web/663ba8fd30b50001.pcap\",\n    \"inst_level2_name\" : \"genai_pr\",\n    \"activity\" : \"Download\",\n    \"useragent\" : \"Windows Microsoft Windows 11 Pro ZTunnel/1.0\",\n    \"dlpdicthitcount\" : \"4|5|1|2\",\n    \"bamd5\" : \"196a3d797bfee07fe4596b69f4ce1141\",\n    \"urlcatmethod\" : \"Database A\",\n    \"df_hostname\" : \"THINKPADSMITH\",\n    \"externalspr\" : \"FAILED_HANDSHAKE\",\n    \"dstip_country\" : \"Portugal\",\n    \"keyprotectiontype\" : \"N/A\",\n    \"clienttlsversion\" : \"SSL2\",\n    \"app_status\" : \"Sanctioned\",\n    \"vendor\" : \"Zscaler\",\n    \"inst_level3_name\" : \"genai_pr\",\n    \"throttlerespsize\" : \"4\",\n    \"zpa_app_seg_name\" : \"ZPA_test_app_segment\",\n    \"reqhdrsize\" : \"0\",\n    \"dlpmd5\" : \"154f149b1443fbfa8c121d13e5c019a1\",\n    \"inst_level3_id\" : \"Vertex AI\",\n    \"ua_token\" : \"Ztunnel Windows\",\n    \"alpnprotocol\" : \"N/A\",\n    \"devicemodel\" : \"20U1S05S00\",\n    \"product\" : \"NSS\",\n    \"bypassed_etime\" : \"Thu Jan 1 00:00:00 1970\",\n    \"srv_dport\" : \"0\",\n    \"bwclassname\" : \"Entertainment\",\n    \"unscannabletype\" : \"Encrypted File\",\n    \"servertranstime\" : \"0\",\n    \"url\" : \"dns.google\",\n    \"srvsslcipher\" : \"SSL3_CK_RSA_NULL_SHA\",\n    \"event_id\" : \"7534023050404691969\",\n    \"reqversion\" : \"1.1\",\n    \"deviceosversion\" : \"Microsoft Windows 11 Pro;64 bit;amd64\",\n    \"urlcategory\" : \"DoH Services\",\n    \"devicename\" : \"PG02734T:C3CAEBAA7BBD1CE15CE0BCD5ACE0D40777D6E782\",\n    \"srcip_country\" : \"Afghanistan\",\n    \"external_devid\" : \"\",\n    \"rdr_rulename\" : \"FWD_Rule_1\",\n    \"ft_rulename\" : \"File_Type_1\",\n    \"filetype\" : \"RAR Files\",\n    \"rulelabel\" : \"URL_Filtering_1\",\n    \"clienttranstime\" : \"0\",\n    \"transactionsize\" : \"0\",\n    \"requestsize\" : \"0\",\n    \"refererURL\" : \"www.google.com\",\n    \"respdatasize\" : \"0\",\n    \"upload_doctypename\" : \"Legal\",\n    \"protocol\" : \"SSL\",\n    \"datetime\" : \"2025-08-02 16:09:29\",\n    \"appname\" : \"Google DNS\",\n    \"fwd_gw_ip\" : \"10.1.1.1\",\n    \"fwd_type\" : \"Proxy Chaining\",\n    \"cltsslfailcount\" : \"3\",\n    \"serverip\" : \"10.10.10.10\",\n    \"pagerisk\" : \"0\",\n    \"inst_level1_type\" : \"N.A\",\n    \"resphdrsize\" : \"0\",\n    \"deviceostype\" : \"Windows OS\",\n    \"inst_level1_id\" : \"12324321232\",\n    \"dlprulename\" : \"DLP_Rule_1\",\n    \"upload_filetype\" : \"Windows Executables\",\n    \"bwrulename\" : \"Office 365\",\n    \"ruletype\" : \"File Type Control\",\n    \"inst_level3_type\" : \"N.A\",\n    \"ClientIP\" : \"10.10.10.10\",\n    \"userlocationname\" : \"Unknown\",\n    \"prompt_req\" : \"NA\",\n    \"df_hosthead\" : \"None\",\n    \"app_risk_score\" : \"3\",\n    \"fileclass\" : \"Active Web Contents\",\n    \"deviceappversion\" : \"4.7.0.61\",\n    \"productversion\" : \"6.2r.2505_prod.78.438956_114\",\n    \"datacentercity\" : \"Mu\",\n    \"clientpublicIP\" : \"10.10.10.10\",\n    \"mobappcat\" : \"Education\",\n    \"company\" : \"Zscaler\",\n    \"is_sslselfsigned\" : \"YES\",\n    \"department\" : \"Service Admin\",\n    \"filesubtype\" : \"rar\",\n    \"all_dlprulenames\" : \"DLP_Rule_1\",\n    \"throttlereqsize\" : \"12\",\n    \"cloudname\" : \"zscalertwo.net\",\n    \"ssldecrypted\" : \"No\",\n    \"inst_level1_name\" : \"org_12324321232\",\n    \"datacenter\" : \"BOM6\",\n    \"urlsupercategory\" : \"Information Technology\",\n    \"is_src_cntry_risky\" : \"No\",\n    \"mobdevtype\" : \"Apple iPhone\",\n    \"threatname\" : \"EICAR Test File\",\n    \"contenttype\" : \"Other\",\n    \"threatcategory\" : \"Adware\",\n    \"deviceowner\" : \"Zscaler\",\n    \"mobappname\" : \"Adobe Reader\",\n    \"srvcertvalidityperiod\" : \"Medium\",\n    \"trig_dlprulename\" : \"DLP_Rule_1\",\n    \"inst_level2_type\" : \"N.A\",\n    \"datacentercountry\" : \"IN\",\n    \"location\" : \"Road Warrior\",\n    \"is_dst_cntry_risky\" : \"No\",\n    \"user\" : \"johndoe@yahoo.com\",\n    \"reqdatasize\" : \"0\"\n  }\n}",
+      "expected_status": "critical",
+      "expected_service": "zscalernss-web",
+      "expected_timestamp": 1754150969000,
+      "expected_tags": [
+        "source:LOGS_SOURCE"
+      ]
+    },
+    {
+      "sample": "{\n  \"sourcetype\" : \"zscalernss-fw\",\n  \"event\" : {\n    \"devicehostname\" : \" \",\n    \"rulelabel\" : \"Block QUIC\",\n    \"bypass_etime\" : \"Thu Jan 1 00:00:00 1970\",\n    \"bypassed_session\" : \"0\",\n    \"csport\" : \"56039\",\n    \"sdip\" : \"8.8.4.4\",\n    \"datetime\" : \"2025-08-02 16:09:29\",\n    \"dnat\" : \"No\",\n    \"threatseverity\" : \"Critical\",\n    \"threatcat\" : \"Denial of Service Attack\",\n    \"destcountry\" : \"United States\",\n    \"action\" : \"Allow due to insufficient app data\",\n    \"numsessions\" : \"1\",\n    \"deviceostype\" : \"Windows OS\",\n    \"sdport\" : \"443\",\n    \"ssport\" : \"63358\",\n    \"inbytes\" : \"5476\",\n    \"avgduration\" : \"82\",\n    \"ipsrulelabel\" : \"Default IPS Rule\",\n    \"ssip\" : \"10.10.10.10\",\n    \"nwsvc\" : \"ZSCALER_PROXY_NW_SERVICES\",\n    \"ipcat\" : \"Professional Services\",\n    \"flow_type\" : \"ZIA\",\n    \"dnatrulelabel\" : \"DNAT_Rule_1\",\n    \"eedone\" : \"No\",\n    \"outbytes\" : \"2738\",\n    \"proto\" : \"TCP\",\n    \"csip\" : \"10.10.10.10\",\n    \"ztunnelversion\" : \"ZTUNNEL_2_0_DTLS1_2\",\n    \"fwd_gw_name\" : \"FWD_1\",\n    \"external_deviceid\" : \"\",\n    \"pcapid\" : \"43139974/fw/663ba8fd30b50001.pcap\",\n    \"deviceappversion\" : \"4.7.0.61\",\n    \"cdport\" : \"443\",\n    \"threat_score\" : \"0\",\n    \"ips_custom_signature\" : \"0\",\n    \"aggregate\" : \"No\",\n    \"tsip\" : \"10.10.10.10\",\n    \"duration\" : \"0\",\n    \"locationname\" : \"Road Warrior\",\n    \"datacentercity\" : \"Mu\",\n    \"cdfqdn\" : \"dns.google\",\n    \"zpa_app_seg_name\" : \"ZPA_test_app_segment\",\n    \"department\" : \"Service Admin\",\n    \"durationms\" : \"82\",\n    \"stateful\" : \"Yes\",\n    \"devicemodel\" : \"20U1S05S00\",\n    \"cdip\" : \"10.10.10.10\",\n    \"datacenter\" : \"BOM6\",\n    \"threatname\" : \"Linux.Backdoor.Tsunami\",\n    \"recordid\" : \"7534021044391772162\",\n    \"deviceowner\" : \"Zscaler\",\n    \"deviceosversion\" : \"Microsoft Windows 11 Pro;64 bit;amd64\",\n    \"datacentercountry\" : \"IN\",\n    \"tunsport\" : \"0\",\n    \"tuntype\" : \"ZscalerClientConnector\",\n    \"devicename\" : \"PG02734T:C3CAEBAA7BBD1CE15CE0BCD5ACE0D40777D6E782\",\n    \"user\" : \"johndoe@yahoo.com\",\n    \"nwapp\" : \"tcp\",\n    \"srcip_country\" : \"India\",\n    \"rdr_rulename\" : \"FWD_Rule_1\"\n  }\n}",
+      "expected_custom": {
+        "date": 1754150969000,
+        "evt": {
+          "outcome": "Allow due to insufficient app data"
+        },
+        "network": {
+          "bytes_read": "5476",
+          "bytes_written": "2738",
+          "client": {
+            "geoip": {},
+            "ip": "10.10.10.10",
+            "port": "56039"
+          },
+          "destination": {
+            "geoip": {},
+            "ip": "10.10.10.10",
+            "port": "443"
+          }
+        },
+        "ocsf": {
+          "activity_id": 6,
+          "activity_name": "Traffic",
+          "category_name": "Network Activity",
+          "category_uid": 4,
+          "class_name": "Network Activity",
+          "class_uid": 4001,
+          "connection_info": {
+            "direction": "Unknown",
+            "direction_id": 0,
+            "protocol_name": "TCP"
+          },
+          "count": 1,
+          "dst_endpoint": {
+            "hostname": "dns.google",
+            "ip": "10.10.10.10",
+            "port": 443
+          },
+          "duration": 82,
+          "metadata": {
+            "log_name": "zscalernss-fw",
+            "logged_time": 1754150969000,
+            "original_time": "2025-08-02 16:09:29",
+            "product": {
+              "feature": {
+                "name": "fw"
+              },
+              "name": "ZIA",
+              "vendor_name": "Zscaler"
+            },
+            "uid": "7534021044391772162",
+            "version": "1.5.0"
+          },
+          "severity": "Critical",
+          "severity_id": 5,
+          "src_endpoint": {
+            "hostname": " ",
+            "ip": "10.10.10.10",
+            "name": "PG02734T:C3CAEBAA7BBD1CE15CE0BCD5ACE0D40777D6E782",
+            "os": {
+              "name": "Windows OS",
+              "type": "Windows",
+              "type_id": 100,
+              "version": "Microsoft Windows 11 Pro;64 bit;amd64"
+            },
+            "port": 56039
+          },
+          "status": "Success",
+          "status_id": 1,
+          "time": 1754150969000,
+          "traffic": {
+            "bytes_in": 5476,
+            "bytes_out": 2738
+          }
+        },
+        "sourcetype": "zscalernss-fw",
+        "status": "critical",
+        "usr": {
+          "id": "johndoe@yahoo.com"
+        },
+        "zscaler": {
+          "action": "Allow due to insufficient app data",
+          "aggregate": "No",
+          "avgduration": "82",
+          "bypass_etime": "Thu Jan 1 00:00:00 1970",
+          "bypassed_session": "0",
+          "cdfqdn": "dns.google",
+          "cdip": "10.10.10.10",
+          "cdport": "443",
+          "csip": "10.10.10.10",
+          "csport": "56039",
+          "datacenter": "BOM6",
+          "datacentercity": "Mu",
+          "datacentercountry": "IN",
+          "datetime": "2025-08-02 16:09:29",
+          "department": "Service Admin",
+          "destcountry": "United States",
+          "deviceappversion": "4.7.0.61",
+          "devicehostname": " ",
+          "devicemodel": "20U1S05S00",
+          "devicename": "PG02734T:C3CAEBAA7BBD1CE15CE0BCD5ACE0D40777D6E782",
+          "deviceostype": "Windows OS",
+          "deviceosversion": "Microsoft Windows 11 Pro;64 bit;amd64",
+          "deviceowner": "Zscaler",
+          "dnat": "No",
+          "dnatrulelabel": "DNAT_Rule_1",
+          "duration": "0",
+          "durationms": "82",
+          "eedone": "No",
+          "external_deviceid": "",
+          "flow_type": "ZIA",
+          "fwd_gw_name": "FWD_1",
+          "inbytes": "5476",
+          "ipcat": "Professional Services",
+          "ips_custom_signature": "0",
+          "ipsrulelabel": "Default IPS Rule",
+          "locationname": "Road Warrior",
+          "numsessions": "1",
+          "nwapp": "tcp",
+          "nwsvc": "ZSCALER_PROXY_NW_SERVICES",
+          "outbytes": "2738",
+          "pcapid": "43139974/fw/663ba8fd30b50001.pcap",
+          "proto": "TCP",
+          "rdr_rulename": "FWD_Rule_1",
+          "recordid": "7534021044391772162",
+          "rulelabel": "Block QUIC",
+          "sdip": "8.8.4.4",
+          "sdport": "443",
+          "srcip_country": "India",
+          "ssip": "10.10.10.10",
+          "ssport": "63358",
+          "stateful": "Yes",
+          "threat_score": "0",
+          "threatcat": "Denial of Service Attack",
+          "threatname": "Linux.Backdoor.Tsunami",
+          "threatseverity": "critical",
+          "tsip": "10.10.10.10",
+          "tunsport": "0",
+          "tuntype": "ZscalerClientConnector",
+          "user": "johndoe@yahoo.com",
+          "zpa_app_seg_name": "ZPA_test_app_segment",
+          "ztunnelversion": "ZTUNNEL_2_0_DTLS1_2"
+        }
+      },
+      "expected_message": "{\n  \"sourcetype\" : \"zscalernss-fw\",\n  \"event\" : {\n    \"devicehostname\" : \" \",\n    \"rulelabel\" : \"Block QUIC\",\n    \"bypass_etime\" : \"Thu Jan 1 00:00:00 1970\",\n    \"bypassed_session\" : \"0\",\n    \"csport\" : \"56039\",\n    \"sdip\" : \"8.8.4.4\",\n    \"datetime\" : \"2025-08-02 16:09:29\",\n    \"dnat\" : \"No\",\n    \"threatseverity\" : \"Critical\",\n    \"threatcat\" : \"Denial of Service Attack\",\n    \"destcountry\" : \"United States\",\n    \"action\" : \"Allow due to insufficient app data\",\n    \"numsessions\" : \"1\",\n    \"deviceostype\" : \"Windows OS\",\n    \"sdport\" : \"443\",\n    \"ssport\" : \"63358\",\n    \"inbytes\" : \"5476\",\n    \"avgduration\" : \"82\",\n    \"ipsrulelabel\" : \"Default IPS Rule\",\n    \"ssip\" : \"10.10.10.10\",\n    \"nwsvc\" : \"ZSCALER_PROXY_NW_SERVICES\",\n    \"ipcat\" : \"Professional Services\",\n    \"flow_type\" : \"ZIA\",\n    \"dnatrulelabel\" : \"DNAT_Rule_1\",\n    \"eedone\" : \"No\",\n    \"outbytes\" : \"2738\",\n    \"proto\" : \"TCP\",\n    \"csip\" : \"10.10.10.10\",\n    \"ztunnelversion\" : \"ZTUNNEL_2_0_DTLS1_2\",\n    \"fwd_gw_name\" : \"FWD_1\",\n    \"external_deviceid\" : \"\",\n    \"pcapid\" : \"43139974/fw/663ba8fd30b50001.pcap\",\n    \"deviceappversion\" : \"4.7.0.61\",\n    \"cdport\" : \"443\",\n    \"threat_score\" : \"0\",\n    \"ips_custom_signature\" : \"0\",\n    \"aggregate\" : \"No\",\n    \"tsip\" : \"10.10.10.10\",\n    \"duration\" : \"0\",\n    \"locationname\" : \"Road Warrior\",\n    \"datacentercity\" : \"Mu\",\n    \"cdfqdn\" : \"dns.google\",\n    \"zpa_app_seg_name\" : \"ZPA_test_app_segment\",\n    \"department\" : \"Service Admin\",\n    \"durationms\" : \"82\",\n    \"stateful\" : \"Yes\",\n    \"devicemodel\" : \"20U1S05S00\",\n    \"cdip\" : \"10.10.10.10\",\n    \"datacenter\" : \"BOM6\",\n    \"threatname\" : \"Linux.Backdoor.Tsunami\",\n    \"recordid\" : \"7534021044391772162\",\n    \"deviceowner\" : \"Zscaler\",\n    \"deviceosversion\" : \"Microsoft Windows 11 Pro;64 bit;amd64\",\n    \"datacentercountry\" : \"IN\",\n    \"tunsport\" : \"0\",\n    \"tuntype\" : \"ZscalerClientConnector\",\n    \"devicename\" : \"PG02734T:C3CAEBAA7BBD1CE15CE0BCD5ACE0D40777D6E782\",\n    \"user\" : \"johndoe@yahoo.com\",\n    \"nwapp\" : \"tcp\",\n    \"srcip_country\" : \"India\",\n    \"rdr_rulename\" : \"FWD_Rule_1\"\n  }\n}",
+      "expected_status": "critical",
+      "expected_service": "zscalernss-fw",
+      "expected_timestamp": 1754150969000,
+      "expected_tags": [
+        "source:LOGS_SOURCE"
+      ]
+    },
+    {
+      "sample": "{\n  \"sourcetype\" : \"zscalernss-dns\",\n  \"event\" : {\n    \"dns_reqtype\" : \"A\",\n    \"devicehostname\" : \"\",\n    \"pcapid\" : \"43139974/dns/663ba8fd30b50001.pcap\",\n    \"deviceappversion\" : \"4.7.0.61\",\n    \"dnsgw_slot\" : \"DNS GATEWAY Rule 1\\t\",\n    \"resrulelabel\" : \"rule-1\",\n    \"istcp\" : \"0\",\n    \"reqaction\" : \"Allow\",\n    \"error\" : \"NXDOMAIN\",\n    \"dnsgw_flags\" : \"PRIMARY_SERVER_RESPONSE_PASS\",\n    \"devicetype\" : \"\",\n    \"datetime\" : \"2025-08-02 16:09:29\",\n    \"protocol\" : \"UDP\",\n    \"datacentercity\" : \"Mu\",\n    \"company\" : \"Zscaler\",\n    \"department\" : \"Service Admin\",\n    \"durationms\" : \"0\",\n    \"deviceostype\" : \"Windows OS\",\n    \"devicemodel\" : \"20U1S05S00\",\n    \"ecs_prefix\" : \"0.0.0.0\",\n    \"srv_dip\" : \"10.10.10.10\",\n    \"clt_sip\" : \"10.10.10.10\",\n    \"ecs_slot\" : \"ECS Slot #17\",\n    \"cloudname\" : \"zscalertwo.net\",\n    \"reqrulelabel\" : \"Default Firewall DNS Rule\",\n    \"srv_dport\" : \"53\",\n    \"respipcat\" : \"Other\",\n    \"datacenter\" : \"BOM6\",\n    \"dns_req\" : \"ycapital.fr.\",\n    \"recordid\" : \"7532837579056021506\",\n    \"restype\" : \"SRV_CODE\",\n    \"dnsappcat\" : \"network_service\",\n    \"dnsapp\" : \"sm_fw_dns\",\n    \"deviceowner\" : \"Zscaler\",\n    \"http_code\" : \"000\",\n    \"eedone\" : \"No\",\n    \"deviceosversion\" : \"Microsoft Windows 11 Pro;64 bit\",\n    \"dns_resp\" : \"NXDOMAIN\",\n    \"datacentercountry\" : \"IN\",\n    \"location\" : \"Road Warrior\",\n    \"resaction\" : \"Allow\",\n    \"devicename\" : \"PG02734T:C3CAEBAA7BBD1CE15CE0BCD5ACE0D40777D6E782\",\n    \"category\" : \"Miscellaneous or Unknown\",\n    \"user\" : \"johndoe@yahoo.com\",\n    \"dnsgw_srv_proto\" : \"UDP\"\n  }\n}",
+      "expected_custom": {
+        "date": 1754150969000,
+        "dns": {
+          "answer": {
+            "name": "NXDOMAIN",
+            "type": "SRV_CODE"
+          },
+          "flags": {
+            "rcode": "PRIMARY_SERVER_RESPONSE_PASS"
+          },
+          "question": {
+            "name": "ycapital.fr.",
+            "type": "A"
+          }
+        },
+        "network": {
+          "client": {
+            "geoip": {},
+            "ip": "10.10.10.10"
+          },
+          "destination": {
+            "geoip": {},
+            "ip": "10.10.10.10",
+            "port": "53"
+          }
+        },
+        "ocsf": {
+          "activity_id": 2,
+          "activity_name": "Response",
+          "answers": [
+            {
+              "rdata": "NXDOMAIN"
+            }
+          ],
+          "category_name": "Network Activity",
+          "category_uid": 4,
+          "class_name": "DNS Activity",
+          "class_uid": 4003,
+          "metadata": {
+            "log_name": "zscalernss-dns",
+            "original_time": "2025-08-02 16:09:29",
+            "product": {
+              "feature": {
+                "name": "dns"
+              },
+              "name": "ZIA",
+              "vendor_name": "Zscaler"
+            },
+            "version": "1.5.0"
+          },
+          "query": {
+            "hostname": "ycapital.fr",
+            "type": "A"
+          },
+          "query_time": 1754150969000,
+          "severity": "Informational",
+          "severity_id": 1,
+          "src_endpoint": {
+            "ip": "10.10.10.10"
+          },
+          "status": "Success",
+          "status_id": 1,
+          "time": 1754150969000
+        },
+        "sourcetype": "zscalernss-dns",
+        "usr": {
+          "id": "johndoe@yahoo.com"
+        },
+        "zscaler": {
+          "category": "Miscellaneous or Unknown",
+          "cloudname": "zscalertwo.net",
+          "clt_sip": "10.10.10.10",
+          "company": "Zscaler",
+          "datacenter": "BOM6",
+          "datacentercity": "Mu",
+          "datacentercountry": "IN",
+          "datetime": "2025-08-02 16:09:29",
+          "department": "Service Admin",
+          "deviceappversion": "4.7.0.61",
+          "devicehostname": "",
+          "devicemodel": "20U1S05S00",
+          "devicename": "PG02734T:C3CAEBAA7BBD1CE15CE0BCD5ACE0D40777D6E782",
+          "deviceostype": "Windows OS",
+          "deviceosversion": "Microsoft Windows 11 Pro;64 bit",
+          "deviceowner": "Zscaler",
+          "devicetype": "",
+          "dns_req": "ycapital.fr.",
+          "dns_reqtype": "A",
+          "dns_resp": "NXDOMAIN",
+          "dnsapp": "sm_fw_dns",
+          "dnsappcat": "network_service",
+          "dnsgw_slot": "DNS GATEWAY Rule 1\t",
+          "dnsgw_srv_proto": "UDP",
+          "durationms": "0",
+          "ecs_prefix": "0.0.0.0",
+          "ecs_slot": "ECS Slot #17",
+          "eedone": "No",
+          "error": "NXDOMAIN",
+          "http_code": "000",
+          "istcp": "0",
+          "location": "Road Warrior",
+          "pcapid": "43139974/dns/663ba8fd30b50001.pcap",
+          "protocol": "UDP",
+          "recordid": "7532837579056021506",
+          "reqaction": "Allow",
+          "reqrulelabel": "Default Firewall DNS Rule",
+          "resaction": "Allow",
+          "respipcat": "Other",
+          "resrulelabel": "rule-1",
+          "srv_dip": "10.10.10.10",
+          "srv_dport": "53",
+          "user": "johndoe@yahoo.com"
+        }
+      },
+      "expected_message": "{\n  \"sourcetype\" : \"zscalernss-dns\",\n  \"event\" : {\n    \"dns_reqtype\" : \"A\",\n    \"devicehostname\" : \"\",\n    \"pcapid\" : \"43139974/dns/663ba8fd30b50001.pcap\",\n    \"deviceappversion\" : \"4.7.0.61\",\n    \"dnsgw_slot\" : \"DNS GATEWAY Rule 1\\t\",\n    \"resrulelabel\" : \"rule-1\",\n    \"istcp\" : \"0\",\n    \"reqaction\" : \"Allow\",\n    \"error\" : \"NXDOMAIN\",\n    \"dnsgw_flags\" : \"PRIMARY_SERVER_RESPONSE_PASS\",\n    \"devicetype\" : \"\",\n    \"datetime\" : \"2025-08-02 16:09:29\",\n    \"protocol\" : \"UDP\",\n    \"datacentercity\" : \"Mu\",\n    \"company\" : \"Zscaler\",\n    \"department\" : \"Service Admin\",\n    \"durationms\" : \"0\",\n    \"deviceostype\" : \"Windows OS\",\n    \"devicemodel\" : \"20U1S05S00\",\n    \"ecs_prefix\" : \"0.0.0.0\",\n    \"srv_dip\" : \"10.10.10.10\",\n    \"clt_sip\" : \"10.10.10.10\",\n    \"ecs_slot\" : \"ECS Slot #17\",\n    \"cloudname\" : \"zscalertwo.net\",\n    \"reqrulelabel\" : \"Default Firewall DNS Rule\",\n    \"srv_dport\" : \"53\",\n    \"respipcat\" : \"Other\",\n    \"datacenter\" : \"BOM6\",\n    \"dns_req\" : \"ycapital.fr.\",\n    \"recordid\" : \"7532837579056021506\",\n    \"restype\" : \"SRV_CODE\",\n    \"dnsappcat\" : \"network_service\",\n    \"dnsapp\" : \"sm_fw_dns\",\n    \"deviceowner\" : \"Zscaler\",\n    \"http_code\" : \"000\",\n    \"eedone\" : \"No\",\n    \"deviceosversion\" : \"Microsoft Windows 11 Pro;64 bit\",\n    \"dns_resp\" : \"NXDOMAIN\",\n    \"datacentercountry\" : \"IN\",\n    \"location\" : \"Road Warrior\",\n    \"resaction\" : \"Allow\",\n    \"devicename\" : \"PG02734T:C3CAEBAA7BBD1CE15CE0BCD5ACE0D40777D6E782\",\n    \"category\" : \"Miscellaneous or Unknown\",\n    \"user\" : \"johndoe@yahoo.com\",\n    \"dnsgw_srv_proto\" : \"UDP\"\n  }\n}",
+      "expected_status": null,
+      "expected_service": "zscalernss-dns",
+      "expected_timestamp": 1754150969000,
+      "expected_tags": [
+        "source:LOGS_SOURCE"
+      ]
+    },
+    {
+      "sample": "{\n  \"sourcetype\" : \"zscalernss-audit\",\n  \"event\" : {\n    \"postaction\" : {\n      \"scanDescription\" : \"\",\n      \"scanPolicies\" : [ \"CASB_TENANT_SCAN_POLICY_DLP\", \"CASB_TENANT_SCAN_POLICY_MALWARE\" ],\n      \"scanOption\" : \"CASB_TENANT_SCAN_OPTION_EVERYTHING\",\n      \"modifiedTime\" : 0,\n      \"scanFrom\" : 0,\n      \"tenantName\" : \"googledrive\",\n      \"allBucketsSelected\" : false,\n      \"tenantId\" : 144591926,\n      \"saasApplication\" : \"GOOGLEDRIVE\",\n      \"scanAction\" : \"CASB_TENANT_SCAN_NOT_STARTED\",\n      \"scanFromInSecs\" : 0\n    },\n    \"resource\" : \"SSL Rule Name\",\n    \"interface\" : \"UI\",\n    \"auditlogtype\" : \"ZIA\",\n    \"recordid\" : \"988\",\n    \"result\" : \"SUCCESS\",\n    \"datetime\" : \"2025-08-02 16:09:29\",\n    \"clientip\" : \"10.10.10.10\",\n    \"adminid\" : \"johndoe@yahoo.com\",\n    \"action\" : \"CREATE\",\n    \"category\" : \"CASB\",\n    \"subcategory\" : \"CASB_SCAN_CONFIGURATION\",\n    \"errorcode\" : \"AUTHENTICATION_FAILED\"\n  }\n}",
+      "expected_custom": {
+        "date": 1754150969000,
+        "evt": {
+          "outcome": "SUCCESS"
+        },
+        "network": {
+          "client": {
+            "geoip": {},
+            "ip": "10.10.10.10"
+          }
+        },
+        "ocsf": {
+          "activity_id": 1,
+          "activity_name": "Create",
+          "actor": {
+            "user": {
+              "email_addr": "johndoe@yahoo.com",
+              "name": "johndoe@yahoo.com"
+            }
+          },
+          "api": {
+            "operation": "CREATE",
+            "request": {
+              "uid": "988"
+            },
+            "service": {
+              "name": "UI"
+            }
+          },
+          "category_name": "Application Activity",
+          "category_uid": 6,
+          "class_name": "API Activity",
+          "class_uid": 6003,
+          "metadata": {
+            "log_name": "zscalernss-audit",
+            "original_time": "2025-08-02 16:09:29",
+            "product": {
+              "feature": {
+                "name": "audit"
+              },
+              "name": "ZIA",
+              "vendor_name": "Zscaler"
+            },
+            "uid": "988",
+            "version": "1.5.0"
+          },
+          "resources": [
+            {
+              "name": "SSL Rule Name",
+              "type": "CASB_SCAN_CONFIGURATION"
+            }
+          ],
+          "severity": "Informational",
+          "severity_id": 1,
+          "src_endpoint": {
+            "ip": "10.10.10.10"
+          },
+          "status": "Success",
+          "status_code": "AUTHENTICATION_FAILED",
+          "status_detail": "AUTHENTICATION_FAILED",
+          "status_id": 1,
+          "time": 1754150969000
+        },
+        "sourcetype": "zscalernss-audit",
+        "zscaler": {
+          "action": "CREATE",
+          "adminid": "johndoe@yahoo.com",
+          "auditlogtype": "ZIA",
+          "category": "CASB",
+          "clientip": "10.10.10.10",
+          "datetime": "2025-08-02 16:09:29",
+          "errorcode": "AUTHENTICATION_FAILED",
+          "interface": "UI",
+          "postaction": {
+            "allBucketsSelected": false,
+            "modifiedTime": 0,
+            "saasApplication": "GOOGLEDRIVE",
+            "scanAction": "CASB_TENANT_SCAN_NOT_STARTED",
+            "scanDescription": "",
+            "scanFrom": 0,
+            "scanFromInSecs": 0,
+            "scanOption": "CASB_TENANT_SCAN_OPTION_EVERYTHING",
+            "scanPolicies": [
+              "CASB_TENANT_SCAN_POLICY_DLP",
+              "CASB_TENANT_SCAN_POLICY_MALWARE"
+            ],
+            "tenantId": 144591926,
+            "tenantName": "googledrive"
+          },
+          "recordid": "988",
+          "resource": "SSL Rule Name",
+          "result": "SUCCESS",
+          "subcategory": "CASB_SCAN_CONFIGURATION"
+        }
+      },
+      "expected_message": "{\n  \"sourcetype\" : \"zscalernss-audit\",\n  \"event\" : {\n    \"postaction\" : {\n      \"scanDescription\" : \"\",\n      \"scanPolicies\" : [ \"CASB_TENANT_SCAN_POLICY_DLP\", \"CASB_TENANT_SCAN_POLICY_MALWARE\" ],\n      \"scanOption\" : \"CASB_TENANT_SCAN_OPTION_EVERYTHING\",\n      \"modifiedTime\" : 0,\n      \"scanFrom\" : 0,\n      \"tenantName\" : \"googledrive\",\n      \"allBucketsSelected\" : false,\n      \"tenantId\" : 144591926,\n      \"saasApplication\" : \"GOOGLEDRIVE\",\n      \"scanAction\" : \"CASB_TENANT_SCAN_NOT_STARTED\",\n      \"scanFromInSecs\" : 0\n    },\n    \"resource\" : \"SSL Rule Name\",\n    \"interface\" : \"UI\",\n    \"auditlogtype\" : \"ZIA\",\n    \"recordid\" : \"988\",\n    \"result\" : \"SUCCESS\",\n    \"datetime\" : \"2025-08-02 16:09:29\",\n    \"clientip\" : \"10.10.10.10\",\n    \"adminid\" : \"johndoe@yahoo.com\",\n    \"action\" : \"CREATE\",\n    \"category\" : \"CASB\",\n    \"subcategory\" : \"CASB_SCAN_CONFIGURATION\",\n    \"errorcode\" : \"AUTHENTICATION_FAILED\"\n  }\n}",
+      "expected_status": null,
+      "expected_service": "zscalernss-audit",
+      "expected_timestamp": 1754150969000,
+      "expected_tags": [
+        "source:LOGS_SOURCE"
+      ]
+    },
+    {
+      "sample": "{\n  \"sourcetype\" : \"zscalernss-casb\",\n  \"event\" : {\n    \"is_admin_act\" : \"No\",\n    \"external_owner_name\" : \"sahil@example.io\",\n    \"login\" : \"unknown_saas_user$@83788722.zscalertwo.net\",\n    \"applicationname\" : \"GOOGLEDRIVE\",\n    \"src_ip\" : \"165.225.0.243\",\n    \"activity_type_name\" : \"Download\",\n    \"datetime\" : \"2025-08-02 16:09:29\",\n    \"subtype\" : \"activity\",\n    \"object_name_2\" : \"Maverick\",\n    \"activity_count\" : \"1\",\n    \"object_name_1\" : \"gen_file2_file_no_0.py\",\n    \"tenant\" : \"googledrive\",\n    \"object_type_name_1\" : \"File\",\n    \"event_time\" : \"Tue Aug 5 09:11:26 2025\",\n    \"object_type_name_2\" : \"Folder\"\n  }\n}",
+      "expected_custom": {
+        "date": 1754150969000,
+        "network": {
+          "client": {
+            "geoip": {},
+            "ip": "165.225.0.243"
+          }
+        },
+        "ocsf": {
+          "activity_id": 2,
+          "activity_name": "Download",
+          "actor": {
+            "user": {
+              "email_addr": "unknown_saas_user$@83788722.zscalertwo.net",
+              "name": "unknown_saas_user$@83788722.zscalertwo.net"
+            }
+          },
+          "category_name": "Application Activity",
+          "category_uid": 6,
+          "class_name": "File Hosting Activity",
+          "class_uid": 6006,
+          "dst_endpoint": {
+            "name": "GOOGLEDRIVE"
+          },
+          "file": {
+            "name": "gen_file2_file_no_0.py",
+            "type": "File",
+            "type_id": 99
+          },
+          "metadata": {
+            "log_name": "zscalernss-casb",
+            "original_time": "2025-08-02 16:09:29",
+            "product": {
+              "feature": {
+                "name": "casb"
+              },
+              "name": "ZIA",
+              "vendor_name": "Zscaler"
+            },
+            "tenant_uid": "googledrive",
+            "version": "1.5.0"
+          },
+          "severity": "Informational",
+          "severity_id": 1,
+          "src_endpoint": {
+            "ip": "165.225.0.243",
+            "owner": {
+              "name": "unknown_saas_user$@83788722.zscalertwo.net"
+            }
+          },
+          "status": "Success",
+          "status_id": 1,
+          "time": 1754150969000
+        },
+        "sourcetype": "zscalernss-casb",
+        "usr": {
+          "id": "unknown_saas_user$@83788722.zscalertwo.net"
+        },
+        "zscaler": {
+          "activity_count": "1",
+          "activity_type_name": "Download",
+          "applicationname": "GOOGLEDRIVE",
+          "datetime": "2025-08-02 16:09:29",
+          "event_time": "Tue Aug 5 09:11:26 2025",
+          "external_owner_name": "sahil@example.io",
+          "is_admin_act": "No",
+          "login": "unknown_saas_user$@83788722.zscalertwo.net",
+          "object_name_1": "gen_file2_file_no_0.py",
+          "object_name_2": "Maverick",
+          "object_type_name_1": "File",
+          "object_type_name_2": "Folder",
+          "postaction": {
+            "cloudNssSiemConfiguration": {
+              "connectionHeaders": ""
+            }
+          },
+          "src_ip": "165.225.0.243",
+          "subtype": "activity",
+          "tenant": "googledrive"
+        }
+      },
+      "expected_message": "{\n  \"sourcetype\" : \"zscalernss-casb\",\n  \"event\" : {\n    \"is_admin_act\" : \"No\",\n    \"external_owner_name\" : \"sahil@example.io\",\n    \"login\" : \"unknown_saas_user$@83788722.zscalertwo.net\",\n    \"applicationname\" : \"GOOGLEDRIVE\",\n    \"src_ip\" : \"165.225.0.243\",\n    \"activity_type_name\" : \"Download\",\n    \"datetime\" : \"2025-08-02 16:09:29\",\n    \"subtype\" : \"activity\",\n    \"object_name_2\" : \"Maverick\",\n    \"activity_count\" : \"1\",\n    \"object_name_1\" : \"gen_file2_file_no_0.py\",\n    \"tenant\" : \"googledrive\",\n    \"object_type_name_1\" : \"File\",\n    \"event_time\" : \"Tue Aug 5 09:11:26 2025\",\n    \"object_type_name_2\" : \"Folder\"\n  }\n}",
+      "expected_status": null,
+      "expected_service": "zscalernss-casb",
+      "expected_timestamp": 1754150969000,
+      "expected_tags": [
+        "source:LOGS_SOURCE"
+      ]
+    },
+    {
+      "sample": "{\n  \"sourcetype\" : \"zscalernss-tunnel\",\n  \"event\" : {\n    \"Recordtype\" : \"Tunnel Samples\",\n    \"dpdrec\" : \"0\",\n    \"rxbytes\" : \"0\",\n    \"authtype\" : \"RSAREV\",\n    \"destinationip\" : \"10.10.10.10\",\n    \"recordid\" : \"7083029673927507968\",\n    \"sourceport\" : \"121\",\n    \"txbytes\" : \"0\",\n    \"datetime\" : \"2025-08-02 16:09:29\",\n    \"locationname\" : \"Unknown\",\n    \"sourceip\" : \"10.10.10.10\",\n    \"tunneltype\" : \"GRE\",\n    \"user\" : \"jdoe@example.com\",\n    \"vendorname\" : \"QUICKSEC\",\n    \"algo\" : \"BLOWFISH_CBC\",\n    \"tunnelprotocol\" : \"ISAKMP\",\n    \"authentication\" : \"HMAC_MD5\"\n  }\n}",
+      "expected_custom": {
+        "date": 1754150969000,
+        "network": {
+          "client": {
+            "geoip": {},
+            "ip": "10.10.10.10",
+            "port": "121"
+          },
+          "destination": {
+            "geoip": {},
+            "ip": "10.10.10.10"
+          }
+        },
+        "ocsf": {
+          "activity_id": 0,
+          "activity_name": "Unknown",
+          "category_name": "Network Activity",
+          "category_uid": 4,
+          "class_name": "Tunnel Activity",
+          "class_uid": 4014,
+          "device": {
+            "ip": "10.10.10.10",
+            "type": "Unknown",
+            "type_id": 0
+          },
+          "dst_endpoint": {
+            "ip": "10.10.10.10"
+          },
+          "metadata": {
+            "log_name": "zscalernss-tunnel",
+            "original_time": "2025-08-02 16:09:29",
+            "product": {
+              "feature": {
+                "name": "tunnel"
+              },
+              "name": "ZIA",
+              "vendor_name": "Zscaler"
+            },
+            "version": "1.5.0"
+          },
+          "session": {
+            "is_remote": true,
+            "uid": "7083029673927507968"
+          },
+          "severity": "Informational",
+          "severity_id": 1,
+          "src_endpoint": {
+            "ip": "10.10.10.10",
+            "port": 121
+          },
+          "time": 1754150969000,
+          "tunnel_type": "GRE",
+          "tunnel_type_id": 99,
+          "user": {
+            "name": "jdoe@example.com"
+          }
+        },
+        "sourcetype": "zscalernss-tunnel",
+        "usr": {
+          "id": "jdoe@example.com"
+        },
+        "zscaler": {
+          "Recordtype": "Tunnel Samples",
+          "algo": "BLOWFISH_CBC",
+          "authentication": "HMAC_MD5",
+          "authtype": "RSAREV",
+          "datetime": "2025-08-02 16:09:29",
+          "destinationip": "10.10.10.10",
+          "dpdrec": "0",
+          "locationname": "Unknown",
+          "recordid": "7083029673927507968",
+          "rxbytes": "0",
+          "sourceip": "10.10.10.10",
+          "sourceport": "121",
+          "tunnelprotocol": "ISAKMP",
+          "tunneltype": "GRE",
+          "txbytes": "0",
+          "user": "jdoe@example.com",
+          "vendorname": "QUICKSEC"
+        }
+      },
+      "expected_message": "{\n  \"sourcetype\" : \"zscalernss-tunnel\",\n  \"event\" : {\n    \"Recordtype\" : \"Tunnel Samples\",\n    \"dpdrec\" : \"0\",\n    \"rxbytes\" : \"0\",\n    \"authtype\" : \"RSAREV\",\n    \"destinationip\" : \"10.10.10.10\",\n    \"recordid\" : \"7083029673927507968\",\n    \"sourceport\" : \"121\",\n    \"txbytes\" : \"0\",\n    \"datetime\" : \"2025-08-02 16:09:29\",\n    \"locationname\" : \"Unknown\",\n    \"sourceip\" : \"10.10.10.10\",\n    \"tunneltype\" : \"GRE\",\n    \"user\" : \"jdoe@example.com\",\n    \"vendorname\" : \"QUICKSEC\",\n    \"algo\" : \"BLOWFISH_CBC\",\n    \"tunnelprotocol\" : \"ISAKMP\",\n    \"authentication\" : \"HMAC_MD5\"\n  }\n}",
+      "expected_status": null,
+      "expected_service": "zscalernss-tunnel",
+      "expected_timestamp": 1754150969000,
+      "expected_tags": [
+        "source:LOGS_SOURCE"
+      ]
+    },
+    {
+      "sample": "{\n  \"sourcetype\" : \"zscalernss-endpointdlp\",\n  \"event\" : {\n    \"filedoctype\" : \"Medical\",\n    \"srctype\" : \"network_share\",\n    \"devicehostname\" : \"Host\",\n    \"channel\" : \"Network Drive Transfer\",\n    \"rulename\" : \"configured_rule\",\n    \"dlpdictcount\" : \"12|13\",\n    \"filemd5\" : \"938c2cc0dcc05f2b68c4287040cfcf71\",\n    \"filetypename\" : \"exe64\",\n    \"devicetype\" : \"WinUser\",\n    \"logtype\" : \"dlp_incident\",\n    \"datetime\" : \"2025-08-02 16:09:29\",\n    \"zdpmode\" : \"block mode\",\n    \"triggeredrule\" : \"configured_rule\",\n    \"deviceostype\" : \"Windows\",\n    \"filesrcpath\" : \"source_path\",\n    \"itemname\" : \"create_edit.md\",\n    \"dlpengine\" : \"dlpengine|dlpengine1|dlpengine2\",\n    \"dlpidentifier\" : \"12\",\n    \"scannedbytes\" : \"290812\",\n    \"additionalinfo\" : \"File already open by another application\",\n    \"filetypecategory\" : \"PLS File (pls)\",\n    \"scantime\" : \"1210\",\n    \"dlpdictionaries\" : \"dlp: dlp discription|dlp2: dlp discription2|dlp3: dlp discription3\",\n    \"dsttype\" : \"personal_cloud_storage\",\n    \"filesha\" : \"076085239f3a10b8f387c4e5d4261abf8d109aa641be35a8d4ed2d775eb09612\",\n    \"confirmaction\" : \"confirm\",\n    \"deviceappversion\" : \"Ver-2199\",\n    \"confirmjustification\" : \"My manager approved it\",\n    \"datacentercity\" : \"Atlanta\",\n    \"expectedaction\" : \"block\",\n    \"actiontaken\" : \"allow\",\n    \"numdlpdictids\" : \"8\",\n    \"filedstpath\" : \"dest_path\",\n    \"department\" : \"TempDept\",\n    \"devicemodel\" : \"Model-2022\",\n    \"severity\" : \"High Severity\",\n    \"numdlpengineids\" : \"12\",\n    \"datacenter\" : \"Georgia\",\n    \"itemdstname\" : \"nanolog\",\n    \"itemsrcname\" : \"endpoint\",\n    \"activitytype\" : \"email_sent\",\n    \"deviceplatform\" : \"Windows\",\n    \"recordid\" : \"2\",\n    \"deviceowner\" : \"Administrator\",\n    \"itemtype\" : \"email_attachment\",\n    \"deviceosversion\" : \"Win-11\",\n    \"datacentercountry\" : \"US\",\n    \"devicename\" : \"Dev 1\",\n    \"user\" : \"TempUser\"\n  }\n}",
+      "expected_custom": {
+        "date": 1754150969000,
+        "evt": {
+          "outcome": "allow"
+        },
+        "ocsf": {
+          "activity_id": 1,
+          "activity_name": "Create",
+          "actor": {
+            "user": {
+              "name": "TempUser"
+            }
+          },
+          "category_name": "Findings",
+          "category_uid": 2,
+          "class_name": "Data Security Finding",
+          "class_uid": 2006,
+          "data_security": {
+            "data_lifecycle_state": "Data in-Transit",
+            "data_lifecycle_state_id": 2,
+            "detection_system": "DLP Gateway",
+            "detection_system_id": 2,
+            "policy": {
+              "uid": "12"
+            }
+          },
+          "device": {
+            "hostname": "Host",
+            "model": "Model-2022",
+            "name": "Dev 1",
+            "os": {
+              "name": "Windows",
+              "type": "Windows",
+              "type_id": 100,
+              "version": "Win-11"
+            },
+            "owner": {
+              "name": "Administrator"
+            },
+            "type": "WinUser",
+            "type_id": 99
+          },
+          "file": {
+            "hashes": [
+              {
+                "algorithm": "MD5",
+                "algorithm_id": 1,
+                "value": "938c2cc0dcc05f2b68c4287040cfcf71"
+              },
+              {
+                "algorithm": "SHA-256",
+                "algorithm_id": 3,
+                "value": "076085239f3a10b8f387c4e5d4261abf8d109aa641be35a8d4ed2d775eb09612"
+              }
+            ],
+            "name": "create_edit.md",
+            "path": "source_path",
+            "type": "email_attachment",
+            "type_id": 99
+          },
+          "finding_info": {
+            "uid": "12"
+          },
+          "is_alert": true,
+          "metadata": {
+            "log_name": "zscalernss-endpointdlp",
+            "original_time": "2025-08-02 16:09:29",
+            "product": {
+              "feature": {
+                "name": "endpointdlp"
+              },
+              "name": "ZIA",
+              "vendor_name": "Zscaler"
+            },
+            "version": "1.5.0"
+          },
+          "severity": "High",
+          "severity_id": 4,
+          "time": 1754150969000
+        },
+        "sourcetype": "zscalernss-endpointdlp",
+        "status": "critical",
+        "usr": {
+          "id": "TempUser"
+        },
+        "zscaler": {
+          "activitytype": "email_sent",
+          "additionalinfo": "File already open by another application",
+          "channel": "Network Drive Transfer",
+          "confirmaction": "confirm",
+          "confirmjustification": "My manager approved it",
+          "datacenter": "Georgia",
+          "datacentercity": "Atlanta",
+          "datacentercountry": "US",
+          "datetime": "2025-08-02 16:09:29",
+          "department": "TempDept",
+          "deviceappversion": "Ver-2199",
+          "devicehostname": "Host",
+          "devicemodel": "Model-2022",
+          "devicename": "Dev 1",
+          "deviceostype": "Windows",
+          "deviceosversion": "Win-11",
+          "deviceowner": "Administrator",
+          "deviceplatform": "Windows",
+          "devicetype": "WinUser",
+          "dlpdictcount": "12|13",
+          "dlpdictionaries": [
+            "dlp: dlp discription",
+            "dlp2: dlp discription2",
+            "dlp3: dlp discription3"
+          ],
+          "dlpengine": [
+            "dlpengine",
+            "dlpengine1",
+            "dlpengine2"
+          ],
+          "dlpidentifier": "12",
+          "dsttype": "personal_cloud_storage",
+          "expectedaction": "block",
+          "filedoctype": "Medical",
+          "filedstpath": "dest_path",
+          "filemd5": "938c2cc0dcc05f2b68c4287040cfcf71",
+          "filesha": "076085239f3a10b8f387c4e5d4261abf8d109aa641be35a8d4ed2d775eb09612",
+          "filesrcpath": "source_path",
+          "filetypecategory": "PLS File (pls)",
+          "filetypename": "exe64",
+          "itemdstname": "nanolog",
+          "itemname": "create_edit.md",
+          "itemsrcname": "endpoint",
+          "itemtype": "email_attachment",
+          "logtype": "dlp_incident",
+          "numdlpdictids": "8",
+          "numdlpengineids": "12",
+          "recordid": "2",
+          "rulename": "configured_rule",
+          "scannedbytes": "290812",
+          "scantime": "1210",
+          "severity": "High Severity",
+          "srctype": "network_share",
+          "triggeredrule": "configured_rule",
+          "user": "TempUser",
+          "zdpmode": "block mode"
+        }
+      },
+      "expected_message": "{\n  \"sourcetype\" : \"zscalernss-endpointdlp\",\n  \"event\" : {\n    \"filedoctype\" : \"Medical\",\n    \"srctype\" : \"network_share\",\n    \"devicehostname\" : \"Host\",\n    \"channel\" : \"Network Drive Transfer\",\n    \"rulename\" : \"configured_rule\",\n    \"dlpdictcount\" : \"12|13\",\n    \"filemd5\" : \"938c2cc0dcc05f2b68c4287040cfcf71\",\n    \"filetypename\" : \"exe64\",\n    \"devicetype\" : \"WinUser\",\n    \"logtype\" : \"dlp_incident\",\n    \"datetime\" : \"2025-08-02 16:09:29\",\n    \"zdpmode\" : \"block mode\",\n    \"triggeredrule\" : \"configured_rule\",\n    \"deviceostype\" : \"Windows\",\n    \"filesrcpath\" : \"source_path\",\n    \"itemname\" : \"create_edit.md\",\n    \"dlpengine\" : \"dlpengine|dlpengine1|dlpengine2\",\n    \"dlpidentifier\" : \"12\",\n    \"scannedbytes\" : \"290812\",\n    \"additionalinfo\" : \"File already open by another application\",\n    \"filetypecategory\" : \"PLS File (pls)\",\n    \"scantime\" : \"1210\",\n    \"dlpdictionaries\" : \"dlp: dlp discription|dlp2: dlp discription2|dlp3: dlp discription3\",\n    \"dsttype\" : \"personal_cloud_storage\",\n    \"filesha\" : \"076085239f3a10b8f387c4e5d4261abf8d109aa641be35a8d4ed2d775eb09612\",\n    \"confirmaction\" : \"confirm\",\n    \"deviceappversion\" : \"Ver-2199\",\n    \"confirmjustification\" : \"My manager approved it\",\n    \"datacentercity\" : \"Atlanta\",\n    \"expectedaction\" : \"block\",\n    \"actiontaken\" : \"allow\",\n    \"numdlpdictids\" : \"8\",\n    \"filedstpath\" : \"dest_path\",\n    \"department\" : \"TempDept\",\n    \"devicemodel\" : \"Model-2022\",\n    \"severity\" : \"High Severity\",\n    \"numdlpengineids\" : \"12\",\n    \"datacenter\" : \"Georgia\",\n    \"itemdstname\" : \"nanolog\",\n    \"itemsrcname\" : \"endpoint\",\n    \"activitytype\" : \"email_sent\",\n    \"deviceplatform\" : \"Windows\",\n    \"recordid\" : \"2\",\n    \"deviceowner\" : \"Administrator\",\n    \"itemtype\" : \"email_attachment\",\n    \"deviceosversion\" : \"Win-11\",\n    \"datacentercountry\" : \"US\",\n    \"devicename\" : \"Dev 1\",\n    \"user\" : \"TempUser\"\n  }\n}",
+      "expected_status": "critical",
+      "expected_service": "zscalernss-endpointdlp",
+      "expected_timestamp": 1754150969000,
+      "expected_tags": [
+        "source:LOGS_SOURCE"
+      ]
+    },
+    {
+      "sample": "{\n  \"sourcetype\" : \"zscalernss-emaildlp\",\n  \"event\" : {\n    \"rulelabel\" : \"DLP_Rule_1|DLP_Rule_2\",\n    \"md5s\" : \"8573f6c2a0c9ec7232026c246b5a9f84|8573f6c2a0c9ec7232026c246b512345\",\n    \"subject\" : \"test sensitive 1\",\n    \"filetypes\" : \"pdf|text\",\n    \"rulename\" : \"\",\n    \"triggered_recipients\" : \"name@zscaler.com|name@gmail.com|admin@company.com|name@company.com\",\n    \"dlpdicthitcount\" : \"7|7|6\",\n    \"mailsenttime\" : \"Wed Apr  3 09:58:51 2024\",\n    \"datacentercity\" : \"GJ\",\n    \"logtype\" : \"DLP Incident\",\n    \"datetime\" : \"2025-08-02 16:09:29\",\n    \"sizes\" : \"20858\",\n    \"appname\" : \"Exchange\",\n    \"doctypes\" : \"Unknown\",\n    \"filenames\" : \"credit_ssn14Dec.pdf|test.pdf\",\n    \"action\" : \"Allow|Block\",\n    \"triggered_recipients_domains\" : \"company.com|company.com\",\n    \"company\" : \"casb\",\n    \"department\" : \"Admin\",\n    \"tenant\" : \"zslronmicrosoft\",\n    \"severity\" : \"Info Severity|High Severity\",\n    \"dlpengine\" : \"Credit-Card-Engine|The Originlal Burrito|ccn and ssn|US PII Alert Only|Compliance - GLBA|Compliance - PIPEDA|Compliance - U.K. PIOCP|Social Security Number OCR\",\n    \"dlpidentifier\" : \"7353686383933915137\",\n    \"otherrcpts\" : \"name@externalcompany.com\",\n    \"msgid\" : \"<MN6PR20MB64256686FB0324A8F413C70DB73D2@MN6PR20MB6425.namprd20.prod.outlook.com>\",\n    \"datacenter\" : \"GJ1\",\n    \"dept\" : \"Engineering\",\n    \"scantime\" : \"3731\",\n    \"recordid\" : \"7353686396818817024\",\n    \"sender\" : \"sender_name@example.com\",\n    \"datacentercountry\" : \"IN\",\n    \"dlpdictionaries\" : \"Credit Cards: Detect leakage of credit card information|Social Security Number (US): Detect leakage of United States Social Security Numbers|US Passport Number\",\n    \"user\" : \"sec_name@example.com\"\n  }\n}",
+      "expected_custom": {
+        "date": 1754150969000,
+        "ocsf": {
+          "activity_id": 1,
+          "activity_name": "Create",
+          "actor": {
+            "app_name": "Exchange",
+            "user": {
+              "email_addr": "sender_name@example.com",
+              "name": "sender_name@example.com"
+            }
+          },
+          "category_name": "Findings",
+          "category_uid": 2,
+          "class_name": "Data Security Finding",
+          "class_uid": 2006,
+          "data_security": {
+            "data_lifecycle_state": "Data in-Transit",
+            "data_lifecycle_state_id": 2,
+            "detection_system": "Secure Email Gateway",
+            "detection_system_id": 6,
+            "policy": {
+              "uid": "7353686383933915137"
+            }
+          },
+          "finding_info": {
+            "title": "test sensitive 1",
+            "uid": "7353686383933915137"
+          },
+          "is_alert": true,
+          "message": "test sensitive 1",
+          "metadata": {
+            "log_name": "zscalernss-emaildlp",
+            "original_time": "2025-08-02 16:09:29",
+            "product": {
+              "feature": {
+                "name": "emaildlp"
+              },
+              "name": "ZIA",
+              "vendor_name": "Zscaler"
+            },
+            "tenant_uid": "zslronmicrosoft",
+            "version": "1.5.0"
+          },
+          "severity": "Informational",
+          "severity_id": 1,
+          "time": 1754150969000
+        },
+        "sourcetype": "zscalernss-emaildlp",
+        "status": "critical",
+        "usr": {
+          "id": "sec_name@example.com"
+        },
+        "zscaler": {
+          "action": [
+            "Allow",
+            "Block"
+          ],
+          "appname": "Exchange",
+          "company": "casb",
+          "datacenter": "GJ1",
+          "datacentercity": "GJ",
+          "datacentercountry": "IN",
+          "datetime": "2025-08-02 16:09:29",
+          "department": "Admin",
+          "dept": "Engineering",
+          "dlpdicthitcount": [
+            "7",
+            "7",
+            "6"
+          ],
+          "dlpdictionaries": [
+            "Credit Cards: Detect leakage of credit card information",
+            "Social Security Number (US): Detect leakage of United States Social Security Numbers",
+            "US Passport Number"
+          ],
+          "dlpengine": [
+            "Credit-Card-Engine",
+            "The Originlal Burrito",
+            "ccn and ssn",
+            "US PII Alert Only",
+            "Compliance - GLBA",
+            "Compliance - PIPEDA",
+            "Compliance - U.K. PIOCP",
+            "Social Security Number OCR"
+          ],
+          "dlpidentifier": "7353686383933915137",
+          "doctypes": [
+            "Unknown"
+          ],
+          "filenames": [
+            "credit_ssn14Dec.pdf",
+            "test.pdf"
+          ],
+          "filetypes": [
+            "pdf",
+            "text"
+          ],
+          "logtype": "DLP Incident",
+          "mailsenttime": "Wed Apr  3 09:58:51 2024",
+          "md5s": [
+            "8573f6c2a0c9ec7232026c246b5a9f84",
+            "8573f6c2a0c9ec7232026c246b512345"
+          ],
+          "msgid": "<MN6PR20MB64256686FB0324A8F413C70DB73D2@MN6PR20MB6425.namprd20.prod.outlook.com>",
+          "otherrcpts": "name@externalcompany.com",
+          "recordid": "7353686396818817024",
+          "rulelabel": [
+            "DLP_Rule_1",
+            "DLP_Rule_2"
+          ],
+          "rulename": "",
+          "scantime": "3731",
+          "sender": "sender_name@example.com",
+          "severity": [
+            "Info Severity",
+            "High Severity"
+          ],
+          "sizes": [
+            "20858"
+          ],
+          "subject": "test sensitive 1",
+          "tenant": "zslronmicrosoft",
+          "triggered_recipients": [
+            "name@zscaler.com",
+            "name@gmail.com",
+            "admin@company.com",
+            "name@company.com"
+          ],
+          "triggered_recipients_domains": [
+            "company.com",
+            "company.com"
+          ],
+          "user": "sec_name@example.com"
+        }
+      },
+      "expected_message": "{\n  \"sourcetype\" : \"zscalernss-emaildlp\",\n  \"event\" : {\n    \"rulelabel\" : \"DLP_Rule_1|DLP_Rule_2\",\n    \"md5s\" : \"8573f6c2a0c9ec7232026c246b5a9f84|8573f6c2a0c9ec7232026c246b512345\",\n    \"subject\" : \"test sensitive 1\",\n    \"filetypes\" : \"pdf|text\",\n    \"rulename\" : \"\",\n    \"triggered_recipients\" : \"name@zscaler.com|name@gmail.com|admin@company.com|name@company.com\",\n    \"dlpdicthitcount\" : \"7|7|6\",\n    \"mailsenttime\" : \"Wed Apr  3 09:58:51 2024\",\n    \"datacentercity\" : \"GJ\",\n    \"logtype\" : \"DLP Incident\",\n    \"datetime\" : \"2025-08-02 16:09:29\",\n    \"sizes\" : \"20858\",\n    \"appname\" : \"Exchange\",\n    \"doctypes\" : \"Unknown\",\n    \"filenames\" : \"credit_ssn14Dec.pdf|test.pdf\",\n    \"action\" : \"Allow|Block\",\n    \"triggered_recipients_domains\" : \"company.com|company.com\",\n    \"company\" : \"casb\",\n    \"department\" : \"Admin\",\n    \"tenant\" : \"zslronmicrosoft\",\n    \"severity\" : \"Info Severity|High Severity\",\n    \"dlpengine\" : \"Credit-Card-Engine|The Originlal Burrito|ccn and ssn|US PII Alert Only|Compliance - GLBA|Compliance - PIPEDA|Compliance - U.K. PIOCP|Social Security Number OCR\",\n    \"dlpidentifier\" : \"7353686383933915137\",\n    \"otherrcpts\" : \"name@externalcompany.com\",\n    \"msgid\" : \"<MN6PR20MB64256686FB0324A8F413C70DB73D2@MN6PR20MB6425.namprd20.prod.outlook.com>\",\n    \"datacenter\" : \"GJ1\",\n    \"dept\" : \"Engineering\",\n    \"scantime\" : \"3731\",\n    \"recordid\" : \"7353686396818817024\",\n    \"sender\" : \"sender_name@example.com\",\n    \"datacentercountry\" : \"IN\",\n    \"dlpdictionaries\" : \"Credit Cards: Detect leakage of credit card information|Social Security Number (US): Detect leakage of United States Social Security Numbers|US Passport Number\",\n    \"user\" : \"sec_name@example.com\"\n  }\n}",
+      "expected_status": "critical",
+      "expected_service": "zscalernss-emaildlp",
+      "expected_timestamp": 1754150969000,
+      "expected_tags": [
+        "source:LOGS_SOURCE"
+      ]
+    },
+    {
+      "sample": "{\n  \"sourcetype\" : \"zscalernss-casb\",\n  \"event\" : {\n    \"rulelabel\" : \"DLP-Rule-1\",\n    \"filescantimems\" : \"688\",\n    \"collabscope\" : \"External Collaborators - Edit|Internal Collaborators - Edit\",\n    \"fullurl\" : \"Unknown URL\",\n    \"lastmodtime\" : \"Wed Dec  1 02:59:12 2021\",\n    \"internal_recptnames\" : \"john@gmail.com|doe@yahoo.com\",\n    \"filemd5\" : \"3ce0e6d87e586b7e898b624e4a7cf4ef\",\n    \"dlpdictcount\" : \"4|5|1|2\",\n    \"filesize\" : \"125754\",\n    \"login\" : \"john.smith@example.com\",\n    \"filetypename\" : \"png\",\n    \"external_collabnames\" : \"jane@yahoo.com|roe@gmail.com\",\n    \"dlpenginenames\" : \"HIPAA|PCI|Social Security Numbers\",\n    \"upload_doctypename\" : \"Corporate Finance\",\n    \"internal_collabnames\" : \"john@gmail.com|doe@gmail.com\",\n    \"datetime\" : \"2025-08-02 16:09:29\",\n    \"datacentercity\" : \"Ch\",\n    \"hostname\" : \"Unknown Host\",\n    \"subtype\" : \"collaboration\",\n    \"extownername\" : \"jane@yahoo.com\",\n    \"company\" : \"Zscaler\",\n    \"epochlastmodtime\" : \"1638327552\",\n    \"extcollab_groups\" : \"priyanshu external internal|Priyanshu Nested Group Lev98\",\n    \"department\" : \"Default Department\",\n    \"tenant\" : \"data_googledrive\",\n    \"policy\" : \"Make internal sharing read only\",\n    \"fileid\" : \"1Ratg6eYQTIwi6ejuR-UFzW_eE0fxgJPC\",\n    \"severity\" : \"High Severity\",\n    \"channel_name\" : \"demo-ops\",\n    \"malware\" : \"Worm\",\n    \"intcollab_groups\" : \"priyanshu internal|priyanshu external|priyanshu different owner-member|priyanshu internal duplicate|priyanshu non user\",\n    \"dlpdictnames\" : \"Credit Cards|Gambling|MRN Numbers\",\n    \"dlpidentifier\" : \"0\",\n    \"ruletype\" : \"OfflineCASBDLPCRM\",\n    \"datacenter\" : \"CHI1\",\n    \"malwareclass\" : \"Virus\",\n    \"filesource\" : \"/Test/TP\",\n    \"threatname\" : \"EICAR Test File\",\n    \"applicationname\" : \"GOOGLEDRIVE\",\n    \"external_recptnames\" : \"jane@yahoo.com|roe@gmail.com\",\n    \"recordid\" : \"7535026573787070471\",\n    \"filedownloadtimems\" : \"634\",\n    \"filename\" : \"Test 20-21-09.pdf\",\n    \"suburl\" : \"Thu Jul 24 1\",\n    \"sender\" : \"johndoe@yahoo.com\",\n    \"datacentercountry\" : \"US\"\n  }\n}",
+      "expected_custom": {
+        "date": 1754150969000,
+        "ocsf": {
+          "activity_id": 1,
+          "activity_name": "Create",
+          "actor": {
+            "user": {
+              "email_addr": "john.smith@example.com",
+              "name": "john.smith@example.com"
+            }
+          },
+          "category_name": "Findings",
+          "category_uid": 2,
+          "class_name": "Data Security Finding",
+          "class_uid": 2006,
+          "data_security": {
+            "data_lifecycle_state": "Data at-Rest",
+            "data_lifecycle_state_id": 1,
+            "detection_pattern": "Credit Cards|Gambling|MRN Numbers",
+            "detection_system": "Cloud Access Security Broker",
+            "detection_system_id": 8,
+            "policy": {
+              "name": "Make internal sharing read only",
+              "uid": "0"
+            }
+          },
+          "dst_endpoint": {
+            "name": "GOOGLEDRIVE"
+          },
+          "file": {
+            "hashes": [
+              {
+                "algorithm": "MD5",
+                "algorithm_id": 1,
+                "value": "3ce0e6d87e586b7e898b624e4a7cf4ef"
+              }
+            ],
+            "name": "Test 20-21-09.pdf",
+            "owner": {
+              "name": "jane@yahoo.com"
+            },
+            "size": 125754,
+            "type": "Regular File",
+            "type_id": 1
+          },
+          "finding_info": {
+            "analytic": {
+              "name": "DLP-Rule-1",
+              "type": "Rule",
+              "type_id": 1
+            },
+            "title": "DLP-Rule-1",
+            "uid": "7535026573787070471"
+          },
+          "is_alert": true,
+          "metadata": {
+            "event_code": "DLP-Rule-1",
+            "log_name": "zscalernss-casb",
+            "original_time": "2025-08-02 16:09:29",
+            "product": {
+              "feature": {
+                "name": "casb"
+              },
+              "name": "ZIA",
+              "vendor_name": "Zscaler"
+            },
+            "tenant_uid": "data_googledrive",
+            "version": "1.5.0"
+          },
+          "severity": "High",
+          "severity_id": 4,
+          "time": 1754150969000
+        },
+        "sourcetype": "zscalernss-casb",
+        "status": "critical",
+        "usr": {
+          "id": "john.smith@example.com"
+        },
+        "zscaler": {
+          "applicationname": "GOOGLEDRIVE",
+          "channel_name": "demo-ops",
+          "collabscope": "External Collaborators - Edit|Internal Collaborators - Edit",
+          "company": "Zscaler",
+          "datacenter": "CHI1",
+          "datacentercity": "Ch",
+          "datacentercountry": "US",
+          "datetime": "2025-08-02 16:09:29",
+          "department": "Default Department",
+          "dlpdictcount": "4|5|1|2",
+          "dlpdictnames": "Credit Cards|Gambling|MRN Numbers",
+          "dlpenginenames": "HIPAA|PCI|Social Security Numbers",
+          "dlpidentifier": "0",
+          "epochlastmodtime": "1638327552",
+          "extcollab_groups": [
+            "priyanshu external internal",
+            "Priyanshu Nested Group Lev98"
+          ],
+          "external_collabnames": [
+            "jane@yahoo.com",
+            "roe@gmail.com"
+          ],
+          "external_recptnames": [
+            "jane@yahoo.com",
+            "roe@gmail.com"
+          ],
+          "extownername": "jane@yahoo.com",
+          "filedownloadtimems": "634",
+          "fileid": "1Ratg6eYQTIwi6ejuR-UFzW_eE0fxgJPC",
+          "filemd5": "3ce0e6d87e586b7e898b624e4a7cf4ef",
+          "filename": "Test 20-21-09.pdf",
+          "filescantimems": "688",
+          "filesize": "125754",
+          "filesource": "/Test/TP",
+          "filetypename": "png",
+          "fullurl": "Unknown URL",
+          "hostname": "Unknown Host",
+          "intcollab_groups": [
+            "priyanshu internal",
+            "priyanshu external",
+            "priyanshu different owner-member",
+            "priyanshu internal duplicate",
+            "priyanshu non user"
+          ],
+          "internal_collabnames": [
+            "john@gmail.com",
+            "doe@gmail.com"
+          ],
+          "internal_recptnames": [
+            "john@gmail.com",
+            "doe@yahoo.com"
+          ],
+          "lastmodtime": "Wed Dec  1 02:59:12 2021",
+          "login": "john.smith@example.com",
+          "malware": "Worm",
+          "malwareclass": "Virus",
+          "policy": "Make internal sharing read only",
+          "recordid": "7535026573787070471",
+          "rulelabel": "DLP-Rule-1",
+          "ruletype": "OfflineCASBDLPCRM",
+          "sender": "johndoe@yahoo.com",
+          "severity": "High Severity",
+          "subtype": "collaboration",
+          "suburl": "Thu Jul 24 1",
+          "tenant": "data_googledrive",
+          "threatname": "EICAR Test File",
+          "upload_doctypename": "Corporate Finance"
+        }
+      },
+      "expected_message": "{\n  \"sourcetype\" : \"zscalernss-casb\",\n  \"event\" : {\n    \"rulelabel\" : \"DLP-Rule-1\",\n    \"filescantimems\" : \"688\",\n    \"collabscope\" : \"External Collaborators - Edit|Internal Collaborators - Edit\",\n    \"fullurl\" : \"Unknown URL\",\n    \"lastmodtime\" : \"Wed Dec  1 02:59:12 2021\",\n    \"internal_recptnames\" : \"john@gmail.com|doe@yahoo.com\",\n    \"filemd5\" : \"3ce0e6d87e586b7e898b624e4a7cf4ef\",\n    \"dlpdictcount\" : \"4|5|1|2\",\n    \"filesize\" : \"125754\",\n    \"login\" : \"john.smith@example.com\",\n    \"filetypename\" : \"png\",\n    \"external_collabnames\" : \"jane@yahoo.com|roe@gmail.com\",\n    \"dlpenginenames\" : \"HIPAA|PCI|Social Security Numbers\",\n    \"upload_doctypename\" : \"Corporate Finance\",\n    \"internal_collabnames\" : \"john@gmail.com|doe@gmail.com\",\n    \"datetime\" : \"2025-08-02 16:09:29\",\n    \"datacentercity\" : \"Ch\",\n    \"hostname\" : \"Unknown Host\",\n    \"subtype\" : \"collaboration\",\n    \"extownername\" : \"jane@yahoo.com\",\n    \"company\" : \"Zscaler\",\n    \"epochlastmodtime\" : \"1638327552\",\n    \"extcollab_groups\" : \"priyanshu external internal|Priyanshu Nested Group Lev98\",\n    \"department\" : \"Default Department\",\n    \"tenant\" : \"data_googledrive\",\n    \"policy\" : \"Make internal sharing read only\",\n    \"fileid\" : \"1Ratg6eYQTIwi6ejuR-UFzW_eE0fxgJPC\",\n    \"severity\" : \"High Severity\",\n    \"channel_name\" : \"demo-ops\",\n    \"malware\" : \"Worm\",\n    \"intcollab_groups\" : \"priyanshu internal|priyanshu external|priyanshu different owner-member|priyanshu internal duplicate|priyanshu non user\",\n    \"dlpdictnames\" : \"Credit Cards|Gambling|MRN Numbers\",\n    \"dlpidentifier\" : \"0\",\n    \"ruletype\" : \"OfflineCASBDLPCRM\",\n    \"datacenter\" : \"CHI1\",\n    \"malwareclass\" : \"Virus\",\n    \"filesource\" : \"/Test/TP\",\n    \"threatname\" : \"EICAR Test File\",\n    \"applicationname\" : \"GOOGLEDRIVE\",\n    \"external_recptnames\" : \"jane@yahoo.com|roe@gmail.com\",\n    \"recordid\" : \"7535026573787070471\",\n    \"filedownloadtimems\" : \"634\",\n    \"filename\" : \"Test 20-21-09.pdf\",\n    \"suburl\" : \"Thu Jul 24 1\",\n    \"sender\" : \"johndoe@yahoo.com\",\n    \"datacentercountry\" : \"US\"\n  }\n}",
+      "expected_status": "critical",
+      "expected_service": "zscalernss-casb",
+      "expected_timestamp": 1754150969000,
+      "expected_tags": [
+        "source:LOGS_SOURCE"
+      ]
+    },
+    {
+      "sample": "{\n  \"sourcetype\" : \"zscalernss-audit\",\n  \"event\" : {\n    \"postaction\" : {\n      \"status\" : \"signed_in\"\n    },\n    \"preaction\" : {\n      \"status\" : \"signed_out\"\n    },\n    \"resource\" : \"None\",\n    \"interface\" : \"UI\",\n    \"auditlogtype\" : \"ZIA\",\n    \"recordid\" : \"7001234567890000001\",\n    \"result\" : \"SUCCESS\",\n    \"datetime\" : \"Thu Feb 12 06:55:48 2026\",\n    \"clientip\" : \"10.10.10.10\",\n    \"adminid\" : \"admin@example.com\",\n    \"action\" : \"SIGN_IN\",\n    \"category\" : \"LOGIN\",\n    \"subcategory\" : \"ADMIN_LOGIN\",\n    \"errorcode\" : \"None\"\n  }\n}",
+      "expected_custom": {
+        "date": 1770879348000,
+        "evt": {
+          "outcome": "SUCCESS"
+        },
+        "network": {
+          "client": {
+            "geoip": {},
+            "ip": "10.10.10.10"
+          }
+        },
+        "ocsf": {
+          "activity_id": 1,
+          "activity_name": "Logon",
+          "actor": {
+            "user": {
+              "email_addr": "admin@example.com",
+              "name": "admin@example.com"
+            }
+          },
+          "category_name": "Identity & Access Management",
+          "category_uid": 3,
+          "class_name": "Authentication",
+          "class_uid": 3002,
+          "is_remote": true,
+          "metadata": {
+            "log_name": "zscalernss-audit",
+            "original_time": "Thu Feb 12 06:55:48 2026",
+            "product": {
+              "feature": {
+                "name": "audit"
+              },
+              "name": "ZIA",
+              "vendor_name": "Zscaler"
+            },
+            "uid": "7001234567890000001",
+            "version": "1.5.0"
+          },
+          "service": {
+            "name": "None"
+          },
+          "severity": "Informational",
+          "severity_id": 1,
+          "src_endpoint": {
+            "ip": "10.10.10.10"
+          },
+          "status": "Success",
+          "status_code": "None",
+          "status_detail": "None",
+          "status_id": 1,
+          "time": 1770879348000,
+          "user": {
+            "email_addr": "admin@example.com",
+            "name": "admin@example.com"
+          }
+        },
+        "sourcetype": "zscalernss-audit",
+        "zscaler": {
+          "action": "SIGN_IN",
+          "adminid": "admin@example.com",
+          "auditlogtype": "ZIA",
+          "category": "LOGIN",
+          "clientip": "10.10.10.10",
+          "datetime": "Thu Feb 12 06:55:48 2026",
+          "errorcode": "None",
+          "interface": "UI",
+          "postaction": {
+            "status": "signed_in"
+          },
+          "preaction": {
+            "status": "signed_out"
+          },
+          "recordid": "7001234567890000001",
+          "resource": "None",
+          "result": "SUCCESS",
+          "subcategory": "ADMIN_LOGIN"
+        }
+      },
+      "expected_message": "{\n  \"sourcetype\" : \"zscalernss-audit\",\n  \"event\" : {\n    \"postaction\" : {\n      \"status\" : \"signed_in\"\n    },\n    \"preaction\" : {\n      \"status\" : \"signed_out\"\n    },\n    \"resource\" : \"None\",\n    \"interface\" : \"UI\",\n    \"auditlogtype\" : \"ZIA\",\n    \"recordid\" : \"7001234567890000001\",\n    \"result\" : \"SUCCESS\",\n    \"datetime\" : \"Thu Feb 12 06:55:48 2026\",\n    \"clientip\" : \"10.10.10.10\",\n    \"adminid\" : \"admin@example.com\",\n    \"action\" : \"SIGN_IN\",\n    \"category\" : \"LOGIN\",\n    \"subcategory\" : \"ADMIN_LOGIN\",\n    \"errorcode\" : \"None\"\n  }\n}",
+      "expected_status": null,
+      "expected_service": "zscalernss-audit",
+      "expected_timestamp": 1770879348000,
+      "expected_tags": [
+        "source:LOGS_SOURCE"
+      ]
+    },
+    {
+      "sample": "{\n  \"sourcetype\" : \"zscalernss-audit\",\n  \"event\" : {\n    \"postaction\" : {\n      \"name\" : \"John Doe\",\n      \"groups\" : [ \"Employees\", \"Marketing\" ],\n      \"department\" : \"Marketing\",\n      \"email\" : \"jdoe@example.com\"\n    },\n    \"preaction\" : {\n      \"name\" : \"John Doe\",\n      \"groups\" : [ \"Employees\" ],\n      \"department\" : \"Sales\",\n      \"email\" : \"jdoe@example.com\"\n    },\n    \"resource\" : \"jdoe@example.com\",\n    \"interface\" : \"UI\",\n    \"auditlogtype\" : \"ZIA\",\n    \"recordid\" : \"7001234567890000002\",\n    \"result\" : \"SUCCESS\",\n    \"datetime\" : \"Thu Feb 12 07:10:22 2026\",\n    \"clientip\" : \"10.10.10.10\",\n    \"adminid\" : \"admin@example.com\",\n    \"action\" : \"UPDATE\",\n    \"category\" : \"USER_MANAGEMENT\",\n    \"subcategory\" : \"USERS\",\n    \"errorcode\" : \"None\"\n  }\n}",
+      "expected_custom": {
+        "date": 1770880222000,
+        "evt": {
+          "outcome": "SUCCESS"
+        },
+        "network": {
+          "client": {
+            "geoip": {},
+            "ip": "10.10.10.10"
+          }
+        },
+        "ocsf": {
+          "activity_id": 99,
+          "activity_name": "UPDATE",
+          "actor": {
+            "user": {
+              "email_addr": "admin@example.com",
+              "name": "admin@example.com"
+            }
+          },
+          "category_name": "Identity & Access Management",
+          "category_uid": 3,
+          "class_name": "Account Change",
+          "class_uid": 3001,
+          "metadata": {
+            "log_name": "zscalernss-audit",
+            "original_time": "Thu Feb 12 07:10:22 2026",
+            "product": {
+              "feature": {
+                "name": "audit"
+              },
+              "name": "ZIA",
+              "vendor_name": "Zscaler"
+            },
+            "uid": "7001234567890000002",
+            "version": "1.5.0"
+          },
+          "severity": "Informational",
+          "severity_id": 1,
+          "src_endpoint": {
+            "ip": "10.10.10.10"
+          },
+          "status": "Success",
+          "status_code": "None",
+          "status_detail": "None",
+          "status_id": 1,
+          "time": 1770880222000,
+          "user": {
+            "email_addr": "jdoe@example.com",
+            "name": "John Doe"
+          }
+        },
+        "sourcetype": "zscalernss-audit",
+        "zscaler": {
+          "action": "UPDATE",
+          "adminid": "admin@example.com",
+          "auditlogtype": "ZIA",
+          "category": "USER_MANAGEMENT",
+          "clientip": "10.10.10.10",
+          "datetime": "Thu Feb 12 07:10:22 2026",
+          "errorcode": "None",
+          "interface": "UI",
+          "postaction": {
+            "department": "Marketing",
+            "email": "jdoe@example.com",
+            "groups": [
+              "Employees",
+              "Marketing"
+            ],
+            "name": "John Doe"
+          },
+          "preaction": {
+            "department": "Sales",
+            "email": "jdoe@example.com",
+            "groups": [
+              "Employees"
+            ],
+            "name": "John Doe"
+          },
+          "recordid": "7001234567890000002",
+          "resource": "jdoe@example.com",
+          "result": "SUCCESS",
+          "subcategory": "USERS"
+        }
+      },
+      "expected_message": "{\n  \"sourcetype\" : \"zscalernss-audit\",\n  \"event\" : {\n    \"postaction\" : {\n      \"name\" : \"John Doe\",\n      \"groups\" : [ \"Employees\", \"Marketing\" ],\n      \"department\" : \"Marketing\",\n      \"email\" : \"jdoe@example.com\"\n    },\n    \"preaction\" : {\n      \"name\" : \"John Doe\",\n      \"groups\" : [ \"Employees\" ],\n      \"department\" : \"Sales\",\n      \"email\" : \"jdoe@example.com\"\n    },\n    \"resource\" : \"jdoe@example.com\",\n    \"interface\" : \"UI\",\n    \"auditlogtype\" : \"ZIA\",\n    \"recordid\" : \"7001234567890000002\",\n    \"result\" : \"SUCCESS\",\n    \"datetime\" : \"Thu Feb 12 07:10:22 2026\",\n    \"clientip\" : \"10.10.10.10\",\n    \"adminid\" : \"admin@example.com\",\n    \"action\" : \"UPDATE\",\n    \"category\" : \"USER_MANAGEMENT\",\n    \"subcategory\" : \"USERS\",\n    \"errorcode\" : \"None\"\n  }\n}",
+      "expected_status": null,
+      "expected_service": "zscalernss-audit",
+      "expected_timestamp": 1770880222000,
+      "expected_tags": [
+        "source:LOGS_SOURCE"
+      ]
+    }
+  ]
+}

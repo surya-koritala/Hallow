@@ -345,7 +345,13 @@ impl ColdAlertStore {
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
             let mut next = guard.clone();
             if let Some(existing) = next.iter_mut().find(|r| r.id == candidate.id) {
-                if candidate.notify_token.is_empty() {
+                if candidate.notify_token.is_empty() && !existing.notify_token.is_empty() {
+                    if candidate.notify_url != existing.notify_url {
+                        return Err(
+                            "enter the token again, because the address of the alert changed"
+                                .to_owned(),
+                        );
+                    }
                     candidate.notify_token.clone_from(&existing.notify_token);
                 }
                 candidate.last_run_ms = existing.last_run_ms;
@@ -1314,11 +1320,14 @@ mod tests {
                 "condition_op": "gt",
                 "threshold": 10,
                 "notify_kind": "webhook",
-                "notify_url": "https://hooks.internal/alerts-v2",
+                "notify_url": "https://hooks.internal/alerts",
                 "notify_token": ""
             }}"#,
             created.id
         );
+        // The token does not go to another address unless it is entered again.
+        let moved = store.upsert_from_json(&update_payload.replace("/alerts", "/other"));
+        assert!(moved.unwrap_err().contains("enter the token again"));
         let (updated, update_json) = store.upsert_from_json(&update_payload).unwrap();
         assert_eq!(updated.id, created.id);
         assert_eq!(updated.name, "High Error Burst v2");

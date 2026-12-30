@@ -1,0 +1,41 @@
+{
+  "id": "quarkus",
+  "upstream_repo": "DataDog/integrations-core",
+  "upstream_commit": "2627b93a14969f0006156d0c58514ed9950f6bb8",
+  "upstream_path": "quarkus/assets/logs/quarkus_tests.yaml",
+  "license": "BSD-3-Clause",
+  "tests": [
+    {
+      "sample": "2024-12-12 12:57:36,184 INFO  [io.quarkus] (Quarkus Main Thread) code-with-quarkus 1.0.0-SNAPSHOT on JVM (powered by Quarkus 3.17.4) started in 0.378s. Listening on: http://localhost:8080",
+      "expected_custom": {
+        "level": "INFO",
+        "logger": "io.quarkus",
+        "thread": "Quarkus Main Thread",
+        "timestamp": 1734008256184
+      },
+      "expected_message": "code-with-quarkus 1.0.0-SNAPSHOT on JVM (powered by Quarkus 3.17.4) started in 0.378s. Listening on: http://localhost:8080",
+      "expected_status": "info",
+      "expected_service": null,
+      "expected_timestamp": 1734008256184,
+      "expected_tags": [
+        "source:LOGS_SOURCE"
+      ]
+    },
+    {
+      "sample": "2024-12-13 11:05:38,618 ERROR  [org.acm.GreetingResource] (executor-thread-1) Custom log message",
+      "expected_custom": {
+        "level": "ERROR",
+        "logger": "org.acm.GreetingResource",
+        "thread": "executor-thread-1",
+        "timestamp": 1734087938618
+      },
+      "expected_message": "Custom log message",
+      "expected_status": "error",
+      "expected_service": null,
+      "expected_timestamp": 1734087938618,
+      "expected_tags": [
+        "source:LOGS_SOURCE"
+      ]
+    }
+  ]
+}

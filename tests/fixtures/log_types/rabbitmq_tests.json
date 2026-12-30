@@ -1,0 +1,51 @@
+{
+  "id": "rabbitmq",
+  "upstream_repo": "DataDog/integrations-core",
+  "upstream_commit": "2627b93a14969f0006156d0c58514ed9950f6bb8",
+  "upstream_path": "rabbitmq/assets/logs/rabbitmq_tests.yaml",
+  "license": "BSD-3-Clause",
+  "tests": [
+    {
+      "sample": "=INFO REPORT==== 8-Mar-2018::14:09:27 === closing AMQP connection <0.22578.1180> (62.210.247.209:43887 -> 62.210.129.60:5672",
+      "expected_custom": {
+        "status": "INFO",
+        "timestamp": 1520518167000
+      },
+      "expected_message": "closing AMQP connection <0.22578.1180> (62.210.247.209:43887 -> 62.210.129.60:5672",
+      "expected_status": "info",
+      "expected_service": null,
+      "expected_timestamp": 1520518167000,
+      "expected_tags": [
+        "source:LOGS_SOURCE"
+      ]
+    },
+    {
+      "sample": "2018-11-22 10:44:33.654 [info] <0.620.0> accepting AMQP connection <0.620.0> (127.0.0.1:52771 -> 127.0.0.1:5672)",
+      "expected_custom": {
+        "status": "info",
+        "timestamp": 1542883473654
+      },
+      "expected_message": "<0.620.0> accepting AMQP connection <0.620.0> (127.0.0.1:52771 -> 127.0.0.1:5672)",
+      "expected_status": "info",
+      "expected_service": null,
+      "expected_timestamp": 1542883473654,
+      "expected_tags": [
+        "source:LOGS_SOURCE"
+      ]
+    },
+    {
+      "sample": "2022-04-18 22:52:43.608049+00:00 [warn] <0.130.0> cluster_formation.randomized_startup_delay_range.min and cluster_formation.randomized_startup_delay_range.max are deprecated",
+      "expected_custom": {
+        "status": "warn",
+        "timestamp": 1650322363608
+      },
+      "expected_message": "<0.130.0> cluster_formation.randomized_startup_delay_range.min and cluster_formation.randomized_startup_delay_range.max are deprecated",
+      "expected_status": "warn",
+      "expected_service": null,
+      "expected_timestamp": 1650322363608,
+      "expected_tags": [
+        "source:LOGS_SOURCE"
+      ]
+    }
+  ]
+}

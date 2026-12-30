@@ -86,6 +86,24 @@ ServiceAccount name to use for Hallow worker pods.
 {{- end }}
 
 {{/*
+Secret with the leader's keys: your own, or the one that this chart makes.
+*/}}
+{{- define "hallow.leaderSecret" -}}
+{{- .Values.leader.existingSecret | default (include "hallow.leaderFullname" .) -}}
+{{- end }}
+
+{{/*
+Name of the entry in that Secret that holds the key of the machines.
+*/}}
+{{- define "hallow.machineKeyKey" -}}
+{{- if .Values.leader.existingSecret -}}
+{{- .Values.leader.machineKeyKey | default .Values.leader.adminTokenKey -}}
+{{- else -}}
+machine-key
+{{- end -}}
+{{- end }}
+
+{{/*
 Resolved Fleet Leader URL for worker [control_plane] attachment.
 */}}
 {{- define "hallow.leaderUrl" -}}
@@ -215,11 +233,23 @@ Worker environment variables for optional Fleet Control Plane attachment plus ex
 {{- $secretName = .Values.worker.authTokenSecret -}}
 {{- $authKey = .Values.worker.authTokenKey -}}
 {{- $signingKey = .Values.worker.signingSecretKey -}}
-{{- else if and $cpActive .Values.leader.existingSecret -}}
-{{- $secretName = .Values.leader.existingSecret -}}
-{{- $authKey = .Values.leader.adminTokenKey -}}
+{{- else if or .Values.leader.enabled (and $cpActive .Values.leader.existingSecret) -}}
+{{- $secretName = include "hallow.leaderSecret" . -}}
+{{- $authKey = include "hallow.machineKeyKey" . -}}
 {{- $signingKey = .Values.leader.signingSecretKey -}}
 {{- end -}}
+{{- if eq .Values.worker.mode "daemonset" }}
+- name: NODE_NAME
+  valueFrom:
+    fieldRef:
+      fieldPath: spec.nodeName
+{{- end }}
+{{- if and $cpActive (eq .Values.worker.mode "daemonset") (not .Values.worker.controlPlane.workerId) }}
+- name: HALLOW_WORKER_ID
+  valueFrom:
+    fieldRef:
+      fieldPath: spec.nodeName
+{{- end }}
 {{- if $secretName }}
 {{- if $authKey }}
 - name: HALLOW_LEADER_TOKEN
@@ -242,3 +272,45 @@ Worker environment variables for optional Fleet Control Plane attachment plus ex
 {{- toYaml . | nindent 0 }}
 {{- end }}
 {{- end }}
+
+{{/*
+Where Hallow keeps what has to survive a restart: the disk buffers of the destinations and the logs
+that wait for the archive. The root file system is read-only.
+*/}}
+{{- define "hallow.hasSpool" -}}
+{{- if and .Values.config.coldTap.enabled (.Values.config.coldTap.spool).enabled }}true{{ end -}}
+{{- end -}}
+
+{{- define "hallow.archiveOnNode" -}}
+{{- if and (include "hallow.hasSpool" .) .Values.config.coldTap.spool.hostPath }}true{{ end -}}
+{{- end -}}
+
+{{- define "hallow.stateMounts" -}}
+{{- $own := list -}}
+{{- range .Values.worker.extraVolumeMounts }}{{ $own = append $own (trimSuffix "/" .mountPath) }}{{ end -}}
+{{- if not (has "/var/lib/hallow" $own) }}
+- name: state
+  mountPath: /var/lib/hallow
+{{- end }}
+{{- if include "hallow.archiveOnNode" . }}
+- name: archive-spool
+  mountPath: /var/lib/hallow/archive
+{{- end }}
+{{- end -}}
+
+{{- define "hallow.stateVolumes" -}}
+- name: state
+  {{- with .Values.worker.state.hostPath }}
+  hostPath:
+    path: {{ . | quote }}
+    type: DirectoryOrCreate
+  {{- else }}
+  emptyDir: {}
+  {{- end }}
+{{- if include "hallow.archiveOnNode" . }}
+- name: archive-spool
+  hostPath:
+    path: {{ .Values.config.coldTap.spool.hostPath | quote }}
+    type: DirectoryOrCreate
+{{- end }}
+{{- end -}}

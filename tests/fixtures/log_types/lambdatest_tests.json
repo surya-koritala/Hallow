@@ -1,0 +1,51 @@
+{
+  "id": "lambdatest",
+  "upstream_repo": "DataDog/integrations-extras",
+  "upstream_commit": "567afe854d24e7e1b79396ea1e57af3170fa5645",
+  "upstream_path": "lambdatest/assets/logs/lambdatest_tests.yaml",
+  "license": "BSD-3-Clause",
+  "tests": [
+    {
+      "sample": "{\n  \"test_ended_at\" : \"2022-04-02 06:24:42\",\n  \"product\" : \"Manual App Testing Real Device\",\n  \"test_url\" : \"apps.apple.com\",\n  \"duration_in_secs\" : 505,\n  \"test_env_os\" : \"iOS 12.4\",\n  \"test_env_resolution\" : \"1920x1080\",\n  \"test_started_at\" : \"2022-04-02 06:16:17\",\n  \"test_env_browser\" : \"Safari 12\",\n  \"hostname\" : \"LambdaTest\",\n  \"service\" : \"LambdaTest\",\n  \"tunnel_used\" : 0,\n  \"test_env_device\" : \"iPhone 7 Plus\",\n  \"id\" : \"106749034\",\n  \"test_created_at\" : \"2022-04-02 06:16:16\",\n  \"status\" : \"Manual device test was a success\",\n  \"test_id\" : \"opmg2-uzd6r-5gq2j-14p2w\"\n}",
+      "expected_custom": {
+        "http": {
+          "url": "apps.apple.com",
+          "useragent_details": {
+            "browser": {
+              "family": "Safari 12"
+            },
+            "device": {
+              "family": "iPhone 7 Plus"
+            },
+            "os": {
+              "family": "iOS 12.4"
+            }
+          }
+        },
+        "id": "106749034",
+        "product": "Manual App Testing Real Device",
+        "service": "LambdaTest",
+        "status": "Manual device test was a success",
+        "syslog": {
+          "hostname": "LambdaTest"
+        },
+        "test": {
+          "duration": 505,
+          "tunnel_used": 0
+        },
+        "test_created_at": "2022-04-02 06:16:16",
+        "test_ended_at": "2022-04-02 06:24:42",
+        "test_env_resolution": "1920x1080",
+        "test_id": "opmg2-uzd6r-5gq2j-14p2w",
+        "test_started_at": "2022-04-02 06:16:17"
+      },
+      "expected_message": "{\n  \"test_ended_at\" : \"2022-04-02 06:24:42\",\n  \"product\" : \"Manual App Testing Real Device\",\n  \"test_url\" : \"apps.apple.com\",\n  \"duration_in_secs\" : 505,\n  \"test_env_os\" : \"iOS 12.4\",\n  \"test_env_resolution\" : \"1920x1080\",\n  \"test_started_at\" : \"2022-04-02 06:16:17\",\n  \"test_env_browser\" : \"Safari 12\",\n  \"hostname\" : \"LambdaTest\",\n  \"service\" : \"LambdaTest\",\n  \"tunnel_used\" : 0,\n  \"test_env_device\" : \"iPhone 7 Plus\",\n  \"id\" : \"106749034\",\n  \"test_created_at\" : \"2022-04-02 06:16:16\",\n  \"status\" : \"Manual device test was a success\",\n  \"test_id\" : \"opmg2-uzd6r-5gq2j-14p2w\"\n}",
+      "expected_status": null,
+      "expected_service": "LambdaTest",
+      "expected_timestamp": null,
+      "expected_tags": [
+        "source:LOGS_SOURCE"
+      ]
+    }
+  ]
+}

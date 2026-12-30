@@ -56,20 +56,26 @@ spec:
             - --config
             - /etc/hallow-leader/leader.toml
             {{- end }}
-            {{- if and .Values.leader.existingSecret .Values.leader.signingSecretKey }}
-            - --signing-secret
-            - "$(HALLOW_BUNDLE_SIGNING_SECRET)"
-            {{- end }}
-            {{- if and .Values.leader.existingSecret .Values.leader.adminTokenKey }}
-            - --admin-token
-            - "$(HALLOW_LEADER_ADMIN_TOKEN)"
-            {{- end }}
           ports:
             - name: http
               containerPort: {{ .Values.leader.service.port }}
               protocol: TCP
-          {{- if or .Values.leader.ha.enabled (and .Values.leader.existingSecret (or .Values.leader.signingSecretKey .Values.leader.adminTokenKey)) .Values.leader.extraEnv }}
+          {{- $own := .Values.leader.existingSecret }}
+          {{- $keys := dict
+                "HALLOW_BUNDLE_SIGNING_SECRET" .Values.leader.signingSecretKey
+                "HALLOW_LEADER_ADMIN_TOKEN" .Values.leader.adminTokenKey
+                "HALLOW_MACHINE_KEY" (ternary .Values.leader.machineKeyKey "machine-key" (not (empty $own)))
+                "HALLOW_ADMIN_PASSWORD" (ternary .Values.leader.adminPasswordKey "admin-password" (not (empty $own))) }}
           env:
+            {{- range $env, $key := $keys }}
+            {{- if $key }}
+            - name: {{ $env }}
+              valueFrom:
+                secretKeyRef:
+                  name: {{ include "hallow.leaderSecret" $ | quote }}
+                  key: {{ $key | quote }}
+            {{- end }}
+            {{- end }}
             {{- if .Values.leader.ha.enabled }}
             - name: POD_NAME
               valueFrom:
@@ -80,24 +86,9 @@ spec:
             - name: HALLOW_HA_ADVERTISE_URL
               value: "{{ ternary "https" "http" .Values.leader.tls.enabled }}://$(POD_NAME).{{ include "hallow.leaderFullname" . }}-headless:{{ .Values.leader.service.port }}"
             {{- end }}
-            {{- if and .Values.leader.existingSecret .Values.leader.signingSecretKey }}
-            - name: HALLOW_BUNDLE_SIGNING_SECRET
-              valueFrom:
-                secretKeyRef:
-                  name: {{ .Values.leader.existingSecret | quote }}
-                  key: {{ .Values.leader.signingSecretKey | quote }}
-            {{- end }}
-            {{- if and .Values.leader.existingSecret .Values.leader.adminTokenKey }}
-            - name: HALLOW_LEADER_ADMIN_TOKEN
-              valueFrom:
-                secretKeyRef:
-                  name: {{ .Values.leader.existingSecret | quote }}
-                  key: {{ .Values.leader.adminTokenKey | quote }}
-            {{- end }}
             {{- with .Values.leader.extraEnv }}
             {{- toYaml . | nindent 12 }}
             {{- end }}
-          {{- end }}
           livenessProbe:
             httpGet:
               path: /healthz

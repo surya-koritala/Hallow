@@ -7,7 +7,7 @@ use crate::sources::{mini_json, resolve_secret};
 use crate::tls::{HallowHttpClient, build_http_client};
 use bytes::Bytes;
 use http::header::{AUTHORIZATION, CONTENT_TYPE};
-use http::{Method, Request};
+use http::{Method, Request, StatusCode};
 use http_body_util::{BodyExt, Full};
 use ring::{digest, hmac};
 use serde::Deserialize;
@@ -16,20 +16,31 @@ use std::fmt::Write as _;
 use std::fs;
 use std::path::Path;
 use std::sync::{Arc, Mutex};
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 pub(crate) const MAX_SECRET_FILE_BYTES: usize = 64 * 1024;
 
-/// Configuration for external secret backends (`Vault`, AWS `Secrets Manager`,
-/// AWS `KMS`, and Kubernetes Secrets).
+/// `[secrets]`: where references such as `vault://secret/data/app#password` are read.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct SecretsConfig {
-    /// `HashiCorp` Vault address (e.g. `https://vault.internal:8200`).
+    /// Address of Vault or `OpenBao`, such as `https://vault.internal:8200`. Empty = `VAULT_ADDR`.
     pub vault_addr: String,
-    /// `HashiCorp` Vault token (prefer `vault_token_env`).
+    /// Empty = `VAULT_NAMESPACE`.
+    pub vault_namespace: String,
+    /// A fixed token. Better are a file or a role. Without any of them `VAULT_TOKEN` counts.
     pub vault_token: String,
     pub vault_token_env: String,
+    /// File with a token that something else keeps fresh, such as the Vault agent.
+    pub vault_token_path: String,
+    /// Sign in with the Kubernetes service account of this pod, as this role.
+    pub vault_role: String,
+    /// Sign in with an app role.
+    pub vault_role_id: String,
+    pub vault_secret_id: String,
+    pub vault_secret_id_env: String,
+    /// Where the role is set up in Vault. Empty = `kubernetes` or `approle`.
+    pub vault_auth_mount: String,
     /// AWS region for `aws-sm://` and `aws-kms://` `SigV4` signing (e.g. `us-east-1`).
     pub aws_region: String,
     /// Optional custom AWS Secrets Manager endpoint override (for local testing / VPC endpoints).
@@ -95,6 +106,8 @@ pub struct SecretsResolver {
     cfg: SecretsConfig,
     client: HallowHttpClient,
     redactor: Arc<SecretRedactor>,
+    /// Token from signing in to Vault with a role, and when to sign in again.
+    vault_login: tokio::sync::Mutex<Option<(String, Instant)>>,
 }
 
 impl SecretsResolver {
@@ -109,6 +122,7 @@ impl SecretsResolver {
             cfg,
             client,
             redactor: Arc::new(SecretRedactor::default()),
+            vault_login: tokio::sync::Mutex::new(None),
         })
     }
 
@@ -130,19 +144,7 @@ impl SecretsResolver {
             }
             std::env::var(key).map_err(|_| format!("environment variable '{key}' is not set"))?
         } else if let Some(path_str) = s.strip_prefix("file://") {
-            let path = Path::new(path_str);
-            let bytes = fs::read(path)
-                .map_err(|e| format!("failed reading secret file '{}': {e}", path.display()))?;
-            if bytes.len() > MAX_SECRET_FILE_BYTES {
-                return Err(format!(
-                    "secret file '{}' exceeds 64KiB limit",
-                    path.display()
-                ));
-            }
-            String::from_utf8(bytes)
-                .map_err(|_| format!("secret file '{}' is not valid UTF-8", path.display()))?
-                .trim()
-                .to_owned()
+            read_small_file(path_str)?
         } else if let Some(vault_spec) = s.strip_prefix("vault://") {
             self.resolve_vault(vault_spec).await?
         } else if let Some(aws_spec) = s.strip_prefix("aws-sm://") {
@@ -159,37 +161,145 @@ impl SecretsResolver {
     }
 
     async fn resolve_vault(&self, spec: &str) -> Result<String, String> {
-        let base = self.cfg.vault_addr.trim().trim_end_matches('/');
+        let (path, key) = spec
+            .split_once('#')
+            .ok_or_else(|| "vault:// URI must have format vault://path#key".to_owned())?;
+        let path = path.trim_start_matches('/');
+        let token = self.vault_token().await?;
+        let mut answer = self.ask_vault(path, Some(&token), None).await?;
+        if answer.0 == StatusCode::FORBIDDEN && self.vault_login.lock().await.take().is_some() {
+            // Someone ended this sign-in early.
+            let token = self.vault_token().await?;
+            answer = self.ask_vault(path, Some(&token), None).await?;
+        }
+        if !answer.0.is_success() {
+            return Err(format!("Vault returned {}", why_not(&answer)));
+        }
+        extract_vault_key(&answer.1, key.trim())
+            .ok_or_else(|| format!("key '{key}' not found in Vault response"))
+    }
+
+    /// The token for Vault: a fixed one, one from a file, or one from signing in with a role.
+    async fn vault_token(&self) -> Result<String, String> {
+        let cfg = &self.cfg;
+        if let Some(token) = resolve_secret(&cfg.vault_token_env, &cfg.vault_token) {
+            return Ok(token);
+        }
+        if !cfg.vault_token_path.is_empty() {
+            return read_small_file(&cfg.vault_token_path);
+        }
+        let mut login = self.vault_login.lock().await;
+        if let Some((ref token, until)) = *login
+            && Instant::now() < until
+        {
+            return Ok(token.clone());
+        }
+        let (mount, names) = if !cfg.vault_role_id.is_empty() {
+            let secret = resolve_secret(&cfg.vault_secret_id_env, &cfg.vault_secret_id)
+                .ok_or("vault_role_id needs vault_secret_id or vault_secret_id_env")?;
+            let role = cfg.vault_role_id.clone();
+            ("approle", [("role_id", role), ("secret_id", secret)])
+        } else if !cfg.vault_role.is_empty() {
+            let own = read_small_file(self.pod_token_path())?;
+            let role = cfg.vault_role.clone();
+            ("kubernetes", [("role", role), ("jwt", own)])
+        } else {
+            return std::env::var("VAULT_TOKEN").map_err(|_| {
+                "[secrets] needs vault_token_env, vault_token_path, vault_role or vault_role_id"
+                    .to_owned()
+            });
+        };
+        let mount = match cfg.vault_auth_mount.trim_matches('/') {
+            "" => mount,
+            other => other,
+        };
+        let mut body = String::from("{");
+        for (name, value) in names {
+            if body.len() > 1 {
+                body.push(',');
+            }
+            push_json_str(&mut body, name);
+            body.push(':');
+            push_json_str(&mut body, &value);
+        }
+        body.push('}');
+        let path = format!("auth/{mount}/login");
+        let answer = self.ask_vault(&path, None, Some(body)).await?;
+        if !answer.0.is_success() {
+            return Err(format!("Vault refused the sign-in: {}", why_not(&answer)));
+        }
+        let (_, answer) = answer;
+        let (mut token, mut secs) = (String::new(), 0_u64);
+        let _ = mini_json::for_each_object_field(&answer, |k, v| {
+            if k == "auth" {
+                let _ = mini_json::for_each_object_field(v, |k, v| match k {
+                    "client_token" => token = mini_json::value_as_string(v),
+                    "lease_duration" => secs = mini_json::value_as_string(v).parse().unwrap_or(0),
+                    _ => {}
+                });
+            }
+        });
+        if token.is_empty() {
+            return Err("Vault sent no token for this sign-in".to_owned());
+        }
+        // (0 = it never ends)
+        let good_for = if secs == 0 { 86_400 } else { secs * 2 / 3 };
+        *login = Some((
+            token.clone(),
+            Instant::now() + Duration::from_secs(good_for),
+        ));
+        Ok(token)
+    }
+
+    async fn ask_vault(
+        &self,
+        path: &str,
+        token: Option<&str>,
+        body: Option<String>,
+    ) -> Result<(StatusCode, Bytes), String> {
+        let from_env = |set: &str, name: &str| match set.trim() {
+            "" => std::env::var(name).unwrap_or_default(),
+            set => set.to_owned(),
+        };
+        let base = from_env(&self.cfg.vault_addr, "VAULT_ADDR");
         if base.is_empty() {
             return Err("vault_addr must be configured to resolve vault:// secrets".to_owned());
         }
-        let token = resolve_secret(&self.cfg.vault_token_env, &self.cfg.vault_token)
-            .ok_or_else(|| "vault_token or vault_token_env must be configured".to_owned())?;
-        let (path_part, key_part) = spec
-            .split_once('#')
-            .ok_or_else(|| "vault:// URI must have format vault://path#key".to_owned())?;
-        let url = format!("{base}/v1/{}", path_part.trim_start_matches('/'));
-        let req = Request::builder()
-            .method(Method::GET)
-            .uri(&url)
-            .header("X-Vault-Token", token)
-            .body(Full::new(Bytes::new()))
+        let mut req = Request::builder()
+            .method(if body.is_some() {
+                Method::POST
+            } else {
+                Method::GET
+            })
+            .uri(format!("{}/v1/{path}", base.trim_end_matches('/')));
+        let namespace = from_env(&self.cfg.vault_namespace, "VAULT_NAMESPACE");
+        if !namespace.is_empty() {
+            req = req.header("X-Vault-Namespace", namespace);
+        }
+        if let Some(token) = token {
+            req = req.header("X-Vault-Token", token);
+        }
+        let req = req
+            .body(Full::new(Bytes::from(body.unwrap_or_default())))
             .map_err(|e| format!("invalid Vault request: {e}"))?;
-        let resp = tokio::time::timeout(Duration::from_secs(10), self.client.request(req))
+        let answer = async {
+            let resp = self.client.request(req).await;
+            let resp = resp.map_err(|e| format!("Vault request failed: {e}"))?;
+            let status = resp.status();
+            let body = resp.into_body().collect().await;
+            let body = body.map_err(|e| format!("Vault body read failed: {e}"))?;
+            Ok((status, body.to_bytes()))
+        };
+        tokio::time::timeout(Duration::from_secs(10), answer)
             .await
             .map_err(|_| "Vault request timed out".to_owned())?
-            .map_err(|e| format!("Vault request failed: {e}"))?;
-        if !resp.status().is_success() {
-            return Err(format!("Vault returned HTTP {}", resp.status()));
+    }
+
+    fn pod_token_path(&self) -> &str {
+        match self.cfg.k8s_token_path.trim() {
+            "" => "/var/run/secrets/kubernetes.io/serviceaccount/token",
+            path => path,
         }
-        let body = resp
-            .into_body()
-            .collect()
-            .await
-            .map_err(|e| format!("Vault body read failed: {e}"))?
-            .to_bytes();
-        extract_vault_key(&body, key_part.trim())
-            .ok_or_else(|| format!("key '{key_part}' not found in Vault response"))
     }
 
     #[allow(clippy::too_many_lines)]
@@ -375,14 +485,8 @@ impl SecretsResolver {
         } else {
             self.cfg.k8s_api_url.trim().trim_end_matches('/')
         };
-        let sa_token = resolve_secret(&self.cfg.k8s_token_env, &self.cfg.k8s_token).or_else(|| {
-            let path = if self.cfg.k8s_token_path.trim().is_empty() {
-                "/var/run/secrets/kubernetes.io/serviceaccount/token"
-            } else {
-                self.cfg.k8s_token_path.trim()
-            };
-            fs::read_to_string(path).ok().map(|s| s.trim().to_owned())
-        });
+        let sa_token = resolve_secret(&self.cfg.k8s_token_env, &self.cfg.k8s_token)
+            .or_else(|| read_small_file(self.pod_token_path()).ok());
         let url = format!("{base}/api/v1/namespaces/{ns}/secrets/{name}");
         let mut req_b = Request::builder().method(Method::GET).uri(&url);
         if let Some(tok) = sa_token
@@ -558,6 +662,146 @@ impl SecretsResolver {
             .map(|s| s.trim().to_owned())
             .map_err(|_| "AWS KMS decrypted plaintext is not valid UTF-8".to_owned())
     }
+}
+
+/// What Vault says about a request that it did not answer.
+fn why_not((status, body): &(StatusCode, Bytes)) -> String {
+    let mut text = format!("HTTP {status}");
+    let _ = mini_json::for_each_object_field(body, |k, v| {
+        if k == "errors" {
+            let _ = mini_json::for_each_array_item(v, |error| {
+                let _ = write!(text, ": {}", mini_json::value_as_string(error).trim());
+            });
+        }
+    });
+    text
+}
+
+fn read_small_file(path: &str) -> Result<String, String> {
+    let raw = fs::read(path).map_err(|e| format!("failed reading secret file '{path}': {e}"))?;
+    if raw.len() > MAX_SECRET_FILE_BYTES {
+        return Err(format!("secret file '{path}' exceeds 64KiB limit"));
+    }
+    String::from_utf8(raw)
+        .map(|text| text.trim().to_owned())
+        .map_err(|_| format!("secret file '{path}' is not valid UTF-8"))
+}
+
+/// Whether this text says where a secret is, instead of being one. `file://` is not among them,
+/// because it is also the address of a folder.
+pub(crate) fn is_reference(text: &str) -> bool {
+    is_remote_reference(text) || text.trim_start().starts_with("env://")
+}
+
+/// Whether a secret has to be asked for over the network.
+pub(crate) fn is_remote_reference(text: &str) -> bool {
+    ["vault://", "aws-sm://", "aws-kms://", "k8s-secret://"]
+        .iter()
+        .any(|start| text.trim_start().starts_with(start))
+}
+
+/// Whether a destination's token or password says where the secret is.
+pub(crate) fn is_destination_reference(text: &str) -> bool {
+    is_reference(text) || text.trim_start().starts_with("file://")
+}
+
+/// Call `f` with every reference in these settings.
+fn each_reference(value: &mut toml::Value, f: &mut impl FnMut(&mut String)) {
+    match value {
+        toml::Value::String(text) if is_reference(text) => f(text),
+        toml::Value::Array(list) => list.iter_mut().for_each(|v| each_reference(v, f)),
+        toml::Value::Table(table) => table.iter_mut().for_each(|(_, v)| each_reference(v, f)),
+        _ => {}
+    }
+}
+
+/// Like [`each_reference`], but without the tokens and passwords of destinations. Those are read
+/// when they are needed, so logs are kept while Vault is away and a new password just works.
+fn each_early_reference(settings: &mut toml::Table, f: &mut impl FnMut(&mut String)) {
+    for (section, value) in settings {
+        let list = value
+            .get_mut("destinations")
+            .filter(|_| section == "destinations")
+            .and_then(toml::Value::as_array_mut);
+        let Some(list) = list else {
+            each_reference(value, f);
+            continue;
+        };
+        for (key, value) in list
+            .iter_mut()
+            .filter_map(toml::Value::as_table_mut)
+            .flatten()
+        {
+            if key != "token" && key != "password" {
+                each_reference(value, f);
+            }
+        }
+    }
+}
+
+/// Put the secrets in the place of their references. Returns whether there were any.
+///
+/// # Errors
+/// Returns which one cannot be read, and why.
+pub fn fill_in(settings: &mut toml::Table, cfg: &SecretsConfig) -> Result<bool, String> {
+    let mut found = BTreeMap::new();
+    if let Some(own) = settings.get_mut("secrets") {
+        each_reference(own, &mut |text| {
+            found.insert(text.clone(), String::new());
+        });
+        if let Some((reference, _)) = found.pop_first() {
+            return Err(format!(
+                "[secrets] cannot use {reference}; use a setting that ends in _env or _path"
+            ));
+        }
+    }
+    each_early_reference(settings, &mut |text| {
+        found.insert(text.clone(), String::new());
+    });
+    if found.is_empty() {
+        return Ok(false);
+    }
+    read_all(&mut found, cfg)?;
+    each_early_reference(settings, &mut |text| {
+        if let Some(value) = found.get(text) {
+            text.clone_from(value);
+        }
+    });
+    Ok(true)
+}
+
+/// Read the secret of every reference in `found`.
+///
+/// # Errors
+/// Returns which one cannot be read, and why.
+pub(crate) fn read_all(
+    found: &mut BTreeMap<String, String>,
+    cfg: &SecretsConfig,
+) -> Result<(), String> {
+    let read = || -> Result<(), String> {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .map_err(|e| e.to_string())?;
+        let resolver = SecretsResolver::new(cfg.clone())?;
+        for (reference, value) in found {
+            *value = runtime
+                .block_on(resolver.resolve(reference))
+                .map_err(|e| format!("cannot read {reference}: {e}"))?;
+        }
+        Ok(())
+    };
+    // Settings are also read inside the async runtime. An answer cannot be waited for there, so
+    // this has its own thread, and the other tasks go on meanwhile.
+    let on_own_thread = || std::thread::scope(|scope| scope.spawn(read).join());
+    let in_runtime = tokio::runtime::Handle::try_current()
+        .is_ok_and(|rt| rt.runtime_flavor() == tokio::runtime::RuntimeFlavor::MultiThread);
+    let done = if in_runtime {
+        tokio::task::block_in_place(on_own_thread)
+    } else {
+        on_own_thread()
+    };
+    done.map_err(|_| "reading the secrets failed".to_owned())?
 }
 
 fn extract_vault_key(body: &[u8], key: &str) -> Option<String> {

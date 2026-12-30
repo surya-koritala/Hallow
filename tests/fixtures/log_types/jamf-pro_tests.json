@@ -1,0 +1,198 @@
+{
+  "id": "jamf-pro",
+  "upstream_repo": "DataDog/integrations-core",
+  "upstream_commit": "2627b93a14969f0006156d0c58514ed9950f6bb8",
+  "upstream_path": "jamf_pro/assets/logs/jamf-pro_tests.yaml",
+  "license": "BSD-3-Clause",
+  "tests": [
+    {
+      "sample": "{\n  \"webhook\" : {\n    \"name\" : \"Computer Added Webhook\",\n    \"id\" : 6010,\n    \"webhookEvent\" : \"ComputerAdded\",\n    \"eventTimestamp\" : 1752237458000\n  },\n  \"event\" : {\n    \"osBuild\" : \"22F82\",\n    \"serialNumber\" : \"C02X1234JHD5\",\n    \"managementId\" : \"com.jamf.management.12345678-1234-5678-1234-567812345678\",\n    \"ipAddress\" : \"192.168.1.100\",\n    \"deviceName\" : \"John-Doe-MBP\",\n    \"building\" : \"Headquarters - Floor 3\",\n    \"jssID\" : 12345,\n    \"reportedIpAddress\" : \"203.0.113.45\",\n    \"room\" : \"3A-101\",\n    \"userDirectoryID\" : \"A1B2C3D4\",\n    \"realName\" : \"John Doe\",\n    \"emailAddress\" : \"john.doe@example.com\",\n    \"macAddress\" : \"00:1a:2b:3c:4d:5f\",\n    \"osVersion\" : \"13.4.1\",\n    \"alternateMacAddress\" : \"00:1a:2b:3c:4d:5e\",\n    \"phone\" : \"+1 (555) 123-4567\",\n    \"model\" : \"MacBook Pro (16-inch, 2023)\",\n    \"position\" : \"Senior Software Engineer\",\n    \"department\" : \"Engineering\",\n    \"udid\" : \"123e4567-e89b-12d3-a456-426614174000\",\n    \"username\" : \"jdoe\"\n  }\n}",
+      "expected_custom": {
+        "event": {
+          "computer": {
+            "alternateMacAddress": "00:1a:2b:3c:4d:5e",
+            "building": "Headquarters - Floor 3",
+            "department": "Engineering",
+            "deviceName": "John-Doe-MBP",
+            "jssID": 12345,
+            "macAddress": "00:1a:2b:3c:4d:5f",
+            "managementId": "com.jamf.management.12345678-1234-5678-1234-567812345678",
+            "model": "MacBook Pro (16-inch, 2023)",
+            "osBuild": "22F82",
+            "osVersion": "13.4.1",
+            "phone": "+1 (555) 123-4567",
+            "position": "Senior Software Engineer",
+            "realName": "John Doe",
+            "reportedIpAddress": "203.0.113.45",
+            "room": "3A-101",
+            "serialNumber": "C02X1234JHD5",
+            "udid": "123e4567-e89b-12d3-a456-426614174000",
+            "userDirectoryID": "A1B2C3D4"
+          }
+        },
+        "evt": {
+          "name": "ComputerAdded"
+        },
+        "network": {
+          "client": {
+            "geoip": {},
+            "ip": "192.168.1.100"
+          }
+        },
+        "usr": {
+          "email": "john.doe@example.com",
+          "name": "jdoe"
+        },
+        "webhook": {
+          "eventTimestamp": 1752237458000,
+          "id": 6010,
+          "name": "Computer Added Webhook"
+        }
+      },
+      "expected_message": "{\n  \"webhook\" : {\n    \"name\" : \"Computer Added Webhook\",\n    \"id\" : 6010,\n    \"webhookEvent\" : \"ComputerAdded\",\n    \"eventTimestamp\" : 1752237458000\n  },\n  \"event\" : {\n    \"osBuild\" : \"22F82\",\n    \"serialNumber\" : \"C02X1234JHD5\",\n    \"managementId\" : \"com.jamf.management.12345678-1234-5678-1234-567812345678\",\n    \"ipAddress\" : \"192.168.1.100\",\n    \"deviceName\" : \"John-Doe-MBP\",\n    \"building\" : \"Headquarters - Floor 3\",\n    \"jssID\" : 12345,\n    \"reportedIpAddress\" : \"203.0.113.45\",\n    \"room\" : \"3A-101\",\n    \"userDirectoryID\" : \"A1B2C3D4\",\n    \"realName\" : \"John Doe\",\n    \"emailAddress\" : \"john.doe@example.com\",\n    \"macAddress\" : \"00:1a:2b:3c:4d:5f\",\n    \"osVersion\" : \"13.4.1\",\n    \"alternateMacAddress\" : \"00:1a:2b:3c:4d:5e\",\n    \"phone\" : \"+1 (555) 123-4567\",\n    \"model\" : \"MacBook Pro (16-inch, 2023)\",\n    \"position\" : \"Senior Software Engineer\",\n    \"department\" : \"Engineering\",\n    \"udid\" : \"123e4567-e89b-12d3-a456-426614174000\",\n    \"username\" : \"jdoe\"\n  }\n}",
+      "expected_status": null,
+      "expected_service": "ComputerAdded",
+      "expected_timestamp": 1752237458000,
+      "expected_tags": [
+        "source:LOGS_SOURCE"
+      ]
+    },
+    {
+      "sample": "{\n  \"webhook\" : {\n    \"name\" : \"SCEP Challenge Webhook\",\n    \"id\" : 8010,\n    \"webhookEvent\" : \"SCEPChallenge\",\n    \"eventTimestamp\" : 1752237458000\n  },\n  \"event\" : {\n    \"scepServerUrl\" : \"https://scep.example.com/mbp-certs\",\n    \"targetDevice\" : {\n      \"modelDisplay\" : \"16-inch MacBook Pro (2021)\",\n      \"product\" : \"MacBookPro18,3\",\n      \"osBuild\" : \"22G80\",\n      \"serialNumber\" : \"C07X1234JHD6\",\n      \"osVersion\" : \"13.6\",\n      \"bluetoothMacAddress\" : \"99:AA:BB:CC:DD:EE\",\n      \"model\" : \"MacBookPro18,3\",\n      \"udid\" : \"J0123456-7ABC-DEF8-9012-3456ABCDEF78\",\n      \"deviceName\" : \"Patricia's MacBook Pro\",\n      \"version\" : \"13.6\",\n      \"wifiMacAddress\" : \"99:AA:BB:CC:DD:EF\"\n    },\n    \"payloadTypes\" : [ \"com.apple.security.scep\" ],\n    \"payloadIdentifier\" : \"com.example.mbp.scep\",\n    \"targetUser\" : {\n      \"uid\" : \"1010\",\n      \"phone\" : \"+15554329876\",\n      \"departmentID\" : 1000,\n      \"dn\" : \"uid=pmartinez,ou=users,dc=example,dc=com\",\n      \"position\" : \"Manager\",\n      \"uuid\" : \"d0e1f2a3-b4c5-6789\",\n      \"email\" : \"patricia.martinez@example.com\",\n      \"room\" : \"1010\",\n      \"username\" : \"pmartinez\",\n      \"buildingID\" : 1,\n      \"realname\" : \"Patricia Martinez\"\n    }\n  }\n}",
+      "expected_custom": {
+        "event": {
+          "payloadIdentifier": "com.example.mbp.scep",
+          "payloadTypes": [
+            "com.apple.security.scep"
+          ],
+          "scepServerUrl": "https://scep.example.com/mbp-certs",
+          "targetDevice": {
+            "bluetoothMacAddress": "99:AA:BB:CC:DD:EE",
+            "deviceName": "Patricia's MacBook Pro",
+            "model": "MacBookPro18,3",
+            "modelDisplay": "16-inch MacBook Pro (2021)",
+            "osBuild": "22G80",
+            "osVersion": "13.6",
+            "product": "MacBookPro18,3",
+            "serialNumber": "C07X1234JHD6",
+            "udid": "J0123456-7ABC-DEF8-9012-3456ABCDEF78",
+            "version": "13.6",
+            "wifiMacAddress": "99:AA:BB:CC:DD:EF"
+          },
+          "targetUser": {
+            "buildingID": 1,
+            "departmentID": 1000,
+            "dn": "uid=pmartinez,ou=users,dc=example,dc=com",
+            "phone": "+15554329876",
+            "position": "Manager",
+            "realname": "Patricia Martinez",
+            "room": "1010",
+            "uuid": "d0e1f2a3-b4c5-6789"
+          }
+        },
+        "evt": {
+          "name": "SCEPChallenge"
+        },
+        "usr": {
+          "email": "patricia.martinez@example.com",
+          "id": "1010",
+          "name": "pmartinez"
+        },
+        "webhook": {
+          "eventTimestamp": 1752237458000,
+          "id": 8010,
+          "name": "SCEP Challenge Webhook"
+        }
+      },
+      "expected_message": "{\n  \"webhook\" : {\n    \"name\" : \"SCEP Challenge Webhook\",\n    \"id\" : 8010,\n    \"webhookEvent\" : \"SCEPChallenge\",\n    \"eventTimestamp\" : 1752237458000\n  },\n  \"event\" : {\n    \"scepServerUrl\" : \"https://scep.example.com/mbp-certs\",\n    \"targetDevice\" : {\n      \"modelDisplay\" : \"16-inch MacBook Pro (2021)\",\n      \"product\" : \"MacBookPro18,3\",\n      \"osBuild\" : \"22G80\",\n      \"serialNumber\" : \"C07X1234JHD6\",\n      \"osVersion\" : \"13.6\",\n      \"bluetoothMacAddress\" : \"99:AA:BB:CC:DD:EE\",\n      \"model\" : \"MacBookPro18,3\",\n      \"udid\" : \"J0123456-7ABC-DEF8-9012-3456ABCDEF78\",\n      \"deviceName\" : \"Patricia's MacBook Pro\",\n      \"version\" : \"13.6\",\n      \"wifiMacAddress\" : \"99:AA:BB:CC:DD:EF\"\n    },\n    \"payloadTypes\" : [ \"com.apple.security.scep\" ],\n    \"payloadIdentifier\" : \"com.example.mbp.scep\",\n    \"targetUser\" : {\n      \"uid\" : \"1010\",\n      \"phone\" : \"+15554329876\",\n      \"departmentID\" : 1000,\n      \"dn\" : \"uid=pmartinez,ou=users,dc=example,dc=com\",\n      \"position\" : \"Manager\",\n      \"uuid\" : \"d0e1f2a3-b4c5-6789\",\n      \"email\" : \"patricia.martinez@example.com\",\n      \"room\" : \"1010\",\n      \"username\" : \"pmartinez\",\n      \"buildingID\" : 1,\n      \"realname\" : \"Patricia Martinez\"\n    }\n  }\n}",
+      "expected_status": null,
+      "expected_service": "SCEPChallenge",
+      "expected_timestamp": 1752237458000,
+      "expected_tags": [
+        "source:LOGS_SOURCE"
+      ]
+    },
+    {
+      "sample": "{\n  \"webhook\" : {\n    \"name\" : \"Rest API Operation Webhook\",\n    \"id\" : 7010,\n    \"webhookEvent\" : \"RestAPIOperation\",\n    \"eventTimestamp\" : 1752237458000\n  },\n  \"event\" : {\n    \"operationSuccessful\" : true,\n    \"restAPIOperationType\" : \"UPDATE\",\n    \"objectTypeName\" : \"Patch Policy\",\n    \"objectName\" : \"Security Updates\",\n    \"authorizedUsername\" : \"jane.doe\",\n    \"objectID\" : 10001\n  }\n}",
+      "expected_custom": {
+        "event": {
+          "objectID": 10001,
+          "objectName": "Security Updates",
+          "objectTypeName": "Patch Policy",
+          "operationSuccessful": true
+        },
+        "evt": {
+          "name": "RestAPIOperation"
+        },
+        "http": {
+          "method": "UPDATE"
+        },
+        "usr": {
+          "name": "jane.doe"
+        },
+        "webhook": {
+          "eventTimestamp": 1752237458000,
+          "id": 7010,
+          "name": "Rest API Operation Webhook"
+        }
+      },
+      "expected_message": "{\n  \"webhook\" : {\n    \"name\" : \"Rest API Operation Webhook\",\n    \"id\" : 7010,\n    \"webhookEvent\" : \"RestAPIOperation\",\n    \"eventTimestamp\" : 1752237458000\n  },\n  \"event\" : {\n    \"operationSuccessful\" : true,\n    \"restAPIOperationType\" : \"UPDATE\",\n    \"objectTypeName\" : \"Patch Policy\",\n    \"objectName\" : \"Security Updates\",\n    \"authorizedUsername\" : \"jane.doe\",\n    \"objectID\" : 10001\n  }\n}",
+      "expected_status": null,
+      "expected_service": "RestAPIOperation",
+      "expected_timestamp": 1752237458000,
+      "expected_tags": [
+        "source:LOGS_SOURCE"
+      ]
+    },
+    {
+      "sample": "{\n  \"webhook\" : {\n    \"name\" : \"Mobile Device Check In Webhook\",\n    \"id\" : 9010,\n    \"webhookEvent\" : \"MobileDeviceCheckIn\",\n    \"eventTimestamp\" : 1752237458000\n  },\n  \"event\" : {\n    \"modelDisplay\" : \"iPhone 13 Pro Max\",\n    \"mdmCommandUUID\" : \"d2a5f8a2-3e2b-4b4a-8a1d-8e1e2a3b4c5d\",\n    \"product\" : \"iPhone 13 Pro Max\",\n    \"osBuild\" : \"20F71\",\n    \"serialNumber\" : \"C39F12345678\",\n    \"managementId\" : \"549c8e89-d215-4a2e-806b-f054eb9c8430\",\n    \"ipAddress\" : \"192.168.1.100\",\n    \"mdmCommand\" : \"MobileDeviceCheckIn\",\n    \"deviceName\" : \"iPhone 13 Pro Max\",\n    \"version\" : \"16.5\",\n    \"jssID\" : 11,\n    \"room\" : \"Conference Room A\",\n    \"userDirectoryID\" : \"1001\",\n    \"wifiMacAddress\" : \"W4:F6:2C:5A:2A:91\",\n    \"osVersion\" : \"16.5\",\n    \"icciID\" : \"12345678901234567890\",\n    \"bluetoothMacAddress\" : \"F8:B1:DD:76:77:43\",\n    \"imei\" : \"358123456789012\",\n    \"model\" : \"iPhone14,3\",\n    \"udid\" : \"82b53ce7dklsjflksjhnfkljhdlasjhlkas\",\n    \"username\" : \"johndoe\"\n  }\n}",
+      "expected_custom": {
+        "event": {
+          "bluetoothMacAddress": "F8:B1:DD:76:77:43",
+          "deviceName": "iPhone 13 Pro Max",
+          "icciID": "12345678901234567890",
+          "imei": "358123456789012",
+          "jssID": 11,
+          "managementId": "549c8e89-d215-4a2e-806b-f054eb9c8430",
+          "mdmCommand": "MobileDeviceCheckIn",
+          "mdmCommandUUID": "d2a5f8a2-3e2b-4b4a-8a1d-8e1e2a3b4c5d",
+          "model": "iPhone14,3",
+          "modelDisplay": "iPhone 13 Pro Max",
+          "osBuild": "20F71",
+          "osVersion": "16.5",
+          "product": "iPhone 13 Pro Max",
+          "room": "Conference Room A",
+          "serialNumber": "C39F12345678",
+          "udid": "82b53ce7dklsjflksjhnfkljhdlasjhlkas",
+          "userDirectoryID": "1001",
+          "version": "16.5",
+          "wifiMacAddress": "W4:F6:2C:5A:2A:91"
+        },
+        "evt": {
+          "name": "MobileDeviceCheckIn"
+        },
+        "network": {
+          "client": {
+            "geoip": {},
+            "ip": "192.168.1.100"
+          }
+        },
+        "usr": {
+          "name": "johndoe"
+        },
+        "webhook": {
+          "eventTimestamp": 1752237458000,
+          "id": 9010,
+          "name": "Mobile Device Check In Webhook"
+        }
+      },
+      "expected_message": "{\n  \"webhook\" : {\n    \"name\" : \"Mobile Device Check In Webhook\",\n    \"id\" : 9010,\n    \"webhookEvent\" : \"MobileDeviceCheckIn\",\n    \"eventTimestamp\" : 1752237458000\n  },\n  \"event\" : {\n    \"modelDisplay\" : \"iPhone 13 Pro Max\",\n    \"mdmCommandUUID\" : \"d2a5f8a2-3e2b-4b4a-8a1d-8e1e2a3b4c5d\",\n    \"product\" : \"iPhone 13 Pro Max\",\n    \"osBuild\" : \"20F71\",\n    \"serialNumber\" : \"C39F12345678\",\n    \"managementId\" : \"549c8e89-d215-4a2e-806b-f054eb9c8430\",\n    \"ipAddress\" : \"192.168.1.100\",\n    \"mdmCommand\" : \"MobileDeviceCheckIn\",\n    \"deviceName\" : \"iPhone 13 Pro Max\",\n    \"version\" : \"16.5\",\n    \"jssID\" : 11,\n    \"room\" : \"Conference Room A\",\n    \"userDirectoryID\" : \"1001\",\n    \"wifiMacAddress\" : \"W4:F6:2C:5A:2A:91\",\n    \"osVersion\" : \"16.5\",\n    \"icciID\" : \"12345678901234567890\",\n    \"bluetoothMacAddress\" : \"F8:B1:DD:76:77:43\",\n    \"imei\" : \"358123456789012\",\n    \"model\" : \"iPhone14,3\",\n    \"udid\" : \"82b53ce7dklsjflksjhnfkljhdlasjhlkas\",\n    \"username\" : \"johndoe\"\n  }\n}",
+      "expected_status": null,
+      "expected_service": "MobileDeviceCheckIn",
+      "expected_timestamp": 1752237458000,
+      "expected_tags": [
+        "source:LOGS_SOURCE"
+      ]
+    }
+  ]
+}

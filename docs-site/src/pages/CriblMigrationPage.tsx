@@ -1,7 +1,7 @@
 import { CodeBlock } from '../components/CodeBlock';
 import { DataTable } from '../components/DataTable';
 import { MIXED_SHOOTOUT_ROWS } from '../data/benchmarks';
-import { CRIBL_AFTER_TOML, CRIBL_BEFORE_YAML, REPO_URL } from '../data/snippets';
+import { CRIBL_AFTER_TOML, CRIBL_BEFORE_YAML, CRIBL_MIGRATE_CMD, REPO_URL } from '../data/snippets';
 
 const CRIBL_COMPARISON_ROWS = MIXED_SHOOTOUT_ROWS.filter(
   (r) => r.engine.startsWith('Hallow') || r.engine.startsWith('Cribl'),
@@ -18,6 +18,26 @@ export function CriblMigrationPage() {
           Pipelines, Packs, Destinations, Persistent Queues, Leader/Workers, and Replay.
         </p>
       </header>
+
+      <section class="doc-section" id="cribl-cli">
+        <h2>Move Your Settings</h2>
+        <p>
+          Give <code>hallow migrate</code> the folder with your settings. Each destination gets the logs of its own
+          routes, and the filter of each function comes along.
+        </p>
+        <CodeBlock code={CRIBL_MIGRATE_CMD} lang="sh" label="Convert a folder of Cribl Stream" />
+        <p class="muted-note">
+          Index names with dates, folders, labels, source types and the names of fields stay the same, so your searches
+          and dashboards go on. Fields and pipelines of an input, pipelines of an output, <code>final</code> functions and
+          chains do what they did. The new file names the small differences, such as <code>cribl_pipe</code>, which Hallow
+          does not add.
+        </p>
+        <p class="muted-note">
+          Filters and values are JavaScript in Cribl. The usual ones are translated, and the others are listed at the end
+          of the new file. A route whose filter is on that list takes all logs until you write it, so read the list
+          first.
+        </p>
+      </section>
 
       <section class="doc-section" id="cribl-mapping">
         <h2>Concept Mapping</h2>
@@ -38,7 +58,10 @@ export function CriblMigrationPage() {
             <tr>
               <th scope="row">Routes &amp; <code>final</code> Flag</th>
               <td><code>[[pipelines.routes]]</code> / <code>[[destinations.routes]]</code></td>
-              <td>Boolean filter expression + <code>final_route = true</code>; compiled once at startup or reload.</td>
+              <td>
+                <code>final_route = true</code> stops here. <code>copy = true</code> is Cribl&apos;s route without{' '}
+                <code>final</code>: the next routes get the log as it came.
+              </td>
             </tr>
             <tr>
               <th scope="row">Pipelines &amp; JS Functions (Eval, Mask, Parser, Drop)</th>
@@ -52,7 +75,7 @@ export function CriblMigrationPage() {
             </tr>
             <tr>
               <th scope="row">Destinations &amp; Persistent Queues (PQ)</th>
-              <td><code>[[destinations.destinations]]</code> + FIFO Disk WAL</td>
+              <td><code>[[destinations.destinations]]</code> + disk buffer</td>
               <td>Per-destination CRC-32 segmented WAL (<code>wal_sync_mode = "fsync"</code>) + lock-free circuit breaker + DLQ.</td>
             </tr>
             <tr>
@@ -67,8 +90,8 @@ export function CriblMigrationPage() {
             </tr>
             <tr>
               <th scope="row">Live Data Capture &amp; Preview</th>
-              <td>Embedded Web Console SSE Capture &amp; Profiler</td>
-              <td>Zero-overhead atomic SSE tap (<code>/api/v1/capture/stream</code>) + nanosecond Before/After stage diff.</td>
+              <td>Live logs and Rules in the console</td>
+              <td>Live logs from all machines on one page, with personal data hidden, and a before and after view of your rules.</td>
             </tr>
           </tbody>
         </DataTable>

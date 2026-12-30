@@ -1,0 +1,174 @@
+{
+  "id": "proxysql",
+  "upstream_repo": "DataDog/integrations-core",
+  "upstream_commit": "2627b93a14969f0006156d0c58514ed9950f6bb8",
+  "upstream_path": "proxysql/assets/logs/proxysql_tests.yaml",
+  "license": "BSD-3-Clause",
+  "tests": [
+    {
+      "sample": "2020-04-06 08:59:07 MySQL_Monitor.cpp:960:monitor_read_only_thread(): [ERROR] Timeout on read_only check for db:3306 after 2ms. Unable to create a connection. If the server is overload, increase mysql-monitor_connect_timeout. Error: timeout on creating new connection: Can't connect to MySQL server on 'db' (115).",
+      "expected_custom": {
+        "date": 1586163547000,
+        "level": "ERROR",
+        "logger": {
+          "line_number": 960.0,
+          "method_name": "monitor_read_only_thread",
+          "name": "MySQL_Monitor.cpp"
+        }
+      },
+      "expected_message": "Timeout on read_only check for db:3306 after 2ms. Unable to create a connection. If the server is overload, increase mysql-monitor_connect_timeout. Error: timeout on creating new connection: Can't connect to MySQL server on 'db' (115).",
+      "expected_status": "error",
+      "expected_service": null,
+      "expected_timestamp": 1586163547000,
+      "expected_tags": [
+        "source:LOGS_SOURCE"
+      ]
+    },
+    {
+      "sample": "2020-04-06 08:59:08 [INFO] New mysql_aws_aurora_hostgroups table",
+      "expected_custom": {
+        "date": 1586163548000,
+        "level": "INFO"
+      },
+      "expected_message": "New mysql_aws_aurora_hostgroups table",
+      "expected_status": "info",
+      "expected_service": null,
+      "expected_timestamp": 1586163548000,
+      "expected_tags": [
+        "source:LOGS_SOURCE"
+      ]
+    },
+    {
+      "sample": "Standard MySQL Authentication rev. 0.2.0902 -- MySQL_Authentication.cpp -- Tue Oct 15 17:03:55 2019",
+      "expected_custom": {
+        "date": 1571159035000,
+        "logger": {
+          "name": "MySQL_Authentication.cpp"
+        },
+        "proxysql_service": "Standard MySQL Authentication",
+        "revision": "0.2.0902"
+      },
+      "expected_message": "Standard MySQL Authentication rev. 0.2.0902 -- MySQL_Authentication.cpp -- Tue Oct 15 17:03:55 2019",
+      "expected_status": null,
+      "expected_service": null,
+      "expected_timestamp": 1571159035000,
+      "expected_tags": [
+        "source:LOGS_SOURCE"
+      ]
+    },
+    {
+      "sample": "{\n  \"schemaname\" : \"test\",\n  \"thread_id\" : 2,\n  \"client_addr\" : \"127.0.0.1:39954\",\n  \"proxy_addr\" : \"0.0.0.0:6033\",\n  \"time\" : \"2019-05-20 18:48:47.631\",\n  \"event\" : \"Admin_Connect_ERR\",\n  \"ssl\" : false,\n  \"timestamp\" : 1558342127631,\n  \"username\" : \"admin\"\n}",
+      "expected_custom": {
+        "client_addr": "127.0.0.1:39954",
+        "db": {
+          "instance": "test",
+          "user": "admin"
+        },
+        "event": "Admin_Connect_ERR",
+        "logger": {
+          "thread_id": 2
+        },
+        "network": {
+          "client": {
+            "ip": "127.0.0.1",
+            "port": 39954.0
+          },
+          "proxysql": {
+            "ip": "0.0.0.0",
+            "port": 6033.0
+          }
+        },
+        "proxy_addr": "0.0.0.0:6033",
+        "ssl": false,
+        "time": "2019-05-20 18:48:47.631",
+        "timestamp": 1558342127631
+      },
+      "expected_message": "{\n  \"schemaname\" : \"test\",\n  \"thread_id\" : 2,\n  \"client_addr\" : \"127.0.0.1:39954\",\n  \"proxy_addr\" : \"0.0.0.0:6033\",\n  \"time\" : \"2019-05-20 18:48:47.631\",\n  \"event\" : \"Admin_Connect_ERR\",\n  \"ssl\" : false,\n  \"timestamp\" : 1558342127631,\n  \"username\" : \"admin\"\n}",
+      "expected_status": null,
+      "expected_service": null,
+      "expected_timestamp": 1558342127631,
+      "expected_tags": [
+        "source:LOGS_SOURCE"
+      ]
+    },
+    {
+      "sample": "{\n  \"creation_time\" : \"2019-05-20 18:48:47.631\",\n  \"duration\" : \"125.02ms\",\n  \"schemaname\" : \"test\",\n  \"thread_id\" : 2,\n  \"extra_info\" : \"MySQL_Thread.cpp:2652:~MySQL_Thread()\",\n  \"client_addr\" : \"127.0.0.1:39954\",\n  \"time\" : \"2019-05-20 18:48:47.631\",\n  \"event\" : \"Admin_Close\",\n  \"ssl\" : false,\n  \"timestamp\" : 1558342127631,\n  \"username\" : \"admin\"\n}",
+      "expected_custom": {
+        "client_addr": "127.0.0.1:39954",
+        "creation_time": "2019-05-20 18:48:47.631",
+        "db": {
+          "instance": "test",
+          "user": "admin"
+        },
+        "duration": 125020000.0,
+        "event": "Admin_Close",
+        "extra_info": "MySQL_Thread.cpp:2652:~MySQL_Thread()",
+        "logger": {
+          "line_number": 2652.0,
+          "method_name": "~MySQL_Thread()",
+          "name": "MySQL_Thread.cpp",
+          "thread_id": 2
+        },
+        "network": {
+          "client": {
+            "ip": "127.0.0.1",
+            "port": 39954.0
+          }
+        },
+        "ssl": false,
+        "time": "2019-05-20 18:48:47.631",
+        "timestamp": 1558342127631
+      },
+      "expected_message": "{\n  \"creation_time\" : \"2019-05-20 18:48:47.631\",\n  \"duration\" : \"125.02ms\",\n  \"schemaname\" : \"test\",\n  \"thread_id\" : 2,\n  \"extra_info\" : \"MySQL_Thread.cpp:2652:~MySQL_Thread()\",\n  \"client_addr\" : \"127.0.0.1:39954\",\n  \"time\" : \"2019-05-20 18:48:47.631\",\n  \"event\" : \"Admin_Close\",\n  \"ssl\" : false,\n  \"timestamp\" : 1558342127631,\n  \"username\" : \"admin\"\n}",
+      "expected_status": null,
+      "expected_service": null,
+      "expected_timestamp": 1558342127631,
+      "expected_tags": [
+        "source:LOGS_SOURCE"
+      ]
+    },
+    {
+      "sample": "{\n  \"hostgroup_id\" : 0,\n  \"server\" : \"127.0.0.1:3306\",\n  \"schemaname\" : \"test\",\n  \"query\" : \"SELECT id,id2 FROM test1 WHERE id < ?\",\n  \"duration_us\" : 366,\n  \"endtime\" : \"2019-07-14 18:06:03.285029\",\n  \"starttime\" : \"2019-07-14 18:06:03.284663\",\n  \"rows_affected\" : 0,\n  \"rows_sent\" : 0,\n  \"thread_id\" : 3,\n  \"endtime_timestamp_us\" : 1563091563285029,\n  \"digest\" : \"0x98A2503010E9E4C8\",\n  \"client\" : \"127.0.0.1:39958\",\n  \"starttime_timestamp_us\" : 1563091563284663,\n  \"event\" : \"COM_STMT_PREPARE\",\n  \"username\" : \"sbtest\"\n}",
+      "expected_custom": {
+        "client": "127.0.0.1:39958",
+        "db": {
+          "instance": "test",
+          "rows_affected": 0,
+          "rows_sent": 0,
+          "statement": "SELECT id,id2 FROM test1 WHERE id < ?",
+          "user": "sbtest"
+        },
+        "digest": "0x98A2503010E9E4C8",
+        "duration": 366000.0,
+        "duration_us": 366,
+        "endtime": "2019-07-14 18:06:03.285029",
+        "endtime_timestamp_us": 1563091563285029,
+        "event": "COM_STMT_PREPARE",
+        "hostgroup_id": 0,
+        "logger": {
+          "thread_id": 3
+        },
+        "network": {
+          "client": {
+            "ip": "127.0.0.1",
+            "port": 39958.0
+          },
+          "proxysql": {
+            "ip": "127.0.0.1",
+            "port": 3306.0
+          }
+        },
+        "server": "127.0.0.1:3306",
+        "starttime": "2019-07-14 18:06:03.284663",
+        "starttime_timestamp_us": 1563091563284663
+      },
+      "expected_message": "{\n  \"hostgroup_id\" : 0,\n  \"server\" : \"127.0.0.1:3306\",\n  \"schemaname\" : \"test\",\n  \"query\" : \"SELECT id,id2 FROM test1 WHERE id < ?\",\n  \"duration_us\" : 366,\n  \"endtime\" : \"2019-07-14 18:06:03.285029\",\n  \"starttime\" : \"2019-07-14 18:06:03.284663\",\n  \"rows_affected\" : 0,\n  \"rows_sent\" : 0,\n  \"thread_id\" : 3,\n  \"endtime_timestamp_us\" : 1563091563285029,\n  \"digest\" : \"0x98A2503010E9E4C8\",\n  \"client\" : \"127.0.0.1:39958\",\n  \"starttime_timestamp_us\" : 1563091563284663,\n  \"event\" : \"COM_STMT_PREPARE\",\n  \"username\" : \"sbtest\"\n}",
+      "expected_status": null,
+      "expected_service": null,
+      "expected_timestamp": 1563091563285029,
+      "expected_tags": [
+        "source:LOGS_SOURCE"
+      ]
+    }
+  ]
+}

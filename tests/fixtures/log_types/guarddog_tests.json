@@ -1,0 +1,74 @@
+{
+  "id": "guarddog",
+  "upstream_repo": "DataDog/integrations-core",
+  "upstream_commit": "2627b93a14969f0006156d0c58514ed9950f6bb8",
+  "upstream_path": "guarddog/assets/logs/guarddog_tests.yaml",
+  "license": "BSD-3-Clause",
+  "tests": [
+    {
+      "sample": "{\n  \"enrichment_details\" : {\n    \"package_ecosystem\" : \"npm\",\n    \"rules_triggered\" : [ \"shady-links\" ]\n  },\n  \"log\" : {\n    \"result\" : {\n      \"issues\" : 2,\n      \"results\" : {\n        \"empty_information\" : \"This package has an empty description on npm\",\n        \"shady-links\" : [ {\n          \"code\" : \"  \\\"author\\\": \\\"Dominic Tarr <dominic.tarr@gmail.com> (http://bit.ly/dominictarr)\\\"\\n\",\n          \"location\" : \"package/package.json:35\",\n          \"message\" : \"This package contains an URL to a domain with a suspicious extension\"\n        } ]\n      }\n    },\n    \"path\" : \"/tmp/tmpmm2wc69i/event-stream\",\n    \"dependency\" : \"event-stream\",\n    \"version\" : \"4.0.1\"\n  },\n  \"timestamp\" : 1758799611\n}",
+      "expected_custom": {
+        "enrichment_details": {
+          "package_ecosystem": "npm",
+          "rules_triggered": [
+            "shady-links"
+          ]
+        },
+        "log": {
+          "dependency": "event-stream",
+          "path": "/tmp/tmpmm2wc69i/event-stream",
+          "result": {
+            "issues": 2,
+            "results": {
+              "empty_information": "This package has an empty description on npm",
+              "shady-links": [
+                {
+                  "code": "  \"author\": \"Dominic Tarr <dominic.tarr@gmail.com> (http://bit.ly/dominictarr)\"\n",
+                  "location": "package/package.json:35",
+                  "message": "This package contains an URL to a domain with a suspicious extension"
+                }
+              ]
+            }
+          },
+          "version": "4.0.1"
+        },
+        "timestamp": 1758799611
+      },
+      "expected_message": "{\n  \"enrichment_details\" : {\n    \"package_ecosystem\" : \"npm\",\n    \"rules_triggered\" : [ \"shady-links\" ]\n  },\n  \"log\" : {\n    \"result\" : {\n      \"issues\" : 2,\n      \"results\" : {\n        \"empty_information\" : \"This package has an empty description on npm\",\n        \"shady-links\" : [ {\n          \"code\" : \"  \\\"author\\\": \\\"Dominic Tarr <dominic.tarr@gmail.com> (http://bit.ly/dominictarr)\\\"\\n\",\n          \"location\" : \"package/package.json:35\",\n          \"message\" : \"This package contains an URL to a domain with a suspicious extension\"\n        } ]\n      }\n    },\n    \"path\" : \"/tmp/tmpmm2wc69i/event-stream\",\n    \"dependency\" : \"event-stream\",\n    \"version\" : \"4.0.1\"\n  },\n  \"timestamp\" : 1758799611\n}",
+      "expected_status": null,
+      "expected_service": null,
+      "expected_timestamp": 1758799611,
+      "expected_tags": [
+        "source:LOGS_SOURCE"
+      ]
+    },
+    {
+      "sample": "{\n  \"enrichment_details\" : {\n    \"package_ecosystem\" : \"pypi\"\n  },\n  \"log\" : {\n    \"result\" : {\n      \"path\" : \"/tmp/tmpo8dtzk8y/urllib3\",\n      \"issues\" : 0,\n      \"errors\" : {\n        \"repository_integrity_mismatch\" : \"failed to run rule repository_integrity_mismatch: [Errno 20] Not a directory: '/tmp/tmpo8dtzk8y/sources/urllib3/LICENSE.txt'\"\n      }\n    },\n    \"dependency\" : \"urllib3\",\n    \"version\" : \"1.24.1\"\n  },\n  \"timestamp\" : 1758799611\n}",
+      "expected_custom": {
+        "enrichment_details": {
+          "package_ecosystem": "pypi"
+        },
+        "has_errors": "yes",
+        "log": {
+          "dependency": "urllib3",
+          "result": {
+            "errors": {
+              "repository_integrity_mismatch": "failed to run rule repository_integrity_mismatch: [Errno 20] Not a directory: '/tmp/tmpo8dtzk8y/sources/urllib3/LICENSE.txt'"
+            },
+            "issues": 0,
+            "path": "/tmp/tmpo8dtzk8y/urllib3"
+          },
+          "version": "1.24.1"
+        },
+        "timestamp": 1758799611
+      },
+      "expected_message": "{\n  \"enrichment_details\" : {\n    \"package_ecosystem\" : \"pypi\"\n  },\n  \"log\" : {\n    \"result\" : {\n      \"path\" : \"/tmp/tmpo8dtzk8y/urllib3\",\n      \"issues\" : 0,\n      \"errors\" : {\n        \"repository_integrity_mismatch\" : \"failed to run rule repository_integrity_mismatch: [Errno 20] Not a directory: '/tmp/tmpo8dtzk8y/sources/urllib3/LICENSE.txt'\"\n      }\n    },\n    \"dependency\" : \"urllib3\",\n    \"version\" : \"1.24.1\"\n  },\n  \"timestamp\" : 1758799611\n}",
+      "expected_status": null,
+      "expected_service": null,
+      "expected_timestamp": 1758799611,
+      "expected_tags": [
+        "source:LOGS_SOURCE"
+      ]
+    }
+  ]
+}

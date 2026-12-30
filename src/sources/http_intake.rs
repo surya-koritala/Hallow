@@ -3,8 +3,8 @@
 //! Serves drop-in HTTP/1.1 + HTTP/2 (optional TLS/mTLS + Gzip/Zstd) endpoints for:
 //! - **Splunk HEC:** `POST /services/collector/event`, `/services/collector`, `/services/collector/raw`, `GET /services/collector/health`
 //! - **Datadog Agent:** `POST /api/v2/logs`, `/v1/input`, `POST /api/v2/series` (metrics -> Cardinality Firewall!)
-//! - **Elasticsearch / `OpenSearch` Bulk:** `POST /_bulk`, `POST /{index}/_bulk`
-//! - **Grafana Loki:** `POST /loki/api/v1/push`
+//! - **Elasticsearch / `OpenSearch` Bulk:** `POST /_bulk`, `POST /{index}/_bulk`, and what clients ask about the server
+//! - **Grafana Loki:** `POST /loki/api/v1/push` (JSON, or Protobuf with Snappy)
 //! - **Generic HTTP Webhook:** `POST /webhook`, `POST /ingest`, `POST /ingest/{service}`
 
 use crate::config::ServerTlsConfig;
@@ -12,14 +12,17 @@ use crate::direct_path::{
     DirectLogContext, DirectLogState, HecDirectOutcome, HecEvent, HecRawFields,
     dispatch_splunk_hec_direct, next_hec_event,
 };
+use crate::sources::elastic::{self, decode_elastic_bulk};
+use crate::sources::loki::{decode_loki_protobuf, decode_loki_push};
 use crate::sources::mini_json;
+use crate::sources::records::{Around, Records, Sender};
 use crate::sources::{
     OtlpLogBatchEncoder, OtlpMetricBatchEncoder, SourceMetrics, SourceSink, bind_source_tcp,
-    constant_time_eq, decompress_http_body, resolve_secret, severity_text_to_otlp,
+    constant_time_eq, decompress_http_body, resolve_secret,
 };
 use crate::tls::ReloadableServerTls;
 use bytes::Bytes;
-use http::header::{AUTHORIZATION, CONTENT_ENCODING, CONTENT_TYPE, HeaderValue};
+use http::header::{AUTHORIZATION, CONTENT_ENCODING, CONTENT_TYPE, HeaderValue, USER_AGENT};
 use http::{HeaderMap, Method, Request, Response, StatusCode};
 use http_body_util::{BodyExt, Full};
 use hyper::body::Incoming;
@@ -231,14 +234,31 @@ async fn handle_intake_request(
     req: Request<Incoming>,
     state: &IntakeState,
 ) -> Response<Full<Bytes>> {
-    let path = req.uri().path().to_owned();
-    let query = req.uri().query().unwrap_or("").to_owned();
-    let method = req.method().clone();
+    let (parts, incoming) = req.into_parts();
+    let raw_path = parts.uri.path();
+    // (Splunk can have the version of its API at the end)
+    let path = match raw_path.strip_suffix("/1.0") {
+        Some(start) if is_splunk_path(raw_path) => start,
+        _ => raw_path,
+    };
+    let query = parts.uri.query().unwrap_or("");
+    let method = &parts.method;
+    let is_question = *method == Method::GET || *method == Method::HEAD;
 
-    if method == Method::GET && path == "/services/collector/health" {
+    if is_question && path == "/services/collector/health" {
         return json_resp(StatusCode::OK, r#"{"text":"HEC is healthy","code":17}"#);
     }
-    if method != Method::POST {
+    // (as Loki says it)
+    if is_question && path == "/ready" {
+        return json_resp(StatusCode::OK, r#""ready""#);
+    }
+    let about_server = {
+        let user_agent = parts.headers.get(USER_AGENT);
+        let user_agent = user_agent.and_then(|name| name.to_str().ok()).unwrap_or("");
+        elastic::answer(path, user_agent, is_question)
+    };
+    let is_known = about_server.is_some() || (is_question && path == DATADOG_KEY_CHECK);
+    if *method != Method::POST && !is_known && !(*method == Method::PUT && is_bulk_path(path)) {
         return json_resp(
             StatusCode::METHOD_NOT_ALLOWED,
             r#"{"error":"method not allowed"}"#,
@@ -246,9 +266,9 @@ async fn handle_intake_request(
     }
 
     // Route-specific authentication enforcement before reading request body.
-    if is_splunk_path(&path) {
+    if is_splunk_path(path) {
         if let Some(ref expected) = state.splunk_token
-            && !check_splunk_auth(req.headers(), expected)
+            && !check_splunk_auth(&parts.headers, expected)
         {
             state.metrics.rejected_auth.fetch_add(1, Ordering::Relaxed);
             return json_resp(
@@ -256,28 +276,32 @@ async fn handle_intake_request(
                 r#"{"text":"Invalid token","code":4}"#,
             );
         }
-    } else if is_datadog_path(&path) {
+    } else if is_datadog_path(path) {
         if let Some(ref expected) = state.datadog_key
-            && !check_datadog_auth(req.headers(), expected)
+            && !check_datadog_auth(&parts.headers, expected)
         {
             state.metrics.rejected_auth.fetch_add(1, Ordering::Relaxed);
             return json_resp(StatusCode::FORBIDDEN, r#"{"errors":["Forbidden"]}"#);
         }
     } else if let Some(ref expected) = state.bearer_token
-        && !check_bearer_auth(req.headers(), expected)
+        && !has_token(&parts.headers, expected)
     {
         state.metrics.rejected_auth.fetch_add(1, Ordering::Relaxed);
         return json_resp(StatusCode::UNAUTHORIZED, r#"{"error":"unauthorized"}"#);
     }
 
-    let encoding = req
-        .headers()
+    let encoding = parts
+        .headers
         .get(CONTENT_ENCODING)
         .and_then(|v| v.to_str().ok())
-        .unwrap_or("")
-        .to_owned();
+        .unwrap_or("");
 
-    let Ok(raw_body) = read_bounded_body(req.into_body(), state.max_req).await else {
+    let is_protobuf = parts
+        .headers
+        .get(CONTENT_TYPE)
+        .is_some_and(|kind| kind.as_bytes().starts_with(b"application/x-protobuf"));
+
+    let Ok(raw_body) = read_bounded_body(incoming, state.max_req).await else {
         state
             .metrics
             .rejected_bad_payload
@@ -288,20 +312,38 @@ async fn handle_intake_request(
         );
     };
 
+    if let Some(answer) = about_server {
+        return elastic_resp(answer);
+    }
+    if path == DATADOG_KEY_CHECK {
+        return json_resp(StatusCode::OK, r#"{"valid":true}"#);
+    }
+    // (its Snappy is part of the format and not always in the header)
+    if path == LOKI_PUSH && is_protobuf {
+        let decoded = decode_loki_protobuf(&raw_body, state.max_decomp, &state.default_service);
+        return send_loki_logs(decoded, state);
+    }
+
     // Prometheus Remote Write uses Snappy framing (`Content-Encoding: snappy`) directly.
     if path == "/api/v1/write" {
         let is_snappy = encoding.is_empty() || encoding.eq_ignore_ascii_case("snappy");
         return handle_prom_rw_route(&raw_body, is_snappy, state);
     }
 
-    let body = match decompress_http_body(&encoding, &raw_body, state.max_decomp) {
-        Ok(b) => Bytes::from(b),
-        Err(msg) => {
-            state
-                .metrics
-                .rejected_bad_payload
-                .fetch_add(1, Ordering::Relaxed);
-            return json_resp_owned(StatusCode::BAD_REQUEST, format!(r#"{{"error":"{msg}"}}"#));
+    let is_plain = (encoding.is_empty() || encoding.eq_ignore_ascii_case("identity"))
+        && raw_body.len() <= state.max_decomp;
+    let body = if is_plain {
+        raw_body
+    } else {
+        match decompress_http_body(encoding, &raw_body, state.max_decomp) {
+            Ok(b) => Bytes::from(b),
+            Err(msg) => {
+                state
+                    .metrics
+                    .rejected_bad_payload
+                    .fetch_add(1, Ordering::Relaxed);
+                return json_resp_owned(StatusCode::BAD_REQUEST, format!(r#"{{"error":"{msg}"}}"#));
+            }
         }
     };
 
@@ -309,13 +351,12 @@ async fn handle_intake_request(
     let is_hec_raw = path == "/services/collector/raw";
     if (is_hec_event || is_hec_raw)
         && let Some(ref dctx) = state.direct_ctx
-        && !dctx.capture.is_active()
     {
         let dstate = Arc::clone(&*dctx.state_rx.borrow());
         if DirectLogState::is_active(&dstate) {
             return match dispatch_splunk_hec_direct(
                 &body,
-                &query,
+                query,
                 is_hec_raw,
                 &state.default_service,
                 &dstate,
@@ -356,7 +397,64 @@ async fn handle_intake_request(
         }
     }
 
-    dispatch_intake_route(&path, &query, &body, state)
+    dispatch_intake_route(path, query, &body, state)
+}
+
+/// Where Datadog's clients ask whether their key is good.
+const DATADOG_KEY_CHECK: &str = "/api/v1/validate";
+const LOKI_PUSH: &str = "/loki/api/v1/push";
+
+fn is_bulk_path(path: &str) -> bool {
+    path.ends_with("/_bulk")
+}
+
+fn send_loki_logs(decoded: Option<(Bytes, usize)>, state: &IntakeState) -> Response<Full<Bytes>> {
+    send_decoded_logs(
+        decoded,
+        &state.metrics.loki_events,
+        StatusCode::NO_CONTENT,
+        "",
+        r#"{"error":"invalid loki push"}"#,
+        StatusCode::TOO_MANY_REQUESTS,
+        r#"{"error":"backpressure"}"#,
+        state,
+    )
+}
+
+fn handle_bulk_route(path: &str, body: &[u8], state: &IntakeState) -> Response<Full<Bytes>> {
+    let index = path.trim_start_matches('/').strip_suffix("_bulk");
+    let index = index.unwrap_or("").trim_end_matches('/');
+    let Some(bulk) = decode_elastic_bulk(body, index, &state.default_service) else {
+        let bad = &state.metrics.rejected_bad_payload;
+        bad.fetch_add(1, Ordering::Relaxed);
+        return json_resp(
+            StatusCode::BAD_REQUEST,
+            r#"{"error":"invalid bulk ndjson","status":400}"#,
+        );
+    };
+    if let Some((otlp, count)) = bulk.logs {
+        if !state.sink.send_logs(otlp) {
+            let refused = &state.metrics.backpressure_drops;
+            refused.fetch_add(1, Ordering::Relaxed);
+            return json_resp(
+                StatusCode::TOO_MANY_REQUESTS,
+                r#"{"error":"backpressure","status":429}"#,
+            );
+        }
+        let taken = &state.metrics.elastic_bulk_events;
+        taken.fetch_add(count as u64, Ordering::Relaxed);
+    }
+    elastic_resp(bulk.answer)
+}
+
+/// An answer that clients take as one of Elasticsearch.
+fn elastic_resp(body: String) -> Response<Full<Bytes>> {
+    let mut resp = json_resp_owned(StatusCode::OK, body);
+    resp.headers_mut().insert(
+        "x-elastic-product",
+        HeaderValue::from_static("Elasticsearch"),
+    );
+    resp
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -486,6 +584,10 @@ fn dispatch_intake_route(
         );
     }
     if path == "/api/v2/logs" || path == "/v1/input" || path.starts_with("/v1/input/") {
+        // (the agent asks with nothing in it whether it can send)
+        if matches!(body.trim_ascii(), b"{}" | b"[]" | b"[{}]") {
+            return json_resp(StatusCode::ACCEPTED, "{}");
+        }
         return send_decoded_logs(
             decode_datadog_logs(body, &state.default_service),
             &state.metrics.datadog_logs,
@@ -500,33 +602,11 @@ fn dispatch_intake_route(
     if path == "/api/v2/series" {
         return handle_datadog_series_route(body, state);
     }
-    if path == "/_bulk" || path.ends_with("/_bulk") {
-        let default_index = path
-            .trim_start_matches('/')
-            .strip_suffix("/_bulk")
-            .unwrap_or("");
-        return send_decoded_logs(
-            decode_elastic_bulk(body, default_index, &state.default_service),
-            &state.metrics.elastic_bulk_events,
-            StatusCode::OK,
-            r#"{"took":1,"errors":false,"items":[]}"#,
-            r#"{"error":"invalid bulk ndjson"}"#,
-            StatusCode::TOO_MANY_REQUESTS,
-            r#"{"error":"backpressure"}"#,
-            state,
-        );
+    if is_bulk_path(path) {
+        return handle_bulk_route(path, body, state);
     }
-    if path == "/loki/api/v1/push" {
-        return send_decoded_logs(
-            decode_loki_push(body, &state.default_service),
-            &state.metrics.loki_events,
-            StatusCode::NO_CONTENT,
-            "",
-            r#"{"error":"invalid loki push"}"#,
-            StatusCode::TOO_MANY_REQUESTS,
-            r#"{"error":"backpressure"}"#,
-            state,
-        );
+    if path == LOKI_PUSH {
+        return send_loki_logs(decode_loki_push(body, &state.default_service), state);
     }
     if path == "/wef" || path == "/wsman" {
         return send_decoded_logs(
@@ -652,51 +732,19 @@ pub fn decode_splunk_hec_raw(
 /// Decode Datadog Agent `/api/v2/logs` JSON array (or single JSON object).
 pub fn decode_datadog_logs(body: &[u8], default_service: &str) -> Option<(Bytes, usize)> {
     let mut enc = OtlpLogBatchEncoder::new("hallow.source.datadog_logs");
-    let mut pos = 0;
-    mini_json::skip_ws(body, &mut pos);
-    let trimmed = &body[pos..];
-
+    let mut records = Records::default();
+    let trimmed = body.trim_ascii();
+    let around = Around {
+        sender: Sender::Datadog,
+        service: default_service,
+        ..Around::default()
+    };
     let mut handle_obj = |obj: &[u8]| -> bool {
-        let mut service = String::new();
-        let mut message = String::new();
-        let mut hostname = String::new();
-        let mut ddsource = String::new();
-        let mut ddtags = String::new();
-        let mut status = String::new();
-        if !mini_json::for_each_object_field(obj, |k, v| match k {
-            "service" => service = mini_json::value_as_string(v),
-            "message" => message = mini_json::value_as_string(v),
-            "hostname" => hostname = mini_json::value_as_string(v),
-            "ddsource" => ddsource = mini_json::value_as_string(v),
-            "ddtags" => ddtags = mini_json::value_as_string(v),
-            "status" => status = mini_json::value_as_string(v),
-            _ => {}
-        }) {
-            return false;
+        let is_object = mini_json::for_each_object_field(obj, |_, _| {});
+        if is_object {
+            records.push_json(&mut enc, obj, &around);
         }
-        let svc = if service.is_empty() {
-            default_service.as_bytes()
-        } else {
-            service.as_bytes()
-        };
-        let body_bytes = if message.is_empty() {
-            obj
-        } else {
-            message.as_bytes()
-        };
-        let sev = severity_text_to_otlp(&status);
-        let mut attrs: Vec<(&[u8], &[u8])> = Vec::with_capacity(3);
-        if !hostname.is_empty() {
-            attrs.push((b"host", hostname.as_bytes()));
-        }
-        if !ddsource.is_empty() {
-            attrs.push((b"dd.source", ddsource.as_bytes()));
-        }
-        if !ddtags.is_empty() {
-            attrs.push((b"dd.tags", ddtags.as_bytes()));
-        }
-        enc.push_record(svc, 0, sev, status.as_bytes(), body_bytes, &attrs);
-        true
+        is_object
     };
 
     if trimmed.starts_with(b"[") {
@@ -787,124 +835,6 @@ pub fn decode_datadog_series(body: &[u8]) -> Option<(Bytes, usize)> {
     enc.finish()
 }
 
-/// Decode Elasticsearch / `OpenSearch` `/_bulk` NDJSON action+document pairs into OTLP logs.
-pub fn decode_elastic_bulk(
-    body: &[u8],
-    default_index: &str,
-    default_service: &str,
-) -> Option<(Bytes, usize)> {
-    let mut enc = OtlpLogBatchEncoder::new("hallow.source.elastic_bulk");
-    let mut lines = body
-        .split(|&b| b == b'\n')
-        .map(|l| l.strip_suffix(b"\r").unwrap_or(l))
-        .filter(|l| !l.is_empty());
-
-    while let Some(action_line) = lines.next() {
-        let mut idx_name = default_index.to_owned();
-        let mut is_delete = false;
-        let parsed = mini_json::for_each_object_field(action_line, |act, meta| {
-            if act == "delete" {
-                is_delete = true;
-            }
-            let _ = mini_json::for_each_object_field(meta, |mk, mv| {
-                if mk == "_index" {
-                    idx_name = mini_json::value_as_string(mv);
-                }
-            });
-        });
-        if !parsed {
-            return None;
-        }
-        if is_delete {
-            continue;
-        }
-        let doc = lines.next()?;
-        let svc = if idx_name.is_empty() {
-            default_service.as_bytes()
-        } else {
-            idx_name.as_bytes()
-        };
-        let mut attrs: Vec<(&[u8], &[u8])> = Vec::with_capacity(1);
-        if !idx_name.is_empty() {
-            attrs.push((b"es.index", idx_name.as_bytes()));
-        }
-        enc.push_record(svc, 0, 9, b"INFO", doc, &attrs);
-    }
-    enc.finish()
-}
-
-/// Decode Grafana Loki `/loki/api/v1/push` JSON stream payloads into OTLP logs.
-pub fn decode_loki_push(body: &[u8], default_service: &str) -> Option<(Bytes, usize)> {
-    let mut enc = OtlpLogBatchEncoder::new("hallow.source.loki");
-    let mut ok = true;
-    if !mini_json::for_each_object_field(body, |k, v| {
-        if k != "streams" {
-            return;
-        }
-        if !mini_json::for_each_array_item(v, |stream_obj| {
-            let mut labels: Vec<(String, String)> = Vec::new();
-            let mut entries: Vec<(u64, String)> = Vec::new();
-            let parsed = mini_json::for_each_object_field(stream_obj, |sk, sv| match sk {
-                "stream" => {
-                    let _ = mini_json::for_each_object_field(sv, |lk, lv| {
-                        labels.push((lk.to_owned(), mini_json::value_as_string(lv)));
-                    });
-                }
-                "values" => {
-                    let _ = mini_json::for_each_array_item(sv, |pair| {
-                        let mut idx = 0;
-                        let mut ts_ns = 0u64;
-                        let mut line = String::new();
-                        let _ = mini_json::for_each_array_item(pair, |cell| {
-                            if idx == 0 {
-                                ts_ns =
-                                    mini_json::value_as_string(cell).parse::<u64>().unwrap_or(0);
-                            } else if idx == 1 {
-                                line = mini_json::value_as_string(cell);
-                            }
-                            idx += 1;
-                        });
-                        if idx >= 2 {
-                            entries.push((ts_ns, line));
-                        }
-                    });
-                }
-                _ => {}
-            });
-            if !parsed {
-                ok = false;
-                return;
-            }
-            let svc_name = labels
-                .iter()
-                .find(|(lk, _)| {
-                    lk == "service_name" || lk == "service" || lk == "app" || lk == "job"
-                })
-                .map_or(default_service, |(_, lv)| lv.as_str());
-            let lbl_refs: Vec<(&[u8], &[u8])> = labels
-                .iter()
-                .map(|(lk, lv)| (lk.as_bytes(), lv.as_bytes()))
-                .collect();
-            for (ts_ns, line) in entries {
-                enc.push_record(
-                    svc_name.as_bytes(),
-                    ts_ns,
-                    9,
-                    b"INFO",
-                    line.as_bytes(),
-                    &lbl_refs,
-                );
-            }
-        }) {
-            ok = false;
-        }
-    }) || !ok
-    {
-        return None;
-    }
-    enc.finish()
-}
-
 /// Decode generic HTTP/Webhook payload (JSON array, single JSON object, NDJSON, or raw lines).
 pub fn decode_webhook_payload(body: &[u8], service: &str) -> Option<(Bytes, usize)> {
     let mut enc = OtlpLogBatchEncoder::new("hallow.source.webhook");
@@ -939,6 +869,7 @@ fn is_datadog_path(path: &str) -> bool {
     path.starts_with("/api/v2/logs")
         || path.starts_with("/api/v2/series")
         || path.starts_with("/v1/input")
+        || path == DATADOG_KEY_CHECK
 }
 
 fn check_splunk_auth(headers: &HeaderMap, expected: &str) -> bool {
@@ -959,28 +890,80 @@ fn check_datadog_auth(headers: &HeaderMap, expected: &str) -> bool {
     constant_time_eq(raw.as_bytes(), expected.as_bytes())
 }
 
-fn check_bearer_auth(headers: &HeaderMap, expected: &str) -> bool {
-    let Some(raw) = headers.get(AUTHORIZATION).and_then(|v| v.to_str().ok()) else {
+/// Whether the token is there: as such, as the password of any user, or as an API key of
+/// Elasticsearch, of which it may be the part after the colon.
+fn has_token(headers: &HeaderMap, expected: &str) -> bool {
+    let given = headers.get(AUTHORIZATION).and_then(|v| v.to_str().ok());
+    let Some((kind, given)) = given.and_then(|given| given.split_once(' ')) else {
         return false;
     };
-    let Some(provided) = raw.strip_prefix("Bearer ") else {
+    let is_it = |given: &[u8]| constant_time_eq(given, expected.as_bytes());
+    if kind.eq_ignore_ascii_case("bearer") {
+        return is_it(given.as_bytes());
+    }
+    let is_key = kind.eq_ignore_ascii_case("apikey");
+    if !is_key && !kind.eq_ignore_ascii_case("basic") {
         return false;
-    };
-    constant_time_eq(provided.as_bytes(), expected.as_bytes())
+    }
+    let pair = crate::kafka_auth::base64_decode(given.trim()).unwrap_or_default();
+    let secret = pair.splitn(2, |b| *b == b':').nth(1);
+    secret.is_some_and(is_it) || (is_key && (is_it(given.as_bytes()) || is_it(&pair)))
 }
 
-async fn read_bounded_body(mut body: Incoming, max_bytes: usize) -> Result<Vec<u8>, ()> {
-    let mut out = Vec::with_capacity(4096);
+const MAX_FIRST_BODY_BYTES: usize = 1024 * 1024;
+
+/// Read a bounded HTTP body, passing a single data frame through zero-copy.
+async fn read_bounded_body<B>(mut body: B, max_bytes: usize) -> Result<Bytes, ()>
+where
+    B: hyper::body::Body<Data = Bytes> + Unpin,
+{
+    let mut first: Option<Bytes> = None;
+    let mut out: Vec<u8> = Vec::new();
     while let Some(frame_res) = body.frame().await {
         let frame = frame_res.map_err(|_| ())?;
-        if let Ok(data) = frame.into_data() {
-            if out.len().saturating_add(data.len()) > max_bytes {
+        let Ok(data) = frame.into_data() else {
+            continue;
+        };
+        if data.is_empty() {
+            continue;
+        }
+        if out.is_empty() {
+            let Some(prev) = first.take() else {
+                if data.len() > max_bytes {
+                    return Err(());
+                }
+                first = Some(data);
+                continue;
+            };
+            let total = prev.len().saturating_add(data.len());
+            if total > max_bytes {
                 return Err(());
             }
+            // (the length is what the sender says: not more than this is set aside for it at once)
+            let hint = usize::try_from(body.size_hint().lower()).unwrap_or(0);
+            let cap = total
+                .saturating_add(hint)
+                .clamp(4096, MAX_FIRST_BODY_BYTES)
+                .min(max_bytes)
+                .max(total);
+            out = Vec::with_capacity(cap);
+            out.extend_from_slice(&prev);
+            out.extend_from_slice(&data);
+        } else if out.len().saturating_add(data.len()) > max_bytes {
+            return Err(());
+        } else {
             out.extend_from_slice(&data);
         }
     }
-    Ok(out)
+    if out.is_empty() {
+        Ok(first.unwrap_or_default())
+    } else {
+        // (the logs keep it as long as they wait)
+        if out.capacity() > 2 * out.len() {
+            out.shrink_to_fit();
+        }
+        Ok(Bytes::from(out))
+    }
 }
 
 fn json_resp(status: StatusCode, body: &'static str) -> Response<Full<Bytes>> {
@@ -1502,6 +1485,14 @@ mod tests {
         assert!(decode_splunk_hec_raw(b"\n\r\n", "", "d").is_none());
         assert!(decode_datadog_logs(b"bad", "d").is_none());
         assert!(decode_datadog_logs(br#"{"message":"single-obj","service":"s1"}"#, "d").is_some());
+        // Its own fields come along.
+        let (sent, _) = decode_datadog_logs(
+            br#"[{"message":"paid","service":"shop","order":{"id":7},"buyer":"amy"}]"#,
+            "d",
+        )
+        .unwrap();
+        let sent = String::from_utf8_lossy(&sent).into_owned();
+        assert!(sent.contains("order.id") && sent.contains("buyer") && sent.contains("amy"));
         assert!(decode_datadog_series(b"bad").is_none());
         assert!(
             decode_datadog_series(
@@ -1509,19 +1500,150 @@ mod tests {
             )
             .is_some()
         );
-        assert!(decode_elastic_bulk(b"bad", "", "d").is_none());
-        assert!(
-            decode_elastic_bulk(
-                b"{\"create\":{}}\n{\"msg\":\"c\"}\n{\"update\":{\"_index\":\"u\"}}\n{\"doc\":{\"x\":1}}\n",
-                "def-idx",
-                "d",
-            )
-            .is_some()
-        );
-        assert!(decode_loki_push(b"bad", "d").is_none());
         assert!(decode_webhook_payload(b"   ", "d").is_none());
         assert!(decode_webhook_payload(br#"{"single":"obj"}"#, "d").is_some());
         assert!(decode_webhook_payload(b"line1\nline2\n", "d").is_some());
+    }
+
+    #[tokio::test]
+    #[allow(clippy::too_many_lines)]
+    async fn agents_find_the_server_that_they_know() {
+        use crate::destinations::snappy_compress;
+        use crate::kafka_auth::base64_encode;
+
+        let sink = Arc::new(TestSink::default());
+        let metrics = Arc::new(SourceMetrics::default());
+        let (tx, rx) = watch::channel(false);
+        let cfg = HttpIntakeConfig {
+            enabled: true,
+            addr: "127.0.0.1:0".to_owned(),
+            bearer_token: "secret".to_owned(),
+            datadog_api_key: "dd".to_owned(),
+            ..Default::default()
+        };
+        let handle = spawn_http_intake_source(
+            &cfg,
+            Arc::clone(&sink) as Arc<dyn SourceSink>,
+            Arc::clone(&metrics),
+            rx,
+        )
+        .unwrap();
+        let addr = handle.addr.unwrap();
+        let client = Client::builder(TokioExecutor::new()).build_http();
+        let ask = async |method: Method, path: &str, headers: &[(&str, &str)], body: Vec<u8>| {
+            let mut request = Request::builder()
+                .method(method)
+                .uri(format!("http://{addr}{path}"));
+            for (name, value) in headers {
+                request = request.header(*name, *value);
+            }
+            let request = request.body(Full::new(Bytes::from(body))).unwrap();
+            let answer = client.request(request).await.unwrap();
+            let is_elastic = answer.headers().contains_key("x-elastic-product");
+            let status = answer.status().as_u16();
+            let body = answer.into_body().collect().await.unwrap().to_bytes();
+            let body = String::from_utf8(body.to_vec()).unwrap();
+            (status, is_elastic, body)
+        };
+        let get = async |path: &str, headers: &[(&str, &str)]| {
+            ask(Method::GET, path, headers, Vec::new()).await
+        };
+
+        // The token may come in any of the ways that the clients of Elasticsearch have.
+        let basic = format!("Basic {}", base64_encode(b"any:secret"));
+        let key = format!("ApiKey {}", base64_encode(b"id:secret"));
+        for good in [
+            &*basic,
+            &*key,
+            "ApiKey secret",
+            "Bearer secret",
+            "bearer secret",
+        ] {
+            let headers = [
+                ("authorization", good),
+                ("user-agent", "Elastic-filebeat/9.2.1 (x)"),
+            ];
+            let (status, is_elastic, body) = get("/", &headers).await;
+            assert_eq!((status, is_elastic), (200, true), "{good}");
+            assert!(body.contains(r#""number":"9.2.1""#), "{body}");
+        }
+        let wrong = format!("Basic {}", base64_encode(b"secret:other"));
+        for bad in [
+            &*wrong,
+            "Basic secret",
+            "Basic %",
+            "Digest secret",
+            "secret",
+        ] {
+            assert_eq!(get("/", &[("authorization", bad)]).await.0, 401, "{bad}");
+        }
+        assert_eq!(get("/", &[]).await.0, 401);
+
+        let token = ("authorization", "Bearer secret");
+        let bulk = b"{\"create\":{}}\n{\"message\":\"a\"}\n".to_vec();
+        for method in [Method::POST, Method::PUT] {
+            let sent = ask(method, "/shop-2026.12.29/_bulk", &[token], bulk.clone()).await;
+            let items = r#""items":[{"create":{"_index":"shop-2026.12.29","status":201}}]}"#;
+            assert_eq!((sent.0, sent.1), (200, true));
+            assert!(sent.2.ends_with(items), "{}", sent.2);
+        }
+        let template = ask(Method::PUT, "/_index_template/x", &[token], b"{}".to_vec()).await;
+        assert_eq!(template.2, r#"{"acknowledged":true}"#);
+        let only_delete = b"{\"delete\":{\"_index\":\"a\"}}\n".to_vec();
+        assert_eq!(
+            ask(Method::POST, "/_bulk", &[token], only_delete).await.0,
+            200
+        );
+        assert_eq!(
+            ask(Method::POST, "/_bulk", &[token], b"x".to_vec()).await.0,
+            400
+        );
+
+        // Loki's agents send Protobuf.
+        assert_eq!(get("/ready", &[]).await.0, 200);
+        let stream =
+            b"\x0a\x1c\x0a\x0c{app=\"shop\"}\x12\x0c\x0a\x06\x08\x80\xe2\xcf\xaa\x06\x12\x02hi";
+        let headers = [token, ("content-type", "application/x-protobuf")];
+        let push = ask(
+            Method::POST,
+            "/loki/api/v1/push",
+            &headers,
+            snappy_compress(stream),
+        )
+        .await;
+        assert_eq!(push.0, 204);
+
+        // Splunk's have a version in the path, and Datadog's ask with an empty log.
+        assert_eq!(get("/services/collector/health/1.0", &[]).await.0, 200);
+        let event = br#"{"event":"x"}"#.to_vec();
+        let sent = ask(Method::POST, "/services/collector/event/1.0", &[], event).await;
+        assert_eq!(sent.0, 200);
+        let key = ("dd-api-key", "dd");
+        assert_eq!(get("/api/v1/validate", &[key]).await.0, 200);
+        assert_eq!(get("/api/v1/validate", &[]).await.0, 403);
+        for empty in ["{}", "[]", " [{}] "] {
+            let sent = ask(Method::POST, "/api/v2/logs", &[key], empty.into()).await;
+            assert_eq!(sent.0, 202, "{empty}");
+        }
+
+        let logs: Vec<String> = {
+            let batches = sink.logs.lock().unwrap();
+            batches
+                .iter()
+                .flat_map(|otlp| crate::sources::records::seen(otlp))
+                .collect()
+        };
+        assert_eq!(
+            logs,
+            [
+                r#"shop INFO a | es.index="shop-2026.12.29""#,
+                r#"shop INFO a | es.index="shop-2026.12.29""#,
+                r#"shop INFO hi @1700000000000000000 | app="shop""#,
+                "http-intake INFO x |",
+            ]
+        );
+        let _ = tx.send(true);
+        handle.join().await;
     }
 
     #[tokio::test]
@@ -1608,5 +1730,65 @@ mod tests {
 
         let _ = tx.send(true);
         handle.join().await;
+    }
+
+    #[tokio::test]
+    async fn read_bounded_body_zero_copies_single_frame_and_enforces_limit() {
+        use hyper::body::{Body, Frame};
+        use std::collections::VecDeque;
+        use std::pin::Pin;
+        use std::task::{Context, Poll};
+
+        struct ChunkBody(VecDeque<Bytes>);
+        impl Body for ChunkBody {
+            type Data = Bytes;
+            type Error = Infallible;
+            fn poll_frame(
+                mut self: Pin<&mut Self>,
+                _cx: &mut Context<'_>,
+            ) -> Poll<Option<Result<Frame<Self::Data>, Self::Error>>> {
+                Poll::Ready(self.0.pop_front().map(|b| Ok(Frame::data(b))))
+            }
+        }
+
+        // Empty body
+        let empty = read_bounded_body(ChunkBody(VecDeque::new()), 16)
+            .await
+            .unwrap();
+        assert!(empty.is_empty());
+
+        // Single non-empty frame (even after an empty frame) stays zero-copy
+        let single = Bytes::from(vec![b'a'; 1024]);
+        let ptr = single.as_ptr();
+        let got = read_bounded_body(
+            ChunkBody(VecDeque::from([Bytes::new(), single.clone()])),
+            1024,
+        )
+        .await
+        .unwrap();
+        assert_eq!(got.as_ptr(), ptr);
+        assert_eq!(got.len(), 1024);
+
+        // Single frame over limit fails
+        assert!(
+            read_bounded_body(ChunkBody(VecDeque::from([single])), 1023)
+                .await
+                .is_err()
+        );
+
+        // Multi-frame joins accurately up to limit and rejects over limit
+        let parts = VecDeque::from([
+            Bytes::from_static(b"hello "),
+            Bytes::new(),
+            Bytes::from_static(b"world"),
+            Bytes::from_static(b"!"),
+        ]);
+        assert_eq!(
+            read_bounded_body(ChunkBody(parts.clone()), 12)
+                .await
+                .unwrap(),
+            Bytes::from_static(b"hello world!")
+        );
+        assert!(read_bounded_body(ChunkBody(parts), 11).await.is_err());
     }
 }

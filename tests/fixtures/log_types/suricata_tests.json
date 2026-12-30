@@ -1,0 +1,336 @@
+{
+  "id": "suricata",
+  "upstream_repo": "DataDog/integrations-core",
+  "upstream_commit": "2627b93a14969f0006156d0c58514ed9950f6bb8",
+  "upstream_path": "suricata/assets/logs/suricata_tests.yaml",
+  "license": "BSD-3-Clause",
+  "tests": [
+    {
+      "sample": "{\n  \"tx_id\" : 0,\n  \"app_proto\" : \"http\",\n  \"in_iface\" : \"ens160\",\n  \"src_ip\" : \"10.10.10.10\",\n  \"src_port\" : 39952,\n  \"community_id\" : \"1:l3GiQDaN0AKDeOe6TVIqMakFW98=\",\n  \"event_type\" : \"alert\",\n  \"alert\" : {\n    \"severity\" : 3,\n    \"signature_id\" : 2013504,\n    \"rev\" : 6,\n    \"metadata\" : {\n      \"updated_at\" : [ \"2020_04_22\" ],\n      \"former_category\" : [ \"POLICY\" ],\n      \"created_at\" : [ \"2011_08_31\" ]\n    },\n    \"gid\" : 1,\n    \"signature\" : \"ET POLICY GNU/Linux APT User-Agent Outbound likely related to package management\",\n    \"action\" : \"allowed\",\n    \"category\" : \"Not Suspicious Traffic\"\n  },\n  \"flow_id\" : 2192789171815790,\n  \"dest_ip\" : \"20.20.20.20\",\n  \"proto\" : \"TCP\",\n  \"http\" : {\n    \"hostname\" : \"in.archive.ubuntu.com\",\n    \"protocol\" : \"HTTP/1.1\",\n    \"http_method\" : \"GET\",\n    \"http_content_type\" : \"application/vnd.debian.binary-package\",\n    \"length\" : 1158,\n    \"url\" : \"/ubuntu/pool/main/u/util-linux/bsdutils_2.34-0.1ubuntu9.6_amd64.deb\",\n    \"http_user_agent\" : \"Debian APT-HTTP/1.3 (2.0.9) non-interactive\",\n    \"status\" : 200\n  },\n  \"dest_port\" : 80,\n  \"pkt_src\" : \"wire/pcap\",\n  \"flow\" : {\n    \"src_ip\" : \"10.10.10.10\",\n    \"src_port\" : 39952,\n    \"pkts_toserver\" : 4,\n    \"dest_ip\" : \"20.20.20.20\",\n    \"start\" : \"2024-04-25T03:06:31.576084+0530\",\n    \"bytes_toclient\" : 12252,\n    \"bytes_toserver\" : 442,\n    \"pkts_toclient\" : 10,\n    \"dest_port\" : 80\n  },\n  \"timestamp\" : \"2024-04-25T03:06:32.258446+0530\",\n  \"direction\" : \"to_server\"\n}",
+      "expected_custom": {
+        "alert": {
+          "action": "allowed",
+          "category": "Not Suspicious Traffic",
+          "gid": 1,
+          "metadata": {
+            "created_at": [
+              "2011_08_31"
+            ],
+            "former_category": [
+              "POLICY"
+            ],
+            "updated_at": [
+              "2020_04_22"
+            ]
+          },
+          "rev": 6,
+          "severity": 3,
+          "signature": "ET POLICY GNU/Linux APT User-Agent Outbound likely related to package management",
+          "signature_id": 2013504
+        },
+        "alert_severity": "Info",
+        "app_proto": "http",
+        "community_id": "1:l3GiQDaN0AKDeOe6TVIqMakFW98=",
+        "direction": "to_server",
+        "event_type": "alert",
+        "flow": {
+          "dest_ip": "20.20.20.20",
+          "dest_port": 80,
+          "src_ip": "10.10.10.10",
+          "src_port": 39952,
+          "start": "2024-04-25T03:06:31.576084+0530"
+        },
+        "flow_id": 2192789171815790,
+        "http": {
+          "http_content_type": "application/vnd.debian.binary-package",
+          "length": 1158,
+          "method": "GET",
+          "protocol": "HTTP/1.1",
+          "status_category": "Successful",
+          "status_code": 200,
+          "url": "http://in.archive.ubuntu.com/ubuntu/pool/main/u/util-linux/bsdutils_2.34-0.1ubuntu9.6_amd64.deb",
+          "url_details": {
+            "host": "in.archive.ubuntu.com",
+            "path": "/ubuntu/pool/main/u/util-linux/bsdutils_2.34-0.1ubuntu9.6_amd64.deb"
+          },
+          "useragent": "Debian APT-HTTP/1.3 (2.0.9) non-interactive"
+        },
+        "in_iface": "ens160",
+        "network": {
+          "bytes_read": 442,
+          "bytes_written": 12252,
+          "client": {
+            "ip": "10.10.10.10",
+            "port": 39952
+          },
+          "destination": {
+            "ip": "20.20.20.20",
+            "port": 80
+          }
+        },
+        "pkt_src": "wire/pcap",
+        "suricata": {
+          "flow": {
+            "pkts_toclient": 10,
+            "pkts_toserver": 4
+          },
+          "proto": "TCP"
+        },
+        "timestamp": "2024-04-25T03:06:32.258446+0530",
+        "tx_id": 0
+      },
+      "expected_message": "{\n  \"tx_id\" : 0,\n  \"app_proto\" : \"http\",\n  \"in_iface\" : \"ens160\",\n  \"src_ip\" : \"10.10.10.10\",\n  \"src_port\" : 39952,\n  \"community_id\" : \"1:l3GiQDaN0AKDeOe6TVIqMakFW98=\",\n  \"event_type\" : \"alert\",\n  \"alert\" : {\n    \"severity\" : 3,\n    \"signature_id\" : 2013504,\n    \"rev\" : 6,\n    \"metadata\" : {\n      \"updated_at\" : [ \"2020_04_22\" ],\n      \"former_category\" : [ \"POLICY\" ],\n      \"created_at\" : [ \"2011_08_31\" ]\n    },\n    \"gid\" : 1,\n    \"signature\" : \"ET POLICY GNU/Linux APT User-Agent Outbound likely related to package management\",\n    \"action\" : \"allowed\",\n    \"category\" : \"Not Suspicious Traffic\"\n  },\n  \"flow_id\" : 2192789171815790,\n  \"dest_ip\" : \"20.20.20.20\",\n  \"proto\" : \"TCP\",\n  \"http\" : {\n    \"hostname\" : \"in.archive.ubuntu.com\",\n    \"protocol\" : \"HTTP/1.1\",\n    \"http_method\" : \"GET\",\n    \"http_content_type\" : \"application/vnd.debian.binary-package\",\n    \"length\" : 1158,\n    \"url\" : \"/ubuntu/pool/main/u/util-linux/bsdutils_2.34-0.1ubuntu9.6_amd64.deb\",\n    \"http_user_agent\" : \"Debian APT-HTTP/1.3 (2.0.9) non-interactive\",\n    \"status\" : 200\n  },\n  \"dest_port\" : 80,\n  \"pkt_src\" : \"wire/pcap\",\n  \"flow\" : {\n    \"src_ip\" : \"10.10.10.10\",\n    \"src_port\" : 39952,\n    \"pkts_toserver\" : 4,\n    \"dest_ip\" : \"20.20.20.20\",\n    \"start\" : \"2024-04-25T03:06:31.576084+0530\",\n    \"bytes_toclient\" : 12252,\n    \"bytes_toserver\" : 442,\n    \"pkts_toclient\" : 10,\n    \"dest_port\" : 80\n  },\n  \"timestamp\" : \"2024-04-25T03:06:32.258446+0530\",\n  \"direction\" : \"to_server\"\n}",
+      "expected_status": "info",
+      "expected_service": "alert",
+      "expected_timestamp": 1713994592258,
+      "expected_tags": [
+        "source:LOGS_SOURCE"
+      ]
+    },
+    {
+      "sample": "{\n  \"in_iface\" : \"ens160\",\n  \"src_ip\" : \"10.10.10.10\",\n  \"src_port\" : 138,\n  \"community_id\" : \"1:2ae4Z1d+/DRATT+AKFH+qkii5YE=\",\n  \"event_type\" : \"flow\",\n  \"flow_id\" : 674704251484567,\n  \"dest_ip\" : \"20.20.20.20\",\n  \"proto\" : \"UDP\",\n  \"app_proto\" : \"failed\",\n  \"dest_port\" : 138,\n  \"flow\" : {\n    \"reason\" : \"timeout\",\n    \"pkts_toserver\" : 1,\n    \"alerted\" : false,\n    \"start\" : \"2024-04-25T03:06:02.353699+0530\",\n    \"bytes_toclient\" : 0,\n    \"end\" : \"2024-04-25T03:06:02.353699+0530\",\n    \"state\" : \"new\",\n    \"bytes_toserver\" : 243,\n    \"pkts_toclient\" : 0,\n    \"age\" : 0\n  },\n  \"timestamp\" : \"2024-04-25T03:06:41.058582+0530\"\n}",
+      "expected_custom": {
+        "app_proto": "failed",
+        "community_id": "1:2ae4Z1d+/DRATT+AKFH+qkii5YE=",
+        "event_type": "flow",
+        "flow": {
+          "alerted": false,
+          "end": "2024-04-25T03:06:02.353699+0530",
+          "reason": "timeout",
+          "start": "2024-04-25T03:06:02.353699+0530",
+          "state": "new"
+        },
+        "flow_id": 674704251484567,
+        "in_iface": "ens160",
+        "network": {
+          "bytes_read": 243,
+          "bytes_written": 0,
+          "client": {
+            "ip": "10.10.10.10",
+            "port": 138
+          },
+          "destination": {
+            "ip": "20.20.20.20",
+            "port": 138
+          }
+        },
+        "suricata": {
+          "flow": {
+            "age": 0,
+            "pkts_toclient": 0,
+            "pkts_toserver": 1
+          },
+          "proto": "UDP"
+        },
+        "timestamp": "2024-04-25T03:06:41.058582+0530"
+      },
+      "expected_message": "{\n  \"in_iface\" : \"ens160\",\n  \"src_ip\" : \"10.10.10.10\",\n  \"src_port\" : 138,\n  \"community_id\" : \"1:2ae4Z1d+/DRATT+AKFH+qkii5YE=\",\n  \"event_type\" : \"flow\",\n  \"flow_id\" : 674704251484567,\n  \"dest_ip\" : \"20.20.20.20\",\n  \"proto\" : \"UDP\",\n  \"app_proto\" : \"failed\",\n  \"dest_port\" : 138,\n  \"flow\" : {\n    \"reason\" : \"timeout\",\n    \"pkts_toserver\" : 1,\n    \"alerted\" : false,\n    \"start\" : \"2024-04-25T03:06:02.353699+0530\",\n    \"bytes_toclient\" : 0,\n    \"end\" : \"2024-04-25T03:06:02.353699+0530\",\n    \"state\" : \"new\",\n    \"bytes_toserver\" : 243,\n    \"pkts_toclient\" : 0,\n    \"age\" : 0\n  },\n  \"timestamp\" : \"2024-04-25T03:06:41.058582+0530\"\n}",
+      "expected_status": null,
+      "expected_service": "flow",
+      "expected_timestamp": 1713994601058,
+      "expected_tags": [
+        "source:LOGS_SOURCE"
+      ]
+    },
+    {
+      "sample": "{\n  \"tx_id\" : 0,\n  \"in_iface\" : \"ens160\",\n  \"src_ip\" : \"10.10.10.10\",\n  \"src_port\" : 44182,\n  \"community_id\" : \"1:E5ndQkn6JkiIdEaXeLRB6yJO7Ps=\",\n  \"event_type\" : \"http\",\n  \"flow_id\" : 891677046600244,\n  \"dest_ip\" : \"20.20.20.20\",\n  \"proto\" : \"TCP\",\n  \"http\" : {\n    \"hostname\" : \"in.archive.ubuntu.com\",\n    \"protocol\" : \"HTTP/1.1\",\n    \"http_method\" : \"GET\",\n    \"http_content_type\" : \"application/vnd.debian.binary-package\",\n    \"length\" : 95188,\n    \"url\" : \"/ubuntu/pool/main/k/klibc/klibc-utils_2.0.7-1ubuntu5.2_amd64.deb\",\n    \"http_user_agent\" : \"Debian APT-HTTP/1.3 (2.0.9) non-interactive\",\n    \"status\" : 200\n  },\n  \"dest_port\" : 80,\n  \"pkt_src\" : \"wire/pcap\",\n  \"timestamp\" : \"2024-04-25T03:06:53.130838+0530\"\n}",
+      "expected_custom": {
+        "community_id": "1:E5ndQkn6JkiIdEaXeLRB6yJO7Ps=",
+        "event_type": "http",
+        "flow_id": 891677046600244,
+        "http": {
+          "http_content_type": "application/vnd.debian.binary-package",
+          "length": 95188,
+          "method": "GET",
+          "protocol": "HTTP/1.1",
+          "status_category": "Successful",
+          "status_code": 200,
+          "url": "http://in.archive.ubuntu.com/ubuntu/pool/main/k/klibc/klibc-utils_2.0.7-1ubuntu5.2_amd64.deb",
+          "url_details": {
+            "host": "in.archive.ubuntu.com",
+            "path": "/ubuntu/pool/main/k/klibc/klibc-utils_2.0.7-1ubuntu5.2_amd64.deb"
+          },
+          "useragent": "Debian APT-HTTP/1.3 (2.0.9) non-interactive"
+        },
+        "in_iface": "ens160",
+        "network": {
+          "client": {
+            "ip": "10.10.10.10",
+            "port": 44182
+          },
+          "destination": {
+            "ip": "20.20.20.20",
+            "port": 80
+          }
+        },
+        "pkt_src": "wire/pcap",
+        "suricata": {
+          "proto": "TCP"
+        },
+        "timestamp": "2024-04-25T03:06:53.130838+0530",
+        "tx_id": 0
+      },
+      "expected_message": "{\n  \"tx_id\" : 0,\n  \"in_iface\" : \"ens160\",\n  \"src_ip\" : \"10.10.10.10\",\n  \"src_port\" : 44182,\n  \"community_id\" : \"1:E5ndQkn6JkiIdEaXeLRB6yJO7Ps=\",\n  \"event_type\" : \"http\",\n  \"flow_id\" : 891677046600244,\n  \"dest_ip\" : \"20.20.20.20\",\n  \"proto\" : \"TCP\",\n  \"http\" : {\n    \"hostname\" : \"in.archive.ubuntu.com\",\n    \"protocol\" : \"HTTP/1.1\",\n    \"http_method\" : \"GET\",\n    \"http_content_type\" : \"application/vnd.debian.binary-package\",\n    \"length\" : 95188,\n    \"url\" : \"/ubuntu/pool/main/k/klibc/klibc-utils_2.0.7-1ubuntu5.2_amd64.deb\",\n    \"http_user_agent\" : \"Debian APT-HTTP/1.3 (2.0.9) non-interactive\",\n    \"status\" : 200\n  },\n  \"dest_port\" : 80,\n  \"pkt_src\" : \"wire/pcap\",\n  \"timestamp\" : \"2024-04-25T03:06:53.130838+0530\"\n}",
+      "expected_status": null,
+      "expected_service": "http",
+      "expected_timestamp": 1713994613130,
+      "expected_tags": [
+        "source:LOGS_SOURCE"
+      ]
+    },
+    {
+      "sample": "{\n  \"in_iface\" : \"ens160\",\n  \"src_ip\" : \"10.10.10.10\",\n  \"src_port\" : 36980,\n  \"community_id\" : \"1:mRIoKCzYJvKosz+YNdT+SWSclHg=\",\n  \"event_type\" : \"dns\",\n  \"flow_id\" : 370400192513559,\n  \"dest_ip\" : \"20.20.20.20\",\n  \"proto\" : \"UDP\",\n  \"dns\" : {\n    \"qr\" : true,\n    \"rd\" : true,\n    \"flags\" : \"8180\",\n    \"rrname\" : \"_http._tcp.in.archive.ubuntu.com\",\n    \"rcode\" : \"NOERROR\",\n    \"id\" : 51436,\n    \"type\" : \"answer\",\n    \"opcode\" : 0,\n    \"version\" : 2,\n    \"authorities\" : [ {\n      \"soa\" : {\n        \"rname\" : \"hostmaster.canonical.com\",\n        \"serial\" : 2018058001,\n        \"expire\" : 604800,\n        \"refresh\" : 10800,\n        \"mname\" : \"ns1.canonical.com\",\n        \"minimum\" : 3600,\n        \"retry\" : 3600\n      },\n      \"rrname\" : \"ubuntu.com\",\n      \"ttl\" : 412,\n      \"rrtype\" : \"SOA\"\n    } ],\n    \"ra\" : true,\n    \"rrtype\" : \"SRV\"\n  },\n  \"dest_port\" : 53,\n  \"pkt_src\" : \"wire/pcap\",\n  \"timestamp\" : \"2024-04-25T03:10:41.151776+0530\"\n}",
+      "expected_custom": {
+        "community_id": "1:mRIoKCzYJvKosz+YNdT+SWSclHg=",
+        "dns": {
+          "authorities": [
+            {
+              "rrname": "ubuntu.com",
+              "rrtype": "SOA",
+              "soa": {
+                "expire": 604800,
+                "minimum": 3600,
+                "mname": "ns1.canonical.com",
+                "refresh": 10800,
+                "retry": 3600,
+                "rname": "hostmaster.canonical.com",
+                "serial": 2018058001
+              },
+              "ttl": 412
+            }
+          ],
+          "flags": {
+            "rcode": "NOERROR"
+          },
+          "id": 51436,
+          "opcode": 0,
+          "qr": true,
+          "question": {
+            "name": "_http._tcp.in.archive.ubuntu.com",
+            "type": "SRV"
+          },
+          "ra": true,
+          "rd": true,
+          "type": "answer",
+          "version": 2
+        },
+        "event_type": "dns",
+        "flow_id": 370400192513559,
+        "in_iface": "ens160",
+        "network": {
+          "client": {
+            "ip": "10.10.10.10",
+            "port": 36980
+          },
+          "destination": {
+            "ip": "20.20.20.20",
+            "port": 53
+          }
+        },
+        "pkt_src": "wire/pcap",
+        "suricata": {
+          "dns": {
+            "flags": "8180"
+          },
+          "proto": "UDP"
+        },
+        "timestamp": "2024-04-25T03:10:41.151776+0530"
+      },
+      "expected_message": "{\n  \"in_iface\" : \"ens160\",\n  \"src_ip\" : \"10.10.10.10\",\n  \"src_port\" : 36980,\n  \"community_id\" : \"1:mRIoKCzYJvKosz+YNdT+SWSclHg=\",\n  \"event_type\" : \"dns\",\n  \"flow_id\" : 370400192513559,\n  \"dest_ip\" : \"20.20.20.20\",\n  \"proto\" : \"UDP\",\n  \"dns\" : {\n    \"qr\" : true,\n    \"rd\" : true,\n    \"flags\" : \"8180\",\n    \"rrname\" : \"_http._tcp.in.archive.ubuntu.com\",\n    \"rcode\" : \"NOERROR\",\n    \"id\" : 51436,\n    \"type\" : \"answer\",\n    \"opcode\" : 0,\n    \"version\" : 2,\n    \"authorities\" : [ {\n      \"soa\" : {\n        \"rname\" : \"hostmaster.canonical.com\",\n        \"serial\" : 2018058001,\n        \"expire\" : 604800,\n        \"refresh\" : 10800,\n        \"mname\" : \"ns1.canonical.com\",\n        \"minimum\" : 3600,\n        \"retry\" : 3600\n      },\n      \"rrname\" : \"ubuntu.com\",\n      \"ttl\" : 412,\n      \"rrtype\" : \"SOA\"\n    } ],\n    \"ra\" : true,\n    \"rrtype\" : \"SRV\"\n  },\n  \"dest_port\" : 53,\n  \"pkt_src\" : \"wire/pcap\",\n  \"timestamp\" : \"2024-04-25T03:10:41.151776+0530\"\n}",
+      "expected_status": null,
+      "expected_service": "dns",
+      "expected_timestamp": 1713994841151,
+      "expected_tags": [
+        "source:LOGS_SOURCE"
+      ]
+    },
+    {
+      "sample": "{\n  \"in_iface\" : \"ens160\",\n  \"src_ip\" : \"10.10.10.10\",\n  \"src_port\" : 67,\n  \"community_id\" : \"1:8WHSuznco6czcpxAeRFNW/Rlq88=\",\n  \"event_type\" : \"dhcp\",\n  \"flow_id\" : 806218797870847,\n  \"dest_ip\" : \"20.20.20.20\",\n  \"proto\" : \"UDP\",\n  \"dest_port\" : 68,\n  \"pkt_src\" : \"wire/pcap\",\n  \"dhcp\" : {\n    \"client_mac\" : \"00:00:00:00:00:00\",\n    \"dhcp_type\" : \"ack\",\n    \"id\" : 609205267,\n    \"assigned_ip\" : \"0.0.0.0\",\n    \"type\" : \"reply\"\n  },\n  \"timestamp\" : \"2024-04-25T06:09:30.777536+0530\"\n}",
+      "expected_custom": {
+        "community_id": "1:8WHSuznco6czcpxAeRFNW/Rlq88=",
+        "dhcp": {
+          "assigned_ip": "0.0.0.0",
+          "client_mac": "00:00:00:00:00:00",
+          "dhcp_type": "ack",
+          "id": 609205267,
+          "type": "reply"
+        },
+        "event_type": "dhcp",
+        "flow_id": 806218797870847,
+        "in_iface": "ens160",
+        "network": {
+          "client": {
+            "ip": "10.10.10.10",
+            "port": 67
+          },
+          "destination": {
+            "ip": "20.20.20.20",
+            "port": 68
+          }
+        },
+        "pkt_src": "wire/pcap",
+        "suricata": {
+          "proto": "UDP"
+        },
+        "timestamp": "2024-04-25T06:09:30.777536+0530"
+      },
+      "expected_message": "{\n  \"in_iface\" : \"ens160\",\n  \"src_ip\" : \"10.10.10.10\",\n  \"src_port\" : 67,\n  \"community_id\" : \"1:8WHSuznco6czcpxAeRFNW/Rlq88=\",\n  \"event_type\" : \"dhcp\",\n  \"flow_id\" : 806218797870847,\n  \"dest_ip\" : \"20.20.20.20\",\n  \"proto\" : \"UDP\",\n  \"dest_port\" : 68,\n  \"pkt_src\" : \"wire/pcap\",\n  \"dhcp\" : {\n    \"client_mac\" : \"00:00:00:00:00:00\",\n    \"dhcp_type\" : \"ack\",\n    \"id\" : 609205267,\n    \"assigned_ip\" : \"0.0.0.0\",\n    \"type\" : \"reply\"\n  },\n  \"timestamp\" : \"2024-04-25T06:09:30.777536+0530\"\n}",
+      "expected_status": null,
+      "expected_service": "dhcp",
+      "expected_timestamp": 1714005570777,
+      "expected_tags": [
+        "source:LOGS_SOURCE"
+      ]
+    },
+    {
+      "sample": "{\n  \"in_iface\" : \"ens160\",\n  \"src_ip\" : \"10.10.10.10\",\n  \"src_port\" : 55315,\n  \"event_type\" : \"smb\",\n  \"flow_id\" : 1171333647135642,\n  \"dest_ip\" : \"20.20.20.20\",\n  \"proto\" : \"UDP\",\n  \"smb\" : {\n    \"dialect\" : \"unknown\",\n    \"status_code\" : \"0x0\",\n    \"access\" : \"normal\",\n    \"tree_id\" : 1,\n    \"created\" : 0,\n    \"session_id\" : 4398046511201,\n    \"accessed\" : 0,\n    \"command\" : \"SMB2_COMMAND_CREATE\",\n    \"disposition\" : \"FILE_OPEN\",\n    \"filename\" : \"atsvc\",\n    \"size\" : 0,\n    \"modified\" : 0,\n    \"fuid\" : \"0000004d-0000-0000-0005-0000ffffffff\",\n    \"id\" : 1,\n    \"status\" : \"STATUS_SUCCESS\",\n    \"changed\" : 0\n  },\n  \"dest_port\" : 53,\n  \"pkt_src\" : \"wire/pcap\",\n  \"timestamp\" : \"2024-04-25T06:09:30.777536+0530\"\n}",
+      "expected_custom": {
+        "event_type": "smb",
+        "flow_id": 1171333647135642,
+        "in_iface": "ens160",
+        "network": {
+          "client": {
+            "ip": "10.10.10.10",
+            "port": 55315
+          },
+          "destination": {
+            "ip": "20.20.20.20",
+            "port": 53
+          }
+        },
+        "pkt_src": "wire/pcap",
+        "smb": {
+          "access": "normal",
+          "accessed": 0,
+          "changed": 0,
+          "command": "SMB2_COMMAND_CREATE",
+          "created": 0,
+          "dialect": "unknown",
+          "disposition": "FILE_OPEN",
+          "filename": "atsvc",
+          "fuid": "0000004d-0000-0000-0005-0000ffffffff",
+          "id": 1,
+          "modified": 0,
+          "session_id": 4398046511201,
+          "status": "STATUS_SUCCESS",
+          "status_code": "0x0",
+          "tree_id": 1
+        },
+        "suricata": {
+          "proto": "UDP",
+          "smb": {
+            "size": 0
+          }
+        },
+        "timestamp": "2024-04-25T06:09:30.777536+0530"
+      },
+      "expected_message": "{\n  \"in_iface\" : \"ens160\",\n  \"src_ip\" : \"10.10.10.10\",\n  \"src_port\" : 55315,\n  \"event_type\" : \"smb\",\n  \"flow_id\" : 1171333647135642,\n  \"dest_ip\" : \"20.20.20.20\",\n  \"proto\" : \"UDP\",\n  \"smb\" : {\n    \"dialect\" : \"unknown\",\n    \"status_code\" : \"0x0\",\n    \"access\" : \"normal\",\n    \"tree_id\" : 1,\n    \"created\" : 0,\n    \"session_id\" : 4398046511201,\n    \"accessed\" : 0,\n    \"command\" : \"SMB2_COMMAND_CREATE\",\n    \"disposition\" : \"FILE_OPEN\",\n    \"filename\" : \"atsvc\",\n    \"size\" : 0,\n    \"modified\" : 0,\n    \"fuid\" : \"0000004d-0000-0000-0005-0000ffffffff\",\n    \"id\" : 1,\n    \"status\" : \"STATUS_SUCCESS\",\n    \"changed\" : 0\n  },\n  \"dest_port\" : 53,\n  \"pkt_src\" : \"wire/pcap\",\n  \"timestamp\" : \"2024-04-25T06:09:30.777536+0530\"\n}",
+      "expected_status": null,
+      "expected_service": "smb",
+      "expected_timestamp": 1714005570777,
+      "expected_tags": [
+        "source:LOGS_SOURCE"
+      ]
+    }
+  ]
+}

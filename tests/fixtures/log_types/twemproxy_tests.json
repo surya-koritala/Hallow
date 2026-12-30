@@ -1,0 +1,168 @@
+{
+  "id": "twemproxy",
+  "upstream_repo": "DataDog/integrations-core",
+  "upstream_commit": "2627b93a14969f0006156d0c58514ed9950f6bb8",
+  "upstream_path": "twemproxy/assets/logs/twemproxy_tests.yaml",
+  "license": "BSD-3-Clause",
+  "tests": [
+    {
+      "sample": "[Tue Mar 30 15:51:03 2021] nc_proxy.c:206 p 5 listening on '0.0.0.0:6100' in redis pool 0 'situ' with 2 servers",
+      "expected_custom": {
+        "filename": "nc_proxy.c",
+        "hostname": "0.0.0.0",
+        "level": "info",
+        "lineno": 206,
+        "port": "6100",
+        "process": {
+          "id": 5
+        },
+        "timestamp": 1617119463000,
+        "twemproxy": {
+          "pool": {
+            "name": "situ",
+            "number": 0,
+            "servers": 2,
+            "service": "redis"
+          }
+        }
+      },
+      "expected_message": "p 5 listening on '0.0.0.0:6100' in redis pool 0 'situ' with 2 servers",
+      "expected_status": "info",
+      "expected_service": null,
+      "expected_timestamp": 1617119463000,
+      "expected_tags": [
+        "source:LOGS_SOURCE"
+      ]
+    },
+    {
+      "sample": "[2021-03-19 11:24:36.976] nc_ketama.c:120 1 of 1 servers are live for pool 1 'alpha'",
+      "expected_custom": {
+        "filename": "nc_ketama.c",
+        "level": "info",
+        "lineno": 120,
+        "timestamp": 1616153076976,
+        "twemproxy": {
+          "pool": {
+            "name": "alpha",
+            "number": 1
+          },
+          "servers": {
+            "live": 1,
+            "total": 1
+          }
+        }
+      },
+      "expected_message": "1 of 1 servers are live for pool 1 'alpha'",
+      "expected_status": "info",
+      "expected_service": null,
+      "expected_timestamp": 1616153076976,
+      "expected_tags": [
+        "source:LOGS_SOURCE"
+      ]
+    },
+    {
+      "sample": "[2021-03-19 11:24:37.302] nc_proxy.c:213 p 9 listening on '127.0.0.1:22121' in memcache pool 3 'gamma' with 2 servers",
+      "expected_custom": {
+        "filename": "nc_proxy.c",
+        "hostname": "127.0.0.1",
+        "level": "info",
+        "lineno": 213,
+        "port": "22121",
+        "process": {
+          "id": 9
+        },
+        "timestamp": 1616153077302,
+        "twemproxy": {
+          "pool": {
+            "name": "gamma",
+            "number": 3,
+            "servers": 2,
+            "service": "memcache"
+          }
+        }
+      },
+      "expected_message": "p 9 listening on '127.0.0.1:22121' in memcache pool 3 'gamma' with 2 servers",
+      "expected_status": "info",
+      "expected_service": null,
+      "expected_timestamp": 1616153077302,
+      "expected_tags": [
+        "source:LOGS_SOURCE"
+      ]
+    },
+    {
+      "sample": "[2021-03-19 11:24:36.975] nc_server.c:166 init 2 servers in pool 4 'omega'",
+      "expected_custom": {
+        "filename": "nc_server.c",
+        "level": "info",
+        "lineno": 166,
+        "timestamp": 1616153076975,
+        "twemproxy": {
+          "pool": {
+            "name": "omega",
+            "number": 4,
+            "servers": 2
+          }
+        }
+      },
+      "expected_message": "init 2 servers in pool 4 'omega'",
+      "expected_status": "info",
+      "expected_service": null,
+      "expected_timestamp": 1616153076975,
+      "expected_tags": [
+        "source:LOGS_SOURCE"
+      ]
+    },
+    {
+      "sample": "[2021-03-19 11:24:49.387] nc_util.c:505 address resolution of node 'invalid' service '11213' failed: Name or service not known",
+      "expected_custom": {
+        "error": {
+          "message": "address resolution of node 'invalid' service '11213'",
+          "type": "Name or service not known"
+        },
+        "filename": "nc_util.c",
+        "level": "warning",
+        "lineno": 505,
+        "timestamp": 1616153089387
+      },
+      "expected_message": "address resolution of node 'invalid' service '11213' failed: Name or service not known",
+      "expected_status": "warn",
+      "expected_service": null,
+      "expected_timestamp": 1616153089387,
+      "expected_tags": [
+        "source:LOGS_SOURCE"
+      ]
+    },
+    {
+      "sample": "[2021-03-19 11:24:36.975] nc.c:190 run, rabbit run / dig that hole, forget the sun / and when at last the work is done / don't sit down / it's time to dig another one",
+      "expected_custom": {
+        "filename": "nc.c",
+        "level": "info",
+        "lineno": 190,
+        "timestamp": 1616153076975
+      },
+      "expected_message": "run, rabbit run / dig that hole, forget the sun / and when at last the work is done / don't sit down / it's time to dig another one",
+      "expected_status": "info",
+      "expected_service": null,
+      "expected_timestamp": 1616153076975,
+      "expected_tags": [
+        "source:LOGS_SOURCE"
+      ]
+    },
+    {
+      "sample": "[Wed Apr  7 17:02:54 2021] nc.c:190 run, rabbit run / dig that hole, forget the sun / and when at last the work is done / don't sit down / it's time to dig another one",
+      "expected_custom": {
+        "filename": "nc.c",
+        "level": "info",
+        "lineno": 190,
+        "timestamp": 1617814974000
+      },
+      "expected_message": "run, rabbit run / dig that hole, forget the sun / and when at last the work is done / don't sit down / it's time to dig another one",
+      "expected_status": "info",
+      "expected_service": null,
+      "expected_timestamp": 1617814974000,
+      "expected_tags": [
+        "source:LOGS_SOURCE"
+      ]
+    }
+  ]
+}

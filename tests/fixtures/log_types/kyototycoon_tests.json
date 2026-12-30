@@ -1,0 +1,111 @@
+{
+  "id": "kyototycoon",
+  "upstream_repo": "DataDog/integrations-core",
+  "upstream_commit": "2627b93a14969f0006156d0c58514ed9950f6bb8",
+  "upstream_path": "kyototycoon/assets/logs/kyototycoon_tests.yaml",
+  "license": "BSD-3-Clause",
+  "tests": [
+    {
+      "sample": "2020-10-16T11:38:48.063390Z: [SYSTEM]: ================ [START]: pid=1",
+      "expected_custom": {
+        "level": "SYSTEM",
+        "timestamp": 1602848328063
+      },
+      "expected_message": "================ [START]: pid=1",
+      "expected_status": "ok",
+      "expected_service": null,
+      "expected_timestamp": 1602848328063,
+      "expected_tags": [
+        "source:LOGS_SOURCE"
+      ]
+    },
+    {
+      "sample": "2020-10-16T11:38:48.066234Z: [SYSTEM]: server socket opened: expr=:1978 timeout=30.0",
+      "expected_custom": {
+        "level": "SYSTEM",
+        "timestamp": 1602848328066
+      },
+      "expected_message": "server socket opened: expr=:1978 timeout=30.0",
+      "expected_status": "ok",
+      "expected_service": null,
+      "expected_timestamp": 1602848328066,
+      "expected_tags": [
+        "source:LOGS_SOURCE"
+      ]
+    },
+    {
+      "sample": "2020-10-16T11:38:56.803553Z: [INFO]: (172.23.0.1:57458): GET /rpc/report HTTP/1.1: 200",
+      "expected_custom": {
+        "http": {
+          "method": "GET",
+          "status_category": "OK",
+          "status_code": 200,
+          "url": "/rpc/report",
+          "url_details": {
+            "path": "/rpc/report"
+          },
+          "version": "1.1"
+        },
+        "level": "INFO",
+        "network": {
+          "client": {
+            "ip": "172.23.0.1",
+            "port": 57458
+          }
+        },
+        "timestamp": 1602848336803
+      },
+      "expected_message": "2020-10-16T11:38:56.803553Z: [INFO]: (172.23.0.1:57458): GET /rpc/report HTTP/1.1: 200",
+      "expected_status": "info",
+      "expected_service": null,
+      "expected_timestamp": 1602848336803,
+      "expected_tags": [
+        "source:LOGS_SOURCE"
+      ]
+    },
+    {
+      "sample": "2020-10-16T11:45:15.115938Z: [INFO]: (172.23.0.1:57666): GET /not-found HTTP/1.1: 404",
+      "expected_custom": {
+        "http": {
+          "method": "GET",
+          "status_category": "warning",
+          "status_code": 404,
+          "url": "/not-found",
+          "url_details": {
+            "path": "/not-found"
+          },
+          "version": "1.1"
+        },
+        "level": "INFO",
+        "network": {
+          "client": {
+            "ip": "172.23.0.1",
+            "port": 57666
+          }
+        },
+        "timestamp": 1602848715115
+      },
+      "expected_message": "2020-10-16T11:45:15.115938Z: [INFO]: (172.23.0.1:57666): GET /not-found HTTP/1.1: 404",
+      "expected_status": "info",
+      "expected_service": null,
+      "expected_timestamp": 1602848715115,
+      "expected_tags": [
+        "source:LOGS_SOURCE"
+      ]
+    },
+    {
+      "sample": "2020-10-16T11:38:47.141737Z: [SYSTEM]: server stopped",
+      "expected_custom": {
+        "level": "SYSTEM",
+        "timestamp": 1602848327141
+      },
+      "expected_message": "server stopped",
+      "expected_status": "ok",
+      "expected_service": null,
+      "expected_timestamp": 1602848327141,
+      "expected_tags": [
+        "source:LOGS_SOURCE"
+      ]
+    }
+  ]
+}

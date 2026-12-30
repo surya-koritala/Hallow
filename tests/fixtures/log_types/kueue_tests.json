@@ -1,0 +1,518 @@
+{
+  "id": "kueue",
+  "upstream_repo": "DataDog/integrations-core",
+  "upstream_commit": "2627b93a14969f0006156d0c58514ed9950f6bb8",
+  "upstream_path": "kueue/assets/logs/kueue_tests.yaml",
+  "license": "BSD-3-Clause",
+  "tests": [
+    {
+      "sample": "I0803 10:27:51.896624       1 leaderelection.go:258] \"Attempting to acquire leader lease...\" lock=\"kueue-system/c1f6bfd2.kueue.x-k8s.io\"",
+      "expected_custom": {
+        "kueue": {
+          "klog": {
+            "lock": "kueue-system/c1f6bfd2.kueue.x-k8s.io"
+          },
+          "klog_level": "I",
+          "klog_severity": "info",
+          "klog_timestamp": 18527271896
+        },
+        "logger": {
+          "file_name": "leaderelection.go",
+          "line_number": 258,
+          "method_name": "leaderelection.go:258"
+        }
+      },
+      "expected_message": "Attempting to acquire leader lease...",
+      "expected_status": "info",
+      "expected_service": null,
+      "expected_timestamp": 18527271896,
+      "expected_tags": [
+        "source:LOGS_SOURCE"
+      ]
+    },
+    {
+      "sample": "I0803 10:27:57.277311       1 request.go:752] \"Waited before sending request\" delay=\"1.493622897s\" reason=\"client-side throttling, not priority and fairness\" verb=\"GET\" URL=\"https://10.250.0.1:443/apis/kubeflow.org/v2beta1\"",
+      "expected_custom": {
+        "kueue": {
+          "klog": {
+            "URL": "https://10.250.0.1:443/apis/kubeflow.org/v2beta1",
+            "delay": "1.493622897s",
+            "reason": "client-side throttling, not priority and fairness",
+            "verb": "GET"
+          },
+          "klog_level": "I",
+          "klog_severity": "info",
+          "klog_timestamp": 18527277277
+        },
+        "logger": {
+          "file_name": "request.go",
+          "line_number": 752,
+          "method_name": "request.go:752"
+        }
+      },
+      "expected_message": "Waited before sending request",
+      "expected_status": "info",
+      "expected_service": null,
+      "expected_timestamp": 18527277277,
+      "expected_tags": [
+        "source:LOGS_SOURCE"
+      ]
+    },
+    {
+      "sample": "E0803 10:28:29.306177       1 leaderelection.go:461] \"Error retrieving lease lock\" err=\"client rate limiter Wait returned an error: rate: Wait(n=1) would exceed context deadline\" lock=\"kueue-system/c1f6bfd2.kueue.x-k8s.io\"",
+      "expected_custom": {
+        "error": {
+          "message": "client rate limiter Wait returned an error: rate: Wait(n=1) would exceed context deadline"
+        },
+        "kueue": {
+          "klog": {
+            "err": "client rate limiter Wait returned an error: rate: Wait(n=1) would exceed context deadline",
+            "lock": "kueue-system/c1f6bfd2.kueue.x-k8s.io"
+          },
+          "klog_level": "E",
+          "klog_severity": "error",
+          "klog_timestamp": 18527309306
+        },
+        "logger": {
+          "file_name": "leaderelection.go",
+          "line_number": 461,
+          "method_name": "leaderelection.go:461"
+        }
+      },
+      "expected_message": "Error retrieving lease lock",
+      "expected_status": "error",
+      "expected_service": null,
+      "expected_timestamp": 18527309306,
+      "expected_tags": [
+        "source:LOGS_SOURCE"
+      ]
+    },
+    {
+      "sample": "{\n  \"msg\" : \"Scheduling cycle starts\",\n  \"caller\" : \"scheduler/scheduler.go:291\",\n  \"schedulingCycle\" : 1,\n  \"level\" : \"Level(-2)\",\n  \"logger\" : \"scheduler\",\n  \"replica-role\" : \"follower\",\n  \"ts\" : \"2026-08-03T10:28:11.731778613Z\"\n}",
+      "expected_custom": {
+        "kueue": {
+          "klog_level": "Level(-2)",
+          "klog_severity": "debug",
+          "klog_verbosity": 2,
+          "replica_role": "follower"
+        },
+        "logger": {
+          "file_name": "scheduler/scheduler.go",
+          "line_number": 291,
+          "method_name": "scheduler/scheduler.go:291",
+          "name": "scheduler"
+        },
+        "schedulingCycle": 1,
+        "ts": "2026-08-03T10:28:11.731778613Z"
+      },
+      "expected_message": "Scheduling cycle starts",
+      "expected_status": "debug",
+      "expected_service": null,
+      "expected_timestamp": 1785752891731,
+      "expected_tags": [
+        "source:LOGS_SOURCE"
+      ]
+    },
+    {
+      "sample": "{\n  \"msg\" : \"Creating bootstrap manager for certificate generation\",\n  \"caller\" : \"cert/cert.go:50\",\n  \"level\" : \"info\",\n  \"logger\" : \"cert-bootstrap\",\n  \"ts\" : \"2026-08-03T10:27:21.277231234Z\"\n}",
+      "expected_custom": {
+        "kueue": {
+          "klog_level": "info",
+          "klog_severity": "info"
+        },
+        "logger": {
+          "file_name": "cert/cert.go",
+          "line_number": 50,
+          "method_name": "cert/cert.go:50",
+          "name": "cert-bootstrap"
+        },
+        "ts": "2026-08-03T10:27:21.277231234Z"
+      },
+      "expected_message": "Creating bootstrap manager for certificate generation",
+      "expected_status": "info",
+      "expected_service": null,
+      "expected_timestamp": 1785752841277,
+      "expected_tags": [
+        "source:LOGS_SOURCE"
+      ]
+    },
+    {
+      "sample": "{\n  \"msg\" : \"Skipping admission check controller setup: Provisioning Requests not supported (Possible cause: missing or unsupported cluster-autoscaler)\",\n  \"caller\" : \"kueue/main.go:435\",\n  \"stacktrace\" : \"main.setupIndexes\\n\\t/workspace/cmd/kueue/main.go:435\\nmain.main\\n\\t/workspace/cmd/kueue/main.go:354\\nruntime.main\\n\\t/usr/local/go/src/runtime/proc.go:290\",\n  \"level\" : \"error\",\n  \"logger\" : \"setup\",\n  \"error\" : \"no matches for kind \\\"ProvisioningRequest\\\" in version \\\"autoscaling.x-k8s.io/v1\\\"\",\n  \"ts\" : \"2026-08-03T10:27:26.282177792Z\"\n}",
+      "expected_custom": {
+        "error": {
+          "message": "no matches for kind \"ProvisioningRequest\" in version \"autoscaling.x-k8s.io/v1\"",
+          "stack": "main.setupIndexes\n\t/workspace/cmd/kueue/main.go:435\nmain.main\n\t/workspace/cmd/kueue/main.go:354\nruntime.main\n\t/usr/local/go/src/runtime/proc.go:290"
+        },
+        "kueue": {
+          "klog_level": "error",
+          "klog_severity": "error"
+        },
+        "logger": {
+          "file_name": "kueue/main.go",
+          "line_number": 435,
+          "method_name": "kueue/main.go:435",
+          "name": "setup"
+        },
+        "ts": "2026-08-03T10:27:26.282177792Z"
+      },
+      "expected_message": "Skipping admission check controller setup: Provisioning Requests not supported (Possible cause: missing or unsupported cluster-autoscaler)",
+      "expected_status": "error",
+      "expected_service": null,
+      "expected_timestamp": 1785752846282,
+      "expected_tags": [
+        "source:LOGS_SOURCE"
+      ]
+    },
+    {
+      "sample": "{\n  \"msg\" : \"Workload create event\",\n  \"caller\" : \"core/workload_controller.go:1172\",\n  \"level\" : \"Level(-2)\",\n  \"logger\" : \"workload-reconciler\",\n  \"workload\" : {\n    \"name\" : \"job-burst-2-08281\",\n    \"namespace\" : \"default\"\n  },\n  \"replica-role\" : \"follower\",\n  \"queue\" : \"user-queue\",\n  \"ts\" : \"2026-08-03T10:27:53.778502119Z\",\n  \"status\" : \"admitted\"\n}",
+      "expected_custom": {
+        "kueue": {
+          "klog_level": "Level(-2)",
+          "klog_severity": "debug",
+          "klog_verbosity": 2,
+          "replica_role": "follower",
+          "workload": {
+            "name": "job-burst-2-08281",
+            "namespace": "default",
+            "status": "admitted"
+          }
+        },
+        "logger": {
+          "file_name": "core/workload_controller.go",
+          "line_number": 1172,
+          "method_name": "core/workload_controller.go:1172",
+          "name": "workload-reconciler"
+        },
+        "queue": "user-queue",
+        "ts": "2026-08-03T10:27:53.778502119Z"
+      },
+      "expected_message": "Workload create event",
+      "expected_status": "debug",
+      "expected_service": null,
+      "expected_timestamp": 1785752873778,
+      "expected_tags": [
+        "source:LOGS_SOURCE"
+      ]
+    },
+    {
+      "sample": "{\n  \"msg\" : \"LocalQueue create event\",\n  \"caller\" : \"core/localqueue_controller.go:239\",\n  \"level\" : \"Level(-2)\",\n  \"localQueue\" : {\n    \"name\" : \"user-queue\",\n    \"namespace\" : \"default\"\n  },\n  \"logger\" : \"localqueue-reconciler\",\n  \"replica-role\" : \"follower\",\n  \"ts\" : \"2026-08-03T10:27:53.778575906Z\"\n}",
+      "expected_custom": {
+        "kueue": {
+          "klog_level": "Level(-2)",
+          "klog_severity": "debug",
+          "klog_verbosity": 2,
+          "local_queue": "user-queue",
+          "local_queue_namespace": "default",
+          "replica_role": "follower"
+        },
+        "logger": {
+          "file_name": "core/localqueue_controller.go",
+          "line_number": 239,
+          "method_name": "core/localqueue_controller.go:239",
+          "name": "localqueue-reconciler"
+        },
+        "ts": "2026-08-03T10:27:53.778575906Z"
+      },
+      "expected_message": "LocalQueue create event",
+      "expected_status": "debug",
+      "expected_service": null,
+      "expected_timestamp": 1785752873778,
+      "expected_tags": [
+        "source:LOGS_SOURCE"
+      ]
+    },
+    {
+      "sample": "{\n  \"msg\" : \"kueue-controller-manager-797d4f6d67-sjlsm_16cded46-7489-46da-93a2-628df0f2e5c7 became leader\",\n  \"reason\" : \"LeaderElection\",\n  \"caller\" : \"recorder/recorder.go:116\",\n  \"level\" : \"debug\",\n  \"logger\" : \"events\",\n  \"type\" : \"Normal\",\n  \"ts\" : \"2026-08-03T10:28:11.73074468Z\",\n  \"object\" : {\n    \"uid\" : \"dae64fdd-9867-4e20-9c87-e72d98b65da4\",\n    \"apiVersion\" : \"coordination.k8s.io/v1\",\n    \"kind\" : \"Lease\",\n    \"resourceVersion\" : \"358351\",\n    \"namespace\" : \"kueue-system\",\n    \"name\" : \"c1f6bfd2.kueue.x-k8s.io\"\n  }\n}",
+      "expected_custom": {
+        "kueue": {
+          "klog_level": "debug",
+          "klog_severity": "debug",
+          "object": {
+            "name": "c1f6bfd2.kueue.x-k8s.io",
+            "namespace": "kueue-system"
+          },
+          "reason": "LeaderElection"
+        },
+        "logger": {
+          "file_name": "recorder/recorder.go",
+          "line_number": 116,
+          "method_name": "recorder/recorder.go:116",
+          "name": "events"
+        },
+        "object": {
+          "apiVersion": "coordination.k8s.io/v1",
+          "kind": "Lease",
+          "resourceVersion": "358351",
+          "uid": "dae64fdd-9867-4e20-9c87-e72d98b65da4"
+        },
+        "ts": "2026-08-03T10:28:11.73074468Z",
+        "type": "Normal"
+      },
+      "expected_message": "kueue-controller-manager-797d4f6d67-sjlsm_16cded46-7489-46da-93a2-628df0f2e5c7 became leader",
+      "expected_status": "debug",
+      "expected_service": null,
+      "expected_timestamp": 1785752891730,
+      "expected_tags": [
+        "source:LOGS_SOURCE"
+      ]
+    },
+    {
+      "sample": "{\n  \"msg\" : \"Reconciling Job\",\n  \"caller\" : \"jobframework/reconciler.go:394\",\n  \"level\" : \"Level(-2)\",\n  \"logger\" : \"job\",\n  \"namespace\" : \"default\",\n  \"name\" : \"burst-26\",\n  \"replica-role\" : \"leader\",\n  \"reconcileID\" : \"a65e5228-788f-4db5-a033-f19a9eb999e0\",\n  \"job\" : \"default/burst-26\",\n  \"gvk\" : \"batch/v1, Kind=Job\",\n  \"ts\" : \"2026-08-03T10:28:11.833906527Z\"\n}",
+      "expected_custom": {
+        "gvk": "batch/v1, Kind=Job",
+        "job": "default/burst-26",
+        "kueue": {
+          "klog_level": "Level(-2)",
+          "klog_severity": "debug",
+          "klog_verbosity": 2,
+          "object": {
+            "name": "burst-26",
+            "namespace": "default"
+          },
+          "reconcile_id": "a65e5228-788f-4db5-a033-f19a9eb999e0",
+          "replica_role": "leader"
+        },
+        "logger": {
+          "file_name": "jobframework/reconciler.go",
+          "line_number": 394,
+          "method_name": "jobframework/reconciler.go:394",
+          "name": "job"
+        },
+        "ts": "2026-08-03T10:28:11.833906527Z"
+      },
+      "expected_message": "Reconciling Job",
+      "expected_status": "debug",
+      "expected_service": null,
+      "expected_timestamp": 1785752891833,
+      "expected_tags": [
+        "source:LOGS_SOURCE"
+      ]
+    },
+    {
+      "sample": "{\n  \"msg\" : \"received request\",\n  \"level\" : \"Level(-5)\",\n  \"resource\" : {\n    \"resource\" : \"jobs\",\n    \"version\" : \"v1\",\n    \"group\" : \"batch\"\n  },\n  \"logger\" : \"admission\",\n  \"webhookGroup\" : \"batch\",\n  \"webhookKind\" : \"Job\",\n  \"caller\" : \"admission/http.go:117\",\n  \"requestID\" : \"3187ae90-3865-4aa3-b1af-c063f7754c85\",\n  \"namespace\" : \"default\",\n  \"name\" : \"burst-4\",\n  \"replica-role\" : \"leader\",\n  \"user\" : \"kubernetes-admin\",\n  \"ts\" : \"2026-08-04T08:41:13.75886368Z\",\n  \"object\" : {\n    \"name\" : \"burst-4\",\n    \"namespace\" : \"default\"\n  }\n}",
+      "expected_custom": {
+        "kueue": {
+          "klog_level": "Level(-5)",
+          "klog_severity": "debug",
+          "klog_verbosity": 5,
+          "object": {
+            "name": "burst-4",
+            "namespace": "default"
+          },
+          "replica_role": "leader",
+          "request_id": "3187ae90-3865-4aa3-b1af-c063f7754c85",
+          "resource": {
+            "group": "batch",
+            "type": "jobs",
+            "version": "v1"
+          }
+        },
+        "logger": {
+          "file_name": "admission/http.go",
+          "line_number": 117,
+          "method_name": "admission/http.go:117",
+          "name": "admission"
+        },
+        "ts": "2026-08-04T08:41:13.75886368Z",
+        "usr": {
+          "id": "kubernetes-admin"
+        },
+        "webhookGroup": "batch",
+        "webhookKind": "Job"
+      },
+      "expected_message": "received request",
+      "expected_status": "debug",
+      "expected_service": null,
+      "expected_timestamp": 1785832873758,
+      "expected_tags": [
+        "source:LOGS_SOURCE"
+      ]
+    },
+    {
+      "sample": "{\n  \"msg\" : \"wrote response\",\n  \"reason\" : \"\",\n  \"caller\" : \"admission/http.go:163\",\n  \"code\" : 200,\n  \"level\" : \"Level(-5)\",\n  \"requestID\" : \"b4c2fbaa-5b18-48eb-8176-497a56aa4951\",\n  \"allowed\" : true,\n  \"logger\" : \"admission\",\n  \"replica-role\" : \"leader\",\n  \"message\" : \"\",\n  \"ts\" : \"2026-08-04T08:41:15.3384783Z\"\n}",
+      "expected_custom": {
+        "http": {
+          "status_code": 200
+        },
+        "kueue": {
+          "admission": {
+            "allowed": true
+          },
+          "klog_level": "Level(-5)",
+          "klog_severity": "debug",
+          "klog_verbosity": 5,
+          "reason": "",
+          "replica_role": "leader",
+          "request_id": "b4c2fbaa-5b18-48eb-8176-497a56aa4951"
+        },
+        "logger": {
+          "file_name": "admission/http.go",
+          "line_number": 163,
+          "method_name": "admission/http.go:163",
+          "name": "admission"
+        },
+        "ts": "2026-08-04T08:41:15.3384783Z"
+      },
+      "expected_message": "wrote response",
+      "expected_status": "debug",
+      "expected_service": null,
+      "expected_timestamp": 1785832875338,
+      "expected_tags": [
+        "source:LOGS_SOURCE"
+      ]
+    },
+    {
+      "sample": "{\n  \"msg\" : \"Event occurred\",\n  \"reason\" : \"Pending\",\n  \"note\" : \"couldn't assign flavors to pod set main: insufficient unused quota for cpu in flavor default-flavor, 50m more needed\",\n  \"caller\" : \"events/event_broadcaster.go:338\",\n  \"apiVersion\" : \"kueue.x-k8s.io/v1beta2\",\n  \"level\" : \"debug\",\n  \"kind\" : \"Workload\",\n  \"logger\" : \"events\",\n  \"action\" : \"Pending\",\n  \"type\" : \"Warning\",\n  \"ts\" : \"2026-08-04T08:41:16.908615205Z\",\n  \"object\" : {\n    \"name\" : \"job-burst-41-b83db\",\n    \"namespace\" : \"default\"\n  }\n}",
+      "expected_custom": {
+        "action": "Pending",
+        "apiVersion": "kueue.x-k8s.io/v1beta2",
+        "kind": "Workload",
+        "kueue": {
+          "klog_level": "debug",
+          "klog_severity": "debug",
+          "object": {
+            "name": "job-burst-41-b83db",
+            "namespace": "default"
+          },
+          "reason": "Pending"
+        },
+        "logger": {
+          "file_name": "events/event_broadcaster.go",
+          "line_number": 338,
+          "method_name": "events/event_broadcaster.go:338",
+          "name": "events"
+        },
+        "note": "couldn't assign flavors to pod set main: insufficient unused quota for cpu in flavor default-flavor, 50m more needed",
+        "ts": "2026-08-04T08:41:16.908615205Z",
+        "type": "Warning"
+      },
+      "expected_message": "Event occurred",
+      "expected_status": "debug",
+      "expected_service": null,
+      "expected_timestamp": 1785832876908,
+      "expected_tags": [
+        "source:LOGS_SOURCE"
+      ]
+    },
+    {
+      "sample": "{\n  \"msg\" : \"Starting EventSource\",\n  \"caller\" : \"controller/controller.go:369\",\n  \"level\" : \"info\",\n  \"logger\" : \"job\",\n  \"replica-role\" : \"follower\",\n  \"source\" : \"kind source: *v1.Job\",\n  \"ts\" : \"2026-08-04T08:40:38.889704153Z\"\n}",
+      "expected_custom": {
+        "kueue": {
+          "klog_level": "info",
+          "klog_severity": "info",
+          "replica_role": "follower",
+          "watch_source": "kind source: *v1.Job"
+        },
+        "logger": {
+          "file_name": "controller/controller.go",
+          "line_number": 369,
+          "method_name": "controller/controller.go:369",
+          "name": "job"
+        },
+        "ts": "2026-08-04T08:40:38.889704153Z"
+      },
+      "expected_message": "Starting EventSource",
+      "expected_status": "info",
+      "expected_service": null,
+      "expected_timestamp": 1785832838889,
+      "expected_tags": [
+        "source:LOGS_SOURCE"
+      ]
+    },
+    {
+      "sample": "{\n  \"msg\" : \"Scheduling cycle complete\",\n  \"duration\" : 1.184E-4,\n  \"caller\" : \"scheduler/scheduler.go:293\",\n  \"schedulingCycle\" : 8,\n  \"level\" : \"Level(-2)\",\n  \"logger\" : \"scheduler\",\n  \"replica-role\" : \"leader\",\n  \"ts\" : \"2026-08-04T08:41:13.859450894Z\"\n}",
+      "expected_custom": {
+        "duration": 118400.0,
+        "kueue": {
+          "klog_level": "Level(-2)",
+          "klog_severity": "debug",
+          "klog_verbosity": 2,
+          "replica_role": "leader"
+        },
+        "logger": {
+          "file_name": "scheduler/scheduler.go",
+          "line_number": 293,
+          "method_name": "scheduler/scheduler.go:293",
+          "name": "scheduler"
+        },
+        "schedulingCycle": 8,
+        "ts": "2026-08-04T08:41:13.859450894Z"
+      },
+      "expected_message": "Scheduling cycle complete",
+      "expected_status": "debug",
+      "expected_service": null,
+      "expected_timestamp": 1785832873859,
+      "expected_tags": [
+        "source:LOGS_SOURCE"
+      ]
+    },
+    {
+      "sample": "{\n  \"msg\" : \"Observed UID\",\n  \"uid\" : \"566671ba-d4d6-43bd-9eb1-7d7a2b12ce98\",\n  \"caller\" : \"expectations/store.go:59\",\n  \"pod\" : {\n    \"name\" : \"burst-6-qvhlg\",\n    \"namespace\" : \"default\"\n  },\n  \"level\" : \"Level(-3)\",\n  \"workload\" : \"default/job-burst-6-1da97\",\n  \"store\" : \"ElasticJobUngater\",\n  \"key\" : {\n    \"name\" : \"job-burst-6-1da97\",\n    \"namespace\" : \"default\"\n  },\n  \"ts\" : \"2026-08-04T08:41:13.8973686Z\"\n}",
+      "expected_custom": {
+        "key": {
+          "name": "job-burst-6-1da97",
+          "namespace": "default"
+        },
+        "kueue": {
+          "klog_level": "Level(-3)",
+          "klog_severity": "debug",
+          "klog_verbosity": 3,
+          "workload": {
+            "name": "job-burst-6-1da97",
+            "namespace": "default",
+            "ref": "default/job-burst-6-1da97"
+          }
+        },
+        "logger": {
+          "file_name": "expectations/store.go",
+          "line_number": 59,
+          "method_name": "expectations/store.go:59"
+        },
+        "pod": {
+          "name": "burst-6-qvhlg",
+          "namespace": "default"
+        },
+        "store": "ElasticJobUngater",
+        "ts": "2026-08-04T08:41:13.8973686Z",
+        "uid": "566671ba-d4d6-43bd-9eb1-7d7a2b12ce98"
+      },
+      "expected_message": "Observed UID",
+      "expected_status": "debug",
+      "expected_service": null,
+      "expected_timestamp": 1785832873897,
+      "expected_tags": [
+        "source:LOGS_SOURCE"
+      ]
+    },
+    {
+      "sample": "E0804 08:40:26.274175       1 reflector.go:227] \"Failed to watch\" err=\"failed to list *v1.MutatingAdmissionPolicy: mutatingadmissionpolicies.admissionregistration.k8s.io is forbidden: User \\\"system:serviceaccount:kueue-system:kueue-controller-manager\\\" cannot list resource \\\"mutatingadmissionpolicies\\\" in API group \\\"admissionregistration.k8s.io\\\" at the cluster scope\" logger=\"UnhandledError\" reflector=\"k8s.io/client-go/informers/factory.go:177\" type=\"*v1.MutatingAdmissionPolicy\"",
+      "expected_custom": {
+        "error": {
+          "message": "failed to list *v1.MutatingAdmissionPolicy: mutatingadmissionpolicies.admissionregistration.k8s.io is forbidden: User \\\"system:serviceaccount:kueue-system:kueue-controller-manager\\\" cannot list resource \\\"mutatingadmissionpolicies\\\" in API group \\\"admissionregistration.k8s.io\\\" at the cluster scope"
+        },
+        "kueue": {
+          "klog": {
+            "reflector": "k8s.io/client-go/informers/factory.go:177",
+            "type": "*v1.MutatingAdmissionPolicy"
+          },
+          "klog_level": "E",
+          "klog_severity": "error",
+          "klog_timestamp": 18607226274
+        },
+        "logger": {
+          "file_name": "reflector.go",
+          "line_number": 227,
+          "method_name": "reflector.go:227",
+          "name": "UnhandledError"
+        }
+      },
+      "expected_message": "Failed to watch",
+      "expected_status": "error",
+      "expected_service": null,
+      "expected_timestamp": 18607226274,
+      "expected_tags": [
+        "source:LOGS_SOURCE"
+      ]
+    }
+  ]
+}

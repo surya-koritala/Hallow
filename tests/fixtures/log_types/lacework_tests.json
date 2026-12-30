@@ -1,0 +1,134 @@
+{
+  "id": "lacework",
+  "upstream_repo": "DataDog/integrations-extras",
+  "upstream_commit": "567afe854d24e7e1b79396ea1e57af3170fa5645",
+  "upstream_path": "lacework/assets/logs/lacework_tests.yaml",
+  "license": "BSD-3-Clause",
+  "tests": [
+    {
+      "sample": "{\n  \"lw_severity\" : \"Info\",\n  \"severity\" : \"info\",\n  \"hostname\" : \"lacework.com\",\n  \"service\" : \"lacework\",\n  \"link\" : \"https://qa1.qa1.corp.lacework.net/ui/investigate/Event/24421?startTime=1573063200000&endTime=1573066800000\",\n  \"details\" : {\n    \"EVENT_CATEGORY\" : \"Aws\",\n    \"START_TIME\" : \"06 Nov 2019 18:00 GMT\",\n    \"SUMMARY\" : \" For account: 631664038012   (zzz-qa-account) : 8 IAM policy arn:aws:iam::aws:policy/AmazonEC2FullAccess attached, deleted, detached or changed  by user AssumedRole/631664038012:qa-test-instances  \",\n    \"EVENT_TYPE\" : \"IAMPolicyChanged\",\n    \"EVENT_NAME\" : \"IAM Policy Changed\",\n    \"EVENT_DETAILS\" : {\n      \"data\" : [ {\n        \"START_TIME\" : \"2019-11-06T18:00:00Z\",\n        \"END_TIME\" : \"2019-11-06T19:00:00Z\",\n        \"EVENT_MODEL\" : \"CloudTrailCep\",\n        \"EVENT_TYPE\" : \"IAMPolicyChanged\",\n        \"ENTITY_MAP\" : {\n          \"Resource\" : [ {\n            \"VALUE\" : \"arn:aws:iam::aws:policy/AmazonEC2FullAccess\",\n            \"mapConfig\" : {\n              \"VALUE\" : \"arn:aws:iam::aws:policy/AmazonEC2FullAccess\",\n              \"NAME\" : \"policyArn\"\n            },\n            \"NAME\" : \"policyArn\"\n          }, {\n            \"VALUE\" : \"arn:aws:iam::aws:policy/AmazonS3FullAccess\",\n            \"mapConfig\" : {\n              \"VALUE\" : \"arn:aws:iam::aws:policy/AmazonS3FullAccess\",\n              \"NAME\" : \"policyArn\"\n            },\n            \"NAME\" : \"policyArn\"\n          }, {\n            \"VALUE\" : \"demowed06nov19180003\",\n            \"mapConfig\" : {\n              \"VALUE\" : \"demowed06nov19180003\",\n              \"NAME\" : \"userName\"\n            },\n            \"NAME\" : \"userName\"\n          }, {\n            \"VALUE\" : \"demowed06nov19183002\",\n            \"mapConfig\" : {\n              \"VALUE\" : \"demowed06nov19183002\",\n              \"NAME\" : \"userName\"\n            },\n            \"NAME\" : \"userName\"\n          } ],\n          \"Region\" : [ {\n            \"ACCOUNT_LIST\" : [ \"631664038012\" ],\n            \"mapConfig\" : {\n              \"ACCOUNT_LIST\" : [ \"631664038012\" ],\n              \"REGION\" : \"us-east-1\"\n            },\n            \"REGION\" : \"us-east-1\"\n          } ],\n          \"API\" : [ {\n            \"SERVICE\" : \"iam.amazonaws.com\",\n            \"API\" : \"AttachUserPolicy\",\n            \"mapConfig\" : {\n              \"SERVICE\" : \"iam.amazonaws.com\",\n              \"API\" : \"AttachUserPolicy\"\n            }\n          }, {\n            \"SERVICE\" : \"iam.amazonaws.com\",\n            \"API\" : \"DetachUserPolicy\",\n            \"mapConfig\" : {\n              \"SERVICE\" : \"iam.amazonaws.com\",\n              \"API\" : \"DetachUserPolicy\"\n            }\n          } ],\n          \"SourceIpAddress\" : [ {\n            \"COUNTRY\" : \"United States\",\n            \"CITY\" : \"Portland\",\n            \"IP_ADDRESS\" : \"34.220.57.225\",\n            \"mapConfig\" : {\n              \"COUNTRY\" : \"United States\",\n              \"CITY\" : \"Portland\",\n              \"IP_ADDRESS\" : \"34.220.57.225\",\n              \"REGION\" : \"Oregon\"\n            },\n            \"REGION\" : \"Oregon\"\n          } ]\n        },\n        \"EVENT_ACTOR\" : \"Aws\",\n        \"EVENT_ID\" : \"24421\"\n      } ]\n    },\n    \"LINK\" : \"https://qa1.qa1.corp.lacework.net/ui/investigate/Event/24421?startTime=1573063200000&endTime=1573066800000\",\n    \"EVENT_ID\" : 24421,\n    \"SEVERITY\" : \"5\"\n  },\n  \"category\" : \"Aws\",\n  \"type\" : \"IAMPolicyChanged\",\n  \"title\" : \" For account: 631664038012   (zzz-qa-account) : 8 IAM policy arn:aws:iam::aws:policy/AmazonEC2FullAccess attached, deleted, detached or changed  by user AssumedRole/631664038012:qa-test-instances  \"\n}",
+      "expected_custom": {
+        "details": {
+          "EVENT_CATEGORY": "Aws",
+          "EVENT_DETAILS": {
+            "data": [
+              {
+                "END_TIME": "2019-11-06T19:00:00Z",
+                "ENTITY_MAP": {
+                  "API": [
+                    {
+                      "API": "AttachUserPolicy",
+                      "SERVICE": "iam.amazonaws.com",
+                      "mapConfig": {
+                        "API": "AttachUserPolicy",
+                        "SERVICE": "iam.amazonaws.com"
+                      }
+                    },
+                    {
+                      "API": "DetachUserPolicy",
+                      "SERVICE": "iam.amazonaws.com",
+                      "mapConfig": {
+                        "API": "DetachUserPolicy",
+                        "SERVICE": "iam.amazonaws.com"
+                      }
+                    }
+                  ],
+                  "Region": [
+                    {
+                      "ACCOUNT_LIST": [
+                        "631664038012"
+                      ],
+                      "REGION": "us-east-1",
+                      "mapConfig": {
+                        "ACCOUNT_LIST": [
+                          "631664038012"
+                        ],
+                        "REGION": "us-east-1"
+                      }
+                    }
+                  ],
+                  "Resource": [
+                    {
+                      "NAME": "policyArn",
+                      "VALUE": "arn:aws:iam::aws:policy/AmazonEC2FullAccess",
+                      "mapConfig": {
+                        "NAME": "policyArn",
+                        "VALUE": "arn:aws:iam::aws:policy/AmazonEC2FullAccess"
+                      }
+                    },
+                    {
+                      "NAME": "policyArn",
+                      "VALUE": "arn:aws:iam::aws:policy/AmazonS3FullAccess",
+                      "mapConfig": {
+                        "NAME": "policyArn",
+                        "VALUE": "arn:aws:iam::aws:policy/AmazonS3FullAccess"
+                      }
+                    },
+                    {
+                      "NAME": "userName",
+                      "VALUE": "demowed06nov19180003",
+                      "mapConfig": {
+                        "NAME": "userName",
+                        "VALUE": "demowed06nov19180003"
+                      }
+                    },
+                    {
+                      "NAME": "userName",
+                      "VALUE": "demowed06nov19183002",
+                      "mapConfig": {
+                        "NAME": "userName",
+                        "VALUE": "demowed06nov19183002"
+                      }
+                    }
+                  ],
+                  "SourceIpAddress": [
+                    {
+                      "CITY": "Portland",
+                      "COUNTRY": "United States",
+                      "IP_ADDRESS": "34.220.57.225",
+                      "REGION": "Oregon",
+                      "mapConfig": {
+                        "CITY": "Portland",
+                        "COUNTRY": "United States",
+                        "IP_ADDRESS": "34.220.57.225",
+                        "REGION": "Oregon"
+                      }
+                    }
+                  ]
+                },
+                "EVENT_ACTOR": "Aws",
+                "EVENT_ID": "24421",
+                "EVENT_MODEL": "CloudTrailCep",
+                "EVENT_TYPE": "IAMPolicyChanged",
+                "START_TIME": "2019-11-06T18:00:00Z"
+              }
+            ]
+          },
+          "EVENT_ID": 24421,
+          "EVENT_NAME": "IAM Policy Changed",
+          "EVENT_TYPE": "IAMPolicyChanged",
+          "LINK": "https://qa1.qa1.corp.lacework.net/ui/investigate/Event/24421?startTime=1573063200000&endTime=1573066800000",
+          "SEVERITY": "5",
+          "START_TIME": "06 Nov 2019 18:00 GMT"
+        },
+        "evt": {
+          "category": "Aws",
+          "name": "IAMPolicyChanged"
+        },
+        "hostname": "lacework.com",
+        "link": "https://qa1.qa1.corp.lacework.net/ui/investigate/Event/24421?startTime=1573063200000&endTime=1573066800000",
+        "lw_severity": "Info",
+        "service": "lacework",
+        "severity": "info",
+        "title": " For account: 631664038012   (zzz-qa-account) : 8 IAM policy arn:aws:iam::aws:policy/AmazonEC2FullAccess attached, deleted, detached or changed  by user AssumedRole/631664038012:qa-test-instances  "
+      },
+      "expected_message": "{\n  \"lw_severity\" : \"Info\",\n  \"severity\" : \"info\",\n  \"hostname\" : \"lacework.com\",\n  \"service\" : \"lacework\",\n  \"link\" : \"https://qa1.qa1.corp.lacework.net/ui/investigate/Event/24421?startTime=1573063200000&endTime=1573066800000\",\n  \"details\" : {\n    \"EVENT_CATEGORY\" : \"Aws\",\n    \"START_TIME\" : \"06 Nov 2019 18:00 GMT\",\n    \"SUMMARY\" : \" For account: 631664038012   (zzz-qa-account) : 8 IAM policy arn:aws:iam::aws:policy/AmazonEC2FullAccess attached, deleted, detached or changed  by user AssumedRole/631664038012:qa-test-instances  \",\n    \"EVENT_TYPE\" : \"IAMPolicyChanged\",\n    \"EVENT_NAME\" : \"IAM Policy Changed\",\n    \"EVENT_DETAILS\" : {\n      \"data\" : [ {\n        \"START_TIME\" : \"2019-11-06T18:00:00Z\",\n        \"END_TIME\" : \"2019-11-06T19:00:00Z\",\n        \"EVENT_MODEL\" : \"CloudTrailCep\",\n        \"EVENT_TYPE\" : \"IAMPolicyChanged\",\n        \"ENTITY_MAP\" : {\n          \"Resource\" : [ {\n            \"VALUE\" : \"arn:aws:iam::aws:policy/AmazonEC2FullAccess\",\n            \"mapConfig\" : {\n              \"VALUE\" : \"arn:aws:iam::aws:policy/AmazonEC2FullAccess\",\n              \"NAME\" : \"policyArn\"\n            },\n            \"NAME\" : \"policyArn\"\n          }, {\n            \"VALUE\" : \"arn:aws:iam::aws:policy/AmazonS3FullAccess\",\n            \"mapConfig\" : {\n              \"VALUE\" : \"arn:aws:iam::aws:policy/AmazonS3FullAccess\",\n              \"NAME\" : \"policyArn\"\n            },\n            \"NAME\" : \"policyArn\"\n          }, {\n            \"VALUE\" : \"demowed06nov19180003\",\n            \"mapConfig\" : {\n              \"VALUE\" : \"demowed06nov19180003\",\n              \"NAME\" : \"userName\"\n            },\n            \"NAME\" : \"userName\"\n          }, {\n            \"VALUE\" : \"demowed06nov19183002\",\n            \"mapConfig\" : {\n              \"VALUE\" : \"demowed06nov19183002\",\n              \"NAME\" : \"userName\"\n            },\n            \"NAME\" : \"userName\"\n          } ],\n          \"Region\" : [ {\n            \"ACCOUNT_LIST\" : [ \"631664038012\" ],\n            \"mapConfig\" : {\n              \"ACCOUNT_LIST\" : [ \"631664038012\" ],\n              \"REGION\" : \"us-east-1\"\n            },\n            \"REGION\" : \"us-east-1\"\n          } ],\n          \"API\" : [ {\n            \"SERVICE\" : \"iam.amazonaws.com\",\n            \"API\" : \"AttachUserPolicy\",\n            \"mapConfig\" : {\n              \"SERVICE\" : \"iam.amazonaws.com\",\n              \"API\" : \"AttachUserPolicy\"\n            }\n          }, {\n            \"SERVICE\" : \"iam.amazonaws.com\",\n            \"API\" : \"DetachUserPolicy\",\n            \"mapConfig\" : {\n              \"SERVICE\" : \"iam.amazonaws.com\",\n              \"API\" : \"DetachUserPolicy\"\n            }\n          } ],\n          \"SourceIpAddress\" : [ {\n            \"COUNTRY\" : \"United States\",\n            \"CITY\" : \"Portland\",\n            \"IP_ADDRESS\" : \"34.220.57.225\",\n            \"mapConfig\" : {\n              \"COUNTRY\" : \"United States\",\n              \"CITY\" : \"Portland\",\n              \"IP_ADDRESS\" : \"34.220.57.225\",\n              \"REGION\" : \"Oregon\"\n            },\n            \"REGION\" : \"Oregon\"\n          } ]\n        },\n        \"EVENT_ACTOR\" : \"Aws\",\n        \"EVENT_ID\" : \"24421\"\n      } ]\n    },\n    \"LINK\" : \"https://qa1.qa1.corp.lacework.net/ui/investigate/Event/24421?startTime=1573063200000&endTime=1573066800000\",\n    \"EVENT_ID\" : 24421,\n    \"SEVERITY\" : \"5\"\n  },\n  \"category\" : \"Aws\",\n  \"type\" : \"IAMPolicyChanged\",\n  \"title\" : \" For account: 631664038012   (zzz-qa-account) : 8 IAM policy arn:aws:iam::aws:policy/AmazonEC2FullAccess attached, deleted, detached or changed  by user AssumedRole/631664038012:qa-test-instances  \"\n}",
+      "expected_status": "info",
+      "expected_service": null,
+      "expected_timestamp": null,
+      "expected_tags": [
+        "source:LOGS_SOURCE"
+      ]
+    }
+  ]
+}

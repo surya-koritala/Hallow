@@ -1,0 +1,61 @@
+{
+  "id": "slurm",
+  "upstream_repo": "DataDog/integrations-core",
+  "upstream_commit": "2627b93a14969f0006156d0c58514ed9950f6bb8",
+  "upstream_path": "slurm/assets/logs/slurm_tests.yaml",
+  "license": "BSD-3-Clause",
+  "tests": [
+    {
+      "sample": "[2024-10-22T23:16:26.830] debug:  REQUEST_PERSIST_INIT: CLUSTER:linux VERSION:9472 UID:0 IP:172.22.0.4 CONN:9",
+      "expected_custom": {
+        "level": "debug",
+        "timestamp": 1729638986830
+      },
+      "expected_message": " REQUEST_PERSIST_INIT: CLUSTER:linux VERSION:9472 UID:0 IP:172.22.0.4 CONN:9",
+      "expected_status": "debug",
+      "expected_service": null,
+      "expected_timestamp": 1729638986830,
+      "expected_tags": [
+        "source:LOGS_SOURCE"
+      ]
+    },
+    {
+      "sample": "[2024-10-29T04:28:12.937] [63.batch] debug2: _set_limit: RLIMIT_NOFILE : max:1048576 cur:4096 req:1048576",
+      "expected_custom": {
+        "debug": {
+          "level": "2"
+        },
+        "level": "debug",
+        "slurm": {
+          "job_id": "63",
+          "job_name": "batch"
+        },
+        "timestamp": 1730176092937
+      },
+      "expected_message": "_set_limit: RLIMIT_NOFILE : max:1048576 cur:4096 req:1048576",
+      "expected_status": "debug",
+      "expected_service": null,
+      "expected_timestamp": 1730176092937,
+      "expected_tags": [
+        "source:LOGS_SOURCE"
+      ]
+    },
+    {
+      "sample": "[2024-10-28T04:52:56.841] debug2: Finish processing RPC: REQUEST_PING",
+      "expected_custom": {
+        "debug": {
+          "level": "2"
+        },
+        "level": "debug",
+        "timestamp": 1730091176841
+      },
+      "expected_message": "Finish processing RPC: REQUEST_PING",
+      "expected_status": "debug",
+      "expected_service": null,
+      "expected_timestamp": 1730091176841,
+      "expected_tags": [
+        "source:LOGS_SOURCE"
+      ]
+    }
+  ]
+}

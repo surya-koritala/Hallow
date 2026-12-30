@@ -1,0 +1,102 @@
+{
+  "id": "akamai.datastream",
+  "upstream_repo": "DataDog/integrations-extras",
+  "upstream_commit": "567afe854d24e7e1b79396ea1e57af3170fa5645",
+  "upstream_path": "akamai_datastream_2/assets/logs/akamai.datastream_tests.yaml",
+  "license": "BSD-3-Clause",
+  "tests": [
+    {
+      "sample": "{\n  \"rspContentLen\" : \"375847\",\n  \"referer\" : \"-\",\n  \"reqPort\" : \"80\",\n  \"country\" : \"FR\",\n  \"reqMethod\" : \"GET\",\n  \"city\" : \"PARIS\",\n  \"reqTimeSec\" : \"1645568187.280\",\n  \"tlsOverheadTimeMSec\" : \"-\",\n  \"errorCode\" : \"-\",\n  \"range\" : \"-\",\n  \"accLang\" : \"-\",\n  \"UA\" : \"Datadog/Synthetics\",\n  \"hostname\" : \"\",\n  \"objSize\" : \"375847\",\n  \"transferTimeMSec\" : \"8\",\n  \"rspContentType\" : \"application/pdf\",\n  \"dnsLookupTimeMSec\" : \"-\",\n  \"overheadBytes\" : \"^\",\n  \"totalBytes\" : \"405330\",\n  \"state\" : \"Ile-de-France\",\n  \"reqEndTimeMSec\" : \"2\",\n  \"reqHost\" : \"ds2-sqa-sanity-venkat-1.akamaized.net\",\n  \"reqPath\" : \"Tiger.pdf\",\n  \"cliIP\" : \"15.188.240.172\",\n  \"cookie\" : \"-\",\n  \"turnAroundTimeMSec\" : \"1\",\n  \"tlsVersion\" : \"-\",\n  \"cacheStatus\" : \"1\",\n  \"cp\" : \"1059344\",\n  \"ewExecutionInfo\" : \"-\",\n  \"version\" : \"4\",\n  \"customField\" : \"15.188.240.172%7eERR_SYNC_DNS_OFF\",\n  \"reqId\" : \"2898b6\",\n  \"maxAgeSec\" : \"86400\",\n  \"ewUsageInfo\" : \"-\",\n  \"service\" : \"akamai\",\n  \"bytes\" : \"376255\",\n  \"proto\" : \"HTTP/1.1\",\n  \"uncompressedSize\" : \"375847\",\n  \"xForwardedFor\" : \"-\",\n  \"statusCode\" : \"200\",\n  \"queryStr\" : \"-\"\n}",
+      "expected_custom": {
+        "accLang": "-",
+        "akamai": {
+          "datastream": {
+            "reqPort": 80,
+            "statusCode": 200
+          }
+        },
+        "bytes": "376255",
+        "cacheStatus": "1",
+        "cookie": "-",
+        "cp": "1059344",
+        "customField": "15.188.240.172%7eERR_SYNC_DNS_OFF",
+        "dnsLookupTimeMSec": "-",
+        "duration": 11000000.0,
+        "errorCode": "-",
+        "ewExecutionInfo": "-",
+        "ewUsageInfo": "-",
+        "hostname": "",
+        "http": {
+          "method": "GET",
+          "referer": "-",
+          "request_id": "2898b6",
+          "status_code": 200,
+          "url_details": {
+            "host": "ds2-sqa-sanity-venkat-1.akamaized.net",
+            "path": "Tiger.pdf",
+            "port": 80,
+            "queryString": "-"
+          },
+          "useragent": "Datadog/Synthetics",
+          "useragent_details": {
+            "browser": {
+              "family": "Other"
+            },
+            "device": {
+              "category": "Other",
+              "family": "Other"
+            },
+            "os": {
+              "family": "Other"
+            }
+          }
+        },
+        "maxAgeSec": "86400",
+        "network": {
+          "bytes_written": 405330,
+          "client": {
+            "geoip": {
+              "city": {
+                "name": "PARIS"
+              },
+              "country": {
+                "iso_code": "FR"
+              },
+              "subdivision": {
+                "name": "Ile-de-France"
+              }
+            },
+            "ip": "15.188.240.172"
+          },
+          "destination": {
+            "port": 80
+          }
+        },
+        "objSizeBytes": 375847,
+        "overheadBytes": "^",
+        "proto": "HTTP/1.1",
+        "range": "-",
+        "reqEndTimeMSec": "2",
+        "reqTimeMillis": 1645568187280.0,
+        "reqTimeSec": "1645568187.280",
+        "rspContentLen": "375847",
+        "rspContentType": "application/pdf",
+        "service": "akamai",
+        "tlsOverheadTimeMSec": "-",
+        "tlsVersion": "-",
+        "transferTimeMSec": "8",
+        "turnAroundTimeMSec": "1",
+        "uncompressedSize": "375847",
+        "version": "4",
+        "xForwardedFor": "-"
+      },
+      "expected_message": "{\n  \"rspContentLen\" : \"375847\",\n  \"referer\" : \"-\",\n  \"reqPort\" : \"80\",\n  \"country\" : \"FR\",\n  \"reqMethod\" : \"GET\",\n  \"city\" : \"PARIS\",\n  \"reqTimeSec\" : \"1645568187.280\",\n  \"tlsOverheadTimeMSec\" : \"-\",\n  \"errorCode\" : \"-\",\n  \"range\" : \"-\",\n  \"accLang\" : \"-\",\n  \"UA\" : \"Datadog/Synthetics\",\n  \"hostname\" : \"\",\n  \"objSize\" : \"375847\",\n  \"transferTimeMSec\" : \"8\",\n  \"rspContentType\" : \"application/pdf\",\n  \"dnsLookupTimeMSec\" : \"-\",\n  \"overheadBytes\" : \"^\",\n  \"totalBytes\" : \"405330\",\n  \"state\" : \"Ile-de-France\",\n  \"reqEndTimeMSec\" : \"2\",\n  \"reqHost\" : \"ds2-sqa-sanity-venkat-1.akamaized.net\",\n  \"reqPath\" : \"Tiger.pdf\",\n  \"cliIP\" : \"15.188.240.172\",\n  \"cookie\" : \"-\",\n  \"turnAroundTimeMSec\" : \"1\",\n  \"tlsVersion\" : \"-\",\n  \"cacheStatus\" : \"1\",\n  \"cp\" : \"1059344\",\n  \"ewExecutionInfo\" : \"-\",\n  \"version\" : \"4\",\n  \"customField\" : \"15.188.240.172%7eERR_SYNC_DNS_OFF\",\n  \"reqId\" : \"2898b6\",\n  \"maxAgeSec\" : \"86400\",\n  \"ewUsageInfo\" : \"-\",\n  \"service\" : \"akamai\",\n  \"bytes\" : \"376255\",\n  \"proto\" : \"HTTP/1.1\",\n  \"uncompressedSize\" : \"375847\",\n  \"xForwardedFor\" : \"-\",\n  \"statusCode\" : \"200\",\n  \"queryStr\" : \"-\"\n}",
+      "expected_status": null,
+      "expected_service": null,
+      "expected_timestamp": 1645568187280,
+      "expected_tags": [
+        "source:LOGS_SOURCE"
+      ]
+    }
+  ]
+}

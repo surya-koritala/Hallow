@@ -1,0 +1,121 @@
+{
+  "id": "sidekiq",
+  "upstream_repo": "DataDog/integrations-core",
+  "upstream_commit": "2627b93a14969f0006156d0c58514ed9950f6bb8",
+  "upstream_path": "sidekiq/assets/logs/sidekiq_tests.yaml",
+  "license": "BSD-3-Clause",
+  "tests": [
+    {
+      "sample": "2012-03-02T19:40:45Z 32515 TID-oveahmcxw INFO: HardWorker JID-oveaivtrg start",
+      "expected_custom": {
+        "level": "INFO",
+        "logger": {
+          "thread_id": "oveahmcxw"
+        },
+        "pid": 32515,
+        "sidekiq": {
+          "class": "HardWorker",
+          "jobid": "oveaivtrg"
+        },
+        "timestamp": 1330717245000
+      },
+      "expected_message": "2012-03-02T19:40:45Z 32515 TID-oveahmcxw INFO: HardWorker JID-oveaivtrg start",
+      "expected_status": "info",
+      "expected_service": null,
+      "expected_timestamp": 1330717245000,
+      "expected_tags": [
+        "source:LOGS_SOURCE"
+      ]
+    },
+    {
+      "sample": "2012-03-02T19:40:55Z 32515 TID-oveahmcxw INFO: HardWorker JID-oveaivtrg done: 10.003 sec",
+      "expected_custom": {
+        "duration": 10003000000.0,
+        "level": "INFO",
+        "logger": {
+          "thread_id": "TID-oveahmcxw"
+        },
+        "pid": 32515,
+        "sidekiq": {
+          "class": "HardWorker",
+          "jobid": "oveaivtrg"
+        },
+        "timestamp": 1330717255000
+      },
+      "expected_message": "2012-03-02T19:40:55Z 32515 TID-oveahmcxw INFO: HardWorker JID-oveaivtrg done: 10.003 sec",
+      "expected_status": "info",
+      "expected_service": null,
+      "expected_timestamp": 1330717255000,
+      "expected_tags": [
+        "source:LOGS_SOURCE"
+      ]
+    },
+    {
+      "sample": "2012-03-02T19:40:55.031Z 3640 TID-oveahmcxw ElasticSearchBulkOperationJob JID-12343drgwe23413 INFO: start",
+      "expected_custom": {
+        "level": "INFO",
+        "logger": {
+          "thread_id": "oveahmcxw"
+        },
+        "pid": 3640,
+        "sidekiq": {
+          "jobid": "12343drgwe23413",
+          "jobname": "ElasticSearchBulkOperationJob"
+        },
+        "timestamp": 1330717255031
+      },
+      "expected_message": "2012-03-02T19:40:55.031Z 3640 TID-oveahmcxw ElasticSearchBulkOperationJob JID-12343drgwe23413 INFO: start",
+      "expected_status": "info",
+      "expected_service": null,
+      "expected_timestamp": 1330717255031,
+      "expected_tags": [
+        "source:LOGS_SOURCE"
+      ]
+    },
+    {
+      "sample": "2012-03-02T19:40:55.032Z 3640 TID-oveahmcxw ElasticSearchBulkOperationJob JID-12343drgwe23413 INFO: custom message send from sidekiq worker",
+      "expected_custom": {
+        "level": "INFO",
+        "logger": {
+          "thread_id": "oveahmcxw"
+        },
+        "pid": 3640,
+        "sidekiq": {
+          "jobid": "12343drgwe23413",
+          "jobname": "ElasticSearchBulkOperationJob"
+        },
+        "timestamp": 1330717255032
+      },
+      "expected_message": "2012-03-02T19:40:55.032Z 3640 TID-oveahmcxw ElasticSearchBulkOperationJob JID-12343drgwe23413 INFO: custom message send from sidekiq worker",
+      "expected_status": "info",
+      "expected_service": null,
+      "expected_timestamp": 1330717255032,
+      "expected_tags": [
+        "source:LOGS_SOURCE"
+      ]
+    },
+    {
+      "sample": "2012-03-02T19:40:55.077Z 3640 TID-oveahmcxw ElasticSearchBulkOperationJob JID-12343drgwe23413 INFO: done: 0.046 sec",
+      "expected_custom": {
+        "duration": 46000000.0,
+        "level": "INFO",
+        "logger": {
+          "thread_id": "oveahmcxw"
+        },
+        "pid": 3640,
+        "sidekiq": {
+          "jobid": "12343drgwe23413",
+          "jobname": "ElasticSearchBulkOperationJob"
+        },
+        "timestamp": 1330717255077
+      },
+      "expected_message": "2012-03-02T19:40:55.077Z 3640 TID-oveahmcxw ElasticSearchBulkOperationJob JID-12343drgwe23413 INFO: done: 0.046 sec",
+      "expected_status": "info",
+      "expected_service": null,
+      "expected_timestamp": 1330717255077,
+      "expected_tags": [
+        "source:LOGS_SOURCE"
+      ]
+    }
+  ]
+}

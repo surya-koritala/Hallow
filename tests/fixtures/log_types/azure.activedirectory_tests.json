@@ -1,0 +1,981 @@
+{
+  "id": "azure.activedirectory",
+  "upstream_repo": "DataDog/integrations-core",
+  "upstream_commit": "2627b93a14969f0006156d0c58514ed9950f6bb8",
+  "upstream_path": "azure_active_directory/assets/logs/azure.activedirectory_tests.yaml",
+  "license": "BSD-3-Clause",
+  "tests": [
+    {
+      "sample": "{\n  \"callerIpAddress\" : \"52.163.50.84\",\n  \"resourceId\" : \"/tenants/4d3bac44-0230-4732-9e70-cc00736f0a97/providers/Microsoft.aadiam\",\n  \"level\" : \"Informational\",\n  \"operationName\" : \"Add owner to service principal\",\n  \"resultSignature\" : \"None\",\n  \"operationVersion\" : \"1.0\",\n  \"tenantId\" : \"4d3bac44-0230-4732-9e70-cc00736f0a97\",\n  \"correlationId\" : \"d38a4a5b-dea6-4fb4-aa82-7d42c51d0d60\",\n  \"resultDescription\" : \"User registered Authenticator App with Code\",\n  \"time\" : \"2020-04-08T07:40:53.1695436Z\",\n  \"category\" : \"AuditLogs\",\n  \"durationMs\" : 123,\n  \"properties\" : {\n    \"result\" : \"success\",\n    \"id\" : \"Directory_d38a4a5b-dea6-4fb4-aa82-7d42c51d0d60_8X8M4_47251981\",\n    \"initiatedBy\" : {\n      \"app\" : {\n        \"displayName\" : \"Microsoft.Intune\"\n      }\n    }\n  }\n}",
+      "expected_custom": {
+        "callerIpAddress": "52.163.50.84",
+        "category": "AuditLogs",
+        "correlationId": "d38a4a5b-dea6-4fb4-aa82-7d42c51d0d60",
+        "duration": 123000000.0,
+        "durationMs": 123,
+        "evt": {
+          "category": "AuditLogs",
+          "name": "Add owner to service principal",
+          "outcome": "success"
+        },
+        "level": "Informational",
+        "network": {
+          "client": {
+            "geoip": {},
+            "ip": "52.163.50.84"
+          }
+        },
+        "ocsf": {
+          "activity_id": 99,
+          "activity_name": "Add owner to service principal",
+          "actor": {
+            "user": {
+              "name": "Microsoft.Intune",
+              "type_id": 99
+            }
+          },
+          "category_name": "Uncategorized",
+          "category_uid": 0,
+          "class_name": "Base Event",
+          "class_uid": 0,
+          "metadata": {
+            "event_code": "Add owner to service principal",
+            "log_name": "AuditLogs",
+            "product": {
+              "name": "Entra ID",
+              "vendor_name": "Microsoft"
+            },
+            "profiles": [
+              "host"
+            ],
+            "uid": "Directory_d38a4a5b-dea6-4fb4-aa82-7d42c51d0d60_8X8M4_47251981",
+            "version": "1.5.0"
+          },
+          "severity": "Informational",
+          "severity_id": 1,
+          "status": "Success",
+          "status_code": "success",
+          "status_id": 1,
+          "time": 1586331653169,
+          "type_uid": 99
+        },
+        "operationName": "Add owner to service principal",
+        "operationVersion": "1.0",
+        "properties": {
+          "id": "Directory_d38a4a5b-dea6-4fb4-aa82-7d42c51d0d60_8X8M4_47251981",
+          "initiatedBy": {
+            "app": {
+              "displayName": "Microsoft.Intune"
+            }
+          },
+          "result": "success"
+        },
+        "resourceId": "/tenants/4d3bac44-0230-4732-9e70-cc00736f0a97/providers/Microsoft.aadiam",
+        "resultSignature": "None",
+        "tenantId": "4d3bac44-0230-4732-9e70-cc00736f0a97",
+        "time": "2020-04-08T07:40:53.1695436Z",
+        "title": "'Add owner to service principal' resulted in success initiated by  Microsoft.Intune"
+      },
+      "expected_message": "User registered Authenticator App with Code",
+      "expected_status": "info",
+      "expected_service": null,
+      "expected_timestamp": 1586331653169,
+      "expected_tags": [
+        "source:LOGS_SOURCE"
+      ]
+    },
+    {
+      "sample": "{\n  \"callerIpAddress\" : \"192.182.149.21\",\n  \"resourceId\" : \"/tenants/4d3bac44-0230-4732-9e70-cc00736f0a97/providers/Microsoft.aadiam\",\n  \"operationName\" : \"Sign-in activity\",\n  \"resultSignature\" : \"None\",\n  \"duration\" : 0,\n  \"operationVersion\" : \"1.0\",\n  \"service\" : \"azure\",\n  \"identity\" : \"Test Test\",\n  \"tenantId\" : \"4d3bac44-0230-4732-9e70-cc00736f0a97\",\n  \"correlationId\" : \"d47198c3-f726-47b8-b683-3f6244c9ceb5\",\n  \"Level\" : 4,\n  \"location\" : \"US\",\n  \"category\" : \"SignInLogs\",\n  \"resultType\" : \"0\",\n  \"durationMs\" : 0,\n  \"properties\" : {\n    \"resourceId\" : \"00000002-0000-0000-c000-000000000000\",\n    \"deviceDetail\" : {\n      \"browser\" : \"Chrome 81.0.4044\",\n      \"deviceId\" : \"\",\n      \"operatingSystem\" : \"Windows 10\"\n    },\n    \"appliedConditionalAccessPolicies\" : [ {\n      \"result\" : \"success\",\n      \"conditionsNotSatisfied\" : 0,\n      \"conditionsSatisfied\" : 3,\n      \"enforcedGrantControls\" : [ \"Mfa\" ],\n      \"displayName\" : \"Require MFA\",\n      \"id\" : \"ccb90f89-cdaf-4ae6-9dd1-a9ee6ea86a90\"\n    } ],\n    \"isInteractive\" : false,\n    \"conditionalAccessStatus\" : \"success\",\n    \"createdDateTime\" : \"2020-05-13T12:35:19.6363979+00:00\",\n    \"clientAppUsed\" : \"Browser\",\n    \"riskLevelAggregated\" : \"none\",\n    \"processingTimeInMilliseconds\" : 131,\n    \"appId\" : \"23523755-3a2b-41ca-9315-f81f3f566a95\",\n    \"correlationId\" : \"d47198c3-f726-47b8-b683-3f6244c9ceb5\",\n    \"id\" : \"b95c8eca-487b-4631-b6e5-0469cb7c0800\",\n    \"riskState\" : \"none\",\n    \"userPrincipalName\" : \"testtest@datadoghq.com\",\n    \"authenticationDetails\" : [ {\n      \"authenticationStepDateTime\" : \"2020-05-13T12:35:19.6363979+00:00\",\n      \"authenticationStepResultDetail\" : \"MFA requirement satisfied by claim in the token\",\n      \"authenticationStepRequirement\" : \"MultiConditionalAccess\",\n      \"succeeded\" : false\n    } ],\n    \"servicePrincipalId\" : \"\",\n    \"tokenIssuerType\" : \"AzureAD\",\n    \"resourceDisplayName\" : \"Windows Azure Active Directory\",\n    \"originalRequestId\" : \"b95c8eca-487b-4631-b6e5-0469cb7c0800\",\n    \"appDisplayName\" : \"ACOM Azure Website\",\n    \"riskLevelDuringSignIn\" : \"none\",\n    \"ipAddress\" : \"192.182.149.21\",\n    \"userDisplayName\" : \"Test Test\",\n    \"userAgent\" : \"Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/81.0.4044.138 Safari/537.36\",\n    \"userId\" : \"0abb8889-005c-4307-85c2-97a5d3cd0964\",\n    \"tokenIssuerName\" : \"\",\n    \"riskDetail\" : \"none\",\n    \"location\" : {\n      \"countryOrRegion\" : \"US\",\n      \"city\" : \"Kirkland\",\n      \"state\" : \"Washington\",\n      \"geoCoordinates\" : {\n        \"latitude\" : 47.654361724853516,\n        \"longitude\" : -122.19957733154297\n      }\n    },\n    \"status\" : {\n      \"errorCode\" : 0,\n      \"additionalDetails\" : \"MFA requirement satisfied by claim in the token\"\n    }\n  }\n}",
+      "expected_custom": {
+        "Level": 4,
+        "callerIpAddress": "192.182.149.21",
+        "category": "SignInLogs",
+        "correlationId": "d47198c3-f726-47b8-b683-3f6244c9ceb5",
+        "duration": 0.0,
+        "durationMs": 0,
+        "evt": {
+          "category": "SignInLogs",
+          "name": "Sign-in activity",
+          "outcome": "success"
+        },
+        "http": {
+          "useragent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/81.0.4044.138 Safari/537.36",
+          "useragent_details": {
+            "browser": {
+              "family": "Chrome",
+              "major": "81",
+              "minor": "0",
+              "patch": "4044",
+              "patch_minor": "138"
+            },
+            "device": {
+              "category": "Desktop",
+              "family": "Other"
+            },
+            "os": {
+              "family": "Windows",
+              "major": "10"
+            }
+          }
+        },
+        "identity": "Test Test",
+        "location": "US",
+        "network": {
+          "client": {
+            "geoip": {},
+            "ip": "192.182.149.21"
+          }
+        },
+        "ocsf": {
+          "activity_id": 1,
+          "activity_name": "Logon",
+          "actor": {
+            "user": {
+              "email_addr": "testtest@datadoghq.com",
+              "name": "Test Test",
+              "type": "User",
+              "type_id": 1,
+              "uid": "0abb8889-005c-4307-85c2-97a5d3cd0964"
+            }
+          },
+          "category_name": "Identity & Access Management",
+          "category_uid": 3,
+          "class_name": "Authentication",
+          "class_uid": 3002,
+          "dst_endpoint": {
+            "svc_name": "Windows Azure Active Directory",
+            "uid": "00000002-0000-0000-c000-000000000000"
+          },
+          "metadata": {
+            "event_code": "Sign-in activity",
+            "log_name": "SignInLogs",
+            "product": {
+              "name": "Entra ID",
+              "vendor_name": "Microsoft"
+            },
+            "uid": "b95c8eca-487b-4631-b6e5-0469cb7c0800",
+            "version": "1.5.0"
+          },
+          "service": {
+            "name": "Windows Azure Active Directory",
+            "uid": "00000002-0000-0000-c000-000000000000"
+          },
+          "severity": "Informational",
+          "severity_id": 1,
+          "src_endpoint": {
+            "ip": "192.182.149.21",
+            "location": {
+              "city": "Kirkland",
+              "country": "US",
+              "lat": 47.654361724853516,
+              "long": -122.19957733154297
+            },
+            "os": {
+              "name": "Windows 10",
+              "type": "Windows",
+              "type_id": 100
+            }
+          },
+          "status": "None",
+          "status_code": "0",
+          "status_id": 99,
+          "time": 1589373319636,
+          "type_name": "Authentication: Logon",
+          "type_uid": 300201,
+          "user": {
+            "email_addr": "testtest@datadoghq.com",
+            "name": "Test Test",
+            "type": "User",
+            "type_id": 1,
+            "uid": "0abb8889-005c-4307-85c2-97a5d3cd0964"
+          }
+        },
+        "operationName": "Sign-in activity",
+        "operationVersion": "1.0",
+        "properties": {
+          "appDisplayName": "ACOM Azure Website",
+          "appId": "23523755-3a2b-41ca-9315-f81f3f566a95",
+          "appliedConditionalAccessPolicies": [
+            {
+              "conditionsNotSatisfied": 0,
+              "conditionsSatisfied": 3,
+              "displayName": "Require MFA",
+              "enforcedGrantControls": [
+                "Mfa"
+              ],
+              "id": "ccb90f89-cdaf-4ae6-9dd1-a9ee6ea86a90",
+              "result": "success"
+            }
+          ],
+          "authenticationDetails": [
+            {
+              "authenticationStepDateTime": "2020-05-13T12:35:19.6363979+00:00",
+              "authenticationStepRequirement": "MultiConditionalAccess",
+              "authenticationStepResultDetail": "MFA requirement satisfied by claim in the token",
+              "succeeded": false
+            }
+          ],
+          "clientAppUsed": "Browser",
+          "conditionalAccessStatus": "success",
+          "correlationId": "d47198c3-f726-47b8-b683-3f6244c9ceb5",
+          "createdDateTime": "2020-05-13T12:35:19.6363979+00:00",
+          "deviceDetail": {
+            "browser": "Chrome 81.0.4044",
+            "deviceId": "",
+            "operatingSystem": "Windows 10"
+          },
+          "id": "b95c8eca-487b-4631-b6e5-0469cb7c0800",
+          "ipAddress": "192.182.149.21",
+          "isInteractive": false,
+          "location": {
+            "city": "Kirkland",
+            "countryOrRegion": "US",
+            "geoCoordinates": {
+              "latitude": 47.654361724853516,
+              "longitude": -122.19957733154297
+            },
+            "state": "Washington"
+          },
+          "originalRequestId": "b95c8eca-487b-4631-b6e5-0469cb7c0800",
+          "processingTimeInMilliseconds": 131,
+          "resourceDisplayName": "Windows Azure Active Directory",
+          "resourceId": "00000002-0000-0000-c000-000000000000",
+          "riskDetail": "none",
+          "riskLevelAggregated": "none",
+          "riskLevelDuringSignIn": "none",
+          "riskState": "none",
+          "servicePrincipalId": "",
+          "status": {
+            "errorCode": 0
+          },
+          "tokenIssuerName": "",
+          "tokenIssuerType": "AzureAD",
+          "userAgent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/81.0.4044.138 Safari/537.36",
+          "userDisplayName": "Test Test",
+          "userId": "0abb8889-005c-4307-85c2-97a5d3cd0964",
+          "userPrincipalName": "testtest@datadoghq.com"
+        },
+        "resourceId": "/tenants/4d3bac44-0230-4732-9e70-cc00736f0a97/providers/Microsoft.aadiam",
+        "resultSignature": "None",
+        "resultType": "0",
+        "service": "azure",
+        "tenantId": "4d3bac44-0230-4732-9e70-cc00736f0a97",
+        "title": "'Sign-in activity' resulted in success initiated by testtest@datadoghq.com ",
+        "usr": {
+          "email": "testtest@datadoghq.com",
+          "id": "testtest@datadoghq.com",
+          "name": "Test Test"
+        }
+      },
+      "expected_message": "MFA requirement satisfied by claim in the token",
+      "expected_status": null,
+      "expected_service": null,
+      "expected_timestamp": 1589373319636,
+      "expected_tags": [
+        "source:LOGS_SOURCE"
+      ]
+    },
+    {
+      "sample": "{\n  \"time\": \"2020-04-08T07:40:53.1695436Z\",\n  \"resourceId\": \"/tenants/4d3bac44-0230-4732-9e70-cc00736f0a97/providers/Microsoft.aadiam\",\n  \"operationName\": \"Delete user\",\n  \"operationVersion\": \"1.0\",\n  \"category\": \"AuditLogs\",\n  \"tenantId\": \"4d3bac44-0230-4732-9e70-cc00736f0a97\",\n  \"resultSignature\": \"None\",\n  \"durationMs\": 0,\n  \"callerIpAddress\": \"192.182.149.21:43210\",\n  \"correlationId\": \"a13bd0fa-70d0-4e60-ae23-b687377b4695\",\n  \"Level\": 4,\n  \"properties\": {\n    \"tenantId\": \"4d3bac44-0230-4732-9e70-cc00736f0a97\",\n    \"resultType\": \"\",\n    \"resultDescription\": \"\",\n    \"operationName\": \"Delete user\",\n    \"identity\": \"\",\n    \"tenantGeo\": \"NA\",\n    \"id\": \"Directory_a13bd0fa-70d0-4e60-ae23-b687377b4695_VTP26_161277857\",\n    \"category\": \"UserManagement\",\n    \"correlationId\": \"a13bd0fa-70d0-4e60-ae23-b687377b4695\",\n    \"result\": \"success\",\n    \"resultReason\": \"\",\n    \"activityDisplayName\": \"Delete user\",\n    \"activityDateTime\": \"2020-04-08T07:40:53.1695436+00:00\",\n    \"loggedByService\": \"Core Directory\",\n    \"operationType\": \"Delete\",\n    \"userAgent\": null,\n    \"initiatedBy\": {\n      \"user\": {\n        \"id\": \"018af091-5465-4aed-9d6f-8c40981b2375\",\n        \"displayName\": null,\n        \"userPrincipalName\": \"test.test@datadoghq.com\",\n        \"ipAddress\": \"192.182.149.21:43210\",\n        \"roles\": []\n      }\n    },\n    \"targetResources\": [\n      {\n        \"id\": \"1606d62c-71bc-42ff-a03c-87809c6b0e68\",\n        \"displayName\": null,\n        \"type\": \"User\",\n        \"userPrincipalName\": \"deleted_user@datadoghq.com\",\n        \"modifiedProperties\": [\n          {\n            \"displayName\": \"Is Hard Deleted\",\n            \"oldValue\": null,\n            \"newValue\": \"\\\"False\\\"\"\n          }\n        ],\n        \"administrativeUnits\": []\n      }\n    ],\n    \"additionalDetails\": [\n      {\n        \"key\": \"User-Agent\",\n        \"value\": \"Mozilla/5.0 (Macintosh; Intel Mac OS X 10.15; rv:141.0) Gecko/20100101 Firefox/141.0\"\n      }\n    ]\n  }\n}",
+      "expected_custom": {
+        "Level": 4,
+        "callerIpAddress": "192.182.149.21:43210",
+        "category": "AuditLogs",
+        "correlationId": "a13bd0fa-70d0-4e60-ae23-b687377b4695",
+        "duration": 0.0,
+        "durationMs": 0,
+        "evt": {
+          "category": "AuditLogs",
+          "name": "Delete user",
+          "outcome": "success"
+        },
+        "network": {
+          "client": {
+            "geoip": {},
+            "ip": "192.182.149.21",
+            "port": 43210
+          }
+        },
+        "ocsf": {
+          "activity_id": 6,
+          "activity_name": "Delete",
+          "actor": {
+            "session": {
+              "uid": "a13bd0fa-70d0-4e60-ae23-b687377b4695"
+            },
+            "user": {
+              "email_addr": "test.test@datadoghq.com",
+              "name": "test.test@datadoghq.com",
+              "type": "User",
+              "type_id": 1,
+              "uid": "018af091-5465-4aed-9d6f-8c40981b2375"
+            }
+          },
+          "category_name": "Identity & Access Management",
+          "category_uid": 3,
+          "class_name": "Account Change",
+          "class_uid": 3001,
+          "http_request": {
+            "user_agent": "Mozilla/5.0 (Macintosh; Intel Mac OS X 10.15; rv:141.0) Gecko/20100101 Firefox/141.0"
+          },
+          "metadata": {
+            "event_code": "Delete user",
+            "log_name": "AuditLogs",
+            "product": {
+              "name": "Entra ID",
+              "vendor_name": "Microsoft"
+            },
+            "uid": "Directory_a13bd0fa-70d0-4e60-ae23-b687377b4695_VTP26_161277857",
+            "version": "1.5.0"
+          },
+          "severity": "Informational",
+          "severity_id": 1,
+          "src_endpoint": {
+            "ip": "192.182.149.21",
+            "port": 43210
+          },
+          "status": "Success",
+          "status_code": "",
+          "status_id": 1,
+          "time": 1586331653169,
+          "type_uid": 300106,
+          "user": {
+            "email_addr": "deleted_user@datadoghq.com",
+            "name": "deleted_user@datadoghq.com",
+            "type": "User",
+            "type_id": 1,
+            "uid": "1606d62c-71bc-42ff-a03c-87809c6b0e68"
+          }
+        },
+        "operationName": "Delete user",
+        "operationVersion": "1.0",
+        "properties": {
+          "activityDateTime": "2020-04-08T07:40:53.1695436+00:00",
+          "activityDisplayName": "Delete user",
+          "additionalDetails": [
+            {
+              "key": "User-Agent",
+              "value": "Mozilla/5.0 (Macintosh; Intel Mac OS X 10.15; rv:141.0) Gecko/20100101 Firefox/141.0"
+            }
+          ],
+          "category": "UserManagement",
+          "correlationId": "a13bd0fa-70d0-4e60-ae23-b687377b4695",
+          "id": "Directory_a13bd0fa-70d0-4e60-ae23-b687377b4695_VTP26_161277857",
+          "identity": "",
+          "initiatedBy": {
+            "user": {
+              "id": "018af091-5465-4aed-9d6f-8c40981b2375",
+              "ipAddress": "192.182.149.21:43210",
+              "userPrincipalName": "test.test@datadoghq.com"
+            }
+          },
+          "loggedByService": "Core Directory",
+          "operationName": "Delete user",
+          "operationType": "Delete",
+          "result": "success",
+          "resultDescription": "",
+          "resultReason": "",
+          "resultType": "",
+          "targetResources": [
+            {
+              "id": "1606d62c-71bc-42ff-a03c-87809c6b0e68",
+              "modifiedProperties": [
+                {
+                  "displayName": "Is Hard Deleted",
+                  "newValue": "\"False\""
+                }
+              ],
+              "type": "User",
+              "userPrincipalName": "deleted_user@datadoghq.com"
+            }
+          ],
+          "tenantGeo": "NA",
+          "tenantId": "4d3bac44-0230-4732-9e70-cc00736f0a97"
+        },
+        "resourceId": "/tenants/4d3bac44-0230-4732-9e70-cc00736f0a97/providers/Microsoft.aadiam",
+        "resultSignature": "None",
+        "tenantId": "4d3bac44-0230-4732-9e70-cc00736f0a97",
+        "time": "2020-04-08T07:40:53.1695436Z",
+        "title": "'Delete user' resulted in success initiated by test.test@datadoghq.com ",
+        "usr": {
+          "id": "test.test@datadoghq.com",
+          "name": "test.test@datadoghq.com"
+        }
+      },
+      "expected_message": "{\n  \"callerIpAddress\" : \"192.182.149.21:43210\",\n  \"resourceId\" : \"/tenants/4d3bac44-0230-4732-9e70-cc00736f0a97/providers/Microsoft.aadiam\",\n  \"operationVersion\" : \"1.0\",\n  \"tenantId\" : \"4d3bac44-0230-4732-9e70-cc00736f0a97\",\n  \"operationName\" : \"Delete user\",\n  \"correlationId\" : \"a13bd0fa-70d0-4e60-ae23-b687377b4695\",\n  \"Level\" : 4,\n  \"time\" : \"2020-04-08T07:40:53.1695436Z\",\n  \"category\" : \"AuditLogs\",\n  \"durationMs\" : 0,\n  \"properties\" : {\n    \"operationName\" : \"Delete user\",\n    \"activityDateTime\" : \"2020-04-08T07:40:53.1695436+00:00\",\n    \"additionalDetails\" : [ {\n      \"value\" : \"Mozilla/5.0 (Macintosh; Intel Mac OS X 10.15; rv:141.0) Gecko/20100101 Firefox/141.0\",\n      \"key\" : \"User-Agent\"\n    } ],\n    \"result\" : \"success\",\n    \"activityDisplayName\" : \"Delete user\",\n    \"identity\" : \"\",\n    \"tenantGeo\" : \"NA\",\n    \"resultReason\" : \"\",\n    \"tenantId\" : \"4d3bac44-0230-4732-9e70-cc00736f0a97\",\n    \"correlationId\" : \"a13bd0fa-70d0-4e60-ae23-b687377b4695\",\n    \"loggedByService\" : \"Core Directory\",\n    \"operationType\" : \"Delete\",\n    \"resultDescription\" : \"\",\n    \"id\" : \"Directory_a13bd0fa-70d0-4e60-ae23-b687377b4695_VTP26_161277857\",\n    \"category\" : \"UserManagement\",\n    \"targetResources\" : [ {\n      \"modifiedProperties\" : [ {\n        \"newValue\" : \"\\\"False\\\"\",\n        \"displayName\" : \"Is Hard Deleted\"\n      } ],\n      \"id\" : \"1606d62c-71bc-42ff-a03c-87809c6b0e68\",\n      \"type\" : \"User\",\n      \"userPrincipalName\" : \"deleted_user@datadoghq.com\"\n    } ],\n    \"resultType\" : \"\",\n    \"initiatedBy\" : {\n      \"user\" : {\n        \"ipAddress\" : \"192.182.149.21:43210\",\n        \"id\" : \"018af091-5465-4aed-9d6f-8c40981b2375\",\n        \"userPrincipalName\" : \"test.test@datadoghq.com\"\n      }\n    }\n  },\n  \"resultSignature\" : \"None\"\n}",
+      "expected_status": null,
+      "expected_service": null,
+      "expected_timestamp": 1586331653169,
+      "expected_tags": [
+        "source:LOGS_SOURCE"
+      ]
+    },
+    {
+      "sample": "{\n  \"time\": \"2020-04-08T07:40:53.1695436Z\",\n  \"resourceId\": \"/tenants/4d3bac44-0230-4732-9e70-cc00736f0a97/providers/Microsoft.aadiam\",\n  \"operationName\": \"Add member to role\",\n  \"operationVersion\": \"1.0\",\n  \"category\": \"AuditLogs\",\n  \"tenantId\": \"4d3bac44-0230-4732-9e70-cc00736f0a97\",\n  \"resultSignature\": \"None\",\n  \"durationMs\": 0,\n  \"callerIpAddress\": \"192.182.149.21\",\n  \"correlationId\": \"5d3c3340-5c5e-419c-9ae9-193b1669f84e\",\n  \"Level\": 4,\n  \"properties\": {\n    \"tenantId\": \"4d3bac44-0230-4732-9e70-cc00736f0a97\",\n    \"resultType\": \"\",\n    \"resultDescription\": \"\",\n    \"operationName\": \"Add member to role\",\n    \"identity\": \"\",\n    \"tenantGeo\": \"NA\",\n    \"id\": \"Directory_5d3c3340-5c5e-419c-9ae9-193b1669f84e_D4P59_168172641\",\n    \"category\": \"RoleManagement\",\n    \"correlationId\": \"5d3c3340-5c5e-419c-9ae9-193b1669f84e\",\n    \"result\": \"success\",\n    \"resultReason\": \"\",\n    \"activityDisplayName\": \"Add member to role\",\n    \"activityDateTime\": \"2020-04-08T07:40:53.1695436+00:00\",\n    \"loggedByService\": \"Core Directory\",\n    \"operationType\": \"Assign\",\n    \"userAgent\": null,\n    \"initiatedBy\": {\n      \"user\": {\n        \"id\": \"9ff6ab06-49d6-49e8-9974-e979522283c1\",\n        \"displayName\": null,\n        \"userPrincipalName\": \"test.user@datadoghq.com\",\n        \"ipAddress\": \"192.182.149.21\",\n        \"roles\": []\n      }\n    },\n    \"targetResources\": [\n      {\n        \"id\": \"febf6383-8bed-4efb-8244-c9a456a1f172\",\n        \"displayName\": \"Test Service Principal\",\n        \"type\": \"ServicePrincipal\",\n        \"modifiedProperties\": [\n          {\n            \"displayName\": \"Role.ObjectID\",\n            \"oldValue\": null,\n            \"newValue\": \"\\\"260a316b-1246-41c7-bc20-16569a1bd28d\\\"\"\n          },\n          {\n            \"displayName\": \"Role.DisplayName\",\n            \"oldValue\": null,\n            \"newValue\": \"\\\"Security Administrator\\\"\"\n          },\n          {\n            \"displayName\": \"Role.TemplateId\",\n            \"oldValue\": null,\n            \"newValue\": \"\\\"194ae4cb-b126-40b2-bd5b-6091b380977d\\\"\"\n          },\n          {\n            \"displayName\": \"Role.WellKnownObjectName\",\n            \"oldValue\": null,\n            \"newValue\": \"\\\"SecurityAdmins\\\"\"\n          },\n          {\n            \"displayName\": \"TargetId.ServicePrincipalNames\",\n            \"oldValue\": null,\n            \"newValue\": \"\\\"9205c433-2781-42be-a046-c21ef6b5e608\\\"\"\n          }\n        ],\n        \"administrativeUnits\": []\n      },\n      {\n        \"id\": \"260a316b-1246-41c7-bc20-16569a1bd28d\",\n        \"displayName\": null,\n        \"type\": \"Role\",\n        \"modifiedProperties\": [],\n        \"administrativeUnits\": []\n      }\n    ],\n    \"additionalDetails\": [\n      { \"key\": \"AppId\", \"value\": \"9205c433-2781-42be-a046-c21ef6b5e608\" }\n    ]\n  }\n}",
+      "expected_custom": {
+        "Level": 4,
+        "callerIpAddress": "192.182.149.21",
+        "category": "AuditLogs",
+        "correlationId": "5d3c3340-5c5e-419c-9ae9-193b1669f84e",
+        "duration": 0.0,
+        "durationMs": 0,
+        "evt": {
+          "category": "AuditLogs",
+          "name": "Add member to role",
+          "outcome": "success"
+        },
+        "network": {
+          "client": {
+            "geoip": {},
+            "ip": "192.182.149.21"
+          }
+        },
+        "ocsf": {
+          "activity_id": 1,
+          "activity_name": "Assign Privileges",
+          "actor": {
+            "session": {
+              "uid": "5d3c3340-5c5e-419c-9ae9-193b1669f84e"
+            },
+            "user": {
+              "email_addr": "test.user@datadoghq.com",
+              "name": "test.user@datadoghq.com",
+              "type": "User",
+              "type_id": 1,
+              "uid": "9ff6ab06-49d6-49e8-9974-e979522283c1"
+            }
+          },
+          "category_name": "Identity & Access Management",
+          "category_uid": 3,
+          "class_name": "User Access Management",
+          "class_uid": 3005,
+          "metadata": {
+            "event_code": "Add member to role",
+            "log_name": "AuditLogs",
+            "product": {
+              "name": "Entra ID",
+              "vendor_name": "Microsoft"
+            },
+            "uid": "Directory_5d3c3340-5c5e-419c-9ae9-193b1669f84e_D4P59_168172641",
+            "version": "1.5.0"
+          },
+          "privileges": [
+            "\"Security Administrator\""
+          ],
+          "severity": "Informational",
+          "severity_id": 1,
+          "src_endpoint": {
+            "ip": "192.182.149.21"
+          },
+          "status": "Success",
+          "status_code": "",
+          "status_id": 1,
+          "time": 1586331653169,
+          "type_uid": 300501,
+          "user": {
+            "name": "Test Service Principal",
+            "type": "System",
+            "type_id": 3
+          }
+        },
+        "operationName": "Add member to role",
+        "operationVersion": "1.0",
+        "properties": {
+          "activityDateTime": "2020-04-08T07:40:53.1695436+00:00",
+          "activityDisplayName": "Add member to role",
+          "additionalDetails": [
+            {
+              "key": "AppId",
+              "value": "9205c433-2781-42be-a046-c21ef6b5e608"
+            }
+          ],
+          "category": "RoleManagement",
+          "correlationId": "5d3c3340-5c5e-419c-9ae9-193b1669f84e",
+          "id": "Directory_5d3c3340-5c5e-419c-9ae9-193b1669f84e_D4P59_168172641",
+          "identity": "",
+          "initiatedBy": {
+            "user": {
+              "id": "9ff6ab06-49d6-49e8-9974-e979522283c1",
+              "ipAddress": "192.182.149.21",
+              "userPrincipalName": "test.user@datadoghq.com"
+            }
+          },
+          "loggedByService": "Core Directory",
+          "operationName": "Add member to role",
+          "operationType": "Assign",
+          "result": "success",
+          "resultDescription": "",
+          "resultReason": "",
+          "resultType": "",
+          "targetResources": [
+            {
+              "displayName": "Test Service Principal",
+              "id": "febf6383-8bed-4efb-8244-c9a456a1f172",
+              "modifiedProperties": [
+                {
+                  "displayName": "Role.ObjectID",
+                  "newValue": "\"260a316b-1246-41c7-bc20-16569a1bd28d\""
+                },
+                {
+                  "displayName": "Role.DisplayName",
+                  "newValue": "\"Security Administrator\""
+                },
+                {
+                  "displayName": "Role.TemplateId",
+                  "newValue": "\"194ae4cb-b126-40b2-bd5b-6091b380977d\""
+                },
+                {
+                  "displayName": "Role.WellKnownObjectName",
+                  "newValue": "\"SecurityAdmins\""
+                },
+                {
+                  "displayName": "TargetId.ServicePrincipalNames",
+                  "newValue": "\"9205c433-2781-42be-a046-c21ef6b5e608\""
+                }
+              ],
+              "type": "ServicePrincipal"
+            },
+            {
+              "id": "260a316b-1246-41c7-bc20-16569a1bd28d",
+              "type": "Role"
+            }
+          ],
+          "tenantGeo": "NA",
+          "tenantId": "4d3bac44-0230-4732-9e70-cc00736f0a97"
+        },
+        "resourceId": "/tenants/4d3bac44-0230-4732-9e70-cc00736f0a97/providers/Microsoft.aadiam",
+        "resultSignature": "None",
+        "tenantId": "4d3bac44-0230-4732-9e70-cc00736f0a97",
+        "time": "2020-04-08T07:40:53.1695436Z",
+        "title": "'Add member to role' resulted in success initiated by test.user@datadoghq.com ",
+        "usr": {
+          "id": "test.user@datadoghq.com",
+          "name": "test.user@datadoghq.com"
+        }
+      },
+      "expected_message": "{\n  \"callerIpAddress\" : \"192.182.149.21\",\n  \"resourceId\" : \"/tenants/4d3bac44-0230-4732-9e70-cc00736f0a97/providers/Microsoft.aadiam\",\n  \"operationVersion\" : \"1.0\",\n  \"tenantId\" : \"4d3bac44-0230-4732-9e70-cc00736f0a97\",\n  \"operationName\" : \"Add member to role\",\n  \"correlationId\" : \"5d3c3340-5c5e-419c-9ae9-193b1669f84e\",\n  \"Level\" : 4,\n  \"time\" : \"2020-04-08T07:40:53.1695436Z\",\n  \"category\" : \"AuditLogs\",\n  \"durationMs\" : 0,\n  \"properties\" : {\n    \"operationName\" : \"Add member to role\",\n    \"activityDateTime\" : \"2020-04-08T07:40:53.1695436+00:00\",\n    \"additionalDetails\" : [ {\n      \"value\" : \"9205c433-2781-42be-a046-c21ef6b5e608\",\n      \"key\" : \"AppId\"\n    } ],\n    \"result\" : \"success\",\n    \"activityDisplayName\" : \"Add member to role\",\n    \"identity\" : \"\",\n    \"tenantGeo\" : \"NA\",\n    \"resultReason\" : \"\",\n    \"tenantId\" : \"4d3bac44-0230-4732-9e70-cc00736f0a97\",\n    \"correlationId\" : \"5d3c3340-5c5e-419c-9ae9-193b1669f84e\",\n    \"loggedByService\" : \"Core Directory\",\n    \"operationType\" : \"Assign\",\n    \"resultDescription\" : \"\",\n    \"id\" : \"Directory_5d3c3340-5c5e-419c-9ae9-193b1669f84e_D4P59_168172641\",\n    \"category\" : \"RoleManagement\",\n    \"targetResources\" : [ {\n      \"displayName\" : \"Test Service Principal\",\n      \"modifiedProperties\" : [ {\n        \"newValue\" : \"\\\"260a316b-1246-41c7-bc20-16569a1bd28d\\\"\",\n        \"displayName\" : \"Role.ObjectID\"\n      }, {\n        \"newValue\" : \"\\\"Security Administrator\\\"\",\n        \"displayName\" : \"Role.DisplayName\"\n      }, {\n        \"newValue\" : \"\\\"194ae4cb-b126-40b2-bd5b-6091b380977d\\\"\",\n        \"displayName\" : \"Role.TemplateId\"\n      }, {\n        \"newValue\" : \"\\\"SecurityAdmins\\\"\",\n        \"displayName\" : \"Role.WellKnownObjectName\"\n      }, {\n        \"newValue\" : \"\\\"9205c433-2781-42be-a046-c21ef6b5e608\\\"\",\n        \"displayName\" : \"TargetId.ServicePrincipalNames\"\n      } ],\n      \"id\" : \"febf6383-8bed-4efb-8244-c9a456a1f172\",\n      \"type\" : \"ServicePrincipal\"\n    }, {\n      \"id\" : \"260a316b-1246-41c7-bc20-16569a1bd28d\",\n      \"type\" : \"Role\"\n    } ],\n    \"resultType\" : \"\",\n    \"initiatedBy\" : {\n      \"user\" : {\n        \"ipAddress\" : \"192.182.149.21\",\n        \"id\" : \"9ff6ab06-49d6-49e8-9974-e979522283c1\",\n        \"userPrincipalName\" : \"test.user@datadoghq.com\"\n      }\n    }\n  },\n  \"resultSignature\" : \"None\"\n}",
+      "expected_status": null,
+      "expected_service": null,
+      "expected_timestamp": 1586331653169,
+      "expected_tags": [
+        "source:LOGS_SOURCE"
+      ]
+    },
+    {
+      "sample": "{\n  \"time\": \"2020-04-08T07:40:53.1695436Z\",\n  \"resourceId\": \"/tenants/4d3bac44-0230-4732-9e70-cc00736f0a97/providers/Microsoft.aadiam\",\n  \"operationName\": \"Add member to group\",\n  \"operationVersion\": \"1.0\",\n  \"category\": \"AuditLogs\",\n  \"tenantId\": \"4d3bac44-0230-4732-9e70-cc00736f0a97\",\n  \"resultSignature\": \"None\",\n  \"durationMs\": 0,\n  \"callerIpAddress\": \"192.182.149.21\",\n  \"correlationId\": \"67c2eef3-4b38-4017-82dd-ecc064c38151\",\n  \"Level\": 4,\n  \"properties\": {\n    \"tenantId\": \"4d3bac44-0230-4732-9e70-cc00736f0a97\",\n    \"resultType\": \"\",\n    \"resultDescription\": \"\",\n    \"operationName\": \"Add member to group\",\n    \"identity\": \"\",\n    \"tenantGeo\": \"NA\",\n    \"id\": \"Directory_67c2eef3-4b38-4017-82dd-ecc064c38151_M4V7T_12366951\",\n    \"category\": \"GroupManagement\",\n    \"correlationId\": \"67c2eef3-4b38-4017-82dd-ecc064c38151\",\n    \"result\": \"success\",\n    \"resultReason\": \"\",\n    \"activityDisplayName\": \"Add member to group\",\n    \"activityDateTime\": \"2020-04-08T07:40:53.1695436+00:00\",\n    \"loggedByService\": \"Core Directory\",\n    \"operationType\": \"Assign\",\n    \"userAgent\": null,\n    \"initiatedBy\": {\n      \"user\": {\n        \"id\": \"9ff6ab06-49d6-49e8-9974-e979522283c1\",\n        \"displayName\": null,\n        \"userPrincipalName\": \"test.user@datadoghq.com\",\n        \"ipAddress\": \"192.182.149.21\",\n        \"roles\": []\n      }\n    },\n    \"targetResources\": [\n      {\n        \"id\": \"febf6383-8bed-4efb-8244-c9a456a1f172\",\n        \"displayName\": \"Test Application\",\n        \"type\": \"ServicePrincipal\",\n        \"modifiedProperties\": [\n          {\n            \"displayName\": \"Group.ObjectID\",\n            \"oldValue\": null,\n            \"newValue\": \"\\\"3b3bf2cd-049a-4f35-9e63-dc2a0a830807\\\"\"\n          },\n          {\n            \"displayName\": \"Group.DisplayName\",\n            \"oldValue\": null,\n            \"newValue\": \"\\\"Security-Research-Admins\\\"\"\n          },\n          {\n            \"displayName\": \"TargetId.ServicePrincipalNames\",\n            \"oldValue\": null,\n            \"newValue\": \"\\\"9205c433-2781-42be-a046-c21ef6b5e608\\\"\"\n          }\n        ],\n        \"administrativeUnits\": []\n      },\n      {\n        \"id\": \"3b3bf2cd-049a-4f35-9e63-dc2a0a830807\",\n        \"displayName\": null,\n        \"type\": \"Group\",\n        \"groupType\": \"unknownFutureValue\",\n        \"modifiedProperties\": [],\n        \"administrativeUnits\": []\n      }\n    ],\n    \"additionalDetails\": [\n      {\n        \"key\": \"User-Agent\",\n        \"value\": \"Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/139.0.0.0 Safari/537.36\"\n      },\n      { \"key\": \"AppId\", \"value\": \"9205c433-2781-42be-a046-c21ef6b5e608\" }\n    ]\n  }\n}",
+      "expected_custom": {
+        "Level": 4,
+        "callerIpAddress": "192.182.149.21",
+        "category": "AuditLogs",
+        "correlationId": "67c2eef3-4b38-4017-82dd-ecc064c38151",
+        "duration": 0.0,
+        "durationMs": 0,
+        "evt": {
+          "category": "AuditLogs",
+          "name": "Add member to group",
+          "outcome": "success"
+        },
+        "network": {
+          "client": {
+            "geoip": {},
+            "ip": "192.182.149.21"
+          }
+        },
+        "ocsf": {
+          "activity_id": 3,
+          "activity_name": "Add User",
+          "actor": {
+            "session": {
+              "uid": "67c2eef3-4b38-4017-82dd-ecc064c38151"
+            },
+            "user": {
+              "email_addr": "test.user@datadoghq.com",
+              "name": "test.user@datadoghq.com",
+              "type": "User",
+              "type_id": 1,
+              "uid": "9ff6ab06-49d6-49e8-9974-e979522283c1"
+            }
+          },
+          "category_name": "Identity & Access Management",
+          "category_uid": 3,
+          "class_name": "Group Management",
+          "class_uid": 3006,
+          "group": {
+            "uid": "3b3bf2cd-049a-4f35-9e63-dc2a0a830807"
+          },
+          "http_request": {
+            "user_agent": "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/139.0.0.0 Safari/537.36"
+          },
+          "metadata": {
+            "event_code": "Add member to group",
+            "log_name": "AuditLogs",
+            "product": {
+              "name": "Entra ID",
+              "vendor_name": "Microsoft"
+            },
+            "uid": "Directory_67c2eef3-4b38-4017-82dd-ecc064c38151_M4V7T_12366951",
+            "version": "1.5.0"
+          },
+          "severity": "Informational",
+          "severity_id": 1,
+          "src_endpoint": {
+            "ip": "192.182.149.21"
+          },
+          "status": "Success",
+          "status_code": "",
+          "status_id": 1,
+          "time": 1586331653169,
+          "type_uid": 300603,
+          "user": {
+            "name": "Test Application",
+            "uid": "febf6383-8bed-4efb-8244-c9a456a1f172"
+          }
+        },
+        "operationName": "Add member to group",
+        "operationVersion": "1.0",
+        "properties": {
+          "activityDateTime": "2020-04-08T07:40:53.1695436+00:00",
+          "activityDisplayName": "Add member to group",
+          "additionalDetails": [
+            {
+              "key": "User-Agent",
+              "value": "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/139.0.0.0 Safari/537.36"
+            },
+            {
+              "key": "AppId",
+              "value": "9205c433-2781-42be-a046-c21ef6b5e608"
+            }
+          ],
+          "category": "GroupManagement",
+          "correlationId": "67c2eef3-4b38-4017-82dd-ecc064c38151",
+          "id": "Directory_67c2eef3-4b38-4017-82dd-ecc064c38151_M4V7T_12366951",
+          "identity": "",
+          "initiatedBy": {
+            "user": {
+              "id": "9ff6ab06-49d6-49e8-9974-e979522283c1",
+              "ipAddress": "192.182.149.21",
+              "userPrincipalName": "test.user@datadoghq.com"
+            }
+          },
+          "loggedByService": "Core Directory",
+          "operationName": "Add member to group",
+          "operationType": "Assign",
+          "result": "success",
+          "resultDescription": "",
+          "resultReason": "",
+          "resultType": "",
+          "targetResources": [
+            {
+              "displayName": "Test Application",
+              "id": "febf6383-8bed-4efb-8244-c9a456a1f172",
+              "modifiedProperties": [
+                {
+                  "displayName": "Group.ObjectID",
+                  "newValue": "\"3b3bf2cd-049a-4f35-9e63-dc2a0a830807\""
+                },
+                {
+                  "displayName": "Group.DisplayName",
+                  "newValue": "\"Security-Research-Admins\""
+                },
+                {
+                  "displayName": "TargetId.ServicePrincipalNames",
+                  "newValue": "\"9205c433-2781-42be-a046-c21ef6b5e608\""
+                }
+              ],
+              "type": "ServicePrincipal"
+            },
+            {
+              "groupType": "unknownFutureValue",
+              "id": "3b3bf2cd-049a-4f35-9e63-dc2a0a830807",
+              "type": "Group"
+            }
+          ],
+          "tenantGeo": "NA",
+          "tenantId": "4d3bac44-0230-4732-9e70-cc00736f0a97"
+        },
+        "resourceId": "/tenants/4d3bac44-0230-4732-9e70-cc00736f0a97/providers/Microsoft.aadiam",
+        "resultSignature": "None",
+        "tenantId": "4d3bac44-0230-4732-9e70-cc00736f0a97",
+        "time": "2020-04-08T07:40:53.1695436Z",
+        "title": "'Add member to group' resulted in success initiated by test.user@datadoghq.com ",
+        "usr": {
+          "id": "test.user@datadoghq.com",
+          "name": "test.user@datadoghq.com"
+        }
+      },
+      "expected_message": "{\n  \"callerIpAddress\" : \"192.182.149.21\",\n  \"resourceId\" : \"/tenants/4d3bac44-0230-4732-9e70-cc00736f0a97/providers/Microsoft.aadiam\",\n  \"operationVersion\" : \"1.0\",\n  \"tenantId\" : \"4d3bac44-0230-4732-9e70-cc00736f0a97\",\n  \"operationName\" : \"Add member to group\",\n  \"correlationId\" : \"67c2eef3-4b38-4017-82dd-ecc064c38151\",\n  \"Level\" : 4,\n  \"time\" : \"2020-04-08T07:40:53.1695436Z\",\n  \"category\" : \"AuditLogs\",\n  \"durationMs\" : 0,\n  \"properties\" : {\n    \"operationName\" : \"Add member to group\",\n    \"activityDateTime\" : \"2020-04-08T07:40:53.1695436+00:00\",\n    \"additionalDetails\" : [ {\n      \"value\" : \"Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/139.0.0.0 Safari/537.36\",\n      \"key\" : \"User-Agent\"\n    }, {\n      \"value\" : \"9205c433-2781-42be-a046-c21ef6b5e608\",\n      \"key\" : \"AppId\"\n    } ],\n    \"result\" : \"success\",\n    \"activityDisplayName\" : \"Add member to group\",\n    \"identity\" : \"\",\n    \"tenantGeo\" : \"NA\",\n    \"resultReason\" : \"\",\n    \"tenantId\" : \"4d3bac44-0230-4732-9e70-cc00736f0a97\",\n    \"correlationId\" : \"67c2eef3-4b38-4017-82dd-ecc064c38151\",\n    \"loggedByService\" : \"Core Directory\",\n    \"operationType\" : \"Assign\",\n    \"resultDescription\" : \"\",\n    \"id\" : \"Directory_67c2eef3-4b38-4017-82dd-ecc064c38151_M4V7T_12366951\",\n    \"category\" : \"GroupManagement\",\n    \"targetResources\" : [ {\n      \"displayName\" : \"Test Application\",\n      \"modifiedProperties\" : [ {\n        \"newValue\" : \"\\\"3b3bf2cd-049a-4f35-9e63-dc2a0a830807\\\"\",\n        \"displayName\" : \"Group.ObjectID\"\n      }, {\n        \"newValue\" : \"\\\"Security-Research-Admins\\\"\",\n        \"displayName\" : \"Group.DisplayName\"\n      }, {\n        \"newValue\" : \"\\\"9205c433-2781-42be-a046-c21ef6b5e608\\\"\",\n        \"displayName\" : \"TargetId.ServicePrincipalNames\"\n      } ],\n      \"id\" : \"febf6383-8bed-4efb-8244-c9a456a1f172\",\n      \"type\" : \"ServicePrincipal\"\n    }, {\n      \"groupType\" : \"unknownFutureValue\",\n      \"id\" : \"3b3bf2cd-049a-4f35-9e63-dc2a0a830807\",\n      \"type\" : \"Group\"\n    } ],\n    \"resultType\" : \"\",\n    \"initiatedBy\" : {\n      \"user\" : {\n        \"ipAddress\" : \"192.182.149.21\",\n        \"id\" : \"9ff6ab06-49d6-49e8-9974-e979522283c1\",\n        \"userPrincipalName\" : \"test.user@datadoghq.com\"\n      }\n    }\n  },\n  \"resultSignature\" : \"None\"\n}",
+      "expected_status": null,
+      "expected_service": null,
+      "expected_timestamp": 1586331653169,
+      "expected_tags": [
+        "source:LOGS_SOURCE"
+      ]
+    },
+    {
+      "sample": "{\n  \"time\": \"2020-04-08T07:40:53.1695436Z\",\n  \"resourceId\": \"/tenants/4d3bac44-0230-4732-9e70-cc00736f0a97/providers/Microsoft.aadiam\",\n  \"operationName\": \"Validate user authentication\",\n  \"operationVersion\": \"1.0\",\n  \"category\": \"AuditLogs\",\n  \"tenantId\": \"4d3bac44-0230-4732-9e70-cc00736f0a97\",\n  \"resultSignature\": \"None\",\n  \"resultDescription\": \"Token is valid\",\n  \"durationMs\": 0,\n  \"callerIpAddress\": \"192.182.149.21\",\n  \"correlationId\": \"f32c392f-d8a3-4846-b89d-8c4cb9a404d8\",\n  \"identity\": \"test.user@datadoghq.com\",\n  \"Level\": 4,\n  \"properties\": {\n    \"tenantId\": \"4d3bac44-0230-4732-9e70-cc00736f0a97\",\n    \"resultType\": \"\",\n    \"resultDescription\": \"Token is valid\",\n    \"operationName\": \"Validate user authentication\",\n    \"identity\": \"test.user@datadoghq.com\",\n    \"tenantGeo\": \"NA\",\n    \"id\": \"B2C_f32c392f-d8a3-4846-b89d-8c4cb9a404d8_4d3bac44-0230-4732-9e70-cc00736f0a97_134000182275995730\",\n    \"category\": \"Authentication\",\n    \"correlationId\": \"f32c392f-d8a3-4846-b89d-8c4cb9a404d8\",\n    \"result\": \"success\",\n    \"resultReason\": \"Token is valid\",\n    \"activityDisplayName\": \"Validate user authentication\",\n    \"activityDateTime\": \"2020-04-08T07:40:53.1695436+00:00\",\n    \"loggedByService\": \"B2C\",\n    \"operationType\": \"Read\",\n    \"userAgent\": null,\n    \"initiatedBy\": {\n      \"user\": {\n        \"id\": \"9ff6ab06-49d6-49e8-9974-e979522283c1\",\n        \"displayName\": \"test.user@datadoghq.com\",\n        \"userPrincipalName\": \"test.user@datadoghq.com\",\n        \"ipAddress\": \"192.182.149.21\",\n        \"roles\": []\n      }\n    },\n    \"targetResources\": [\n      {\n        \"id\": null,\n        \"displayName\": \"00000000-0000-0000-0000-000000000000\",\n        \"type\": \"Other\",\n        \"modifiedProperties\": [],\n        \"administrativeUnits\": []\n      }\n    ],\n    \"additionalDetails\": [\n      {\n        \"key\": \"targetTenant\",\n        \"value\": \"00000000-0000-0000-0000-000000000000\"\n      },\n      { \"key\": \"targetEntityType\", \"value\": \"None\" },\n      { \"key\": \"actorIdentityType\", \"value\": \"UPN\" },\n      { \"key\": \"RequestId\", \"value\": \"f32c392f-d8a3-4846-b89d-8c4cb9a404d8\" }\n    ]\n  }\n}",
+      "expected_custom": {
+        "Level": 4,
+        "callerIpAddress": "192.182.149.21",
+        "category": "AuditLogs",
+        "correlationId": "f32c392f-d8a3-4846-b89d-8c4cb9a404d8",
+        "duration": 0.0,
+        "durationMs": 0,
+        "evt": {
+          "category": "AuditLogs",
+          "name": "Validate user authentication",
+          "outcome": "success"
+        },
+        "identity": "test.user@datadoghq.com",
+        "network": {
+          "client": {
+            "geoip": {},
+            "ip": "192.182.149.21"
+          }
+        },
+        "ocsf": {
+          "activity_id": 99,
+          "activity_name": "Validate user authentication",
+          "actor": {
+            "session": {
+              "uid": "f32c392f-d8a3-4846-b89d-8c4cb9a404d8"
+            },
+            "user": {
+              "email_addr": "test.user@datadoghq.com",
+              "name": "test.user@datadoghq.com",
+              "type": "User",
+              "type_id": 1,
+              "uid": "9ff6ab06-49d6-49e8-9974-e979522283c1"
+            }
+          },
+          "category_name": "Uncategorized",
+          "category_uid": 0,
+          "class_name": "Base Event",
+          "class_uid": 0,
+          "metadata": {
+            "event_code": "Validate user authentication",
+            "log_name": "AuditLogs",
+            "product": {
+              "name": "Entra ID",
+              "vendor_name": "Microsoft"
+            },
+            "profiles": [
+              "host"
+            ],
+            "uid": "B2C_f32c392f-d8a3-4846-b89d-8c4cb9a404d8_4d3bac44-0230-4732-9e70-cc00736f0a97_134000182275995730",
+            "version": "1.5.0"
+          },
+          "severity": "Informational",
+          "severity_id": 1,
+          "status": "Success",
+          "status_code": "Token is valid",
+          "status_id": 1,
+          "time": 1586331653169,
+          "type_uid": 99
+        },
+        "operationName": "Validate user authentication",
+        "operationVersion": "1.0",
+        "properties": {
+          "activityDateTime": "2020-04-08T07:40:53.1695436+00:00",
+          "activityDisplayName": "Validate user authentication",
+          "additionalDetails": [
+            {
+              "key": "targetTenant",
+              "value": "00000000-0000-0000-0000-000000000000"
+            },
+            {
+              "key": "targetEntityType",
+              "value": "None"
+            },
+            {
+              "key": "actorIdentityType",
+              "value": "UPN"
+            },
+            {
+              "key": "RequestId",
+              "value": "f32c392f-d8a3-4846-b89d-8c4cb9a404d8"
+            }
+          ],
+          "category": "Authentication",
+          "correlationId": "f32c392f-d8a3-4846-b89d-8c4cb9a404d8",
+          "id": "B2C_f32c392f-d8a3-4846-b89d-8c4cb9a404d8_4d3bac44-0230-4732-9e70-cc00736f0a97_134000182275995730",
+          "identity": "test.user@datadoghq.com",
+          "initiatedBy": {
+            "user": {
+              "displayName": "test.user@datadoghq.com",
+              "id": "9ff6ab06-49d6-49e8-9974-e979522283c1",
+              "ipAddress": "192.182.149.21",
+              "userPrincipalName": "test.user@datadoghq.com"
+            }
+          },
+          "loggedByService": "B2C",
+          "operationName": "Validate user authentication",
+          "operationType": "Read",
+          "result": "success",
+          "resultDescription": "Token is valid",
+          "resultReason": "Token is valid",
+          "resultType": "",
+          "targetResources": [
+            {
+              "displayName": "00000000-0000-0000-0000-000000000000",
+              "type": "Other"
+            }
+          ],
+          "tenantGeo": "NA",
+          "tenantId": "4d3bac44-0230-4732-9e70-cc00736f0a97"
+        },
+        "resourceId": "/tenants/4d3bac44-0230-4732-9e70-cc00736f0a97/providers/Microsoft.aadiam",
+        "resultSignature": "None",
+        "tenantId": "4d3bac44-0230-4732-9e70-cc00736f0a97",
+        "time": "2020-04-08T07:40:53.1695436Z",
+        "title": "'Validate user authentication' resulted in success initiated by test.user@datadoghq.com ",
+        "usr": {
+          "id": "test.user@datadoghq.com",
+          "name": "test.user@datadoghq.com"
+        }
+      },
+      "expected_message": "Token is valid",
+      "expected_status": null,
+      "expected_service": null,
+      "expected_timestamp": 1586331653169,
+      "expected_tags": [
+        "source:LOGS_SOURCE"
+      ]
+    },
+    {
+      "sample": "{\n  \"time\": \"2020-04-08T07:40:53.1695436Z\",\n  \"resourceId\": \"/TENANTS/4d3bac44-0230-4732-9e70-cc00736f0a97/PROVIDERS/MICROSOFT.AADIAM\",\n  \"operationName\": \"Microsoft Graph Activity\",\n  \"operationVersion\": \"v1.0\",\n  \"category\": \"MicrosoftGraphActivityLogs\",\n  \"resultSignature\": \"403\",\n  \"durationMs\": \"653489\",\n  \"callerIpAddress\": \"192.182.149.21\",\n  \"correlationId\": \"89c623b7-6451-4af8-b9f1-e56656de8dd9\",\n  \"level\": \"Informational\",\n  \"location\": \"East US\",\n  \"properties\":\n    {\n      \"__UDI_RequiredFields_TenantId\": \"4d3bac44-0230-4732-9e70-cc00736f0a97\",\n      \"__UDI_RequiredFields_UniqueId\": \"89c623b7-6451-4af8-b9f1-e56656de8dd9\",\n      \"__UDI_RequiredFields_EventTime\": 638906399196346121,\n      \"__UDI_RequiredFields_RegionScope\": \"NA\",\n      \"timeGenerated\": \"2020-04-08T07:40:53.1695436Z\",\n      \"location\": \"East US\",\n      \"requestId\": \"89c623b7-6451-4af8-b9f1-e56656de8dd9\",\n      \"operationId\": \"89c623b7-6451-4af8-b9f1-e56656de8dd9\",\n      \"clientRequestId\": \"89c623b7-6451-4af8-b9f1-e56656de8dd9\",\n      \"apiVersion\": \"v1.0\",\n      \"requestMethod\": \"GET\",\n      \"responseStatusCode\": 403,\n      \"tenantId\": \"4d3bac44-0230-4732-9e70-cc00736f0a97\",\n      \"durationMs\": 653489,\n      \"responseSizeBytes\": 266,\n      \"signInActivityId\": \"JzbLMNpZQU29nt7s3hYlAA\",\n      \"roles\": \"\",\n      \"appId\": \"c83e381f-7d76-48fd-848d-5e443e3d9e37\",\n      \"UserPrincipalObjectID\": \"9205c433-2781-42be-a046-c21ef6b5e608\",\n      \"scopes\": \"\",\n      \"identityProvider\": \"https://sts.windows.net/4d3bac44-0230-4732-9e70-cc00736f0a97/\",\n      \"clientAuthMethod\": \"1\",\n      \"wids\": \"0997a1d0-0d1d-4acb-b408-d5ca73121e90\",\n      \"C_Idtyp\": \"app\",\n      \"C_Iat\": \"1755041038\",\n      \"ipAddress\": \"192.182.149.21\",\n      \"userAgent\": \"Datadog\",\n      \"requestUri\": \"https://graph.microsoft.com/v1.0/users?%24top=800&%24select=accountEnabled%2CageGroup%2CassignedLicenses%2CassignedPlans%2CbusinessPhones%2Ccity%2CcompanyName%2CconsentProvidedForMinor%2Ccountry%2CcreatedDateTime%2CcreationType%2CdeletedDateTime%2Cdepartment%2CdisplayName%2CemployeeHireDate%2CemployeeId%2CemployeeOrgData%2CemployeeType%2CexternalUserState%2CexternalUserStateChangeDateTime%2CfaxNumber%2CgivenName%2Cid%2Cidentities%2CimAddresses%2CisResourceAccount%2CjobTitle%2ClastPasswordChangeDateTime%2ClegalAgeGroupClassification%2ClicenseAssignmentStates%2Cmail%2CmailNickname%2CmobilePhone%2CofficeLocation%2ConPremisesDistinguishedName%2ConPremisesDomainName%2ConPremisesExtensionAttributes%2ConPremisesImmutableId%2ConPremisesLastSyncDateTime%2ConPremisesProvisioningErrors%2ConPremisesSamAccountName%2ConPremisesSecurityIdentifier%2ConPremisesSyncEnabled%2ConPremisesUserPrincipalName%2CotherMails%2CpasswordPolicies%2CpasswordProfile%2CpostalCode%2CpreferredDataLocation%2CpreferredLanguage%2CprovisionedPlans%2CproxyAddresses%2CrefreshTokensValidFromDateTime%2CsecurityIdentifier%2CshowInAddressList%2CsignInSessionsValidFromDateTime%2Cstate%2CstreetAddress%2Csurname%2CusageLocation%2CuserPrincipalName%2CuserType\",\n      \"atContentP\": \"\",\n      \"atContentH\": \"\",\n      \"C_Sid\": \"\",\n      \"C_DeviceId\": \"\",\n      \"servicePrincipalId\": \"9205c433-2781-42be-a046-c21ef6b5e608\",\n      \"tokenIssuedAt\": \"2025-08-12T23:23:58.0000000Z\"\n    },\n  \"tenantId\": \"4d3bac44-0230-4732-9e70-cc00736f0a97\"\n}",
+      "expected_custom": {
+        "callerIpAddress": "192.182.149.21",
+        "category": "MicrosoftGraphActivityLogs",
+        "correlationId": "89c623b7-6451-4af8-b9f1-e56656de8dd9",
+        "duration": 653489000000.0,
+        "durationMs": "653489",
+        "evt": {
+          "category": "MicrosoftGraphActivityLogs",
+          "name": "Microsoft Graph Activity"
+        },
+        "http": {
+          "useragent": "Datadog",
+          "useragent_details": {
+            "browser": {
+              "family": "Other"
+            },
+            "device": {
+              "category": "Other",
+              "family": "Other"
+            },
+            "os": {
+              "family": "Other"
+            }
+          }
+        },
+        "level": "Informational",
+        "location": "East US",
+        "network": {
+          "client": {
+            "geoip": {},
+            "ip": "192.182.149.21"
+          }
+        },
+        "ocsf": {
+          "activity_id": 2,
+          "activity_name": "Read",
+          "actor": {
+            "session": {
+              "uid": "JzbLMNpZQU29nt7s3hYlAA"
+            },
+            "user": {
+              "type": "System",
+              "type_id": 3,
+              "uid": "9205c433-2781-42be-a046-c21ef6b5e608"
+            }
+          },
+          "api": {
+            "operation": "GET",
+            "version": "v1.0"
+          },
+          "category_name": "Application Activity",
+          "category_uid": 6,
+          "class_name": "API Activity",
+          "class_uid": 6003,
+          "dst_endpoint": {
+            "hostname": "graph.microsoft.com",
+            "name": "Microsoft Graph API"
+          },
+          "duration": 653489,
+          "http_request": {
+            "user_agent": "Datadog"
+          },
+          "metadata": {
+            "event_code": "Microsoft Graph Activity",
+            "log_name": "MicrosoftGraphActivityLogs",
+            "product": {
+              "name": "Entra ID",
+              "vendor_name": "Microsoft"
+            },
+            "version": "1.5.0"
+          },
+          "severity": "Informational",
+          "severity_id": 1,
+          "src_endpoint": {
+            "ip": "192.182.149.21"
+          },
+          "status": "Failure",
+          "status_code": "403",
+          "status_id": 2,
+          "time": 1586331653169,
+          "type_uid": 600302
+        },
+        "operationName": "Microsoft Graph Activity",
+        "operationVersion": "v1.0",
+        "properties": {
+          "C_DeviceId": "",
+          "C_Iat": "1755041038",
+          "C_Idtyp": "app",
+          "C_Sid": "",
+          "UserPrincipalObjectID": "9205c433-2781-42be-a046-c21ef6b5e608",
+          "__UDI_RequiredFields_EventTime": 638906399196346121,
+          "__UDI_RequiredFields_RegionScope": "NA",
+          "__UDI_RequiredFields_TenantId": "4d3bac44-0230-4732-9e70-cc00736f0a97",
+          "__UDI_RequiredFields_UniqueId": "89c623b7-6451-4af8-b9f1-e56656de8dd9",
+          "apiVersion": "v1.0",
+          "appId": "c83e381f-7d76-48fd-848d-5e443e3d9e37",
+          "atContentH": "",
+          "atContentP": "",
+          "clientAuthMethod": "1",
+          "clientRequestId": "89c623b7-6451-4af8-b9f1-e56656de8dd9",
+          "durationMs": 653489,
+          "identityProvider": "https://sts.windows.net/4d3bac44-0230-4732-9e70-cc00736f0a97/",
+          "ipAddress": "192.182.149.21",
+          "location": "East US",
+          "operationId": "89c623b7-6451-4af8-b9f1-e56656de8dd9",
+          "requestId": "89c623b7-6451-4af8-b9f1-e56656de8dd9",
+          "requestMethod": "GET",
+          "requestUri": "https://graph.microsoft.com/v1.0/users?%24top=800&%24select=accountEnabled%2CageGroup%2CassignedLicenses%2CassignedPlans%2CbusinessPhones%2Ccity%2CcompanyName%2CconsentProvidedForMinor%2Ccountry%2CcreatedDateTime%2CcreationType%2CdeletedDateTime%2Cdepartment%2CdisplayName%2CemployeeHireDate%2CemployeeId%2CemployeeOrgData%2CemployeeType%2CexternalUserState%2CexternalUserStateChangeDateTime%2CfaxNumber%2CgivenName%2Cid%2Cidentities%2CimAddresses%2CisResourceAccount%2CjobTitle%2ClastPasswordChangeDateTime%2ClegalAgeGroupClassification%2ClicenseAssignmentStates%2Cmail%2CmailNickname%2CmobilePhone%2CofficeLocation%2ConPremisesDistinguishedName%2ConPremisesDomainName%2ConPremisesExtensionAttributes%2ConPremisesImmutableId%2ConPremisesLastSyncDateTime%2ConPremisesProvisioningErrors%2ConPremisesSamAccountName%2ConPremisesSecurityIdentifier%2ConPremisesSyncEnabled%2ConPremisesUserPrincipalName%2CotherMails%2CpasswordPolicies%2CpasswordProfile%2CpostalCode%2CpreferredDataLocation%2CpreferredLanguage%2CprovisionedPlans%2CproxyAddresses%2CrefreshTokensValidFromDateTime%2CsecurityIdentifier%2CshowInAddressList%2CsignInSessionsValidFromDateTime%2Cstate%2CstreetAddress%2Csurname%2CusageLocation%2CuserPrincipalName%2CuserType",
+          "responseSizeBytes": 266,
+          "responseStatusCode": 403,
+          "roles": "",
+          "scopes": "",
+          "servicePrincipalId": "9205c433-2781-42be-a046-c21ef6b5e608",
+          "signInActivityId": "JzbLMNpZQU29nt7s3hYlAA",
+          "tenantId": "4d3bac44-0230-4732-9e70-cc00736f0a97",
+          "timeGenerated": "2020-04-08T07:40:53.1695436Z",
+          "tokenIssuedAt": "2025-08-12T23:23:58.0000000Z",
+          "userAgent": "Datadog",
+          "wids": "0997a1d0-0d1d-4acb-b408-d5ca73121e90"
+        },
+        "resourceId": "/TENANTS/4d3bac44-0230-4732-9e70-cc00736f0a97/PROVIDERS/MICROSOFT.AADIAM",
+        "resultSignature": "403",
+        "tenantId": "4d3bac44-0230-4732-9e70-cc00736f0a97",
+        "time": "2020-04-08T07:40:53.1695436Z",
+        "title": "'Microsoft Graph Activity' resulted in  initiated by  "
+      },
+      "expected_message": "{\n  \"callerIpAddress\" : \"192.182.149.21\",\n  \"resourceId\" : \"/TENANTS/4d3bac44-0230-4732-9e70-cc00736f0a97/PROVIDERS/MICROSOFT.AADIAM\",\n  \"level\" : \"Informational\",\n  \"operationName\" : \"Microsoft Graph Activity\",\n  \"resultSignature\" : \"403\",\n  \"operationVersion\" : \"v1.0\",\n  \"tenantId\" : \"4d3bac44-0230-4732-9e70-cc00736f0a97\",\n  \"correlationId\" : \"89c623b7-6451-4af8-b9f1-e56656de8dd9\",\n  \"location\" : \"East US\",\n  \"time\" : \"2020-04-08T07:40:53.1695436Z\",\n  \"category\" : \"MicrosoftGraphActivityLogs\",\n  \"durationMs\" : \"653489\",\n  \"properties\" : {\n    \"signInActivityId\" : \"JzbLMNpZQU29nt7s3hYlAA\",\n    \"requestMethod\" : \"GET\",\n    \"roles\" : \"\",\n    \"tokenIssuedAt\" : \"2025-08-12T23:23:58.0000000Z\",\n    \"identityProvider\" : \"https://sts.windows.net/4d3bac44-0230-4732-9e70-cc00736f0a97/\",\n    \"apiVersion\" : \"v1.0\",\n    \"clientAuthMethod\" : \"1\",\n    \"atContentP\" : \"\",\n    \"requestId\" : \"89c623b7-6451-4af8-b9f1-e56656de8dd9\",\n    \"wids\" : \"0997a1d0-0d1d-4acb-b408-d5ca73121e90\",\n    \"appId\" : \"c83e381f-7d76-48fd-848d-5e443e3d9e37\",\n    \"operationId\" : \"89c623b7-6451-4af8-b9f1-e56656de8dd9\",\n    \"C_Iat\" : \"1755041038\",\n    \"atContentH\" : \"\",\n    \"servicePrincipalId\" : \"9205c433-2781-42be-a046-c21ef6b5e608\",\n    \"timeGenerated\" : \"2020-04-08T07:40:53.1695436Z\",\n    \"__UDI_RequiredFields_UniqueId\" : \"89c623b7-6451-4af8-b9f1-e56656de8dd9\",\n    \"C_Idtyp\" : \"app\",\n    \"clientRequestId\" : \"89c623b7-6451-4af8-b9f1-e56656de8dd9\",\n    \"ipAddress\" : \"192.182.149.21\",\n    \"userAgent\" : \"Datadog\",\n    \"requestUri\" : \"https://graph.microsoft.com/v1.0/users?%24top=800&%24select=accountEnabled%2CageGroup%2CassignedLicenses%2CassignedPlans%2CbusinessPhones%2Ccity%2CcompanyName%2CconsentProvidedForMinor%2Ccountry%2CcreatedDateTime%2CcreationType%2CdeletedDateTime%2Cdepartment%2CdisplayName%2CemployeeHireDate%2CemployeeId%2CemployeeOrgData%2CemployeeType%2CexternalUserState%2CexternalUserStateChangeDateTime%2CfaxNumber%2CgivenName%2Cid%2Cidentities%2CimAddresses%2CisResourceAccount%2CjobTitle%2ClastPasswordChangeDateTime%2ClegalAgeGroupClassification%2ClicenseAssignmentStates%2Cmail%2CmailNickname%2CmobilePhone%2CofficeLocation%2ConPremisesDistinguishedName%2ConPremisesDomainName%2ConPremisesExtensionAttributes%2ConPremisesImmutableId%2ConPremisesLastSyncDateTime%2ConPremisesProvisioningErrors%2ConPremisesSamAccountName%2ConPremisesSecurityIdentifier%2ConPremisesSyncEnabled%2ConPremisesUserPrincipalName%2CotherMails%2CpasswordPolicies%2CpasswordProfile%2CpostalCode%2CpreferredDataLocation%2CpreferredLanguage%2CprovisionedPlans%2CproxyAddresses%2CrefreshTokensValidFromDateTime%2CsecurityIdentifier%2CshowInAddressList%2CsignInSessionsValidFromDateTime%2Cstate%2CstreetAddress%2Csurname%2CusageLocation%2CuserPrincipalName%2CuserType\",\n    \"C_Sid\" : \"\",\n    \"__UDI_RequiredFields_EventTime\" : 638906399196346121,\n    \"responseStatusCode\" : 403,\n    \"__UDI_RequiredFields_RegionScope\" : \"NA\",\n    \"responseSizeBytes\" : 266,\n    \"UserPrincipalObjectID\" : \"9205c433-2781-42be-a046-c21ef6b5e608\",\n    \"tenantId\" : \"4d3bac44-0230-4732-9e70-cc00736f0a97\",\n    \"C_DeviceId\" : \"\",\n    \"location\" : \"East US\",\n    \"scopes\" : \"\",\n    \"durationMs\" : 653489,\n    \"__UDI_RequiredFields_TenantId\" : \"4d3bac44-0230-4732-9e70-cc00736f0a97\"\n  }\n}",
+      "expected_status": "info",
+      "expected_service": null,
+      "expected_timestamp": 1586331653169,
+      "expected_tags": [
+        "source:LOGS_SOURCE"
+      ]
+    }
+  ]
+}

@@ -6,10 +6,12 @@
 //! an [`EventTape`], mirroring production execution semantics in `server.rs`.
 
 use crate::config::HallowConfig;
-use crate::destinations::{DestSignal, DestinationConfig, DestinationsConfig, push_json_str};
+use crate::destinations::{
+    DestSignal, DestinationConfig, DestinationsConfig, name_matches, push_json_str, takes_all,
+};
 use crate::lookup::LookupRegistry;
 use crate::pii::PiiFirewall;
-use crate::pipeline::{PipelineEngine, PipelineVmState};
+use crate::pipeline::{PipelineEngine, PipelineVmState, SOURCE_FIELD};
 use crate::sources::mini_json;
 use crate::tape::{EventKind, EventTape, FieldValue};
 use regex_automata::meta::Regex as MetaRegex;
@@ -311,6 +313,7 @@ enum DestPoolMode {
 struct CompiledDestRoute<'a> {
     match_signal: Option<DestSignal>,
     match_service: &'a str,
+    match_output: &'a str,
     targets: Vec<&'a DestinationConfig>,
     weighted_ring: Vec<&'a DestinationConfig>,
     pool_mode: DestPoolMode,
@@ -382,6 +385,13 @@ impl<'a> CompiledDestRoutes<'a> {
             let mut weighted_ring = Vec::new();
             for tname in &r.targets {
                 let Some(&dest) = name_to_dest.get(tname.trim()) else {
+                    if cfg
+                        .destinations
+                        .iter()
+                        .any(|d| d.name.trim() == tname.trim())
+                    {
+                        continue; // switched off
+                    }
                     return Err(format!(
                         "destination route '{}' references unknown destination '{tname}'",
                         r.name
@@ -396,6 +406,7 @@ impl<'a> CompiledDestRoutes<'a> {
             routes.push(CompiledDestRoute {
                 match_signal,
                 match_service: r.match_service.trim(),
+                match_output: r.match_output.trim(),
                 targets,
                 weighted_ring,
                 pool_mode,
@@ -411,7 +422,7 @@ impl<'a> CompiledDestRoutes<'a> {
         })
     }
 
-    fn evaluate(&mut self, signal: DestSignal, service: &str) -> Vec<String> {
+    fn evaluate(&mut self, signal: DestSignal, service: &str, outputs: &[&str]) -> Vec<String> {
         if !self.enabled {
             return Vec::new();
         }
@@ -431,7 +442,11 @@ impl<'a> CompiledDestRoutes<'a> {
             {
                 continue;
             }
-            if !glob_matches(route.match_service, service) {
+            let mut outputs = outputs.iter();
+            if !name_matches(route.match_service, service)
+                || !(takes_all(route.match_output)
+                    || outputs.any(|name| name_matches(route.match_output, name)))
+            {
                 continue;
             }
             match route.pool_mode {
@@ -602,8 +617,8 @@ pub fn run_pipeline_tests(cfg: &HallowConfig, suite_toml: &str) -> Result<TestSu
         .map_err(|err| format!("failed to compile [pii] config: {err}"))?;
     let lookups = LookupRegistry::load(&cfg.lookups)
         .map_err(|err| format!("failed to load [lookups] config: {err}"))?;
-    let pipelines = PipelineEngine::compile(&cfg.pipelines)
-        .map_err(|err| format!("failed to compile [pipelines] config: {err}"))?;
+    let pipelines =
+        PipelineEngine::for_config(cfg, None).map_err(|err| format!("failed to compile {err}"))?;
     let mut dest_routes = CompiledDestRoutes::compile(&cfg.destinations)?;
 
     let mut tape = EventTape::default();
@@ -670,12 +685,16 @@ fn execute_single_case(
         item.case.input.body.as_bytes(),
     );
     for (k, v) in &item.case.input.attributes {
-        let _ = tape.set_str(ev_idx, k.as_bytes(), v.as_bytes());
+        if k.as_bytes() == SOURCE_FIELD {
+            tape.set_source(ev_idx, v.as_bytes());
+        } else {
+            let _ = tape.set_str(ev_idx, k.as_bytes(), v.as_bytes());
+        }
     }
 
     let pii_before = pii.metrics().redactions_total.load(Ordering::Relaxed);
     let mut dropped = false;
-    let mut matched_any_route = false;
+    let mut is_masked = false;
     let mut route_output = None;
 
     if pipelines.is_enabled() {
@@ -683,15 +702,15 @@ fn execute_single_case(
             pipelines.execute_event(tape, ev_idx, vm, Some(pii), Some(lookups), ts / 1_000_000);
         dropped = outcome.dropped;
         ev_idx = tape.first_kept(ev_idx).unwrap_or(ev_idx);
-        matched_any_route = outcome.matched_any_route;
+        is_masked = outcome.changed;
         route_output = outcome
             .output_idx
             .and_then(|out_idx| pipelines.output_name(out_idx).map(str::to_owned));
     }
 
     // Exact production parity with `server.rs::process_log_shard_batch`:
-    // run standalone PII firewall when event survived and no pipeline route handled it.
-    if !dropped && !matched_any_route && pii.is_enabled() {
+    // run standalone PII firewall when event survived and the pipelines did not mask it.
+    if !dropped && !is_masked && pii.is_enabled() {
         let _ = pii.redact_event_cached(tape, ev_idx, pii_cache);
     }
 
@@ -711,11 +730,14 @@ fn execute_single_case(
         ),
     };
 
-    let matched_destinations = if dropped {
-        Vec::new()
-    } else {
-        dest_routes.evaluate(item.dest_signal, &final_service)
-    };
+    let mut matched_destinations = Vec::new();
+    for (_, event) in tape.kept_from(ev_idx) {
+        let outputs: Vec<&str> = pipelines.outputs_in(event.outputs).collect();
+        let service = String::from_utf8_lossy(tape.slice(event.service));
+        for name in dest_routes.evaluate(item.dest_signal, &service, &outputs) {
+            push_unique(&mut matched_destinations, &name);
+        }
+    }
 
     let failures = evaluate_assertions(
         &item.case.expect,
@@ -914,7 +936,9 @@ fn parse_signal(raw: &str) -> Option<(EventKind, DestSignal)> {
 
 fn stringify_field(tape: &EventTape, fv: FieldValue) -> String {
     match fv {
-        FieldValue::Str(r) => String::from_utf8_lossy(tape.slice(r)).into_owned(),
+        FieldValue::Str(r) | FieldValue::Json(r) => {
+            String::from_utf8_lossy(tape.slice(r)).into_owned()
+        }
         FieldValue::Int(n) => n.to_string(),
         FieldValue::Float(x) => x.to_string(),
         FieldValue::Bool(b) => {
@@ -932,43 +956,6 @@ fn push_unique(list: &mut Vec<String>, item: &str) {
     if !list.iter().any(|existing| existing == item) {
         list.push(item.to_owned());
     }
-}
-
-/// Glob pattern matching supporting `*` wildcards (matches `destinations/router.rs::service_matches`
-/// semantics for `""`, `"*"`, `"prefix*"`, and exact strings, plus general `*` globs).
-fn glob_matches(pattern: &str, text: &str) -> bool {
-    if pattern.is_empty() || pattern == "*" {
-        return true;
-    }
-    if !pattern.contains('*') {
-        return pattern == text;
-    }
-    let p = pattern.as_bytes();
-    let t = text.as_bytes();
-    let (mut pat_idx, mut txt_idx) = (0usize, 0usize);
-    let mut wildcard_pat: Option<usize> = None;
-    let mut backtrack_txt = 0usize;
-
-    while txt_idx < t.len() {
-        if pat_idx < p.len() && p[pat_idx] == t[txt_idx] {
-            pat_idx += 1;
-            txt_idx += 1;
-        } else if pat_idx < p.len() && p[pat_idx] == b'*' {
-            wildcard_pat = Some(pat_idx);
-            pat_idx += 1;
-            backtrack_txt = txt_idx;
-        } else if let Some(wp) = wildcard_pat {
-            pat_idx = wp + 1;
-            backtrack_txt += 1;
-            txt_idx = backtrack_txt;
-        } else {
-            return false;
-        }
-    }
-    while pat_idx < p.len() && p[pat_idx] == b'*' {
-        pat_idx += 1;
-    }
-    pat_idx == p.len()
 }
 
 // ============================================================================
@@ -1522,14 +1509,14 @@ min_severity = 13
         assert!(off_rep.cases[0].matched_destinations.is_empty());
 
         // Glob matcher edge cases:
-        assert!(glob_matches("", "anything"));
-        assert!(glob_matches("*", "anything"));
-        assert!(glob_matches("pay*", "payments-api"));
-        assert!(glob_matches("*api", "payments-api"));
-        assert!(glob_matches("pay*api", "payments-api"));
-        assert!(glob_matches("pay**", "payments"));
-        assert!(!glob_matches("pay*svc", "payments-api"));
-        assert!(!glob_matches("exact", "other"));
+        assert!(name_matches("", "anything"));
+        assert!(name_matches("*", "anything"));
+        assert!(name_matches("pay*", "payments-api"));
+        assert!(name_matches("*api", "payments-api"));
+        assert!(name_matches("pay*api", "payments-api"));
+        assert!(name_matches("pay**", "payments"));
+        assert!(!name_matches("pay*svc", "payments-api"));
+        assert!(!name_matches("exact", "other"));
 
         // Invalid [pii], [lookups], and [pipelines] config compilation error paths:
         let mut bad_pii_cfg = HallowConfig::default();
@@ -1561,6 +1548,7 @@ min_severity = 13
                 pipeline: "nonexistent_pipeline".to_owned(),
                 output: "default".to_owned(),
                 final_route: true,
+                copy: false,
             });
         assert!(run_pipeline_tests(&bad_pipe_cfg, ws_suite).is_err());
 

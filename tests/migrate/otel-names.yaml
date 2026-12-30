@@ -1,0 +1,27 @@
+receivers:
+  otlp: {protocols: {grpc: {}, http: {}}}
+  filelog/app:
+    include: [/var/log/app/*.log]
+    start_at: beginning
+    operators:
+      - type: json_parser
+        timestamp: {parse_from: attributes.time, layout: '%Y-%m-%dT%H:%M:%S.%LZ'}
+        severity: {parse_from: attributes.level}
+      - {type: move, from: attributes.message, to: body}
+      - {type: remove, field: attributes.time}
+  syslog: {udp: {listen_address: "0.0.0.0:5514"}, protocol: rfc5424}
+processors:
+  resource: {attributes: [{key: service.name, value: shop, action: upsert}]}
+exporters:
+  elasticsearch: {endpoints: ["http://es:9200"], user: u, password: "${env:ES}"}
+  elasticsearch/days: {endpoints: ["http://es:9200"], logs_index: app, logstash_format: {enabled: true}}
+  opensearch: {http: {endpoint: "http://os:9200"}, dataset: shop, namespace: prod}
+  splunk_hec: {endpoint: "https://splunk:8088/services/collector", token: "${env:SPLUNK}", source: otel, index: main}
+  clickhouse: {endpoint: "http://ch:8123", database: otel, ttl: 72h}
+  kafka: {brokers: [k1:9092], topic: logs}
+  awss3: {s3uploader: {region: us-east-1, s3_bucket: lake, s3_prefix: otel}}
+  awscloudwatchlogs: {log_group_name: g, log_stream_name: s, region: us-east-1}
+  otlphttp/loki: {endpoint: "http://loki:3100/otlp"}
+service:
+  pipelines:
+    logs: {receivers: [otlp, filelog/app, syslog], processors: [resource], exporters: [elasticsearch, elasticsearch/days, opensearch, splunk_hec, clickhouse, kafka, awss3, awscloudwatchlogs, otlphttp/loki]}

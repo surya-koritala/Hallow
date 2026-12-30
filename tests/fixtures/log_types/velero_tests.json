@@ -1,0 +1,92 @@
+{
+  "id": "velero",
+  "upstream_repo": "DataDog/integrations-core",
+  "upstream_commit": "2627b93a14969f0006156d0c58514ed9950f6bb8",
+  "upstream_path": "velero/assets/logs/velero_tests.yaml",
+  "license": "BSD-3-Clause",
+  "tests": [
+    {
+      "sample": "time=\"2025-03-14T16:28:19Z\" level=info msg=\"Listing items\" backup=velero/nginx-backup group=velero.io/v2alpha1 logSource=\"pkg/backup/item_collector.go:524\" namespace=resource=datadownloads",
+      "expected_custom": {
+        "backup": "velero/nginx-backup",
+        "group": "velero.io/v2alpha1",
+        "level": "info",
+        "logSource": "pkg/backup/item_collector.go:524",
+        "timestamp": 1741969699000
+      },
+      "expected_message": "Listing items",
+      "expected_status": "info",
+      "expected_service": null,
+      "expected_timestamp": 1741969699000,
+      "expected_tags": [
+        "source:LOGS_SOURCE"
+      ]
+    },
+    {
+      "sample": "time=\"2025-03-03T10:46:27Z\" level=warning msg=\"Namespace nginx-example, resource restore warning: could not restore, ConfigMap \\\"kube-root-ca.crt\\\" already exists. Warning: the in-cluster version is different than the backed-up version\" logSource=\"pkg/controller/restore_controller.go:611 restore=velero/nginx-backup-20250303114623",
+      "expected_custom": {
+        "level": "warning",
+        "logSource": "\"pkg/controller/restore_controller.go:611",
+        "restore": "velero/nginx-backup-20250303114623",
+        "timestamp": 1740998787000
+      },
+      "expected_message": "Namespace nginx-example, resource restore warning: could not restore, ConfigMap \\\"kube-root-ca.crt\\\" already exists. Warning: the in-cluster version is different than the backed-up version",
+      "expected_status": "warn",
+      "expected_service": null,
+      "expected_timestamp": 1740998787000,
+      "expected_tags": [
+        "source:LOGS_SOURCE"
+      ]
+    },
+    {
+      "sample": "time=\"2025-03-01T18:41:30Z\" level=error msg=\"error encountered while scanning stdout\" backupLocation=velero/default cmd=/plugins/velero-plugin-for-gcp controller=backup-sync error=\"read |0: file already closed\" logSource=\"pkg/plugin/clientmgmt/process/logrus_adapter.go:90\"",
+      "expected_custom": {
+        "backupLocation": "velero/default",
+        "cmd": "/plugins/velero-plugin-for-gcp",
+        "controller": "backup-sync",
+        "error": "read |0: file already closed",
+        "level": "error",
+        "logSource": "pkg/plugin/clientmgmt/process/logrus_adapter.go:90",
+        "timestamp": 1740854490000
+      },
+      "expected_message": "error encountered while scanning stdout",
+      "expected_status": "error",
+      "expected_service": null,
+      "expected_timestamp": 1740854490000,
+      "expected_tags": [
+        "source:LOGS_SOURCE"
+      ]
+    },
+    {
+      "sample": "2025-03-18T10:32:55Z\tINFO\tStarting EventSource\t{\"controller\": \"podvolumebackup\", \"controllerGroup\": \"velero.io\", \"controllerKind\": \"PodVolumeBackup\", \"source\": \"kind source: *v1.PodVolumeBackup\"}",
+      "expected_custom": {
+        "json": "{\"controller\": \"podvolumebackup\", \"controllerGroup\": \"velero.io\", \"controllerKind\": \"PodVolumeBackup\", \"source\": \"kind source: *v1.PodVolumeBackup\"}",
+        "level": "INFO",
+        "operation": "Starting EventSource",
+        "timestamp": 1742293975000
+      },
+      "expected_message": "2025-03-18T10:32:55Z\tINFO\tStarting EventSource\t{\"controller\": \"podvolumebackup\", \"controllerGroup\": \"velero.io\", \"controllerKind\": \"PodVolumeBackup\", \"source\": \"kind source: *v1.PodVolumeBackup\"}",
+      "expected_status": "info",
+      "expected_service": null,
+      "expected_timestamp": 1742293975000,
+      "expected_tags": [
+        "source:LOGS_SOURCE"
+      ]
+    },
+    {
+      "sample": "2025-03-18T10:32:54Z\tINFO\tcontroller-runtime.metrics\tStarting metrics server",
+      "expected_custom": {
+        "level": "INFO",
+        "operation": "Starting metrics server",
+        "timestamp": 1742293974000
+      },
+      "expected_message": "2025-03-18T10:32:54Z\tINFO\tcontroller-runtime.metrics\tStarting metrics server",
+      "expected_status": "info",
+      "expected_service": null,
+      "expected_timestamp": 1742293974000,
+      "expected_tags": [
+        "source:LOGS_SOURCE"
+      ]
+    }
+  ]
+}

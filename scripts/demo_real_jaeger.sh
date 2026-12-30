@@ -94,11 +94,6 @@ default_max_label_cardinality = 50
 window_interval = "5m"
 action = "rewrite_overflow"
 allowlist_keys = ["service.name", "route", "deployment.environment"]
-
-[logs]
-enabled = true
-max_templates = 512
-fold_window = "500ms"
 EOF
 
 "${ROOT_DIR}/target/release/hallow" run -c "${WORK_DIR}/hallow.toml" > "${WORK_DIR}/hallow.log" 2>&1 &
@@ -164,7 +159,6 @@ def metric_val(name):
 card_breaches = metric_val("hallow_cardinality_active_breaches")
 card_quarantined = metric_val("hallow_metrics_attributes_quarantined_total")
 logs_ingested = metric_val("hallow_logs_ingested_total")
-logs_folded = metric_val("hallow_logs_folded_suppressed_total")
 
 healthy_cut_pct = (1.0 - cats["healthy"] / 170.0) * 100.0
 overall_cut_pct = (1.0 - total_traces / 200.0) * 100.0
@@ -175,14 +169,14 @@ print(f"    Jaeger slow recall   : {cats['slow']}/10 ({cats['slow']*100/10:.1f}%
 print(f"    Jaeger healthy kept  : {cats['healthy']}/170 ({healthy_cut_pct:.1f}% healthy cut)")
 print(f"    Incomplete traces    : {incomplete_traces} (all kept traces have full 3/3 spans)")
 print(f"    Metrics firewall     : {card_breaches} active breach(es), {card_quarantined} user_id datapoints quarantined")
-print(f"    Drain log folder     : {logs_ingested} logs ingested, {logs_folded} duplicates folded ({logs_folded*100/max(logs_ingested,1):.1f}% cut)")
+print(f"    Logs                 : {logs_ingested} ingested")
 
 assert cats["error"] == 20, f"Expected 20/20 error traces in Jaeger, got {cats['error']}"
 assert cats["slow"] == 10, f"Expected 10/10 slow traces in Jaeger, got {cats['slow']}"
 assert incomplete_traces == 0, f"Expected 0 incomplete traces, got {incomplete_traces}"
 assert cats["healthy"] <= 30, f"Expected heavy healthy filtering, got {cats['healthy']}/170"
 assert card_breaches >= 1 and card_quarantined > 0, "Expected cardinality firewall quarantine on user_id"
-assert logs_ingested == 501 and logs_folded >= 490, f"Expected 501 logs ingested & >=490 folded, got {logs_ingested}/{logs_folded}"
+assert logs_ingested == 501, f"Expected 501 logs ingested, got {logs_ingested}"
 PY
 
 echo "==> [6/6] Verifying 100% lossless Cold Parquet directly with real DuckDB SQL"

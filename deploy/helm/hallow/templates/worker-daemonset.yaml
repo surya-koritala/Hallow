@@ -114,6 +114,9 @@ spec:
               mountPath: /run/log/journal
               readOnly: true
             {{- end }}
+            {{- with include "hallow.stateMounts" . | trim }}
+            {{- . | nindent 12 }}
+            {{- end }}
             {{- with .Values.worker.extraVolumeMounts }}
             {{- toYaml . | nindent 12 }}
             {{- end }}
@@ -150,6 +153,9 @@ spec:
           hostPath:
             path: /run/log/journal
             type: DirectoryOrCreate
+        {{- end }}
+        {{- with include "hallow.stateVolumes" . | trim }}
+        {{- . | nindent 8 }}
         {{- end }}
         {{- with .Values.worker.extraVolumes }}
         {{- toYaml . | nindent 8 }}

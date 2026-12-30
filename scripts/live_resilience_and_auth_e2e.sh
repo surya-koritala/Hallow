@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # Live real-container E2E verification suite for Hallow resilience, persistence,
-# external enrichment, Active-Standby HA failover, OIDC/SAML RBAC, audit chain,
+# external enrichment, Active-Standby HA failover, OIDC RBAC, audit chain,
 # and cold Zstd Parquet archival + replay.
 #
 # Uses ONLY real Docker containers (zero mocks):
@@ -51,7 +51,7 @@ S3_ACCESS_KEY="hallow$(openssl rand -hex 6)"
 S3_SECRET_KEY="$(openssl rand -hex 16)"
 DEX_CLIENT_SECRET="$(openssl rand -hex 16)"
 DEX_USER_PASS="$(openssl rand -hex 12)"
-SAML_SESSION_SECRET="$(openssl rand -hex 24)"
+ADMIN_TOKEN="$(openssl rand -hex 24)"
 BUNDLE_SIGNING_SECRET="$(openssl rand -hex 24)"
 
 HALLOW_PID=""
@@ -720,14 +720,10 @@ HALLOW_PID=""
 
 # ==============================================================================
 # PHASE 4: 2-Node HA Leader (RustFS S3 CAS) SIGKILL Failover + Real Dex OIDC +
-#          Real SAML 2.0 RSA-SHA256 Signed ACS + Hash-Chained Audit Verify
+#          Hash-Chained Audit Verify
 # ==============================================================================
 echo ""
-echo "==> [PHASE 4] 2-Node S3 HA Leader SIGKILL Failover + Real Dex OIDC + Real SAML 2.0 RSA-SHA256 + Audit..."
-
-# Generate real RSA-2048 X.509 IdP keypair & self-signed cert via openssl for SAML 2.0 XML-DSig.
-openssl genpkey -algorithm RSA -pkeyopt rsa_keygen_bits:2048 -out "${WORK_DIR}/idp-key.pem" >/dev/null 2>&1
-openssl req -x509 -new -key "${WORK_DIR}/idp-key.pem" -days 1 -subj "/CN=hallow-live-saml-idp" -out "${WORK_DIR}/idp-cert.pem" >/dev/null 2>&1
+echo "==> [PHASE 4] 2-Node S3 HA Leader SIGKILL Failover + Real Dex OIDC + Audit..."
 
 mkdir -p "${WORK_DIR}/leader_a_data" "${WORK_DIR}/leader_b_data"
 
@@ -759,22 +755,10 @@ issuer = "http://127.0.0.1:${DEX_PORT}/dex"
 audience = "hallow-leader"
 role_claim = "name"
 
-[auth.saml]
-enabled = true
-entity_id = "urn:hallow:sp"
-acs_url = "http://127.0.0.1:${port}/api/v1/auth/saml/acs"
-idp_sso_url = "https://idp.hallow.local/sso/saml"
-idp_cert_path = "${WORK_DIR}/idp-cert.pem"
-groups_attribute = "groups"
-default_role = "viewer"
-session_secret = "${SAML_SESSION_SECRET}"
-session_ttl_secs = 3600
-allow_idp_initiated = true
-require_signature = true
-
-[auth.saml.group_role_map]
-sre-admins = "admin"
-platform-ops = "operator"
+[[auth.tokens]]
+subject = "e2e-admin"
+token = "${ADMIN_TOKEN}"
+role = "admin"
 TOML
 }
 
@@ -828,69 +812,6 @@ else
 fi
 [[ "${ACTIVE_EPOCH}" == "1" ]] || { echo "FAIL Phase 4: expected initial epoch=1, got ${ACTIVE_EPOCH}" >&2; exit 1; }
 
-# 4a. Real SAML 2.0 RSA-SHA256 Signed ACS flow -> mint RBAC admin session JWT
-echo "    [4a] Signing real SAML 2.0 Assertion with OpenSSL RSA-SHA256 & posting to /api/v1/auth/saml/acs..."
-SAML_RESP_B64="$(python3 - "${WORK_DIR}/idp-key.pem" <<'PY'
-import base64, hashlib, subprocess, sys, time
-from datetime import datetime, timezone
-
-key_path = sys.argv[1]
-now = int(time.time())
-nb = datetime.fromtimestamp(now - 60, tz=timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
-noa = datetime.fromtimestamp(now + 300, tz=timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
-
-unsigned_assertion = (
-    f'<saml:Assertion ID="_a1" Version="2.0">'
-    f'<saml:Issuer>https://idp.hallow.local</saml:Issuer>'
-    f'<saml:Subject><saml:NameID>sre-admin@hallow.local</saml:NameID>'
-    f'<saml:SubjectConfirmation><saml:SubjectConfirmationData/></saml:SubjectConfirmation></saml:Subject>'
-    f'<saml:Conditions NotBefore="{nb}" NotOnOrAfter="{noa}">'
-    f'<saml:AudienceRestriction><saml:Audience>urn:hallow:sp</saml:Audience></saml:AudienceRestriction>'
-    f'</saml:Conditions>'
-    f'<saml:AttributeStatement><saml:Attribute Name="groups">'
-    f'<saml:AttributeValue>sre-admins</saml:AttributeValue>'
-    f'</saml:Attribute></saml:AttributeStatement>'
-    f'</saml:Assertion>'
-)
-digest_b64 = base64.b64encode(hashlib.sha256(unsigned_assertion.encode("utf-8")).digest()).decode("ascii")
-signed_info = (
-    '<ds:SignedInfo xmlns:ds="http://www.w3.org/2000/09/xmldsig#">'
-    '<ds:SignatureMethod Algorithm="http://www.w3.org/2001/04/xmldsig-more#rsa-sha256"/>'
-    '<ds:Reference URI="#_a1">'
-    '<ds:DigestMethod Algorithm="http://www.w3.org/2001/04/xmlenc#sha256"/>'
-    f'<ds:DigestValue>{digest_b64}</ds:DigestValue>'
-    '</ds:Reference></ds:SignedInfo>'
-)
-proc = subprocess.run(
-    ["openssl", "dgst", "-sha256", "-sign", key_path],
-    input=signed_info.encode("utf-8"),
-    stdout=subprocess.PIPE,
-    stderr=subprocess.PIPE,
-    check=True,
-)
-sig_b64 = base64.b64encode(proc.stdout).decode("ascii")
-sig_xml = (
-    '<ds:Signature xmlns:ds="http://www.w3.org/2000/09/xmldsig#">'
-    f'{signed_info}<ds:SignatureValue>{sig_b64}</ds:SignatureValue></ds:Signature>'
-)
-signed_assertion = unsigned_assertion.replace("</saml:Assertion>", f"{sig_xml}</saml:Assertion>")
-resp_xml = (
-    '<samlp:Response xmlns:samlp="urn:oasis:names:tc:SAML:2.0:protocol" '
-    'xmlns:saml="urn:oasis:names:tc:SAML:2.0:assertion">'
-    f'{signed_assertion}</samlp:Response>'
-)
-print(base64.b64encode(resp_xml.encode("utf-8")).decode("ascii"))
-PY
-)"
-
-SAML_ACS_JSON="$(curl -sf -X POST "http://127.0.0.1:${ACTIVE_PORT}/api/v1/auth/saml/acs" \
-  -H "Content-Type: application/x-www-form-urlencoded" \
-  --data-urlencode "SAMLResponse=${SAML_RESP_B64}")"
-SAML_ROLE="$(printf '%s' "${SAML_ACS_JSON}" | jq -r '.role')"
-SAML_JWT="$(printf '%s' "${SAML_ACS_JSON}" | jq -r '.session_jwt')"
-echo "    SAML 2.0 ACS verified: subject=$(printf '%s' "${SAML_ACS_JSON}" | jq -r '.subject'), role=${SAML_ROLE}, auth_method=$(printf '%s' "${SAML_ACS_JSON}" | jq -r '.auth_method')"
-[[ "${SAML_ROLE}" == "admin" && -n "${SAML_JWT}" && "${SAML_JWT}" != "null" ]] || { echo "FAIL Phase 4 SAML ACS: ${SAML_ACS_JSON}" >&2; exit 1; }
-
 # 4b. Real Dex OIDC RS256 Token Mint + Live JWKS Validation against Hallow Leader
 echo "    [4b] Obtaining real RS256 OIDC ID token from Dex (:25556) & validating via Leader jwks_url..."
 DEX_TOKEN_JSON="$(curl -sf -X POST "http://127.0.0.1:${DEX_PORT}/dex/token" \
@@ -915,7 +836,7 @@ BUNDLE_PAYLOAD='{"config_toml":"[pii]\nenabled = true\n","description":"ha-e2e-v
 STANDBY_HDRS="${WORK_DIR}/standby_headers.txt"
 STANDBY_CODE="$(curl -s -D "${STANDBY_HDRS}" -o "${WORK_DIR}/standby_body.txt" -w '%{http_code}' \
   -X POST "http://127.0.0.1:${STANDBY_PORT}/api/v1/groups/default/bundles" \
-  -H "Authorization: Bearer ${SAML_JWT}" \
+  -H "Authorization: Bearer ${ADMIN_TOKEN}" \
   -H "Content-Type: application/json" \
   -d "${BUNDLE_PAYLOAD}")"
 REDIRECT_LOC="$(awk 'tolower($1)=="location:" { sub(/\r$/,"",$2); print $2 }' "${STANDBY_HDRS}")"
@@ -925,7 +846,7 @@ echo "    Standby POST response: HTTP ${STANDBY_CODE}, Location=${REDIRECT_LOC}"
 
 UPLOAD_CODE="$(curl -s -o "${WORK_DIR}/bundle_v1.json" -w '%{http_code}' \
   -X POST "${REDIRECT_LOC}" \
-  -H "Authorization: Bearer ${SAML_JWT}" \
+  -H "Authorization: Bearer ${ADMIN_TOKEN}" \
   -H "Content-Type: application/json" \
   -d "${BUNDLE_PAYLOAD}")"
 BUNDLE_V1_JSON="$(cat "${WORK_DIR}/bundle_v1.json")"
@@ -970,8 +891,8 @@ PROMOTED_STATUS="$(curl -sf "http://127.0.0.1:${STANDBY_PORT}/api/v1/ha/status")
 echo "    HA SIGKILL failover completed in ${FAILOVER_MS} ms -> ${PROMOTED_STATUS}"
 [[ "${FAILOVER_MS}" -lt 5000 ]] || { echo "FAIL Phase 4: failover took ${FAILOVER_MS}ms (>= 5000ms)" >&2; exit 1; }
 
-# Verify bundle v1 survived failover 100% intact, deploy with SAML JWT, and verify hash-chained audit!
-BUNDLES_AFTER="$(curl -sf -H "Authorization: Bearer ${SAML_JWT}" "http://127.0.0.1:${STANDBY_PORT}/api/v1/groups/default/bundles")"
+# Verify bundle v1 survived failover 100% intact, deploy with an admin token, and verify hash-chained audit!
+BUNDLES_AFTER="$(curl -sf -H "Authorization: Bearer ${ADMIN_TOKEN}" "http://127.0.0.1:${STANDBY_PORT}/api/v1/groups/default/bundles")"
 echo "    Promoted Leader bundles: ${BUNDLES_AFTER}"
 [[ "$(printf '%s' "${BUNDLES_AFTER}" | jq -r '.bundles | length')" -ge 1 && "$(printf '%s' "${BUNDLES_AFTER}" | jq -r '.bundles[0].version')" == "1" ]] || {
   echo "FAIL Phase 4: bundle v1 did not survive failover: ${BUNDLES_AFTER}" >&2
@@ -979,13 +900,13 @@ echo "    Promoted Leader bundles: ${BUNDLES_AFTER}"
 }
 
 DEPLOY_JSON="$(curl -sf -X POST "http://127.0.0.1:${STANDBY_PORT}/api/v1/groups/default/deploy" \
-  -H "Authorization: Bearer ${SAML_JWT}" \
+  -H "Authorization: Bearer ${ADMIN_TOKEN}" \
   -H "Content-Type: application/json" \
   -d '{"version":1,"canary_pct":100}')"
 echo "    Authenticated bundle deploy on promoted Leader: ${DEPLOY_JSON}"
 [[ "$(printf '%s' "${DEPLOY_JSON}" | jq -r '.active_version')" == "1" ]] || { echo "FAIL Phase 4 deploy: ${DEPLOY_JSON}" >&2; exit 1; }
 
-AUDIT_VERIFY="$(curl -sf -H "Authorization: Bearer ${SAML_JWT}" "http://127.0.0.1:${STANDBY_PORT}/api/v1/audit/verify")"
+AUDIT_VERIFY="$(curl -sf -H "Authorization: Bearer ${ADMIN_TOKEN}" "http://127.0.0.1:${STANDBY_PORT}/api/v1/audit/verify")"
 echo "    Hash-chained audit verify: ${AUDIT_VERIFY}"
 [[ "$(printf '%s' "${AUDIT_VERIFY}" | jq -r '.valid')" == "true" ]] || { echo "FAIL Phase 4 audit verify: ${AUDIT_VERIFY}" >&2; exit 1; }
 [[ "$(printf '%s' "${AUDIT_VERIFY}" | jq -r '.entries_checked')" -ge 1 ]] || { echo "FAIL Phase 4 expected >= 1 audit entry: ${AUDIT_VERIFY}" >&2; exit 1; }
@@ -1141,6 +1062,6 @@ echo " ALL 5 LIVE RESILIENCE, HA & AUTH E2E PHASES PASSED 100% (ZERO MOCKS!)"
 echo "  Phase 1 - ClickHouse 25.1 RowBinary / JSONEachRow: 25,000 / 25,000 (0 PII leaks)"
 echo "  Phase 2 - 100k Outage + SIGKILL FIFO Disk WAL:     ${SIGKILL_DISTINCT}/100000 distinct seqs (0 loss)"
 echo "  Phase 3 - Redis 7 enrich_redis + Outage CB:        ${REDIS_HIT_ROWS}/50 hits, ${REDIS_OUTAGE_ROWS}/500 outage (cb_skips=${REDIS_CB_SKIPS})"
-echo "  Phase 4 - 2-Node S3 HA SIGKILL + OIDC + SAML:      failover=${FAILOVER_MS}ms (<5000ms), OIDC=RS256, SAML=admin, audit=valid"
+echo "  Phase 4 - 2-Node S3 HA SIGKILL + OIDC:             failover=${FAILOVER_MS}ms (<5000ms), OIDC=RS256, audit=valid"
 echo "  Phase 5 - RustFS S3 Zstd Parquet + DuckDB + Replay: logs=500, traces=200, replayed=${REPLAY_CH_CNT}/500"
 echo "=============================================================================="
