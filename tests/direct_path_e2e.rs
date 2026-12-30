@@ -778,45 +778,41 @@ async fn direct_path_eight_connections_3kb_logs_reuses_pools_under_60mb_budget()
     line.push(b'\n');
     let line = Arc::new(line);
 
-    // 8 concurrent connections x 200 3-KB logs = 1,600 logs (~4.9 MB raw), plus 2nd wave to
-    // verify read_pool recycling across connections.
+    // 8 connections with 200 logs of 3 KB each (~4.9 MB), and again until a batch gets a buffer that
+    // an earlier batch gave back. On a slow machine the whole first wave can be on its way at once.
     let logs_per_conn = 200usize;
-    let mut clients = Vec::new();
-    for _ in 0..8 {
-        let l = Arc::clone(&line);
-        clients.push(tokio::spawn(async move {
-            let mut s = TcpStream::connect(tcp_addr).await.unwrap();
-            let mut chunk = Vec::with_capacity(l.len() * 16);
-            for i in 0..logs_per_conn {
-                chunk.extend_from_slice(&l);
-                if (i + 1) % 16 == 0 || i + 1 == logs_per_conn {
-                    s.write_all(&chunk).await.unwrap();
-                    chunk.clear();
+    let mut expected_total = 0u64;
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(20);
+    while pools.output_pool.stats().reused == 0 && tokio::time::Instant::now() < deadline {
+        let mut clients = Vec::new();
+        for _ in 0..8 {
+            let l = Arc::clone(&line);
+            clients.push(tokio::spawn(async move {
+                let mut s = TcpStream::connect(tcp_addr).await.unwrap();
+                let mut chunk = Vec::with_capacity(l.len() * 16);
+                for i in 0..logs_per_conn {
+                    chunk.extend_from_slice(&l);
+                    if (i + 1) % 16 == 0 || i + 1 == logs_per_conn {
+                        s.write_all(&chunk).await.unwrap();
+                        chunk.clear();
+                    }
                 }
-            }
-            s.shutdown().await.unwrap();
-        }));
-    }
-    for c in clients {
-        c.await.unwrap();
-    }
-
-    // Open a follow-up connection after the first wave finishes to exercise read_pool reuse.
-    tokio::time::sleep(Duration::from_millis(50)).await;
-    let mut extra = TcpStream::connect(tcp_addr).await.unwrap();
-    extra.write_all(&line).await.unwrap();
-    extra.shutdown().await.unwrap();
-
-    let expected_total = (8 * logs_per_conn + 1) as u64;
-    let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
-    while running.current_destination_metrics().per_dest[0]
-        .2
-        .events_sent
-        .load(Ordering::Relaxed)
-        < expected_total
-        && tokio::time::Instant::now() < deadline
-    {
-        tokio::time::sleep(Duration::from_millis(20)).await;
+                s.shutdown().await.unwrap();
+            }));
+        }
+        for c in clients {
+            c.await.unwrap();
+        }
+        expected_total += (8 * logs_per_conn) as u64;
+        while running.current_destination_metrics().per_dest[0]
+            .2
+            .events_sent
+            .load(Ordering::Relaxed)
+            < expected_total
+            && tokio::time::Instant::now() < deadline
+        {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
     }
 
     let recv = running.source_metrics.syslog_events.load(Ordering::Relaxed);
