@@ -40,6 +40,40 @@ pub(crate) fn find_starts(text: &[[u8; 64]], wanted: &Wanted, starts: &mut [u64]
     }
 }
 
+/// One bit per byte in each 64-byte block: `1` for ASCII word bytes (`[0-9A-Za-z_]`).
+pub(crate) fn word_masks(blocks: &[[u8; 64]], masks: &mut [u64]) {
+    #[cfg(target_arch = "x86_64")]
+    {
+        if let Some(simd) = pulp::x86::V4::try_new() {
+            return simd.vectorize(wide_x86::Words512 {
+                simd,
+                blocks,
+                masks,
+            });
+        }
+        if let Some(simd) = pulp::x86::V3::try_new() {
+            return simd.vectorize(wide_x86::Words256 {
+                simd,
+                blocks,
+                masks,
+            });
+        }
+    }
+    for (block, mask) in blocks.iter().zip(masks) {
+        *mask = word_mask_64(block);
+    }
+}
+
+/// One bit per byte in a 64-byte block: `1` for ASCII word bytes (`[0-9A-Za-z_]`).
+#[inline]
+pub(crate) fn word_mask_64(block: &[u8; 64]) -> u64 {
+    let text = u8x64::from(*block);
+    let digit = (text - u8x64::splat(b'0')).simd_lt(u8x64::splat(10));
+    let letter = ((text | u8x64::splat(0x20)) - u8x64::splat(b'a')).simd_lt(u8x64::splat(26));
+    let underscore = text.simd_eq(u8x64::splat(b'_'));
+    (digit | letter | underscore).to_bitmask()
+}
+
 /// Digits, 3 to 6, dashes, one of `@AJ`, z, underscores, b and h, dots.
 type Classes = [u64; 8];
 
@@ -607,6 +641,76 @@ mod wide_x86 {
             self.1.len() * 64
         }
     }
+
+    /// High- and low-nibble bitmasks for ASCII word bytes (`0-9`, `A-Z`, `a-z`, `_`).
+    const WORD_HALVES: [[u8; 16]; 2] = [
+        [
+            0, 0, 0, 0x01, 0x02, 0x0C, 0x02, 0x04, 0, 0, 0, 0, 0, 0, 0, 0,
+        ],
+        [
+            0x05, 0x07, 0x07, 0x07, 0x07, 0x07, 0x07, 0x07, 0x07, 0x07, 0x06, 0x02, 0x02, 0x02,
+            0x02, 0x0A,
+        ],
+    ];
+
+    /// 64 bytes at once: bitmask of ASCII word bytes.
+    pub(super) struct Words512<'a> {
+        pub(super) simd: V4,
+        pub(super) blocks: &'a [[u8; 64]],
+        pub(super) masks: &'a mut [u64],
+    }
+
+    impl pulp::NullaryFnOnce for Words512<'_> {
+        type Output = ();
+        #[inline(always)]
+        fn call(self) {
+            let (all, bytes) = (self.simd.avx512f, self.simd.avx512bw);
+            let [first, second] =
+                WORD_HALVES.map(|half| all._mm512_broadcast_i32x4(pulp::cast::<_, __m128i>(half)));
+            let low = all._mm512_set1_epi8(0x0F);
+            for (block, mask) in self.blocks.iter().zip(self.masks) {
+                let text: __m512i = pulp::cast(*block);
+                let top = all._mm512_and_si512(bytes._mm512_srli_epi16::<4>(text), low);
+                let found = all._mm512_and_si512(
+                    bytes._mm512_shuffle_epi8(first, top),
+                    bytes._mm512_shuffle_epi8(second, text),
+                );
+                *mask = bytes._mm512_test_epi8_mask(found, found);
+            }
+        }
+    }
+
+    /// 32 bytes at once: bitmask of ASCII word bytes.
+    pub(super) struct Words256<'a> {
+        pub(super) simd: V3,
+        pub(super) blocks: &'a [[u8; 64]],
+        pub(super) masks: &'a mut [u64],
+    }
+
+    impl pulp::NullaryFnOnce for Words256<'_> {
+        type Output = ();
+        #[inline(always)]
+        fn call(self) {
+            let (avx, avx2) = (self.simd.avx, self.simd.avx2);
+            let [first, second] = WORD_HALVES
+                .map(|half| avx2._mm256_broadcastsi128_si256(pulp::cast::<_, __m128i>(half)));
+            let low = avx._mm256_set1_epi8(0x0F);
+            let zero = avx._mm256_setzero_si256();
+            for (block, mask) in self.blocks.iter().zip(self.masks) {
+                let halves: [__m256i; 2] = pulp::cast(*block);
+                let [lo, hi] = halves.map(|text| {
+                    let top = avx2._mm256_and_si256(avx2._mm256_srli_epi16::<4>(text), low);
+                    let found = avx2._mm256_and_si256(
+                        avx2._mm256_shuffle_epi8(first, top),
+                        avx2._mm256_shuffle_epi8(second, text),
+                    );
+                    let none = avx2._mm256_cmpeq_epi8(found, zero);
+                    u64::from(!avx2._mm256_movemask_epi8(none).cast_unsigned())
+                });
+                *mask = lo | (hi << 32);
+            }
+        }
+    }
 }
 
 #[inline]
@@ -869,6 +973,40 @@ mod tests {
                 let mut small = vec![0u8; short];
                 assert_eq!(copy_plain_json(&src, &mut small, email), short);
                 assert_eq!(small, src[..short]);
+            }
+        }
+    }
+
+    #[test]
+    fn word_masks_match_is_word_byte_for_every_byte() {
+        let simple = |block: &[u8; 64]| {
+            let mut mask = 0u64;
+            for (i, &b) in block.iter().enumerate() {
+                if crate::word_index::is_word_byte(b) {
+                    mask |= 1u64 << i;
+                }
+            }
+            mask
+        };
+        for b in 0..=255u8 {
+            for at in [0usize, 1, 15, 16, 31, 32, 62, 63] {
+                let mut block = [b' '; 64];
+                block[at] = b;
+                let want = simple(&block);
+                assert_eq!(word_mask_64(&block), want, "{b:#x} at {at}");
+                let mut masks = [0u64];
+                word_masks(&[block], &mut masks);
+                assert_eq!(masks, [want], "{b:#x} at {at}");
+                #[cfg(target_arch = "x86_64")]
+                if let Some(simd) = pulp::x86::V3::try_new() {
+                    let (blocks, masks) = (&[block], &mut [0u64]);
+                    simd.vectorize(wide_x86::Words256 {
+                        simd,
+                        blocks,
+                        masks,
+                    });
+                    assert_eq!(*masks, [want], "avx2 {b:#x} at {at}");
+                }
             }
         }
     }
