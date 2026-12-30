@@ -677,7 +677,7 @@ pub struct ColdTapConfig {
     /// With a `spool_dir`, what comes in is written there first, so that a crash loses none of it:
     /// `"relaxed"` (default; safe if Hallow crashes) or `"fsync"` (also if the machine does).
     pub spool_sync_mode: String,
-    /// Zstd compression level (`1..=22`, default `3`).
+    /// Zstd compression level (`1..=22`, default `1`).
     pub zstd_level: i32,
     /// Maximum span rows buffered before flushing a Parquet file.
     pub max_rows: usize,
@@ -707,7 +707,7 @@ impl Default for ColdTapConfig {
             spool_dir: String::new(),
             spool_max_bytes: ByteSize::bytes(GIB),
             spool_sync_mode: "relaxed".to_owned(),
-            zstd_level: 3,
+            zstd_level: 1,
             max_rows: 65_536,
             max_bytes: ByteSize::bytes(32 * MIB),
             flush_interval: HumanDuration::from_duration(Duration::from_secs(30)),
