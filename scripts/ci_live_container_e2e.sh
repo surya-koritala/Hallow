@@ -933,14 +933,14 @@ env -u AWS_PROFILE \
   AWS_ACCESS_KEY_ID="${S3_ACCESS_KEY}" \
   AWS_SECRET_ACCESS_KEY="${S3_SECRET_KEY}" \
   AWS_DEFAULT_REGION="${S3_REGION}" \
-  "${HALLOW_BIN}" leader -c "${WORK_DIR}/leader1.toml" >"${WORK_DIR}/leader1.log" 2>&1 &
+  "${HALLOW_BIN}" leader --no-sign-in -c "${WORK_DIR}/leader1.toml" >"${WORK_DIR}/leader1.log" 2>&1 &
 LEADER1_PID=$!
 
 env -u AWS_PROFILE \
   AWS_ACCESS_KEY_ID="${S3_ACCESS_KEY}" \
   AWS_SECRET_ACCESS_KEY="${S3_SECRET_KEY}" \
   AWS_DEFAULT_REGION="${S3_REGION}" \
-  "${HALLOW_BIN}" leader -c "${WORK_DIR}/leader2.toml" >"${WORK_DIR}/leader2.log" 2>&1 &
+  "${HALLOW_BIN}" leader --no-sign-in -c "${WORK_DIR}/leader2.toml" >"${WORK_DIR}/leader2.log" 2>&1 &
 LEADER2_PID=$!
 
 wait_http "leader-1" "http://127.0.0.1:${LEADER1_PORT}/healthz" 40

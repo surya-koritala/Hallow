@@ -317,6 +317,19 @@ async fn live_server_fanout_pii_redaction_outage_dlq_and_cold_replay() {
     assert!(!splunk_joined.contains("alice@example.com"));
 
     // 6. Trigger live Cold-to-Hot Parquet Replay via POST /-/replay into replay_sink!
+    // (the archive writes its file in the background, and a slow disk can take a while)
+    let has_file = |dir: &std::path::Path| {
+        glob::glob(&format!("{}/**/*.parquet", dir.display()))
+            .unwrap()
+            .next()
+            .is_some()
+    };
+    for _ in 0..100 {
+        if has_file(&lake_dir) {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
     let replay_body = format!(
         "{{\"source\":\"file://{}\",\"signal\":\"logs\",\"service\":\"payments\",\"body_regex\":\"card declined\",\"target\":{{\"kind\":\"clickhouse\",\"endpoint\":\"http://{replay_addr}\",\"max_retries\":0}}}}",
         lake_dir.display()

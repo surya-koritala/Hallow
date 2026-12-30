@@ -52,7 +52,7 @@ use std::ops::Range;
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
-use std::time::{Duration, Instant};
+use std::time::Instant;
 use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 use tokio::task::JoinSet;
 
@@ -2940,7 +2940,8 @@ type OpenStore = (Arc<dyn ObjectStore>, String);
 static CLOUD_STORES: Mutex<VecDeque<([String; 3], OpenStore)>> = Mutex::new(VecDeque::new());
 const MAX_CLOUD_STORES: usize = 8;
 /// How long the storage may take to show a folder, when it is asked whether it can be read.
-const ACCESS_TIMEOUT: Duration = Duration::from_secs(5);
+#[cfg(feature = "enterprise")]
+const ACCESS_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5);
 
 fn open_search_store(req: &SearchRequest) -> Result<OpenStore, String> {
     let [dest, region, endpoint] =
@@ -6807,6 +6808,7 @@ fn plain_storage_error(error: &str) -> String {
 ///
 /// # Errors
 /// Returns why it cannot.
+#[cfg(feature = "enterprise")]
 pub(crate) async fn check_access(req: &SearchRequest) -> Result<(), String> {
     if req.source.trim().starts_with("file://") {
         return Ok(());
@@ -7889,6 +7891,7 @@ mod tests {
     use parquet::file::properties::WriterProperties;
     use std::io::Write as _;
     use std::sync::atomic::AtomicUsize;
+    use std::time::Duration;
 
     static TMP_COUNTER: AtomicUsize = AtomicUsize::new(0);
 
